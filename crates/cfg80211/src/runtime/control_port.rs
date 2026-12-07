@@ -5,7 +5,11 @@
 //! the frame. Revalidate the actual MLME, link and interface incarnation at
 //! publication; RX crypto evidence is not inferred from the selected TX key.
 
-use core::{num::NonZeroU64, ops::DerefMut};
+use core::{
+    fmt,
+    num::NonZeroU64,
+    ops::{DerefMut, Range},
+};
 use wireless_ieee80211::{msdu::EthernetHeader, scatter::Span};
 use wireless_mac80211::runtime::tx::key::KeyAuthority;
 use wireless_mac80211::{
@@ -16,7 +20,7 @@ use wireless_mac80211::{
 
 use crate::{
     dispatch::{
-        Error, Result, Socket, Target,
+        Command, Error, Operation, Result, Socket, Target,
         operations::ControlFrame,
         replies::{ControlRx, ControlStatus},
         station::{ControlPort, PortTransport},
@@ -101,6 +105,126 @@ impl Transmit<'_> {
     #[must_use = "keep the original link and traffic identity"]
     pub const fn route(&self) -> Route {
         self.route
+    }
+}
+
+/// Retained exact original netlink request and the qualified native TX
+/// selection. Work can allocate the skb outside shared serialization
+/// without copying the netlink payload or holding a self-borrow.
+pub struct Request<B> {
+    buffer: B,
+    target: Target,
+    header: EthernetHeader,
+    payload: Range<usize>,
+    no_encrypt: bool,
+    status: bool,
+    route: Route,
+    link: Option<u8>,
+}
+
+impl<B> fmt::Debug for Request<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("target", &self.target)
+            .field("route", &self.route)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: AsRef<[u8]>> Request<B> {
+    /// Retain the original checked request only after native qualification.
+    /// The caller supplies the same input slice that the command borrows,
+    /// and immutable retained storage with exactly those bytes. On failure
+    /// the original allocation remains in its slot.
+    ///
+    /// # Errors
+    /// Wrong command, missing/mismatched bytes or inconsistent qualification.
+    pub fn retain(
+        buffer: &mut Option<B>,
+        original: &[u8],
+        command: &Command<'_>,
+        qualified: Transmit<'_>,
+    ) -> Result<Self> {
+        let Operation::ControlPort(target, frame) = command.operation else {
+            return Err(Error::UNSUPPORTED);
+        };
+        if qualified.header.destination != frame.destination
+            || qualified.header.protocol != frame.protocol
+            || qualified.payload != frame.payload
+            || qualified.no_encrypt != frame.no_encrypt
+            || qualified.status != frame.status
+            || frame
+                .link
+                .is_some_and(|link| qualified.route.link() != Some(link))
+        {
+            return Err(Error::STALE);
+        }
+        let start = if frame.payload.is_empty() {
+            0
+        } else {
+            frame
+                .payload
+                .as_ptr()
+                .addr()
+                .checked_sub(original.as_ptr().addr())
+                .ok_or(Error::INVALID)?
+        };
+        let end = start
+            .checked_add(frame.payload.len())
+            .ok_or(Error::INVALID)?;
+        if original.get(start..end) != Some(frame.payload)
+            || buffer.as_ref().is_none_or(|b| b.as_ref() != original)
+        {
+            return Err(Error::INVALID);
+        }
+        Ok(Self {
+            buffer: buffer.take().ok_or(Error::INVALID)?,
+            target,
+            header: qualified.header,
+            payload: start..end,
+            no_encrypt: qualified.no_encrypt,
+            status: qualified.status,
+            route: qualified.route,
+            link: frame.link,
+        })
+    }
+
+    /// Borrow the checked request and the original qualified selection from
+    /// the retained allocation. The driver must still revalidate against
+    /// live MLME, link and RF authority at admission.
+    ///
+    /// # Errors
+    /// The storage no longer exposes the original immutable extent.
+    pub fn view(&self) -> Result<(Target, ControlFrame<'_>, Transmit<'_>)> {
+        let payload = self
+            .buffer
+            .as_ref()
+            .get(self.payload.clone())
+            .ok_or(Error::INVALID)?;
+        Ok((
+            self.target,
+            ControlFrame {
+                destination: self.header.destination,
+                protocol: self.header.protocol,
+                payload,
+                no_encrypt: self.no_encrypt,
+                link: self.link,
+                status: self.status,
+            },
+            Transmit {
+                header: self.header,
+                payload,
+                no_encrypt: self.no_encrypt,
+                status: self.status,
+                route: self.route,
+            },
+        ))
+    }
+
+    /// Original immutable request storage, retired outside serialization.
+    #[must_use = "retire the original request allocation"]
+    pub fn into_buffer(self) -> B {
+        self.buffer
     }
 }
 

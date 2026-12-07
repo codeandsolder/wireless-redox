@@ -254,6 +254,17 @@ static ENQUEUE_CONTROL: fn(
     Option<NonZeroU64>,
     station::Rejected<CpuPacket>,
 > = Shared::enqueue_control;
+type ControlWork = pump::ControlWork<PciFrontend, CompositeProfile, CompositeFrontend, (), Shared, Sink>;
+#[used]
+static RESERVE_CONTROL: fn(
+    &Arc<Pump>,
+    &Shared,
+    &Inv<'_>,
+    wireless_cfg80211::runtime::production::Reservation<'_, '_, super::genl::RequestBuffer>,
+) -> DResult<ControlWork> = Pump::reserve_control;
+#[used]
+static EXECUTE_CONTROL: fn(ControlWork) -> DResult<wireless_cfg80211::runtime::production::Response> =
+    ControlWork::execute;
 #[used]
 static RECEIVE: fn(
     &StationOwner,

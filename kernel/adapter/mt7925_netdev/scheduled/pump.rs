@@ -8,7 +8,7 @@
 
 use wireless_mac80211::runtime::tx::key::KeyAuthority;
 
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU64, NonZeroUsize};
 use kernel::{
     prelude::*,
     sync::{Arc, Mutex},
@@ -16,11 +16,11 @@ use kernel::{
     workqueue::{DelayedWork, WorkItem},
 };
 use wireless_cfg80211::{
-    dispatch,
+    dispatch::{self, Operation, Target, operations::ControlFrame},
     endpoint::Activation,
     inventory::{ProfileSource, Registry, WiphyId},
     regulatory as rf,
-    runtime::station::{self, TxLink},
+    runtime::{control_port, production::{Reservation as CommandReservation, Response}, station::{self, TxLink}},
 };
 use wireless_mac80211::{
     mlme,
@@ -31,6 +31,7 @@ use wireless_mt7925::{session::Epoch, tx, tx_admission::InterfaceRoute};
 
 use super::{Account, Pending, Policy, Proofs, SharedBatch, StageFailure, terminal};
 use crate::{
+    genl::RequestBuffer,
     host_skb::HostSkb,
     irq_lock::{flush, reschedule},
     mt7925_driver::{Frontend, Live, Port},
@@ -280,6 +281,21 @@ pub(crate) trait Owner<P: Frontend<Account = Account>, I: ProfileSource>: Send +
         packet: CpuPacket,
         clock: Clock,
     ) -> core::result::Result<(), station::Rejected<CpuPacket>>;
+    fn qualify_control<'a>(
+        &self,
+        registry: &Registry<'_, I>,
+        target: Target,
+        frame: ControlFrame<'a>,
+    ) -> dispatch::Result<control_port::Transmit<'a>>;
+    fn enqueue_control(
+        &mut self,
+        registry: &Registry<'_, I>,
+        target: Target,
+        frame: ControlFrame<'_>,
+        prepared: control_port::Transmit<'_>,
+        packet: CpuPacket,
+        clock: Clock,
+    ) -> core::result::Result<Option<NonZeroU64>, station::Rejected<CpuPacket>>;
     fn select(
         &mut self,
         registry: &mut Registry<'_, I>,
@@ -397,6 +413,28 @@ where
             }),
             GFP_KERNEL,
         )
+    }
+
+    /// Reserve only the exact live native association selection while the
+    /// caller holds Core. Transfer the original immutable request allocation;
+    /// do not allocate an skb or acquire Port under serialization.
+    pub(crate) fn reserve_control(
+        this: &Arc<Self>,
+        owner: &O,
+        registry: &Registry<'_, I>,
+        mut request: CommandReservation<'_, '_, RequestBuffer>,
+    ) -> dispatch::Result<ControlWork<P, I, F, G, O, S>> {
+        let Operation::ControlPort(target, frame) = request.command().operation else {
+            return Err(dispatch::Error::UNSUPPORTED);
+        };
+        if target.id().wiphy() != this.id || owner.epoch() != this.port.epoch() {
+            return Err(dispatch::Error::STALE);
+        }
+        let qualified = owner.qualify_control(registry, target, frame)?;
+        Ok(ControlWork {
+            pump: this.clone(),
+            request: request.control_port_request(qualified)?,
+        })
     }
 
     /// Call after committing shared admission, a control-port enqueue, or
@@ -638,6 +676,59 @@ where
                 result
             })
             .unwrap_or(Pass::Idle)
+    }
+}
+
+/// Original netlink work receipt. The router retains its work credit until
+/// this actual unlocked execution result rejoins command completion.
+pub(crate) struct ControlWork<P, I, F, G, O, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    O: Owner<P, I>,
+    S: terminal::Sink,
+{
+    pump: Arc<Pump<P, I, F, G, O, S>>,
+    request: control_port::Request<RequestBuffer>,
+}
+
+impl<P, I, F, G, O, S> ControlWork<P, I, F, G, O, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    O: Owner<P, I>,
+    S: terminal::Sink,
+{
+    /// Allocate the one original skb outside Core, then revalidate the
+    /// original prepared route against current MLME and RF authority.
+    /// No cookie or success response exists before actual scheduler admission.
+    #[inline(never)]
+    pub(crate) fn execute(self) -> dispatch::Result<Response> {
+        let (target, frame, prepared) = self.request.view()?;
+        let packet = HostSkb::control(&prepared)
+            .and_then(CpuPacket::from_host)
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        let pump = &self.pump;
+        let result = pump.core.live_owned(pump.id, packet, |frontend, registry, packet| {
+            let owner = match (pump.project)(frontend) {
+                Ok(owner) if owner.epoch() == pump.port.epoch() => owner,
+                _ => return Err(station::Rejected { reason: dispatch::Error::STALE, packet }),
+            };
+            owner.enqueue_control(registry, target, frame, prepared, packet, Clock::now())
+        });
+        // Rejected skb and retained request are released outside Core;
+        // the successful packet and its status credit remain in the Radio.
+        let cookie = match result {
+            Ok(Ok(cookie)) => cookie,
+            Ok(Err(rejected)) => return Err(rejected.reason),
+            Err((error, _packet)) => return Err(error),
+        };
+        Pump::kick(pump);
+        Ok(cookie.map_or(Response::Ack, Response::Cookie))
     }
 }
 

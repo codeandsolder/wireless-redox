@@ -990,6 +990,27 @@ where
         )
     }
 
+    fn qualify_control<'a>(
+        &self,
+        registry: &Registry<'_, I>,
+        target: Target,
+        frame: ControlFrame<'a>,
+    ) -> dispatch::Result<control::Transmit<'a>> {
+        Self::qualify_control(self, registry, target, frame)
+    }
+
+    fn enqueue_control(
+        &mut self,
+        registry: &Registry<'_, I>,
+        target: Target,
+        frame: ControlFrame<'_>,
+        prepared: control::Transmit<'_>,
+        packet: CpuPacket,
+        clock: Clock,
+    ) -> core::result::Result<Option<NonZeroU64>, station::Rejected<CpuPacket>> {
+        Self::enqueue_control(self, registry, target, frame, prepared, packet, clock)
+    }
+
     fn select(&mut self, registry: &mut Registry<'_, I>, ac: Ac, clock: Clock, slot: &mut Slot) -> Pick {
         if self.faulted.is_some() {
             return Pick::Fault;

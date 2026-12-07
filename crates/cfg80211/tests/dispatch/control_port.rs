@@ -334,6 +334,37 @@ fn select(radio: &mut Tx) -> TestResult<wireless_mac80211::tx_scheduler::QueueId
     Err("selection".into())
 }
 
+fn retain_control(
+    reg: &Registry<'_, Profile<'static>>,
+    frontend: &Frontend,
+    binding: &Binding,
+    link: &port::Link<'_, wireless_mac80211::rx_security::Keys<[u8; 16]>>,
+    route: mac::Route,
+) -> TestResult<port::Request<Vec<u8>>> {
+    let bytes = raw_control(false, None)?;
+    let command = checked(prepare(context(), &bytes, 0, reg, frontend))?;
+    let Operation::ControlPort(t, request) = command.operation else {
+        return Err("request".into());
+    };
+    let qualified = checked(binding.transmit(reg, link, route, t, request))?;
+    let mut wrong = Some(bytes.clone());
+    wrong.as_mut().ok_or("storage")?.push(0);
+    assert!(matches!(
+        port::Request::retain(&mut wrong, &bytes, &command, qualified),
+        Err(Error::INVALID)
+    ));
+    assert!(wrong.is_some());
+    let mut original = Some(bytes.clone());
+    let retained = checked(port::Request::retain(
+        &mut original,
+        &bytes,
+        &command,
+        qualified,
+    ))?;
+    assert!(original.is_none());
+    Ok(retained)
+}
+
 fn send_control(
     reg: &Registry<'_, Profile<'static>>,
     frontend: &Frontend,
@@ -342,13 +373,12 @@ fn send_control(
     radio: &mut Tx,
 ) -> TestResult {
     let route = checked(radio.add_queue(link.peer, link.station, 0, Traffic::ControlPort(None)))?;
-    let bytes = raw_control(false, None)?;
-    let Operation::ControlPort(t, request) =
-        checked(prepare(context(), &bytes, 0, reg, frontend))?.operation
-    else {
-        return Err("request".into());
-    };
-    let qualified = checked(binding.transmit(reg, link, route, t, request))?;
+    let retained = retain_control(reg, frontend, binding, link, route)?;
+    // The original borrowed decoder bytes are gone. Use the retained
+    // request for actual transmission and complete the original status.
+    let (target, request, prepared) = checked(retained.view())?;
+    let qualified = checked(binding.transmit(reg, link, route, target, request))?;
+    assert_eq!(qualified, prepared);
     assert_eq!(qualified.header().source, MAC);
     assert_eq!(qualified.payload(), [1, 2, 3, 4]);
     let mut packet = qualified.header().to_wire().to_vec();

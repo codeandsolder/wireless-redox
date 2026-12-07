@@ -124,6 +124,18 @@ impl<B: AsRef<[u8]>> Reservation<'_, '_, B> {
         super::connection::Request::from_checked(self.retained, self.transport, &self.command)
     }
 
+    /// Transfer the exact original checked control-port request after native
+    /// station qualification. The owner can allocate its skb outside Core.
+    ///
+    /// # Errors
+    /// Wrong command, missing retained allocation or inconsistent selection.
+    pub fn control_port_request(
+        &mut self,
+        qualified: super::control_port::Transmit<'_>,
+    ) -> Result<super::control_port::Request<B>> {
+        super::control_port::Request::retain(self.retained, self.payload, &self.command, qualified)
+    }
+
     /// Move the original checked scan request and caller-owned frequency
     /// storage into the existing scan plan. On rejection neither moves.
     /// # Errors
