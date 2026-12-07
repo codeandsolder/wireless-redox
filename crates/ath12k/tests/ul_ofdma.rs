@@ -238,7 +238,7 @@ fn feedback(current: u32, remaining: u32, status: u32) -> Result<Feedback, Error
     Feedback::parse(Message::parse(&bytes).map_err(|_| Error::Wire)?)
 }
 fn rx_words(address: [u8; 6], count: usize) -> Vec<u32> {
-    let [a, b, c, d, e, f] = address;
+    let [mac0, mac1, mac2, mac3, mac4, mac5] = address;
     let mut words = vec![
         0x4d002,
         0x0496_0010,
@@ -251,8 +251,8 @@ fn rx_words(address: [u8; 6], count: usize) -> Vec<u32> {
     for _ in 0..count {
         words.extend_from_slice(&[
             0x0495_002c,
-            u32::from_le_bytes([a, b, c, d]),
-            u32::from_le_bytes([e, f, 0, 0]),
+            u32::from_le_bytes([mac0, mac1, mac2, mac3]),
+            u32::from_le_bytes([mac4, mac5, 0, 0]),
             0x891,
             0xffff_ffc0,
             0xffff_ffbf,
@@ -407,7 +407,20 @@ fn independent_rx_wire_and_bounds() -> Result<(), Box<dyn std::error::Error>> {
     assert!(peer.data());
     assert_eq!((peer.mcs(), peer.nss(), peer.gi_ltf()), (8, 2, 2));
     assert_eq!(peer.rssi, [-64, -65, -66, -67, -68, -69, -70, -71]);
-    for count in [0, 2, 5] {
+    for count in [4, 5] {
+        let mut words = rx_words(A, count);
+        for (index, record) in words[7..].chunks_exact_mut(12).enumerate() {
+            record[2] = 0x0504 + (u32::try_from(index)? << 8);
+        }
+        let bytes = wire(&words);
+        let parsed = Rx::parse(Message::parse(&bytes).map_err(|e| format!("{e:?}"))?);
+        if count == 4 {
+            assert_eq!(parsed.map(|value| value.peers().count()), Ok(4));
+        } else {
+            assert_eq!(parsed, Err(Error::Wire));
+        }
+    }
+    for count in [0, 2] {
         let bytes = wire(&rx_words(A, count));
         assert_eq!(
             Rx::parse(Message::parse(&bytes).map_err(|e| format!("{e:?}"))?),

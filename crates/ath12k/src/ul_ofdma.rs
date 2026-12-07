@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Experimental manual uplink trigger ABI. Firmware chooses the actual RU
-//! allocation. The existing RF, association and service owners authorize
+//! Experimental manual uplink trigger ABI.
+//!
+//! Firmware chooses the actual RU allocation. The existing RF, association and service owners authorize
 //! the request; neither trigger feedback nor RX telemetry grants admission.
 
 use crate::{
@@ -240,6 +241,18 @@ impl Request<'_> {
                 rates: user.rates,
             });
         }
+        let (bytes, len) = self.encode(first, count)?;
+        Ok(Prepared {
+            route: self.route,
+            generation: self.generation,
+            trigger: self.trigger,
+            members,
+            timeout_ns: self.timeout_ns,
+            bytes,
+            len,
+        })
+    }
+    fn encode(self, first: &User<'_>, count: usize) -> Result<([u8; MAX_BYTES], usize), Error> {
         let mut bytes = [0; MAX_BYTES];
         let len = match self.trigger {
             Trigger::Su(su) => {
@@ -290,15 +303,7 @@ impl Request<'_> {
                 20 + count * 8
             }
         };
-        Ok(Prepared {
-            route: self.route,
-            generation: self.generation,
-            trigger: self.trigger,
-            members,
-            timeout_ns: self.timeout_ns,
-            bytes,
-            len,
-        })
+        Ok((bytes, len))
     }
 }
 
@@ -332,7 +337,7 @@ pub struct RxPeer {
 }
 
 impl RxPeer {
-    /// Reported QoS data indication (rather than QoS null).
+    /// Reported `QoS` data indication (rather than `QoS` null).
     #[must_use]
     pub const fn data(self) -> bool {
         self.flags & 1 != 0
@@ -393,7 +398,7 @@ impl Feedback {
             return Err(Error::Wire);
         }
         let mut records = message.tlvs.iter();
-        let [vdev, kind, current_su, remaining_su, remaining_mu, status] =
+        let [vdev, kind, current_su, remaining_su, pending_peers, status] =
             words(records.next().ok_or(Error::Wire)?, Tag(0x48e))?;
         let array = records.next().ok_or(Error::Wire)?;
         let (chunks, tail) = array.value.as_chunks::<8>();
@@ -419,7 +424,7 @@ impl Feedback {
             mu: kind == 1,
             current_su,
             remaining_su,
-            remaining_mu,
+            remaining_mu: pending_peers,
             status,
             peers,
         })
@@ -538,7 +543,9 @@ pub struct Observation<T> {
     pub event: T,
 }
 
-/// One exclusive original command. The existing ingress owner must serialize
+/// One exclusive original command.
+///
+/// The existing ingress owner must serialize
 /// this scope and fence it before reuse, including late RX and duplicate events.
 /// There is no wire serial to distinguish two commands with identical peers.
 #[derive(Debug)]
