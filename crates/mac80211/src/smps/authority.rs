@@ -477,17 +477,12 @@ impl Authority {
         Ok((target, signal))
     }
 
-    /// Plan a concrete transition, without publishing any physical work.
-    /// # Errors
-    /// Stale/unavailable link, unsupported change, unsafe shared resource
-    /// demand, pending work or generation exhaustion.
-    pub fn begin(&mut self, change: Change, ctx: Context, now: Stamp) -> Result<Effect> {
+    fn plan(&self, change: Change, ctx: Context) -> Result<(Mode, Notification, Demand, Demand)> {
         self.context(ctx)?;
         if self.pending.is_some() {
             return Err(Error::Busy);
         }
         let old = self.advertised.ok_or(Error::Closed)?;
-        let applied = self.applied.ok_or(Error::Closed)?;
         let (target, signal) = self.qualify(change, ctx, old.value)?;
         let target_demand = self.chains.demand(target);
         let old_demand = self.chains.demand(old.value);
@@ -498,6 +493,56 @@ impl Authority {
         {
             return Err(Error::Blocked);
         }
+        Ok((target, signal, old_demand, target_demand))
+    }
+
+    /// Capture the exact settled local and peer operating point for measurement.
+    ///
+    /// The producer must check this same point and context throughout its
+    /// complete observation window. A pending bridge is not a settled point.
+    ///
+    /// # Errors
+    /// Stale, blocked, closed, uncertain or transitional owner.
+    pub fn power_point(&self, ctx: Context) -> Result<super::power::Point> {
+        self.context(ctx)?;
+        if self.pending.is_some() {
+            return Err(Error::Busy);
+        }
+        let advertised = self.advertised.ok_or(Error::Closed)?;
+        let applied = self.applied.ok_or(Error::Closed)?;
+        if applied.value != self.chains.demand(advertised.value)
+            || advertised.value.width > ctx.link_width
+            || !ctx.capacity.covers(applied.value.join(ctx.siblings))
+        {
+            return Err(Error::Blocked);
+        }
+        Ok(super::power::Point {
+            incarnation: self.incarnation,
+            context: ctx,
+            revision: self.revision,
+            advertised,
+            applied,
+            peer: self.peer,
+        })
+    }
+
+    pub(super) fn power_target(&self, change: Change, ctx: Context) -> Result<(Mode, Demand)> {
+        let (target, signal, _, demand) = self.plan(change, ctx)?;
+        if matches!(signal, Notification::He(He { resound: true, .. })) {
+            return Err(Error::Unsupported);
+        }
+        Ok((target, demand))
+    }
+
+    /// Plan a concrete transition, without publishing any physical work.
+    /// # Errors
+    /// Stale/unavailable link, unsupported change, unsafe shared resource
+    /// demand, pending work or generation exhaustion.
+    pub fn begin(&mut self, change: Change, ctx: Context, now: Stamp) -> Result<Effect> {
+        let (target, signal, old_demand, target_demand) = self.plan(change, ctx)?;
+        let old = self.advertised.ok_or(Error::Closed)?;
+        let applied = self.applied.ok_or(Error::Closed)?;
+        let bridge = old_demand.join(target_demand);
         let resound = matches!(signal, Notification::He(He { resound: true, .. }));
         if target == old.value && !resound && applied.value == target_demand {
             return Ok(Effect::None);
