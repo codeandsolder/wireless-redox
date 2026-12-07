@@ -83,3 +83,56 @@ malformed and incomplete streams, exact fields, odd-length opaque TLVs,
 unknown and extended layouts, original report identity, multiple users,
 distinct TIDs, duplicate/reordered reports, atomic failure, stale epochs,
 expiry and incomplete or invalid counts.
+
+## Acer stock 006 / 055 / 067 consumer profile
+
+The stock ARM host module monitor.ko contains dp_ppdu_stats_ind_handler
+at .text 0x5f88, size 10980 bytes. The function bytes are identical across
+the three archived stock builds (SHA-256
+33dd50a81ee8708daa46d844eed943ec87b03dc8ab9a13c21f20825b71c2cc88).
+The 067 module SHA-256 is
+1b93b53344d039bd3cd639d00c54f80ac1da02fe385207519be633a7cdd83988.
+Source archive on Acer:
+ /home/jan/projects/acer-wave7-firmware/Acer_Predator_T7c/rootfs-067/lib/modules/5.4.213/monitor.ko
+(and rootfs-055 and 006/rootfs). Function offsets are relative to .text,
+file offset 0x58. Evidence is static host consumption, not a radio capture.
+
+The stock handler starts TLVs at +16 (0x6150), reads the 16-bit payload
+length (0x615c), masks the PPDU word to 24 bits (0x6160–0x616c),
+and extracts TLV lengths from bits 12:23 (0x6194). Its dispatch table at
+0x8a18–0x8a44 and zero-fill paths reveal expected consumer record extents:
+
+| Tag | Stock payload extent | Observed consumer offsets (including TLV header) |
+| --- | ---: | --- |
+| 0 common | 76 | +8 schedule, +11 users, +12 flags, +20 FES, +32 timestamp low, +36 PHY/BW, +56 timestamp high (0x66c0–0x6874) |
+| 1 user common | 64 | +5 vdev, +6 peer, +8 flags, +12 frame control; bit 14 selects deferred/BAR processing (0x692c–0x6a6c, 0x7e6c, 0x820c) |
+| 2 rate | 32 | +4 TID, +6 peer, +8 user/group and RU format, +12 range/alternate allocation, +20 PPDU-type flags, +24 rate flags (0x6f14, 0x70d8–0x7154, 0x728c–0x73c4) |
+| 5 scheduler | unknown | Dispatch to 0x7dc8; terminal logic uses accumulated state, not an independently established scheduler payload layout |
+| 6 completion | 88 | +4 status/TID, +6 peer, +8 ACK RSSI word, +12 MPDU counts, +16 flags (0x7534–0x76a8) |
+| 9 ACK/BA | 20 | +8 peer, +12 MPDU/MSDU counts, +18 sequence, +20 bytes (0x78f0–0x7978) |
+
+Lengths include no TLV header in the middle column. Stock zero-length
+records stop TLV consumption (0x61c0–0x61e0, 0x89c8–0x89d0); the Rust
+decoder preserves the original marker and suffix without treating it as
+PPDU completion. The Rust parser does not reproduce host zero-filling:
+only fully present typed prefixes are decoded, and missing timestamp
+high words remain absent. It keeps all raw bytes in the original borrowed
+report and does not infer a TID or referenced PPDU from stock ACK/BA
+fields whose interpretation has not been recovered.
+
+Profile selection is explicit. Stock IDs normalize to 24 bits and the
+raw header remains accessible. Stock common timing, peer-only user
+metadata and ACK/BA records remain distinct from TID-specific rate and
+completion records. Stock RU format 1 is indexed, not an inclusive range;
+the raw response flags are not treated as qualified response validity.
+Stock scheduler presence does not seal a report. A separate bounded
+peer-only slot avoids fabricating a traffic class. Stock evidence is
+diagnostic only until live producer layout, accounting and delayed
+association are qualified. The documented backports profile can emit
+explicitly qualified direct accounting as described above.
+
+The 8 focused tests include literal synthetic stock profile fixtures,
+full and absent timestamp high words, preserved extension bytes and
+zero-length marker suffix, profile mismatch, 24-bit normalization,
+peer-only deferred/ACK metadata, indexed RU selection and suppression
+of unqualified stock accounting.

@@ -3,7 +3,8 @@
 use core::{fmt::Debug, num::NonZeroU64};
 use wireless_ath12k::{
     ppdu_telemetry::{
-        Assembly, DirectAccounting, End, Error, Key, PeerTid, Report, Ru, Slot, Status, Value,
+        Assembly, DirectAccounting, End, Error, Key, PeerTid, Profile, Report, Ru, Slot, Status,
+        UserKey, Value,
     },
     transport::{BootIdentity, Radio},
 };
@@ -35,6 +36,7 @@ const SECOND: PeerTid = PeerTid {
     tid: 3,
 };
 const KEY: Key = Key {
+    profile: Profile::Backports,
     ingress: Radio {
         boot: BootIdentity {
             device: nz(1),
@@ -58,7 +60,7 @@ const POLICY: DirectAccounting = DirectAccounting {
     delivered_bytes: true,
 };
 
-fn resolve(user: PeerTid) -> Option<Scope> {
+const fn resolve(user: UserKey) -> Option<Scope> {
     let identity = match user.peer {
         0x2345 => 101,
         0x3456 => 102,
@@ -131,7 +133,7 @@ fn frame(tlvs: &[&[u8]]) -> Test<Vec<u8>> {
 #[test]
 fn exact_common_rate_completion_and_ack_fields() -> Test {
     let bytes = frame(&[&COMMON, &RATE, &COMPLETION, &ACK])?;
-    let report = checked(Report::parse(&bytes))?;
+    let report = checked(Report::parse(Profile::Backports, &bytes))?;
     let header = report.header();
     assert_eq!(
         (
@@ -175,7 +177,12 @@ fn exact_common_rate_completion_and_ack_fields() -> Test {
         (0xa5, 291, 0xffff_fff0, 16, 32)
     );
     assert_eq!((value.phy_mode, value.bandwidth_mhz), (0x1234, 320));
-    let Value::Rate(value) = rate.value else {
+    check_rate(rate.value)?;
+    check_completion_and_ack(completion.value, ack.value)
+}
+
+fn check_rate(value: Value) -> Test {
+    let Value::Rate(value) = value else {
         return Err("rate".into());
     };
     assert_eq!(value.user, FIRST);
@@ -192,7 +199,7 @@ fn exact_common_rate_completion_and_ack_fields() -> Test {
     );
     assert_eq!(value.ru.span(), Some(50));
     assert_eq!(value.response_ru.span(), None);
-    assert!(!value.response_type_valid());
+    assert_eq!(value.response_type_valid(), Some(false));
     assert_eq!(value.response_rate.0, 0xdead_beef);
     let flags = value.rate;
     assert_eq!(
@@ -208,14 +215,18 @@ fn exact_common_rate_completion_and_ack_fields() -> Test {
         (2, 5, 7, 4, 13, 6, 2)
     );
     assert!(flags.stbc() && flags.extended_range() && flags.dcm() && flags.ldpc());
-    let Value::Completion(value) = completion.value else {
+    Ok(())
+}
+
+fn check_completion_and_ack(completion: Value, ack: Value) -> Test {
+    let Value::Completion(value) = completion else {
         return Err("completion".into());
     };
     assert_eq!(
         (
             value.user,
             value.status,
-            value.ack_rssi_above_noise,
+            value.ack_rssi_raw,
             value.tried,
             value.succeeded
         ),
@@ -226,7 +237,7 @@ fn exact_common_rate_completion_and_ack_fields() -> Test {
         (2, 3, 5)
     );
     assert!(value.ampdu());
-    let Value::AckBa(value) = ack.value else {
+    let Value::AckBa(value) = ack else {
         return Err("ack".into());
     };
     assert_eq!(
@@ -248,10 +259,16 @@ fn exact_common_rate_completion_and_ack_fields() -> Test {
 fn framing_rejects_all_truncations_and_keeps_unknown_or_extended_records() -> Test {
     let mut bytes = frame(&[&COMMON, &RATE, &COMPLETION, &ACK])?;
     for len in 0..bytes.len() {
-        assert_eq!(Report::parse(&bytes[..len]), Err(Error::Truncated));
+        assert_eq!(
+            Report::parse(Profile::Backports, &bytes[..len]),
+            Err(Error::Truncated)
+        );
     }
     bytes[0] = 0x28;
-    assert_eq!(Report::parse(&bytes), Err(Error::Message));
+    assert_eq!(
+        Report::parse(Profile::Backports, &bytes),
+        Err(Error::Message)
+    );
     for (record, tag) in [
         (&COMMON[..], 0),
         (&RATE[..], 2),
@@ -262,7 +279,7 @@ fn framing_rejects_all_truncations_and_keeps_unknown_or_extended_records() -> Te
         let size = checked(u32::try_from(shorter.len() - 4))?;
         shorter[..4].copy_from_slice(&(u32::from(tag) | (size << 12)).to_le_bytes());
         assert_eq!(
-            Report::parse(&frame(&[&shorter])?),
+            Report::parse(Profile::Backports, &frame(&[&shorter])?),
             Err(Error::RecordLength(tag))
         );
     }
@@ -273,7 +290,7 @@ fn framing_rejects_all_truncations_and_keeps_unknown_or_extended_records() -> Te
     extended.push(0x99);
     let mut bytes = frame(&[&unknown, &scheduler, &extended, &COMMON])?;
     bytes.extend([0xff; 3]);
-    let report = checked(Report::parse(&bytes))?;
+    let report = checked(Report::parse(Profile::Backports, &bytes))?;
     assert_eq!(report.trailing(), [0xff; 3]);
     let records = report.iter().collect::<Vec<_>>();
     assert_eq!(records.len(), 4);
@@ -292,7 +309,11 @@ fn framing_rejects_all_truncations_and_keeps_unknown_or_extended_records() -> Te
 
 fn ingest(assembly: &mut Assembly<'_>, records: &[&[u8]]) -> Test {
     let bytes = frame(records)?;
-    checked(assembly.ingest(KEY, checked(Report::parse(&bytes))?, resolve))
+    checked(assembly.ingest(
+        KEY,
+        checked(Report::parse(Profile::Backports, &bytes))?,
+        resolve,
+    ))
 }
 
 #[test]
@@ -319,13 +340,13 @@ fn correlation_accepts_reordering_and_idempotent_fragments_without_duplicate_acc
     assert_eq!(snapshot.users().count(), 2);
     let first = snapshot
         .users()
-        .find(|user| user.wire == FIRST)
+        .find(|user| user.wire == FIRST.into())
         .ok_or("first peer")?;
-    assert_eq!(Some(first.scope), resolve(FIRST));
+    assert_eq!(Some(first.scope), resolve(FIRST.into()));
     assert!(first.rate.is_some() && first.completion.is_some() && first.ack_ba.is_some());
     let second = snapshot
         .users()
-        .find(|user| user.wire == SECOND)
+        .find(|user| user.wire == SECOND.into())
         .ok_or("second peer")?;
     assert!(second.rate.is_some() && second.completion.is_some() && second.ack_ba.is_none());
     assert_eq!(
@@ -353,7 +374,11 @@ fn correlation_accepts_reordering_and_idempotent_fragments_without_duplicate_acc
     assert!(matches!(assembly.seal(End::Complete), Err(Error::Sealed)));
     let bytes = frame(&[&ACK])?;
     assert_eq!(
-        assembly.ingest(KEY, checked(Report::parse(&bytes))?, resolve),
+        assembly.ingest(
+            KEY,
+            checked(Report::parse(Profile::Backports, &bytes))?,
+            resolve
+        ),
         Err(Error::Sealed)
     );
     Ok(())
@@ -369,14 +394,22 @@ fn transactional_failures_leave_previous_peer_and_ppdu_evidence_intact() -> Test
     foreign_ack[4] ^= 1;
     let bytes = frame(&[&COMMON, &COMPLETION, &foreign_ack])?;
     assert_eq!(
-        assembly.ingest(KEY, checked(Report::parse(&bytes))?, resolve),
+        assembly.ingest(
+            KEY,
+            checked(Report::parse(Profile::Backports, &bytes))?,
+            resolve
+        ),
         Err(Error::ForeignAck)
     );
     let mut conflict = RATE;
     conflict[24] ^= 1;
     let bytes = frame(&[&COMPLETION, &conflict])?;
     assert_eq!(
-        assembly.ingest(KEY, checked(Report::parse(&bytes))?, resolve),
+        assembly.ingest(
+            KEY,
+            checked(Report::parse(Profile::Backports, &bytes))?,
+            resolve
+        ),
         Err(Error::Conflict)
     );
     let mut second = RATE;
@@ -384,11 +417,15 @@ fn transactional_failures_leave_previous_peer_and_ppdu_evidence_intact() -> Test
     second[6..8].copy_from_slice(&SECOND.peer.to_le_bytes());
     let bytes = frame(&[&ACK, &second])?;
     assert_eq!(
-        assembly.ingest(KEY, checked(Report::parse(&bytes))?, resolve),
+        assembly.ingest(
+            KEY,
+            checked(Report::parse(Profile::Backports, &bytes))?,
+            resolve
+        ),
         Err(Error::Capacity)
     );
     let bytes = frame(&[&COMPLETION])?;
-    let report = checked(Report::parse(&bytes))?;
+    let report = checked(Report::parse(Profile::Backports, &bytes))?;
     let stale = Key {
         occurrence: nz(11),
         ..KEY
@@ -421,7 +458,11 @@ fn transactional_failures_leave_previous_peer_and_ppdu_evidence_intact() -> Test
     let mut wrong_mac = bytes.clone();
     wrong_mac[1] ^= 1;
     assert_eq!(
-        assembly.ingest(KEY, checked(Report::parse(&wrong_mac))?, resolve),
+        assembly.ingest(
+            KEY,
+            checked(Report::parse(Profile::Backports, &wrong_mac))?,
+            resolve
+        ),
         Err(Error::Identity)
     );
 
@@ -444,16 +485,18 @@ fn bounded_user_inventory_supports_all_eight_and_keeps_tids_distinct() -> Test {
         let mut rate = RATE;
         rate[6..8].copy_from_slice(&peer.to_le_bytes());
         let bytes = frame(&[&rate])?;
-        checked(
-            assembly.ingest(KEY, checked(Report::parse(&bytes))?, |wire| {
+        checked(assembly.ingest(
+            KEY,
+            checked(Report::parse(Profile::Backports, &bytes))?,
+            |wire| {
                 Some(Scope {
                     interface: Some(nz(19)),
                     link: Some(nz(100 + u64::from(wire.peer))),
                     peer: Some(nz(u64::from(wire.peer))),
                     ..SCOPE
                 })
-            }),
-        )?;
+            },
+        ))?;
     }
     ingest(&mut assembly, &[&COMMON])?;
     assert_eq!(checked(assembly.seal(End::Complete))?.users().count(), 8);
@@ -475,7 +518,7 @@ fn bounded_user_inventory_supports_all_eight_and_keeps_tids_distinct() -> Test {
             occurrence: nz(12),
             ..KEY
         },
-        checked(Report::parse(&bytes))?,
+        checked(Report::parse(Profile::Backports, &bytes))?,
         resolve,
     ))?;
     let snapshot = checked(assembly.seal(End::Complete))?;
@@ -522,5 +565,152 @@ fn malformed_attempts_are_never_converted_to_qualified_evidence() -> Test {
             expected
         );
     }
+    Ok(())
+}
+
+#[test]
+fn stock_profile_retains_extended_records_and_marker_without_fabricating_fields() -> Test {
+    // Stock monitor.ko consumes up to 80/68/36/92/24 bytes including
+    // TLV headers. These are synthetic vectors, not captured producer data.
+    let mut common = [0; 80];
+    common[..40].copy_from_slice(&COMMON);
+    common[1..3].copy_from_slice(&[0xc0, 4]);
+    common[56..60].copy_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+    let mut peer = [0; 68];
+    peer[..16].copy_from_slice(&[
+        1, 0, 4, 0, 0x12, 0x19, 0x45, 0x23, 0, 0x40, 0, 0, 0x88, 0x01, 0x34, 0x12,
+    ]);
+    let mut rate = [0; 36];
+    rate[..32].copy_from_slice(&RATE);
+    rate[1..3].copy_from_slice(&[0, 2]);
+    rate[9] |= 0x10;
+    rate[32..].copy_from_slice(&[1, 2, 3, 4]);
+    let mut completion = [0; 92];
+    completion[..20].copy_from_slice(&COMPLETION);
+    completion[1..3].copy_from_slice(&[0x80, 5]);
+    completion[91] = 0xff;
+    let scheduler = [5, 0x10, 0, 0, 0x99];
+    let marker = [0xff, 0x0f, 0, 0x80, 0x12, 0x34];
+    let bytes = frame(&[
+        &common,
+        &peer,
+        &rate,
+        &completion,
+        &ACK,
+        &scheduler,
+        &marker,
+    ])?;
+    let report = checked(Report::parse(Profile::AcerStock, &bytes))?;
+    assert_eq!(report.header().ppdu, PPDU);
+    assert_eq!(report.profile().ppdu(report.header().ppdu), 0x34_5678);
+    assert_eq!(report.marker_tail(), marker);
+    let records = report.iter().collect::<Vec<_>>();
+    let [common, peer, rate, completion, ack, scheduler] = records.as_slice() else {
+        return Err("six typed records".into());
+    };
+    let Value::StockCommon(common) = common.value else {
+        return Err("stock common".into());
+    };
+    assert_eq!(
+        (common.schedule, common.users, common.fes_us),
+        (0xabcd, 8, 291)
+    );
+    assert_eq!(common.start(), Some(0x0403_0201_0000_0020));
+    let Value::StockUserCommon(peer) = peer.value else {
+        return Err("stock peer".into());
+    };
+    assert_eq!(
+        (peer.peer, peer.vdev, peer.frame_control),
+        (FIRST.peer, 0x19, 0x0188)
+    );
+    assert!(peer.deferred_response());
+    let Value::Rate(stock_rate) = rate.value else {
+        return Err("stock rate".into());
+    };
+    assert_eq!(stock_rate.stock_ru_encoding(), Some(1));
+    assert_eq!(stock_rate.ru_range(), None);
+    assert_eq!(stock_rate.response_type_valid(), None);
+    assert_eq!(rate.tlv.value.len(), 32);
+    assert!(matches!(completion.value, Value::Completion(_)));
+    assert_eq!(completion.tlv.value[87], 0xff);
+    let Value::StockAck(ack) = ack.value else {
+        return Err("stock ack".into());
+    };
+    assert_eq!(
+        (
+            ack.first_word,
+            ack.peer,
+            ack.mpdus,
+            ack.msdus,
+            ack.sequence,
+            ack.success_bytes
+        ),
+        (PPDU, FIRST.peer, 7, 12, 4094, 20_000)
+    );
+    assert_eq!(scheduler.value, Value::SchedulerStatus);
+    let short = frame(&[&COMMON])?;
+    let report = checked(Report::parse(Profile::AcerStock, &short))?;
+    let Some(Value::StockCommon(short)) = report.iter().next().map(|record| record.value) else {
+        return Err("stock short common".into());
+    };
+    assert_eq!(short.start(), None);
+    assert_eq!(short.start_low, 32);
+    assert_eq!(
+        Report::parse(Profile::Backports, &bytes[..16 + 80]),
+        Err(Error::Truncated)
+    );
+    Ok(())
+}
+
+#[test]
+fn stock_correlation_keeps_peer_only_ack_and_deferred_metadata_separate() -> Test {
+    let key = Key {
+        profile: Profile::AcerStock,
+        ppdu: 0x34_5678,
+        ..KEY
+    };
+    let mut users = [Slot::default(); 2];
+    let mut scratch = users;
+    let mut assembly = checked(Assembly::new(key, SCOPE, &mut users, &mut scratch))?;
+    let peer = [
+        1, 0xc0, 0, 0, 0, 0x19, 0x45, 0x23, 0, 0x40, 0, 0, 0x88, 1, 0, 0,
+    ];
+    let bytes = frame(&[&peer, &ACK, &[5, 0x10, 0, 0, 1]])?;
+    let report = checked(Report::parse(Profile::AcerStock, &bytes))?;
+    checked(assembly.ingest(key, report, resolve))?;
+    let bytes = frame(&[&RATE, &COMPLETION, &COMMON])?;
+    assert_eq!(
+        assembly.ingest(
+            key,
+            checked(Report::parse(Profile::Backports, &bytes))?,
+            resolve
+        ),
+        Err(Error::Identity)
+    );
+    checked(assembly.ingest(
+        key,
+        checked(Report::parse(Profile::AcerStock, &bytes))?,
+        resolve,
+    ))?;
+    let snapshot = checked(assembly.seal(End::Complete))?;
+    assert!(snapshot.scheduler_seen);
+    assert_eq!(snapshot.users().count(), 2);
+    let metadata = snapshot
+        .users()
+        .find(|user| user.wire.tid.is_none())
+        .ok_or("metadata")?;
+    assert!(
+        metadata
+            .stock_common
+            .is_some_and(wireless_ath12k::ppdu_telemetry::StockUserCommon::deferred_response)
+    );
+    assert!(metadata.stock_ack.is_some());
+    let traffic = snapshot
+        .users()
+        .find(|user| user.wire == FIRST.into())
+        .ok_or("traffic")?;
+    assert!(traffic.rate.is_some() && traffic.completion.is_some());
+    assert!(traffic.ack_ba.is_none() && traffic.stock_ack.is_none());
+    assert_eq!(checked(snapshot.counts(FIRST, POLICY))?, Counts::default());
     Ok(())
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Checked HTT PPDU report framing, typed statistics and bounded correlation.
 //!
-//! The known wire profile is the packed ath12k HTT layout. An original report
+//! Profiles are selected by the qualified firmware owner. An original report
 //! is not a packet completion, and no TLV authorizes retirement or TX credits.
 
 use crate::transport::Radio;
@@ -13,6 +13,26 @@ use wireless_mac80211::{
 
 /// Target-to-host PPDU statistics indication.
 pub const MESSAGE: u8 = 0x1d;
+
+/// Explicit HTT producer/consumer wire profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Profile {
+    /// Packed backports-7.2 declarations.
+    Backports,
+    /// Acer stock 006/055/067 host consumer layout; producer capture pending.
+    AcerStock,
+}
+
+impl Profile {
+    /// Normalize a report header identifier according to the selected profile.
+    #[must_use = "correlate only within the selected PPDU number space"]
+    pub const fn ppdu(self, raw: u32) -> u32 {
+        match self {
+            Self::Backports => raw,
+            Self::AcerStock => raw & 0x00ff_ffff,
+        }
+    }
+}
 
 /// Invalid wire data or correlation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,7 +63,7 @@ pub enum Error {
 pub struct Header {
     /// Complete original first word, including reserved bits.
     pub info: u32,
-    /// Original firmware PPDU identifier.
+    /// Original firmware PPDU word, including profile-specific upper bits.
     pub ppdu: u32,
     /// Report timestamp in documented microsecond units.
     pub timestamp_us: u32,
@@ -91,7 +111,9 @@ impl Tlv<'_> {
 /// A structurally checked original report, including unparsed trailing bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Report<'a> {
+    profile: Profile,
     header: Header,
+    marker_tail: &'a [u8],
     payload: &'a [u8],
     trailing: &'a [u8],
 }
@@ -119,7 +141,7 @@ impl<'a> Report<'a> {
     ///
     /// # Errors
     /// Wrong message ID, truncated framing or undersized known records.
-    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+    pub fn parse(profile: Profile, bytes: &'a [u8]) -> Result<Self, Error> {
         let (prefix, tail) = bytes.split_first_chunk::<16>().ok_or(Error::Truncated)?;
         if prefix[0] != MESSAGE {
             return Err(Error::Message);
@@ -136,14 +158,33 @@ impl<'a> Report<'a> {
         let mut rest = payload;
         while !rest.is_empty() {
             let (tlv, next) = split(rest)?;
-            decode(tlv)?;
+            if profile == Profile::AcerStock && tlv.value.is_empty() {
+                break;
+            }
+            decode(profile, tlv)?;
             rest = next;
         }
+        let (payload, marker_tail) = payload.split_at(payload.len() - rest.len());
         Ok(Self {
+            profile,
             header,
+            marker_tail,
             payload,
             trailing,
         })
+    }
+
+    /// Selected producer/consumer profile.
+    #[must_use = "retain the explicit wire profile"]
+    pub const fn profile(self) -> Profile {
+        self.profile
+    }
+
+    /// Stock zero-length TLV marker and remaining declared bytes.
+    /// This stops the fragment iterator, not the PPDU lifetime.
+    #[must_use = "retain unparsed marker bytes"]
+    pub const fn marker_tail(self) -> &'a [u8] {
+        self.marker_tail
     }
 
     /// Original firmware report header.
@@ -161,23 +202,23 @@ impl<'a> Report<'a> {
     /// Iterate validated records with their full original TLV bytes.
     #[must_use = "consume the validated original report"]
     pub const fn iter(self) -> Iter<'a> {
-        Iter(self.payload)
+        Iter(self.profile, self.payload)
     }
 }
 
 /// Iterator over the validated original HTT TLV sequence.
 #[derive(Clone, Debug)]
-pub struct Iter<'a>(&'a [u8]);
+pub struct Iter<'a>(Profile, &'a [u8]);
 
 impl<'a> Iterator for Iter<'a> {
     type Item = Record<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (tlv, rest) = split(self.0).ok()?;
-        self.0 = rest;
+        let (tlv, rest) = split(self.1).ok()?;
+        self.1 = rest;
         Some(Record {
             tlv,
-            value: decode(tlv).ok()?,
+            value: decode(self.0, tlv).ok()?,
         })
     }
 }
@@ -229,6 +270,83 @@ impl Common {
     pub const fn bandwidth_code(self) -> u8 {
         ((self.flags >> 16) & 15) as u8
     }
+}
+
+/// Stock common record fields directly observed in the host consumer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StockCommon {
+    /// First payload word; not used as an identity by the observed consumer.
+    pub first_word: u32,
+    /// Scheduler command ID.
+    pub schedule: u16,
+    /// Reported user count.
+    pub users: u8,
+    /// Original frame classification and other flags.
+    pub flags: u32,
+    /// Frame exchange sequence duration.
+    pub fes_us: u32,
+    /// Low half of the start timestamp.
+    pub start_low: u32,
+    /// High half if physically present in the report.
+    pub start_high: Option<u32>,
+    /// Original PHY mode.
+    pub phy_mode: u16,
+    /// Reported bandwidth in MHz.
+    pub bandwidth_mhz: u16,
+}
+
+impl StockCommon {
+    /// Full reported start timestamp, without inventing a missing high half.
+    #[must_use = "retain missing timestamp evidence"]
+    pub const fn start(self) -> Option<u64> {
+        match self.start_high {
+            Some(high) => Some((high as u64) << 32 | self.start_low as u64),
+            None => None,
+        }
+    }
+}
+
+/// Stock user-common metadata is peer-specific, not assigned a synthetic TID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StockUserCommon {
+    /// Firmware peer number.
+    pub peer: u16,
+    /// Firmware vdev selector.
+    pub vdev: u8,
+    /// Original flags word.
+    pub flags: u32,
+    /// Reported frame control.
+    pub frame_control: u16,
+    /// Original upper half of the frame control word.
+    pub header_high: u16,
+}
+
+impl StockUserCommon {
+    /// The bit that activates deferred/BAR handling in the stock consumer.
+    #[must_use = "do not qualify deferred responses as direct accounting"]
+    pub const fn deferred_response(self) -> bool {
+        self.flags & (1 << 14) != 0
+    }
+}
+
+/// Stock ACK/BA evidence. No TID or referenced PPDU semantics are assumed
+/// for the fields not consumed by the observed stock handler.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StockAck {
+    /// Original first word.
+    pub first_word: u32,
+    /// Firmware peer number.
+    pub peer: u16,
+    /// Original MPDU/MSDU and other flags.
+    pub info: u32,
+    /// Reported MPDU count.
+    pub mpdus: u16,
+    /// Reported MSDU count.
+    pub msdus: u16,
+    /// Original sequence field at payload offset 14.
+    pub sequence: u16,
+    /// Reported successful bytes.
+    pub success_bytes: u32,
 }
 
 /// Original peer and TID selector. Raw traffic codes are retained.
@@ -337,19 +455,21 @@ impl Ru {
 /// One user-rate TLV, with response fields kept independently raw.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UserRate {
+    /// Explicit profile of the original rate record.
+    pub profile: Profile,
     /// Original firmware peer/TID.
     pub user: PeerTid,
     /// Original user-position and MU-group word.
     pub info0: u32,
-    /// Transmit RU indices.
+    /// Raw transmit RU field halves; stock indexed encoding is not a range.
     pub ru: Ru,
-    /// Response RU indices, not valid for all response types.
+    /// Raw response RU halves; interpretation qualified only for backports.
     pub response_ru: Ru,
     /// Original PPDU type and response validity word.
     pub info1: u32,
     /// Transmit rate flags.
     pub rate: RateFlags,
-    /// Response rate flags; only qualified for an actual uplink response.
+    /// Raw response flags; stock interpretation is unqualified.
     pub response_rate: RateFlags,
 }
 
@@ -374,8 +494,29 @@ impl UserRate {
 
     /// Firmware response-type validity bit; not itself an ACK or rate.
     #[must_use = "do not infer a response from unqualified fields"]
-    pub const fn response_type_valid(self) -> bool {
-        self.info1 & 1 != 0
+    pub const fn response_type_valid(self) -> Option<bool> {
+        match self.profile {
+            Profile::Backports => Some(self.info1 & 1 != 0),
+            Profile::AcerStock => None,
+        }
+    }
+
+    /// Stock RU encoding selector (zero means inclusive range).
+    #[must_use = "do not interpret indexed allocations as ranges"]
+    pub const fn stock_ru_encoding(self) -> Option<u8> {
+        match self.profile {
+            Profile::AcerStock => Some(((self.info0 >> 12) & 15) as u8),
+            Profile::Backports => None,
+        }
+    }
+
+    /// Reported RU range only when the wire encoding is a range.
+    #[must_use = "reject unknown or indexed RU encodings"]
+    pub const fn ru_range(self) -> Option<Ru> {
+        match self.stock_ru_encoding() {
+            None | Some(0) => Some(self.ru),
+            Some(_) => None,
+        }
     }
 }
 
@@ -403,8 +544,8 @@ pub struct Completion {
     pub user: PeerTid,
     /// Completion status.
     pub status: Status,
-    /// Last ACK RSSI field, documented dB above noise floor, not dBm.
-    pub ack_rssi_above_noise: u32,
+    /// Raw ACK RSSI; documented above noise in backports, stock calibration pending.
+    pub ack_rssi_raw: u32,
     /// Reported MPDUs tried.
     pub tried: u16,
     /// Reported MPDUs successful.
@@ -466,13 +607,21 @@ pub struct AckBa {
 pub enum Value {
     /// Common timing and scheduler context.
     Common(Common),
+    /// Stock common fields.
+    StockCommon(StockCommon),
+    /// Stock peer metadata, independent of traffic class.
+    StockUserCommon(StockUserCommon),
+    /// Stock aggregate ACK/BA fields without an inferred association.
+    StockAck(StockAck),
+    /// Stock scheduler-status record observed; payload semantics unknown.
+    SchedulerStatus,
     /// Per-user rate.
     Rate(UserRate),
     /// Per-user completion.
     Completion(Completion),
     /// Per-user ACK/BA summary.
     AckBa(AckBa),
-    /// No qualified typed layout, including user-common and scheduler-status.
+    /// No qualified typed layout for the selected profile.
     Opaque,
 }
 
@@ -485,7 +634,79 @@ pub struct Record<'a> {
     pub value: Value,
 }
 
-fn decode(tlv: Tlv<'_>) -> Result<Value, Error> {
+fn decode(profile: Profile, tlv: Tlv<'_>) -> Result<Value, Error> {
+    if profile == Profile::AcerStock {
+        return decode_stock(tlv);
+    }
+    decode_backports(tlv)
+}
+
+fn decode_stock(tlv: Tlv<'_>) -> Result<Value, Error> {
+    let bytes = tlv.value;
+    let len = bytes.len();
+    let value = match tlv.tag() {
+        0 if (36..=76).contains(&len) => {
+            let second = word(bytes, 4)?;
+            let phy = word(bytes, 32)?;
+            Value::StockCommon(StockCommon {
+                first_word: word(bytes, 0)?,
+                schedule: (second & 0xffff) as u16,
+                users: (second >> 24) as u8,
+                flags: word(bytes, 8)?,
+                fes_us: word(bytes, 16)?,
+                start_low: word(bytes, 28)?,
+                start_high: word(bytes, 52).ok(),
+                phy_mode: (phy & 0xffff) as u16,
+                bandwidth_mhz: (phy >> 16) as u16,
+            })
+        }
+        1 if (12..=64).contains(&len) => {
+            let first = word(bytes, 0)?;
+            let header = word(bytes, 8)?;
+            Value::StockUserCommon(StockUserCommon {
+                peer: (first >> 16) as u16,
+                vdev: ((first >> 8) & 255) as u8,
+                flags: word(bytes, 4)?,
+                frame_control: (header & 0xffff) as u16,
+                header_high: (header >> 16) as u16,
+            })
+        }
+        // The observed prefix accesses agree with these layouts. Preserve
+        // the complete original value, including any extension, in Record.
+        2 if (28..=32).contains(&len) => {
+            let Value::Rate(mut rate) = decode_backports(Tlv {
+                value: &bytes[..28],
+                ..tlv
+            })?
+            else {
+                return Err(Error::RecordLength(2));
+            };
+            rate.profile = Profile::AcerStock;
+            Value::Rate(rate)
+        }
+        6 if (16..=88).contains(&len) => decode_backports(Tlv {
+            value: &bytes[..16],
+            ..tlv
+        })?,
+        9 if len == 20 => {
+            let info = word(bytes, 8)?;
+            Value::StockAck(StockAck {
+                first_word: word(bytes, 0)?,
+                peer: (word(bytes, 4)? & 0xffff) as u16,
+                info,
+                mpdus: (info & 511) as u16,
+                msdus: ((info >> 9) & 0xffff) as u16,
+                sequence: (word(bytes, 12)? >> 16) as u16,
+                success_bytes: word(bytes, 16)?,
+            })
+        }
+        5 => Value::SchedulerStatus,
+        _ => Value::Opaque,
+    };
+    Ok(value)
+}
+
+fn decode_backports(tlv: Tlv<'_>) -> Result<Value, Error> {
     let bytes = tlv.value;
     let expected = match tlv.tag() {
         0 => 36,
@@ -523,6 +744,7 @@ fn decode(tlv: Tlv<'_>) -> Result<Value, Error> {
             })
         }
         2 => Value::Rate(UserRate {
+            profile: Profile::Backports,
             user: PeerTid {
                 peer: (first >> 16) as u16,
                 tid: (first & 255) as u8,
@@ -553,7 +775,7 @@ fn decode(tlv: Tlv<'_>) -> Result<Value, Error> {
                 4 => Status::Abort,
                 other => Status::Unknown(other),
             },
-            ack_rssi_above_noise: second,
+            ack_rssi_raw: second,
             tried: (third & 0xffff) as u16,
             succeeded: (third >> 16) as u16,
             flags: fourth,
@@ -582,21 +804,44 @@ fn decode(tlv: Tlv<'_>) -> Result<Value, Error> {
 /// fragments. Neither an unextended timestamp nor a peer number is sufficient.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Key {
+    /// Exact selected wire profile.
+    pub profile: Profile,
     /// Actual ingress boot and physical radio.
     pub ingress: Radio,
     /// Firmware local MAC selector.
     pub mac: u8,
-    /// Original firmware PPDU number.
+    /// Profile-normalized firmware PPDU number.
     pub ppdu: u32,
     /// Host-owned unique PPDU occurrence within this producer.
     pub occurrence: NonZeroU64,
 }
 
 impl Key {
-    fn matches(self, header: Header) -> bool {
-        self.mac == header.mac()
+    fn matches(self, report: Report<'_>) -> bool {
+        let header = report.header();
+        self.profile == report.profile()
+            && self.mac == header.mac()
             && self.ingress.firmware_pdev == u32::from(header.pdev())
-            && self.ppdu == header.ppdu
+            && self.ppdu == self.profile.ppdu(header.ppdu)
+    }
+}
+
+/// Original peer and optional traffic identity. Peer-only observations are
+/// stored separately, never attributed to a guessed TID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UserKey {
+    /// Firmware peer selector.
+    pub peer: u16,
+    /// Traffic selector only when established by the wire record.
+    pub tid: Option<u8>,
+}
+
+impl From<PeerTid> for UserKey {
+    fn from(value: PeerTid) -> Self {
+        Self {
+            peer: value.peer,
+            tid: Some(value.tid),
+        }
     }
 }
 
@@ -604,9 +849,13 @@ impl Key {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct User {
     /// Firmware peer and traffic selector.
-    pub wire: PeerTid,
+    pub wire: UserKey,
     /// Exact resolved association/link incarnation.
     pub scope: Scope,
+    /// Original stock peer metadata, if present.
+    pub stock_common: Option<StockUserCommon>,
+    /// Original stock ACK/BA data, with unqualified TID/PPDU association.
+    pub stock_ack: Option<StockAck>,
     /// Original user rate report, if present.
     pub rate: Option<UserRate>,
     /// Original completion record, if present.
@@ -654,6 +903,10 @@ pub struct Snapshot<'a> {
     pub end: End,
     /// Original common report, if observed.
     pub common: Option<Common>,
+    /// Stock common record, if observed.
+    pub stock_common: Option<StockCommon>,
+    /// Stock scheduler marker observed, not a seal condition.
+    pub scheduler_seen: bool,
     /// At least one record has no qualified typed layout.
     pub opaque: bool,
     users: &'a [Slot],
@@ -671,6 +924,9 @@ impl Snapshot<'_> {
     /// interprets retry nibbles as unique MPDUs, or apportions common FES
     /// duration across users. Missing metrics remain absent.
     ///
+    /// Stock consumer-derived evidence remains diagnostic until producer
+    /// semantics and delayed association are qualified.
+    ///
     /// The caller must ingest the resulting aggregate window at most once
     /// through the shared estimator under its original source identity.
     ///
@@ -679,9 +935,11 @@ impl Snapshot<'_> {
     pub fn counts(&self, user: PeerTid, policy: DirectAccounting) -> Result<Counts, Error> {
         let user = self
             .users()
-            .find(|candidate| candidate.wire == user)
+            .find(|candidate| candidate.wire == user.into())
             .ok_or(Error::Identity)?;
-        if self.end != End::Complete {
+        if self.end != End::Complete || self.key.profile == Profile::AcerStock {
+            // Stock accounting and delayed response correlation require
+            // actual producer qualification, not only consumer offsets.
             return Ok(Counts::default());
         }
         let mut counts = Counts::default();
@@ -721,6 +979,8 @@ pub struct Assembly<'a> {
     key: Key,
     scope: Scope,
     common: Option<Common>,
+    stock_common: Option<StockCommon>,
+    scheduler_seen: bool,
     opaque: bool,
     sealed: bool,
     users: &'a mut [Slot],
@@ -735,7 +995,7 @@ fn merge<T: Copy + Eq>(slot: &mut Option<T>, value: T) -> Result<(), Error> {
     Ok(())
 }
 
-fn find_user(slots: &mut [Slot], wire: PeerTid, scope: Scope) -> Result<&mut User, Error> {
+fn find_user(slots: &mut [Slot], wire: UserKey, scope: Scope) -> Result<&mut User, Error> {
     // All TIDs of one original firmware peer must resolve to one exact
     // link incarnation, and aliases must not duplicate the same evidence.
     for slot in slots.iter() {
@@ -758,6 +1018,8 @@ fn find_user(slots: &mut [Slot], wire: PeerTid, scope: Scope) -> Result<&mut Use
         empty.0 = Some(User {
             wire,
             scope,
+            stock_common: None,
+            stock_ack: None,
             rate: None,
             completion: None,
             ack_ba: None,
@@ -779,7 +1041,8 @@ impl<'a> Assembly<'a> {
         users: &'a mut [Slot],
         scratch: &'a mut [Slot],
     ) -> Result<Self, Error> {
-        if key.mac > 3
+        if key.ppdu != key.profile.ppdu(key.ppdu)
+            || key.mac > 3
             || key.ingress.firmware_pdev > 3
             || scope.interface.is_some()
             || scope.link.is_some()
@@ -796,6 +1059,8 @@ impl<'a> Assembly<'a> {
             key,
             scope,
             common: None,
+            stock_common: None,
+            scheduler_seen: false,
             opaque: false,
             sealed: false,
             users,
@@ -819,16 +1084,18 @@ impl<'a> Assembly<'a> {
         &mut self,
         key: Key,
         report: Report<'_>,
-        mut resolve: impl FnMut(PeerTid) -> Option<Scope>,
+        mut resolve: impl FnMut(UserKey) -> Option<Scope>,
     ) -> Result<(), Error> {
         if self.sealed {
             return Err(Error::Sealed);
         }
-        if self.key != key || !key.matches(report.header()) {
+        if self.key != key || !key.matches(report) {
             return Err(Error::Identity);
         }
         self.scratch.copy_from_slice(self.users);
         let mut common = self.common;
+        let mut stock_common = self.stock_common;
+        let mut scheduler_seen = self.scheduler_seen;
         let mut opaque = self.opaque;
         for record in report.iter() {
             let wire = match record.value {
@@ -843,13 +1110,29 @@ impl<'a> Assembly<'a> {
                     opaque = true;
                     continue;
                 }
-                Value::Rate(value) => value.user,
-                Value::Completion(value) => value.user,
+                Value::StockCommon(value) => {
+                    merge(&mut stock_common, value)?;
+                    continue;
+                }
+                Value::SchedulerStatus => {
+                    scheduler_seen = true;
+                    continue;
+                }
+                Value::StockUserCommon(value) => UserKey {
+                    peer: value.peer,
+                    tid: None,
+                },
+                Value::StockAck(value) => UserKey {
+                    peer: value.peer,
+                    tid: None,
+                },
+                Value::Rate(value) => value.user.into(),
+                Value::Completion(value) => value.user.into(),
                 Value::AckBa(value) => {
                     if value.ppdu != key.ppdu {
                         return Err(Error::ForeignAck);
                     }
-                    value.user
+                    value.user.into()
                 }
             };
             let scope = resolve(wire).ok_or(Error::Identity)?;
@@ -866,11 +1149,20 @@ impl<'a> Assembly<'a> {
                 Value::Rate(value) => merge(&mut user.rate, value)?,
                 Value::Completion(value) => merge(&mut user.completion, value)?,
                 Value::AckBa(value) => merge(&mut user.ack_ba, value)?,
-                Value::Common(_) | Value::Opaque => return Err(Error::Identity),
+                Value::StockUserCommon(value) => merge(&mut user.stock_common, value)?,
+                Value::StockAck(value) => merge(&mut user.stock_ack, value)?,
+                Value::Common(_)
+                | Value::StockCommon(_)
+                | Value::SchedulerStatus
+                | Value::Opaque => {
+                    return Err(Error::Identity);
+                }
             }
         }
         self.users.copy_from_slice(self.scratch);
         self.common = common;
+        self.stock_common = stock_common;
+        self.scheduler_seen = scheduler_seen;
         self.opaque = opaque;
         Ok(())
     }
@@ -889,6 +1181,8 @@ impl<'a> Assembly<'a> {
             key: self.key,
             end,
             common: self.common,
+            stock_common: self.stock_common,
+            scheduler_seen: self.scheduler_seen,
             opaque: self.opaque,
             users: self.users,
         })
