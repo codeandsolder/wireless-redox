@@ -10,17 +10,20 @@
 use core::num::{NonZeroU32, NonZeroUsize};
 use kernel::{prelude::*, sync::Arc};
 use wireless_cfg80211::{
-    dispatch,
-    inventory::{InterfaceId, ProfileSource, Registry},
+    dispatch::{self, Socket, operations::InterfaceConfig, owners},
+    inventory::{InterfaceId, ProfileSource, Registry, WiphyId, capability::Role},
+    regulatory as rf,
 };
 
 use super::{
     genl::Net,
     mt7925_driver::{DeviceRetirement, Frontend, Port},
-    mt7925_interface::{NativeInstall, NativeInterface},
+    mt7925_interface::{InstallFailure, NativeInstall, NativeInterface},
+    mt7925_wiphy::Published,
     native_netdev::{self, Registered},
     netdev::{Endpoint, Transmit},
     production_core::native_wiphy,
+    production_station::{Datapath, StationOwner},
 };
 
 /// Configures only host storage. MAC, role, namespace, parent and WDEV
@@ -39,15 +42,24 @@ pub(crate) struct Child<P: Frontend, T: Transmit> {
     // Drop explicitly closes host producers before the firmware owner.
     netdev: Option<Registered<T>>,
     firmware: NativeInterface<P>,
+    socket_owner: Option<Socket>,
 }
 
 impl<P: Frontend, T: Transmit> Child<P, T> {
     /// Program the original reserved shared interface, outside Core.
-    pub(crate) fn install(port: Arc<Port<P>>, request: NativeInstall) -> Result<Self> {
-        Ok(Self {
+    pub(crate) fn install(
+        port: Arc<Port<P>>,
+        request: NativeInstall,
+    ) -> core::result::Result<Self, InstallFailure<Self>> {
+        let owner = |firmware| Self {
             netdev: None,
-            firmware: NativeInterface::install(port, request)?,
-        })
+            firmware,
+            socket_owner: None,
+        };
+        match NativeInterface::install(port, request) {
+            Ok(firmware) => Ok(owner(firmware)),
+            Err(error) => Err(error.map(owner)),
+        }
     }
 
     pub(crate) fn firmware(&self) -> &NativeInterface<P> {
@@ -114,6 +126,14 @@ impl<P: Frontend, T: Transmit> Child<P, T> {
             .publish(registry)
     }
 
+    pub(crate) fn name(&self) -> Option<[u8; 16]> {
+        self.netdev.as_ref().map(Registered::name)
+    }
+
+    pub(crate) const fn socket_owner(&self) -> Option<Socket> {
+        self.socket_owner
+    }
+
     pub(crate) fn ifindex(&self) -> Option<NonZeroU32> {
         self.netdev.as_ref().map(Registered::ifindex)
     }
@@ -156,10 +176,7 @@ impl<P: Frontend, T: Transmit> Child<P, T> {
     /// The PCI entry gate is already closed and the native graph no longer
     /// exists. Only the exact original device retirement authorizes dropping
     /// its firmware identity. Never unregister a still-live endpoint here.
-    pub(crate) fn release_device(
-        &mut self,
-        retired: &DeviceRetirement<'_, P>,
-    ) -> Result {
+    pub(crate) fn release_device(&mut self, retired: &DeviceRetirement<'_, P>) -> Result {
         if self.netdev.is_some() {
             return Err(EBUSY);
         }
@@ -172,5 +189,278 @@ impl<P: Frontend, T: Transmit> Drop for Child<P, T> {
         self.close_host();
         // The firmware owner retains ambiguous retirement and faults the
         // live Port; on unbind the closed binding owns complete retirement.
+    }
+}
+
+fn dispatch_error(error: Error) -> dispatch::Error {
+    dispatch::Error::platform(error.to_errno())
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CreationPhase {
+    Reserved,
+    Clean,
+    Retained,
+    Ready,
+    Published,
+    Cancelled,
+}
+
+/// The original NEW_INTERFACE work receipt. Retain this receipt in the
+/// command owner until publication or explicit rollback; failed MCU
+/// programming never silently frees a shared identity while a native WCID
+/// could still exist. A device-level fault may retain the native prefix
+/// without a complete interface Config in the original Port itself.
+pub(crate) struct Creation<P: Frontend, T: Transmit> {
+    port: Arc<Port<P>>,
+    net: Net,
+    id: InterfaceId,
+    name: [u8; 16],
+    socket_owner: Option<Socket>,
+    request: Option<NativeInstall>,
+    child: Option<Child<P, T>>,
+    station: Option<KBox<StationOwner>>,
+    phase: CreationPhase,
+}
+
+impl<P: Frontend, T: Transmit> Creation<P, T> {
+    /// Reserve while Core is locked, from the actual boot-derived profile.
+    /// The caller retains the original work credit, including the socket
+    /// owner, so a close during external work prevents its publication.
+    #[inline(never)]
+    pub(crate) fn reserve<I: ProfileSource>(
+        registry: &mut Registry<'_, I>,
+        wiphy: WiphyId,
+        profile: &Published,
+        port: Arc<Port<P>>,
+        net: Net,
+        socket: Socket,
+        config: InterfaceConfig<'_>,
+    ) -> dispatch::Result<Self> {
+        if profile.epoch() != port.epoch() || net.id() != socket.namespace {
+            return Err(dispatch::Error::STALE);
+        }
+        // Only the station interface and one physical radio are presently
+        // implemented by this frontend. Never accept ignored role options.
+        if config.role != Role::Station
+            || config.four_addr == Some(true)
+            || config.monitor_flags.is_some()
+            || config.mesh_id.is_some()
+            || config.radio_mask.is_some_and(|mask| mask & !1 != 0)
+        {
+            return Err(dispatch::Error::UNSUPPORTED);
+        }
+        let bytes = config.name.ok_or(dispatch::Error::INVALID)?;
+        let mut name = [0; 16];
+        if bytes.is_empty() || bytes.len() >= name.len() || bytes.contains(&0) {
+            return Err(dispatch::Error::INVALID);
+        }
+        name.get_mut(..bytes.len())
+            .ok_or(dispatch::Error::INVALID)?
+            .copy_from_slice(bytes);
+        let id = owners::reserve_interface(
+            registry,
+            socket,
+            wiphy,
+            config,
+            port.epoch().device,
+            config.address.unwrap_or_else(|| profile.hardware().mac()),
+        )?;
+        let request = match NativeInstall::prepare(registry, net.id(), id, port.epoch()) {
+            Ok(request) => request,
+            Err(error) => {
+                registry.cancel_interface(id)?;
+                return Err(dispatch_error(error));
+            }
+        };
+        Ok(Self {
+            port,
+            net,
+            id,
+            name,
+            socket_owner: config.socket_owner.then_some(socket),
+            request: Some(request),
+            child: None,
+            station: None,
+            phase: CreationPhase::Reserved,
+        })
+    }
+
+    pub(crate) const fn id(&self) -> InterfaceId {
+        self.id
+    }
+
+    pub(crate) const fn socket_owner(&self) -> Option<Socket> {
+        self.socket_owner
+    }
+
+    /// The caller holds the original physical parent and work credit.
+    /// No Core, RTNL, Port or endpoint locks may span this operation.
+    ///
+    /// # Safety
+    /// The supplied Linux PHY, notifier, TX and admin callbacks are the
+    /// actual frontend's owners and remain valid until joined at teardown.
+    #[inline(never)]
+    pub(crate) unsafe fn execute(
+        &mut self,
+        notifier: Arc<native_netdev::Notifier>,
+        phy: Arc<native_wiphy::Registered>,
+        capacity: NonZeroUsize,
+        budget: NonZeroUsize,
+        timing: wireless_mac80211::mlme::Timing,
+        tx: T,
+        control: Arc<dyn native_netdev::Control>,
+    ) -> Result {
+        if self.phase != CreationPhase::Reserved || phy.id() != self.id.wiphy() {
+            return Err(EBUSY);
+        }
+        let request = self.request.take().ok_or(EINVAL)?;
+        self.phase = CreationPhase::Retained;
+        let mut child = match Child::install(self.port.clone(), request) {
+            Ok(child) => child,
+            Err(InstallFailure::Clean(error)) => {
+                self.phase = CreationPhase::Clean;
+                return Err(error);
+            }
+            Err(InstallFailure::Retained(error, child)) => {
+                self.child = child;
+                return Err(error);
+            }
+        };
+        child.socket_owner = self.socket_owner;
+        self.child = Some(child);
+        let child = self.child.as_mut().ok_or(EIO)?;
+        let physical = child.firmware().station().ok_or(EIO)?;
+        self.station = Some(StationOwner::allocate(
+            self.id,
+            physical,
+            self.net.clone(),
+            timing,
+        )?);
+        let end = self.name.iter().position(|byte| *byte == 0).ok_or(EINVAL)?;
+        let name =
+            CStr::from_bytes_with_nul(self.name.get(..=end).ok_or(EINVAL)?).map_err(|_| EINVAL)?;
+        // SAFETY: private child, exact original registration and parent,
+        // outside all owner locks as required by the caller.
+        unsafe {
+            child.register(
+                notifier,
+                &self.net,
+                phy,
+                Host {
+                    name,
+                    capacity,
+                    budget,
+                },
+                tx,
+                control,
+            )
+        }?;
+        self.phase = CreationPhase::Ready;
+        Ok(())
+    }
+
+    /// Join the actual endpoint and station together under Core. The
+    /// original live frontend's reserved child slot must be available and
+    /// the work/socket incarnation still accepted by the command owner.
+    /// No failing allocation or firmware call follows inventory publication.
+    pub(crate) fn publish<I: ProfileSource, R: rf::PolicyProvider>(
+        &mut self,
+        registry: &mut Registry<'_, I>,
+        datapath: &mut Datapath<R>,
+    ) -> dispatch::Result<Child<P, T>> {
+        if self.phase != CreationPhase::Ready {
+            return Err(dispatch::Error::STALE);
+        }
+        let child = self.child.take().ok_or(dispatch::Error::STALE)?;
+        match datapath.publish_station(registry, &child, &mut self.station) {
+            Ok(()) => {
+                self.phase = CreationPhase::Published;
+                Ok(child)
+            }
+            Err(error) => {
+                self.child = Some(child);
+                Err(error)
+            }
+        }
+    }
+
+    /// Join Linux producers outside Core, including a failed private
+    /// registration. No firmware deletion or WCID reuse is implied.
+    pub(crate) fn close_host(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            child.close_host();
+        }
+    }
+
+    /// Start deletion of the original unpublished firmware owner. There
+    /// are no published MLME/peer/scheduler owners on this path.
+    /// Execute outside all owner locks. A prefix without a complete Config
+    /// must instead be retired with the original whole-device proof.
+    pub(crate) fn retire_private(&mut self) -> Result {
+        if !matches!(self.phase, CreationPhase::Retained | CreationPhase::Ready) {
+            return Err(EBUSY);
+        }
+        self.phase = CreationPhase::Retained;
+        let child = self.child.as_mut().ok_or(EBUSY)?;
+        // SAFETY: unpublished station was never inserted into Datapath;
+        // Child::retire joins the exact private host endpoint first.
+        unsafe { child.retire() }
+    }
+
+    /// # Safety
+    /// The actual deletion of this private WCID has been acknowledged and
+    /// its physical old-event fence completed. Call outside owner locks.
+    pub(crate) unsafe fn release_private_after_fence(&mut self) -> Result {
+        if self.phase != CreationPhase::Retained {
+            return Err(EBUSY);
+        }
+        let child = self.child.as_mut().ok_or(EBUSY)?;
+        // SAFETY: caller provides the exact original WCID fence.
+        unsafe { child.release_after_fence() }?;
+        drop(self.child.take());
+        drop(self.station.take());
+        self.phase = CreationPhase::Clean;
+        Ok(())
+    }
+
+    /// Release any unpublished owner after exact whole-device retirement.
+    /// Host must already be joined. Call outside owner locks.
+    pub(crate) fn release_device(&mut self, retired: &DeviceRetirement<'_, P>) -> Result {
+        if !retired.matches(&self.port)
+            || matches!(
+                self.phase,
+                CreationPhase::Published | CreationPhase::Cancelled
+            )
+        {
+            return Err(EINVAL);
+        }
+        if let Some(child) = self.child.as_mut() {
+            child.release_device(retired)?;
+        }
+        drop(self.child.take());
+        drop(self.station.take());
+        self.request = None;
+        self.phase = CreationPhase::Clean;
+        Ok(())
+    }
+
+    /// Cancel only an unstarted or fully released reservation under Core.
+    /// No physical owner is dropped here and ambiguous prefixes are not
+    /// treated as successful rollback.
+    pub(crate) fn cancel<I: ProfileSource>(
+        &mut self,
+        registry: &mut Registry<'_, I>,
+    ) -> dispatch::Result<()> {
+        if !matches!(self.phase, CreationPhase::Reserved | CreationPhase::Clean)
+            || self.child.is_some()
+            || self.station.is_some()
+        {
+            return Err(dispatch::Error::BUSY);
+        }
+        registry.cancel_interface(self.id)?;
+        self.request = None;
+        self.phase = CreationPhase::Cancelled;
+        Ok(())
     }
 }

@@ -5,7 +5,11 @@
 
 use core::num::NonZeroUsize;
 use kernel::{device::Core as DeviceCore, pci, prelude::*, sync::Arc};
-use wireless_cfg80211::{endpoint::Activation, inventory::{ProfileSource, WiphyId, Radio, Profile, capability::Combination}, regulatory as rf};
+use wireless_cfg80211::{
+    endpoint::Activation,
+    inventory::{Profile, ProfileSource, Radio, WiphyId, capability::Combination},
+    regulatory as rf,
+};
 use wireless_mt7925::{session::Epoch, tx_admission::InterfaceRoute};
 
 use super::{
@@ -79,11 +83,18 @@ impl super::production_status::Signals for Signals {
     fn fault(&self, _: wireless_mt7925::status::Error) {}
     fn lost(&self, _: wireless_cfg80211::dispatch::Error) {}
 }
-type CoreSink = super::production_status::CoreSink<CompositeProfile, CompositeFrontend, (), RfPolicy, Signals>;
+type CoreSink =
+    super::production_status::CoreSink<CompositeProfile, CompositeFrontend, (), RfPolicy, Signals>;
 type Sink = Arc<CoreSink>;
 type Status = Arc<terminal::Deferred<Sink>>;
-type RxReceiver =
-    super::production_rx::Receiver<CompositeProfile, CompositeFrontend, (), RfPolicy, Endpoint, Diagnostic>;
+type RxReceiver = super::production_rx::Receiver<
+    CompositeProfile,
+    CompositeFrontend,
+    (),
+    RfPolicy,
+    Endpoint,
+    Diagnostic,
+>;
 impl super::production_rx::Observer for Diagnostic {
     fn data_result(
         &self,
@@ -148,7 +159,8 @@ unsafe impl Frontend for PciFrontend {
 // Force code generation through the concrete shared owner, not a bespoke
 // diagnostic implementation of the packet scheduler.
 type Pump = pump::Pump<PciFrontend, CompositeProfile, CompositeFrontend, (), Shared, Sink>;
-type Endpoint = pump::EndpointTx<PciFrontend, CompositeProfile, CompositeFrontend, (), Shared, Sink>;
+type Endpoint =
+    pump::EndpointTx<PciFrontend, CompositeProfile, CompositeFrontend, (), Shared, Sink>;
 
 #[used]
 static ALLOCATE: fn(
@@ -216,9 +228,45 @@ static ALLOCATE_DATA: fn(
     NonZeroUsize,
     NonZeroUsize,
 ) -> Result<Shared> = Shared::allocate;
+type Child = super::production_interface::Child<PciFrontend, Endpoint>;
+type Creation = super::production_interface::Creation<PciFrontend, Endpoint>;
 #[used]
-static INSERT: fn(&mut Shared, KBox<StationOwner>) -> core::result::Result<(), KBox<StationOwner>> =
-    Shared::insert;
+static RESERVE_INTERFACE: fn(
+    &mut Inv<'_>,
+    WiphyId,
+    &Published,
+    Arc<Port<PciFrontend>>,
+    Net,
+    dispatch::Socket,
+    dispatch::operations::InterfaceConfig<'_>,
+) -> DResult<Creation> = Creation::reserve;
+#[used]
+static EXECUTE_INTERFACE: unsafe fn(
+    &mut Creation,
+    Arc<super::native_netdev::Notifier>,
+    Arc<super::production_core::native_wiphy::Registered>,
+    NonZeroUsize,
+    NonZeroUsize,
+    mlme::Timing,
+    Endpoint,
+    Arc<dyn super::native_netdev::Control>,
+) -> Result = Creation::execute;
+#[used]
+static PUBLISH_INTERFACE: fn(&mut Creation, &mut Inv<'_>, &mut Shared) -> DResult<Child> =
+    Creation::publish;
+#[used]
+static CLOSE_PRIVATE_HOST: fn(&mut Creation) = Creation::close_host;
+#[used]
+static RETIRE_PRIVATE: fn(&mut Creation) -> Result = Creation::retire_private;
+#[used]
+static RELEASE_PRIVATE: unsafe fn(&mut Creation) -> Result = Creation::release_private_after_fence;
+#[used]
+static RELEASE_DEVICE: fn(
+    &mut Creation,
+    &super::mt7925_driver::DeviceRetirement<'_, PciFrontend>,
+) -> Result = Creation::release_device;
+#[used]
+static CANCEL_INTERFACE: fn(&mut Creation, &mut Inv<'_>) -> DResult<()> = Creation::cancel;
 #[used]
 static REGISTER_PEER: fn(&mut Shared, &Inv<'_>, InterfaceId) -> DResult<()> = Shared::register_peer;
 #[used]
@@ -254,7 +302,8 @@ static ENQUEUE_CONTROL: fn(
     Option<NonZeroU64>,
     station::Rejected<CpuPacket>,
 > = Shared::enqueue_control;
-type ControlWork = pump::ControlWork<PciFrontend, CompositeProfile, CompositeFrontend, (), Shared, Sink>;
+type ControlWork =
+    pump::ControlWork<PciFrontend, CompositeProfile, CompositeFrontend, (), Shared, Sink>;
 #[used]
 static RESERVE_CONTROL: fn(
     &Arc<Pump>,
@@ -263,8 +312,9 @@ static RESERVE_CONTROL: fn(
     wireless_cfg80211::runtime::production::Reservation<'_, '_, super::genl::RequestBuffer>,
 ) -> DResult<ControlWork> = Pump::reserve_control;
 #[used]
-static EXECUTE_CONTROL: fn(ControlWork) -> DResult<wireless_cfg80211::runtime::production::Response> =
-    ControlWork::execute;
+static EXECUTE_CONTROL: fn(
+    ControlWork,
+) -> DResult<wireless_cfg80211::runtime::production::Response> = ControlWork::execute;
 #[used]
 static RECEIVE: fn(
     &StationOwner,
@@ -284,7 +334,8 @@ static REMOVE: fn(&mut Shared, InterfaceId) -> DResult<KBox<StationOwner>> = Sha
 #[used]
 static SEAL_TERMINAL: fn(&Status) -> Result = terminal::Deferred::seal_join;
 
-type RxIngress = super::production_rx::Ingress<CompositeProfile, CompositeFrontend, (), RfPolicy, Endpoint>;
+type RxIngress =
+    super::production_rx::Ingress<CompositeProfile, CompositeFrontend, (), RfPolicy, Endpoint>;
 #[used]
 static RX_INGRESS: fn(
     SharedCore,

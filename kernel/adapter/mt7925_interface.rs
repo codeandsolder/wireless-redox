@@ -11,10 +11,10 @@ use wireless_cfg80211::inventory::{
     InterfaceId, InterfaceRegistration, Namespace, ProfileSource, Registry, capability::Role,
 };
 use wireless_mt7925::{
-    control::{BssState, Connection},
+    control::{self, BssState, Connection},
     interface::{self, Config, Route, ScanBinding},
     session::Epoch,
-    station::{self, Kind, Operation, Phase},
+    station::{self, Kind, Operation, Phase, Ticket},
     status::Station,
     tx_admission::InterfaceRoute,
 };
@@ -117,6 +117,25 @@ fn phase<P: Frontend>(live: &Live<'_, P>, station: Station) -> Result<Phase> {
         .map_err(|_| ENODEV)
 }
 
+/// Keep the two fixed lifecycle records in caller-owned storage. Isolate
+/// record qualification from the Port transaction's kernel stack frame.
+#[inline(never)]
+fn encode_requests<'a>(
+    registry: &station::Registry,
+    config: Config,
+    ticket: Ticket,
+    buffers: &'a mut [[u8; 36]; interface::Records::COUNT],
+) -> Result<[control::Request<'a>; interface::Records::COUNT]> {
+    let records = config
+        .records(registry, registry.target(ticket).map_err(|_| EINVAL)?)
+        .map_err(|_| EINVAL)?;
+    let [first, second] = buffers;
+    Ok([
+        records.request(registry, 0, first).map_err(|_| EINVAL)?,
+        records.request(registry, 1, second).map_err(|_| EINVAL)?,
+    ])
+}
+
 /// Use the one original command transaction and exact registry owner.
 /// Preflight/encoding errors can leave the reservation in Programming or
 /// Removing; return it to its original phase before any retry.
@@ -133,21 +152,9 @@ fn program<P: Frontend>(
         .map_err(station_error)?;
     let mut buffers = [[0; 36]; interface::Records::COUNT];
     let result = (|| {
-        let mut requests = KVVec::with_capacity(interface::Records::COUNT, GFP_KERNEL)?;
-        live.stations.encode(|registry| -> Result {
-            let records = config
-                .records(registry, registry.target(ticket).map_err(|_| EINVAL)?)
-                .map_err(|_| EINVAL)?;
-            for (index, buffer) in buffers.iter_mut().enumerate() {
-                requests.push(
-                    records
-                        .request(registry, index, buffer)
-                        .map_err(|_| EINVAL)?,
-                    GFP_KERNEL,
-                )?;
-            }
-            Ok(())
-        })?;
+        let requests = live
+            .stations
+            .encode(|registry| encode_requests(registry, config, ticket, &mut buffers))?;
         live.stations
             .program(live.context, live.engine, ticket, &requests, None)
             .map_err(station_error)
@@ -163,14 +170,46 @@ fn program<P: Frontend>(
     result
 }
 
+/// Distinguish a definite no-owner failure from an acknowledged or
+/// ambiguous firmware prefix. A retained prefix without a complete Config
+/// remains in the original PCI graph until whole-device retirement.
+pub(crate) enum InstallFailure<T> {
+    Clean(Error),
+    Retained(Error, Option<T>),
+}
+
+impl<T> From<Error> for InstallFailure<T> {
+    fn from(error: Error) -> Self {
+        Self::Clean(error)
+    }
+}
+
+impl<T> InstallFailure<T> {
+    pub(super) fn map<U>(self, convert: impl FnOnce(T) -> U) -> InstallFailure<U> {
+        match self {
+            Self::Clean(error) => InstallFailure::Clean(error),
+            Self::Retained(error, owner) => InstallFailure::Retained(error, owner.map(convert)),
+        }
+    }
+}
+
+fn failed_install<P: Frontend>(
+    live: &mut Live<'_, P>,
+    error: Error,
+    config: Option<Config>,
+) -> InstallFailure<Config> {
+    live.interface_fault(error);
+    InstallFailure::Retained(error, config)
+}
+
 fn install<P: Frontend>(
     live: &mut Live<'_, P>,
     mac: [u8; 6],
     connection: Connection,
     distinct_bmc: bool,
-) -> Result<Config> {
+) -> core::result::Result<Config, InstallFailure<Config>> {
     if !live.context.rf_allowed() || !live.context.offchannel_idle() {
-        return Err(EBUSY);
+        return Err(EBUSY.into());
     }
     live.engine.check_data_idle()?;
     let station = live.stations.reserve_interface().map_err(station_error)?;
@@ -180,16 +219,24 @@ fn install<P: Frontend>(
     {
         Ok(config) => config,
         Err(error) => {
-            live.stations.cancel(station).map_err(station_error)?;
-            return Err(route_error(error));
+            if let Err(rollback) = live.stations.cancel(station) {
+                return Err(failed_install::<P>(live, station_error(rollback), None));
+            }
+            return Err(route_error(error).into());
         }
     };
     let alias = if distinct_bmc {
         match live.stations.reserve_broadcast(station) {
             Ok(alias) => Some(alias),
             Err(error) => {
-                live.stations.cancel(station).map_err(station_error)?;
-                return Err(station_error(error));
+                if let Err(rollback) = live.stations.cancel(station) {
+                    return Err(failed_install::<P>(
+                        live,
+                        station_error(rollback),
+                        Some(config),
+                    ));
+                }
+                return Err(station_error(error).into());
             }
         }
     } else {
@@ -204,16 +251,23 @@ fn install<P: Frontend>(
         });
     if let Err(error) = result {
         if phase::<P>(live, station) == Ok(Phase::Reserved) {
-            if let Some(alias) = alias {
-                live.stations.cancel(alias).map_err(station_error)?;
+            let rollback = alias
+                .map_or(Ok(()), |alias| live.stations.cancel(alias))
+                .and_then(|()| live.stations.cancel(station));
+            match rollback {
+                Ok(()) => return Err(error.into()),
+                Err(rollback) => {
+                    return Err(failed_install::<P>(
+                        live,
+                        station_error(rollback),
+                        Some(config),
+                    ));
+                }
             }
-            live.stations.cancel(station).map_err(station_error)?;
-        } else {
-            // An acknowledged or ambiguous firmware prefix cannot be
-            // discarded simply because Linux registration will fail.
-            live.interface_fault(error);
         }
-        return Err(error);
+        // An acknowledged or ambiguous firmware prefix cannot be
+        // discarded simply because Linux registration will fail.
+        return Err(failed_install::<P>(live, error, Some(config)));
     }
     Ok(config)
 }
@@ -272,23 +326,25 @@ impl<P: Frontend> FirmwareInterface<P> {
         mac: [u8; 6],
         connection: Connection,
         distinct_bmc: bool,
-    ) -> Result<Self> {
+    ) -> core::result::Result<Self, InstallFailure<Self>> {
         let (interfaces, config) = port.with_live(|mut live| {
             let interfaces = live.context.interfaces();
             if port.epoch() != interfaces.epoch() {
                 return Err(EINVAL);
             }
-            Ok((
-                interfaces,
-                install::<P>(&mut live, mac, connection, distinct_bmc)?,
-            ))
+            let config = install::<P>(&mut live, mac, connection, distinct_bmc);
+            Ok((interfaces, config))
         })??;
-        Ok(Self {
+        let owner = |config| Self {
             port,
             interfaces,
             config: Some(config),
             route: None,
-        })
+        };
+        match config {
+            Ok(config) => Ok(owner(config)),
+            Err(error) => Err(error.map(owner)),
+        }
     }
 
     fn attach(&mut self, key: InterfaceId) -> Result {
@@ -449,23 +505,32 @@ impl<P: Frontend> NativeInterface<P> {
     /// Program and acknowledge the original interface then bind its exact
     /// WDEV incarnation. Must execute outside Core and RTNL. The reserved
     /// shared work receipt prevents retirement/reuse until this result joins.
-    pub(crate) fn install(port: Arc<Port<P>>, request: NativeInstall) -> Result<Self> {
+    pub(crate) fn install(
+        port: Arc<Port<P>>,
+        request: NativeInstall,
+    ) -> core::result::Result<Self, InstallFailure<Self>> {
         if port.epoch() != request.epoch {
-            return Err(ENODEV);
+            return Err(ENODEV.into());
         }
-        let mut firmware = FirmwareInterface::install(
-            port,
-            request.registration.address,
-            Connection::InfrastructureStation,
-            false,
-        )?;
-        firmware.attach(request.id)?;
-        Ok(Self {
+        let owner = |firmware| Self {
             id: request.id,
             namespace: request.namespace,
             registration: request.registration,
             firmware,
-        })
+        };
+        let mut original = match FirmwareInterface::install(
+            port,
+            request.registration.address,
+            Connection::InfrastructureStation,
+            false,
+        ) {
+            Ok(firmware) => owner(firmware),
+            Err(error) => return Err(error.map(owner)),
+        };
+        if let Err(error) = original.firmware.attach(request.id) {
+            return Err(InstallFailure::Retained(error, Some(original)));
+        }
+        Ok(original)
     }
 
     pub(crate) const fn id(&self) -> InterfaceId {
@@ -529,10 +594,7 @@ impl<P: Frontend> NativeInterface<P> {
     /// retired, not ordinary interface deletion. The host producers must
     /// already have joined; the original device proof replaces only the
     /// physical station deletion/event fence.
-    pub(crate) fn release_device(
-        &mut self,
-        retired: &DeviceRetirement<'_, P>,
-    ) -> Result {
+    pub(crate) fn release_device(&mut self, retired: &DeviceRetirement<'_, P>) -> Result {
         self.firmware.release_device(retired)
     }
 }

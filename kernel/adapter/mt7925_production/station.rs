@@ -41,6 +41,8 @@ use super::{
         Account, Pending, Policy, Proofs, Retirement, TerminalPacket,
         pump::{self, Clock, Doorbell, Link, Pick, Slot},
     },
+    netdev::Transmit,
+    production_interface::Child,
     streaming::CpuPacket,
     wireless_core::{self, Arena, Radio, Rf},
 };
@@ -360,19 +362,37 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         self.epoch
     }
 
-    pub(crate) fn insert(
+    /// Publish the actual Linux registration and original MLME together.
+    /// All checks and storage reservation precede the endpoint admin gate.
+    /// On error the caller retains both original unpublished owners.
+    pub(crate) fn publish_station<P: Frontend, T: Transmit>(
         &mut self,
-        owner: KBox<StationOwner>,
-    ) -> core::result::Result<(), KBox<StationOwner>> {
+        registry: &mut Registry<'_, impl ProfileSource>,
+        child: &Child<P, T>,
+        station: &mut Option<KBox<StationOwner>>,
+    ) -> dispatch::Result<()> {
+        let owner = station.as_ref().ok_or(dispatch::Error::STALE)?;
         if owner.physical.epoch != self.epoch
-            || self.stations.iter().flatten().any(|old| old.id == owner.id)
+            || Some(owner.physical) != child.firmware().station()
+            || owner.id != child.id()
+            || owner.net.id() != child.firmware().namespace()
+            || self
+                .stations
+                .iter()
+                .flatten()
+                .any(|old| old.id == owner.id || old.physical == owner.physical)
         {
-            return Err(owner);
+            return Err(dispatch::Error::STALE);
         }
-        let Some(slot) = self.stations.iter_mut().find(|slot| slot.is_none()) else {
-            return Err(owner);
-        };
-        *slot = Some(owner);
+        let slot = self
+            .stations
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(dispatch::Error::NO_SPACE)?;
+        child.publish(registry)?;
+        // The original owner was checked before publication; no fallible
+        // operation follows the opening of the Linux endpoint admin gate.
+        *slot = station.take();
         Ok(())
     }
 
@@ -1011,7 +1031,13 @@ where
         Self::enqueue_control(self, registry, target, frame, prepared, packet, clock)
     }
 
-    fn select(&mut self, registry: &mut Registry<'_, I>, ac: Ac, clock: Clock, slot: &mut Slot) -> Pick {
+    fn select(
+        &mut self,
+        registry: &mut Registry<'_, I>,
+        ac: Ac,
+        clock: Clock,
+        slot: &mut Slot,
+    ) -> Pick {
         if self.faulted.is_some() {
             return Pick::Fault;
         }

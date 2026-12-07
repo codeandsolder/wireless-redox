@@ -891,7 +891,7 @@ mod native_interface_check {
     use super::{
         lifecycle_check::Diagnostic,
         mt7925_driver::Port,
-        mt7925_interface::{NativeInstall, NativeInterface},
+        mt7925_interface::{InstallFailure, NativeInstall, NativeInterface},
     };
     use kernel::{prelude::*, sync::Arc};
     use wireless_cfg80211::inventory::{InterfaceId, Namespace, Profile, Registry};
@@ -906,8 +906,10 @@ mod native_interface_check {
         Epoch,
     ) -> Result<NativeInstall> = NativeInstall::prepare::<Profile<'static>>;
     #[used]
-    static INSTALL: fn(Arc<Port<Diagnostic>>, NativeInstall) -> Result<Interface> =
-        Interface::install;
+    static INSTALL: fn(
+        Arc<Port<Diagnostic>>,
+        NativeInstall,
+    ) -> core::result::Result<Interface, InstallFailure<Interface>> = Interface::install;
     #[used]
     static ROUTE: fn(&Interface) -> Result<InterfaceRoute> = Interface::data_route;
     #[used]
@@ -960,7 +962,7 @@ mod production_interface_check {
         genl::Net,
         lifecycle_check::Diagnostic,
         mt7925_driver::Port,
-        mt7925_interface::NativeInstall,
+        mt7925_interface::{InstallFailure, NativeInstall},
         mt7925_netdev::NativeTx,
         native_netdev::{Control, Notifier},
         netdev_check::Policy,
@@ -975,8 +977,10 @@ mod production_interface_check {
 
     type Endpoint = Child<Diagnostic, NativeTx<Diagnostic, Policy>>;
     #[used]
-    static INSTALL: fn(Arc<Port<Diagnostic>>, NativeInstall) -> Result<Endpoint> =
-        Endpoint::install;
+    static INSTALL: fn(
+        Arc<Port<Diagnostic>>,
+        NativeInstall,
+    ) -> core::result::Result<Endpoint, InstallFailure<Endpoint>> = Endpoint::install;
     #[used]
     static REGISTER: unsafe fn(
         &mut Endpoint,
