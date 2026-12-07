@@ -5,14 +5,151 @@
 # configuration, symbol table or host module load.
 # Usage: target-kbuild-qualification.sh object|modules|genl-modules KERNEL_OUTPUT SCRATCH
 #        MAKE_COMMAND [original target kernel arguments...]
+#        wave7-diagnostic-package OPENWRT KERNEL DIAGNOSTIC_APK SCRATCH
+#        wave7-package OPENWRT KERNEL DIAGNOSTIC_APK WPAD_APK COMMON_APK SCRATCH
 set -eu
+
+# Use the actual Wave7 OpenWrt checkout's authoritative diagnostic APK
+# verifier, rather than building a second kernel or duplicating its ABI
+# and loader-policy checks. This mode does not build or deploy anything.
+wave7_preflight() (
+    phase=$1
+    shift
+    case "$phase:$#" in
+        diagnostic:4|complete:6) ;;
+        *) echo "usage: $0 wave7-diagnostic-package OPENWRT KERNEL DIAGNOSTIC_APK SCRATCH" >&2
+           echo "       $0 wave7-package OPENWRT KERNEL DIAGNOSTIC_APK WPAD_APK COMMON_APK SCRATCH" >&2
+           exit 2 ;;
+    esac
+    tree=$(realpath "$1")
+    kernel=$(realpath "$2")
+    diagnostic=$(realpath "$3")
+    shift 3
+    if [ "$phase" = complete ]; then
+        wpad=$(realpath "$1")
+        common=$(realpath "$2")
+        shift 2
+        test -s "$wpad" && test -s "$common" || {
+            echo "ordinary wpad and hostapd-common APKs required" >&2; exit 1;
+        }
+    fi
+    scratch=$(realpath "$1")
+    cd "$tree"
+    config="$tree/.config"
+    apk="$tree/staging_dir/host/bin/apk"
+    verifier="$tree/scripts/wave7/host/verify-native-wireless-package.sh"
+    test -x "$apk" && test -x "$verifier"
+    test -s "$diagnostic"
+    work=$(mktemp -d "$scratch/native-wave7-preflight.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    trap 'exit 1' HUP INT TERM
+    for setting in CONFIG_EXTERNAL_SCCACHE CONFIG_DRIVER_11AC_SUPPORT \
+        CONFIG_DRIVER_11AX_SUPPORT CONFIG_DRIVER_11BE_SUPPORT CONFIG_WIFI_SCRIPTS_UCODE; do
+        rg -qx "$setting=y" "$config" || {
+            echo "missing resolved $setting=y" >&2; exit 1;
+        }
+    done
+    rg -qx 'CONFIG_EXTERNAL_SCCACHE_COMMAND="/usr/local/libexec/sccache-client"' "$config"
+    for package in iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
+        ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr kmod-qrtr-smd \
+        kmod-qrtr-mhi kmod-mhi-bus; do
+        rg -Fxq "CONFIG_PACKAGE_$package=y" "$config" || {
+            echo "missing resolved CONFIG_PACKAGE_$package=y" >&2; exit 1;
+        }
+    done
+    reject_match() {
+        if rg -q "$1" "$2"; then
+            echo "unexpected matching content in $2: $1" >&2
+            return 1
+        else
+            test "$?" -eq 1
+        fi
+    }
+    reject_match '^CONFIG_PACKAGE_kmod-(ath12k|ath|mac80211|cfg80211|qcom-qmi-helpers)=[ym]$' "$config"
+    printf 'OpenWrt revision: '
+    revision=$(git rev-parse HEAD)
+    printf '%s\n' "$revision"
+    sha256sum "$config" "$kernel/.config" "$kernel/Module.symvers" "$diagnostic" > "$work/inputs.sha256"
+    if [ "$phase" = complete ]; then
+        sha256sum "$wpad" "$common" >> "$work/inputs.sha256"
+    fi
+    "$verifier" "$config" "$kernel" "$diagnostic" "$apk" "$work"
+    if [ "$phase" = diagnostic ]; then
+        test "$(git rev-parse HEAD)" = "$revision"
+        sha256sum -c "$work/inputs.sha256"
+        printf '%s\n' 'WAVE7 DIAGNOSTIC PACKAGE PASS (userspace build not qualified)'
+        exit 0
+    fi
+
+    # Read the actual APK metadata and payload. The board uses one wpad
+    # multicall executable, not separately built hostapd and supplicant.
+    "$apk" adbdump "$wpad" > "$work/wpad.metadata"
+    "$apk" adbdump "$common" > "$work/common.metadata"
+    arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$config")
+    test -n "$arch"
+    rg -Fxq '  name: wpad-basic-mbedtls' "$work/wpad.metadata"
+    rg -Fxq '  name: hostapd-common' "$work/common.metadata"
+    rg -Fxq "  arch: $arch" "$work/wpad.metadata"
+    rg -Fxq -e "  arch: $arch" -e "  arch: noarch" "$work/common.metadata"
+    version=$(sed -n 's/^  version: //p' "$work/wpad.metadata")
+    test -n "$version"
+    rg -Fxq "  version: $version" "$work/common.metadata"
+    # The package version must come from the selected checkout's actual
+    # generated package inventory, not merely agree with another stale APK.
+    for package in wpad-basic-mbedtls hostapd-common; do
+        expected=$(awk -v name="$package" '
+            /^Package: / { active=($2==name); next }
+            active && /^Version: / { print $2; exit }
+        ' "$tree/tmp/.packageinfo")
+        test "$version" = "$expected"
+    done
+    # Restrict extraction to the requested top-level info list, never
+    # interpret the package's install scripts as metadata or execute them.
+    metadata_list() {
+        awk -v key="$1:" '
+            /^  [^ ]/ { active=($1==key); next }
+            active && /^    - / { sub(/^    - /,""); gsub(/\047/,""); print }
+        ' "$2"
+    }
+    metadata_list depends "$work/wpad.metadata" > "$work/depends"
+    metadata_list provides "$work/wpad.metadata" > "$work/provides"
+    rg -Fxq "hostapd-common=$version" "$work/depends"
+    rg -q '^libnl-tiny([0-9._-]*)([=~<>].*)?$' "$work/depends"
+    rg -q '^libmbedtls([0-9._-]*)([=~<>].*)?$' "$work/depends"
+    for virtual in hostapd wpa-supplicant; do
+        rg -q "^$virtual(=.*)?$" "$work/provides"
+    done
+    reject_match '^kmod-(ath12k|ath|mac80211|cfg80211)([-0-9=~<>]|$)' "$work/depends"
+    mkdir "$work/wpad" "$work/common"
+    "$apk" --allow-untrusted extract --destination "$work/wpad" --no-chown "$wpad"
+    "$apk" --allow-untrusted extract --destination "$work/common" --no-chown "$common"
+    binary="$work/wpad/usr/sbin/wpad"
+    test -f "$binary" && test -x "$binary" && test ! -L "$binary"
+    for applet in hostapd wpa_supplicant; do
+        test "$(readlink "$work/wpad/usr/sbin/$applet")" = wpad
+        test -s "$work/wpad/usr/share/hostap/$applet.uc"
+    done
+    test -s "$work/common/etc/init.d/wpad"
+    llvm-readelf -h "$binary" > "$work/wpad.elf"
+    rg -q 'Machine:.*AArch64' "$work/wpad.elf"
+    cat "$work/wpad.metadata" "$work/common.metadata" "$work/wpad.elf"
+    sha256sum "$wpad" "$common" "$binary"
+    test "$(git rev-parse HEAD)" = "$revision"
+    sha256sum -c "$work/inputs.sha256"
+    printf '%s\n' 'WAVE7 PACKAGE ARTIFACT PREFLIGHT PASS (diagnostic and userspace artifacts; no physical RF test)'
+)
+
+case "${1:-}" in
+    wave7-diagnostic-package) shift; wave7_preflight diagnostic "$@"; exit ;;
+    wave7-package) shift; wave7_preflight complete "$@"; exit ;;
+esac
 mode=${1:?object, modules or genl-modules}
 case "$mode" in object|modules|genl-modules) ;; *) exit 2 ;; esac
 output=$(realpath "${2:?prepared target output}")
 scratch=$(realpath "${3:?scratch directory}")
 shift 3
 : "${1:?exact managed kernel make command required}"
-repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 probe="$repo/kernel/probe"
 config="$output/.config"
 test -f "$config"
