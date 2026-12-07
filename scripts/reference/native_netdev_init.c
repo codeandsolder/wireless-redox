@@ -242,7 +242,7 @@ static uint16_t subscribe_config(int fd)
     struct packet p;
     receive(fd, &p);
     struct nlmsghdr *h = (void *)p.data;
-    require(NLMSG_OK(h, p.length) && h->nlmsg_type == GENL_ID_CTRL &&
+    require(NLMSG_OK(h, (unsigned int)p.length) && h->nlmsg_type == GENL_ID_CTRL &&
             h->nlmsg_seq == 1, "controller reply");
     require(text_is(genl_attr(h, CTRL_ATTR_FAMILY_NAME), "nl80211"), "family identity");
     uint16_t family = (uint16_t)number(genl_attr(h, CTRL_ATTR_FAMILY_ID), sizeof(uint16_t));
@@ -266,7 +266,7 @@ static uint64_t config_event(int fd, uint16_t family, uint8_t cmd, unsigned int 
     struct packet p;
     receive(fd, &p);
     struct nlmsghdr *h = (void *)p.data;
-    require(NLMSG_OK(h, p.length) && h->nlmsg_type == family &&
+    require(NLMSG_OK(h, (unsigned int)p.length) && h->nlmsg_type == family &&
             h->nlmsg_len >= NLMSG_HDRLEN + GENL_HDRLEN, "config event header");
     require(((struct genlmsghdr *)NLMSG_DATA(h))->cmd == cmd, "config event command");
     require(number(genl_attr(h, NL80211_ATTR_IFINDEX), sizeof(uint32_t)) == index &&
@@ -283,7 +283,7 @@ static void wiphy_event(int fd, uint16_t family, uint32_t index, const char *nam
     struct packet p;
     receive(fd, &p);
     struct nlmsghdr *h = (void *)p.data;
-    require(NLMSG_OK(h, p.length) && h->nlmsg_type == family && h->nlmsg_len >= NLMSG_HDRLEN + GENL_HDRLEN, "wiphy event header");
+    require(NLMSG_OK(h, (unsigned int)p.length) && h->nlmsg_type == family && h->nlmsg_len >= NLMSG_HDRLEN + GENL_HDRLEN, "wiphy event header");
     require(((struct genlmsghdr *)NLMSG_DATA(h))->cmd == NL80211_CMD_NEW_WIPHY, "wiphy event command");
     require(number(genl_attr(h, NL80211_ATTR_WIPHY), sizeof(uint32_t)) == index && text_is(genl_attr(h, NL80211_ATTR_WIPHY_NAME), name), "wiphy event identity");
     printf("NL80211 wiphy rename index=%u name=%s\n", index, name);
@@ -296,7 +296,7 @@ static void link_event(int fd, unsigned int type, unsigned int index, const char
         struct packet p;
         receive(fd, &p);
         int remaining = p.length;
-        for (struct nlmsghdr *h = (void *)p.data; NLMSG_OK(h, remaining);
+        for (struct nlmsghdr *h = (void *)p.data; remaining >= 0 && NLMSG_OK(h, (unsigned int)remaining);
              h = NLMSG_NEXT(h, remaining)) {
             if (h->nlmsg_type != type || h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg)))
                 continue;
