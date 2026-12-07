@@ -494,15 +494,21 @@ fn private_cancellation_retains_packet_and_reservation_across_rejected_join() ->
     let publication = check(radio.prepare(&peer, &sta, receipt))?;
     check(radio.return_queue(q, 6001))?;
     check(radio.arm_batch(&[publication], |p| *p, |_| Ok((&peer, &sta))))?;
-    let rejected = radio
-        .cancel_reserved(reserved, Cancel::Return, 6002)
-        .err()
-        .ok_or("armed cancellation succeeded")?;
-    assert_eq!(rejected.packet.reservation(), receipt);
+    let mut slot = Some(reserved);
+    assert!(
+        radio
+            .cancel_reserved(&mut slot, Cancel::Return, 6002)
+            .is_err()
+    );
+    assert_eq!(
+        slot.as_ref().map(runtime::Reserved::reservation),
+        Some(receipt)
+    );
     assert_eq!(radio.pending_us(), 60);
     check(radio.rollback_unpublished(publication))?;
-    let returned = check(radio.cancel_reserved(rejected.packet, Cancel::Return, 6003))?
+    let returned = check(radio.cancel_reserved(&mut slot, Cancel::Return, 6003))?
         .ok_or("missing original packet")?;
+    assert!(slot.is_none());
     let (original, terminal) = returned.retire();
     assert_eq!(original.as_ptr(), ptr);
     assert_eq!(radio.pending_us(), 0);

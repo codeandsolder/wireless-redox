@@ -347,6 +347,20 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         router.with_live(&mut inventory.registry(), id, operation)
     }
 
+    /// Reject new packet ownership without consuming it on failed routing.
+    pub(crate) fn live_owned<O, T>(
+        &self,
+        id: WiphyId,
+        owner: O,
+        operation: impl FnOnce(&mut F, &mut Registry<'_, P>, O) -> T,
+    ) -> core::result::Result<T, (dispatch::Error, O)> {
+        let mut state = self.state.lock();
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        router.with_live_owned(&mut inventory.registry(), id, owner, operation)
+    }
+
     /// Completion ingress may join original closed owners; validate their
     /// actual native tickets before applying any completion.
     pub(crate) fn terminal<T>(

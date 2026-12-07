@@ -29,6 +29,8 @@ use wireless_mt7925::{
     txfree,
 };
 
+#[path = "scheduled/pump.rs"]
+pub(crate) mod pump;
 #[path = "scheduled/terminal.rs"]
 pub(crate) mod terminal;
 
@@ -201,6 +203,7 @@ pub(crate) struct Account {
 /// Per-link descriptor configuration obtained from the acknowledged native
 /// station owner. Queue, TID, format, encryption and status come from the
 /// shared scheduler receipt, not from caller-selected duplicate metadata.
+#[derive(Clone, Copy)]
 pub(crate) struct Policy {
     pub(crate) station: Station,
     pub(crate) link: mac_tx::Link,

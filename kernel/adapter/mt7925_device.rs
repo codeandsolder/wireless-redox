@@ -319,6 +319,13 @@ where
     S: ReceiveSink + Send + 'static,
     F: Recovery,
 {
+    pub(super) fn netdev_capacity(&self) -> Result<usize> {
+        if !self.context.rf_allowed() {
+            return Err(EBUSY);
+        }
+        self.tx.netdev_capacity()
+    }
+
     pub(super) fn netdev_credit(&self) -> Result<bool> {
         if !self.context.rf_allowed() {
             return Err(EBUSY);

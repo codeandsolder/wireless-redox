@@ -750,6 +750,15 @@ where
         self.scheduler.next_queue(ac).map_err(Into::into)
     }
 
+    /// Select within a per-queue bounded service round, skipping already
+    /// yielded queues without replenishing their deficit again.
+    ///
+    /// # Errors
+    /// Inconsistent scheduler storage.
+    pub fn next_yielding_queue(&mut self, ac: Ac) -> Result<Selection, Error> {
+        self.scheduler.next_yielding_queue(ac).map_err(Into::into)
+    }
+
     /// Inspect the exact route of the selected queued owner. No external
     /// station index or numeric link ID is sufficient to reconstruct it.
     ///
@@ -765,6 +774,15 @@ where
     /// Stale queue or no current selection.
     pub fn return_queue(&mut self, queue: QueueId, now: u64) -> Result<(), Error> {
         self.scheduler.return_queue(queue, now).map_err(Into::into)
+    }
+
+    /// Yield a selected queue after a bounded quantum or declined head.
+    /// The original FIFO and physical accounting stay unchanged.
+    ///
+    /// # Errors
+    /// Stale queue or no current selection.
+    pub fn yield_queue(&mut self, queue: QueueId, now: u64) -> Result<(), Error> {
+        self.scheduler.yield_queue(queue, now).map_err(Into::into)
     }
 
     /// Reserve one original owner only while its actual MLME and key state
@@ -944,24 +962,25 @@ where
 
     /// Cancel a private packet without splitting its linear reservation
     /// into separately retained packet and ticket. On rejection the
-    /// complete original owner is returned, including its exact intent.
+    /// complete original owner remains in the caller's slot, including its
+    /// exact intent.
     ///
     /// # Errors
     /// Foreign or still armed reservation.
     pub fn cancel_reserved(
         &mut self,
-        owner: Reserved<P>,
+        slot: &mut Option<Reserved<P>>,
         how: Cancel,
         now: u64,
-    ) -> Result<Option<Packet<P>>, Rejected<Reserved<P>>> {
-        let (packet, reservation) = owner.into_parts();
+    ) -> Result<Option<Packet<P>>, Error> {
+        let (packet, reservation) = slot.take().ok_or(Error::Stale)?.into_parts();
         self.cancel(reservation, packet, how, now)
-            .map_err(|rejected| Rejected {
-                reason: rejected.reason,
-                packet: Reserved {
+            .map_err(|rejected| {
+                *slot = Some(Reserved {
                     reservation,
                     packet: rejected.packet,
-                },
+                });
+                rejected.reason
             })
     }
 

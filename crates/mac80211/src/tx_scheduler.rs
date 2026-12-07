@@ -656,6 +656,15 @@ where
     }
 
     fn schedule(&mut self, index: usize, now: u64) -> Result<(), Error> {
+        self.schedule_position(index, now, true)
+    }
+
+    fn schedule_position(
+        &mut self,
+        index: usize,
+        now: u64,
+        prefer_head: bool,
+    ) -> Result<(), Error> {
         let (owner, ac) = self.domain(index)?;
         let queue = &self.queues[index];
         if queue.active
@@ -680,7 +689,10 @@ where
             self.attach(
                 index,
                 ac,
-                queued && is_peer && (self.policy.tx_airtime || self.policy.rx_airtime),
+                prefer_head
+                    && queued
+                    && is_peer
+                    && (self.policy.tx_airtime || self.policy.rx_airtime),
             );
         }
         Ok(())
@@ -844,6 +856,20 @@ where
     /// # Errors
     /// Stale if internal queue/owner storage is inconsistent.
     pub fn next_queue(&mut self, ac: Ac) -> Result<Selection, Error> {
+        self.next_in_round(ac, false)
+    }
+
+    /// Select within a bounded per-queue service round. Already yielded
+    /// queues cannot stop traversal of other queues that were rotated
+    /// behind them while replenishing deficit.
+    ///
+    /// # Errors
+    /// Inconsistent original queue or owner storage.
+    pub fn next_yielding_queue(&mut self, ac: Ac) -> Result<Selection, Error> {
+        self.next_in_round(ac, true)
+    }
+
+    fn next_in_round(&mut self, ac: Ac, skip_served: bool) -> Result<Selection, Error> {
         let list = self.active[ac.index()];
         if !list.enabled || list.stops != 0 {
             return Ok(Selection::Blocked);
@@ -853,6 +879,11 @@ where
             let Some(index) = self.active[ac.index()].first else {
                 break;
             };
+            if skip_served && self.queues[index].round == list.round {
+                self.detach(index, ac);
+                self.attach(index, ac, false);
+                continue;
+            }
             let (owner, _) = self.domain(index)?;
             let allowed = self.aql_allowed(index, owner, ac);
             let peer = &mut self.owners[owner];
@@ -892,12 +923,27 @@ where
     /// # Errors
     /// Stale or Busy if this queue is not currently selected.
     pub fn return_queue(&mut self, id: QueueId, now: u64) -> Result<(), Error> {
+        self.release_selection(id, now, true)
+    }
+
+    /// Relinquish a selected queue to the tail of the same active AC.
+    /// Use for a bounded service quantum or an externally rejected head,
+    /// so other eligible queues can run before starting a new round.
+    /// The original FIFO, airtime deficit and flight credits are unchanged.
+    ///
+    /// # Errors
+    /// Stale or Busy if this queue is not currently selected.
+    pub fn yield_queue(&mut self, id: QueueId, now: u64) -> Result<(), Error> {
+        self.release_selection(id, now, false)
+    }
+
+    fn release_selection(&mut self, id: QueueId, now: u64, prefer_head: bool) -> Result<(), Error> {
         let index = self.queue_index(id)?;
         if !self.queues[index].selected {
             return Err(Error::Busy);
         }
         self.queues[index].selected = false;
-        self.schedule(index, now)
+        self.schedule_position(index, now, prefer_head)
     }
 
     fn unlink_first(&mut self, index: usize) -> Result<usize, Error> {

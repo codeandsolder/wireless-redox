@@ -27,6 +27,11 @@ use crate::{
 pub(crate) trait Sink: Send + Sync + 'static {
     fn finish(&self, pending: Pending) -> core::result::Result<(), Pending>;
 
+    /// A bounded batch released actual scheduler/physical credit. Wake
+    /// the original radio pump, not an arbitrary endpoint. Runs outside
+    /// the native locks and queue mutex; ignore a closed frontend.
+    fn wake(&self);
+
     /// These two callbacks run on the native producer's stack. They may
     /// update CPU-only counters or schedule recovery, never enter Core,
     /// Port, RTNL or wait for the worker.
@@ -174,6 +179,7 @@ impl<S: Sink> WorkItem for Deferred<S> {
     type Pointer = Arc<Self>;
 
     fn run(this: Arc<Self>) {
+        let mut progress = false;
         for _ in 0..64 {
             let pending = {
                 let mut queue = this.queue.lock();
@@ -187,8 +193,13 @@ impl<S: Sink> WorkItem for Deferred<S> {
                     queue.failed = true;
                 }
                 this.sink.fault(status::Error::State);
+                progress = false;
                 break;
             }
+            progress = true;
+        }
+        if progress {
+            this.sink.wake();
         }
         let mut queue = this.queue.lock();
         queue.armed = false;

@@ -679,6 +679,7 @@ mod lifecycle_check {
         fn finish(&self, pending: Pending) -> core::result::Result<(), Pending> {
             Err(pending)
         }
+        fn wake(&self) {}
         fn record(&self, _: wireless_mt7925::session::Epoch, _: wireless_mt7925::txfree::Record) {}
         fn fault(&self, _: wireless_mt7925::status::Error) {}
     }
@@ -1061,3 +1062,7 @@ mod worker_check {
     #[used]
     static JOIN: fn(&Regulatory) = Regulatory::close_join;
 }
+
+// Concrete code-generation qualification of the complete shared TX pump.
+#[path = "mt7925_pump_check.rs"]
+mod pump_check;

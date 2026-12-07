@@ -671,13 +671,36 @@ where
         id: WiphyId,
         operation: impl FnOnce(&mut F, &mut Registry<'_, P>) -> T,
     ) -> Result<T> {
-        self.open()?;
-        let device = self.device_mut(id)?;
-        if device.phase != Phase::Live || !registry.wiphy_live(id) {
-            return Err(Error::NO_DEVICE);
+        self.with_live_owned(registry, id, (), |frontend, registry, ()| {
+            operation(frontend, registry)
+        })
+        .map_err(|(reason, ())| reason)
+    }
+
+    /// Transfer an original owner only after checking live admission.
+    /// On any routing or closure rejection the exact owner is returned
+    /// without invoking the operation.
+    ///
+    /// # Errors
+    /// Foreign or closing frontend, or closed family.
+    pub fn with_live_owned<P: ProfileSource, O, T>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        id: WiphyId,
+        owner: O,
+        operation: impl FnOnce(&mut F, &mut Registry<'_, P>, O) -> T,
+    ) -> core::result::Result<T, (Error, O)> {
+        if let Err(error) = self.open() {
+            return Err((error, owner));
         }
-        let result = operation(&mut device.frontend, registry);
-        Ok(result)
+        let device = match self.device_mut(id) {
+            Ok(device) => device,
+            Err(error) => return Err((error, owner)),
+        };
+        if device.phase != Phase::Live || !registry.wiphy_live(id) {
+            return Err((Error::NO_DEVICE, owner));
+        }
+        Ok(operation(&mut device.frontend, registry, owner))
     }
 
     /// Borrow a retained frontend exclusively for original terminal/drain

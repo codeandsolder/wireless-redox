@@ -111,16 +111,23 @@ impl<T, C: Completions<T>> TxService<T, C> {
         Ok(backend.memory())
     }
 
-    /// Credit for a single-packet producer holding the upper entry gate.
-    /// Never publish or cancel a batch staged by another producer.
-    pub(super) fn netdev_credit(&self) -> Result<bool> {
+    /// Capacity for the sole producer holding the original upper Port
+    /// gate. Start only with an empty unpublished batch; otherwise a
+    /// previous operation retained ownership and needs physical recovery.
+    pub(super) fn netdev_capacity(&self) -> Result<usize> {
         let slot = self.queue.lock();
         if self.mailbox.is_closed() {
             return Err(ENODEV);
         }
         let queue = slot.as_ref().ok_or(ENODEV)?;
-        let available = queue.available().map_err(|_| EIO)?;
-        Ok(queue.staged() == 0 && available != 0)
+        if queue.staged() != 0 {
+            return Err(EIO);
+        }
+        queue.available().map_err(|_| EIO)
+    }
+
+    pub(super) fn netdev_credit(&self) -> Result<bool> {
+        self.netdev_capacity().map(|available| available != 0)
     }
 
     /// Stage under exclusive ownership; the builder may map sleepable DMA.

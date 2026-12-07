@@ -192,6 +192,12 @@ fn terminal_routing_retains_original_owner_on_missing_or_private_device() -> Tes
 
     check(router.publish(&mut reg, id))?;
     check(router.close::<Profile, Vec<u8>>(&mut reg, id))?;
+    let rejected = router
+        .with_live_owned(&mut reg, id, rejected.1, |_, _, _| ())
+        .err()
+        .ok_or("closed device accepted live owner")?;
+    assert_eq!(rejected.0, Error::NO_DEVICE);
+    assert_eq!(core::ptr::from_ref(rejected.1.as_ref()), allocation);
     router.close_registration();
     let packet = check(router.with_terminal_owned(&mut reg, id, rejected.1, |_, _, owner| owner))?;
     assert_eq!(core::ptr::from_ref(packet.as_ref()), allocation);

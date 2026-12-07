@@ -341,6 +341,85 @@ fn close_retain_published_owners_and_reject_other_epochs() -> Result<(), String>
 }
 
 #[test]
+fn yielding_a_selected_head_preserves_fair_round_progress() -> Result<(), String> {
+    with_scheduler(51, |scheduler| {
+        let a = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let b = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let aq = queue(scheduler, a, 0, 0)?;
+        let bq = queue(scheduler, b, 0, 3)?;
+        check(scheduler.enqueue(bq, 20, 1))?;
+        check(scheduler.enqueue(aq, 10, 1))?;
+        check(scheduler.enqueue(aq, 11, 1))?;
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(aq));
+        // A rejected RF/MLME head must not stop this entire AC round.
+        check(scheduler.yield_queue(aq, 2))?;
+        assert_eq!(check(scheduler.queue_state(aq))?.queued, 2);
+        assert_eq!(scheduler.yield_queue(aq, 2), Err(Error::Busy));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(bq));
+        let packet = check(scheduler.reserve(bq, |_| 32))?;
+        assert_eq!(cancel(scheduler, packet, Cancel::Return, 3)?, Some(20));
+        check(scheduler.yield_queue(bq, 3))?;
+        assert_eq!(next(scheduler, Ac::BestEffort)?, None);
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(aq));
+        let packet = check(scheduler.reserve(aq, |_| 32))?;
+        assert_eq!(cancel(scheduler, packet, Cancel::Return, 4)?, Some(10));
+        check(scheduler.yield_queue(aq, 4))?;
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(aq));
+        let packet = check(scheduler.reserve(aq, |_| 32))?;
+        assert_eq!(cancel(scheduler, packet, Cancel::Return, 5)?, Some(11));
+        check(scheduler.yield_queue(aq, 5))?;
+        assert_eq!(scheduler.total_pending_us(), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn yielding_round_retries_unserved_deficit_behind_served_head() -> Result<(), String> {
+    with_scheduler(52, |scheduler| {
+        let a = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let b = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let aq = queue(scheduler, a, 0, 0)?;
+        let bq = queue(scheduler, b, 0, 3)?;
+        check(scheduler.enqueue(bq, 20, 1))?;
+        check(scheduler.enqueue(aq, 10, 1))?;
+        check(scheduler.record_airtime(b, Ac::BestEffort, 500, 0, 2))?;
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(
+            check(scheduler.next_yielding_queue(Ac::BestEffort))?,
+            Selection::Ready(aq)
+        );
+        check(scheduler.yield_queue(aq, 2))?;
+        // b rotates behind the served a, but the round still needs debt
+        // replenishment rather than reporting all eligible work blocked.
+        assert_eq!(
+            check(scheduler.next_yielding_queue(Ac::BestEffort))?,
+            Selection::Retry
+        );
+        for _ in 0..8 {
+            match check(scheduler.next_yielding_queue(Ac::BestEffort))? {
+                Selection::Ready(id) => {
+                    assert_eq!(id, bq);
+                    let packet = check(scheduler.reserve(bq, |_| 32))?;
+                    assert_eq!(cancel(scheduler, packet, Cancel::Return, 3)?, Some(20));
+                    check(scheduler.yield_queue(bq, 3))?;
+                    assert_eq!(
+                        check(scheduler.next_yielding_queue(Ac::BestEffort))?,
+                        Selection::Blocked
+                    );
+                    return Ok(());
+                }
+                Selection::Retry => {}
+                Selection::Blocked => return Err("unserved deficit was stranded".into()),
+            }
+        }
+        Err("deficit did not replenish".into())
+    })
+}
+
+#[test]
 fn fairness_activity_and_wraparound() -> Result<(), String> {
     with_scheduler(5, |scheduler| {
         let a = check(scheduler.add_owner(OwnerKind::Peer))?;
