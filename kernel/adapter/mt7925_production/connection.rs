@@ -469,7 +469,7 @@ enum ManagementRequest<'a> {
         link: mac_tx::Link,
         proofs: Arc<Proofs>,
     },
-    Ba(&'a ba::Reply),
+    Ba(&'a ba::ActionTx),
 }
 
 /// Sleepable physical management TX entry into the same queue, token and
@@ -628,7 +628,7 @@ where
     /// response for retry. A transferred packet is joined only through
     /// the original terminal inbox, including never-visible cancellation.
     #[inline(never)]
-    pub(crate) fn submit_ba(&self, reply: &mut Option<ba::Reply>) -> DResult<()> {
+    pub(crate) fn submit_ba(&self, reply: &mut Option<ba::ActionTx>) -> DResult<()> {
         let original = reply.as_ref().ok_or(dispatch::Error::INVALID)?;
         if original.route.interface != self.interface {
             return Err(dispatch::Error::STALE);
@@ -672,15 +672,20 @@ where
                         return Err(errno(error));
                     }
                 }
-                if let ManagementRequest::Ba(reply) = &request
-                    && let Some(agreement) = reply.agreement()
-                    && live
-                        .association
-                        .active_ba(agreement.peer(), agreement.tid())
-                        .map(|(ticket, _)| ticket)
-                        != Some(agreement)
-                {
-                    return Err(dispatch::Error::STALE);
+                if let ManagementRequest::Ba(reply) = &request {
+                    let current = match reply.guard() {
+                        ba::Guard::None => true,
+                        ba::Guard::Active(ticket) => live
+                            .association
+                            .active_ba(ticket.peer(), ticket.tid())
+                            .is_some_and(|(active, _)| active == ticket),
+                        ba::Guard::Retired(ticket) => {
+                            live.association.retired_ba(ticket.peer(), ticket.tid()) == Some(ticket)
+                        }
+                    };
+                    if !current {
+                        return Err(dispatch::Error::STALE);
+                    }
                 }
                 let packet = self.core.live(self.wiphy, |frontend, registry| {
                     let device = (self.project)(frontend)?;

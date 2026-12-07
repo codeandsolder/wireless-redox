@@ -828,6 +828,7 @@ mod management_inbox_check {
         fn receive(&self, packet: ManagementPacket) {
             let _ = packet.with_bytes(|bytes| (packet.capture(), bytes.len()));
         }
+        fn inactive(&self, _: super::mt7925_runtime_control::ba::Inactive) {}
     }
 
     #[used]

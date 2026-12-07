@@ -223,3 +223,44 @@ foreign-link rejection; the protected beacon case reaches the original
 MLME using the real BIGTK admission/replay proof and rejects replay.
 Compile qualification instantiates the recipient BA bridge in the
 cfg80211-free ARM64 probe; it does not assert on-device BA operation.
+
+## Physical associated action TX and inactivity
+
+The original management TX slot now distinguishes MLME tickets from
+associated BA actions with a non-reusable slot serial and exact pairwise
+KeyEpoch. Associated actions derive the actual descriptor policy and
+waveform grants from the retained link. PMF uses the single current native
+pairwise key projection; TXD protection requests hardware IV/PN and tag
+generation (same key-based TXD3_PROTECT_FRAME and non-GENERATE_IV path as
+the pinned Linux mt7925 driver). No independent software PN or key table.
+Port serializes staging and the native/shared producer gates revalidate
+the exact link and key at doorbell. The original slot, token and PID
+retire through the same terminal inbox, without applying an MLME result.
+
+BA window setup retains its original LaneTicket throughout the installed
+lifetime. Successful ADDBA replies require that exact active receipt
+before reservation and under the association gate at publication.
+A newer identical agreement does not qualify the old response.
+ManagementTransport::submit_ba consumes an original ba::ActionTx only
+when it transfers into the physical packet owner; private rejection
+retains the original action for retry.
+
+The original native inactivity callback supplies ba::Inactive to
+Service::enqueue_inactive. The same FIFO reserves control capacity for
+every possible station/TID in addition to the configured RX frame limit.
+The worker resolves the original peer and actual current management
+link, validates the exact closed timer receipt and programs firmware
+disable. It returns an original recipient DELBA (reason 39) with a
+completed teardown receipt; a new negotiation invalidates that receipt
+even when parameters match. Direct RX reopens after acknowledgement.
+Effects::expired receives the exact event and result outside all locks;
+the physical Host must submit the action, retain BUSY/NO_MEMORY retries
+and account for closing/failed recovery. No second BA owner or control
+queue.
+
+Qualification: action TX 51 focused tests and strict MT7925 Clippy;
+expiry 71 focused tests and strict MAC/MT7925 Clippy. ARM64 cfg80211-free
+probe Kbuild/modpost passed with instantiated control FIFO and action
+publication; maximum frame 2016/1072/1744 B, limit 2048. Logs action-tx-*
+and ba-expiry-* in the original worker build directory. Hardware TX and
+initial data-key installation remain physical qualification work.

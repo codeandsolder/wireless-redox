@@ -410,6 +410,12 @@ struct ManagementEffects;
 impl super::mt7925_runtime_control::service::Effects for ManagementEffects {
     fn accepted(&self, _: super::mt7925_runtime_control::ingress::Routed) {}
     fn rejected(&self, _: super::mt7925_runtime_control::ingress::Rejection, _: DResult<bool>) {}
+    fn expired(
+        &self,
+        _: super::mt7925_runtime_control::ba::Inactive,
+        _: DResult<Option<super::mt7925_runtime_control::ba::ActionTx>>,
+    ) {
+    }
 }
 type ManagementRxService = super::mt7925_runtime_control::service::Service<
     PciFrontend,
@@ -440,6 +446,14 @@ static ENQUEUE_MANAGEMENT_RX: fn(
     &ManagementRxService,
     super::mt7925_rx::ManagementPacket,
 ) -> core::result::Result<(), super::mt7925_rx::ManagementPacket> = ManagementRxService::enqueue;
+#[used]
+static ENQUEUE_BA_EXPIRY: fn(
+    &ManagementRxService,
+    super::mt7925_runtime_control::ba::Inactive,
+) -> core::result::Result<
+    (),
+    super::mt7925_runtime_control::ba::Inactive,
+> = ManagementRxService::enqueue_inactive;
 #[used]
 static JOIN_MANAGEMENT_RX: fn(&ManagementRxService) -> DResult<()> =
     ManagementRxService::close_join;
@@ -1100,7 +1114,7 @@ type ManagementTransport = prod::connection::ManagementTransport<
 #[used]
 static SEND_BA_REPLY: fn(
     &ManagementTransport,
-    &mut Option<super::mt7925_runtime_control::ba::Reply>,
+    &mut Option<super::mt7925_runtime_control::ba::ActionTx>,
 ) -> DResult<()> = ManagementTransport::submit_ba;
 #[used]
 static MANAGEMENT_TRANSPORT: fn(&MtDevice, InterfaceId) -> DResult<ManagementTransport> =

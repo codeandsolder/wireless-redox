@@ -540,10 +540,14 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Producer<'_,
 
     /// Inspect the installed recipient BA lane under the already-held
     /// association gate; do not enter a second producer transaction.
-    pub(crate) fn check_ba(&self, ticket: LaneTicket) -> bool {
-        self.association
-            .active_ba(ticket.peer(), ticket.tid())
-            .is_some_and(|(active, _)| active == ticket)
+    pub(crate) fn check_ba(&self, ticket: LaneTicket, retired: bool) -> bool {
+        if retired {
+            self.association.retired_ba(ticket.peer(), ticket.tid()) == Some(ticket)
+        } else {
+            self.association
+                .active_ba(ticket.peer(), ticket.tid())
+                .is_some_and(|(active, _)| active == ticket)
+        }
     }
 
     /// Rejoin only after the actual programming lease has returned.
@@ -1186,6 +1190,10 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
 
     pub(crate) fn active_ba(&self, peer: NonZeroU64, tid: Tid) -> Option<(LaneTicket, Agreement)> {
         self.state.lock().peer(peer)?.owner.active_agreement(tid)
+    }
+
+    pub(crate) fn retired_ba(&self, peer: NonZeroU64, tid: Tid) -> Option<LaneTicket> {
+        self.state.lock().peer(peer)?.owner.retired_lane(tid)
     }
 
     /// Allocate the original window before programming BA in firmware.

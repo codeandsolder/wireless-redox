@@ -329,10 +329,14 @@ impl<T: Send + 'static, C: Delivery<T>, D: mt7925_association::Delivery>
 {
     /// The association gate is already held, so the accepted BA response
     /// cannot race an inactivity expiry or replacement at the doorbell.
-    pub(crate) fn check_ba(&self, reply: &super::mt7925_runtime_control::ba::Reply) -> Result {
-        if let Some(agreement) = reply.agreement()
-            && !self.producer.check_ba(agreement)
-        {
+    pub(crate) fn check_ba(&self, reply: &super::mt7925_runtime_control::ba::ActionTx) -> Result {
+        use super::mt7925_runtime_control::ba::Guard;
+        let current = match reply.guard() {
+            Guard::None => true,
+            Guard::Active(ticket) => self.producer.check_ba(ticket, false),
+            Guard::Retired(ticket) => self.producer.check_ba(ticket, true),
+        };
+        if !current {
             return Err(Error::from_errno(
                 wireless_cfg80211::dispatch::Error::STALE.linux(),
             ));

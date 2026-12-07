@@ -59,6 +59,9 @@ pub enum Lane<P, S> {
     Vacant,
     /// Admission stopped for setup/teardown; firmware result is pending.
     Closed(LaneTicket),
+    /// Firmware removal acknowledged; direct RX is open and the last
+    /// teardown identity can qualify its original DELBA transmission.
+    Retired(LaneTicket),
     /// Serial exhaustion: only retirement of this association can clear it.
     Faulted,
     /// Acknowledged negotiated software reorder session.
@@ -684,8 +687,19 @@ where
         if !matches!(slot, Lane::Closed(current) if *current == ticket) {
             return Err(Error::State);
         }
-        *slot = Lane::Vacant;
+        *slot = Lane::Retired(ticket);
         Ok(())
+    }
+
+    /// Last completed teardown until another transaction replaces it.
+    pub fn retired_lane<P, S>(&self, tid: Tid) -> Option<LaneTicket>
+    where
+        B: AsRef<[Lane<P, S>]>,
+    {
+        match self.lanes.as_ref().get(usize::from(tid.get()))? {
+            Lane::Retired(ticket) => Some(*ticket),
+            _ => None,
+        }
     }
 
     /// Current closed transaction, retained across a retryable failure.
@@ -749,7 +763,7 @@ where
                     }));
                     return;
                 }
-                Lane::Vacant => {}
+                Lane::Vacant | Lane::Retired(_) => {}
             }
         }
         deliver(pairwise, links, packet, &mut current, &mut emit);

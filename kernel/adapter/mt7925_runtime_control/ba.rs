@@ -8,7 +8,7 @@ use core::num::NonZeroU64;
 use kernel::prelude::*;
 use wireless_cfg80211::{dispatch, inventory::ProfileSource, regulatory::PolicyProvider};
 use wireless_ieee80211::{
-    block_ack::{Action, AddRequest, AddResponse, Parameters},
+    block_ack::{Action, AddRequest, AddResponse, Delete, DeleteParameters, Parameters},
     qos::Tid,
 };
 use wireless_mac80211::{
@@ -31,21 +31,21 @@ type DResult<T> = dispatch::Result<T>;
 /// owner must revalidate this receipt, use the actual negotiated PMF
 /// protection, and retain the original TX completion until it joins.
 #[must_use = "send or retire this exact BA response"]
-pub(crate) struct Reply {
+pub(crate) struct ActionTx {
     pub(crate) route: NoticeRoute,
     pub(crate) protected: bool,
     bytes: [u8; 16],
     len: usize,
-    agreement: Option<LaneTicket>,
+    guard: Guard,
 }
 
-impl Reply {
+impl ActionTx {
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
 
-    pub(crate) const fn agreement(&self) -> Option<LaneTicket> {
-        self.agreement
+    pub(crate) const fn guard(&self) -> Guard {
+        self.guard
     }
 
     /// The firmware inserts the IV and computes the tag for the selected
@@ -65,9 +65,27 @@ impl Reply {
     }
 }
 
+/// An original acknowledged BA setup or teardown. A replacement with
+/// identical protocol parameters never qualifies the prior action.
+#[derive(Clone, Copy)]
+pub(crate) enum Guard {
+    None,
+    Active(LaneTicket),
+    Retired(LaneTicket),
+}
+
+/// Original timer event from the native reorder owner. A serial exhaustion
+/// cannot be represented as a successful teardown.
+#[derive(Clone, Copy)]
+pub(crate) struct Inactive {
+    pub(crate) peer: NonZeroU64,
+    pub(crate) agreement: Agreement,
+    pub(crate) ticket: core::result::Result<LaneTicket, wireless_mt7925::rx_dispatch::peer::Error>,
+}
+
 #[must_use = "execute the response or account for the original action"]
 pub(crate) enum Outcome {
-    Reply(Reply),
+    Reply(ActionTx),
     Deleted,
     Ignored,
 }
@@ -106,12 +124,14 @@ fn response(
     }
     .map_err(|_| dispatch::Error::PROTOCOL)?
     .len();
-    Ok(Outcome::Reply(Reply {
+    Ok(Outcome::Reply(ActionTx {
         route,
         protected,
         bytes,
         len,
-        agreement: result.ok().map(|(ticket, _)| ticket),
+        guard: result
+            .ok()
+            .map_or(Guard::None, |(ticket, _)| Guard::Active(ticket)),
     }))
 }
 
@@ -123,6 +143,73 @@ struct Target {
 }
 
 impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
+    /// Process the exact inactivity event after its native timer has closed
+    /// the reorder lane. Firmware disable precedes the retained DELBA.
+    #[inline(never)]
+    pub(crate) fn expire_rx_ba<P: Frontend>(
+        &self,
+        port: &Port<P>,
+        event: Inactive,
+    ) -> DResult<Option<ActionTx>> {
+        port.with_live(|live| {
+            let ticket = match event.ticket {
+                Ok(ticket) => ticket,
+                Err(_) => {
+                    live.netdev_fault();
+                    return Err(dispatch::Error::PROTOCOL);
+                }
+            };
+            if ticket.peer() != event.peer || ticket.tid() != event.agreement.tid() {
+                live.netdev_fault();
+                return Err(dispatch::Error::PROTOCOL);
+            }
+            if live.association.pending_ba(event.peer, ticket.tid()) != Some(ticket) {
+                return Ok(None);
+            }
+            let mut links = KVVec::with_capacity(LINK_COUNT, GFP_KERNEL)
+                .map_err(|error| errno(error.into()))?;
+            let (route, protected) = live.association.with_producer(|producer| {
+                let (route, protected) = self.core.live(self.wiphy, |frontend, registry| {
+                    let data = (self.project)(frontend)?;
+                    let route = data.ba_route(event.peer)?;
+                    let (_, protected) = data.ba_target(registry, route, &mut links)?;
+                    Ok::<_, dispatch::Error>((route, protected))
+                })??;
+                producer
+                    .check_action(route.binding.source(), None)
+                    .map_err(errno)?;
+                Ok::<_, dispatch::Error>((route, protected))
+            })?;
+            if let Err(error) = live.stop_rx_ba(ticket, event.agreement, &links) {
+                pr_err!(
+                    "wireless-redox MT7925 RX BA expiry cleanup failed: {:?}\n",
+                    error
+                );
+                live.netdev_fault();
+                return Err(dispatch::Error::PROTOCOL);
+            }
+            let mut bytes = [0; 16];
+            // WLAN_REASON_QSTA_TIMEOUT (39), recipient-originated DELBA.
+            let len = Action::Delete(Delete {
+                encoding: event.agreement.encoding(),
+                parameters: DeleteParameters::new(ticket.tid(), false),
+                reason: 39,
+                remainder: &[],
+            })
+            .write_body(&mut bytes)
+            .map_err(|_| dispatch::Error::PROTOCOL)?
+            .len();
+            Ok(Some(ActionTx {
+                route,
+                protected,
+                bytes,
+                len,
+                guard: Guard::Retired(ticket),
+            }))
+        })
+        .map_err(errno)?
+    }
+
     /// Consume the original admitted unicast BA action once. The caller
     /// provides the actual local/peer capability intersection, not an
     /// inferred HE/EHT or window size. The original Port serializes

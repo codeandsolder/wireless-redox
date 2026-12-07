@@ -1096,6 +1096,7 @@ fn live_peer_orders_two_links_and_revalidates_each_released_revision() -> Result
     );
     assert!(owner.disable_lane(ticket).is_err());
     check(owner.disable_lane(expired))?;
+    assert_eq!(owner.retired_lane(ba.tid()), Some(expired));
     let seventh_frame = capture_for(&mut owner, &packets[6], first.station)?;
     owner.receive(
         seventh_frame,
@@ -1106,6 +1107,13 @@ fn live_peer_orders_two_links_and_revalidates_each_released_revision() -> Result
     assert_eq!(releases.delivered, [1, 2, 4, 6, 7]);
     assert_eq!(releases.errors, []);
     assert_eq!(releases.discarded, []);
+    // The original timeout response is no longer authorized after a new
+    // agreement, even when the parameters are identical.
+    let next = check(owner.close_lane(ba.tid(), drop))?;
+    assert_eq!(owner.retired_lane(ba.tid()), None);
+    check(owner.install_lane(next, lane(first.peer, ba, inactive + 3)?, inactive + 3))?;
+    assert_eq!(owner.active_agreement(ba.tid()), Some((next, ba)));
+    assert_ne!(next, expired);
     Ok(())
 }
 

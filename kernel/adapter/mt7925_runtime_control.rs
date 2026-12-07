@@ -35,10 +35,18 @@ use super::{
 /// the association and shared frontend gates.
 pub(crate) trait Receive: Send + Sync + 'static {
     fn receive(&self, packet: ManagementPacket);
+    fn inactive(&self, event: ba::Inactive);
+}
+
+enum Input {
+    Frame(ManagementPacket),
+    Inactive(ba::Inactive),
 }
 
 struct Inbox {
-    slots: KVVec<Option<ManagementPacket>>,
+    slots: KVVec<Option<Input>>,
+    frame_limit: usize,
+    frames: usize,
     head: usize,
     len: usize,
     armed: bool,
@@ -47,12 +55,19 @@ struct Inbox {
 
 impl Inbox {
     fn allocate(capacity: NonZeroUsize) -> Result<Self> {
-        let mut slots = KVVec::with_capacity(capacity.get(), GFP_KERNEL)?;
-        for _ in 0..capacity.get() {
+        // Each live station/TID can contribute at most one unresolved
+        // expiry; reserve those slots independently of RX frame pressure.
+        let control =
+            wireless_mt7925::status::STATION_COUNT * wireless_mt7925::rx_dispatch::peer::LANES;
+        let total = capacity.get().checked_add(control).ok_or(EINVAL)?;
+        let mut slots = KVVec::with_capacity(total, GFP_KERNEL)?;
+        for _ in 0..total {
             slots.push(None, GFP_KERNEL)?;
         }
         Ok(Self {
             slots,
+            frame_limit: capacity.get(),
+            frames: 0,
             head: 0,
             len: 0,
             armed: false,
@@ -60,24 +75,28 @@ impl Inbox {
         })
     }
 
-    fn push(&mut self, packet: ManagementPacket) -> core::result::Result<(), ManagementPacket> {
-        if self.sealed || self.len == self.slots.len() {
-            return Err(packet);
-        }
-        let index = (self.head + self.len) % self.slots.len();
-        self.slots[index] = Some(packet);
-        self.len += 1;
-        Ok(())
+    fn available(&self, frame: bool) -> bool {
+        !self.sealed && self.len < self.slots.len() && (!frame || self.frames < self.frame_limit)
     }
 
-    fn pop(&mut self) -> Option<ManagementPacket> {
+    // Only the owning mutex's typed enqueue functions call this after
+    // checking capacity. No conversion/recovery of another input variant.
+    fn push(&mut self, input: Input) {
+        self.frames += usize::from(matches!(&input, Input::Frame(_)));
+        let index = (self.head + self.len) % self.slots.len();
+        self.slots[index] = Some(input);
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<Input> {
         if self.len == 0 {
             return None;
         }
-        let packet = self.slots[self.head].take();
+        let input = self.slots[self.head].take();
         self.head = (self.head + 1) % self.slots.len();
         self.len -= 1;
-        packet
+        self.frames -= usize::from(matches!(&input, Some(Input::Frame(_))));
+        input
     }
 }
 
@@ -128,7 +147,26 @@ impl<S: Receive> DeferredRx<S> {
         packet: ManagementPacket,
     ) -> core::result::Result<(), ManagementPacket> {
         let mut inbox = this.inbox.lock();
-        inbox.push(packet)?;
+        if !inbox.available(true) {
+            return Err(packet);
+        }
+        inbox.push(Input::Frame(packet));
+        Self::arm(this, &mut inbox);
+        Ok(())
+    }
+
+    /// Queue the exact timer receipt in the same FIFO, using reserved
+    /// control capacity. Failure returns it for the original host's
+    /// teardown/recovery policy.
+    pub(crate) fn enqueue_inactive(
+        this: &Arc<Self>,
+        event: ba::Inactive,
+    ) -> core::result::Result<(), ba::Inactive> {
+        let mut inbox = this.inbox.lock();
+        if !inbox.available(false) {
+            return Err(event);
+        }
+        inbox.push(Input::Inactive(event));
         Self::arm(this, &mut inbox);
         Ok(())
     }
@@ -161,7 +199,10 @@ impl<S: Receive> WorkItem for DeferredRx<S> {
         for _ in 0..64 {
             let packet = this.inbox.lock().pop();
             let Some(packet) = packet else { break };
-            this.sink.receive(packet);
+            match packet {
+                Input::Frame(packet) => this.sink.receive(packet),
+                Input::Inactive(event) => this.sink.inactive(event),
+            }
         }
         let mut inbox = this.inbox.lock();
         inbox.armed = false;

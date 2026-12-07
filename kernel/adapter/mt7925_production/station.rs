@@ -779,7 +779,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     pub(crate) fn reserve_ba(
         &mut self,
         registry: &Registry<'_, impl ProfileSource>,
-        reply: &ba::Reply,
+        reply: &ba::ActionTx,
         frame: &mut Option<CpuPacket>,
         storage: &mut Option<PacketStorage<Account>>,
     ) -> dispatch::Result<Packet<Account>> {
@@ -1166,6 +1166,46 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             namespace: owner.net.id(),
         };
         Ok((owner, mlme))
+    }
+
+    /// Resolve a timer event by the original peer lifetime, selecting a
+    /// still-admitted management link, preferring the association link.
+    pub(crate) fn ba_route(&self, peer: NonZeroU64) -> dispatch::Result<NoticeRoute> {
+        let owner = self
+            .stations
+            .iter()
+            .flatten()
+            .find(|owner| {
+                owner
+                    .peer
+                    .as_ref()
+                    .is_some_and(|original| original.lifetime() == peer)
+            })
+            .ok_or(dispatch::Error::STALE)?;
+        let request = owner.original()?;
+        let valid = |binding: management_rx::Binding| {
+            binding.source().link().peer == peer
+                && owner.native.admission(binding.rx()) != Admission::Closed
+        };
+        let binding = owner
+            .management
+            .get(usize::from(request.target.primary()))
+            .copied()
+            .flatten()
+            .filter(|binding| valid(*binding))
+            .or_else(|| {
+                owner
+                    .management
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .find(|binding| valid(*binding))
+            })
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        Ok(NoticeRoute {
+            interface: owner.id,
+            binding,
+        })
     }
 
     /// Actual associated link inventory for a station BA operation.

@@ -26,7 +26,7 @@ use crate::{
 };
 
 use super::{
-    DeferredRx, Receive,
+    DeferredRx, Receive, ba,
     ingress::{Ingress, Notices, Rejection, Routed},
 };
 
@@ -37,6 +37,8 @@ use super::{
 pub(crate) trait Effects: Send + Sync + 'static {
     fn accepted(&self, routed: Routed);
     fn rejected(&self, reason: Rejection, notification: dispatch::Result<bool>);
+    /// A definitive local BA timeout result, outside all service gates.
+    fn expired(&self, event: ba::Inactive, action: dispatch::Result<Option<ba::ActionTx>>);
 }
 
 type Project<F, R> = fn(&mut F) -> dispatch::Result<&mut Datapath<R>>;
@@ -96,6 +98,15 @@ impl<P: Frontend, I: ProfileSource, F, G, R: PolicyProvider> Bound<P, I, F, G, R
         }
     }
 
+    fn inactive(&self, event: ba::Inactive) -> dispatch::Result<Option<ba::ActionTx>> {
+        Ingress {
+            core: &self.core,
+            wiphy: self.wiphy,
+            project: self.project,
+        }
+        .expire_rx_ba(&self.port, event)
+    }
+
     fn join(&mut self) -> dispatch::Result<()> {
         Ingress {
             core: &self.core,
@@ -143,6 +154,17 @@ where
             Outcome::Accepted(routed) => self.effects.accepted(routed),
             Outcome::Rejected(reason, result) => self.effects.rejected(reason, result),
         }
+    }
+
+    fn inactive(&self, event: ba::Inactive) {
+        let result = {
+            let phase = self.phase.lock();
+            match &*phase {
+                Phase::Bound(bound) => bound.inactive(event),
+                Phase::Unbound | Phase::Closed => Ok(None),
+            }
+        };
+        self.effects.expired(event, result);
     }
 }
 
@@ -253,6 +275,15 @@ where
         packet: ManagementPacket,
     ) -> core::result::Result<(), ManagementPacket> {
         DeferredRx::enqueue(&self.inbox, packet)
+    }
+
+    /// Join the original timer callback to the same sleepable control
+    /// worker. No Port entry, firmware wait or Core access in the callback.
+    pub(crate) fn enqueue_inactive(
+        &self,
+        event: ba::Inactive,
+    ) -> core::result::Result<(), ba::Inactive> {
+        DeferredRx::enqueue_inactive(&self.inbox, event)
     }
 
     /// The original Host closes producer admission and joins the worker
