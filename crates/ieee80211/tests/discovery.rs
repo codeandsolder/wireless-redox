@@ -74,3 +74,49 @@ fn malformed_or_non_discovery_frames_are_rejected() {
         Some(Error::InvalidAddress)
     );
 }
+
+#[test]
+fn ssid_length_binary_octets_and_unicast_probe_receiver() -> Result<(), Error> {
+    let name = [
+        0, 0xff, 0x80, 0x41, 0, 0x7f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0,
+    ];
+    for length in 1u8..=32 {
+        let mut ies = vec![0, length];
+        ies.extend_from_slice(&name[..usize::from(length)]);
+        let mut bytes = advertisement(5, &ies);
+        bytes[4..10].copy_from_slice(&[2, 9, 8, 7, 6, 5]);
+        let observed = Observation::parse(&bytes)?;
+        assert_eq!(observed.receiver, [2, 9, 8, 7, 6, 5]);
+        assert_eq!(
+            observed.ssid,
+            if length == 1 {
+                Ssid::Hidden
+            } else {
+                Ssid::Named(&name[..usize::from(length)])
+            }
+        );
+    }
+    let mut too_long = vec![0, 33];
+    too_long.extend_from_slice(&[b'x'; 33]);
+    assert_eq!(
+        Observation::parse(&advertisement(8, &too_long)).err(),
+        Some(Error::InvalidSsid)
+    );
+    let bytes = advertisement(8, &[]);
+    for length in 24..36 {
+        assert_eq!(
+            Observation::parse(&bytes[..length]).err(),
+            Some(Error::Truncated)
+        );
+    }
+    for start in [10, 16] {
+        let mut invalid = bytes.clone();
+        invalid[start..start + 6].fill(0);
+        assert_eq!(
+            Observation::parse(&invalid).err(),
+            Some(Error::InvalidAddress)
+        );
+    }
+    Ok(())
+}
