@@ -133,6 +133,18 @@ impl Channels {
         self.profile
     }
 
+    /// Current acknowledged row, never retained stale regulatory metadata.
+    pub(crate) fn frequency(&self, khz: u32) -> Option<Frequency> {
+        if !self.current() {
+            return None;
+        }
+        self.bands
+            .iter()
+            .flat_map(|band| band.iter())
+            .find(|row| row.khz == khz)
+            .copied()
+    }
+
     fn current(&self) -> bool {
         self.gate.current(self.revision)
     }
