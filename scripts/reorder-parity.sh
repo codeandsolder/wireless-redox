@@ -23,6 +23,7 @@ cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mac80211 --example reorder_trace -- generate > "$work/input"
 "$work/oracle" < "$work/input" > "$work/c-values"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mac80211 --example reorder_trace < "$work/input" > "$work/rust-values"
+require_oracle_evidence "$work/c-values" "$work/rust-values"
 if ! cmp "$work/c-values" "$work/rust-values"; then
     # Show the first mismatching operation and a little context, not a huge diff.
     diff -u "$work/c-values" "$work/rust-values" | head -80

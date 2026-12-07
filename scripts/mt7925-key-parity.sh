@@ -31,5 +31,6 @@ link_oracle "$work" oracle "$@"
 ./oracle > c-values
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --example key_reference > "$work/rust-values"
+require_oracle_evidence "$work/c-values" "$work/rust-values"
 cmp "$work/c-values" "$work/rust-values"
 printf 'MT7925 KEY_V3 parity (240 cases) passed.\n'

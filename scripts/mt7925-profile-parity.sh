@@ -36,5 +36,6 @@ link_oracle "$work" oracle "$@"
 ./oracle > c-values
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --example profile_reference > "$work/rust-values"
+require_oracle_evidence "$work/c-values" "$work/rust-values"
 diff -u "$work/c-values" "$work/rust-values"
 printf 'MT7925 profile parity: 101 channels, 12 rates, 12 fixed-rate slots, 12 PPE records passed.\n'

@@ -29,5 +29,6 @@ link_oracle "$work" oracle "$@"
 ./oracle > c-values
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --example txfree_reference > "$work/rust-values"
+require_oracle_evidence "$work/c-values" "$work/rust-values"
 cmp "$work/c-values" "$work/rust-values"
 printf 'MT7925 TX-free notification parity (32767 cases) passed.\n'

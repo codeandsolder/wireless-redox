@@ -30,5 +30,6 @@ link_oracle "$work" oracle "$@"
 ./oracle > c-values
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --example rx_normalize_reference > "$work/rust-values"
+require_oracle_evidence "$work/c-values" "$work/rust-values"
 cmp "$work/c-values" "$work/rust-values"
 printf 'MT7925 reverse-translation and extended-IV parity (4096 cases) passed.\n'

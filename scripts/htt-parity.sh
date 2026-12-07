@@ -38,5 +38,6 @@ link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example htt_reference > "$work/rust-values"
+require_oracle_evidence "$work/c-values" "$work/rust-values"
 cmp "$work/c-values" "$work/rust-values"
 printf 'Matched 2 original C HTT version requests and 220,320 SRNG setup messages and 6,912 RX selection commands and 48 original monitor mode publications.\n'

@@ -35,6 +35,7 @@ link_oracle "$work" oracle "$@"
 cd "$repo"
 cargo +nightly-2026-11-26 run --quiet --locked --offline --target-dir "$target" -p wireless-mac80211 --example tid_link_reference -- "$work/cases" > "$work/rust-values"
 "$work/oracle" < "$work/cases" > "$work/c-values"
+require_oracle_evidence "$work/c-values" "$work/rust-values"
 if ! cmp "$work/c-values" "$work/rust-values"; then
     diff -u "$work/c-values" "$work/rust-values" | head -80
     exit 1

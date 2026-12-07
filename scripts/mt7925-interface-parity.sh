@@ -37,6 +37,7 @@ link_oracle "$work" oracle "$@"
 ./oracle > c-values
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --example interface_reference > "$work/rust-values"
+require_oracle_evidence "$work/c-values" "$work/rust-values"
 if ! cmp "$work/c-values" "$work/rust-values"; then
     cmp -l "$work/c-values" "$work/rust-values" | head -20
     exit 1

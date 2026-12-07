@@ -44,5 +44,6 @@ link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example monitor_reference > "$work/rust-values"
+require_oracle_evidence "$work/c-values" "$work/rust-values"
 cmp "$work/c-values" "$work/rust-values"
 printf 'Matched original monitor source/destination layouts, HAL TLV masks, embedded capture reference extents and flags, typed telemetry, MPDU/MSDU fields, U-SIG, EHT-SIG MRU placement fields, HE-SIG-A/B monitor fields, full MAC header validity and layout.\n'

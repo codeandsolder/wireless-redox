@@ -31,6 +31,7 @@ cd "$repo"
 for domain in rings commands; do
     "$work/oracle" "$domain" > "$work/c-values"
     cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example srng_reo_reference -- "$domain" > "$work/rust-values"
+    require_oracle_evidence "$work/c-values" "$work/rust-values"
     cmp "$work/c-values" "$work/rust-values"
 done
 printf 'Matched 137,216 original C source/destination ring trace steps and 655,360 REO command descriptors (131,072 PN configurations).\n'

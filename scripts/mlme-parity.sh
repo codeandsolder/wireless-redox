@@ -33,5 +33,6 @@ link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mac80211 --example mlme_reference > "$work/rust-values"
+require_oracle_evidence "$work/c-values" "$work/rust-values"
 cmp "$work/c-values" "$work/rust-values"
 printf 'Matched 4096 original C wire pairs, 8320 authentication classifications, 18 retry/ACK traces and 640 original authentication transaction field triples.\n'

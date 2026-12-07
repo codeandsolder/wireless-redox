@@ -51,6 +51,7 @@ else
 fi
 "$work/oracle" < "$work/input" > "$work/c-values"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mac80211 --example tx_scheduler_trace < "$work/input" > "$work/rust-values"
+require_oracle_evidence "$work/c-values" "$work/rust-values"
 if ! cmp "$work/c-values" "$work/rust-values"; then
     paste "$work/input" "$work/c-values" "$work/rust-values" | awk -F "\t" '$2 != $3 { print NR ": " $1; print "C: " $2; print "Rust: " $3; exit }'
     exit 1

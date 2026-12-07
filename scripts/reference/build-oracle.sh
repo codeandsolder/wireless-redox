@@ -20,3 +20,14 @@ link_oracle() (
     cd "$oracle_work" || exit
     "$@" "$oracle_output.o" -o "$oracle_output"
 )
+
+# A byte-for-byte match is evidence only when the oracle actually emitted
+# observations. In particular, a shared empty input can make both outputs empty.
+require_oracle_evidence() {
+    for evidence do
+        if [ ! -s "$evidence" ]; then
+            printf 'Missing or empty oracle evidence: %s\n' "$evidence" >&2
+            return 1
+        fi
+    done
+}

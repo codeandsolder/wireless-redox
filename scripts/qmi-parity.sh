@@ -52,5 +52,6 @@ link_oracle "$work" oracle "$@"
 "$work/oracle" "$work/c-requests" > "$work/c-grants"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example qmi_reference < "$work/c-requests" > "$work/rust-grants"
+require_oracle_evidence "$work/c-grants" "$work/rust-grants"
 cmp "$work/c-grants" "$work/rust-grants"
 printf 'Decoded 4,096 original C QMI memory requests and matched 4,096 grants and 4,096 host capability datagrams, 512 complete file transfers, 512 WLAN startup sequences and both original Wave 7 CE profile extents.\n'

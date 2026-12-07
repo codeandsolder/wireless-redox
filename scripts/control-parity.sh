@@ -27,6 +27,7 @@ link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example control_reference > "$work/rust-values"
+require_oracle_evidence "$work/c-values" "$work/rust-values"
 if ! cmp "$work/c-values" "$work/rust-values"; then
     diff -u "$work/c-values" "$work/rust-values" | head -80
     exit 1

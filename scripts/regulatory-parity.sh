@@ -27,6 +27,7 @@ link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-cfg80211 --example regulatory_oracle > "$work/rust-values"
+require_oracle_evidence "$work/c-values" "$work/rust-values"
 cmp "$work/c-values" "$work/rust-values"
 printf 'Matched original C: 2,359,296 puncturing cases, 192 automatic-bandwidth cases, and 36,864 rule intersections.\n'
 tail -n 1 "$work/rust-values"

@@ -23,5 +23,6 @@ link_oracle "$work" oracle "$@"
 "$work/oracle" "$work/cases" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example firmware_files_reference < "$work/cases" > "$work/rust-values"
+require_oracle_evidence "$work/c-values" "$work/rust-values"
 cmp "$work/c-values" "$work/rust-values"
 printf 'Matched 4,096 original board-name/container selections and 2,048 firmware feature/image manifests.\n'

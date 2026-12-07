@@ -29,5 +29,6 @@ sed -n '/^static inline bool ieee80211_is_public_action(/,/^}/p; /^static inline
 compile_oracle "$work" "$repo/scripts/reference/ranging_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I.
 link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
+require_oracle_evidence "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ieee80211 --example ranging_reference < "$work/c-values"

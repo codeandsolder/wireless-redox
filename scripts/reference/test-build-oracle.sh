@@ -23,3 +23,25 @@ for directory in "$fixture/first" "$fixture/second/deeper"; do
 done
 cmp "$fixture/first/oracle.o" "$fixture/second/deeper/oracle.o"
 printf 'Stable oracle source coordinates and byte-identical objects verified.\n'
+
+# Parity cannot pass with no observations, even if both files compare equal.
+: > "$fixture/empty"
+printf '%s\n' 'observation' > "$fixture/evidence"
+require_oracle_evidence "$fixture/evidence"
+require_oracle_evidence "$fixture/evidence" "$fixture/evidence"
+for invalid in "$fixture/empty" "$fixture/missing"; do
+    if require_oracle_evidence "$invalid" 2>/dev/null; then
+        printf 'Accepted absent evidence: %s\n' "$invalid" >&2
+        exit 1
+    fi
+    if require_oracle_evidence "$fixture/evidence" "$invalid" 2>/dev/null ||
+        require_oracle_evidence "$invalid" "$fixture/evidence" 2>/dev/null; then
+        printf 'Accepted incomplete comparison: %s\n' "$invalid" >&2
+        exit 1
+    fi
+done
+if require_oracle_evidence "$fixture/empty" "$fixture/empty" 2>/dev/null; then
+    printf 'Accepted vacuous comparison\n' >&2
+    exit 1
+fi
+printf 'Nonempty oracle evidence contract verified.\n'
