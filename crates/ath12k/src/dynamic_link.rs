@@ -1,0 +1,517 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Qualified Wave 7 dynamic link removal and link-info wire records.
+//!
+//! The original association owner resolves firmware routes and retains
+//! resources. Neither a countdown nor a link-info report is a producer fence.
+//! Firmware support and timing semantics require separate live qualification.
+
+use crate::{
+    transport::VifTarget,
+    wmi::{Message, Tag},
+};
+use wireless_mac80211::{
+    link_reconfiguration::{Authority, Id, LinkState, Notice, wire},
+    mlme::topology::{Address, LINK_COUNT, Link},
+};
+
+/// Dynamic AP link-removal command (not the same-numbered report event).
+pub const REMOVE_CMD: u32 = 0x48006;
+/// Firmware removal countdown event.
+pub const COUNTDOWN_EVENT: u32 = 0x48004;
+/// Query MLD link state.
+pub const QUERY_CMD: u32 = 0x48008;
+/// Response to the link-state query.
+pub const REPORT_EVENT: u32 = 0x48006;
+
+/// Wire, identity or transaction failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Malformed or unqualified wire record.
+    Wire,
+    /// Original association, link or firmware route is no longer current.
+    Identity,
+    /// Insufficient output or invalid command geometry.
+    Geometry,
+    /// Outstanding operation or required ingress fence.
+    Busy,
+    /// No matching outstanding query.
+    State,
+}
+
+/// Exact original firmware route resolved by the owning inventory, alongside
+/// the shared association/link incarnation. These are separate ID domains.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Binding {
+    /// Original boot, radio and VIF lifetime (not merely the wire VDEV).
+    pub vif: VifTarget,
+    /// Original shared association link.
+    pub link: Id,
+}
+
+impl Binding {
+    fn retained(self, authority: &Authority) -> Result<(Link, LinkState), Error> {
+        if self.vif.vdev > u32::from(u8::MAX) {
+            return Err(Error::Identity);
+        }
+        let (link, state, _) = authority.view(self.link).ok_or(Error::Identity)?;
+        Ok((link, state))
+    }
+
+    fn live(self, authority: &Authority) -> Result<Link, Error> {
+        let (link, state) = self.retained(authority)?;
+        if state != LinkState::Live {
+            return Err(Error::Identity);
+        }
+        Ok(link)
+    }
+}
+
+fn word(bytes: &[u8], offset: usize) -> Result<u32, Error> {
+    let bytes = bytes.get(offset..).ok_or(Error::Wire)?;
+    Ok(u32::from_le_bytes(
+        *bytes.first_chunk::<4>().ok_or(Error::Wire)?,
+    ))
+}
+
+fn put(out: &mut [u8], offset: usize, value: u32) {
+    out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Encode a complete local AP removal IE, including the outer extension
+/// element header.
+///
+/// The VDEV is the exact link to be removed (the recovered
+/// parser checks the optional profile MAC against that VDEV's address).
+///
+/// The caller qualifies the AP role, negotiated service, regulatory policy,
+/// original inventory bindings and command publication. The shared lifecycle
+/// owner remains responsible for the complete announcement and retirement.
+///
+/// # Errors
+/// Wrong link or association, unsupported IE layout, or insufficient output.
+/// Output is unchanged on failure.
+pub fn encode_removal(
+    authority: &Authority,
+    binding: Binding,
+    ie: &[u8],
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    let link = binding.live(authority)?;
+    let target = binding.link;
+    let ([255, len, wire::EXTENSION], data) = ie.split_first_chunk::<3>().ok_or(Error::Wire)?
+    else {
+        return Err(Error::Wire);
+    };
+    if usize::from(*len) != data.len() + 1 {
+        return Err(Error::Wire);
+    }
+    let element = wire::Element::parse(data).map_err(|_| Error::Wire)?;
+    // The recovered command parser accepts a single unfragmented profile,
+    // with an optional MLD address and link address/countdown. No extension
+    // subelements may precede or follow that profile.
+    if element
+        .common
+        .mld
+        .is_some_and(|address| address != target.mld.local)
+        || !element.common.extra.is_empty()
+    {
+        return Err(Error::Wire);
+    }
+    let common_len = usize::from(*data.get(2).ok_or(Error::Wire)?);
+    let profile = data.get(2 + common_len..).ok_or(Error::Wire)?;
+    let ([0, len], profile) = profile.split_first_chunk::<2>().ok_or(Error::Wire)? else {
+        return Err(Error::Wire);
+    };
+    if usize::from(*len) != profile.len() {
+        return Err(Error::Wire);
+    }
+    let profile = wire::Profile::parse(profile).map_err(|_| Error::Wire)?;
+    if profile.link != target.number
+        || profile.operation != wire::Operation::ApRemoval
+        || profile.control & !0x006f != 0
+        || profile.address.is_some_and(|address| address != link.local)
+        || !profile.extra.is_empty()
+        || !profile.body.is_empty()
+    {
+        return Err(Error::Wire);
+    }
+    let padded = ie.len().next_multiple_of(4);
+    let size = 20 + padded;
+    let valid = u32::try_from(ie.len()).map_err(|_| Error::Geometry)?;
+    let array = u32::try_from(padded).map_err(|_| Error::Geometry)?;
+    let out = out.get_mut(..size).ok_or(Error::Geometry)?;
+    out.fill(0);
+    put(out, 0, REMOVE_CMD);
+    put(out, 4, 0x0464_0008);
+    put(out, 8, binding.vif.vdev);
+    put(out, 12, valid);
+    put(out, 16, 0x0011_0000 | array);
+    out[20..20 + ie.len()].copy_from_slice(ie);
+    Ok(size)
+}
+
+/// Original removal countdown and clock observations. No clock rate, TBTT
+/// reference instant or absolute deadline is inferred from these raw fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Countdown {
+    /// Firmware VDEV.
+    pub vdev: u32,
+    /// Remaining TBTTs.
+    pub count: u16,
+    /// Original raw `QTimer` sample.
+    pub qtimer: u64,
+    /// Original raw TSF sample.
+    pub tsf: u64,
+}
+
+impl Countdown {
+    /// Decode the fixed countdown and both 64-bit timestamp pairs.
+    ///
+    /// # Errors
+    /// Wrong ID, malformed records or countdown outside the recovered range.
+    pub fn parse(message: Message<'_>) -> Result<Self, Error> {
+        if message.header.id.get() != COUNTDOWN_EVENT {
+            return Err(Error::Wire);
+        }
+        let mut records = message.tlvs.iter();
+        let fixed = records.next().ok_or(Error::Wire)?;
+        let time = records.next().ok_or(Error::Wire)?;
+        if fixed.tag != Tag(0x463)
+            || fixed.value.len() != 4
+            || time.tag != Tag(0x462)
+            || time.value.len() != 20
+            || records.next().is_some()
+        {
+            return Err(Error::Wire);
+        }
+        let vdev = word(fixed.value, 0)?;
+        if vdev > u32::from(u8::MAX) {
+            return Err(Error::Wire);
+        }
+        Ok(Self {
+            vdev,
+            count: u16::try_from(word(time.value, 0)?).map_err(|_| Error::Wire)?,
+            qtimer: u64::from(word(time.value, 4)?) | (u64::from(word(time.value, 8)?) << 32),
+            tsf: u64::from(word(time.value, 12)?) | (u64::from(word(time.value, 16)?) << 32),
+        })
+    }
+
+    /// Bind the event to the original retained link. The ingress owner must
+    /// supply the actual resolved VIF, not stamp a stale event with the
+    /// newest incarnation. The notice is only one entry, not a complete
+    /// announcement; it cannot cancel other links' pending deadlines.
+    ///
+    /// # Errors
+    /// Wrong or stale firmware route or shared link.
+    pub fn notice(
+        self,
+        original: Binding,
+        ingress: Binding,
+        authority: &Authority,
+    ) -> Result<Notice, Error> {
+        original.retained(authority)?;
+        if ingress != original || self.vdev != original.vif.vdev {
+            return Err(Error::Identity);
+        }
+        Ok(Notice {
+            id: original.link,
+            count: self.count,
+        })
+    }
+}
+
+/// Which original MLD address the firmware query addresses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MldAddress {
+    /// The local MLD (AP-side inventory).
+    Local,
+    /// The associated peer MLD (station-side inventory).
+    Peer,
+}
+
+/// Original query scope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Query {
+    /// Actual live route and association incarnation.
+    pub binding: Binding,
+    /// Requested MLD identity.
+    pub address: MldAddress,
+}
+
+impl Query {
+    const fn address(self) -> Address {
+        match self.address {
+            MldAddress::Local => self.binding.link.mld.local,
+            MldAddress::Peer => self.binding.link.mld.remote,
+        }
+    }
+
+    /// Encode the fixed query, including the WMI message header.
+    ///
+    /// # Errors
+    /// Stale link or insufficient output (unchanged on error).
+    pub fn encode(self, authority: &Authority, out: &mut [u8]) -> Result<usize, Error> {
+        self.binding.live(authority)?;
+        let out = out.get_mut(..20).ok_or(Error::Geometry)?;
+        out.fill(0);
+        put(out, 0, QUERY_CMD);
+        put(out, 4, 0x0489_000c);
+        put(out, 8, self.binding.vif.vdev);
+        out[12..18].copy_from_slice(&self.address().bytes());
+        Ok(out.len())
+    }
+}
+
+/// Per-link firmware activity; reserved encodings are preserved without
+/// granting activity or inferring teardown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Activity {
+    /// Firmware reports inactive.
+    Inactive,
+    /// Firmware reports active.
+    Active,
+    /// Unqualified status (2 or 3).
+    Unknown(u8),
+}
+
+/// Original checked per-link observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LinkInfo {
+    /// Firmware VDEV identifier, scoped to the owning firmware route.
+    pub vdev: u8,
+    /// IEEE link identifier (not a hardware link number).
+    pub number: u8,
+    /// Firmware-reported activity.
+    pub activity: Activity,
+    /// Original channel frequency in MHz.
+    pub frequency_mhz: u32,
+}
+
+/// Firmware report. Nonzero status is never a successful snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Report {
+    /// Raw status: 0 success, 1 failure, 2 not up, 3 roaming, 4 non-MLO.
+    pub status: u32,
+    /// Echoed query VDEV.
+    pub vdev: u32,
+    /// Echoed MLD address.
+    pub mld: Address,
+    /// Original hardware mode index, not a radio identifier.
+    pub hw_mode: u32,
+    links: [Option<LinkInfo>; LINK_COUNT],
+}
+
+impl Report {
+    /// Parse the fixed header and bounded nested array. Repeated IEEE link
+    /// IDs and reserved high bits cannot masquerade as distinct observations.
+    ///
+    /// # Errors
+    /// Wrong event, malformed header, invalid address or nested array.
+    pub fn parse(message: Message<'_>) -> Result<Self, Error> {
+        if message.header.id.get() != REPORT_EVENT {
+            return Err(Error::Wire);
+        }
+        let mut records = message.tlvs.iter();
+        let fixed = records.next().ok_or(Error::Wire)?;
+        if fixed.tag != Tag(0x48a) || fixed.value.len() != 20 {
+            return Err(Error::Wire);
+        }
+        let status = word(fixed.value, 0)?;
+        let vdev = word(fixed.value, 4)?;
+        let mac = fixed.value.get(8..14).ok_or(Error::Wire)?;
+        let mld = Address::new(mac.try_into().map_err(|_| Error::Wire)?).ok_or(Error::Wire)?;
+        if vdev > u32::from(u8::MAX) {
+            return Err(Error::Wire);
+        }
+        let hw_mode = word(fixed.value, 16)?;
+        let mut links = [None; LINK_COUNT];
+        if let Some(array) = records.next() {
+            // Stock firmware allocates the array header even for zero
+            // entries, but branches around its write. The WMI allocator
+            // clears the payload (PD2 d03311d0). Accept precisely that
+            // empty record, never an unknown nonempty extension.
+            let empty = array.tag == Tag(0) && array.value.is_empty();
+            if (!empty && array.tag != Tag::ARRAY_STRUCT) || records.next().is_some() {
+                return Err(Error::Wire);
+            }
+            for entry in array.nested().map_err(|_| Error::Wire)?.iter() {
+                if entry.tag != Tag(0x48b) || entry.value.len() != 8 {
+                    return Err(Error::Wire);
+                }
+                let bits = word(entry.value, 0)?;
+                if bits >> 18 != 0 {
+                    return Err(Error::Wire);
+                }
+                let [vdev, number, activity, _] = bits.to_le_bytes();
+                let slot = links.get_mut(usize::from(number)).ok_or(Error::Wire)?;
+                if slot.is_some() {
+                    return Err(Error::Wire);
+                }
+                *slot = Some(LinkInfo {
+                    vdev,
+                    number,
+                    activity: match activity {
+                        0 => Activity::Inactive,
+                        1 => Activity::Active,
+                        raw => Activity::Unknown(raw),
+                    },
+                    frequency_mhz: word(entry.value, 4)?,
+                });
+            }
+        } else if status == 0 {
+            return Err(Error::Wire);
+        }
+        Ok(Self {
+            status,
+            vdev,
+            mld,
+            hw_mode,
+            links,
+        })
+    }
+
+    /// Return a reported record only for successful query status.
+    /// Missing records and inactive state are not retirement evidence.
+    #[must_use = "do not infer link absence from an omitted observation"]
+    pub fn link(&self, number: u8) -> Option<LinkInfo> {
+        if self.status != 0 {
+            return None;
+        }
+        self.links.get(usize::from(number)).copied().flatten()
+    }
+}
+
+/// One completed observation with the immutable original route inventory.
+///
+/// The caller compares each record against the actual current binding,
+/// preventing an old response from being attached to a replacement link.
+#[derive(Debug)]
+pub struct Completed<'a> {
+    pending: Pending<'a>,
+    report: Report,
+}
+
+impl Completed<'_> {
+    /// Original report, including status and uninterpreted hardware mode.
+    #[must_use = "inspect the original firmware observation"]
+    pub const fn report(&self) -> &Report {
+        &self.report
+    }
+
+    /// Resolve a reported entry against its original and current identities.
+    /// No shared topology or hardware state is modified. Frequency is an
+    /// observation, not proof of the configured or legal channel.
+    ///
+    /// # Errors
+    /// Foreign association, replaced link or mismatched firmware VDEV.
+    pub fn observe(
+        &self,
+        current: Binding,
+        authority: &Authority,
+    ) -> Result<Option<LinkInfo>, Error> {
+        self.pending.query.binding.retained(authority)?;
+        current.retained(authority)?;
+        if !self.pending.routes.contains(&current) {
+            return Err(Error::Identity);
+        }
+        let Some(info) = self.report.link(current.link.number) else {
+            return Ok(None);
+        };
+        if u32::from(info.vdev) != current.vif.vdev {
+            return Err(Error::Identity);
+        }
+        Ok(Some(info))
+    }
+}
+
+#[derive(Debug)]
+struct Pending<'a> {
+    query: Query,
+    routes: &'a [Binding],
+}
+
+/// Single outstanding query on the serialized ingress route.
+///
+/// Since firmware
+/// echoes no request serial, the owner must fence/drain ingress before reuse
+/// after either a response or an ambiguous publication/timeout. The original
+/// route snapshot is borrowed, not a second topology owner.
+#[derive(Debug, Default)]
+pub struct QuerySlot<'a> {
+    pending: Option<Pending<'a>>,
+    draining: bool,
+}
+
+impl<'a> QuerySlot<'a> {
+    /// Encode and reserve a new query before publishing it. The owner
+    /// supplies the immutable original resolved route inventory for the
+    /// links whose observations it intends to consume.
+    ///
+    /// # Errors
+    /// Busy slot, duplicate or invalid binding or output.
+    pub fn begin(
+        &mut self,
+        query: Query,
+        routes: &'a [Binding],
+        authority: &Authority,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        if self.pending.is_some() || self.draining {
+            return Err(Error::Busy);
+        }
+        if !routes.contains(&query.binding) || routes.len() > LINK_COUNT {
+            return Err(Error::Identity);
+        }
+        let mut seen = 0u16;
+        for route in routes {
+            route.retained(authority)?;
+            let bit = 1u16 << route.link.number;
+            if route.link.mld != query.binding.link.mld || seen & bit != 0 {
+                return Err(Error::Identity);
+            }
+            seen |= bit;
+        }
+        let size = query.encode(authority, out)?;
+        self.pending = Some(Pending { query, routes });
+        Ok(size)
+    }
+
+    /// Accept only a response correlated to the original ingress binding,
+    /// VDEV and MLD. Both success and failure require drain before reuse.
+    ///
+    /// # Errors
+    /// No pending request or stale/mismatched response.
+    pub fn complete(
+        &mut self,
+        ingress: Binding,
+        authority: &Authority,
+        report: Report,
+    ) -> Result<Completed<'a>, Error> {
+        let pending = self.pending.as_ref().ok_or(Error::State)?;
+        let query = pending.query;
+        query.binding.retained(authority)?;
+        if ingress != query.binding
+            || report.vdev != query.binding.vif.vdev
+            || report.mld != query.address()
+        {
+            return Err(Error::Identity);
+        }
+        let pending = self.pending.take().ok_or(Error::State)?;
+        self.draining = true;
+        Ok(Completed { pending, report })
+    }
+
+    /// Abandon a possibly published request; do not make its identity reusable.
+    pub const fn abandon(&mut self) {
+        if self.pending.take().is_some() {
+            self.draining = true;
+        }
+    }
+
+    /// Release only after the owner has actually fenced the response route
+    /// (or proved the reserved command was never published). Not a fence itself.
+    pub const fn ingress_fenced(&mut self) {
+        self.pending = None;
+        self.draining = false;
+    }
+}
