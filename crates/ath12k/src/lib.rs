@@ -87,6 +87,7 @@ pub mod rx_reinject;
 pub mod rx_route;
 pub mod rx_wire;
 pub mod scan;
+pub mod sounding;
 pub mod srng;
 pub mod srng_hw;
 pub mod tcl;

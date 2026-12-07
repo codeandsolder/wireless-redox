@@ -185,6 +185,30 @@ impl SpectralMetadata {
     }
 }
 
+/// Inner tag evidence for the two sounding-specific array records.
+///
+/// The stock host attribute table qualifies array order and stride but
+/// does not identify their nested tags. Supply these only from an exact
+/// target schema or capture, never by inferring a tag from record size.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FeedbackTags {
+    /// Qualified channel-vector metadata tag.
+    pub cv: Tag,
+    /// Qualified channel-quality metadata tag.
+    pub cqi: Tag,
+}
+
+/// Original, per-buffer borrowed metadata. Array order is not guessed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Metadata<'a> {
+    /// Spectral or CFR metadata from the first metadata array.
+    pub primary: Option<Tlv<'a>>,
+    /// Channel-vector metadata.
+    pub cv: Option<Tlv<'a>>,
+    /// Channel-quality metadata.
+    pub cqi: Option<Tlv<'a>>,
+}
+
 /// Fully validated release batch. Metadata remains borrowed, not copied.
 #[derive(Clone, Copy, Debug)]
 pub struct Release<'a> {
@@ -193,16 +217,19 @@ pub struct Release<'a> {
     /// Buffer consumer.
     pub module: Module,
     entries: Tlvs<'a>,
-    metadata: Tlvs<'a>,
+    primary: Tlvs<'a>,
+    cv: Option<Tlvs<'a>>,
+    cqi: Option<Tlvs<'a>>,
     count: usize,
 }
 
 impl<'a> Release<'a> {
     /// Parse a complete release before permitting any owner to be transferred.
+    /// Sounding requires separately qualified nested tag evidence.
     ///
     /// # Errors
     /// Wrong event, malformed entry, inconsistent count or ambiguous arrays.
-    pub fn parse(message: Message<'a>) -> Result<Self, Error> {
+    pub fn parse(message: Message<'a>, feedback: Option<FeedbackTags>) -> Result<Self, Error> {
         if message.header.id.get() != 0x401c {
             return Err(Error::Wire);
         }
@@ -210,24 +237,64 @@ impl<'a> Release<'a> {
         let [pdev, module, count, meta_count] = words::<4>(tlvs.next().ok_or(Error::Wire)?, 0x2c2)?;
         let module = Module::parse(module)?;
         let entries = array(tlvs.next().ok_or(Error::Wire)?)?;
-        let metadata = array(tlvs.next().ok_or(Error::Wire)?)?;
-        if entries.iter().count() != count as usize
-            || metadata.iter().count() != meta_count as usize
-            || (meta_count != count && (module == Module::Spectral || meta_count != 0))
-        {
+        let primary = array(tlvs.next().ok_or(Error::Wire)?)?;
+        let count = count as usize;
+        let meta_count = meta_count as usize;
+        if entries.iter().count() != count {
             return Err(Error::Wire);
         }
         for entry in entries.iter() {
             words::<2>(entry, 0x2c3)?;
         }
-        for meta in metadata.iter() {
-            if module == Module::Spectral {
-                SpectralMetadata::parse(meta)?;
+        let (cv, cqi) = if module == Module::Sounding {
+            let tags = feedback.ok_or(Error::Wire)?;
+            if tags.cv == tags.cqi
+                || tags.cv.0 < 32
+                || tags.cqi.0 < 32
+                || primary.iter().next().is_some()
+                || (meta_count != count && meta_count != 0)
+            {
+                return Err(Error::Wire);
             }
-        }
-        // Stock firmware appends empty optional CQI and CV arrays.
-        for trailing in tlvs {
-            if trailing.tag != Tag::ARRAY_STRUCT || !trailing.value.is_empty() {
+            let cv = array(tlvs.next().ok_or(Error::Wire)?)?;
+            let cqi = array(tlvs.next().ok_or(Error::Wire)?)?;
+            let cv_count = cv.iter().count();
+            let cqi_count = cqi.iter().count();
+            // The stock handler chooses one feedback class per buffer.
+            // Mixed, sparse or overlapping arrays lack a qualified mapping.
+            if !((cv_count == meta_count && cqi_count == 0)
+                || (cqi_count == meta_count && cv_count == 0))
+            {
+                return Err(Error::Wire);
+            }
+            for record in cv.iter() {
+                words::<7>(record, tags.cv.0)?;
+            }
+            for record in cqi.iter() {
+                words::<8>(record, tags.cqi.0)?;
+            }
+            (Some(cv), Some(cqi))
+        } else {
+            if primary.iter().count() != meta_count
+                || (meta_count != count && (module == Module::Spectral || meta_count != 0))
+            {
+                return Err(Error::Wire);
+            }
+            if module == Module::Spectral {
+                for meta in primary.iter() {
+                    SpectralMetadata::parse(meta)?;
+                }
+            }
+            (None, None)
+        };
+        // The vendor schema has a further 44-byte array whose semantics
+        // are not qualified here. Do not silently lose nonempty records.
+        let max_trailing = if module == Module::Sounding { 1 } else { 3 };
+        for (index, trailing) in tlvs.enumerate() {
+            if index >= max_trailing
+                || trailing.tag != Tag::ARRAY_STRUCT
+                || !trailing.value.is_empty()
+            {
                 return Err(Error::Wire);
             }
         }
@@ -235,8 +302,10 @@ impl<'a> Release<'a> {
             pdev,
             module,
             entries,
-            metadata,
-            count: count as usize,
+            primary,
+            cv,
+            cqi,
+            count,
         })
     }
 
@@ -255,10 +324,17 @@ impl<'a> Release<'a> {
             .map(|[low, high]| Descriptor::decode(low, high))
     }
 
-    /// Per-entry metadata in firmware order; CFR metadata may be absent.
-    #[must_use = "retain the original metadata with its matching owner"]
-    pub fn metadata(self) -> impl Iterator<Item = Tlv<'a>> {
-        self.metadata.iter()
+    /// One metadata tuple per original released mapping, in wire order.
+    #[must_use = "retain each metadata tuple with its matching owner"]
+    pub fn metadata(self) -> impl ExactSizeIterator<Item = Metadata<'a>> + 'a {
+        let mut primary = self.primary.iter();
+        let mut cv = self.cv.map(Tlvs::iter);
+        let mut cqi = self.cqi.map(Tlvs::iter);
+        (0..self.count).map(move |_| Metadata {
+            primary: primary.next(),
+            cv: cv.as_mut().and_then(Iterator::next),
+            cqi: cqi.as_mut().and_then(Iterator::next),
+        })
     }
 }
 

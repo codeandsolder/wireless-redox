@@ -22,6 +22,8 @@ pub enum Module {
     Spectral = 0,
     /// Channel frequency response.
     Cfr = 1,
+    /// Standalone sounding compressed feedback and channel quality.
+    Sounding = 2,
 }
 
 impl Module {
@@ -33,6 +35,7 @@ impl Module {
         match raw {
             0 => Ok(Self::Spectral),
             1 => Ok(Self::Cfr),
+            2 => Ok(Self::Sounding),
             _ => Err(Error::Wire),
         }
     }
@@ -306,7 +309,7 @@ impl<'a, B: RxIo, T> Owner<'a, B, T> {
         &mut self,
         radio: Radio,
         event: wire::Release<'_>,
-        mut deliver: impl FnMut(Released<T>, Option<crate::wmi::Tlv<'_>>),
+        mut deliver: impl FnMut(Released<T>, wire::Metadata<'_>),
     ) -> Result<(), Error> {
         if radio != self.radio
             || event.pdev != radio.firmware_pdev
@@ -325,8 +328,7 @@ impl<'a, B: RxIo, T> Owner<'a, B, T> {
                 }
             }
         }
-        let mut metadata = event.metadata();
-        for descriptor in event.descriptors() {
+        for (descriptor, metadata) in event.descriptors().zip(event.metadata()) {
             let index = (descriptor.cookie & (COOKIE_LIMIT - 1)) as usize % self.slots.len();
             let slot = &mut self.slots[index];
             slot.marked = false;
@@ -336,7 +338,7 @@ impl<'a, B: RxIo, T> Owner<'a, B, T> {
                         buffer: ManuallyDrop::into_inner(buffer),
                         descriptor,
                     },
-                    metadata.next(),
+                    metadata,
                 );
             }
         }
