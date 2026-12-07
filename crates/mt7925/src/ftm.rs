@@ -207,6 +207,29 @@ impl ReceivedFeedback {
     }
 }
 
+/// Original initiator estimator bookkeeping, not a calibrated measurement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EstimatorDiagnostics {
+    /// Negotiated measurement-count field used for burst termination.
+    pub frames_per_burst: u16,
+    /// Remaining burst count, as retained by the firmware.
+    pub remaining_bursts: u16,
+    /// Last processed remote dialog token.
+    pub last_dialog: u8,
+    /// Last processed remote follow-up token.
+    pub last_follow_up: u8,
+    /// Last processed remote TOD and TOA. No independent validity flag.
+    pub last_remote: Pair,
+    /// Raw firmware estimate, before any physical qualification.
+    pub estimate: u32,
+    /// Processed frames in the current burst, including rejected estimates.
+    pub processed: u32,
+    /// Estimates accepted by the firmware's internal positive-value filter.
+    pub accepted: u32,
+    /// Accumulator of the first four accepted estimates, not a running sum.
+    pub initial_sum: u32,
+}
+
 /// Original single-peer context from a diagnostic capture.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Peer {
@@ -232,6 +255,8 @@ pub struct Peer {
     pub tx_follow_up: u8,
     /// Received remote frame fields, separate from the local timing pair.
     pub received: ReceivedFeedback,
+    /// Internal initiator bookkeeping for offline comparison and diagnosis.
+    pub estimator: EstimatorDiagnostics,
 }
 
 /// Original hardware timing-result workspace.
@@ -361,6 +386,20 @@ impl Snapshot {
                         ErrorField::from_wire(array(peer, 0x11a)),
                     ],
                 },
+                estimator: EstimatorDiagnostics {
+                    frames_per_burst: u16::from_le_bytes(array(peer, 0xaa)),
+                    remaining_bursts: u16::from_le_bytes(array(peer, 0xac)),
+                    last_dialog: peer[0x128],
+                    last_follow_up: peer[0x129],
+                    last_remote: Pair {
+                        first: ticks(peer, 0x12c, 0x12a),
+                        second: ticks(peer, 0x134, 0x130),
+                    },
+                    estimate: word(peer, 0x160),
+                    processed: word(peer, 0x170),
+                    accepted: word(peer, 0x174),
+                    initial_sum: word(peer, 0x178),
+                },
             },
             workspace: Workspace {
                 address: array(work, 0x119),
@@ -416,9 +455,12 @@ impl Snapshot {
         };
         if self.peer.address != evidence.peer
             || self.peer.selector != evidence.selector
+            || self.selector != u32::from(evidence.selector)
             || !self
                 .mode
                 .accepts([evidence.timestamps[0].role, evidence.timestamps[1].role])
+            || scope.interface.is_none()
+            || scope.link.is_none()
             || scope.peer.is_none()
             || evidence.counter.bits() != COUNTER_BITS
             || !local
@@ -485,11 +527,14 @@ pub struct TimingInput {
     pub input_ticks: u64,
     /// Original metadata word at offset 0x1c.
     pub timing_metadata: u32,
+    /// Four original bytes at 0x24, scattered into workspace +0x151..+0x154.
+    /// Their individual physical meaning is not independently established.
+    pub trailing_metadata: [u8; 4],
 }
 
 impl TimingInput {
     /// Length of the recovered prefix, not necessarily the complete record.
-    pub const PREFIX_LEN: usize = 0x20;
+    pub const PREFIX_LEN: usize = 0x28;
 
     /// Read only the fields whose locations are established by the original
     /// firmware's parser and timestamp computation.
@@ -518,6 +563,7 @@ impl TimingInput {
             optional: (flags & (1 << 10) != 0).then(|| u16::from_le_bytes(array(bytes, 0xe))),
             input_ticks: ticks(bytes, 0x14, 0x18),
             timing_metadata: word(bytes, 0x1c),
+            trailing_metadata: array(bytes, 0x24),
         })
     }
 }
