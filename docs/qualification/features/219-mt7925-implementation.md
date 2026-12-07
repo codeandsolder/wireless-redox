@@ -414,3 +414,60 @@ Source and scan artifacts: Acer FTM analysis directory above,
 The normal MCU request/capability/result/abort interface remains
 unresolved. Prefer obtaining actual host-side exchanges or recovering
 missing ROM/indirect dispatch code to further speculative tag mapping.
+
+## Negotiation parameter storage and independent correlation
+
+The response parser at 0xe00a9d92–0xe00a9dde recognizes element ID
+0xce (206) and scatters the nine FTM Parameters payload bytes into
+peer +0x52, +0x53, +0x54, +0x56..+0x5b. The byte at +0x55 is
+alignment, not part of the element. The request handler at
+0xe00a979e–0xe00a97f8 uses the same destination layout, then may
+replace the upper nibble at +0x53 (0xe00a984c–0xe00a986e).
+The responder also has separate global parameter configuration
+at control +0x282..+0x28b, used by the outgoing response builder.
+Therefore the peer bytes are retained parameter state rather than
+proof of immutable original request fields or negotiated validity.
+Both archived idle captures contain zero in all these bytes.
+
+The native diagnostic decoder reconstructs the nine bytes without
+interpreting the padding or inventing a validity flag. A checked
+comparison against the original FTM response uses the shared IEEE
+element iterator and existing fixed-feedback/peer identity gate.
+Missing or duplicate element 206, invalid length, malformed trailing
+elements, foreign peer or differing payload bytes reject correlation.
+The comparison never claims negotiated state or measurement freshness.
+
+## Host dispatch negative evidence, expanded
+
+The pinned Windows driver's task table now has additional static
+cross-reference evidence. The table is in writable .data, but all
+discovered count references are reads, and discovered table uses are
+reads or address computations. Deferred task processing at
+0x14008d0e0 uses the same 0x76-byte records, compares the task ID and
+requires a nonnull callback before invocation. It does not have a
+separate FTM dispatch path. 0x140084534 allocates parameter buffers
+using the same table/count; 0x14006475c frees task buffers in a
+hardcoded 16-iteration loop. This is stronger evidence that the
+normal 16-entry WDI dispatcher lacks task 0x88, not a proof that
+all runtime writes or vendor-specific paths are impossible.
+
+A complete inventory of archived client-kernel-trace.txt files in
+Acer's 20261120-secondary-ap-guard8/client-validation/ tree counted
+22,947 valid mt7925_lab_mcu_rx records, 0 malformed, across 38 files
+(34 with recorded events). Observed EIDs: 0x01, 0x0b, 0x0c, 0x0e,
+0x12, 0x27, 0x29, 0x2d, 0x35, 0x41, 0x53. Every record had ext_eid
+zero. No 0x56 or 0x5d event was observed. These were networking,
+scan, recovery, and throughput experiments, not dedicated FTM/NAN
+workloads; this does not demonstrate absence of firmware capability.
+
+Reproducibility, under the original FTM analysis folder:
+- windows-driver/ExportTaskTableRefs.java, task-table-refs.txt:
+  SHA-256 9652befcb9454b2a6712d6339fcbd55ff97b2bc0610781c8f709d37c3fc2700f
+- windows-driver/task-table-users.txt (ExportDispatch.java):
+  SHA-256 e300276721aadbaf55f5febd52ec2f03e0803ebb1bb2c3f91596b0807c9c8982
+- host-dispatch/audit_host_events.py, mcu-event-inventory.json
+  (per-input hashes, counts and signatures):
+  SHA-256 2f9211f5b519283d0f695515ea7d177af2ef239ffde242689df86804416f6097
+
+Ten focused behavioral regressions pass. Normal dedicated MCU
+request/result/abort/capability protocol remains unresolved.
