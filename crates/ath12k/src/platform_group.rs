@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Physical WSI topology and exact preboot membership. Probe completion order
+//! is never an input to firmware chip IDs, descriptor slots or radio ordering.
+
+use core::num::{NonZeroU8, NonZeroU64};
+
+use crate::{
+    ce_hw::Chip,
+    platform_lifecycle::{Inventory, MAX_DEVICES},
+    qmi_group::Member,
+    transport::BootIdentity,
+};
+
+/// An identity of an original retained platform firmware node. The
+/// platform must retain its node lease while using this value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NodeId(pub NonZeroU64);
+
+/// Exact adjacency from the device-tree graph (port 0 TX, port 1 RX).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Node {
+    /// Original device node.
+    pub id: NodeId,
+    /// Supported physical chip.
+    pub chip: Chip,
+    /// Device receiving this node's TX.
+    pub next: Option<NodeId>,
+    /// Device transmitting into this node's RX.
+    pub previous: Option<NodeId>,
+    /// Declared WSI controller.
+    pub controller: bool,
+}
+
+/// Rejected physical topology or binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Empty or oversized topology.
+    Count,
+    /// Duplicate original node.
+    Duplicate,
+    /// Missing, disconnected, or nonreciprocal WSI edge.
+    Edge,
+    /// A declared graph must have exactly one controller.
+    Controller,
+    /// The binding is not in this topology or has a different chip.
+    Foreign,
+    /// A node or physical boot already has an owner.
+    Occupied,
+    /// Not every physical member has acquired its original binding.
+    Incomplete,
+}
+
+/// Canonical WSI order beginning at the controller, or a standalone
+/// node with no declared graph. No fallback from malformed graph data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Topology {
+    ordered: [Option<Node>; MAX_DEVICES],
+}
+
+impl Topology {
+    /// Validate the complete graph, independent of discovery order.
+    ///
+    /// # Errors
+    /// Invalid size, missing controller, duplicate or nonreciprocal
+    /// nodes, or a graph that does not form one complete ring.
+    pub fn new(nodes: &[Node]) -> Result<Self, Error> {
+        if nodes.is_empty() || nodes.len() > MAX_DEVICES {
+            return Err(Error::Count);
+        }
+        for (i, node) in nodes.iter().enumerate() {
+            if nodes[..i].iter().any(|other| other.id == node.id) {
+                return Err(Error::Duplicate);
+            }
+        }
+        let mut ordered = [None; MAX_DEVICES];
+        if let [node] = nodes
+            && node.next.is_none()
+            && node.previous.is_none()
+        {
+            ordered[0] = Some(*node);
+            return Ok(Self { ordered });
+        }
+        let mut controllers = nodes.iter().filter(|n| n.controller);
+        let start = *controllers.next().ok_or(Error::Controller)?;
+        if controllers.next().is_some() {
+            return Err(Error::Controller);
+        }
+        let mut current = start;
+        for slot in ordered.iter_mut().take(nodes.len()) {
+            *slot = Some(current);
+            let next = nodes
+                .iter()
+                .find(|n| Some(n.id) == current.next)
+                .ok_or(Error::Edge)?;
+            if next.previous != Some(current.id) {
+                return Err(Error::Edge);
+            }
+            current = *next;
+        }
+        if current != start {
+            return Err(Error::Edge);
+        }
+        // A shorter cycle may return to start after an integral number
+        // of iterations, so explicitly require each node exactly once.
+        if nodes
+            .iter()
+            .any(|n| ordered.iter().flatten().filter(|o| o.id == n.id).count() != 1)
+        {
+            return Err(Error::Edge);
+        }
+        Ok(Self { ordered })
+    }
+
+    /// Original nodes in physical WSI order.
+    pub fn nodes(&self) -> impl Iterator<Item = Node> + '_ {
+        self.ordered.iter().flatten().copied()
+    }
+
+    /// WSI slot of an original node.
+    #[must_use = "use the physical slot for descriptor and firmware ordering"]
+    pub fn slot(&self, id: NodeId) -> Option<usize> {
+        self.ordered
+            .iter()
+            .position(|n| n.is_some_and(|n| n.id == id))
+    }
+}
+
+/// One original bound device and its selected firmware evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Binding {
+    /// Node from this physical topology.
+    pub node: NodeId,
+    /// Chip established by the platform resource owner.
+    pub chip: Chip,
+    /// Exact fresh physical boot allocated by the binding owner.
+    pub boot: BootIdentity,
+    /// MLO feature from the actual selected image, if present.
+    pub firmware_mlo: Option<bool>,
+}
+
+/// Collects immutable binding evidence before any group controller starts.
+#[derive(Debug)]
+pub struct Assembly {
+    topology: Topology,
+    bindings: [Option<Binding>; MAX_DEVICES],
+}
+
+impl Assembly {
+    /// Create a private, initially empty group assembly.
+    #[must_use = "collect every exact binding before group startup"]
+    pub const fn new(topology: Topology) -> Self {
+        Self {
+            topology,
+            bindings: [None; MAX_DEVICES],
+        }
+    }
+
+    /// Admit a new original binding into its physical slot.
+    ///
+    /// # Errors
+    /// Foreign node/chip, repeated binding or reused physical device.
+    pub fn admit(&mut self, binding: Binding) -> Result<(), Error> {
+        let slot = self.topology.slot(binding.node).ok_or(Error::Foreign)?;
+        if self.topology.ordered[slot].is_none_or(|node| node.chip != binding.chip) {
+            return Err(Error::Foreign);
+        }
+        if self.bindings[slot].is_some()
+            || self
+                .bindings
+                .iter()
+                .flatten()
+                .any(|b| b.boot.device == binding.boot.device)
+        {
+            return Err(Error::Occupied);
+        }
+        self.bindings[slot] = Some(binding);
+        Ok(())
+    }
+
+    /// Remove an unpublished exact binding, without affecting its peers.
+    ///
+    /// # Errors
+    /// Foreign node or stale/different original boot.
+    pub fn withdraw(&mut self, binding: Binding) -> Result<(), Error> {
+        let slot = self.topology.slot(binding.node).ok_or(Error::Foreign)?;
+        if self.bindings[slot] != Some(binding) {
+            return Err(Error::Foreign);
+        }
+        self.bindings[slot] = None;
+        Ok(())
+    }
+
+    /// Form the complete immutable firmware and physical owner plan.
+    /// Partial groups cannot publish a plan.
+    ///
+    /// # Errors
+    /// Missing original binding or invalid physical owner inventory.
+    pub fn plan(&self) -> Result<Plan, Error> {
+        let mut boots = [None; MAX_DEVICES];
+        let mut members = [None; MAX_DEVICES];
+        for (i, (node, binding)) in self.topology.ordered.iter().zip(&self.bindings).enumerate() {
+            if node.is_none() {
+                continue;
+            }
+            let binding = binding.ok_or(Error::Incomplete)?;
+            let index = u8::try_from(i).map_err(|_| Error::Count)?;
+            // Wave 7 patch 714: one default PHY, max_mlo_peer = 256
+            // on both IPQ5332 and QCN6432. Patch 105 uses WSI device ID.
+            let radios = NonZeroU8::new(binding.chip.wmi_endpoints()).ok_or(Error::Foreign)?;
+            boots[i] = Some(binding.boot);
+            members[i] = Some(Member {
+                boot: binding.boot,
+                chip_id: index,
+                wsi_index: index,
+                default_radios: radios,
+                firmware_mlo: binding.firmware_mlo,
+                max_peers: 256,
+            });
+        }
+        let inventory = Inventory::new(&boots).map_err(|_| Error::Occupied)?;
+        Ok(Plan { inventory, members })
+    }
+}
+
+/// Exact physical owner inventory plus matching WLFW host-capability members.
+#[derive(Debug)]
+pub struct Plan {
+    inventory: Inventory,
+    members: [Option<Member>; MAX_DEVICES],
+}
+
+impl Plan {
+    /// Inventory used by the sole peer, firmware-memory and recovery owners.
+    #[must_use = "retain the original group inventory"]
+    pub const fn inventory(&self) -> &Inventory {
+        &self.inventory
+    }
+
+    /// Members in WSI order for the original group capability barrier.
+    pub fn members(&self) -> impl Iterator<Item = Member> + '_ {
+        self.members.iter().flatten().copied()
+    }
+}

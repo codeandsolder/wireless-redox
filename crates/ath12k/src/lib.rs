@@ -43,6 +43,7 @@ pub mod monitor_output;
 pub mod monitor_status;
 pub mod monitor_telemetry;
 pub mod peer;
+pub mod platform_group;
 pub mod platform_irq;
 pub mod platform_lifecycle;
 pub mod platform_resources;

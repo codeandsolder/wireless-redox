@@ -498,3 +498,12 @@ mod startup_codegen {
 )]
 #[path = "../adapter/datapath_group.rs"]
 mod datapath_group;
+
+#[allow(dead_code, reason = "compile-only physical WSI graph qualification")]
+#[path = "../adapter/ath12k_platform.rs"]
+mod ath12k_platform;
+
+#[used]
+static PLATFORM_GRAPH: fn(
+    &kernel::device::Device<kernel::device::Bound>,
+) -> Result<ath12k_platform::Graph, kernel::error::Error> = ath12k_platform::Graph::discover;

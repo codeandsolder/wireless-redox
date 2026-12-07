@@ -5,6 +5,7 @@
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/of.h>
+#include <linux/of_graph.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 
@@ -235,4 +236,95 @@ int wireless_redox_file_names(struct device *device,
 		return ret;
 	return strscpy((char *)names->device, dev_name(device),
 		       sizeof(names->device)) < 0 ? -E2BIG : 0;
+}
+
+/* Generic OF graph access. Rust validates and orders the complete ring.
+ * Every returned device-node pointer owns an OF reference. */
+
+struct wireless_redox_node_info {
+	struct device_node *next;
+	struct device_node *previous;
+	u32 chip;
+	u32 controller;
+};
+
+struct device_node *wireless_redox_platform_node(struct device *device);
+void wireless_redox_platform_node_put(struct device_node *node);
+int wireless_redox_platform_node_info(struct device_node *node,
+				      struct wireless_redox_node_info *info);
+
+struct device_node *wireless_redox_platform_node(struct device *device)
+{
+	if (!dev_is_platform(device))
+		return NULL;
+	return of_node_get(device->of_node);
+}
+
+void wireless_redox_platform_node_put(struct device_node *node)
+{
+	of_node_put(node);
+}
+
+static int wireless_redox_graph_peer(struct device_node *node, u32 port,
+				     u32 peer_port, struct device_node **out)
+{
+	struct device_node *endpoint, *remote, *reverse, *parent = NULL;
+	struct of_endpoint parsed;
+	int ret = -EINVAL;
+
+	endpoint = of_graph_get_endpoint_by_regs(node, port, -1);
+	if (!endpoint)
+		return -EINVAL;
+	remote = of_graph_get_remote_endpoint(endpoint);
+	if (!remote)
+		goto put_endpoint;
+	if (of_graph_parse_endpoint(remote, &parsed) || parsed.port != peer_port)
+		goto put_remote;
+	reverse = of_graph_get_remote_endpoint(remote);
+	if (reverse == endpoint)
+		parent = of_graph_get_port_parent(remote);
+	of_node_put(reverse);
+	if (parent) {
+		*out = parent;
+		ret = 0;
+	}
+put_remote:
+	of_node_put(remote);
+put_endpoint:
+	of_node_put(endpoint);
+	return ret;
+}
+
+int wireless_redox_platform_node_info(struct device_node *node,
+				      struct wireless_redox_node_info *info)
+{
+	int ret;
+
+	*info = (struct wireless_redox_node_info) {};
+	if (!of_device_is_available(node))
+		return -ENODEV;
+	if (of_device_is_compatible(node, "qcom,ipq5332-wifi"))
+		info->chip = 0;
+	else if (of_device_is_compatible(node, "qcom,qcn6432-wifi"))
+		info->chip = 1;
+	else
+		return -ENODEV;
+	info->controller = of_property_read_bool(node, "qcom,wsi-controller");
+
+	if (!of_graph_is_present(node))
+		return 0;
+	/* These are directed point-to-point links, not arbitrary graph
+	 * endpoints. A present but malformed graph cannot become a singleton.
+	 */
+	if (of_graph_get_endpoint_count(node) != 2)
+		return -EINVAL;
+	ret = wireless_redox_graph_peer(node, 0, 1, &info->next);
+	if (ret)
+		return ret;
+	ret = wireless_redox_graph_peer(node, 1, 0, &info->previous);
+	if (ret) {
+		of_node_put(info->next);
+		info->next = NULL;
+	}
+	return ret;
 }
