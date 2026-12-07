@@ -892,7 +892,8 @@ impl<B: AsRef<[u8]>> Boot<B> {
         &mut self,
         origin: Identity,
         ready: &mut Option<transport::ReadyEvent>,
-    ) -> Result<transport::Transport, Error> {
+        slot: &mut transport::TransportSlot,
+    ) -> Result<(), Error> {
         self.service_pipes(origin, htc::Service::CONTROL)?;
         if self.transport_started {
             return Err(Error::TransportStarted);
@@ -900,16 +901,17 @@ impl<B: AsRef<[u8]>> Boot<B> {
         let event = ready
             .as_ref()
             .ok_or(Error::Transport(transport::Error::InvalidReady))?;
-        let transport = event
-            .transport(
+        event
+            .activate_into(
                 origin.boot,
                 self.policy.chip.wmi_endpoints(),
                 ce_profile::configuration(self.policy.chip),
+                slot,
             )
             .map_err(Error::Transport)?;
         *ready = None;
         self.transport_started = true;
-        Ok(transport)
+        Ok(())
     }
 
     /// Request firmware shutdown without resetting the session identity.

@@ -15,7 +15,7 @@ use crate::{
     qmi_wlan::Route,
     transport::{
         self, BootIdentity, ControlFrame, ControlPhase, ControlTicket, Inbound, ReadyEvent,
-        Reservation, RetirementError, Transport,
+        Reservation, RetirementError, Transport, TransportSlot,
     },
     vdev, wmi_regulatory,
 };
@@ -210,23 +210,28 @@ pub struct Received<T> {
 
 /// Single-device ingress authority from early ready through runtime closure.
 #[derive(Debug)]
-pub struct Ingress {
+pub struct Ingress<S> {
     boot: BootIdentity,
     ready: Option<ReadyEvent>,
-    transport: Option<Transport>,
+    transport: S,
     closed: bool,
 }
 
-impl Ingress {
+impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
     /// Bind an empty ingress owner to a physical device boot.
     #[must_use = "retain one ingress owner for the entire boot"]
-    pub const fn new(boot: BootIdentity) -> Self {
-        Self {
+    /// # Errors
+    /// Rejects storage that has already been activated.
+    pub fn new(boot: BootIdentity, transport: S) -> Result<Self, Error> {
+        if transport.get().is_some() {
+            return Err(Error::DuplicateReady);
+        }
+        Ok(Self {
             boot,
             ready: None,
-            transport: None,
+            transport,
             closed: false,
-        }
+        })
     }
 
     /// Retain the synchronized Ready if HIF startup has not yet been
@@ -249,7 +254,7 @@ impl Ingress {
                 }),
             };
         }
-        if let Some(transport) = &mut self.transport {
+        if let Some(transport) = self.transport.get_mut() {
             let Dispatch { owner, result } =
                 packet.dispatch(transport, bytes, Event::from_inbound, peers);
             if transport.control_phase() == ControlPhase::Faulted {
@@ -300,7 +305,7 @@ impl Ingress {
         if !control_pipe(identity.pipe) {
             return Err(Error::WrongPipe);
         }
-        if self.ready.is_some() || self.transport.is_some() {
+        if self.ready.is_some() || self.transport.get().is_some() {
             self.closed = true;
             return Err(Error::DuplicateReady);
         }
@@ -324,13 +329,11 @@ impl Ingress {
         if origin.boot != self.boot {
             return Err(Error::WrongBoot);
         }
-        if self.transport.is_some() || self.ready.is_none() {
+        if self.transport.get().is_some() || self.ready.is_none() {
             return Ok(false);
         }
-        let transport = boot
-            .start_transport(origin, &mut self.ready)
+        boot.start_transport(origin, &mut self.ready, &mut self.transport)
             .map_err(Error::Boot)?;
-        self.transport = Some(transport);
         Ok(true)
     }
 
@@ -364,7 +367,7 @@ impl Ingress {
         if self.is_closed() {
             return Err(Error::Closed);
         }
-        self.transport.as_mut().ok_or(Error::NotStarted)
+        self.transport.get_mut().ok_or(Error::NotStarted)
     }
 
     /// Whether this ingress or its transport has permanently faulted.
@@ -373,7 +376,7 @@ impl Ingress {
         self.closed
             || self
                 .transport
-                .as_ref()
+                .get()
                 .is_some_and(|transport| transport.control_phase() == ControlPhase::Faulted)
     }
 
@@ -425,7 +428,7 @@ impl Ingress {
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
-        match &mut self.transport {
+        match self.transport.get_mut() {
             Some(transport) => transport.cancel(reservation, peers),
             None => Err(RetirementError {
                 reason: transport::Error::ControlState,

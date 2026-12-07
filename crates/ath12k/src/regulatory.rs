@@ -125,6 +125,11 @@ impl Owner {
         }
     }
 
+    // Called exclusively during activation of a virgin transport slot.
+    pub(crate) const fn bind_boot(&mut self, boot: BootIdentity) {
+        self.boot = boot;
+    }
+
     pub(crate) fn observe(&mut self, event: Event<'_>) -> Result<Revision, Error> {
         self.revoke();
         let serial = self

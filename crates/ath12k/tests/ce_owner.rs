@@ -7,7 +7,7 @@ use wireless_ath12k::{
     ce_wire::{self, Window},
     htc::{Endpoint, Ready, Service},
     srng::{self, DestinationIo, RemoteIo, Slot, SourceIo},
-    transport::{self, BootIdentity, Transport},
+    transport::{self, BootIdentity, Transport, TransportSlot},
 };
 
 #[path = "support/htc.rs"]
@@ -459,7 +459,8 @@ fn rx_ring(
 }
 
 fn htc_transport(boot: BootIdentity, pipe: u8) -> Result<(Transport, Endpoint), String> {
-    let mut transport = check(Transport::new(
+    let mut slot = TransportSlot::EMPTY;
+    let transport = check(slot.configure(
         boot,
         Ready {
             credits: 8,
@@ -470,15 +471,9 @@ fn htc_transport(boot: BootIdentity, pipe: u8) -> Result<(Transport, Endpoint), 
         1,
         htc_fixture::configuration(pipe),
     ))?;
-    let endpoint = check(htc_fixture::install(
-        &mut transport,
-        boot,
-        Service::WMI,
-        1,
-        2048,
-    ))?;
-    check(htc_fixture::finish(&mut transport, boot))?;
-    Ok((transport, endpoint))
+    let endpoint = check(htc_fixture::install(transport, boot, Service::WMI, 1, 2048))?;
+    check(htc_fixture::finish(transport, boot))?;
+    Ok((slot.into_transport().ok_or("inactive transport")?, endpoint))
 }
 
 fn htc_send(
@@ -1063,7 +1058,8 @@ fn htc_control_lane_advances_only_with_ce_doorbell() -> Result<(), String> {
         backend.clone(),
         &mut slots,
     ))))?;
-    let mut transport = check(Transport::new(
+    let mut slot = TransportSlot::EMPTY;
+    let transport = check(slot.configure(
         identity.boot,
         Ready {
             credits: 16,
@@ -1083,7 +1079,7 @@ fn htc_control_lane_advances_only_with_ce_doorbell() -> Result<(), String> {
     })];
     backend.fail(true);
     assert_eq!(
-        tx.submit_htc(identity, &mut transport, &mut pending, None),
+        tx.submit_htc(identity, transport, &mut pending, None),
         Err(IoError::Io("write"))
     );
     assert_eq!(transport.control_phase(), ControlPhase::Prepared);
@@ -1094,7 +1090,7 @@ fn htc_control_lane_advances_only_with_ce_doorbell() -> Result<(), String> {
     assert!(pending[0].is_some());
     backend.fail(false);
     assert_eq!(
-        check(tx.submit_htc(identity, &mut transport, &mut pending, None))?,
+        check(tx.submit_htc(identity, transport, &mut pending, None))?,
         1
     );
     assert_eq!(transport.control_phase(), ControlPhase::Awaiting);
@@ -1132,7 +1128,7 @@ fn ingress_retains_only_current_control_ready_and_returns_cpu_owners() -> Result
     let frame = vec![
         0, 2, 16, 0, 8, 0, 0, 0, 1, 0, 16, 0, 0, 1, 9, 0, 1, 4, 0, 0, 0, 3, 0, 0,
     ];
-    let mut ingress = Ingress::new(PIPE.boot);
+    let mut ingress = check(Ingress::new(PIPE.boot, Box::new(TransportSlot::EMPTY)))?;
     for (identity, expected) in [
         (STALE, Error::WrongBoot),
         (Identity { pipe: 2, ..PIPE }, Error::WrongPipe),
@@ -4490,7 +4486,8 @@ fn primary_wmi_discovery_survives_other_connections_but_rejects_secondary_events
         wmi_init::{self, Decap, MemoryProfile},
         wmi_startup,
     };
-    let mut transport = check(Transport::new(
+    let mut slot = TransportSlot::EMPTY;
+    let transport = check(slot.configure(
         PIPE.boot,
         Ready {
             credits: 32,
@@ -4502,14 +4499,14 @@ fn primary_wmi_discovery_survives_other_connections_but_rejects_secondary_events
         htc_fixture::configuration(HTC_PIPE.pipe),
     ))?;
     check(htc_fixture::install(
-        &mut transport,
+        transport,
         PIPE.boot,
         Service::HTT,
         1,
         2048,
     ))?;
     let primary = check(htc_fixture::install(
-        &mut transport,
+        transport,
         PIPE.boot,
         Service::WMI,
         2,
@@ -4538,7 +4535,7 @@ fn primary_wmi_discovery_survives_other_connections_but_rejects_secondary_events
         &htc_fixture::response(Service::WMI_MAC1, 3, 2048),
         None,
     ))?;
-    check(htc_fixture::finish(&mut transport, PIPE.boot))?;
+    check(htc_fixture::finish(transport, PIPE.boot))?;
     let plan = check(transport.wmi_plan(Chip::Qcn6432, MemoryProfile::Low256, Decap::NativeWifi))?
         .ok_or("early discovery")?;
     assert_eq!(plan, wmi_fixture::plan(PIPE.boot, primary)?);

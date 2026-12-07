@@ -527,32 +527,30 @@ impl ReadyEvent {
     ///
     /// # Errors
     /// Rejects stale generations, wrong pipes and invalid credit geometry.
-    pub(crate) fn transport(
+    pub(crate) fn activate_into(
         &self,
         boot: BootIdentity,
         wmi_count: u8,
         configuration: Configuration<'static>,
-    ) -> Result<Transport, Error> {
+        slot: &mut TransportSlot,
+    ) -> Result<(), Error> {
         if self.boot != boot {
             return Err(Error::WrongBoot);
         }
-        let mut transport = Transport::new(boot, self.ready, wmi_count, configuration)?;
-        if transport
-            .state(Endpoint::CONTROL)
-            .binding
-            .ok_or(Error::UnboundEndpoint)?
-            .rx_pipe
-            != self.pipe
-        {
+        let (_, rx) = configuration
+            .route(Service::CONTROL)
+            .and_then(Route::paired)
+            .map_err(Error::Route)?;
+        if rx != self.pipe {
             return Err(Error::WrongPipe);
         }
+        let transport = slot.configure(boot, self.ready, wmi_count, configuration)?;
+        // Every endpoint starts with zero available credits. Parsing has
+        // already checked all trailer sums before the slot was activated.
         for (state, credits) in transport.endpoints.iter_mut().zip(self.credits) {
-            state.available = state
-                .available
-                .checked_add(credits)
-                .ok_or(Error::CreditOverflow)?;
+            state.available = credits;
         }
-        Ok(transport)
+        Ok(())
     }
 }
 
@@ -651,19 +649,96 @@ pub struct Transport {
     regulatory: regulatory::Owner,
 }
 
-impl Transport {
-    /// Initialize a fresh boot's transport. The pseudo control service is
-    /// available immediately, after the caller has mapped its CE pipes.
+/// Preallocated, one-shot storage for one device boot's HTC transport.
+///
+/// Inactive storage cannot expose its transport, and activating it never
+/// constructs or copies the large regulatory and VDEV inventories.
+#[derive(Debug)]
+pub struct TransportSlot {
+    active: bool,
+    transport: Transport,
+}
+
+impl TransportSlot {
+    /// Virgin storage suitable for static or heap initialization before boot.
+    pub const EMPTY: Self = Self {
+        active: false,
+        transport: Transport {
+            boot: BootIdentity {
+                device: NonZeroU64::MIN,
+                generation: NonZeroU64::MIN,
+            },
+            credit_size: NonZeroU16::MIN,
+            wmi_count: 0,
+            wmi_allocation: 0,
+            endpoints: [State {
+                binding: None,
+                available: 0,
+                reserved: 0,
+                sequence: 0,
+            }; htc::ENDPOINT_COUNT as usize],
+            configuration: Configuration {
+                target: &[],
+                services: &[],
+                shadow_v3: None,
+            },
+            lane: Lane::Connecting,
+            serial: 0,
+            discovery: None,
+            discovered_plan: None,
+            radio_ready: None,
+            htt_version: None,
+            lmac: None,
+            monitor_pending: None,
+            vdevs: vdev::Registry::new(),
+            regulatory: regulatory::Owner::new(BootIdentity {
+                device: NonZeroU64::MIN,
+                generation: NonZeroU64::MIN,
+            }),
+        },
+    };
+
+    /// Access the initialized transport only after successful activation.
+    #[must_use = "inactive storage has no transport"]
+    pub const fn get(&self) -> Option<&Transport> {
+        if self.active {
+            Some(&self.transport)
+        } else {
+            None
+        }
+    }
+
+    /// Access the initialized transport for serialized mutation.
+    pub const fn get_mut(&mut self) -> Option<&mut Transport> {
+        if self.active {
+            Some(&mut self.transport)
+        } else {
+            None
+        }
+    }
+
+    /// Transfer the initialized transport out of its storage by value.
+    /// Kernel callers should retain the slot instead to avoid stack copies.
+    #[must_use = "retain the initialized transport owner"]
+    pub fn into_transport(self) -> Option<Transport> {
+        self.active.then_some(self.transport)
+    }
+
+    /// Initialize virgin storage once, after all input validation succeeds.
     ///
     /// # Errors
-    /// Rejects invalid credit geometry, invalid WMI endpoint count and a
-    /// credit share that cannot fit the eight-bit connect-service field.
-    pub fn new(
+    /// Rejects an already active slot, invalid credit geometry, invalid
+    /// WMI endpoint count or an invalid mandatory CE route.
+    pub fn configure(
+        &mut self,
         boot: BootIdentity,
         ready: Ready,
         wmi_count: u8,
         configuration: Configuration<'static>,
-    ) -> Result<Self, Error> {
+    ) -> Result<&mut Transport, Error> {
+        if self.active {
+            return Err(Error::ControlState);
+        }
         let credit_size = NonZeroU16::new(ready.credit_size).ok_or(Error::InvalidReady)?;
         if ready.credits == 0 {
             return Err(Error::InvalidReady);
@@ -688,33 +763,25 @@ impl Transport {
                 .and_then(Route::paired)
                 .map_err(Error::Route)?;
         }
-        let mut endpoints = [State::default(); htc::ENDPOINT_COUNT as usize];
-        endpoints[0].binding = Some(Binding {
+        let transport = &mut self.transport;
+        transport.boot = boot;
+        transport.credit_size = credit_size;
+        transport.wmi_count = wmi_count;
+        transport.wmi_allocation = wmi_allocation;
+        transport.configuration = configuration;
+        transport.regulatory.bind_boot(boot);
+        transport.endpoints[0].binding = Some(Binding {
             service: Service::CONTROL,
             max_message: 256,
             tx_pipe: control_pipes.0,
             rx_pipe: control_pipes.1,
         });
-        Ok(Self {
-            boot,
-            credit_size,
-            wmi_count,
-            wmi_allocation,
-            endpoints,
-            configuration,
-            lane: Lane::Connecting,
-            serial: 0,
-            discovery: None,
-            discovered_plan: None,
-            radio_ready: None,
-            htt_version: None,
-            lmac: None,
-            monitor_pending: None,
-            vdevs: vdev::Registry::new(),
-            regulatory: regulatory::Owner::new(boot),
-        })
+        self.active = true;
+        Ok(transport)
     }
+}
 
+impl Transport {
     fn state(&self, endpoint: Endpoint) -> &State {
         &self.endpoints[usize::from(endpoint.get())]
     }
@@ -2620,7 +2687,8 @@ mod tests {
     #[test]
     fn report_overflow_is_transactional() -> Result<(), Error> {
         let id = NonZeroU64::new(1).ok_or(Error::InvalidReady)?;
-        let mut transport = Transport::new(
+        let mut slot = TransportSlot::EMPTY;
+        let transport = slot.configure(
             BootIdentity {
                 device: id,
                 generation: id,

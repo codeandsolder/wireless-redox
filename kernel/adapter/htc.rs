@@ -144,7 +144,7 @@ struct Shared<P: Protocol> {
     peers: super::peer_group::Group,
     closed: AtomicBool,
     #[pin]
-    ingress: Lock<Ingress, IrqSave>,
+    ingress: Lock<Ingress<KBox<transport::TransportSlot>>, IrqSave>,
     #[pin]
     wake: Lock<Option<Arc<dyn super::wlfw_group::Kick>>, IrqSave>,
     #[pin]
@@ -181,6 +181,8 @@ impl<P: Protocol> Controller<P> {
         if !peers.contains(boot) {
             return Err(EINVAL);
         }
+        let storage = KBox::new_uninit(GFP_KERNEL)?.write(transport::TransportSlot::EMPTY);
+        let ingress = Ingress::new(boot, storage).map_err(|_| EINVAL)?;
         let shared = Arc::pin_init(
             pin_init!(Shared {
                 boot,
@@ -192,7 +194,7 @@ impl<P: Protocol> Controller<P> {
                 monitor_wake <- Lock::new(MonitorWake { serial: 0, worker: None },
                     kernel::c_str!("ath12k-htc-monitor-wake"), kernel::static_lock_class!()),
                 ingress <- Lock::new(
-                    Ingress::new(*boot),
+                    ingress,
                     kernel::c_str!("wireless-redox-htc-ingress"),
                     kernel::static_lock_class!(),
                 ),
