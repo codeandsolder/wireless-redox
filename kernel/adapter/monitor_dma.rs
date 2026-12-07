@@ -63,10 +63,11 @@ impl Owner {
     /// Allocate all host storage before claiming any coherent ring.
     /// # Safety
     /// Device is the original bound DMA producer, retained until retirement.
+    #[inline(never)]
     pub(crate) unsafe fn prepare(
         device: &Device<Bound>,
         bindings: &ce::LmacBindings,
-    ) -> Result<Self> {
+    ) -> Result<KBox<Self>> {
         let plan = bindings.initialized().init();
         let geometry = |kind: Kind| {
             Geometry::new(kind.entries(plan.profile()), kind.entry_bytes()).map_err(|_| EINVAL)
@@ -94,7 +95,10 @@ impl Owner {
         // SAFETY: the retained original platform binding outlives the pool.
         let device = unsafe { streaming::DeviceRef::from_bound(device) };
         let pages = page_pool::Prepared::new(device, plan.boot(), source.entries())?;
-        Ok(Self {
+        let staged = KVVec::with_capacity(capture_slots, GFP_KERNEL)?;
+        let output = KBox::new_uninit(GFP_KERNEL)?;
+        // Every fallible allocation is complete before arming the pool.
+        Ok(output.write(Self {
             boot: plan.boot(),
             geometry: [source, destination],
             ids,
@@ -107,9 +111,9 @@ impl Owner {
             telemetry: monitor_telemetry::State::default(),
             users,
             target: None,
-            staged: KVVec::with_capacity(capture_slots, GFP_KERNEL)?,
+            staged,
             drained: false,
-        })
+        }))
     }
 
     /// Retain the successful prefix in this owner even if the second

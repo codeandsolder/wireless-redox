@@ -93,23 +93,28 @@ pub(crate) struct Owner {
 }
 
 impl Owner {
+    // The returned session is retained in process state, not in the worker
+    // dispatch frame together with a second session transition.
+    #[inline(never)]
     pub(crate) fn reserve<P: htc::Protocol>(
         runtime: &Runtime<'_, P>,
         config: Config,
         tuning: Tuning,
-    ) -> core::result::Result<Self, Failure> {
+    ) -> core::result::Result<KBox<Self>, Failure> {
+        let storage =
+            KBox::new_uninit(GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))?;
         let target = runtime
             .controller
             .allocate_monitor()
             .map_err(Failure::Prepare)?;
-        Ok(Self {
+        Ok(storage.write(Self {
             session: Session::new(target, config, tuning),
             binding: None,
             mapped: None,
             awaiting: None,
             unmapped: None,
             retired: false,
-        })
+        }))
     }
 
     pub(crate) const fn target(&self) -> VifTarget {

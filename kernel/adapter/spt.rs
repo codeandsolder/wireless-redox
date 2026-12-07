@@ -183,6 +183,8 @@ struct MemberStorage {
 }
 
 impl MemberStorage {
+    // Allocate one complete member outside the group construction frame.
+    #[inline(never)]
     fn allocate(
         group: &GroupLayout,
         devices: &[DeviceRef],

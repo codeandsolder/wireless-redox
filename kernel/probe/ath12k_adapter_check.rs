@@ -383,7 +383,7 @@ mod startup_codegen {
         &Live<'_>,
         wireless_ath12k::monitor_control::Config,
         wireless_ath12k::monitor_control::Tuning,
-    ) -> core::result::Result<Monitor, MonitorFailure> = Monitor::reserve;
+    ) -> core::result::Result<KBox<Monitor>, MonitorFailure> = Monitor::reserve;
     #[used]
     static MONITOR_ADVANCE: unsafe fn(
         &mut Monitor,

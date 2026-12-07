@@ -137,18 +137,22 @@ struct Device {
 pub struct Pools {
     admission: Admission,
     routing: Arc<Routing>,
-    devices: [Option<Device>; MAX_DEVICES],
+    devices: KVec<Option<Device>>,
     #[pin]
     debt: Lock<Debt, IrqSave>,
 }
 
 impl Pools {
     /// Allocate every ownership lock before taking any armed resource.
+    #[inline(never)]
     pub(crate) fn new(
         routing: Arc<Routing>,
         input: &mut [OriginOwners; MAX_DEVICES],
     ) -> Result<Arc<Self>> {
-        let mut devices = [const { None }; MAX_DEVICES];
+        let mut devices = KVec::with_capacity(MAX_DEVICES, GFP_KERNEL)?;
+        for _ in 0..MAX_DEVICES {
+            devices.push(None, GFP_KERNEL)?;
+        }
         let mut debt = Debt::default();
         let mut link_boxes = [const { None }; MAX_DEVICES];
         for (index, (owner, device)) in input.iter().zip(&mut devices).enumerate() {
@@ -531,9 +535,7 @@ impl<T> RadioOwners<T> {
             Reinject::bind(umac, storage.umac_slot(Role::Reinject)?)
         })?);
         // SAFETY: the retained device is also the original LMAC producer.
-        self.monitor = Some(boxed(|| unsafe {
-            monitor_dma::Owner::prepare(device, lmac)
-        })?);
+        self.monitor = Some(unsafe { monitor_dma::Owner::prepare(device, lmac) }?);
         self.monitor.as_mut().ok_or(EINVAL)?.bind(lmac, storage)?;
         if !umac.complete() || !lmac.complete() {
             return Err(EINVAL);

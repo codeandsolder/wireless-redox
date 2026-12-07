@@ -286,49 +286,9 @@ impl<P: htc::Protocol> Registered<P> {
         name: &CStr,
         rts_threshold: u32,
     ) -> Result<Arc<Self>> {
-        let (ready, caps) = hif.with_runtime(|runtime| {
-            let ready = runtime
-                .controller
-                .radio_ready()
-                .map_err(|_| EIO)?
-                .ok_or(ENODEV)?;
-            let caps = runtime
-                .controller
-                .phy_capabilities()
-                .map_err(|_| EIO)?
-                .ok_or(ENODEV)?;
-            Ok((ready, caps))
-        })?;
+        let (ready, storage, profiles, [tx_antennas, rx_antennas]) =
+            Self::project_profile(hif, limits)?;
         let radio = ready.plan().radio();
-        if caps.boot != hif.boot() || caps.radio != radio {
-            return Err(EINVAL);
-        }
-        for (index, board) in limits.channels.iter().enumerate() {
-            board.channel()?;
-            if limits.channels[..index]
-                .iter()
-                .any(|old| old.band == board.band && old.number == board.number)
-            {
-                return Err(EINVAL);
-            }
-        }
-        let mut storage = KVVec::new();
-        let mut profiles = KVVec::new();
-        let mut tx_antennas = 0;
-        let mut rx_antennas = 0;
-        for band in [Band::Ghz2, Band::Ghz5, Band::Ghz6] {
-            let Some(profile) =
-                BandProfile::new(&caps, band, limits.allow_eht).map_err(profile_error)?
-            else {
-                continue;
-            };
-            if let Some(band) = Storage::prepare(profile, limits)? {
-                tx_antennas |= profile.antennas[0];
-                rx_antennas |= profile.antennas[1];
-                profiles.push(profile, GFP_KERNEL)?;
-                storage.push(band, GFP_KERNEL)?;
-            }
-        }
         let mut views = KVVec::with_capacity(storage.len(), GFP_KERNEL)?;
         for band in &storage {
             views.push(band.view(), GFP_KERNEL)?;
@@ -383,6 +343,73 @@ impl<P: htc::Protocol> Registered<P> {
         radio.refresh_regulatory();
         *owner.children.lock() = Some(ManuallyDrop::new(Children { radio, endpoint }));
         Ok(owner)
+    }
+
+    // Keep firmware capability and per-band projection scratch separate
+    // from the Linux registration and child ownership transaction.
+    #[inline(never)]
+    fn project_profile(
+        hif: &hif_start::Owner<P>,
+        limits: &Limits<'_>,
+    ) -> Result<(
+        wireless_ath12k::transport::RadioReady,
+        KVVec<Storage>,
+        KVVec<BandProfile>,
+        [u32; 2],
+    )> {
+        let (ready, caps) = hif.with_runtime(|runtime| {
+            let ready = runtime
+                .controller
+                .radio_ready()
+                .map_err(|_| EIO)?
+                .ok_or(ENODEV)?;
+            let caps = runtime
+                .controller
+                .phy_capabilities()
+                .map_err(|_| EIO)?
+                .ok_or(ENODEV)?;
+            Ok((ready, caps))
+        })?;
+        let radio = ready.plan().radio();
+        if caps.boot != hif.boot() || caps.radio != radio {
+            return Err(EINVAL);
+        }
+        for (index, board) in limits.channels.iter().enumerate() {
+            board.channel()?;
+            if limits.channels[..index]
+                .iter()
+                .any(|old| old.band == board.band && old.number == board.number)
+            {
+                return Err(EINVAL);
+            }
+        }
+        let (storage, profiles, antennas) = Self::project_bands(&caps, limits)?;
+        Ok((ready, storage, profiles, antennas))
+    }
+
+    #[inline(never)]
+    fn project_bands(
+        caps: &wireless_ath12k::wmi_init::Capabilities,
+        limits: &Limits<'_>,
+    ) -> Result<(KVVec<Storage>, KVVec<BandProfile>, [u32; 2])> {
+        let mut storage = KVVec::new();
+        let mut profiles = KVVec::new();
+        let mut tx_antennas = 0;
+        let mut rx_antennas = 0;
+        for band in [Band::Ghz2, Band::Ghz5, Band::Ghz6] {
+            let Some(profile) =
+                BandProfile::new(caps, band, limits.allow_eht).map_err(profile_error)?
+            else {
+                continue;
+            };
+            if let Some(band) = Storage::prepare(profile, limits)? {
+                tx_antennas |= profile.antennas[0];
+                rx_antennas |= profile.antennas[1];
+                profiles.push(profile, GFP_KERNEL)?;
+                storage.push(band, GFP_KERNEL)?;
+            }
+        }
+        Ok((storage, profiles, [tx_antennas, rx_antennas]))
     }
 
     /// Exact retirement request from this registered radio.

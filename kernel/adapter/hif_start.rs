@@ -157,23 +157,29 @@ impl Storage {
         })
     }
 
-    fn setup(&self, interrupts: &platform_irq::Armed) -> Result<DeviceSetup> {
+    #[inline(never)]
+    fn setup(&self, interrupts: &platform_irq::Armed) -> Result<KBox<DeviceSetup>> {
         if self.attempted || interrupts.boot() != self.boot {
             return Err(EINVAL);
         }
         let region = |index: usize| self.prepared[index].as_ref().map(ce::Prepared::region);
-        Ok(DeviceSetup {
-            chip: interrupts.chip(),
-            boot: self.boot,
-            profiles: HOST,
-            memory: core::array::from_fn(|pipe| Memory {
-                source: region(ring_slot(pipe, Kind::Source)),
-                destination: region(ring_slot(pipe, Kind::Destination)),
-                status: region(ring_slot(pipe, Kind::Status)),
+        let read_pointers = region(0).ok_or(EINVAL)?;
+        let setup = KBox::try_init(
+            try_init!(DeviceSetup {
+                chip: interrupts.chip(),
+                boot: self.boot,
+                profiles: HOST,
+                memory: core::array::from_fn(|pipe| Memory {
+                    source: region(ring_slot(pipe, Kind::Source)),
+                    destination: region(ring_slot(pipe, Kind::Destination)),
+                    status: region(ring_slot(pipe, Kind::Status)),
+                }),
+                read_pointers,
+                msi: *interrupts.routing().ce_messages(),
             }),
-            read_pointers: region(0).ok_or(EINVAL)?,
-            msi: *interrupts.routing().ce_messages(),
-        })
+            GFP_KERNEL,
+        )?;
+        Ok(setup)
     }
 
     /// Retain the source storage even if the native owner constructor rejects
@@ -565,7 +571,7 @@ struct State<P: htc::Protocol> {
     hif: Option<Hif<htc::Controller<P>>>,
     active: bool,
     stage: Stage,
-    datapath: Option<Datapath<P>>,
+    datapath: Option<KBox<Datapath<P>>>,
     response: Option<Response>,
     clock: Clock,
     pending: Option<htc::Pending>,
@@ -899,7 +905,11 @@ impl<P: htc::Protocol> Owner<P> {
         let cmem = boot.cmem().map_err(Failure::Cmem)?;
         let read = state.storage.read.as_ref().ok_or(EINVAL)?;
         let interrupts = state.interrupts.as_ref().ok_or(EINVAL)?;
-        state.datapath = Some(Datapath::new());
+        state.datapath = Some(
+            KBox::new_uninit(GFP_KERNEL)
+                .map_err(Error::from)?
+                .write(Datapath::new()),
+        );
         let input = state.datapath.as_mut().ok_or(EINVAL)?.initialize(
             &self.0.resources,
             plan,
@@ -1240,7 +1250,7 @@ impl<P: htc::Protocol> Owner<P> {
             datapath,
             ..
         } = &mut *state;
-        let dp = datapath.as_mut().ok_or(EINVAL)?;
+        let dp = datapath.as_deref_mut().ok_or(EINVAL)?;
         f(Runtime {
             controller,
             hif: hif.as_ref().ok_or(EINVAL)?,
