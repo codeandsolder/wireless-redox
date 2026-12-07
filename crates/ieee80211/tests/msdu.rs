@@ -2,8 +2,7 @@
 //! Complete aggregate validation, length conventions and borrowed payloads.
 
 use wireless_ieee80211::msdu::{
-    Aggregate, BRIDGE_TUNNEL, Error, Ethernet, Layout, MeshAddresses, MeshControl, MeshLength,
-    RFC1042, tunnel,
+    Aggregate, Error, Ethernet, Layout, MeshAddresses, MeshControl, MeshLength, RFC1042, tunnel,
 };
 use wireless_ieee80211::scatter::Span;
 
@@ -31,13 +30,16 @@ fn subframe(
 
 #[test]
 fn exhaustive_snap_protocols() -> Result<(), Error> {
-    for prefix in [RFC1042, BRIDGE_TUNNEL] {
+    for (prefix, bridge) in [
+        ([0xaa, 0xaa, 3, 0, 0, 0], false),
+        ([0xaa, 0xaa, 3, 0, 0, 0xf8], true),
+    ] {
         let mut bytes = [0; 11];
         bytes[..6].copy_from_slice(&prefix);
         bytes[8..].copy_from_slice(&[1, 2, 3]);
         for raw in 0..=u16::MAX {
             bytes[6..8].copy_from_slice(&raw.to_be_bytes());
-            let should_strip = prefix == BRIDGE_TUNNEL || !matches!(raw, 0x80f3 | 0x8137);
+            let should_strip = bridge || !matches!(raw, 0x80f3 | 0x8137);
             let decoded = Ethernet::from_msdu(DA, SA, Span::linear(&bytes))?;
             assert_eq!(decoded.header.destination, DA);
             assert_eq!(decoded.header.source, SA);
@@ -84,6 +86,7 @@ fn complete_aggregate_validation_and_padding() -> Result<(), Error> {
             let aggregate = Aggregate::parse(Span::linear(&bytes), Layout::Plain)?;
             assert_eq!(aggregate.len(), 2);
             let frames: Vec<_> = aggregate.subframes().collect();
+            assert_eq!(frames.len(), 2);
             assert_eq!(frames[0].payload.contiguous(), Some(first.as_slice()));
             assert_eq!(frames[1].payload.contiguous(), Some(second.as_slice()));
             if first_len != 0 {
@@ -289,12 +292,15 @@ fn arbitrary_length_words_never_expose_out_of_bounds_payloads() {
                 let mut iter = aggregate.subframes();
                 let count = iter.len();
                 assert_eq!(count, aggregate.len());
+                let mut yielded = 0;
                 for frame in iter.by_ref() {
+                    yielded += 1;
                     for chunk in frame.payload.chunks() {
                         let offset = chunk.as_ptr() as usize - bytes.as_ptr() as usize;
                         assert!(offset + chunk.len() <= bytes.len());
                     }
                 }
+                assert_eq!(yielded, count);
                 assert_eq!(iter.len(), 0);
                 assert_eq!(iter.next(), None);
             }
@@ -324,15 +330,21 @@ fn mesh_length_extension_does_not_wrap() -> Result<(), Error> {
     Ok(())
 }
 
-fn check_scatter(bytes: &[u8], layout: Layout) -> Result<(), Error> {
+fn check_scatter(
+    bytes: &[u8],
+    layout: Layout,
+    expected_count: Result<usize, Error>,
+) -> Result<(), Error> {
     let linear = Aggregate::parse(Span::linear(bytes), layout);
+    assert_eq!(linear.map(Aggregate::len), expected_count);
     for split in 0..=bytes.len() {
         let slices = [&bytes[..split], &[][..], &bytes[split..]];
         let span = Span::new(&slices).map_err(|_| Error::LengthOverflow)?;
         let scattered = Aggregate::parse(span, layout);
         match (linear, scattered) {
             (Ok(expected), Ok(actual)) => {
-                assert_eq!(expected.len(), actual.len());
+                assert_eq!(actual.subframes().count(), expected_count?);
+                assert_eq!(expected.subframes().count(), expected_count?);
                 for (left, right) in expected.subframes().zip(actual.subframes()) {
                     assert_eq!(left.destination, right.destination);
                     assert_eq!(left.source, right.source);
@@ -400,21 +412,47 @@ fn scattered_aggregate_headers_padding_and_mesh_extensions() -> Result<(), Error
             };
             bytes.extend(subframe(DA, SA, length, &payload, mode != 2));
         }
-        check_scatter(&bytes, layout)?;
-        check_scatter(&bytes[..bytes.len() - 1], layout)?;
+        check_scatter(&bytes, layout, Ok(3))?;
+        check_scatter(
+            &bytes[..bytes.len() - 1],
+            layout,
+            Err(Error::TruncatedSubframe),
+        )?;
         let chunks: Vec<_> = bytes.chunks(1).collect();
         let aggregate = Aggregate::parse(
             Span::new(&chunks).map_err(|_| Error::LengthOverflow)?,
             layout,
         )?;
         assert_eq!(aggregate.len(), 3);
-        assert!(aggregate.subframes().all(|frame| frame.ethernet().is_ok()));
+        let frames: Vec<_> = aggregate.subframes().collect();
+        assert_eq!(frames.len(), 3);
+        for (mode, frame) in (0..3).zip(frames) {
+            let ethernet = frame.ethernet()?;
+            assert_eq!(ethernet.header.protocol, 0x0800);
+            let mut expected = vec![1, 2, 3];
+            expected.resize(3 + mode, 0x5a);
+            assert!(ethernet.payload.chunks().flatten().copied().eq(expected));
+        }
     }
     let mut injected = subframe(RFC1042, SA, 11u16.to_be_bytes(), &SNAP, false);
-    check_scatter(&injected, Layout::Plain)?;
+    check_scatter(&injected, Layout::Plain, Err(Error::AggregationInjection))?;
     injected[..6].copy_from_slice(&DA);
     injected[6..12].copy_from_slice(&RFC1042);
-    check_scatter(&injected, Layout::Mesh(MeshLength::Included))?;
+    // AE=2 in the first octet means the injection marker belongs at 18,
+    // not at the source-address offset of six.
+    check_scatter(
+        &injected,
+        Layout::Mesh(MeshLength::Included),
+        Err(Error::TruncatedMeshControl),
+    )?;
+    let mut mesh_injected = [0; 32];
+    mesh_injected[0] = 2;
+    mesh_injected[18..24].copy_from_slice(&SNAP[..6]);
+    check_scatter(
+        &mesh_injected,
+        Layout::Mesh(MeshLength::Included),
+        Err(Error::AggregationInjection),
+    )?;
     Ok(())
 }
 
@@ -442,7 +480,10 @@ fn in_place_linear_ethernet_keeps_payload_at_original_address() -> Result<(), St
         assert_eq!(plan.range(), offset - 14..offset + 64);
         plan.apply(&mut bytes)
             .map_err(|error| format!("{error:?}"))?;
-        assert_eq!(&bytes[offset - 14..offset], &HEADER.to_wire());
+        assert_eq!(
+            &bytes[offset - 14..offset],
+            &[2, 1, 2, 3, 4, 5, 2, 6, 7, 8, 9, 10, 8, 0]
+        );
         assert_eq!(&bytes[offset..offset + 64], &[0x5a; 64]);
         assert!(bytes[..offset - 14].iter().all(|byte| *byte == 0x5a));
         assert!(bytes[offset + 64..].iter().all(|byte| *byte == 0x5a));
