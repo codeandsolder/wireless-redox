@@ -671,11 +671,13 @@ mod startup_codegen {
 
         fn prepare(
             group: super::ath12k_platform::ReadyGroup,
-            _fault: Arc<dyn super::ath12k_production::FaultSignal>,
+            fault: Arc<dyn super::ath12k_production::FaultSignal>,
         ) -> Result<Group> {
-            group
-                .prepare(|_| Ok((ProbeProtocol, ProbeControl)))?
-                .bind(|boot, _| Ok(ProbePlatform(boot)), ProbeUpper)
+            group.prepare(|_| Ok((ProbeProtocol, ProbeControl)))?.bind(
+                |boot, _| Ok(ProbePlatform(boot)),
+                ProbeUpper,
+                fault,
+            )
         }
     }
 
@@ -694,8 +696,11 @@ mod startup_codegen {
     > = super::ath12k_production::register::<ProbeFrontend>;
 
     #[used]
-    static PLATFORM_BIND: fn(super::ath12k_platform::BootGroup<ProbeControl>) -> Result<Group> =
-        |group| group.bind(|boot, _| Ok(ProbePlatform(boot)), ProbeUpper);
+    static PLATFORM_BIND: fn(
+        super::ath12k_platform::BootGroup<ProbeControl>,
+        Arc<dyn super::ath12k_production::FaultSignal>,
+    ) -> Result<Group> =
+        |group, fault| group.bind(|boot, _| Ok(ProbePlatform(boot)), ProbeUpper, fault);
     #[used]
     static PLATFORM_START: fn(
         &mut Group,
@@ -838,6 +843,7 @@ mod startup_codegen {
         &Device<Bound>,
         &platform_resources::Owner,
         &peer_group::Group,
+        Arc<wireless_ath12k::platform_lifecycle::Admission>,
         ProbeProtocol,
     ) -> Result<Owner> = Owner::prepare;
     #[used]

@@ -357,7 +357,13 @@ impl ReadyGroup {
         // SAFETY: original group binding survives every prepared owner
         // and callbacks are not exposed at this point.
         let bound = unsafe { hif.device().as_bound() };
-        let hif = hif_start::Owner::prepare(bound, &resources, &group.peers, protocol)?;
+        let hif = hif_start::Owner::prepare(
+            bound,
+            &resources,
+            &group.peers,
+            group.wlfw.admission().clone(),
+            protocol,
+        )?;
         let qmi = Arc::new(
             wlfw::Registration::new(
                 resources.clone(),
@@ -388,13 +394,17 @@ impl<C: wlfw::Control> BootGroup<C> {
         self,
         mut platform: impl FnMut(BootIdentity, &platform_resources::Owner) -> Result<B>,
         upper: U,
+        fault: Arc<dyn super::ath12k_production::FaultSignal>,
     ) -> Result<recovery::Group<B, C::Protocol, U>> {
         let mut devices = core::array::from_fn(|_| None);
         for (input, output) in self.devices.into_iter().zip(&mut devices) {
             let Some(device) = input else {
                 continue;
             };
-            let device = KBox::into_inner(device);
+            let mut device = KBox::into_inner(device);
+            device
+                .firmware
+                .prepare_watch(fault.clone(), self.resources.wlfw.admission().clone())?;
             let backend = platform(device.firmware.boot(), &device.resources)?;
             let qmi: Arc<dyn wlfw::Callbacks<C::Protocol>> = device.qmi;
             *output = Some(recovery::Device::new(

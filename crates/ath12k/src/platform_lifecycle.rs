@@ -68,6 +68,13 @@ impl Admission {
         self.state.fetch_or(CLOSED, Ordering::AcqRel);
     }
 
+    /// Whether a new operation may be admitted. This observation alone
+    /// does not reserve a lease or replace producer serialization.
+    #[must_use = "reject new operations after closure"]
+    pub fn is_open(&self) -> bool {
+        self.state.load(Ordering::Acquire) & CLOSED == 0
+    }
+
     /// Software admission is closed and all admitted operations returned.
     /// This does not replace callback synchronization or a hardware fence.
     #[must_use = "verify closure and drainage before resource retirement"]

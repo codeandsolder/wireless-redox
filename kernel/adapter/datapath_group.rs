@@ -9,7 +9,7 @@
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     peer,
-    platform_lifecycle::{DevicesDrained, GroupDrained, Inventory, MAX_DEVICES},
+    platform_lifecycle::{Admission, DevicesDrained, GroupDrained, Inventory, MAX_DEVICES},
     runtime_start, rx_route,
     transport::{BootIdentity, HttVersion, RadioReady},
 };
@@ -22,6 +22,7 @@ use super::{
 
 pub(super) struct Group {
     inventory: Inventory,
+    admission: Arc<Admission>,
     peers: peer_group::Group,
     inputs: [Option<spt::Input>; MAX_DEVICES],
     cookies: Option<KBox<spt::ArmedGroup>>,
@@ -36,7 +37,11 @@ pub(super) struct Group {
 }
 
 impl Group {
-    pub(super) fn new(inventory: &Inventory, peers: &peer_group::Group) -> Result<KBox<Self>> {
+    pub(super) fn new(
+        inventory: &Inventory,
+        peers: &peer_group::Group,
+        admission: Arc<Admission>,
+    ) -> Result<KBox<Self>> {
         if peers.inventory() != *inventory {
             return Err(EINVAL);
         }
@@ -47,6 +52,7 @@ impl Group {
         Ok(KBox::try_init(
             try_init!(Self {
                 inventory: *inventory,
+                admission,
                 peers: peers.clone(),
                 inputs: core::array::from_fn(|_| None),
                 cookies: None,
@@ -193,6 +199,7 @@ impl Group {
         self.pools = Some(Pools::new(
             self.routing.as_ref().ok_or(EINVAL)?.clone(),
             origins,
+            self.admission.clone(),
         )?);
         Ok(())
     }
@@ -235,15 +242,11 @@ impl Group {
     }
 
     pub(super) fn close(&self) {
-        if let Some(pools) = &self.pools {
-            pools.close_admission();
-        }
+        self.admission.close();
     }
 
     pub(super) fn joined(&self) -> bool {
-        self.pools
-            .as_ref()
-            .is_none_or(|pools| pools.admission_drained())
+        self.admission.drained()
     }
 
     pub(super) fn drain(&mut self, proof: &DevicesDrained<'_>) -> Result {

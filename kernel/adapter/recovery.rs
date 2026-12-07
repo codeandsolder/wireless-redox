@@ -91,6 +91,7 @@ impl<B: Platform, P: htc::Protocol> DeviceState<B, P> {
     }
 
     fn close(&mut self) -> Result {
+        self.firmware.close_watch();
         if let Some(monitor) = &self.parts.monitor {
             monitor.close();
         }
@@ -111,6 +112,7 @@ impl<B: Platform, P: htc::Protocol> DeviceState<B, P> {
     }
 
     fn join(&mut self) -> Result {
+        self.firmware.join_watch()?;
         if let Some(monitor) = &self.parts.monitor {
             monitor.join()?;
         }
@@ -469,6 +471,7 @@ impl<B: Platform, P: htc::Protocol> StartupDevice for DeviceState<B, P> {
     }
 
     fn connect(&mut self) -> Result {
+        self.firmware.register_watch()?;
         self.parts
             .qmi
             .as_ref()

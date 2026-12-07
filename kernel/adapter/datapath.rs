@@ -135,7 +135,7 @@ struct Device {
 /// original cookie pool, even when its refill worker is busy.
 #[pin_data]
 pub struct Pools {
-    admission: Admission,
+    admission: Arc<Admission>,
     routing: Arc<Routing>,
     devices: KVec<Option<Device>>,
     #[pin]
@@ -148,6 +148,7 @@ impl Pools {
     pub(crate) fn new(
         routing: Arc<Routing>,
         input: &mut [OriginOwners; MAX_DEVICES],
+        admission: Arc<Admission>,
     ) -> Result<Arc<Self>> {
         let mut devices = KVec::with_capacity(MAX_DEVICES, GFP_KERNEL)?;
         for _ in 0..MAX_DEVICES {
@@ -183,7 +184,7 @@ impl Pools {
         }
         let pools = Arc::pin_init(
             pin_init!(Self{
-                admission: Admission::new(), routing,devices,
+                admission, routing,devices,
                 debt <- Lock::new(debt,kernel::c_str!("wireless-redox-dp-refill-debt"),kernel::static_lock_class!()),
             }),
             GFP_KERNEL,
@@ -280,10 +281,6 @@ impl Pools {
             }
         }
         Ok(pending)
-    }
-
-    pub(crate) fn close_admission(&self) {
-        self.admission.close();
     }
 
     pub(crate) fn admission_drained(&self) -> bool {

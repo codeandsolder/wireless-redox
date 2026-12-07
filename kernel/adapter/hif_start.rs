@@ -779,6 +779,7 @@ impl<P: htc::Protocol> Owner<P> {
         bound: &Device<Bound>,
         resources: &platform_resources::Owner,
         peers: &peer_group::Group,
+        group_admission: Arc<wireless_ath12k::platform_lifecycle::Admission>,
         protocol: P,
     ) -> Result<Self> {
         let device = resources.with(|armed| {
@@ -791,7 +792,7 @@ impl<P: htc::Protocol> Owner<P> {
         })?;
         let boot = resources.boot();
         let storage = Storage::allocate(bound, boot)?;
-        let controller = htc::Controller::new(boot, device, peers, protocol)?;
+        let controller = htc::Controller::new(boot, device, peers, group_admission, protocol)?;
         let state = State {
             storage,
             controller,
@@ -1408,7 +1409,7 @@ impl<P: htc::Protocol> Owner<P> {
     /// must never acquire this mutex or synchronously join the HIF.
     pub(crate) fn with_runtime<R>(&self, f: impl FnOnce(Runtime<'_, P>) -> Result<R>) -> Result<R> {
         let mut state = self.0.state.lock();
-        if state.stage != Stage::Runtime || state.closed {
+        if state.stage != Stage::Runtime || state.closed || !state.controller.group_open() {
             return Err(ENODEV);
         }
         let State {

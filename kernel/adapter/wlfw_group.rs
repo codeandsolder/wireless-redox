@@ -10,7 +10,7 @@ use kernel::{
 };
 use wireless_ath12k::{
     firmware_boot::{self, Boot, HostSettings},
-    platform_lifecycle::{DevicesDrained, GroupDrained, Inventory, MAX_DEVICES},
+    platform_lifecycle::{Admission, DevicesDrained, GroupDrained, Inventory, MAX_DEVICES},
     qmi_group::{self, Member, Status},
     qmi_session::{Identity, Ticket},
     transport::BootIdentity,
@@ -39,6 +39,7 @@ impl State {
 #[pin_data]
 struct Shared {
     inventory: Inventory,
+    admission: Arc<Admission>,
     #[pin]
     state: Mutex<State>,
 }
@@ -57,10 +58,12 @@ impl Group {
     ) -> Result<Self> {
         let native =
             qmi_group::Group::new(id, inventory, members, test_mode).map_err(|_| EINVAL)?;
-        let datapath = datapath_group::Group::new(inventory, peers)?;
+        let admission = Arc::new(Admission::new(), GFP_KERNEL)?;
+        let datapath = datapath_group::Group::new(inventory, peers, admission.clone())?;
         Ok(Self(Arc::pin_init(
             pin_init!(Shared {
                 inventory: *inventory,
+                admission,
                 state <- kernel::new_mutex!(State {
                     native, datapath, workers: core::array::from_fn(|_| None), reporter: None,
                 }, "ath12k-wlfw-group"),
@@ -71,6 +74,12 @@ impl Group {
 
     pub(super) fn inventory(&self) -> &Inventory {
         &self.0.inventory
+    }
+
+    /// Shared atomic gate covering root faults, WLFW publication, HTC
+    /// and every radio's datapath. Available before any rings are armed.
+    pub(super) fn admission(&self) -> &Arc<Admission> {
+        &self.0.admission
     }
 
     pub(super) fn same_group(&self, other: &Self) -> bool {
@@ -158,7 +167,7 @@ impl Group {
     }
 
     pub(super) fn active(&self) -> bool {
-        self.0.state.lock().native.status() != Status::Invalidated
+        self.0.admission.is_open() && self.0.state.lock().native.status() != Status::Invalidated
     }
 
     /// Hold group admission through the actual nonblocking socket send.
@@ -179,6 +188,7 @@ impl Group {
         operation: impl FnOnce(&mut datapath_group::Group, bool) -> core::result::Result<R, E>,
     ) -> Result<core::result::Result<R, E>> {
         let mut state = self.0.state.lock();
+        let _activity = self.0.admission.enter().map_err(|_| ENODEV)?;
         if state.native.status() == Status::Invalidated || !self.inventory().contains(boot) {
             return Err(ENODEV);
         }
@@ -215,6 +225,7 @@ impl Group {
     }
 
     pub(super) fn close(&self) {
+        self.0.admission.close();
         let mut state = self.0.state.lock();
         state.datapath.close();
         if let Some(boot) = self.inventory().boots().iter().flatten().next()
@@ -234,7 +245,8 @@ impl Group {
 
     pub(super) fn joined(&self) -> bool {
         let state = self.0.state.lock();
-        state.native.status() == Status::Invalidated
+        self.0.admission.drained()
+            && state.native.status() == Status::Invalidated
             && state.workers.iter().all(Option::is_none)
             && state.datapath.joined()
     }

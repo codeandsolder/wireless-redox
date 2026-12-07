@@ -158,6 +158,7 @@ struct Shared<P: Protocol> {
     device: DeviceRef,
     protocol: P,
     peers: super::peer_group::Group,
+    group_admission: Arc<wireless_ath12k::platform_lifecycle::Admission>,
     closed: AtomicBool,
     #[pin]
     ingress: Lock<Ingress<KBox<transport::TransportSlot>>, IrqSave>,
@@ -194,6 +195,7 @@ impl<P: Protocol> Controller<P> {
         boot: BootIdentity,
         device: DeviceRef,
         peers: &super::peer_group::Group,
+        group_admission: Arc<wireless_ath12k::platform_lifecycle::Admission>,
         protocol: P,
     ) -> Result<Self> {
         if !peers.contains(boot) {
@@ -208,6 +210,7 @@ impl<P: Protocol> Controller<P> {
                 device,
                 protocol,
                 peers: peers.clone(),
+                group_admission,
                 closed: AtomicBool::new(false),
                 wake <- Lock::new(None, kernel::c_str!("ath12k-htc-start-wake"), kernel::static_lock_class!()),
                 monitor_wake <- Lock::new(MonitorWake { serial: 0, worker: None },
@@ -329,14 +332,19 @@ impl<P: Protocol> Controller<P> {
     }
 
     fn admission(&self) -> core::result::Result<(), htc_ingress::Error> {
-        if self.shared.closed.load(Ordering::Acquire) {
+        if self.shared.closed.load(Ordering::Acquire) || !self.shared.group_admission.is_open() {
             Err(htc_ingress::Error::Closed)
         } else {
             Ok(())
         }
     }
 
+    pub(super) fn group_open(&self) -> bool {
+        self.shared.group_admission.is_open()
+    }
+
     fn report_fault(&self, reason: Fault) {
+        self.shared.group_admission.close();
         if !self.shared.closed.swap(true, Ordering::AcqRel) {
             self.shared.protocol.fault(self.shared.boot, reason);
             self.kick();
