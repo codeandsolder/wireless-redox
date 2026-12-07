@@ -12,6 +12,16 @@
 
 #include "wave7_dma_fence.h"
 
+/* Reject absent-bus responses without hiding provider errors. */
+static int wave7_read_control(struct regmap *map, unsigned int offset, u32 *word)
+{
+	int ret = regmap_read(map, offset, word);
+
+	if (ret)
+		return ret;
+	return *word == U32_MAX ? -EIO : 0;
+}
+
 /*
  * Observe the existing GCC provider, not a second mapping of registers
  * that are already owned by another driver. The caller serializes the
@@ -54,7 +64,7 @@ int wireless_redox_wave7_gcc_snapshot(struct wireless_redox_wave7_gcc *out)
 	}
 
 #define OBSERVE(member, offset) do { \
-	ret = regmap_read(map, offset, &observed.member); \
+	ret = wave7_read_control(map, offset, &observed.member); \
 	if (ret) \
 		goto unlock; \
 } while (0)
@@ -120,16 +130,16 @@ int wireless_redox_wave7_bridge_snapshot(struct wireless_redox_wave7_bridge *out
 		ret = PTR_ERR(map);
 		goto put_node;
 	}
-	ret = regmap_read(map, 0xe018, &observed.master_request);
+	ret = wave7_read_control(map, 0xe018, &observed.master_request);
 	if (ret)
 		goto put_node;
-	ret = regmap_read(map, 0xe01c, &observed.master_ack);
+	ret = wave7_read_control(map, 0xe01c, &observed.master_ack);
 	if (ret)
 		goto put_node;
-	ret = regmap_read(map, 0xe020, &observed.slave_request);
+	ret = wave7_read_control(map, 0xe020, &observed.slave_request);
 	if (ret)
 		goto put_node;
-	ret = regmap_read(map, 0xe024, &observed.slave_ack);
+	ret = wave7_read_control(map, 0xe024, &observed.slave_ack);
 	if (!ret)
 		*out = observed;
 put_node:
