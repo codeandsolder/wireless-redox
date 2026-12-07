@@ -115,6 +115,8 @@ where
     ///
     /// # Errors
     /// Returns the original skb on stale RF, interface, MLME or queue state.
+    // Keep RF admission separate from the caller owning packet and status credit.
+    #[inline(never)]
     pub fn enqueue_control<K: KeyAuthority>(
         &mut self,
         link: &TxLink<'_, K>,
