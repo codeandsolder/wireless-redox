@@ -17,7 +17,7 @@ use wireless_mt7925::{
     session::{Epoch, Event, Reply},
     station::{Outcome, Registry},
     status::Station,
-    transport::{self, Publication},
+    transport::{self, Doorbell, Publication},
 };
 
 use super::{
@@ -151,11 +151,12 @@ impl Controller {
     /// exact identities. It must not issue MCU commands. The caller retains
     /// the device-level control serialization against station removal and
     /// regulatory replacement for the complete operation.
-    pub(crate) fn start<E: Observer, S: ReceiveSink, T, F>(
+    pub(crate) fn start<E: Observer, S: ReceiveSink, T, F, A>(
         controller: &Arc<Self>,
         engine: &Engine<EventRouter<E>, S, T, F>,
         scratch: &mut [u8],
-        before_publish: impl FnOnce(Ticket) -> Result,
+        before_stage: impl FnOnce(Ticket) -> Result<A>,
+        publish: impl FnOnce(A, &mut Doorbell<'_>) -> Result,
         prepare: impl FnOnce(
             &Mutex<Owner>,
             &mut [u8],
@@ -163,11 +164,16 @@ impl Controller {
     ) -> core::result::Result<Ticket, Failure> {
         let _operation = controller.operation.lock();
         let prepared = prepare(&controller.state, scratch)?;
-        // The exact route must exist before even an early RX frame or
-        // completion can arrive. An allocation failure is unpublished.
-        let result = before_publish(prepared.ticket)
+        // Prepare the exact observation owner before DMA staging. Its
+        // route will only become visible at the guarded producer boundary.
+        // An allocation failure is definitely unpublished.
+        let result = before_stage(prepared.ticket)
             .map_err(Failure::Kernel)
-            .and_then(|()| Self::send(controller, engine, prepared, scratch));
+            .and_then(|stage| {
+                Self::send(controller, engine, prepared, scratch, |doorbell| {
+                    publish(stage, doorbell)
+                })
+            });
         controller
             .state
             .lock()
@@ -188,7 +194,7 @@ impl Controller {
         let _operation = controller.operation.lock();
         let mut scratch = [0; 12];
         let prepared = prepare(&controller.state, &mut scratch)?;
-        let result = Self::send(controller, engine, prepared, &scratch);
+        let result = Self::send(controller, engine, prepared, &scratch, unconditional);
         controller
             .state
             .lock()
@@ -215,7 +221,7 @@ impl Controller {
         let _operation = controller.operation.lock();
         let mut scratch = [0; 16];
         let prepared = controller.state.lock().prepare_stop(ticket, &mut scratch)?;
-        let result = Self::send(controller, engine, prepared, &scratch);
+        let result = Self::send(controller, engine, prepared, &scratch, unconditional);
         controller
             .state
             .lock()
@@ -228,6 +234,7 @@ impl Controller {
         engine: &Engine<EventRouter<E>, S, T, F>,
         prepared: Prepared,
         scratch: &[u8],
+        publish: impl FnOnce(&mut Doorbell<'_>) -> Result,
     ) -> core::result::Result<(), Failure> {
         let bytes = scratch
             .get(..prepared.len)
@@ -240,7 +247,12 @@ impl Controller {
                         return Err(Failure::Lane(offchannel::Error::Target));
                     }
                     match transport
-                        .transact(prepared.command, Reply::UnifiedResult, bytes)
+                        .transact_guarded(
+                            prepared.command,
+                            Reply::UnifiedResult,
+                            bytes,
+                            |doorbell| publish(doorbell).map_err(dma_link::Error::Platform),
+                        )
                         .map_err(Failure::Transport)?
                     {
                         Response::Status(0) => Ok(()),
@@ -279,4 +291,11 @@ fn outcome(result: &core::result::Result<(), Failure>) -> Outcome {
         ) => Outcome::Unpublished,
         Err(_) => Outcome::Failed,
     }
+}
+
+/// Internal operations with their existing original Port/owner authority,
+/// not an externally qualified shared scan admission.
+pub(super) fn unconditional(doorbell: &mut Doorbell<'_>) -> Result {
+    doorbell.commit();
+    Ok(())
 }

@@ -523,6 +523,15 @@ impl Station {
         self.live.as_ref().map(|live| live.id)
     }
 
+    /// Whether the original association is installed and not draining.
+    /// Authentication, preparation and terminal ownership do not qualify.
+    #[must_use = "report the actual native association state"]
+    pub fn connected(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|live| matches!(live.phase, Phase::Connected(..)))
+    }
+
     /// Original request for this exact connection. A queued roam target may
     /// be inspected but cannot publish until the old owners drain.
     #[must_use = "recover the exact original request"]

@@ -4,7 +4,7 @@ use wireless_ieee80211::scatter::Span;
 use wireless_mac80211::{
     rx_data::{Cleartext, Role},
     rx_fragments::PacketNumber,
-    rx_security::{Algorithm, Identity, Install, Keys, Scope},
+    rx_security::{Algorithm, Install, KeyEpoch, Keys, Scope},
 };
 use wireless_mt7925::{
     control::{
@@ -222,7 +222,7 @@ fn admit(
         intent,
         Span::linear(bytes),
         |station| resolve(peers, station),
-        |channel, usage, phy| rf.0.permit(&rf.1, channel, usage, phy),
+        |w| rf.0.permit(&rf.1, w.channel, w.usage, w.phy),
     )
 }
 
@@ -309,9 +309,9 @@ fn multilink_requires_all_egress_permits_and_current_associations() -> Result<()
         intent,
         Span::linear(&DATA),
         |station| resolve(&peers, station),
-        |channel, usage, phy| {
-            observed.push((channel.control.number, phy));
-            rf.0.permit(&rf.1, channel, usage, phy)
+        |w| {
+            observed.push((w.channel.control.number, w.phy));
+            rf.0.permit(&rf.1, w.channel, w.usage, w.phy)
         },
     ))?;
     assert_eq!(
@@ -338,7 +338,7 @@ fn multilink_requires_all_egress_permits_and_current_associations() -> Result<()
             intent,
             Span::linear(&DATA),
             |station| resolve(&peers, station),
-            |_, usage, phy| rf.0.permit(&rf.1, HOME, usage, phy)
+            |w| rf.0.permit(&rf.1, HOME, w.usage, w.phy)
         ),
         Err(Error::Radio)
     );
@@ -398,7 +398,7 @@ fn controlled_port_and_exact_key_identity() -> Result<(), String> {
         admit(&registry, &rf, intent, &DATA, &[peer]),
         Err(Error::Port)
     );
-    let identity = install_key(&mut registry, station)?;
+    let (identity, stale) = install_key(&mut registry, station)?;
     peer.key = Some(identity);
     intent.request.protection = Protection::Encrypt;
     assert_eq!(
@@ -406,9 +406,13 @@ fn controlled_port_and_exact_key_identity() -> Result<(), String> {
         Err(Error::Key)
     );
     intent.key = Some(identity);
-    check(admit(&registry, &rf, intent, &DATA, &[peer]))?;
-    let mut stale = identity;
-    stale.generation = check(NonZeroU64::try_from(identity.generation.get() + 1))?;
+    let authority = check(admit(&registry, &rf, intent, &DATA, &[peer]))?;
+    let mut reprogrammed = peer;
+    reprogrammed.key = Some(stale);
+    assert_eq!(
+        authority.check(&registry, &rf.0, |_| Some(OwnerContext::Peer(reprogrammed))),
+        Err(Error::Key)
+    );
     intent.key = Some(stale);
     assert_eq!(
         admit(&registry, &rf, intent, &DATA, &[peer]),
@@ -417,7 +421,7 @@ fn controlled_port_and_exact_key_identity() -> Result<(), String> {
     Ok(())
 }
 
-fn install_key(registry: &mut Registry, station: Station) -> Result<Identity, String> {
+fn install_key(registry: &mut Registry, station: Station) -> Result<(KeyEpoch, KeyEpoch), String> {
     check(registry.close(station))?;
     let mut keys = Keys::new(Scope::Pairwise { peer: PEER }, false);
     let mut material = Some([0x42; 16]);
@@ -447,7 +451,16 @@ fn install_key(registry: &mut Registry, station: Station) -> Result<Identity, St
     check(check(batch.execute(&mut keys, &mut transport, &mut tx))?.commit(registry))?;
     check(registry.cancel_close(station))?;
     check(registry.activate(station))?;
-    Ok(op.identity())
+    let original = keys.epoch(0).ok_or("installed epoch")?;
+    // A reprogram of the same original material retains Identity but
+    // invalidates its epoch. Construct that exact stale authority without
+    // changing the registry used by this test.
+    let reprogram = check(keys.reprogram_quiesced(op.identity()))?;
+    check(keys.finish_install(reprogram, wireless_mac80211::rx_security::Outcome::Accepted))?;
+    let newer = keys.epoch(0).ok_or("reprogrammed epoch")?;
+    assert_eq!(original.identity(), newer.identity());
+    assert_ne!(original, newer);
+    Ok((original, newer))
 }
 
 #[test]
@@ -489,7 +502,7 @@ fn local_group_lease_and_tx_authority() -> Result<(), String> {
     assert_eq!(group.current(), Some(op.identity()));
     check(registry.cancel_close(interface))?;
     check(registry.activate(interface))?;
-    verify_group_tx(&registry, &rf, interface, group.current())?;
+    verify_group_tx(&registry, &rf, interface, group.current_epoch())?;
     check(registry.close(interface))?;
     let mut lease = check(group.take(&registry))?;
     let remove = check(lease.keys().begin_remove(op.identity()))?;
@@ -506,7 +519,7 @@ fn verify_group_tx(
     registry: &Registry,
     rf: &(Regulatory, Table),
     interface: Station,
-    key: Option<Identity>,
+    key: Option<KeyEpoch>,
 ) -> Result<(), String> {
     let grants = [Grant {
         interface,
@@ -549,7 +562,7 @@ fn verify_group_tx(
         intent,
         Span::linear(&bytes),
         owner,
-        |c, u, p| rf.0.permit(&rf.1, c, u, p),
+        |w| rf.0.permit(&rf.1, w.channel, w.usage, w.phy),
     ))?;
     assert_eq!(authority.check(registry, &rf.0, |_| None), Err(Error::Key));
     check(authority.check(registry, &rf.0, owner))?;
@@ -566,7 +579,7 @@ fn verify_group_tx(
             },
             Span::linear(&bytes),
             owner,
-            |c, u, p| rf.0.permit(&rf.1, c, u, p)
+            |w| rf.0.permit(&rf.1, w.channel, w.usage, w.phy)
         ),
         Err(Error::Key)
     );
@@ -670,9 +683,9 @@ fn fixed_rates_require_primary_channel_and_known_table_entry() -> Result<(), Str
         },
         Span::linear(&bytes),
         |_| Some(OwnerContext::Peer(peer)),
-        |c, u, p| {
-            seen.push((c, p));
-            rf.0.permit(&rf.1, c, u, p)
+        |w| {
+            seen.push((w.channel, w.phy));
+            rf.0.permit(&rf.1, w.channel, w.usage, w.phy)
         },
     ))?;
     assert_eq!(seen, [(HOME, Phy::Ofdm)]);
@@ -761,5 +774,75 @@ fn netdev_route_matches_only_original_primary_and_mld_members() -> Result<(), St
     let current = check(InterfaceRoute::new(&registry, primary))?;
     assert_ne!(current, route);
     check(current.check(&registry, right.link.station))?;
+    Ok(())
+}
+
+#[test]
+fn autonomous_rate_fallback_requires_every_primary_aligned_waveform() -> Result<(), String> {
+    let rf = radio()?;
+    let mut registry = Registry::new(EPOCH);
+    let interface = check(registry.reserve_interface())?;
+    let wide = channel(Band::Ghz5, 48, 42, Bandwidth::Mhz80);
+    install_interface(
+        &mut registry,
+        interface,
+        0,
+        None,
+        wide,
+        Connection::InfrastructureStation,
+    )?;
+    let peer = install_peer(&mut registry, interface, 0)?;
+    let grants = [grant(interface)];
+    let intent = Intent {
+        station: peer.link.station,
+        request: request(peer, false),
+        key: None,
+        grants: &grants,
+    };
+    let mut seen = Vec::new();
+    check(tx_admission::authorize(
+        &registry,
+        &rf.0,
+        intent,
+        Span::linear(&DATA),
+        |_| Some(OwnerContext::Peer(peer)),
+        |w| {
+            assert_eq!(w.interface, interface);
+            assert_eq!(w.peer, Some(peer.link));
+            assert_eq!(w.station, peer.link.station);
+            assert_eq!(w.usage, Usage::Client(Client::Legacy));
+            seen.push((w.channel.center.number, w.channel.width, w.phy));
+            rf.0.permit(&rf.1, w.channel, w.usage, w.phy)
+        },
+    ))?;
+    let expected = [Phy::Ofdm, Phy::He, Phy::Eht]
+        .into_iter()
+        .flat_map(|phy| {
+            [
+                (42, Bandwidth::Mhz80, phy),
+                (46, Bandwidth::Mhz40, phy),
+                (48, Bandwidth::Mhz20, phy),
+            ]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(seen, expected);
+    for missing in expected {
+        assert_eq!(
+            tx_admission::authorize(
+                &registry,
+                &rf.0,
+                intent,
+                Span::linear(&DATA),
+                |_| Some(OwnerContext::Peer(peer)),
+                |w| {
+                    if (w.channel.center.number, w.channel.width, w.phy) == missing {
+                        return Err(regulatory::Error::Denied);
+                    }
+                    rf.0.permit(&rf.1, w.channel, w.usage, w.phy)
+                },
+            ),
+            Err(Error::Radio)
+        );
+    }
     Ok(())
 }

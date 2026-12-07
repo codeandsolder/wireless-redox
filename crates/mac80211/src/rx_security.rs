@@ -444,6 +444,12 @@ impl Proof {
     pub const fn identity(&self) -> Identity {
         self.identity
     }
+    /// Compare a previously authenticated proof to a current programming
+    /// epoch. No replay state is advanced or copied by this comparison.
+    #[must_use = "reject deferred proofs from superseded key programming"]
+    pub fn matches_epoch(&self, epoch: KeyEpoch) -> bool {
+        self.identity == epoch.identity && self.epoch == epoch.epoch
+    }
     /// Authenticated replay domain for this packet or sequence.
     #[must_use = "retain the authenticated receive traffic domain"]
     pub const fn traffic(&self) -> Traffic {
@@ -938,6 +944,19 @@ impl<K, A: Suite, const D: usize> KeyTable<K, A, D> {
         }
         let record = self.slots.get(self.index(index).ok()?)?.as_ref()?;
         (record.phase == Phase::Live).then_some(record.identity)
+    }
+
+    /// Whether every programming transaction has definitively joined.
+    /// Retryable or retired material does not itself block the table.
+    #[must_use = "do not reopen traffic while programming is unresolved"]
+    pub fn stable(&self) -> bool {
+        !self.blocked
+            && self.slots.iter().flatten().all(|record| {
+                matches!(
+                    record.phase,
+                    Phase::Live | Phase::Retired | Phase::Retryable
+                )
+            })
     }
 
     /// Current usable key and exact programming epoch, if live and unblocked.

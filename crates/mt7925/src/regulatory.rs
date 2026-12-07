@@ -764,6 +764,16 @@ impl Permit {
     }
 }
 
+/// Discovery-only view of the actual acknowledged channel inventory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChannelAdvertisement {
+    /// Resolved native channel restrictions.
+    pub flags: u32,
+    /// Upper bound on programmed conducted power in half-dBm for this primary,
+    /// if any transmitting rate is permitted. Not a transmit permit.
+    pub conducted: Option<i8>,
+}
+
 /// Regulatory failure before or during a firmware transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -933,6 +943,25 @@ impl Regulatory {
         (self.state == State::Ready).then_some(Generation {
             epoch: self.epoch,
             serial: self.serial,
+        })
+    }
+
+    /// Read one channel from the currently committed firmware domain and
+    /// SKU. An omitted channel or a revoked/unacknowledged generation is
+    /// unavailable. This is discovery metadata, never RF authorization.
+    #[must_use = "publish only acknowledged native channel metadata"]
+    pub fn advertisement(&self, table: &Table, channel: Channel) -> Option<ChannelAdvertisement> {
+        if self.generation()? != table.generation? {
+            return None;
+        }
+        let entry = table.lookup(channel)?;
+        let conducted = table
+            .power_ceiling(channel)
+            .map(|limit| limit.min(entry.limit))
+            .filter(|&limit| limit > -127 && entry.access != Access::Listen);
+        Some(ChannelAdvertisement {
+            flags: entry.flags,
+            conducted,
         })
     }
 

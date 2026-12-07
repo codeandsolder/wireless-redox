@@ -5,11 +5,13 @@
 //! the frame. Revalidate the actual MLME, link and interface incarnation at
 //! publication; RX crypto evidence is not inferred from the selected TX key.
 
-use core::{num::NonZeroU64, ops::DerefMut};
-use wireless_ieee80211::{
-    msdu::{Ethernet, EthernetHeader},
-    scatter::Span,
+use core::{
+    fmt,
+    num::NonZeroU64,
+    ops::{DerefMut, Range},
 };
+use wireless_ieee80211::{msdu::EthernetHeader, scatter::Span};
+use wireless_mac80211::runtime::tx::key::KeyAuthority;
 use wireless_mac80211::{
     mlme::{self, ConnectionId, RxLink},
     runtime::tx::{self as mac, Peer, PortPolicy, Radio, Route},
@@ -18,7 +20,7 @@ use wireless_mac80211::{
 
 use crate::{
     dispatch::{
-        Error, Result, Socket, Target,
+        Command, Error, Operation, Result, Socket, Target,
         operations::ControlFrame,
         replies::{ControlRx, ControlStatus},
         station::{ControlPort, PortTransport},
@@ -28,6 +30,8 @@ use crate::{
     },
     runtime::connection::Connection,
 };
+
+pub mod status;
 
 /// IEEE 802.1X PAE group address.
 pub const PAE_GROUP: [u8; 6] = [1, 0x80, 0xc2, 0, 0, 3];
@@ -59,17 +63,17 @@ pub struct Link<'a, K> {
 /// Delivery decision for a fully qualified frame. Netlink is exclusive:
 /// failure to deliver to its original socket must not fall back to Ethernet.
 #[derive(Clone, Copy, Debug)]
-pub enum Delivery<'a> {
+pub enum Delivery {
     /// Transfer the original Ethernet owner, rewriting only the destination
     /// for the negotiated control protocol (avoid forwarding through bridge).
     Ethernet(EthernetHeader),
     /// Deliver only to the exact original socket incarnation.
-    Netlink(ControlRx<'a>),
+    Netlink(ControlRx),
 }
 
 /// Qualified netlink TX request. Build an original Ethernet skb once from
 /// these fields; the frame payload still borrows the accepted request.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Transmit<'a> {
     header: EthernetHeader,
     payload: &'a [u8],
@@ -101,6 +105,126 @@ impl Transmit<'_> {
     #[must_use = "keep the original link and traffic identity"]
     pub const fn route(&self) -> Route {
         self.route
+    }
+}
+
+/// Retained exact original netlink request and the qualified native TX
+/// selection. Work can allocate the skb outside shared serialization
+/// without copying the netlink payload or holding a self-borrow.
+pub struct Request<B> {
+    buffer: B,
+    target: Target,
+    header: EthernetHeader,
+    payload: Range<usize>,
+    no_encrypt: bool,
+    status: bool,
+    route: Route,
+    link: Option<u8>,
+}
+
+impl<B> fmt::Debug for Request<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("target", &self.target)
+            .field("route", &self.route)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: AsRef<[u8]>> Request<B> {
+    /// Retain the original checked request only after native qualification.
+    /// The caller supplies the same input slice that the command borrows,
+    /// and immutable retained storage with exactly those bytes. On failure
+    /// the original allocation remains in its slot.
+    ///
+    /// # Errors
+    /// Wrong command, missing/mismatched bytes or inconsistent qualification.
+    pub fn retain(
+        buffer: &mut Option<B>,
+        original: &[u8],
+        command: &Command<'_>,
+        qualified: Transmit<'_>,
+    ) -> Result<Self> {
+        let Operation::ControlPort(target, frame) = command.operation else {
+            return Err(Error::UNSUPPORTED);
+        };
+        if qualified.header.destination != frame.destination
+            || qualified.header.protocol != frame.protocol
+            || qualified.payload != frame.payload
+            || qualified.no_encrypt != frame.no_encrypt
+            || qualified.status != frame.status
+            || frame
+                .link
+                .is_some_and(|link| qualified.route.link() != Some(link))
+        {
+            return Err(Error::STALE);
+        }
+        let start = if frame.payload.is_empty() {
+            0
+        } else {
+            frame
+                .payload
+                .as_ptr()
+                .addr()
+                .checked_sub(original.as_ptr().addr())
+                .ok_or(Error::INVALID)?
+        };
+        let end = start
+            .checked_add(frame.payload.len())
+            .ok_or(Error::INVALID)?;
+        if original.get(start..end) != Some(frame.payload)
+            || buffer.as_ref().is_none_or(|b| b.as_ref() != original)
+        {
+            return Err(Error::INVALID);
+        }
+        Ok(Self {
+            buffer: buffer.take().ok_or(Error::INVALID)?,
+            target,
+            header: qualified.header,
+            payload: start..end,
+            no_encrypt: qualified.no_encrypt,
+            status: qualified.status,
+            route: qualified.route,
+            link: frame.link,
+        })
+    }
+
+    /// Borrow the checked request and the original qualified selection from
+    /// the retained allocation. The driver must still revalidate against
+    /// live MLME, link and RF authority at admission.
+    ///
+    /// # Errors
+    /// The storage no longer exposes the original immutable extent.
+    pub fn view(&self) -> Result<(Target, ControlFrame<'_>, Transmit<'_>)> {
+        let payload = self
+            .buffer
+            .as_ref()
+            .get(self.payload.clone())
+            .ok_or(Error::INVALID)?;
+        Ok((
+            self.target,
+            ControlFrame {
+                destination: self.header.destination,
+                protocol: self.header.protocol,
+                payload,
+                no_encrypt: self.no_encrypt,
+                link: self.link,
+                status: self.status,
+            },
+            Transmit {
+                header: self.header,
+                payload,
+                no_encrypt: self.no_encrypt,
+                status: self.status,
+                route: self.route,
+            },
+        ))
+    }
+
+    /// Original immutable request storage, retired outside serialization.
+    #[must_use = "retire the original request allocation"]
+    pub fn into_buffer(self) -> B {
+        self.buffer
     }
 }
 
@@ -153,7 +277,7 @@ impl Binding {
         })
     }
 
-    fn live<P: ProfileSource, K>(
+    fn live<P: ProfileSource, K: KeyAuthority>(
         &self,
         registry: &Registry<'_, P>,
         link: &Link<'_, K>,
@@ -198,13 +322,13 @@ impl Binding {
     ///
     /// # Errors
     /// Stale interface/peer/link, unqualified protection or destination.
-    pub fn receive<'a, P: ProfileSource, K>(
+    pub fn receive<P: ProfileSource, K: KeyAuthority>(
         &self,
         registry: &Registry<'_, P>,
         link: &Link<'_, K>,
-        frame: Ethernet<'a>,
+        header: EthernetHeader,
         protected: bool,
-    ) -> Result<Delivery<'a>> {
+    ) -> Result<Delivery> {
         let interface = self.live(registry, link)?;
         let (port, clear) = link
             .peer
@@ -214,11 +338,11 @@ impl Binding {
             .admit(protected, port)
             .map_err(|_| Error::PERMISSION)?;
         delivery
-            .check(frame.header.protocol)
+            .check(header.protocol)
             .map_err(|_| Error::PERMISSION)?;
         let original = link.station.request(self.connection).ok_or(Error::STALE)?;
-        let destination = frame.header.destination;
-        let control = delivery.control(frame.header.protocol);
+        let destination = header.destination;
+        let control = delivery.control(header.protocol);
         if control
             && destination != PAE_GROUP
             && destination != original.target.local().bytes()
@@ -229,17 +353,17 @@ impl Binding {
             return Err(Error::PERMISSION);
         }
         if let PortTransport::Netlink { no_preauth } = self.port.transport
-            && (control || (frame.header.protocol == PREAUTH && !no_preauth))
+            && (control || (header.protocol == PREAUTH && !no_preauth))
         {
             return Ok(Delivery::Netlink(ControlRx {
                 interface,
                 socket: self.socket.ok_or(Error::STALE)?,
                 link: original.target.mld().then_some(link.source.id),
-                frame,
+                header,
                 unencrypted: !protected,
             }));
         }
-        let mut header = frame.header;
+        let mut header = header;
         if control {
             header.destination = original.target.local().bytes();
         }
@@ -270,16 +394,7 @@ impl Binding {
         if acked && !published {
             return Err(Error::PROTOCOL);
         }
-        let interface = registry.resolve(
-            self.namespace,
-            Selector {
-                wdev: Some(self.activation.interface().wire().get()),
-                ..Selector::default()
-            },
-        )?;
-        if interface.id != self.activation.interface() {
-            return Err(Error::STALE);
-        }
+        let interface = registry.terminal_interface(self.namespace, self.activation.interface())?;
         Ok(Some(ControlStatus {
             interface,
             namespace: self.namespace,
@@ -295,7 +410,7 @@ impl Binding {
     ///
     /// # Errors
     /// Stale interface/route, unsupported protocol, missing link or closed port.
-    pub fn transmit<'a, P: ProfileSource, K>(
+    pub fn transmit<'a, P: ProfileSource, K: KeyAuthority>(
         &self,
         registry: &Registry<'_, P>,
         link: &Link<'_, K>,
@@ -349,33 +464,26 @@ impl Binding {
 ///
 /// # Errors
 /// Invalid original packet header, closed port, stale route or capacity.
-pub fn enqueue<P, O, Q, S, K>(
+pub fn enqueue<P, O, Q, S, K: KeyAuthority>(
     radio: &mut Radio<P, O, Q, S>,
     link: &Link<'_, K>,
     qualified: &Transmit<'_>,
     packet: P,
     header: impl FnOnce(&P) -> Option<EthernetHeader>,
-    cookies: &mut Cookies,
+    cookie: Option<NonZeroU64>,
     now_us: u64,
-) -> core::result::Result<Option<NonZeroU64>, mac::Rejected<P>>
+) -> core::result::Result<(), mac::Rejected<P>>
 where
     O: DerefMut<Target = [OwnerSlot]>,
     Q: DerefMut<Target = [QueueSlot]>,
     S: DerefMut<Target = [PacketSlot<mac::Packet<P>>]>,
 {
-    let cookie = if qualified.status {
-        match cookies.allocate() {
-            Ok(cookie) => Some(cookie),
-            Err(_) => {
-                return Err(mac::Rejected {
-                    reason: mac::Error::Queue(wireless_mac80211::tx_scheduler::Error::Exhausted),
-                    packet,
-                });
-            }
-        }
-    } else {
-        None
-    };
+    if qualified.status != cookie.is_some() {
+        return Err(mac::Rejected {
+            reason: mac::Error::Protocol,
+            packet,
+        });
+    }
     radio.enqueue_control(
         link.peer,
         link.station,
@@ -387,6 +495,5 @@ where
             cookie,
             now_us,
         },
-    )?;
-    Ok(cookie)
+    )
 }

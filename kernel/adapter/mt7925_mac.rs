@@ -23,14 +23,129 @@ use wireless_mt7925::{
     tx_admission::{self, Authority},
 };
 
-/// Original CPU-owned packets and MAC accounting state. Each skb is
-/// mapped directly, not copied into a second payload allocation.
-pub(crate) struct Packet<T> {
+/// Original CPU-owned packets and MAC accounting state. The same allocation
+/// owns both CPU and mapped states, avoiding large by-value error returns
+/// and a second metadata allocation during staging or terminal retirement.
+pub(crate) struct Packet<T>(KBox<Storage<T>>);
+
+pub(crate) struct Header<T> {
     pub(crate) request: Request,
-    pub(crate) fragments: [Option<CpuPacket>; TX_POINTER_SEGMENTS],
     pub(crate) account: T,
     pub(crate) station: status::Station,
     pub(super) lease: Option<Lease>,
+}
+
+enum Fragment {
+    Empty,
+    Cpu(CpuPacket),
+    Dma(Tx),
+}
+
+impl Fragment {
+    fn cpu(&self) -> Option<&CpuPacket> {
+        match self {
+            Self::Cpu(packet) => Some(packet),
+            _ => None,
+        }
+    }
+
+    fn restore(&mut self) {
+        *self = match core::mem::replace(self, Self::Empty) {
+            Self::Dma(mapping) => Self::Cpu(mapping.into_cpu()),
+            other => other,
+        };
+    }
+}
+
+struct Physical {
+    metadata: Tx,
+    authority: Authority,
+}
+
+struct Storage<T> {
+    header: Header<T>,
+    fragments: [Fragment; TX_POINTER_SEGMENTS],
+    physical: Option<Physical>,
+    retained_next: Option<Packet<T>>,
+}
+
+/// CPU owners whose native status lease could not be retired. Reuse the
+/// original allocation as the list node: fault containment cannot itself
+/// fail on allocation or discard an original accounting receipt.
+pub(super) struct Retained<T>(Option<Packet<T>>);
+
+impl<T> Retained<T> {
+    pub(super) const fn new() -> Self {
+        Self(None)
+    }
+
+    pub(super) const fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(super) fn push(&mut self, mut packet: Packet<T>) {
+        packet.0.retained_next = self.0.take();
+        self.0 = Some(packet);
+    }
+
+    pub(super) fn pop(&mut self) -> Option<Packet<T>> {
+        let mut packet = self.0.take()?;
+        self.0 = packet.0.retained_next.take();
+        Some(packet)
+    }
+}
+
+impl<T> Drop for Retained<T> {
+    fn drop(&mut self) {
+        // Normal teardown requires an empty list. Even on containment of
+        // an invalid graph, dropping CPU-only owners must not recurse.
+        while self.pop().is_some() {}
+    }
+}
+
+/// Allocate the one original metadata owner before accepting the packet
+/// into native staging. Failure leaves the caller's original reservation.
+pub(crate) struct PacketStorage<T>(KBox<core::mem::MaybeUninit<Storage<T>>>);
+
+impl<T> PacketStorage<T> {
+    pub(crate) fn allocate() -> Result<Self> {
+        Ok(Self(KBox::new_uninit(GFP_KERNEL)?))
+    }
+
+    pub(crate) fn initialize(
+        self,
+        mut request: Request,
+        station: status::Station,
+        fragments: [Option<CpuPacket>; TX_POINTER_SEGMENTS],
+        account: T,
+    ) -> Packet<T> {
+        request.pid = u8::from(!request.flags.has(Flags::NO_ACK));
+        Packet(self.0.write(Storage {
+            header: Header {
+                request,
+                station,
+                account,
+                lease: None,
+            },
+            fragments: fragments.map(|packet| packet.map_or(Fragment::Empty, Fragment::Cpu)),
+            physical: None,
+            retained_next: None,
+        }))
+    }
+}
+
+impl<T> core::ops::Deref for Packet<T> {
+    type Target = Header<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.header
+    }
+}
+
+impl<T> core::ops::DerefMut for Packet<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0.header
+    }
 }
 
 /// Exactly one admitted station lease for each staged packet.
@@ -52,45 +167,39 @@ impl Lease {
 pub(crate) enum PrepareError {
     Descriptor(mac_tx::Error),
     Mapping(Error),
-    Allocation(Error),
     Geometry,
 }
 
 /// All mappings for one token, plus its original MAC context. Both the
 /// TXD/TXP and payload mappings are retained through dual completion.
-pub(crate) struct Mapped<T>(KBox<MappedInner<T>>);
-
-struct MappedInner<T> {
-    request: Request,
-    fragments: [Option<Tx>; TX_POINTER_SEGMENTS],
-    metadata: Tx,
-    account: T,
-    station: status::Station,
-    lease: Option<Lease>,
-    authority: Authority,
-}
+pub(crate) struct Mapped<T>(KBox<Storage<T>>);
 
 type Preparation<T> = core::result::Result<(Mapped<T>, Buffer), (PrepareError, Packet<T>)>;
 
 impl<T> Packet<T> {
-    pub(crate) fn new(
-        mut request: Request,
-        station: status::Station,
-        fragments: [Option<CpuPacket>; TX_POINTER_SEGMENTS],
-        account: T,
-    ) -> Self {
-        request.pid = if request.flags.has(Flags::NO_ACK) {
-            0
-        } else {
-            1
-        };
-        Self {
-            request,
-            fragments,
-            account,
-            station,
-            lease: None,
+    /// Recover exactly one original CPU packet for the Ethernet scheduler.
+    /// No payload geometry is changed; failure leaves the owner intact.
+    pub(crate) fn take_single_cpu(&mut self) -> Option<CpuPacket> {
+        if self.0.physical.is_some()
+            || self.0.fragments[1..]
+                .iter()
+                .any(|slot| !matches!(slot, Fragment::Empty))
+        {
+            return None;
         }
+        let slot = &mut self.0.fragments[0];
+        if matches!(slot, Fragment::Cpu(_))
+            && let Fragment::Cpu(packet) = core::mem::replace(slot, Fragment::Empty)
+        {
+            return Some(packet);
+        }
+        None
+    }
+
+    /// Restore the exact original single packet if scheduler retirement
+    /// rejected its receipt. Called only after take_single_cpu succeeded.
+    pub(crate) fn restore_single_cpu(&mut self, packet: CpuPacket) {
+        self.0.fragments[0] = Fragment::Cpu(packet);
     }
 
     /// Borrow logical packet bytes without linearizing the DMA fragments.
@@ -99,9 +208,10 @@ impl<T> Packet<T> {
         read: impl FnOnce(Span<'_>) -> R,
     ) -> core::result::Result<R, tx_admission::Error> {
         let slices = self
+            .0
             .fragments
             .each_ref()
-            .map(|packet| packet.as_ref().map_or(&[][..], CpuPacket::bytes));
+            .map(|packet| packet.cpu().map_or(&[][..], CpuPacket::bytes));
         let span = Span::new(&slices).map_err(|_| tx_admission::Error::Descriptor)?;
         Ok(read(span))
     }
@@ -127,8 +237,8 @@ impl<T> Packet<T> {
         }
         let mut slices = [&[][..]; TX_POINTER_SEGMENTS];
         let mut pointers = 0;
-        for (index, packet) in self.fragments.iter().enumerate() {
-            if let Some(packet) = packet {
+        for (index, packet) in self.0.fragments.iter().enumerate() {
+            if let Some(packet) = packet.cpu() {
                 slices[index] = packet.bytes();
                 pointers += slices[index]
                     .len()
@@ -142,44 +252,36 @@ impl<T> Packet<T> {
         Descriptor::encode(span, self.request).map_err(PrepareError::Descriptor)
     }
 
-    fn restore(&mut self, mappings: [Option<Tx>; TX_POINTER_SEGMENTS]) {
-        for (slot, mapping) in self.fragments.iter_mut().zip(mappings) {
-            if let Some(mapping) = mapping {
-                *slot = Some(mapping.into_cpu());
-            }
-        }
-    }
-
     #[inline(never)]
     fn prepare(mut self, device: &DeviceRef, token: u16, authority: &Authority) -> Preparation<T> {
-        let owner = match KBox::new_uninit(GFP_KERNEL) {
-            Ok(owner) => owner,
-            Err(error) => return Err((PrepareError::Allocation(error.into()), self)),
-        };
         let descriptor = match self.descriptor() {
             Ok(descriptor) => descriptor,
             Err(error) => return Err((error, self)),
         };
-        let mut mappings: [Option<Tx>; TX_POINTER_SEGMENTS] = core::array::from_fn(|_| None);
         let result = (|| {
             let placeholder = Buffer::new(0, 1).map_err(|_| PrepareError::Geometry)?;
             let mut pointers = [placeholder; TX_POINTER_SEGMENTS];
             let mut count = 0;
-            for (slot, mapping) in self.fragments.iter_mut().zip(&mut mappings) {
-                let Some(packet) = slot.take() else {
-                    continue;
+            for slot in &mut self.0.fragments {
+                let packet = match core::mem::replace(slot, Fragment::Empty) {
+                    Fragment::Empty => continue,
+                    Fragment::Cpu(packet) => packet,
+                    other => {
+                        *slot = other;
+                        return Err(PrepareError::Geometry);
+                    }
                 };
                 let mapped = match Tx::from_cpu(device.clone(), packet) {
                     Ok(mapped) => mapped,
                     Err(failure) => {
-                        *slot = Some(failure.owner);
+                        *slot = Fragment::Cpu(failure.owner);
                         return Err(PrepareError::Mapping(failure.reason));
                     }
                 };
                 let (address, length) = mapped.extent();
-                // Retain the successful map before doing any fallible
-                // pointer geometry checks; rollback reconstructs the skb.
-                *mapping = Some(mapped);
+                // Retain every successful mapping in the same original
+                // allocation before any fallible pointer geometry check.
+                *slot = Fragment::Dma(mapped);
                 let mut left = usize::from(length.get());
                 let mut offset = 0_u64;
                 while left != 0 {
@@ -198,20 +300,17 @@ impl<T> Packet<T> {
             Tx::prepare_mt7925(device.clone(), &bytes, &[]).map_err(PrepareError::Mapping)
         })();
         match result {
-            Ok(metadata) => Ok((
-                Mapped(owner.write(MappedInner {
-                    request: self.request,
-                    fragments: mappings,
+            Ok(metadata) => {
+                self.0.physical = Some(Physical {
                     metadata: metadata.owner,
-                    account: self.account,
-                    station: self.station,
-                    lease: self.lease,
                     authority: *authority,
-                })),
-                metadata.buffer,
-            )),
+                });
+                Ok((Mapped(self.0), metadata.buffer))
+            }
             Err(error) => {
-                self.restore(mappings);
+                for slot in &mut self.0.fragments {
+                    slot.restore();
+                }
                 Err((error, self))
             }
         }
@@ -219,37 +318,33 @@ impl<T> Packet<T> {
 }
 
 impl<T> Mapped<T> {
-    pub(super) fn authority(&self) -> &Authority {
-        &self.0.authority
+    pub(super) fn account(&self) -> &T {
+        &self.0.header.account
+    }
+
+    pub(super) fn authority(&self) -> Option<&Authority> {
+        self.0.physical.as_ref().map(|physical| &physical.authority)
     }
 
     pub(super) fn lease(&self) -> Option<&Lease> {
-        self.0.lease.as_ref()
+        self.0.header.lease.as_ref()
     }
     pub(super) fn station(&self) -> status::Station {
-        self.0.station
+        self.0.header.station
     }
 
     /// Recover original CPU packet owners only after terminal completion,
     /// known-unpublished cancellation, or matching fenced retirement.
-    pub(crate) fn into_packet(self) -> Packet<T> {
-        let MappedInner {
-            request,
-            fragments,
-            metadata,
-            account,
-            station,
-            lease,
-            authority: _,
-        } = KBox::into_inner(self.0);
-        drop(metadata);
-        Packet {
-            request,
-            fragments: fragments.map(|mapping| mapping.map(Tx::into_cpu)),
-            account,
-            station,
-            lease,
+    /// The original metadata allocation also returns, without copying or
+    /// allocating a new accounting owner.
+    pub(crate) fn into_packet(mut self) -> Packet<T> {
+        if let Some(physical) = self.0.physical.take() {
+            drop(physical.metadata);
         }
+        for slot in &mut self.0.fragments {
+            slot.restore();
+        }
+        Packet(self.0)
     }
 }
 
@@ -266,8 +361,8 @@ pub(crate) enum SubmitProblem {
 }
 
 /// A definite failure returns the original CPU packet. If the queue
-/// reports an inconsistent ownership state, it may retain the owner for
-/// fenced drain instead; packet is then None.
+/// or status service reports inconsistent ownership, it retains the
+/// owner for fenced drain instead; packet is then None.
 pub(crate) struct SubmitFailure<T> {
     pub(crate) problem: SubmitProblem,
     pub(crate) packet: Option<Packet<T>>,

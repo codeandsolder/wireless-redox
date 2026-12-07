@@ -5,7 +5,7 @@
 //! including separate control-port FIFOs. Driver management work is
 //! executed outside the gate, then acknowledged using its exact identity.
 
-use super::{Error, Packet, Peer, Radio, Route};
+use super::{Error, Packet, Peer, Radio, Route, key::KeyAuthority};
 pub use crate::tx_scheduler::{BaDomain, SequenceEvidence};
 use crate::{
     mlme::{self, Admission, RxLink},
@@ -84,7 +84,7 @@ where
     /// Enumerate agreements even after every link FIFO has retired.
     /// # Errors
     /// Stale peer.
-    pub fn ba_domains<K>(
+    pub fn ba_domains<K: KeyAuthority>(
         &self,
         peer: &Peer<K>,
     ) -> Result<impl Iterator<Item = BaDomain> + '_, Error> {
@@ -96,7 +96,7 @@ where
     /// # Errors
     /// Foreign route, unauthorized peer, existing/unsupported agreement or
     /// unaccepted prior management work.
-    pub fn begin_ba<K>(
+    pub fn begin_ba<K: KeyAuthority>(
         &mut self,
         peer: &Peer<K>,
         station: &mlme::Station,
@@ -233,7 +233,7 @@ where
     /// # Errors
     /// Foreign or retired source, stale key/session, closed admission or
     /// malformed/inapplicable action. No unqualified peer event is applied.
-    pub fn ba_receive<K>(
+    pub fn ba_receive<K: KeyAuthority>(
         &mut self,
         peer: &Peer<K>,
         station: &mlme::Station,
@@ -275,9 +275,9 @@ where
             {
                 return Err(Error::Stale);
             }
-            peer.keys()
-                .check_proof(proof)
-                .map_err(|_| Error::Protection)?;
+            if !peer.keys().proof_current(proof) {
+                return Err(Error::Protection);
+            }
         }
         let admission = station.admission(source);
         if admission == Admission::Closed {

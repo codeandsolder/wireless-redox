@@ -38,6 +38,14 @@ impl<T> Arena<T> {
     }
 }
 
+impl<T: Copy> Arena<T> {
+    pub(crate) fn copy_from(values: &[T]) -> Result<Self> {
+        let mut storage = KVVec::with_capacity(values.len(), GFP_KERNEL)?;
+        storage.extend_from_slice(values, GFP_KERNEL)?;
+        Ok(Self(storage))
+    }
+}
+
 impl<T> Deref for Arena<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
@@ -81,6 +89,13 @@ pub(crate) fn inventory<P: ProfileSource>(
         Arena::allocate(capacity.2, || None)?,
     )
     .map_err(|_| EINVAL)
+}
+
+/// Immutable allocation-backed RF policy for both physical frontends.
+pub(crate) type RfPolicy = rf::OwnedPolicy<Arena<rf::RadioChannel>, Arena<rf::Rule>>;
+
+pub(crate) fn capture_rf(policy: rf::Policy<'_>) -> Result<RfPolicy> {
+    RfPolicy::try_copy(policy, Arena::copy_from, Arena::copy_from)
 }
 
 pub(crate) type Rf<P> =

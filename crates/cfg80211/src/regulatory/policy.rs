@@ -886,7 +886,12 @@ fn operation_expiry(request: Request, policy: Policy<'_>) -> Result<u64, Error> 
     }
     match request.operation {
         Operation::Client(network) => {
-            if network.evidence().channel != request.channel {
+            let network_channel = network.evidence().channel;
+            // An AP's exact operating definition authorizes its compatible
+            // primary-containing narrower emissions, not another primary
+            // or wider/otherwise different tuning. Independently resolve
+            // limits for each waveform rather than inheriting wide PSD credit.
+            if network_channel.compatible(request.channel) != Some(network_channel) {
                 return Err(Error::Evidence);
             }
             Ok(network.evidence().expires_ms)
@@ -1053,6 +1058,82 @@ fn merge_admission(target: &mut Admission, source: Admission) {
 pub trait PolicyProvider {
     /// View the currently installed snapshot.
     fn policy(&self) -> Policy<'_>;
+}
+
+/// Allocation-backed immutable policy. The platform selects fallible storage;
+/// the RF authority retains it across requests without borrowing notifier
+/// buffers or leaking tables for a static lifetime.
+#[derive(Debug)]
+pub struct OwnedPolicy<C, S> {
+    channels: C,
+    kernel: (Selection, S),
+    firmware: (Selection, S),
+    board: (Selection, S),
+    environment: Environment,
+    expires_ms: u64,
+    dfs_region: DfsRegion,
+    nop_ms: u64,
+    pre_cac_ms: u64,
+    afc: Option<(S, u64)>,
+}
+
+impl<C: AsRef<[RadioChannel]>, S: AsRef<[Rule]>> OwnedPolicy<C, S> {
+    /// Capture the independent sources, including their selection semantics
+    /// and AFC expiry, into storage owned by the platform. This does not grant
+    /// RF permission; the authority validates the snapshot at installation.
+    ///
+    /// # Errors
+    /// Returns the first storage construction error.
+    pub fn try_copy<E>(
+        policy: Policy<'_>,
+        copy_channels: impl FnOnce(&[RadioChannel]) -> Result<C, E>,
+        mut copy_rules: impl FnMut(&[Rule]) -> Result<S, E>,
+    ) -> Result<Self, E> {
+        Ok(Self {
+            channels: copy_channels(policy.channels)?,
+            kernel: (policy.kernel.selection, copy_rules(policy.kernel.rules)?),
+            firmware: (
+                policy.firmware.selection,
+                copy_rules(policy.firmware.rules)?,
+            ),
+            board: (policy.board.selection, copy_rules(policy.board.rules)?),
+            environment: policy.environment,
+            expires_ms: policy.expires_ms,
+            dfs_region: policy.dfs_region,
+            nop_ms: policy.nop_ms,
+            pre_cac_ms: policy.pre_cac_ms,
+            afc: match policy.afc {
+                Some(afc) => Some((copy_rules(afc.rules)?, afc.expires_ms)),
+                None => None,
+            },
+        })
+    }
+}
+
+impl<C: AsRef<[RadioChannel]>, S: AsRef<[Rule]>> PolicyProvider for OwnedPolicy<C, S> {
+    fn policy(&self) -> Policy<'_> {
+        fn source<S: AsRef<[Rule]>>(owned: &(Selection, S)) -> Source<'_> {
+            Source {
+                rules: owned.1.as_ref(),
+                selection: owned.0,
+            }
+        }
+        Policy {
+            channels: self.channels.as_ref(),
+            kernel: source(&self.kernel),
+            firmware: source(&self.firmware),
+            board: source(&self.board),
+            environment: self.environment,
+            expires_ms: self.expires_ms,
+            dfs_region: self.dfs_region,
+            nop_ms: self.nop_ms,
+            pre_cac_ms: self.pre_cac_ms,
+            afc: self.afc.as_ref().map(|(rules, expires_ms)| Afc {
+                rules: rules.as_ref(),
+                expires_ms: *expires_ms,
+            }),
+        }
+    }
 }
 
 impl PolicyProvider for Policy<'_> {

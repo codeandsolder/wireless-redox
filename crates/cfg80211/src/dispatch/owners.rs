@@ -219,6 +219,23 @@ impl<T> ScanLane<T> {
         Ok(self.owner.abort(activation))
     }
 
+    /// Revoke the original scan on interface-down, even after its
+    /// operational activation has stopped being externally resolvable.
+    #[must_use = "wake the original producer to drain"]
+    pub fn abort_interface(&mut self, interface: InterfaceId) -> Option<scan::Ticket> {
+        let activation = self
+            .interface
+            .filter(|active| active.interface() == interface)?;
+        self.owner.abort(activation)
+    }
+
+    /// The original activation remains owned through the terminal message.
+    #[must_use = "do not retire an interface while its scan is retained"]
+    pub fn references(&self, interface: InterfaceId) -> bool {
+        self.interface
+            .is_some_and(|active| active.interface() == interface)
+    }
+
     /// Original retained request, including during cancellation.
     #[must_use = "qualify the exact retained scan work"]
     pub fn request(&self, ticket: scan::Ticket) -> Option<&T> {
@@ -268,7 +285,9 @@ impl<T> ScanLane<T> {
     }
 }
 
-pub(crate) const fn mlme_error(error: mlme::Error) -> Error {
+/// Map the original native station lifecycle rejection to its nl80211 errno.
+#[must_use = "preserve the actual native rejection"]
+pub const fn mlme_error(error: mlme::Error) -> Error {
     match error {
         mlme::Error::Down => Error::DOWN,
         mlme::Error::Busy => Error::BUSY,

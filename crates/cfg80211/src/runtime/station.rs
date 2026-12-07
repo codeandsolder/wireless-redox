@@ -9,6 +9,7 @@ mod gate;
 mod mode;
 pub use gate::{Gate, Rejected, TxLink};
 pub use mode::{ModeEvidence, ModeGate, ModeSelection, MultiLink, Wake};
+use wireless_mac80211::runtime::tx::key::KeyAuthority;
 
 use core::ops::DerefMut;
 use wireless_mac80211::{
@@ -47,7 +48,9 @@ pub fn channel_use(grant: &Grant) -> ChannelUse {
     }
 }
 
-pub(super) const fn mac_error(error: mac::Error) -> Error {
+/// Map native MAC admission and accounting errors to the Linux ABI.
+#[must_use = "propagate the original scheduler or MLME failure"]
+pub const fn mac_error(error: mac::Error) -> Error {
     match error {
         mac::Error::Stale => Error::STALE,
         mac::Error::Admission => Error::NOT_CONNECTED,
@@ -193,7 +196,7 @@ impl LinkBinding {
     ///
     /// # Errors
     /// Stale or unauthorized RF, inventory, MLME, key or scheduler receipt.
-    pub fn prepare<P, O, Q, S, K, I: ProfileSource, R: PolicyProvider>(
+    pub fn prepare<P, O, Q, S, K: KeyAuthority, I: ProfileSource, R: PolicyProvider>(
         self,
         registry: &Registry<'_, I>,
         rf: &mut rf::Owner<'_, R>,
@@ -212,8 +215,15 @@ impl LinkBinding {
         let publication = radio
             .prepare(peer, station, reservation)
             .map_err(mac_error)?;
+        let source = reservation.route().source();
+        let link = station
+            .request(source.connection)
+            .and_then(|request| request.target.link(source.id))
+            .ok_or(Error::STALE)?;
         Ok(Publication {
             binding: self,
+            peer: peer.lifetime(),
+            link,
             grant: *grant,
             mac: publication,
         })
@@ -226,11 +236,26 @@ impl LinkBinding {
 #[must_use = "retain the original RF and MAC owner through terminal retirement"]
 pub struct Publication {
     binding: LinkBinding,
+    peer: core::num::NonZeroU64,
+    link: mlme::topology::Link,
     grant: Grant,
     mac: mac::Publication,
 }
 
 impl Publication {
+    /// Actual original shared peer incarnation, also used to reserve native
+    /// firmware stations and key scopes.
+    #[must_use = "bind the physical station to the original shared peer"]
+    pub const fn peer_lifetime(self) -> core::num::NonZeroU64 {
+        self.peer
+    }
+
+    /// Exact allocated local/peer link, including on-air addresses.
+    #[must_use = "match the physical link to the original shared topology"]
+    pub const fn link(self) -> mlme::topology::Link {
+        self.link
+    }
+
     /// Actual selected RF geometry, power and original grant identity.
     #[must_use = "program the actual qualified RF constraints"]
     pub const fn grant(self) -> Grant {
@@ -272,7 +297,7 @@ impl Publication {
 /// # Errors
 /// Any stale or invalid RF, inventory, MLME, security or scheduler owner.
 /// The entire batch remains unarmed on failure.
-pub fn arm_batch<'a, P, O, Q, S, K: 'a, I: ProfileSource, R: PolicyProvider, T>(
+pub fn arm_batch<'a, P, O, Q, S, K: KeyAuthority + 'a, I: ProfileSource, R: PolicyProvider, T>(
     registry: &Registry<'_, I>,
     rf: &mut rf::Owner<'_, R>,
     radio: &mut Radio<P, O, Q, S>,
@@ -300,7 +325,11 @@ where
                     let grant = p
                         .binding
                         .validate(registry, rf, station, p.route(), now_ms)?;
-                    if *grant != p.grant {
+                    let source = p.route().source();
+                    let link = station
+                        .request(source.connection)
+                        .and_then(|request| request.target.link(source.id));
+                    if *grant != p.grant || peer.lifetime() != p.peer || link != Some(p.link) {
                         return Err(Error::STALE);
                     }
                     Ok((peer, station))

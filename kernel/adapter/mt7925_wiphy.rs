@@ -1,262 +1,167 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Publish the actual boot inventory, with an explicit qualified frontend
-//! contract, through the native cfg80211 wiphy owner. Registration runs
-//! outside the PCI Port mutex because Linux can invoke regulatory callbacks.
+//! Immutable boot-derived physical inventory for the shared native wiphy.
+//! The registration owner and the frontend borrow the same allocation.
+//! No second PHY identity, Linux cfg80211 object or guessed MAC is created.
 
-use core::{
-    num::{NonZeroU64, NonZeroUsize},
-    sync::atomic::{AtomicU64, Ordering},
-};
 use kernel::{prelude::*, sync::Arc};
-use wireless_ieee80211::channel::Band;
-use wireless_mt7925::{
-    legacy::Modulation,
-    profile::{self, BandProfile, Limits, Profile, Role},
-    scan,
+use wireless_cfg80211::inventory::{
+    FrequencyRange, ProfileSource, Radio,
+    capability::{Combination, Common, Role as SharedRole},
 };
+use wireless_mt7925::{
+    profile::{self, Limits, Profile, Role},
+    session::Epoch,
+};
+
+#[path = "mt7925_wiphy/report.rs"]
+mod report;
+pub(crate) use report::Channels;
 
 use super::{
-    legacy_netdev,
-    mt7925_driver::{Frontend, Port},
-    mt7925_interface::{Child, Interfaces},
-    mt7925_netdev::Selector,
-    mt7925_regulatory::{Upper, Worker},
-    wiphy,
+    mt7925_driver::{Frontend, Live},
+    streaming::DeviceRef,
 };
 
-struct Storage {
-    band: u8,
-    channels: KVVec<wiphy::ChannelSpec>,
-    rates: KVVec<wiphy::Rate>,
-    legacy: wiphy::LegacyCaps,
-    roles: [wiphy::RoleCaps; 5],
-}
-
-fn legacy(profile: BandProfile) -> wiphy::LegacyCaps {
-    let mut caps = wiphy::LegacyCaps::default();
-    if let Some(ht) = profile.ht() {
-        caps.ht_present = 1;
-        caps.ht_cap = ht.cap;
-        caps.ht_factor = ht.factor;
-        caps.ht_density = ht.density;
-        caps.ht_mcs = ht.mcs;
-    }
-    if let Some(vht) = profile.vht() {
-        caps.vht_present = 1;
-        caps.vht_cap = vht.cap;
-        caps.vht_mcs = vht.mcs;
-    }
-    caps
-}
-
-fn role(profile: BandProfile, role: Role) -> wiphy::RoleCaps {
-    let mut caps = wiphy::RoleCaps::default();
-    if let Some(he) = profile.he(role) {
-        caps.he_present = 1;
-        caps.he_mac = he.mac;
-        caps.he_phy = he.phy;
-        caps.he_mcs = he.mcs;
-        caps.he_ppe = he.ppe;
-        caps.he_6ghz = he.six_ghz;
-    }
-    if let Some(eht) = profile.eht(role) {
-        caps.eht_present = 1;
-        caps.eht_mac = eht.mac;
-        caps.eht_phy = eht.phy;
-        caps.eht_mcs = eht.mcs;
-        caps.eht_ppe = eht.ppe;
-    }
-    caps
-}
-
-impl Storage {
-    #[inline(never)]
-    fn prepare(profile: BandProfile) -> Result<Self> {
-        let band = match profile.band() {
-            Band::Ghz2 => 0,
-            Band::Ghz5 => 1,
-            Band::Ghz6 => 2,
-            _ => return Err(EINVAL),
-        };
-        let mut channels = KVVec::new();
-        let flags = profile.flags();
-        for channel in profile.channels() {
-            channels.push(
-                wiphy::ChannelSpec::new(channel, flags, profile.power_dbm())?,
-                GFP_KERNEL,
-            )?;
-        }
-        let mut rates = KVVec::with_capacity(profile.rates().len(), GFP_KERNEL)?;
-        for rate in profile.rates().iter().copied() {
-            rates.push(
-                wiphy::Rate {
-                    flags: u32::from(rate.modulation == Modulation::Cck),
-                    bitrate: rate.bitrate,
-                    value: rate.hardware(),
-                    short_value: rate.short(),
-                },
-                GFP_KERNEL,
-            )?;
-        }
-        Ok(Self {
-            band,
-            channels,
-            rates,
-            legacy: legacy(profile),
-            roles: core::array::from_fn(|index| {
-                Role::ALL
-                    .get(index)
-                    .map_or_else(wiphy::RoleCaps::default, |&r| role(profile, r))
-            }),
-        })
-    }
-
-    fn view(&self) -> wiphy::BandProfile<'_> {
-        wiphy::BandProfile {
-            band: self.band,
-            channels: self.channels.as_slice(),
-            rates: self.rates.as_slice(),
-            legacy: &self.legacy,
-            roles: &self.roles,
-        }
-    }
-}
-
-static RADIO_SERIAL: AtomicU64 = AtomicU64::new(0);
-
-fn next_id() -> Result<NonZeroU64> {
-    let previous = RADIO_SERIAL
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |serial| {
-            serial.checked_add(1)
-        })
-        .map_err(|_| EOVERFLOW)?;
-    NonZeroU64::new(previous + 1).ok_or(EOVERFLOW)
-}
-
-fn error(e: profile::Error) -> Error {
-    match e {
+fn error(error: profile::Error) -> Error {
+    match error {
         profile::Error::Mac | profile::Error::Geometry => EINVAL,
         profile::Error::NoBand => ENODEV,
     }
 }
 
-/// Sole registered radio plus its exact immutable advertised inventory.
-/// The frontend owns this through child interface teardown.
-pub(crate) struct Radio<P: Frontend, C: Upper<P>> {
-    pub(crate) registered: wiphy::Registered<Arc<Worker<P, C>>>,
-    pub(crate) profile: Profile,
-    port: Arc<Port<P>>,
-    interfaces: Arc<Interfaces>,
+struct Inventory {
+    epoch: Epoch,
+    parent: DeviceRef,
+    hardware: Profile,
+    common: Common,
+    ranges: KVVec<FrequencyRange>,
+    combinations: KVVec<Combination>,
+    report: report::Report,
 }
 
-impl<P: Frontend, C: Upper<P>> Radio<P, C> {
-    /// Register using the actual original boot inventory and qualified
-    /// frontend limits. Linux takes its own copies of every band record.
-    /// # Safety
-    /// Call only from the serialized original Frontend publish phase,
-    /// outside RTNL, wiphy and Port locks. The frontend implements every
-    /// advertised mode/role and joins/removes all child interfaces before
-    /// dropping this radio. No producer may reenter the Port from wiphy
-    /// callbacks; they only queue work under the original callback contract.
-    pub(crate) unsafe fn register(
-        port: Arc<Port<P>>,
+/// Share the one immutable capability allocation between the registered
+/// inventory and its actual device frontend. Regulatory permission,
+/// station state and runtime operations are not part of this snapshot.
+#[derive(Clone)]
+pub(crate) struct Published(Arc<Inventory>);
+
+impl Published {
+    /// Capture the actual boot inventory under the original Port.
+    /// The caller supplies the qualified board/host limits and the exact
+    /// frontend capabilities. Never infer implementation of an operation
+    /// merely from the firmware's advertised capability bit.
+    #[inline(never)]
+    pub(crate) fn capture<P: Frontend>(
+        live: &Live<'_, P>,
         limits: Limits,
-        ops: C,
-        drain_ms: NonZeroU64,
-        scan_ms: NonZeroU64,
+        frontend: Common,
+        combinations: &[Combination],
     ) -> Result<Self> {
-        let (parent, profile, gate, routes, interfaces) = port.with_live(|live| {
-            if live.context.resources.epoch() != port.epoch()
-                || live.inventory.epoch() != port.epoch()
-            {
-                return Err(ENODEV);
+        let epoch = live.inventory.epoch();
+        if live.context.resources.epoch() != epoch || !live.context.ready_for(epoch) {
+            return Err(ENODEV);
+        }
+        let hardware = Profile::new(live.inventory.capabilities, limits).map_err(error)?;
+        let mut roles = 0;
+        for (native, shared) in [
+            (Role::Station, SharedRole::Station),
+            (Role::Ap, SharedRole::Ap),
+            (Role::P2pClient, SharedRole::P2pClient),
+            (Role::P2pGo, SharedRole::P2pGo),
+        ] {
+            if hardware.roles().contains(native) {
+                roles |= shared.bit();
             }
-            Ok((
-                live.context.resources.device().clone(),
-                Profile::new(live.inventory.capabilities, limits).map_err(error)?,
-                live.context.host_gate(),
-                live.context.scan_routes(),
-                live.context.interfaces(),
-            ))
-        })??;
-        let mut storage = KVVec::new();
-        for band in profile.bands() {
-            storage.push(Storage::prepare(band)?, GFP_KERNEL)?;
         }
-        let mut views = KVVec::with_capacity(storage.len(), GFP_KERNEL)?;
-        for band in storage.iter() {
-            views.push(band.view(), GFP_KERNEL)?;
-        }
-        let linux = wiphy::Profile {
-            mac: profile.mac(),
-            tx_antennas: u32::from(profile.antenna_mask()),
-            rx_antennas: u32::from(profile.antenna_mask()),
-            roles: profile.roles().bits(),
-            scan_ssids: u8::try_from(scan::MAX_FILTERS).map_err(|_| EOVERFLOW)?,
-            scan_ie: u16::try_from(scan::MAX_IMMEDIATE_IE_LEN).map_err(|_| EOVERFLOW)?,
-            random_scan: profile.random_scan(),
-            bands: views.as_slice(),
+        // The profile library currently qualifies single-link geometry.
+        // The actual frontend may further restrict roles and capabilities.
+        const RANDOM_SCAN_MAC: u32 = 1 << 29;
+        let common = Common {
+            roles: frontend.roles & roles,
+            features: if hardware.random_scan() {
+                frontend.features
+            } else {
+                frontend.features & !RANDOM_SCAN_MAC
+            },
+            extended: frontend.extended,
+            mlo_roles: 0,
+            max_links: 1,
+            netns: frontend.netns,
         };
-        // SAFETY: actual retained parent, copied boot profile, fresh radio
-        // identity and serialized original frontend registration above.
-        let worker = Worker::allocate(
-            port.clone(),
-            gate,
-            profile,
-            ops,
-            drain_ms,
-            scan_ms,
-            routes,
-            interfaces.clone(),
-        )?;
-        let registered =
-            unsafe { wiphy::Registered::register(&parent, next_id()?, &linux, worker.clone()) }?;
-        Worker::attach_scan_reporter(&worker, registered.controller())?;
-        Ok(Self {
-            registered,
-            profile,
-            port,
-            interfaces,
+        if !common.valid()
+            || combinations
+                .iter()
+                .any(|c| !c.valid(common.roles, 0, false))
+        {
+            return Err(EINVAL);
+        }
+        let mut ranges = KVVec::new();
+        for (low, high) in hardware.spectral_ranges() {
+            ranges.push(FrequencyRange { low, high }, GFP_KERNEL)?;
+        }
+        if ranges.is_empty() {
+            return Err(EINVAL);
+        }
+        let mut qualified = KVVec::with_capacity(combinations.len(), GFP_KERNEL)?;
+        qualified.extend_from_slice(combinations, GFP_KERNEL)?;
+        Ok(Self(Arc::new(
+            Inventory {
+                epoch,
+                parent: live.context.resources.device().clone(),
+                hardware,
+                common,
+                ranges,
+                combinations: qualified,
+                report: report::Report::prepare(hardware, common.roles)?,
+            },
+            GFP_KERNEL,
+        )?))
+    }
+
+    pub(crate) fn epoch(&self) -> Epoch {
+        self.0.epoch
+    }
+
+    /// Retain the actual PCI parent for the original Core projection.
+    pub(crate) fn parent(&self) -> DeviceRef {
+        self.0.parent.clone()
+    }
+
+    pub(crate) fn with_report<R>(
+        &self,
+        channels: Option<&Channels>,
+        consume: impl FnOnce(
+            wireless_cfg80211::runtime::production::WiphyReport<'_>,
+        ) -> wireless_cfg80211::dispatch::Result<R>,
+    ) -> wireless_cfg80211::dispatch::Result<R> {
+        if channels.is_some_and(|rows| {
+            rows.generation().epoch() != self.0.epoch || rows.profile() != self.0.hardware
+        }) {
+            return Err(wireless_cfg80211::dispatch::Error::STALE);
+        }
+        self.0.report.with(channels, consume)
+    }
+
+    pub(crate) fn hardware(&self) -> Profile {
+        self.0.hardware
+    }
+}
+
+impl ProfileSource for Published {
+    fn radios(&self) -> impl Iterator<Item = Radio<'_>> {
+        core::iter::once(Radio {
+            id: self.0.epoch.device,
+            common: self.0.common,
+            frequencies: self.0.ranges.as_slice(),
+            combinations: self.0.combinations.as_slice(),
         })
     }
 
-    /// Register a data child using the original native interface owner.
-    /// # Safety
-    /// The caller retains this Radio through child teardown, serializes
-    /// MLME, and invokes registration/retirement outside Linux/Port locks.
-    pub(crate) unsafe fn register_interface<S: Selector<P>>(
-        &self,
-        name: &CStr,
-        mac: [u8; 6],
-        role: legacy_netdev::Role,
-        id: NonZeroU64,
-        capacity: NonZeroUsize,
-        budget: NonZeroUsize,
-        selector: S,
-    ) -> Result<Child<P, S>> {
-        let advertised = match role {
-            legacy_netdev::Role::Station => Role::Station,
-            legacy_netdev::Role::Ap => Role::Ap,
-            legacy_netdev::Role::P2pClient => Role::P2pClient,
-            legacy_netdev::Role::P2pGo => Role::P2pGo,
-        };
-        if !self.profile.roles().contains(advertised) {
-            return Err(ENOTSUPP);
-        }
-        // SAFETY: original radio and Port retained by caller's contract.
-        unsafe {
-            Child::register(
-                self.port.clone(),
-                self.interfaces.clone(),
-                &self.registered,
-                name,
-                mac,
-                role,
-                id,
-                capacity,
-                budget,
-                selector,
-            )
-        }
+    fn combinations(&self) -> &[Combination] {
+        self.0.combinations.as_slice()
+    }
+
+    fn software_roles(&self) -> u16 {
+        0
     }
 }

@@ -6,7 +6,7 @@ use crate::{
     pci::RingKind,
     ring::{self, Ring, Storage},
     session::Event,
-    transport::{Link, MCU_TIMEOUT_MS, Publication, Received},
+    transport::{Doorbell, GuardedLink, Link, MCU_TIMEOUT_MS, Publication, Received},
 };
 
 const SEGMENT_BYTES: usize = DMA_LEN_MAX as usize;
@@ -118,6 +118,8 @@ pub enum Error<R, P> {
     ClockOverflow,
     /// Published descriptor count differs from the staged chain length.
     PublicationCount,
+    /// A gate returned success without invoking the actual publication.
+    GateSkipped,
 }
 
 type Failure<B, P> = Error<<B as ring::Io>::Error, <P as Platform>::Error>;
@@ -171,12 +173,10 @@ impl<B: ring::Io, P: Platform, S: Storage<Owner = Owners<P::Mapping>>> Link
     type Error = Failure<B, P>;
 
     fn publish(&mut self, ring: RingKind, header: &[u8], payload: &[u8]) -> PublishResult<B, P> {
-        let ring = match ring {
-            RingKind::TxMcu => &mut *self.mcu,
-            RingKind::TxFirmware => &mut *self.firmware,
-            _ => return Err(Publication::Unpublished(Error::WrongRing)),
-        };
-        publish(ring, self.platform, header, payload)
+        self.publish_guarded(ring, header, payload, |doorbell| {
+            doorbell.commit();
+            Ok(())
+        })
     }
 
     fn now_ms(&self) -> u64 {
@@ -208,6 +208,25 @@ impl<B: ring::Io, P: Platform, S: Storage<Owner = Owners<P::Mapping>>> Link
             }
             wait(self.firmware.kind(), self.platform, deadline_ms)?;
         }
+    }
+}
+
+impl<B: ring::Io, P: Platform, S: Storage<Owner = Owners<P::Mapping>>> GuardedLink
+    for DmaLink<'_, B, P, S>
+{
+    fn publish_guarded(
+        &mut self,
+        ring: RingKind,
+        header: &[u8],
+        payload: &[u8],
+        gate: impl FnOnce(&mut Doorbell<'_>) -> Result<(), Self::Error>,
+    ) -> PublishResult<B, P> {
+        let ring = match ring {
+            RingKind::TxMcu => &mut *self.mcu,
+            RingKind::TxFirmware => &mut *self.firmware,
+            _ => return Err(Publication::Unpublished(Error::WrongRing)),
+        };
+        publish(ring, self.platform, header, payload, gate)
     }
 }
 
@@ -322,6 +341,7 @@ fn publish<B: ring::Io, P: Platform, S: Storage<Owner = Owners<P::Mapping>>>(
     platform: &mut P,
     header: &[u8],
     payload: &[u8],
+    gate: impl FnOnce(&mut Doorbell<'_>) -> Result<(), Failure<B, P>>,
 ) -> PublishResult<B, P> {
     let total = header
         .len()
@@ -348,9 +368,20 @@ fn publish<B: ring::Io, P: Platform, S: Storage<Owner = Owners<P::Mapping>>>(
     if let Err(error) = stage(ring, platform, Segments { header, payload }) {
         return Err(abort(ring, platform, error));
     }
-    match ring.publish() {
-        Ok(count) if count == needed => Ok(()),
-        Ok(_) => Err(Publication::Ambiguous(Error::PublicationCount)),
-        Err(error) => Err(abort(ring, platform, Error::Ring(error))),
+    // Mapping, descriptor preparation and ring-space waits are complete.
+    // The gate owns the short serialized producer transition only. Keep
+    // the backend result even if the gate returns a contradictory result.
+    let mut published = None;
+    let mut commit = || published = Some(ring.publish());
+    let admitted = gate(&mut Doorbell::new(&mut commit));
+    match published {
+        Some(Ok(count)) if count == needed => admitted.map_err(Publication::Ambiguous),
+        Some(Ok(_)) => Err(Publication::Ambiguous(Error::PublicationCount)),
+        Some(Err(error)) => Err(abort(ring, platform, Error::Ring(error))),
+        None => Err(abort(
+            ring,
+            platform,
+            admitted.err().unwrap_or(Error::GateSkipped),
+        )),
     }
 }

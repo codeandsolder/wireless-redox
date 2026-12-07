@@ -3,6 +3,7 @@
 
 pub mod connection;
 pub mod control_port;
+pub mod interface;
 pub mod production;
 pub mod scan;
 pub mod station;

@@ -1,0 +1,661 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Concrete MT7925 upper frontend on the single native nl80211 Core.
+//!
+//! The physical PCI owner supplies its exact boot profile, owned RF
+//! authority, callback services and Port. This frontend owns actual
+//! native interface and station resources, not a Linux cfg80211 shadow.
+//! Core reserves commands, unlocked work installs physical/host owners,
+//! and actual completion encodes the response on the original identity.
+
+use core::num::{NonZeroU32, NonZeroUsize};
+use kernel::{prelude::*, sync::Arc};
+use wireless_cfg80211::{
+    dispatch::{self, DiscoveryNetdev, Limits, Operation, Socket, Target, replies},
+    inventory::{
+        InterfaceId, InterfaceView, Namespace, Physical, ProfileSource, Registry, WiphyId,
+    },
+    nl80211::uapi as u,
+    runtime::production::{
+        Accepted, Control, EventPhase, Frontend as SharedFrontend, Reservation, Response,
+        WiphyReport,
+    },
+};
+use wireless_mac80211::mlme;
+
+use super::{
+    genl::{self, Net, RequestBuffer},
+    mt7925_driver::{DeviceRetirement, Frontend, Port},
+    mt7925_netdev::scheduled::{
+        Account,
+        pump::{self, Clock},
+        terminal,
+    },
+    mt7925_wiphy::{Channels, Published},
+    native_netdev,
+    netdev::Endpoint,
+    production_core::{Core, Execute},
+    production_owners::{Create, Interfaces},
+    production_station::Datapath,
+    wireless_core::RfPolicy,
+};
+
+#[path = "mt7925_production/boot.rs"]
+pub(crate) mod boot;
+#[path = "mt7925_production/lifecycle.rs"]
+mod lifecycle;
+#[path = "mt7925_production/physical.rs"]
+pub(crate) mod physical;
+#[path = "mt7925_production/publication.rs"]
+mod publication;
+
+pub(crate) use lifecycle::{Lifecycle, LifecycleService};
+pub(crate) use publication::Publication;
+
+type DResult<T> = dispatch::Result<T>;
+pub(crate) type Data = Datapath<RfPolicy>;
+pub(crate) type Pump<P, I, F, G, S> = pump::Pump<P, I, F, G, Data, S>;
+pub(crate) type Tx<P, I, F, G, S> = pump::EndpointTx<P, I, F, G, Data, S>;
+type ControlWork<P, I, F, G, S> = pump::ControlWork<P, I, F, G, Data, S>;
+
+/// Physical lifecycle service notification. Called under Core, RTNL or
+/// process context. Queue work only: never wait, enter Core or take Port.
+pub(crate) trait Wake: Send + Sync + 'static {
+    fn kick(&self);
+}
+
+/// Actual prequalified capacities; MLME timing and command limits are
+/// supplied by the owning firmware/host implementation, not inferred
+/// from the hardware capability bits alone.
+#[derive(Clone, Copy)]
+pub(crate) struct Configuration {
+    pub(crate) interfaces: NonZeroUsize,
+    pub(crate) host_capacity: NonZeroUsize,
+    pub(crate) host_budget: NonZeroUsize,
+    pub(crate) timing: mlme::Timing,
+    pub(crate) limits: Limits<'static>,
+}
+
+/// Original private callback bindings. Construct outside Core, install
+/// while the wiphy is still hidden. Explicit removal breaks Core/endpoint
+/// reference cycles after original commands and host work have joined.
+pub(crate) struct Binding<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    pub(crate) core: Core<I, F, G>,
+    pub(crate) pump: Arc<Pump<P, I, F, G, S>>,
+    pub(crate) project: fn(&mut F) -> DResult<&mut Device<P, I, F, G, S>>,
+    pub(crate) notifier: Arc<native_netdev::Notifier>,
+    pub(crate) admin: Arc<dyn native_netdev::Control>,
+    pub(crate) wake: Arc<dyn Wake>,
+}
+
+/// One original MT7925 frontend in the composite native Core.
+pub(crate) struct Device<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    pub(crate) data: KBox<Data>,
+    pub(crate) interfaces: Interfaces<P, Tx<P, I, F, G, S>>,
+    profile: Published,
+    port: Arc<Port<P>>,
+    net: Net,
+    configuration: Configuration,
+    binding: Option<Binding<P, I, F, G, S>>,
+    channels: Option<Channels>,
+    retired: bool,
+}
+
+impl<P, I, F, G, S> Device<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    #[inline(never)]
+    pub(crate) fn allocate(
+        profile: Published,
+        port: Arc<Port<P>>,
+        net: Net,
+        data: KBox<Data>,
+        configuration: Configuration,
+    ) -> Result<KBox<Self>> {
+        if profile.epoch() != port.epoch()
+            || data.epoch() != port.epoch()
+            || data.rf.radio() != port.epoch().device
+        {
+            return Err(EINVAL);
+        }
+        let interfaces = Interfaces::allocate(configuration.interfaces)?;
+        Ok(KBox::new(
+            Self {
+                profile,
+                port,
+                net,
+                data,
+                configuration,
+                interfaces,
+                binding: None,
+                channels: None,
+                retired: false,
+            },
+            GFP_KERNEL,
+        )?)
+    }
+
+    /// The caller obtains the exact projection through Core.preparing.
+    /// No hardware access or allocation follows this private binding.
+    pub(crate) fn bind(
+        &mut self,
+        binding: Binding<P, I, F, G, S>,
+        id: WiphyId,
+    ) -> core::result::Result<(), (dispatch::Error, Binding<P, I, F, G, S>)> {
+        if self.binding.is_some()
+            || self.retired
+            || binding.pump.wiphy() != id
+            || binding.pump.epoch() != self.port.epoch()
+        {
+            return Err((dispatch::Error::STALE, binding));
+        }
+        self.binding = Some(binding);
+        Ok(())
+    }
+
+    pub(crate) fn wake(&self) {
+        if let Some(binding) = &self.binding {
+            binding.wake.kick();
+        }
+    }
+
+    pub(crate) fn endpoint(&self, id: InterfaceId) -> Option<Arc<Endpoint<Tx<P, I, F, G, S>>>> {
+        self.interfaces.endpoint(id)
+    }
+
+    pub(crate) fn up(&mut self, registry: &mut Registry<'_, I>, id: InterfaceId) -> DResult<()> {
+        self.interfaces
+            .up(registry, &mut self.data, id, Clock::now().ms)
+    }
+
+    pub(crate) fn down(&mut self, registry: &mut Registry<'_, I>, id: InterfaceId) -> DResult<()> {
+        let result = self
+            .interfaces
+            .down(registry, &mut self.data, id, Clock::now().ms);
+        self.wake();
+        result
+    }
+
+    /// The actual scan owner must supply its drained condition when
+    /// scan support is attached. At this stage no scan is admitted.
+    pub(crate) fn host_drained(
+        &mut self,
+        registry: &mut Registry<'_, I>,
+        id: InterfaceId,
+    ) -> DResult<()> {
+        let result = self
+            .interfaces
+            .host_drained(registry, &self.data, id, true)
+            .map(|_| ());
+        self.wake();
+        result
+    }
+
+    pub(crate) fn renamed(
+        &mut self,
+        registry: &mut Registry<'_, I>,
+        id: InterfaceId,
+        name: [u8; 16],
+    ) -> DResult<()> {
+        self.interfaces.renamed(registry, id, name)
+    }
+
+    /// Retire the bound command service after logical closure and after
+    /// all actual commands and upper producers have joined outside Core.
+    /// Caller closes/joins the returned pump outside serialization.
+    pub(crate) fn take_binding(&mut self) -> Option<Binding<P, I, F, G, S>> {
+        self.binding.take()
+    }
+
+    /// Initial acknowledged native report, before transfer to Core.
+    /// No replacement can occur after the private owner is bound.
+    pub(crate) fn install_initial_channels(&mut self, channels: Option<Channels>) -> DResult<()> {
+        if self.binding.is_some()
+            || self.channels.is_some()
+            || self.retired
+            || channels.as_ref().is_some_and(|rows| {
+                rows.generation().epoch() != self.port.epoch()
+                    || rows.profile() != self.profile.hardware()
+            })
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        self.channels = channels;
+        Ok(())
+    }
+
+    /// Install only acknowledged channel metadata of this exact device.
+    /// Return the superseded allocation to the caller for outside-Core drop.
+    pub(crate) fn replace_channels(
+        &mut self,
+        registry: &mut Registry<'_, I>,
+        channels: Option<Channels>,
+    ) -> core::result::Result<Option<Channels>, (dispatch::Error, Option<Channels>)> {
+        if channels.as_ref().is_some_and(|rows| {
+            rows.generation().epoch() != self.port.epoch()
+                || rows.profile() != self.profile.hardware()
+        }) {
+            return Err((dispatch::Error::STALE, channels));
+        }
+        registry.discovery_changed();
+        Ok(core::mem::replace(&mut self.channels, channels))
+    }
+
+    /// Final physical retirement evidence, after original child resources,
+    /// callbacks and bindings have joined. The original Core still owns
+    /// this frontend until its own exact retirement transaction completes.
+    pub(crate) fn physically_retired(&mut self, retired: &DeviceRetirement<'_, P>) -> Result {
+        if !retired.matches(&self.port)
+            || self.binding.is_some()
+            || !self.interfaces.drained()
+            || !self.data.status_empty()
+            || self.data.faulted()
+        {
+            return Err(EBUSY);
+        }
+        self.retired = true;
+        Ok(())
+    }
+
+    fn generation(registry: &Registry<'_, I>) -> u32 {
+        let [a, b, c, d, _, _, _, _] = registry.discovery_revision().to_le_bytes();
+        u32::from_le_bytes([a, b, c, d])
+    }
+
+    fn report(&self, view: InterfaceView, generation: u32) -> DResult<replies::Interface<'_>> {
+        let mut report = self.interfaces.report(view, generation)?;
+        report.ssid = self.data.ssid(view.id);
+        Ok(report)
+    }
+}
+
+/// Accepted NEW_INTERFACE operation, retaining the actual firmware/host
+/// creation receipt. No new allocation under the shared lock.
+pub(crate) struct CreateWork<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    core: Core<I, F, G>,
+    original: Create<P, Tx<P, I, F, G, S>>,
+    project: fn(&mut F) -> DResult<&mut Device<P, I, F, G, S>>,
+    notifier: Arc<native_netdev::Notifier>,
+    admin: Arc<dyn native_netdev::Control>,
+    wake: Arc<dyn Wake>,
+    tx: Tx<P, I, F, G, S>,
+    configuration: Configuration,
+    net: Net,
+}
+
+impl<P, I, F, G, S> CreateWork<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    #[inline(never)]
+    fn run(self, publisher: genl::Publisher) -> Completion {
+        let Self {
+            core,
+            original,
+            project,
+            notifier,
+            admin,
+            wake,
+            tx,
+            configuration,
+            net,
+        } = self;
+        let id = original.id();
+        let mut original = Some(original);
+        let executed = core.wiphy(id.wiphy()).and_then(|phy| {
+            let creation = original.as_mut().ok_or(dispatch::Error::STALE)?.owner_mut();
+            // SAFETY: this is the original qualified private work receipt;
+            // it retains its physical parent and notifier through actual
+            // registration and explicit cleanup outside Core.
+            unsafe {
+                creation.execute(
+                    notifier,
+                    phy,
+                    configuration.host_capacity,
+                    configuration.host_budget,
+                    configuration.timing,
+                    tx,
+                    admin,
+                )
+            }
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))
+        });
+        let result = core
+            .terminal(id.wiphy(), |frontend, registry| {
+                let device = project(frontend)?;
+                device
+                    .interfaces
+                    .join_create(registry, &mut device.data, &mut original, executed)
+            })
+            .and_then(core::convert::identity);
+        // A successful join leaves only an empty creation receipt. An
+        // ordinary failed/cancelled join moved the original resource into
+        // the retained private record. Invariant failures leave the
+        // original receipt here: its Drop contains the native PCI fault,
+        // never destroy an actual host/firmware owner under Core.
+        drop(original);
+        if result.is_ok() {
+            announce(&core, project, publisher, id, &net);
+        }
+        wake.kick();
+        Completion::Created(id, result)
+    }
+}
+
+fn announce<P, I, F, G, S>(
+    core: &Core<I, F, G>,
+    project: fn(&mut F) -> DResult<&mut Device<P, I, F, G, S>>,
+    publisher: genl::Publisher,
+    id: InterfaceId,
+    net: &Net,
+) where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    let result = core.notify(
+        id.wiphy(),
+        EventPhase::Live,
+        publisher,
+        Some(net),
+        0,
+        |frontend, registry, output| {
+            let view = registry.terminal_interface(net.id(), id)?;
+            let report =
+                project(frontend)?.report(view, Device::<P, I, F, G, S>::generation(registry))?;
+            Ok((
+                report.event(u::NL80211_CMD_NEW_INTERFACE, net.id(), output)?,
+                (),
+            ))
+        },
+        |_, _, (), delivered| delivered,
+    );
+    // Multicast delivery is best effort, never undo committed creation.
+    // If the original join was interrupted, try to join its actual receipt
+    // rather than emit a second notification.
+    if let Err(mut failure) = result {
+        if let Some(delivered) = failure.delivery {
+            if core
+                .finish_notification(&mut failure.retained, delivered, |_, _, (), result| result)
+                .is_err()
+            {
+                pr_err!("wireless-redox MT7925 interface event receipt did not rejoin\n");
+            }
+        }
+    }
+}
+
+/// Actual owned command work, dispatched through the composite module's
+/// work enum. Other chip-specific operations will use their native owners.
+pub(crate) enum Work<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    Create(CreateWork<P, I, F, G, S>),
+    ControlPort(ControlWork<P, I, F, G, S>),
+}
+
+pub(crate) enum Completion {
+    Created(InterfaceId, DResult<()>),
+    ControlPort(DResult<Response>),
+}
+
+impl<P, I, F, G, S> Execute for Work<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    type Completion = Completion;
+    fn execute(self, publisher: genl::Publisher) -> Completion {
+        match self {
+            Self::Create(work) => work.run(publisher),
+            Self::ControlPort(work) => Completion::ControlPort(work.execute()),
+        }
+    }
+}
+
+impl<P, I, F, G, S> dispatch::Policy for Device<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    fn discovery_netdev(&self, namespace: Namespace, index: NonZeroU32) -> DiscoveryNetdev {
+        self.interfaces.discovery_netdev(namespace, index)
+    }
+
+    fn supports(&self, id: Option<WiphyId>, command: u8) -> bool {
+        let Some(binding) = &self.binding else {
+            return false;
+        };
+        if id.is_some_and(|id| id != binding.pump.wiphy()) || self.retired {
+            return false;
+        }
+        matches!(
+            command,
+            u::NL80211_CMD_GET_WIPHY
+                | u::NL80211_CMD_GET_INTERFACE
+                | u::NL80211_CMD_NEW_INTERFACE
+                | u::NL80211_CMD_CONTROL_PORT_FRAME
+        )
+    }
+
+    fn limits(&self, _: WiphyId) -> Limits<'_> {
+        self.configuration.limits
+    }
+
+    fn antenna_masks(&self, _: WiphyId) -> Option<replies::AntennaMasks> {
+        let mask = u32::from(self.profile.hardware().antenna_mask());
+        Some(replies::AntennaMasks { tx: mask, rx: mask })
+    }
+
+    fn radio_details(&self, _: WiphyId, _: Physical) -> replies::RadioDetails {
+        replies::RadioDetails {
+            antenna_mask: NonZeroU32::new(u32::from(self.profile.hardware().antenna_mask())),
+            rts_threshold: None,
+        }
+    }
+
+    fn interface_state(&self, id: InterfaceId) -> dispatch::InterfaceState {
+        self.data.interface_state(id)
+    }
+
+    fn ap_state(&self, _: Target, _: dispatch::LinkTarget) -> dispatch::ApState {
+        dispatch::ApState::Idle
+    }
+
+    fn scan_busy(&self, _: WiphyId) -> bool {
+        false
+    }
+
+    fn scan_channel(&self, _: InterfaceId, _: u32) -> dispatch::ScanChannel {
+        dispatch::ScanChannel::Disabled
+    }
+
+    fn scan_frequencies(&self, _: WiphyId) -> impl Iterator<Item = u32> + '_ {
+        self.profile
+            .hardware()
+            .bands()
+            .flat_map(|band| band.channels())
+            .filter_map(|channel| channel.frequency_khz())
+    }
+}
+
+impl<P, I, F, G, S> Control<I, RequestBuffer> for Device<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    type Work = Work<P, I, F, G, S>;
+    type Completion = Completion;
+
+    #[inline(never)]
+    fn reserve(
+        &mut self,
+        registry: &mut Registry<'_, I>,
+        request: Reservation<'_, '_, RequestBuffer>,
+    ) -> DResult<Accepted<Self::Work>> {
+        let binding = self.binding.as_ref().ok_or(dispatch::Error::NO_DEVICE)?;
+        match request.command().operation {
+            Operation::NewInterface(id, config) => {
+                if id != binding.pump.wiphy() {
+                    return Err(dispatch::Error::STALE);
+                }
+                let original = self.interfaces.reserve(
+                    registry,
+                    id,
+                    &self.profile,
+                    self.port.clone(),
+                    self.net.clone(),
+                    request.transport().context.socket,
+                    config,
+                )?;
+                Ok(Accepted::Execute(Work::Create(CreateWork {
+                    core: binding.core.clone(),
+                    original,
+                    project: binding.project,
+                    notifier: binding.notifier.clone(),
+                    admin: binding.admin.clone(),
+                    wake: binding.wake.clone(),
+                    tx: pump::EndpointTx(binding.pump.clone()),
+                    configuration: self.configuration,
+                    net: self.net.clone(),
+                })))
+            }
+            Operation::ControlPort(..) => Ok(Accepted::Execute(Work::ControlPort(
+                Pump::reserve_control(&binding.pump, &self.data, registry, request)?,
+            ))),
+            _ => Err(dispatch::Error::UNSUPPORTED),
+        }
+    }
+
+    fn complete(
+        &mut self,
+        registry: &mut Registry<'_, I>,
+        completion: Completion,
+        output: replies::Encoding<'_>,
+    ) -> DResult<Response> {
+        match completion {
+            Completion::Created(id, result) => {
+                result?;
+                let view = registry.terminal_interface(self.net.id(), id)?;
+                Ok(Response::Reply(
+                    self.report(view, Self::generation(registry))?
+                        .encode(output)?,
+                ))
+            }
+            Completion::ControlPort(result) => result,
+        }
+    }
+
+    fn socket_closed(&mut self, registry: &mut Registry<'_, I>, socket: Socket) {
+        let now = Clock::now().ms;
+        let interfaces = self
+            .interfaces
+            .close_socket(registry, &mut self.data, socket, now);
+        let connection = self.data.socket_closed(socket, now);
+        if interfaces.is_err() || connection.is_err() {
+            pr_err!("wireless-redox MT7925 socket owner close failed\n");
+        }
+        self.wake();
+    }
+}
+
+impl<P, I, F, G, S> SharedFrontend<I, RequestBuffer> for Device<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    fn with_wiphy_report<R>(
+        &self,
+        consume: impl FnOnce(WiphyReport<'_>) -> DResult<R>,
+    ) -> DResult<R> {
+        self.profile.with_report(self.channels.as_ref(), consume)
+    }
+
+    fn interface_report(
+        &self,
+        view: InterfaceView,
+        generation: u32,
+    ) -> DResult<replies::Interface<'_>> {
+        self.report(view, generation)
+    }
+
+    fn scan_generation(&self) -> Option<u32> {
+        None
+    }
+
+    fn next_bss(
+        &self,
+        _: InterfaceView,
+        _: Option<dispatch::bss::Id>,
+        _: u64,
+    ) -> DResult<Option<replies::ScanResult<'_>>> {
+        Err(dispatch::Error::UNSUPPORTED)
+    }
+
+    fn close(&mut self, registry: &mut Registry<'_, I>, _: WiphyId) {
+        if self
+            .interfaces
+            .close_all(registry, &mut self.data, Clock::now().ms)
+            .is_err()
+        {
+            pr_err!("wireless-redox MT7925 frontend close retained an owner\n");
+        }
+        self.wake();
+    }
+
+    fn drained(&self) -> bool {
+        self.retired
+            && self.binding.is_none()
+            && self.interfaces.drained()
+            && self.data.status_empty()
+            && !self.data.faulted()
+    }
+}

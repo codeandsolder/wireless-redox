@@ -26,20 +26,14 @@ const FREQ: [FrequencyRange; 1] = [FrequencyRange {
     low: 2_400_000,
     high: 2_500_000,
 }];
-const CHANNELS: [replies::Frequency; 1] = [replies::Frequency {
+const CHANNEL: replies::Frequency = replies::Frequency {
     khz: 2_412_000,
     power: 0,
-    flags: &[u::NL80211_FREQUENCY_ATTR_DISABLED],
+    flags: replies::FrequencyFlags::DISABLED,
+    psd_dbm_mhz: None,
     dfs_state: None,
     cac_ms: None,
-}];
-const BANDS: [replies::Band<'static>; 1] = [replies::Band {
-    index: 0,
-    frequencies: &CHANNELS,
-    rates: &[],
-    capabilities: &[],
-    roles: &[],
-}];
+};
 
 const FREQ6: [FrequencyRange; 1] = [FrequencyRange {
     low: 5_955_000,
@@ -47,18 +41,8 @@ const FREQ6: [FrequencyRange; 1] = [FrequencyRange {
 }];
 const CHANNELS6: [replies::Frequency; 1] = [replies::Frequency {
     khz: 5_955_000,
-    ..CHANNELS[0]
+    ..CHANNEL
 }];
-const MULTI_BANDS: [replies::Band<'static>; 2] = [
-    BANDS[0],
-    replies::Band {
-        index: u::NL80211_BAND_6GHZ,
-        frequencies: &CHANNELS6,
-        rates: &[],
-        capabilities: &[],
-        roles: &[],
-    },
-];
 
 #[derive(Debug)]
 pub(super) struct Profile(pub(super) NonZeroU64, pub(super) Option<NonZeroU64>);
@@ -138,6 +122,7 @@ struct Peer {
 pub(super) struct Device {
     radio: NonZeroU64,
     secondary: Option<NonZeroU64>,
+    channel: replies::Frequency,
     records: [Option<Record>; 4],
     closing: bool,
     fail_next: bool,
@@ -182,6 +167,7 @@ impl Device {
         Self {
             radio,
             secondary: None,
+            channel: CHANNEL,
             records: [const { None }; 4],
             closing: false,
             fail_next: false,
@@ -197,6 +183,10 @@ impl Device {
     pub(super) const fn with_secondary(mut self, secondary: NonZeroU64) -> Self {
         self.secondary = Some(secondary);
         self
+    }
+
+    pub(super) const fn set_channel(&mut self, channel: replies::Frequency) {
+        self.channel = channel;
     }
 
     pub(super) const fn set_domain(&mut self, alpha2: [u8; 2], scope: replies::RegScope) {
@@ -554,14 +544,35 @@ impl<B> Control<Profile, B> for Device {
 }
 
 impl<B> Frontend<Profile, B> for Device {
-    fn wiphy_report(&self) -> WiphyReport<'_> {
-        WiphyReport {
-            bands: if self.secondary.is_some() {
-                &MULTI_BANDS
-            } else {
-                &BANDS
+    fn with_wiphy_report<R>(
+        &self,
+        consume: impl FnOnce(WiphyReport<'_>) -> dispatch::Result<R>,
+    ) -> dispatch::Result<R> {
+        let cap_bytes = [0x34, 0x12];
+        let capabilities = [replies::Capability {
+            kind: u::NL80211_BAND_ATTR_HT_CAPA,
+            bytes: &cap_bytes,
+        }];
+        let bands = [
+            replies::Band {
+                index: u::NL80211_BAND_2GHZ,
+                frequencies: core::slice::from_ref(&self.channel),
+                rates: &[],
+                capabilities: &capabilities,
+                roles: &[],
             },
-        }
+            replies::Band {
+                index: u::NL80211_BAND_6GHZ,
+                frequencies: &CHANNELS6,
+                rates: &[],
+                capabilities: &[],
+                roles: &[],
+            },
+        ];
+        let count = if self.secondary.is_some() { 2 } else { 1 };
+        consume(WiphyReport {
+            bands: &bands[..count],
+        })
     }
     fn interface_report(
         &self,

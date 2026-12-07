@@ -31,7 +31,8 @@ const FREQ: [FrequencyRange; 1] = [FrequencyRange {
 const CHANNELS: [replies::Frequency; 1] = [replies::Frequency {
     khz: 2_412_000,
     power: 0,
-    flags: &[u::NL80211_FREQUENCY_ATTR_DISABLED],
+    flags: replies::FrequencyFlags::DISABLED,
+    psd_dbm_mhz: None,
     dfs_state: None,
     cac_ms: None,
 }];

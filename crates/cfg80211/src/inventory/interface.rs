@@ -5,7 +5,9 @@
 
 use core::num::NonZeroU64;
 
-use super::{Activity, Error, InterfaceId, InterfaceSpec, ProfileSource, Registry, Role, unicast};
+use super::{
+    Activity, Error, InterfaceId, InterfaceSpec, ProfileSource, Registry, Role, WiphyId, unicast,
+};
 
 /// Original interface registration and non-reused change incarnation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,6 +23,69 @@ pub(super) struct Reconfiguring {
 }
 
 impl<P: ProfileSource> Registry<'_, P> {
+    /// Choose a distinct address for a new independently addressed interface
+    /// on this wiphy. Retained hidden and closing registrations, their links,
+    /// and pending replacement configurations still own their addresses.
+    /// The caller must reserve the interface under the same inventory lock.
+    ///
+    /// The permanent address is preferred; additional interfaces use locally
+    /// administered unicast addresses, starting from the permanent suffix.
+    /// Explicit requests are never silently substituted. This is opt-in:
+    /// roles intentionally sharing an address use their own admission policy.
+    ///
+    /// # Errors
+    /// Stale or closed wiphy, invalid address, an explicit address already
+    /// owned by another registration, or exhaustion of the local suffix.
+    pub fn unique_interface_address(
+        &self,
+        wiphy: WiphyId,
+        permanent: [u8; 6],
+        requested: Option<[u8; 6]>,
+    ) -> Result<[u8; 6], Error> {
+        self.open_wiphy(wiphy)?;
+        let taken = |address| {
+            self.interfaces.iter().flatten().any(|i| {
+                i.id.wiphy() == wiphy
+                    && (i.spec.address == address
+                        || i.reconfiguring.is_some_and(|c| c.spec.address == address))
+            }) || self
+                .links
+                .iter()
+                .flatten()
+                .any(|l| l.id.interface().wiphy() == wiphy && l.spec.address == address)
+        };
+        let address = requested.unwrap_or(permanent);
+        if !unicast(address) {
+            return Err(Error::Invalid);
+        }
+        if !taken(address) {
+            return Ok(address);
+        }
+        if requested.is_some() {
+            return Err(Error::Busy);
+        }
+
+        let mut candidate = permanent;
+        candidate[0] |= 2;
+        let first = candidate;
+        loop {
+            if !taken(candidate) {
+                return Ok(candidate);
+            }
+            // Carry through the entire 40-bit suffix without modifying the
+            // local/unicast bits or relying on a truncated interface index.
+            for byte in candidate[1..].iter_mut().rev() {
+                *byte = byte.wrapping_add(1);
+                if *byte != 0 {
+                    break;
+                }
+            }
+            if candidate == first {
+                return Err(Error::Exhausted);
+            }
+        }
+    }
+
     /// Reserve a new interface role, address and/or primary radio. The
     /// original registration and ifindex remain unchanged. The caller must
     /// first drain the previous operational activation and external users;

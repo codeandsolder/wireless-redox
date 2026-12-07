@@ -196,16 +196,19 @@ fn connect(sta: &mut Station, request: Request) -> Result<(ConnectionId, Link, T
 #[test]
 fn open_connection_needs_install_and_port_ack() -> Test {
     let mut sta = station(true, false)?;
+    assert!(!sta.connected());
     let (id, link_owner, install) = connect(
         &mut sta,
         request(1, 2, AuthOwner::Open, RequestKind::Connect, Security::Open)?,
     )?;
     let rx = source(id, link_owner, 0);
+    assert!(!sta.connected());
     assert_eq!(sta.admission(rx), Admission::Closed);
     let effect = check(sta.installed(install, true, 6))?;
     assert!(
         matches!(effect.notice,Some(Notice::Associated(install_ticket,_)) if install_ticket==id)
     );
+    assert!(sta.connected());
     let port_ticket = port(effect, true)?;
     assert_eq!(sta.admission(rx), Admission::ControlPort);
     assert!(sta.installed(install, true, 7).is_err());
@@ -226,6 +229,8 @@ fn open_connection_needs_install_and_port_ack() -> Test {
         Cause::Local(DisconnectKind::Disassociation, 8),
     )?;
     assert!(request_or_retirement.connected && !request_or_retirement.transmit);
+    assert!(!sta.connected());
+    assert_eq!(sta.current(), Some(id));
     assert_eq!(sta.admission(rx), Admission::Closed);
     assert!(sta.port_result(port_ticket, true, 10).is_err());
     assert_eq!(
@@ -233,6 +238,7 @@ fn open_connection_needs_install_and_port_ack() -> Test {
         Some(Notice::Disconnected(id, request_or_retirement))
     );
     assert_eq!(sta.current(), None);
+    assert!(!sta.connected());
     Ok(())
 }
 

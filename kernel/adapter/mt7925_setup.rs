@@ -475,6 +475,18 @@ impl Context {
         &self.radio
     }
 
+    /// Discovery view of the committed native channel table. No operation
+    /// may use this in place of its original RF grant.
+    pub(super) fn channel_advertisement(
+        &self,
+        channel: wireless_ieee80211::channel::Channel,
+    ) -> Option<regulatory::ChannelAdvertisement> {
+        if !self.rf_allowed() || !self.ready_for(self.resources.epoch()) {
+            return None;
+        }
+        self.radio.advertisement(&self.channels, channel)
+    }
+
     pub(crate) fn permit(
         &self,
         channel: wireless_mt7925::control::ChannelContext,
@@ -490,13 +502,14 @@ impl Context {
     /// Reserve an immediate scan using the same radio and event owner
     /// as the installed command rings. The registry callback runs only
     /// during preparation, before the MCU command can sleep.
-    pub(crate) fn start_scan<E: Observer, S: ReceiveSink, D: DataTx, F, T, C>(
+    pub(crate) fn start_scan<E: Observer, S: ReceiveSink, D: DataTx, F, T, C, A>(
         &mut self,
         engine: &Engine<EventRouter<E>, S, D, F>,
         stations: &super::mt7925_station::Stations<T, C>,
         target: offchannel::ScanTarget,
         request: &scan::Request<'_>,
-        before_publish: impl FnOnce(offchannel::Ticket) -> Result,
+        before_stage: impl FnOnce(offchannel::Ticket) -> Result<A>,
+        publish: impl FnOnce(A, &mut wireless_mt7925::transport::Doorbell<'_>) -> Result,
     ) -> core::result::Result<offchannel::Ticket, Failure>
     where
         T: Send + 'static,
@@ -512,7 +525,8 @@ impl Context {
             &self.offchannel,
             engine,
             self.policy_scratch.as_mut_slice(),
-            before_publish,
+            before_stage,
+            publish,
             |owner, scratch| {
                 stations.encode(|registry| {
                     owner.lock().prepare_scan(
@@ -552,6 +566,7 @@ impl Context {
             engine,
             self.policy_scratch.as_mut_slice(),
             |_| Ok(()),
+            |(), doorbell| super::mt7925_offchannel::unconditional(doorbell),
             |owner, scratch| {
                 stations.encode(|registry| {
                     owner
@@ -634,6 +649,7 @@ impl Context {
             engine,
             self.policy_scratch.as_mut_slice(),
             |_| Ok(()),
+            |(), doorbell| super::mt7925_offchannel::unconditional(doorbell),
             |owner, scratch| {
                 stations.encode(|registry| {
                     owner.lock().prepare_roc(

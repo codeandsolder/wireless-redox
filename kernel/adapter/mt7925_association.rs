@@ -22,6 +22,7 @@ use wireless_ieee80211::{
 };
 use wireless_mac80211::{
     reorder::{Discard, Slot},
+    runtime::tx::{Peer as TxPeer, key::HardwareKeys},
     rx_ba::Agreement,
     rx_data::AggregateFormat,
     rx_fragments::Progress,
@@ -308,8 +309,7 @@ impl State {
 /// Platform callbacks receive complete, privately staged Ethernet owners.
 /// They must not synchronously re-enter the association, wait on MCU
 /// commands or acquire an RX ring lock. Queue control work instead.
-pub(crate) trait Delivery: Send + Sync + 'static {
-    fn data(&self, link: Link, batch: EthernetBatch);
+pub(crate) trait Management: Send + Sync + 'static {
     fn non_data(&self, epoch: Epoch, frame: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result;
     fn rejected(&self, epoch: Epoch, error: ReceiveError);
     fn malformed(&self, epoch: Epoch, packet: PacketKind, error: mac_rx::Error);
@@ -320,6 +320,13 @@ pub(crate) trait Delivery: Send + Sync + 'static {
         agreement: Agreement,
         ticket: core::result::Result<LaneTicket, peer::Error>,
     );
+}
+
+/// Own the authenticated Ethernet delivery and the remaining native events.
+pub(crate) trait Delivery: Send + Sync + 'static {
+    type Management: Management;
+    fn management(&self) -> &Self::Management;
+    fn data(&self, link: Link, batch: EthernetBatch);
 }
 
 enum Notice {
@@ -389,12 +396,14 @@ impl Notices {
         for notice in Iterator::chain(self.first.into_iter(), self.rest) {
             match notice {
                 Notice::Data(link, batch) => delivery.data(link, batch),
-                Notice::Rejected(error) => delivery.rejected(epoch, error),
-                Notice::Discarded(link, reason) => delivery.discarded(link, reason),
+                Notice::Rejected(error) => delivery.management().rejected(epoch, error),
+                Notice::Discarded(link, reason) => delivery.management().discarded(link, reason),
             }
         }
         if self.shortage {
-            delivery.rejected(epoch, ReceiveError::Kernel(ENOMEM));
+            delivery
+                .management()
+                .rejected(epoch, ReceiveError::Kernel(ENOMEM));
         }
     }
 }
@@ -499,7 +508,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
             {
                 return Some(OwnerContext::Group {
                     interface: station,
-                    key: group.current(),
+                    key: group.current_epoch(),
                 });
             }
             let entry = state
@@ -510,7 +519,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
                 OwnerContext::Peer(PeerContext {
                     link,
                     policy,
-                    key: keys.pairwise.as_deref().and_then(local::live),
+                    key: keys.pairwise.as_deref().and_then(local::live_epoch),
                 })
             })
         })
@@ -764,8 +773,48 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         Ok(())
     }
 
-    /// Transfer the exact closed replay table for sleepable MCU programming.
-    pub(crate) fn take_key(&self, scope: Scope) -> core::result::Result<Lease, Failure> {
+    /// Rejoin the shared TX view of the original native pairwise table.
+    /// Caller holds the upper Core/Port serialization across this and the
+    /// eventual station activation. No material or replay state is copied.
+    pub(crate) fn refresh_tx_keys(
+        &self,
+        tx: &mut TxPeer<HardwareKeys>,
+    ) -> core::result::Result<(), Failure> {
+        tx.revoke_hardware_keys();
+        let _gate = self.gate.lock();
+        let mut state = self.state.lock();
+        if !self.admitted(&state) {
+            return Err(EPIPE.into());
+        }
+        let entry = state.peer(tx.lifetime()).ok_or(ENOENT)?;
+        let table = entry.owner.pairwise().ok_or(EBUSY)?;
+        tx.refresh_hardware_keys(table).map_err(|_| EACCES.into())
+    }
+
+    /// Transfer the exact closed pairwise replay/programming table and
+    /// revoke the corresponding shared TX view first. The caller retains
+    /// the original lease through MCU programming and returns it even
+    /// after a failure. No shared gate may reopen it until refresh.
+    pub(crate) fn take_pairwise_key(
+        &self,
+        tx: &mut TxPeer<HardwareKeys>,
+    ) -> core::result::Result<Lease, Failure> {
+        tx.revoke_hardware_keys();
+        self.take_key(Scope::Pairwise {
+            peer: tx.lifetime(),
+        })
+    }
+
+    /// Transfer the exact closed remote group replay table. Pairwise
+    /// checkout must also revoke the original shared scheduler owner.
+    pub(crate) fn take_group_key(&self, scope: Scope) -> core::result::Result<Lease, Failure> {
+        if !matches!(scope, Scope::Group { .. }) {
+            return Err(EINVAL.into());
+        }
+        self.take_key(scope)
+    }
+
+    fn take_key(&self, scope: Scope) -> core::result::Result<Lease, Failure> {
         let _gate = self.gate.lock();
         let mut state = self.state.lock();
         if !self.admitted(&state) {
@@ -776,6 +825,8 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
     }
 
     /// Even after device closure the original lease must be returned.
+    /// Shared TX remains revoked until refresh_tx_keys observes this exact
+    /// returned table and its definitive firmware result.
     pub(crate) fn restore_key(&self, lease: Lease) -> core::result::Result<(), Lease> {
         let _gate = self.gate.lock();
         let mut state = self.state.lock();
@@ -1082,7 +1133,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> mt7925_rx::O
         match result {
             Ok(Some((link, batch))) => self.delivery.data(link, batch),
             Ok(None) => {}
-            Err(error) => self.delivery.rejected(self.epoch, error),
+            Err(error) => self.delivery.management().rejected(self.epoch, error),
         }
         Ok(())
     }
@@ -1099,7 +1150,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> mt7925_rx::O
         let _gate = self.gate.lock();
         let admitted = self.admitted(&self.state.lock());
         if admitted {
-            self.delivery.non_data(epoch, frame)
+            self.delivery.management().non_data(epoch, frame)
         } else {
             Ok(())
         }
@@ -1114,7 +1165,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> mt7925_rx::O
         let _gate = self.gate.lock();
         let admitted = self.admitted(&self.state.lock());
         if admitted {
-            self.delivery.rejected(epoch, error);
+            self.delivery.management().rejected(epoch, error);
         }
     }
 
@@ -1122,7 +1173,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> mt7925_rx::O
         let _gate = self.gate.lock();
         let admitted = self.admitted(&self.state.lock());
         if admitted {
-            self.delivery.malformed(epoch, packet, error);
+            self.delivery.management().malformed(epoch, packet, error);
         }
     }
 }
@@ -1179,7 +1230,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> WorkItem
         }
         notices.publish(this.epoch, &this.delivery);
         for (peer, agreement, ticket) in inactive.drain_all() {
-            this.delivery.inactive(peer, agreement, ticket);
+            this.delivery.management().inactive(peer, agreement, ticket);
         }
         this.state.lock().inactivity = inactive;
     }

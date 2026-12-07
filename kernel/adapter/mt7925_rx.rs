@@ -8,7 +8,7 @@ use core::num::NonZeroU64;
 use kernel::prelude::*;
 use wireless_ieee80211::{
     frame::{FrameControl, FrameType},
-    msdu::LinearEthernet,
+    msdu::{EthernetHeader, LinearEthernet},
     scatter::Cursor,
 };
 use wireless_mac80211::{
@@ -707,6 +707,7 @@ struct LinearDelivery {
 }
 
 pub(crate) struct EthernetFrame {
+    header: EthernetHeader,
     skb: super::streaming::ReceiveSkb,
     checksum_verified: bool,
 }
@@ -757,6 +758,7 @@ impl Stage for EthernetStage {
         let skb = super::streaming::ReceiveSkb::ethernet(frame, sources)?;
         self.frames.push(
             EthernetFrame {
+                header: frame.header,
                 skb,
                 checksum_verified,
             },
@@ -774,6 +776,7 @@ impl Stage for EthernetStage {
             let linear = self.linear.take().ok_or(EINVAL)?;
             self.frames.push(
                 EthernetFrame {
+                    header: linear.plan.header(),
                     skb: packet.into_ethernet(linear.plan)?,
                     checksum_verified: linear.checksum_verified,
                 },
@@ -794,30 +797,34 @@ impl Stage for EthernetStage {
     }
 }
 
-impl EthernetBatch {
-    /// Deliver only to the original qualified netdev activation. The
-    /// frontend retains the link-to-activation mapping from association
-    /// admission; a closed or replaced endpoint consumes no Linux skb.
-    pub(crate) fn deliver_to<C: super::netdev::Transmit>(
-        self,
-        endpoint: &super::netdev::Endpoint<C>,
-        activation: wireless_cfg80211::endpoint::Activation<C::Route>,
-    ) -> Result<usize> {
-        endpoint.with_receive(activation, |receive| {
-            let count = self.frames.len();
-            for frame in self.frames {
-                let bytes = frame.skb.len();
-                // SAFETY: the receive lease retains the exact live netdev
-                // until the original private Ethernet batch is consumed.
-                let result = unsafe { frame.enqueue(receive.device()) };
-                receive.account(bytes, result == 0);
-            }
-            count
-        })
-    }
-}
-
 impl EthernetFrame {
+    pub(crate) const fn header(&self) -> EthernetHeader {
+        self.header
+    }
+
+    pub(crate) fn payload_len(&self) -> Result<usize> {
+        (self.skb.len() as usize).checked_sub(14).ok_or(EINVAL)
+    }
+
+    pub(crate) fn copy_payload(&self, output: &mut [u8]) -> Result {
+        self.skb.copy_payload(output)
+    }
+
+    pub(crate) fn rewrite(&mut self, header: EthernetHeader) -> Result {
+        if self.header.source != header.source || self.header.protocol != header.protocol {
+            return Err(EINVAL);
+        }
+        if self.header.destination != header.destination {
+            self.skb.rewrite_destination(header.destination)?;
+            self.header = header;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn len(&self) -> u32 {
+        self.skb.len()
+    }
+
     /// # Safety
     /// The caller retains the live registered target netdev, and has
     /// released station/key locks before publishing the private batch.

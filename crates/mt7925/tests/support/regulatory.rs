@@ -520,11 +520,28 @@ fn complete_country_sku_and_channel_generation() -> Result<(), String> {
     let mut transport = SessionTransport::new(&mut session, &mut link, &mut rx);
     let generation = check(radio.apply(config, policy, &mut table, &mut transport, &mut tx))?;
     assert_eq!(radio.state(), regulatory::State::Ready);
+    let ch40 = channel(Band::Ghz5, 40, 40, Bandwidth::Mhz20).control;
+    let ch52 = channel(Band::Ghz5, 52, 52, Bandwidth::Mhz20).control;
+    let ch100 = channel(Band::Ghz5, 100, 100, Bandwidth::Mhz20).control;
+    let row = radio
+        .advertisement(&table, ch40)
+        .ok_or("missing ch40 advertisement")?;
+    // The complete programmed SKU includes reserved rate slots at the host ceiling.
+    assert_eq!(row.conducted, Some(32));
+    let radar = radio
+        .advertisement(&table, ch52)
+        .ok_or("missing ch52 advertisement")?;
+    assert_eq!(
+        radar.flags & (flags::RADAR | flags::NO_IR),
+        flags::RADAR | flags::NO_IR
+    );
+    assert_eq!(radio.advertisement(&table, ch100), None);
     let client = verify_channel_permissions(&radio, &table)?;
     assert_eq!(client.generation(), generation);
     verify_power_commands(&link)?;
     verify_tuning_plan(&radio, client)?;
     radio.close();
+    assert_eq!(radio.advertisement(&table, ch40), None);
     verify_tuning_plan(&radio, client)?;
     assert!(!radio.current(client));
     let mut transport = SessionTransport::new(&mut session, &mut link, &mut rx);
