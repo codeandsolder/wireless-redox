@@ -30,7 +30,7 @@ use super::{
         pump::{self, Clock},
         terminal,
     },
-    mt7925_runtime_control::keys as integrity,
+    mt7925_runtime_control::keys as station_keys,
     mt7925_wiphy::{Channels, Published},
     native_netdev,
     netdev::Endpoint,
@@ -469,13 +469,13 @@ where
 {
     Create(CreateWork<P, I, F, G, S>),
     ControlPort(ControlWork<P, I, F, G, S>),
-    Integrity(integrity::Work<P, I, F, G, S>),
+    Key(station_keys::Work<P, I, F, G, S>),
 }
 
 pub(crate) enum Completion {
     Created(InterfaceId, DResult<()>),
     ControlPort(DResult<Response>),
-    Integrity(integrity::Completion),
+    Key(station_keys::Completion),
 }
 
 impl<P, I, F, G, S> Execute for Work<P, I, F, G, S>
@@ -491,7 +491,7 @@ where
         match self {
             Self::Create(work) => work.run(publisher),
             Self::ControlPort(work) => Completion::ControlPort(work.execute()),
-            Self::Integrity(work) => Completion::Integrity(work.execute()),
+            Self::Key(work) => Completion::Key(work.execute()),
         }
     }
 }
@@ -531,7 +531,7 @@ where
                 .ciphers
                 .iter()
                 .copied()
-                .any(integrity::supported_cipher);
+                .any(station_keys::supported_cipher);
         }
         matches!(
             command,
@@ -668,10 +668,10 @@ where
                     .abort(target)?;
                 Ok(Accepted::Respond(Response::Ack))
             }
-            Operation::Key(key) if (4..=7).contains(&key.index) => {
-                let action = integrity::Action::prepare(key)?;
-                let route = self.data.reserve_integrity(registry, key)?;
-                Ok(Accepted::Execute(Work::Integrity(integrity::Work {
+            Operation::Key(key) if key.index <= 7 => {
+                let action = station_keys::Action::prepare(key)?;
+                let route = self.data.reserve_key(registry, key)?;
+                Ok(Accepted::Execute(Work::Key(station_keys::Work {
                     port: self.port.clone(),
                     core: binding.core.clone(),
                     project: binding.project,
@@ -702,8 +702,8 @@ where
                 ))
             }
             Completion::ControlPort(result) => result,
-            Completion::Integrity(completed) => {
-                let view = self.data.finish_integrity(registry, completed.route)?;
+            Completion::Key(completed) => {
+                let view = self.data.finish_key(registry, completed.route)?;
                 completed.response(view, output)
             }
         }

@@ -643,6 +643,7 @@ where
             lease.keys(),
             operation,
             &[binding],
+            false,
         )?;
         Ok(())
     }
@@ -658,8 +659,15 @@ where
         if lease.epoch() != self.context.mailbox.epoch() {
             return Err(Failure::Kernel(EINVAL));
         }
-        self.stations
-            .program_key(self.context, self.engine, lease.keys(), operation, bindings)?;
+        let initial = lease.initial();
+        self.stations.program_key(
+            self.context,
+            self.engine,
+            lease.keys(),
+            operation,
+            bindings,
+            initial,
+        )?;
         Ok(())
     }
 }

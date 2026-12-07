@@ -99,6 +99,7 @@ pub struct KeyLease<K> {
     epoch: Epoch,
     scope: Scope,
     table: K,
+    initial: bool,
 }
 
 impl<K> KeyLease<K> {
@@ -112,6 +113,12 @@ impl<K> KeyLease<K> {
     #[must_use = "program only the original key scope"]
     pub const fn scope(&self) -> Scope {
         self.scope
+    }
+
+    /// Whether this lease keeps the original active WCIDs in place.
+    #[must_use]
+    pub const fn initial(&self) -> bool {
+        self.initial
     }
 
     /// Borrow the exclusive original table for key programming.
@@ -375,6 +382,27 @@ where
     where
         K: DerefMut<Target = Keys<M>>,
     {
+        self.take_key_with_mode(scope, false)
+    }
+
+    /// Take a virgin association key table without retiring its WCIDs.
+    /// All affected links must be open. Removing the table blocks
+    /// native admission until the exclusive original owner returns.
+    ///
+    /// # Errors
+    /// An earlier key was programmed, the scope is busy or a link is closed.
+    pub fn take_initial_key<M>(&mut self, scope: Scope) -> Result<KeyLease<K>, Error>
+    where
+        K: DerefMut<Target = Keys<M>>,
+    {
+        self.take_key_with_mode(scope, true)
+    }
+
+    fn take_key_with_mode<M>(&mut self, scope: Scope, initial: bool) -> Result<KeyLease<K>, Error>
+    where
+        K: DerefMut<Target = Keys<M>>,
+    {
+        let eligible = |table: &K| !initial || (table.stable() && !table.has_programmed());
         let table = match scope {
             Scope::Pairwise { peer } if peer == self.identity => {
                 if self
@@ -382,8 +410,11 @@ where
                     .as_ref()
                     .iter()
                     .flatten()
-                    .any(|slot| slot.open || slot.group.is_none())
+                    .any(|slot| slot.open != initial || slot.group.is_none())
                 {
+                    return Err(Error::State);
+                }
+                if !self.pairwise.as_ref().is_some_and(eligible) {
                     return Err(Error::State);
                 }
                 self.pairwise.take().ok_or(Error::State)?
@@ -399,7 +430,7 @@ where
                     .flatten()
                     .find(|slot| slot.link.lifetime == link)
                     .ok_or(Error::Missing)?;
-                if slot.open {
+                if slot.open != initial || !slot.group.as_ref().is_some_and(eligible) {
                     return Err(Error::State);
                 }
                 slot.group.take().ok_or(Error::State)?
@@ -410,6 +441,7 @@ where
             epoch: self.epoch,
             scope,
             table,
+            initial,
         })
     }
 
@@ -424,22 +456,21 @@ where
         if lease.epoch != self.epoch || lease.table.scope() != lease.scope {
             return Err(lease);
         }
-        let target = match lease.scope {
-            Scope::Pairwise { peer } if peer == self.identity => &mut self.pairwise,
-            Scope::Group { peer, link } if peer == self.identity => {
-                let Some(slot) = self
-                    .links
-                    .as_mut()
-                    .iter_mut()
-                    .flatten()
-                    .find(|slot| slot.link.lifetime == link && !slot.open)
-                else {
-                    return Err(lease);
-                };
-                &mut slot.group
-            }
-            _ => return Err(lease),
-        };
+        let target =
+            match lease.scope {
+                Scope::Pairwise { peer } if peer == self.identity => &mut self.pairwise,
+                Scope::Group { peer, link } if peer == self.identity => {
+                    let Some(slot) =
+                        self.links.as_mut().iter_mut().flatten().find(|slot| {
+                            slot.link.lifetime == link && (lease.initial || !slot.open)
+                        })
+                    else {
+                        return Err(lease);
+                    };
+                    &mut slot.group
+                }
+                _ => return Err(lease),
+            };
         if target.is_some() {
             return Err(lease);
         }

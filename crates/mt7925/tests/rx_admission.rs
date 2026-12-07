@@ -1268,3 +1268,42 @@ fn translated_delivery_uses_negotiated_control_port() -> Result<(), String> {
     assert_eq!(floor(&tables, identity)?, Some(pn(2)?));
     Ok(())
 }
+
+#[test]
+fn first_key_lease_blocks_capture_without_changing_live_link_revision() -> Result<(), String> {
+    let mut owner = peer_owner(LINK.peer, Box::new(Keys::new(SCOPE, false)))?;
+    let first = attach(&mut owner, LINK)?;
+    let second = attach(&mut owner, second_link()?)?;
+    let mut lease = check(owner.take_initial_key(SCOPE))?;
+    assert!(lease.initial());
+    assert!(owner.with_link(first.station, |_, _, _| ()).is_none());
+    assert!(owner.with_link(second.station, |_, _, _| ()).is_none());
+    let identity = install(lease.keys(), Algorithm::Ccmp128, 0)?;
+    check(owner.restore_key(lease))?;
+    assert_eq!(
+        owner.with_link(first.station, |link, _, tables| (
+            link,
+            tables.get(SCOPE).ok().and_then(|keys| keys.live(0))
+        )),
+        Some((first, Some(identity)))
+    );
+    assert!(owner.take_initial_key(SCOPE).is_err());
+    let group = Scope::Group {
+        peer: first.peer,
+        link: first.lifetime,
+    };
+    let mut group_lease = check(owner.take_initial_key(group))?;
+    assert!(owner.with_link(first.station, |_, _, _| ()).is_none());
+    assert!(owner.with_link(second.station, |_, _, _| ()).is_some());
+    let group_identity = install(group_lease.keys(), Algorithm::Ccmp128, 1)?;
+    check(owner.restore_key(group_lease))?;
+    assert_eq!(
+        owner.with_link(first.station, |link, _, tables| (
+            link,
+            tables.get(group).ok().and_then(|keys| keys.live(1))
+        )),
+        Some((first, Some(group_identity)))
+    );
+    assert!(owner.take_initial_key(group).is_err());
+    Ok(())
+}

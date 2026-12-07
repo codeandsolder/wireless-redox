@@ -550,6 +550,61 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Producer<'_,
         }
     }
 
+    /// Borrow the exact live association key table without duplicating
+    /// either the material or its replay owner.
+    pub(crate) fn data_key<R>(
+        &self,
+        source: ManagementSource,
+        scope: Scope,
+        operation: impl FnOnce(&mut Keys<Material>) -> R,
+    ) -> Result<R> {
+        let mut state = self.association.state.lock();
+        if !self.association.admitted(&state) {
+            return Err(EPIPE);
+        }
+        let original = source.link();
+        state
+            .peer(original.peer)
+            .ok_or(ENOENT)?
+            .owner
+            .with_link(original.station, |link, _, keys| {
+                self.association
+                    .stations
+                    .encode(|registry| source.check(registry, link))
+                    .map_err(|_| ENOENT)?;
+                Ok(operation(keys.get_mut(scope).map_err(|_| EACCES)?))
+            })
+            .ok_or(ENOENT)?
+    }
+
+    /// Check out a virgin key scope while the active station identities
+    /// stay in place. Revoke the shared pairwise view only after checkout.
+    pub(crate) fn take_initial_key(
+        &self,
+        scope: Scope,
+        tx: &mut TxPeer<HardwareKeys>,
+    ) -> core::result::Result<Lease, Failure> {
+        let mut state = self.association.state.lock();
+        if !self.association.admitted(&state) {
+            return Err(EPIPE.into());
+        }
+        let peer = match scope {
+            Scope::Pairwise { peer } | Scope::Group { peer, .. } => peer,
+        };
+        if peer != tx.lifetime() {
+            return Err(EINVAL.into());
+        }
+        let lease = state
+            .peer(peer)
+            .ok_or(ENOENT)?
+            .owner
+            .take_initial_key(scope)?;
+        if matches!(scope, Scope::Pairwise { .. }) {
+            tx.revoke_hardware_keys();
+        }
+        Ok(lease)
+    }
+
     /// Rejoin only after the actual programming lease has returned.
     pub(crate) fn refresh_tx_keys(
         &self,

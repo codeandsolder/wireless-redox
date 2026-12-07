@@ -264,3 +264,34 @@ probe Kbuild/modpost passed with instantiated control FIFO and action
 publication; maximum frame 2016/1072/1744 B, limit 2048. Logs action-tx-*
 and ba-expiry-* in the original worker build directory. Hardware TX and
 initial data-key installation remain physical qualification work.
+
+### First association data keys
+
+The station key command now resolves the logical pairwise peer or exact group
+link to the original connection and physical link inventory, reserving one
+ordered key command on the station. A first-ever PTK or GTK is programmed with
+the original replay table exclusively leased, not copied. The pairwise
+scheduler key view is revoked during checkout and refreshed only after
+definitive firmware completion and restoration. Port and the station
+operation gate serialize programming with TX publication; neither the Core
+nor association mutex is held across firmware I/O. The affected active WCIDs,
+status pools, link revisions, and activation receipts are preserved.
+The GTK transaction covers the owning BSS interface and any broadcast alias;
+pairwise coverage is independent.
+
+The live-install mode requires a virgin scope (no successful or uncertain
+prior programming), complete active physical inventory, and unassigned
+firmware key targets. Definite unpublished failures restore a retryable
+table; ambiguous firmware completion faults the affected records, closes
+status admission and requests native recovery. An identical already-live
+install acknowledges without touching firmware packet numbers or replay
+floors. GET_KEY reports the actual data cipher but does not fabricate a
+hardware TX sequence from RX replay state. Replacement, data-key removal
+and extended-key TX enable remain unsupported until their old-event and
+firmware PN/coverage transitions are qualified; no virgin-scope bypass is
+available after any successful or uncertain prior programming.
+
+Qualification: 52 focused MT7925 tests (control, key, management RX, RX
+admission), strict all-target/all-feature Clippy, and cfg80211-free ARM64
+kernel probe build/modpost and 2048-byte stack gate passed. No physical
+firmware or over-the-air validation is implied by these host/probe checks.

@@ -859,9 +859,15 @@ impl Registry {
         station: Station,
         expected: Option<Identity>,
         next: Option<Identity>,
+        initial: bool,
     ) -> Result<(), Error> {
         let record = self.exact_mut(station)?;
-        if !matches!(record.phase, Phase::Closing | Phase::Prepared) || record.data_key != expected
+        if record.data_key != expected
+            || if initial {
+                record.phase != Phase::Active || expected.is_some() || next.is_none()
+            } else {
+                !matches!(record.phase, Phase::Closing | Phase::Prepared)
+            }
         {
             return Err(Error::Phase);
         }
@@ -877,6 +883,20 @@ impl Registry {
     pub fn fail_closed(&mut self, station: Station) -> Result<(), Error> {
         let record = self.exact_mut(station)?;
         if record.phase != Phase::Closing {
+            return Err(Error::Phase);
+        }
+        record.phase = Phase::Faulted;
+        Ok(())
+    }
+
+    /// Keep a live WCID unavailable following an ambiguous initial key
+    /// transaction. The platform must stop status admission and recover.
+    ///
+    /// # Errors
+    /// Unknown or non-active record.
+    pub fn fail_active_key(&mut self, station: Station) -> Result<(), Error> {
+        let record = self.exact_mut(station)?;
+        if record.phase != Phase::Active {
             return Err(Error::Phase);
         }
         record.phase = Phase::Faulted;

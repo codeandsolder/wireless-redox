@@ -137,7 +137,7 @@ pub(crate) struct StationOwner {
     management_effect: Option<mlme::Effect>,
     pmf_notices: pmf::NoticeGate,
     pmf_inflight: Option<NoticeRoute>,
-    integrity_pending: Option<KeyRoute>,
+    key_pending: Option<KeyRoute>,
     activation: Option<Activation<InterfaceRoute>>,
     qos_map: Option<KVVec<u8>>,
     admin_effect: Option<mlme::Effect>,
@@ -166,7 +166,7 @@ impl StationOwner {
             management_effect: None,
             pmf_notices: pmf::NoticeGate::new(),
             pmf_inflight: None,
-            integrity_pending: None,
+            key_pending: None,
             activation: None,
             qos_map: None,
             admin_effect: None,
@@ -1011,13 +1011,13 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(accepted)
     }
 
-    /// Resolve a checked station group-key request to its exact original
+    /// Resolve a checked station key request to its exact original
     /// active physical link, without resolving a WCID later by address.
-    fn integrity_route(
+    fn key_route(
         &mut self,
         registry: &Registry<'_, impl ProfileSource>,
         target: Target,
-        link: LinkTarget,
+        scope: keys::Scope,
         index: u8,
     ) -> dispatch::Result<KeyRoute> {
         let owner = self.station_mut(target.id())?;
@@ -1037,11 +1037,26 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .native
             .request(connection.binding().id())
             .ok_or(dispatch::Error::STALE)?;
-        let (number, inventory) = match link {
-            LinkTarget::Legacy if !original.target.mld() => {
+        let (number, inventory) = match scope {
+            keys::Scope::Pairwise(peer) if index < 4 && peer == original.target.peer().bytes() => {
+                let number = original.target.primary();
+                let link = if original.target.mld() {
+                    LinkNumber::Mld(number)
+                } else {
+                    LinkNumber::Legacy
+                };
+                (number, registry.resolve_link(owner.id, link)?)
+            }
+            keys::Scope::Group {
+                link: LinkTarget::Legacy,
+                peer: None,
+            } if !original.target.mld() => {
                 (0, registry.resolve_link(owner.id, LinkNumber::Legacy)?)
             }
-            LinkTarget::Mld(id) if original.target.mld() && id.interface() == owner.id => {
+            keys::Scope::Group {
+                link: LinkTarget::Mld(id),
+                peer: None,
+            } if original.target.mld() && id.interface() == owner.id => {
                 let LinkNumber::Mld(number) = id.number() else {
                     return Err(dispatch::Error::INVALID);
                 };
@@ -1068,16 +1083,19 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         }
         let pmf::Peer::Known {
             associated: true,
-            pmf: true,
+            pmf,
             ..
         } = connection.management_peer(&owner.native)?
         else {
             return Err(dispatch::Error::PERMISSION);
         };
+        if index >= 4 && !pmf {
+            return Err(dispatch::Error::PERMISSION);
+        }
         Ok(KeyRoute {
             interface: owner.id,
             activation,
-            link,
+            scope,
             binding,
             index,
         })
@@ -1085,35 +1103,32 @@ impl<R: rf::PolicyProvider> Datapath<R> {
 
     /// Keep a single ordered key command on the original station until
     /// the transport completion joins, including a failed Port entry.
-    pub(crate) fn reserve_integrity(
+    pub(crate) fn reserve_key(
         &mut self,
         registry: &Registry<'_, impl ProfileSource>,
         key: keys::Key<'_>,
     ) -> dispatch::Result<KeyRoute> {
-        let keys::Scope::Group { link, peer: None } = key.scope else {
-            return Err(dispatch::Error::UNSUPPORTED);
-        };
-        if !(4..=7).contains(&key.index) {
+        if key.index > 7 || matches!(key.scope, keys::Scope::Group { peer: Some(_), .. }) {
             return Err(dispatch::Error::UNSUPPORTED);
         }
-        let route = self.integrity_route(registry, key.target, link, key.index)?;
+        let route = self.key_route(registry, key.target, key.scope, key.index)?;
         let owner = self.station_mut(route.interface)?;
-        if owner.integrity_pending.is_some() {
+        if owner.key_pending.is_some() {
             return Err(dispatch::Error::BUSY);
         }
-        owner.integrity_pending = Some(route);
+        owner.key_pending = Some(route);
         Ok(route)
     }
 
     /// Recheck the accepted route while the native association gate and
     /// Core are both held. A closed/replaced connection cannot get a key.
-    pub(crate) fn check_integrity(
+    pub(crate) fn check_key(
         &mut self,
         registry: &Registry<'_, impl ProfileSource>,
         route: KeyRoute,
     ) -> dispatch::Result<()> {
         let owner = self.station_mut(route.interface)?;
-        if owner.integrity_pending != Some(route) {
+        if owner.key_pending != Some(route) {
             return Err(dispatch::Error::STALE);
         }
         let view = registry.terminal_interface(owner.net.id(), owner.id)?;
@@ -1121,22 +1136,80 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             interface: view,
             activation: Some(route.activation),
         };
-        if self.integrity_route(registry, target, route.link, route.index)? != route {
+        if self.key_route(registry, target, route.scope, route.index)? != route {
             return Err(dispatch::Error::STALE);
         }
         Ok(())
     }
 
-    pub(crate) fn finish_integrity(
+    /// Snapshot the original physical key targets, from the same
+    /// admitted link inventory used by the TX producer.
+    pub(crate) fn data_key_bindings(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        route: KeyRoute,
+        bindings: &mut KVVec<wireless_mt7925::key::Binding>,
+    ) -> dispatch::Result<()> {
+        self.check_key(registry, route)?;
+        let owner = self.station_mut(route.interface)?;
+        let peer = owner.peer()?.lifetime();
+        let original = route.binding.source().link();
+        if peer != original.peer {
+            return Err(dispatch::Error::STALE);
+        }
+        bindings.clear();
+        for link in owner.links.iter().flatten() {
+            if matches!(route.scope, keys::Scope::Group { .. }) && link.native != original {
+                continue;
+            }
+            if link.native.peer != peer
+                || link.native.station != link.policy.station
+                || link.inventory.lifetime() != link.native.lifetime
+            {
+                return Err(dispatch::Error::STALE);
+            }
+            let binding = owner
+                .management
+                .get(usize::from(link.native.id))
+                .copied()
+                .flatten()
+                .ok_or(dispatch::Error::STALE)?;
+            if binding.source().link() != link.native
+                || binding.rx().connection != route.binding.rx().connection
+            {
+                return Err(dispatch::Error::STALE);
+            }
+            bindings
+                .push(
+                    wireless_mt7925::key::Binding {
+                        station: link.native.station,
+                        address: link.native.addresses.peer,
+                        bssid: link.native.addresses.bssid,
+                        own_mac: link.policy.link.own_mac,
+                    },
+                    GFP_KERNEL,
+                )
+                .map_err(|_| dispatch::Error::NO_MEMORY)?;
+        }
+        if !bindings
+            .iter()
+            .any(|binding| binding.station == original.station)
+        {
+            return Err(dispatch::Error::NO_LINK);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_key(
         &mut self,
         registry: &Registry<'_, impl ProfileSource>,
         route: KeyRoute,
     ) -> dispatch::Result<wireless_cfg80211::inventory::InterfaceView> {
         let owner = self.station_mut(route.interface)?;
-        if owner.integrity_pending != Some(route) {
+        if owner.key_pending != Some(route) {
             return Err(dispatch::Error::STALE);
         }
-        owner.integrity_pending = None;
+        owner.key_pending = None;
         Ok(registry.terminal_interface(owner.net.id(), owner.id)?)
     }
 
@@ -1340,7 +1413,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || owner.links.iter().any(Option::is_some)
             || owner.management.iter().any(Option::is_some)
             || owner.management_tx.occupied()
-            || owner.integrity_pending.is_some()
+            || owner.key_pending.is_some()
             || owner.pmf_inflight.is_some()
             || owner.management_effect.is_some()
         {
@@ -2041,7 +2114,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || owner.links.iter().any(Option::is_some)
             || owner.management.iter().any(Option::is_some)
             || owner.management_tx.occupied()
-            || owner.integrity_pending.is_some()
+            || owner.key_pending.is_some()
             || owner.pmf_inflight.is_some()
             || owner.management_effect.is_some()
             || owner.admin_effect.is_some()
