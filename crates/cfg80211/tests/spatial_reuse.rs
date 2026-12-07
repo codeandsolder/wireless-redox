@@ -2,7 +2,6 @@
 use core::fmt::Debug;
 use wireless_cfg80211::{
     nl80211::{
-        Attributes,
         decoder::{Features, INDEX_LEN, NESTED, RequestHeader},
         uapi as u,
     },
@@ -28,20 +27,43 @@ fn exact_ie_geometry_and_transactional_encoding() -> Test {
                 partial_bssids: 0xfedc_ba98_7654_3210,
             }),
         ))?;
+        let mut expected = vec![255, 0, 39, raw];
+        if raw & 4 != 0 {
+            expected.push(raw);
+        }
+        if raw & 8 != 0 {
+            expected.extend([raw, raw.wrapping_add(1)]);
+            expected.extend([0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x81]);
+            expected.extend([0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe]);
+        }
+        expected[1] = checked(u8::try_from(expected.len() - 2))?;
         let mut output = [0x55; 24];
         let len = checked(value.encode(&mut output))?;
-        assert_eq!(len, control.body_len() + 3);
-        assert_eq!(Parameters::decode(&output[..len]), Ok(value));
-        assert_eq!(Parameters::find(&output[..len]), Ok(Some(value)));
+        assert_eq!(len, expected.len());
+        assert_eq!(control.body_len() + 3, expected.len());
+        assert_eq!(&output[..len], expected);
+        let decoded = checked(Parameters::decode(&expected))?;
+        assert_eq!(decoded.control().wire(), raw);
+        assert_eq!(decoded.non_srg(), (raw & 4 != 0).then_some(raw));
+        assert_eq!(
+            decoded.srg(),
+            (raw & 8 != 0).then_some(Srg {
+                min_offset: raw,
+                max_offset: raw.wrapping_add(1),
+                colors: 0x8102_0408_1020_4080,
+                partial_bssids: 0xfedc_ba98_7654_3210,
+            })
+        );
+        assert_eq!(Parameters::find(&expected), Ok(Some(value)));
         assert_eq!(output[len..], [0x55; 24][len..]);
         for short in 0..len {
             let mut dest = [0x55; 24];
             assert_eq!(value.encode(&mut dest[..short]), Err(Error::Space));
             assert_eq!(dest, [0x55; 24]);
-            assert_eq!(Parameters::decode(&output[..short]), Err(Error::Invalid));
+            assert_eq!(Parameters::decode(&expected[..short]), Err(Error::Invalid));
         }
-        let mut duplicate = output[..len].to_vec();
-        duplicate.extend_from_slice(&output[..len]);
+        let mut duplicate = expected.clone();
+        duplicate.extend_from_slice(&expected);
         assert_eq!(Parameters::find(&duplicate), Err(Error::Invalid));
         assert_eq!(Parameters::decode(&output[..=len]), Err(Error::Invalid));
     }
@@ -67,30 +89,32 @@ fn exact_ie_geometry_and_transactional_encoding() -> Test {
     Ok(())
 }
 
+fn attr(output: &mut Vec<u8>, id: u16, bytes: &[u8]) -> Test {
+    output.extend(checked(u16::try_from(bytes.len() + 4))?.to_ne_bytes());
+    output.extend(id.to_ne_bytes());
+    output.extend(bytes);
+    output.resize(output.len().next_multiple_of(4), 0);
+    Ok(())
+}
 fn control(fields: &[(u16, &[u8])], nested: bool) -> Test<Option<ControlConfig>> {
-    let mut body = [0; 128];
-    let mut attrs = Attributes::new(&mut body);
+    let mut body = Vec::new();
     for &(id, bytes) in fields {
-        checked(attrs.push(id, bytes))?;
+        attr(&mut body, id, bytes)?;
     }
-    let len = attrs.len();
-    let mut wire = [0; 160];
-    wire[0] = u::NL80211_CMD_START_AP;
-    wire[1] = 1;
-    let mut attrs = Attributes::new(&mut wire[4..]);
-    checked(attrs.push(
+    let mut wire = vec![u::NL80211_CMD_START_AP, 1, 0, 0];
+    attr(
+        &mut wire,
         u::NL80211_ATTR_HE_OBSS_PD | if nested { NESTED } else { 0 },
-        &body[..len],
-    ))?;
-    let len = attrs.len() + 4;
+        &body,
+    )?;
     let mut index = [0; INDEX_LEN];
-    let request = checked(RequestHeader::parse(&wire[..len], 1, Features::default()))?;
+    let request = checked(RequestHeader::parse(&wire, 1, Features::default()))?;
     let request = checked(request.validate(&mut index))?;
     checked(ControlConfig::from_request(&request))
 }
 
 #[test]
-fn original_control_defaults_duplicates_and_validation() -> Test {
+fn control_defaults_duplicates_and_validation() -> Test {
     use u::{
         NL80211_HE_OBSS_PD_ATTR_BSS_COLOR_BITMAP as COLOR,
         NL80211_HE_OBSS_PD_ATTR_MAX_OFFSET as MAX, NL80211_HE_OBSS_PD_ATTR_MIN_OFFSET as MIN,

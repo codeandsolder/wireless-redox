@@ -131,6 +131,10 @@ fn exact_source_revision_survives_refresh_and_retains_independent_ie_owners() ->
     let root = checked(store.inform(source_bytes, meta(10, FREQ)))?.id;
     let source = store.source(root, Kind::Beacon).ok_or("source")?;
     let first_offset = offset(&store, source, 0)?;
+    // Source IE layout: six-byte SSID, three-byte rates, MBSSID
+    // header and indicator. The first subelement starts at byte 12.
+    assert_eq!(first_offset, 12);
+    assert_eq!(offset(&store, source, 1)?, 28);
     let own = vec![0; 256];
     let child_owner = own.as_ptr();
     let child =
@@ -565,8 +569,9 @@ fn scan_dump_uses_reconstructed_bssid_ies_and_original_timestamps() -> TestResul
     let probe = store.source(root, Kind::ProbeResponse).ok_or("probe")?;
     assert_eq!(add_profile(&mut store, probe, 0)?.id, child);
     let view = store.view(child, 12).ok_or("child")?;
-    let ies = view.preferred.ies;
-    let beacon = view.beacon.ok_or("beacon")?.ies;
+    let expected = [0, 5, b'c', b'h', b'i', b'l', b'd', 1, 1, 0x82, 85, 1, 1];
+    assert_eq!(view.preferred.ies, expected);
+    assert_eq!(view.beacon.ok_or("beacon")?.ies, expected);
     let mut output = [0; 512];
     let report = ScanResult {
         interface,
@@ -583,8 +588,8 @@ fn scan_dump_uses_reconstructed_bssid_ies_and_original_timestamps() -> TestResul
     assert_eq!(nla(attrs, u::NL80211_BSS_BSSID)?, OTHER);
     assert_eq!(nla(attrs, u::NL80211_BSS_TSF)?, 84u64.to_ne_bytes());
     assert_eq!(nla(attrs, u::NL80211_BSS_BEACON_TSF)?, 42u64.to_ne_bytes());
-    assert_eq!(nla(attrs, u::NL80211_BSS_INFORMATION_ELEMENTS)?, ies);
-    assert_eq!(nla(attrs, u::NL80211_BSS_BEACON_IES)?, beacon);
+    assert_eq!(nla(attrs, u::NL80211_BSS_INFORMATION_ELEMENTS)?, expected);
+    assert_eq!(nla(attrs, u::NL80211_BSS_BEACON_IES)?, expected);
     assert_eq!(nla(attrs, u::NL80211_BSS_SEEN_MS_AGO)?, 1u32.to_ne_bytes());
     assert_eq!(nla(attrs, u::NL80211_BSS_CAPABILITY)?, 1u16.to_ne_bytes());
     assert_eq!(nla(attrs, u::NL80211_BSS_PRESP_DATA)?, []);
