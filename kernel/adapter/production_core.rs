@@ -180,18 +180,27 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
     }
 
     pub(crate) fn publish(&self, id: WiphyId) -> dispatch::Result<()> {
-        let mut state = self.state.lock();
-        if !state
-            .projections
-            .iter()
-            .any(|slot| matches!(slot, Some(Projection::Registered(phy)) if phy.id() == id))
-        {
-            return Err(dispatch::Error::NO_DEVICE);
-        }
-        let State {
-            inventory, router, ..
-        } = &mut *state;
-        router.publish(&mut inventory.registry(), id)
+        let phy = {
+            let mut state = self.state.lock();
+            let phy = state
+                .projections
+                .iter()
+                .find_map(|slot| match slot {
+                    Some(Projection::Registered(phy)) if phy.id() == id => Some(phy.clone()),
+                    _ => None,
+                })
+                .ok_or(dispatch::Error::NO_DEVICE)?;
+            let State {
+                inventory, router, ..
+            } = &mut *state;
+            router.publish(&mut inventory.registry(), id)?;
+            phy
+        };
+        // OpenWrt starts discovery from the actual ieee80211 add event.
+        // Never send it for private preparation or hold the inventory
+        // lock across the external device operation.
+        phy.announce();
+        Ok(())
     }
 
     pub(crate) fn cancel(&self, id: WiphyId) -> dispatch::Result<(P, F)> {

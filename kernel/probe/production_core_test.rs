@@ -47,6 +47,10 @@ module! {
     description: "Isolated production nl80211 registration and endpoint lifecycle test",
     license: "GPL",
 }
+unsafe extern "C" {
+    fn wireless_redox_test_publication_delay();
+}
+
 struct ProductionTest {
     registration: Registration,
     _parent: physical_parent::Parent,
@@ -89,6 +93,9 @@ impl kernel::Module for ProductionTest {
             let _ = core.cancel(id);
             return Err(Error::from_errno(e.linux()));
         }
+        // SAFETY: test-only bounded sleep in process context, no core lock.
+        // The guest requests a wider attach/commit scheduling interval.
+        unsafe { wireless_redox_test_publication_delay() };
         if let Err(e) = core.publish(id) {
             let _ = core.cancel(id);
             return Err(Error::from_errno(e.linux()));
@@ -98,6 +105,36 @@ impl kernel::Module for ProductionTest {
             id,
             _parent: parent,
         };
+        // A private physical projection that is cancelled must not emit
+        // either add or remove hotplug events. It must not be discoverable.
+        let cancelled_radio = NonZeroU64::new(3).ok_or(EINVAL)?;
+        let cancelled = core
+            .reserve(
+                &net,
+                frontend::Profile(cancelled_radio),
+                frontend::Device::new(cancelled_radio),
+            )
+            .map_err(|(e, _, _)| Error::from_errno(e.linux()))?;
+        // SAFETY: same retained test parent; this owner never publishes.
+        let attached = unsafe {
+            core.attach_wiphy(
+                cancelled,
+                &net,
+                test._parent.raw(),
+                Some(b"redox-unpublished"),
+                production_core::native_wiphy::Addresses {
+                    permanent: [2, 0, 0, 0, 0, 1],
+                    mask: [0; 6],
+                    list: &[],
+                },
+            )
+        };
+        if let Err(e) = attached {
+            let _ = core.cancel(cancelled);
+            return Err(Error::from_errno(e.linux()));
+        }
+        core.cancel(cancelled)
+            .map_err(|e| Error::from_errno(e.linux()))?;
         // Guest loopback is an explicitly simulated interface view, not a
         // physical wireless device or native netdev registration.
         core.live(id, |frontend, reg| {

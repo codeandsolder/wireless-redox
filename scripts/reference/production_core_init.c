@@ -3,11 +3,15 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/netlink.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/reboot.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -55,16 +59,76 @@ static bool iw(char *const args[], const char *expected, const char *absent)
            (!expected || strstr(output, expected)) && (!absent || !strstr(output, absent));
 }
 
+static bool field(const char *msg, size_t bytes, const char *wanted)
+{
+    for (size_t off = 0; off < bytes;) {
+        size_t len = strnlen(msg + off, bytes - off);
+        if (len == bytes - off) return false;
+        if (!strcmp(msg + off, wanted)) return true;
+        off += len + 1;
+    }
+    return false;
+}
+
+/* Every ieee80211 event must belong to the exact published owner, in
+ * order. In particular a cancelled private projection must emit none.
+ * A null action checks that the queue contains no extra class events.
+ */
+static bool phy_event(int fd, const char *action)
+{
+    char buf[16384];
+    for (int i = 0; i < 64; ++i) {
+        struct pollfd p = {.fd = fd, .events = POLLIN};
+        int ready = poll(&p, 1, action ? 10000 : 250);
+        if (!ready) return action == NULL;
+        if (ready != 1) return false;
+        struct sockaddr_nl src = {0};
+        socklen_t slen = sizeof(src);
+        ssize_t n = recvfrom(fd, buf, sizeof(buf), 0, (void *)&src, &slen);
+        if (n <= 0 || src.nl_pid != 0) return false;
+        if (!field(buf,(size_t)n,"SUBSYSTEM=ieee80211")) continue;
+        printf("PHY UEVENT %.*s\n", (int)n, buf);
+        return action && field(buf,(size_t)n,action) &&
+            field(buf,(size_t)n,
+                  "DEVPATH=/devices/redox-test-parent/ieee80211/redox-prod0");
+    }
+    return false;
+}
+
 int main(void)
 {
     if (getpid() != 1) return 1;
     setvbuf(stdout, NULL, _IOLBF, 0);
-    int fd = open("/production.ko", O_RDONLY | O_CLOEXEC);
-    if (fd < 0 || syscall(SYS_finit_module, fd, "", 0) || close(fd)) {
-        perror("load production module");
+    if (mount("sysfs","/sys","sysfs",0,NULL) ||
+        mount("proc","/proc","proc",0,NULL)) {
+        perror("mount");
         finish(false);
     }
-    bool ok = iw((char *const[]){"iw","phy",NULL}, "Wiphy redox-prod0", NULL);
+    int event = socket(AF_NETLINK,SOCK_DGRAM|SOCK_CLOEXEC,NETLINK_KOBJECT_UEVENT);
+    struct sockaddr_nl addr = {.nl_family=AF_NETLINK,.nl_groups=1};
+    if (event < 0 || bind(event,(void *)&addr,sizeof(addr))) {
+        perror("uevent bind");
+        finish(false);
+    }
+    pid_t loader = fork();
+    if (loader < 0) finish(false);
+    if (!loader) {
+        int fd = open("/production.ko", O_RDONLY | O_CLOEXEC);
+        if (fd < 0 || syscall(SYS_finit_module, fd, "publication_delay_ms=2000", 0) ||
+            close(fd)) {
+            perror("load production module");
+            _exit(1);
+        }
+        _exit(0);
+    }
+    bool ok = phy_event(event,"ACTION=add") &&
+        iw((char *const[]){"iw","phy","redox-prod0","info",NULL},
+           "Wiphy redox-prod0", "redox-unpublished");
+    printf("WIPHY ADD VISIBLE=%d\n",ok);
+    int status;
+    if (waitpid(loader,&status,0) != loader || !WIFEXITED(status) ||
+        WEXITSTATUS(status)) finish(false);
+    ok &= iw((char *const[]){"iw","phy",NULL}, "Wiphy redox-prod0", "redox-unpublished");
     ok &= iw((char *const[]){"iw","dev",NULL}, "Interface lo", "P2P-device");
     ok &= iw((char *const[]){"iw","reg","get",NULL}, "country PL:", NULL);
     ok &= iw((char *const[]){"iw","dev","lo","station","dump",NULL}, "Station 02:00:00:00:00:22", NULL);
@@ -77,5 +141,8 @@ int main(void)
         perror("unload production module");
         ok = false;
     }
+    ok &= phy_event(event,"ACTION=remove");
+    ok &= phy_event(event,NULL);
+    close(event);
     finish(ok);
 }

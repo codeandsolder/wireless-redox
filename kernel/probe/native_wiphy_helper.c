@@ -18,6 +18,7 @@ struct redox_wiphy_identity {
     u8 address[ETH_ALEN];
     u8 mask[ETH_ALEN];
     size_t count;
+    bool announced;
     u8 addresses[][ETH_ALEN];
 };
 
@@ -73,9 +74,22 @@ static const void *initial_namespace(const struct device *dev)
     return &init_net;
 }
 
+/* The generic device_create helper emits KOBJ_ADD inside device_add.
+ * Reserved inventory must not be discovered by userspace hotplug yet.
+ * The class callback is invoked before kobject_uevent marks or broadcasts
+ * the add. No Rust/inventory lock or callback is needed here.
+ */
+static int native_uevent(const struct device *dev, struct kobj_uevent_env *env)
+{
+    const struct redox_wiphy_identity *id = dev_get_drvdata(dev);
+
+    return id && READ_ONCE(id->announced) ? 0 : -EAGAIN;
+}
+
 static struct class native_class = {
     .name = "ieee80211",
     .dev_groups = native_groups,
+    .dev_uevent = native_uevent,
     .ns_type = &net_ns_type_operations,
     .namespace = initial_namespace,
 };
@@ -85,6 +99,7 @@ void wireless_redox_native_wiphy_class_unregister(void);
 int wireless_redox_native_wiphy_register(void *net, struct device *parent,
     u32 index, const char *name, const u8 *address, const u8 *mask,
     const u8 *addresses, size_t count, struct device **out);
+void wireless_redox_native_wiphy_announce(struct device *dev);
 void wireless_redox_native_wiphy_unregister(struct device *dev);
 int wireless_redox_native_wiphy_rename(struct device *dev,
     const char *old_name, const char *new_name);
@@ -134,6 +149,23 @@ int wireless_redox_native_wiphy_register(void *net, struct device *parent,
     }
     *out = dev;
     return 0;
+}
+
+void wireless_redox_native_wiphy_announce(struct device *dev)
+{
+    struct redox_wiphy_identity *id = dev_get_drvdata(dev);
+    int ret;
+
+    /* Serialized by the original projection owner with rename and del.
+     * The native inventory has already committed. Like device_add, a
+     * lossy notification failure cannot roll back a live registration.
+     */
+    if (READ_ONCE(id->announced))
+        return;
+    WRITE_ONCE(id->announced, true);
+    ret = kobject_uevent(&dev->kobj, KOBJ_ADD);
+    if (ret)
+        dev_warn(dev, "native wiphy add event failed: %d\n", ret);
 }
 
 void wireless_redox_native_wiphy_unregister(struct device *dev)
