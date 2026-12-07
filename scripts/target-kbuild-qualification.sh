@@ -101,6 +101,11 @@ wave7_preflight() (
             /^Package: / { active=($2==name); next }
             active && /^Version: / { print $2; exit }
         ' "$tree/tmp/.packageinfo")
+        # OpenWrt rules.mk version_abbrev uses the full source revision
+        # while DUMP is set, and exactly eight characters for real APKs.
+        # Do not accept an arbitrary prefix or a different release.
+        expected=$(printf '%s\n' "$expected" |
+            sed -E 's/~([0-9a-f]{8})[0-9a-f]{32}(-r[0-9]+)$/~\1\2/')
         test "$version" = "$expected"
     done
     # Restrict extraction to the requested top-level info list, never
