@@ -489,6 +489,16 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Producer<'_,
         self.association.with_tx_locked(operation)
     }
 
+    /// Access the original host integrity table under the existing gate.
+    /// The caller can join shared Core before entering the native state.
+    pub(crate) fn integrity<R>(
+        &self,
+        source: ManagementSource,
+        operation: impl FnOnce(&mut Integrity) -> R,
+    ) -> Result<R> {
+        self.association.with_integrity_locked(source, operation)
+    }
+
     /// Rejoin only after the actual programming lease has returned.
     pub(crate) fn refresh_tx_keys(
         &self,
@@ -665,7 +675,14 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         source: ManagementSource,
         operation: impl FnOnce(&mut Integrity) -> R,
     ) -> Result<R> {
-        let _gate = self.gate.lock();
+        self.with_producer(|producer| producer.integrity(source, operation))
+    }
+
+    fn with_integrity_locked<R>(
+        &self,
+        source: ManagementSource,
+        operation: impl FnOnce(&mut Integrity) -> R,
+    ) -> Result<R> {
         let mut state = self.state.lock();
         if !self.admitted(&state) {
             return Err(EPIPE);

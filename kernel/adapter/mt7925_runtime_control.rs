@@ -10,6 +10,8 @@
 pub(crate) mod ingress;
 #[path = "mt7925_runtime_control/integrity.rs"]
 pub(crate) mod integrity;
+#[path = "mt7925_runtime_control/keys.rs"]
+pub(crate) mod keys;
 #[path = "mt7925_runtime_control/service.rs"]
 pub(crate) mod service;
 

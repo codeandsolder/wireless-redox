@@ -1259,6 +1259,36 @@ const fn check_floor(floor: u64, first: PacketNumber) -> Result<(), Error> {
     }
 }
 
+impl<K: AsRef<[u8]>> BipKeys<K> {
+    /// Atomically install or replace a software receive-only integrity key.
+    /// No firmware transaction exists for these keys. Validation, including
+    /// duplicate temporal material in other slots, precedes any mutation.
+    /// An identical reinstall retains the original replay floor and epoch.
+    ///
+    /// # Errors
+    /// Invalid material, a non-RX table, unresolved programming, stale
+    /// material or exhausted generations. Existing keys stay intact.
+    pub fn install_receive_integrity(
+        &mut self,
+        index: u8,
+        algorithm: BipAlgorithm,
+        initial: Option<PacketNumber>,
+        proposed: &mut Option<K>,
+        retired: &mut Option<K>,
+    ) -> Result<Identity, Error> {
+        if !self.receive_only || !self.stable() {
+            return Err(Error::WrongPhase);
+        }
+        match self.stage_inner(index, algorithm, initial, proposed, retired, true)? {
+            Install::Existing(identity) => Ok(identity),
+            Install::Program(operation) => {
+                self.finish_install(operation, Outcome::Accepted)?;
+                Ok(operation.identity())
+            }
+        }
+    }
+}
+
 impl<K: AsRef<[u8]>, A: Suite, const D: usize> KeyTable<K, A, D> {
     /// Stage new material without losing either the proposed owner or a
     /// previously retired key on error. An identical live reinstall is
@@ -1275,6 +1305,18 @@ impl<K: AsRef<[u8]>, A: Suite, const D: usize> KeyTable<K, A, D> {
         initial: Option<PacketNumber>,
         proposed: &mut Option<K>,
         retired: &mut Option<K>,
+    ) -> Result<Install, Error> {
+        self.stage_inner(index, algorithm, initial, proposed, retired, false)
+    }
+
+    fn stage_inner(
+        &mut self,
+        index: u8,
+        algorithm: A,
+        initial: Option<PacketNumber>,
+        proposed: &mut Option<K>,
+        retired: &mut Option<K>,
+        replace_live: bool,
     ) -> Result<Install, Error> {
         let slot = self.index(index)?;
         self.check_other_programming(index)?;
@@ -1307,10 +1349,10 @@ impl<K: AsRef<[u8]>, A: Suite, const D: usize> KeyTable<K, A, D> {
             }
         }
         if let Some(record) = self.slots[slot].as_ref() {
-            if record.phase == Phase::Live {
+            if record.phase == Phase::Live && !replace_live {
                 return Err(Error::RetireRequired);
             }
-            if record.phase != Phase::Retired {
+            if record.phase != Phase::Retired && !(replace_live && record.phase == Phase::Live) {
                 return Err(Error::Busy);
             }
             if retired.is_some() {

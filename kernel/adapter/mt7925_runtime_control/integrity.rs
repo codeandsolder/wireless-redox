@@ -11,7 +11,7 @@ use wireless_mac80211::{
     crypto::Provider,
     pmf,
     rx_fragments::PacketNumber,
-    rx_security::{BipAlgorithm, BipKeys, Identity, Install, Outcome, Scope},
+    rx_security::{BipAlgorithm, BipKeys, Identity, Outcome, Scope, Traffic},
 };
 use wireless_mt7925::{
     management_rx::{Capture, Error as RxError, IntegrityEpochs},
@@ -115,19 +115,24 @@ impl Integrity {
         }
         let mut proposed = Some(key);
         let mut retired = None;
-        let install = self
+        self.keys
+            .install_receive_integrity(index, algorithm, initial, &mut proposed, &mut retired)
+            .map_err(key_error)
+    }
+
+    pub(crate) fn snapshot(&self, index: u8) -> Result<(BipAlgorithm, PacketNumber)> {
+        let epoch = self.keys.epoch(index).ok_or(ENOENT)?;
+        let floor = self
             .keys
-            .stage(index, algorithm, initial, &mut proposed, &mut retired)
-            .map_err(key_error)?;
-        match install {
-            Install::Existing(identity) => Ok(identity),
-            Install::Program(operation) => {
-                self.keys
-                    .finish_install(operation, Outcome::Accepted)
-                    .map_err(key_error)?;
-                Ok(operation.identity())
-            }
-        }
+            .floor(epoch.identity(), Traffic::Management)
+            .map_err(key_error)?
+            .ok_or(EINVAL)?;
+        Ok((epoch.algorithm(), floor))
+    }
+
+    pub(crate) fn remove_index(&mut self, index: u8) -> Result {
+        let identity = self.keys.live(index).ok_or(ENOENT)?;
+        self.remove(identity)
     }
 
     pub(crate) fn remove(&mut self, identity: Identity) -> Result {

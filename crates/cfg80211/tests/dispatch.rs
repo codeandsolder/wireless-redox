@@ -480,6 +480,7 @@ fn key_operations_and_owner_checks() -> TestResult {
         interface: target.interface,
         index: 1,
         peer: Some(PEER),
+        link: None,
         cipher: Some(0x000f_ac04),
         sequence: Some(&[1, 2, 3, 4, 5, 6]),
     };

@@ -154,3 +154,31 @@ routing and close_join on the concrete composite/PCI types. ARM64 cfg80211-
 free Kbuild/modpost passed, stack maxima 2016/1072/1744 B, limit 2048.
 Focused regression: 27 dispatch, 5 MLME replies, 14 production router,
 9 PMF, 10 MT7925 management tests; strict affected Clippy passed.
+
+## Host integrity key commands
+
+The native Device now reserves original checked NEW_KEY, DEL_KEY and
+GET_KEY operations for station RX IGTK/BIGTK. The exact connection,
+activation, physical management binding, link inventory and index are
+retained in KeyRoute. One pending command per interface prevents a delayed
+delete from crossing a subsequent install; connection/interface retirement
+joins that command. Work prepares the real crypto transform outside Core,
+then Port -> association delivery gate -> Core -> native integrity owner
+revalidates and executes the original operation. Completion joins even
+after Port closure. GET_KEY returns the live suite and actual host IPN,
+with the explicit MLO link selector and no key material. No receive-only
+integrity key is programmed into firmware or exposed as a group TX key.
+
+BipKeys::install_receive_integrity supports atomic replacement of a live
+software RX key, without first removing it. Identical live material
+preserves the original generation and replay floor; invalid/duplicate
+material leaves the original slot untouched. The stage operation's
+live-replacement exception is private to the synchronous RX BIP path.
+New material invalidates old deferred captures. Data-key programming still
+uses the existing asynchronous firmware lease path, not this software API.
+
+Qualification: 27 cfg80211 dispatch, 10 PMF, 10 MT7925 management tests;
+strict Clippy for all three crates; cfg80211-free ARM64 Kbuild/modpost
+and stack maxima 2016/1072/1744 B, limit 2048. Logs integrity-command-tests,
+integrity-command-clippy, integrity-command-kbuild-3 and
+integrity-command-stack-3 under the original worker build directory.
