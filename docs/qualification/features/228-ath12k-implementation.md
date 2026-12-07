@@ -63,7 +63,7 @@ public mobile format. Radio policy fields are retained in exact stock order.
 
 PD2 add handler d02efaf0..d02efd10 checks mantissa, duration geometry,
 broadcast interval alignment, and rejects set bit 11 (d02efb30..34).
-Do not infer the command's protection polarity from the contradictory
+Do not infer the command's protection polarity from the
 public comment alone. Both directions require explicitly qualified
 interpretation. PD2 add completion d02efd14..d02efeb0 emits either the
 fixed record alone or one array (tag 18, len 28) containing tag 39c len 24.

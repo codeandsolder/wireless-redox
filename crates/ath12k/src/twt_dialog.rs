@@ -595,7 +595,7 @@ impl Notification {
 
 /// Independently qualified interpretation of bit 11 in each direction.
 ///
-/// Public header comments conflict with the examined firmware's rejection
+/// Public header comments do not explain the examined firmware's rejection
 /// of set bit 11. Do not derive protection from that comment alone.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Protection {

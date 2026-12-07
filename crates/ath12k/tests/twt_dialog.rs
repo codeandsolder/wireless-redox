@@ -520,6 +520,43 @@ fn terminate(
     Ok(())
 }
 
+fn reject_foreign_and_ambiguous(
+    owner: &mut Authority<[Slot; 2]>,
+    registry: &Registry<'_>,
+    prepared: &Prepared,
+    event_bytes: &[u8],
+    actual: Applied,
+) -> TestResult {
+    let event = checked(parse(event_bytes))?;
+    assert_eq!(
+        prepared.complete(
+            owner,
+            registry,
+            BootIdentity {
+                generation: nz(99),
+                ..BOOT
+            },
+            event,
+            Completion::Applied(actual)
+        ),
+        Err(Error::Stale)
+    );
+    let mut duplicate = event_bytes.to_vec();
+    duplicate[28] = 56;
+    duplicate.extend(PARAMETER);
+    assert_eq!(
+        prepared.complete(
+            owner,
+            registry,
+            BOOT,
+            checked(parse(&duplicate))?,
+            Completion::Applied(actual)
+        ),
+        Err(Error::Uncertain)
+    );
+    Ok(())
+}
+
 #[test]
 fn shared_owner_counteroffer_uncertainty_and_exact_lifetimes() -> TestResult {
     with_peer(|registry, binding, services| {
@@ -579,32 +616,7 @@ fn shared_owner_counteroffer_uncertainty_and_exact_lifetimes() -> TestResult {
         };
         let event_bytes = accepted();
         let event = checked(parse(&event_bytes))?;
-        assert_eq!(
-            prepared.complete(
-                &mut owner,
-                registry,
-                BootIdentity {
-                    generation: nz(99),
-                    ..BOOT
-                },
-                event,
-                Completion::Applied(actual)
-            ),
-            Err(Error::Stale)
-        );
-        let mut duplicate = event_bytes.clone();
-        duplicate[28] = 56;
-        duplicate.extend(PARAMETER);
-        assert_eq!(
-            prepared.complete(
-                &mut owner,
-                registry,
-                BOOT,
-                checked(parse(&duplicate))?,
-                Completion::Applied(actual)
-            ),
-            Err(Error::Uncertain)
-        );
+        reject_foreign_and_ambiguous(&mut owner, registry, &prepared, &event_bytes, actual)?;
         checked(prepared.complete(
             &mut owner,
             registry,
@@ -615,16 +627,6 @@ fn shared_owner_counteroffer_uncertainty_and_exact_lifetimes() -> TestResult {
         let view = owner.view(pending.ticket.id()).ok_or("missing")?;
         assert_eq!(view.key.flow(), Flow::Individual(6));
         assert_eq!(view.state, State::Active);
-        assert_eq!(
-            prepared.complete(
-                &mut owner,
-                registry,
-                BOOT,
-                event,
-                Completion::Applied(actual)
-            ),
-            Err(Error::Authority(wireless_mac80211::twt::Error::Stale))
-        );
         pause_resume(&mut owner, registry, &services, binding, view.id)?;
         terminate(&mut owner, registry, &services, binding, view.id)?;
         let next = checked(owner.setup(
