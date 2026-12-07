@@ -6,7 +6,7 @@ use wireless_cfg80211::{
     regulatory as rf,
     runtime::{
         connection::Transport,
-        scan::{Plan, Runtime, Slot},
+        scan::{Batch, Plan, Runtime, Slot},
     },
 };
 use wireless_ieee80211::channel::{Band, Channel};
@@ -35,6 +35,7 @@ const CHANNELS: [rf::RadioChannel; 3] = [
             band: Band::Ghz2,
             number: 1,
         },
+        features: rf::RadioFeatures::CCK.union(rf::RadioFeatures::RADAR),
         ..CHANNEL
     },
     rf::RadioChannel {
@@ -335,6 +336,65 @@ fn passive_and_unrequested_channels_and_closed_activation_cannot_emit() -> TestR
     checked(lane.release_after_drain(&mut owner, permit, None, 4))?;
     checked(lane.complete(ticket, true))?;
     checked(lane.notified(ticket))?;
+    Ok(())
+}
+
+#[test]
+fn multi_waveform_batch_rolls_back_and_retains_interface_until_notification() -> TestResult {
+    let mut inventory = authority()?;
+    let mut reg = inventory.registry();
+    let target = setup(&mut reg, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let mut lane: Scan = checked(Runtime::new(
+        target.id().wiphy(),
+        vec![Slot::default(), Slot::default()],
+    ))?;
+    let ticket = checked(lane.begin(&reg, &mut Some(plan(&reg, &frontend, true)?)))?;
+    checked(lane.submitted(ticket))?;
+    let mut physical = radio(NS)?;
+    let mut owner = physical.owner();
+    let ofdm = request(CHANNELS[1].channel, true)?;
+    let cck = rf::Request {
+        phy: rf::Phy::Cck,
+        ..ofdm
+    };
+    let mut batch = Batch::<2>::new(ticket);
+    let invalid = rf::Request { power: None, ..cck };
+    assert_eq!(
+        lane.reserve_batch(&reg, &mut owner, &mut batch, &[ofdm, invalid], 1),
+        Err(Error::PERMISSION)
+    );
+    assert!(batch.drained());
+    assert!(owner.drained());
+    checked(lane.reserve_batch(&reg, &mut owner, &mut batch, &[ofdm, cck], 2))?;
+    let original = checked(
+        batch
+            .permits()
+            .map(|permit| lane.grant(permit).copied())
+            .collect::<Result<Vec<_>, _>>(),
+    )?;
+    assert_eq!(original.len(), 2);
+    assert_eq!(
+        lane.validate_batch(&reg, &mut owner, &batch, &original[..1], 3),
+        Err(Error::STALE)
+    );
+    checked(lane.validate_batch(&reg, &mut owner, &batch, &original, 3))?;
+    checked(reg.stop(target.activation.ok_or("activation")?))?;
+    assert_eq!(lane.abort_interface(target.id()), Some(ticket));
+    assert!(lane.references(target.id()));
+    assert!(!lane.running(ticket));
+    assert!(
+        lane.validate_batch(&reg, &mut owner, &batch, &original, 3)
+            .is_err()
+    );
+    assert_eq!(lane.complete(ticket, true), Err(Error::BUSY));
+    checked(lane.release_batch(&mut owner, &mut batch, 4))?;
+    assert!(batch.drained());
+    assert!(owner.drained());
+    checked(lane.complete(ticket, true))?;
+    assert!(lane.references(target.id()));
+    assert!(checked(lane.notified(ticket))?.aborted);
+    assert!(!lane.references(target.id()));
     Ok(())
 }
 

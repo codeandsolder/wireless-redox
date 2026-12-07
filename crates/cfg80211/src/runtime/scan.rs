@@ -11,7 +11,7 @@ use crate::{
         self, Error, Operation, Policy, Result, Target, owners,
         replies::{self, Encoding, Event, ScanEvent},
     },
-    inventory::{ProfileSource, Registry, WiphyId},
+    inventory::{InterfaceId, ProfileSource, Registry, WiphyId},
     nl80211::{
         decoder::{INDEX_LEN, RequestHeader},
         uapi,
@@ -147,6 +147,18 @@ impl<B: AsRef<[u8]>, F: AsRef<[u32]> + AsMut<[u32]>> Plan<B, F> {
         &self.frequencies.as_ref()[..self.count]
     }
 
+    /// Exact requesting interface and activation, retained through abort.
+    #[must_use = "route the original request rather than resolving a new interface"]
+    pub const fn target(&self) -> Target {
+        self.target
+    }
+
+    /// Whether this request permits probe transmissions at all.
+    #[must_use = "never transmit on a passive scan"]
+    pub const fn passive(&self) -> bool {
+        self.passive
+    }
+
     /// Return the original allocations after the scan and notification drain.
     #[must_use = "retire the original scan request resources"]
     pub fn into_resources(self) -> (B, F) {
@@ -186,6 +198,45 @@ pub struct Permit {
     scan: scan::Ticket,
     ticket: rf::Ticket,
     index: usize,
+}
+
+/// Retained RF permits for one physical scan tuning context.
+///
+/// A firmware-selected waveform can require several independent grants.
+/// The batch holds every such permit until real physical drainage; a
+/// failed private reservation rolls back the entire unpublished prefix.
+#[derive(Debug)]
+pub struct Batch<const N: usize> {
+    ticket: scan::Ticket,
+    permits: [Option<Permit>; N],
+}
+
+impl<const N: usize> Batch<N> {
+    /// Vacant batch bound to the exact original host scan.
+    #[must_use = "retain the batch until all original permits drain"]
+    pub const fn new(ticket: scan::Ticket) -> Self {
+        Self {
+            ticket,
+            permits: [None; N],
+        }
+    }
+
+    /// Original host scan identity.
+    #[must_use = "qualify the batch against its original scan"]
+    pub const fn ticket(&self) -> scan::Ticket {
+        self.ticket
+    }
+
+    /// Original physical permits, including any retained rollback prefix.
+    pub fn permits(&self) -> impl Iterator<Item = Permit> + '_ {
+        self.permits.iter().flatten().copied()
+    }
+
+    /// Whether all original physical permits have joined.
+    #[must_use = "never discard a batch with retained permits"]
+    pub fn drained(&self) -> bool {
+        self.permits.iter().all(Option::is_none)
+    }
 }
 
 /// Caller-allocated slot retaining the original RF producer configuration.
@@ -346,6 +397,109 @@ impl<B: AsRef<[u8]>, F: AsRef<[u32]> + AsMut<[u32]>, G: DerefMut<Target = [Slot]
         Ok(permit)
     }
 
+    /// Reserve every waveform required by one exact physical context.
+    ///
+    /// The caller retains the original batch on error. A rejected
+    /// waveform releases the already reserved, definitely unpublished
+    /// prefix; a failed rollback leaves its exact permit in the batch.
+    /// No new hardware operation may use an incomplete batch.
+    ///
+    /// # Errors
+    /// Inconsistent geometry, insufficient storage, denied grant or
+    /// failed release of an unpublished prefix.
+    pub fn reserve_batch<P: ProfileSource, R: rf::PolicyProvider, const N: usize>(
+        &mut self,
+        registry: &Registry<'_, P>,
+        owner: &mut rf::Owner<'_, R>,
+        batch: &mut Batch<N>,
+        requests: &[rf::Request],
+        now: u64,
+    ) -> Result<()> {
+        let first = requests.first().ok_or(Error::INVALID)?;
+        if !batch.drained() {
+            return Err(Error::BUSY);
+        }
+        if requests.len() > N
+            || self
+                .grants
+                .iter()
+                .filter(|slot| slot.owner.is_none())
+                .count()
+                < requests.len()
+        {
+            return Err(Error::NO_SPACE);
+        }
+        if requests.iter().enumerate().any(|(i, request)| {
+            request.channel != first.channel
+                || request.operation != first.operation
+                || requests[..i].iter().any(|other| other.phy == request.phy)
+        }) {
+            return Err(Error::INVALID);
+        }
+        for (i, request) in requests.iter().copied().enumerate() {
+            match self.reserve(registry, owner, batch.ticket, request, now) {
+                Ok(permit) => batch.permits[i] = Some(permit),
+                Err(error) => {
+                    self.release_batch(owner, batch, now)?;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Revalidate the exact copied firmware input while holding the
+    /// original shared admission through physical command publication.
+    ///
+    /// # Errors
+    /// Missing, altered, canceled, expired or foreign grant.
+    pub fn validate_batch<P: ProfileSource, R: rf::PolicyProvider, const N: usize>(
+        &self,
+        registry: &Registry<'_, P>,
+        owner: &mut rf::Owner<'_, R>,
+        batch: &Batch<N>,
+        original: &[rf::Grant],
+        now: u64,
+    ) -> Result<()> {
+        if original.is_empty() || batch.permits().count() != original.len() {
+            return Err(Error::STALE);
+        }
+        for (permit, grant) in batch.permits().zip(original) {
+            if self.grant(permit)? != grant {
+                return Err(Error::STALE);
+            }
+            self.validate(
+                registry,
+                owner,
+                permit,
+                matches!(grant.request.operation, rf::Operation::Initiate(_)),
+                now,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Release each original physical permit after its actual drain.
+    /// For an unpublished batch, no physical producer was ever admitted.
+    /// A failed release preserves remaining permit identities for retry.
+    ///
+    /// # Errors
+    /// Stale or foreign batch, or rejected physical drain.
+    pub fn release_batch<R: rf::PolicyProvider, const N: usize>(
+        &mut self,
+        owner: &mut rf::Owner<'_, R>,
+        batch: &mut Batch<N>,
+        now: u64,
+    ) -> Result<()> {
+        for slot in &mut batch.permits {
+            if let Some(permit) = *slot {
+                self.release_after_drain(owner, permit, None, now)?;
+                *slot = None;
+            }
+        }
+        Ok(())
+    }
+
     /// Original physical constraints to program, not live authorization.
     ///
     /// # Errors
@@ -414,6 +568,25 @@ impl<B: AsRef<[u8]>, F: AsRef<[u32]> + AsMut<[u32]>, G: DerefMut<Target = [Slot]
     /// No matching scan.
     pub fn abort(&mut self, target: Target) -> Result<Option<scan::Ticket>> {
         self.lane.abort(target)
+    }
+
+    /// Revoke the original producer even after netdev-down removes live
+    /// lookup for its previously accepted activation.
+    #[must_use = "wake the exact original scan producer"]
+    pub fn abort_interface(&mut self, interface: InterfaceId) -> Option<scan::Ticket> {
+        self.lane.abort_interface(interface)
+    }
+
+    /// Whether the original interface still owns scan or terminal work.
+    #[must_use = "join scan ownership before retiring the interface"]
+    pub fn references(&self, interface: InterfaceId) -> bool {
+        self.lane.references(interface)
+    }
+
+    /// Whether new physical work for this original scan is still admitted.
+    #[must_use = "do not reserve new physical batches after cancellation"]
+    pub fn running(&self, ticket: scan::Ticket) -> bool {
+        self.submitted == Some(ticket) && self.lane.running(ticket)
     }
 
     /// Close all new admission before joining the real scan worker.
