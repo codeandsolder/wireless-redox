@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+use core::num::{NonZeroU16, NonZeroU64};
+use wireless_ath12k::{
+    clock_telemetry::{
+        Binding, Error, Interpretation, MloOffset, OffsetEncoding, OffsetSense, PacketBinding,
+        Selector,
+    },
+    transport::{BootIdentity, Radio as Ingress},
+};
+use wireless_mac80211::{
+    clock_correlation::{Boundary, Class, CrossTime, Direction, Domain, Radio},
+    telemetry::{Clock, Stamp},
+};
+
+// Independent byte fixture: pdev 2, chip 5, MAC 320 MHz, reserved bits set.
+// The offset is -5 us only under the explicitly selected signed interpretation.
+const REPORT: [u8; 32] = [
+    0x28, 0x16, 0x28, 0xa0, 0x03, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xfb, 0xff, 0xff,
+    0xff, 0xef, 0xbe, 0xad, 0xde, 0x34, 0x12, 0xab, 0xfe, 0x67, 0x45, 0xe3, 0xff,
+];
+
+const fn nz(value: u64) -> NonZeroU64 {
+    match NonZeroU64::new(value) {
+        Some(value) => value,
+        None => unreachable!(),
+    }
+}
+
+const fn ingress() -> Ingress {
+    Ingress {
+        boot: BootIdentity {
+            device: nz(1),
+            generation: nz(2),
+        },
+        firmware_pdev: 2,
+    }
+}
+
+const fn radio() -> Radio {
+    Radio {
+        device: nz(10),
+        radio: nz(11),
+    }
+}
+
+const fn domains() -> (Domain, Domain) {
+    (
+        Domain {
+            clock: Clock {
+                domain: nz(20),
+                hz: nz(1_000_000),
+            },
+            class: Class::WlanGlobal(radio().device),
+        },
+        Domain {
+            clock: Clock {
+                domain: nz(21),
+                hz: nz(1_000_000),
+            },
+            class: Class::Tsf {
+                radio: radio(),
+                link: None,
+            },
+        },
+    )
+}
+
+const fn frequency() -> NonZeroU16 {
+    match NonZeroU16::new(320) {
+        Some(value) => value,
+        None => unreachable!(),
+    }
+}
+
+fn binding() -> Binding {
+    let (global, local) = domains();
+    Binding::new(ingress(), 5, frequency(), radio(), global, local)
+        .unwrap_or_else(|_| unreachable!())
+}
+
+const fn interpretation() -> Interpretation {
+    Interpretation {
+        encoding: OffsetEncoding::TwosComplement,
+        sense: OffsetSense::LocalMinusGlobal,
+        adjustment_ns: 125,
+        uncertainty_ns: 375,
+    }
+}
+
+#[test]
+fn exact_wire_order_and_raw_fields() {
+    let report = MloOffset::parse(&REPORT).unwrap();
+    assert_eq!(report.selector(), Selector { pdev: 2, chip: 5 });
+    assert_eq!(report.mac_frequency_mhz(), 320);
+    assert_eq!(report.sync_global_us(), 3);
+    assert_eq!(report.offset_us_bits(), u64::MAX - 4);
+    assert_eq!(report.offset_clocks_bits(), 0xdead_beef);
+    assert_eq!(report.compensation_us_bits(), 0x1234);
+    assert_eq!(report.compensation_clocks_bits(), 0x2ab);
+    assert_eq!(report.compensation_timer(), 0x23_4567);
+    assert_eq!(report.words()[0], 0xa028_1628);
+    assert_eq!(report.words()[6..], [0xfeab_1234, 0xffe3_4567]);
+
+    let mut bytes = REPORT;
+    bytes[4..20].copy_from_slice(&[
+        0x78, 0x56, 0x34, 0x12, 0xef, 0xcd, 0xab, 0x90, 0x67, 0x45, 0x23, 0x01, 0xef, 0xcd, 0xab,
+        0x89,
+    ]);
+    let report = MloOffset::parse(&bytes).unwrap();
+    assert_eq!(report.sync_global_us(), 0x90ab_cdef_1234_5678);
+    assert_eq!(report.offset_us_bits(), 0x0123_4567_89ab_cdef);
+}
+
+#[test]
+fn malformed_messages_and_unqualified_identity() {
+    for len in 0..REPORT.len() {
+        assert_eq!(MloOffset::parse(&REPORT[..len]), Err(Error::Length));
+    }
+    let mut oversized = REPORT.to_vec();
+    oversized.push(0);
+    assert_eq!(MloOffset::parse(&oversized), Err(Error::Length));
+    let mut bytes = REPORT;
+    bytes[0] = 0x29;
+    assert_eq!(MloOffset::parse(&bytes), Err(Error::Message));
+
+    let b = binding();
+    for (index, bit) in [(1, 1), (1, 4), (1, 0x20), (2, 1)] {
+        let mut bytes = REPORT;
+        bytes[index] ^= bit;
+        let report = MloOffset::parse(&bytes).unwrap();
+        assert_eq!(
+            b.observe(ingress(), report, interpretation()),
+            Err(Error::Identity)
+        );
+    }
+    let mut zero_frequency = REPORT;
+    zero_frequency[1] &= 0x1f;
+    zero_frequency[2] = 0;
+    zero_frequency[3] &= 0xe0;
+    let report = MloOffset::parse(&zero_frequency).unwrap();
+    assert_eq!(report.mac_frequency_mhz(), 0);
+    assert_eq!(
+        b.observe(ingress(), report, interpretation()),
+        Err(Error::Identity)
+    );
+    let stale = Ingress {
+        boot: BootIdentity {
+            generation: nz(3),
+            ..ingress().boot
+        },
+        ..ingress()
+    };
+    assert_eq!(
+        b.observe(stale, MloOffset::parse(&REPORT).unwrap(), interpretation()),
+        Err(Error::Identity)
+    );
+}
+
+#[test]
+fn qualified_signed_offset_wrap_and_error_bounds() {
+    let report = MloOffset::parse(&REPORT).unwrap();
+    let observation = binding()
+        .observe(ingress(), report, interpretation())
+        .unwrap();
+    assert_eq!(observation.report, report);
+    assert_eq!(observation.ingress, ingress());
+    assert_eq!(observation.pair.source(), domains().0);
+    assert_eq!(observation.pair.target(), domains().1);
+    assert_eq!(observation.sample.source.anchor().ticks, 3);
+    assert_eq!(observation.sample.target.anchor().ticks, u64::MAX - 1);
+    assert_eq!(observation.sample.target.ns().lower(), -250);
+    assert_eq!(observation.sample.target.ns().upper(), 500);
+    let bounds = observation.sample.target.tick_bounds().unwrap();
+    assert_eq!(bounds.map(|stamp| stamp.ticks), [u64::MAX - 2, u64::MAX]);
+
+    let inverse = Interpretation {
+        sense: OffsetSense::GlobalMinusLocal,
+        ..interpretation()
+    };
+    let observation = binding().observe(ingress(), report, inverse).unwrap();
+    assert_eq!(observation.sample.target.anchor().ticks, 8);
+    let unsigned = Interpretation {
+        encoding: OffsetEncoding::Unsigned,
+        ..interpretation()
+    };
+    assert_eq!(
+        binding().observe(ingress(), report, unsigned),
+        Err(Error::Offset)
+    );
+
+    let mut positive = REPORT;
+    positive[12..20].copy_from_slice(&[0, 0, 0, 0, 7, 0, 0, 0]);
+    let positive = MloOffset::parse(&positive).unwrap();
+    assert_eq!(
+        binding()
+            .observe(ingress(), positive, unsigned)
+            .unwrap()
+            .sample
+            .target
+            .anchor()
+            .ticks,
+        10
+    );
+
+    let mut half = REPORT;
+    half[12..20].copy_from_slice(&[0, 0, 0, 0x80, 0, 0, 0, 0]);
+    let half = MloOffset::parse(&half).unwrap();
+    for encoding in [OffsetEncoding::Unsigned, OffsetEncoding::TwosComplement] {
+        assert_eq!(
+            binding().observe(
+                ingress(),
+                half,
+                Interpretation {
+                    encoding,
+                    ..interpretation()
+                }
+            ),
+            Err(Error::Offset)
+        );
+    }
+}
+
+#[test]
+fn binding_rejects_foreign_clocks_and_invalid_routing() {
+    let (global, local) = domains();
+    for invalid in [
+        Domain {
+            class: Class::WlanGlobal(nz(99)),
+            ..global
+        },
+        Domain {
+            class: Class::HostMonotonic(nz(10)),
+            ..global
+        },
+        Domain {
+            clock: Clock {
+                hz: nz(320_000_000),
+                ..global.clock
+            },
+            ..global
+        },
+    ] {
+        assert_eq!(
+            Binding::new(ingress(), 5, frequency(), radio(), invalid, local),
+            Err(Error::Clock)
+        );
+    }
+    let foreign = Radio {
+        radio: nz(99),
+        ..radio()
+    };
+    let invalid = Domain {
+        class: Class::Tsf {
+            radio: foreign,
+            link: None,
+        },
+        ..local
+    };
+    assert_eq!(
+        Binding::new(ingress(), 5, frequency(), radio(), global, invalid),
+        Err(Error::Clock)
+    );
+    assert!(matches!(
+        Binding::new(
+            ingress(),
+            5,
+            frequency(),
+            radio(),
+            global,
+            Domain {
+                clock: global.clock,
+                ..local
+            }
+        ),
+        Err(Error::Correlation(_))
+    ));
+    assert_eq!(
+        Binding::new(ingress(), 8, frequency(), radio(), global, local),
+        Err(Error::Identity)
+    );
+    assert_eq!(
+        Binding::new(
+            Ingress {
+                firmware_pdev: 4,
+                ..ingress()
+            },
+            5,
+            frequency(),
+            radio(),
+            global,
+            local
+        ),
+        Err(Error::Identity)
+    );
+}
+
+#[test]
+fn packet_timestamp_retains_hardware_clock_boundary_and_boot() {
+    let domain = Domain {
+        clock: Clock {
+            domain: nz(32),
+            hz: nz(320_000_000),
+        },
+        class: Class::PacketCounter {
+            radio: radio(),
+            counter: nz(33),
+        },
+    };
+    let b = PacketBinding::new(ingress(), radio(), domain).unwrap();
+    let time = CrossTime::around(
+        Stamp {
+            clock: domain.clock,
+            ticks: 42,
+        },
+        -3,
+        5,
+    );
+    for direction in [Direction::Tx, Direction::Rx] {
+        let timestamp = b
+            .qualify(ingress(), direction, Boundary::Unknown, time)
+            .unwrap();
+        assert_eq!(timestamp.direction(), direction);
+        assert_eq!(timestamp.boundary(), Boundary::Unknown);
+        assert_eq!(timestamp.radio(), radio());
+        assert_eq!(timestamp.domain(), domain);
+        assert_eq!(timestamp.time(), time);
+    }
+    let stale = Ingress {
+        boot: BootIdentity {
+            generation: nz(3),
+            ..ingress().boot
+        },
+        ..ingress()
+    };
+    assert_eq!(
+        b.qualify(stale, Direction::Rx, Boundary::PhyStart, time),
+        Err(Error::Identity)
+    );
+    let other_time = CrossTime::point(Stamp {
+        clock: domains().0.clock,
+        ticks: 42,
+    });
+    assert!(
+        b.qualify(ingress(), Direction::Rx, Boundary::PhyStart, other_time)
+            .is_err()
+    );
+    let host = Domain {
+        class: Class::HostMonotonic(nz(10)),
+        ..domain
+    };
+    assert!(PacketBinding::new(ingress(), radio(), host).is_err());
+}

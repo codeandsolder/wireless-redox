@@ -13,6 +13,7 @@ pub mod ce_owner;
 pub mod ce_profile;
 pub mod ce_refill;
 pub mod ce_wire;
+pub mod clock_telemetry;
 pub mod cookie;
 pub mod cookie_hw;
 pub mod cookie_pool;
