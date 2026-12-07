@@ -39,6 +39,8 @@ pub enum Error {
     Threshold,
     /// The enforced physical power would exceed the permitted bound.
     Power,
+    /// Incorrect stage, stale receipt or an ambiguous publication.
+    Transition,
     /// The original shared regulatory/spatial-reuse authority denied the setting.
     Authority(sr::Error),
 }
@@ -85,25 +87,16 @@ pub struct Profile {
     pub vdev: VdevAbi,
     /// Actual threshold parameter units.
     pub threshold: ThresholdAbi,
-    /// Exact target PDEV parameter ID (not the vendor host enum).
-    pub threshold_parameter: ThresholdParameter,
 }
 
-/// Target WMI PDEV parameter identifier.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ThresholdParameter {
-    /// Pinned backports 7.2 parameter 0xbc.
-    Backports,
-    /// Independently qualified target firmware parameter 0xbb.
-    Legacy,
-}
-
-impl ThresholdParameter {
-    const fn id(self) -> u32 {
-        match self {
-            Self::Backports => 0xbc,
-            Self::Legacy => 0xbb,
+impl Profile {
+    pub(crate) fn validate(self, services: &Services) -> Result<(), Error> {
+        if !services.contains(OBSS_SERVICE)
+            || services.contains(SRG_SERVICE) != matches!(self.threshold, ThresholdAbi::AbsoluteDbm)
+        {
+            return Err(Error::Unsupported);
         }
+        Ok(())
     }
 }
 
@@ -283,7 +276,11 @@ pub fn threshold(profile: Profile, radio: Radio, setting: Setting) -> Result<Fra
             let number = match profile.threshold {
                 ThresholdAbi::AbsoluteDbm => dbm(offset),
                 ThresholdAbi::NoiseRelative { noise_floor_dbm } => {
-                    dbm(offset) - i32::from(noise_floor_dbm)
+                    let relative = dbm(offset) - i32::from(noise_floor_dbm);
+                    if relative < 0 {
+                        return Err(Error::Threshold);
+                    }
+                    relative
                 }
             };
             i8::try_from(number)
@@ -303,13 +300,11 @@ pub fn threshold(profile: Profile, radio: Radio, setting: Setting) -> Result<Fra
             value |= 1 << 29;
         }
     }
-    Ok(Frame::words(&[
-        0x4003,
-        0x0052_000c,
-        radio.firmware_pdev,
-        profile.threshold_parameter.id(),
-        value,
-    ]))
+    Ok(pdev_param(radio, 0xbc, value))
+}
+
+fn pdev_param(radio: Radio, parameter: u32, value: u32) -> Frame {
+    Frame::words(&[0x4003, 0x0052_000c, radio.firmware_pdev, parameter, value])
 }
 
 /// The live firmware/RF join obtained from existing owners, not bare IDs.
@@ -357,13 +352,7 @@ pub struct Context<'a> {
 
 impl Context<'_> {
     fn capability(self) -> Result<(), Error> {
-        if !self.services.contains(OBSS_SERVICE)
-            || self.services.contains(SRG_SERVICE)
-                != matches!(self.profile.threshold, ThresholdAbi::AbsoluteDbm)
-        {
-            return Err(Error::Unsupported);
-        }
-        Ok(())
+        self.profile.validate(self.services)
     }
 
     fn budget<P: PolicyProvider>(
@@ -397,8 +386,12 @@ impl Context<'_> {
 #[derive(Debug)]
 pub struct RadioProgram {
     radio: Radio,
+    profile: Profile,
+    setting: Setting,
+    requested_maps: Maps,
     disable: Frame,
     maps: Option<[Frame; 6]>,
+    controls: [Frame; 2],
     enable: Frame,
 }
 
@@ -409,11 +402,12 @@ impl RadioProgram {
         self.radio
     }
 
-    /// Disable, map updates, then final threshold. This order must not be
+    /// Disable, map updates, control parameters, then final threshold. This order must not be
     /// reordered or interpreted as an acknowledgement.
     pub fn frames(&self) -> impl Iterator<Item = &Frame> {
         core::iter::once(&self.disable)
             .chain(self.maps.iter().flatten())
+            .chain(self.controls.iter())
             .chain(core::iter::once(&self.enable))
     }
 }
@@ -441,7 +435,19 @@ pub fn authorize_radio<P: PolicyProvider>(
     if !srg && (setting.srg.is_some() || maps != Maps::default()) {
         return Err(Error::Unsupported);
     }
+    let value15 = links[0]
+        .advertisement
+        .parameters
+        .is_some_and(|p| p.control().value15_allowed());
     for (index, link) in links.iter().enumerate() {
+        if link
+            .advertisement
+            .parameters
+            .is_some_and(|p| p.control().value15_allowed())
+            != value15
+        {
+            return Err(Error::Bitmap);
+        }
         if links[..index].iter().any(|other| {
             other.binding.target.vdev == link.binding.target.vdev
                 || other.binding.scope == link.binding.scope
@@ -460,8 +466,15 @@ pub fn authorize_radio<P: PolicyProvider>(
     let radio = context.radio;
     Ok(RadioProgram {
         radio,
+        profile: context.profile,
+        setting,
+        requested_maps: maps,
         disable: threshold(context.profile, radio, Setting::OFF)?,
         maps: srg.then(|| maps.commands(radio)),
+        controls: [
+            pdev_param(radio, 0xbe, if setting.active() { 0xf } else { 0 }),
+            pdev_param(radio, 0xc6, u32::from(value15)),
+        ],
         enable: threshold(context.profile, radio, setting)?,
     })
 }
@@ -472,13 +485,13 @@ pub fn authorize_radio<P: PolicyProvider>(
 /// The actual firmware's enabled classes must be independently qualified.
 /// # Errors
 /// Stale evidence, unsupported offsets/classes, infeasible or unenforced power.
-pub fn authorize_vdev<P: PolicyProvider>(
+pub fn authorize_vdev<'a, P: PolicyProvider>(
     owner: &mut Owner<'_, P>,
-    context: Context<'_>,
+    context: Context<'a>,
     link: &Link,
     setting: Setting,
     range: Range,
-) -> Result<Frame, Error> {
+) -> Result<AuthorizedCommand<'a>, Error> {
     context.capability()?;
     if !setting.active() || (setting.srg.is_some() && !context.services.contains(SRG_SERVICE)) {
         return Err(Error::Unsupported);
@@ -498,9 +511,294 @@ pub fn authorize_vdev<P: PolicyProvider>(
             }
         }
     }
-    Ok(vdev_range(
-        context.profile.vdev,
-        link.binding.target,
-        Some(range),
-    ))
+    Ok(AuthorizedCommand {
+        radio: context.radio,
+        profile: context.profile,
+        frame: vdev_range(context.profile.vdev, link.binding.target, Some(range)),
+        target: Some(link.binding.target),
+        cohort: context.live,
+        rf: true,
+        ticket: None,
+    })
+}
+
+/// Original transaction/stage and attempt; a cancelled attempt is never reused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StageTicket {
+    radio: Radio,
+    generation: NonZeroU64,
+    attempt: NonZeroU64,
+    index: u8,
+}
+
+/// Authorized command for the typed HTC admission path.
+///
+/// Private fields prevent constructing one from an arbitrary wire codec.
+/// The physical owner must keep the original RF and power evidence current
+/// through CE publication; these bytes do not acknowledge hardware application.
+#[derive(Debug, Eq, PartialEq)]
+pub struct AuthorizedCommand<'a> {
+    pub(crate) radio: Radio,
+    pub(crate) profile: Profile,
+    pub(crate) frame: Frame,
+    pub(crate) target: Option<VifTarget>,
+    pub(crate) cohort: &'a [Binding],
+    pub(crate) rf: bool,
+    pub(crate) ticket: Option<StageTicket>,
+}
+
+impl AuthorizedCommand<'_> {
+    /// Exact immutable encoded bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.frame.as_bytes()
+    }
+
+    pub(crate) const fn into_frame(self) -> Frame {
+        self.frame
+    }
+
+    /// Original ordered-program attempt, if this belongs to a PDEV update.
+    #[must_use]
+    pub const fn ticket(&self) -> Option<StageTicket> {
+        self.ticket
+    }
+}
+
+/// Disable a radio even after its previous RF authorization expired.
+/// # Errors
+/// Missing service or incompatible profile.
+pub fn disable_radio(context: Context<'_>) -> Result<AuthorizedCommand<'_>, Error> {
+    context.capability()?;
+    Ok(AuthorizedCommand {
+        radio: context.radio,
+        profile: context.profile,
+        frame: threshold(context.profile, context.radio, Setting::OFF)?,
+        target: None,
+        cohort: &[],
+        rf: false,
+        ticket: None,
+    })
+}
+
+/// Disable a VDEV after expiry or revocation; the transport checks its exact incarnation.
+/// # Errors
+/// Wrong physical radio, missing service or incompatible profile.
+pub fn disable_vdev(
+    context: Context<'_>,
+    target: VifTarget,
+) -> Result<AuthorizedCommand<'_>, Error> {
+    context.capability()?;
+    if target.radio != context.radio {
+        return Err(Error::Identity);
+    }
+    Ok(AuthorizedCommand {
+        radio: context.radio,
+        profile: context.profile,
+        frame: vdev_range(context.profile.vdev, target, None),
+        target: Some(target),
+        cohort: &[],
+        rf: false,
+        ticket: None,
+    })
+}
+
+/// State of the physical owner's ordered radio update.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UpdateState {
+    /// Next command may be prepared.
+    Ready,
+    /// Command reserved, not yet published.
+    Prepared,
+    /// Published; ordered processing must be established before advancing.
+    Awaiting,
+    /// Entire sequence has been ordered, not necessarily physically confirmed.
+    Complete,
+    /// Ambiguous command or lost ordering; disable/fence/recover before retry.
+    Faulted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Progress {
+    Ready(u8),
+    Prepared(StageTicket),
+    Awaiting(StageTicket),
+    Complete,
+    Faulted,
+}
+
+/// Serialized ordered update owned alongside the real radio/power owner.
+///
+/// Only the original stage receipt can advance the sequence. A fresh grant
+/// and complete current cohort are checked for every non-disable command;
+/// the final enable is never prepared before the prior commands are ordered.
+#[derive(Debug)]
+pub struct RadioUpdate {
+    radio: Radio,
+    profile: Profile,
+    setting: Setting,
+    maps: Maps,
+    controls: [Frame; 2],
+    generation: NonZeroU64,
+    attempt: u64,
+    progress: Progress,
+}
+
+impl RadioUpdate {
+    /// Start a transaction from an authorized preview. The physical owner
+    /// assigns a never-reused generation for this radio boot.
+    #[must_use]
+    pub const fn new(program: &RadioProgram, generation: NonZeroU64) -> Self {
+        Self {
+            radio: program.radio,
+            profile: program.profile,
+            setting: program.setting,
+            maps: program.requested_maps,
+            controls: program.controls,
+            generation,
+            attempt: 0,
+            progress: Progress::Ready(0),
+        }
+    }
+
+    /// Current ordering state, independent of actual applied RF settings.
+    #[must_use]
+    pub const fn state(&self) -> UpdateState {
+        match self.progress {
+            Progress::Ready(_) => UpdateState::Ready,
+            Progress::Prepared(_) => UpdateState::Prepared,
+            Progress::Awaiting(_) => UpdateState::Awaiting,
+            Progress::Complete => UpdateState::Complete,
+            Progress::Faulted => UpdateState::Faulted,
+        }
+    }
+
+    /// Prepare exactly the next stage against the current owners.
+    ///
+    /// The caller serializes the physical radio update and retains the
+    /// applicable power/TX fence through publication and ordered processing.
+    /// # Errors
+    /// Stale radio/profile, illegal state, expired evidence or invalid policy.
+    pub fn prepare<'a, P: PolicyProvider>(
+        &'a mut self,
+        owner: &mut Owner<'_, P>,
+        context: Context<'a>,
+        links: &[Link],
+    ) -> Result<AuthorizedCommand<'a>, Error> {
+        let Progress::Ready(index) = self.progress else {
+            return Err(Error::Transition);
+        };
+        if context.radio != self.radio || context.profile != self.profile {
+            return Err(Error::Identity);
+        }
+        let mut command = if index == 0 {
+            disable_radio(context)?
+        } else {
+            let program = authorize_radio(owner, context, links, self.setting, self.maps)?;
+            if program.controls != self.controls {
+                return Err(Error::Identity);
+            }
+            let frame = *program
+                .frames()
+                .nth(usize::from(index))
+                .ok_or(Error::Transition)?;
+            AuthorizedCommand {
+                radio: self.radio,
+                profile: self.profile,
+                frame,
+                target: None,
+                cohort: context.live,
+                rf: true,
+                ticket: None,
+            }
+        };
+        let attempt = self
+            .attempt
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Transition)?;
+        let ticket = StageTicket {
+            radio: self.radio,
+            generation: self.generation,
+            attempt,
+            index,
+        };
+        self.attempt = attempt.get();
+        self.progress = Progress::Prepared(ticket);
+        command.ticket = Some(ticket);
+        Ok(command)
+    }
+
+    /// Retire an unpublished attempt; the same stage may be retried.
+    /// Any HTC reservation must have been cancelled before retiring the attempt.
+    /// # Errors
+    /// Wrong ticket or already published.
+    pub fn cancel(&mut self, ticket: StageTicket) -> Result<(), Error> {
+        if self.progress != Progress::Prepared(ticket) {
+            return Err(Error::Transition);
+        }
+        self.progress = Progress::Ready(ticket.index);
+        Ok(())
+    }
+
+    /// Record actual CE publication of the original attempt.
+    /// # Errors
+    /// Wrong ticket or no unpublished attempt.
+    pub fn published(&mut self, ticket: StageTicket) -> Result<(), Error> {
+        if self.progress != Progress::Prepared(ticket) {
+            return Err(Error::Transition);
+        }
+        self.progress = Progress::Awaiting(ticket);
+        Ok(())
+    }
+
+    /// Establish ordered firmware processing of the original command.
+    ///
+    /// This requires actual ordering evidence from the adapter (not merely
+    /// DMA completion). The final stage still needs physical applied-state
+    /// evidence before reporting an applied setting.
+    /// # Errors
+    /// Wrong or not-yet-published ticket.
+    pub fn ordered(&mut self, ticket: StageTicket) -> Result<(), Error> {
+        if self.progress != Progress::Awaiting(ticket) {
+            return Err(Error::Transition);
+        }
+        let last = if matches!(self.profile.threshold, ThresholdAbi::AbsoluteDbm) {
+            9
+        } else {
+            3
+        };
+        self.progress = if ticket.index == last {
+            Progress::Complete
+        } else {
+            Progress::Ready(ticket.index + 1)
+        };
+        Ok(())
+    }
+
+    /// Stop this update on ambiguous publication or ordering loss.
+    /// # Errors
+    /// The receipt is not the current prepared or published attempt.
+    pub fn fault(&mut self, ticket: StageTicket) -> Result<(), Error> {
+        if !matches!(self.progress, Progress::Prepared(t) | Progress::Awaiting(t) if t == ticket) {
+            return Err(Error::Transition);
+        }
+        self.progress = Progress::Faulted;
+        Ok(())
+    }
+}
+
+/// Whether an unrestricted WMI send would bypass spatial reuse ownership.
+pub(crate) fn owns_command(payload: &[u8]) -> bool {
+    let Some(header) = payload.first_chunk::<4>() else {
+        return false;
+    };
+    match crate::wmi::Header::from_wire(*header).id.get() {
+        0x40001 | 0x40002 | 0x403b..=0x4040 => true,
+        0x4003 => payload
+            .get(12..)
+            .and_then(<[u8]>::first_chunk::<4>)
+            .is_some_and(|word| matches!(u32::from_le_bytes(*word), 0xbc | 0xbe | 0xc6)),
+        _ => false,
+    }
 }

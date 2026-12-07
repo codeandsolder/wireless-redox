@@ -444,3 +444,50 @@ fn startup_clock_tracks_actual_publication_and_exact_connection_receipts() -> Re
     assert_eq!(clock.deadline(), None);
     Ok(())
 }
+
+#[test]
+fn spatial_reuse_commands_cannot_bypass_typed_authorization() -> Result<(), Error> {
+    let identity = boot(1, 1)?;
+    let mut transport = Transport::new(identity, READY, 1, configuration(3))?;
+    let endpoint = install(&mut transport, identity, Service::WMI, 1, 1536)?;
+    install(&mut transport, identity, Service::HTT, 2, 1536)?;
+    finish(&mut transport, identity)?;
+    let initial = transport.available(endpoint);
+    for id in [
+        0x40001_u32,
+        0x40002,
+        0x403b,
+        0x403c,
+        0x403d,
+        0x403e,
+        0x403f,
+        0x4040,
+    ] {
+        assert_eq!(
+            transport.prepare(endpoint, &id.to_le_bytes()).err(),
+            Some(Error::ControlState)
+        );
+    }
+    for parameter in [0xbc_u32, 0xbe, 0xc6] {
+        let mut bytes = [0; 20];
+        bytes[..4].copy_from_slice(&0x4003_u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&0x0052_000c_u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&parameter.to_le_bytes());
+        assert_eq!(
+            transport.prepare(endpoint, &bytes).err(),
+            Some(Error::ControlState)
+        );
+    }
+    assert_eq!(transport.available(endpoint), initial);
+    // Other PDEV parameters must retain their normal transport path.
+    let mut bytes = [0; 20];
+    bytes[..4].copy_from_slice(&0x4003_u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&0x0052_000c_u32.to_le_bytes());
+    bytes[12..16].copy_from_slice(&0x1_u32.to_le_bytes());
+    let token = transport.prepare(endpoint, &bytes)?;
+    transport
+        .cancel(token, None)
+        .map_err(|error| error.reason)?;
+    assert_eq!(transport.available(endpoint), initial);
+    Ok(())
+}

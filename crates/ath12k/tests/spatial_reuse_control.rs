@@ -60,7 +60,6 @@ const fn profile() -> Profile {
     Profile {
         vdev: VdevAbi::ExtendedOffsets,
         threshold: ThresholdAbi::AbsoluteDbm,
-        threshold_parameter: ThresholdParameter::Backports,
     }
 }
 
@@ -352,7 +351,7 @@ fn complete_radio_cohort_power_and_order() -> Test {
         let program = checked(q::authorize_radio(owner, context, &[a, b], setting, maps()))?;
         assert_eq!(program.radio(), radio());
         let frames: Vec<_> = program.frames().map(Frame::as_bytes).collect();
-        assert_eq!(frames.len(), 8);
+        assert_eq!(frames.len(), 10);
         assert_eq!(
             frames[0],
             [
@@ -363,7 +362,7 @@ fn complete_radio_cohort_power_and_order() -> Test {
             assert_eq!(frame[0], id);
         }
         assert_eq!(
-            frames[7],
+            frames[9],
             [
                 3, 0x40, 0, 0, 12, 0, 0x52, 0, 3, 0, 0, 0, 0xbc, 0, 0, 0, 184, 184, 0, 0xe0
             ]
@@ -554,13 +553,149 @@ fn no_service_no_implicit_srg_support() -> Test {
             Maps::default(),
         ))?;
         let commands: Vec<_> = plan.frames().map(Frame::as_bytes).collect();
-        assert_eq!(commands.len(), 2);
+        assert_eq!(commands.len(), 4);
         assert_eq!(
-            commands[1],
+            commands[3],
             [
                 3, 0x40, 0, 0, 12, 0, 0x52, 0, 3, 0, 0, 0, 0xbc, 0, 0, 0, 23, 0, 0, 0x80
             ]
         );
         Ok(())
     })
+}
+
+#[test]
+fn ordered_update_cancellation_stale_receipts_and_revoked_grant() -> Test {
+    with_owner(|owner, a, b| {
+        let services = services(true)?;
+        let live = [a.binding, b.binding];
+        let context = ctx(&services, &live);
+        let links = [a, b];
+        let program = checked(q::authorize_radio(
+            owner,
+            context,
+            &links,
+            setting()?,
+            maps(),
+        ))?;
+        let mut update = RadioUpdate::new(&program, nz(42));
+        let first = checked(update.prepare(owner, context, &links))?;
+        let old = first.ticket().ok_or("stage")?;
+        let first_bytes = first.as_bytes().to_vec();
+        assert_eq!(update.state(), UpdateState::Prepared);
+        assert!(matches!(
+            update.prepare(owner, context, &links),
+            Err(q::Error::Transition)
+        ));
+        assert_eq!(update.ordered(old), Err(q::Error::Transition));
+        checked(update.cancel(old))?;
+        let retry = checked(update.prepare(owner, context, &links))?;
+        let ticket = retry.ticket().ok_or("retry")?;
+        assert_ne!(old, ticket);
+        assert_eq!(first_bytes, retry.as_bytes());
+        assert_eq!(update.published(old), Err(q::Error::Transition));
+        checked(update.published(ticket))?;
+        assert_eq!(update.state(), UpdateState::Awaiting);
+        assert_eq!(update.cancel(ticket), Err(q::Error::Transition));
+        checked(update.ordered(ticket))?;
+        assert_eq!(update.ordered(ticket), Err(q::Error::Transition));
+        for expected in program.frames().skip(1).take(8) {
+            let frame = checked(update.prepare(owner, context, &links))?;
+            assert_eq!(frame.as_bytes(), expected.as_bytes());
+            let stage = frame.ticket().ok_or("stage")?;
+            checked(update.published(stage))?;
+            checked(update.ordered(stage))?;
+        }
+        // The last activation command cannot use a now-revoked link grant.
+        checked(owner.revoke(b.identity.ticket, 1000))?;
+        assert!(matches!(
+            update.prepare(owner, context, &links),
+            Err(q::Error::Authority(sr::Error::Authority(_)))
+        ));
+        assert_eq!(update.state(), UpdateState::Ready);
+        let disable = checked(q::disable_radio(context))?;
+        assert_eq!(disable.as_bytes(), first_bytes);
+        Ok(())
+    })
+}
+
+#[test]
+fn full_update_and_ambiguous_stage_never_claim_applied_state() -> Test {
+    with_owner(|owner, a, b| {
+        let services = services(true)?;
+        let live = [a.binding, b.binding];
+        let context = ctx(&services, &live);
+        let links = [a, b];
+        let program = checked(q::authorize_radio(
+            owner,
+            context,
+            &links,
+            setting()?,
+            maps(),
+        ))?;
+        let mut update = RadioUpdate::new(&program, nz(43));
+        for expected in program.frames() {
+            let frame = checked(update.prepare(owner, context, &links))?;
+            assert_eq!(frame.as_bytes(), expected.as_bytes());
+            let ticket = frame.ticket().ok_or("stage")?;
+            checked(update.published(ticket))?;
+            checked(update.ordered(ticket))?;
+        }
+        assert_eq!(update.state(), UpdateState::Complete);
+        assert!(matches!(
+            update.prepare(owner, context, &links),
+            Err(q::Error::Transition)
+        ));
+        let mut faulted = RadioUpdate::new(&program, nz(44));
+        let pending = checked(faulted.prepare(owner, context, &links))?
+            .ticket()
+            .ok_or("stage")?;
+        checked(faulted.published(pending))?;
+        checked(faulted.fault(pending))?;
+        assert_eq!(faulted.state(), UpdateState::Faulted);
+        assert_eq!(faulted.ordered(pending), Err(q::Error::Transition));
+        assert!(matches!(
+            faulted.prepare(owner, context, &links),
+            Err(q::Error::Transition)
+        ));
+        Ok(())
+    })
+}
+
+#[test]
+fn all_threshold_combinations_match_pinned_c_oracle() -> Test {
+    // FNV-1a of the little-endian parameter words, generated by executing
+    // ath12k_wmi_build_obss_pd from pinned backports 7.2, with the caller's
+    // zero-word disable branch. See qualification/features/251.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut add = |frame: q::Frame| {
+        for &byte in &frame.as_bytes()[16..20] {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    let offsets = core::iter::once(None).chain((0..=20).map(|value| Offset::new(value).ok()));
+    for non_srg in offsets.clone() {
+        for srg in offsets.clone() {
+            add(checked(q::threshold(
+                profile(),
+                radio(),
+                Setting { non_srg, srg },
+            ))?);
+        }
+    }
+    let relative = Profile {
+        threshold: ThresholdAbi::NoiseRelative {
+            noise_floor_dbm: -95,
+        },
+        ..profile()
+    };
+    for non_srg in offsets {
+        add(checked(q::threshold(
+            relative,
+            radio(),
+            Setting { non_srg, srg: None },
+        ))?);
+    }
+    assert_eq!(hash, 0x2d16_4ec4_8c98_d0c8);
+    Ok(())
 }
