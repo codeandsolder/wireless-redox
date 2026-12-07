@@ -62,7 +62,7 @@ impl From<mu_edca::Error> for Error {
     }
 }
 
-/// One firmware proposal for a single AC. There is no ACM, QoS Info,
+/// One firmware proposal for a single AC. There is no ACM, `QoS` Info,
 /// local AP TXOP or ordinary contention field in this event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Values {
@@ -176,7 +176,9 @@ impl Feedback {
 }
 
 /// Exact live AP link selected by the existing radio/VIF and shared MAC
-/// owners. The VDEV is not part of the firmware feedback event. On an MLO
+/// owners.
+///
+/// The VDEV is not part of the firmware feedback event. On an MLO
 /// AP the routing owner supplies the actual affected link, not an MLD-wide
 /// guessed VDEV, and may explicitly fan out one PDEV report to its eligible
 /// AP links. Distinct scopes are not inferred from numeric firmware IDs.
@@ -189,7 +191,9 @@ pub struct Binding {
 }
 
 /// A feedback delivery bound by the ingress owner at receipt, not at
-/// delayed processing. The event has no wire serial, clock or base
+/// delayed processing.
+///
+/// The event has no wire serial, clock or base
 /// generation: these must be established by the serialized host ingress.
 /// The source must have been fenced before any re-use of a VDEV/radio
 /// or change of controller ownership.
@@ -210,7 +214,9 @@ pub struct Observation {
 }
 
 /// Device-feedback adapter owning the existing shared AP authority, not a
-/// second parameter controller. It is constructed only for a qualified
+/// second parameter controller.
+///
+/// It is constructed only for a qualified
 /// device-managed AP link with an explicitly enabled MU table. The caller
 /// must establish actual capability, exclusive device policy and link
 /// ownership before construction. Host adaptation uses the shared host
@@ -252,7 +258,7 @@ impl Owner {
     }
 
     /// Reserve a single joined four-AC beacon/physical update, if needed.
-    /// Preserve locally owned ACM, QoS Info flags and actual AP EDCA.
+    /// Preserve locally owned ACM, `QoS` Info flags and actual AP EDCA.
     /// Identical feedback on a confirmed generation consumes its source
     /// serial without reserving or publishing another generation.
     ///

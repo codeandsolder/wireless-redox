@@ -143,7 +143,7 @@ fn exact_firmware_fields_and_ac_order() -> Test {
 }
 
 #[test]
-fn malformed_fixed_records_and_unrepresentable_parameters_are_rejected() -> Test {
+fn malformed_fixed_records_and_unrepresentable_parameters_are_rejected() {
     for len in 0..EVENT.len() {
         assert!(Feedback::decode(&EVENT[..len]).is_err());
     }
@@ -174,7 +174,6 @@ fn malformed_fixed_records_and_unrepresentable_parameters_are_rejected() -> Test
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         assert_eq!(Feedback::decode(&bytes), Err(Error::Parameter));
     }
-    Ok(())
 }
 
 #[test]
