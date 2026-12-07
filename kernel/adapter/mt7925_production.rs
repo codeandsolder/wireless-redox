@@ -39,6 +39,8 @@ use super::{
     wireless_core::RfPolicy,
 };
 
+#[path = "mt7925_board_policy.rs"]
+pub(crate) mod board_policy;
 #[path = "mt7925_production/boot.rs"]
 pub(crate) mod boot;
 #[path = "mt7925_production/connection.rs"]

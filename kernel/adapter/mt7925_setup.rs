@@ -431,6 +431,15 @@ impl Context {
         self.inventory
     }
 
+    /// Borrow the original current-epoch board inventory and the exact
+    /// images that supplied it. Do not query or reprogram the radio.
+    pub(crate) fn firmware_inputs(&self) -> Result<(device_config::Config<'_>, &Images)> {
+        let inventory = self.inventory.ok_or(ENODEV)?;
+        let (_, ram) = self.images.parsed().map_err(|_| EINVAL)?;
+        let config = inventory.configuration(ram).map_err(|_| EINVAL)?;
+        Ok((config, &self.images))
+    }
+
     /// Revoke all policy permits before the platform closes/drains TX,
     /// firmware scans and off-channel activity. Terminal epoch retirement
     /// seals the host gate permanently; policy changes use begin_regulatory.
