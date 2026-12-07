@@ -226,3 +226,83 @@ fn cancellation_before_visibility_returns_owner_but_failure_after_start_retains_
     assert!(!link.data_allowed());
     Ok(())
 }
+
+#[test]
+fn retained_network_identity_and_replacement_geometry() -> Result<(), String> {
+    use wireless_ath12k::ap_control::{Network, StartIntent};
+    let dtim = NonZeroU8::new(2).ok_or("period")?;
+    let head = [HEAD.as_slice(), b"\x00\x06native"].concat();
+    let frame = check(BeaconTemplate::new(&head, &[]))?;
+    let intent = check(StartIntent::new(
+        TARGET,
+        ADDRESS,
+        frame,
+        Network {
+            ssid: Some(b"native"),
+            hidden: 0,
+            pmf: true,
+            interval: 100,
+            dtim,
+        },
+    ))?;
+    let command = intent.command(TARGET, START.profile());
+    assert_eq!(
+        command.kind,
+        StartKind::Initial {
+            ssid: b"native",
+            hidden: false,
+            pmf: true,
+            multi_link: None
+        }
+    );
+    assert_eq!(command.profile(), START.profile());
+    assert_eq!(intent.initial_tim(), TIM);
+    assert!(check(intent.validate(TARGET, ADDRESS, frame))? >= head.len() + 256);
+    assert_eq!(
+        intent.validate(TARGET, [2, 0, 0, 0, 0, 0], frame),
+        Err(Error::Template)
+    );
+    let duplicate = check(BeaconTemplate::new(&head, b"\x00\x01x"))?;
+    assert_eq!(
+        intent.validate(TARGET, ADDRESS, duplicate),
+        Err(Error::Template)
+    );
+    let hidden = [HEAD.as_slice(), b"\x00\x00"].concat();
+    let frame = check(BeaconTemplate::new(&hidden, &[]))?;
+    assert!(
+        StartIntent::new(
+            TARGET,
+            ADDRESS,
+            frame,
+            Network {
+                ssid: None,
+                hidden: 1,
+                pmf: false,
+                interval: 100,
+                dtim
+            }
+        )
+        .is_err()
+    );
+    let intent = check(StartIntent::new(
+        TARGET,
+        ADDRESS,
+        frame,
+        Network {
+            ssid: Some(b"native"),
+            hidden: 1,
+            pmf: false,
+            interval: 100,
+            dtim,
+        },
+    ))?;
+    assert!(matches!(
+        intent.command(TARGET, START.profile()).kind,
+        StartKind::Initial {
+            ssid: b"native",
+            hidden: true,
+            ..
+        }
+    ));
+    Ok(())
+}
