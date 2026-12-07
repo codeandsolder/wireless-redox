@@ -94,7 +94,7 @@ struct Shared {
     epoch: Epoch,
     rf: Rf<rf::Policy<'static>>,
     radio: Radio<CpuPacket>,
-    peer: Peer<[u8; 16]>,
+    peer: Peer<wireless_mac80211::runtime::tx::key::HardwareKeys>,
     station: mlme::Station,
     binding: LinkBinding,
     activation: Activation<InterfaceRoute>,
@@ -106,12 +106,12 @@ struct Shared {
 
 fn link<'a>(
     binding: LinkBinding,
-    peer: &'a Peer<[u8; 16]>,
+    peer: &'a Peer<wireless_mac80211::runtime::tx::key::HardwareKeys>,
     station: &'a mlme::Station,
     native: InterfaceRoute,
     policy: Policy,
     proofs: &Arc<Proofs>,
-) -> Link<'a, [u8; 16]> {
+) -> Link<'a, wireless_mac80211::runtime::tx::key::HardwareKeys> {
     Link {
         shared: TxLink {
             binding,

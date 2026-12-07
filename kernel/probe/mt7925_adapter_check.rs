@@ -38,7 +38,8 @@ type NativeGate<'a, 'i, 'r> = native_station_tx::Gate<
     wireless_cfg80211::inventory::Profile<'static>,
     wireless_cfg80211::regulatory::Policy<'static>,
 >;
-type NativeLink<'a> = wireless_cfg80211::runtime::station::TxLink<'a, [u8; 16]>;
+type NativeLink<'a> =
+    wireless_cfg80211::runtime::station::TxLink<'a, wireless_mac80211::rx_security::Keys<[u8; 16]>>;
 
 #[used]
 static NATIVE_ENQUEUE: fn(
@@ -428,7 +429,7 @@ mod lifecycle_check {
         live: &Live<'_>,
         packet: mt7925_mac::Packet<()>,
         policy: mt7925_status::ReportPolicy,
-        key: Option<wireless_mac80211::rx_security::Identity>,
+        key: Option<wireless_mac80211::rx_security::KeyEpoch>,
         grants: &[wireless_mt7925::tx_admission::Grant],
     ) -> core::result::Result<token::Ticket, mt7925_mac::SubmitFailure<()>> {
         live.stage_mac(packet, policy, key, grants, |_, _| Ok(()))
@@ -525,7 +526,23 @@ mod lifecycle_check {
     ) -> core::result::Result<
         mt7925_association::Lease,
         mt7925_association::Failure,
-    > = |live, scope| live.association.take_key(scope);
+    > = |live, scope| live.association.take_group_key(scope);
+    type HardwarePeer =
+        wireless_mac80211::runtime::tx::Peer<wireless_mac80211::runtime::tx::key::HardwareKeys>;
+    #[used]
+    static TAKE_PAIRWISE: fn(
+        &Live<'_>,
+        &mut HardwarePeer,
+    ) -> core::result::Result<
+        mt7925_association::Lease,
+        mt7925_association::Failure,
+    > = |live, peer| live.association.take_pairwise_key(peer);
+    #[used]
+    static REFRESH_PAIRWISE: fn(
+        &Live<'_>,
+        &mut HardwarePeer,
+    ) -> core::result::Result<(), mt7925_association::Failure> =
+        |live, peer| live.association.refresh_tx_keys(peer);
     #[used]
     static RESTORE_KEY: fn(
         &Live<'_>,
@@ -596,7 +613,7 @@ mod lifecycle_check {
         &Live<'_>,
         mt7925_mac::Packet<()>,
         mt7925_status::ReportPolicy,
-        Option<wireless_mac80211::rx_security::Identity>,
+        Option<wireless_mac80211::rx_security::KeyEpoch>,
         &[wireless_mt7925::tx_admission::Grant],
     )
         -> core::result::Result<token::Ticket, mt7925_mac::SubmitFailure<()>> = stage_mac;
@@ -637,7 +654,12 @@ mod lifecycle_check {
         Diagnostic,
     >;
     type ScheduledRadio = super::wireless_core::Radio<streaming::CpuPacket>;
-    type Resolve<'a> = fn(Route) -> dispatch::Result<(&'a Peer<[u8; 16]>, &'a mlme::Station)>;
+    type Resolve<'a> = fn(
+        Route,
+    ) -> dispatch::Result<(
+        &'a Peer<wireless_mac80211::rx_security::Keys<[u8; 16]>>,
+        &'a mlme::Station,
+    )>;
 
     fn publish_shared<'a>(
         live: &ScheduledLive<'_>,

@@ -31,7 +31,7 @@ use wireless_mac80211::{
 type Test<T = ()> = Result<T, String>;
 type Packet = Box<[u8; 32]>;
 type Tx = Radio<Packet, Vec<OwnerSlot>, Vec<QueueSlot>, Vec<PacketSlot<mac::Packet<Packet>>>>;
-type TestPeer = Peer<[u8; 16]>;
+type TestPeer = Peer<wireless_mac80211::rx_security::Keys<[u8; 16]>>;
 type Inventory = inv::Authority<
     inv::Profile<'static>,
     Vec<Option<inv::Wiphy<inv::Profile<'static>>>>,

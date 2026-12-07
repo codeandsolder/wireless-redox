@@ -25,7 +25,7 @@ use wireless_mac80211::{
 };
 
 type Tx = Radio<Vec<u8>, Vec<OwnerSlot>, Vec<QueueSlot>, Vec<PacketSlot<mac::Packet<Vec<u8>>>>>;
-type TestPeer = Peer<[u8; 16]>;
+type TestPeer = Peer<wireless_mac80211::rx_security::Keys<[u8; 16]>>;
 
 fn connect_bytes(netlink: bool, owner: bool, no_preauth: bool) -> TestResult<Vec<u8>> {
     message(u::NL80211_CMD_CONNECT, |a| {
@@ -250,7 +250,7 @@ fn header(bytes: &[u8]) -> Option<EthernetHeader> {
 fn rx_check(
     reg: &Registry<'_, Profile<'static>>,
     binding: &Binding,
-    link: &port::Link<'_, [u8; 16]>,
+    link: &port::Link<'_, wireless_mac80211::rx_security::Keys<[u8; 16]>>,
     netlink: bool,
 ) -> TestResult {
     let delivered = checked(binding.receive(reg, link, frame(port::PAE_GROUP, 0x888e), false))?;
@@ -318,7 +318,7 @@ fn send_control(
     reg: &Registry<'_, Profile<'static>>,
     frontend: &Frontend,
     binding: &Binding,
-    link: &port::Link<'_, [u8; 16]>,
+    link: &port::Link<'_, wireless_mac80211::rx_security::Keys<[u8; 16]>>,
     radio: &mut Tx,
 ) -> TestResult {
     let route = checked(radio.add_queue(link.peer, link.station, 0, Traffic::ControlPort(None)))?;

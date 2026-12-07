@@ -11,7 +11,9 @@ use core::{num::NonZeroU64, ops::DerefMut};
 use wireless_ieee80211::msdu::EthernetHeader;
 
 pub mod ba;
+pub mod key;
 pub use crate::tx_scheduler::{SequenceAssignment, SequenceRange, SequenceSource};
+use key::KeyAuthority;
 
 use crate::{
     mlme::{self, Admission, ConnectionId, RxLink},
@@ -154,11 +156,11 @@ pub struct Peer<K> {
     lifetime: NonZeroU64,
     owner: OwnerId,
     policy: PortPolicy,
-    keys: Keys<K>,
+    keys: K,
     selected_key: Option<KeyEpoch>,
 }
 
-impl<K> Peer<K> {
+impl<K: KeyAuthority> Peer<K> {
     /// Exact MLME connection owning this peer.
     #[must_use = "qualify operations by the original connection"]
     pub const fn connection(&self) -> ConnectionId {
@@ -185,13 +187,13 @@ impl<K> Peer<K> {
 
     /// Actual pairwise key owner.
     #[must_use = "validate the original programming epoch"]
-    pub const fn keys(&self) -> &Keys<K> {
+    pub const fn keys(&self) -> &K {
         &self.keys
     }
 
     /// Program or retire keys through their existing native transactions.
     /// The caller serializes those operations with physical TX.
-    pub const fn keys_mut(&mut self) -> &mut Keys<K> {
+    pub const fn keys_mut(&mut self) -> &mut K {
         &mut self.keys
     }
 
@@ -201,7 +203,7 @@ impl<K> Peer<K> {
     /// # Errors
     /// The selected key is not live or not qualified for TX.
     pub fn select_key(&mut self, index: Option<u8>) -> Result<(), Error> {
-        if self.keys.receive_only() {
+        if !self.keys.available() || self.keys.receive_only() {
             return Err(Error::Protection);
         }
         self.selected_key = index
@@ -211,15 +213,18 @@ impl<K> Peer<K> {
     }
 
     fn key(&self) -> Result<Option<KeyEpoch>, Error> {
-        if let Some(epoch) = self.selected_key {
-            self.keys
-                .check_epoch(epoch)
-                .map_err(|_| Error::Protection)?;
+        if let Some(epoch) = self.selected_key
+            && self.keys.epoch(epoch.identity().index) != Some(epoch)
+        {
+            return Err(Error::Protection);
         }
         Ok(self.selected_key)
     }
 
     fn protection(&self, control: bool) -> Result<Protection, Error> {
+        if !self.keys.available() {
+            return Err(Error::Protection);
+        }
         if control && self.policy.clear_control {
             return Ok(Protection::Clear);
         }
@@ -320,6 +325,9 @@ impl<K> Peer<K> {
         intent: Intent,
     ) -> Result<Protection, Error> {
         self.check(station, route)?;
+        if !self.keys.available() {
+            return Err(Error::Protection);
+        }
         let control = route.control();
         match station.admission(route.source) {
             Admission::Data => (),
@@ -336,6 +344,34 @@ impl<K> Peer<K> {
             return Ok(Protection::Clear);
         }
         self.protection(control)
+    }
+}
+
+impl Peer<key::HardwareKeys> {
+    /// Close all TX admission before borrowing the actual native key table.
+    pub const fn revoke_hardware_keys(&mut self) {
+        self.selected_key = None;
+        self.keys.revoke();
+    }
+
+    /// Rejoin the original hardware key authority after definitive native
+    /// programming. This driver's single active pairwise data key is
+    /// derived from the table, never another separately installed key.
+    ///
+    /// # Errors
+    /// Unavailable/foreign table or multiple simultaneously live data keys.
+    /// On failure the original TX projection stays closed.
+    pub fn refresh_hardware_keys<M>(&mut self, keys: &Keys<M>) -> Result<(), Error> {
+        self.revoke_hardware_keys();
+        self.keys.refresh(keys)?;
+        let mut live = (0..4).filter_map(|index| self.keys.epoch(index));
+        let epoch = live.next();
+        if live.next().is_some() {
+            self.revoke_hardware_keys();
+            return Err(Error::Protection);
+        }
+        self.selected_key = epoch;
+        Ok(())
     }
 }
 
@@ -558,12 +594,36 @@ where
     ///
     /// # Errors
     /// Foreign connection, invalid control protocol or exhausted scheduler.
-    pub fn register<K>(
+    pub fn register<M>(
         &mut self,
         station: &mlme::Station,
         id: ConnectionId,
         policy: PortPolicy,
         key_owner: KeyOwner,
+        sequences: [SequenceSource; 16],
+    ) -> Result<Peer<Keys<M>>, Error> {
+        let request = station.request(id).ok_or(Error::Stale)?;
+        let scope = Scope::Pairwise {
+            peer: request.peer_lifetime,
+        };
+        let keys = match key_owner {
+            KeyOwner::Hardware => Keys::new(scope, false),
+            KeyOwner::Software => Keys::new_software(scope, false),
+        };
+        self.register_authority(station, id, policy, keys, sequences)
+    }
+
+    /// Register the original peer against its actual key authority.
+    /// The hardware projection never allocates a duplicate key table.
+    ///
+    /// # Errors
+    /// Foreign connection or key scope, invalid policy or exhausted storage.
+    pub fn register_authority<K: KeyAuthority>(
+        &mut self,
+        station: &mlme::Station,
+        id: ConnectionId,
+        policy: PortPolicy,
+        keys: K,
         sequences: [SequenceSource; 16],
     ) -> Result<Peer<K>, Error> {
         if station.current() != Some(id) {
@@ -574,11 +634,9 @@ where
         }
         let request = station.request(id).ok_or(Error::Stale)?;
         let lifetime = request.peer_lifetime;
-        let scope = Scope::Pairwise { peer: lifetime };
-        let keys = match key_owner {
-            KeyOwner::Hardware => Keys::new(scope, false),
-            KeyOwner::Software => Keys::new_software(scope, false),
-        };
+        if keys.scope() != (Scope::Pairwise { peer: lifetime }) || keys.receive_only() {
+            return Err(Error::Protection);
+        }
         Ok(Peer {
             connection: id,
             lifetime,
@@ -594,7 +652,7 @@ where
     ///
     /// # Errors
     /// Foreign link/peer, management class, duplicate queue or capacity.
-    pub fn add_queue<K>(
+    pub fn add_queue<K: KeyAuthority>(
         &mut self,
         peer: &Peer<K>,
         station: &mlme::Station,
@@ -643,7 +701,7 @@ where
     /// # Errors
     /// Retains the incoming owner on invalid header, stale route, closed
     /// port, unavailable protection or capacity exhaustion.
-    pub fn enqueue<K>(
+    pub fn enqueue<K: KeyAuthority>(
         &mut self,
         peer: &Peer<K>,
         station: &mlme::Station,
@@ -669,7 +727,7 @@ where
     /// # Errors
     /// The original packet is returned on wrong `EtherType`, route, security
     /// or capacity. The flag is not an over-the-air no-ACK instruction.
-    pub fn enqueue_control<K>(
+    pub fn enqueue_control<K: KeyAuthority>(
         &mut self,
         peer: &Peer<K>,
         station: &mlme::Station,
@@ -694,7 +752,7 @@ where
         )
     }
 
-    fn enqueue_intent<K>(
+    fn enqueue_intent<K: KeyAuthority>(
         &mut self,
         peer: &Peer<K>,
         station: &mlme::Station,
@@ -790,7 +848,7 @@ where
     ///
     /// # Errors
     /// Stale route, closed port, unavailable key or scheduler rejection.
-    pub fn reserve<K>(
+    pub fn reserve<K: KeyAuthority>(
         &mut self,
         peer: &Peer<K>,
         station: &mlme::Station,
@@ -827,7 +885,7 @@ where
     ///
     /// # Errors
     /// Stale, stopped or non-host reservation, or invalid/changed geometry.
-    pub fn assign_sequences<K>(
+    pub fn assign_sequences<K: KeyAuthority>(
         &mut self,
         peer: &Peer<K>,
         station: &mlme::Station,
@@ -848,7 +906,7 @@ where
     ///
     /// # Errors
     /// Stale or unauthorized reservation, unavailable key or stopped queue.
-    pub fn prepare<K>(
+    pub fn prepare<K: KeyAuthority>(
         &self,
         peer: &Peer<K>,
         station: &mlme::Station,
@@ -880,7 +938,7 @@ where
     ///
     /// # Errors
     /// Stale or blocked publication; no ownership changes.
-    pub fn validate<K>(
+    pub fn validate<K: KeyAuthority>(
         &self,
         peer: &Peer<K>,
         station: &mlme::Station,
@@ -899,7 +957,7 @@ where
     ///
     /// # Errors
     /// First invalid admission, stale or duplicate physical attempt.
-    pub fn arm_batch<'a, K: 'a, R>(
+    pub fn arm_batch<'a, K: KeyAuthority + 'a, R>(
         &mut self,
         items: &[R],
         publication_of: impl Fn(&R) -> Publication,
@@ -1042,7 +1100,7 @@ where
     ///
     /// # Errors
     /// Stale/foreign route or scheduler failure.
-    pub fn synchronize<K>(
+    pub fn synchronize<K: KeyAuthority>(
         &mut self,
         peer: &Peer<K>,
         station: &mlme::Station,
@@ -1093,7 +1151,7 @@ where
     ///
     /// # Errors
     /// Stale scheduler owner.
-    pub fn close<K>(&mut self, peer: &Peer<K>) -> Result<(), Error> {
+    pub fn close<K: KeyAuthority>(&mut self, peer: &Peer<K>) -> Result<(), Error> {
         self.scheduler.close_owner(peer.owner).map_err(Into::into)
     }
 
@@ -1101,7 +1159,10 @@ where
     ///
     /// # Errors
     /// Stale peer.
-    pub fn queues<K>(&self, peer: &Peer<K>) -> Result<impl Iterator<Item = QueueId> + '_, Error> {
+    pub fn queues<K: KeyAuthority>(
+        &self,
+        peer: &Peer<K>,
+    ) -> Result<impl Iterator<Item = QueueId> + '_, Error> {
         self.scheduler.owner_queues(peer.owner).map_err(Into::into)
     }
 
@@ -1109,7 +1170,11 @@ where
     ///
     /// # Errors
     /// Foreign queue or still running admission.
-    pub fn drain<K>(&mut self, peer: &Peer<K>, queue: QueueId) -> Result<Option<Packet<P>>, Error> {
+    pub fn drain<K: KeyAuthority>(
+        &mut self,
+        peer: &Peer<K>,
+        queue: QueueId,
+    ) -> Result<Option<Packet<P>>, Error> {
         if self.scheduler.key(queue)?.owner != peer.owner {
             return Err(Error::Stale);
         }
@@ -1120,7 +1185,11 @@ where
     ///
     /// # Errors
     /// Foreign queue or unresolved packet/selection owners.
-    pub fn retire_queue<K>(&mut self, peer: &Peer<K>, queue: QueueId) -> Result<(), Error> {
+    pub fn retire_queue<K: KeyAuthority>(
+        &mut self,
+        peer: &Peer<K>,
+        queue: QueueId,
+    ) -> Result<(), Error> {
         if self.scheduler.key(queue)?.owner != peer.owner {
             return Err(Error::Stale);
         }
@@ -1132,7 +1201,7 @@ where
     ///
     /// # Errors
     /// Stale or not fully drained; the original peer remains in its slot.
-    pub fn retire<K>(&mut self, peer: &mut Option<Peer<K>>) -> Result<Keys<K>, Error> {
+    pub fn retire<K: KeyAuthority>(&mut self, peer: &mut Option<Peer<K>>) -> Result<K, Error> {
         let owner = peer.as_ref().ok_or(Error::Stale)?.owner;
         self.scheduler.retire_owner(owner)?;
         Ok(peer.take().ok_or(Error::Stale)?.keys)

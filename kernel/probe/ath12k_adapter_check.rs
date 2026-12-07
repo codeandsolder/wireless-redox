@@ -44,7 +44,8 @@ type NativeGate<'a, 'i, 'r> = native_station_tx::Gate<
     wireless_cfg80211::inventory::Profile<'static>,
     wireless_cfg80211::regulatory::Policy<'static>,
 >;
-type NativeLink<'a> = wireless_cfg80211::runtime::station::TxLink<'a, [u8; 16]>;
+type NativeLink<'a> =
+    wireless_cfg80211::runtime::station::TxLink<'a, wireless_mac80211::rx_security::Keys<[u8; 16]>>;
 
 #[used]
 static NATIVE_ENQUEUE: fn(

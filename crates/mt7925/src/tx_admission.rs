@@ -16,7 +16,7 @@ use wireless_ieee80211::{
 };
 use wireless_mac80211::{
     rx_data::Role,
-    rx_security::{Identity, Scope},
+    rx_security::{KeyEpoch, Scope},
 };
 
 use crate::{
@@ -129,7 +129,7 @@ pub struct PeerContext {
     /// Negotiated framing, cleartext and controlled-port policy.
     pub policy: Policy,
     /// Exact fully programmed pairwise data key, if installed.
-    pub key: Option<Identity>,
+    pub key: Option<KeyEpoch>,
 }
 
 /// Live host key/association ownership, independent of the firmware WCID.
@@ -142,7 +142,7 @@ pub enum OwnerContext {
         /// Exact local interface incarnation.
         interface: Station,
         /// Current transmitting data key.
-        key: Option<Identity>,
+        key: Option<KeyEpoch>,
     },
 }
 
@@ -154,7 +154,7 @@ pub struct Intent<'a> {
     /// Descriptor inputs, including exact link selectors.
     pub request: Request,
     /// Original data-key incarnation, if using hardware encryption.
-    pub key: Option<Identity>,
+    pub key: Option<KeyEpoch>,
     /// Complete RF authority inventory for possible firmware egress links.
     pub grants: &'a [Grant],
 }
@@ -196,7 +196,7 @@ type Revisions = [Option<Revision>; BSS_COUNT as usize];
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Authority {
     station: Station,
-    key: Option<Identity>,
+    key: Option<KeyEpoch>,
     generation: Generation,
     revisions: Revisions,
 }
@@ -246,7 +246,7 @@ fn active(registry: &Registry, station: Station) -> Result<&Record, Error> {
 fn candidate<'a>(
     registry: &'a Registry,
     station: Station,
-    key: Option<Identity>,
+    key: Option<KeyEpoch>,
     peer: &mut impl FnMut(Station) -> Option<OwnerContext>,
 ) -> Result<Candidate<'a>, Error> {
     let record = active(registry, station)?;
@@ -288,7 +288,8 @@ fn candidate<'a>(
                 return Err(Error::Station);
             }
             if key.is_some_and(|identity| {
-                identity.scope != (Scope::Pairwise { peer: id }) || context.key != Some(identity)
+                identity.identity().scope != (Scope::Pairwise { peer: id })
+                    || context.key != Some(identity)
             }) {
                 return Err(Error::Key);
             }
@@ -298,7 +299,7 @@ fn candidate<'a>(
             // A receive-only GTK is scoped to the remote transmitter, not
             // the local interface. It can never authorize a local group TX.
             if let Some(identity) = key
-                && (identity.scope != local::scope(interface.station)
+                && (identity.identity().scope != local::scope(interface.station)
                     || peer(interface.station)
                         != Some(OwnerContext::Group {
                             interface: interface.station,
@@ -312,7 +313,8 @@ fn candidate<'a>(
         Kind::Global => return Err(Error::OffChannel),
     };
     if key.is_some()
-        && (record.data_key() != key || key.is_some_and(|identity| identity.index >= 4))
+        && (record.data_key() != key.map(KeyEpoch::identity)
+            || key.is_some_and(|epoch| epoch.identity().index >= 4))
     {
         return Err(Error::Key);
     }
@@ -354,7 +356,7 @@ fn save(revisions: &mut Revisions, candidate: &Candidate<'_>) -> Result<(), Erro
 fn inventory(
     registry: &Registry,
     station: Station,
-    key: Option<Identity>,
+    key: Option<KeyEpoch>,
     peer: &mut impl FnMut(Station) -> Option<OwnerContext>,
     mut visit: impl FnMut(&Candidate<'_>, bool) -> Result<(), Error>,
 ) -> Result<Revisions, Error> {

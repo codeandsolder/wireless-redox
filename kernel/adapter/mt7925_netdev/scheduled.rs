@@ -11,10 +11,11 @@ use wireless_cfg80211::{
     regulatory as rf,
     runtime::station,
 };
+use wireless_mac80211::runtime::tx::key::KeyAuthority;
 use wireless_mac80211::{
     mlme,
     runtime::tx::{self as mac, Peer, Route, SequenceAssignment},
-    rx_security::Identity,
+    rx_security::KeyEpoch,
     tx_scheduler::{Ac, Completion, Traffic},
 };
 use wireless_mt7925::{
@@ -211,7 +212,7 @@ pub(crate) struct Policy {
 }
 
 impl Account {
-    fn request(&self, policy: Policy) -> Result<(Request, Option<Identity>, ReportPolicy)> {
+    fn request(&self, policy: Policy) -> Result<(Request, Option<KeyEpoch>, ReportPolicy)> {
         let tid = match self.publication.route().traffic() {
             Traffic::Data(tid) | Traffic::ControlPort(Some(tid)) => Some(tid),
             Traffic::NonQos | Traffic::ControlPort(None) => None,
@@ -223,9 +224,7 @@ impl Account {
         }
         let (protection, key) = match self.publication.protection() {
             mac::Protection::Clear => (mac_tx::Protection::None, None),
-            mac::Protection::Hardware(epoch) => {
-                (mac_tx::Protection::Encrypt, Some(epoch.identity()))
-            }
+            mac::Protection::Hardware(epoch) => (mac_tx::Protection::Encrypt, Some(epoch)),
             mac::Protection::Software(_) => {
                 return Err(Error::from_errno(dispatch::Error::UNSUPPORTED.linux()));
             }
@@ -527,7 +526,8 @@ impl<'a, 'i, 'r, I, R, P, F> SharedBatch<'a, 'i, 'r, I, R, P, F> {
     }
 }
 
-impl<'p, I, R, P, K: 'p, F> tx::Publication<Account, Error> for SharedBatch<'_, '_, '_, I, R, P, F>
+impl<'p, I, R, P, K: KeyAuthority + 'p, F> tx::Publication<Account, Error>
+    for SharedBatch<'_, '_, '_, I, R, P, F>
 where
     I: ProfileSource,
     R: rf::PolicyProvider,

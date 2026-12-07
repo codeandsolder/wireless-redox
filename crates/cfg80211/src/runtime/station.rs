@@ -9,6 +9,7 @@ mod gate;
 mod mode;
 pub use gate::{Gate, Rejected, TxLink};
 pub use mode::{ModeEvidence, ModeGate, ModeSelection, MultiLink, Wake};
+use wireless_mac80211::runtime::tx::key::KeyAuthority;
 
 use core::ops::DerefMut;
 use wireless_mac80211::{
@@ -193,7 +194,7 @@ impl LinkBinding {
     ///
     /// # Errors
     /// Stale or unauthorized RF, inventory, MLME, key or scheduler receipt.
-    pub fn prepare<P, O, Q, S, K, I: ProfileSource, R: PolicyProvider>(
+    pub fn prepare<P, O, Q, S, K: KeyAuthority, I: ProfileSource, R: PolicyProvider>(
         self,
         registry: &Registry<'_, I>,
         rf: &mut rf::Owner<'_, R>,
@@ -294,7 +295,7 @@ impl Publication {
 /// # Errors
 /// Any stale or invalid RF, inventory, MLME, security or scheduler owner.
 /// The entire batch remains unarmed on failure.
-pub fn arm_batch<'a, P, O, Q, S, K: 'a, I: ProfileSource, R: PolicyProvider, T>(
+pub fn arm_batch<'a, P, O, Q, S, K: KeyAuthority + 'a, I: ProfileSource, R: PolicyProvider, T>(
     registry: &Registry<'_, I>,
     rf: &mut rf::Owner<'_, R>,
     radio: &mut Radio<P, O, Q, S>,

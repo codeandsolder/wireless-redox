@@ -6,6 +6,8 @@
 //! then reacquires Core for the actual guarded WFDMA producer write. Native
 //! completion callbacks use the deferred terminal inbox, never reverse locks.
 
+use wireless_mac80211::runtime::tx::key::KeyAuthority;
+
 use core::num::NonZeroUsize;
 use kernel::{
     prelude::*,
@@ -71,7 +73,7 @@ pub(crate) struct Link<'a, K> {
 /// selected shared MAC route. The endpoint and physical route must match
 /// before the portable gate checks exact MLME, queue and RF authority.
 #[inline(never)]
-pub(crate) fn enqueue<I: ProfileSource, R: rf::PolicyProvider, K>(
+pub(crate) fn enqueue<I: ProfileSource, R: rf::PolicyProvider, K: KeyAuthority>(
     registry: &Registry<'_, I>,
     rf: &mut rf::Owner<'_, R>,
     radio: &mut Radio<CpuPacket>,
@@ -150,7 +152,7 @@ type Gate<'a, 'i, 'r, I, R> = station::Gate<
 >;
 
 #[inline(never)]
-fn prepare<I: ProfileSource, R: rf::PolicyProvider, K>(
+fn prepare<I: ProfileSource, R: rf::PolicyProvider, K: KeyAuthority>(
     gate: &mut Gate<'_, '_, '_, I, R>,
     link: Link<'_, K>,
     reservation: Reservation,
@@ -167,7 +169,7 @@ fn prepare<I: ProfileSource, R: rf::PolicyProvider, K>(
 }
 
 #[inline(never)]
-fn reserve<'a, I: ProfileSource, R: rf::PolicyProvider, K: 'a>(
+fn reserve<'a, I: ProfileSource, R: rf::PolicyProvider, K: KeyAuthority + 'a>(
     registry: &Registry<'_, I>,
     rf: &mut rf::Owner<'_, R>,
     radio: &mut Radio<CpuPacket>,
@@ -188,7 +190,7 @@ fn reserve<'a, I: ProfileSource, R: rf::PolicyProvider, K: 'a>(
 /// selected queue before returning; a subsequent reservation/prepare error
 /// cannot strand a selected queue or lose the original private packet.
 #[inline(never)]
-pub(crate) fn select<'a, I: ProfileSource, R: rf::PolicyProvider, K: 'a>(
+pub(crate) fn select<'a, I: ProfileSource, R: rf::PolicyProvider, K: KeyAuthority + 'a>(
     registry: &Registry<'_, I>,
     rf: &mut rf::Owner<'_, R>,
     radio: &mut Radio<CpuPacket>,
@@ -244,7 +246,7 @@ pub(crate) struct Doorbell<'a, 'p, P: Frontend<Account = Account>> {
 }
 
 impl<P: Frontend<Account = Account>> Doorbell<'_, '_, P> {
-    pub(crate) fn publish<'a, I: ProfileSource, R: rf::PolicyProvider, K: 'a>(
+    pub(crate) fn publish<'a, I: ProfileSource, R: rf::PolicyProvider, K: KeyAuthority + 'a>(
         self,
         registry: &Registry<'_, I>,
         rf: &mut rf::Owner<'_, R>,

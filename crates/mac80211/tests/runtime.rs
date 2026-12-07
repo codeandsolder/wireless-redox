@@ -28,7 +28,7 @@ use wireless_mac80211::{
 type Test<T = ()> = Result<T, String>;
 type Skb = Box<[u8]>;
 type TestRadio = Radio<Skb, Vec<OwnerSlot>, Vec<QueueSlot>, Vec<PacketSlot<runtime::Packet<Skb>>>>;
-type TestPeer = Peer<[u8; 16]>;
+type TestPeer = Peer<wireless_mac80211::rx_security::Keys<[u8; 16]>>;
 
 fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Test<T> {
     r.map_err(|e| format!("{e:?}"))
@@ -516,6 +516,93 @@ fn private_cancellation_retains_packet_and_reservation_across_rejected_join() ->
     check(radio.close(&peer))?;
     check(radio.retire_queue(&peer, q))?;
     let _keys = check(radio.retire(&mut Some(peer)))?;
+    Ok(())
+}
+
+#[test]
+fn external_hardware_key_authority_has_no_second_key_table() -> Test {
+    use wireless_mac80211::{
+        runtime::tx::key::HardwareKeys,
+        rx_security::{Keys, Scope},
+    };
+    let mut radio = radio()?;
+    let (mut sta, id, link, prep) = station(1, Security::Controlled)?;
+    let lifetime = sta.request(id).ok_or("request")?.peer_lifetime;
+    let mut peer = check(radio.register_authority(
+        &sta,
+        id,
+        POLICY,
+        HardwareKeys::new(lifetime),
+        [runtime::SequenceSource::Device; 16],
+    ))?;
+    associate(&mut sta, id, link, prep)?;
+    let control = check(radio.add_queue(&peer, &sta, 0, Traffic::ControlPort(None)))?;
+    let data = check(radio.add_queue(&peer, &sta, 0, Traffic::NonQos))?;
+    let mut keys = Keys::new(Scope::Pairwise { peer: lifetime }, false);
+    let send =
+        |radio: &mut TestRadio, peer: &Peer<HardwareKeys>, station: &mlme::Station, route, skb| {
+            radio.enqueue(
+                peer,
+                station,
+                route,
+                skb,
+                |p| Ethernet::from_wire(Span::linear(p)).ok().map(|f| f.header),
+                6000,
+            )
+        };
+    let rejected = send(&mut radio, &peer, &sta, control, packet(0x888e))
+        .err()
+        .ok_or("unobserved hardware authority accepted control")?;
+    check(peer.refresh_hardware_keys(&keys))?;
+    check(send(&mut radio, &peer, &sta, control, rejected.packet))?;
+    let queue = next(&mut radio, Ac::BestEffort)?;
+    let mut slot = Some(check(radio.reserve(&peer, &sta, queue, |_| 32))?);
+    check(radio.return_queue(queue, 6000))?;
+    let _ = check(radio.cancel_reserved(&mut slot, Cancel::Return, 6000))?;
+
+    let mut material = Some([0x42; 16]);
+    let Install::Program(op) =
+        check(keys.stage(0, Algorithm::Ccmp128, None, &mut material, &mut None))?
+    else {
+        return Err("key program".into());
+    };
+    peer.revoke_hardware_keys();
+    assert_eq!(peer.refresh_hardware_keys(&keys), Err(Error::Protection));
+    check(keys.finish_install(op, Outcome::Accepted))?;
+    check(peer.refresh_hardware_keys(&keys))?;
+    let Work::SetPort(ticket, true) = check(peer.port(&mut sta, true, 10))?.work else {
+        return Err("port".into());
+    };
+    check(sta.port_result(ticket, true, 11))?;
+    check(send(&mut radio, &peer, &sta, data, packet(0x800)))?;
+    let queue = next(&mut radio, Ac::BestEffort)?;
+    let mut slot = Some(check(radio.reserve(&peer, &sta, queue, |_| 64))?);
+    let reservation = slot.as_ref().ok_or("reservation")?.reservation();
+    let old = check(radio.prepare(&peer, &sta, reservation))?;
+    assert_eq!(
+        old.protection(),
+        Protection::Hardware(keys.epoch(0).ok_or("epoch")?)
+    );
+    peer.revoke_hardware_keys();
+    assert_eq!(
+        radio.prepare(&peer, &sta, reservation),
+        Err(Error::Protection)
+    );
+    let reprogram = check(keys.reprogram_quiesced(op.identity()))?;
+    assert_eq!(peer.refresh_hardware_keys(&keys), Err(Error::Protection));
+    check(keys.finish_install(reprogram, Outcome::Accepted))?;
+    check(peer.refresh_hardware_keys(&keys))?;
+    let new = check(radio.prepare(&peer, &sta, reservation))?;
+    assert_ne!(old.protection(), new.protection());
+    assert_eq!(radio.validate(&peer, &sta, old), Err(Error::Stale));
+    check(radio.return_queue(queue, 6001))?;
+    let _ = check(radio.cancel_reserved(&mut slot, Cancel::Return, 6002))?;
+    check(radio.close(&peer))?;
+    check(radio.retire_queue(&peer, data.queue()))?;
+    check(radio.retire_queue(&peer, control.queue()))?;
+    let _view = check(radio.retire(&mut Some(peer)))?;
+    // The real table remains with the native authority, not the radio.
+    assert_eq!(keys.live(0), Some(op.identity()));
     Ok(())
 }
 

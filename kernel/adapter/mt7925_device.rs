@@ -375,7 +375,7 @@ where
         &self,
         packet: Packet<T>,
         policy: ReportPolicy,
-        key: Option<wireless_mac80211::rx_security::Identity>,
+        key: Option<wireless_mac80211::rx_security::KeyEpoch>,
         grants: &[tx_admission::Grant],
         mut qualify: impl FnMut(tx_admission::Waveform, wireless_mt7925::regulatory::Permit) -> Result,
     ) -> core::result::Result<token::Ticket, SubmitFailure<T>> {
@@ -414,7 +414,7 @@ where
         &self,
         registry: &wireless_mt7925::station::Registry,
         packet: &Packet<T>,
-        key: Option<wireless_mac80211::rx_security::Identity>,
+        key: Option<wireless_mac80211::rx_security::KeyEpoch>,
         grants: &[tx_admission::Grant],
         peer: &mut dyn FnMut(Station) -> Option<tx_admission::OwnerContext>,
         qualify: &mut dyn FnMut(

@@ -10,6 +10,7 @@ use wireless_ieee80211::{
     msdu::{Ethernet, EthernetHeader},
     scatter::Span,
 };
+use wireless_mac80211::runtime::tx::key::KeyAuthority;
 use wireless_mac80211::{
     mlme::{self, ConnectionId, RxLink},
     runtime::tx::{self as mac, Peer, PortPolicy, Radio, Route},
@@ -153,7 +154,7 @@ impl Binding {
         })
     }
 
-    fn live<P: ProfileSource, K>(
+    fn live<P: ProfileSource, K: KeyAuthority>(
         &self,
         registry: &Registry<'_, P>,
         link: &Link<'_, K>,
@@ -198,7 +199,7 @@ impl Binding {
     ///
     /// # Errors
     /// Stale interface/peer/link, unqualified protection or destination.
-    pub fn receive<'a, P: ProfileSource, K>(
+    pub fn receive<'a, P: ProfileSource, K: KeyAuthority>(
         &self,
         registry: &Registry<'_, P>,
         link: &Link<'_, K>,
@@ -295,7 +296,7 @@ impl Binding {
     ///
     /// # Errors
     /// Stale interface/route, unsupported protocol, missing link or closed port.
-    pub fn transmit<'a, P: ProfileSource, K>(
+    pub fn transmit<'a, P: ProfileSource, K: KeyAuthority>(
         &self,
         registry: &Registry<'_, P>,
         link: &Link<'_, K>,
@@ -349,7 +350,7 @@ impl Binding {
 ///
 /// # Errors
 /// Invalid original packet header, closed port, stale route or capacity.
-pub fn enqueue<P, O, Q, S, K>(
+pub fn enqueue<P, O, Q, S, K: KeyAuthority>(
     radio: &mut Radio<P, O, Q, S>,
     link: &Link<'_, K>,
     qualified: &Transmit<'_>,

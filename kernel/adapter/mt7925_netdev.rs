@@ -5,7 +5,7 @@
 
 use kernel::{prelude::*, sync::Arc};
 use wireless_cfg80211::endpoint::Activation;
-use wireless_mac80211::rx_security::Identity;
+use wireless_mac80211::rx_security::KeyEpoch;
 use wireless_mt7925::{
     descriptor::TX_POINTER_SEGMENTS,
     mac_tx::{Format, Request},
@@ -27,7 +27,7 @@ use super::{
 pub(crate) struct Selection<T> {
     pub(crate) station: Station,
     pub(crate) request: Request,
-    pub(crate) key: Option<Identity>,
+    pub(crate) key: Option<KeyEpoch>,
     pub(crate) grants: Arc<KVVec<Grant>>,
     pub(crate) account: T,
 }

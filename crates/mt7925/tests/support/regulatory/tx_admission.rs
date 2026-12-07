@@ -4,7 +4,7 @@ use wireless_ieee80211::scatter::Span;
 use wireless_mac80211::{
     rx_data::{Cleartext, Role},
     rx_fragments::PacketNumber,
-    rx_security::{Algorithm, Identity, Install, Keys, Scope},
+    rx_security::{Algorithm, Install, KeyEpoch, Keys, Scope},
 };
 use wireless_mt7925::{
     control::{
@@ -398,7 +398,7 @@ fn controlled_port_and_exact_key_identity() -> Result<(), String> {
         admit(&registry, &rf, intent, &DATA, &[peer]),
         Err(Error::Port)
     );
-    let identity = install_key(&mut registry, station)?;
+    let (identity, stale) = install_key(&mut registry, station)?;
     peer.key = Some(identity);
     intent.request.protection = Protection::Encrypt;
     assert_eq!(
@@ -406,9 +406,13 @@ fn controlled_port_and_exact_key_identity() -> Result<(), String> {
         Err(Error::Key)
     );
     intent.key = Some(identity);
-    check(admit(&registry, &rf, intent, &DATA, &[peer]))?;
-    let mut stale = identity;
-    stale.generation = check(NonZeroU64::try_from(identity.generation.get() + 1))?;
+    let authority = check(admit(&registry, &rf, intent, &DATA, &[peer]))?;
+    let mut reprogrammed = peer;
+    reprogrammed.key = Some(stale);
+    assert_eq!(
+        authority.check(&registry, &rf.0, |_| Some(OwnerContext::Peer(reprogrammed))),
+        Err(Error::Key)
+    );
     intent.key = Some(stale);
     assert_eq!(
         admit(&registry, &rf, intent, &DATA, &[peer]),
@@ -417,7 +421,7 @@ fn controlled_port_and_exact_key_identity() -> Result<(), String> {
     Ok(())
 }
 
-fn install_key(registry: &mut Registry, station: Station) -> Result<Identity, String> {
+fn install_key(registry: &mut Registry, station: Station) -> Result<(KeyEpoch, KeyEpoch), String> {
     check(registry.close(station))?;
     let mut keys = Keys::new(Scope::Pairwise { peer: PEER }, false);
     let mut material = Some([0x42; 16]);
@@ -447,7 +451,16 @@ fn install_key(registry: &mut Registry, station: Station) -> Result<Identity, St
     check(check(batch.execute(&mut keys, &mut transport, &mut tx))?.commit(registry))?;
     check(registry.cancel_close(station))?;
     check(registry.activate(station))?;
-    Ok(op.identity())
+    let original = keys.epoch(0).ok_or("installed epoch")?;
+    // A reprogram of the same original material retains Identity but
+    // invalidates its epoch. Construct that exact stale authority without
+    // changing the registry used by this test.
+    let reprogram = check(keys.reprogram_quiesced(op.identity()))?;
+    check(keys.finish_install(reprogram, wireless_mac80211::rx_security::Outcome::Accepted))?;
+    let newer = keys.epoch(0).ok_or("reprogrammed epoch")?;
+    assert_eq!(original.identity(), newer.identity());
+    assert_ne!(original, newer);
+    Ok((original, newer))
 }
 
 #[test]
@@ -489,7 +502,7 @@ fn local_group_lease_and_tx_authority() -> Result<(), String> {
     assert_eq!(group.current(), Some(op.identity()));
     check(registry.cancel_close(interface))?;
     check(registry.activate(interface))?;
-    verify_group_tx(&registry, &rf, interface, group.current())?;
+    verify_group_tx(&registry, &rf, interface, group.current_epoch())?;
     check(registry.close(interface))?;
     let mut lease = check(group.take(&registry))?;
     let remove = check(lease.keys().begin_remove(op.identity()))?;
@@ -506,7 +519,7 @@ fn verify_group_tx(
     registry: &Registry,
     rf: &(Regulatory, Table),
     interface: Station,
-    key: Option<Identity>,
+    key: Option<KeyEpoch>,
 ) -> Result<(), String> {
     let grants = [Grant {
         interface,

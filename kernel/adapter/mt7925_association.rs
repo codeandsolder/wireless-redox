@@ -22,6 +22,7 @@ use wireless_ieee80211::{
 };
 use wireless_mac80211::{
     reorder::{Discard, Slot},
+    runtime::tx::{Peer as TxPeer, key::HardwareKeys},
     rx_ba::Agreement,
     rx_data::AggregateFormat,
     rx_fragments::Progress,
@@ -499,7 +500,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
             {
                 return Some(OwnerContext::Group {
                     interface: station,
-                    key: group.current(),
+                    key: group.current_epoch(),
                 });
             }
             let entry = state
@@ -510,7 +511,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
                 OwnerContext::Peer(PeerContext {
                     link,
                     policy,
-                    key: keys.pairwise.as_deref().and_then(local::live),
+                    key: keys.pairwise.as_deref().and_then(local::live_epoch),
                 })
             })
         })
@@ -764,8 +765,48 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         Ok(())
     }
 
-    /// Transfer the exact closed replay table for sleepable MCU programming.
-    pub(crate) fn take_key(&self, scope: Scope) -> core::result::Result<Lease, Failure> {
+    /// Rejoin the shared TX view of the original native pairwise table.
+    /// Caller holds the upper Core/Port serialization across this and the
+    /// eventual station activation. No material or replay state is copied.
+    pub(crate) fn refresh_tx_keys(
+        &self,
+        tx: &mut TxPeer<HardwareKeys>,
+    ) -> core::result::Result<(), Failure> {
+        tx.revoke_hardware_keys();
+        let _gate = self.gate.lock();
+        let mut state = self.state.lock();
+        if !self.admitted(&state) {
+            return Err(EPIPE.into());
+        }
+        let entry = state.peer(tx.lifetime()).ok_or(ENOENT)?;
+        let table = entry.owner.pairwise().ok_or(EBUSY)?;
+        tx.refresh_hardware_keys(table).map_err(|_| EACCES.into())
+    }
+
+    /// Transfer the exact closed pairwise replay/programming table and
+    /// revoke the corresponding shared TX view first. The caller retains
+    /// the original lease through MCU programming and returns it even
+    /// after a failure. No shared gate may reopen it until refresh.
+    pub(crate) fn take_pairwise_key(
+        &self,
+        tx: &mut TxPeer<HardwareKeys>,
+    ) -> core::result::Result<Lease, Failure> {
+        tx.revoke_hardware_keys();
+        self.take_key(Scope::Pairwise {
+            peer: tx.lifetime(),
+        })
+    }
+
+    /// Transfer the exact closed remote group replay table. Pairwise
+    /// checkout must also revoke the original shared scheduler owner.
+    pub(crate) fn take_group_key(&self, scope: Scope) -> core::result::Result<Lease, Failure> {
+        if !matches!(scope, Scope::Group { .. }) {
+            return Err(EINVAL.into());
+        }
+        self.take_key(scope)
+    }
+
+    fn take_key(&self, scope: Scope) -> core::result::Result<Lease, Failure> {
         let _gate = self.gate.lock();
         let mut state = self.state.lock();
         if !self.admitted(&state) {
@@ -776,6 +817,8 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
     }
 
     /// Even after device closure the original lease must be returned.
+    /// Shared TX remains revoked until refresh_tx_keys observes this exact
+    /// returned table and its definitive firmware result.
     pub(crate) fn restore_key(&self, lease: Lease) -> core::result::Result<(), Lease> {
         let _gate = self.gate.lock();
         let mut state = self.state.lock();

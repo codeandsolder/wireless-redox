@@ -12,6 +12,7 @@ use wireless_cfg80211::{
     regulatory::PolicyProvider,
     runtime::{control_port, station},
 };
+use wireless_mac80211::runtime::tx::key::KeyAuthority;
 use wireless_mac80211::{
     runtime::tx::{self as mac, Route},
     tx_scheduler::{OwnerSlot, PacketSlot, QueueId, QueueSlot},
@@ -30,7 +31,7 @@ pub(crate) type Gate<'a, 'i, 'r, I, R> = station::Gate<
 >;
 
 /// Enqueue without modifying the original Linux skb on rejection.
-pub(crate) fn enqueue<I: ProfileSource, R: PolicyProvider, K>(
+pub(crate) fn enqueue<I: ProfileSource, R: PolicyProvider, K: KeyAuthority>(
     gate: &mut Gate<'_, '_, '_, I, R>,
     link: &station::TxLink<'_, K>,
     route: Route,
@@ -40,7 +41,7 @@ pub(crate) fn enqueue<I: ProfileSource, R: PolicyProvider, K>(
 }
 
 /// Transfer the one skb allocated from the qualified netlink request.
-pub(crate) fn enqueue_control<I: ProfileSource, R: PolicyProvider, K>(
+pub(crate) fn enqueue_control<I: ProfileSource, R: PolicyProvider, K: KeyAuthority>(
     gate: &mut Gate<'_, '_, '_, I, R>,
     link: &station::TxLink<'_, K>,
     request: &control_port::Transmit<'_>,
@@ -52,7 +53,7 @@ pub(crate) fn enqueue_control<I: ProfileSource, R: PolicyProvider, K>(
 
 /// Retain the original packet and receipt before any DMA mapping. The
 /// platform must cancel the slot even when preparation returns an error.
-pub(crate) fn reserve<I: ProfileSource, R: PolicyProvider, K>(
+pub(crate) fn reserve<I: ProfileSource, R: PolicyProvider, K: KeyAuthority>(
     gate: &mut Gate<'_, '_, '_, I, R>,
     link: &station::TxLink<'_, K>,
     queue: QueueId,
