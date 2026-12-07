@@ -173,3 +173,32 @@ must leave the buffers and resource ownership intact.
 
 No firmware, controller, clock, GPIO or driver state was changed by
 this investigation. No raw live MMIO access was attempted.
+
+## 17:58 CET implementation checkpoint
+
+The register observation component was compiled in the actual ARM64
+6.18.64 Kbuild (prepared kernel in
+`quality/qualification-20261205-genl/arm64`, ABI-matched compiler,
+managed sccache). Both the Rust adapter and C helper emit AArch64
+objects; the helper's GCC/provider references are exported in the
+prepared kernel's genuine Module.symvers. The temporary Kbuild
+and compile-only probe registrations are preserved as
+`build/wr-native-20261207-b7e4/arm64-qualification/qualification.patch`;
+they are not competing changes to the shared probe owned by #266.
+The new reset decoder and observe function have stack frames of
+16 and 144 bytes. The entire old-foundation adapter stack check
+reports a pre-existing 2208-byte RX admission frame (2048-byte
+limit); #357 owns that correction. Three host behavioral tests
+pass, including actual captured running-board reset words.
+Disposable object and source outputs removed.
+
+The pinned OpenWrt kernel also has a shutdown retry defect:
+`drivers/remoteproc/qcom_q6v5_mpd.c:wcss_pd_stop()` calls the
+parent `rproc_shutdown()` even when child PAS shutdown fails.
+`drivers/remoteproc/remoteproc_core.c:__rproc_shutdown()` restores
+the child power count on that error. A retry can thus release the
+parent reference a second time; with another child live, the root
+could stop prematurely. Child shutdown and parent reference
+retirement must be separately recorded across retries. The
+packaging owner was notified on #272; no out-of-scope kernel
+patch is included here.
