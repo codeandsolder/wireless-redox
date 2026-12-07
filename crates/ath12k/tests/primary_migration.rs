@@ -93,7 +93,7 @@ fn completion(bytes: &[u8]) -> Result<Completion<'_>, String> {
 }
 
 #[test]
-fn command_wire_batch_is_atomic_and_bounded() -> Result<(), String> {
+fn command_wire_batch_is_atomic_and_bounded() {
     let entries = [
         Entry {
             mld: 17,
@@ -157,7 +157,6 @@ fn command_wire_batch_is_atomic_and_bounded() -> Result<(), String> {
         &[11, 0x80, 4, 0, 4, 0, 0xa3, 4, 255, 0, 0, 0, 0, 128, 18, 0]
     );
     assert_eq!(&full[32776..], &[4, 0, 0xa4, 4, 0xff, 0xf, 7, 0]);
-    Ok(())
 }
 
 #[test]
@@ -205,7 +204,7 @@ fn completion_records_preserve_status_and_reject_duplicate_or_truncated_arrays()
 }
 
 #[test]
-fn htt_response_echoes_exact_selectors_and_optional_ppe_source() -> Result<(), String> {
+fn htt_response_echoes_exact_selectors_and_optional_ppe_source() {
     assert_eq!(Indication::parse(&RAW), Ok(IND));
     assert_eq!(
         IND.response(0, NonZeroU16::new(0xabcd)),
@@ -229,7 +228,6 @@ fn htt_response_echoes_exact_selectors_and_optional_ppe_source() -> Result<(), S
         .response(0, None),
         Err(Error::Wire)
     );
-    Ok(())
 }
 
 fn with_links(
@@ -328,7 +326,7 @@ fn with_links(
 fn begin(owner: &mut Owner, registry: &Registry<'_>, new: Resolved) -> Result<Ticket, String> {
     checked(owner.begin(registry, new, BINDING, stamp(100), ONE.saturating_add(999)))
 }
-fn receipt(ticket: Ticket, side: Side, route: Resolved, producer: Producer) -> FenceReceipt {
+const fn receipt(ticket: Ticket, side: Side, route: Resolved, producer: Producer) -> FenceReceipt {
     FenceReceipt {
         ticket,
         side,
@@ -425,12 +423,7 @@ fn each_data_and_event_barrier_is_independently_required() -> Result<(), String>
                     }
                 }
             }
-            if omitted % 8 != 7 {
-                assert!(matches!(
-                    owner.response(ticket, registry, None, stamp(104)),
-                    Err(Error::State)
-                ));
-            } else {
+            if omitted % 8 == 7 {
                 let mut prepared =
                     Some(checked(owner.response(ticket, registry, None, stamp(104)))?);
                 checked(owner.response_published(&mut prepared))?;
@@ -440,6 +433,11 @@ fn each_data_and_event_barrier_is_independently_required() -> Result<(), String>
                     (Side::Old, old)
                 };
                 checked(owner.fenced(receipt(ticket, side, route, Producer::Events)))?;
+            } else {
+                assert!(matches!(
+                    owner.response(ticket, registry, None, stamp(104)),
+                    Err(Error::State)
+                ));
             }
             let mut installed = false;
             assert_eq!(
