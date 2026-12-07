@@ -2,11 +2,12 @@
 use core::num::NonZeroU64;
 use wireless_ath12k::{
     calibration_cache::{
-        Combined, Context, CounterScope, Counts, Diagnostic, EndToEnd, Error, Identifier,
-        Observation, Paprd, Profile, REFERENCE_BODY_BYTES, Rxdco, Snapshot, SwitchSite,
-        SwitchStats, SwitchTiming, Temperature, TemperatureSite, Validity,
+        Combined, Context, CounterScope, Counts, Diagnostic, EndToEnd, Error, Observation, Paprd,
+        REFERENCE_BODY_BYTES, Rxdco, Snapshot, SwitchSite, SwitchStats, SwitchTiming, Temperature,
+        TemperatureSite, Validity,
     },
     ce_hw::Chip,
+    diagnostic_catalog::{self, Identifier, Profile},
     transport::{BootIdentity, Radio},
 };
 use wireless_mac80211::telemetry::{Clock, Stamp};
@@ -231,7 +232,7 @@ const fn context(chip: Chip) -> Context {
 #[test]
 fn exact_firmware_catalogs_preserve_diagnostic_values_and_provenance() -> Result<(), Error> {
     for (chip, digest, embedded, ids) in CATALOGS {
-        let profile = Profile::from_digest(chip, digest)?;
+        let profile = Profile::from_digest(chip, digest).map_err(|_| Error::UnknownIdentifier)?;
         let ctx = context(chip);
         let id = |i: usize| {
             if embedded {
@@ -330,7 +331,7 @@ fn exact_firmware_catalogs_preserve_diagnostic_values_and_provenance() -> Result
 #[test]
 fn wrong_firmware_namespace_and_argument_lengths_are_rejected() -> Result<(), Error> {
     for (chip, digest, embedded, ids) in CATALOGS {
-        let profile = Profile::from_digest(chip, digest)?;
+        let profile = Profile::from_digest(chip, digest).map_err(|_| Error::UnknownIdentifier)?;
         let other_chip = if chip == Chip::Ipq5332 {
             Chip::Qcn6432
         } else {
@@ -338,11 +339,11 @@ fn wrong_firmware_namespace_and_argument_lengths_are_rejected() -> Result<(), Er
         };
         assert_eq!(
             Profile::from_digest(other_chip, digest),
-            Err(Error::UnknownImage)
+            Err(diagnostic_catalog::Error::UnknownImage)
         );
         assert_eq!(
             Profile::from_digest(chip, &digest[1..]),
-            Err(Error::UnknownImage)
+            Err(diagnostic_catalog::Error::UnknownImage)
         );
         let ctx = context(chip);
         let correct = |id| {
