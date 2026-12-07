@@ -53,3 +53,22 @@ offload templates, firmware 802.1X/PMK handshake offload, or MLO from this
 implementation. Physical association and full target integration remain to be
 qualified. Keep the issue open until the complete behavior passes the serial
 campaign validator.
+
+## Management RX follow-up
+
+Established AP RX now checks exact VDEV incarnation, live RF channel and
+acknowledged, non-transitional firmware association before invoking the
+shared PMF/BIP/AEAD admission and replay authority. Cryptography can run
+outside the IRQ-safe peer-registry lock while the process-context owner
+retains the original peer. A known preassociation peer has its own exact
+identity route; closing peers cannot use unknown-peer fallback. Five
+focused management tests and strict affected Clippy pass; the expanded
+concrete ARM64 adapter probe compiles.
+
+Physical qualification uses the campaign hardware lease API. Acquire
+Wave7 and the client radio (Asus AX200 or Wyse MT7925) atomically for 30
+minutes, run physical commands via hardware-run, renew and release with
+the receipt. Preserve wired management connectivity. Wave7 is currently
+leased by #354; production module registration #355 is still open, so no
+native AP association evidence yet. Do not reserve radios while doing
+host-only development.
