@@ -24,10 +24,8 @@ jobs:
         RUSTDOCFLAGS='-D warnings' cargo doc --locked --workspace --no-deps
         reference_dir=$(mktemp -d "$RUNNER_TEMP/wireless-reference.XXXXXXXX")
         trap 'rm -rf -- "$reference_dir"' EXIT
-        curl --fail --location --retry 3 --output "$reference_dir/backports-7.2.tar.zst" https://sources.openwrt.org/backports-7.2.tar.zst
-        mkdir "$reference_dir/openwrt-nl80211"
-        scripts/reference/prepare-openwrt-nl80211.sh --prepare "$reference_dir/backports-7.2.tar.zst" "$reference_dir/openwrt-nl80211" --download
-        crates/cfg80211/src/nl80211/generate-schema.sh --check "$reference_dir/openwrt-nl80211" "$reference_dir" "$SCCACHE_BIN" cc
+        reference=$(scripts/reference/prepare-openwrt-nl80211.sh --cached "$HOME/.cache/ci-reference-inputs/wireless-redox")
+        crates/cfg80211/src/nl80211/generate-schema.sh --check "$reference" "$reference_dir" "$SCCACHE_BIN" cc
   merge-gate:
     name: CI merge gate
     if: ${{ always() }}

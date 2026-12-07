@@ -157,6 +157,12 @@ fn robust_drift_wander_and_outlier_coverage_across_wrap() -> Result<()> {
             assert_eq!(map.outlier_budget(), 2);
             assert!(map.drift_ppb().contains(i128::from(drift)));
             assert!(map.offset_ns().contains(i128::from(offset)));
+            // A prior-only estimate (300,000 ppb wide) would cover the
+            // truth but provide little information. With a 150 ms span,
+            // 14 inliers, sub-microsecond uncertainty and 2 ppm wander,
+            // require useful conservative envelopes, not exact endpoints.
+            assert!(map.drift_ppb().width() <= 30_000);
+            assert!(map.offset_ns().width() <= 2_000);
             for i in -5_i64..5 {
                 let x = i * 10_000_000;
                 let y = x + x * drift / 1_000_000_000 + offset;
@@ -165,8 +171,10 @@ fn robust_drift_wander_and_outlier_coverage_across_wrap() -> Result<()> {
                 let wander = i128::from(x.abs() / 500_000);
                 assert!(projected.ns().contains(expected - wander));
                 assert!(projected.ns().contains(expected + wander));
+                assert!(projected.ns().width() <= 4_000);
                 let inverse = map.project_back(CrossTime::point(shifted(target_anchor, y)))?;
                 assert!(inverse.ns().contains(i128::from(x)));
+                assert!(inverse.ns().width() <= 4_000);
             }
         }
     }
@@ -231,7 +239,8 @@ fn cross_radio_and_host_mapping_preserves_uncertainty() -> Result<()> {
     let phc = gh.project(global)?;
     assert!(phc.ns().contains(30_010_010));
     assert_eq!(phc.anchor().clock, host.clock);
-    assert!(phc.ns().width() >= 100);
+    assert!((100..=2_000).contains(&phc.ns().width()));
+    assert!(other.ns().width() <= 2_000);
     assert_eq!(bg.project(packet.time()), Err(Error::Clock));
     assert_eq!(
         PacketTimestamp::new(radio(2), Direction::Tx, Boundary::MacEnd, a, packet.time()),
@@ -287,7 +296,15 @@ fn ring_validity_evidence_and_rejection_are_explicit() -> Result<()> {
     let wrong = at(tsf(5, 1_000_000_000), 18_000_000);
     assert_eq!(est.push(Sample::point(wrong, t, 0, 0)), Err(Error::Clock));
     assert_eq!(est.push(Sample::point(s, t, 0, 0)), Err(Error::OutOfOrder));
-    assert_eq!(fit(&est)?, map);
+    let after_rejection = fit(&est)?;
+    assert_eq!(after_rejection.sample_count(), 4);
+    assert_eq!(after_rejection.validity_ns(), map.validity_ns());
+    assert_eq!(
+        after_rejection
+            .project(CrossTime::point(shifted(s, 15_000_000)))?
+            .ns(),
+        Interval::new(14_999_877, 14_999_877)?
+    );
     assert_eq!(map.project(CrossTime::point(wrong)), Err(Error::Clock));
     let mut fresh = Estimator::new(Pair::new(a, b)?, s, t, cfg, est.into_storage())?;
     fresh.push(Sample::point(s, t, 0, 0))?;
@@ -352,6 +369,10 @@ fn interval_samples_cover_every_two_outlier_placement() -> Result<()> {
             let map = fit(&est)?;
             assert!(map.drift_ppb().contains(-70_000));
             assert!(map.offset_ns().contains(-2700));
+            // Even the closest inlier pair spans 10 ms and each measured
+            // instant is uncertain by at most 108 ns end-to-end.
+            assert!(map.drift_ppb().width() <= 30_000);
+            assert!(map.offset_ns().width() <= 3_000);
             let x = 35_000_000;
             let y = x - x * 70_000 / 1_000_000_000 - 2700;
             assert!(

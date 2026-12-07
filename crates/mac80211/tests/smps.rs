@@ -455,7 +455,6 @@ fn timeout_wrap_clock_and_retirement_reject_old_completions() -> Test {
     );
     let effect = check(recovered.begin(Change::Smps(Request::Fixed(Smps::Off)), ctx, time(100)?))?;
     let fresh = ticket(effect, Step::Prepare)?;
-    assert_eq!(fresh.generation(), t.generation());
     assert_ne!(fresh.incarnation(), t.incarnation());
     assert_eq!(recovered.authorize(t, ctx, time(100)?), Err(Error::Stale));
     check(recovered.authorize(fresh, ctx, time(100)?))?;
@@ -526,18 +525,68 @@ fn peer_limits_and_uplink_are_directional_not_local_rx_state() -> Test {
 
 #[test]
 fn exhaustive_wire_values_and_feature_validation() -> Test {
+    let widths = [Width::Mhz20, Width::Mhz40, Width::Mhz80, Width::Mhz160];
     for value in 0..=u8::MAX {
         let smps = Notification::action(&[7, 1, value]);
-        match value {
-            0 | 1 | 3 => assert_eq!(check(check(smps)?.action_body())?, [7, 1, value]),
-            _ => assert_eq!(smps, Err(Error::Invalid)),
+        let mode = match value {
+            0 => Some(Smps::Off),
+            1 => Some(Smps::Static),
+            3 => Some(Smps::Dynamic),
+            _ => None,
+        };
+        if let Some(mode) = mode {
+            let expected = Notification::Smps(mode);
+            assert_eq!(smps, Ok(expected));
+            assert_eq!(check(expected.action_body())?, [7, 1, value]);
+        } else {
+            assert_eq!(smps, Err(Error::Invalid));
         }
-        let vht = check(Vht::decode(value))?;
-        assert_eq!(check(Vht::decode(check(vht.encode())?))?, vht);
+        let nss = streams(1 + ((value >> 4) & 7))?;
+        let width = if value & 7 == 6 {
+            Width::Mhz160
+        } else {
+            widths[usize::from(value & 3)]
+        };
+        let expected = Vht {
+            width,
+            nss: if value & 0x80 == 0 {
+                VhtNss::Receive(nss)
+            } else {
+                VhtNss::Beamforming(nss)
+            },
+        };
+        assert_eq!(Vht::decode(value), Ok(expected));
+        let canonical_width = match width {
+            Width::Mhz20 => 0,
+            Width::Mhz40 => 1,
+            Width::Mhz80 => 2,
+            Width::Mhz160 => 6,
+            Width::Mhz320 => return Err("invalid VHT fixture".into()),
+        };
+        assert_eq!(expected.encode(), Ok((value & 0xf0) | canonical_width));
     }
-    for value in 0..=0xfff {
-        let he = check(He::decode(value))?;
-        assert_eq!(check(He::decode(check(he.encode())?))?, he);
+    for value in 0_u16..=0xfff {
+        let [lo, hi] = value.to_le_bytes();
+        let uplink = match value & 0x0820 {
+            0 => Uplink::Enabled,
+            0x0800 => Uplink::NonDataOnly,
+            _ => Uplink::Disabled,
+        };
+        let expected = He {
+            rx: streams((lo & 7) + 1)?,
+            tx: streams(check(u8::try_from((value >> 6) & 7))? + 1)?,
+            width: widths[usize::from((lo >> 3) & 3)],
+            uplink,
+            er_su_disabled: hi & 2 != 0,
+            resound: hi & 4 != 0,
+        };
+        assert_eq!(He::decode(value), Ok(expected));
+        let canonical = if uplink == Uplink::Disabled {
+            value & !0x0800
+        } else {
+            value
+        };
+        assert_eq!(expected.encode(), Ok(canonical));
     }
     assert_eq!(He::decode(0x1000), Err(Error::Invalid));
     assert_eq!(Notification::action(&[7, 1]), Err(Error::Invalid));

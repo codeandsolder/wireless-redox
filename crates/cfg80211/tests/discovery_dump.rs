@@ -165,5 +165,52 @@ fn existing_wireless_netdev_can_select_an_invisible_phy() -> Test {
             ..
         }
     ));
+    assert!(reg.visible_wiphys(NS).all(|id| id.index() != 42));
+    assert!(
+        reg.visible_interfaces(NS)
+            .all(|view| view.id.wiphy().index() != 42)
+    );
+    Ok(())
+}
+
+#[test]
+fn unfiltered_dumps_expose_only_the_requesting_namespace() -> Test {
+    let mut inventory = inventory()?;
+    let reg = inventory.registry();
+    for (ns, expected_phys, expected_indices) in [
+        (
+            NS,
+            &[0, 2, 3, 4][..],
+            &[10, 11, 12, 14, 101, 102, 107, 108, 110, 111, 113, 114][..],
+        ),
+        (NS2, &[1][..], &[10, 13, 105][..]),
+    ] {
+        let wire = Selectors::default().message(u::NL80211_CMD_GET_WIPHY)?;
+        let Operation::DumpWiphy { filter, split } =
+            check(prepare(&reg, ns, &wire, true))?.operation
+        else {
+            return Err("wiphy dump not available".into());
+        };
+        assert!(!split);
+        let mut phys = reg
+            .visible_wiphys(ns)
+            .filter(|id| filter.matches(id.index()))
+            .map(wireless_cfg80211::inventory::WiphyId::index)
+            .collect::<Vec<_>>();
+        phys.sort_unstable();
+        assert_eq!(phys, expected_phys);
+        let wire = Selectors::default().message(u::NL80211_CMD_GET_INTERFACE)?;
+        let Operation::DumpInterfaces(filter) = check(prepare(&reg, ns, &wire, true))?.operation
+        else {
+            return Err("interface dump not available".into());
+        };
+        let mut indices = reg
+            .visible_interfaces(ns)
+            .filter(|v| filter.matches(v.id.wiphy().index()))
+            .filter_map(|v| v.spec.ifindex.map(core::num::NonZeroU32::get))
+            .collect::<Vec<_>>();
+        indices.sort_unstable();
+        assert_eq!(indices, expected_indices);
+    }
     Ok(())
 }

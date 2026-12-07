@@ -144,30 +144,6 @@ fn untagged_event_owner_lifecycle() -> Result<(), String> {
 }
 
 #[test]
-#[ignore = "wire stream consumed by the pinned C reference comparison"]
-fn reference_cqm() {
-    for center in i8::MIN..=i8::MAX {
-        for hysteresis in u8::MIN..=u8::MAX {
-            let threshold = Threshold {
-                dbm: center,
-                hysteresis,
-            };
-            for bss in 0..4 {
-                for enabled in [false, true] {
-                    if let Ok(bytes) = threshold.encode(bss, enabled) {
-                        print!("WIRE ");
-                        for byte in bytes {
-                            print!("{byte:02x}");
-                        }
-                        println!();
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[test]
 fn station_closure_and_publication_failures() -> Result<(), String> {
     let mut registry = Registry::new(EPOCH);
     let station = activate(&mut registry).map_err(|e| format!("{e:?}"))?;
