@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Read-only FTM diagnostic layout recovered from the MT7925 August 2026 image.
+//! Read-only FTM diagnostics recovered from the MT7925 August 2026 image.
 //!
-//! This is an internal firmware RAM format, not a unified MCU command ABI.
-//! It provides no hardware access, capability advertisement or RF activation.
-//! See docs/qualification/features/219-mt7925-implementation.md for provenance.
+//! The RAM snapshot is an internal firmware format. The NAN completion
+//! decoder is a separate, firmware-produced unified MCU event. Neither
+//! qualifies a host ranging request, session identity, or RF activation.
+//! See docs/qualification/features/219-mt7925-mcu.md and
+//! docs/qualification/features/219-mt7925-implementation.md for provenance.
 
 use wireless_ieee80211::{
     element::ElementId,
@@ -16,6 +18,84 @@ use wireless_mac80211::{
     },
     telemetry::Stamp,
 };
+
+use crate::{session::Event, tlv};
+
+/// Unified NAN event containing the recovered FTM completion tag.
+pub const NAN_EVENT_ID: u8 = 0x56;
+/// `FTM_DONE` tag in the unified NAN event (not a command tag).
+pub const NAN_FTM_DONE_TAG: u16 = 12;
+
+/// Malformed NAN completion envelope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NanCompletionError {
+    /// Missing NAN event prefix, wrong known record extent or duplicate report.
+    Geometry,
+    /// Malformed TLV stream, including unrelated TLVs in this event.
+    Wire(tlv::Error),
+}
+
+impl From<tlv::Error> for NanCompletionError {
+    fn from(error: tlv::Error) -> Self {
+        Self::Wire(error)
+    }
+}
+
+/// One firmware-produced NAN `FTM_DONE` notification, without host attribution.
+///
+/// The recovered initiator completion callback copies the peer address and
+/// forty bytes from its NAN peer record. These bytes are not qualified as
+/// a host session result, distance, status or calibrated timestamps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NanCompletion<'a> {
+    /// Peer MAC copied by the firmware callback, not a session identifier.
+    pub peer: [u8; 6],
+    /// Original bytes between the MAC and the report, not written by the callback.
+    pub opaque: [u8; 2],
+    /// Original report structure (peer record +0x28), with unresolved semantics.
+    pub report: [u8; 40],
+    /// Entire original event, including its prefix and any other TLVs.
+    pub event: Event<'a>,
+}
+
+/// Decode a NAN `FTM_DONE` report without consuming a solicited command.
+///
+/// The August firmware's event producer allocates one 48-byte payload with
+/// an inclusive TLV length of 52. Validate the complete TLV stream and keep
+/// all original data. Other event IDs, legacy or solicited packets and NAN
+/// events without this tag convey no FTM observation.
+///
+/// # Errors
+/// Truncated prefix or TLV, wrong report length or duplicate completion tag.
+pub fn decode_nan_completion(
+    event: Event<'_>,
+) -> Result<Option<NanCompletion<'_>>, NanCompletionError> {
+    if event.id != NAN_EVENT_ID || event.options & 6 != 6 {
+        return Ok(None);
+    }
+    let mut input = event.payload.get(4..).ok_or(NanCompletionError::Geometry)?;
+    let mut completion = None;
+    while !input.is_empty() {
+        let (record, rest) = tlv::split(input)?;
+        input = rest;
+        if record.tag != NAN_FTM_DONE_TAG {
+            continue;
+        }
+        let body = <&[u8; 48]>::try_from(record.body).map_err(|_| NanCompletionError::Geometry)?;
+        if completion
+            .replace(NanCompletion {
+                peer: array(body, 0),
+                opaque: array(body, 6),
+                report: array(body, 8),
+                event,
+            })
+            .is_some()
+        {
+            return Err(NanCompletionError::Geometry);
+        }
+    }
+    Ok(completion)
+}
 
 /// Start address of the captured firmware data region.
 pub const REGION_BASE: u32 = 0x0220_0000;

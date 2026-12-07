@@ -179,6 +179,18 @@ impl Airtime {
     }
 }
 
+/// Fairness evidence for one owner's access category, separate from AQL.
+/// In-flight packets may have a zero estimate, but still incur measured
+/// airtime when their terminal receipt arrives.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct CreditState {
+    pub(super) replenished_epoch: u64,
+    pub(super) selected_epoch: u64,
+    pub(super) outstanding: usize,
+    pub(super) charged_since_selection: bool,
+    pub(super) last_tx_metered: bool,
+}
+
 /// Storage for one station/interface, allocated before admission starts.
 #[derive(Debug, Default)]
 pub struct OwnerSlot {
@@ -188,10 +200,35 @@ pub struct OwnerSlot {
     pub(super) closing: bool,
     pub(super) weight: u16,
     pub(super) airtime: [Airtime; 4],
+    pub(super) credit: [CreditState; 4],
     pub(super) limits: Option<[Limits; 4]>,
     pub(super) ba: [Option<BaState>; 8],
     pub(super) tokens: DialogTokens,
     pub(super) sequences: [State; 16],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RoundVisit {
+    #[default]
+    Unvisited,
+    Selected(u64),
+    Reserved(u64),
+}
+
+impl RoundVisit {
+    pub(super) const fn visited_in(self, round: u64) -> bool {
+        matches!(self, Self::Selected(value) | Self::Reserved(value) if value == round)
+    }
+
+    pub(super) const fn declined_in(self, round: u64) -> bool {
+        matches!(self, Self::Selected(value) if value == round)
+    }
+
+    pub(super) const fn note_reservation(&mut self) {
+        if let Self::Selected(round) = *self {
+            *self = Self::Reserved(round);
+        }
+    }
 }
 
 /// Storage for one TXQ, allocated in process context.
@@ -203,7 +240,7 @@ pub struct QueueSlot {
     pub(super) closing: bool,
     pub(super) stops: u8,
     pub(super) selected: bool,
-    pub(super) round: u64,
+    pub(super) visit: RoundVisit,
     pub(super) active: bool,
     pub(super) previous: Option<usize>,
     pub(super) next: Option<usize>,

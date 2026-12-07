@@ -826,15 +826,6 @@ where
         self.scheduler.next_queue(ac).map_err(Into::into)
     }
 
-    /// Select within a per-queue bounded service round, skipping already
-    /// yielded queues without replenishing their deficit again.
-    ///
-    /// # Errors
-    /// Inconsistent scheduler storage.
-    pub fn next_yielding_queue(&mut self, ac: Ac) -> Result<Selection, Error> {
-        self.scheduler.next_yielding_queue(ac).map_err(Into::into)
-    }
-
     /// Inspect the exact route of the selected queued owner. No external
     /// station index or numeric link ID is sufficient to reconstruct it.
     ///
@@ -850,15 +841,6 @@ where
     /// Stale queue or no current selection.
     pub fn return_queue(&mut self, queue: QueueId, now: u64) -> Result<(), Error> {
         self.scheduler.return_queue(queue, now).map_err(Into::into)
-    }
-
-    /// Yield a selected queue after a bounded quantum or declined head.
-    /// The original FIFO and physical accounting stay unchanged.
-    ///
-    /// # Errors
-    /// Stale queue or no current selection.
-    pub fn yield_queue(&mut self, queue: QueueId, now: u64) -> Result<(), Error> {
-        self.scheduler.yield_queue(queue, now).map_err(Into::into)
     }
 
     /// Reserve one original owner only while its actual MLME and key state
