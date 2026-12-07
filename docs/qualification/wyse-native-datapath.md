@@ -44,50 +44,77 @@ Rejection leaves carrier and admission closed.
 
 Retain the transport and exact activation receipt. Call
 transport.close(activation) before replacing the native WCID/BSS or shared
-connection. It revokes exact shared admission first and then joins host
-producers outside Core/Port. Old receipts cannot close replacement connections.
+connection. It revokes exact shared admission, closes the original scheduler
+queues, requests terminal drainage and joins host producers outside Core/Port.
+The same terminal worker retires only software-owned packets, reports
+never-published control status, and releases their scheduler credit. Armed
+hardware packets remain owned until actual completion or DMA fencing.
+Unrelated peers continue scheduling. Even an empty closed FIFO transitions to
+Drained and wakes the lifecycle owner. Old receipts cannot close replacement
+connections.
+
+Then call transport.retire() for the exact connection. BUSY retains ownership
+until host producer closure, software drain, physical terminal receipts and
+control status transport have joined. Terminal progress wakes the original
+control owner. This is separate from the native WCID/event fence required
+before recycling a physical station.
+
+## TX statistics
+
+The original netdev and shared station retain the same lifetime counters,
+without retaining a netdev pointer after unregister. Host FIFO admission is
+not a transmission. The original MAC terminal receipt identifies Ethernet
+origin independently of the optional netlink status cookie. Actual physical
+completion counts a TX packet/bytes (not an ACK claim); never-published
+cancellation counts a drop. Netlink control frames, with or without a status
+cookie, do not count as host Ethernet. Immediate host rejection and closed
+FIFO disposal count drops; retry leaves counters unchanged. Direct-submit
+diagnostic counts definitive physical handoff. The C ndo_get_stats64 bridge
+combines native Rust TX counters with existing Linux RX/generic statistics.
 
 ## Qualification
 
 The ARM64 production module composed with queued #359 source
-0eaf19419e7c57d88e576cc60f0e3bdc2742cfca and the #361 activation checkpoint
-25907c40f1dbf5c8dd60d5b9ba625153ccbb581e linked with vermagic
-6.18.64 SMP mod_unload aarch64. The diagnostic module forces instantiation of
-DataTransport::activate and close, not just their generic definitions.
-
-Maximum stack frames: production 1920, diagnostic 2016, MT7925 1072, mac80211
-1744 bytes; limit 2048. Managed compiler cache used. The production/diagnostic
-module root .stack_sizes section emits a modpost warning but both link.
+0eaf19419e7c57d88e576cc60f0e3bdc2742cfca and #361 checkpoint 7e130bc
+linked with vermagic 6.18.64 SMP mod_unload aarch64. The diagnostic module
+instantiates activation, close and retirement. Maximum stack frames:
+production 1920, diagnostic 2016, MT7925 1072, mac80211 1744 bytes;
+limit 2048. Managed compiler cache used. The module root .stack_sizes section
+emits a modpost warning but both link.
 
 The 70 earlier datapath behavioral tests cover saturated descriptor credit
 return before firmware terminal, token-limited credit, and 2400 published
-packets through wrap. The current cfg80211 suites pass 56 tests (27 endpoint,
-7 dispatch, 14 production, 8 runtime), including parked FIFO ordering,
-racing credit, stale teardown and rejected activation. Strict affected Clippy
-passes after making the infallible activation commit const (edc84b3).
+packets through wrap. The current cfg80211 suites pass 56 tests (27 dispatch,
+7 endpoint, 14 production, 8 runtime). All 16 MAC runtime tests pass,
+including a closed peer with an armed physical owner, original queued
+Ethernet and netlink frames (with and without cookie), and independent
+peer scheduling. Strict affected MAC Clippy passed.
+
+The x86 KVM guest on the existing exact test-kernel build (not the Wyse
+running kernel) passed actual iw/ip create, rename, admin up/down,
+delete/recreate and module unload, including sysfs TX-statistics reads
+on the inactive and replacement interfaces. This exercises the actual
+stats ABI, not physical RF packet delivery.
 
 ## Integration gate
 
 Publication requires #353, #359 and #360 through the campaign gate.
-The #360 claim expired; the pump and witness adaptations are now committed,
-including the CoreSink::bind wake callback, Delivery::credit and
-terminal::Sink::wake joined_terminal argument.
+The #360 claim expired; pump and witness adaptations are committed.
+Combined production compilation previously failed because the concrete #359
+host implements the old Management::non_data signature and lacks
+receive_management. The real #360 Service/Effects must be bound into the
+concrete host, including the DataTransport lifecycle above.
 
-A disposable merge of queued #359, archived #360 be55548, and #361 at
-3d8629b had no source conflicts. Combined production compilation still
-fails because the concrete #359 host implements the old Management::non_data
-signature and lacks receive_management. The real #360 Service/Effects must
-be bound into the concrete host, including the DataTransport lifecycle
-above. Do not paper over this with placeholder callbacks.
+The combined nonbinding diagnostic module now compiles and links with
+archived #360 be55548, queued #359 0eaf194 and #361 7e130bc.
+The two disposable merge resolutions retain the control branch's
+with_tx_publication producer gate while returning Submission::Published,
+and retain its runtime_control imports alongside netdev::TxStats.
+Stack gate passes: 1511 adapter functions, maximum 2016 bytes; 310 MT7925
+functions, maximum 1072 bytes; 446 mac80211 functions, maximum 1744 bytes.
+These are scratch merge resolutions, not edits to the archived control branch.
 
 #359 serial job 163 remains gated by #353 exact-target qualification,
-which is blocked by sccache-deduplicated #1089. No physical target was
-changed and no RF result is claimed.
-
-The combined nonbinding diagnostic module also compiles and links with
-archived #360 be55548, queued #359 0eaf194, and #361 edc84b3. The merge
-has no source conflicts. Stack gate passes: 1503 adapter functions, maximum
-2016 bytes; 310 MT7925 functions, maximum 1072 bytes; 446 mac80211 functions,
-maximum 1744 bytes. This isolates the remaining production integration
-failure to the concrete control-host handoff rather than the shared
-datapath compilation.
+which is blocked by sccache-deduplicated #1089 (managed standalone rustc
+--emit link rejection reproduced again). No physical target was changed
+and no RF result is claimed.
