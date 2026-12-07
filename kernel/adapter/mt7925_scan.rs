@@ -372,16 +372,22 @@ impl Session {
 
     /// Issue only the next original batch. A failed start with ambiguous
     /// publication still retains the native operation for fenced recovery.
-    /// The caller must serialize the shared scan/RF owner through physical
-    /// visibility; can_start must revalidate the exact shared target and
-    /// every retained grant, not merely check that a copied grant exists.
+    /// The caller revalidates the exact shared target and all retained
+    /// grants inside the original shared lock, invoking the one-shot
+    /// doorbell while holding that lock. The native command lock is
+    /// held, but no shared lock is held during mapping, space waits or ACK.
+    /// No shared callback may enter the Port or command owner.
     #[inline(never)]
     pub(crate) fn start<P: Frontend>(
         &mut self,
         live: &mut Live<'_, P>,
         routes: &Routes,
         antennas: u8,
-        can_start: impl FnOnce(Target, &[rf::Grant]) -> bool,
+        publish: impl FnOnce(
+            Target,
+            &[rf::Grant],
+            &mut wireless_mt7925::transport::Doorbell<'_>,
+        ) -> Result,
     ) -> core::result::Result<(), Failure> {
         if self.state::<P>(live) != State::Ready || !live.context.offchannel_idle() {
             return Err(Failure::Kernel(EBUSY));
@@ -406,24 +412,41 @@ impl Session {
         .map_err(|_| Failure::Kernel(EACCES))?;
         let batch = plan.next().ok_or(Failure::Kernel(EINVAL))?;
         let mut installed = None;
-        let result =
-            live.context
-                .start_scan(live.engine, live.stations, self.target, &batch, |ticket| {
-                    if !can_start(self.input.target, self.input.grants.as_slice()) {
-                        return Err(EINTR);
-                    }
-                    let observation = Observation::new(
-                        self.host,
-                        self.gate.clone(),
-                        self.revision,
-                        ticket,
-                        batch.channels,
-                        antennas,
-                    )?;
-                    routes.install(observation)?;
-                    installed = Some(ticket);
-                    Ok(())
-                });
+        let result = live.context.start_scan(
+            live.engine,
+            live.stations,
+            self.target,
+            &batch,
+            |ticket| {
+                Observation::new(
+                    self.host,
+                    self.gate.clone(),
+                    self.revision,
+                    ticket,
+                    batch.channels,
+                    antennas,
+                )
+            },
+            |observation, doorbell| {
+                // Both the host revision and observation route must be
+                // current *inside* the shared admission lock. A revocation
+                // while waiting for Core must not expose an old command.
+                let native = observation.native;
+                doorbell.with_precondition(
+                    || {
+                        if !self.gate.current(self.revision)
+                            || monotonic_ms() >= self.target.deadline_ms
+                        {
+                            return Err(EINTR);
+                        }
+                        routes.install(observation)?;
+                        installed = Some(native);
+                        Ok(())
+                    },
+                    |doorbell| publish(self.input.target, self.input.grants.as_slice(), doorbell),
+                )
+            },
+        );
         match result {
             Ok(ticket) => {
                 self.native = Some(ticket);

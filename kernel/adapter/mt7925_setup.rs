@@ -502,13 +502,14 @@ impl Context {
     /// Reserve an immediate scan using the same radio and event owner
     /// as the installed command rings. The registry callback runs only
     /// during preparation, before the MCU command can sleep.
-    pub(crate) fn start_scan<E: Observer, S: ReceiveSink, D: DataTx, F, T, C>(
+    pub(crate) fn start_scan<E: Observer, S: ReceiveSink, D: DataTx, F, T, C, A>(
         &mut self,
         engine: &Engine<EventRouter<E>, S, D, F>,
         stations: &super::mt7925_station::Stations<T, C>,
         target: offchannel::ScanTarget,
         request: &scan::Request<'_>,
-        before_publish: impl FnOnce(offchannel::Ticket) -> Result,
+        before_stage: impl FnOnce(offchannel::Ticket) -> Result<A>,
+        publish: impl FnOnce(A, &mut wireless_mt7925::transport::Doorbell<'_>) -> Result,
     ) -> core::result::Result<offchannel::Ticket, Failure>
     where
         T: Send + 'static,
@@ -524,7 +525,8 @@ impl Context {
             &self.offchannel,
             engine,
             self.policy_scratch.as_mut_slice(),
-            before_publish,
+            before_stage,
+            publish,
             |owner, scratch| {
                 stations.encode(|registry| {
                     owner.lock().prepare_scan(
@@ -564,6 +566,7 @@ impl Context {
             engine,
             self.policy_scratch.as_mut_slice(),
             |_| Ok(()),
+            |(), doorbell| super::mt7925_offchannel::unconditional(doorbell),
             |owner, scratch| {
                 stations.encode(|registry| {
                     owner
@@ -646,6 +649,7 @@ impl Context {
             engine,
             self.policy_scratch.as_mut_slice(),
             |_| Ok(()),
+            |(), doorbell| super::mt7925_offchannel::unconditional(doorbell),
             |owner, scratch| {
                 stations.encode(|registry| {
                     owner.lock().prepare_roc(

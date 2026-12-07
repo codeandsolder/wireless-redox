@@ -9,7 +9,7 @@
 use core::num::NonZeroU64;
 use kernel::prelude::*;
 use wireless_cfg80211::{dispatch::Target, regulatory::Grant, scan::Ticket as HostTicket};
-use wireless_mt7925::offchannel::Ticket;
+use wireless_mt7925::{offchannel::Ticket, transport::Doorbell};
 
 use super::{
     mt7925::monotonic_ms,
@@ -104,7 +104,8 @@ impl Batch {
         live: &mut Live<'_, P>,
         routes: &Routes,
         antennas: u8,
-        mut admitted: impl FnMut(Target, &[Grant]) -> bool,
+        admitted: impl FnOnce(Target, &[Grant]) -> bool,
+        publish: impl FnOnce(Target, &[Grant], &mut Doorbell<'_>) -> Result,
         firmware_fence: impl FnOnce(&mut Live<'_, P>, Ticket) -> Result<bool>,
     ) -> Pass {
         if self.faulted {
@@ -131,7 +132,7 @@ impl Batch {
         }
         match state {
             State::Ready => {
-                let started = self.session.start::<P>(live, routes, antennas, admitted);
+                let started = self.session.start::<P>(live, routes, antennas, publish);
                 self.observation = self.session.native();
                 if let Err(error) = started
                     && matches!(self.session.state::<P>(live), State::Ready)

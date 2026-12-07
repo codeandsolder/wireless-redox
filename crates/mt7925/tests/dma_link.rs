@@ -7,7 +7,7 @@ use wireless_mt7925::{
     pci::{RingKind, RingMemory},
     ring::{self, Io, Ring, Slot},
     session::{Epoch, Event, Session},
-    transport::{Link, Publication, Received, SessionTransport},
+    transport::{GuardedLink, Link, Publication, Received, SessionTransport},
 };
 
 const EPOCH: Epoch = Epoch {
@@ -387,11 +387,19 @@ fn full_ring_waits_and_fence_timeout_preserves_owners() -> Result<(), String> {
     platform.progress = true;
     {
         let mut link = check(DmaLink::new(&mut mcu, &mut fw, &mut platform))?;
-        check(link.publish(RingKind::TxFirmware, &[], &[3]))?;
+        // The ring was full; the guarded attempt waits for old work to
+        // drain before evaluating current admission, then declines publication.
+        assert_eq!(
+            link.publish_guarded(RingKind::TxFirmware, &[], &[3], |_| {
+                Err(Error::Platform(42))
+            }),
+            Err(Publication::Unpublished(Error::Platform(42)))
+        );
+        check(link.publish(RingKind::TxFirmware, &[], &[4]))?;
         check(link.flush_firmware(8000))?;
     }
     assert_eq!(fw.queued(), 0);
-    assert_eq!(platform.reclaimed, (0..127).collect::<Vec<_>>());
+    assert_eq!(platform.reclaimed, (0..128).collect::<Vec<_>>());
     assert_eq!(
         platform.waits,
         [
@@ -516,4 +524,188 @@ fn installed_vendor_firmware_download() -> Result<(), String> {
             .map_err(|e| e.to_string())?,
     )?;
     simulate_vendor_download(&patch, &ram)
+}
+
+type GuardedTransport<'a, 'b, 'c> =
+    SessionTransport<'a, DmaLink<'b, Backend, Mock, &'c mut [Slot<Owners<usize>>]>>;
+
+const GUARDED_COMMAND: wireless_mt7925::mcu::Command = wireless_mt7925::mcu::Command::Legacy {
+    id: 1,
+    kind: wireless_mt7925::mcu::LegacyKind::Basic,
+    destination: wireless_mt7925::mcu::Destination::Network,
+};
+
+fn guarded_denials(transport: &mut GuardedTransport<'_, '_, '_>, mcu_io: &Backend) {
+    use wireless_mt7925::{session::Reply, transport};
+    // A revocation after staging but before visibility must not consume
+    // the MCU session or expose a descriptor, even with multiple mappings.
+    assert_eq!(
+        transport.transact_guarded(GUARDED_COMMAND, Reply::Expected, &vec![0; 32000], |_| {
+            assert_eq!(mcu_io.0.borrow().doorbells, 0);
+            assert_eq!(mcu_io.0.borrow().descriptors.len(), 1);
+            Err(Error::Platform(91))
+        }),
+        Err(transport::Error::Publication(Publication::Unpublished(
+            Error::Platform(91)
+        )))
+    );
+    assert!(transport.is_idle());
+    assert_eq!(
+        transport.transact_guarded(GUARDED_COMMAND, Reply::Expected, &[1], |_| Ok(())),
+        Err(transport::Error::Publication(Publication::Unpublished(
+            Error::GateSkipped
+        )))
+    );
+    assert!(transport.is_idle());
+    // A native policy revocation while obtaining the outer shared
+    // admission lock must be checked at commit, not before waiting.
+    let current = core::cell::Cell::new(true);
+    assert_eq!(
+        transport.transact_guarded(GUARDED_COMMAND, Reply::Expected, &[1], |doorbell| {
+            doorbell.with_precondition(
+                || {
+                    if current.get() {
+                        Ok(())
+                    } else {
+                        Err(Error::Platform(93))
+                    }
+                },
+                |doorbell| {
+                    current.set(false);
+                    doorbell.commit();
+                    Ok(())
+                },
+            )
+        }),
+        Err(transport::Error::Publication(Publication::Unpublished(
+            Error::Platform(93)
+        )))
+    );
+    assert!(transport.is_idle());
+}
+
+#[test]
+fn guarded_commands_preserve_visibility_and_original_dma_ownership() -> Result<(), String> {
+    use wireless_mt7925::{mcu::Response, session::Reply, transport};
+    let mcu_io = Backend::default();
+    let fw_io = Backend::default();
+    let mut mcu_slots = slots(RingKind::TxMcu);
+    let mut fw_slots = slots(RingKind::TxFirmware);
+    let mut mcu = setup(RingKind::TxMcu, &mut mcu_slots, mcu_io.clone())?;
+    let mut fw = setup(RingKind::TxFirmware, &mut fw_slots, fw_io.clone())?;
+    let mut platform = Mock::new(mcu_io.clone(), fw_io);
+    let mut session = Session::new(EPOCH);
+    let mut scratch = [0; 64];
+    {
+        let mut link = check(DmaLink::new(&mut mcu, &mut fw, &mut platform))?;
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        guarded_denials(&mut transport, &mcu_io);
+        // The real producer transition happens within the admission scope.
+        // Firmware response consumption happens only after the scope exits.
+        assert_eq!(
+            check(transport.transact_guarded(
+                GUARDED_COMMAND,
+                Reply::Expected,
+                &[2],
+                |doorbell| {
+                    assert_eq!(mcu_io.0.borrow().doorbells, 0);
+                    doorbell.commit();
+                    assert_eq!(mcu_io.0.borrow().doorbells, 1);
+                    assert_eq!(mcu_io.0.borrow().consumer, 0);
+                    doorbell.commit();
+                    assert_eq!(mcu_io.0.borrow().doorbells, 1);
+                    Ok(())
+                }
+            ))?,
+            Response::Data(&[])
+        );
+        assert!(transport.is_idle());
+        assert_eq!(mcu_io.0.borrow().consumer, 1);
+        // A barrier failure is definitely unpublished despite attempted
+        // commit. A later successful command must reuse the live session.
+        mcu_io.0.borrow_mut().fault = Fault::Barrier;
+        assert_eq!(
+            transport.transact_guarded(GUARDED_COMMAND, Reply::Expected, &[3], |doorbell| {
+                doorbell.commit();
+                Ok(())
+            }),
+            Err(transport::Error::Publication(Publication::Unpublished(
+                Error::Ring(ring::Error::Io(Fault::Barrier))
+            )))
+        );
+        assert!(transport.is_idle());
+        mcu_io.0.borrow_mut().fault = Fault::None;
+        // An error returned *after* visibility must never be treated as
+        // a rejected unpublished request or permit a second MCU command.
+        assert_eq!(
+            transport.transact_guarded(GUARDED_COMMAND, Reply::Expected, &[4], |doorbell| {
+                doorbell.commit();
+                Err(Error::Platform(92))
+            }),
+            Err(transport::Error::Publication(Publication::Ambiguous(
+                Error::Platform(92)
+            )))
+        );
+        assert!(!transport.is_idle());
+        assert_eq!(
+            transport.send(GUARDED_COMMAND, &[5]),
+            Err(transport::Error::Session(
+                wireless_mt7925::session::Error::RecoveryRequired
+            ))
+        );
+    }
+    assert_eq!(mcu_io.0.borrow().doorbells, 2);
+    assert_eq!(mcu.queued(), 1);
+    platform.reclaimed.sort_unstable();
+    assert_eq!(
+        platform.reclaimed,
+        (0..platform.mapped.len() - 1).collect::<Vec<_>>()
+    );
+    mcu.begin_drain_after_fence();
+    check(mcu.drain_next())?
+        .ok_or("lost visible command")?
+        .reclaim(&mut platform);
+    assert_eq!(
+        platform.reclaimed,
+        (0..platform.mapped.len()).collect::<Vec<_>>()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn guarded_ambiguous_hardware_doorbell_retains_mappings() -> Result<(), String> {
+    use wireless_mt7925::{session::Reply, transport};
+    let mcu_io = Backend::default();
+    let fw_io = Backend::default();
+    let mut mcu_slots = slots(RingKind::TxMcu);
+    let mut fw_slots = slots(RingKind::TxFirmware);
+    mcu_io.0.borrow_mut().fault = Fault::Doorbell;
+    let mut mcu = setup(RingKind::TxMcu, &mut mcu_slots, mcu_io.clone())?;
+    let mut fw = setup(RingKind::TxFirmware, &mut fw_slots, fw_io.clone())?;
+    let mut platform = Mock::new(mcu_io, fw_io);
+    let mut scratch = [0; 64];
+    let mut session = Session::new(EPOCH);
+    {
+        let mut link = check(DmaLink::new(&mut mcu, &mut fw, &mut platform))?;
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        assert_eq!(
+            transport.transact_guarded(GUARDED_COMMAND, Reply::Expected, &[6], |doorbell| {
+                doorbell.commit();
+                Ok(())
+            }),
+            Err(transport::Error::Publication(Publication::Ambiguous(
+                Error::Ring(ring::Error::Io(Fault::Doorbell))
+            )))
+        );
+        assert!(!transport.is_idle());
+    }
+    assert_eq!(mcu.queued(), 1);
+    assert_eq!(platform.reclaimed.len() + 1, platform.mapped.len());
+    mcu.begin_drain_after_fence();
+    check(mcu.drain_next())?
+        .ok_or("lost ambiguous command")?
+        .reclaim(&mut platform);
+    assert_eq!(platform.reclaimed.len(), platform.mapped.len());
+    Ok(())
 }

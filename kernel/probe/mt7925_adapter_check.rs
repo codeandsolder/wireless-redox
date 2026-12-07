@@ -875,7 +875,7 @@ mod scan_check {
         &mut Live<'_, Diagnostic>,
         &Routes,
         u8,
-        fn(Target, &[Grant]) -> bool,
+        fn(Target, &[Grant], &mut wireless_mt7925::transport::Doorbell<'_>) -> Result,
     ) -> core::result::Result<(), Failure> = Session::start::<Diagnostic>;
     #[used]
     static STOP: fn(&mut Session, &Live<'_, Diagnostic>) -> core::result::Result<(), Failure> =
@@ -1083,6 +1083,7 @@ mod worker_check {
         &Routes,
         u8,
         fn(Target, &[Grant]) -> bool,
+        fn(Target, &[Grant], &mut wireless_mt7925::transport::Doorbell<'_>) -> Result,
         fn(&mut Live<'_, Diagnostic>, Ticket) -> Result<bool>,
     ) -> Pass = Batch::advance::<Diagnostic>;
 
