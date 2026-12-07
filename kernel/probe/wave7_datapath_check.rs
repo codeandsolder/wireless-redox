@@ -100,7 +100,7 @@ static WAVE_PUBLISH: fn(
     &htc::Controller<WaveProtocol>,
     &mut Authorities<'_, '_, '_>,
     &Link<'_>,
-    u8,
+    &[u8],
 ) -> core::result::Result<
     wireless_ath12k::cookie_pool::Identity,
     wave::Failure,
@@ -130,3 +130,113 @@ static WAVE_COMPLETE: fn(
     (HostSkb, wireless_mac80211::runtime::tx::Terminal, bool),
     wave::Failure,
 > = wave::Terminal::join;
+
+// Retained only to monomorphize the real process-context RX handoff.
+struct WaveEndpoint;
+// SAFETY: this compile-only fixture drops packets and performs no callbacks.
+unsafe impl super::netdev::Transmit for WaveEndpoint {
+    type Route = wireless_cfg80211::inventory::Activation;
+    fn submit(
+        &self,
+        _: wireless_cfg80211::endpoint::Activation<Self::Route>,
+        _: HostSkb,
+    ) -> super::netdev::Submission {
+        super::netdev::Submission::Dropped
+    }
+}
+
+type Deferred = wave::receive::Deferred;
+#[used]
+static WAVE_RX_NEW: fn(
+    wireless_cfg80211::endpoint::Activation<wireless_cfg80211::inventory::Activation>,
+    super::rx_skb::Batch,
+) -> core::result::Result<Deferred, super::rx_skb::DeliveryError> = Deferred::new;
+#[used]
+static WAVE_RX_PUBLISH: fn(
+    Deferred,
+    &super::netdev::Endpoint<WaveEndpoint>,
+    &wireless_ath12k::peer::Registry<'_>,
+    &wireless_ath12k::rx_admission::KeyTables<'_, [u8; 32]>,
+    wireless_ath12k::rx_admission::Policy,
+    &super::rx_skb::Destination<'_>,
+    super::genl::Publisher,
+    &super::genl::Net,
+) -> core::result::Result<
+    wave::receive::Report,
+    super::rx_skb::DeliveryError,
+> = |rx, endpoint, registry, tables, current, destination, publisher, namespace| {
+    rx.publish(
+        endpoint,
+        registry,
+        tables,
+        current,
+        destination,
+        publisher,
+        namespace,
+    )
+};
+
+#[used]
+static WAVE_ENQUEUE: fn(
+    &mut Authorities<'_, '_, '_>,
+    &Link<'_>,
+    wireless_cfg80211::endpoint::Activation<wireless_cfg80211::inventory::Activation>,
+    wireless_mac80211::runtime::tx::Route,
+    HostSkb,
+) -> super::netdev::Submission = wave::producer::enqueue;
+
+#[used]
+static WAVE_STEP: fn(
+    &mut wave::producer::Cursor,
+    &mut Staged<'_>,
+    &htc::Controller<WaveProtocol>,
+    &mut Authorities<'_, '_, '_>,
+    &Link<'_>,
+    wireless_mac80211::tx_scheduler::Ac,
+    &[u8],
+    fn(&HostSkb) -> u32,
+) -> core::result::Result<wave::producer::Step, wave::Failure> =
+    |cursor, staged, controller, authorities, link, ac, rings, estimate| {
+        cursor.step(staged, controller, authorities, ac, rings, estimate, |_| {
+            Ok(wave::StationLink {
+                shared: wireless_cfg80211::runtime::station::TxLink {
+                    binding: link.shared.binding,
+                    peer: link.shared.peer,
+                    station: link.shared.station,
+                },
+                vdev: link.vdev,
+                peer: link.peer,
+            })
+        })
+    };
+
+#[used]
+static WAVE_STATUS: fn(
+    &mut wave::status::Owner,
+    &wireless_cfg80211::inventory::Registry<'_, Profile>,
+    &wireless_cfg80211::runtime::control_port::Binding,
+    super::genl::Publisher,
+    &super::genl::Net,
+    bool,
+) -> wireless_cfg80211::dispatch::Result<wave::status::Notification> = wave::status::Owner::publish;
+
+#[used]
+static WAVE_CLOSE: fn(
+    &mut wave::producer::Cursor,
+    &mut Staged<'_>,
+    &mut wireless_core::Radio<HostSkb>,
+    u64,
+) -> core::result::Result<(), wave::Failure> =
+    |cursor, staged, radio, now| cursor.close(staged, radio, now);
+
+#[used]
+static WAVE_CONTROL_ENQUEUE: fn(
+    &mut Authorities<'_, '_, '_>,
+    &Link<'_>,
+    &wireless_cfg80211::runtime::control_port::Transmit<'_>,
+    HostSkb,
+    &mut wireless_cfg80211::runtime::control_port::Cookies,
+) -> core::result::Result<
+    Option<core::num::NonZeroU64>,
+    wireless_cfg80211::runtime::station::Rejected<HostSkb>,
+> = wave::producer::enqueue_control;

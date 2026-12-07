@@ -172,6 +172,17 @@ unsafe fn head(packet: &Skb, bytes: u32) -> Result<&[u8]> {
     Ok(unsafe { core::slice::from_raw_parts(data.as_ptr(), count) })
 }
 
+/// Borrow a complete, CPU-owned linear skb without a payload copy.
+pub(crate) fn linear_bytes(packet: &Skb) -> Result<&[u8]> {
+    let shape = Shape::read(packet)?;
+    if shape.head != shape.total || shape.count != 0 {
+        return Err(EINVAL);
+    }
+    // SAFETY: HostSkb owns a live, unmapped CPU skb, and shape checked the
+    // complete linear extent. No mutable mapping can coexist with this borrow.
+    unsafe { head(packet, shape.head) }
+}
+
 #[derive(Clone, Copy)]
 struct RawMap {
     address: u64,
@@ -482,6 +493,13 @@ pub(crate) struct Prepared<'a, M> {
 impl<M> Prepared<'_, M> {
     pub(crate) const fn route(&self) -> tx_bank::Route {
         self.qualified.route()
+    }
+
+    /// The original DMA mapping is still private to this staging slot.
+    /// If false after an error, the physical pool may retain its owner;
+    /// release the empty staging activity and fence that original pool.
+    pub(crate) const fn is_private(&self) -> bool {
+        self.owner.is_some()
     }
 
     pub(crate) fn cancel(mut self) -> Option<(Skb, Charge<M>)> {

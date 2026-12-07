@@ -6,6 +6,13 @@
 //! the physical peer/ingress lock. WBM callbacks return the original skb
 //! with its exact scheduler receipt, not a lookup by reusable firmware ID.
 
+#[path = "wave7_datapath/producer.rs"]
+pub(crate) mod producer;
+#[path = "wave7_datapath/receive.rs"]
+pub(crate) mod receive;
+#[path = "wave7_datapath/status.rs"]
+pub(crate) mod status;
+
 use kernel::prelude::*;
 use wireless_ath12k::{
     cookie_pool::Identity,
@@ -45,6 +52,8 @@ pub(crate) enum Failure {
     Shared(dispatch::Error),
     Mac(mac::Error),
     Ownership,
+    /// A physical cookie may retain the skb; trigger the actual group fence.
+    RecoveryRequired,
 }
 
 impl From<Error> for Failure {
@@ -111,12 +120,13 @@ pub(crate) struct StationLink<'a, K> {
 }
 
 impl<K> StationLink<'_, K> {
-    fn identity(&self, publication: mac::Publication) -> core::result::Result<Single, Failure> {
+    fn identity(&self, route: mac::Route) -> core::result::Result<Single, Failure> {
         let peer = self.peer.tx_identity(self.vdev)?;
         if self.vdev.role() != Role::Station
             || self.vdev.link() != self.shared.binding.link()
             || peer.station().generation() != self.shared.peer.lifetime()
-            || publication.route().link().is_some()
+            || route.link().is_some()
+            || route.owner() != self.shared.peer.owner()
         {
             return Err(dispatch::Error::STALE.into());
         }
@@ -228,6 +238,15 @@ where
         }))
     }
 
+    pub(crate) fn idle(&self) -> bool {
+        self.publication.is_none()
+            && self.plan.is_none()
+            && self.packet.is_none()
+            && self.returned.is_none()
+            && !self.armed
+            && !self.visible
+    }
+
     /// Map the original already normalized Ethernet skb without copying it.
     /// The slot remains occupied on all pre-staging errors. No RF or
     /// physical route is inferred from a numeric link or peer ID.
@@ -239,13 +258,7 @@ where
         link: &StationLink<'_, K>,
         slot: &mut Option<Pending>,
     ) -> core::result::Result<(), Failure> {
-        if self.publication.is_some()
-            || self.plan.is_some()
-            || self.packet.is_some()
-            || self.returned.is_some()
-            || self.armed
-            || self.visible
-        {
+        if !self.idle() {
             return Err(Failure::Ownership);
         }
         let pending = slot.as_mut().ok_or(Failure::Ownership)?;
@@ -294,7 +307,7 @@ where
         reservation: mac::Reservation,
     ) -> core::result::Result<(), Failure> {
         let publication = self.publication.as_ref().ok_or(Failure::Ownership)?.mac();
-        let peer = link.identity(publication)?;
+        let peer = link.identity(publication.route())?;
         let metadata = link.metadata(publication)?;
         let route = controller.tx_route(link.vdev.target(), peer.link())?;
         let config = route.config();
@@ -343,15 +356,18 @@ where
         controller: &htc::Controller<P>,
         authorities: &mut Authorities<'_, '_, '_, I, R>,
         link: &StationLink<'_, K>,
-        ring: u8,
+        rings: &[u8],
     ) -> core::result::Result<Identity, Failure> {
+        if rings.is_empty() {
+            return Err(EINVAL.into());
+        }
         if self.armed || self.visible || self.returned.is_some() {
             return Err(Failure::Ownership);
         }
         let packet = self.packet.as_mut().ok_or(Failure::Ownership)?;
         let plan = self.plan.as_ref().ok_or(Failure::Ownership)?;
         let publication = self.publication.as_ref().ok_or(Failure::Ownership)?;
-        if link.vdev != plan.vdev || link.identity(publication.mac())? != plan.peer {
+        if link.vdev != plan.vdev || link.identity(publication.route())? != plan.peer {
             return Err(dispatch::Error::STALE.into());
         }
         if link.metadata(publication.mac())? != plan.metadata {
@@ -364,22 +380,35 @@ where
         )?;
         self.armed = true;
         let result = controller.with_tx_route(packet.route(), || {
-            self.physical
-                .submit(ring, packet, |_, _| self.visible = true)
-        });
-        match result {
-            Ok(identity) if self.visible => {
-                // The original skb is owned exclusively by the TCL cookie.
-                self.packet = None;
-                self.plan = None;
-                self.publication = None;
-                self.armed = false;
-                self.visible = false;
-                Ok(identity)
+            for &ring in rings {
+                match self
+                    .physical
+                    .submit(ring, packet, |_, _| self.visible = true)
+                {
+                    Err(error) if error == EBUSY && packet.is_private() && !self.visible => (),
+                    result => return result,
+                }
             }
-            Ok(_) => Err(Failure::Ownership),
-            Err(error) => Err(error.into()),
+            Err(EBUSY)
+        });
+        if !packet.is_private() {
+            // The original owner moved into the physical pool. This includes
+            // an error during rollback: do not free a potentially published
+            // owner or leave an empty Activity obstructing the fence.
+            self.packet = None;
+            self.plan = None;
+            self.publication = None;
+            self.armed = false;
+            let visible = core::mem::take(&mut self.visible);
+            return match result {
+                Ok(identity) if visible => Ok(identity),
+                _ => Err(Failure::RecoveryRequired),
+            };
         }
+        if self.visible || result.is_ok() {
+            return Err(Failure::Ownership);
+        }
+        Err(result.err().ok_or(Failure::Ownership)?.into())
     }
 
     /// Unmap only a definitely private skb, then undo the exact armed

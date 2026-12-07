@@ -42,3 +42,30 @@ frame was reduced by separating single-MSDU and aggregate scratch;
 ordinary single-MSDU admission still needs no new allocation.
 
 This is code-generation evidence, not a physical traffic result.
+
+## Scheduler producer and deferred delivery checkpoint
+
+The station cursor now executes bounded AC rounds against the original
+shared scheduler; the resolver returns the actual live link for the selected
+route. It tries qualified physical rings without remapping a private skb,
+requeues only definite never-visible backpressure, retires failed originals
+with their status owner, and releases every selected queue. A lost private
+physical owner requires group recovery, and empty staging activity must not
+obstruct the fence. The common endpoint accepts the original normalized skb
+into the shared queue, while netlink control requests commit their actual
+cookies through the same gate.
+
+Deferred RX captures the original endpoint activation, verifies it matches
+the actual inventory activation, revalidates the live physical peer, key
+epoch and authenticated proof, and checks current controlled-port admission
+for every delivered frame. Process-context Ethernet uses netif_rx, retaining
+the exact endpoint through enqueue; netlink traffic retains the original
+encoded destination without Ethernet fallback. Terminal TX status uses the
+original CPU-owned linear skb, retains pre-send failures, and never retries
+an attempted multicast (which may partially succeed).
+
+Actual target object qualification on bc474a1 with both the endpoint and
+genlink adapters instantiated: 1,242 functions, maximum frame 2,032 bytes,
+2,048-byte limit. No physical traffic claim. The production frontend must
+supply real link resolution, worker wakeups and the original namespace;
+AP/control integration and native-WiFi clear EAPOL exception remain.
