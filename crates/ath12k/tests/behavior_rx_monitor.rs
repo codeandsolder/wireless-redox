@@ -65,30 +65,30 @@ fn compact_rx_uses_original_header_and_only_terminal_completion() -> Test {
     let first = first_prefix();
     let last = final_prefix();
     let metadata = checked(Metadata::decode(&first, &last))?;
-    let mpdu = metadata.mpdu;
+    let header = metadata.mpdu;
     assert_eq!(
-        mpdu.packet_number,
+        header.packet_number,
         [
             0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
             0xcd, 0xef,
         ]
     );
-    assert_eq!(mpdu.peer_metadata, 0x8765_4321);
+    assert_eq!(header.peer_metadata, 0x8765_4321);
     assert_eq!(
-        (mpdu.ppdu_id, mpdu.ast_index, mpdu.peer_id),
+        (header.ppdu_id, header.ast_index, header.peer_id),
         (0xcdef, 0x1357, 0x2468)
     );
     assert_eq!(
         (
-            mpdu.frame_control,
-            mpdu.duration,
-            mpdu.sequence_control,
-            mpdu.qos_control
+            header.frame_control,
+            header.duration,
+            header.sequence_control,
+            header.qos_control
         ),
         (0x4388, 0x1234, 0xabc3, 0x8007)
     );
     assert_eq!(
-        mpdu.addresses,
+        header.addresses,
         [
             [2, 0x11, 0x12, 0x13, 0x14, 0x15],
             [2, 0x21, 0x22, 0x23, 0x24, 0x25],
@@ -96,9 +96,9 @@ fn compact_rx_uses_original_header_and_only_terminal_completion() -> Test {
             [2, 0x41, 0x42, 0x43, 0x44, 0x45],
         ]
     );
-    assert!(mpdu.sequence_valid() && mpdu.address2_valid() && mpdu.frame_control_valid());
-    assert_eq!((mpdu.sequence(), mpdu.encryption()), (0xabc, 9));
-    assert_eq!(mpdu.info5(), 0x4433_2211);
+    assert!(header.sequence_valid() && header.address2_valid() && header.frame_control_valid());
+    assert_eq!((header.sequence(), header.encryption()), (0xabc, 9));
+    assert_eq!(header.info5(), 0x4433_2211);
     let msdu = metadata.msdu;
     assert_eq!(
         msdu.end(true),
