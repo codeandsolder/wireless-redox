@@ -66,7 +66,7 @@ impl<R: Copy> PreparedActivation<'_, R> {
 
     /// Open the FIFO after the shared owner has joined this identity.
     #[must_use = "retain the original admitted association"]
-    pub fn commit(self) -> Activation<R> {
+    pub const fn commit(self) -> Activation<R> {
         *self.slot = Some(self.activation);
         self.activation
     }
