@@ -102,6 +102,27 @@ pub enum Command<'a> {
     Delete(VifTarget),
 }
 
+/// Exact typed command discriminator retained in the original ticket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Operation {
+    /// Create a firmware virtual device.
+    Create,
+    /// Start or restart the virtual device.
+    Start,
+    /// Install a beacon template.
+    Beacon,
+    /// Bring the device up.
+    Up,
+    /// Program a VDEV parameter.
+    SetParam,
+    /// Bring the device down.
+    Down,
+    /// Stop the device.
+    Stop,
+    /// Delete the device.
+    Delete,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Expected {
     None,
@@ -111,6 +132,21 @@ enum Expected {
 }
 
 impl Command<'_> {
+    /// Operation corresponding to this exact typed command.
+    #[must_use = "match the firmware ticket to the original typed command"]
+    pub const fn operation(self) -> Operation {
+        match self {
+            Self::Create(_) => Operation::Create,
+            Self::Start(_) => Operation::Start,
+            Self::Beacon(_) => Operation::Beacon,
+            Self::Up(_) => Operation::Up,
+            Self::SetParam(_) => Operation::SetParam,
+            Self::Down(_) => Operation::Down,
+            Self::Stop(_) => Operation::Stop,
+            Self::Delete(_) => Operation::Delete,
+        }
+    }
+
     /// Exact VIF incarnation affected by this command.
     #[must_use = "serialize dependent packet owners on this VIF"]
     pub const fn target(self) -> VifTarget {
@@ -182,9 +218,16 @@ impl Command<'_> {
 pub struct Ticket {
     target: VifTarget,
     serial: NonZeroU64,
+    operation: Operation,
 }
 
 impl Ticket {
+    /// Exact command that owns this ticket.
+    #[must_use = "correlate publication with the correct operation"]
+    pub const fn operation(self) -> Operation {
+        self.operation
+    }
+
     /// Interface incarnation associated with the operation.
     #[must_use = "route completion and cancellation to the original VIF incarnation"]
     pub const fn target(self) -> VifTarget {
@@ -203,6 +246,7 @@ pub struct Prepared {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Pending {
+    operation: Operation,
     next: Phase,
     kind: Option<wmi_vdev::Kind>,
     parameter: Option<Parameter>,
@@ -382,8 +426,10 @@ impl Lane {
         let ticket = Ticket {
             target: self.target,
             serial,
+            operation: command.operation(),
         };
         self.pending = Some(Pending {
+            operation: ticket.operation,
             next,
             kind: match command {
                 Command::Create(create) => Some(create.kind),
@@ -417,10 +463,11 @@ impl Lane {
     }
 
     fn pending_ticket(&self) -> Option<Ticket> {
-        self.pending?;
+        let pending = self.pending?;
         NonZeroU64::new(self.serial).map(|serial| Ticket {
             target: self.target,
             serial,
+            operation: pending.operation,
         })
     }
 
@@ -686,6 +733,18 @@ impl Registry {
         })
     }
 
+    pub(crate) fn awaiting(&self, target: VifTarget) -> Result<Option<Ticket>, Error> {
+        let lane = self.lane(target)?;
+        Ok(lane
+            .pending
+            .filter(|pending| pending.published)
+            .and_then(|_| lane.pending_ticket()))
+    }
+
+    pub(crate) fn started(&self, target: VifTarget) -> Result<Option<StartProfile>, Error> {
+        Ok(self.lane(target)?.started())
+    }
+
     pub(crate) fn monitor_state(
         &self,
         target: VifTarget,
@@ -694,10 +753,7 @@ impl Registry {
         if lane.kind != Some(wmi_vdev::Kind::Monitor) {
             return Err(Error::WrongPhase);
         }
-        let awaiting = lane
-            .pending
-            .filter(|pending| pending.published)
-            .and_then(|_| lane.pending_ticket());
+        let awaiting = self.awaiting(target)?;
         Ok((
             self.state(target)?,
             awaiting,

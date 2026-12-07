@@ -245,6 +245,9 @@ mod monitor_dma;
 #[path = "../adapter/monitor_skb.rs"]
 mod monitor_skb;
 
+#[path = "../adapter/ap_control.rs"]
+mod ap_control;
+
 #[path = "../adapter/monitor_control.rs"]
 mod monitor_control;
 
@@ -375,6 +378,61 @@ mod startup_codegen {
         }
         fn failed(&mut self, _: BootIdentity, _: Option<Identity>, _: wlfw::Failure) {}
     }
+
+    type Ap = super::ap_control::Owner;
+    type ApFailure = super::ap_control::Failure;
+    type ApTemplate = super::ap_control::TemplateBytes;
+    type ApGrant = KBox<wireless_cfg80211::regulatory::Grant>;
+    type ApLink = wireless_mac80211::ap::lifecycle::ApLink<ApGrant, ApTemplate>;
+    type ApRetained = wireless_mac80211::ap::lifecycle::Retained<ApGrant, ApTemplate>;
+    type ApAuthority<'a, 'i, 'r> = super::ap_control::Authority<
+        'a,
+        'i,
+        'r,
+        wireless_cfg80211::inventory::Profile<'static>,
+        wireless_cfg80211::regulatory::Policy<'static>,
+    >;
+    #[used]
+    static AP_TEMPLATE: fn(wireless_mac80211::ap::BeaconTemplate<'_>) -> Result<ApTemplate> =
+        ApTemplate::new;
+    #[used]
+    static AP_NEW: fn(
+        wireless_cfg80211::runtime::ap::Binding,
+        wireless_cfg80211::inventory::Physical,
+        wireless_ath12k::transport::VifTarget,
+        &ApLink,
+        wireless_mac80211::ap::lifecycle::Ticket,
+    ) -> core::result::Result<KBox<Ap>, ApFailure> = Ap::new;
+    #[used]
+    static AP_ADVANCE: fn(
+        &mut Ap,
+        &Live<'_>,
+        &mut ApAuthority<'_, '_, '_>,
+        &mut ApLink,
+        Option<wireless_ath12k::wmi_vdev::Start<'_>>,
+        &[u8],
+        &mut [u8],
+    ) -> core::result::Result<super::ap_control::Progress, ApFailure> = Ap::advance;
+    #[used]
+    static AP_RECEIVE: fn(
+        &mut Ap,
+        wireless_ath12k::vdev::Receipt,
+    ) -> core::result::Result<(), ApFailure> = Ap::receive;
+    #[used]
+    static AP_DRAIN: unsafe fn(&mut Ap) -> core::result::Result<(), ApFailure> = Ap::drained;
+    #[used]
+    static AP_COMPLETE: fn(
+        &Ap,
+        &Live<'_>,
+        &mut ApAuthority<'_, '_, '_>,
+        &mut ApLink,
+    ) -> core::result::Result<ApRetained, ApFailure> = Ap::complete;
+    #[used]
+    static AP_ABORT: fn(
+        &mut Ap,
+        &Live<'_>,
+        &mut ApLink,
+    ) -> core::result::Result<ApRetained, ApFailure> = Ap::abort;
 
     type Monitor = super::monitor_control::Owner;
     type Live<'a> = hif_start::Runtime<'a, ProbeProtocol>;

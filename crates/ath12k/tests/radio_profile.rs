@@ -141,6 +141,7 @@ fn monitor_tuning_selects_actual_generation_and_clamps_firmware_power() -> Resul
         power_half_dbm: 39,
         antenna_half_dbi: 9,
         passive: true,
+        initiation_forbidden: false,
         radar: true,
         modulation: Modulation::He,
         eht: true,

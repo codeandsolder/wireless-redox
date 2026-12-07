@@ -297,7 +297,7 @@ impl Owner {
                 }
                 if runtime
                     .controller
-                    .monitor_timeout(ticket)
+                    .vdev_timeout_if_pending(ticket)
                     .map_err(Failure::Ingress)?
                 {
                     return Err(Failure::Timeout(ticket));
@@ -309,7 +309,10 @@ impl Owner {
         }
         let action = self
             .session
-            .next(snapshot, self.binding.as_ref().map(|binding| binding.route))
+            .next(
+                &snapshot,
+                self.binding.as_ref().map(|binding| binding.route),
+            )
             .map_err(Failure::State)?;
         match action {
             Action::Vdev(command) => {
@@ -373,7 +376,7 @@ impl Owner {
             .controller
             .monitor_snapshot(self.target())
             .map_err(Failure::Prepare)?;
-        if self.session.next(snapshot, None).map_err(Failure::State)? != Action::Retire {
+        if self.session.next(&snapshot, None).map_err(Failure::State)? != Action::Retire {
             return Err(Failure::Kernel(EBUSY));
         }
         runtime

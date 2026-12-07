@@ -164,6 +164,8 @@ impl Policy {
             passive: flags & NO_IR != 0
                 || radar
                 || (indoor && self.environment != Environment::Indoor),
+            initiation_forbidden: flags & NO_IR != 0
+                || (indoor && self.environment != Environment::Indoor),
             radar,
             modulation,
             eht: event.phy_bitmap() & (NO_EHT | NO_HE) == 0 && modulation == Modulation::He,
@@ -204,6 +206,8 @@ pub struct Limits {
     pub antenna_half_dbi: u16,
     /// No initiating radiation (also true for radar).
     pub passive: bool,
+    /// Initiating radiation is prohibited independently of radar/CAC.
+    pub initiation_forbidden: bool,
     /// Radar detection required.
     pub radar: bool,
     /// Highest permitted modulation.

@@ -1807,6 +1807,22 @@ impl Transport {
         Ok(self.vdevs.state(target)?)
     }
 
+    /// Exact published firmware response, not an unpublished reservation.
+    ///
+    /// # Errors
+    /// Stale or unallocated VDEV.
+    pub fn vdev_awaiting(&self, target: VifTarget) -> Result<Option<vdev::Ticket>, Error> {
+        Ok(self.vdevs.awaiting(target)?)
+    }
+
+    /// The original acknowledged channel profile for this VDEV.
+    ///
+    /// # Errors
+    /// Stale or unallocated VDEV.
+    pub fn vdev_started(&self, target: VifTarget) -> Result<Option<wmi_vdev::StartProfile>, Error> {
+        Ok(self.vdevs.started(target)?)
+    }
+
     /// Return a vacant or firmware-deleted VDEV only after the caller has
     /// drained ordered ingress, dependent peer/packet owners and readers.
     /// # Errors

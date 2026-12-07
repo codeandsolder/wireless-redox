@@ -23,7 +23,7 @@ use wireless_ath12k::{
     htc_ingress::{self, Event, Ingress},
     htt, key_program, mgmt_tx, peer, qmi_session, regulatory, regulatory_policy, ring_io, scan,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError, VifTarget},
-    vdev, wmi_key, wmi_regulatory,
+    vdev, wmi_key, wmi_regulatory, wmi_vdev,
 };
 
 use super::{
@@ -715,6 +715,15 @@ impl<P: Protocol> Controller<P> {
         Ok(ingress.transport_mut()?.vdev_state(target)?)
     }
 
+    pub(crate) fn vdev_started(
+        &self,
+        target: VifTarget,
+    ) -> core::result::Result<Option<wmi_vdev::StartProfile>, PrepareError> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.vdev_started(target)?)
+    }
+
     /// Call only after dependent peers/packets, WMI events and deferred
     /// readers of this VIF have been drained by the owning platform.
     pub(crate) fn release_vdev_drained(
@@ -1304,7 +1313,7 @@ impl<P: Protocol> Controller<P> {
 
     /// Check the published response identity and expire it under the same
     /// ingress lock. A completion winning the timeout race is not a fault.
-    pub(crate) fn monitor_timeout(
+    pub(crate) fn vdev_timeout_if_pending(
         &self,
         ticket: vdev::Ticket,
     ) -> core::result::Result<bool, htc_ingress::Error> {
@@ -1313,9 +1322,8 @@ impl<P: Protocol> Controller<P> {
             self.admission()?;
             if ingress
                 .transport_mut()?
-                .monitor_snapshot(ticket.target())
+                .vdev_awaiting(ticket.target())
                 .map_err(htc_ingress::Error::Transport)?
-                .awaiting
                 != Some(ticket)
             {
                 return Ok(false);

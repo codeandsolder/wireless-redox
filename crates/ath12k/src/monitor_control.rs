@@ -208,7 +208,7 @@ impl Session {
         })
     }
 
-    fn missing_parameter(&self, snapshot: Snapshot, tuning: Tuning) -> Option<Command<'static>> {
+    fn missing_parameter(&self, snapshot: &Snapshot, tuning: Tuning) -> Option<Command<'static>> {
         [
             Parameter::TxEncap(snapshot.data_format),
             Parameter::RxDecap(snapshot.data_format),
@@ -229,7 +229,7 @@ impl Session {
     ///
     /// # Errors
     /// Wrong incarnation, conflicting capture owner, or faulted VDEV.
-    pub fn next(&self, snapshot: Snapshot, bound: Option<CaptureRoute>) -> Result<Action, Error> {
+    pub fn next(&self, snapshot: &Snapshot, bound: Option<CaptureRoute>) -> Result<Action, Error> {
         if snapshot.target != self.target || bound.is_some_and(|route| route.target != self.target)
         {
             return Err(Error::WrongTarget);

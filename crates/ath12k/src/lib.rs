@@ -6,6 +6,7 @@
 #![no_std]
 #![deny(missing_docs)]
 
+pub mod ap_control;
 pub mod ce_hw;
 pub mod ce_irq;
 pub mod ce_owner;
