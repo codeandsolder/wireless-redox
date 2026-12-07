@@ -189,7 +189,7 @@ fn imports(input: &str) -> Result<BTreeSet<String>> {
 
 fn live_base(exports: &BTreeMap<String, Export>, symbols: &str) -> Result<u64> {
     let mut base = None;
-    let mut matched = 0;
+    let mut matched = BTreeSet::new();
     for line in symbols.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
         if let [address, _, name] = fields.as_slice() {
@@ -204,14 +204,88 @@ fn live_base(exports: &BTreeMap<String, Export>, symbols: &str) -> Result<u64> {
                     return Err(format!("inconsistent live export address: {name}"));
                 }
                 base = Some(candidate);
-                matched += 1;
+                matched.insert(*name);
             }
         }
     }
-    if matched < 2 {
+    if matched.len() < 2 {
         return Err("insufficient live export addresses".into());
     }
     base.ok_or_else(|| "no live export address match".into())
+}
+
+/// Resolve the actual live export table bounds, independently of the
+/// byte-pattern discovery pass. Data that happens to look like a PREL32
+/// record elsewhere in the image is not a kernel export.
+fn live_table(
+    symbols: &str,
+    base: u64,
+    image_len: usize,
+    start: &str,
+    stop: &str,
+) -> Result<std::ops::Range<usize>> {
+    let find = |name| -> Result<usize> {
+        let mut found = None;
+        for line in symbols.lines() {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            if let [address, _, symbol] = fields.as_slice() {
+                if *symbol == name {
+                    let absolute = u64::from_str_radix(address, 16)
+                        .map_err(|_| "invalid table symbol address")?;
+                    let offset = absolute.checked_sub(base).ok_or("table before image")?;
+                    let offset = usize::try_from(offset).map_err(|_| "table offset overflow")?;
+                    if found.replace(offset).is_some() {
+                        return Err(format!("duplicate table symbol {name}"));
+                    }
+                }
+            }
+        }
+        found.ok_or_else(|| format!("missing live table symbol {name}"))
+    };
+    let start = find(start)?;
+    let stop = find(stop)?;
+    if start < 64
+        || start % 4 != 0
+        || stop > image_len
+        || start > stop
+        || !(stop - start).is_multiple_of(12)
+    {
+        return Err("invalid live export table bounds".into());
+    }
+    Ok(start..stop)
+}
+
+fn verify_tables(
+    exports: &BTreeMap<String, Export>,
+    symbols: &str,
+    base: u64,
+    image_len: usize,
+) -> Result<()> {
+    let normal = live_table(
+        symbols,
+        base,
+        image_len,
+        "__start___ksymtab",
+        "__stop___ksymtab",
+    )?;
+    let gpl = live_table(
+        symbols,
+        base,
+        image_len,
+        "__start___ksymtab_gpl",
+        "__stop___ksymtab_gpl",
+    )?;
+    if normal.start < gpl.end && gpl.start < normal.end {
+        return Err("overlapping live export tables".into());
+    }
+    for (name, export) in exports {
+        if ![&normal, &gpl].iter().any(|table| {
+            table.contains(&export.record) && (export.record - table.start).is_multiple_of(12)
+        }) {
+            return Err(format!("{name} is outside the actual live export tables"));
+        }
+    }
+    Ok(())
 }
 
 fn run() -> Result<()> {
@@ -229,6 +303,7 @@ fn run() -> Result<()> {
             let found = exports(&image, &names)?;
             let symbols = fs::read_to_string(kallsyms).map_err(|e| e.to_string())?;
             let base = live_base(&found, &symbols)?;
+            verify_tables(&found, &symbols, base, image.len())?;
             println!("live_base={base:016x}");
             for (name, export) in &found {
                 let address = base
@@ -303,6 +378,31 @@ mod tests {
         image[160..172].copy_from_slice(&[0xb0, 0xff, 0xff, 0xff, 92, 0, 0, 0, 132, 0, 0, 0]);
         assert!(exports(&image, &wanted).is_err());
         assert!(imports("U alpha\nU alpha\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_patterns_outside_live_export_tables() -> Result<()> {
+        let image = fixture();
+        let wanted = imports("U alpha\nU beta\n")?;
+        let found = exports(&image, &wanted)?;
+        let symbols = "100080 R __start___ksymtab\n10008c R __stop___ksymtab\n10008c R __start___ksymtab_gpl\n100098 R __stop___ksymtab_gpl\n";
+        verify_tables(&found, symbols, 0x100000, image.len())?;
+        let outside = symbols
+            .replace(
+                "10008c R __start___ksymtab_gpl",
+                "1000a4 R __start___ksymtab_gpl",
+            )
+            .replace(
+                "100098 R __stop___ksymtab_gpl",
+                "1000b0 R __stop___ksymtab_gpl",
+            );
+        assert!(verify_tables(&found, &outside, 0x100000, image.len()).is_err());
+        let overlap = symbols.replace(
+            "10008c R __start___ksymtab_gpl",
+            "100080 R __start___ksymtab_gpl",
+        );
+        assert!(verify_tables(&found, &overlap, 0x100000, image.len()).is_err());
         Ok(())
     }
 }
