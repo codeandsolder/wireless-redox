@@ -483,6 +483,7 @@ impl Plan {
     /// publication, so pre-seeding unused command headers is unnecessary.
     /// # Errors
     /// Propagates the first failed MMIO or DMA operation; no witness escapes.
+    #[inline(never)]
     pub fn initialize<I: Io>(self, io: &mut I) -> Result<Initialized, InitError<I::Error>> {
         self.cmem.configure(io).map_err(InitError::Io)?;
         for index in 4..RING_COUNT {

@@ -216,6 +216,12 @@ pub struct Prepared<S> {
 }
 
 impl<S: StateStorage> Prepared<S> {
+    /// Exact pointer word of the original prepared idle ring.
+    #[must_use = "retain the original RDP pointer geometry"]
+    pub const fn parameters(&self) -> Parameters {
+        self.plan.parameters()
+    }
+
     /// Read one registered descriptor bank without transferring ownership.
     #[must_use = "retain attempted setup state until fenced retirement"]
     pub fn pool(&self, bank: u8) -> Option<&Pool<S>> {

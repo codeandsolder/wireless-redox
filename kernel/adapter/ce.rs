@@ -871,6 +871,24 @@ pub(crate) enum DatapathInitFailure {
     Io(dp_hw::InitError<Error>),
 }
 
+// Keep geometry expansion outside the hardware publication frame.
+#[inline(never)]
+fn plan_datapath(
+    init: wmi_init::Plan,
+    cmem: dp_hw::Cmem,
+    pointers: &ReadPointers,
+    rings: &[Option<Armed>; dp_hw::RING_COUNT],
+    msi: Option<&dp_hw::MsiVectors>,
+) -> core::result::Result<dp_hw::Plan, DatapathInitFailure> {
+    let boot = init.boot();
+    let memory = dp_hw::Memory {
+        rings: regions(rings, boot).map_err(DatapathInitFailure::Resource)?,
+        read_pointers: pointers.table.storage.region,
+        msi: msi.copied(),
+    };
+    dp_hw::Plan::new(init, cmem, &memory).map_err(DatapathInitFailure::Setup)
+}
+
 /// The shared RDP table has already moved into the HIF's Arc. Use its
 /// disjoint UMAC pointer slots rather than allocating another RDP table.
 /// On partial initialization all armed ring storage remains with the
@@ -891,12 +909,7 @@ fn initialize_datapath(
     {
         return Err(DatapathInitFailure::Resource(EINVAL));
     }
-    let memory = dp_hw::Memory {
-        rings: regions(rings, boot).map_err(DatapathInitFailure::Resource)?,
-        read_pointers: pointers.table.storage.region,
-        msi: msi.copied(),
-    };
-    let plan = dp_hw::Plan::new(init, cmem, &memory).map_err(DatapathInitFailure::Setup)?;
+    let plan = plan_datapath(init, cmem, pointers, rings, msi)?;
     if pointers.umac_claimed.swap(true, Ordering::AcqRel) {
         return Err(DatapathInitFailure::Resource(EBUSY));
     }
@@ -974,6 +987,29 @@ impl IdleStorage {
     }
 }
 
+// Retain the completed ownership preparation before publishing the idle ring.
+#[inline(never)]
+fn prepare_idle(
+    hardware: &dp_hw::Initialized,
+    device: u8,
+    pointers: &ReadPointers,
+    storage: &mut IdleStorage,
+) -> core::result::Result<(), IdleInitFailure> {
+    let boot = hardware.init().boot();
+    let [ring, first, second] =
+        regions(&storage.allocations, boot).map_err(IdleInitFailure::Resource)?;
+    let plan = dp_idle::Plan::new(hardware, device, ring, &[first, second])
+        .map_err(IdleInitFailure::Setup)?;
+    if pointers.idle_claimed.swap(true, Ordering::AcqRel) {
+        return Err(IdleInitFailure::Resource(EBUSY));
+    }
+    storage.prepared = Some(
+        plan.prepare(&mut storage.slots)
+            .map_err(IdleInitFailure::Setup)?,
+    );
+    Ok(())
+}
+
 /// Publish the hardware idle list and transfer its actual allocations and
 /// state into a worker-owned object. Failure leaves input armed and intact.
 pub(crate) fn initialize_idle(
@@ -996,18 +1032,13 @@ pub(crate) fn initialize_idle(
     {
         return Err(IdleInitFailure::Resource(EINVAL));
     }
-    let [ring, first, second] =
-        regions(&storage.allocations, boot).map_err(IdleInitFailure::Resource)?;
-    let plan = dp_idle::Plan::new(hardware, device, ring, &[first, second])
-        .map_err(IdleInitFailure::Setup)?;
-    let pointer_words = [plan.parameters().remote];
-    if pointers.idle_claimed.swap(true, Ordering::AcqRel) {
-        return Err(IdleInitFailure::Resource(EBUSY));
-    }
-    storage.prepared = Some(
-        plan.prepare(&mut storage.slots)
-            .map_err(IdleInitFailure::Setup)?,
-    );
+    prepare_idle(hardware, device, pointers, storage)?;
+    let pointer_words = [storage
+        .prepared
+        .as_ref()
+        .ok_or(IdleInitFailure::Resource(EINVAL))?
+        .parameters()
+        .remote];
     let mut io = DatapathInitializer {
         base: Initializer {
             mapping,

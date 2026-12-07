@@ -42,7 +42,7 @@ struct Storage {
     channels: KVVec<wiphy::ChannelSpec>,
     rates: KVVec<wiphy::Rate>,
     legacy: wiphy::LegacyCaps,
-    roles: [wiphy::RoleCaps; 5],
+    roles: KBox<[wiphy::RoleCaps; 5]>,
 }
 
 fn legacy(profile: &BandProfile) -> wiphy::LegacyCaps {
@@ -137,7 +137,7 @@ impl Storage {
             )?;
         }
         let legacy = legacy(&profile);
-        let mut roles = [wiphy::RoleCaps::default(); 5];
+        let mut roles = KBox::new([wiphy::RoleCaps::default(); 5], GFP_KERNEL)?;
         roles[4] = role(&profile);
         Ok(Some(Self {
             band,

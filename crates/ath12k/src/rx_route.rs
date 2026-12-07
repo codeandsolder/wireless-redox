@@ -259,14 +259,19 @@ impl<P: AsRef<[ConversionPage]>> Group<P> {
     /// Rejects directories outside the physical inventory, duplicate devices,
     /// overlapping RX cookie pages, unregistered link origins and ambiguous
     /// converted addresses.
+    #[inline(never)]
     pub fn new(
         physical: &Inventory,
         devices: impl IntoIterator<Item = Device<P>>,
         links: [Option<Link>; LINKS],
     ) -> Result<Self, Error> {
-        let mut inventory = [const { None }; MAX_CHIPS];
-        let mut page_owner = [UNREGISTERED; PAGE_OWNER_BYTES];
-        let mut device_index = [UNREGISTERED; MAX_DEVICES];
+        let mut group = Self {
+            physical: *physical,
+            devices: [const { None }; MAX_CHIPS],
+            links,
+            page_owner: [UNREGISTERED; PAGE_OWNER_BYTES],
+            device_index: [UNREGISTERED; MAX_DEVICES],
+        };
         for (index, device) in devices.into_iter().enumerate() {
             if index >= MAX_CHIPS
                 || usize::from(device.id) >= MAX_DEVICES
@@ -274,7 +279,7 @@ impl<P: AsRef<[ConversionPage]>> Group<P> {
             {
                 return Err(Error::InvalidDevice);
             }
-            for other in inventory[..index].iter().flatten() {
+            for other in group.devices[..index].iter().flatten() {
                 let other: &Device<P> = other;
                 if other.id == device.id
                     || other.directory.boot().device == device.directory.boot().device
@@ -298,32 +303,27 @@ impl<P: AsRef<[ConversionPage]>> Group<P> {
                 return Err(Error::InventoryMismatch);
             }
             let slot = u8::try_from(index).map_err(|_| Error::InvalidDevice)?;
-            device_index[usize::from(device.id)] = slot;
+            group.device_index[usize::from(device.id)] = slot;
             for page in device.directory.pages() {
                 let page = usize::from(page.page());
                 let shift = (page % 4) * 2;
-                let entry = &mut page_owner[page / 4];
+                let entry = &mut group.page_owner[page / 4];
                 *entry = (*entry & !(3 << shift)) | (slot << shift);
             }
-            inventory[index] = Some(device);
+            group.devices[index] = Some(device);
         }
-        if inventory.iter().flatten().count() != physical.boots().iter().flatten().count() {
+        if group.devices.iter().flatten().count() != physical.boots().iter().flatten().count() {
             return Err(Error::InventoryMismatch);
         }
         if links.iter().flatten().any(|link| {
-            device_index
+            group
+                .device_index
                 .get(usize::from(link.device))
                 .is_none_or(|&index| index == UNREGISTERED)
         }) {
             return Err(Error::UnknownLink);
         }
-        Ok(Self {
-            physical: *physical,
-            devices: inventory,
-            links,
-            page_owner,
-            device_index,
-        })
+        Ok(group)
     }
 
     /// Get the original directory for a registered device ID.

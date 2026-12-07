@@ -377,6 +377,7 @@ impl ArmedGroup {
     ) -> Result<Arc<wireless_ath12k::rx_route::Group<Pages>>> {
         self.programmed()?;
         let storage = self.storage.as_ref().ok_or(EINVAL)?;
+        let output = kernel::sync::UniqueArc::new_uninit(GFP_KERNEL)?;
         let group = wireless_ath12k::rx_route::Group::new(
             &storage.physical,
             storage
@@ -389,7 +390,7 @@ impl ArmedGroup {
             links,
         )
         .map_err(|_| EINVAL)?;
-        Ok(Arc::new(group, GFP_KERNEL)?)
+        Ok(output.write(group).into())
     }
 
     /// A partial fence must not unmap even a single partner view. Call in

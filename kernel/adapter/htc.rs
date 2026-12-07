@@ -417,6 +417,9 @@ impl<P: Protocol> Controller<P> {
 
     /// Map the discovered WMI INIT after HAL and REO setup has completed.
     /// The same CE publication transaction advances its response barrier.
+    // The WMI INIT encoding scratch belongs to this command, not the
+    // whole startup state-machine dispatch frame.
+    #[inline(never)]
     pub(crate) fn prepare_init(
         &self,
         hardware: &dp_hw::Initialized,
