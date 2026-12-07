@@ -43,7 +43,7 @@ use super::{
         pump::{self, Clock, Doorbell, Link, Pick, Slot},
     },
     mt7925_production::Wake,
-    netdev::Transmit,
+    netdev::{Transmit, TxStats},
     production_interface::Child,
     streaming::CpuPacket,
     wireless_core::{self, Arena, Radio, Rf},
@@ -126,6 +126,7 @@ pub(crate) struct StationOwner {
     id: InterfaceId,
     physical: PhysicalStation,
     net: Net,
+    tx_stats: Option<Arc<TxStats>>,
     pub(crate) native: KBox<mlme::Station>,
     pub(crate) connection: Option<Connection<RequestBuffer>>,
     peer: Option<TxPeer>,
@@ -153,6 +154,7 @@ impl StationOwner {
             id,
             physical,
             net,
+            tx_stats: None,
             native,
             connection: None,
             peer: None,
@@ -554,7 +556,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         child: &Child<P, T>,
         station: &mut Option<KBox<StationOwner>>,
     ) -> dispatch::Result<()> {
-        let owner = station.as_ref().ok_or(dispatch::Error::STALE)?;
+        let owner = station.as_mut().ok_or(dispatch::Error::STALE)?;
         if owner.physical.epoch != self.epoch
             || Some(owner.physical) != child.firmware().station()
             || owner.id != child.id()
@@ -572,6 +574,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .iter_mut()
             .find(|slot| slot.is_none())
             .ok_or(dispatch::Error::NO_SPACE)?;
+        let endpoint = child.endpoint().ok_or(dispatch::Error::STALE)?;
+        owner.tx_stats = Some(endpoint.tx_stats());
         child.publish(registry)?;
         // The original owner was checked before publication; no fallible
         // operation follows the opening of the Linux endpoint admin gate.
@@ -1294,7 +1298,23 @@ impl<R: rf::PolicyProvider> Datapath<R> {
 
     fn join_completed(&mut self, completed: Completed) -> Joined {
         match self.statuses.complete(completed) {
-            Ok(Some(packet)) => Joined::Release(packet),
+            Ok(Some(packet)) => {
+                if let Some((route, published)) = packet.terminal.ethernet() {
+                    let stats = Self::find(&self.stations, route.source().connection.interface())
+                        .ok()
+                        .filter(|owner| owner.native.current() == Some(route.source().connection))
+                        .and_then(|owner| owner.tx_stats.as_ref());
+                    let Some(stats) = stats else {
+                        // Never attribute an old terminal to another netdev.
+                        self.faulted = Some(packet);
+                        return Joined::Fault;
+                    };
+                    let bytes =
+                        u32::try_from(packet.packet.packet.bytes().len()).unwrap_or(u32::MAX);
+                    stats.record(bytes, published);
+                }
+                Joined::Release(packet)
+            }
             Ok(None) => Joined::Status,
             Err(packet) => {
                 // All ingress prevalidates the original credit. Preserve

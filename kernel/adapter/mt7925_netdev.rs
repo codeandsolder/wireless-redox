@@ -101,7 +101,7 @@ impl<P: Frontend, S: Selector<P>> NativeTx<P, S> {
             return Submission::Dropped;
         }
         match live.publish_tx(&mut ()) {
-            Ok(1) => Submission::Accepted,
+            Ok(1) => Submission::Published,
             Err(_) => {
                 // cancel_tx only works on a definite pre-doorbell failure.
                 // Ambiguous ownership stays in the queue until fenced drain.

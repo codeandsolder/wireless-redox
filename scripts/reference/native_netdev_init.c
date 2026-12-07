@@ -109,6 +109,16 @@ static struct ifreq named(const char *name)
     return r;
 }
 
+static void check_tx_idle(const char *name)
+{
+    char path[128];
+    const char *fields[] = {"tx_packets", "tx_bytes", "tx_dropped"};
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        snprintf(path, sizeof(path), "/sys/class/net/%s/statistics/%s", name, fields[i]);
+        contents(path, "0\n");
+    }
+}
+
 static void check_flags(const char *name, bool up)
 {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -397,10 +407,13 @@ int main(void)
     require(command((char *const[]){"iw","phy",NULL}, true, "Wiphy radio-test", "redox-native0"), "renamed dump");
     no_config_event(events);
     check_flags("redox0", false);
+    check_tx_idle("redox0");
     require(command((char *const[]){"ip","link","set","dev","redox0","up",NULL}, true, NULL, NULL), "first admin up");
     check_flags("redox0", true);
+    check_tx_idle("redox0");
     require(command((char *const[]){"ip","link","set","dev","redox0","down",NULL}, true, NULL, NULL), "first admin down");
     check_flags("redox0", false);
+    check_tx_idle("redox0");
 
     require(command((char *const[]){"ip","link","set","dev","redox0","name","redox-renamed",NULL},
                     true, NULL, NULL), "rename");
@@ -413,6 +426,7 @@ int main(void)
 
     require(command((char *const[]){"ip","link","set","dev","redox-renamed","up",NULL}, true, NULL, NULL), "second admin up");
     check_flags("redox-renamed", true);
+    check_tx_idle("redox-renamed");
     /* Delete while up, requiring real Linux ndo_stop and original drain. */
     require(command((char *const[]){"iw","dev","redox-renamed","del",NULL}, true, NULL, NULL), "delete running endpoint");
     require(!if_nametoindex("redox-renamed"), "original Linux registration retired");
@@ -424,6 +438,7 @@ int main(void)
                     true, NULL, NULL), "reuse name after retirement");
     require(command((char *const[]){"ip","link","set","dev","redox0","up",NULL}, true, NULL, NULL), "replacement up");
     check_flags("redox0", true);
+    check_tx_idle("redox0");
     index = if_nametoindex("redox0");
     require(index > 1, "replacement ifindex");
     uint64_t replacement = config_event(events, family, NL80211_CMD_NEW_INTERFACE, index, "redox0");

@@ -32,12 +32,25 @@ static netdev_tx_t native_xmit(struct sk_buff *skb, struct net_device *dev)
     return priv->ops.xmit(priv->owner, dev, skb) ? NETDEV_TX_OK : NETDEV_TX_BUSY;
 }
 
+static void native_get_stats64(struct net_device *dev,
+                               struct rtnl_link_stats64 *stats)
+{
+    struct redox_native_netdev *priv = netdev_priv(dev);
+    struct redox_tx_stats tx;
+
+    dev_get_tstats64(dev, stats);
+    priv->ops.tx_stats(priv->owner, &tx);
+    stats->tx_packets += tx.packets;
+    stats->tx_bytes += tx.bytes;
+    stats->tx_dropped += tx.dropped;
+}
+
 static const struct net_device_ops native_ops = {
     .ndo_open = native_open,
     .ndo_stop = native_stop,
     .ndo_start_xmit = native_xmit,
     .ndo_validate_addr = eth_validate_addr,
-    .ndo_get_stats64 = dev_get_tstats64,
+    .ndo_get_stats64 = native_get_stats64,
     /* No ndo_set_mac_address: uncoordinated external MAC changes are
      * rejected by Linux. Native role/address changes require their own
      * qualified hardware/inventory transaction. */
@@ -176,18 +189,6 @@ void wireless_redox_netdev_carrier(struct net_device *dev, bool connected)
 		netif_carrier_on(dev);
 	else
 		netif_carrier_off(dev);
-}
-
-void wireless_redox_netdev_tx_result(struct net_device *dev, u32 bytes,
-				    bool accepted)
-{
-	if (!accepted) {
-		DEV_STATS_INC(dev, tx_dropped);
-		return;
-	}
-	local_bh_disable();
-	dev_sw_netstats_tx_add(dev, 1, bytes);
-	local_bh_enable();
 }
 
 void wireless_redox_netdev_rx_result(struct net_device *dev, u32 bytes,
