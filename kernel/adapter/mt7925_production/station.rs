@@ -104,6 +104,7 @@ pub(crate) struct StationOwner {
     links: Arena<Option<LinkOwner>>,
     activation: Option<Activation<InterfaceRoute>>,
     qos_map: Option<KVVec<u8>>,
+    admin_effect: Option<mlme::Effect>,
 }
 
 impl StationOwner {
@@ -127,6 +128,7 @@ impl StationOwner {
                 links: Arena::allocate(LINK_COUNT, || None)?,
                 activation: None,
                 qos_map: None,
+                admin_effect: None,
             },
             GFP_KERNEL,
         )?)
@@ -863,6 +865,64 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         self.statuses.finish(cookie)
     }
 
+    /// Administrative up opens only the native MLME admission, never an
+    /// association or a physical data route.
+    pub(crate) fn admin_up(&mut self, id: InterfaceId) -> dispatch::Result<()> {
+        self.station_idle(id)?;
+        self.station_mut(id)?
+            .native
+            .up()
+            .map_err(dispatch::owners::mlme_error)
+    }
+
+    /// Close the original scheduler/MLME gates, preserving any actual
+    /// native drain effect for the asynchronous control owner. Repeated
+    /// down/remove callbacks never overwrite an outstanding drain.
+    pub(crate) fn admin_down(
+        &mut self,
+        id: InterfaceId,
+        removing: bool,
+        now: u64,
+    ) -> dispatch::Result<()> {
+        self.close(id)?;
+        let owner = self.station_mut(id)?;
+        let effect = if removing {
+            owner.native.remove(now)
+        } else {
+            owner.native.down(now)
+        }
+        .map_err(dispatch::owners::mlme_error)?;
+        if effect != mlme::Effect::NONE {
+            if owner.admin_effect.is_some() {
+                return Err(dispatch::Error::PROTOCOL);
+            }
+            owner.admin_effect = Some(effect);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn admin_effect(&self, id: InterfaceId) -> dispatch::Result<Option<mlme::Effect>> {
+        Ok(Self::find(&self.stations, id.wire())?.admin_effect)
+    }
+
+    /// Clear the exact drain effect only after its original connection
+    /// owner and native MLME have actually completed retirement.
+    pub(crate) fn finish_admin_effect(
+        &mut self,
+        id: InterfaceId,
+        original: mlme::Effect,
+    ) -> dispatch::Result<()> {
+        let owner = self.station_mut(id)?;
+        if owner.admin_effect != Some(original) {
+            return Err(dispatch::Error::STALE);
+        }
+        if owner.connection.is_some() || owner.native.current().is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        owner.admin_effect = None;
+        Ok(())
+    }
+
     /// Close original queue admission and activation before physical fence.
     pub(crate) fn close(&mut self, id: InterfaceId) -> dispatch::Result<()> {
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
@@ -937,26 +997,55 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(())
     }
 
+    fn check_idle(&self, owner: &StationOwner) -> dispatch::Result<()> {
+        if self.statuses.owns_interface(owner.id)
+            || self.faulted.is_some()
+            || owner.peer.is_some()
+            || owner.connection.is_some()
+            || owner.native.current().is_some()
+            || owner.activation.is_some()
+            || owner.links.iter().any(Option::is_some)
+            || owner.admin_effect.is_some()
+        {
+            return Err(dispatch::Error::BUSY);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn station_idle(&self, id: InterfaceId) -> dispatch::Result<()> {
+        self.check_idle(Self::find(&self.stations, id.wire())?)
+    }
+
     /// Remove only after actual Connection::drained returned the BSS and
     /// secure request owners and all original interface status joined.
     pub(crate) fn remove(&mut self, id: InterfaceId) -> dispatch::Result<KBox<StationOwner>> {
-        if self.statuses.owns_interface(id) || self.faulted.is_some() {
-            return Err(dispatch::Error::BUSY);
-        }
+        self.station_idle(id)?;
+        self.take_station(id)
+    }
+
+    fn take_station(&mut self, id: InterfaceId) -> dispatch::Result<KBox<StationOwner>> {
+        self.stations
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|owner| owner.id == id))
+            .and_then(Option::take)
+            .ok_or(dispatch::Error::STALE)
+    }
+
+    /// Join the shared inventory retirement and the original station in
+    /// the same serialization. No fallible owner check follows the
+    /// inventory mutation; the returned station drops outside Core.
+    pub(crate) fn retire_station(
+        &mut self,
+        registry: &mut Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+    ) -> dispatch::Result<KBox<StationOwner>> {
+        self.station_idle(id)?;
         let slot = self
             .stations
             .iter_mut()
             .find(|slot| slot.as_ref().is_some_and(|owner| owner.id == id))
             .ok_or(dispatch::Error::STALE)?;
-        let owner = slot.as_ref().ok_or(dispatch::Error::STALE)?;
-        if owner.peer.is_some()
-            || owner.connection.is_some()
-            || owner.native.current().is_some()
-            || owner.activation.is_some()
-            || owner.links.iter().any(Option::is_some)
-        {
-            return Err(dispatch::Error::BUSY);
-        }
+        registry.retire_interface_drained(id)?;
         slot.take().ok_or(dispatch::Error::STALE)
     }
 }

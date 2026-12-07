@@ -940,6 +940,9 @@ mod production_core;
 )]
 #[path = "../adapter/mt7925_production/interface.rs"]
 mod production_interface;
+#[allow(dead_code, reason = "compile-only native interface owner composition")]
+#[path = "../adapter/mt7925_production/owners.rs"]
+mod production_owners;
 
 #[allow(dead_code, reason = "compile-only concrete station datapath")]
 #[path = "../adapter/mt7925_production/station.rs"]

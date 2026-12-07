@@ -142,6 +142,14 @@ impl<P: Frontend, T: Transmit> Child<P, T> {
         self.netdev.as_ref().map(Registered::endpoint)
     }
 
+    pub(crate) fn host_closed(&self) -> bool {
+        self.netdev.is_none()
+    }
+
+    pub(crate) fn physically_retired(&self) -> bool {
+        self.host_closed() && self.firmware.station().is_none()
+    }
+
     /// Close original capture and unregister the exact Linux endpoint.
     /// Endpoint drop joins both host directions before returning. This is
     /// not a firmware event fence. Execute outside all owner/RTNL locks.
@@ -383,6 +391,18 @@ impl<P: Frontend, T: Transmit> Creation<P, T> {
                 Err(error)
             }
         }
+    }
+
+    pub(crate) fn registered_identity(&self) -> dispatch::Result<(NonZeroU32, [u8; 16])> {
+        let child = self.child.as_ref().ok_or(dispatch::Error::STALE)?;
+        Ok((
+            child.ifindex().ok_or(dispatch::Error::STALE)?,
+            child.name().ok_or(dispatch::Error::STALE)?,
+        ))
+    }
+
+    pub(crate) fn host_closed(&self) -> bool {
+        self.child.as_ref().is_none_or(Child::host_closed)
     }
 
     /// Join Linux producers outside Core, including a failed private

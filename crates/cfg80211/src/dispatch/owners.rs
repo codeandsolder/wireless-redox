@@ -268,7 +268,9 @@ impl<T> ScanLane<T> {
     }
 }
 
-pub(crate) const fn mlme_error(error: mlme::Error) -> Error {
+/// Map the original native station lifecycle rejection to its nl80211 errno.
+#[must_use = "preserve the actual native rejection"]
+pub const fn mlme_error(error: mlme::Error) -> Error {
     match error {
         mlme::Error::Down => Error::DOWN,
         mlme::Error::Busy => Error::BUSY,

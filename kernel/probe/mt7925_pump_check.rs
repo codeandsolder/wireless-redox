@@ -374,3 +374,105 @@ static RESERVE_PHY: fn(
 static PROJECT_PHY: fn(&mut Phy) -> DResult<()> = Phy::project;
 #[used]
 static PUBLISH_PHY: fn(&mut Phy) -> DResult<()> = Phy::publish;
+
+type Interfaces = super::production_owners::Interfaces<PciFrontend, Endpoint>;
+type Create = super::production_owners::Create<PciFrontend, Endpoint>;
+type Cleanup = super::production_owners::Cleanup<PciFrontend, Endpoint>;
+#[used]
+static ALLOCATE_INTERFACES: fn(NonZeroUsize) -> Result<Interfaces> = Interfaces::allocate;
+#[used]
+static RESERVE_CREATE: fn(
+    &mut Interfaces,
+    &mut Inv<'_>,
+    WiphyId,
+    &Published,
+    Arc<Port<PciFrontend>>,
+    Net,
+    dispatch::Socket,
+    dispatch::operations::InterfaceConfig<'_>,
+) -> DResult<Create> = Interfaces::reserve;
+#[used]
+static JOIN_CREATE: fn(
+    &mut Interfaces,
+    &mut Inv<'_>,
+    &mut Shared,
+    &mut Option<Create>,
+    DResult<()>,
+) -> DResult<()> = Interfaces::join_create;
+#[used]
+static ADMIN_UP: fn(&mut Interfaces, &mut Inv<'_>, &mut Shared, InterfaceId, u64) -> DResult<()> =
+    Interfaces::up;
+#[used]
+static ADMIN_DOWN: fn(&mut Interfaces, &mut Inv<'_>, &mut Shared, InterfaceId, u64) -> DResult<()> =
+    Interfaces::down;
+#[used]
+static HOST_DRAINED: fn(
+    &mut Interfaces,
+    &mut Inv<'_>,
+    &Shared,
+    InterfaceId,
+    bool,
+) -> DResult<bool> = Interfaces::host_drained;
+#[used]
+static ADMIN_CLOSE: fn(
+    &mut Interfaces,
+    &mut Inv<'_>,
+    &mut Shared,
+    InterfaceId,
+    u64,
+) -> DResult<()> = Interfaces::close;
+#[used]
+static SOCKET_CLOSED: fn(
+    &mut Interfaces,
+    &mut Inv<'_>,
+    &mut Shared,
+    dispatch::Socket,
+    u64,
+) -> DResult<()> = Interfaces::close_socket;
+#[used]
+static CLOSE_ALL: fn(&mut Interfaces, &mut Inv<'_>, &mut Shared, u64) -> DResult<()> =
+    Interfaces::close_all;
+#[used]
+static TAKE_HOST: fn(&mut Interfaces, InterfaceId) -> DResult<Cleanup> =
+    Interfaces::take_host_cleanup;
+#[used]
+static CLOSE_HOST: fn(&mut Cleanup) = Interfaces::close_host;
+#[used]
+static JOIN_HOST: fn(
+    &mut Interfaces,
+    &mut Inv<'_>,
+    &Shared,
+    &mut Option<Cleanup>,
+    bool,
+) -> DResult<bool> = Interfaces::join_host_cleanup;
+#[used]
+static TAKE_RETIRE: fn(&mut Interfaces, &Shared, InterfaceId, bool) -> DResult<Cleanup> =
+    Interfaces::take_retirement;
+#[used]
+static RETIRE_PHYSICAL: unsafe fn(&mut Cleanup) -> Result = Interfaces::retire_physical;
+#[used]
+static RETIRE_FENCE: unsafe fn(&mut Cleanup) -> Result = Interfaces::release_after_fence;
+#[used]
+static RETIRE_DEVICE: fn(
+    &mut Cleanup,
+    &super::mt7925_driver::DeviceRetirement<'_, PciFrontend>,
+) -> Result = Interfaces::release_device;
+#[used]
+static JOIN_RETIRE: fn(
+    &mut Interfaces,
+    &mut Inv<'_>,
+    &mut Shared,
+    &mut Option<Cleanup>,
+) -> DResult<Option<KBox<StationOwner>>> = Interfaces::finish_retirement;
+type Admin = super::production_owners::Admin<CompositeProfile, CompositeFrontend, ()>;
+#[used]
+static CALLBACK_UP: fn(&Admin, InterfaceId) -> Result =
+    <Admin as super::native_netdev::Control>::up;
+#[used]
+static CALLBACK_DOWN: fn(&Admin, InterfaceId) = <Admin as super::native_netdev::Control>::down;
+#[used]
+static CALLBACK_DRAINED: fn(&Admin, InterfaceId) =
+    <Admin as super::native_netdev::Control>::host_drained;
+#[used]
+static CALLBACK_RENAMED: fn(&Admin, InterfaceId, [u8; 16]) =
+    <Admin as super::native_netdev::Control>::renamed;
