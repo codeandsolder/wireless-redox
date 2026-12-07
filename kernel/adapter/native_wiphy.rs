@@ -26,6 +26,7 @@ unsafe extern "C" {
         count: usize,
         out: *mut *mut c_void,
     ) -> c_int;
+    fn wireless_redox_native_wiphy_announce(dev: *mut c_void);
     fn wireless_redox_native_wiphy_unregister(dev: *mut c_void);
     fn wireless_redox_native_wiphy_rename(
         dev: *mut c_void,
@@ -141,6 +142,18 @@ impl Registered {
 
     pub(crate) const fn id(&self) -> WiphyId {
         self.id
+    }
+
+    /// Emit the real device add event only after the native inventory
+    /// commit. The projection lock orders it with rename/unregister.
+    /// A concurrent retirement may consume the device before this call.
+    pub(crate) fn announce(&self) {
+        let state = self.state.lock();
+        if let Some(dev) = state.device {
+            // SAFETY: the live device is retained and its external operations
+            // serialize under the projection lock. The logical commit is done.
+            unsafe { wireless_redox_native_wiphy_announce(dev.as_ptr()) };
+        }
     }
 
     pub(crate) fn rename(&self, ticket: Rename) -> Result {
