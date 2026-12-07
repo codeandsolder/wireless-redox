@@ -2,7 +2,8 @@
 use core::num::{NonZeroU32, NonZeroU64};
 use wireless_ath12k::{
     scan::{
-        BssidHint, Dwell, Error, Event, Identity, Kind, Lane, Priority, Request, ShortHint, Update,
+        BssidHint, Dwell, Error, Event, Identity, Kind, Lane, Priority, Receipt, Request,
+        ShortHint, Update,
     },
     transport::{BootIdentity, Radio, VifTarget},
     wmi::{Message, MessageId, Tag},
@@ -21,6 +22,10 @@ const VIF: VifTarget = VifTarget {
     incarnation: NonZeroU64::MIN,
 };
 
+const fn receipt(identity: Identity, update: Update) -> Receipt {
+    Receipt { identity, update }
+}
+
 const fn event(id: Identity, kind: Kind, reason: u32, frequency: u32) -> Event {
     Event {
         kind,
@@ -38,7 +43,6 @@ fn command_layout_and_transactionality() -> Result<(), Error> {
     let mut lane = Lane::new(RADIO);
     let id = lane.reserve(VIF)?;
     let req = Request {
-        identity: id,
         priority: Priority::High,
         dwell: Dwell::default(),
         flags: 16,
@@ -57,18 +61,18 @@ fn command_layout_and_transactionality() -> Result<(), Error> {
         }],
     };
     let mut bytes = [0xaa; 512];
-    assert_eq!(req.encode(&mut bytes, 10), Err(Error::ShortOutput));
+    assert_eq!(req.encode(id, &mut bytes, 10), Err(Error::ShortOutput));
     assert_eq!(bytes, [0xaa; 512]);
     assert_eq!(
         Request {
             ies: &[0; 513],
             ..req
         }
-        .encode(&mut bytes, 512),
+        .encode(id, &mut bytes, 512),
         Err(Error::InvalidRequest)
     );
     assert_eq!(bytes, [0xaa; 512]);
-    let len = req.encode(&mut bytes, 512)?;
+    let len = req.encode(id, &mut bytes, 512)?;
     let msg = Message::parse(&bytes[..len])?;
     assert_eq!(msg.header.id, MessageId::SCAN);
     let records: Vec<_> = msg.tlvs.iter().collect();
@@ -125,21 +129,26 @@ fn cancellation_and_stop_keep_identity() -> Result<(), Error> {
     );
     assert_eq!(
         lane.event(RADIO, event(id, Kind::Started, 0, 0)),
-        Ok(Update::Started)
+        Ok(receipt(id, Update::Started))
     );
     assert_eq!(
         lane.event(RADIO, event(id, Kind::ForeignChannel, 0, 5955)),
-        Ok(Update::Channel(NonZeroU32::new(5955)))
+        Ok(receipt(id, Update::Channel(NonZeroU32::new(5955))))
     );
     assert_eq!(
         lane.event(RADIO, event(id, Kind::Suspended, 0, 0)),
-        Ok(Update::Progress)
+        Ok(receipt(id, Update::Progress))
     );
     assert_eq!(
         lane.event(RADIO, event(id, Kind::Resumed, 0, 0)),
-        Ok(Update::Progress)
+        Ok(receipt(id, Update::Progress))
     );
-    assert_eq!(lane.stop(id)?, id.stop());
+    assert_eq!(lane.prepare_stop(id)?, id.stop());
+    assert_eq!(
+        lane.active(),
+        Some((id, wireless_ath12k::scan::State::Running))
+    );
+    lane.publish_stop(id)?;
     assert_eq!(lane.reserve(VIF), Err(Error::Busy));
     assert_eq!(
         lane.event(RADIO, event(id, Kind::Started, 0, 0)),
@@ -147,11 +156,13 @@ fn cancellation_and_stop_keep_identity() -> Result<(), Error> {
     );
     assert_eq!(
         lane.event(RADIO, event(id, Kind::Completed, 0, 0)),
-        Ok(Update::Finished {
-            identity: id,
-            success: false,
-            reason: 0
-        })
+        Ok(receipt(
+            id,
+            Update::Finished {
+                success: false,
+                reason: 0
+            }
+        ))
     );
     assert_eq!(
         lane.event(RADIO, event(id, Kind::Completed, 0, 0)),
@@ -187,11 +198,13 @@ fn identifiers_do_not_alias_after_twelve_bit_wrap() -> Result<(), Error> {
     );
     assert_eq!(
         lane.event(RADIO, event(id, Kind::StartFailed, 4, 0)),
-        Ok(Update::Finished {
-            identity: id,
-            success: false,
-            reason: 4
-        })
+        Ok(receipt(
+            id,
+            Update::Finished {
+                success: false,
+                reason: 4
+            }
+        ))
     );
     Ok(())
 }

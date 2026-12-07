@@ -78,7 +78,7 @@ const fn error(device: u8, flags: u32, code: u8) -> Spec {
 }
 
 fn create_one(
-    group: &Group<&[ConversionPage]>,
+    group: &Group<wireless_ath12k::cookie::Directory<&[ConversionPage]>>,
     pool: &mut Pool<Page, &mut [OwnerSlot<Page>]>,
     ring: &mut Source<Io>,
     cookie: Cookie,
@@ -117,7 +117,11 @@ type Queue = VecDeque<Reaped<Page>>;
 
 fn fixture(
     specs: &[Spec],
-    test: impl FnOnce(&Group<&[ConversionPage]>, Queue, &RefCell<Vec<usize>>) -> Result<(), String>,
+    test: impl FnOnce(
+        &Group<wireless_ath12k::cookie::Directory<&[ConversionPage]>>,
+        Queue,
+        &RefCell<Vec<usize>>,
+    ) -> Result<(), String>,
 ) -> Result<(), String> {
     let boots = [boot(1)?, boot(2)?];
     let stride = NonZeroU32::new(64).ok_or_else(|| "zero".to_owned())?;
@@ -600,7 +604,7 @@ impl rx_poll::Io for ProcessIo {
 }
 
 fn records(
-    group: &Group<&[ConversionPage]>,
+    group: &Group<wireless_ath12k::cookie::Directory<&[ConversionPage]>>,
     queue: &Queue,
 ) -> Result<Vec<Option<wireless_ath12k::dp_poll::RxRecord>>, String> {
     queue

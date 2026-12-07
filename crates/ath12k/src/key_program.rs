@@ -10,7 +10,6 @@ use crate::{
     peer::{self, LinkId, Registry, Resolved, StationId},
     reo::{self, Allocation, Queue, Replay},
     srng::{Slot, SourceIo},
-    transport::BootIdentity,
     wmi_key::{self, Action, Cipher, Command, Kind, Lane, Target},
 };
 use wireless_mac80211::rx_security::{
@@ -94,24 +93,41 @@ impl QueueStep {
     }
 }
 
+/// Caller-selected retained storage for asynchronous programming steps.
+pub trait Storage<T>: AsRef<[T]> + AsMut<[T]> {}
+impl<T, S: AsRef<[T]> + AsMut<[T]>> Storage<T> for S {}
+
+/// Next permitted step of the complete programming barrier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Progress {
+    /// Prepare a command for this original live link.
+    Wmi(LinkId),
+    /// Update the replay state of this original queue allocation.
+    Reo(Allocation),
+    /// Wait for original outstanding completions.
+    Awaiting,
+    /// Revalidate and finalize the shared MAC operation.
+    Finish,
+}
+
 /// One operation per MAC key programming epoch. Caller-owned storage is
 /// retained across asynchronous replies; no allocation or per-event copy.
 #[derive(Debug)]
 #[must_use = "retain through completion or quiesced recovery"]
-pub struct Transaction<'a> {
+pub struct Transaction<L, Q> {
     operation: Operation,
     claim: ProgrammingClaim,
     phase: Phase,
     algorithm: Algorithm,
     replay: Replay,
     station: StationId,
-    links: &'a mut [Option<LinkStep>],
-    queues: &'a mut [QueueStep],
+    links: L,
+    queues: Q,
     faulted: bool,
     visible: bool,
 }
 
-impl<'a> Transaction<'a> {
+impl<L: Storage<Option<LinkStep>>, Q: Storage<QueueStep>> Transaction<L, Q> {
     /// Capture all live links for PTK, or exactly the scoped GTK link.
     ///
     /// # Errors
@@ -123,8 +139,8 @@ impl<'a> Transaction<'a> {
         station: StationId,
         keys: &mut Keys<K>,
         operation: Operation,
-        links: &'a mut [Option<LinkStep>],
-        queues: &'a mut [QueueStep],
+        mut links: L,
+        queues: Q,
     ) -> Result<Self, Error> {
         let (phase, algorithm) = keys.programming(operation)?;
         // A live-link extension must never be treated as a removal.
@@ -141,8 +157,8 @@ impl<'a> Transaction<'a> {
             Scope::Pairwise { peer } | Scope::Group { peer, .. } => peer,
         };
         if peer != station.generation()
-            || links.iter().any(Option::is_some)
-            || queues.iter().any(|q| q.state != Step::Waiting)
+            || links.as_ref().iter().any(Option::is_some)
+            || queues.as_ref().iter().any(|q| q.state != Step::Waiting)
         {
             return Err(Error::Inventory);
         }
@@ -151,7 +167,7 @@ impl<'a> Transaction<'a> {
             if matches!(scope,Scope::Group{link,..} if link!=peer.link.generation()) {
                 return;
             }
-            if let Some(slot) = links.get_mut(count) {
+            if let Some(slot) = links.as_mut().get_mut(count) {
                 *slot = Some(LinkStep {
                     peer,
                     state: Step::Waiting,
@@ -161,12 +177,16 @@ impl<'a> Transaction<'a> {
         });
         let valid = result.is_ok()
             && count != 0
-            && count <= links.len()
-            && (!matches!(scope, Scope::Group { .. }) || queues.is_empty())
-            && queues.iter().enumerate().all(|(i, queue)| {
+            && count <= links.as_ref().len()
+            && (!matches!(scope, Scope::Group { .. }) || queues.as_ref().is_empty())
+            && queues.as_ref().iter().enumerate().all(|(i, queue)| {
                 let a = queue.allocation;
-                links.iter().flatten().any(|l| queue_matches(a, &l.peer))
-                    && !queues[..i].iter().any(|q| {
+                links
+                    .as_ref()
+                    .iter()
+                    .flatten()
+                    .any(|l| queue_matches(a, &l.peer))
+                    && !queues.as_ref()[..i].iter().any(|q| {
                         let b = q.allocation;
                         a.id() == b.id()
                             || (a.id().boot == b.id().boot
@@ -175,14 +195,14 @@ impl<'a> Transaction<'a> {
                     })
             });
         if !valid {
-            links.fill(None);
+            links.as_mut().fill(None);
             result?;
             return Err(Error::Inventory);
         }
         let claim = match keys.claim_programming(operation) {
             Ok(claim) => claim,
             Err(error) => {
-                links.fill(None);
+                links.as_mut().fill(None);
                 return Err(error.into());
             }
         };
@@ -200,8 +220,48 @@ impl<'a> Transaction<'a> {
         })
     }
 
+    /// Original claimed MAC key operation.
+    #[must_use = "identify the original operation through recovery"]
+    pub const fn operation(&self) -> Operation {
+        self.operation
+    }
+
+    /// Select the next permitted asynchronous step without changing ownership.
+    #[must_use = "drive the transaction until all original owners retire"]
+    pub fn progress(&self) -> Progress {
+        let links = self.links.as_ref();
+        let queues = self.queues.as_ref();
+        if !self.faulted {
+            if let Some(step) = links
+                .iter()
+                .flatten()
+                .find(|step| step.state == Step::Waiting)
+            {
+                return Progress::Wmi(step.peer.link);
+            }
+            if links.iter().flatten().all(|step| step.state == Step::Done)
+                && let Some(step) = queues.iter().find(|step| step.state == Step::Waiting)
+            {
+                return Progress::Reo(step.allocation);
+            }
+        }
+        if links
+            .iter()
+            .flatten()
+            .any(|step| matches!(step.state, Step::Pending(_)))
+            || queues
+                .iter()
+                .any(|step| matches!(step.state, Step::Pending(_)))
+        {
+            Progress::Awaiting
+        } else {
+            Progress::Finish
+        }
+    }
+
     fn link_mut(&mut self, link: LinkId) -> Result<&mut LinkStep, Error> {
         self.links
+            .as_mut()
             .iter_mut()
             .flatten()
             .find(|step| step.peer.link == link)
@@ -211,6 +271,7 @@ impl<'a> Transaction<'a> {
     fn target(&self, link: LinkId) -> Result<Target, Error> {
         let step = self
             .links
+            .as_ref()
             .iter()
             .flatten()
             .find(|step| step.peer.link == link)
@@ -240,7 +301,10 @@ impl<'a> Transaction<'a> {
         if self.faulted {
             return Err(Error::Faulted);
         }
-        keys.programming(self.operation)?;
+        let (phase, algorithm) = keys.programming(self.operation)?;
+        if phase != self.phase || algorithm != self.algorithm {
+            return Err(Error::WrongStep);
+        }
         let action = if self.phase == Phase::Installing {
             Action::Install {
                 cipher: Cipher::Data(self.algorithm),
@@ -257,94 +321,79 @@ impl<'a> Transaction<'a> {
         .write(out)?)
     }
 
+    /// Exact live peer snapshot for one waiting programming step.
+    /// # Errors
+    /// Unknown link, faulted operation or already pending step.
+    pub fn waiting_peer(&self, link: LinkId) -> Result<Resolved, Error> {
+        if self.faulted {
+            return Err(Error::Faulted);
+        }
+        self.links
+            .as_ref()
+            .iter()
+            .flatten()
+            .find(|step| step.peer.link == link && step.state == Step::Waiting)
+            .map(|step| step.peer)
+            .ok_or(Error::WrongStep)
+    }
+
     /// Reserve one target on its actual radio's command lane.
     ///
     /// # Errors
     /// Rejects wrong boot, repeated reservation or faulted operation.
-    pub fn reserve(&mut self, link: LinkId, lane: &mut Lane) -> Result<(), Error> {
+    pub fn reserve(&mut self, link: LinkId, lane: &mut Lane) -> Result<wmi_key::Ticket, Error> {
         if self.faulted {
             return Err(Error::Faulted);
         }
         let target = self.target(link)?;
         let operation = self.operation;
         let step = self.link_mut(link)?;
-        if step.state != Step::Waiting
-            || (step.peer.boot != lane.boot() || step.peer.spec.pdev != lane.pdev())
-        {
+        if step.state != Step::Waiting || step.peer.spec.vif.radio != lane.radio() {
             return Err(Error::WrongStep);
         }
-        step.state = Step::Pending(lane.reserve(target, operation)?);
-        Ok(())
+        let ticket = lane.reserve(target, operation)?;
+        step.state = Step::Pending(ticket);
+        Ok(ticket)
     }
 
-    /// Mark publication before ringing the doorbell.
-    ///
-    /// # Errors
-    /// Requires the exact reserved lane and an unfaulted transaction.
-    pub fn publish(&mut self, link: LinkId, lane: &mut Lane) -> Result<(), Error> {
-        if self.faulted {
-            return Err(Error::Faulted);
-        }
-        let Step::Pending(ticket) = self.link_mut(link)?.state else {
-            return Err(Error::WrongStep);
-        };
-        lane.publish(ticket)?;
-        self.visible = true;
-        Ok(())
+    /// Exact pending command for this link.
+    #[must_use = "correlate only the original command"]
+    pub fn pending_ticket(&self, link: LinkId) -> Option<wmi_key::Ticket> {
+        self.links
+            .as_ref()
+            .iter()
+            .flatten()
+            .find_map(|step| match step.state {
+                Step::Pending(ticket) if step.peer.link == link => Some(ticket),
+                _ => None,
+            })
     }
 
-    /// Cancel an unpublished command without losing the target.
-    ///
+    /// Consume the original transport retirement receipt. A cancellation
+    /// before CE publication keeps the step retryable; terminal firmware
+    /// evidence (including timeout) establishes actual visibility.
     /// # Errors
-    /// Rejects published or unrelated reservations.
-    pub fn cancel(&mut self, link: LinkId, lane: &mut Lane) -> Result<(), Error> {
-        let step = self.link_mut(link)?;
-        let Step::Pending(ticket) = step.state else {
-            return Err(Error::WrongStep);
+    /// Stale, duplicate or unrelated retirement.
+    pub fn retire_wmi(&mut self, receipt: wmi_key::Receipt) -> Result<(), Error> {
+        let step = self
+            .links
+            .as_mut()
+            .iter_mut()
+            .flatten()
+            .find(|step| step.state == Step::Pending(receipt.ticket()))
+            .ok_or(Error::WrongStep)?;
+        step.state = match receipt.outcome() {
+            None => Step::Waiting,
+            Some(outcome) => {
+                self.visible = true;
+                self.faulted |= outcome != Outcome::Accepted;
+                if outcome == Outcome::Accepted {
+                    Step::Done
+                } else {
+                    Step::Failed
+                }
+            }
         };
-        lane.cancel(ticket)?;
-        step.state = Step::Waiting;
-        Ok(())
-    }
-
-    /// Consume the exact lane reply, retaining any other outstanding targets.
-    ///
-    /// # Errors
-    /// Rejects stale/unsolicited completions without consuming the lane.
-    pub fn complete_wmi(
-        &mut self,
-        link: LinkId,
-        lane: &mut Lane,
-        boot: BootIdentity,
-        completion: wmi_key::Completion,
-    ) -> Result<(), Error> {
-        let step = self.link_mut(link)?;
-        let Step::Pending(ticket) = step.state else {
-            return Err(Error::WrongStep);
-        };
-        lane.check_published(ticket)?;
-        let (_, outcome) = lane.complete(boot, completion)?;
-        step.state = if outcome == Outcome::Accepted {
-            Step::Done
-        } else {
-            Step::Failed
-        };
-        self.faulted |= outcome != Outcome::Accepted;
-        Ok(())
-    }
-
-    /// Poison a timed-out lane and prevent further publication.
-    ///
-    /// # Errors
-    /// Rejects unpublished or unrelated reservations.
-    pub fn timeout_wmi(&mut self, link: LinkId, lane: &mut Lane) -> Result<(), Error> {
-        let step = self.link_mut(link)?;
-        let Step::Pending(ticket) = step.state else {
-            return Err(Error::WrongStep);
-        };
-        lane.timeout(ticket)?;
-        step.state = Step::Failed;
-        self.faulted = true;
         Ok(())
     }
 
@@ -353,16 +402,17 @@ impl<'a> Transaction<'a> {
     ///
     /// # Errors
     /// Rejects unrelated allocations, repeated updates or incomplete WMI.
-    pub fn stage_reo<B: SourceIo, Q, E>(
+    pub fn stage_reo<B: SourceIo, O, E>(
         &mut self,
         ring: &mut reo::CommandRing<B, reo::Ticket, impl reo::PendingStorage<reo::Ticket>>,
-        queue: &mut Queue<Q>,
+        queue: &mut Queue<O>,
         now_ns: u64,
         write: impl FnOnce(&mut B, Slot, &[u8; crate::reo_wire::COMMAND_BYTES]) -> Result<(), E>,
     ) -> Result<(), StageError<E>> {
         if self.faulted
             || !self
                 .links
+                .as_ref()
                 .iter()
                 .flatten()
                 .all(|step| step.state == Step::Done)
@@ -371,6 +421,7 @@ impl<'a> Transaction<'a> {
         }
         let step = self
             .queues
+            .as_mut()
             .iter_mut()
             .find(|step| step.allocation == queue.allocation())
             .ok_or(StageError::State(Error::WrongStep))?;
@@ -388,14 +439,15 @@ impl<'a> Transaction<'a> {
     ///
     /// # Errors
     /// Rejects an unrelated queue, allocation or command attempt.
-    pub fn complete_reo<Q>(
+    pub fn complete_reo<O>(
         &mut self,
-        queue: &mut Queue<Q>,
+        queue: &mut Queue<O>,
         completion: &reo::Completion<reo::Ticket>,
         now_ms: u64,
     ) -> Result<(), Error> {
         let step = self
             .queues
+            .as_mut()
             .iter_mut()
             .find(|step| step.allocation == queue.allocation())
             .ok_or(Error::WrongStep)?;
@@ -429,11 +481,13 @@ impl<'a> Transaction<'a> {
     ) -> Result<Outcome, Error> {
         if self
             .links
+            .as_ref()
             .iter()
             .flatten()
             .any(|step| matches!(step.state, Step::Pending(_)))
             || self
                 .queues
+                .as_ref()
                 .iter()
                 .any(|step| matches!(step.state, Step::Pending(_)))
         {
@@ -442,10 +496,15 @@ impl<'a> Transaction<'a> {
         if !self.faulted
             && (!self
                 .links
+                .as_ref()
                 .iter()
                 .flatten()
                 .all(|step| step.state == Step::Done)
-                || !self.queues.iter().all(|step| step.state == Step::Done))
+                || !self
+                    .queues
+                    .as_ref()
+                    .iter()
+                    .all(|step| step.state == Step::Done))
         {
             return Err(Error::Pending);
         }
@@ -457,13 +516,19 @@ impl<'a> Transaction<'a> {
                 return;
             }
             count += 1;
-            same &= self.links.iter().flatten().any(|step| step.peer == peer);
+            same &= self
+                .links
+                .as_ref()
+                .iter()
+                .flatten()
+                .any(|step| step.peer == peer);
         });
         let topology_changed =
-            topology.is_err() || !same || count != self.links.iter().flatten().count();
-        let queues_changed = current_queues.len() != self.queues.len()
+            topology.is_err() || !same || count != self.links.as_ref().iter().flatten().count();
+        let queues_changed = current_queues.len() != self.queues.as_ref().len()
             || self
                 .queues
+                .as_ref()
                 .iter()
                 .any(|step| !current_queues.contains(&step.allocation));
         let outcome = if topology_changed || queues_changed || (self.faulted && self.visible) {
@@ -489,11 +554,13 @@ impl<'a> Transaction<'a> {
     ) -> Result<(), Error> {
         if self
             .links
+            .as_ref()
             .iter()
             .flatten()
             .any(|link| !proof.contains(link.peer.boot))
             || self
                 .queues
+                .as_ref()
                 .iter()
                 .any(|queue| !proof.contains(queue.allocation.id().boot))
         {
@@ -505,7 +572,7 @@ impl<'a> Transaction<'a> {
     fn finish_key<K>(&mut self, keys: &mut Keys<K>, outcome: Outcome) -> Result<(), Error> {
         keys.finish_claim(&self.claim, outcome)?;
         self.faulted = true;
-        self.links.fill(None);
+        self.links.as_mut().fill(None);
         Ok(())
     }
 }

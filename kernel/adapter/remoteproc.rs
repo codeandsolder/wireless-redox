@@ -2,7 +2,7 @@
 //! Original Wave 7 UserPD child reference, independent of DMA fencing.
 
 use core::{mem::ManuallyDrop, ptr::NonNull};
-use kernel::prelude::*;
+use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     ce_hw::Chip,
     firmware_files::Profile,
@@ -11,7 +11,7 @@ use wireless_ath12k::{
     transport::BootIdentity,
 };
 
-use super::streaming::DeviceRef;
+use super::{ath12k_production::FaultSignal, streaming::DeviceRef};
 
 unsafe extern "C" {
     fn wireless_redox_userpd_get(
@@ -34,6 +34,14 @@ unsafe extern "C" {
     ) -> c_int;
     fn wireless_redox_userpd_boot(handle: *mut c_void) -> c_int;
     fn wireless_redox_userpd_shutdown(handle: *mut c_void) -> c_int;
+    fn wireless_redox_root_watch_register(
+        device: *mut c_void,
+        child: *mut c_void,
+        owner: *const c_void,
+        event: unsafe extern "C" fn(*const c_void, u32),
+        output: *mut *mut c_void,
+    ) -> c_int;
+    fn wireless_redox_root_watch_unregister(handle: *mut c_void) -> c_int;
 }
 
 fn status(result: c_int) -> Result {
@@ -48,6 +56,11 @@ struct Handle {
     raw: NonNull<c_void>,
     _device: DeviceRef,
 }
+
+// SAFETY: the retained remoteproc reference may be moved across process
+// threads. Power mutation needs exclusive access to this owner and the
+// kernel remoteproc API serializes the processor.
+unsafe impl Send for Handle {}
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -98,6 +111,107 @@ impl Io for Handle {
     }
 }
 
+struct RootCallback {
+    gate: remoteproc_power::RootWatch,
+    admission: Arc<wireless_ath12k::platform_lifecycle::Admission>,
+    fault: Arc<dyn FaultSignal>,
+}
+
+unsafe extern "C" fn root_event(owner: *const c_void, event: u32) {
+    // SAFETY: the registered notifier retains the heap-owned callback
+    // context until SRCU unregister returns successfully.
+    let callback = unsafe { &*owner.cast::<RootCallback>() };
+    let event = match event {
+        0 => remoteproc_power::RootEvent::BeforePowerup,
+        1 => remoteproc_power::RootEvent::AfterPowerup,
+        2 => remoteproc_power::RootEvent::BeforeShutdown,
+        3 => remoteproc_power::RootEvent::AfterShutdown,
+        _ => return,
+    };
+    if let Some(boot) = callback.gate.notify(event, &callback.admission) {
+        // The root remoteproc mutex may be held: only enqueue recovery.
+        callback.fault.failed(boot);
+    }
+}
+
+struct RootRegistration {
+    callback: ManuallyDrop<KBox<RootCallback>>,
+    raw: Option<NonNull<c_void>>,
+}
+
+// SAFETY: the SRCU registration has a stable, thread-safe callback
+// context. Registration and joining require exclusive access to this owner.
+unsafe impl Send for RootRegistration {}
+
+impl RootRegistration {
+    fn new(
+        boot: BootIdentity,
+        fault: Arc<dyn FaultSignal>,
+        admission: Arc<wireless_ath12k::platform_lifecycle::Admission>,
+    ) -> Result<Self> {
+        Ok(Self {
+            callback: ManuallyDrop::new(KBox::new(
+                RootCallback {
+                    gate: remoteproc_power::RootWatch::new(boot),
+                    admission,
+                    fault,
+                },
+                GFP_KERNEL,
+            )?),
+            raw: None,
+        })
+    }
+
+    fn register(&mut self, child: &Handle) -> Result {
+        if !self.callback.gate.arm() {
+            return Err(EBUSY);
+        }
+        let mut raw = core::ptr::null_mut();
+        // SAFETY: original child and device are retained. The stable
+        // callback allocation survives until successful unregister.
+        let result = unsafe {
+            wireless_redox_root_watch_register(
+                child._device.raw().cast(),
+                child.raw.as_ptr(),
+                (&**self.callback as *const RootCallback).cast(),
+                root_event,
+                &mut raw,
+            )
+        };
+        if let Err(error) = status(result) {
+            self.callback.gate.close();
+            return Err(error);
+        }
+        self.raw = Some(NonNull::new(raw).ok_or(EIO)?);
+        Ok(())
+    }
+
+    fn close(&self) {
+        self.callback.gate.close();
+    }
+
+    fn join(&mut self) -> Result {
+        self.close();
+        if let Some(raw) = self.raw {
+            // SAFETY: the original notifier is retained. The SRCU
+            // unregister joins all callbacks before freeing its handle.
+            status(unsafe { wireless_redox_root_watch_unregister(raw.as_ptr()) })?;
+            self.raw = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RootRegistration {
+    fn drop(&mut self) {
+        self.close();
+        if self.raw.is_none() {
+            // SAFETY: private or successfully joined registration.
+            unsafe { ManuallyDrop::drop(&mut self.callback) };
+        }
+    }
+}
+
 /// Child processor for one firmware epoch. Do not treat its offline state as
 /// proof that autonomous DMA engines have stopped.
 pub(crate) struct UserPd {
@@ -106,6 +220,7 @@ pub(crate) struct UserPd {
     boot: BootIdentity,
     instance: Instance,
     profile: Profile,
+    watch: Option<RootRegistration>,
 }
 
 impl UserPd {
@@ -134,12 +249,14 @@ impl UserPd {
         }
         let pd = u8::try_from(pd).map_err(|_| EINVAL)?;
         let instance = Instance::wave7(chip, pd).map_err(|_| EINVAL)?;
+        let profile = Profile::new(chip, pd).map_err(|_| EINVAL)?;
         Ok(Self {
             handle: ManuallyDrop::new(handle),
             power: Power::new(),
             boot,
             instance,
-            profile: Profile::new(chip, pd).map_err(|_| EINVAL)?,
+            profile,
+            watch: None,
         })
     }
 
@@ -164,6 +281,48 @@ impl UserPd {
         unsafe {
             wireless_redox_userpd_same_root(self.handle.raw.as_ptr(), other.handle.raw.as_ptr())
         }
+    }
+
+    pub(super) fn prepare_watch(
+        &mut self,
+        fault: Arc<dyn FaultSignal>,
+        admission: Arc<wireless_ath12k::platform_lifecycle::Admission>,
+    ) -> Result {
+        if self.watch.is_some() || self.power.phase() != Phase::New {
+            return Err(EBUSY);
+        }
+        self.watch = Some(RootRegistration::new(self.boot, fault, admission)?);
+        Ok(())
+    }
+
+    pub(super) fn register_watch(&mut self) -> Result {
+        self.watch.as_mut().ok_or(EINVAL)?.register(&self.handle)
+    }
+
+    pub(super) fn close_watch(&self) {
+        if let Some(watch) = &self.watch {
+            watch.close();
+        }
+    }
+
+    pub(super) fn join_watch(&mut self) -> Result {
+        if let Some(watch) = &mut self.watch {
+            watch.join()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_preboot(&mut self) -> Result {
+        if self.power.phase() != Phase::New {
+            return Err(EBUSY);
+        }
+        for root in [false, true] {
+            let snapshot = self.handle.inspect(root)?;
+            if snapshot.references != 0 || snapshot.state != State::Offline {
+                return Err(EBUSY);
+            }
+        }
+        Ok(())
     }
 
     /// The shared root must be offline after all child boot references

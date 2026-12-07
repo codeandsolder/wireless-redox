@@ -115,7 +115,7 @@ impl RxClaims {
         Ok(Self { directory, slots })
     }
 
-    pub(crate) const fn boot(&self) -> BootIdentity {
+    pub(crate) fn boot(&self) -> BootIdentity {
         self.directory.boot()
     }
 
@@ -417,7 +417,7 @@ impl<T> Tx<T> {
         self.pools[usize::from(pool)].claim(terminal, eligible)
     }
 
-    pub(crate) const fn boot(&self) -> BootIdentity {
+    pub(crate) fn boot(&self) -> BootIdentity {
         self.directory.boot()
     }
 

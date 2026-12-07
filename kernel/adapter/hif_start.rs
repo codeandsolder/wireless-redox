@@ -157,23 +157,29 @@ impl Storage {
         })
     }
 
-    fn setup(&self, interrupts: &platform_irq::Armed) -> Result<DeviceSetup> {
+    #[inline(never)]
+    fn setup(&self, interrupts: &platform_irq::Armed) -> Result<KBox<DeviceSetup>> {
         if self.attempted || interrupts.boot() != self.boot {
             return Err(EINVAL);
         }
         let region = |index: usize| self.prepared[index].as_ref().map(ce::Prepared::region);
-        Ok(DeviceSetup {
-            chip: interrupts.chip(),
-            boot: self.boot,
-            profiles: HOST,
-            memory: core::array::from_fn(|pipe| Memory {
-                source: region(ring_slot(pipe, Kind::Source)),
-                destination: region(ring_slot(pipe, Kind::Destination)),
-                status: region(ring_slot(pipe, Kind::Status)),
+        let read_pointers = region(0).ok_or(EINVAL)?;
+        let setup = KBox::try_init(
+            try_init!(DeviceSetup {
+                chip: interrupts.chip(),
+                boot: self.boot,
+                profiles: HOST,
+                memory: core::array::from_fn(|pipe| Memory {
+                    source: region(ring_slot(pipe, Kind::Source)),
+                    destination: region(ring_slot(pipe, Kind::Destination)),
+                    status: region(ring_slot(pipe, Kind::Status)),
+                }),
+                read_pointers,
+                msi: *interrupts.routing().ce_messages(),
             }),
-            read_pointers: region(0).ok_or(EINVAL)?,
-            msi: *interrupts.routing().ce_messages(),
-        })
+            GFP_KERNEL,
+        )?;
+        Ok(setup)
     }
 
     /// Retain the source storage even if the native owner constructor rejects
@@ -565,7 +571,7 @@ struct State<P: htc::Protocol> {
     hif: Option<Hif<htc::Controller<P>>>,
     active: bool,
     stage: Stage,
-    datapath: Option<Datapath<P>>,
+    datapath: Option<KBox<Datapath<P>>>,
     response: Option<Response>,
     clock: Clock,
     pending: Option<htc::Pending>,
@@ -595,6 +601,149 @@ pub(crate) struct Runtime<'a, P: htc::Protocol> {
     pub hif: &'a Hif<htc::Controller<P>>,
     pub radio: &'a Arc<datapath::RadioOf<P>>,
     pub lookup: &'a mut ce::LookupStorage,
+    resources: &'a platform_resources::Owner,
+}
+
+impl<P: htc::Protocol> Runtime<'_, P> {
+    /// Prepare the original mapped peer's contiguous REO storage before
+    /// advertising any queue address. The HIF process mutex excludes
+    /// close/unbind throughout this borrow.
+    #[inline(never)]
+    pub(crate) fn prepare_reo(
+        &mut self,
+        link: wireless_ath12k::peer::LinkId,
+    ) -> Result<KBox<ce::ReoArena>> {
+        let output = KBox::new_uninit(GFP_KERNEL)?;
+        let mut input = Some(self.resources.with(|armed| {
+            let device = armed.device().device();
+            // SAFETY: the live HIF runtime holds its original bound
+            // resource domain; unbind closes this runtime before release.
+            self.lookup
+                .prepare_peer_memory(unsafe { device.as_bound() })
+        })?);
+        let arena = self.controller.peers().with_peers(|peers| {
+            self.lookup
+                .bind_peer(peers.ok_or(ENODEV)?, link, &mut input)
+        })?;
+        Ok(output.write(arena))
+    }
+
+    /// Publish one checked reference while the actual group peer mapping
+    /// is serialized. Acquire the process resource lease before ingress.
+    pub(crate) fn install_reo(&mut self, arena: &mut ce::ReoArena) -> Result<bool> {
+        self.resources.with(|armed| {
+            let mapping = armed.fixed_mapping()?;
+            self.controller.peers().with_peers(|peers| {
+                self.lookup
+                    .install_peer(peers.ok_or(ENODEV)?, arena, mapping)
+            })
+        })
+    }
+
+    /// Detach one reference after the frontend drained upper users.
+    pub(crate) fn detach_reo(&mut self, arena: &mut ce::ReoArena, now_ms: u64) -> Result<bool> {
+        self.resources.with(|armed| {
+            self.lookup
+                .detach_peer(arena, now_ms, armed.fixed_mapping()?)
+        })
+    }
+
+    /// Expire a genuinely outstanding command, not one already delivered
+    /// to the process queue. Never retire memory on a timeout.
+    pub(crate) fn check_reo_deadline(&self, arena: &ce::ReoArena, now_ms: u64) -> Result {
+        let expired = self.radio.command(|command| {
+            let ring = command.ring()?;
+            Ok(arena.expired(now_ms, 5_000, |ticket| ring.published_owner(ticket)))
+        })?;
+        if let Some(ticket) = expired {
+            self.controller.reo_timeout(ticket);
+            return Err(ETIMEDOUT);
+        }
+        Ok(())
+    }
+
+    /// Submit one eligible retirement command on the real REO ring.
+    pub(crate) fn advance_reo(&self, arena: &mut ce::ReoArena, now_ms: u64) -> Result<bool> {
+        self.check_reo_deadline(arena, now_ms)?;
+        self.radio.command(|command| {
+            match arena.advance(
+                command.ring()?,
+                now_ms.saturating_mul(1_000_000),
+                |io, slot, bytes| io.write(slot, 0, bytes),
+            ) {
+                Ok(advanced) => Ok(advanced),
+                Err(wireless_ath12k::reo::QueueStageError::Submit(error))
+                    if matches!(
+                        error.reason,
+                        wireless_ath12k::reo::StageFailure::State(
+                            wireless_ath12k::reo::Error::RingFull
+                                | wireless_ath12k::reo::Error::SlotBusy
+                        )
+                    ) =>
+                {
+                    Ok(false)
+                }
+                Err(_) => Err(EIO),
+            }
+        })
+    }
+
+    /// Prepare an original skb against the live firmware VDEV and immutable
+    /// boot-scoped TCL bank. The caller has reserved its shared MAC receipt
+    /// and retains its exact RF/key/sequence ownership through publication.
+    pub(crate) fn prepare_data(
+        &self,
+        target: wireless_ath12k::transport::VifTarget,
+        link: wireless_ath12k::peer::LinkId,
+        input: &mut Option<super::tx_skb::Skb>,
+        context: P::Metadata,
+        packet: wireless_ath12k::tx_bank::Packet,
+    ) -> Result<super::tx_skb::Prepared<'_, P::Metadata>> {
+        let route = self.controller.tx_route(target, link)?;
+        self.radio.prepare(input, context, route, packet)
+    }
+
+    /// The caller revalidates and arms its actual shared MAC publication
+    /// under the same serialization. A definite failure leaves the
+    /// original prepared owner for retry or rollback.
+    pub(crate) fn submit_data(
+        &self,
+        ring: u8,
+        packet: &mut super::tx_skb::Prepared<'_, P::Metadata>,
+        account: impl FnOnce(super::tx_skb::Charge<P::Metadata>, wireless_ath12k::cookie_pool::Identity),
+    ) -> Result<wireless_ath12k::cookie_pool::Identity> {
+        self.controller
+            .with_tx_route(packet.route(), || self.radio.submit(ring, packet, account))
+    }
+
+    /// Prepare one original Ethernet GSO skb as a retained aggregate.
+    pub(crate) fn prepare_data_tso(
+        &self,
+        target: wireless_ath12k::transport::VifTarget,
+        link: wireless_ath12k::peer::LinkId,
+        input: &mut Option<super::tx_skb::Skb>,
+        context: P::Metadata,
+        packet: wireless_ath12k::tx_bank::Packet,
+    ) -> Result<super::tx_skb::PreparedTso<'_, P::Metadata>> {
+        let route = self.controller.tx_route(target, link)?;
+        self.radio.prepare_tso(input, context, route, packet)
+    }
+
+    /// Publish all original TSO segments under the same VDEV and shared
+    /// MAC/RF serialization; no partial aggregate is accepted.
+    pub(crate) fn submit_data_tso(
+        &self,
+        ring: u8,
+        packet: &mut super::tx_skb::PreparedTso<'_, P::Metadata>,
+        account: impl FnOnce(
+            super::tx_skb::Charge<P::Metadata>,
+            &[wireless_ath12k::tx_owner::Submission<super::tx_skb::Owner<P::Metadata>>],
+        ),
+    ) -> Result<u32> {
+        self.controller.with_tx_route(packet.route(), || {
+            self.radio.submit_tso(ring, packet, account)
+        })
+    }
 }
 
 /// Exact original HIF has joined its callbacks and drained its
@@ -607,6 +756,10 @@ pub(super) struct Drained<'a, P: htc::Protocol> {
 impl<P: htc::Protocol> Drained<'_, P> {
     pub(super) fn boot(&self) -> BootIdentity {
         self.owner.boot()
+    }
+
+    pub(super) const fn quiesced(&self) -> &Quiesced {
+        self.proof
     }
 
     pub(super) fn matches(&self, owner: &Owner<P>) -> bool {
@@ -626,6 +779,7 @@ impl<P: htc::Protocol> Owner<P> {
         bound: &Device<Bound>,
         resources: &platform_resources::Owner,
         peers: &peer_group::Group,
+        group_admission: Arc<wireless_ath12k::platform_lifecycle::Admission>,
         protocol: P,
     ) -> Result<Self> {
         let device = resources.with(|armed| {
@@ -638,7 +792,7 @@ impl<P: htc::Protocol> Owner<P> {
         })?;
         let boot = resources.boot();
         let storage = Storage::allocate(bound, boot)?;
-        let controller = htc::Controller::new(boot, device, peers, protocol)?;
+        let controller = htc::Controller::new(boot, device, peers, group_admission, protocol)?;
         let state = State {
             storage,
             controller,
@@ -899,7 +1053,11 @@ impl<P: htc::Protocol> Owner<P> {
         let cmem = boot.cmem().map_err(Failure::Cmem)?;
         let read = state.storage.read.as_ref().ok_or(EINVAL)?;
         let interrupts = state.interrupts.as_ref().ok_or(EINVAL)?;
-        state.datapath = Some(Datapath::new());
+        state.datapath = Some(
+            KBox::new_uninit(GFP_KERNEL)
+                .map_err(Error::from)?
+                .write(Datapath::new()),
+        );
         let input = state.datapath.as_mut().ok_or(EINVAL)?.initialize(
             &self.0.resources,
             plan,
@@ -983,63 +1141,9 @@ impl<P: htc::Protocol> Owner<P> {
             Stage::Discovery { expires } => {
                 self.discover(&mut state, boot, group, decap, expires, now())
             }
-            Stage::Cookies => {
-                let Some(cookies) = group.cookies() else {
-                    return Ok(Progress::Wait);
-                };
-                let hardware = state
-                    .datapath
-                    .as_ref()
-                    .and_then(|dp| dp.hardware.as_ref())
-                    .ok_or(EINVAL)?;
-                let pending = state
-                    .controller
-                    .prepare_init(
-                        hardware.umac.as_ref().ok_or(EINVAL)?,
-                        hardware.idle.as_ref().ok_or(EINVAL)?,
-                        hardware.lookup.as_ref().ok_or(EINVAL)?,
-                        cookies,
-                    )
-                    .map_err(Failure::Prepare)?;
-                state.stage = Stage::Htt;
-                Self::stage_command(&mut state, pending, Some(Response::WmiInit), now())
-            }
-            Stage::Htt => {
-                if state
-                    .controller
-                    .radio_ready()
-                    .map_err(Failure::Ingress)?
-                    .is_none()
-                {
-                    return Err(EINVAL.into());
-                }
-                let metadata = if test_mode {
-                    MetadataVersion::V1
-                } else {
-                    MetadataVersion::V2
-                };
-                let pending = state
-                    .controller
-                    .prepare_htt_version(metadata)
-                    .map_err(Failure::Prepare)?;
-                state.stage = Stage::Group;
-                Self::stage_command(&mut state, pending, Some(Response::HttVersion), now())
-            }
-            Stage::Group => {
-                let radio = state
-                    .controller
-                    .radio_ready()
-                    .map_err(Failure::Ingress)?
-                    .ok_or(EINVAL)?;
-                let version = state
-                    .controller
-                    .htt_version()
-                    .map_err(Failure::Ingress)?
-                    .ok_or(EINVAL)?;
-                group.ready(radio, version)?;
-                state.stage = Stage::WaitGroup;
-                Ok(Progress::Advanced)
-            }
+            Stage::Cookies => Self::progress_cookies(&mut state, group, now()),
+            Stage::Htt => Self::progress_htt(&mut state, test_mode, now()),
+            Stage::Group => Self::progress_group(&mut state, group),
             Stage::WaitGroup => {
                 if !group.installed() {
                     return Ok(Progress::Wait);
@@ -1212,6 +1316,80 @@ impl<P: htc::Protocol> Owner<P> {
         }
     }
 
+    #[inline(never)]
+    fn progress_cookies(
+        state: &mut State<P>,
+        group: &mut datapath_group::Group,
+        now: u64,
+    ) -> core::result::Result<Progress, Failure> {
+        let Some(cookies) = group.cookies() else {
+            return Ok(Progress::Wait);
+        };
+        let hardware = state
+            .datapath
+            .as_ref()
+            .and_then(|dp| dp.hardware.as_ref())
+            .ok_or(EINVAL)?;
+        let pending = state
+            .controller
+            .prepare_init(
+                hardware.umac.as_ref().ok_or(EINVAL)?,
+                hardware.idle.as_ref().ok_or(EINVAL)?,
+                hardware.lookup.as_ref().ok_or(EINVAL)?,
+                cookies,
+            )
+            .map_err(Failure::Prepare)?;
+        state.stage = Stage::Htt;
+        Self::stage_command(state, pending, Some(Response::WmiInit), now)
+    }
+
+    #[inline(never)]
+    fn progress_htt(
+        state: &mut State<P>,
+        test_mode: bool,
+        now: u64,
+    ) -> core::result::Result<Progress, Failure> {
+        if state
+            .controller
+            .radio_ready()
+            .map_err(Failure::Ingress)?
+            .is_none()
+        {
+            return Err(EINVAL.into());
+        }
+        let metadata = if test_mode {
+            MetadataVersion::V1
+        } else {
+            MetadataVersion::V2
+        };
+        let pending = state
+            .controller
+            .prepare_htt_version(metadata)
+            .map_err(Failure::Prepare)?;
+        state.stage = Stage::Group;
+        Self::stage_command(state, pending, Some(Response::HttVersion), now)
+    }
+
+    #[inline(never)]
+    fn progress_group(
+        state: &mut State<P>,
+        group: &mut datapath_group::Group,
+    ) -> core::result::Result<Progress, Failure> {
+        let radio = state
+            .controller
+            .radio_ready()
+            .map_err(Failure::Ingress)?
+            .ok_or(EINVAL)?;
+        let version = state
+            .controller
+            .htt_version()
+            .map_err(Failure::Ingress)?
+            .ok_or(EINVAL)?;
+        group.ready(radio, version)?;
+        state.stage = Stage::WaitGroup;
+        Ok(Progress::Advanced)
+    }
+
     pub(super) fn deadline(&self) -> Option<u64> {
         let state = self.0.state.lock();
         if state.closed {
@@ -1231,7 +1409,7 @@ impl<P: htc::Protocol> Owner<P> {
     /// must never acquire this mutex or synchronously join the HIF.
     pub(crate) fn with_runtime<R>(&self, f: impl FnOnce(Runtime<'_, P>) -> Result<R>) -> Result<R> {
         let mut state = self.0.state.lock();
-        if state.stage != Stage::Runtime || state.closed {
+        if state.stage != Stage::Runtime || state.closed || !state.controller.group_open() {
             return Err(ENODEV);
         }
         let State {
@@ -1240,8 +1418,9 @@ impl<P: htc::Protocol> Owner<P> {
             datapath,
             ..
         } = &mut *state;
-        let dp = datapath.as_mut().ok_or(EINVAL)?;
+        let dp = datapath.as_deref_mut().ok_or(EINVAL)?;
         f(Runtime {
+            resources: &self.0.resources,
             controller,
             hif: hif.as_ref().ok_or(EINVAL)?,
             radio: dp
@@ -1308,6 +1487,7 @@ impl<P: htc::Protocol> Owner<P> {
             hif.drain(proof).map_err(|_| EIO)?;
         }
         state.storage.drain(proof)?;
+        state.controller.drain_management(proof)?;
         if let Some(runtime) = state.datapath.as_mut().and_then(|dp| dp.runtime.as_mut()) {
             runtime.drain(proof)?;
         }

@@ -279,7 +279,7 @@ impl<T, S: Storage<T>> Assembler<T, S> {
         &self,
         layout: Layout,
         end: End,
-        group: &Group<impl AsRef<[crate::cookie::ConversionPage]>>,
+        group: &Group<impl crate::cookie::DirectoryHandle>,
     ) -> Result<Geometry, Error> {
         let (first, last) = self.ends().ok_or(Error::NotReady)?;
         if !end.done {
@@ -346,7 +346,7 @@ impl<T, S: Storage<T>> Assembler<T, S> {
     /// retained until it has a terminal buffer.
     pub fn finish_compact(
         &mut self,
-        group: &Group<impl AsRef<[crate::cookie::ConversionPage]>>,
+        group: &Group<impl crate::cookie::DirectoryHandle>,
         bytes: impl for<'b> Fn(&'b T) -> &'b [u8],
     ) -> Result<(Packet<'_, T>, crate::rx_compact::Metadata), Error> {
         let (first, last) = self.ends().ok_or(Error::NotReady)?;
@@ -381,7 +381,7 @@ impl<T, S: Storage<T>> Assembler<T, S> {
         &mut self,
         layout: Layout,
         end: End,
-        group: &Group<impl AsRef<[crate::cookie::ConversionPage]>>,
+        group: &Group<impl crate::cookie::DirectoryHandle>,
     ) -> Result<Packet<'_, T>, Error> {
         if self.state != State::Ready {
             return Err(Error::NotReady);

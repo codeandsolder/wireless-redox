@@ -369,10 +369,7 @@ pub struct Setup {
 /// platform owns resource acquisition and reset; this plan is single-use.
 #[derive(Debug)]
 pub struct Plan {
-    identity: Identity,
-    profile: HostPipe,
-    tx: Option<RingPlan>,
-    rx: Option<(RingPlan, RingPlan)>,
+    setup: Setup,
 }
 
 impl Plan {
@@ -414,35 +411,42 @@ impl Plan {
                 return Err(Error::Hardware(srng_hw::Error::Overlap));
             }
         }
-        let ring = |kind, ring| {
-            RingPlan::new(RingSetup {
-                chip: setup.chip,
-                identity: setup.identity,
-                kind,
-                profile: setup.profile,
-                ring,
-                read_pointers: setup.read_pointers,
-                msi: setup.msi,
-            })
-        };
-        let tx = source
-            .map(|source| ring(Kind::Source, source))
-            .transpose()?;
-        let rx = destination
-            .zip(status)
-            .map(|(destination, status)| {
-                Ok::<_, Error>((
-                    ring(Kind::Destination, destination)?,
-                    ring(Kind::Status, status)?,
-                ))
-            })
-            .transpose()?;
-        Ok(Self {
-            identity: setup.identity,
-            profile: setup.profile,
-            tx,
-            rx,
+        let plan = Self { setup };
+        // Validate each ring before retaining the immutable compact setup.
+        for (kind, region) in [
+            (Kind::Source, source),
+            (Kind::Destination, destination),
+            (Kind::Status, status),
+        ] {
+            if let Some(region) = region {
+                plan.ring(kind, region)?;
+            }
+        }
+        Ok(plan)
+    }
+
+    fn ring(&self, kind: Kind, ring: DmaRegion) -> Result<RingPlan, Error> {
+        RingPlan::new(RingSetup {
+            chip: self.setup.chip,
+            identity: self.setup.identity,
+            kind,
+            profile: self.setup.profile,
+            ring,
+            read_pointers: self.setup.read_pointers,
+            msi: self.setup.msi,
         })
+    }
+
+    // Expand and program one ring at a time; no simultaneous source,
+    // destination and status register-program arrays on the kernel stack.
+    #[inline(never)]
+    fn initialize_ring<I: Io>(
+        &self,
+        kind: Kind,
+        region: DmaRegion,
+        io: &mut I,
+    ) -> Result<InitializedRing, InitError<I::Error>> {
+        self.ring(kind, region)?.initialize(io)
     }
 
     /// Initialize all allocated rings and issue their ownership witnesses.
@@ -452,25 +456,31 @@ impl Plan {
     /// # Errors
     /// Stops at the first adapter error, without a witness for an incomplete
     /// pipe. All mappings remain owned by the platform for recovery.
+    #[inline(never)]
     pub fn initialize<I: Io>(self, io: &mut I) -> Result<Initialized, InitError<I::Error>> {
         let tx = self
-            .tx
-            .map(|plan| {
+            .setup
+            .memory
+            .source
+            .map(|region| {
                 Ok::<_, InitError<I::Error>>(InitializedTx {
-                    identity: self.identity,
-                    profile: self.profile,
-                    ring: plan.initialize(io)?,
+                    identity: self.setup.identity,
+                    profile: self.setup.profile,
+                    ring: self.initialize_ring(Kind::Source, region, io)?,
                 })
             })
             .transpose()?;
         let rx = self
-            .rx
+            .setup
+            .memory
+            .destination
+            .zip(self.setup.memory.status)
             .map(|(destination, status)| {
                 Ok::<_, InitError<I::Error>>(InitializedRx {
-                    identity: self.identity,
-                    profile: self.profile,
-                    destination: destination.initialize(io)?,
-                    status: status.initialize(io)?,
+                    identity: self.setup.identity,
+                    profile: self.setup.profile,
+                    destination: self.initialize_ring(Kind::Destination, destination, io)?,
+                    status: self.initialize_ring(Kind::Status, status, io)?,
                 })
             })
             .transpose()?;
@@ -513,6 +523,7 @@ pub struct DevicePlan<'a> {
 }
 
 impl DeviceSetup {
+    #[inline(never)]
     fn plan_at(&self, index: usize) -> Result<Plan, Error> {
         let identity = Identity {
             boot: self.boot,
@@ -526,6 +537,20 @@ impl DeviceSetup {
             read_pointers: self.read_pointers,
             msi: self.msi[index],
         })
+    }
+
+    #[inline(never)]
+    fn initialize_at<I: Io>(
+        &self,
+        index: usize,
+        io: &mut I,
+        slot: &mut Option<Initialized>,
+    ) -> Result<(), InitError<I::Error>> {
+        let plan = self.plan_at(index)?;
+        if plan.setup.memory.source.is_some() || plan.setup.memory.destination.is_some() {
+            *slot = Some(plan.initialize(io)?);
+        }
+        Ok(())
     }
 }
 
@@ -570,10 +595,7 @@ impl<'a> DevicePlan<'a> {
             return Err(Error::OccupiedOutput.into());
         }
         for (index, slot) in output.iter_mut().enumerate() {
-            let plan = self.setup.plan_at(index)?;
-            if plan.tx.is_some() || plan.rx.is_some() {
-                *slot = Some(plan.initialize(io)?);
-            }
+            self.setup.initialize_at(index, io, slot)?;
         }
         Ok(Device {
             boot: self.setup.boot,

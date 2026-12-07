@@ -468,7 +468,7 @@ fn wlan_acknowledgments_gate_htc_start_and_shutdown() -> Result<(), String> {
     use wireless_ath12k::{
         htc,
         qmi_wlan::{MAX_CONFIG_DATAGRAM, OperatingMode},
-        transport::ReadyEvent,
+        transport::{ReadyEvent, TransportSlot},
     };
     let mut boot = runtime_ready()?;
     let mut out = [0; MAX_CONFIG_DATAGRAM];
@@ -476,9 +476,10 @@ fn wlan_acknowledgments_gate_htc_start_and_shutdown() -> Result<(), String> {
         0, 2, 16, 0, 8, 0, 0, 0, 1, 0, 16, 0, 0, 1, 9, 0, 1, 4, 0, 0, 0, 3, 0, 0,
     ];
     let mut ready = Some(check(ReadyEvent::parse(ORIGIN.boot, 1, &frame))?);
+    let mut slot = TransportSlot::EMPTY;
     assert_eq!(boot.running_identity(), None);
     assert!(matches!(
-        boot.start_transport(ORIGIN, &mut ready),
+        boot.start_transport(ORIGIN, &mut ready, &mut slot),
         Err(Error::WrongPhase(Phase::Ready))
     ));
     assert_eq!(
@@ -503,7 +504,7 @@ fn wlan_acknowledgments_gate_htc_start_and_shutdown() -> Result<(), String> {
     assert_eq!(boot.phase(), Phase::AwaitHif);
     assert_eq!(boot.running_identity(), None);
     assert!(matches!(
-        boot.start_transport(ORIGIN, &mut ready),
+        boot.start_transport(ORIGIN, &mut ready, &mut slot),
         Err(Error::WrongPhase(Phase::AwaitHif))
     ));
     let wrong_boot = BootIdentity {
@@ -529,12 +530,13 @@ fn wlan_acknowledgments_gate_htc_start_and_shutdown() -> Result<(), String> {
         ..ORIGIN
     };
     assert!(matches!(
-        boot.start_transport(stale, &mut ready),
+        boot.start_transport(stale, &mut ready, &mut slot),
         Err(Error::Session(qmi_session::Error::WrongService))
     ));
     assert!(ready.is_some());
     verify_ready_origin(&mut boot, wrong_boot, &frame)?;
-    let transport = check(boot.start_transport(ORIGIN, &mut ready))?;
+    check(boot.start_transport(ORIGIN, &mut ready, &mut slot))?;
+    let transport = slot.get().ok_or("inactive transport")?;
     assert!(ready.is_none());
     assert_eq!(transport.available(htc::Endpoint::CONTROL), 3);
     let binding = transport
@@ -542,7 +544,7 @@ fn wlan_acknowledgments_gate_htc_start_and_shutdown() -> Result<(), String> {
         .ok_or("missing control binding")?;
     assert_eq!((binding.tx_pipe, binding.rx_pipe), (0, 1));
     assert!(matches!(
-        boot.start_transport(ORIGIN, &mut ready),
+        boot.start_transport(ORIGIN, &mut ready, &mut slot),
         Err(Error::TransportStarted)
     ));
     let (stop, _) = check(boot.prepare_stop(&mut out))?;
@@ -562,16 +564,17 @@ fn verify_ready_origin(
     wrong_boot: BootIdentity,
     frame: &[u8],
 ) -> Result<(), String> {
-    use wireless_ath12k::transport::{self, ReadyEvent};
+    use wireless_ath12k::transport::{self, ReadyEvent, TransportSlot};
+    let mut slot = TransportSlot::EMPTY;
     let mut wrong_pipe = Some(check(ReadyEvent::parse(ORIGIN.boot, 2, frame))?);
     assert!(matches!(
-        boot.start_transport(ORIGIN, &mut wrong_pipe),
+        boot.start_transport(ORIGIN, &mut wrong_pipe, &mut slot),
         Err(Error::Transport(transport::Error::WrongPipe))
     ));
     assert!(wrong_pipe.is_some());
     let mut wrong_epoch = Some(check(ReadyEvent::parse(wrong_boot, 1, frame))?);
     assert!(matches!(
-        boot.start_transport(ORIGIN, &mut wrong_epoch),
+        boot.start_transport(ORIGIN, &mut wrong_epoch, &mut slot),
         Err(Error::Transport(transport::Error::WrongBoot))
     ));
     assert!(wrong_epoch.is_some());
@@ -661,7 +664,10 @@ fn ingress_retains_ready_until_hif_and_drives_required_connections() -> Result<(
         0, 2, 16, 0, 8, 0, 0, 0, 1, 0, 16, 0, 0, 1, 9, 0, 1, 4, 0, 0, 0, 3, 0, 0,
     ];
     let mut boot = runtime_ready()?;
-    let mut ingress = Ingress::new(ORIGIN.boot);
+    let mut ingress = check(Ingress::new(
+        ORIGIN.boot,
+        Box::new(wireless_ath12k::transport::TransportSlot::EMPTY),
+    ))?;
     assert!(!check(ingress.activate(&mut boot, ORIGIN))?);
     check(ingress.retain_ready(check(ReadyEvent::parse(ORIGIN.boot, 1, &frame))?))?;
     assert_eq!(

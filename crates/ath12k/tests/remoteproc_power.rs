@@ -131,3 +131,68 @@ fn observation_failure_does_not_duplicate_power_reference() -> Result<(), Error<
     assert_eq!(io.stops, 1);
     Ok(())
 }
+
+#[test]
+fn root_restart_invalidates_original_epoch_even_if_children_appear_running()
+-> Result<(), wireless_ath12k::platform_lifecycle::AdmissionError> {
+    use core::num::NonZeroU64;
+    use wireless_ath12k::{
+        platform_lifecycle::{Admission, AdmissionError},
+        remoteproc_power::{RootEvent, RootWatch},
+        transport::BootIdentity,
+    };
+    let boot = BootIdentity {
+        device: NonZeroU64::MIN,
+        generation: NonZeroU64::MIN,
+    };
+    let admission = Admission::new();
+    let activity = admission.enter()?;
+    let watch = RootWatch::new(boot);
+    assert_eq!(watch.notify(RootEvent::BeforeShutdown, &admission), None);
+    assert!(watch.arm());
+    assert_eq!(watch.notify(RootEvent::BeforePowerup, &admission), None);
+    assert_eq!(watch.notify(RootEvent::AfterPowerup, &admission), None);
+    assert!(admission.is_open());
+    assert_eq!(
+        watch.notify(RootEvent::BeforeShutdown, &admission),
+        Some(boot)
+    );
+    assert!(matches!(admission.enter(), Err(AdmissionError::Closed)));
+    assert!(!admission.drained());
+    drop(activity);
+    assert!(admission.drained());
+    assert_eq!(watch.notify(RootEvent::AfterShutdown, &admission), None);
+    assert_eq!(watch.notify(RootEvent::AfterPowerup, &admission), None);
+    assert!(!watch.arm());
+    assert_eq!(watch.notify(RootEvent::BeforeShutdown, &admission), None);
+    Ok(())
+}
+
+#[test]
+fn intentional_root_shutdown_is_disarmed_and_late_shutdown_is_detected() {
+    use core::num::NonZeroU64;
+    use wireless_ath12k::{
+        remoteproc_power::{RootEvent, RootWatch},
+        transport::BootIdentity,
+    };
+    let boot = BootIdentity {
+        device: NonZeroU64::MIN.saturating_add(1),
+        generation: NonZeroU64::MIN,
+    };
+    let admission = wireless_ath12k::platform_lifecycle::Admission::new();
+    let closed = RootWatch::new(boot);
+    assert!(closed.arm());
+    closed.close();
+    assert_eq!(closed.notify(RootEvent::BeforeShutdown, &admission), None);
+    assert_eq!(closed.notify(RootEvent::AfterShutdown, &admission), None);
+    assert!(!closed.arm());
+    assert!(admission.is_open());
+    let active = RootWatch::new(boot);
+    assert!(active.arm());
+    assert_eq!(
+        active.notify(RootEvent::AfterShutdown, &admission),
+        Some(boot)
+    );
+    assert!(admission.drained());
+    assert_eq!(active.notify(RootEvent::BeforeShutdown, &admission), None);
+}

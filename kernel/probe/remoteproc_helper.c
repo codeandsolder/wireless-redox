@@ -2,6 +2,9 @@
 #include <linux/device.h>
 #include <linux/of.h>
 #include <linux/remoteproc.h>
+#include <linux/remoteproc/qcom_rproc.h>
+#include <linux/notifier.h>
+#include <linux/slab.h>
 
 int wireless_redox_userpd_get(struct device *device, void **handle,
 			     u32 *pd, bool *hybrid);
@@ -156,4 +159,78 @@ int wireless_redox_userpd_boot(void *handle)
 int wireless_redox_userpd_shutdown(void *handle)
 {
 	return rproc_shutdown(handle);
+}
+
+/* Generic SRCU notifier registration glue. The Rust owner decides which
+ * events invalidate a boot and retains its callback context until join.
+ */
+struct redox_root_watch {
+	struct notifier_block notifier;
+	void *cookie;
+	const void *owner;
+	void (*event)(const void *owner, u32 event);
+};
+
+static int wireless_redox_root_event(struct notifier_block *nb,
+				    unsigned long event, void *data)
+{
+	struct redox_root_watch *watch =
+		container_of(nb, struct redox_root_watch, notifier);
+	u32 wire;
+
+	switch (event) {
+	case QCOM_SSR_BEFORE_POWERUP: wire = 0; break;
+	case QCOM_SSR_AFTER_POWERUP: wire = 1; break;
+	case QCOM_SSR_BEFORE_SHUTDOWN: wire = 2; break;
+	case QCOM_SSR_AFTER_SHUTDOWN: wire = 3; break;
+	default: return NOTIFY_DONE;
+	}
+	watch->event(watch->owner, wire);
+	return NOTIFY_OK;
+}
+
+int wireless_redox_root_watch_register(struct device *device, void *child,
+		const void *owner, void (*event)(const void *, u32), void **output);
+int wireless_redox_root_watch_unregister(void *handle);
+
+int wireless_redox_root_watch_register(struct device *device, void *child,
+		const void *owner, void (*event)(const void *, u32), void **output)
+{
+	struct redox_root_watch *watch;
+	const char *name;
+	int ret;
+
+	if (!wireless_redox_root(child))
+		return -EINVAL;
+	ret = of_property_read_string(device->of_node, "qcom,root-ssr-name", &name);
+	if (ret)
+		return ret;
+	/* The IPQ5332 MultiPD root driver registers this exact SSR name. */
+	if (strcmp(name, "q6wcss"))
+		return -EINVAL;
+	watch = kzalloc(sizeof(*watch), GFP_KERNEL);
+	if (!watch)
+		return -ENOMEM;
+	watch->owner = owner;
+	watch->event = event;
+	watch->notifier.notifier_call = wireless_redox_root_event;
+	watch->cookie = qcom_register_ssr_notifier(name, &watch->notifier);
+	if (IS_ERR_OR_NULL(watch->cookie)) {
+		ret = watch->cookie ? PTR_ERR(watch->cookie) : -EOPNOTSUPP;
+		kfree(watch);
+		return ret;
+	}
+	*output = watch;
+	return 0;
+}
+
+int wireless_redox_root_watch_unregister(void *handle)
+{
+	struct redox_root_watch *watch = handle;
+	int ret;
+
+	ret = qcom_unregister_ssr_notifier(watch->cookie, &watch->notifier);
+	if (!ret)
+		kfree(watch);
+	return ret;
 }

@@ -58,7 +58,7 @@ impl Fixture {
 
     fn action(&self) -> Result<Action, String> {
         check(self.session.next(
-            check(self.transport.monitor_snapshot(self.session.target()))?,
+            &check(self.transport.monitor_snapshot(self.session.target()))?,
             self.bound,
         ))
     }

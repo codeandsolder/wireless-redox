@@ -741,3 +741,112 @@ fn partner_unmap_invalidates_prepared_association_before_publication() -> Result
         Ok(())
     })
 }
+
+#[test]
+fn single_peer_reservation_rolls_back_capacity_on_duplicate_and_bad_topology() -> Result<(), Error>
+{
+    with_registry(|table| {
+        let a = spec(0, A);
+        let first = table.reserve_single(a)?;
+        // More rejected allocations than available station slots must
+        // not leak the parent reservation.
+        for _ in 0..8 {
+            assert_eq!(table.reserve_single(a), Err(Error::Duplicate));
+            let bad = LinkSpec {
+                hardware_link: 16,
+                ..a
+            };
+            assert_eq!(table.reserve_single(bad), Err(Error::InvalidLink));
+        }
+        let second = table.reserve_single(spec(0, B))?;
+        let third = table.reserve_single(spec(2, A))?;
+        let fourth = table.reserve_single(spec(2, B))?;
+        assert_eq!(table.reserve_single(spec(2, M)), Err(Error::Full));
+        for owner in [first, second, third, fourth] {
+            table.retire_single_drained(owner)?;
+        }
+        assert!(!table.has_vif(a.vif));
+        let next = table.reserve_single(a)?;
+        assert_ne!(next, first);
+        assert!(table.retire_single_drained(first).is_err());
+        table.retire_single_drained(next)
+    })
+}
+
+#[test]
+fn single_peer_map_is_available_for_queue_setup_before_admission_and_retirement_waits_for_both_events()
+-> Result<(), Error> {
+    with_registry(|table| {
+        for ack_first in [true, false] {
+            let a = spec(0, A);
+            let owner = table.reserve_single(a)?;
+            let link = owner.link();
+            let pending = table
+                .prepare_create(link, Kind::Default, &mut [0; 36])?
+                .ticket();
+            let state = table.snapshot(link)?;
+            assert!(state.busy && !state.retirable && state.awaiting.is_none());
+            assert!(table.mapped_link(link).is_err());
+            assert!(table.retire_single_drained(owner).is_err());
+            table.publication(pending)?.commit();
+            assert_eq!(table.snapshot(link)?.awaiting, Some(pending));
+            let event = PeerMap {
+                hardware: Some(wireless_ath12k::htt::PeerHardware {
+                    ast_hash: 0x9123,
+                    hardware_peer: 55,
+                }),
+                ..map(a, 42)
+            };
+            table.map_link(0, boot(0), event)?;
+            assert!(table.snapshot(link)?.awaiting.is_none());
+            assert_eq!(table.timeout(pending), Err(Error::WrongOperation));
+            let resolved = table.mapped_link(link)?;
+            assert_eq!(resolved.station, owner.station());
+            assert_eq!(resolved.peer, event);
+            assert_eq!(table.resolve(origin(a), 42), Err(Error::WrongPhase));
+            let association = publish_assoc(
+                table,
+                link,
+                &Association {
+                    nss: 1,
+                    new_assoc: true,
+                    ..Association::default()
+                },
+            )?;
+            assert_eq!(table.snapshot(link)?.awaiting, Some(association));
+            assert_eq!(confirm(table, a), Ok(Receipt::Associated(association)));
+            assert!(table.snapshot(link)?.associated);
+            assert!(table.snapshot(link)?.awaiting.is_none());
+            table.activate(link)?;
+            assert_eq!(table.resolve(origin(a), 42), Ok(resolved));
+            table.begin_delete(link)?;
+            assert!(table.mapped_link(link).is_err());
+            assert_eq!(table.resolve(origin(a), 42), Err(Error::WrongPhase));
+            let deletion = table.prepare_delete(link, &mut [0; 36])?.ticket();
+            table.publication(deletion)?.commit();
+            let address = Address {
+                vdev: a.vif.vdev,
+                peer: a.address,
+            };
+            if ack_first {
+                table.delete_response(0, boot(0), address)?;
+            } else {
+                table.unmap_link(0, boot(0), 42)?;
+            }
+            assert_eq!(table.snapshot(link)?.awaiting, Some(deletion));
+            assert!(!table.snapshot(link)?.retirable);
+            assert!(table.retire_single_drained(owner).is_err());
+            if ack_first {
+                table.unmap_link(0, boot(0), 42)?;
+            } else {
+                table.delete_response(0, boot(0), address)?;
+            }
+            let state = table.snapshot(link)?;
+            assert!(state.retirable && state.awaiting.is_none());
+            table.retire_single_drained(owner)?;
+            assert!(!table.has_vif(a.vif));
+            assert!(table.snapshot(link).is_err());
+        }
+        Ok(())
+    })
+}

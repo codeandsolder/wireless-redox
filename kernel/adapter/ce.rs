@@ -23,7 +23,7 @@ use wireless_ath12k::{
     dp_hw, dp_idle, dp_lmac, dp_resources,
     mmio::{self, FixedWindows},
     platform_lifecycle::{GroupDrained, Quiesced},
-    reo, reo_lookup, rx_link, rx_owner, rx_reinject,
+    reo, reo_lookup, reo_peer, rx_link, rx_owner, rx_reinject,
     srng_hw::{self, DmaRegion, Register, Space},
     transport::BootIdentity,
     wmi_init,
@@ -185,38 +185,7 @@ impl PreparedDatapath {
         for (slot, count) in link_slots.iter_mut().zip(layout.link_counts) {
             *slot = Some(LinkSlots::allocate(count)?);
         }
-        let allocations = || {
-            use core::iter::{chain, once};
-            chain(
-                chain(chain(umac.regions(), lmac.regions()), once(write.region())),
-                chain(idle.regions(), lookup.regions()),
-            )
-        };
-        // Check the entire inventory, not merely each ring family's subset.
-        // Restart the small iterator rather than allocating another table.
-        for (index, region) in allocations().enumerate() {
-            if region.overlaps(read.table.storage.region)
-                || allocations()
-                    .take(index)
-                    .any(|other| other.overlaps(region))
-            {
-                return Err(EINVAL);
-            }
-        }
-        if idle
-            .regions()
-            .skip(1)
-            .any(|region| !region.address().is_multiple_of(rx_link::BYTES as u64))
-        {
-            return Err(EINVAL);
-        }
-        if lookup
-            .regions()
-            .any(|region| region.address() == 0 || !region.address().is_multiple_of(256))
-        {
-            return Err(EINVAL);
-        }
-        Ok(Self {
+        let result = Self {
             init,
             umac,
             lmac,
@@ -225,9 +194,54 @@ impl PreparedDatapath {
             link_slots,
             lookup,
             lookup_entries,
-        })
+        };
+        result.validate(read.table.storage.region)?;
+        Ok(result)
     }
 
+    // One small scratch inventory in process context, rather than nested
+    // iterator state and repeated copies of all allocation iterators.
+    #[inline(never)]
+    fn validate(&self, read: DmaRegion) -> Result {
+        let count = dp_hw::RING_COUNT
+            + dp_lmac::RING_COUNT
+            + 1
+            + dp_resources::IDLE_ALLOCATIONS
+            + reo_lookup::TABLES;
+        let mut regions = KVec::with_capacity(count, GFP_KERNEL)?;
+        for region in self.umac.regions() {
+            regions.push(region, GFP_KERNEL)?;
+        }
+        for region in self.lmac.regions() {
+            regions.push(region, GFP_KERNEL)?;
+        }
+        regions.push(self.write.region(), GFP_KERNEL)?;
+        for region in self.idle.regions() {
+            regions.push(region, GFP_KERNEL)?;
+        }
+        for region in self.lookup.regions() {
+            regions.push(region, GFP_KERNEL)?;
+        }
+        for (index, region) in regions.iter().enumerate() {
+            if region.overlaps(read) || regions[..index].iter().any(|other| other.overlaps(*region))
+            {
+                return Err(EINVAL);
+            }
+        }
+        if self
+            .idle
+            .regions()
+            .skip(1)
+            .any(|region| !region.address().is_multiple_of(rx_link::BYTES as u64))
+            || self
+                .lookup
+                .regions()
+                .any(|region| region.address() == 0 || !region.address().is_multiple_of(256))
+        {
+            return Err(EINVAL);
+        }
+        Ok(())
+    }
     /// The platform retains the returned inventory through partial setup
     /// failures. Moving individual slots into workers transfers ownership,
     /// never allocates a replacement coherent descriptor region.
@@ -323,6 +337,7 @@ impl DatapathStorage {
         let lookup = KBox::new(
             LookupStorage {
                 boot: init.boot(),
+                serials: reo_peer::Serials::new(init.boot()),
                 allocations: [const { None }; reo_lookup::TABLES],
                 entries: None,
                 owner: None,
@@ -378,17 +393,7 @@ impl DatapathStorage {
             .as_ref()
             .ok_or(DatapathFailure::Resource(EINVAL))?;
         self.phase = DatapathPhase::Attempted;
-        output.umac = Some(
-            initialize_datapath(
-                self.init,
-                cmem,
-                mapping,
-                read,
-                &self.umac,
-                interrupts.routing().dp_messages(),
-            )
-            .map_err(DatapathFailure::Umac)?,
-        );
+        self.initialize_umac(output, cmem, mapping, read, interrupts)?;
         let umac = output
             .umac
             .as_ref()
@@ -402,6 +407,45 @@ impl DatapathStorage {
             .ok_or(DatapathFailure::Resource(EINVAL))?
             .initialize(umac, mapping)
             .map_err(DatapathFailure::Lookup)?;
+        self.initialize_idle(output, device, mapping, read)?;
+        output.lookup = self.lookup.take();
+        self.phase = DatapathPhase::Initialized;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn initialize_umac(
+        &self,
+        output: &mut DatapathHardware,
+        cmem: dp_hw::Cmem,
+        mapping: &Mapping,
+        read: &ReadPointers,
+        interrupts: &platform_irq::Armed,
+    ) -> core::result::Result<(), DatapathFailure> {
+        initialize_datapath(
+            self.init,
+            cmem,
+            mapping,
+            read,
+            &self.umac,
+            interrupts.routing().dp_messages(),
+            &mut output.umac,
+        )
+        .map_err(DatapathFailure::Umac)
+    }
+
+    #[inline(never)]
+    fn initialize_idle(
+        &mut self,
+        output: &mut DatapathHardware,
+        device: u8,
+        mapping: &Mapping,
+        read: &ReadPointers,
+    ) -> core::result::Result<(), DatapathFailure> {
+        let umac = output
+            .umac
+            .as_ref()
+            .ok_or(DatapathFailure::Resource(EINVAL))?;
         // Allocate the host owner before the idle ring is published.
         let idle = KBox::<IdleBanks>::new_uninit(GFP_KERNEL)
             .map_err(|error| DatapathFailure::Resource(error.into()))?;
@@ -411,8 +455,6 @@ impl DatapathStorage {
                     .map_err(DatapathFailure::Idle)?,
             ),
         );
-        output.lookup = self.lookup.take();
-        self.phase = DatapathPhase::Initialized;
         Ok(())
     }
 
@@ -498,10 +540,28 @@ impl AsMut<[Option<reo_lookup::Entry>]> for LookupEntries {
     }
 }
 
+/// CPU metadata for one contiguous peer REO allocation.
+pub(crate) struct ReoSlots(KVVec<reo_peer::QueueSlot>);
+
+impl AsRef<[reo_peer::QueueSlot]> for ReoSlots {
+    fn as_ref(&self) -> &[reo_peer::QueueSlot] {
+        self.0.as_slice()
+    }
+}
+
+impl AsMut<[reo_peer::QueueSlot]> for ReoSlots {
+    fn as_mut(&mut self) -> &mut [reo_peer::QueueSlot] {
+        self.0.as_mut_slice()
+    }
+}
+
+pub(crate) type ReoArena = reo_peer::Arena<Prepared, ReoSlots>;
+
 /// The two coherent REO lookup tables and their boot-bound queue identities.
 /// The platform serializes these operations with peer/queue admission.
 pub(crate) struct LookupStorage {
     boot: BootIdentity,
+    serials: reo_peer::Serials,
     allocations: [Option<Armed>; reo_lookup::TABLES],
     entries: Option<LookupEntries>,
     owner: Option<reo_lookup::Owner<LookupEntries>>,
@@ -537,6 +597,95 @@ impl LookupStorage {
 
     pub(crate) fn owner(&self) -> Option<&reo_lookup::Owner<LookupEntries>> {
         self.owner.as_ref()
+    }
+
+    /// Allocate and initialize the whole peer arena in process context,
+    /// before entering group peer serialization.
+    pub(crate) fn prepare_peer_memory(
+        &self,
+        device: &Device<Bound>,
+    ) -> Result<(Prepared, ReoSlots)> {
+        let memory = Prepared::allocate(device, self.boot, reo_peer::BYTES)?;
+        for (index, word) in reo_peer::words().enumerate() {
+            kernel::dma_write!(&memory.allocation, index, = word.to_le())?;
+        }
+        let mut slots = KVVec::with_capacity(reo_peer::COUNT, GFP_KERNEL)?;
+        for _ in 0..reo_peer::COUNT {
+            slots.push(None, GFP_KERNEL)?;
+        }
+        Ok((memory, ReoSlots(slots)))
+    }
+
+    /// Bind the prepared allocation to the original mapped peer, with no
+    /// allocation or sleeping access inside group ingress serialization.
+    pub(crate) fn bind_peer(
+        &mut self,
+        peers: &wireless_ath12k::peer::Registry<'_>,
+        link: wireless_ath12k::peer::LinkId,
+        input: &mut Option<(Prepared, ReoSlots)>,
+    ) -> Result<ReoArena> {
+        let memory = &input.as_ref().ok_or(EINVAL)?.0;
+        if memory.boot != self.boot {
+            return Err(EINVAL);
+        }
+        reo_peer::Arena::new(peers, link, memory.region(), &mut self.serials, input)
+            .map_err(|_| EINVAL)
+    }
+
+    pub(crate) fn install_peer(
+        &mut self,
+        peers: &wireless_ath12k::peer::Registry<'_>,
+        arena: &mut ReoArena,
+        mapping: &Mapping,
+    ) -> Result<bool> {
+        arena
+            .install_next(peers, |queue| self.install(queue, mapping))
+            .map_err(|_| EIO)
+    }
+
+    pub(crate) fn ready_peer(
+        &self,
+        peers: &wireless_ath12k::peer::Registry<'_>,
+        arena: &ReoArena,
+    ) -> Result {
+        let lookup = self.owner.as_ref().ok_or(ENODEV)?;
+        arena
+            .ready(peers, |peer, tid| {
+                lookup.reference(peer, tid).ok().flatten()
+            })
+            .map_err(|_| EBUSY)
+    }
+
+    pub(crate) fn validate_peer(
+        &self,
+        peers: &wireless_ath12k::peer::Registry<'_>,
+        ready: reo_peer::Ready,
+    ) -> Result {
+        let lookup = self.owner.as_ref().ok_or(ENODEV)?;
+        ready
+            .validate(peers, |peer, tid| {
+                lookup.reference(peer, tid).ok().flatten()
+            })
+            .map_err(|_| EBUSY)
+    }
+
+    pub(crate) fn detach_peer(
+        &mut self,
+        arena: &mut ReoArena,
+        now_ms: u64,
+        mapping: &Mapping,
+    ) -> Result<bool> {
+        if mapping.boot != self.boot || arena.peer().boot != self.boot {
+            return Err(EINVAL);
+        }
+        let lookup = self.owner.as_mut().ok_or(ENODEV)?;
+        let mut io = Initializer {
+            mapping,
+            allocations: &self.allocations,
+        };
+        arena
+            .detach_next(now_ms, |allocation| lookup.unlink(allocation, &mut io))
+            .map_err(|_| EIO)
     }
 
     /// The caller retains the queue owner before publication. An I/O error
@@ -871,6 +1020,24 @@ pub(crate) enum DatapathInitFailure {
     Io(dp_hw::InitError<Error>),
 }
 
+// Keep geometry expansion outside the hardware publication frame.
+#[inline(never)]
+fn plan_datapath(
+    init: wmi_init::Plan,
+    cmem: dp_hw::Cmem,
+    pointers: &ReadPointers,
+    rings: &[Option<Armed>; dp_hw::RING_COUNT],
+    msi: Option<&dp_hw::MsiVectors>,
+) -> core::result::Result<dp_hw::Plan, DatapathInitFailure> {
+    let boot = init.boot();
+    let memory = dp_hw::Memory {
+        rings: regions(rings, boot).map_err(DatapathInitFailure::Resource)?,
+        read_pointers: pointers.table.storage.region,
+        msi: msi.copied(),
+    };
+    dp_hw::Plan::new(init, cmem, &memory).map_err(DatapathInitFailure::Setup)
+}
+
 /// The shared RDP table has already moved into the HIF's Arc. Use its
 /// disjoint UMAC pointer slots rather than allocating another RDP table.
 /// On partial initialization all armed ring storage remains with the
@@ -883,7 +1050,8 @@ fn initialize_datapath(
     pointers: &ReadPointers,
     rings: &[Option<Armed>; dp_hw::RING_COUNT],
     msi: Option<&dp_hw::MsiVectors>,
-) -> core::result::Result<dp_hw::Initialized, DatapathInitFailure> {
+    output: &mut Option<dp_hw::Initialized>,
+) -> core::result::Result<(), DatapathInitFailure> {
     let boot = init.boot();
     if mapping.boot != boot
         || pointers.table.storage.boot != boot
@@ -891,15 +1059,21 @@ fn initialize_datapath(
     {
         return Err(DatapathInitFailure::Resource(EINVAL));
     }
-    let memory = dp_hw::Memory {
-        rings: regions(rings, boot).map_err(DatapathInitFailure::Resource)?,
-        read_pointers: pointers.table.storage.region,
-        msi: msi.copied(),
-    };
-    let plan = dp_hw::Plan::new(init, cmem, &memory).map_err(DatapathInitFailure::Setup)?;
+    let plan = plan_datapath(init, cmem, pointers, rings, msi)?;
     if pointers.umac_claimed.swap(true, Ordering::AcqRel) {
         return Err(DatapathInitFailure::Resource(EBUSY));
     }
+    publish_datapath(plan, mapping, pointers, rings, output)
+}
+
+#[inline(never)]
+fn publish_datapath(
+    plan: dp_hw::Plan,
+    mapping: &Mapping,
+    pointers: &ReadPointers,
+    rings: &[Option<Armed>; dp_hw::RING_COUNT],
+    output: &mut Option<dp_hw::Initialized>,
+) -> core::result::Result<(), DatapathInitFailure> {
     let pointer_words = plan.pointer_words().map_err(DatapathInitFailure::Setup)?;
     let mut io = DatapathInitializer {
         base: Initializer {
@@ -910,7 +1084,8 @@ fn initialize_datapath(
         pointer_words: &pointer_words,
         write_pointers: None,
     };
-    plan.initialize(&mut io).map_err(DatapathInitFailure::Io)
+    plan.initialize(&mut io, output)
+        .map_err(DatapathInitFailure::Io)
 }
 
 #[derive(Debug)]
@@ -974,6 +1149,26 @@ impl IdleStorage {
     }
 }
 
+// Retain the completed ownership preparation before publishing the idle ring.
+#[inline(never)]
+fn prepare_idle(
+    hardware: &dp_hw::Initialized,
+    device: u8,
+    pointers: &ReadPointers,
+    storage: &mut IdleStorage,
+) -> core::result::Result<(), IdleInitFailure> {
+    let boot = hardware.init().boot();
+    let [ring, first, second] =
+        regions(&storage.allocations, boot).map_err(IdleInitFailure::Resource)?;
+    let plan = dp_idle::Plan::new(hardware, device, ring, &[first, second])
+        .map_err(IdleInitFailure::Setup)?;
+    if pointers.idle_claimed.swap(true, Ordering::AcqRel) {
+        return Err(IdleInitFailure::Resource(EBUSY));
+    }
+    plan.prepare(&mut storage.slots, &mut storage.prepared)
+        .map_err(IdleInitFailure::Setup)
+}
+
 /// Publish the hardware idle list and transfer its actual allocations and
 /// state into a worker-owned object. Failure leaves input armed and intact.
 pub(crate) fn initialize_idle(
@@ -996,18 +1191,13 @@ pub(crate) fn initialize_idle(
     {
         return Err(IdleInitFailure::Resource(EINVAL));
     }
-    let [ring, first, second] =
-        regions(&storage.allocations, boot).map_err(IdleInitFailure::Resource)?;
-    let plan = dp_idle::Plan::new(hardware, device, ring, &[first, second])
-        .map_err(IdleInitFailure::Setup)?;
-    let pointer_words = [plan.parameters().remote];
-    if pointers.idle_claimed.swap(true, Ordering::AcqRel) {
-        return Err(IdleInitFailure::Resource(EBUSY));
-    }
-    storage.prepared = Some(
-        plan.prepare(&mut storage.slots)
-            .map_err(IdleInitFailure::Setup)?,
-    );
+    prepare_idle(hardware, device, pointers, storage)?;
+    let pointer_words = [storage
+        .prepared
+        .as_ref()
+        .ok_or(IdleInitFailure::Resource(EINVAL))?
+        .parameters()
+        .remote];
     let mut io = DatapathInitializer {
         base: Initializer {
             mapping,
@@ -1679,6 +1869,26 @@ impl UmacInventory {
     }
 }
 
+struct BankIo<'a>(&'a Mapping);
+
+impl wireless_ath12k::tx_bank::Io for BankIo<'_> {
+    type Error = Error;
+
+    fn boot(&self) -> BootIdentity {
+        self.0.boot
+    }
+
+    fn write(&mut self, register: Register, value: u32) -> Result {
+        let (region, offset) = self.0.resolve(register)?;
+        region.io().try_write32(value, offset)
+    }
+
+    fn read(&mut self, register: Register) -> Result<u32> {
+        let (region, offset) = self.0.resolve(register)?;
+        region.io().try_read32(offset)
+    }
+}
+
 /// Short-lived register lease. Ring claims survive across startup passes.
 pub(crate) struct UmacBindings<'a> {
     inventory: &'a mut UmacInventory,
@@ -1686,6 +1896,20 @@ pub(crate) struct UmacBindings<'a> {
 }
 
 impl UmacBindings<'_> {
+    /// Program the immutable bank inventory after WMI INIT, before data
+    /// workers start. Every write and readback uses the original fixed UMAC
+    /// mapping, including the hybrid radio.
+    pub(crate) fn tx_banks(&self) -> Result<wireless_ath12k::tx_bank::Table> {
+        wireless_ath12k::tx_bank::Table::initialize(
+            self.initialized().init(),
+            &mut BankIo(self.mapping),
+        )
+        .map_err(|error| match error {
+            wireless_ath12k::tx_bank::Error::Io(error) => error,
+            _ => EIO,
+        })
+    }
+
     pub(crate) const fn initialized(&self) -> &dp_hw::Initialized {
         self.inventory.initialized()
     }

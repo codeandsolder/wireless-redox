@@ -12,7 +12,7 @@ use kernel::{
     prelude::*,
 };
 use wireless_ath12k::{
-    peer::Registry,
+    peer::{Registry, Resolved},
     rx_admission::{
         self, Admitted, Assembly, AssemblyError, AssemblyLimits, AssemblyProgress, Binding,
         KeyTables, MichaelVerifier, Part, Policy, Route,
@@ -23,16 +23,23 @@ use wireless_ath12k::{
     rx_owner::CpuBuffer,
     rx_wire::MetadataVersion,
 };
+use wireless_cfg80211::{
+    dispatch::{
+        self,
+        replies::{ControlRx, Encoding, Event},
+    },
+    runtime::control_port,
+};
 use wireless_ieee80211::{
     msdu::{Ethernet, LinearEthernet},
     sequence::Sequence,
 };
 use wireless_mac80211::{
-    rx_data::{AggregateFormat, DeliveryFrame},
+    rx_data::{AggregateFormat, DeliveryFrame, Role},
     rx_security::{Keys, MichaelFailure},
 };
 
-use super::{packets::RxPacket, tx_skb::Skb};
+use super::{data_vdev, packets::RxPacket, tx_skb::Skb};
 
 // Keep short protocol headers linear; the rest of the payload is shared.
 const LINEAR_PAYLOAD: usize = 64;
@@ -64,6 +71,96 @@ impl Frame {
         // skb is uniquely owned and contains a complete Ethernet header.
         unsafe {
             wireless_redox_rx_skb_deliver(self.skb.into_raw(), dev.as_ptr(), self.checksum_verified)
+        }
+    }
+}
+
+/// A complete encoded control-port notification, independent of the RX
+/// allocation. Publish only to the exact socket in the event; a failed
+/// netlink notification never falls back to the Ethernet path.
+pub(crate) struct ControlFrame {
+    pub event: Event,
+    pub output: KVec<u8>,
+}
+
+impl ControlFrame {
+    fn encode(rx: ControlRx<'_>, align64: bool) -> core::result::Result<Self, DeliveryError> {
+        // Fixed identity, MAC, protocol, flags and alignment consume
+        // less than 128 bytes, including final NLA padding.
+        let capacity = rx.frame.payload.len().checked_add(128).ok_or(EOVERFLOW)?;
+        let mut output = KVec::with_capacity(capacity, GFP_ATOMIC).map_err(|_| ENOMEM)?;
+        output.resize(capacity, 0, GFP_ATOMIC).map_err(|_| ENOMEM)?;
+        let event = rx.event(Encoding::new(&mut output, 0, align64))?;
+        Ok(Self { event, output })
+    }
+}
+
+/// Exactly one destination owns each admitted frame.
+pub(crate) enum Delivery {
+    Ethernet(Frame),
+    Netlink(ControlFrame),
+}
+
+/// Resolve ordinary Ethernet and negotiated station control-port delivery
+/// under the same ordered RX lock as authentication and replay.
+pub(crate) enum Destination<'a> {
+    /// An AP using Ethernet control-port delivery.
+    ApEthernet { vdev: data_vdev::Binding },
+    /// The original shared station association and matching physical VDEV.
+    Station {
+        scope: &'a control_port::Receive<'a>,
+        vdev: data_vdev::Binding,
+        /// Actual Generic Netlink alignment requirement of the target kernel.
+        align64: bool,
+    },
+}
+
+impl Destination<'_> {
+    fn check(&self, peer: Resolved, policy: Policy) -> core::result::Result<(), DeliveryError> {
+        match self {
+            Self::ApEthernet { vdev }
+                if policy.role == Role::AccessPoint
+                    && vdev.role() == wireless_cfg80211::inventory::capability::Role::Ap
+                    && vdev.target() == peer.spec.vif
+                    && vdev.address() == policy.local =>
+            {
+                Ok(())
+            }
+            Self::Station { scope, vdev, .. } => {
+                let identity = scope.identity();
+                if policy.role != Role::Station
+                    || vdev.role() != wireless_cfg80211::inventory::capability::Role::Station
+                    || identity.link != vdev.link()
+                    || identity.local != vdev.address()
+                    || identity.remote != peer.spec.address
+                    || identity.peer_lifetime != peer.station.generation()
+                    || peer.spec.vif != vdev.target()
+                    || policy.local != identity.local
+                    || (policy.port, policy.cleartext) != scope.policy()
+                {
+                    return Err(dispatch::Error::STALE.into());
+                }
+                Ok(())
+            }
+            Self::ApEthernet { .. } => Err(dispatch::Error::UNSUPPORTED.into()),
+        }
+    }
+
+    fn select<'a>(
+        &self,
+        frame: Ethernet<'a>,
+        protected: bool,
+    ) -> core::result::Result<control_port::Delivery<'a>, DeliveryError> {
+        match self {
+            Self::ApEthernet { .. } => Ok(control_port::Delivery::Ethernet(frame.header)),
+            Self::Station { scope, .. } => Ok(scope.deliver(frame, protected)?),
+        }
+    }
+
+    fn netlink(&self, rx: ControlRx<'_>) -> core::result::Result<ControlFrame, DeliveryError> {
+        match self {
+            Self::Station { align64, .. } => ControlFrame::encode(rx, *align64),
+            Self::ApEthernet { .. } => Err(EINVAL.into()),
         }
     }
 }
@@ -199,12 +296,19 @@ pub(crate) enum DeliveryError {
     Admission(rx_admission::Error),
     Assembly(AssemblyError),
     Fragment(rx_fragment::Error),
+    Control(dispatch::Error),
     Mesh,
 }
 
 impl From<Error> for DeliveryError {
     fn from(error: Error) -> Self {
         Self::Kernel(error)
+    }
+}
+
+impl From<dispatch::Error> for DeliveryError {
+    fn from(error: dispatch::Error) -> Self {
+        Self::Control(error)
     }
 }
 
@@ -288,7 +392,7 @@ pub(crate) struct Returned {
 pub(crate) struct ReassembledBatch {
     pub route: ReinjectionRoute,
     pub admitted: Admitted,
-    pub frame: Frame,
+    pub frame: Delivery,
 }
 
 impl Returned {
@@ -322,7 +426,9 @@ impl Returned {
         keys: Option<&mut Keys<K>>,
         queue: &wireless_ath12k::reo::Queue<Q>,
         policy: Policy,
+        destination: &Destination<'_>,
     ) -> core::result::Result<ReassembledBatch, DeliveryError> {
+        destination.check(self.route.peer, policy)?;
         let (route, admitted, plan, checksum_verified) = {
             let admitted = rx_admission::admit_reinjected(
                 registry,
@@ -351,7 +457,20 @@ impl Returned {
             if deliveries.next().is_some() {
                 return Err(EINVAL.into());
             }
-            let plan = LinearEthernet::new(frame, admitted.backing()).map_err(|_| EINVAL)?;
+            let protected = matches!(&admitted.admitted, Admitted::Protected(_));
+            let header = match destination.select(frame, protected)? {
+                control_port::Delivery::Ethernet(header) => header,
+                control_port::Delivery::Netlink(rx) => {
+                    let output = destination.netlink(rx)?;
+                    return Ok(ReassembledBatch {
+                        route: admitted.route,
+                        admitted: admitted.admitted,
+                        frame: Delivery::Netlink(output),
+                    });
+                }
+            };
+            let plan = LinearEthernet::new(Ethernet { header, ..frame }, admitted.backing())
+                .map_err(|_| EINVAL)?;
             (admitted.route, admitted.admitted, plan, checksum_verified)
         };
         let RxPacket::Reassembled(mut packet) = self.fragment.buffer.into_owner() else {
@@ -365,10 +484,10 @@ impl Returned {
         Ok(ReassembledBatch {
             route,
             admitted,
-            frame: Frame {
+            frame: Delivery::Ethernet(Frame {
                 skb,
                 checksum_verified,
-            },
+            }),
         })
     }
 }
@@ -502,7 +621,7 @@ pub(crate) const WINDOWS: usize = 1 + (0x3fffusize - (WINDOW_PAYLOAD - 3)).div_c
 pub(crate) struct Batch {
     pub binding: Binding,
     pub admitted: Admitted,
-    pub frames: KVec<Frame>,
+    pub frames: KVec<Delivery>,
 }
 
 /// Admit exactly one complete MPDU after any required software reorder.
@@ -517,19 +636,49 @@ pub(crate) fn prepare_mpdu<K: AsRef<[u8]>>(
     policy: Policy,
     michael: &mut impl MichaelVerifier<K>,
     format: AggregateFormat,
+    destination: &Destination<'_>,
 ) -> core::result::Result<Batch, DeliveryError> {
-    let Complete {
-        packets, binding, ..
-    } = complete;
-    let (admitted, frames) = if let [packet] = &packets[..] {
+    destination.check(complete.binding.peer(), policy)?;
+    let (admitted, frames) = admit_packets(
+        &complete.packets,
+        registry,
+        tables,
+        policy,
+        michael,
+        format,
+        destination,
+    )?;
+    let binding = complete.binding;
+    drop(complete);
+    Ok(Batch {
+        binding,
+        admitted,
+        frames,
+    })
+}
+
+// The queued owner remains in the caller until all borrowed staging has
+// completed. Do not copy its captured binding into the admission frame.
+#[inline(never)]
+fn admit_packets<K: AsRef<[u8]>>(
+    packets: &[Queued],
+    registry: &Registry<'_>,
+    tables: &mut KeyTables<'_, K>,
+    policy: Policy,
+    michael: &mut impl MichaelVerifier<K>,
+    format: AggregateFormat,
+    destination: &Destination<'_>,
+) -> core::result::Result<(Admitted, KVec<Delivery>), DeliveryError> {
+    let result = if let [packet] = packets {
         // Ordinary single-MSDU traffic does not allocate admission scratch.
         let mut slices = [&[][..]; WINDOWS];
         let parts = [packet.part(&mut slices)?];
         let mut output = [None];
         let admitted = rx_admission::admit(registry, &parts, tables, policy, michael, &mut output)?;
+        let protected = matches!(&admitted, Admitted::Protected(_));
         (
             admitted,
-            stage_received(&packets, output.into_iter(), format)?,
+            stage_received(packets, &mut output, format, destination, protected)?,
         )
     } else {
         let count = packets.len();
@@ -548,27 +697,28 @@ pub(crate) fn prepare_mpdu<K: AsRef<[u8]>>(
                 .map_err(|_| ENOMEM)?;
         }
         let admitted = rx_admission::admit(registry, &parts, tables, policy, michael, &mut output)?;
+        let protected = matches!(&admitted, Admitted::Protected(_));
         (
             admitted,
-            stage_received(&packets, output.into_iter(), format)?,
+            stage_received(packets, &mut output, format, destination, protected)?,
         )
     };
-    drop(packets);
-    Ok(Batch {
-        binding,
-        admitted,
-        frames,
-    })
+    Ok(result)
 }
 
+// Delivery consumes normalized scatter views independently of admission
+// scratch, so neither stage needs the other's temporary stack storage.
+#[inline(never)]
 fn stage_received<'a>(
     packets: &[Queued],
-    output: impl Iterator<Item = Option<wireless_ath12k::rx_decap::Received<'a>>>,
+    output: &mut [Option<wireless_ath12k::rx_decap::Received<'a>>],
     format: AggregateFormat,
-) -> core::result::Result<KVec<Frame>, DeliveryError> {
+    destination: &Destination<'_>,
+    protected: bool,
+) -> core::result::Result<KVec<Delivery>, DeliveryError> {
     let mut frames = KVec::new();
     for (packet, received) in packets.iter().zip(output) {
-        let Some(received) = received else {
+        let Some(received) = received.take() else {
             continue;
         };
         let checksum = received.checksum_verified;
@@ -581,7 +731,14 @@ fn stage_received<'a>(
             })?;
             match delivery {
                 DeliveryFrame::Ethernet(frame) => {
-                    let frame = build_frame(&packet.packet, frame, checksum)?;
+                    let frame = match destination.select(frame, protected)? {
+                        control_port::Delivery::Ethernet(header) => Delivery::Ethernet(
+                            build_frame(&packet.packet, Ethernet { header, ..frame }, checksum)?,
+                        ),
+                        control_port::Delivery::Netlink(rx) => {
+                            Delivery::Netlink(destination.netlink(rx)?)
+                        }
+                    };
                     frames.push(frame, GFP_ATOMIC).map_err(|_| ENOMEM)?;
                 }
                 DeliveryFrame::Mesh(_) => return Err(DeliveryError::Mesh),

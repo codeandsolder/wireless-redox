@@ -247,13 +247,8 @@ fn header(bytes: &[u8]) -> Option<EthernetHeader> {
         .map(|f| f.header)
 }
 
-fn rx_check(
-    reg: &Registry<'_, Profile<'static>>,
-    binding: &Binding,
-    link: &port::Link<'_, [u8; 16]>,
-    netlink: bool,
-) -> TestResult {
-    let delivered = checked(binding.receive(reg, link, frame(port::PAE_GROUP, 0x888e), false))?;
+fn rx_check(scope: &port::Receive<'_>, netlink: bool) -> TestResult {
+    let delivered = checked(scope.deliver(frame(port::PAE_GROUP, 0x888e), false))?;
     match delivered {
         Delivery::Ethernet(header) if !netlink => assert_eq!(header.destination, MAC),
         Delivery::Netlink(rx) if netlink => {
@@ -284,21 +279,9 @@ fn rx_check(
         }
         _ => return Err("incorrect transport".into()),
     }
-    assert!(
-        binding
-            .receive(reg, link, frame([0xff; 6], 0x888e), false)
-            .is_err()
-    );
-    assert!(
-        binding
-            .receive(reg, link, frame(MAC, port::PREAUTH), true)
-            .is_err()
-    );
-    assert!(
-        binding
-            .receive(reg, link, frame(MAC, 0x0800), true)
-            .is_err()
-    );
+    assert!(scope.deliver(frame([0xff; 6], 0x888e), false).is_err());
+    assert!(scope.deliver(frame(MAC, port::PREAUTH), true).is_err());
+    assert!(scope.deliver(frame(MAC, 0x0800), true).is_err());
     Ok(())
 }
 
@@ -411,9 +394,62 @@ fn send_control(
     Ok(())
 }
 
+fn authorized_receive(
+    registry: &Registry<'_, Profile<'static>>,
+    binding: &Binding,
+    sta: &mut mlme::Station,
+    peer: &mut TestPeer,
+    source: RxLink,
+    netlink_preauth: bool,
+) -> TestResult {
+    use wireless_mac80211::{rx_fragments::PacketNumber, rx_security::Traffic};
+
+    let Work::SetPort(ticket, true) = checked(peer.port(sta, true, 11_000))?.work else {
+        return Err("authorize".into());
+    };
+    checked(sta.port_result(ticket, true, 11_001))?;
+    checked(
+        binding.with_receive(registry, sta, peer, source, |scope, keys| -> TestResult {
+            let identity = keys.epoch(0).ok_or("live key")?.identity();
+            let pn = PacketNumber::new(1).ok_or("PN")?;
+            let replay = checked(keys.preflight(identity, Traffic::NonQos, &[pn]))?;
+            let proof = checked(keys.commit_authenticated(replay))?;
+            checked(keys.check_proof(&proof))?;
+            assert!(matches!(
+                checked(scope.deliver(frame(MAC, 0x0800), true))?,
+                Delivery::Ethernet(header) if header.destination == MAC
+            ));
+            assert!(scope.deliver(frame(MAC, 0x0800), false).is_err());
+            match checked(scope.deliver(frame(MAC, port::PREAUTH), true))? {
+                Delivery::Netlink(rx) if netlink_preauth => {
+                    assert_eq!(rx.socket, context().socket);
+                    assert!(!rx.unencrypted);
+                }
+                Delivery::Ethernet(header) if !netlink_preauth => {
+                    assert_eq!(header.destination, MAC);
+                }
+                _ => return Err("incorrect preauth transport".into()),
+            }
+            Ok(())
+        }),
+    )??;
+    // Replay was committed to the original shared peer, not a copy.
+    let keys = peer.keys();
+    let identity = keys.epoch(0).ok_or("live key")?.identity();
+    assert!(
+        keys.preflight(
+            identity,
+            Traffic::NonQos,
+            &[PacketNumber::new(1).ok_or("PN")?]
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
 #[test]
 fn real_association_control_port_transport_and_status() -> TestResult {
-    for netlink in [false, true] {
+    for (netlink, no_preauth) in [(false, false), (true, false), (true, true)] {
         let mut authority = authority()?;
         let mut registry = authority.registry();
         let target = setup(&mut registry, Role::Station)?;
@@ -425,28 +461,44 @@ fn real_association_control_port_transport_and_status() -> TestResult {
             target,
             &frontend,
             &mut cache,
-            (netlink, false),
+            (netlink, no_preauth),
         )?;
         let binding = checked(Binding::new(&connection))?;
         let (mut radio, mut peer) = tx(&connection, &sta)?;
         key(&mut peer)?;
+        checked(
+            binding.with_receive(&registry, &sta, &mut peer, source, |scope, keys| {
+                assert_eq!(
+                    scope.identity().peer_lifetime,
+                    sta.request(source.connection)
+                        .ok_or("association")?
+                        .peer_lifetime
+                );
+                assert_eq!(scope.identity().local, MAC);
+                assert_eq!(scope.identity().remote, PEER);
+                assert!(keys.epoch(0).is_some());
+                rx_check(scope, netlink)
+            }),
+        )??;
         let link = port::Link {
             station: &sta,
             peer: &peer,
             source,
         };
-        rx_check(&registry, &binding, &link, netlink)?;
         frontend.state.connected = true;
         send_control(&registry, &frontend, &binding, &link, &mut radio)?;
-        let _ = checked(connection.socket_closed(&mut sta, context().socket, 20))?;
-        let retired = port::Link {
-            station: &sta,
-            peer: &peer,
+        authorized_receive(
+            &registry,
+            &binding,
+            &mut sta,
+            &mut peer,
             source,
-        };
+            netlink && !no_preauth,
+        )?;
+        let _ = checked(connection.socket_closed(&mut sta, context().socket, 11_002))?;
         assert!(
             binding
-                .receive(&registry, &retired, frame(MAC, 0x888e), false)
+                .with_receive(&registry, &sta, &mut peer, source, |_, _| ())
                 .is_err()
         );
     }

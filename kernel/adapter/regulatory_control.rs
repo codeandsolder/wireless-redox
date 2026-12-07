@@ -9,9 +9,12 @@ use wireless_ath12k::{
     monitor_control::Tuning,
     radio_profile::{self, BandProfile},
     regulatory::{self, CountryState, HostRevision, Program},
-    regulatory_policy::{Environment, Policy},
+    regulatory_policy::{Environment, Policy, SixGhz},
     transport::{self, ControlTicket, RetirementError},
-    wmi_regulatory::{ChannelList, Country, MAX_SCAN_BYTES, Modulation, ScanChannel},
+    wmi_regulatory::{
+        ChannelList, Country, MAX_SCAN_BYTES, Modulation, PowerClass as FirmwarePowerClass,
+        ScanChannel,
+    },
 };
 use wireless_ieee80211::channel::Band;
 
@@ -34,6 +37,7 @@ pub(crate) struct Candidate {
     pub profile: BandProfile,
     pub modulation: Modulation,
     pub eht: bool,
+    pub initiating: bool,
 }
 
 pub(super) struct Input {
@@ -72,6 +76,7 @@ impl Candidate {
                 modulation(&profile, flags)
             },
             eht: !noht && flags & (1 << 20) == 0,
+            initiating: false,
         }
     }
 }
@@ -249,7 +254,9 @@ impl Owner {
                 Ok(Progress::Retry(0))
             }
             Ok(None) => Ok(Progress::Ready),
-            Err(htc::PrepareError::Mapping { reason, retirement }) => {
+            Err(htc::PrepareError::Mapping {
+                reason, retirement, ..
+            }) => {
                 self.unmapped = retirement;
                 if reason == ENOMEM && self.unmapped.is_none() {
                     Ok(Progress::Retry(RETRY_MS))
@@ -444,6 +451,26 @@ impl Owner {
         }
     }
 
+    /// Prepare a scan using this owner's original committed regulatory program.
+    /// A caller retains the mapped command through CE publication or cancellation.
+    pub(super) fn prepare_scan_start<P: htc::Protocol>(
+        &self,
+        runtime: &Runtime<'_, P>,
+        target: transport::VifTarget,
+        request: wireless_ath12k::scan::Request<'_>,
+        scratch: &mut [u8],
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> {
+        let program = self
+            .program
+            .as_ref()
+            .ok_or(transport::Error::RegulatoryState(
+                regulatory::Error::NotProgrammed,
+            ))?;
+        runtime
+            .controller
+            .prepare_scan_start(target, program, request, scratch)
+    }
+
     /// Requalify all occupied 20 MHz channels against the published
     /// inventory, then compute the full-width firmware power/mode limit.
     pub(super) fn tuning<P: htc::Protocol>(
@@ -484,7 +511,19 @@ impl Owner {
             }) else {
                 return Ok(None);
             };
+            request.max_power = request
+                .max_power
+                .min(i32::from(channel.max_power).div_euclid(2));
+            request.max_reg_power = request
+                .max_reg_power
+                .min(i32::from(channel.reg_power).div_euclid(2));
+            request.max_antenna_gain = request
+                .max_antenna_gain
+                .min(i32::from(channel.antenna_gain).div_euclid(2));
             modulation = modulation.min(channel.modulation);
+            if candidate.initiating && channel.passive && !channel.radar {
+                return Ok(None);
+            }
             request.passive |= channel.passive;
             request.radar |= channel.radar;
         }
@@ -505,10 +544,115 @@ impl Owner {
                     request.center_mhz,
                     request.width_mhz,
                 )?;
+                if candidate.initiating && limits.access.initiation_forbidden() {
+                    return None;
+                }
                 request
                     .qualified_tuning(radio, &candidate.profile, limits, modulation, candidate.eht)
                     .ok()
             })
             .map_err(|_| EIO)
+    }
+}
+
+impl Owner {
+    /// Translate the original shared, live AP RF grant into
+    /// the actual firmware's programmed rule and PHY intersection. The
+    /// caller must retain and serialize the RF authority through publication.
+    pub(crate) fn ap_tuning<P: htc::Protocol>(
+        &self,
+        runtime: &Runtime<'_, P>,
+        grant: &wireless_cfg80211::regulatory::Grant,
+    ) -> Result<Tuning> {
+        use wireless_cfg80211::regulatory::{Operation, Phy, PowerClass, Restrictions, Width};
+        let def = grant.request.channel;
+        let Operation::Initiate(class) = grant.request.operation else {
+            return Err(EINVAL);
+        };
+        if def.second_khz().is_some() || !def.center_khz().is_multiple_of(1000) {
+            return Err(EINVAL);
+        }
+        if def.primary().band == Band::Ghz6 {
+            let firmware_class = match class {
+                PowerClass::Lpi => FirmwarePowerClass::Indoor,
+                PowerClass::Vlp => FirmwarePowerClass::VeryLow,
+                PowerClass::Standard => FirmwarePowerClass::Standard,
+                PowerClass::Legacy => return Err(EINVAL),
+            };
+            if self.input.as_ref().map(|(_, input)| input.policy.six_ghz)
+                != Some(SixGhz::Ap(firmware_class))
+            {
+                return Err(EBUSY);
+            }
+        }
+        let phy = grant.request.phy;
+        let capabilities = runtime
+            .controller
+            .phy_capabilities()
+            .map_err(|_| EIO)?
+            .ok_or(ENODEV)?;
+        let profile = BandProfile::new(&capabilities, def.primary().band, phy == Phy::Eht)
+            .map_err(|_| EINVAL)?
+            .ok_or(ENODEV)?;
+        let conducted = grant.admission.conducted_mbm.ok_or(EINVAL)?;
+        let power = grant.request.power.ok_or(EINVAL)?;
+        let limits = grant.admission.limits;
+        let requested = match phy {
+            Phy::Cck => Modulation::Cck,
+            Phy::Ofdm if def.width() == Width::Legacy20 => Modulation::Legacy,
+            Phy::Ofdm => Modulation::Vht,
+            Phy::He | Phy::Eht => Modulation::He,
+        };
+        let request = Request {
+            primary: def.primary(),
+            center_mhz: def.center_khz() / 1000,
+            width_mhz: u16::try_from(def.width().segment_khz() / 1000).map_err(|_| EINVAL)?,
+            max_power: conducted.div_euclid(100),
+            max_reg_power: limits.eirp_mbm.unwrap_or(conducted).div_euclid(100),
+            max_antenna_gain: limits
+                .antenna_gain_mbi
+                .unwrap_or(power.antenna_gain)
+                .div_euclid(100),
+            passive: grant
+                .admission
+                .restrictions
+                .intersects(Restrictions::NO_IR.union(Restrictions::DFS)),
+            radar: grant.admission.restrictions.intersects(Restrictions::DFS),
+        };
+        let mut tuning = self
+            .tuning(
+                runtime,
+                Candidate {
+                    request,
+                    profile,
+                    modulation: requested,
+                    eht: phy == Phy::Eht,
+                    initiating: true,
+                },
+            )?
+            .ok_or(EBUSY)?;
+        let mode = tuning.profile.channel.mode;
+        let exact_phy = match phy {
+            Phy::Cck => mode == 2,
+            Phy::Ofdm => mode < 16 && mode != 2,
+            Phy::He => (16..=23).contains(&mode),
+            Phy::Eht => (24..=32).contains(&mode),
+        };
+        if !exact_phy {
+            return Err(Error::from_errno(-(kernel::bindings::EOPNOTSUPP as i32)));
+        }
+        if tuning.profile.channel.flags & (1 << 10) != 0 {
+            // An AP grant must already have qualified radar monitoring.
+            // Do not infer this from an additional firmware-only DFS rule.
+            if !grant.admission.restrictions.intersects(Restrictions::DFS)
+                || grant.admission.dfs_region == wireless_cfg80211::regulatory::DfsRegion::Unset
+            {
+                return Err(EINVAL);
+            }
+            tuning.profile.channel.flags |= 1 << 16;
+        }
+        tuning.profile.regdomain = grant.admission.dfs_region as u32;
+        tuning.profile.punct_bitmap = !u32::from(def.punctured());
+        Ok(tuning)
     }
 }

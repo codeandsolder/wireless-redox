@@ -93,23 +93,28 @@ pub(crate) struct Owner {
 }
 
 impl Owner {
+    // The returned session is retained in process state, not in the worker
+    // dispatch frame together with a second session transition.
+    #[inline(never)]
     pub(crate) fn reserve<P: htc::Protocol>(
         runtime: &Runtime<'_, P>,
         config: Config,
         tuning: Tuning,
-    ) -> core::result::Result<Self, Failure> {
+    ) -> core::result::Result<KBox<Self>, Failure> {
+        let storage =
+            KBox::new_uninit(GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))?;
         let target = runtime
             .controller
             .allocate_monitor()
             .map_err(Failure::Prepare)?;
-        Ok(Self {
+        Ok(storage.write(Self {
             session: Session::new(target, config, tuning),
             binding: None,
             mapped: None,
             awaiting: None,
             unmapped: None,
             retired: false,
-        })
+        }))
     }
 
     pub(crate) const fn target(&self) -> VifTarget {
@@ -196,7 +201,9 @@ impl Owner {
                 Ok(Progress::Again)
             }
             Ok(None) => Ok(Progress::Again),
-            Err(htc::PrepareError::Mapping { reason, retirement }) => {
+            Err(htc::PrepareError::Mapping {
+                reason, retirement, ..
+            }) => {
                 self.unmapped = retirement;
                 Err(Failure::Kernel(reason))
             }
@@ -290,7 +297,7 @@ impl Owner {
                 }
                 if runtime
                     .controller
-                    .monitor_timeout(ticket)
+                    .vdev_timeout_if_pending(ticket)
                     .map_err(Failure::Ingress)?
                 {
                     return Err(Failure::Timeout(ticket));
@@ -302,7 +309,10 @@ impl Owner {
         }
         let action = self
             .session
-            .next(snapshot, self.binding.as_ref().map(|binding| binding.route))
+            .next(
+                &snapshot,
+                self.binding.as_ref().map(|binding| binding.route),
+            )
             .map_err(Failure::State)?;
         match action {
             Action::Vdev(command) => {
@@ -366,7 +376,7 @@ impl Owner {
             .controller
             .monitor_snapshot(self.target())
             .map_err(Failure::Prepare)?;
-        if self.session.next(snapshot, None).map_err(Failure::State)? != Action::Retire {
+        if self.session.next(&snapshot, None).map_err(Failure::State)? != Action::Retire {
             return Err(Failure::Kernel(EBUSY));
         }
         runtime

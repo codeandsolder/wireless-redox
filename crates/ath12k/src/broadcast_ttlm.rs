@@ -136,10 +136,9 @@ pub struct Request<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Plan<'a> {
+struct Plan<'a, 'snapshot> {
     request: Request<'a>,
-    before: Revision,
-    after: Advertisement,
+    after: &'snapshot Advertisement,
     mask: u16,
     disables: Disables,
     timers: Timers,
@@ -238,13 +237,12 @@ fn check_coverage(links: Links, disabled: u16) -> Result<(), Error> {
     Ok(())
 }
 
-impl<'a> Plan<'a> {
-    fn new(authority: &Authority, request: Request<'a>) -> Result<Self, Error> {
+impl<'a, 'snapshot> Plan<'a, 'snapshot> {
+    fn new(request: Request<'a>, after: &'snapshot Advertisement) -> Result<Self, Error> {
         if request.elements.len() > 2 {
             return Err(Error::Geometry);
         }
-        let after = authority.preview_advertisement(request.beacon, request.elements)?;
-        let (mask, disables) = topology(request, &after)?;
+        let (mask, disables) = topology(request, after)?;
         for element in request.elements {
             if let Mapping::Explicit(maps) = element.mapping()
                 && maps.into_iter().flatten().any(|map| map.get() & !mask != 0)
@@ -252,10 +250,9 @@ impl<'a> Plan<'a> {
                 return Err(Error::Geometry);
             }
         }
-        let timers = qualified_timers(request.bindings, &after)?;
+        let timers = qualified_timers(request.bindings, after)?;
         Ok(Self {
             request,
-            before: authority.revision(),
             after,
             mask,
             disables,
@@ -547,7 +544,19 @@ fn word(bytes: &[u8], offset: usize) -> Result<u32, Error> {
 /// Invalid shared advertisement, unrepresentable firmware projection or short
 /// output. Both output and shared authority are unchanged on failure.
 pub fn encode(authority: &Authority, request: Request<'_>, out: &mut [u8]) -> Result<usize, Error> {
-    Plan::new(authority, request)?.encode(out)
+    let after = authority.preview_advertisement(request.beacon, request.elements)?;
+    encode_snapshot(request, &after, out)
+}
+
+// Keep temporary wire records and topology validation out of the caller's
+// stack frame, which already retains the full shared advertisement preview.
+#[inline(never)]
+fn encode_snapshot(
+    request: Request<'_>,
+    after: &Advertisement,
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    Plan::new(request, after)?.encode(out)
 }
 
 /// Original firmware timer milestone, not a generic command acknowledgement.
@@ -642,9 +651,15 @@ struct Evidence {
 
 #[derive(Debug)]
 struct Pending<'a> {
-    plan: Plan<'a>,
+    request: Request<'a>,
+    before: Revision,
     published: bool,
-    current: Advertisement,
+    // Preserve the original timer schedule, not a second copy of the
+    // complete topology and advertised mapping. The current snapshot is
+    // replaced on each independently confirmed shared-clock transition.
+    original_expiry: Option<BssTime>,
+    original_switch: Option<BssTime>,
+    original_future_expiry: Option<BssTime>,
     evidence: [Evidence; MAX_LINKS],
 }
 
@@ -659,27 +674,34 @@ fn earlier(a: BssTime, b: BssTime) -> Result<bool, Error> {
     Ok(delta != 0 && delta < 1 << 63)
 }
 
+fn current_expiry_expected(
+    expiry: Option<BssTime>,
+    switch: Option<BssTime>,
+) -> Result<bool, Error> {
+    match (expiry, switch) {
+        (Some(expiry), Some(switch)) => earlier(switch, expiry).map(|later| !later),
+        (Some(_), None) => Ok(true),
+        _ => Ok(false),
+    }
+}
+
 impl Pending<'_> {
     fn current_expiry_expected(&self) -> Result<bool, Error> {
-        match (self.plan.after.expiry, self.plan.after.planned) {
-            (Some(expiry), Some(future)) => earlier(future.switch, expiry).map(|later| !later),
-            (Some(_), None) => Ok(true),
-            _ => Ok(false),
-        }
+        current_expiry_expected(self.original_expiry, self.original_switch)
     }
 
-    fn check(&self, authority: &Authority) -> Result<(), Error> {
+    fn check(&self, authority: &Authority, current: &Advertisement) -> Result<(), Error> {
         if !self.published {
             return Err(Error::State);
         }
-        if authority.advertisement() != self.current {
+        if authority.advertisement() != *current {
             return Err(Error::Identity);
         }
         Ok(())
     }
 
     fn all(&self, test: impl Fn(&Evidence) -> bool) -> bool {
-        self.evidence[..self.plan.request.bindings.len()]
+        self.evidence[..self.request.bindings.len()]
             .iter()
             .all(test)
     }
@@ -695,6 +717,7 @@ impl Pending<'_> {
 #[derive(Debug, Default)]
 pub struct Slot<'a> {
     pending: Option<Pending<'a>>,
+    current: Option<Advertisement>,
     draining: bool,
 }
 
@@ -711,15 +734,19 @@ impl<'a> Slot<'a> {
         if self.pending.is_some() || self.draining {
             return Err(Error::Busy);
         }
-        let plan = Plan::new(authority, request)?;
+        let after = authority.preview_advertisement(request.beacon, request.elements)?;
+        current_expiry_expected(after.expiry, after.planned.map(|planned| planned.switch))?;
+        let size = encode_snapshot(request, &after, out)?;
         let pending = Pending {
-            plan,
+            request,
+            before: authority.revision(),
             published: false,
-            current: plan.after,
+            original_expiry: after.expiry,
+            original_switch: after.planned.map(|planned| planned.switch),
+            original_future_expiry: after.planned.and_then(|planned| planned.expiry),
             evidence: [Evidence::default(); MAX_LINKS],
         };
-        pending.current_expiry_expected()?;
-        let size = plan.encode(out)?;
+        self.current = Some(after);
         self.pending = Some(pending);
         Ok(size)
     }
@@ -733,14 +760,14 @@ impl<'a> Slot<'a> {
     /// Missing reservation, duplicate publication or stale shared intent.
     pub fn published(&mut self, authority: &mut Authority) -> Result<Revision, Error> {
         let pending = self.pending.as_mut().ok_or(Error::State)?;
+        let current = self.current.as_ref().ok_or(Error::State)?;
         if pending.published {
             return Err(Error::State);
         }
         let result = (|| {
-            let request = pending.plan.request;
-            if authority.revision() != pending.plan.before
-                || authority.preview_advertisement(request.beacon, request.elements)?
-                    != pending.plan.after
+            let request = pending.request;
+            if authority.revision() != pending.before
+                || authority.preview_advertisement(request.beacon, request.elements)? != *current
             {
                 return Err(Error::Identity);
             }
@@ -773,9 +800,8 @@ impl<'a> Slot<'a> {
             _ => return Err(Error::Evidence),
         };
         let pending = self.pending.as_mut().ok_or(Error::State)?;
-        pending.check(authority)?;
+        pending.check(authority, self.current.as_ref().ok_or(Error::State)?)?;
         let index = pending
-            .plan
             .request
             .bindings
             .iter()
@@ -785,7 +811,7 @@ impl<'a> Slot<'a> {
             return Err(Error::Identity);
         }
         let old_expected = pending.current_expiry_expected()?;
-        let future = pending.plan.after.planned;
+        let future = pending.original_switch;
         let e = &mut pending.evidence[index];
         match report.status {
             Status::SwitchTime | Status::Switched => {
@@ -810,11 +836,12 @@ impl<'a> Slot<'a> {
                 if e.switch != SwitchProgress::Switched
                     && old_expected
                     && !e.current_expired
-                    && pending.plan.after.expiry == deadline
+                    && pending.original_expiry == deadline
                 {
                     e.current_expired = true;
                 } else if e.switch == SwitchProgress::Switched
-                    && future.is_some_and(|f| f.expiry == deadline)
+                    && future.is_some()
+                    && pending.original_future_expiry == deadline
                     && !e.future_expired
                 {
                     e.future_expired = true;
@@ -838,8 +865,9 @@ impl<'a> Slot<'a> {
         times: &[TimeWindow],
     ) -> Result<Revision, Error> {
         let pending = self.pending.as_mut().ok_or(Error::State)?;
-        pending.check(authority)?;
-        let before = pending.current;
+        let current = self.current.as_mut().ok_or(Error::State)?;
+        pending.check(authority, current)?;
+        let before = *current;
         let after = authority.preview_advance(before.revision, times)?;
         if let Some(future) = before.planned {
             if after.planned.is_none() {
@@ -857,7 +885,7 @@ impl<'a> Slot<'a> {
                 return Err(Error::Evidence);
             }
         } else if before.expiry.is_some() && after.expiry.is_none() {
-            let old = pending.plan.after.planned.is_none();
+            let old = pending.original_switch.is_none();
             if !pending.all(|e| {
                 if old {
                     e.current_expired
@@ -869,7 +897,7 @@ impl<'a> Slot<'a> {
             }
         }
         let revision = authority.advance(before.revision, times)?;
-        pending.current = after;
+        *current = after;
         Ok(revision)
     }
 
@@ -878,14 +906,20 @@ impl<'a> Slot<'a> {
     /// acceptance or an indication that packet publication may resume.
     #[must_use = "timer completion is not hardware acknowledgement"]
     pub fn timers_complete(&self, authority: &Authority) -> bool {
-        self.pending.as_ref().is_some_and(|p| {
-            p.check(authority).is_ok() && p.current.expiry.is_none() && p.current.planned.is_none()
-        })
+        self.pending
+            .as_ref()
+            .zip(self.current.as_ref())
+            .is_some_and(|(p, current)| {
+                p.check(authority, current).is_ok()
+                    && current.expiry.is_none()
+                    && current.planned.is_none()
+            })
     }
 
     /// Abandon a possibly published command, retaining the ingress fence
     /// requirement. The caller must reconcile actual hardware/logical state.
     pub const fn abandon(&mut self) {
+        self.current = None;
         if self.pending.take().is_some() {
             self.draining = true;
         }
@@ -896,6 +930,7 @@ impl<'a> Slot<'a> {
     /// This is not a hardware fence or a logical rollback.
     pub const fn ingress_fenced(&mut self) {
         self.pending = None;
+        self.current = None;
         self.draining = false;
     }
 }

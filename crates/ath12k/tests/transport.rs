@@ -3,7 +3,7 @@
 use core::num::NonZeroU64;
 use wireless_ath12k::{
     htc::{Endpoint, Ready, Service, Trailer},
-    transport::{BootIdentity, ControlPhase, Error, Transport},
+    transport::{BootIdentity, ControlPhase, Error, TransportSlot},
 };
 
 #[path = "support/htc.rs"]
@@ -29,7 +29,8 @@ fn boot(device: u64, generation: u64) -> Result<BootIdentity, Error> {
 fn credit_allocation_and_endpoint_admission() -> Result<(), Error> {
     let identity = boot(1, 1)?;
     for count in 1..=3 {
-        let mut transport = Transport::new(identity, READY, count, configuration(3))?;
+        let mut transport_slot = TransportSlot::EMPTY;
+        let transport = transport_slot.configure(identity, READY, count, configuration(3))?;
         assert_eq!(
             transport
                 .binding(Endpoint::CONTROL)
@@ -54,7 +55,7 @@ fn credit_allocation_and_endpoint_admission() -> Result<(), Error> {
                 .cancel(request.into_reservation(), None)
                 .map_err(|failure| failure.reason)?;
             let eid = u8::try_from(index + 1).map_err(|_| Error::InvalidReady)?;
-            let endpoint = install(&mut transport, identity, service, eid, 1536)?;
+            let endpoint = install(transport, identity, service, eid, 1536)?;
             assert_eq!(transport.available(endpoint), 128 / u32::from(count));
             assert_eq!(
                 transport.prepare_connect(service).err(),
@@ -74,19 +75,20 @@ fn credit_allocation_and_endpoint_admission() -> Result<(), Error> {
             transport.prepare_connect(Service::CONTROL).err(),
             Some(Error::InvalidService)
         );
-        finish(&mut transport, identity)?;
+        finish(transport, identity)?;
         assert_eq!(transport.control_phase(), ControlPhase::Running);
     }
+    let mut invalid_slot = TransportSlot::EMPTY;
     assert!(matches!(
-        Transport::new(boot(1, 1)?, READY, 0, configuration(3)),
+        invalid_slot.configure(boot(1, 1)?, READY, 0, configuration(3)),
         Err(Error::InvalidWmiCount)
     ));
     assert!(matches!(
-        Transport::new(boot(1, 1)?, READY, 4, configuration(3)),
+        invalid_slot.configure(boot(1, 1)?, READY, 4, configuration(3)),
         Err(Error::InvalidWmiCount)
     ));
     assert!(matches!(
-        Transport::new(
+        invalid_slot.configure(
             boot(1, 1)?,
             Ready {
                 credits: 256,
@@ -98,7 +100,7 @@ fn credit_allocation_and_endpoint_admission() -> Result<(), Error> {
         Err(Error::CreditAllocationOverflow)
     ));
     assert!(matches!(
-        Transport::new(
+        invalid_slot.configure(
             boot(1, 1)?,
             Ready {
                 credit_size: 0,
@@ -118,9 +120,10 @@ fn prepare_publish_cancel_and_reports() -> Result<(), Error> {
         credits: 3,
         ..READY
     };
-    let mut transport = Transport::new(boot(1, 1)?, ready, 1, configuration(3))?;
-    let endpoint = install(&mut transport, boot(1, 1)?, Service::WMI, 1, 2048)?;
-    finish(&mut transport, boot(1, 1)?)?;
+    let mut transport_slot = TransportSlot::EMPTY;
+    let transport = transport_slot.configure(boot(1, 1)?, ready, 1, configuration(3))?;
+    let endpoint = install(transport, boot(1, 1)?, Service::WMI, 1, 2048)?;
+    finish(transport, boot(1, 1)?)?;
     let first = transport.prepare(endpoint, &[0; 504])?;
     let second = transport.prepare(endpoint, &[0; 505])?;
     assert_eq!(first.credits(), 1);
@@ -164,9 +167,10 @@ fn prepare_publish_cancel_and_reports() -> Result<(), Error> {
 
 #[test]
 fn no_flow_and_sequence_wrap() -> Result<(), Error> {
-    let mut transport = Transport::new(boot(1, 1)?, READY, 1, configuration(3))?;
-    let endpoint = install(&mut transport, boot(1, 1)?, Service::HTT, 8, u16::MAX)?;
-    finish(&mut transport, boot(1, 1)?)?;
+    let mut transport_slot = TransportSlot::EMPTY;
+    let transport = transport_slot.configure(boot(1, 1)?, READY, 1, configuration(3))?;
+    let endpoint = install(transport, boot(1, 1)?, Service::HTT, 8, u16::MAX)?;
+    finish(transport, boot(1, 1)?)?;
     assert_eq!(transport.available(endpoint), 0);
     for sequence in 0u8..=u8::MAX {
         let prepared = transport.prepare(endpoint, &[0x10; 4088])?;
@@ -201,16 +205,19 @@ fn no_flow_and_sequence_wrap() -> Result<(), Error> {
 
 #[test]
 fn wrong_boot_or_device_cannot_retire_a_reservation() -> Result<(), Error> {
-    let mut original = Transport::new(boot(1, 1)?, READY, 1, configuration(3))?;
-    let endpoint = install(&mut original, boot(1, 1)?, Service::WMI, 1, 1536)?;
-    finish(&mut original, boot(1, 1)?)?;
+    let mut original_slot = TransportSlot::EMPTY;
+    let original = original_slot.configure(boot(1, 1)?, READY, 1, configuration(3))?;
+    let endpoint = install(original, boot(1, 1)?, Service::WMI, 1, 1536)?;
+    finish(original, boot(1, 1)?)?;
     let token = original.prepare(endpoint, &[0; 512])?;
-    let mut other = Transport::new(boot(2, 1)?, READY, 1, configuration(3))?;
-    let mut next = Transport::new(boot(1, 2)?, READY, 1, configuration(3))?;
-    install(&mut other, boot(2, 1)?, Service::WMI, 1, 1536)?;
-    finish(&mut other, boot(2, 1)?)?;
-    install(&mut next, boot(1, 2)?, Service::WMI, 1, 1536)?;
-    finish(&mut next, boot(1, 2)?)?;
+    let mut other_slot = TransportSlot::EMPTY;
+    let other = other_slot.configure(boot(2, 1)?, READY, 1, configuration(3))?;
+    let mut next_slot = TransportSlot::EMPTY;
+    let next = next_slot.configure(boot(1, 2)?, READY, 1, configuration(3))?;
+    install(other, boot(2, 1)?, Service::WMI, 1, 1536)?;
+    finish(other, boot(2, 1)?)?;
+    install(next, boot(1, 2)?, Service::WMI, 1, 1536)?;
+    finish(next, boot(1, 2)?)?;
     let error = other
         .cancel(token, None)
         .err()
@@ -235,7 +242,8 @@ fn wrong_boot_or_device_cannot_retire_a_reservation() -> Result<(), Error> {
 #[test]
 fn control_publication_orders_connections_and_setup() -> Result<(), Error> {
     let identity = boot(1, 1)?;
-    let mut transport = Transport::new(identity, READY, 1, configuration(3))?;
+    let mut transport_slot = TransportSlot::EMPTY;
+    let transport = transport_slot.configure(identity, READY, 1, configuration(3))?;
     assert_eq!(transport.next_required_service(), Some(Service::HTT));
     assert_eq!(transport.prepare_setup().err(), Some(Error::MissingService));
     let prepared = transport.prepare_connect(Service::HTT)?;
@@ -283,7 +291,7 @@ fn control_publication_orders_connections_and_setup() -> Result<(), Error> {
         Some(Error::ControlState)
     );
     assert_eq!(transport.next_required_service(), Some(Service::WMI));
-    install(&mut transport, identity, Service::WMI, 1, 1536)?;
+    install(transport, identity, Service::WMI, 1, 1536)?;
     assert_eq!(transport.next_required_service(), None);
     let setup = transport.prepare_setup()?;
     assert_eq!(&setup.bytes()[8..], &wireless_ath12k::htc::SETUP_COMPLETE);
@@ -307,7 +315,8 @@ fn control_publication_orders_connections_and_setup() -> Result<(), Error> {
 fn control_timeout_and_uncorrelated_responses_fault_without_binding() -> Result<(), Error> {
     let identity = boot(1, 1)?;
     for fault in 0..3 {
-        let mut transport = Transport::new(identity, READY, 1, configuration(3))?;
+        let mut transport_slot = TransportSlot::EMPTY;
+        let transport = transport_slot.configure(identity, READY, 1, configuration(3))?;
         let prepared = transport.prepare_connect(Service::HTT)?;
         let ticket = prepared.ticket();
         if fault == 0 {
@@ -380,7 +389,10 @@ fn startup_clock_tracks_actual_publication_and_exact_connection_receipts() -> Re
     use wireless_ath12k::htc_startup::{Clock, Due, Error as ClockError};
     let err = |e| format!("{e:?}");
     let identity = boot(1, 1).map_err(err)?;
-    let mut transport = Transport::new(identity, READY, 1, configuration(3)).map_err(err)?;
+    let mut transport_slot = TransportSlot::EMPTY;
+    let transport = transport_slot
+        .configure(identity, READY, 1, configuration(3))
+        .map_err(err)?;
     let mut clock = Clock::new();
     clock.start(0).map_err(|e| format!("{e:?}"))?;
     clock.ready().map_err(|e| format!("{e:?}"))?;
@@ -448,10 +460,11 @@ fn startup_clock_tracks_actual_publication_and_exact_connection_receipts() -> Re
 #[test]
 fn spatial_reuse_commands_cannot_bypass_typed_authorization() -> Result<(), Error> {
     let identity = boot(1, 1)?;
-    let mut transport = Transport::new(identity, READY, 1, configuration(3))?;
-    let endpoint = install(&mut transport, identity, Service::WMI, 1, 1536)?;
-    install(&mut transport, identity, Service::HTT, 2, 1536)?;
-    finish(&mut transport, identity)?;
+    let mut slot = TransportSlot::EMPTY;
+    let transport = slot.configure(identity, READY, 1, configuration(3))?;
+    let endpoint = install(transport, identity, Service::WMI, 1, 1536)?;
+    install(transport, identity, Service::HTT, 2, 1536)?;
+    finish(transport, identity)?;
     let initial = transport.available(endpoint);
     for id in [
         0x40001_u32,
@@ -489,5 +502,32 @@ fn spatial_reuse_commands_cannot_bypass_typed_authorization() -> Result<(), Erro
         .cancel(token, None)
         .map_err(|error| error.reason)?;
     assert_eq!(transport.available(endpoint), initial);
+    Ok(())
+}
+
+#[test]
+fn slot_admits_once_without_resetting_live_transport() -> Result<(), Error> {
+    let identity = boot(1, 1)?;
+    let mut slot = TransportSlot::EMPTY;
+    assert!(slot.get().is_none());
+    assert!(slot.get_mut().is_none());
+    assert!(matches!(
+        slot.configure(identity, READY, 0, configuration(3)),
+        Err(Error::InvalidWmiCount)
+    ));
+    assert!(slot.get().is_none());
+    let transport = slot.configure(identity, READY, 1, configuration(3))?;
+    let request = transport.prepare_connect(Service::WMI)?;
+    assert_eq!(transport.control_phase(), ControlPhase::Prepared);
+    assert!(matches!(
+        slot.configure(boot(1, 2)?, READY, 1, configuration(3)),
+        Err(Error::ControlState)
+    ));
+    let transport = slot.get_mut().ok_or(Error::ControlState)?;
+    assert_eq!(transport.control_phase(), ControlPhase::Prepared);
+    transport
+        .cancel(request.into_reservation(), None)
+        .map_err(|failure| failure.reason)?;
+    assert_eq!(transport.control_phase(), ControlPhase::Connecting);
     Ok(())
 }

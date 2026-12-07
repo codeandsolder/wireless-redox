@@ -27,8 +27,12 @@ impl MessageId {
     pub const INSTALL_KEY_COMPLETE: Self = Self(0x5003);
     /// Firmware management receive event.
     pub const MGMT_RX: Self = Self(0x7001);
+    /// Program a firmware-generated beacon template.
+    pub const BEACON_TEMPLATE: Self = Self(0x7003);
     /// Management frame transmission command.
     pub const MGMT_TX: Self = Self(0x7008);
+    /// Firmware beacon offload transmission status event.
+    pub const BEACON_TX_STATUS: Self = Self(0x7004);
     /// Management frame transmission completion event.
     pub const MGMT_TX_COMPLETE: Self = Self(0x7006);
     /// Start-scan command and scan event identifier in their respective directions.
@@ -171,6 +175,12 @@ impl Tag {
     pub const INSTALL_KEY_COMPLETE: Self = Self(42);
     /// Management receive header record.
     pub const MGMT_RX_HEADER: Self = Self(44);
+    /// Fixed beacon template command record.
+    pub const BEACON_TEMPLATE: Self = Self(103);
+    /// Beacon/probe information record.
+    pub const BEACON_PROBE_INFO: Self = Self(105);
+    /// Firmware beacon offload transmission status record.
+    pub const BEACON_TX_STATUS: Self = Self(222);
     /// Fixed management transmit command record.
     pub const MGMT_TX: Self = Self(422);
     /// Fixed management transmit completion record.

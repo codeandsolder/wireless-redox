@@ -704,6 +704,9 @@ pub enum Admitted {
 /// bad raw IVs, wrong keys and replay. No scratch entries survive failure.
 /// Address-policy-rejected hardware aggregate subframes leave their output
 /// slot vacant, just like rejected subframes in the software aggregate iterator.
+// Keep the ordered authentication/replay transaction independent of
+// delivery staging and its temporary scatter/normalization storage.
+#[inline(never)]
 pub fn admit<'a, K: AsRef<[u8]>>(
     registry: &Registry<'_>,
     parts: &[Part<'a>],
@@ -875,6 +878,8 @@ impl<'a> Reinjected<'a> {
 /// # Errors
 /// Rejects unrelated owners, stale key/queue epochs, invalid reconstructed
 /// metadata and replay. A rejected packet cannot be re-admitted.
+// The authenticated reinjection transaction precedes skb conversion.
+#[inline(never)]
 pub fn admit_reinjected<'a, K, T: crate::rx_fragment::ReplayOwner, Q>(
     registry: &Registry<'_>,
     keys: Option<&mut Keys<K>>,
