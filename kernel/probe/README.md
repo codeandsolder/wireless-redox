@@ -318,8 +318,8 @@ The shim never looks up an untrusted port to obtain a sender identity and
 never calls wireless-specific C code.
 
 The C registration shim's operation and policy metadata are generated from
-the same pinned reference oracle as the Rust schema (21 reachable policy
-tables). `crates/cfg80211/src/nl80211/generate-schema.sh --check` also checks
+the same pinned patched OpenWrt 7.2-21 reference oracle as the Rust schema
+(23 reachable policy tables). `crates/cfg80211/src/nl80211/generate-schema.sh --check` also checks
 the kernel include; its custom validators call the real Rust validation
 functions. Extended ACKs preserve the original family-parser errno, exact
 diagnostic text (including absent messages and bounded dynamic formatting),
@@ -327,6 +327,24 @@ offending attribute offset and generated policy descriptor identity. The
 adapter copies the text into kernel-owned extack storage and resolves the
 descriptor without parsing the attribute stream again. The original C oracle
 compares these fields for every request fixture.
+
+The deployed reference is reproduced from the pinned backports archive and
+34 exact OpenWrt patches, not an arbitrary prepared build tree. Prepare the
+ten verified reference inputs once, then use them for schema and station
+parity:
+
+```sh
+mkdir "$SCRATCH/openwrt-nl80211"
+scripts/reference/prepare-openwrt-nl80211.sh --prepare "$ARCHIVE" \
+    "$SCRATCH/openwrt-nl80211" --download
+crates/cfg80211/src/nl80211/generate-schema.sh --check \
+    "$SCRATCH/openwrt-nl80211" "$SCRATCH" "$CACHE_WRAPPER" cc
+```
+
+The optional local OpenWrt checkout in place of --download must supply
+the same hash-verified patches. Both parity scripts verify every prepared
+input before extracting C. Existing optional downstream commands remain
+unsupported unless the original owner is qualified.
 
 With the exact target compiler arguments described above:
 

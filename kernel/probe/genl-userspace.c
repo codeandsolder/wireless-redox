@@ -23,7 +23,7 @@
 #include <unistd.h>
 
 #define COUNT 96U
-#define REF_MAXATTR 366U
+#define REF_MAXATTR 382U
 #define REF_NEW_COMMAND 153U
 #define REUSE_PORT 0x52445831U
 #define RX_SIZE 8192U

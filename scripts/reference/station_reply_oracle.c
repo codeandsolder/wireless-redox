@@ -51,6 +51,10 @@ struct station_info {
     struct rate_info txrate, rxrate;
     struct { unsigned flags; u8 dtim_period; u16 beacon_interval; } bss_param;
     struct nl80211_sta_flag_update sta_flags;
+    size_t assoc_req_ies_len, assoc_resp_ies_len;
+    const u8 *assoc_req_ies, *assoc_resp_ies;
+    bool mlo_params_valid;
+    u8 assoc_link_id, mld_addr[ETH_ALEN];
 };
 struct link_station_info;
 
@@ -77,6 +81,9 @@ static int nla_put_u64_64bit(struct sk_buff *m,unsigned k,u64 v,unsigned pad)
     return nla_put(m,k,sizeof v,&v);
 }
 static struct nlattr *nla_nest_start_noflag(struct sk_buff *m,unsigned k){return nla_add(m,k,NULL,0);}
+static struct nlattr *nla_nest_start(struct sk_buff *m,unsigned k){return nla_add(m,k|0x8000,NULL,0);}
+static void nla_nest_cancel(struct sk_buff *m,struct nlattr *a){m->len=(unsigned char *)a-m->bytes;}
+static bool is_zero_ether_addr(const u8 *addr){return memcmp(addr,(const u8[ETH_ALEN]){0},ETH_ALEN)==0;}
 static void nla_nest_end(struct sk_buff *m,struct nlattr *a)
 {
     u16 len=m->bytes+m->len-(unsigned char *)a; memcpy(a,&len,sizeof len);
@@ -157,7 +164,7 @@ int main(void)
         struct station_info s=fixture(f,rx,tx);
         struct wireless_dev wdev={.netdev=nan?NULL:&netdev,.id=nan?2:1};
         m.base=offset*4; m.align64=align;
-        assert(nl80211_send_station(&m,deleted?NL80211_CMD_DEL_STATION:NL80211_CMD_NEW_STATION,0,0,0,&rdev,&wdev,mac,&s,false)==0);
+        assert(nl80211_send_station(&m,deleted?NL80211_CMD_DEL_STATION:NL80211_CMD_NEW_STATION,0,0,0,&rdev,&wdev,mac,&s)==0);
         for(size_t i=0;i<m.len;i++) printf("%02x",m.bytes[i]);
         putchar('\n');
     }

@@ -27,7 +27,9 @@ jobs:
         trap 'rm -rf -- "$reference_dir"' EXIT
         curl --fail --location --retry 3 --output "$reference_dir/backports-7.2.tar.zst" https://sources.openwrt.org/backports-7.2.tar.zst
         scripts/reference-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        crates/cfg80211/src/nl80211/generate-schema.sh --parity "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
+        mkdir "$reference_dir/openwrt-nl80211"
+        scripts/reference/prepare-openwrt-nl80211.sh --prepare "$reference_dir/backports-7.2.tar.zst" "$reference_dir/openwrt-nl80211" --download
+        crates/cfg80211/src/nl80211/generate-schema.sh --parity "$reference_dir/openwrt-nl80211" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/mt7925-mcu-parity.sh "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/mt7925-wfdma-parity.sh "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/mt7925-mac-parity.sh "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
@@ -67,7 +69,7 @@ jobs:
         scripts/spatial-reuse-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/discovery-dump-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/regulatory-reply-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/station-reply-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
+        scripts/station-reply-parity.sh "$reference_dir/openwrt-nl80211" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/bss-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/mbssid-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/qmi-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc

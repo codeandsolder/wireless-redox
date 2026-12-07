@@ -379,15 +379,11 @@ impl<B> Control<Profile, B> for Device {
         }
         match request.command().operation {
             Operation::GetStation(target, mac) if self.station == Some(target.id()) => {
-                let peer = self
-                    .peers
-                    .iter()
-                    .flatten()
-                    .find(|p| p.address == mac)
-                    .ok_or(Error::NO_ENTRY)?;
+                let station =
+                    <Self as Frontend<Profile, B>>::lookup_station(self, target.interface, mac)?
+                        .ok_or(Error::NO_ENTRY)?;
                 Ok(Accepted::Respond(Response::Reply(
-                    self.station_info(target.interface, *peer)
-                        .encode(false, request.output)?,
+                    station.report.encode(false, request.output)?,
                 )))
             }
             Operation::NewInterface(wiphy, cfg) if cfg.role == Role::P2pDevice => {
@@ -563,6 +559,24 @@ impl<B> Frontend<Profile, B> for Device {
             .flatten()
             .filter(|p| after.is_none_or(|id| p.id > id))
             .min_by_key(|p| p.id)
+            .map(|p| StationRecord {
+                incarnation: p.id,
+                report: self.station_info(view, *p),
+            }))
+    }
+    fn lookup_station(
+        &self,
+        view: InterfaceView,
+        peer: [u8; 6],
+    ) -> dispatch::Result<Option<StationRecord<'_>>> {
+        if self.station != Some(view.id) {
+            return Err(Error::UNSUPPORTED);
+        }
+        Ok(self
+            .peers
+            .iter()
+            .flatten()
+            .find(|p| p.address == peer)
             .map(|p| StationRecord {
                 incarnation: p.id,
                 report: self.station_info(view, *p),

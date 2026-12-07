@@ -332,12 +332,12 @@ fn multipart_offsets_align_nested_and_outer_u64_fields() -> TestResult {
                 u::NL80211_ATTR_WDEV,
                 u::NL80211_ATTR_MAC,
                 u::NL80211_ATTR_GENERATION,
-                u::NL80211_ATTR_STA_INFO
+                u::NL80211_ATTR_STA_INFO | (1 << 15)
             ]
         );
         let info = fields
             .iter()
-            .find(|a| a.kind == u::NL80211_ATTR_STA_INFO)
+            .find(|a| a.kind == u::NL80211_ATTR_STA_INFO | (1 << 15))
             .ok_or("sta info")?;
         let info = attrs(info.payload, info.offset)?;
         for kind in [

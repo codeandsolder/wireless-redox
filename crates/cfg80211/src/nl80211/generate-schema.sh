@@ -1,11 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # Regenerate or verify checked-in Rust UAPI and family policy from original C.
-# Usage: generate-schema.sh --check|--write archive scratch compiler [args...]
-#        generate-schema.sh --parity archive scratch target compiler [args...]
+# Usage: generate-schema.sh --check|--write reference-dir scratch compiler [args...]
+#        generate-schema.sh --parity reference-dir scratch target compiler [args...]
 set -eu
 mode=${1:?mode required}
-archive=$(realpath "${2:?reference archive required}")
+ref=$(realpath "${2:?prepared OpenWrt reference directory required}")
 scratch=$(realpath "${3:?scratch required}")
 shift 3
 if [ "$mode" = --parity ]; then
@@ -13,12 +13,11 @@ if [ "$mode" = --parity ]; then
     shift
 fi
 : "${1:?managed compiler command required}"
-printf '%s  %s\n' 6ec76a4cb0988b5382b2fc5053610a56ada90b8ef6a5a4f2807cd433badb9454 "$archive" | sha256sum --check --status
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 work=$(mktemp -d "$scratch/nl80211-schema.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
-tar --zstd -xf "$archive" -C "$work" backports-7.2/include/uapi/linux/nl80211.h backports-7.2/net/wireless/nl80211.c backports-7.2/include/linux/ieee80211.h backports-7.2/include/linux/ieee80211-eht.h backports-7.2/include/linux/ieee80211-mesh.h backports-7.2/include/linux/ieee80211-s1g.h backports-7.2/include/net/cfg80211.h backports-7.2/include/linux/ieee80211-he.h
-ref="$work/backports-7.2"
+repo=$(git -C "$here" rev-parse --show-toplevel)
+"$repo/scripts/reference/prepare-openwrt-nl80211.sh" --verify "$ref"
 header="$ref/include/uapi/linux/nl80211.h"
 source="$ref/net/wireless/nl80211.c"
 cp "$header" "$work/nl80211.h"
@@ -52,14 +51,16 @@ awk '
     print "TABLE(" line ")"
 }
 ' "$work/policy.inc" > "$work/tables.inc"
+. "$repo/scripts/reference/build-oracle.sh"
+cp "$here/oracle-runtime.h" "$here/oracle-fixtures.h" "$work/"
 if [ "$mode" = --parity ]; then
     curl --fail --location --retry 3 --silent --show-error --output "$work/nlattr.c" https://raw.githubusercontent.com/gregkh/linux/v6.18.64/lib/nlattr.c
     printf "%s  %s\n" f0f72da82496244583173cd27d46bc0a69113d89a3853adc5247dd24a06aa762 "$work/nlattr.c" | sha256sum --check --status
     awk '/^static const u8 nla_attr_len/{active=1} active && /^\/\*\*$/ {exit} active {print}' "$work/nlattr.c" > "$work/nlattr.inc"
     sed -n '/^static int validate_beacon_head(/,/^\/\* policy for the attributes/p' "$source" > "$work/callbacks.inc"
     sed -n '/^struct nl80211_mlme_event {/,/^};/p; /^static void nl80211_send_mlme_event(/,/^}/p; /^void nl80211_michael_mic_failure(/,/^}/p' "$source" > "$work/notifications.inc"
-    tar --zstd -xOf "$archive" backports-7.2/include/linux/ieee80211-uhr.h > "$work/uhr.h"
-    tar --zstd -xOf "$archive" backports-7.2/net/wireless/util.c > "$work/util.c"
+    cp "$ref/include/linux/ieee80211-uhr.h" "$work/uhr.h"
+    cp "$ref/net/wireless/util.c" "$work/util.c"
     ieee="$ref/include/linux/ieee80211.h"
     he="$ref/include/linux/ieee80211-he.h"
     s1g="$ref/include/linux/ieee80211-s1g.h"
@@ -72,11 +73,11 @@ if [ "$mode" = --parity ]; then
         sed -n '/^struct ieee80211_eht_mcs_nss_supp_bw {/,/^}/p' "$eht"
         sed -n '/^#define IEEE80211_UHR_OPER_PARAMS_/p; /^#define IEEE80211_UHR_NPCA_PARAMS_DIS_SUBCH_BMAP_PRES[[:space:]]/p; /^#define IEEE80211_UHR_DBE_OPER_DIS_SUBCHANNEL_BITMAP_PRES[[:space:]]/p; /^#define IEEE80211_UHR_MAC_CAP1_DBE_SUPP[[:space:]]/p; /^#define IEEE80211_UHR_MAC_CAP_DBE_EHT_MCS_MAP_/p; /^struct ieee80211_uhr_\(operation\|npca_info\|dps_info\|dbe_info\|p_edca_info\|cap_dbe\|cap_mac\|cap_phy\|cap\) {/,/^}/p; /^static inline bool ieee80211_uhr_\(oper_size_ok\|capa_size_ok\)(/,/^}/p' "$work/uhr.h"
     } > "$work/wireless-helpers.inc"
-    "$@" -DPARITY -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -I"$work" -c "$here/schema-oracle.c" -o "$work/oracle.o"
+    compile_oracle "$work" "$here/schema-oracle.c" oracle "$@" -DPARITY -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -I.
 else
-"$@" -std=c17 -O2 -Wall -Wextra -Werror -I"$work" -c "$here/schema-oracle.c" -o "$work/oracle.o"
+    compile_oracle "$work" "$here/schema-oracle.c" oracle "$@" -std=c17 -O2 -Wall -Wextra -Werror -I.
 fi
-"$@" "$work/oracle.o" -o "$work/oracle"
+link_oracle "$work" oracle "$@"
 "$work/oracle" uapi > "$work/uapi.rs"
 "$work/oracle" schema > "$work/schema.rs"
 "$work/oracle" kernel > "$work/genl_policy.inc"

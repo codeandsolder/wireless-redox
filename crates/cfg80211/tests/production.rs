@@ -391,8 +391,7 @@ mod diagnostic_dumps {
         .map_err(|e| format!("{e:?}"))?;
         let bytes = request(u::NL80211_CMD_GET_STATION, |a| {
             a.u32(u::NL80211_ATTR_IFINDEX, ifindex.get())?;
-            a.u32(u::NL80211_ATTR_WIPHY, 42)?;
-            a.push(u::NL80211_ATTR_MAC, &[2, 0, 0, 0, 0, 0xff])
+            a.u32(u::NL80211_ATTR_WIPHY, 42)
         })?;
         let foreign = nz(7)?;
         assert_eq!(begin(&reg, &router, foreign, &bytes), Err(Error::NO_DEVICE));
@@ -441,6 +440,50 @@ mod diagnostic_dumps {
             .is_err()
         );
         let _ = check(router.retire::<Profile, Vec<u8>>(&mut reg, id))?;
+        Ok(())
+    }
+
+    #[test]
+    fn patched_station_dump_filters_exact_peer_and_rejects_invalid_mac() -> Test {
+        let (mut inv, mut router) = init()?;
+        let mut reg = inv.registry();
+        let id = add(&mut reg, &mut router, NS, nz(2)?)?;
+        let ifindex = NonZeroU32::MIN;
+        check(router.with_live(&mut reg, id, |f, reg| {
+            f.install_station(reg, id, NS, Some(ifindex))
+        }))?
+        .map_err(|e| format!("{e:?}"))?;
+        for (mac, expected) in [
+            ([2, 0, 0, 0, 0, 0x21], true),
+            ([2, 0, 0, 0, 0, 0x22], true),
+            ([2, 0, 0, 0, 0, 0xff], false),
+        ] {
+            for links in [false, true] {
+                let bytes = request(u::NL80211_CMD_GET_STATION, |a| {
+                    a.u32(u::NL80211_ATTR_IFINDEX, ifindex.get())?;
+                    a.push(u::NL80211_ATTR_MAC, &mac)?;
+                    if links {
+                        a.push(u::NL80211_ATTR_STA_DUMP_LINK_STATS, &[])?;
+                    }
+                    Ok(())
+                })?;
+                let mut cursor = check(begin(&reg, &router, NS, &bytes))?;
+                if expected {
+                    failed_append(&reg, &router, &mut cursor);
+                    let (progress, first) = next(&reg, &router, &mut cursor)?;
+                    assert_eq!(progress, DumpProgress::Record);
+                    assert_eq!(field(&first, u::NL80211_ATTR_MAC)?, Some(mac.as_slice()));
+                }
+                assert_eq!(next(&reg, &router, &mut cursor)?.0, DumpProgress::Complete);
+            }
+        }
+        for mac in [[0; 6], [0xff; 6], [1, 0, 0, 0, 0, 1]] {
+            let bytes = request(u::NL80211_CMD_GET_STATION, |a| {
+                a.u32(u::NL80211_ATTR_IFINDEX, ifindex.get())?;
+                a.push(u::NL80211_ATTR_MAC, &mac)
+            })?;
+            assert_eq!(begin(&reg, &router, NS, &bytes), Err(Error::INVALID));
+        }
         Ok(())
     }
 

@@ -1533,10 +1533,17 @@ The station membership revision is independent of traffic counters, and the
 reply generation is its low 32 bits. Short appends leave the continuation
 unchanged. Linux's station dump selector uses its original newest-first
 wdev registration order, with an explicit WDEV constraining the PHY and
-WDEV/ifindex matching alternatively; a MAC attribute does not filter the
-dump. The pinned OpenWrt backports 7.2 source includes WDEV in station
-replies and permits NAN dumps without a netdev, unlike the older base-kernel
-reference. Single station queries require an exact MAC and a netdev.
+WDEV/ifindex matching alternatively. The deployed OpenWrt 7.2-21 patch
+series adds exact optional unicast MAC filtering: a filtered dump invokes
+the direct original peer lookup, not enumeration, and a missing peer
+completes successfully with no records. Invalid MAC addresses fail EINVAL.
+Unfiltered dumps still use monotonic original peer incarnations. The
+patched scalar STA_INFO nest carries NLA_F_NESTED. The reference includes
+WDEV in station replies and permits NAN dumps without a netdev, unlike the
+older base kernel. Single station queries require an exact MAC and a netdev.
+The fragmented-link flag is supported for non-MLD interfaces (aggregate-only
+as in the C reference); MLD per-link record publication requires a qualified
+peer link snapshot and is explicitly unsupported by the scalar owner.
 
 Regulatory dumps ignore request attributes and enumerate the global domain
 followed by actual private domains in newest-first registration order,
@@ -1547,7 +1554,7 @@ its required domain returns EINVAL. Private domain changes invalidate the
 inventory discovery revision; global changes advance the global owner
 revision.
 
-`scripts/station-reply-parity.sh` extracts the original pinned C station and
+`scripts/station-reply-parity.sh` extracts the patched OpenWrt C station and
 rate encoder paths and compares 18,432 records across scalar validity masks,
 32/64-bit counter validity, PHY rate fields, station and NAN identities,
 alignment, and NEW/DEL commands. The oracle uses qualified bitrate inputs
