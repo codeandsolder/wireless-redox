@@ -288,9 +288,9 @@ pub enum EstimateCase {
     Lt,
     /// Original HT branch.
     Ht,
-    /// Original MT_1 branch.
+    /// Original `MT_1` branch.
     Mt1,
-    /// Original MT_2 branch.
+    /// Original `MT_2` branch.
     Mt2,
 }
 
