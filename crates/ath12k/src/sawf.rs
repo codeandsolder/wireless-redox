@@ -180,8 +180,8 @@ impl Binding {
 pub struct Extras {
     /// Optional maximum rate in qualified class units.
     pub maximum_rate: Option<NonZeroU32>,
-    /// Optional lifetime in milliseconds, independent of the queue-age goal.
-    pub lifetime_ms: Option<NonZeroU32>,
+    /// Optional lifetime in qualified firmware wire units, independent of queue age.
+    pub lifetime_wire: Option<NonZeroU32>,
     /// Optional firmware scheduler priority (0..=127).
     pub priority: Option<u8>,
     /// Maximum loss field in the stock wire's native units.
@@ -251,16 +251,11 @@ impl Class {
         if entry.phase != Phase::Installing {
             return Err(Error::Policy);
         }
-        // Stock PD2 treats index 0 specially and skips explicit TID
-        // assignment. It cannot establish an arbitrary per-TID contract.
-        if id.wire() == 0 {
-            return Err(Error::Unsupported);
-        }
         let targets = entry.desired.targets();
         let minimum_rate = scale_exact(targets.minimum_bps, qualification.units.class_rate_bps)?;
         let maximum_rate = extras.maximum_rate.map_or(u32::MAX, NonZeroU32::get);
         let burst = targets.burst_bytes.map_or(0, NonZeroU32::get);
-        let lifetime = extras.lifetime_ms.map_or(0, NonZeroU32::get);
+        let lifetime = extras.lifetime_wire.map_or(0, NonZeroU32::get);
         if minimum_rate > MAX_RATE
             || extras
                 .maximum_rate
@@ -307,7 +302,7 @@ impl Class {
         self.id
     }
 
-    /// Original classified TID.
+    /// Requested classified TID, not an observed firmware assignment.
     #[must_use = "preserve shared MAC classification"]
     pub const fn tid(self) -> Tid {
         self.tid
@@ -354,9 +349,10 @@ pub enum Delta {
     Subtract,
 }
 
-/// Original relative uplink service command. Keep this value with the
-/// original admitted operation; a retry after uncertain publication could
-/// add or subtract twice. The caller must fence or reconcile instead.
+/// Original relative uplink service command.
+///
+/// Keep this value with the original admitted operation; a retry after
+/// uncertain publication could add or subtract twice. Fence or reconcile instead.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerLatency {
     words: [u32; LATENCY_BYTES / 4],
@@ -408,7 +404,7 @@ impl PeerLatency {
         {
             return Err(Error::Field);
         }
-        let [a, b, c, d, e, f] = binding.route.spec.address;
+        let [mac0, mac1, mac2, mac3, mac4, mac5] = binding.route.spec.address;
         let ac = match Ac::from_tid(entry.flow.tid) {
             Ac::BestEffort => 0,
             Ac::Background => 1,
@@ -428,8 +424,8 @@ impl PeerLatency {
                 binding.route.spec.vif.radio.firmware_pdev,
                 0x0012_0024,
                 0x03ba_0020,
-                u32::from_le_bytes([a, b, c, d]),
-                u32::from_le_bytes([e, f, 0, 0]),
+                u32::from_le_bytes([mac0, mac1, mac2, mac3]),
+                u32::from_le_bytes([mac4, mac5, 0, 0]),
                 interval,
                 burst,
                 delay,
@@ -570,5 +566,97 @@ impl Report {
             return Err(Error::Identity);
         }
         Ok(self.entries[usize::from(entry.flow.tid.get())])
+    }
+}
+
+/// Original firmware queue-index encoding, selected by qualified boot profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueueLayout {
+    /// Queue group in bits 11..14 of the second HTT word.
+    Group,
+    /// Two-bit group and one-bit bank in bits 8..10.
+    Banked,
+}
+
+/// Firmware-observed dynamic MSDU queue mapping (not a service-class receipt).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DynamicMap {
+    peer: u16,
+    /// Original two HTT words, including fields not yet interpreted.
+    pub raw: [u32; 2],
+    /// Original firmware queue type (2 or 3 for service queues).
+    pub queue_type: u8,
+    /// Firmware-assigned TID, which can differ from host classification.
+    pub mapped_tid: Tid,
+    /// Host queue index including the default queue range.
+    pub host_queue: u8,
+}
+
+impl DynamicMap {
+    /// Decode the recovered two-word prefix of HTT T2H 0x2e.
+    ///
+    /// The caller retains any additional firmware payload separately. The
+    /// queue layout is independently qualified for the source boot; neither
+    /// layout can be inferred from a queue number alone.
+    ///
+    /// # Errors
+    /// Truncated prefix, incorrect type, invalid TID or queue group.
+    pub fn parse(layout: QueueLayout, bytes: &[u8]) -> Result<Self, Error> {
+        let (words, _) = bytes.as_chunks::<4>();
+        let [header, info, ..] = words else {
+            return Err(Error::Length);
+        };
+        if header[0] != 0x2e || !matches!(header[1], 2 | 3) {
+            return Err(Error::Report);
+        }
+        let info = u32::from_le_bytes(*info);
+        let host_tid = ((info >> 4) & 0xf) as u8;
+        let mapped_tid = (info & 0xf) as u8;
+        let group = u8::try_from(match layout {
+            QueueLayout::Group => (info >> 11) & 0xf,
+            QueueLayout::Banked => (((info >> 8) & 3) << 1) | ((info >> 10) & 1),
+        })
+        .map_err(|_| Error::Report)?;
+        // The native service queue inventory has sixteen slots, 16..31.
+        // Do not turn default queues or unrepresentable indices into slots.
+        if host_tid >= 8 || mapped_tid >= 8 || !matches!(group, 2 | 3) {
+            return Err(Error::Report);
+        }
+        Ok(Self {
+            peer: u16::from_le_bytes([header[2], header[3]]),
+            raw: [u32::from_le_bytes(*header), info],
+            queue_type: header[1],
+            mapped_tid: Tid::new(mapped_tid).ok_or(Error::Report)?,
+            host_queue: host_tid + group * 8,
+        })
+    }
+
+    /// Bind an observation to its original live peer and shared flow.
+    ///
+    /// The original association owner must have established the selected
+    /// queue layout, correlated the event, and fenced earlier peer epochs.
+    /// The event carries no class ID; it cannot establish one.
+    ///
+    /// # Errors
+    /// Unqualified feature or stale/foreign association.
+    pub fn observe(
+        self,
+        source: BootIdentity,
+        qualification: Qualification,
+        registry: &Registry<'_>,
+        binding: Binding,
+        entry: EntryView,
+    ) -> Result<Self, Error> {
+        if !qualification.queues {
+            return Err(Error::Unsupported);
+        }
+        binding.check(qualification, registry, entry)?;
+        if source != qualification.boot
+            || self.peer != binding.route.peer.peer
+            || self.host_queue % 8 != entry.flow.tid.get()
+        {
+            return Err(Error::Identity);
+        }
+        Ok(self)
     }
 }

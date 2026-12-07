@@ -44,7 +44,7 @@ fn nz(x: u32) -> Test<NonZeroU32> {
 fn id(x: u32) -> Test<ClassId> {
     ClassId::new(nz(x)?).ok_or_else(|| "class".into())
 }
-fn stamp(ticks: u64) -> Stamp {
+const fn stamp(ticks: u64) -> Stamp {
     Stamp {
         clock: Clock {
             domain: ONE,
@@ -154,6 +154,10 @@ fn fixture(test: impl FnOnce(&mut Registry<'_>, &mut Owner, Binding, Operation) 
         interface: vif.incarnation,
         peer: ONE.saturating_add(57),
     };
+    let (mut owner, install) = admit(binding)?;
+    test(&mut registry, &mut owner, binding, install)
+}
+fn admit(binding: Binding) -> Test<(Owner, Operation)> {
     let flow = Flow {
         interface: binding.interface,
         peer: binding.peer,
@@ -194,7 +198,7 @@ fn fixture(test: impl FnOnce(&mut Registry<'_>, &mut Owner, Binding, Operation) 
         },
         stamp(100_000),
     ))?;
-    test(&mut registry, &mut owner, binding, install)
+    Ok((owner, install))
 }
 fn wire(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|x| x.to_le_bytes()).collect()
@@ -214,7 +218,7 @@ fn actual_class_projection_uses_class_index_and_exact_targets_without_rate_boost
             entry(owner, op)?,
             Extras {
                 maximum_rate: Some(nz(3000)?),
-                lifetime_ms: Some(nz(100)?),
+                lifetime_wire: Some(nz(100)?),
                 priority: Some(127),
                 loss: 9,
                 disabled_schedulers: 5,
@@ -280,7 +284,7 @@ fn invalid_units_or_global_parameters_cannot_silently_change_a_contract() -> Tes
                 ..Extras::default()
             },
             Extras {
-                lifetime_ms: Some(nz(10_001)?),
+                lifetime_wire: Some(nz(10_001)?),
                 ..Extras::default()
             },
             Extras {
@@ -307,10 +311,16 @@ fn invalid_units_or_global_parameters_cannot_silently_change_a_contract() -> Tes
             },
             ..original
         };
-        assert_eq!(
-            Class::project(q, registry, binding, default_class, Extras::default()),
-            Err(Error::Unsupported)
-        );
+        let default_projection = check(Class::project(
+            q,
+            registry,
+            binding,
+            default_class,
+            Extras::default(),
+        ))?;
+        let mut default_bytes = [0; 64];
+        check(default_projection.encode(64, &mut default_bytes))?;
+        assert_eq!(&default_bytes[8..12], &[0; 4]);
         let class = check(Class::project(
             q,
             registry,
@@ -584,7 +594,7 @@ fn all_commands_require_original_live_peer_and_independent_qualification() -> Te
 }
 
 #[test]
-fn map_reports_reject_invalid_entries_duplicates_and_partial_words() -> Test {
+fn map_reports_reject_invalid_entries_duplicates_and_partial_words() {
     for invalid in [
         vec![],
         vec![0x2d, 0, 42],
@@ -596,5 +606,62 @@ fn map_reports_reject_invalid_entries_duplicates_and_partial_words() -> Test {
     ] {
         assert!(Report::parse(&invalid).is_err(), "{invalid:?}");
     }
-    Ok(())
+}
+
+#[test]
+fn dynamic_queue_observations_keep_remapped_tid_and_qualified_layout() -> Test {
+    use sawf::{DynamicMap, QueueLayout};
+    fixture(|registry, owner, binding, op| {
+        let q = qualification()?;
+        let original = entry(owner, op)?;
+        let header = 0x002a_022e;
+        // TID 5 host queue, TID 7 firmware queue, group 3.
+        let group = check(DynamicMap::parse(
+            QueueLayout::Group,
+            &wire(&[header, 0x1857]),
+        ))?;
+        assert_eq!(group.host_queue, 29);
+        assert_eq!(group.mapped_tid.get(), 7);
+        assert_eq!(group.queue_type, 2);
+        // A banked queue: two-bit group 1 and bank 1 encode group 3.
+        let banked = check(DynamicMap::parse(
+            QueueLayout::Banked,
+            &wire(&[header, 0x0557]),
+        ))?;
+        assert_eq!(banked.host_queue, 29);
+        assert_eq!(banked.mapped_tid.get(), 7);
+        assert_eq!(
+            banked.observe(BOOT, q, registry, binding, original),
+            Ok(banked)
+        );
+        let other_tid = check(DynamicMap::parse(
+            QueueLayout::Banked,
+            &wire(&[header, 0x0547]),
+        ))?;
+        assert_eq!(
+            other_tid.observe(BOOT, q, registry, binding, original),
+            Err(Error::Identity)
+        );
+        let other_boot = BootIdentity {
+            generation: ONE.saturating_add(1),
+            ..BOOT
+        };
+        assert_eq!(
+            group.observe(other_boot, q, registry, binding, original),
+            Err(Error::Identity)
+        );
+        // Neither the mapping nor its observation admits the contract.
+        assert_eq!(entry(owner, op)?.accepted, None);
+        for words in [
+            vec![header],
+            vec![0x002a_022d, 0x1857],
+            vec![0x002a_012e, 0x1857],
+            vec![header, 0x1887],
+            vec![header, 0x1858],
+            vec![header, 0x2057],
+        ] {
+            assert!(DynamicMap::parse(QueueLayout::Group, &wire(&words)).is_err());
+        }
+        Ok(())
+    })
 }
