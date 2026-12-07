@@ -29,6 +29,68 @@ pub const MAX_FILTERS: usize = 10;
 pub const MAX_IMMEDIATE_IE_LEN: usize = 600;
 /// Maximum complete probe IE body supported by the Wave 7 scheduled-scan interface.
 pub const MAX_PROBE_IE_LEN: usize = 2304;
+/// Immediate scan flags implemented by the native Linux frontend:
+/// cache flush, host-generated random MAC and explicit kHz reporting.
+pub const HOST_FLAGS: u32 = (1 << 1) | (1 << 3) | (1 << 13);
+
+/// Frontend scan capabilities that must agree with the actual installed
+/// producer before the PHY becomes visible. Firmware capability alone
+/// does not establish a userspace operation or a retirement fence.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HostLimits {
+    /// Maximum host SSIDs in the actual immediate scan command.
+    pub ssids: u16,
+    /// Maximum caller-supplied probe information elements.
+    pub ie_bytes: u16,
+    /// Supported nl80211 scan request flags.
+    pub flags: u32,
+}
+
+impl HostLimits {
+    /// Validate the advertised limits against the installed producer and
+    /// boot inventory. Feature numbers follow the pinned nl80211 UAPI.
+    /// Other PHY features are not interpreted here.
+    ///
+    /// # Errors
+    /// Unsupported limits, missing producer, or inconsistent feature bits.
+    pub fn qualify(
+        self,
+        producer: bool,
+        random_mac: bool,
+        features: u32,
+        extended: u64,
+    ) -> Result<(), Error> {
+        // LOW_PRIORITY_SCAN, SCAN_FLUSH, AP_SCAN, SCAN_RANDOM_MAC_ADDR,
+        // SCHED_SCAN_RANDOM_MAC_ADDR, ND_RANDOM_MAC_ADDR.
+        const FEATURE_MASK: u32 = (1 << 6) | (1 << 7) | (1 << 8) | (7 << 29);
+        // SCAN_START_TIME, SET_SCAN_DWELL, SCHED_SCAN_RELATIVE_RSSI,
+        // FILS_MAX_CHANNEL_TIME through the OCE flags, low-span/power/
+        // high-accuracy, random SN, minimal probe content, obsolete
+        // per-band scheduled RSSI, and explicit kHz frequencies.
+        const EXT_MASK: u64 = (1 << 3)
+            | (1 << 5)
+            | (1 << 12)
+            | (15 << 17)
+            | (7 << 22)
+            | (3 << 29)
+            | (1 << 35)
+            | (1 << 47);
+        let expected_features = ((self.flags & (1 << 1)) << 6) | ((self.flags & (1 << 3)) << 26);
+        let expected_extended = ((u64::from(self.flags)) & (1 << 13)) << 34;
+        if usize::from(self.ssids) > MAX_FILTERS
+            || usize::from(self.ie_bytes) > MAX_IMMEDIATE_IE_LEN
+            || self.flags & !HOST_FLAGS != 0
+            || (!producer && (self.ssids != 0 || self.ie_bytes != 0 || self.flags != 0))
+            || (!random_mac && self.flags & (1 << 3) != 0)
+            || features & FEATURE_MASK != expected_features
+            || extended & EXT_MASK != expected_extended
+        {
+            return Err(Error::Geometry);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) const MAX_PAYLOAD: usize = u16::MAX as usize - UNIFIED_HEADER_LEN;
 const FIXED: usize = 4 + 20 + 368 + 136 + 12;
 

@@ -152,6 +152,8 @@ struct sk_buff *wireless_redox_rx_skb_clone_range(struct sk_buff *skb,
 int wireless_redox_rx_skb_chain(struct sk_buff *head, struct sk_buff *part);
 int wireless_redox_rx_skb_rewrite(struct sk_buff *skb, u32 offset, u32 bytes,
                                   const u8 *header);
+int wireless_redox_rx_skb_destination(struct sk_buff *skb, const u8 *destination);
+int wireless_redox_rx_skb_payload(const struct sk_buff *skb, u8 *output, u32 bytes);
 int wireless_redox_rx_skb_enqueue(struct sk_buff *skb, struct net_device *dev,
                                   bool checksum_verified);
 
@@ -222,6 +224,28 @@ int wireless_redox_rx_skb_rewrite(struct sk_buff *skb, u32 offset, u32 bytes,
 	return 0;
 }
 
+/* Only the exceptional control-port Ethernet path needs header mutation. */
+int wireless_redox_rx_skb_destination(struct sk_buff *skb, const u8 *destination)
+{
+	int ret;
+
+	if (skb->len < ETH_HLEN || skb_shared(skb))
+		return -EINVAL;
+	ret = skb_ensure_writable(skb, ETH_HLEN);
+	if (ret)
+		return ret;
+	memcpy(skb->data, destination, ETH_ALEN);
+	return 0;
+}
+
+/* Encode the exact nonlinear payload directly into the netlink attribute. */
+int wireless_redox_rx_skb_payload(const struct sk_buff *skb, u8 *output, u32 bytes)
+{
+	if (skb->len < ETH_HLEN || bytes != skb->len - ETH_HLEN || bytes > INT_MAX)
+		return -EINVAL;
+	return skb_copy_bits(skb, ETH_HLEN, output, bytes);
+}
+
 /* The MT7925 RX workers run in process context, not NAPI softirq. */
 int wireless_redox_rx_skb_enqueue(struct sk_buff *skb, struct net_device *dev,
                                   bool checksum_verified)
@@ -258,6 +282,35 @@ struct sk_buff *wireless_redox_host_control_skb(const u8 *header,
 int wireless_redox_host_skb_header(const struct sk_buff *packet, u8 *header)
 {
 	return skb_copy_bits(packet, 0, header, ETH_HLEN);
+}
+
+/* Capture original skb facts before the consuming preparation can push
+ * accelerated VLAN metadata into the Ethernet payload. No WMM/DSCP
+ * policy belongs in this helper.
+ */
+struct redox_priority_facts {
+	u32 priority;
+	u16 protocol;
+	u8 vlan_pcp;
+	u8 length;
+	u8 header[40];
+};
+
+void wireless_redox_host_skb_priority(const struct sk_buff *packet,
+				     struct redox_priority_facts *facts);
+void wireless_redox_host_skb_priority(const struct sk_buff *packet,
+				     struct redox_priority_facts *facts)
+{
+	unsigned int len = packet->len > ETH_HLEN ?
+		min_t(unsigned int, packet->len - ETH_HLEN, sizeof(facts->header)) : 0;
+
+	memset(facts, 0, sizeof(*facts));
+	facts->priority = packet->priority;
+	facts->protocol = ntohs(packet->protocol);
+	facts->vlan_pcp = skb_vlan_tag_present(packet) ?
+		(skb_vlan_tag_get(packet) & VLAN_PRIO_MASK) >> VLAN_PRIO_SHIFT : U8_MAX;
+	if (len && !skb_copy_bits(packet, ETH_HLEN, facts->header, len))
+		facts->length = len;
 }
 
 u32 wireless_redox_skb_length(const struct sk_buff *packet);

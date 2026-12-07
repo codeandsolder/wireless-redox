@@ -31,6 +31,8 @@ pub mod lifecycle;
 pub mod mac_rx;
 pub mod mac_tx;
 pub mod mac_txs;
+pub mod management_rx;
+pub mod management_tx;
 pub mod mcu;
 pub mod mmio;
 pub mod offchannel;

@@ -239,6 +239,44 @@ fn invalid_report_and_publication_rollback() -> Result<(), Error> {
 }
 
 #[test]
+fn rejected_cleanup_keeps_exact_owner_until_fenced_retry() -> Result<(), Error> {
+    let key = station(2, 1, 3)?;
+    let mut pool = pool::<2>(key)?;
+    let ticket = pool.reserve()?;
+    let waiter = pool.reserve()?;
+    pool.publish(ticket)?;
+    pool.publish(waiter)?;
+    assert_eq!(
+        pool.retire(waiter, 21, 100)
+            .map_err(|failure| failure.reason)?,
+        None
+    );
+
+    // A native cancellation that was thought unpublished encounters a
+    // published PID. The caller must retain the CPU owner and its ticket.
+    assert_eq!(pool.cancel_unpublished(ticket), Err(Error::State));
+    assert_eq!(pool.pressure().live, 2);
+    assert_eq!(pool.cancel_after_fence(ticket), Err(Error::State));
+    assert_eq!(
+        pool.report(key.epoch, wire(ticket, false), 101),
+        Observation::Stored
+    );
+    pool.close();
+    assert_eq!(pool.reserve(), Err(Error::Closed));
+    assert_eq!(pool.reopen_quiesced(), Err(Error::Busy));
+    // The device fence permits cancellation without inventing a report,
+    // including when a firmware report arrived during the failed cleanup.
+    pool.cancel_after_fence(ticket)?;
+    assert_eq!(pool.cancel_after_fence(ticket), Err(Error::Stale));
+    assert_eq!(pool.pressure().live, 1);
+    let canceled = pool.drain_one_after_fence()?.ok_or(Error::State)?;
+    assert_eq!(canceled.owner, 21);
+    assert_eq!(canceled.outcome, Outcome::Canceled);
+    pool.finish_after_fence()?;
+    Ok(())
+}
+
+#[test]
 fn fence_closes_admission_and_drains_only_cpu_owners() -> Result<(), Error> {
     let key = station(7, 1, 9)?;
     let mut pool = pool::<4>(key)?;

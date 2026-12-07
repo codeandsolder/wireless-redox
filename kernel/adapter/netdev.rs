@@ -72,8 +72,8 @@ pub(crate) enum Submission {
     Retry(HostSkb),
 }
 
-/// Process-context native TX submission. Accepted means the native owner
-/// accepted publication, not an ACK or hardware completion.
+/// Process-context native TX submission. Accepted means the original packet
+/// transferred into native TX ownership, not a doorbell, ACK or completion.
 ///
 /// # Safety
 /// submit must never acquire RTNL, wiphy mutex or the endpoint transition

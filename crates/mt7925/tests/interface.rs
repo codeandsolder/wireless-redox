@@ -207,6 +207,48 @@ fn unacknowledged_or_foreign_station_cannot_attach() -> Result<(), String> {
     Ok(())
 }
 
+fn check_failed_install(
+    registry: &mut Registry,
+    station: wireless_mt7925::status::Station,
+    alias: wireless_mt7925::status::Station,
+    outcome: Outcome,
+) -> Result<(), String> {
+    use wireless_mt7925::station::Error as StationError;
+    match outcome {
+        Outcome::Unpublished => {
+            // Definite pre-publication rollback permits reuse,
+            // but the replacement is a different incarnation.
+            check(registry.cancel(alias))?;
+            check(registry.cancel(station))?;
+            let replacement = check(registry.reserve_interface())?;
+            assert_eq!(replacement.wlan, station.wlan);
+            assert_ne!(replacement, station);
+            assert_eq!(registry.record(station), Err(StationError::Stale));
+            Ok(())
+        }
+        Outcome::Failed => {
+            // An acknowledged/ambiguous prefix still owns the
+            // original WCIDs. Neither cancellation nor a fictitious
+            // host-only fence may recycle them.
+            assert_eq!(registry.cancel(station), Err(StationError::Phase));
+            assert_eq!(registry.cancel(alias), Err(StationError::Phase));
+            assert_eq!(
+                registry.release_after_fence(station),
+                Err(StationError::Phase)
+            );
+            assert_eq!(
+                registry.release_after_fence(alias),
+                Err(StationError::Phase)
+            );
+            let replacement = check(registry.reserve_interface())?;
+            assert_ne!(replacement.wlan, station.wlan);
+            assert_ne!(replacement.wlan, alias.wlan);
+            Ok(())
+        }
+        Outcome::Accepted => Err("expected a failed installation".into()),
+    }
+}
+
 #[test]
 fn grouped_broadcast_install_and_remove_share_one_outcome() -> Result<(), String> {
     use wireless_mt7925::station::Error as StationError;
@@ -248,6 +290,7 @@ fn grouped_broadcast_install_and_remove_share_one_outcome() -> Result<(), String
             assert_eq!(check(registry.record(station))?.phase, phase);
             assert_eq!(check(registry.record(alias))?.phase, phase);
             if install != Outcome::Accepted {
+                check_failed_install(&mut registry, station, alias, install)?;
                 continue;
             }
             assert!(registry.activate(alias).is_err());

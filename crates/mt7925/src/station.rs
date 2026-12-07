@@ -42,6 +42,8 @@ pub enum Kind {
         peer: NonZeroU64,
         /// Negotiated IEEE link ID.
         link: u8,
+        /// Original shared inventory link lifetime (not the hardware WCID lifetime).
+        lifetime: NonZeroU64,
     },
 }
 
@@ -369,8 +371,9 @@ impl Registry {
         interface: Station,
         peer: NonZeroU64,
         link: u8,
+        lifetime: NonZeroU64,
     ) -> Result<Station, Error> {
-        if link >= 16 {
+        if usize::from(link) >= wireless_mac80211::mlme::topology::LINK_COUNT {
             return Err(Error::Geometry);
         }
         let owner = self.record(interface)?;
@@ -381,7 +384,7 @@ impl Registry {
             return Err(Error::Phase);
         }
         if self.records.iter().flatten().any(
-            |r| matches!(r.kind, Kind::Peer { peer: p, link: l, .. } if p == peer && l == link),
+            |r| matches!(r.kind, Kind::Peer { peer: p, link: l, lifetime: original, .. } if (p == peer && l == link) || original == lifetime),
         ) {
             return Err(Error::Duplicate);
         }
@@ -389,6 +392,7 @@ impl Registry {
             interface,
             peer,
             link,
+            lifetime,
         })
     }
 
@@ -641,13 +645,16 @@ impl Registry {
         }
         if operation == Operation::Remove
             && let Kind::Peer {
-                interface, peer, ..
+                interface,
+                peer,
+                lifetime,
+                ..
             } = record.kind
             && self.record(interface)?.data_key.is_some_and(|key| {
                 key.scope
                     == Scope::Group {
                         peer,
-                        link: station.incarnation,
+                        link: lifetime,
                     }
             })
         {

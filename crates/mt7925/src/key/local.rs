@@ -2,7 +2,7 @@
 //! Local transmit group-key ownership tied to an exact interface lifetime.
 
 use core::ops::DerefMut;
-use wireless_mac80211::rx_security::{Identity, Keys, Scope};
+use wireless_mac80211::rx_security::{Identity, KeyEpoch, Keys, Scope};
 
 use crate::{
     station::{Kind, Phase, Registry},
@@ -24,9 +24,20 @@ pub const fn scope(interface: Station) -> Scope {
 /// A single current hardware data-key identity, if fully programmed.
 #[must_use = "admit only the exact live hardware data key"]
 pub fn live<M>(keys: &Keys<M>) -> Option<Identity> {
-    let mut keys = (0..4).filter_map(|index| keys.live(index));
-    let identity = keys.next()?;
-    keys.next().is_none().then_some(identity)
+    live_epoch(keys).map(KeyEpoch::identity)
+}
+
+/// The exact programming epoch of the only usable hardware data key.
+/// Reprogramming retained material changes this value even when Identity
+/// remains the same.
+#[must_use = "bind physical publication to the live programming epoch"]
+pub fn live_epoch<M>(keys: &Keys<M>) -> Option<KeyEpoch> {
+    if !keys.stable() || keys.receive_only() || keys.software_tx() {
+        return None;
+    }
+    let mut epochs = (0..4).filter_map(|index| keys.epoch(index));
+    let epoch = epochs.next()?;
+    epochs.next().is_none().then_some(epoch)
 }
 
 /// Original interface-owned transmit group table. A checked-out table
@@ -101,6 +112,15 @@ impl<K> Group<K> {
         K: DerefMut<Target = Keys<M>>,
     {
         live(self.table.as_deref()?)
+    }
+
+    /// Current exact programming epoch for physical group TX.
+    #[must_use = "reject deferred group TX after reprogramming"]
+    pub fn current_epoch<M>(&self) -> Option<KeyEpoch>
+    where
+        K: DerefMut<Target = Keys<M>>,
+    {
+        live_epoch(self.table.as_deref()?)
     }
 
     /// Transfer the exact table after closing the interface and all peers.

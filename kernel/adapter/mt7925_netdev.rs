@@ -5,7 +5,7 @@
 
 use kernel::{prelude::*, sync::Arc};
 use wireless_cfg80211::endpoint::Activation;
-use wireless_mac80211::rx_security::Identity;
+use wireless_mac80211::rx_security::KeyEpoch;
 use wireless_mt7925::{
     descriptor::TX_POINTER_SEGMENTS,
     mac_tx::{Format, Request},
@@ -16,7 +16,7 @@ use wireless_mt7925::{
 use super::{
     host_skb::HostSkb,
     mt7925_driver::{Frontend, Live, Port},
-    mt7925_mac::Packet,
+    mt7925_mac::PacketStorage,
     mt7925_status::ReportPolicy,
     netdev::{Submission, Transmit},
     streaming::CpuPacket,
@@ -27,7 +27,7 @@ use super::{
 pub(crate) struct Selection<T> {
     pub(crate) station: Station,
     pub(crate) request: Request,
-    pub(crate) key: Option<Identity>,
+    pub(crate) key: Option<KeyEpoch>,
     pub(crate) grants: Arc<KVVec<Grant>>,
     pub(crate) account: T,
 }
@@ -79,7 +79,10 @@ impl<P: Frontend, S: Selector<P>> NativeTx<P, S> {
         }
         let mut fragments: [Option<CpuPacket>; TX_POINTER_SEGMENTS] = Default::default();
         fragments[0] = Some(packet);
-        let packet = Packet::new(
+        let Ok(storage) = PacketStorage::allocate() else {
+            return Submission::Dropped;
+        };
+        let packet = storage.initialize(
             selection.request,
             selection.station,
             fragments,
@@ -90,13 +93,14 @@ impl<P: Frontend, S: Selector<P>> NativeTx<P, S> {
             ReportPolicy::Untracked,
             selection.key,
             &selection.grants,
+            |_, _| Ok(()),
         ) {
             if failure.packet.is_none() {
                 live.netdev_fault();
             }
             return Submission::Dropped;
         }
-        match live.publish_tx() {
+        match live.publish_tx(&mut ()) {
             Ok(1) => Submission::Accepted,
             Err(_) => {
                 // cancel_tx only works on a definite pre-doorbell failure.
@@ -126,3 +130,6 @@ unsafe impl<P: Frontend, S: Selector<P>> Transmit for NativeTx<P, S> {
             .unwrap_or(Submission::Dropped)
     }
 }
+
+#[path = "mt7925_netdev/scheduled.rs"]
+pub(crate) mod scheduled;

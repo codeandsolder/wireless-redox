@@ -46,6 +46,7 @@ const LINK: Link = Link {
     },
     peer: NonZeroU64::MIN,
     id: 0,
+    lifetime: NonZeroU64::MIN.saturating_add(100),
     revision: NonZeroU64::MIN,
     addresses: Context {
         local: LOCAL,
@@ -328,7 +329,8 @@ fn station_wide_reorder_precedes_replay_and_rejects_stale_link_and_key() -> Resu
     // A second link has a distinct WCID incarnation, but shares pairwise replay
     // and the Block Ack window. Use the same on-wire addresses for this fixture.
     let mut second = LINK;
-    second.station.incarnation = NonZeroU64::new(2).ok_or("link incarnation")?;
+    second.station.incarnation = NonZeroU64::new(2).ok_or("WCID incarnation")?;
+    second.lifetime = LINK.lifetime.saturating_add(1);
     second.id = 1;
     let b = b.part(second, POLICY, &tables)?;
     assert_eq!(a.binding.block_ack_domain(), b.binding.block_ack_domain());
@@ -561,7 +563,7 @@ fn translated_frame_roles_port_and_group_key_scope() -> Result<(), String> {
     let pairwise_id = install(&mut pairwise, Algorithm::Ccmp128, 0)?;
     let group_scope = Scope::Group {
         peer: LINK.peer,
-        link: LINK.station.incarnation,
+        link: LINK.lifetime,
     };
     let mut group = Keys::new(group_scope, true);
     let group_id = install(&mut group, Algorithm::Ccmp128, 1)?;
@@ -924,7 +926,7 @@ fn attach(peer: &mut NativePeer<'_>, link: Link) -> Result<Link, String> {
         Box::new(Keys::new(
             Scope::Group {
                 peer: link.peer,
-                link: link.station.incarnation,
+                link: link.lifetime,
             },
             true,
         )),
@@ -935,7 +937,8 @@ fn attach(peer: &mut NativePeer<'_>, link: Link) -> Result<Link, String> {
 fn second_link() -> Result<Link, String> {
     let mut second = LINK;
     second.station.wlan += 1;
-    second.station.incarnation = NonZeroU64::new(2).ok_or("link incarnation")?;
+    second.station.incarnation = NonZeroU64::new(2).ok_or("WCID incarnation")?;
+    second.lifetime = LINK.lifetime.saturating_add(1);
     second.id = 1;
     Ok(second)
 }
@@ -1117,7 +1120,7 @@ fn key_checkout_preserves_scope_and_blocks_only_the_affected_links() -> Result<(
     check(owner.close(second.station))?;
     let group = Scope::Group {
         peer: second.peer,
-        link: second.station.incarnation,
+        link: second.lifetime,
     };
     let mut lease = check(owner.take_key(group))?;
     assert_eq!(lease.scope(), group);

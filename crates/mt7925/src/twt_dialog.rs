@@ -335,12 +335,16 @@ impl Binding {
         let Kind::Peer {
             interface,
             peer: peer_id,
+            lifetime,
             ..
         } = peer_record.kind
         else {
             return Err(Error::Target);
         };
-        if scope.peer != Some(peer_id) || peer_record.phase != Phase::Active {
+        if scope.peer != Some(peer_id)
+            || scope.link != Some(lifetime)
+            || peer_record.phase != Phase::Active
+        {
             return Err(Error::Stale);
         }
         let (parent, bss) = registry.interface(peer).map_err(|_| Error::Stale)?;

@@ -27,8 +27,11 @@ pub use regulatory::{
 const NEST: u16 = 1 << 15;
 
 impl From<WireError> for Error {
-    fn from(_: WireError) -> Self {
-        Self::MESSAGE_SIZE
+    fn from(error: WireError) -> Self {
+        match error {
+            WireError::Payload => Self::PROTOCOL,
+            WireError::ShortOutput | WireError::AttributeLength => Self::MESSAGE_SIZE,
+        }
     }
 }
 
@@ -391,6 +394,92 @@ impl Dump {
     }
 }
 
+/// Inline set of flag-valued frequency attributes.
+///
+/// Value-bearing
+/// attributes cannot enter this set; they have typed fields in Frequency.
+/// This permits a real per-channel regulatory view without leaking a
+/// static allocation or storing a reference into its own owner.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FrequencyFlags(u64);
+
+impl FrequencyFlags {
+    /// Channel is disabled.
+    pub const DISABLED: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_DISABLED);
+    /// Initiating radiation is prohibited.
+    pub const NO_IR: Self = Self((1 << u::NL80211_FREQUENCY_ATTR_NO_IR) | (1 << 4));
+    /// Radar detection is required.
+    pub const RADAR: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_RADAR);
+    /// No lower HT40 extension.
+    pub const NO_HT40_MINUS: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_NO_HT40_MINUS);
+    /// No upper HT40 extension.
+    pub const NO_HT40_PLUS: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_NO_HT40_PLUS);
+    /// No 80 MHz operation.
+    pub const NO_80: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_NO_80MHZ);
+    /// No 160 MHz operation.
+    pub const NO_160: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_NO_160MHZ);
+    /// Indoor operation only.
+    pub const INDOOR_ONLY: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_INDOOR_ONLY);
+    /// Concurrent initiating radiation permitted.
+    pub const IR_CONCURRENT: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_IR_CONCURRENT);
+    /// No 20 MHz operation.
+    pub const NO_20: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_NO_20MHZ);
+    /// No 10 MHz operation.
+    pub const NO_10: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_NO_10MHZ);
+    /// HE prohibited.
+    pub const NO_HE: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_NO_HE);
+    /// Supported S1G widths.
+    pub const MHZ1: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_1MHZ);
+    /// Supported S1G widths.
+    pub const MHZ2: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_2MHZ);
+    /// Supported S1G widths.
+    pub const MHZ4: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_4MHZ);
+    /// Supported S1G widths.
+    pub const MHZ8: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_8MHZ);
+    /// Supported S1G widths.
+    pub const MHZ16: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_16MHZ);
+    /// No 320 MHz operation.
+    pub const NO_320: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_NO_320MHZ);
+    /// EHT prohibited.
+    pub const NO_EHT: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_NO_EHT);
+    /// Concurrent DFS operation.
+    pub const DFS_CONCURRENT: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_DFS_CONCURRENT);
+    /// VLP client prohibited.
+    pub const NO_VLP_CLIENT: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_NO_6GHZ_VLP_CLIENT);
+    /// AFC client prohibited.
+    pub const NO_AFC_CLIENT: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_NO_6GHZ_AFC_CLIENT);
+    /// Monitor operation permitted.
+    pub const CAN_MONITOR: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_CAN_MONITOR);
+    /// VLP AP operation permitted.
+    pub const ALLOW_VLP_AP: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_ALLOW_6GHZ_VLP_AP);
+    /// 20 MHz activity permitted.
+    pub const ALLOW_20_ACTIVITY: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_ALLOW_20MHZ_ACTIVITY);
+    /// No 4 MHz operation.
+    pub const NO_4: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_NO_4MHZ);
+    /// No 8 MHz operation.
+    pub const NO_8: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_NO_8MHZ);
+    /// No 16 MHz operation.
+    pub const NO_16: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_NO_16MHZ);
+    /// No S1G primary.
+    pub const S1G_NO_PRIMARY: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_S1G_NO_PRIMARY);
+    /// UHR prohibited.
+    pub const NO_UHR: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_NO_UHR);
+
+    /// Empty flag set.
+    pub const EMPTY: Self = Self(0);
+
+    /// Combine independently qualified restrictions and capabilities.
+    #[must_use = "retain the combined frequency flags"]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Iterate over the exact flag attribute identifiers in wire order.
+    pub fn attributes(self) -> impl Iterator<Item = u16> {
+        (1..=u::NL80211_FREQUENCY_ATTR_MAX).filter(move |&i| self.0 & (1 << i) != 0)
+    }
+}
+
 /// Qualified rate and channel views for wiphy capability dumps.
 #[derive(Clone, Copy, Debug)]
 pub struct Frequency {
@@ -399,7 +488,9 @@ pub struct Frequency {
     /// Effective maximum TX power mBm.
     pub power: i32,
     /// Flag attribute IDs from the qualified regulatory profile.
-    pub flags: &'static [u16],
+    pub flags: FrequencyFlags,
+    /// Qualified maximum EIRP density in dBm/MHz, if available.
+    pub psd_dbm_mhz: Option<i8>,
     /// DFS state, if radar-controlled.
     pub dfs_state: Option<u32>,
     /// CAC time in milliseconds.
@@ -513,7 +604,10 @@ fn band(
                     |entry| {
                         entry.u32(u::NL80211_FREQUENCY_ATTR_FREQ, f.khz / 1000)?;
                         entry.u32(u::NL80211_FREQUENCY_ATTR_OFFSET, f.khz % 1000)?;
-                        for &flag in f.flags {
+                        if let Some(psd) = f.psd_dbm_mhz {
+                            entry.push(u::NL80211_FREQUENCY_ATTR_PSD, &psd.to_ne_bytes())?;
+                        }
+                        for flag in f.flags.attributes() {
                             entry.flag(flag)?;
                         }
                         entry.push(
@@ -874,34 +968,34 @@ impl ScanInfo<'_> {
         };
         let length = message(output, command, |a| {
             identity(a, self.interface, align64)?;
-            if !self.ssids.is_empty() {
-                a.nest(u::NL80211_ATTR_SCAN_SSIDS, |list| {
-                    for (i, ssid) in self.ssids.iter().enumerate() {
-                        list.push(
-                            u16::try_from(i + 1).map_err(|_| WireError::AttributeLength)?,
-                            ssid,
-                        )?;
-                    }
-                    Ok(())
-                })?;
-            }
-            if !self.frequencies.is_empty() {
-                let khz = self.frequencies.iter().any(|f| f % 1000 != 0);
-                let kind = if khz {
-                    u::NL80211_ATTR_SCAN_FREQ_KHZ
-                } else {
-                    u::NL80211_ATTR_SCAN_FREQUENCIES
-                };
-                a.nest(kind, |list| {
-                    for (i, &frequency) in self.frequencies.iter().enumerate() {
-                        list.u32(
-                            u16::try_from(i + 1).map_err(|_| WireError::AttributeLength)?,
-                            if khz { frequency } else { frequency / 1000 },
-                        )?;
-                    }
-                    Ok(())
-                })?;
-            }
+            // The Linux nl80211_add_scan_req ABI uses zero-based child
+            // attributes and emits the SSID nest even for passive scans.
+            a.nest(u::NL80211_ATTR_SCAN_SSIDS, |list| {
+                for (i, ssid) in self.ssids.iter().enumerate() {
+                    list.push(
+                        u16::try_from(i).map_err(|_| WireError::AttributeLength)?,
+                        ssid,
+                    )?;
+                }
+                Ok(())
+            })?;
+            // FREQ_KHZ is a request flag, not an inference from channel
+            // geometry. The modern kHz nest alone sets NLA_F_NESTED.
+            let khz = self.flags & (1 << 13) != 0;
+            let kind = if khz {
+                u::NL80211_ATTR_SCAN_FREQ_KHZ | NEST
+            } else {
+                u::NL80211_ATTR_SCAN_FREQUENCIES
+            };
+            a.nest(kind, |list| {
+                for (i, &frequency) in self.frequencies.iter().enumerate() {
+                    list.u32(
+                        u16::try_from(i).map_err(|_| WireError::AttributeLength)?,
+                        if khz { frequency } else { frequency / 1000 },
+                    )?;
+                }
+                Ok(())
+            })?;
             if !self.ies.is_empty() {
                 a.push(u::NL80211_ATTR_IE, self.ies)?;
             }

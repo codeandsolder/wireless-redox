@@ -954,6 +954,29 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         }
     }
 
+    /// Resolve an exact retained terminal destination, including a closing
+    /// interface or PHY. This is not new command or packet admission.
+    /// The caller holds the original terminal owner through delivery and
+    /// joins it before unregistering the Linux endpoint.
+    ///
+    /// # Errors
+    /// Foreign namespace, hidden unregistered reservation or retired identity.
+    pub fn terminal_interface(
+        &self,
+        namespace: Namespace,
+        id: InterfaceId,
+    ) -> Result<InterfaceView, Error> {
+        let wiphy = self.wiphy(id.wiphy)?;
+        let interface = self.interface(id)?;
+        if wiphy.namespace != namespace
+            || wiphy.phase == Phase::Reserved
+            || interface.phase == Phase::Reserved
+        {
+            return Err(Error::NotFound);
+        }
+        Ok(self.view(interface))
+    }
+
     /// Resolve a live interface in the supplied namespace. Wiphy alone is not
     /// an interface selector; conflicting attributes never select an owner.
     /// # Errors

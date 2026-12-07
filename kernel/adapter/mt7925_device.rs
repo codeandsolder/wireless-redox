@@ -33,6 +33,37 @@ use super::{
     mt7925_tx::{Queue, TokenSlots, TxFreeSink, TxService},
 };
 
+/// Join the native hardware authority with the shared scheduler's exact
+/// original account. Validation collects receipts without arming them;
+/// the batch hook runs once, before any native token/PID publication.
+struct AccountPublication<'a, U, V> {
+    upper: &'a mut U,
+    validate_native: V,
+}
+
+impl<T, U, V> tx::Publication<Mapped<T>, Error> for AccountPublication<'_, U, V>
+where
+    U: tx::Publication<T, Error>,
+    V: FnMut(&Mapped<T>) -> Result,
+{
+    fn validate(&mut self, owner: &Mapped<T>) -> Result {
+        (self.validate_native)(owner)?;
+        self.upper.validate(owner.account())
+    }
+
+    fn arm_batch(&mut self) -> Result {
+        self.upper.arm_batch()
+    }
+
+    fn arm(&mut self, owner: &Mapped<T>) -> Result {
+        self.upper.arm(owner.account())
+    }
+
+    fn rollback(&mut self, owner: &Mapped<T>) -> Result {
+        self.upper.rollback(owner.account())
+    }
+}
+
 type Status<T, C> = Arc<StatusService<T, C>>;
 type Tx<T, C> = Arc<TxService<Mapped<T>, Status<T, C>>>;
 type Rx<T, C, D> = Receiver<Arc<Association<T, C, D>>>;
@@ -288,6 +319,13 @@ where
     S: ReceiveSink + Send + 'static,
     F: Recovery,
 {
+    pub(super) fn netdev_capacity(&self) -> Result<usize> {
+        if !self.context.rf_allowed() {
+            return Err(EBUSY);
+        }
+        self.tx.netdev_capacity()
+    }
+
     pub(super) fn netdev_credit(&self) -> Result<bool> {
         if !self.context.rf_allowed() {
             return Err(EBUSY);
@@ -337,13 +375,15 @@ where
         &self,
         packet: Packet<T>,
         policy: ReportPolicy,
-        key: Option<wireless_mac80211::rx_security::Identity>,
+        key: Option<wireless_mac80211::rx_security::KeyEpoch>,
         grants: &[tx_admission::Grant],
+        mut qualify: impl FnMut(tx_admission::Waveform, wireless_mt7925::regulatory::Permit) -> Result,
     ) -> core::result::Result<token::Ticket, SubmitFailure<T>> {
         let result = self.stations.serialize_tx(|| {
             self.association.with_tx(|peer| {
                 self.stations.encode(|registry| {
-                    let authority = self.authorize_tx(registry, &packet, key, grants, peer);
+                    let authority =
+                        self.authorize_tx(registry, &packet, key, grants, peer, &mut qualify);
                     match authority {
                         Ok(authority) => self.tx.stage_mac(
                             self.context.resources.device(),
@@ -374,9 +414,13 @@ where
         &self,
         registry: &wireless_mt7925::station::Registry,
         packet: &Packet<T>,
-        key: Option<wireless_mac80211::rx_security::Identity>,
+        key: Option<wireless_mac80211::rx_security::KeyEpoch>,
         grants: &[tx_admission::Grant],
         peer: &mut dyn FnMut(Station) -> Option<tx_admission::OwnerContext>,
+        qualify: &mut dyn FnMut(
+            tx_admission::Waveform,
+            wireless_mt7925::regulatory::Permit,
+        ) -> Result,
     ) -> core::result::Result<tx_admission::Authority, tx_admission::Error> {
         if !self.context.ready_for(packet.station.epoch) || !self.context.home_tx_allowed() {
             return Err(tx_admission::Error::OffChannel);
@@ -394,7 +438,14 @@ where
                     },
                     bytes,
                     peer,
-                    |channel, usage, phy| self.context.permit(channel, usage, phy),
+                    |waveform| {
+                        let permit =
+                            self.context
+                                .permit(waveform.channel, waveform.usage, waveform.phy)?;
+                        qualify(waveform, permit)
+                            .map_err(|_| wireless_mt7925::regulatory::Error::Denied)?;
+                        Ok(permit)
+                    },
                 )
             })
             .and_then(core::convert::identity)
@@ -404,7 +455,10 @@ where
     /// station registry remain serialized through the producer write.
     /// A stale owner leaves the entire batch unpublished for cancellation.
     #[inline(never)]
-    pub(crate) fn publish_tx(&self) -> core::result::Result<usize, tx::Error<Error>> {
+    pub(crate) fn publish_tx(
+        &self,
+        upper: &mut impl tx::Publication<T, Error>,
+    ) -> core::result::Result<usize, tx::Error<Error>> {
         self.stations.serialize_tx(|| {
             self.association.with_tx(|peer| {
                 self.stations.encode(|registry| {
@@ -412,11 +466,15 @@ where
                     {
                         return Err(tx::Error::Publication(EBUSY));
                     }
-                    self.tx.publish_checked(|owner| {
-                        owner
-                            .authority()
-                            .check(registry, self.context.regulatory(), &mut *peer)
-                            .map_err(|_| EACCES)
+                    self.tx.publish_checked(&mut AccountPublication {
+                        upper,
+                        validate_native: |owner: &Mapped<T>| {
+                            owner
+                                .authority()
+                                .ok_or(EIO)?
+                                .check(registry, self.context.regulatory(), &mut *peer)
+                                .map_err(|_| EACCES)
+                        },
                     })
                 })
             })

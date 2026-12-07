@@ -32,6 +32,7 @@ use wireless_cfg80211::{
 };
 use wireless_ieee80211::{
     msdu::{Ethernet, LinearEthernet},
+    scatter::{Cursor, Span},
     sequence::Sequence,
 };
 use wireless_mac80211::{
@@ -84,13 +85,25 @@ pub(crate) struct ControlFrame {
 }
 
 impl ControlFrame {
-    fn encode(rx: ControlRx<'_>, align64: bool) -> core::result::Result<Self, DeliveryError> {
+    fn encode(
+        rx: ControlRx,
+        payload: Span<'_>,
+        align64: bool,
+    ) -> core::result::Result<Self, DeliveryError> {
         // Fixed identity, MAC, protocol, flags and alignment consume
         // less than 128 bytes, including final NLA padding.
-        let capacity = rx.frame.payload.len().checked_add(128).ok_or(EOVERFLOW)?;
+        let capacity = payload.len().checked_add(128).ok_or(EOVERFLOW)?;
         let mut output = KVec::with_capacity(capacity, GFP_ATOMIC).map_err(|_| ENOMEM)?;
         output.resize(capacity, 0, GFP_ATOMIC).map_err(|_| ENOMEM)?;
-        let event = rx.event(Encoding::new(&mut output, 0, align64))?;
+        let event = rx.event(
+            Encoding::new(&mut output, 0, align64),
+            payload.len(),
+            |out| {
+                payload
+                    .copy_to(out)
+                    .map_err(|_| wireless_cfg80211::nl80211::Error::Payload)
+            },
+        )?;
         Ok(Self { event, output })
     }
 }
@@ -146,20 +159,24 @@ impl Destination<'_> {
         }
     }
 
-    fn select<'a>(
+    fn select(
         &self,
-        frame: Ethernet<'a>,
+        frame: Ethernet<'_>,
         protected: bool,
-    ) -> core::result::Result<control_port::Delivery<'a>, DeliveryError> {
+    ) -> core::result::Result<control_port::Delivery, DeliveryError> {
         match self {
             Self::ApEthernet { .. } => Ok(control_port::Delivery::Ethernet(frame.header)),
-            Self::Station { scope, .. } => Ok(scope.deliver(frame, protected)?),
+            Self::Station { scope, .. } => Ok(scope.deliver(frame.header, protected)?),
         }
     }
 
-    fn netlink(&self, rx: ControlRx<'_>) -> core::result::Result<ControlFrame, DeliveryError> {
+    fn netlink(
+        &self,
+        rx: ControlRx,
+        payload: Span<'_>,
+    ) -> core::result::Result<ControlFrame, DeliveryError> {
         match self {
-            Self::Station { align64, .. } => ControlFrame::encode(rx, *align64),
+            Self::Station { align64, .. } => ControlFrame::encode(rx, payload, *align64),
             Self::ApEthernet { .. } => Err(EINVAL.into()),
         }
     }
@@ -461,7 +478,7 @@ impl Returned {
             let header = match destination.select(frame, protected)? {
                 control_port::Delivery::Ethernet(header) => header,
                 control_port::Delivery::Netlink(rx) => {
-                    let output = destination.netlink(rx)?;
+                    let output = destination.netlink(rx, frame.payload)?;
                     return Ok(ReassembledBatch {
                         route: admitted.route,
                         admitted: admitted.admitted,
@@ -736,7 +753,7 @@ fn stage_received<'a>(
                             build_frame(&packet.packet, Ethernet { header, ..frame }, checksum)?,
                         ),
                         control_port::Delivery::Netlink(rx) => {
-                            Delivery::Netlink(destination.netlink(rx)?)
+                            Delivery::Netlink(destination.netlink(rx, frame.payload)?)
                         }
                     };
                     frames.push(frame, GFP_ATOMIC).map_err(|_| ENOMEM)?;

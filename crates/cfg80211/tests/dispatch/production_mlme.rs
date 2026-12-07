@@ -5,7 +5,7 @@ use wireless_cfg80211::{
     dispatch::DiscoveryNetdev,
     inventory::Activation,
     runtime::{
-        connection::{Authentication, Connection, Decode, Selection, Transport},
+        connection::{Authentication, Connection, Decode, Retired, Selection, Transport},
         production::{
             Accepted, Control, DeviceSlot, Frontend as NativeFrontend, Input, Reservation,
             Response, Router, WiphyReport, WorkSlot,
@@ -40,7 +40,23 @@ impl Device {
     }
 
     fn install(&mut self, target: Target) -> TestResult {
-        let mut cache = checked(Cache::new(target.id().wiphy(), vec![bss::Slot::empty()]))?;
+        let mut cache = checked(Cache::new(
+            target.id().wiphy(),
+            (0..3).map(|_| bss::Slot::empty()).collect(),
+        ))?;
+        // A stronger different BSSID and a stronger record on the wrong
+        // frequency must not be substituted for the exact auth target.
+        checked(cache.inform(
+            advertisement([2, 0, 0, 0, 0, 3], b"test", false)?,
+            meta(0, -1000),
+        ))?;
+        checked(cache.inform(
+            advertisement(PEER, b"test", false)?,
+            bss::Metadata {
+                frequency_khz: 5_180_000,
+                ..meta(0, -500)
+            },
+        ))?;
         self.bss =
             Some(checked(cache.inform(advertisement(PEER, b"test", false)?, meta(0, -5000)))?.id);
         self.cache = Some(cache);
@@ -67,7 +83,29 @@ impl Device {
         };
         let native = self.native.as_mut().ok_or("station")?;
         let retired = checked(Connection::drained(&mut self.connection, native, ticket, 2))?;
-        checked(self.cache.as_mut().ok_or("cache")?.release(retired.bss))?;
+        let cache = self.cache.as_mut().ok_or("cache")?;
+        // The scan producer/cache may close before the MLME owner joins.
+        // Drain all unheld frames but keep the exact association record.
+        cache.close();
+        while cache.drain().is_some() {}
+        assert!(!cache.drained());
+        assert!(cache.view(retired.bss.id(), 100_000).is_some());
+        // A failed attempt at release must preserve the entire receipt
+        // and not consume the original secure request allocation.
+        let mut wrong = checked(Cache::new(
+            retired.bss.id().wiphy(),
+            vec![bss::Slot::empty()],
+        ))?;
+        let mut retained = Some(retired);
+        assert!(matches!(
+            Retired::release_bss(&mut retained, &mut wrong),
+            Err(Error::STALE)
+        ));
+        assert!(retained.is_some());
+        let retired = checked(Retired::release_bss(&mut retained, cache))?;
+        assert!(retained.is_none());
+        assert!(cache.drain().is_some());
+        assert!(cache.drained());
         assert!(native.current().is_none());
         assert!(self.closed);
         let activation = self.activation.take().ok_or("activation")?;
@@ -127,7 +165,18 @@ impl Control<Profile<'static>, Vec<u8>> for Device {
         };
         let mut request = Some(reservation.connection_request()?);
         let result = (|| {
-            selection.bss = Some(cache.hold(self.bss.ok_or(Error::NO_DEVICE)?, 0)?);
+            let original = request.as_ref().ok_or(Error::INVALID)?;
+            let mut decode = Decode {
+                limits: Self::qualified(),
+                index: reservation.index,
+            };
+            assert!(matches!(
+                original.select_bss(cache, &mut decode, 0, |_| false),
+                Err(Error::NO_ENTRY)
+            ));
+            let hold = original.select_bss(cache, &mut decode, 0, |_| true)?;
+            assert_eq!(Some(hold.id()), self.bss);
+            selection.bss = Some(hold);
             Connection::begin(
                 reg,
                 cache,
@@ -182,8 +231,11 @@ impl Control<Profile<'static>, Vec<u8>> for Device {
     }
 }
 impl NativeFrontend<Profile<'static>, Vec<u8>> for Device {
-    fn wiphy_report(&self) -> WiphyReport<'_> {
-        WiphyReport { bands: &[] }
+    fn with_wiphy_report<R>(
+        &self,
+        consume: impl FnOnce(WiphyReport<'_>) -> dispatch::Result<R>,
+    ) -> dispatch::Result<R> {
+        consume(WiphyReport { bands: &[] })
     }
     fn interface_report(
         &self,

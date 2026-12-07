@@ -9,7 +9,11 @@
 use core::{fmt, num::NonZeroU64};
 use wireless_ieee80211::discovery::Ssid;
 use wireless_mac80211::{
-    mlme::{self, AuthOwner, Effect, Ticket, Work, topology::Target as Topology},
+    mlme::{
+        self, AuthOwner, Effect, Ticket, Transmission, Work,
+        topology::{Address, Target as Topology},
+        wire,
+    },
     runtime::tx::PortPolicy,
 };
 
@@ -160,6 +164,29 @@ impl<B: AsRef<[u8]>> Request<B> {
         station::connect(&request, self.target, decode.limits, true)
     }
 
+    /// Select and retain the actual BSS for this original request.
+    /// The caller qualifies each candidate's security and radio evidence
+    /// before the cache ranks eligible records. Split association must
+    /// instead use the original authentication connection's held BSS.
+    ///
+    /// # Errors
+    /// Invalid retained request, closed cache or no eligible matching BSS.
+    pub fn select_bss<T: AsRef<[u8]>, S: AsRef<[bss::Slot<T>]> + AsMut<[bss::Slot<T>]>>(
+        &self,
+        cache: &mut bss::Cache<T, S>,
+        decode: &mut Decode<'_>,
+        now: u64,
+        eligible: impl Fn(&bss::View<'_>) -> bool,
+    ) -> Result<bss::Hold> {
+        let request = self.view(decode)?;
+        if request.mode == Mode::Associate {
+            return Err(Error::INVALID);
+        }
+        cache.select(request.bss, now, |view| {
+            view.id.wiphy() == self.target.id().wiphy() && eligible(view)
+        })
+    }
+
     /// Original transport-owned buffer, never a reconstructed IE stream.
     #[must_use = "retire the original secure request owner outside serialization"]
     pub fn into_buffer(self) -> B {
@@ -268,6 +295,134 @@ pub struct Superseded<B> {
     pub request: Request<B>,
 }
 
+/// Borrow the original authentication data and IE stream for a live TX.
+/// Its target remains the actual MLME allocation, not reconstructed MACs.
+pub struct AuthenticationTx<'a> {
+    target: &'a Topology,
+    auth: wire::Auth<'a>,
+    ies: &'a [u8],
+}
+
+impl fmt::Debug for AuthenticationTx<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthenticationTx")
+            .field("algorithm", &self.auth.algorithm)
+            .field("transaction", &self.auth.transaction)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AuthenticationTx<'_> {
+    /// Exact final frame size for outside-lock allocation.
+    /// # Errors
+    /// Malformed authentication data or unrepresentable extent.
+    pub fn length(&self) -> Result<usize> {
+        wire::auth_frame_length(self.target, self.auth, self.ies).map_err(|_| Error::INVALID)
+    }
+
+    /// Encode directly into the original packet with actual link addresses.
+    /// The MLE continues to describe the logical MLD, not its link address.
+    /// # Errors
+    /// Missing primary link, malformed data or short destination.
+    pub fn write<'a>(&self, dst: &'a mut [u8]) -> Result<&'a mut [u8]> {
+        let frame = wire::auth_frame_parts(self.target, self.auth, self.ies, dst)
+            .map_err(|_| Error::INVALID)?;
+        let link = self
+            .target
+            .link(self.target.primary())
+            .ok_or(Error::STALE)?;
+        wire::write_header(frame, 11, link.local.bytes(), link.peer.bytes())
+            .map_err(|_| Error::INVALID)?;
+        Ok(frame)
+    }
+}
+
+/// Original association request and selected logical topology. The
+/// negotiated capability/IE stream comes from the actual BSS/PHY owner;
+/// raw netlink extra IEs alone are not a complete association request.
+pub struct AssociationTx<'a> {
+    target: &'a Topology,
+    request: Connect<'a>,
+    previous: Option<Address>,
+}
+
+impl fmt::Debug for AssociationTx<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AssociationTx")
+            .field("previous", &self.previous)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> AssociationTx<'a> {
+    /// Original accepted userspace association policy and extra IEs.
+    #[must_use = "negotiate the actual request against the held BSS"]
+    pub const fn request(&self) -> &Connect<'a> {
+        &self.request
+    }
+
+    /// Original selected topology.
+    #[must_use = "qualify the real peer and link capabilities"]
+    pub const fn target(&self) -> &'a Topology {
+        self.target
+    }
+
+    /// The actual previous AP of a reassociation.
+    #[must_use = "do not substitute an ordinary association"]
+    pub const fn previous(&self) -> Option<Address> {
+        self.previous
+    }
+
+    /// Encode qualified complete association IEs directly into the
+    /// original transmit frame. The board/PHY owner must produce those IEs
+    /// from this request and the held BSS, including original extra IEs.
+    /// # Errors
+    /// Wrong previous AP, missing link, malformed IEs or short destination.
+    pub fn write<'b>(
+        &self,
+        qualified: wire::AssocRequest<'_>,
+        dst: &'b mut [u8],
+    ) -> Result<&'b mut [u8]> {
+        if qualified.previous_ap != self.previous.map(Address::bytes) {
+            return Err(Error::INVALID);
+        }
+        let frame =
+            wire::association_frame(self.target, qualified, dst).map_err(|_| Error::INVALID)?;
+        let link = self
+            .target
+            .link(self.target.primary())
+            .ok_or(Error::STALE)?;
+        wire::write_header(
+            frame,
+            if self.previous.is_some() { 2 } else { 0 },
+            link.local.bytes(),
+            link.peer.bytes(),
+        )
+        .map_err(|_| Error::INVALID)?;
+        Ok(frame)
+    }
+}
+
+/// Terminal result of an actual driver operation for an original MLME ticket.
+/// Submission or firmware token release alone is not management TX ACK.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DriverCompletion {
+    /// Actual peer and channel preparation completed.
+    Prepared(bool),
+    /// Authenticated station state programming completed.
+    Authenticated(bool),
+    /// Association-specific preparation completed.
+    AssociationPrepared(bool),
+    /// Negotiated peer/link installation completed.
+    Installed(bool),
+    /// Controlled port programming completed.
+    Port(bool),
+    /// Exact management transmission terminal result.
+    Transmitted(bool),
+    /// Qualified firmware SME result, where firmware owns the exchange.
+    Firmware(core::result::Result<mlme::topology::Association, u16>),
+}
+
 /// Original connection resources kept through all native MLME transitions.
 /// The driver keeps any other peer/link/key/physical owners for this ID.
 #[derive(Debug)]
@@ -294,6 +449,56 @@ pub struct Retired<B> {
     pub association: Option<Request<B>>,
 }
 
+/// Original connection storage after releasing the exact cache hold.
+/// The caller joins the notice and retires these request buffers outside
+/// the serialization boundary.
+#[derive(Debug)]
+#[must_use = "publish the actual transition and retire the original request storage"]
+pub struct Released<B> {
+    /// Transition and any next connection preparation work.
+    pub effect: Effect,
+    /// Original combined request or latest split auth request.
+    pub primary: Request<B>,
+    /// Separate accepted association request, if any.
+    pub association: Option<Request<B>>,
+}
+
+impl<B> Retired<B> {
+    /// Release the exact original BSS only after the actual native drain.
+    /// On failure retain the whole receipt, including both request owners,
+    /// for retry with the correct original cache.
+    ///
+    /// # Errors
+    /// Foreign or stale cache reference.
+    pub fn release_bss<T: AsRef<[u8]>, S: AsRef<[bss::Slot<T>]> + AsMut<[bss::Slot<T>]>>(
+        slot: &mut Option<Self>,
+        cache: &mut bss::Cache<T, S>,
+    ) -> Result<Released<B>> {
+        let Self {
+            effect,
+            bss,
+            primary,
+            association,
+        } = slot.take().ok_or(Error::STALE)?;
+        match cache.release(bss) {
+            Ok(()) => Ok(Released {
+                effect,
+                primary,
+                association,
+            }),
+            Err((error, bss)) => {
+                *slot = Some(Self {
+                    effect,
+                    bss,
+                    primary,
+                    association,
+                });
+                Err(error)
+            }
+        }
+    }
+}
+
 impl<B: AsRef<[u8]>> Connection<B> {
     /// Reserve against actual BSS contents and the native station owner.
     ///
@@ -302,6 +507,7 @@ impl<B: AsRef<[u8]>> Connection<B> {
     ///
     /// # Errors
     /// Foreign or stale BSS, mismatched algorithm/topology or MLME rejection.
+    #[inline(never)]
     pub fn begin<
         P: ProfileSource,
         T: AsRef<[u8]>,
@@ -315,24 +521,13 @@ impl<B: AsRef<[u8]>> Connection<B> {
         decode: &mut Decode<'_>,
         now: u64,
     ) -> Result<(Self, Effect)> {
-        let owner = request.as_ref().ok_or(Error::INVALID)?;
-        let view = owner.view(decode)?;
-        selected.authentication.validate(&view, decode.limits)?;
-        let hold = selected.bss.as_ref().ok_or(Error::INVALID)?;
-        let bss = cache.view(hold.id(), now).ok_or(Error::STALE)?;
-        validate_bss(&bss, &selected.topology, &view)?;
-        let selection = owners::Selected {
-            bss: hold,
-            topology: selected.topology,
-            peer: selected.peer,
-            authentication: selected.authentication.owner,
-        };
-        let (binding, effect) = owners::connect(
+        let (binding, effect) = Self::prepare_begin(
             registry,
-            owner.transport.context.socket,
+            cache,
             native,
-            &view,
-            &selection,
+            request.as_ref().ok_or(Error::INVALID)?,
+            selected,
+            decode,
             now,
         )?;
         Ok((
@@ -346,6 +541,43 @@ impl<B: AsRef<[u8]>> Connection<B> {
             },
             effect,
         ))
+    }
+
+    // Keep borrowed request validation and the topology copy out of the
+    // stack frame that constructs the owned connection and effect.
+    #[inline(never)]
+    fn prepare_begin<
+        P: ProfileSource,
+        T: AsRef<[u8]>,
+        S: AsRef<[bss::Slot<T>]> + AsMut<[bss::Slot<T>]>,
+    >(
+        registry: &Registry<'_, P>,
+        cache: &bss::Cache<T, S>,
+        native: &mut mlme::Station,
+        owner: &Request<B>,
+        selected: &Selection,
+        decode: &mut Decode<'_>,
+        now: u64,
+    ) -> Result<(ConnectionBinding, Effect)> {
+        let view = owner.view(decode)?;
+        selected.authentication.validate(&view, decode.limits)?;
+        let hold = selected.bss.as_ref().ok_or(Error::INVALID)?;
+        let bss = cache.view(hold.id(), now).ok_or(Error::STALE)?;
+        validate_bss(&bss, &selected.topology, &view)?;
+        let selection = owners::Selected {
+            bss: hold,
+            topology: selected.topology,
+            peer: selected.peer,
+            authentication: selected.authentication.owner,
+        };
+        owners::connect(
+            registry,
+            owner.transport.context.socket,
+            native,
+            &view,
+            &selection,
+            now,
+        )
     }
 
     /// Exact original native connection and socket identity.
@@ -382,6 +614,167 @@ impl<B: AsRef<[u8]>> Connection<B> {
             topology: original.target,
             peer: original.peer_lifetime,
             authentication: original.authentication,
+        })
+    }
+
+    /// Apply actual completion evidence to the retained original request.
+    /// Track every newly generated authentication TX ticket before handing
+    /// its work to the physical producer, including retries.
+    ///
+    /// # Errors
+    /// Foreign, stale or wrong-phase completion.
+    #[inline(never)]
+    pub fn complete_driver(
+        &mut self,
+        native: &mut mlme::Station,
+        ticket: Ticket,
+        completion: DriverCompletion,
+        now: u64,
+    ) -> Result<Effect> {
+        if ticket.connection() != self.binding.id() || native.current() != Some(self.binding.id()) {
+            return Err(Error::STALE);
+        }
+        let effect = match completion {
+            DriverCompletion::Prepared(success) => native.prepared(ticket, success, now),
+            DriverCompletion::Authenticated(success) => native.authenticated(ticket, success, now),
+            DriverCompletion::AssociationPrepared(success) => {
+                native.association_prepared(ticket, success, now)
+            }
+            DriverCompletion::Installed(success) => native.installed(ticket, success, now),
+            DriverCompletion::Port(success) => native.port_result(ticket, success, now),
+            DriverCompletion::Transmitted(acked) => native.tx_status(ticket, acked, now),
+            DriverCompletion::Firmware(result) => native.firmware_result(ticket, result, now),
+        }
+        .map_err(owners::mlme_error)?;
+        self.track_effect(native, effect)
+    }
+
+    /// Process the exact armed deadline; an early or superseded timer has
+    /// no effect. Any retry retains the same original authentication bytes.
+    ///
+    /// # Errors
+    /// Native transition or retained transmission identity inconsistency.
+    #[inline(never)]
+    pub fn expire(
+        &mut self,
+        native: &mut mlme::Station,
+        ticket: Ticket,
+        now: u64,
+    ) -> Result<Effect> {
+        if ticket.connection() != self.binding.id() || native.current() != Some(self.binding.id()) {
+            return Ok(Effect::NONE);
+        }
+        let effect = native.expire(ticket, now).map_err(owners::mlme_error)?;
+        self.track_effect(native, effect)
+    }
+
+    fn track_effect(&mut self, native: &mlme::Station, effect: Effect) -> Result<Effect> {
+        if matches!(
+            effect.work,
+            Work::SendAuthentication(_)
+                | Work::SendExternalAuthentication(..)
+                | Work::RetrySplitAuthentication(..)
+        ) {
+            self.track_authentication(native, effect.work)?;
+        }
+        Ok(effect)
+    }
+
+    /// Arm the exact original retained split authentication transmission
+    /// under the physical producer gate. Duplicate or superseded work
+    /// cannot become hardware visible.
+    ///
+    /// # Errors
+    /// Foreign, stale or already armed transmission.
+    pub fn arm_authentication(
+        &self,
+        native: &mut mlme::Station,
+        exchange: Ticket,
+        transmission: Ticket,
+    ) -> Result<()> {
+        self.authentication_request(transmission)?;
+        if exchange.connection() != self.binding.id() {
+            return Err(Error::STALE);
+        }
+        native
+            .split_tx_arm(exchange, transmission)
+            .map_err(owners::mlme_error)
+    }
+
+    /// Borrow the exact original authentication payload for a current TX.
+    /// Combined connect IEs belong to association, not open authentication.
+    /// # Errors
+    /// Stale or incompatible transmission/request.
+    pub fn authentication_tx<'a>(
+        &'a self,
+        native: &'a mlme::Station,
+        ticket: Ticket,
+        decode: &mut Decode<'_>,
+    ) -> Result<AuthenticationTx<'a>> {
+        let original = native.request(ticket.connection()).ok_or(Error::STALE)?;
+        let kind = native.transmission(ticket).map_err(owners::mlme_error)?;
+        let request = self.authentication_request(ticket)?.view(decode)?;
+        let (auth, ies) = match kind {
+            Transmission::OpenAuthentication => (
+                wire::Auth {
+                    algorithm: mlme::policy::Algorithm::OPEN,
+                    transaction: 1,
+                    status: 0,
+                    data: &[],
+                },
+                if request.mode == Mode::Authenticate {
+                    request.ies
+                } else {
+                    &[][..]
+                },
+            ),
+            Transmission::SplitAuthentication {
+                algorithm,
+                transaction,
+                status,
+                ..
+            } => {
+                let auth = request.authentication()?;
+                if (auth.algorithm, auth.transaction, auth.status)
+                    != (algorithm, transaction, status)
+                {
+                    return Err(Error::STALE);
+                }
+                (auth, request.ies)
+            }
+            Transmission::Association { .. } => return Err(Error::INVALID),
+        };
+        Ok(AuthenticationTx {
+            target: &original.target,
+            auth,
+            ies,
+        })
+    }
+
+    /// Borrow the original accepted association request for an actual
+    /// current association/reassociation TX, not a comeback timer.
+    /// # Errors
+    /// Stale or wrong-phase operation or invalid retained request.
+    pub fn association_tx<'a>(
+        &'a self,
+        native: &'a mlme::Station,
+        ticket: Ticket,
+        decode: &mut Decode<'_>,
+    ) -> Result<AssociationTx<'a>> {
+        if ticket.connection() != self.binding.id() {
+            return Err(Error::STALE);
+        }
+        let Transmission::Association { previous } =
+            native.transmission(ticket).map_err(owners::mlme_error)?
+        else {
+            return Err(Error::INVALID);
+        };
+        let original = native.request(ticket.connection()).ok_or(Error::STALE)?;
+        let request = self.association().ok_or(Error::STALE)?.view(decode)?;
+        Ok(AssociationTx {
+            target: &original.target,
+            request,
+            previous,
         })
     }
 
@@ -457,6 +850,7 @@ impl<B: AsRef<[u8]>> Connection<B> {
     /// # Errors
     /// Foreign socket, invalid auth continuation or stale connection.
     /// The incoming owner remains in its slot on rejection.
+    #[inline(never)]
     pub fn continue_authentication<P: ProfileSource>(
         &mut self,
         registry: &Registry<'_, P>,
