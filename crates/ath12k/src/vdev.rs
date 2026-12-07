@@ -395,6 +395,25 @@ impl Lane {
         self.parameters
     }
 
+    /// Coherent committed configuration and exact pending response.
+    #[must_use = "observe the original lane under transport serialization"]
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            target: self.target,
+            state: State {
+                phase: self.phase,
+                busy: self.busy(),
+            },
+            kind: self.kind,
+            address: self.address,
+            parameters: self.parameters,
+            awaiting: self
+                .pending
+                .filter(|pending| pending.published)
+                .and_then(|_| self.pending_ticket()),
+        }
+    }
+
     /// Last acknowledged START/RESTART request while the VDEV is started.
     #[must_use = "do not infer the operating profile from an unpublished request"]
     pub const fn started(&self) -> Option<StartProfile> {
@@ -691,6 +710,23 @@ pub struct State {
     pub busy: bool,
 }
 
+/// Coherent observation of a single original firmware interface.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    /// Exact incarnation.
+    pub target: VifTarget,
+    /// Committed phase and outstanding reservation.
+    pub state: State,
+    /// Committed or reserved monitor role.
+    pub kind: Option<wmi_vdev::Kind>,
+    /// Original published local address.
+    pub address: [u8; 6],
+    /// Original committed common parameters.
+    pub parameters: Parameters,
+    /// Published response owner, if any.
+    pub awaiting: Option<Ticket>,
+}
+
 // Both supported Wave 7 devices have one physical radio per boot, with
 // 17 default or 9 reduced-profile VDEVs. IDs are local to the device.
 const CAPACITY: usize = 17;
@@ -792,6 +828,10 @@ impl Registry {
             phase: lane.phase(),
             busy: lane.busy(),
         })
+    }
+
+    pub(crate) fn snapshot(&self, target: VifTarget) -> Result<Snapshot, Error> {
+        Ok(self.lane(target)?.snapshot())
     }
 
     pub(crate) fn tx_config(&self, target: VifTarget) -> Result<TxConfig, Error> {

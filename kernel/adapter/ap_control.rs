@@ -9,7 +9,7 @@ use kernel::prelude::*;
 use wireless_ath12k::{
     ap_control::{self, Step, TemplateSource, Transaction},
     htc_ingress,
-    transport::{self, RetirementError, VifTarget},
+    transport::{self, RetirementError},
     vdev::{Command, Receipt, Ticket},
     wmi_vdev::{Start, StartProfile},
 };
@@ -105,6 +105,7 @@ fn retry() -> Progress {
 pub(crate) struct Owner {
     binding: Binding,
     physical: Physical,
+    provision: super::data_vdev::Binding,
     transaction: Transaction,
     mapped: Option<htc::Pending>,
     unmapped: Option<RetirementError>,
@@ -115,19 +116,23 @@ pub(crate) struct Owner {
 impl Owner {
     pub(crate) fn new<C, T>(
         binding: Binding,
-        physical: Physical,
-        target: VifTarget,
+        provision: super::data_vdev::Binding,
         link: &ApLink<C, T>,
         ticket: SharedTicket,
     ) -> core::result::Result<KBox<Self>, Failure> {
-        if binding.native() != link.identity() {
+        if binding.native() != link.identity()
+            || binding.inventory() != provision.link()
+            || provision.role() != wireless_cfg80211::inventory::capability::Role::Ap
+        {
             return Err(Failure::State(ap_control::Error::Stale));
         }
-        let transaction = Transaction::new(target, link, ticket).map_err(Failure::State)?;
+        let transaction =
+            Transaction::new(provision.target(), link, ticket).map_err(Failure::State)?;
         KBox::new(
             Self {
                 binding,
-                physical,
+                physical: provision.physical(),
+                provision,
                 transaction,
                 mapped: None,
                 unmapped: None,
@@ -173,6 +178,9 @@ impl Owner {
         {
             return Err(Failure::Kernel(EINVAL));
         }
+        self.provision
+            .configured(runtime, authority.registry)
+            .map_err(Failure::Kernel)?;
         let grant = self
             .binding
             .validate(authority.registry, authority.rf, link, now_ms())

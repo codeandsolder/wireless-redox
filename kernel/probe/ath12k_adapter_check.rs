@@ -245,6 +245,9 @@ mod monitor_dma;
 #[path = "../adapter/monitor_skb.rs"]
 mod monitor_skb;
 
+#[path = "../adapter/data_vdev.rs"]
+mod data_vdev;
+
 #[path = "../adapter/ap_control.rs"]
 mod ap_control;
 
@@ -379,6 +382,39 @@ mod startup_codegen {
         fn failed(&mut self, _: BootIdentity, _: Option<Identity>, _: wlfw::Failure) {}
     }
 
+    type DataVdev = super::data_vdev::Owner;
+    type DataRegistry<'a> =
+        wireless_cfg80211::inventory::Registry<'a, wireless_cfg80211::inventory::Profile<'static>>;
+    #[used]
+    static DATA_VDEV_RESERVE: fn(
+        &Live<'_>,
+        &DataRegistry<'_>,
+        wireless_cfg80211::inventory::Namespace,
+        wireless_cfg80211::inventory::Activation,
+        wireless_cfg80211::inventory::LinkId,
+        wireless_cfg80211::inventory::Physical,
+        wireless_ath12k::wmi_vdev::DataFormat,
+        u32,
+    ) -> Result<KBox<DataVdev>> = DataVdev::reserve;
+    #[used]
+    static DATA_VDEV_ADVANCE: fn(
+        &mut DataVdev,
+        &Live<'_>,
+        &DataRegistry<'_>,
+    ) -> Result<super::data_vdev::Progress> = DataVdev::advance;
+    #[used]
+    static DATA_VDEV_BINDING: fn(&DataVdev) -> super::data_vdev::Binding = DataVdev::binding;
+    #[used]
+    static DATA_VDEV_CLOSE: fn(&mut DataVdev) = DataVdev::close;
+    #[used]
+    static DATA_VDEV_DRAINED: unsafe fn(&mut DataVdev, &Live<'_>) -> Result = DataVdev::drained;
+    #[used]
+    static DATA_VDEV_RELEASE: unsafe fn(&mut DataVdev, &Live<'_>) -> Result =
+        DataVdev::release_drained;
+    #[used]
+    static DATA_VDEV_FENCED: fn(&mut DataVdev, &hif_start::Drained<'_, ProbeProtocol>) -> Result =
+        DataVdev::retire_fenced;
+
     type Ap = super::ap_control::Owner;
     type ApFailure = super::ap_control::Failure;
     type ApTemplate = super::ap_control::TemplateBytes;
@@ -398,8 +434,7 @@ mod startup_codegen {
     #[used]
     static AP_NEW: fn(
         wireless_cfg80211::runtime::ap::Binding,
-        wireless_cfg80211::inventory::Physical,
-        wireless_ath12k::transport::VifTarget,
+        super::data_vdev::Binding,
         &ApLink,
         wireless_mac80211::ap::lifecycle::Ticket,
     ) -> core::result::Result<KBox<Ap>, ApFailure> = Ap::new;

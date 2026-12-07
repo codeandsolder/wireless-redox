@@ -715,6 +715,15 @@ impl<P: Protocol> Controller<P> {
         Ok(ingress.transport_mut()?.vdev_state(target)?)
     }
 
+    pub(crate) fn vdev_snapshot(
+        &self,
+        target: VifTarget,
+    ) -> core::result::Result<vdev::Snapshot, PrepareError> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.vdev_snapshot(target)?)
+    }
+
     /// Reborrow the exact committed data VDEV. No upper MAC or RF grant
     /// is inferred from this physical configuration.
     pub(crate) fn tx_config(&self, target: VifTarget) -> Result<vdev::TxConfig> {

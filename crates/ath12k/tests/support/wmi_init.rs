@@ -94,6 +94,10 @@ fn discovery_events_with_pdev(link: u16, pdev: u16) -> Result<[Vec<u8>; 2], Stri
     let mut phy = [0; 59];
     phy[1] = (u32::from(link) << 16) | u32::from(pdev);
     phy[4] = 3;
+    phy[12] = 0x5;
+    phy[13] = 0x1;
+    phy[20] = 0x55;
+    phy[21] = 0x15;
     let ext = event(
         MessageId::SERVICE_READY_EXT,
         &[

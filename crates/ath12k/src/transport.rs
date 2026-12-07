@@ -1807,6 +1807,14 @@ impl Transport {
         Ok(self.vdevs.state(target)?)
     }
 
+    /// Coherent committed VDEV creation and parameter state.
+    ///
+    /// # Errors
+    /// Stale or unallocated target.
+    pub fn vdev_snapshot(&self, target: VifTarget) -> Result<vdev::Snapshot, Error> {
+        Ok(self.vdevs.snapshot(target)?)
+    }
+
     /// Current firmware data configuration for this exact VDEV.
     /// The shared MAC and RF owners must also authorize the packet.
     ///

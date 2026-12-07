@@ -5112,3 +5112,6 @@ fn regulatory_ingress_validates_primary_wmi_even_before_unified_ready() -> Resul
 
 #[path = "support/tx_bank.rs"]
 mod tx_bank_cases;
+
+#[path = "support/data_vdev.rs"]
+mod data_vdev_cases;
