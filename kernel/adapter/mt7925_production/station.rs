@@ -42,6 +42,7 @@ use super::{
         self as scheduled, Account, Pending, Policy, Proofs, Retirement, TerminalPacket,
         pump::{self, Clock, Doorbell, Link, Pick, Slot},
     },
+    mt7925_production::Wake,
     netdev::Transmit,
     production_interface::Child,
     streaming::CpuPacket,
@@ -372,6 +373,13 @@ pub(crate) enum Joined {
     Fault,
 }
 
+#[derive(Default)]
+pub(crate) struct DeadlinePass {
+    pub(crate) next_ms: Option<u64>,
+    pub(crate) effects: bool,
+    pub(crate) failure: Option<dispatch::Error>,
+}
+
 /// Radio-owned shared data plane. Fixed arenas are allocated at device
 /// preparation; packet admission and completion never allocate queue nodes.
 pub(crate) struct Datapath<R> {
@@ -381,6 +389,7 @@ pub(crate) struct Datapath<R> {
     stations: Arena<Option<KBox<StationOwner>>>,
     statuses: Statuses,
     faulted: Option<Completed>,
+    deadline_wake: Option<Arc<dyn Wake>>,
 }
 
 impl<R: rf::PolicyProvider> Datapath<R> {
@@ -413,6 +422,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 Arena::allocate(statuses.get(), || status::Slot::EMPTY)?,
             ).map_err(|error| Error::from_errno(error.linux()))?,
             faulted: None,
+            deadline_wake: None,
             // Transfer the original RF authority only after every fallible
             // allocation above has succeeded.
             rf: rf.take().ok_or(EINVAL)?,
@@ -421,6 +431,79 @@ impl<R: rf::PolicyProvider> Datapath<R> {
 
     pub(crate) const fn epoch(&self) -> Epoch {
         self.epoch
+    }
+
+    /// One actual deadline producer bound before PHY publication.
+    pub(crate) fn install_deadline_wake(&mut self, wake: Arc<dyn Wake>) -> dispatch::Result<()> {
+        if self.deadline_wake.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        self.deadline_wake = Some(wake);
+        Ok(())
+    }
+
+    /// The physical owner has sealed and joined the original producer.
+    /// Drop the returned Arc outside Core.
+    pub(crate) fn take_deadline_wake(&mut self) -> Option<Arc<dyn Wake>> {
+        self.deadline_wake.take()
+    }
+
+    pub(crate) fn wake_deadline(&self) {
+        if let Some(wake) = &self.deadline_wake {
+            wake.kick();
+        }
+    }
+
+    /// Consume every currently due original MLME deadline. A pending
+    /// effect remains owned until its worker takes it; do not overwrite
+    /// it with a second transition. Taking the effect kicks this producer.
+    /// Future deadlines are recomputed from actual station state.
+    #[inline(never)]
+    pub(crate) fn deadline_pass(&mut self, now: u64) -> DeadlinePass {
+        let mut pass = DeadlinePass::default();
+        for owner in self.stations.iter_mut().flatten() {
+            if owner.management_effect.is_some() {
+                continue;
+            }
+            let owner = &mut **owner;
+            let Some(connection) = &mut owner.connection else {
+                continue;
+            };
+            let Some((ticket, time)) = owner.native.deadline() else {
+                continue;
+            };
+            if ticket.connection() != connection.binding().id() {
+                pass.failure.get_or_insert(dispatch::Error::PROTOCOL);
+                continue;
+            }
+            let delay = mlme::policy::remaining_ms(now, time);
+            if delay != 0 {
+                pass.next_ms = Some(pass.next_ms.map_or(delay, |old| old.min(delay)));
+                continue;
+            }
+            match connection.expire(&mut owner.native, ticket, now) {
+                Ok(effect) if effect != mlme::Effect::NONE => {
+                    owner.management_effect = Some(effect);
+                    pass.effects = true;
+                }
+                Ok(_) => {
+                    // A matching due deadline must advance, retire, or
+                    // disarm. Do not spin forever on invariant failure.
+                    if let Some((_, next)) = owner.native.deadline() {
+                        let delay = mlme::policy::remaining_ms(now, next);
+                        if delay == 0 {
+                            pass.failure.get_or_insert(dispatch::Error::PROTOCOL);
+                        } else {
+                            pass.next_ms = Some(pass.next_ms.map_or(delay, |old| old.min(delay)));
+                        }
+                    }
+                }
+                Err(error) => {
+                    pass.failure.get_or_insert(error);
+                }
+            }
+        }
+        pass
     }
 
     /// Publish the actual Linux registration and original MLME together.
@@ -639,13 +722,24 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         })
     }
 
+    /// Locate the original retained effect without a separate interface list.
+    pub(crate) fn next_management_effect(&self) -> Option<InterfaceId> {
+        self.stations
+            .iter()
+            .flatten()
+            .find(|owner| owner.management_effect.is_some())
+            .map(|owner| owner.id)
+    }
+
     /// Transfer the exact result of a management completion to its effect
     /// worker. An unconsumed result prevents a replacement TX reservation.
     pub(crate) fn take_management_effect(
         &mut self,
         id: InterfaceId,
     ) -> dispatch::Result<Option<mlme::Effect>> {
-        Ok(self.station_mut(id)?.management_effect.take())
+        let effect = self.station_mut(id)?.management_effect.take();
+        self.wake_deadline();
+        Ok(effect)
     }
 
     /// Revoke the original admission revision before native reprogramming.
@@ -719,9 +813,11 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if registry.resolve_link(owner.id, number)?.lifetime() != rx.lifetime {
             return Err(dispatch::Error::STALE);
         }
-        binding
+        let effect = binding
             .receive(capture, &mut owner.native, frame, scratch, now)
-            .map_err(management_error)
+            .map_err(management_error);
+        self.wake_deadline();
+        effect
     }
 
     /// Join the original connection only after shared packet, status,
@@ -749,7 +845,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         {
             return Err(dispatch::Error::BUSY);
         }
-        Connection::drained(&mut owner.connection, &mut owner.native, ticket, now)
+        let result = Connection::drained(&mut owner.connection, &mut owner.native, ticket, now);
+        self.wake_deadline();
+        result
     }
 
     /// Register the actual peer against the original accepted association.
@@ -1180,7 +1278,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if owner.management_tx.finish(receipt, acked).is_err() {
             return Err(pending);
         }
-        Ok(Joined::Management(owner.id, pending))
+        let id = owner.id;
+        self.wake_deadline();
+        Ok(Joined::Management(id, pending))
     }
 
     pub(crate) fn ready_status(&self) -> Option<(NonZeroU64, Net, usize)> {
@@ -1280,6 +1380,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 failure.get_or_insert(error);
             }
         }
+        self.wake_deadline();
         failure.map_or(Ok(()), Err)
     }
 
@@ -1316,6 +1417,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             }
             owner.admin_effect = Some(effect);
         }
+        self.wake_deadline();
         Ok(())
     }
 

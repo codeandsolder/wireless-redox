@@ -59,6 +59,10 @@ where
         })
     }
 
+    pub(crate) fn next_management_effect(&self) -> Option<InterfaceId> {
+        self.data.next_management_effect()
+    }
+
     pub(crate) fn take_management_effect(&mut self, id: InterfaceId) -> DResult<Option<Effect>> {
         self.data.take_management_effect(id)
     }
@@ -242,6 +246,7 @@ where
             now,
         )?;
         owner.connection = Some(connection);
+        self.data.wake_deadline();
         Ok(effect)
     }
 
@@ -256,11 +261,13 @@ where
         now: u64,
     ) -> DResult<Effect> {
         let owner = self.data.station_mut(id)?;
-        owner
+        let result = owner
             .connection
             .as_mut()
             .ok_or(dispatch::Error::NOT_CONNECTED)?
-            .complete_driver(&mut owner.native, ticket, completion, now)
+            .complete_driver(&mut owner.native, ticket, completion, now);
+        self.data.wake_deadline();
+        result
     }
 
     /// The exact deadline of the original connection, rather than a second
@@ -290,7 +297,9 @@ where
         let Some(connection) = &mut owner.connection else {
             return Ok(Effect::NONE);
         };
-        connection.expire(&mut owner.native, ticket, now)
+        let result = connection.expire(&mut owner.native, ticket, now);
+        self.data.wake_deadline();
+        result
     }
 
     /// Initial userspace split authentication is derived from the exact
@@ -308,7 +317,7 @@ where
             .as_mut()
             .ok_or(dispatch::Error::NO_DEVICE)?
             .connection_resources();
-        owner
+        let result = owner
             .connection
             .as_mut()
             .ok_or(dispatch::Error::NOT_CONNECTED)?
@@ -320,7 +329,9 @@ where
                     index,
                 },
                 now,
-            )
+            );
+        self.data.wake_deadline();
+        result
     }
 
     /// Join a split transmission to its original request while holding the
@@ -355,7 +366,7 @@ where
             .as_mut()
             .ok_or(dispatch::Error::NO_DEVICE)?
             .connection_resources();
-        owner
+        let result = owner
             .connection
             .as_mut()
             .ok_or(dispatch::Error::NOT_CONNECTED)?
@@ -368,7 +379,9 @@ where
                     index,
                 },
                 now,
-            )
+            );
+        self.data.wake_deadline();
+        result
     }
 
     /// The association uses the original authenticated BSS and connection.
@@ -388,7 +401,7 @@ where
             .as_mut()
             .ok_or(dispatch::Error::NO_DEVICE)?
             .connection_resources();
-        owner
+        let result = owner
             .connection
             .as_mut()
             .ok_or(dispatch::Error::NOT_CONNECTED)?
@@ -402,7 +415,9 @@ where
                     index,
                 },
                 now,
-            )
+            );
+        self.data.wake_deadline();
+        result
     }
 
     /// # Safety

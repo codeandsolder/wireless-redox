@@ -43,6 +43,8 @@ use super::{
 pub(crate) mod boot;
 #[path = "mt7925_production/connection.rs"]
 pub(crate) mod connection;
+#[path = "mt7925_production/deadline.rs"]
+pub(crate) mod deadline;
 #[path = "mt7925_production/lifecycle.rs"]
 mod lifecycle;
 #[path = "mt7925_production/physical.rs"]

@@ -121,6 +121,11 @@ use super::mt7925_production::physical::{
     self, Family, Host, Initial, Physical as PhysicalFrontend,
 };
 
+struct WitnessWake;
+impl super::mt7925_production::Wake for WitnessWake {
+    fn kick(&self) {}
+}
+
 struct WitnessHost {
     family: Family<Self>,
     initial: Option<Initial>,
@@ -154,6 +159,9 @@ unsafe impl Host for WitnessHost {
     }
     fn management(&self) -> Diagnostic {
         Diagnostic
+    }
+    fn management_wake(&self) -> Result<Arc<dyn super::mt7925_production::Wake>> {
+        Ok(Arc::new(WitnessWake, GFP_KERNEL)?)
     }
     fn recovery(&self) -> Diagnostic {
         Diagnostic
@@ -1011,3 +1019,14 @@ static PREPARE_MANAGEMENT_ASSOC: fn(
     mlme::Ticket,
     mlme::wire::AssocRequest<'_>,
 ) -> DResult<prod::connection::PreparedManagement> = ManagementTransport::prepare_association;
+
+type Deadline = prod::deadline::DeadlineService<CompositeProfile, CompositeFrontend, (), RfPolicy>;
+#[used]
+static BIND_DEADLINE: fn(&Arc<Deadline>) -> Result = Deadline::bind;
+#[used]
+static JOIN_DEADLINE: fn(&Deadline) -> DResult<()> = Deadline::seal_join;
+#[used]
+static RUN_DEADLINE: fn(Arc<Deadline>) = <Deadline as kernel::workqueue::WorkItem>::run;
+#[used]
+static NEXT_MANAGEMENT_EFFECT: fn(&MtDevice) -> Option<InterfaceId> =
+    MtDevice::next_management_effect;

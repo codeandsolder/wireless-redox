@@ -15,7 +15,9 @@ use wireless_cfg80211::{
 };
 use wireless_mt7925::session::Epoch;
 
-use super::{DResult, Data, Device, Publication, Tx, scan_service};
+use super::{
+    DResult, Data, Device, Publication, Tx, Wake, deadline::DeadlineService, scan_service,
+};
 use crate::{
     genl::{Net, Publisher, RequestBuffer},
     mt7925::ReceiveSink,
@@ -75,6 +77,8 @@ type NativeScan<H> = scan_service::ScanService<
     StatusSink<H>,
     <H as Host>::Scan,
 >;
+type NativeDeadline<H> =
+    DeadlineService<<H as Host>::Profile, <H as Host>::Composite, <H as Host>::Global, RfPolicy>;
 type NativePublication<H> = Publication<
     Physical<H>,
     <H as Host>::Profile,
@@ -136,6 +140,9 @@ pub(crate) unsafe trait Host: Sized + Send + 'static {
     fn limits(&self) -> mt7925_device::Limits;
     fn signals(&self) -> Self::Signals;
     fn management(&self) -> Self::Management;
+    /// Queue the host management effect worker without entering Core or Port.
+    /// This original wake owner must already exist before private binding.
+    fn management_wake(&self) -> Result<Arc<dyn Wake>>;
     fn recovery(&self) -> Self::Recovery;
     fn callbacks(
         &mut self,
@@ -226,6 +233,7 @@ pub(crate) struct Physical<H: Host> {
     rx: Arc<Rx<H>>,
     publication: Option<NativePublication<H>>,
     scan: Option<Arc<NativeScan<H>>>,
+    deadline: Option<Arc<NativeDeadline<H>>>,
     closed: bool,
     retired: bool,
 }
@@ -332,11 +340,30 @@ impl<H: Host> Physical<H> {
             self.scan = Some(service);
             NativeScan::<H>::bind(self.scan.as_ref().ok_or(ENODEV)?, channels, scan.records)?;
         }
+        Self::bind_deadline(&mut self.deadline, &self.host, &family, id, port.epoch())?;
         self.host.bind(&family, id, &port)?;
         // SAFETY: the original data/status/admin and host control
         // callbacks are now bound to the exact private owner; Host
         // supplies the actual qualified board/boot policy.
         unsafe { publication.publish() }
+    }
+
+    #[inline(never)]
+    fn bind_deadline(
+        slot: &mut Option<Arc<NativeDeadline<H>>>,
+        host: &H,
+        family: &Family<H>,
+        id: WiphyId,
+        epoch: Epoch,
+    ) -> Result {
+        *slot = Some(NativeDeadline::<H>::allocate(
+            family.core.clone(),
+            id,
+            epoch,
+            data::<H>,
+            host.management_wake()?,
+        )?);
+        NativeDeadline::<H>::bind(slot.as_ref().ok_or(ENODEV)?)
     }
 
     fn close_native(&mut self) -> Result {
@@ -352,6 +379,9 @@ impl<H: Host> Physical<H> {
         self.rx.close_join().map_err(errno)?;
         if let Some(scan) = &self.scan {
             scan.seal_join().map_err(errno)?;
+        }
+        if let Some(deadline) = &self.deadline {
+            deadline.seal_join().map_err(errno)?;
         }
         self.host.close()?;
         if let Some(publication) = &mut self.publication {
@@ -380,6 +410,7 @@ impl<H: Host> Physical<H> {
             scan.retire_cache(retired).map_err(errno)?;
         }
         drop(self.scan.take());
+        drop(self.deadline.take());
         self.sink.detach().map_err(errno)?;
         if let Some(publication) = &mut self.publication {
             // SAFETY: the PCI callback supplies the original complete
@@ -416,6 +447,7 @@ unsafe impl<H: Host> Frontend for Physical<H> {
             rx,
             publication: None,
             scan: None,
+            deadline: None,
             closed: false,
             retired: false,
         })

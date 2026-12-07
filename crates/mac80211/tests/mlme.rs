@@ -1484,3 +1484,14 @@ fn authentication_request_wire_transactions_preserve_userspace_fields() {
         );
     }
 }
+
+#[test]
+fn deadline_delay_uses_wrapping_monotonic_time() {
+    use wireless_mac80211::mlme::policy::remaining_ms;
+
+    assert_eq!(remaining_ms(40, 100), 60);
+    assert_eq!(remaining_ms(100, 100), 0);
+    assert_eq!(remaining_ms(101, 100), 0);
+    assert_eq!(remaining_ms(u64::MAX - 4, 5), 10);
+    assert_eq!(remaining_ms(2, u64::MAX - 4), 0);
+}
