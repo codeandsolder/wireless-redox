@@ -88,8 +88,8 @@ import checks and exact compiler frame metadata:
 
 71 focused regressions passed (27 dispatch, 14 production, 8 runtime,
 6 behavior_mcu_boot, 5 board_policy, 11 lifecycle). Rejection regression
-rerun passed. Strict affected Clippy passed before that regression
-extension; final lint run covers it too. Both existing x86-64 prepared
+rerun passed. Strict affected Clippy passed, including the regression
+extension. Both existing x86-64 prepared
 outputs were checked: native VM lacks PCI, CFG80211_HEADERS and
 genl_sender_cookie; the same-kernel client has legacy cfg80211 enabled
 and no PCI. Neither is the exact usable native PCI target. #353 and

@@ -348,6 +348,42 @@ fn retain_control(
     Ok(retained)
 }
 
+fn reject_control(
+    statuses: &mut StatusQueue,
+    binding: Binding,
+    qualified: &port::Transmit<'_>,
+    link: &port::Link<'_, wireless_mac80211::rx_security::Keys<[u8; 16]>>,
+    radio: &mut Tx,
+    packet: &[u8],
+) -> TestResult<NonZeroU64> {
+    // A real rejected packet must release the credit without consuming
+    // its original allocation or allowing the rejected cookie to complete.
+    let rejected_credit = checked(statuses.reserve(binding, qualified, NS, NS))?;
+    let abandoned = rejected_credit.cookie();
+    let mut invalid = packet.to_vec();
+    invalid[0] ^= 1;
+    let original = invalid.as_ptr();
+    let Err(rejected) = port::enqueue(
+        radio,
+        link,
+        qualified,
+        invalid,
+        |bytes| header(bytes),
+        Some(abandoned),
+        10_000,
+    ) else {
+        return Err("accepted mismatched control-port frame".into());
+    };
+    assert_eq!(rejected.packet.as_ptr(), original);
+    drop(rejected_credit);
+    assert!(statuses.empty());
+    assert_eq!(
+        statuses.awaiting(qualified.route(), Some(abandoned)),
+        Err(Error::STALE)
+    );
+    Ok(abandoned)
+}
+
 fn send_control(
     reg: &Registry<'_, Profile<'static>>,
     frontend: &Frontend,
@@ -371,28 +407,7 @@ fn send_control(
         Cookies::default(),
         vec![status::Slot::EMPTY],
     ))?;
-    // A real rejected packet must release the credit without consuming
-    // its original allocation or allowing the rejected cookie to complete.
-    let rejected_credit = checked(statuses.reserve(*binding, &qualified, NS, NS))?;
-    let abandoned = rejected_credit.cookie();
-    let mut invalid = packet.clone();
-    invalid[0] ^= 1;
-    let original = invalid.as_ptr();
-    let Err(rejected) = port::enqueue(
-        radio,
-        link,
-        &qualified,
-        invalid,
-        |bytes| header(bytes),
-        Some(abandoned),
-        10_000,
-    ) else {
-        return Err("accepted mismatched control-port frame".into());
-    };
-    assert_eq!(rejected.packet.as_ptr(), original);
-    drop(rejected_credit);
-    assert!(statuses.empty());
-    assert_eq!(statuses.awaiting(route, Some(abandoned)), Err(Error::STALE));
+    let abandoned = reject_control(&mut statuses, *binding, &qualified, link, radio, &packet)?;
     let credit = checked(statuses.reserve(*binding, &qualified, NS, NS))?;
     let cookie = credit.cookie();
     assert_ne!(abandoned, cookie);
