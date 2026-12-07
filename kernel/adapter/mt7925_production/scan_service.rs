@@ -239,43 +239,59 @@ where
     #[inline(never)]
     fn prepare(&mut self, ticket: Ticket, frequency: u32, passive: bool) -> DResult<()> {
         let channel = channel(frequency)?;
-        let result = self
-            .port
+        let port = self.port.clone();
+        let result = port
             .with_live(|live| {
                 let revision = live
                     .context
                     .host_gate()
                     .admitted()
                     .ok_or(DError::PERMISSION)?;
-                let mut request = |passive| {
-                    let requests = self.qualified.requests(channel, passive, monotonic_ms())?;
-                    if passive
-                        && requests.with(|rs| {
-                            rs.iter()
-                                .any(|r| !matches!(r.operation, rf::Operation::Listen(_)))
-                        })
-                    {
-                        return Err(DError::INVALID);
-                    }
-                    self.core.live(self.id, |frontend, registry| {
-                        let device = (self.project)(frontend)?;
-                        requests.with(|requests| {
-                            device.scan.as_mut().ok_or(DError::STALE)?.prepare(
-                                registry,
-                                &mut device.data.rf,
-                                ticket,
-                                revision,
-                                requests,
-                                monotonic_ms(),
+                let mut request = |passive| -> DResult<_> {
+                    let attempt = (|| {
+                        let requests = self.qualified.requests(channel, passive, monotonic_ms())?;
+                        if passive
+                            && requests.with(|rs| {
+                                rs.iter().any(|r| !matches!(r.operation, rf::Operation::Listen(_)))
+                            })
+                        {
+                            return Err(DError::INVALID);
+                        }
+                        let input = self.core.live(self.id, |frontend, registry| {
+                            let device = (self.project)(frontend)?;
+                            requests.with(|requests| {
+                                device.scan.as_mut().ok_or(DError::STALE)?.prepare(
+                                    registry,
+                                    &mut device.data.rf,
+                                    ticket,
+                                    revision,
+                                    requests,
+                                    monotonic_ms(),
+                                )
+                            })
+                        })??;
+                        Session::prepare::<P>(&live, ticket, input, revision).map_err(errno)
+                    })();
+                    if attempt.is_err() {
+                        // Both shared admission and native permit preparation
+                        // occur before any hardware publication. Join the
+                        // exact original grant prefix even if closing raced.
+                        self.with_scan(|device, _| {
+                            device.scan.as_mut().ok_or(DError::STALE)?.release_unpublished(
+                                &mut device.data.rf, ticket, monotonic_ms(),
                             )
-                        })
-                    })?
+                        })?;
+                    }
+                    Ok(attempt)
                 };
-                let input = match request(passive) {
-                    Err(DError::PERMISSION) if !passive => request(true)?,
-                    result => result?,
-                };
-                Session::prepare::<P>(&live, ticket, input, revision).map_err(errno)
+                match request(passive)? {
+                    Err(error) if !passive &&
+                        (error == DError::PERMISSION || error.linux() == EACCES.to_errno()) =>
+                    {
+                        request(true)?
+                    }
+                    result => result,
+                }
             })
             .map_err(errno)
             .and_then(core::convert::identity);

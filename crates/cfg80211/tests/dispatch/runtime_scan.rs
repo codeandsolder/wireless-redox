@@ -366,6 +366,18 @@ fn multi_waveform_batch_rolls_back_and_retains_interface_until_notification() ->
     );
     assert!(batch.drained());
     assert!(owner.drained());
+
+    // Active permission failure must not consume the original scan or
+    // prevent the same requested channel from being visited passively.
+    let passive = request(CHANNELS[1].channel, false)?;
+    checked(lane.reserve_batch(&reg, &mut owner, &mut batch, &[passive], 1))?;
+    let permit = batch.permits().next().ok_or("passive permit")?;
+    checked(lane.validate(&reg, &mut owner, permit, false, 1))?;
+    assert!(lane.validate(&reg, &mut owner, permit, true, 1).is_err());
+    checked(lane.release_batch(&mut owner, &mut batch, 1))?;
+    assert!(owner.drained());
+    assert!(lane.running(ticket));
+
     checked(lane.reserve_batch(&reg, &mut owner, &mut batch, &[ofdm, cck], 2))?;
     let original = checked(
         batch

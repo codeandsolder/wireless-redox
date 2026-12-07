@@ -254,6 +254,19 @@ impl ScanState {
         now_ms: u64,
     ) -> DResult<()> {
         self.abort_ticket(ticket)?;
+        self.release_unpublished(radio, ticket, now_ms)
+    }
+
+    /// Retire the exact definitely unpublished RF reservation without
+    /// aborting the host request or advancing its channel cursor. The
+    /// physical producer can retry the same channel as passive when the
+    /// board/firmware's active transmission ceiling rejects it.
+    pub(crate) fn release_unpublished(
+        &mut self,
+        radio: &mut Rf<RfPolicy>,
+        ticket: Ticket,
+        now_ms: u64,
+    ) -> DResult<()> {
         let flight = self
             .flight
             .as_mut()
