@@ -552,23 +552,36 @@ fn short_segment_capacity_and_minimal_boundary() -> Result<(), Error> {
         dcm: false,
     };
     let symbols = he.symbols()?;
-    let full = symbols.coded_bits();
-    let short = he.short_coded_bits()?;
-    assert_eq!(short, 4920);
+    // 1960 data tones, 1024-QAM, rate 5/6. The last segment
+    // completes the full symbol rather than repeating the rounded short size.
+    let full = 19_600;
+    let short = 4920;
+    assert_eq!(symbols.coded_bits(), full);
+    assert_eq!(he.short_coded_bits()?, short);
+    let rate = symbols.code_rate();
+    assert_eq!((rate.numerator(), rate.denominator()), (5, 6));
     for stbc in [false, true] {
         let group = if stbc { 2 } else { 1 };
         let mut previous = 0;
-        let mut boundary = Boundary::new(group, 1)?;
-        for _ in 0..64 {
-            let capacity = boundary.information_bits(symbols.code_rate(), full, short, stbc)?;
-            for requested in [previous + 1, capacity] {
+        let mut coded = 0;
+        for whole_groups in 1..=16 {
+            for (factor, increment) in (1..=4).zip([4920, 4920, 4920, 4840]) {
+                coded += increment * group;
+                let capacity = coded * 5 / 6;
+                let boundary = Boundary::new(whole_groups * group, factor)?;
                 assert_eq!(
-                    Boundary::for_information(requested, symbols.code_rate(), full, short, stbc)?,
-                    boundary
+                    boundary.information_bits(rate, full, short, stbc)?,
+                    capacity
                 );
+                for requested in [previous + 1, capacity] {
+                    let actual = Boundary::for_information(requested, rate, full, short, stbc)?;
+                    assert_eq!(
+                        (actual.symbols(), actual.factor()),
+                        (whole_groups * group, factor)
+                    );
+                }
+                previous = capacity;
             }
-            previous = capacity;
-            boundary = boundary.extra(stbc)?;
         }
     }
     assert_eq!(
@@ -580,41 +593,71 @@ fn short_segment_capacity_and_minimal_boundary() -> Result<(), Error> {
 
 #[test]
 fn malformed_stream_counts_rejected_before_stbc_arithmetic() {
+    let modern = Ltf::Modern {
+        count: 2,
+        mode: LtfMode::Two800,
+        midambles: 0,
+    };
     for nss in 0..=u8::MAX {
-        if (1..=8).contains(&nss) {
+        // NSS=1 is a positive control for each format. Other legal counts
+        // need different training/STBC geometry, so skip them here.
+        if (2..=8).contains(&nss) {
             continue;
         }
-        let rates = [
-            Rate::Vht {
-                mcs: 0,
-                nss,
-                bandwidth: Bandwidth::M80,
-                gi: ShortGi::Normal,
-            },
-            Rate::He {
-                mcs: 0,
-                nss,
-                allocation: Allocation::Full(Bandwidth::M80),
-                gi: Guard::Ns800,
-                dcm: false,
-            },
-            Rate::Eht {
-                mcs: 0,
-                nss,
-                allocation: Allocation::Full(Bandwidth::M80),
-                gi: Guard::Ns800,
-            },
-        ];
-        for rate in rates {
-            assert_eq!(rate.spatial_streams(), Err(Error::Invalid));
-            assert_eq!(
-                rate.duration(
-                    100,
-                    preamble(Format::Vht, Ltf::Legacy(2)),
-                    DataField { stbc: true, ..LDPC }
+        let cases = [
+            (
+                Rate::Vht {
+                    mcs: 0,
+                    nss,
+                    bandwidth: Bandwidth::M80,
+                    gi: ShortGi::Normal,
+                },
+                preamble(Format::Vht, Ltf::Legacy(2)),
+                true,
+            ),
+            (
+                Rate::He {
+                    mcs: 0,
+                    nss,
+                    allocation: Allocation::Full(Bandwidth::M80),
+                    gi: Guard::Ns800,
+                    dcm: false,
+                },
+                preamble(Format::HeSu, modern),
+                true,
+            ),
+            (
+                Rate::Eht {
+                    mcs: 0,
+                    nss,
+                    allocation: Allocation::Full(Bandwidth::M80),
+                    gi: Guard::Ns800,
+                },
+                preamble(
+                    Format::EhtMu {
+                        sig: 1,
+                        compressed: true,
+                    },
+                    modern,
                 ),
-                Err(Error::Invalid)
-            );
+                false, // EHT does not support STBC
+            ),
+        ];
+        for (rate, preamble, stbc) in cases {
+            let field = DataField {
+                stbc,
+                qualified_symbols: Some(64),
+                ..LDPC
+            };
+            if nss == 1 {
+                assert_eq!(rate.spatial_streams(), Ok(1));
+                assert!(rate.minimum_symbols(100, field).is_ok());
+                assert!(rate.duration(100, preamble, field).is_ok());
+            } else {
+                assert_eq!(rate.spatial_streams(), Err(Error::Invalid));
+                assert_eq!(rate.minimum_symbols(100, field), Err(Error::Invalid));
+                assert_eq!(rate.duration(100, preamble, field), Err(Error::Invalid));
+            }
         }
     }
 }

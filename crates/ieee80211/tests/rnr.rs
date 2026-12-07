@@ -25,6 +25,7 @@ fn groups_and_unknown_records_are_exactly_borrowed() -> Result<(), Box<dyn std::
     assert_eq!(records[0].group.count(), 2);
     assert!(records[0].group.filtered());
     assert!(records[0].group.colocated());
+    assert_eq!(records[0].bytes, &[1, 2]);
     assert_eq!(records[0].bytes.as_ptr(), ies[11..].as_ptr());
     assert_eq!(records[1].bytes, &[3, 4]);
     assert!(records[0].partner().is_none());
