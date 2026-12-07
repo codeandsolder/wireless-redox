@@ -459,14 +459,19 @@ scripts/native-client-abi.sh "$GUEST_BZIMAGE" "$NATIVE_MODULE_LIST" \
     "$GUEST_OUTPUT/usr/gen_init_cpio" "$SCRATCH" "$IW" "$SUPPLICANT" \
     "$HOSTAPD" "$STRACE" - "$CACHE_WRAPPER" cc > native-console.log
 scripts/reference/check-client-abi.sh native-console.log > native-wire.txt
+scripts/reference/test-client-abi.sh native-console.log "$SCRATCH"
 ```
 
 The checker verifies individual CLI outcomes, unique PHY membership and
 the actual selected PHY. It decodes strace raw I/O hex dumps independently
 of symbolic netlink decoding, resolves the actual family ID and correlates
-responses by socket and sequence. Its independent nl80211 contract requires
-the split-wiphy capability, empty discovery dumps ending successfully,
+responses by socket lifetime and sequence. Its independent nl80211 contract requires
+the split-wiphy capability, empty discovery dumps ending successfully without interruption,
 the requested missing PHY selector, and ENODEV on loopback lookup.
+Error ACKs must echo the original request header and, when uncapped, its
+complete original payload. A successful ACK alone cannot finish a dump.
+The observer qualification mutates a real capture to verify rejection of
+invalid terminal records and acceptance of different inventory order.
 Request counts, enumeration order, optional capability extensions and
 incidental transcript bytes are not compared to another implementation.
 Use strace 7.3 or compatible raw-dump format; incomplete dumps, absent

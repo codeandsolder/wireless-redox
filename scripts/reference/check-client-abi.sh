@@ -57,5 +57,5 @@ END {
     printf "Native real clients: %d PHY records; all expected exits and trace sections\n",total > "/dev/stderr";
 }'
 
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 tr -d '\r' < "$console" | awk -f "$here/client-abi-wire.awk"
