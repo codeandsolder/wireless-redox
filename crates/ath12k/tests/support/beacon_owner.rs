@@ -154,3 +154,56 @@ fn beacon_uses_acknowledged_timing_and_original_incarnation() -> Result<(), Stri
     assert!(!check(transport.vdev_state(target))?.busy);
     Ok(())
 }
+
+#[test]
+fn beacon_status_is_advisory_for_the_active_ap_only() -> Result<(), String> {
+    use super::{PIPE, STALE, vdev_response};
+    use transport::Inbound;
+    let (mut transport, endpoint, target) = runtime()?;
+    let message = vdev_response(
+        endpoint,
+        MessageId::BEACON_TX_STATUS,
+        222,
+        &[target.vdev, 0x89],
+    )?;
+    assert_eq!(
+        transport.receive(PIPE.boot, 2, &message, None),
+        Err(transport::Error::Vdev(Error::WrongPhase))
+    );
+    publish_fixture(&mut transport, target)?;
+    assert_eq!(
+        transport.receive(PIPE.boot, 2, &message, None),
+        Err(transport::Error::Vdev(Error::WrongPhase))
+    );
+    let frame = check(transport.prepare_vdev(up(target), None))?;
+    check(transport.published(frame.into_reservation(), None))?;
+    assert!(transport.receive(STALE.boot, 2, &message, None).is_err());
+    let event = Inbound::BeaconStatus {
+        observation: wmi_beacon::Observation { target, raw: 0x89 },
+        poll_tx_pipe: 3,
+    };
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 2, &message, None))?,
+        event
+    );
+    // Duplicate status is a valid observation, never a second command receipt.
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 2, &message, None))?,
+        event
+    );
+    let mut scratch = [0; 128];
+    let update = check(transport.prepare_beacon(template(target)?, &mut scratch))?;
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 2, &message, None))?,
+        event
+    );
+    assert!(check(transport.vdev_state(target))?.busy);
+    check(transport.cancel(update.into_reservation(), None))?;
+    let down = check(transport.prepare_vdev(Command::Down(target), None))?;
+    check(transport.published(down.into_reservation(), None))?;
+    assert_eq!(
+        transport.receive(PIPE.boot, 2, &message, None),
+        Err(transport::Error::Vdev(Error::WrongPhase))
+    );
+    Ok(())
+}

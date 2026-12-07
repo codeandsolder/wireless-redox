@@ -9,7 +9,7 @@
 
 use crate::{
     transport::VifTarget,
-    wmi::{MessageId, Tag},
+    wmi::{self, Message, MessageId, Tag},
 };
 use core::num::NonZeroU8;
 use wireless_ieee80211::element::{ElementId, Elements};
@@ -26,6 +26,63 @@ pub enum Error {
     ShortOutput,
     /// Aligned template exceeds the WMI byte-array TLV.
     TooLong,
+    /// Malformed, missing or duplicate status event.
+    InvalidEvent,
+    /// WMI header or TLV validation failure.
+    Wire(wmi::Error),
+}
+
+impl From<wmi::Error> for Error {
+    fn from(error: wmi::Error) -> Self {
+        Self::Wire(error)
+    }
+}
+
+/// Unsequenced firmware status event.
+///
+/// The firmware does not return the template generation, TBTT, or DTIM counter; never use this as a receipt
+/// for a specific template replacement or buffered multicast release.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Status {
+    /// Firmware-local VDEV ID.
+    pub vdev: u32,
+    /// Original uninterpreted transmission status.
+    pub raw: u32,
+}
+
+impl Status {
+    /// Decode exactly one beacon status record. Other well-formed TLVs may
+    /// be present as firmware extensions.
+    ///
+    /// # Errors
+    /// Wrong event ID, malformed TLVs, absent or repeated status record.
+    pub fn parse(payload: &[u8]) -> Result<Self, Error> {
+        let message = Message::parse(payload)?;
+        if message.header.id != MessageId::BEACON_TX_STATUS {
+            return Err(Error::InvalidEvent);
+        }
+        let mut status = None;
+        for tlv in message.tlvs.iter() {
+            if tlv.tag == Tag::BEACON_TX_STATUS {
+                let mut words = tlv.words()?;
+                let vdev = words.next().ok_or(Error::InvalidEvent)?;
+                let raw = words.next().ok_or(Error::InvalidEvent)?;
+                if status.replace(Self { vdev, raw }).is_some() {
+                    return Err(Error::InvalidEvent);
+                }
+            }
+        }
+        status.ok_or(Error::InvalidEvent)
+    }
+}
+
+/// Unsequenced status observation qualified by the current AP incarnation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Observation {
+    /// Original firmware producer and current live virtual device.
+    pub target: VifTarget,
+    /// Original uninterpreted status word.
+    pub raw: u32,
 }
 
 /// Shared MAC template with its firmware-owned TIM and derived offsets.

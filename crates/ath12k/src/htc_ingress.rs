@@ -144,6 +144,13 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Unsequenced AP beacon transmission observation.
+    BeaconStatus {
+        /// Original AP incarnation and raw status.
+        observation: crate::wmi_beacon::Observation,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Virtual device lifecycle notification.
     Vdev {
         /// Exact virtual device operation receipt.
@@ -229,6 +236,13 @@ impl Event {
                 completion,
                 poll_tx_pipe,
             },
+            Inbound::BeaconStatus {
+                observation,
+                poll_tx_pipe,
+            } => Self::BeaconStatus {
+                observation,
+                poll_tx_pipe,
+            },
             Inbound::Vdev {
                 receipt,
                 poll_tx_pipe,
@@ -247,21 +261,25 @@ impl Event {
                 start: 0,
                 len: payload.len(),
             }),
-            Inbound::Control(htc::Control::SuspendAck) => Self::Control(Control::SuspendAck),
-            Inbound::Control(htc::Control::SuspendNack) => Self::Control(Control::SuspendNack),
-            Inbound::Control(htc::Control::Wakeup) => Self::Control(Control::Wakeup),
-            Inbound::Control(htc::Control::Unknown { id, body }) => {
-                Self::Control(Control::Unknown {
-                    id,
-                    body: Extent {
-                        start: 12,
-                        len: body.len(),
-                    },
-                })
-            }
+            Inbound::Control(control) => Self::from_control(control),
+            Inbound::Discard => Self::Discard,
+        }
+    }
+
+    const fn from_control(control: htc::Control<'_>) -> Self {
+        match control {
+            htc::Control::SuspendAck => Self::Control(Control::SuspendAck),
+            htc::Control::SuspendNack => Self::Control(Control::SuspendNack),
+            htc::Control::Wakeup => Self::Control(Control::Wakeup),
+            htc::Control::Unknown { id, body } => Self::Control(Control::Unknown {
+                id,
+                body: Extent {
+                    start: 12,
+                    len: body.len(),
+                },
+            }),
             // Ready and Connect are handled by the transport itself.
-            Inbound::Control(htc::Control::Ready(_) | htc::Control::Connect(_))
-            | Inbound::Discard => Self::Discard,
+            htc::Control::Ready(_) | htc::Control::Connect(_) => Self::Discard,
         }
     }
 }

@@ -110,3 +110,30 @@ fn invalid_tim_address_and_csa_are_not_ordinary_updates() -> Result<(), String> 
     }
     Ok(())
 }
+
+#[test]
+fn status_is_unsequenced_and_rejects_malformed_records() -> Result<(), String> {
+    use wireless_ath12k::wmi_beacon::Status;
+    let message: Vec<u8> = [
+        MessageId::BEACON_TX_STATUS.get(),
+        (u32::from(Tag::BEACON_TX_STATUS.0) << 16) | 0x08,
+        3,
+        0x1234,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    assert_eq!(
+        check(Status::parse(&message))?,
+        Status {
+            vdev: 3,
+            raw: 0x1234
+        }
+    );
+    assert!(Status::parse(&message[..12]).is_err());
+    assert_eq!(Status::parse(&message[..4]), Err(Error::InvalidEvent));
+    let mut repeated = message.clone();
+    repeated.extend_from_slice(&message[4..]);
+    assert_eq!(Status::parse(&repeated), Err(Error::InvalidEvent));
+    Ok(())
+}

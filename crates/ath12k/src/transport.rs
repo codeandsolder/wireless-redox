@@ -559,6 +559,13 @@ pub enum Inbound<'a> {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Unsequenced beacon transmission observation, not a lifecycle receipt.
+    BeaconStatus {
+        /// Status qualified by the current AP incarnation.
+        observation: crate::wmi_beacon::Observation,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Matched virtual device lifecycle event.
     Vdev {
         /// Exact lifecycle completion and its operation identity.
@@ -2949,6 +2956,9 @@ impl Transport {
                         wmi::MessageId::INSTALL_KEY_COMPLETE => {
                             return self.accept_key(endpoint, binding, frame);
                         }
+                        wmi::MessageId::BEACON_TX_STATUS => {
+                            return self.accept_beacon_status(endpoint, binding, frame);
+                        }
                         wmi::MessageId::MGMT_RX | wmi::MessageId::MGMT_TX_COMPLETE => {
                             return self.accept_management(endpoint, binding, frame);
                         }
@@ -3212,6 +3222,25 @@ impl Transport {
             .map_err(|_| peer::Error::Wire(wmi_peer::Error::InvalidEvent))?;
         let event = wmi_peer::Event::parse(message).map_err(peer::Error::from)?;
         self.accept_peer(peers, peer::WireEvent::Wmi(event), Some(binding.tx_pipe))
+    }
+
+    fn accept_beacon_status<'a>(
+        &mut self,
+        endpoint: Endpoint,
+        binding: Binding,
+        frame: htc::Frame<'a>,
+    ) -> Result<Inbound<'a>, Error> {
+        self.apply_credits(frame.trailer)?;
+        let ready = self.runtime_radio()?;
+        if endpoint != ready.plan().endpoint() {
+            return Err(Error::InvalidService);
+        }
+        let status = crate::wmi_beacon::Status::parse(frame.payload).map_err(vdev::Error::from)?;
+        let observation = self.vdevs.beacon_observation(ready.radio(), status)?;
+        Ok(Inbound::BeaconStatus {
+            observation,
+            poll_tx_pipe: binding.tx_pipe,
+        })
     }
 
     fn accept_management<'a>(

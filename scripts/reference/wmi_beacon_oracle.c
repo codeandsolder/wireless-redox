@@ -21,6 +21,8 @@ typedef u32 __le32;
 static u32 u32_encode_bits(u32 value,u32 mask){return (value<<__builtin_ctz(mask))&mask;}
 static void u32p_replace_bits(u32 *word,u32 value,u32 mask){*word=(*word&~mask)|u32_encode_bits(value,mask);}
 #include "definitions.inc"
+_Static_assert(WMI_TAG_OFFLOAD_BCN_TX_STATUS_EVENT==222,"status TLV tag");
+_Static_assert(WMI_OFFLOAD_BCN_TX_STATUS_EVENTID==0x7004,"status event ID");
 struct ieee80211_mutable_offsets { size_t tim_offset, mbssid_off, cntdwn_counter_offs[2]; };
 struct ieee80211_bss_conf { bool csa_active; };
 struct ath12k_vif { void *vif; };

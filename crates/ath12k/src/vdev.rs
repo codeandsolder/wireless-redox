@@ -803,6 +803,24 @@ impl Registry {
         self.lane_mut(ticket.target)?.timeout(ticket)
     }
 
+    pub(crate) fn beacon_observation(
+        &self,
+        radio: Radio,
+        status: wmi_beacon::Status,
+    ) -> Result<wmi_beacon::Observation, Error> {
+        let lane = self.slots[Self::index(status.vdev)?]
+            .as_ref()
+            .filter(|lane| lane.target.radio == radio)
+            .ok_or(Error::WrongTarget)?;
+        if lane.kind != Some(wmi_vdev::Kind::Ap) || lane.phase != Phase::Up || !lane.beacon {
+            return Err(Error::WrongPhase);
+        }
+        Ok(wmi_beacon::Observation {
+            target: lane.target,
+            raw: status.raw,
+        })
+    }
+
     pub(crate) fn receive(&mut self, boot: BootIdentity, event: Event) -> Result<Receipt, Error> {
         let vdev = match event {
             Event::Started(started) => started.vdev,

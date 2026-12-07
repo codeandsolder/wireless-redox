@@ -31,6 +31,8 @@ impl MessageId {
     pub const BEACON_TEMPLATE: Self = Self(0x7003);
     /// Management frame transmission command.
     pub const MGMT_TX: Self = Self(0x7008);
+    /// Firmware beacon offload transmission status event.
+    pub const BEACON_TX_STATUS: Self = Self(0x7004);
     /// Management frame transmission completion event.
     pub const MGMT_TX_COMPLETE: Self = Self(0x7006);
     /// Start-scan command and scan event identifier in their respective directions.
@@ -177,6 +179,8 @@ impl Tag {
     pub const BEACON_TEMPLATE: Self = Self(103);
     /// Beacon/probe information record.
     pub const BEACON_PROBE_INFO: Self = Self(105);
+    /// Firmware beacon offload transmission status record.
+    pub const BEACON_TX_STATUS: Self = Self(222);
     /// Fixed management transmit command record.
     pub const MGMT_TX: Self = Self(422);
     /// Fixed management transmit completion record.

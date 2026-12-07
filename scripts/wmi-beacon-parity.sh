@@ -16,6 +16,7 @@ done
 sed -n '/^enum wmi_tlv_tag {/,/^};/p; /^enum wmi_cmd_group {/,/^};/p; /^#define WMI_TLV_CMD(/p; /^#define WMI_EMA_BEACON_/p; /^#define WMI_BEACON_PROTECTION_EN_BIT/p; /^struct ath12k_wmi_bcn_tmpl_ema_arg {/,/^}/p; /^struct wmi_bcn_tmpl_cmd {/,/^}/p; /^struct ath12k_wmi_bcn_prb_info_params {/,/^}/p' "$work/wmi.h" > "$work/definitions.inc"
 printf 'enum {\n' >> "$work/definitions.inc"
 sed -n '/^[[:space:]]*WMI_BCN_TX_CMDID =/,/^[[:space:]]*WMI_BCN_TMPL_CMDID,/p' "$work/wmi.h" >> "$work/definitions.inc"
+sed -n '/^[[:space:]]*WMI_MGMT_RX_EVENTID =/,/^[[:space:]]*WMI_OFFLOAD_BCN_TX_STATUS_EVENTID,/p' "$work/wmi.h" >> "$work/definitions.inc"
 printf '};\n' >> "$work/definitions.inc"
 sed -n '/^int ath12k_wmi_bcn_tmpl(/,/^}/p' "$work/wmi.c" > "$work/helpers.inc"
 . "$repo/scripts/reference/build-oracle.sh"
