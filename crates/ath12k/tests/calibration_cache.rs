@@ -263,7 +263,7 @@ fn exact_firmware_catalogs_preserve_diagnostic_values_and_provenance() -> Result
                 table: 12,
                 chain: 2,
                 chain_offset: 4,
-                combined_chain: 17,
+                reported_chain: 17,
                 result: Validity::Other(3),
                 temperature_result: Validity::One,
             })

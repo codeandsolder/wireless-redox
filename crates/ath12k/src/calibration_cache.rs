@@ -136,13 +136,13 @@ impl<'a> SwitchStats<'a> {
     }
 
     /// Total successful switches reported by the original counter.
-    #[must_use]
+    #[must_use = "use the counter to qualify retained history"]
     pub const fn count(self) -> u32 {
         self.count
     }
 
     /// Bytes beyond the known reference format.
-    #[must_use]
+    #[must_use = "preserve unqualified extension bytes"]
     pub const fn trailing(self) -> &'a [u8] {
         self.trailing
     }
@@ -290,7 +290,7 @@ impl Profile {
     }
 
     /// Physical chip belonging to the catalog.
-    #[must_use]
+    #[must_use = "bind diagnostic records to their physical chip"]
     pub const fn chip(self) -> Chip {
         self.chip
     }
@@ -363,7 +363,7 @@ pub struct Combined {
     /// Raw chain index offset.
     pub chain_offset: i32,
     /// Reported combined index (not recalculated).
-    pub combined_chain: i32,
+    pub reported_chain: i32,
     /// Raw test result, including categorical values.
     pub result: Validity,
     /// Raw temperature validity result.
@@ -532,7 +532,7 @@ impl Observation {
                     table: signed(table),
                     chain: signed(chain),
                     chain_offset: signed(offset),
-                    combined_chain: signed(combined),
+                    reported_chain: signed(combined),
                     result: Validity::decode(result),
                     temperature_result: Validity::decode(temperature),
                 })
