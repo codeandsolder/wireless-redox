@@ -138,3 +138,40 @@ are synthetic layout fixtures, not measured distance or firmware parity.
    shared arithmetic in #262.
 3. Parent #219 owns cooperative known-distance hardware qualification,
    production PMSR integration and capability advertisement.
+
+## Windows host-driver cross-check (2026-12-07)
+
+Official Microsoft Update Catalog entry `a51d5654-965a-4cfb-9cc2-e06eb3a7cb5c`
+identifies MediaTek Wi-Fi 7 MT7925 Wireless LAN Card, version 26.40.3.70,
+PCI VEN_14C3 DEV_7925 SUBSYS_E0FF17AA. The CAB includes the driver and
+MT7925/0717 INF device matches. This is a separate September 2026 driver
+and firmware distribution, not the August captured firmware's exact build.
+
+- Catalog: https://www.catalog.update.microsoft.com/ScopedViewInline.aspx?updateid=a51d5654-965a-4cfb-9cc2-e06eb3a7cb5c
+- CAB SHA-256: `972f3801b472a095d09e5d653b39332f4285e6f9b55e7641b92560e897134ca2`
+- `mtkwecx.sys` SHA-256: `5d6fdf9ae826a22ee2f504a6a23ac800372e0d2e3f8207184b06cd59696c63e2`
+- Acer artifact directory: `ftm-321-20261207/windows-driver` beneath the captured firmware's `pp16-analysis` directory.
+- `ExportWindowsFtm.java` and `ExportDispatch.java` generate `ftm-xrefs.txt` and `dispatch.txt` from the saved Ghidra project. `extract_wdi_table.py` validates the PE hash and exports `wdi-task-table.txt` directly from its file-backed sections.
+
+The FTM names are not evidence of an implemented WDI operation:
+`0x14008cd94` names task `0x88`, `0x14007ad6c` names completion
+`0x40050089`, and `0x14008d078` classifies `0x88` as a task.
+The ordinary request handler at `0x140081b80` routes classified tasks to
+`0x14008d820` (log name `MTCxTaskSendCommand`). This iterates a table
+at `0x140297d70`, stride `0x76`, count u16 at `0x1402984d0`.
+The file-initialized table contains 16 records, IDs
+`09 0a 11 04 06 07 5a 0b 08 64 05 0e 0f 66 69 ff`.
+There is no `0x88` entry. The no-match branch at ordinary IRQL completes
+the request with `0xc0000001` (unsuccessful). Thus the static ordinary
+WDI dispatch does not expose an FTM handler. This does not exclude
+runtime table changes, a separate vendor-specific path, another driver
+revision or the firmware's internal timing implementation.
+
+Evidence hashes:
+
+- `wdi-task-table.txt`: `e414581807044525cd32f5c9686654cc8e8522001c03e38f8028bca1ddf632c6`
+- `dispatch.txt`: `ed2f4c2ab0cf881a8b0752f87925be04e1e5029e01c4850ca7eaaa899ad8c530`
+- `ftm-xrefs.txt`: `ddb24fb5615d5c7428167bf0c4bea5256a5ba8ba80c997257c21cb3799145037`
+
+No Windows binary was executed. Do not copy the OS-level task identifier
+or the related MT6897 RTT identifier into the native MCU command enum.
