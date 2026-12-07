@@ -539,14 +539,28 @@ fn interface_change_keeps_old_registration_until_external_commit() -> Result<(),
 
 #[test]
 fn role_values_and_mlo_qualification_are_explicit() -> Result<(), Error> {
-    for number in 0..=u8::MAX {
-        let decoded = Role::from_uapi(u32::from(number));
-        if let Some(role) = decoded {
-            assert_eq!(role as u8, number);
-            assert!(role.bit() & wireless_cfg80211::inventory::capability::ROLE_MASK != 0);
-        } else if number < 15 {
-            assert!(matches!(number, 0 | 5));
-        }
+    let roles = [
+        (1, Role::Adhoc),
+        (2, Role::Station),
+        (3, Role::Ap),
+        (4, Role::ApVlan),
+        (6, Role::Monitor),
+        (7, Role::Mesh),
+        (8, Role::P2pClient),
+        (9, Role::P2pGo),
+        (10, Role::P2pDevice),
+        (11, Role::Ocb),
+        (12, Role::Nan),
+        (13, Role::NanData),
+        (14, Role::Pd),
+    ];
+    for (number, role) in roles {
+        assert_eq!(Role::from_uapi(number), Some(role));
+        assert_eq!(role as u32, number);
+        assert_eq!(role.bit(), 1 << number);
+    }
+    for number in [0, 5, 15, 16, 255, 256, u32::MAX] {
+        assert_eq!(Role::from_uapi(number), None);
     }
     let mut member = radio(RADIO, &[]);
     member.common.mlo_roles = Role::Ap.bit();

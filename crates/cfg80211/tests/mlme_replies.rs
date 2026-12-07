@@ -94,6 +94,32 @@ fn header(mlme: Mlme, command: u8) -> Test<Vec<u8>> {
     )?;
     Ok(bytes)
 }
+// Compare complete independent wire fixtures without constraining the
+// relative order of distinct netlink attributes.
+fn fields(mut bytes: &[u8]) -> Test<Vec<(u16, &[u8])>> {
+    let mut result = Vec::new();
+    while !bytes.is_empty() {
+        let header = bytes.get(..4).ok_or("short attribute")?;
+        let length = usize::from(u16::from_ne_bytes([header[0], header[1]]));
+        let kind = u16::from_ne_bytes([header[2], header[3]]);
+        let payload = bytes.get(4..length).ok_or("bad attribute length")?;
+        let padded = length.next_multiple_of(4);
+        let padding = bytes.get(length..padded).ok_or("short padding")?;
+        assert!(padding.iter().all(|&b| b == 0));
+        result.push((kind, payload));
+        bytes = bytes.get(padded..).ok_or("short attribute")?;
+    }
+    result.sort_unstable();
+    Ok(result)
+}
+fn assert_message(actual: &[u8], expected: &[u8]) -> Test {
+    assert_eq!(actual.get(..4), expected.get(..4));
+    assert_eq!(
+        fields(actual.get(4..).ok_or("header")?)?,
+        fields(expected.get(4..).ok_or("header")?)?
+    );
+    Ok(())
+}
 #[test]
 fn exact_unprotected_event_commands_alignment_and_no_partial_publication() -> Test {
     let mlme = interface()?;
@@ -145,14 +171,14 @@ fn exact_unprotected_event_commands_alignment_and_no_partial_publication() -> Te
         .ok_or("throttled")?;
         multicast(event);
         assert_eq!(event.length, size);
-        assert_eq!(&output[..size], expected);
+        assert_message(&output[..size], &expected)?;
         assert_eq!(output[size], 0xaa);
     }
     Ok(())
 }
 
 #[test]
-fn beacon_attempt_throttling_and_reset_follow_reference() -> Test {
+fn beacon_attempt_throttling_and_reset_limit_notification_rate() -> Test {
     let mlme = interface()?;
     let bytes = frame(8, 12);
     let beacon = Notice::from_rejection(&bytes, PmfError::Unprotected(Unprotected::Beacon))
@@ -196,7 +222,7 @@ fn beacon_attempt_throttling_and_reset_follow_reference() -> Test {
 }
 
 #[test]
-fn association_report_and_timeout_order_are_exact() -> Test {
+fn association_report_and_timeout_fields_are_exact() -> Test {
     let mlme = interface()?;
     let mut output = [0xaa; 256];
     let bytes = frame(1, 6);
@@ -215,7 +241,7 @@ fn association_report_and_timeout_order_are_exact() -> Test {
         Encoding::new(&mut output, 0, false),
     ))?;
     multicast(event);
-    assert_eq!(&output[..event.length], expected);
+    assert_message(&output[..event.length], &expected)?;
     let mut expected = header(mlme, u::NL80211_CMD_ASSOCIATE)?;
     attr(&mut expected, u::NL80211_ATTR_TIMED_OUT, &[])?;
     attr(&mut expected, u::NL80211_ATTR_MAC, &PEER)?;
@@ -225,7 +251,7 @@ fn association_report_and_timeout_order_are_exact() -> Test {
         Encoding::new(&mut output, 0, false),
     ))?;
     multicast(event);
-    assert_eq!(&output[..event.length], expected);
+    assert_message(&output[..event.length], &expected)?;
     assert_eq!(
         mlme.timeout(
             MlmeFrame::Deauthentication,
@@ -255,6 +281,16 @@ fn invalid_mlo_and_external_destinations_fail_before_encoding() -> Test {
         links: &[],
         fils: Fils::default(),
     };
+    // The corresponding valid input must be accepted, otherwise an
+    // unrelated validation error could satisfy all negative cases.
+    let mut valid = [0xaa; 512];
+    multicast(check(mlme.connection(
+        Connection {
+            links: &[link],
+            ..result
+        },
+        Encoding::new(&mut valid, 0, false),
+    ))?);
     for invalid in [
         Connection {
             peer: None,
@@ -292,6 +328,8 @@ fn invalid_mlo_and_external_destinations_fail_before_encoding() -> Test {
         ssid: b"net",
         akm: 0x000f_ac08,
     };
+    let event = check(mlme.external_auth(request, Encoding::new(&mut valid, 0, false)))?;
+    assert_eq!(event.destination, Destination::Unicast(socket));
     let foreign = Socket {
         namespace: NonZeroU64::new(2).ok_or("namespace")?,
         ..socket
@@ -367,17 +405,27 @@ fn fils_failed_connect_never_exports_keys_and_debug_redacts_scratch() -> Test {
         &7u16.to_ne_bytes(),
     )?;
     attr(&mut expected, u::NL80211_ATTR_ASSOC_ENCRYPTED, &[])?;
-    assert_eq!(&output[..event.length], expected);
+    assert_message(&output[..event.length], &expected)?;
     let result = Connection {
         outcome: ConnectionOutcome::Roam,
         ..result
     };
     let event = check(mlme.connection(result, Encoding::new(&mut output, 0, false)))?;
-    assert!(
-        output[..event.length]
-            .windows(key.len())
-            .any(|window| window == key)
-    );
+    let attrs = fields(&output[4..event.length])?;
+    for (kind, expected) in [
+        (u::NL80211_ATTR_FILS_KEK, key.as_slice()),
+        (u::NL80211_ATTR_PMK, key.as_slice()),
+        (u::NL80211_ATTR_PMKID, pmkid.as_slice()),
+    ] {
+        assert_eq!(
+            attrs
+                .iter()
+                .filter(|(k, _)| *k == kind)
+                .map(|(_, v)| *v)
+                .collect::<Vec<_>>(),
+            [expected]
+        );
+    }
     let mut other_output = [0xaa; 512];
     let other_event = check(mlme.connection(
         Connection {
