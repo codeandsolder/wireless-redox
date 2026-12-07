@@ -690,12 +690,36 @@ where
         id: WiphyId,
         operation: impl FnOnce(&mut F, &mut Registry<'_, P>) -> T,
     ) -> Result<T> {
-        let device = self.device_mut(id)?;
+        self.with_terminal_owned(registry, id, (), |frontend, registry, ()| {
+            operation(frontend, registry)
+        })
+        .map_err(|(reason, ())| reason)
+    }
+
+    /// Transfer an original terminal owner only after locating its exact
+    /// frontend. A rejected route returns the owner intact, including
+    /// after a slot has been reused by a different device.
+    ///
+    /// The operation itself is responsible for preserving ownership if
+    /// its own validation fails.
+    ///
+    /// # Errors
+    /// Foreign or unprepared frontend; the operation was not invoked.
+    pub fn with_terminal_owned<P: ProfileSource, O, T>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        id: WiphyId,
+        owner: O,
+        operation: impl FnOnce(&mut F, &mut Registry<'_, P>, O) -> T,
+    ) -> core::result::Result<T, (Error, O)> {
+        let device = match self.device_mut(id) {
+            Ok(device) => device,
+            Err(error) => return Err((error, owner)),
+        };
         if device.phase == Phase::Reserved {
-            return Err(Error::NO_DEVICE);
+            return Err((Error::NO_DEVICE, owner));
         }
-        let result = operation(&mut device.frontend, registry);
-        Ok(result)
+        Ok(operation(&mut device.frontend, registry, owner))
     }
 
     fn next_ticket(&mut self, destination: Destination, purpose: Purpose) -> Result<Ticket> {

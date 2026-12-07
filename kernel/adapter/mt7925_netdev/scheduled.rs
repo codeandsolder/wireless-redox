@@ -26,7 +26,11 @@ use wireless_mt7925::{
     status::{self, Station},
     token, tx,
     tx_admission::{Grant, InterfaceRoute, Waveform},
+    txfree,
 };
+
+#[path = "scheduled/terminal.rs"]
+pub(crate) mod terminal;
 
 use super::super::{
     mt7925::ReceiveSink,
@@ -191,6 +195,7 @@ impl Proofs {
 pub(crate) struct Account {
     publication: station::Publication,
     proofs: Arc<Proofs>,
+    retirement: Retirement,
 }
 
 /// Per-link descriptor configuration obtained from the acknowledged native
@@ -306,6 +311,7 @@ where
     let account = Account {
         publication,
         proofs: proofs.clone(),
+        retirement: Retirement::NeverVisible,
     };
     let (request, key, report) = account.request(policy).map_err(StageFailure::Private)?;
     let storage = PacketStorage::allocate().map_err(StageFailure::Private)?;
@@ -347,91 +353,136 @@ pub(crate) struct TerminalPacket {
     pub(crate) packet: CpuPacket,
     pub(crate) terminal: mac::Terminal,
     pub(crate) acked: bool,
+    pub(crate) evidence: Retirement,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Retirement {
     /// Both physical token owners and any independent TX status retired.
-    Physical(Evidence),
+    Physical {
+        token: token::Ticket,
+        firmware: txfree::Release,
+        status: Evidence,
+    },
     /// Original private owner returned before any possible visibility.
     NeverVisible,
     /// Original owner returned only after the actual physical fence.
     Fenced,
 }
 
+/// The native owner is CPU-only, but the original shared scheduler receipt
+/// has not yet been consumed. Evidence lives in the same allocation so
+/// queueing, retry, and routing failure cannot lose or recreate it.
+pub(crate) struct Pending(Packet<Account>);
+
 pub(crate) struct RetirementFailure {
-    pub(crate) packet: Packet<Account>,
+    pub(crate) pending: Pending,
     pub(crate) reason: Error,
 }
 
-/// Discharge the exact scheduler account only after original native packet
-/// ownership returns. No ACK or airtime is inferred from token-free events.
-#[inline(never)]
-pub(crate) fn retire(
-    radio: &mut Radio<CpuPacket>,
-    mut packet: Packet<Account>,
-    evidence: Retirement,
-    now_us: u64,
-) -> core::result::Result<TerminalPacket, RetirementFailure> {
-    if packet.lease.is_some() {
-        return Err(RetirementFailure {
-            packet,
-            reason: EBUSY,
-        });
+impl Pending {
+    pub(crate) fn physical(retired: Retired<Account>, evidence: Evidence) -> Self {
+        let Retired {
+            mut packet,
+            token,
+            firmware,
+        } = retired;
+        packet.account.retirement = Retirement::Physical {
+            token,
+            firmware,
+            status: evidence,
+        };
+        Self(packet)
     }
-    let Some(original) = packet.take_single_cpu() else {
-        return Err(RetirementFailure {
-            packet,
-            reason: EINVAL,
-        });
-    };
-    let publication = packet.account.publication.mac();
-    let acked = match &evidence {
-        Retirement::Physical(Evidence::Tracked {
-            ticket,
-            outcome: status::Outcome::Reported(report),
-        }) if ticket.station() == packet.station
-            && report.wlan == packet.station.wlan
-            && report.pid == ticket.pid() =>
-        {
-            report.acknowledged() == Some(true)
-        }
-        _ => false,
-    };
-    let result = match evidence {
-        Retirement::Physical(_) => radio.complete(publication, Completion::Unmeasured, now_us),
-        Retirement::NeverVisible => radio.discard_unpublished(publication),
-        Retirement::Fenced => radio.discard_after_fence(publication),
-    };
-    let terminal = match result {
-        Ok(terminal) => terminal,
-        Err(_) => {
-            packet.restore_single_cpu(original);
+
+    pub(crate) fn never_visible(mut packet: Packet<Account>) -> Self {
+        packet.account.retirement = Retirement::NeverVisible;
+        Self(packet)
+    }
+
+    pub(crate) fn fenced(mut packet: Packet<Account>) -> Self {
+        packet.account.retirement = Retirement::Fenced;
+        Self(packet)
+    }
+
+    pub(crate) fn epoch(&self) -> wireless_mt7925::session::Epoch {
+        self.0.station.epoch
+    }
+
+    /// Discharge the exact scheduler account only after original native
+    /// ownership returns. No ACK or airtime is inferred from token-free
+    /// events. Every rejection returns the original owner AND evidence.
+    #[inline(never)]
+    pub(crate) fn retire(
+        self,
+        radio: &mut Radio<CpuPacket>,
+        now_us: u64,
+    ) -> core::result::Result<TerminalPacket, RetirementFailure> {
+        let Self(mut packet) = self;
+        if packet.lease.is_some() {
             return Err(RetirementFailure {
-                packet,
-                reason: EIO,
+                pending: Self(packet),
+                reason: EBUSY,
             });
         }
-    };
-    Ok(TerminalPacket {
-        packet: original,
-        terminal,
-        acked,
-    })
-}
-
-/// Join the native terminal evidence without losing the original skb.
-pub(crate) fn complete(
-    radio: &mut Radio<CpuPacket>,
-    retired: Retired<Account>,
-    evidence: Evidence,
-    now_us: u64,
-) -> core::result::Result<TerminalPacket, RetirementFailure> {
-    retire(
-        radio,
-        retired.packet,
-        Retirement::Physical(evidence),
-        now_us,
-    )
+        let evidence = packet.account.retirement;
+        if let Retirement::Physical {
+            token, firmware, ..
+        } = evidence
+            && (token.epoch() != packet.station.epoch || token.id() != firmware.id)
+        {
+            return Err(RetirementFailure {
+                pending: Self(packet),
+                reason: EINVAL,
+            });
+        }
+        let Some(original) = packet.take_single_cpu() else {
+            return Err(RetirementFailure {
+                pending: Self(packet),
+                reason: EINVAL,
+            });
+        };
+        let publication = packet.account.publication.mac();
+        let acked = match evidence {
+            Retirement::Physical {
+                status:
+                    Evidence::Tracked {
+                        ticket,
+                        outcome: status::Outcome::Reported(report),
+                    },
+                ..
+            } if ticket.station() == packet.station
+                && report.wlan == packet.station.wlan
+                && report.pid == ticket.pid() =>
+            {
+                report.acknowledged() == Some(true)
+            }
+            _ => false,
+        };
+        let result = match evidence {
+            Retirement::Physical { .. } => {
+                radio.complete(publication, Completion::Unmeasured, now_us)
+            }
+            Retirement::NeverVisible => radio.discard_unpublished(publication),
+            Retirement::Fenced => radio.discard_after_fence(publication),
+        };
+        let terminal = match result {
+            Ok(terminal) => terminal,
+            Err(_) => {
+                packet.restore_single_cpu(original);
+                return Err(RetirementFailure {
+                    pending: Self(packet),
+                    reason: EIO,
+                });
+            }
+        };
+        Ok(TerminalPacket {
+            packet: original,
+            terminal,
+            acked,
+            evidence,
+        })
+    }
 }
 
 /// Physical WFDMA publication of original shared scheduler receipts. The

@@ -361,6 +361,21 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         router.with_terminal(&mut inventory.registry(), id, operation)
     }
 
+    /// Terminal routing that preserves an original native owner even when
+    /// the device lookup rejects it before invoking the callback.
+    pub(crate) fn terminal_owned<O, T>(
+        &self,
+        id: WiphyId,
+        owner: O,
+        operation: impl FnOnce(&mut F, &mut Registry<'_, P>, O) -> T,
+    ) -> core::result::Result<T, (dispatch::Error, O)> {
+        let mut state = self.state.lock();
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        router.with_terminal_owned(&mut inventory.registry(), id, owner, operation)
+    }
+
     /// Deliver an event from its original native owner. Allocation is before
     /// serialization; transport delivery is outside it. The exact frontend
     /// cannot retire before its native receipt is joined with the result.

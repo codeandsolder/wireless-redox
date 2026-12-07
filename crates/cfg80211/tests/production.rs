@@ -176,6 +176,37 @@ fn exact_device_routing_and_socket_incarnation() -> Test {
     Ok(())
 }
 #[test]
+fn terminal_routing_retains_original_owner_on_missing_or_private_device() -> Test {
+    let (mut inv, mut router) = init()?;
+    let mut reg = inv.registry();
+    let radio = nz(2)?;
+    let id = check(router.reserve(&mut reg, NS, Profile(radio), Device::new(radio)))?;
+    let packet = Box::new([1u8, 2, 3]);
+    let allocation = core::ptr::from_ref(packet.as_ref());
+    let rejected = router
+        .with_terminal_owned(&mut reg, id, packet, |_, _, _| ())
+        .err()
+        .ok_or("private device accepted terminal owner")?;
+    assert_eq!(rejected.0, Error::NO_DEVICE);
+    assert_eq!(core::ptr::from_ref(rejected.1.as_ref()), allocation);
+
+    check(router.publish(&mut reg, id))?;
+    check(router.close::<Profile, Vec<u8>>(&mut reg, id))?;
+    router.close_registration();
+    let packet = check(router.with_terminal_owned(&mut reg, id, rejected.1, |_, _, owner| owner))?;
+    assert_eq!(core::ptr::from_ref(packet.as_ref()), allocation);
+    let _ = check(router.retire::<Profile, Vec<u8>>(&mut reg, id))?;
+
+    let rejected = router
+        .with_terminal_owned(&mut reg, id, packet, |_, _, _| ())
+        .err()
+        .ok_or("retired device accepted terminal owner")?;
+    assert_eq!(core::ptr::from_ref(rejected.1.as_ref()), allocation);
+    assert_eq!(*rejected.1, [1, 2, 3]);
+    Ok(())
+}
+
+#[test]
 fn failed_creation_and_retirement_join_original_work() -> Test {
     let (mut inv, mut router) = init()?;
     let mut reg = inv.registry();

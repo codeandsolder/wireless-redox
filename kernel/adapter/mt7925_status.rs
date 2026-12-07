@@ -41,6 +41,7 @@ pub(crate) struct Retired<T> {
 }
 
 /// Explicit status evidence for the original MAC accounting owner.
+#[derive(Clone, Copy)]
 pub(crate) enum Evidence {
     Untracked,
     Tracked { ticket: Ticket, outcome: Outcome },

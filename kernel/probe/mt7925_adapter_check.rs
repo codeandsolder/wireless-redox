@@ -624,13 +624,13 @@ mod lifecycle_check {
     };
 
     use super::mt7925_netdev::scheduled::{
-        self, Account, Policy as ScheduledPolicy, Proofs, Retirement, RetirementFailure,
-        StageFailure, TerminalPacket,
+        self, Account, Pending, Policy as ScheduledPolicy, Proofs, RetirementFailure, StageFailure,
+        TerminalPacket,
     };
     type ScheduledLive<'a> = mt7925_device::Live<
         'a,
         Account,
-        Diagnostic,
+        kernel::sync::Arc<scheduled::terminal::Deferred<TerminalDiagnostic>>,
         Diagnostic,
         Diagnostic,
         Diagnostic,
@@ -674,21 +674,36 @@ mod lifecycle_check {
         kernel::sync::Arc<Proofs>,
     ) -> core::result::Result<token::Ticket, StageFailure> = scheduled::stage;
 
+    pub(super) struct TerminalDiagnostic;
+    impl scheduled::terminal::Sink for TerminalDiagnostic {
+        fn finish(&self, pending: Pending) -> core::result::Result<(), Pending> {
+            Err(pending)
+        }
+        fn record(&self, _: wireless_mt7925::session::Epoch, _: wireless_mt7925::txfree::Record) {}
+        fn fault(&self, _: wireless_mt7925::status::Error) {}
+    }
+    type Deferred = scheduled::terminal::Deferred<TerminalDiagnostic>;
+
+    #[used]
+    static ALLOCATE_TERMINAL: fn(TerminalDiagnostic) -> Result<kernel::sync::Arc<Deferred>> =
+        Deferred::allocate;
+    #[used]
+    static JOIN_TERMINAL: fn(&kernel::sync::Arc<Deferred>) -> Result = Deferred::seal_join;
+    #[used]
+    static ENQUEUE_TERMINAL: fn(&kernel::sync::Arc<Deferred>, Pending) = Deferred::enqueue;
+
     #[used]
     static RETIRE_SHARED: fn(
+        Pending,
         &mut ScheduledRadio,
-        mt7925_mac::Packet<Account>,
-        Retirement,
         u64,
-    ) -> core::result::Result<TerminalPacket, RetirementFailure> = scheduled::retire;
+    ) -> core::result::Result<TerminalPacket, RetirementFailure> = Pending::retire;
 
     #[used]
     static COMPLETE_SHARED: fn(
-        &mut ScheduledRadio,
         mt7925_status::Retired<Account>,
         mt7925_status::Evidence,
-        u64,
-    ) -> core::result::Result<TerminalPacket, RetirementFailure> = scheduled::complete;
+    ) -> Pending = Pending::physical;
 
     #[used]
     static PROOFS: fn(KVVec<scheduled::WaveformGrant>) -> Result<kernel::sync::Arc<Proofs>> =
