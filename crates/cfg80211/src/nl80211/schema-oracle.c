@@ -28,8 +28,6 @@ enum custom { CUSTOM_validate_ie_attr, CUSTOM_validate_beacon_head, CUSTOM_valid
     CUSTOM_validate_uhr_operation };
 struct netlink_range_validation { uint64_t min, max; };
 struct netlink_range_validation_signed { int64_t min, max; };
-struct nlattr;
-struct netlink_ext_ack;
 struct nla_policy {
     enum kind type;
     unsigned len, strict_start_type;
@@ -38,7 +36,6 @@ struct nla_policy {
     const struct netlink_range_validation *range;
     const struct nla_policy *nested_policy;
     enum custom callback;
-    int (*validate)(const struct nlattr *, struct netlink_ext_ack *);
     const struct netlink_range_validation_signed *range_signed;
     const char *reject_message;
     uint32_t mask, bitfield32_valid;
@@ -54,13 +51,7 @@ struct nla_policy {
 #define NLA_POLICY_ETH_ADDR_COMPAT NLA_POLICY_EXACT_LEN_WARN(ETH_ALEN)
 #define NLA_POLICY_NESTED(p) { .type = NLA_NESTED, .nested_policy = p, .len = ARRAY_SIZE(p) - 1 }
 #define NLA_POLICY_NESTED_ARRAY(p) { .type = NLA_NESTED_ARRAY, .nested_policy = p, .len = ARRAY_SIZE(p) - 1 }
-#ifdef PARITY
-#include "oracle-runtime.h"
-#define CALLBACK(fn) .validate = fn,
-#else
-#define CALLBACK(fn)
-#endif
-#define NLA_POLICY_VALIDATE_FN(tp, fn, ...) { .type = tp, .validation_type = FUNCTION, CALLBACK(fn) .callback = CUSTOM_##fn, .len = __VA_ARGS__ + 0 }
+#define NLA_POLICY_VALIDATE_FN(tp, fn, ...) { .type = tp, .validation_type = FUNCTION, .callback = CUSTOM_##fn, .len = __VA_ARGS__ + 0 }
 #include "policy.inc"
 
 struct table {
@@ -273,24 +264,9 @@ static int emit_kernel_schema(void)
     return 0;
 }
 
-#ifdef PARITY
-#define NLA_VALIDATE_NONE NONE
-#define NLA_VALIDATE_MIN MIN
-#define NLA_VALIDATE_MAX MAX
-#define NLA_VALIDATE_RANGE RANGE
-#define NLA_VALIDATE_RANGE_WARN_TOO_LONG WARN_LONG
-#define NLA_VALIDATE_RANGE_PTR FULL_RANGE
-#define NLA_VALIDATE_FUNCTION FUNCTION
-#define NLA_VALIDATE_MASK MASK
-#include "oracle-fixtures.h"
-#endif
 
 int main(int argc, char **argv)
 {
-#ifdef PARITY
-    if (argc == 2 && !strcmp(argv[1], "fixtures"))
-        { int result = fixtures(); if (!result) notification_fixtures(); return result; }
-#endif
     if (argc != 2)
         return 2;
     if (!strcmp(argv[1], "uapi")) {

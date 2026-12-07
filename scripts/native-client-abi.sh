@@ -1,35 +1,32 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # Real client ABI qualification, using only disposable guest modules.
-# Usage: client-abi-parity.sh MODE IMAGE MODULE_LIST GEN_INIT_CPIO SCRATCH
+# Usage: native-client-abi.sh IMAGE MODULE_LIST GEN_INIT_CPIO SCRATCH
 #        IW SUPPLICANT HOSTAPD STRACE EXTRA_LIB_DIR CACHE_WRAPPER CC [args...]
 # MODULE_LIST contains absolute module filenames in dependency order, one
-# per line. Use the same image, client binaries and libraries for both modes.
+# per line. The native nl80211 module must be selected exclusively.
 # EXTRA_LIB_DIR may be "-" if all dependencies are installed on the host.
 set -eu
-mode=${1:?native or reference mode}
-case "$mode" in native|reference) ;; *) exit 2 ;; esac
-image=$(realpath "${2:?kernel image}")
-modules=$(realpath "${3:?module list}")
-gen_cpio=$(realpath "${4:?gen_init_cpio}")
-scratch=$(realpath "${5:?scratch directory}")
-iw=$(realpath "${6:?iw}")
-supplicant=$(realpath "${7:?wpa_supplicant}")
-hostapd=$(realpath "${8:?hostapd}")
-strace=$(realpath "${9:?strace}")
-shift 9
+image=$(realpath "${1:?kernel image}")
+modules=$(realpath "${2:?module list}")
+gen_cpio=$(realpath "${3:?gen_init_cpio}")
+scratch=$(realpath "${4:?scratch directory}")
+iw=$(realpath "${5:?iw}")
+supplicant=$(realpath "${6:?wpa_supplicant}")
+hostapd=$(realpath "${7:?hostapd}")
+strace=$(realpath "${8:?strace}")
+shift 8
 extra=${1:?extra library directory or -}
 shift
 : "${1:?managed compiler required}"
 if [ "$extra" = "-" ]; then extra=; else extra=$(realpath "$extra"); fi
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 work=$(mktemp -d "$scratch/native-client-vm.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
 . "$here/reference/build-oracle.sh"
 compile_oracle "$work" "$here/reference/client_abi_init.c" init "$@" -std=gnu17 -O2 -Wall -Wextra -Werror
 # Link static PID 1; the actual clients are dynamically linked, unmodified.
 (cd "$work"; "$@" -static init.o -o init)
-printf '%s\n' "$mode" > "$work/mode"
 printf 'ap_scan=1\n' > "$work/supplicant.conf"
 printf 'interface=lo\ndriver=nl80211\nssid=redox-fixture\nhw_mode=g\nchannel=1\n' > "$work/hostapd.conf"
 # gen_init_cpio input is whitespace-delimited. Reject unsupported paths.
@@ -53,7 +50,6 @@ dir /usr/lib 0755 0 0
 slink /lib64 /usr/lib 0777 0 0
 slink /lib /usr/lib 0777 0 0
 file /init $work/init 0755 0 0
-file /mode $work/mode 0644 0 0
 file /etc/supplicant.conf $work/supplicant.conf 0644 0 0
 file /etc/hostapd.conf $work/hostapd.conf 0644 0 0
 file /usr/bin/iw $iw 0755 0 0
@@ -103,4 +99,4 @@ if ! timeout 180 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 3
 fi
 cat "$work/console.log"
 rg -q 'CLIENT PROBE PASS' "$work/console.log"
-"$here/reference/check-client-abi.sh" "$mode" "$work/console.log" >&2
+"$here/reference/check-client-abi.sh" "$work/console.log" >&2

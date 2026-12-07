@@ -1,6 +1,12 @@
 # Reference and provenance
 
-**Historical research evidence:** the differential comparison harnesses below describe previous investigation, not current validation requirements. Routine CI tests independent observable behavior and verifies the generated nl80211 UAPI schema; it does not run legacy-library comparison scripts. Obsolete harnesses are being removed. Preserve source attribution and independently supported technical findings.
+## Current validation policy
+
+The native Rust workspace is tested against independent wire contracts, known-answer cryptographic vectors, packet ownership and failure/recovery behavior. Routine CI runs native tests, strict lint, documentation and declaration-only nl80211 schema verification. The original C implementation is a provenance and interface reference, not a behavioral test oracle.
+
+Run the workspace tests with the managed compiler/cache. For explicit nl80211 schema qualification, use the pinned reference preparation and declaration generator described in [the kernel probe guide](../kernel/probe/README.md). That guide also documents the native-only real-client, production-core and netdev guest checks. Physical-device acceptance is separate.
+
+**Historical research evidence:** the comparison observations below are retained for attribution and technical provenance, not current validation. The complete historical harnesses remain in [the pre-retirement revision](https://github.com/codeandsolder/wireless-redox/tree/0d31f04cc061fe4b1a0140c327903dc8f0b98ca1).
 
 Initial reference: OpenWrt wireless backports 7.2 at codeandsolder/openwrt-acer-wave-7
 commit cddc97c3999149e28f42fe0a2f5ede28868d7506 (Linux base 6.18.64).
@@ -21,11 +27,11 @@ slicing and explicit protocol-version validation rather than exposing unchecked
 C pointer access. FCS and variable-length subtype payloads are outside the fixed header parser;
 Block Ack and mesh control have dedicated typed decoders. The channel mapping is not a regulatory check.
 
-## Differential check
+## Historical protocol geometry qualification
 
-`scripts/reference-parity.sh <backports-7.2.tar.zst> <scratch-dir> <cargo-target-dir> <compiler> [args...]`
-checks the exact pinned archive SHA-256, extracts the original C function bodies
-and compares their outputs to the Rust implementation. Exhaustive domains:
+The retired reference C comparison
+checked the exact pinned archive SHA-256, extracted the original C function bodies
+and compared their outputs to the Rust implementation. Exhaustive domains:
 65,536 frame controls, 393,216 forward channel conversions and 16,777,216
 serial-number pairs (two predicates per pair). Backports 7.2 has a higher
 6 GHz channel conversion limit (253) than base Linux 6.18 (233); the tests
@@ -34,13 +40,12 @@ The parser deliberately rejects nonzero protocol versions; the raw length
 helper retains Linux's bitfield behavior over all frame-control values.
 
 
-## MAC receive reorder oracle
+## MAC receive reorder provenance
 
-`scripts/reorder-parity.sh` accepts the same arguments as the protocol
-differential check. It compiles the original sequence helpers and receive
+The retired reorder C comparison compiled the original sequence helpers and receive
 reorder functions from the pinned backports archive's
 `net/mac80211/rx.c` using a small userspace packet-queue and timer harness.
-It compares the receive head, complete MPDU count, delivery order/path,
+It compared the receive head, complete MPDU count, delivery order/path,
 and discarded packet ownership after each of 67,668 trace operations.
 These differential checks formerly ran in shared CI; they have been retired as gates.
 
@@ -59,13 +64,12 @@ source. Block Ack and QoS field layouts derive from Linux
 layouts were cross-checked against Wireshark's
 `epan/dissectors/packet-ieee80211.c` (structural format reference).
 
+## MSDU decapsulation and aggregate geometry
 
-## MSDU decapsulation and aggregate geometry oracle
-
-`scripts/msdu-parity.sh` accepts the same arguments. It extracts the original
+The retired MSDU C comparison extracted the original
 `ieee80211_get_8023_tunnel_proto`, `__ieee80211_get_mesh_hdrlen`, and
 `ieee80211_amsdu_subframe_length` helpers from backports 7.2 net/wireless/util.c.
-It compares the complete 16-bit EtherType domain with RFC1042, Bridge-Tunnel
+It compared the complete 16-bit EtherType domain with RFC1042, Bridge-Tunnel
 and one nonmatching SNAP prefix; all nonreserved mesh flag octets; and
 every nonoverflowing mesh subframe length for each of the three length
 conventions and each defined address-extension mode.
@@ -87,16 +91,15 @@ admission, legacy cipher checks and subframe SA/DA filtering). Mesh forwarding
 must consume the decoded TTL, sequence and extended addresses before final
 Ethernet delivery.
 
+## Qualcomm HTC/WMI control wire and capabilities
 
-## Qualcomm HTC/WMI control wire and capability oracle
-
-`scripts/control-parity.sh ARCHIVE PATCH_761 SCRATCH_DIR CARGO_TARGET_DIR COMPILER [ARGS...]`
-extracts unmodified HTC header construction and base WMI service decoding
-from the pinned backports archive. It also extracts the original
+The retired control C comparison
+extracted unmodified HTC header construction and base WMI service decoding
+from the pinned backports archive. It also extracted the original
 `ath12k_wmi_decode_service_bitmap` from Wave 7 patch 761 at the same
 reference commit. The patch SHA-256 is
 `67f1cefdf206e025370b1126f77ea52a4e2b848210f35b23c651bb95e1b8e12b`.
-Both inputs must match their digests. The oracle compares 182,611 output
+Both inputs must match their digests. The oracle compared 182,611 output
 records: tag/service constants, 73,602 HTC TX headers (all nine endpoints,
 all 4,089 payload lengths and both credit-flow states), 65,536 WMI TLV
 tag/length combinations, 128 base services and 43,344 explicit-offset
@@ -130,16 +133,15 @@ The C oracle does not yet verify all WMI command/event schemas or live
 firmware exchanges; hardware capture and Kbuild integration remain
 separate campaign work.
 
-
 ## HTT version and ring setup
 
-`scripts/htt-parity.sh ARCHIVE SCRATCH_DIR CARGO_TARGET_DIR COMPILER [ARGS...]`
-extracts the original `ath12k_dp_tx_get_ring_id_type`,
+The retired htt C comparison
+extracted the original `ath12k_dp_tx_get_ring_id_type`,
 `ath12k_dp_tx_htt_srng_setup`, `ath12k_dp_tx_htt_h2t_ver_req_msg`, and
 `ath12k_dp_tx_htt_rx_filter_setup` from
 backports 7.2 dp_htt.c and their definitions from dp_htt.h, dp.h and hal.h.
 The harness supplies fake HAL geometry and packet allocation, not kernel
-DMA or firmware behavior. It compares both metadata version requests and
+DMA or firmware behavior. It compared both metadata version requests and
 220,320 ring setup messages: nine reference routing cases, three MAC IDs,
 255 descriptor widths, one-entry and maximum representable geometry, and
 all 16 swap/low-threshold flag combinations. The RX selection corpus adds
@@ -159,15 +161,14 @@ type, not a magic validity bit. Unknown events remain borrowed and no peer
 lifetime state is mutated during parsing. The oracle does not exercise
 actual firmware or descriptor publication.
 
-
 ## SRNG and REO retirement
 
-`scripts/srng-reo-parity.sh ARCHIVE SCRATCH_DIR CARGO_TARGET_DIR COMPILER [ARGS...]`
-compiles original source/destination cursor helpers from hal.c and REO
+The retired srng-reo C comparison
+compiled original source/destination cursor helpers from hal.c and REO
 command constructors from wifi7/hal_rx.c and the original TLV64 header
-encoder. The ring trace compares 137,216 steps (67 ring sizes, 16 word
+encoder. The ring trace compared 137,216 steps (67 ring sizes, 16 word
 strides, 128 steps), source free counts, destination availability, next
-slot and new head/tail. The command oracle compares 524,288 fixed-size
+slot and new head/tail. The command oracle compared 524,288 fixed-size
 entries, all 256 Wave 7 command numbers, all 256 high DMA address bytes
 and eight statistics/delete/flush flag combinations. The harness selects
 the delete and flush flags from Wave 7 patches 746 and 748; it is not an
@@ -219,8 +220,8 @@ The 32-byte completion layout, address-info and cookie fields derive from
 pinned backports archive. Patch 752 supplies the actual terminal-release
 predicate; its SHA-256 at the pinned Wave 7 commit is
 `bbf9d889391abb38317f6ff4194a2ee340c177d5ca9949c9addecbb40400a726`.
-`scripts/wbm-parity.sh` extracts and compiles that C predicate and the
-original cookie generator, then checks all 128 source/status combinations,
+The retired wbm C comparison extracted and compiled that C predicate and the
+original cookie generator, then checked all 128 source/status combinations,
 the three original release counter arrays, all 1,048,576 wire cookie
 values and 8,192 deterministic packed completion entries. The descriptor
 comparison uses the original bit masks, not a Linux MMIO/DMA simulation.
@@ -271,10 +272,9 @@ kernel DMA adapter or a live hardware validation.
 The 32-byte TCL encoder is derived from the original
 `ath12k/wifi7/hal_tx.c` and `hal_desc.h`; the 72-byte six-buffer
 MSDU extension format and TCP segment control fields follow Wave 7
-patches 758 and 779. The differential harness
-`scripts/tcl-parity.sh ARCHIVE PATCH758 PATCH779 SCRATCH TARGET COMPILER [ARGS...]`
-compiles the extracted C command constructor, buffer writer and TSO
-encoder. It compares 65,536 commands, 8,192 SG extensions and 24,576
+patches 758 and 779. The retired TCL comparison
+compiled the extracted C command constructor, buffer writer and TSO
+encoder. It compared 65,536 commands, 8,192 SG extensions and 24,576
 TSO segment extensions byte-for-byte, including address high bits,
 metadata, classification, checksums, encapsulation/crypto overrides,
 TCP flags, IDs, sequence wrap and IPv4/IPv6 header geometry.
@@ -299,8 +299,8 @@ doorbell and cancel any unpublished reservations after failure.
 
 ## Wi-Fi 7 RX refill, peer metadata and WBM release
 
-`scripts/rx-parity.sh ARCHIVE PATCH733 SCRATCH TARGET COMPILER [ARGS...]`
-extracts the original `wifi7/hal_rx.c` buffer-address constructor,
+The retired rx C comparison
+extracted the original `wifi7/hal_rx.c` buffer-address constructor,
 reader and WBM RX error parser, and `wifi7/dp_rx.c` peer-ID decoder.
 All 65,536 refill address descriptors, 262,144 metadata records across
 four negotiated versions and 131,072 WBM RX parser cases matched.
@@ -315,11 +315,10 @@ physical word alongside the cookie and converted VA. Origin routing
 checks both identities against the original radio's registered
 cookie directory. It does not dereference returned hardware VAs.
 
-
 ## Compact QCN9274-family RX descriptors
 
-`scripts/rx-compact-parity.sh ARCHIVE PATCH737 SCRATCH TARGET COMPILER [ARGS...]`
-applies the pinned Wave 7 multi-buffer extraction fix (patch 737) to
+The retired rx-compact C comparison
+applied the pinned Wave 7 multi-buffer extraction fix (patch 737) to
 the original QCN9274 HAL. IPQ5332 and QCN6432 share this 128-byte
 prefix: 48 bytes MSDU-end and 80 bytes MPDU-start. The comparison
 covers descriptor size, offsets, qword masks, and 65,536 independently
@@ -328,8 +327,8 @@ and transmitter address. Rust rejects incomplete terminal metadata.
 
 ## Receive fragment packet-number admission
 
-`scripts/fragment-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
-extracts `ath12k_dp_rx_h_get_pn`, `ieee80211_hdrlen`, and
+The retired fragment C comparison
+extracted `ath12k_dp_rx_h_get_pn`, `ieee80211_hdrlen`, and
 `ath12k_wifi7_dp_rx_h_defrag_validate_incr_pn` verbatim from the pinned
 backports archive. The native fragment collector is compared against
 65,536 deterministic CCMP/GCMP sequences of two to sixteen fragments,
@@ -341,8 +340,8 @@ oracle for those stronger invariants.
 
 ## Michael receive MIC
 
-`scripts/michael-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
-extracts the original Linux Michael implementation and address-role
+The retired michael C comparison
+extracted the original Linux Michael implementation and address-role
 helpers. The native implementation is compared on 16,384 deterministic
 vectors covering all DS, QoS and HT header shapes and payload lengths
 0–1023. Native tests additionally verify streaming across fragment
@@ -350,8 +349,8 @@ boundaries, including a split within the final eight-byte MSDU MIC.
 
 ## RX format normalization
 
-`scripts/rx-decap-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
-extracts original ath12k crypto-overhead and raw/native-Wi-Fi
+The retired rx-decap C comparison
+extracted original ath12k crypto-overhead and raw/native-Wi-Fi
 undecapsulation helpers together with Linux header-length, address-role
 and Ethernet conversion functions. Compares complete Ethernet output
 bytes for 32,768 deterministic frames across all DS configurations,
@@ -363,10 +362,10 @@ ports and invalid descriptors.
 
 ## WMI key commands
 
-`scripts/wmi-key-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
-extracts the original `ath12k_wmi_vdev_install_key` body, WMI TLV tags,
+The retired wmi-key C comparison
+extracted the original `ath12k_wmi_vdev_install_key` body, WMI TLV tags,
 cipher/key enums and packed structures from the pinned backports archive.
-The minimal host harness compares the full command header and both TLVs
+The minimal host harness compared the full command header and both TLVs
 byte-for-byte for 14,336 deterministic install/remove commands: supported
 data and management ciphers, all legal key indices and kinds, receive
 counters, TKIP MIC lengths, zeroed reserved fields and synthetic key bytes.
@@ -384,8 +383,8 @@ retirement rather than accepting data with uncertain configuration.
 
 ### Management integrity and MIC notifications
 
-`scripts/bip-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
-extracts the original mac80211 BIP AAD, IPN, CMAC and GMAC helpers.
+The retired bip C comparison
+extracted the original mac80211 BIP AAD, IPN, CMAC and GMAC helpers.
 The crypto shim records the exact authenticated transcript (not an AES
 implementation); 16,384 cases cover both integrity key classes and all four
 BIP algorithms. Independent OpenSSL known-answer tags exercise the Rust
@@ -402,8 +401,8 @@ must bind the event to the live interface and MLME multicast group.
 
 ### Management action classification and receive protection
 
-`scripts/management-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
-extracts the original action category and public action enums and three
+The retired management C comparison
+extracted the original action category and public action enums and three
 predicates from `include/linux/ieee80211.h`. Compares all 65,536 category
 and action-code combinations against the shared native classifier.
 `pmf` tests exercise native clear/BIP/AEAD admission, separate management
@@ -429,9 +428,9 @@ rejected management frame. Userspace owns SA Query and recovery.
 
 ### MLME notification ABI
 
-`scripts/mlme-replies-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
-extracts the original notification functions from pinned backports 7.2
-`net/wireless/nl80211.c` and compares 1,629 complete generic-netlink
+The retired mlme-replies C comparison
+extracted the original notification functions from pinned backports 7.2
+`net/wireless/nl80211.c` and compared 1,629 complete generic-netlink
 payloads and multicast/unicast routes. Cases cover split SME raw
 authentication/association, request IEs including present-empty,
 U-APSD zero versus absent, reconnect flag, auth/assoc timeouts,
@@ -459,13 +458,12 @@ remain separate qualification steps.
 
 ### AP/GO beacon, CSA and station power-save policy
 
-`scripts/ap-tim-parity.sh` accepts the protocol differential arguments. It
-extracts the original normal-band TIM/DTIM functions from backports 7.2
+The retired AP TIM C comparison extracted the original normal-band TIM/DTIM functions from backports 7.2
 `net/mac80211/tx.c` and the TID selection, frame selection and More Data
 helpers from `net/mac80211/sta_info.c`. The two independent userspace C
 harnesses compare 8,192 TIM elements and 16,384 PS-Poll/U-APSD selections
 (including frame order, driver TID masks, service limit and More Data).
-The archive digest is checked and the C compilation uses managed sccache.
+The archive digest is checked and the C compilation used managed sccache.
 
 Native AP ownership is organized by interface, link incarnation and
 association incarnation. Beacon retrieval does not consume a TBTT. Host
@@ -487,8 +485,8 @@ does not establish kernel or physical-radio operation.
 
 ### Management transmission
 
-`scripts/mgmt-tx-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
-extracts the original `ath12k_wmi_mgmt_send` and frequency selection
+The retired mgmt-tx C comparison
+extracted the original `ath12k_wmi_mgmt_send` and frequency selection
 helper, with the original packed structures and TLV enum. Compares 16,384
 full WMI command byte streams across variable frame lengths, DMA
 addresses, vdev and descriptor IDs, ROC and MLO link selection. Native
@@ -499,8 +497,8 @@ alone cannot authorize release or ID reuse.
 
 ### Station MLME and MLO association
 
-`scripts/mlme-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
-extracts original Linux `ieee80211_send_auth`,
+The retired mlme C comparison
+extracted original Linux `ieee80211_send_auth`,
 `ieee80211_send_deauth_disassoc`, `ieee80211_rx_mgmt_auth`,
 `ieee80211_auth`, `ieee80211_do_assoc` and the management TX status
 branch from the pinned backports. Compares 4,096 authentication and
@@ -525,8 +523,8 @@ is inferred from these host-side checks.
 
 ### Scan commands and lifecycle
 
-`scan-parity.sh` extracts the pinned original start/stop scan helpers and
-wire structures and compares 8,192 start and 8,192 stop messages in the
+The retired scan C comparison extracted the pinned original start/stop scan helpers and
+wire structures and compared 8,192 start and 8,192 stop messages in the
 equivalent subset. Native behavior deliberately differs from the original C
 where the C fails to initialize scan priority, reverses the BSSID hint copy,
 or declares an IE length for data it has discarded. The native encoder
@@ -539,8 +537,8 @@ release a published operation without a terminal event or quiesced reset.
 
 ### QMI memory negotiation and fixed reservations
 
-`scripts/qmi-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
-uses the original QMI encoding functions from Linux v6.18.64
+The retired qmi C comparison
+used the original QMI encoding functions from Linux v6.18.64
 and the original ath12k EI tables from the pinned backports archive.
 The kernel source and header hashes are checked before extraction.
 The native Rust decoder validates 4,096 generated original C requests,
@@ -662,15 +660,15 @@ original target and service tables with the IPQ5332 and QCN6432 extents.
 
 ### Native CE transport and hardware initialization
 
-`scripts/ce-parity.sh ARCHIVE SCRATCH_DIR CARGO_TARGET_DIR COMPILER [ARGS...]`
-extracts the original `ath12k_wifi7_hal_ce_src_set_desc`,
+The retired ce C comparison
+extracted the original `ath12k_wifi7_hal_ce_src_set_desc`,
 `ath12k_wifi7_hal_ce_dst_set_desc` and
 `ath12k_wifi7_hal_ce_dst_status_get_length` helpers and their definitions
 from the pinned `wifi7/hal.c`, `hal.h` and `hal_desc.h`. The 131,072 cases
 exercise 40-bit address boundaries, every nonzero 16-bit transfer length,
 all transfer IDs, both byte-swap states, and status length clearing while
 preserving all other status fields and the fourth source descriptor word.
-This oracle compares descriptor bytes, not actual device execution.
+This oracle compared descriptor bytes, not actual device execution.
 
 CE ownership uses the existing SRNG staged/published/consumed/reclaimed
 cursors. Receive buffers remain owned until both FIFO destination progress
@@ -700,7 +698,6 @@ resources, DMA barriers, interrupt delivery and reset semantics. Device-wide
 CE initialization must be confirmed before HTC startup, after WLAN_MODE
 acknowledgment. Tests model register ordering, selector failure and ring
 ownership using synthetic backends; physical silicon validation is separate.
-
 
 ### Concrete CE/HIF and HTC startup
 
@@ -941,10 +938,10 @@ captured user's RU size/offset. HE-SIG-B1 records have no positional
 metadata, so only agreed 20 MHz allocations are emitted. Wider B1 words
 remain available in telemetry without fabricated channel placement.
 Current radiotap HE reserves TB data6 bits 5..7, despite older Linux
-definitions. The monitor oracle checks 4096 HE-MU vectors using the
-original masks and independently verified UL/DL correction. Physical monitor capture qualification, transformed-body reconstruction where evidence permits, board regulatory integration, firmware regulatory programming, ordered VDEV ingress drainage, and hardware FCS/RSSI qualification remain integration gates. `scripts/monitor-parity.sh` extracts the original
+definitions. The monitor oracle checked 4096 HE-MU vectors using the
+original masks and independently verified UL/DL correction. Physical monitor capture qualification, transformed-body reconstruction where evidence permits, board regulatory integration, firmware regulatory programming, ordered VDEV ingress drainage, and hardware FCS/RSSI qualification remain integration gates. The retired monitor C comparison extracted the original
 descriptor structures, masks and capture extent definitions from pinned
-backports-7.2 and compares 102,400 vectors plus 64 embedded references.
+backports-7.2 and compared 102,400 vectors plus 64 embedded references.
 Firmware does not provide an ID generation, so rotation reduces immediate
 reuse but cannot itself distinguish arbitrary delayed duplicate IDs.
 
@@ -1037,7 +1034,6 @@ separate band ranges and chain masks, and derives its local MAC and
 creation stream counts from Unified Ready. Linux cfg80211 authorization
 remains independent of firmware frequency bounds.
 
-
 The shared Linux netdev bridge now registers the receive-only monitor role
 on the original wiphy (radiotap type, no Ethernet header translation, no
 unqualified injection). The process-context owner retains the original
@@ -1098,7 +1094,7 @@ The profile intersects the independent board channel list, then the
 shared Linux wiphy/regulatory validation; current DFS region qualifies
 5.9 GHz admission (firmware service 247 or a known non-FCC region).
 The monitor policy advertises no station/AP/scan operation.
-`scripts/ath12k-profile-parity.sh` extracts and compiles the hash-pinned
+The retired ath12k-profile C comparison extracted and compiled the hash-pinned
 original C tables and HE/EHT PPE functions; 102 channels, 12 rates and
 368 NSS/RU combinations match byte-for-byte. The platform supplies the
 actual board channel power/flags and EHT enable policy; no RF power is
@@ -1237,11 +1233,10 @@ slots, eliminating stale addresses outside a new profile after recovery.
 The actual Wave 7 target mapping and hardware cookie-conversion behavior
 remain target qualification items.
 
-## Qualcomm VDEV command oracle
+## Qualcomm VDEV commands
 
-`scripts/wmi-vdev-parity.sh` accepts the pinned backports archive, scratch
-and Cargo target directories, and the configured compiler command. It extracts
-original ath12k WMI command builders and compares 5,808 serialized commands
+The retired WMI VDEV comparison used the pinned backports archive and
+original ath12k WMI command builders and compared 5,808 serialized commands
 (528 parameter sets across create, start, up, restart, down, stop, delete and
 four typed parameter commands).
 The inputs exercise radio IDs, interface types, SSIDs, stream counts, MBSSID,
@@ -1249,18 +1244,17 @@ MLO partner arrays, puncturing and HE/EHT channel-center transformations.
 The Rust lifecycle tests separately cover ownership, completion correlation,
 monitor ordering, cancellation, timeout and malformed event handling.
 
-## Qualcomm peer lifetime command oracle
+## Qualcomm peer lifetime commands
 
-`scripts/wmi-peer-parity.sh` extracts the original peer create/delete builders,
+The retired wmi-peer C comparison extracted the original peer create/delete builders,
 command/event enumerations, and event structures from the pinned backports
-archive. It compares all 256 wire VDEV values, three peer types and both MLO
+archive. It compared all 256 wire VDEV values, three peer types and both MLO
 flags (3,072 commands and 3,072 fixed completion records). The Rust decoder
-checks the address-qualified deletion and association events independently.
+checked the address-qualified deletion and association events independently.
 The host lifecycle tests cover independent HTT unmap and WMI delete response
 ordering, publication rollback, cancellation, stale reservations and reset
 proof. Neither event embeds a host incarnation: ordered ingress and dependent
 owner drain are mandatory before firmware ID reuse.
-
 
 ### MT7925 boot-derived wiphy profile
 
@@ -1286,16 +1280,16 @@ absence, and the firmware-backed regulatory transition/permission matrix.
 The legacy executable comparison is retired; source provenance above is
 retained. See [MT7925 behavior migration](qualification/mt7925-behavior-migration.md).
 
-## Transmit Block Ack state and action oracle
+## Transmit Block Ack state and actions
 
-`scripts/tx-ba-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
-extracts the original ADDBA/DELBA action constructors, extension handling,
+The retired tx-ba C comparison
+extracted the original ADDBA/DELBA action constructors, extension handling,
 TX BA start/ready/operational/stop callbacks and both timer callbacks from
 backports 7.2 `net/mac80211/agg-tx.c`, `agg-rx.c` and `ht.c`. The C
 harness supplies packet storage, timers, serialization and driver results,
-then compares the complete action bytes, negotiated driver parameters,
+then compared the complete action bytes, negotiated driver parameters,
 stop operations and queue admission at serialized boundaries across 16,384
-deterministic traces. The oracle uses canonical, in-range peer responses;
+deterministic traces. The oracle used canonical, in-range peer responses;
 malformed responses and deliberately strengthened lifetime invariants are
 covered by native tests. It does not emulate firmware or kernel scheduling.
 
@@ -1340,24 +1334,24 @@ Multipart dump continuations retain the exact record and section cursor;
 scan completion retains its original request until terminal delivery or
 definitive destination loss. No key material is returned in GET_KEY.
 
-`scripts/dispatch-parity.sh` extracts the unmodified key index, cipher and
+The retired dispatch C comparison extracted the unmodified key index, cipher and
 key settings validators from pinned backports 7.2 `net/wireless/util.c`.
 The oracle covers 142,560 combinations of capabilities, cipher, key index,
 pairwise scope, installation mode, material length and sequence length and
-compares Linux errno values. Native integration transcripts independently
+compared Linux errno values. Native integration transcripts independently
 exercise discovery, scan cancellation/delivery, namespace and privilege
 boundaries, stale registrations, BSS holds/expiry, key transactions, AP
 channel validation, endpoint ownership, and interrupted multipart encoding.
 This oracle is not a full kernel socket or radio simulation. The generic
 netlink transport and hardware-specific runtime composition remain separate
 integration steps; only actually supported operations may be advertised.
-## Software security provider and framing oracle
+## Software security provider and framing
 
-`scripts/crypto-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
-extracts the original CCMP/GCMP authenticated header and nonce construction
+The retired crypto C comparison
+extracted the original CCMP/GCMP authenticated header and nonce construction
 from backports 7.2 `net/mac80211/wpa.c` and both TKIP mixing phases and the
 S-box from `net/mac80211/tkip.c`, checking the pinned archive digest.
-It compares 32,768 deterministic inputs per algorithm with the native
+It compared 32,768 deterministic inputs per algorithm with the native
 implementation, including four-address and QoS headers, SPP A-MSDU,
 management address translation and packet-number boundaries.
 
@@ -1365,7 +1359,7 @@ AES, ARC4 and CRC primitives use the Linux crypto implementation, with
 preallocated, per-context request and scatterlist storage. Diagnostic kernel
 probes include independent OpenSSL EVP AES known answers generated by
 `scripts/crypto-kat-vectors.sh`, RFC 6229 ARC4 and a CRC32 known answer.
-This oracle is a development dependency only. Host ownership tests exercise
+The retired oracle was a development dependency only. Host ownership tests exercise
 failed authentication and stale key/link evidence; neither those tests nor
 the framing comparison proves runtime kernel-provider or hardware parity.
 
@@ -1397,10 +1391,10 @@ orders are supported. Named probe IEs stay preferred; the last accepted
 capability, beacon interval and observation metadata are separate fields.
 The 30-second expiry boundary is inclusive, with wrapping monotonic time.
 
-`scripts/bss-parity.sh` extracts cmp_bss, cfg80211_combine_bsses,
+The retired bss C comparison extracted cmp_bss, cfg80211_combine_bsses,
 __cfg80211_unlink_bss, cfg80211_bss_expire_oldest and __cfg80211_bss_expire
 from the verified backports archive. The reference adapter supplies
-userspace list/RCU/allocation bookkeeping and compares 40,032 actual Rust
+userspace list/RCU/allocation bookkeeping and compared 40,032 actual Rust
 cache decisions across missing/hidden/named SSID lengths, address/channel
 matching, both arrival orders, pressure, holds, expiry and wraparound.
 Focused tests additionally check original buffer pointers and returned
@@ -1432,7 +1426,7 @@ non-inheritance lists or ambiguous reconstructed SSID are rejected. Unlike
 the reference's u8 local merged-length variable, complete profiles larger
 than 255 bytes retain their full length.
 
-`scripts/mbssid-parity.sh` extracts the original cfg80211 profile parser,
+The retired mbssid C comparison extracted the original cfg80211 profile parser,
 IE reconstruction and BSSID generation, with exact Basic MLE helpers, from
 the verified backports archive. The userspace publication boundary records
 generated bytes, comparing 16,384 deterministic full-advertisement
@@ -1459,7 +1453,7 @@ channel, parameter or BSSID claims. The differential harness compares the
 original iterator transcript, original first-match MLD callback and all
 256 operating classes, including truncated group geometry. Focused native
 tests separately cover the stricter ambiguity/outer-IE checks and disabled
-link flags. Run `scripts/rnr-parity.sh ARCHIVE SCRATCH TARGET COMPILER...`.
+link flags.
 
 ### Rate-quality evidence
 
@@ -1468,7 +1462,7 @@ separate from the inferred retry-chain denominator. The latter follows the
 pinned Linux `net/mac80211/rc80211_minstrel_ht.c` status-accounting branch:
 try count multiplied by original aggregate length, with reported successful
 MPDUs credited to the final rate. It does not infer member ACKs or individual
-retry counts. `scripts/rate-quality-parity.sh` extracts and runs that original
+retry counts. The retired rate-quality C comparison extracted and runs that original
 C branch for both status layouts, including repeated rates and no-ACK and
 missing-aggregate status; fixtures avoid the original 16-bit counter overflow.
 The Rust estimator uses checked widened counts and independently verifies
@@ -1478,13 +1472,13 @@ delegation; no target firmware probing support is presumed.
 
 ### SMPS and operating-mode transition ownership
 
-`scripts/smps-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
-extracts the pinned mac80211 HT SMPS transmit and receive switches,
+The retired smps C comparison
+extracted the pinned mac80211 HT SMPS transmit and receive switches,
 nl80211 mode conversion, managed automatic policy, VHT operating-mode
 handler, receive-chain context aggregation and HE OMI prepare/finalize
-functions. It compares 46,935 transcript lines, including every VHT
+functions. It compared 46,935 transcript lines, including every VHT
 operating-mode byte against the reference capability/current-mode cases
-(the VHT oracle compares the operating-mode fields before RF clipping).
+(the VHT oracle compared the operating-mode fields before RF clipping).
 The HE comparison exercises bandwidth transition ordering, not a Linux
 HE A-Control parser; Rust tests separately exhaust the normalized 12-bit
 HE OM information field.
@@ -1508,13 +1502,11 @@ chain programming and acknowledgement/TXOP evidence, and apply the
 resulting rate/RTS/UL restrictions through the original owners. Do not
 advertise unsupported capabilities based on the shared policy alone.
 
-
 ### Same-kernel native nl80211 client qualification (#247)
 
-The isolated native and original-C guest modes of
-`scripts/client-abi-parity.sh` now pass on the same rebuilt Linux 6.18.64
-kernel image, configuration and client binaries. The exact normalized
-comparison is 18/18 solicited request/reply/ACK/DONE exchanges, with 97
+The historical same-kernel comparison passed on the same rebuilt Linux 6.18.64
+kernel image, configuration and client binaries. The historical normalized
+comparison was 18/18 solicited request/reply/ACK/DONE exchanges, with 97
 additional exact native PHY records. The guest kernel ring is emitted
 separately after all client traces to prevent asynchronous printk from
 corrupting strace byte rows. The normalizer rejects missing log framing
@@ -1552,13 +1544,13 @@ its required domain returns EINVAL. Private domain changes invalidate the
 inventory discovery revision; global changes advance the global owner
 revision.
 
-`scripts/station-reply-parity.sh` extracts the patched OpenWrt C station and
-rate encoder paths and compares 18,432 records across scalar validity masks,
+The retired station-reply C comparison extracted the patched OpenWrt C station and
+rate encoder paths and compared 18,432 records across scalar validity masks,
 32/64-bit counter validity, PHY rate fields, station and NAN identities,
-alignment, and NEW/DEL commands. The oracle uses qualified bitrate inputs
+alignment, and NEW/DEL commands. The oracle used qualified bitrate inputs
 rather than testing PHY rate arithmetic and does not exercise the optional
-per-TID, association IE, or MLO detail blocks. Existing regulatory reply
-parity compares 4,864 original records. The production-core guest exercises
+per-TID, association IE, or MLO detail blocks. Retired regulatory reply
+parity compared 4,864 original records. The production-core guest exercises
 unmodified iw station dump/get and regulatory queries using explicitly
 simulated owner records bound to the guest loopback selector; it does not
 measure radio traffic.
