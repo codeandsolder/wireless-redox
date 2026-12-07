@@ -10,6 +10,8 @@
 pub(crate) mod core_sink;
 #[path = "wave7_datapath/producer.rs"]
 pub(crate) mod producer;
+#[path = "wave7_datapath/pump.rs"]
+pub(crate) mod pump;
 #[path = "wave7_datapath/receive.rs"]
 pub(crate) mod receive;
 #[path = "wave7_datapath/status.rs"]
@@ -264,25 +266,51 @@ where
             && !self.visible
     }
 
-    /// Map the original already normalized Ethernet skb without copying it.
-    /// The slot remains occupied on all pre-staging errors. No RF or
-    /// physical route is inferred from a numeric link or peer ID.
+    /// Prepare immutable shared and physical authority before mapping.
+    /// No physical activity or DMA mapping exists yet. The containing
+    /// producer retains the original reserved skb outside the Core lock.
     #[inline(never)]
-    pub(crate) fn prepare<I: ProfileSource, R: PolicyProvider, K>(
+    pub(crate) fn plan<I: ProfileSource, R: PolicyProvider, K>(
         &mut self,
         controller: &htc::Controller<P>,
         authorities: &mut Authorities<'_, '_, '_, I, R>,
         link: &StationLink<'_, K>,
-        slot: &mut Option<Pending>,
+        pending: &Pending,
     ) -> core::result::Result<(), Failure> {
         if !self.idle() {
             return Err(Failure::Ownership);
         }
-        let pending = slot.as_mut().ok_or(Failure::Ownership)?;
         self.prepare_shared(authorities, link, pending.reservation)?;
         if let Err(error) = self.qualify(controller, link, pending.reservation) {
             self.publication = None;
             return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Map the original normalized Ethernet skb outside Core. Reserve
+    /// terminal capacity first and preserve the original private receipt
+    /// on every definite preparation failure.
+    #[inline(never)]
+    pub(crate) fn stage(
+        &mut self,
+        slot: &mut Option<Pending>,
+    ) -> core::result::Result<(), Failure> {
+        if self.credit.is_some()
+            || self.packet.is_some()
+            || self.returned.is_some()
+            || self.armed
+            || self.visible
+        {
+            return Err(Failure::Ownership);
+        }
+        let pending = slot.as_mut().ok_or(Failure::Ownership)?;
+        let plan = self.plan.as_ref().ok_or(Failure::Ownership)?;
+        let publication = self.publication.as_ref().ok_or(Failure::Ownership)?.mac();
+        if plan.reservation != pending.reservation
+            || publication.reservation() != pending.reservation
+        {
+            return Err(Failure::Ownership);
         }
         let credit = match self.inbox.reserve() {
             Ok(credit) => credit,
@@ -293,11 +321,10 @@ where
             }
         };
         self.credit = Some(credit);
-        let plan = self.plan.as_ref().ok_or(Failure::Ownership)?;
         match Self::map(
             &self.physical,
             pending,
-            self.publication.as_ref().ok_or(Failure::Ownership)?.mac(),
+            publication,
             plan.route,
             plan.metadata,
             credit,
@@ -315,6 +342,42 @@ where
                 Err(error.into())
             }
         }
+    }
+
+    pub(crate) fn route(&self) -> core::result::Result<mac::Route, Failure> {
+        Ok(self
+            .publication
+            .as_ref()
+            .ok_or(Failure::Ownership)?
+            .mac()
+            .route())
+    }
+
+    /// Discard an unexecuted mapping plan, not an actual physical owner.
+    /// The caller still owns the original pending scheduler reservation.
+    pub(crate) fn cancel_plan(&mut self, pending: &Pending) -> core::result::Result<(), Failure> {
+        if self.idle() {
+            return Ok(());
+        }
+        if self.credit.is_some()
+            || self.packet.is_some()
+            || self.returned.is_some()
+            || self.armed
+            || self.visible
+            || self
+                .plan
+                .as_ref()
+                .is_none_or(|plan| plan.reservation != pending.reservation)
+            || self
+                .publication
+                .as_ref()
+                .is_none_or(|publication| publication.mac().reservation() != pending.reservation)
+        {
+            return Err(Failure::Ownership);
+        }
+        self.plan = None;
+        self.publication = None;
+        Ok(())
     }
 
     #[inline(never)]

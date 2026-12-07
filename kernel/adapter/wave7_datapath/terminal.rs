@@ -274,6 +274,10 @@ impl<S: Sink> Deferred<S> {
         )
     }
 
+    pub(crate) fn producer_fault(&self, failure: Failure) {
+        self.sink.fault(failure);
+    }
+
     pub(crate) fn inbox(&self) -> Arc<Inbox> {
         self.inbox.clone()
     }

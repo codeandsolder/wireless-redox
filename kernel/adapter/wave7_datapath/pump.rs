@@ -1,0 +1,562 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Original shared radio producer. HIF serializes physical publication;
+//! Core serializes shared admission and receipts. DMA preparation runs
+//! between those Core transactions. All native callbacks defer to workers.
+
+use super::{
+    Failure, Staged, StationCharge,
+    producer::{Cursor, Step},
+    status, terminal,
+};
+use crate::{
+    genl::RequestBuffer,
+    hif_start,
+    host_skb::HostSkb,
+    htc,
+    irq_lock::{flush, reschedule},
+    netdev::{Submission, Transmit},
+    production_core::Core,
+    wireless_core::Radio,
+};
+use core::num::{NonZeroU64, NonZeroUsize};
+use kernel::{
+    prelude::*,
+    sync::{Arc, Mutex},
+    time::{ClockSource, Monotonic, NSEC_PER_MSEC, NSEC_PER_USEC},
+    workqueue::{DelayedWork, WorkItem},
+};
+use wireless_ath12k::transport::BootIdentity;
+use wireless_cfg80211::{
+    dispatch::{self, Operation, Target, operations::ControlFrame},
+    endpoint::Activation,
+    inventory::{self, ProfileSource, Registry, WiphyId},
+    runtime::{
+        control_port,
+        production::{Reservation as CommandReservation, Response},
+        station,
+    },
+};
+use wireless_mac80211::tx_scheduler::Ac;
+
+type Endpoint = Activation<inventory::Activation>;
+type Rejected = station::Rejected<HostSkb>;
+type Outcome<T> = core::result::Result<T, Failure>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Clock {
+    pub ms: u64,
+    pub us: u64,
+}
+
+impl Clock {
+    fn now() -> Self {
+        let now = Monotonic::ktime_get();
+        Self {
+            ms: u64::try_from(now / NSEC_PER_MSEC).unwrap_or_default(),
+            us: u64::try_from(now / NSEC_PER_USEC).unwrap_or_default(),
+        }
+    }
+}
+
+/// Project the original owners, not another queue or peer table. All these
+/// methods run inside Core; the implementation must not acquire HIF.
+pub(crate) trait Owner<P: htc::Protocol, I: ProfileSource>: Send + 'static
+where
+    P::Metadata: From<StationCharge>,
+{
+    fn boot(&self) -> BootIdentity;
+    fn tx_owners(&mut self) -> dispatch::Result<(&mut Radio<HostSkb>, &mut status::Queue)>;
+    fn enqueue(
+        &mut self,
+        registry: &mut Registry<'_, I>,
+        activation: Endpoint,
+        packet: HostSkb,
+        clock: Clock,
+    ) -> core::result::Result<(), Rejected>;
+    fn qualify_control<'a>(
+        &self,
+        registry: &Registry<'_, I>,
+        target: Target,
+        frame: ControlFrame<'a>,
+    ) -> dispatch::Result<control_port::Transmit<'a>>;
+    fn enqueue_control(
+        &mut self,
+        registry: &mut Registry<'_, I>,
+        target: Target,
+        frame: ControlFrame<'_>,
+        request: control_port::Transmit<'_>,
+        packet: HostSkb,
+        clock: Clock,
+    ) -> core::result::Result<Option<NonZeroU64>, Rejected>;
+    fn pick(
+        &mut self,
+        registry: &mut Registry<'_, I>,
+        controller: &htc::Controller<P>,
+        cursor: &mut Cursor,
+        staged: &mut Staged<P>,
+        ac: Ac,
+        clock: Clock,
+    ) -> Outcome<Step>;
+    fn publish(
+        &mut self,
+        registry: &mut Registry<'_, I>,
+        controller: &htc::Controller<P>,
+        cursor: &mut Cursor,
+        staged: &mut Staged<P>,
+        ac: Ac,
+        rings: &[u8],
+        clock: Clock,
+    ) -> Outcome<Step>;
+}
+
+struct Scratch<P: htc::Protocol> {
+    cursor: Cursor,
+    staged: KBox<Staged<P>>,
+    next_ac: usize,
+}
+
+struct State<P: htc::Protocol> {
+    scratch: Option<KBox<Scratch<P>>>,
+    requested: bool,
+    armed: bool,
+    closed: bool,
+    failed: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Pass {
+    Idle,
+    Continue,
+    ResourceRetry,
+}
+
+#[pin_data]
+pub(crate) struct Pump<
+    P: htc::Protocol<Metadata: From<StationCharge>>,
+    I: ProfileSource + Send + 'static,
+    F: Owner<P, I>,
+    G: Send + 'static,
+    S: terminal::Sink,
+> {
+    core: Core<I, F, G>,
+    id: WiphyId,
+    hif: hif_start::Owner<P>,
+    terminal: Arc<terminal::Deferred<S>>,
+    budget: NonZeroUsize,
+    rings: KVec<u8>,
+    #[pin]
+    state: Mutex<State<P>>,
+    #[pin]
+    work: DelayedWork<Self>,
+}
+
+kernel::impl_has_delayed_work! {
+    impl{P: htc::Protocol<Metadata: From<StationCharge>>, I: ProfileSource + Send + 'static,
+         F: Owner<P, I>, G: Send + 'static, S: terminal::Sink}
+    HasDelayedWork<Pump<P, I, F, G, S>> for Pump<P, I, F, G, S> { self.work }
+}
+
+impl<P, I, F, G, S> Pump<P, I, F, G, S>
+where
+    P: htc::Protocol,
+    P::Metadata: From<StationCharge>,
+    I: ProfileSource + Send + 'static,
+    F: Owner<P, I>,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    pub(crate) fn allocate(
+        core: Core<I, F, G>,
+        id: WiphyId,
+        hif: hif_start::Owner<P>,
+        terminal: Arc<terminal::Deferred<S>>,
+        budget: NonZeroUsize,
+        rings: &[u8],
+    ) -> Result<Arc<Self>> {
+        let boot = core
+            .preparing(id, |owner| owner.boot())
+            .map_err(|error| Error::from_errno(error.linux()))?;
+        if boot != hif.boot()
+            || boot != terminal.inbox().boot()
+            || rings.is_empty()
+            || rings
+                .iter()
+                .enumerate()
+                .any(|(i, ring)| rings[..i].contains(ring))
+        {
+            return Err(EINVAL);
+        }
+        let mut ring_set = KVec::with_capacity(rings.len(), GFP_KERNEL)?;
+        ring_set.extend_from_slice(rings, GFP_KERNEL)?;
+        let staged =
+            hif.with_runtime(|runtime| Staged::new(runtime.radio.clone(), terminal.inbox()))?;
+        let scratch = KBox::new(
+            Scratch {
+                cursor: Cursor::new(),
+                staged,
+                next_ac: 0,
+            },
+            GFP_KERNEL,
+        )?;
+        Arc::pin_init(
+            pin_init!(Self {
+                core, id, hif, terminal, budget, rings: ring_set,
+                state <- kernel::new_mutex!(State {
+                    scratch: Some(scratch), requested: false, armed: false,
+                    closed: false, failed: false,
+                }, "wave7-shared-tx"),
+                work <- DelayedWork::new(kernel::c_str!("wave7-shared-tx-work"),
+                    kernel::static_lock_class!(), kernel::c_str!("wave7-shared-tx-delay"),
+                    kernel::static_lock_class!()),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// Enqueue-only wakeup; completion, RF, MLME and host admission all use
+    /// the same original producer. No HIF/Core lock acquisition here.
+    pub(crate) fn kick(this: &Arc<Self>) {
+        let mut state = this.state.lock();
+        if state.closed || state.failed {
+            return;
+        }
+        state.requested = true;
+        if !state.armed {
+            state.armed = true;
+            reschedule(this.clone(), 0);
+        }
+    }
+
+    fn check(&self, owner: &F) -> Outcome<()> {
+        if owner.boot() != self.hif.boot() {
+            return Err(dispatch::Error::STALE.into());
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn cancel(&self, scratch: &mut Scratch<P>, ac: Ac, error: Failure) -> Outcome<Step> {
+        self.core.terminal(self.id, |owner, _| {
+            self.check(owner)?;
+            let (radio, _) = owner.tx_owners()?;
+            scratch
+                .cursor
+                .reject(&mut scratch.staged, radio, ac, error, Clock::now().us)
+        })?
+    }
+
+    #[inline(never)]
+    fn finish(&self, cursor: &mut Cursor) -> Outcome<()> {
+        let released = self.core.terminal(self.id, |owner, _| {
+            self.check(owner)?;
+            let (_, statuses) = owner.tx_owners()?;
+            cursor.finish_retired(statuses)
+        })??;
+        drop(released);
+        terminal::Deferred::kick(&self.terminal);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn step(
+        &self,
+        controller: &htc::Controller<P>,
+        scratch: &mut Scratch<P>,
+        ac: Ac,
+    ) -> Outcome<Step> {
+        let selected = match self.core.live(self.id, |owner, registry| {
+            self.check(owner)?;
+            owner.pick(
+                registry,
+                controller,
+                &mut scratch.cursor,
+                &mut scratch.staged,
+                ac,
+                Clock::now(),
+            )
+        }) {
+            Ok(result) => result?,
+            Err(dispatch::Error::STALE | dispatch::Error::NO_DEVICE) => return Ok(Step::Idle),
+            Err(error) => return Err(error.into()),
+        };
+        let step = if matches!(selected, Step::Ready) {
+            match scratch.cursor.stage(&mut scratch.staged) {
+                Ok(()) => match self.core.live(self.id, |owner, registry| {
+                    self.check(owner)?;
+                    owner.publish(
+                        registry,
+                        controller,
+                        &mut scratch.cursor,
+                        &mut scratch.staged,
+                        ac,
+                        &self.rings,
+                        Clock::now(),
+                    )
+                }) {
+                    Ok(result) => result?,
+                    Err(error) => self.cancel(scratch, ac, error.into())?,
+                },
+                Err(error) => self.cancel(scratch, ac, error)?,
+            }
+        } else {
+            selected
+        };
+        if matches!(step, Step::Retired(_)) {
+            self.finish(&mut scratch.cursor)?;
+        }
+        Ok(step)
+    }
+
+    /// A finite pass across the shared AC rounds. A blocked queue cannot
+    /// cause polling; ring/completion and shared-state events kick it.
+    #[inline(never)]
+    fn pass(&self, controller: &htc::Controller<P>, scratch: &mut Scratch<P>) -> Outcome<Pass> {
+        let mut active = [true; 4];
+        let mut resource_retry = false;
+        for _ in 0..self.budget.get() {
+            let Some(index) = (0..4)
+                .map(|offset| (scratch.next_ac + offset) % 4)
+                .find(|index| active[Ac::ALL[*index].index()])
+            else {
+                return Ok(if resource_retry {
+                    Pass::ResourceRetry
+                } else {
+                    Pass::Idle
+                });
+            };
+            let ac = Ac::ALL[index];
+            scratch.next_ac = (index + 1) % 4;
+            match self.step(controller, scratch, ac)? {
+                Step::Idle => active[ac.index()] = false,
+                Step::Backpressure(error) => {
+                    resource_retry |= matches!(
+                        error,
+                        Failure::Kernel(ENOMEM) | Failure::Shared(dispatch::Error::NO_MEMORY)
+                    );
+                    active[ac.index()] = false;
+                }
+                Step::Published(_) | Step::Retired(_) | Step::Deferred(_) | Step::Retry => (),
+                Step::Ready => return Err(Failure::Ownership),
+            }
+        }
+        Ok(Pass::Continue)
+    }
+
+    /// Close only after host/control admission is closed. No HIF borrow
+    /// survives the worker join; any failed private rollback is retained.
+    pub(crate) fn close_join(this: &Arc<Self>) -> Outcome<()> {
+        this.state.lock().closed = true;
+        flush(&this.work);
+        let mut scratch = {
+            let mut state = this.state.lock();
+            if state.armed {
+                return Err(EBUSY.into());
+            }
+            state.scratch.take().ok_or(Failure::Ownership)?
+        };
+        let result = (|| {
+            if scratch.cursor.idle() && scratch.staged.idle() {
+                return Ok(());
+            }
+            this.finish(&mut scratch.cursor)?;
+            this.core.terminal(this.id, |owner, _| {
+                this.check(owner)?;
+                let (radio, _) = owner.tx_owners()?;
+                let Scratch { cursor, staged, .. } = &mut *scratch;
+                cursor.close(staged, radio, Clock::now().us)
+            })??;
+            this.finish(&mut scratch.cursor)?;
+            Ok(())
+        })();
+        this.state.lock().scratch = Some(scratch);
+        result
+    }
+
+    /// Retain the checked original netlink buffer. Allocation and final
+    /// admission occur in execute, never inside this reservation callback.
+    pub(crate) fn reserve_control(
+        this: &Arc<Self>,
+        owner: &F,
+        registry: &Registry<'_, I>,
+        mut request: CommandReservation<'_, '_, RequestBuffer>,
+    ) -> dispatch::Result<ControlWork<P, I, F, G, S>> {
+        let Operation::ControlPort(target, frame) = request.command().operation else {
+            return Err(dispatch::Error::UNSUPPORTED);
+        };
+        if target.id().wiphy() != this.id || owner.boot() != this.hif.boot() {
+            return Err(dispatch::Error::STALE);
+        }
+        let qualified = owner.qualify_control(registry, target, frame)?;
+        Ok(ControlWork {
+            pump: this.clone(),
+            request: request.control_port_request(qualified)?,
+        })
+    }
+}
+
+impl<P, I, F, G, S> WorkItem for Pump<P, I, F, G, S>
+where
+    P: htc::Protocol,
+    P::Metadata: From<StationCharge>,
+    I: ProfileSource + Send + 'static,
+    F: Owner<P, I>,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        let Some(mut scratch) = ({
+            let mut state = this.state.lock();
+            state.requested = false;
+            if state.closed || state.failed {
+                state.armed = false;
+                None
+            } else {
+                state.scratch.take()
+            }
+        }) else {
+            return;
+        };
+        let result = this
+            .hif
+            .with_runtime(|runtime| Ok(this.pass(runtime.controller, &mut scratch)));
+        let outcome = match result {
+            Ok(result) => result,
+            Err(ENODEV) if scratch.cursor.idle() && scratch.staged.idle() => Ok(Pass::Idle),
+            Err(error) => Err(error.into()),
+        };
+        let outcome = if outcome.is_ok() && (!scratch.cursor.idle() || !scratch.staged.idle()) {
+            Err(Failure::Ownership)
+        } else {
+            outcome
+        };
+        {
+            let mut state = this.state.lock();
+            state.failed = outcome.is_err();
+            state.armed = false;
+            state.scratch = Some(scratch);
+            if let Ok(pass) = &outcome {
+                if !state.closed && (state.requested || *pass != Pass::Idle) {
+                    state.armed = true;
+                    let delay = if !state.requested && *pass == Pass::ResourceRetry {
+                        1
+                    } else {
+                        0
+                    };
+                    reschedule(this.clone(), delay);
+                }
+            }
+        }
+        if let Err(failure) = outcome {
+            this.terminal.producer_fault(failure);
+        }
+    }
+}
+
+pub(crate) struct EndpointTx<P, I, F, G, S>(pub(crate) Arc<Pump<P, I, F, G, S>>)
+where
+    P: htc::Protocol,
+    P::Metadata: From<StationCharge>,
+    I: ProfileSource + Send + 'static,
+    F: Owner<P, I>,
+    G: Send + 'static,
+    S: terminal::Sink;
+
+// SAFETY: the endpoint transfers only normalized CPU ownership into Core;
+// the physical producer later validates the original activation and route.
+unsafe impl<P, I, F, G, S> Transmit for EndpointTx<P, I, F, G, S>
+where
+    P: htc::Protocol,
+    P::Metadata: From<StationCharge>,
+    I: ProfileSource + Send + 'static,
+    F: Owner<P, I>,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    type Route = inventory::Activation;
+
+    fn submit(&self, activation: Endpoint, packet: HostSkb) -> Submission {
+        let Ok(packet) = packet.prepare() else {
+            return Submission::Dropped;
+        };
+        let pump = &self.0;
+        let result = pump
+            .core
+            .live_owned(pump.id, packet, |owner, registry, packet| {
+                if owner.boot() != pump.hif.boot() {
+                    return Err(Rejected {
+                        reason: dispatch::Error::STALE,
+                        packet,
+                    });
+                }
+                owner.enqueue(registry, activation, packet, Clock::now())
+            })
+            .unwrap_or_else(|(reason, packet)| Err(Rejected { reason, packet }));
+        match result {
+            Ok(()) => {
+                Pump::kick(pump);
+                Submission::Accepted
+            }
+            Err(rejected)
+                if matches!(
+                    rejected.reason,
+                    dispatch::Error::NO_SPACE | dispatch::Error::BUSY | dispatch::Error::NO_MEMORY
+                ) =>
+            {
+                Submission::Retry(rejected.packet)
+            }
+            Err(_) => Submission::Dropped,
+        }
+    }
+}
+
+pub(crate) struct ControlWork<P, I, F, G, S>
+where
+    P: htc::Protocol,
+    P::Metadata: From<StationCharge>,
+    I: ProfileSource + Send + 'static,
+    F: Owner<P, I>,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    pump: Arc<Pump<P, I, F, G, S>>,
+    request: control_port::Request<RequestBuffer>,
+}
+
+impl<P, I, F, G, S> ControlWork<P, I, F, G, S>
+where
+    P: htc::Protocol,
+    P::Metadata: From<StationCharge>,
+    I: ProfileSource + Send + 'static,
+    F: Owner<P, I>,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    #[inline(never)]
+    pub(crate) fn execute(self) -> dispatch::Result<Response> {
+        let (target, frame, qualified) = self.request.view()?;
+        let packet = HostSkb::control(&qualified)
+            .and_then(HostSkb::prepare)
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        let pump = &self.pump;
+        let result = pump
+            .core
+            .live_owned(pump.id, packet, |owner, registry, packet| {
+                if owner.boot() != pump.hif.boot() {
+                    return Err(Rejected {
+                        reason: dispatch::Error::STALE,
+                        packet,
+                    });
+                }
+                owner.enqueue_control(registry, target, frame, qualified, packet, Clock::now())
+            });
+        let cookie = match result {
+            Ok(Ok(cookie)) => cookie,
+            Ok(Err(rejected)) => return Err(rejected.reason),
+            Err((error, _packet)) => return Err(error),
+        };
+        Pump::kick(pump);
+        Ok(cookie.map_or(Response::Ack, Response::Cookie))
+    }
+}
