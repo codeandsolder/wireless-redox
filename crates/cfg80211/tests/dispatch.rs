@@ -565,7 +565,7 @@ fn bss_owner_expiry_and_exact_association() -> TestResult {
 }
 
 #[test]
-fn multipart_cursor_and_nested_write_failures() -> TestResult {
+fn incomplete_nested_attributes_are_not_exposed_in_committed_output() -> TestResult {
     let mut output = [0; 16];
     let mut attrs = Attributes::new(&mut output);
     checked(attrs.u8(1, 2))?;
@@ -573,71 +573,72 @@ fn multipart_cursor_and_nested_write_failures() -> TestResult {
         attrs.nest(3 | NESTED, |n| n.u64(2, 3, 0, false)),
         Err(WireError::ShortOutput)
     );
-    assert_eq!(attrs.len(), 8);
     checked(attrs.u32(4, 5))?;
-    assert_eq!(attrs.len(), 16);
+    let expected = [
+        5u16.to_ne_bytes().as_slice(),
+        1u16.to_ne_bytes().as_slice(),
+        &[2, 0, 0, 0],
+        8u16.to_ne_bytes().as_slice(),
+        4u16.to_ne_bytes().as_slice(),
+        5u32.to_ne_bytes().as_slice(),
+    ]
+    .concat();
+    assert_eq!(attrs.len(), expected.len());
+    assert_eq!(output, expected.as_slice());
+    Ok(())
+}
+
+#[test]
+fn multipart_delivery_retries_without_missing_or_duplicate_records() -> TestResult {
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
     let mut dump = replies::Dump::new(3);
     let mut scratch = [0; 32];
-    assert_eq!(
-        dump.next(
+    let mut delivered = Vec::new();
+    let encode = |section, encoding: replies::Encoding<'_>| {
+        replies::power_save(target.interface, section == 1, encoding)
+    };
+    // Two sections of object 2. A short encoder, rejected append, wrong
+    // object and duplicate completion must never commit a record.
+    for (id, offset, capacity, accept, expected) in [
+        (2, 0, 4, true, Err(Error::MESSAGE_SIZE)),
+        (2, 0, 32, false, Err(Error::MESSAGE_SIZE)),
+        (2, 0, 32, true, Ok(12)),
+        (3, 12, 32, true, Err(Error::INVALID)),
+        (2, 12, 32, false, Err(Error::MESSAGE_SIZE)),
+        (2, 12, 32, true, Ok(12)),
+        (2, 24, 32, true, Err(Error::INVALID)),
+    ] {
+        let result = dump.next(
+            id,
             2,
-            2,
-            replies::Encoding::new(&mut scratch, 0, false),
-            |_, _| Err(Error::MESSAGE_SIZE),
-            |_| Ok(())
-        ),
-        Err(Error::MESSAGE_SIZE)
-    );
-    assert_eq!(dump.section(), 0);
-    assert_eq!(
-        dump.next(
-            2,
-            2,
-            replies::Encoding::new(&mut scratch, 0, false),
-            |_, encoding| replies::protocol_features(encoding),
-            |_| Err(Error::MESSAGE_SIZE)
-        ),
-        Err(Error::MESSAGE_SIZE)
-    );
-    assert_eq!(dump.section(), 0);
-    assert_eq!(
-        checked(dump.next(
-            2,
-            2,
-            replies::Encoding::new(&mut scratch, 0, false),
-            |section, encoding| {
-                assert_eq!(section, 0);
-                replies::protocol_features(encoding)
+            replies::Encoding::new(&mut scratch[..capacity], offset, false),
+            encode,
+            |payload| {
+                if !accept {
+                    return Err(Error::MESSAGE_SIZE);
+                }
+                delivered.push(payload.to_vec());
+                Ok(())
             },
-            |_| Ok(())
-        ))?,
-        12
-    );
-    assert_eq!(dump.section(), 1);
-    assert_eq!(
-        dump.next(
-            3,
-            2,
-            replies::Encoding::new(&mut scratch, 0, false),
-            |_, encoding| replies::protocol_features(encoding),
-            |_| Ok(())
-        ),
-        Err(Error::INVALID)
-    );
-    assert_eq!(
-        checked(dump.next(
-            2,
-            2,
-            replies::Encoding::new(&mut scratch, 12, false),
-            |section, encoding| {
-                assert_eq!(section, 1);
-                replies::protocol_features(encoding)
-            },
-            |_| Ok(())
-        ))?,
-        12
-    );
-    assert_eq!(dump.after(), Some(2));
+        );
+        assert_eq!(
+            result, expected,
+            "id {id}, offset {offset}, capacity {capacity}, accept {accept}"
+        );
+    }
+    // GET_POWER_SAVE reply: command 62, NLA 93 (PS_STATE), u32 disabled/enabled.
+    let expected = [0u32, 1].map(|state| {
+        [
+            &[62, 1, 0, 0][..],
+            8u16.to_ne_bytes().as_slice(),
+            93u16.to_ne_bytes().as_slice(),
+            state.to_ne_bytes().as_slice(),
+        ]
+        .concat()
+    });
+    assert_eq!(delivered, expected);
     assert!(dump.interrupted(4));
     Ok(())
 }
@@ -1695,3 +1696,93 @@ mod control_port;
 
 #[path = "dispatch/production_mlme.rs"]
 mod production_mlme;
+#[test]
+fn key_install_requires_qualified_cipher_and_exact_key_and_replay_widths() {
+    // IEEE RSN cipher suite selectors and key material sizes, in bytes.
+    // WEP has no supplied replay counter; TKIP/CCMP/GCMP/BIP use 48 bits.
+    let suites = [
+        (0x000f_ac01, 5, None, 0, true),      // WEP-40
+        (0x000f_ac05, 13, None, 0, true),     // WEP-104
+        (0x000f_ac02, 32, Some(6), 0, true),  // TKIP
+        (0x000f_ac04, 16, Some(6), 0, true),  // CCMP-128
+        (0x000f_ac08, 16, Some(6), 0, true),  // GCMP-128
+        (0x000f_ac09, 32, Some(6), 0, true),  // GCMP-256
+        (0x000f_ac0a, 32, Some(6), 0, true),  // CCMP-256
+        (0x000f_ac06, 16, Some(6), 4, false), // BIP-CMAC-128 IGTK
+        (0x000f_ac0b, 16, Some(6), 4, false), // BIP-GMAC-128 IGTK
+        (0x000f_ac0c, 32, Some(6), 4, false), // BIP-GMAC-256 IGTK
+        (0x000f_ac0d, 32, Some(6), 4, false), // BIP-CMAC-256 IGTK
+    ];
+    for (cipher, width, sequence, index, pairwise) in suites {
+        let ciphers = [cipher];
+        let limits = Limits {
+            ciphers: &ciphers,
+            ..Limits::default()
+        };
+        let install =
+            |key, seq, limits| keys::validate_install(cipher, index, pairwise, 0, key, seq, limits);
+        assert_eq!(
+            install(width, sequence, limits),
+            Ok(()),
+            "cipher {cipher:#x}"
+        );
+        assert_eq!(install(width, None, limits), Ok(()));
+        for wrong in [0, width - 1, width + 1] {
+            assert_eq!(install(wrong, sequence, limits), Err(Error::INVALID));
+        }
+        for wrong in [0, 5, 7] {
+            assert_eq!(install(width, Some(wrong), limits), Err(Error::INVALID));
+        }
+        if sequence.is_none() {
+            assert_eq!(install(width, Some(6), limits), Err(Error::INVALID));
+        }
+        assert_eq!(
+            install(width, sequence, Limits::default()),
+            Err(Error::INVALID)
+        );
+    }
+}
+
+#[test]
+fn extended_pairwise_and_integrity_key_ids_require_the_appropriate_role() {
+    let ciphers = [0x000f_ac02, 0x000f_ac04, 0x000f_ac06];
+    let base = Limits {
+        ciphers: &ciphers,
+        ..Limits::default()
+    };
+    let extended = Limits {
+        features: Qualified::EXTENDED_KEY_ID,
+        ..base
+    };
+    let beacon = Limits {
+        features: Qualified::BEACON_PROTECTION,
+        ..base
+    };
+    // Default PTK is ID 0, extended key ID permits a second PTK.
+    // Receive-only staging is a pairwise operation; mode 2 is a separate
+    // SET_KEY transmit-enable operation, not a NEW_KEY installation.
+    for (cipher, index, pairwise, mode, width, limits, expected) in [
+        (0x000f_ac04, 0, true, 0, 16, base, Ok(())),
+        (0x000f_ac04, 1, true, 0, 16, base, Err(Error::INVALID)),
+        (0x000f_ac04, 1, true, 1, 16, extended, Ok(())),
+        (0x000f_ac04, 2, true, 0, 16, extended, Err(Error::INVALID)),
+        (0x000f_ac04, 0, false, 1, 16, extended, Err(Error::INVALID)),
+        (0x000f_ac04, 0, true, 2, 16, extended, Err(Error::INVALID)),
+        (0x000f_ac02, 1, true, 0, 32, extended, Err(Error::INVALID)),
+        (0x000f_ac02, 0, true, 1, 32, extended, Err(Error::INVALID)),
+        (0x000f_ac06, 0, true, 0, 16, base, Err(Error::INVALID)),
+        (0x000f_ac06, 3, false, 0, 16, base, Err(Error::INVALID)),
+        (0x000f_ac06, 4, false, 0, 16, base, Ok(())),
+        (0x000f_ac06, 5, false, 0, 16, base, Ok(())),
+        (0x000f_ac06, 6, false, 0, 16, base, Err(Error::INVALID)),
+        (0x000f_ac06, 6, false, 0, 16, beacon, Ok(())),
+        (0x000f_ac06, 7, false, 0, 16, beacon, Ok(())),
+        (0x000f_ac06, 8, false, 0, 16, beacon, Err(Error::INVALID)),
+    ] {
+        assert_eq!(
+            keys::validate_install(cipher, index, pairwise, mode, width, Some(6), limits),
+            expected,
+            "cipher {cipher:#x}, index {index}, pairwise {pairwise}, mode {mode}"
+        );
+    }
+}
