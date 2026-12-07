@@ -172,6 +172,45 @@ unsafe fn head(packet: &Skb, bytes: u32) -> Result<&[u8]> {
     Ok(unsafe { core::slice::from_raw_parts(data.as_ptr(), count) })
 }
 
+/// Borrow a complete, CPU-owned linear skb without a payload copy.
+pub(crate) fn linear_bytes(packet: &Skb) -> Result<&[u8]> {
+    let shape = Shape::read(packet)?;
+    if shape.head != shape.total || shape.count != 0 {
+        return Err(EINVAL);
+    }
+    // SAFETY: HostSkb owns a live, unmapped CPU skb, and shape checked the
+    // complete linear extent. No mutable mapping can coexist with this borrow.
+    unsafe { head(packet, shape.head) }
+}
+
+/// A terminal skb whose entire CPU-owned payload was validated as linear.
+/// No mutable access or DMA mapping escapes this owner.
+pub(crate) struct Linear {
+    packet: Skb,
+    bytes: usize,
+}
+
+impl Linear {
+    pub(crate) fn new(packet: Skb) -> core::result::Result<Self, Skb> {
+        let Ok(bytes) = linear_bytes(&packet).map(<[u8]>::len) else {
+            return Err(packet);
+        };
+        Ok(Self { packet, bytes })
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: new validated the exact linear extent. The sole retained
+        // skb owner cannot be mapped, mutated or freed during this borrow.
+        unsafe {
+            core::slice::from_raw_parts(wireless_redox_skb_data(self.packet.raw()), self.bytes)
+        }
+    }
+
+    pub(crate) fn into_packet(self) -> Skb {
+        self.packet
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RawMap {
     address: u64,
@@ -482,6 +521,13 @@ pub(crate) struct Prepared<'a, M> {
 impl<M> Prepared<'_, M> {
     pub(crate) const fn route(&self) -> tx_bank::Route {
         self.qualified.route()
+    }
+
+    /// The original DMA mapping is still private to this staging slot.
+    /// If false after an error, the physical pool may retain its owner;
+    /// release the empty staging activity and fence that original pool.
+    pub(crate) const fn is_private(&self) -> bool {
+        self.owner.is_some()
     }
 
     pub(crate) fn cancel(mut self) -> Option<(Skb, Charge<M>)> {
