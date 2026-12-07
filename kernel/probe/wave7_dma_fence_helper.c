@@ -10,35 +10,14 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 
+#include "wave7_dma_fence.h"
+
 /*
  * Observe the existing GCC provider, not a second mapping of registers
  * that are already owned by another driver. The caller serializes the
  * wireless recovery group; no remoteproc or clock state is changed here.
  * These are sequential observations, not an atomic snapshot or DMA fence.
  */
-struct wireless_redox_wave7_gcc {
-	u32 q6_bcr;
-	u32 wcss_bcr;
-	u32 ce_bcr;
-	u32 wcss_axim;
-	u32 wcss_axis;
-	u32 ce_axi;
-	u32 ce_ahb;
-	u32 wcss_axi;
-	u32 wcssaon;
-	u32 master_bridge;
-	u32 slave_bridge;
-	u32 pcie_bcr;
-	u32 pcie_ahb;
-	u32 pcie_aux;
-	u32 pcie_axi_m;
-	u32 pcie_axi_s;
-	u32 pcie_axi_s_bridge;
-	u32 pcie_link_down;
-	u32 pcie_sticky;
-};
-
-int wireless_redox_wave7_gcc_snapshot(struct wireless_redox_wave7_gcc *out);
 
 int wireless_redox_wave7_gcc_snapshot(struct wireless_redox_wave7_gcc *out)
 {
@@ -113,14 +92,6 @@ unlock:
  * qualification phase with verified AP access to the WCSS bridge block.
  * Reset acknowledgements are not AXI outstanding-transaction counters.
  */
-struct wireless_redox_wave7_bridge {
-	u32 master_request;
-	u32 master_ack;
-	u32 slave_request;
-	u32 slave_ack;
-};
-
-int wireless_redox_wave7_bridge_snapshot(struct wireless_redox_wave7_bridge *out);
 
 int wireless_redox_wave7_bridge_snapshot(struct wireless_redox_wave7_bridge *out)
 {
@@ -173,17 +144,6 @@ put_node:
  * with the firmware. The caller must establish stable AP MMIO access
  * to both blocks throughout this call, including against firmware reset.
  */
-struct wireless_redox_wave7_parf {
-	u32 sys_ctrl;
-	u32 pm_status;
-	u32 wr_addr_halt;
-	u32 ltssm;
-	u32 int_status;
-	u32 status;
-	u32 link_status;
-};
-
-int wireless_redox_wave7_parf_snapshot(struct wireless_redox_wave7_parf *out);
 
 static bool wave7_pcie_branch_accessible(u32 word)
 {
