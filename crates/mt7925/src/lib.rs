@@ -6,6 +6,7 @@
 #![no_std]
 #![deny(missing_docs)]
 
+pub mod board_policy;
 pub mod boot;
 pub mod capability;
 pub mod clc;

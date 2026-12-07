@@ -1,0 +1,135 @@
+# Wyse MT7925 board policy (#358)
+
+## Qualified identity and current limits
+
+The observed host is Dell Wyse 5470, board 02C0T1, with PCI
+14c3:7925 subsystem 103c:8c38. The original stock driver, on the running
+7.4.0-rc1-2-cachyos-rc kernel, reported two TX/RX chains (0x3), 2.4/5/6 GHz,
+160 MHz maximum, and a self-managed PL/DFS-ETSI radio domain. These are
+observations of this installation, not general MT7925 authorization.
+
+Read-only acquisition: stock `iw reg get`, `iw phy phy0 info`, PCI
+configuration identity, DMI, ACPI tables and retained firmware on Wyse,
+via wired management. ACPI device _SB_.PCI0.RP01.PXSX has an address but
+no MediaTek regulatory/SAR methods. DSDT and eight SSDTs contain no
+MTCL/MTDS/MTGS/MTFG; WRDS/EWRD/WGDS elsewhere are not evidence of this
+device's SAR limits. The stock mt76 EEPROM debugfs file returned zero
+bytes. Current antenna identity, all-waveform conducted-to-EIRP gain,
+and board/SAR ceilings remain unqualified. The regulatory maximum
+antenna gain of 6 dBi is not the measured gain, and 22 dBm is not
+a qualified conducted board ceiling.
+
+## Independent sources
+
+The installed regulatory.db v20 (SHA-256
+7e236caecd939c8ec98be4870bf30422f28ffef2565a38aaaa2d9ddabd0c2641)
+and signature (SHA-256
+50332f0db09b8bcc719235ec4985c27377f2cc2f42abb7b5dcf951866c5a888a)
+were verified against the pinned kernel's net/wireless/certs/wens.hex
+certificate using OpenSSL CMS detached signature verification.
+Regdb PL entries decoded using the v20 format in net/wireless/reg.c.
+
+| Range MHz | Max BW MHz | EIRP dBm | Restrictions |
+|---|---:|---:|---|
+| 2400–2483.5 | 40 | 20 | |
+| 5150–5250 | 80 | 23.01 | Indoor, AUTO_BW, WMM |
+| 5250–5350 | 80 | 20 | Indoor, DFS, AUTO_BW, WMM |
+| 5470–5725 | 160 | 26.98 | DFS, WMM |
+| 5725–5875 | 80 | 13.97 | |
+| 5945–6425 | 320 | 23 | Indoor, WMM; only LPI interpretation qualified |
+
+The seventh PL entry (60 GHz) is outside the physical MT7925 profile.
+The WMM record is 23020002340200044a0300064a0700062301000234010004460300064a070006.
+Client and AP VO/VI/BE/BK constraints are retained, with 2/4/6 ms
+COT rounded down to 62/125/187 units of 32 us.
+
+The stock firmware's distinct, narrower domain was:
+
+| Range MHz | BW MHz | EIRP dBm | Gain max dBi | Restrictions |
+|---|---:|---:|---:|---|
+| 2402–2482 | 40 | 22 | 6 | AUTO_BW, NO_320 |
+| 5170–5250 | 80 | 22 | 6 | AUTO_BW, NO_320 |
+| 5250–5330 | 80 | 22 | 6 | DFS, AUTO_BW, NO_IR, NO_320 |
+| 5490–5710 | 160 | 22 | 6 | DFS, AUTO_BW, NO_IR, NO_320 |
+| 5735–5835 | 80 | 22 | 6 | AUTO_BW, NO_320 |
+| 5945–6425 | 160 | 22 | 6 | AUTO_BW, NO_IR, NO_320 |
+
+The isolated 5490–5710 rule is normalized without AUTO_BW, preserving
+its explicit 160 MHz ceiling rather than expanding it to 220 MHz.
+There is no qualified radar detector or 320 MHz, puncturing, or
+non-contiguous channel operation in this boot policy.
+
+The original uncompressed images were hashed:
+* RAM: 1392088 bytes, SHA-256 23ff53b4bb639b30481e2e06bb1688569ad1ba971b897936db539882abfbd120,
+  build 20260813113118, CLC host region 303936 bytes.
+* Patch: 188192 bytes, SHA-256 8eb46014d2a6b4124472eee7476d995008a6f40b1daffef87eb42f30d98699e1.
+
+The native parser validates both board selectors 0 and 1: power table
+indices 0 and 1 each have three PL rules with masks [2,2,2], the PL
+EHT table does not prohibit EHT, and the signed PL regulatory record
+has six opaque rules. This does not claim plaintext decoding or a
+runtime firmware verification receipt. Use the actual selected board
+from boot EEPROM discovery and original firmware command/ACK path.
+The static envelope is scoped to the exact captured firmware pair.
+
+## Native integration
+
+`wireless_mt7925::board_policy` owns the normalized independent sources,
+explicit installation input, exact PCI and image identity, board
+selector and CLC restrictions, profile narrowing, full primary
+snapshot, and shared RF policy. Installation power ranges are sorted,
+disjoint occupied spectrum intervals with independently qualified
+all-rate/all-chain conducted/SAR/user limits and antenna/EIRP gains
+in half-dB units. A gap is never filled by a neighboring interval.
+Only known environment and class are allowed. No PSD spreading credit
+is assumed. Both native and shared regulatory owners receive the
+same independent ceilings; shared rules enforce installation and
+frontend caps even when a caller supplies bogus waveform gain.
+
+`mt7925_production::board_policy::identity(pdev)` checks the exact
+PCI subsystem. `prepare::<H>(identity, live, &mut boot, installation)`
+reads the retained current-epoch firmware, hashes both original images
+with the kernel SHA-256 library, narrows the frontend profile, allocates
+both native and shared sources, and invokes the real
+`Initial::prepare` transaction before publication. The host retains
+the returned Board alongside Initial and uses Board::power for every
+subsequent waveform admission. Installation changes require replacing
+the complete policy through the existing revoke/drain/regulatory path;
+do not silently extend expired evidence. The supplied country must be
+PL; environment must be independently established. Empty ranges
+produce receive-only operation, not a fictional transmit qualification.
+The initial owner still programs and verifies current CLC before
+registration. The production physical host binding belongs to #359.
+
+## Reproduction and verification
+
+Collect the exact retained RAM and patch (decompress only if the
+installed files are compressed), regulatory.db and .p7s, stock
+`iw reg get`/ `iw phy phy0 info`, and read-only ACPI/PCI evidence
+over wired management. Check the hashes above. Decode the pinned
+certificate from net/wireless/certs/wens.hex and run
+`openssl cms -verify -binary -inform DER -in regulatory.db.p7s -content regulatory.db -CAfile wens.pem -purpose any -out /dev/null`.
+The actual captured signature verified successfully. Reproduce parser
+checks using the managed compiler:
+
+```sh
+cargo +nightly-2026-12-03 run --locked -p wireless-mt7925 --example wyse_board_policy -- /path/to/ram.bin /path/to/patch.bin
+cargo +nightly-2026-12-03 test --locked -p wireless-mt7925 --test board_policy --test host_regulatory --test profile --test device_config --test regulatory_gate
+```
+
+All test power inputs are synthetic, not installation measurements.
+The managed ARM64 prepared target linked wireless_mt7925_probe.o;
+this is kernel adapter type/link evidence, not a Wyse x86-64 physical
+qualification. #353 remains blocked by managed standalone Rust link
+failure (sccache-deduplicated #1089). No stock radio modification,
+native hardware bind, transmit, or physical traffic was attempted.
+
+Final focused check: 27 tests passed (one existing vendor fixture test
+ignored by the ordinary harness; actual-image parser run passed
+separately), strict Clippy passed including the new example, and the
+isolated managed ARM64 wireless_mt7925_probe.ko target completed
+modpost/link (ELF AArch64, build ID
+500f6c1ec74193b36f22e17024b4cfd838f6bd15). Building both diagnostic
+modules together on this native-only kernel fails at the unrelated
+ath12k wireless_redox_probe C cfg80211 references. The targeted
+MT7925 link succeeds without enabling legacy cfg80211.

@@ -269,6 +269,11 @@ impl Images {
         Ok(images)
     }
 
+    /// Original retained uncompressed images, for board qualification.
+    pub(crate) fn bytes(&self) -> (&[u8], &[u8]) {
+        (self.patch.data(), self.ram.data())
+    }
+
     pub(crate) fn parsed(&self) -> core::result::Result<(Patch<'_>, Ram<'_>), ImageFailure> {
         Ok((
             Patch::parse(self.patch.data()).map_err(ImageFailure::Patch)?,

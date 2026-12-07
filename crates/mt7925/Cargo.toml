@@ -8,6 +8,7 @@ description = "Native MediaTek MT7925 firmware protocols and hardware state"
 publish = false
 
 [dependencies]
+wireless-cfg80211 = { path = "../cfg80211" }
 wireless-ieee80211 = { path = "../ieee80211" }
 wireless-mac80211 = { path = "../mac80211" }
 
