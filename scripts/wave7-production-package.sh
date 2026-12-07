@@ -38,12 +38,16 @@ reject_match() {
 
 selected_profile() {
     local config=$1 package=$2 feature pkg
+    rg -Fxq 'CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native=y' "$config" ||
+        fail 'native Wave7 device profile required'
+    reject_match '^CONFIG_TARGET_(MULTI_PROFILE|qualcommbe_ipq53xx_DEVICE_acer_wave7)=[ym]$' "$config"
     for feature in CONFIG_KERNEL_RUST CONFIG_EXTERNAL_SCCACHE \
         CONFIG_DRIVER_11AC_SUPPORT CONFIG_DRIVER_11AX_SUPPORT CONFIG_DRIVER_11BE_SUPPORT \
         CONFIG_WIFI_SCRIPTS_UCODE; do
         rg -Fxq "$feature=y" "$config" || fail "missing $feature=y"
     done
-    rg -Fxq 'CONFIG_EXTERNAL_SCCACHE_COMMAND="/usr/local/libexec/sccache-client"' "$config"
+    rg -Fxq 'CONFIG_EXTERNAL_SCCACHE_COMMAND="/usr/local/libexec/sccache-client"' "$config" ||
+        fail 'managed compiler wrapper required'
     for pkg in "$package" iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
         ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr kmod-qrtr-smd \
         kmod-qrtr-mhi kmod-mhi-bus; do
@@ -106,7 +110,7 @@ main() (
 
     # Source and rebuilt artifacts are distinct; a copy or hardlink is not
     # a build receipt. The caller must retain both managed build logs.
-    test ! "$package" -ef "$rebuilt" || fail 'independent clean-rebuild APK required'
+    test ! "$package" -ef "$rebuilt" || fail 'distinct clean-rebuild APK path required'
     cmp -s "$package" "$rebuilt" || fail 'clean production APK rebuild differs'
     rg -Fxq "PKG_SOURCE_VERSION:=$source_revision" "$recipe"
     test "${archive##*/}" = "wireless-redox-$source_revision.tar.gz"
@@ -163,12 +167,18 @@ main() (
     [[ "$size" =~ ^[1-9][0-9]*$ ]]
     apk_list depends "$work/metadata" > "$work/depends"
     apk_list provides "$work/metadata" > "$work/provides"
-    rg -qx "kernel=$release~$abi-r[0-9]+" "$work/depends"
-    for legacy in cfg80211 mac80211; do
+    awk -v prefix="kernel=$release~$abi-r" '
+        index($0,prefix)==1 && substr($0,length(prefix)+1) ~ /^[0-9]+$/ { n++ }
+        END { exit n!=1 }
+    ' "$work/depends" || fail 'missing exact kernel package ABI'
+    for legacy in cfg80211 mac80211 wireless-redox-qualification; do
         rg -Fxq "!kmod-$legacy" "$work/depends" || fail "missing ABI conflict: $legacy"
     done
-    reject_match '^kmod-(ath12k|ath|cfg80211|mac80211|qcom-qmi-helpers)([-0-9=~<>]|$)' "$work/depends"
-    reject_match '^kmod-(ath12k|ath|cfg80211|mac80211)([-0-9=~<>]|$)' "$work/provides"
+    reject_match '^kmod-(ath12k|ath|cfg80211|mac80211|qcom-qmi-helpers|wireless-redox-qualification)([-0-9=~<>]|$)' "$work/depends"
+    for transport in qrtr-smd qrtr-mhi; do
+        rg -q "^kmod-$transport([-=~<>]|$)" "$work/depends" || fail "missing explicit $transport dependency"
+    done
+    reject_match '^kmod-(ath12k|ath|cfg80211|mac80211|wireless-redox-qualification)([-0-9=~<>]|$)' "$work/provides"
 
     mkdir "$work/files"
     "$apk" --allow-untrusted extract --destination "$work/files" --no-chown "$package"
