@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Exercise the acceptance boundary using real OpenWrt build metadata and
+# the actual Wave7 boot parser. These are negative/contract tests, never a
+# substitute for a concrete built production APK or physical acceptance.
+set -euo pipefail
+if (( $# != 5 )); then
+    echo "usage: $0 RESOLVED_DIAGNOSTIC_CONFIG RESOLVED_NATIVE_CONFIG BOOT_SCRIPT REAL_DIAGNOSTIC_APK_ADBDUMP SCRATCH" >&2
+    exit 2
+fi
+test_config=$(realpath -e "$1")
+native_config=$(realpath -e "$2")
+boot_script=$(realpath -e "$3")
+metadata=$(realpath -e "$4")
+test_scratch=$(realpath -e "$5")
+# shellcheck source=scripts/wave7-production-package.sh
+source "$(dirname "$(realpath "$0")")/../wave7-production-package.sh"
+work=$(mktemp -d "$test_scratch/native-wave7-contract.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+count=0
+pass() {
+    ( "$@" )
+    count=$((count+1))
+}
+reject() {
+    local reason=$1
+    shift
+    local status
+    set +e
+    ( set -e; "$@" ) > "$work/rejected" 2>&1
+    status=$?
+    set -e
+    if (( status == 0 )); then
+        printf 'unexpected acceptance: %s\n' "$reason" >&2
+        exit 1
+    fi
+    count=$((count+1))
+}
+pkg=kmod-wireless-redox-ath12k
+module=wireless_ath12k_native
+
+# Both inputs come from real OpenWrt Kconfig resolution.
+rg -Fxq 'CONFIG_PACKAGE_kmod-wireless-redox-qualification=m' "$test_config"
+cp "$native_config" "$work/native.config"
+pass selected_profile "$work/native.config" "$pkg"
+reject diagnostic-only selected_profile "$test_config" "$pkg"
+sed '/^CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native=y$/d' "$work/native.config" > "$work/bad.config"
+reject missing-native-profile selected_profile "$work/bad.config" "$pkg"
+for symbol in CONFIG_TARGET_MULTI_PROFILE CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7; do
+    cp "$work/native.config" "$work/bad.config"
+    printf '%s=y\n' "$symbol" >> "$work/bad.config"
+    reject "$symbol" selected_profile "$work/bad.config" "$pkg"
+done
+for required in "$pkg" iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
+    ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr kmod-qrtr-smd kmod-qrtr-mhi kmod-mhi-bus; do
+    sed "/^CONFIG_PACKAGE_$required=y$/d" "$work/native.config" > "$work/bad.config"
+    reject "missing $required" selected_profile "$work/bad.config" "$pkg"
+done
+for forbidden in kmod-ath12k kmod-ath kmod-cfg80211 kmod-mac80211 \
+    kmod-qcom-qmi-helpers kmod-wireless-redox-qualification; do
+    for selection in y m; do
+        cp "$work/native.config" "$work/bad.config"
+        printf 'CONFIG_PACKAGE_%s=%s\n' "$forbidden" "$selection" >> "$work/bad.config"
+        reject "$forbidden=$selection" selected_profile "$work/bad.config" "$pkg"
+    done
+done
+sed 's|^CONFIG_EXTERNAL_SCCACHE_COMMAND=.*|CONFIG_EXTERNAL_SCCACHE_COMMAND="/usr/bin/sccache"|' \
+    "$work/native.config" > "$work/bad.config"
+reject unmanaged-compiler selected_profile "$work/bad.config" "$pkg"
+
+# The board parser is authoritative; exercise malformed marker ownership
+# and conflicting module autoload against that real script.
+root="$work/root"
+mkdir -p "$root/etc/wave7" "$root/etc/modules.d" "$root/etc/modules-boot.d"
+marker="$root/etc/wave7/native-radio-policy"
+printf '%s separate\n' "$module" > "$marker"
+pass check_policy "$boot_script" "$root" "$module" separate
+reject wrong-layout check_policy "$boot_script" "$root" "$module" group
+printf '%s separate\nextra' "$module" > "$marker"
+reject extra-line check_policy "$boot_script" "$root" "$module" separate
+printf '%s separate' "$module" > "$marker"
+reject missing-newline check_policy "$boot_script" "$root" "$module" separate
+printf '%s separate\n' "$module" > "$marker"
+mv "$marker" "$work/real-marker"
+ln -s "$work/real-marker" "$marker"
+reject symlink-marker check_policy "$boot_script" "$root" "$module" separate
+rm "$marker"
+mv "$work/real-marker" "$marker"
+for dir in modules.d modules-boot.d; do
+    for conflicting in "$module" wireless-ath12k-native ath12k ath12k_wifi7 cfg80211 mac80211 wireless_production_test; do
+        printf '%s debug=1\n' "$conflicting" > "$root/etc/$dir/90-bad"
+        reject "$dir/$conflicting" check_policy "$boot_script" "$root" "$module" separate
+    done
+    rm "$root/etc/$dir/90-bad"
+done
+printf 'qrtr\n' > "$root/etc/modules.d/40-transport"
+pass check_policy "$boot_script" "$root" "$module" separate
+rm "$marker"
+reject absent-marker check_policy "$boot_script" "$root" "$module" separate
+
+# Parse a genuine APK dump. Payload names and install-script text must
+# never be treated as package metadata. Duplicate info fields are errors.
+test "$(apk_field name "$metadata")" = kmod-wireless-redox-qualification
+test "$(apk_field license "$metadata")" = GPL-2.0-only
+apk_list depends "$metadata" > "$work/deps"
+rg -Fxq '!kmod-cfg80211' "$work/deps"
+rg -Fxq '!kmod-mac80211' "$work/deps"
+test "$(wc -l < "$work/deps")" -eq 3
+count=$((count+1))
+sed '/^info:$/a\  name: kmod-wireless-redox-ath12k' "$metadata" > "$work/bad.metadata"
+reject duplicate-name apk_field name "$work/bad.metadata"
+sed '/^  name: kmod-wireless-redox-qualification$/d' "$metadata" > "$work/bad.metadata"
+reject no-info-name apk_field name "$work/bad.metadata"
+printf 'paths:\n  name: kmod-wireless-redox-ath12k\n  depends:\n    - kmod-cfg80211\n' >> "$work/bad.metadata"
+reject nested-name apk_field name "$work/bad.metadata"
+apk_list depends "$work/bad.metadata" > "$work/bad.deps"
+cmp "$work/deps" "$work/bad.deps"
+count=$((count+1))
+
+printf 'Wave7 production package acceptance contract: %d checks passed\n' "$count"
