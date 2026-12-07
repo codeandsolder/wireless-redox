@@ -191,6 +191,9 @@ wave7_preflight() (
         "$work/root/usr/sbin/wpad" > "$work/loader.list"
     cat "$work/loader.list"
     awk -v root="$work/root/" '
+        # musl is also libc; the explicitly invoked loader reports
+        # itself using the original executable PT_INTERP spelling.
+        $1=="libc.so" && $2=="=>" && $3=="/lib/ld-musl-aarch64.so.1" { next }
         /=>/ { if (index($3, root) != 1) exit 1; seen++ }
         END { if (!seen) exit 1 }
     ' "$work/loader.list"
