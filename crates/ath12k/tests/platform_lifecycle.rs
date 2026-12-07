@@ -262,6 +262,8 @@ mod bound {
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Event {
+        Start(BootIdentity, StartupStage),
+        RetainShared,
         Local(Progress),
         Close,
         Join,
@@ -273,6 +275,7 @@ mod bound {
     struct Trace {
         events: Vec<Event>,
         fail: Option<Event>,
+        close_on: Option<(Event, Rc<Admission>)>,
     }
 
     type Log = Rc<RefCell<Trace>>;
@@ -284,6 +287,15 @@ mod bound {
             return Err("injected");
         }
         log.events.push(event);
+        if log
+            .close_on
+            .as_ref()
+            .is_some_and(|(step, _)| *step == event)
+            && let Some((_, admission)) = log.close_on.take()
+        {
+            admission.close();
+            assert!(!admission.drained());
+        }
         Ok(())
     }
 
@@ -350,6 +362,125 @@ mod bound {
     }
 
     type Group = OwnedRecovery<Device, Shared>;
+    use wireless_ath12k::platform_lifecycle::{
+        StartupDevice, StartupFailure, StartupShared, StartupStage,
+    };
+
+    impl StartupDevice for Device {
+        fn preflight(&mut self) -> Result<(), Self::Error> {
+            record(&self.log, Event::Start(self.boot, StartupStage::Preflight))
+        }
+        fn retain(&mut self) -> Result<(), Self::Error> {
+            record(&self.log, Event::Start(self.boot, StartupStage::Retain))
+        }
+        fn connect(&mut self) -> Result<(), Self::Error> {
+            record(&self.log, Event::Start(self.boot, StartupStage::Connect))
+        }
+        fn boot_firmware(&mut self) -> Result<(), Self::Error> {
+            record(&self.log, Event::Start(self.boot, StartupStage::Boot))
+        }
+    }
+    impl StartupShared for Shared {
+        fn retain(&mut self) -> Result<(), Self::Error> {
+            record(&self.log, Event::RetainShared)
+        }
+    }
+
+    #[test]
+    fn startup_is_one_attempt_and_every_stage_covers_the_group() -> Result<(), String> {
+        let inv = check(inventory(A, B))?;
+        let expected = [
+            Event::Start(A, StartupStage::Preflight),
+            Event::Start(B, StartupStage::Preflight),
+            Event::RetainShared,
+            Event::Start(A, StartupStage::Retain),
+            Event::Start(B, StartupStage::Retain),
+            Event::Start(A, StartupStage::Connect),
+            Event::Start(B, StartupStage::Connect),
+            Event::Start(A, StartupStage::Boot),
+            Event::Start(B, StartupStage::Boot),
+        ];
+        for (index, failing) in expected.iter().copied().enumerate() {
+            let log = Log::default();
+            let mut owner = group(inv, &log)?;
+            log.borrow_mut().fail = Some(failing);
+            let err = owner.start_once(&Admission::new()).err();
+            let expected_error = match failing {
+                Event::Start(boot, stage) => StartupFailure::Device {
+                    boot,
+                    stage,
+                    reason: "injected",
+                },
+                Event::RetainShared => StartupFailure::Shared("injected"),
+                _ => return Err("not a startup event".into()),
+            };
+            assert_eq!(err, Some(expected_error));
+            assert_eq!(log.borrow().events, expected[..index]);
+            assert_eq!(
+                owner.start_once(&Admission::new()),
+                Err(StartupFailure::Consumed)
+            );
+            while check(owner.advance())?.is_some() {}
+            assert_eq!(owner.phase(), Phase::Retired);
+        }
+        let log = Log::default();
+        let mut owner = group(inv, &log)?;
+        check(owner.start_once(&Admission::new()))?;
+        assert_eq!(log.borrow().events, expected);
+        assert_eq!(
+            owner.start_once(&Admission::new()),
+            Err(StartupFailure::Consumed)
+        );
+        let mut never_started = group(inv, &log)?;
+        let _ = check(never_started.advance())?;
+        assert_eq!(
+            never_started.start_once(&Admission::new()),
+            Err(StartupFailure::Consumed)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn binding_removal_stops_every_subsequent_startup_action() -> Result<(), String> {
+        let inv = check(inventory(A, B))?;
+        let expected = [
+            Event::Start(A, StartupStage::Preflight),
+            Event::Start(B, StartupStage::Preflight),
+            Event::RetainShared,
+            Event::Start(A, StartupStage::Retain),
+            Event::Start(B, StartupStage::Retain),
+            Event::Start(A, StartupStage::Connect),
+            Event::Start(B, StartupStage::Connect),
+            Event::Start(A, StartupStage::Boot),
+            Event::Start(B, StartupStage::Boot),
+        ];
+        for (index, event) in expected.iter().copied().enumerate() {
+            let admission = Rc::new(Admission::new());
+            let log = Log::default();
+            let mut owner = group(inv, &log)?;
+            log.borrow_mut().close_on = Some((event, admission.clone()));
+            assert_eq!(
+                owner.start_once(&admission),
+                Err(StartupFailure::Admission(AdmissionError::Closed))
+            );
+            assert_eq!(log.borrow().events, expected[..=index]);
+            assert!(admission.drained());
+            assert_eq!(owner.start_once(&admission), Err(StartupFailure::Consumed));
+            while check(owner.advance())?.is_some() {}
+            assert_eq!(owner.phase(), Phase::Retired);
+        }
+        let admission = Admission::new();
+        admission.close();
+        let log = Log::default();
+        let mut owner = group(inv, &log)?;
+        assert_eq!(
+            owner.start_once(&admission),
+            Err(StartupFailure::Admission(AdmissionError::Closed))
+        );
+        assert_eq!(log.borrow().events, []);
+        assert!(admission.drained());
+        Ok(())
+    }
 
     fn inputs(inventory: Inventory, log: &Log) -> ([Option<Device>; MAX_DEVICES], Shared) {
         (

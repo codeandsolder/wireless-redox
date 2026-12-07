@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use core::num::{NonZeroU8, NonZeroU64};
+use wireless_ath12k::{
+    ap_control::{Error, Step, Transaction},
+    transport::{BootIdentity, Radio, VifTarget},
+    vdev::{Command, Lane, Receipt},
+    wmi_vdev::{
+        Channel, Create, Event, Kind, Mbssid, Parameter, SetParam, Start, StartKind, Started,
+        Streams, Subtype,
+    },
+};
+use wireless_mac80211::ap::{
+    BeaconOwner, BeaconTemplate, GroupOwner,
+    lifecycle::{AccessPoint, ApLink, Configuration, LinkId, Phase, Role},
+};
+
+const BOOT: BootIdentity = BootIdentity {
+    device: NonZeroU64::MIN,
+    generation: NonZeroU64::MIN,
+};
+const TARGET: VifTarget = VifTarget {
+    radio: Radio {
+        boot: BOOT,
+        firmware_pdev: 2,
+    },
+    vdev: 7,
+    incarnation: NonZeroU64::MIN,
+};
+const ADDRESS: [u8; 6] = [2, 1, 2, 3, 4, 5];
+const MBSSID: Mbssid = Mbssid {
+    flags: 1,
+    transmitting_vdev: 0,
+};
+const STREAMS: Streams = Streams { tx: 2, rx: 2 };
+const CREATE: Create = Create {
+    target: TARGET,
+    kind: Kind::Ap,
+    subtype: Subtype::None,
+    address: ADDRESS,
+    streams_2g: STREAMS,
+    streams_5g: STREAMS,
+    mbssid: MBSSID,
+    stats_id: None,
+    mld: None,
+};
+const START: Start<'static> = Start {
+    target: TARGET,
+    kind: StartKind::Initial {
+        ssid: b"native",
+        hidden: false,
+        pmf: false,
+        multi_link: None,
+    },
+    channel: Channel {
+        primary_mhz: 5180,
+        center_mhz: 5180,
+        mode: 17,
+        flags: 0,
+        max_power: 20,
+        max_reg_power: 20,
+        max_antenna_gain: 6,
+    },
+    beacon_interval: 100,
+    dtim_period: 2,
+    beacon_tx_rate: 6,
+    streams: STREAMS,
+    he_ops: 0,
+    cac_duration_ms: 0,
+    regdomain: 0,
+    mbssid: MBSSID,
+    punct_bitmap: u32::MAX,
+};
+const STARTED: Started = Started {
+    vdev: TARGET.vdev,
+    requestor: 0,
+    restart: false,
+    status: 0,
+    chain_mask: 3,
+    smps_mode: 0,
+    mac_or_pdev: 0,
+    tx_streams: 2,
+    rx_streams: 2,
+    max_allowed_tx_power: 20,
+};
+const TIM: &[u8] = &[5, 4, 0, 2, 0, 0];
+const HEAD: [u8; 36] = [
+    0x80, 0, 0, 0, 255, 255, 255, 255, 255, 255, 2, 1, 2, 3, 4, 5, 2, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 100, 0, 0, 0,
+];
+type Link = ApLink<(), BeaconTemplate<'static>>;
+type Ap = AccessPoint<(), BeaconTemplate<'static>, [Option<NonZeroU64>; 1], Vec<Option<Link>>>;
+
+fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
+    r.map_err(|e| format!("{e:?}"))
+}
+fn ap() -> Result<Ap, String> {
+    check(AccessPoint::new(
+        NonZeroU64::MIN,
+        Role::Ap,
+        [None; 1],
+        vec![None],
+    ))
+}
+fn config() -> Result<Configuration<(), BeaconTemplate<'static>>, String> {
+    Ok(Configuration {
+        channel: (),
+        template: check(BeaconTemplate::new(&HEAD, &[]))?,
+        dtim_period: NonZeroU8::new(2).ok_or("period")?,
+        beacon_owner: BeaconOwner::Firmware,
+        group_owner: GroupOwner::Firmware,
+    })
+}
+fn created() -> Result<Lane, String> {
+    let mut lane = Lane::new(TARGET);
+    let ticket = check(lane.prepare(Command::Create(CREATE), &mut [0; 512]))?.ticket;
+    check(lane.publish(ticket))?;
+    Ok(lane)
+}
+fn submit(
+    tx: &mut Transaction,
+    link: &mut Link,
+    lane: &mut Lane,
+) -> Result<wireless_ath12k::vdev::Ticket, String> {
+    let command = check(tx.command(link, Some(START), TIM))?;
+    let ticket = check(lane.prepare(command, &mut [0; 512]))?.ticket;
+    check(tx.prepared(ticket))?;
+    check(lane.publish(ticket))?;
+    check(tx.published(link, ticket))?;
+    Ok(ticket)
+}
+fn started(tx: &mut Transaction, link: &mut Link, lane: &mut Lane) -> Result<(), String> {
+    let ticket = submit(tx, link, lane)?;
+    assert!(!link.data_allowed());
+    let completion = check(lane.receive(BOOT, Event::Started(STARTED)))?;
+    check(tx.receive(Receipt { ticket, completion }))?;
+    assert_eq!(tx.step(), Step::Beacon);
+    submit(tx, link, lane)?;
+    assert!(!link.data_allowed());
+    assert_eq!(tx.step(), Step::Up);
+    submit(tx, link, lane)?;
+    assert!(!link.data_allowed());
+    check(tx.complete(link))?;
+    assert!(link.data_allowed());
+    Ok(())
+}
+
+#[test]
+fn start_update_and_stop_follow_original_hardware_publications() -> Result<(), String> {
+    let mut ap = ap()?;
+    let id = check(ap.add_link(LinkId::LEGACY))?;
+    let link = check(ap.link_mut(id))?;
+    let shared = check(link.start(config()?))?;
+    let mut tx = check(Transaction::new(TARGET, link, shared))?;
+    let mut lane = created()?;
+    let wrong = check(lane.prepare(
+        Command::SetParam(SetParam {
+            target: TARGET,
+            parameter: Parameter::RtsThreshold(512),
+        }),
+        &mut [0; 512],
+    ))?
+    .ticket;
+    assert_eq!(tx.prepared(wrong), Err(Error::Stale));
+    check(lane.cancel(wrong))?;
+    let pending =
+        check(lane.prepare(check(tx.command(link, Some(START), TIM))?, &mut [0; 512]))?.ticket;
+    check(tx.prepared(pending))?;
+    assert_eq!(link.pending_operation(), Some((shared, false)));
+    check(lane.cancel(pending))?;
+    check(tx.cancelled(pending))?;
+    started(&mut tx, link, &mut lane)?;
+    let replacement = check(BeaconTemplate::new(&HEAD, &[0, 1, b'X']))?;
+    let update = check(link.update(replacement))?;
+    let mut tx = check(Transaction::new(TARGET, link, update))?;
+    submit(&mut tx, link, &mut lane)?;
+    let retired = check(tx.complete(link))?;
+    assert!(retired.template.is_some());
+    assert_eq!(
+        link.active().ok_or("active")?.template.tail(),
+        replacement.tail()
+    );
+    let stop = check(link.stop())?;
+    let mut tx = check(Transaction::new(TARGET, link, stop))?;
+    assert!(!link.data_allowed());
+    submit(&mut tx, link, &mut lane)?;
+    let ticket = submit(&mut tx, link, &mut lane)?;
+    assert_eq!(tx.awaiting(), Some(ticket));
+    let completion = check(lane.receive(BOOT, Event::Stopped(TARGET.vdev)))?;
+    check(tx.receive(Receipt { ticket, completion }))?;
+    assert_eq!(tx.step(), Step::Drain);
+    assert!(matches!(tx.complete(link), Err(Error::Busy)));
+    check(tx.drained())?;
+    assert!(check(tx.complete(link))?.active.is_some());
+    assert_eq!(link.phase(), Phase::Stopped);
+    Ok(())
+}
+
+#[test]
+fn cancellation_before_visibility_returns_owner_but_failure_after_start_retains_it()
+-> Result<(), String> {
+    let mut ap = ap()?;
+    let id = check(ap.add_link(LinkId::LEGACY))?;
+    let link = check(ap.link_mut(id))?;
+    let shared = check(link.start(config()?))?;
+    let mut tx = check(Transaction::new(TARGET, link, shared))?;
+    assert!(check(tx.fail(link))?.active.is_some());
+    assert_eq!(link.phase(), Phase::Stopped);
+    let shared = check(link.start(config()?))?;
+    let mut tx = check(Transaction::new(TARGET, link, shared))?;
+    let mut lane = created()?;
+    let ticket = submit(&mut tx, link, &mut lane)?;
+    let completion = check(lane.receive(
+        BOOT,
+        Event::Started(Started {
+            status: 1,
+            ..STARTED
+        }),
+    ))?;
+    assert_eq!(
+        tx.receive(Receipt { ticket, completion }),
+        Err(Error::Firmware)
+    );
+    assert!(check(tx.fail(link))?.active.is_none());
+    assert_eq!(link.phase(), Phase::Faulted);
+    assert!(link.active().is_some());
+    assert!(!link.data_allowed());
+    Ok(())
+}

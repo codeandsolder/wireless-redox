@@ -185,6 +185,44 @@ mod remoteproc;
 #[allow(dead_code, reason = "compile-only skb RX ownership qualification")]
 #[path = "../adapter/rx_skb.rs"]
 mod rx_skb;
+// Instantiate the ordered receive path, including its actual control-port
+// encoding and retained reassembly owner. No fake MIC result is accepted.
+struct ProbeMichael;
+
+impl wireless_ath12k::rx_admission::MichaelVerifier<[u8; 32]> for ProbeMichael {
+    fn verify_stripped(
+        &mut self,
+        _: &wireless_ath12k::rx_admission::Part<'_>,
+        _: &[u8; 32],
+    ) -> wireless_ath12k::rx_admission::MichaelStatus {
+        wireless_ath12k::rx_admission::MichaelStatus::Unavailable
+    }
+}
+
+#[used]
+static NATIVE_RX_PREPARE: fn(
+    rx_skb::Complete,
+    &wireless_ath12k::peer::Registry<'_>,
+    &mut wireless_ath12k::rx_admission::KeyTables<'_, [u8; 32]>,
+    wireless_ath12k::rx_admission::Policy,
+    &mut ProbeMichael,
+    wireless_mac80211::rx_data::AggregateFormat,
+    &rx_skb::Destination<'_>,
+) -> core::result::Result<rx_skb::Batch, rx_skb::DeliveryError> = rx_skb::prepare_mpdu::<[u8; 32]>;
+
+#[used]
+static NATIVE_RX_REASSEMBLED: fn(
+    rx_skb::Returned,
+    &wireless_ath12k::peer::Registry<'_>,
+    Option<&mut wireless_mac80211::rx_security::Keys<[u8; 32]>>,
+    &wireless_ath12k::reo::Queue<()>,
+    wireless_ath12k::rx_admission::Policy,
+    &rx_skb::Destination<'_>,
+) -> core::result::Result<
+    rx_skb::ReassembledBatch,
+    rx_skb::DeliveryError,
+> = rx_skb::Returned::prepare::<[u8; 32], ()>;
+
 #[allow(dead_code, reason = "compile-only skb TX ownership qualification")]
 #[path = "../adapter/tx_skb.rs"]
 mod tx_skb;
@@ -244,6 +282,18 @@ mod monitor_dma;
 
 #[path = "../adapter/monitor_skb.rs"]
 mod monitor_skb;
+
+#[path = "../adapter/data_key.rs"]
+mod data_key;
+
+#[path = "../adapter/data_peer.rs"]
+mod data_peer;
+
+#[path = "../adapter/data_vdev.rs"]
+mod data_vdev;
+
+#[path = "../adapter/ap_control.rs"]
+mod ap_control;
 
 #[path = "../adapter/monitor_control.rs"]
 mod monitor_control;
@@ -343,6 +393,7 @@ mod startup_codegen {
             Ok(Self)
         }
         fn receive(&self, _: BootIdentity, _: htc_ingress::Event, _: streaming::CpuPacket) {}
+        fn management_retired(&self, _: htc::management::Retired) {}
         fn rejected(&self, _: BootIdentity, _: htc_ingress::Error) {}
         fn fault(&self, _: BootIdentity, _: htc::Fault) {}
         fn monitor_drain(&self, _: wireless_ath12k::transport::VifTarget) {}
@@ -375,15 +426,217 @@ mod startup_codegen {
         fn failed(&mut self, _: BootIdentity, _: Option<Identity>, _: wlfw::Failure) {}
     }
 
+    type DataPeer = super::data_peer::Owner;
+    #[used]
+    static DATA_PEER_RESERVE: fn(
+        &Live<'_>,
+        &DataRegistry<'_>,
+        super::data_vdev::Binding,
+        [u8; 6],
+        super::data_peer::Purpose,
+    ) -> Result<KBox<DataPeer>> = DataPeer::reserve;
+    #[used]
+    static DATA_PEER_ADVANCE: fn(
+        &mut DataPeer,
+        &mut Live<'_>,
+        &DataRegistry<'_>,
+        Option<&wireless_ath12k::wmi_assoc::Association<'_>>,
+    ) -> Result<super::data_peer::Progress> = DataPeer::advance;
+    #[used]
+    static DATA_PEER_MAP: fn(&DataPeer, &Live<'_>) -> Result<wireless_ath12k::peer::Resolved> =
+        DataPeer::mapped;
+    #[used]
+    static DATA_PEER_ACTIVATE: unsafe fn(
+        &DataPeer,
+        &Live<'_>,
+        &DataRegistry<'_>,
+        wireless_ath12k::peer::Resolved,
+    ) -> Result = DataPeer::activate;
+    #[used]
+    static DATA_PEER_ID: fn(&DataPeer) -> wireless_ath12k::peer::Single = DataPeer::identity;
+    #[used]
+    static DATA_PEER_SELF: fn(&DataPeer) -> Result<super::data_peer::ApSelf> = DataPeer::ap_self;
+    #[used]
+    static DATA_PEER_CLOSE: fn(&mut DataPeer) = DataPeer::close;
+    #[used]
+    static DATA_PEER_DRAINED: unsafe fn(&mut DataPeer, &Live<'_>) -> Result = DataPeer::drained;
+    #[used]
+    static DATA_PEER_RELEASE: unsafe fn(&mut DataPeer, &Live<'_>) -> Result =
+        DataPeer::release_drained;
+    #[used]
+    static DATA_PEER_QUEUE: fn(
+        &DataPeer,
+        wireless_ath12k::reo::Tid,
+    ) -> Option<&wireless_ath12k::reo::Queue<()>> = DataPeer::queue;
+    type DataKeys = wireless_mac80211::rx_security::Keys<[u8; 16]>;
+    #[used]
+    static DATA_PEER_KEY_BEGIN: unsafe fn(
+        &mut DataPeer,
+        &Live<'_>,
+        &mut DataKeys,
+        wireless_mac80211::rx_security::Operation,
+    ) -> Result = DataPeer::begin_key;
+    #[used]
+    static DATA_PEER_KEY_ADVANCE: fn(
+        &mut DataPeer,
+        &Live<'_>,
+        &mut DataKeys,
+    ) -> Result<super::data_key::Progress> = DataPeer::advance_key;
+    #[used]
+    static DATA_PEER_KEY_COMPLETE: fn(&mut DataPeer, wireless_ath12k::wmi_key::Receipt) -> Result =
+        DataPeer::key_complete;
+    #[used]
+    static DATA_PEER_KEY_ABORT: fn(&mut DataPeer) -> Result = DataPeer::abort_key;
+    #[used]
+    static DATA_PEER_KEY_FAIL: fn(
+        &mut DataPeer,
+        &hif_start::Drained<'_, ProbeProtocol>,
+        &mut DataKeys,
+    ) -> Result = DataPeer::fail_key_fenced;
+    #[used]
+    static DATA_PEER_REO_COMPLETE: fn(
+        &mut DataPeer,
+        &wireless_ath12k::reo::Completion<wireless_ath12k::reo::Ticket>,
+    ) -> Result = DataPeer::reo_complete;
+    #[used]
+    static DATA_PEER_FENCED: fn(&mut DataPeer, &hif_start::Drained<'_, ProbeProtocol>) -> Result =
+        DataPeer::retire_fenced;
+
+    type DataVdev = super::data_vdev::Owner;
+    type DataRegistry<'a> =
+        wireless_cfg80211::inventory::Registry<'a, wireless_cfg80211::inventory::Profile<'static>>;
+    #[used]
+    static DATA_VDEV_RESERVE: fn(
+        &Live<'_>,
+        &DataRegistry<'_>,
+        wireless_cfg80211::inventory::Namespace,
+        wireless_cfg80211::inventory::Activation,
+        wireless_cfg80211::inventory::LinkId,
+        wireless_cfg80211::inventory::Physical,
+        wireless_ath12k::wmi_vdev::DataFormat,
+        u32,
+    ) -> Result<KBox<DataVdev>> = DataVdev::reserve;
+    #[used]
+    static DATA_VDEV_ADVANCE: fn(
+        &mut DataVdev,
+        &Live<'_>,
+        &DataRegistry<'_>,
+    ) -> Result<super::data_vdev::Progress> = DataVdev::advance;
+    #[used]
+    static DATA_VDEV_BINDING: fn(&DataVdev) -> super::data_vdev::Binding = DataVdev::binding;
+    #[used]
+    static DATA_VDEV_CLOSE: fn(&mut DataVdev) = DataVdev::close;
+    #[used]
+    static DATA_VDEV_DRAINED: unsafe fn(&mut DataVdev, &Live<'_>) -> Result = DataVdev::drained;
+    #[used]
+    static DATA_VDEV_RELEASE: unsafe fn(&mut DataVdev, &Live<'_>) -> Result =
+        DataVdev::release_drained;
+    #[used]
+    static DATA_VDEV_FENCED: fn(&mut DataVdev, &hif_start::Drained<'_, ProbeProtocol>) -> Result =
+        DataVdev::retire_fenced;
+
+    type Ap = super::ap_control::Owner;
+    type ApFailure = super::ap_control::Failure;
+    type ApTemplate = super::ap_control::TemplateBytes;
+    type ApGrant = KBox<wireless_cfg80211::regulatory::Grant>;
+    type ApLink = wireless_mac80211::ap::lifecycle::ApLink<ApGrant, ApTemplate>;
+    type ApRetained = wireless_mac80211::ap::lifecycle::Retained<ApGrant, ApTemplate>;
+    type ApAuthority<'a, 'i, 'r> = super::ap_control::Authority<
+        'a,
+        'i,
+        'r,
+        wireless_cfg80211::inventory::Profile<'static>,
+        wireless_cfg80211::regulatory::Policy<'static>,
+    >;
+    #[used]
+    static AP_TEMPLATE: fn(wireless_mac80211::ap::BeaconTemplate<'_>) -> Result<ApTemplate> =
+        ApTemplate::new;
+    #[used]
+    static AP_NEW: fn(
+        wireless_cfg80211::runtime::ap::Binding,
+        super::data_vdev::Binding,
+        super::data_peer::ApSelf,
+        &ApLink,
+        wireless_mac80211::ap::lifecycle::Ticket,
+    ) -> core::result::Result<KBox<Ap>, ApFailure> = Ap::new;
+    #[used]
+    static AP_ADVANCE: fn(
+        &mut Ap,
+        &Live<'_>,
+        &mut ApAuthority<'_, '_, '_>,
+        &mut ApLink,
+        Option<wireless_ath12k::wmi_vdev::Start<'_>>,
+        &[u8],
+        &mut [u8],
+    ) -> core::result::Result<super::ap_control::Progress, ApFailure> = Ap::advance;
+    #[used]
+    static AP_RECEIVE: fn(
+        &mut Ap,
+        wireless_ath12k::vdev::Receipt,
+    ) -> core::result::Result<(), ApFailure> = Ap::receive;
+    #[used]
+    static AP_DRAIN: unsafe fn(&mut Ap) -> core::result::Result<(), ApFailure> = Ap::drained;
+    #[used]
+    static AP_COMPLETE: fn(
+        &Ap,
+        &Live<'_>,
+        &mut ApAuthority<'_, '_, '_>,
+        &mut ApLink,
+    ) -> core::result::Result<ApRetained, ApFailure> = Ap::complete;
+    #[used]
+    static AP_ABORT: fn(
+        &mut Ap,
+        &Live<'_>,
+        &mut ApLink,
+    ) -> core::result::Result<ApRetained, ApFailure> = Ap::abort;
+
     type Monitor = super::monitor_control::Owner;
     type Live<'a> = hif_start::Runtime<'a, ProbeProtocol>;
     type MonitorFailure = super::monitor_control::Failure;
+    #[used]
+    static DATA_PREPARE: for<'a> fn(
+        &'a Live<'_>,
+        wireless_ath12k::transport::VifTarget,
+        wireless_ath12k::peer::LinkId,
+        &mut Option<super::tx_skb::Skb>,
+        (),
+        wireless_ath12k::tx_bank::Packet,
+    ) -> Result<super::tx_skb::Prepared<'a, ()>> =
+        |runtime, target, link, input, context, packet| {
+            runtime.prepare_data(target, link, input, context, packet)
+        };
+    #[used]
+    static DATA_SUBMIT: fn(
+        &Live<'_>,
+        u8,
+        &mut super::tx_skb::Prepared<'_, ()>,
+    ) -> Result<wireless_ath12k::cookie_pool::Identity> =
+        |runtime, ring, packet| runtime.submit_data(ring, packet, |_, _| {});
+    #[used]
+    static DATA_PREPARE_TSO: for<'a> fn(
+        &'a Live<'_>,
+        wireless_ath12k::transport::VifTarget,
+        wireless_ath12k::peer::LinkId,
+        &mut Option<super::tx_skb::Skb>,
+        (),
+        wireless_ath12k::tx_bank::Packet,
+    ) -> Result<super::tx_skb::PreparedTso<'a, ()>> =
+        |runtime, target, link, input, context, packet| {
+            runtime.prepare_data_tso(target, link, input, context, packet)
+        };
+    #[used]
+    static DATA_SUBMIT_TSO: fn(
+        &Live<'_>,
+        u8,
+        &mut super::tx_skb::PreparedTso<'_, ()>,
+    ) -> Result<u32> = |runtime, ring, packet| runtime.submit_data_tso(ring, packet, |_, _| {});
+
     #[used]
     static MONITOR_RESERVE: fn(
         &Live<'_>,
         wireless_ath12k::monitor_control::Config,
         wireless_ath12k::monitor_control::Tuning,
-    ) -> core::result::Result<Monitor, MonitorFailure> = Monitor::reserve;
+    ) -> core::result::Result<KBox<Monitor>, MonitorFailure> = Monitor::reserve;
     #[used]
     static MONITOR_ADVANCE: unsafe fn(
         &mut Monitor,
@@ -401,7 +654,175 @@ mod startup_codegen {
     #[used]
     static MONITOR_CLOSE: fn(&mut Monitor) = Monitor::close;
 
+    #[used]
+    static PLATFORM_PREPARE: fn(
+        super::ath12k_platform::ReadyGroup,
+    ) -> Result<super::ath12k_platform::BootGroup<ProbeControl>> =
+        |group| group.prepare(|_| Ok((ProbeProtocol, ProbeControl)));
+    struct ProbePlatform(BootIdentity);
+    impl super::recovery::Platform for ProbePlatform {
+        fn boot(&self) -> BootIdentity {
+            self.0
+        }
+        fn close(&mut self) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn mask(&mut self) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn join(&mut self) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn fence_dma(&mut self) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn drain(&mut self, _: &wireless_ath12k::platform_lifecycle::Quiesced) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn release(&mut self, _: &wireless_ath12k::platform_lifecycle::GroupDrained<'_>) -> Result {
+            Err(ENOTSUPP)
+        }
+    }
+    struct ProbeUpper;
+    impl super::recovery::GroupUpper for ProbeUpper {
+        fn close(&mut self) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn join(&mut self) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn drain(&mut self, _: &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>) -> Result {
+            Err(ENOTSUPP)
+        }
+    }
+    type Group = super::recovery::Group<ProbePlatform, ProbeProtocol, ProbeUpper>;
+    #[used]
+    static PLATFORM_FAULT: fn(&dyn super::ath12k_production::FaultSignal, BootIdentity) =
+        |signal, boot| signal.failed(boot);
+    struct ProbeFrontend;
+    // SAFETY: compile-only frontend, never registered on a physical device.
+    // The test platform deliberately rejects every physical operation.
+    unsafe impl super::ath12k_production::Frontend for ProbeFrontend {
+        type Control = ProbeControl;
+        type Platform = ProbePlatform;
+        type Upper = ProbeUpper;
+
+        fn prepare(
+            group: super::ath12k_platform::ReadyGroup,
+            fault: Arc<dyn super::ath12k_production::FaultSignal>,
+        ) -> Result<Group> {
+            group.prepare(|_| Ok((ProbeProtocol, ProbeControl)))?.bind(
+                |boot, _| Ok(ProbePlatform(boot)),
+                ProbeUpper,
+                fault,
+            )
+        }
+    }
+
+    #[used]
+    static PLATFORM_REGISTER: unsafe fn(
+        &'static CStr,
+        &'static ThisModule,
+    ) -> Result<
+        core::pin::Pin<
+            KBox<
+                kernel::driver::Registration<
+                    kernel::platform::Adapter<super::ath12k_production::Driver<ProbeFrontend>>,
+                >,
+            >,
+        >,
+    > = super::ath12k_production::register::<ProbeFrontend>;
+
+    #[used]
+    static PLATFORM_BIND: fn(
+        super::ath12k_platform::BootGroup<ProbeControl>,
+        Arc<dyn super::ath12k_production::FaultSignal>,
+    ) -> Result<Group> =
+        |group, fault| group.bind(|boot, _| Ok(ProbePlatform(boot)), ProbeUpper, fault);
+    #[used]
+    static PLATFORM_START: fn(
+        &mut Group,
+        &wireless_ath12k::platform_lifecycle::Admission,
+    ) -> core::result::Result<
+        (),
+        wireless_ath12k::platform_lifecycle::StartupFailure<Error>,
+    > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
+    type Controller = htc::Controller<ProbeProtocol>;
+    #[used]
+    static BEACON_PREPARE: fn(
+        &Controller,
+        wireless_ath12k::wmi_beacon::Template<'_>,
+        &mut [u8],
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_beacon;
+    #[used]
+    static MANAGEMENT_PREPARE: fn(
+        &Controller,
+        wireless_ath12k::mgmt_tx::Intent,
+        &mut Option<htc::management::Packet>,
+        &mut Option<htc::management::Pending>,
+    ) -> core::result::Result<(), htc::management::ErrorKind> = Controller::prepare_management;
+    #[used]
+    static MANAGEMENT_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut Option<htc::management::Pending>,
+    ) -> core::result::Result<
+        Option<wireless_ath12k::mgmt_tx::Identity>,
+        htc::management::ErrorKind,
+    > = Controller::publish_management;
+    #[used]
+    static MANAGEMENT_CANCEL: fn(
+        &Controller,
+        &mut Option<htc::management::Pending>,
+    ) -> core::result::Result<
+        htc::management::Retired,
+        htc::management::ErrorKind,
+    > = Controller::cancel_management;
+    #[used]
+    static MANAGEMENT_TIMEOUT: fn(
+        &Controller,
+        wireless_ath12k::mgmt_tx::Identity,
+    ) -> core::result::Result<(), htc::management::ErrorKind> = Controller::management_timeout;
+    #[used]
+    static KEY_PREPARE: fn(
+        &Controller,
+        &mut wireless_ath12k::key_program::Transaction<
+            [Option<wireless_ath12k::key_program::LinkStep>; 1],
+            [wireless_ath12k::key_program::QueueStep; 0],
+        >,
+        &wireless_mac80211::rx_security::Keys<[u8; 16]>,
+        wireless_ath12k::peer::LinkId,
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> =
+        Controller::prepare_key::<[u8; 16]>;
+    #[used]
+    static KEY_TIMEOUT: fn(
+        &Controller,
+        wireless_ath12k::wmi_key::Ticket,
+    ) -> core::result::Result<
+        wireless_ath12k::wmi_key::Receipt,
+        htc_ingress::Error,
+    > = Controller::key_timeout;
+    #[used]
+    static SCAN_START: for<'a, 'b> fn(
+        &super::regulatory_control::Owner,
+        &hif_start::Runtime<'a, ProbeProtocol>,
+        wireless_ath12k::transport::VifTarget,
+        wireless_ath12k::scan::Request<'b>,
+        &mut [u8],
+    )
+        -> core::result::Result<htc::Pending, htc::PrepareError> =
+        super::regulatory_control::Owner::prepare_scan_start::<ProbeProtocol>;
+    #[used]
+    static SCAN_STOP: fn(
+        &Controller,
+        wireless_ath12k::scan::Identity,
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_scan_stop;
+    #[used]
+    static SCAN_TIMEOUT: fn(
+        &Controller,
+        wireless_ath12k::scan::Identity,
+    ) -> core::result::Result<(), htc_ingress::Error> = Controller::scan_timeout;
     type Registration = wlfw::Registration<ProbeControl>;
     type MonitorRegistration = super::monitor_netdev::Registered<ProbeProtocol>;
     type MonitorRadio = super::monitor_wiphy::Registered<ProbeProtocol>;
@@ -460,6 +881,7 @@ mod startup_codegen {
         &Device<Bound>,
         &platform_resources::Owner,
         &peer_group::Group,
+        Arc<wireless_ath12k::platform_lifecycle::Admission>,
         ProbeProtocol,
     ) -> Result<Owner> = Owner::prepare;
     #[used]
@@ -498,3 +920,31 @@ mod startup_codegen {
 )]
 #[path = "../adapter/datapath_group.rs"]
 mod datapath_group;
+
+#[allow(dead_code, reason = "compile-only physical WSI graph qualification")]
+#[path = "../adapter/ath12k_platform.rs"]
+mod ath12k_platform;
+
+#[path = "../adapter/ath12k_production.rs"]
+mod ath12k_production;
+
+#[used]
+static PLATFORM_GRAPH: fn(
+    &kernel::device::Device<kernel::device::Bound>,
+) -> Result<ath12k_platform::Graph, kernel::error::Error> = ath12k_platform::Graph::discover;
+
+#[used]
+static PLATFORM_ACQUIRE: unsafe fn(
+    &kernel::device::Device<kernel::device::Bound>,
+    wireless_ath12k::transport::BootIdentity,
+) -> Result<
+    kernel::alloc::KBox<ath12k_platform::PreparedMember>,
+    kernel::error::Error,
+> = ath12k_platform::PreparedMember::acquire;
+
+#[used]
+static PLATFORM_SEAL: fn(
+    &mut Option<ath12k_platform::PendingGroup>,
+    u8,
+) -> Result<ath12k_platform::ReadyGroup, kernel::error::Error> =
+    ath12k_platform::PendingGroup::seal;

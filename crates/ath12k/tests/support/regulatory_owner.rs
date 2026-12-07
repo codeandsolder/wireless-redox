@@ -524,3 +524,291 @@ fn changed_rules_invalidate_unpublished_list_and_excess_power_is_rejected() -> R
     assert!(transport.scan_progress(&program).is_err());
     Ok(())
 }
+
+fn scan_request(channels: &[u32]) -> wireless_ath12k::scan::Request<'_> {
+    use wireless_ath12k::scan::{Dwell, Priority, Request};
+    Request {
+        priority: Priority::Low,
+        dwell: Dwell::default(),
+        flags: 0x10,
+        probes: 2,
+        channels,
+        ssids: &[b"test"],
+        bssids: &[[0xff; 6]],
+        ies: &[],
+        short_hints: &[],
+        bssid_hints: &[],
+    }
+}
+
+type ScanProgram = regulatory::Program<[ScanChannel; 2]>;
+
+fn scan_ready() -> Result<(Transport, Endpoint, ScanProgram, transport::VifTarget), String> {
+    let (mut transport, endpoint) = vdev_runtime_unprogrammed()?;
+    let revision = observe(&mut transport, endpoint, *b"PL")?;
+    let radio = transport.radio_ready().ok_or("radio")?.radio();
+    let host = check(transport.revoke_regulatory(None))?;
+    let channels = [
+        channel(36),
+        ScanChannel {
+            passive: true,
+            ..channel(40)
+        },
+    ];
+    let program = check(transport.begin_scan_program(
+        host,
+        revision,
+        wireless_ath12k::regulatory_policy::Policy::MONITOR,
+        check(ChannelList::new(radio, channels))?,
+    ))?;
+    let mut output = [0; wmi_regulatory::MAX_SCAN_BYTES];
+    let frame = check(transport.prepare_scan_batch(&program, &mut output))?.ok_or("batch")?;
+    let reservation = frame.into_reservation();
+    let count = reservation.credits();
+    check(transport.published(reservation, None))?;
+    credits(&mut transport, endpoint, count)?;
+    let target = check(transport.allocate_vdev())?;
+    let create = check(transport.prepare_vdev(vdev_create(target), None))?;
+    let reservation = create.into_reservation();
+    let count = reservation.credits();
+    check(transport.published(reservation, None))?;
+    credits(&mut transport, endpoint, count)?;
+    Ok((transport, endpoint, program, target))
+}
+
+fn scan_notice(
+    endpoint: Endpoint,
+    identity: wireless_ath12k::scan::Identity,
+    kind: u32,
+    reason: u32,
+    frequency: u32,
+) -> Result<Vec<u8>, String> {
+    let mut payload = Vec::new();
+    for word in [
+        MessageId::SCAN.get(),
+        0x0024_001c,
+        kind,
+        reason,
+        frequency,
+        identity.requestor(),
+        identity.scan_id(),
+        identity.target().vdev,
+        42,
+    ] {
+        payload.extend_from_slice(&word.to_le_bytes());
+    }
+    super::wmi_fixture::htc_event(endpoint, &payload)
+}
+
+#[test]
+fn hardware_scan_admission_rolls_back_without_rf_publication() -> Result<(), String> {
+    use wireless_ath12k::{
+        regulatory::Error as RegError,
+        scan::{Error as ScanError, State},
+    };
+    let (mut transport, endpoint, program, target) = scan_ready()?;
+    let mut output = [0; 1024];
+    let available = transport.available(endpoint);
+    for id in [MessageId::SCAN, MessageId::STOP_SCAN] {
+        assert_eq!(
+            transport.prepare(endpoint, &id.get().to_le_bytes()).err(),
+            Some(transport::Error::ControlState)
+        );
+    }
+    for request in [
+        scan_request(&[5220]),
+        wireless_ath12k::scan::Request {
+            flags: 0x200,
+            ..scan_request(&[5200])
+        },
+    ] {
+        assert_eq!(
+            transport
+                .prepare_scan_start(target, &program, request, &mut output)
+                .err(),
+            Some(transport::Error::RegulatoryState(RegError::ChannelPolicy))
+        );
+    }
+    assert_eq!(
+        transport
+            .prepare_scan_start(target, &program, scan_request(&[5180]), &mut [])
+            .err(),
+        Some(transport::Error::Scan(ScanError::ShortOutput))
+    );
+    assert_eq!(transport.scan_state(), None);
+    assert_eq!(transport.available(endpoint), available);
+    let mut held = Vec::new();
+    while transport.available(endpoint) > 0 {
+        held.push(check(transport.prepare(endpoint, &[0]))?);
+    }
+    assert!(matches!(
+        transport.prepare_scan_start(target, &program, scan_request(&[5180]), &mut output),
+        Err(transport::Error::NoCredits { .. })
+    ));
+    assert_eq!(transport.scan_state(), None);
+    for reservation in held {
+        check(transport.cancel(reservation, None))?;
+    }
+    let frame =
+        check(transport.prepare_scan_start(target, &program, scan_request(&[5180]), &mut output))?;
+    let identity = frame.ticket();
+    assert_eq!(transport.scan_state(), Some((identity, State::Prepared)));
+    assert_eq!(
+        transport.scan_timeout(identity),
+        Err(transport::Error::Scan(ScanError::WrongState))
+    );
+    let host = check(transport.revoke_regulatory(None))?;
+    assert_eq!(
+        transport.prepare_country(host).err(),
+        Some(transport::Error::RegulatoryState(RegError::Busy))
+    );
+    let error = transport
+        .published(frame.into_reservation(), None)
+        .err()
+        .ok_or("stale scan start")?;
+    assert_eq!(
+        error.reason,
+        transport::Error::RegulatoryState(RegError::Stale)
+    );
+    check(transport.cancel(error.reservation, None))?;
+    assert_eq!(transport.scan_state(), None);
+    assert_eq!(transport.available(endpoint), available);
+    Ok(())
+}
+
+#[test]
+fn hardware_scan_ce_publication_and_terminal_stop_race() -> Result<(), String> {
+    use wireless_ath12k::scan::{Error as ScanError, Receipt, State, Update};
+    let (mut transport, endpoint, program, target) = scan_ready()?;
+    let mut output = [0; 1024];
+    let frame = check(transport.prepare_scan_start(
+        target,
+        &program,
+        scan_request(&[5180, 5200]),
+        &mut output,
+    ))?;
+    let identity = frame.ticket();
+    let started = scan_notice(endpoint, identity, 1, 0, 0)?;
+    assert_eq!(
+        transport.receive(PIPE.boot, 2, &started, None),
+        Err(transport::Error::Scan(ScanError::WrongState))
+    );
+    let bytes = check(u16::try_from(frame.bytes() + 8))?;
+    let reservation = frame.into_reservation();
+    let count = reservation.credits();
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
+    let mut tx = check(Tx::new(&mut Some((
+        initialized,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    let mut pending = [Some(ce_owner::HtcSend {
+        buffer: super::buffer(2, bytes)?.ok_or("buffer")?,
+        reservation,
+    })];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(transport.scan_state(), Some((identity, State::Prepared)));
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None))?,
+        1
+    );
+    assert_eq!(transport.scan_state(), Some((identity, State::Starting)));
+    backend.remote(4);
+    check(tx.refresh(HTC_PIPE))?;
+    assert!(check(tx.complete(HTC_PIPE))?.is_some());
+    credits(&mut transport, endpoint, count)?;
+    assert_eq!(
+        transport.receive(super::STALE.boot, 2, &started, None),
+        Err(transport::Error::WrongBoot)
+    );
+    assert!(
+        matches!(check(transport.receive(PIPE.boot, 2, &started, None))?, transport::Inbound::Scan { receipt: Receipt { identity: observed, update: Update::Started }, .. } if observed == identity)
+    );
+    let stop = check(transport.prepare_scan_stop(identity))?;
+    assert_eq!(transport.scan_state(), Some((identity, State::Running)));
+    check(transport.cancel(stop.into_reservation(), None))?;
+    assert_eq!(transport.scan_state(), Some((identity, State::Running)));
+    let stop = check(transport.prepare_scan_stop(identity))?;
+    let terminal = scan_notice(endpoint, identity, 2, 0, 0)?;
+    assert!(
+        matches!(check(transport.receive(PIPE.boot, 2, &terminal, None))?, transport::Inbound::Scan { receipt: Receipt { identity: observed, update: Update::Finished { success: true, .. } }, .. } if observed == identity)
+    );
+    let error = transport
+        .published(stop.into_reservation(), None)
+        .err()
+        .ok_or("obsolete stop")?;
+    assert_eq!(error.reason, transport::Error::Scan(ScanError::WrongScan));
+    check(transport.cancel(error.reservation, None))?;
+    assert_eq!(transport.scan_state(), None);
+    let next =
+        check(transport.prepare_scan_start(target, &program, scan_request(&[5180]), &mut output))?;
+    assert_ne!(next.ticket(), identity);
+    assert_eq!(
+        transport.receive(PIPE.boot, 2, &terminal, None),
+        Err(transport::Error::Scan(ScanError::WrongScan))
+    );
+    check(transport.cancel(next.into_reservation(), None))?;
+    Ok(())
+}
+
+#[test]
+fn hardware_scan_stop_and_timeout_preserve_exact_live_owner() -> Result<(), String> {
+    use wireless_ath12k::{
+        scan::{Error as ScanError, State, Update},
+        vdev::Command,
+    };
+    let (mut transport, endpoint, program, target) = scan_ready()?;
+    let mut output = [0; 1024];
+    let frame =
+        check(transport.prepare_scan_start(target, &program, scan_request(&[5180]), &mut output))?;
+    let first = frame.ticket();
+    let reservation = frame.into_reservation();
+    let count = reservation.credits();
+    check(transport.published(reservation, None))?;
+    credits(&mut transport, endpoint, count)?;
+    assert_eq!(
+        transport.prepare_vdev(Command::Delete(target), None).err(),
+        Some(transport::Error::Scan(ScanError::Busy))
+    );
+    let stop = check(transport.prepare_scan_stop(first))?;
+    let reservation = stop.into_reservation();
+    let count = reservation.credits();
+    check(transport.published(reservation, None))?;
+    credits(&mut transport, endpoint, count)?;
+    assert_eq!(transport.scan_state(), Some((first, State::Stopping)));
+    assert!(
+        transport
+            .prepare_scan_start(target, &program, scan_request(&[5180]), &mut output)
+            .is_err()
+    );
+    let terminal = scan_notice(endpoint, first, 2, 0, 0)?;
+    assert!(matches!(
+        check(transport.receive(PIPE.boot, 2, &terminal, None))?,
+        transport::Inbound::Scan {
+            receipt: wireless_ath12k::scan::Receipt {
+                update: Update::Finished { success: false, .. },
+                ..
+            },
+            ..
+        }
+    ));
+    let frame =
+        check(transport.prepare_scan_start(target, &program, scan_request(&[5180]), &mut output))?;
+    let next = frame.ticket();
+    check(transport.published(frame.into_reservation(), None))?;
+    assert_eq!(
+        transport.scan_timeout(first),
+        Err(transport::Error::Scan(ScanError::WrongScan))
+    );
+    check(transport.scan_timeout(next))?;
+    assert_eq!(transport.control_phase(), ControlPhase::Faulted);
+    assert_eq!(transport.scan_state(), Some((next, State::Starting)));
+    Ok(())
+}

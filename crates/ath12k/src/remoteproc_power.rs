@@ -165,3 +165,81 @@ impl Default for Power {
         Self::new()
     }
 }
+
+/// Root subsystem restart notification for the shared Q6 processor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RootEvent {
+    /// Root startup has begun.
+    BeforePowerup,
+    /// Root startup completed.
+    AfterPowerup,
+    /// Root shutdown has begun, including crash recovery.
+    BeforeShutdown,
+    /// Root shutdown completed.
+    AfterShutdown,
+}
+
+/// One-shot notification gate tied to one original physical boot. A
+/// recovered root does not revive its old child firmware epoch.
+#[derive(Debug)]
+pub struct RootWatch {
+    boot: crate::transport::BootIdentity,
+    state: core::sync::atomic::AtomicU8,
+}
+
+impl RootWatch {
+    const NEW: u8 = 0;
+    const ARMED: u8 = 1;
+    const INVALIDATED: u8 = 2;
+    const CLOSED: u8 = 3;
+
+    /// Allocate a private, initially inactive root watcher.
+    #[must_use = "retain through notifier unregister and callback join"]
+    pub const fn new(boot: crate::transport::BootIdentity) -> Self {
+        Self {
+            boot,
+            state: core::sync::atomic::AtomicU8::new(Self::NEW),
+        }
+    }
+
+    /// Arm before registering with the root notifier chain. An invalidated
+    /// or closed watcher cannot be reused for a new hardware epoch.
+    #[must_use = "registration requires a fresh watcher"]
+    pub fn arm(&self) -> bool {
+        use core::sync::atomic::Ordering;
+        self.state
+            .compare_exchange(Self::NEW, Self::ARMED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Disarm before joining the notifier chain and before intentionally
+    /// stopping firmware. The recovery owner closes group admission.
+    pub fn close(&self) {
+        use core::sync::atomic::Ordering;
+        self.state.store(Self::CLOSED, Ordering::Release);
+    }
+
+    /// A shutdown event invalidates the original epoch exactly once.
+    /// Root powerup is not evidence that the old child remains valid.
+    #[must_use = "schedule process-context recovery for the returned boot"]
+    pub fn notify(
+        &self,
+        event: RootEvent,
+        admission: &crate::platform_lifecycle::Admission,
+    ) -> Option<crate::transport::BootIdentity> {
+        use core::sync::atomic::Ordering;
+        if !matches!(event, RootEvent::BeforeShutdown | RootEvent::AfterShutdown) {
+            return None;
+        }
+        self.state
+            .compare_exchange(
+                Self::ARMED,
+                Self::INVALIDATED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .ok()?;
+        admission.close();
+        Some(self.boot)
+    }
+}

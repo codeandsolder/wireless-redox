@@ -7,7 +7,7 @@ use wireless_ath12k::{
     ce_wire::{self, Window},
     htc::{Endpoint, Ready, Service},
     srng::{self, DestinationIo, RemoteIo, Slot, SourceIo},
-    transport::{self, BootIdentity, Transport},
+    transport::{self, BootIdentity, Transport, TransportSlot},
 };
 
 #[path = "support/htc.rs"]
@@ -459,7 +459,8 @@ fn rx_ring(
 }
 
 fn htc_transport(boot: BootIdentity, pipe: u8) -> Result<(Transport, Endpoint), String> {
-    let mut transport = check(Transport::new(
+    let mut slot = TransportSlot::EMPTY;
+    let transport = check(slot.configure(
         boot,
         Ready {
             credits: 8,
@@ -470,15 +471,9 @@ fn htc_transport(boot: BootIdentity, pipe: u8) -> Result<(Transport, Endpoint), 
         1,
         htc_fixture::configuration(pipe),
     ))?;
-    let endpoint = check(htc_fixture::install(
-        &mut transport,
-        boot,
-        Service::WMI,
-        1,
-        2048,
-    ))?;
-    check(htc_fixture::finish(&mut transport, boot))?;
-    Ok((transport, endpoint))
+    let endpoint = check(htc_fixture::install(transport, boot, Service::WMI, 1, 2048))?;
+    check(htc_fixture::finish(transport, boot))?;
+    Ok((slot.into_transport().ok_or("inactive transport")?, endpoint))
 }
 
 fn htc_send(
@@ -1063,7 +1058,8 @@ fn htc_control_lane_advances_only_with_ce_doorbell() -> Result<(), String> {
         backend.clone(),
         &mut slots,
     ))))?;
-    let mut transport = check(Transport::new(
+    let mut slot = TransportSlot::EMPTY;
+    let transport = check(slot.configure(
         identity.boot,
         Ready {
             credits: 16,
@@ -1083,7 +1079,7 @@ fn htc_control_lane_advances_only_with_ce_doorbell() -> Result<(), String> {
     })];
     backend.fail(true);
     assert_eq!(
-        tx.submit_htc(identity, &mut transport, &mut pending, None),
+        tx.submit_htc(identity, transport, &mut pending, None),
         Err(IoError::Io("write"))
     );
     assert_eq!(transport.control_phase(), ControlPhase::Prepared);
@@ -1094,7 +1090,7 @@ fn htc_control_lane_advances_only_with_ce_doorbell() -> Result<(), String> {
     assert!(pending[0].is_some());
     backend.fail(false);
     assert_eq!(
-        check(tx.submit_htc(identity, &mut transport, &mut pending, None))?,
+        check(tx.submit_htc(identity, transport, &mut pending, None))?,
         1
     );
     assert_eq!(transport.control_phase(), ControlPhase::Awaiting);
@@ -1132,7 +1128,7 @@ fn ingress_retains_only_current_control_ready_and_returns_cpu_owners() -> Result
     let frame = vec![
         0, 2, 16, 0, 8, 0, 0, 0, 1, 0, 16, 0, 0, 1, 9, 0, 1, 4, 0, 0, 0, 3, 0, 0,
     ];
-    let mut ingress = Ingress::new(PIPE.boot);
+    let mut ingress = check(Ingress::new(PIPE.boot, Box::new(TransportSlot::EMPTY)))?;
     for (identity, expected) in [
         (STALE, Error::WrongBoot),
         (Identity { pipe: 2, ..PIPE }, Error::WrongPipe),
@@ -1599,7 +1595,8 @@ fn datapath_configures_exact_wave7_cookie_and_reo_registers() -> Result<(), Stri
         let init = wmi_fixture::profile_plan(PIPE.boot, endpoint, chip, MemoryProfile::Default)?;
         let memory = wmi_fixture::dp_memory(chip)?;
         let mut io = DpIo::default();
-        let hardware = check(check(dp_hw::Plan::new(init, cmem, &memory))?.initialize(&mut io))?;
+        let hardware =
+            wmi_fixture::publish(check(dp_hw::Plan::new(init, cmem, &memory))?, &mut io)?;
         assert_eq!(hardware.init(), &init);
         assert_eq!(hardware.cmem(), cmem);
         assert_eq!(
@@ -1645,18 +1642,30 @@ fn datapath_configures_exact_wave7_cookie_and_reo_registers() -> Result<(), Stri
                 )
             );
         }
+        // Occupied output must remain untouched, even when valid geometry
+        // is supplied again. No additional device access may occur.
+        let mut occupied = Some(hardware);
+        let mut repeat = DpIo::default();
+        assert_eq!(
+            check(dp_hw::Plan::new(init, cmem, &memory))?.initialize(&mut repeat, &mut occupied),
+            Err(dp_hw::InitError::Geometry(dp_hw::Error::OccupiedOutput))
+        );
+        assert_eq!(repeat.trace, [] as [DpWrite; 0]);
+        assert_eq!(occupied.as_ref().map(dp_hw::Initialized::init), Some(&init));
         // Every possible failing operation denies the initialized witness.
         for fail_at in 0..io.trace.len() {
             let mut failed = DpIo {
                 trace: Vec::new(),
                 fail_at: Some(fail_at),
             };
+            let mut output = None;
             assert_eq!(
                 check(dp_hw::Plan::new(init, cmem, &memory))?
-                    .initialize(&mut failed)
+                    .initialize(&mut failed, &mut output)
                     .err(),
                 Some(dp_hw::InitError::Io("bus"))
             );
+            assert!(output.is_none());
             assert_eq!(failed.trace, &io.trace[..fail_at]);
         }
     }
@@ -2212,7 +2221,7 @@ fn common_umac_ring_inventory_matches_both_chips_and_all_profiles() -> Result<()
             let memory = wmi_fixture::dp_memory(chip)?;
             let mut io = DpIo::default();
             let hardware =
-                check(check(dp_hw::Plan::new(init, cmem, &memory))?.initialize(&mut io))?;
+                wmi_fixture::publish(check(dp_hw::Plan::new(init, cmem, &memory))?, &mut io)?;
             for ((ring, spec), (id, default, low, bytes, base, head, group)) in
                 hardware.rings().zip(dp_hw::RINGS).zip(EXPECTED_UMAC)
             {
@@ -2433,7 +2442,7 @@ fn full_idle_list_publishes_all_registered_descriptors_once() -> Result<(), Stri
         params.remote.address(),
         hardware.read_pointers().address() + 480
     );
-    let mut idle = check(check(plan.prepare(&mut slots))?.initialize(&mut io))?;
+    let mut idle = check(wmi_fixture::prepare_idle(plan, &mut slots)?.initialize(&mut io))?;
     assert!(idle.matches(&hardware));
     assert_eq!(idle.manager(), 3);
     assert!(idle.pool_mut(0).is_some());
@@ -2553,17 +2562,32 @@ fn idle_list_validates_storage_and_fails_closed_at_every_io_boundary() -> Result
     let mut slots = idle_storage();
     slots[0] = Some(vec![State::Vacant; 1]);
     assert_eq!(
-        check(plan())?.prepare(&mut slots).err(),
+        check(plan())?.prepare(&mut slots, &mut None).err(),
         Some(Error::Link(rx_link::Error::InvalidStorage))
     );
     slots = idle_storage();
     slots[1] = Some(vec![State::Device]);
     assert_eq!(
-        check(plan())?.prepare(&mut slots).err(),
+        check(plan())?.prepare(&mut slots, &mut None).err(),
         Some(Error::Link(rx_link::Error::OccupiedStorage))
     );
     assert_eq!(slots[0].as_deref(), Some([State::Vacant; 2].as_slice()));
     assert_eq!(slots[1].as_deref(), Some([State::Device].as_slice()));
+    let mut existing = Some(wmi_fixture::prepare_idle(
+        check(plan())?,
+        &mut idle_storage(),
+    )?);
+    let mut replacement = idle_storage();
+    assert_eq!(
+        check(plan())?.prepare(&mut replacement, &mut existing),
+        Err(Error::Attempted)
+    );
+    assert_eq!(
+        replacement[0].as_deref(),
+        Some([State::Vacant; 2].as_slice())
+    );
+    assert_eq!(replacement[1].as_deref(), Some([State::Vacant].as_slice()));
+    assert!(existing.as_ref().and_then(|owner| owner.pool(0)).is_some());
     exercise_idle_failures(plan)?;
     Ok(())
 }
@@ -2585,7 +2609,7 @@ fn exercise_idle_failures(
         rx_link::State,
     };
     let mut complete = DpIo::default();
-    let mut prepared = check(check(plan())?.prepare(&mut idle_storage()))?;
+    let mut prepared = wmi_fixture::prepare_idle(check(plan())?, &mut idle_storage())?;
     let _initialized = check(prepared.initialize(&mut complete))?;
     assert!(prepared.pool(0).is_none());
     assert!(matches!(
@@ -2600,7 +2624,7 @@ fn exercise_idle_failures(
             fail_at: Some(failure),
         };
         let mut slots = idle_storage();
-        let mut prepared = check(check(plan())?.prepare(&mut slots))?;
+        let mut prepared = wmi_fixture::prepare_idle(check(plan())?, &mut slots)?;
         assert!(slots.iter().all(Option::is_none));
         assert!(matches!(
             prepared.initialize(&mut io),
@@ -2699,7 +2723,7 @@ fn profile_allocation_inventory_matches_every_hardware_plan() -> Result<(), Stri
             };
             let mut io = DpIo::default();
             let hardware =
-                check(check(dp_hw::Plan::new(init, cmem, &memory))?.initialize(&mut io))?;
+                wmi_fixture::publish(check(dp_hw::Plan::new(init, cmem, &memory))?, &mut io)?;
             for (ring, region) in hardware.rings().zip(umac) {
                 let ring = check(ring)?;
                 assert_eq!(ring.ring, region);
@@ -3095,6 +3119,15 @@ fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
     assert!(transport.regulatory_programmed());
     Ok((transport, endpoint))
 }
+
+#[path = "support/beacon_owner.rs"]
+mod beacon_owner;
+
+#[path = "support/mgmt_owner.rs"]
+mod mgmt_owner;
+
+#[path = "support/key_owner.rs"]
+mod key_owner;
 
 #[path = "support/regulatory_owner.rs"]
 mod regulatory_fixture;
@@ -3606,12 +3639,23 @@ fn peer_create_packet(
     kind: wireless_ath12k::wmi_peer::Kind,
     owner: u32,
 ) -> Result<Option<ce_owner::HtcSend<u32>>, String> {
-    vdev_packet(
-        check(
-            transport.prepare_peer(peers, wireless_ath12k::peer::Command::Create { link, kind }),
-        )?,
-        owner,
-    )
+    let frame = check(transport.prepare_peer(
+        peers,
+        wireless_ath12k::peer::Command::Create { link, kind },
+        &mut [0; wireless_ath12k::wmi_assoc::MAX_BYTES],
+    ))?;
+    peer_packet(frame, owner)
+}
+
+fn peer_packet(
+    frame: transport::PeerFrame,
+    owner: u32,
+) -> Result<Option<ce_owner::HtcSend<u32>>, String> {
+    let len = check(u16::try_from(frame.bytes() + 8))?;
+    Ok(Some(ce_owner::HtcSend {
+        buffer: buffer(owner, len)?.ok_or("buffer")?,
+        reservation: frame.into_reservation(),
+    }))
 }
 
 #[test]
@@ -3713,7 +3757,13 @@ fn exhaust_peer_credits(
         credits.push(check(transport.prepare(endpoint, &[0]))?);
     }
     assert!(matches!(
-        transport.prepare_peer(peers, request).err(),
+        transport
+            .prepare_peer(
+                peers,
+                request,
+                &mut [0; wireless_ath12k::wmi_assoc::MAX_BYTES]
+            )
+            .err(),
         Some(transport::Error::NoCredits { .. })
     ));
     for reservation in credits {
@@ -3751,6 +3801,7 @@ fn peer_credit_rollback_and_dual_acknowledgements_fence_vdev_reuse() -> Result<(
     with_peer_registry(|peers| {
         let (mut transport, endpoint) = vdev_runtime()?;
         let vif = check(transport.allocate_vdev())?;
+        let mut scratch = [0; wireless_ath12k::wmi_assoc::MAX_BYTES];
         let a = [2, 0, 0, 0, 0, 1];
         let link = reserve_link(peers, vif, a)?;
         let request = Command::Create {
@@ -3758,15 +3809,21 @@ fn peer_credit_rollback_and_dual_acknowledgements_fence_vdev_reuse() -> Result<(
             kind: Kind::Default,
         };
         assert_eq!(
-            transport.prepare_peer(peers, request).err(),
+            transport.prepare_peer(peers, request, &mut scratch).err(),
             Some(transport::Error::Vdev(
                 wireless_ath12k::vdev::Error::WrongPhase
             ))
         );
         let create = check(transport.prepare_vdev(vdev_create(vif), Some(peers)))?;
         check(transport.published(create.into_reservation(), Some(peers)))?;
+        assert!(
+            transport
+                .prepare_peer(peers, request, &mut scratch[..1])
+                .is_err()
+        );
+        assert!(!check(peers.snapshot(link))?.busy);
         exhaust_peer_credits(&mut transport, endpoint, peers, request)?;
-        let frame = check(transport.prepare_peer(peers, request))?;
+        let frame = check(transport.prepare_peer(peers, request, &mut scratch))?;
         let first = frame.ticket();
         let error = transport
             .cancel(frame.into_reservation(), None)
@@ -3774,7 +3831,7 @@ fn peer_credit_rollback_and_dual_acknowledgements_fence_vdev_reuse() -> Result<(
             .ok_or("registry required")?;
         assert_eq!(error.reason, transport::Error::PeerRegistryRequired);
         check(transport.cancel(error.reservation, Some(peers)))?;
-        let frame = check(transport.prepare_peer(peers, request))?;
+        let frame = check(transport.prepare_peer(peers, request, &mut scratch))?;
         assert_ne!(frame.ticket(), first);
         let ticket = frame.ticket();
         assert_eq!(
@@ -3795,7 +3852,7 @@ fn peer_credit_rollback_and_dual_acknowledgements_fence_vdev_reuse() -> Result<(
             Some(transport::Error::DependentPeers)
         );
         check(peers.begin_delete(link))?;
-        let del = check(transport.prepare_peer(peers, Command::Delete(link)))?;
+        let del = check(transport.prepare_peer(peers, Command::Delete(link), &mut scratch))?;
         check(transport.published(del.into_reservation(), Some(peers)))?;
         let deleted = vdev_response(
             endpoint,
@@ -3857,6 +3914,7 @@ fn unexpected_peer_unmap_or_exact_timeout_faults_the_producer() -> Result<(), St
                     link,
                     kind: Kind::Default,
                 },
+                &mut [0; wireless_ath12k::wmi_assoc::MAX_BYTES],
             ))?;
             let ticket = create.ticket();
             check(transport.published(create.into_reservation(), Some(peers)))?;
@@ -3902,6 +3960,7 @@ fn mapped_association_peer(
             link,
             kind: Kind::Default,
         },
+        &mut [0; wireless_ath12k::wmi_assoc::MAX_BYTES],
     ))?;
     check(transport.published(create.into_reservation(), Some(peers)))?;
     check(transport.receive(PIPE.boot, 5, &peer_map(vif, 11, address)?, Some(peers)))?;
@@ -3950,10 +4009,11 @@ fn peer_association_confirmation_is_owned_by_ce_publication() -> Result<(), Stri
             434,
             &[vif.vdev, 2, 0x0100],
         )?;
-        let frame = check(transport.prepare_peer(peers, request))?;
+        let mut scratch = [0; wireless_ath12k::wmi_assoc::MAX_BYTES];
+        let frame = check(transport.prepare_peer(peers, request, &mut scratch))?;
         let ticket = frame.ticket();
         assert_eq!(
-            frame.bytes().get(8..12),
+            scratch.get(..4),
             Some(MessageId::PEER_ASSOC.get().to_le_bytes().as_slice())
         );
         assert_eq!(
@@ -3967,7 +4027,7 @@ fn peer_association_confirmation_is_owned_by_ce_publication() -> Result<(), Stri
             backend.clone(),
             &mut slots,
         ))))?;
-        let mut pending = [vdev_packet(frame, 1)?];
+        let mut pending = [peer_packet(frame, 1)?];
         let credits = transport.reserved(endpoint);
         assert!(credits > 0);
         backend.0.borrow_mut().fail_at = Some(0);
@@ -4490,7 +4550,8 @@ fn primary_wmi_discovery_survives_other_connections_but_rejects_secondary_events
         wmi_init::{self, Decap, MemoryProfile},
         wmi_startup,
     };
-    let mut transport = check(Transport::new(
+    let mut slot = TransportSlot::EMPTY;
+    let transport = check(slot.configure(
         PIPE.boot,
         Ready {
             credits: 32,
@@ -4502,14 +4563,14 @@ fn primary_wmi_discovery_survives_other_connections_but_rejects_secondary_events
         htc_fixture::configuration(HTC_PIPE.pipe),
     ))?;
     check(htc_fixture::install(
-        &mut transport,
+        transport,
         PIPE.boot,
         Service::HTT,
         1,
         2048,
     ))?;
     let primary = check(htc_fixture::install(
-        &mut transport,
+        transport,
         PIPE.boot,
         Service::WMI,
         2,
@@ -4538,7 +4599,7 @@ fn primary_wmi_discovery_survives_other_connections_but_rejects_secondary_events
         &htc_fixture::response(Service::WMI_MAC1, 3, 2048),
         None,
     ))?;
-    check(htc_fixture::finish(&mut transport, PIPE.boot))?;
+    check(htc_fixture::finish(transport, PIPE.boot))?;
     let plan = check(transport.wmi_plan(Chip::Qcn6432, MemoryProfile::Low256, Decap::NativeWifi))?
         .ok_or("early discovery")?;
     assert_eq!(plan, wmi_fixture::plan(PIPE.boot, primary)?);
@@ -4819,6 +4880,7 @@ fn monitor_filter_is_owned_by_ce_publication_and_exact_up_monitor_vdev() -> Resu
         &[other.vdev, 0, 0, 0, 3, 0, 42, 2, 2, 24],
     )?;
     check(transport.receive(PIPE.boot, 2, &event, None))?;
+    beacon_owner::publish_fixture(&mut transport, other)?;
     publish_vdev_up(&mut transport, other)?;
     publish_monitor_with_ce_retry(&mut transport, frame, capture, &expected)?;
     assert_eq!(transport.monitor_mode(), Some(capture));
@@ -4868,6 +4930,7 @@ fn monitor_activation_revalidates_vdev_and_preserves_pending_owner_on_fault() ->
     let create = check(transport.prepare_vdev(vdev_create(ap), None))?;
     check(transport.published(create.into_reservation(), None))?;
     publish_vdev_start(&mut transport, ap, endpoint)?;
+    beacon_owner::publish_fixture(&mut transport, ap)?;
     publish_vdev_up(&mut transport, ap)?;
     assert_eq!(
         transport.prepare_monitor(MonitorMode::Capture(ap)).err(),
@@ -5073,3 +5136,9 @@ fn regulatory_ingress_validates_primary_wmi_even_before_unified_ready() -> Resul
     );
     Ok(())
 }
+
+#[path = "support/tx_bank.rs"]
+mod tx_bank_cases;
+
+#[path = "support/data_vdev.rs"]
+mod data_vdev_cases;

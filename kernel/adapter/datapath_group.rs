@@ -9,7 +9,7 @@
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     peer,
-    platform_lifecycle::{DevicesDrained, GroupDrained, Inventory, MAX_DEVICES},
+    platform_lifecycle::{Admission, DevicesDrained, GroupDrained, Inventory, MAX_DEVICES},
     runtime_start, rx_route,
     transport::{BootIdentity, HttVersion, RadioReady},
 };
@@ -22,9 +22,10 @@ use super::{
 
 pub(super) struct Group {
     inventory: Inventory,
+    admission: Arc<Admission>,
     peers: peer_group::Group,
     inputs: [Option<spt::Input>; MAX_DEVICES],
-    cookies: Option<spt::ArmedGroup>,
+    cookies: Option<KBox<spt::ArmedGroup>>,
     ready: [Option<peer::Member>; MAX_DEVICES],
     installed: bool,
     links: rx_route::Links,
@@ -36,7 +37,11 @@ pub(super) struct Group {
 }
 
 impl Group {
-    pub(super) fn new(inventory: &Inventory, peers: &peer_group::Group) -> Result<Self> {
+    pub(super) fn new(
+        inventory: &Inventory,
+        peers: &peer_group::Group,
+        admission: Arc<Admission>,
+    ) -> Result<KBox<Self>> {
         if peers.inventory() != *inventory {
             return Err(EINVAL);
         }
@@ -44,20 +49,24 @@ impl Group {
         for _ in 0..MAX_DEVICES {
             origins.push(OriginOwners::default(), GFP_KERNEL)?;
         }
-        Ok(Self {
-            inventory: *inventory,
-            peers: peers.clone(),
-            inputs: core::array::from_fn(|_| None),
-            cookies: None,
-            ready: [None; MAX_DEVICES],
-            installed: false,
-            links: rx_route::Links::new(inventory),
-            routing: None,
-            origins,
-            pools: None,
-            primed: false,
-            runtime: runtime_start::Barrier::new(inventory),
-        })
+        Ok(KBox::try_init(
+            try_init!(Self {
+                inventory: *inventory,
+                admission,
+                peers: peers.clone(),
+                inputs: core::array::from_fn(|_| None),
+                cookies: None,
+                ready: [None; MAX_DEVICES],
+                installed: false,
+                links: rx_route::Links::new(inventory),
+                routing: None,
+                origins,
+                pools: None,
+                primed: false,
+                runtime: runtime_start::Barrier::new(inventory),
+            }),
+            GFP_KERNEL,
+        )?)
     }
 
     pub(super) fn uses_peers(&self, peers: &peer_group::Group) -> bool {
@@ -101,14 +110,16 @@ impl Group {
             ordered.push(input, GFP_KERNEL)?;
         }
         // All mappings are retained before any PPT word can become visible.
-        self.cookies =
-            Some(spt::PreparedGroup::allocate(&self.inventory, ordered.as_slice())?.arm());
+        let output = KBox::new_uninit(GFP_KERNEL)?;
+        self.cookies = Some(
+            output.write(spt::PreparedGroup::allocate(&self.inventory, ordered.as_slice())?.arm()),
+        );
         self.cookies.as_mut().ok_or(EINVAL)?.program()
     }
 
     pub(super) fn cookies(&self) -> Option<&spt::ArmedGroup> {
         self.cookies
-            .as_ref()
+            .as_deref()
             .filter(|cookies| cookies.programmed().is_ok())
     }
 
@@ -161,7 +172,7 @@ impl Group {
             return Err(EBUSY);
         }
         let index = usize::from(self.index(boot)?);
-        let cookies = self.cookies.as_ref().ok_or(EINVAL)?;
+        let cookies = self.cookies.as_deref().ok_or(EINVAL)?;
         let origin = self.origins.get_mut(index).ok_or(EINVAL)?;
         if origin.complete() {
             return Err(EBUSY);
@@ -188,6 +199,7 @@ impl Group {
         self.pools = Some(Pools::new(
             self.routing.as_ref().ok_or(EINVAL)?.clone(),
             origins,
+            self.admission.clone(),
         )?);
         Ok(())
     }
@@ -230,15 +242,11 @@ impl Group {
     }
 
     pub(super) fn close(&self) {
-        if let Some(pools) = &self.pools {
-            pools.close_admission();
-        }
+        self.admission.close();
     }
 
     pub(super) fn joined(&self) -> bool {
-        self.pools
-            .as_ref()
-            .is_none_or(|pools| pools.admission_drained())
+        self.admission.drained()
     }
 
     pub(super) fn drain(&mut self, proof: &DevicesDrained<'_>) -> Result {

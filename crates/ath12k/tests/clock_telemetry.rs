@@ -13,6 +13,12 @@ use wireless_mac80211::{
     telemetry::{Clock, Stamp},
 };
 
+type TestResult<T = ()> = Result<T, String>;
+
+fn checked<T, E: core::fmt::Debug>(result: Result<T, E>) -> TestResult<T> {
+    result.map_err(|error| format!("{error:?}"))
+}
+
 // Independent byte fixture: pdev 2, chip 5, MAC 320 MHz, reserved bits set.
 // The offset is -5 us only under the explicitly selected signed interpretation.
 const REPORT: [u8; 32] = [
@@ -73,10 +79,16 @@ const fn frequency() -> NonZeroU16 {
     }
 }
 
-fn binding() -> Binding {
+fn binding() -> TestResult<Binding> {
     let (global, local) = domains();
-    Binding::new(ingress(), 5, frequency(), radio(), global, local)
-        .unwrap_or_else(|_| unreachable!())
+    checked(Binding::new(
+        ingress(),
+        5,
+        frequency(),
+        radio(),
+        global,
+        local,
+    ))
 }
 
 const fn interpretation() -> Interpretation {
@@ -89,8 +101,8 @@ const fn interpretation() -> Interpretation {
 }
 
 #[test]
-fn exact_wire_order_and_raw_fields() {
-    let report = MloOffset::parse(&REPORT).unwrap();
+fn exact_wire_order_and_raw_fields() -> TestResult {
+    let report = checked(MloOffset::parse(&REPORT))?;
     assert_eq!(report.selector(), Selector { pdev: 2, chip: 5 });
     assert_eq!(report.mac_frequency_mhz(), 320);
     assert_eq!(report.sync_global_us(), 3);
@@ -107,13 +119,14 @@ fn exact_wire_order_and_raw_fields() {
         0x78, 0x56, 0x34, 0x12, 0xef, 0xcd, 0xab, 0x90, 0x67, 0x45, 0x23, 0x01, 0xef, 0xcd, 0xab,
         0x89,
     ]);
-    let report = MloOffset::parse(&bytes).unwrap();
+    let report = checked(MloOffset::parse(&bytes))?;
     assert_eq!(report.sync_global_us(), 0x90ab_cdef_1234_5678);
     assert_eq!(report.offset_us_bits(), 0x0123_4567_89ab_cdef);
+    Ok(())
 }
 
 #[test]
-fn malformed_messages_and_unqualified_identity() {
+fn malformed_messages_and_unqualified_identity() -> TestResult {
     for len in 0..REPORT.len() {
         assert_eq!(MloOffset::parse(&REPORT[..len]), Err(Error::Length));
     }
@@ -124,11 +137,11 @@ fn malformed_messages_and_unqualified_identity() {
     bytes[0] = 0x29;
     assert_eq!(MloOffset::parse(&bytes), Err(Error::Message));
 
-    let b = binding();
+    let b = binding()?;
     for (index, bit) in [(1, 1), (1, 4), (1, 0x20), (2, 1)] {
         let mut bytes = REPORT;
         bytes[index] ^= bit;
-        let report = MloOffset::parse(&bytes).unwrap();
+        let report = checked(MloOffset::parse(&bytes))?;
         assert_eq!(
             b.observe(ingress(), report, interpretation()),
             Err(Error::Identity)
@@ -138,7 +151,7 @@ fn malformed_messages_and_unqualified_identity() {
     zero_frequency[1] &= 0x1f;
     zero_frequency[2] = 0;
     zero_frequency[3] &= 0xe0;
-    let report = MloOffset::parse(&zero_frequency).unwrap();
+    let report = checked(MloOffset::parse(&zero_frequency))?;
     assert_eq!(report.mac_frequency_mhz(), 0);
     assert_eq!(
         b.observe(ingress(), report, interpretation()),
@@ -152,17 +165,16 @@ fn malformed_messages_and_unqualified_identity() {
         ..ingress()
     };
     assert_eq!(
-        b.observe(stale, MloOffset::parse(&REPORT).unwrap(), interpretation()),
+        b.observe(stale, checked(MloOffset::parse(&REPORT))?, interpretation()),
         Err(Error::Identity)
     );
+    Ok(())
 }
 
 #[test]
-fn qualified_signed_offset_wrap_and_error_bounds() {
-    let report = MloOffset::parse(&REPORT).unwrap();
-    let observation = binding()
-        .observe(ingress(), report, interpretation())
-        .unwrap();
+fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
+    let report = checked(MloOffset::parse(&REPORT))?;
+    let observation = checked(binding()?.observe(ingress(), report, interpretation()))?;
     assert_eq!(observation.report, report);
     assert_eq!(observation.ingress, ingress());
     assert_eq!(observation.pair.source(), domains().0);
@@ -171,31 +183,29 @@ fn qualified_signed_offset_wrap_and_error_bounds() {
     assert_eq!(observation.sample.target.anchor().ticks, u64::MAX - 1);
     assert_eq!(observation.sample.target.ns().lower(), -250);
     assert_eq!(observation.sample.target.ns().upper(), 500);
-    let bounds = observation.sample.target.tick_bounds().unwrap();
+    let bounds = checked(observation.sample.target.tick_bounds())?;
     assert_eq!(bounds.map(|stamp| stamp.ticks), [u64::MAX - 2, u64::MAX]);
 
     let inverse = Interpretation {
         sense: OffsetSense::GlobalMinusLocal,
         ..interpretation()
     };
-    let observation = binding().observe(ingress(), report, inverse).unwrap();
+    let observation = checked(binding()?.observe(ingress(), report, inverse))?;
     assert_eq!(observation.sample.target.anchor().ticks, 8);
     let unsigned = Interpretation {
         encoding: OffsetEncoding::Unsigned,
         ..interpretation()
     };
     assert_eq!(
-        binding().observe(ingress(), report, unsigned),
+        binding()?.observe(ingress(), report, unsigned),
         Err(Error::Offset)
     );
 
     let mut positive = REPORT;
     positive[12..20].copy_from_slice(&[0, 0, 0, 0, 7, 0, 0, 0]);
-    let positive = MloOffset::parse(&positive).unwrap();
+    let positive = checked(MloOffset::parse(&positive))?;
     assert_eq!(
-        binding()
-            .observe(ingress(), positive, unsigned)
-            .unwrap()
+        checked(binding()?.observe(ingress(), positive, unsigned))?
             .sample
             .target
             .anchor()
@@ -205,10 +215,10 @@ fn qualified_signed_offset_wrap_and_error_bounds() {
 
     let mut half = REPORT;
     half[12..20].copy_from_slice(&[0, 0, 0, 0x80, 0, 0, 0, 0]);
-    let half = MloOffset::parse(&half).unwrap();
+    let half = checked(MloOffset::parse(&half))?;
     for encoding in [OffsetEncoding::Unsigned, OffsetEncoding::TwosComplement] {
         assert_eq!(
-            binding().observe(
+            binding()?.observe(
                 ingress(),
                 half,
                 Interpretation {
@@ -219,6 +229,7 @@ fn qualified_signed_offset_wrap_and_error_bounds() {
             Err(Error::Offset)
         );
     }
+    Ok(())
 }
 
 #[test]
@@ -296,7 +307,7 @@ fn binding_rejects_foreign_clocks_and_invalid_routing() {
 }
 
 #[test]
-fn packet_timestamp_retains_hardware_clock_boundary_and_boot() {
+fn packet_timestamp_retains_hardware_clock_boundary_and_boot() -> TestResult {
     let domain = Domain {
         clock: Clock {
             domain: nz(32),
@@ -307,7 +318,7 @@ fn packet_timestamp_retains_hardware_clock_boundary_and_boot() {
             counter: nz(33),
         },
     };
-    let b = PacketBinding::new(ingress(), radio(), domain).unwrap();
+    let b = checked(PacketBinding::new(ingress(), radio(), domain))?;
     let time = CrossTime::around(
         Stamp {
             clock: domain.clock,
@@ -317,9 +328,7 @@ fn packet_timestamp_retains_hardware_clock_boundary_and_boot() {
         5,
     );
     for direction in [Direction::Tx, Direction::Rx] {
-        let timestamp = b
-            .qualify(ingress(), direction, Boundary::Unknown, time)
-            .unwrap();
+        let timestamp = checked(b.qualify(ingress(), direction, Boundary::Unknown, time))?;
         assert_eq!(timestamp.direction(), direction);
         assert_eq!(timestamp.boundary(), Boundary::Unknown);
         assert_eq!(timestamp.radio(), radio());
@@ -350,4 +359,5 @@ fn packet_timestamp_retains_hardware_clock_boundary_and_boot() {
         ..domain
     };
     assert!(PacketBinding::new(ingress(), radio(), host).is_err());
+    Ok(())
 }

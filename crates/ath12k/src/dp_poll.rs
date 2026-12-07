@@ -330,9 +330,9 @@ impl<B: Io> Poll<'_, B> {
     /// # Errors
     /// Rejects other ring roles and occupied scratch. An unexpected link
     /// descriptor or inline capture faults at that slot without release.
-    pub fn rx<P: AsRef<[ConversionPage]>>(
+    pub fn rx<D: crate::cookie::DirectoryHandle>(
         &mut self,
-        group: &rx_route::Group<P>,
+        group: &rx_route::Group<D>,
         managers: RxManagers,
         mut packets: u32,
         output: &mut [Option<RxRecord>],
@@ -377,9 +377,9 @@ impl<B: Io> Poll<'_, B> {
     /// # Errors
     /// Rejects wrong ring/boot or occupied output. An unrouteable link or
     /// inline capture faults without releasing the offending slot.
-    pub fn exception<P: AsRef<[ConversionPage]>>(
+    pub fn exception<D: crate::cookie::DirectoryHandle>(
         &mut self,
-        group: &rx_route::Group<P>,
+        group: &rx_route::Group<D>,
         output: &mut Option<Exception>,
     ) -> Batch<B::Error> {
         if self.role != Role::Exception {

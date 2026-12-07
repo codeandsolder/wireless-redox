@@ -138,6 +138,27 @@ pub enum Mode {
     FirmwareMld,
 }
 
+/// The original station and sole link allocated as one transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Single {
+    station: StationId,
+    link: LinkId,
+}
+
+impl Single {
+    /// Original station identity.
+    #[must_use = "retain through complete peer retirement"]
+    pub const fn station(self) -> StationId {
+        self.station
+    }
+
+    /// Original link identity.
+    #[must_use = "qualify all packet and firmware owners by this identity"]
+    pub const fn link(self) -> LinkId {
+        self.link
+    }
+}
+
 /// Committed lifecycle state of a firmware link peer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
@@ -157,6 +178,21 @@ pub enum Phase {
     Unmapped,
     /// The operation failed and requires recovery or explicit retirement.
     Faulted,
+}
+
+/// Coherent peer state under the group registry lock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    /// Original committed admission phase.
+    pub phase: Phase,
+    /// Firmware association has completed.
+    pub associated: bool,
+    /// A prepared or published operation retains the lane.
+    pub busy: bool,
+    /// Exact published operation, if any.
+    pub awaiting: Option<Ticket>,
+    /// Both terminal deletion events, or never-published creation.
+    pub retirable: bool,
 }
 
 /// Identity and routing information required to register a link.
@@ -252,9 +288,12 @@ impl Link {
 
 /// Create/delete occur once per incarnation; association may update repeatedly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Operation {
+pub enum Operation {
+    /// Firmware peer creation.
     Create,
+    /// Firmware association parameters.
     Associate,
+    /// Firmware peer deletion.
     Delete,
 }
 
@@ -312,6 +351,12 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    /// Exact operation owning this reservation.
+    #[must_use = "do not publish a superseded opening operation during close"]
+    pub const fn operation(self) -> Operation {
+        self.operation
+    }
+
     /// Original link incarnation.
     #[must_use = "correlate completion and timeout with this incarnation"]
     pub const fn link(self) -> LinkId {
@@ -932,6 +977,22 @@ impl<'a> Registry<'a> {
         Ok(id)
     }
 
+    /// Reserve an independent station and its single link atomically.
+    /// A rejected link leaves no orphan station or occupied capacity.
+    ///
+    /// # Errors
+    /// Invalid topology, exhausted identity or unavailable peer capacity.
+    pub fn reserve_single(&mut self, spec: LinkSpec) -> Result<Single, Error> {
+        let station = self.create_station(spec.address, Mode::Single)?;
+        match self.create_link(station, spec) {
+            Ok(link) => Ok(Single { station, link }),
+            Err(error) => {
+                self.stations[index(station.slot)].0 = None;
+                Err(error)
+            }
+        }
+    }
+
     /// Reserve the link incarnation before encoding the firmware create command.
     ///
     /// # Errors
@@ -1292,6 +1353,53 @@ impl<'a> Registry<'a> {
         Ok(self.link(id)?.phase)
     }
 
+    /// Observe the exact original peer, including its response owner.
+    ///
+    /// # Errors
+    /// Unknown or replaced link.
+    pub fn snapshot(&self, id: LinkId) -> Result<Snapshot, Error> {
+        let link = self.link(id)?;
+        Ok(Snapshot {
+            phase: link.phase,
+            associated: link.associated,
+            busy: link.pending.is_some(),
+            awaiting: link
+                .pending
+                .filter(|pending| pending.published)
+                .and_then(|pending| {
+                    NonZeroU64::new(link.serial).map(|serial| Ticket {
+                        link: id,
+                        operation: pending.operation,
+                        serial,
+                    })
+                }),
+            retirable: link.pending.is_none()
+                && (link.phase == Phase::Reserved
+                    || (link.phase == Phase::Unmapped && link.delete_ack)),
+        })
+    }
+
+    /// Inspect the original mapped peer before enabling RX admission.
+    /// The caller can allocate and publish hardware queue owners first.
+    ///
+    /// # Errors
+    /// Peer mapping absent, stale or already being deleted.
+    pub fn mapped_link(&self, id: LinkId) -> Result<Resolved, Error> {
+        let link = self.link(id)?;
+        let station = self.station(link.station)?;
+        if station.deleting || !matches!(link.phase, Phase::Mapped | Phase::Live) {
+            return Err(Error::WrongPhase);
+        }
+        Ok(Resolved {
+            station: station.id,
+            link: id,
+            spec: link.spec,
+            boot: link.spec.vif.radio.boot,
+            peer: link.map.ok_or(Error::MissingMap)?,
+            mld: station.mld,
+        })
+    }
+
     /// Whether the group retains any link, including a pending or faulted
     /// firmware owner, on this exact VIF incarnation. Drain before VDEV reuse.
     #[must_use = "a retained peer prevents VIF retirement"]
@@ -1517,6 +1625,21 @@ impl<'a> Registry<'a> {
             link.phase = Phase::Live;
         }
         Ok(())
+    }
+
+    /// Last reserved control-operation serial for the exact live link.
+    /// A reassociation or pending lifecycle operation invalidates old
+    /// transmit evidence, even if the numeric firmware mapping is unchanged.
+    ///
+    /// # Errors
+    /// Rejects stale, inactive or transitional peers.
+    pub fn tx_revision(&self, id: LinkId) -> Result<u64, Error> {
+        self.live_link(id)?;
+        let link = self.link(id)?;
+        if link.pending.is_some() {
+            return Err(Error::Busy);
+        }
+        Ok(link.serial)
     }
 
     /// Resolve an exact link incarnation selected by a live VIF association.
@@ -1757,6 +1880,30 @@ impl<'a> Registry<'a> {
             return Err(Error::Busy);
         }
         self.retire_link(link)
+    }
+
+    /// Retire the exact independent station/link reservation together.
+    /// The caller has drained all original ordered ingress, queues and readers.
+    ///
+    /// # Errors
+    /// Foreign station/link pair, other links or missing terminal evidence.
+    pub fn retire_single_drained(&mut self, single: Single) -> Result<(), Error> {
+        let link = *self.link(single.link)?;
+        let station = *self.station(single.station)?;
+        if link.station != station.id
+            || station.mode != Mode::Single
+            || station
+                .links
+                .iter()
+                .flatten()
+                .copied()
+                .ne(core::iter::once(link.id.slot))
+        {
+            return Err(Error::WrongPhase);
+        }
+        self.retire_link_drained(single.link)?;
+        self.stations[index(single.station.slot)].0 = None;
+        Ok(())
     }
 
     /// Release an uncertain firmware owner only with the original physical

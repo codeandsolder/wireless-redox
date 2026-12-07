@@ -164,7 +164,7 @@ fn tx_snapshot_copies_prefix_before_owner_callbacks_and_does_not_follow_head() -
     Ok(())
 }
 
-fn group() -> Result<Group<Vec<ConversionPage>>, String> {
+fn group() -> Result<Group<wireless_ath12k::cookie::Directory<Vec<ConversionPage>>>, String> {
     let devices = [
         Device {
             id: 0,
