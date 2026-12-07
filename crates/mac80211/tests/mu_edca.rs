@@ -100,7 +100,10 @@ fn exact_ie_codec_and_scheduler_order() -> Test {
             255, 14, 38, 0x9f, 3, 0x75, 8, 0x27, 0x86, 8, 0x52, 0x64, 8, 0x60, 0x53, 8, 0xaa
         ]
     );
-    let element = Elements::new(&bytes[..mu::IE_LEN])
+    let fixture = [
+        255, 14, 38, 0x9f, 3, 0x75, 8, 0x27, 0x86, 8, 0x52, 0x64, 8, 0x60, 0x53, 8,
+    ];
+    let element = Elements::new(&fixture)
         .next()
         .ok_or(Error::Wire)?
         .map_err(|_| Error::Wire)?;
@@ -111,7 +114,9 @@ fn exact_ie_codec_and_scheduler_order() -> Test {
     let mut short = [0xaa; mu::IE_LEN - 1];
     assert_eq!(params.encode_ie(&mut short), Err(Error::Space));
     assert_eq!(short, [0xaa; mu::IE_LEN - 1]);
-    let payload = params.payload();
+    let payload = [
+        0x9f, 3, 0x75, 8, 0x27, 0x86, 8, 0x52, 0x64, 8, 0x60, 0x53, 8,
+    ];
     for length in 0..mu::PAYLOAD_LEN {
         assert_eq!(Parameters::decode(&payload[..length]), Err(Error::Wire));
     }
@@ -132,17 +137,39 @@ fn exact_ie_codec_and_scheduler_order() -> Test {
 
 #[test]
 fn exhaustive_record_wire_validation() -> Test {
-    let table = Parameters::new(0, records(1)?);
+    // A valid four-AC wire table, independent of Record::new and payload().
+    const BASE: [u8; 13] = [0, 3, 0x75, 1, 0x27, 0x86, 1, 0x52, 0x64, 1, 0x60, 0x53, 1];
     for aifsn in 0_u8..16 {
         for min in 0_u8..16 {
             for max in 0_u8..16 {
                 for acm in [false, true] {
-                    let mut raw = table.payload();
+                    let mut raw = BASE;
                     raw[1] = aifsn | (u8::from(acm) * 16);
                     raw[2] = min | max << 4;
                     let actual = Parameters::decode(&raw);
-                    let expected = Record::new(aifsn, min, max, acm, timer(1));
-                    assert_eq!(actual.map(|p| p.record(Ac::BestEffort)), expected);
+                    let constructed = Record::new(aifsn, min, max, acm, timer(1));
+                    if aifsn == 1 || min > max {
+                        assert_eq!(actual, Err(Error::Invalid));
+                        assert_eq!(constructed, Err(Error::Invalid));
+                    } else {
+                        let decoded = actual?;
+                        let record = decoded.record(Ac::BestEffort);
+                        assert_eq!(
+                            (
+                                record.aifsn(),
+                                record.ecw_min(),
+                                record.ecw_max(),
+                                record.acm(),
+                                record.timer().get()
+                            ),
+                            (aifsn, min, max, acm, 1)
+                        );
+                        assert_eq!(record.cw_min(), (1 << min) - 1);
+                        assert_eq!(record.cw_max(), (1 << max) - 1);
+                        assert_eq!(record.duration_ns(), 8_192_000);
+                        assert_eq!(constructed, Ok(record));
+                        assert_eq!(decoded.payload(), raw);
+                    }
                 }
             }
         }
