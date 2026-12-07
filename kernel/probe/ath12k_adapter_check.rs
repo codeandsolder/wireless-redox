@@ -185,6 +185,44 @@ mod remoteproc;
 #[allow(dead_code, reason = "compile-only skb RX ownership qualification")]
 #[path = "../adapter/rx_skb.rs"]
 mod rx_skb;
+// Instantiate the ordered receive path, including its actual control-port
+// encoding and retained reassembly owner. No fake MIC result is accepted.
+struct ProbeMichael;
+
+impl wireless_ath12k::rx_admission::MichaelVerifier<[u8; 32]> for ProbeMichael {
+    fn verify_stripped(
+        &mut self,
+        _: &wireless_ath12k::rx_admission::Part<'_>,
+        _: &[u8; 32],
+    ) -> wireless_ath12k::rx_admission::MichaelStatus {
+        wireless_ath12k::rx_admission::MichaelStatus::Unavailable
+    }
+}
+
+#[used]
+static NATIVE_RX_PREPARE: fn(
+    rx_skb::Complete,
+    &wireless_ath12k::peer::Registry<'_>,
+    &mut wireless_ath12k::rx_admission::KeyTables<'_, [u8; 32]>,
+    wireless_ath12k::rx_admission::Policy,
+    &mut ProbeMichael,
+    wireless_mac80211::rx_data::AggregateFormat,
+    &rx_skb::Destination<'_>,
+) -> core::result::Result<rx_skb::Batch, rx_skb::DeliveryError> = rx_skb::prepare_mpdu::<[u8; 32]>;
+
+#[used]
+static NATIVE_RX_REASSEMBLED: fn(
+    rx_skb::Returned,
+    &wireless_ath12k::peer::Registry<'_>,
+    Option<&mut wireless_mac80211::rx_security::Keys<[u8; 32]>>,
+    &wireless_ath12k::reo::Queue<()>,
+    wireless_ath12k::rx_admission::Policy,
+    &rx_skb::Destination<'_>,
+) -> core::result::Result<
+    rx_skb::ReassembledBatch,
+    rx_skb::DeliveryError,
+> = rx_skb::Returned::prepare::<[u8; 32], ()>;
+
 #[allow(dead_code, reason = "compile-only skb TX ownership qualification")]
 #[path = "../adapter/tx_skb.rs"]
 mod tx_skb;
