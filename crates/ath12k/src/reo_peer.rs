@@ -35,6 +35,8 @@ pub enum Error {
     Serial,
     /// The arena is closed, faulted or in an incompatible phase.
     State,
+    /// The original published reference was absent or replaced.
+    Reference,
     /// Original command ticket is not owned by this arena.
     Completion(reo::Error),
 }
@@ -362,7 +364,7 @@ impl<T, S: AsRef<[QueueSlot]> + AsMut<[QueueSlot]>> Arena<T, S> {
     pub fn detach_next<E>(
         &mut self,
         now_ms: u64,
-        unlink: impl FnOnce(Allocation) -> Result<(), E>,
+        unlink: impl FnOnce(Allocation) -> Result<bool, E>,
     ) -> Result<bool, Failure<E>> {
         if !self.closing || self.faulted {
             return Err(Failure::State(Error::State));
@@ -377,10 +379,18 @@ impl<T, S: AsRef<[QueueSlot]> + AsMut<[QueueSlot]>> Arena<T, S> {
             return Ok(false);
         };
         self.faulted = true;
-        queue.detach(now_ms, unlink).map_err(|error| match error {
-            reo::QueueStageError::State(_) => Failure::State(Error::State),
-            reo::QueueStageError::Submit(error) => Failure::Backend(error),
-        })?;
+        queue
+            .detach(now_ms, |allocation| {
+                if unlink(allocation).map_err(Failure::Backend)? {
+                    Ok(())
+                } else {
+                    Err(Failure::State(Error::Reference))
+                }
+            })
+            .map_err(|error| match error {
+                reo::QueueStageError::State(_) => Failure::State(Error::State),
+                reo::QueueStageError::Submit(error) => error,
+            })?;
         self.faulted = false;
         Ok(true)
     }

@@ -255,7 +255,7 @@ impl Owner {
                 .map(Progress::Finished)
                 .map_err(|_| EIO)
         });
-        if matches!(result, Ok(Progress::Finished(Outcome::Unknown))) {
+        if result.is_err() || matches!(result, Ok(Progress::Finished(Outcome::Unknown))) {
             runtime
                 .controller
                 .key_programming_fault(self.tx.operation());

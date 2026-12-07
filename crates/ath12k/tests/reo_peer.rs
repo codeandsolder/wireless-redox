@@ -314,12 +314,12 @@ fn all_queues_and_partial_setup_keep_original_memory_until_last_flush() -> Resul
                 assert!(check(arena.detach_next(0, |allocation| {
                     let slot = &mut refs[usize::from(allocation.tid().get())];
                     assert_eq!(slot.take(), Some(Reference::from_allocation(allocation)));
-                    Ok::<_, ()>(())
+                    Ok::<_, ()>(true)
                 }))?);
             }
             assert!(refs.iter().all(Option::is_none));
             assert!(!check(
-                arena.detach_next(0, |_| Err::<(), _>("unexpected unlink"))
+                arena.detach_next(0, |_| Err::<bool, _>("unexpected unlink"))
             )?);
             retire(&mut arena, installed)?;
             assert_eq!(count.get(), 0);
@@ -521,4 +521,30 @@ fn acknowledge_key_queues(
         ))?;
     }
     Ok(())
+}
+
+#[test]
+fn missing_reference_cannot_authorize_retirement() -> Result<(), String> {
+    mapped(|peers, link| {
+        let count = Rc::new(Cell::new(0));
+        let mut arena = arena(peers, link, &count, &mut Serials::new(BOOT))?;
+        check(arena.install_next(peers, |_| Ok::<_, ()>(())))?;
+        arena.close();
+        assert!(matches!(
+            arena.detach_next(0, |_| Ok::<_, ()>(false)),
+            Err(wireless_ath12k::reo_peer::Failure::State(
+                wireless_ath12k::reo_peer::Error::Reference
+            ))
+        ));
+        assert!(!arena.drained());
+        assert!(arena.reclaim().is_none());
+        assert_eq!(count.get(), 0);
+        let fenced = check(quiescence::fenced(BOOT))?;
+        drop(
+            check(arena.reclaim_quiesced(fenced.quiesced().ok_or("fence")?))?
+                .ok_or("original memory")?,
+        );
+        assert_eq!(count.get(), 1);
+        Ok(())
+    })
 }

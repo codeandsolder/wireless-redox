@@ -684,9 +684,7 @@ impl LookupStorage {
             allocations: &self.allocations,
         };
         arena
-            .detach_next(now_ms, |allocation| {
-                lookup.unlink(allocation, &mut io).map(|_| ())
-            })
+            .detach_next(now_ms, |allocation| lookup.unlink(allocation, &mut io))
             .map_err(|_| EIO)
     }
 
