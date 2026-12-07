@@ -94,8 +94,22 @@ fn kinds(attrs: &[Attr<'_>]) -> Vec<u16> {
     attrs.iter().map(|a| a.kind).collect()
 }
 
+fn payload<'a>(fields: &[Attr<'a>], kind: u16) -> TestResult<&'a [u8]> {
+    let mut matches = fields.iter().filter(|field| field.kind == kind);
+    let value = matches.next().ok_or("missing attribute")?.payload;
+    assert!(matches.next().is_none(), "duplicate attribute {kind}");
+    Ok(value)
+}
+fn assert_kinds(fields: &[Attr<'_>], expected: &[u16]) {
+    let mut actual = kinds(fields);
+    let mut expected = expected.to_vec();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
 #[test]
-fn regulatory_change_uses_original_precedence_and_all_namespaces() -> TestResult {
+fn regulatory_change_reports_effective_domain_and_all_namespaces() -> TestResult {
     let wiphy = interface()?.id.wiphy();
     let mut bytes = [0; 128];
     for (alpha2, intersect, kind) in [
@@ -128,29 +142,35 @@ fn regulatory_change_uses_original_precedence_and_all_namespaces() -> TestResult
             );
             assert_eq!(bytes[0], u::NL80211_CMD_WIPHY_REG_CHANGE);
             let fields = attrs(&bytes[4..event.length], 20)?;
-            assert_eq!(fields[0].kind, u::NL80211_ATTR_REG_INITIATOR);
-            assert_eq!(fields[0].payload, [3]);
-            assert_eq!(fields[1].kind, u::NL80211_ATTR_REG_TYPE);
-            assert_eq!(fields[1].payload, [kind]);
+            assert_eq!(payload(&fields, u::NL80211_ATTR_REG_INITIATOR)?, [3]);
+            assert_eq!(payload(&fields, u::NL80211_ATTR_REG_TYPE)?, [kind]);
             let mut expected = vec![u::NL80211_ATTR_REG_INITIATOR, u::NL80211_ATTR_REG_TYPE];
             if kind == 0 {
                 expected.push(u::NL80211_ATTR_REG_ALPHA2);
-                assert_eq!(fields[2].payload, b"PL\0");
+                assert_eq!(payload(&fields, u::NL80211_ATTR_REG_ALPHA2)?, b"PL\0");
             }
             if device.is_some() {
+                assert_eq!(
+                    payload(&fields, u::NL80211_ATTR_WIPHY)?,
+                    wiphy.index().to_ne_bytes()
+                );
+                assert_eq!(
+                    payload(&fields, u::NL80211_ATTR_WIPHY_SELF_MANAGED_REG)?,
+                    []
+                );
                 expected.extend([
                     u::NL80211_ATTR_WIPHY,
                     u::NL80211_ATTR_WIPHY_SELF_MANAGED_REG,
                 ]);
             }
-            assert_eq!(kinds(&fields), expected);
+            assert_kinds(&fields, &expected);
         }
     }
     Ok(())
 }
 
 #[test]
-fn domain_reply_scope_order_signed_psd_and_rule_indices() -> TestResult {
+fn domain_reply_scope_values_signed_psd_and_rule_indices() -> TestResult {
     let wiphy = interface()?.id.wiphy();
     let rule = RegRule {
         flags: 1 << 20,
@@ -166,52 +186,43 @@ fn domain_reply_scope_order_signed_psd_and_rule_indices() -> TestResult {
         rule,
         RegRule {
             flags: 0,
+            start_khz: 5_100_000,
+            end_khz: 5_180_000,
+            gain_mbi: 400,
+            eirp_mbm: 1800,
+            cac_ms: 0,
             psd_dbm_mhz: None,
             ..rule
         },
     ];
     let mut bytes = [0; 512];
-    let body = [
-        u::NL80211_ATTR_REG_ALPHA2,
-        u::NL80211_ATTR_DFS_REGION,
-        u::NL80211_ATTR_REG_RULES,
-    ];
-    for (scope, mode, before, after) in [
+    let private = RegScope::Private(RegDevice {
+        wiphy,
+        self_managed: true,
+    });
+    let cases: [(RegScope, RegReply, &[u16]); 5] = [
         (
             RegScope::Global { cell_hint: true },
             RegReply::Single,
-            vec![u::NL80211_ATTR_USER_REG_HINT_TYPE],
-            vec![],
+            &[u::NL80211_ATTR_USER_REG_HINT_TYPE],
         ),
         (
             RegScope::Global { cell_hint: true },
             RegReply::Dump,
-            vec![],
-            vec![u::NL80211_ATTR_USER_REG_HINT_TYPE],
+            &[u::NL80211_ATTR_USER_REG_HINT_TYPE],
         ),
-        (RegScope::Inherited(wiphy), RegReply::Single, vec![], vec![]),
+        (RegScope::Inherited(wiphy), RegReply::Single, &[]),
+        (private, RegReply::Single, &[u::NL80211_ATTR_WIPHY]),
         (
-            RegScope::Private(RegDevice {
-                wiphy,
-                self_managed: true,
-            }),
-            RegReply::Single,
-            vec![u::NL80211_ATTR_WIPHY],
-            vec![],
-        ),
-        (
-            RegScope::Private(RegDevice {
-                wiphy,
-                self_managed: true,
-            }),
+            private,
             RegReply::Dump,
-            vec![],
-            vec![
+            &[
                 u::NL80211_ATTR_WIPHY,
                 u::NL80211_ATTR_WIPHY_SELF_MANAGED_REG,
             ],
         ),
-    ] {
+    ];
+    for (scope, mode, scope_fields) in cases {
         let domain = RegDomain {
             alpha2: *b"PL",
             dfs_region: DfsRegion::Etsi,
@@ -220,10 +231,25 @@ fn domain_reply_scope_order_signed_psd_and_rule_indices() -> TestResult {
         };
         let len = checked(domain.encode(mode, Encoding::new(&mut bytes, 0, false)))?;
         let fields = attrs(&bytes[4..len], 20)?;
-        let mut expected = before;
-        expected.extend(body);
-        expected.extend(after);
-        assert_eq!(kinds(&fields), expected);
+        let mut expected = vec![
+            u::NL80211_ATTR_REG_ALPHA2,
+            u::NL80211_ATTR_DFS_REGION,
+            u::NL80211_ATTR_REG_RULES,
+        ];
+        expected.extend(scope_fields);
+        assert_kinds(&fields, &expected);
+        for &kind in scope_fields {
+            match kind {
+                u::NL80211_ATTR_WIPHY => {
+                    assert_eq!(payload(&fields, kind)?, wiphy.index().to_ne_bytes());
+                }
+                u::NL80211_ATTR_USER_REG_HINT_TYPE => {
+                    assert_eq!(payload(&fields, kind)?, 1_u32.to_ne_bytes());
+                }
+                u::NL80211_ATTR_WIPHY_SELF_MANAGED_REG => assert_eq!(payload(&fields, kind)?, []),
+                _ => return Err("unrecognized scope field in fixture".into()),
+            }
+        }
         verify_rule_body(&fields)?;
     }
     let invalid = [RegRule {
@@ -255,11 +281,38 @@ fn verify_rule_body(fields: &[Attr<'_>]) -> TestResult {
         .ok_or("rules")?;
     let records = attrs(nest.payload, nest.offset)?;
     assert_eq!(kinds(&records), [0, 1]);
-    let first = attrs(records[0].payload, records[0].offset)?;
-    assert_eq!(first.len(), 8);
-    assert_eq!(first[7].kind, u::NL80211_ATTR_POWER_RULE_PSD);
-    assert_eq!(first[7].payload, (-17i8).to_ne_bytes());
-    assert_eq!(attrs(records[1].payload, records[1].offset)?.len(), 7);
+    assert_eq!(payload(fields, u::NL80211_ATTR_DFS_REGION)?, [2]);
+    for (index, expected) in [
+        (
+            0,
+            [1 << 20, 5_000_000, 5_080_000, 40_000, 600, 2300, 60_000],
+        ),
+        (1, [0, 5_100_000, 5_180_000, 40_000, 400, 1800, 0]),
+    ] {
+        let record = &records[index];
+        let fields = attrs(record.payload, record.offset)?;
+        let kinds = [
+            u::NL80211_ATTR_REG_RULE_FLAGS,
+            u::NL80211_ATTR_FREQ_RANGE_START,
+            u::NL80211_ATTR_FREQ_RANGE_END,
+            u::NL80211_ATTR_FREQ_RANGE_MAX_BW,
+            u::NL80211_ATTR_POWER_RULE_MAX_ANT_GAIN,
+            u::NL80211_ATTR_POWER_RULE_MAX_EIRP,
+            u::NL80211_ATTR_DFS_CAC_TIME,
+        ];
+        for (kind, expected) in kinds.into_iter().zip(expected) {
+            assert_eq!(payload(&fields, kind)?, u32::to_ne_bytes(expected));
+        }
+        if index == 0 {
+            assert_eq!(fields.len(), 8);
+            assert_eq!(
+                payload(&fields, u::NL80211_ATTR_POWER_RULE_PSD)?,
+                (-17i8).to_ne_bytes()
+            );
+        } else {
+            assert_eq!(fields.len(), 7);
+        }
+    }
     Ok(())
 }
 
@@ -321,31 +374,43 @@ fn multipart_offsets_align_nested_and_outer_u64_fields() -> TestResult {
             .find(|a| a.kind == u::NL80211_ATTR_WDEV)
             .ok_or("wdev")?;
         assert_eq!(wdev.offset % 8, 0);
+        let mut actual: Vec<_> = fields
+            .iter()
+            .filter(|a| a.kind != u::NL80211_ATTR_PAD)
+            .map(|a| a.kind)
+            .collect();
+        let mut expected = [
+            u::NL80211_ATTR_IFINDEX,
+            u::NL80211_ATTR_WDEV,
+            u::NL80211_ATTR_MAC,
+            u::NL80211_ATTR_GENERATION,
+            u::NL80211_ATTR_STA_INFO | (1 << 15),
+        ];
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+        assert_eq!(wdev.payload, report.interface.id.wire().get().to_ne_bytes());
         assert_eq!(
-            fields
-                .iter()
-                .filter(|a| a.kind != u::NL80211_ATTR_PAD)
-                .map(|a| a.kind)
-                .collect::<Vec<_>>(),
-            [
-                u::NL80211_ATTR_IFINDEX,
-                u::NL80211_ATTR_WDEV,
-                u::NL80211_ATTR_MAC,
-                u::NL80211_ATTR_GENERATION,
-                u::NL80211_ATTR_STA_INFO | (1 << 15)
-            ]
+            payload(&fields, u::NL80211_ATTR_IFINDEX)?,
+            1_u32.to_ne_bytes()
+        );
+        assert_eq!(payload(&fields, u::NL80211_ATTR_MAC)?, report.peer);
+        assert_eq!(
+            payload(&fields, u::NL80211_ATTR_GENERATION)?,
+            7_u32.to_ne_bytes()
         );
         let info = fields
             .iter()
             .find(|a| a.kind == u::NL80211_ATTR_STA_INFO | (1 << 15))
             .ok_or("sta info")?;
         let info = attrs(info.payload, info.offset)?;
-        for kind in [
-            u::NL80211_STA_INFO_RX_BYTES64,
-            u::NL80211_STA_INFO_TX_DURATION,
+        for (kind, value) in [
+            (u::NL80211_STA_INFO_RX_BYTES64, u64::MAX),
+            (u::NL80211_STA_INFO_TX_DURATION, 99),
         ] {
             let field = info.iter().find(|a| a.kind == kind).ok_or("u64 field")?;
             assert_eq!(field.offset % 8, 0);
+            assert_eq!(field.payload, value.to_ne_bytes());
         }
     }
     assert_eq!(

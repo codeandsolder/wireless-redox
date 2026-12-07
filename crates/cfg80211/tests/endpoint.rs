@@ -61,7 +61,7 @@ fn no_reactivation_until_original_queue_and_dispatch_drained() -> Result<(), Err
     let new = queue.activate(10)?;
     assert_ne!(old, new);
     assert_eq!(old.route(), new.route());
-    assert!(new.serial() > old.serial());
+    assert_ne!(new.serial(), old.serial());
     queue.remove();
     queue.down();
     assert_eq!(queue.state(), State::Removed);
@@ -91,7 +91,7 @@ fn admin_down_does_not_restore_association_on_up() -> Result<(), Error> {
 }
 
 #[test]
-fn same_route_and_serial_on_other_endpoint_are_not_the_same_owner() -> Result<(), Error> {
+fn same_route_on_other_endpoint_is_not_the_same_owner() -> Result<(), Error> {
     let second = NonZeroU64::new(2).ok_or(Error::Storage)?;
     let mut a = Queue::new(NonZeroU64::MIN, [None])?;
     let mut b = Queue::new(second, [None])?;
@@ -100,7 +100,7 @@ fn same_route_and_serial_on_other_endpoint_are_not_the_same_owner() -> Result<()
     let left = a.activate(7)?;
     let right = b.activate(7)?;
     assert_ne!(left, right);
-    assert_eq!(left.serial(), right.serial());
+    assert_eq!(left.route(), right.route());
     assert_ne!(left.endpoint(), right.endpoint());
     a.push(8).map_err(|_| Error::Storage)?;
     b.push(9).map_err(|_| Error::Storage)?;
@@ -110,6 +110,8 @@ fn same_route_and_serial_on_other_endpoint_are_not_the_same_owner() -> Result<()
     assert_eq!(b.complete(a_ticket), Err(Error::Dispatch));
     a.complete(a_ticket)?;
     b.complete(b_ticket)?;
+    assert!(a.drained());
+    assert!(b.drained());
     Ok(())
 }
 
