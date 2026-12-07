@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Native recipient Block Ack control on the original authenticated
+//! management frame, shared station and actual firmware/reorder owner.
+//! Response preparation is separate from the physical action TX owner;
+//! a success response exists only after the actual MCU setup joined.
+
+use core::num::NonZeroU64;
+use kernel::prelude::*;
+use wireless_cfg80211::{dispatch, inventory::ProfileSource, regulatory::PolicyProvider};
+use wireless_ieee80211::{
+    block_ack::{Action, AddRequest, AddResponse, Parameters},
+    qos::Tid,
+};
+use wireless_mac80211::{
+    mlme::{self, topology::LINK_COUNT},
+    pmf,
+    rx_ba::{self, Agreement, Capabilities, Decision},
+};
+use wireless_mt7925::control::BaLink;
+
+use crate::{
+    mt7925_association::Association,
+    mt7925_driver::{Frontend, Live, Port},
+};
+
+use super::ingress::{Ingress, NoticeRoute, Routed};
+
+type DResult<T> = dispatch::Result<T>;
+
+/// The real response body and original connection/link. The action TX
+/// owner must revalidate this receipt, use the actual negotiated PMF
+/// protection, and retain the original TX completion until it joins.
+#[must_use = "send or retire this exact BA response"]
+pub(crate) struct Reply {
+    pub(crate) route: NoticeRoute,
+    pub(crate) protected: bool,
+    bytes: [u8; 16],
+    len: usize,
+}
+
+impl Reply {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+#[must_use = "execute the response or account for the original action"]
+pub(crate) enum Outcome {
+    Reply(Reply),
+    Deleted,
+    Ignored,
+}
+
+fn errno(error: Error) -> dispatch::Error {
+    dispatch::Error::platform(error.to_errno())
+}
+
+fn response(
+    route: NoticeRoute,
+    protected: bool,
+    request: AddRequest<'_>,
+    result: core::result::Result<Agreement, u16>,
+) -> DResult<Outcome> {
+    let mut bytes = [0; 16];
+    let len = match result {
+        Ok(agreement) => agreement.write_response(&mut bytes),
+        Err(status) => {
+            let parameters = Parameters::new(
+                request.parameters.tid(),
+                request.parameters.policy(),
+                false,
+                0,
+            )
+            .ok_or(dispatch::Error::INVALID)?;
+            Action::AddResponse(AddResponse {
+                encoding: request.encoding,
+                dialog_token: request.dialog_token,
+                status,
+                parameters,
+                timeout_tu: request.timeout_tu,
+                elements: &[],
+            })
+            .write_body(&mut bytes)
+        }
+    }
+    .map_err(|_| dispatch::Error::PROTOCOL)?
+    .len();
+    Ok(Outcome::Reply(Reply {
+        route,
+        protected,
+        bytes,
+        len,
+    }))
+}
+
+struct Target {
+    peer: NonZeroU64,
+    protected: bool,
+    current: Option<Agreement>,
+    links: KVVec<BaLink>,
+}
+
+impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
+    /// Consume the original admitted unicast BA action once. The caller
+    /// provides the actual local/peer capability intersection, not an
+    /// inferred HE/EHT or window size. The original Port serializes
+    /// native setup against station/key reconfiguration.
+    #[inline(never)]
+    pub(crate) fn receive_rx_ba<P: Frontend>(
+        &self,
+        port: &Port<P>,
+        routed: Routed,
+        caps: Capabilities,
+    ) -> DResult<Outcome> {
+        routed
+            .into_admitted(|route, effect, frame| {
+                if effect != mlme::Effect::NONE
+                    || frame.header.control.subtype() != 13
+                    || frame.header.group()
+                {
+                    return Err(dispatch::Error::INVALID);
+                }
+                let action =
+                    Action::parse_body(frame.body).map_err(|_| dispatch::Error::PROTOCOL)?;
+                let tid = match action {
+                    Action::AddRequest(request) => request.parameters.tid(),
+                    Action::Delete(delete) if delete.parameters.initiator() => {
+                        delete.parameters.tid()
+                    }
+                    // Originator-side BA has a different shared session owner.
+                    _ => return Err(dispatch::Error::UNSUPPORTED),
+                };
+                let links = KVVec::with_capacity(LINK_COUNT, GFP_KERNEL)
+                    .map_err(|error| errno(error.into()))?;
+                port.with_live(|live| {
+                    let target = self.ba_target::<P>(&live, route, &frame, tid, links)?;
+                    match action {
+                        Action::AddRequest(request) => {
+                            self.add::<P>(&live, route, request, caps, target)
+                        }
+                        Action::Delete(_) => self.delete::<P>(&live, tid, target),
+                        _ => Err(dispatch::Error::UNSUPPORTED),
+                    }
+                })
+                .map_err(errno)?
+            })
+            .map_err(errno)?
+    }
+
+    #[inline(never)]
+    fn ba_target<P: Frontend>(
+        &self,
+        live: &Live<'_, P>,
+        route: NoticeRoute,
+        frame: &pmf::Admitted<'_>,
+        tid: Tid,
+        mut links: KVVec<BaLink>,
+    ) -> DResult<Target> {
+        let (peer, protected, current) = live.association.with_producer(|producer| {
+            let (peer, protected) = self.core.live(self.wiphy, |frontend, registry| {
+                (self.project)(frontend)?.ba_target(registry, route, &mut links)
+            })??;
+            if protected && frame.proof.is_none() {
+                return Err(dispatch::Error::PERMISSION);
+            }
+            producer
+                .check_action(route.binding.source(), frame.proof.as_ref())
+                .map_err(errno)?;
+            if live.association.pending_ba(peer, tid).is_some() {
+                return Err(dispatch::Error::BUSY);
+            }
+            Ok((peer, protected, live.association.agreement(peer, tid)))
+        })?;
+        Ok(Target {
+            peer,
+            protected,
+            current,
+            links,
+        })
+    }
+
+    #[inline(never)]
+    fn add<P: Frontend>(
+        &self,
+        live: &Live<'_, P>,
+        route: NoticeRoute,
+        request: AddRequest<'_>,
+        caps: Capabilities,
+        mut target: Target,
+    ) -> DResult<Outcome> {
+        let decision = match rx_ba::negotiate(request, caps, target.current) {
+            Ok(decision) => decision,
+            Err(error) => return response(route, target.protected, request, Err(error.status())),
+        };
+        let agreement = match decision {
+            Decision::Repeat(agreement) => agreement,
+            Decision::Install(agreement) | Decision::Replace(agreement) => {
+                // Allocation failure cannot destroy an existing working
+                // agreement. Only then close and drain the original lane.
+                let lane = match Association::<P::Account, P::Status, P::Receive>::prepare_ba(
+                    target.peer,
+                    agreement,
+                ) {
+                    Ok(lane) => lane,
+                    Err(_) => return response(route, target.protected, request, Err(37)),
+                };
+                if !live.context.rf_allowed() {
+                    return response(route, target.protected, request, Err(37));
+                }
+                let ticket = live
+                    .association
+                    .close_ba(target.peer, agreement.tid(), target.current)
+                    .map_err(|_| dispatch::Error::BUSY)?;
+                if let Err(error) = live.setup_rx_ba(ticket, lane, target.current, &target.links) {
+                    // A partial/failed setup must not reopen direct RX.
+                    // Try definitive disable across the same complete
+                    // inventory; an unresolved command remains closed
+                    // and requests physical recovery.
+                    pr_err!("wireless-redox MT7925 RX BA setup failed: {:?}\n", error);
+                    if let Err(error) = live.stop_rx_ba(ticket, agreement, &target.links) {
+                        pr_err!("wireless-redox MT7925 RX BA cleanup failed: {:?}\n", error);
+                        live.netdev_fault();
+                        return Err(dispatch::Error::PROTOCOL);
+                    }
+                    return response(route, target.protected, request, Err(37));
+                }
+                agreement
+            }
+        };
+        // A logical close can race a sleepable hardware operation. Join
+        // the exact original shared owner again before exposing a success
+        // response; the actual native lane remains owned for teardown.
+        live.association.with_producer(|producer| {
+            let (peer, protected) = self.core.live(self.wiphy, |frontend, registry| {
+                (self.project)(frontend)?.ba_target(registry, route, &mut target.links)
+            })??;
+            producer
+                .check_action(route.binding.source(), None)
+                .map_err(errno)?;
+            if peer != target.peer
+                || protected != target.protected
+                || live.association.agreement(peer, agreement.tid()) != Some(agreement)
+            {
+                return Err(dispatch::Error::STALE);
+            }
+            response(route, protected, request, Ok(agreement))
+        })
+    }
+
+    fn delete<P: Frontend>(
+        &self,
+        live: &Live<'_, P>,
+        tid: Tid,
+        target: Target,
+    ) -> DResult<Outcome> {
+        let Some(agreement) = target.current else {
+            return Ok(Outcome::Ignored);
+        };
+        let ticket = live
+            .association
+            .close_ba(target.peer, tid, Some(agreement))
+            .map_err(|_| dispatch::Error::BUSY)?;
+        if let Err(error) = live.stop_rx_ba(ticket, agreement, &target.links) {
+            pr_err!("wireless-redox MT7925 RX BA delete failed: {:?}\n", error);
+            live.netdev_fault();
+            return Err(dispatch::Error::PROTOCOL);
+        }
+        Ok(Outcome::Deleted)
+    }
+}

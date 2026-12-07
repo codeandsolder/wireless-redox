@@ -6,6 +6,8 @@
 //! them in arrival order from a bounded inbox. The control sink must
 //! revalidate the captured source before committing replay or MLME effects.
 
+#[path = "mt7925_runtime_control/ba.rs"]
+pub(crate) mod ba;
 #[path = "mt7925_runtime_control/ingress.rs"]
 pub(crate) mod ingress;
 #[path = "mt7925_runtime_control/integrity.rs"]

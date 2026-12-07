@@ -613,18 +613,20 @@ mod lifecycle_check {
         &Live<'_>,
         core::num::NonZeroU64,
         wireless_ieee80211::qos::Tid,
+        Option<wireless_mac80211::rx_ba::Agreement>,
     ) -> core::result::Result<
         wireless_mt7925::rx_dispatch::peer::LaneTicket,
         mt7925_association::Failure,
-    > = |live, peer, tid| live.association.close_ba(peer, tid);
+    > = |live, peer, tid, expected| live.association.close_ba(peer, tid, expected);
     #[used]
     static SETUP_BA: fn(
         &Live<'_>,
         wireless_mt7925::rx_dispatch::peer::LaneTicket,
-        wireless_mac80211::rx_ba::Agreement,
+        mt7925_association::Ba,
+        Option<wireless_mac80211::rx_ba::Agreement>,
         &[control::BaLink],
     ) -> core::result::Result<(), mt7925_device::Failure> =
-        |live, ticket, agreement, links| live.setup_rx_ba(ticket, agreement, links);
+        |live, ticket, lane, previous, links| live.setup_rx_ba(ticket, lane, previous, links);
     #[used]
     static STOP_BA: fn(
         &Live<'_>,

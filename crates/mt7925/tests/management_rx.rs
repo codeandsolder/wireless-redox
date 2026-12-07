@@ -369,6 +369,7 @@ fn group_management_replay_uses_shared_link_not_wcid_lifetime() -> TestResult {
     };
     check(native.installed(install, true, 5))?;
     assert!(native.connected());
+    verify_protected_beacon(binding, source, link, &mut native)?;
     let deauth = frame(12, true, &[3, 0]);
     let (wrong, _) = proof(Scope::Group {
         peer: PEER,
@@ -410,6 +411,76 @@ fn group_management_replay_uses_shared_link_not_wcid_lifetime() -> TestResult {
         Work::Drain(_, _)
     ));
     assert!(!native.connected());
+    Ok(())
+}
+
+fn verify_protected_beacon(
+    binding: Binding,
+    source: Source,
+    link: Link,
+    native: &mut mlme::Station,
+) -> TestResult {
+    use wireless_mac80211::{bip, pmf};
+    struct Tag;
+    impl bip::Crypto<[u8; 16]> for Tag {
+        type Error = ();
+        fn tag(
+            &mut self,
+            _: BipAlgorithm,
+            _: &[u8; 16],
+            _: bip::Input<'_>,
+        ) -> Result<[u8; 16], ()> {
+            Ok([0; 16])
+        }
+    }
+    let scope = Scope::Group {
+        peer: link.peer,
+        link: link.lifetime,
+    };
+    let mut keys = check(BipKeys::new_management(scope, true))?;
+    let mut proposed = Some([0x42; 16]);
+    let Install::Program(op) =
+        check(keys.stage(6, BipAlgorithm::Cmac128, None, &mut proposed, &mut None))?
+    else {
+        return Err("install BIGTK".into());
+    };
+    check(keys.finish_install(op, KeyOutcome::Accepted))?;
+    let mut body = vec![0; 12];
+    body.extend([76, 16, 6, 0, 1, 0, 0, 0, 0, 0]);
+    body.extend([0; 8]);
+    let bytes = frame(8, true, &body);
+    let captured = check(Capture::new(
+        source,
+        EPOCH,
+        &metadata(link),
+        FORMAT,
+        &bytes[..24],
+        &EMPTY_KEYS,
+        check(IntegrityEpochs::capture(scope, &keys))?,
+    ))?;
+    let policy = pmf::Peer::Known {
+        associated: true,
+        pmf: true,
+        pairwise_required: true,
+        beacon_required: true,
+        encrypted_association: false,
+    };
+    let admitted = check(captured.admit_integrity(&bytes, policy, CHANNEL, &mut keys, &mut Tag))?;
+    assert_eq!(admitted.body, &[0; 12]);
+    assert_eq!(
+        admitted.proof.as_ref().ok_or("BIGTK proof")?.identity(),
+        op.identity()
+    );
+    assert_eq!(
+        check(receive(binding, captured, native, &admitted, 6))?,
+        Effect::NONE
+    );
+    assert!(native.connected());
+    assert!(
+        captured
+            .admit_integrity(&bytes, policy, CHANNEL, &mut keys, &mut Tag)
+            .is_err()
+    );
     Ok(())
 }
 

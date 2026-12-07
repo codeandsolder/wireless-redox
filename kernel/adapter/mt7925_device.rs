@@ -549,11 +549,22 @@ where
     pub(crate) fn setup_rx_ba(
         &self,
         ticket: wireless_mt7925::rx_dispatch::peer::LaneTicket,
-        agreement: wireless_mac80211::rx_ba::Agreement,
+        lane: mt7925_association::Ba,
+        previous: Option<wireless_mac80211::rx_ba::Agreement>,
         links: &[wireless_mt7925::control::BaLink],
     ) -> core::result::Result<(), Failure> {
+        let agreement = lane.agreement();
+        if lane.domain().peer != ticket.peer() {
+            return Err(EINVAL.into());
+        }
         self.association.qualify_ba(ticket, agreement, links)?;
-        let lane = Association::<T, C, D>::prepare_ba(ticket.peer(), agreement)?;
+        // Replacement closes the old software window first and explicitly
+        // disables its firmware agreement while the lane remains closed.
+        // Never allow direct RX between the old and new window.
+        if let Some(previous) = previous {
+            self.association.qualify_ba(ticket, previous, links)?;
+            self.program_rx_ba(ticket, previous, links, false)?;
+        }
         self.program_rx_ba(ticket, agreement, links, true)?;
         Association::install_ba(self.association, ticket, lane).map_err(|_| EPIPE)?;
         Ok(())

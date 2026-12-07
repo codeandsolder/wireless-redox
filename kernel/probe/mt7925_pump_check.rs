@@ -444,6 +444,19 @@ static ENQUEUE_MANAGEMENT_RX: fn(
 static JOIN_MANAGEMENT_RX: fn(&ManagementRxService) -> DResult<()> =
     ManagementRxService::close_join;
 #[used]
+static RX_BA_ACTION: fn(
+    &MgmtIngress<'_>,
+    &Port<PciFrontend>,
+    super::mt7925_runtime_control::ingress::Routed,
+    wireless_mac80211::rx_ba::Capabilities,
+) -> DResult<super::mt7925_runtime_control::ba::Outcome> =
+    |ingress, port, routed, caps| ingress.receive_rx_ba(port, routed, caps);
+#[used]
+static TAKE_ADMITTED_FRAME: fn(
+    super::mt7925_runtime_control::ingress::Routed,
+) -> Result<(usize, bool)> =
+    |routed| routed.into_admitted(|_, _, frame| (frame.body.len(), frame.proof.is_some()));
+#[used]
 static ADMITTED_FRAME: fn(
     &super::mt7925_runtime_control::ingress::Routed,
 ) -> Result<(usize, usize)> = |routed| routed.with_frame(|header, body| (header.len(), body.len()));

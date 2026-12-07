@@ -12,9 +12,11 @@ use wireless_cfg80211::{
     regulatory::PolicyProvider,
     runtime::production::{EventPhase, EventWork},
 };
+use wireless_ieee80211::management::Header;
 use wireless_mac80211::{
     mlme::{self, topology::Scratch},
     pmf,
+    rx_security::Proof,
 };
 use wireless_mt7925::management_rx;
 
@@ -82,8 +84,10 @@ impl Notices {
 /// Exact transition obtained with both shared and native owners locked.
 /// The original packet, not an allocated duplicate body, is retained.
 pub(crate) struct AcceptedManagement {
-    pub(crate) interface: InterfaceId,
+    pub(crate) route: NoticeRoute,
     pub(crate) effect: mlme::Effect,
+    pub(crate) header: Header,
+    pub(crate) proof: Option<Proof>,
     pub(crate) header_len: usize,
     pub(crate) body_len: usize,
 }
@@ -98,11 +102,40 @@ pub(crate) struct Routed {
 
 impl Routed {
     pub(crate) const fn interface(&self) -> InterfaceId {
-        self.accepted.interface
+        self.accepted.route.interface
     }
 
     pub(crate) const fn effect(&self) -> mlme::Effect {
         self.accepted.effect
+    }
+
+    pub(crate) const fn route(&self) -> NoticeRoute {
+        self.accepted.route
+    }
+
+    /// Consume the original admitted management frame exactly once.
+    /// Action handlers receive its real replay proof, not a reconstruction
+    /// from a protected bit or a later key lookup. No new replay commit.
+    #[inline(never)]
+    pub(crate) fn into_admitted<R>(
+        self,
+        consume: impl FnOnce(NoticeRoute, mlme::Effect, pmf::Admitted<'_>) -> R,
+    ) -> Result<R> {
+        let Self { accepted, packet } = self;
+        packet.with_bytes(|bytes| {
+            let (wire_header, rest) = bytes.split_at_checked(accepted.header_len).ok_or(EINVAL)?;
+            let body = rest.get(..accepted.body_len).ok_or(EINVAL)?;
+            Ok(consume(
+                accepted.route,
+                accepted.effect,
+                pmf::Admitted {
+                    header: accepted.header,
+                    wire_header,
+                    body,
+                    proof: accepted.proof,
+                },
+            ))
+        })?
     }
 
     /// Borrow the admitted wire header and body, excluding the MMIE.

@@ -182,3 +182,44 @@ strict Clippy for all three crates; cfg80211-free ARM64 Kbuild/modpost
 and stack maxima 2016/1072/1744 B, limit 2048. Logs integrity-command-tests,
 integrity-command-clippy, integrity-command-kbuild-3 and
 integrity-command-stack-3 under the original worker build directory.
+
+## Associated management and recipient BA control
+
+Shared MLME accepts admitted action and beacon frames on every negotiated
+associated link (including dormant data links), preserving exact link
+lifetime and address checks. Authentication and association exchanges
+remain primary-link transitions. Broadcast-only disconnect and beacon
+rules remain enforced. The deferred Routed owner retains the original
+authentication/replay proof, frame header and normalized body; its
+consuming into_admitted operation joins the same proof to action
+processing without a second replay commit.
+
+Ingress::receive_rx_ba consumes an original admitted recipient-side
+ADDBA request or originator DELBA. The concrete host supplies the actual
+local/peer capability intersection. Under the physical Port, shared
+station ownership resolves the exact connection, peer, native management
+binding and full associated firmware link inventory. The association
+producer verifies the original pairwise proof against the current
+programming epoch when protected. A repeat negotiation retains the
+installed agreement. New/replacement negotiation allocates the real
+reorder window before closing the original lane; replacement disables
+the previous firmware agreement without reopening direct RX, then
+programs the new agreement across the original links and publishes the
+prepared window only after acknowledgement. Failed setup attempts
+definitive firmware disable; failed cleanup retains the closed lane and
+requests recovery. Peer DELBA closes and disables the exact agreement.
+
+The returned ba::Reply owns the actual encoded response body, exact
+connection/link route and negotiated protection requirement. It is not
+a physical transmission receipt. The concrete host must join protected
+action TX, capability qualification and expiration/DELBA notification
+before advertising BA support. TX-side BA agreement negotiation is
+separate. No fabricated TX completion or hardware event fence is used.
+
+Focused regression: 107 tests across cfg80211 dispatch, shared MLME,
+PMF, RX BA, MT7925 control, management RX and RX admission. The added
+secondary-link management cases verify exact-link acceptance and
+foreign-link rejection; the protected beacon case reaches the original
+MLME using the real BIGTK admission/replay proof and rejects replay.
+Compile qualification instantiates the recipient BA bridge in the
+cfg80211-free ARM64 probe; it does not assert on-device BA operation.

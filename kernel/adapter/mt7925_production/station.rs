@@ -906,10 +906,15 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .map_err(management_error)?;
         owner.observe_effect(effect);
         let accepted = AcceptedManagement {
-            interface: owner.id,
+            route: NoticeRoute {
+                interface: owner.id,
+                binding,
+            },
             effect,
+            header: frame.header,
             header_len: frame.wire_header.len(),
             body_len: frame.body.len(),
+            proof: frame.proof,
         };
         self.wake_deadline();
         Ok(accepted)
@@ -1070,6 +1075,73 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             namespace: owner.net.id(),
         };
         Ok((owner, mlme))
+    }
+
+    /// Actual associated link inventory for a station BA operation.
+    /// The caller holds Port and the native delivery gate. No inferred
+    /// MAC selector or duplicate station owner is introduced.
+    pub(crate) fn ba_target(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        route: NoticeRoute,
+        links: &mut KVVec<wireless_mt7925::control::BaLink>,
+    ) -> dispatch::Result<(NonZeroU64, bool)> {
+        let (owner, _) = self.pmf_notice_owner(registry, route)?;
+        let rx = route.binding.rx();
+        if owner.native.admission(rx) == Admission::Closed {
+            return Err(dispatch::Error::NOT_CONNECTED);
+        }
+        let peer = owner.peer()?.lifetime();
+        if peer != route.binding.source().link().peer {
+            return Err(dispatch::Error::STALE);
+        }
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        let pmf::Peer::Known {
+            associated: true,
+            pmf,
+            ..
+        } = connection.management_peer(&owner.native)?
+        else {
+            return Err(dispatch::Error::NOT_CONNECTED);
+        };
+        links.clear();
+        for link in owner.links.iter().flatten() {
+            if link.native.peer != peer
+                || link.native.station != link.policy.station
+                || link.inventory.lifetime() != link.native.lifetime
+            {
+                return Err(dispatch::Error::STALE);
+            }
+            let binding = owner
+                .management
+                .get(usize::from(link.native.id))
+                .copied()
+                .flatten()
+                .ok_or(dispatch::Error::STALE)?;
+            if binding.source().link() != link.native || binding.rx().connection != rx.connection {
+                return Err(dispatch::Error::STALE);
+            }
+            links
+                .push(
+                    wireless_mt7925::control::BaLink {
+                        station: link.native.station,
+                        own_mac: link.policy.link.own_mac,
+                    },
+                    GFP_KERNEL,
+                )
+                .map_err(|_| dispatch::Error::NO_MEMORY)?;
+        }
+        if links.is_empty()
+            || !links
+                .iter()
+                .any(|link| link.station == route.binding.source().link().station)
+        {
+            return Err(dispatch::Error::NO_LINK);
+        }
+        Ok((peer, pmf))
     }
 
     pub(crate) fn pmf_notice_net(

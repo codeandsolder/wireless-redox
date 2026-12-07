@@ -499,6 +499,45 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Producer<'_,
         self.association.with_integrity_locked(source, operation)
     }
 
+    /// Rejoin the admitted original action to the same current native
+    /// link and (if protected) exact programming epoch, without replaying.
+    pub(crate) fn check_action(
+        &self,
+        source: ManagementSource,
+        proof: Option<&wireless_mac80211::rx_security::Proof>,
+    ) -> Result {
+        let mut state = self.association.state.lock();
+        if !self.association.admitted(&state) {
+            return Err(EPIPE);
+        }
+        let original = source.link();
+        let entry = state.peer(original.peer).ok_or(ENOENT)?;
+        entry
+            .owner
+            .with_link(original.station, |link, _, keys| {
+                self.association
+                    .stations
+                    .encode(|registry| source.check(registry, link))
+                    .map_err(|_| ENOENT)?;
+                if let Some(proof) = proof {
+                    let scope = Scope::Pairwise { peer: link.peer };
+                    let epoch = keys
+                        .get(scope)
+                        .map_err(|_| EACCES)?
+                        .epoch(proof.identity().index)
+                        .ok_or(EACCES)?;
+                    if proof.identity().scope != scope
+                        || proof.traffic() != wireless_mac80211::rx_security::Traffic::Management
+                        || !proof.matches_epoch(epoch)
+                    {
+                        return Err(EACCES);
+                    }
+                }
+                Ok(())
+            })
+            .ok_or(ENOENT)?
+    }
+
     /// Rejoin only after the actual programming lease has returned.
     pub(crate) fn refresh_tx_keys(
         &self,
@@ -1164,6 +1203,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         &self,
         peer: NonZeroU64,
         tid: Tid,
+        expected: Option<Agreement>,
     ) -> core::result::Result<LaneTicket, Failure> {
         let _gate = self.gate.lock();
         let mut state = self.state.lock();
@@ -1171,7 +1211,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
             return Err(EPIPE.into());
         }
         let owner = &mut state.peer(peer).ok_or(ENOENT)?.owner;
-        if owner.pending_lane(tid).is_some() {
+        if owner.pending_lane(tid).is_some() || owner.agreement(tid) != expected {
             return Err(EBUSY.into());
         }
         Ok(owner.close_lane(tid, drop)?)
