@@ -6,11 +6,16 @@
 
 use core::num::NonZeroU64;
 use wireless_ieee80211::{channel::Channel, frame::Frame, management::Header};
-use wireless_mac80211::{mlme, pmf::Admitted};
+use wireless_mac80211::{
+    mlme,
+    pmf::{self, Admitted},
+    rx_fragments::PacketNumber,
+    rx_security::{Algorithm, CapturedKey, KeyTables, Scope, Traffic},
+};
 
 use crate::{
     mac_rx::{Aggregate, Metadata},
-    rx_admission::Link,
+    rx_admission::{self, Link},
     rx_normalize::Format,
     session::Epoch,
     station::{Kind, Registry},
@@ -114,6 +119,7 @@ pub struct Capture {
     channel: Channel,
     header: [u8; 28],
     length: u8,
+    hardware_key: Option<CapturedKey>,
 }
 
 impl Capture {
@@ -121,12 +127,13 @@ impl Capture {
     /// flags alone never constitute authenticated management plaintext.
     /// # Errors
     /// Corrupt descriptor, foreign source, translated or malformed frame.
-    pub fn new(
+    pub fn new<K>(
         source: Source,
         epoch: Epoch,
         metadata: &Metadata,
         format: Format,
         bytes: &[u8],
+        keys: &KeyTables<'_, K>,
     ) -> Result<Self, Error> {
         if source.link.station.epoch != epoch || source.link.station.wlan != metadata.wlan {
             return Err(Error::Stale);
@@ -140,10 +147,45 @@ impl Capture {
             return Err(Error::Hardware);
         }
         let frame = Frame::parse(bytes).map_err(|_| Error::Header)?;
-        Header::parse(frame).map_err(|_| Error::Header)?;
+        let parsed = Header::parse(frame).map_err(|_| Error::Header)?;
         if frame.header().len() != bytes.len() {
             return Err(Error::Header);
         }
+        // MT7925 strips IV and tag after successful cipher processing.
+        // Capture the exact installed epoch under the native RX owner.
+        let hardware_key = if metadata.security.decrypted {
+            if !parsed.control.protected()
+                || !matches!(format, Format::Native { restored_iv: false })
+                || parsed.group() == metadata.unicast()
+                || parsed.addresses.transmitter != source.link.addresses.peer
+                || parsed.addresses.bssid != Some(source.link.addresses.bssid)
+                || (!parsed.group() && parsed.addresses.receiver != source.link.addresses.local)
+            {
+                return Err(Error::Protection);
+            }
+            let algorithm = rx_admission::algorithm(metadata.security.cipher)
+                .map_err(|_| Error::Protection)?
+                .filter(|algorithm| *algorithm != Algorithm::Tkip)
+                .ok_or(Error::Protection)?;
+            let number =
+                PacketNumber::from_be_octets(metadata.security.pn.ok_or(Error::Protection)?);
+            let scope = Scope::for_receiver(
+                source.link.peer,
+                source.link.lifetime,
+                parsed.addresses.receiver,
+            );
+            Some(
+                CapturedKey::capture(
+                    keys.get(scope).map_err(|_| Error::Protection)?,
+                    metadata.security.key,
+                    algorithm,
+                    number,
+                )
+                .map_err(|_| Error::Protection)?,
+            )
+        } else {
+            None
+        };
         let mut header = [0; 28];
         header
             .get_mut(..bytes.len())
@@ -154,6 +196,7 @@ impl Capture {
             channel: metadata.channel,
             header,
             length: u8::try_from(bytes.len()).map_err(|_| Error::Header)?,
+            hardware_key,
         })
     }
 
@@ -167,6 +210,39 @@ impl Capture {
     #[must_use = "check the actual selected operating channel"]
     pub const fn channel(self) -> Channel {
         self.channel
+    }
+
+    /// Admit hardware-authenticated management plaintext after the caller
+    /// revalidates the original source under the native delivery gate.
+    /// The current connection supplies its negotiated policy and channel.
+    /// Replay is committed only for the captured key programming epoch.
+    ///
+    /// # Errors
+    /// Foreign channel/header, missing hardware evidence, stale key or replay.
+    pub fn admit_hardware<'a, K>(
+        self,
+        bytes: &'a [u8],
+        peer: pmf::Peer,
+        channel: Channel,
+        keys: &mut KeyTables<'_, K>,
+    ) -> Result<Admitted<'a>, Error> {
+        if channel != self.channel {
+            return Err(Error::Channel);
+        }
+        let frame = Frame::parse(bytes).map_err(|_| Error::Header)?;
+        if frame.header() != &self.header[..usize::from(self.length)] {
+            return Err(Error::Header);
+        }
+        let captured = self.hardware_key.ok_or(Error::Protection)?;
+        let scope = captured.epoch().identity().scope;
+        pmf::hardware_decrypted(
+            frame,
+            peer,
+            scope,
+            keys.get_mut(scope).map_err(|_| Error::Protection)?,
+            captured,
+        )
+        .map_err(|_| Error::Protection)
     }
 }
 
@@ -250,7 +326,14 @@ impl Binding {
         {
             return Err(Error::Header);
         }
-        if frame.header.control.protected() && frame.proof.is_none() {
+        if capture.hardware_key.is_some_and(|key| {
+            frame.proof.as_ref().is_none_or(|proof| {
+                !proof.matches_epoch(key.epoch())
+                    || proof.traffic() != Traffic::Management
+                    || proof.range() != (key.number(), key.number())
+            })
+        }) || (frame.header.control.protected() && frame.proof.is_none())
+        {
             return Err(Error::Protection);
         }
         station

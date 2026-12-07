@@ -259,10 +259,12 @@ mod lifecycle_check {
         fn data(&self, _: wireless_mt7925::rx_admission::Link, _: mt7925_rx::EthernetBatch) {}
     }
     impl mt7925_association::Management for Diagnostic {
+        fn receive_management(&self, _: mt7925_rx::ManagementPacket) -> Result {
+            Ok(())
+        }
         fn non_data(
             &self,
             _: Epoch,
-            _: Option<wireless_mt7925::management_rx::Capture>,
             _: rx_normalize::Frame<'_, '_, streaming::CpuPacket>,
         ) -> Result {
             Ok(())
@@ -777,6 +779,40 @@ mod lifecycle_check {
 #[allow(dead_code, reason = "compile-only native association qualification")]
 #[path = "../adapter/mt7925_association.rs"]
 mod mt7925_association;
+
+#[allow(
+    dead_code,
+    reason = "compile-only native management inbox qualification"
+)]
+#[path = "../adapter/mt7925_runtime_control.rs"]
+mod mt7925_runtime_control;
+
+mod management_inbox_check {
+    use super::{
+        mt7925_runtime_control::{DeferredRx, Receive},
+        mt7925_rx::ManagementPacket,
+    };
+    use core::num::NonZeroUsize;
+    use kernel::{prelude::*, sync::Arc};
+
+    struct Sink;
+    impl Receive for Sink {
+        fn receive(&self, packet: ManagementPacket) {
+            let _ = packet.with_bytes(|bytes| (packet.capture(), bytes.len()));
+        }
+    }
+
+    #[used]
+    static ALLOCATE: fn(NonZeroUsize) -> Result<Arc<DeferredRx<Sink>>> =
+        |capacity| DeferredRx::allocate(Sink, capacity);
+    #[used]
+    static ENQUEUE: fn(
+        &Arc<DeferredRx<Sink>>,
+        ManagementPacket,
+    ) -> core::result::Result<(), ManagementPacket> = DeferredRx::enqueue;
+    #[used]
+    static SEAL: fn(&Arc<DeferredRx<Sink>>) = DeferredRx::seal_join;
+}
 
 #[allow(dead_code, reason = "compile-only native netdev TX qualification")]
 #[path = "../adapter/mt7925_netdev.rs"]
