@@ -121,7 +121,7 @@ Authority::announce/advance own timing. Authority requires distinct
 fenced and hardware_absent evidence before retirement; the firmware
 countdown/report supplies neither.
 
-Six independent focused tests cover literal wire vectors, all truncations,
+Eight independent focused tests cover literal wire vectors, all truncations,
 wrong identifiers and lengths, optional known fields, exact original
 MAC/link identity, zero padding and output atomicity, unknown activity,
 empty and full IEEE link sets, stale ingress/VIF/link incarnation, failed
@@ -130,3 +130,35 @@ retirement with both actual receipts required. They pass strict Clippy
 and the managed-cache offline Rust build. Live role/service admission,
 actual QTimer/TSF calibration, cross-radio behavior, command/event capture,
 migration/TTLM interaction and real queue/DMA fences remain #237.
+
+## Management reception removal metadata
+
+Stock and WBE firmware additionally emit tag 0x461/4 inside an
+ARRAY_STRUCT in management RX event 0x7001. The value is VDEV (bits 0..7),
+**hardware** link ID (8..15), and remaining TBTTs (16..31). This is
+not the IEEE link number from the reconfiguration element. The
+independent QSDK declarations (wmi_unified.h 48608–48626, wmi_tlv_defs.h
+6075–6088) corroborate the field sizes; the host extractor explicitly
+assigns hw_link_id (wmi_unified_11be_tlv.c 1430–1434).
+
+Recovered constructors: stock PD2 d0298330..d0298360 (helper d030b110),
+send 0x7001 at d0298414..d0298428; stock PD1 b02754ec..b02754f0;
+WBE PD1 b0289ef4..b0289ef8; WBE PD2 d031db64..d031db8c (helper
+d031dc40..d031dc60), send 0x7001 at d031dc20..d031dc34.
+A separate declared MLO link-info-sync message is not qualified here.
+
+The borrowed decoder locates a homogeneous typed array without relying
+on preceding optional-array positions. It leaves unrelated records
+uninterpreted and detects mixed or repeated removal arrays. A specific
+notice requires an unambiguous (VDEV, hardware link) match against the
+original and current inventory binding; duplicate matches are errors.
+The management receive link need not itself be the link referenced in
+the metadata. Management-frame admission, source firmware routing and
+the mapping to actual IEEE links remain with their existing owners.
+Neither absent metadata nor a zero countdown establishes absence,
+authentication, a complete announcement, or a hardware fence.
+
+The standalone countdown timestamp calls are stock PD2 d03440f8
+(counter register c31:30 and DAL callback) and d0113c64 (VDEV TSF
+context); this further identifies provenance but does not prove rate,
+epoch or cross-clock calibration. No fixed counter frequency is assumed.

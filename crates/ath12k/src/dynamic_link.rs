@@ -7,7 +7,7 @@
 
 use crate::{
     transport::VifTarget,
-    wmi::{Message, Tag},
+    wmi::{Message, MessageId, Tag, Tlvs},
 };
 use wireless_mac80211::{
     link_reconfiguration::{Authority, Id, LinkState, Notice, wire},
@@ -513,5 +513,117 @@ impl<'a> QuerySlot<'a> {
     pub const fn ingress_fenced(&mut self) {
         self.pending = None;
         self.draining = false;
+    }
+}
+
+/// Original firmware hardware link mapping, resolved by the association owner.
+/// The hardware index is not the IEEE link number.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HardwareBinding {
+    /// Original retained VIF and IEEE link incarnation.
+    pub binding: Binding,
+    /// Firmware hardware link identifier.
+    pub hardware_link: u8,
+}
+
+/// Removal countdown conveyed alongside management reception.
+/// This is metadata, not authenticated frame contents or a retirement receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MgmtCountdown {
+    /// Firmware VDEV number.
+    pub vdev: u8,
+    /// Hardware link identifier (not an IEEE link number).
+    pub hardware_link: u8,
+    /// Remaining TBTTs.
+    pub count: u16,
+}
+
+/// Borrowed, validated removal metadata in a management RX event.
+/// Unknown, unrelated typed arrays are not interpreted.
+#[derive(Clone, Copy, Debug)]
+pub struct MgmtCountdowns<'a>(Option<Tlvs<'a>>);
+
+impl<'a> MgmtCountdowns<'a> {
+    /// Locate the optional homogeneous array of removal records by its
+    /// nested tag. An empty array has no observable removal records.
+    ///
+    /// The caller separately admits the original management frame and
+    /// resolves the metadata in the source firmware's routing domain.
+    ///
+    /// # Errors
+    /// Wrong event, malformed nested arrays, repeated removal arrays,
+    /// or mixed or incorrectly sized removal records.
+    pub fn parse(message: Message<'a>) -> Result<Self, Error> {
+        if message.header.id != MessageId::MGMT_RX {
+            return Err(Error::Wire);
+        }
+        let mut found = None;
+        for array in message
+            .tlvs
+            .iter()
+            .filter(|tlv| tlv.tag == Tag::ARRAY_STRUCT)
+        {
+            let nested = array.nested().map_err(|_| Error::Wire)?;
+            if !nested.iter().any(|entry| entry.tag == Tag(0x461)) {
+                continue;
+            }
+            if found.is_some()
+                || nested
+                    .iter()
+                    .any(|entry| entry.tag != Tag(0x461) || entry.value.len() != 4)
+            {
+                return Err(Error::Wire);
+            }
+            found = Some(nested);
+        }
+        Ok(Self(found))
+    }
+
+    /// Iterate the original records without allocating or assuming a
+    /// maximum number of VDEVs in the firmware event.
+    #[must_use = "inspect the original hardware link identifiers"]
+    pub fn entries(self) -> impl Iterator<Item = MgmtCountdown> + 'a {
+        self.0.into_iter().flat_map(Tlvs::iter).filter_map(|entry| {
+            let [vdev, hardware_link, lo, hi] = *entry.value.first_chunk::<4>()?;
+            Some(MgmtCountdown {
+                vdev,
+                hardware_link,
+                count: u16::from_le_bytes([lo, hi]),
+            })
+        })
+    }
+
+    /// Resolve one unambiguous entry to the original shared link. Neither
+    /// missing metadata nor a zero countdown releases any resources.
+    ///
+    /// Both bindings must be resolved from the actual source routing
+    /// domain; a management frame can carry metadata about another link.
+    ///
+    /// # Errors
+    /// Stale or changed binding, or more than one matching record.
+    pub fn notice(
+        self,
+        original: HardwareBinding,
+        current: HardwareBinding,
+        authority: &Authority,
+    ) -> Result<Option<Notice>, Error> {
+        original.binding.retained(authority)?;
+        if original != current {
+            return Err(Error::Identity);
+        }
+        let mut matches = self.entries().filter(|entry| {
+            u32::from(entry.vdev) == original.binding.vif.vdev
+                && entry.hardware_link == original.hardware_link
+        });
+        let Some(entry) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Err(Error::Wire);
+        }
+        Ok(Some(Notice {
+            id: original.binding.link,
+            count: entry.count,
+        }))
     }
 }
