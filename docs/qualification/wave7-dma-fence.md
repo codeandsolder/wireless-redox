@@ -79,11 +79,26 @@ and 0xa182509c (consistent with Linux GCC WCSSAON_ARES offset
 0x2509c). Strings at file offsets 0xe5170, 0xe51a0 and 0xe51d0
 identify the master/slave and MPM2 timeout checks.
 
-These are firmware virtual addresses, not established AP physical
-mappings. Bridge-reset acknowledgement does not establish a held
-interconnect halt or completion of all CE/DP DMA writes. The call
-path from PAS shutdown to this particular WCSS deinit sequence
-also remains unverified.
+The root ELF contains physical/virtual/length triples (three little-endian
+u64 values), including 0x01900000 -> 0xa1900000, length 0x100000,
+at file offsets 0xe9490, 0xe9840 and 0xe9bb8. The x2 PCIe PARF
+tuple at 0xe9820 is 0x00088000 -> 0xa0088000, length 0x8000.
+The other ports have PARF bases 0x80000 and 0xf0000 (offsets
+0xe9470 and 0xe9b98). Thus AP physical WCSS master request/ack
+are 0x01945018/1c, slave request/ack 0x01945020/24.
+
+These same tuples were recovered in the actual November 23 crash
+dump on Asus, `/home/jan/firmware/wave7/captures/q6-devcore/e9bc22fbb89929d0d471339365ed059a973bd8bd6d26338c304ef74040551c33.elf`.
+The PT_LOAD starts at physical 0x4a900000, file offset 0x54.
+The captured triples occupy 0x4aaa7470/7490, 0x4aaa7820/7840 and
+0x4aaa7b98/7bb8. The crash dump corroborates the static mapping,
+not the current bus state.
+
+Callsite 0xc0025968 dispatches 0xc0025c80, which calls 0xc0025b40
+and then 0xc0025dd0: this is a full WCSS reset/reinitialization
+cycle, not established evidence of the PAS shutdown path. Neither
+bridge-reset acknowledgement nor reset requests establish a held
+interconnect halt or completion of all CE/DP DMA writes.
 
 ## PCIe drain mechanism
 
@@ -100,6 +115,42 @@ QSDK source c2ca06284375ae9af06de73ea309065cc1be6e7b configures
 AXI_MSTR_WR_ADDR_HALT_V2 (+0x1a8) with an axi-halt-val threshold;
 it is not a transaction-drained flag. The stock system_noc resource
 is a rate-adapter setting, not a complete isolation proof.
+
+## GCC reset observation
+
+The read-only inventory additionally samples 17 named register words
+through the existing GCC regmap debugfs provider; no direct MMIO mapping
+or write. The target range is 0-3f024, stride four; the pinned kernel
+regmap debugfs output has fixed 16-byte lines. Every returned label
+and eight-digit hexadecimal value is checked before accepting it.
+GPIO47 pinmux and level are recorded separately.
+
+Receipt: `/home/jan/build/wireless-redox/quality/physical-qualification-20261206/wave7-fence-354-20261207-gcc-v2`.
+Same boot df1b10e3-c878-426e-9ead-e89e23f8ebaf. Live values:
+
+| GCC offset | Value |
+|---|---|
+| 18000 / 18004 / 18008 | 00000000 |
+| 2505c / 25060 | 00000001 |
+| 25068 / 25074 | 00004221 / 00000001 |
+| 25098 / 2509c | 00000000 |
+| 2e0b0 / 2e0b4 | 00000001 |
+| 28000 / 28054 / 28058 | 00000000 |
+| 28038 / 28040 / 28048 | 00000001 / 00004221 / 00000001 |
+
+The pinned target's `drivers/clk/qcom/reset.c` function
+`qcom_reset_set_assert()` ignores the return values of
+`regmap_update_bits()` and `regmap_read()` and returns zero.
+It does not compare the readback with the request. The controller
+ops have no status method. Consequently a successful reset API
+call is not sufficient even to establish the corresponding request
+bit. The C observation helper reads the existing GCC provider's
+regmap, propagates errors, and only publishes complete observations.
+The Rust adapter qualifies observations with the original two
+UserPD boot identities and verifies the exact Wave7 shared root.
+The reset decoder distinguishes branch enable bits from reset bits.
+The CE register names alone do not prove which hardware initiators
+they control. Neither the helper nor the decoder issues a fence.
 
 ## Integration and physical acceptance
 
