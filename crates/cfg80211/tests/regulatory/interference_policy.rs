@@ -187,15 +187,28 @@ fn partial_interference_prefers_puncturing_without_losing_primary() -> Test {
         // No hypothetical grants were allocated; the actual current grant
         // is live and a real transition still requires the regular fence.
         assert_eq!(check(owner.validate(grant.ticket, true, 1000))?, &grant);
-        let (_id, prospective) = check(owner.begin_retune(choice.request, 1000))?;
-        assert_eq!(
-            prospective.context.id.serial().get(),
-            grant.context.id.serial().get() + 1
-        );
-        assert_eq!(
-            owner.validate(prospective.ticket, true, 1000),
-            Err(Error::Stale)
-        );
+        // The only free grant slot must still be available after choosing.
+        // Cancellation must return that capacity without invalidating the
+        // live context, irrespective of how identifiers are allocated.
+        for now in [1000, 1001] {
+            let (id, prospective) = check(owner.begin_retune(choice.request, now))?;
+            assert_ne!(prospective.context, grant.context);
+            assert_eq!(check(owner.validate(grant.ticket, true, now))?, &grant);
+            assert_eq!(
+                owner.validate(prospective.ticket, true, now),
+                Err(Error::Stale)
+            );
+            assert_eq!(
+                owner.validate(prospective.ticket, false, now),
+                Err(Error::Stale)
+            );
+            check(owner.cancel_retune(id, now))?;
+            assert_eq!(
+                owner.validate(prospective.ticket, false, now),
+                Err(Error::Stale)
+            );
+            assert_eq!(check(owner.validate(grant.ticket, true, now))?, &grant);
+        }
         Ok(())
     })
 }
@@ -337,6 +350,8 @@ fn stale_invalid_and_foreign_measurements_cannot_recommend() -> Test {
         let complete = [Some(100); 4];
         let mut snap = snapshot(&grant, wide, Samples::Marginal(&complete), &[], &candidates);
         let original = snap.observation.ok_or("observation")?;
+        let expected = check(POLICY.choose(owner, &snap))?;
+        assert!(matches!(expected, Decision::Recommend(choice) if choice.request.channel == wide));
         snap.observation = Some(Observation {
             end: stamp(899),
             start: stamp(800),
@@ -399,6 +414,9 @@ fn stale_invalid_and_foreign_measurements_cannot_recommend() -> Test {
             check(POLICY.choose(owner, &snap))?,
             Decision::Keep(Keep::Unmeasured)
         );
+        snap.observation = Some(original);
+        assert_eq!(check(POLICY.choose(owner, &snap))?, expected);
+        assert_eq!(check(owner.validate(grant.ticket, true, 1000))?, &grant);
         Ok(())
     })
 }

@@ -57,6 +57,20 @@ fn marginal_bounds_contain_every_two_pattern_joint_history() -> Result<(), Error
                 assert_eq!(exact.lower, exact.upper);
                 assert!(bound.lower <= exact.lower);
                 assert!(bound.upper >= exact.upper);
+                // No transmission can occupy more than the largest
+                // candidate width, or operate while the primary is busy.
+                let primary_clear = u32::from(a & 1 != 0) + u32::from(b & 1 != 0);
+                let maximum = masks
+                    .iter()
+                    .map(|mask| mask.count_ones())
+                    .max()
+                    .unwrap_or(0);
+                assert!(bound.upper <= maximum * primary_clear * 10_000);
+                // Identical patterns imply every marginal is either
+                // always busy or always clear: no joint uncertainty remains.
+                if a == b {
+                    assert_eq!(bound, exact);
+                }
             }
         }
     }
