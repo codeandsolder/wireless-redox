@@ -71,6 +71,10 @@ for reg in 18000 18004 18008 2505c 25060 25068 25074 25098 2509c 2e0b0 2e0b4 280
     printf "%s\n" "$line" | grep -Eq "^$reg: [0-9a-f]{8}$"
     printf "%s\n" "$line"
 done
+printf 'tcsr-provider:\n'
+tcsr=$soc/syscon@1937000
+tr '\000' '\n' < "$tcsr/compatible"
+printf 'reg='; hex "$tcsr/reg"
 printf 'gpio47:\n'
 grep -E "gpio47[[:space:]]*:|pin 47 " /sys/kernel/debug/gpio /sys/kernel/debug/pinctrl/*/pinmux-pins
 printf 'iomem:\n'; cat /proc/iomem
