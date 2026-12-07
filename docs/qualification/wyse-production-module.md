@@ -48,3 +48,18 @@ Exact Wyse x86-64 kernel build remains gated by #353 and
 sccache-deduplicated #1089 (managed standalone Rust host executable link
 fails with unsupported --emit). The ARM64 build does not establish
 x86-64 compatibility or actual hardware boot.
+
+## 7 December stack investigation
+
+Separating shared control-frame qualification and status-credit
+construction reduced the measured maximum from 2224 to 2128 bytes.
+Separating the subsequent RF gate and scheduler admission did not improve
+it further, so those additional annotations were reverted.
+The remaining oversized frame is Datapath::enqueue_control, in the
+station adapter owned by #360. This issue is checkpointed rather than
+published until the 2048-byte stack gate passes. No stack-limit override.
+
+Focused board-policy, behavior_mcu_boot and lifecycle tests: 22 passed.
+Three control-port dispatch regressions passed; cfg80211 library Clippy
+with warnings denied passed. The native module linked successfully after
+the measured stack reduction, including modpost.
