@@ -62,7 +62,7 @@ fn ring_matches_bounded_reference_for_all_small_capacities() -> Result<(), Strin
                 .record(record(tick))
                 .map_err(|e| format!("{e:?}"))?
                 .get();
-            expected.push_back((sequence, tick));
+            expected.push_back((tick, tick));
             assert_eq!(sequence, tick);
             assert_eq!(
                 recorder.stats(),
@@ -256,11 +256,34 @@ fn every_event_preserves_optional_zero_and_maxima() {
 
 #[test]
 fn canonical_decode_rejects_noncanonical_words() {
-    let record = Record {
-        stream: NonZeroU64::MIN,
-        sequence: NonZeroU64::MIN,
-        sample: record(0),
-    };
+    // Independently constructed valid v1 RX record, rather than asking
+    // the encoder under test which input the decoder should accept.
+    let valid = [
+        1,
+        1,
+        1,
+        1_000_000,
+        0,
+        1,
+        1,
+        3,
+        4,
+        5,
+        0x1_0000_0005,
+        42,
+        0,
+        0,
+        0,
+        0,
+    ];
+    assert_eq!(
+        Record::from_words(valid),
+        Ok(Record {
+            stream: NonZeroU64::MIN,
+            sequence: NonZeroU64::MIN,
+            sample: record(0),
+        })
+    );
     for (index, bad) in [
         (0, 0),
         (1, 0),
@@ -272,7 +295,7 @@ fn canonical_decode_rejects_noncanonical_words() {
         (11, u64::MAX),
         (15, 1),
     ] {
-        let mut words = record.words();
+        let mut words = valid;
         words[index] = bad;
         assert_eq!(Record::from_words(words), Err(Error::Encoding));
     }
@@ -287,14 +310,61 @@ fn binary_export_snapshot_is_canonical_and_includes_tail_loss() -> Result<(), St
             .record(record(tick))
             .map_err(|e| format!("{e:?}"))?;
     }
+    let expected_snapshot = Export::Snapshot {
+        stream: NonZeroU64::MIN,
+        stats: Stats {
+            recorded: 4,
+            overwritten: 3,
+            drained: 0,
+            retained: 1,
+        },
+    };
+    let expected_observation = Export::Record(Record {
+        stream: NonZeroU64::MIN,
+        sequence: NonZeroU64::new(4).ok_or("sequence")?,
+        sample: record(4),
+    });
+    let snapshot_words = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1_0000_0000, 4, 3, 0, 1, 0];
+    let observation_words = [
+        1,
+        4,
+        1,
+        1_000_000,
+        4,
+        1,
+        1,
+        3,
+        4,
+        5,
+        0x1_0000_0005,
+        42,
+        0,
+        0,
+        0,
+        0,
+    ];
     let snapshot = recorder.snapshot();
-    let binary = snapshot.encode_le().map_err(|e| format!("{e:?}"))?;
-    assert_eq!(binary.len(), ENCODED_LEN);
-    assert_eq!(Export::from_le_bytes(&binary), Ok(snapshot));
-    let observation = Export::Record(recorder.pop().ok_or("missing retained observation")?);
-    let bytes = observation.encode_le().map_err(|e| format!("{e:?}"))?;
-    assert_eq!(Export::from_le_bytes(&bytes), Ok(observation));
-    let mut invalid = binary;
+    assert_eq!(snapshot, expected_snapshot);
+    assert_eq!(
+        Export::Record(recorder.pop().ok_or("missing retained observation")?),
+        expected_observation
+    );
+    for (expected, words) in [
+        (expected_snapshot, snapshot_words),
+        (expected_observation, observation_words),
+    ] {
+        let bytes: [u8; ENCODED_LEN] = words
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<_>>()
+            .try_into()
+            .map_err(|_| "frame length")?;
+        assert_eq!(expected.encode_le(), Ok(bytes));
+        assert_eq!(Export::from_le_bytes(&bytes), Ok(expected));
+    }
+    let mut invalid = expected_snapshot
+        .encode_le()
+        .map_err(|e| format!("{e:?}"))?;
     invalid[16] = 1; // reserved word on loss snapshots
     assert_eq!(Export::from_le_bytes(&invalid), Err(Error::Encoding));
     let impossible = Export::Snapshot {
