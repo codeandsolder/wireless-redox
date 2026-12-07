@@ -308,6 +308,15 @@ pub trait Policy {
     fn supports(&self, wiphy: Option<WiphyId>, command: u8) -> bool;
     /// Limits obtained from the exact published profile.
     fn limits(&self, wiphy: WiphyId) -> Limits<'_>;
+    /// Optional actual available TX/RX antenna masks. Unknown hardware
+    /// capability is not advertised as a fabricated mask.
+    fn antenna_masks(&self, _: WiphyId) -> Option<replies::AntennaMasks> {
+        None
+    }
+    /// Actual qualified metadata for the exact physical member.
+    fn radio_details(&self, _: WiphyId, _: inventory::Physical) -> replies::RadioDetails {
+        replies::RadioDetails::default()
+    }
     /// Connection facts derived from the existing station owner.
     fn interface_state(&self, interface: InterfaceId) -> InterfaceState;
     /// AP phase derived from its existing lifecycle owner.

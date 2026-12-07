@@ -3,7 +3,7 @@
 //! destination namespace, sequence number and multipart flags.
 use super::{Error, Limits, Policy, Result, Socket};
 use crate::{
-    inventory::{InterfaceView, Namespace, ProfileSource, WiphyId, capability::Combination},
+    inventory::{InterfaceView, Namespace, ProfileSource, WiphyId},
     nl80211::{Attributes, Error as WireError, Multicast, uapi as u},
     regulatory::{ChannelDef, Width},
 };
@@ -546,54 +546,10 @@ fn roles(attrs: &mut Attributes<'_>, kind: u16, mask: u16) -> core::result::Resu
         Ok(())
     })
 }
-fn combinations(
-    attrs: &mut Attributes<'_>,
-    list: &[Combination],
-) -> core::result::Result<(), WireError> {
-    attrs.nest(u::NL80211_ATTR_INTERFACE_COMBINATIONS, |all| {
-        for (i, c) in list.iter().enumerate() {
-            all.nest(
-                u16::try_from(i + 1).map_err(|_| WireError::AttributeLength)?,
-                |a| {
-                    a.nest(u::NL80211_IFACE_COMB_LIMITS, |limits| {
-                        for (i, l) in c.limits.as_slice().iter().enumerate() {
-                            limits.nest(
-                                u16::try_from(i + 1).map_err(|_| WireError::AttributeLength)?,
-                                |entry| {
-                                    entry.u32(u::NL80211_IFACE_LIMIT_MAX, u32::from(l.max))?;
-                                    roles(entry, u::NL80211_IFACE_LIMIT_TYPES, l.roles)
-                                },
-                            )?;
-                        }
-                        Ok(())
-                    })?;
-                    a.u32(u::NL80211_IFACE_COMB_MAXNUM, u32::from(c.max_interfaces))?;
-                    if c.beacon_infra_match {
-                        a.flag(u::NL80211_IFACE_COMB_STA_AP_BI_MATCH)?;
-                    }
-                    a.u32(u::NL80211_IFACE_COMB_NUM_CHANNELS, c.max_channels)?;
-                    if c.radar_widths != 0 {
-                        a.u32(
-                            u::NL80211_IFACE_COMB_RADAR_DETECT_WIDTHS,
-                            u32::from(c.radar_widths),
-                        )?;
-                    }
-                    if c.radar_regions != 0 {
-                        a.u32(
-                            u::NL80211_IFACE_COMB_RADAR_DETECT_REGIONS,
-                            u32::from(c.radar_regions),
-                        )?;
-                    }
-                    if c.beacon_min_gcd != 0 {
-                        a.u32(u::NL80211_IFACE_COMB_BI_MIN_GCD, c.beacon_min_gcd)?;
-                    }
-                    Ok(())
-                },
-            )?;
-        }
-        Ok(())
-    })
-}
+mod radio;
+use radio::combinations;
+pub use radio::{AntennaMasks, RadioDetails, append_radio_topology};
+
 fn band(
     attrs: &mut Attributes<'_>,
     b: Band<'_>,
@@ -694,6 +650,10 @@ impl<P: ProfileSource> Wiphy<'_, P> {
     /// Number of deterministic split records for this immutable snapshot.
     #[must_use = "retain the same section count throughout the dump"]
     pub fn sections(&self) -> usize {
+        self.band_sections() + usize::from(self.profile.radios().count() > 1)
+    }
+
+    fn band_sections(&self) -> usize {
         1 + self
             .bands
             .iter()
@@ -705,6 +665,7 @@ impl<P: ProfileSource> Wiphy<'_, P> {
         &self,
         attrs: &mut Attributes<'_>,
         policy: &impl Policy,
+        split: bool,
     ) -> core::result::Result<(), WireError> {
         let common = self.profile.common().ok_or(WireError::AttributeLength)?;
         attrs.u8(
@@ -734,7 +695,28 @@ impl<P: ProfileSource> Wiphy<'_, P> {
         if common.mlo_roles != 0 {
             attrs.flag(u::NL80211_ATTR_MLO_SUPPORT)?;
         }
-        combinations(attrs, self.profile.combinations())?;
+        if let Some(masks) = policy.antenna_masks(self.id) {
+            attrs.u32(u::NL80211_ATTR_WIPHY_ANTENNA_AVAIL_TX, masks.tx)?;
+            attrs.u32(u::NL80211_ATTR_WIPHY_ANTENNA_AVAIL_RX, masks.rx)?;
+        }
+        // Original C legacy IFACE_COMBINATIONS describes the first radio
+        // when there is explicit radio topology, not the aggregate.
+        let legacy = if self.profile.radios().count() > 1 {
+            self.profile
+                .radios()
+                .next()
+                .ok_or(WireError::AttributeLength)?
+                .combinations
+        } else {
+            self.profile.combinations()
+        };
+        combinations(
+            attrs,
+            u::NL80211_ATTR_INTERFACE_COMBINATIONS,
+            legacy,
+            split,
+            0,
+        )?;
         attrs.nest(u::NL80211_ATTR_SUPPORTED_COMMANDS, |a| {
             let mut n = 1u16;
             for command in 1..=u8::MAX {
@@ -766,7 +748,7 @@ impl<P: ProfileSource> Wiphy<'_, P> {
             attrs.string(u::NL80211_ATTR_WIPHY_NAME, self.name)?;
             attrs.u32(u::NL80211_ATTR_GENERATION, self.generation)?;
             if section.is_none() || section == Some(0) {
-                self.base(attrs, policy)?;
+                self.base(attrs, policy, section.is_some())?;
             }
             match section {
                 None => attrs.nest(u::NL80211_ATTR_WIPHY_BANDS, |bands| {
@@ -777,6 +759,11 @@ impl<P: ProfileSource> Wiphy<'_, P> {
                     }
                     Ok(())
                 })?,
+                Some(i) if i == self.band_sections() => {
+                    append_radio_topology(attrs, self.profile, |physical| {
+                        policy.radio_details(self.id, physical)
+                    })?;
+                }
                 Some(i) if i > 0 => {
                     let mut index = i - 1;
                     for &b in self.bands {
