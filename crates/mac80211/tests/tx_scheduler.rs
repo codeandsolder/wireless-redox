@@ -105,6 +105,90 @@ fn cancel<P: Debug>(
 }
 
 #[test]
+fn original_packet_priority_matches_reference_precedence_and_all_dscp() -> Result<(), String> {
+    use wireless_ieee80211::scatter::Span;
+    use wireless_mac80211::tx_scheduler::{PriorityInput, QosMap};
+    let expected = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 2, 3, 2, 3, 2, 3, 2, 4, 3, 4, 3, 4, 3,
+        4, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 5, 6, 5, 7, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7,
+        7, 7, 7, 7,
+    ];
+    let mut map = [255; 20];
+    map[..4].copy_from_slice(&[46, 1, 46, 2]);
+    map[4 + 2 * 3..4 + 2 * 4].copy_from_slice(&[0, 63]);
+    let map = QosMap::new(&map).ok_or("map")?;
+    for (dscp, expected) in (0u8..64).zip(expected) {
+        for ecn in 0..4 {
+            let tc = (dscp << 2) | ecn;
+            let mut ipv4 = [0; 20];
+            ipv4[0] = 0x45;
+            ipv4[1] = tc;
+            let mut ipv6 = [0; 40];
+            ipv6[0] = 0x60 | tc >> 4;
+            ipv6[1] = tc << 4;
+            let chunks = [&ipv6[..1], &ipv6[1..7], &ipv6[7..]];
+            let a = PriorityInput::capture(0, Some(0), 0x0800, Span::linear(&ipv4));
+            let b = PriorityInput::capture(0, None, 0x86dd, check(Span::new(&chunks))?);
+            assert_eq!(a, PriorityInput::Dscp(dscp));
+            assert_eq!(a, b);
+            assert_eq!(a.classify(None).get(), expected);
+            assert_eq!(a.classify(Some(map)).get(), if dscp == 46 { 1 } else { 3 });
+            for pcp in 1..8 {
+                assert_eq!(
+                    PriorityInput::capture(0, Some(pcp), 0x0800, Span::linear(&ipv4))
+                        .classify(Some(map))
+                        .get(),
+                    pcp
+                );
+                for direct in 0..8 {
+                    assert_eq!(
+                        PriorityInput::capture(
+                            256 + u32::from(direct),
+                            Some(pcp),
+                            0x0800,
+                            Span::linear(&ipv4)
+                        )
+                        .classify(Some(map))
+                        .get(),
+                        direct
+                    );
+                }
+            }
+        }
+    }
+    for tc in 0..8 {
+        let label = [0, 0, tc << 1, 0];
+        for protocol in [0x8847, 0x8848] {
+            assert_eq!(
+                PriorityInput::capture(0, None, protocol, Span::linear(&label))
+                    .classify(Some(map))
+                    .get(),
+                tc
+            );
+        }
+    }
+    for protocol in [0x0800, 0x86dd, 0x8847, 0x8848, 0x0806] {
+        assert_eq!(
+            PriorityInput::capture(0, None, protocol, Span::linear(&[0; 3])),
+            PriorityInput::Default
+        );
+    }
+    assert_eq!(
+        PriorityInput::capture(0, None, 0x8917, Span::linear(&[]))
+            .classify(Some(map))
+            .get(),
+        7
+    );
+    assert!(QosMap::new(&[0; 15]).is_none());
+    assert!(QosMap::new(&[0; 17]).is_none());
+    assert!(QosMap::new(&[0; 60]).is_none());
+    let mut invalid = [0; 18];
+    invalid[1] = 8;
+    assert!(QosMap::new(&invalid).is_none());
+    Ok(())
+}
+
+#[test]
 fn classification_and_aql_boundaries() -> Result<(), String> {
     let map = [
         Ac::BestEffort,
@@ -337,6 +421,85 @@ fn close_retain_published_owners_and_reject_other_epochs() -> Result<(), String>
         assert_eq!(scheduler.queue_state(q), Err(Error::Stale));
         assert_eq!(scheduler.airtime(owner, Ac::Voice), Err(Error::Stale));
         Ok(())
+    })
+}
+
+#[test]
+fn yielding_a_selected_head_preserves_fair_round_progress() -> Result<(), String> {
+    with_scheduler(51, |scheduler| {
+        let a = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let b = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let aq = queue(scheduler, a, 0, 0)?;
+        let bq = queue(scheduler, b, 0, 3)?;
+        check(scheduler.enqueue(bq, 20, 1))?;
+        check(scheduler.enqueue(aq, 10, 1))?;
+        check(scheduler.enqueue(aq, 11, 1))?;
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(aq));
+        // A rejected RF/MLME head must not stop this entire AC round.
+        check(scheduler.yield_queue(aq, 2))?;
+        assert_eq!(check(scheduler.queue_state(aq))?.queued, 2);
+        assert_eq!(scheduler.yield_queue(aq, 2), Err(Error::Busy));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(bq));
+        let packet = check(scheduler.reserve(bq, |_| 32))?;
+        assert_eq!(cancel(scheduler, packet, Cancel::Return, 3)?, Some(20));
+        check(scheduler.yield_queue(bq, 3))?;
+        assert_eq!(next(scheduler, Ac::BestEffort)?, None);
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(aq));
+        let packet = check(scheduler.reserve(aq, |_| 32))?;
+        assert_eq!(cancel(scheduler, packet, Cancel::Return, 4)?, Some(10));
+        check(scheduler.yield_queue(aq, 4))?;
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(aq));
+        let packet = check(scheduler.reserve(aq, |_| 32))?;
+        assert_eq!(cancel(scheduler, packet, Cancel::Return, 5)?, Some(11));
+        check(scheduler.yield_queue(aq, 5))?;
+        assert_eq!(scheduler.total_pending_us(), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn yielding_round_retries_unserved_deficit_behind_served_head() -> Result<(), String> {
+    with_scheduler(52, |scheduler| {
+        let a = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let b = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let aq = queue(scheduler, a, 0, 0)?;
+        let bq = queue(scheduler, b, 0, 3)?;
+        check(scheduler.enqueue(bq, 20, 1))?;
+        check(scheduler.enqueue(aq, 10, 1))?;
+        check(scheduler.record_airtime(b, Ac::BestEffort, 500, 0, 2))?;
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(
+            check(scheduler.next_yielding_queue(Ac::BestEffort))?,
+            Selection::Ready(aq)
+        );
+        check(scheduler.yield_queue(aq, 2))?;
+        // b rotates behind the served a, but the round still needs debt
+        // replenishment rather than reporting all eligible work blocked.
+        assert_eq!(
+            check(scheduler.next_yielding_queue(Ac::BestEffort))?,
+            Selection::Retry
+        );
+        for _ in 0..8 {
+            match check(scheduler.next_yielding_queue(Ac::BestEffort))? {
+                Selection::Ready(id) => {
+                    assert_eq!(id, bq);
+                    let packet = check(scheduler.reserve(bq, |_| 32))?;
+                    assert_eq!(cancel(scheduler, packet, Cancel::Return, 3)?, Some(20));
+                    check(scheduler.yield_queue(bq, 3))?;
+                    assert_eq!(
+                        check(scheduler.next_yielding_queue(Ac::BestEffort))?,
+                        Selection::Blocked
+                    );
+                    return Ok(());
+                }
+                Selection::Retry => {}
+                Selection::Blocked => return Err("unserved deficit was stranded".into()),
+            }
+        }
+        Err("deficit did not replenish".into())
     })
 }
 
@@ -672,6 +835,54 @@ fn checked_publication_rollback_and_terminal_credit() -> Result<(), String> {
         );
         assert_eq!(check(scheduler.airtime(owner, Ac::BestEffort))?.tx_us, 0);
         assert_eq!(packet.as_ptr(), address);
+        check(scheduler.retire_queue(q))?;
+        check(scheduler.retire_owner(owner))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn fenced_retirement_discharges_private_rolled_back_and_armed_owners() -> Result<(), String> {
+    with_scheduler(11, |scheduler| {
+        let owner = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let q = queue(scheduler, owner, 0, 0)?;
+        for packet in 0..4 {
+            check(scheduler.enqueue(q, packet, 100))?;
+        }
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(q));
+        let (_, private) = check(scheduler.reserve(q, |_| 32))?.into_parts();
+        let (_, rolled) = check(scheduler.reserve(q, |_| 32))?.into_parts();
+        let (_, active) = check(scheduler.reserve(q, |_| 32))?.into_parts();
+        let (_, retried) = check(scheduler.reserve(q, |_| 32))?.into_parts();
+        let private = check(scheduler.prepare_publication(private))?;
+        let rolled = check(scheduler.prepare_publication(rolled))?;
+        let active = check(scheduler.prepare_publication(active))?;
+        let prior = check(scheduler.prepare_publication(retried))?;
+        check(scheduler.arm_batch(&[rolled, active, prior]))?;
+        check(scheduler.rollback_unpublished(rolled))?;
+        check(scheduler.rollback_unpublished(prior))?;
+        let current = check(scheduler.prepare_publication(retried))?;
+        check(scheduler.arm(current))?;
+        check(scheduler.close_owner(owner))?;
+        check(scheduler.return_queue(q, 101))?;
+        assert_eq!(scheduler.total_pending_us(), 128);
+        assert_eq!(scheduler.discard_after_fence(prior), Err(Error::Stale));
+        assert_eq!(scheduler.discard_unpublished(active), Err(Error::Busy));
+        assert_eq!(scheduler.total_pending_us(), 128);
+        check(scheduler.discard_unpublished(private))?;
+        assert_eq!(scheduler.discard_after_fence(private), Err(Error::Stale));
+        assert_eq!(scheduler.total_pending_us(), 96);
+        for (receipt, pending) in [rolled, active, current].into_iter().zip([64, 32, 0]) {
+            check(scheduler.discard_after_fence(receipt))?;
+            assert_eq!(scheduler.discard_after_fence(receipt), Err(Error::Stale));
+            assert_eq!(
+                scheduler.complete(receipt, Completion::Unmeasured, 102),
+                Err(Error::Stale)
+            );
+            assert_eq!(scheduler.total_pending_us(), pending);
+        }
+        assert_eq!(check(scheduler.airtime(owner, Ac::BestEffort))?.tx_us, 0);
         check(scheduler.retire_queue(q))?;
         check(scheduler.retire_owner(owner))?;
         Ok(())

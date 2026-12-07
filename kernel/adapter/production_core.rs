@@ -18,7 +18,7 @@ use core::{
 use kernel::{
     alloc::{KBox, flags::GFP_KERNEL},
     prelude::*,
-    sync::{Arc, Mutex},
+    sync::{Arc, CondVar, Mutex},
     time::{ClockSource, Monotonic, NSEC_PER_MSEC},
 };
 use wireless_cfg80211::{
@@ -80,6 +80,7 @@ type Shared<P, F, G> = Arc<Mutex<State<P, F, G>>>;
 /// lifetime guard. No independent per-device registration is permitted.
 pub(crate) struct Core<P, F, G> {
     state: Shared<P, F, G>,
+    commands_changed: Arc<CondVar>,
     class: Arc<native_wiphy::Class>,
     reply_bytes: usize,
 }
@@ -88,9 +89,146 @@ impl<P, F, G> Clone for Core<P, F, G> {
     fn clone(&self) -> Self {
         Self {
             state: self.state.clone(),
+            commands_changed: self.commands_changed.clone(),
             class: self.class.clone(),
             reply_bytes: self.reply_bytes,
         }
+    }
+}
+
+/// Original device publication transaction. This is a linear platform
+/// owner, not another logical inventory. The shared Core retains the
+/// actual profile and frontend through both producer and physical drainage.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DevicePhase {
+    Reserved,
+    Projected,
+    Live,
+    PrivateClosing,
+    Closing,
+    Retired,
+}
+
+pub(crate) struct DeviceRegistration<P: ProfileSource, F, G> {
+    core: Core<P, F, G>,
+    id: WiphyId,
+    phase: DevicePhase,
+}
+
+impl<P: ProfileSource, F, G> DeviceRegistration<P, F, G> {
+    /// Reserve the original shared identity before any Linux registration.
+    /// On failure, return both original owners unchanged.
+    #[inline(never)]
+    pub(crate) fn reserve(
+        core: &Core<P, F, G>,
+        net: &genl::Net,
+        profile: P,
+        frontend: F,
+    ) -> core::result::Result<Self, (dispatch::Error, P, F)> {
+        let id = core.reserve(net, profile, frontend)?;
+        Ok(Self {
+            core: core.clone(),
+            id,
+            phase: DevicePhase::Reserved,
+        })
+    }
+
+    pub(crate) const fn id(&self) -> WiphyId {
+        self.id
+    }
+
+    /// Initialize callback routing with this original ID while hidden.
+    pub(crate) fn preparing<T>(&self, prepare: impl FnOnce(&mut F) -> T) -> dispatch::Result<T> {
+        if self.phase != DevicePhase::Reserved {
+            return Err(dispatch::Error::BUSY);
+        }
+        self.core.preparing(self.id, prepare)
+    }
+
+    /// Project the original device into Linux before logical publication.
+    /// Retain the reservation on every failure, for explicit fenced
+    /// rollback. A successful projection is not a second reservation.
+    ///
+    /// # Safety
+    /// Parent is the original live physical device retained through removal.
+    /// No RTNL, Port or shared Core lock is held across registration.
+    pub(crate) unsafe fn attach(
+        &mut self,
+        net: &genl::Net,
+        parent: NonNull<c_void>,
+        name: Option<&[u8]>,
+        addresses: native_wiphy::Addresses<'_>,
+    ) -> dispatch::Result<()> {
+        if self.phase != DevicePhase::Reserved {
+            return Err(dispatch::Error::BUSY);
+        }
+        // SAFETY: the original platform owner supplies and retains parent.
+        unsafe {
+            self.core
+                .attach_wiphy(self.id, net, parent, name, addresses)
+        }?;
+        self.phase = DevicePhase::Projected;
+        Ok(())
+    }
+
+    /// Expose the exact registered profile. All callback routes and private
+    /// owners must already exist; no physical operation is executed here.
+    pub(crate) fn publish(&mut self) -> dispatch::Result<()> {
+        if self.phase != DevicePhase::Projected {
+            return Err(dispatch::Error::BUSY);
+        }
+        self.core.publish(self.id)?;
+        self.phase = DevicePhase::Live;
+        Ok(())
+    }
+}
+
+impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> DeviceRegistration<P, F, G> {
+    /// Close shared admission while retaining the actual frontend and
+    /// physical projection. Private preparation stays hidden and cannot
+    /// subsequently publish. The caller separately joins upper producers.
+    pub(crate) fn close(&mut self) -> dispatch::Result<()> {
+        match self.phase {
+            DevicePhase::Live => {
+                self.core.close(self.id)?;
+                self.phase = DevicePhase::Closing;
+            }
+            DevicePhase::Reserved | DevicePhase::Projected => {
+                self.phase = DevicePhase::PrivateClosing;
+            }
+            DevicePhase::PrivateClosing | DevicePhase::Closing | DevicePhase::Retired => {}
+        }
+        Ok(())
+    }
+
+    /// Join original accepted commands after logical closure and before
+    /// the PCI owner begins the native graph's physical retirement.
+    pub(crate) fn join_commands(&self) -> dispatch::Result<()> {
+        match self.phase {
+            DevicePhase::PrivateClosing | DevicePhase::Closing => self.core.join_commands(self.id),
+            DevicePhase::Retired => Ok(()),
+            _ => Err(dispatch::Error::BUSY),
+        }
+    }
+
+    /// Join the original profile/frontend after the actual physical and
+    /// upper drains. A failed operation retains the exact phase and ID;
+    /// a subsequent call retries only this boundary. Never retire by Drop.
+    ///
+    /// # Safety
+    /// All original upper producers and native hardware callbacks have
+    /// joined, including partially prepared owners. No parent resources may
+    /// be released until the original projection has been detached.
+    #[inline(never)]
+    pub(crate) unsafe fn finish(&mut self) -> dispatch::Result<Option<(P, F)>> {
+        let owners = match self.phase {
+            DevicePhase::PrivateClosing => self.core.cancel(self.id)?,
+            DevicePhase::Closing => self.core.retire(self.id)?,
+            DevicePhase::Retired => return Ok(None),
+            _ => return Err(dispatch::Error::BUSY),
+        };
+        self.phase = DevicePhase::Retired;
+        Ok(Some(owners))
     }
 }
 
@@ -121,6 +259,7 @@ fn fallback(net: &genl::Net, namespace: Namespace, ifindex: NonZeroU32) -> Disco
 }
 
 impl<P: ProfileSource, F, G> Core<P, F, G> {
+    #[inline(never)]
     fn new(global: G, capacity: Capacities) -> Result<Self> {
         if capacity.reply_bytes < 512 {
             return Err(EINVAL);
@@ -143,6 +282,10 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         Ok(Self {
             state: Arc::pin_init(
                 kernel::new_mutex!(state, "wireless-production-core"),
+                GFP_KERNEL,
+            )?,
+            commands_changed: Arc::pin_init(
+                kernel::new_condvar!("wireless-command-join"),
                 GFP_KERNEL,
             )?,
             class: native_wiphy::Class::register()?,
@@ -177,6 +320,16 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
     ) -> dispatch::Result<T> {
         let mut state = self.state.lock();
         Ok(operation(state.router.preparing(id)?))
+    }
+
+    /// Lifecycle-only inspection also permits the original private owner.
+    /// No dispatch, hardware operation or terminal receipt is admitted.
+    pub(crate) fn inspect_retained<T>(
+        &self,
+        id: WiphyId,
+        inspect: impl FnOnce(&mut F, native::Phase) -> T,
+    ) -> dispatch::Result<T> {
+        self.state.lock().router.inspect_retained(id, inspect)
     }
 
     pub(crate) fn publish(&self, id: WiphyId) -> dispatch::Result<()> {
@@ -229,6 +382,20 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         router.with_live(&mut inventory.registry(), id, operation)
     }
 
+    /// Reject new packet ownership without consuming it on failed routing.
+    pub(crate) fn live_owned<O, T>(
+        &self,
+        id: WiphyId,
+        owner: O,
+        operation: impl FnOnce(&mut F, &mut Registry<'_, P>, O) -> T,
+    ) -> core::result::Result<T, (dispatch::Error, O)> {
+        let mut state = self.state.lock();
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        router.with_live_owned(&mut inventory.registry(), id, owner, operation)
+    }
+
     /// Completion ingress may join original closed owners; validate their
     /// actual native tickets before applying any completion.
     pub(crate) fn terminal<T>(
@@ -241,6 +408,21 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
             inventory, router, ..
         } = &mut *state;
         router.with_terminal(&mut inventory.registry(), id, operation)
+    }
+
+    /// Terminal routing that preserves an original native owner even when
+    /// the device lookup rejects it before invoking the callback.
+    pub(crate) fn terminal_owned<O, T>(
+        &self,
+        id: WiphyId,
+        owner: O,
+        operation: impl FnOnce(&mut F, &mut Registry<'_, P>, O) -> T,
+    ) -> core::result::Result<T, (dispatch::Error, O)> {
+        let mut state = self.state.lock();
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        router.with_terminal_owned(&mut inventory.registry(), id, owner, operation)
     }
 
     /// Deliver an event from its original native owner. Allocation is before
@@ -256,6 +438,7 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         phase: native::EventPhase,
         publisher: genl::Publisher,
         net: Option<&genl::Net>,
+        minimum_bytes: usize,
         prepare: impl FnOnce(
             &mut F,
             &mut Registry<'_, P>,
@@ -263,11 +446,14 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         ) -> dispatch::Result<(replies::Event, R)>,
         finish: impl FnOnce(&mut F, &mut Registry<'_, P>, R, dispatch::Result<()>) -> T,
     ) -> core::result::Result<T, NotificationError<R>> {
-        let mut output = self.output().map_err(|_| NotificationError {
-            error: dispatch::Error::NO_MEMORY,
-            retained: None,
-            delivery: None,
-        })?;
+        let mut output =
+            Arena::allocate(self.reply_bytes.max(minimum_bytes), || 0).map_err(|_| {
+                NotificationError {
+                    error: dispatch::Error::NO_MEMORY,
+                    retained: None,
+                    delivery: None,
+                }
+            })?;
         let work = {
             let mut state = self.state.lock();
             let State {
@@ -332,6 +518,19 @@ impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> Core<P, F, G> {
             inventory, router, ..
         } = &mut *state;
         router.close::<P, genl::RequestBuffer>(&mut inventory.registry(), id)
+    }
+
+    /// Join exactly the original accepted commands after frontend close.
+    /// Call outside Port, RTNL, Core and hardware callback serialization.
+    /// This wait releases Core so the actual completion can rejoin. It
+    /// deliberately does not wait on terminal events before the native
+    /// physical drain which may be responsible for producing them.
+    pub(crate) fn join_commands(&self, id: WiphyId) -> dispatch::Result<()> {
+        let mut state = self.state.lock();
+        while state.router.commands_pending(id)? {
+            self.commands_changed.wait(&mut state);
+        }
+        Ok(())
     }
 
     pub(crate) fn retire(&self, id: WiphyId) -> dispatch::Result<(P, F)> {
@@ -559,12 +758,16 @@ where
                     let State {
                         inventory, router, ..
                     } = &mut *state;
-                    router.complete::<P, genl::RequestBuffer>(
+                    let response = router.complete::<P, genl::RequestBuffer>(
                         &mut inventory.registry(),
                         work.ticket,
                         &mut result,
                         genl::standalone_encoding(&mut output),
-                    )
+                    );
+                    // Wake after the exact flight is released, with the
+                    // same serialization used by join_commands.
+                    self.core.commands_changed.notify_all();
+                    response
                 };
                 drop(result);
                 response?
@@ -642,6 +845,7 @@ where
     G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
     F::Work: Execute<Completion = F::Completion>,
 {
+    #[inline(never)]
     pub(crate) fn register(global: G, capacity: Capacities) -> Result<Self> {
         let core = Core::new(global, capacity)?;
         let family = genl::Registered::register(KBox::new(Handler { core }, GFP_KERNEL)?)?;

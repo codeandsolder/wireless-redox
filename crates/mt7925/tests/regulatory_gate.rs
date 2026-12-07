@@ -38,23 +38,23 @@ fn old_revisions_never_reopen() -> Result<(), &'static str> {
 fn queue_retains_only_the_latest_snapshot_including_failure() -> Result<(), &'static str> {
     let gate = Gate::new(EPOCH);
     let mut latest = Latest::<Result<u8, u8>>::new();
-    latest.invalidate(&gate, gate.revoke());
-    assert!(latest.submit(&gate, Ok(1)));
+    let first_ticket = latest.revoke(&gate).ok_or("first revision")?;
+    assert!(latest.submit(&gate, first_ticket, Ok(1)));
     let first = latest.take(&gate).ok_or("first snapshot")?;
-    latest.invalidate(&gate, gate.revoke());
+    let second_ticket = latest.revoke(&gate).ok_or("second revision")?;
     assert!(!latest.retry(&gate, first));
-    assert!(latest.submit(&gate, Err(2)));
+    assert!(latest.submit(&gate, second_ticket, Err(2)));
     let second = latest.take(&gate).ok_or("failed snapshot")?;
     assert_eq!(second.value, Err(2));
     assert!(latest.retry(&gate, second));
-    latest.invalidate(&gate, gate.revoke());
-    assert!(latest.submit(&gate, Ok(3)));
+    let third_ticket = latest.revoke(&gate).ok_or("third revision")?;
+    assert!(latest.submit(&gate, third_ticket, Ok(3)));
     let third = latest.take(&gate).ok_or("latest snapshot")?;
     assert_eq!(third.value, Ok(3));
     latest.close(&gate);
     assert!(!gate.publish(third.ticket));
     assert!(!latest.retry(&gate, third));
-    assert!(!latest.submit(&gate, Ok(4)));
+    assert!(!latest.submit(&gate, third_ticket, Ok(4)));
     Ok(())
 }
 
@@ -105,5 +105,22 @@ fn tickets_are_epoch_scoped() -> Result<(), &'static str> {
     assert!(!b.publish(ta));
     assert!(b.publish(tb));
     assert!(!b.current(ta));
+    Ok(())
+}
+
+#[test]
+fn out_of_order_snapshot_delivery_cannot_steal_newer_revision() -> Result<(), &'static str> {
+    let gate = Gate::new(EPOCH);
+    let mut latest = Latest::<Result<u8, u8>>::new();
+    let old = latest.revoke(&gate).ok_or("old revision")?;
+    let new = latest.revoke(&gate).ok_or("new revision")?;
+    assert!(!latest.submit(&gate, old, Ok(1)));
+    assert!(latest.take(&gate).is_none());
+    assert!(latest.submit(&gate, new, Err(2)));
+    assert!(!latest.submit(&gate, old, Ok(3)));
+    let snapshot = latest.take(&gate).ok_or("new snapshot")?;
+    assert_eq!(snapshot.ticket, new);
+    assert_eq!(snapshot.value, Err(2));
+    assert!(!latest.submit(&gate, new, Ok(4)));
     Ok(())
 }

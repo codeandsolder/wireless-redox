@@ -221,3 +221,13 @@ pub const fn comeback_ms(tu: u32) -> u64 {
 pub const fn reached(now: u64, deadline: u64) -> bool {
     now.wrapping_sub(deadline) < (1u64 << 63)
 }
+
+/// Milliseconds until an original wrapping MLME deadline (zero when due).
+#[must_use = "schedule the earliest original deadline without polling"]
+pub const fn remaining_ms(now: u64, deadline: u64) -> u64 {
+    if reached(now, deadline) {
+        0
+    } else {
+        deadline.wrapping_sub(now)
+    }
+}

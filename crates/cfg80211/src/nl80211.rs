@@ -57,6 +57,8 @@ pub enum Error {
     ShortOutput,
     /// Attribute length cannot be represented in the wire header.
     AttributeLength,
+    /// Original payload could not be read in full.
+    Payload,
 }
 
 const fn aligned(length: usize) -> usize {
@@ -153,6 +155,19 @@ impl<'a> Attributes<'a> {
             output = tail;
         }
         Ok(())
+    }
+
+    /// Fill one attribute directly from the original packet owner.
+    /// A failed read does not commit the attribute.
+    /// # Errors
+    /// Invalid wire length, insufficient storage, or payload read failure.
+    pub fn push_filled(
+        &mut self,
+        kind: u16,
+        length: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.transaction(|attrs| fill(attrs.reserve(kind, length)?))
     }
 
     /// Append a presence flag.

@@ -271,6 +271,23 @@ pub fn auth_frame<'a>(
     auth_frame_parts(target, auth, &[], dst)
 }
 
+/// Exact allocation extent of a complete authentication frame.
+/// # Errors
+/// Invalid authentication data or unrepresentable extent.
+pub fn auth_frame_length(
+    target: &super::topology::Target,
+    auth: Auth<'_>,
+    ies: &[u8],
+) -> Result<usize, Error> {
+    auth.encapsulated()?;
+    let append = target.mld() && !auth.has_multi_link() && !has_multi_link(ies);
+    30usize
+        .checked_add(auth.data.len())
+        .and_then(|n| n.checked_add(ies.len()))
+        .and_then(|n| n.checked_add(if append { 12 } else { 0 }))
+        .ok_or(Error::Capacity)
+}
+
 /// Construct authentication directly from separate original data and IEs.
 ///
 /// The input portions are copied once, into the final frame owner. A
@@ -283,13 +300,8 @@ pub fn auth_frame_parts<'a>(
     ies: &[u8],
     dst: &'a mut [u8],
 ) -> Result<&'a mut [u8], Error> {
-    auth.encapsulated()?;
     let append = target.mld() && !auth.has_multi_link() && !has_multi_link(ies);
-    let length = 30usize
-        .checked_add(auth.data.len())
-        .and_then(|n| n.checked_add(ies.len()))
-        .and_then(|n| n.checked_add(if append { 12 } else { 0 }))
-        .ok_or(Error::Capacity)?;
+    let length = auth_frame_length(target, auth, ies)?;
     let frame = dst.get_mut(..length).ok_or(Error::Capacity)?;
     let (header, body) = frame.split_at_mut(24);
     let used = auth.write(body)?.len();

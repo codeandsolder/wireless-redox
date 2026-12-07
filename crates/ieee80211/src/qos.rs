@@ -6,6 +6,11 @@
 pub struct Tid(u8);
 
 impl Tid {
+    /// The ordinary best-effort traffic identifier.
+    pub const ZERO: Self = Self(0);
+    /// Network-control priority used by the shared traffic classifier.
+    pub const NETWORK_CONTROL: Self = Self(7);
+
     /// Construct a TID only when it fits the four-bit field.
     #[must_use = "validate the TID before using it as a traffic-domain identifier"]
     pub const fn new(value: u8) -> Option<Self> {

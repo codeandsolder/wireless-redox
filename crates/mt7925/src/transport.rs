@@ -84,6 +84,85 @@ pub trait Link {
     fn flush_firmware(&mut self, deadline_ms: u64) -> Result<(), Self::Error>;
 }
 
+/// One-shot invocation of the actual staged hardware publication.
+///
+/// The
+/// admission callback may hold its original shared lock across `commit()`,
+/// but receives neither DMA owners nor the subsequent firmware waiter.
+pub struct Doorbell<'a> {
+    action: Option<&'a mut dyn FnMut()>,
+}
+
+impl core::fmt::Debug for Doorbell<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Doorbell")
+            .field("pending", &self.action.is_some())
+            .finish()
+    }
+}
+
+impl<'a> Doorbell<'a> {
+    pub(crate) fn new(action: &'a mut dyn FnMut()) -> Self {
+        Self {
+            action: Some(action),
+        }
+    }
+
+    /// Publish once under the original admission lock. A second invocation
+    /// does nothing. The link retains the exact backend result independently
+    /// of the caller's admission result.
+    pub fn commit(&mut self) {
+        if let Some(action) = self.action.take() {
+            action();
+        }
+    }
+
+    /// Compose an independent final precondition with an outer admission
+    /// lock. Evaluate the precondition *inside* the caller's commit scope,
+    /// not before it waits for that lock. Never publish if it has expired.
+    ///
+    /// # Errors
+    /// The precondition or the outer admission callback rejected entry.
+    pub fn with_precondition<E>(
+        &mut self,
+        check: impl FnOnce() -> Result<(), E>,
+        gate: impl FnOnce(&mut Doorbell<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut check = Some(check);
+        let mut checked = Ok(());
+        let mut action = || {
+            if let Some(check) = check.take() {
+                checked = check();
+                if checked.is_ok() {
+                    self.commit();
+                }
+            }
+        };
+        let admitted = gate(&mut Doorbell::new(&mut action));
+        checked.and(admitted)
+    }
+}
+
+/// Physical link with a staged, guarded producer boundary.
+///
+/// The link stages before taking the shared
+/// admission lock. Implementations invoke the gate at the actual producer
+/// boundary, after mapping, space waits and descriptor construction.
+pub trait GuardedLink: Link {
+    /// Publish with the original admission serialized through the doorbell.
+    /// No response or ring-space wait may run inside the gate.
+    ///
+    /// # Errors
+    /// Exact prepublication rejection or possible hardware visibility.
+    fn publish_guarded(
+        &mut self,
+        ring: RingKind,
+        header: &[u8],
+        payload: &[u8],
+        gate: impl FnOnce(&mut Doorbell<'_>) -> Result<(), Self::Error>,
+    ) -> Result<(), Publication<Self::Error>>;
+}
+
 /// Failure of serialized MCU command transport.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error<E> {
@@ -163,11 +242,12 @@ impl<'a, L: Link> SessionTransport<'a, L> {
             .ok_or(Error::ClockOverflow)
     }
 
-    fn publish(
+    fn publish_using(
         &mut self,
         command: Command,
         reply: Reply,
         payload: &[u8],
+        publish: impl FnOnce(&mut L, RingKind, &[u8], &[u8]) -> Result<(), Publication<L::Error>>,
     ) -> Result<Ticket, Error<L::Error>> {
         let mut header = [0; mcu::LEGACY_HEADER_LEN];
         let ticket = self
@@ -179,10 +259,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         } else {
             RingKind::TxMcu
         };
-        match self
-            .link
-            .publish(ring, &header[..command.header_len()], payload)
-        {
+        match publish(self.link, ring, &header[..command.header_len()], payload) {
             Ok(()) => self.session.published(ticket).map_err(Error::Session)?,
             Err(error) => {
                 match &error {
@@ -201,7 +278,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
     /// # Errors
     /// The command reservation or publication failed.
     pub fn send(&mut self, command: Command, payload: &[u8]) -> Result<(), Error<L::Error>> {
-        self.publish(command, Reply::None, payload)?;
+        self.publish_using(command, Reply::None, payload, L::publish)?;
         Ok(())
     }
 
@@ -216,11 +293,43 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         reply: Reply,
         payload: &[u8],
     ) -> Result<Response<'_>, Error<L::Error>> {
+        self.transact_using(command, reply, payload, L::publish)
+    }
+
+    /// Stage the command, execute its actual producer update under the
+    /// original admission lock, then wait for the firmware outside that lock.
+    ///
+    /// # Errors
+    /// Shared admission refused, publication failed, or actual firmware
+    /// response/transport failed. A definitely unpublished rejection keeps
+    /// the original session usable.
+    pub fn transact_guarded(
+        &mut self,
+        command: Command,
+        reply: Reply,
+        payload: &[u8],
+        gate: impl FnOnce(&mut Doorbell<'_>) -> Result<(), L::Error>,
+    ) -> Result<Response<'_>, Error<L::Error>>
+    where
+        L: GuardedLink,
+    {
+        self.transact_using(command, reply, payload, |link, ring, header, payload| {
+            link.publish_guarded(ring, header, payload, gate)
+        })
+    }
+
+    fn transact_using(
+        &mut self,
+        command: Command,
+        reply: Reply,
+        payload: &[u8],
+        publish: impl FnOnce(&mut L, RingKind, &[u8], &[u8]) -> Result<(), Publication<L::Error>>,
+    ) -> Result<Response<'_>, Error<L::Error>> {
         if command == Command::FirmwareScatter || reply == Reply::None {
             return Err(Error::InvalidCommand);
         }
         let deadline = self.deadline()?;
-        let ticket = self.publish(command, reply, payload)?;
+        let ticket = self.publish_using(command, reply, payload, publish)?;
         let len = match self.wait(ticket, deadline) {
             Ok(len) => len,
             Err(error) => {

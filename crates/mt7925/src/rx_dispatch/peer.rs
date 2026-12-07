@@ -214,7 +214,7 @@ where
             || group.scope()
                 != (Scope::Group {
                     peer: self.identity,
-                    link: link.station.incarnation,
+                    link: link.lifetime,
                 })
             || !group.receive_only()
         {
@@ -224,6 +224,7 @@ where
             slot.link.id == link.id
                 || slot.link.station.wlan == link.station.wlan
                 || slot.link.station.incarnation == link.station.incarnation
+                || slot.link.lifetime == link.lifetime
         }) {
             return Err(Error::Occupied);
         }
@@ -253,6 +254,17 @@ where
             .iter()
             .flatten()
             .map(|slot| slot.link.station)
+    }
+
+    /// Borrow the original pairwise table without transferring ownership.
+    /// The caller serializes this observation with lease checkout and
+    /// restoration. No replay floor or key material is duplicated.
+    #[must_use = "observe the actual native pairwise authority"]
+    pub fn pairwise<M>(&self) -> Option<&Keys<M>>
+    where
+        K: DerefMut<Target = Keys<M>>,
+    {
+        self.pairwise.as_deref()
     }
 
     /// All original key leases have returned.
@@ -382,7 +394,7 @@ where
                     .as_mut()
                     .iter_mut()
                     .flatten()
-                    .find(|slot| slot.link.station.incarnation == link)
+                    .find(|slot| slot.link.lifetime == link)
                     .ok_or(Error::Missing)?;
                 if slot.open {
                     return Err(Error::State);
@@ -417,7 +429,7 @@ where
                     .as_mut()
                     .iter_mut()
                     .flatten()
-                    .find(|slot| slot.link.station.incarnation == link && !slot.open)
+                    .find(|slot| slot.link.lifetime == link && !slot.open)
                 else {
                     return Err(lease);
                 };

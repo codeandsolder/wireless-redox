@@ -133,8 +133,9 @@ fn install_peer(
     interface: Station,
     identity: NonZeroU64,
     link: u8,
+    lifetime: NonZeroU64,
 ) -> TestResult<Station> {
-    let station = checked(registry.reserve_peer(interface, identity, link))?;
+    let station = checked(registry.reserve_peer(interface, identity, link, lifetime))?;
     let ticket = checked(registry.begin(station, Operation::Install))?;
     checked(registry.complete(ticket, Outcome::Accepted))?;
     checked(registry.activate(station))?;
@@ -148,7 +149,7 @@ fn fixture() -> TestResult<(Registry, Station, Station, Authority<[Slot; 4]>)> {
         Connection::InfrastructureStation,
         BssState::Connected,
     )?;
-    let peer = install_peer(&mut registry, interface, nz(14), 0)?;
+    let peer = install_peer(&mut registry, interface, nz(14), 0, nz(13))?;
     let authority = checked(Authority::new(nz(100), HOST, [Slot::EMPTY; 4]))?;
     Ok((registry, interface, peer, authority))
 }
@@ -441,8 +442,21 @@ fn stale_peer_activation_and_wrong_scope_are_rejected() -> TestResult {
     let (mut registry, interface, peer, mut authority) = fixture()?;
     let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
     let id = pending.ticket.id();
-    let other_peer = install_peer(&mut registry, interface, nz(15), 0)?;
+    let other_peer = install_peer(&mut registry, interface, nz(15), 0, nz(16))?;
     assert!(Binding::new(&authority, id, &registry, other_peer, SCOPE).is_err());
+    assert!(
+        Binding::new(
+            &authority,
+            id,
+            &registry,
+            peer,
+            Scope {
+                link: Some(peer.incarnation),
+                ..SCOPE
+            },
+        )
+        .is_err()
+    );
     assert!(
         Binding::new(
             &authority,
@@ -480,7 +494,7 @@ fn only_connected_station_role_qualifies_and_diagnostic_flags_are_raw() -> TestR
     ] {
         let mut registry = Registry::new(EPOCH);
         let interface = install_interface(&mut registry, role, state)?;
-        let peer = install_peer(&mut registry, interface, nz(14), 0)?;
+        let peer = install_peer(&mut registry, interface, nz(14), 0, nz(13))?;
         let mut authority = checked(Authority::new(nz(100), HOST, [Slot::EMPTY; 4]))?;
         let p = setup(&mut authority, SCOPE, 1, SUPPORT)?;
         assert!(Binding::new(&authority, p.ticket.id(), &registry, peer, SCOPE).is_err());

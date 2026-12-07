@@ -8,7 +8,7 @@
 use super::{
     irq_lock::flush,
     mt7925::{Fence, monotonic_ms},
-    mt7925_mac::{Lease, MacRx, Mapped, Packet, SubmitFailure, SubmitProblem},
+    mt7925_mac::{Lease, MacRx, Mapped, Packet, Retained, SubmitFailure, SubmitProblem},
     mt7925_tx::{Completions, Queue, TxService},
     streaming::{CpuPacket, DeviceRef},
 };
@@ -41,17 +41,10 @@ pub(crate) struct Retired<T> {
 }
 
 /// Explicit status evidence for the original MAC accounting owner.
+#[derive(Clone, Copy)]
 pub(crate) enum Evidence {
     Untracked,
-    Tracked {
-        ticket: Ticket,
-        outcome: Outcome,
-    },
-    Inconsistent {
-        station: Station,
-        ticket: Option<Ticket>,
-        error: status::Error,
-    },
+    Tracked { ticket: Ticket, outcome: Outcome },
 }
 
 /// Explicit request for a separate firmware TX status.
@@ -99,6 +92,7 @@ struct Table<T> {
     generations: [u64; status::STATION_COUNT],
     closed: bool,
     armed: bool,
+    retained: Retained<T>,
 }
 
 impl<T> Table<T> {
@@ -112,7 +106,15 @@ impl<T> Table<T> {
             generations: [0; status::STATION_COUNT],
             closed: false,
             armed: false,
+            retained: Retained::new(),
         })
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+        for pool in self.stations.iter_mut().filter_map(Option::as_mut) {
+            pool.close();
+        }
     }
 
     fn station(
@@ -195,7 +197,11 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
     }
 
     pub(crate) fn quiesced(&self, key: Station) -> core::result::Result<(), status::Error> {
-        self.table.lock().station(key)?.finish_after_fence()
+        let mut table = self.table.lock();
+        if !table.retained.is_empty() {
+            return Err(status::Error::Busy);
+        }
+        table.station(key)?.finish_after_fence()
     }
 
     /// Install status storage for the exact identity allocated by the
@@ -283,11 +289,22 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
         }
     }
 
+    /// Keep a CPU-only packet and its unresolved lease with the device
+    /// status graph. Shut admission before releasing the table lock.
+    /// The caller reports the fault outside native publication locks.
+    fn retain_failed(&self, packet: Packet<T>) {
+        let mut table = self.table.lock();
+        table.close();
+        table.retained.push(packet);
+    }
+
     pub(crate) fn all_idle(&self) -> bool {
-        self.table.lock().stations.iter().flatten().all(|pool| {
-            let pressure = pool.pressure();
-            pressure.live == 0 && pressure.untracked == 0
-        })
+        let table = self.table.lock();
+        table.retained.is_empty()
+            && table.stations.iter().flatten().all(|pool| {
+                let pressure = pool.pressure();
+                pressure.live == 0 && pressure.untracked == 0
+            })
     }
 
     pub(crate) fn pressure(
@@ -308,11 +325,7 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
 
     /// Close timer and submission admission before joining workers.
     pub(crate) fn close(&self) {
-        let mut table = self.table.lock();
-        table.closed = true;
-        for pool in table.stations.iter_mut().filter_map(Option::as_mut) {
-            pool.close();
-        }
+        self.table.lock().close();
     }
 
     /// Join outside the queue/status locks, from process context.
@@ -349,6 +362,9 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
         loop {
             let completion = {
                 let mut table = self.table.lock();
+                if !table.retained.is_empty() {
+                    return Err(status::Error::Busy);
+                }
                 let pool = table.station(key)?;
                 match pool.drain_one_after_fence()? {
                     Some(completion) => Some(completion),
@@ -380,6 +396,21 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
             if !table.closed || table.armed {
                 return Err(status::Error::State);
             }
+        }
+        // All producers and callbacks have joined, and the PCI fence
+        // covers even ambiguous publication. Resolve retained native
+        // leases before destroying any station pool. On failure put the
+        // original packet back so a failed binding retirement owns it.
+        loop {
+            let packet = self.table.lock().retained.pop();
+            let Some(mut packet) = packet else {
+                break;
+            };
+            if let Err(error) = self.release_packet(&mut packet, true) {
+                self.retain_failed(packet);
+                return Err(error);
+            }
+            self.delivery.canceled(packet);
         }
         for index in 0..status::STATION_COUNT {
             let key = self.table.lock().stations.as_slice()[index]
@@ -428,22 +459,14 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
         let _ = workqueue::system().enqueue_delayed(this.clone(), msecs_to_jiffies(delay));
     }
 
-    fn inconsistent(&self, packet: Retired<T>, ticket: Option<Ticket>, error: status::Error) {
-        let station = packet.packet.station;
+    fn inconsistent(&self, packet: Retired<T>, error: status::Error) {
+        self.retain_failed(packet.packet);
         self.delivery.fault(error);
-        self.delivery.complete(
-            packet,
-            Evidence::Inconsistent {
-                station,
-                ticket,
-                error,
-            },
-        );
     }
 
     fn retire(this: &Arc<Self>, mut packet: Retired<T>) {
         let Some(lease) = packet.packet.lease.take() else {
-            this.inconsistent(packet, None, status::Error::State);
+            this.inconsistent(packet, status::Error::State);
             return;
         };
         let station = packet.packet.station;
@@ -453,14 +476,14 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
                 packet.packet.lease = Some(Lease::Untracked(lease));
                 match this.release_packet(&mut packet.packet, false) {
                     Ok(()) => this.delivery.complete(packet, Evidence::Untracked),
-                    Err(error) => this.inconsistent(packet, None, error),
+                    Err(error) => this.inconsistent(packet, error),
                 }
                 return;
             }
         };
         if ticket.station() != station {
             packet.packet.lease = Some(Lease::Tracked(ticket));
-            this.inconsistent(packet, Some(ticket), status::Error::WrongStation);
+            this.inconsistent(packet, status::Error::WrongStation);
             return;
         }
         let result = {
@@ -491,7 +514,7 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
             Err(failure) => {
                 let mut packet = failure.owner;
                 packet.packet.lease = Some(Lease::Tracked(ticket));
-                this.inconsistent(packet, Some(ticket), failure.reason);
+                this.inconsistent(packet, failure.reason);
             }
         }
     }
@@ -540,6 +563,10 @@ impl<T> tx::Publication<Mapped<T>, Error> for Table<T> {
         .map_err(|_| EINVAL)
     }
 
+    fn arm_batch(&mut self) -> Result {
+        Ok(())
+    }
+
     fn arm(&mut self, owner: &Mapped<T>) -> Result {
         if let Some(Lease::Tracked(ticket)) = owner.lease() {
             self.station(ticket.station())
@@ -559,22 +586,27 @@ impl<T> tx::Publication<Mapped<T>, Error> for Table<T> {
     }
 }
 
-struct CheckedPublication<'a, T, V> {
+struct CheckedPublication<'a, T, U> {
     table: &'a mut Table<T>,
-    validate: V,
+    upper: &'a mut U,
 }
-impl<T, V: FnMut(&Mapped<T>) -> Result> tx::Publication<Mapped<T>, Error>
-    for CheckedPublication<'_, T, V>
+impl<T, U: tx::Publication<Mapped<T>, Error>> tx::Publication<Mapped<T>, Error>
+    for CheckedPublication<'_, T, U>
 {
     fn validate(&mut self, owner: &Mapped<T>) -> Result {
-        (self.validate)(owner)?;
-        self.table.validate(owner)
+        self.table.validate(owner)?;
+        self.upper.validate(owner)
+    }
+    fn arm_batch(&mut self) -> Result {
+        self.upper.arm_batch()
     }
     fn arm(&mut self, owner: &Mapped<T>) -> Result {
-        self.table.arm(owner)
+        self.table.arm(owner)?;
+        self.upper.arm(owner)
     }
     fn rollback(&mut self, owner: &Mapped<T>) -> Result {
-        self.table.rollback(owner)
+        self.table.rollback(owner)?;
+        self.upper.rollback(owner)
     }
 }
 
@@ -582,7 +614,7 @@ impl<T: Send + 'static, C: Delivery<T>> Completions<Mapped<T>> for Arc<StatusSer
     fn publish(
         &self,
         queue: &mut Queue<Mapped<T>>,
-        validate: impl FnMut(&Mapped<T>) -> Result,
+        publication: &mut impl tx::Publication<Mapped<T>, Error>,
     ) -> core::result::Result<usize, tx::Error<Error>> {
         // The data queue mutex already excludes staging/reaping. Hold
         // status serialization across the actual producer update so RX
@@ -593,7 +625,7 @@ impl<T: Send + 'static, C: Delivery<T>> Completions<Mapped<T>> for Arc<StatusSer
         }
         queue.publish(&mut CheckedPublication {
             table: &mut *table,
-            validate,
+            upper: publication,
         })
     }
 
@@ -615,9 +647,11 @@ impl<T: Send + 'static, C: Delivery<T>> Completions<Mapped<T>> for Arc<StatusSer
     fn canceled(&self, owner: Mapped<T>) {
         let mut packet = owner.into_packet();
         if let Err(error) = self.release_packet(&mut packet, true) {
+            self.retain_failed(packet);
             self.delivery.fault(error);
+        } else {
+            self.delivery.canceled(packet);
         }
-        self.delivery.canceled(packet);
     }
 }
 
@@ -633,8 +667,14 @@ impl<T: Send + 'static, C: Delivery<T>> TxService<Mapped<T>, Arc<StatusService<T
         policy: ReportPolicy,
         authority: &Authority,
     ) -> core::result::Result<token::Ticket, SubmitFailure<T>> {
-        if packet.lease.is_some()
-            || packet.station.wlan != packet.request.wlan
+        if packet.lease.is_some() {
+            self.completions().retain_failed(packet);
+            return Err(SubmitFailure {
+                problem: SubmitProblem::StatusCleanup(status::Error::State),
+                packet: None,
+            });
+        }
+        if packet.station.wlan != packet.request.wlan
             || matches!(policy, ReportPolicy::Required) && packet.request.flags.has(Flags::NO_ACK)
         {
             return Err(SubmitFailure {
@@ -659,10 +699,13 @@ impl<T: Send + 'static, C: Delivery<T>> TxService<Mapped<T>, Arc<StatusService<T
         match self.stage_packet(device, packet, authority) {
             Ok(token) => Ok(token),
             Err(mut failure) => {
-                if let Some(packet) = &mut failure.packet
-                    && let Err(error) = self.completions().release_packet(packet, false)
-                {
-                    failure.problem = SubmitProblem::StatusCleanup(error);
+                if let Some(mut packet) = failure.packet.take() {
+                    if let Err(error) = self.completions().release_packet(&mut packet, false) {
+                        self.completions().retain_failed(packet);
+                        failure.problem = SubmitProblem::StatusCleanup(error);
+                    } else {
+                        failure.packet = Some(packet);
+                    }
                 }
                 Err(failure)
             }
@@ -688,10 +731,11 @@ impl<T: Send + 'static, C: Delivery<T>> TxService<Mapped<T>, Arc<StatusService<T
         };
         let mut packet = owner.into_packet();
         if let Err(error) = self.completions().release_packet(&mut packet, false) {
+            self.completions().retain_failed(packet);
             self.completions().delivery.fault(error);
             return Err(SubmitFailure {
-                problem: SubmitProblem::Status(error),
-                packet: Some(packet),
+                problem: SubmitProblem::StatusCleanup(error),
+                packet: None,
             });
         }
         Ok(Some(packet))

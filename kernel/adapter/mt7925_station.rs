@@ -104,9 +104,13 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         interface: Station,
         peer: NonZeroU64,
         link: u8,
+        lifetime: NonZeroU64,
     ) -> core::result::Result<Station, Failure> {
         let _operation = self.operation.lock();
-        Ok(self.registry.lock().reserve_peer(interface, peer, link)?)
+        Ok(self
+            .registry
+            .lock()
+            .reserve_peer(interface, peer, link, lifetime)?)
     }
 
     pub(crate) fn cancel(&self, station: Station) -> core::result::Result<(), Failure> {

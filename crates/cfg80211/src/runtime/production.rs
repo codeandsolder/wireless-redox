@@ -124,6 +124,18 @@ impl<B: AsRef<[u8]>> Reservation<'_, '_, B> {
         super::connection::Request::from_checked(self.retained, self.transport, &self.command)
     }
 
+    /// Transfer the exact original checked control-port request after native
+    /// station qualification. The owner can allocate its skb outside Core.
+    ///
+    /// # Errors
+    /// Wrong command, missing retained allocation or inconsistent selection.
+    pub fn control_port_request(
+        &mut self,
+        qualified: super::control_port::Transmit<'_>,
+    ) -> Result<super::control_port::Request<B>> {
+        super::control_port::Request::retain(self.retained, self.payload, &self.command, qualified)
+    }
+
     /// Move the original checked scan request and caller-owned frequency
     /// storage into the existing scan plan. On rejection neither moves.
     /// # Errors
@@ -217,8 +229,14 @@ pub struct WiphyReport<'a> {
 /// owners; no C cfg80211 object or duplicate logical association is needed.
 /// The common router owns selection and discovery encoding.
 pub trait Frontend<P: ProfileSource, B>: Control<P, B> {
-    /// Actual published metadata for the exact registered wiphy.
-    fn wiphy_report(&self) -> WiphyReport<'_>;
+    /// Borrow actual published metadata for the exact registered wiphy.
+    /// The callback cannot retain views: frontends may assemble nested
+    /// borrowed band/PHY slices from their original owned storage locally.
+    /// No hardware access or sleepable registration under shared Core.
+    /// # Errors
+    /// Invalid or unavailable report, or the consumer's original error.
+    fn with_wiphy_report<R>(&self, consume: impl FnOnce(WiphyReport<'_>) -> Result<R>)
+    -> Result<R>;
     /// Actual interface report, using the provided canonical inventory view.
     /// # Errors
     /// Missing original interface or inconsistent frontend state.
@@ -309,9 +327,12 @@ pub struct StationRecord<'a> {
 
 /// Distinct physical frontend admission state (not interface activity).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Phase {
+pub enum Phase {
+    /// Private preparation; no dispatch or terminal event admission.
     Reserved,
+    /// The original frontend is published and accepting live work.
     Live,
+    /// New admission is closed; original terminal work remains.
     Closing,
 }
 
@@ -542,6 +563,20 @@ where
         Ok(&mut device.frontend)
     }
 
+    /// Inspect the retained original frontend for lifecycle joins, including
+    /// private rollback. Does not grant live or terminal admission.
+    /// Do not publish hardware work or reserve event receipts here.
+    /// # Errors
+    /// Foreign or already retired frontend.
+    pub fn inspect_retained<T>(
+        &mut self,
+        id: WiphyId,
+        inspect: impl FnOnce(&mut F, Phase) -> T,
+    ) -> Result<T> {
+        let device = self.device_mut(id)?;
+        Ok(inspect(&mut device.frontend, device.phase))
+    }
+
     /// Commit only after the external device publication succeeds.
     /// # Errors
     /// Stale or non-reserved frontend.
@@ -619,6 +654,27 @@ where
         Ok(())
     }
 
+    /// Whether the original closed device still owns an accepted command.
+    /// Terminal event receipts are intentionally excluded: the physical
+    /// drain may itself produce the terminal events that retire them.
+    ///
+    /// # Errors
+    /// Foreign or still-live frontend (new command admission is possible).
+    pub fn commands_pending(&self, id: WiphyId) -> Result<bool> {
+        let device = self.devices[self.find(id)?]
+            .0
+            .as_ref()
+            .ok_or(Error::STALE)?;
+        if device.phase == Phase::Live {
+            return Err(Error::BUSY);
+        }
+        Ok(self.flights.iter().any(|slot| {
+            slot.0.is_some_and(|ticket| {
+                ticket.purpose == Purpose::Dispatch && ticket.wiphy() == Some(id)
+            })
+        }))
+    }
+
     /// Check the exact closed original owner before external device removal.
     ///
     /// # Errors
@@ -677,13 +733,36 @@ where
         id: WiphyId,
         operation: impl FnOnce(&mut F, &mut Registry<'_, P>) -> T,
     ) -> Result<T> {
-        self.open()?;
-        let device = self.device_mut(id)?;
-        if device.phase != Phase::Live || !registry.wiphy_live(id) {
-            return Err(Error::NO_DEVICE);
+        self.with_live_owned(registry, id, (), |frontend, registry, ()| {
+            operation(frontend, registry)
+        })
+        .map_err(|(reason, ())| reason)
+    }
+
+    /// Transfer an original owner only after checking live admission.
+    /// On any routing or closure rejection the exact owner is returned
+    /// without invoking the operation.
+    ///
+    /// # Errors
+    /// Foreign or closing frontend, or closed family.
+    pub fn with_live_owned<P: ProfileSource, O, T>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        id: WiphyId,
+        owner: O,
+        operation: impl FnOnce(&mut F, &mut Registry<'_, P>, O) -> T,
+    ) -> core::result::Result<T, (Error, O)> {
+        if let Err(error) = self.open() {
+            return Err((error, owner));
         }
-        let result = operation(&mut device.frontend, registry);
-        Ok(result)
+        let device = match self.device_mut(id) {
+            Ok(device) => device,
+            Err(error) => return Err((error, owner)),
+        };
+        if device.phase != Phase::Live || !registry.wiphy_live(id) {
+            return Err((Error::NO_DEVICE, owner));
+        }
+        Ok(operation(&mut device.frontend, registry, owner))
     }
 
     /// Borrow a retained frontend exclusively for original terminal/drain
@@ -696,12 +775,36 @@ where
         id: WiphyId,
         operation: impl FnOnce(&mut F, &mut Registry<'_, P>) -> T,
     ) -> Result<T> {
-        let device = self.device_mut(id)?;
+        self.with_terminal_owned(registry, id, (), |frontend, registry, ()| {
+            operation(frontend, registry)
+        })
+        .map_err(|(reason, ())| reason)
+    }
+
+    /// Transfer an original terminal owner only after locating its exact
+    /// frontend. A rejected route returns the owner intact, including
+    /// after a slot has been reused by a different device.
+    ///
+    /// The operation itself is responsible for preserving ownership if
+    /// its own validation fails.
+    ///
+    /// # Errors
+    /// Foreign or unprepared frontend; the operation was not invoked.
+    pub fn with_terminal_owned<P: ProfileSource, O, T>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        id: WiphyId,
+        owner: O,
+        operation: impl FnOnce(&mut F, &mut Registry<'_, P>, O) -> T,
+    ) -> core::result::Result<T, (Error, O)> {
+        let device = match self.device_mut(id) {
+            Ok(device) => device,
+            Err(error) => return Err((error, owner)),
+        };
         if device.phase == Phase::Reserved {
-            return Err(Error::NO_DEVICE);
+            return Err((Error::NO_DEVICE, owner));
         }
-        let result = operation(&mut device.frontend, registry);
-        Ok(result)
+        Ok(operation(&mut device.frontend, registry, owner))
     }
 
     fn next_ticket(&mut self, destination: Destination, purpose: Purpose) -> Result<Ticket> {

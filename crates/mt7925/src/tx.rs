@@ -82,6 +82,16 @@ pub trait Publication<T, E> {
     /// # Errors
     /// The owner's higher-level reservation is not ready to publish.
     fn validate(&mut self, owner: &T) -> Result<(), E>;
+    /// Atomically arm the complete higher-level batch after every owner
+    /// validated, before the first native token/PID changes state.
+    ///
+    /// The publication owner may collect exact receipts during validation.
+    /// This hook must either arm the entire collected set or leave all
+    /// reservations unarmed. It is not called for an empty batch.
+    ///
+    /// # Errors
+    /// The higher-level batch was rejected without changing ownership.
+    fn arm_batch(&mut self) -> Result<(), E>;
     /// Arm one validated reservation before producer publication.
     ///
     /// # Errors
@@ -96,6 +106,9 @@ pub trait Publication<T, E> {
 
 impl<T, E> Publication<T, E> for () {
     fn validate(&mut self, _: &T) -> Result<(), E> {
+        Ok(())
+    }
+    fn arm_batch(&mut self) -> Result<(), E> {
         Ok(())
     }
     fn arm(&mut self, _: &T) -> Result<(), E> {
@@ -320,6 +333,9 @@ impl<B: ring::Io, S: ring::Storage<Owner = Ticket>, P: token::Storage> Queue<B, 
                 }
             };
             publication.validate(owner).map_err(Error::Publication)?;
+        }
+        if count != 0 {
+            publication.arm_batch().map_err(Error::Publication)?;
         }
         for ticket in self.ring.staged_owners().copied() {
             let owner = match self.tokens.prepared_owner(ticket) {

@@ -169,7 +169,7 @@ impl Policy for Frontend {
             scan_ie_bytes: 256,
             ciphers: &CIPHERS,
             akms: &AKMS,
-            scan_flags: 1 << 13,
+            scan_flags: (1 << 3) | (1 << 13),
             features: Qualified::EXTENDED_KEY_ID.union(Qualified::CONTROL_PORT_NL),
             auth_mask: 0x3ff,
             connect_auth_mask: 1,
@@ -1481,6 +1481,25 @@ fn runtime_rejects_foreign_bss_and_algorithm_without_consuming_request() -> Test
     Ok(())
 }
 
+fn authentication_bytes(
+    connection: &wireless_cfg80211::runtime::connection::Connection<Vec<u8>>,
+    native: &wireless_mac80211::mlme::Station,
+    ticket: wireless_mac80211::mlme::Ticket,
+    decode: &mut wireless_cfg80211::runtime::connection::Decode<'_>,
+) -> TestResult<Vec<u8>> {
+    let plan = checked(connection.authentication_tx(native, ticket, decode))?;
+    let length = checked(plan.length())?;
+    let mut bytes = vec![0xa5; length + 4];
+    assert_eq!(checked(plan.write(&mut bytes))?.len(), length);
+    assert_eq!(&bytes[length..], &[0xa5; 4]);
+    bytes.truncate(length);
+    Ok(bytes)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single original split authentication lifecycle"
+)]
 fn owned_split_confirm(
     registry: &Registry<'_, Profile<'static>>,
     native: &mut wireless_mac80211::mlme::Station,
@@ -1489,6 +1508,7 @@ fn owned_split_confirm(
     decode: &mut wireless_cfg80211::runtime::connection::Decode<'_>,
     exchange: wireless_mac80211::mlme::Ticket,
 ) -> TestResult {
+    use wireless_cfg80211::runtime::connection::DriverCompletion;
     use wireless_mac80211::mlme::Work;
     let effect = checked(connection.initial_authentication(registry, native, decode, 2))?;
     let Work::SendExternalAuthentication(owner, first) = effect.work else {
@@ -1498,13 +1518,35 @@ fn owned_split_confirm(
     let initial = checked(connection.authentication_request(first))?;
     let auth = checked(checked(initial.view(decode))?.authentication())?;
     assert_eq!(auth.data, [7]);
-    checked(native.split_tx_arm(exchange, first))?;
-    let retry = checked(native.split_tx_status(first, false, 3))?;
+    let first_frame = authentication_bytes(connection, native, first, decode)?;
+    assert_eq!(
+        first_frame,
+        [
+            &[0xb0, 0, 0, 0][..],
+            &PEER,
+            &MAC,
+            &PEER,
+            &[0, 0],
+            &[3, 0, 1, 0, 0, 0, 7, 221, 2, 1, 2],
+        ]
+        .concat()
+    );
+    checked(connection.arm_authentication(native, exchange, first))?;
+    let retry = checked(connection.complete_driver(
+        native,
+        first,
+        DriverCompletion::Transmitted(false),
+        3,
+    ))?;
     let Work::RetrySplitAuthentication(_, previous, next) = retry.work else {
         return Err("retry".into());
     };
     assert_eq!(previous, first);
-    checked(connection.track_authentication(native, retry.work))?;
+    assert!(
+        connection
+            .complete_driver(native, first, DriverCompletion::Transmitted(true), 3)
+            .is_err()
+    );
     assert_eq!(
         connection.authentication_request(first).err(),
         Some(Error::STALE)
@@ -1513,7 +1555,17 @@ fn owned_split_confirm(
         checked(checked(connection.authentication_request(next))?.view(decode))?.authentication(),
     )?;
     assert_eq!(auth.data, [7]);
-    checked(native.split_tx_arm(exchange, next))?;
+    assert!(connection.authentication_tx(native, first, decode).is_err());
+    assert_eq!(
+        authentication_bytes(connection, native, next, decode)?,
+        first_frame
+    );
+    checked(connection.arm_authentication(native, exchange, next))?;
+    assert!(
+        connection
+            .arm_authentication(native, exchange, first)
+            .is_err()
+    );
     assert_eq!(
         auth_response(native, connection.binding().id(), 1, 4)?.work,
         Work::ExternalFrame(exchange)
@@ -1559,12 +1611,14 @@ fn owned_split_confirm(
         .data,
         [8]
     );
-    checked(native.split_tx_arm(exchange, confirm))?;
+    let confirm_frame = authentication_bytes(connection, native, confirm, decode)?;
+    assert_eq!(&confirm_frame[24..], &[3, 0, 2, 0, 0, 0, 8, 221, 2, 1, 2]);
+    checked(connection.arm_authentication(native, exchange, confirm))?;
     assert_eq!(
         auth_response(native, connection.binding().id(), 2, 6)?.work,
         Work::ExternalFrame(exchange)
     );
-    checked(native.split_tx_status(confirm, true, 7))?;
+    checked(connection.complete_driver(native, confirm, DriverCompletion::Transmitted(true), 7))?;
     Ok(())
 }
 
@@ -1587,8 +1641,14 @@ fn protected_association_message() -> TestResult<Vec<u8>> {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single end-to-end split authentication and drain lifecycle"
+)]
 fn runtime_retains_split_retry_and_actual_association_until_native_drain() -> TestResult {
-    use wireless_cfg80211::runtime::connection::{Authentication, Connection, Selection};
+    use wireless_cfg80211::runtime::connection::{
+        Authentication, Connection, DriverCompletion, Selection,
+    };
     use wireless_mac80211::mlme::{AuthOwner, Work, policy::Algorithm};
     let mut authority = authority()?;
     let mut registry = authority.registry();
@@ -1629,7 +1689,13 @@ fn runtime_retains_split_retry_and_actual_association_until_native_drain() -> Te
     let Work::Prepare(prep) = effect.work else {
         return Err("prepare".into());
     };
-    let Work::SplitAuthentication(exchange, _) = checked(native.prepared(prep, true, 1))?.work
+    let Work::SplitAuthentication(exchange, _) = checked(connection.complete_driver(
+        &mut native,
+        prep,
+        DriverCompletion::Prepared(true),
+        1,
+    ))?
+    .work
     else {
         return Err("exchange".into());
     };
@@ -1785,4 +1851,286 @@ fn extended_pairwise_and_integrity_key_ids_require_the_appropriate_role() {
             "cipher {cipher:#x}, index {index}, pairwise {pairwise}, mode {mode}"
         );
     }
+}
+
+#[test]
+fn scan_frequency_lists_reject_duplicates_and_non_u32_payloads() -> TestResult {
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+
+    // Original nl80211 validate_scan_freqs rejects duplicates before
+    // disabled-channel filtering, in either unit representation.
+    for (attr, scale) in [
+        (u::NL80211_ATTR_SCAN_FREQUENCIES, 1),
+        (u::NL80211_ATTR_SCAN_FREQ_KHZ | NESTED, 1000),
+    ] {
+        for freq in [2412, 2437] {
+            let duplicate = message(u::NL80211_CMD_TRIGGER_SCAN, |a| {
+                index(a)?;
+                a.nest(attr, |list| {
+                    list.u32(1, freq * scale)?;
+                    list.u32(2, 5180 * scale)?;
+                    list.u32(3, freq * scale)
+                })
+            })?;
+            assert_eq!(
+                error(prepare(context(), &duplicate, 0, &registry, &frontend)),
+                Some(-22)
+            );
+        }
+        let oversized = message(u::NL80211_CMD_TRIGGER_SCAN, |a| {
+            index(a)?;
+            a.nest(attr, |list| {
+                list.push(1, &(2412 * u64::from(scale)).to_ne_bytes())
+            })
+        })?;
+        assert_eq!(
+            error(prepare(context(), &oversized, 0, &registry, &frontend)),
+            Some(-22)
+        );
+
+        let valid = message(u::NL80211_CMD_TRIGGER_SCAN, |a| {
+            index(a)?;
+            a.nest(attr, |list| {
+                list.u32(1, 5180 * scale)?;
+                list.u32(2, 2437 * scale)?;
+                list.u32(3, 2412 * scale)
+            })
+        })?;
+        let Operation::TriggerScan(scan) =
+            checked(prepare(context(), &valid, 0, &registry, &frontend))?.operation
+        else {
+            return Err("scan".into());
+        };
+        assert_eq!(
+            scan.frequencies(&frontend).collect::<Vec<_>>(),
+            [5_180_000, 2_412_000]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn random_scan_is_rejected_only_while_associated() -> TestResult {
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let mut frontend = Frontend::new(target.id().wiphy());
+    let request = message(u::NL80211_CMD_TRIGGER_SCAN, |a| {
+        index(a)?;
+        a.u32(u::NL80211_ATTR_SCAN_FLAGS, 8)
+    })?;
+    checked(prepare(context(), &request, 0, &registry, &frontend))?;
+    frontend.state.connected = true;
+    assert_eq!(
+        error(prepare(context(), &request, 0, &registry, &frontend)),
+        Some(-95)
+    );
+    let regular = message(u::NL80211_CMD_TRIGGER_SCAN, index)?;
+    checked(prepare(context(), &regular, 0, &registry, &frontend))?;
+    Ok(())
+}
+
+#[test]
+fn scan_events_preserve_requested_units_and_linux_nested_abi() -> TestResult {
+    use wireless_cfg80211::nl80211::decoder::AttributeIter;
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    // The pinned Linux nl80211_add_scan_req uses zero-based child IDs,
+    // a legacy SSID nest even when empty, and kHz only on explicit flag.
+    for (flags, frequency_attr, expected) in [
+        (0, u::NL80211_ATTR_SCAN_FREQUENCIES, [2412, 5180]),
+        (
+            8192,
+            u::NL80211_ATTR_SCAN_FREQ_KHZ | 0x8000,
+            [2_412_000, 5_180_500],
+        ),
+    ] {
+        for ssids in [&[][..], &[&b""[..], &b"test"[..]][..]] {
+            let report = replies::ScanInfo {
+                interface: target.interface,
+                namespace: NS,
+                ssids,
+                frequencies: &[2_412_000, 5_180_500],
+                ies: &[],
+                flags,
+            };
+            for kind in [
+                replies::ScanEvent::Started,
+                replies::ScanEvent::Completed,
+                replies::ScanEvent::Aborted,
+            ] {
+                let mut wire = [0; 512];
+                let event =
+                    checked(report.event(kind, replies::Encoding::new(&mut wire, 0, false)))?;
+                let attrs = || AttributeIter::new(&wire[4..event.length], 4);
+                let ssid = attrs()
+                    .find(|a| a.kind() == u::NL80211_ATTR_SCAN_SSIDS)
+                    .ok_or("SSID nest")?;
+                assert_eq!(ssid.raw_type(), u::NL80211_ATTR_SCAN_SSIDS);
+                assert_eq!(
+                    ssid.children()
+                        .map(|a| (a.raw_type(), a.bytes()))
+                        .collect::<Vec<_>>(),
+                    ssids
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(i, s)| (u16::try_from(i).unwrap_or_default(), s))
+                        .collect::<Vec<_>>()
+                );
+                let freq = attrs()
+                    .find(|a| {
+                        matches!(
+                            a.kind(),
+                            u::NL80211_ATTR_SCAN_FREQ_KHZ | u::NL80211_ATTR_SCAN_FREQUENCIES
+                        )
+                    })
+                    .ok_or("frequency nest")?;
+                assert_eq!(freq.raw_type(), frequency_attr);
+                assert_eq!(
+                    freq.children()
+                        .map(|a| (a.raw_type(), a.u32()))
+                        .collect::<Vec<_>>(),
+                    [(0, Some(expected[0])), (1, Some(expected[1]))]
+                );
+                assert_eq!(
+                    attrs()
+                        .filter(|a| matches!(
+                            a.kind(),
+                            u::NL80211_ATTR_SCAN_FREQ_KHZ | u::NL80211_ATTR_SCAN_FREQUENCIES
+                        ))
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single end-to-end retained request and deadline lifecycle"
+)]
+fn runtime_driver_completion_and_exact_timer_retry() -> TestResult {
+    use wireless_cfg80211::runtime::connection::{
+        Authentication, Connection, DriverCompletion, Selection,
+    };
+    use wireless_mac80211::mlme::{AuthOwner, Effect, Work};
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let mut slots = [bss::Slot::empty()];
+    let mut cache = checked(bss::Cache::new(target.id().wiphy(), &mut slots))?;
+    let entry = checked(cache.inform(advertisement(PEER, b"test", false)?, meta(0, -5000)))?;
+    let mut selected = Selection {
+        bss: Some(checked(cache.hold(entry.id, 0))?),
+        topology: station_topology()?,
+        peer: NS,
+        authentication: Authentication {
+            algorithm: 0,
+            owner: AuthOwner::Open,
+        },
+    };
+    let mut buffer = Some(station_auth_message(0, None, false)?);
+    let pointer = buffer.as_ref().ok_or("original")?.as_ptr();
+    let mut request = Some(retained_request(
+        context(),
+        &mut buffer,
+        &registry,
+        &frontend,
+    )?);
+    let mut scratch = [0; INDEX_LEN];
+    let mut decode = connection_decode(&frontend, target, &mut scratch);
+    let mut native = native_station(target)?;
+    let (mut connection, effect) = checked(Connection::begin(
+        &registry,
+        &cache,
+        &mut native,
+        &mut request,
+        &mut selected,
+        &mut decode,
+        0,
+    ))?;
+    let Work::Prepare(prep) = effect.work else {
+        return Err("prepare".into());
+    };
+    let Work::SendAuthentication(first) = checked(connection.complete_driver(
+        &mut native,
+        prep,
+        DriverCompletion::Prepared(true),
+        1,
+    ))?
+    .work
+    else {
+        return Err("authentication".into());
+    };
+    assert_eq!(
+        &authentication_bytes(&connection, &native, first, &mut decode)?[24..],
+        &[0, 0, 1, 0, 0, 0, 221, 2, 1, 2]
+    );
+    let (armed, deadline) = native.deadline().ok_or("deadline")?;
+    assert_eq!(armed, first);
+    assert!(
+        connection
+            .complete_driver(&mut native, first, DriverCompletion::Installed(true), 2)
+            .is_err()
+    );
+    assert_eq!(
+        checked(connection.expire(&mut native, first, deadline - 1))?.work,
+        Effect::NONE.work
+    );
+    assert_eq!(
+        checked(connection.expire(&mut native, prep, deadline))?.work,
+        Effect::NONE.work
+    );
+    let Work::SendAuthentication(retry) =
+        checked(connection.expire(&mut native, first, deadline))?.work
+    else {
+        return Err("retry".into());
+    };
+    assert_ne!(first, retry);
+    assert_eq!(
+        connection.authentication_request(first).err(),
+        Some(Error::STALE)
+    );
+    assert!(core::ptr::eq(
+        checked(connection.authentication_request(retry))?,
+        connection.primary(),
+    ));
+    assert!(
+        connection
+            .complete_driver(
+                &mut native,
+                first,
+                DriverCompletion::Transmitted(true),
+                deadline
+            )
+            .is_err()
+    );
+    assert_eq!(
+        checked(connection.expire(&mut native, first, deadline))?.work,
+        Effect::NONE.work
+    );
+    let Work::Drain(drain, _) =
+        checked(connection.socket_closed(&mut native, context().socket, deadline + 1))?.work
+    else {
+        return Err("drain".into());
+    };
+    let retired = checked(Connection::drained(
+        &mut Some(connection),
+        &mut native,
+        drain,
+        deadline + 2,
+    ))?;
+    let original = retired.primary.into_buffer();
+    assert_eq!(original.as_ptr(), pointer);
+    checked(cache.release(retired.bss))?;
+    Ok(())
 }
