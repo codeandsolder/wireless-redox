@@ -63,12 +63,21 @@ fn firmware_report_preserves_unknown_data_and_tlv_framing() -> Result<(), String
         Ok(None)
     );
     assert_eq!(decode_nan_completion(Event { id: 0x5d, ..input }), Ok(None));
+    // A legacy unsolicited event with the same numeric ID is not a
+    // unified NAN report, nor is a solicited unified response.
+    for options in [0, 2, 4] {
+        assert_eq!(decode_nan_completion(Event { options, ..input }), Ok(None));
+    }
+    // Other option bits are orthogonal; preserve them rather than
+    // requiring the complete byte to equal exactly six.
     assert_eq!(
         decode_nan_completion(Event {
-            options: 2,
+            options: 0x86,
             ..input
-        }),
-        Ok(None)
+        })
+        .map_err(|error| format!("{error:?}"))?
+        .map(|report| report.event.options),
+        Some(0x86)
     );
     Ok(())
 }

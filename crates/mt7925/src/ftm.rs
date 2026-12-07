@@ -62,15 +62,15 @@ pub struct NanCompletion<'a> {
 ///
 /// The August firmware's event producer allocates one 48-byte payload with
 /// an inclusive TLV length of 52. Validate the complete TLV stream and keep
-/// all original data. Other event IDs, solicited packets and NAN events
-/// without this tag convey no FTM observation.
+/// all original data. Other event IDs, legacy or solicited packets and NAN
+/// events without this tag convey no FTM observation.
 ///
 /// # Errors
 /// Truncated prefix or TLV, wrong report length or duplicate completion tag.
 pub fn decode_nan_completion(
     event: Event<'_>,
 ) -> Result<Option<NanCompletion<'_>>, NanCompletionError> {
-    if event.id != NAN_EVENT_ID || event.options & 4 == 0 {
+    if event.id != NAN_EVENT_ID || event.options & 6 != 6 {
         return Ok(None);
     }
     let mut input = event.payload.get(4..).ok_or(NanCompletionError::Geometry)?;
