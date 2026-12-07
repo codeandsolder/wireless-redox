@@ -103,6 +103,5 @@ compile_oracle "$work" "$work/oracle.c" oracle "$@" -std=gnu11 -O2 -Wall -Wextra
 link_oracle "$work" oracle "$@"
 cargo run --locked --offline --quiet --target-dir "$target" -p wireless-mac80211 --example crypto_reference -- "$work/input" > "$work/rust-output"
 "$work/oracle" < "$work/input" > "$work/c-output"
-require_oracle_evidence "$work/c-output" "$work/rust-output"
-cmp "$work/c-output" "$work/rust-output"
+compare_oracle_evidence "$work/c-output" "$work/rust-output"
 echo "Matched 32768 CCMP inputs, 32768 GCMP inputs, and 32768 TKIP key-mixing vectors."

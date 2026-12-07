@@ -50,8 +50,8 @@ sed -n '14,63p;67,432p;745,786p' "$work/qmi-encdec.c" > "$work/qmi-encoder.inc"
 compile_oracle "$work" "$repo/scripts/reference/qmi_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-sign-compare -I.
 link_oracle "$work" oracle "$@"
 "$work/oracle" "$work/c-requests" > "$work/c-grants"
+require_oracle_evidence "$work/c-requests"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example qmi_reference < "$work/c-requests" > "$work/rust-grants"
-require_oracle_evidence "$work/c-grants" "$work/rust-grants"
-cmp "$work/c-grants" "$work/rust-grants"
+compare_oracle_evidence "$work/c-grants" "$work/rust-grants"
 printf 'Decoded 4,096 original C QMI memory requests and matched 4,096 grants and 4,096 host capability datagrams, 512 complete file transfers, 512 WLAN startup sequences and both original Wave 7 CE profile extents.\n'

@@ -29,7 +29,7 @@ printf 'Stable oracle source coordinates and byte-identical objects verified.\n'
 printf '%s\n' 'observation' > "$fixture/evidence"
 require_oracle_evidence "$fixture/evidence"
 require_oracle_evidence "$fixture/evidence" "$fixture/evidence"
-for invalid in "$fixture/empty" "$fixture/missing"; do
+for invalid in "$fixture/empty" "$fixture/missing" "$fixture/first"; do
     if require_oracle_evidence "$invalid" 2>/dev/null; then
         printf 'Accepted absent evidence: %s\n' "$invalid" >&2
         exit 1
@@ -45,3 +45,27 @@ if require_oracle_evidence "$fixture/empty" "$fixture/empty" 2>/dev/null; then
     exit 1
 fi
 printf 'Nonempty oracle evidence contract verified.\n'
+if require_oracle_evidence 2>/dev/null; then
+    printf 'Accepted absent evidence paths\n' >&2
+    exit 1
+fi
+printf '%s\n' 'different observation' > "$fixture/different"
+cp "$fixture/evidence" "$fixture/match"
+compare_oracle_evidence "$fixture/evidence" "$fixture/match"
+for invalid in "$fixture/empty" "$fixture/missing" "$fixture/different"; do
+    if compare_oracle_evidence "$fixture/evidence" "$invalid" >/dev/null 2>&1 ||
+        compare_oracle_evidence "$invalid" "$fixture/evidence" >/dev/null 2>&1; then
+        printf 'Accepted invalid comparison: %s\n' "$invalid" >&2
+        exit 1
+    fi
+done
+if compare_oracle_evidence "$fixture/empty" "$fixture/empty" 2>/dev/null; then
+    printf 'Accepted two empty transcripts\n' >&2
+    exit 1
+fi
+printf 'Nonempty matching observations accepted; missing, empty and mismatched observations rejected.\n'
+if compare_oracle_evidence "$fixture/evidence" </dev/null >/dev/null 2>&1 ||
+    compare_oracle_evidence "$fixture/evidence" "$fixture/evidence" "$fixture/evidence" >/dev/null 2>&1; then
+    printf 'Accepted incorrect comparison arity\n' >&2
+    exit 1
+fi

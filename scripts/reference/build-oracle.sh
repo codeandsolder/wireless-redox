@@ -24,10 +24,23 @@ link_oracle() (
 # A byte-for-byte match is evidence only when the oracle actually emitted
 # observations. In particular, a shared empty input can make both outputs empty.
 require_oracle_evidence() {
+    if [ "$#" -eq 0 ]; then
+        printf "No oracle evidence paths supplied\n" >&2
+        return 1
+    fi
     for evidence do
-        if [ ! -s "$evidence" ]; then
+        if [ ! -f "$evidence" ] || [ ! -s "$evidence" ]; then
             printf 'Missing or empty oracle evidence: %s\n' "$evidence" >&2
             return 1
         fi
     done
+}
+
+# Compare complete, nonempty transcripts without suppressing cmp diagnostics.
+compare_oracle_evidence() {
+    if [ "$#" -ne 2 ]; then
+        printf "Exactly two oracle transcripts required\n" >&2
+        return 1
+    fi
+    require_oracle_evidence "$@" && cmp "$@"
 }

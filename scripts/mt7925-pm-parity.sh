@@ -54,6 +54,5 @@ link_oracle "$work" oracle "$@"
 ./oracle > c-values
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --example pm_reference > "$work/rust-values"
-require_oracle_evidence "$work/c-values" "$work/rust-values"
-cmp "$work/c-values" "$work/rust-values"
+compare_oracle_evidence "$work/c-values" "$work/rust-values"
 printf 'MT7925 HIF, deep sleep, BSS power, ARP offload, EDCA and RX filter parity passed.\n'

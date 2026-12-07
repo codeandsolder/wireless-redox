@@ -19,5 +19,6 @@ printf '};\n' >> "$work/wmi_startup_definitions.inc"
 compile_oracle "$work" "$repo/scripts/reference/wmi_startup_oracle.c" oracle "$@" -std=c17 -O2 -Wall -Wextra -Werror -I.
 link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/events"
+require_oracle_evidence "$work/events"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example wmi_startup_reference < "$work/events"

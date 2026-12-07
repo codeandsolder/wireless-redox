@@ -22,6 +22,7 @@ link_oracle "$work" oracle "$@"
 sed 's/ [0-9][0-9]*$//' "$work/c-values" > "$work/expected"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-cfg80211 --example radio_report_reference > "$work/rust-values"
-cmp "$work/expected" "$work/rust-values"
+require_oracle_evidence "$work/c-values"
+compare_oracle_evidence "$work/expected" "$work/rust-values"
 awk '{if ($(NF-1)!=$4) exit 1; bytes+=$4; cases++}
 END{if(cases!=1536)exit 1;printf "Matched %d original radio reports and %d short buffer cases.\n",cases,bytes}' "$work/c-values"

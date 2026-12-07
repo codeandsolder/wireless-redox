@@ -40,6 +40,5 @@ link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example rx_compact_reference > "$work/rust-values"
-require_oracle_evidence "$work/c-values" "$work/rust-values"
-cmp "$work/c-values" "$work/rust-values"
+compare_oracle_evidence "$work/c-values" "$work/rust-values"
 printf 'Matched compact RX descriptor geometry, qword masks and 65,536 patched first/final metadata extractions.\n'

@@ -21,6 +21,7 @@ sed -n '/^static void ath12k_wmi_copy_peer_flags(/,/^}/p; /^int ath12k_wmi_send_
 compile_oracle "$work" "$repo/scripts/reference/wmi_assoc_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -I.
 link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
+require_oracle_evidence "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example wmi_assoc_reference < "$work/c-values"
 printf 'Matched 66,560 original C association commands (all EML capability words).\n'

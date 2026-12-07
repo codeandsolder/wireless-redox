@@ -40,6 +40,5 @@ link_oracle "$work" oracle "$@"
 cd "$repo"
 cargo test --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --test boot reference_offchannel -- --ignored --nocapture > "$work/rust-output"
 sed -n 's/^WIRE //p' "$work/rust-output" > "$work/rust-values"
-require_oracle_evidence "$work/c-values" "$work/rust-values"
-cmp "$work/c-values" "$work/rust-values"
+compare_oracle_evidence "$work/c-values" "$work/rust-values"
 printf 'MT7925 immediate/scheduled scan, cancellation and single-link ROC parity passed.\n'
