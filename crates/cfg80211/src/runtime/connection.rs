@@ -688,6 +688,27 @@ impl<B: AsRef<[u8]>> Connection<B> {
         })
     }
 
+    /// Authentication precedes association protection negotiation. Only
+    /// the authenticated original receive path may select this policy
+    /// for an actual authentication subtype. Never bypass live PMF.
+    /// # Errors
+    /// Stale owner or unqualified policy on an established connection.
+    pub fn authentication_peer(&self, native: &mlme::Station) -> Result<pmf::Peer> {
+        match self.management_peer(native) {
+            Err(Error::BUSY) if !native.connected() => Ok(pmf::Peer::Known {
+                associated: false,
+                pmf: false,
+                pairwise_required: false,
+                beacon_required: false,
+                encrypted_association: matches!(
+                    station::algorithm_from_uapi(self.authentication.algorithm)?.wire(),
+                    4..=6
+                ),
+            }),
+            result => result,
+        }
+    }
+
     fn selected(&self, native: &mlme::Station) -> Result<owners::Selected<'_>> {
         let original = native.request(self.binding.id()).ok_or(Error::STALE)?;
         Ok(owners::Selected {
@@ -833,7 +854,9 @@ impl<B: AsRef<[u8]>> Connection<B> {
     }
 
     /// Borrow the original accepted association request for an actual
-    /// current association/reassociation TX, not a comeback timer.
+    /// current association/reassociation TX, not a comeback timer. This
+    /// inspection precedes protection qualification; the physical encoder
+    /// and publication owner must check `management_peer` before sending.
     /// # Errors
     /// Stale or wrong-phase operation or invalid retained request.
     pub fn association_tx<'a>(
@@ -851,7 +874,6 @@ impl<B: AsRef<[u8]>> Connection<B> {
             return Err(Error::INVALID);
         };
         let original = native.request(ticket.connection()).ok_or(Error::STALE)?;
-        self.management_peer(native)?;
         let request = self.association().ok_or(Error::STALE)?.view(decode)?;
         Ok(AssociationTx {
             target: &original.target,

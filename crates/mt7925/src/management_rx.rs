@@ -259,6 +259,12 @@ impl Capture {
         self.channel
     }
 
+    /// Whether the original validated header is an authentication frame.
+    #[must_use = "authentication precedes association policy qualification"]
+    pub const fn authentication(self) -> bool {
+        self.header[0] >> 4 == 11
+    }
+
     /// Original descriptor proved authenticated hardware plaintext.
     #[must_use = "do not infer hardware authentication from a protected bit"]
     pub const fn hardware_protected(self) -> bool {

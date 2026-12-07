@@ -863,7 +863,11 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if capture.channel() != link.channel {
             return Err(dispatch::Error::STALE.into());
         }
-        let policy = connection.management_peer(&owner.native)?;
+        let policy = if capture.authentication() {
+            connection.authentication_peer(&owner.native)?
+        } else {
+            connection.management_peer(&owner.native)?
+        };
         let frame = admit(policy, link.channel).map_err(|error| Rejection::Admission {
             interface: owner.id,
             error,

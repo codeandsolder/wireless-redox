@@ -19,11 +19,11 @@ use wireless_cfg80211::{
     dispatch::{self, bss},
     inventory::{InterfaceId, ProfileSource, Registry, WiphyId},
     runtime::connection::{
-        AssociationTx, AuthenticationTx, Connection, Decode, DriverCompletion, Released, Request,
-        Retired, Selection, Superseded,
+        AssociationTx, AuthenticationTx, Connection, Decode, DriverCompletion,
+        ManagementProtection, Released, Request, Retired, Selection, Superseded,
     },
 };
-use wireless_mac80211::mlme::{Effect, Ticket, topology::Target, wire};
+use wireless_mac80211::mlme::{ConnectionId, Effect, Ticket, topology::Target, wire};
 use wireless_mt7925::mac_tx;
 
 pub(crate) type Original = Request<RequestBuffer>;
@@ -111,6 +111,7 @@ where
             .connection
             .as_ref()
             .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        connection.management_peer(&owner.native)?;
         let plan = connection.association_tx(
             &owner.native,
             ticket,
@@ -513,6 +514,23 @@ where
     ) -> DResult<R> {
         self.core.live(self.wiphy, |frontend, _| {
             (self.project)(frontend)?.with_association_tx(self.interface, ticket, now, consume)
+        })?
+    }
+
+    /// Join the actual negotiated protection policy to the original
+    /// connection after inspecting the BSS and association request.
+    pub(crate) fn qualify_management(
+        &self,
+        id: ConnectionId,
+        selected: ManagementProtection,
+    ) -> DResult<()> {
+        self.core.live(self.wiphy, |frontend, registry| {
+            (self.project)(frontend)?.data.qualify_management(
+                registry,
+                self.interface,
+                id,
+                selected,
+            )
         })?
     }
 

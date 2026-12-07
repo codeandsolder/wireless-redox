@@ -96,7 +96,11 @@ device registration, firmware acknowledgment or physical fence is used.
   and cannot escape its gates. Pairwise checkout/rejoin uses the same scoped
   association producer rather than reacquiring the gate under Core.
 - Full concrete Host integration must call the ingress bridge and qualify
-  management policy before protected combined-connect RX / association TX.
+  management policy before association RX / TX. Authentication RX uses the
+  original subtype and may proceed before selection on an unassociated
+  station. The association view remains inspectable before selection;
+  ManagementTransport::qualify_management joins the negotiated policy
+  before encoding and reservation, without a circular prerequisite.
   Execute retained effects and reportable notices after leaving the gates.
   Physical MLME, scan and per-WCID fencing still require actual MCU receipts
   and producer joins, not synthetic completions.
