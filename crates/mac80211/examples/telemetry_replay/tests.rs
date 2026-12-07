@@ -419,8 +419,8 @@ fn actual_legacy_format_never_invents_packet_or_link_identity()
 }
 
 #[test]
-fn replay_word_and_snapshot_input_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
-    use std::fmt::Write;
+fn replay_word_and_snapshot_input_preserve_external_records()
+-> Result<(), Box<dyn std::error::Error>> {
     let original = record(
         1,
         3,
@@ -428,11 +428,9 @@ fn replay_word_and_snapshot_input_roundtrip() -> Result<(), Box<dyn std::error::
         scope(5),
         Event::RxDelivered { bytes: 1000 },
     );
-    let mut input = String::new();
-    for word in original.words() {
-        write!(&mut input, "{word} ")?;
-    }
-    writeln!(&mut input)?;
+    // A v1 capture supplied by an external producer; do not generate the
+    // parser input with the production encoder.
+    let input = "1 3 1 1000000000 42 1 2 3 5 4 4294967301 1000 0 0 0 0\n";
     let twice = format!("{input}{input}stats 1 4 2 1 1\n");
     let log = parse(Cursor::new(twice))?;
     assert_eq!(log.records.values().next(), Some(&original));
@@ -451,7 +449,6 @@ fn replay_word_and_snapshot_input_roundtrip() -> Result<(), Box<dyn std::error::
 fn binary_replay_keeps_loss_and_rejects_truncated_frames() -> Result<(), Box<dyn std::error::Error>>
 {
     use super::parse_binary;
-    use wireless_mac80211::telemetry::Export;
     let original = record(
         1,
         3,
@@ -459,25 +456,61 @@ fn binary_replay_keeps_loss_and_rejects_truncated_frames() -> Result<(), Box<dyn
         scope(5),
         Event::RxDelivered { bytes: 1000 },
     );
-    let observed = Export::Record(original)
-        .encode_le()
-        .map_err(|e| format!("{e:?}"))?;
-    let snapshot = Export::Snapshot {
-        stream: nz(1),
-        stats: Stats {
-            recorded: 4,
-            overwritten: 2,
-            drained: 1,
-            retained: 1,
-        },
-    }
-    .encode_le()
-    .map_err(|e| format!("{e:?}"))?;
-    let mut bytes = observed.to_vec();
-    bytes.extend_from_slice(&snapshot);
+    let observed = [
+        1_u64,
+        3,
+        1,
+        1_000_000_000,
+        42,
+        1,
+        2,
+        3,
+        5,
+        4,
+        0x1_0000_0005,
+        1000,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let snapshot = [
+        1_u64,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x1_0000_0000,
+        4,
+        2,
+        1,
+        1,
+        0,
+    ];
+    let mut bytes: Vec<u8> = observed
+        .into_iter()
+        .chain(snapshot)
+        .flat_map(u64::to_le_bytes)
+        .collect();
     let log = parse_binary(Cursor::new(&bytes))?;
     assert_eq!(log.records.values().next(), Some(&original));
-    assert_eq!(log.loss().get(&nz(1)).ok_or("stream")?.missing, 3);
+    let loss = log.loss();
+    let stream = loss.get(&nz(1)).ok_or("stream")?;
+    assert_eq!(
+        (
+            stream.observed,
+            stream.missing,
+            stream.overwritten,
+            stream.retained
+        ),
+        (1, 3, Some(2), Some(1))
+    );
+    assert!(stream.tail_accounted);
     bytes.pop();
     assert!(parse_binary(Cursor::new(bytes)).is_err());
     Ok(())
