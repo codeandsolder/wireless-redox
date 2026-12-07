@@ -4,9 +4,11 @@
 //! The physical producer selects a ring only after shared queue selection.
 //! No second station FIFO, deficit, airtime credit or packet owner exists.
 
-use super::super::{host_skb::HostSkb, htc, native_station_tx, netdev, wireless_core};
-use super::{Authorities, Failure, Pending, Staged, StationLink, mac};
-use core::num::NonZeroU64;
+use super::super::{
+    genl, host_skb::HostSkb, htc, native_station_tx, netdev, tx_skb, wireless_core,
+};
+use super::{Authorities, Failure, Pending, Staged, StationLink, mac, status};
+use core::{num::NonZeroU64, ops::DerefMut};
 use kernel::prelude::*;
 use wireless_ath12k::cookie_pool::Identity;
 use wireless_cfg80211::{
@@ -15,24 +17,49 @@ use wireless_cfg80211::{
     inventory::{self, ProfileSource},
     regulatory::PolicyProvider,
 };
-use wireless_mac80211::tx_scheduler::{Ac, Cancel, QueueId, Selection};
+use wireless_mac80211::{
+    runtime::tx::queues::LinkQueues,
+    tx_scheduler::{Ac, Cancel, QosMap, QueueId, Selection, Wmm},
+};
 
 /// Called with the original control gate and exact endpoint activation.
 /// Normalize the Linux skb before this call, outside the control lock.
 /// Acceptance transfers ownership to the shared scheduler; a retry
 /// leaves the original (never mapped/published) skb with the endpoint.
-pub(crate) fn enqueue<I: ProfileSource, R: PolicyProvider, K>(
+pub(crate) fn enqueue<
+    I: ProfileSource,
+    R: PolicyProvider,
+    K,
+    S: DerefMut<Target = [Option<mac::Route>]>,
+>(
     authorities: &mut Authorities<'_, '_, '_, I, R>,
     link: &StationLink<'_, K>,
-    activation: Activation<inventory::Activation>,
-    route: mac::Route,
+    activation: (
+        Activation<inventory::Activation>,
+        Activation<inventory::Activation>,
+    ),
+    queues: &LinkQueues<S>,
+    wmm: Wmm,
+    qos_map: Option<QosMap<'_>>,
     packet: HostSkb,
 ) -> netdev::Submission {
-    if activation.route() != link.vdev.activation()
-        || activation.route() != link.shared.binding.activation()
+    let (observed, expected) = activation;
+    if observed != expected
+        || observed.endpoint() != link.vdev.activation().interface().wire()
+        || observed.route() != link.vdev.activation()
+        || observed.route() != link.shared.binding.activation()
     {
         return netdev::Submission::Dropped;
     }
+    let Some(header) = packet.header() else {
+        return netdev::Submission::Dropped;
+    };
+    let control = header.protocol == link.shared.peer.policy().ethertype;
+    let route = match queues.select(control, packet.priority(), wmm, qos_map) {
+        Ok(route) => route,
+        Err(mac::Error::Admission) => return netdev::Submission::Retry(packet),
+        Err(_) => return netdev::Submission::Dropped,
+    };
     match link.identity(route) {
         Ok(_) => (),
         Err(Failure::Kernel(error)) if error == EBUSY => return netdev::Submission::Retry(packet),
@@ -57,9 +84,13 @@ pub(crate) fn enqueue<I: ProfileSource, R: PolicyProvider, K>(
 pub(crate) fn enqueue_control<I: ProfileSource, R: PolicyProvider, K>(
     authorities: &mut Authorities<'_, '_, '_, I, R>,
     link: &StationLink<'_, K>,
+    target: dispatch::Target,
+    original: wireless_cfg80211::dispatch::operations::ControlFrame<'_>,
     request: &wireless_cfg80211::runtime::control_port::Transmit<'_>,
     packet: HostSkb,
-    cookies: &mut wireless_cfg80211::runtime::control_port::Cookies,
+    statuses: &mut status::Queue,
+    binding: wireless_cfg80211::runtime::control_port::Binding,
+    namespace: &genl::Net,
 ) -> core::result::Result<Option<NonZeroU64>, wireless_cfg80211::runtime::station::Rejected<HostSkb>>
 {
     if let Err(failure) = link.identity(request.route()) {
@@ -70,13 +101,74 @@ pub(crate) fn enqueue_control<I: ProfileSource, R: PolicyProvider, K>(
         };
         return Err(wireless_cfg80211::runtime::station::Rejected { reason, packet });
     }
+    let native = wireless_cfg80211::runtime::control_port::Link {
+        station: link.shared.station,
+        peer: link.shared.peer,
+        source: request.route().source(),
+    };
+    match binding.transmit(
+        authorities.registry,
+        &native,
+        request.route(),
+        target,
+        original,
+    ) {
+        Ok(current) if current == *request => (),
+        Ok(_) => {
+            return Err(wireless_cfg80211::runtime::station::Rejected {
+                reason: dispatch::Error::STALE,
+                packet,
+            });
+        }
+        Err(reason) => {
+            return Err(wireless_cfg80211::runtime::station::Rejected { reason, packet });
+        }
+    }
+    let bytes = match tx_skb::linear_bytes(&packet) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return Err(wireless_cfg80211::runtime::station::Rejected {
+                reason: dispatch::Error::platform(error.to_errno()),
+                packet,
+            });
+        }
+    };
+    if bytes.get(..14) != Some(request.header().to_wire().as_slice())
+        || bytes.get(14..) != Some(request.payload())
+    {
+        return Err(wireless_cfg80211::runtime::station::Rejected {
+            reason: dispatch::Error::INVALID,
+            packet,
+        });
+    }
+    let credit = if request.status_requested() {
+        if bytes.len() > usize::from(u16::MAX) - 4 {
+            return Err(wireless_cfg80211::runtime::station::Rejected {
+                reason: dispatch::Error::MESSAGE_SIZE,
+                packet,
+            });
+        }
+        match statuses.reserve(binding, request, namespace.id(), namespace.clone()) {
+            Ok(credit) => Some(credit),
+            Err(reason) => {
+                return Err(wireless_cfg80211::runtime::station::Rejected { reason, packet });
+            }
+        }
+    } else {
+        None
+    };
+    let cookie = credit.as_ref().map(|credit| credit.cookie());
     native_station_tx::enqueue_control(
         &mut authorities.gate(),
         &link.shared,
         request,
         packet,
-        cookies,
-    )
+        cookie,
+    )?;
+    if let Some(credit) = credit {
+        credit.commit();
+    }
+    Ok(cookie)
 }
 
 #[derive(Debug)]
@@ -116,8 +208,14 @@ impl Cursor {
         }
     }
 
-    pub(crate) fn take_retired(&mut self) -> Option<mac::Packet<HostSkb>> {
-        self.retired.take()
+    pub(crate) fn take_retired(
+        &mut self,
+        statuses: &status::Queue,
+    ) -> core::result::Result<Option<mac::Packet<HostSkb>>, Failure> {
+        if let Some(packet) = self.retired.as_ref() {
+            statuses.awaiting(packet.route(), packet.status_cookie())?;
+        }
+        Ok(self.retired.take())
     }
 
     fn release(

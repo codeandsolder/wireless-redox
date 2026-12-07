@@ -183,6 +183,34 @@ pub(crate) fn linear_bytes(packet: &Skb) -> Result<&[u8]> {
     unsafe { head(packet, shape.head) }
 }
 
+/// A terminal skb whose entire CPU-owned payload was validated as linear.
+/// No mutable access or DMA mapping escapes this owner.
+pub(crate) struct Linear {
+    packet: Skb,
+    bytes: usize,
+}
+
+impl Linear {
+    pub(crate) fn new(packet: Skb) -> core::result::Result<Self, Skb> {
+        let Ok(bytes) = linear_bytes(&packet).map(<[u8]>::len) else {
+            return Err(packet);
+        };
+        Ok(Self { packet, bytes })
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: new validated the exact linear extent. The sole retained
+        // skb owner cannot be mapped, mutated or freed during this borrow.
+        unsafe {
+            core::slice::from_raw_parts(wireless_redox_skb_data(self.packet.raw()), self.bytes)
+        }
+    }
+
+    pub(crate) fn into_packet(self) -> Skb {
+        self.packet
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RawMap {
     address: u64,

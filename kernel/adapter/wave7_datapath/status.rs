@@ -1,81 +1,65 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Retain the original control-port skb until terminal status publication.
+//! Shared bounded control-port credits with original Wave7 skb ownership.
 
-use super::super::{genl, host_skb::HostSkb, tx_skb};
+use super::super::{genl, host_skb::HostSkb, tx_skb, wireless_core::Arena};
+use core::num::NonZeroU64;
 use kernel::prelude::*;
 use wireless_cfg80211::{
-    dispatch::{self, replies::Encoding},
+    dispatch::{
+        self,
+        replies::{Encoding, Event},
+    },
     inventory::{ProfileSource, Registry},
-    runtime::control_port,
+    runtime::control_port::{Cookies, status},
 };
 use wireless_ieee80211::scatter::Span;
 use wireless_mac80211::runtime::tx as mac;
 
-/// One original joined scheduler terminal and skb. Non-control packets
-/// are disposed of immediately; status packets survive notification failure.
-#[must_use = "retain through terminal notification or definitive destination loss"]
-pub(crate) struct Owner {
-    retained: Option<(HostSkb, mac::Terminal)>,
+pub(crate) type Queue =
+    status::Queue<tx_skb::Linear, genl::Net, Arena<status::Slot<tx_skb::Linear, genl::Net>>>;
+
+pub(crate) fn allocate(count: usize, cookies: Cookies) -> Result<Queue> {
+    Queue::new(cookies, Arena::allocate(count, || status::Slot::EMPTY)?)
+        .map_err(|error| Error::from_errno(error.linux()))
+}
+
+/// Join the original terminal owner with its reserved status credit.
+/// Failure returns all original ownership for recovery; no extra FIFO.
+pub(crate) fn complete(
+    queue: &mut Queue,
+    packet: HostSkb,
+    terminal: mac::Terminal,
     acked: bool,
+) -> core::result::Result<Option<HostSkb>, (HostSkb, mac::Terminal, bool)> {
+    if terminal.status().is_none() {
+        return Ok(Some(packet));
+    }
+    let packet = match tx_skb::Linear::new(packet) {
+        Ok(packet) => packet,
+        Err(packet) => return Err((packet, terminal, acked)),
+    };
+    match queue.complete(status::Completed {
+        packet,
+        terminal,
+        acked,
+    }) {
+        Ok(completed) => Ok(completed.map(|item| item.packet.into_packet())),
+        Err(item) => Err((item.packet.into_packet(), item.terminal, item.acked)),
+    }
 }
 
-#[derive(Debug)]
-pub(crate) enum Notification {
-    Sent,
-    /// Multicast can partially succeed. Never repeat an attempted send.
-    AttemptFailed(dispatch::Error),
-}
-
-impl Owner {
-    pub(crate) fn new(packet: HostSkb, terminal: mac::Terminal, acked: bool) -> Option<Self> {
-        terminal.status()?;
-        Some(Self {
-            retained: Some((packet, terminal)),
-            acked,
-        })
-    }
-
-    pub(crate) fn canceled(packet: mac::Packet<HostSkb>) -> Option<Self> {
-        let (packet, terminal) = packet.retire();
-        Self::new(packet, terminal, false)
-    }
-
-    /// Encode directly from the actual original CPU-owned frame.
-    /// Pre-send failures retain the owner. After entering netlink multicast
-    /// the send may have partially succeeded; consume the owner even when
-    /// the transport reports an error, and return that error explicitly.
-    pub(crate) fn publish<I: ProfileSource>(
-        &mut self,
-        registry: &Registry<'_, I>,
-        binding: &control_port::Binding,
-        publisher: genl::Publisher,
-        namespace: &genl::Net,
-        align64: bool,
-    ) -> dispatch::Result<Notification> {
-        let (packet, terminal) = self.retained.as_ref().ok_or(dispatch::Error::STALE)?;
-        let bytes = tx_skb::linear_bytes(packet)
-            .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
-        let report = binding
-            .status(registry, terminal, Span::linear(bytes), self.acked)?
-            .ok_or(dispatch::Error::STALE)?;
-        if namespace.id() != report.namespace {
-            return Err(dispatch::Error::STALE);
-        }
-        let capacity = bytes
-            .len()
-            .checked_add(128)
-            .ok_or(dispatch::Error::MESSAGE_SIZE)?;
-        let mut output =
-            KVec::with_capacity(capacity, GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
-        output
-            .resize(capacity, 0, GFP_KERNEL)
-            .map_err(|_| dispatch::Error::NO_MEMORY)?;
-        let event = report.event(Encoding::new(&mut output, 0, align64))?;
-        let sent = publisher.notify(Some(namespace), event, &output);
-        self.retained = None;
-        Ok(match sent {
-            Ok(()) => Notification::Sent,
-            Err(error) => Notification::AttemptFailed(error),
-        })
-    }
+/// Encode from the retained original skb. The frontend must send the
+/// event outside its control lock, then finish the exact cookie once.
+pub(crate) fn prepare<I: ProfileSource>(
+    queue: &mut Queue,
+    registry: &Registry<'_, I>,
+    cookie: NonZeroU64,
+    output: Encoding<'_>,
+) -> dispatch::Result<Event> {
+    queue.prepare(
+        registry,
+        cookie,
+        |packet| Span::linear(packet.bytes()),
+        output,
+    )
 }

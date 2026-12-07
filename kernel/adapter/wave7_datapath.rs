@@ -29,7 +29,7 @@ use wireless_cfg80211::{
 };
 use wireless_mac80211::{
     runtime::tx::{self as mac, Protection, SequenceAssignment},
-    rx_security::Scope,
+    rx_security::{Keys, Scope},
     tx_ba::TxDisposition,
     tx_scheduler::{Cancel, Completion, Traffic},
 };
@@ -114,7 +114,7 @@ impl Pending {
 
 /// Exact physical owner corresponding to the shared station link.
 pub(crate) struct StationLink<'a, K> {
-    pub(crate) shared: station::TxLink<'a, K>,
+    pub(crate) shared: station::TxLink<'a, Keys<K>>,
     pub(crate) vdev: data_vdev::Binding,
     pub(crate) peer: &'a data_peer::Owner,
 }
@@ -143,6 +143,7 @@ impl<K> StationLink<'_, K> {
             != (Scope::Pairwise {
                 peer: self.shared.peer.lifetime(),
             })
+            || !keys.stable()
             || keys.software_tx()
             || keys.receive_only()
         {
@@ -192,7 +193,7 @@ impl<'i, 'r, I: ProfileSource, R: PolicyProvider> Authorities<'_, 'i, 'r, I, R> 
     #[inline(never)]
     fn prepare<K>(
         &mut self,
-        link: &station::TxLink<'_, K>,
+        link: &station::TxLink<'_, Keys<K>>,
         reservation: mac::Reservation,
     ) -> core::result::Result<station::Publication, dispatch::Error> {
         self.gate().prepare(link, reservation)
@@ -481,14 +482,13 @@ impl Terminal {
     pub(crate) fn join(
         &mut self,
         radio: &mut wireless_core::Radio<HostSkb>,
+        statuses: &status::Queue,
         now: u64,
     ) -> core::result::Result<(HostSkb, mac::Terminal, bool), Failure> {
         let packet = self.packet.as_ref().ok_or(Failure::Ownership)?;
-        let terminal = radio.complete(
-            packet.charge.context.publication,
-            Completion::Unmeasured,
-            now,
-        )?;
+        let publication = packet.charge.context.publication;
+        statuses.awaiting(publication.route(), publication.status_cookie())?;
+        let terminal = radio.complete(publication, Completion::Unmeasured, now)?;
         let packet = self.packet.take().ok_or(Failure::Ownership)?;
         Ok((packet.packet, terminal, packet.acknowledged))
     }

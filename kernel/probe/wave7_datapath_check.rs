@@ -125,6 +125,7 @@ static WAVE_TERMINAL: fn(
 static WAVE_COMPLETE: fn(
     &mut wave::Terminal,
     &mut wireless_core::Radio<HostSkb>,
+    &wave::status::Queue,
     u64,
 ) -> core::result::Result<
     (HostSkb, wireless_mac80211::runtime::tx::Terminal, bool),
@@ -180,8 +181,15 @@ static WAVE_RX_PUBLISH: fn(
 static WAVE_ENQUEUE: fn(
     &mut Authorities<'_, '_, '_>,
     &Link<'_>,
-    wireless_cfg80211::endpoint::Activation<wireless_cfg80211::inventory::Activation>,
-    wireless_mac80211::runtime::tx::Route,
+    (
+        wireless_cfg80211::endpoint::Activation<wireless_cfg80211::inventory::Activation>,
+        wireless_cfg80211::endpoint::Activation<wireless_cfg80211::inventory::Activation>,
+    ),
+    &wireless_mac80211::runtime::tx::queues::LinkQueues<
+        wireless_core::Arena<Option<wireless_mac80211::runtime::tx::Route>>,
+    >,
+    wireless_mac80211::tx_scheduler::Wmm,
+    Option<wireless_mac80211::tx_scheduler::QosMap<'_>>,
     HostSkb,
 ) -> super::netdev::Submission = wave::producer::enqueue;
 
@@ -212,13 +220,28 @@ static WAVE_STEP: fn(
 
 #[used]
 static WAVE_STATUS: fn(
-    &mut wave::status::Owner,
+    &mut wave::status::Queue,
     &wireless_cfg80211::inventory::Registry<'_, Profile>,
-    &wireless_cfg80211::runtime::control_port::Binding,
-    super::genl::Publisher,
-    &super::genl::Net,
+    core::num::NonZeroU64,
+    wireless_cfg80211::dispatch::replies::Encoding<'_>,
+) -> wireless_cfg80211::dispatch::Result<
+    wireless_cfg80211::dispatch::replies::Event,
+> = wave::status::prepare;
+#[used]
+static WAVE_STATUS_ALLOCATE: fn(
+    usize,
+    wireless_cfg80211::runtime::control_port::Cookies,
+) -> Result<wave::status::Queue> = wave::status::allocate;
+#[used]
+static WAVE_STATUS_COMPLETE: fn(
+    &mut wave::status::Queue,
+    HostSkb,
+    wireless_mac80211::runtime::tx::Terminal,
     bool,
-) -> wireless_cfg80211::dispatch::Result<wave::status::Notification> = wave::status::Owner::publish;
+) -> core::result::Result<
+    Option<HostSkb>,
+    (HostSkb, wireless_mac80211::runtime::tx::Terminal, bool),
+> = wave::status::complete;
 
 #[used]
 static WAVE_CLOSE: fn(
@@ -233,9 +256,13 @@ static WAVE_CLOSE: fn(
 static WAVE_CONTROL_ENQUEUE: fn(
     &mut Authorities<'_, '_, '_>,
     &Link<'_>,
+    wireless_cfg80211::dispatch::Target,
+    wireless_cfg80211::dispatch::operations::ControlFrame<'_>,
     &wireless_cfg80211::runtime::control_port::Transmit<'_>,
     HostSkb,
-    &mut wireless_cfg80211::runtime::control_port::Cookies,
+    &mut wave::status::Queue,
+    wireless_cfg80211::runtime::control_port::Binding,
+    &super::genl::Net,
 ) -> core::result::Result<
     Option<core::num::NonZeroU64>,
     wireless_cfg80211::runtime::station::Rejected<HostSkb>,
