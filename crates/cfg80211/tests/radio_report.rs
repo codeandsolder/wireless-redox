@@ -43,8 +43,11 @@ fn combination(max: u16) -> Test<Combination> {
         beacon_infra_match: false,
     })
 }
+#[derive(Clone, Copy)]
 struct Frontend {
     qualified: bool,
+    mask: bool,
+    rts: bool,
 }
 impl Policy for Frontend {
     fn discovery_netdev(&self, _: Namespace, _: NonZeroU32) -> dispatch::DiscoveryNetdev {
@@ -63,10 +66,10 @@ impl Policy for Frontend {
         })
     }
     fn radio_details(&self, _: WiphyId, id: Physical) -> RadioDetails {
-        if self.qualified && id == FIRST {
+        if id == FIRST {
             RadioDetails {
-                antenna_mask: NonZeroU32::new(0b0101),
-                rts_threshold: NonZeroU32::new(u32::MAX),
+                antenna_mask: self.mask.then_some(NonZeroU32::MIN.saturating_add(4)),
+                rts_threshold: self.rts.then_some(NonZeroU32::MAX),
             }
         } else {
             RadioDetails::default()
@@ -138,16 +141,20 @@ fn verify_radio(
     index: u16,
     ranges: &[(u32, u32)],
     max: u32,
-    qualified: bool,
+    mask: bool,
+    rts: bool,
 ) -> Test {
     assert_eq!(member.raw, index | 0x8000);
     let attrs = children(member)?;
     scalar(&attrs, 1, u32::from(index))?;
-    if qualified {
+    if mask {
         scalar(&attrs, 4, 5)?;
-        scalar(&attrs, 5, u32::MAX)?;
     } else {
         absent(&attrs, 4);
+    }
+    if rts {
+        scalar(&attrs, 5, u32::MAX)?;
+    } else {
         absent(&attrs, 5);
     }
     let freq: Vec<_> = attrs.iter().copied().filter(|a| a.kind() == 2).collect();
@@ -162,7 +169,7 @@ fn verify_radio(
     verify_combination(one(&attrs, 3)?, max, true, 0x8000)?;
     assert_eq!(
         attrs.len(),
-        2 + ranges.len() + if qualified { 2 } else { 0 }
+        2 + ranges.len() + usize::from(mask) + usize::from(rts)
     );
     Ok(())
 }
@@ -174,7 +181,7 @@ fn attrs(wire: &[u8], id: WiphyId) -> Test<Vec<Attr<'_>>> {
     scalar(&attrs, 46, 17)?;
     Ok(attrs)
 }
-fn verify_topology(attrs: &[Attr<'_>], qualified: bool) -> Test {
+fn verify_topology(attrs: &[Attr<'_>], frontend: Frontend) -> Test {
     absent(attrs, 120);
     verify_list(attrs, 332, 5, true, 0x8000)?;
     let topology = one(attrs, 331)?;
@@ -188,9 +195,17 @@ fn verify_topology(attrs: &[Attr<'_>], qualified: bool) -> Test {
         0,
         &[(2_400_000, 2_500_000), (4_900_000, 5_900_000)],
         2,
-        qualified,
+        frontend.mask,
+        frontend.rts,
     )?;
-    verify_radio(one(&members, 1)?, 1, &[(5_955_000, 7_115_000)], 3, false)
+    verify_radio(
+        one(&members, 1)?,
+        1,
+        &[(5_955_000, 7_115_000)],
+        3,
+        false,
+        false,
+    )
 }
 
 #[test]
@@ -249,14 +264,23 @@ fn split_topology_uses_exact_order_and_legacy_first_member() -> Test {
         bands: &[],
     };
     assert_eq!(report.sections(), 2);
-    for qualified in [false, true] {
-        let frontend = Frontend { qualified };
+    for (qualified, mask, rts) in [
+        (false, false, false),
+        (true, false, true),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let frontend = Frontend {
+            qualified,
+            mask,
+            rts,
+        };
         let mut out = [0xa5; 4096];
         for section in [None, Some(0), Some(1)] {
             let n = check(report.encode(section, &frontend, Encoding::new(&mut out, 0, false)))?;
             let wire_attrs = attrs(&out[..n], id)?;
             if section == Some(1) {
-                verify_topology(&wire_attrs, qualified)?;
+                verify_topology(&wire_attrs, frontend)?;
             } else {
                 verify_list(&wire_attrs, 120, 2, section.is_some(), 0)?;
                 absent(&wire_attrs, 331);
@@ -269,7 +293,7 @@ fn split_topology_uses_exact_order_and_legacy_first_member() -> Test {
                     absent(&wire_attrs, 114);
                 }
             }
-            verify_retry(&report, section, &frontend, &out[..n])?;
+            verify_retry(&report, section, frontend, &out[..n])?;
         }
         let mut scratch = [0xa5; 4096];
         assert_eq!(
@@ -277,29 +301,39 @@ fn split_topology_uses_exact_order_and_legacy_first_member() -> Test {
             Err(dispatch::Error::INVALID)
         );
         assert_eq!(scratch, [0xa5; 4096]);
-        let single = Profile {
-            radios: &radios[..1],
-            software_roles: 0,
-            combinations: &first,
-        };
-        let single = Report {
-            profile: &single,
-            ..report
-        };
-        assert_eq!(single.sections(), 1);
-        let n = check(single.encode(Some(0), &frontend, Encoding::new(&mut out, 0, false)))?;
-        let wire_attrs = attrs(&out[..n], id)?;
-        absent(&wire_attrs, 331);
-        absent(&wire_attrs, 332);
-        verify_list(&wire_attrs, 120, 2, true, 0)?;
+        verify_single(&report, &radios[..1], &first, frontend)?;
     }
     Ok(())
+}
+
+fn verify_single(
+    report: &Report<'_, Profile<'_>>,
+    radios: &[Radio<'_>],
+    combinations: &[Combination],
+    frontend: Frontend,
+) -> Test {
+    let profile = Profile {
+        radios,
+        software_roles: 0,
+        combinations,
+    };
+    let single = Report {
+        profile: &profile,
+        ..*report
+    };
+    let mut out = [0xa5; 4096];
+    assert_eq!(single.sections(), 1);
+    let n = check(single.encode(Some(0), &frontend, Encoding::new(&mut out, 0, false)))?;
+    let wire_attrs = attrs(&out[..n], report.id)?;
+    absent(&wire_attrs, 331);
+    absent(&wire_attrs, 332);
+    verify_list(&wire_attrs, 120, 2, true, 0)
 }
 
 fn verify_retry(
     report: &Report<'_, Profile<'_>>,
     section: Option<usize>,
-    frontend: &Frontend,
+    frontend: Frontend,
     expected: &[u8],
 ) -> Test {
     let n = expected.len();
@@ -308,7 +342,7 @@ fn verify_retry(
         assert_eq!(
             report.encode(
                 section,
-                frontend,
+                &frontend,
                 Encoding::new(&mut scratch[..capacity], 0, false)
             ),
             Err(dispatch::Error::MESSAGE_SIZE)
@@ -318,7 +352,7 @@ fn verify_retry(
         assert_eq!(
             check(report.encode(
                 section,
-                frontend,
+                &frontend,
                 Encoding::new(&mut scratch[..n], 0, false)
             ))?,
             n
@@ -363,5 +397,154 @@ fn radio_mask_bounds_are_enforced_at_inventory_admission() -> Test {
         },
     ))?;
     check(reg.publish_wiphy(id))?;
+    let profile = Profile {
+        radios: &radios[..32],
+        ..profile
+    };
+    let report = Report {
+        id,
+        name: b"phy0",
+        generation: 17,
+        profile: &profile,
+        limits: Limits::default(),
+        bands: &[],
+    };
+    let frontend = Frontend {
+        qualified: false,
+        mask: false,
+        rts: false,
+    };
+    let mut wire = [0xa5; 4096];
+    let n = check(report.encode(Some(1), &frontend, Encoding::new(&mut wire, 0, false)))?;
+    let wire_attrs = attrs(&wire[..n], id)?;
+    let members = children(one(&wire_attrs, 331)?)?;
+    assert_eq!(members.len(), 32);
+    for index in 0u16..32 {
+        let member = one(&members, index)?;
+        assert_eq!(member.raw, index | 0x8000);
+        let fields = children(member)?;
+        scalar(&fields, 1, u32::from(index))?;
+        let range = children(one(&fields, 2)?)?;
+        scalar(&range, 1, 2_400_000)?;
+        scalar(&range, 2, 2_500_000)?;
+        assert_eq!(fields.len(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_radio_alternatives_and_disjoint_role_budgets_survive_report() -> Test {
+    let split_budget = Combination {
+        limits: RoleLimits::new(&[
+            Limit {
+                roles: Role::Station.bit(),
+                max: 1,
+            },
+            Limit {
+                roles: Role::Ap.bit(),
+                max: 3,
+            },
+        ])
+        .ok_or("role budgets")?,
+        max_interfaces: 4,
+        max_channels: 1,
+        radar_widths: 4,
+        radar_regions: 2,
+        beacon_min_gcd: 25,
+        beacon_infra_match: true,
+    };
+    let first = [combination(2)?, split_budget];
+    let aggregate = [combination(5)?, split_budget];
+    let range = [FrequencyRange {
+        low: 4_900_000,
+        high: 5_900_000,
+    }];
+    let radios = [
+        Radio {
+            id: FIRST,
+            common: COMMON,
+            frequencies: &range,
+            combinations: &first,
+        },
+        Radio {
+            id: SECOND,
+            common: COMMON,
+            frequencies: &range,
+            combinations: &[],
+        },
+    ];
+    let profile = Profile {
+        radios: &radios,
+        software_roles: 0,
+        combinations: &aggregate,
+    };
+    let mut inv = check(Authority::new(
+        Generations::default(),
+        [None::<Wiphy<Profile<'_>>>; 1],
+        [] as [Option<Interface>; 0],
+        [None::<Link>; 0],
+    ))?;
+    let mut reg = inv.registry();
+    let id = check(reg.reserve_wiphy(NonZeroU64::MIN, profile))?;
+    check(reg.publish_wiphy(id))?;
+    let report = Report {
+        id,
+        name: b"phy0",
+        generation: 17,
+        profile: &profile,
+        limits: Limits::default(),
+        bands: &[],
+    };
+    let frontend = Frontend {
+        qualified: false,
+        mask: false,
+        rts: false,
+    };
+    let mut wire = [0xa5; 4096];
+    let n = check(report.encode(Some(1), &frontend, Encoding::new(&mut wire, 0, false)))?;
+    let wire_attrs = attrs(&wire[..n], id)?;
+    let members = children(one(&wire_attrs, 331)?)?;
+    let first = children(one(&members, 0)?)?;
+    let alternatives: Vec<_> = first.iter().copied().filter(|a| a.kind() == 3).collect();
+    assert_eq!(alternatives.len(), 2);
+    let [base, special] = alternatives.as_slice() else {
+        return Err("missing physical alternatives".into());
+    };
+    verify_combination(*base, 2, true, 0x8000)?;
+    verify_split_budget(*special)?;
+    absent(&children(one(&members, 1)?)?, 3);
+    let aggregate = children(one(&wire_attrs, 332)?)?;
+    assert_eq!(aggregate.len(), 2);
+    verify_combination(one(&aggregate, 1)?, 5, true, 0x8000)?;
+    verify_split_budget(one(&aggregate, 2)?)?;
+    Ok(())
+}
+
+fn verify_split_budget(attr: Attr<'_>) -> Test {
+    assert_eq!(attr.raw, attr.kind() | 0x8000);
+    let attrs = children(attr)?;
+    let limits = one(&attrs, 1)?;
+    assert_eq!(limits.raw, 0x8001);
+    let limits = children(limits)?;
+    assert_eq!(limits.len(), 2);
+    for (entry, role, max) in [(1, 2, 1u32), (2, 3, 3u32)] {
+        let attr = one(&limits, entry)?;
+        assert_eq!(attr.raw, entry);
+        let limit = children(attr)?;
+        assert_eq!(limit.len(), 2);
+        scalar(&limit, 1, max)?;
+        let roles = one(&limit, 2)?;
+        assert_eq!(roles.raw, 2);
+        let roles = children(roles)?;
+        assert_eq!(roles.len(), 1);
+        exact(&roles, role, &[])?;
+    }
+    scalar(&attrs, 2, 4)?;
+    exact(&attrs, 3, &[])?;
+    scalar(&attrs, 4, 1)?;
+    scalar(&attrs, 5, 4)?;
+    scalar(&attrs, 6, 2)?;
+    scalar(&attrs, 7, 25)?;
+    assert_eq!(attrs.len(), 7);
     Ok(())
 }

@@ -553,3 +553,101 @@ fn short_and_invalid_output_never_publish_header_and_can_retry() -> Test {
     assert_eq!(scratch, [0xa5; 512]);
     Ok(())
 }
+
+#[test]
+fn mixed_report_retains_distinct_transmit_receive_and_peer_measurements() -> Test {
+    let [interface, nan] = interfaces()?;
+    // Deliberately use distinct TX/RX values and different PHYs: a shared
+    // mutable scratch value or swapped direction must not pass.
+    let tx_fields = [cap(19, &[13]), cap(20, &[2]), cap(21, &[1])];
+    let rx_fields = [cap(13, &[5]), cap(14, &[1]), cap(15, &[2]), cap(16, &[0])];
+    let info = StationInfo {
+        inactive_ms: Some(0),
+        connected_seconds: Some(90),
+        assoc_at: Some(0x0123_4567_89ab_cdef),
+        signal_dbm: Some(-80),
+        signal_avg_dbm: Some(-64),
+        expected_throughput: None,
+        flags: Some((0x36, 0x14)),
+        counters: Counters {
+            rx_bytes: Some(ByteCount::Wide(0x0123_4567_89ab_cdef)),
+            tx_bytes: Some(ByteCount::Narrow(0x7654_3210)),
+            rx_packets: Some(12),
+            tx_packets: Some(31),
+            tx_retries: Some(0),
+            tx_failed: None,
+            rx_dropped: Some(7),
+            rx_duration: None,
+            tx_duration: Some(0x1_0000_0000),
+        },
+        tx_rate: Some(LinkRate {
+            bitrate: Some(120_000),
+            fields: &tx_fields,
+        }),
+        rx_rate: Some(LinkRate {
+            bitrate: Some(4_000),
+            fields: &rx_fields,
+        }),
+    };
+    for interface in [interface, nan] {
+        for deleted in [false, true] {
+            for offset in [0, 4] {
+                let mut wire = [0xa5; 512];
+                let n = check(
+                    report(interface, info).encode(deleted, Encoding::new(&mut wire, offset, true)),
+                )?;
+                let attrs = station_attrs(&wire[..n], interface, offset, true, deleted)?;
+                verify_mixed_scalars(&attrs)?;
+                let tx = children(one(&attrs, 8)?)?;
+                exact(&tx, 5, &120_000u32.to_ne_bytes())?;
+                absent(&tx, 1);
+                exact(&tx, 19, &[13])?;
+                exact(&tx, 20, &[2])?;
+                exact(&tx, 21, &[1])?;
+                assert_eq!(tx.len(), 4);
+                let rx = children(one(&attrs, 14)?)?;
+                exact(&rx, 5, &4_000u32.to_ne_bytes())?;
+                exact(&rx, 1, &4_000u16.to_ne_bytes())?;
+                exact(&rx, 13, &[5])?;
+                exact(&rx, 14, &[1])?;
+                exact(&rx, 15, &[2])?;
+                exact(&rx, 16, &[0])?;
+                assert_eq!(rx.len(), 6);
+                assert_eq!(attrs.iter().filter(|a| a.kind() != 33).count(), 16);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_mixed_scalars(attrs: &[Attr<'_>]) -> Test {
+    for (kind, value) in [
+        (1, 0u32),
+        (16, 90),
+        (2, 0x89ab_cdef),
+        (3, 0x7654_3210),
+        (9, 12),
+        (10, 31),
+        (11, 0),
+    ] {
+        exact(attrs, kind, &value.to_ne_bytes())?;
+    }
+    for (kind, value) in [
+        (42, 0x0123_4567_89ab_cdefu64),
+        (23, 0x0123_4567_89ab_cdef),
+        (28, 7),
+        (39, 0x1_0000_0000),
+    ] {
+        exact(attrs, kind, &value.to_ne_bytes())?;
+    }
+    exact(attrs, 7, &(-80i8).to_ne_bytes())?;
+    exact(attrs, 13, &(-64i8).to_ne_bytes())?;
+    let mut flags = [0u8; 8];
+    flags[..4].copy_from_slice(&0x36u32.to_ne_bytes());
+    flags[4..].copy_from_slice(&0x14u32.to_ne_bytes());
+    exact(attrs, 17, &flags)?;
+    for kind in [12, 24, 27, 32] {
+        absent(attrs, kind);
+    }
+    Ok(())
+}
