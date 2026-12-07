@@ -231,6 +231,14 @@ impl<C: Transmit> Endpoint<C> {
         self.state.lock().queue.active()
     }
 
+    /// No original host TX dispatch or queued skb remains, and the
+    /// close operation joined its RX producer. The caller retains the
+    /// original endpoint while inspecting this state.
+    pub(crate) fn association_drained(&self) -> bool {
+        let state = self.state.lock();
+        !state.closing && state.queue.active().is_none() && state.queue.drained()
+    }
+
     /// Join the exact shared association before publishing carrier or
     /// queue admission. Caller holds Core and the native operation gates.
     /// The callback is a non-sleeping shared state transition, not another

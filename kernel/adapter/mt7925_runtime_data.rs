@@ -42,7 +42,7 @@ struct CreditWake<S: terminal::Sink>(Arc<terminal::Deferred<S>>);
 
 impl<S: terminal::Sink> Wake for CreditWake<S> {
     fn kick(&self) {
-        terminal::Deferred::request_wake(&self.0);
+        terminal::Deferred::request_data(&self.0);
     }
 }
 
@@ -249,7 +249,8 @@ where
         }).map_err(|error| dispatch::Error::platform(error.to_errno()))?
     }
 
-    /// Revoke shared admission first and then join host producers without
+    /// Close shared data queues and schedule terminal drainage first,
+    /// then join host producers without
     /// Core or Port. A stale receipt cannot close a new connection.
     pub(crate) fn close(&self, activation: Activation<InterfaceRoute>) -> dispatch::Result<()> {
         if activation.endpoint() != self.id.wire() || activation.route().primary() != self.primary {
@@ -266,5 +267,23 @@ where
             return Err(dispatch::Error::STALE);
         }
         Ok(())
+    }
+
+    /// Join the original shared peer only after host closure, software
+    /// FIFO drainage, physical terminal receipts and status transport.
+    /// BUSY retains ownership; terminal progress wakes the control owner.
+    /// This does not certify a native WCID/event fence: the caller still
+    /// owes that independent physical retirement before recycling WCIDs.
+    pub(crate) fn retire(&self) -> dispatch::Result<()> {
+        self.core.terminal(self.id.wiphy(), |frontend, _| {
+            let device = (self.project)(frontend)?;
+            if device.data.epoch() != self.port.epoch() {
+                return Err(dispatch::Error::STALE);
+            }
+            if !self.endpoint.association_drained() {
+                return Err(dispatch::Error::BUSY);
+            }
+            device.data.retire_peer(self.id, self.connection)
+        })?
     }
 }

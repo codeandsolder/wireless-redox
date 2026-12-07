@@ -26,7 +26,7 @@ use super::{
         terminal::{FinishFailure, Sink, StatusPass},
     },
     production_core::Core,
-    production_station::{Datapath, Joined},
+    production_station::{Datapath, DrainPass, Joined},
 };
 
 /// Actual device/pump signals. Native callbacks must not enter Core or
@@ -88,6 +88,7 @@ struct StatusPublisher {
 enum Progress {
     Idle,
     Sent,
+    Drained,
     Lost(dispatch::Error),
 }
 
@@ -107,6 +108,33 @@ impl StatusPublisher {
             Ok(()) => Progress::Sent,
             Err(error) => Progress::Lost(error),
         })
+    }
+
+    // Keep the original packet retirement scratch separate from the
+    // notification encoder/transport frame on the kernel stack.
+    #[inline(never)]
+    fn drain<I: ProfileSource, F, G, R: PolicyProvider>(
+        target: &Destination<I, F, G, R>,
+    ) -> dispatch::Result<Progress> {
+        let drained = target
+            .core
+            .inspect_retained(target.id, |frontend, phase| {
+                if phase == Phase::Reserved {
+                    return Ok(DrainPass::Idle);
+                }
+                target.owner(frontend)?.drain_next()
+            })??;
+        match drained {
+            DrainPass::Idle => Ok(Progress::Idle),
+            DrainPass::Packet(Joined::Release(completed)) => {
+                drop(completed);
+                Ok(Progress::Drained)
+            }
+            DrainPass::Drained | DrainPass::Packet(Joined::Status) => Ok(Progress::Drained),
+            DrainPass::Packet(Joined::Management(..) | Joined::Fault) => {
+                Err(dispatch::Error::PROTOCOL)
+            }
+        }
     }
 
     #[inline(never)]
@@ -147,7 +175,7 @@ impl StatusPublisher {
                 Ok(data.ready_status())
             })??;
         let Some((cookie, net, bytes)) = ready else {
-            return Ok(Progress::Idle);
+            return Self::drain(target);
         };
         let delivery = target.core.notify(
             target.id,
@@ -342,7 +370,7 @@ where
         let result = self.status.lock().step(&target);
         match result {
             Ok(Progress::Idle) => StatusPass::Idle,
-            Ok(Progress::Sent) => StatusPass::Progress,
+            Ok(Progress::Sent | Progress::Drained) => StatusPass::Progress,
             Ok(Progress::Lost(error)) => {
                 self.signals.lost(error);
                 StatusPass::Progress

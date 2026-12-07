@@ -703,6 +703,88 @@ fn exact_link_queues_classify_control_and_drain_partial_registration() -> Test {
     Ok(())
 }
 
+#[test]
+fn closing_peer_drains_only_software_packets_and_retains_armed_owner() -> Test {
+    use wireless_mac80211::{
+        runtime::tx::queues::LinkQueues,
+        tx_scheduler::{PriorityInput, Wmm},
+    };
+    let mut radio = radio()?;
+    let (mut sta, id, link, prep) = station(1, Security::Controlled)?;
+    let peer: TestPeer = check(radio.register(
+        &sta,
+        id,
+        POLICY,
+        KeyOwner::Hardware,
+        [runtime::SequenceSource::Device; 16],
+    ))?;
+    associate(&mut sta, id, link, prep)?;
+    let mut queues = check(LinkQueues::new(&peer, &sta, 0, false, vec![None; 2]))?;
+    check(queues.populate(&mut radio, &peer, &sta))?;
+    let control = check(queues.select(true, PriorityInput::Default, Wmm::default(), None))?;
+    let armed = packet(0x888e);
+    let queued = packet(0x888e);
+    let queued_ptr = queued.as_ptr();
+    check(enqueue(&mut radio, &peer, &sta, control, armed))?;
+    check(enqueue(&mut radio, &peer, &sta, control, queued))?;
+    let queue = next(&mut radio, Ac::BestEffort)?;
+    let (physical_owner, reservation) =
+        check(radio.reserve(&peer, &sta, queue, |_| 100))?.into_parts();
+    let published = check(radio.prepare(&peer, &sta, reservation))?;
+    check(radio.arm_batch(&[published], |p| *p, |_| Ok((&peer, &sta))))?;
+    check(radio.return_queue(queue, 6001))?;
+    let pending = radio.pending_us();
+    assert!(pending != 0);
+
+    let (mut other_sta, other_id, other_link, other_prep) = station(3, Security::Controlled)?;
+    let other: TestPeer = check(radio.register(
+        &other_sta,
+        other_id,
+        POLICY,
+        KeyOwner::Hardware,
+        [runtime::SequenceSource::Device; 16],
+    ))?;
+    associate(&mut other_sta, other_id, other_link, other_prep)?;
+    let other_route = check(radio.add_queue(&other, &other_sta, 0, Traffic::ControlPort(None)))?;
+    let mut other_packet = packet(0x888e);
+    other_packet[..6].copy_from_slice(&other_link.peer.bytes());
+    other_packet[6..12].copy_from_slice(&other_link.local.bytes());
+    let other_ptr = other_packet.as_ptr();
+    check(enqueue(
+        &mut radio,
+        &other,
+        &other_sta,
+        other_route,
+        other_packet,
+    ))?;
+
+    check(radio.close(&peer))?;
+    check(queues.close(&mut radio))?;
+    let drained = check(queues.drain(&mut radio, &peer))?.ok_or("software packet")?;
+    let (drained, _) = drained.retire();
+    assert_eq!(drained.as_ptr(), queued_ptr);
+    assert!(check(queues.drain(&mut radio, &peer))?.is_none());
+    assert_eq!(radio.pending_us(), pending);
+    assert!(queues.retire(&mut radio, &peer).is_err());
+    // Unrelated peer still schedules while the old DMA owner remains armed.
+    let other_q = next(&mut radio, Ac::BestEffort)?;
+    assert_eq!(other_q, other_route.queue());
+    let mut other_reserved = Some(check(radio.reserve(&other, &other_sta, other_q, |_| 100))?);
+    check(radio.return_queue(other_q, 6002))?;
+    let returned = check(radio.cancel_reserved(&mut other_reserved, Cancel::Return, 6003))?
+        .ok_or("other original packet")?;
+    assert_eq!(returned.retire().0.as_ptr(), other_ptr);
+    check(radio.complete(published, Completion::Unmeasured, 6004))?;
+    drop(physical_owner);
+    assert_eq!(radio.pending_us(), 0);
+    check(queues.retire(&mut radio, &peer))?;
+    let _keys = check(radio.retire(&mut Some(peer)))?;
+    check(radio.close(&other))?;
+    check(radio.retire_queue(&other, other_q))?;
+    let _keys = check(radio.retire(&mut Some(other)))?;
+    Ok(())
+}
+
 mod aggregation {
     use super::*;
     use wireless_ieee80211::{

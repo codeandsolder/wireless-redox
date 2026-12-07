@@ -205,6 +205,18 @@ impl<S: Sink> Deferred<S> {
         }
     }
 
+    /// Software credit and queue closure both use the same terminal
+    /// producer. While sealed, its explicit join already owns all status
+    /// and closed-FIFO drainage work.
+    pub(crate) fn request_data(this: &Arc<Self>) {
+        let mut queue = this.queue.lock();
+        if !queue.sealed {
+            queue.wake_requested = true;
+            queue.status_requested = true;
+            Self::arm(this, &mut queue);
+        }
+    }
+
     /// Final boundary, after *all* native terminal producers joined. Must
     /// run outside Port, Core and the worker itself. A failed join retains
     /// the queue and can retry the failed head without replaying successes.
@@ -268,11 +280,13 @@ impl<S: Sink> WorkItem for Deferred<S> {
             }
             progress = true;
         }
+        // Do not delay actual hardware credit behind status transport.
         if !fault && (progress || wake) {
             this.sink.wake(progress);
         }
         let mut retry = false;
         let mut more = false;
+        let mut status_progress = false;
         if !fault && (progress || requested) {
             for _ in 0..64 {
                 match this.sink.status() {
@@ -282,6 +296,7 @@ impl<S: Sink> WorkItem for Deferred<S> {
                     }
                     StatusPass::Progress => {
                         more = true;
+                        status_progress = true;
                     }
                     StatusPass::Retry => {
                         retry = true;
@@ -294,6 +309,11 @@ impl<S: Sink> WorkItem for Deferred<S> {
                     }
                 }
             }
+        }
+        // A software-only drain or status join can unblock peer
+        // retirement even when there will never be another hardware IRQ.
+        if !fault && status_progress {
+            this.sink.wake(true);
         }
         if fault {
             this.sink.fault(status::Error::State);
