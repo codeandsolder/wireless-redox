@@ -3,11 +3,11 @@
 //!
 //! Wire layout recovered from the actual MT7925 Windows driver. The existing
 //! shared TWT authority owns negotiation and completion; a prepared command
-//! neither reserves a firmware table entry nor establishes an installed agreement.
+//! does not establish an installed agreement.
 
 use core::num::{NonZeroU8, NonZeroU64};
 use wireless_mac80211::{
-    telemetry::{Clock, Scope},
+    telemetry::{Clock, Scope, Stamp},
     twt::{
         self, Action, Agreement, Announcement, Applied, Authority, Flow, Owner, Recurrence, Slot,
         wire,
@@ -26,6 +26,15 @@ pub const COMMAND: Command = Command::Unified {
     id: 0x14,
     operation: Operation::Set,
 };
+/// MAC-info query recovered from the actual Windows TWT planner.
+pub const TSF_COMMAND: Command = Command::Unified {
+    id: 0x1a,
+    operation: Operation::Query,
+};
+/// MAC-info event identifier from the corroborating unified protocol schema.
+/// The target firmware's actual reply routing still requires qualification.
+pub const TSF_EVENT: u8 = 0x1a;
+
 /// Four-byte BSS prefix plus the 32-byte agreement TLV.
 pub const BYTES: usize = 36;
 /// Agreement indices used by the examined host driver, not a hardware capability.
@@ -136,6 +145,11 @@ impl Record {
     fn delete(target: Target) -> Self {
         Self::base(target, 2)
     }
+
+    fn retime(mut self, start: Stamp) -> Self {
+        self.0[16..24].copy_from_slice(&start.ticks.to_le_bytes());
+        self
+    }
 }
 
 /// Exact firmware selectors of an individual table entry.
@@ -190,6 +204,54 @@ impl Target {
     }
 }
 
+/// Original BSS and individual peer selectors for a peer-control record.
+///
+/// These commands do not identify a flow/table entry. They are codecs only:
+/// the device owner must qualify the exact affected agreement set and recovery
+/// semantics before performing either operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeerTarget {
+    bss: u8,
+    wcid: u16,
+}
+
+impl PeerTarget {
+    /// Check individual BSS and peer selectors.
+    /// # Errors
+    /// Invalid BSS or individual peer selector.
+    pub const fn new(bss: u8, wcid: u16) -> Result<Self, Error> {
+        if bss >= station::BSS_COUNT || wcid == station::GLOBAL || wcid >= station::PEER_END {
+            return Err(Error::Target);
+        }
+        Ok(Self { bss, wcid })
+    }
+
+    fn encode(self, control: u8) -> Record {
+        Record::base(
+            Target {
+                table: 0,
+                bss: self.bss,
+                own_mac: 0,
+                flow: 0,
+                wcid: self.wcid,
+            },
+            control,
+        )
+    }
+
+    /// Encode the separate observed peer teardown record (control 3).
+    #[must_use = "qualify the affected agreement scope before publication"]
+    pub fn encode_teardown(self) -> Record {
+        self.encode(3)
+    }
+
+    /// Encode the observed reset record (control 4).
+    #[must_use = "qualify reset scope and recovery before publication"]
+    pub fn encode_reset(self) -> Record {
+        self.encode(4)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Accepted {
     agreement: Agreement,
@@ -226,8 +288,9 @@ impl Accepted {
 
 /// Original ownership binding, not a second agreement or table allocator.
 ///
-/// The integration owner supplies the exact scope mapping and exclusively
-/// reserves the table index until a qualified deletion or recovery fence.
+/// One authority owns the device's firmware table; its retained storage
+/// index is the table entry. The integration owner supplies the exact scope
+/// mapping and qualifies deletion/recovery before releasing the slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding {
     id: twt::Id,
@@ -242,8 +305,9 @@ pub struct Binding {
 
 impl Binding {
     /// Bind an original shared agreement to an existing station and its
-    /// acknowledged connected infrastructure-client BSS. The caller must
-    /// already own the table index and the exact device/radio/link mapping.
+    /// acknowledged connected infrastructure-client BSS. The caller uses one
+    /// authority for the device table (at most `TABLE_COUNT` entries) and owns
+    /// the exact device/radio/link mapping.
     /// # Errors
     /// Missing, stale, unsupported or mismatched ownership/configuration.
     pub fn new<S: AsRef<[Slot]> + AsMut<[Slot]>>(
@@ -252,8 +316,8 @@ impl Binding {
         registry: &Registry,
         peer: Station,
         scope: Scope,
-        table: u8,
     ) -> Result<Self, Error> {
+        let table = u8::try_from(id.storage_index()).map_err(|_| Error::Target)?;
         let view = authority.view(id).ok_or(Error::Stale)?;
         if view.key.scope() != scope
             || scope.interface.is_none()
@@ -390,6 +454,58 @@ impl Binding {
         })
     }
 
+    /// Reinstall a paused agreement at the independently confirmed target
+    /// of its resume dialog, retaining the original accepted wire encoding.
+    ///
+    /// The original setup preparation is not evidence that setup happened.
+    /// Its parameters must match the confirmed shared agreement, which
+    /// supplies the authoritative state and current TSF epoch. The actual
+    /// resume result remains pending until installation is confirmed.
+    /// # Errors
+    /// Wrong original agreement, stale ownership, mismatched schedule or
+    /// action, or a foreign target clock.
+    pub fn prepare_resume<S: AsRef<[Slot]> + AsMut<[Slot]>>(
+        self,
+        authority: &Authority<S>,
+        registry: &Registry,
+        ticket: twt::Ticket,
+        original_setup: &Prepared,
+        confirmed_target: Stamp,
+    ) -> Result<Prepared, Error> {
+        let view = self.current(authority, registry, ticket, false)?;
+        if view.state != twt::State::Paused
+            || !matches!(view.pending.map(|p| p.action), Some(Action::Resume(_)))
+        {
+            return Err(Error::Action);
+        }
+        let Some(Applied::Setup { flow, agreement }) = original_setup.candidate else {
+            return Err(Error::Action);
+        };
+        if original_setup.binding != self || flow != view.key.flow() {
+            return Err(Error::Stale);
+        }
+        let normalized = Agreement {
+            schedule: agreement
+                .schedule
+                .retime(view.agreement.schedule.start())
+                .map_err(Error::Negotiation)?,
+            ..agreement
+        };
+        if normalized != view.agreement {
+            return Err(Error::Stale);
+        }
+        let candidate = Applied::Resumed(confirmed_target);
+        authority
+            .validate_application(ticket, candidate)
+            .map_err(Error::Negotiation)?;
+        Ok(Prepared {
+            binding: self,
+            ticket,
+            record: original_setup.record.retime(confirmed_target),
+            candidate: Some(candidate),
+        })
+    }
+
     /// Prepare the observed delete-table portion of a suspend or teardown.
     /// Peer teardown is a separate command; its scope and sibling agreement
     /// interactions must be qualified before definitive completion.
@@ -474,6 +590,100 @@ impl Prepared {
     pub const fn candidate(self) -> Option<Applied> {
         self.candidate
     }
+}
+
+/// MAC-info TSF query with the observed automatic band selector.
+///
+/// The caller owns the exact BSS/hardware-BSSID mapping and MCU transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TsfQuery {
+    bss: u8,
+    hardware_bssid: u8,
+}
+
+impl TsfQuery {
+    /// Build a query for the caller's original BSS/hardware-BSSID mapping.
+    /// # Errors
+    /// Invalid native BSS index.
+    pub const fn new(bss: u8, hardware_bssid: u8) -> Result<Self, Error> {
+        if bss >= station::BSS_COUNT {
+            return Err(Error::Target);
+        }
+        Ok(Self {
+            bss,
+            hardware_bssid,
+        })
+    }
+
+    /// Encode the 12-byte query recovered from the target Windows binary.
+    #[must_use = "retain both original BSS selectors"]
+    pub const fn bytes(self) -> [u8; 12] {
+        [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            8,
+            0,
+            0xff,
+            self.hardware_bssid,
+            self.bss,
+            0,
+        ]
+    }
+
+    /// Decode the corroborating MAC-info TSF response layout. The caller
+    /// first matches the original MCU transaction and firmware event identity.
+    ///
+    /// The related unified event schema agrees with the target Windows
+    /// planner's two-word TSF consumption. Actual native firmware event
+    /// routing and local clock/association correlation remain to be qualified.
+    /// No clock incarnation or valid schedule observation is synthesized.
+    /// # Errors
+    /// Malformed TLV stream, missing/duplicate TSF record or foreign selector.
+    pub fn decode_report(self, payload: &[u8]) -> Result<TsfReport, Error> {
+        let (_, mut remaining) = payload.split_first_chunk::<4>().ok_or(Error::Wire)?;
+        let mut report = None;
+        while !remaining.is_empty() {
+            let (record, rest) = crate::tlv::split(remaining).map_err(|_| Error::Wire)?;
+            remaining = rest;
+            if record.tag != 0 {
+                continue;
+            }
+            let bytes: &[u8; 12] = record.body.try_into().map_err(|_| Error::Wire)?;
+            if report.is_some() {
+                return Err(Error::Wire);
+            }
+            if bytes[1] != self.hardware_bssid {
+                return Err(Error::Target);
+            }
+            let ticks = u64::from_le_bytes([
+                bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+            ]);
+            report = Some(TsfReport {
+                radio_selector: bytes[0],
+                hardware_bssid: bytes[1],
+                reserved: [bytes[2], bytes[3]],
+                ticks,
+            });
+        }
+        report.ok_or(Error::Wire)
+    }
+}
+
+/// Raw MAC-info TSF report, without host clock/incarnation qualification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TsfReport {
+    /// Original firmware radio selector.
+    pub radio_selector: u8,
+    /// Original hardware-BSSID selector.
+    pub hardware_bssid: u8,
+    /// Original uninterpreted reserved bytes.
+    pub reserved: [u8; 2],
+    /// Full reported TSF counter, in microseconds.
+    pub ticks: u64,
 }
 
 /// One original 40-byte firmware BSS diagnostic entry.

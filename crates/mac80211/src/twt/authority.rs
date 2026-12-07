@@ -24,6 +24,14 @@ impl Id {
         self.epoch
     }
 
+    /// Reserved storage index within this authority. An adapter with one
+    /// firmware table per authority may use it as its table index; retain
+    /// the complete ID, since the numeric slot is recycled after retirement.
+    #[must_use = "do not identify an incarnation by its recyclable slot alone"]
+    pub const fn storage_index(self) -> usize {
+        self.slot
+    }
+
     /// Non-reused agreement serial within the authority.
     #[must_use = "retain exact agreement identity across slot reuse"]
     pub const fn serial(self) -> NonZeroU64 {

@@ -334,7 +334,7 @@ fn setup_counteroffer_and_delete_preserve_original_authority() -> TestResult {
     let (registry, _, peer, mut authority) = fixture()?;
     let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
     let id = pending.ticket.id();
-    let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE, 7))?;
+    let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
     let accepted = response(3, 0x8010, 0x20, 3, 0x4567, 4)?;
     let mut wrong = accepted;
     wrong.token = 2;
@@ -349,7 +349,7 @@ fn setup_counteroffer_and_delete_preserve_original_authority() -> TestResult {
     assert_eq!(prepared.ticket(), pending.ticket);
     assert_eq!(
         &prepared.record().bytes()[8..16],
-        &[7, 0, 5, 3, 1, 0, 12, 0]
+        &[0, 0, 5, 3, 1, 0, 12, 0]
     );
     checked(prepared.validate(&authority, &registry))?;
     let candidate = prepared
@@ -372,7 +372,7 @@ fn setup_counteroffer_and_delete_preserve_original_authority() -> TestResult {
     ))?;
     let remove = checked(binding.prepare_delete(&authority, &registry, terminate.ticket))?;
     assert_eq!(remove.candidate(), None);
-    assert_eq!(&remove.record().bytes()[8..16], &[7, 2, 5, 3, 1, 0, 0, 0]);
+    assert_eq!(&remove.record().bytes()[8..16], &[0, 2, 5, 3, 1, 0, 0, 0]);
     assert_eq!(
         authority.view(id).ok_or("premature deletion")?.state,
         State::Active
@@ -390,7 +390,7 @@ fn unsupported_or_conflicting_peer_counteroffer_never_prepares_command() -> Test
     let (registry, _, peer, mut authority) = fixture()?;
     let pending = setup(&mut authority, SCOPE, 1, BASE)?;
     let id = pending.ticket.id();
-    let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE, 2))?;
+    let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
     let before = authority.view(id);
     for flags in [0x10, 0x40, 0x8000] {
         assert_eq!(
@@ -442,7 +442,7 @@ fn stale_peer_activation_and_wrong_scope_are_rejected() -> TestResult {
     let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
     let id = pending.ticket.id();
     let other_peer = install_peer(&mut registry, interface, nz(15), 0)?;
-    assert!(Binding::new(&authority, id, &registry, other_peer, SCOPE, 0).is_err());
+    assert!(Binding::new(&authority, id, &registry, other_peer, SCOPE).is_err());
     assert!(
         Binding::new(
             &authority,
@@ -452,12 +452,11 @@ fn stale_peer_activation_and_wrong_scope_are_rejected() -> TestResult {
             Scope {
                 link: None,
                 ..SCOPE
-            },
-            0
+            }
         )
         .is_err()
     );
-    let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE, 0))?;
+    let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
     let accepted = response(1, 0, 0, 4, 1000, 10)?;
     let prepared =
         checked(binding.prepare_setup(&authority, &registry, pending.ticket, TOKEN, accepted))?;
@@ -484,7 +483,7 @@ fn only_connected_station_role_qualifies_and_diagnostic_flags_are_raw() -> TestR
         let peer = install_peer(&mut registry, interface, nz(14), 0)?;
         let mut authority = checked(Authority::new(nz(100), HOST, [Slot::EMPTY; 4]))?;
         let p = setup(&mut authority, SCOPE, 1, SUPPORT)?;
-        assert!(Binding::new(&authority, p.ticket.id(), &registry, peer, SCOPE, 0).is_err());
+        assert!(Binding::new(&authority, p.ticket.id(), &registry, peer, SCOPE).is_err());
     }
     // Both archived idle captures have this exact BSS 0 entry.
     let idle = [
@@ -506,5 +505,253 @@ fn only_connected_station_role_qualifies_and_diagnostic_flags_are_raw() -> TestR
     assert_eq!(other.flow_count(), 2);
     assert_eq!(Diagnostic::decode(&table, 4), Err(Error::Wire));
     assert_eq!(Diagnostic::decode(&table[..159], 0), Err(Error::Wire));
+    Ok(())
+}
+
+#[test]
+fn resume_readds_original_encoding_at_full_confirmed_target() -> TestResult {
+    let (registry, _, peer, mut authority) = fixture()?;
+    let pending = setup(&mut authority, SCOPE, 1, SUPPORT.union(Features::RESUME))?;
+    let id = pending.ticket.id();
+    let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
+    let initial = checked(binding.prepare_setup(
+        &authority,
+        &registry,
+        pending.ticket,
+        TOKEN,
+        response(5, 0x8010, 0x20, 3, 0x4567, 4)?,
+    ))?;
+    checked(authority.complete(
+        pending.ticket,
+        Completion::Applied(initial.candidate().ok_or("setup")?),
+    ))?;
+    for (time, ticks) in [(20, 0x1234_5678_fedc_ba98), (40, 0x0102_0304_ffff_ffff)] {
+        let pause = checked(authority.begin(
+            id,
+            Action::Pause,
+            Stamp {
+                clock: HOST,
+                ticks: time,
+            },
+            nz(100),
+        ))?;
+        let deletion = checked(binding.prepare_delete(&authority, &registry, pause.ticket))?;
+        assert_eq!(deletion.record().control(), Control::Delete);
+        assert_eq!(deletion.record().bytes()[11], 5);
+        assert_eq!(deletion.candidate(), None);
+        // Only independent completion evidence publishes suspension.
+        checked(authority.complete(pause.ticket, Completion::Applied(Applied::Paused)))?;
+        let proposed = Stamp {
+            clock: TSF,
+            ticks: 1,
+        };
+        let resume = checked(authority.begin(
+            id,
+            Action::Resume(proposed),
+            Stamp {
+                clock: HOST,
+                ticks: time + 10,
+            },
+            nz(100),
+        ))?;
+        assert!(
+            binding
+                .prepare_resume(&authority, &registry, resume.ticket, &deletion, proposed)
+                .is_err()
+        );
+        assert!(
+            binding
+                .prepare_resume(
+                    &authority,
+                    &registry,
+                    resume.ticket,
+                    &initial,
+                    Stamp { clock: HOST, ticks }
+                )
+                .is_err()
+        );
+        let target = Stamp { clock: TSF, ticks };
+        let readd = checked(binding.prepare_resume(
+            &authority,
+            &registry,
+            resume.ticket,
+            &initial,
+            target,
+        ))?;
+        assert_eq!(readd.record().control(), Control::Add);
+        assert_eq!(readd.record().target_tsf(), ticks);
+        assert_eq!(
+            &readd.record().bytes()[..16],
+            &initial.record().bytes()[..16]
+        );
+        assert_eq!(
+            &readd.record().bytes()[24..],
+            &initial.record().bytes()[24..]
+        );
+        assert_eq!(authority.view(id).ok_or("agreement")?.state, State::Paused);
+        checked(readd.validate(&authority, &registry))?;
+        assert_eq!(readd.candidate(), Some(Applied::Resumed(target)));
+        checked(authority.complete(resume.ticket, Completion::Applied(Applied::Resumed(target))))?;
+        assert_eq!(
+            authority
+                .view(id)
+                .ok_or("agreement")?
+                .agreement
+                .schedule
+                .start(),
+            target
+        );
+        assert!(readd.validate(&authority, &registry).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn peer_control_records_have_no_synthetic_flow_or_schedule() -> TestResult {
+    use wireless_mt7925::twt_dialog::PeerTarget;
+    let target = checked(PeerTarget::new(3, 13))?;
+    let expected = [
+        3, 0, 0, 0, 0, 0, 32, 0, 0, 3, 0, 0, 13, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0,
+    ];
+    let teardown = target.encode_teardown();
+    assert_eq!(teardown.bytes(), &expected);
+    assert_eq!(
+        checked(Record::decode(&expected))?.control(),
+        Control::PeerTeardown
+    );
+    let mut reset = expected;
+    reset[9] = 4;
+    assert_eq!(target.encode_reset().bytes(), &reset);
+    assert_eq!(checked(Record::decode(&reset))?.control(), Control::Reset);
+    for (bss, wcid) in [(4, 1), (0, 0), (0, 14)] {
+        assert_eq!(PeerTarget::new(bss, wcid), Err(Error::Target));
+    }
+    Ok(())
+}
+
+#[test]
+fn mac_info_query_and_report_keep_full_counter_and_selector() -> TestResult {
+    use wireless_mt7925::twt_dialog::{TsfQuery, TsfReport};
+    let query = checked(TsfQuery::new(3, 5))?;
+    assert_eq!(query.bytes(), [0, 0, 0, 0, 0, 0, 8, 0, 255, 5, 3, 0]);
+    assert_eq!(
+        twt_dialog::TSF_COMMAND,
+        Command::Unified {
+            id: 0x1a,
+            operation: mcu::Operation::Query
+        }
+    );
+    assert_eq!(TsfQuery::new(4, 5), Err(Error::Target));
+    // Related MAC-info schema, independently corroborated by the target
+    // planner's consumption of both words. Not a captured live event.
+    let mut report = [
+        0xa5, 0, 0, 0, 0, 0, 16, 0, 2, 5, 0xbc, 0xde, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc,
+        0xfe,
+    ];
+    assert_eq!(
+        checked(query.decode_report(&report))?,
+        TsfReport {
+            radio_selector: 2,
+            hardware_bssid: 5,
+            reserved: [0xbc, 0xde],
+            ticks: TSF_TARGET,
+        }
+    );
+    for ticks in [0, 1, u64::MAX] {
+        report[12..20].copy_from_slice(&ticks.to_le_bytes());
+        assert_eq!(checked(query.decode_report(&report))?.ticks, ticks);
+    }
+    for len in 0..report.len() {
+        assert_eq!(query.decode_report(&report[..len]), Err(Error::Wire));
+    }
+    assert_eq!(
+        checked(TsfQuery::new(3, 6))?.decode_report(&report),
+        Err(Error::Target)
+    );
+    let mut stream = report.to_vec();
+    stream.extend_from_slice(&[0x77, 0, 5, 0, 0xab]);
+    assert_eq!(checked(query.decode_report(&stream))?.ticks, u64::MAX);
+    stream.extend_from_slice(&report[4..]);
+    assert_eq!(query.decode_report(&stream), Err(Error::Wire));
+    let mut malformed = report.to_vec();
+    malformed.extend_from_slice(&[2, 0, 3, 0]);
+    assert_eq!(query.decode_report(&malformed), Err(Error::Wire));
+    Ok(())
+}
+
+#[test]
+fn firmware_slot_is_owned_once_and_reused_only_after_definitive_retirement() -> TestResult {
+    let (registry, _, peer, mut authority) = fixture()?;
+    let first = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+    let first_binding = checked(Binding::new(
+        &authority,
+        first.ticket.id(),
+        &registry,
+        peer,
+        SCOPE,
+    ))?;
+    let first_record = checked(first_binding.prepare_setup(
+        &authority,
+        &registry,
+        first.ticket,
+        TOKEN,
+        response(1, 0, 0, 4, 1000, 10)?,
+    ))?;
+    assert_eq!(first_record.record().bytes()[8], 0);
+    checked(authority.complete(first.ticket, Completion::Unknown))?;
+    assert!(first_record.validate(&authority, &registry).is_err());
+    let second = setup(&mut authority, SCOPE, 2, SUPPORT)?;
+    let second_binding = checked(Binding::new(
+        &authority,
+        second.ticket.id(),
+        &registry,
+        peer,
+        SCOPE,
+    ))?;
+    let second_record = checked(second_binding.prepare_setup(
+        &authority,
+        &registry,
+        second.ticket,
+        TOKEN,
+        response(2, 0, 0, 4, 1000, 10)?,
+    ))?;
+    assert_eq!(second_record.record().bytes()[8], 1);
+    // A definitive late no-effect response, not the timeout, releases slot zero.
+    checked(authority.complete(first.ticket, Completion::NoEffect))?;
+    let third = setup(&mut authority, SCOPE, 3, SUPPORT)?;
+    let third_binding = checked(Binding::new(
+        &authority,
+        third.ticket.id(),
+        &registry,
+        peer,
+        SCOPE,
+    ))?;
+    let third_record = checked(third_binding.prepare_setup(
+        &authority,
+        &registry,
+        third.ticket,
+        TOKEN,
+        response(3, 0, 0, 4, 1000, 10)?,
+    ))?;
+    assert_eq!(third_record.record().bytes()[8], 0);
+    assert_ne!(first.ticket.id(), third.ticket.id());
+    assert_eq!(
+        first_record.validate(&authority, &registry),
+        Err(Error::Stale)
+    );
+    assert!(
+        first_binding
+            .prepare_setup(
+                &authority,
+                &registry,
+                third.ticket,
+                TOKEN,
+                response(3, 0, 0, 4, 1000, 10)?
+            )
+            .is_err()
+    );
+    checked(second_record.validate(&authority, &registry))?;
+    checked(third_record.validate(&authority, &registry))?;
     Ok(())
 }
