@@ -260,6 +260,37 @@ pub struct Deadline {
     pub revision: Revision,
 }
 
+/// A complete scheduled advertisement in its original clock domain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlannedAdvertisement {
+    /// Resolved advertised permissions, without peer negotiation or residency.
+    pub links: Links,
+    /// Original absolute switch deadline.
+    pub switch: BssTime,
+    /// Original absolute expiry, if specified.
+    pub expiry: Option<BssTime>,
+}
+
+/// Read-only snapshot for firmware projection and transaction validation.
+///
+/// This is protocol intent, not a TX permit or hardware acknowledgement.
+/// Peer-specific negotiation restrictions are deliberately not included.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Advertisement {
+    /// Exact mapping and topology revision.
+    pub revision: Revision,
+    /// Retained setup link incarnations and clock identities.
+    pub setup: [Option<Link>; 15],
+    /// Links not closed by the topology owner.
+    pub live: u16,
+    /// Resolved current advertised mapping.
+    pub current: Links,
+    /// Expiry of the current mapping.
+    pub expiry: Option<BssTime>,
+    /// Scheduled replacement, if any.
+    pub planned: Option<PlannedAdvertisement>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Future {
     map: Rules,
@@ -565,6 +596,51 @@ impl Authority {
             association: self.association,
             serial: self.serial,
         }
+    }
+
+    /// Inspect protocol intent without applying peer negotiation or residency.
+    #[must_use = "use the qualified advertisement snapshot"]
+    pub fn advertisement(&self) -> Advertisement {
+        Advertisement {
+            revision: self.revision(),
+            setup: self.links,
+            live: self.setup & !self.closed,
+            current: self.advertised.resolve(self.setup),
+            expiry: self.expires,
+            planned: self.future.map(|future| PlannedAdvertisement {
+                links: future.map.resolve(self.setup),
+                switch: future.switch,
+                expiry: future.expiry,
+            }),
+        }
+    }
+
+    /// Validate and resolve a prospective advertisement without changing the owner.
+    /// This uses the same sparse-map, time and topology rules as publication.
+    /// # Errors
+    /// The same errors as [`Self::advertise`].
+    pub fn preview_advertisement(
+        &self,
+        beacon: BssTime,
+        elements: &[Element],
+    ) -> Result<Advertisement, Error> {
+        let mut next = self.candidate();
+        next.advertise(beacon, elements)?;
+        Ok(next.advertisement())
+    }
+
+    /// Preview the actual shared transition using qualified clock intervals.
+    /// Drivers can require hardware evidence for every transition before committing.
+    /// # Errors
+    /// The same errors as [`Self::advance`].
+    pub fn preview_advance(
+        &self,
+        revision: Revision,
+        times: &[TimeWindow],
+    ) -> Result<Advertisement, Error> {
+        let mut next = self.candidate();
+        next.advance(revision, times)?;
+        Ok(next.advertisement())
     }
 
     const fn candidate(&self) -> Self {
