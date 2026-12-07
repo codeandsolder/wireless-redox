@@ -280,3 +280,50 @@ static WAVE_CONTROL_ENQUEUE: fn(
     Option<core::num::NonZeroU64>,
     wireless_cfg80211::runtime::station::Rejected<HostSkb>,
 > = wave::producer::enqueue_control;
+
+// Compile-only qualification of the actual worker. The fixture never
+// runs against hardware and does not manufacture a terminal owner.
+struct TerminalSink;
+impl wave::terminal::Sink for TerminalSink {
+    fn join(&self, _: &mut wave::Terminal) -> core::result::Result<Option<HostSkb>, wave::Failure> {
+        Err(wave::Failure::Ownership)
+    }
+
+    fn status(&self) -> wave::terminal::StatusPass {
+        wave::terminal::StatusPass::Idle
+    }
+
+    fn status_empty(&self) -> bool {
+        false
+    }
+
+    fn wake(&self) {}
+    fn fault(&self, _: wave::Failure) {}
+}
+
+type Worker = wave::terminal::Deferred<TerminalSink>;
+#[used]
+static WAVE_WORKER: fn(BootIdentity, usize, TerminalSink) -> Result<kernel::sync::Arc<Worker>> =
+    Worker::allocate;
+#[used]
+static WAVE_WORKER_RETIRED: fn(
+    &kernel::sync::Arc<Worker>,
+    wireless_ath12k::tx_owner::Retirement<PhysicalOwner>,
+) -> core::result::Result<
+    (),
+    wave::terminal::Rejected<wireless_ath12k::tx_owner::Retirement<PhysicalOwner>>,
+> = |worker, retired| Worker::retired(worker, retired, Some);
+#[used]
+static WAVE_WORKER_ABORTED: fn(
+    &kernel::sync::Arc<Worker>,
+    PhysicalOwner,
+    &wireless_ath12k::platform_lifecycle::Quiesced,
+) -> core::result::Result<
+    (),
+    wave::terminal::Rejected<PhysicalOwner>,
+> = |worker, owner, proof| Worker::aborted(worker, owner, proof, Some);
+#[used]
+static WAVE_WORKER_JOIN: fn(
+    &kernel::sync::Arc<Worker>,
+    &wireless_ath12k::platform_lifecycle::Quiesced,
+) -> Result = Worker::join_fenced;

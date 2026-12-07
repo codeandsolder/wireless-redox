@@ -351,6 +351,8 @@ impl Cursor {
                 // publication must first return its private mapped owner.
                 if self.pending.is_none() {
                     staged.return_unpublished(authorities.radio, &mut self.pending)?;
+                } else if !staged.idle() {
+                    return Err(Failure::RecoveryRequired);
                 }
                 let retry = matches!(&error, Failure::Kernel(e) if *e == EBUSY || *e == ENOMEM)
                     || matches!(

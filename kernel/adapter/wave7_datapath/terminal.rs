@@ -6,138 +6,43 @@
 //! the shared control lock or allocates. The process worker joins the
 //! original MAC/status receipt outside physical ring and HIF locks.
 
-use super::super::{host_skb::HostSkb, irq_lock::IrqSave, tx_skb, wireless_core::Arena};
+use super::super::{
+    host_skb::HostSkb,
+    irq_lock::{IrqSave, flush, reschedule},
+    tx_skb,
+    wireless_core::Arena,
+};
 use super::{Failure, StationCharge, Terminal};
-use core::num::NonZeroU64;
 use kernel::{
     prelude::*,
     sync::{Arc, lock::Lock},
+    workqueue::{DelayedWork, WorkItem},
 };
 use wireless_ath12k::{
     platform_lifecycle::Quiesced, transport::BootIdentity, tx_owner::Retirement,
 };
 
-/// Copyable receipt attached to the original physical owner. Slot numbers
-/// are recycled only after retirement or a definitely private cancellation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Credit {
-    index: usize,
-    serial: NonZeroU64,
-}
+pub(crate) use wireless_ath12k::tx_terminal::Credit;
+use wireless_ath12k::tx_terminal::{self as queue, Pool, Slot, Taken};
 
-enum SlotState {
-    Free,
-    Reserved,
-    Ready(Terminal),
-    Joining,
-}
-
-struct Slot {
-    serial: Option<NonZeroU64>,
-    next: Option<usize>,
-    state: SlotState,
-}
+type Slots = Pool<Terminal, Arena<Slot<Terminal>>>;
 
 struct State {
-    slots: Arena<Slot>,
-    free: Option<usize>,
-    first: Option<usize>,
-    last: Option<usize>,
-    serial: u64,
-    joining: bool,
-    sealed: bool,
+    slots: Slots,
+    // Preserve an impossible foreign checkout if the shared owner has
+    // already retired. Neither recovery nor teardown may discard it.
+    fault: Option<Taken<Terminal>>,
+    armed: bool,
+    failed: bool,
+    status_pending: bool,
+    sealing: bool,
 }
 
-impl State {
-    fn slot(&self, credit: Credit) -> Result<&Slot> {
-        self.slots
-            .get(credit.index)
-            .filter(|slot| slot.serial == Some(credit.serial))
-            .ok_or(EINVAL)
-    }
-
-    fn reserve(&mut self) -> Result<Credit> {
-        if self.sealed {
-            return Err(EBUSY);
-        }
-        let index = self.free.ok_or(EBUSY)?;
-        let serial = self
-            .serial
-            .checked_add(1)
-            .and_then(NonZeroU64::new)
-            .ok_or(EOVERFLOW)?;
-        self.serial = serial.get();
-        let slot = &mut self.slots[index];
-        self.free = slot.next.take();
-        slot.serial = Some(serial);
-        slot.state = SlotState::Reserved;
-        Ok(Credit { index, serial })
-    }
-
-    fn release(&mut self, credit: Credit) {
-        let slot = &mut self.slots[credit.index];
-        slot.serial = None;
-        slot.state = SlotState::Free;
-        slot.next = self.free;
-        self.free = Some(credit.index);
-    }
-
-    fn cancel(&mut self, credit: Credit) -> Result {
-        if !matches!(self.slot(credit)?.state, SlotState::Reserved) {
-            return Err(EBUSY);
-        }
-        self.release(credit);
-        Ok(())
-    }
-
-    fn ready(&mut self, terminal: Terminal) -> core::result::Result<(), Terminal> {
-        let credit = terminal.charge.credit;
-        if !self
-            .slot(credit)
-            .is_ok_and(|slot| matches!(slot.state, SlotState::Reserved))
-        {
-            return Err(terminal);
-        }
-        self.slots[credit.index].state = SlotState::Ready(terminal);
-        if let Some(last) = self.last {
-            self.slots[last].next = Some(credit.index);
-        } else {
-            self.first = Some(credit.index);
-        }
-        self.last = Some(credit.index);
-        Ok(())
-    }
-
-    fn take(&mut self) -> Result<Option<Terminal>> {
-        if self.joining {
-            return Err(EBUSY);
-        }
-        let Some(index) = self.first else {
-            return Ok(None);
-        };
-        let SlotState::Ready(terminal) =
-            core::mem::replace(&mut self.slots[index].state, SlotState::Joining)
-        else {
-            return Err(EIO);
-        };
-        self.joining = true;
-        Ok(Some(terminal))
-    }
-
-    fn finish(&mut self, terminal: Terminal) {
-        let credit = terminal.charge.credit;
-        // Only the single consumer that took the head can reach here.
-        // Producers append but cannot reuse a Joining slot.
-        if terminal.joined() {
-            self.first = self.slots[credit.index].next.take();
-            if self.first.is_none() {
-                self.last = None;
-            }
-            self.release(credit);
-        } else {
-            self.slots[credit.index].state = SlotState::Ready(terminal);
-        }
-        self.joining = false;
+fn error(reason: queue::Error) -> Error {
+    match reason {
+        queue::Error::Busy => EBUSY,
+        queue::Error::Stale => EINVAL,
+        queue::Error::Exhausted => EOVERFLOW,
     }
 }
 
@@ -162,22 +67,11 @@ impl Inbox {
         if count == 0 {
             return Err(EINVAL);
         }
-        let mut index = 0;
-        let slots = Arena::allocate(count, || {
-            index += 1;
-            Slot {
-                serial: None,
-                next: (index < count).then_some(index),
-                state: SlotState::Free,
-            }
-        })?;
+        let slots = Pool::new(boot, Arena::allocate(count, || Slot::EMPTY)?).map_err(|_| EINVAL)?;
         Arc::pin_init(
             pin_init!(Self {
                 boot,
-                state <- Lock::new(State {
-                    slots, free: Some(0), first: None, last: None, serial: 0,
-                    joining: false, sealed: false,
-                }, kernel::c_str!("wave7-terminal"), kernel::static_lock_class!()),
+                state <- Lock::new(State { slots, fault: None, armed: false, failed: false, status_pending: false, sealing: false }, kernel::c_str!("wave7-terminal"), kernel::static_lock_class!()),
             }),
             GFP_KERNEL,
         )
@@ -188,20 +82,15 @@ impl Inbox {
     }
 
     pub(super) fn reserve(&self) -> Result<Credit> {
-        self.state.lock().reserve()
+        self.state.lock().slots.reserve().map_err(error)
     }
 
     pub(super) fn cancel(&self, credit: Credit) -> Result {
-        self.state.lock().cancel(credit)
+        self.state.lock().slots.cancel(credit).map_err(error)
     }
 
     fn valid(&self, charge: StationCharge) -> bool {
-        charge.boot == self.boot
-            && self
-                .state
-                .lock()
-                .slot(charge.credit)
-                .is_ok_and(|slot| matches!(slot.state, SlotState::Reserved))
+        charge.boot == self.boot && self.state.lock().slots.reserved(charge.credit)
     }
 
     /// Eligibility is checked before removing the physical cookie owner.
@@ -233,8 +122,9 @@ impl Inbox {
         };
         self.state
             .lock()
-            .ready(Terminal::new(completed, charge, false))
-            .map_err(Rejected::Terminal)?;
+            .slots
+            .ready(charge.credit, Terminal::new(completed, charge, false))
+            .map_err(|rejected| Rejected::Terminal(rejected.owner))?;
         Ok(true)
     }
 
@@ -258,8 +148,9 @@ impl Inbox {
         };
         self.state
             .lock()
-            .ready(Terminal::new(completed, charge, true))
-            .map_err(Rejected::Terminal)?;
+            .slots
+            .ready(charge.credit, Terminal::new(completed, charge, true))
+            .map_err(|rejected| Rejected::Terminal(rejected.owner))?;
         Ok(true)
     }
 
@@ -270,13 +161,40 @@ impl Inbox {
         &self,
         join: impl FnOnce(&mut Terminal) -> core::result::Result<Option<HostSkb>, Failure>,
     ) -> core::result::Result<bool, Failure> {
-        let Some(mut terminal) = self.state.lock().take()? else {
+        let Some(mut taken) = ({
+            let mut state = self.state.lock();
+            if state.fault.is_some() {
+                return Err(Failure::Ownership);
+            }
+            state.slots.take().map_err(error)?
+        }) else {
             return Ok(false);
         };
-        let result = join(&mut terminal);
-        let joined = terminal.joined();
-        self.state.lock().finish(terminal);
-        // Release no-status skb outside both physical and shared locks.
+        let result = join(taken.owner_mut());
+        let joined = taken.owner_mut().joined();
+        let mut state = self.state.lock();
+        if joined {
+            match state.slots.finish(taken) {
+                Ok(terminal) => {
+                    drop(state);
+                    drop(terminal);
+                }
+                Err(rejected) => {
+                    state.fault = Some(rejected.owner);
+                    drop(state);
+                    drop(result);
+                    return Err(Failure::Ownership);
+                }
+            }
+        } else {
+            if let Err(rejected) = state.slots.retry(taken) {
+                state.fault = Some(rejected.owner);
+                drop(state);
+                drop(result);
+                return Err(Failure::Ownership);
+            }
+            drop(state);
+        }
         drop(result?);
         if !joined {
             return Err(Failure::Ownership);
@@ -287,7 +205,9 @@ impl Inbox {
     /// Close new reservations, but continue accepting old physical owners.
     /// The actual group fence and callback join precede the final check.
     pub(crate) fn seal(&self) {
-        self.state.lock().sealed = true;
+        let mut state = self.state.lock();
+        state.slots.seal();
+        state.sealing = true;
     }
 
     /// Called only after actual producers have joined and private staging
@@ -297,11 +217,211 @@ impl Inbox {
             return false;
         }
         let state = self.state.lock();
-        state.sealed
-            && !state.joining
-            && state
-                .slots
-                .iter()
-                .all(|slot| matches!(slot.state, SlotState::Free))
+        state.fault.is_none() && state.slots.drained()
+    }
+}
+
+/// Result of one status-only transport pass. The original owner is retained
+/// by the shared control-port queue through the actual send and join.
+pub(crate) enum StatusPass {
+    Idle,
+    Progress,
+    Retry,
+    Fault(Failure),
+}
+
+/// Actual original frontend, routed through its retained shared Core owner.
+/// Native producer callbacks only schedule this worker; they never enter Core.
+pub(crate) trait Sink: Send + Sync + 'static {
+    fn join(&self, terminal: &mut Terminal) -> core::result::Result<Option<HostSkb>, Failure>;
+    fn status(&self) -> StatusPass;
+    fn status_empty(&self) -> bool;
+    /// The original producer has new terminal capacity. Wake it outside
+    /// both the physical locks and the shared control gate.
+    fn wake(&self);
+    fn fault(&self, failure: Failure);
+}
+
+/// One process worker per physical boot. The inbox is also borrowed by
+/// the original producer, so every accepted descriptor already owns its
+/// allocation-free handoff capacity.
+#[pin_data]
+pub(crate) struct Deferred<S: Sink> {
+    inbox: Arc<Inbox>,
+    sink: S,
+    #[pin]
+    work: DelayedWork<Self>,
+}
+
+kernel::impl_has_delayed_work! {
+    impl{S: Sink} HasDelayedWork<Deferred<S>> for Deferred<S> { self.work }
+}
+
+impl<S: Sink> Deferred<S> {
+    pub(crate) fn allocate(boot: BootIdentity, count: usize, sink: S) -> Result<Arc<Self>> {
+        let inbox = Inbox::allocate(boot, count)?;
+        Arc::pin_init(
+            pin_init!(Self {
+                inbox, sink,
+                work <- DelayedWork::new(
+                    kernel::c_str!("wave7-terminal-work"),
+                    kernel::static_lock_class!(),
+                    kernel::c_str!("wave7-terminal-timer"),
+                    kernel::static_lock_class!(),
+                ),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    pub(crate) fn inbox(&self) -> &Inbox {
+        &self.inbox
+    }
+
+    fn arm(this: &Arc<Self>, state: &mut State) {
+        if !state.armed && !state.failed && (state.slots.has_ready() || state.status_pending) {
+            state.armed = true;
+            reschedule(this.clone(), 0);
+        }
+    }
+
+    /// Called only after enqueueing a terminal, or a software cancellation
+    /// that transferred an original status owner to the common queue.
+    pub(crate) fn kick(this: &Arc<Self>) {
+        let mut state = this.inbox.state.lock();
+        state.status_pending = true;
+        Self::arm(this, &mut state);
+    }
+
+    pub(crate) fn retired<M: Copy>(
+        this: &Arc<Self>,
+        retirement: Retirement<tx_skb::Owner<M>>,
+        station: impl FnOnce(M) -> Option<StationCharge>,
+    ) -> core::result::Result<(), Rejected<Retirement<tx_skb::Owner<M>>>> {
+        if this.inbox.retired(retirement, station)? {
+            Self::kick(this);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn aborted<M: Copy>(
+        this: &Arc<Self>,
+        owner: tx_skb::Owner<M>,
+        proof: &Quiesced,
+        station: impl FnOnce(M) -> Option<StationCharge>,
+    ) -> core::result::Result<(), Rejected<tx_skb::Owner<M>>> {
+        if this.inbox.aborted(owner, proof, station)? {
+            Self::kick(this);
+        }
+        Ok(())
+    }
+
+    /// Seal admission before returning private staging; old WBM and
+    /// fenced owners may still enter their original slots.
+    pub(crate) fn seal(&self) {
+        self.inbox.seal();
+    }
+
+    /// Join the terminal worker only after the actual physical group fence,
+    /// callback join and original private staging cancellation. Never call
+    /// while holding HIF or the shared Core lock. A failed head is retained
+    /// and can be retried by another explicit recovery pass.
+    pub(crate) fn join_fenced(this: &Arc<Self>, proof: &Quiesced) -> Result {
+        if !proof.contains(this.inbox.boot()) {
+            return Err(EINVAL);
+        }
+        {
+            let mut state = this.inbox.state.lock();
+            if !state.sealing {
+                return Err(EBUSY);
+            }
+            if state.fault.is_some() {
+                return Err(EIO);
+            }
+            state.failed = false;
+            state.status_pending = true;
+            Self::arm(this, &mut state);
+        }
+        loop {
+            flush(&this.work);
+            let state = this.inbox.state.lock();
+            if state.failed || state.fault.is_some() {
+                return Err(EIO);
+            }
+            if !state.armed {
+                let drained = state.slots.drained() && !state.status_pending;
+                drop(state);
+                return if drained && this.sink.status_empty() {
+                    Ok(())
+                } else {
+                    Err(EBUSY)
+                };
+            }
+        }
+    }
+}
+
+impl<S: Sink> WorkItem for Deferred<S> {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        let status_requested = {
+            let mut state = this.inbox.state.lock();
+            core::mem::take(&mut state.status_pending)
+        };
+        let mut progress = false;
+        let mut failure = None;
+        for _ in 0..64 {
+            match this.inbox.step(|terminal| this.sink.join(terminal)) {
+                Ok(true) => progress = true,
+                Ok(false) => break,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        if progress {
+            this.sink.wake();
+        }
+        let mut retry = false;
+        let mut more = false;
+        if failure.is_none() && (progress || status_requested) {
+            for _ in 0..64 {
+                match this.sink.status() {
+                    StatusPass::Idle => {
+                        more = false;
+                        break;
+                    }
+                    StatusPass::Progress => more = true,
+                    StatusPass::Retry => {
+                        retry = true;
+                        more = true;
+                        break;
+                    }
+                    StatusPass::Fault(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut state = this.inbox.state.lock();
+        state.armed = false;
+        state.status_pending |= more;
+        if let Some(error) = failure {
+            state.failed = true;
+            drop(state);
+            this.sink.fault(error);
+        } else if retry && state.sealing {
+            // Do not spin forever during a synchronous fenced join.
+            // Retain original status and allow explicit recovery retry.
+            state.failed = true;
+        } else if retry {
+            state.armed = true;
+            reschedule(this.clone(), 1);
+        } else {
+            Self::arm(&this, &mut state);
+        }
     }
 }
