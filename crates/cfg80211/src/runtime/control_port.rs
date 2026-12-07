@@ -546,8 +546,6 @@ impl Binding {
 ///
 /// # Errors
 /// Invalid original packet header, closed port, stale route or capacity.
-// Preserve the independent scheduler-admission stack boundary in kernel builds.
-#[inline(never)]
 pub fn enqueue<P, O, Q, S, K: KeyAuthority>(
     radio: &mut Radio<P, O, Q, S>,
     link: &Link<'_, K>,
