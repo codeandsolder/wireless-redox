@@ -449,6 +449,7 @@ mod startup_codegen {
     #[used]
     static PLATFORM_START: fn(
         &mut Group,
+        &wireless_ath12k::platform_lifecycle::Admission,
     ) -> core::result::Result<
         (),
         wireless_ath12k::platform_lifecycle::StartupFailure<Error>,

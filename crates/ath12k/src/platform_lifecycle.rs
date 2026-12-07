@@ -579,6 +579,9 @@ pub trait StartupShared: SharedOps {
 pub enum StartupFailure<E> {
     /// An earlier startup or recovery already consumed this attempt.
     Consumed,
+    /// Startup admission was closed or the lease counter exhausted.
+    /// No subsequent startup operation was admitted.
+    Admission(AdmissionError),
     /// Shared resource retention failed.
     Shared(E),
     /// Exact member and stage that failed.
@@ -746,9 +749,15 @@ impl<D: StartupDevice, G: StartupShared<Error = D::Error>> OwnedRecovery<D, G> {
     /// every member before the next stage begins. The group already owns
     /// recovery, so even a failed partial startup retains the exact backend.
     ///
+    /// The original binding coordinator owns the admission gate through
+    /// startup and unbind. Closing it prevents admission of any subsequent
+    /// stage or member operation; an already admitted blocking operation
+    /// may finish. Join the startup worker before advancing recovery.
+    /// Successful return does not supersede concurrent binding invalidation.
+    ///
     /// # Errors
-    /// Consumed attempt or the first failing shared/device startup action.
-    pub fn start_once(&mut self) -> Result<(), StartupFailure<D::Error>> {
+    /// Consumed attempt, closed admission or the first failing startup action.
+    pub fn start_once(&mut self, admission: &Admission) -> Result<(), StartupFailure<D::Error>> {
         if !self.startup_available {
             return Err(StartupFailure::Consumed);
         }
@@ -760,9 +769,11 @@ impl<D: StartupDevice, G: StartupShared<Error = D::Error>> OwnedRecovery<D, G> {
             StartupStage::Boot,
         ] {
             if stage == StartupStage::Retain {
+                let _activity = admission.enter().map_err(StartupFailure::Admission)?;
                 self.ops.shared.retain().map_err(StartupFailure::Shared)?;
             }
             for device in self.ops.devices.iter_mut().flatten() {
+                let _activity = admission.enter().map_err(StartupFailure::Admission)?;
                 let boot = device.boot();
                 let result = match stage {
                     StartupStage::Preflight => device.preflight(),
@@ -777,6 +788,8 @@ impl<D: StartupDevice, G: StartupShared<Error = D::Error>> OwnedRecovery<D, G> {
                 })?;
             }
         }
+        // Detect cancellation during the final blocking member operation too.
+        let _activity = admission.enter().map_err(StartupFailure::Admission)?;
         Ok(())
     }
 }
