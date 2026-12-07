@@ -4,15 +4,16 @@
 # the actual Wave7 boot parser. These are negative/contract tests, never a
 # substitute for a concrete built production APK or physical acceptance.
 set -euo pipefail
-if (( $# != 5 )); then
-    echo "usage: $0 RESOLVED_DIAGNOSTIC_CONFIG RESOLVED_NATIVE_CONFIG BOOT_SCRIPT REAL_DIAGNOSTIC_APK_ADBDUMP SCRATCH" >&2
+if (( $# != 6 )); then
+    echo "usage: $0 RESOLVED_DIAGNOSTIC_CONFIG RESOLVED_NATIVE_CONFIG BOOT_SCRIPT REAL_DIAGNOSTIC_APK_ADBDUMP KERNEL_CONFIG SCRATCH" >&2
     exit 2
 fi
 test_config=$(realpath -e "$1")
 native_config=$(realpath -e "$2")
 boot_script=$(realpath -e "$3")
 metadata=$(realpath -e "$4")
-test_scratch=$(realpath -e "$5")
+kernel_config=$(realpath -e "$5")
+test_scratch=$(realpath -e "$6")
 # shellcheck source=scripts/wave7-production-package.sh
 source "$(dirname "$(realpath "$0")")/../wave7-production-package.sh"
 work=$(mktemp -d "$test_scratch/native-wave7-contract.XXXXXXXX")
@@ -53,7 +54,7 @@ for symbol in CONFIG_TARGET_MULTI_PROFILE CONFIG_TARGET_qualcommbe_ipq53xx_DEVIC
     reject "$symbol" selected_profile "$work/bad.config" "$pkg"
 done
 for required in "$pkg" iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
-    ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr kmod-qrtr-smd kmod-qrtr-mhi kmod-mhi-bus; do
+    ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr kmod-qrtr-smd kmod-qrtr-mhi kmod-mhi-bus kmod-crypto-cmac; do
     sed "/^CONFIG_PACKAGE_$required=y$/d" "$work/native.config" > "$work/bad.config"
     reject "missing $required" selected_profile "$work/bad.config" "$pkg"
 done
@@ -68,6 +69,17 @@ done
 sed 's|^CONFIG_EXTERNAL_SCCACHE_COMMAND=.*|CONFIG_EXTERNAL_SCCACHE_COMMAND="/usr/bin/sccache"|' \
     "$work/native.config" > "$work/bad.config"
 reject unmanaged-compiler selected_profile "$work/bad.config" "$pkg"
+
+# Verify provider selection against the actual prepared kernel, including
+# modular CMAC which does not appear as a static module symbol import.
+pass check_kernel_crypto "$kernel_config"
+for symbol in CRYPTO_AEAD CRYPTO_HASH CRYPTO_MANAGER CRYPTO_AES CRYPTO_CTR CRYPTO_CCM \
+    CRYPTO_GCM CRYPTO_GHASH CRYPTO_LIB_AES CRYPTO_LIB_ARC4 CRYPTO_LIB_GF128MUL CRC32; do
+    sed "s/^CONFIG_$symbol=y$/CONFIG_$symbol=m/" "$kernel_config" > "$work/bad.kernel"
+    reject "non-built-in $symbol" check_kernel_crypto "$work/bad.kernel"
+done
+sed '/^CONFIG_CRYPTO_CMAC=[ym]$/d' "$kernel_config" > "$work/bad.kernel"
+reject missing-cmac check_kernel_crypto "$work/bad.kernel"
 
 # The board parser is authoritative; exercise malformed marker ownership
 # and conflicting module autoload against that real script.
