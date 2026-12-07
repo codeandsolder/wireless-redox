@@ -69,3 +69,23 @@ genlink adapters instantiated: 1,242 functions, maximum frame 2,032 bytes,
 2,048-byte limit. No physical traffic claim. The production frontend must
 supply real link resolution, worker wakeups and the original namespace;
 AP/control integration and native-WiFi clear EAPOL exception remain.
+
+## Published-foundation reconciliation
+
+#266 published at 182f06d and #334 at 9b000ed. The Wave7 candidate
+uses the actual common link queue index and WMM classification (including
+the original skb priority), exact endpoint activation, native pairwise
+key table and common bounded control-port status queue. Reserve a
+notification credit before acceptance and commit only after successful
+scheduler enqueue. Requalify the retained netlink request under the
+current association and check its actual Ethernet bytes. Before terminal
+completion or cancellation, match the reserved route/cookie. Original
+linear skb storage backs status encoding; the common frontend event
+transaction must send outside its control lock and finish exactly once
+after transport. No second status owner or allocator is needed.
+
+Upstream scatter control-port RX encoding is retained. The final candidate
+on 9b000ed passed ARM64 ath12k adapter object code generation with 1,257
+functions and maximum 2,032-byte stack frame (2,048-byte limit). The
+compile-only probe includes genl and netdev adapters and uses the managed
+cache. No installable production module or physical traffic is claimed.
