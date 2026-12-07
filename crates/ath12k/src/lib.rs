@@ -44,6 +44,7 @@ pub mod monitor_mpdu;
 pub mod monitor_output;
 pub mod monitor_status;
 pub mod monitor_telemetry;
+pub mod oscillator_trim;
 pub mod peer;
 pub mod platform_irq;
 pub mod platform_lifecycle;
