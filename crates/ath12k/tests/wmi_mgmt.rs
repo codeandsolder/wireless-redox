@@ -464,3 +464,76 @@ fn discovery_uses_live_radio_and_band_qualified_channel_not_peer_registry() -> T
     );
     Ok(())
 }
+
+#[test]
+fn ap_unassociated_management_preserves_initial_frames_and_rejects_foreign_or_robust_traffic()
+-> TestResult {
+    use wireless_ath12k::wmi_mgmt::ApRoute;
+    use wireless_ieee80211::channel::{Band, Channel};
+    let radio = Radio {
+        boot: BOOT,
+        firmware_pdev: 7,
+    };
+    let route = ApRoute {
+        target: VifTarget {
+            radio,
+            vdev: 3,
+            incarnation: NonZeroU64::MIN,
+        },
+        channel: Channel {
+            band: Band::Ghz5,
+            number: 36,
+        },
+        bssid: LOCAL,
+    };
+    let mut frame = [0; 30];
+    frame[0] = 0xb0;
+    frame[4..10].copy_from_slice(&LOCAL);
+    frame[10..16].copy_from_slice(&ADDRESS);
+    frame[16..22].copy_from_slice(&LOCAL);
+    let bytes = message(&frame, frame.len(), 0)?;
+    let rx = check(Received::parse(&bytes))?;
+    let admitted = check(route.unassociated(radio, rx.metadata(), rx.bytes()))?;
+    assert_eq!(admitted.frame, frame);
+    assert_eq!(admitted.target, route.target);
+    let mut foreign = rx.metadata();
+    foreign.frequency = 5200;
+    assert_eq!(
+        route.unassociated(radio, foreign, &frame).err(),
+        Some(Error::WrongChannel)
+    );
+    assert_eq!(
+        route
+            .unassociated(
+                Radio {
+                    firmware_pdev: 8,
+                    ..radio
+                },
+                rx.metadata(),
+                &frame
+            )
+            .err(),
+        Some(Error::WrongRadio)
+    );
+    frame[4..10].fill(0);
+    assert_eq!(
+        route.unassociated(radio, rx.metadata(), &frame).err(),
+        Some(Error::WrongReceiver)
+    );
+    frame[4..10].copy_from_slice(&LOCAL);
+    frame[1] = 0x40;
+    assert!(route.unassociated(radio, rx.metadata(), &frame).is_err());
+    frame[1] = 0;
+    frame[0] = 0xd0;
+    frame[24] = 8; // SA Query requires an associated peer.
+    assert!(route.unassociated(radio, rx.metadata(), &frame).is_err());
+    frame[0] = 0x40; // broadcast probe request
+    frame[4..10].fill(255);
+    frame[16..22].fill(255);
+    assert!(
+        route
+            .unassociated(radio, rx.metadata(), &frame[..24])
+            .is_ok()
+    );
+    Ok(())
+}
