@@ -235,7 +235,7 @@ const fn cqi_meta() -> wire::Metadata<'static> {
 }
 
 #[test]
-fn cv_cqi_exact_peer_and_sparse_offsets() -> Result<(), String> {
+fn cv_exact_peer_and_ranges() -> Result<(), String> {
     let cv = check(Cv::parse(
         Tlv {
             tag: TAGS.cv,
@@ -274,6 +274,23 @@ fn cv_cqi_exact_peer_and_sparse_offsets() -> Result<(), String> {
         .payload(&data),
         Err(Error::Geometry)
     );
+    for n in 0..CV.len() {
+        assert_eq!(
+            Cv::parse(
+                Tlv {
+                    tag: TAGS.cv,
+                    value: &CV[..n]
+                },
+                TAGS.cv
+            ),
+            Err(Error::Wire)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cqi_preserves_sparse_offsets_and_rejects_bad_extents() -> Result<(), String> {
     let cqi = check(Cqi::parse(
         Tlv {
             tag: TAGS.cqi,
@@ -320,18 +337,6 @@ fn cv_cqi_exact_peer_and_sparse_offsets() -> Result<(), String> {
         ),
         Err(Error::Geometry)
     );
-    for n in 0..CV.len() {
-        assert_eq!(
-            Cv::parse(
-                Tlv {
-                    tag: TAGS.cv,
-                    value: &CV[..n]
-                },
-                TAGS.cv
-            ),
-            Err(Error::Wire)
-        );
-    }
     for n in 0..CQI.len() {
         assert_eq!(
             Cqi::parse(

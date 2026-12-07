@@ -101,6 +101,10 @@ fn release_packet(descriptors: &[wire::Descriptor]) -> Result<Vec<u8>, String> {
     append(&mut packet, 18, &[])?;
     Ok(packet)
 }
+fn parse_release(packet: &[u8]) -> Result<wire::Release<'_>, String> {
+    let message = Message::parse(packet).map_err(|e| format!("{e:?}"))?;
+    wire::Release::parse(message, None).map_err(|e| format!("{e:?}"))
+}
 const fn buffer(address: u64, owner: u32) -> db::Buffer<u32> {
     db::Buffer {
         address,
@@ -210,9 +214,7 @@ fn release_is_atomic_and_tail_is_not_completion() -> Result<(), String> {
         ],
     ] {
         let packet = release_packet(&batch)?;
-        let event =
-            wire::Release::parse(Message::parse(&packet).map_err(|e| format!("{e:?}"))?, None)
-                .map_err(|e| format!("{e:?}"))?;
+        let event = parse_release(&packet)?;
         assert_eq!(
             owner.release(RADIO, event, |r, _| delivered.push(r.buffer.owner)),
             Err(db::Error::Release)
@@ -220,8 +222,7 @@ fn release_is_atomic_and_tail_is_not_completion() -> Result<(), String> {
     }
     assert_eq!(delivered, [] as [u32; 0]);
     let packet = release_packet(&[d1, d0])?;
-    let event = wire::Release::parse(Message::parse(&packet).map_err(|e| format!("{e:?}"))?, None)
-        .map_err(|e| format!("{e:?}"))?;
+    let event = parse_release(&packet)?;
     owner
         .release(RADIO, event, |r, m| {
             delivered.push(r.buffer.owner);
@@ -239,8 +240,7 @@ fn release_is_atomic_and_tail_is_not_completion() -> Result<(), String> {
         .map_err(|e| format!("{e:?}"))?;
     assert_ne!(d0.cookie, d2.cookie);
     let old = release_packet(&[d0])?;
-    let old = wire::Release::parse(Message::parse(&old).map_err(|e| format!("{e:?}"))?, None)
-        .map_err(|e| format!("{e:?}"))?;
+    let old = parse_release(&old)?;
     assert_eq!(
         owner.release(RADIO, old, |r, _| delivered.push(r.buffer.owner)),
         Err(db::Error::Release)
@@ -251,8 +251,7 @@ fn release_is_atomic_and_tail_is_not_completion() -> Result<(), String> {
         Err(db::PostError::Owner(db::Error::Stopped))
     );
     let packet = release_packet(&[d2])?;
-    let event = wire::Release::parse(Message::parse(&packet).map_err(|e| format!("{e:?}"))?, None)
-        .map_err(|e| format!("{e:?}"))?;
+    let event = parse_release(&packet)?;
     let stale = Radio {
         boot: BootIdentity {
             generation: NonZeroU64::MIN.saturating_add(1),
