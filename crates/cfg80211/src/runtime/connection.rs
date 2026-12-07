@@ -291,6 +291,26 @@ pub struct Superseded<B> {
     pub request: Request<B>,
 }
 
+/// Terminal result of an actual driver operation for an original MLME ticket.
+/// Submission or firmware token release alone is not management TX ACK.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DriverCompletion {
+    /// Actual peer and channel preparation completed.
+    Prepared(bool),
+    /// Authenticated station state programming completed.
+    Authenticated(bool),
+    /// Association-specific preparation completed.
+    AssociationPrepared(bool),
+    /// Negotiated peer/link installation completed.
+    Installed(bool),
+    /// Controlled port programming completed.
+    Port(bool),
+    /// Exact management transmission terminal result.
+    Transmitted(bool),
+    /// Qualified firmware SME result, where firmware owns the exchange.
+    Firmware(core::result::Result<mlme::topology::Association, u16>),
+}
+
 /// Original connection resources kept through all native MLME transitions.
 /// The driver keeps any other peer/link/key/physical owners for this ID.
 #[derive(Debug)]
@@ -483,6 +503,90 @@ impl<B: AsRef<[u8]>> Connection<B> {
             peer: original.peer_lifetime,
             authentication: original.authentication,
         })
+    }
+
+    /// Apply actual completion evidence to the retained original request.
+    /// Track every newly generated authentication TX ticket before handing
+    /// its work to the physical producer, including retries.
+    ///
+    /// # Errors
+    /// Foreign, stale or wrong-phase completion.
+    #[inline(never)]
+    pub fn complete_driver(
+        &mut self,
+        native: &mut mlme::Station,
+        ticket: Ticket,
+        completion: DriverCompletion,
+        now: u64,
+    ) -> Result<Effect> {
+        if ticket.connection() != self.binding.id() || native.current() != Some(self.binding.id()) {
+            return Err(Error::STALE);
+        }
+        let effect = match completion {
+            DriverCompletion::Prepared(success) => native.prepared(ticket, success, now),
+            DriverCompletion::Authenticated(success) => native.authenticated(ticket, success, now),
+            DriverCompletion::AssociationPrepared(success) => {
+                native.association_prepared(ticket, success, now)
+            }
+            DriverCompletion::Installed(success) => native.installed(ticket, success, now),
+            DriverCompletion::Port(success) => native.port_result(ticket, success, now),
+            DriverCompletion::Transmitted(acked) => native.tx_status(ticket, acked, now),
+            DriverCompletion::Firmware(result) => native.firmware_result(ticket, result, now),
+        }
+        .map_err(owners::mlme_error)?;
+        self.track_effect(native, effect)
+    }
+
+    /// Process the exact armed deadline; an early or superseded timer has
+    /// no effect. Any retry retains the same original authentication bytes.
+    ///
+    /// # Errors
+    /// Native transition or retained transmission identity inconsistency.
+    #[inline(never)]
+    pub fn expire(
+        &mut self,
+        native: &mut mlme::Station,
+        ticket: Ticket,
+        now: u64,
+    ) -> Result<Effect> {
+        if ticket.connection() != self.binding.id() || native.current() != Some(self.binding.id()) {
+            return Ok(Effect::NONE);
+        }
+        let effect = native.expire(ticket, now).map_err(owners::mlme_error)?;
+        self.track_effect(native, effect)
+    }
+
+    fn track_effect(&mut self, native: &mlme::Station, effect: Effect) -> Result<Effect> {
+        if matches!(
+            effect.work,
+            Work::SendAuthentication(_)
+                | Work::SendExternalAuthentication(..)
+                | Work::RetrySplitAuthentication(..)
+        ) {
+            self.track_authentication(native, effect.work)?;
+        }
+        Ok(effect)
+    }
+
+    /// Arm the exact original retained split authentication transmission
+    /// under the physical producer gate. Duplicate or superseded work
+    /// cannot become hardware visible.
+    ///
+    /// # Errors
+    /// Foreign, stale or already armed transmission.
+    pub fn arm_authentication(
+        &self,
+        native: &mut mlme::Station,
+        exchange: Ticket,
+        transmission: Ticket,
+    ) -> Result<()> {
+        self.authentication_request(transmission)?;
+        if exchange.connection() != self.binding.id() {
+            return Err(Error::STALE);
+        }
+        native
+            .split_tx_arm(exchange, transmission)
+            .map_err(owners::mlme_error)
     }
 
     /// Record the actual authentication work returned by native MLME.

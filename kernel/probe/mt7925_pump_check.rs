@@ -890,7 +890,7 @@ static RUN_SCAN_SERVICE: fn(Arc<ScanService>) = <ScanService as kernel::workqueu
 use prod::connection::{Original, ReleasedConnection, RetiredConnection};
 use wireless_cfg80211::{
     dispatch::bss,
-    runtime::connection::{Selection, Superseded},
+    runtime::connection::{DriverCompletion, Selection, Superseded},
 };
 
 #[used]
@@ -945,3 +945,35 @@ static RELEASE_CONNECTION: fn(
     &mut MtDevice,
     &mut Option<RetiredConnection>,
 ) -> DResult<ReleasedConnection> = MtDevice::release_connection;
+#[used]
+static COMPLETE_CONNECTION: fn(
+    &mut MtDevice,
+    InterfaceId,
+    mlme::Ticket,
+    DriverCompletion,
+    u64,
+) -> DResult<mlme::Effect> = MtDevice::complete_connection;
+#[used]
+static CONNECTION_DEADLINE: fn(&mut MtDevice, InterfaceId) -> DResult<Option<(mlme::Ticket, u64)>> =
+    MtDevice::connection_deadline;
+#[used]
+static EXPIRE_CONNECTION: fn(
+    &mut MtDevice,
+    InterfaceId,
+    mlme::Ticket,
+    u64,
+) -> DResult<mlme::Effect> = MtDevice::expire_connection;
+#[used]
+static INITIAL_AUTHENTICATION: fn(
+    &mut MtDevice,
+    &Inv<'_>,
+    InterfaceId,
+    u64,
+) -> DResult<mlme::Effect> = MtDevice::initial_authentication;
+#[used]
+static ARM_AUTHENTICATION: fn(
+    &mut MtDevice,
+    InterfaceId,
+    mlme::Ticket,
+    mlme::Ticket,
+) -> DResult<()> = MtDevice::arm_authentication;

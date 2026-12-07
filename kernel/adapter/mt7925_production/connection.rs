@@ -14,7 +14,9 @@ use kernel::sync::Arc;
 use wireless_cfg80211::{
     dispatch::{self, bss},
     inventory::{InterfaceId, ProfileSource, Registry},
-    runtime::connection::{Connection, Decode, Released, Request, Retired, Selection, Superseded},
+    runtime::connection::{
+        Connection, Decode, DriverCompletion, Released, Request, Retired, Selection, Superseded,
+    },
 };
 use wireless_mac80211::mlme::{Effect, Ticket, topology::Target};
 
@@ -121,6 +123,100 @@ where
         )?;
         owner.connection = Some(connection);
         Ok(effect)
+    }
+
+    /// Join actual physical completion and arm any returned retry against
+    /// the original request owner. No hardware wait under Core.
+    #[inline(never)]
+    pub(crate) fn complete_connection(
+        &mut self,
+        id: InterfaceId,
+        ticket: Ticket,
+        completion: DriverCompletion,
+        now: u64,
+    ) -> DResult<Effect> {
+        let owner = self.data.station_mut(id)?;
+        owner
+            .connection
+            .as_mut()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?
+            .complete_driver(&mut owner.native, ticket, completion, now)
+    }
+
+    /// The exact deadline of the original connection, rather than a second
+    /// independent timeout or polling state.
+    pub(crate) fn connection_deadline(
+        &mut self,
+        id: InterfaceId,
+    ) -> DResult<Option<(Ticket, u64)>> {
+        let owner = self.data.station_mut(id)?;
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        Ok(owner
+            .native
+            .deadline()
+            .filter(|(ticket, _)| ticket.connection() == connection.binding().id()))
+    }
+
+    pub(crate) fn expire_connection(
+        &mut self,
+        id: InterfaceId,
+        ticket: Ticket,
+        now: u64,
+    ) -> DResult<Effect> {
+        let owner = self.data.station_mut(id)?;
+        let Some(connection) = &mut owner.connection else {
+            return Ok(Effect::NONE);
+        };
+        connection.expire(&mut owner.native, ticket, now)
+    }
+
+    /// Initial userspace split authentication is derived from the exact
+    /// original accepted buffer after native preparation, not re-dispatch.
+    #[inline(never)]
+    pub(crate) fn initial_authentication(
+        &mut self,
+        registry: &Registry<'_, I>,
+        id: InterfaceId,
+        now: u64,
+    ) -> DResult<Effect> {
+        let owner = self.data.station_mut(id)?;
+        let (_, index) = self
+            .scan
+            .as_mut()
+            .ok_or(dispatch::Error::NO_DEVICE)?
+            .connection_resources();
+        owner
+            .connection
+            .as_mut()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?
+            .initial_authentication(
+                registry,
+                &mut owner.native,
+                &mut Decode {
+                    limits: self.configuration.limits,
+                    index,
+                },
+                now,
+            )
+    }
+
+    /// Join a split transmission to its original request while holding the
+    /// actual producer gate, immediately before native visibility.
+    pub(crate) fn arm_authentication(
+        &mut self,
+        id: InterfaceId,
+        exchange: Ticket,
+        transmission: Ticket,
+    ) -> DResult<()> {
+        let owner = self.data.station_mut(id)?;
+        owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?
+            .arm_authentication(&mut owner.native, exchange, transmission)
     }
 
     /// Continue the exact split authentication, retaining the previous

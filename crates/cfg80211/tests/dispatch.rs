@@ -1489,6 +1489,7 @@ fn owned_split_confirm(
     decode: &mut wireless_cfg80211::runtime::connection::Decode<'_>,
     exchange: wireless_mac80211::mlme::Ticket,
 ) -> TestResult {
+    use wireless_cfg80211::runtime::connection::DriverCompletion;
     use wireless_mac80211::mlme::Work;
     let effect = checked(connection.initial_authentication(registry, native, decode, 2))?;
     let Work::SendExternalAuthentication(owner, first) = effect.work else {
@@ -1498,13 +1499,22 @@ fn owned_split_confirm(
     let initial = checked(connection.authentication_request(first))?;
     let auth = checked(checked(initial.view(decode))?.authentication())?;
     assert_eq!(auth.data, [7]);
-    checked(native.split_tx_arm(exchange, first))?;
-    let retry = checked(native.split_tx_status(first, false, 3))?;
+    checked(connection.arm_authentication(native, exchange, first))?;
+    let retry = checked(connection.complete_driver(
+        native,
+        first,
+        DriverCompletion::Transmitted(false),
+        3,
+    ))?;
     let Work::RetrySplitAuthentication(_, previous, next) = retry.work else {
         return Err("retry".into());
     };
     assert_eq!(previous, first);
-    checked(connection.track_authentication(native, retry.work))?;
+    assert!(
+        connection
+            .complete_driver(native, first, DriverCompletion::Transmitted(true), 3)
+            .is_err()
+    );
     assert_eq!(
         connection.authentication_request(first).err(),
         Some(Error::STALE)
@@ -1513,7 +1523,12 @@ fn owned_split_confirm(
         checked(checked(connection.authentication_request(next))?.view(decode))?.authentication(),
     )?;
     assert_eq!(auth.data, [7]);
-    checked(native.split_tx_arm(exchange, next))?;
+    checked(connection.arm_authentication(native, exchange, next))?;
+    assert!(
+        connection
+            .arm_authentication(native, exchange, first)
+            .is_err()
+    );
     assert_eq!(
         auth_response(native, connection.binding().id(), 1, 4)?.work,
         Work::ExternalFrame(exchange)
@@ -1559,12 +1574,12 @@ fn owned_split_confirm(
         .data,
         [8]
     );
-    checked(native.split_tx_arm(exchange, confirm))?;
+    checked(connection.arm_authentication(native, exchange, confirm))?;
     assert_eq!(
         auth_response(native, connection.binding().id(), 2, 6)?.work,
         Work::ExternalFrame(exchange)
     );
-    checked(native.split_tx_status(confirm, true, 7))?;
+    checked(connection.complete_driver(native, confirm, DriverCompletion::Transmitted(true), 7))?;
     Ok(())
 }
 
@@ -1587,8 +1602,14 @@ fn protected_association_message() -> TestResult<Vec<u8>> {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single end-to-end split authentication and drain lifecycle"
+)]
 fn runtime_retains_split_retry_and_actual_association_until_native_drain() -> TestResult {
-    use wireless_cfg80211::runtime::connection::{Authentication, Connection, Selection};
+    use wireless_cfg80211::runtime::connection::{
+        Authentication, Connection, DriverCompletion, Selection,
+    };
     use wireless_mac80211::mlme::{AuthOwner, Work, policy::Algorithm};
     let mut authority = authority()?;
     let mut registry = authority.registry();
@@ -1629,7 +1650,13 @@ fn runtime_retains_split_retry_and_actual_association_until_native_drain() -> Te
     let Work::Prepare(prep) = effect.work else {
         return Err("prepare".into());
     };
-    let Work::SplitAuthentication(exchange, _) = checked(native.prepared(prep, true, 1))?.work
+    let Work::SplitAuthentication(exchange, _) = checked(connection.complete_driver(
+        &mut native,
+        prep,
+        DriverCompletion::Prepared(true),
+        1,
+    ))?
+    .work
     else {
         return Err("exchange".into());
     };
@@ -1943,5 +1970,124 @@ fn scan_events_preserve_requested_units_and_linux_nested_abi() -> TestResult {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single end-to-end retained request and deadline lifecycle"
+)]
+fn runtime_driver_completion_and_exact_timer_retry() -> TestResult {
+    use wireless_cfg80211::runtime::connection::{
+        Authentication, Connection, DriverCompletion, Selection,
+    };
+    use wireless_mac80211::mlme::{AuthOwner, Effect, Work};
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let mut slots = [bss::Slot::empty()];
+    let mut cache = checked(bss::Cache::new(target.id().wiphy(), &mut slots))?;
+    let entry = checked(cache.inform(advertisement(PEER, b"test", false)?, meta(0, -5000)))?;
+    let mut selected = Selection {
+        bss: Some(checked(cache.hold(entry.id, 0))?),
+        topology: station_topology()?,
+        peer: NS,
+        authentication: Authentication {
+            algorithm: 0,
+            owner: AuthOwner::Open,
+        },
+    };
+    let mut buffer = Some(station_auth_message(0, None, false)?);
+    let pointer = buffer.as_ref().ok_or("original")?.as_ptr();
+    let mut request = Some(retained_request(
+        context(),
+        &mut buffer,
+        &registry,
+        &frontend,
+    )?);
+    let mut scratch = [0; INDEX_LEN];
+    let mut decode = connection_decode(&frontend, target, &mut scratch);
+    let mut native = native_station(target)?;
+    let (mut connection, effect) = checked(Connection::begin(
+        &registry,
+        &cache,
+        &mut native,
+        &mut request,
+        &mut selected,
+        &mut decode,
+        0,
+    ))?;
+    let Work::Prepare(prep) = effect.work else {
+        return Err("prepare".into());
+    };
+    let Work::SendAuthentication(first) = checked(connection.complete_driver(
+        &mut native,
+        prep,
+        DriverCompletion::Prepared(true),
+        1,
+    ))?
+    .work
+    else {
+        return Err("authentication".into());
+    };
+    let (armed, deadline) = native.deadline().ok_or("deadline")?;
+    assert_eq!(armed, first);
+    assert!(
+        connection
+            .complete_driver(&mut native, first, DriverCompletion::Installed(true), 2)
+            .is_err()
+    );
+    assert_eq!(
+        checked(connection.expire(&mut native, first, deadline - 1))?.work,
+        Effect::NONE.work
+    );
+    assert_eq!(
+        checked(connection.expire(&mut native, prep, deadline))?.work,
+        Effect::NONE.work
+    );
+    let Work::SendAuthentication(retry) =
+        checked(connection.expire(&mut native, first, deadline))?.work
+    else {
+        return Err("retry".into());
+    };
+    assert_ne!(first, retry);
+    assert_eq!(
+        connection.authentication_request(first).err(),
+        Some(Error::STALE)
+    );
+    assert!(core::ptr::eq(
+        checked(connection.authentication_request(retry))?,
+        connection.primary(),
+    ));
+    assert!(
+        connection
+            .complete_driver(
+                &mut native,
+                first,
+                DriverCompletion::Transmitted(true),
+                deadline
+            )
+            .is_err()
+    );
+    assert_eq!(
+        checked(connection.expire(&mut native, first, deadline))?.work,
+        Effect::NONE.work
+    );
+    let Work::Drain(drain, _) =
+        checked(connection.socket_closed(&mut native, context().socket, deadline + 1))?.work
+    else {
+        return Err("drain".into());
+    };
+    let retired = checked(Connection::drained(
+        &mut Some(connection),
+        &mut native,
+        drain,
+        deadline + 2,
+    ))?;
+    let original = retired.primary.into_buffer();
+    assert_eq!(original.as_ptr(), pointer);
+    checked(cache.release(retired.bss))?;
     Ok(())
 }
