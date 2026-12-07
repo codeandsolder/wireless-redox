@@ -26,6 +26,7 @@ pub mod dp_lmac;
 pub mod dp_poll;
 pub mod dp_resources;
 pub mod dp_service;
+pub mod dynamic_link;
 pub mod firmware_boot;
 pub mod firmware_files;
 pub mod firmware_memory;
