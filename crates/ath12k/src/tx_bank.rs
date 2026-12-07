@@ -191,7 +191,9 @@ impl Table {
 }
 
 /// Live original peer and committed VDEV evidence for baseline single-link
-/// data. The station bank uses its associated BSS AST, not the firmware
+/// data.
+///
+/// The station bank uses its associated BSS AST, not the firmware
 /// link-peer number. AP banks use destination-address lookup; the selected
 /// remote or local self peer still owns upper admission and retirement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
