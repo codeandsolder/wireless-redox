@@ -121,8 +121,8 @@ where
         qualified: &control_port::Transmit<'_>,
         packet: P,
         header: impl FnOnce(&P) -> Option<EthernetHeader>,
-        cookies: &mut control_port::Cookies,
-    ) -> core::result::Result<Option<NonZeroU64>, Rejected<P>> {
+        cookie: Option<NonZeroU64>,
+    ) -> core::result::Result<(), Rejected<P>> {
         let route = qualified.route();
         if let Err(reason) = self.validate(link, route) {
             return Err(Rejected { reason, packet });
@@ -137,7 +137,7 @@ where
             qualified,
             packet,
             header,
-            cookies,
+            cookie,
             self.clock.1,
         )
         .map_err(Into::into)

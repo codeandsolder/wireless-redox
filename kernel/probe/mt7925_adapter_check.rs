@@ -58,9 +58,9 @@ static NATIVE_ENQUEUE_CONTROL: fn(
     &NativeLink<'_>,
     &wireless_cfg80211::runtime::control_port::Transmit<'_>,
     host_skb::HostSkb,
-    &mut wireless_cfg80211::runtime::control_port::Cookies,
-) -> core::result::Result<
     Option<core::num::NonZeroU64>,
+) -> core::result::Result<
+    (),
     wireless_cfg80211::runtime::station::Rejected<host_skb::HostSkb>,
 > = native_station_tx::enqueue_control;
 

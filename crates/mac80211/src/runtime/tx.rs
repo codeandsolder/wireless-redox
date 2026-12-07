@@ -448,6 +448,12 @@ impl<P> Packet<P> {
         self.route
     }
 
+    /// Original control-port status cookie, if accepted with this packet.
+    #[must_use = "retain the original notification credit"]
+    pub const fn status_cookie(&self) -> Option<NonZeroU64> {
+        self.intent.cookie()
+    }
+
     /// Borrow the original packet owner.
     #[must_use = "inspect the original owner without copying it"]
     pub const fn packet(&self) -> &P {
@@ -481,6 +487,11 @@ impl Reservation {
     #[must_use = "revalidate the original route"]
     pub const fn route(self) -> Route {
         self.route
+    }
+    /// Original control-port status cookie carried by this reservation.
+    #[must_use = "retain the original notification credit"]
+    pub const fn status_cookie(self) -> Option<NonZeroU64> {
+        self.intent.cookie()
     }
 }
 
@@ -538,6 +549,12 @@ impl Publication {
     #[must_use = "request qualified physical TX status when required"]
     pub const fn status_requested(self) -> bool {
         self.reservation.intent.cookie().is_some()
+    }
+
+    /// Original control-port status cookie carried by this publication.
+    #[must_use = "qualify the terminal notification credit before retirement"]
+    pub const fn status_cookie(self) -> Option<NonZeroU64> {
+        self.reservation.status_cookie()
     }
 
     /// Current agreement/aggregation owner for the exact sequence domain.

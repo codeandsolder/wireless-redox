@@ -5,7 +5,7 @@ use wireless_cfg80211::{
     inventory::{LinkNumber, LinkSpec},
     runtime::{
         connection::{Authentication, Connection, Selection},
-        control_port::{self as port, Binding, Cookies, Delivery},
+        control_port::{self as port, Binding, Cookies, Delivery, status},
     },
 };
 use wireless_ieee80211::{
@@ -334,17 +334,30 @@ fn send_control(
     let mut packet = qualified.header().to_wire().to_vec();
     packet.extend_from_slice(qualified.payload());
     let pointer = packet.as_ptr();
-    let mut cookies = Cookies::default();
-    let cookie = checked(port::enqueue(
+    let mut statuses = checked(status::Queue::new(
+        Cookies::default(),
+        vec![status::Slot::EMPTY],
+    ))?;
+    // Abandon an uncommitted credit, then accept the next one.
+    let abandoned = checked(statuses.reserve(*binding, &qualified, NS, NS))?.cookie();
+    let credit = checked(statuses.reserve(*binding, &qualified, NS, NS))?;
+    let cookie = credit.cookie();
+    assert_ne!(abandoned, cookie);
+    checked(port::enqueue(
         radio,
         link,
         &qualified,
         packet,
         |bytes| header(bytes),
-        &mut cookies,
+        Some(cookie),
         10_000,
-    ))?
-    .ok_or("cookie")?;
+    ))?;
+    credit.commit();
+    assert!(matches!(
+        statuses.reserve(*binding, &qualified, NS, NS),
+        Err(Error::NO_SPACE)
+    ));
+    checked(statuses.awaiting(route, Some(cookie)))?;
     let q = select(radio)?;
     let (packet, reservation) =
         checked(radio.reserve(link.peer, link.station, q, |_| 100))?.into_parts();
@@ -375,27 +388,113 @@ fn send_control(
             .complete(retry, Completion::Unmeasured, 10_004)
             .is_err()
     );
+    let packet = finish_status(
+        reg,
+        *binding,
+        &qualified,
+        &mut statuses,
+        status::Completed {
+            packet,
+            terminal,
+            acked: false,
+        },
+    )?;
+    drain_status(
+        reg,
+        *binding,
+        &qualified,
+        link,
+        radio,
+        &mut statuses,
+        packet,
+    )
+}
+
+type StatusQueue = status::Queue<Vec<u8>, NonZeroU64, Vec<status::Slot<Vec<u8>, NonZeroU64>>>;
+
+fn finish_status(
+    reg: &Registry<'_, Profile<'static>>,
+    binding: Binding,
+    qualified: &port::Transmit<'_>,
+    statuses: &mut StatusQueue,
+    completed: status::Completed<Vec<u8>>,
+) -> TestResult<Vec<u8>> {
     let mut wire = [0; 256];
-    let status =
-        checked(binding.status(reg, &terminal, Span::linear(&packet), false))?.ok_or("status")?;
-    let event = checked(status.event(replies::Encoding::new(&mut wire, 0, false)))?;
+    let (route, cookie, _) = completed.terminal.status().ok_or("cookie")?;
+    let pointer = completed.packet.as_ptr();
+    checked(statuses.complete(completed))?;
+    assert!(statuses.awaiting(route, Some(cookie)).is_err());
+    assert_eq!(statuses.ready(), Some((cookie, &NS)));
+    assert!(statuses.finish(cookie).is_err());
+    assert!(matches!(
+        statuses.prepare(
+            reg,
+            cookie,
+            |p| Span::linear(p),
+            replies::Encoding::new(&mut [], 0, false)
+        ),
+        Err(Error::MESSAGE_SIZE)
+    ));
+    assert_eq!(statuses.ready(), Some((cookie, &NS)));
+    let event = checked(statuses.prepare(
+        reg,
+        cookie,
+        |p| Span::linear(p),
+        replies::Encoding::new(&mut wire, 0, false),
+    ))?;
+    assert!(statuses.ready().is_none());
+    assert!(
+        statuses
+            .prepare(
+                reg,
+                cookie,
+                |p| Span::linear(p),
+                replies::Encoding::new(&mut wire, 0, false)
+            )
+            .is_err()
+    );
     assert_eq!(
         event.destination,
         replies::Destination::Multicast(NS, Multicast::Mlme)
     );
     assert_eq!(wire[0], u::NL80211_CMD_CONTROL_PORT_FRAME_TX_STATUS);
+    assert!(matches!(
+        statuses.reserve(binding, qualified, NS, NS),
+        Err(Error::NO_SPACE)
+    ));
+    let (completed, namespace) = checked(statuses.finish(cookie))?;
+    assert_eq!(namespace, NS);
+    assert_eq!(completed.packet.as_ptr(), pointer);
+    assert!(statuses.empty());
+    assert!(statuses.finish(cookie).is_err());
+    Ok(completed.packet)
+}
+
+fn drain_status(
+    reg: &Registry<'_, Profile<'static>>,
+    binding: Binding,
+    qualified: &port::Transmit<'_>,
+    link: &port::Link<'_, wireless_mac80211::rx_security::Keys<[u8; 16]>>,
+    radio: &mut Tx,
+    statuses: &mut StatusQueue,
+    packet: Vec<u8>,
+) -> TestResult {
     let pointer = packet.as_ptr();
-    let next = checked(port::enqueue(
+    let credit = checked(statuses.reserve(binding, qualified, NS, NS))?;
+    let next = credit.cookie();
+    checked(port::enqueue(
         radio,
         link,
-        &qualified,
+        qualified,
         packet,
         |bytes| header(bytes),
-        &mut cookies,
+        Some(next),
         10_005,
-    ))?
-    .ok_or("cancelled cookie")?;
-    assert_ne!(next, cookie);
+    ))?;
+    credit.commit();
+    let mut wire = [0; 256];
+    let route = qualified.route();
+    let q = route.queue();
     checked(radio.close_queue(route))?;
     let (packet, terminal) = checked(radio.drain(link.peer, q))?
         .ok_or("drained skb")?
@@ -408,6 +507,25 @@ fn send_control(
         Err(Error::PROTOCOL)
     ));
     assert!(checked(binding.status(reg, &terminal, frame, false))?.is_some());
+    let mut completed = statuses
+        .complete(status::Completed {
+            packet,
+            terminal,
+            acked: true,
+        })
+        .err()
+        .ok_or("invalid ACK accepted")?;
+    completed.acked = false;
+    checked(statuses.complete(completed))?;
+    checked(statuses.prepare(
+        reg,
+        next,
+        |p| Span::linear(p),
+        replies::Encoding::new(&mut wire, 0, false),
+    ))?;
+    let (completed, _) = checked(statuses.finish(next))?;
+    assert_eq!(completed.packet.as_ptr(), pointer);
+    assert!(statuses.empty());
     Ok(())
 }
 

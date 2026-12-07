@@ -46,9 +46,9 @@ pub(crate) fn enqueue_control<I: ProfileSource, R: PolicyProvider, K: KeyAuthori
     link: &station::TxLink<'_, K>,
     request: &control_port::Transmit<'_>,
     packet: HostSkb,
-    cookies: &mut control_port::Cookies,
-) -> core::result::Result<Option<NonZeroU64>, station::Rejected<HostSkb>> {
-    gate.enqueue_control(link, request, packet, HostSkb::header, cookies)
+    cookie: Option<NonZeroU64>,
+) -> core::result::Result<(), station::Rejected<HostSkb>> {
+    gate.enqueue_control(link, request, packet, HostSkb::header, cookie)
 }
 
 /// Retain the original packet and receipt before any DMA mapping. The

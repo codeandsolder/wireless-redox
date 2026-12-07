@@ -30,6 +30,8 @@ use crate::{
     runtime::connection::Connection,
 };
 
+pub mod status;
+
 /// IEEE 802.1X PAE group address.
 pub const PAE_GROUP: [u8; 6] = [1, 0x80, 0xc2, 0, 0, 3];
 /// RSN preauthentication `EtherType`.
@@ -356,27 +358,20 @@ pub fn enqueue<P, O, Q, S, K: KeyAuthority>(
     qualified: &Transmit<'_>,
     packet: P,
     header: impl FnOnce(&P) -> Option<EthernetHeader>,
-    cookies: &mut Cookies,
+    cookie: Option<NonZeroU64>,
     now_us: u64,
-) -> core::result::Result<Option<NonZeroU64>, mac::Rejected<P>>
+) -> core::result::Result<(), mac::Rejected<P>>
 where
     O: DerefMut<Target = [OwnerSlot]>,
     Q: DerefMut<Target = [QueueSlot]>,
     S: DerefMut<Target = [PacketSlot<mac::Packet<P>>]>,
 {
-    let cookie = if qualified.status {
-        match cookies.allocate() {
-            Ok(cookie) => Some(cookie),
-            Err(_) => {
-                return Err(mac::Rejected {
-                    reason: mac::Error::Queue(wireless_mac80211::tx_scheduler::Error::Exhausted),
-                    packet,
-                });
-            }
-        }
-    } else {
-        None
-    };
+    if qualified.status != cookie.is_some() {
+        return Err(mac::Rejected {
+            reason: mac::Error::Protocol,
+            packet,
+        });
+    }
     radio.enqueue_control(
         link.peer,
         link.station,
@@ -388,6 +383,5 @@ where
             cookie,
             now_us,
         },
-    )?;
-    Ok(cookie)
+    )
 }
