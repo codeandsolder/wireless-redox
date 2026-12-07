@@ -152,6 +152,8 @@ struct sk_buff *wireless_redox_rx_skb_clone_range(struct sk_buff *skb,
 int wireless_redox_rx_skb_chain(struct sk_buff *head, struct sk_buff *part);
 int wireless_redox_rx_skb_rewrite(struct sk_buff *skb, u32 offset, u32 bytes,
                                   const u8 *header);
+int wireless_redox_rx_skb_destination(struct sk_buff *skb, const u8 *destination);
+int wireless_redox_rx_skb_payload(const struct sk_buff *skb, u8 *output, u32 bytes);
 int wireless_redox_rx_skb_enqueue(struct sk_buff *skb, struct net_device *dev,
                                   bool checksum_verified);
 
@@ -220,6 +222,28 @@ int wireless_redox_rx_skb_rewrite(struct sk_buff *skb, u32 offset, u32 bytes,
 	skb_pull(skb, offset);
 	skb_trim(skb, bytes);
 	return 0;
+}
+
+/* Only the exceptional control-port Ethernet path needs header mutation. */
+int wireless_redox_rx_skb_destination(struct sk_buff *skb, const u8 *destination)
+{
+	int ret;
+
+	if (skb->len < ETH_HLEN || skb_shared(skb))
+		return -EINVAL;
+	ret = skb_ensure_writable(skb, ETH_HLEN);
+	if (ret)
+		return ret;
+	memcpy(skb->data, destination, ETH_ALEN);
+	return 0;
+}
+
+/* Encode the exact nonlinear payload directly into the netlink attribute. */
+int wireless_redox_rx_skb_payload(const struct sk_buff *skb, u8 *output, u32 bytes)
+{
+	if (skb->len < ETH_HLEN || bytes != skb->len - ETH_HLEN || bytes > INT_MAX)
+		return -EINVAL;
+	return skb_copy_bits(skb, ETH_HLEN, output, bytes);
 }
 
 /* The MT7925 RX workers run in process context, not NAPI softirq. */

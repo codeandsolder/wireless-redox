@@ -230,14 +230,11 @@ fn key(peer: &mut TestPeer) -> TestResult {
     checked(peer.select_key(Some(0)))
 }
 
-const fn frame(destination: [u8; 6], protocol: u16) -> Ethernet<'static> {
-    Ethernet {
-        header: EthernetHeader {
-            destination,
-            source: PEER,
-            protocol,
-        },
-        payload: Span::linear(&[1, 2, 3, 4]),
+const fn frame(destination: [u8; 6], protocol: u16) -> EthernetHeader {
+    EthernetHeader {
+        destination,
+        source: PEER,
+        protocol,
     }
 }
 
@@ -260,7 +257,12 @@ fn rx_check(
             assert_eq!(rx.socket, context().socket);
             assert!(rx.unencrypted);
             let mut wire = [0; 256];
-            let event = checked(rx.event(replies::Encoding::new(&mut wire, 0, false)))?;
+            let event = checked(
+                rx.event(replies::Encoding::new(&mut wire, 0, false), 4, |out| {
+                    out.copy_from_slice(&[1, 2, 3, 4]);
+                    Ok(())
+                }),
+            )?;
             assert_eq!(
                 event.destination,
                 replies::Destination::Unicast(context().socket)
@@ -281,6 +283,24 @@ fn rx_check(
                 a.push(u::NL80211_ATTR_FRAME, &[1, 2, 3, 4])
             })?;
             assert_eq!(&wire[..event.length], expected.as_mut_slice());
+            for capacity in 0..event.length {
+                let mut invoked = false;
+                let result = rx.event(
+                    replies::Encoding::new(&mut wire[..capacity], 0, false),
+                    4,
+                    |_| {
+                        invoked = true;
+                        Ok(())
+                    },
+                );
+                assert_eq!(result.err(), Some(Error::MESSAGE_SIZE));
+                assert!(!invoked, "payload read before the complete attribute fits");
+            }
+            let failed = rx.event(replies::Encoding::new(&mut wire, 0, false), 4, |out| {
+                out[0] = 0xff;
+                Err(wireless_cfg80211::nl80211::Error::Payload)
+            });
+            assert_eq!(failed.err(), Some(Error::PROTOCOL));
         }
         _ => return Err("incorrect transport".into()),
     }

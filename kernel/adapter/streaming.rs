@@ -40,6 +40,8 @@ unsafe extern "C" {
         bytes: u32,
         header: *const u8,
     ) -> c_int;
+    fn wireless_redox_rx_skb_destination(skb: *mut sk_buff, destination: *const u8) -> c_int;
+    fn wireless_redox_rx_skb_payload(skb: *const sk_buff, output: *mut u8, bytes: u32) -> c_int;
     fn wireless_redox_rx_skb_enqueue(
         skb: *mut sk_buff,
         dev: *mut net_device,
@@ -534,6 +536,21 @@ impl ReceiveSkb {
     pub(super) fn len(&self) -> u32 {
         // SAFETY: this private skb reference is live and initialized.
         unsafe { wireless_redox_skb_length(self.0.as_ptr()) }
+    }
+
+    pub(super) fn rewrite_destination(&mut self, destination: [u8; 6]) -> Result {
+        // SAFETY: private skb metadata; helper makes only the header writable.
+        kernel::error::to_result(unsafe {
+            wireless_redox_rx_skb_destination(self.0.as_ptr(), destination.as_ptr())
+        })
+    }
+
+    pub(super) fn copy_payload(&self, output: &mut [u8]) -> Result {
+        let count = u32::try_from(output.len()).map_err(|_| EOVERFLOW)?;
+        // SAFETY: live private skb, exclusive output for exactly count bytes.
+        kernel::error::to_result(unsafe {
+            wireless_redox_rx_skb_payload(self.0.as_ptr(), output.as_mut_ptr(), count)
+        })
     }
 
     fn allocate(bytes: usize) -> Result<Self> {

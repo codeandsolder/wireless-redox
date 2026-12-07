@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Publish the original authenticated RX owners to the exact shared
+//! station, endpoint or netlink socket. The association delivery gate
+//! serializes this producer against native link and replay retirement.
+
+use kernel::sync::Arc;
+use wireless_cfg80211::{
+    dispatch::{self, replies::ControlRx},
+    endpoint::Activation,
+    inventory::{InterfaceId, WiphyId},
+    nl80211::Error as WireError,
+    regulatory::PolicyProvider,
+    runtime::{
+        control_port::Delivery,
+        production::{EventPhase, EventWork},
+    },
+};
+use wireless_ieee80211::msdu::EthernetHeader;
+use wireless_mt7925::{
+    rx_admission::{Admitted, Link},
+    tx_admission::InterfaceRoute,
+};
+
+use super::{
+    genl::{Net, Publisher},
+    mt7925_rx::{EthernetBatch, EthernetFrame},
+    mt7925_wiphy::Published,
+    netdev::{Endpoint, Transmit},
+    production_core::Core,
+    production_station::Datapath,
+};
+
+type Route = Activation<InterfaceRoute>;
+type DResult<T> = dispatch::Result<T>;
+type Project<F, R> = fn(&F) -> &Datapath<R>;
+type EndpointOf<F, T> = fn(&F, InterfaceId) -> Option<Arc<Endpoint<T>>>;
+
+enum Destination<T: Transmit<Route = InterfaceRoute>> {
+    Ethernet(Arc<Endpoint<T>>, Route, EthernetHeader),
+    Control(Net, Route, ControlRx),
+}
+
+/// Retain an original event receipt if the transport delivered but the
+/// shared owner join failed. Do not retry publication or retire the PHY
+/// while the original receipt is outstanding.
+struct Pending {
+    work: Option<EventWork<()>>,
+    delivered: Option<DResult<()>>,
+}
+
+#[derive(Default)]
+pub(crate) struct Report {
+    pub(crate) ethernet: usize,
+    pub(crate) control: usize,
+    pub(crate) dropped: usize,
+}
+
+pub(crate) struct Ingress<F, G, R, T: Transmit<Route = InterfaceRoute>> {
+    core: Core<Published, F, G>,
+    wiphy: WiphyId,
+    publisher: Publisher,
+    project: Project<F, R>,
+    endpoint: EndpointOf<F, T>,
+    pending: Option<Pending>,
+}
+
+impl<F, G, R: PolicyProvider, T: Transmit<Route = InterfaceRoute>> Ingress<F, G, R, T> {
+    pub(crate) fn new(
+        core: Core<Published, F, G>,
+        wiphy: WiphyId,
+        publisher: Publisher,
+        project: Project<F, R>,
+        endpoint: EndpointOf<F, T>,
+    ) -> Self {
+        Self {
+            core,
+            wiphy,
+            publisher,
+            project,
+            endpoint,
+            pending: None,
+        }
+    }
+
+    /// Join outstanding transport work before accepting more receive owners
+    /// and again after the producer is closed, before frontend retirement.
+    pub(crate) fn join(&mut self) -> DResult<()> {
+        if let Some(pending) = &mut self.pending {
+            self.core.finish_notification(
+                &mut pending.work,
+                pending.delivered.ok_or(dispatch::Error::PROTOCOL)?,
+                |_, _, (), _| (),
+            )?;
+            self.pending = None;
+        }
+        Ok(())
+    }
+
+    fn destination(
+        &self,
+        source: Link,
+        frame: &EthernetFrame,
+        protected: bool,
+    ) -> DResult<Destination<T>> {
+        self.core.live(self.wiphy, |frontend, registry| {
+            let (owner, delivery) =
+                (self.project)(frontend).receive(registry, source, frame.header(), protected)?;
+            let activation = owner.activation()?;
+            match delivery {
+                Delivery::Ethernet(header) => Ok(Destination::Ethernet(
+                    (self.endpoint)(frontend, owner.id()).ok_or(dispatch::Error::STALE)?,
+                    activation,
+                    header,
+                )),
+                Delivery::Netlink(rx) => {
+                    Ok(Destination::Control(owner.net().clone(), activation, rx))
+                }
+            }
+        })?
+    }
+
+    fn control(
+        &mut self,
+        source: Link,
+        frame: &EthernetFrame,
+        protected: bool,
+        net: &Net,
+        activation: Route,
+        original: ControlRx,
+    ) -> DResult<()> {
+        let length = frame
+            .payload_len()
+            .map_err(|e| dispatch::Error::platform(e.to_errno()))?;
+        let capacity = length
+            .checked_add(128)
+            .ok_or(dispatch::Error::MESSAGE_SIZE)?;
+        let result = self.core.notify(
+            self.wiphy,
+            EventPhase::Live,
+            self.publisher,
+            Some(net),
+            capacity,
+            |frontend, registry, output| {
+                let (owner, delivery) = (self.project)(frontend).receive(
+                    registry,
+                    source,
+                    frame.header(),
+                    protected,
+                )?;
+                let Delivery::Netlink(rx) = delivery else {
+                    return Err(dispatch::Error::STALE);
+                };
+                if owner.activation()? != activation
+                    || rx.socket != original.socket
+                    || rx.interface.id != original.interface.id
+                    || rx.link != original.link
+                {
+                    return Err(dispatch::Error::STALE);
+                }
+                let event = rx.event(output, length, |out| {
+                    frame.copy_payload(out).map_err(|_| WireError::Payload)
+                })?;
+                Ok((event, ()))
+            },
+            |_, _, (), delivered| delivered,
+        );
+        match result {
+            Ok(delivered) => delivered,
+            Err(error) => {
+                if error.retained.is_some() {
+                    self.pending = Some(Pending {
+                        work: error.retained,
+                        delivered: error.delivery,
+                    });
+                }
+                Err(error.error)
+            }
+        }
+    }
+
+    /// The caller holds the native association delivery gate but not the
+    /// state, station or ring mutex. All netif_rx and netlink publication
+    /// occur outside Core. A failed control-port delivery never becomes
+    /// Ethernet delivery. Invalid individual MSDUs do not suppress the
+    /// remainder of an already authenticated aggregate.
+    pub(crate) fn deliver(&mut self, source: Link, batch: EthernetBatch) -> DResult<Report> {
+        self.join()?;
+        let protected = matches!(batch.admitted, Admitted::Protected(_));
+        let mut report = Report::default();
+        for mut frame in batch.frames {
+            match self.destination(source, &frame, protected) {
+                Ok(Destination::Ethernet(endpoint, activation, header)) => {
+                    let bytes = frame.len();
+                    let delivered = frame.rewrite(header).and_then(|()| {
+                        endpoint.with_receive(activation, |receive| {
+                            // SAFETY: the exact activation lease retains the
+                            // registered netdev; the skb is still private.
+                            let accepted = unsafe { frame.enqueue(receive.device()) } == 0;
+                            receive.account(bytes, accepted);
+                            accepted
+                        })
+                    });
+                    if delivered == Ok(true) {
+                        report.ethernet += 1;
+                    } else {
+                        report.dropped += 1;
+                    }
+                }
+                Ok(Destination::Control(net, activation, rx)) => {
+                    match self.control(source, &frame, protected, &net, activation, rx) {
+                        Ok(()) => report.control += 1,
+                        Err(error) if self.pending.is_some() => return Err(error),
+                        Err(_) => report.dropped += 1,
+                    }
+                }
+                Err(_) => report.dropped += 1,
+            }
+        }
+        Ok(report)
+    }
+}

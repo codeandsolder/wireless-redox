@@ -128,7 +128,7 @@ use wireless_cfg80211::{
     inventory::{InterfaceId, Registry},
     runtime::{control_port, station},
 };
-use wireless_ieee80211::msdu::Ethernet;
+use wireless_ieee80211::msdu::EthernetHeader;
 use wireless_mac80211::{mlme, tx_scheduler::Policy};
 use wireless_mt7925::{rx_admission, status::Station as PhysicalStation};
 type Inv<'a> = Registry<'a, Published>;
@@ -190,13 +190,13 @@ static ENQUEUE_CONTROL: fn(
     station::Rejected<CpuPacket>,
 > = Shared::enqueue_control;
 #[used]
-static RECEIVE: for<'a> fn(
+static RECEIVE: fn(
     &StationOwner,
     &Inv<'_>,
     rx_admission::Link,
-    Ethernet<'a>,
+    EthernetHeader,
     bool,
-) -> DResult<control_port::Delivery<'a>> = StationOwner::receive;
+) -> DResult<control_port::Delivery> = StationOwner::receive;
 #[used]
 static CLOSE_STATION: fn(&mut Shared, InterfaceId) -> DResult<()> = Shared::close;
 #[used]
@@ -207,3 +207,21 @@ static RETIRE_PEER: fn(&mut Shared, InterfaceId) -> DResult<()> = Shared::retire
 static REMOVE: fn(&mut Shared, InterfaceId) -> DResult<KBox<StationOwner>> = Shared::remove;
 #[used]
 static SEAL_TERMINAL: fn(&Status) -> Result = terminal::Deferred::seal_join;
+
+type RxIngress = super::production_rx::Ingress<Shared, (), rf::Policy<'static>, Endpoint>;
+#[used]
+static RX_INGRESS: fn(
+    Core<Published, Shared, ()>,
+    WiphyId,
+    super::genl::Publisher,
+    fn(&Shared) -> &Shared,
+    fn(&Shared, InterfaceId) -> Option<Arc<super::netdev::Endpoint<Endpoint>>>,
+) -> RxIngress = RxIngress::new;
+#[used]
+static RX_DELIVER: fn(
+    &mut RxIngress,
+    rx_admission::Link,
+    super::mt7925_rx::EthernetBatch,
+) -> DResult<super::production_rx::Report> = RxIngress::deliver;
+#[used]
+static RX_JOIN: fn(&mut RxIngress) -> DResult<()> = RxIngress::join;

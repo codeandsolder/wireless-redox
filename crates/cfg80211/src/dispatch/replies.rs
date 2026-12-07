@@ -27,8 +27,11 @@ pub use regulatory::{
 const NEST: u16 = 1 << 15;
 
 impl From<WireError> for Error {
-    fn from(_: WireError) -> Self {
-        Self::MESSAGE_SIZE
+    fn from(error: WireError) -> Self {
+        match error {
+            WireError::Payload => Self::PROTOCOL,
+            WireError::ShortOutput | WireError::AttributeLength => Self::MESSAGE_SIZE,
+        }
     }
 }
 

@@ -19,7 +19,7 @@ use wireless_cfg80211::{
         station::{self, LinkBinding, TxLink},
     },
 };
-use wireless_ieee80211::{msdu::Ethernet, scatter::Span};
+use wireless_ieee80211::{msdu::EthernetHeader, scatter::Span};
 use wireless_mac80211::{
     mlme::{self, Admission, topology::LINK_COUNT},
     runtime::tx::{
@@ -134,6 +134,14 @@ impl StationOwner {
 
     pub(crate) const fn id(&self) -> InterfaceId {
         self.id
+    }
+
+    pub(crate) fn activation(&self) -> dispatch::Result<Activation<InterfaceRoute>> {
+        self.activation.ok_or(dispatch::Error::STALE)
+    }
+
+    pub(crate) fn net(&self) -> &Net {
+        &self.net
     }
 
     pub(crate) fn peer_mut(&mut self) -> dispatch::Result<&mut TxPeer> {
@@ -253,13 +261,13 @@ impl StationOwner {
     /// Receive policy for an actual native association producer. Native RX
     /// has already checked WCID, replay, key epoch and link revision; shared
     /// delivery additionally checks exact MLME/port and socket incarnation.
-    pub(crate) fn receive<'a>(
+    pub(crate) fn receive(
         &self,
         registry: &Inv<'_>,
         source: wireless_mt7925::rx_admission::Link,
-        frame: Ethernet<'a>,
+        header: EthernetHeader,
         protected: bool,
-    ) -> dispatch::Result<control::Delivery<'a>> {
+    ) -> dispatch::Result<control::Delivery> {
         let peer = self.peer()?;
         let link = self.link(source.id)?;
         if self.activation.is_none()
@@ -276,7 +284,7 @@ impl StationOwner {
                 peer,
                 source: link.queues.source(),
             },
-            frame,
+            header,
             protected,
         )
     }
@@ -368,6 +376,30 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         };
         *slot = Some(owner);
         Ok(())
+    }
+
+    /// Resolve the original physical peer and link revision, not the reusable
+    /// WCID or a guessed primary interface. An ambiguous owner is rejected.
+    pub(crate) fn receive(
+        &self,
+        registry: &Inv<'_>,
+        source: rx_admission::Link,
+        header: EthernetHeader,
+        protected: bool,
+    ) -> dispatch::Result<(&StationOwner, control::Delivery)> {
+        if source.station.epoch != self.epoch {
+            return Err(dispatch::Error::STALE);
+        }
+        let mut owners = self.stations.iter().flatten().filter(|owner| {
+            owner
+                .link(source.id)
+                .is_ok_and(|link| link.native == source)
+        });
+        let owner = owners.next().ok_or(dispatch::Error::STALE)?;
+        if owners.next().is_some() {
+            return Err(dispatch::Error::PROTOCOL);
+        }
+        Ok((owner, owner.receive(registry, source, header, protected)?))
     }
 
     pub(crate) fn station_mut(&mut self, id: InterfaceId) -> dispatch::Result<&mut StationOwner> {

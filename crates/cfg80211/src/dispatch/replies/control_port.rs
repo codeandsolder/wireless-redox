@@ -5,50 +5,52 @@
 use super::{Destination, Encoding, Error, Event, Multicast, Result, Socket, identity, message};
 use crate::{
     inventory::{InterfaceView, Namespace},
-    nl80211::uapi as u,
+    nl80211::{Error as WireError, uapi as u},
 };
 use core::num::NonZeroU64;
-use wireless_ieee80211::{msdu::Ethernet, scatter::Span};
+use wireless_ieee80211::{msdu::EthernetHeader, scatter::Span};
 
 /// RX notification using the actual decapsulated Ethernet payload.
 #[derive(Clone, Copy, Debug)]
-pub struct ControlRx<'a> {
+pub struct ControlRx {
     /// Live original netdev identity.
     pub interface: InterfaceView,
     /// Exact socket incarnation owning control-port delivery.
     pub socket: Socket,
     /// Actual receive link, absent on a legacy association.
     pub link: Option<u8>,
-    /// Authenticated/normalized original frame.
-    pub frame: Ethernet<'a>,
+    /// Authenticated/normalized original Ethernet header.
+    pub header: EthernetHeader,
     /// Actual unencrypted reception, not a requested TX policy.
     pub unencrypted: bool,
 }
 
-impl ControlRx<'_> {
+impl ControlRx {
     /// Encode the payload without an intermediate packet copy.
     ///
     /// # Errors
-    /// Invalid netdev/link or insufficient output.
-    pub fn event(&self, output: Encoding<'_>) -> Result<Event> {
+    /// Invalid netdev/link, insufficient output or payload read failure.
+    pub fn event(
+        &self,
+        output: Encoding<'_>,
+        payload_len: usize,
+        fill: impl FnOnce(&mut [u8]) -> core::result::Result<(), WireError>,
+    ) -> Result<Event> {
         if self.interface.spec.ifindex.is_none() || self.link.is_some_and(|id| id >= 15) {
             return Err(Error::INVALID);
         }
         let align = output.align64;
         let length = message(output, u::NL80211_CMD_CONTROL_PORT_FRAME, |a| {
             identity(a, self.interface, align)?;
-            a.push(u::NL80211_ATTR_MAC, &self.frame.header.source)?;
-            a.u16(
-                u::NL80211_ATTR_CONTROL_PORT_ETHERTYPE,
-                self.frame.header.protocol,
-            )?;
+            a.push(u::NL80211_ATTR_MAC, &self.header.source)?;
+            a.u16(u::NL80211_ATTR_CONTROL_PORT_ETHERTYPE, self.header.protocol)?;
             if let Some(id) = self.link {
                 a.u8(u::NL80211_ATTR_MLO_LINK_ID, id)?;
             }
             if self.unencrypted {
                 a.flag(u::NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT)?;
             }
-            a.push_span(u::NL80211_ATTR_FRAME, self.frame.payload)
+            a.push_filled(u::NL80211_ATTR_FRAME, payload_len, fill)
         })?;
         Ok(Event {
             length,

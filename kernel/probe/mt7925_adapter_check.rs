@@ -762,7 +762,6 @@ mod netdev_check {
         lifecycle_check::Diagnostic,
         mt7925_driver::Live,
         mt7925_netdev::{NativeTx, Selection, Selector},
-        mt7925_rx::EthernetBatch,
         native_netdev, netdev,
         streaming::CpuPacket,
     };
@@ -807,13 +806,6 @@ mod netdev_check {
         &netdev::Endpoint<Consumer>,
         InterfaceRoute,
     ) -> Result<Activation<InterfaceRoute>> = netdev::Endpoint::activate;
-
-    #[used]
-    static RECEIVE: fn(
-        EthernetBatch,
-        &netdev::Endpoint<Consumer>,
-        Activation<InterfaceRoute>,
-    ) -> Result<usize> = EthernetBatch::deliver_to::<Consumer>;
 
     #[used]
     static DEACTIVATE: fn(&netdev::Endpoint<Consumer>) = netdev::Endpoint::deactivate;
@@ -939,6 +931,10 @@ mod production_interface;
 #[allow(dead_code, reason = "compile-only concrete station datapath")]
 #[path = "../adapter/mt7925_production/station.rs"]
 mod production_station;
+
+#[allow(dead_code, reason = "compile-only original native RX publication")]
+#[path = "../adapter/mt7925_production/rx.rs"]
+mod production_rx;
 
 #[allow(dead_code, reason = "compile-only original shared terminal transport")]
 #[path = "../adapter/mt7925_production/status.rs"]

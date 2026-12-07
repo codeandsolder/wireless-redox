@@ -6,10 +6,7 @@
 //! publication; RX crypto evidence is not inferred from the selected TX key.
 
 use core::{num::NonZeroU64, ops::DerefMut};
-use wireless_ieee80211::{
-    msdu::{Ethernet, EthernetHeader},
-    scatter::Span,
-};
+use wireless_ieee80211::{msdu::EthernetHeader, scatter::Span};
 use wireless_mac80211::runtime::tx::key::KeyAuthority;
 use wireless_mac80211::{
     mlme::{self, ConnectionId, RxLink},
@@ -62,12 +59,12 @@ pub struct Link<'a, K> {
 /// Delivery decision for a fully qualified frame. Netlink is exclusive:
 /// failure to deliver to its original socket must not fall back to Ethernet.
 #[derive(Clone, Copy, Debug)]
-pub enum Delivery<'a> {
+pub enum Delivery {
     /// Transfer the original Ethernet owner, rewriting only the destination
     /// for the negotiated control protocol (avoid forwarding through bridge).
     Ethernet(EthernetHeader),
     /// Deliver only to the exact original socket incarnation.
-    Netlink(ControlRx<'a>),
+    Netlink(ControlRx),
 }
 
 /// Qualified netlink TX request. Build an original Ethernet skb once from
@@ -201,13 +198,13 @@ impl Binding {
     ///
     /// # Errors
     /// Stale interface/peer/link, unqualified protection or destination.
-    pub fn receive<'a, P: ProfileSource, K: KeyAuthority>(
+    pub fn receive<P: ProfileSource, K: KeyAuthority>(
         &self,
         registry: &Registry<'_, P>,
         link: &Link<'_, K>,
-        frame: Ethernet<'a>,
+        header: EthernetHeader,
         protected: bool,
-    ) -> Result<Delivery<'a>> {
+    ) -> Result<Delivery> {
         let interface = self.live(registry, link)?;
         let (port, clear) = link
             .peer
@@ -217,11 +214,11 @@ impl Binding {
             .admit(protected, port)
             .map_err(|_| Error::PERMISSION)?;
         delivery
-            .check(frame.header.protocol)
+            .check(header.protocol)
             .map_err(|_| Error::PERMISSION)?;
         let original = link.station.request(self.connection).ok_or(Error::STALE)?;
-        let destination = frame.header.destination;
-        let control = delivery.control(frame.header.protocol);
+        let destination = header.destination;
+        let control = delivery.control(header.protocol);
         if control
             && destination != PAE_GROUP
             && destination != original.target.local().bytes()
@@ -232,17 +229,17 @@ impl Binding {
             return Err(Error::PERMISSION);
         }
         if let PortTransport::Netlink { no_preauth } = self.port.transport
-            && (control || (frame.header.protocol == PREAUTH && !no_preauth))
+            && (control || (header.protocol == PREAUTH && !no_preauth))
         {
             return Ok(Delivery::Netlink(ControlRx {
                 interface,
                 socket: self.socket.ok_or(Error::STALE)?,
                 link: original.target.mld().then_some(link.source.id),
-                frame,
+                header,
                 unencrypted: !protected,
             }));
         }
-        let mut header = frame.header;
+        let mut header = header;
         if control {
             header.destination = original.target.local().bytes();
         }
