@@ -202,3 +202,22 @@ could stop prematurely. Child shutdown and parent reference
 retirement must be separately recorded across retries. The
 packaging owner was notified on #272; no out-of-scope kernel
 patch is included here.
+
+## 18:02 CET TCSR provider
+
+The live DT node `soc@0/syscon@1937000` is compatible with
+`qcom,tcsr-ipq5332`, `syscon`; its actual reg is 0x01937000,
+length 0x21000. The four WCSS bridge words are inside this range
+at offsets 0xe018/1c/20/24. The exact DT-backed syscon read helper
+uses the kernel provider and checks its resource extent. Rust exposes
+this as a separate observation requiring the caller to establish
+safe AP access in the current power state, not as an automatic
+read during recovery. No TCSR MMIO read was executed on live hardware.
+
+The extended inventory passed on the same live boot
+(`wave7-fence-354-20261207-gcc-tcsr` under the physical qualification
+directory). Both actual ARM64 objects recompiled; observe_bridge
+has a 48-byte frame, with GCC observer and decoder still 144/16.
+Both syscon/address-resource API references are exported in exact
+Module.symvers. Compile-only registration patch and log retained,
+scratch sources/objects removed.
