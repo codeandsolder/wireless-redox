@@ -545,7 +545,18 @@ fn word(bytes: &[u8], offset: usize) -> Result<u32, Error> {
 /// output. Both output and shared authority are unchanged on failure.
 pub fn encode(authority: &Authority, request: Request<'_>, out: &mut [u8]) -> Result<usize, Error> {
     let after = authority.preview_advertisement(request.beacon, request.elements)?;
-    Plan::new(request, &after)?.encode(out)
+    encode_snapshot(request, &after, out)
+}
+
+// Keep temporary wire records and topology validation out of the caller's
+// stack frame, which already retains the full shared advertisement preview.
+#[inline(never)]
+fn encode_snapshot(
+    request: Request<'_>,
+    after: &Advertisement,
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    Plan::new(request, after)?.encode(out)
 }
 
 /// Original firmware timer milestone, not a generic command acknowledgement.
@@ -725,7 +736,7 @@ impl<'a> Slot<'a> {
         }
         let after = authority.preview_advertisement(request.beacon, request.elements)?;
         current_expiry_expected(after.expiry, after.planned.map(|planned| planned.switch))?;
-        let size = Plan::new(request, &after)?.encode(out)?;
+        let size = encode_snapshot(request, &after, out)?;
         let pending = Pending {
             request,
             before: authority.revision(),
