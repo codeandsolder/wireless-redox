@@ -57,10 +57,15 @@ wave7_preflight() (
             echo "missing resolved CONFIG_PACKAGE_$package=y" >&2; exit 1;
         }
     done
-    if rg -q '^CONFIG_PACKAGE_kmod-(ath12k|ath|mac80211|cfg80211|qcom-qmi-helpers)=[ym]$' "$config"; then
-        echo "native qualification profile selects legacy C wireless or QMI helper" >&2
-        exit 1
-    fi
+    reject_match() {
+        if rg -q "$1" "$2"; then
+            echo "unexpected matching content in $2: $1" >&2
+            return 1
+        else
+            test "$?" -eq 1
+        fi
+    }
+    reject_match '^CONFIG_PACKAGE_kmod-(ath12k|ath|mac80211|cfg80211|qcom-qmi-helpers)=[ym]$' "$config"
     printf 'OpenWrt revision: '
     revision=$(git rev-parse HEAD)
     printf '%s\n' "$revision"
@@ -85,10 +90,19 @@ wave7_preflight() (
     rg -Fxq '  name: wpad-basic-mbedtls' "$work/wpad.metadata"
     rg -Fxq '  name: hostapd-common' "$work/common.metadata"
     rg -Fxq "  arch: $arch" "$work/wpad.metadata"
-    rg -Fxq "  arch: $arch" "$work/common.metadata"
+    rg -Fxq -e "  arch: $arch" -e "  arch: noarch" "$work/common.metadata"
     version=$(sed -n 's/^  version: //p' "$work/wpad.metadata")
     test -n "$version"
     rg -Fxq "  version: $version" "$work/common.metadata"
+    # The package version must come from the selected checkout's actual
+    # generated package inventory, not merely agree with another stale APK.
+    for package in wpad-basic-mbedtls hostapd-common; do
+        expected=$(awk -v name="$package" '
+            /^Package: / { active=($2==name); next }
+            active && /^Version: / { print $2; exit }
+        ' "$tree/tmp/.packageinfo")
+        test "$version" = "$expected"
+    done
     # Restrict extraction to the requested top-level info list, never
     # interpret the package's install scripts as metadata or execute them.
     metadata_list() {
@@ -105,9 +119,7 @@ wave7_preflight() (
     for virtual in hostapd wpa-supplicant; do
         rg -q "^$virtual(=.*)?$" "$work/provides"
     done
-    if rg -q '^kmod-(ath12k|ath|mac80211|cfg80211)([-0-9=~<>]|$)' "$work/depends"; then
-        echo "wpad depends on the legacy C wireless stack" >&2; exit 1
-    fi
+    reject_match '^kmod-(ath12k|ath|mac80211|cfg80211)([-0-9=~<>]|$)' "$work/depends"
     mkdir "$work/wpad" "$work/common"
     "$apk" --allow-untrusted extract --destination "$work/wpad" --no-chown "$wpad"
     "$apk" --allow-untrusted extract --destination "$work/common" --no-chown "$common"
