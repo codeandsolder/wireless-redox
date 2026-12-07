@@ -282,3 +282,72 @@ fn failed_creation_and_foreign_receipts_do_not_discard_ownership() -> Test {
     assert!(table.drained());
     Ok(())
 }
+
+#[test]
+fn independent_addresses_remain_owned_through_creation_change_and_retirement() -> Test {
+    let (mut inventory, wiphy, _) = init()?;
+    let mut registry = inventory.registry();
+    let permanent = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff];
+    let local = [0x02, 0xff, 0xff, 0xff, 0xff, 0xff];
+    let wrapped = [0x02, 0, 0, 0, 0, 0];
+    let reserve = |registry: &mut Registry<'_, Profile<'static>>, requested| -> Test<InterfaceId> {
+        let address = registry.unique_interface_address(wiphy, permanent, requested)?;
+        Ok(registry.reserve_interface(
+            wiphy,
+            InterfaceRegistration {
+                role: Role::Station,
+                radio: RADIO,
+                address,
+            },
+        )?)
+    };
+    let original = reserve(&mut registry, None)?;
+    assert_eq!(
+        registry.reserved_interface(NS, original)?.address,
+        permanent
+    );
+    assert_eq!(reserve(&mut registry, Some(permanent)), Err(Error::BUSY));
+    let second = reserve(&mut registry, None)?;
+    assert_eq!(registry.reserved_interface(NS, second)?.address, local);
+    let third = reserve(&mut registry, None)?;
+    assert_eq!(registry.reserved_interface(NS, third)?.address, wrapped);
+    assert_eq!(
+        reserve(&mut registry, Some([1, 0, 0, 0, 0, 0])),
+        Err(Error::INVALID)
+    );
+    registry.cancel_interface(third)?;
+    registry.bind_ifindex(NS, original, NonZeroU32::MIN)?;
+    registry.publish_interface(original)?;
+    let spec = registry
+        .resolve(
+            NS,
+            Selector {
+                wdev: Some(original.wire().get()),
+                ..Selector::default()
+            },
+        )?
+        .spec;
+    let change = registry.begin_interface_change(
+        original,
+        wireless_cfg80211::inventory::InterfaceSpec {
+            address: wrapped,
+            ..spec
+        },
+    )?;
+    assert_eq!(reserve(&mut registry, Some(wrapped)), Err(Error::BUSY));
+    registry.fence_failed_interface_change(change)?;
+    assert_eq!(reserve(&mut registry, Some(permanent)), Err(Error::BUSY));
+    assert_eq!(reserve(&mut registry, Some(wrapped)), Err(Error::BUSY));
+    registry.retire_interface_drained(original)?;
+    let replacement = reserve(&mut registry, None)?;
+    assert_eq!(
+        registry.reserved_interface(NS, replacement)?.address,
+        permanent
+    );
+    let reuse = reserve(&mut registry, Some(wrapped))?;
+    assert_eq!(registry.reserved_interface(NS, reuse)?.address, wrapped);
+    registry.cancel_interface(replacement)?;
+    registry.cancel_interface(second)?;
+    registry.cancel_interface(reuse)?;
+    Ok(())
+}

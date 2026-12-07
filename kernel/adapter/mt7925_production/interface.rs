@@ -266,13 +266,15 @@ impl<P: Frontend, T: Transmit> Creation<P, T> {
         name.get_mut(..bytes.len())
             .ok_or(dispatch::Error::INVALID)?
             .copy_from_slice(bytes);
+        let address =
+            registry.unique_interface_address(wiphy, profile.hardware().mac(), config.address)?;
         let id = owners::reserve_interface(
             registry,
             socket,
             wiphy,
             config,
             port.epoch().device,
-            config.address.unwrap_or_else(|| profile.hardware().mac()),
+            address,
         )?;
         let request = match NativeInstall::prepare(registry, net.id(), id, port.epoch()) {
             Ok(request) => request,
