@@ -448,6 +448,22 @@ impl Ap {
 }
 
 impl Ap {
+    fn receive_route<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+        &self,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+    ) -> Outcome<wireless_ath12k::wmi_mgmt::ApRoute> {
+        Ok(wireless_ath12k::wmi_mgmt::ApRoute {
+            target: self.target(),
+            channel: self
+                .data_grant(runtime, authority)?
+                .request
+                .channel
+                .primary(),
+            bssid: self.provision.address(),
+        })
+    }
+
     /// Initial RX must not fall through to an unassociated path for a known
     /// but closing or partially initialized peer. No peer lookup may be
     /// relaxed merely because its live data map is not yet available.
@@ -463,15 +479,7 @@ impl Ap {
         let parsed = Frame::parse(frame).map_err(|_| Failure::Kernel(EINVAL))?;
         let header = Header::parse(parsed).map_err(|_| Failure::Kernel(EINVAL))?;
         let target = self.target();
-        let route = wireless_ath12k::wmi_mgmt::ApRoute {
-            target,
-            channel: self
-                .data_grant(runtime, authority)?
-                .request
-                .channel
-                .primary(),
-            bssid: self.provision.address(),
-        };
+        let route = self.receive_route(runtime, authority)?;
         let known = runtime
             .controller
             .peers()
@@ -739,5 +747,92 @@ impl ApPeer {
             .retire_fenced(proof)
             .map_err(Failure::Kernel)?;
         self.release_shared(ap, pool)
+    }
+}
+
+impl ApPeer {
+    /// A peer may have been created by NEW_STATION before authentication or
+    /// association. Only that exact, not-closing peer may use initial MLME
+    /// admission; ordinary unknown-peer fallback remains forbidden.
+    pub(crate) fn initial_receive<'a, P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+        &self,
+        ap: &Ap,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        source: wireless_ath12k::transport::Radio,
+        metadata: wireless_ath12k::wmi_mgmt::Metadata,
+        frame: &'a [u8],
+    ) -> Outcome<wireless_ath12k::wmi_mgmt::Unassociated<'a>> {
+        use wireless_ath12k::peer::Phase;
+        use wireless_ieee80211::{frame::Frame, management::Header};
+        self.check(ap)?;
+        if self.closing || self.association.is_some() {
+            return Err(Failure::State(ApError::Busy));
+        }
+        let route = ap.receive_route(runtime, authority)?;
+        let parsed = Frame::parse(frame).map_err(|_| Failure::Kernel(EINVAL))?;
+        let header = Header::parse(parsed).map_err(|_| Failure::Kernel(EINVAL))?;
+        if header.addresses.transmitter != self.address {
+            return Err(Failure::State(ApError::Stale));
+        }
+        runtime
+            .controller
+            .peers()
+            .with_peers(|peers| {
+                let peers = peers.ok_or(ENODEV)?;
+                let link = self.identity().link();
+                let state = peers.snapshot(link).map_err(|_| EIO)?;
+                if peers
+                    .link_for_address(self.target, self.address)
+                    .map_err(|_| EIO)?
+                    != Some(link)
+                    || state.associated
+                    || !matches!(
+                        state.phase,
+                        Phase::Reserved | Phase::Creating | Phase::Mapped
+                    )
+                {
+                    return Err(EBUSY);
+                }
+                Ok(())
+            })
+            .map_err(Failure::Kernel)?;
+        route
+            .unassociated(source, metadata, frame)
+            .map_err(|_| Failure::Kernel(EINVAL))
+    }
+
+    /// Resolve established management on the exact retained association.
+    /// The borrow prevents retirement by the serialized AP peer owner while
+    /// the caller uses its existing PMF/key provider outside the IRQ lock.
+    pub(crate) fn associated_receive<'a, P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+        &'a self,
+        ap: &Ap,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        source: wireless_ath12k::transport::Radio,
+        metadata: wireless_ath12k::wmi_mgmt::Metadata,
+        frame: &'a [u8],
+    ) -> Outcome<wireless_ath12k::wmi_mgmt::Associated<'a>> {
+        self.check(ap)?;
+        if self.closing || self.association.is_none() {
+            return Err(Failure::State(ApError::Busy));
+        }
+        let route = ap.receive_route(runtime, authority)?;
+        runtime
+            .controller
+            .peers()
+            .with_peers(|peers| {
+                route
+                    .associated(
+                        peers.ok_or(ENODEV)?,
+                        self.identity().link(),
+                        source,
+                        metadata,
+                        frame,
+                    )
+                    .map_err(|_| EINVAL)
+            })
+            .map_err(Failure::Kernel)
     }
 }

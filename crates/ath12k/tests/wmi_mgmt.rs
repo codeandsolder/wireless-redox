@@ -537,3 +537,125 @@ fn ap_unassociated_management_preserves_initial_frames_and_rejects_foreign_or_ro
     );
     Ok(())
 }
+
+fn with_management_registry(test: impl FnOnce(&mut Registry<'_>) -> TestResult) -> TestResult {
+    let mut generations = Generations::default();
+    let mut stations = [StationSlot::default()];
+    let mut links = [LinkSlot::default()];
+    let mut by_link = [None; 64];
+    let mut by_mld = [None; MLD_COUNT];
+    let mut boots = [None; wireless_ath12k::platform_lifecycle::MAX_DEVICES];
+    boots[0] = Some(BOOT);
+    let mut registry = check(Registry::new(
+        &mut generations,
+        boots,
+        64,
+        &mut stations,
+        &mut links,
+        &mut by_link,
+        &mut by_mld,
+    ))?;
+    test(&mut registry)
+}
+
+#[test]
+fn ap_associated_management_requires_acknowledged_peer_and_exact_channel() -> TestResult {
+    with_management_registry(check_associated_ap_management)
+}
+
+fn check_associated_ap_management(registry: &mut Registry<'_>) -> TestResult {
+    use wireless_ath12k::{
+        peer::WireEvent,
+        wmi_assoc::{Association, MAX_BYTES},
+        wmi_mgmt::ApRoute,
+        wmi_peer::{Address, Event},
+    };
+    use wireless_ieee80211::channel::{Band, Channel};
+    let (_, link) = registered_management_link(registry)?;
+    let target = check(registry.target(link.link))?.vif;
+    let route = ApRoute {
+        target,
+        channel: Channel {
+            band: Band::Ghz5,
+            number: 36,
+        },
+        bssid: LOCAL,
+    };
+    let mut frame = [0; 30];
+    frame[0] = 0xb0;
+    frame[4..10].copy_from_slice(&LOCAL);
+    frame[10..16].copy_from_slice(&ADDRESS);
+    frame[16..22].copy_from_slice(&LOCAL);
+    let wire = message(&frame, frame.len(), 0)?;
+    let received = check(Received::parse(&wire))?;
+    let meta = received.metadata();
+    let radio = target.radio;
+    assert_eq!(
+        route
+            .associated(registry, link.link, radio, meta, &frame)
+            .err(),
+        Some(Error::WrongAssociation)
+    );
+    let parameters = Association {
+        nss: 1,
+        new_assoc: true,
+        ..Association::default()
+    };
+    let prepared = check(registry.prepare_associate(link.link, &parameters, &mut [0; MAX_BYTES]))?;
+    check(registry.publication(prepared.ticket()))?.commit();
+    assert!(
+        route
+            .associated(registry, link.link, radio, meta, &frame)
+            .is_err()
+    );
+    check(registry.receive(
+        BOOT,
+        WireEvent::Wmi(Event::Associated(Address {
+            vdev: target.vdev,
+            peer: ADDRESS,
+        })),
+    ))?;
+    let mut crypto = TestCrypto::default();
+    let admitted = check(
+        check(route.associated(registry, link.link, radio, meta, &frame))?.admit_clear(
+            POLICY,
+            None,
+            &mut crypto,
+        ),
+    )?;
+    assert_eq!(admitted.body, &frame[24..]);
+    assert_eq!(crypto.calls, 0);
+    let mut wrong = meta;
+    wrong.frequency = 5200;
+    assert_eq!(
+        route
+            .associated(registry, link.link, radio, wrong, &frame)
+            .err(),
+        Some(Error::WrongChannel)
+    );
+    let stale = ApRoute {
+        target: VifTarget {
+            incarnation: NonZeroU64::MAX,
+            ..target
+        },
+        ..route
+    };
+    assert!(
+        stale
+            .associated(registry, link.link, radio, meta, &frame)
+            .is_err()
+    );
+    frame[0] = 0xc0; // clear deauthentication from an established PMF peer
+    assert!(
+        check(route.associated(registry, link.link, radio, meta, &frame))?
+            .admit_clear(POLICY, None, &mut crypto)
+            .is_err()
+    );
+    check(registry.begin_delete(link.link))?;
+    assert!(
+        route
+            .associated(registry, link.link, radio, meta, &frame)
+            .is_err()
+    );
+    Ok(())
+}
