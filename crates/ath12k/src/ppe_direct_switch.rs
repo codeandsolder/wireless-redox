@@ -2,7 +2,7 @@
 //! QCN6432 PPE direct-switch DMA and virtual-port ownership.
 //!
 //! The descriptor field layouts follow pinned backports-7.2
-//! ath12k/wifi7/hal_desc.h. VP and routing layouts are recovered from
+//! `ath12k/wifi7/hal_desc.h`. VP and routing layouts are recovered from
 //! Wave 7 stock 067 host code; see qualification feature 243.
 //! No platform backend or Linux offload admission is implied by these
 //! contracts. Failed/uncertain operations close admission, retaining DMA
@@ -223,13 +223,13 @@ impl Ring {
     }
 
     /// Exact mapped extent.
-    #[must_use]
+    #[must_use = "retain the qualified DMA extent"]
     pub const fn region(self) -> DmaRegion {
         self.region
     }
 
     /// Shared SRNG geometry.
-    #[must_use]
+    #[must_use = "use the physical ring geometry for pointer validation"]
     pub const fn geometry(self) -> Geometry {
         self.geometry
     }
@@ -268,7 +268,7 @@ impl Rings {
     /// Validate ring roles and ensure independently owned allocations do not alias.
     /// # Errors
     /// Incorrect strides or overlapping extents.
-    pub fn new(reo: Ring, tcl: Ring, release: Ring) -> Result<Self, Error> {
+    pub const fn new(reo: Ring, tcl: Ring, release: Ring) -> Result<Self, Error> {
         if reo.geometry.stride_words() != 2
             || tcl.geometry.stride_words() != 2
             || release.geometry.stride_words() != 8
@@ -282,19 +282,19 @@ impl Rings {
     }
 
     /// REO producer / PPE consumer ring.
-    #[must_use]
+    #[must_use = "retain the qualified ring resource"]
     pub const fn reo(self) -> Ring {
         self.reo
     }
 
     /// PPE producer / TCL consumer ring.
-    #[must_use]
+    #[must_use = "retain the qualified ring resource"]
     pub const fn tcl(self) -> Ring {
         self.tcl
     }
 
     /// WBM release ring.
-    #[must_use]
+    #[must_use = "retain the qualified ring resource"]
     pub const fn wbm(self) -> Ring {
         self.release
     }
@@ -403,7 +403,7 @@ impl RouteRequest {
             self.target.vif.vdev,
         ];
         let mut bytes = [0; PEER_ROUTE_BYTES];
-        for (out, word) in bytes.chunks_exact_mut(4).zip(words) {
+        for (out, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             out.copy_from_slice(&word.to_le_bytes());
         }
         Ok(bytes)
@@ -424,22 +424,22 @@ pub struct Port {
 
 impl Port {
     /// Bound VIF incarnation.
-    #[must_use]
+    #[must_use = "preserve the exact VIF incarnation"]
     pub const fn vif(self) -> VifTarget {
         self.vif
     }
     /// Local hardware table slot (not the external PPE VP number).
-    #[must_use]
+    #[must_use = "program only the allocated resource identity"]
     pub const fn index(self) -> u8 {
         self.index
     }
     /// External PPE VP number.
-    #[must_use]
+    #[must_use = "program only the allocated resource identity"]
     pub const fn ppe_vp(self) -> u8 {
         self.ppe_vp
     }
     /// Exclusive search register, if reserved.
-    #[must_use]
+    #[must_use = "program only the allocated resource identity"]
     pub const fn search(self) -> Option<u8> {
         self.search
     }
@@ -596,13 +596,13 @@ impl<B: Backend> Owner<B> {
     }
 
     /// Current admission phase.
-    #[must_use]
+    #[must_use = "observe the actual lifecycle state"]
     pub const fn phase(&self) -> Phase {
         self.phase
     }
 
     /// Ring geometry of this instance.
-    #[must_use]
+    #[must_use = "retain the qualified ring resource"]
     pub const fn rings(&self) -> Rings {
         self.rings
     }
@@ -716,7 +716,7 @@ impl<B: Backend> Owner<B> {
 
     /// Whether a port still names an installed resource. Linux policy and
     /// peer/key admission must additionally authorize any forwarding.
-    #[must_use]
+    #[must_use = "check the exact port incarnation before use"]
     pub fn available(&self, port: Port) -> bool {
         self.phase == Phase::Running
             && self
@@ -946,10 +946,10 @@ impl<B: Backend> Owner<B> {
 
 impl<B> Drop for Owner<B> {
     fn drop(&mut self) {
-        if matches!(self.phase, Phase::Private | Phase::Fenced) {
-            if let Some(backend) = self.backend.take() {
-                drop(ManuallyDrop::into_inner(backend));
-            }
+        if matches!(self.phase, Phase::Private | Phase::Fenced)
+            && let Some(backend) = self.backend.take()
+        {
+            drop(ManuallyDrop::into_inner(backend));
         }
     }
 }
@@ -973,6 +973,7 @@ pub enum LendError<T> {
 }
 
 /// Original PPE TX DMA mapping with the VP incarnation that owns it.
+///
 /// Completion uses the existing cookie directory and TX terminal owner;
 /// neither direct ring pointer advancement nor a nonterminal notification
 /// relinquishes the buffer.

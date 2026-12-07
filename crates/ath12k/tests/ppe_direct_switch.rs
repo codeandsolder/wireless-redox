@@ -569,13 +569,7 @@ fn tx_mapping_completion_and_dual_fence_use_existing_cookie_pool() -> Result<(),
         ppe_region: region(0x8000, 512)?,
         ..buffer("fallback")
     };
-    let LendError::Rejected(rejected) = owner
-        .lend_tx(port, &mut pool, invalid)
-        .err()
-        .ok_or("accepted mismatched DMA view")?
-    else {
-        return Err("unexpected ambiguous error".to_owned());
-    };
+    let rejected = rejection(owner.lend_tx(port, &mut pool, invalid))?;
     assert_eq!(rejected.reason, cookie_pool::Error::InvalidGeometry);
     assert_eq!(rejected.owner.owner, "fallback");
     let lent = check(owner.lend_tx(port, &mut pool, buffer("completed")))?;
@@ -612,13 +606,7 @@ fn tx_mapping_completion_and_dual_fence_use_existing_cookie_pool() -> Result<(),
         owner.complete_tx(&mut pool, duplicate).err(),
         Some(cookie_pool::Error::NotPublished)
     );
-    let LendError::Rejected(stale) = owner
-        .lend_tx(port, &mut pool, buffer("ordinary"))
-        .err()
-        .ok_or("accepted draining port")?
-    else {
-        return Err("unexpected ambiguous error".to_owned());
-    };
+    let stale = rejection(owner.lend_tx(port, &mut pool, buffer("ordinary")))?;
     assert_eq!(stale.owner.owner, "ordinary");
     trace.borrow_mut().drained = true;
     assert!(check(owner.poll_detach(port))?);
@@ -650,6 +638,10 @@ fn tx_mapping_completion_and_dual_fence_use_existing_cookie_pool() -> Result<(),
     check(owner.drain_tx(&mut pool, proof, |packet| drained.push(packet.owner)))?;
     assert_eq!(drained, ["pending"]);
     assert_eq!(pool.free(), layout.slots_per_pool());
+    assert_instance_reuse(port)
+}
+
+fn assert_instance_reuse(port: Port) -> Result<(), String> {
     let (mut next, next_trace) = fixture(NonZeroU64::MIN.saturating_add(1))?;
     check(next.start())?;
     let replacement = check(next.attach(VIF, PROFILE))?;
@@ -661,4 +653,13 @@ fn tx_mapping_completion_and_dual_fence_use_existing_cookie_pool() -> Result<(),
     next_trace.borrow_mut().fenced = true;
     assert!(check(next.poll_fence())?);
     Ok(())
+}
+
+fn rejection<T: Debug>(
+    result: Result<wireless_ath12k::ppe_direct_switch::Lent, LendError<T>>,
+) -> Result<cookie_pool::ReserveError<TxBuffer<T>>, String> {
+    match result {
+        Err(LendError::Rejected(rejection)) => Ok(rejection),
+        other => Err(format!("expected ordinary rejection, got {other:?}")),
+    }
 }
