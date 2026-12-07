@@ -85,6 +85,7 @@ pub mod srng_hw;
 pub mod tcl;
 pub mod transport;
 pub mod tso_admission;
+pub mod twt_dialog;
 pub mod tx_aggregate;
 pub mod tx_owner;
 pub mod tx_packet;
