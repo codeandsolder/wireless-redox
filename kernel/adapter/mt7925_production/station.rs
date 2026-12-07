@@ -9,7 +9,7 @@
 use core::num::{NonZeroU64, NonZeroUsize};
 use kernel::{prelude::*, sync::Arc};
 use wireless_cfg80211::{
-    dispatch::{self, Target, operations::ControlFrame, replies},
+    dispatch::{self, Socket, Target, operations::ControlFrame, replies},
     endpoint::Activation,
     inventory::{InterfaceId, LinkId, LinkNumber, ProfileSource, Registry},
     regulatory as rf,
@@ -865,6 +865,57 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         self.statuses.finish(cookie)
     }
 
+    pub(crate) fn interface_state(&self, id: InterfaceId) -> dispatch::InterfaceState {
+        Self::find(&self.stations, id.wire()).map_or_else(
+            |_| dispatch::InterfaceState::default(),
+            |owner| dispatch::InterfaceState {
+                connected: owner.native.connected(),
+                connection_owner: owner.connection.as_ref().and_then(|connection| {
+                    let binding = connection.binding();
+                    binding.socket_owner().or(binding.exchange_owner())
+                }),
+                ibss_joined: false,
+            },
+        )
+    }
+
+    pub(crate) fn ssid(&self, id: InterfaceId) -> Option<&[u8]> {
+        let owner = Self::find(&self.stations, id.wire()).ok()?;
+        if !owner.native.connected() {
+            return None;
+        }
+        let request = owner.native.request(owner.native.current()?)?;
+        Some(request.ssid.bytes())
+    }
+
+    /// Retire the exact connection socket even when the interface itself
+    /// was not socket-owned. Keep the actual native drain effect and
+    /// close the scheduler gates under the same Core serialization.
+    pub(crate) fn socket_closed(&mut self, socket: Socket, now: u64) -> dispatch::Result<()> {
+        let mut failure = None;
+        for owner in self.stations.iter_mut().flatten() {
+            let result = (|| {
+                let owner = &mut **owner;
+                let Some(connection) = owner.connection.as_mut() else {
+                    return Ok(());
+                };
+                let effect = connection.socket_closed(&mut owner.native, socket, now)?;
+                if effect != mlme::Effect::NONE {
+                    if owner.admin_effect.is_some() {
+                        return Err(dispatch::Error::PROTOCOL);
+                    }
+                    owner.admin_effect = Some(effect);
+                    Self::close_station(owner, &mut self.radio)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
     /// Administrative up opens only the native MLME admission, never an
     /// association or a physical data route.
     pub(crate) fn admin_up(&mut self, id: InterfaceId) -> dispatch::Result<()> {
@@ -926,15 +977,20 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     /// Close original queue admission and activation before physical fence.
     pub(crate) fn close(&mut self, id: InterfaceId) -> dispatch::Result<()> {
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        Self::close_station(owner, &mut self.radio)
+    }
+
+    fn close_station(
+        owner: &mut StationOwner,
+        radio: &mut Radio<CpuPacket>,
+    ) -> dispatch::Result<()> {
         owner.activation = None;
         if let Some(peer) = owner.peer.as_ref() {
-            self.radio.close(peer).map_err(station::mac_error)?;
+            radio.close(peer).map_err(station::mac_error)?;
         }
         for link in owner.links.iter_mut().flatten() {
             link.binding = None;
-            link.queues
-                .close(&mut self.radio)
-                .map_err(station::mac_error)?;
+            link.queues.close(radio).map_err(station::mac_error)?;
         }
         Ok(())
     }

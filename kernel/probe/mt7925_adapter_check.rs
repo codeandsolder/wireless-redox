@@ -928,6 +928,9 @@ mod native_interface_check {
 #[allow(dead_code, reason = "compile-only native endpoint namespace interface")]
 #[path = "../adapter/genl.rs"]
 mod genl;
+#[allow(dead_code, reason = "compile-only concrete MT7925 shared frontend")]
+#[path = "../adapter/mt7925_production.rs"]
+mod mt7925_production;
 #[allow(dead_code, reason = "compile-only native endpoint registration")]
 #[path = "../adapter/native_netdev.rs"]
 mod native_netdev;

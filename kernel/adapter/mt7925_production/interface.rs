@@ -465,6 +465,13 @@ impl<P: Frontend, T: Transmit> Creation<P, T> {
         Ok(())
     }
 
+    /// No original hardware or host owner survives this private creation.
+    pub(crate) fn cancellable(&self) -> bool {
+        matches!(self.phase, CreationPhase::Reserved | CreationPhase::Clean)
+            && self.child.is_none()
+            && self.station.is_none()
+    }
+
     /// Cancel only an unstarted or fully released reservation under Core.
     /// No physical owner is dropped here and ambiguous prefixes are not
     /// treated as successful rollback.
@@ -472,10 +479,7 @@ impl<P: Frontend, T: Transmit> Creation<P, T> {
         &mut self,
         registry: &mut Registry<'_, I>,
     ) -> dispatch::Result<()> {
-        if !matches!(self.phase, CreationPhase::Reserved | CreationPhase::Clean)
-            || self.child.is_some()
-            || self.station.is_some()
-        {
+        if !self.cancellable() {
             return Err(dispatch::Error::BUSY);
         }
         registry.cancel_interface(self.id)?;

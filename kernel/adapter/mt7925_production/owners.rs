@@ -35,6 +35,7 @@ struct Metadata {
     activation: Option<Activation>,
     stopping: bool,
     host_joined: bool,
+    host_removed: bool,
     inventory_closed: bool,
     station_closed: bool,
 }
@@ -48,6 +49,7 @@ impl Metadata {
             activation: None,
             stopping: false,
             host_joined: true,
+            host_removed: false,
             inventory_closed: false,
             station_closed: false,
         }
@@ -390,12 +392,46 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
         self.table.drained()
     }
 
+    /// The external host worker must visit every closing original record,
+    /// including failed private creation. Distinguish an in-flight owner
+    /// from a completed host join; no polling or fabricated completion.
+    pub(crate) fn next_host_cleanup(&self) -> DResult<Option<InterfaceId>> {
+        let mut pending = false;
+        for record in self
+            .table
+            .iter()
+            .filter(|r| r.closing() && !r.metadata.host_removed)
+        {
+            if !record.in_flight()
+                && (!record.published()
+                    || (record.metadata.inventory_closed && record.metadata.station_closed))
+            {
+                return Ok(Some(record.id()));
+            }
+            pending = true;
+        }
+        if pending {
+            Err(dispatch::Error::BUSY)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// All original records have joined host removal. A live or in-flight
+    /// record prevents physical device teardown, including a private create.
+    pub(crate) fn hosts_removed(&self) -> bool {
+        self.table
+            .iter()
+            .all(|r| r.closing() && r.metadata.host_removed && !r.in_flight())
+    }
+
     /// Transfer one original host registration to unlocked closure.
     /// A pending creation still retains its own unique work receipt.
     pub(crate) fn take_host_cleanup(&mut self, id: InterfaceId) -> DResult<Cleanup<P, T>> {
         let record = self.table.get(id)?;
-        if record.published()
-            && (!record.metadata.inventory_closed || !record.metadata.station_closed)
+        if record.metadata.host_removed
+            || (record.published()
+                && (!record.metadata.inventory_closed || !record.metadata.station_closed))
         {
             return Err(dispatch::Error::BUSY);
         }
@@ -432,6 +468,7 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
         self.table.return_cleanup(receipt)?;
         let record = self.table.get_mut(id)?;
         record.metadata.ifindex = None;
+        record.metadata.host_removed = true;
         record.metadata.host_joined = true;
         record
             .metadata
@@ -458,6 +495,9 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
         scan_drained: bool,
     ) -> DResult<Cleanup<P, T>> {
         let record = self.table.get(id)?;
+        if !record.metadata.host_removed {
+            return Err(dispatch::Error::BUSY);
+        }
         if record.published() {
             if !record.metadata.inventory_closed
                 || !record.metadata.station_closed
@@ -509,6 +549,12 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
 
     pub(crate) fn return_cleanup(&mut self, receipt: &mut Option<Cleanup<P, T>>) -> DResult<()> {
         self.table.return_cleanup(receipt)
+    }
+
+    /// Definitely unstarted or clean failed creation can be cancelled
+    /// immediately after host join without demanding an unnecessary RF fence.
+    pub(crate) fn clean_private(work: &Cleanup<P, T>) -> bool {
+        matches!(work.resource(), Resource::Private(creation) if creation.cancellable())
     }
 
     /// Complete original inventory retirement only after actual physical

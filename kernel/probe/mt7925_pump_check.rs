@@ -71,9 +71,19 @@ impl ProfileSource for CompositeProfile {
 }
 #[allow(dead_code, reason = "compile-only composite frontend witness")]
 enum CompositeFrontend {
-    Mt(KBox<Shared>),
+    Mt(KBox<MtDevice>),
     Other,
 }
+// SAFETY: the only nontrivial variant owns the boxed native Device.
+// Every field is Send (the assertion below checks it with this recursive
+// bound discharged). The cycle is via refcounted, serialized Core/Port
+// handles in the endpoint and terminal workers, not an unsynchronized
+// borrowed frontend. No additional cross-thread access is granted.
+unsafe impl Send for CompositeFrontend {}
+const _: fn() = || {
+    fn check<T: Send>() {}
+    check::<MtDevice>();
+};
 type SharedCore = Core<CompositeProfile, CompositeFrontend, ()>;
 
 struct Signals;
@@ -476,3 +486,245 @@ static CALLBACK_DRAINED: fn(&Admin, InterfaceId) =
 #[used]
 static CALLBACK_RENAMED: fn(&Admin, InterfaceId, [u8; 16]) =
     <Admin as super::native_netdev::Control>::renamed;
+
+// Force compilation of the actual native command owner and its unlocked
+// execution path against the same composite types used by the data pump.
+use super::{
+    genl::{Publisher, RequestBuffer},
+    mt7925_production as prod,
+    production_core::Execute,
+};
+use wireless_cfg80211::{
+    dispatch::replies,
+    runtime::production::{Accepted, Control, Reservation, Response},
+};
+type MtDevice = prod::Device<PciFrontend, CompositeProfile, CompositeFrontend, (), Sink>;
+type MtWork = prod::Work<PciFrontend, CompositeProfile, CompositeFrontend, (), Sink>;
+type MtBinding = prod::Binding<PciFrontend, CompositeProfile, CompositeFrontend, (), Sink>;
+
+#[used]
+static ALLOCATE_DEVICE: fn(
+    Published,
+    Arc<Port<PciFrontend>>,
+    Net,
+    KBox<Shared>,
+    prod::Configuration,
+) -> Result<KBox<MtDevice>> = MtDevice::allocate;
+#[used]
+static BIND_DEVICE: fn(
+    &mut MtDevice,
+    MtBinding,
+    WiphyId,
+) -> core::result::Result<(), (dispatch::Error, MtBinding)> = MtDevice::bind;
+#[used]
+static RESERVE_DEVICE: fn(
+    &mut MtDevice,
+    &mut Inv<'_>,
+    Reservation<'_, '_, RequestBuffer>,
+) -> DResult<Accepted<MtWork>> = MtDevice::reserve;
+#[used]
+static EXECUTE_DEVICE: fn(MtWork, Publisher) -> prod::Completion = MtWork::execute;
+#[used]
+static COMPLETE_DEVICE: fn(
+    &mut MtDevice,
+    &mut Inv<'_>,
+    prod::Completion,
+    replies::Encoding<'_>,
+) -> DResult<Response> = MtDevice::complete;
+#[used]
+static CLOSE_SOCKET_DEVICE: fn(&mut MtDevice, &mut Inv<'_>, dispatch::Socket) =
+    MtDevice::socket_closed;
+
+type MtLifecycle = prod::Lifecycle<PciFrontend, CompositeProfile, CompositeFrontend, (), Sink>;
+#[used]
+static DEVICE_CLOSE_HOSTS: fn(&mut MtLifecycle) -> DResult<()> = MtLifecycle::close_hosts;
+#[used]
+static DEVICE_HOSTS_REMOVED: fn(&MtLifecycle) -> DResult<bool> = MtLifecycle::hosts_removed;
+#[used]
+static DEVICE_RELEASE_INTERFACES: fn(
+    &mut MtLifecycle,
+    &super::mt7925_driver::DeviceRetirement<'_, PciFrontend>,
+) -> DResult<()> = MtLifecycle::release_interfaces;
+
+type MtLifecycleService =
+    prod::LifecycleService<PciFrontend, CompositeProfile, CompositeFrontend, (), Sink>;
+#[used]
+static ALLOCATE_LIFECYCLE_SERVICE: fn(MtLifecycle) -> Result<Arc<MtLifecycleService>> =
+    MtLifecycleService::allocate;
+#[used]
+static SEAL_LIFECYCLE_SERVICE: fn(&MtLifecycleService, bool) -> DResult<()> =
+    MtLifecycleService::seal_join;
+#[used]
+static RELEASE_LIFECYCLE_SERVICE: fn(
+    &MtLifecycleService,
+    &super::mt7925_driver::DeviceRetirement<'_, PciFrontend>,
+) -> DResult<()> = MtLifecycleService::release_interfaces;
+
+// Compile the concrete owner as an actual member of the shared router.
+// The other variant stands only for the type-composition boundary and
+// cannot be published by this diagnostic.
+use core::num::NonZeroU32;
+use wireless_cfg80211::{
+    dispatch::{ApState, DiscoveryNetdev, InterfaceState, Limits, LinkTarget, ScanChannel},
+    inventory::{InterfaceView, Namespace, Physical},
+    runtime::production::{Frontend as SharedFrontend, WiphyReport},
+};
+impl CompositeFrontend {
+    fn mt(&self) -> DResult<&MtDevice> {
+        match self {
+            Self::Mt(device) => Ok(device),
+            Self::Other => Err(dispatch::Error::NO_DEVICE),
+        }
+    }
+
+    fn mt_mut(&mut self) -> DResult<&mut MtDevice> {
+        match self {
+            Self::Mt(device) => Ok(device),
+            Self::Other => Err(dispatch::Error::NO_DEVICE),
+        }
+    }
+}
+
+impl dispatch::Policy for CompositeFrontend {
+    fn discovery_netdev(&self, namespace: Namespace, index: NonZeroU32) -> DiscoveryNetdev {
+        self.mt().map_or(DiscoveryNetdev::Missing, |d| {
+            d.discovery_netdev(namespace, index)
+        })
+    }
+    fn supports(&self, id: Option<WiphyId>, command: u8) -> bool {
+        self.mt().is_ok_and(|d| d.supports(id, command))
+    }
+    fn limits(&self, id: WiphyId) -> Limits<'_> {
+        self.mt()
+            .map_or_else(|_| Limits::default(), |d| d.limits(id))
+    }
+    fn antenna_masks(&self, id: WiphyId) -> Option<replies::AntennaMasks> {
+        self.mt().ok()?.antenna_masks(id)
+    }
+    fn radio_details(&self, id: WiphyId, physical: Physical) -> replies::RadioDetails {
+        self.mt().map_or_else(
+            |_| replies::RadioDetails::default(),
+            |d| d.radio_details(id, physical),
+        )
+    }
+    fn interface_state(&self, id: InterfaceId) -> InterfaceState {
+        self.mt()
+            .map_or_else(|_| InterfaceState::default(), |d| d.interface_state(id))
+    }
+    fn ap_state(&self, target: Target, link: LinkTarget) -> ApState {
+        self.mt()
+            .map_or(ApState::Idle, |d| d.ap_state(target, link))
+    }
+    fn scan_busy(&self, id: WiphyId) -> bool {
+        self.mt().is_ok_and(|d| d.scan_busy(id))
+    }
+    fn scan_channel(&self, id: InterfaceId, frequency: u32) -> ScanChannel {
+        self.mt()
+            .map_or(ScanChannel::Unknown, |d| d.scan_channel(id, frequency))
+    }
+    fn scan_frequencies(&self, id: WiphyId) -> impl Iterator<Item = u32> + '_ {
+        self.mt()
+            .ok()
+            .into_iter()
+            .flat_map(move |d| d.scan_frequencies(id))
+    }
+}
+impl Control<CompositeProfile, RequestBuffer> for CompositeFrontend {
+    type Work = MtWork;
+    type Completion = prod::Completion;
+    fn reserve(
+        &mut self,
+        registry: &mut Inv<'_>,
+        request: Reservation<'_, '_, RequestBuffer>,
+    ) -> DResult<Accepted<MtWork>> {
+        self.mt_mut()?.reserve(registry, request)
+    }
+    fn complete(
+        &mut self,
+        registry: &mut Inv<'_>,
+        completion: prod::Completion,
+        output: replies::Encoding<'_>,
+    ) -> DResult<Response> {
+        self.mt_mut()?.complete(registry, completion, output)
+    }
+    fn socket_closed(&mut self, registry: &mut Inv<'_>, socket: dispatch::Socket) {
+        if let Ok(device) = self.mt_mut() {
+            device.socket_closed(registry, socket);
+        }
+    }
+}
+impl SharedFrontend<CompositeProfile, RequestBuffer> for CompositeFrontend {
+    fn with_wiphy_report<R>(
+        &self,
+        consume: impl FnOnce(WiphyReport<'_>) -> DResult<R>,
+    ) -> DResult<R> {
+        self.mt()?.with_wiphy_report(consume)
+    }
+    fn interface_report(
+        &self,
+        view: InterfaceView,
+        generation: u32,
+    ) -> DResult<replies::Interface<'_>> {
+        self.mt()?.interface_report(view, generation)
+    }
+    fn scan_generation(&self) -> Option<u32> {
+        self.mt().ok()?.scan_generation()
+    }
+    fn next_bss(
+        &self,
+        view: InterfaceView,
+        after: Option<dispatch::bss::Id>,
+        now_ms: u64,
+    ) -> DResult<Option<replies::ScanResult<'_>>> {
+        self.mt()?.next_bss(view, after, now_ms)
+    }
+    fn close(&mut self, registry: &mut Inv<'_>, id: WiphyId) {
+        if let Ok(device) = self.mt_mut() {
+            device.close(registry, id);
+        }
+    }
+    fn drained(&self) -> bool {
+        self.mt().is_ok_and(SharedFrontend::drained)
+    }
+}
+type MtPublication = prod::Publication<PciFrontend, CompositeProfile, CompositeFrontend, (), Sink>;
+#[used]
+static RESERVE_PUBLICATION: fn(
+    &SharedCore,
+    Arc<Port<PciFrontend>>,
+    Net,
+    Published,
+    CompositeFrontend,
+    fn(&mut CompositeFrontend) -> DResult<&mut MtDevice>,
+) -> core::result::Result<
+    MtPublication,
+    (dispatch::Error, CompositeFrontend),
+> = MtPublication::reserve;
+#[used]
+static PREPARE_PUBLICATION: fn(
+    &mut MtPublication,
+    Status,
+    NonZeroUsize,
+    fn(&mut CompositeFrontend) -> DResult<&mut Shared>,
+    Arc<super::native_netdev::Notifier>,
+    Arc<dyn super::native_netdev::Control>,
+) -> Result = MtPublication::prepare;
+#[used]
+static PUBLISH_DEVICE: unsafe fn(&mut MtPublication) -> Result = MtPublication::publish;
+#[used]
+static CLOSE_PUBLICATION: fn(&mut MtPublication) -> Result = MtPublication::close;
+#[used]
+static FINISH_PUBLICATION: unsafe fn(
+    &mut MtPublication,
+    &super::mt7925_driver::DeviceRetirement<'_, PciFrontend>,
+) -> Result<Option<(CompositeProfile, CompositeFrontend)>> = MtPublication::finish;
+#[used]
+static REPORT_DEVICE: fn(&MtDevice, InterfaceView, u32) -> DResult<replies::Interface<'_>> =
+    MtDevice::interface_report;
+#[used]
+static DEVICE_UP: fn(&mut MtDevice, &mut Inv<'_>, InterfaceId) -> DResult<()> = MtDevice::up;
+#[used]
+static DEVICE_DOWN: fn(&mut MtDevice, &mut Inv<'_>, InterfaceId) -> DResult<()> = MtDevice::down;
+#[used]
+static DEVICE_DRAINED: fn(&mut MtDevice, &mut Inv<'_>, InterfaceId) -> DResult<()> =
+    MtDevice::host_drained;

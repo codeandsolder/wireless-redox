@@ -129,7 +129,7 @@ impl Channels {
         self.generation
     }
 
-    pub(super) fn profile(&self) -> Profile {
+    pub(crate) fn profile(&self) -> Profile {
         self.profile
     }
 

@@ -20,7 +20,11 @@ use wireless_cfg80211::{
     endpoint::Activation,
     inventory::{ProfileSource, Registry, WiphyId},
     regulatory as rf,
-    runtime::{control_port, production::{Reservation as CommandReservation, Response}, station::{self, TxLink}},
+    runtime::{
+        control_port,
+        production::{Reservation as CommandReservation, Response},
+        station::{self, TxLink},
+    },
 };
 use wireless_mac80211::{
     mlme,
@@ -272,7 +276,9 @@ impl<P: Frontend<Account = Account>> Doorbell<'_, '_, P> {
 /// MLME and RF binding. Rejection returns the original CPU skb. Private
 /// cancellation consumes the exact reservation and retains any control-port
 /// notification in the original frontend, never publishing under Core.
-pub(crate) trait Owner<P: Frontend<Account = Account>, I: ProfileSource>: Send + 'static {
+pub(crate) trait Owner<P: Frontend<Account = Account>, I: ProfileSource>:
+    Send + 'static
+{
     fn epoch(&self) -> Epoch;
     fn enqueue(
         &mut self,
@@ -415,6 +421,14 @@ where
         )
     }
 
+    pub(crate) const fn wiphy(&self) -> WiphyId {
+        self.id
+    }
+
+    pub(crate) fn epoch(&self) -> Epoch {
+        self.port.epoch()
+    }
+
     /// Reserve only the exact live native association selection while the
     /// caller holds Core. Transfer the original immutable request allocation;
     /// do not allocate an skb or acquire Port under serialization.
@@ -480,8 +494,8 @@ where
         let release = self
             .core
             .terminal(self.id, |frontend, registry| {
-                let owner = (self.project)(frontend)
-                    .map_err(|error| Error::from_errno(error.linux()))?;
+                let owner =
+                    (self.project)(frontend).map_err(|error| Error::from_errno(error.linux()))?;
                 if owner.epoch() != self.port.epoch() {
                     return Err(ENODEV);
                 }
@@ -713,13 +727,20 @@ where
             .and_then(CpuPacket::from_host)
             .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
         let pump = &self.pump;
-        let result = pump.core.live_owned(pump.id, packet, |frontend, registry, packet| {
-            let owner = match (pump.project)(frontend) {
-                Ok(owner) if owner.epoch() == pump.port.epoch() => owner,
-                _ => return Err(station::Rejected { reason: dispatch::Error::STALE, packet }),
-            };
-            owner.enqueue_control(registry, target, frame, prepared, packet, Clock::now())
-        });
+        let result = pump
+            .core
+            .live_owned(pump.id, packet, |frontend, registry, packet| {
+                let owner = match (pump.project)(frontend) {
+                    Ok(owner) if owner.epoch() == pump.port.epoch() => owner,
+                    _ => {
+                        return Err(station::Rejected {
+                            reason: dispatch::Error::STALE,
+                            packet,
+                        });
+                    }
+                };
+                owner.enqueue_control(registry, target, frame, prepared, packet, Clock::now())
+            });
         // Rejected skb and retained request are released outside Core;
         // the successful packet and its status credit remain in the Radio.
         let cookie = match result {
@@ -805,10 +826,12 @@ where
             .live_owned(pump.id, packet, |frontend, registry, packet| {
                 let owner = match (pump.project)(frontend) {
                     Ok(owner) if owner.epoch() == pump.port.epoch() => owner,
-                    _ => return Err(station::Rejected {
-                        reason: dispatch::Error::STALE,
-                        packet,
-                    }),
+                    _ => {
+                        return Err(station::Rejected {
+                            reason: dispatch::Error::STALE,
+                            packet,
+                        });
+                    }
                 };
                 owner.enqueue(registry, activation, packet, Clock::now())
             })
