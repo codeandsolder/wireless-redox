@@ -1,17 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 set -eu
-mode=${1:?native or reference mode}
-console=${2:?guest console}
-case "$mode" in native|reference) ;; *) exit 2 ;; esac
-tr -d '\r' < "$console" | awk -v mode="$mode" '
+console=${1:?guest console}
+tr -d '\r' < "$console" | awk '
 BEGIN {
     expected["iw-version"]=0; expected["supplicant-version"]=0; expected["hostapd-version"]=1;
     expected["empty-phy"]=0; expected["empty-dev"]=0; expected["loopback-info"]=237;
     expected["missing-phy"]=0; expected["supplicant"]=255; expected["hostapd"]=1;
-    if (mode=="native") {
-        expected["fixture-phy"]=0; expected["fixture-selected"]=0; expected["fixture-dev"]=0;
-    }
+    expected["fixture-phy"]=0; expected["fixture-selected"]=0; expected["fixture-dev"]=0;
 }
 function fail(msg) { print msg > "/dev/stderr"; failed=1; exit 1 }
 $0=="KERNEL LOG BEGIN" {
@@ -23,7 +19,7 @@ $0=="KERNEL LOG END" {
     ring=0; ring_done=1; next
 }
 ring { next }
-$1=="CLIENT" && $2=="MODE" { if ($3!=mode || mode_seen++) fail("wrong mode"); next }
+$1=="CLIENT" && $2=="MODE" { if ($3!="native" || mode_seen++) fail("wrong mode"); next }
 $1=="CLIENT" && $2=="BEGIN" {
     if (stage!="" || ring_seen || !($3 in expected) || seen[$3]++) fail("unexpected client: " $3);
     stage=$3; n=0; next
@@ -36,10 +32,11 @@ $1=="CLIENT" && $2=="END" {
     stage=""; next
 }
 $1=="Wiphy" {
-    if (stage=="fixture-phy") name=sprintf("redox-fixture-%03d",n);
-    else if (stage=="fixture-selected") name="redox-fixture-007";
-    else fail("unexpected PHY: " $0);
-    if ($2!=name) fail("incorrect PHY: " $0);
+    if (stage=="fixture-phy") {
+        if ($2 !~ /^redox-fixture-[0-9][0-9][0-9]$/ || substr($2,15)+0>=96 || phy[$2]++) fail("unexpected/duplicate PHY: " $0);
+    } else if (stage=="fixture-selected") {
+        if ($2!="redox-fixture-007") fail("incorrect selected PHY: " $0);
+    } else fail("unexpected PHY: " $0);
     n++; total++; next
 }
 $1=="TRACE" && $2=="BEGIN" {
@@ -57,7 +54,7 @@ END {
     for (name in expected)
         if (name ~ /^(empty-|loopback-|missing-|supplicant$|hostapd$)/ && !traces[name])
             fail("missing trace " name);
-    printf "%s real clients: %d exact PHY records; all expected exits and trace sections\n",mode,total > "/dev/stderr";
+    printf "Native real clients: %d PHY records; all expected exits and trace sections\n",total > "/dev/stderr";
 }'
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

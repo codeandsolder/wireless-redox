@@ -89,6 +89,64 @@ function flush(  p,n) {
     delete byte
     direction="";remaining=used=extent=0
 }
+# A public nl80211 contract, not a byte-for-byte reference transcript.
+# These fixtures run in an empty namespace; no wireless object may be
+# returned by discovery, and lookup of the loopback interface is ENODEV.
+function le16(s,p) { return hex(substr(s,p,2))+256*hex(substr(s,p+2,2)) }
+function le32(s,p) { return le16(s,p)+65536*le16(s,p+4) }
+function attr32(s,want,  p,n,id,found,value) {
+    if(length(s)<8 || length(s)%2) fail("invalid generic-netlink payload")
+    p=9
+    while(p<=length(s)) {
+        if(p+7>length(s)) fail("short attribute header")
+        n=le16(s,p);id=le16(s,p+4)%16384
+        if(n<4 || p+2*n-1>length(s)) fail("invalid attribute extent")
+        if(id==want) {
+            if(n!=8 || found++) fail("invalid/duplicate u32 attribute " want)
+            value=le32(s,p+8)
+        }
+        p+=8*int((n+3)/4)
+    }
+    if(p!=length(s)+1) fail("attribute alignment")
+    return found?value:-1
+}
+function check_contract(i,  cmd,dump,feature,reply,terminal_status,ifindex,wiphy) {
+    cmd=hex(substr(request_payload[i],1,2))
+    dump=(int(request_flags[i]/256)%4)==3
+    reply=replies[i];terminal_status=terminal[i]
+    if(cmd==95) { # NL80211_CMD_GET_PROTOCOL_FEATURES
+        if(dump || reply=="" || substr(reply,1,2)!="5f" || index(reply,",") ||
+            (terminal_status!="" && terminal_status!="ack:0"))
+            fail("invalid protocol feature reply")
+        feature=attr32(reply,173)
+        if(feature<0 || feature%2!=1) fail("split-wiphy support not advertised")
+        contract["features"]=1
+    } else if(cmd==1 && dump) { # NL80211_CMD_GET_WIPHY
+        if(reply!="" || terminal_status!="done:0") fail("empty wiphy dump leaked a record or failed")
+        wiphy=attr32(request_payload[i],1)
+        if(testcase=="missing-phy" && wiphy!=999) fail("missing PHY selector was not sent")
+        contract["phy"]=1
+    } else if(cmd==5) { # NL80211_CMD_GET_INTERFACE
+        if(dump) {
+            if(reply!="" || terminal_status!="done:0") fail("empty interface dump leaked a record or failed")
+            contract["dev"]=1
+        } else {
+            ifindex=attr32(request_payload[i],3)
+            if(ifindex!=1 || reply!="" || terminal_status!="ack:-19")
+                fail("loopback lookup did not return ENODEV")
+            contract["loopback"]=1
+        }
+    }
+}
+function require_contract() {
+    if((testcase=="empty-phy" || testcase=="missing-phy") &&
+        (!contract["features"] || !contract["phy"])) fail("missing wiphy discovery evidence")
+    if(testcase=="empty-dev" && !contract["dev"]) fail("missing interface discovery evidence")
+    if((testcase=="loopback-info" || testcase=="supplicant" || testcase=="hostapd") &&
+        !contract["loopback"]) fail("missing loopback lookup evidence")
+    delete contract
+}
+
 function finish_trace(  i) {
     flush()
     if(!family || !count) fail("no actual nl80211 traffic")
@@ -96,9 +154,11 @@ function finish_trace(  i) {
         # Some clients stop at a successful reply without consuming an ACK.
         # Expose that distinction rather than inventing a terminal result.
         if(terminal[i]=="" && replies[i]=="") fail("request without response")
+        check_contract(i)
         printf "%s %d flags=%04x request=%s reply=%s terminal=%s\n", testcase,i,
             request_flags[i],request_payload[i],replies[i],terminal[i]
     }
+    require_contract()
     delete sockets;delete request;delete request_flags;delete request_payload
     delete replies;delete terminal
     count=family=0

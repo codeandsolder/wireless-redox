@@ -156,24 +156,16 @@ int main(void)
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (mount("proc", "/proc", "proc", 0, NULL)) die("mount proc");
     if (mount("sysfs", "/sys", "sysfs", 0, NULL)) die("mount sysfs");
-    FILE *mode = fopen("/mode", "r");
-    if (!mode) die("open mode");
-    char value[32];
-    if (!fgets(value, sizeof(value), mode) || fclose(mode)) die("read mode");
-    const bool native = !strcmp(value, "native\n");
-    if (!native && strcmp(value, "reference\n")) die("invalid mode");
     if (klogctl(KLOG_CONSOLE_OFF, NULL, 0)) die("disable guest console printk");
     console_muted = true;
-    printf("CLIENT MODE %s", value);
+    puts("CLIENT MODE native");
     modules();
     bool ok = run("iw-version", (char *const[]){"/usr/bin/iw", "--version", NULL}, false) == 0;
     ok &= run("supplicant-version", (char *const[]){"/usr/bin/wpa_supplicant", "-v", NULL}, false) == 0;
     ok &= run("hostapd-version", (char *const[]){"/usr/bin/hostapd", "-v", NULL}, false) == 1;
-    if (native) {
-        ok &= run("fixture-phy", (char *const[]){"/usr/bin/iw", "phy", NULL}, false) == 0;
-        ok &= run("fixture-selected", (char *const[]){"/usr/bin/iw", "phy#7", "info", NULL}, false) == 0;
-        ok &= run("fixture-dev", (char *const[]){"/usr/bin/iw", "dev", NULL}, false) == 0;
-    }
+    ok &= run("fixture-phy", (char *const[]){"/usr/bin/iw", "phy", NULL}, false) == 0;
+    ok &= run("fixture-selected", (char *const[]){"/usr/bin/iw", "phy#7", "info", NULL}, false) == 0;
+    ok &= run("fixture-dev", (char *const[]){"/usr/bin/iw", "dev", NULL}, false) == 0;
     pid_t child = fork();
     if (child < 0) die("fork namespace");
     if (!child) _exit(empty_namespace() ? 0 : 1);

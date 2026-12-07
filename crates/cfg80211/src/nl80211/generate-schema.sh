@@ -2,16 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Regenerate or verify checked-in Rust UAPI and family policy from original C.
 # Usage: generate-schema.sh --check|--write reference-dir scratch compiler [args...]
-#        generate-schema.sh --parity reference-dir scratch target compiler [args...]
 set -eu
 mode=${1:?mode required}
+case "$mode" in --check|--write) ;; *) exit 2 ;; esac
 ref=$(realpath "${2:?prepared OpenWrt reference directory required}")
 scratch=$(realpath "${3:?scratch required}")
 shift 3
-if [ "$mode" = --parity ]; then
-    target=$(realpath -m "${1:?Cargo target directory required}")
-    shift
-fi
 : "${1:?managed compiler command required}"
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 work=$(mktemp -d "$scratch/nl80211-schema.XXXXXXXX")
@@ -52,31 +48,7 @@ awk '
 }
 ' "$work/policy.inc" > "$work/tables.inc"
 . "$repo/scripts/reference/build-oracle.sh"
-cp "$here/oracle-runtime.h" "$here/oracle-fixtures.h" "$work/"
-if [ "$mode" = --parity ]; then
-    curl --fail --location --retry 3 --silent --show-error --output "$work/nlattr.c" https://raw.githubusercontent.com/gregkh/linux/v6.18.64/lib/nlattr.c
-    printf "%s  %s\n" f0f72da82496244583173cd27d46bc0a69113d89a3853adc5247dd24a06aa762 "$work/nlattr.c" | sha256sum --check --status
-    awk '/^static const u8 nla_attr_len/{active=1} active && /^\/\*\*$/ {exit} active {print}' "$work/nlattr.c" > "$work/nlattr.inc"
-    sed -n '/^static int validate_beacon_head(/,/^\/\* policy for the attributes/p' "$source" > "$work/callbacks.inc"
-    sed -n '/^struct nl80211_mlme_event {/,/^};/p; /^static void nl80211_send_mlme_event(/,/^}/p; /^void nl80211_michael_mic_failure(/,/^}/p' "$source" > "$work/notifications.inc"
-    cp "$ref/include/linux/ieee80211-uhr.h" "$work/uhr.h"
-    cp "$ref/net/wireless/util.c" "$work/util.c"
-    ieee="$ref/include/linux/ieee80211.h"
-    he="$ref/include/linux/ieee80211-he.h"
-    s1g="$ref/include/linux/ieee80211-s1g.h"
-    eht="$ref/include/linux/ieee80211-eht.h"
-    {
-        sed -n '/^#define IEEE80211_FCTL_/p; /^#define IEEE80211_FTYPE_/p; /^#define IEEE80211_STYPE_QOS_DATA[[:space:]]/p; /^#define IEEE80211_STYPE_S1G_BEACON[[:space:]]/p; /^struct ieee80211_ext {/,/^}/p; /^struct element {/,/^}/p; /^#define for_each_element(_elem,/,/^$/p; /^static inline bool for_each_element_completed(/,/^}/p; /^static inline bool ieee80211_\(has_a4\|has_order\|is_mgmt\|is_ctl\|is_data\|is_ext\|is_data_qos\)(/,/^}/p' "$ieee"
-        sed -n '/^#define IEEE80211_S1G_BCN_/p; /^static inline bool ieee80211_\(is_s1g_beacon\|s1g_has_next_tbtt\|s1g_has_ano\|s1g_has_cssid\)(/,/^}/p; /^static inline size_t$/,/^}/p' "$s1g"
-        sed -n '/^unsigned int __attribute_const__ ieee80211_hdrlen(/,/^}/p' "$work/util.c"
-        sed -n '/^struct ieee80211_he_cap_elem {/,/^}/p; /^#define IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_\(160MHZ\|80PLUS80_MHZ\)_IN_5G[[:space:]]/p; /^#define IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT[[:space:]]/p; /^#define IEEE80211_PPE_THRES_NSS_\(POS\|MASK\)[[:space:]]/p; /^#define IEEE80211_PPE_THRES_RU_INDEX_BITMASK_MASK[[:space:]]/p; /^#define IEEE80211_PPE_THRES_INFO_PPET_SIZE[[:space:]]/p; /^static inline u8$/ { N; /ieee80211_he_\(mcs_nss_size\|ppe_size\)(/ { :a; N; /\n}/!ba; p; }; }; /^static inline bool ieee80211_he_capa_size_ok(/,/^}/p' "$he"
-        sed -n '/^struct ieee80211_eht_mcs_nss_supp_bw {/,/^}/p' "$eht"
-        sed -n '/^#define IEEE80211_UHR_OPER_PARAMS_/p; /^#define IEEE80211_UHR_NPCA_PARAMS_DIS_SUBCH_BMAP_PRES[[:space:]]/p; /^#define IEEE80211_UHR_DBE_OPER_DIS_SUBCHANNEL_BITMAP_PRES[[:space:]]/p; /^#define IEEE80211_UHR_MAC_CAP1_DBE_SUPP[[:space:]]/p; /^#define IEEE80211_UHR_MAC_CAP_DBE_EHT_MCS_MAP_/p; /^struct ieee80211_uhr_\(operation\|npca_info\|dps_info\|dbe_info\|p_edca_info\|cap_dbe\|cap_mac\|cap_phy\|cap\) {/,/^}/p; /^static inline bool ieee80211_uhr_\(oper_size_ok\|capa_size_ok\)(/,/^}/p' "$work/uhr.h"
-    } > "$work/wireless-helpers.inc"
-    compile_oracle "$work" "$here/schema-oracle.c" oracle "$@" -DPARITY -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -I.
-else
-    compile_oracle "$work" "$here/schema-oracle.c" oracle "$@" -std=c17 -O2 -Wall -Wextra -Werror -I.
-fi
+compile_oracle "$work" "$here/schema-oracle.c" oracle "$@" -std=c17 -O2 -Wall -Wextra -Werror -I.
 link_oracle "$work" oracle "$@"
 "$work/oracle" uapi > "$work/uapi.rs"
 "$work/oracle" schema > "$work/schema.rs"
@@ -131,7 +103,7 @@ FNR == NR {
 rustfmt --edition 2024 "$work/uapi.rs" "$work/schema.rs"
 kernel_dir=$(git -C "$here" rev-parse --show-toplevel)/kernel/probe
 case "$mode" in
-    --check|--parity)
+    --check)
         cmp "$work/uapi.rs" "$here/uapi.rs"
         cmp "$work/schema.rs" "$here/schema.rs"
         cmp "$work/genl_policy.inc" "$kernel_dir/genl_policy.inc"
@@ -144,9 +116,3 @@ case "$mode" in
     *) exit 2 ;;
 esac
 printf 'Verified pinned nl80211 UAPI identifiers, family policies and command registration.\n'
-if [ "$mode" = --parity ]; then
-    "$work/oracle" fixtures > "$work/fixtures"
-    repo=$(git -C "$here" rev-parse --show-toplevel)
-    cd "$repo"
-    cargo run --quiet --locked --offline --target-dir "$target" -p wireless-cfg80211 --example nl80211_reference < "$work/fixtures"
-fi

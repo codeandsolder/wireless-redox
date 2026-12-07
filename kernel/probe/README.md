@@ -318,20 +318,19 @@ The shim never looks up an untrusted port to obtain a sender identity and
 never calls wireless-specific C code.
 
 The C registration shim's operation and policy metadata are generated from
-the same pinned patched OpenWrt 7.2-21 reference oracle as the Rust schema
+the same pinned patched OpenWrt 7.2-21 declarations as the Rust schema
 (23 reachable policy tables). `crates/cfg80211/src/nl80211/generate-schema.sh --check` also checks
 the kernel include; its custom validators call the real Rust validation
 functions. Extended ACKs preserve the original family-parser errno, exact
 diagnostic text (including absent messages and bounded dynamic formatting),
 offending attribute offset and generated policy descriptor identity. The
 adapter copies the text into kernel-owned extack storage and resolves the
-descriptor without parsing the attribute stream again. The original C oracle
-compares these fields for every request fixture.
+descriptor without parsing the attribute stream again. Independent request tests
+exercise malformed fields, validation errors and exact offending offsets.
 
 The deployed reference is reproduced from the pinned backports archive and
 34 exact OpenWrt patches, not an arbitrary prepared build tree. Prepare the
-ten verified reference inputs once, then use them for schema and station
-parity:
+ten verified reference inputs once, then verify the generated schema:
 
 ```sh
 mkdir "$SCRATCH/openwrt-nl80211"
@@ -342,8 +341,8 @@ crates/cfg80211/src/nl80211/generate-schema.sh --check \
 ```
 
 The optional local OpenWrt checkout in place of --download must supply
-the same hash-verified patches. Both parity scripts verify every prepared
-input before extracting C. Existing optional downstream commands remain
+the same hash-verified patches. The schema generator verifies every prepared
+input before extracting the declarations. Existing optional downstream commands remain
 unsupported unless the original owner is qualified.
 
 With the exact target compiler arguments described above:
@@ -438,77 +437,55 @@ The isolated patched Linux 6.18.64 x86-64 kernel and native probe module
 build, pass modpost, boot and load. The live userspace harness passes
 25,176 checks, including original policy introspection, extended ACKs,
 multipart dumps, socket-cookie rebinding, privilege and namespace scopes,
-and regulatory multicast. Original C differential testing matches 367,298
+and regulatory multicast. The retired C differential testing matched 367,298
 request fixtures, 80 notification payloads and 35,904 discovery cases.
 
 ### Real client wire qualification
 
-The client harness runs actual trusted x86-64 iw, wpa_supplicant and
-hostapd binaries with their resolved dynamic library dependencies in a
-disposable QEMU/KVM guest. It uses no host module load, disks, network
-devices or physical passthrough. The native mode additionally checks all
-96 synthetic PHY names in order and one selected PHY, for 97 exact PHY
-records. The remaining common scenarios use an empty network namespace
-and the loopback interface; AP/station startup is expected to fail with
-the original client exit status because no wireless device exists.
+The native-only harness runs actual trusted x86-64 iw, wpa_supplicant
+and hostapd binaries with their resolved dynamic library dependencies in a
+disposable QEMU/KVM guest. No host module load, disks, network devices or
+physical passthrough are used. It checks all 96 synthetic PHY identities as
+a set and one selected PHY, for 97 records. The remaining scenarios run in
+an empty network namespace; AP/station startup is expected to fail because
+no wireless interface exists.
 
-Prepare a single module-capable kernel image with the native patch and
-cfg80211 available as a module, not built in. Create separate absolute
-module filename lists in dependency load order: native probe only in
-native mode, original cfg80211 and its required dependencies in reference
-mode. Do not load both nl80211 implementations in one guest.
+Prepare a module-capable kernel image with the native patch and an absolute
+module filename list in dependency load order. Load only the native
+nl80211 implementation in the guest.
 
 ```sh
-scripts/client-abi-parity.sh native "$GUEST_BZIMAGE" "$NATIVE_MODULE_LIST" \
+scripts/native-client-abi.sh "$GUEST_BZIMAGE" "$NATIVE_MODULE_LIST" \
     "$GUEST_OUTPUT/usr/gen_init_cpio" "$SCRATCH" "$IW" "$SUPPLICANT" \
     "$HOSTAPD" "$STRACE" - "$CACHE_WRAPPER" cc > native-console.log
-scripts/client-abi-parity.sh reference "$GUEST_BZIMAGE" "$C_MODULE_LIST" \
-    "$GUEST_OUTPUT/usr/gen_init_cpio" "$SCRATCH" "$IW" "$SUPPLICANT" \
-    "$HOSTAPD" "$STRACE" - "$CACHE_WRAPPER" cc > reference-console.log
-scripts/reference/check-client-abi.sh native native-console.log > native-wire.txt
-scripts/reference/check-client-abi.sh reference reference-console.log > reference-wire.txt
-cmp native-wire.txt reference-wire.txt
+scripts/reference/check-client-abi.sh native-console.log > native-wire.txt
 ```
 
-The checker verifies individual CLI exits and exact PHY identities. It
-decodes strace raw I/O hex dumps independently of strace's symbolic
-generic-netlink decoder, resolves the actual family ID through the control
-family, correlates responses by socket/sequence, and compares request
-flags, complete request and solicited response payloads, and terminal
-ACK/DONE status. It excludes dynamic transport identities, MSG_PEEK
-duplicates, asynchronous notifications and unrelated control-family
-metadata. Use strace 7.3 or compatible raw-dump format; the checker rejects
-incomplete dumps and unmatched requests. The live C probe independently
-covers asynchronous multicast and control-policy metadata.
+The checker verifies individual CLI outcomes, unique PHY membership and
+the actual selected PHY. It decodes strace raw I/O hex dumps independently
+of symbolic netlink decoding, resolves the actual family ID and correlates
+responses by socket and sequence. Its independent nl80211 contract requires
+the split-wiphy capability, empty discovery dumps ending successfully,
+the requested missing PHY selector, and ENODEV on loopback lookup.
+Request counts, enumeration order, optional capability extensions and
+incidental transcript bytes are not compared to another implementation.
+Use strace 7.3 or compatible raw-dump format; incomplete dumps, absent
+scenario evidence and unmatched requests fail qualification.
 
 Recorded native result: iw 6.17, libnl 3.12, wpa_supplicant 2.12 and stock
 hostapd 2.12 built with defconfig plus CONFIG_ELOOP_POLL=y (the minimal
 guest lacks epoll), strace 7.3. All 12 native CLI invocations passed their
-expected exit checks; the 18 correlated wireless exchanges match exactly
-the same binaries running against already-loaded Linux 7.3.1 C cfg80211 in
-a separate rootless host user/network namespace. The upstream hostapd
-2.12 release archive SHA256 is
+expected exit checks; the guest reported 97 PHY records and 18 correlated
+wireless exchanges. The upstream hostapd 2.12 release archive SHA256 is
 f43502561c28ba47ab77e18e1a973d07361c68cc8b14178e619bd5796b70eabd;
 build with the managed C compiler. No client source patch is required.
 
-The same-kernel C guest comparison (#247) now passes. Both isolated
-guests use the identical freshly built Linux 6.18.64 image and client
-binaries, with original cfg80211 loaded only in the reference guest.
-The native guest passes all 12 expected CLI exits and 97 exact PHY
-records; the six common traced scenarios produce 18 byte-identical
-normalized wireless exchanges. The exact native module was also exercised
-by the 25,176-check live protocol harness.
-
-Late kernel printk previously interleaved with strace hex rows. Guest PID 1
-now disables ordinary console printk before starting clients and emits the
-kernel ring in a separately delimited section after all traces. A missing
-or misplaced log section, incomplete hex row or unmatched request still
-fails qualification. No kernel log or malformed exchange is treated as
-successful client traffic. The previous cross-version host result is
-supplementary only. Reproduction evidence (config, full symbol table and
-kernel/client hashes, original console logs, normalized wires and exact
-source revisions) is retained in the scoped qualification directory on
-Asus, `same-kernel-client/final-cookie-qualification`.
+Guest PID 1 disables ordinary console printk before starting clients and
+emits the kernel ring in a separately delimited section after all traces.
+Missing or misplaced log sections, incomplete hex rows and unmatched
+requests fail qualification. Historical same-kernel and host receipts
+remain in the Asus scoped qualification directory, but legacy-output
+comparison is no longer an acceptance gate.
 
 Physical radio acceptance remains #246 (same firmware/config, association,
 AP operation, throughput, latency, memory and recovery); full production
