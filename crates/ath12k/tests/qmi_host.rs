@@ -192,3 +192,41 @@ fn platform_model_has_exact_wire_length_and_no_terminator() -> Result<(), WireEr
     assert_eq!(out, previous);
     Ok(())
 }
+
+#[test]
+fn wave7_host_advertisement_selects_actual_chip_policy() -> Result<(), WireError> {
+    use wireless_ath12k::{ce_hw::Chip as Hardware, firmware_boot::HostSettings};
+    let model = [b'x'; 80];
+    for (chip, model, expected) in [
+        (
+            Hardware::Ipq5332,
+            Some(model.as_slice()),
+            &b"\x27\x08\x00\x08\x00\x00\x00\x00\x00\x00\x00"[..],
+        ),
+        (
+            Hardware::Qcn6432,
+            Some(&b"Acer Wave 7"[..]),
+            &b"\x1e\x0b\x00Acer Wave 7"[..],
+        ),
+        (Hardware::Qcn6432, None, &b""[..]),
+    ] {
+        let settings = HostSettings::wave7(chip, 2, 0, model);
+        let caps = HostCapabilities {
+            memory_mode: settings.memory_mode,
+            calibration_done: settings.calibration_done,
+            host_loads_m3: false,
+            internal_sleep_clock: settings.internal_sleep_clock,
+            features: settings.features,
+            platform_name: settings.platform_name,
+            mlo: None,
+        };
+        let mut bytes = [0; 128];
+        let length = caps.encode(0x1234, &mut bytes)?;
+        assert_eq!(&bytes[26..length], expected);
+        assert_eq!(&bytes[22..26], &[0x1c, 1, 0, 2]);
+    }
+    let long = HostSettings::wave7(Hardware::Qcn6432, 1, 1, Some(&model));
+    assert_eq!(long.platform_name, Some(&model[..64]));
+    assert_eq!((long.memory_mode, long.calibration_done), (1, 1));
+    Ok(())
+}
