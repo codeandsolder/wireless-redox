@@ -118,7 +118,7 @@ mod request {
     }
 
     const fn root_policy(attribute: u16) -> u32 {
-        (21 << 16) | attribute as u32
+        (23 << 16) | attribute as u32
     }
 
     const fn error(

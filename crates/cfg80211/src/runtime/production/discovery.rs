@@ -23,6 +23,7 @@ enum Kind {
     Stations {
         interface: InterfaceView,
         revision: u64,
+        peer: Option<[u8; 6]>,
     },
     Regulatory {
         revision: u64,
@@ -209,13 +210,24 @@ where
         let kind = match command.operation {
             Operation::DumpWiphy { filter, split } => Kind::Wiphys { filter, split },
             Operation::DumpInterfaces(filter) => Kind::Interfaces(filter),
-            Operation::DumpStations(target) => {
+            Operation::DumpStations {
+                target,
+                peer,
+                link_stats,
+            } => {
                 let frontend = self.live(target.id().wiphy()).ok_or(Error::NO_DEVICE)?;
+                // Legacy stations have no separate link records. MLD
+                // fragmentation requires a qualified per-peer snapshot,
+                // which this scalar owner cannot yet provide.
+                if link_stats && target.interface.valid_links != 0 {
+                    return Err(Error::UNSUPPORTED);
+                }
                 Kind::Stations {
                     interface: target.interface,
                     revision: frontend
                         .station_revision(target.interface)
                         .ok_or(Error::UNSUPPORTED)?,
+                    peer,
                 }
             }
             Operation::DumpReg => Kind::Regulatory {
@@ -347,6 +359,7 @@ where
         let Kind::Stations {
             interface,
             revision,
+            peer,
         } = cursor.kind
         else {
             return Err(Error::INVALID);
@@ -370,11 +383,20 @@ where
             return Ok(DumpProgress::Interrupted);
         }
         let after = cursor.position.after().and_then(NonZeroU64::new);
-        let Some(record) = frontend.next_station(view, after)? else {
+        let record = if let Some(peer) = peer {
+            if after.is_some() {
+                return Ok(DumpProgress::Complete);
+            }
+            frontend.lookup_station(view, peer)?
+        } else {
+            frontend.next_station(view, after)?
+        };
+        let Some(record) = record else {
             return Ok(DumpProgress::Complete);
         };
         if record.report.interface != view
             || record.report.generation != generation(revision)
+            || peer.is_some_and(|mac| record.report.peer != mac)
             || after.is_some_and(|id| record.incarnation <= id)
         {
             return Err(Error::STALE);

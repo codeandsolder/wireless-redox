@@ -249,7 +249,7 @@ pub trait Frontend<P: ProfileSource, B>: Control<P, B> {
     }
 
     /// Full non-reused membership revision of the original peer owner.
-    /// None means no station dump support. Statistics updates do not change
+    /// None means no station snapshot source. Statistics updates do not change
     /// membership; peer creation, removal and replacement must advance it.
     fn station_revision(&self, _view: InterfaceView) -> Option<u64> {
         None
@@ -263,6 +263,18 @@ pub trait Frontend<P: ProfileSource, B>: Control<P, B> {
         &self,
         _view: InterfaceView,
         _after: Option<NonZeroU64>,
+    ) -> Result<Option<StationRecord<'_>>> {
+        Err(Error::UNSUPPORTED)
+    }
+
+    /// Look up a single peer directly in the original peer owner. Absence
+    /// is an empty dump, never a request to enumerate all stations.
+    /// # Errors
+    /// Unsupported direct query or stale original interface/peer owner.
+    fn lookup_station(
+        &self,
+        _view: InterfaceView,
+        _peer: [u8; 6],
     ) -> Result<Option<StationRecord<'_>>> {
         Err(Error::UNSUPPORTED)
     }

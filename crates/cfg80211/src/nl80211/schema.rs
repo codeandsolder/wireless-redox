@@ -79,7 +79,7 @@ pub(super) static NL80211_PMSR_PEER_ATTR_POLICY: PolicySet = PolicySet {
     rules: &[
         UNSPEC,
         rule(Kind::Binary, 0, Check::Range(6, 6)),
-        rule(Kind::Nested(Some(&NL80211_POLICY)), 366, Check::None),
+        rule(Kind::Nested(Some(&NL80211_POLICY)), 382, Check::None),
         rule(
             Kind::Nested(Some(&NL80211_PMSR_REQ_ATTR_POLICY)),
             2,
@@ -206,8 +206,36 @@ pub(super) static SAR_POLICY: PolicySet = PolicySet {
         rule(Kind::NestedArray(&SAR_SPECS_POLICY), 4, Check::None),
     ],
 };
-pub(super) static NL80211_MBSSID_CONFIG_POLICY: PolicySet = PolicySet {
+pub(super) static NL80211_SCS_DESC_POLICY: PolicySet = PolicySet {
     id: 15,
+    strict_start: 0,
+    rules: &[
+        UNSPEC,
+        rule(Kind::Unsigned(1), 0, Check::Min(1)),
+        rule(Kind::Unsigned(1), 0, Check::Max(2)),
+        rule(Kind::Unsigned(1), 0, Check::Max(7)),
+        rule(Kind::Binary, 0, Check::None),
+        rule(Kind::Binary, 0, Check::None),
+        rule(Kind::Reject, 0, Check::None),
+        rule(Kind::Binary, 0, Check::Range(6, 6)),
+    ],
+};
+pub(super) static NL80211_MSCS_DESC_POLICY: PolicySet = PolicySet {
+    id: 16,
+    strict_start: 0,
+    rules: &[
+        UNSPEC,
+        rule(Kind::Unsigned(1), 0, Check::Max(2)),
+        rule(Kind::Unsigned(1), 0, Check::None),
+        rule(Kind::Unsigned(1), 0, Check::Max(7)),
+        rule(Kind::Unsigned(4), 0, Check::None),
+        rule(Kind::Binary, 0, Check::None),
+        rule(Kind::Binary, 0, Check::Range(6, 6)),
+        rule(Kind::Flag, 0, Check::None),
+    ],
+};
+pub(super) static NL80211_MBSSID_CONFIG_POLICY: PolicySet = PolicySet {
+    id: 17,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -220,7 +248,7 @@ pub(super) static NL80211_MBSSID_CONFIG_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_STA_WME_POLICY: PolicySet = PolicySet {
-    id: 16,
+    id: 18,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -229,7 +257,7 @@ pub(super) static NL80211_STA_WME_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_S1G_SHORT_BEACON: PolicySet = PolicySet {
-    id: 17,
+    id: 19,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -238,7 +266,7 @@ pub(super) static NL80211_S1G_SHORT_BEACON: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_NAN_BAND_CONF_POLICY: PolicySet = PolicySet {
-    id: 18,
+    id: 20,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -251,7 +279,7 @@ pub(super) static NL80211_NAN_BAND_CONF_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_NAN_PEER_MAP_POLICY: PolicySet = PolicySet {
-    id: 19,
+    id: 21,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -260,7 +288,7 @@ pub(super) static NL80211_NAN_PEER_MAP_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_NAN_CONF_POLICY: PolicySet = PolicySet {
-    id: 20,
+    id: 22,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -279,7 +307,7 @@ pub(super) static NL80211_NAN_CONF_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_POLICY: PolicySet = PolicySet {
-    id: 21,
+    id: 23,
     strict_start: 279,
     rules: &[
         UNSPEC,
@@ -607,7 +635,7 @@ pub(super) static NL80211_POLICY: PolicySet = PolicySet {
         rule(Kind::Unsigned(8), 0, Check::None),
         rule(Kind::Unsigned(1), 0, Check::None),
         rule(Kind::Unsigned(1), 0, Check::None),
-        rule(Kind::Nested(Some(&NL80211_POLICY)), 366, Check::None),
+        rule(Kind::Nested(Some(&NL80211_POLICY)), 382, Check::None),
         rule(
             Kind::Nested(Some(&NL80211_MBSSID_CONFIG_POLICY)),
             6,
@@ -618,7 +646,7 @@ pub(super) static NL80211_POLICY: PolicySet = PolicySet {
         rule(Kind::Unsigned(4), 0, Check::None),
         rule(Kind::Binary, 0, Check::Range(13, 51)),
         rule(Kind::Flag, 0, Check::None),
-        rule(Kind::NestedArray(&NL80211_POLICY), 366, Check::None),
+        rule(Kind::NestedArray(&NL80211_POLICY), 382, Check::None),
         rule(Kind::Unsigned(1), 0, Check::Range(0, 14)),
         rule(Kind::Binary, 0, Check::Range(6, 6)),
         rule(Kind::Flag, 0, Check::None),
@@ -661,7 +689,7 @@ pub(super) static NL80211_POLICY: PolicySet = PolicySet {
         rule(Kind::Flag, 0, Check::None),
         UNSPEC,
         rule(Kind::Binary, 0, Check::Custom(Custom::UhrOperation)),
-        rule(Kind::Nested(Some(&NL80211_POLICY)), 366, Check::None),
+        rule(Kind::Nested(Some(&NL80211_POLICY)), 382, Check::None),
         rule(Kind::Binary, 0, Check::Range(6, 6)),
         rule(Kind::Binary, 0, Check::Range(32, 32)),
         rule(Kind::Unsigned(1), 0, Check::None),
@@ -681,11 +709,37 @@ pub(super) static NL80211_POLICY: PolicySet = PolicySet {
         UNSPEC,
         rule(Kind::Unsigned(4), 0, Check::None),
         rule(Kind::Unsigned(4), 0, Check::Range(0, 65535)),
+        rule(Kind::Flag, 0, Check::None),
+        UNSPEC,
+        UNSPEC,
+        UNSPEC,
+        UNSPEC,
+        rule(Kind::Unsigned(4), 0, Check::Min(1)),
+        rule(Kind::Unsigned(2), 0, Check::Min(1)),
+        rule(Kind::Unsigned(4), 0, Check::Range(1, 65535)),
+        rule(Kind::Unsigned(4), 0, Check::Range(1, 16_777_215)),
+        rule(Kind::Unsigned(2), 0, Check::None),
+        rule(Kind::Unsigned(8), 0, Check::None),
+        rule(Kind::NestedArray(&NL80211_SCS_DESC_POLICY), 7, Check::None),
+        rule(
+            Kind::Nested(Some(&NL80211_MSCS_DESC_POLICY)),
+            7,
+            Check::None,
+        ),
+        rule(Kind::Unsigned(2), 0, Check::None),
+        rule(Kind::Unsigned(8), 0, Check::None),
+        rule(Kind::Unsigned(8), 0, Check::None),
     ],
 };
 static OPERATIONS: [Option<Operation>; uapi::NL80211_CMD_MAX as usize + 1] = {
     let mut ops = [None; uapi::NL80211_CMD_MAX as usize + 1];
     ops[uapi::NL80211_CMD_GET_WIPHY as usize] = Some(Operation {
+        doit: Some(Validation::Liberal),
+        dumpit: Some(Validation::Unchecked),
+        permission: Permission::None,
+        feature: Feature::Always,
+    });
+    ops[uapi::NL80211_CMD_GET_STATION as usize] = Some(Operation {
         doit: Some(Validation::Liberal),
         dumpit: Some(Validation::Unchecked),
         permission: Permission::None,
@@ -761,12 +815,6 @@ static OPERATIONS: [Option<Operation>; uapi::NL80211_CMD_MAX as usize + 1] = {
         doit: Some(Validation::Liberal),
         dumpit: None,
         permission: Permission::NamespaceAdmin,
-        feature: Feature::Always,
-    });
-    ops[uapi::NL80211_CMD_GET_STATION as usize] = Some(Operation {
-        doit: Some(Validation::Liberal),
-        dumpit: Some(Validation::Unchecked),
-        permission: Permission::None,
         feature: Feature::Always,
     });
     ops[uapi::NL80211_CMD_SET_STATION as usize] = Some(Operation {
@@ -1243,6 +1291,18 @@ static OPERATIONS: [Option<Operation>; uapi::NL80211_CMD_MAX as usize + 1] = {
         permission: Permission::NamespaceAdmin,
         feature: Feature::Always,
     });
+    ops[uapi::NL80211_CMD_SET_SCS as usize] = Some(Operation {
+        doit: Some(Validation::Strict),
+        dumpit: None,
+        permission: Permission::NamespaceAdmin,
+        feature: Feature::Always,
+    });
+    ops[uapi::NL80211_CMD_SET_MSCS as usize] = Some(Operation {
+        doit: Some(Validation::Strict),
+        dumpit: None,
+        permission: Permission::NamespaceAdmin,
+        feature: Feature::Always,
+    });
     ops[uapi::NL80211_CMD_ADD_TX_TS as usize] = Some(Operation {
         doit: Some(Validation::Liberal),
         dumpit: None,
@@ -1388,6 +1448,12 @@ static OPERATIONS: [Option<Operation>; uapi::NL80211_CMD_MAX as usize + 1] = {
         feature: Feature::Always,
     });
     ops[uapi::NL80211_CMD_SET_TID_TO_LINK_MAPPING as usize] = Some(Operation {
+        doit: Some(Validation::Strict),
+        dumpit: None,
+        permission: Permission::NamespaceAdmin,
+        feature: Feature::Always,
+    });
+    ops[uapi::NL80211_CMD_ADV_TTLM_REQUEST as usize] = Some(Operation {
         doit: Some(Validation::Strict),
         dumpit: None,
         permission: Permission::NamespaceAdmin,

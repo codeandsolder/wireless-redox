@@ -416,8 +416,15 @@ pub enum Operation<'a> {
     SetChannel(Target, LinkTarget, ChannelDef),
     /// Get station information.
     GetStation(Target, [u8; 6]),
-    /// Enumerate actual stations on a netdev, ignoring the MAC filter.
-    DumpStations(Target),
+    /// Enumerate actual stations or query exactly one original peer.
+    DumpStations {
+        /// Namespace-qualified interface.
+        target: Target,
+        /// Optional exact unicast MAC filter (`OpenWrt` patched dump ABI).
+        peer: Option<[u8; 6]>,
+        /// Request separate records for qualified MLD link statistics.
+        link_stats: bool,
+    },
     /// Create peer.
     NewStation(Target, Peer<'a>),
     /// Update peer, including controlled-port flags.
@@ -713,7 +720,17 @@ fn interface_operation<'a, P: ProfileSource>(
         }
         u::NL80211_CMD_ABORT_SCAN => Operation::AbortScan(t),
         u::NL80211_CMD_GET_SCAN => Operation::GetScan(t),
-        u::NL80211_CMD_GET_STATION if attrs.header().is_dump() => Operation::DumpStations(t),
+        u::NL80211_CMD_GET_STATION if attrs.header().is_dump() => {
+            let peer = attrs.mac(u::NL80211_ATTR_MAC)?;
+            if peer.is_some_and(|mac| !unicast(mac)) {
+                return Err(Error::INVALID);
+            }
+            Operation::DumpStations {
+                target: t,
+                peer,
+                link_stats: attrs.flag(u::NL80211_ATTR_STA_DUMP_LINK_STATS),
+            }
+        }
         u::NL80211_CMD_GET_STATION => {
             Operation::GetStation(t, required(attrs.mac(u::NL80211_ATTR_MAC)?)?)
         }

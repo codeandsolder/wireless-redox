@@ -34,7 +34,7 @@ pub(super) const fn destination(op: &Operation<'_>) -> Destination {
         | DumpInterfaces(_)
         | GetReg(_)
         | DumpReg
-        | DumpStations(_)
+        | DumpStations { .. }
         | GetScan(_)
         | ProtocolFeatures => Core,
         NewInterface(id, _) | SetWiphy(id, _, _) | MoveWiphy(id, _) => Frontend(*id),

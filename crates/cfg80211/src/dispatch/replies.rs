@@ -1227,7 +1227,9 @@ impl Station<'_> {
                 )?;
                 a.push(u::NL80211_ATTR_MAC, &self.peer)?;
                 a.u32(u::NL80211_ATTR_GENERATION, self.generation)?;
-                a.nest(u::NL80211_ATTR_STA_INFO, |a| self.info.write(a, align64))
+                a.nest(u::NL80211_ATTR_STA_INFO | NEST, |a| {
+                    self.info.write(a, align64)
+                })
             },
         )
     }
