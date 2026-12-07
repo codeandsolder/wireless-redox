@@ -619,6 +619,7 @@ impl<C: Control> Registration<C> {
     /// Install the original socket after the complete worker is allocated.
     /// No replacement socket is admitted for this registration.
     pub(crate) fn start(&self, firmware: &remoteproc::UserPd, incarnation: NonZeroU64) -> Result {
+        self.resources.exposed()?;
         if firmware.boot() != self.worker.boot
             || !self
                 .resources

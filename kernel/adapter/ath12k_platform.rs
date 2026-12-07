@@ -157,3 +157,218 @@ impl Graph {
         self.origin
     }
 }
+
+use super::{
+    firmware_memory, hif_start, peer_group, platform_resources, recovery, remoteproc, wlfw,
+    wlfw_files, wlfw_group,
+};
+use kernel::sync::Arc;
+use wireless_ath12k::{
+    platform_group::{Assembly, Binding},
+    platform_lifecycle::Inventory,
+    transport::BootIdentity,
+};
+
+/// Acquired original platform member. No boot, socket, ring or callback has
+/// been published. Every partially acquired resource can roll back normally.
+pub(crate) struct PreparedMember {
+    graph: Graph,
+    resources: platform_resources::Prepared,
+    firmware: remoteproc::UserPd,
+    files: wlfw_files::Files,
+}
+
+impl PreparedMember {
+    /// SAFETY: the platform callback owns exclusive original binding and
+    /// power-control serialization, retained until the complete group retires.
+    pub(crate) unsafe fn acquire(device: &Device<Bound>, boot: BootIdentity) -> Result<Self> {
+        let graph = Graph::discover(device)?;
+        // SAFETY: exact original bound device under exclusive probe lifetime.
+        let resources = unsafe { platform_resources::Prepared::acquire(device, boot) }?;
+        let node = graph
+            .topology()
+            .nodes()
+            .find(|node| node.id == graph.origin())
+            .ok_or(EINVAL)?;
+        if node.chip != resources.chip() {
+            return Err(EINVAL);
+        }
+        // SAFETY: caller retains original device and owns UserPD control.
+        let firmware =
+            unsafe { remoteproc::UserPd::acquire(resources.device().clone(), boot, node.chip) }?;
+        let files = wlfw_files::Files::acquire(&firmware)?;
+        Ok(Self {
+            graph,
+            resources,
+            firmware,
+            files,
+        })
+    }
+
+    pub(crate) fn binding(&self) -> Binding {
+        Binding {
+            node: self.graph.origin(),
+            chip: self.resources.chip(),
+            boot: self.firmware.boot(),
+            firmware_mlo: self.files.mlo(),
+        }
+    }
+}
+
+/// A complete physical group is formed from original acquired members, not
+/// a second independent inventory. All fallible preparation is before boot.
+pub(crate) struct PendingGroup {
+    topology: Topology,
+    assembly: Assembly,
+    members: [Option<PreparedMember>; MAX_DEVICES],
+}
+
+impl PendingGroup {
+    pub(crate) fn new(first: PreparedMember) -> Result<Self> {
+        let topology = *first.graph.topology();
+        let mut group = Self {
+            topology,
+            assembly: Assembly::new(topology),
+            members: core::array::from_fn(|_| None),
+        };
+        group.admit(&mut Some(first))?;
+        Ok(group)
+    }
+
+    /// Retain the exact candidate in the input slot on failed admission.
+    pub(crate) fn admit(&mut self, input: &mut Option<PreparedMember>) -> Result {
+        let member = input.as_ref().ok_or(EINVAL)?;
+        if *member.graph.topology() != self.topology
+            || self
+                .members
+                .iter()
+                .flatten()
+                .any(|other| !other.firmware.same_root(&member.firmware))
+        {
+            return Err(EINVAL);
+        }
+        let binding = member.binding();
+        let slot = self.topology.slot(binding.node).ok_or(EINVAL)?;
+        self.assembly.admit(binding).map_err(|_| EINVAL)?;
+        self.members[slot] = input.take();
+        Ok(())
+    }
+
+    /// Withdraw the original private member on an aborted binding.
+    pub(crate) fn withdraw(&mut self, binding: Binding) -> Result<PreparedMember> {
+        let slot = self.topology.slot(binding.node).ok_or(EINVAL)?;
+        self.assembly.withdraw(binding).map_err(|_| EINVAL)?;
+        self.members[slot].take().ok_or(EINVAL)
+    }
+
+    /// Build the original shared peer/memory/WLFW authorities only after
+    /// all members are present, with exact chip and selected image evidence.
+    /// No hardware-visible owner is created on failure.
+    pub(crate) fn seal(input: &mut Option<Self>, group_id: u8) -> Result<ReadyGroup> {
+        let pending = input.as_mut().ok_or(EINVAL)?;
+        let plan = pending.assembly.plan().map_err(|_| EAGAIN)?;
+        for member in pending.members.iter_mut().flatten() {
+            member.firmware.verify_preboot()?;
+        }
+        let inventory = *plan.inventory();
+        let mut ordered = KVec::with_capacity(MAX_DEVICES, GFP_KERNEL)?;
+        for member in plan.members() {
+            ordered.push(member, GFP_KERNEL)?;
+        }
+        let peers = peer_group::Group::new(&inventory)?;
+        let memory = firmware_memory::Group::new(&inventory)?;
+        let wlfw = wlfw_group::Group::new(group_id, &inventory, &ordered, false, &peers)?;
+        let pending = input.take().ok_or(EINVAL)?;
+        Ok(ReadyGroup {
+            inventory,
+            resources: recovery::GroupResources {
+                peers,
+                memory,
+                wlfw,
+            },
+            members: pending.members,
+        })
+    }
+}
+
+/// The private group owner is still automatically destructible; no socket
+/// registration or firmware start can occur during this stage.
+pub(crate) struct ReadyGroup {
+    inventory: Inventory,
+    resources: recovery::GroupResources,
+    members: [Option<PreparedMember>; MAX_DEVICES],
+}
+
+/// Exact original physical and firmware owners, along with a prepared HIF
+/// and registered-but-not-started WLFW worker. Dropping this private owner
+/// joins the worker and automatically unwinds unexposed resources.
+pub(crate) struct PreparedDevice<C: wlfw::Control> {
+    pub(super) qmi: Arc<wlfw::Registration<C>>,
+    pub(super) hif: hif_start::Owner<C::Protocol>,
+    pub(super) resources: platform_resources::Owner,
+    pub(super) firmware: remoteproc::UserPd,
+    pub(super) graph: Graph,
+}
+
+pub(crate) struct BootGroup<C: wlfw::Control> {
+    pub(super) inventory: Inventory,
+    pub(super) resources: recovery::GroupResources,
+    pub(super) devices: [Option<PreparedDevice<C>>; MAX_DEVICES],
+}
+
+impl ReadyGroup {
+    /// Prepare all HIF storage and exact WLFW workers without opening any
+    /// socket. The supplied upper owners are constructed once per member.
+    pub(crate) fn prepare<C: wlfw::Control>(
+        self,
+        mut upper: impl FnMut(Binding) -> Result<(C::Protocol, C)>,
+    ) -> Result<BootGroup<C>> {
+        let mut devices = core::array::from_fn(|_| None);
+        for (input, output) in self.members.into_iter().zip(&mut devices) {
+            let Some(member) = input else {
+                continue;
+            };
+            let (protocol, control) = upper(member.binding())?;
+            let PreparedMember {
+                graph,
+                resources,
+                firmware,
+                files,
+            } = member;
+            let resources = resources.share_private()?;
+            let hif = resources.with(|armed| {
+                // Owner::prepare obtains the same resource mutex; do not
+                // hold it across the call. Retain the exact device first.
+                Ok(armed.device().clone())
+            })?;
+            // SAFETY: original group binding survives every prepared owner
+            // and callbacks are not exposed at this point.
+            let bound = unsafe { hif.device().as_bound() };
+            let hif =
+                hif_start::Owner::prepare(bound, &resources, &self.resources.peers, protocol)?;
+            let qmi = Arc::new(
+                wlfw::Registration::new(
+                    resources.clone(),
+                    self.resources.memory.clone(),
+                    self.resources.wlfw.clone(),
+                    files,
+                    hif.clone(),
+                    control,
+                )?,
+                GFP_KERNEL,
+            )?;
+            *output = Some(PreparedDevice {
+                qmi,
+                hif,
+                resources,
+                firmware,
+                graph,
+            });
+        }
+        Ok(BootGroup {
+            inventory: self.inventory,
+            resources: self.resources,
+            devices,
+        })
+    }
+}

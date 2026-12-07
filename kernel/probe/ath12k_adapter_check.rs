@@ -401,6 +401,11 @@ mod startup_codegen {
     #[used]
     static MONITOR_CLOSE: fn(&mut Monitor) = Monitor::close;
 
+    #[used]
+    static PLATFORM_PREPARE: fn(
+        super::ath12k_platform::ReadyGroup,
+    ) -> Result<super::ath12k_platform::BootGroup<ProbeControl>> =
+        |group| group.prepare(|_| Ok((ProbeProtocol, ProbeControl)));
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Registration = wlfw::Registration<ProbeControl>;
     type MonitorRegistration = super::monitor_netdev::Registered<ProbeProtocol>;
@@ -507,3 +512,19 @@ mod ath12k_platform;
 static PLATFORM_GRAPH: fn(
     &kernel::device::Device<kernel::device::Bound>,
 ) -> Result<ath12k_platform::Graph, kernel::error::Error> = ath12k_platform::Graph::discover;
+
+#[used]
+static PLATFORM_ACQUIRE: unsafe fn(
+    &kernel::device::Device<kernel::device::Bound>,
+    wireless_ath12k::transport::BootIdentity,
+) -> Result<
+    ath12k_platform::PreparedMember,
+    kernel::error::Error,
+> = ath12k_platform::PreparedMember::acquire;
+
+#[used]
+static PLATFORM_SEAL: fn(
+    &mut Option<ath12k_platform::PendingGroup>,
+    u8,
+) -> Result<ath12k_platform::ReadyGroup, kernel::error::Error> =
+    ath12k_platform::PendingGroup::seal;
