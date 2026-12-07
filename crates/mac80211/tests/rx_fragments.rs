@@ -319,3 +319,141 @@ fn reject_invalid_fragment_headers_and_packet_numbers() -> Result<(), String> {
     assert_eq!(PacketNumber::new(1u64 << 48), None);
     Ok(())
 }
+
+fn secure_fragment(
+    shape: u16,
+    header_bytes: usize,
+    number: u8,
+    count: u8,
+    packet_number: u64,
+    owner: u8,
+) -> Result<Stored<u8>, String> {
+    let mut bytes = [0; 39];
+    let fc = 0x4088 | shape | if number + 1 < count { 0x0400 } else { 0 };
+    bytes[..2].copy_from_slice(&fc.to_le_bytes());
+    bytes[22..24].copy_from_slice(&(0xfff0 | u16::from(number)).to_le_bytes());
+    let fragment = check(Fragment::parse(
+        DOMAIN,
+        check(Frame::parse(&bytes[..header_bytes + 3]))?,
+        Protection::Consecutive {
+            key: key(2)?,
+            pn: pn(packet_number)?,
+        },
+    ))?;
+    assert_eq!(fragment.header_bytes(), header_bytes);
+    Ok(Stored { fragment, owner })
+}
+
+#[test]
+fn consecutive_packet_numbers_across_header_shapes_and_carry_boundaries() -> Result<(), String> {
+    // QoS data has 26 octets, plus six for address four and four for HT
+    // control. The expected shape and PN values come from the wire fields.
+    for (shape, header_bytes) in [
+        (0x0000, 26),
+        (0x0100, 26),
+        (0x0200, 26),
+        (0x0300, 32),
+        (0x8000, 30),
+        (0x8100, 30),
+        (0x8200, 30),
+        (0x8300, 36),
+    ] {
+        for count in 2u8..=16 {
+            for base in [
+                1,
+                0xff,
+                0xffff,
+                0xff_ffff,
+                0xffff_ffff,
+                0xff_ffff_ffff,
+                (1u64 << 48) - u64::from(count),
+            ] {
+                for missing in 0..count {
+                    let mut storage = slots();
+                    let mut set = check(Set::new(&mut storage, 48, key(100)?))?;
+                    let make = |number, value, owner| {
+                        secure_fragment(shape, header_bytes, number, count, value, owner)
+                    };
+                    // Deliver every other fragment in reverse order. A lost
+                    // ordinal must block completion even with the end present.
+                    for number in (0..count).rev().filter(|n| *n != missing) {
+                        assert_eq!(
+                            check(set.push(1, make(number, base + u64::from(number), number)?))?,
+                            Progress::Pending
+                        );
+                    }
+                    assert!(!set.complete());
+                    let expected = base + u64::from(missing);
+                    // Use a different valid PN, including near exhaustion of
+                    // the 48-bit space. The rejected owner stays with caller.
+                    let wrong = if expected == (1u64 << 48) - 1 {
+                        expected - 1
+                    } else {
+                        expected + 1
+                    };
+                    let rejection = set
+                        .push(2, make(missing, wrong, 255)?)
+                        .err()
+                        .ok_or("accepted nonconsecutive packet number")?;
+                    assert_eq!(rejection.reason, Error::ReplayMismatch);
+                    assert_eq!(rejection.fragment.owner, 255);
+                    assert_eq!(set.count(), usize::from(count - 1));
+                    assert_eq!(set.deadline(), Some(101));
+                    assert_eq!(
+                        check(set.push(3, make(missing, expected, missing)?))?,
+                        Progress::Complete
+                    );
+                    let mut output = slots();
+                    let report = check(set.drain(&mut output))?;
+                    assert!(report.complete);
+                    assert_eq!(report.integrity, Integrity::PerFragment);
+                    assert_eq!(report.payload_bytes, usize::from(count) * 3);
+                    assert_eq!(report.count, usize::from(count));
+                    assert!(
+                        output
+                            .into_iter()
+                            .flatten()
+                            .map(|stored| stored.owner)
+                            .eq(0..count)
+                    );
+                    assert_eq!(set.count(), 0);
+                    assert_eq!(set.deadline(), None);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn extended_iv_bit_lanes_and_packet_number_exhaustion() -> Result<(), String> {
+    for (octet, significance) in [(0, 0), (1, 8), (4, 16), (5, 24), (6, 32), (7, 40)] {
+        for bit in 0..8 {
+            let mut iv = [0, 0, 0, 0x20, 0, 0, 0, 0];
+            iv[octet] = 1 << bit;
+            assert_eq!(
+                check(PacketNumber::from_ext_iv(&iv))?.get(),
+                1u64 << (significance + bit)
+            );
+        }
+    }
+    let mut storage = slots();
+    let mut set = check(Set::new(&mut storage, 48, key(100)?))?;
+    assert_eq!(
+        check(set.push(0, secure_fragment(0, 26, 0, 2, (1u64 << 48) - 1, 0)?))?,
+        Progress::Pending
+    );
+    // The cipher PN space is not a modulo-4096 MPDU sequence space.
+    assert!(secure_fragment(0, 26, 1, 2, 0, 1).is_err());
+    let rejection = set
+        .push(1, secure_fragment(0, 26, 1, 2, 1, 1)?)
+        .err()
+        .ok_or("accepted wrapped packet number")?;
+    assert_eq!(rejection.reason, Error::ReplayMismatch);
+    let mut output = slots();
+    let report = check(set.drain(&mut output))?;
+    assert!(!report.complete);
+    assert_eq!(report.count, 1);
+    assert_eq!(output[0].as_ref().map(|stored| stored.owner), Some(0));
+    Ok(())
+}
