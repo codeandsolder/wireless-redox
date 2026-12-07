@@ -6,6 +6,32 @@ source "$(dirname "$0")/lib.sh"
 usage() {
     die "usage: $0 build NEW_BUILD_DIRECTORY KERNEL_MAKE_WRAPPER [MAKE_ARGS...] | preflight NEW_RECEIPT_DIRECTORY CANDIDATE_KO EXPECTED_FIT_SHA256 | sample NEW_RECEIPT_DIRECTORY LEASE_RECEIPT {gcc|bridge|pcie} PHASE"
 }
+# Match the coordinator's recorded exclusive lease format. A local
+# receipt is not a substitute for checking scope with the coordinator.
+lease_field() {
+    awk -v key="$2=" 'index($0,key)==1 { n++; value=substr($0,length(key)+1) }
+        END { if(n!=1 || value=="") exit 1; print value }' "$1"
+}
+validate_lease() {
+    local lease=$1 owner issue devices start_text expiry_text start expiry now
+    local iso='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$'
+    [[ -s $lease && -f $lease ]] || die "explicit physical lease receipt required"
+    if rg -q '^released=' "$lease"; then die "physical lease released"; fi
+    owner=$(lease_field "$lease" owner) || die "missing/ambiguous lease owner"
+    token "$owner" || die "invalid lease owner"
+    issue=$(lease_field "$lease" issue) || die "missing/ambiguous lease issue"
+    uint "$issue" || die "invalid lease issue"
+    devices=$(lease_field "$lease" devices) || die "missing/ambiguous lease devices"
+    [[ ,$devices, == *,Wave7,* ]] || die "lease does not include Wave7"
+    lease_field "$lease" scope >/dev/null || die "missing/ambiguous lease scope"
+    start_text=$(lease_field "$lease" start) || die "missing/ambiguous lease start"
+    expiry_text=$(lease_field "$lease" expiry) || die "missing/ambiguous lease expiry"
+    [[ $start_text =~ $iso && $expiry_text =~ $iso ]] || die "invalid lease timestamps"
+    start=$(date -d "$start_text" +%s) || die "invalid lease start"
+    expiry=$(date -d "$expiry_text" +%s) || die "invalid lease expiry"
+    now=$(date +%s)
+    (( start <= now && now < expiry )) || die "physical lease not currently active"
+}
 (( $# > 0 )) || usage
 case $1 in
 build)
@@ -110,11 +136,12 @@ REMOTE
 sample)
     [[ $# == 5 ]] || usage
     out=$2 lease=$3 kind=$4 phase=$5
-    [[ -s $lease && -f $lease ]] || die "explicit physical lease receipt required"
+    validate_lease "$lease"
     case $kind in gcc|bridge|pcie) ;; *) usage ;; esac
     token "$phase" || die "invalid qualification phase"
     mkdir -- "$out"
     cp -- "$lease" "$out/lease.txt"
+    validate_lease "$out/lease.txt"
     printf 'incomplete\n' > "$out/status"
     printf '%s\n' "$phase" > "$out/phase"
     wave "$kind" > "$out/snapshot.txt" <<'REMOTE'
@@ -132,6 +159,8 @@ cat "/sys/kernel/debug/wireless_wave7_fence/$kind"
 test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
 printf 'boot-end=%s\n' "$boot"
 REMOTE
+    cmp -- "$lease" "$out/lease.txt" || die "lease changed during observation"
+    validate_lease "$lease"
     printf 'observation-not-fenced\n' > "$out/status"
     printf '%s\n' "$out"
     ;;
