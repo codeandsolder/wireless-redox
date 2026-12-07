@@ -120,7 +120,7 @@ impl Frame {
     }
 
     /// Exact command bytes, excluding unused storage.
-    #[must_use]
+    #[must_use = "these are the exact bytes to send or compare"]
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
@@ -136,7 +136,7 @@ const fn signed_word(value: i32) -> u32 {
 
 /// Encode the VDEV-scoped configuration, or disable it with zero bounds.
 /// This is a codec only; the range does not select independent class settings.
-#[must_use]
+#[must_use = "encoding alone does not publish the command"]
 pub fn vdev_range(abi: VdevAbi, target: VifTarget, range: Option<Range>) -> Frame {
     let field = |offset: Offset| match abi {
         VdevAbi::CompactDbm => signed_word(dbm(offset)),
@@ -167,7 +167,7 @@ pub enum DefaultKind {
 ///
 /// This is a codec, not authorization to install a future roaming default.
 /// No current link grant authorizes an unknown future channel or association.
-#[must_use]
+#[must_use = "encoding alone does not configure a default"]
 pub fn default_range(kind: DefaultKind, range: Range) -> Frame {
     Frame::words(&[
         0x40002,
@@ -198,7 +198,7 @@ pub enum Bitmap {
 impl Bitmap {
     /// Encode exact wire bits for the selected firmware PDEV.
     /// No implicit host-to-firmware PDEV conversion or class inversion.
-    #[must_use]
+    #[must_use = "encoding alone does not program the bitmap"]
     pub fn encode(self, radio: Radio) -> Frame {
         let (id, tag, bits) = match self {
             Self::SrgColors(bits) => (0x403b, 0x037b, bits),
@@ -397,7 +397,7 @@ pub struct RadioProgram {
 
 impl RadioProgram {
     /// Original boot/radio for routing and stale-command rejection.
-    #[must_use]
+    #[must_use = "the radio identifies the original authorization"]
     pub const fn radio(&self) -> Radio {
         self.radio
     }
@@ -549,7 +549,7 @@ pub struct AuthorizedCommand<'a> {
 
 impl AuthorizedCommand<'_> {
     /// Exact immutable encoded bytes.
-    #[must_use]
+    #[must_use = "these are the exact authorized bytes"]
     pub fn as_bytes(&self) -> &[u8] {
         self.frame.as_bytes()
     }
@@ -559,7 +559,7 @@ impl AuthorizedCommand<'_> {
     }
 
     /// Original ordered-program attempt, if this belongs to a PDEV update.
-    #[must_use]
+    #[must_use = "the original receipt must identify the update attempt"]
     pub const fn ticket(&self) -> Option<StageTicket> {
         self.ticket
     }
@@ -647,7 +647,7 @@ pub struct RadioUpdate {
 impl RadioUpdate {
     /// Start a transaction from an authorized preview. The physical owner
     /// assigns a never-reused generation for this radio boot.
-    #[must_use]
+    #[must_use = "the update owns the ordered transaction"]
     pub const fn new(program: &RadioProgram, generation: NonZeroU64) -> Self {
         Self {
             radio: program.radio,
@@ -662,7 +662,7 @@ impl RadioUpdate {
     }
 
     /// Current ordering state, independent of actual applied RF settings.
-    #[must_use]
+    #[must_use = "the update state determines the permitted next operation"]
     pub const fn state(&self) -> UpdateState {
         match self.progress {
             Progress::Ready(_) => UpdateState::Ready,
