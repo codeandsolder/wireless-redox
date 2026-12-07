@@ -574,7 +574,7 @@ pub fn peer_projection(
         Smps::Static => 1,
         Smps::Dynamic => 2,
     };
-    let [a, b, c, d, e, f] = peer.spec.address;
+    let [mac0, mac1, mac2, mac3, mac4, mac5] = peer.spec.address;
     let mut bytes = [0; 28];
     words(
         &mut bytes,
@@ -582,8 +582,8 @@ pub fn peer_projection(
             PEER_PARAM,
             0x0064_0014,
             route.vif.vdev,
-            u32::from_le_bytes([a, b, c, d]),
-            u32::from(u16::from_le_bytes([e, f])),
+            u32::from_le_bytes([mac0, mac1, mac2, mac3]),
+            u32::from(u16::from_le_bytes([mac4, mac5])),
             1,
             mode,
         ],
