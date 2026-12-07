@@ -234,6 +234,26 @@ impl State {
         Ok(true)
     }
 
+    pub(super) fn transmission(self, ticket: Ticket) -> Result<(u16, u16), Error> {
+        let last = self.last.ok_or(Error::Stale)?;
+        if last.ticket != ticket || last.publication == Publication::Completed {
+            return Err(Error::Stale);
+        }
+        Ok((last.transaction, last.status))
+    }
+
+    pub(super) fn rollback(&mut self, ticket: Ticket) -> Result<(), Error> {
+        let last = self.last.as_mut().ok_or(Error::Stale)?;
+        if last.ticket != ticket {
+            return Err(Error::Stale);
+        }
+        if last.publication != Publication::Armed {
+            return Err(Error::Phase);
+        }
+        last.publication = Publication::Prepared;
+        Ok(())
+    }
+
     pub(super) fn arm(&mut self, ticket: Ticket) -> Result<(), Error> {
         let last = self.last.as_mut().ok_or(Error::Stale)?;
         if last.ticket != ticket {

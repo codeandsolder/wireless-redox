@@ -421,6 +421,12 @@ where
         )
     }
 
+    /// Reuse the original physical terminal ingress for management frames,
+    /// including definite private rejection before the data-ring doorbell.
+    pub(crate) fn terminal(&self) -> Arc<terminal::Deferred<S>> {
+        self.terminal.clone()
+    }
+
     pub(crate) const fn wiphy(&self) -> WiphyId {
         self.id
     }

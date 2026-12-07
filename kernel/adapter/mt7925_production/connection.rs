@@ -7,18 +7,24 @@
 use super::{DResult, Device};
 use crate::{
     genl::RequestBuffer,
-    mt7925_driver::Frontend,
-    mt7925_netdev::scheduled::{Account, terminal},
+    mt7925_driver::{Frontend, Port},
+    mt7925_mac::PacketStorage,
+    mt7925_netdev::scheduled::{self, Account, Pending, Proofs, terminal},
+    production_core::Core,
+    streaming::CpuPacket,
 };
-use kernel::sync::Arc;
+use core::num::NonZeroU16;
+use kernel::{prelude::*, sync::Arc};
 use wireless_cfg80211::{
     dispatch::{self, bss},
-    inventory::{InterfaceId, ProfileSource, Registry},
+    inventory::{InterfaceId, ProfileSource, Registry, WiphyId},
     runtime::connection::{
-        Connection, Decode, DriverCompletion, Released, Request, Retired, Selection, Superseded,
+        AssociationTx, AuthenticationTx, Connection, Decode, DriverCompletion, Released, Request,
+        Retired, Selection, Superseded,
     },
 };
-use wireless_mac80211::mlme::{Effect, Ticket, topology::Target};
+use wireless_mac80211::mlme::{Effect, Ticket, topology::Target, wire};
+use wireless_mt7925::mac_tx;
 
 pub(crate) type Original = Request<RequestBuffer>;
 pub(crate) type RetiredConnection = Retired<RequestBuffer>;
@@ -32,6 +38,120 @@ where
     G: Send + 'static,
     S: terminal::Sink,
 {
+    /// Borrow the original Port/Core/terminal path without retaining a
+    /// borrow into the frontend. The management worker calls submit only
+    /// outside Core and retains its private CPU frame on admission failure.
+    pub(crate) fn management_transport(
+        &self,
+        id: InterfaceId,
+    ) -> DResult<ManagementTransport<P, I, F, G, S>> {
+        let binding = self.binding.as_ref().ok_or(dispatch::Error::STALE)?;
+        if binding.pump.wiphy() != id.wiphy() || self.retired {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(ManagementTransport {
+            core: binding.core.clone(),
+            project: binding.project,
+            port: self.port.clone(),
+            terminal: binding.pump.terminal(),
+            wiphy: id.wiphy(),
+            interface: id,
+        })
+    }
+
+    pub(crate) fn take_management_effect(&mut self, id: InterfaceId) -> DResult<Option<Effect>> {
+        self.data.take_management_effect(id)
+    }
+
+    fn with_authentication_tx<R>(
+        &mut self,
+        id: InterfaceId,
+        ticket: Ticket,
+        consume: impl FnOnce(AuthenticationTx<'_>) -> DResult<R>,
+    ) -> DResult<R> {
+        let owner = self.data.station_mut(id)?;
+        let (_, index) = self
+            .scan
+            .as_mut()
+            .ok_or(dispatch::Error::NO_DEVICE)?
+            .connection_resources();
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        consume(connection.authentication_tx(
+            &owner.native,
+            ticket,
+            &mut Decode {
+                limits: self.configuration.limits,
+                index,
+            },
+        )?)
+    }
+
+    #[inline(never)]
+    fn encode_association(
+        &mut self,
+        id: InterfaceId,
+        ticket: Ticket,
+        qualified: wire::AssocRequest<'_>,
+        output: &mut [u8],
+    ) -> DResult<usize> {
+        let owner = self.data.station_mut(id)?;
+        let (_, index) = self
+            .scan
+            .as_mut()
+            .ok_or(dispatch::Error::NO_DEVICE)?
+            .connection_resources();
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        let plan = connection.association_tx(
+            &owner.native,
+            ticket,
+            &mut Decode {
+                limits: self.configuration.limits,
+                index,
+            },
+        )?;
+        Ok(plan.write(qualified, output)?.len())
+    }
+
+    /// Borrow the original association request and its held BSS under
+    /// Core, so the actual PHY negotiation owner can build the complete IEs.
+    #[inline(never)]
+    pub(crate) fn with_association_tx<R>(
+        &mut self,
+        id: InterfaceId,
+        ticket: Ticket,
+        now: u64,
+        consume: impl FnOnce(AssociationTx<'_>, bss::View<'_>) -> DResult<R>,
+    ) -> DResult<R> {
+        let owner = self.data.station_mut(id)?;
+        let (cache, index) = self
+            .scan
+            .as_mut()
+            .ok_or(dispatch::Error::NO_DEVICE)?
+            .connection_resources();
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        let bss = cache
+            .view(connection.binding().bss(), now)
+            .ok_or(dispatch::Error::STALE)?;
+        let plan = connection.association_tx(
+            &owner.native,
+            ticket,
+            &mut Decode {
+                limits: self.configuration.limits,
+                index,
+            },
+        )?;
+        consume(plan, bss)
+    }
+
     /// Select only from this device's actual scan cache, using the
     /// retained original request and the physical qualification predicate.
     /// The caller retains the hold until begin succeeds or releases it.
@@ -309,5 +429,235 @@ where
         let scan = self.scan.as_mut().ok_or(dispatch::Error::NO_DEVICE)?;
         let (cache, _) = scan.connection_resources();
         Retired::release_bss(retired, cache)
+    }
+}
+
+/// Original private CPU frame constructed from the retained connection.
+/// No caller may substitute an arbitrary byte buffer at physical admission.
+#[must_use = "retain the original frame until submitted or canceled"]
+pub(crate) struct PreparedManagement {
+    ticket: Ticket,
+    packet: CpuPacket,
+}
+
+/// Sleepable physical management TX entry into the same queue, token and
+/// status services as scheduled data. The Port serializes the isolated
+/// one-packet batch against the regular data pump.
+pub(crate) struct ManagementTransport<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    core: Core<I, F, G>,
+    project: fn(&mut F) -> DResult<&mut Device<P, I, F, G, S>>,
+    port: Arc<Port<P>>,
+    terminal: Arc<terminal::Deferred<S>>,
+    wiphy: WiphyId,
+    interface: InterfaceId,
+}
+
+impl<P, I, F, G, S> ManagementTransport<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    /// Encode the actual retained authentication request into its final
+    /// CPU skb. The allocation happens outside Core; recheck the original
+    /// transmission before writing it.
+    #[inline(never)]
+    pub(crate) fn prepare_authentication(&self, ticket: Ticket) -> DResult<PreparedManagement> {
+        let length = self.core.live(self.wiphy, |frontend, _| {
+            (self.project)(frontend)?
+                .with_authentication_tx(self.interface, ticket, |plan| plan.length())
+        })??;
+        self.prepare(ticket, length, |device, output| {
+            device.with_authentication_tx(self.interface, ticket, |plan| {
+                let written = plan.write(output)?;
+                if written.len() != length {
+                    return Err(dispatch::Error::STALE);
+                }
+                Ok(())
+            })
+        })
+    }
+
+    /// Borrow the actual held advertisement and original request for
+    /// association capability and IE negotiation. Do not retain borrowed
+    /// fields outside the callback or perform hardware access under Core.
+    pub(crate) fn association<R>(
+        &self,
+        ticket: Ticket,
+        now: u64,
+        consume: impl FnOnce(AssociationTx<'_>, bss::View<'_>) -> DResult<R>,
+    ) -> DResult<R> {
+        self.core.live(self.wiphy, |frontend, _| {
+            (self.project)(frontend)?.with_association_tx(self.interface, ticket, now, consume)
+        })?
+    }
+
+    /// Encode the complete qualified association IE stream into its final
+    /// CPU skb. The qualifier used association() above with the exact BSS
+    /// and request; the original transmission is rechecked here.
+    #[inline(never)]
+    pub(crate) fn prepare_association(
+        &self,
+        ticket: Ticket,
+        qualified: wire::AssocRequest<'_>,
+    ) -> DResult<PreparedManagement> {
+        let length = (if qualified.previous_ap.is_some() {
+            34usize
+        } else {
+            28usize
+        })
+        .checked_add(qualified.ies.len())
+        .ok_or(dispatch::Error::MESSAGE_SIZE)?;
+        self.prepare(ticket, length, |device, output| {
+            if device.encode_association(self.interface, ticket, qualified, output)? != length {
+                return Err(dispatch::Error::STALE);
+            }
+            Ok(())
+        })
+    }
+
+    fn prepare(
+        &self,
+        ticket: Ticket,
+        length: usize,
+        encode: impl FnOnce(&mut Device<P, I, F, G, S>, &mut [u8]) -> DResult<()>,
+    ) -> DResult<PreparedManagement> {
+        let extent = u16::try_from(length)
+            .ok()
+            .and_then(NonZeroU16::new)
+            .ok_or(dispatch::Error::MESSAGE_SIZE)?;
+        let packet = CpuPacket::prepare(extent, |output| {
+            self.core
+                .live(self.wiphy, |frontend, _| {
+                    encode((self.project)(frontend)?, output)
+                })
+                .and_then(core::convert::identity)
+                .map_err(|error| Error::from_errno(error.linux()))
+        })
+        .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        Ok(PreparedManagement { ticket, packet })
+    }
+
+    /// Submit the exact prepared frame. Rejection before reservation
+    /// preserves the caller's slot; after transfer, even a failed stage
+    /// joins the original packet via the real terminal ingress.
+    /// No positive TX result is inferred from this return value.
+    #[inline(never)]
+    pub(crate) fn submit(
+        &self,
+        link: mac_tx::Link,
+        proofs: Arc<Proofs>,
+        frame: &mut Option<PreparedManagement>,
+    ) -> DResult<()> {
+        let PreparedManagement { ticket, packet } = frame.take().ok_or(dispatch::Error::INVALID)?;
+        let mut packet = Some(packet);
+        let result = self.submit_frame(ticket, link, proofs, &mut packet);
+        if let Some(packet) = packet {
+            *frame = Some(PreparedManagement { ticket, packet });
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn submit_frame(
+        &self,
+        ticket: Ticket,
+        link: mac_tx::Link,
+        proofs: Arc<Proofs>,
+        frame: &mut Option<CpuPacket>,
+    ) -> DResult<()> {
+        let errno = |error: Error| dispatch::Error::platform(error.to_errno());
+        let mut storage = Some(PacketStorage::allocate().map_err(errno)?);
+        self.port
+            .with_live(|live| {
+                match live.netdev_capacity() {
+                    Ok(0) => return Err(dispatch::Error::BUSY),
+                    Ok(_) => {}
+                    Err(error) => {
+                        if error == EIO {
+                            live.netdev_fault();
+                        }
+                        return Err(errno(error));
+                    }
+                }
+                let packet = self.core.live(self.wiphy, |frontend, registry| {
+                    let device = (self.project)(frontend)?;
+                    if device.data.epoch() != self.port.epoch() {
+                        return Err(dispatch::Error::STALE);
+                    }
+                    device.data.reserve_management(
+                        registry,
+                        self.interface,
+                        ticket,
+                        link,
+                        proofs,
+                        frame,
+                        &mut storage,
+                    )
+                })??;
+                let Some(receipt) = packet.account.management() else {
+                    terminal::Deferred::enqueue(&self.terminal, Pending::never_visible(packet));
+                    live.netdev_fault();
+                    return Err(dispatch::Error::PROTOCOL);
+                };
+                if let Err(failure) = scheduled::stage_management(&live, packet) {
+                    if let Some(packet) = failure.packet {
+                        terminal::Deferred::enqueue(&self.terminal, Pending::never_visible(packet));
+                        return Ok(());
+                    }
+                    return Err(dispatch::Error::PROTOCOL);
+                }
+                let published = self.core.live(self.wiphy, |frontend, registry| {
+                    let device = (self.project)(frontend).map_err(|error| {
+                        wireless_mt7925::tx::Error::Publication(Error::from_errno(error.linux()))
+                    })?;
+                    device.data.publish_management::<P>(
+                        registry,
+                        &live,
+                        receipt,
+                        crate::mt7925::monotonic_ms(),
+                    )
+                });
+                match published {
+                    Ok(Ok(1)) => Ok(()),
+                    Ok(Ok(n)) if n != 0 => {
+                        live.netdev_fault();
+                        Err(dispatch::Error::PROTOCOL)
+                    }
+                    _ => match live.cancel_tx() {
+                        Ok(Some(packet)) if packet.account.management() == Some(receipt) => {
+                            terminal::Deferred::enqueue(
+                                &self.terminal,
+                                Pending::never_visible(packet),
+                            );
+                            Ok(())
+                        }
+                        Ok(Some(packet)) => {
+                            terminal::Deferred::enqueue(
+                                &self.terminal,
+                                Pending::never_visible(packet),
+                            );
+                            live.netdev_fault();
+                            Err(dispatch::Error::PROTOCOL)
+                        }
+                        _ => {
+                            // Ambiguous producer write retains the mapped
+                            // owner through recovery, not a second retry.
+                            live.netdev_fault();
+                            Err(dispatch::Error::PROTOCOL)
+                        }
+                    },
+                }
+            })
+            .map_err(errno)?
     }
 }

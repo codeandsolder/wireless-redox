@@ -89,6 +89,7 @@ type SharedCore = Core<CompositeProfile, CompositeFrontend, ()>;
 struct Signals;
 impl super::production_status::Signals for Signals {
     fn wake(&self) {}
+    fn management(&self, _: InterfaceId) {}
     fn record(&self, _: Epoch, _: wireless_mt7925::txfree::Record) {}
     fn fault(&self, _: wireless_mt7925::status::Error) {}
     fn lost(&self, _: wireless_cfg80211::dispatch::Error) {}
@@ -977,3 +978,36 @@ static ARM_AUTHENTICATION: fn(
     mlme::Ticket,
     mlme::Ticket,
 ) -> DResult<()> = MtDevice::arm_authentication;
+
+type ManagementTransport = prod::connection::ManagementTransport<
+    PciFrontend,
+    CompositeProfile,
+    CompositeFrontend,
+    (),
+    Sink,
+>;
+#[used]
+static MANAGEMENT_TRANSPORT: fn(&MtDevice, InterfaceId) -> DResult<ManagementTransport> =
+    MtDevice::management_transport;
+#[used]
+static SUBMIT_MANAGEMENT: fn(
+    &ManagementTransport,
+    wireless_mt7925::mac_tx::Link,
+    Arc<super::mt7925_netdev::scheduled::Proofs>,
+    &mut Option<prod::connection::PreparedManagement>,
+) -> DResult<()> = ManagementTransport::submit;
+#[used]
+static TAKE_MANAGEMENT_EFFECT: fn(&mut MtDevice, InterfaceId) -> DResult<Option<mlme::Effect>> =
+    MtDevice::take_management_effect;
+
+#[used]
+static PREPARE_MANAGEMENT_AUTH: fn(
+    &ManagementTransport,
+    mlme::Ticket,
+) -> DResult<prod::connection::PreparedManagement> = ManagementTransport::prepare_authentication;
+#[used]
+static PREPARE_MANAGEMENT_ASSOC: fn(
+    &ManagementTransport,
+    mlme::Ticket,
+    mlme::wire::AssocRequest<'_>,
+) -> DResult<prod::connection::PreparedManagement> = ManagementTransport::prepare_association;

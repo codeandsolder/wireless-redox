@@ -33,6 +33,8 @@ use super::{
 /// Port; wake/lost are worker-context notifications outside those locks.
 pub(crate) trait Signals: Send + Sync + 'static {
     fn wake(&self);
+    /// Wake the actual management effect/deadline worker after native TX retirement.
+    fn management(&self, interface: wireless_cfg80211::inventory::InterfaceId);
     fn record(&self, epoch: Epoch, record: txfree::Record);
     fn fault(&self, error: status::Error);
     fn lost(&self, error: dispatch::Error);
@@ -237,7 +239,8 @@ impl<I: ProfileSource, F, G, R: PolicyProvider, H: Signals> CoreSink<I, F, G, R,
         publisher: genl::Publisher,
         project: Project<F, R>,
     ) -> dispatch::Result<()> {
-        if core.preparing(id, |frontend| project(frontend).map(|data| data.epoch()))?? != self.epoch {
+        if core.preparing(id, |frontend| project(frontend).map(|data| data.epoch()))?? != self.epoch
+        {
             return Err(dispatch::Error::STALE);
         }
         let mut target = self.target.lock();
@@ -309,6 +312,11 @@ where
         match result {
             Ok(Joined::Release(completed)) => {
                 drop(completed);
+                Ok(())
+            }
+            Ok(Joined::Management(interface, packet)) => {
+                drop(packet);
+                self.signals.management(interface);
                 Ok(())
             }
             Ok(Joined::Status) => Ok(()),

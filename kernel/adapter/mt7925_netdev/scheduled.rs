@@ -22,6 +22,7 @@ use wireless_mt7925::{
     control::Bandwidth,
     descriptor::TX_POINTER_SEGMENTS,
     mac_tx::{self, Flags, Format, Request, Timing},
+    management_tx::Receipt as ManagementReceipt,
     regulatory::{self, Client, Permit, Usage},
     station::Kind,
     status::{self, Station},
@@ -40,7 +41,7 @@ use super::super::{
     mt7925_association,
     mt7925_cqm::Observer,
     mt7925_device::Live,
-    mt7925_mac::{Packet, PacketStorage, SubmitFailure},
+    mt7925_mac::{Packet, PacketStorage, SubmitFailure, SubmitProblem},
     mt7925_service::Recovery,
     mt7925_status::{Delivery, Evidence, ReportPolicy, Retired},
     streaming::CpuPacket,
@@ -207,8 +208,14 @@ impl Proofs {
 
 /// Exact original shared account retained in the native token/PID owner.
 /// The proof set stays pinned by ownership even after the connection closes.
+#[derive(Clone, Copy)]
+enum Owner {
+    Data(station::Publication),
+    Management(ManagementReceipt),
+}
+
 pub(crate) struct Account {
-    publication: station::Publication,
+    owner: Owner,
     proofs: Arc<Proofs>,
     retirement: Retirement,
 }
@@ -225,23 +232,26 @@ pub(crate) struct Policy {
 
 impl Account {
     fn request(&self, policy: Policy) -> Result<(Request, Option<KeyEpoch>, ReportPolicy)> {
-        let tid = match self.publication.route().traffic() {
+        let Owner::Data(publication) = self.owner else {
+            return Err(EINVAL);
+        };
+        let tid = match publication.route().traffic() {
             Traffic::Data(tid) | Traffic::ControlPort(Some(tid)) => Some(tid),
             Traffic::NonQos | Traffic::ControlPort(None) => None,
             Traffic::Management => return Err(EINVAL),
         };
-        match (tid, self.publication.sequence()) {
+        match (tid, publication.sequence()) {
             (Some(_), SequenceAssignment::Device) | (None, SequenceAssignment::Other) => {}
             _ => return Err(Error::from_errno(dispatch::Error::UNSUPPORTED.linux())),
         }
-        let (protection, key) = match self.publication.protection() {
+        let (protection, key) = match publication.protection() {
             mac::Protection::Clear => (mac_tx::Protection::None, None),
             mac::Protection::Hardware(epoch) => (mac_tx::Protection::Encrypt, Some(epoch)),
             mac::Protection::Software(_) => {
                 return Err(Error::from_errno(dispatch::Error::UNSUPPORTED.linux()));
             }
         };
-        let report = if self.publication.mac().status_requested() {
+        let report = if publication.mac().status_requested() {
             ReportPolicy::Required
         } else {
             ReportPolicy::Untracked
@@ -328,7 +338,7 @@ where
         })
         .map_err(StageFailure::Private)?;
     let account = Account {
-        publication,
+        owner: Owner::Data(publication),
         proofs: proofs.clone(),
         retirement: Retirement::NeverVisible,
     };
@@ -365,6 +375,113 @@ where
         live.netdev_fault();
     }
     result.map_err(StageFailure::Native)
+}
+
+/// Allocate the one original native management packet after the shared
+/// slot has reserved its exact wire operation. No data TXQ or fake
+/// scheduler receipt is created for pre-association traffic.
+pub(crate) fn management_packet(
+    storage: PacketStorage<Account>,
+    receipt: ManagementReceipt,
+    packet: CpuPacket,
+    link: mac_tx::Link,
+    proofs: Arc<Proofs>,
+) -> Packet<Account> {
+    let station = receipt.binding().source().link().station;
+    let request = Request {
+        wlan: station.wlan,
+        link: Some(link),
+        queue: mac_tx::Queue::Alternate,
+        format: Format::Native,
+        tid: 0,
+        pid: 1,
+        protection: mac_tx::Protection::None,
+        flags: Flags::NONE,
+        timing: Timing::Normal,
+    };
+    let mut fragments: [Option<CpuPacket>; TX_POINTER_SEGMENTS] = Default::default();
+    fragments[0] = Some(packet);
+    storage.initialize(
+        request,
+        station,
+        fragments,
+        Account {
+            owner: Owner::Management(receipt),
+            proofs,
+            retirement: Retirement::NeverVisible,
+        },
+    )
+}
+
+impl Account {
+    pub(crate) fn management(&self) -> Option<ManagementReceipt> {
+        match self.owner {
+            Owner::Data(_) => None,
+            Owner::Management(receipt) => Some(receipt),
+        }
+    }
+
+    pub(crate) fn validate_proofs<R: rf::PolicyProvider>(
+        &self,
+        rf: &mut rf::Owner<'_, R>,
+        now: u64,
+    ) -> Result {
+        self.proofs.validate(rf, now)
+    }
+}
+
+/// Stage the original native management packet with independent PID
+/// reporting, exact source revision and full native/shared RF qualification.
+#[inline(never)]
+pub(crate) fn stage_management<C, E, D, S, F>(
+    live: &Live<'_, Account, C, E, D, S, F>,
+    packet: Packet<Account>,
+) -> core::result::Result<token::Ticket, SubmitFailure<Account>>
+where
+    C: Delivery<Account>,
+    E: Observer + Send + 'static,
+    D: mt7925_association::Delivery,
+    S: ReceiveSink + Send + 'static,
+    F: Recovery,
+{
+    let Some(receipt) = packet.account.management() else {
+        return Err(SubmitFailure {
+            problem: SubmitProblem::Geometry,
+            packet: Some(packet),
+        });
+    };
+    let source = receipt.binding().source();
+    let proofs = packet.account.proofs.clone();
+    if packet.station != source.link().station
+        || live.association.management_source(source.link()) != Some(source)
+    {
+        return Err(SubmitFailure {
+            problem: SubmitProblem::Geometry,
+            packet: Some(packet),
+        });
+    }
+    let result = live.stage_mac(
+        packet,
+        ReportPolicy::Required,
+        None,
+        &proofs.native,
+        |waveform, permit| {
+            if waveform.station == source.link().station
+                && (waveform.peer != Some(source.link())
+                    || waveform.interface != source.interface())
+            {
+                return Err(EACCES);
+            }
+            proofs.qualify(waveform, permit)
+        },
+    );
+    if result
+        .as_ref()
+        .is_err_and(|failure| failure.packet.is_none())
+    {
+        live.netdev_fault();
+    }
+    result
 }
 
 /// Terminal owner of the actual original Ethernet skb and control-port
@@ -430,9 +547,48 @@ impl Pending {
     }
 
     /// Exact pre-retirement notification ownership, from the original account.
-    pub(crate) fn notification(&self) -> (Route, Option<core::num::NonZeroU64>) {
-        let publication = self.0.account.publication.mac();
-        (publication.route(), publication.status_cookie())
+    pub(crate) fn notification(&self) -> Option<(Route, Option<core::num::NonZeroU64>)> {
+        let Owner::Data(publication) = self.0.account.owner else {
+            return None;
+        };
+        let publication = publication.mac();
+        Some((publication.route(), publication.status_cookie()))
+    }
+
+    pub(crate) fn management(&self) -> Option<ManagementReceipt> {
+        self.0.account.management()
+    }
+
+    /// The original status service has joined both DMA owners and its
+    /// independent PID lease. Never treat a token release as a positive ACK.
+    pub(crate) fn management_terminal(&self) -> Result<bool> {
+        let packet = &self.0;
+        let receipt = packet.account.management().ok_or(EINVAL)?;
+        if packet.lease.is_some() || packet.station != receipt.binding().source().link().station {
+            return Err(EINVAL);
+        }
+        match packet.account.retirement {
+            Retirement::NeverVisible | Retirement::Fenced => Ok(false),
+            Retirement::Physical {
+                token,
+                firmware,
+                status: Evidence::Tracked { ticket, outcome },
+            } if token.epoch() == packet.station.epoch
+                && token.id() == firmware.id
+                && ticket.station() == packet.station =>
+            {
+                match outcome {
+                    status::Outcome::Reported(report)
+                        if report.wlan == packet.station.wlan && report.pid == ticket.pid() =>
+                    {
+                        Ok(report.acknowledged() == Some(true))
+                    }
+                    status::Outcome::Timeout | status::Outcome::Canceled => Ok(false),
+                    _ => Err(EINVAL),
+                }
+            }
+            Retirement::Physical { .. } => Err(EINVAL),
+        }
     }
 
     /// Discharge the exact scheduler account only after original native
@@ -462,13 +618,19 @@ impl Pending {
                 reason: EINVAL,
             });
         }
+        let Owner::Data(publication) = packet.account.owner else {
+            return Err(RetirementFailure {
+                pending: Self(packet),
+                reason: EINVAL,
+            });
+        };
         let Some(original) = packet.take_single_cpu() else {
             return Err(RetirementFailure {
                 pending: Self(packet),
                 reason: EINVAL,
             });
         };
-        let publication = packet.account.publication.mac();
+        let publication = publication.mac();
         let acked = match evidence {
             Retirement::Physical {
                 status:
@@ -558,9 +720,12 @@ where
     F: FnMut(Route) -> dispatch::Result<(&'p Peer<K>, &'p mlme::Station)>,
 {
     fn validate(&mut self, owner: &Account) -> Result {
+        let Owner::Data(publication) = owner.owner else {
+            return Err(EINVAL);
+        };
         owner.proofs.validate(self.rf, self.now_ms)?;
         self.receipts
-            .push_within_capacity(owner.publication)
+            .push_within_capacity(publication)
             .map_err(|_| ENOSPC)
     }
 
@@ -589,8 +754,11 @@ where
     fn rollback(&mut self, owner: &Account) -> Result {
         // Invoked only after definite pre-doorbell rollback. The original
         // packet remains mapped/staged until the native owner returns it.
+        let Owner::Data(publication) = owner.owner else {
+            return Err(EINVAL);
+        };
         self.radio
-            .rollback_unpublished(owner.publication.mac())
+            .rollback_unpublished(publication.mac())
             .map(|_| ())
             .map_err(|_| EIO)
     }

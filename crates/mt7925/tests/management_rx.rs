@@ -49,6 +49,12 @@ fn active(registry: &mut Registry, station: Station) -> TestResult {
     check(registry.activate(station))
 }
 fn fixture() -> TestResult<(Registry, Station, Link, mlme::Station, mlme::Ticket)> {
+    fixture_with(AuthOwner::Open, RequestKind::Connect)
+}
+fn fixture_with(
+    authentication: AuthOwner,
+    kind: RequestKind,
+) -> TestResult<(Registry, Station, Link, mlme::Station, mlme::Ticket)> {
     let mut registry = Registry::new(EPOCH);
     let interface = check(registry.reserve_interface())?;
     active(&mut registry, interface)?;
@@ -88,8 +94,8 @@ fn fixture() -> TestResult<(Registry, Station, Link, mlme::Station, mlme::Ticket
             }))?,
             peer_lifetime: PEER,
             ssid: mlme::Ssid::new(b"network").ok_or("ssid")?,
-            authentication: AuthOwner::Open,
-            kind: RequestKind::Connect,
+            authentication,
+            kind,
             security: Security::Controlled,
         },
         0,
@@ -357,5 +363,198 @@ fn group_management_replay_uses_shared_link_not_wcid_lifetime() -> TestResult {
         Work::Drain(_, _)
     ));
     assert!(!native.connected());
+    Ok(())
+}
+
+fn tx_frame(subtype: u8, body: &[u8]) -> TestResult<Vec<u8>> {
+    let mut bytes = vec![0; 24];
+    check(mlme::wire::write_header(&mut bytes, subtype, LOCAL, REMOTE))?;
+    bytes.extend(body);
+    Ok(bytes)
+}
+
+#[test]
+fn management_tx_slot_survives_timeout_and_qualified_terminal_retirement() -> TestResult {
+    use wireless_mt7925::management_tx::{Error as TxError, Receipt, Slot};
+    let (registry, interface, link, mut native, prep) = fixture()?;
+    let source = check(Source::new(&registry, link))?;
+    let binding = check(Binding::new(source, interface, &native))?;
+    assert!(Receipt::new(binding, &native, prep).is_err());
+    let Work::SendAuthentication(first) = check(native.prepared(prep, true, 1))?.work else {
+        return Err("auth".into());
+    };
+    let receipt = check(Receipt::new(binding, &native, first))?;
+    let frame = tx_frame(11, &[0, 0, 1, 0, 0, 0])?;
+    let mut slot = Slot::default();
+    let mut foreign = frame.clone();
+    foreign[10] ^= 4;
+    assert_eq!(
+        slot.reserve(receipt, binding, &native, &foreign),
+        Err(TxError::Frame)
+    );
+    let mut wrong = frame.clone();
+    wrong[26] = 2;
+    assert_eq!(
+        slot.reserve(receipt, binding, &native, &wrong),
+        Err(TxError::Frame)
+    );
+    check(slot.reserve(receipt, binding, &native, &frame))?;
+    assert_eq!(slot.finish(receipt, true), Err(TxError::Phase));
+    check(slot.arm(receipt, binding, &mut native))?;
+    assert!(slot.arm(receipt, binding, &mut native).is_err());
+    check(slot.rollback(receipt, &mut native))?;
+    check(slot.arm(receipt, binding, &mut native))?;
+    let (_, deadline) = native.deadline().ok_or("deadline")?;
+    let Work::SendAuthentication(next) = check(native.expire(first, deadline))?.work else {
+        return Err("retry".into());
+    };
+    let retry = check(Receipt::new(binding, &native, next))?;
+    assert!(slot.validate(receipt, binding, &native).is_err());
+    assert_eq!(
+        slot.reserve(retry, binding, &native, &frame),
+        Err(TxError::Busy)
+    );
+    // A real late ACK joins the old physical allocation, but cannot
+    // acknowledge the new logical transmission.
+    check(slot.finish(receipt, true))?;
+    assert!(native.tx_status(first, true, deadline).is_err());
+    check(slot.reserve(retry, binding, &native, &frame))?;
+    assert_eq!(slot.finish(receipt, false), Err(TxError::Stale));
+    check(slot.arm(retry, binding, &mut native))?;
+    check(slot.finish(retry, true))?;
+    check(native.tx_status(next, true, deadline))?;
+    assert!(!slot.occupied());
+    assert!(Receipt::new(binding, &native, next).is_err());
+    Ok(())
+}
+
+#[test]
+fn split_tx_rollback_restores_prepublication_state() -> TestResult {
+    use wireless_mac80211::mlme::{policy::Algorithm, wire::Auth};
+    use wireless_mt7925::management_tx::{Receipt, Slot};
+    let (registry, interface, link, mut native, prep) = fixture_with(
+        AuthOwner::External(Algorithm::SAE),
+        RequestKind::Authenticate,
+    )?;
+    let binding = check(Binding::new(
+        check(Source::new(&registry, link))?,
+        interface,
+        &native,
+    ))?;
+    let Work::SplitAuthentication(exchange, _) = check(native.prepared(prep, true, 1))?.work else {
+        return Err("exchange".into());
+    };
+    let auth = Auth {
+        algorithm: Algorithm::SAE,
+        transaction: 1,
+        status: 0,
+        data: &[7, 9],
+    };
+    let Work::SendExternalAuthentication(_, tx) =
+        check(native.split_transmit(exchange, auth, &[], 2))?.work
+    else {
+        return Err("tx".into());
+    };
+    let receipt = check(Receipt::new(binding, &native, tx))?;
+    let bytes = tx_frame(11, &[3, 0, 1, 0, 0, 0, 7, 9])?;
+    let mut slot = Slot::default();
+    check(slot.reserve(receipt, binding, &native, &bytes))?;
+    check(slot.arm(receipt, binding, &mut native))?;
+    check(slot.rollback(receipt, &mut native))?;
+    assert!(native.tx_status(tx, true, 3).is_err());
+    check(slot.arm(receipt, binding, &mut native))?;
+    check(slot.finish(receipt, false))?;
+    let Work::RetrySplitAuthentication(_, previous, next) =
+        check(native.tx_status(tx, false, 4))?.work
+    else {
+        return Err("retry".into());
+    };
+    assert_eq!(previous, tx);
+    let next = check(Receipt::new(binding, &native, next))?;
+    check(slot.reserve(next, binding, &native, &bytes))?;
+    check(slot.arm(next, binding, &mut native))?;
+    check(slot.finish(next, true))?;
+    check(native.tx_status(next.ticket(), true, 5))?;
+    assert!(Receipt::new(binding, &native, next.ticket()).is_err());
+    Ok(())
+}
+
+#[test]
+fn association_tx_is_bound_to_the_actual_request_subtype_and_ies() -> TestResult {
+    use wireless_mt7925::management_tx::{Receipt, Slot};
+    let (registry, interface, link, mut native, prep) = fixture()?;
+    let source = check(Source::new(&registry, link))?;
+    let binding = check(Binding::new(source, interface, &native))?;
+    check(native.prepared(prep, true, 1))?;
+    let auth = frame(11, false, &[0, 0, 2, 0, 0, 0]);
+    let Work::MarkAuthenticated(mark) = check(receive(
+        binding,
+        capture(source, link, &auth)?,
+        &mut native,
+        &admitted(&auth, None)?,
+        2,
+    ))?
+    .work
+    else {
+        return Err("mark".into());
+    };
+    let Work::SendAssociation(ticket, None) = check(native.authenticated(mark, true, 3))?.work
+    else {
+        return Err("association".into());
+    };
+    let receipt = check(Receipt::new(binding, &native, ticket))?;
+    assert!(
+        receipt
+            .check_frame(&tx_frame(2, &[1, 0, 1, 0, 2, 0, 0, 0, 0, 1])?)
+            .is_err()
+    );
+    assert!(
+        receipt
+            .check_frame(&tx_frame(0, &[1, 0, 1, 0, 0, 3, 1])?)
+            .is_err()
+    );
+    let bytes = tx_frame(0, &[1, 0, 1, 0, 0, 3, b'a', b'p', b'1'])?;
+    let mut slot = Slot::default();
+    check(slot.reserve(receipt, binding, &native, &bytes))?;
+    check(slot.arm(receipt, binding, &mut native))?;
+    check(slot.finish(receipt, true))?;
+    check(native.tx_status(ticket, true, 4))?;
+    Ok(())
+}
+
+#[test]
+fn fils_association_requires_a_protected_transport() -> TestResult {
+    use wireless_mac80211::mlme::policy::Algorithm;
+    use wireless_mt7925::management_tx::{Error, Receipt};
+
+    for algorithm in 4..=6 {
+        let (registry, interface, link, mut native, prepare) = fixture_with(
+            AuthOwner::External(Algorithm::from_wire(algorithm)),
+            RequestKind::Connect,
+        )?;
+        let Work::ExternalAuthentication(exchange, _) =
+            check(native.prepared(prepare, true, 1))?.work
+        else {
+            return Err("external authentication".into());
+        };
+        let Work::MarkAuthenticated(mark) =
+            check(native.external_result(exchange, Ok(()), 2))?.work
+        else {
+            return Err("mark authenticated".into());
+        };
+        let Work::SendAssociation(ticket, _) = check(native.authenticated(mark, true, 3))?.work
+        else {
+            return Err("association".into());
+        };
+        let binding = check(Binding::new(
+            check(Source::new(&registry, link))?,
+            interface,
+            &native,
+        ))?;
+        assert_eq!(
+            Receipt::new(binding, &native, ticket),
+            Err(Error::Protection)
+        );
+    }
     Ok(())
 }

@@ -204,6 +204,29 @@ pub struct Retirement {
     pub transmit: bool,
 }
 
+/// Exact management transmission selected by the native MLME.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Transmission {
+    /// Open-system authentication transaction one.
+    OpenAuthentication,
+    /// Original userspace-owned authentication transaction.
+    SplitAuthentication {
+        /// Original exchange owning this particular transmission.
+        exchange: Ticket,
+        /// Selected wire authentication algorithm.
+        algorithm: Algorithm,
+        /// Original local transaction number.
+        transaction: u16,
+        /// Original local status code.
+        status: u16,
+    },
+    /// Association or reassociation request.
+    Association {
+        /// Actual previous AP, if this is a reassociation.
+        previous: Option<Address>,
+    },
+}
+
 /// Work to execute outside the station state lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Work {
@@ -571,6 +594,59 @@ impl Station {
         } else {
             Admission::ControlPort
         }
+    }
+
+    /// Resolve a live management TX ticket without relying on the timer
+    /// alone (a comeback/externally waiting timer is not a TX operation).
+    /// The physical native owner supplies independent TX status evidence.
+    /// # Errors
+    /// Foreign, superseded or non-transmission ticket.
+    pub fn transmission(&self, ticket: Ticket) -> Result<Transmission, Error> {
+        let live = self.live(ticket.connection())?;
+        match live.phase {
+            Phase::Authentication(tx) if tx.ticket == ticket && tx.ack_pending => {
+                Ok(Transmission::OpenAuthentication)
+            }
+            Phase::Association(tx) if tx.ticket == ticket && tx.ack_pending => {
+                Ok(Transmission::Association {
+                    previous: live.previous,
+                })
+            }
+            Phase::Split(state) => {
+                let AuthOwner::External(algorithm) = live.request.authentication else {
+                    return Err(Error::Request);
+                };
+                let (transaction, status) = state.transmission(ticket)?;
+                Ok(Transmission::SplitAuthentication {
+                    exchange: state.exchange,
+                    algorithm,
+                    transaction,
+                    status,
+                })
+            }
+            _ => Err(Error::Stale),
+        }
+    }
+
+    /// Roll back a split TX arm only after a definite pre-doorbell rollback.
+    /// The same physical receipt remains private; an ambiguous write must
+    /// instead retain its armed ownership through a physical fence.
+    /// # Errors
+    /// Wrong exchange, superseded ticket or non-armed transmission.
+    pub fn split_tx_rollback(
+        &mut self,
+        exchange: Ticket,
+        transmission: Ticket,
+    ) -> Result<(), Error> {
+        let id = exchange.connection();
+        let Phase::Split(mut state) = self.phase(id)? else {
+            return Err(Error::Phase);
+        };
+        if state.exchange != exchange {
+            return Err(Error::Stale);
+        }
+        state.rollback(transmission)?;
+        self.set(id, Phase::Split(state))
     }
 
     /// Current operation's deadline. A timer must retain this ticket and

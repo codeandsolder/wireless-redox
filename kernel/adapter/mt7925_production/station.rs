@@ -14,7 +14,7 @@ use wireless_cfg80211::{
     inventory::{InterfaceId, LinkId, LinkNumber, ProfileSource, Registry},
     regulatory as rf,
     runtime::{
-        connection::{Connection, Retired},
+        connection::{Connection, DriverCompletion, Retired},
         control_port::{self as control, status},
         station::{self, LinkBinding, TxLink},
     },
@@ -30,15 +30,16 @@ use wireless_mac80211::{
     tx_scheduler::{Ac, Cancel, Policy as SchedulerPolicy, PriorityInput, QosMap, Wmm},
 };
 use wireless_mt7925::{
-    management_rx, rx_admission, session::Epoch, status::Station as PhysicalStation, tx,
-    tx_admission::InterfaceRoute,
+    mac_tx, management_rx, management_tx, rx_admission, session::Epoch,
+    status::Station as PhysicalStation, tx, tx_admission::InterfaceRoute,
 };
 
 use super::{
     genl::{Net, RequestBuffer},
-    mt7925_driver::Frontend,
+    mt7925_driver::{Frontend, Live},
+    mt7925_mac::{Packet, PacketStorage},
     mt7925_netdev::scheduled::{
-        Account, Pending, Policy, Proofs, Retirement, TerminalPacket,
+        self as scheduled, Account, Pending, Policy, Proofs, Retirement, TerminalPacket,
         pump::{self, Clock, Doorbell, Link, Pick, Slot},
     },
     netdev::Transmit,
@@ -53,6 +54,16 @@ fn management_error(error: management_rx::Error) -> dispatch::Error {
         management_rx::Error::Header | management_rx::Error::Hardware => dispatch::Error::PROTOCOL,
         management_rx::Error::Protection => dispatch::Error::PERMISSION,
         management_rx::Error::Mlme(error) => dispatch::owners::mlme_error(error),
+    }
+}
+
+fn management_tx_error(error: management_tx::Error) -> dispatch::Error {
+    match error {
+        management_tx::Error::Stale => dispatch::Error::STALE,
+        management_tx::Error::Busy | management_tx::Error::Phase => dispatch::Error::BUSY,
+        management_tx::Error::Frame => dispatch::Error::PROTOCOL,
+        management_tx::Error::Protection => dispatch::Error::UNSUPPORTED,
+        management_tx::Error::Mlme(error) => dispatch::owners::mlme_error(error),
     }
 }
 
@@ -112,6 +123,8 @@ pub(crate) struct StationOwner {
     peer: Option<TxPeer>,
     links: Arena<Option<LinkOwner>>,
     management: Arena<Option<management_rx::Binding>>,
+    management_tx: management_tx::Slot,
+    management_effect: Option<mlme::Effect>,
     activation: Option<Activation<InterfaceRoute>>,
     qos_map: Option<KVVec<u8>>,
     admin_effect: Option<mlme::Effect>,
@@ -127,22 +140,60 @@ impl StationOwner {
         timing: mlme::Timing,
     ) -> Result<KBox<Self>> {
         let native = KBox::new_uninit(GFP_KERNEL)?.write(mlme::Station::new(id.wire(), timing));
-        Ok(KBox::new(
-            Self {
-                id,
-                physical,
-                net,
-                native,
-                connection: None,
-                peer: None,
-                links: Arena::allocate(LINK_COUNT, || None)?,
-                management: Arena::allocate(LINK_COUNT, || None)?,
-                activation: None,
-                qos_map: None,
-                admin_effect: None,
-            },
-            GFP_KERNEL,
-        )?)
+        KBox::new_uninit(GFP_KERNEL)?.write_init(try_init!(Self {
+            id,
+            physical,
+            net,
+            native,
+            connection: None,
+            peer: None,
+            links: Arena::allocate(LINK_COUNT, || None)?,
+            management: Arena::allocate(LINK_COUNT, || None)?,
+            management_tx: management_tx::Slot::default(),
+            management_effect: None,
+            activation: None,
+            qos_map: None,
+            admin_effect: None,
+        } ? Error))
+    }
+
+    fn management_binding(
+        &self,
+        registry: &Registry<'_, impl ProfileSource>,
+        receipt: management_tx::Receipt,
+    ) -> dispatch::Result<management_rx::Binding> {
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        if registry.running(self.id)? != connection.binding().activation()
+            || connection.binding().id() != receipt.ticket().connection()
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let rx = receipt.binding().rx();
+        let original = self
+            .native
+            .request(rx.connection)
+            .ok_or(dispatch::Error::STALE)?;
+        let number = if original.target.mld() {
+            LinkNumber::Mld(rx.id)
+        } else {
+            LinkNumber::Legacy
+        };
+        if registry.resolve_link(self.id, number)?.lifetime() != rx.lifetime {
+            return Err(dispatch::Error::STALE);
+        }
+        let binding = self
+            .management
+            .get(usize::from(rx.id))
+            .copied()
+            .flatten()
+            .ok_or(dispatch::Error::STALE)?;
+        if binding != receipt.binding() {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(binding)
     }
 
     pub(crate) const fn id(&self) -> InterfaceId {
@@ -316,6 +367,7 @@ type Statuses = status::Queue<Frame, Net, Arena<status::Slot<Frame, Net>>>;
 /// disposal, transfer it to the status credits, or preserve a fault.
 pub(crate) enum Joined {
     Release(Completed),
+    Management(InterfaceId, Pending),
     Status,
     Fault,
 }
@@ -504,6 +556,98 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(())
     }
 
+    /// Reserve an original CPU-owned management frame for the native ring.
+    /// The caller preallocates its storage outside Core and retains both
+    /// owners if admission rejects before physical staging.
+    #[inline(never)]
+    pub(crate) fn reserve_management(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        link: mac_tx::Link,
+        proofs: Arc<Proofs>,
+        frame: &mut Option<CpuPacket>,
+        storage: &mut Option<PacketStorage<Account>>,
+    ) -> dispatch::Result<Packet<Account>> {
+        if self.faulted.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        if owner.management_effect.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        let original = owner
+            .native
+            .request(ticket.connection())
+            .ok_or(dispatch::Error::STALE)?;
+        let binding = owner
+            .management
+            .get(usize::from(original.target.primary()))
+            .copied()
+            .flatten()
+            .ok_or(dispatch::Error::STALE)?;
+        let receipt = management_tx::Receipt::new(binding, &owner.native, ticket)
+            .map_err(management_tx_error)?;
+        owner.management_binding(registry, receipt)?;
+        let bytes = frame.as_ref().ok_or(dispatch::Error::INVALID)?.bytes();
+        if storage.is_none() {
+            return Err(dispatch::Error::INVALID);
+        }
+        owner
+            .management_tx
+            .reserve(receipt, binding, &owner.native, bytes)
+            .map_err(management_tx_error)?;
+        // Both slots were checked under the same exclusive borrow.
+        let (Some(frame), Some(storage)) = (frame.take(), storage.take()) else {
+            return Err(dispatch::Error::PROTOCOL);
+        };
+        Ok(scheduled::management_packet(
+            storage, receipt, frame, link, proofs,
+        ))
+    }
+
+    /// The same native TX ring is shared with the data pump, but management
+    /// publishes one isolated original account under Port -> Core. The
+    /// physical queue validates DMA, PID and native RF alongside this guard.
+    #[inline(never)]
+    pub(crate) fn publish_management<P: Frontend<Account = Account>>(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        live: &Live<'_, P>,
+        receipt: management_tx::Receipt,
+        now: u64,
+    ) -> core::result::Result<usize, tx::Error<Error>> {
+        if self.faulted.is_some() {
+            return Err(tx::Error::Publication(EIO));
+        }
+        let owner = Self::find_mut(
+            &mut self.stations,
+            receipt.ticket().connection().interface(),
+        )
+        .map_err(|error| tx::Error::Publication(Error::from_errno(error.linux())))?;
+        let binding = owner
+            .management_binding(registry, receipt)
+            .map_err(|error| tx::Error::Publication(Error::from_errno(error.linux())))?;
+        live.publish_tx(&mut ManagementBatch {
+            owner,
+            binding,
+            receipt,
+            rf: &mut self.rf.owner(),
+            now,
+            seen: false,
+        })
+    }
+
+    /// Transfer the exact result of a management completion to its effect
+    /// worker. An unconsumed result prevents a replacement TX reservation.
+    pub(crate) fn take_management_effect(
+        &mut self,
+        id: InterfaceId,
+    ) -> dispatch::Result<Option<mlme::Effect>> {
+        Ok(self.station_mut(id)?.management_effect.take())
+    }
+
     /// Revoke the original admission revision before native reprogramming.
     /// A delayed close cannot remove a replacement's source.
     pub(crate) fn close_management(
@@ -600,6 +744,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || owner.activation.is_some()
             || owner.links.iter().any(Option::is_some)
             || owner.management.iter().any(Option::is_some)
+            || owner.management_tx.occupied()
+            || owner.management_effect.is_some()
         {
             return Err(dispatch::Error::BUSY);
         }
@@ -957,7 +1103,12 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         pending: Pending,
         clock: Clock,
     ) -> core::result::Result<Joined, Pending> {
-        let (route, cookie) = pending.notification();
+        if let Some(receipt) = pending.management() {
+            return self.retire_management(pending, receipt, clock.ms);
+        }
+        let Some((route, cookie)) = pending.notification() else {
+            return Err(pending);
+        };
         if pending.epoch() != self.epoch
             || self.faulted.is_some()
             || self.statuses.awaiting(route, cookie).is_err()
@@ -979,6 +1130,59 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         }))
     }
 
+    #[inline(never)]
+    fn retire_management(
+        &mut self,
+        pending: Pending,
+        receipt: management_tx::Receipt,
+        now: u64,
+    ) -> core::result::Result<Joined, Pending> {
+        if pending.epoch() != self.epoch {
+            return Err(pending);
+        }
+        let Ok(acked) = pending.management_terminal() else {
+            return Err(pending);
+        };
+        let Ok(owner) = Self::find_mut(
+            &mut self.stations,
+            receipt.ticket().connection().interface(),
+        ) else {
+            return Err(pending);
+        };
+        if owner.management_tx.check_finish(receipt, acked).is_err() {
+            return Err(pending);
+        }
+        let rx = receipt.binding().rx();
+        let current = owner.management.get(usize::from(rx.id)).copied().flatten()
+            == Some(receipt.binding())
+            && owner.native.transmission(receipt.ticket()) == Ok(receipt.kind());
+        if current {
+            if owner.management_effect.is_some() {
+                return Err(pending);
+            }
+            let Some(connection) = owner.connection.as_mut() else {
+                return Err(pending);
+            };
+            let Ok(effect) = connection.complete_driver(
+                &mut owner.native,
+                receipt.ticket(),
+                DriverCompletion::Transmitted(acked),
+                now,
+            ) else {
+                return Err(pending);
+            };
+            if effect != mlme::Effect::NONE {
+                owner.management_effect = Some(effect);
+            }
+        }
+        // A superseded or closed logical operation still joins its exact
+        // physical slot. Positive evidence cannot advance a replacement.
+        if owner.management_tx.finish(receipt, acked).is_err() {
+            return Err(pending);
+        }
+        Ok(Joined::Management(owner.id, pending))
+    }
+
     pub(crate) fn ready_status(&self) -> Option<(NonZeroU64, Net, usize)> {
         let (cookie, net) = self.statuses.ready()?;
         let packet = self.statuses.ready_packet(cookie)?;
@@ -990,7 +1194,13 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     }
 
     pub(crate) fn status_empty(&self) -> bool {
-        self.statuses.empty() && self.faulted.is_none()
+        self.statuses.empty()
+            && self.faulted.is_none()
+            && self
+                .stations
+                .iter()
+                .flatten()
+                .all(|owner| !owner.management_tx.occupied())
     }
 
     pub(crate) fn discard_lost_status(
@@ -1222,6 +1432,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || owner.activation.is_some()
             || owner.links.iter().any(Option::is_some)
             || owner.management.iter().any(Option::is_some)
+            || owner.management_tx.occupied()
+            || owner.management_effect.is_some()
             || owner.admin_effect.is_some()
         {
             return Err(dispatch::Error::BUSY);
@@ -1407,7 +1619,60 @@ where
         }) {
             Joined::Release(completed) => Ok(Some(completed.packet.packet)),
             Joined::Status => Ok(None),
-            Joined::Fault => Err(EIO),
+            Joined::Management(..) | Joined::Fault => Err(EIO),
         }
+    }
+}
+
+/// One exact isolated management producer batch. Validation is read-only;
+/// the split exchange becomes armed only after all native owners validate.
+struct ManagementBatch<'a, 'r, R> {
+    owner: &'a mut StationOwner,
+    binding: management_rx::Binding,
+    receipt: management_tx::Receipt,
+    rf: &'a mut rf::Owner<'r, R>,
+    now: u64,
+    seen: bool,
+}
+
+impl<R: rf::PolicyProvider> tx::Publication<Account, Error> for ManagementBatch<'_, '_, R> {
+    fn validate(&mut self, account: &Account) -> Result {
+        if self.seen || account.management() != Some(self.receipt) {
+            return Err(EINVAL);
+        }
+        account.validate_proofs(self.rf, self.now)?;
+        self.owner
+            .management_tx
+            .validate(self.receipt, self.binding, &self.owner.native)
+            .map_err(|error| Error::from_errno(management_tx_error(error).linux()))?;
+        self.seen = true;
+        Ok(())
+    }
+
+    fn arm_batch(&mut self) -> Result {
+        if !self.seen {
+            return Err(EINVAL);
+        }
+        self.owner
+            .management_tx
+            .arm(self.receipt, self.binding, &mut self.owner.native)
+            .map_err(|error| Error::from_errno(management_tx_error(error).linux()))
+    }
+
+    fn arm(&mut self, account: &Account) -> Result {
+        if account.management() != Some(self.receipt) {
+            return Err(EINVAL);
+        }
+        Ok(())
+    }
+
+    fn rollback(&mut self, account: &Account) -> Result {
+        if account.management() != Some(self.receipt) {
+            return Err(EINVAL);
+        }
+        self.owner
+            .management_tx
+            .rollback(self.receipt, &mut self.owner.native)
+            .map_err(|error| Error::from_errno(management_tx_error(error).linux()))
     }
 }

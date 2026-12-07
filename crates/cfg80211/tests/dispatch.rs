@@ -1481,6 +1481,25 @@ fn runtime_rejects_foreign_bss_and_algorithm_without_consuming_request() -> Test
     Ok(())
 }
 
+fn authentication_bytes(
+    connection: &wireless_cfg80211::runtime::connection::Connection<Vec<u8>>,
+    native: &wireless_mac80211::mlme::Station,
+    ticket: wireless_mac80211::mlme::Ticket,
+    decode: &mut wireless_cfg80211::runtime::connection::Decode<'_>,
+) -> TestResult<Vec<u8>> {
+    let plan = checked(connection.authentication_tx(native, ticket, decode))?;
+    let length = checked(plan.length())?;
+    let mut bytes = vec![0xa5; length + 4];
+    assert_eq!(checked(plan.write(&mut bytes))?.len(), length);
+    assert_eq!(&bytes[length..], &[0xa5; 4]);
+    bytes.truncate(length);
+    Ok(bytes)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single original split authentication lifecycle"
+)]
 fn owned_split_confirm(
     registry: &Registry<'_, Profile<'static>>,
     native: &mut wireless_mac80211::mlme::Station,
@@ -1499,6 +1518,19 @@ fn owned_split_confirm(
     let initial = checked(connection.authentication_request(first))?;
     let auth = checked(checked(initial.view(decode))?.authentication())?;
     assert_eq!(auth.data, [7]);
+    let first_frame = authentication_bytes(connection, native, first, decode)?;
+    assert_eq!(
+        first_frame,
+        [
+            &[0xb0, 0, 0, 0][..],
+            &PEER,
+            &MAC,
+            &PEER,
+            &[0, 0],
+            &[3, 0, 1, 0, 0, 0, 7, 221, 2, 1, 2],
+        ]
+        .concat()
+    );
     checked(connection.arm_authentication(native, exchange, first))?;
     let retry = checked(connection.complete_driver(
         native,
@@ -1523,6 +1555,11 @@ fn owned_split_confirm(
         checked(checked(connection.authentication_request(next))?.view(decode))?.authentication(),
     )?;
     assert_eq!(auth.data, [7]);
+    assert!(connection.authentication_tx(native, first, decode).is_err());
+    assert_eq!(
+        authentication_bytes(connection, native, next, decode)?,
+        first_frame
+    );
     checked(connection.arm_authentication(native, exchange, next))?;
     assert!(
         connection
@@ -1574,6 +1611,8 @@ fn owned_split_confirm(
         .data,
         [8]
     );
+    let confirm_frame = authentication_bytes(connection, native, confirm, decode)?;
+    assert_eq!(&confirm_frame[24..], &[3, 0, 2, 0, 0, 0, 8, 221, 2, 1, 2]);
     checked(connection.arm_authentication(native, exchange, confirm))?;
     assert_eq!(
         auth_response(native, connection.binding().id(), 2, 6)?.work,
@@ -2032,6 +2071,10 @@ fn runtime_driver_completion_and_exact_timer_retry() -> TestResult {
     else {
         return Err("authentication".into());
     };
+    assert_eq!(
+        &authentication_bytes(&connection, &native, first, &mut decode)?[24..],
+        &[0, 0, 1, 0, 0, 0, 221, 2, 1, 2]
+    );
     let (armed, deadline) = native.deadline().ok_or("deadline")?;
     assert_eq!(armed, first);
     assert!(
