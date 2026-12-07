@@ -991,3 +991,124 @@ fn inferred_only_probe_never_promotes_and_epochs_are_distinct() -> Test {
     assert!(!other.cancel(t));
     Ok(())
 }
+
+#[test]
+fn retry_chain_pooling_preserves_only_qualified_aggregate_evidence() -> Test {
+    let fallback = Rate {
+        index: Index::Mcs(2),
+        ..RATE
+    };
+    let unused = Rate {
+        index: Index::Mcs(7),
+        ..RATE
+    };
+    let stages = [
+        Stage {
+            rate: RATE,
+            tries: nz32(2),
+        },
+        Stage {
+            rate: fallback,
+            tries: nz32(3),
+        },
+        Stage {
+            rate: RATE,
+            tries: nz32(1),
+        },
+    ];
+    // A report covers 25 original MPDUs, 19 acknowledged on the
+    // final stage. Repeated rates pool attempts but never duplicate ACKs.
+    let chain = check(Chain::new(
+        &stages,
+        Ack::Aggregate {
+            mpdus: nz32(25),
+            acked: 19,
+        },
+    ))?
+    .ok_or("qualified chain")?;
+    assert_eq!(check(chain.estimate_for(RATE))?, Some(fraction(19, 75)));
+    assert_eq!(check(chain.estimate_for(fallback))?, Some(fraction(0, 75)));
+    assert_eq!(check(chain.estimate_for(unused))?, None);
+    let all = chain.collect::<Vec<_>>();
+    assert_eq!(all.iter().map(|value| value.success.count).sum::<u64>(), 19);
+    assert_eq!(
+        all.iter()
+            .map(|value| value.success.total.get())
+            .sum::<u64>(),
+        150
+    );
+
+    // Replacing two adjacent stages of the same rate by their combined
+    // attempt count must preserve the pooled observation.
+    let joined = [Stage {
+        rate: RATE,
+        tries: nz32(3),
+    }];
+    let split = [
+        Stage {
+            rate: RATE,
+            tries: nz32(2),
+        },
+        Stage {
+            rate: RATE,
+            tries: nz32(1),
+        },
+    ];
+    for ack in [
+        Ack::Single(false),
+        Ack::Single(true),
+        Ack::Aggregate {
+            mpdus: nz32(25),
+            acked: 0,
+        },
+        Ack::Aggregate {
+            mpdus: nz32(25),
+            acked: 25,
+        },
+    ] {
+        let a = check(Chain::new(&joined, ack))?.ok_or("joined")?;
+        let b = check(Chain::new(&split, ack))?.ok_or("split")?;
+        assert_eq!(check(a.estimate_for(RATE))?, check(b.estimate_for(RATE))?);
+    }
+    Ok(())
+}
+
+#[test]
+fn retry_chain_count_boundaries_and_overflow_never_fabricate_success() -> Test {
+    let stage = Stage {
+        rate: RATE,
+        tries: nz32(u32::MAX),
+    };
+    let stages = [stage, stage];
+    let chain = check(Chain::new(
+        &stages,
+        Ack::Aggregate {
+            mpdus: nz32(u32::MAX),
+            acked: 0,
+        },
+    ))?
+    .ok_or("qualified aggregate")?;
+    assert_eq!(chain.estimate_for(RATE), Err(rq::Error::Overflow));
+    let single = check(Chain::new(&stages, Ack::Single(true)))?.ok_or("single")?;
+    assert_eq!(
+        check(single.estimate_for(RATE))?,
+        Some(fraction(1, 8_589_934_590))
+    );
+    let empty = check(Chain::new(&[], Ack::Single(true)))?.ok_or("empty chain")?;
+    assert_eq!(check(empty.estimate_for(RATE))?, None);
+    let bad = [Stage {
+        rate: Rate {
+            index: Index::Mcs(u8::MAX),
+            ..RATE
+        },
+        ..stage
+    }];
+    assert!(matches!(
+        Chain::new(&bad, Ack::Single(true)),
+        Err(rq::Error::Invalid)
+    ));
+    for ack in [Ack::NotRequested, Ack::MissingAggregate] {
+        assert!(check(Chain::new(&stages, ack))?.is_none());
+    }
+    Ok(())
+}
