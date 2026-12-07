@@ -63,6 +63,16 @@ if test -r /sys/kernel/debug/clk/clk_summary; then
 else
     echo unavailable
 fi
+printf 'gcc-readback:\n'
+map=/sys/kernel/debug/regmap/1800000.clock-controller
+test "$(cat "$map/range")" = 0-3f024
+for reg in 18000 18004 18008 2505c 25060 25068 25074 25098 2509c 2e0b0 2e0b4 28000 28038 28040 28048 28054 28058; do
+    line=$(dd if="$map/registers" bs=16 skip=$((0x$reg / 4)) count=1 2>/dev/null)
+    printf "%s\n" "$line" | grep -Eq "^$reg: [0-9a-f]{8}$"
+    printf "%s\n" "$line"
+done
+printf 'gpio47:\n'
+grep -E "gpio47[[:space:]]*:|pin 47 " /sys/kernel/debug/gpio /sys/kernel/debug/pinctrl/*/pinmux-pins
 printf 'iomem:\n'; cat /proc/iomem
 test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
 printf 'boot-end=%s\n' "$boot"
