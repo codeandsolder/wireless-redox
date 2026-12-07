@@ -3,7 +3,7 @@
 
 use wireless_ieee80211::{
     frame::Frame,
-    ranging::{Error, ErrorField, Ftm, MaximumError},
+    ranging::{Error, ErrorField, ErrorKind, Ftm, MaximumError},
 };
 
 fn parse(bytes: &[u8]) -> Result<Ftm<'_>, Error> {
@@ -33,7 +33,8 @@ fn feedback_retains_original_fields_and_variable_elements() -> Result<(), Error>
     assert_eq!(feedback.tod.ticks(), 0x0605_0403_0201);
     assert_eq!(feedback.toa.ticks(), (1 << 48) - 1);
     assert_eq!(feedback.tod.error().to_wire(), [2, 128]);
-    assert!(feedback.tod.error().not_continuous());
+    assert_eq!(feedback.tod.error().not_continuous(), Some(true));
+    assert_eq!(feedback.toa.error().not_continuous(), None);
     assert_eq!(feedback.toa.error().maximum(), MaximumError::Saturated);
     assert_eq!(ftm.fixed(), &bytes[24..44]);
     assert_eq!(ftm.element_bytes(), &bytes[44..]);
@@ -42,21 +43,67 @@ fn feedback_retains_original_fields_and_variable_elements() -> Result<(), Error>
 }
 
 #[test]
-fn all_error_words_preserve_code_continuity_and_unbounded_values() {
+fn all_error_words_preserve_exponent_role_and_reserved_bits() -> Result<(), &'static str> {
+    // Independent equation (9-4) values, including the two endpoints.
+    let finite_ps = [
+        1,
+        2,
+        4,
+        8,
+        16,
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024,
+        2048,
+        4096,
+        8192,
+        16_384,
+        32_768,
+        65_536,
+        131_072,
+        262_144,
+        524_288,
+        1_048_576,
+        2_097_152,
+        4_194_304,
+        8_388_608,
+        16_777_216,
+        33_554_432,
+        67_108_864,
+        134_217_728,
+        268_435_456,
+        536_870_912,
+    ];
     for word in 0..=u16::MAX {
-        let field = ErrorField::from_wire(word.to_le_bytes());
-        assert_eq!(field.to_wire(), word.to_le_bytes());
-        assert_eq!(field.code(), word & 32767);
-        assert_eq!(field.not_continuous(), word & 32768 != 0);
-        match (word & 32767, field.maximum()) {
-            (0, MaximumError::Unknown) | (32767, MaximumError::Saturated) => {}
-            (code, MaximumError::Bounded(ps)) => {
-                assert!((1..32767).contains(&code));
-                assert_eq!(ps.get(), u32::from(code) * 100);
+        for kind in [ErrorKind::Tod, ErrorKind::Toa] {
+            let field = ErrorField::from_wire(word.to_le_bytes(), kind);
+            assert_eq!(field.to_wire(), word.to_le_bytes());
+            assert_eq!(u16::from(field.exponent()), word % 32);
+            match kind {
+                ErrorKind::Tod => {
+                    assert_eq!(field.not_continuous(), Some(word >= 32_768));
+                    assert_eq!(field.reserved_bits(), word & 0x7fe0);
+                }
+                ErrorKind::Toa => {
+                    assert_eq!(field.not_continuous(), None);
+                    assert_eq!(field.reserved_bits(), word & 0xffe0);
+                }
             }
-            _ => panic!("incorrect error interpretation"),
+            let expected = match word % 32 {
+                0 => MaximumError::Unknown,
+                31 => MaximumError::Saturated,
+                code => MaximumError::Bounded(
+                    core::num::NonZeroU32::new(finite_ps[usize::from(code - 1)])
+                        .ok_or("invalid golden exponent value")?,
+                ),
+            };
+            assert_eq!(field.maximum(), expected);
         }
     }
+    Ok(())
 }
 
 #[test]

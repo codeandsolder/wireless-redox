@@ -112,7 +112,7 @@ The captured patch has not established that command/event family,
 a capability response, or a request/result/abort exchange. No codec
 for an unverified host protocol is registered, and no experimental
 command or RF configuration is issued. Do not equate 48-bit storage
-with the 100 ps unit in the standard on-air FTM frame; the nominal
+with the 1 ps unit in the standard on-air FTM frame; the nominal
 reporting conversion is recovered below.
 
 ## Native interface
@@ -209,10 +209,15 @@ dictionary encoding is not independently recovered. The surrounding
 mul/mulhu and byte stores, matched to the standard 48-bit field layout
 and the inverse receive-side lane assembly below, establish the nominal
 multiplication and modulo 2^48. The standard FTM reporting tick is
-100 ps, so this path implies **25,000 ps per stored tick** (40 MHz
-nominal). This is a reporting conversion, not an oscillator measurement
+1 ps (IEEE 802.11-2020 §9.6.7.33 and 802.11-2016 Eq. 9-4), so this
+path implies **250 ps per stored tick** (4 GHz nominal effective
+reporting rate). This is a reporting conversion, not an oscillator measurement
 or physical uncertainty bound. The original source counter and fine
 interpolation/calibration stages still need independent qualification.
+This corrects the earlier draft-based 25 ns interpretation. Actual
+AX200 relative intervals of about 115 µs and MT7925 workspace
+differences of about 456,000 counts are consistent with this scale,
+but do not establish matched or committed timestamp pairs.
 Both error words in this TX path are explicitly set to zero
 (0xe00a8bf2–0xe00a8c06), i.e. *unknown*, not zero error.
 

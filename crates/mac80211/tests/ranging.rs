@@ -963,7 +963,7 @@ mod peer_feedback {
     #[test]
     fn nominal_wrap_and_conditional_bound_keep_distinct_provenance() -> Result<()> {
         let f = fixture()?;
-        let bytes = wire((1 << 48) - 100, 100, [0x8002, 3]);
+        let bytes = wire((1 << 48) - 10_000, 10_000, [0x8008, 9]);
         let r = report(&bytes, capture(f.id))?;
         let m = measure(&f, &r, PeerRate::Unknown)?;
         assert_eq!(m.nominal_rtt_ps(), Bounds::point(5000));
@@ -974,7 +974,7 @@ mod peer_feedback {
             error_ppb: 0,
         };
         let m = measure(&f, &r, rate)?;
-        assert_eq!(m.bounded_rtt_ps(), Some(Bounds::new(4500, 5500)?));
+        assert_eq!(m.bounded_rtt_ps(), Some(Bounds::new(4616, 5384)?));
         assert_eq!(m.evidence().2, rate);
         assert_eq!(m.evidence().0.frame().fixed(), &bytes[24..]);
         let rate = PeerRate::Bounded {
@@ -983,7 +983,7 @@ mod peer_feedback {
             error_ppb: 100_000,
         };
         let m = measure(&f, &r, rate)?;
-        assert_eq!(m.bounded_rtt_ps(), Some(Bounds::new(4498, 5503)?));
+        assert_eq!(m.bounded_rtt_ps(), Some(Bounds::new(4614, 5387)?));
         Ok(())
     }
 
@@ -996,7 +996,7 @@ mod peer_feedback {
             error_ppb: 0,
         };
         for errors in [[0, 1], [1, 0x7fff], [0xffff, 0x8000]] {
-            let bytes = wire(10, 110, errors);
+            let bytes = wire(1000, 11_000, errors);
             let m = measure(&f, &report(&bytes, capture(f.id))?, rate)?;
             assert_eq!(m.nominal_rtt_ps(), Bounds::point(-5000));
             assert_eq!(m.bounded_distance_mm()?, None);
@@ -1005,9 +1005,54 @@ mod peer_feedback {
     }
 
     #[test]
+    fn captured_ax200_relative_feedback_uses_picoseconds() -> Result<()> {
+        // Original FTM response captured independently by Redmi, 2026-12-07,
+        // dialog 13 / follow-up 12. Radiotap removed, MAC bytes unchanged.
+        // AX200 reports a relative interval from zero, not an absolute clock.
+        let bytes = [
+            0xd0, 0x00, 0x3c, 0x00, 0x28, 0x2e, 0x89, 0xbb, 0xb9, 0x8a, 0x08, 0x5b, 0xd6, 0x35,
+            0x2e, 0x2e, 0x08, 0x5b, 0xd6, 0x35, 0x2e, 0x2e, 0x60, 0x06, 0x04, 0x21, 0x0d, 0x0c, 0,
+            0, 0, 0, 0, 0, 0xc6, 0x64, 0xe6, 0x06, 0, 0, 0, 0, 0, 0,
+        ];
+        let frame = decode(&bytes)?;
+        let mut f = fixture()?;
+        // Synthetic local interval (115.7 us), NOT a measured local pair.
+        // 115.762374 us - 115.7 us = 62,374 ps RTT.
+        f.observations[1].reported.ticks = 1000;
+        f.observations[2].reported.ticks = 1_158_000;
+        let addresses = frame.header().addresses;
+        let mut pending = Pending::new(Expectation {
+            dialog: core::num::NonZeroU8::new(12).ok_or(Error::Invalid)?,
+            local: Address::new(addresses.receiver).ok_or(Error::Invalid)?,
+            peer: Address::new(addresses.transmitter).ok_or(Error::Invalid)?,
+            bssid: addresses.bssid,
+            ..expected(f.id)?
+        })
+        .map_err(|_| Error::Invalid)?;
+        let report = pending
+            .accept(f.id, capture(f.id), time(300), frame)
+            .map_err(|_| Error::Identity)?;
+        let result = report.measure(
+            Timestamp::qualify(&f.observations[1], &f.keys[1], None)?,
+            Timestamp::qualify(&f.observations[2], &f.keys[2], None)?,
+            PeerRate::Bounded {
+                id: f.id,
+                source: nz(100),
+                error_ppb: 0,
+            },
+            nz(200_000_000),
+        )?;
+        assert_eq!(result.nominal_rtt_ps(), Bounds::point(62_374));
+        let distance = result.nominal_distance_mm()?;
+        assert_eq!((distance.lower(), distance.upper()), (9349, 9350));
+        assert_eq!(result.bounded_rtt_ps(), None);
+        Ok(())
+    }
+
+    #[test]
     fn invalid_source_and_foreign_rate_or_local_exchange_rejected() -> Result<()> {
         let mut f = fixture()?;
-        let bytes = wire(10, 210, [1, 2]);
+        let bytes = wire(1000, 21_000, [7, 8]);
         for validity in [Validity::Unknown, Validity::Invalid, Validity::Missing] {
             let cap = Capture {
                 validity: [Validity::Valid, validity],
@@ -1046,7 +1091,7 @@ mod peer_feedback {
     #[test]
     fn pending_rejects_stale_wrong_token_address_time_and_duplicates() -> Result<()> {
         let f = fixture()?;
-        let bytes = wire(10, 210, [1, 2]);
+        let bytes = wire(1000, 21_000, [7, 8]);
         let frame = decode(&bytes)?;
         let mut p = pending(f.id)?;
         let cap = capture(f.id);

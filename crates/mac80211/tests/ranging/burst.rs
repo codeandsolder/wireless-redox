@@ -309,7 +309,7 @@ fn calibrated_and_peer_claimed_bounds_never_pool_or_promote_nominal() -> Result<
     let mut b = f::fixture()?;
     a.set_measurement(1);
     b.set_measurement(2);
-    let bytes = f::wire(10, 210, [1, 2]);
+    let bytes = f::wire(1000, 21_000, [7, 8]);
     let ma = f::measure(&a, &f::report(&bytes, f::capture(a.id))?, PeerRate::Unknown)?;
     let mb = f::measure(
         &b,
@@ -338,7 +338,7 @@ fn calibrated_and_peer_claimed_bounds_never_pool_or_promote_nominal() -> Result<
     assert_eq!(result.diagnostic_rtt_ps(), Bounds::new(4800, 5300)?);
     let result = estimate(run(&paths[1..], &inputs[1..], &receipt_set(&[(2, 0)]), &p)?.0)?;
     assert_eq!(result.provenance(), Provenance::PeerBounded);
-    assert_eq!(result.bounded_rtt_ps(), Some(Bounds::new(4500, 5600)?));
+    assert_eq!(result.bounded_rtt_ps(), Some(Bounds::new(4608, 5492)?));
     let mut calibrated = sample(3, 1, 5000, Bounds::point(0))?;
     for i in [0, 1, 2, 3] {
         calibrated.set_key(

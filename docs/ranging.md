@@ -84,23 +84,31 @@ The body contains the current dialog token, previous exchange's follow-up
 token, 48-bit little-endian TOD and TOA, two little-endian error words and
 borrowed optional IEs. Zero follow-up means absent feedback, not zero
 timestamps. A final zero dialog token does not suppress valid follow-up.
-The high error-word bit is the peer's continuity declaration; the low
-15 bits give the maximum absolute error in 100-ps units, with zero unknown
-and 32767 saturated (no finite upper bound). The discontinuity bit concerns
-preceding reports and can indicate wrapping, not necessarily a change
-between the two timestamps of this pair. Keep the original bits.
+The 48-bit timestamp unit is **1 ps**. The low five bits of each
+error word are an exponent F: zero is unknown, 1..30 represent 2^(F-1)
+ps, and 31 is saturated (at least 2^30 ps, no finite upper bound).
+TOD bit 15 describes a change of timebase relative to the preceding
+reported TOA, not intra-pair continuity. Bits 5..14 of TOD and 5..15 of
+TOA are reserved in classic FTM. Preserve all original bits. Intel AX200
+reports a relative interval (TOD zero and TOA equal to the elapsed
+interval); a correctly correlated interval supports RTT, but cannot
+establish an absolute remote clock phase.
+
+Normative source: IEEE Std 802.11-2016, pp. 1203–1204, and IEEE Std
+802.11-2020, §9.6.7.33, pp. 1489–1491, Figs. 9-897/898 and Eq. (9-4).
+The 2020 prose referring to exponent 1 as unknown contradicts its own
+equation and the consistent 2016 equation/text; decode the equation.
+This supersedes the earlier contribution-based interpretation of 100-ps
+ticks and linear errors. It does not change the separately qualified
+Qualcomm 100-ps group-delay unit or the 802.11az LMR layout.
 
 The fixed field layout has original Linux backports 7.2 provenance
-(`ieee80211_mgmt.u.action.ftm`). Independent Rust behavior tests check
-all frame controls, category/action and token combinations, 48-bit lanes,
-error-word positions, header geometry and borrowed optional IEs. The legacy
-comparison script remains temporarily until #285 removes its CI gate.
-Error-word semantics are cross-checked against the published Broadcom
-header (revision 848138121a6d66498c71dde25d5c6adb34385126,
-`bcmdhd.101.10.240.x/include/802.11.h`, DOT11_FTM_ERR macros; the older
-ROM-compatible bit layout is explicitly marked incorrect there), and
-IEEE 802.11 contribution 11-14/0160r3. The final normative text was not
-available for direct verification. This is not the 802.11az LMR layout.
+(`ieee80211_mgmt.u.action.ftm`). Behavior tests check frame controls,
+category/action and token combinations, 48-bit lanes, role-specific
+error decoding, header geometry and borrowed optional IEs. A captured
+AX200 response (Redmi monitor, 2026-12-07, dialog 13 / follow-up 12)
+reports 115,762,374 ps; a regression combines it with an explicitly
+synthetic local interval to test nominal RTT and unknown peer error.
 
 The driver/session owner creates one `ranging::peer::Pending` for the
 previous exchange with exact local link and peer addresses, optional BSSID,

@@ -9,7 +9,7 @@
 
 use wireless_ieee80211::{
     element::ElementId,
-    ranging::{ErrorField, Ftm, TICK_PS, TIMESTAMP_BITS},
+    ranging::{ErrorField, ErrorKind, Ftm, TICK_PS, TIMESTAMP_BITS},
 };
 use wireless_mac80211::{
     clock_correlation::Class,
@@ -261,9 +261,9 @@ pub struct ReceivedFeedback {
     pub dialog: u8,
     /// Original previous-exchange token, including zero.
     pub follow_up: u8,
-    /// Peer-reported TOD and TOA, in standard 100 ps reporting units.
+    /// Peer-reported TOD and TOA, in standard picosecond reporting units.
     pub timestamps: Pair,
-    /// Original TOD and TOA error words, including continuity bits.
+    /// Original TOD and TOA error words, including TOD continuity and reserved bits.
     pub errors: [ErrorField; 2],
 }
 
@@ -472,8 +472,8 @@ impl Snapshot {
                         second: ticks(peer, 0x114, 0x110),
                     },
                     errors: [
-                        ErrorField::from_wire(array(peer, 0x118)),
-                        ErrorField::from_wire(array(peer, 0x11a)),
+                        ErrorField::from_wire(array(peer, 0x118), ErrorKind::Tod),
+                        ErrorField::from_wire(array(peer, 0x11a), ErrorKind::Toa),
                     ],
                 },
                 estimator: EstimatorDiagnostics {

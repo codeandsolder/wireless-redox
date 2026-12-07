@@ -334,7 +334,7 @@ fn responder_pair_preserves_explicit_order_and_link_identity() -> Result<(), Str
 #[test]
 fn firmware_report_scale_preserves_full_width_and_modular_wrap() {
     use wireless_mt7925::ftm::NOMINAL_STORED_TICK_PS;
-    assert_eq!(NOMINAL_STORED_TICK_PS, 25_000);
+    assert_eq!(NOMINAL_STORED_TICK_PS, 250);
     // Golden vectors calculated in independent integer arithmetic; include
     // both the native high word and the on-air modulo boundary.
     for (input, expected) in [
@@ -407,8 +407,9 @@ fn remote_feedback_matches_actual_frame_without_relabeling_local_ticks() -> Resu
             second: 0xffff_ffff_fffe
         }
     );
-    assert!(remote.errors[0].not_continuous());
-    assert_eq!(remote.errors[0].code(), 2);
+    assert_eq!(remote.errors[0].not_continuous(), Some(true));
+    assert_eq!(remote.errors[1].not_continuous(), None);
+    assert_eq!(remote.errors[0].exponent(), 2);
     assert_eq!(remote.errors[1].maximum(), MaximumError::Saturated);
     assert_eq!(
         snapshot.peer.current,

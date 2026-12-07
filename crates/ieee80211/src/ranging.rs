@@ -23,7 +23,7 @@ pub const FTM_ACTION: management::Action = management::Action {
 pub const TIMESTAMP_BITS: u8 = 48;
 
 /// FTM nominal reporting unit, in picoseconds.
-pub const TICK_PS: u32 = 100;
+pub const TICK_PS: u32 = 1;
 
 /// Fixed body bytes including category and action code.
 pub const FIXED_LEN: usize = 20;
@@ -43,53 +43,82 @@ pub enum Error {
 /// calibration or a statistical confidence interval.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaximumError {
-    /// The peer has not established an upper bound (code zero).
+    /// The peer has not established an upper bound (exponent zero).
     Unknown,
     /// Finite reported upper bound in picoseconds.
     Bounded(NonZeroU32),
-    /// Code 32767: the error is at least 3.2767 us, with no upper bound.
+    /// Exponent 31: the error is at least 2^30 ps, with no upper bound.
     Saturated,
 }
 
-/// Original little-endian 16-bit classic FTM error word.
+/// Timestamp role determines which error-word bits have meaning.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ErrorField(u16);
+pub enum ErrorKind {
+    /// Departure: bit 15 describes continuity relative to the preceding TOA.
+    Tod,
+    /// Arrival: bit 15 is reserved in the classic FTM format.
+    Toa,
+}
+
+/// Original little-endian 16-bit classic FTM error word, with its role.
+/// IEEE 802.11-2016 and 802.11-2020 equation (9-4).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ErrorField {
+    raw: u16,
+    kind: ErrorKind,
+}
 
 impl ErrorField {
-    /// Decode both original octets.
+    /// Decode both original octets in their actual timestamp role.
     #[must_use = "retain the peer-reported error field"]
-    pub const fn from_wire(bytes: [u8; 2]) -> Self {
-        Self(u16::from_le_bytes(bytes))
+    pub const fn from_wire(bytes: [u8; 2], kind: ErrorKind) -> Self {
+        Self {
+            raw: u16::from_le_bytes(bytes),
+            kind,
+        }
     }
 
     /// Original unmodified error field.
-    #[must_use = "retain the original report, including discontinuity"]
+    #[must_use = "retain the original report, including reserved bits"]
     pub const fn to_wire(self) -> [u8; 2] {
-        self.0.to_le_bytes()
+        self.raw.to_le_bytes()
     }
 
-    /// Maximum-error code, excluding the high discontinuity bit.
-    #[must_use = "preserve unknown and saturated codes"]
-    pub const fn code(self) -> u16 {
-        self.0 & 0x7fff
+    /// Five-bit maximum-error exponent.
+    #[must_use = "preserve unknown and saturated exponents"]
+    pub const fn exponent(self) -> u8 {
+        (self.raw & 31) as u8
     }
 
-    /// The peer marked discontinuity relative to its previous report.
-    /// This can also indicate a normal counter wrap. It does not by itself
-    /// establish whether TOD and TOA *within this pair* share a timebase.
-    #[must_use = "do not correlate across an unqualified discontinuity"]
-    pub const fn not_continuous(self) -> bool {
-        self.0 & 0x8000 != 0
+    /// Reserved bits, in their original positions.
+    #[must_use = "retain the original reserved bits"]
+    pub const fn reserved_bits(self) -> u16 {
+        self.raw
+            & match self.kind {
+                ErrorKind::Tod => 0x7fe0,
+                ErrorKind::Toa => 0xffe0,
+            }
     }
 
-    /// Decode the peer's declared bound without turning zero or saturation
-    /// into a finite error.
+    /// TOD continuity relative to the last transmitted TOA, not the current
+    /// pair. Classic TOA has no such field, so it returns None.
+    #[must_use = "do not infer intra-pair continuity from this field"]
+    pub const fn not_continuous(self) -> Option<bool> {
+        match self.kind {
+            ErrorKind::Tod => Some(self.raw & 0x8000 != 0),
+            ErrorKind::Toa => None,
+        }
+    }
+
+    /// Decode equation (9-4): exponent 0 unknown, 1..=30 gives
+    /// 2^(F-1) ps, 31 saturated. The 2016 explanatory text agrees with
+    /// the equation; the 2020 prose saying exponent 1 is unknown does not.
     #[must_use = "retain the distinction between bounded and unknown error"]
     pub const fn maximum(self) -> MaximumError {
-        match self.code() {
+        match self.exponent() {
             0 => MaximumError::Unknown,
-            0x7fff => MaximumError::Saturated,
-            code => match NonZeroU32::new(code as u32 * TICK_PS) {
+            31 => MaximumError::Saturated,
+            exponent => match NonZeroU32::new(1_u32 << (exponent - 1)) {
                 Some(ps) => MaximumError::Bounded(ps),
                 None => MaximumError::Unknown,
             },
@@ -203,13 +232,13 @@ impl<'a> Ftm<'a> {
             token,
             tod: ReportedTimestamp {
                 bytes: [fixed[4], fixed[5], fixed[6], fixed[7], fixed[8], fixed[9]],
-                error: ErrorField::from_wire([fixed[16], fixed[17]]),
+                error: ErrorField::from_wire([fixed[16], fixed[17]], ErrorKind::Tod),
             },
             toa: ReportedTimestamp {
                 bytes: [
                     fixed[10], fixed[11], fixed[12], fixed[13], fixed[14], fixed[15],
                 ],
-                error: ErrorField::from_wire([fixed[18], fixed[19]]),
+                error: ErrorField::from_wire([fixed[18], fixed[19]], ErrorKind::Toa),
             },
         })
     }
