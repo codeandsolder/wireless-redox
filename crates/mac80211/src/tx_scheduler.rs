@@ -29,7 +29,7 @@ use core::{
     num::{NonZeroU16, NonZeroU64},
     ops::DerefMut,
 };
-use storage::{Flight, FlightPhase, Identity, PacketState};
+use storage::{Flight, FlightPhase, Identity, PacketState, RoundVisit};
 
 /// One BA owner resides in its peer/TID, independent of link queues.
 #[derive(Debug)]
@@ -81,6 +81,11 @@ pub enum Selection {
     Retry,
 }
 
+enum RoundScan {
+    Selected(Selection),
+    DebtOnly(u64),
+}
+
 /// Cancellation policy for an unpublished reservation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Cancel {
@@ -120,6 +125,7 @@ struct Active {
     last: Option<usize>,
     count: usize,
     round: u64,
+    credit_epoch: u64,
     enabled: bool,
     stops: u8,
     pending: u64,
@@ -628,30 +634,20 @@ where
         list.count -= 1;
     }
 
-    fn attach(&mut self, index: usize, ac: Ac, front: bool) {
+    fn attach(&mut self, index: usize, ac: Ac) {
         let queue = &mut self.queues[index];
         if queue.active {
             return;
         }
         let list = &mut self.active[ac.index()];
         queue.active = true;
-        if front {
-            queue.next = list.first;
-            if let Some(old) = list.first {
-                self.queues[old].previous = Some(index);
-            } else {
-                list.last = Some(index);
-            }
-            list.first = Some(index);
+        queue.previous = list.last;
+        if let Some(old) = list.last {
+            self.queues[old].next = Some(index);
         } else {
-            queue.previous = list.last;
-            if let Some(old) = list.last {
-                self.queues[old].next = Some(index);
-            } else {
-                list.first = Some(index);
-            }
-            list.last = Some(index);
+            list.first = Some(index);
         }
+        list.last = Some(index);
         list.count += 1;
     }
 
@@ -666,22 +662,14 @@ where
         {
             return Ok(());
         }
-        let peer = &mut self.owners[owner];
-        let airtime = &mut peer.airtime[ac.index()];
-        let queued = queue.first.is_some();
-        let is_peer = peer.kind == OwnerKind::Peer;
-        let keep = is_peer
-            && airtime.effective_deficit() < 0
-            && airtime.active(now, self.policy.active_us);
-        if queued && is_peer {
-            airtime.last_active = Some(now);
-        }
-        if queued || keep {
-            self.attach(
-                index,
-                ac,
-                queued && is_peer && (self.policy.tx_airtime || self.policy.rx_airtime),
-            );
+        // Retain debt in the owner, not an empty active TXQ. A peer can
+        // repay it when actual demand returns. Every active FIFO rotates.
+        if queue.first.is_some() {
+            let peer = &mut self.owners[owner];
+            if peer.kind == OwnerKind::Peer {
+                peer.airtime[ac.index()].last_active = Some(now);
+            }
+            self.attach(index, ac);
         }
         Ok(())
     }
@@ -811,12 +799,15 @@ where
             && (!self.policy.aql
                 || list.pending < self.policy.limits[ac.index()].ac_limit(list.count));
         if list.enabled {
+            if list.credit_epoch == 0 {
+                list.credit_epoch = 1;
+            }
             list.round = list.round.wrapping_add(1);
             if list.round == 0 {
                 list.round = 1;
                 for queue in &mut *self.queues {
                     if queue.ac == Some(ac) {
-                        queue.round = 0;
+                        queue.visit = RoundVisit::Unvisited;
                     }
                 }
             }
@@ -838,53 +829,198 @@ where
             )
     }
 
-    /// Select a queue using Linux's weighted deficit rotation. A bounded pass
-    /// returns Retry rather than spinning under a kernel lock for extreme debt.
+    /// Select a queue using per-peer/AC weighted airtime credits. Each
+    /// eligible peer receives at most one quantum per credit epoch, even
+    /// when several of its physical link/TID queues are active. A credit
+    /// epoch is independent of the driver's bounded service round.
     ///
     /// # Errors
     /// Stale if internal queue/owner storage is inconsistent.
     pub fn next_queue(&mut self, ac: Ac) -> Result<Selection, Error> {
+        match self.scan_round(ac)? {
+            RoundScan::Selected(selection) => Ok(selection),
+            RoundScan::DebtOnly(rounds) => {
+                self.advance_debt(ac, rounds)?;
+                // No readiness or accounting can change during this
+                // serialized operation. At least one eligible peer can
+                // now repay its remaining debt with the next quantum.
+                match self.scan_round(ac)? {
+                    RoundScan::Selected(selection) => Ok(selection),
+                    RoundScan::DebtOnly(_) => Err(Error::Stale),
+                }
+            }
+        }
+    }
+
+    fn scan_round(&mut self, ac: Ac) -> Result<RoundScan, Error> {
         let list = self.active[ac.index()];
         if !list.enabled || list.stops != 0 {
-            return Ok(Selection::Blocked);
+            return Ok(RoundScan::Selected(Selection::Blocked));
         }
-        let mut eligible = false;
+        let mut candidate = None;
+        let mut debt = false;
+        let mut round_blocked = false;
+        let mut all_debt_rounds = Some(u64::MAX);
+        let mut current = list.first;
         for _ in 0..list.count {
-            let Some(index) = self.active[ac.index()].first else {
+            let Some(index) = current else {
                 break;
             };
             let (owner, _) = self.domain(index)?;
-            let allowed = self.aql_allowed(index, owner, ac);
-            let peer = &mut self.owners[owner];
-            let airtime = &mut peer.airtime[ac.index()];
-            let deficit = if peer.kind == OwnerKind::Peer {
-                airtime.effective_deficit()
-            } else {
-                0
-            };
-            eligible |= allowed;
-            if deficit < 0 {
-                airtime.deficit_us = airtime.deficit_us.saturating_add(i64::from(peer.weight));
-            }
-            if deficit < 0 || !allowed {
+            let queue = &self.queues[index];
+            current = queue.next;
+            if queue.first.is_none() {
                 self.detach(index, ac);
-                self.attach(index, ac, false);
                 continue;
             }
-            if self.queues[index].round == list.round {
-                return Ok(Selection::Blocked);
+            let served = queue.visit.visited_in(list.round);
+            // A yielded head that admitted no packet was externally
+            // rejected, so it must not prevent other peers repaying debt.
+            if !self.aql_allowed(index, owner, ac) || queue.visit.declined_in(list.round) {
+                continue;
             }
-            self.detach(index, ac);
-            let queue = &mut self.queues[index];
-            queue.round = list.round;
-            queue.selected = true;
-            return Ok(Selection::Ready(queue.id.ok_or(Error::Stale)?));
+            let (deficit, credit_demand) = self.peer_credit(owner, ac, list.credit_epoch);
+            // Positive unused credit on an unmetered peer cannot keep
+            // indebted measured peers in an empty virtual round.
+            if let Some(rounds) = all_debt_rounds {
+                if deficit < 0 {
+                    all_debt_rounds = Some(rounds.min(self.debt_rounds(owner, ac)));
+                } else if credit_demand {
+                    all_debt_rounds = None;
+                }
+            }
+            if served {
+                // A serviced, metered peer with remaining credit must have
+                // the opportunity to consume it in the next driver round.
+                round_blocked |= credit_demand && deficit >= 0;
+            } else if deficit < 0 {
+                debt = true;
+            } else {
+                let (index, owner) = *candidate.get_or_insert((index, owner));
+                if credit_demand {
+                    return self.select_queue(index, owner, ac).map(RoundScan::Selected);
+                }
+            }
         }
-        Ok(if eligible {
+        // A ready but unmetered peer/interface is not evidence that the
+        // remaining metered peers can consume their credit. It must not
+        // freeze the credit clock. Preserve oldest FIFO service order.
+        if debt && !round_blocked {
+            if let Some(rounds) = all_debt_rounds {
+                return Ok(RoundScan::DebtOnly(rounds));
+            }
+            self.advance_credit_epoch(ac);
+        }
+        if let Some((index, owner)) = candidate {
+            return self.select_queue(index, owner, ac).map(RoundScan::Selected);
+        }
+        Ok(RoundScan::Selected(if debt && !round_blocked {
             Selection::Retry
         } else {
             Selection::Blocked
-        })
+        }))
+    }
+
+    /// The exact unsigned debt can exceed `i64::MAX` when a negative
+    /// deficit also has pending estimates. Match `effective_deficit`'s
+    /// pending clamp without losing distance through signed saturation.
+    fn debt_rounds(&self, owner: usize, ac: Ac) -> u64 {
+        let peer = &self.owners[owner];
+        let airtime = peer.airtime[ac.index()];
+        let pending = airtime.pending_us.min(i64::MAX.unsigned_abs());
+        let debt = if airtime.deficit_us < 0 {
+            pending + airtime.deficit_us.unsigned_abs()
+        } else {
+            pending.saturating_sub(airtime.deficit_us.unsigned_abs())
+        };
+        debt.div_ceil(u64::from(peer.weight))
+    }
+
+    /// All eligible peers with credit demand are indebted. Advance through
+    /// the empty virtual rounds together, not one driver wakeup per quantum.
+    /// Leave the last quantum to the normal selection scan so FIFO
+    /// order and the early-selection credit semantics are preserved.
+    fn advance_debt(&mut self, ac: Ac, rounds: u64) -> Result<(), Error> {
+        if rounds > 1 {
+            self.advance_credit_epoch(ac);
+            let list = self.active[ac.index()];
+            let mut current = list.first;
+            for _ in 0..list.count {
+                let Some(index) = current else {
+                    break;
+                };
+                current = self.queues[index].next;
+                let (owner, _) = self.domain(index)?;
+                if self.queues[index].visit.declined_in(list.round)
+                    || !self.aql_allowed(index, owner, ac)
+                {
+                    continue;
+                }
+                let peer = &mut self.owners[owner];
+                let airtime = &mut peer.airtime[ac.index()];
+                let credit = &mut peer.credit[ac.index()];
+                if peer.kind != OwnerKind::Peer
+                    || airtime.effective_deficit() >= 0
+                    || credit.replenished_epoch == list.credit_epoch
+                {
+                    continue;
+                }
+                credit.replenished_epoch = list.credit_epoch;
+                let extra = (rounds - 1).saturating_mul(u64::from(peer.weight));
+                airtime.deficit_us = airtime.deficit_us.saturating_add_unsigned(extra);
+            }
+        }
+        self.advance_credit_epoch(ac);
+        Ok(())
+    }
+
+    fn peer_credit(&mut self, owner: usize, ac: Ac, epoch: u64) -> (i64, bool) {
+        let peer = &mut self.owners[owner];
+        if peer.kind != OwnerKind::Peer {
+            return (0, false);
+        }
+        let airtime = &mut peer.airtime[ac.index()];
+        let credit = &mut peer.credit[ac.index()];
+        let mut deficit = airtime.effective_deficit();
+        let granted = deficit < 0 && credit.replenished_epoch != epoch;
+        if granted {
+            credit.replenished_epoch = epoch;
+            airtime.deficit_us = airtime.deficit_us.saturating_add(i64::from(peer.weight));
+            deficit = airtime.effective_deficit();
+        }
+        // Give every newly eligible peer a service opportunity. A peer
+        // that made no measured progress and has no pending estimate
+        // after that opportunity cannot hold the next credit epoch.
+        let credit_demand = granted
+            || credit.selected_epoch != epoch
+            || credit.charged_since_selection
+            || airtime.pending_us != 0
+            || (credit.outstanding != 0 && credit.last_tx_metered);
+        (deficit, credit_demand)
+    }
+
+    fn select_queue(&mut self, index: usize, owner: usize, ac: Ac) -> Result<Selection, Error> {
+        self.detach(index, ac);
+        let list = self.active[ac.index()];
+        let credit = &mut self.owners[owner].credit[ac.index()];
+        credit.selected_epoch = list.credit_epoch;
+        credit.charged_since_selection = false;
+        let queue = &mut self.queues[index];
+        queue.visit = RoundVisit::Selected(list.round);
+        queue.selected = true;
+        Ok(Selection::Ready(queue.id.ok_or(Error::Stale)?))
+    }
+
+    fn advance_credit_epoch(&mut self, ac: Ac) {
+        let epoch = &mut self.active[ac.index()].credit_epoch;
+        *epoch = epoch.wrapping_add(1);
+        if *epoch == 0 {
+            *epoch = 1;
+            for owner in &mut *self.owners {
+                owner.credit[ac.index()].replenished_epoch = 0;
+                owner.credit[ac.index()].selected_epoch = 0;
+            }
+        }
     }
 
     /// Return a selected queue after the driver's dequeue burst.
@@ -919,6 +1055,7 @@ where
     }
 
     fn charge(&mut self, owner: usize, ac: Ac, estimate: u16) {
+        self.owners[owner].credit[ac.index()].outstanding += 1;
         let estimate = u64::from(estimate);
         self.owners[owner].airtime[ac.index()].pending_us += estimate;
         self.active[ac.index()].pending += estimate;
@@ -926,6 +1063,7 @@ where
     }
 
     fn uncharge(&mut self, owner: usize, ac: Ac, estimate: u16) {
+        self.owners[owner].credit[ac.index()].outstanding -= 1;
         let estimate = u64::from(estimate);
         self.owners[owner].airtime[ac.index()].pending_us -= estimate;
         self.active[ac.index()].pending -= estimate;
@@ -979,6 +1117,7 @@ where
             return Err(Error::Stale);
         };
         self.queues[index].outstanding += 1;
+        self.queues[index].visit.note_reservation();
         self.charge(owner, ac, estimate);
         Ok(Dispatch { packet, ticket })
     }
@@ -1245,6 +1384,9 @@ where
             let charged = i64::from(if self.policy.tx_airtime { tx_us } else { 0 })
                 + i64::from(if self.policy.rx_airtime { rx_us } else { 0 });
             airtime.deficit_us = airtime.deficit_us.saturating_sub(charged);
+            if charged > 0 {
+                self.owners[owner].credit[ac.index()].charged_since_selection = true;
+            }
         }
         Ok(())
     }
@@ -1266,9 +1408,11 @@ where
         let flight = self.armed_flight(receipt)?;
         let index = self.retire_flight(flight)?;
         self.release_slot(receipt.ticket.0.index);
+        let (owner, ac) = self.domain(index)?;
+        self.owners[owner].credit[ac.index()].last_tx_metered =
+            self.policy.tx_airtime && matches!(outcome, Completion::Measured(tx_us) if tx_us != 0);
         if let Completion::Measured(tx_us) = outcome
             && let Some(key) = self.queues[index].key
-            && let Some(ac) = self.queues[index].ac
         {
             let _recorded = self.record_airtime(key.owner, ac, tx_us, 0, now);
         }
