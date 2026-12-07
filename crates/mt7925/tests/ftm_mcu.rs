@@ -161,3 +161,48 @@ fn completion_notification_does_not_retire_an_outstanding_mcu_owner() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn chip_inventory_preserves_location_capability_without_inference() -> Result<(), String> {
+    use wireless_mt7925::capability::{Capabilities, Error, Location};
+
+    // Counted NIC inventory with a valid PHY record and no location tag.
+    let mut inventory = vec![1, 0, 0, 0, 8, 0, 15, 0, 1, 1, 1, 3, 1, 0, 1, 1, 0, 0, 1];
+    let caps = Capabilities::parse(&inventory).map_err(|error| format!("{error:?}"))?;
+    assert_eq!(caps.location, None);
+
+    inventory[0] = 2;
+    inventory.extend_from_slice(&[0x0c, 0, 8, 0, 1, 0x45, 0x67, 0x89]);
+    let caps = Capabilities::parse(&inventory).map_err(|error| format!("{error:?}"))?;
+    assert_eq!(
+        caps.location,
+        Some(Location {
+            toa_estimation: 1,
+            reserved: [0x45, 0x67, 0x89],
+        })
+    );
+    assert!(caps.location.is_some_and(Location::supports_toa_estimation));
+    for raw in [0, 2, 0xff] {
+        inventory[23] = raw;
+        let caps = Capabilities::parse(&inventory).map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            caps.location.map(|location| location.toa_estimation),
+            Some(raw)
+        );
+        assert!(!caps.location.is_some_and(Location::supports_toa_estimation));
+    }
+
+    let mut duplicate = inventory.clone();
+    duplicate[0] = 3;
+    duplicate.extend_from_slice(&[0x0c, 0, 8, 0, 1, 0, 0, 0]);
+    assert_eq!(Capabilities::parse(&duplicate), Err(Error::Duplicate(0x0c)));
+    let mut short = inventory.clone();
+    short[21] = 7;
+    short.pop();
+    assert_eq!(Capabilities::parse(&short), Err(Error::Geometry));
+    let mut long = inventory;
+    long[21] = 9;
+    long.push(0);
+    assert_eq!(Capabilities::parse(&long), Err(Error::Geometry));
+    Ok(())
+}

@@ -100,6 +100,25 @@ pub struct Eml {
     pub third_link_band_limit: u8,
 }
 
+/// Location-engine inventory (NIC capability tag 0x0c).
+///
+/// This is a hardware capability, not a host RTT/PMSR operation contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Location {
+    /// Raw time-of-arrival estimation support byte.
+    pub toa_estimation: u8,
+    /// Uninterpreted remainder of the four-byte location record.
+    pub reserved: [u8; 3],
+}
+
+impl Location {
+    /// True only when the firmware explicitly reports TOA estimation support.
+    #[must_use = "do not infer host ranging support from location hardware"]
+    pub const fn supports_toa_estimation(self) -> bool {
+        self.toa_estimation == 1
+    }
+}
+
 /// Parsed firmware inventory. Missing optional capabilities remain unknown.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Capabilities {
@@ -113,6 +132,8 @@ pub struct Capabilities {
     pub chip: Option<u64>,
     /// Optional enhanced multi-link inventory.
     pub eml: Option<Eml>,
+    /// Location-engine inventory, independently of any host ranging interface.
+    pub location: Option<Location>,
 }
 
 /// Malformed or ambiguous inventory.
@@ -145,7 +166,8 @@ impl Capabilities {
         let header = bytes.first_chunk::<4>().ok_or(Error::Geometry)?;
         let count = u16::from_le_bytes([header[0], header[1]]);
         let mut rest = &bytes[4..];
-        let (mut phy, mut mac, mut six_ghz, mut chip, mut eml) = (None, None, None, None, None);
+        let (mut phy, mut mac, mut six_ghz, mut chip, mut eml, mut location) =
+            (None, None, None, None, None, None);
         for _ in 0..count {
             let (record, next) = tlv::split(rest).map_err(|_| Error::Geometry)?;
             rest = next;
@@ -158,6 +180,18 @@ impl Capabilities {
                     tag,
                 )?,
                 8 => replace(&mut phy, Phy::parse(body)?, tag)?,
+                0x0c => {
+                    let &[toa_estimation, r0, r1, r2] =
+                        <&[u8; 4]>::try_from(body).map_err(|_| Error::Geometry)?;
+                    replace(
+                        &mut location,
+                        Location {
+                            toa_estimation,
+                            reserved: [r0, r1, r2],
+                        },
+                        tag,
+                    )?;
+                }
                 24 => replace(
                     &mut six_ghz,
                     *body.first().ok_or(Error::Geometry)? != 0,
@@ -191,6 +225,7 @@ impl Capabilities {
             six_ghz,
             chip,
             eml,
+            location,
         })
     }
 
