@@ -97,6 +97,7 @@ REMOTE
     cmp "$out/candidate.module-layout" "$out/stock.module-layout"
     cmp "$out/candidate.module-relocations" "$out/stock.module-relocations"
     test -z "$(modinfo -F depends "$scratch/candidate.ko")"
+    test "$(modinfo -F license "$scratch/candidate.ko")" = GPL
     llvm-nm -u "$scratch/candidate.ko" > "$out/imports.txt"
     /usr/local/libexec/sccache-client "$(cd "$root" && rustup which rustc)" --edition 2024 -O \
         "$root/scripts/physical-wireless/wave7-fence-abi.rs" -o "$scratch/abi"
