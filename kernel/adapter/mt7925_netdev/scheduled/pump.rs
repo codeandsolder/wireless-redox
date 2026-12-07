@@ -214,7 +214,7 @@ pub(crate) fn select<'a, I: ProfileSource, R: rf::PolicyProvider, K: KeyAuthorit
     // same AC. Each returned queue is marked for this round by the shared
     // scheduler, so traversal terminates after the bounded active set.
     loop {
-        let queue = match radio.next_yielding_queue(ac) {
+        let queue = match radio.next_queue(ac) {
             Ok(Selection::Ready(queue)) => queue,
             Ok(Selection::Retry) => return Pick::Retry,
             Ok(Selection::Blocked) => return Pick::Blocked,
@@ -230,7 +230,7 @@ pub(crate) fn select<'a, I: ProfileSource, R: rf::PolicyProvider, K: KeyAuthorit
             &mut resolve,
             &mut estimate,
         );
-        if radio.yield_queue(queue, clock.us).is_err() {
+        if radio.return_queue(queue, clock.us).is_err() {
             return Pick::Fault;
         }
         match result {
