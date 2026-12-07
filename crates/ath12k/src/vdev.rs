@@ -626,6 +626,35 @@ impl Registry {
         ))
     }
 
+    // Validate the entire physical radio cohort against the live firmware
+    // registry. A monitor or unsettled transition cannot share SR settings.
+    pub(crate) fn spatial_reuse_cohort(
+        &self,
+        radio: Radio,
+        cohort: &[crate::spatial_reuse_control::Binding],
+    ) -> bool {
+        let mut count = 0;
+        for lane in self
+            .slots
+            .iter()
+            .flatten()
+            .filter(|lane| lane.target.radio == radio)
+        {
+            if lane.busy() || matches!(lane.phase(), Phase::Faulted | Phase::StoppedUp) {
+                return false;
+            }
+            if matches!(lane.phase(), Phase::Started | Phase::Up) {
+                if lane.kind == Some(wmi_vdev::Kind::Monitor)
+                    || !cohort.iter().any(|binding| binding.target == lane.target)
+                {
+                    return false;
+                }
+                count += 1;
+            }
+        }
+        count != 0 && count == cohort.len()
+    }
+
     // No pending or started VDEV may cross a country/list replacement.
     pub(crate) fn regulatory_idle(&self) -> bool {
         self.slots.iter().flatten().all(|lane| {

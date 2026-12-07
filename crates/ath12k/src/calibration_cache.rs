@@ -8,7 +8,11 @@
 
 use core::num::NonZeroU64;
 
-use crate::{ce_hw::Chip, transport::Radio};
+use crate::{
+    ce_hw::Chip,
+    diagnostic_catalog::{Identifier, Profile, Release},
+    transport::Radio,
+};
 use wireless_mac80211::telemetry::Stamp;
 
 /// Upstream reference statistics type, not a negotiated target capability.
@@ -26,8 +30,6 @@ pub const REFERENCE_BODY_BYTES: usize = (HISTORY_CAPACITY as usize) * RECORD_BYT
 pub enum Error {
     /// A fixed-format body is incomplete.
     Truncated,
-    /// Firmware image and chip do not match a known diagnostic catalog.
-    UnknownImage,
     /// Identifier does not occur in the selected diagnostic catalog/namespace.
     UnknownIdentifier,
     /// Exact normalized argument count does not match the descriptor.
@@ -239,28 +241,6 @@ impl<'a> Snapshot<'a> {
     }
 }
 
-/// Diagnostic identifier namespace of an independently qualified capture.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Identifier {
-    /// Dictionary-validated stock firmware log identifier.
-    DictionaryId(u32),
-    /// Embedded descriptor ordinal (not a proven live firmware log ID).
-    EmbeddedOrdinal(u32),
-}
-
-/// Exact known firmware diagnostic catalog.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Profile {
-    chip: Chip,
-    release: Release,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Release {
-    Stock,
-    Wbe,
-}
-
 // Order: RXDCO, Comb, current temperature, synopsis temperature, calibration
 // counts, switch site 1, switch site 2, PAPRD. Source descriptor exports are
 // indexed by the exact firmware image, not by a guessed universal ID.
@@ -269,48 +249,19 @@ const STOCK_PD2: [u32; 8] = [7659, 7664, 7742, 7744, 7633, 9800, 9803, 7627];
 const WBE_PD1: [u32; 8] = [6864, 6870, 6955, 6957, 6834, 9349, 9352, 6828];
 const WBE_PD2: [u32; 8] = [7118, 7124, 7209, 7211, 7088, 9621, 9624, 7082];
 
-impl Profile {
-    /// Select a catalog using an independently measured exact SHA-256 digest.
-    ///
-    /// # Errors
-    /// Unknown image, mismatched chip or noncanonical digest.
-    pub fn from_digest(chip: Chip, digest: &str) -> Result<Self, Error> {
-        let release = match (chip, digest) {
-            (Chip::Ipq5332, "b8e70d08d134f678c4047706eb3471534f099b2911241adcf33efb68771df8e2")
-            | (Chip::Qcn6432, "fd962cd077de828d79fe841c1b3e2a72b8d8dadddcf44773fbb0915c19d47cf4") => {
-                Release::Stock
-            }
-            (Chip::Ipq5332, "e6393d201ab084f11bb891efe558e6431d50bdc259b9e8c1b22e54323c0f1f3c")
-            | (Chip::Qcn6432, "5048f644f4c8a7aae0ff24ab362ceb86ede2cd9fd12a813cb6ebbbb4540d0fd1") => {
-                Release::Wbe
-            }
-            _ => return Err(Error::UnknownImage),
-        };
-        Ok(Self { chip, release })
-    }
-
-    /// Physical chip belonging to the catalog.
-    #[must_use = "bind diagnostic records to their physical chip"]
-    pub const fn chip(self) -> Chip {
-        self.chip
-    }
-
-    fn index(self, identifier: Identifier) -> Result<usize, Error> {
-        let ((Release::Stock, Identifier::DictionaryId(id))
-        | (Release::Wbe, Identifier::EmbeddedOrdinal(id))) = (self.release, identifier)
-        else {
-            return Err(Error::UnknownIdentifier);
-        };
-        let ids = match (self.chip, self.release) {
-            (Chip::Ipq5332, Release::Stock) => STOCK_PD1,
-            (Chip::Qcn6432, Release::Stock) => STOCK_PD2,
-            (Chip::Ipq5332, Release::Wbe) => WBE_PD1,
-            (Chip::Qcn6432, Release::Wbe) => WBE_PD2,
-        };
-        ids.iter()
-            .position(|candidate| *candidate == id)
-            .ok_or(Error::UnknownIdentifier)
-    }
+fn index(profile: Profile, identifier: Identifier) -> Result<usize, Error> {
+    let id = profile
+        .number(identifier)
+        .map_err(|_| Error::UnknownIdentifier)?;
+    let ids = match (profile.chip(), profile.release()) {
+        (Chip::Ipq5332, Release::Stock) => STOCK_PD1,
+        (Chip::Qcn6432, Release::Stock) => STOCK_PD2,
+        (Chip::Ipq5332, Release::Wbe) => WBE_PD1,
+        (Chip::Qcn6432, Release::Wbe) => WBE_PD2,
+    };
+    ids.iter()
+        .position(|candidate| *candidate == id)
+        .ok_or(Error::UnknownIdentifier)
 }
 
 const fn signed(word: u32) -> i32 {
@@ -518,7 +469,7 @@ impl Observation {
         if context.chip != profile.chip() {
             return Err(Error::WrongChip);
         }
-        let index = profile.index(identifier)?;
+        let index = index(profile, identifier)?;
         let diagnostic = match (index, words) {
             (0, &[phy, chain, database, result, pins]) => Diagnostic::Rxdco(Rxdco {
                 phy: signed(phy),
@@ -582,8 +533,8 @@ impl Observation {
                     status,
                     ref tail @ ..,
                 ],
-            ) if (profile.release == Release::Stock && tail.is_empty())
-                || (profile.release == Release::Wbe && tail.len() == 1) =>
+            ) if (profile.release() == Release::Stock && tail.is_empty())
+                || (profile.release() == Release::Wbe && tail.len() == 1) =>
             {
                 Diagnostic::Paprd(Paprd {
                     phy: signed(phy),
