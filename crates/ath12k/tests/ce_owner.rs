@@ -3120,6 +3120,9 @@ fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
     Ok((transport, endpoint))
 }
 
+#[path = "support/beacon_owner.rs"]
+mod beacon_owner;
+
 #[path = "support/mgmt_owner.rs"]
 mod mgmt_owner;
 
@@ -4850,6 +4853,7 @@ fn monitor_filter_is_owned_by_ce_publication_and_exact_up_monitor_vdev() -> Resu
         &[other.vdev, 0, 0, 0, 3, 0, 42, 2, 2, 24],
     )?;
     check(transport.receive(PIPE.boot, 2, &event, None))?;
+    beacon_owner::publish_fixture(&mut transport, other)?;
     publish_vdev_up(&mut transport, other)?;
     publish_monitor_with_ce_retry(&mut transport, frame, capture, &expected)?;
     assert_eq!(transport.monitor_mode(), Some(capture));
@@ -4899,6 +4903,7 @@ fn monitor_activation_revalidates_vdev_and_preserves_pending_owner_on_fault() ->
     let create = check(transport.prepare_vdev(vdev_create(ap), None))?;
     check(transport.published(create.into_reservation(), None))?;
     publish_vdev_start(&mut transport, ap, endpoint)?;
+    beacon_owner::publish_fixture(&mut transport, ap)?;
     publish_vdev_up(&mut transport, ap)?;
     assert_eq!(
         transport.prepare_monitor(MonitorMode::Capture(ap)).err(),

@@ -1003,6 +1003,33 @@ impl<P: Protocol> Controller<P> {
         result
     }
 
+    /// Map a variable-length firmware beacon template outside ingress locking.
+    /// The normal VDEV lane prevents AP UP or replacement from overtaking it.
+    pub(crate) fn prepare_beacon(
+        &self,
+        template: wireless_ath12k::wmi_beacon::Template<'_>,
+        scratch: &mut [u8],
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            (pipe, transport.prepare_beacon(template, scratch)?)
+        };
+        let ticket = frame.ticket();
+        let bytes = frame.bytes();
+        let reservation = frame.into_reservation();
+        let mapped = self.map_parts(&reservation.header().to_wire(), &scratch[..bytes]);
+        self.finish_mapping(pipe, Some(Ticket::Vdev(ticket)), reservation, mapped)
+    }
+
     /// Reserve the exact claimed MAC key operation under the group and
     /// transport locks. Map outside them; erase every sensitive DMA copy
     /// and temporary encoding on rollback or terminal retirement.

@@ -369,6 +369,8 @@ pub type ManagementFrame = ScratchFrame<mgmt_tx::Identity>;
 
 /// Encoded virtual device lifecycle command.
 pub type VdevFrame = CommandFrame<{ wmi_vdev::MAX_COMMAND_BYTES + 8 }, vdev::Ticket>;
+/// Variable-length firmware beacon template with exact VDEV publication ticket.
+pub type BeaconFrame = ScratchFrame<vdev::Ticket>;
 /// Encoded peer creation, association, or deletion command.
 pub type PeerFrame = CommandFrame<{ wmi_assoc::MAX_BYTES + 8 }, peer::Ticket>;
 
@@ -1821,7 +1823,38 @@ impl Transport {
         command: vdev::Command<'_>,
         peers: Option<&peer::Registry<'_>>,
     ) -> Result<VdevFrame, Error> {
-        let rf = matches!(command, vdev::Command::Start(_) | vdev::Command::Up(_));
+        let mut frame = [0; wmi_vdev::MAX_COMMAND_BYTES + 8];
+        let prepared = self.prepare_vdev_payload(command, peers, &mut frame[8..])?;
+        frame[..8].copy_from_slice(&prepared.reservation.header.to_wire());
+        Ok(CommandFrame {
+            frame,
+            reservation: prepared.reservation,
+            ticket: prepared.ticket,
+        })
+    }
+
+    /// Prepare a shared MAC beacon template using caller-owned encoding scratch.
+    /// # Errors
+    /// Invalid AP timing/identity, missing regulatory authorization, busy VDEV,
+    /// short scratch or insufficient negotiated message/credit capacity.
+    pub fn prepare_beacon(
+        &mut self,
+        template: crate::wmi_beacon::Template<'_>,
+        scratch: &mut [u8],
+    ) -> Result<BeaconFrame, Error> {
+        self.prepare_vdev_payload(vdev::Command::Beacon(template), None, scratch)
+    }
+
+    fn prepare_vdev_payload(
+        &mut self,
+        command: vdev::Command<'_>,
+        peers: Option<&peer::Registry<'_>>,
+        scratch: &mut [u8],
+    ) -> Result<BeaconFrame, Error> {
+        let rf = matches!(
+            command,
+            vdev::Command::Start(_) | vdev::Command::Up(_) | vdev::Command::Beacon(_)
+        );
         let delete = matches!(command, vdev::Command::Delete(_));
         if self
             .key_peer
@@ -1847,8 +1880,22 @@ impl Transport {
             return Err(regulatory::Error::NotProgrammed.into());
         }
         let endpoint = ready.plan().endpoint();
-        let mut frame = [0; wmi_vdev::MAX_COMMAND_BYTES + 8];
-        let prepared = self.vdevs.prepare(command, &mut frame[8..])?;
+        let binding = self.binding(endpoint).ok_or(Error::UnboundEndpoint)?;
+        let pipe = crate::ce_profile::HOST
+            .get(usize::from(binding.tx_pipe))
+            .ok_or(Error::WrongPipe)?;
+        let limit = usize::from(binding.max_message).min(
+            usize::try_from(pipe.max_bytes)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(8),
+        );
+        if let vdev::Command::Beacon(template) = command
+            && template.bytes().map_err(vdev::Error::from)? > limit
+        {
+            return Err(Error::MessageTooLong);
+        }
+        let length = scratch.len().min(limit);
+        let prepared = self.vdevs.prepare(command, &mut scratch[..length])?;
         let mut reservation = match self.reserve(endpoint, prepared.bytes) {
             Ok(reservation) => reservation,
             Err(error) => {
@@ -1856,7 +1903,6 @@ impl Transport {
                 return Err(error);
             }
         };
-        frame[..8].copy_from_slice(&reservation.header.to_wire());
         reservation.purpose = Purpose::Vdev {
             ticket: prepared.ticket,
             delete,
@@ -1869,10 +1915,10 @@ impl Transport {
                     | vdev::Command::Delete(_)
             ),
         };
-        Ok(CommandFrame {
-            frame,
+        Ok(ScratchFrame {
             reservation,
             ticket: prepared.ticket,
+            bytes: prepared.bytes,
         })
     }
 

@@ -94,6 +94,7 @@ pub mod wbm;
 pub mod wlfw;
 pub mod wmi;
 pub mod wmi_assoc;
+pub mod wmi_beacon;
 pub mod wmi_init;
 pub mod wmi_key;
 pub mod wmi_mgmt;

@@ -458,6 +458,12 @@ mod startup_codegen {
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
     #[used]
+    static BEACON_PREPARE: fn(
+        &Controller,
+        wireless_ath12k::wmi_beacon::Template<'_>,
+        &mut [u8],
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_beacon;
+    #[used]
     static MANAGEMENT_PREPARE: fn(
         &Controller,
         wireless_ath12k::mgmt_tx::Intent,

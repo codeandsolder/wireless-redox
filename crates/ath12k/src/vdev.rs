@@ -11,6 +11,7 @@
 
 use crate::{
     transport::{BootIdentity, Radio, VifTarget},
+    wmi_beacon,
     wmi_vdev::{
         self, Create, DataFormat, Event, Parameter, SetParam, Simple, Start, StartKind,
         StartProfile, Started, Up,
@@ -60,6 +61,10 @@ pub enum Error {
     AlreadyPublished,
     /// Firmware event does not match the expected response.
     WrongEvent,
+    /// An AP must install its exact beacon before becoming operational.
+    BeaconRequired,
+    /// Beacon template encoding or binding failed.
+    Beacon(wmi_beacon::Error),
     /// Firmware command encoding or event decoding failed.
     Wire(wmi_vdev::Error),
 }
@@ -70,6 +75,12 @@ impl From<wmi_vdev::Error> for Error {
     }
 }
 
+impl From<wmi_beacon::Error> for Error {
+    fn from(error: wmi_beacon::Error) -> Self {
+        Self::Beacon(error)
+    }
+}
+
 /// Typed command for one virtual interface incarnation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command<'a> {
@@ -77,6 +88,8 @@ pub enum Command<'a> {
     Create(Create),
     /// Start or restart the virtual device on a channel.
     Start(Start<'a>),
+    /// Install or replace the firmware beacon template.
+    Beacon(wmi_beacon::Template<'a>),
     /// Bring a started virtual device up.
     Up(Up),
     /// Set a typed parameter without changing the VDEV phase.
@@ -105,6 +118,7 @@ impl Command<'_> {
             Self::Create(command) => command.target,
             Self::Start(command) => command.target,
             Self::Up(command) => command.target,
+            Self::Beacon(command) => command.target,
             Self::SetParam(command) => command.target,
             Self::Down(target) | Self::Stop(target) | Self::Delete(target) => target,
         }
@@ -130,6 +144,7 @@ impl Command<'_> {
             (Self::SetParam(_), Phase::Created | Phase::Started | Phase::Up) => {
                 Ok((phase, Expected::None))
             }
+            (Self::Beacon(_), Phase::Started | Phase::Up) => Ok((phase, Expected::None)),
             (Self::Up(_), Phase::Started | Phase::Up) => Ok((Phase::Up, Expected::None)),
             (Self::Down(_), Phase::Up | Phase::Started) => Ok((Phase::Started, Expected::None)),
             (Self::Down(_), Phase::StoppedUp | Phase::Created) => {
@@ -153,6 +168,7 @@ impl Command<'_> {
             Self::Create(command) => Ok(command.write(dst)?),
             Self::Start(command) => Ok(command.write(dst)?),
             Self::Up(command) => copy(dst, &command.encode()?),
+            Self::Beacon(command) => Ok(command.write(dst)?),
             Self::SetParam(command) => copy(dst, &command.encode()),
             Self::Down(target) => copy(dst, &Simple::Down.encode(target)),
             Self::Stop(target) => copy(dst, &Simple::Stop.encode(target)),
@@ -191,6 +207,9 @@ struct Pending {
     kind: Option<wmi_vdev::Kind>,
     parameter: Option<Parameter>,
     start: Option<StartProfile>,
+    address: Option<[u8; 6]>,
+    timing: Option<(u32, u32)>,
+    beacon: Option<bool>,
     expected: Expected,
     published: bool,
 }
@@ -259,6 +278,9 @@ pub struct Lane {
     serial: u64,
     parameters: Parameters,
     started: Option<StartProfile>,
+    address: [u8; 6],
+    timing: Option<(u32, u32)>,
+    beacon: bool,
     pending: Option<Pending>,
 }
 
@@ -273,6 +295,9 @@ impl Lane {
             serial: 0,
             parameters: Parameters::new(),
             started: None,
+            address: [0; 6],
+            timing: None,
+            beacon: false,
             pending: None,
         }
     }
@@ -322,6 +347,30 @@ impl Lane {
         {
             return Err(Error::WrongPhase);
         }
+        match command {
+            Command::Beacon(template) => {
+                if self.kind != Some(wmi_vdev::Kind::Ap)
+                    || self.address != template.bssid()
+                    || self.timing
+                        != Some((
+                            u32::from(template.interval()),
+                            u32::from(template.period().get()),
+                        ))
+                {
+                    return Err(Error::Beacon(wmi_beacon::Error::Template));
+                }
+            }
+            Command::Up(up)
+                if self.kind == Some(wmi_vdev::Kind::Ap)
+                    && (!self.beacon
+                        || up.bssid != self.address
+                        || up.non_transmitting.is_some()
+                        || up.aid != 0) =>
+            {
+                return Err(Error::BeaconRequired);
+            }
+            _ => {}
+        }
         let (next, expected) = command.transition(self.phase)?;
         let serial = self
             .serial
@@ -346,6 +395,19 @@ impl Lane {
             },
             start: match command {
                 Command::Start(command) => Some(command.profile()),
+                _ => None,
+            },
+            address: match command {
+                Command::Create(create) => Some(create.address),
+                _ => None,
+            },
+            timing: match command {
+                Command::Start(start) => Some((start.beacon_interval, start.dtim_period)),
+                _ => None,
+            },
+            beacon: match command {
+                Command::Beacon(_) => Some(true),
+                Command::Down(_) => Some(false),
                 _ => None,
             },
             expected,
@@ -385,6 +447,12 @@ impl Lane {
             if let Some(kind) = pending.kind {
                 self.kind = Some(kind);
             }
+            if let Some(address) = pending.address {
+                self.address = address;
+            }
+            if let Some(beacon) = pending.beacon {
+                self.beacon = beacon;
+            }
             if let Some(parameter) = pending.parameter {
                 self.parameters.publish(parameter);
             }
@@ -405,6 +473,9 @@ impl Lane {
             serial: self.serial,
             parameters: self.parameters,
             started: self.started,
+            address: self.address,
+            timing: self.timing,
+            beacon: self.beacon,
             pending: self.pending,
         };
         next.advance(pending, publish);
@@ -437,6 +508,8 @@ impl Lane {
         }
         self.pending = None;
         self.started = None;
+        self.timing = None;
+        self.beacon = false;
         self.phase = Phase::Faulted;
         Ok(())
     }
@@ -482,6 +555,11 @@ impl Lane {
             Completion::Started(_) => pending.start,
             Completion::Stopped | Completion::Deleted | Completion::StartFailed(_) => None,
         };
+        self.timing = match completion {
+            Completion::Started(_) => pending.timing,
+            _ => None,
+        };
+        self.beacon = false;
         self.pending = None;
         Ok(completion)
     }
