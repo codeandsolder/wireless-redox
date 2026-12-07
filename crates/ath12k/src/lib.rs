@@ -6,6 +6,7 @@
 #![no_std]
 #![deny(missing_docs)]
 
+pub mod board_data;
 pub mod calibration_cache;
 pub mod ce_hw;
 pub mod ce_irq;
@@ -13,9 +14,11 @@ pub mod ce_owner;
 pub mod ce_profile;
 pub mod ce_refill;
 pub mod ce_wire;
+pub mod clock_telemetry;
 pub mod cookie;
 pub mod cookie_hw;
 pub mod cookie_pool;
+pub mod direct_buffer;
 pub mod dp_hw;
 pub mod dp_idle;
 pub mod dp_irq;
@@ -43,10 +46,12 @@ pub mod monitor_mpdu;
 pub mod monitor_output;
 pub mod monitor_status;
 pub mod monitor_telemetry;
+pub mod oscillator_trim;
 pub mod peer;
 pub mod platform_irq;
 pub mod platform_lifecycle;
 pub mod platform_resources;
+pub mod ppdu_telemetry;
 pub mod qmi;
 pub mod qmi_boot;
 pub mod qmi_download;
@@ -57,6 +62,7 @@ pub mod qmi_target;
 pub mod qmi_wlan;
 pub mod qrtr;
 pub mod radio_profile;
+pub mod ranging_az;
 pub mod regulatory;
 pub mod regulatory_policy;
 pub mod release_layout;

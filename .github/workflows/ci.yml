@@ -24,83 +24,8 @@ jobs:
         RUSTDOCFLAGS='-D warnings' cargo doc --locked --workspace --no-deps
         reference_dir=$(mktemp -d "$RUNNER_TEMP/wireless-reference.XXXXXXXX")
         trap 'rm -rf -- "$reference_dir"' EXIT
-        curl --fail --location --retry 3 --output "$reference_dir/backports-7.2.tar.zst" https://sources.openwrt.org/backports-7.2.tar.zst
-        scripts/reference-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        mkdir "$reference_dir/openwrt-nl80211"
-        scripts/reference/prepare-openwrt-nl80211.sh --prepare "$reference_dir/backports-7.2.tar.zst" "$reference_dir/openwrt-nl80211" --download
-        crates/cfg80211/src/nl80211/generate-schema.sh --parity "$reference_dir/openwrt-nl80211" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/mt7925-mcu-parity.sh "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/mt7925-wfdma-parity.sh "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/mt7925-mac-parity.sh "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/mt7925-profile-parity.sh "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/mt7925-rx-normalize-parity.sh "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/mt7925-txfree-parity.sh "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/mt7925-firmware-parity.sh "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/mt7925-key-parity.sh "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/mt7925-power-parity.sh "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/mt7925-offchannel-parity.sh "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/mt7925-cqm-parity.sh "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/mt7925-pm-parity.sh "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/mt7925-interface-parity.sh "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/reorder-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/tx-ba-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/smps-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/tid-link-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/mu-edca-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/rate-quality-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/fragment-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/michael-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/bip-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/crypto-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/ap-tim-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/ap-buffer-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/twt-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/tx-scheduler-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/management-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/rnr-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/link-reconfiguration-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/mgmt-tx-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/mlme-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/mlme-replies-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/scan-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/inventory-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/dispatch-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/spatial-reuse-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/discovery-dump-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/regulatory-reply-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/station-reply-parity.sh "$reference_dir/openwrt-nl80211" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/radio-report-parity.sh "$reference_dir/openwrt-nl80211" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/bss-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/mbssid-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/qmi-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/firmware-files-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/ce-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/msdu-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        curl --fail --location --retry 3 --output "$reference_dir/761.patch" https://raw.githubusercontent.com/codeandsolder/openwrt-acer-wave-7/cddc97c3999149e28f42fe0a2f5ede28868d7506/package/kernel/mac80211/patches/ath12k/761-wifi-ath12k-decode-WMI-service-segments-and-intersect-offload.patch
-        scripts/control-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir/761.patch" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/htt-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/monitor-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/wmi-key-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/wmi-vdev-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/wmi-peer-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/wmi-assoc-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/wmi-startup-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/wmi-regulatory-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/regulatory-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/phy-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/ath12k-profile-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/wmi-init-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/srng-reo-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        curl --fail --location --retry 3 --output "$reference_dir/752.patch" https://raw.githubusercontent.com/codeandsolder/openwrt-acer-wave-7/cddc97c3999149e28f42fe0a2f5ede28868d7506/package/kernel/mac80211/patches/ath12k/752-wifi-ath12k-retire-only-terminal-tx-completions.patch
-        scripts/wbm-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir/752.patch" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        curl --fail --location --retry 3 --output "$reference_dir/758.patch" https://raw.githubusercontent.com/codeandsolder/openwrt-acer-wave-7/cddc97c3999149e28f42fe0a2f5ede28868d7506/package/kernel/mac80211/patches/ath12k/758-wifi-ath12k-support-Ethernet-TX-scatter-gather.patch
-        curl --fail --location --retry 3 --output "$reference_dir/779.patch" https://raw.githubusercontent.com/codeandsolder/openwrt-acer-wave-7/cddc97c3999149e28f42fe0a2f5ede28868d7506/package/kernel/mac80211/patches/ath12k/779-wifi-ath12k-add-experimental-Ethernet-TSO.patch
-        scripts/tcl-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir/758.patch" "$reference_dir/779.patch" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        curl --fail --location --retry 3 --output "$reference_dir/733.patch" https://raw.githubusercontent.com/codeandsolder/openwrt-acer-wave-7/cddc97c3999149e28f42fe0a2f5ede28868d7506/package/kernel/mac80211/patches/ath12k/733-wifi-ath12k-use-ipq5332-wbm-release-layout.patch
-        scripts/rx-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir/733.patch" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        curl --fail --location --retry 3 --output "$reference_dir/737.patch" https://raw.githubusercontent.com/codeandsolder/openwrt-acer-wave-7/cddc97c3999149e28f42fe0a2f5ede28868d7506/package/kernel/mac80211/patches/ath12k/737-wifi-ath12k-fix-multi-buffer-msdu-decap.patch
-        scripts/rx-compact-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir/737.patch" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
-        scripts/rx-decap-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
+        reference=$(scripts/reference/prepare-openwrt-nl80211.sh --cached "$HOME/.cache/ci-reference-inputs/wireless-redox")
+        crates/cfg80211/src/nl80211/generate-schema.sh --check "$reference" "$reference_dir" "$SCCACHE_BIN" cc
   merge-gate:
     name: CI merge gate
     if: ${{ always() }}

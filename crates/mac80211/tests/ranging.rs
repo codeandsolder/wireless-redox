@@ -185,6 +185,42 @@ fn legacy_48_bit_rollover_signed_rtt_and_distance() -> Result<()> {
 }
 
 #[test]
+fn signed_distance_is_outward_rounded_over_wide_ranges() -> Result<()> {
+    for ticks in [
+        -1_000_000_000_i64,
+        -1_000_003,
+        -333,
+        -1,
+        0,
+        1,
+        333,
+        1_000_003,
+        1_000_000_000,
+    ] {
+        let (responder, initiator) = if ticks < 0 {
+            (0, ticks.unsigned_abs())
+        } else {
+            (ticks.unsigned_abs(), 0)
+        };
+        let fixture = Fixture::new([0, 0, initiator, responder])?;
+        let exchange = fixture.exchange()?;
+        let measurement = exchange.measure(nz(200_000_000_000))?;
+        assert_eq!(measurement.rtt_ps(), Bounds::point(ticks * 100));
+        let distance = measurement.distance_mm()?;
+        // c * RTT / 2, converted from picoseconds to millimetres.
+        let numerator = i128::from(ticks) * 100 * 299_792_458;
+        let denominator = 2_000_000_000;
+        let lo = numerator.div_euclid(denominator);
+        let hi = lo + i128::from(numerator.rem_euclid(denominator) != 0);
+        assert_eq!(
+            (i128::from(distance.lower()), i128::from(distance.upper())),
+            (lo, hi)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn heterogeneous_clock_rates_and_quantization() -> Result<()> {
     let responder = Counter::new(domain(radio(1), 21, 960_000_000), 32, 0)?;
     let initiator = Counter::new(domain(radio(2), 22, 10_000_000_000), 48, 0)?;
@@ -564,7 +600,7 @@ fn corrected_reports_can_retain_original_different_counter_format() -> Result<()
 }
 
 #[test]
-fn qualcomm_fine_conversion_exhaustive_and_cycle_reciprocal_oracle() -> Result<()> {
+fn qualcomm_fine_and_nominal_cycle_conversion_follow_physical_units() -> Result<()> {
     for raw in i16::MIN..=i16::MAX {
         let observed = qualcomm_fine_reported_ps(raw);
         if raw == i16::MIN {
@@ -593,11 +629,13 @@ fn qualcomm_fine_conversion_exhaustive_and_cycle_reciprocal_oracle() -> Result<(
             rng
         }))
     {
-        // Original stock PD2 reciprocal division sequence, independent
-        // of the Rust direct quotient implementation.
-        let product = u128::from(cycles) * 3_125;
-        let quotient = (product * 0xaaaa_aaaa_aaaa_aaab) >> 65;
-        assert_eq!(u128::from(qualcomm_nominal_ps(cycles)), quotient);
+        // 960 MHz nominal counter: a report is the integer floor in ps.
+        // Check the physical timing inequality rather than reproducing
+        // the stock firmware's reciprocal-multiply instruction sequence.
+        let picoseconds = u128::from(cycles) * 1_000_000_000_000;
+        let reported = u128::from(qualcomm_nominal_ps(cycles));
+        assert!(reported * 960_000_000 <= picoseconds);
+        assert!((reported + 1) * 960_000_000 > picoseconds);
     }
     Ok(())
 }
@@ -667,37 +705,64 @@ fn robust_reference_path_preserves_shared_error_and_rejects_outliers() -> Result
     Ok(())
 }
 
-#[test]
-fn reference_characterization_rejects_recalibration_and_retune() -> Result<()> {
-    let a = Fixture::new([0, 0, 20, 30])?;
-    let mut b = Fixture::new([0, 0, 20, 30])?;
-    b.set_measurement(99);
-    b.id.channel_generation = nz(100);
-    for obs in &mut b.observations {
-        obs.exchange = b.id;
-    }
+fn characterize_pair(a: &Fixture, b: &Fixture) -> Result<Characterization> {
     let ea = a.exchange()?;
     let eb = b.exchange()?;
     let ma = ea.measure(nz(100_000))?;
     let mb = eb.measure(nz(100_000))?;
-    let observations = [
-        ReferenceObservation {
-            measured: &ma,
-            reference: nz(1),
-            reference_rtt_ps: Bounds::point(1_000),
-        },
-        ReferenceObservation {
-            measured: &mb,
-            reference: nz(2),
-            reference_rtt_ps: Bounds::point(1_000),
-        },
-    ];
-    let min = NonZeroUsize::new(2).ok_or(Error::Invalid)?;
-    let mut scratch = [ReferenceScratch::EMPTY; 2];
-    assert_eq!(
-        characterize(&observations, &mut scratch, min, 10, Bounds::point(0)),
-        Err(Error::Identity),
-    );
+    // Different characterized reference paths are allowed when the
+    // radio calibration is identical. Their known RTTs need not match.
+    characterize(
+        &[
+            ReferenceObservation {
+                measured: &ma,
+                reference: nz(1),
+                reference_rtt_ps: Bounds::point(1_000),
+            },
+            ReferenceObservation {
+                measured: &mb,
+                reference: nz(2),
+                reference_rtt_ps: Bounds::point(1_100),
+            },
+        ],
+        &mut [ReferenceScratch::EMPTY; 2],
+        NonZeroUsize::new(2).ok_or(Error::Invalid)?,
+        10,
+        Bounds::point(0),
+    )
+}
+
+#[test]
+fn reference_characterization_rejects_recalibration_and_retune() -> Result<()> {
+    let a = Fixture::new([0, 0, 20, 30])?;
+    let mut b = Fixture::new([0, 0, 20, 31])?;
+    b.set_measurement(99);
+    let valid = characterize_pair(&a, &b)?;
+    assert_eq!(valid.inliers, 2);
+    assert_eq!(valid.bias_ps, Bounds::point(0));
+    // Both timestamps of the remote radio are independently qualified
+    // under the new calibration; the exchange is valid, but pooling isn't.
+    for i in [0, 3] {
+        b.set_key(
+            i,
+            CalibrationKey {
+                generation: nz(101),
+                ..b.keys[i]
+            },
+        );
+    }
+    assert!(b.exchange().is_ok());
+    assert_eq!(characterize_pair(&a, &b), Err(Error::Identity));
+    for i in [0, 3] {
+        b.set_key(i, a.keys[i]);
+    }
+    assert_eq!(characterize_pair(&a, &b)?, valid);
+    b.id.channel_generation = nz(100);
+    for obs in &mut b.observations {
+        obs.exchange = b.id;
+    }
+    assert!(b.exchange().is_ok());
+    assert_eq!(characterize_pair(&a, &b), Err(Error::Identity));
     Ok(())
 }
 

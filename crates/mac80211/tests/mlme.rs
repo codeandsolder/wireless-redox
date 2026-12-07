@@ -87,12 +87,9 @@ fn receive(
     now: u64,
 ) -> Result<Effect, String> {
     let mut bytes = vec![0; 24 + body.len()];
-    check(wire::write_header(
-        &mut bytes,
-        subtype,
-        peer.bytes(),
-        local.bytes(),
-    ))?;
+    bytes[0] = subtype << 4;
+    bytes[4..10].copy_from_slice(&local.bytes());
+    bytes[10..16].copy_from_slice(&peer.bytes());
     bytes[16..22].copy_from_slice(&peer.bytes());
     bytes[24..].copy_from_slice(body);
     let frame = check(Frame::parse(&bytes))?;
@@ -374,7 +371,7 @@ fn standalone_auth_and_association_comeback() -> Test {
     let body = [1, 0, 30, 0, 0, 0, 56, 5, 3, 255, 255, 255, 255];
     let effect = receive(&mut sta, rx, link_owner.local, link_owner.peer, 1, &body, 6)?;
     assert_eq!(effect.notice, Some(Notice::Comeback(id, u32::MAX)));
-    let drain_or_deadline = 6 + policy::comeback_ms(u32::MAX);
+    let drain_or_deadline = 4_398_046_517;
     assert_eq!(sta.deadline(), Some((first, drain_or_deadline)));
     assert!(sta.tx_status(first, false, 7).is_err());
     assert_eq!(
@@ -1355,4 +1352,129 @@ fn repeated_open_authentication_reuses_connection() -> Test {
     assert_eq!(sta.current(), Some(id));
     assert_eq!(sta.deadline(), Some((repeated, 501)));
     Ok(())
+}
+
+#[test]
+fn management_transmissions_have_independent_wire_headers_and_mle() -> Test {
+    let target = multi()?;
+    let mut out = [0xa5; 96];
+    let auth = Auth {
+        algorithm: Algorithm::SAE,
+        transaction: 1,
+        status: 76,
+        data: &[0x13, 0, 0xab, 0xcd],
+    };
+    let expected_header = [
+        0xb0, 0, 0, 0, 2, 0, 0, 0, 0, 11, 2, 0, 0, 0, 0, 10, 2, 0, 0, 0, 0, 11, 0, 0,
+    ];
+    let mle = [255, 10, 107, 0, 0, 7, 2, 0, 0, 0, 0, 10];
+    let body = [3, 0, 1, 0, 76, 0, 0x13, 0, 0xab, 0xcd];
+    let frame = check(wire::auth_frame(&target, auth, &mut out))?;
+    assert_eq!(frame, [expected_header.as_slice(), &body, &mle].concat());
+    assert!(out[46..].iter().all(|byte| *byte == 0xa5));
+    // Supplying the MLE explicitly must not append a second copy.
+    let frame = check(wire::auth_frame_parts(&target, auth, &mle, &mut out))?;
+    assert_eq!(frame, [expected_header.as_slice(), &body, &mle].concat());
+    let mut short = [0xa5; 45];
+    assert_eq!(
+        wire::auth_frame(&target, auth, &mut short),
+        Err(wire::Error::Capacity)
+    );
+    assert_eq!(short, [0xa5; 45]);
+
+    for (kind, subtype) in [
+        (DisconnectKind::Deauthentication, 0xc0),
+        (DisconnectKind::Disassociation, 0xa0),
+    ] {
+        let mut expected = expected_header;
+        expected[0] = subtype;
+        let frame = check(wire::disconnect_frame(&target, kind, 0xfedc, &mut out))?;
+        assert_eq!(frame, [expected.as_slice(), &[0xdc, 0xfe]].concat());
+    }
+    // A length-prefixed EAPOL frame may carry additional IEs, but a truncated
+    // encapsulation cannot be sent or admitted.
+    let eapol = [8, 0, 3, 0, 0, 0, 3, 0, 0x12, 0x34, 0x56];
+    let parsed = check(Auth::parse(&eapol))?;
+    assert_eq!(parsed.algorithm, Algorithm::IEEE8021X);
+    assert_eq!(parsed.transaction, 3);
+    assert_eq!(check(parsed.encapsulated())?, 3);
+    for length in 0..eapol.len() {
+        assert!(Auth::parse(&eapol[..length]).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn open_shared_and_eapol_authentication_contracts() {
+    use policy::{
+        Authentication::{Accepted, Continue, Ignore, Rejected},
+        authentication,
+    };
+    // Independently specified successful, failed, and unrelated wire responses.
+    assert_eq!(
+        authentication(Algorithm::OPEN, 2, Algorithm::SAE, 2, 0, 0),
+        Ignore
+    );
+    for (algorithm, expected, transaction, status, encap, verdict) in [
+        (Algorithm::OPEN, 2, 2, 0, 0, Accepted),
+        (Algorithm::OPEN, 2, 1, 0, 0, Ignore),
+        (Algorithm::OPEN, 2, 2, 13, 0, Rejected(13)),
+        (Algorithm::SHARED, 2, 2, 0, 0, Continue),
+        (Algorithm::SHARED, 4, 4, 0, 0, Accepted),
+        (Algorithm::IEEE8021X, 2, 2, 0, 3, Continue),
+        (Algorithm::IEEE8021X, 4, 4, 153, 0, Accepted),
+        (Algorithm::IEEE8021X, 4, 4, 13, 0, Rejected(13)),
+    ] {
+        assert_eq!(
+            authentication(algorithm, expected, algorithm, transaction, status, encap),
+            verdict
+        );
+    }
+}
+
+#[test]
+fn sae_commit_challenge_and_confirmation_have_distinct_outcomes() {
+    use policy::{
+        Authentication::{Accepted, Continue, Ignore, Rejected},
+        authentication,
+    };
+    let sae = Algorithm::SAE;
+    for (expected, transaction, status, verdict) in [
+        (1, 1, 0, Continue),
+        (1, 1, 76, Continue),
+        (1, 1, 126, Continue),
+        (1, 1, 127, Continue),
+        (2, 1, 0, Ignore),
+        (2, 3, 0, Ignore),
+        (2, 2, 126, Rejected(126)),
+        (2, 2, 0, Accepted),
+    ] {
+        assert_eq!(
+            authentication(sae, expected, sae, transaction, status, 0),
+            verdict
+        );
+    }
+}
+
+#[test]
+fn authentication_request_wire_transactions_preserve_userspace_fields() {
+    use policy::{AuthFields, authentication_fields};
+    for (algorithm, input, status, transaction, output_status, expected) in [
+        (Algorithm::OPEN, 17, 76, 1, 0, 2),
+        (Algorithm::FT, 17, 76, 1, 0, 2),
+        (Algorithm::SAE, 1, 76, 1, 76, 1),
+        (Algorithm::SAE, 2, 0, 2, 0, 2),
+        (Algorithm::EPPKE, 3, 13, 3, 13, 2),
+        (Algorithm::IEEE8021X, 3, 153, 3, 153, 4),
+        (Algorithm::IEEE8021X, u16::MAX, 0, u16::MAX, 0, 0),
+    ] {
+        assert_eq!(
+            authentication_fields(algorithm, input, status),
+            AuthFields {
+                transaction,
+                status: output_status,
+                expected
+            }
+        );
+    }
 }

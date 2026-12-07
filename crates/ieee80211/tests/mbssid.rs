@@ -323,3 +323,66 @@ fn malformed_following_element_does_not_invalidate_complete_profile() -> TestRes
     assert!(profiles.next().is_none());
     Ok(())
 }
+
+#[test]
+fn profile_exclusions_distinguish_standard_and_extended_element_namespaces() -> TestResult {
+    // Standard ID 35 and extension ID 35 occupy different namespaces;
+    // excluding one must not discard the other. The explicitly supplied
+    // profile IE remains present even when the parent version is excluded.
+    let mut ies = vec![0, 2, b't', b'x', 35, 1, 0x11, 255, 2, 35, 0x22, 48, 1, 0x33];
+    let mut child = profile(1, b"p")?;
+    tlv(&mut child, 255, &[56, 1, 35, 1, 35])?;
+    tlv(&mut child, 255, &[35, 0x44])?;
+    mbssid(&mut ies, 2, &[&child])?;
+    let bytes = frame(&ies, false);
+    let source = check(Observation::parse(&bytes))?;
+    let candidate = check(
+        Profiles::new(source, Support::Enabled)
+            .next()
+            .ok_or("profile")?,
+    )?;
+    // The independently specified reconstructed payload has exactly 13 octets:
+    // SSID, child's HE extension, inherited RSN, and MBSSID index.
+    let expected = [0, 1, b'p', 255, 2, 35, 0x44, 48, 1, 0x33, 85, 1, 1];
+    let mut scratch = [0; 128];
+    let mut short = [0x55; 12];
+    assert_eq!(
+        candidate.materialize(&mut scratch, &mut short).err(),
+        Some(Error::Capacity)
+    );
+    assert_eq!(short, [0x55; 12]);
+    let mut exact = [0x55; 13];
+    let derived = check(candidate.materialize(&mut scratch, &mut exact))?;
+    assert_eq!(derived.ies, &expected);
+    assert_eq!(derived.ssid, Ssid::Named(b"p"));
+    assert_eq!(source.ies, &ies);
+    Ok(())
+}
+
+#[test]
+fn excluding_one_namespace_leaves_the_other_untouched() -> TestResult {
+    let cases: [(&[u8], &[u8]); 2] = [
+        (&[56, 1, 35, 0], &[0, 1, b'p', 255, 2, 35, 0x22, 85, 1, 1]),
+        (&[56, 0, 1, 35], &[0, 1, b'p', 35, 1, 0x11, 85, 1, 1]),
+    ];
+    for (noninheritance, expected) in cases {
+        let mut ies = vec![0, 2, b't', b'x', 35, 1, 0x11, 255, 2, 35, 0x22];
+        let mut child = profile(1, b"p")?;
+        tlv(&mut child, 255, noninheritance)?;
+        mbssid(&mut ies, 2, &[&child])?;
+        let bytes = frame(&ies, false);
+        let source = check(Observation::parse(&bytes))?;
+        let candidate = check(
+            Profiles::new(source, Support::Enabled)
+                .next()
+                .ok_or("profile")?,
+        )?;
+        let mut scratch = [0; 128];
+        let mut output = [0; 128];
+        assert_eq!(
+            check(candidate.materialize(&mut scratch, &mut output))?.ies,
+            expected
+        );
+    }
+    Ok(())
+}

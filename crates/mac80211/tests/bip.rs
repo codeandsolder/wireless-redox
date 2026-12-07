@@ -24,8 +24,17 @@ fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
 fn pn(number: u64) -> Result<PacketNumber, String> {
     PacketNumber::new(number).ok_or_else(|| "IPN".to_owned())
 }
+// Independently specified suite geometry, including the truncated CMAC-128 tag.
+const fn suite(algorithm: BipAlgorithm) -> (usize, usize, bool) {
+    match algorithm {
+        BipAlgorithm::Cmac128 => (16, 8, false),
+        BipAlgorithm::Cmac256 => (32, 16, false),
+        BipAlgorithm::Gmac128 => (16, 16, true),
+        BipAlgorithm::Gmac256 => (32, 16, true),
+    }
+}
 fn material(algorithm: BipAlgorithm) -> Vec<u8> {
-    (0u8..32).take(algorithm.key_bytes()).collect()
+    (0u8..32).take(suite(algorithm).0).collect()
 }
 fn install(
     keys: &mut BipKeys<Vec<u8>>,
@@ -96,9 +105,10 @@ impl Crypto<Vec<u8>> for Known {
         } else {
             expected.extend_from_slice(&bytes[24..length]);
         }
+        let (_, mic_bytes, gmac) = suite(algorithm);
         expected.extend_from_slice(&[
             76,
-            if algorithm.mic_bytes() == 8 { 16 } else { 24 },
+            if mic_bytes == 8 { 16 } else { 24 },
             if self.beacon { 6 } else { 4 },
             0,
             6,
@@ -108,16 +118,14 @@ impl Crypto<Vec<u8>> for Known {
             2,
             1,
         ]);
-        expected.resize(expected.len() + algorithm.mic_bytes(), 0);
+        expected.resize(expected.len() + mic_bytes, 0);
         let actual: Vec<_> = input.spans().into_iter().flatten().copied().collect();
         if actual != expected {
             return Err("authenticated transcript differs".into());
         }
         assert_eq!(
             input.nonce,
-            algorithm
-                .gmac()
-                .then_some([2, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 6])
+            gmac.then_some([2, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 6])
         );
         // OpenSSL 3 CMAC/GMAC known-answer tags for the independent transcript.
         let tag: u128 = match (algorithm, self.beacon) {
@@ -142,6 +150,15 @@ fn all_four_suites_and_both_key_classes_authenticate_exact_transcripts() -> Test
         BipAlgorithm::Gmac128,
         BipAlgorithm::Gmac256,
     ] {
+        let (key_bytes, mic_bytes, gmac) = suite(algorithm);
+        assert_eq!(
+            (
+                algorithm.key_bytes(),
+                algorithm.mic_bytes(),
+                algorithm.gmac()
+            ),
+            (key_bytes, mic_bytes, gmac)
+        );
         for beacon in [false, true] {
             let index = if beacon { 6 } else { 4 };
             let mut tx = check(BipKeys::new_management(SCOPE, false))?;
@@ -163,13 +180,27 @@ fn all_four_suites_and_both_key_classes_authenticate_exact_transcripts() -> Test
                 length,
                 &mut crypto,
             ))?;
-            assert_eq!(total, length + 10 + algorithm.mic_bytes());
-            assert_eq!(&bytes[length + 4..length + 10], &[6, 5, 4, 3, 2, 1]);
+            assert_eq!(total, length + 10 + mic_bytes);
+            assert_eq!(
+                &bytes[length..length + 10],
+                &[
+                    76,
+                    if mic_bytes == 8 { 16 } else { 24 },
+                    index,
+                    0,
+                    6,
+                    5,
+                    4,
+                    3,
+                    2,
+                    1
+                ]
+            );
             bytes[1] ^= 0x38; // authenticated FC masks retry/power management/more data
             if beacon {
                 bytes[24..32].fill(0x99);
             }
-            for i in [total - algorithm.mic_bytes(), total - 1] {
+            for i in [total - mic_bytes, total - 1] {
                 let mut tampered = bytes;
                 tampered[i] ^= 1;
                 assert_eq!(
@@ -196,11 +227,13 @@ fn all_four_suites_and_both_key_classes_authenticate_exact_transcripts() -> Test
                 check(rx.floor(receive, Traffic::Management))?,
                 Some(pn(IPN)?)
             );
+            let authenticated_calls = crypto.calls;
             assert_eq!(
                 bip::verify(&mut rx, BINDING, &bytes[..total], &mut crypto).err(),
                 Some(Error::Key(wireless_mac80211::rx_security::Error::Replay))
             );
-            assert_eq!(crypto.calls, 5);
+            // Replayed frames must not reach the cipher provider.
+            assert_eq!(crypto.calls, authenticated_calls);
         }
     }
     Ok(())

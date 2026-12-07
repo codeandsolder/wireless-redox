@@ -95,18 +95,35 @@ fn start_request(target: Target, head: &[u8], channel: rf::ChannelDef) -> ap::St
 fn spatial_reuse_control() -> Test<wireless_cfg80211::spatial_reuse::ControlConfig> {
     use wireless_cfg80211::{
         nl80211::{
-            Attributes,
-            decoder::{Features, INDEX_LEN, NESTED, RequestHeader},
+            decoder::{Features, INDEX_LEN, RequestHeader},
             uapi as u,
         },
         spatial_reuse::ControlConfig,
     };
-    let mut wire = [0; 16];
-    wire[0] = u::NL80211_CMD_START_AP;
-    wire[1] = 1;
-    let mut nested = [0; 8];
-    check(Attributes::new(&mut nested).u8(u::NL80211_HE_OBSS_PD_ATTR_SR_CTRL, 0))?;
-    check(Attributes::new(&mut wire[4..]).push(u::NL80211_ATTR_HE_OBSS_PD | NESTED, &nested))?;
+    // Generic netlink command/version, then a 12-byte nested HE_OBSS_PD
+    // attribute containing a 5-byte SR_CTRL attribute and alignment padding.
+    let mut wire = [
+        u::NL80211_CMD_START_AP,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    wire[4..6].copy_from_slice(&12_u16.to_ne_bytes());
+    wire[6..8].copy_from_slice(&0x8117_u16.to_ne_bytes());
+    wire[8..10].copy_from_slice(&5_u16.to_ne_bytes());
+    wire[10..12].copy_from_slice(&6_u16.to_ne_bytes());
     let mut index = [0; INDEX_LEN];
     let request = check(RequestHeader::parse(&wire, 1, Features::default()))?;
     let request = check(request.validate(&mut index))?;

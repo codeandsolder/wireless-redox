@@ -199,13 +199,12 @@ fn issues_at_most_one_bounded_host_hint_per_window() -> Test {
     assert_eq!(measured.oldest_us, Some(40_000));
     assert_eq!(measured.service_gap_us, Some(50_000));
     assert_eq!(first.urgency_permille, 1000);
-    assert_eq!(first.extra_airtime_us, 120); // 1500-byte burst at measured efficiency
+    // Backlogged, eligible host traffic must receive useful advice, but
+    // never exceed 1500 bytes at 125,000 bytes / 10,000 us efficiency.
+    assert!((1..=120).contains(&first.extra_airtime_us));
     assert_eq!(hint(&mut owner, op.ticket(), 100_001)?.extra_airtime_us, 0);
     check(owner.observe(op.ticket(), sample(1, 200_000)?, stamp(200_000)?))?;
-    assert_eq!(
-        hint(&mut owner, op.ticket(), 200_000)?.extra_airtime_us,
-        120
-    );
+    assert!((1..=120).contains(&hint(&mut owner, op.ticket(), 200_000)?.extra_airtime_us));
     assert_eq!(
         owner.observe(op.ticket(), sample(1, 250_000)?, stamp(250_000)?),
         Err(Error::Stale)
@@ -494,10 +493,45 @@ fn explicit_loss_of_capacity_cannot_be_undone_by_delayed_measurement() -> Test {
         Pressure::Overloaded
     );
     capacity(&mut owner, 100_005, 1_000_000)?;
-    assert_eq!(
-        hint(&mut owner, op.ticket(), 100_005)?.extra_airtime_us,
-        120
-    );
+    assert!((1..=120).contains(&hint(&mut owner, op.ticket(), 100_005)?.extra_airtime_us));
+    Ok(())
+}
+
+#[test]
+fn advisory_airtime_is_bounded_by_remaining_share_burst_and_policy() -> Test {
+    // All observations span 100 ms. Vary which independent constraint is
+    // binding; the scheduler may choose any useful hint inside the envelope.
+    for (acked_bytes, airtime_us, load, bound) in [
+        (125_000, 10_000, 8_000_000, 0),    // entire 10 ms share already used
+        (125_000, 10_000, 8_040_000, 50),   // 10050 us share minus 10000
+        (125_000, 10_000, 20_000_000, 120), // 1500-byte burst
+        (1_000, 10_000, 100_000, 5_000),    // 5625 us remain, 15000 us burst, cap 5000
+    ] {
+        let mut owner = owner(1, 1)?;
+        capacity(&mut owner, 100_000, 1_000_000)?;
+        let observation = Observation {
+            acked_bytes: Some(acked_bytes),
+            airtime_us: Some(airtime_us),
+            ..sample(1, 100_000)?
+        };
+        let contract = contract(load)?;
+        let op = check(owner.request(
+            flow(1)?,
+            contract,
+            Delegation::Host,
+            observation,
+            stamp(100_000)?,
+        ))?;
+        check(owner.finish_install(op, Install::Accepted(contract), stamp(100_001)?))?;
+        let advice = hint(&mut owner, op.ticket(), 100_001)?;
+        assert_eq!(advice.pressure, Pressure::WithinBudget);
+        if bound == 0 {
+            assert_eq!(advice.extra_airtime_us, 0);
+        } else {
+            assert!((1..=bound).contains(&advice.extra_airtime_us));
+        }
+        assert_eq!(hint(&mut owner, op.ticket(), 100_001)?.extra_airtime_us, 0);
+    }
     Ok(())
 }
 

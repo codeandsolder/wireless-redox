@@ -74,8 +74,11 @@ fn vht_fixture_crosses_every_possible_segment_boundary() -> Result<()> {
     let Frame::Segment { control, payload } = Control::decode(Format::Vht, &bytes)? else {
         return Err(Error::Invalid);
     };
+    assert_eq!(payload, &bytes[3..]);
+    assert_eq!(control.profile().columns(), 1);
+    assert_eq!(control.profile().rows(), 2);
     let g = Geometry::from_control(control.profile())?;
-    assert_eq!(g, geometry()?);
+    assert_eq!(g.profile(), Profile::new(spec())?);
     assert_eq!(g.matrices(), 16);
     assert_eq!(g.len(), 13);
     assert!(control.first());
@@ -757,10 +760,34 @@ fn eht_control_mu_angles_and_delta_snr() -> Result<()> {
     assert_eq!(g.matrices(), 66);
     assert_eq!(g.snr_tones(), 66);
     assert_eq!(g.len(), 2 + 66 * 6 + 66);
-    let mut payload = vec![0xff; g.len()];
-    payload[0] = 0x7f;
-    payload[1] = 0x80;
-    payload[2 + 66 * 6] = 0x78;
+    // Nonuniform 48-bit matrices: every angle slot, row, column and
+    // matrix has distinguishable data, including across segment boundaries.
+    let order = [
+        (AngleKind::Phi, 1, 1, 9),
+        (AngleKind::Phi, 2, 1, 9),
+        (AngleKind::Psi, 2, 1, 7),
+        (AngleKind::Psi, 3, 1, 7),
+        (AngleKind::Phi, 2, 2, 9),
+        (AngleKind::Psi, 3, 2, 7),
+    ];
+    let value = |matrix: usize, ordinal: usize, width: u32| -> Result<u16> {
+        u16::try_from((matrix * 11 + ordinal * 37 + 3) & ((1 << width) - 1))
+            .map_err(|_| Error::Invalid)
+    };
+    let mut payload = vec![0x7f, 0x80];
+    for matrix in 0..66 {
+        let mut word = 0_u64;
+        let mut shift = 0;
+        for (ordinal, (_, _, _, width)) in order.into_iter().enumerate() {
+            word |= u64::from(value(matrix, ordinal, width)?) << shift;
+            shift += width;
+        }
+        payload.extend(&word.to_le_bytes()[..6]);
+    }
+    for tone in 0_u8..66 {
+        payload.push((tone & 15) | (((tone + 7) & 15) << 4));
+    }
+    assert_eq!(payload.len(), 464);
     let mut parts = [&[][..]; SEGMENTS];
     // Multiple boundaries within a matrix and at the exclusive SNR field.
     let boundaries = [0, 1, 3, 5, 23, 71, 2 + 66 * 6, 2 + 66 * 6 + 1, g.len()];
@@ -770,31 +797,37 @@ fn eht_control_mu_angles_and_delta_snr() -> Result<()> {
     let report = Report::new(g, parts)?;
     assert_eq!(report.average_snr_qdb(0), Some(215));
     assert_eq!(report.average_snr_qdb(1), Some(-40));
-    let order = [
-        (AngleKind::Phi, 1, 1, 511),
-        (AngleKind::Phi, 2, 1, 511),
-        (AngleKind::Psi, 2, 1, 127),
-        (AngleKind::Psi, 3, 1, 127),
-        (AngleKind::Phi, 2, 2, 511),
-        (AngleKind::Psi, 3, 2, 127),
-    ];
     for matrix in 0..66 {
-        for (index, (kind, row, column, value)) in order.into_iter().enumerate() {
+        for (index, (kind, row, column, width)) in order.into_iter().enumerate() {
             assert_eq!(
                 report.angle(matrix, index),
                 Some(Angle {
                     kind,
                     row,
                     column,
-                    value
+                    value: value(matrix, index, width)?
                 })
             );
         }
     }
-    assert_eq!(report.delta_snr_db(0, 0), Some(-8));
-    assert_eq!(report.delta_snr_db(0, 1), Some(7));
-    assert_eq!(report.delta_snr_db(1, 0), Some(-1));
+    let signed = |n: u8| {
+        i8::try_from(n & 15)
+            .map(|v| if v >= 8 { v - 16 } else { v })
+            .map_err(|_| Error::Invalid)
+    };
+    for tone in 0_u8..66 {
+        assert_eq!(
+            report.delta_snr_db(usize::from(tone), 0),
+            Some(signed(tone)?)
+        );
+        assert_eq!(
+            report.delta_snr_db(usize::from(tone), 1),
+            Some(signed(tone + 7)?)
+        );
+    }
     assert_eq!(report.delta_snr_db(66, 0), None);
+    assert_eq!(report.angle(66, 0), None);
+    assert_eq!(report.angle(0, 6), None);
     Ok(())
 }
 

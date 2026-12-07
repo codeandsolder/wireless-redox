@@ -139,3 +139,64 @@ fn netdev_down_detaches_host_without_releasing_native_producer() -> Result<(), E
     }
     Ok(())
 }
+
+#[test]
+fn owned_scan_request_and_producer_payload_retire_exactly_once() -> Result<(), Error> {
+    use std::{cell::Cell, rc::Rc};
+    use wireless_cfg80211::scan::Producer;
+    #[derive(Debug)]
+    struct Payload {
+        id: u8,
+        drops: Rc<Cell<usize>>,
+    }
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+        }
+    }
+    let request_drops = Rc::new(Cell::new(0));
+    let work_drops = Rc::new(Cell::new(0));
+    let mut lane = Owner::new(NonZeroU64::MIN);
+    let mut producer = Producer::new();
+    let ticket = lane
+        .begin(
+            1,
+            Payload {
+                id: 1,
+                drops: Rc::clone(&request_drops),
+            },
+        )
+        .map_err(|(error, _)| error)?;
+    producer
+        .submit(
+            ticket,
+            Payload {
+                id: 2,
+                drops: Rc::clone(&work_drops),
+            },
+        )
+        .map_err(|(error, _)| error)?;
+    let input = producer.take(ticket).ok_or(Error::Stale)?;
+    assert_eq!(input.id, 2);
+    assert_eq!(lane.request(ticket).map(|p| p.id), Some(1));
+    assert_eq!(request_drops.get(), 0);
+    assert_eq!(work_drops.get(), 0);
+    let (detached, completion) = lane.detach_interface(1).ok_or(Error::Stale)?;
+    assert_eq!(detached, ticket);
+    assert!(completion.aborted);
+    assert_eq!(completion.request.id, 1);
+    assert_eq!(request_drops.get(), 0);
+    assert!(producer.abort(detached));
+    drop(completion);
+    assert_eq!(request_drops.get(), 1);
+    assert_eq!(work_drops.get(), 0);
+    assert_eq!(producer.active(), Some(ticket));
+    assert!(matches!(lane.complete(ticket, false), Err(Error::Stale)));
+    assert!(producer.finish(ticket, false)?);
+    drop(input);
+    assert_eq!(work_drops.get(), 1);
+    assert!(matches!(producer.finish(ticket, false), Err(Error::Stale)));
+    assert_eq!(request_drops.get(), 1);
+    assert_eq!(work_drops.get(), 1);
+    Ok(())
+}

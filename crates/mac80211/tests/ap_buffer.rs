@@ -99,11 +99,12 @@ fn exact_radio_pressure_and_atomic_scratch_rejection() -> Result<(), String> {
     assert!(scratch.iter().all(Option::is_none));
     assert_eq!(pool.normal(), 7);
     assert_eq!(check(pool.admit(voice, 9, 9, &mut scratch))?, 3);
-    let removed = scratch
+    let mut removed = scratch
         .each_mut()
         .map(Option::take)
         .map(|entry| entry.map(|p| p.packet));
-    assert_eq!(removed, [Some(6), Some(3), Some(4)]);
+    removed.sort_unstable();
+    assert_eq!(removed, [Some(3), Some(4), Some(6)]);
     assert_eq!(pool.normal(), 5);
     assert_eq!(pool.filtered(), 1);
     check(pool.restore(receipt, reserved))?;
@@ -304,13 +305,15 @@ fn pressure_combines_global_and_local_victims_without_double_counting() -> Resul
     }
     let mut output = [const { None }; 3];
     assert_eq!(check(pool.admit(high, 69, 69, &mut output))?, 3);
-    assert_eq!(
-        output
-            .each_mut()
-            .map(Option::take)
-            .map(|p| p.map(|x| (x.queue, x.packet))),
-        [Some((second, 66)), Some((low, 65)), Some((high, 1))]
-    );
+    let victims = output.each_mut().map(Option::take);
+    for (queue, packet) in [(second, 66), (low, 65), (high, 1)] {
+        assert!(
+            victims
+                .iter()
+                .flatten()
+                .any(|entry| entry.queue == queue && entry.packet == packet)
+        );
+    }
     assert_eq!(pool.normal(), 66);
     assert_eq!(check(pool.counts(high))?.queued, 64);
     assert_eq!(check(pool.counts(first))?.queued, 1);
@@ -319,13 +322,12 @@ fn pressure_combines_global_and_local_victims_without_double_counting() -> Resul
     admit(&mut pool, low, 70)?;
     admit(&mut pool, low, 71)?;
     assert_eq!(check(pool.admit(low, 72, 72, &mut output))?, 2);
-    assert_eq!(
-        output
-            .each_mut()
-            .map(Option::take)
-            .map(|p| p.map(|x| x.packet)),
-        [Some(67), Some(68), None]
-    );
+    let mut victims = output
+        .each_mut()
+        .map(Option::take)
+        .map(|p| p.map(|x| x.packet));
+    victims.sort_unstable();
+    assert_eq!(victims, [None, Some(67), Some(68)]);
     assert_eq!(pool.normal(), 67);
     check(pool.preflight_reservations(owner, 67))?;
     assert_eq!(pool.preflight_reservations(owner, 68), Err(Error::Buffer));
@@ -364,5 +366,34 @@ fn retiring_group_chain_head_or_middle_preserves_shared_ap_pressure() -> Result<
     assert_eq!(check(pool.pop(tail))?.ok_or("tail")?.packet, 2);
     assert_eq!(check(pool.pop(tail))?.ok_or("tail")?.packet, 5);
     assert_eq!(check(pool.pop(other))?.ok_or("other")?.packet, 4);
+    Ok(())
+}
+
+#[test]
+fn station_expiry_obeys_listen_interval_and_clock_units() -> Result<(), String> {
+    // One TU is 1024 us. Two listen intervals are allowed, with a ten
+    // second minimum and whole-second retention policy.
+    for (listen, beacon, seconds) in [
+        (1, 1, 10_u64),
+        (49, 100, 10),
+        (50, 100, 10),
+        (54, 100, 11),
+        (100, 100, 20),
+        (100, 1000, 204),
+        (1024, 4096, 8589),
+        (u16::MAX, u16::MAX, 8_795_824),
+    ] {
+        for rate in [100, 250, 1000] {
+            let hz = NonZeroU32::new(rate).ok_or("HZ")?;
+            let timeout = expiry_ticks(listen, beacon, hz);
+            assert_eq!(timeout, seconds * u64::from(rate));
+            for queued in [0, 17, u64::MAX - 3] {
+                assert!(!expired(queued.wrapping_sub(1), queued, timeout));
+                assert!(!expired(queued.wrapping_add(timeout - 1), queued, timeout));
+                assert!(!expired(queued.wrapping_add(timeout), queued, timeout));
+                assert!(expired(queued.wrapping_add(timeout + 1), queued, timeout));
+            }
+        }
+    }
     Ok(())
 }

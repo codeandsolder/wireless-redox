@@ -363,3 +363,77 @@ fn complete_receive_needs_no_split_owner_and_replaces_stale_partial()
     assert_eq!(events[1], delivered(102, &[2], Delivery::Deferred));
     Ok(())
 }
+
+#[test]
+fn repeated_serial_wrap_with_lost_heads_preserves_delivery_and_ownership()
+-> Result<(), ConfigurationError> {
+    // Sender sequence numbers and payload IDs are derived from a fixed
+    // transmission schedule, never from the receive window under test.
+    for width in [3u16, 5, 17, 64, 257, 1024] {
+        let mut rx = window(width, Start::Negotiated(seq(4090)))?;
+        let mut random = 0x7e35_4a21u32;
+        let width32 = u32::from(width);
+        let wire = |absolute: u32| (absolute & 4095).to_le_bytes();
+        let number = |absolute| {
+            let bytes = wire(absolute);
+            u16::from_le_bytes([bytes[0], bytes[1]])
+        };
+        for block in 0..=12_288 / width32 {
+            let base = 4090 + block * width32;
+            let now = u64::from(block) * 200;
+            let mut offsets: Vec<u32> = (1..width32).collect();
+            for index in (1..offsets.len()).rev() {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let other = random as usize % (index + 1);
+                offsets.swap(index, other);
+            }
+            for offset in offsets {
+                let absolute = base + offset;
+                assert_eq!(input(&mut rx, number(absolute), absolute, false, now), []);
+                let duplicate = absolute | 0x8000_0000;
+                assert_eq!(
+                    input(&mut rx, number(absolute), duplicate, false, now),
+                    [discarded(
+                        number(absolute),
+                        &[duplicate],
+                        Discard::Duplicate
+                    )]
+                );
+            }
+            let mut events = Vec::new();
+            let first = match block % 3 {
+                0 => {
+                    events = input(&mut rx, number(base), base, false, now);
+                    base
+                }
+                1 => {
+                    rx.release(now + 100, |event| events.push(event));
+                    assert_eq!(events, []);
+                    rx.release(now + 101, |event| events.push(event));
+                    base + 1
+                }
+                _ => {
+                    rx.bar(seq(number(base + width32)), |event| events.push(event));
+                    base + 1
+                }
+            };
+            assert_eq!(events.len(), (base + width32 - first) as usize);
+            for (absolute, event) in (first..base + width32).zip(events) {
+                assert!(matches!(event, Event::Deliver { sequence, packet, .. }
+                    if sequence.get() == number(absolute) && packet.0 == [absolute]));
+            }
+            let late = base | 0x4000_0000;
+            assert_eq!(
+                input(&mut rx, number(base), late, false, now + 102),
+                [discarded(number(base), &[late], Discard::OldSequence)]
+            );
+            assert_eq!(rx.head(), Some(seq(number(base + width32))));
+            assert_eq!(rx.buffered(), 0);
+            assert_eq!(rx.deadline(), None);
+        }
+        let mut retired = Vec::new();
+        drop(rx.teardown(|event| retired.push(event)));
+        assert_eq!(retired, []);
+    }
+    Ok(())
+}

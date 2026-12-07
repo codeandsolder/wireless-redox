@@ -1,5 +1,7 @@
 # Reference and provenance
 
+**Historical research evidence:** the differential comparison harnesses below describe previous investigation, not current validation requirements. Routine CI tests independent observable behavior and verifies the generated nl80211 UAPI schema; it does not run legacy-library comparison scripts. Obsolete harnesses are being removed. Preserve source attribution and independently supported technical findings.
+
 Initial reference: OpenWrt wireless backports 7.2 at codeandsolder/openwrt-acer-wave-7
 commit cddc97c3999149e28f42fe0a2f5ede28868d7506 (Linux base 6.18.64).
 
@@ -40,7 +42,7 @@ reorder functions from the pinned backports archive's
 `net/mac80211/rx.c` using a small userspace packet-queue and timer harness.
 It compares the receive head, complete MPDU count, delivery order/path,
 and discarded packet ownership after each of 67,668 trace operations.
-All differential checks run in shared CI using its configured sccache compiler.
+These differential checks formerly ran in shared CI; they have been retired as gates.
 
 The randomized C comparison uses power-of-two windows and excludes the
 ambiguous half-range. Additional Rust tests cover all 1–1024 window sizes,
@@ -1278,15 +1280,11 @@ are not advertised. The 2.4 GHz HE PPE uses two RU groups at 40 MHz,
 5/6 GHz four at 160 MHz; narrower profiles generate the exact bit-packed
 subset rather than copying the full-width record.
 
-`scripts/mt7925-profile-parity.sh` hash-checks and extracts the original
-C inventory and fixed-rate/PPE helpers. It compares all 101 primary
-channels (frequency and power), 12 rates, 12 programmed fixed-rate
-slots and 12 stock-width PPE records. Rust tests additionally exercise
-896 width/stream combinations, all 16 directional coding bitmaps,
-qualified roles and mode absence, and the actual firmware-backed
-regulatory transition/permission matrix. The C harness suppresses the
-original signed/unsigned loop comparison warning only; it does not edit
-the extracted functions.
+Native profile tests assert primary-channel raster, exact rate units, width
+and stream combinations, directional coding, qualified roles and mode
+absence, and the firmware-backed regulatory transition/permission matrix.
+The legacy executable comparison is retired; source provenance above is
+retained. See [MT7925 behavior migration](qualification/mt7925-behavior-migration.md).
 
 ## Transmit Block Ack state and action oracle
 

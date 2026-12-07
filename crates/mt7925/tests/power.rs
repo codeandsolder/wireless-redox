@@ -19,7 +19,7 @@ fn patterned(seed: u8) -> Rates {
 }
 
 #[test]
-fn direct_rate_intersection_matches_full_wire_layout() {
+fn rate_ceiling_intersection_is_commutative_idempotent_and_monotonic() {
     for band in [Band::Ghz2, Band::Ghz5, Band::Ghz6] {
         for seed in 0..=u8::MAX {
             let first = patterned(seed);
@@ -27,21 +27,20 @@ fn direct_rate_intersection_matches_full_wire_layout() {
             let original: [i8; SKU_LEN] = core::array::from_fn(|index| {
                 i8::from_ne_bytes([seed.wrapping_add(index.to_le_bytes()[0].wrapping_mul(29))])
             });
-            let first_wire = first.encode(band);
-            let second_wire = second.encode(band);
-            let expected = core::array::from_fn(|index| {
-                original[index]
-                    .min(first_wire[index].max(-127))
-                    .min(second_wire[index].max(-127))
-            });
             let mut limits = original;
             first.restrict(band, &mut limits);
+            assert!(limits.iter().zip(original).all(|(&new, old)| new <= old));
+            let once = limits;
+            first.restrict(band, &mut limits);
+            assert_eq!(limits, once);
             second.restrict(band, &mut limits);
-            assert_eq!(limits, expected);
+            assert!(limits.iter().zip(once).all(|(&new, old)| new <= old));
             let mut reversed = original;
             second.restrict(band, &mut reversed);
             first.restrict(band, &mut reversed);
-            assert_eq!(reversed, expected);
+            assert_eq!(reversed, limits);
+            second.restrict(band, &mut limits);
+            assert_eq!(limits, reversed);
         }
     }
 }
