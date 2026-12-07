@@ -431,6 +431,18 @@ impl CpuPacket {
         })
     }
 
+    /// Return the original prepared skb to the host FIFO on definite
+    /// shared admission pressure. The endpoint already owns the skb,
+    /// so this never returns a modified packet to Linux NETDEV_TX_BUSY.
+    pub(crate) fn into_host(self) -> super::host_skb::HostSkb {
+        let raw = self.packet.raw;
+        // CpuPacket is an unmapped, unique initialized skb. Sensitive
+        // MCU command buffers use a separate Tx-only construction.
+        core::mem::forget(self);
+        // SAFETY: the unique unmapped allocation was transferred above.
+        unsafe { super::host_skb::HostSkb::from_prepared(raw) }
+    }
+
     /// Classify the actual prepared Ethernet frame without copying payload.
     /// This also resolves 802.3 LLC/SNAP, consistently with native TX.
     pub(crate) fn ethernet_header(&self) -> Option<wireless_ieee80211::msdu::EthernetHeader> {

@@ -36,6 +36,15 @@ impl HostSkb {
         Ok(Self(NonNull::new(raw).ok_or(EINVAL)?))
     }
 
+    /// Reconstitute the original exclusively owned prepared CPU skb.
+    ///
+    /// # Safety
+    /// Caller transfers the one live skb reference, without a DMA mapping
+    /// or any retained borrows.
+    pub(super) unsafe fn from_prepared(raw: NonNull<sk_buff>) -> Self {
+        Self(raw)
+    }
+
     /// Construct exactly one original skb for the accepted netlink payload.
     /// No intermediate contiguous Ethernet buffer is allocated.
     pub(crate) fn control(request: &Transmit<'_>) -> Result<Self> {

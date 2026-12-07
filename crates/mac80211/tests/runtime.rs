@@ -470,6 +470,49 @@ fn definitely_unpublished_attempt_gets_new_receipt_and_keeps_aql() -> Test {
     Ok(())
 }
 
+#[test]
+fn private_cancellation_retains_packet_and_reservation_across_rejected_join() -> Test {
+    let mut radio = radio()?;
+    let (mut sta, id, link, prep) = station(1, Security::Controlled)?;
+    let mut peer = check(radio.register(
+        &sta,
+        id,
+        POLICY,
+        KeyOwner::Hardware,
+        [runtime::SequenceSource::Device; 16],
+    ))?;
+    associate(&mut sta, id, link, prep)?;
+    stage_key(&mut peer, 1)?;
+    authorize(&peer, &mut sta, true, 7)?;
+    let route = check(radio.add_queue(&peer, &sta, 0, Traffic::NonQos))?;
+    let skb = packet(0x800);
+    let ptr = skb.as_ptr();
+    check(enqueue(&mut radio, &peer, &sta, route, skb))?;
+    let q = next(&mut radio, Ac::BestEffort)?;
+    let reserved = check(radio.reserve(&peer, &sta, q, |_| 63))?;
+    let receipt = reserved.reservation();
+    let publication = check(radio.prepare(&peer, &sta, receipt))?;
+    check(radio.return_queue(q, 6001))?;
+    check(radio.arm_batch(&[publication], |p| *p, |_| Ok((&peer, &sta))))?;
+    let rejected = radio
+        .cancel_reserved(reserved, Cancel::Return, 6002)
+        .err()
+        .ok_or("armed cancellation succeeded")?;
+    assert_eq!(rejected.packet.reservation(), receipt);
+    assert_eq!(radio.pending_us(), 60);
+    check(radio.rollback_unpublished(publication))?;
+    let returned = check(radio.cancel_reserved(rejected.packet, Cancel::Return, 6003))?
+        .ok_or("missing original packet")?;
+    let (original, terminal) = returned.retire();
+    assert_eq!(original.as_ptr(), ptr);
+    assert_eq!(radio.pending_us(), 0);
+    assert!(terminal.status().is_none());
+    check(radio.close(&peer))?;
+    check(radio.retire_queue(&peer, q))?;
+    let _keys = check(radio.retire(&mut Some(peer)))?;
+    Ok(())
+}
+
 mod aggregation {
     use super::*;
     use wireless_ieee80211::{

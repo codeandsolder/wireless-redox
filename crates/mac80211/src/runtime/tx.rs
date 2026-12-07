@@ -942,6 +942,29 @@ where
             })
     }
 
+    /// Cancel a private packet without splitting its linear reservation
+    /// into separately retained packet and ticket. On rejection the
+    /// complete original owner is returned, including its exact intent.
+    ///
+    /// # Errors
+    /// Foreign or still armed reservation.
+    pub fn cancel_reserved(
+        &mut self,
+        owner: Reserved<P>,
+        how: Cancel,
+        now: u64,
+    ) -> Result<Option<Packet<P>>, Rejected<Reserved<P>>> {
+        let (packet, reservation) = owner.into_parts();
+        self.cancel(reservation, packet, how, now)
+            .map_err(|rejected| Rejected {
+                reason: rejected.reason,
+                packet: Reserved {
+                    reservation,
+                    packet: rejected.packet,
+                },
+            })
+    }
+
     /// Terminal physical ownership retirement, once per original packet.
     /// The adapter retains the original packet until all DMA/firmware owners
     /// retire or a proven device fence. No ACK is inferred from this method.
