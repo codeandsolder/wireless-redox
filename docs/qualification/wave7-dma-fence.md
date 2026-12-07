@@ -398,3 +398,36 @@ entry boundary within one of these actual tables and the candidate
 to declare GPL. The strengthened preflight passed all 31 imports
 again; three host tests cover missing/duplicate/namespaced records,
 inconsistent runtime base and records outside the actual tables.
+
+### Recovered checkpoint and invalid readback handling (2026-12-07)
+
+Worker wr-native-20261207-6b8f29 recovered the previous a209154
+checkpoint onto e62d06ac. The GCC and TCSR regmap observers now
+reject all-ones control words with EIO while preserving underlying
+provider errors. The Rust reset decoder represents absent words as
+unknown, not asserted. A PCIe flush completion edge requires an
+observed down/flush-pending sample followed by down/flush-complete;
+a linked or no-flush sample does not establish that pending phase.
+The observation is still not authorization to release DMA owners.
+
+Seven reset/PCIe behavior tests passed with the pinned Rust compiler
+through managed sccache. The read-only capture module rebuilt and
+passed modpost against the prepared AArch64 native kernel on Asus.
+The updated module has not been loaded or requalified against the
+deployed stock ABI; the archived stock receipt applies to a209154.
+Temporary test and module build files were removed.
+
+The PD2 instruction extensions at d00803e4 and d00804c8 initially
+looked like references near the WBM log descriptors. Resolving the
+complete signed extended immediates identifies d05b9c70 and
+d05b9c60 instead: adjacent DMAC PMAC0 flush failure/ack logs.
+These do not establish WBM drain, and no WBM idle register is
+inferred from them.
+
+Composition with #355 requires a shared physical group fence owner
+binding both original boot identities and holding isolation until
+both members retire. The existing recovery::DeviceState StopDma
+verifies the root offline before invoking Platform::fence_dma.
+Per-member observations do not suffice to implement that method.
+The exclusive Wave7 lease has been requested again on #354; the
+physical fence remains outstanding.
