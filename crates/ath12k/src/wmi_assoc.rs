@@ -513,3 +513,83 @@ impl Association<'_> {
         Ok(len)
     }
 }
+
+/// Bounded, immutable single-link association parameters retained across
+/// asynchronous peer creation, queue setup and firmware confirmation.
+/// Borrowed netlink/capability storage never escapes the request.
+#[derive(Debug)]
+pub struct SingleAssociation {
+    scalar: Association<'static>,
+    rates: [u8; MAX_RATES],
+    ht: [u8; MAX_RATES],
+    he: [Mcs; MAX_MCS_SETS],
+    eht: [Mcs; MAX_MCS_SETS],
+    lengths: [usize; 4],
+}
+
+impl SingleAssociation {
+    /// Capture the negotiated parameters before reserving any physical peer.
+    ///
+    /// # Errors
+    /// Invalid target, unsupported multi-link input, capabilities or flags.
+    pub fn new(target: Target, input: Association<'_>) -> Result<Self, Error> {
+        if input.mlo.is_some() {
+            return Err(Error::Capability);
+        }
+        input.length(target)?;
+        input.flags.wire(!input.ht_rates.is_empty())?;
+        let mut rates = [0; MAX_RATES];
+        let mut ht = [0; MAX_RATES];
+        let mut he = [Mcs::default(); MAX_MCS_SETS];
+        let mut eht = [Mcs::default(); MAX_MCS_SETS];
+        let lengths = [
+            input.legacy_rates.len(),
+            input.ht_rates.len(),
+            input.he.mcs.len(),
+            input.eht.mcs.len(),
+        ];
+        rates[..lengths[0]].copy_from_slice(input.legacy_rates);
+        ht[..lengths[1]].copy_from_slice(input.ht_rates);
+        he[..lengths[2]].copy_from_slice(input.he.mcs);
+        eht[..lengths[3]].copy_from_slice(input.eht.mcs);
+        Ok(Self {
+            scalar: Association {
+                legacy_rates: &[],
+                ht_rates: &[],
+                he: He {
+                    mcs: &[],
+                    ..input.he
+                },
+                eht: Eht {
+                    mcs: &[],
+                    ..input.eht
+                },
+                mlo: None,
+                ..input
+            },
+            rates,
+            ht,
+            he,
+            eht,
+            lengths,
+        })
+    }
+
+    /// Borrow the exact original negotiated parameters for firmware encoding.
+    #[must_use]
+    pub fn parameters(&self) -> Association<'_> {
+        Association {
+            legacy_rates: &self.rates[..self.lengths[0]],
+            ht_rates: &self.ht[..self.lengths[1]],
+            he: He {
+                mcs: &self.he[..self.lengths[2]],
+                ..self.scalar.he
+            },
+            eht: Eht {
+                mcs: &self.eht[..self.lengths[3]],
+                ..self.scalar.eht
+            },
+            ..self.scalar
+        }
+    }
+}
