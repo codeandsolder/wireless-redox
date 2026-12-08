@@ -6,7 +6,10 @@
 //! borrowed by the actual WMI/REO/RX producers, never reinstalled elsewhere.
 
 use super::{
-    super::{data_peer, data_vdev, host_skb::HostSkb, netdev::TxStats, wireless_core},
+    super::{
+        data_peer, data_vdev, genl::RequestBuffer, host_skb::HostSkb, netdev::TxStats,
+        wireless_core,
+    },
     RawSequence, StationLink, mac, status, unicast,
 };
 use kernel::{prelude::*, sync::Arc};
@@ -15,23 +18,19 @@ use wireless_cfg80211::{
     dispatch::{self, Result as DResult},
     inventory::{LinkNumber, ProfileSource, Registry, capability::Role},
     regulatory::{self as rf, PolicyProvider},
-    runtime::station::{LinkBinding, TxLink, mac_error},
+    runtime::{
+        connection::Connection,
+        station::{LinkBinding, TxLink, mac_error},
+    },
 };
 use wireless_mac80211::{
-    mlme::{ConnectionId, RxLink, Station},
+    mlme::{RxLink, Station},
     runtime::tx::{SequenceSource, queues::LinkQueues},
     rx_security::{KeyTables, Keys, Scope},
 };
 
 type Peer<M> = mac::Peer<unicast::Pairwise<M>>;
 type Queues = unicast::Queues<RxLink>;
-
-/// Original accepted station association and exclusive sequence policy.
-pub(crate) struct Spec {
-    pub(crate) connection: ConnectionId,
-    pub(crate) policy: mac::PortPolicy,
-    pub(crate) sequences: [SequenceSource; 16],
-}
 
 /// Returned actual key allocations after the shared packet owner has
 /// retired. The control frontend performs the original hardware key drain
@@ -58,24 +57,30 @@ impl<M> Owner<M> {
     pub(crate) fn register(
         radio: &mut wireless_core::Radio<HostSkb>,
         station: &Station,
-        spec: Spec,
+        connection: &Connection<RequestBuffer>,
+        sequences: [SequenceSource; 16],
         vdev: data_vdev::Binding,
         physical: &data_peer::Owner,
         stats: Arc<TxStats>,
     ) -> DResult<KBox<Self>> {
+        let binding = connection.binding();
+        let accepted = connection
+            .association()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
         let request = station
-            .request(spec.connection)
+            .request(binding.id())
             .ok_or(dispatch::Error::STALE)?;
         let link = request.target.link(0).ok_or(dispatch::Error::STALE)?;
         let physical = physical
             .tx_identity(vdev)
             .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
-        if station.current() != Some(spec.connection)
+        if station.current() != Some(binding.id())
             || request.target.mld()
             || vdev.role() != Role::Station
             || vdev.link().number() != LinkNumber::Legacy
             || vdev.link().lifetime() != link.lifetime
-            || vdev.activation().interface().wire() != spec.connection.interface()
+            || vdev.activation() != binding.activation()
+            || accepted.target().id() != vdev.activation().interface()
             || vdev.address() != link.local.bytes()
             || physical.station().generation() != request.peer_lifetime
         {
@@ -92,7 +97,13 @@ impl<M> Owner<M> {
             true,
         )?;
         let peer = radio
-            .register_authority(station, spec.connection, spec.policy, keys, spec.sequences)
+            .register_authority(
+                station,
+                binding.id(),
+                accepted.port_policy(),
+                keys,
+                sequences,
+            )
             .map_err(mac_error)?;
         Ok(slot.write(Self {
             owners: unicast::Owners::new(peer, stats),

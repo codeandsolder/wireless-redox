@@ -649,7 +649,8 @@ type Rf<'a> = wireless_cfg80211::regulatory::Owner<'a, Policy>;
 static STA_REGISTER: fn(
     &mut wireless_core::Radio<HostSkb>,
     &NativeStation,
-    wave::station_owner::Spec,
+    &wireless_cfg80211::runtime::connection::Connection<super::genl::RequestBuffer>,
+    [wireless_mac80211::runtime::tx::SequenceSource; 16],
     super::data_vdev::Binding,
     &super::data_peer::Owner,
     kernel::sync::Arc<super::netdev::TxStats>,

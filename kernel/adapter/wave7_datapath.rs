@@ -199,6 +199,17 @@ impl<K: KeyAuthority> StationLink<'_, K> {
         }
         Ok(peer)
     }
+
+    #[inline(never)]
+    fn prepare<I: ProfileSource, R: PolicyProvider>(
+        &self,
+        authorities: &mut Authorities<'_, '_, '_, I, R>,
+        reservation: mac::Reservation,
+    ) -> core::result::Result<Publication, Failure> {
+        Ok(Publication::Station(
+            authorities.gate().prepare(&self.shared, reservation)?,
+        ))
+    }
 }
 
 /// Actual AP association and physical peer, sharing the same scheduler
@@ -492,11 +503,7 @@ impl<S: KeyAuthority, A: KeyAuthority, C: Borrow<Grant>, T> Link<'_, S, A, C, T>
         reservation: mac::Reservation<mac::Source>,
     ) -> core::result::Result<Publication, Failure> {
         match self {
-            Self::Station(link) => Ok(Publication::Station(
-                authorities
-                    .gate()
-                    .prepare(&link.shared, reservation.station()?)?,
-            )),
+            Self::Station(link) => link.prepare(authorities, reservation.station()?),
             Self::Ap(link) => link.prepare(authorities, reservation.ap()?),
             Self::Group(link) => link.prepare(authorities, reservation.group()?),
         }
