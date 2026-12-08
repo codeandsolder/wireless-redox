@@ -175,7 +175,7 @@ mod linux {
     use crate::{platform_resources::Owner, remoteproc::UserPd};
     use kernel::prelude::*;
     use wireless_ath12k::{
-        ce_hw::{Chip, observation},
+        ce_hw::{Chip, halt, observation},
         firmware_boot::Off,
         qrtr::Instance,
         transport::BootIdentity,
@@ -241,25 +241,44 @@ mod linux {
         Ok(())
     }
 
-    /// Halt the host CE directions while the original firmware remains
-    /// powered, after its correlated OFF acknowledgement and all producer
-    /// joins. The group owner still owes the independent interconnect fence.
-    pub(crate) fn halt_powered_ce(
-        owner: &Owner,
-        firmware: &UserPd,
-        off: Off,
-    ) -> Result<observation::Observation> {
-        validate_powered_member(owner, firmware)?;
-        if off.identity().boot != owner.boot() || off.chip() != owner.chip() {
-            return Err(EINVAL);
+    /// The original powered CE halt owner, retained across failed polls
+    /// and retries. This owns a clone of the existing platform resource
+    /// owner, not a second set of MMIO mappings or DMA allocations.
+    pub(crate) struct PoweredCe {
+        owner: Owner,
+        session: halt::Session,
+    }
+
+    impl PoweredCe {
+        pub(crate) fn new(owner: &Owner) -> Self {
+            Self {
+                owner: owner.clone(),
+                session: halt::Session::new(owner.boot(), owner.chip()),
+            }
         }
-        firmware.verify_powered()?;
-        let observed = owner.with(|armed| armed.fixed_mapping()?.halt_ce_after_off())?;
-        firmware.verify_powered()?;
-        if observed.boot() != owner.boot() || observed.chip() != owner.chip() {
-            return Err(EINVAL);
+
+        /// Halt the host CE directions while the original firmware remains
+        /// powered, after its correlated OFF acknowledgement and all producer
+        /// joins. The group owner still owes the independent interconnect fence.
+        pub(crate) fn halt(
+            &mut self,
+            firmware: &UserPd,
+            off: Off,
+        ) -> Result<observation::Observation> {
+            validate_powered_member(&self.owner, firmware)?;
+            if off.identity().boot != self.owner.boot() || off.chip() != self.owner.chip() {
+                return Err(EINVAL);
+            }
+            firmware.verify_powered()?;
+            let observed = self
+                .owner
+                .with(|armed| armed.fixed_mapping()?.halt_ce_after_off(&mut self.session))?;
+            firmware.verify_powered()?;
+            if observed.boot() != self.owner.boot() || observed.chip() != self.owner.chip() {
+                return Err(EINVAL);
+            }
+            Ok(observed)
         }
-        Ok(observed)
     }
 
     pub(crate) fn observe(ahb: &UserPd, hybrid: &UserPd) -> Result<Observation<GccRegisters>> {
@@ -276,7 +295,7 @@ mod linux {
 }
 
 #[cfg(not(test))]
-pub(crate) use linux::{Observation, halt_powered_ce, observe, observe_powered_ce};
+pub(crate) use linux::{Observation, PoweredCe, observe, observe_powered_ce};
 
 #[cfg(test)]
 mod tests {
