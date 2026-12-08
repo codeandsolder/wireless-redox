@@ -8,7 +8,7 @@
 #        wave7-diagnostic-package OPENWRT KERNEL DIAGNOSTIC_APK SCRATCH
 #        wave7-package OPENWRT KERNEL DIAGNOSTIC_APK WPAD_APK COMMON_APK SCRATCH
 #        wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK
-#            REBUILD_RECEIPT REGDB_APK NAND_SYSUPGRADE RAM_FIT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH
+#            REBUILD_RECEIPT REGDB_APK DFS_APK NAND_SYSUPGRADE RAM_FIT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH
 set -eu
 
 # Use the actual Wave7 OpenWrt checkout's authoritative diagnostic APK
@@ -18,10 +18,10 @@ wave7_preflight() (
     phase=$1
     shift
     case "$phase:$#" in
-        diagnostic:4|complete:6|production:14) ;;
+        diagnostic:4|complete:6|production:15) ;;
         *) echo "usage: $0 wave7-diagnostic-package OPENWRT KERNEL DIAGNOSTIC_APK SCRATCH" >&2
            echo "       $0 wave7-package OPENWRT KERNEL DIAGNOSTIC_APK WPAD_APK COMMON_APK SCRATCH" >&2
-           echo "       $0 wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK REBUILD_RECEIPT REGDB_APK NAND_SYSUPGRADE RAM_FIT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
+           echo "       $0 wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK REBUILD_RECEIPT REGDB_APK DFS_APK NAND_SYSUPGRADE RAM_FIT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
            exit 2 ;;
     esac
     scripts=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -40,13 +40,14 @@ wave7_preflight() (
     if [ "$phase" = production ]; then
         receipt=$(realpath "$1")
         regdb=$(realpath "$2")
-        image=$(realpath "$3")
-        ram_fit=$(realpath "$4")
-        archive=$(realpath "$5")
-        source_revision=$6
-        module=$7
-        layout=$8
-        shift 8
+        dfs_apk=$(realpath "$3")
+        image=$(realpath "$4")
+        ram_fit=$(realpath "$5")
+        archive=$(realpath "$6")
+        source_revision=$7
+        module=$8
+        layout=$9
+        shift 9
     fi
     scratch=$(realpath "$1")
     cd "$tree"
@@ -102,15 +103,15 @@ wave7_preflight() (
             "$image" "$tree/staging_dir/host/bin" "$normal_kernel" "$normal_dtb" "$work/nand"
         image_root="$work/nand/root"
         "$tree/scripts/wave7/host/verify-wave7-apk-signatures.sh" "$tree" "$image_root" "$work" \
-            "$wireless_apk" "$receipt/first.apk" "$receipt/second.apk" "$wpad" "$common"
-        sha256sum "$regdb" >> "$work/inputs.sha256"
+            "$wireless_apk" "$receipt/first.apk" "$receipt/second.apk" "$wpad" "$common" "$dfs_apk"
+        sha256sum "$regdb" "$dfs_apk" >> "$work/inputs.sha256"
         "$tree/scripts/wave7/host/verify-wave7-regdb.sh" "$tree" "$kernel" "$regdb" "$image_root" "$work"
         ram_kernel="$(dirname "$kernel")/vmlinux-initramfs"
         ram_debug="$(dirname "$kernel")/vmlinux-initramfs.debug"
         sha256sum "$ram_fit" "$ram_kernel" "$ram_debug" "$ram_dtb" >> "$work/inputs.sha256"
         "$tree/scripts/wave7/host/verify-wave7-ram-fit.sh" \
             "$ram_fit" "$ram_kernel" "$ram_debug" "$ram_dtb" "$image_root" "$work"
-        "$scripts/wave7-production-package.sh" "$tree" "$kernel" "$wireless_apk" \
+        "$scripts/wave7-production-package.sh" "$tree" "$kernel" "$wireless_apk" "$dfs_apk" \
             "$receipt" "$image_root" "$archive" "$source_revision" "$module" "$layout" "$work"
     else
         test -x "$verifier"
