@@ -423,3 +423,123 @@ fn multipart_offsets_align_nested_and_outer_u64_fields() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn normalized_domain_reports_original_ceiling_not_channel_permission() -> TestResult {
+    let source_rules = [
+        Rule {
+            start_khz: 5_590_000,
+            end_khz: 5_650_000,
+            max_bw_khz: 40_000,
+            auto_bw: true,
+            classes: Classes::one(PowerClass::Legacy),
+            restrictions: Restrictions::DFS
+                .union(Restrictions::NO_IR)
+                .union(Restrictions::NO_HT40_MINUS)
+                .union(Restrictions::NO_160)
+                .union(Restrictions::NO_EHT),
+            limits: Limits {
+                eirp_mbm: Some(2300),
+                antenna_gain_mbi: Some(600),
+                psd_mbm_mhz: None,
+                conducted_mbm: Some(1200),
+            },
+            cac_ms: 600_000,
+            wmm: None,
+        },
+        Rule {
+            start_khz: 5_945_000,
+            end_khz: 6_425_000,
+            max_bw_khz: 320_000,
+            auto_bw: true,
+            classes: Classes::one(PowerClass::Lpi),
+            restrictions: Restrictions::INDOOR.union(Restrictions::NO_CLIENT),
+            limits: Limits {
+                eirp_mbm: Some(2300),
+                antenna_gain_mbi: None,
+                psd_mbm_mhz: Some(-1601),
+                conducted_mbm: None,
+            },
+            cac_ms: 0,
+            wmm: None,
+        },
+        Rule {
+            start_khz: 6_500_000,
+            end_khz: 6_600_000,
+            max_bw_khz: 0,
+            auto_bw: false,
+            classes: Classes::one(PowerClass::Lpi),
+            restrictions: Restrictions::NONE,
+            limits: Limits::default(),
+            cac_ms: 0,
+            wmm: None,
+        },
+    ];
+    let source = Source::ordered(&source_rules);
+    let rules = [
+        checked(RegRule::from_source(source, 0, PowerClass::Legacy))?.ok_or("DFS rule")?,
+        checked(RegRule::from_source(source, 1, PowerClass::Lpi))?.ok_or("indoor rule")?,
+    ];
+    assert!(checked(RegRule::from_source(source, 2, PowerClass::Lpi))?.is_none());
+    assert!(RegRule::from_source(source, 1, PowerClass::Vlp).is_err());
+    let mut bytes = [0; 512];
+    let wiphy = interface()?.id.wiphy();
+    let domain = RegDomain {
+        alpha2: *b"PL",
+        dfs_region: DfsRegion::Etsi,
+        rules: &rules,
+        scope: RegScope::Private(RegDevice {
+            wiphy,
+            self_managed: true,
+        }),
+    };
+    let len = checked(domain.encode(RegReply::Dump, Encoding::new(&mut bytes, 0, false)))?;
+    let fields = attrs(&bytes[4..len], 20)?;
+    assert_eq!(
+        payload(&fields, u::NL80211_ATTR_WIPHY)?,
+        wiphy.index().to_ne_bytes()
+    );
+    assert_eq!(
+        payload(&fields, u::NL80211_ATTR_WIPHY_SELF_MANAGED_REG)?,
+        []
+    );
+    let nest = fields
+        .iter()
+        .find(|f| f.kind == u::NL80211_ATTR_REG_RULES)
+        .ok_or("rules")?;
+    let records = attrs(nest.payload, nest.offset)?;
+    assert_eq!(kinds(&records), [0, 1]);
+    // Linux UAPI flag values and exact source units; no fabricated
+    // NO_IR on indoor-only spectrum and no conducted-power substitution.
+    let first = attrs(records[0].payload, records[0].offset)?;
+    assert_eq!(
+        payload(&first, u::NL80211_ATTR_REG_RULE_FLAGS)?,
+        0x0009_2890_u32.to_ne_bytes()
+    );
+    assert_eq!(
+        payload(&first, u::NL80211_ATTR_FREQ_RANGE_MAX_BW)?,
+        40_000_u32.to_ne_bytes()
+    );
+    assert_eq!(
+        payload(&first, u::NL80211_ATTR_POWER_RULE_MAX_EIRP)?,
+        2300_u32.to_ne_bytes()
+    );
+    assert_eq!(
+        payload(&first, u::NL80211_ATTR_DFS_CAC_TIME)?,
+        600_000_u32.to_ne_bytes()
+    );
+    let second = attrs(records[1].payload, records[1].offset)?;
+    assert_eq!(
+        payload(&second, u::NL80211_ATTR_REG_RULE_FLAGS)?,
+        0x0010_0808_u32.to_ne_bytes()
+    );
+    assert_eq!(
+        payload(&second, u::NL80211_ATTR_FREQ_RANGE_MAX_BW)?,
+        320_000_u32.to_ne_bytes()
+    );
+    assert_eq!(
+        payload(&second, u::NL80211_ATTR_POWER_RULE_PSD)?,
+        (-17_i8).to_ne_bytes()
+    );
+    Ok(())
+}

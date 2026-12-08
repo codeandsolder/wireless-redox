@@ -16,7 +16,11 @@ use wireless_ath12k::{
         ScanChannel,
     },
 };
-use wireless_cfg80211::regulatory as rf;
+use wireless_cfg80211::{
+    dispatch::replies::{RegDevice, RegDomain, RegRule, RegScope},
+    inventory::WiphyId,
+    regulatory as rf,
+};
 use wireless_ieee80211::channel::{Band, Channel};
 
 use super::{hif_start::Runtime, htc, monitor_control::now_ms, wiphy};
@@ -293,6 +297,7 @@ pub(crate) struct FirmwareDomain {
     alpha2: [u8; 2],
     dfs_region: rf::DfsRegion,
     rules: KVVec<rf::Rule>,
+    report: KVVec<RegRule>,
     channels: KVVec<ScanChannel>,
 }
 
@@ -313,9 +318,49 @@ impl FirmwareDomain {
         self.dfs_region
     }
 
+    /// Discovery of the same selected firmware rule collection. Only the
+    /// original frontend may supply its wiphy, after checking domain_current
+    /// and installing this exact snapshot under its shared policy gate.
+    pub(crate) fn report(&self, wiphy: WiphyId) -> RegDomain<'_> {
+        RegDomain {
+            alpha2: self.alpha2,
+            dfs_region: self.dfs_region,
+            rules: self.report.as_slice(),
+            scope: RegScope::Private(RegDevice {
+                wiphy,
+                self_managed: true,
+            }),
+        }
+    }
+
     pub(crate) fn channels(&self) -> &[ScanChannel] {
         self.channels.as_slice()
     }
+}
+
+// This is outside the ingress lock. Retain the original rule order and
+// selected class; never combine two unrelated 6 GHz power categories.
+#[inline(never)]
+fn domain_report(rules: &[rf::Rule]) -> Result<KVVec<RegRule>> {
+    let source = rf::Source::ordered(rules);
+    let mut report = KVVec::with_capacity(rules.len(), GFP_KERNEL)?;
+    for (index, rule) in rules.iter().enumerate() {
+        let class = [
+            rf::PowerClass::Legacy,
+            rf::PowerClass::Lpi,
+            rf::PowerClass::Vlp,
+            rf::PowerClass::Standard,
+        ]
+        .into_iter()
+        .find(|&class| rule.classes == rf::Classes::one(class))
+        .ok_or(EINVAL)?;
+        if let Some(row) = RegRule::from_source(source, index, class)
+            .map_err(|error| Error::from_errno(error.linux()))?
+        {
+            report.push(row, GFP_KERNEL)?;
+        }
+    }
+    Ok(report)
 }
 
 /// Own all unpublished mappings until cancellation or a real HIF fence.
@@ -673,6 +718,7 @@ impl Owner {
             revision,
             alpha2,
             dfs_region,
+            report: domain_report(selected.as_slice())?,
             rules: selected,
             channels,
         }))

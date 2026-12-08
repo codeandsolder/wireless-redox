@@ -5,7 +5,7 @@ use super::{Destination, Encoding, Error, Event, Result, message};
 use crate::{
     inventory::WiphyId,
     nl80211::{Attributes, Error as WireError, Multicast, uapi as u},
-    regulatory::{DfsRegion, PowerClass, Source},
+    regulatory::{DfsRegion, PowerClass, Restrictions, Source},
 };
 use core::num::NonZeroU32;
 
@@ -174,6 +174,68 @@ pub struct RegRule {
 }
 
 impl RegRule {
+    /// Project one selected, normalized source rule into the regulatory
+    /// domain ABI. Disabled source rows have no Linux rule representation;
+    /// the caller must retain their effect in the actual channel policy.
+    /// This reports a source, not a radio grant: power categories, NO_20,
+    /// client admission and conducted ceilings remain independent policy.
+    ///
+    /// # Errors
+    /// Foreign or invalid rule, unresolved bandwidth, missing power or
+    /// a ceiling outside the representable netlink units.
+    pub fn from_source(
+        source: Source<'_>,
+        index: usize,
+        class: PowerClass,
+    ) -> Result<Option<Self>> {
+        let rule = source.rules.get(index).ok_or(Error::INVALID)?;
+        if !rule.valid() || !rule.classes.contains(class) {
+            return Err(Error::INVALID);
+        }
+        if !rule.auto_bw && rule.max_bw_khz == 0 {
+            return Ok(None);
+        }
+        let mut flags = if rule.auto_bw { 1 << 11 } else { 0 };
+        for (restriction, bit) in [
+            (Restrictions::NO_OFDM, 0),
+            (Restrictions::NO_INDOOR, 2),
+            (Restrictions::NO_OUTDOOR, 3),
+            (Restrictions::DFS, 4),
+            (Restrictions::NO_IR, 7),
+            (Restrictions::NO_HT40_MINUS, 13),
+            (Restrictions::NO_HT40_PLUS, 14),
+            (Restrictions::NO_80, 15),
+            (Restrictions::NO_160, 16),
+            (Restrictions::NO_HE, 17),
+            (Restrictions::NO_320, 18),
+            (Restrictions::NO_EHT, 19),
+        ] {
+            if rule.restrictions.intersects(restriction) {
+                flags |= 1 << bit;
+            }
+        }
+        let psd_dbm_mhz = rule
+            .limits
+            .psd_mbm_mhz
+            .map(|power| i8::try_from(power.div_euclid(100)).map_err(|_| Error::INVALID))
+            .transpose()?;
+        if psd_dbm_mhz.is_some() {
+            flags |= PSD;
+        }
+        Ok(Some(Self {
+            flags,
+            start_khz: rule.start_khz,
+            end_khz: rule.end_khz,
+            bandwidth: RegBandwidth::from_source(source, index, class)?,
+            gain_mbi: u32::try_from(rule.limits.antenna_gain_mbi.unwrap_or(0))
+                .map_err(|_| Error::INVALID)?,
+            eirp_mbm: u32::try_from(rule.limits.eirp_mbm.ok_or(Error::INVALID)?)
+                .map_err(|_| Error::INVALID)?,
+            cac_ms: rule.cac_ms,
+            psd_dbm_mhz,
+        }))
+    }
+
     const fn valid(self) -> bool {
         self.start_khz > 0
             && self.end_khz > self.start_khz
