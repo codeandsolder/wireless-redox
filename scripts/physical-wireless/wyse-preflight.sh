@@ -72,6 +72,27 @@ module_payloads() (
         -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
 )
 
+boot_builtin_closure() {
+    local inventory=$1 module
+    # Actual Kbuild-generated inventory, not merely requested Kconfig values.
+    for module in \
+        kernel/drivers/mmc/core/mmc_core.ko \
+        kernel/drivers/mmc/core/mmc_block.ko \
+        kernel/drivers/mmc/host/sdhci.ko \
+        kernel/drivers/mmc/host/sdhci-pci.ko \
+        kernel/drivers/mmc/host/cqhci.ko \
+        kernel/drivers/misc/rpmb-core.ko \
+        kernel/fs/ext4/ext4.ko \
+        kernel/fs/fat/vfat.ko \
+        kernel/drivers/net/ethernet/realtek/r8169.ko \
+        kernel/drivers/net/phy/realtek/realtek.ko; do
+        rg -Fxq "$module" "$inventory" || die "Missing built-in boot/management owner: $module"
+    done
+    if rg -q '/(cfg80211|mac80211|mt7925e)\.ko$' "$inventory"; then
+        die "Unexpected legacy wireless built-in owner"
+    fi
+}
+
 self_test() (
     # Subshell owns its scratch and exit trap.
     scratch=$(mktemp -d)
@@ -134,6 +155,27 @@ ENTRY
     module_payloads "$scratch/modules" > "$scratch/payloads"
     if cmp -s "$scratch/payloads" "$scratch/expected-payloads"; then
         die "Failed to detect module payload change"
+    fi
+    cat > "$scratch/boot-builtins" <<'BUILTINS'
+kernel/drivers/mmc/core/mmc_core.ko
+kernel/drivers/mmc/core/mmc_block.ko
+kernel/drivers/mmc/host/sdhci.ko
+kernel/drivers/mmc/host/sdhci-pci.ko
+kernel/drivers/mmc/host/cqhci.ko
+kernel/drivers/misc/rpmb-core.ko
+kernel/fs/ext4/ext4.ko
+kernel/fs/fat/vfat.ko
+kernel/drivers/net/ethernet/realtek/r8169.ko
+kernel/drivers/net/phy/realtek/realtek.ko
+BUILTINS
+    boot_builtin_closure "$scratch/boot-builtins"
+    sed '/\/r8169\.ko$/d' "$scratch/boot-builtins" > "$scratch/missing-wired"
+    if (boot_builtin_closure "$scratch/missing-wired") >/dev/null 2>&1; then
+        die "Accepted missing built-in wired management owner"
+    fi
+    printf 'kernel/net/wireless/cfg80211.ko\n' >> "$scratch/boot-builtins"
+    if (boot_builtin_closure "$scratch/boot-builtins") >/dev/null 2>&1; then
+        die "Accepted legacy wireless built-in ownership"
     fi
     printf 'WYSE PREFLIGHT SELF-TEST PASS\n'
 )
@@ -534,6 +576,7 @@ native_stage() (
     modules="$staging/lib/modules/$native_release"
     [[ -d $modules && -s $modules/modules.order && -f $modules/modules.builtin && -f $modules/modules.builtin.modinfo ]] ||
         die "Incomplete installed module tree"
+    boot_builtin_closure "$modules/modules.builtin"
     # Kbuild's build symlink refers to Asus, not a deployable Wyse input.
     [[ -L $modules/build ]] || die "Missing expected Kbuild build link"
     rm -- "$modules/build"
