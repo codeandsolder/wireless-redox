@@ -1301,3 +1301,116 @@ mod mixed_role {
         Ok(())
     }
 }
+
+#[test]
+fn station_boxed_pairwise_and_receive_group_keys_remain_distinct_through_terminal() -> Test {
+    use wireless_mac80211::{
+        runtime::tx::key::KeyStorage,
+        rx_security::{KeyTables, Keys, Scope},
+    };
+    let mut radio = radio()?;
+    let (mut sta, id, link, prep) = station(1, Security::Controlled)?;
+    let lifetime = sta.request(id).ok_or("request")?.peer_lifetime;
+    let pair_scope = Scope::Pairwise { peer: lifetime };
+    let group_scope = Scope::Group {
+        peer: lifetime,
+        link: link.lifetime,
+    };
+    let pairwise = Box::new(Keys::new(pair_scope, false));
+    let pair_pointer = core::ptr::from_ref(pairwise.as_ref());
+    let mut group = Box::new(Keys::new(group_scope, true));
+    let group_pointer = core::ptr::from_ref(group.as_ref());
+    let mut peer = check(radio.register_authority(
+        &sta,
+        id,
+        POLICY,
+        KeyStorage::new(pairwise),
+        [runtime::SequenceSource::Device; 16],
+    ))?;
+    associate(&mut sta, id, link, prep)?;
+    let data = check(radio.add_queue(&peer, &sta, 0, Traffic::NonQos))?;
+
+    let mut material = Some([0x17u8; 16]);
+    let Install::Program(gtk) =
+        check(group.stage(1, Algorithm::Ccmp128, None, &mut material, &mut None))?
+    else {
+        return Err("GTK install".into());
+    };
+    check(group.finish_install(gtk, Outcome::Accepted))?;
+    assert!(group.receive_only());
+    assert_eq!(peer.select_key(Some(1)), Err(Error::Protection));
+    assert_eq!(peer.port(&mut sta, true, 6000), Err(Error::Protection));
+
+    let mut material = Some([0x42u8; 16]);
+    let Install::Program(ptk) =
+        check(
+            peer.keys_mut()
+                .stage(1, Algorithm::Ccmp128, None, &mut material, &mut None),
+        )?
+    else {
+        return Err("PTK install".into());
+    };
+    check(peer.keys_mut().finish_install(ptk, Outcome::Accepted))?;
+    let pair_epoch = peer.keys().epoch(1).ok_or("PTK epoch")?;
+    let group_epoch = group.epoch(1).ok_or("GTK epoch")?;
+    assert_ne!(pair_epoch, group_epoch);
+    let tables = KeyTables {
+        pairwise: Some(&mut **peer.keys_mut()),
+        group: Some(&mut *group),
+    };
+    assert_eq!(
+        core::ptr::from_ref(check(tables.get(pair_scope))?),
+        pair_pointer
+    );
+    assert_eq!(
+        core::ptr::from_ref(check(tables.get(group_scope))?),
+        group_pointer
+    );
+    assert!(
+        tables
+            .get(Scope::Group {
+                peer: lifetime,
+                link: nz(999)?
+            })
+            .is_err()
+    );
+
+    check(peer.select_key(Some(1)))?;
+    let Work::SetPort(ticket, true) = check(peer.port(&mut sta, true, 6001))?.work else {
+        return Err("port request".into());
+    };
+    check(sta.port_result(ticket, true, 6002))?;
+    let packet = packet(0x0800);
+    let address = packet.as_ptr();
+    check(radio.enqueue(
+        &peer,
+        &sta,
+        data,
+        packet,
+        |skb| {
+            Ethernet::from_wire(Span::linear(skb.as_ref()))
+                .ok()
+                .map(|f| f.header)
+        },
+        6003,
+    ))?;
+    let q = next(&mut radio, Ac::BestEffort)?;
+    let (original, reservation) = check(radio.reserve(&peer, &sta, q, |_| 64))?.into_parts();
+    assert_eq!(original.as_ptr(), address);
+    let publication = check(radio.prepare(&peer, &sta, reservation))?;
+    assert_eq!(publication.protection(), Protection::Hardware(pair_epoch));
+    check(radio.arm_batch(&[publication], |p| *p, |_| Ok((&peer, &sta))))?;
+    check(radio.return_queue(q, 6004))?;
+    check(radio.close(&peer))?;
+    assert!(radio.retire_queue(&peer, q).is_err());
+    let terminal = check(radio.complete(publication, Completion::Unmeasured, 6005))?;
+    assert_eq!(terminal.ethernet(), Some((data.erase(), true)));
+    check(radio.retire_queue(&peer, q))?;
+    let pairwise = check(radio.retire(&mut Some(peer)))?.into_storage();
+    assert_eq!(core::ptr::from_ref(pairwise.as_ref()), pair_pointer);
+    assert_eq!(pairwise.epoch(1), Some(pair_epoch));
+    assert_eq!(core::ptr::from_ref(group.as_ref()), group_pointer);
+    assert_eq!(group.epoch(1), Some(group_epoch));
+    assert_eq!(radio.pending_us(), 0);
+    Ok(())
+}
