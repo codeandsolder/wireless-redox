@@ -303,6 +303,8 @@ kernel, initramfs, module tree nor permanent default is replaced.
 ### One-shot physical boot and load/unload
 
 Do not select the candidate until an independent recovery path exists.
+The distinct one-shot entry preserves the stock root options and adds
+`panic=15 oops=panic` so a kernel panic triggers a reboot into stock.
 A one-shot selection guarantees that a *subsequent* boot uses stock;
 it cannot by itself reset a hung kernel. With the lease and recovery
 path in place, run as root on Wyse:

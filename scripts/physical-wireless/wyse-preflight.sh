@@ -61,6 +61,12 @@ boot_entry() {
         .options | select(type=="string" and length>0 and (explode|all(.>=32 and .!=127)))' \
         "$target/boot-entries.json")
     [[ -n $options ]] || die "Missing audited stock boot options"
+    if [[ $options =~ (^|[[:space:]])(panic|oops)= ]]; then
+        die "Conflicting stock panic policy in candidate boot options"
+    fi
+    # The one-shot entry returns to the stock default after a panic/reset.
+    # This cannot recover a hang before the kernel panic mechanism runs.
+    options+=" panic=15 oops=panic"
     printf 'title   Wireless Redox Wyse (%s)\nlinux   /vmlinuz-%s\ninitrd  /initramfs-%s.img\noptions %s\n' \
         "$native_release" "$native_release" "$native_release" "$options"
 }
@@ -151,10 +157,18 @@ JSON
 title   Wireless Redox Wyse (6.18.64-wireless-redox-wyse)
 linux   /vmlinuz-6.18.64-wireless-redox-wyse
 initrd  /initramfs-6.18.64-wireless-redox-wyse.img
-options root=UUID=12345678-0000-0000-0000-000000000001 rw rootwait
+options root=UUID=12345678-0000-0000-0000-000000000001 rw rootwait panic=15 oops=panic
 ENTRY
     boot_entry "$scratch/target" > "$scratch/entry"
     cmp "$scratch/entry" "$scratch/expected-entry"
+    jq 'map(if .id=="wifi7-lab.conf" then .options += " panic=0" else . end)' \
+        "$scratch/target/boot-entries.json" > "$scratch/invalid.json"
+    cp "$scratch/target/boot-entries.json" "$scratch/valid.json"
+    mv "$scratch/invalid.json" "$scratch/target/boot-entries.json"
+    if (boot_entry "$scratch/target") >/dev/null 2>&1; then
+        die "Accepted conflicting stock panic policy"
+    fi
+    mv "$scratch/valid.json" "$scratch/target/boot-entries.json"
     jq 'map(if .id=="wifi7-lab.conf" then .options += "\nlinux /wrong" else . end)' \
         "$scratch/target/boot-entries.json" > "$scratch/invalid.json"
     mv "$scratch/invalid.json" "$scratch/target/boot-entries.json"
