@@ -53,6 +53,34 @@ attributes carry their actual wire extent rather than backing-array padding.
 The shared report requires identical physical channel order and retains all
 intrinsic PHY restrictions even after live regulatory policy is installed.
 
+## Global regulatory source
+
+Native family initialization first loads the installed regulatory.db and
+regulatory.db.p7s through the kernel firmware loader. The signature must
+validate against the dedicated regulatory certificate anchors in the target
+kernel source (sforshee and wens), not the system module-signing trust ring.
+The native package must supply both firmware objects and build in
+CONFIG_SYSTEM_DATA_VERIFICATION; no unsigned database fallback is provided.
+
+The shared cfg80211 regdb parser handles version 20 collections, exact ordered
+rules, DFS region, CAC duration, flags and WMM records. A single verified
+database owns both the exact nl80211 report and the independent normalized RF
+source. In v20 the 6 GHz power class is not explicit: indoor-only rules wholly
+within 6 GHz constrain LPI, and ambiguous entries retain their position with
+no-initiation/no-client restrictions. The source never grants VLP or AFC by
+inference and cannot replace the physical board, firmware, network or
+installation authority. Family registration hands the verified database and
+world snapshot to the concrete global control constructor; any subsequent
+country change requires revocation of the original radio owners.
+
+The released 2026.09.03-1 fixture is test-only (182 countries, 1014 ordered
+references). Run the cfg80211 regdb test and the isolated real-kernel signed
+loader qualification. The latter builds the actual loader helper against a
+signed x86 kernel, loads it only in a disposable guest and proves acceptance,
+rejection of modified data, missing/truncated signatures and an unrelated
+signer, then successful restored load and unload. It is not a Wave7 DMA,
+firmware or production-entry qualification.
+
 ## Qualification boundary
 
 Run `scripts/ath12k-production-qualification.sh KERNEL_OUTPUT SCRATCH ARTIFACT_DIR MANAGED_KERNEL_MAKE`
