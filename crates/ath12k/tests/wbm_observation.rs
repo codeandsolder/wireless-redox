@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+use std::{collections::BTreeMap, num::NonZeroU64};
+use wireless_ath12k::{
+    dp_hw::{
+        observation::Error,
+        wbm::{Observation, Topology, TopologyError},
+    },
+    srng_hw::{ReadError, Space},
+    transport::BootIdentity,
+};
+
+const BOOTS: [BootIdentity; 2] = [
+    BootIdentity {
+        device: NonZeroU64::MIN,
+        generation: NonZeroU64::MIN,
+    },
+    BootIdentity {
+        device: NonZeroU64::MIN.saturating_add(1),
+        generation: NonZeroU64::MIN,
+    },
+];
+const FIXTURE: &str = include_str!("fixtures/wave7-wbm-mlo-capture.txt");
+
+fn capture(member: usize, phase: &str) -> Result<BTreeMap<u32, u32>, String> {
+    let name = ["member=c000000.wifi", "member=soc@0:wifi"][member];
+    let mut matched = false;
+    let mut registers = BTreeMap::new();
+    for line in FIXTURE.lines() {
+        if line.starts_with("member=") {
+            matched = line.starts_with(name) && line.contains(phase);
+        } else if matched {
+            let mut fields = line.split_whitespace();
+            let label = fields.next().ok_or("missing label")?;
+            let geometry = match label {
+                "wbm_mlo=in1" => Some((0xa351c8, 0xa37108, 0xa351e4)),
+                "wbm_mlo=in2" => Some((0xa35258, 0xa37110, 0xa35274)),
+                "wbm_mlo=out1" => Some((0xa352e8, 0xa37118, 0xa352fc)),
+                "wbm_mlo=out2" => Some((0xa35378, 0xa37120, 0xa3538c)),
+                _ => None,
+            };
+            for field in fields {
+                let (key, value) = field.split_once('=').ok_or("missing value")?;
+                let offset = match (geometry, key) {
+                    (Some((base, _, _)), "base_lsb") => base,
+                    (Some((base, _, _)), "base_msb") => base + 4,
+                    (Some((base, _, _)), "misc") => base + 0x10,
+                    (Some((_, head, _)), "head") => head,
+                    (Some((_, head, _)), "tail") => head + 4,
+                    (Some((_, _, wb)), "wb_lsb") => wb,
+                    (Some((_, _, wb)), "wb_msb") => wb + 4,
+                    (None, "value") => {
+                        0xa34000
+                            + match label {
+                                "wbm=enable" => 0,
+                                "wbm=posted_write" => 0xc,
+                                "wbm=release_enable" => 0x14,
+                                "wbm=release_enable2" => 0x18,
+                                "wbm=msdu_enable" => 0x1c,
+                                "wbm=link_enable" => 0x20,
+                                "wbm=chip_id" => 0x24,
+                                "wbm=out1_cfg" => 0x28,
+                                "wbm=out2_cfg" => 0x2c,
+                                "wbm=misc_enable" => 0x30,
+                                "wbm=release" => 0x34,
+                                "wbm=release2" => 0x38,
+                                "wbm=msdu_ring" => 0x4c,
+                                "wbm=link_ring" => 0x50,
+                                "wbm=misc_ring" => 0x54,
+                                "wbm=release_flush" => 0x58,
+                                "wbm=idle" => 0x5c,
+                                "wbm=idle_sequence" => 0x70,
+                                "wbm=parser" => 0x78,
+                                "wbm=sm0" => 0x2010,
+                                "wbm=sm1" => 0x2014,
+                                "wbm=sm2" => 0x2018,
+                                _ => return Err(format!("unknown scalar {label}")),
+                            }
+                    }
+                    _ => return Err(format!("unknown field {field}")),
+                };
+                let value = u32::from_str_radix(value, 16).map_err(|e| e.to_string())?;
+                if registers.insert(offset, value).is_some() {
+                    return Err("duplicate register".into());
+                }
+            }
+        }
+    }
+    if registers.len() != 50 {
+        return Err("incomplete stock receipt".into());
+    }
+    Ok(registers)
+}
+
+fn observe(member: usize, registers: &BTreeMap<u32, u32>) -> Result<Observation, Error<String>> {
+    Observation::read(BOOTS[member], |register| {
+        if register.space != Space::Device {
+            return Err("unexpected register space".into());
+        }
+        registers
+            .get(&register.offset)
+            .copied()
+            .ok_or_else(|| format!("unobserved {register:?}"))
+    })
+}
+
+fn pair() -> Result<[Observation; 2], String> {
+    Ok([
+        observe(0, &capture(0, "after-off")?).map_err(|e| format!("{e:?}"))?,
+        observe(1, &capture(1, "after-off")?).map_err(|e| format!("{e:?}"))?,
+    ])
+}
+
+#[test]
+fn firmware_off_preserves_both_shared_ring_extents_and_non_idle_state() -> Result<(), String> {
+    let after = pair()?;
+    for (member, observed) in after.iter().enumerate() {
+        let before =
+            observe(member, &capture(member, "before-off")?).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(&before, observed);
+        assert_eq!(observed.idle_status(), 0x174fff);
+        assert_eq!(observed.idle_sequence(), 0);
+        assert!(!observed.idle_indicated());
+        assert_eq!(observed.secondary_release_status(), 2 << member);
+        assert!(observed.rings.iter().all(|ring| ring.state.cursors_equal()));
+    }
+    let topology =
+        Topology::correlate(BOOTS, &after[0], &after[1]).map_err(|e| format!("{e:?}"))?;
+    let outbound = topology.links[0][0].ok_or("missing A to B")?;
+    let inbound = topology.links[1][1].ok_or("missing B to A")?;
+    assert_eq!(
+        (
+            outbound.output,
+            outbound.input,
+            outbound.extent.address(),
+            outbound.extent.bytes()
+        ),
+        (0, 1, 0x4e0bdf40, 131_072)
+    );
+    assert_eq!(
+        (
+            inbound.output,
+            inbound.input,
+            inbound.extent.address(),
+            inbound.extent.bytes()
+        ),
+        (1, 0, 0x4e23df40, 131_072)
+    );
+    assert!(topology.links[0][1].is_none());
+    assert!(topology.links[1][0].is_none());
+    assert_eq!(after[0].rings[2].writeback, 0x4e0ddf80);
+    assert_eq!(after[1].rings[1].writeback, 0x4e0ddfc0);
+    Ok(())
+}
+
+#[test]
+fn disabled_ring_keeps_its_dma_reference() -> Result<(), String> {
+    let [mut a, b] = pair()?;
+    a.rings[2].state.misc &= !0x40;
+    assert!(!a.rings[2].state.enabled());
+    assert!(
+        Topology::correlate(BOOTS, &a, &b).is_ok_and(|topology| topology.links[0][0].is_some())
+    );
+    Ok(())
+}
+
+#[test]
+fn incomplete_or_ambiguous_peer_geometry_is_rejected() -> Result<(), String> {
+    let [a, mut b] = pair()?;
+    b.rings[1].state.base_msb ^= 0x100;
+    assert_eq!(
+        Topology::correlate(BOOTS, &a, &b),
+        Err(TopologyError::Unpaired)
+    );
+    let [a, mut b] = pair()?;
+    b.rings[0] = b.rings[1];
+    assert_eq!(
+        Topology::correlate(BOOTS, &a, &b),
+        Err(TopologyError::Overlap)
+    );
+    let [a, mut b] = pair()?;
+    b.rings[1].writeback = 0;
+    assert_eq!(
+        Topology::correlate(BOOTS, &a, &b),
+        Err(TopologyError::Geometry)
+    );
+    let [a, b] = pair()?;
+    assert_eq!(
+        Topology::correlate([BOOTS[1], BOOTS[0]], &a, &b),
+        Err(TopologyError::Foreign)
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_or_inaccessible_register_invalidates_sample() -> Result<(), String> {
+    let mut words = capture(0, "after-off")?;
+    words.remove(&0xa351e4);
+    assert!(matches!(
+        observe(0, &words),
+        Err(Error::Read(ReadError::Access(_)))
+    ));
+    words.insert(0xa351e4, u32::MAX);
+    assert!(matches!(
+        observe(0, &words),
+        Err(Error::Read(ReadError::Unavailable(_)))
+    ));
+    Ok(())
+}

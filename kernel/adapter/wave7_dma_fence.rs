@@ -242,6 +242,20 @@ mod linux {
         Ok(observed)
     }
 
+    /// Firmware-owned inter-radio WBM inventory, not a drain witness.
+    pub(crate) fn observe_powered_wbm(
+        owner: &Owner,
+        firmware: &UserPd,
+    ) -> Result<dp_hw::wbm::Observation> {
+        validate_powered_member(owner, firmware)?;
+        let observed =
+            firmware.with_powered(|| owner.with(|armed| armed.fixed_mapping()?.observe_wbm()))?;
+        if observed.boot() != owner.boot() {
+            return Err(EINVAL);
+        }
+        Ok(observed)
+    }
+
     fn validate_powered_member(owner: &Owner, firmware: &UserPd) -> Result {
         let chip = owner.chip();
         let pd = match chip {
@@ -301,7 +315,9 @@ mod linux {
 }
 
 #[cfg(not(test))]
-pub(crate) use linux::{Observation, PoweredCe, observe, observe_powered_ce, observe_powered_umac};
+pub(crate) use linux::{
+    Observation, PoweredCe, observe, observe_powered_ce, observe_powered_umac, observe_powered_wbm,
+};
 
 #[cfg(test)]
 mod tests {
