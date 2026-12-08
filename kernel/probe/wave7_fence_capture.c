@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/*
- * Independent read-only qualification module. Never binds a radio, changes
- * clocks, or issues a reset. Raw controller access requires separate physical
- * qualification and explicit load-time opt-in. The operator must establish
- * safe AP access throughout each raw read.
- */
+/* Independent read-only GCC qualification; no raw WCSS or PCIe MMIO. */
 #include <linux/debugfs.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
@@ -14,9 +9,6 @@
 #include "wave7_dma_fence.h"
 
 static struct dentry *capture_dir;
-static bool qualify_raw;
-module_param(qualify_raw, bool, 0400);
-MODULE_PARM_DESC(qualify_raw, "Expose raw bridge/PCIe reads after AP access qualification");
 
 #define FIELD(s, obj, member) seq_printf(s, #member "=%08x\n", (obj).member)
 
@@ -58,42 +50,6 @@ static int gcc_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(gcc);
 
-static int bridge_show(struct seq_file *s, void *unused)
-{
-	struct wireless_redox_wave7_bridge b;
-	u64 start = ktime_get_boottime_ns();
-	int ret = wireless_redox_wave7_bridge_snapshot(&b);
-
-	if (ret)
-		return ret;
-	capture_header(s, start, ktime_get_boottime_ns());
-	FIELD(s, b, master_request);
-	FIELD(s, b, master_ack);
-	FIELD(s, b, slave_request);
-	FIELD(s, b, slave_ack);
-	return 0;
-}
-DEFINE_SHOW_ATTRIBUTE(bridge);
-
-static int pcie_show(struct seq_file *s, void *unused)
-{
-	struct wireless_redox_wave7_parf p;
-	u64 start = ktime_get_boottime_ns();
-	int ret = wireless_redox_wave7_parf_snapshot(&p);
-
-	if (ret)
-		return ret;
-	capture_header(s, start, ktime_get_boottime_ns());
-	FIELD(s, p, sys_ctrl);
-	FIELD(s, p, pm_status);
-	FIELD(s, p, wr_addr_halt);
-	FIELD(s, p, ltssm);
-	FIELD(s, p, int_status);
-	FIELD(s, p, status);
-	FIELD(s, p, link_status);
-	return 0;
-}
-DEFINE_SHOW_ATTRIBUTE(pcie);
 #undef FIELD
 
 static int capture_file(const char *name, const struct file_operations *ops)
@@ -115,10 +71,6 @@ static int __init capture_init(void)
 		return capture_dir ? PTR_ERR(capture_dir) : -ENOMEM;
 
 	ret = capture_file("gcc", &gcc_fops);
-	if (!ret && qualify_raw)
-		ret = capture_file("bridge", &bridge_fops);
-	if (!ret && qualify_raw)
-		ret = capture_file("pcie", &pcie_fops);
 	if (ret)
 		debugfs_remove_recursive(capture_dir);
 	return ret;
