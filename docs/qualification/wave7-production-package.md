@@ -11,9 +11,9 @@ contains exactly `wireless_ath12k_native separate\n`. The diagnostic
 package is not the physical module and must never install this marker.
 
 The external OpenWrt implementation is checkpointed at
-[5d7fb45e764087478c6c0e8d9fd76c2448efda48](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/5d7fb45e764087478c6c0e8d9fd76c2448efda48)
+[b37e103390b6570ab458b751ea09acce1cbbd02f](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/b37e103390b6570ab458b751ea09acce1cbbd02f)
 on `wave7-native-production-20261207-8e61`, based on OpenWrt main
-`3ab0d21f1369688c2728f5163740535be4250750`. It adds an opt-in
+`0d295c3e94be3a3e65943b62b11bc2c78b3437f5`. It adds an opt-in
 `acer_wave7_native` image and production-only package, preserves stock
 and diagnostic selections, excludes the C stack, and checks assembled
 NAND/RAM FIT roots before image generation. Kconfig excludes the
@@ -369,3 +369,28 @@ hardlinked outputs and changed APK bytes. The release gate now takes
 the receipt directory rather than an arbitrary rebuilt APK path.
 Temporary builds and keys were cleaned. Actual production composite and
 physical native boot still depend on #355 and #354.
+
+## Independent prerequisite publication (2026-12-08)
+
+- OpenWrt [#46](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/46)
+  merged as 7582c831f1283d55cfe8cdf4d835e1ada9faf324. The signed regdb,
+  native verification selector and reusable package/receipt verification
+  are now on main. Actual resolved stock profile still selects the C
+  cfg80211/mac80211 stack. Its real signed APK installed successfully,
+  authenticated against target certificates, and two independent clean
+  builds reproduced the original (SHA-256 c73935b8c8eee0d8890f61b7ba4717326ee5f08aa8b450d25f6f944dfd6944f0
+  with the same ephemeral signing key). Ten signature/data and four
+  rebuild-receipt rejection cases passed.
+- OpenWrt [#47](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/47)
+  merged as 0d295c3e94be3a3e65943b62b11bc2c78b3437f5. Common NAND/RAM
+  attestation and canonical stock upgrade identity are on main. Actual
+  stock archive and paired RAM/NAND regression passed with 1046 matching
+  shared entries, ten expected RAM-specific entries, six NAND and thirteen
+  RAM rejection cases. The new stock recipe identity regression passed
+  the required CI gate.
+- The production branch incorporates both merges, retains the native
+  identity/RF test extensions (rerun against real stock payloads),
+  and tracks the regulatory kernel-preflight helper in PKG_FILE_DEPENDS.
+  Common procedures are linked to the published documentation rather
+  than duplicated. Both temporary PR worktrees and branches were removed.
+  Production package/source pin still awaits #355 and #354.
