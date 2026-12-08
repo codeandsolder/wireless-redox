@@ -87,7 +87,7 @@ impl Failure {
             Self::Kernel(error) => dispatch::Error::platform(error.to_errno()),
             Self::Shared(error) => error,
             Self::Mac(error) => station::mac_error(error),
-            Self::Ownership | Self::RecoveryRequired => dispatch::Error::IO,
+            Self::Ownership | Self::RecoveryRequired => dispatch::Error::platform(EIO.to_errno()),
         }
     }
 }
