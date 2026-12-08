@@ -79,7 +79,7 @@ type Profile = wireless_cfg80211::inventory::Profile<'static>;
 type Policy = wireless_cfg80211::regulatory::Policy<'static>;
 type Authorities<'a, 'i, 'r> = wave::Authorities<'a, 'i, 'r, Profile, Policy>;
 type StationKeys = wireless_mac80211::rx_security::Keys<[u8; 16]>;
-type ApKeys = wireless_mac80211::runtime::tx::key::HardwareKeys;
+type ApKeys = wireless_mac80211::rx_security::Keys<super::crypto::Key>;
 type Link<'a> = wave::Link<'a, StationKeys, ApKeys, KBox<wireless_cfg80211::regulatory::Grant>, ()>;
 type Staged = wave::Staged<WaveProtocol>;
 #[used]
@@ -552,3 +552,53 @@ static WAVE_RX_PUSH: fn(
 ) -> core::result::Result<(), wave::receive::IngressRejected> = RxWorker::push;
 #[used]
 static WAVE_RX_CLOSE: fn(&kernel::sync::Arc<RxWorker>) -> Result = RxWorker::close_join;
+
+type ApOwner = wave::ap_owner::Owner<super::crypto::Key>;
+type ApGrant = KBox<wireless_cfg80211::regulatory::Grant>;
+type Ap = wireless_core::Ap<ApGrant, ()>;
+type PsStation = wireless_mac80211::ap::power_save::Station;
+type Port = wireless_mac80211::ap::port::Port;
+type ApIdentity = wireless_mac80211::ap::lifecycle::LinkIdentity;
+
+#[used]
+static AP_REGISTER: fn(
+    &mut wireless_core::Radio<HostSkb>,
+    &Ap,
+    wireless_mac80211::runtime::tx::ap::Spec,
+    kernel::sync::Arc<super::netdev::TxStats>,
+) -> DResult<KBox<ApOwner>> = ApOwner::register;
+#[used]
+static AP_POPULATE: fn(
+    &mut ApOwner,
+    &mut wireless_core::Radio<HostSkb>,
+    &Ap,
+    &PsStation,
+    &Port,
+    ApIdentity,
+    bool,
+) -> DResult<()> = ApOwner::populate;
+#[used]
+static AP_PROJECT: for<'a> fn(
+    &'a ApOwner,
+    &'a Ap,
+    &'a PsStation,
+    &'a Port,
+    wireless_cfg80211::runtime::ap::Binding,
+    super::data_vdev::Binding,
+    &'a super::data_peer::Owner,
+    Option<wave::RawSequence>,
+) -> DResult<wave::ApLink<'a, ApKeys, ApGrant, ()>> = ApOwner::link;
+#[used]
+static AP_CLOSE: fn(&mut ApOwner, &mut wireless_core::Radio<HostSkb>) -> DResult<()> =
+    ApOwner::close;
+#[used]
+static AP_DRAIN: fn(
+    &ApOwner,
+    &mut wireless_core::Radio<HostSkb>,
+) -> DResult<Option<wireless_mac80211::runtime::tx::Packet<HostSkb>>> = ApOwner::drain;
+#[used]
+static AP_RETIRE: fn(
+    &mut ApOwner,
+    &mut wireless_core::Radio<HostSkb>,
+    &wave::status::Queue,
+) -> DResult<ApKeys> = ApOwner::retire;

@@ -6,6 +6,8 @@
 //! the physical peer/ingress lock. WBM callbacks return the original skb
 //! with its exact scheduler receipt, not a lookup by reusable firmware ID.
 
+#[path = "wave7_datapath/ap_owner.rs"]
+pub(crate) mod ap_owner;
 #[path = "wave7_datapath/core_sink.rs"]
 pub(crate) mod core_sink;
 #[path = "wave7_datapath/producer.rs"]

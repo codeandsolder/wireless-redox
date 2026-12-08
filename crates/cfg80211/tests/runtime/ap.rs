@@ -739,6 +739,7 @@ mod control_port_test {
             },
         ))?;
         credit.commit();
+        assert!(statuses.owns_peer(route.owner()));
         assert!(radio.start_round(Ac::BestEffort));
         let Selection::Ready(q) = check(radio.next_queue(Ac::BestEffort))? else {
             return Err("no AP queue".into());
@@ -787,6 +788,7 @@ mod control_port_test {
         assert_eq!(namespace, NS);
         assert_eq!(completed.packet.as_ptr(), original);
         assert!(statuses.finish(cookie).is_err());
+        assert!(!statuses.owns_peer(route.owner()));
         Ok(())
     }
 

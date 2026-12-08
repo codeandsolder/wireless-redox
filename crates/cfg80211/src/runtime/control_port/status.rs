@@ -342,6 +342,16 @@ impl<P, N, S: DerefMut<Target = [Slot<P, N>]>> Queue<P, N, S> {
             .any(|s| s.binding.activation.interface() == id)
     }
 
+    /// Whether this exact original scheduler peer still owns a status.
+    /// Unrelated AP associations must not block a single-peer teardown.
+    #[must_use = "retain the original peer until its notifications join"]
+    pub fn owns_peer(&self, owner: wireless_mac80211::tx_scheduler::OwnerId) -> bool {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.0.as_ref())
+            .any(|status| status.route.owner() == owner)
+    }
+
     /// No accepted status or delivery still owns storage.
     #[must_use = "join every original notification before retiring the frontend"]
     pub fn empty(&self) -> bool {
