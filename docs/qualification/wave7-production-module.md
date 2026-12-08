@@ -47,21 +47,29 @@ rejects roles outside the physical Station/AP/Mesh/Monitor set and rejects
 MLO during separate-wiphy qualification. Physical occupied spectrum is
 the union of 20 MHz intervals, retaining gaps; the same implementation
 is used by MT7925. It does not establish regulatory authorization.
+Both drivers derive their own capabilities using the shared IEEE HT/VHT/HE/EHT
+wire types and a single native wiphy serializer. EHT MCS/NSS and PPE
+attributes carry their actual wire extent rather than backing-array padding.
 
 ## Qualification boundary
 
-Use scripts/ath12k-production-qualification.sh with the original prepared
-Wave7 kernel output, private campaign build scratch and the managed
-kernel make wrapper. It requires the native kernel configuration and
-real sender-cookie exports, builds the actual module and checks AArch64,
-release/vermagic, both OF aliases, imports and emitted stack frames.
-It must not treat a metadata-only adapter object as a module pass.
+Run `scripts/ath12k-production-qualification.sh KERNEL_OUTPUT SCRATCH ARTIFACT_DIR MANAGED_KERNEL_MAKE`
+with the original prepared Wave7 kernel output, private campaign build
+scratch, a new destination directory and the managed kernel make wrapper.
+The script requires a clean committed source tree, native kernel configuration,
+module unload support and real sender-cookie exports. It builds the actual
+module and checks AArch64, release/vermagic, both OF aliases, module entry
+symbols, imports and emitted stack frames in all five Rust objects.
+After all checks pass it atomically retains the exact validated .ko and its
+SHA-256, source/ABI, import and frame receipts for the leased physical bind.
+Temporary build objects are removed regardless of the result.
+A metadata-only adapter object is not a module pass.
 
-Checkpoint evidence: focused ath12k qmi_host (6), ath12k radio_profile (6)
-and mt7925 profile (7) tests passed, with strict affected Clippy passing.
-Actual Linux 6.18.64 ARM64 Kbuild compiled the adapter graph (module.o)
-and target Rust crates. The concrete production module entry is not yet
-linked or qualified: it requires the shared physical DMA fence owner
+Checkpoint evidence is retained in the campaign worker records. The
+recovered adapter graph compiles against the actual Linux 6.18.64 ARM64
+Kbuild ABI; all five Rust object frame maxima are below 2048 bytes.
+The concrete production module entry is not yet linked or qualified:
+it requires the shared physical DMA fence owner
 from #354, plus the real upper callback and capability composition.
 The package contract is coordinated with #272; the AP/STA control and
 packet owners are coordinated with #356/#357. A success-returning
