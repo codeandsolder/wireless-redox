@@ -80,11 +80,49 @@ static const struct {
 	[STATUS_SIZE] = { "status_size", 0x105c },
 };
 
+/*
+ * Exact common UMAC SRNG register pairs from ipq5332_regs/qcn6432_regs
+ * and the stock HAL SRNG configuration. These are ordinary driver-owned
+ * ring registers, not the inaccessible TCSR or root-port apertures.
+ * Include the WBM idle link ring, which may use scattered storage.
+ */
+static const struct {
+	const char *name;
+	u32 base, head;
+} umac_rings[] = {
+	{ "reo-destination-0", 0xa38500, 0xa3b048 },
+	{ "reo-destination-1", 0xa38578, 0xa3b050 },
+	{ "reo-destination-2", 0xa385f0, 0xa3b058 },
+	{ "reo-destination-3", 0xa38668, 0xa3b060 },
+	{ "link-release",      0xa3437c, 0xa37010 },
+	{ "tcl-0",             0xa44910, 0xa46000 },
+	{ "tx-completion-0",   0xa34e08, 0xa370c8 },
+	{ "tcl-1",             0xa44988, 0xa46008 },
+	{ "tx-completion-1",   0xa34e80, 0xa370d0 },
+	{ "tcl-2",             0xa44a00, 0xa46010 },
+	{ "tx-completion-2",   0xa34ef8, 0xa370d8 },
+	{ "tcl-3",             0xa44a78, 0xa46018 },
+	{ "tx-completion-3",   0xa34f70, 0xa370e0 },
+	{ "reinject",          0xa38320, 0xa3b028 },
+	{ "rx-release",        0xa35060, 0xa370f0 },
+	{ "exception",         0xa388c0, 0xa3b088 },
+	{ "reo-command",       0xa382a8, 0xa3b020 },
+	{ "reo-status",        0xa38aa0, 0xa3b0a8 },
+	{ "idle-link",         0xa34d3c, 0xa370b8 },
+};
+
+struct umac_sample {
+	u32 base_msb, misc, head, tail;
+};
+
 struct ce_sample {
 	int state; /* 0 unobserved, 1 filling, 2 complete, 3 rejected */
 	u64 begin_ns, end_ns;
 	u32 selector, count;
 	u32 words[CE_COUNT][CE_WORDS];
+	struct umac_sample umac[ARRAY_SIZE(umac_rings)];
+	unsigned int umac_count;
+	u32 reo_enable, idle_control, idle_size;
 };
 
 struct member {
@@ -202,7 +240,11 @@ static bool powered_mapping(struct member *m, struct ce_sample *sample)
 		return (sample->selector & ~0x3fU) == HYBRID_STATIC_SELECTOR;
 	}
 
-	return !copy_from_kernel_nofault(&mem, ab + ABI_MEM_CE, sizeof(mem)) &&
+	return !copy_from_kernel_nofault(&mem, ab + ABI_MEM, sizeof(mem)) &&
+	       !IS_ERR_OR_NULL(mem) &&
+	       !copy_from_kernel_nofault(&len, ab + ABI_MEM_LEN, sizeof(len)) &&
+	       len >= 0xa46020 &&
+	       !copy_from_kernel_nofault(&mem, ab + ABI_MEM_CE, sizeof(mem)) &&
 	       !IS_ERR_OR_NULL(mem) &&
 	       !copy_from_kernel_nofault(&base, ab + ABI_CE_REMAP_BASE, sizeof(base)) &&
 	       base == 0x740000 &&
@@ -267,6 +309,28 @@ static void notrace observe_ce(unsigned long ip, unsigned long parent_ip,
 			}
 			sample->count++;
 		}
+		/* The normal HIF read path covers the fixed UMAC aperture. */
+		for (word = 0; word < ARRAY_SIZE(umac_rings); word++) {
+			const u32 base = umac_rings[word].base;
+			const u32 head = umac_rings[word].head;
+			struct umac_sample *ring = &sample->umac[word];
+
+			ring->base_msb = m->read(ab, base + 4);
+			ring->misc = m->read(ab, base + 0x10);
+			ring->head = m->read(ab, head);
+			ring->tail = m->read(ab, head + 4);
+			if (ring->base_msb == U32_MAX || ring->misc == U32_MAX ||
+			    ring->head == U32_MAX || ring->tail == U32_MAX)
+				goto rejected;
+			sample->umac_count++;
+		}
+		sample->reo_enable = m->read(ab, 0xa38000);
+		sample->idle_control = m->read(ab, 0xa34240);
+		sample->idle_size = m->read(ab, 0xa34244);
+		if (sample->reo_enable == U32_MAX ||
+		    sample->idle_control == U32_MAX ||
+		    sample->idle_size == U32_MAX || !powered_mapping(m, sample))
+			goto rejected;
 		sample->end_ns = ktime_get_boottime_ns();
 		smp_store_release(&sample->state, CE_STATE_DONE);
 		return;
@@ -305,6 +369,15 @@ static int ce_show(struct seq_file *s, void *unused)
 						   sample->words[ce][word]);
 				seq_putc(s, '\n');
 			}
+			for (word = 0; word < sample->umac_count; word++) {
+				const struct umac_sample *ring = &sample->umac[word];
+
+				seq_printf(s, "umac=%s base_msb=%08x misc=%08x head=%08x tail=%08x\n",
+					   umac_rings[word].name, ring->base_msb,
+					   ring->misc, ring->head, ring->tail);
+			}
+			seq_printf(s, "reo_enable=%08x idle_control=%08x idle_size=%08x\n",
+				   sample->reo_enable, sample->idle_control, sample->idle_size);
 		}
 	}
 	return 0;
