@@ -11,7 +11,7 @@ contains exactly `wireless_ath12k_native separate\n`. The diagnostic
 package is not the physical module and must never install this marker.
 
 The external OpenWrt implementation is checkpointed at
-[85be2c5a9b27f3b600b9d24724a7dadd2586aa58](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/85be2c5a9b27f3b600b9d24724a7dadd2586aa58)
+[e54d53b5085d6abfe2a34bdec1384457767339e6](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/e54d53b5085d6abfe2a34bdec1384457767339e6)
 on `wave7-native-production-20261207-8e61`, based on OpenWrt main
 `3ab0d21f1369688c2728f5163740535be4250750`. It adds an opt-in
 `acer_wave7_native` image and production-only package, preserves stock
@@ -50,9 +50,19 @@ Invoke from the wireless-redox worktree:
 ```sh
 scripts/target-kbuild-qualification.sh wave7-production-package \
     "$OPENWRT" "$KERNEL" "$PRODUCTION_APK" "$WPAD_APK" "$COMMON_APK" \
-    "$REBUILT_APK" "$IMAGE_ROOT" "$SOURCE_ARCHIVE" "$SOURCE_REV" \
+    "$REBUILT_APK" "$NAND_SYSUPGRADE" "$SOURCE_ARCHIVE" "$SOURCE_REV" \
     wireless_ath12k_native separate "$SCRATCH"
 ```
+
+Both stock and native image profiles emit the canonical physical-board
+archive directory `sysupgrade-acer_wave7` and exactly one supported device
+`acer,wave7`. The real router upgrader and vendor OTA packer require
+this archive identity. The production gate extracts the emitted NAND
+sysupgrade artifact with OpenWrt host tools, checks the exact board metadata,
+FIT CRC32/SHA1, decompressed normal-build kernel and DTB, NAND boot
+arguments and SquashFS root revision. A staged root cannot substitute for
+that image. Both FIT pipelines guard the assembled root; separate emitted
+RAM artifact and hardware boot qualification remain outstanding.
 
 The acceptance gate uses the actual generated config and package inventory,
 kernel Module.symvers and in-tree module vermagic, immutable source commit
@@ -105,6 +115,11 @@ without reading any hashes: the Wave7 management endpoint subsequently
 offered only the ssh-rsa host-key algorithm, unlike the earlier OpenWrt
 session. Confirm the current boot/management identity with the hardware
 owner before another physical operation; no SSH configuration was changed.
+At 01:49 Warsaw a fresh exclusive lease confirmed vendor fallback using
+the already pinned vendor SSH identity: Acer T7c 19.07-SNAPSHOT
+r6-43ef078dc, release 1.01.000067, Linux 5.4.213. The lease was released
+without writes; #354 hardware owner notified. No native physical test
+is claimed.
 
 ## Focused regression receipt
 
@@ -120,8 +135,27 @@ feature queries. Actual APK installed-version matching was checked using
 the real apk-tools 3.0.5 and libc/libgcc1 APKs. The diagnostic source
 archive was independently compared to its pinned Git tree and file modes.
 The real prepared kernel's CMAC module exports the crypto-cmac alias.
+The actual OpenWrt package-metadata and m+ Kconfig merge with the existing
+kernel target config retains built-in AEAD/HASH/MANAGER/AES/CTR/CCM/GCM/
+GHASH/LIB_AES/LIB_ARC4/LIB_GF128MUL/CRC32 and modular CMAC.
+Its predicted input ABI fingerprint is 5fc5d8fb707555df0b924c00e511e011,
+not the actual previous diagnostic ABI acea0c779303a41aeb9f3d5638d8f074.
+The native configuration omits unrelated optional crypto packages; no
+production kernel build or final Kbuild ABI is claimed.
 
-The wireless-side focused gate exercises 78 cases (all passed on
+The actual OpenWrt archive recipe and router archive validator passed
+for both board profiles using real stock payloads. The NAND extraction
+regression repacked the unchanged real stock FIT/SquashFS with canonical
+metadata, verified the resulting artifact and native exclusion, and rejected
+wrong board, duplicate device metadata, FIT CRC corruption, wrong kernel,
+wrong DTB and mismatched root revision. The reference stock FIT is
+9258ee2d5c2b9d154552d000fc8deb647bc85a02efc9c1086700736473757be4;
+SquashFS is
+1140c06e3e7feff6c9970d8961a2155797a6bdca665281d47d78e279c1836360.
+This is extraction regression evidence, not a native production image.
+See the external `scripts/wave7/host/tests/test-wave7-sysupgrade-extraction.sh`.
+
+The wireless-side focused gate exercises 83 cases (all passed on
 2026-12-08; the eight real Kconfig scenarios passed again):
 
 ```sh

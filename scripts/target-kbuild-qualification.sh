@@ -8,7 +8,7 @@
 #        wave7-diagnostic-package OPENWRT KERNEL DIAGNOSTIC_APK SCRATCH
 #        wave7-package OPENWRT KERNEL DIAGNOSTIC_APK WPAD_APK COMMON_APK SCRATCH
 #        wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK
-#            REBUILT_APK IMAGE_ROOT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH
+#            REBUILT_APK NAND_SYSUPGRADE SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH
 set -eu
 
 # Use the actual Wave7 OpenWrt checkout's authoritative diagnostic APK
@@ -21,7 +21,7 @@ wave7_preflight() (
         diagnostic:4|complete:6|production:12) ;;
         *) echo "usage: $0 wave7-diagnostic-package OPENWRT KERNEL DIAGNOSTIC_APK SCRATCH" >&2
            echo "       $0 wave7-package OPENWRT KERNEL DIAGNOSTIC_APK WPAD_APK COMMON_APK SCRATCH" >&2
-           echo "       $0 wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK REBUILT_APK IMAGE_ROOT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
+           echo "       $0 wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK REBUILT_APK NAND_SYSUPGRADE SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
            exit 2 ;;
     esac
     scripts=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -39,7 +39,7 @@ wave7_preflight() (
     fi
     if [ "$phase" = production ]; then
         rebuilt=$(realpath "$1")
-        image_root=$(realpath "$2")
+        image=$(realpath "$2")
         archive=$(realpath "$3")
         source_revision=$4
         module=$5
@@ -87,6 +87,14 @@ wave7_preflight() (
         sha256sum "$wpad" "$common" "$tree/tmp/.packageinfo" >> "$work/inputs.sha256"
     fi
     if [ "$phase" = production ]; then
+        # The real NAND FIT uses KDIR/vmlinux (not the subsequently relinked
+        # initramfs kernel). Bind the emitted artifact to that normal build.
+        normal_kernel="$(dirname "$kernel")/vmlinux"
+        normal_dtb="$(dirname "$kernel")/image-ipq5332-acer-wave7.dtb"
+        sha256sum "$image" "$normal_kernel" "$normal_dtb" >> "$work/inputs.sha256"
+        "$tree/scripts/wave7/host/extract-wave7-sysupgrade.sh" \
+            "$image" "$tree/staging_dir/host/bin" "$normal_kernel" "$normal_dtb" "$work/nand"
+        image_root="$work/nand/root"
         "$scripts/wave7-production-package.sh" "$tree" "$kernel" "$wireless_apk" \
             "$rebuilt" "$image_root" "$archive" "$source_revision" "$module" "$layout" "$work"
     else
