@@ -683,3 +683,86 @@ mutation. No fresh boot identity or firmware hash was obtained.
 Receipts in physical-qualification-20261206:
 wave7-fence-354-20261208-firmware-identity and
 wave7-fence-354-20261208-firmware-identity-pinned-rsa.
+
+### Live-matched TME root shutdown implementation (2026-12-08)
+
+The actual signed TMEL.WNS.1.1-00087-IPQ53xx patch image contains
+a root shutdown replacement, not just mailbox forwarding into ROM.
+The previous uncertainty about presence of a physical stop routine
+in the patch is resolved. Its ROM dispatch slot numbering, coverage
+of every producer and post-stop fabric completion are not.
+
+Physical identity: exclusive leased wired vendor SSH alias `wave7`,
+strict pinned host key, source 192.168.76.2 on enp4s0f4u2u4.
+Boot 73fe4ba5-bd95-4df7-b3b0-a47070b1dc89, kernel 5.4.213,
+Acer T7c vendor release 1.01.000067 (r6-43ef078dc), not the
+6.18.64 test image. Both QSEE NAND slots (mtd5/mtd6) match the
+archived QSEE SHA256 above; both TME slots (mtd9/mtd10) match
+the archived TME SHA256 above. Boot identity bracketed reads.
+This confirms installed secure firmware identity independently of
+which redundant slot was selected; it is not a trace of a live
+TME callback. No changes to router or boot selection. Receipts:
+`wave7-fence-354-20261208-vendor-tme-identity` and
+`wave7-fence-354-20261208-vendor-secure-slots` in physical-qualification-20261206.
+
+RISC-V ELF load section at 0x30412230 (file 0x4230) contains
+patch entry pointer 0x30413866 at VA 0x304129c4 (file 0x49c4);
+adjacent 0x304129c0 points to matching start/authentication patch
+0x304137a8. Ghidra export and independent LLVM instruction listing:
+Acer /home/jan/analysis/wave7-dma-fence-354-20261207/
+tme-pas-patch.txt and tme-disassembly.txt.
+
+The root branch of 0x30413866 takes subsystem ID 0xd and
+requires word 0x3208000c equal to 2 after ROM context checks.
+At 0x30413916 it calls 0x30413272 and stores its result in the
+response word at 0x3041391c. Root shutdown sequence:
+
+1. Write 1 to 0x0194f000, poll 0x0194f004 bit0, at most 2000
+   iterations with ROM delay(1000). Result 0 on ack, 5 on timeout.
+2. Assert Q6 BCR 0x01818000 (GCC_WCSS_Q6_BCR, not WCSS_BCR).
+3. Write zero to GCC offsets 0x25020, 0x250a0, 0x25018,
+   0x25014, 0x2501c, 0x2500c and 0x25024. These are Q6 clock
+   controls (TSCTR, TRIG, AHB_S, AHB, ATBM, AXIM, PCLKDBG).
+4. Clear halt request, ROM delay(2000), clear Q6 BCR, return the
+   original poll result. This reset/clock sequence occurs even
+   on timeout. No AXI_IDLE_REG read or explicit hardware
+   readback of the clock gates follows the writes.
+
+The caller then invokes 0x30413346 (cleanup of tracked memory
+region control records), and returns success status only if
+the shutdown result was zero and final ROM context operation
+succeeds. The patch function's own return value 1 is separate
+from the actual output status. Child 0x12/0x63 branches clear
+their tracked region control words, not this root halt sequence.
+The matching root start path 0x304137a8 calls 0x30413158,
+which pulses Q6 BCR, sets the same seven clock words plus
+WCSS_ECAHB (0x25058), and then starts the Q6 through 0x304131ac.
+
+QSDK IPQ5332 tcsr_q6_block base 0x01945000 + first halt-regs
+offset 0xa000 is exactly the TME halt request, confirming that
+this is the Q6 bus interface halt distinct from the WCSS
+master/slave bridge reset pair at 0x01945018/20. The pinned
+kernel GCC reset declarations identify the specific clock
+controls. TME does not demonstrate a held WCSS/CE/PCIe fence:
+it clears the Q6 halt and BCR, leaves WCSS_ECAHB untouched
+at shutdown, does not explicitly stop the independent radio
+engines or poll the endpoint/fabric flush. A successful root
+PAS stop is stronger than previously understood, but it does
+not by itself qualify safe reclamation of all DMA allocations.
+The ROM dispatcher mapping service 10 command 3 to the patch
+slot remains unavailable in the NAND ELF; do not claim that
+we have a live trace of this specific callback.
+
+The prior Linux 6.18.64 stock-cycle receipt sampled Q6 BCR
+but not the seven Q6 clock controls. Its unchanged GCC samples
+cannot contradict the newly decoded Q6 clock shutdown. Extend
+the existing provider-backed capture with those seven words
+and neighboring Q6_AXIS and WCSS_ECAHB, keeping raw values and
+the diagnostic-only contract. No direct MMIO access added.
+Seven focused Rust tests pass; ShellCheck -x passes; the updated
+read-only module builds and modpost passes on the prepared ARM64
+6.18.64 kernel via managed sccache. Existing toolchain STAGING_DIR
+and stripped MODULE_DESCRIPTION warnings persist. Build scratch
+removed; build log in worker build/tme-q6-observe/build.log.
+Next physical observation requires the coordinator's restored
+Linux 6.18.64 test image and renewed exact module ABI preflight.
