@@ -54,8 +54,7 @@ producer drainage and hardware quiescence before retiring the group.
 
 Physical spectrum ranges use the shared IEEE 802.11 union of occupied
 20 MHz intervals, preserving gaps rather than advertising a continuous
-min/max envelope. MT7925's equivalent implementation must migrate to
-this shared helper after coordination with its current file owner.
+min/max envelope. Both hardware families use this shared helper.
 
 The production Kbuild excludes the legacy netdev helper and emits stack
 sizes for all five Rust objects. The production qualification script
@@ -64,25 +63,54 @@ ARM64 module, native-only target configuration, OF aliases, imports,
 entry/exit symbols, ABI release and stack bounds. The exact qualified
 module bytes and receipts are retained for physical qualification.
 
+## Regulatory ownership
+
+The module retains the original signed regulatory database and verified
+world domain before native family registration. The database is verified
+against the pinned kernel trust anchors and parsed in native Rust; no
+unchecked substitute or guessed country is accepted. Global discovery
+and RF policy are distinct projections of the same original ordered
+rules. Radio capabilities are additionally restricted to the connected
+physical band and acknowledged firmware PHY, without widening the
+physical restrictions in the live report.
+
+Wave7's firmware-managed domain is not replaced by the global world
+domain. Per-radio policy preserves original regulatory rule alternatives,
+passive receive, and exact firmware-programmed scan geometry. Weather
+radar CAC is scoped to affected channels. A user country transition must
+notify the original per-radio owner and revoke obsolete admission before
+changing the global report. Persistent DFS primitives from #376 are now
+in the base; #377 must connect their actual storage and radar ownership
+to the production radio lifecycle.
+
+## Partial startup recovery
+
+Private preflight is separate from irreversible retention. The original
+group may unwind normally if startup was rejected or cancelled before
+the first retain attempt. Once retention has been attempted, even on
+error, the exact group remains owned by the recovery cursor. Exposed
+recovery closes admission, joins all submission producers, joins native
+callbacks, halts powered DMA before firmware shutdown, establishes
+actual group isolation, and only then drains and releases resources.
+
 ## Checkpoint qualification
 
-Focused platform_group, qmi_host, radio_profile and ul_ofdma tests:
-29 passed. Strict affected Clippy, shellcheck and shell syntax passed.
-The original UL OFDMA streaming revalidation fix was recovered from
-696d9a7; the previously reproduced ARM64 3152-byte stack frame is now
-below the 2048-byte target bound. Native ARM64 object compilation against
-prepared Linux 6.18.64 succeeds: module 1968, ath12k 1952, mac80211 1744,
-cfg80211 1456, ieee80211 544 bytes maximum. Managed sccache and pinned
-nightly used.
+Recovered regression suite: 306 passed, one pre-existing ignored fixture.
+Post-merge focused suite covering recovery, WSI, primary migration and
+regulatory/DFS integration: 190 passed. Strict affected Clippy passed,
+including the DFS store crate. The original UL OFDMA streaming
+revalidation fix keeps its previously reproduced 3152-byte ARM64 stack
+frame below the 2048-byte target bound. Native ARM64 object compilation
+against prepared Linux 6.18.64 succeeds: module 1968, ath12k 1952,
+mac80211 1744, cfg80211 1456, ieee80211 544 bytes maximum. Managed
+sccache and pinned nightly used.
 
 ## Integration boundary
 
-Earlier architectural checkpoint 933c924 remains in the campaign
-checkpoint archive. Its shared PHY/wiphy report, verified regulatory
-database and per-radio policy changes must be reconciled with currently
-owned shared files. The concrete module still requires the actual DMA
-fence (#354), upper AP/STA control (#356) and packet/completion ownership
-(#357), including reconciliation of the recovery interfaces with the
-actual producer drainage and powered DMA fence sequence.
+The archived 933c924 shared PHY/wiphy report, verified regulatory
+database and per-radio policy changes have been reconciled with current
+main. The concrete module still requires the actual DMA fence (#354),
+upper AP/STA control (#356), and packet/completion ownership (#357).
 No dummy fence, unconnected upper or legacy fallback is permitted.
-This checkpoint is not a linked or physically bound native module.
+The present checkpoint is object-qualified, not a linked or physically
+bound native module.
