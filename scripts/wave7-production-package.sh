@@ -36,6 +36,24 @@ reject_match() {
     fi
 }
 
+# Qualify a published main-branch source, not a local or campaign-only
+# checkpoint. The caller must fetch origin/main before the acceptance run.
+check_published_source() {
+    local repo=$1 revision=$2
+    [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || fail 'full source revision required'
+    test "$(git -C "$repo" cat-file -t "$revision")" = commit || fail 'source revision is not a commit'
+    git -C "$repo" merge-base --is-ancestor "$revision" refs/remotes/origin/main ||
+        fail 'source revision is not published on origin/main'
+}
+
+# A newly added patch or source file is just as significant as a tracked
+# modification. Ignore normal generated build outputs, not source overlays.
+check_clean_tree() {
+    local tree=$1 status
+    status=$(git -C "$tree" status --porcelain=v1 --untracked-files=all) || return 1
+    test -z "$status" || fail "OpenWrt source differs from recorded revision: $status"
+}
+
 selected_profile() {
     local config=$1 package=$2 feature pkg
     rg -Fxq 'CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native=y' "$config" ||
@@ -107,7 +125,7 @@ main() (
     apk="$tree/staging_dir/host/bin/apk"
     boot="$tree/target/linux/qualcommbe/ipq53xx/base-files/lib/functions/wave7-native-radio.sh"
     audit="$tree/scripts/wave7/host/wmi-transport-lifetime/audit-kernel-module-closure.py"
-    [[ "$source_revision" =~ ^[0-9a-f]{40}$ ]] || fail 'full source revision required'
+    check_published_source "$repo" "$source_revision"
     [[ "$module" =~ ^wireless_[a-zA-Z0-9_]+$ && "$module" != *_test && "$module" != *_probe ]] ||
         fail 'concrete normalized production module name required'
     [[ "$layout" == group || "$layout" == separate ]] || fail 'group or separate layout required'
@@ -133,13 +151,12 @@ main() (
     test "${archive##*/}" = "wireless-redox-$source_revision.tar.gz"
     archive_hash=$(sha256sum "$archive")
     rg -Fxq "PKG_HASH:=${archive_hash%% *}" "$recipe"
-    git -C "$repo" cat-file -e "$source_revision^{commit}"
     git -C "$repo" cat-file -e "$source_revision:kernel/production/ath12k/Kbuild"
     git -C "$repo" cat-file -e "$source_revision:kernel/production/ath12k/module.rs"
     work=$(mktemp -d "$scratch/native-wave7-production.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
     trap 'exit 1' HUP INT TERM
-    git -C "$tree" diff --quiet HEAD -- || fail 'OpenWrt tracked source differs from recorded revision'
+    check_clean_tree "$tree"
     owrt_revision=$(git -C "$tree" rev-parse HEAD)
     sha256sum "$config" "$kernel/.config" "$kernel/Module.symvers" \
         "$kernel/.vermagic" "$recipe" "$inventory" "$archive" "$package" "$rebuilt" > "$work/inputs.sha256"
@@ -278,7 +295,8 @@ main() (
     sha256sum "$binary" "$installed" "$root/etc/wave7/native-radio-policy"
     sha256sum -c "$work/inputs.sha256"
     test "$(git -C "$tree" rev-parse HEAD)" = "$owrt_revision"
-    git -C "$tree" diff --quiet HEAD -- || fail 'OpenWrt tracked source changed during qualification'
+    check_clean_tree "$tree"
+    check_published_source "$repo" "$source_revision"
     printf 'OpenWrt %s; wireless-redox %s; policy %s %s\n' \
         "$owrt_revision" "$source_revision" "$module" "$layout"
     echo 'WAVE7 PRODUCTION APK AND IMAGE ROOT PASS (no physical radio test)'
