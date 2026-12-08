@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Read-only Linux time-quality ABI.
-#![allow(unsafe_code, reason = "Read-only libc clock and credential ABI")]
+#![expect(unsafe_code, reason = "Read-only libc clock and credential ABI")]
 
 use std::mem::MaybeUninit;
 use wireless_cfg80211::regulatory::{ClockBounds, dfs_io::ClockSample};
