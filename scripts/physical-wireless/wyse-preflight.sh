@@ -634,6 +634,8 @@ native_vm() {
     sha256sum -c "$root/native-image.sha256"
     sha256sum -c "$root/native-objtool.sha256"
     native_abi_receipt > "$root/native-abi.sha256"
+    "$kernel/source/scripts/extract-ikconfig" "$kernel/arch/x86/boot/bzImage" > "$root/native-embedded-config.txt"
+    cmp "$kernel/.config" "$root/native-embedded-config.txt"
     [[ -x $kernel/usr/gen_init_cpio ]] || die "Missing actual target initramfs generator"
     "$repo/kernel/probe/check-stack.sh" "$frame_limit" \
         "$root/native-module/production_core_test.o" "$root/native-module/wireless_mac80211.o" \
@@ -651,7 +653,7 @@ native_vm() {
     "$repo/kernel/probe/check-emmc-boot.sh" "$kernel/arch/x86/boot/bzImage" "$root" > "$root/native-emmc.log" 2>&1 ||
         { tail -100 "$root/native-emmc.log" >&2; return 1; }
     sha256sum "$kernel/arch/x86/boot/bzImage" "$module" "$root/native-vm.log" "$root/native-stack.log" \
-        "$root/native-emmc.log" "$root/native-abi.sha256" > "$root/native-vm.sha256"
+        "$root/native-emmc.log" "$root/native-abi.sha256" "$root/native-embedded-config.txt" > "$root/native-vm.sha256"
     printf 'EXACT WYSE IMAGE KVM PRODUCTION LIFECYCLE PASS\n'
 }
 
