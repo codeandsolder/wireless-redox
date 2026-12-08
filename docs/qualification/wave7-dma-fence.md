@@ -1064,3 +1064,42 @@ d034b488 (arg 0x100012), d0363750, d0347744, d011f120,
 d001bbe0. These are comparison candidates, not proven DMA drains.
 The archived WBM descriptors do not establish that an executable
 drain is called during firmware OFF.
+
+### Live PAS response qualification (2026-12-08)
+
+Separate direct coordinator/SSH/build/preflight calls succeeded, with
+no sudo or nested argument-forwarding shell. The original boot remains
+a0a58c7e-3367-47f1-b2ce-6817babc4ff1. Rebuilt stock observer SHA256
+6655ffc859eba3c2e709952fa928f863c228e69f572a088bee410af2311049b7;
+fresh GCC module SHA256 b8d573002b3b0c42e1c7e20bc28523a0e7b3c57792a500caba12633edb8c5870.
+Both exact live FIT/export ABI preflights passed. The new private trace
+filter captures original standard SIP PAS shutdown and auth/reset calls
+and their responses, without initiating any extra secure calls.
+
+Physical receipt wave7-fence-354-20261208-pas-cycle, cycle.txt SHA256
+74d87f88eb458b80db2873343ab0fe39480f736f157210c1931b06d2f6c14d70.
+12,998 trace events with zero drops/overruns. All six SMC calls
+completed with ret=0, res_to_callee=0 and res0/res1/res2=0.
+
+| Operation | PAS ID | Request boottime (s) | Completion boottime (s) |
+| --- | --- | --- | --- |
+| shutdown | 0x112 | 16207.516490 | 16207.516814 |
+| shutdown | 0x212 | 16207.782570 | 16207.782886 |
+| shutdown | 0xd | 16207.783496 | 16207.786403 |
+| auth/reset | 0xd | 16208.940474 | 16209.011200 |
+| auth/reset | 0x112 | 16209.024755 | 16209.025094 |
+| auth/reset | 0x212 | 16209.355459 | 16209.355792 |
+
+Original AP and all three remoteprocs restored in the same boot,
+observer modules removed, lease released. This confirms actual
+successful secure-monitor responses and group ordering; the previously
+identified TME Q6-only stop does not establish a held peripheral fence.
+
+The stock integrated-radio umacnoc_qdss/status endpoint was also read:
+configured=1, active=0, start_requested=0, etr_ready=0,
+etr_base=0x4cd00000, etr_size=1048576, etr_alloc_size=0,
+proactive_mem_info=0, mem_req_seen=1, mem_req_before_config=0,
+mem_req_invalid=0. The installed driver's qdss.c requires an accepted
+ETR allocation for raw_etr. Current status therefore does not qualify
+NoC tracing; no QDSS start/reload/clear was performed. No host CE
+halt write was attempted in this pass.
