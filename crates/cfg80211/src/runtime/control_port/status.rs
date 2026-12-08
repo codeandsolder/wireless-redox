@@ -30,6 +30,7 @@ pub struct Completed<P> {
 
 #[derive(Debug)]
 enum State<P> {
+    Reserved,
     Awaiting,
     Ready(Completed<P>),
     Sending(Completed<P>),
@@ -54,25 +55,43 @@ impl<P, N> Slot<P, N> {
     pub const EMPTY: Self = Self(None);
 }
 
-/// Private credit before scheduler admission. Dropping this reservation
-/// leaves the slot empty; the consumed cookie number is never reused.
+/// Private credit before scheduler admission.
+///
+/// The original status is
+/// constructed in its preallocated slot, not moved through the caller's
+/// stack. Dropping the reservation rolls back the slot without reusing
+/// the consumed cookie number.
 #[must_use = "commit only after original packet acceptance"]
 #[derive(Debug)]
 pub struct Credit<'a, P, N> {
-    slot: &'a mut Slot<P, N>,
-    status: Status<P, N>,
+    status: &'a mut Option<Status<P, N>>,
+    cookie: NonZeroU64,
 }
 
 impl<P, N> Credit<'_, P, N> {
     /// Original cookie to attach to the scheduler packet.
     #[must_use = "accept the original status cookie with the packet"]
     pub const fn cookie(&self) -> NonZeroU64 {
-        self.status.cookie
+        self.cookie
     }
 
     /// Join the original credit after successful packet admission.
     pub fn commit(self) {
-        self.slot.0 = Some(self.status);
+        if let Some(status) = self.status.as_mut() {
+            status.state = State::Awaiting;
+        }
+    }
+}
+
+impl<P, N> Drop for Credit<'_, P, N> {
+    fn drop(&mut self) {
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|s| matches!(s.state, State::Reserved))
+        {
+            *self.status = None;
+        }
     }
 }
 
@@ -105,6 +124,8 @@ impl<P, N, S: DerefMut<Target = [Slot<P, N>]>> Queue<P, N, S> {
     ///
     /// # Errors
     /// Missing status request, foreign association/namespace or capacity.
+    // Keep credit construction out of the packet enqueue stack frame.
+    #[inline(never)]
     pub fn reserve(
         &mut self,
         binding: Binding,
@@ -125,15 +146,16 @@ impl<P, N, S: DerefMut<Target = [Slot<P, N>]>> Queue<P, N, S> {
             .find(|slot| slot.0.is_none())
             .ok_or(Error::NO_SPACE)?;
         let cookie = self.cookies.allocate()?;
+        slot.0 = Some(Status {
+            cookie,
+            route,
+            binding,
+            net,
+            state: State::Reserved,
+        });
         Ok(Credit {
-            slot,
-            status: Status {
-                cookie,
-                route,
-                binding,
-                net,
-                state: State::Awaiting,
-            },
+            status: &mut slot.0,
+            cookie,
         })
     }
 
