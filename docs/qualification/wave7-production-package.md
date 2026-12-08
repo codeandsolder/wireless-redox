@@ -11,7 +11,7 @@ contains exactly `wireless_ath12k_native separate\n`. The diagnostic
 package is not the physical module and must never install this marker.
 
 The external OpenWrt implementation is checkpointed at
-[18ceca8b069ea7b728c52868f9eb5579f9ce6ba5](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/18ceca8b069ea7b728c52868f9eb5579f9ce6ba5)
+[1ebcac06b65d08b4ddf9bfa2a94843396b2a4603](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/1ebcac06b65d08b4ddf9bfa2a94843396b2a4603)
 on `wave7-native-production-20261207-8e61`, based on OpenWrt main
 `6d5c19f7836a82e78499b86e4b60df4f287b8503`. It adds an opt-in
 `acer_wave7_native` image and production-only package, preserves stock
@@ -457,7 +457,7 @@ extra/missing/symlinked module entries, changed database or signature,
 all three raw higher-priority lookup directories and unbootable image
 payload shapes before any explicit module insertion. ShellCheck ash
 and sh pass. OpenWrt production checkpoint
-18ceca8b069ea7b728c52868f9eb5579f9ce6ba5.
+1ebcac06b65d08b4ddf9bfa2a94843396b2a4603.
 
 ## Dynamic runtime provider closure (2026-12-08)
 
@@ -520,7 +520,17 @@ effective /dev/ubiblock0_2, /rom SquashFS 254:0, /overlay dedicated
 ubi1:openwrt_data UBIFS. Real target BusyBox NAND predicate passed.
 No hardware writes; lease released.
 
-Independent OpenWrt PR #49 contains the common native boot and RF
-staging tooling, leaving the actual driver package and native image
-profile on the gated development branch. Exact shared RF stage
-regression uses private firmware inputs and actual donor files.
+Independent OpenWrt [#49](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/49)
+merged at c3a979f18ba8d46fe284608ab7eee670110e1630 through the required
+Wave 7 gate. Shared native pre-service boot and RF staging tooling is
+on main; actual driver package/profile remain on the gated branch.
+The split main-based branch staged both real 46-file trees using the
+private original vendor tree and actual 6 GHz donor from retained
+stock firmware. Eight input/cross-band rejection cases preserved
+the valid staging tree. Real stock defconfig retained C ath12k,
+cfg80211 and mac80211; actual stock Build/verify-wave7-firmware
+recipe passed. Complete host harness passed locally and in CI.
+Production branch reconciled with main; upgrade identity with actual
+stock payloads and native preinit ordering passed again. Its diff
+against main is now only twelve native-specific files. Temporary
+PR worktree, branch, staged vendor data and generated files removed.
