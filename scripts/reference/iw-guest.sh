@@ -56,7 +56,7 @@ done >> "$work/list"
 gzip -n "$work/initramfs.cpio"
 if ! timeout 120 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 384M \
     -nodefaults -nographic -serial stdio -no-reboot -kernel "$image" \
-    -initrd "$work/initramfs.cpio.gz" -append "console=ttyS0 rdinit=/init panic=-1" \
+    -initrd "$work/initramfs.cpio.gz" -append "console=ttyS0 loglevel=7 rdinit=/init panic=-1" \
     > "$work/console.log" 2>&1; then
     cat "$work/console.log"
     exit 1
