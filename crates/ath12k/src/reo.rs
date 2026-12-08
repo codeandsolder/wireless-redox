@@ -9,6 +9,8 @@
 use core::num::{NonZeroU16, NonZeroU64};
 use core::{marker::PhantomData, mem::ManuallyDrop};
 
+use wireless_mac80211::rx_ba::Agreement;
+
 use crate::srng::{self, Slot, Source, SourceIo};
 use crate::transport::BootIdentity;
 
@@ -662,6 +664,13 @@ pub enum Operation {
         /// Requested replay configuration.
         replay: Replay,
     },
+    /// Update the original queue's receive aggregation window.
+    ConfigureBlockAck {
+        /// DMA base address of the live queue.
+        address: u64,
+        /// Negotiated agreement, or reset to the non-BA `QoS` window.
+        agreement: Option<Agreement>,
+    },
     /// Delete the queue descriptor.
     Delete {
         /// DMA base address of the queue to delete.
@@ -685,7 +694,9 @@ impl Operation {
     #[must_use = "select the matching REO command and status"]
     pub const fn kind(self) -> Kind {
         match self {
-            Self::Delete { .. } | Self::ConfigureReplay { .. } => Kind::UpdateQueue,
+            Self::Delete { .. } | Self::ConfigureReplay { .. } | Self::ConfigureBlockAck { .. } => {
+                Kind::UpdateQueue
+            }
             Self::Flush { .. } => Kind::FlushCache,
         }
     }
@@ -721,6 +732,8 @@ pub enum State {
     Live,
     /// Replay programming failed and the queue must not be used.
     ReplayFaulted,
+    /// BA configuration failed; retire the original queue.
+    BlockAckFaulted,
     /// Queue detached and waiting for deletion.
     DeletePending {
         /// Earliest deletion attempt in host milliseconds.
@@ -755,6 +768,7 @@ pub struct Queue<T> {
     allocation: Allocation,
     owner: ManuallyDrop<T>,
     state: State,
+    agreement: Option<Agreement>,
     attempt: u64,
 }
 
@@ -774,6 +788,7 @@ impl<T> Queue<T> {
             allocation,
             owner: ManuallyDrop::new(owner),
             state: State::Live,
+            agreement: None,
             attempt: 0,
         }
     }
@@ -803,7 +818,10 @@ impl<T> Queue<T> {
         now_ms: u64,
         unlink: impl FnOnce(Allocation) -> Result<(), E>,
     ) -> Result<(), QueueStageError<E>> {
-        if !matches!(self.state, State::Live | State::ReplayFaulted) {
+        if !matches!(
+            self.state,
+            State::Live | State::ReplayFaulted | State::BlockAckFaulted
+        ) {
             return Err(QueueStageError::State(Error::WrongState));
         }
         unlink(self.allocation).map_err(QueueStageError::Submit)?;
@@ -870,6 +888,58 @@ impl<T> Queue<T> {
         )
     }
 
+    /// The initialized small-bitmap layout supports up to 256 sequence
+    /// slots. Reserved 1K capacity does not initialize the large layout.
+    #[must_use]
+    pub const fn max_ba_window(&self) -> Option<NonZeroU16> {
+        if self.allocation.tid.get() < 8 && self.allocation.bytes >= 4 * CACHE_LINE_BYTES {
+            NonZeroU16::new(256)
+        } else {
+            None
+        }
+    }
+
+    /// The currently acknowledged agreement, usable only while live.
+    #[must_use]
+    pub fn agreement(&self) -> Option<Agreement> {
+        if self.state == State::Live {
+            self.agreement
+        } else {
+            None
+        }
+    }
+
+    /// Stage a negotiated agreement or teardown; the old agreement remains
+    /// inaccessible until the exact status arrives. Never rewrite live DMA.
+    ///
+    /// # Errors
+    /// Invalid TID/window or non-live queue, or failed command submission.
+    pub fn stage_block_ack<E>(
+        &mut self,
+        agreement: Option<Agreement>,
+        now_ms: u64,
+        submit: impl FnOnce(Ticket) -> Result<(), E>,
+    ) -> Result<Ticket, QueueStageError<E>> {
+        let max = self
+            .max_ba_window()
+            .ok_or(QueueStageError::State(Error::InvalidAllocation))?;
+        if self.state != State::Live {
+            return Err(QueueStageError::State(Error::WrongState));
+        }
+        if agreement.is_some_and(|a| a.tid().get() != self.allocation.tid.get() || a.window() > max)
+        {
+            return Err(QueueStageError::State(Error::InvalidAllocation));
+        }
+        self.stage_operation(
+            Operation::ConfigureBlockAck {
+                address: self.allocation.address,
+                agreement,
+            },
+            now_ms,
+            submit,
+        )
+    }
+
     fn stage_operation<E>(
         &mut self,
         operation: Operation,
@@ -888,7 +958,10 @@ impl<T> Queue<T> {
         };
         self.attempt = attempt.get();
         if let Err(error) = submit(ticket) {
-            if !matches!(operation, Operation::ConfigureReplay { .. }) {
+            if !matches!(
+                operation,
+                Operation::ConfigureReplay { .. } | Operation::ConfigureBlockAck { .. }
+            ) {
                 self.retry(operation, now_ms);
             }
             return Err(QueueStageError::Submit(error));
@@ -904,6 +977,7 @@ impl<T> Queue<T> {
         let not_before_ms = now_ms.saturating_add(RETRY_MS);
         self.state = match operation {
             Operation::ConfigureReplay { .. } => State::ReplayFaulted,
+            Operation::ConfigureBlockAck { .. } => State::BlockAckFaulted,
             Operation::Delete { .. } => State::DeletePending { not_before_ms },
             Operation::Flush { offset, .. } => State::FlushPending {
                 offset,
@@ -937,6 +1011,10 @@ impl<T> Queue<T> {
         }
         self.state = match ticket.operation {
             Operation::ConfigureReplay { .. } => State::Live,
+            Operation::ConfigureBlockAck { agreement, .. } => {
+                self.agreement = agreement;
+                State::Live
+            }
             Operation::Delete { .. } => State::FlushPending {
                 offset: self.allocation.highest_line(),
                 not_before_ms: now_ms.saturating_add(DELETE_SETTLE_MS),
@@ -951,30 +1029,29 @@ impl<T> Queue<T> {
     }
 
     /// Transfer the mapped allocation to software only after retirement.
-    ///
-    /// # Errors
-    /// Returns the original queue while the device may still own it.
-    pub fn reclaim(self) -> Result<T, Self> {
-        if self.state == State::Reclaimable {
-            Ok(ManuallyDrop::into_inner(self.owner))
-        } else {
-            Err(self)
+    /// On failure the original queue remains in its slot.
+    #[must_use]
+    pub fn reclaim(slot: &mut Option<Self>) -> Option<T> {
+        if slot.as_ref()?.state != State::Reclaimable {
+            return None;
         }
+        slot.take()
+            .map(|queue| ManuallyDrop::into_inner(queue.owner))
     }
 
     /// Reclaim after actual device quiescence, including a stopped DMA
-    /// engine and drained/discarded old status ring. The kernel lifecycle
-    /// adapter must establish this fact; a timeout or changed generation
-    /// alone is not proof.
-    ///
-    /// # Errors
-    /// Returns the owner unchanged if the quiesced boot does not match.
-    pub fn reclaim_quiesced(self, proof: &crate::platform_lifecycle::Quiesced) -> Result<T, Self> {
-        if proof.contains(self.allocation.id.boot) {
-            Ok(ManuallyDrop::into_inner(self.owner))
-        } else {
-            Err(self)
+    /// engine and drained/discarded old status ring. A timeout or changed
+    /// generation alone is not proof. A foreign fence leaves the slot intact.
+    #[must_use]
+    pub fn reclaim_quiesced(
+        slot: &mut Option<Self>,
+        proof: &crate::platform_lifecycle::Quiesced,
+    ) -> Option<T> {
+        if !proof.contains(slot.as_ref()?.allocation.id.boot) {
+            return None;
         }
+        slot.take()
+            .map(|queue| ManuallyDrop::into_inner(queue.owner))
     }
 }
 
@@ -989,6 +1066,12 @@ pub enum DescriptorError<E> {
 
 /// Staging failures for a retirement command with its status ticket.
 pub type QueueSubmitError<E> = QueueStageError<StageError<DescriptorError<E>, Ticket>>;
+
+#[derive(Clone, Copy)]
+enum Configuration {
+    Replay(Replay),
+    BlockAck(Option<Agreement>),
+}
 
 impl<B: SourceIo, S: PendingStorage<Ticket>> CommandRing<B, Ticket, S> {
     /// Stage the next queue retirement operation, if eligible, on this
@@ -1030,20 +1113,49 @@ impl<B: SourceIo, S: PendingStorage<Ticket>> CommandRing<B, Ticket, S> {
         now_ns: u64,
         write: impl FnOnce(&mut B, Slot, &[u8; crate::reo_wire::COMMAND_BYTES]) -> Result<(), E>,
     ) -> Result<Ticket, QueueSubmitError<E>> {
+        self.stage_configuration(queue, Configuration::Replay(replay), now_ns, write)
+    }
+
+    /// Stage a negotiated receive BA update on the same live allocation.
+    /// # Errors
+    /// Rejects invalid geometry, busy queue, wrong boot or failed write.
+    pub fn stage_block_ack<T, E>(
+        &mut self,
+        queue: &mut Queue<T>,
+        agreement: Option<Agreement>,
+        now_ns: u64,
+        write: impl FnOnce(&mut B, Slot, &[u8; crate::reo_wire::COMMAND_BYTES]) -> Result<(), E>,
+    ) -> Result<Ticket, QueueSubmitError<E>> {
+        self.stage_configuration(queue, Configuration::BlockAck(agreement), now_ns, write)
+    }
+
+    fn stage_configuration<T, E>(
+        &mut self,
+        queue: &mut Queue<T>,
+        configuration: Configuration,
+        now_ns: u64,
+        write: impl FnOnce(&mut B, Slot, &[u8; crate::reo_wire::COMMAND_BYTES]) -> Result<(), E>,
+    ) -> Result<Ticket, QueueSubmitError<E>> {
         if self.source.geometry().stride_words() != 12 {
             return Err(QueueStageError::State(Error::InvalidTable));
         }
         if queue.allocation.id.boot != self.boot {
             return Err(QueueStageError::State(Error::WrongBoot));
         }
-        queue.stage_replay(replay, now_ns / 1_000_000, |ticket| {
+        let submit = |ticket: Ticket| {
             let command = crate::reo_wire::Command::Queue(ticket.operation);
             self.stage(command.kind(), Some(ticket), now_ns, |io, slot, header| {
                 let entry = command.encode(header).map_err(DescriptorError::Wire)?;
                 write(io, slot, &entry).map_err(DescriptorError::Write)
             })
             .map(|_| ())
-        })
+        };
+        match configuration {
+            Configuration::Replay(replay) => queue.stage_replay(replay, now_ns / 1_000_000, submit),
+            Configuration::BlockAck(agreement) => {
+                queue.stage_block_ack(agreement, now_ns / 1_000_000, submit)
+            }
+        }
     }
 }
 

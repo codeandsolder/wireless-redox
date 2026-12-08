@@ -3,6 +3,8 @@
 //! existing inventory, RF authority, and original firmware peer owners.
 //! No separate VDEV, peer, key, or beacon state machine is instantiated here.
 
+#[path = "wave7_control/ba.rs"]
+pub(crate) mod ba;
 #[path = "wave7_control/keys.rs"]
 pub(crate) mod keys;
 #[path = "wave7_control/management.rs"]

@@ -282,7 +282,10 @@ fn actual_retirement_commands_and_status_ring_correlate() -> Result<(), TestErro
     assert_eq!(ring.publish(), 1);
     let base = reo_wire::decode_status(&make_status(1, Kind::FlushCache, 0, 0))?;
     queue.apply_completion(&ring.complete(boot, base)?, 1100)?;
-    assert_eq!(queue.reclaim().map_err(|_| TestError::Stage)?, 77);
+    assert_eq!(
+        Queue::reclaim(&mut Some(queue)).ok_or(TestError::Stage)?,
+        77
+    );
     let state = backend.0.borrow();
     let addresses = state
         .entries
@@ -346,5 +349,105 @@ fn replay_configuration_holds_queue_until_correlated_completion() -> Result<(), 
         .detach(0, |_| Ok::<_, reo::Error>(()))
         .map_err(|_| TestError::Stage)?;
     assert!(matches!(queue.state(), State::DeletePending { .. }));
+    Ok(())
+}
+
+#[test]
+fn block_ack_commit_and_teardown_follow_actual_status_and_preserve_pn() -> Result<(), TestError> {
+    use wireless_ieee80211::{
+        block_ack::{AddRequest, Encoding, Parameters},
+        sequence::SequenceControl,
+    };
+    use wireless_mac80211::rx_ba::{self, AggregationMode, Capabilities, Decision};
+    let serial = NonZeroU64::MIN;
+    let boot = BootIdentity {
+        device: serial,
+        generation: serial,
+    };
+    let tid = Tid::new(3).ok_or(TestError::Stage)?;
+    let allocation = Allocation::new(
+        AllocationId { boot, serial },
+        0x10000,
+        1536,
+        Peer::Link(2),
+        tid,
+    )?;
+    let mut queue = Queue::new(allocation, 77);
+    let request = AddRequest {
+        encoding: Encoding::Normal,
+        dialog_token: 7,
+        parameters: Parameters::from_wire((256u16 << 6 | 3 << 2 | 3).to_le_bytes()),
+        timeout_tu: 200,
+        start: SequenceControl::from_wire((0xabc_u16 << 4).to_le_bytes()),
+        elements: &[],
+    };
+    let Decision::Install(agreement) = rx_ba::negotiate(
+        request,
+        Capabilities {
+            mode: Some(AggregationMode::He),
+            max_window: NonZeroU16::new(256).ok_or(TestError::Stage)?,
+            admit: true,
+            delayed_policy: false,
+            encoding: Encoding::Normal,
+            receive_amsdu: true,
+        },
+        None,
+    )
+    .map_err(|_| TestError::Stage)?
+    else {
+        return Err(TestError::Stage);
+    };
+    let backend = Backend::default();
+    let mut pending: [Option<Pending<Ticket>>; 3] = core::array::from_fn(|_| None);
+    let source = Source::new(Geometry::new(3, 48)?, backend.clone());
+    let mut ring = CommandRing::new(boot, &mut Some((source, pending.as_mut_slice())))?;
+    let ticket = ring
+        .stage_block_ack(&mut queue, Some(agreement), 0, Backend::write)
+        .map_err(|_| TestError::Stage)?;
+    assert_eq!(queue.agreement(), None);
+    let success = reo_wire::decode_status(&make_status(1, Kind::UpdateQueue, 0, 0))?;
+    assert!(ring.complete(boot, success).is_err());
+    assert_eq!(ring.publish(), 1);
+    backend.consume_published();
+    assert_eq!(ring.refresh()?, 1);
+    let completion = ring.complete(boot, success)?;
+    assert_eq!(completion.owner, ticket);
+    queue.apply_completion(&completion, 0)?;
+    assert_eq!(queue.agreement(), Some(agreement));
+    assert!(queue.apply_completion(&completion, 0).is_err());
+    ring.stage_block_ack(&mut queue, None, 0, Backend::write)
+        .map_err(|_| TestError::Stage)?;
+    assert_eq!(queue.agreement(), None);
+    assert_eq!(ring.publish(), 1);
+    backend.consume_published();
+    assert_eq!(ring.refresh()?, 1);
+    let success = reo_wire::decode_status(&make_status(2, Kind::UpdateQueue, 0, 0))?;
+    queue.apply_completion(&ring.complete(boot, success)?, 0)?;
+    assert_eq!(queue.state(), State::Live);
+    assert_eq!(queue.agreement(), None);
+    ring.stage_block_ack(&mut queue, Some(agreement), 0, Backend::write)
+        .map_err(|_| TestError::Stage)?;
+    assert_eq!(ring.publish(), 1);
+    let failed = reo_wire::decode_status(&make_status(3, Kind::UpdateQueue, 1, 0))?;
+    queue.apply_completion(&ring.complete(boot, failed)?, 0)?;
+    assert_eq!(queue.state(), State::BlockAckFaulted);
+    assert!(
+        ring.stage_block_ack(&mut queue, Some(agreement), 0, Backend::write)
+            .is_err()
+    );
+    let state = backend.0.borrow();
+    let words = |entry: usize| {
+        state.entries[entry]
+            .1
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    // Reference HAL update masks: BA window and SSN only, no PN or PN validity change.
+    assert_eq!(&words(0)[4..7], &[0x0404_0000, 0, 255 | (0xabc << 11)]);
+    assert_eq!(&words(1)[4..7], &[0x0004_0000, 0, 1]);
     Ok(())
 }

@@ -18,6 +18,7 @@ impl Owner {
             || self.drained
             || self.retired
             || self.key.is_some()
+            || self.ba.is_some()
             || self.mapped.is_some()
             || self.unmapped.is_some()
             || self.awaiting.is_some()
