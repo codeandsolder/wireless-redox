@@ -519,7 +519,9 @@ fn regulatory_policy_clamps_signed_psd_and_environment_and_modulation() -> Resul
         environment: Environment::Outdoor,
         ..Policy::MONITOR
     };
-    assert!(outdoor.restrict_scan(parsed, channel).is_none());
+    let outdoor = outdoor.restrict_scan(parsed, channel).ok_or(Error::Rule)?;
+    assert!(outdoor.passive);
+    assert_eq!(outdoor.max_power, -14);
     assert!(
         indoor
             .restrict_scan(
@@ -590,7 +592,7 @@ mod native_scan {
 
     type Test = Result<(), String>;
 
-    fn mid_channel() -> Channel {
+    const fn mid_channel() -> Channel {
         Channel {
             band: Band::Ghz5,
             number: 36,
@@ -647,7 +649,7 @@ mod native_scan {
         }
     }
 
-    fn evidence(modulation: Modulation) -> rf::PowerEvidence {
+    const fn evidence(modulation: Modulation) -> rf::PowerEvidence {
         match modulation {
             Modulation::Legacy => rf::PowerEvidence {
                 eirp_gain: 500,

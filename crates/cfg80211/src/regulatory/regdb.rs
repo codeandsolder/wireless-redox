@@ -98,36 +98,27 @@ pub struct Record {
 }
 
 impl Record {
-    /// Project this record to the shared RF source. v20 has no 6 GHz
-    /// power-class field. Only a wholly 6 GHz, indoor-only rule can be
-    /// interpreted as an LPI ceiling; no VLP or AFC permission is inferred.
-    /// Ambiguous rules remain in source order but prohibit all transmission,
-    /// so omitting a rule cannot expose a later overlapping permission.
+    /// Project the original generic spectrum ceiling without adding flags.
     ///
-    /// The caller still needs the actual firmware and board sources,
-    /// installation environment and the operation-specific RF owner.
+    /// The v20 format has no power-class field. Its frequency and power
+    /// limits apply to the independently selected 6 GHz class, not an
+    /// invented LPI-only domain. Class-specific permission must still
+    /// come from the firmware and board and operation-specific authority.
+    /// In particular, standard-power initiation still requires AFC.
+    ///
     /// # Errors
     /// The record cannot be represented by the shared RF policy.
     pub fn policy_rule(self) -> Result<Rule, Error> {
         let legacy = Classes::one(PowerClass::Legacy);
-        let lpi = Classes::one(PowerClass::Lpi);
-        let mut restrictions = self.flags.restrictions();
+        let six = Classes::one(PowerClass::Lpi)
+            .union(Classes::one(PowerClass::Vlp))
+            .union(Classes::one(PowerClass::Standard));
         let classes = if self.end_khz <= SIX_LOW || self.start_khz >= SIX_HIGH {
             legacy
-        } else if self.start_khz >= SIX_LOW
-            && self.end_khz <= SIX_HIGH
-            && self.flags.contains(Flags::NO_OUTDOOR)
-        {
-            lpi
+        } else if self.start_khz >= SIX_LOW && self.end_khz <= SIX_HIGH {
+            six
         } else {
-            restrictions = restrictions
-                .union(Restrictions::NO_IR)
-                .union(Restrictions::NO_CLIENT);
-            if self.start_khz < SIX_LOW || self.end_khz > SIX_HIGH {
-                legacy.union(lpi)
-            } else {
-                lpi
-            }
+            legacy.union(six)
         };
         let rule = Rule {
             start_khz: self.start_khz,
@@ -135,7 +126,7 @@ impl Record {
             max_bw_khz: self.max_bw_khz,
             auto_bw: self.flags.contains(Flags::AUTO_BW),
             classes,
-            restrictions,
+            restrictions: self.flags.restrictions(),
             limits: Limits {
                 eirp_mbm: Some(i32::from(self.eirp_mbm)),
                 ..Limits::default()

@@ -1133,3 +1133,79 @@ fn owned_policy_preserves_independent_source_semantics_after_input_drops() -> Re
     assert_eq!(owner.request(request, 2), Err(Error::Prohibited));
     Ok(())
 }
+
+#[test]
+fn released_generic_regdb_ceiling_preserves_client_use_without_granting_another_class()
+-> Result<(), Box<dyn std::error::Error>> {
+    use wireless_cfg80211::regulatory::regdb::Database;
+    let check = |e| format!("{e:?}");
+    let db = Database::parse(include_bytes!("regdb-fixtures/regulatory-2026.09.03.db"))
+        .map_err(check)?;
+    let country = db.country(*b"US").map_err(check)?.ok_or("US")?;
+    let kernel = country
+        .rules()
+        .map(|r| r.and_then(wireless_cfg80211::regulatory::regdb::Record::policy_rule))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(check)?;
+    let channel = ch(Band::Ghz6, 1);
+    let channels = [entry(channel)];
+    // Independent class-specific limits in this test, not a claim about
+    // any particular board's real certification or firmware capability.
+    let firmware = [Rule {
+        classes: Classes::one(PowerClass::Vlp),
+        ..rule(5_925_000, 7_125_000, 320_000)
+    }];
+    let board = [rule(5_925_000, 7_125_000, 320_000)];
+    let p = Policy {
+        kernel: Source::ordered(&kernel),
+        firmware: Source::constraints(&firmware),
+        board: Source::constraints(&board),
+        ..policy(&channels, &board)
+    };
+    let mut authority = authority(
+        p,
+        [DfsSlot::empty(); 1],
+        [GrantSlot::empty(); 2],
+        [NetworkSlot::empty(); 2],
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let mut owner = authority.owner();
+    let channel = def(Band::Ghz6, 1).map_err(|e| format!("{e:?}"))?;
+    let evidence = NetworkEvidence {
+        bssid: [2, 0, 0, 0, 0, 1],
+        channel,
+        class: PowerClass::Vlp,
+        limits: Limits {
+            eirp_mbm: Some(2000),
+            ..Limits::default()
+        },
+        expires_ms: 100,
+    };
+    // Original US v20 rule: NO_IR, NO_OUTDOOR, 12 dBm EIRP.
+    // NO_IR does not prohibit an independently authorized client.
+    assert_eq!(
+        owner.request(tx(channel, Operation::Initiate(PowerClass::Vlp), 100), 0),
+        Err(Error::Prohibited)
+    );
+    let network = owner
+        .authorize_network(evidence, 1)
+        .map_err(|e| format!("{e:?}"))?;
+    let grant = owner
+        .request(tx(channel, Operation::Client(network), 100), 2)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(grant.admission.conducted_mbm, Some(600));
+    let other = owner
+        .authorize_network(
+            NetworkEvidence {
+                class: PowerClass::Standard,
+                ..evidence
+            },
+            3,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        owner.request(tx(channel, Operation::Client(other), 100), 4),
+        Err(Error::Prohibited)
+    );
+    Ok(())
+}

@@ -160,7 +160,6 @@ impl Policy {
             || width > 20 && flags & NO_HT40 != 0
             || width > 40 && flags & NO_80 != 0
             || width > 80 && flags & NO_160 != 0
-            || self.environment == Environment::Outdoor && flags & INDOOR != 0
         {
             return None;
         }
