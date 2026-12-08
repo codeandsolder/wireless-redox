@@ -2134,3 +2134,6 @@ fn runtime_driver_completion_and_exact_timer_retry() -> TestResult {
     checked(cache.release(retired.bss))?;
     Ok(())
 }
+
+#[path = "dispatch/dfs.rs"]
+mod dfs;

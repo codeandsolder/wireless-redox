@@ -12,6 +12,9 @@ use core::num::NonZeroU32;
 mod control_port;
 pub use control_port::{ControlRx, ControlStatus};
 
+mod dfs;
+pub use dfs::{RadarEvent, RadarNotice};
+
 mod mlme;
 pub use mlme::{
     ConnectStatus, ConnectedLink, Connection, ConnectionOutcome, ExternalAuth, Fils, FrameEvent,
@@ -159,7 +162,10 @@ fn channel(attrs: &mut Attributes<'_>, def: ChannelDef) -> core::result::Result<
     }
     attrs.u32(u::NL80211_ATTR_CHANNEL_WIDTH, width)?;
     attrs.u32(u::NL80211_ATTR_CENTER_FREQ1, def.center_khz() / 1000)?;
-    attrs.u32(u::NL80211_ATTR_CENTER_FREQ1_OFFSET, def.center_khz() % 1000)?;
+    let offset = def.center_khz() % 1000;
+    if offset != 0 {
+        attrs.u32(u::NL80211_ATTR_CENTER_FREQ1_OFFSET, offset)?;
+    }
     if let Some(second) = def.second_khz() {
         attrs.u32(u::NL80211_ATTR_CENTER_FREQ2, second / 1000)?;
     }

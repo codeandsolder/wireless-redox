@@ -21,8 +21,9 @@ pub(super) const fn destination(op: &Operation<'_>) -> Destination {
         ControlPort, Deauthenticate, DeleteInterface, DeleteStation, Disassociate, Disconnect,
         DumpInterfaces, DumpReg, DumpStations, DumpWiphy, ExternalAuth, Frame, GetInterface,
         GetPowerSave, GetReg, GetScan, GetStation, GetWiphy, Key, MoveWiphy, NewInterface,
-        NewStation, ProtocolFeatures, RegisterFrame, RequestReg, SetBeacon, SetChannel,
-        SetInterface, SetPowerSave, SetReg, SetStation, SetWiphy, StartAp, StopAp, TriggerScan,
+        NewStation, NotifyRadar, ProtocolFeatures, RadarDetect, RegisterFrame, RequestReg,
+        SetBeacon, SetChannel, SetInterface, SetPowerSave, SetReg, SetStation, SetWiphy, StartAp,
+        StopAp, TriggerScan,
     };
     const fn target(t: Target) -> Destination {
         Frontend(t.id().wiphy())
@@ -63,5 +64,7 @@ pub(super) const fn destination(op: &Operation<'_>) -> Destination {
         Key(k) => target(k.target),
         StartAp(ap) => target(ap.target),
         ChannelSwitch(ap) => target(ap.target),
+        RadarDetect(request) => target(request.target),
+        NotifyRadar(report) => target(report.target),
     }
 }

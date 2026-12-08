@@ -9,6 +9,7 @@
 pub mod ap;
 mod attributes;
 pub mod bss;
+pub mod dfs;
 pub mod keys;
 pub mod operations;
 pub mod owners;
