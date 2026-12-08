@@ -1023,3 +1023,44 @@ fn dynamic_wiphy_report_borrows_local_capabilities_and_owned_channel_rows() -> T
     );
     Ok(())
 }
+
+#[test]
+fn live_discovery_cannot_widen_original_phy_channel_inventory() {
+    use wireless_cfg80211::dispatch::replies::{Frequency, FrequencyFlags as Flags};
+    let closed = Frequency {
+        khz: 5_180_000,
+        power: 0,
+        flags: Flags::DISABLED.union(Flags::NO_160).union(Flags::NO_EHT),
+        psd_dbm_mhz: None,
+        dfs_state: None,
+        cac_ms: None,
+    };
+    let allowed = Frequency {
+        power: 2000,
+        flags: Flags::NO_160.union(Flags::NO_EHT).union(Flags::NO_IR),
+        ..closed
+    };
+    assert!(allowed.preserves_physical(&closed));
+    assert!(closed.preserves_physical(&closed));
+    assert!(
+        !Frequency {
+            khz: 5_200_000,
+            ..allowed
+        }
+        .preserves_physical(&closed)
+    );
+    assert!(
+        !Frequency {
+            flags: Flags::NO_EHT,
+            ..allowed
+        }
+        .preserves_physical(&closed)
+    );
+    assert!(
+        !Frequency {
+            flags: Flags::NO_160,
+            ..allowed
+        }
+        .preserves_physical(&closed)
+    );
+}
