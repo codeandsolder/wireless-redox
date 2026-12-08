@@ -611,7 +611,7 @@ impl ApPeer {
         let caps = runtime
             .controller
             .phy_capabilities()
-            .map_err(Failure::Prepare)?
+            .map_err(|_| Failure::Kernel(EIO))?
             .ok_or(Failure::Kernel(ENODEV))?;
         let radio = wireless_ath12k::radio_profile::BandProfile::new(
             &caps,

@@ -531,11 +531,22 @@ pub fn negotiate(
     ctx: Context<'_>,
     peer: Peer<'_>,
 ) -> Result<SingleAssociation, Error> {
-    if peer.address != Some(target.address) || peer.link.is_some() || peer.vlan.is_some() {
+    if peer.address != Some(target.address)
+        || peer.mld_address.is_some()
+        || peer.link.is_some()
+        || peer.vlan.is_some()
+    {
         return Err(Error::Target);
     }
     let aid = Aid::new(peer.aid.ok_or(Error::Capability)?).map_err(|_| Error::Capability)?;
     let wme = peer.flag(u::NL80211_STA_FLAG_WME).unwrap_or(false);
+    if (!wme && (peer.he.is_some() || peer.eht.is_some() || peer.he_6ghz.is_some()))
+        || (peer.eht.is_some() && peer.he.is_none())
+        || (peer.he_6ghz.is_some() && (peer.ht.is_some() || peer.vht.is_some()))
+    {
+        return Err(Error::Capability);
+    }
+
     let mut a = Association {
         new_assoc: true,
         aid: u32::from(aid.get()),
