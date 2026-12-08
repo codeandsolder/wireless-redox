@@ -21,7 +21,7 @@ test -z "$(git -C "$repo" status --porcelain=v1 --untracked-files=all)" ||
     { echo "production qualification requires a clean source tree" >&2; exit 1; }
 revision=$(git -C "$repo" rev-parse HEAD)
 test -f "$config"
-for required in CONFIG_ARM64 CONFIG_RUST CONFIG_MODULES CONFIG_MODULE_UNLOAD CONFIG_OF CONFIG_REMOTEPROC; do
+for required in CONFIG_ARM64 CONFIG_RUST CONFIG_MODULES CONFIG_MODULE_UNLOAD CONFIG_SYSTEM_DATA_VERIFICATION CONFIG_OF CONFIG_REMOTEPROC; do
     rg -qx "$required=y" "$config" || { echo "missing $required=y" >&2; exit 1; }
 done
 rg -qx 'CONFIG_QRTR=[ym]' "$config"
@@ -30,7 +30,7 @@ if rg -q '^CONFIG_(CFG80211|MAC80211)=[ym]$' "$config"; then
     exit 1
 fi
 test -s "$output/Module.symvers"
-for symbol in netlink_unicast_cookie genl_sender_cookie genl_register_family genl_unregister_family sha256; do
+for symbol in netlink_unicast_cookie genl_sender_cookie genl_register_family genl_unregister_family sha256 verify_pkcs7_signature keyring_alloc key_create_or_update request_firmware_direct; do
     awk -v sym="$symbol" '$2==sym {found=1} END {exit !found}' "$output/Module.symvers" ||
         { echo "missing original kernel symbol: $symbol" >&2; exit 1; }
 done
