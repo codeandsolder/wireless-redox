@@ -100,7 +100,7 @@ reject symlink-marker check_policy "$boot_script" "$root" "$module" separate
 rm "$marker"
 mv "$work/real-marker" "$marker"
 for dir in modules.d modules-boot.d; do
-    for conflicting in "$module" wireless-ath12k-native ath12k ath12k_wifi7 cfg80211 mac80211 wireless_production_test; do
+    for conflicting in "$module" wireless-ath12k-native ath12k ath12k_wifi7 cfg80211 mac80211 wireless_production_test wireless_redox_probe wireless_mt7925_probe wireless-future-native; do
         printf '%s debug=1\n' "$conflicting" > "$root/etc/$dir/90-bad"
         reject "$dir/$conflicting" check_policy "$boot_script" "$root" "$module" separate
     done

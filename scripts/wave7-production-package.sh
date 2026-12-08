@@ -78,7 +78,7 @@ check_policy() {
     sh -c '
         . "$1"
         [ "$(wave7_native_radio_policy "$2/etc/wave7/native-radio-policy")" = "$3 $4" ] &&
-            wave7_native_radio_no_autoload "$2/etc" "$3"
+            wave7_native_radio_no_autoload "$2/etc"
     ' sh "$boot" "$root" "$module" "$layout" || fail "invalid boot policy or competing autoload: $root"
 }
 
@@ -221,6 +221,7 @@ main() (
 
     check_policy "$boot" "$work/files" "$module" "$layout"
     check_policy "$boot" "$root" "$module" "$layout"
+    "$tree/scripts/wave7/verify-native-radio-image.sh" "$root"
     cmp -s "$boot" "$root/lib/functions/wave7-native-radio.sh" || fail 'image boot policy implementation differs from source'
     for path in lib/preinit/05_wave7_firstboot_watchdog etc/init.d/wave7-firstboot-failsafe; do
         cmp -s "$tree/target/linux/qualcommbe/ipq53xx/base-files/$path" "$root/$path" || fail "image boot owner differs from source: $path"
@@ -253,12 +254,7 @@ main() (
     uv run --offline --no-project python -B "$audit" \
         --candidate "$root/lib/modules" --kernel-symvers "$kernel/Module.symvers" \
         --nm llvm-nm --kernel "$release" --vermagic "$vermagic" \
-        --require-module "$module.ko" \
-        --forbid-module cfg80211.ko --forbid-module mac80211.ko \
-        --forbid-module ath.ko --forbid-module ath12k.ko --forbid-module ath12k_wifi7.ko \
-        --forbid-module wireless_production_test.ko --forbid-module wireless_native_netdev_test.ko \
-        --forbid-module wireless_genl_probe.ko --forbid-module wireless_redox_probe.ko \
-        --forbid-module wireless_mt7925_probe.ko > "$work/closure.json"
+        --require-module "$module.ko" > "$work/closure.json"
     "$tree/scripts/wave7/stage-firmware.sh" verify-root "$root"
 
     cat "$work/metadata" "$work/elf" "$work/closure.json"
