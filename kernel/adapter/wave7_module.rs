@@ -16,12 +16,16 @@ use wireless_ath12k::{
     transport::BootIdentity,
 };
 use wireless_cfg80211::{
-    dispatch,
+    dispatch::{
+        self,
+        replies::{self, Frequency, FrequencyFlags as Flags},
+    },
     inventory::{
         FrequencyRange, ProfileSource, Radio, WiphyId,
         capability::{Combination, Common, Role},
     },
-    runtime::production::{Control, Frontend},
+    nl80211::uapi as u,
+    runtime::production::{Control, Frontend, WiphyReport},
 };
 
 use super::{
@@ -31,6 +35,9 @@ use super::{
     production_core::{self, Core, DeviceRegistration, Execute, Registration, native_wiphy},
     streaming::DeviceRef,
 };
+
+#[path = "wiphy_report.rs"]
+mod report;
 
 struct Hardware {
     binding: Binding,
@@ -50,6 +57,7 @@ struct Inventory {
     hardware: Hardware,
     common: Common,
     combinations: KVVec<Combination>,
+    report: report::Report,
 }
 
 impl Hardware {
@@ -131,14 +139,32 @@ impl Published {
         let hardware = Hardware::capture(binding, hif, allow_eht)?;
         let mut owned = KVVec::with_capacity(combinations.len(), GFP_KERNEL)?;
         owned.extend_from_slice(combinations, GFP_KERNEL)?;
+        let report = prepare_report(&hardware.bands, common.roles)?;
         Ok(Self(Arc::new(
             Inventory {
                 hardware,
                 common,
                 combinations: owned,
+                report,
             },
             GFP_KERNEL,
         )?))
+    }
+
+    /// Borrow the native discovery report. A current regulatory owner
+    /// supplies rows for the exact original boot in physical band order.
+    /// With no acknowledged policy all channels remain disabled.
+    pub(crate) fn with_report<R>(
+        &self,
+        channels: Option<(BootIdentity, &[KVVec<Frequency>])>,
+        consume: impl FnOnce(WiphyReport<'_>) -> dispatch::Result<R>,
+    ) -> dispatch::Result<R> {
+        let rows = match channels {
+            Some((boot, rows)) if boot == self.boot() => Some(rows),
+            Some(_) => return Err(dispatch::Error::STALE),
+            None => None,
+        };
+        self.0.report.with(rows, consume)
     }
 
     pub(crate) fn boot(&self) -> BootIdentity {
@@ -156,6 +182,153 @@ impl Published {
     pub(crate) fn radio(&self) -> wireless_ath12k::transport::Radio {
         self.0.hardware.bands.radio()
     }
+}
+
+/// Keep presentation independent of regulatory authority and use the same
+/// owned nested report storage as the MT7925 frontend.
+fn prepare_report(bands: &BootBands, roles: u16) -> Result<report::Report> {
+    let mut rows = KVVec::new();
+    for band in bands.bands() {
+        rows.push(prepare_band(band, roles)?, GFP_KERNEL)?;
+    }
+    Ok(report::Report::new(rows))
+}
+
+#[inline(never)]
+fn prepare_band(profile: &BandProfile, roles: u16) -> Result<report::BandData> {
+    use wireless_ieee80211::channel::Band;
+    let index = match profile.band() {
+        Band::Ghz2 => u::NL80211_BAND_2GHZ,
+        Band::Ghz5 => u::NL80211_BAND_5GHZ,
+        Band::Ghz6 => u::NL80211_BAND_6GHZ,
+        _ => return Err(EINVAL),
+    };
+    let mut flags = Flags::DISABLED;
+    if !profile.supports_width(40) {
+        flags = flags.union(Flags::NO_HT40_MINUS).union(Flags::NO_HT40_PLUS);
+    }
+    for (width, flag) in [
+        (80, Flags::NO_80),
+        (160, Flags::NO_160),
+        (320, Flags::NO_320),
+    ] {
+        if !profile.supports_width(width) {
+            flags = flags.union(flag);
+        }
+    }
+    if profile.he.is_none() {
+        flags = flags.union(Flags::NO_HE);
+    }
+    if profile.eht.is_none() {
+        flags = flags.union(Flags::NO_EHT);
+    }
+    let mut closed = KVVec::new();
+    for channel in profile.channels() {
+        closed.push(
+            Frequency {
+                khz: channel.frequency_khz().ok_or(EINVAL)?,
+                power: 0,
+                flags,
+                psd_dbm_mhz: None,
+                dfs_state: None,
+                cac_ms: None,
+            },
+            GFP_KERNEL,
+        )?;
+    }
+    let mut rates = KVVec::with_capacity(profile.rates().len(), GFP_KERNEL)?;
+    for rate in profile.rates() {
+        rates.push(
+            replies::Rate {
+                rate: u32::from(rate.bitrate),
+                short_preamble: rate.short != 0,
+            },
+            GFP_KERNEL,
+        )?;
+    }
+    let mut legacy = KVVec::new();
+    if let Some(ht) = profile.ht {
+        report::add(&mut legacy, u::NL80211_BAND_ATTR_HT_MCS_SET, &ht.mcs)?;
+        report::add(
+            &mut legacy,
+            u::NL80211_BAND_ATTR_HT_CAPA,
+            &ht.cap.to_ne_bytes(),
+        )?;
+        report::add(
+            &mut legacy,
+            u::NL80211_BAND_ATTR_HT_AMPDU_FACTOR,
+            &[ht.factor],
+        )?;
+        report::add(
+            &mut legacy,
+            u::NL80211_BAND_ATTR_HT_AMPDU_DENSITY,
+            &[ht.density],
+        )?;
+    }
+    if let Some(vht) = profile.vht {
+        report::add(&mut legacy, u::NL80211_BAND_ATTR_VHT_MCS_SET, &vht.mcs)?;
+        report::add(
+            &mut legacy,
+            u::NL80211_BAND_ATTR_VHT_CAPA,
+            &vht.cap.to_ne_bytes(),
+        )?;
+    }
+    let mut role_data = KVVec::new();
+    for role in [Role::Station, Role::Ap, Role::Mesh] {
+        if roles & role.bit() != 0
+            && let Some(data) = prepare_role(profile, role)?
+        {
+            role_data.push(data, GFP_KERNEL)?;
+        }
+    }
+    Ok(report::BandData {
+        index,
+        closed,
+        rates,
+        legacy,
+        roles: role_data,
+    })
+}
+
+#[inline(never)]
+fn prepare_role(profile: &BandProfile, role: Role) -> Result<Option<report::RoleData>> {
+    let Some((he, eht)) = profile.role_phy(role) else {
+        return Ok(None);
+    };
+    let mut caps = KVVec::new();
+    report::add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_HE_CAP_MAC, &he.mac)?;
+    report::add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_HE_CAP_PHY, &he.phy)?;
+    report::add(
+        &mut caps,
+        u::NL80211_BAND_IFTYPE_ATTR_HE_CAP_MCS_SET,
+        &he.mcs,
+    )?;
+    report::add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_HE_CAP_PPE, &he.ppe)?;
+    if let Some(eht) = eht {
+        report::add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_EHT_CAP_MAC, &eht.mac)?;
+        report::add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_EHT_CAP_PHY, &eht.phy)?;
+        report::add(
+            &mut caps,
+            u::NL80211_BAND_IFTYPE_ATTR_EHT_CAP_MCS_SET,
+            eht.mcs_bytes(&he, role),
+        )?;
+        report::add(
+            &mut caps,
+            u::NL80211_BAND_IFTYPE_ATTR_EHT_CAP_PPE,
+            eht.ppe_bytes().map_err(|_| EINVAL)?,
+        )?;
+    }
+    if profile.band() == wireless_ieee80211::channel::Band::Ghz6 {
+        report::add(
+            &mut caps,
+            u::NL80211_BAND_IFTYPE_ATTR_HE_6GHZ_CAPA,
+            &he.six_ghz,
+        )?;
+    }
+    Ok(Some(report::RoleData {
+        roles: role.bit(),
+        caps,
+    }))
 }
 
 impl ProfileSource for Published {
@@ -639,8 +812,8 @@ impl<F: Frontend<Published, RequestBuffer>, G, U: super::recovery::GroupUpper>
     }
 
     fn join_producers(&mut self) -> Result {
-        self.publications.for_each(|owner| owner.join_commands())?;
-        self.upper.join_producers()
+        self.upper.join_producers()?;
+        self.publications.for_each(|owner| owner.join_commands())
     }
 
     fn join(&mut self) -> Result {
