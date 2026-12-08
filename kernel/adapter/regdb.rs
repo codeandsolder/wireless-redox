@@ -33,8 +33,8 @@ pub(crate) struct Verified {
 
 impl Verified {
     pub(crate) fn load() -> Result<Self> {
-        let firmware = Firmware::request_global(kernel::c_str!("regulatory.db"))?;
-        let signature = Firmware::request_global(kernel::c_str!("regulatory.db.p7s"))?;
+        let firmware = Firmware::request_global(c"regulatory.db")?;
+        let signature = Firmware::request_global(c"regulatory.db.p7s")?;
         Self::verify(firmware, &signature)
     }
 
