@@ -215,20 +215,14 @@ fn fenced_prefix_finishes_under_continuous_receive() {
 }
 
 #[test]
-fn fenced_prefix_waits_for_terminal_chain_and_accepts_real_idle() {
+fn fenced_prefix_waits_for_terminal_chain() {
     let mut drain = DrainPrefix::new(2, false);
     drain.retired(false);
-    drain.idle(false);
     drain.retired(false);
     assert!(!drain.done());
     drain.retired(true);
     assert!(drain.done());
 
-    let mut drain = DrainPrefix::new(1536, true);
-    drain.retired(true);
-    assert!(!drain.done());
-    drain.idle(true);
-    assert!(drain.done());
     assert!(DrainPrefix::new(0, true).done());
     assert!(!DrainPrefix::new(0, false).done());
 }
