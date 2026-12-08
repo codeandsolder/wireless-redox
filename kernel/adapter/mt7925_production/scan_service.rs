@@ -50,16 +50,20 @@ impl Requests {
 ///
 /// # Safety
 /// requests supplies real board power/antenna/class evidence and bounds
-/// the complete firmware waveform set. fence may return true only after
-/// the exact native operation ceased autonomous transmission and all old
-/// events/frames were published into host-visible rings. A response ACK,
-/// timer, quiet RX queue or scan-done event alone is not that guarantee.
+/// the complete firmware waveform set. The layout qualifies autonomous
+/// cleanup and the ordered scan receive stream. transmit_fence is called
+/// only for initiating scans and may return true only when all autonomous
+/// probe TX has ceased and its original hardware ownership is retired.
 /// Callbacks must not acquire the original Core or reenter the Port.
 pub(crate) unsafe trait Qualification<P: Frontend>: Send + 'static {
     /// The actual original firmware images must qualify this layout.
     fn retirement_layout(&self) -> Layout;
     fn requests(&mut self, channel: Channel, passive: bool, now_ms: u64) -> DResult<Requests>;
-    fn fence(&mut self, live: &mut Live<'_, P>, ticket: offchannel::Ticket) -> Result<bool>;
+    fn transmit_fence(
+        &mut self,
+        live: &mut Live<'_, P>,
+        ticket: offchannel::Ticket,
+    ) -> Result<bool>;
 }
 
 type Project<P, I, F, G, S> = fn(&mut F) -> DResult<&mut Device<P, I, F, G, S>>;
@@ -250,7 +254,8 @@ where
         let requests = self.qualified.requests(channel, passive, monotonic_ms())?;
         if passive
             && requests.with(|rs| {
-                rs.iter().any(|r| !matches!(r.operation, rf::Operation::Listen(_)))
+                rs.iter()
+                    .any(|r| !matches!(r.operation, rf::Operation::Listen(_)))
             })
         {
             return Err(DError::INVALID);
@@ -279,7 +284,11 @@ where
         revision: wireless_mt7925::regulatory_gate::Ticket,
     ) -> DResult<()> {
         let session = Session::prepare::<P>(live, ticket, input, revision).map_err(errno)?;
-        self.batch = Some(Batch::new(session, self.timing.drain_ms, self.qualified.retirement_layout()));
+        self.batch = Some(Batch::new(
+            session,
+            self.timing.drain_ms,
+            self.qualified.retirement_layout(),
+        ));
         Ok(())
     }
 
@@ -310,16 +319,20 @@ where
             .with_live(|live| {
                 let attempt = self.prepare_attempt(&live, ticket, channel, passive);
                 match attempt {
-                    Err(error) if !passive &&
-                        (error == DError::PERMISSION || error.linux() == EACCES.to_errno()) =>
+                    Err(error)
+                        if !passive
+                            && (error == DError::PERMISSION
+                                || error.linux() == EACCES.to_errno()) =>
                     {
                         // Both shared admission and native permit preparation
                         // occur before any hardware publication. Join the
                         // exact original grant prefix even if closing raced.
                         self.with_scan(|device, _| {
-                            device.scan.as_mut().ok_or(DError::STALE)?.release_unpublished(
-                                &mut device.data.rf, ticket, monotonic_ms(),
-                            )
+                            device
+                                .scan
+                                .as_mut()
+                                .ok_or(DError::STALE)?
+                                .release_unpublished(&mut device.data.rf, ticket, monotonic_ms())
                         })?;
                         self.prepare_attempt(&live, ticket, channel, true)
                     }
@@ -432,7 +445,7 @@ where
                             .and_then(core::convert::identity)
                             .map_err(kernel_error)
                     },
-                    |live, ticket| self.qualified.fence(live, ticket),
+                    |live, ticket| self.qualified.transmit_fence(live, ticket),
                 )
             }
         });

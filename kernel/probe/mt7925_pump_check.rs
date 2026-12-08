@@ -968,7 +968,7 @@ unsafe impl prod::scan_service::Qualification<PciFrontend> for ScanQualification
         (self.request)(channel, passive, now_ms)
     }
 
-    fn fence(
+    fn transmit_fence(
         &mut self,
         live: &mut super::mt7925_driver::Live<'_, PciFrontend>,
         ticket: wireless_mt7925::offchannel::Ticket,

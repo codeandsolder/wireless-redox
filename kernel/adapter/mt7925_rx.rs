@@ -20,6 +20,7 @@ use wireless_mt7925::{
     mac_rx::{self, Metadata, Payload},
     mac_txs::Status,
     management_rx::Capture as ManagementCapture,
+    pci::RingKind,
     rx::{FragmentRange, PacketKind},
     rx_admission::{
         self, Admitted, Assembly, Binding, DataPolicy, Input, Limits, Link, Part, Progress,
@@ -746,12 +747,17 @@ impl<O: Owner> MacRx for Receiver<O> {
     }
 
     #[inline(never)]
-    fn data(&mut self, epoch: Epoch, frame: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result {
+    fn data(
+        &mut self,
+        epoch: Epoch,
+        kind: RingKind,
+        frame: rx_normalize::Frame<'_, '_, CpuPacket>,
+    ) -> Result {
         let result = match ordinary_data(&frame) {
             Ok(true) => self.accept(epoch, frame),
             Ok(false) => {
                 self.discard_incomplete();
-                self.scan_routes.receive(epoch, &frame);
+                self.scan_routes.receive(epoch, kind, &frame);
                 return self.owner.non_data(epoch, frame);
             }
             Err(error) => Err(error),
