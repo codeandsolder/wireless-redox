@@ -8,6 +8,7 @@ use crate::{
     ce_hw::Chip,
     platform_lifecycle::{Inventory, MAX_DEVICES},
     qmi_group::Member,
+    radio_profile::Wave7Rf,
     transport::BootIdentity,
 };
 
@@ -134,8 +135,8 @@ impl Topology {
 pub struct Binding {
     /// Node from this physical topology.
     pub node: NodeId,
-    /// Chip established by the platform resource owner.
-    pub chip: Chip,
+    /// Physical RF path established by the original platform owner.
+    pub rf: Wave7Rf,
     /// Exact fresh physical boot allocated by the binding owner.
     pub boot: BootIdentity,
     /// MLO feature from the actual selected image, if present.
@@ -194,7 +195,7 @@ impl<T> Assembly<T> {
     /// or missing original owner.
     pub fn admit(&mut self, binding: Binding, input: &mut Option<T>) -> Result<(), Error> {
         let slot = self.topology.slot(binding.node).ok_or(Error::Foreign)?;
-        if self.topology.ordered[slot].is_none_or(|node| node.chip != binding.chip) {
+        if self.topology.ordered[slot].is_none_or(|node| node.chip != binding.rf.chip()) {
             return Err(Error::Foreign);
         }
         if self.members[slot].is_some()
@@ -242,7 +243,7 @@ impl<T> Assembly<T> {
             let index = u8::try_from(i).map_err(|_| Error::Count)?;
             // Wave 7 patch 714: one default PHY, max_mlo_peer = 256
             // on both IPQ5332 and QCN6432. Patch 105 uses WSI device ID.
-            let radios = NonZeroU8::new(binding.chip.wmi_endpoints()).ok_or(Error::Foreign)?;
+            let radios = NonZeroU8::new(binding.rf.chip().wmi_endpoints()).ok_or(Error::Foreign)?;
             boots[i] = Some(binding.boot);
             members[i] = Some(Member {
                 boot: binding.boot,
@@ -348,7 +349,7 @@ impl Bindings {
             return Err(Error::Closed);
         }
         let slot = self.topology.slot(binding.node).ok_or(Error::Foreign)?;
-        if self.topology.ordered[slot].is_none_or(|node| node.chip != binding.chip) {
+        if self.topology.ordered[slot].is_none_or(|node| node.chip != binding.rf.chip()) {
             return Err(Error::Foreign);
         }
         if self.slots[slot].is_some()

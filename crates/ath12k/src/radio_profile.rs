@@ -494,6 +494,15 @@ impl Wave7Rf {
         }
     }
 
+    /// Physical chip that owns the selected RF path.
+    #[must_use]
+    pub const fn chip(self) -> crate::ce_hw::Chip {
+        match self {
+            Self::Integrated => crate::ce_hw::Chip::Ipq5332,
+            Self::External5 | Self::External6 => crate::ce_hw::Chip::Qcn6432,
+        }
+    }
+
     /// The one physically connected band of this radio.
     #[must_use]
     pub const fn band(self) -> Band {
