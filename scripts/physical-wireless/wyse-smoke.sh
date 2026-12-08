@@ -1,0 +1,343 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Run physical actions only under the campaign's exclusive Wyse lease.
+set -euo pipefail
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+source "$here/lib.sh"
+release=6.18.64-wireless-redox-wyse
+stock=7.4.0-rc1-2-cachyos-rc
+driver=wireless_mt7925_native
+bdf=0000:02:00.0
+patch_hash=8eb46014d2a6b4124472eee7476d995008a6f40b1daffef87eb42f30d98699e1
+ram_hash=23ff53b4bb639b30481e2e06bb1688569ad1ba971b897936db539882abfbd120
+
+usage() {
+    echo "usage: $0 verify-stock|boot|verify-native|exercise|restore BASIS SCRATCH [MODULE]" >&2
+    exit 2
+}
+boot_selection() {
+    jq -e --arg selected "$2" '
+        (map(select(.isDefault)) | length == 1 and .[0].id=="wifi7-lab.conf") and
+        (map(select(.isSelected)) | length == 1 and .[0].id==$selected)
+    ' "$1" >/dev/null
+}
+if [[ ${1:-} == self-test ]]; then
+    tmp=$(mktemp -d)
+    trap 'rm -rf -- "$tmp"' EXIT
+    cat > "$tmp/boot.json" <<'JSON'
+[{"id":"wifi7-lab.conf","isDefault":true,"isSelected":false},
+ {"id":"wireless-redox-wyse.conf","isDefault":false,"isSelected":true}]
+JSON
+    boot_selection "$tmp/boot.json" wireless-redox-wyse.conf
+    if boot_selection "$tmp/boot.json" wifi7-lab.conf; then die "Wrong selected entry accepted"; fi
+    jq 'map(.isDefault=true)' "$tmp/boot.json" > "$tmp/wrong.json"
+    if boot_selection "$tmp/wrong.json" wireless-redox-wyse.conf; then die "Multiple defaults accepted"; fi
+    echo "WYSE SMOKE SELF-TEST PASS"
+    exit
+fi
+[[ $# == 3 || $# == 4 ]] || usage
+action=$1
+basis=$(realpath -e "$2")
+root=$(realpath -e "$3")
+[[ -d $root && -s $basis/physical-qualification.sha256 ]] || die "Missing qualified basis or scratch"
+(cd "$basis"; sha256sum -c --status physical-qualification.sha256)
+(cd "$basis/native-kernel"; sha256sum -c --status "$basis/native-abi.sha256")
+digest() { sha256sum "$1" | cut -d ' ' -f1; }
+image_hash=$(digest "$basis/native-kernel/arch/x86/boot/bzImage")
+config_hash=$(digest "$basis/native-kernel/.config")
+initramfs_hash=$(digest "$basis/installed-boot/initramfs-$release.img")
+entry_hash=$(digest "$basis/stage/wireless-redox-wyse.conf")
+root_uuid=$(sed -n 's/^root_uuid=//p' "$basis/stage/stock-snapshot.txt")
+esp_uuid=$(sed -n 's/^boot_partuuid=//p' "$basis/stage/stock-snapshot.txt")
+
+verify() {
+    local expected=$1 selected=$2
+    wyse "$expected" "$release" "$stock" "$image_hash" "$initramfs_hash" "$entry_hash" "$root_uuid" "$esp_uuid" "$config_hash" "$bdf" > "$root/$expected-state.txt" <<'REMOTE'
+set -euo pipefail
+expected=$1
+release=$2
+stock=$3
+test "$(uname -r)" = "$expected"
+test "$(uname -m)" = x86_64
+test "$(lsblk -dnro UUID "$(findmnt -no SOURCE /)")" = "$7"
+test "$(lsblk -dnro PARTUUID "$(findmnt -no SOURCE /boot)")" = "$8"
+test "$(sha256sum "/boot/vmlinuz-$release" | cut -d ' ' -f1)" = "$4"
+test "$(sha256sum "/boot/initramfs-$release.img" | cut -d ' ' -f1)" = "$5"
+test "$(sha256sum /boot/loader/entries/wireless-redox-wyse.conf | cut -d ' ' -f1)" = "$6"
+test "$(cat /sys/class/net/eno1/carrier)" = 1
+read -r peer _ local_ip _ <<< "$SSH_CONNECTION"
+ip route get "$peer" from "$local_ip" | tee /dev/stderr | rg -q ' dev eno1( |$)'
+pci="/sys/bus/pci/devices/${10}"
+test "$(cat "$pci/vendor")" = 0x14c3
+test "$(cat "$pci/device")" = 0x7925
+test "$(cat "$pci/subsystem_vendor")" = 0x103c
+test "$(cat "$pci/subsystem_device")" = 0x8c38
+if test "$expected" = "$release"; then
+    test "$(zcat /proc/config.gz | sha256sum | cut -d ' ' -f1)" = "$9"
+    test ! -e "$pci/driver"
+    for mod in cfg80211 mac80211 mt7925e wireless_mt7925_native wireless_production_test; do
+        test ! -d "/sys/module/$mod"
+    done
+    test ! -d /sys/class/ieee80211 || test -z "$(find /sys/class/ieee80211 -mindepth 1 -maxdepth 1 -print -quit)"
+else
+    test "$(basename "$(readlink "$pci/driver")")" = mt7925e
+fi
+printf 'boot_id=%s\n' "$(cat /proc/sys/kernel/random/boot_id)"
+uname -a
+findmnt -no SOURCE,FSTYPE,OPTIONS /
+findmnt -no SOURCE,FSTYPE,OPTIONS /boot
+lspci -nnk -s "${10}"
+ip -br addr
+sha256sum "/usr/lib/modules/$stock/build/.config" /boot/loader/loader.conf \
+    /boot/loader/entries/wifi7-lab.conf /boot/vmlinuz-linux-cachyos-rc /boot/initramfs-linux-cachyos-rc.img
+REMOTE
+    rg '^[0-9a-f]{64}  /' "$basis/stage/stock-snapshot.txt" > "$root/expected-stock.sha256"
+    rg '^[0-9a-f]{64}  /' "$root/$expected-state.txt" | cmp - "$root/expected-stock.sha256"
+    wyse > "$root/$expected-entries.json" <<'REMOTE'
+set -eu
+bootctl list --json=short
+REMOTE
+    boot_selection "$root/$expected-entries.json" "$selected"
+}
+firmware() {
+    wyse "$patch_hash" "$ram_hash" "$release" > "$root/firmware.sha256" <<'REMOTE'
+set -euo pipefail
+release=$3
+hash_firmware() {
+    local name=$1 expected=$2 actual file
+    # Pinned firmware_loader/main.c tries every directory for the raw
+    # name, then Zstd, then XZ. A higher-priority override must not escape
+    # the exact image hash check.
+    local suffix dir
+    local -a dirs=(/lib/firmware/updates/"$release" /lib/firmware/updates
+        /lib/firmware/"$release" /lib/firmware)
+    file=
+    for suffix in '' .zst .xz; do
+        for dir in "${dirs[@]}"; do
+            if test -f "$dir/mediatek/mt7925/$name$suffix"; then
+                file="$dir/mediatek/mt7925/$name$suffix"
+                break 2
+            fi
+        done
+    done
+    test -n "$file"
+    case "$file" in
+        *.zst) actual=$(zstd -dc "$file" | sha256sum | cut -d ' ' -f1);;
+        *.xz) actual=$(xz -dc "$file" | sha256sum | cut -d ' ' -f1);;
+        *) actual=$(sha256sum "$file" | cut -d ' ' -f1);;
+    esac
+    printf '%s  %s\n' "$actual" "$name"
+    test "$actual" = "$expected"
+}
+# The audited firmware tree must be the effective standard firmware path.
+test -z "$(cat /sys/module/firmware_class/parameters/path)"
+hash_firmware WIFI_MT7925_PATCH_MCU_1_1_hdr.bin "$1"
+hash_firmware WIFI_RAM_CODE_MT7925_1_1.bin "$2"
+REMOTE
+    cat "$root/firmware.sha256"
+}
+
+case "$action" in
+    verify-stock)
+        [[ $# == 3 ]] || usage
+        verify "$stock" wifi7-lab.conf
+        firmware
+        echo "WYSE STOCK AND FIRMWARE VERIFICATION PASS"
+        ;;
+    boot)
+        [[ $# == 3 ]] || usage
+        verify "$stock" wifi7-lab.conf
+        firmware
+        cp "$root/$stock-state.txt" "$root/preboot-stock-state.txt"
+        wyse <<'REMOTE'
+set -eu
+sudo -n bootctl set-oneshot wireless-redox-wyse.conf
+sudo -n bootctl status --no-pager
+sync
+sudo -n systemctl reboot --no-block
+REMOTE
+        ;;
+    verify-native)
+        [[ $# == 3 ]] || usage
+        verify "$release" wireless-redox-wyse.conf
+        test -s "$root/preboot-stock-state.txt"
+        test "$(sed -n 's/^boot_id=//p' "$root/$release-state.txt")" != "$(sed -n 's/^boot_id=//p' "$root/preboot-stock-state.txt")"
+        firmware
+        echo "WYSE NATIVE READY FOR PCI SMOKE"
+        ;;
+    exercise)
+        [[ $# == 4 ]] || usage
+        verify "$release" wireless-redox-wyse.conf
+        firmware
+        module=$(realpath -e "$4")
+        [[ $(modinfo -F name "$module") == "$driver" ]] || die "Wrong module"
+        vermagic=$(modinfo -F vermagic "$module")
+        [[ ${vermagic%% *} == "$release" ]] || die "Wrong module release"
+        llvm-readelf -h "$module" | rg -q 'Machine:.*X86-64'
+        modinfo -F alias "$module" | rg -iq '^pci:v000014c3d00007925'
+        # Resolve dependencies from the exact qualified stage, in loader
+        # order. Reject install commands and paths outside this inventory.
+        dependencies=$(modinfo -F depends "$module")
+        : > "$root/dependency-plan.txt"
+        IFS=, read -ra deps <<< "$dependencies"
+        for dep in "${deps[@]}"; do
+            [[ $dep =~ ^[a-zA-Z0-9_]+$ ]] || die "Invalid module dependency"
+            modprobe -d "$basis/stage" -S "$release" --show-depends --ignore-install "$dep" >> "$root/dependency-plan.txt"
+        done
+        awk '!seen[$0]++' "$root/dependency-plan.txt" > "$root/dependency-plan.unique"
+        : > "$root/dependency-payloads.txt"
+        while read -r op path extra; do
+            [[ $op == insmod && -z $extra && $path == "$basis/stage/lib/modules/$release/"* ]] ||
+                die "Unexpected dependency resolver action"
+            relative=${path#"$basis/stage/lib/modules/$release/"}
+            [[ $relative =~ ^[a-zA-Z0-9_./-]+$ && $relative != *..* ]] || die "Invalid dependency path"
+            dep_name=$(modinfo -F name "$path")
+            [[ $dep_name =~ ^[a-zA-Z0-9_]+$ ]] || die "Invalid dependency identity"
+            dep_hash=$(digest "$path")
+            rg -Fxq "$dep_hash  ./$relative" "$basis/stage/modules.sha256" ||
+                die "Dependency not part of qualified module inventory"
+            printf '%s %s %s\n' "$dep_hash" "$dep_name" "$relative" >> "$root/dependency-payloads.txt"
+        done < "$root/dependency-plan.unique"
+        cat "$root/dependency-payloads.txt"
+        deps_hash=$(digest "$root/dependency-payloads.txt")
+        hash=$(digest "$module")
+        printf '%s  %s\n' "$hash" "$module" > "$root/physical-module.sha256"
+        remote=$(wyse <<'REMOTE'
+set -eu
+basename "$(mktemp -d /tmp/wyse-native-smoke.XXXXXXXX)"
+REMOTE
+)
+        [[ $remote =~ ^wyse-native-smoke\.[a-zA-Z0-9]+$ ]] || die "Invalid remote scratch"
+        cleanup_transfer() {
+            wyse "$remote" <<'REMOTE'
+set -eu
+rm -f -- "/tmp/$1/driver.ko" "/tmp/$1/dependencies.txt"
+rmdir -- "/tmp/$1"
+REMOTE
+        }
+        trap cleanup_transfer EXIT
+        ssh -o BatchMode=yes acer "ssh -o BatchMode=yes wyse-eth 'cat > /tmp/$remote/driver.ko'" < "$module"
+        ssh -o BatchMode=yes acer "ssh -o BatchMode=yes wyse-eth 'cat > /tmp/$remote/dependencies.txt'" < "$root/dependency-payloads.txt"
+        wyse "$remote" "$hash" "$driver" "$bdf" "$release" "$deps_hash" 2>&1 <<'REMOTE' | tee "$root/physical-bind.log"
+set -euo pipefail
+export LC_ALL=C
+module="/tmp/$1/driver.ko"
+driver=$3
+bdf=$4
+pci="/sys/bus/pci/devices/$bdf"
+test "$(uname -r)" = "$5"
+test "$(sha256sum "$module" | cut -d ' ' -f1)" = "$2"
+test "$(sha256sum "/tmp/$1/dependencies.txt" | cut -d ' ' -f1)" = "$6"
+release=$5
+plan="/tmp/$1/dependencies.txt"
+test ! -e "$pci/driver"
+test ! -d "/sys/module/$driver"
+no_family() {
+    local reply
+    if reply=$(sudo -n iw phy 2>&1); then
+        printf 'Unexpected active family: %s\n' "$reply" >&2
+        return 1
+    fi
+    rg -Fx 'nl80211 not found.' <<< "$reply"
+}
+no_wiphy() {
+    test ! -d /sys/class/ieee80211 ||
+        test -z "$(find /sys/class/ieee80211 -mindepth 1 -maxdepth 1 -print -quit)"
+}
+cursor=$(sudo -n journalctl -k -b -n 1 --show-cursor --no-pager -o cat | sed -n 's/^-- cursor: //p')
+test -n "$cursor"
+loaded=()
+cleanup() {
+    local rc=$? i
+    trap - EXIT
+    # Never force an unload, or suppress a retained/quarantined owner.
+    if test -d "/sys/module/$driver"; then
+        sudo -n rmmod "$driver" || rc=1
+    fi
+    for ((i=${#loaded[@]}-1;i>=0;i--)); do
+        sudo -n rmmod "${loaded[i]}" || rc=1
+    done
+    sudo -n journalctl -k -b --after-cursor="$cursor" --no-pager -o cat || rc=1
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+check_bound() {
+    local phy path
+    test "$(basename "$(readlink "$pci/driver")")" = "$driver"
+    local -a phys=(/sys/class/ieee80211/*)
+    test "${#phys[@]}" = 1
+    test -e "${phys[0]}"
+    path=$(realpath "${phys[0]}")
+    test "$(dirname "$path")" = "$(realpath "$pci")"
+    phy=$(basename "$path")
+    printf 'PCI_WIPHY %s %s\n' "$bdf" "$phy"
+    test "$(cat "${phys[0]}/name")" = "$phy"
+    cat "${phys[0]}"/{index,macaddress,addresses}
+    sudo -n iw phy "$phy" info
+    sudo -n iw dev
+    test "$(cat /sys/class/net/eno1/carrier)" = 1
+}
+no_family
+no_wiphy
+while read -r hash name relative; do
+    file="/usr/lib/modules/$release/$relative"
+    test "$(sha256sum "$file" | cut -d ' ' -f1)" = "$hash"
+    test "$(modinfo -F name "$file")" = "$name"
+    if test -d "/sys/module/$name"; then
+        test "$(cat "/sys/module/$name/srcversion")" = "$(modinfo -F srcversion "$file")"
+    else
+        sudo -n insmod "$file"
+        loaded+=("$name")
+    fi
+    printf 'QUALIFIED_DEPENDENCY %s %s\n' "$name" "$hash"
+done < "$plan"
+sudo -n insmod "$module"
+check_bound
+printf 'FIRST_BIND_PASS\n'
+printf '%s\n' "$bdf" | sudo -n tee "/sys/bus/pci/drivers/$driver/unbind" >/dev/null
+test ! -e "$pci/driver"
+no_wiphy
+printf 'FIRST_UNBIND_PASS\n'
+printf '%s\n' "$bdf" | sudo -n tee "/sys/bus/pci/drivers/$driver/bind" >/dev/null
+check_bound
+printf 'REBIND_PASS\n'
+sudo -n rmmod "$driver"
+test ! -d "/sys/module/$driver"
+test ! -e "$pci/driver"
+no_wiphy
+no_family
+test "$(cat /sys/class/net/eno1/carrier)" = 1
+printf 'FINAL_UNLOAD_PASS\n'
+REMOTE
+        for marker in FIRST_BIND_PASS FIRST_UNBIND_PASS REBIND_PASS FINAL_UNLOAD_PASS; do
+            rg -Fxq "$marker" "$root/physical-bind.log" || die "Missing $marker"
+        done
+        [[ $(rg -c 'MT7925 native firmware boot and receive-only regulatory transaction acknowledged' "$root/physical-bind.log") == 2 ]] ||
+            die "Missing firmware transaction receipts"
+        [[ $(rg -c 'MT7925 native retired: .*faulted false' "$root/physical-bind.log") == 2 ]] ||
+            die "Missing retirement receipts"
+        if rg -q 'terminal quarantine|retirement failed|probe failed|probe retained|retained native device|containment requested|BUG:|WARNING: CPU:|Oops:|Kernel panic|I/O error, dev' "$root/physical-bind.log"; then
+            die "Native driver or kernel fault"
+        fi
+        echo "WYSE NATIVE PCI FIRMWARE BIND REBIND UNLOAD PASS"
+        ;;
+    restore)
+        [[ $# == 3 ]] || usage
+        # A normal reboot consumes no new selector; the permanent stock
+        # entry must still be the default. Do not force module removal.
+        wyse > "$root/pre-restore-entries.json" <<'REMOTE'
+set -eu
+bootctl list --json=short
+REMOTE
+        boot_selection "$root/pre-restore-entries.json" wireless-redox-wyse.conf
+        wyse "$release" <<'REMOTE'
+set -eu
+test "$(uname -r)" = "$1"
+sync
+sudo -n systemctl reboot --no-block
+REMOTE
+        ;;
+    *) usage;;
+esac
