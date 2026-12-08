@@ -1154,3 +1154,11 @@ Both members must be retained for group recovery; zero cursors and
 disabled enable bits cannot authorize reclamation. Native WBM
 observation/correlation uses the original powered boot and retains
 disabled-but-configured geometry; no drain witness is issued.
+
+Validation: 19 focused CE/DP/SRNG/WBM tests (including four
+new captured WBM tests), strict Clippy and ARM64 C/Rust probe
+compile passed. New WBM readback stack frames: observation 496 B,
+powered callback 784 B, lock wrapper 304 B, entry 560 B, scalar
+reader 32 B. The temporary probe used a typed function reference to
+the new entry; no production driver was loaded. Both Wave7 leases
+released and original AP preserved.
