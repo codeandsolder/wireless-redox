@@ -389,6 +389,77 @@ impl FineEstimate {
     }
 }
 
+/// One decoded complex sample from the PHY fine-estimator engine.
+///
+/// Each component has a signed ten-bit mantissa and signed five-bit
+/// exponent, with a bias of three and saturation to +/-16383. Component
+/// order is the low and high fifteen-bit field of the engine result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FineComplexSample {
+    low: i16,
+    high: i16,
+}
+
+impl FineComplexSample {
+    /// Construct a sample from already decoded, range-checked components.
+    #[must_use = "reject components outside the engine saturation range"]
+    pub const fn new(low: i16, high: i16) -> Option<Self> {
+        if low >= -16383 && low <= 16383 && high >= -16383 && high <= 16383 {
+            Some(Self { low, high })
+        } else {
+            None
+        }
+    }
+
+    /// Decode the low thirty bits of a result from the PHY sample register.
+    ///
+    /// The upper two register bits are not part of the estimator sample.
+    #[must_use = "retain both signed complex components"]
+    pub fn decode(word: u32) -> Self {
+        Self {
+            low: decode_fine_component(word),
+            high: decode_fine_component(word >> 15),
+        }
+    }
+
+    /// Components in register field order.
+    #[must_use = "preserve the signed component order"]
+    pub const fn components(self) -> [i16; 2] {
+        [self.low, self.high]
+    }
+
+    /// Sum of squared components across the four sample groups of a candidate.
+    ///
+    /// The engine's saturation bound guarantees the sum fits in a u32.
+    #[must_use = "retain the candidate power for fine-estimator weighting"]
+    pub fn candidate_power(samples: [Self; 4]) -> u32 {
+        samples
+            .into_iter()
+            .map(|sample| {
+                let low = i32::from(sample.low).unsigned_abs();
+                let high = i32::from(sample.high).unsigned_abs();
+                low * low + high * high
+            })
+            .sum()
+    }
+}
+
+fn decode_fine_component(word: u32) -> i16 {
+    // Both fields are independently signed. The maximum left shift is 18,
+    // so the intermediate remains within an i32 even before saturation.
+    let mantissa = i32::from_ne_bytes(((word & 0x3ff) << 22).to_ne_bytes()) >> 22;
+    let exponent = i32::from_ne_bytes(((word & 0x7c00) << 17).to_ne_bytes()) >> 27;
+    let shift = exponent + 3;
+    let value = if shift >= 0 {
+        mantissa << shift
+    } else {
+        mantissa >> -shift
+    };
+    // This conversion is exact after clamping, including negative values.
+    let bytes = value.clamp(-16383, 16383).to_le_bytes();
+    i16::from_le_bytes([bytes[0], bytes[1]])
+}
+
 /// Retained timing correction inputs from the hardware result workspace.
 ///
 /// These are post-processing values, not the original signed input record.
