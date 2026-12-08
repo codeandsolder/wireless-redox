@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -26,6 +27,43 @@ static void load(void)
 	if (fd < 0 || syscall(SYS_finit_module, fd, "", 0))
 		fail("finit_module");
 	close(fd);
+}
+
+static void concurrent(pid_t daemon, int fd)
+{
+	int status;
+	pid_t children[2];
+	if (kill(daemon, SIGSTOP) || waitpid(daemon, &status, WUNTRACED) != daemon ||
+		!WIFSTOPPED(status))
+		fail("pause daemon");
+	for (unsigned i = 0; i < 2; ++i) {
+		children[i] = fork();
+		if (children[i] < 0)
+			fail("fork concurrent radio");
+		if (!children[i]) {
+			if (ioctl(fd, 5 + i, 0) < 0) {
+				perror("concurrent recovery");
+				_exit(1);
+			}
+			_exit(0);
+		}
+	}
+	/* Both requests must wait for service, not fail with EBUSY. */
+	usleep(250000);
+	for (unsigned i = 0; i < 2; ++i)
+		if (waitpid(children[i], &status, WNOHANG) != 0) {
+			errno = EINVAL;
+			fail("concurrent radio returned before daemon resumed");
+		}
+	if (kill(daemon, SIGCONT))
+		fail("resume daemon");
+	for (unsigned i = 0; i < 2; ++i)
+		if (waitpid(children[i], &status, 0) != children[i] ||
+			!WIFEXITED(status) || WEXITSTATUS(status)) {
+			errno = EINVAL;
+			fail("concurrent recovery failed");
+		}
+	puts("DFS STORE SERIALIZED RECOVERY PASS");
 }
 
 static void roundtrip(void)
@@ -49,6 +87,7 @@ static void roundtrip(void)
 	}
 	if (fd < 0)
 		fail("daemon not connected");
+	concurrent(child, fd);
 	close(fd);
 	/* VFS module ownership must retain the module during the live fd. */
 	if (!syscall(SYS_delete_module, "wireless_dfs_store_test", O_NONBLOCK) ||

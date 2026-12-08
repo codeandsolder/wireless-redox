@@ -188,13 +188,22 @@ impl Store {
         let mut frame = vec![0; MAX_FRAME];
         let mut response = vec![0; MAX_FRAME];
         loop {
-            let len = device.read(&mut frame)?;
+            let len = match device.read(&mut frame) {
+                Ok(len) => len,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
             if len == 0 {
                 return Ok(());
             }
             let len = self.handle(&frame[..len], &mut response)?;
-            if device.write(&response[..len])? != len {
-                return Err(io::Error::from(io::ErrorKind::WriteZero));
+            loop {
+                match device.write(&response[..len]) {
+                    Ok(written) if written == len => break,
+                    Ok(_) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                    Err(error) => return Err(error),
+                }
             }
         }
     }

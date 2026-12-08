@@ -48,14 +48,31 @@ buffer outside the owner lock; under the lock call Journal::begin, then write
 outside the lock and complete against the original owner under the lock.
 Schedule dirty journal writes on real CAC, radar, monitor and physical drain
 events. The delivered storage request is not abandoned while a writer may
-still commit it. An unavailable service must not prevent unrelated non-DFS
-operation.
+still commit it. Concurrent independent radios serialize storage I/O through
+one sleepable transaction lock outside all RF locks. A journal reserves its
+stable key and original radio incarnation through retirement of its last
+pending/completed snapshot, so overlapping recovery cannot replace a live
+owner's journal. A completed response survives daemon close; an unanswered
+request is retired only when the exclusive file releases. The daemon retries
+interrupted reads/writes without repeating storage operations. An unavailable
+service must not prevent unrelated non-DFS operation.
 
 The kernel/probe/dfs_store_helper.c registration is a small C file-operation
 shim; the protocol, broker, ownership and journal are Rust. The test-only
 device is excluded from production.
 
 ## Evidence
+
+- #383: ARM64 actual kernel transport module linked (maximum probe stack
+  frame 1744 bytes). Native x86_64 Linux 6.18.64 guest exercised the real
+  daemon and transport through two module lifecycles. With the daemon
+  stopped by SIGSTOP, two independent radio recovery calls blocked until
+  SIGCONT, then both completed. Duplicate physical key and duplicate radio
+  incarnation were rejected while the original journal, pending snapshot,
+  or completed snapshot held its reservation; recovery succeeded after
+  retirement. This test initially exposed an interrupted-read daemon exit;
+  retrying interrupted I/O fixed it. Three filesystem tests and strict
+  daemon Clippy also passed.
 
 - 47 regulatory, 6 constraints, 27 dispatch and 8 runtime tests passed;
   three filesystem store tests passed; all-target Clippy for cfg80211 and
