@@ -902,3 +902,45 @@ compiled, but its hardware execution request was blocked before any
 router operation. The unqualified changes and build objects were
 discarded, the separate lease released, and the stock read-only
 observer retained. No AP-side halt write has been physically qualified.
+
+### Native powered CE stage (2026-12-08)
+
+The 26 prior worker commits were recovered onto campaign base
+acaec889eb65732a12aab7450361dfacabad9f8d. Native initialization and
+observation now share CE register geometry, including all 12 engines.
+The test fixture preserves the 48 engine samples from the two-chip
+stock ring-cycle receipt above.
+
+The firmware boot state machine issues a typed Off acknowledgement
+only for the correlated successful WLAN OFF response. Recovery must
+capture this before closing the QMI lane (which invalidates the boot
+phase). PoweredCe::new(&Owner) retains the original resource owner;
+PoweredCe::halt(&UserPd, Off) checks chip, instance, boot identity,
+live remoteproc power and the original hybrid mapping. The caller must
+serialize against firmware shutdown and join the existing producers.
+
+The Rust halt session derives host-owned directions from the CE
+profile and retains every required direction across retries. Nonhost
+directions must be disabled and acknowledged or unconfigured. Requests
+are bounded by ten polls with 1 ms polling waits. Readbacks require
+both request and acknowledgement; stale acknowledgements, inaccessible
+registers, resumed firmware and missing original directions are
+rejected. Failed attempts retain all original ownership and requests.
+The final inventory is checked again; this powered stage is not a
+group DMA fence and does not construct a reclamation proof.
+
+Qualification: 23 focused CE observation, CE hardware and firmware boot
+tests pass; strict Clippy passes. The actual ARM64 adapter compile
+probe with the original kernel configuration succeeds. The original
+2336-byte inlined owner frame was replaced by a unit-result boundary;
+the halt session frame is 1520 bytes, resource-owner wrapper 112 bytes,
+PoweredCe::halt 32 bytes, observation reader 592 bytes and standalone
+observation wrapper 1392 bytes. All are below the 2048-byte per-frame
+budget (not a cumulative call-chain measurement).
+
+Implementation checkpoint 67a8aa6c48bbb5b0120c4fa530652036e11b7777.
+The host halt writes have not been physically qualified. No new
+router mutation was attempted in this implementation pass. The
+#355 owner must integrate the actual WLFW OFF acknowledgement and
+powered halt stage; independent WBM/REO/TCL/interconnect drain and
+held group isolation remain outstanding.
