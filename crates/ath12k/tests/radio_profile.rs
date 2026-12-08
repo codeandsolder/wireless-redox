@@ -189,3 +189,50 @@ fn monitor_tuning_selects_actual_generation_and_clamps_firmware_power() -> Resul
     assert_eq!(tuning.profile.channel.mode, 30);
     Ok(())
 }
+
+#[test]
+fn boot_inventory_is_atomic_ordered_and_bound_to_physical_radio() -> Result<(), String> {
+    use core::num::NonZeroU64;
+    use wireless_ath12k::radio_profile::BootBands;
+
+    let caps = inventory(0, true)?;
+    let bands = check(BootBands::new(&caps, true))?;
+    assert_eq!(bands.radio().boot, caps.boot);
+    assert_eq!(bands.radio().firmware_pdev, 42);
+    assert_eq!(
+        bands.bands().map(BandProfile::band).collect::<Vec<_>>(),
+        [Band::Ghz2, Band::Ghz5, Band::Ghz6]
+    );
+    assert!(bands.band(Band::Ghz6).ok_or("6 GHz")?.supports_width(320));
+    assert_eq!(
+        bands.spectral_ranges().collect::<Vec<_>>(),
+        [
+            (2_402_000, 2_494_000),
+            (5_170_000, 5_330_000),
+            (5_490_000, 5_730_000),
+            (5_735_000, 5_895_000),
+            (5_925_000, 7_125_000),
+        ]
+    );
+
+    let mut next = caps;
+    next.boot.generation = NonZeroU64::new(caps.boot.generation.get() + 1).ok_or("generation")?;
+    let restricted = check(BootBands::new(&next, false))?;
+    assert_ne!(bands.radio(), restricted.radio());
+    assert!(restricted.bands().all(|band| band.eht.is_none()));
+    assert_eq!(
+        bands
+            .bands()
+            .flat_map(BandProfile::channels)
+            .collect::<Vec<_>>(),
+        restricted
+            .bands()
+            .flat_map(BandProfile::channels)
+            .collect::<Vec<_>>()
+    );
+
+    let missing = inventory(3, true)?;
+    assert_eq!(BootBands::new(&missing, true), Err(Error::MissingEht));
+    assert!(BootBands::new(&missing, false).is_ok());
+    Ok(())
+}
