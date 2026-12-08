@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Exact native management transmission ownership, independent of data TXQs.
 
-use wireless_ieee80211::{element::Elements, frame::Frame, management::Header};
-use wireless_mac80211::mlme::{self, Transmission, policy::Algorithm, wire};
+use core::num::NonZeroU64;
+use wireless_ieee80211::{block_ack, element::Elements, frame::Frame, management::Header};
+use wireless_mac80211::{
+    mlme::{self, Transmission, policy::Algorithm, wire},
+    rx_security::{self, KeyEpoch, Scope},
+};
 
 use crate::management_rx::Binding;
 
@@ -27,8 +31,22 @@ pub enum Error {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Receipt {
     binding: Binding,
-    ticket: mlme::Ticket,
-    kind: Transmission,
+    purpose: Purpose,
+}
+
+/// Logical owner of one physical management transmission. Associated
+/// actions have their own serial and cannot complete an MLME ticket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Purpose {
+    /// Original MLME transmission.
+    Mlme(mlme::Ticket, Transmission),
+    /// Original associated action, with exact hardware pairwise key epoch.
+    Action {
+        /// Non-reusable serial of the station's management slot.
+        serial: NonZeroU64,
+        /// Selected programming epoch, absent for clear management.
+        key: Option<KeyEpoch>,
+    },
 }
 
 impl Receipt {
@@ -59,15 +77,23 @@ impl Receipt {
         }
         Ok(Self {
             binding,
-            ticket,
-            kind,
+            purpose: Purpose::Mlme(ticket, kind),
         })
     }
 
-    /// Original shared management ticket.
-    #[must_use = "route completion to the original attempt"]
-    pub const fn ticket(self) -> mlme::Ticket {
-        self.ticket
+    /// Original logical owner, independent of physical packet completion.
+    #[must_use = "route completion to the original owner"]
+    pub const fn purpose(self) -> Purpose {
+        self.purpose
+    }
+
+    /// Original hardware pairwise protection, if any.
+    #[must_use = "program the exact original key epoch"]
+    pub const fn key(self) -> Option<KeyEpoch> {
+        match self.purpose {
+            Purpose::Mlme(..) => None,
+            Purpose::Action { key, .. } => key,
+        }
     }
 
     /// Original physical source and logical link.
@@ -76,16 +102,9 @@ impl Receipt {
         self.binding
     }
 
-    /// Original management wire operation.
-    #[must_use = "encode only the selected management operation"]
-    pub const fn kind(self) -> Transmission {
-        self.kind
-    }
-
-    /// Check the final on-wire management frame before mapping. The initial
-    /// clear exchange path uses the actual link addresses, not a new
-    /// inferred peer or a substituted MLD receiver. Crypto-qualified
-    /// encrypted management transmissions require a separate security owner.
+    /// Check the final CPU management frame before mapping. Actual link
+    /// addresses are required. Associated protected actions carry plaintext
+    /// for the exact hardware pairwise epoch, not pre-encrypted bytes.
     /// # Errors
     /// Wrong wire subtype, addresses, transaction or IE geometry.
     pub fn check_frame(self, bytes: &[u8]) -> Result<(), Error> {
@@ -93,7 +112,7 @@ impl Receipt {
         let header = Header::parse(frame).map_err(|_| Error::Frame)?;
         let link = self.binding.source().link();
         let addresses = header.addresses;
-        if header.control.protected()
+        if header.control.protected() != self.key().is_some()
             || header.control.order()
             || addresses.receiver != link.addresses.peer
             || addresses.transmitter != link.addresses.local
@@ -115,7 +134,13 @@ impl Receipt {
             }
             Ok(())
         };
-        match self.kind {
+        let Purpose::Mlme(_, kind) = self.purpose else {
+            if header.control.subtype() != 13 || block_ack::Action::parse_body(body).is_err() {
+                return Err(Error::Frame);
+            }
+            return Ok(());
+        };
+        match kind {
             Transmission::OpenAuthentication => {
                 auth(Algorithm::OPEN, 1, 0)?;
                 for ie in Elements::new(body.get(6..).ok_or(Error::Frame)?) {
@@ -154,8 +179,31 @@ impl Receipt {
     /// # Errors
     /// Replaced binding or no longer current transmission.
     pub fn check(self, binding: Binding, station: &mlme::Station) -> Result<(), Error> {
-        if Self::new(binding, station, self.ticket)? != self {
-            return Err(Error::Stale);
+        match self.purpose {
+            Purpose::Mlme(ticket, _) => {
+                if Self::new(binding, station, ticket)? != self {
+                    return Err(Error::Stale);
+                }
+            }
+            Purpose::Action { key, .. } => {
+                if binding != self.binding
+                    || Binding::new(binding.source(), binding.source().interface(), station).ok()
+                        != Some(binding)
+                    || station.admission(binding.rx()) == mlme::Admission::Closed
+                {
+                    return Err(Error::Stale);
+                }
+                if key.is_some_and(|epoch| {
+                    epoch.identity().scope
+                        != (Scope::Pairwise {
+                            peer: binding.source().link().peer,
+                        })
+                        || epoch.algorithm() == rx_security::Algorithm::Tkip
+                        || epoch.identity().index >= 4
+                }) {
+                    return Err(Error::Protection);
+                }
+            }
         }
         Ok(())
     }
@@ -175,6 +223,7 @@ enum Phase {
 #[derive(Debug, Default)]
 pub struct Slot {
     pending: Option<(Receipt, Phase)>,
+    serial: u64,
 }
 
 impl Slot {
@@ -194,13 +243,66 @@ impl Slot {
         station: &mlme::Station,
         bytes: &[u8],
     ) -> Result<(), Error> {
+        if !matches!(receipt.purpose, Purpose::Mlme(..)) {
+            return Err(Error::Stale);
+        }
+        self.reserve_checked(receipt, binding, station, bytes)
+    }
+
+    fn reserve_checked(
+        &mut self,
+        receipt: Receipt,
+        binding: Binding,
+        station: &mlme::Station,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
         if self.occupied() {
             return Err(Error::Busy);
         }
+        if let Purpose::Action { serial, .. } = receipt.purpose
+            && self.serial.checked_add(1) != Some(serial.get())
+        {
+            return Err(Error::Stale);
+        }
         receipt.check(binding, station)?;
         receipt.check_frame(bytes)?;
+        if let Purpose::Action { serial, .. } = receipt.purpose {
+            self.serial = serial.get();
+        }
         self.pending = Some((receipt, Phase::Private));
         Ok(())
+    }
+
+    /// Reserve an independent associated Block Ack action. The original
+    /// accepted control owner supplies the exact body; the same physical
+    /// slot, PID and DMA lifetime are used as for MLME transmissions.
+    /// # Errors
+    /// Occupied slot, exhausted identity, stale link, wrong key or frame.
+    pub fn reserve_action(
+        &mut self,
+        binding: Binding,
+        station: &mlme::Station,
+        key: Option<KeyEpoch>,
+        body: &[u8],
+        bytes: &[u8],
+    ) -> Result<Receipt, Error> {
+        if self.occupied() {
+            return Err(Error::Busy);
+        }
+        let serial = self
+            .serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Phase)?;
+        let receipt = Receipt {
+            binding,
+            purpose: Purpose::Action { serial, key },
+        };
+        if Frame::parse(bytes).map_err(|_| Error::Frame)?.body() != body {
+            return Err(Error::Frame);
+        }
+        self.reserve_checked(receipt, binding, station, bytes)?;
+        Ok(receipt)
     }
 
     /// Check the complete staged account without mutation.
@@ -228,9 +330,11 @@ impl Slot {
         station: &mut mlme::Station,
     ) -> Result<(), Error> {
         self.validate(receipt, binding, station)?;
-        if let Transmission::SplitAuthentication { exchange, .. } = receipt.kind {
+        if let Purpose::Mlme(ticket, Transmission::SplitAuthentication { exchange, .. }) =
+            receipt.purpose
+        {
             station
-                .split_tx_arm(exchange, receipt.ticket)
+                .split_tx_arm(exchange, ticket)
                 .map_err(Error::Mlme)?;
         }
         self.pending = Some((receipt, Phase::Armed));
@@ -244,9 +348,11 @@ impl Slot {
         if self.pending != Some((receipt, Phase::Armed)) {
             return Err(Error::Stale);
         }
-        if let Transmission::SplitAuthentication { exchange, .. } = receipt.kind {
+        if let Purpose::Mlme(ticket, Transmission::SplitAuthentication { exchange, .. }) =
+            receipt.purpose
+        {
             station
-                .split_tx_rollback(exchange, receipt.ticket)
+                .split_tx_rollback(exchange, ticket)
                 .map_err(Error::Mlme)?;
         }
         self.pending = Some((receipt, Phase::Private));
