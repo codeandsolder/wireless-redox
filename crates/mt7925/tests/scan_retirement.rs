@@ -40,9 +40,23 @@ const RUNNING: [(u32, u32); 13] = [
     (0x0222_ff80, 0x0000_9701),
 ];
 
+// Actual 2026-12-08 capture, canceled request 0x9a, state zero.
+// Byte one of the count word is a different counter (five); byte
+// two is the retry count. The all-ones reason is the empty sentinel.
+const RETRIES: [(u32, u32); 7] = [
+    (0x0222_ff7c, 0x0000_0500),
+    (0x0224_b468, 2),
+    (0x0224_b46c, u32::MAX),
+    (0x0224_b470, 0),
+    (0x0224_b474, 2),
+    (0x0224_b478, u32::MAX),
+    (0x0224_b47c, 0),
+];
+
 fn read(registers: &[(u32, u32)], address: u32) -> Result<u32, &'static str> {
     registers
         .iter()
+        .chain(&RETRIES)
         .find_map(|&(a, v)| (a == address).then_some(v))
         .ok_or("unexpected address")
 }
@@ -163,5 +177,64 @@ fn changing_sample_and_unavailable_firmware_never_retire() -> Result<(), &'stati
     let mut foreign = Digests::WYSE;
     foreign.ram[0] ^= 1;
     assert_eq!(Layout::qualify(foreign), None);
+    Ok(())
+}
+
+#[test]
+fn cleared_scan_with_retained_retry_cannot_retire() -> Result<(), &'static str> {
+    let layout = layout()?;
+    // The captured cancellation has nonzero adjacent byte one. It
+    // must not be confused with the actual byte-two retry count.
+    assert_eq!(
+        layout.observe(0x9a, |a| {
+            if a == 0x0222_ff80 {
+                Ok(0x9a00)
+            } else {
+                read(&IDLE, a)
+            }
+        })?,
+        Observation::Clean
+    );
+    for (address, value) in [
+        (0x0222_ff7c, 0x0001_0500),
+        (0x0224_b468, 1),
+        (0x0224_b46c, 1),
+        (0x0224_b470, 32),
+        (0x0224_b474, 1),
+        (0x0224_b478, 1),
+        (0x0224_b47c, 32),
+    ] {
+        assert_eq!(
+            layout.observe(0x97, |a| {
+                if a == address {
+                    Ok(value)
+                } else {
+                    read(&IDLE, a)
+                }
+            })?,
+            Observation::Pending
+        );
+    }
+    let mut count_reads = 0;
+    assert_eq!(
+        layout.observe(0x97, |a| {
+            if a == 0x0222_ff7c {
+                count_reads += 1;
+                return Ok(if count_reads == 1 { 0x500 } else { 0x10500 });
+            }
+            read(&IDLE, a)
+        })?,
+        Observation::Pending
+    );
+    assert_eq!(
+        layout.observe(0x97, |a| {
+            if a == 0x0224_b474 {
+                Ok(u32::MAX)
+            } else {
+                read(&IDLE, a)
+            }
+        })?,
+        Observation::Unavailable
+    );
     Ok(())
 }
