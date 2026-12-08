@@ -15,6 +15,16 @@ use crate::{
     transport::BootIdentity,
 };
 
+pub mod observation;
+
+fn engine_base(chip: Chip, pipe: u8) -> (Space, u32) {
+    let (space, base) = match chip {
+        Chip::Ipq5332 => (Space::CopyEngine, 0),
+        Chip::Qcn6432 => (Space::Device, crate::mmio::CE_BASE),
+    };
+    (space, base + u32::from(pipe) * 0x2000)
+}
+
 /// Physical Wave 7 chip profile for CE register and interrupt routing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Chip {
@@ -54,6 +64,14 @@ impl Kind {
             Self::Source => ce_wire::SOURCE_BYTES,
             Self::Destination => ce_wire::DESTINATION_BYTES,
             Self::Status => ce_wire::STATUS_BYTES,
+        }
+    }
+
+    const fn ring_base(self) -> u32 {
+        match self {
+            Self::Source => 0,
+            Self::Destination => 0x1000,
+            Self::Status => 0x1058,
         }
     }
 
@@ -260,16 +278,14 @@ impl RingPlan {
             return Err(Error::Pipe);
         }
         let geometry = setup.kind.geometry(setup.profile)?;
-        let (space, base) = match setup.chip {
-            Chip::Ipq5332 => (Space::CopyEngine, 0),
-            Chip::Qcn6432 => (Space::Device, crate::mmio::CE_BASE),
-        };
-        let engine = base + u32::from(pipe) * 0x2000;
-        let (base, head) = match setup.kind {
-            Kind::Source => (engine, engine + 0x400),
-            Kind::Destination => (engine + 0x1000, engine + 0x1400),
-            Kind::Status => (engine + 0x1058, engine + 0x1408),
-        };
+        let (space, engine) = engine_base(setup.chip, pipe);
+        let base = engine + setup.kind.ring_base();
+        let head = engine
+            + match setup.kind {
+                Kind::Source => 0x400,
+                Kind::Destination => 0x1400,
+                Kind::Status => 0x1408,
+            };
         let ring_id = setup.kind.ring_id(pipe);
         let remote = setup.read_pointers.slice(u32::from(ring_id) * 4, 4)?;
         let parameters = Parameters {
