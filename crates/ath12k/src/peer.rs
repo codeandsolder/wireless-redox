@@ -1627,6 +1627,36 @@ impl<'a> Registry<'a> {
         Ok(())
     }
 
+    /// Return a drained single-link association to its original firmware
+    /// mapping. The caller has stopped and joined all packet, key and
+    /// management users; the REO owner is retired before reactivation.
+    /// No peer-delete or new peer reservation is inferred.
+    ///
+    /// # Errors
+    /// Stale, non-single, unassociated or transitional link, or exhausted
+    /// control revision.
+    pub fn disassociate_drained(&mut self, single: Single) -> Result<(), Error> {
+        let link = *self.link(single.link())?;
+        let station = self.station(single.station())?;
+        if link.station != station.id
+            || station.mode != Mode::Single
+            || station.deleting
+            || !link.associated
+            || !matches!(link.phase, Phase::Mapped | Phase::Live)
+        {
+            return Err(Error::WrongPhase);
+        }
+        if link.pending.is_some() {
+            return Err(Error::Busy);
+        }
+        let revision = link.serial.checked_add(1).ok_or(Error::Exhausted)?;
+        let link = self.link_mut(single.link())?;
+        link.serial = revision;
+        link.associated = false;
+        link.phase = Phase::Mapped;
+        Ok(())
+    }
+
     /// Last reserved control-operation serial for the exact live link.
     /// A reassociation or pending lifecycle operation invalidates old
     /// transmit evidence, even if the numeric firmware mapping is unchanged.
