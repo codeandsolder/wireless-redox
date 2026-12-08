@@ -27,6 +27,7 @@ use wireless_cfg80211::{
     regulatory::{self as rf, PolicyProvider},
     runtime::station,
 };
+use wireless_ieee80211::{qos::Tid, sequence::SequenceControl};
 use wireless_mac80211::{
     runtime::tx::{self as mac, Protection, SequenceAssignment},
     rx_security::{Keys, Scope},
@@ -112,11 +113,34 @@ impl Pending {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TxMode {
+    Ethernet(tx_bank::Packet),
+    ClearControl {
+        tid: Option<Tid>,
+        sequence: SequenceControl,
+    },
+}
+
+/// Original sequence authority for a raw firmware-directed control frame.
+/// The Ethernet encapsulation path alone does not establish that the same
+/// firmware also assigns sequence numbers for a host-built MPDU.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum RawSequence {
+    /// The physical producer has established sequence assignment for this
+    /// exact raw exception, in the same domain as ordinary traffic.
+    Device,
+    /// The original interface-wide non-QoS/management sequence owner has
+    /// supplied this attempt's sequence; never allocate a parallel counter.
+    Interface(SequenceControl),
+}
+
 /// Exact physical owner corresponding to the shared station link.
 pub(crate) struct StationLink<'a, K> {
     pub(crate) shared: station::TxLink<'a, Keys<K>>,
     pub(crate) vdev: data_vdev::Binding,
     pub(crate) peer: &'a data_peer::Owner,
+    pub(crate) raw_sequence: Option<RawSequence>,
 }
 
 impl<K> StationLink<'_, K> {
@@ -137,7 +161,7 @@ impl<K> StationLink<'_, K> {
     /// domain, not an arbitrary per-packet software cipher or host SN.
     /// A clear control frame in an already-keyed peer needs the distinct
     /// native-WiFi/firmware encapsulation exception, not an Ethernet bank.
-    fn metadata(&self, mac: mac::Publication) -> core::result::Result<tx_bank::Packet, Failure> {
+    fn metadata(&self, mac: mac::Publication) -> core::result::Result<TxMode, Failure> {
         let keys = self.shared.peer.keys();
         if keys.scope()
             != (Scope::Pairwise {
@@ -149,8 +173,49 @@ impl<K> StationLink<'_, K> {
         {
             return Err(dispatch::Error::PERMISSION.into());
         }
+        if !matches!(
+            mac.aggregation(),
+            TxDisposition::Legacy | TxDisposition::Firmware
+        ) {
+            return Err(dispatch::Error::UNSUPPORTED.into());
+        }
         let mut live = (0..4).filter_map(|index| keys.epoch(index));
         let first = live.next();
+        // Clear PAE must bypass the installed Ethernet encryption policy
+        // using the pinned firmware-directed native-WiFi exception. A
+        // normal data packet can never select this exception.
+        if mac.protection() == Protection::Clear
+            && mac.route().control()
+            && self.shared.peer.policy().ethertype == 0x888e
+        {
+            let (tid, sequence) = match (mac.route().traffic(), mac.sequence()) {
+                (Traffic::ControlPort(Some(tid)), SequenceAssignment::Device) => {
+                    if self.raw_sequence != Some(RawSequence::Device) {
+                        return Err(dispatch::Error::UNSUPPORTED.into());
+                    }
+                    (Some(tid), SequenceControl::from_wire([0; 2]))
+                }
+                (Traffic::ControlPort(Some(tid)), SequenceAssignment::Host(range))
+                    if range.count().get() == 1 =>
+                {
+                    let first = range.at(0).ok_or(Failure::Ownership)?;
+                    (
+                        Some(tid),
+                        SequenceControl::new(first, 0).ok_or(Failure::Ownership)?,
+                    )
+                }
+                (Traffic::ControlPort(None), SequenceAssignment::Other) => {
+                    let sequence = match self.raw_sequence {
+                        Some(RawSequence::Interface(sequence)) => sequence,
+                        Some(RawSequence::Device) => SequenceControl::from_wire([0; 2]),
+                        None => return Err(dispatch::Error::UNSUPPORTED.into()),
+                    };
+                    (None, sequence)
+                }
+                _ => return Err(dispatch::Error::UNSUPPORTED.into()),
+            };
+            return Ok(TxMode::ClearControl { tid, sequence });
+        }
         match mac.protection() {
             Protection::Clear if first.is_none() => (),
             Protection::Hardware(epoch) if first == Some(epoch) && live.next().is_none() => (),
@@ -163,17 +228,11 @@ impl<K> StationLink<'_, K> {
             (Traffic::NonQos | Traffic::ControlPort(None), SequenceAssignment::Other) => 0,
             _ => return Err(dispatch::Error::UNSUPPORTED.into()),
         };
-        if !matches!(
-            mac.aggregation(),
-            TxDisposition::Legacy | TxDisposition::Firmware
-        ) {
-            return Err(dispatch::Error::UNSUPPORTED.into());
-        }
-        Ok(tx_bank::Packet {
+        Ok(TxMode::Ethernet(tx_bank::Packet {
             tid,
             checksums: Checksums::default(),
             raw_encryption: None,
-        })
+        }))
     }
 }
 
@@ -207,7 +266,7 @@ struct Plan {
     vdev: data_vdev::Binding,
     peer: Single,
     route: tx_bank::Route,
-    metadata: tx_bank::Packet,
+    metadata: TxMode,
 }
 
 /// Reusable DMA staging storage. Allocate this once with the physical
@@ -248,7 +307,8 @@ where
             && !self.visible
     }
 
-    /// Map the original already normalized Ethernet skb without copying it.
+    /// Map the original normalized Ethernet skb, copying only the
+    /// exceptional native control frame when required by firmware.
     /// The slot remains occupied on all pre-staging errors. No RF or
     /// physical route is inferred from a numeric link or peer ID.
     #[inline(never)]
@@ -335,14 +395,17 @@ where
         pending: &mut Pending,
         publication: mac::Publication,
         route: tx_bank::Route,
-        metadata: tx_bank::Packet,
+        metadata: TxMode,
     ) -> Result<tx_skb::Prepared<'a, P::Metadata>> {
-        physical.prepare(
-            &mut pending.packet,
-            StationCharge { publication }.into(),
-            route,
-            metadata,
-        )
+        let context = StationCharge { publication }.into();
+        match metadata {
+            TxMode::Ethernet(metadata) => {
+                physical.prepare(&mut pending.packet, context, route, metadata)
+            }
+            TxMode::ClearControl { tid, sequence } => {
+                physical.prepare_clear_control(&mut pending.packet, context, route, tid, sequence)
+            }
+        }
     }
 
     /// Atomically revalidate shared and physical authority and publish
@@ -472,6 +535,7 @@ impl Terminal {
                 },
                 acknowledged: completed.acknowledged,
                 status: completed.status,
+                fenced: completed.fenced,
             }),
         })
     }
@@ -488,7 +552,11 @@ impl Terminal {
         let packet = self.packet.as_ref().ok_or(Failure::Ownership)?;
         let publication = packet.charge.context.publication;
         statuses.awaiting(publication.route(), publication.status_cookie())?;
-        let terminal = radio.complete(publication, Completion::Unmeasured, now)?;
+        let terminal = if packet.fenced {
+            radio.discard_after_fence(publication)?
+        } else {
+            radio.complete(publication, Completion::Unmeasured, now)?
+        };
         let packet = self.packet.take().ok_or(Failure::Ownership)?;
         Ok((packet.packet, terminal, packet.acknowledged))
     }

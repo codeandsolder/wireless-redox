@@ -214,6 +214,7 @@ static WAVE_STEP: fn(
                 },
                 vdev: link.vdev,
                 peer: link.peer,
+                raw_sequence: link.raw_sequence,
             })
         })
     };

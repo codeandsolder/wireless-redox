@@ -1046,6 +1046,22 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
             .prepare(activity, input, context, route, metadata)
     }
 
+    /// The same group/local admission and physical cookie pool own the
+    /// firmware-directed control exception, not an independent TX ring.
+    pub(crate) fn prepare_clear_control(
+        &self,
+        input: &mut Option<tx_skb::Skb>,
+        context: M,
+        route: wireless_ath12k::tx_bank::Route,
+        tid: Option<wireless_ieee80211::qos::Tid>,
+        sequence: wireless_ieee80211::sequence::SequenceControl,
+    ) -> Result<tx_skb::Prepared<'_, M>> {
+        let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
+        let activity = self.admission.enter().map_err(|_| EBUSY)?;
+        self.device
+            .prepare_clear_control(activity, input, context, route, tid, sequence)
+    }
+
     pub(crate) fn prepare_tso(
         &self,
         input: &mut Option<tx_skb::Skb>,
