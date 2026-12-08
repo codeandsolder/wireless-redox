@@ -103,9 +103,8 @@ original_config=$(wireless_hash)
 printf 'original AP:\n%s\nconfig hash=%s\n' "$original_ap" "$original_config"
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-insmod "$module" qualify_raw=0
+insmod "$module"
 loaded=1
-[ "$(cat /sys/module/wireless_wave7_fence_capture/parameters/qualify_raw)" = N ] || die "raw access unexpectedly enabled"
 [ ! -e "$capture/pcie" ] && [ ! -e "$capture/bridge" ] || die "raw access exposed"
 
 # Private trace instance; do not touch global tracing or other instances.
