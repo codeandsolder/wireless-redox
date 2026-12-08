@@ -525,3 +525,42 @@ and rejects an ordinary type-7 event.
 Raw physical captures, diagnostic and BPF source, timestamp analysis,
 disassembly, and validation receipts are retained in scan-marker and
 rx-prefix evidence directories.
+
+### Scan stream qualification through sequence wrap (2026-12-08)
+
+The isolated stock-driver run executed 140 passive scans, 35 cancellations,
+141 zero-TLV markers, and 316 successful command acknowledgments.
+All 105 natural completions matched the retained sequence, including the
+seven-bit wrap from ff to 80. The capture contained 821 complete RX
+packets (669 MCU events, 152 firmware-forwarded beacons), all on the
+MCU queue, with zero capture loss. No old scan report was observed
+after its marker and before the following scan. Marker latency
+min/median/max was 1.411/6.297/11.466 ms, not an admission criterion.
+An initial run completed 58 explicit cycles before NetworkManager's
+competing request; the isolated run restored its prior managed state.
+
+Firmware e0084f72 rewrites the type-2/3 report header at e0084f96,
+clearing the low seven bits and setting 3801; type 6 sets 3800.
+The type-2/3 and type-6 producers share the default queue path through
+e00867ee/e00799c2/e00ad148 and the enqueue routine e0084fb6/e007ccaa.
+The qualified scan observation therefore accepts only MCU-ring reports
+with the actual software-frame encoding; unrelated data-ring frames
+remain normal MAC input. The original receive ring survives ownership
+transfer into the mailbox, response matching and event dispatch.
+An exact marker response on the wrong physical ring cannot satisfy
+the ordered result; an immediate scan DONE from another ring is invalid.
+
+Passive retirement requires guarded autonomous cleanup, the ordered
+MCU marker, the completed MCU RX prefix and mailbox prefix. No drain
+of unrelated data traffic is required. Initiating scans still need
+their autonomous TX retirement qualification. This does not establish
+a general per-WCID fence. The production board retains its exact
+firmware layout authority and admits listen-only scan requests bounded
+by the installation expiry. No active scan capability is advertised.
+
+Evidence: mt7925-control-360-20261208/scan-wrap, including both raw
+captures, independently matched identities, disassembly, diagnostic
+sources, analysis and SHA256SUMS. Native production Kbuild linked,
+but the initial stack check found a 2760-byte shared dispatch frame
+against the existing 2048-byte limit. Native scan execution requires
+the corrected stack check and physical verification.

@@ -176,6 +176,7 @@ impl Trial {
             bss, 0, 0, 0, tag_low, tag_high, len_low, len_high, flag, quota, 0, 0,
         ];
         let event = Event {
+            ring: wireless_mt7925::pci::RingKind::RxMcu,
             id: cnm_residency::EVENT,
             extended_id: header.extended,
             sequence: header.seq,

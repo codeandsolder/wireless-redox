@@ -375,6 +375,7 @@ fn installation_valid(installation: Installation<'_>, now: u64) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub struct Board<'a> {
     installation: Installation<'a>,
+    scan_layout: crate::scan::retirement::Layout,
     unii: u8,
     eht: bool,
 }
@@ -401,9 +402,8 @@ impl<'a> Board<'a> {
         if !installation_valid(installation, now) {
             return Err(Error::Installation);
         }
-        if digests != Digests::WYSE {
-            return Err(Error::Firmware);
-        }
+        let scan_layout =
+            crate::scan::retirement::Layout::qualify(digests).ok_or(Error::Firmware)?;
         let clc = clc.ok_or(Error::Firmware)?;
         if !caps.firmware_regulatory()
             || clc
@@ -428,12 +428,25 @@ impl<'a> Board<'a> {
         }
         Ok(Self {
             installation,
+            scan_layout,
             unii,
             eht: caps.phy.supports_eht()
                 && clc
                     .eht
                     .is_some_and(|table| !table.blocks_eht(installation.country)),
         })
+    }
+
+    /// Absolute expiry of the already validated installation authority.
+    #[must_use = "bound operation lifetime to the qualified installation"]
+    pub const fn expires_ms(self) -> u64 {
+        self.installation.expires_ms
+    }
+
+    /// Exact layout authority retained from the validated firmware digests.
+    #[must_use = "use only the scan layout qualified for the installed firmware"]
+    pub const fn scan_layout(self) -> crate::scan::retirement::Layout {
+        self.scan_layout
     }
 
     /// Original native country control input.

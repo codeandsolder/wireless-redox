@@ -93,6 +93,7 @@ impl Link for Mock {
         if self.fault == Fault::Extent {
             return Ok(Some(Received {
                 epoch: frame.epoch,
+                ring: wireless_mt7925::pci::RingKind::RxMcu,
                 len: scratch.len() + 1,
             }));
         }
@@ -103,6 +104,7 @@ impl Link for Mock {
             .copy_from_slice(&frame.data);
         Ok(Some(Received {
             epoch: frame.epoch,
+            ring: wireless_mt7925::pci::RingKind::RxMcu,
             len,
         }))
     }

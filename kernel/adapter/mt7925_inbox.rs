@@ -108,7 +108,12 @@ impl Mailbox {
 
     /// May be called from an IRQ or poll worker. The original skb owners
     /// move into the queue without allocation or payload copying.
-    pub(crate) fn submit(&self, epoch: Epoch, frame: &mut Frame<'_, CpuPacket>) -> Result {
+    pub(crate) fn submit(
+        &self,
+        epoch: Epoch,
+        ring: RingKind,
+        frame: &mut Frame<'_, CpuPacket>,
+    ) -> Result {
         if epoch != self.epoch {
             return Err(EINVAL);
         }
@@ -124,7 +129,7 @@ impl Mailbox {
             self.changed.notify_all();
             return Err(ENOSPC);
         };
-        if record.fill(epoch, frame).is_err() {
+        if record.fill(epoch, ring, frame).is_err() {
             state.closed = true;
             drop(state);
             drop(record);
@@ -186,8 +191,9 @@ impl Mailbox {
         }
     }
 
-    /// The caller holds the command consumer lock and has joined both
-    /// RX prefixes. Only records already queued can contain old output.
+    /// The caller holds the command consumer lock and has joined the
+    /// qualified scan RX prefix. Only records already queued can contain
+    /// old scan output; unrelated events may continue to arrive.
     pub(super) fn begin_scan_drain(&self, ticket: NativeTicket) -> Result {
         let mut state = self.state.lock();
         if state.closed {
@@ -277,7 +283,8 @@ impl Mailbox {
     fn copy_record(&self, mut record: Record, scratch: &mut [u8]) -> Result<Received> {
         // Contiguous copy and skb destruction can be large: neither is
         // performed under the IRQ-save lock.
-        let result = if record.epoch() == Some(self.epoch) {
+        let origin = record.origin();
+        let result = if origin.is_some_and(|(epoch, _)| epoch == self.epoch) {
             record
                 .copy_into(scratch, CpuPacket::bytes)
                 .map_err(|_| EOVERFLOW)
@@ -302,10 +309,8 @@ impl Mailbox {
             self.changed.notify_all();
         }
         let len = result?;
-        Ok(Received {
-            epoch: self.epoch,
-            len,
-        })
+        let (epoch, ring) = origin.ok_or(EINVAL)?;
+        Ok(Received { epoch, ring, len })
     }
 
     fn wait_tx(&self, cursor: &mut Progress, deadline_ms: u64) -> Result {
@@ -399,7 +404,7 @@ impl<S: ReceiveSink> ReceiveSink for Router<'_, S> {
         frame: &mut Frame<'_, CpuPacket>,
     ) -> Result {
         if packet == PacketKind::McuEvent {
-            self.mailbox.submit(epoch, frame)?;
+            self.mailbox.submit(epoch, kind, frame)?;
             self.submitted = true;
             Ok(())
         } else {

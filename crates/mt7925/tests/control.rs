@@ -253,6 +253,7 @@ impl Link for Mock {
         scratch[..52].copy_from_slice(&self.response);
         Ok(Some(Received {
             epoch: EPOCH,
+            ring: wireless_mt7925::pci::RingKind::RxMcu,
             len: 52,
         }))
     }
