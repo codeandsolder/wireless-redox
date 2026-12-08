@@ -165,3 +165,66 @@ deferred endpoint acceptance/terminal statistics, hardware fence and RF
 qualification. Station-only producer selection defers a selected AP route;
 the combined AP/STA physical producer must resolve both original roles.
 No installable module or physical traffic result is claimed.
+
+## Original AP port, group traffic and retained frontend attachments
+
+Current source dd838fb (recovered on 10122f3) supersedes the earlier
+station-only and incomplete AP snapshots. The actual AP Port from #356
+is the sole authorization owner. MAC AP Link borrows it and verifies its
+association, key scope and negotiated policy against the original peer
+at enqueue, reservation, preparation, arm and RX admission. The station
+and AP use the same protection helpers. Deferred RX retains exact
+logical association incarnation in addition to the hardware binding.
+
+ap_owner::Owner holds the original pairwise table in KeyStorage<KBox<_>>,
+not a mirrored key table or epoch cache. The full table initially
+produced a 4320-byte registration frame and 2320-byte retirement frame.
+Only the allocation handle now moves through the scheduler. The original
+PS station, Port and physical peer stay with control. Retain the data
+owner until all scheduler and terminal/status owners join; retirement
+returns the original allocated keys for ordered physical destruction.
+Status Queue::owns_peer fences the exact association's notifications.
+
+GroupSource identifies the actual AP link and self peer/link, without
+an AID or remote association. Group registers a shared interface-owned
+queue only against an acknowledged firmware-buffered BSS start; it
+retains BeaconIdentity so a later start of the same link cannot arm
+an old reservation. group_owner::Owner retains the queue and original
+netdev counters; it borrows the AP frontend's sole local GTK table
+and selected epoch (None on an open BSS). Close, drain and retire the
+original queue, and join terminal accounting before destroying the
+owner. Host-managed DTIM remains in the original AP PS owner and
+cannot use this firmware-buffered path. Group packets are ordinary
+Ethernet, not control-port status requests.
+
+Pinned backports-7.2 ath12k/mac.c ath12k_mac_set_key programs the AP
+self peer with WMI_KEY_GROUP and tracks mcast_keyidx on install.
+wifi7/dp_tx.c uses ordinary AP destination lookup for group traffic
+without arsta, not the per-peer multicast override. The Ethernet
+descriptor has no explicit per-packet GTK index. The current physical
+path qualifies one exact selected live GTK (or no key for an open BSS);
+multiple simultaneously live GTKs require actual firmware selection
+evidence. The shared MAC does support rotation, invalidates a prepared
+publication when the selected epoch changes, and retains the original
+skb for a definite retry. No assumption of default-key programming
+or host PN ownership is made.
+
+Evidence: 172 focused host tests passed on ada4142; the final 23
+runtime/AP runtime tests passed on dd838fb, exercising mixed STA,
+AP-unicast and group scheduling, stable allocation, foreign port/key
+rejection, GTK installation/selection change during private mapping,
+host DTIM exclusion, stop/start fencing and exact terminal ownership.
+The actual ARM64 Linux 6.18.64 compile-only object at 4552414 (same
+production source as dd838fb) retained all three roles and both concrete
+attachment APIs. Stack instrumentation: adapter 1428 functions max
+2032 bytes; MAC 448 max 1744; ath12k 762 max 1952. Total 2638 checked,
+all <=2048. Role-specific preparation boundaries remove the previous
+2368-byte combined preparation frame. No lint suppression introduced.
+
+The isolated qualification applies the #355-owned OwnedActivity and
+UL OFDMA bounded-stack changes (earlier handoff e9d7272), #361 job 169
+dc17a9b common endpoint/netdev deferred submission API, and temporary
+probe declarations/stack flags. Publication must reconcile these real
+prerequisites, not rely on the scratch patch or duplicate them.
+#355/#356 must attach the actual control owners, terminal/credit and RX
+callbacks; a production module and RF traffic are not yet qualified.
