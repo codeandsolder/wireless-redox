@@ -11,9 +11,9 @@ contains exactly `wireless_ath12k_native separate\n`. The diagnostic
 package is not the physical module and must never install this marker.
 
 The external OpenWrt implementation is checkpointed at
-[1ebcac06b65d08b4ddf9bfa2a94843396b2a4603](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/1ebcac06b65d08b4ddf9bfa2a94843396b2a4603)
+[c50ac4ba7559e975fa574022e2ad2a399021b52e](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/c50ac4ba7559e975fa574022e2ad2a399021b52e)
 on `wave7-native-production-20261207-8e61`, based on OpenWrt main
-`6d5c19f7836a82e78499b86e4b60df4f287b8503`. It adds an opt-in
+`c3a979f18ba8d46fe284608ab7eee670110e1630`. It adds an opt-in
 `acer_wave7_native` image and production-only package, preserves stock
 and diagnostic selections, excludes the C stack, and checks assembled
 NAND/RAM FIT roots before image generation. Kconfig excludes the
@@ -41,9 +41,10 @@ converter in OpenWrt scripts/wave7/separate-wiphy-config.md. The stock
 MLO-derived role acceptance and persistent overlay need adaptation by
 the physical qualification owner.
 
-**Publication gate:** the external checkpoint still carries the old
-diagnostic source pin (intentionally fails the production Kbuild gate).
-Repin only to the actual published #355 composite and archive SHA-256,
+**Publication gate:** the shared source pin currently identifies the published
+DFS persistence core (#376), `78c26792cda21d457e99de43376c86d727066c6f`.
+The production module is still pending. Repin both packages together to
+the actual published #355 composite, raw archive and vendor archive hashes,
 including any required #354 kernel DMA fence/remoteproc patch. The
 #355 checkpoint graph and helpers compile, but there is no loadable
 physical composite at this checkpoint. No production APK, image or
@@ -71,7 +72,7 @@ Invoke from the wireless-redox worktree:
 ```sh
 scripts/target-kbuild-qualification.sh wave7-production-package \
     "$OPENWRT" "$KERNEL" "$PRODUCTION_APK" "$WPAD_APK" "$COMMON_APK" \
-    "$REBUILD_RECEIPT" "$REGDB_APK" "$NAND_SYSUPGRADE" "$RAM_FIT" "$SOURCE_ARCHIVE" "$SOURCE_REV" \
+    "$REBUILD_RECEIPT" "$REGDB_APK" "$DFS_APK" "$NAND_SYSUPGRADE" "$RAM_FIT" "$SOURCE_ARCHIVE" "$SOURCE_REV" \
     wireless_ath12k_native separate "$SCRATCH"
 ```
 
@@ -534,3 +535,33 @@ Production branch reconciled with main; upgrade identity with actual
 stock payloads and native preinit ordering passed again. Its diff
 against main is now only twelve native-specific files. Temporary
 PR worktree, branch, staged vendor data and generated files removed.
+
+## DFS package integration (2026-12-08)
+
+The OpenWrt native profile selects `wireless-dfs-store`, sourced from
+the same revision as the kernel module via `source.mk`. The daemon uses
+OpenWrt's ordinary offline, locked Cargo package build; Rust std is
+linked into the executable and target musl remains dynamic. The native
+kernel selects file locking. The package owns the executable, procd init
+script and misc-device hotplug hook only. The store is installation state;
+package installation must not initialize it or delete it on removal.
+The service starts on the actual device registration, and #377 owns
+the physical authority/daemon attachment and radar lifecycle. The
+existing Wave7 same-slot sysupgrade changes UBI0 and preserves
+UBI1/openwrt_data, even for `-n`; no stale journal backup is restored.
+Destructive overlay erasure requires separate qualified state transfer.
+
+The production gate now accepts `DFS_APK`, verifies its signature with
+the other image packages, its source version (without the kernel ABI
+prefix), architecture, installed version and exact three image-owned
+files, and requires the package dependency and file locking. The
+focused contract passed 116 checks and ten real profile cases.
+Two standard vendor generator runs at the pre-publication checkpoint
+were byte-identical; the published #376 pin was subsequently regenerated.
+
+The initial isolated ARM64 OpenWrt libstd build reached linking but
+failed to find target libc. A minimal Rust compilation through the
+managed cache reproduced the linker failure; an explicit SDK `-L`
+resolved it. The common Rust link flags now carry OpenWrt target
+library search paths instead of relying on the linker's ambient
+search path. No compiler cache bypass was used.

@@ -68,7 +68,7 @@ selected_profile() {
     done
     rg -Fxq 'CONFIG_EXTERNAL_SCCACHE_COMMAND="/usr/local/libexec/sccache-client"' "$config" ||
         fail 'managed compiler wrapper required'
-    for pkg in "$package" iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
+    for pkg in "$package" iw wifi-scripts wireless-regdb wireless-dfs-store wpad-basic-mbedtls hostapd-common \
         ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr kmod-qrtr-smd \
         kmod-qrtr-mhi kmod-mhi-bus kmod-crypto-cmac; do
         rg -Fxq "CONFIG_PACKAGE_$pkg=y" "$config" || fail "missing built-in image package $pkg"
@@ -145,24 +145,26 @@ check_policy() {
 }
 
 main() (
-    if (( $# != 10 )); then
-        echo "usage: $0 OPENWRT KERNEL APK REBUILD_RECEIPT IMAGE_ROOT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
+    if (( $# != 11 )); then
+        echo "usage: $0 OPENWRT KERNEL APK DFS_APK REBUILD_RECEIPT IMAGE_ROOT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
         exit 2
     fi
     tree=$(realpath -e "$1")
     kernel=$(realpath -e "$2")
     package=$(realpath -e "$3")
-    receipt=$(realpath -e "$4")
-    root=$(realpath -e "$5")
-    archive=$(realpath -e "$6")
-    source_revision=$7
-    module=$8
-    layout=$9
-    scratch=$(realpath -e "${10}")
+    dfs_apk=$(realpath -e "$4")
+    receipt=$(realpath -e "$5")
+    root=$(realpath -e "$6")
+    archive=$(realpath -e "$7")
+    source_revision=$8
+    module=$9
+    layout=${10}
+    scratch=$(realpath -e "${11}")
     repo=$(git -C "$(dirname "$(realpath "$0")")" rev-parse --show-toplevel)
     package_name=kmod-wireless-redox-ath12k
     config="$tree/.config"
     recipe="$tree/package/kernel/wireless-redox/Makefile"
+    source_pin="$tree/package/kernel/wireless-redox/source.mk"
     inventory="$tree/tmp/.packageinfo"
     apk="$tree/staging_dir/host/bin/apk"
     boot="$tree/target/linux/qualcommbe/ipq53xx/base-files/lib/functions/wave7-native-radio.sh"
@@ -176,6 +178,7 @@ main() (
     selected_profile "$config" "$package_name"
     rg -Fxq CONFIG_RUST=y "$kernel/.config"
     check_kernel_crypto "$kernel/.config"
+    rg -Fxq 'CONFIG_FILE_LOCKING=y' "$kernel/.config" || fail 'DFS journal requires file locking'
     "$tree/scripts/wave7/host/check-native-regdb-kernel.sh" "$kernel"
     reject_match '^CONFIG_(CFG80211|MAC80211)=[ym]$' "$kernel/.config"
     test -s "$kernel/Module.symvers"
@@ -189,10 +192,10 @@ main() (
     # including source inputs, original APK and both independent outputs.
     "$tree/scripts/wave7/host/rebuild-package.sh" verify \
         "$tree" "$(dirname "$recipe")" "$package" "$receipt"
-    rg -Fxq "PKG_SOURCE_VERSION:=$source_revision" "$recipe"
+    rg -Fxq "WIRELESS_REDOX_SOURCE_VERSION:=$source_revision" "$source_pin"
     test "${archive##*/}" = "wireless-redox-$source_revision.tar.gz"
     archive_hash=$(sha256sum "$archive")
-    rg -Fxq "PKG_HASH:=${archive_hash%% *}" "$recipe"
+    rg -Fxq "WIRELESS_REDOX_SOURCE_HASH:=${archive_hash%% *}" "$source_pin"
     git -C "$repo" cat-file -e "$source_revision:kernel/production/ath12k/Kbuild"
     git -C "$repo" cat-file -e "$source_revision:kernel/production/ath12k/module.rs"
     work=$(mktemp -d "$scratch/native-wave7-production.XXXXXXXX")
@@ -201,7 +204,7 @@ main() (
     check_clean_tree "$tree"
     owrt_revision=$(git -C "$tree" rev-parse HEAD)
     sha256sum "$config" "$kernel/.config" "$kernel/Module.symvers" \
-        "$kernel/.vermagic" "$recipe" "$inventory" "$archive" "$package" "$receipt/image.apk" "$receipt/first.apk" "$receipt/second.apk" \
+        "$kernel/.vermagic" "$recipe" "$source_pin" "$inventory" "$archive" "$package" "$dfs_apk" "$receipt/image.apk" "$receipt/first.apk" "$receipt/second.apk" \
         "$receipt/openwrt-revision" "$receipt/source-inputs.sha256" "$receipt/apk.sha256" \
         "$receipt/first.clean.log" "$receipt/first.compile.log" "$receipt/second.clean.log" "$receipt/second.compile.log" > "$work/inputs.sha256"
     # Verify the exact extracted source against the pinned Git tree,
@@ -260,6 +263,7 @@ main() (
         rg -q "^kmod-$dependency([-=~<>]|$)" "$work/depends" || fail "missing explicit $dependency dependency"
     done
     rg -q '^wireless-regdb([-=~<>]|$)' "$work/depends" || fail 'missing signed regulatory database dependency'
+    rg -q '^wireless-dfs-store([-=~<>]|$)' "$work/depends" || fail 'missing durable DFS store dependency'
     reject_match '^kmod-(ath12k|ath|cfg80211|mac80211|wireless-redox-qualification)([-0-9=~<>]|$)' "$work/provides"
 
     mkdir "$work/files"
@@ -306,6 +310,25 @@ main() (
             --repositories-file /dev/null info -e "$1" >/dev/null
     }
     installed_pkg "$package_name=$version" || fail 'production APK version absent from image'
+    # The daemon and kernel transport must come from the same source
+    # revision, and the live journal must not be a package-owned file.
+    "$apk" adbdump "$dfs_apk" > "$work/dfs.metadata"
+    test "$(apk_field name "$work/dfs.metadata")" = wireless-dfs-store
+    dfs_version=$(apk_field version "$work/dfs.metadata")
+    [[ "$version" == "$release."* && "$dfs_version" == "${version#"$release."}" ]] ||
+        fail 'DFS daemon source version differs from kernel package'
+    test "$(apk_field arch "$work/dfs.metadata")" = "$arch"
+    installed_pkg "wireless-dfs-store=$dfs_version" || fail 'DFS daemon version absent from image'
+    mkdir "$work/dfs"
+    "$apk" --allow-untrusted extract --destination "$work/dfs" --no-chown "$dfs_apk"
+    test ! -e "$work/dfs/etc/wireless-redox-dfs" && test ! -L "$work/dfs/etc/wireless-redox-dfs"
+    for path in usr/sbin/wireless-dfs-store etc/init.d/wireless-dfs-store etc/hotplug.d/misc/90-wireless-dfs-store; do
+        test -f "$work/dfs/$path" && test ! -L "$work/dfs/$path"
+        test -f "$root/$path" && test ! -L "$root/$path"
+        cmp -s "$work/dfs/$path" "$root/$path" || fail "image DFS package differs: $path"
+    done
+    llvm-readelf -h "$work/dfs/usr/sbin/wireless-dfs-store" > "$work/dfs.elf"
+    rg -q 'Machine:[[:space:]]+AArch64' "$work/dfs.elf"
     for pkg in iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
         ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr kmod-qrtr-smd \
         kmod-qrtr-mhi kmod-mhi-bus kmod-crypto-cmac; do
