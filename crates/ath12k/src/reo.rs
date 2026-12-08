@@ -135,6 +135,8 @@ pub struct Statistics {
     pub duplicates: u16,
     /// Number of MPDUs currently held in the queue.
     pub buffered_mpdus: u8,
+    /// Number of MPDUs arriving after the window already advanced.
+    pub late_mpdus: u16,
 }
 
 impl Statistics {
@@ -153,6 +155,7 @@ impl Statistics {
         let info1 = read(72)?.to_le_bytes();
         let info2 = read(76)?.to_le_bytes();
         let info3 = read(80)?.to_le_bytes();
+        let info4 = read(96)?.to_le_bytes();
         Ok(Self {
             last_enqueue: read(28)?,
             last_dequeue: read(32)?,
@@ -161,6 +164,7 @@ impl Statistics {
             bars: info3[3],
             duplicates: u16::from_le_bytes([info2[2], info2[3]]),
             buffered_mpdus: info1[0] & 0x7f,
+            late_mpdus: u16::from_le_bytes([info4[0], info4[1]]) & 0x0fff,
         })
     }
 }
@@ -840,16 +844,83 @@ pub struct AgreementEpoch {
 /// original hardware command. Host and device times remain distinct.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Observation {
+    epoch: AgreementEpoch,
+    sample: NonZeroU64,
+    submitted_ns: u64,
+    completed_ms: u64,
+    device_timestamp: u32,
+    statistics: Statistics,
+}
+
+/// Changes in original REO receive evidence between two ordered samples.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Activity {
+    /// At least one arrival-related timestamp/counter changed.
+    Changed,
+    /// No arrival-related change was observed. This is not proof of
+    /// inactivity: finite hardware counters can wrap or saturate.
+    Unchanged,
+}
+
+impl Observation {
     /// Original agreement epoch.
-    pub epoch: AgreementEpoch,
+    #[must_use]
+    pub const fn epoch(self) -> AgreementEpoch {
+        self.epoch
+    }
+
     /// Host submission timestamp (nanoseconds).
-    pub submitted_ns: u64,
+    #[must_use]
+    pub const fn submitted_ns(self) -> u64 {
+        self.submitted_ns
+    }
+
     /// Host completion dispatch timestamp (milliseconds).
-    pub completed_ms: u64,
+    #[must_use]
+    pub const fn completed_ms(self) -> u64 {
+        self.completed_ms
+    }
+
     /// Raw REO completion timestamp.
-    pub device_timestamp: u32,
-    /// Queue activity counters, from successful hardware status only.
-    pub statistics: Statistics,
+    #[must_use]
+    pub const fn device_timestamp(self) -> u32 {
+        self.device_timestamp
+    }
+
+    /// Original hardware counters, without host clock conversion.
+    #[must_use]
+    pub const fn statistics(self) -> Statistics {
+        self.statistics
+    }
+
+    /// Compare receive observations without conflating delayed forwarding
+    /// with new reception. A hardware-consumed BAR counts even if no MPDU
+    /// reaches the host.
+    ///
+    /// # Errors
+    /// Foreign agreement epoch or out-of-order/identical command attempt.
+    pub fn activity_since(&self, previous: &Self) -> Result<Activity, Error> {
+        if self.epoch != previous.epoch
+            || self.sample <= previous.sample
+            || self.submitted_ns < previous.submitted_ns
+            || self.completed_ms < previous.completed_ms
+        {
+            return Err(Error::WrongTicket);
+        }
+        let current = self.statistics;
+        let old = previous.statistics;
+        Ok(
+            if current.last_enqueue != old.last_enqueue
+                || current.bars != old.bars
+                || current.duplicates != old.duplicates
+                || current.late_mpdus != old.late_mpdus
+            {
+                Activity::Changed
+            } else {
+                Activity::Unchanged
+            },
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1412,6 +1483,7 @@ impl<T> Queue<T> {
             let result = if completion.status.outcome() == Outcome::Success {
                 Ok(Observation {
                     epoch,
+                    sample: ticket.attempt,
                     submitted_ns: completion.submitted_ns,
                     completed_ms: now_ms,
                     device_timestamp: completion.status.timestamp(),

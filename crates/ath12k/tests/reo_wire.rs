@@ -538,7 +538,7 @@ fn live_ba_statistics_is_read_only_correlated_and_epoch_bound() -> Result<(), Te
         .finish_statistics(sample)?
         .ok_or(TestError::Stage)?
         .map_err(|_| TestError::Stage)?;
-    assert_eq!(observation.epoch, epoch);
+    assert_eq!(observation.epoch(), epoch);
     check_observation(&observation);
     assert!(queue.finish_statistics(sample).is_err());
     assert!(queue.can_detach());
@@ -591,14 +591,14 @@ fn check_sample_command(backend: &Backend) -> Result<(), TestError> {
 fn check_observation(observation: &reo::Observation) {
     assert_eq!(
         (
-            observation.submitted_ns,
-            observation.completed_ms,
-            observation.device_timestamp
+            observation.submitted_ns(),
+            observation.completed_ms(),
+            observation.device_timestamp()
         ),
         (3_000_000, 5, 0x1234)
     );
     assert_eq!(
-        observation.statistics,
+        observation.statistics(),
         reo::Statistics {
             last_enqueue: 0xffff_fffe,
             last_dequeue: 0x4321,
@@ -607,6 +607,85 @@ fn check_observation(observation: &reo::Observation) {
             bars: 0xf0,
             duplicates: 0xabcd,
             buffered_mpdus: 0x75,
+            late_mpdus: 0,
         }
     );
+}
+
+#[test]
+fn ba_activity_counts_hardware_consumed_bar_not_delayed_forwarding() -> Result<(), TestError> {
+    let serial = NonZeroU64::MIN;
+    let boot = BootIdentity {
+        device: serial,
+        generation: serial,
+    };
+    let allocation = Allocation::new(
+        AllocationId { boot, serial },
+        0x20000,
+        1536,
+        Peer::Link(2),
+        Tid::new(3).ok_or(TestError::Stage)?,
+    )?;
+    let agreement = test_ba_agreement()?;
+    let mut queue = Queue::new(allocation, ());
+    let install = queue
+        .stage_block_ack(Some(agreement), 1, |_| Ok::<_, TestError>(()))
+        .map_err(|_| TestError::Stage)?;
+    queue.complete(install, Outcome::Success, 2)?;
+    let first = observe(&mut queue, 3, 0, 0, 255, 0)?;
+    let forwarded = observe(&mut queue, 5, 0, 10, 255, 0)?;
+    assert_eq!(forwarded.activity_since(&first)?, reo::Activity::Unchanged);
+    let bar = observe(&mut queue, 7, 0, 10, 0, 0)?;
+    assert_eq!(bar.activity_since(&forwarded)?, reo::Activity::Changed);
+    let arrival = observe(&mut queue, 9, 0xffff_ffff, 10, 0, 0)?;
+    assert_eq!(arrival.activity_since(&bar)?, reo::Activity::Changed);
+    let late = observe(&mut queue, 11, 0xffff_ffff, 10, 0, 1)?;
+    assert_eq!(late.activity_since(&arrival)?, reo::Activity::Changed);
+    assert!(arrival.activity_since(&late).is_err());
+    assert!(late.activity_since(&late).is_err());
+    let remove = queue
+        .stage_block_ack(None, 13, |_| Ok::<_, TestError>(()))
+        .map_err(|_| TestError::Stage)?;
+    queue.complete(remove, Outcome::Success, 14)?;
+    let reinstall = queue
+        .stage_block_ack(Some(agreement), 15, |_| Ok::<_, TestError>(()))
+        .map_err(|_| TestError::Stage)?;
+    queue.complete(reinstall, Outcome::Success, 16)?;
+    let fresh = observe(&mut queue, 17, 0, 0, 0, 0)?;
+    assert!(fresh.activity_since(&late).is_err());
+    Ok(())
+}
+
+fn observe(
+    queue: &mut Queue<()>,
+    now_ms: u64,
+    enqueue: u32,
+    dequeue: u32,
+    bars: u8,
+    late: u16,
+) -> Result<reo::Observation, TestError> {
+    let ticket = queue
+        .stage_statistics(now_ms, |_| Ok::<_, TestError>(()))
+        .map_err(|_| TestError::Stage)?;
+    let mut status = make_status(1, Kind::QueueStats, 0, 0);
+    for (offset, value) in [
+        (36, enqueue),
+        (40, dequeue),
+        (88, u32::from(bars) << 24),
+        (104, u32::from(late)),
+    ] {
+        status[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    queue.apply_completion(
+        &reo::Completion {
+            owner: ticket,
+            status: reo_wire::decode_status(&status)?,
+            submitted_ns: now_ms * 1_000_000,
+        },
+        now_ms + 1,
+    )?;
+    queue
+        .finish_statistics(ticket)?
+        .ok_or(TestError::Stage)?
+        .map_err(|_| TestError::Stage)
 }
