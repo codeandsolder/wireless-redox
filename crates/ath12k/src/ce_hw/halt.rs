@@ -118,72 +118,139 @@ fn halt_one<I: Io>(io: &mut I, register: Register, side: Side) -> Result<(), Err
     Err(Error::Timeout(register))
 }
 
-/// Halt every configured host direction after firmware OFF.
-///
-/// The caller must own the original powered mapping, have received the
-/// original WLFW OFF acknowledgement, and have joined all original host
-/// producers. Serialize against firmware restart and power transitions.
-/// Firmware-owned directions must be disabled and acknowledged (or
-/// unconfigured). All host requests remain asserted, including on failure.
-///
-/// The returned readback is only the powered CE portion of shutdown.
-/// It does not certify WBM/REO/TCL, interconnect drainage, or isolation.
-///
-/// # Errors
-/// Missing register observations, firmware still active, inconsistent
-/// handshakes, write or polling failure, foreign epoch or incomplete
-/// final readback. Never release resources based on an error or this
-/// successful CE observation alone.
-pub fn after_off<I: Io>(chip: Chip, io: &mut I) -> Result<Observation, Error<I::Error>> {
-    let boot = io.boot();
-    let before =
-        Observation::read(boot, chip, |register| io.read(register)).map_err(Error::Observe)?;
-    let host = host_directions();
-    verify_firmware_off(&before, host)?;
-    let pending = before.unacknowledged();
-    // Reject inconsistent host acknowledgements before any write.
-    for (index, engine) in (0u8..).zip(before.engines()) {
-        let (space, base) = engine_base(chip, index);
-        for side in [Side::Source, Side::Destination] {
-            if side.pending(host, index)
-                && side.decode(side.control(*engine)) == Halt::UnexpectedAck
-            {
-                return Err(Error::UnexpectedAck(Register {
-                    space,
-                    offset: base + side.offset(),
-                }));
-            }
+/// Retained shutdown state for one original physical CE owner.
+/// Never reconstruct this state after a failed or partial halt.
+#[derive(Debug)]
+pub struct Session {
+    boot: BootIdentity,
+    chip: Chip,
+    required: Directions,
+}
+
+impl Session {
+    /// Create the state for the original boot, before the first halt.
+    #[must_use]
+    pub const fn new(boot: BootIdentity, chip: Chip) -> Self {
+        Self {
+            boot,
+            chip,
+            required: Directions {
+                source: 0,
+                destination: 0,
+            },
         }
     }
 
-    for (index, _) in (0u8..).zip(before.engines()) {
-        let (space, base) = engine_base(chip, index);
-        for side in [Side::Source, Side::Destination] {
-            if side.pending(host, index) && side.pending(pending, index) {
-                if io.boot() != boot {
-                    return Err(Error::Foreign);
-                }
-                halt_one(
-                    io,
-                    Register {
+    /// Original boot of this halt owner.
+    #[must_use]
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    /// Original hardware routing profile.
+    #[must_use]
+    pub const fn chip(&self) -> Chip {
+        self.chip
+    }
+
+    const fn retain(&mut self, observed: Directions) {
+        self.required.source |= observed.source;
+        self.required.destination |= observed.destination;
+    }
+
+    /// Halt every configured host direction after firmware OFF.
+    ///
+    /// The caller must own the original powered mapping, have received the
+    /// original WLFW OFF acknowledgement, and have joined all original host
+    /// producers. Serialize against firmware restart and power transitions.
+    /// Firmware-owned directions must be disabled and acknowledged (or
+    /// unconfigured). All host requests remain asserted, including on failure.
+    ///
+    /// The returned readback is only the powered CE portion of shutdown.
+    /// It does not certify WBM/REO/TCL, interconnect drainage, or isolation.
+    ///
+    /// # Errors
+    /// Missing register observations, firmware still active, inconsistent
+    /// handshakes, write or polling failure, foreign epoch or incomplete
+    /// final readback. Never release resources based on an error or this
+    /// successful CE observation alone.
+    pub fn after_off<I: Io>(&mut self, io: &mut I) -> Result<Observation, Error<I::Error>> {
+        let boot = self.boot;
+        let chip = self.chip;
+        if io.boot() != boot {
+            return Err(Error::Foreign);
+        }
+        let before =
+            Observation::read(boot, chip, |register| io.read(register)).map_err(Error::Observe)?;
+        if io.boot() != boot {
+            return Err(Error::Foreign);
+        }
+        let required = before.required_halts();
+        let missing = Directions {
+            source: self.required.source & !required.source,
+            destination: self.required.destination & !required.destination,
+        };
+        self.retain(required);
+        if missing != Directions::default() {
+            return Err(Error::Incomplete(missing));
+        }
+        let host = host_directions();
+        verify_firmware_off(&before, host)?;
+        let pending = before.unacknowledged();
+        // Reject inconsistent host acknowledgements before any write.
+        for (index, engine) in (0u8..).zip(before.engines()) {
+            let (space, base) = engine_base(chip, index);
+            for side in [Side::Source, Side::Destination] {
+                if side.pending(host, index)
+                    && side.decode(side.control(*engine)) == Halt::UnexpectedAck
+                {
+                    return Err(Error::UnexpectedAck(Register {
                         space,
                         offset: base + side.offset(),
-                    },
-                    side,
-                )?;
+                    }));
+                }
             }
         }
-    }
 
-    let after =
-        Observation::read(boot, chip, |register| io.read(register)).map_err(Error::Observe)?;
-    if io.boot() != boot {
-        return Err(Error::Foreign);
+        for (index, _) in (0u8..).zip(before.engines()) {
+            let (space, base) = engine_base(chip, index);
+            for side in [Side::Source, Side::Destination] {
+                if side.pending(host, index) && side.pending(pending, index) {
+                    if io.boot() != boot {
+                        return Err(Error::Foreign);
+                    }
+                    halt_one(
+                        io,
+                        Register {
+                            space,
+                            offset: base + side.offset(),
+                        },
+                        side,
+                    )?;
+                }
+            }
+        }
+
+        let after =
+            Observation::read(boot, chip, |register| io.read(register)).map_err(Error::Observe)?;
+        if io.boot() != boot {
+            return Err(Error::Foreign);
+        }
+        self.retain(after.required_halts());
+        verify_firmware_off(&after, host)?;
+        // Keep every original direction in the final check. An unexpected
+        // loss of ring geometry cannot make an earlier request disappear
+        // from the required acknowledgement set.
+        let acknowledged = after.acknowledged();
+        let pending = after.unacknowledged();
+        let pending = Directions {
+            source: pending.source | (self.required.source & !acknowledged.source),
+            destination: pending.destination
+                | (self.required.destination & !acknowledged.destination),
+        };
+        if pending != Directions::default() {
+            return Err(Error::Incomplete(pending));
+        }
+        Ok(after)
     }
-    verify_firmware_off(&after, host)?;
-    let pending = after.unacknowledged();
-    if pending != Directions::default() {
-        return Err(Error::Incomplete(pending));
-    }
-    Ok(after)
 }
