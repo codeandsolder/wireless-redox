@@ -83,6 +83,16 @@ int wireless_redox_wave7_gcc_snapshot(struct wireless_redox_wave7_gcc *out)
 	OBSERVE(pcie_axi_s_bridge, 0x28048);
 	OBSERVE(pcie_link_down, 0x28054);
 	OBSERVE(pcie_sticky, 0x28058);
+	/* Actual TME Q6 shutdown clock-control words and adjacent branches. */
+	OBSERVE(q6_axim, 0x2500c);
+	OBSERVE(q6_axis, 0x25010);
+	OBSERVE(q6_ahb, 0x25014);
+	OBSERVE(q6_ahb_s, 0x25018);
+	OBSERVE(q6ss_atbm, 0x2501c);
+	OBSERVE(q6_tsctr, 0x25020);
+	OBSERVE(q6ss_pclkdbg, 0x25024);
+	OBSERVE(wcss_ecahb, 0x25058);
+	OBSERVE(q6ss_trig, 0x250a0);
 #undef OBSERVE
 
 	*out = observed;
