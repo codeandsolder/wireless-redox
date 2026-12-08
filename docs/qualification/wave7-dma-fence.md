@@ -896,3 +896,9 @@ host-owned sides, reject any still-running target-owned side, and
 must not construct the final group Quiesced proof. The actual native
 WLFW worker does not yet invoke firmware_boot::prepare_stop; merely
 closing/joining its callback worker is not WLAN OFF.
+
+The subsequent optional reversible host-halt qualification module
+compiled, but its hardware execution request was blocked before any
+router operation. The unqualified changes and build objects were
+discarded, the separate lease released, and the stock read-only
+observer retained. No AP-side halt write has been physically qualified.
