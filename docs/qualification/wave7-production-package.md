@@ -11,7 +11,7 @@ contains exactly `wireless_ath12k_native separate\n`. The diagnostic
 package is not the physical module and must never install this marker.
 
 The external OpenWrt implementation is checkpointed at
-[b7e1ef8b3bef50f02ee19dd945b5035fe4bd1de2](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/b7e1ef8b3bef50f02ee19dd945b5035fe4bd1de2)
+[9acafd68e254e789ba3cbdee1fad09038de5eabf](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/9acafd68e254e789ba3cbdee1fad09038de5eabf)
 on `wave7-native-production-20261207-8e61`, based on OpenWrt main
 `1607040ac0f35aaaccf71494dfe6c1497d61ffd2`. It adds an opt-in
 `acer_wave7_native` image and production-only package, preserves stock
@@ -579,3 +579,24 @@ and default SDK lookup; minimal positive/negative reproducer filed as
 [sccache #1195](https://github.com/codeandsolder/sccache-deduplicated/issues/1195).
 No cache bypass. The real lifecycle test initially stopped at an ELF
 inspection pipe's SIGPIPE; probe output is now captured before matching.
+
+The lifecycle harness also needed the APK usermode option restricted
+to installation, not removal. With both harness defects corrected,
+the actual managed ARM64 build at OpenWrt
+`5fcb3ccbd7187c7d912967708d508828c7127c34` passed
+`WAVE7_REAL_DFS_STORE_APK_LIFECYCLE_PASS` on 2026-12-08.
+The real musl loader ran the target daemon under QEMU. Two independent
+installation journals and the lock had file modes 0600, directory 0700;
+both journals survived actual APK removal and reinstall unchanged.
+Explicit reset changed only the selected journal. Installation used
+`--no-scripts` in the isolated root; physical service registration
+and radar qualification remain with #377.
+
+The package rebuild helper performed two actual clean/compile rounds.
+All three signed APKs using the same temporary key had SHA-256
+`96c72a72a61abbcfe9802cf360d0dbf57ba324e6ed48422289b922fdebec44a1`.
+Both clean receipt and rebuild markers passed. The full host harness
+also passed after merging #50. The resolved package inventory checks
+match driver and daemon source versions while permitting independent
+packaging release numbers. Private build trees, receipts, test journals,
+and ephemeral signing key were removed.
