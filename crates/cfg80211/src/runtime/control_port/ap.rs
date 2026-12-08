@@ -144,7 +144,12 @@ impl Binding {
                 peer_lifetime: link.peer.lifetime(),
                 local: spec.address,
                 remote: link.peer.address(),
-                destination: (*self).into(),
+                source: ApSource {
+                    association: link.peer.association(),
+                    link: link.identity,
+                }
+                .into(),
+                namespace: self.namespace,
                 transport: self.port.transport,
                 socket: self.socket,
             },

@@ -817,4 +817,52 @@ mod control_port_test {
         let qualified = qualify(&reg, &link, control, route, target, &payload)?;
         verify_terminal(&reg, &mut radio, link, control, qualified)
     }
+    #[test]
+    fn deferred_ap_receive_cannot_cross_reassociation_on_retained_peer() -> Test {
+        let mut inventory = inventory()?;
+        let mut reg = inventory.registry();
+        let mut rf = rf_authority()?;
+        let mut rf = rf.owner();
+        let grant = initiate(&mut rf)?;
+        let (activation, _) = publish_role(&mut reg, &grant, Role::Ap)?;
+        let (mut ap, native, _, control) = start(&reg, &mut rf, activation, &grant, true)?;
+        let (mut radio, mut old, ps, mut pool) = peer(&mut ap)?;
+        let association = old.association();
+        let captured = check(control.receive(
+            &reg,
+            &tx::ap::Link {
+                ap: &ap,
+                peer: &old,
+                power_save: &ps,
+                identity: native,
+            },
+        ))?
+        .identity();
+        check(radio.close_ap(&mut old))?;
+        let _keys = check(radio.retire_ap(&mut Some(old)))?;
+        check(ps.close(&mut pool))?;
+        check(ps.retire(&mut pool))?;
+        check(ap.disassociate(association))?;
+
+        // Firmware may retain its peer through disassociation. The new
+        // association uses the same address, physical lifetime, BSS and AID.
+        let (_radio, current, ps, _pool) = peer(&mut ap)?;
+        assert_ne!(association, current.association());
+        let live = check(control.receive(
+            &reg,
+            &tx::ap::Link {
+                ap: &ap,
+                peer: &current,
+                power_save: &ps,
+                identity: native,
+            },
+        ))?
+        .identity();
+        assert_eq!(captured.peer_lifetime, live.peer_lifetime);
+        assert_eq!(captured.link, live.link);
+        assert_eq!(captured.local, live.local);
+        assert_eq!(captured.remote, live.remote);
+        assert_ne!(captured, live);
+        Ok(())
+    }
 }

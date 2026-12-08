@@ -151,7 +151,8 @@ pub struct ReceiveIdentity {
     pub local: [u8; 6],
     /// Remote link address.
     pub remote: [u8; 6],
-    destination: StatusTarget,
+    source: mac::Source,
+    namespace: Namespace,
     transport: PortTransport,
     socket: Option<Socket>,
 }
@@ -563,7 +564,8 @@ impl Binding {
                 peer_lifetime: original.peer_lifetime,
                 local: actual.local.bytes(),
                 remote: actual.peer.bytes(),
-                destination: (*self).into(),
+                source: source.into(),
+                namespace: self.namespace,
                 transport: self.port.transport,
                 socket: self.socket,
             },
