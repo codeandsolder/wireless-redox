@@ -210,12 +210,12 @@ impl Report {
             let frequencies = active
                 .and_then(|rows| rows.get(i))
                 .map_or(band.closed.as_slice(), |rows| rows.as_slice());
-            // Only matching physical inventory can supply live channels.
+            // Live policy can narrow, but cannot widen, the immutable physical inventory.
             if frequencies.len() != band.closed.len()
                 || frequencies
                     .iter()
                     .zip(band.closed.iter())
-                    .any(|(a, b)| a.khz != b.khz)
+                    .any(|(a, b)| !a.preserves_physical(b))
             {
                 return Err(dispatch::Error::STALE);
             }
