@@ -35,6 +35,52 @@ impl Halt {
     }
 }
 
+/// The two independently halted sides of a physical engine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Side {
+    Source,
+    Destination,
+}
+
+impl Side {
+    pub(super) const fn offset(self) -> u32 {
+        match self {
+            Self::Source => 0x58,
+            Self::Destination => 0x10b8,
+        }
+    }
+
+    pub(super) const fn decode(self, word: u32) -> Halt {
+        match self {
+            Self::Source => Halt::decode(word, 4, 8),
+            Self::Destination => Halt::decode(word, 1, 2),
+        }
+    }
+
+    pub(super) const fn request(self, word: u32) -> u32 {
+        // Exact masks used by the firmware's respective halt routines.
+        match self {
+            Self::Source => (word & 0x1b) | 4,
+            Self::Destination => (word & 0xe) | 1,
+        }
+    }
+
+    pub(super) const fn pending(self, directions: Directions, index: u8) -> bool {
+        let mask = match self {
+            Self::Source => directions.source,
+            Self::Destination => directions.destination,
+        };
+        mask & (1 << index) != 0
+    }
+
+    pub(super) const fn control(self, engine: Engine) -> u32 {
+        match self {
+            Self::Source => engine.source_control,
+            Self::Destination => engine.destination_control,
+        }
+    }
+}
+
 /// A ring's observed geometry and enable control.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Ring {
@@ -83,13 +129,13 @@ impl Engine {
     /// Decode the source-side handshake.
     #[must_use]
     pub const fn source_halt(self) -> Halt {
-        Halt::decode(self.source_control, 4, 8)
+        Side::Source.decode(self.source_control)
     }
 
     /// Decode the destination-side handshake.
     #[must_use]
     pub const fn destination_halt(self) -> Halt {
-        Halt::decode(self.destination_control, 1, 2)
+        Side::Destination.decode(self.destination_control)
     }
 }
 
@@ -148,8 +194,8 @@ impl Observation {
                 }
                 Ok(value)
             };
-            let source_control = word(0x58)?;
-            let destination_control = word(0x10b8)?;
+            let source_control = word(Side::Source.offset())?;
+            let destination_control = word(Side::Destination.offset())?;
             let mut ring = |kind: Kind| {
                 let base = kind.ring_base();
                 Ok(Ring {
