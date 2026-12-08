@@ -1,16 +1,18 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # Executed on an isolated Wave7 lab AP under the caller's exclusive lease.
-# Only normal stock driver remove/probe and volatile wifi state are changed.
+# Explicit ahb-halt mode also requests the seven original integrated host CE halts.
 # The separate capture module exposes GCC observations, never raw MMIO.
 set -eu
-[ "$#" = 6 ]
+[ "$#" = 7 ]
 module=$1
 expected_boot=$2
 expected_sha=$3
 ssid=$4
 ce_module=$5
 ce_sha=$6
+mode=$7
+case "$mode" in observe|ahb-halt) ;; *) exit 1 ;; esac
 ce_capture=/sys/kernel/debug/wireless_wave7_stock_ce/samples
 ce_loaded=0
 driver=/sys/bus/platform/drivers/ath12k_wifi7_ahb
@@ -100,6 +102,7 @@ cleanup() {
 [ "$(sha256sum "$module" | awk '{print $1}')" = "$expected_sha" ] || die "candidate hash mismatch"
 [ "$(sha256sum "$ce_module" | awk '{print $1}')" = "$ce_sha" ] || die "CE module hash mismatch"
 [ "$(sha256sum "/lib/modules/$(uname -r)/ath12k.ko" | awk '{print $1}')" = 0305f554c045bdb7df6caf0fd8e978744bc719617d4966b7caeb6c0bf9313d30 ] || die "stock core changed"
+[ "$(sha256sum "/lib/modules/$(uname -r)/qmi_helpers.ko" | awk '{print $1}')" = 4670105958f65fbe4fed38348dcf259cc66b04caa2d26a0608ddd190b8a57be8 ] || die "stock QMI changed"
 [ ! -d /sys/module/wireless_wave7_fence_capture ] && [ ! -d /sys/module/wireless_wave7_stock_ce ] || die "observer already loaded"
 running || die "both stock devices and remoteprocs must be running"
 [ "$(iw dev | awk '/^[[:space:]]*Interface / {print $2}')" = "$ap" ] || die "not the isolated test AP"
@@ -112,7 +115,10 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 insmod "$module"
 loaded=1
-insmod "$ce_module"
+case "$mode" in
+    observe) insmod "$ce_module" qualify_ahb_halt=0 ;;
+    ahb-halt) insmod "$ce_module" qualify_ahb_halt=1 ;;
+esac
 ce_loaded=1
 [ -r "$ce_capture" ] || die "missing CE observation endpoint"
 [ ! -e "$capture/pcie" ] && [ ! -e "$capture/bridge" ] || die "raw access exposed"
@@ -193,6 +199,21 @@ printf '%s\n' "$ce_samples" | awk '
     }
     END { if (group != 4 || count != 12 || umac != 19 || wbm != 22 || mlo != 4) exit 1 }
 ' || die "incomplete CE observations"
+# Do not call an absent response a successful OFF; both members must
+# report a decoded response and reach the original cleanup callsite.
+# The integrated active experiment additionally requires actual ACKs.
+printf '%s\n' "$ce_samples" | awk -v mode="$mode" '
+    /^join_member=/ {
+        if (seen[$1]++ || $2 != "off=3") exit 1
+        if ($1 == "join_member=c000000.wifi") {
+            if ($3 != (mode == "ahb-halt" ? "halt=2" : "halt=1")) exit 1
+        } else if ($1 == "join_member=soc@0:wifi") {
+            if ($3 != "halt=1") exit 1
+        } else exit 1
+        joins++
+    }
+    END { if (joins != 2) exit 1 }
+' || die "OFF response or host CE qualification failed"
 rmmod wireless_wave7_stock_ce
 ce_loaded=0
 marker restore-start

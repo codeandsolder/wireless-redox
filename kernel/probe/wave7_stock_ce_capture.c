@@ -11,6 +11,8 @@
 #include <linux/atomic.h>
 #include <linux/debugfs.h>
 #include <linux/device.h>
+#include <linux/delay.h>
+#include <linux/soc/qcom/qmi.h>
 #include <linux/ftrace.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
@@ -32,6 +34,17 @@ enum {
 	ABI_HYBRID_STOP = 0x45430,
 	ABI_AHB_READ = 0x4bff8,
 	ABI_HYBRID_READ = 0x454b8,
+	ABI_AHB_WRITE = 0x4a888,
+	ABI_HYBRID_WRITE = 0x45550,
+	ABI_CE_CLEANUP = 0x413b0,
+	ABI_AHB_CLEANUP_RETURN = 0x4c3e8,
+	ABI_HYBRID_CLEANUP_RETURN = 0x45458,
+	ABI_QMI_HANDLE = 0x20,
+	ABI_MODE_SEND_RETURN = 0x2ecc4,
+	ABI_QMI_SEND = 0x1a58,
+	ABI_QMI_DECODE = 0x1008,
+	ABI_QMI_DECODE_RETURN = 0x1828,
+	ABI_QMI_COMPLETE_RETURN = 0x183c,
 	ABI_HIF_OPS = 0x1560,
 	ABI_HW_REV = 0,
 	ABI_PDEV = 8,
@@ -55,6 +68,26 @@ enum {
 
 struct ath12k_base;
 typedef u32 (*stock_read32)(struct ath12k_base *, u32);
+typedef void (*stock_write32)(struct ath12k_base *, u32, u32);
+
+/* Independent exact qmi_helpers.ko disassembly establishes these fields. */
+static_assert(sizeof(struct qmi_txn) == 0x68);
+static_assert(offsetof(struct qmi_txn, id) == 8);
+static_assert(offsetof(struct qmi_txn, completion) == 0x30);
+static_assert(offsetof(struct qmi_txn, result) == 0x50);
+static_assert(offsetof(struct qmi_txn, dest) == 0x60);
+
+enum off_state {
+	OFF_UNSEEN, OFF_SENT, OFF_WIRE, OFF_ACKNOWLEDGED, OFF_REJECTED,
+};
+
+enum halt_state {
+	HALT_UNSEEN, HALT_OBSERVED, HALT_ACKNOWLEDGED, HALT_REJECTED,
+};
+
+static bool qualify_ahb_halt;
+module_param(qualify_ahb_halt, bool, 0400);
+MODULE_PARM_DESC(qualify_ahb_halt, "Lab only: halt integrated host CE after verified OFF and stock producer joins");
 
 /*
  * The three SRNG bases are the actual stock HAL source/destination/status
@@ -182,11 +215,20 @@ struct member {
 	const char *name;
 	u32 hw_rev;
 	unsigned long read_offset;
-	unsigned long stop_offset;
+	unsigned long stop_offset, write_offset, cleanup_return;
 	u32 ce_base;
 	struct device *dev;
 	struct ath12k_base *ab;
 	stock_read32 read;
+	stock_write32 write;
+	int off_state, halt_state;
+	struct qmi_txn *off_txn;
+	void *off_dest;
+	struct task_struct *off_task;
+	u16 off_id;
+	u64 off_sent_ns, off_ack_ns, halt_begin_ns, halt_end_ns;
+	u32 joined[CE_COUNT][CE_WORDS];
+	u32 halted[CE_COUNT][2];
 	struct ce_sample sample[2];
 };
 
@@ -196,12 +238,16 @@ static struct member members[] = {
 		.hw_rev = 3,
 		.read_offset = ABI_AHB_READ,
 		.stop_offset = ABI_AHB_STOP,
+		.write_offset = ABI_AHB_WRITE,
+		.cleanup_return = ABI_AHB_CLEANUP_RETURN,
 	},
 	{
 		.name = "soc@0:wifi",
 		.hw_rev = 6,
 		.read_offset = ABI_HYBRID_READ,
 		.stop_offset = ABI_HYBRID_STOP,
+		.write_offset = ABI_HYBRID_WRITE,
+		.cleanup_return = ABI_HYBRID_CLEANUP_RETURN,
 		.ce_base = CE_HYBRID_BASE,
 	},
 };
@@ -211,6 +257,9 @@ static unsigned long text_base;
 static struct dentry *capture_dir;
 static struct ftrace_ops trace_ops;
 static bool registered;
+static typeof(&qmi_send_request) qmi_send;
+static typeof(&qmi_decode_message) qmi_decode;
+static unsigned long qmi_text_base;
 
 static int validate_member(struct member *m)
 {
@@ -262,7 +311,10 @@ static int validate_member(struct member *m)
 	    !hif_ops ||
 	    copy_from_kernel_nofault(&m->read, (const u8 *)hif_ops + ABI_READ_OP,
 				    sizeof(m->read)) ||
-	    (unsigned long)m->read != base + m->read_offset)
+	    (unsigned long)m->read != base + m->read_offset ||
+	    copy_from_kernel_nofault(&m->write, (const u8 *)hif_ops + sizeof(m->read),
+				    sizeof(m->write)) ||
+	    (unsigned long)m->write != base + m->write_offset)
 		goto unlock;
 
 	ret = 0;
@@ -275,7 +327,7 @@ unlock:
  * Check the actual mapped aperture again at each observation. The hybrid
  * path must still select the CE window; no selector write is permitted.
  */
-static bool powered_mapping(struct member *m, struct ce_sample *sample)
+static bool powered_mapping(struct member *m, u32 *selector)
 {
 	void __iomem *mem;
 	unsigned long len;
@@ -289,8 +341,8 @@ static bool powered_mapping(struct member *m, struct ce_sample *sample)
 		    copy_from_kernel_nofault(&len, ab + ABI_MEM_LEN, sizeof(len)) ||
 		    len < 0x200000)
 			return false;
-		sample->selector = m->read(m->ab, HYBRID_SELECTOR);
-		return (sample->selector & ~0x3fU) == HYBRID_STATIC_SELECTOR;
+		*selector = m->read(m->ab, HYBRID_SELECTOR);
+		return (*selector & ~0x3fU) == HYBRID_STATIC_SELECTOR;
 	}
 
 	return !copy_from_kernel_nofault(&mem, ab + ABI_MEM, sizeof(mem)) &&
@@ -308,9 +360,207 @@ static bool powered_mapping(struct member *m, struct ce_sample *sample)
 }
 
 /*
+ * Correlate the one original OFF request with the standard wire response
+ * and its decoded QMI completion. The stock wrapper returns zero on
+ * ENETRESET, so wrapper completion alone is deliberately insufficient.
+ * Only dereference transaction storage at the actual live QMI callsites.
+ */
+static void notrace observe_off(unsigned long ip, unsigned long parent_ip,
+			       struct ftrace_regs *regs)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(members); i++) {
+		struct member *m = &members[i];
+		struct qmi_txn *txn;
+		int state = smp_load_acquire(&m->off_state);
+
+		if (ip == (unsigned long)qmi_send + TRACE_INSN &&
+		    parent_ip == text_base + ABI_MODE_SEND_RETURN &&
+		    ftrace_regs_get_argument(regs, 0) == (unsigned long)m->ab + ABI_QMI_HANDLE &&
+		    ftrace_regs_get_argument(regs, 3) == 0x22 &&
+		    smp_load_acquire(&m->sample[BEFORE_OFF].state) == CE_STATE_DONE) {
+			u32 mode;
+			void *req = (void *)ftrace_regs_get_argument(regs, 6);
+
+			if (state != OFF_UNSEEN)
+				return;
+			txn = (void *)ftrace_regs_get_argument(regs, 2);
+			if (!txn || req != (u8 *)txn - 8 ||
+			    copy_from_kernel_nofault(&mode, req, sizeof(mode)) || mode != 4 ||
+			    txn->qmi != (void *)((u8 *)m->ab + ABI_QMI_HANDLE) ||
+			    txn->dest != (u8 *)txn - 12) {
+				smp_store_release(&m->off_state, OFF_REJECTED);
+				return;
+			}
+			m->off_txn = txn;
+			m->off_dest = txn->dest;
+			m->off_id = txn->id;
+			m->off_task = current;
+			m->off_sent_ns = ktime_get_boottime_ns();
+			smp_store_release(&m->off_state, OFF_SENT);
+			return;
+		}
+		if (state == OFF_SENT &&
+		    ip == (unsigned long)qmi_decode + TRACE_INSN &&
+		    parent_ip == qmi_text_base + ABI_QMI_DECODE_RETURN &&
+		    (void *)ftrace_regs_get_argument(regs, 3) == m->off_dest) {
+			/* The WLAN_MODE response contains only the standard result TLV. */
+			u8 packet[14];
+			struct qmi_header header;
+			static const u8 success_tlv[] = { 2, 4, 0, 0, 0, 0, 0 };
+
+			if (ftrace_regs_get_argument(regs, 1) != sizeof(packet) ||
+			    copy_from_kernel_nofault(packet, (void *)ftrace_regs_get_argument(regs, 0),
+						    sizeof(packet))) {
+				smp_store_release(&m->off_state, OFF_REJECTED);
+				return;
+			}
+			memcpy(&header, packet, sizeof(header));
+			if (header.type != QMI_RESPONSE || le16_to_cpu(header.txn_id) != m->off_id ||
+			    le16_to_cpu(header.msg_id) != 0x22 ||
+			    le16_to_cpu(header.msg_len) != sizeof(success_tlv) ||
+			    memcmp(packet + sizeof(header), success_tlv, sizeof(success_tlv))) {
+				smp_store_release(&m->off_state, OFF_REJECTED);
+				return;
+			}
+			smp_store_release(&m->off_state, OFF_WIRE);
+			return;
+		}
+		if (state == OFF_WIRE && ip == (unsigned long)complete + TRACE_INSN &&
+		    parent_ip == qmi_text_base + ABI_QMI_COMPLETE_RETURN &&
+		    ftrace_regs_get_argument(regs, 0) == (unsigned long)m->off_txn + offsetof(struct qmi_txn, completion)) {
+			struct qmi_response_type_v01 response;
+
+			txn = m->off_txn;
+			if (txn->qmi != (void *)((u8 *)m->ab + ABI_QMI_HANDLE) ||
+			    txn->id != m->off_id || txn->dest != m->off_dest ||
+			    txn->result < 0 ||
+			    copy_from_kernel_nofault(&response, txn->dest, sizeof(response)) ||
+			    response.result || response.error) {
+				smp_store_release(&m->off_state, OFF_REJECTED);
+				return;
+			}
+			m->off_ack_ns = ktime_get_boottime_ns();
+			smp_store_release(&m->off_state, OFF_ACKNOWLEDGED);
+			return;
+		}
+	}
+}
+
+static bool notrace ce_joined(struct member *m)
+{
+	const u32 host_source = BIT(0) | BIT(3) | BIT(4);
+	const u32 host_destination = BIT(1) | BIT(2) | BIT(5) | BIT(9);
+	u32 selector = 0;
+	unsigned int ce, word;
+
+	if (!powered_mapping(m, &selector))
+		return false;
+	for (ce = 0; ce < CE_COUNT; ce++) {
+		u32 *r = m->joined[ce];
+
+		for (word = 0; word < CE_WORDS; word++) {
+			r[word] = m->read(m->ab, m->ce_base + ce * CE_STRIDE + ce_registers[word].offset);
+			if (r[word] == U32_MAX)
+				return false;
+		}
+		/* Original geometry must survive; firmware sides must already
+		 * be disabled and acknowledged, or truly unconfigured. */
+		if (r[SRC_SIZE] != m->sample[AFTER_OFF].words[ce][SRC_SIZE] ||
+		    r[DST_SIZE] != m->sample[AFTER_OFF].words[ce][DST_SIZE] ||
+		    r[STATUS_SIZE] != m->sample[AFTER_OFF].words[ce][STATUS_SIZE])
+			return false;
+		if (!(host_source & BIT(ce)) &&
+		    ((r[SRC_MISC] & 0x40) ||
+		     ((r[SRC_SIZE] || (r[SRC_HALT] & 0xc)) && (r[SRC_HALT] & 0xc) != 0xc)))
+			return false;
+		if (!(host_destination & BIT(ce)) &&
+		    (((r[DST_MISC] | r[STATUS_MISC]) & 0x40) ||
+		     ((r[DST_SIZE] || r[STATUS_SIZE] || (r[DST_HALT] & 3)) && (r[DST_HALT] & 3) != 3)))
+			return false;
+		if ((host_source & BIT(ce)) && (r[SRC_HALT] & 0xc) == 8)
+			return false;
+		if ((host_destination & BIT(ce)) && (r[DST_HALT] & 3) == 2)
+			return false;
+	}
+	return powered_mapping(m, &selector);
+}
+
+/*
+ * Bounded, lab-only test. Integrated HIF has joined CE IRQ/work/timer
+ * producers before this entry. Hybrid HIF has not joined its timer, so
+ * never write its registers. Keep every asserted halt request in place;
+ * the normal stock shutdown/restart owns the remaining lifecycle.
+ */
+static bool notrace halt_ahb_host(struct member *m)
+{
+	const u32 host_source = BIT(0) | BIT(3) | BIT(4);
+	const u32 host_destination = BIT(1) | BIT(2) | BIT(5) | BIT(9);
+	unsigned int ce, poll;
+	bool all;
+
+	for (ce = 0; ce < CE_COUNT; ce++) {
+		u32 *r = m->joined[ce];
+		u32 base = ce * CE_STRIDE;
+
+		if ((host_source & BIT(ce)) && !(r[SRC_HALT] & 4))
+			m->write(m->ab, base + CE_SOURCE_HALT, (r[SRC_HALT] & 0x1b) | 4);
+		if ((host_destination & BIT(ce)) && !(r[DST_HALT] & 1))
+			m->write(m->ab, base + CE_DEST_HALT, (r[DST_HALT] & 0xe) | 1);
+	}
+	/* Poll all seven concurrently to bound the non-sleeping callback. */
+	for (poll = 0; poll < 10; poll++) {
+		all = true;
+		for (ce = 0; ce < CE_COUNT; ce++) {
+			u32 base = ce * CE_STRIDE;
+			u32 src = m->read(m->ab, base + CE_SOURCE_HALT);
+			u32 dst = m->read(m->ab, base + CE_DEST_HALT);
+
+			m->halted[ce][0] = src;
+			m->halted[ce][1] = dst;
+			if (src == U32_MAX || dst == U32_MAX)
+				return false;
+			if ((host_source & BIT(ce)) && !(src & 4))
+				return false;
+			if ((host_destination & BIT(ce)) && !(dst & 1))
+				return false;
+			if (((host_source & BIT(ce)) || (m->joined[ce][SRC_HALT] & 0xc)) &&
+			    (src & 0xc) != 0xc)
+				all = false;
+			if (((host_destination & BIT(ce)) || (m->joined[ce][DST_HALT] & 3)) &&
+			    (dst & 3) != 3)
+				all = false;
+		}
+		if (all)
+			return true;
+		if (poll != 9)
+			udelay(100);
+	}
+	return false;
+}
+
+static void notrace observe_join(struct member *m)
+{
+	int result = HALT_REJECTED;
+
+	if (m->halt_state != HALT_UNSEEN)
+		return;
+	m->halt_begin_ns = ktime_get_boottime_ns();
+	if (smp_load_acquire(&m->off_state) == OFF_ACKNOWLEDGED &&
+	    current == m->off_task && ce_joined(m)) {
+		result = HALT_OBSERVED;
+		if (!m->ce_base && qualify_ahb_halt)
+			result = halt_ahb_host(m) ? HALT_ACKNOWLEDGED : HALT_REJECTED;
+	}
+	m->halt_end_ns = ktime_get_boottime_ns();
+	smp_store_release(&m->halt_state, result);
+}
+
+/*
  * The exact stock group cleanup holds both its group and member core
- * serialization across QMI OFF and HIF stop. No callback takes a lock,
- * sleeps, writes hardware or uses a separate mapping. Only the original
+ * serialization across QMI OFF and HIF stop. Observation callbacks do
+ * not sleep or use a separate mapping. Only explicit AHB test writes. Only the original
  * two device arguments and exact callsites are accepted.
  */
 static void notrace observe_ce(unsigned long ip, unsigned long parent_ip,
@@ -322,6 +572,12 @@ static void notrace observe_ce(unsigned long ip, unsigned long parent_ip,
 
 	if (!fregs)
 		return;
+	if (ip == (unsigned long)qmi_send + TRACE_INSN ||
+	    ip == (unsigned long)qmi_decode + TRACE_INSN ||
+	    ip == (unsigned long)complete + TRACE_INSN) {
+		observe_off(ip, parent_ip, fregs);
+		return;
+	}
 	ab = (void *)ftrace_regs_get_argument(fregs, 0);
 	for (i = 0; i < ARRAY_SIZE(members); i++) {
 		struct member *m = &members[i];
@@ -329,6 +585,13 @@ static void notrace observe_ce(unsigned long ip, unsigned long parent_ip,
 
 		if (ab != m->ab)
 			continue;
+		if (ip == text_base + ABI_CE_CLEANUP + TRACE_INSN &&
+		    parent_ip == text_base + m->cleanup_return &&
+		    READ_ONCE(m->dev->driver_data) == ab &&
+		    smp_load_acquire(&m->sample[AFTER_OFF].state) == CE_STATE_DONE) {
+			observe_join(m);
+			return;
+		}
 		if (ip == text_base + ABI_QMI_STOP + TRACE_INSN &&
 		    parent_ip == text_base + ABI_CORE_STOP_QMI_RETURN) {
 			phase = BEFORE_OFF;
@@ -348,7 +611,7 @@ static void notrace observe_ce(unsigned long ip, unsigned long parent_ip,
 			return;
 
 		sample->begin_ns = ktime_get_boottime_ns();
-		if (!powered_mapping(m, sample))
+		if (!powered_mapping(m, &sample->selector))
 			goto rejected;
 		for (ce = 0; ce < CE_COUNT; ce++) {
 			u32 base = m->ce_base + ce * CE_STRIDE;
@@ -382,7 +645,7 @@ static void notrace observe_ce(unsigned long ip, unsigned long parent_ip,
 		sample->idle_size = m->read(ab, 0xa34244);
 		if (sample->reo_enable == U32_MAX ||
 		    sample->idle_control == U32_MAX ||
-		    sample->idle_size == U32_MAX || !powered_mapping(m, sample))
+		    sample->idle_size == U32_MAX || !powered_mapping(m, &sample->selector))
 			goto rejected;
 		for (word = 0; word < ARRAY_SIZE(wbm_status); word++) {
 			u32 value = m->read(ab, 0xa34000 + wbm_status[word].offset);
@@ -412,7 +675,7 @@ static void notrace observe_ce(unsigned long ip, unsigned long parent_ip,
 				goto rejected;
 			sample->mlo_count++;
 		}
-		if (!powered_mapping(m, sample))
+		if (!powered_mapping(m, &sample->selector))
 			goto rejected;
 		sample->end_ns = ktime_get_boottime_ns();
 		smp_store_release(&sample->state, CE_STATE_DONE);
@@ -473,6 +736,16 @@ static int ce_show(struct seq_file *s, void *unused)
 					   ring->writeback_lsb, ring->writeback_msb);
 			}
 		}
+		seq_printf(s, "join_member=%s off=%d halt=%d txn=%u sent_ns=%llu ack_ns=%llu begin_ns=%llu end_ns=%llu\n",
+			   m->name, smp_load_acquire(&m->off_state),
+			   smp_load_acquire(&m->halt_state), m->off_id,
+			   m->off_sent_ns, m->off_ack_ns,
+			   m->halt_begin_ns, m->halt_end_ns);
+		for (ce = 0; ce < CE_COUNT; ce++)
+			seq_printf(s, "joined_ce=%u source=%08x destination=%08x final_source=%08x final_destination=%08x\n",
+				   ce, m->joined[ce][SRC_HALT], m->joined[ce][DST_HALT],
+				   m->halted[ce][0], m->halted[ce][1]);
+
 	}
 	return 0;
 }
@@ -489,13 +762,17 @@ static void release_capture(void)
 	for (i = 0; i < ARRAY_SIZE(members); i++)
 		if (members[i].dev)
 			put_device(members[i].dev);
+	if (qmi_decode)
+		symbol_put(qmi_decode_message);
+	if (qmi_send)
+		symbol_put(qmi_send_request);
 	if (stock_owner)
 		module_put(stock_owner);
 }
 
 static int __init capture_init(void)
 {
-	unsigned long ips[3];
+	unsigned long ips[7];
 	unsigned int i;
 	struct dentry *file;
 	int ret;
@@ -509,9 +786,24 @@ static int __init capture_init(void)
 		if (ret)
 			goto fail;
 	}
+	qmi_send = symbol_get(qmi_send_request);
+	qmi_decode = symbol_get(qmi_decode_message);
+	if (!qmi_send || !qmi_decode) {
+		ret = -ENODEV;
+		goto fail;
+	}
+	qmi_text_base = (unsigned long)qmi_send - ABI_QMI_SEND;
+	if ((unsigned long)qmi_decode != qmi_text_base + ABI_QMI_DECODE) {
+		ret = -EINVAL;
+		goto fail;
+	}
 	ips[0] = text_base + ABI_QMI_STOP + TRACE_INSN;
 	ips[1] = text_base + ABI_AHB_STOP + TRACE_INSN;
 	ips[2] = text_base + ABI_HYBRID_STOP + TRACE_INSN;
+	ips[3] = text_base + ABI_CE_CLEANUP + TRACE_INSN;
+	ips[4] = (unsigned long)qmi_send + TRACE_INSN;
+	ips[5] = (unsigned long)qmi_decode + TRACE_INSN;
+	ips[6] = (unsigned long)complete + TRACE_INSN;
 	ret = ftrace_set_filter_ips(&trace_ops, ips, ARRAY_SIZE(ips), 0, 1);
 	if (ret)
 		goto fail;
@@ -544,4 +836,4 @@ static void __exit capture_exit(void)
 module_init(capture_init);
 module_exit(capture_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Wave7 exact-stock read-only CE shutdown observation");
+MODULE_DESCRIPTION("Wave7 exact-stock CE shutdown qualification");
