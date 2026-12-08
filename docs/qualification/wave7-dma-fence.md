@@ -767,3 +767,53 @@ and stripped MODULE_DESCRIPTION warnings persist. Build scratch
 removed; build log in worker build/tme-q6-observe/build.log.
 Next physical observation requires the coordinator's restored
 Linux 6.18.64 test image and renewed exact module ABI preflight.
+
+### 2026-12-08 03:40 CET — restored image and live TME Q6 clock correlation
+
+Under exclusive Wave7 lease, restored archived fd9d5b09c1 OTA
+(SHA256 cd3d2ccd7dcde3a1a0b35003aaafefa53ffdb1bdff340a6b4e9421ddee2ffa88).
+First two boots successfully initialized NAND, wired management and both
+MLO links but the firstboot watchdog deliberately panicked because the
+generic flash supervisor omitted the secondary-AP management attestation.
+Vendor fallback returned normally. The second boot independently
+confirmed the NAND overlay and radio predicates passed. Third attempt
+used the actual immutable role gate, board MAC and live FIT verification,
+key-authenticated wired SSH, reverse ping, DHCP-client/key-only/no-server
+policy checks and boot-specific external management token. The original
+watchdog committed bootfail=0 at 95.169727s. No keep marker or boot counter
+was manually fabricated. Current boot 40cde256-8813-4fc2-b2ec-7eab2a17d11f
+remained up after the 120s deadline. Restore evidence and exact scripts:
+Asus physical-qualification-20261206/wave7-fence-354-20261208-restore-fd9d5b09c1.
+The volatile token is boot-specific; a subsequent reboot needs fresh
+attestation unless independently qualified persistent approval is present.
+
+Fresh wired-bound stock ABI preflight passed against the actual 6.18.64
+FIT, module b8d573002b3b0c42e1c7e20bc28523a0e7b3c57792a500caba12633edb8c5870,
+20 strong imports and live export base ffffffc080000000. Receipt
+wave7-fence-354-20261208-restored-abi. No archived vmlinux address assumption.
+
+Exclusive stock unbind/rebind cycle receipt
+wave7-fence-354-20261208-tme-q6-cycle/cycle.txt, SHA256
+02563e5780ba752fcaaf7def4fb90c1cfee1a12426203eb0dfe24dd1dae54a2c.
+Five samples, 28 GCC words each, same boot. Exactly the seven Q6
+controls predicted by TME transitioned from 00000001 to disabled on
+the first hybrid unbind (all three remoteprocs OFFLINE), remained
+disabled after both bindings removed, then returned to 00000001 on
+restore. Q6_AXIM, AHB, ATBM, TSCTR, PCLKDBG and TRIG read 80000000
+(clock-off status); Q6_AHB_S read 00000000. Q6_AXIS and WCSS_ECAHB
+stayed 00000001. All 19 previous GCC words unchanged, including CE,
+WCSS bridge, PCIe and reset controls. This confirms live Q6 clock
+shutdown matches the decoded TME sequence; no direct ROM callback,
+held AXI halt or independent DMA drain is established.
+
+12,995 trace events, zero drops/overruns. First child PAS call 137.165940s,
+root PAS call 137.433416s, root unprepare 137.436320s. Before first child
+PAS stop each radio freed 167 coherent allocations (8,568,856 bytes
+each); IPQ5332 unmapped 5,686 streaming mappings (20,041,100 bytes)
+and QCN6432 unmapped 5,694 (20,042,740 bytes). The stock freeing order
+does not prove safe physical drain. Both bindings, all remoteprocs and
+both original AP links restored with identical wireless config digest
+aa28aa73291f2f7156f67e31b4afd3a545c22f3cd88c08974a16628d307eb183.
+Capture module unloaded; bootfail remained zero, reverse ping passed.
+No raw MMIO or speculative reset writes. Duplicate OTA and temporary
+build objects removed. The physical group fence remains unqualified.
