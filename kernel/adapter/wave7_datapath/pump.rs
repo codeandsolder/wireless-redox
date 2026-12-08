@@ -467,7 +467,7 @@ where
     I: ProfileSource + Send + 'static,
     F: Owner<P, I>,
     G: Send + 'static,
-    S: terminal::Sink;
+    S: terminal::Sink<P::Metadata>;
 
 // SAFETY: the endpoint transfers only normalized CPU ownership into Core;
 // the physical producer later validates the original activation and route.
