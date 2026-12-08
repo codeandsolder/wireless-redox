@@ -1097,7 +1097,6 @@ where
                 result: DispatchResult::Respond(response),
             });
         }
-        let ticket = self.next_ticket(destination, Purpose::Dispatch)?;
         let request = Reservation {
             command: &command,
             payload,
@@ -1106,6 +1105,24 @@ where
             index,
             output,
         };
+        self.reserve_dispatch(registry, destination, request)
+    }
+
+    // Keep the decoded request in its caller's frame. Only this phase
+    // needs storage for the actual asynchronous native work receipt.
+    #[inline(never)]
+    fn reserve_dispatch<P: ProfileSource, B: AsRef<[u8]>>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        destination: Destination,
+        request: Reservation<'_, '_, B>,
+    ) -> Result<Dispatched<F::Work>>
+    where
+        F: Frontend<P, B>,
+        G: Control<P, B, Work = F::Work, Completion = F::Completion>,
+    {
+        let warning = request.command.warning;
+        let ticket = self.next_ticket(destination, Purpose::Dispatch)?;
         let result = match destination {
             Destination::Frontend(id) => {
                 let device = self.device_mut(id)?;
