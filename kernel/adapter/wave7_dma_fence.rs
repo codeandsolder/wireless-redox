@@ -172,9 +172,13 @@ impl ParfRegisters {
 #[cfg(not(test))]
 mod linux {
     use super::GccRegisters;
-    use crate::remoteproc::UserPd;
+    use crate::{platform_resources::Owner, remoteproc::UserPd};
     use kernel::prelude::*;
-    use wireless_ath12k::{ce_hw::Chip, qrtr::Instance, transport::BootIdentity};
+    use wireless_ath12k::{
+        ce_hw::{Chip, observation},
+        qrtr::Instance,
+        transport::BootIdentity,
+    };
 
     unsafe extern "C" {
         fn wireless_redox_wave7_gcc_snapshot(out: *mut GccRegisters) -> core::ffi::c_int;
@@ -202,6 +206,36 @@ mod linux {
         Ok(())
     }
 
+    /// Observe the original powered device's complete CE inventory.
+    ///
+    /// Run under the group recovery serialization, before stopping
+    /// firmware. Do not call on a crashed or offline device. Neither a
+    /// successful readback nor all CE acknowledgements authorize freeing
+    /// any DMA allocation.
+    pub(crate) fn observe_powered_ce(
+        owner: &Owner,
+        firmware: &mut UserPd,
+    ) -> Result<observation::Observation> {
+        let chip = owner.chip();
+        let pd = match chip {
+            Chip::Ipq5332 => 1,
+            Chip::Qcn6432 => 2,
+        };
+        if owner.boot() != firmware.boot()
+            || firmware.instance() != Instance::wave7(chip, pd).map_err(|_| EINVAL)?
+        {
+            return Err(EINVAL);
+        }
+
+        firmware.verify_powered()?;
+        let observed = owner.with(|armed| armed.fixed_mapping()?.observe_ce())?;
+        firmware.verify_powered()?;
+        if observed.boot() != owner.boot() || observed.chip() != chip {
+            return Err(EINVAL);
+        }
+        Ok(observed)
+    }
+
     pub(crate) fn observe(ahb: &UserPd, hybrid: &UserPd) -> Result<Observation<GccRegisters>> {
         validate_group(ahb, hybrid)?;
         let mut gcc = GccRegisters::default();
@@ -216,7 +250,7 @@ mod linux {
 }
 
 #[cfg(not(test))]
-pub(crate) use linux::{Observation, observe};
+pub(crate) use linux::{Observation, observe, observe_powered_ce};
 
 #[cfg(test)]
 mod tests {
