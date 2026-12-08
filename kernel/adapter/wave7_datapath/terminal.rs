@@ -95,7 +95,10 @@ kernel::impl_has_delayed_work! {
 }
 
 impl<M: Copy + Send + Sync + 'static, S: Sink<M>> Deferred<M, S> {
-    pub(crate) fn allocate(boot: wireless_ath12k::transport::BootIdentity, sink: S) -> Result<Arc<Self>> {
+    pub(crate) fn allocate(
+        boot: wireless_ath12k::transport::BootIdentity,
+        sink: S,
+    ) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
                 boot,

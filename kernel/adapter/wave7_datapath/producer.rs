@@ -4,84 +4,141 @@
 //! The physical producer selects a ring only after shared queue selection.
 //! No second station FIFO, deficit, airtime credit or packet owner exists.
 
-use super::super::{
-    genl, host_skb::HostSkb, htc, native_station_tx, netdev, tx_skb, wireless_core,
-};
-use super::{Authorities, Failure, Pending, Staged, StationLink, mac, status};
-use core::{num::NonZeroU64, ops::DerefMut};
+use super::super::{genl, host_skb::HostSkb, htc, native_station_tx, tx_skb, wireless_core};
+use super::{Authorities, Failure, Link, Pending, Staged, StationLink, mac, status};
+use core::{borrow::Borrow, num::NonZeroU64};
 use kernel::prelude::*;
 use wireless_ath12k::cookie_pool::Identity;
 use wireless_cfg80211::{
     dispatch,
     endpoint::Activation,
     inventory::{self, ProfileSource},
-    regulatory::PolicyProvider,
+    regulatory::{Grant, PolicyProvider},
 };
 use wireless_mac80211::{
-    runtime::tx::queues::LinkQueues,
+    runtime::tx::{key::KeyAuthority, queues::LinkQueues},
     tx_scheduler::{Ac, Cancel, QosMap, QueueId, Selection, Wmm},
 };
 
-/// Called with the original control gate and exact endpoint activation.
-/// Normalize the Linux skb before this call, outside the control lock.
-/// Acceptance transfers ownership to the shared scheduler; a retry
-/// leaves the original (never mapped/published) skb with the endpoint.
+/// The queue index belongs to the exact selected AP or station peer.
+/// Both use the same common classification algorithm.
+pub(crate) enum Queues<'a> {
+    Station(&'a LinkQueues<wireless_core::Arena<Option<mac::Route>>>),
+    Ap(&'a LinkQueues<wireless_core::Arena<Option<mac::Route<mac::ApSource>>>, mac::ApSource>),
+}
+
+/// Admit the original normalized Ethernet skb into the common scheduler.
+/// The frontend resolves the actual destination peer before calling this
+/// function. Rejection retains the original CPU packet for endpoint retry.
 pub(crate) fn enqueue<
     I: ProfileSource,
     R: PolicyProvider,
-    K,
-    S: DerefMut<Target = [Option<mac::Route>]>,
+    S: KeyAuthority,
+    A: KeyAuthority,
+    C: Borrow<Grant>,
+    T,
 >(
     authorities: &mut Authorities<'_, '_, '_, I, R>,
-    link: &StationLink<'_, K>,
+    link: &Link<'_, S, A, C, T>,
     activation: (
         Activation<inventory::Activation>,
         Activation<inventory::Activation>,
     ),
-    queues: &LinkQueues<S>,
+    queues: Queues<'_>,
     wmm: Wmm,
     qos_map: Option<QosMap<'_>>,
     packet: HostSkb,
-) -> netdev::Submission {
+) -> core::result::Result<(), wireless_cfg80211::runtime::station::Rejected<HostSkb>> {
+    use wireless_cfg80211::runtime::station::{Rejected, mac_error};
     let (observed, expected) = activation;
-    if observed != expected
-        || observed.endpoint() != link.vdev.activation().interface().wire()
-        || observed.route() != link.vdev.activation()
-        || observed.route() != link.shared.binding.activation()
-    {
-        return netdev::Submission::Dropped;
-    }
-    let Some(header) = packet.header() else {
-        return netdev::Submission::Dropped;
-    };
-    let control = header.protocol == link.shared.peer.policy().ethertype;
-    let route = match queues.select(control, packet.priority(), wmm, qos_map) {
-        Ok(route) => route,
-        Err(mac::Error::Admission) => return netdev::Submission::Retry(packet),
-        Err(_) => return netdev::Submission::Dropped,
-    };
-    match link.identity(route) {
-        Ok(_) => (),
-        Err(Failure::Kernel(error)) if error == EBUSY => return netdev::Submission::Retry(packet),
-        Err(_) => return netdev::Submission::Dropped,
-    }
-    match native_station_tx::enqueue(&mut authorities.gate(), &link.shared, route, packet) {
-        Ok(()) => netdev::Submission::Accepted,
-        Err(rejected)
-            if matches!(
-                rejected.reason,
-                dispatch::Error::NO_SPACE | dispatch::Error::BUSY | dispatch::Error::NO_MEMORY
-            ) =>
+    let vdev = link.vdev();
+    let qualify = (|| {
+        if observed != expected
+            || observed.endpoint() != vdev.activation().interface().wire()
+            || observed.route() != vdev.activation()
         {
-            netdev::Submission::Retry(rejected.packet)
+            return Err(dispatch::Error::STALE);
         }
-        Err(_) => netdev::Submission::Dropped,
+        let header = packet.header().ok_or(dispatch::Error::PROTOCOL)?;
+        let route = match (link, &queues) {
+            (Link::Station(link), Queues::Station(queues)) => {
+                if observed.route() != link.shared.binding.activation() {
+                    return Err(dispatch::Error::STALE);
+                }
+                queues
+                    .select(
+                        header.protocol == link.shared.peer.policy().ethertype,
+                        packet.priority(),
+                        wmm,
+                        qos_map,
+                    )
+                    .map_err(mac_error)?
+                    .erase()
+            }
+            (Link::Ap(link), Queues::Ap(queues)) => queues
+                .select(
+                    header.protocol == link.shared.peer.policy().ethertype,
+                    packet.priority(),
+                    wmm,
+                    qos_map,
+                )
+                .map_err(mac_error)?
+                .erase(),
+            _ => return Err(dispatch::Error::STALE),
+        };
+        link.identity(route).map_err(Failure::dispatch)?;
+        Ok(route)
+    })();
+    let route = match qualify {
+        Ok(route) => route,
+        Err(reason) => return Err(Rejected { reason, packet }),
+    };
+    match link {
+        Link::Station(link) => {
+            let route = match route.station() {
+                Ok(route) => route,
+                Err(error) => {
+                    return Err(Rejected {
+                        reason: mac_error(error),
+                        packet,
+                    });
+                }
+            };
+            native_station_tx::enqueue(&mut authorities.gate(), &link.shared, route, packet)
+        }
+        Link::Ap(link) => {
+            let route = match route.ap() {
+                Ok(route) => route,
+                Err(error) => {
+                    return Err(Rejected {
+                        reason: mac_error(error),
+                        packet,
+                    });
+                }
+            };
+            if let Err(failure) = link.grant(authorities) {
+                return Err(Rejected {
+                    reason: failure.dispatch(),
+                    packet,
+                });
+            }
+            authorities
+                .radio
+                .enqueue_ap(
+                    &link.shared,
+                    route,
+                    packet,
+                    HostSkb::header,
+                    authorities.clock.1,
+                )
+                .map_err(Into::into)
+        }
     }
 }
 
 /// Admit the original accepted netlink control-port request. Its cookie
 /// is committed by the shared gate, never by the physical ring number.
-pub(crate) fn enqueue_control<I: ProfileSource, R: PolicyProvider, K>(
+pub(crate) fn enqueue_control<I: ProfileSource, R: PolicyProvider, K: KeyAuthority>(
     authorities: &mut Authorities<'_, '_, '_, I, R>,
     link: &StationLink<'_, K>,
     target: dispatch::Target,
@@ -308,14 +365,25 @@ impl Cursor {
     /// Select and prepare one original packet under Core. Release the
     /// exact selected queue before returning to the unlocked DMA phase.
     #[inline(never)]
-    pub(crate) fn pick<'a, P, I, R, K: 'a>(
+    pub(crate) fn pick<
+        'a,
+        P,
+        I,
+        R,
+        S: KeyAuthority + 'a,
+        A: KeyAuthority + 'a,
+        C: Borrow<Grant> + 'a,
+        T: 'a,
+    >(
         &mut self,
         staged: &mut Staged<P>,
         controller: &htc::Controller<P>,
         authorities: &mut Authorities<'_, '_, '_, I, R>,
         ac: Ac,
         estimate: fn(&HostSkb) -> u32,
-        resolve: impl FnOnce(mac::Route) -> core::result::Result<StationLink<'a, K>, Failure>,
+        resolve: impl FnOnce(
+            mac::Route<mac::Source>,
+        ) -> core::result::Result<Link<'a, S, A, C, T>, Failure>,
     ) -> core::result::Result<Step, Failure>
     where
         P: htc::Protocol,
@@ -347,7 +415,7 @@ impl Cursor {
             Selection::Retry => return Ok(Step::Retry),
         };
         self.selected = Some(queue);
-        let route = match authorities.radio.route(queue) {
+        let route = match authorities.radio.selected_route(queue) {
             Ok(route) => route,
             Err(error) => {
                 self.release(authorities.radio, now)?;
@@ -361,10 +429,13 @@ impl Cursor {
                 return Ok(Step::Deferred(error));
             }
         };
-        if let Err(error) = self.reserve(authorities, &link, queue, estimate) {
-            self.release(authorities.radio, now)?;
-            return Ok(Step::Deferred(error));
-        }
+        self.pending = match link.reserve(authorities, queue, estimate) {
+            Ok(pending) => Some(pending),
+            Err(error) => {
+                self.release(authorities.radio, now)?;
+                return Ok(Step::Deferred(error));
+            }
+        };
         let result = staged.plan(
             controller,
             authorities,
@@ -392,14 +463,25 @@ impl Cursor {
     /// Reborrow the actual live link after DMA mapping, then arm the exact
     /// original shared receipt through the physical doorbell.
     #[inline(never)]
-    pub(crate) fn publish<'a, P, I, R, K: 'a>(
+    pub(crate) fn publish<
+        'a,
+        P,
+        I,
+        R,
+        S: KeyAuthority + 'a,
+        A: KeyAuthority + 'a,
+        C: Borrow<Grant> + 'a,
+        T: 'a,
+    >(
         &mut self,
         staged: &mut Staged<P>,
         controller: &htc::Controller<P>,
         authorities: &mut Authorities<'_, '_, '_, I, R>,
         ac: Ac,
         rings: &[u8],
-        resolve: impl FnOnce(mac::Route) -> core::result::Result<StationLink<'a, K>, Failure>,
+        resolve: impl FnOnce(
+            mac::Route<mac::Source>,
+        ) -> core::result::Result<Link<'a, S, A, C, T>, Failure>,
     ) -> core::result::Result<Step, Failure>
     where
         P: htc::Protocol,
@@ -466,22 +548,5 @@ impl Cursor {
         } else {
             Ok(Step::Backpressure(error))
         }
-    }
-
-    #[inline(never)]
-    fn reserve<I: ProfileSource, R: PolicyProvider, K>(
-        &mut self,
-        authorities: &mut Authorities<'_, '_, '_, I, R>,
-        link: &StationLink<'_, K>,
-        queue: QueueId,
-        estimate: fn(&HostSkb) -> u32,
-    ) -> core::result::Result<(), Failure> {
-        let mut reserved = None;
-        let _reservation =
-            authorities
-                .gate()
-                .reserve(&link.shared, queue, estimate, &mut reserved)?;
-        self.pending = Some(Pending::new(reserved.ok_or(Failure::Ownership)?));
-        Ok(())
     }
 }

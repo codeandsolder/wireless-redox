@@ -4,7 +4,7 @@
 //! between those Core transactions. All native callbacks defer to workers.
 
 use super::{
-    Failure, Staged, DataCharge,
+    DataCharge, Failure, Staged,
     producer::{Cursor, Step},
     status, terminal,
 };
@@ -188,8 +188,7 @@ where
         }
         let mut ring_set = KVec::with_capacity(rings.len(), GFP_KERNEL)?;
         ring_set.extend_from_slice(rings, GFP_KERNEL)?;
-        let staged =
-            hif.with_runtime(|runtime| Staged::new(runtime.radio.clone()))?;
+        let staged = hif.with_runtime(|runtime| Staged::new(runtime.radio.clone()))?;
         let scratch = KBox::new(
             Scratch {
                 cursor: Cursor::new(),

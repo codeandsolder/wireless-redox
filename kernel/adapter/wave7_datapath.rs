@@ -19,6 +19,7 @@ pub(crate) mod status;
 #[path = "wave7_datapath/terminal.rs"]
 pub(crate) mod terminal;
 
+use core::borrow::Borrow;
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     cookie_pool::Identity,
@@ -30,13 +31,13 @@ use wireless_ath12k::{
 use wireless_cfg80211::{
     dispatch,
     inventory::{ProfileSource, Registry, capability::Role},
-    regulatory::{self as rf, PolicyProvider},
-    runtime::station,
+    regulatory::{self as rf, Grant, PolicyProvider},
+    runtime::{ap, station},
 };
 use wireless_ieee80211::{qos::Tid, sequence::SequenceControl};
 use wireless_mac80211::{
-    runtime::tx::{self as mac, Protection, SequenceAssignment},
-    rx_security::{Keys, Scope},
+    runtime::tx::{self as mac, Protection, SequenceAssignment, key::KeyAuthority},
+    rx_security::Scope,
     tx_ba::TxDisposition,
     tx_scheduler::{Cancel, Completion, Traffic},
 };
@@ -80,6 +81,17 @@ pub(crate) enum Failure {
     RecoveryRequired,
 }
 
+impl Failure {
+    fn dispatch(self) -> dispatch::Error {
+        match self {
+            Self::Kernel(error) => dispatch::Error::platform(error.to_errno()),
+            Self::Shared(error) => error,
+            Self::Mac(error) => station::mac_error(error),
+            Self::Ownership | Self::RecoveryRequired => dispatch::Error::IO,
+        }
+    }
+}
+
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         Self::Kernel(error)
@@ -100,15 +112,15 @@ impl From<mac::Error> for Failure {
 /// A failed prepare does not consume its reservation or skb.
 #[must_use = "retain through physical publication or exact scheduler cancellation"]
 pub(crate) struct Pending {
-    reservation: mac::Reservation,
+    reservation: mac::Reservation<mac::Source>,
     packet: Option<HostSkb>,
 }
 
 impl Pending {
-    pub(crate) fn new(reserved: mac::Reserved<HostSkb>) -> Self {
+    pub(crate) fn new<L: Copy + Into<mac::Source>>(reserved: mac::Reserved<HostSkb, L>) -> Self {
         let (packet, reservation) = reserved.into_parts();
         Self {
-            reservation,
+            reservation: reservation.erase(),
             packet: Some(packet),
         }
     }
@@ -131,7 +143,7 @@ impl Pending {
         }
     }
 
-    pub(crate) const fn reservation(&self) -> mac::Reservation {
+    pub(crate) const fn reservation(&self) -> mac::Reservation<mac::Source> {
         self.reservation
     }
 }
@@ -160,13 +172,13 @@ pub(crate) enum RawSequence {
 
 /// Exact physical owner corresponding to the shared station link.
 pub(crate) struct StationLink<'a, K> {
-    pub(crate) shared: station::TxLink<'a, Keys<K>>,
+    pub(crate) shared: station::TxLink<'a, K>,
     pub(crate) vdev: data_vdev::Binding,
     pub(crate) peer: &'a data_peer::Owner,
     pub(crate) raw_sequence: Option<RawSequence>,
 }
 
-impl<K> StationLink<'_, K> {
+impl<K: KeyAuthority> StationLink<'_, K> {
     fn identity(&self, route: mac::Route) -> core::result::Result<Single, Failure> {
         let peer = self.peer.tx_identity(self.vdev)?;
         if self.vdev.role() != Role::Station
@@ -179,84 +191,307 @@ impl<K> StationLink<'_, K> {
         }
         Ok(peer)
     }
+}
 
-    /// Ethernet offload chooses the peer's hardware key and sequence
-    /// domain, not an arbitrary per-packet software cipher or host SN.
-    /// A clear control frame in an already-keyed peer needs the distinct
-    /// native-WiFi/firmware encapsulation exception, not an Ethernet bank.
-    fn metadata(&self, mac: mac::Publication) -> core::result::Result<TxMode, Failure> {
-        let keys = self.shared.peer.keys();
-        if keys.scope()
-            != (Scope::Pairwise {
-                peer: self.shared.peer.lifetime(),
-            })
-            || !keys.stable()
-            || keys.software_tx()
-            || keys.receive_only()
+/// Actual AP association and physical peer, sharing the same scheduler
+/// and physical submission path as station traffic.
+pub(crate) struct ApLink<'a, K, C, T> {
+    pub(crate) shared: mac::ap::Link<
+        'a,
+        K,
+        C,
+        T,
+        wireless_core::Arena<Option<core::num::NonZeroU64>>,
+        wireless_core::Arena<Option<wireless_mac80211::ap::lifecycle::ApLink<C, T>>>,
+    >,
+    pub(crate) binding: ap::Binding,
+    pub(crate) vdev: data_vdev::Binding,
+    pub(crate) peer: &'a data_peer::Owner,
+    pub(crate) raw_sequence: Option<RawSequence>,
+}
+
+impl<K: KeyAuthority, C: Borrow<Grant>, T> ApLink<'_, K, C, T> {
+    fn identity(&self, route: mac::Route<mac::ApSource>) -> core::result::Result<Single, Failure> {
+        let peer = self.peer.tx_identity(self.vdev)?;
+        let source = route.source();
+        if self.vdev.role() != Role::Ap
+            || self.vdev.link() != self.binding.inventory()
+            || self.binding.native() != self.shared.identity
+            || source.association != self.shared.peer.association()
+            || source.link != self.shared.identity
+            || self.vdev.activation().interface().wire() != source.link.interface()
+            || peer.station().generation() != self.shared.peer.lifetime()
+            || route.link().is_some()
+            || route.owner() != self.shared.peer.owner()
         {
-            return Err(dispatch::Error::PERMISSION.into());
+            return Err(dispatch::Error::STALE.into());
         }
-        if !matches!(
-            mac.aggregation(),
-            TxDisposition::Legacy | TxDisposition::Firmware
-        ) {
-            return Err(dispatch::Error::UNSUPPORTED.into());
+        Ok(peer)
+    }
+
+    fn grant<I: ProfileSource, R: PolicyProvider>(
+        &self,
+        authorities: &mut Authorities<'_, '_, '_, I, R>,
+    ) -> core::result::Result<Grant, Failure> {
+        self.vdev.validate(authorities.registry)?;
+        let link = self
+            .shared
+            .ap
+            .link(self.shared.identity)
+            .map_err(|_| dispatch::Error::STALE)?;
+        Ok(*self.binding.validate(
+            authorities.registry,
+            authorities.rf,
+            link,
+            authorities.clock.0,
+        )?)
+    }
+}
+
+/// A selected original peer may belong to either role. No conversion to
+/// a synthetic station connection, second scheduler, or physical FIFO.
+pub(crate) enum Link<'a, S, A, C, T> {
+    Station(StationLink<'a, S>),
+    Ap(ApLink<'a, A, C, T>),
+}
+
+enum Publication {
+    Station(station::Publication),
+    Ap {
+        binding: ap::Binding,
+        grant: Grant,
+        mac: mac::Publication<mac::ApSource>,
+    },
+}
+
+impl Publication {
+    fn mac(&self) -> mac::Publication<mac::Source> {
+        match self {
+            Self::Station(publication) => publication.mac().erase(),
+            Self::Ap { mac, .. } => mac.erase(),
         }
-        let mut live = (0..4).filter_map(|index| keys.epoch(index));
-        let first = live.next();
-        // Clear PAE must bypass the installed Ethernet encryption policy
-        // using the pinned firmware-directed native-WiFi exception. A
-        // normal data packet can never select this exception.
-        if mac.protection() == Protection::Clear
-            && mac.route().control()
-            && self.shared.peer.policy().ethertype == 0x888e
-        {
-            let (tid, sequence) = match (mac.route().traffic(), mac.sequence()) {
-                (Traffic::ControlPort(Some(tid)), SequenceAssignment::Device) => {
-                    if self.raw_sequence != Some(RawSequence::Device) {
-                        return Err(dispatch::Error::UNSUPPORTED.into());
-                    }
-                    (Some(tid), SequenceControl::from_wire([0; 2]))
-                }
-                (Traffic::ControlPort(Some(tid)), SequenceAssignment::Host(range))
-                    if range.count().get() == 1 =>
-                {
-                    let first = range.at(0).ok_or(Failure::Ownership)?;
-                    (
-                        Some(tid),
-                        SequenceControl::new(first, 0).ok_or(Failure::Ownership)?,
-                    )
-                }
-                (Traffic::ControlPort(None), SequenceAssignment::Other) => {
-                    let sequence = match self.raw_sequence {
-                        Some(RawSequence::Interface(sequence)) => sequence,
-                        Some(RawSequence::Device) => SequenceControl::from_wire([0; 2]),
-                        None => return Err(dispatch::Error::UNSUPPORTED.into()),
-                    };
-                    (None, sequence)
-                }
-                _ => return Err(dispatch::Error::UNSUPPORTED.into()),
-            };
-            return Ok(TxMode::ClearControl { tid, sequence });
+    }
+}
+
+impl<S: KeyAuthority, A: KeyAuthority, C: Borrow<Grant>, T> Link<'_, S, A, C, T> {
+    fn vdev(&self) -> data_vdev::Binding {
+        match self {
+            Self::Station(link) => link.vdev,
+            Self::Ap(link) => link.vdev,
         }
-        match mac.protection() {
-            Protection::Clear if first.is_none() => (),
-            Protection::Hardware(epoch) if first == Some(epoch) && live.next().is_none() => (),
-            _ => return Err(dispatch::Error::UNSUPPORTED.into()),
+    }
+
+    fn kind(&self) -> Kind {
+        match self {
+            Self::Station(_) => Kind::Station,
+            Self::Ap(_) => Kind::Ap,
         }
-        let tid = match (mac.route().traffic(), mac.sequence()) {
-            (Traffic::Data(tid) | Traffic::ControlPort(Some(tid)), SequenceAssignment::Device) => {
-                tid.get()
+    }
+
+    fn identity(&self, route: mac::Route<mac::Source>) -> core::result::Result<Single, Failure> {
+        match self {
+            Self::Station(link) => link.identity(route.station()?),
+            Self::Ap(link) => link.identity(route.ap()?),
+        }
+    }
+
+    fn metadata(
+        &self,
+        publication: mac::Publication<mac::Source>,
+    ) -> core::result::Result<TxMode, Failure> {
+        match self {
+            Self::Station(link) => tx_mode(
+                link.shared.peer.keys(),
+                link.shared.peer.lifetime(),
+                link.shared.peer.policy().ethertype,
+                link.raw_sequence,
+                publication,
+            ),
+            Self::Ap(link) => tx_mode(
+                link.shared.peer.keys(),
+                link.shared.peer.lifetime(),
+                link.shared.peer.policy().ethertype,
+                link.raw_sequence,
+                publication,
+            ),
+        }
+    }
+
+    pub(crate) fn reserve<I: ProfileSource, R: PolicyProvider>(
+        &self,
+        authorities: &mut Authorities<'_, '_, '_, I, R>,
+        queue: wireless_mac80211::tx_scheduler::QueueId,
+        estimate: fn(&HostSkb) -> u32,
+    ) -> core::result::Result<Pending, Failure> {
+        match self {
+            Self::Station(link) => {
+                self.identity(authorities.radio.selected_route(queue)?)?;
+                let mut reserved = None;
+                let _ = authorities
+                    .gate()
+                    .reserve(&link.shared, queue, estimate, &mut reserved)?;
+                Ok(Pending::new(reserved.ok_or(Failure::Ownership)?))
             }
-            (Traffic::NonQos | Traffic::ControlPort(None), SequenceAssignment::Other) => 0,
+            Self::Ap(link) => {
+                self.identity(authorities.radio.selected_route(queue)?)?;
+                link.grant(authorities)?;
+                Ok(Pending::new(
+                    authorities
+                        .radio
+                        .reserve_ap(&link.shared, queue, estimate)
+                        .map_err(station::mac_error)?,
+                ))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn prepare<I: ProfileSource, R: PolicyProvider>(
+        &self,
+        authorities: &mut Authorities<'_, '_, '_, I, R>,
+        reservation: mac::Reservation<mac::Source>,
+    ) -> core::result::Result<Publication, Failure> {
+        match self {
+            Self::Station(link) => Ok(Publication::Station(
+                authorities
+                    .gate()
+                    .prepare(&link.shared, reservation.station()?)?,
+            )),
+            Self::Ap(link) => {
+                let grant = link.grant(authorities)?;
+                let mac = authorities
+                    .radio
+                    .prepare_ap(&link.shared, reservation.ap()?)
+                    .map_err(station::mac_error)?;
+                Ok(Publication::Ap {
+                    binding: link.binding,
+                    grant,
+                    mac,
+                })
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn arm<I: ProfileSource, R: PolicyProvider>(
+        &self,
+        authorities: &mut Authorities<'_, '_, '_, I, R>,
+        publication: &Publication,
+    ) -> core::result::Result<(), Failure> {
+        match (self, publication) {
+            (Self::Station(link), Publication::Station(publication)) => {
+                authorities.gate().arm_batch(
+                    core::slice::from_ref(publication),
+                    |item| item,
+                    |_| Ok((link.shared.peer, link.shared.station)),
+                )?;
+            }
+            (
+                Self::Ap(link),
+                Publication::Ap {
+                    binding,
+                    grant,
+                    mac,
+                },
+            ) => {
+                if link.binding != *binding || !link.grant(authorities)?.extends(grant) {
+                    return Err(dispatch::Error::STALE.into());
+                }
+                authorities
+                    .radio
+                    .arm_ap_batch(
+                        core::slice::from_ref(mac),
+                        |item| *item,
+                        |_| {
+                            Ok(mac::ap::Link {
+                                ap: link.shared.ap,
+                                peer: link.shared.peer,
+                                power_save: link.shared.power_save,
+                                identity: link.shared.identity,
+                            })
+                        },
+                    )
+                    .map_err(station::mac_error)?;
+            }
+            _ => return Err(dispatch::Error::STALE.into()),
+        }
+        Ok(())
+    }
+}
+
+/// Ethernet offload uses the original hardware key and sequence owner.
+/// Both roles use the same firmware-directed clear-control exception.
+fn tx_mode<K: KeyAuthority>(
+    keys: &K,
+    peer: core::num::NonZeroU64,
+    protocol: u16,
+    raw_sequence: Option<RawSequence>,
+    mac: mac::Publication<mac::Source>,
+) -> core::result::Result<TxMode, Failure> {
+    if keys.scope() != (Scope::Pairwise { peer })
+        || !keys.available()
+        || keys.software_tx()
+        || keys.receive_only()
+    {
+        return Err(dispatch::Error::PERMISSION.into());
+    }
+    if !matches!(
+        mac.aggregation(),
+        TxDisposition::Legacy | TxDisposition::Firmware
+    ) {
+        return Err(dispatch::Error::UNSUPPORTED.into());
+    }
+    let mut live = (0..4).filter_map(|index| keys.epoch(index));
+    let first = live.next();
+    // Clear PAE must bypass the installed Ethernet encryption policy
+    // using the pinned firmware-directed native-WiFi exception. A
+    // normal data packet can never select this exception.
+    if mac.protection() == Protection::Clear && mac.route().control() && protocol == 0x888e {
+        let (tid, sequence) = match (mac.route().traffic(), mac.sequence()) {
+            (Traffic::ControlPort(Some(tid)), SequenceAssignment::Device) => {
+                if raw_sequence != Some(RawSequence::Device) {
+                    return Err(dispatch::Error::UNSUPPORTED.into());
+                }
+                (Some(tid), SequenceControl::from_wire([0; 2]))
+            }
+            (Traffic::ControlPort(Some(tid)), SequenceAssignment::Host(range))
+                if range.count().get() == 1 =>
+            {
+                let first = range.at(0).ok_or(Failure::Ownership)?;
+                (
+                    Some(tid),
+                    SequenceControl::new(first, 0).ok_or(Failure::Ownership)?,
+                )
+            }
+            (Traffic::ControlPort(None), SequenceAssignment::Other) => {
+                let sequence = match raw_sequence {
+                    Some(RawSequence::Interface(sequence)) => sequence,
+                    Some(RawSequence::Device) => SequenceControl::from_wire([0; 2]),
+                    None => return Err(dispatch::Error::UNSUPPORTED.into()),
+                };
+                (None, sequence)
+            }
             _ => return Err(dispatch::Error::UNSUPPORTED.into()),
         };
-        Ok(TxMode::Ethernet(tx_bank::Packet {
-            tid,
-            checksums: Checksums::default(),
-            raw_encryption: None,
-        }))
+        return Ok(TxMode::ClearControl { tid, sequence });
     }
+    match mac.protection() {
+        Protection::Clear if first.is_none() => (),
+        Protection::Hardware(epoch) if first == Some(epoch) && live.next().is_none() => (),
+        _ => return Err(dispatch::Error::UNSUPPORTED.into()),
+    }
+    let tid = match (mac.route().traffic(), mac.sequence()) {
+        (Traffic::Data(tid) | Traffic::ControlPort(Some(tid)), SequenceAssignment::Device) => {
+            tid.get()
+        }
+        (Traffic::NonQos | Traffic::ControlPort(None), SequenceAssignment::Other) => 0,
+        _ => return Err(dispatch::Error::UNSUPPORTED.into()),
+    };
+    Ok(TxMode::Ethernet(tx_bank::Packet {
+        tid,
+        checksums: Checksums::default(),
+        raw_encryption: None,
+    }))
 }
 
 /// Scope the original common gate through the actual TCL doorbell. The
@@ -272,20 +507,12 @@ impl<'i, 'r, I: ProfileSource, R: PolicyProvider> Authorities<'_, 'i, 'r, I, R> 
     fn gate(&mut self) -> native_station_tx::Gate<'_, 'i, 'r, I, R> {
         station::Gate::new(self.registry, self.rf, self.radio, self.clock)
     }
-    #[inline(never)]
-    fn prepare<K>(
-        &mut self,
-        link: &station::TxLink<'_, Keys<K>>,
-        reservation: mac::Reservation,
-    ) -> core::result::Result<station::Publication, dispatch::Error> {
-        self.gate().prepare(link, reservation)
-    }
 }
 
 /// Qualification survives DMA staging and revalidation without recomputing
 /// identity from a reused firmware peer or descriptor index.
 struct Plan {
-    reservation: mac::Reservation,
+    reservation: mac::Reservation<mac::Source>,
     vdev: data_vdev::Binding,
     peer: Single,
     route: tx_bank::Route,
@@ -297,7 +524,7 @@ struct Plan {
 #[must_use = "publish or return the original mapped owner and receipt"]
 pub(crate) struct Staged<P: htc::Protocol> {
     physical: Arc<datapath::RadioOf<P>>,
-    publication: Option<station::Publication>,
+    publication: Option<Publication>,
     plan: Option<Plan>,
     packet: Option<tx_skb::Prepared<P::Metadata>>,
     returned: Option<HostSkb>,
@@ -332,17 +559,24 @@ where
 
     /// Plan only under the shared control gate. No DMA ownership changes.
     #[inline(never)]
-    pub(crate) fn plan<I: ProfileSource, R: PolicyProvider, K>(
+    pub(crate) fn plan<
+        I: ProfileSource,
+        R: PolicyProvider,
+        S: KeyAuthority,
+        A: KeyAuthority,
+        C: Borrow<Grant>,
+        T,
+    >(
         &mut self,
         controller: &htc::Controller<P>,
         authorities: &mut Authorities<'_, '_, '_, I, R>,
-        link: &StationLink<'_, K>,
+        link: &Link<'_, S, A, C, T>,
         pending: &Pending,
     ) -> core::result::Result<(), Failure> {
         if !self.idle() {
             return Err(Failure::Ownership);
         }
-        self.prepare_shared(authorities, link, pending.reservation)?;
+        self.publication = Some(link.prepare(authorities, pending.reservation)?);
         if let Err(error) = self.qualify(controller, link, pending.reservation) {
             self.publication = None;
             return Err(error);
@@ -351,11 +585,18 @@ where
     }
 
     /// Map outside the shared gate, retaining the original admission lease.
-    pub(crate) fn stage(&mut self, slot: &mut Option<Pending>) -> core::result::Result<(), Failure> {
+    pub(crate) fn stage(
+        &mut self,
+        slot: &mut Option<Pending>,
+    ) -> core::result::Result<(), Failure> {
         let pending = slot.as_mut().ok_or(Failure::Ownership)?;
         let plan = self.plan.as_ref().ok_or(Failure::Ownership)?;
-        if pending.reservation != plan.reservation || self.packet.is_some()
-            || self.armed || self.visible || self.returned.is_some() {
+        if pending.reservation != plan.reservation
+            || self.packet.is_some()
+            || self.armed
+            || self.visible
+            || self.returned.is_some()
+        {
             return Err(Failure::Ownership);
         }
         match Self::map(
@@ -378,13 +619,25 @@ where
         }
     }
 
-    pub(crate) fn route(&self) -> core::result::Result<mac::Route, Failure> {
-        Ok(self.plan.as_ref().ok_or(Failure::Ownership)?.reservation.route())
+    pub(crate) fn route(&self) -> core::result::Result<mac::Route<mac::Source>, Failure> {
+        Ok(self
+            .plan
+            .as_ref()
+            .ok_or(Failure::Ownership)?
+            .reservation
+            .route())
     }
 
     pub(crate) fn cancel_plan(&mut self, pending: &Pending) -> core::result::Result<(), Failure> {
-        if self.packet.is_some() || self.armed || self.visible || self.returned.is_some()
-            || self.plan.as_ref().is_some_and(|p| p.reservation != pending.reservation) {
+        if self.packet.is_some()
+            || self.armed
+            || self.visible
+            || self.returned.is_some()
+            || self
+                .plan
+                .as_ref()
+                .is_some_and(|p| p.reservation != pending.reservation)
+        {
             return Err(Failure::Ownership);
         }
         self.plan = None;
@@ -402,46 +655,39 @@ where
             if !packet.is_private() || self.returned.is_some() {
                 return Err(Failure::Ownership);
             }
-            let (skb, _) = self.packet.take().ok_or(Failure::Ownership)?
-                .cancel().ok_or(Failure::Ownership)?;
+            let (skb, _) = self
+                .packet
+                .take()
+                .ok_or(Failure::Ownership)?
+                .cancel()
+                .ok_or(Failure::Ownership)?;
             self.returned = Some(skb);
         }
         Ok(())
     }
 
     #[inline(never)]
-    fn prepare_shared<I: ProfileSource, R: PolicyProvider, K>(
-        &mut self,
-        authorities: &mut Authorities<'_, '_, '_, I, R>,
-        link: &StationLink<'_, K>,
-        reservation: mac::Reservation,
-    ) -> core::result::Result<(), Failure> {
-        self.publication = Some(authorities.prepare(&link.shared, reservation)?);
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn qualify<K>(
+    fn qualify<S: KeyAuthority, A: KeyAuthority, C: Borrow<Grant>, T>(
         &mut self,
         controller: &htc::Controller<P>,
-        link: &StationLink<'_, K>,
-        reservation: mac::Reservation,
+        link: &Link<'_, S, A, C, T>,
+        reservation: mac::Reservation<mac::Source>,
     ) -> core::result::Result<(), Failure> {
         let publication = self.publication.as_ref().ok_or(Failure::Ownership)?.mac();
         let peer = link.identity(publication.route())?;
         let metadata = link.metadata(publication)?;
-        let route = controller.tx_route(link.vdev.target(), peer.link())?;
+        let route = controller.tx_route(link.vdev().target(), peer.link())?;
         let config = route.config();
-        if config.kind() != Kind::Station
+        if config.kind() != link.kind()
             || config.format() != DataFormat::Ethernet
-            || config.address() != link.vdev.address()
+            || config.address() != link.vdev().address()
             || self.physical.boot() != config.target().radio.boot
         {
             return Err(dispatch::Error::STALE.into());
         }
         self.plan = Some(Plan {
             reservation,
-            vdev: link.vdev,
+            vdev: link.vdev(),
             peer,
             route,
             metadata,
@@ -453,7 +699,7 @@ where
     fn map(
         physical: &datapath::RadioOf<P>,
         pending: &mut Pending,
-        publication: mac::Publication,
+        publication: mac::Publication<mac::Source>,
         route: tx_bank::Route,
         metadata: TxMode,
     ) -> Result<tx_skb::Prepared<P::Metadata>> {
@@ -475,11 +721,18 @@ where
     /// On any error, call return_unpublished. If it rejects, retain this
     /// owner and trigger the actual group recovery path. Never retry a
     /// potentially visible descriptor or roll back its shared credit.
-    pub(crate) fn publish<I: ProfileSource, R: PolicyProvider, K>(
+    pub(crate) fn publish<
+        I: ProfileSource,
+        R: PolicyProvider,
+        S: KeyAuthority,
+        A: KeyAuthority,
+        C: Borrow<Grant>,
+        T,
+    >(
         &mut self,
         controller: &htc::Controller<P>,
         authorities: &mut Authorities<'_, '_, '_, I, R>,
-        link: &StationLink<'_, K>,
+        link: &Link<'_, S, A, C, T>,
         rings: &[u8],
     ) -> core::result::Result<Identity, Failure> {
         if rings.is_empty() {
@@ -491,17 +744,13 @@ where
         let packet = self.packet.as_mut().ok_or(Failure::Ownership)?;
         let plan = self.plan.as_ref().ok_or(Failure::Ownership)?;
         let publication = self.publication.as_ref().ok_or(Failure::Ownership)?;
-        if link.vdev != plan.vdev || link.identity(publication.route())? != plan.peer {
+        if link.vdev() != plan.vdev || link.identity(publication.mac().route())? != plan.peer {
             return Err(dispatch::Error::STALE.into());
         }
         if link.metadata(publication.mac())? != plan.metadata {
             return Err(dispatch::Error::STALE.into());
         }
-        authorities.gate().arm_batch(
-            core::slice::from_ref(publication),
-            |item| item,
-            |_| Ok((link.shared.peer, link.shared.station)),
-        )?;
+        link.arm(authorities, publication)?;
         self.armed = true;
         let result = controller.with_tx_route(packet.route(), || {
             for &ring in rings {

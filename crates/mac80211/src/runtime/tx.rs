@@ -632,6 +632,32 @@ impl<L: Copy + Into<Source>> Reservation<L> {
     }
 }
 
+impl Reservation<Source> {
+    /// Recover the original station receipt; reject a foreign AP owner.
+    ///
+    /// # Errors
+    /// The reservation belongs to an AP association.
+    pub fn station(self) -> Result<Reservation, Error> {
+        Ok(Reservation {
+            route: self.route.station()?,
+            intent: self.intent,
+            ticket: self.ticket,
+        })
+    }
+
+    /// Recover the original AP receipt; reject a foreign station owner.
+    ///
+    /// # Errors
+    /// The reservation belongs to a station association.
+    pub fn ap(self) -> Result<Reservation<ApSource>, Error> {
+        Ok(Reservation {
+            route: self.route.ap()?,
+            intent: self.intent,
+            ticket: self.ticket,
+        })
+    }
+}
+
 /// Selected packet removed from the software queue, but not published.
 #[derive(Debug)]
 #[must_use = "stage the original packet or cancel its exact reservation"]

@@ -59,7 +59,7 @@ impl Binding {
         self.physical
     }
 
-    fn validate<P: ProfileSource>(&self, registry: &Registry<'_, P>) -> Result {
+    pub(crate) fn validate<P: ProfileSource>(&self, registry: &Registry<'_, P>) -> Result {
         let interface = self.activation.interface();
         let view = registry
             .resolve(

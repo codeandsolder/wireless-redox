@@ -78,7 +78,10 @@ use super::{host_skb::HostSkb, wave7_datapath as wave, wireless_core};
 type Profile = wireless_cfg80211::inventory::Profile<'static>;
 type Policy = wireless_cfg80211::regulatory::Policy<'static>;
 type Authorities<'a, 'i, 'r> = wave::Authorities<'a, 'i, 'r, Profile, Policy>;
-type Link<'a> = wave::StationLink<'a, [u8; 16]>;
+type StationKeys = wireless_mac80211::rx_security::Keys<[u8; 16]>;
+type ApKeys = wireless_mac80211::runtime::tx::key::HardwareKeys;
+type Link<'a> = wave::Link<'a, StationKeys, ApKeys, KBox<wireless_cfg80211::regulatory::Grant>, ()>;
+type StationLink<'a> = wave::StationLink<'a, StationKeys>;
 type Staged = wave::Staged<WaveProtocol>;
 #[used]
 static WAVE_NEW: fn(
@@ -191,26 +194,14 @@ static WAVE_ENQUEUE: fn(
         wireless_cfg80211::endpoint::Activation<wireless_cfg80211::inventory::Activation>,
         wireless_cfg80211::endpoint::Activation<wireless_cfg80211::inventory::Activation>,
     ),
-    &wireless_mac80211::runtime::tx::queues::LinkQueues<
-        wireless_core::Arena<Option<wireless_mac80211::runtime::tx::Route>>,
-    >,
+    wave::producer::Queues<'_>,
     wireless_mac80211::tx_scheduler::Wmm,
     Option<wireless_mac80211::tx_scheduler::QosMap<'_>>,
     HostSkb,
-) -> super::netdev::Submission = wave::producer::enqueue;
-
-fn link_copy<'a>(link: &Link<'a>) -> Link<'a> {
-    wave::StationLink {
-        shared: wireless_cfg80211::runtime::station::TxLink {
-            binding: link.shared.binding,
-            peer: link.shared.peer,
-            station: link.shared.station,
-        },
-        vdev: link.vdev,
-        peer: link.peer,
-        raw_sequence: link.raw_sequence,
-    }
-}
+) -> core::result::Result<
+    (),
+    wireless_cfg80211::runtime::station::Rejected<HostSkb>,
+> = wave::producer::enqueue;
 
 #[used]
 static WAVE_PICK: fn(
@@ -218,14 +209,12 @@ static WAVE_PICK: fn(
     &mut Staged,
     &htc::Controller<WaveProtocol>,
     &mut Authorities<'_, '_, '_>,
-    &Link<'_>,
+    Link<'_>,
     wireless_mac80211::tx_scheduler::Ac,
     fn(&HostSkb) -> u32,
 ) -> core::result::Result<wave::producer::Step, wave::Failure> =
     |cursor, staged, controller, authorities, link, ac, estimate| {
-        cursor.pick(staged, controller, authorities, ac, estimate, |_| {
-            Ok(link_copy(link))
-        })
+        cursor.pick(staged, controller, authorities, ac, estimate, |_| Ok(link))
     };
 
 #[used]
@@ -240,14 +229,12 @@ static WAVE_CURSOR_PUBLISH: fn(
     &mut Staged,
     &htc::Controller<WaveProtocol>,
     &mut Authorities<'_, '_, '_>,
-    &Link<'_>,
+    Link<'_>,
     wireless_mac80211::tx_scheduler::Ac,
     &[u8],
 ) -> core::result::Result<wave::producer::Step, wave::Failure> =
     |cursor, staged, controller, authorities, link, ac, rings| {
-        cursor.publish(staged, controller, authorities, ac, rings, |_| {
-            Ok(link_copy(link))
-        })
+        cursor.publish(staged, controller, authorities, ac, rings, |_| Ok(link))
     };
 
 #[used]
@@ -287,7 +274,7 @@ static WAVE_CLOSE: fn(
 #[used]
 static WAVE_CONTROL_ENQUEUE: fn(
     &mut Authorities<'_, '_, '_>,
-    &Link<'_>,
+    &StationLink<'_>,
     wireless_cfg80211::dispatch::Target,
     wireless_cfg80211::dispatch::operations::ControlFrame<'_>,
     &wireless_cfg80211::runtime::control_port::Transmit<'_>,
