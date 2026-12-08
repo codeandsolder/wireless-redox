@@ -3102,103 +3102,73 @@ impl Transport {
         if binding.rx_pipe != pipe {
             return Err(Error::WrongPipe);
         }
-        let message =
-            if frame.payload.is_empty() {
-                Inbound::Credits
-            } else if endpoint == Endpoint::CONTROL {
-                return self.receive_control(frame.payload, frame.trailer);
-            } else {
-                if binding.service == Service::HTT && frame.payload.first() == Some(&0) {
-                    self.accept_htt_version(Some(endpoint), frame.payload, Some(frame.trailer))?;
-                    return Ok(Inbound::Service {
-                        endpoint,
-                        service: binding.service,
-                        payload: frame.payload,
-                        poll_tx_pipe: binding.tx_pipe,
-                    });
-                }
-                if WMI_SERVICES.contains(&binding.service)
-                    && frame.payload.first_chunk::<4>().is_some_and(|header| {
-                        wmi_startup::is_discovery(wmi::Header::from_wire(*header).id)
-                    })
-                {
-                    self.accept_discovery(endpoint, frame.payload, frame.trailer)?;
-                    return Ok(Inbound::Service {
-                        endpoint,
-                        service: binding.service,
-                        payload: frame.payload,
-                        poll_tx_pipe: binding.tx_pipe,
-                    });
-                }
-                if WMI_SERVICES.contains(&binding.service)
-                    && frame.payload.first_chunk::<4>().is_some_and(|header| {
-                        wmi::Header::from_wire(*header).id == wmi::MessageId::READY
-                    })
-                {
-                    self.accept_wmi_ready(endpoint, frame.payload, frame.trailer)?;
-                    return Ok(Inbound::Service {
-                        endpoint,
-                        service: binding.service,
-                        payload: frame.payload,
-                        poll_tx_pipe: binding.tx_pipe,
-                    });
-                }
-                if WMI_SERVICES.contains(&binding.service)
-                    && let Some(header) = frame.payload.first_chunk::<4>()
-                {
-                    match wmi::Header::from_wire(*header).id {
-                        wmi::MessageId::REG_CHAN_LIST_EXT => {
-                            return self.accept_regulatory(binding, frame);
-                        }
-                        wmi::MessageId::RADAR_DETECTED => {
-                            return self.accept_radar(endpoint, binding, frame);
-                        }
-                        wmi::MessageId::SCAN => return self.accept_scan(endpoint, binding, frame),
-                        wmi::MessageId::INSTALL_KEY_COMPLETE => {
-                            return self.accept_key(endpoint, binding, frame);
-                        }
-                        wmi::MessageId::BEACON_TX_STATUS => {
-                            return self.accept_beacon_status(endpoint, binding, frame);
-                        }
-                        wmi::MessageId::MGMT_RX | wmi::MessageId::MGMT_TX_COMPLETE => {
-                            return self.accept_management(endpoint, binding, frame);
-                        }
-                        _ => {}
+        if frame.payload.is_empty() {
+            self.apply_credits(frame.trailer)?;
+            return Ok(Inbound::Credits);
+        }
+        if endpoint == Endpoint::CONTROL {
+            return self.receive_control(frame.payload, frame.trailer);
+        }
+        let service = Inbound::Service {
+            endpoint,
+            service: binding.service,
+            payload: frame.payload,
+            poll_tx_pipe: binding.tx_pipe,
+        };
+        if binding.service == Service::HTT {
+            if frame.payload.first() == Some(&0) {
+                self.accept_htt_version(Some(endpoint), frame.payload, Some(frame.trailer))?;
+                return Ok(service);
+            }
+            if let Some(event) = Self::htt_peer_event(frame.payload)? {
+                self.apply_credits(frame.trailer)?;
+                return self.accept_peer(peers, event, Some(binding.tx_pipe));
+            }
+        } else if let Some(header) = frame.payload.first_chunk::<4>() {
+            let id = wmi::Header::from_wire(*header).id;
+            if WMI_SERVICES.contains(&binding.service) {
+                match id {
+                    id if wmi_startup::is_discovery(id) => {
+                        self.accept_discovery(endpoint, frame.payload, frame.trailer)?;
+                        return Ok(service);
                     }
-                }
-                if binding.service.credit_flow()
-                    && frame.payload.first_chunk::<4>().is_some_and(|header| {
-                        wmi_vdev::is_event(wmi::Header::from_wire(*header).id)
-                    })
-                {
-                    self.apply_credits(frame.trailer)?;
-                    let receipt = self.accept_vdev(endpoint, frame.payload)?;
-                    return Ok(Inbound::Vdev {
-                        receipt,
-                        poll_tx_pipe: binding.tx_pipe,
-                    });
-                }
-                if binding.service == Service::HTT {
-                    if let Some(event) = Self::htt_peer_event(frame.payload)? {
-                        self.apply_credits(frame.trailer)?;
-                        return self.accept_peer(peers, event, Some(binding.tx_pipe));
+                    wmi::MessageId::READY => {
+                        self.accept_wmi_ready(endpoint, frame.payload, frame.trailer)?;
+                        return Ok(service);
                     }
-                } else if WMI_SERVICES.contains(&binding.service)
-                    && frame.payload.first_chunk::<4>().is_some_and(|header| {
-                        wmi_peer::is_event(wmi::Header::from_wire(*header).id)
-                    })
-                {
-                    return self.accept_wmi_peer(endpoint, binding, frame, peers);
+                    wmi::MessageId::REG_CHAN_LIST_EXT => {
+                        return self.accept_regulatory(binding, frame);
+                    }
+                    wmi::MessageId::RADAR_DETECTED => {
+                        return self.accept_radar(endpoint, binding, frame);
+                    }
+                    wmi::MessageId::SCAN => return self.accept_scan(endpoint, binding, frame),
+                    wmi::MessageId::INSTALL_KEY_COMPLETE => {
+                        return self.accept_key(endpoint, binding, frame);
+                    }
+                    wmi::MessageId::BEACON_TX_STATUS => {
+                        return self.accept_beacon_status(endpoint, binding, frame);
+                    }
+                    wmi::MessageId::MGMT_RX | wmi::MessageId::MGMT_TX_COMPLETE => {
+                        return self.accept_management(endpoint, binding, frame);
+                    }
+                    _ => {}
                 }
-                Inbound::Service {
-                    endpoint,
-                    service: binding.service,
-                    payload: frame.payload,
+            }
+            if binding.service.credit_flow() && wmi_vdev::is_event(id) {
+                self.apply_credits(frame.trailer)?;
+                let receipt = self.accept_vdev(endpoint, frame.payload)?;
+                return Ok(Inbound::Vdev {
+                    receipt,
                     poll_tx_pipe: binding.tx_pipe,
-                }
-            };
+                });
+            }
+            if WMI_SERVICES.contains(&binding.service) && wmi_peer::is_event(id) {
+                return self.accept_wmi_peer(endpoint, binding, frame, peers);
+            }
+        }
         self.apply_credits(frame.trailer)?;
-        Ok(message)
+        Ok(service)
     }
 
     fn accept_regulatory<'a>(
