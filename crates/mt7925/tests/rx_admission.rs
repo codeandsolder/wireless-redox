@@ -1096,6 +1096,7 @@ fn live_peer_orders_two_links_and_revalidates_each_released_revision() -> Result
     );
     assert!(owner.disable_lane(ticket).is_err());
     check(owner.disable_lane(expired))?;
+    assert_eq!(owner.retired_lane(ba.tid()), Some(expired));
     let seventh_frame = capture_for(&mut owner, &packets[6], first.station)?;
     owner.receive(
         seventh_frame,
@@ -1106,6 +1107,13 @@ fn live_peer_orders_two_links_and_revalidates_each_released_revision() -> Result
     assert_eq!(releases.delivered, [1, 2, 4, 6, 7]);
     assert_eq!(releases.errors, []);
     assert_eq!(releases.discarded, []);
+    // The original timeout response is no longer authorized after a new
+    // agreement, even when the parameters are identical.
+    let next = check(owner.close_lane(ba.tid(), drop))?;
+    assert_eq!(owner.retired_lane(ba.tid()), None);
+    check(owner.install_lane(next, lane(first.peer, ba, inactive + 3)?, inactive + 3))?;
+    assert_eq!(owner.active_agreement(ba.tid()), Some((next, ba)));
+    assert_ne!(next, expired);
     Ok(())
 }
 
@@ -1191,6 +1199,7 @@ fn stale_ba_tickets_and_bar_cannot_release_new_association_state() -> Result<(),
         .err()
         .ok_or("stale ticket accepted")?;
     check(owner.install_lane(next, proposed, 0))?;
+    assert_eq!(owner.active_agreement(ba.tid()), Some((next, ba)));
     let mut releases = Releases::default();
     let first = capture_for(&mut owner, &a, link.station)?;
     owner.receive(first, 1, |_| true, |event| releases.emit(event));
@@ -1211,7 +1220,12 @@ fn stale_ba_tickets_and_bar_cannot_release_new_association_state() -> Result<(),
     assert_eq!(releases.delivered, [1, 3]);
     let replacement = check(owner.close_lane(ba.tid(), drop))?;
     assert!(owner.disable_lane(next).is_err());
-    check(owner.disable_lane(replacement))?;
+    assert!(owner.active_agreement(ba.tid()).is_none());
+    check(owner.install_lane(replacement, lane(link.peer, ba, 5)?, 5))?;
+    assert_eq!(owner.active_agreement(ba.tid()), Some((replacement, ba)));
+    assert_ne!(next, replacement);
+    let final_ticket = check(owner.close_lane(ba.tid(), drop))?;
+    check(owner.disable_lane(final_ticket))?;
     assert_eq!(releases.errors, []);
     Ok(())
 }
@@ -1252,5 +1266,44 @@ fn translated_delivery_uses_negotiated_control_port() -> Result<(), String> {
         }
     }
     assert_eq!(floor(&tables, identity)?, Some(pn(2)?));
+    Ok(())
+}
+
+#[test]
+fn first_key_lease_blocks_capture_without_changing_live_link_revision() -> Result<(), String> {
+    let mut owner = peer_owner(LINK.peer, Box::new(Keys::new(SCOPE, false)))?;
+    let first = attach(&mut owner, LINK)?;
+    let second = attach(&mut owner, second_link()?)?;
+    let mut lease = check(owner.take_initial_key(SCOPE))?;
+    assert!(lease.initial());
+    assert!(owner.with_link(first.station, |_, _, _| ()).is_none());
+    assert!(owner.with_link(second.station, |_, _, _| ()).is_none());
+    let identity = install(lease.keys(), Algorithm::Ccmp128, 0)?;
+    check(owner.restore_key(lease))?;
+    assert_eq!(
+        owner.with_link(first.station, |link, _, tables| (
+            link,
+            tables.get(SCOPE).ok().and_then(|keys| keys.live(0))
+        )),
+        Some((first, Some(identity)))
+    );
+    assert!(owner.take_initial_key(SCOPE).is_err());
+    let group = Scope::Group {
+        peer: first.peer,
+        link: first.lifetime,
+    };
+    let mut group_lease = check(owner.take_initial_key(group))?;
+    assert!(owner.with_link(first.station, |_, _, _| ()).is_none());
+    assert!(owner.with_link(second.station, |_, _, _| ()).is_some());
+    let group_identity = install(group_lease.keys(), Algorithm::Ccmp128, 1)?;
+    check(owner.restore_key(group_lease))?;
+    assert_eq!(
+        owner.with_link(first.station, |link, _, tables| (
+            link,
+            tables.get(group).ok().and_then(|keys| keys.live(1))
+        )),
+        Some((first, Some(group_identity)))
+    );
+    assert!(owner.take_initial_key(group).is_err());
     Ok(())
 }

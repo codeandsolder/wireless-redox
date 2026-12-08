@@ -30,6 +30,7 @@ use super::{
         pump::{self, Clock},
         terminal,
     },
+    mt7925_runtime_control::keys as station_keys,
     mt7925_wiphy::{Channels, Published},
     native_netdev,
     netdev::Endpoint,
@@ -468,11 +469,13 @@ where
 {
     Create(CreateWork<P, I, F, G, S>),
     ControlPort(ControlWork<P, I, F, G, S>),
+    Key(station_keys::Work<P, I, F, G, S>),
 }
 
 pub(crate) enum Completion {
     Created(InterfaceId, DResult<()>),
     ControlPort(DResult<Response>),
+    Key(station_keys::Completion),
 }
 
 impl<P, I, F, G, S> Execute for Work<P, I, F, G, S>
@@ -488,6 +491,7 @@ where
         match self {
             Self::Create(work) => work.run(publisher),
             Self::ControlPort(work) => Completion::ControlPort(work.execute()),
+            Self::Key(work) => Completion::Key(work.execute()),
         }
     }
 }
@@ -516,6 +520,18 @@ where
             u::NL80211_CMD_TRIGGER_SCAN | u::NL80211_CMD_ABORT_SCAN | u::NL80211_CMD_GET_SCAN
         ) {
             return self.scan.is_some();
+        }
+        if matches!(
+            command,
+            u::NL80211_CMD_GET_KEY | u::NL80211_CMD_NEW_KEY | u::NL80211_CMD_DEL_KEY
+        ) {
+            return self
+                .configuration
+                .limits
+                .ciphers
+                .iter()
+                .copied()
+                .any(station_keys::supported_cipher);
         }
         matches!(
             command,
@@ -652,6 +668,17 @@ where
                     .abort(target)?;
                 Ok(Accepted::Respond(Response::Ack))
             }
+            Operation::Key(key) if key.index <= 7 => {
+                let action = station_keys::Action::prepare(key)?;
+                let route = self.data.reserve_key(registry, key)?;
+                Ok(Accepted::Execute(Work::Key(station_keys::Work {
+                    port: self.port.clone(),
+                    core: binding.core.clone(),
+                    project: binding.project,
+                    route,
+                    action,
+                })))
+            }
             Operation::ControlPort(..) => Ok(Accepted::Execute(Work::ControlPort(
                 Pump::reserve_control(&binding.pump, &self.data, registry, request)?,
             ))),
@@ -675,6 +702,10 @@ where
                 ))
             }
             Completion::ControlPort(result) => result,
+            Completion::Key(completed) => {
+                let view = self.data.finish_key(registry, completed.route)?;
+                completed.response(view, output)
+            }
         }
     }
 

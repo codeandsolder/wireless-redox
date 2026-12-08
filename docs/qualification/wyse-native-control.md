@@ -1,0 +1,325 @@
+# Wyse native MT7925 control path (#360)
+
+## Management RX ownership
+
+The #266 foundation (published at 182f06d) retains the original MLME,
+connection BSS hold, exact management TX ticket/physical PID and deadline
+service. #360 extends those owners; it must not allocate a parallel SME.
+
+The receive adapter now captures the station and parent activation, original
+link admission revision, normalized header, channel and (for authenticated
+hardware plaintext) the actual installed key programming epoch and RX PN.
+The source is resolved under the native association delivery gate before the
+ring may reuse its descriptor. An unqualified non-data callback is
+discovery/monitor input only, not a way to resolve a new station for an old
+packet.
+
+The reference MT7925 RX descriptor handling
+(drivers/net/wireless/mediatek/mt76/mt7925/mac.c in the qualified kernel
+source) sets DECRYPTED, IV_STRIPPED, MMIC_STRIPPED and MIC_STRIPPED together
+after successful cipher processing. ICV/MIC errors are not authenticated
+ingress. Group 1 supplies the PN for supported CCMP and GCMP ciphers.
+The Rust driver uses its existing cipher selector and exact original RX
+key table; it rejects incompatible restored IV, direction/address class,
+wrong transmitter/BSSID/receiver, missing PN, FCS/ICV/TKIP-MIC errors,
+hardware cipher mismatch and unavailable key programming epoch. It does
+not infer BIP or FILS authentication from a generic decrypted flag.
+
+The shared PMF hardware-plaintext path applies the same protected body
+classification as software AEAD and commits only the management replay
+domain after checking the exact captured key epoch. No data replay floor
+is reset. The final MLME binding requires the matching management proof
+and exact PN, not just a protected bit. The caller must revalidate the
+original source under the native delivery gate and supply the actual
+connection's negotiated policy and operating channel.
+
+ManagementPacket detaches the existing normalized skb fragments into
+owned metadata. The native callback receives that owner, not a borrowed
+ring view. DeferredRx is a preallocated bounded FIFO with an explicit
+seal/join boundary: it rejects overload or closure by returning the
+original packet, calls the control sink outside the queue mutex, and
+drains queued owners before the worker joins. The contiguous path borrows
+original payload bytes; a scattered frame is linearized only in the
+sleepable control worker.
+
+## Current qualification
+
+- Shared PMF: 9 tests passed.
+- MT7925 management RX/TX: 8 tests passed, including all five modern
+  hardware cipher selector values, missing descriptor evidence, wrong
+  channel/header, invalid plaintext, replay, and reprogramming the same
+  key without losing independent replay floors.
+- Strict all-target/all-feature Clippy passed for wireless-mac80211 and
+  wireless-mt7925 with the managed sccache wrapper.
+- Real cfg80211-free ARM64 MT7925 diagnostic module linked; adapter,
+  MT7925 and shared MAC maximum stack frames 2016, 1072 and 1744 bytes
+  respectively, below the 2048-byte qualification limit.
+- The diagnostic instantiates the detached owner and DeferredRx allocation,
+  enqueue and join signatures. This is compile qualification, not a
+  registered production device or runtime hardware proof.
+
+## Integration boundary
+
+Concrete Host (#359) must bind and own the management inbox, arrange
+negotiated PMF policy and host BIP/crypto owners, and call the existing
+association revalidation and Datapath::receive_management bridge.
+Management effects execute outside native and shared owner locks and use
+the existing management transport and deadline service. Join the worker
+and all event producers before per-WCID retirement/reuse. The complete
+scan/MLME/key/event fence remains #360; physical binding and traffic
+qualification are subsequent issues. No synthetic feature capability,
+device registration, firmware acknowledgment or physical fence is used.
+
+## Joined management ingress and ordered publication
+
+- The retained per-link integrity owner uses the original synchronous kernel
+  AES-CMAC/GMAC transform and shared BIP replay table. IGTK/BIGTK are host RX
+  keys, not firmware data keys. Install/remove correlate the native source
+  and exact key identity. The receive capture snapshots the key programming
+  revisions; scope-wide key reprogramming invalidates queued old frames.
+- The accepted connection owns the original MFP preference and one selected
+  PMF/beacon policy, qualified by the caller against the retained BSS and
+  complete association request. Required/optional MFP cannot publish
+  association TX without that selection. Pairwise protection history remains
+  sticky through key removal, failed rekey and uncertain programming.
+- Ingress::route consumes the original ManagementPacket, enters the original
+  association delivery gate, then shared Core, validates the exact connection,
+  station/link revision, channel and policy, and only then authenticates and
+  commits replay in the native key table. The returned Routed owner retains
+  the original header/body and MLME effect (without the BIP MMIE); Rejected
+  retains the exact packet and admission error for reportable PMF notices.
+  Neither executes firmware nor publishes notices inside the locks.
+- The pre-existing TX producer ordering was inverted relative to native RX.
+  Both scheduled data and management doorbells now acquire Port, station
+  operation, association delivery gate, then Core. The scoped TxPublication
+  receipt only borrows native state/registry at validation and doorbell,
+  and cannot escape its gates. Pairwise checkout/rejoin uses the same scoped
+  association producer rather than reacquiring the gate under Core.
+- Full concrete Host integration must call the ingress bridge and qualify
+  management policy before association RX / TX. Authentication RX uses the
+  original subtype and may proceed before selection on an unassociated
+  station. The association view remains inspectable before selection;
+  ManagementTransport::qualify_management joins the negotiated policy
+  before encoding and reservation, without a circular prerequisite.
+  Execute retained effects and reportable notices after leaving the gates.
+  Physical MLME, scan and per-WCID fencing still require actual MCU receipts
+  and producer joins, not synthetic completions.
+
+Qualification: 27 cfg80211 dispatch, 9 shared PMF and 10 MT7925 management
+tests pass. Actual cfg80211-free ARM64 MT7925 module links/modposts with the
+joined ingress and ordered producer instantiated; maximum stack frames
+2016/1072/1744 bytes (adapter/MT7925/shared MAC, limit 2048). This does not
+constitute on-device qualification or a runtime lockdep result.
+
+## PMF rejection notification delivery
+
+The original interface owns one NoticeGate and at most one retained PMF
+notification receipt. The gate resets on actual connection/roam/retirement
+results. Ingress::report_rejection consumes a rejected original
+ManagementPacket, selects only pmf::Notice::from_rejection results, checks
+the exact retained management Binding and namespace twice (destination
+selection and event reservation), applies the existing nl80211 encoder/rate
+gate, and sends outside Core and native gates. Closing the interface revokes
+new admission but cannot retire the connection/interface while its original
+notification is outstanding. Ingress::join_notices completes the retained
+Core event receipt without resending; the host joins after sealing the RX
+inbox. Transport failure is not an MLME admission or retry.
+
+Actual cfg80211-free ARM64 probe instantiates publication and terminal join,
+max adapter stack 2016 bytes / 2048. This is compile qualification; real
+multicast against the physical frontend still requires native deployment.
+
+## Bound management RX service
+
+runtime_control::service::Service allocates the existing DeferredRx inbox
+and its one control worker before native boot. Host clones the original
+handle into its callback owner, and binds the actual private WiphyId,
+physical Port, shared Core, projector, publisher and two topology scratch
+spans before PHY publication. The receive callback only enqueues the
+original detached packet; on overload or closure it gets the packet back.
+
+The worker acquires Port, association delivery gate and Core in order to
+authenticate and advance the original MLME; it releases Port before
+publishing reportable rejection notices. The actual Host's Effects
+executor receives the complete Routed original frame after all service,
+native and Core locks are dropped. No second queue, key lookup or
+management state machine is allocated. Host must execute/retire accepted
+effects and join them before native connection retirement. close_join seals
+the existing inbox, joins its callbacks and any retained notification
+receipt, and breaks the temporary Port ownership cycle before native
+retirement. Partial binding/closure remains retryable.
+
+The probe instantiates allocation, private binding, enqueue, actual worker
+routing and close_join on the concrete composite/PCI types. ARM64 cfg80211-
+free Kbuild/modpost passed, stack maxima 2016/1072/1744 B, limit 2048.
+Focused regression: 27 dispatch, 5 MLME replies, 14 production router,
+9 PMF, 10 MT7925 management tests; strict affected Clippy passed.
+
+## Host integrity key commands
+
+The native Device now reserves original checked NEW_KEY, DEL_KEY and
+GET_KEY operations for station RX IGTK/BIGTK. The exact connection,
+activation, physical management binding, link inventory and index are
+retained in KeyRoute. One pending command per interface prevents a delayed
+delete from crossing a subsequent install; connection/interface retirement
+joins that command. Work prepares the real crypto transform outside Core,
+then Port -> association delivery gate -> Core -> native integrity owner
+revalidates and executes the original operation. Completion joins even
+after Port closure. GET_KEY returns the live suite and actual host IPN,
+with the explicit MLO link selector and no key material. No receive-only
+integrity key is programmed into firmware or exposed as a group TX key.
+
+BipKeys::install_receive_integrity supports atomic replacement of a live
+software RX key, without first removing it. Identical live material
+preserves the original generation and replay floor; invalid/duplicate
+material leaves the original slot untouched. The stage operation's
+live-replacement exception is private to the synchronous RX BIP path.
+New material invalidates old deferred captures. Data-key programming still
+uses the existing asynchronous firmware lease path, not this software API.
+
+Qualification: 27 cfg80211 dispatch, 10 PMF, 10 MT7925 management tests;
+strict Clippy for all three crates; cfg80211-free ARM64 Kbuild/modpost
+and stack maxima 2016/1072/1744 B, limit 2048. Logs integrity-command-tests,
+integrity-command-clippy, integrity-command-kbuild-3 and
+integrity-command-stack-3 under the original worker build directory.
+
+## Associated management and recipient BA control
+
+Shared MLME accepts admitted action and beacon frames on every negotiated
+associated link (including dormant data links), preserving exact link
+lifetime and address checks. Authentication and association exchanges
+remain primary-link transitions. Broadcast-only disconnect and beacon
+rules remain enforced. The deferred Routed owner retains the original
+authentication/replay proof, frame header and normalized body; its
+consuming into_admitted operation joins the same proof to action
+processing without a second replay commit.
+
+Ingress::receive_rx_ba consumes an original admitted recipient-side
+ADDBA request or originator DELBA. The concrete host supplies the actual
+local/peer capability intersection. Under the physical Port, shared
+station ownership resolves the exact connection, peer, native management
+binding and full associated firmware link inventory. The association
+producer verifies the original pairwise proof against the current
+programming epoch when protected. A repeat negotiation retains the
+installed agreement. New/replacement negotiation allocates the real
+reorder window before closing the original lane; replacement disables
+the previous firmware agreement without reopening direct RX, then
+programs the new agreement across the original links and publishes the
+prepared window only after acknowledgement. Failed setup attempts
+definitive firmware disable; failed cleanup retains the closed lane and
+requests recovery. Peer DELBA closes and disables the exact agreement.
+
+The returned ba::Reply owns the actual encoded response body, exact
+connection/link route and negotiated protection requirement. It is not
+a physical transmission receipt. The concrete host must join protected
+action TX, capability qualification and expiration/DELBA notification
+before advertising BA support. TX-side BA agreement negotiation is
+separate. No fabricated TX completion or hardware event fence is used.
+
+Focused regression: 107 tests across cfg80211 dispatch, shared MLME,
+PMF, RX BA, MT7925 control, management RX and RX admission. The added
+secondary-link management cases verify exact-link acceptance and
+foreign-link rejection; the protected beacon case reaches the original
+MLME using the real BIGTK admission/replay proof and rejects replay.
+Compile qualification instantiates the recipient BA bridge in the
+cfg80211-free ARM64 probe; it does not assert on-device BA operation.
+
+## Physical associated action TX and inactivity
+
+The original management TX slot now distinguishes MLME tickets from
+associated BA actions with a non-reusable slot serial and exact pairwise
+KeyEpoch. Associated actions derive the actual descriptor policy and
+waveform grants from the retained link. PMF uses the single current native
+pairwise key projection; TXD protection requests hardware IV/PN and tag
+generation (same key-based TXD3_PROTECT_FRAME and non-GENERATE_IV path as
+the pinned Linux mt7925 driver). No independent software PN or key table.
+Port serializes staging and the native/shared producer gates revalidate
+the exact link and key at doorbell. The original slot, token and PID
+retire through the same terminal inbox, without applying an MLME result.
+
+BA window setup retains its original LaneTicket throughout the installed
+lifetime. Successful ADDBA replies require that exact active receipt
+before reservation and under the association gate at publication.
+A newer identical agreement does not qualify the old response.
+ManagementTransport::submit_ba consumes an original ba::ActionTx only
+when it transfers into the physical packet owner; private rejection
+retains the original action for retry.
+
+The original native inactivity callback supplies ba::Inactive to
+Service::enqueue_inactive. The same FIFO reserves control capacity for
+every possible station/TID in addition to the configured RX frame limit.
+The worker resolves the original peer and actual current management
+link, validates the exact closed timer receipt and programs firmware
+disable. It returns an original recipient DELBA (reason 39) with a
+completed teardown receipt; a new negotiation invalidates that receipt
+even when parameters match. Direct RX reopens after acknowledgement.
+Effects::expired receives the exact event and result outside all locks;
+the physical Host must submit the action, retain BUSY/NO_MEMORY retries
+and account for closing/failed recovery. No second BA owner or control
+queue.
+
+Qualification: action TX 51 focused tests and strict MT7925 Clippy;
+expiry 71 focused tests and strict MAC/MT7925 Clippy. ARM64 cfg80211-free
+probe Kbuild/modpost passed with instantiated control FIFO and action
+publication; maximum frame 2016/1072/1744 B, limit 2048. Logs action-tx-*
+and ba-expiry-* in the original worker build directory. Hardware TX and
+initial data-key installation remain physical qualification work.
+
+### First association data keys
+
+The station key command now resolves the logical pairwise peer or exact group
+link to the original connection and physical link inventory, reserving one
+ordered key command on the station. A first-ever PTK or GTK is programmed with
+the original replay table exclusively leased, not copied. The pairwise
+scheduler key view is revoked during checkout and refreshed only after
+definitive firmware completion and restoration. Port and the station
+operation gate serialize programming with TX publication; neither the Core
+nor association mutex is held across firmware I/O. The affected active WCIDs,
+status pools, link revisions, and activation receipts are preserved.
+The GTK transaction covers the owning BSS interface and any broadcast alias;
+pairwise coverage is independent.
+
+The live-install mode requires a virgin scope (no successful or uncertain
+prior programming), complete active physical inventory, and unassigned
+firmware key targets. Definite unpublished failures restore a retryable
+table; ambiguous firmware completion faults the affected records, closes
+status admission and requests native recovery. An identical already-live
+install acknowledges without touching firmware packet numbers or replay
+floors. GET_KEY reports the actual data cipher but does not fabricate a
+hardware TX sequence from RX replay state. Replacement, data-key removal
+and extended-key TX enable remain unsupported until their old-event and
+firmware PN/coverage transitions are qualified; no virgin-scope bypass is
+available after any successful or uncertain prior programming.
+
+Qualification: 52 focused MT7925 tests (control, key, management RX, RX
+admission), strict all-target/all-feature Clippy, and cfg80211-free ARM64
+kernel probe build/modpost and 2048-byte stack gate passed. No physical
+firmware or over-the-air validation is implied by these host/probe checks.
+
+### Live pre-key station-state transitions
+
+The native station registry now retains the peer BASIC address, firmware
+role, AID, and STA_REC_STATE from the acknowledged command bytes. A
+pre-key client peer can reserve a monotonic authentication/association
+advance without replacing its active WCID, activation, management link,
+or status pool. The reservation excludes overlapping related key and
+station transactions. The original MLME and Port owners keep data
+publication closed during the transition.
+
+Authentication uses the retained management source and exact pending
+MarkAuthenticated ticket. Association uses the actual accepted link
+inventory and AID from the pending InstallAssociation ticket. The
+firmware batch must contain BSS Connected followed by the corresponding
+peer BASIC/PHY/rates/state command, on the original BSS and channel
+authority. No synthetic AID is supplied. The caller still joins
+Installed after the link policy and scheduler owners are actually
+installed. An unpublished failure returns the same active station;
+an ambiguous or partially acknowledged batch faults the record, revokes
+affected BSS authority and closes its status gate for recovery.
+
+Focused regressions cover the original activation across both advances,
+pending-key exclusion, wrong peer/BSS, retry, and partial firmware
+completion. The native kernel probe instantiates both actual transport
+operations. This is a firmware-command and ownership implementation,
+not a hardware association qualification; initial peer preparation,
+physical event fencing and service composition remain separate work.

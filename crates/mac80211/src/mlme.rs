@@ -649,6 +649,43 @@ impl Station {
         self.set(id, Phase::Split(state))
     }
 
+    /// Revalidate exact driver work before physical execution. A timer
+    /// ticket alone does not distinguish an expired transmission from a
+    /// currently pending firmware or host-state transition.
+    ///
+    /// # Errors
+    /// Foreign, superseded or non-driver ticket.
+    pub fn driver_work(&self, ticket: Ticket) -> Result<Work, Error> {
+        match self.phase(ticket.connection())? {
+            Phase::Preparing(expected, _) if expected == ticket => Ok(Work::Prepare(ticket)),
+            Phase::Marking(expected, _) | Phase::SplitMarking(expected, _)
+                if expected == ticket =>
+            {
+                Ok(Work::MarkAuthenticated(ticket))
+            }
+            Phase::AssociationPreparing(expected, _) if expected == ticket => {
+                Ok(Work::PrepareAssociation(ticket))
+            }
+            Phase::Firmware(expected, _) if expected == ticket => Ok(Work::FirmwareConnect(ticket)),
+            Phase::Installing(expected, _, association) if expected == ticket => {
+                Ok(Work::InstallAssociation(ticket, association))
+            }
+            Phase::Connected(_, Port::Opening(expected, _) | Port::Revoking(expected, _))
+                if expected == ticket =>
+            {
+                Ok(Work::SetPort(ticket, true))
+            }
+            Phase::Connected(_, Port::Closing(expected, _)) if expected == ticket => {
+                Ok(Work::SetPort(ticket, false))
+            }
+            Phase::Draining(expected, Some(_), retirement) if expected == ticket => {
+                Ok(Work::Drain(ticket, retirement))
+            }
+            Phase::Draining(expected, None, _) if expected == ticket => Ok(Work::Recover(ticket)),
+            _ => Err(Error::Stale),
+        }
+    }
+
     /// Current operation's deadline. A timer must retain this ticket and
     /// recheck the deadline after serializing with RX and TX completion.
     #[must_use = "schedule or cancel the qualified timer"]
@@ -1214,13 +1251,22 @@ impl Station {
         let addresses = frame.header.addresses;
         let subtype = frame.header.control.subtype();
         let disconnect = matches!(subtype, 10 | 12);
+        // Management reception is not restricted to the primary link.
+        // Auth/assoc exchanges are; admitted action and beacon frames
+        // belong to any actually associated link. Group disconnect and
+        // beacon traffic must use the broadcast address.
+        let connected_management = matches!(subtype, 8 | 13);
+        let group = disconnect || connected_management;
+        if disconnect && frame.header.group() && addresses.receiver != [255; 6] {
+            return Err(Error::Stale);
+        }
         if !live.request.target.matches(
             source.id,
             source.lifetime,
             addresses.receiver,
             addresses.transmitter,
             addresses.bssid.ok_or(Error::Stale)?,
-            disconnect,
+            group,
         ) {
             return Err(Error::Stale);
         }
@@ -1260,6 +1306,14 @@ impl Station {
                 return Ok(Effect::NONE);
             }
             return self.retire(id, Cause::Peer(kind, wire::reason(frame.body)?), false, now);
+        }
+        if connected_management && let Phase::Connected(assoc, _) = live.phase {
+            if assoc.links & (1 << source.id) == 0 {
+                return Err(Error::Stale);
+            }
+            // The original admitted frame continues to the real action
+            // or beacon owner; it is not an authentication transition.
+            return Ok(Effect::NONE);
         }
         if source.id != live.request.target.primary() {
             return Err(Error::Stale);

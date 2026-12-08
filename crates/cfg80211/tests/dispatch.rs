@@ -480,6 +480,7 @@ fn key_operations_and_owner_checks() -> TestResult {
         interface: target.interface,
         index: 1,
         peer: Some(PEER),
+        link: None,
         cipher: Some(0x000f_ac04),
         sequence: Some(&[1, 2, 3, 4, 5, 6]),
     };
@@ -1625,6 +1626,7 @@ fn owned_split_confirm(
 fn protected_association_message() -> TestResult<Vec<u8>> {
     message(u::NL80211_CMD_ASSOCIATE, |a| {
         index(a)?;
+        a.u32(u::NL80211_ATTR_USE_MFP, 1)?;
         a.push(u::NL80211_ATTR_MAC, &PEER)?;
         a.push(u::NL80211_ATTR_SSID, b"test")?;
         a.u32(u::NL80211_ATTR_WIPHY_FREQ, 2412)?;
@@ -1647,9 +1649,12 @@ fn protected_association_message() -> TestResult<Vec<u8>> {
 )]
 fn runtime_retains_split_retry_and_actual_association_until_native_drain() -> TestResult {
     use wireless_cfg80211::runtime::connection::{
-        Authentication, Connection, DriverCompletion, Selection,
+        Authentication, Connection, DriverCompletion, ManagementProtection, Selection,
     };
-    use wireless_mac80211::mlme::{AuthOwner, Work, policy::Algorithm};
+    use wireless_mac80211::{
+        mlme::{AuthOwner, Work, policy::Algorithm},
+        pmf::Peer,
+    };
     let mut authority = authority()?;
     let mut registry = authority.registry();
     let target = setup(&mut registry, Role::Station)?;
@@ -1723,29 +1728,97 @@ fn runtime_retains_split_retry_and_actual_association_until_native_drain() -> Te
         &mut decode,
         8,
     ))?;
-    assert!(matches!(effect.work, Work::MarkAuthenticated(_)));
+    let Work::MarkAuthenticated(mark) = effect.work else {
+        return Err("mark authenticated".into());
+    };
     assert!(incoming.is_none());
     let policy = connection
         .association()
         .ok_or("missing association request")?
         .port_policy();
     assert!(policy.protected_data && policy.clear_control);
+    assert_eq!(connection.management_peer(&native), Err(Error::BUSY));
+    assert_eq!(
+        connection.authentication_peer(&native),
+        Ok(Peer::Known {
+            associated: false,
+            pmf: false,
+            pairwise_required: false,
+            beacon_required: false,
+            encrypted_association: false,
+        })
+    );
+    let Work::PrepareAssociation(prepare) = checked(connection.complete_driver(
+        &mut native,
+        mark,
+        DriverCompletion::Authenticated(true),
+        9,
+    ))?
+    .work
+    else {
+        return Err("prepare association".into());
+    };
+    let Work::SendAssociation(tx, _) = checked(connection.complete_driver(
+        &mut native,
+        prepare,
+        DriverCompletion::AssociationPrepared(true),
+        10,
+    ))?
+    .work
+    else {
+        return Err("send association".into());
+    };
+    let plan = checked(connection.association_tx(&native, tx, &mut decode))?;
+    assert_eq!(plan.request().crypto.mfp, 1);
+    assert_eq!(connection.management_peer(&native), Err(Error::BUSY));
+    let id = connection.binding().id();
+    assert_eq!(
+        connection.qualify_management(&native, id, ManagementProtection::default()),
+        Err(Error::INVALID)
+    );
+    let selected = ManagementProtection {
+        pmf: true,
+        beacon: false,
+    };
+    checked(connection.qualify_management(&native, id, selected))?;
+    checked(connection.qualify_management(&native, id, selected))?;
+    assert_eq!(
+        connection.qualify_management(
+            &native,
+            id,
+            ManagementProtection {
+                pmf: true,
+                beacon: true
+            }
+        ),
+        Err(Error::BUSY)
+    );
+    assert_eq!(
+        connection.management_peer(&native),
+        Ok(Peer::Known {
+            associated: false,
+            pmf: true,
+            pairwise_required: false,
+            beacon_required: false,
+            encrypted_association: false,
+        })
+    );
     let mut slot = Some(connection);
     assert_eq!(
-        Connection::drained(&mut slot, &mut native, prep, 9).err(),
+        Connection::drained(&mut slot, &mut native, prep, 11).err(),
         Some(Error::NOT_CONNECTED)
     );
     assert!(cache.expire(100_000, None).is_none());
     let Work::Drain(drain, _) = checked(slot.as_mut().ok_or("connection")?.socket_closed(
         &mut native,
         context().socket,
-        10,
+        12,
     ))?
     .work
     else {
         return Err("drain".into());
     };
-    let retired = checked(Connection::drained(&mut slot, &mut native, drain, 11))?;
+    let retired = checked(Connection::drained(&mut slot, &mut native, drain, 13))?;
     assert!(slot.is_none());
     let original = retired.association.ok_or("lost association")?.into_buffer();
     assert_eq!(original.as_ptr(), pointer);

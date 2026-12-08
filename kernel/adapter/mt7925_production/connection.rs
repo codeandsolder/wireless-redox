@@ -10,6 +10,7 @@ use crate::{
     mt7925_driver::{Frontend, Port},
     mt7925_mac::PacketStorage,
     mt7925_netdev::scheduled::{self, Account, Pending, Proofs, terminal},
+    mt7925_runtime_control::ba,
     production_core::Core,
     streaming::CpuPacket,
 };
@@ -19,16 +20,29 @@ use wireless_cfg80211::{
     dispatch::{self, bss},
     inventory::{InterfaceId, ProfileSource, Registry, WiphyId},
     runtime::connection::{
-        AssociationTx, AuthenticationTx, Connection, Decode, DriverCompletion, Released, Request,
-        Retired, Selection, Superseded,
+        AssociationTx, AuthenticationTx, Connection, Decode, DriverCompletion,
+        ManagementProtection, Released, Request, Retired, Selection, Superseded,
     },
 };
-use wireless_mac80211::mlme::{Effect, Ticket, topology::Target, wire};
+use wireless_mac80211::mlme::{ConnectionId, Effect, Ticket, topology::Target, wire};
 use wireless_mt7925::mac_tx;
 
 pub(crate) type Original = Request<RequestBuffer>;
 pub(crate) type RetiredConnection = Retired<RequestBuffer>;
 pub(crate) type ReleasedConnection = Released<RequestBuffer>;
+
+fn advance_error(error: crate::mt7925_device::Failure) -> dispatch::Error {
+    match error {
+        crate::mt7925_device::Failure::Kernel(error)
+        | crate::mt7925_device::Failure::Station(crate::mt7925_station::Failure::Kernel(error)) => {
+            dispatch::Error::platform(error.to_errno())
+        }
+        other => {
+            pr_warn!("mt7925 association state programming: {:?}\n", other);
+            dispatch::Error::PROTOCOL
+        }
+    }
+}
 
 impl<P, I, F, G, S> Device<P, I, F, G, S>
 where
@@ -111,6 +125,7 @@ where
             .connection
             .as_ref()
             .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        connection.management_peer(&owner.native)?;
         let plan = connection.association_tx(
             &owner.native,
             ticket,
@@ -266,6 +281,9 @@ where
             .as_mut()
             .ok_or(dispatch::Error::NOT_CONNECTED)?
             .complete_driver(&mut owner.native, ticket, completion, now);
+        if let Ok(effect) = result {
+            owner.observe_effect(effect);
+        }
         self.data.wake_deadline();
         result
     }
@@ -298,6 +316,9 @@ where
             return Ok(Effect::NONE);
         };
         let result = connection.expire(&mut owner.native, ticket, now);
+        if let Ok(effect) = result {
+            owner.observe_effect(effect);
+        }
         self.data.wake_deadline();
         result
     }
@@ -455,6 +476,15 @@ pub(crate) struct PreparedManagement {
     packet: CpuPacket,
 }
 
+enum ManagementRequest<'a> {
+    Mlme {
+        ticket: Ticket,
+        link: mac_tx::Link,
+        proofs: Arc<Proofs>,
+    },
+    Ba(&'a ba::ActionTx),
+}
+
 /// Sleepable physical management TX entry into the same queue, token and
 /// status services as scheduled data. The Port serializes the isolated
 /// one-packet batch against the regular data pump.
@@ -482,6 +512,146 @@ where
     G: Send + 'static,
     S: terminal::Sink,
 {
+    #[inline(never)]
+    fn driver_route(
+        &self,
+        live: &crate::mt7925_driver::Live<'_, P>,
+        ticket: Ticket,
+        number: Option<u8>,
+    ) -> DResult<(
+        wireless_mac80211::mlme::Work,
+        wireless_mt7925::management_rx::Source,
+        wireless_mt7925::control::PeerProgram,
+    )> {
+        let (work, binding) = self.core.live(self.wiphy, |frontend, registry| {
+            (self.project)(frontend)?
+                .data
+                .driver_binding(registry, self.interface, ticket, number)
+        })??;
+        let source = binding.source();
+        let link = source.link();
+        if live.association.management_source(link) != Some(source) {
+            return Err(dispatch::Error::STALE);
+        }
+        let program = live.stations.encode(|registry| {
+            let record = registry
+                .record(link.station)
+                .map_err(|_| dispatch::Error::STALE)?;
+            let program = record.peer_program().ok_or(dispatch::Error::STALE)?;
+            if program.address != link.addresses.peer {
+                return Err(dispatch::Error::STALE);
+            }
+            Ok(program)
+        })?;
+        Ok((work, source, program))
+    }
+
+    /// Execute MarkAuthenticated against the original live management
+    /// WCID, then join the real firmware acknowledgement to that exact
+    /// shared ticket. A retry of a completed physical step is idempotent.
+    #[inline(never)]
+    pub(crate) fn mark_authenticated(&self, ticket: Ticket) -> DResult<Effect> {
+        use wireless_mac80211::mlme::Work;
+        use wireless_mt7925::control::{self, StationState};
+        let errno = |error: Error| dispatch::Error::platform(error.to_errno());
+        self.port
+            .with_live(|mut live| {
+                let (work, source, program) = self.driver_route(&live, ticket, None)?;
+                if work != Work::MarkAuthenticated(ticket) {
+                    return Err(dispatch::Error::STALE);
+                }
+                let link = source.link();
+                if program.state != StationState::Authenticated {
+                    let mut bytes = [0; 64];
+                    live.advance_peer(
+                        link.station,
+                        StationState::Authenticated,
+                        None,
+                        |registry, target, requests| {
+                            let bss = registry
+                                .tx_bss_ref(target.interface())?
+                                .ok_or(control::Error::Target)?;
+                            let mut sta = control::Sta::new(target, bss.selectors, &mut bytes)?;
+                            sta.state(StationState::Authenticated, None)?;
+                            requests
+                                .push(sta.finish()?, GFP_KERNEL)
+                                .map_err(|_| control::Error::Storage)
+                        },
+                    )
+                    .map_err(advance_error)?;
+                }
+                self.core.live(self.wiphy, |frontend, _| {
+                    (self.project)(frontend)?.complete_connection(
+                        self.interface,
+                        ticket,
+                        DriverCompletion::Authenticated(true),
+                        crate::mt7925::monotonic_ms(),
+                    )
+                })?
+            })
+            .map_err(errno)?
+    }
+
+    /// Apply the actual accepted association to one original physical link.
+    /// The caller encodes the negotiated PHY/security from the retained
+    /// admitted response. The expected AID and accepted link inventory are
+    /// taken from the pending MLME ticket, not the caller's parameters.
+    /// The final Installed acknowledgement is separate: all accepted links,
+    /// scheduler queues and controlled-port policy must first be installed.
+    #[inline(never)]
+    pub(crate) fn program_association<'a>(
+        &self,
+        ticket: Ticket,
+        number: u8,
+        permit: wireless_mt7925::regulatory::Permit,
+        encode: impl FnOnce(
+            &wireless_mt7925::station::Registry,
+            wireless_mt7925::station::Target,
+            wireless_mac80211::mlme::topology::Association,
+            &mut KVVec<wireless_mt7925::control::Request<'a>>,
+        ) -> core::result::Result<(), wireless_mt7925::control::Error>,
+    ) -> DResult<()> {
+        use wireless_mac80211::mlme::Work;
+        use wireless_mt7925::control::{self, StationState};
+        let errno = |error: Error| dispatch::Error::platform(error.to_errno());
+        self.port
+            .with_live(|mut live| {
+                let (work, source, program) = self.driver_route(&live, ticket, Some(number))?;
+                let Work::InstallAssociation(_, association) = work else {
+                    return Err(dispatch::Error::STALE);
+                };
+                if association.links
+                    & (1u16
+                        .checked_shl(u32::from(number))
+                        .ok_or(dispatch::Error::NO_LINK)?)
+                    == 0
+                {
+                    return Err(dispatch::Error::NO_LINK);
+                }
+                let aid = association.aid.map_or(0, NonZeroU16::get);
+                if program.state == StationState::Associated {
+                    if program.aid != aid {
+                        return Err(dispatch::Error::STALE);
+                    }
+                    return Ok(());
+                }
+                live.advance_peer(
+                    source.link().station,
+                    StationState::Associated,
+                    Some(permit),
+                    |registry, target, requests| {
+                        encode(registry, target, association, requests)?;
+                        if requests.len() != 2 || requests[1].association_id() != Some(aid) {
+                            return Err(control::Error::Geometry);
+                        }
+                        Ok(())
+                    },
+                )
+                .map_err(advance_error)
+            })
+            .map_err(errno)?
+    }
+
     /// Encode the actual retained authentication request into its final
     /// CPU skb. The allocation happens outside Core; recheck the original
     /// transmission before writing it.
@@ -513,6 +683,23 @@ where
     ) -> DResult<R> {
         self.core.live(self.wiphy, |frontend, _| {
             (self.project)(frontend)?.with_association_tx(self.interface, ticket, now, consume)
+        })?
+    }
+
+    /// Join the actual negotiated protection policy to the original
+    /// connection after inspecting the BSS and association request.
+    pub(crate) fn qualify_management(
+        &self,
+        id: ConnectionId,
+        selected: ManagementProtection,
+    ) -> DResult<()> {
+        self.core.live(self.wiphy, |frontend, registry| {
+            (self.project)(frontend)?.data.qualify_management(
+                registry,
+                self.interface,
+                id,
+                selected,
+            )
         })?
     }
 
@@ -575,9 +762,45 @@ where
     ) -> DResult<()> {
         let PreparedManagement { ticket, packet } = frame.take().ok_or(dispatch::Error::INVALID)?;
         let mut packet = Some(packet);
-        let result = self.submit_frame(ticket, link, proofs, &mut packet);
+        let result = self.submit_frame(
+            ManagementRequest::Mlme {
+                ticket,
+                link,
+                proofs,
+            },
+            &mut packet,
+        );
         if let Some(packet) = packet {
             *frame = Some(PreparedManagement { ticket, packet });
+        }
+        result
+    }
+
+    /// Send an original recipient BA response through the actual native
+    /// queue. Before ownership transfer, failure retains the original
+    /// response for retry. A transferred packet is joined only through
+    /// the original terminal inbox, including never-visible cancellation.
+    #[inline(never)]
+    pub(crate) fn submit_ba(&self, reply: &mut Option<ba::ActionTx>) -> DResult<()> {
+        let original = reply.as_ref().ok_or(dispatch::Error::INVALID)?;
+        if original.route.interface != self.interface {
+            return Err(dispatch::Error::STALE);
+        }
+        let length = NonZeroU16::new(
+            u16::try_from(24 + original.bytes().len())
+                .map_err(|_| dispatch::Error::MESSAGE_SIZE)?,
+        )
+        .ok_or(dispatch::Error::MESSAGE_SIZE)?;
+        let packet = CpuPacket::prepare(length, |output| {
+            original
+                .write_frame(output)
+                .map_err(|error| Error::from_errno(error.linux()))
+        })
+        .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        let mut frame = Some(packet);
+        let result = self.submit_frame(ManagementRequest::Ba(original), &mut frame);
+        if frame.is_none() {
+            *reply = None;
         }
         result
     }
@@ -585,9 +808,7 @@ where
     #[inline(never)]
     fn submit_frame(
         &self,
-        ticket: Ticket,
-        link: mac_tx::Link,
-        proofs: Arc<Proofs>,
+        request: ManagementRequest<'_>,
         frame: &mut Option<CpuPacket>,
     ) -> DResult<()> {
         let errno = |error: Error| dispatch::Error::platform(error.to_errno());
@@ -604,20 +825,44 @@ where
                         return Err(errno(error));
                     }
                 }
+                if let ManagementRequest::Ba(reply) = &request {
+                    let current = match reply.guard() {
+                        ba::Guard::None => true,
+                        ba::Guard::Active(ticket) => live
+                            .association
+                            .active_ba(ticket.peer(), ticket.tid())
+                            .is_some_and(|(active, _)| active == ticket),
+                        ba::Guard::Retired(ticket) => {
+                            live.association.retired_ba(ticket.peer(), ticket.tid()) == Some(ticket)
+                        }
+                    };
+                    if !current {
+                        return Err(dispatch::Error::STALE);
+                    }
+                }
                 let packet = self.core.live(self.wiphy, |frontend, registry| {
                     let device = (self.project)(frontend)?;
                     if device.data.epoch() != self.port.epoch() {
                         return Err(dispatch::Error::STALE);
                     }
-                    device.data.reserve_management(
-                        registry,
-                        self.interface,
-                        ticket,
-                        link,
-                        proofs,
-                        frame,
-                        &mut storage,
-                    )
+                    match &request {
+                        ManagementRequest::Mlme {
+                            ticket,
+                            link,
+                            proofs,
+                        } => device.data.reserve_management(
+                            registry,
+                            self.interface,
+                            *ticket,
+                            *link,
+                            proofs.clone(),
+                            frame,
+                            &mut storage,
+                        ),
+                        ManagementRequest::Ba(reply) => {
+                            device.data.reserve_ba(registry, reply, frame, &mut storage)
+                        }
+                    }
                 })??;
                 let Some(receipt) = packet.account.management() else {
                     terminal::Deferred::enqueue(&self.terminal, Pending::never_visible(packet));
@@ -631,16 +876,25 @@ where
                     }
                     return Err(dispatch::Error::PROTOCOL);
                 }
-                let published = self.core.live(self.wiphy, |frontend, registry| {
-                    let device = (self.project)(frontend).map_err(|error| {
-                        wireless_mt7925::tx::Error::Publication(Error::from_errno(error.linux()))
-                    })?;
-                    device.data.publish_management::<P>(
-                        registry,
-                        &live,
-                        receipt,
-                        crate::mt7925::monotonic_ms(),
-                    )
+                let published = live.with_tx_publication(|producer| {
+                    if let ManagementRequest::Ba(reply) = &request {
+                        producer
+                            .check_ba(reply)
+                            .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+                    }
+                    self.core.live(self.wiphy, |frontend, registry| {
+                        let device = (self.project)(frontend).map_err(|error| {
+                            wireless_mt7925::tx::Error::Publication(Error::from_errno(
+                                error.linux(),
+                            ))
+                        })?;
+                        device.data.publish_management::<P>(
+                            registry,
+                            producer,
+                            receipt,
+                            crate::mt7925::monotonic_ms(),
+                        )
+                    })
                 });
                 match published {
                     Ok(Ok(1)) => Ok(()),

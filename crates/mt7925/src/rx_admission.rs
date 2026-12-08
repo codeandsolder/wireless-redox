@@ -160,7 +160,7 @@ impl From<scatter::Error> for Error {
 }
 
 /// Receive data cipher as defined by mt76's `mt76_cipher_type`.
-const fn algorithm(cipher: u8) -> Result<Option<Algorithm>, Error> {
+pub(crate) const fn algorithm(cipher: u8) -> Result<Option<Algorithm>, Error> {
     Ok(Some(match cipher {
         0 => return Ok(None),
         2 | 3 => Algorithm::Tkip,
