@@ -34,7 +34,7 @@ static void stop(bool pass)
     puts(pass ? "NATIVE SIGNED REGDB PASS" : "NATIVE SIGNED REGDB FAIL");
     fflush(stdout);
     sync();
-    reboot(RB_POWER_OFF);
+    reboot(RB_AUTOBOOT);
     _exit(pass ? EXIT_SUCCESS : EXIT_FAILURE);
 }
 
