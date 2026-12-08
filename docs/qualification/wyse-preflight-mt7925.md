@@ -298,8 +298,12 @@ early userspace. The new image and initramfs are installed before
 the candidate boot entry. Failure before commit removes only the
 newly created candidate paths. It never selects or reboots.
 
-The verify-staged action independently checks the unchanged stock
-boot snapshot, exact candidate kernel and entry hashes, full installed
+The verify-staged action independently checks the unchanged stable stock
+identity (including artifact hashes and filesystem identity). A previous
+stock reboot is allowed, but a reboot during the verification transaction
+is rejected by comparing the full before/after snapshot. The latest
+verified stock boot ID is the baseline for the subsequent candidate boot.
+It checks exact candidate kernel and entry hashes, full installed
 module payload inventory, initramfs release and the actual stock
 default/selected and candidate entry states. Neither the stock
 kernel, initramfs, module tree nor permanent default is replaced.

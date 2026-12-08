@@ -55,6 +55,16 @@ symbol_closure() {
       END { exit bad }
     ' "$2" "$1" > "$3"
 }
+# The stable stock identity survives a reboot into the same stock image.
+# A transaction separately compares its full before/after snapshot so
+# a reboot during that transaction is still rejected.
+stock_identity_matches() {
+    local before after
+    before=$(sed '/^boot_id=/d' "$1") || return 1
+    after=$(sed '/^boot_id=/d' "$2") || return 1
+    [[ -n $before && $before == "$after" ]]
+}
+
 # The candidate uses the actual stock root and kernel options, but a distinct
 # image and initramfs. Never replace the persistent stock entry.
 boot_entry() {
@@ -163,6 +173,14 @@ SYMS
     : > "$scratch/exports"
     if symbol_closure "$scratch/imports" "$scratch/exports" "$scratch/resolved" 2>/dev/null; then
         die "Accepted empty export table"
+    fi
+    printf 'release=stock\nroot_uuid=abc\nboot_id=old\n' > "$scratch/stock-before"
+    printf 'release=stock\nroot_uuid=abc\nboot_id=new\n' > "$scratch/stock-after"
+    stock_identity_matches "$scratch/stock-before" "$scratch/stock-after" ||
+        die "Rejected stable stock identity after reboot"
+    printf 'release=stock\nroot_uuid=different\nboot_id=new\n' > "$scratch/stock-after"
+    if stock_identity_matches "$scratch/stock-before" "$scratch/stock-after"; then
+        die "Accepted changed stock root identity"
     fi
     mkdir "$scratch/target"
     cat > "$scratch/target/boot-entries.json" <<'JSON'
@@ -764,14 +782,17 @@ native_stage() (
 # must hold the Wyse hardware lease. This action never selects or reboots.
 install_staged() (
     local stage="$root/stage" remote_root=/home/jan/build/wireless-redox/wyse-preflight
-    local token_name module_hash boot_entries_hash
+    local token_name module_hash boot_entries_hash boot_id
     [[ -s $root/native-vm.sha256 && -s $stage/bundle.sha256 ]] || die "No qualified stage bundle"
     sha256sum -c "$root/native-image.sha256"
     sha256sum -c "$root/native-objtool.sha256"
     sha256sum -c "$root/native-vm.sha256"
     stage_identity "$root" "$stage"
     target_snapshot > "$root/install-before.txt"
-    cmp "$stage/stock-snapshot.txt" "$root/install-before.txt"
+    stock_identity_matches "$stage/stock-snapshot.txt" "$root/install-before.txt" ||
+        die "Stock identity changed before installation"
+    boot_id=$(sed -n 's/^boot_id=//p' "$root/install-before.txt")
+    [[ $boot_id =~ ^[0-9a-f-]{36}$ ]] || die "Missing actual stock boot ID"
     # JSON interpretation belongs to the controller, not the physical target.
     # Bind the privileged transaction to these exact observed boot entries.
     wyse > "$root/install-boot-entries.json" <<'REMOTE'
@@ -803,7 +824,7 @@ REMOTE
         ssh -o BatchMode=yes -o ConnectTimeout=5 acer \
             "ssh -o BatchMode=yes -o ConnectTimeout=5 wyse-eth 'tar -xf - -C $remote_root/$token_name'"
     module_hash=$(sha256sum "$stage/lib/modules/$native_release/updates/wireless_production_test.ko" | cut -d ' ' -f1)
-    wyse "$token_name" "$stock_release" "$native_release" "$module_hash" "$boot_entries_hash" <<'REMOTE' 2>&1 | tee "$root/install.log"
+    wyse "$token_name" "$stock_release" "$native_release" "$module_hash" "$boot_entries_hash" "$boot_id" <<'REMOTE' 2>&1 | tee "$root/install.log"
 set -euo pipefail
 stage="/home/jan/build/wireless-redox/wyse-preflight/$1"
 stock=$2
@@ -814,7 +835,7 @@ expected_module=$4
 test "$(sha256sum "$stage/lib/modules/$release/updates/wireless_production_test.ko" | cut -d ' ' -f1)" = "$expected_module"
 # Privileged changes are confined to the exact candidate release. Stock
 # input hashes and boot identity must match immediately before installation.
-sudo -n bash -s -- "$stage" "$stock" "$release" "$5" <<'ROOT'
+sudo -n bash -s -- "$stage" "$stock" "$release" "$5" "$6" <<'ROOT'
 set -euo pipefail
 export LC_ALL=C
 stage=$1
@@ -822,7 +843,7 @@ stock=$2
 release=$3
 test "$release" = 6.18.64-wireless-redox-wyse
 test "$(uname -r)" = "$stock"
-test "$(cat /proc/sys/kernel/random/boot_id)" = "$(sed -n 's/^boot_id=//p' "$stage/stock-snapshot.txt")"
+test "$(cat /proc/sys/kernel/random/boot_id)" = "$5"
 test "$(lsblk -dnro UUID "$(findmnt -no SOURCE /)")" = "$(sed -n 's/^root_uuid=//p' "$stage/stock-snapshot.txt")"
 test "$(lsblk -dnro PARTUUID "$(findmnt -no SOURCE /boot)")" = "$(sed -n 's/^boot_partuuid=//p' "$stage/stock-snapshot.txt")"
 stock_hashes() { rg '^[0-9a-f]{64}  /' "$stage/stock-snapshot.txt" | sha256sum -c -; }
@@ -891,6 +912,7 @@ install -m 0644 "$stage/wireless-redox-wyse.conf" "$entry"
 cmp "$entry" "$stage/wireless-redox-wyse.conf"
 stock_hashes
 test "$(loader_choices)" = "$choices_before"
+test "$(cat /proc/sys/kernel/random/boot_id)" = "$5"
 # The controller independently validates the resulting structured entry
 # list before permitting any future boot. No selector is written here.
 sync
@@ -909,7 +931,8 @@ verify_staged() {
     [[ -d $stage ]] || die "No qualified staging bundle"
     stage_identity "$root" "$stage"
     target_snapshot > "$root/staged-snapshot-before.txt"
-    cmp "$stage/stock-snapshot.txt" "$root/staged-snapshot-before.txt"
+    stock_identity_matches "$stage/stock-snapshot.txt" "$root/staged-snapshot-before.txt" ||
+        die "Stock identity changed before staged verification"
     image_hash=$(sha256sum "$stage/boot/vmlinuz-$native_release" | cut -d ' ' -f1)
     entry_hash=$(sha256sum "$stage/wireless-redox-wyse.conf" | cut -d ' ' -f1)
     wyse "$stock_release" "$native_release" "$image_hash" "$entry_hash" > "$root/staged-initramfs.txt" <<'REMOTE'
@@ -943,7 +966,7 @@ REMOTE
             (.[0].isDefault|not) and (.[0].isSelected|not))' "$root/staged-boot-entries.json" >/dev/null ||
         die "Candidate or stock default boot entry mismatch"
     target_snapshot > "$root/staged-snapshot-after.txt"
-    cmp "$stage/stock-snapshot.txt" "$root/staged-snapshot-after.txt"
+    cmp "$root/staged-snapshot-before.txt" "$root/staged-snapshot-after.txt"
     printf 'WYSE STAGED BOOT VERIFICATION PASS (stock still selected/default)\n'
 }
 
@@ -971,7 +994,7 @@ REMOTE
         die "Captured initramfs differs from verified installed initramfs"
     cmp "$capture/loader/entries/wireless-redox-wyse.conf" "$root/stage/wireless-redox-wyse.conf"
     target_snapshot > "$root/installed-boot-snapshot.txt"
-    cmp "$root/stage/stock-snapshot.txt" "$root/installed-boot-snapshot.txt"
+    cmp "$root/staged-snapshot-after.txt" "$root/installed-boot-snapshot.txt"
     mv "$capture" "$root/installed-boot"
     printf 'WYSE INSTALLED BOOT CAPTURE PASS\n'
 )
@@ -1007,6 +1030,7 @@ installed_vm() (
 verify_running() {
     local stage="$root/stage" uuid esp cfg_hash image_hash module_hash initramfs_hash
     [[ -s $root/staged-snapshot-after.txt ]] || die "No pre-reboot verification receipt"
+    sha256sum -c "$root/installed-vm.sha256"
     initramfs_hash=$(sed -n 's/^initramfs_sha256=//p' "$root/staged-initramfs.txt")
     [[ $initramfs_hash =~ ^[0-9a-f]{64}$ ]] || die "Missing exact staged initramfs digest"
     (cd "$stage"; sha256sum -c bundle.sha256)
@@ -1050,7 +1074,7 @@ ip -br addr
 lsmod
 lspci -nnk -s 02:00.0
 REMOTE
-    [[ $(sed -n 's/^boot_id=//p' "$root/running.txt") != "$(sed -n 's/^boot_id=//p' "$stage/stock-snapshot.txt")" ]] ||
+    [[ $(sed -n 's/^boot_id=//p' "$root/running.txt") != "$(sed -n 's/^boot_id=//p' "$root/staged-snapshot-after.txt")" ]] ||
         die "No new boot observed"
     wyse > "$root/running-boot-entries.json" <<'REMOTE'
 set -eu
