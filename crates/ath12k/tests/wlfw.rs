@@ -359,7 +359,7 @@ fn retirement_waits_for_exact_start_and_off_acknowledgments() -> Result<(), Stri
         }))?,
         StopProgress::Waiting
     );
-    assert!(wire.is_empty());
+    assert_eq!(wire, [] as [u8; 0]);
     assert_eq!(lane.deadline(), Some(21 + COMMAND_TIMEOUT_MS));
     assert!(matches!(
         lane.receive(ORIGIN, response(start, SUCCESS), 23),
@@ -447,5 +447,43 @@ fn uncertain_off_publication_cannot_be_retried_or_acknowledged() -> Result<(), S
     );
     assert_eq!(sends, 0);
     assert_eq!(lane.boot().phase(), Phase::Faulted);
+    Ok(())
+}
+
+#[test]
+fn retirement_preserves_published_start_deadline() -> Result<(), String> {
+    use wireless_ath12k::{
+        qmi_download::MAX_DATAGRAM_BYTES, qmi_wlan::OperatingMode, wlfw::StopProgress,
+    };
+    let mut out = vec![0; MAX_DATAGRAM_BYTES];
+    let mut lane = configured_lane(&mut out)?;
+    let command = check(
+        lane.boot_mut()
+            .prepare_start(OperatingMode::Normal, &mut out),
+    )?;
+    let start = send(&mut lane, command, &out, 21)?;
+    let mut sends = 0;
+    let mut no_send = |_, _: &[u8]| {
+        sends += 1;
+        Ok::<(), ()>(())
+    };
+    let deadline = 21 + COMMAND_TIMEOUT_MS;
+    assert_eq!(
+        check(lane.stop(deadline - 1, &mut out, &mut no_send))?,
+        StopProgress::Waiting
+    );
+    assert_eq!(
+        lane.stop(deadline, &mut out, &mut no_send),
+        Err(PublishError::Protocol(Error::Timeout(start)))
+    );
+    assert_eq!(
+        lane.receive_stopping(ORIGIN, response(start, SUCCESS), deadline + 1),
+        Err(Error::Identity)
+    );
+    assert_eq!(
+        lane.stop(deadline + 2, &mut out, &mut no_send),
+        Err(PublishError::Protocol(Error::Identity))
+    );
+    assert_eq!(sends, 0);
     Ok(())
 }

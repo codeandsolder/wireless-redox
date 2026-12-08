@@ -177,7 +177,7 @@ impl RegRule {
     /// Project one selected, normalized source rule into the regulatory
     /// domain ABI. Disabled source rows have no Linux rule representation;
     /// the caller must retain their effect in the actual channel policy.
-    /// This reports a source, not a radio grant: power categories, NO_20,
+    /// This reports a source, not a radio grant: power categories, `NO_20`,
     /// client admission and conducted ceilings remain independent policy.
     ///
     /// # Errors

@@ -261,6 +261,13 @@ impl<B: AsRef<[u8]>> Lane<B> {
         if self.closed || !self.retiring || origin != self.boot.identity() {
             return Err(Error::Identity);
         }
+        if !matches!(
+            self.boot.phase(),
+            Phase::Mode | Phase::AwaitHif | Phase::Running
+        ) {
+            // Earlier startup operations cannot become retirement work.
+            return Ok(());
+        }
         self.check_deadline(now)?;
         match datagram.header.kind {
             Kind::Response => self.response(origin, datagram).map(|_| ()),

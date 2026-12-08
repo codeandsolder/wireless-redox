@@ -424,9 +424,8 @@ fn multipart_offsets_align_nested_and_outer_u64_fields() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn normalized_domain_reports_original_ceiling_not_channel_permission() -> TestResult {
-    let source_rules = [
+fn normalized_domain_fixture() -> [Rule; 3] {
+    [
         Rule {
             start_khz: 5_590_000,
             end_khz: 5_650_000,
@@ -474,7 +473,12 @@ fn normalized_domain_reports_original_ceiling_not_channel_permission() -> TestRe
             cac_ms: 0,
             wmm: None,
         },
-    ];
+    ]
+}
+
+#[test]
+fn normalized_domain_reports_original_ceiling_not_channel_permission() -> TestResult {
+    let source_rules = normalized_domain_fixture();
     let source = Source::ordered(&source_rules);
     let rules = [
         checked(RegRule::from_source(source, 0, PowerClass::Legacy))?.ok_or("DFS rule")?,
