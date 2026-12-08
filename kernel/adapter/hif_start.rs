@@ -698,7 +698,7 @@ impl<P: htc::Protocol> Runtime<'_, P> {
         input: &mut Option<super::tx_skb::Skb>,
         context: P::Metadata,
         packet: wireless_ath12k::tx_bank::Packet,
-    ) -> Result<super::tx_skb::Prepared<'_, P::Metadata>> {
+    ) -> Result<super::tx_skb::Prepared<P::Metadata>> {
         let route = self.controller.tx_route(target, link)?;
         self.radio.prepare(input, context, route, packet)
     }
@@ -709,7 +709,7 @@ impl<P: htc::Protocol> Runtime<'_, P> {
     pub(crate) fn submit_data(
         &self,
         ring: u8,
-        packet: &mut super::tx_skb::Prepared<'_, P::Metadata>,
+        packet: &mut super::tx_skb::Prepared<P::Metadata>,
         account: impl FnOnce(super::tx_skb::Charge<P::Metadata>, wireless_ath12k::cookie_pool::Identity),
     ) -> Result<wireless_ath12k::cookie_pool::Identity> {
         self.controller
@@ -724,7 +724,7 @@ impl<P: htc::Protocol> Runtime<'_, P> {
         input: &mut Option<super::tx_skb::Skb>,
         context: P::Metadata,
         packet: wireless_ath12k::tx_bank::Packet,
-    ) -> Result<super::tx_skb::PreparedTso<'_, P::Metadata>> {
+    ) -> Result<super::tx_skb::PreparedTso<P::Metadata>> {
         let route = self.controller.tx_route(target, link)?;
         self.radio.prepare_tso(input, context, route, packet)
     }
@@ -734,7 +734,7 @@ impl<P: htc::Protocol> Runtime<'_, P> {
     pub(crate) fn submit_data_tso(
         &self,
         ring: u8,
-        packet: &mut super::tx_skb::PreparedTso<'_, P::Metadata>,
+        packet: &mut super::tx_skb::PreparedTso<P::Metadata>,
         account: impl FnOnce(
             super::tx_skb::Charge<P::Metadata>,
             &[wireless_ath12k::tx_owner::Submission<super::tx_skb::Owner<P::Metadata>>],

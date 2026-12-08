@@ -129,10 +129,10 @@ impl<B: AsRef<[u8]>> Reservation<'_, '_, B> {
     ///
     /// # Errors
     /// Wrong command, missing retained allocation or inconsistent selection.
-    pub fn control_port_request(
+    pub fn control_port_request<L: Copy>(
         &mut self,
-        qualified: super::control_port::Transmit<'_>,
-    ) -> Result<super::control_port::Request<B>> {
+        qualified: super::control_port::Transmit<'_, L>,
+    ) -> Result<super::control_port::Request<B, L>> {
         super::control_port::Request::retain(self.retained, self.payload, &self.command, qualified)
     }
 
