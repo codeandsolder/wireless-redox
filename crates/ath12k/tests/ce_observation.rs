@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+use std::{collections::BTreeMap, num::NonZeroU64};
+use wireless_ath12k::{
+    ce_hw::{
+        Chip,
+        observation::{Directions, Error, Halt, Observation},
+    },
+    srng_hw::{Register, Space},
+    transport::BootIdentity,
+};
+
+const BOOT: BootIdentity = BootIdentity {
+    device: NonZeroU64::MIN,
+    generation: NonZeroU64::MIN,
+};
+
+const FIXTURE: &str = include_str!("fixtures/wave7-ce-ring-capture.txt");
+
+fn field(word: &str) -> Result<(&str, u32), String> {
+    let (key, value) = word.split_once('=').ok_or("missing field")?;
+    let value = u32::from_str_radix(value, 16).map_err(|error| error.to_string())?;
+    Ok((key, value))
+}
+
+fn register_offset(name: &str) -> Result<u32, String> {
+    match name {
+        "source" => Ok(0x58),
+        "destination" => Ok(0x10b8),
+        "source_misc" => Ok(0x10),
+        "destination_misc" => Ok(0x1010),
+        "status_misc" => Ok(0x1068),
+        "source_size" => Ok(4),
+        "destination_size" => Ok(0x1004),
+        "status_size" => Ok(0x105c),
+        _ => Err(format!("unknown hardware field {name}")),
+    }
+}
+
+fn capture(chip: Chip, after: bool) -> Result<BTreeMap<u32, u32>, String> {
+    let (member, base) = match chip {
+        Chip::Ipq5332 => ("member=c000000.wifi", 0),
+        Chip::Qcn6432 => ("member=soc@0:wifi", 0x01b8_0000),
+    };
+    let phase = if after {
+        "phase=after-off"
+    } else {
+        "phase=before-off"
+    };
+    let mut matched = false;
+    let mut registers = BTreeMap::new();
+    for line in FIXTURE.lines() {
+        if line.starts_with("member=") {
+            matched = line.starts_with(member) && line.contains(phase);
+        } else if matched && line.starts_with("ce=") {
+            let mut fields = line.split_whitespace();
+            let index = fields
+                .next()
+                .and_then(|word| word.strip_prefix("ce="))
+                .ok_or("missing engine")?
+                .parse::<u32>()
+                .map_err(|error| error.to_string())?;
+            for word in fields {
+                let (name, value) = field(word)?;
+                let offset = base + index * 0x2000 + register_offset(name)?;
+                if registers.insert(offset, value).is_some() {
+                    return Err("duplicate register".into());
+                }
+            }
+        }
+    }
+    if registers.len() != 12 * 8 {
+        return Err("incomplete stock receipt".into());
+    }
+    Ok(registers)
+}
+
+fn observe(chip: Chip, registers: &BTreeMap<u32, u32>) -> Result<Observation, Error<String>> {
+    let space = match chip {
+        Chip::Ipq5332 => Space::CopyEngine,
+        Chip::Qcn6432 => Space::Device,
+    };
+    Observation::read(BOOT, chip, |register| {
+        if register.space != space {
+            return Err("wrong register space".into());
+        }
+        registers
+            .get(&register.offset)
+            .copied()
+            .ok_or_else(|| format!("unobserved register {register:?}"))
+    })
+}
+
+#[test]
+fn actual_wave7_capture_distinguishes_firmware_and_host_directions() -> Result<(), String> {
+    for chip in [Chip::Ipq5332, Chip::Qcn6432] {
+        let before = observe(chip, &capture(chip, false)?).map_err(|e| format!("{e:?}"))?;
+        let after = observe(chip, &capture(chip, true)?).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(before.boot(), BOOT);
+        assert_eq!(before.chip(), chip);
+        assert_eq!(
+            before.enabled(),
+            Directions {
+                source: 0x37f,
+                destination: 0x37f,
+            }
+        );
+        assert_eq!(before.unacknowledged(), before.enabled());
+        assert_eq!(
+            after.enabled(),
+            Directions {
+                source: 0x19,
+                destination: 0x226,
+            }
+        );
+        assert_eq!(after.unacknowledged(), after.enabled());
+        assert_eq!(after.engines()[4].source.words(), 8192);
+        for index in [6, 8] {
+            let engine = after.engines()[index];
+            assert_eq!(engine.source_halt(), Halt::Acknowledged);
+            assert_eq!(engine.destination_halt(), Halt::Acknowledged);
+            assert!(engine.source.configured());
+            assert!(engine.destination.configured());
+            assert!(!engine.status.enabled());
+        }
+        for index in [7, 10, 11] {
+            let engine = after.engines()[index];
+            assert!(!engine.source.configured());
+            assert!(!engine.destination.configured());
+            assert!(!engine.status.configured());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn geometry_and_receive_status_are_independent_of_enable_and_ack() -> Result<(), String> {
+    let chip = Chip::Ipq5332;
+    let mut registers = capture(chip, true)?;
+    // An otherwise unused engine has only a configured, disabled status
+    // ring. An unacknowledged direction cannot disappear from the inventory
+    // because one of its rings is disabled or absent.
+    registers.insert(11 * 0x2000 + 0x105c, 0x4000);
+    // A configured but disabled source direction with an ack lacking
+    // its request is not a successful halt.
+    registers.insert(0x10, 0x80);
+    registers.insert(0x58, 8);
+    // An outstanding request on a direction with no geometry must also
+    // remain visible until its acknowledgement is observed.
+    registers.insert(10 * 0x2000 + 0x58, 4);
+    let observed = observe(chip, &registers).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        observed.enabled(),
+        Directions {
+            source: 0x18,
+            destination: 0x226,
+        }
+    );
+    assert_eq!(
+        observed.unacknowledged(),
+        Directions {
+            source: 0x419,
+            destination: 0xa26,
+        }
+    );
+    assert_eq!(observed.engines()[0].source_halt(), Halt::UnexpectedAck);
+    assert_eq!(observed.engines()[10].source_halt(), Halt::Requested);
+    Ok(())
+}
+
+#[test]
+fn unavailable_or_missing_word_invalidates_complete_inventory() -> Result<(), String> {
+    let chip = Chip::Qcn6432;
+    let mut registers = capture(chip, true)?;
+    let offset = 0x01b8_0000 + 11 * 0x2000 + 0x1068;
+    registers.insert(offset, u32::MAX);
+    assert_eq!(
+        observe(chip, &registers),
+        Err(Error::Unavailable(Register {
+            space: Space::Device,
+            offset,
+        }))
+    );
+    registers.remove(&offset);
+    assert!(matches!(observe(chip, &registers), Err(Error::Access(_))));
+    Ok(())
+}
