@@ -1038,6 +1038,7 @@ mod mixed_role {
         ap: Ap,
         peer: runtime::ap::Peer<Keys<[u8; 16]>>,
         ps: Station,
+        port: wireless_mac80211::ap::port::Port,
         identity: wireless_mac80211::ap::lifecycle::LinkIdentity,
         _pool: Ps,
     }
@@ -1083,7 +1084,7 @@ mod mixed_role {
                 MaxService::Two,
             ))?;
             let lifetime = nz(999)?;
-            let mut ap_peer = check(radio.register_ap(
+            let ap_peer = check(radio.register_ap(
                 &ap,
                 Spec {
                     association,
@@ -1094,11 +1095,17 @@ mod mixed_role {
                 },
                 Keys::<[u8; 16]>::new(Scope::Pairwise { peer: lifetime }, false),
             ))?;
-            check(ap_peer.port(&ap, true))?;
+            let mut port = check(wireless_mac80211::ap::port::Port::new(
+                association,
+                lifetime,
+                policy,
+            ))?;
+            check(port.authorize(association, true, ap_peer.keys(), ap_peer.selected_key()))?;
             Ok(Self {
                 ap,
                 peer: ap_peer,
                 ps,
+                port,
                 identity: aid,
                 _pool: pool,
             })
@@ -1109,6 +1116,7 @@ mod mixed_role {
                 ap: &self.ap,
                 peer: &self.peer,
                 power_save: &self.ps,
+                port: &self.port,
                 identity: self.identity,
             }
         }

@@ -12,6 +12,7 @@ use wireless_mac80211::{
         lifecycle::{
             AccessPoint, ApLink, Configuration, LinkId, LinkIdentity, Outcome as ApOutcome, Role,
         },
+        port::Port,
         power_save::{MaxService, PowerSaveOwner, Station, StationPolicy},
     },
     runtime::tx::{
@@ -161,12 +162,14 @@ const fn link<'a>(
     ap: &'a TestAp,
     peer: &'a TestPeer,
     ps: &'a Station,
+    port: &'a Port,
     id: LinkIdentity,
 ) -> TestLink<'a> {
     Link {
         ap,
         peer,
         power_save: ps,
+        port,
         identity: id,
     }
 }
@@ -214,7 +217,12 @@ fn ap_control_then_keyed_data_with_sleep_and_revocation_between_mapping_and_door
     let mut pool = pool()?;
     let mut radio = radio()?;
     let (mut peer, mut ps) = peer(&mut ap, &mut pool, &mut radio, HOST)?;
-    let l = link(&ap, &peer, &ps, id);
+    let mut port = check(Port::new(
+        peer.association(),
+        peer.lifetime(),
+        peer.policy(),
+    ))?;
+    let l = link(&ap, &peer, &ps, &port, id);
     let data = check(radio.add_ap_queue(&l, Traffic::NonQos))?;
     let control = check(radio.add_ap_queue(&l, Traffic::ControlPort(None)))?;
     let rejected = radio
@@ -222,12 +230,15 @@ fn ap_control_then_keyed_data_with_sleep_and_revocation_between_mapping_and_door
         .err()
         .ok_or("closed port accepted")?;
     assert_eq!(rejected.reason, Error::Admission);
-    assert_eq!(peer.port(&ap, true), Err(Error::Protection));
+    assert_eq!(
+        port.authorize(peer.association(), true, peer.keys(), peer.selected_key()),
+        Err(Error::Protection)
+    );
     let skb = packet(0x888e);
     let ptr = skb.as_ptr();
     let cookie = nz(4)?;
     check(radio.enqueue_ap_control(
-        &link(&ap, &peer, &ps, id),
+        &link(&ap, &peer, &ps, &port, id),
         control,
         skb,
         header,
@@ -242,11 +253,12 @@ fn ap_control_then_keyed_data_with_sleep_and_revocation_between_mapping_and_door
     let route = check(radio.selected_route(q))?;
     assert_eq!(route, control.erase());
     assert_eq!(radio.route(q), Err(Error::Stale));
-    let (skb, res) = check(radio.reserve_ap(&link(&ap, &peer, &ps, id), q, |_| 31))?.into_parts();
+    let (skb, res) =
+        check(radio.reserve_ap(&link(&ap, &peer, &ps, &port, id), q, |_| 31))?.into_parts();
     assert_eq!(skb.as_ptr(), ptr);
-    let pub1 = check(radio.prepare_ap(&link(&ap, &peer, &ps, id), res))?;
+    let pub1 = check(radio.prepare_ap(&link(&ap, &peer, &ps, &port, id), res))?;
     assert_eq!(pub1.protection(), Protection::Clear);
-    check(radio.arm_ap_batch(&[pub1], |p| p, |_| Ok(link(&ap, &peer, &ps, id))))?;
+    check(radio.arm_ap_batch(&[pub1], |p| p, |_| Ok(link(&ap, &peer, &ps, &port, id))))?;
     check(radio.return_queue(q, 1))?;
     let done = check(radio.complete(pub1, Completion::Unmeasured, 2))?;
     assert_eq!(done.status(), Some((control.erase(), cookie, true)));
@@ -254,37 +266,39 @@ fn ap_control_then_keyed_data_with_sleep_and_revocation_between_mapping_and_door
     assert_eq!(radio.pending_us(), 0);
     drop(skb);
     key(&mut peer)?;
-    check(peer.port(&ap, true))?;
+    check(port.authorize(peer.association(), true, peer.keys(), peer.selected_key()))?;
     let original = rejected.packet;
     let ptr = original.as_ptr();
-    check(radio.enqueue_ap(&link(&ap, &peer, &ps, id), data, original, header, 3))?;
+    check(radio.enqueue_ap(&link(&ap, &peer, &ps, &port, id), data, original, header, 3))?;
     let q = selected(&mut radio)?;
-    let (skb, res) = check(radio.reserve_ap(&link(&ap, &peer, &ps, id), q, |_| 31))?.into_parts();
-    let pub2 = check(radio.prepare_ap(&link(&ap, &peer, &ps, id), res))?;
+    let (skb, res) =
+        check(radio.reserve_ap(&link(&ap, &peer, &ps, &port, id), q, |_| 31))?.into_parts();
+    let pub2 = check(radio.prepare_ap(&link(&ap, &peer, &ps, &port, id), res))?;
     assert!(matches!(pub2.protection(), Protection::Hardware(_)));
     check(ps.set_asleep(peer.association(), PowerSaveOwner::Host, true))?;
     assert!(
         radio
-            .arm_ap_batch(&[pub2], |p| p, |_| Ok(link(&ap, &peer, &ps, id)))
+            .arm_ap_batch(&[pub2], |p| p, |_| Ok(link(&ap, &peer, &ps, &port, id)))
             .is_err()
     );
-    check(radio.synchronize_ap(&link(&ap, &peer, &ps, id), data, 4))?;
+    check(radio.synchronize_ap(&link(&ap, &peer, &ps, &port, id), data, 4))?;
     assert!(check(radio.cancel(res, skb, Cancel::Requeue, 4))?.is_none());
     check(radio.return_queue(q, 4))?;
     assert_eq!(radio.pending_us(), 0);
     check(ps.set_asleep(peer.association(), PowerSaveOwner::Host, false))?;
-    check(radio.synchronize_ap(&link(&ap, &peer, &ps, id), data, 5))?;
+    check(radio.synchronize_ap(&link(&ap, &peer, &ps, &port, id), data, 5))?;
     let q = selected(&mut radio)?;
-    let (skb, res) = check(radio.reserve_ap(&link(&ap, &peer, &ps, id), q, |_| 31))?.into_parts();
+    let (skb, res) =
+        check(radio.reserve_ap(&link(&ap, &peer, &ps, &port, id), q, |_| 31))?.into_parts();
     assert_eq!(skb.as_ptr(), ptr);
-    let pub3 = check(radio.prepare_ap(&link(&ap, &peer, &ps, id), res))?;
-    check(peer.port(&ap, false))?;
+    let pub3 = check(radio.prepare_ap(&link(&ap, &peer, &ps, &port, id), res))?;
+    check(port.authorize(peer.association(), false, peer.keys(), peer.selected_key()))?;
     assert_eq!(
-        radio.arm_ap_batch(&[pub3], |p| p, |_| Ok(link(&ap, &peer, &ps, id))),
+        radio.arm_ap_batch(&[pub3], |p| p, |_| Ok(link(&ap, &peer, &ps, &port, id))),
         Err(Error::Admission)
     );
-    check(peer.port(&ap, true))?;
-    check(radio.arm_ap_batch(&[pub3], |p| p, |_| Ok(link(&ap, &peer, &ps, id))))?;
+    check(port.authorize(peer.association(), true, peer.keys(), peer.selected_key()))?;
+    check(radio.arm_ap_batch(&[pub3], |p| p, |_| Ok(link(&ap, &peer, &ps, &port, id))))?;
     check(radio.return_queue(q, 6))?;
     check(radio.close_ap(&mut peer))?;
     assert!(radio.retire_ap_queue(&peer, data.queue()).is_err());
@@ -311,10 +325,15 @@ fn firmware_sleep_owner_accepts_original_unicast_but_not_foreign_destinations() 
     let mut pool = pool()?;
     let mut radio = radio()?;
     let (mut peer, mut ps) = peer(&mut ap, &mut pool, &mut radio, FIRMWARE)?;
+    let mut port = check(Port::new(
+        peer.association(),
+        peer.lifetime(),
+        peer.policy(),
+    ))?;
     key(&mut peer)?;
-    check(peer.port(&ap, true))?;
+    check(port.authorize(peer.association(), true, peer.keys(), peer.selected_key()))?;
     check(ps.set_asleep(peer.association(), PowerSaveOwner::Firmware, true))?;
-    let l = link(&ap, &peer, &ps, id);
+    let l = link(&ap, &peer, &ps, &port, id);
     let route = check(radio.add_ap_queue(&l, Traffic::NonQos))?;
     let mut wrong = packet(0x800);
     wrong[5] = 77;
@@ -329,7 +348,7 @@ fn firmware_sleep_owner_accepts_original_unicast_but_not_foreign_destinations() 
     let q = selected(&mut radio)?;
     let (skb, res) = check(radio.reserve_ap(&l, q, |_| 31))?.into_parts();
     let p = check(radio.prepare_ap(&l, res))?;
-    check(radio.arm_ap_batch(&[p], |p| p, |_| Ok(link(&ap, &peer, &ps, id))))?;
+    check(radio.arm_ap_batch(&[p], |p| p, |_| Ok(link(&ap, &peer, &ps, &port, id))))?;
     check(radio.return_queue(q, 1))?;
     check(radio.complete(p, Completion::Unmeasured, 2))?;
     drop(skb);
@@ -347,9 +366,14 @@ fn ap_link_queue_index_preserves_classification_and_drains_exact_owners() -> Tes
     let mut pool = pool()?;
     let mut radio = radio()?;
     let (mut peer, ps) = peer(&mut ap, &mut pool, &mut radio, HOST)?;
+    let mut port = check(Port::new(
+        peer.association(),
+        peer.lifetime(),
+        peer.policy(),
+    ))?;
     key(&mut peer)?;
-    check(peer.port(&ap, true))?;
-    let l = link(&ap, &peer, &ps, id);
+    check(port.authorize(peer.association(), true, peer.keys(), peer.selected_key()))?;
+    let l = link(&ap, &peer, &ps, &port, id);
     let mut queues = check(LinkQueues::new_ap(&l, true, vec![None; 16]))?;
     check(queues.populate_ap(&mut radio, &l))?;
     check(queues.populate_ap(&mut radio, &l))?;
@@ -373,5 +397,63 @@ fn ap_link_queue_index_preserves_classification_and_drains_exact_owners() -> Tes
     check(queues.retire_ap(&mut radio, &peer))?;
     check(radio.close_ap(&mut peer))?;
     let _keys = check(radio.retire_ap(&mut Some(peer)))?;
+    Ok(())
+}
+
+#[test]
+fn scheduler_cannot_borrow_a_foreign_controlled_port() -> Test {
+    let (mut ap, id) = ap()?;
+    let mut pool = pool()?;
+    let mut radio = radio()?;
+    let (mut peer, ps) = peer(&mut ap, &mut pool, &mut radio, HOST)?;
+    key(&mut peer)?;
+    let mut port = check(Port::new(
+        peer.association(),
+        peer.lifetime(),
+        peer.policy(),
+    ))?;
+    check(port.authorize(peer.association(), true, peer.keys(), peer.selected_key()))?;
+    let l = link(&ap, &peer, &ps, &port, id);
+    let route = check(radio.add_ap_queue(&l, Traffic::NonQos))?;
+    let wrong_scope = check(Port::new(peer.association(), nz(123)?, peer.policy()))?;
+    let wrong_policy = check(Port::new(
+        peer.association(),
+        peer.lifetime(),
+        PortPolicy {
+            protected_data: false,
+            ..peer.policy()
+        },
+    ))?;
+    let other = check(ap.associate(check(Aid::new(2))?))?;
+    let wrong_association = check(Port::new(other, peer.lifetime(), peer.policy()))?;
+    for foreign in [&wrong_scope, &wrong_policy, &wrong_association] {
+        let l = link(&ap, &peer, &ps, foreign, id);
+        let skb = packet(0x800);
+        let ptr = skb.as_ptr();
+        let rejection = radio
+            .enqueue_ap(&l, route, skb, header, 0)
+            .err()
+            .ok_or("foreign port accepted")?;
+        assert_eq!(rejection.reason, Error::Stale);
+        assert_eq!(rejection.packet.as_ptr(), ptr);
+        assert_eq!(l.receive_policy(), Err(Error::Stale));
+    }
+    let l = link(&ap, &peer, &ps, &port, id);
+    check(radio.enqueue_ap(&l, route, packet(0x800), header, 0))?;
+    let q = selected(&mut radio)?;
+    let (skb, receipt) = check(radio.reserve_ap(&l, q, |_| 31))?.into_parts();
+    let publication = check(radio.prepare_ap(&l, receipt))?;
+    assert_eq!(
+        radio.arm_ap_batch(
+            &[publication],
+            |p| p,
+            |_| Ok(link(&ap, &peer, &ps, &wrong_association, id))
+        ),
+        Err(Error::Stale)
+    );
+    check(radio.arm_ap_batch(&[publication], |p| p, |_| Ok(l)))?;
+    check(radio.return_queue(q, 1))?;
+    check(radio.complete(publication, Completion::Unmeasured, 2))?;
+    drop(skb);
     Ok(())
 }

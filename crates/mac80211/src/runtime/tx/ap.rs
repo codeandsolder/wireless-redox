@@ -14,6 +14,7 @@ use crate::{
     ap::{
         buffer::Storage,
         lifecycle::{AccessPoint, ApLink, Association, LinkIdentity},
+        port::Port,
         power_save::Station,
     },
     rx_data,
@@ -55,7 +56,6 @@ pub struct Peer<K> {
     owner: OwnerId,
     address: [u8; 6],
     security: PeerSecurity<K>,
-    authorized: bool,
     closing: bool,
 }
 
@@ -109,32 +109,10 @@ impl<K: KeyAuthority> Peer<K> {
         self.security.select_key(index)
     }
 
-    /// Join the actual controlled-port change of this associated peer.
-    /// The caller serializes the physical acknowledgment/authority and
-    /// scheduler synchronization; no key installation is inferred.
-    ///
-    /// # Errors
-    /// Foreign association, closed peer or missing required protection.
-    pub fn port<C, T>(
-        &mut self,
-        ap: &AccessPoint<
-            C,
-            T,
-            impl Storage<Option<NonZeroU64>>,
-            impl Storage<Option<ApLink<C, T>>>,
-        >,
-        open: bool,
-    ) -> Result<(), Error> {
-        ap.validate_association(self.association)
-            .map_err(|_| Error::Stale)?;
-        if open {
-            if self.closing {
-                return Err(Error::Admission);
-            }
-            self.security.protection(false)?;
-        }
-        self.authorized = open;
-        Ok(())
+    /// Current selected programming epoch for the sole external port owner.
+    #[must_use = "qualify the actual controlled-port operation"]
+    pub const fn selected_key(&self) -> Option<crate::rx_security::KeyEpoch> {
+        self.security.selected_key
     }
 }
 
@@ -161,6 +139,8 @@ pub struct Link<'a, K, C, T, A, L> {
     pub ap: &'a AccessPoint<C, T, A, L>,
     /// Original scheduler and key owner.
     pub peer: &'a Peer<K>,
+    /// The original AP controlled port, owned by the association frontend.
+    pub port: &'a Port,
     /// Original PS station registration; no parallel sleep flag.
     pub power_save: &'a Station,
     /// Exact AP link incarnation.
@@ -189,7 +169,10 @@ where
             .validate_association(association)
             .map_err(|_| Error::Stale)?;
         self.ap.link(self.identity).map_err(|_| Error::Stale)?;
-        if self.power_save.association() != association
+        if !self
+            .port
+            .matches(association, self.peer.lifetime, self.peer.policy())
+            || self.power_save.association() != association
             || self.identity.interface() != association.interface()
         {
             return Err(Error::Stale);
@@ -225,13 +208,19 @@ where
 
     fn protection(&self, control: bool, intent: Intent) -> Result<Protection, Error> {
         self.active()?;
-        if !self.peer.security.keys.available() {
-            return Err(Error::Protection);
-        }
-        if !self.peer.authorized && !control {
-            return Err(Error::Admission);
-        }
-        self.peer.security.admit(control, intent)
+        self.port.admit(
+            self.peer.association,
+            control,
+            matches!(
+                intent,
+                Intent::Control {
+                    no_encrypt: true,
+                    ..
+                }
+            ),
+            self.peer.keys(),
+            self.peer.selected_key(),
+        )
     }
 
     fn admit(&self, route: Route<ApSource>, intent: Intent) -> Result<Protection, Error> {
@@ -252,7 +241,7 @@ where
     pub fn receive_policy(&self) -> Result<(rx_data::Port, rx_data::Cleartext), Error> {
         self.source()?;
         self.active()?;
-        Ok(self.peer.security.receive_policy(self.peer.authorized))
+        self.port.receive(self.peer.association)
     }
 }
 
@@ -293,7 +282,6 @@ where
             )?,
             address: spec.address,
             security,
-            authorized: false,
             closing: false,
         })
     }
@@ -571,13 +559,12 @@ where
         Ok(())
     }
 
-    /// Close original scheduler admission and the AP controlled port.
+    /// Close original scheduler admission; the frontend closes its port.
     ///
     /// # Errors
     /// Stale original scheduler peer.
     pub fn close_ap<K: KeyAuthority>(&mut self, peer: &mut Peer<K>) -> Result<(), Error> {
         peer.closing = true;
-        peer.authorized = false;
         self.scheduler.close_owner(peer.owner).map_err(Into::into)
     }
 

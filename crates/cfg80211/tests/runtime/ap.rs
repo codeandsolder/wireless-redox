@@ -801,9 +801,15 @@ mod control_port_test {
         let (mut ap, native, _, control) = start(&reg, &mut rf, activation, &grant, true)?;
 
         let (mut radio, peer, ps, _pool) = peer(&mut ap)?;
+        let port = check(wireless_mac80211::ap::port::Port::new(
+            peer.association(),
+            peer.lifetime(),
+            peer.policy(),
+        ))?;
         let link = tx::ap::Link {
             ap: &ap,
             peer: &peer,
+            port: &port,
             power_save: &ps,
             identity: native,
         };
@@ -828,11 +834,17 @@ mod control_port_test {
         let (mut ap, native, _, control) = start(&reg, &mut rf, activation, &grant, true)?;
         let (mut radio, mut old, ps, mut pool) = peer(&mut ap)?;
         let association = old.association();
+        let old_port = check(wireless_mac80211::ap::port::Port::new(
+            association,
+            old.lifetime(),
+            old.policy(),
+        ))?;
         let captured = check(control.receive(
             &reg,
             &tx::ap::Link {
                 ap: &ap,
                 peer: &old,
+                port: &old_port,
                 power_save: &ps,
                 identity: native,
             },
@@ -847,12 +859,18 @@ mod control_port_test {
         // Firmware may retain its peer through disassociation. The new
         // association uses the same address, physical lifetime, BSS and AID.
         let (_radio, current, ps, _pool) = peer(&mut ap)?;
+        let new_port = check(wireless_mac80211::ap::port::Port::new(
+            current.association(),
+            current.lifetime(),
+            current.policy(),
+        ))?;
         assert_ne!(association, current.association());
         let live = check(control.receive(
             &reg,
             &tx::ap::Link {
                 ap: &ap,
                 peer: &current,
+                port: &new_port,
                 power_save: &ps,
                 identity: native,
             },
