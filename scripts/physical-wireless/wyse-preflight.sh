@@ -72,6 +72,28 @@ module_payloads() (
         -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
 )
 
+module_files() (
+    cd "$1"
+    find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+)
+
+# Ensure the staged bytes are the ones qualified, not merely self-consistent.
+stage_identity() {
+    local basis=$1 stage=$2 modules="$2/lib/modules/$native_release"
+    (cd "$stage"; sha256sum -c --status bundle.sha256) ||
+        die "Staged bundle manifest mismatch"
+    cmp -s "$basis/native-kernel/arch/x86/boot/bzImage" "$stage/boot/vmlinuz-$native_release" ||
+        die "Staged kernel differs from qualified image"
+    cmp -s "$basis/native-module/wireless_production_test.ko" "$modules/updates/wireless_production_test.ko" ||
+        die "Staged diagnostic differs from qualified module"
+    cmp -s "$basis/native-source-revision.txt" "$stage/source-revision.txt" ||
+        die "Staged source revision differs from qualified revision"
+    [[ -z $(find "$modules" -type l -print -quit) ]] ||
+        die "Unexpected staged module symlink"
+    module_files "$modules" | cmp -s - "$stage/module-files.sha256" ||
+        die "Staged module inventory mismatch"
+}
+
 boot_builtin_closure() {
     local inventory=$1 module
     # Actual Kbuild-generated inventory, not merely requested Kconfig values.
@@ -156,6 +178,31 @@ ENTRY
     if cmp -s "$scratch/payloads" "$scratch/expected-payloads"; then
         die "Failed to detect module payload change"
     fi
+    local basis="$scratch/basis" stage="$scratch/stage" modules
+    modules="$stage/lib/modules/$native_release"
+    mkdir -p "$basis/native-kernel/arch/x86/boot" "$basis/native-module" "$stage/boot" "$modules/updates"
+    printf 'qualified image' > "$basis/native-kernel/arch/x86/boot/bzImage"
+    printf 'qualified probe' > "$basis/native-module/wireless_production_test.ko"
+    printf 'qualified revision' > "$basis/native-source-revision.txt"
+    cp "$basis/native-kernel/arch/x86/boot/bzImage" "$stage/boot/vmlinuz-$native_release"
+    cp "$basis/native-module/wireless_production_test.ko" "$modules/updates/wireless_production_test.ko"
+    cp "$basis/native-source-revision.txt" "$stage/source-revision.txt"
+    (cd "$modules"; sha256sum ./updates/wireless_production_test.ko) > "$stage/module-files.sha256"
+    (cd "$stage"; sha256sum "boot/vmlinuz-$native_release" source-revision.txt module-files.sha256 > bundle.sha256)
+    stage_identity "$basis" "$stage"
+    printf 'other image' > "$stage/boot/vmlinuz-$native_release"
+    (cd "$stage"; sha256sum "boot/vmlinuz-$native_release" source-revision.txt module-files.sha256 > bundle.sha256)
+    if (stage_identity "$basis" "$stage") >/dev/null 2>&1; then
+        die "Accepted internally consistent unqualified image"
+    fi
+    cp "$basis/native-kernel/arch/x86/boot/bzImage" "$stage/boot/vmlinuz-$native_release"
+    (cd "$stage"; sha256sum "boot/vmlinuz-$native_release" source-revision.txt module-files.sha256 > bundle.sha256)
+    printf 'extra module' > "$modules/extra.ko"
+    if (stage_identity "$basis" "$stage") >/dev/null 2>&1; then
+        die "Accepted extra staged module"
+    fi
+    rm "$modules/extra.ko"
+    stage_identity "$basis" "$stage"
     cat > "$scratch/boot-builtins" <<'BUILTINS'
 kernel/drivers/mmc/core/mmc_core.ko
 kernel/drivers/mmc/core/mmc_block.ko
@@ -449,6 +496,7 @@ native_config_check() {
         rg -qx "CONFIG_${opt}=y" "$cfg" || die "Missing built-in prerequisite: $opt"
     done
     ! rg -q '^CONFIG_(CFG80211|MAC80211)=[ym]' "$cfg" || die "Legacy wireless stack enabled"
+    rg -Fxq '# CONFIG_MTD is not set' "$cfg" || die "MTD enabled in eMMC qualification kernel"
     rg -Fxq 'CONFIG_LOCALVERSION="-wireless-redox-wyse"' "$cfg" || die "Unexpected configured release suffix"
     [[ $(native_make -s kernelversion) == 6.18.64 ]] || die "Wrong native kernel version"
     [[ $(native_make -s kernelrelease) == "$native_release" ]] || die "Wrong native release"
@@ -467,7 +515,7 @@ native_config() {
         --enable FW_LOADER_COMPRESS_ZSTD --enable MODULES --enable MODULE_UNLOAD --enable EFI \
         --enable BLK_DEV_INITRD --enable RD_ZSTD --enable EFIVAR_FS --enable FHANDLE --enable INOTIFY_USER \
         --enable EFI_STUB --enable EFI_PARTITION --enable MMC --enable MMC_BLOCK --enable RPMB --enable MMC_SDHCI \
-        --enable MMC_SDHCI_PCI --enable EXT4_FS --enable FAT_FS --enable VFAT_FS --enable NLS \
+        --enable MMC_SDHCI_PCI --disable MTD --enable EXT4_FS --enable FAT_FS --enable VFAT_FS --enable NLS \
         --enable NLS_CODEPAGE_437 --enable NLS_ISO8859_1 --enable PCI --enable PCI_MSI --enable NETDEVICES \
         --enable ETHERNET --enable NET_VENDOR_REALTEK --enable R8169 --enable REALTEK_PHY --enable PHYLIB \
         --enable INET --enable IPV6 --enable PACKET --enable UNIX --enable DEVTMPFS --enable DEVTMPFS_MOUNT \
@@ -614,7 +662,7 @@ native_stage() (
     [[ -s $modules/modules.dep && -s $modules/modules.dep.bin ]] ||
         die "Missing installed module dependency index"
     module_payloads "$modules" > "$staging/modules.sha256"
-    (cd "$modules"; find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum) > "$staging/module-files.sha256"
+    module_files "$modules" > "$staging/module-files.sha256"
     [[ -s $staging/modules.sha256 ]] || die "No installed module payloads"
     mkdir "$staging/boot"
     install -m 0644 "$kernel/arch/x86/boot/bzImage" "$staging/boot/vmlinuz-$native_release"
@@ -636,9 +684,10 @@ install_staged() (
     local stage="$root/stage" remote_root=/home/jan/build/wireless-redox/wyse-preflight
     local token_name module_hash
     [[ -s $root/native-vm.sha256 && -s $stage/bundle.sha256 ]] || die "No qualified stage bundle"
+    sha256sum -c "$root/native-image.sha256"
+    sha256sum -c "$root/native-objtool.sha256"
     sha256sum -c "$root/native-vm.sha256"
-    (cd "$stage"; sha256sum -c bundle.sha256)
-    (cd "$stage/lib/modules/$native_release"; sha256sum -c --status "$stage/module-files.sha256")
+    stage_identity "$root" "$stage"
     target_snapshot > "$root/install-before.txt"
     cmp "$stage/stock-snapshot.txt" "$root/install-before.txt"
     token_name=$(wyse <<'REMOTE'
@@ -756,7 +805,7 @@ REMOTE
 verify_staged() {
     local stage="$root/stage" image_hash entry_hash
     [[ -d $stage ]] || die "No qualified staging bundle"
-    (cd "$stage"; sha256sum -c bundle.sha256)
+    stage_identity "$root" "$stage"
     target_snapshot > "$root/staged-snapshot-before.txt"
     cmp "$stage/stock-snapshot.txt" "$root/staged-snapshot-before.txt"
     image_hash=$(sha256sum "$stage/boot/vmlinuz-$native_release" | cut -d ' ' -f1)

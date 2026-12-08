@@ -102,12 +102,23 @@ Observed Wyse inputs:
   an independently operable cold-reset path has not been demonstrated.
 
 Three clean configuration runs from the captured target inputs
-produced the same SHA-256:
+produced the same initial SHA-256:
 
     9b445bb3330328823ff7c389c4da4a2e2274dd0314207469a4982b6557c731e7
 
-The native release is 6.18.64-wireless-redox-wyse, with 2280 built-in
-configuration options and 232 modular options. These counts are Kconfig
+The initial full build reached modpost, which rejected two unresolved
+references in OpenWrt-patched modular MTD: ROOT_DEV and
+register_mtd_blktrans_devs. The stock system loads SPI-NOR/MTD for
+platform flash access, not for its eMMC root or wired management.
+The dedicated native qualification configuration therefore explicitly
+excludes MTD; firmware-flash access remains available under stock.
+No export, modpost, or source validation is waived. The config diff
+removes only MTD and its dependent options. Revised SHA-256:
+
+    c75e9876a0f34168ec6bfa85097fb6135c96a9ba326d3b05165a71e2cff4f23e
+
+The native release is 6.18.64-wireless-redox-wyse, with 2264 built-in
+configuration options and 228 modular options. These counts are Kconfig
 options, not counts of kernel objects. The actual eMMC controller
 8086:31cc requires MMC, MMC_BLOCK, MMC_SDHCI, MMC_SDHCI_PCI, CQHCI
 and RPMB built in (RPMB=m otherwise leaves MMC_BLOCK modular).
@@ -225,17 +236,24 @@ external build. All three stack maxima were reproduced.
 The preceding full kernel invocation failed on a separate intermittent
 managed Clang host executable issue: Kbuild immediately executing SELinux
 genheaders received ETXTBSY. Reported as sccache-deduplicated #1144 with
-the exact host-link command and original log. Eight isolated exact
+the exact host-link command and original log. Eight isolated and twelve further concurrent exact
 host-link/immediate-execution trials passed and reproduced the same
 executable hash; the incremental resumed build generated both SELinux
 headers successfully. No sleep, retry or compiler bypass was added to
-Kbuild. The full kernel build is still in progress.
+Kbuild. The full kernel passed object compilation and linked vmlinux.o;
+the separate MTD modpost failure described above requires the revised
+configuration and a new full image qualification.
+
+The actual patched-Kbuild nonbinding diagnostic composite also passed
+with no objtool diagnostics: production_core_test.o 1544 bytes maximum
+stack, wireless_mac80211.o 1688 bytes, both below the 2048-byte limit.
+This was a relocatable object precheck, not final module modpost.
 
 ### Install and verify the distinct candidate
 
 After the managed build, exact-image KVM test and offline stage pass,
-acquire the physical Wyse lease. With the actual local recovery path
-confirmed and root privileges available, invoke:
+acquire the physical Wyse lease. With root privileges available,
+invoke the following non-rebooting installation and verification:
 
     "$preflight" install-staged "$scratch"
     "$preflight" verify-staged "$scratch"
@@ -243,8 +261,10 @@ confirmed and root privileges available, invoke:
 The installation action transfers the reviewed bundle into a unique
 temporary directory below /home/jan/build/wireless-redox/wyse-preflight
 on Wyse. Before any privileged write it verifies the complete module
-file manifest, image and entry receipts, stock boot identity and stock
-artifact hashes. It refuses to overwrite an existing candidate.
+file inventory, qualified image/module/revision byte identity, image,
+objtool and VM receipts, entry receipts, stock boot identity and stock
+artifact hashes. A self-consistent manifest for a different image or an
+extra unlisted module is rejected. It refuses to overwrite an existing candidate.
 Under sudo it installs only the distinct release, runs depmod and
 checks the payload hashes. It creates a candidate initramfs with
 mkinitcpio using the actual target hardware and candidate kernel
