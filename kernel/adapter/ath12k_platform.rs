@@ -328,6 +328,22 @@ pub(crate) struct BootGroup<C: wlfw::Control> {
 }
 
 impl ReadyGroup {
+    pub(crate) fn inventory(&self) -> &Inventory {
+        &self.inventory
+    }
+
+    /// Share the exact already allocated peer authority, not a second
+    /// registry populated from firmware IDs. The upper owners and every
+    /// physical controller retain the same allocation through recovery.
+    pub(crate) fn peers(&self) -> peer_group::Group {
+        self.resources.peers.clone()
+    }
+
+    /// The original sparse device ordering and binding evidence.
+    pub(crate) fn bindings(&self) -> impl Iterator<Item = Binding> + '_ {
+        self.members.iter().flatten().map(|member| member.binding())
+    }
+
     /// Prepare all HIF storage and exact WLFW workers without opening any
     /// socket. The supplied upper owners are constructed once per member.
     pub(crate) fn prepare<C: wlfw::Control>(
@@ -439,4 +455,44 @@ impl<C: wlfw::Control> BootGroup<C> {
             recovery::Shared::new(&self.inventory, &mut Some(self.resources), &mut Some(upper))?;
         recovery::bind(&self.inventory, &mut Some(devices), &mut Some(shared))
     }
+}
+
+/// Retain the original root OF node while copying its model. Linux's
+/// property API validates the string and retains removed property storage
+/// until the node reference is released. QMI copies at most 64 bytes.
+pub(super) fn root_model() -> Result<Option<KVec<u8>>> {
+    use kernel::{bindings, str::CStr};
+    // SAFETY: static NUL-terminated path, no alias-options output requested;
+    // a nonnull return owns an OF reference.
+    let raw = unsafe {
+        bindings::of_find_node_opts_by_path(
+            kernel::c_str!("/").as_char_ptr(),
+            core::ptr::null_mut(),
+        )
+    };
+    let Some(node) = NodeRef::from_raw(raw.cast()) else {
+        return Ok(None);
+    };
+    let mut value = core::ptr::null();
+    // SAFETY: original retained node and valid writable pointer output.
+    let ret = unsafe {
+        bindings::of_property_read_string(
+            node.0.as_ptr().cast(),
+            kernel::c_str!("model").as_char_ptr(),
+            &mut value,
+        )
+    };
+    if ret == EINVAL.to_errno() {
+        return Ok(None);
+    }
+    kernel::error::to_result(ret)?;
+    if value.is_null() {
+        return Err(EIO);
+    }
+    // SAFETY: successful property read guarantees a terminated string;
+    // the original node reference keeps the property storage alive.
+    let bytes = unsafe { CStr::from_char_ptr(value) }.to_bytes();
+    let mut output = KVec::new();
+    output.extend_from_slice(&bytes[..bytes.len().min(64)], GFP_KERNEL)?;
+    Ok(Some(output))
 }
