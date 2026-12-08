@@ -89,3 +89,49 @@ on 9b000ed passed ARM64 ath12k adapter object code generation with 1,257
 functions and maximum 2,032-byte stack frame (2,048-byte limit). The
 compile-only probe includes genl and netdev adapters and uses the managed
 cache. No installable production module or physical traffic is claimed.
+
+## Recovered datapath, clear control exception and fenced retirement (2026-12-08)
+
+Recovered e4048ee onto c7803ec without conflicts (ecf7d05).
+The clear EAPOL path constructs the original AP/STA three-address native
+802.11 MPDU with the appropriate DS bits, SNAP and optional QoS control.
+The original Ethernet skb is retained unchanged until retirement;
+only the exceptional native frame and its extension are separately mapped.
+Normal Ethernet TX remains on the existing DMA path. The original boot-scoped
+Ethernet bank and peer route are retained, and the per-packet TCL metadata
+sets VALID_HTT and TO_FW. The 72-byte MSDU extension overrides RAW/OPEN;
+its aligned 32-byte HTT trailer has the no-encryption flag, host descriptor
+pool, and zero remaining words. Reference: pinned Linux 6.18.64
+ath12k/dp_tx.c (extension, HTT metadata and different-encapsulation branches),
+hal_desc.h and dp.h. Actual firmware assignment of raw-frame sequence
+numbers is not inferred from Ethernet encapsulation. A device-qualified
+raw sequence owner or an original host-assigned sequence is required;
+non-QoS uses the original interface sequence owner, not a new counter.
+
+Terminal retirement preserves original boot identity and rejects foreign
+quiescence proofs. A genuine WBM completion and a fence-aborted packet are
+distinct even when neither has positive ACK evidence. Aggregates preserve
+whether any constituent required fenced retirement. Shared station AQL uses
+discard_after_fence for aborted owners and complete for WBM terminal owners.
+
+Focused host evidence: 103 ce_owner tests (including exact EAPOL descriptor,
+AP/STA framing, QoS/non-QoS, original Ethernet bytes), two tx_aggregate
+tests, seven ul_ofdma tests; strict affected Clippy passed. Actual ARM64
+6.18.64 adapter object: 1,269 functions, max 2,032 bytes. The entire ath12k
+object: 760 functions, max 1,952 bytes. Shared MAC: 446 functions, max 1,744
+bytes. All pass the 2,048-byte limit. Enabling stack metadata for the whole
+ath12k crate exposed 3,152-byte UL OFDMA arm and two other oversized frames.
+Reserve/revalidate now visit individual qualified members rather than
+copying a second full Prepared snapshot; tests reject a changed non-wire
+member rate admission before permitting the original unchanged request.
+The publication call boundary also avoids excess inlined stack scratch.
+The source is ee19617; compile-only declarations and stack metadata flags
+were applied only in scratch, not to another worker's Kbuild ownership.
+
+Remaining: concrete #355/#356 module and control composition, real deferred
+terminal/credit work and AP TX/PS wiring, raw EAPOL sequence ownership and
+physical behavior verification. No hardware traffic or installable Wave7
+module claimed. #361's queued dc17a9b changes the common endpoint Submission
+and credit/TX statistics contract; reconcile the Wave7 producer against the
+actual publication order, using deferred acceptance and terminal accounting
+rather than counting shared enqueue as a physical transmission.
