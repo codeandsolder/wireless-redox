@@ -27,7 +27,7 @@ impl Port {
     ///
     /// # Errors
     /// Invalid negotiated control protocol.
-    pub fn new(
+    pub const fn new(
         association: Association,
         peer: NonZeroU64,
         policy: PortPolicy,
