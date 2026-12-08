@@ -516,3 +516,90 @@ The physical fence remains unqualified. Firmware-side ownership and
 a complete held isolation/drain contract are required for both members.
 Do not infer success from PAS shutdown or GCC readback. No more direct
 AP bridge or firmware-owned PCIe reads.
+
+## 2026-12-08 firmware-owned shutdown contract investigation
+
+The archived WBE 1.4-01734 images under
+`/home/jan/firmware/wave7/vendor-radio/wbe1.4-01734/ath12k/` on Acer
+are PD1 q6_fw1.b02 SHA256
+e6393d201ab084f11bb891efe558e6431d50bdc259b9e8c1b22e54323c0f1f3c
+and PD2 q6_fw2.b02 SHA256
+5048f644f4c8a7aae0ff24ab362ceb86ede2cd9fd12a813cb6ebbbb4540d0fd1.
+Instruction evidence is in the existing
+`research/20261202-full-firmware-ghidra/metadata/wbe14-pd{1,2}-llvm-disassembly.txt`
+and embedded descriptor/xref indexes. The addresses below identify
+these archived binaries; they are not a live firmware hash receipt.
+
+### WLAN OFF is not a checked DMA-drain acknowledgement
+
+WLFW WLAN_MODE (0x22), Off=4, reaches handlers b03384a0/d035d758.
+The log sites b033850c/d035d7c4 identify the request handler.
+Off calls platform_deinit at b0338654 -> b03350c4 and
+d035d90c -> d035a2b8, respectively. The response is initialized
+before deinit, and the handlers subsequently set mode and send
+the QMI response at b033860c/d035d8c4 without checking a separate
+deinit result. Deinit emits the platform_deinit.c line 40 and 73
+logs, calls cmnos_threads_delete (b03339b4/d0358bbc), then an
+indirect cleanup callback through b053b8dc/d05a7e1c with argument
+zero. The callback slots are zero in the file-backed images and
+initialized at runtime. Other cleanup calls follow.
+
+The archived Nov 16–23 q6-devcore dumps on Asus are WBE 1.3, not
+1.4. They must not be interpreted using 1.4 data addresses. The
+WBE 1.3 counterpart callsites b0321d58/d03479d0 load slots
+b052621c/d0593604. The ELF physical mappings and captured
+instruction bytes match the 1.3 disassembly. All eight archived
+dumps resolve those slots to b030a1b0/d032d9ac. These routines
+walk twelve CE context slots at stride 0xb0, invoke
+b000fbbc/d000feb0, and clear the corresponding handles.
+The string referenced from the PD1 deinit routine is explicitly
+"ce_deinit:CE deinit sucess, CEid:%d". The equivalent WBE 1.4
+walks are b031e590/d034121c, with the same CE deinit callees.
+The 1.4 runtime callback registration has not been independently
+observed; the equivalent functions are identified by their code.
+
+Both WBE versions contain the same CE cleanup wrapper at
+b000fb6c/d000fe60. For ring types requiring a halt, the wrapper
+calls b00107e0/d0010b30, then proceeds without testing the return
+value. PD1 halt polls return zero on acknowledgement or four on
+timeout after a bounded retry; the wrapper proceeds with
+interrupt/control cleanup and ring reset irrespective of that
+return. The existence of a halt routine is not a contract that
+WLAN OFF propagates a successful halt for all engines. CE alone
+also cannot establish REO/WBM/PPE and PCIe posted-write drainage.
+Do not infer safety from a successful generic QMI reply.
+
+The pinned stock kernel ath12k_qmi_firmware_stop at qmi.c:4087
+returns void and logs a warning on mode-send failure; its callers
+cannot use that return as a DMA-fence gate. Earlier stock-cycle
+trace proved frees before PAS, but did not prove that outstanding
+DMA remained after WLAN OFF.
+
+### Root firmware interfaces
+
+In the archived stock067 root image, pcie_host dispatch c0012370
+explicitly handles method 0x100 (init), 0x101 (read cached context),
+0x102 (store context metadata at +8), and 0x103 (selector).
+None is a held isolation/drain operation. Other calls fall back
+to the generic QDI handler, so this is not an exhaustive exclusion
+of all root services.
+
+The WCSS dispatcher c0025748 uses table c008feb4 for class 1
+methods 0..8. Method 0x105 calls c0025c80, which performs WCSS
+deinit (c0025b40) then init (c0025dd0); it is a reset cycle, not
+a held isolation barrier. Do not invoke unknown services to
+infer a hardware fence.
+
+The firmware also contains WLFW ATHDIAG read handling
+(platform_athdiag.c; standard WLFW request 0x30 in QSDK headers),
+including an explicit limited-security-area whitelist. This is
+not evidence that the required WCSS bridge or PCIe state is
+available to the host. No request was sent and no whitelist or
+ownership boundary is to be bypassed.
+
+The WBM drain / IDLE_STATUS descriptors remain present in both
+1.4 images, but lack verified instruction xrefs; the nearby DMAC
+flush diagnostics are distinct. A positively checked, held,
+group-wide completion contract is still required. No live hardware
+mutation or additional direct AP register access was performed
+during this investigation.
