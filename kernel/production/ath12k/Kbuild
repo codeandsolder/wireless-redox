@@ -16,7 +16,8 @@ redox-mac := --extern wireless_mac80211=$(obj)/libwireless_mac80211.rmeta
 redox-cfg := --extern wireless_cfg80211=$(obj)/libwireless_cfg80211.rmeta
 redox-ath := --extern wireless_ath12k=$(obj)/libwireless_ath12k.rmeta
 RUSTFLAGS_wireless_mac80211.o := $(redox-ieee) -Zemit-stack-sizes
-RUSTFLAGS_wireless_cfg80211.o := $(redox-ieee) $(redox-mac)
+RUSTFLAGS_wireless_ieee80211.o := -Zemit-stack-sizes
+RUSTFLAGS_wireless_cfg80211.o := $(redox-ieee) $(redox-mac) -Zemit-stack-sizes
 RUSTFLAGS_wireless_ath12k.o := $(redox-ieee) $(redox-mac) $(redox-cfg) -Zemit-stack-sizes
 RUSTFLAGS_module.o := $(redox-ieee) $(redox-mac) $(redox-cfg) $(redox-ath) -Ldependency=$(obj) -Zemit-stack-sizes
 
