@@ -399,18 +399,7 @@ impl<S: KeyAuthority, A: KeyAuthority, C: Borrow<Grant>, T> Link<'_, S, A, C, T>
                 }
                 authorities
                     .radio
-                    .arm_ap_batch(
-                        core::slice::from_ref(mac),
-                        |item| *item,
-                        |_| {
-                            Ok(mac::ap::Link {
-                                ap: link.shared.ap,
-                                peer: link.shared.peer,
-                                power_save: link.shared.power_save,
-                                identity: link.shared.identity,
-                            })
-                        },
-                    )
+                    .arm_ap_batch(core::slice::from_ref(mac), |item| item, |_| Ok(link.shared))
                     .map_err(station::mac_error)?;
             }
             _ => return Err(dispatch::Error::STALE.into()),

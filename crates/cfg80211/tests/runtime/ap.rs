@@ -534,8 +534,8 @@ fn ap_expiry_extension_reuses_exact_template_and_clock_without_stale_snapshot() 
     Ok(())
 }
 
-#[test]
-fn ap_control_port_uses_original_peer_socket_and_terminal() -> Test {
+mod control_port_test {
+    use super::*;
     use wireless_cfg80211::{
         dispatch::{
             operations::ControlFrame,
@@ -556,207 +556,265 @@ fn ap_control_port_uses_original_peer_socket_and_terminal() -> Test {
         rx_security::{Keys, Scope},
         tx_scheduler::{Ac, Completion, Selection, Traffic},
     };
-    let mut inventory = inventory()?;
-    let mut reg = inventory.registry();
-    let mut rf = rf_authority()?;
-    let mut rf = rf.owner();
-    let grant = initiate(&mut rf)?;
-    let (activation, _) = publish_role(&mut reg, &grant, Role::Ap)?;
-    let (mut ap, native, _, control) = start(&reg, &mut rf, activation, &grant, true)?;
-    let mut pool = pool()?;
-    let association = check(ap.associate(check(Aid::new(1))?))?;
-    let ps = check(Station::new(
-        &mut pool,
-        association,
-        StationPolicy {
-            sleep: PowerSaveOwner::Firmware,
-            service: PowerSaveOwner::Firmware,
-            tim: PowerSaveOwner::Firmware,
-        },
-        check(AccessCategories::new(0))?,
-        MaxService::Two,
-    ))?;
-    let lifetime = super::nz(88)?;
-    let mut radio: super::Tx = check(tx::Radio::new(
-        super::nz(71)?,
-        wireless_mac80211::tx_scheduler::Policy {
-            aql: true,
-            tx_airtime: true,
-            rx_airtime: true,
-            threshold: 1024,
-            limits: [wireless_mac80211::tx_scheduler::Limits::new(512, 1024).ok_or("limits")?; 4],
-            weight: core::num::NonZeroU16::new(256).ok_or("weight")?,
-            active_us: 100_000,
-        },
-        vec![wireless_mac80211::tx_scheduler::OwnerSlot::default()],
-        vec![wireless_mac80211::tx_scheduler::QueueSlot::default()],
-        (0..8)
-            .map(|_| wireless_mac80211::tx_scheduler::PacketSlot::default())
-            .collect::<Vec<_>>(),
-    ))?;
-    let peer = check(radio.register_ap(
-        &ap,
-        tx::ap::Spec {
+
+    type ControlLink<'a> = tx::ap::Link<
+        'a,
+        Keys<[u8; 16]>,
+        Box<rf::Grant>,
+        Box<[u8; 38]>,
+        [Option<NonZeroU64>; 1],
+        Vec<Option<ApLink<Box<rf::Grant>, Box<[u8; 38]>>>>,
+    >;
+    type ControlPeer = tx::ap::Peer<Keys<[u8; 16]>>;
+    type ControlRoute = tx::Route<tx::ApSource>;
+
+    fn peer(ap: &mut Ap) -> Test<(super::super::Tx, ControlPeer, Station, Packets)> {
+        let mut pool = pool()?;
+        let association = check(ap.associate(check(Aid::new(1))?))?;
+        let ps = check(Station::new(
+            &mut pool,
             association,
-            lifetime,
-            address: super::BSSID,
-            policy: PortPolicy {
-                ethertype: 0x888e,
-                clear_control: true,
-                protected_data: true,
+            StationPolicy {
+                sleep: PowerSaveOwner::Firmware,
+                service: PowerSaveOwner::Firmware,
+                tim: PowerSaveOwner::Firmware,
             },
-            sequences: [SequenceSource::Device; 16],
-        },
-        Keys::<[u8; 16]>::new(Scope::Pairwise { peer: lifetime }, false),
-    ))?;
-    let link = tx::ap::Link {
-        ap: &ap,
-        peer: &peer,
-        power_save: &ps,
-        identity: native,
-    };
-    let route = check(radio.add_ap_queue(&link, Traffic::ControlPort(None)))?;
-    let scope = check(control.receive(&reg, &link))?;
-    let header = EthernetHeader {
-        destination: control_port::PAE_GROUP,
-        source: super::BSSID,
-        protocol: 0x888e,
-    };
-    let Delivery::Netlink(rx) = check(scope.deliver(header, false))? else {
-        return Err("AP EAPOL did not reach netlink".into());
-    };
-    assert_eq!(rx.socket, SOCKET);
-    assert_eq!(rx.link, None);
-    assert_eq!(rx.header, header);
-    assert!(matches!(
-        scope.deliver(
-            EthernetHeader {
-                source: [2, 0, 0, 0, 0, 9],
-                ..header
+            check(AccessCategories::new(0))?,
+            MaxService::Two,
+        ))?;
+        let lifetime = super::super::nz(88)?;
+        let mut radio: super::super::Tx = check(tx::Radio::new(
+            super::super::nz(71)?,
+            wireless_mac80211::tx_scheduler::Policy {
+                aql: true,
+                tx_airtime: true,
+                rx_airtime: true,
+                threshold: 1024,
+                limits: [wireless_mac80211::tx_scheduler::Limits::new(512, 1024).ok_or("limits")?;
+                    4],
+                weight: core::num::NonZeroU16::new(256).ok_or("weight")?,
+                active_us: 100_000,
             },
-            false
-        ),
-        Err(Error::PERMISSION)
-    ));
-    assert!(matches!(
-        scope.deliver(
-            EthernetHeader {
-                protocol: 0x800,
-                ..header
+            vec![wireless_mac80211::tx_scheduler::OwnerSlot::default()],
+            vec![wireless_mac80211::tx_scheduler::QueueSlot::default()],
+            (0..8)
+                .map(|_| wireless_mac80211::tx_scheduler::PacketSlot::default())
+                .collect::<Vec<_>>(),
+        ))?;
+        let peer = check(radio.register_ap(
+            ap,
+            tx::ap::Spec {
+                association,
+                lifetime,
+                address: super::super::BSSID,
+                policy: PortPolicy {
+                    ethertype: 0x888e,
+                    clear_control: true,
+                    protected_data: true,
+                },
+                sequences: [SequenceSource::Device; 16],
             },
-            false
-        ),
-        Err(Error::PERMISSION)
-    ));
-    let target = Target {
-        interface: rx.interface,
-        activation: Some(activation),
-    };
-    let payload = [0x42; 18];
-    let request = ControlFrame {
-        destination: super::BSSID,
-        protocol: 0x888e,
-        payload: &payload,
-        no_encrypt: true,
-        link: None,
-        status: true,
-    };
-    let qualified = check(control.transmit(&reg, &link, route, target, request))?;
-    assert_eq!(qualified.header().source, super::MAC);
-    assert!(qualified.erase().station().is_err());
-    assert_eq!(check(qualified.erase().ap())?, qualified);
-    assert!(matches!(
-        control.transmit(
-            &reg,
+            Keys::<[u8; 16]>::new(Scope::Pairwise { peer: lifetime }, false),
+        ))?;
+
+        Ok((radio, peer, ps, pool))
+    }
+
+    fn verify_receive(
+        reg: &inv::Registry<'_, inv::Profile<'static>>,
+        link: &ControlLink<'_>,
+        control: control_port::ap::Binding,
+    ) -> Test<wireless_cfg80211::dispatch::replies::ControlRx> {
+        let scope = check(control.receive(reg, link))?;
+        let header = EthernetHeader {
+            destination: control_port::PAE_GROUP,
+            source: super::super::BSSID,
+            protocol: 0x888e,
+        };
+        let Delivery::Netlink(rx) = check(scope.deliver(header, false))? else {
+            return Err("AP EAPOL did not reach netlink".into());
+        };
+        assert_eq!(rx.socket, SOCKET);
+        assert_eq!(rx.link, None);
+        assert_eq!(rx.header, header);
+        assert!(matches!(
+            scope.deliver(
+                EthernetHeader {
+                    source: [2, 0, 0, 0, 0, 9],
+                    ..header
+                },
+                false
+            ),
+            Err(Error::PERMISSION)
+        ));
+        assert!(matches!(
+            scope.deliver(
+                EthernetHeader {
+                    protocol: 0x800,
+                    ..header
+                },
+                false
+            ),
+            Err(Error::PERMISSION)
+        ));
+
+        Ok(rx)
+    }
+
+    fn qualify<'a>(
+        reg: &inv::Registry<'_, inv::Profile<'static>>,
+        link: &ControlLink<'_>,
+        control: control_port::ap::Binding,
+        route: ControlRoute,
+        target: Target,
+        payload: &'a [u8],
+    ) -> Test<control_port::Transmit<'a, tx::ApSource>> {
+        let request = ControlFrame {
+            destination: super::super::BSSID,
+            protocol: 0x888e,
+            payload,
+            no_encrypt: true,
+            link: None,
+            status: true,
+        };
+        let qualified = check(control.transmit(reg, link, route, target, request))?;
+        assert_eq!(qualified.header().source, super::super::MAC);
+        assert!(qualified.erase().station().is_err());
+        assert_eq!(check(qualified.erase().ap())?, qualified);
+        assert!(matches!(
+            control.transmit(
+                reg,
+                link,
+                route,
+                target,
+                ControlFrame {
+                    destination: [2, 0, 0, 0, 0, 9],
+                    ..request
+                }
+            ),
+            Err(Error::STALE)
+        ));
+
+        Ok(qualified)
+    }
+
+    fn verify_terminal(
+        reg: &inv::Registry<'_, inv::Profile<'static>>,
+        radio: &mut super::super::Tx,
+        link: ControlLink<'_>,
+        control: control_port::ap::Binding,
+        qualified: control_port::Transmit<'_, tx::ApSource>,
+    ) -> Test {
+        let route = qualified.route();
+        let mut statuses = check(status::Queue::new(
+            Cookies::default(),
+            vec![status::Slot::<super::super::Packet, NonZeroU64>::EMPTY],
+        ))?;
+        assert!(
+            statuses
+                .reserve(control, &qualified, super::super::nz(2)?, NS)
+                .is_err()
+        );
+        let credit = check(statuses.reserve(control, &qualified, NS, NS))?;
+        let cookie = credit.cookie();
+        let mut packet = Box::new([0; 32]);
+        packet[..6].copy_from_slice(&qualified.header().destination);
+        packet[6..12].copy_from_slice(&qualified.header().source);
+        packet[12..14].copy_from_slice(&qualified.header().protocol.to_be_bytes());
+        packet[14..].copy_from_slice(qualified.payload());
+        let original = packet.as_ptr();
+        check(radio.enqueue_ap_control(
             &link,
             route,
-            target,
-            ControlFrame {
-                destination: [2, 0, 0, 0, 0, 9],
-                ..request
-            }
-        ),
-        Err(Error::STALE)
-    ));
-    let mut statuses = check(status::Queue::new(
-        Cookies::default(),
-        vec![status::Slot::<super::Packet, NonZeroU64>::EMPTY],
-    ))?;
-    assert!(
-        statuses
-            .reserve(control, &qualified, super::nz(2)?, NS)
-            .is_err()
-    );
-    let credit = check(statuses.reserve(control, &qualified, NS, NS))?;
-    let cookie = credit.cookie();
-    let mut packet = Box::new([0; 32]);
-    packet[..6].copy_from_slice(&qualified.header().destination);
-    packet[6..12].copy_from_slice(&qualified.header().source);
-    packet[12..14].copy_from_slice(&qualified.header().protocol.to_be_bytes());
-    packet[14..].copy_from_slice(qualified.payload());
-    let original = packet.as_ptr();
-    check(radio.enqueue_ap_control(
-        &link,
-        route,
-        packet,
-        |p| {
-            Ethernet::from_wire(Span::linear(p.as_ref()))
-                .ok()
-                .map(|f| f.header)
-        },
-        ControlOptions {
-            no_encrypt: qualified.no_encrypt(),
-            cookie: Some(cookie),
-            now_us: 0,
-        },
-    ))?;
-    credit.commit();
-    assert!(radio.start_round(Ac::BestEffort));
-    let Selection::Ready(q) = check(radio.next_queue(Ac::BestEffort))? else {
-        return Err("no AP queue".into());
-    };
-    let (packet, reservation) = check(radio.reserve_ap(&link, q, |_| 31))?.into_parts();
-    assert_eq!(packet.as_ptr(), original);
-    let publication = check(radio.prepare_ap(&link, check(reservation.erase().ap())?))?;
-    check(radio.arm_ap_batch(&[publication], |p| *p, |_| Ok(tx::ap::Link { ..link })))?;
-    check(radio.return_queue(q, 1))?;
-    let terminal = check(radio.complete(publication.erase(), Completion::Unmeasured, 2))?;
-    assert!(
-        radio
-            .complete(publication, Completion::Unmeasured, 2)
-            .is_err()
-    );
-    assert_eq!(terminal.status(), Some((route.erase(), cookie, true)));
-    assert!(
-        check(statuses.complete(status::Completed {
             packet,
-            terminal,
-            acked: true
-        }))?
-        .is_none()
-    );
-    assert!(
-        statuses
-            .prepare(
-                &reg,
-                cookie,
-                |p| Span::linear(p.as_ref()),
-                Encoding::new(&mut [], 0, false)
-            )
-            .is_err()
-    );
-    assert_eq!(statuses.ready().map(|(c, _)| c), Some(cookie));
-    let mut wire = [0; 256];
-    let event = check(statuses.prepare(
-        &reg,
-        cookie,
-        |p| Span::linear(p.as_ref()),
-        Encoding::new(&mut wire, 0, false),
-    ))?;
-    assert!(matches!(event.destination, Destination::Multicast(NS, _)));
-    let (completed, namespace) = check(statuses.finish(cookie))?;
-    assert_eq!(namespace, NS);
-    assert_eq!(completed.packet.as_ptr(), original);
-    assert!(statuses.finish(cookie).is_err());
-    Ok(())
+            |p| {
+                Ethernet::from_wire(Span::linear(p.as_ref()))
+                    .ok()
+                    .map(|f| f.header)
+            },
+            ControlOptions {
+                no_encrypt: qualified.no_encrypt(),
+                cookie: Some(cookie),
+                now_us: 0,
+            },
+        ))?;
+        credit.commit();
+        assert!(radio.start_round(Ac::BestEffort));
+        let Selection::Ready(q) = check(radio.next_queue(Ac::BestEffort))? else {
+            return Err("no AP queue".into());
+        };
+        let (packet, reservation) = check(radio.reserve_ap(&link, q, |_| 31))?.into_parts();
+        assert_eq!(packet.as_ptr(), original);
+        let publication = check(radio.prepare_ap(&link, check(reservation.erase().ap())?))?;
+        check(radio.arm_ap_batch(&[publication], |p| p, |_| Ok(link)))?;
+        check(radio.return_queue(q, 1))?;
+        let terminal = check(radio.complete(publication.erase(), Completion::Unmeasured, 2))?;
+        assert!(
+            radio
+                .complete(publication, Completion::Unmeasured, 2)
+                .is_err()
+        );
+        assert!(terminal.ethernet().is_none());
+        assert_eq!(terminal.status(), Some((route.erase(), cookie, true)));
+        assert!(
+            check(statuses.complete(status::Completed {
+                packet,
+                terminal,
+                acked: true
+            }))?
+            .is_none()
+        );
+        assert!(
+            statuses
+                .prepare(
+                    reg,
+                    cookie,
+                    |p| Span::linear(p.as_ref()),
+                    Encoding::new(&mut [], 0, false)
+                )
+                .is_err()
+        );
+        assert_eq!(statuses.ready().map(|(c, _)| c), Some(cookie));
+        let mut wire = [0; 256];
+        let event = check(statuses.prepare(
+            reg,
+            cookie,
+            |p| Span::linear(p.as_ref()),
+            Encoding::new(&mut wire, 0, false),
+        ))?;
+        assert!(matches!(event.destination, Destination::Multicast(NS, _)));
+        let (completed, namespace) = check(statuses.finish(cookie))?;
+        assert_eq!(namespace, NS);
+        assert_eq!(completed.packet.as_ptr(), original);
+        assert!(statuses.finish(cookie).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ap_control_port_uses_original_peer_socket_and_terminal() -> Test {
+        let mut inventory = inventory()?;
+        let mut reg = inventory.registry();
+        let mut rf = rf_authority()?;
+        let mut rf = rf.owner();
+        let grant = initiate(&mut rf)?;
+        let (activation, _) = publish_role(&mut reg, &grant, Role::Ap)?;
+        let (mut ap, native, _, control) = start(&reg, &mut rf, activation, &grant, true)?;
+
+        let (mut radio, peer, ps, _pool) = peer(&mut ap)?;
+        let link = tx::ap::Link {
+            ap: &ap,
+            peer: &peer,
+            power_save: &ps,
+            identity: native,
+        };
+        let route = check(radio.add_ap_queue(&link, Traffic::ControlPort(None)))?;
+        let rx = verify_receive(&reg, &link, control)?;
+        let target = Target {
+            interface: rx.interface,
+            activation: Some(activation),
+        };
+        let payload = [0x42; 18];
+        let qualified = qualify(&reg, &link, control, route, target, &payload)?;
+        verify_terminal(&reg, &mut radio, link, control, qualified)
+    }
 }

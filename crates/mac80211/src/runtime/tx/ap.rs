@@ -167,6 +167,17 @@ pub struct Link<'a, K, C, T, A, L> {
     pub identity: LinkIdentity,
 }
 
+// A live link is a borrow of the original owners, not another owner.
+// Copying the projection does not require the underlying storage or keys
+// to be cloneable.
+impl<K, C, T, A, L> Copy for Link<'_, K, C, T, A, L> {}
+
+impl<K, C, T, A, L> Clone for Link<'_, K, C, T, A, L> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 impl<K: KeyAuthority, C, T, A, L> Link<'_, K, C, T, A, L>
 where
     A: Storage<Option<NonZeroU64>>,
@@ -493,9 +504,9 @@ where
             impl Storage<Option<NonZeroU64>>,
             impl Storage<Option<ApLink<C, T>>>,
         >,
-        publication: Publication<ApSource>,
+        publication: &Publication<ApSource>,
     ) -> Result<(), Error> {
-        if self.prepare_ap(link, publication.reservation)? != publication {
+        if self.prepare_ap(link, publication.reservation)? != *publication {
             return Err(Error::Stale);
         }
         Ok(())
@@ -510,7 +521,7 @@ where
     pub fn arm_ap_batch<'a, C: 'a, T: 'a, K: KeyAuthority + 'a, A, L, R>(
         &mut self,
         items: &[R],
-        publication_of: impl Fn(&R) -> Publication<ApSource>,
+        publication_of: impl Fn(&R) -> &Publication<ApSource>,
         mut resolve: impl FnMut(&R) -> Result<Link<'a, K, C, T, A, L>, Error>,
     ) -> Result<(), Error>
     where

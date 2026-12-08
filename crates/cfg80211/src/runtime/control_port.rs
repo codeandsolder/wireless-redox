@@ -182,7 +182,7 @@ impl Receive<'_> {
         matches!(self.role, ReceiveRole::Ap)
     }
 
-    fn local(&self) -> [u8; 6] {
+    const fn local(&self) -> [u8; 6] {
         match self.role {
             ReceiveRole::Station(original) => original.target.local().bytes(),
             ReceiveRole::Ap => self.identity.local,

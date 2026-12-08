@@ -1161,10 +1161,23 @@ mod mixed_role {
                     assert_eq!(route, sr.erase());
                     let (p, r) = check(radio.reserve(&peer, &sta, q, |_| 100))?.into_parts();
                     assert_eq!(p.as_ptr(), sp_ptr);
-                    let publication = check(radio.prepare(&peer, &sta, r))?;
+                    assert!(r.erase().ap().is_err());
+                    let publication =
+                        check(radio.prepare(&peer, &sta, check(r.erase().station())?))?;
                     check(radio.arm_batch(&[publication], |p| *p, |_| Ok((&peer, &sta))))?;
                     check(radio.return_queue(q, 6001 + i))?;
-                    check(radio.complete(publication, Completion::Unmeasured, 6100 + i))?;
+                    let terminal = check(radio.complete(
+                        publication.erase(),
+                        Completion::Unmeasured,
+                        6100 + i,
+                    ))?;
+                    assert_eq!(terminal.ethernet(), Some((route, true)));
+                    assert!(terminal.status().is_none());
+                    assert!(
+                        radio
+                            .complete(publication, Completion::Unmeasured, 6100 + i)
+                            .is_err()
+                    );
                 }
                 Source::Ap(_) => {
                     assert!(!ap_seen);
@@ -1172,10 +1185,22 @@ mod mixed_role {
                     assert_eq!(route, ar.erase());
                     let (p, r) = check(radio.reserve_ap(&al, q, |_| 100))?.into_parts();
                     assert_eq!(p.as_ptr(), ap_ptr);
-                    let publication = check(radio.prepare_ap(&al, r))?;
-                    check(radio.arm_ap_batch(&[publication], |p| *p, |_| Ok(fixture.link())))?;
+                    assert!(r.erase().station().is_err());
+                    let publication = check(radio.prepare_ap(&al, check(r.erase().ap())?))?;
+                    check(radio.arm_ap_batch(&[publication], |p| p, |_| Ok(fixture.link())))?;
                     check(radio.return_queue(q, 6001 + i))?;
-                    check(radio.complete(publication, Completion::Unmeasured, 6100 + i))?;
+                    let terminal = check(radio.complete(
+                        publication.erase(),
+                        Completion::Unmeasured,
+                        6100 + i,
+                    ))?;
+                    assert_eq!(terminal.ethernet(), Some((route, true)));
+                    assert!(terminal.status().is_none());
+                    assert!(
+                        radio
+                            .complete(publication, Completion::Unmeasured, 6100 + i)
+                            .is_err()
+                    );
                 }
             }
             assert_eq!(radio.pending_us(), 0);

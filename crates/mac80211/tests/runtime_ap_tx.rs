@@ -246,10 +246,11 @@ fn ap_control_then_keyed_data_with_sleep_and_revocation_between_mapping_and_door
     assert_eq!(skb.as_ptr(), ptr);
     let pub1 = check(radio.prepare_ap(&link(&ap, &peer, &ps, id), res))?;
     assert_eq!(pub1.protection(), Protection::Clear);
-    check(radio.arm_ap_batch(&[pub1], |p| *p, |_| Ok(link(&ap, &peer, &ps, id))))?;
+    check(radio.arm_ap_batch(&[pub1], |p| p, |_| Ok(link(&ap, &peer, &ps, id))))?;
     check(radio.return_queue(q, 1))?;
     let done = check(radio.complete(pub1, Completion::Unmeasured, 2))?;
     assert_eq!(done.status(), Some((control.erase(), cookie, true)));
+    assert!(done.ethernet().is_none());
     assert_eq!(radio.pending_us(), 0);
     drop(skb);
     key(&mut peer)?;
@@ -264,7 +265,7 @@ fn ap_control_then_keyed_data_with_sleep_and_revocation_between_mapping_and_door
     check(ps.set_asleep(peer.association(), PowerSaveOwner::Host, true))?;
     assert!(
         radio
-            .arm_ap_batch(&[pub2], |p| *p, |_| Ok(link(&ap, &peer, &ps, id)))
+            .arm_ap_batch(&[pub2], |p| p, |_| Ok(link(&ap, &peer, &ps, id)))
             .is_err()
     );
     check(radio.synchronize_ap(&link(&ap, &peer, &ps, id), data, 4))?;
@@ -279,15 +280,16 @@ fn ap_control_then_keyed_data_with_sleep_and_revocation_between_mapping_and_door
     let pub3 = check(radio.prepare_ap(&link(&ap, &peer, &ps, id), res))?;
     check(peer.port(&ap, false))?;
     assert_eq!(
-        radio.arm_ap_batch(&[pub3], |p| *p, |_| Ok(link(&ap, &peer, &ps, id))),
+        radio.arm_ap_batch(&[pub3], |p| p, |_| Ok(link(&ap, &peer, &ps, id))),
         Err(Error::Admission)
     );
     check(peer.port(&ap, true))?;
-    check(radio.arm_ap_batch(&[pub3], |p| *p, |_| Ok(link(&ap, &peer, &ps, id))))?;
+    check(radio.arm_ap_batch(&[pub3], |p| p, |_| Ok(link(&ap, &peer, &ps, id))))?;
     check(radio.return_queue(q, 6))?;
     check(radio.close_ap(&mut peer))?;
     assert!(radio.retire_ap_queue(&peer, data.queue()).is_err());
-    check(radio.discard_after_fence(pub3))?;
+    let terminal = check(radio.discard_after_fence(pub3))?;
+    assert_eq!(terminal.ethernet(), Some((data.erase(), false)));
     assert_eq!(radio.pending_us(), 0);
     drop(skb);
     check(radio.retire_ap_queue(&peer, data.queue()))?;
@@ -327,7 +329,7 @@ fn firmware_sleep_owner_accepts_original_unicast_but_not_foreign_destinations() 
     let q = selected(&mut radio)?;
     let (skb, res) = check(radio.reserve_ap(&l, q, |_| 31))?.into_parts();
     let p = check(radio.prepare_ap(&l, res))?;
-    check(radio.arm_ap_batch(&[p], |p| *p, |_| Ok(link(&ap, &peer, &ps, id))))?;
+    check(radio.arm_ap_batch(&[p], |p| p, |_| Ok(link(&ap, &peer, &ps, id))))?;
     check(radio.return_queue(q, 1))?;
     check(radio.complete(p, Completion::Unmeasured, 2))?;
     drop(skb);
