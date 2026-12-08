@@ -201,13 +201,30 @@ impl Proofs {
 
     /// Check one actual native programmed waveform against its exact
     /// shared grant, including the programmed conducted power ceiling.
-    fn qualify(&self, waveform: Waveform, permit: Permit) -> Result {
+    pub(crate) fn qualify(&self, waveform: Waveform, permit: Permit) -> Result {
         let bssid = waveform.peer.ok_or(EACCES)?.addresses.bssid;
+        if waveform.channel != permit.channel()
+            || waveform.usage != permit.usage()
+            || waveform.phy != permit.phy()
+        {
+            return Err(EACCES);
+        }
+        self.qualify_client(waveform.interface, bssid, permit)
+    }
+
+    /// Check the exact selected client waveform before a physical peer
+    /// exists, using the original parent interface and selected BSSID.
+    pub(crate) fn qualify_client(
+        &self,
+        interface: Station,
+        bssid: [u8; 6],
+        permit: Permit,
+    ) -> Result {
         let mut matching = self.waveforms.iter().filter(|entry| {
-            entry.interface == waveform.interface
-                && entry.grant.request.phy == phy(waveform.phy)
-                && operation(&entry.grant).ok() == Some((waveform.usage, bssid))
-                && geometry(waveform.channel, waveform.phy, &entry.grant)
+            entry.interface == interface
+                && entry.grant.request.phy == phy(permit.phy())
+                && operation(&entry.grant).ok() == Some((permit.usage(), bssid))
+                && geometry(permit.channel(), permit.phy(), &entry.grant)
         });
         let proof = matching.next().ok_or(EACCES)?;
         if matching.next().is_some() {

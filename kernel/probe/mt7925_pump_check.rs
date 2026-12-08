@@ -1122,8 +1122,6 @@ static MANAGEMENT_TRANSPORT: fn(&MtDevice, InterfaceId) -> DResult<ManagementTra
 #[used]
 static SUBMIT_MANAGEMENT: fn(
     &ManagementTransport,
-    wireless_mt7925::mac_tx::Link,
-    Arc<super::mt7925_netdev::scheduled::Proofs>,
     &mut Option<prod::connection::PreparedManagement>,
 ) -> DResult<()> = ManagementTransport::submit;
 #[used]
@@ -1142,6 +1140,7 @@ static PREPARE_NATIVE_PEER: fn(
     mlme::Ticket,
     wireless_cfg80211::regulatory::Ticket,
     wireless_mt7925::regulatory::Permit,
+    Arc<super::mt7925_netdev::scheduled::Proofs>,
 ) -> DResult<mlme::Effect> = ManagementTransport::prepare_peer;
 #[used]
 static JOIN_DATA_POLICY: fn(&ManagementTransport, mlme::Ticket) -> DResult<mlme::Effect> =

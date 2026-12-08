@@ -141,6 +141,15 @@ pub(crate) struct Preparation {
     pub(crate) protocol: u16,
 }
 
+/// Acknowledged firmware configuration and original RF evidence retained
+/// by the connection, not supplied independently on every frame.
+pub(crate) struct ManagementContext {
+    pub(crate) channel: wireless_mt7925::control::ChannelContext,
+    pub(crate) descriptor: mac_tx::Link,
+    pub(crate) proofs: Arc<Proofs>,
+    pub(crate) phy: wireless_mt7925::control::InitialPhy,
+}
+
 /// One original Linux interface and its MLME. The association request
 /// owns its secure buffer and BSS hold until the real drainage completion.
 pub(crate) struct StationOwner {
@@ -149,7 +158,7 @@ pub(crate) struct StationOwner {
     net: Net,
     pub(crate) native: KBox<mlme::Station>,
     pub(crate) connection: Option<Connection<RequestBuffer>>,
-    pub(crate) prepared_channel: Option<wireless_mt7925::control::ChannelContext>,
+    pub(crate) prepared: Option<ManagementContext>,
     pub(crate) association_offer: Option<wireless_mt7925::control::AssociationOffer>,
     peer: Option<TxPeer>,
     links: Arena<Option<LinkOwner>>,
@@ -180,7 +189,7 @@ impl StationOwner {
             net,
             native,
             connection: None,
-            prepared_channel: None,
+            prepared: None,
             association_offer: None,
             peer: None,
             links: Arena::allocate(LINK_COUNT, || None)?,
@@ -905,8 +914,6 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         registry: &Registry<'_, impl ProfileSource>,
         id: InterfaceId,
         ticket: mlme::Ticket,
-        link: mac_tx::Link,
-        proofs: Arc<Proofs>,
         frame: &mut Option<CpuPacket>,
         storage: &mut Option<PacketStorage<Account>>,
     ) -> dispatch::Result<Packet<Account>> {
@@ -940,6 +947,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         let receipt = management_tx::Receipt::new(binding, &owner.native, ticket)
             .map_err(management_tx_error)?;
         owner.management_binding(registry, receipt)?;
+        let prepared = owner.prepared.as_ref().ok_or(dispatch::Error::STALE)?;
+        let link = prepared.descriptor;
+        let proofs = prepared.proofs.clone();
         let bytes = frame.as_ref().ok_or(dispatch::Error::INVALID)?.bytes();
         if storage.is_none() {
             return Err(dispatch::Error::INVALID);
@@ -1606,7 +1616,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         }
         let result = Connection::drained(&mut owner.connection, &mut owner.native, ticket, now);
         if let Ok(retired) = &result {
-            owner.prepared_channel = None;
+            owner.prepared = None;
             owner.association_offer = None;
             owner.observe_effect(retired.effect);
         }

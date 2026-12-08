@@ -643,6 +643,23 @@ fn narrower(channel: ChannelContext) -> Option<ChannelContext> {
     })
 }
 
+/// Widths that a programmed fixed-rate waveform can occupy. Legacy
+/// modulation always uses the primary 20 MHz; HE uses the same
+/// primary-aligned width possibilities as native rate fallback.
+pub fn fixed_geometries(channel: ChannelContext, phy: Phy) -> impl Iterator<Item = ChannelContext> {
+    let first = if matches!(phy, Phy::Cck | Phy::Ofdm) {
+        ChannelContext {
+            center: channel.control,
+            second: None,
+            width: Bandwidth::Mhz20,
+            ..channel
+        }
+    } else {
+        channel
+    };
+    core::iter::successors(Some(first), |channel| narrower(*channel))
+}
+
 #[inline(never)]
 fn qualify_rf(
     candidate: &Candidate<'_>,
@@ -661,11 +678,13 @@ fn qualify_rf(
     let channel = candidate.bss.channel.ok_or(Error::Bss)?;
     let allowed = modes(candidate.bss, channel);
     let required = if let Some(rate) = frame.fixed {
-        // Native startup installs the reference legacy rate table 14..25.
-        // Other indices have no proven programming/PHY authority here.
-        let index = match crate::legacy::fixed(rate).ok_or(Error::Radio)?.modulation {
-            crate::legacy::Modulation::Cck => 0,
-            crate::legacy::Modulation::Ofdm => 1,
+        // A fixed slot is admissible only when native boot programmed
+        // that exact waveform. 6 GHz uses HE rather than legacy OFDM.
+        let index = match crate::legacy::fixed_phy(rate).ok_or(Error::Radio)? {
+            Phy::Cck => 0,
+            Phy::Ofdm => 1,
+            Phy::He => 2,
+            Phy::Eht => 3,
         };
         if !allowed[index] {
             return Err(Error::Radio);
@@ -687,16 +706,13 @@ fn qualify_rf(
         // A fixed legacy rate occupies the primary 20 MHz. Autonomous
         // HT/VHT/HE/EHT fallback can use every narrower primary-aligned
         // width; the native SKU and shared PSD/power ceiling may differ.
-        let mut geometry = if phy == Phy::Cck || frame.fixed.is_some() {
-            ChannelContext {
-                center: channel.control,
-                second: None,
-                width: Bandwidth::Mhz20,
-                ..channel
-            }
+        let fixed = phy == Phy::Cck || frame.fixed.is_some();
+        let first = if fixed {
+            fixed_geometries(channel, phy).next().ok_or(Error::Radio)?
         } else {
             channel
         };
+        let mut geometry = first;
         loop {
             let requirement = Waveform {
                 interface: grant.interface,

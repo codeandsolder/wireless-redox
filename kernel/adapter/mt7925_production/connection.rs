@@ -13,7 +13,7 @@ use crate::{
     mt7925_netdev::scheduled::{self, Account, Pending, Proofs, terminal},
     mt7925_runtime_control::{ba, ingress::Routed},
     production_core::Core,
-    production_station::PortRequest,
+    production_station::{ManagementContext, PortRequest},
     streaming::CpuPacket,
 };
 use core::num::NonZeroU16;
@@ -180,7 +180,7 @@ where
         if route.interface != id
             || rx.connection != connection.binding().id()
             || rx.id != original.target.primary()
-            || owner.prepared_channel != Some(permit.channel())
+            || owner.prepared.as_ref().map(|prepared| prepared.channel) != Some(permit.channel())
         {
             return Err(dispatch::Error::STALE);
         }
@@ -318,7 +318,11 @@ where
         use wireless_cfg80211::nl80211::uapi as u;
         use wireless_ieee80211::channel::Band;
         let owner = self.data.station_mut(id)?;
-        let channel = owner.prepared_channel.ok_or(dispatch::Error::STALE)?;
+        let channel = owner
+            .prepared
+            .as_ref()
+            .ok_or(dispatch::Error::STALE)?
+            .channel;
         let connection = owner
             .connection
             .as_ref()
@@ -590,7 +594,7 @@ where
             },
             now,
         )?;
-        owner.prepared_channel = None;
+        owner.prepared = None;
         owner.association_offer = None;
         owner.connection = Some(connection);
         self.data.wake_deadline();
@@ -816,11 +820,7 @@ pub(crate) struct PreparedManagement {
 }
 
 enum ManagementRequest<'a> {
-    Mlme {
-        ticket: Ticket,
-        link: mac_tx::Link,
-        proofs: Arc<Proofs>,
-    },
+    Mlme { ticket: Ticket },
     Ba(&'a ba::ActionTx),
 }
 
@@ -906,11 +906,19 @@ where
         ticket: Ticket,
         grant: wireless_cfg80211::regulatory::Ticket,
         permit: wireless_mt7925::regulatory::Permit,
+        proofs: Arc<Proofs>,
     ) -> DResult<Effect> {
         self.port
             .with_live(|mut live| {
                 let config = self.core.live(self.wiphy, |frontend, registry| {
-                    (self.project)(frontend)?.peer_preparation(
+                    let device = (self.project)(frontend)?;
+                    proofs
+                        .validate(&mut device.data.rf.owner(), crate::mt7925::monotonic_ms())
+                        .map_err(|_| dispatch::Error::PERMISSION)?;
+                    if !proofs.contains(grant) {
+                        return Err(dispatch::Error::STALE);
+                    }
+                    device.peer_preparation(
                         registry,
                         self.interface,
                         ticket,
@@ -919,50 +927,122 @@ where
                         crate::mt7925::monotonic_ms(),
                     )
                 })??;
+                let basic = wireless_mt7925::legacy::management_slot(
+                    config.initial.phy.peer().band,
+                    config.initial.phy.peer().basic_rates,
+                )
+                .ok_or(dispatch::Error::PROTOCOL)?;
+                Self::validate_management_waveforms(
+                    &live,
+                    config.interface,
+                    config.initial.address,
+                    basic,
+                    &proofs,
+                    permit,
+                )?;
                 let source = live.prepare_peer(&config, permit).map_err(advance_error)?;
-                let joined = self
-                    .core
-                    .live(self.wiphy, |frontend, registry| {
-                        let device = (self.project)(frontend)?;
-                        // Check the original ticket and current RF evidence again
-                        // after the MCU acknowledgement, before publishing its source.
-                        let current = device.data.preparation(
-                            registry,
-                            self.interface,
-                            ticket,
-                            grant,
-                            permit,
-                            crate::mt7925::monotonic_ms(),
-                        )?;
-                        if current.interface != config.interface
-                            || current.peer != config.peer
-                            || current.number != config.number
-                            || current.link.lifetime != config.lifetime
-                            || current.link.local.bytes() != config.local
-                            || current.link.peer.bytes() != config.initial.address
-                            || current.protocol != config.protocol
-                        {
-                            return Err(dispatch::Error::STALE);
-                        }
-                        device
-                            .data
-                            .bind_management(registry, self.interface, source)?;
-                        device.data.station_mut(self.interface)?.prepared_channel =
-                            Some(config.initial.channel);
-                        device.complete_connection(
-                            self.interface,
-                            ticket,
-                            DriverCompletion::Prepared(true),
-                            crate::mt7925::monotonic_ms(),
-                        )
-                    })
-                    .and_then(|result| result);
+                let joined = (|| {
+                    let descriptor =
+                        Self::management_descriptor(&live, source.interface(), config.initial.phy)?;
+                    if descriptor.basic_rate != basic {
+                        return Err(dispatch::Error::STALE);
+                    }
+                    self.core
+                        .live(self.wiphy, |frontend, registry| {
+                            let device = (self.project)(frontend)?;
+                            // Check the original ticket and current RF evidence again
+                            // after the MCU acknowledgement, before publishing its source.
+                            let current = device.data.preparation(
+                                registry,
+                                self.interface,
+                                ticket,
+                                grant,
+                                permit,
+                                crate::mt7925::monotonic_ms(),
+                            )?;
+                            if current.interface != config.interface
+                                || current.peer != config.peer
+                                || current.number != config.number
+                                || current.link.lifetime != config.lifetime
+                                || current.link.local.bytes() != config.local
+                                || current.link.peer.bytes() != config.initial.address
+                                || current.protocol != config.protocol
+                            {
+                                return Err(dispatch::Error::STALE);
+                            }
+                            device
+                                .data
+                                .bind_management(registry, self.interface, source)?;
+                            proofs
+                                .validate(
+                                    &mut device.data.rf.owner(),
+                                    crate::mt7925::monotonic_ms(),
+                                )
+                                .map_err(|_| dispatch::Error::PERMISSION)?;
+                            device.data.station_mut(self.interface)?.prepared =
+                                Some(ManagementContext {
+                                    channel: config.initial.channel,
+                                    descriptor,
+                                    proofs,
+                                    phy: config.initial.phy,
+                                });
+                            device.complete_connection(
+                                self.interface,
+                                ticket,
+                                DriverCompletion::Prepared(true),
+                                crate::mt7925::monotonic_ms(),
+                            )
+                        })
+                        .and_then(|result| result)
+                })();
                 if joined.is_err() {
                     live.interface_fault(kernel::error::code::EIO);
                 }
                 joined
             })
             .map_err(|error| dispatch::Error::platform(error.to_errno()))?
+    }
+
+    #[inline(never)]
+    fn management_descriptor(
+        live: &crate::mt7925_driver::Live<'_, P>,
+        interface: wireless_mt7925::status::Station,
+        phy: InitialPhy,
+    ) -> DResult<mac_tx::Link> {
+        live.stations.encode(|registry| {
+            let bss = registry
+                .tx_bss_ref(interface)
+                .map_err(|_| dispatch::Error::STALE)?
+                .ok_or(dispatch::Error::STALE)?;
+            mac_tx::Link::management(bss, phy.peer()).map_err(|_| dispatch::Error::PROTOCOL)
+        })
+    }
+
+    /// Check the exact fixed-rate waveform against the retained RF set
+    /// before the first management frame is admitted. The native TX
+    /// producer rechecks the same authority at every publication.
+    #[inline(never)]
+    fn validate_management_waveforms(
+        live: &crate::mt7925_driver::Live<'_, P>,
+        interface: wireless_mt7925::status::Station,
+        bssid: [u8; 6],
+        basic: u8,
+        proofs: &Proofs,
+        permit: wireless_mt7925::regulatory::Permit,
+    ) -> DResult<()> {
+        let phy = wireless_mt7925::legacy::fixed_phy(basic).ok_or(dispatch::Error::PROTOCOL)?;
+        // HE may use a wider primary-aligned waveform; the same native
+        // width enumeration is used in the actual TX admission check.
+        for channel in wireless_mt7925::tx_admission::fixed_geometries(permit.channel(), phy) {
+            let native = live
+                .context
+                .permit(channel, permit.usage(), phy)
+                .map_err(|_| dispatch::Error::PERMISSION)?;
+            proofs
+                .qualify_client(interface, bssid, native)
+                .map_err(|_| dispatch::Error::PERMISSION)?;
+        }
+        Ok(())
     }
 
     #[inline(never)]
@@ -1078,12 +1158,9 @@ where
                     return Err(dispatch::Error::STALE);
                 }
                 let aid = accepted.aid.map_or(0, NonZeroU16::get);
-                if program.state == StationState::Associated {
-                    return if program.aid == aid {
-                        Ok(())
-                    } else {
-                        Err(dispatch::Error::STALE)
-                    };
+                let installed = program.state == StationState::Associated;
+                if installed && program.aid != aid {
+                    return Err(dispatch::Error::STALE);
                 }
                 let config = self.core.live(self.wiphy, |frontend, _| {
                     (self.project)(frontend)?.association_configuration(
@@ -1094,21 +1171,82 @@ where
                         crate::mt7925::monotonic_ms(),
                     )
                 })??;
-                let mut buffers = KBox::new([[0u8; 256]; 2], GFP_KERNEL)
-                    .map_err(|_| dispatch::Error::NO_MEMORY)?;
-                let [bss, sta] = &mut *buffers;
-                live.advance_peer(
-                    source.link().station,
-                    StationState::Associated,
-                    Some(permit),
-                    |registry, target, requests| {
-                        Self::encode_associated_bss(&config, registry, target, bss, requests)?;
-                        Self::encode_associated_station(
-                            &config, registry, target, aid, sta, requests,
-                        )
-                    },
+                let basic = wireless_mt7925::legacy::management_slot(
+                    config.phy.peer().band,
+                    config.phy.peer().basic_rates,
                 )
-                .map_err(advance_error)
+                .ok_or(dispatch::Error::PROTOCOL)?;
+                let proofs = self.core.live(self.wiphy, |frontend, _| {
+                    let device = (self.project)(frontend)?;
+                    let proofs = device
+                        .data
+                        .station_mut(self.interface)?
+                        .prepared
+                        .as_ref()
+                        .ok_or(dispatch::Error::STALE)?
+                        .proofs
+                        .clone();
+                    proofs
+                        .validate(&mut device.data.rf.owner(), crate::mt7925::monotonic_ms())
+                        .map_err(|_| dispatch::Error::PERMISSION)?;
+                    Ok::<_, dispatch::Error>(proofs)
+                })??;
+                Self::validate_management_waveforms(
+                    &live,
+                    source.interface(),
+                    config.address,
+                    basic,
+                    &proofs,
+                    permit,
+                )?;
+                if !installed {
+                    let mut buffers = KBox::new([[0u8; 256]; 2], GFP_KERNEL)
+                        .map_err(|_| dispatch::Error::NO_MEMORY)?;
+                    let [bss, sta] = &mut *buffers;
+                    live.advance_peer(
+                        source.link().station,
+                        StationState::Associated,
+                        Some(permit),
+                        |registry, target, requests| {
+                            Self::encode_associated_bss(&config, registry, target, bss, requests)?;
+                            Self::encode_associated_station(
+                                &config, registry, target, aid, sta, requests,
+                            )
+                        },
+                    )
+                    .map_err(advance_error)?;
+                }
+                let descriptor =
+                    Self::management_descriptor(&live, source.interface(), config.phy)?;
+                let joined = self
+                    .core
+                    .live(self.wiphy, |frontend, registry| {
+                        let device = (self.project)(frontend)?;
+                        let (work, binding) = device.data.driver_binding(
+                            registry,
+                            self.interface,
+                            ticket,
+                            Some(number),
+                        )?;
+                        if work != routed.effect().work || binding.source() != source {
+                            return Err(dispatch::Error::STALE);
+                        }
+                        let owner = device.data.station_mut(self.interface)?;
+                        let prepared = owner.prepared.as_mut().ok_or(dispatch::Error::STALE)?;
+                        if descriptor.basic_rate != basic
+                            || !core::ptr::eq(&*prepared.proofs, &*proofs)
+                        {
+                            return Err(dispatch::Error::STALE);
+                        }
+                        prepared.phy = config.phy;
+                        prepared.descriptor = descriptor;
+                        Ok(())
+                    })
+                    .and_then(|result| result);
+                if joined.is_err() {
+                    live.interface_fault(EIO);
+                }
+                joined
             })
             .map_err(errno)?
     }
@@ -1372,22 +1510,10 @@ where
     /// joins the original packet via the real terminal ingress.
     /// No positive TX result is inferred from this return value.
     #[inline(never)]
-    pub(crate) fn submit(
-        &self,
-        link: mac_tx::Link,
-        proofs: Arc<Proofs>,
-        frame: &mut Option<PreparedManagement>,
-    ) -> DResult<()> {
+    pub(crate) fn submit(&self, frame: &mut Option<PreparedManagement>) -> DResult<()> {
         let PreparedManagement { ticket, packet } = frame.take().ok_or(dispatch::Error::INVALID)?;
         let mut packet = Some(packet);
-        let result = self.submit_frame(
-            ManagementRequest::Mlme {
-                ticket,
-                link,
-                proofs,
-            },
-            &mut packet,
-        );
+        let result = self.submit_frame(ManagementRequest::Mlme { ticket }, &mut packet);
         if let Some(packet) = packet {
             *frame = Some(PreparedManagement { ticket, packet });
         }
@@ -1464,16 +1590,10 @@ where
                         return Err(dispatch::Error::STALE);
                     }
                     match &request {
-                        ManagementRequest::Mlme {
-                            ticket,
-                            link,
-                            proofs,
-                        } => device.data.reserve_management(
+                        ManagementRequest::Mlme { ticket } => device.data.reserve_management(
                             registry,
                             self.interface,
                             *ticket,
-                            *link,
-                            proofs.clone(),
                             frame,
                             &mut storage,
                         ),
