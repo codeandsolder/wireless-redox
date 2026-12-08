@@ -124,6 +124,9 @@ mod recovery;
 #[path = "../../adapter/refill.rs"]
 mod refill;
 #[allow(dead_code, reason = "production integration in progress")]
+#[path = "../../adapter/regdb.rs"]
+mod regdb;
+#[allow(dead_code, reason = "production integration in progress")]
 #[path = "../../adapter/regulatory_control.rs"]
 mod regulatory_control;
 #[allow(dead_code, reason = "production integration in progress")]
