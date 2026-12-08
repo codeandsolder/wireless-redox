@@ -2,7 +2,7 @@
 //! Typed nl80211 request routing. No transport-owned data is retained.
 use super::{
     Context, DiscoveryNetdev, Error, Limits, LinkTarget, Policy, Result, Target, ap,
-    attributes::{Get, chandef, frequency, link_number, required, selector, unicast},
+    attributes::{Get, Nested, chandef, frequency, link_number, required, selector, unicast},
     common, existing_link, keys, scan, station, support, target, wiphy,
 };
 use crate::{
@@ -123,6 +123,15 @@ fn interface<'a>(
     })
 }
 
+/// Original station WMM power-save configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StationWme {
+    /// U-APSD delivery ACs in WMM order.
+    pub delivery: wireless_mac80211::ap::AccessCategories,
+    /// Negotiated maximum service period.
+    pub max_service: wireless_mac80211::ap::power_save::MaxService,
+}
+
 /// Station mutation arguments.
 #[derive(Clone, Copy, Debug)]
 pub struct Peer<'a> {
@@ -150,10 +159,50 @@ pub struct Peer<'a> {
     pub he: Option<&'a [u8]>,
     /// EHT capability.
     pub eht: Option<&'a [u8]>,
+    /// HE 6 GHz band capability, in host byte order.
+    pub he_6ghz: Option<u16>,
+    /// Operating mode notification.
+    pub operating_mode: Option<u8>,
+    /// Optional complete U-APSD policy update.
+    pub wme: Option<StationWme>,
     /// VLAN netdev index.
     pub vlan: Option<u32>,
     /// Disconnect reason.
     pub reason: Option<u16>,
+}
+
+impl Peer<'_> {
+    /// Return only explicitly updated station flag values.
+    #[must_use]
+    pub const fn flag(self, flag: u16) -> Option<bool> {
+        let Some(bit) = 1u32.checked_shl(flag as u32) else {
+            return None;
+        };
+        match self.flags {
+            Some((mask, value)) if mask & bit != 0 => Some(value & bit != 0),
+            _ => None,
+        }
+    }
+}
+
+fn station_wme<'a>(attrs: &impl Get<'a>) -> Result<Option<StationWme>> {
+    use wireless_mac80211::ap::{AccessCategories, power_save::MaxService};
+    let Some(wme) = attrs.attr(u::NL80211_ATTR_STA_WME).map(Nested) else {
+        return Ok(None);
+    };
+    let delivery = AccessCategories::new(wme.u8(u::NL80211_STA_WME_UAPSD_QUEUES)?.unwrap_or(0))
+        .map_err(|_| Error::INVALID)?;
+    let max_service = match wme.u8(u::NL80211_STA_WME_MAX_SP)?.unwrap_or(0) {
+        0 => MaxService::Unlimited,
+        1 => MaxService::Two,
+        2 => MaxService::Four,
+        3 => MaxService::Six,
+        _ => return Err(Error::INVALID),
+    };
+    Ok(Some(StationWme {
+        delivery,
+        max_service,
+    }))
 }
 
 fn peer<'a>(attrs: &Request<'a, '_>, command: u8) -> Result<Peer<'a>> {
@@ -185,6 +234,17 @@ fn peer<'a>(attrs: &Request<'a, '_>, command: u8) -> Result<Peer<'a>> {
         vht: attrs.bytes(u::NL80211_ATTR_VHT_CAPABILITY),
         he: attrs.bytes(u::NL80211_ATTR_HE_CAPABILITY),
         eht: attrs.bytes(u::NL80211_ATTR_EHT_CAPABILITY),
+        he_6ghz: attrs
+            .bytes(u::NL80211_ATTR_HE_6GHZ_CAPABILITY)
+            .map(|bytes| {
+                bytes
+                    .try_into()
+                    .map(u16::from_le_bytes)
+                    .map_err(|_| Error::INVALID)
+            })
+            .transpose()?,
+        operating_mode: attrs.u8(u::NL80211_ATTR_OPMODE_NOTIF)?,
+        wme: station_wme(attrs)?,
         vlan: attrs.u32(u::NL80211_ATTR_STA_VLAN)?,
         reason: attrs.u16(u::NL80211_ATTR_REASON_CODE)?,
     })
