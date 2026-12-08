@@ -11,7 +11,7 @@ contains exactly `wireless_ath12k_native separate\n`. The diagnostic
 package is not the physical module and must never install this marker.
 
 The external OpenWrt implementation is checkpointed at
-[e2b18a7bf3f302feb05552c80aa97c10c6d4b607](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/e2b18a7bf3f302feb05552c80aa97c10c6d4b607)
+[91ba7373357a956f4e8dec16d76e97bd42fd5901](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/91ba7373357a956f4e8dec16d76e97bd42fd5901)
 on `wave7-native-production-20261207-8e61`, based on OpenWrt main
 `3ab0d21f1369688c2728f5163740535be4250750`. It adds an opt-in
 `acer_wave7_native` image and production-only package, preserves stock
@@ -61,7 +61,7 @@ Invoke from the wireless-redox worktree:
 ```sh
 scripts/target-kbuild-qualification.sh wave7-production-package \
     "$OPENWRT" "$KERNEL" "$PRODUCTION_APK" "$WPAD_APK" "$COMMON_APK" \
-    "$REBUILT_APK" "$NAND_SYSUPGRADE" "$RAM_FIT" "$SOURCE_ARCHIVE" "$SOURCE_REV" \
+    "$REBUILT_APK" "$REGDB_APK" "$NAND_SYSUPGRADE" "$RAM_FIT" "$SOURCE_ARCHIVE" "$SOURCE_REV" \
     wireless_ath12k_native separate "$SCRATCH"
 ```
 
@@ -235,3 +235,38 @@ the sole campaign validator with the real focused qualification command.
 See [#272](https://github.com/codeandsolder/wireless-redox/issues/272),
 [#355](https://github.com/codeandsolder/wireless-redox/issues/355) and
 [#354](https://github.com/codeandsolder/wireless-redox/issues/354).
+
+## Signed regulatory data integration (2026-12-08)
+
+The native adapter now requires an authenticated upstream regulatory
+database before registering nl80211. OpenWrt previously regenerated the
+database and omitted its detached signature. The external package now
+ships the original signed upstream release (2026.09.03-r2), with explicit
+dependency from the production module. A native-only kernel Kconfig
+selector enables the twelve required built-in verification prerequisites
+without selecting C cfg80211/mac80211. The compile and production gates
+share the kernel config/export verifier; the actual ELF must import
+verify_pkcs7_signature.
+
+Both real upstream files exactly match the adapter's release fixture:
+database 7e236caecd939c8ec98be4870bf30422f28ffef2565a38aaaa2d9ddabd0c2641;
+signature 50332f0db09b8bcc719235ec4985c27377f2cc2f42abb7b5dcf951866c5a888a.
+OpenSSL CMS verified against the actual target kernel regulatory anchors,
+using only those certificates. The real OpenWrt package recipe produced
+and independently rebuilt the signed APK with byte-identical output
+using the same isolated build key. Both APK signatures verified. Real
+isolated APK installation and five negative cases passed; the tests
+reject modified data, missing or symlinked signature, wrong image APK
+key, and wrong kernel trust anchor. The twelve required config symbols
+resolved in real Linux Kconfig. The earlier merged ABI fingerprint in
+this document predates these additional verification providers.
+
+The production profile explicitly enables signed packages, signature
+checking and individual APK signatures. The release gate authenticates
+all five supplied APKs using the exact OpenWrt build public key installed
+in the actual NAND image. The regulatory package is separately compared
+against its pinned source archive, installed version and actual image
+files, and its original detached signature verified with target kernel
+certificates. RAM/NAND identity covers the database and signature.
+The production module's compile, complete modpost, and physical
+qualification still require the concrete #355/#354 publication.

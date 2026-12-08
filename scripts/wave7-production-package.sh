@@ -43,7 +43,7 @@ selected_profile() {
     reject_match '^CONFIG_TARGET_(MULTI_PROFILE|PER_DEVICE_ROOTFS|ROOTFS_INITRAMFS_SEPARATE|qualcommbe_ipq53xx_DEVICE_acer_wave7)=[ym]$' "$config"
     rg -Fxq 'CONFIG_EXTERNAL_CPIO=""' "$config" || fail 'external initramfs root is not the selected image root'
     for feature in CONFIG_TARGET_ROOTFS_SQUASHFS CONFIG_TARGET_ROOTFS_INITRAMFS \
-        CONFIG_TARGET_INITRAMFS_COMPRESSION_LZMA CONFIG_KERNEL_RUST CONFIG_EXTERNAL_SCCACHE \
+        CONFIG_TARGET_INITRAMFS_COMPRESSION_LZMA CONFIG_KERNEL_RUST CONFIG_EXTERNAL_SCCACHE CONFIG_SIGNED_PACKAGES CONFIG_SIGNATURE_CHECK CONFIG_SIGN_EACH_PACKAGE \
         CONFIG_DRIVER_11AC_SUPPORT CONFIG_DRIVER_11AX_SUPPORT CONFIG_DRIVER_11BE_SUPPORT \
         CONFIG_WIFI_SCRIPTS_UCODE; do
         rg -Fxq "$feature=y" "$config" || fail "missing $feature=y"
@@ -116,6 +116,7 @@ main() (
     selected_profile "$config" "$package_name"
     rg -Fxq CONFIG_RUST=y "$kernel/.config"
     check_kernel_crypto "$kernel/.config"
+    "$tree/scripts/wave7/host/check-native-regdb-kernel.sh" "$kernel"
     reject_match '^CONFIG_(CFG80211|MAC80211)=[ym]$' "$kernel/.config"
     test -s "$kernel/Module.symvers"
     test -s "$kernel/.vermagic"
@@ -197,6 +198,7 @@ main() (
     for dependency in qrtr-smd qrtr-mhi crypto-cmac; do
         rg -q "^kmod-$dependency([-=~<>]|$)" "$work/depends" || fail "missing explicit $dependency dependency"
     done
+    rg -q '^wireless-regdb([-=~<>]|$)' "$work/depends" || fail 'missing signed regulatory database dependency'
     reject_match '^kmod-(ath12k|ath|cfg80211|mac80211|wireless-redox-qualification)([-0-9=~<>]|$)' "$work/provides"
 
     mkdir "$work/files"
@@ -215,6 +217,7 @@ main() (
             fail "missing platform device table alias: $compatible"
     done
     llvm-nm --undefined-only "$binary" > "$work/undefined"
+    rg -q ' U verify_pkcs7_signature$' "$work/undefined" || fail 'native composite does not import kernel signature verifier'
     reject_match ' U (cfg80211_|ieee80211_|wiphy_|__[us]?(div|mod)(ti3|modti4)|__multi3|__muloti4)' "$work/undefined"
     IFS= read -r witness < "$kernel/modules.order"
     [[ "$witness" == *.o && "$witness" != /* && "$witness" != *..* ]]
