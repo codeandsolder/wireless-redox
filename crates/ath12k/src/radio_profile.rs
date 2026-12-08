@@ -562,6 +562,13 @@ impl BootBands {
         self.bands.iter().flatten()
     }
 
+    /// Contiguous physical spectrum ranges in kHz, before regulatory admission.
+    pub fn spectral_ranges(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        wireless_ieee80211::channel::spectral_ranges_20mhz(
+            self.bands().flat_map(BandProfile::channels),
+        )
+    }
+
     /// Look up the selected physical band, preserving gaps.
     #[must_use]
     pub fn band(&self, band: Band) -> Option<&BandProfile> {

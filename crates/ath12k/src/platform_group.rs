@@ -143,6 +143,34 @@ pub struct Binding {
     pub firmware_mlo: Option<bool>,
 }
 
+impl Binding {
+    /// Host advertisement for the original bound Wave7 radio.
+    ///
+    /// Pinned backports 7.2 `wifi7/hw.c` and `OpenWrt` patch 701 select
+    /// QDSS configuration-missing for IPQ5332, and the actual root DT
+    /// model for QCN6432. Neither uses the internal sleep clock.
+    /// Memory mode and completed calibration remain platform-owned.
+    #[must_use]
+    pub fn host_settings(
+        self,
+        memory_mode: u8,
+        calibration_done: u8,
+        model: Option<&[u8]>,
+    ) -> crate::firmware_boot::HostSettings<'_> {
+        let (features, platform_name) = match self.rf.chip() {
+            Chip::Ipq5332 => (NonZeroU64::new(1 << 3), None),
+            Chip::Qcn6432 => (None, model.map(|name| &name[..name.len().min(64)])),
+        };
+        crate::firmware_boot::HostSettings {
+            memory_mode,
+            calibration_done,
+            internal_sleep_clock: false,
+            features,
+            platform_name,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Owned<T> {
     binding: Binding,
