@@ -817,3 +817,35 @@ aa28aa73291f2f7156f67e31b4afd3a545c22f3cd88c08974a16628d307eb183.
 Capture module unloaded; bootfail remained zero, reverse ping passed.
 No raw MMIO or speculative reset writes. Duplicate OTA and temporary
 build objects removed. The physical group fence remains unqualified.
+
+### 2026-12-08 04:09 CET — persistent approval and autonomous reboot
+
+Supersedes the previous boot-attestation limitation. Under exclusive
+Wave7 lease, verified the exact restored FIT and the first 10,895,360
+bytes of the live root UBI volume (original SquashFS extent SHA256
+7f1f7d0a3afe66024f9efba237b90935c87b20847853c1518d298015544996c6).
+Prior exact-image qualification includes November 30 300s health soak
+and successful 6 GHz bidirectional client load:
+Asus firmware/wave7/trials/20261130-6g160-completion-tso-owner-ppe-rss/
+harness-verification/reo-all-chained-f9c1a493b7/wrapper.log and the
+restored client test in 20261130-6g160-ppe-rss/runs/native-20261130-213434.
+December 1 stock-local-perf/session.log independently records restored
+soak pass with the same revision and FIT. Current boot uptime 1717s,
+original current-boot management token, immutable role/overlay, radio
+health, no associated stations and wired reverse ping verified.
+Invoked the existing wave7_secondary_ap_approve function; no override
+of boot counter, watchdog or role policy. Exact revision
+r0+39019-fd9d5b09c1-ap-dhcp-guard8 is now persistently approved against
+manifest digest a121ed49d18a99b74493a304611bd853e7dfba512ea9ed9f2c493314f86bfeb6.
+Approval file root:root 0600 digest
+92b83c260469184dac134e87efc0ce72906a5d7a4ee21af7d1ba655ea5bf045c.
+
+Explicit leased reboot without an attestor passed. New boot
+a0a58c7e-3367-47f1-b2ce-6817babc4ff1, token absent throughout.
+At 95.158616s original watchdog committed bootfail=0; observed past
+130s with keep marker, valid persistent approval, both MLO links, three
+running remoteprocs, original FIT/config digests and wired return ping.
+No fresh external token required. Wave7 lease released.
+Receipt wave7-fence-354-20261208-persistent-approval/{approval.txt,reboot.log}
+in the usual Asus physical-qualification directory. This is a restored
+lab-platform qualification, not evidence of physical DMA drain.
