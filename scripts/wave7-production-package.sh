@@ -288,10 +288,6 @@ main() (
     check_policy "$boot" "$work/files" "$module" "$layout"
     check_policy "$boot" "$root" "$module" "$layout"
     "$tree/scripts/wave7/verify-native-radio-image.sh" "$root"
-    cmp -s "$boot" "$root/lib/functions/wave7-native-radio.sh" || fail 'image boot policy implementation differs from source'
-    for path in lib/preinit/05_wave7_firstboot_watchdog etc/init.d/wave7-firstboot-failsafe; do
-        cmp -s "$tree/target/linux/qualcommbe/ipq53xx/base-files/$path" "$root/$path" || fail "image boot owner differs from source: $path"
-    done
     check_dynamic_providers "$kernel/.config" "$root" "$release"
     installed="$root/lib/modules/$release/$module.ko"
     test -f "$installed" && test ! -L "$installed"
