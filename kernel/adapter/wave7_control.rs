@@ -20,9 +20,16 @@ use wireless_cfg80211::{
     regulatory::{Grant, PolicyProvider},
     runtime::ap::Binding,
 };
-use wireless_mac80211::ap::{
-    BeaconOwner, GroupOwner,
-    lifecycle::{Configuration, LinkId, LinkIdentity, Operation, Phase, Retained, Role, Ticket},
+use wireless_mac80211::{
+    ap::{
+        BeaconOwner, GroupOwner,
+        lifecycle::{
+            Configuration, LinkId, LinkIdentity, Operation, Phase, Retained, Role, Ticket,
+        },
+        port::Port,
+    },
+    runtime::tx::{PortPolicy, Protection, key::KeyAuthority},
+    rx_security::KeyEpoch,
 };
 
 use super::{
@@ -57,6 +64,7 @@ pub(crate) struct Ap {
     self_peer: ApSelf,
     identity: LinkIdentity,
     intent: Option<StartIntent>,
+    port_policy: Option<PortPolicy>,
     pending: Option<Pending>,
 }
 
@@ -129,6 +137,7 @@ impl Ap {
             self_peer,
             identity,
             intent: None,
+            port_policy: None,
             pending: None,
         })
     }
@@ -223,6 +232,14 @@ impl Ap {
             return Err(Failure::State(ApError::Busy));
         }
         checked_beacon(request.beacon)?;
+        let port_policy = PortPolicy {
+            ethertype: request.crypto.port.ethertype,
+            clear_control: request.crypto.port.no_encrypt,
+            protected_data: request.crypto.requires_protection(),
+        };
+        if port_policy.ethertype < 1536 {
+            return Err(Failure::Kernel(EINVAL));
+        }
         if request.crypto.handshake_1x || request.crypto.pmk.is_some() {
             return Err(Failure::State(ApError::Unsupported));
         }
@@ -286,6 +303,7 @@ impl Ap {
             return Err(error);
         }
         self.intent = Some(intent);
+        self.port_policy = Some(port_policy);
         Ok(())
     }
 
@@ -430,6 +448,7 @@ impl Ap {
         )?;
         if pending.operation == Operation::Stop {
             self.intent = None;
+            self.port_policy = None;
         }
         self.pending = None;
         Ok(retired)
@@ -448,6 +467,7 @@ impl Ap {
         )?;
         if self.phase()? == Phase::Stopped {
             self.intent = None;
+            self.port_policy = None;
         }
         self.pending = None;
         Ok(retired)
@@ -518,6 +538,7 @@ pub(crate) struct ApPeer {
 }
 
 struct PeerAssociation {
+    port: Port,
     parameters: KBox<wireless_ath12k::wmi_assoc::SingleAssociation>,
     station: wireless_mac80211::ap::power_save::Station,
 }
@@ -607,7 +628,19 @@ impl ApPeer {
             GFP_KERNEL,
         )
         .map_err(|error| Failure::Kernel(error.into()))?;
+        let port_policy = ap.port_policy.ok_or(Failure::State(ApError::Stale))?;
         let association = ap.shared.associate(aid).map_err(invalid)?;
+        let port = match Port::new(
+            association,
+            self.identity().station().generation(),
+            port_policy,
+        ) {
+            Ok(port) => port,
+            Err(_) => {
+                ap.shared.disassociate(association).map_err(invalid)?;
+                return Err(Failure::Kernel(EINVAL));
+            }
+        };
         let station = match wireless_mac80211::ap::power_save::Station::new(
             pool,
             association,
@@ -622,6 +655,7 @@ impl ApPeer {
             }
         };
         self.association = Some(PeerAssociation {
+            port,
             parameters,
             station,
         });
@@ -693,7 +727,8 @@ impl ApPeer {
 
     /// Close packet admission before allowing hardware deletion.
     pub(crate) fn close<B>(&mut self, pool: &mut wireless_core::ApPackets<B>) -> Outcome<()> {
-        if let Some(association) = &self.association {
+        if let Some(association) = &mut self.association {
+            association.port.close();
             association.station.close(pool).map_err(invalid)?;
         }
         self.closing = true;
@@ -850,5 +885,127 @@ impl ApPeer {
                     .map_err(|_| EINVAL)
             })
             .map_err(Failure::Kernel)
+    }
+}
+
+impl ApPeer {
+    fn check_live_port<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+        &self,
+        ap: &Ap,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+    ) -> Outcome<()> {
+        self.check(ap)?;
+        ap.data_grant(runtime, authority)?;
+        if self.closing || self.association.is_none() {
+            return Err(Failure::State(ApError::Busy));
+        }
+        let identity = self.identity();
+        runtime
+            .controller
+            .peers()
+            .with_peers(|peers| {
+                let peers = peers.ok_or(ENODEV)?;
+                let state = peers.snapshot(identity.link()).map_err(|_| EIO)?;
+                if state.busy
+                    || !state.associated
+                    || state.phase != wireless_ath12k::peer::Phase::Live
+                {
+                    return Err(EBUSY);
+                }
+                if peers.mapped_link(identity.link()).map_err(|_| EIO)?.station
+                    != identity.station()
+                {
+                    return Err(EINVAL);
+                }
+                Ok(())
+            })
+            .map_err(Failure::Kernel)
+    }
+
+    /// The AP authorized flag is host-side, not a second WMI association.
+    /// Opening requires the original active peer and native key authority;
+    /// closing does not wait for hardware or for key programming.
+    pub(crate) fn authorize<
+        P: htc::Protocol,
+        I: ProfileSource,
+        R: PolicyProvider,
+        K: KeyAuthority,
+    >(
+        &mut self,
+        ap: &Ap,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        open: bool,
+        keys: &K,
+        selected: Option<KeyEpoch>,
+    ) -> Outcome<()> {
+        self.check(ap)?;
+        if open {
+            self.check_live_port(ap, runtime, authority)?;
+        }
+        let association = self
+            .association
+            .as_mut()
+            .ok_or(Failure::State(ApError::Stale))?;
+        association
+            .port
+            .authorize(association.station.association(), open, keys, selected)
+            .map_err(|_| Failure::Kernel(EACCES))
+    }
+
+    /// Resolve receive admission again at the actual delivery boundary.
+    pub(crate) fn receive_policy<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+        &self,
+        ap: &Ap,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+    ) -> Outcome<(
+        wireless_mac80211::rx_data::Port,
+        wireless_mac80211::rx_data::Cleartext,
+    )> {
+        self.check_live_port(ap, runtime, authority)?;
+        let association = self
+            .association
+            .as_ref()
+            .ok_or(Failure::State(ApError::Stale))?;
+        association
+            .port
+            .receive(association.station.association())
+            .map_err(|_| Failure::Kernel(EACCES))
+    }
+
+    /// Resolve protection from the original key on every TX admission and
+    /// recheck it at physical publication, including after a deferred retry.
+    pub(crate) fn transmit_policy<
+        P: htc::Protocol,
+        I: ProfileSource,
+        R: PolicyProvider,
+        K: KeyAuthority,
+    >(
+        &self,
+        ap: &Ap,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        protocol: u16,
+        explicit_clear_control: bool,
+        keys: &K,
+        selected: Option<KeyEpoch>,
+    ) -> Outcome<Protection> {
+        self.check_live_port(ap, runtime, authority)?;
+        let association = self
+            .association
+            .as_ref()
+            .ok_or(Failure::State(ApError::Stale))?;
+        association
+            .port
+            .transmit(
+                association.station.association(),
+                protocol,
+                explicit_clear_control,
+                keys,
+                selected,
+            )
+            .map_err(|_| Failure::Kernel(EACCES))
     }
 }
