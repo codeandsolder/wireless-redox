@@ -801,6 +801,35 @@ impl Mapping {
         })
     }
 
+    /// Read all physical CE engines without creating a new mapping.
+    /// The caller must retain the original powered boot and serialize
+    /// access against power/reset transitions. A fixed-window witness
+    /// is not valid across a reset, so recheck the hybrid selector.
+    pub(super) fn observe_ce(&self) -> Result<ce_hw::observation::Observation> {
+        let verify_window = || -> Result<ce_hw::Chip> {
+            match &self.registers {
+                Registers::Direct { .. } => Ok(ce_hw::Chip::Ipq5332),
+                Registers::Hybrid { bar, .. } => {
+                    let bytes = u32::try_from(bar.io().maxsize()).map_err(|_| EOVERFLOW)?;
+                    let selector = bar.io().try_read32(mmio::SELECTOR as usize)?;
+                    FixedWindows::verify(bytes, selector).map_err(|_| EIO)?;
+                    Ok(ce_hw::Chip::Qcn6432)
+                }
+            }
+        };
+        let chip = verify_window()?;
+        let observed = ce_hw::observation::Observation::read(self.boot, chip, |register| {
+            let (region, offset) = self.resolve(register)?;
+            region.io().try_read32(offset)
+        })
+        .map_err(|error| match error {
+            ce_hw::observation::Error::Access(error) => error,
+            ce_hw::observation::Error::Unavailable(_) => EIO,
+        })?;
+        verify_window()?;
+        Ok(observed)
+    }
+
     fn resolve(&self, register: Register) -> Result<(&Arc<MmioRegion>, usize)> {
         let (region, offset) = match &self.registers {
             Registers::Direct {

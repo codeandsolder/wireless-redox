@@ -325,6 +325,25 @@ impl UserPd {
         Ok(())
     }
 
+    /// Check the original powered epoch before accessing a powered
+    /// peripheral register. The caller serializes the whole observation
+    /// against firmware stop/restart; a snapshot alone is not a power lock.
+    pub(super) fn verify_powered(&mut self) -> Result {
+        if self.power.phase() != Phase::Held {
+            return Err(EBUSY);
+        }
+        let child = self.handle.inspect(false)?;
+        let root = self.handle.inspect(true)?;
+        if child.references != 1
+            || child.state != State::Running
+            || root.references == 0
+            || root.state != State::Running
+        {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
     /// The shared root must be offline after all child boot references
     /// have been released. This still does not fence autonomous DMA.
     pub(crate) fn verify_root_offline(&mut self) -> Result {
