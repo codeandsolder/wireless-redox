@@ -49,15 +49,22 @@ static struct miscdevice dfs_device = {
 
 #ifdef WIRELESS_REDOX_DFS_STORE_TEST
 extern int wireless_redox_dfs_test(void);
+extern int wireless_redox_dfs_test_concurrent(unsigned int index);
 
 static int dfs_test_open(struct inode *inode, struct file *file)
 {
 	return wireless_redox_dfs_test();
 }
 
+static long dfs_test_ioctl(struct file *file, unsigned int command, unsigned long arg)
+{
+	return wireless_redox_dfs_test_concurrent(command);
+}
+
 static const struct file_operations dfs_test_fops = {
 	.owner = THIS_MODULE,
 	.open = dfs_test_open,
+	.unlocked_ioctl = dfs_test_ioctl,
 };
 
 static struct miscdevice dfs_test_device = {

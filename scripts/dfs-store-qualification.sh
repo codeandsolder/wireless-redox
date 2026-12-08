@@ -51,4 +51,7 @@ cat "$work/console.log"
 rg -qF 'DFS STORE INITIAL MISSING' "$work/console.log"
 rg -qF 'DFS STORE RETAINED JOURNAL' "$work/console.log"
 test "$(rg -c 'DFS STORE PASS clock=' "$work/console.log")" -eq 2
+test "$(rg -c 'DFS STORE EXCLUSIVE JOURNAL PASS' "$work/console.log")" -eq 2
+test "$(rg -c 'DFS STORE CONCURRENT RECOVERY PASS' "$work/console.log")" -eq 4
+test "$(rg -c 'DFS STORE SERIALIZED RECOVERY PASS' "$work/console.log")" -eq 2
 rg -qF 'DFS STORE KERNEL RELOAD PASS' "$work/console.log"

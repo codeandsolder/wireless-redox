@@ -7,7 +7,7 @@ use core::{ffi::c_char, num::NonZeroU64};
 use kernel::{
     bindings,
     prelude::*,
-    sync::{Arc, CondVar, CondVarTimeoutResult, Mutex},
+    sync::{Arc, CondVar, CondVarTimeoutResult, Mutex, SpinLock},
     time::msecs_to_jiffies,
     uaccess::{UserPtr, UserSlice},
 };
@@ -30,6 +30,10 @@ struct State {
 #[pin_data]
 pub(crate) struct Broker {
     #[pin]
+    transaction: Mutex<()>,
+    #[pin]
+    keys: SpinLock<KVec<(RadioKey, NonZeroU64)>>,
+    #[pin]
     state: Mutex<State>,
     #[pin]
     changed: CondVar,
@@ -49,6 +53,8 @@ impl Broker {
     fn new() -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
+                transaction <- kernel::new_mutex!(()),
+                keys <- kernel::new_spinlock!(KVec::new()),
                 state <- kernel::new_mutex!(State {
                     connected: false, closed: false, serial: 0, pending: None,
                 }),
@@ -62,18 +68,18 @@ impl Broker {
     /// may time out. Once delivered, wait for the writer to finish or close
     /// its exclusive file; otherwise a stale writer could replace a new
     /// committed checkpoint. No hardware/RF lock may be held by the caller.
-    pub(crate) fn transact(&self, op: Operation, key: RadioKey, journal: &[u8]) -> Result<Reply> {
+    pub(super) fn transact(&self, op: Operation, key: RadioKey, journal: &[u8]) -> Result<Reply> {
         if journal.len() > MAX_FRAME - 40 {
             return Err(EINVAL);
         }
+        // Independent radios share one daemon request slot. Do not retain
+        // the state lock while waiting for the preceding transaction.
+        let _transaction = self.transaction.lock();
         let mut bytes = KVVec::new();
         bytes.resize(32 + journal.len(), 0, GFP_KERNEL)?;
         let mut state = self.state.lock();
         if state.closed || !state.connected {
             return Err(ENODEV);
-        }
-        if state.pending.is_some() {
-            return Err(EBUSY);
         }
         let id = NonZeroU64::new(state.serial.checked_add(1).ok_or(EOVERFLOW)?).ok_or(EOVERFLOW)?;
         state.serial = id.get();
@@ -178,7 +184,9 @@ extern "C" fn wireless_redox_dfs_release() {
     if let Ok(broker) = current_broker() {
         let mut state = broker.state.lock();
         state.connected = false;
-        state.pending = None;
+        if state.pending.as_ref().is_some_and(|p| p.response.is_none()) {
+            state.pending = None;
+        }
         broker.changed.notify_all();
     }
 }
@@ -290,10 +298,47 @@ pub(crate) fn monotonic_ms() -> u64 {
     u64::try_from(Monotonic::ktime_get() / NSEC_PER_MSEC).unwrap_or_default()
 }
 
-/// Installation-bound access to one physical radio's authoritative journal.
-pub(crate) struct Journal {
+// The key remains reserved until both its journal and every outstanding
+// snapshot have retired. Drop can run under the RF owner lock, so the
+// small key registry uses a spinlock, never the sleepable transport mutex.
+struct Lease {
     broker: Arc<Broker>,
     key: RadioKey,
+    radio: NonZeroU64,
+}
+
+impl Lease {
+    fn reserve(broker: Arc<Broker>, key: RadioKey, radio: NonZeroU64) -> Result<Arc<Self>> {
+        if key.0 == [0; 16] {
+            return Err(EINVAL);
+        }
+        {
+            let mut keys = broker.keys.lock();
+            if keys.iter().any(|&(k, r)| k == key || r == radio) {
+                return Err(EBUSY);
+            }
+            keys.push((key, radio), GFP_ATOMIC)?;
+        }
+        // Allocation failure drops the lease and releases its reservation.
+        Ok(Arc::new(Self { broker, key, radio }, GFP_KERNEL)?)
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut keys = self.broker.keys.lock();
+        if let Some(index) = keys
+            .iter()
+            .position(|&(key, radio)| key == self.key && radio == self.radio)
+        {
+            let _ = keys.remove(index);
+        }
+    }
+}
+
+/// Installation-bound access to one physical radio's authoritative journal.
+pub(crate) struct Journal {
+    lease: Arc<Lease>,
     installation: InstallationId,
 }
 
@@ -309,7 +354,8 @@ impl Journal {
         possible_dfs: &[Channel],
         nop_ms: u64,
     ) -> Result<(Self, History<D>)> {
-        let reply = broker.transact(Operation::Load, key, &[])?;
+        let lease = Lease::reserve(broker, key, radio)?;
+        let reply = lease.broker.transact(Operation::Load, key, &[])?;
         let now = monotonic_ms();
         let clock = reply.clock.and_then(|sample| sample.at(now));
         let (installation, history) = match reply.status {
@@ -335,8 +381,7 @@ impl Journal {
         };
         Ok((
             Self {
-                broker,
-                key,
+                lease,
                 installation,
             },
             history,
@@ -346,6 +391,7 @@ impl Journal {
     /// Obtain optional clock evidence outside the RF owner lock.
     pub(crate) fn clock(&self) -> Option<ClockSample> {
         let reply = self
+            .lease
             .broker
             .transact(Operation::Clock, RadioKey([0; 16]), &[])
             .ok()?;
@@ -372,6 +418,9 @@ impl Journal {
         clock: Option<ClockSample>,
         mut bytes: KVVec<u8>,
     ) -> Result<PendingSnapshot> {
+        if owner.radio() != self.lease.radio {
+            return Err(EINVAL);
+        }
         let now = monotonic_ms();
         let bounds: Option<ClockBounds> = clock.and_then(|sample| sample.at(now));
         if let Some(bounds) = bounds {
@@ -381,8 +430,7 @@ impl Journal {
             .begin_dfs_checkpoint(self.installation, now, bounds, &mut bytes)
             .map_err(|_| EINVAL)?;
         Ok(PendingSnapshot {
-            broker: self.broker.clone(),
-            key: self.key,
+            lease: self.lease.clone(),
             checkpoint,
             bytes,
         })
@@ -392,8 +440,7 @@ impl Journal {
 /// One original owner snapshot, pending actual durable I/O.
 #[must_use = "retire the original snapshot with write and complete"]
 pub(crate) struct PendingSnapshot {
-    broker: Arc<Broker>,
-    key: RadioKey,
+    lease: Arc<Lease>,
     checkpoint: DfsCheckpoint,
     bytes: KVVec<u8>,
 }
@@ -402,10 +449,11 @@ impl PendingSnapshot {
     /// Perform actual storage I/O outside the RF owner lock.
     pub(crate) fn write(self) -> CompletedSnapshot {
         let result = self
+            .lease
             .broker
             .transact(
                 Operation::Save,
-                self.key,
+                self.lease.key,
                 &self.bytes[..self.checkpoint.encoded_len()],
             )
             .and_then(|reply| {
@@ -416,6 +464,7 @@ impl PendingSnapshot {
                 }
             });
         CompletedSnapshot {
+            lease: self.lease,
             checkpoint: self.checkpoint,
             result,
         }
@@ -425,6 +474,7 @@ impl PendingSnapshot {
 /// The exact completed write, including a failure with no outstanding writer.
 #[must_use = "confirm or abort the original RF owner's checkpoint"]
 pub(crate) struct CompletedSnapshot {
+    lease: Arc<Lease>,
     checkpoint: DfsCheckpoint,
     result: Result,
 }
@@ -432,6 +482,9 @@ impl CompletedSnapshot {
     /// Apply only to the original owner under its lock. Failure leaves
     /// pending detector reservations closed and marks the journal dirty.
     pub(crate) fn complete<P: PolicyProvider>(self, owner: &mut Owner<'_, P>) -> Result {
+        if owner.radio() != self.lease.radio {
+            return Err(EINVAL);
+        }
         if self.result.is_ok() {
             owner
                 .confirm_dfs_checkpoint(self.checkpoint)
