@@ -292,7 +292,9 @@ fn every_cache_line_requires_confirmed_invalidation() -> Result<(), Error> {
             .stage(10_000, |_| Ok::<_, Error>(()))
             .map_err(|_| Error::WrongState)?
     );
-    queue = queue.reclaim().err().ok_or(Error::WrongState)?;
+    let mut slot = Some(queue);
+    assert!(Queue::reclaim(&mut slot).is_none());
+    queue = slot.take().ok_or(Error::WrongState)?;
     assert_eq!(count.get(), 0);
     queue.complete(delete, Outcome::Blocked, 10_000)?;
     let delete_retry = stage(&mut queue, 10_100)?;
@@ -337,11 +339,15 @@ fn every_cache_line_requires_confirmed_invalidation() -> Result<(), Error> {
         );
         queue.complete(retry, Outcome::Success, now)?;
         if offset != 0 {
-            queue = queue.reclaim().err().ok_or(Error::WrongState)?;
+            let mut slot = Some(queue);
+            assert!(Queue::reclaim(&mut slot).is_none());
+            queue = slot.take().ok_or(Error::WrongState)?;
             assert_eq!(count.get(), 0);
         }
     }
-    let owner = queue.reclaim().map_err(|_| Error::WrongState)?;
+    let mut slot = Some(queue);
+    let owner = Queue::reclaim(&mut slot).ok_or(Error::WrongState)?;
+    assert!(slot.is_none());
     assert_eq!(count.get(), 0);
     drop(owner);
     assert_eq!(count.get(), 1);
@@ -377,25 +383,28 @@ fn replacement_lookup_and_quiesced_boot_are_distinct() -> Result<(), Error> {
             bitmap_1k: false
         }
     );
-    queue = queue
-        .reclaim_quiesced(
+    let mut slot = Some(queue);
+    assert!(
+        Queue::reclaim_quiesced(
+            &mut slot,
             quiescence::fenced(boot(1, 2)?)
                 .map_err(|_| Error::WrongState)?
                 .quiesced()
                 .ok_or(Error::WrongState)?,
         )
-        .err()
-        .ok_or(Error::WrongState)?;
+        .is_none()
+    );
     assert_eq!(counter.get(), 0);
     // Model a reset that has actually quiesced the original device.
-    let owner = queue
-        .reclaim_quiesced(
-            quiescence::fenced(boot(1, 1)?)
-                .map_err(|_| Error::WrongState)?
-                .quiesced()
-                .ok_or(Error::WrongState)?,
-        )
-        .map_err(|_| Error::WrongState)?;
+    let owner = Queue::reclaim_quiesced(
+        &mut slot,
+        quiescence::fenced(boot(1, 1)?)
+            .map_err(|_| Error::WrongState)?
+            .quiesced()
+            .ok_or(Error::WrongState)?,
+    )
+    .ok_or(Error::WrongState)?;
+    assert!(slot.is_none());
     drop(owner);
     assert_eq!(counter.get(), 1);
     Ok(())

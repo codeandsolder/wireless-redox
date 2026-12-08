@@ -369,13 +369,12 @@ impl<T, S: AsRef<[QueueSlot]> + AsMut<[QueueSlot]>> Arena<T, S> {
         if !self.closing || self.faulted {
             return Err(Failure::State(Error::State));
         }
-        let Some(queue) = self
-            .slots
-            .as_mut()
-            .iter_mut()
-            .flatten()
-            .find(|queue| matches!(queue.state(), State::Live | State::ReplayFaulted))
-        else {
+        let Some(queue) = self.slots.as_mut().iter_mut().flatten().find(|queue| {
+            matches!(
+                queue.state(),
+                State::Live | State::ReplayFaulted | State::BlockAckFaulted
+            )
+        }) else {
             return Ok(false);
         };
         self.faulted = true;
