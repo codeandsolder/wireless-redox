@@ -968,4 +968,3 @@ idle-list size=00020002 both unchanged. Firmware OFF does not
 disable common UMAC rings. Equal HP/TP is not an interconnect drain
 or an empty WBM internal list; the idle-link ring intentionally
 contains published descriptors. No new register writes were used.
-
