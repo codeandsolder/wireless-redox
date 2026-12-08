@@ -22,6 +22,8 @@ pub const UPPER_5G_SERVICE: u16 = 247;
 pub enum Error {
     /// Physical band or stream geometry is unusable.
     Geometry,
+    /// External RF selection is absent or not qualified for this board.
+    Board,
     /// EHT advertised without a matching complete PHY record.
     MissingEht,
     /// A firmware PPE field cannot be encoded in the IEEE element.
@@ -462,6 +464,45 @@ impl BandProfile {
     }
 }
 
+/// Immutable RF path selected by the Acer Wave 7 device tree and matching
+/// board/calibration package. This is not a QMI board-data lookup identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Wave7Rf {
+    /// Integrated 2.4 GHz front end.
+    Integrated,
+    /// External QCN6432 switched to its 5 GHz front end.
+    External5,
+    /// External QCN6432 switched to its 6 GHz front end.
+    External6,
+}
+
+impl Wave7Rf {
+    /// Decode the original physical chip and DT board ID.
+    /// # Errors
+    /// An absent or unknown external RF selection is not qualified.
+    pub const fn from_board(
+        chip: crate::ce_hw::Chip,
+        board_id: Option<u32>,
+    ) -> Result<Self, Error> {
+        match (chip, board_id) {
+            (crate::ce_hw::Chip::Ipq5332, _) => Ok(Self::Integrated),
+            (crate::ce_hw::Chip::Qcn6432, Some(0x53)) => Ok(Self::External5),
+            (crate::ce_hw::Chip::Qcn6432, Some(0x91)) => Ok(Self::External6),
+            _ => Err(Error::Board),
+        }
+    }
+
+    /// The one physically connected band of this radio.
+    #[must_use]
+    pub const fn band(self) -> Band {
+        match self {
+            Self::Integrated => Band::Ghz2,
+            Self::External5 => Band::Ghz5,
+            Self::External6 => Band::Ghz6,
+        }
+    }
+}
+
 /// Exact boot-scoped band inventory, independent of regulatory permission.
 /// Construct all selected bands atomically, before publishing a radio.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -473,11 +514,17 @@ pub struct BootBands {
 impl BootBands {
     /// Build the complete physical band inventory in stable nl80211 order.
     ///
+    /// Intersect acknowledged firmware capabilities with the actual board
+    /// wiring. Unconnected bands must not appear even if firmware reports them.
+    ///
     /// # Errors
     /// Malformed PHY capability, or no usable channel in any selected band.
-    pub fn new(caps: &Capabilities, allow_eht: bool) -> Result<Self, Error> {
+    pub fn new(caps: &Capabilities, allow_eht: bool, physical: &[Band]) -> Result<Self, Error> {
         let mut bands = [None; 3];
         for (slot, band) in bands.iter_mut().zip([Band::Ghz2, Band::Ghz5, Band::Ghz6]) {
+            if !physical.contains(&band) {
+                continue;
+            }
             *slot = BandProfile::new(caps, band, allow_eht)?
                 .filter(|profile| profile.channels().next().is_some());
         }
