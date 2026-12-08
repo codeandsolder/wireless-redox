@@ -5,7 +5,7 @@ set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 # shellcheck disable=SC2119 # The fixed Wave7 observations pass no remote arguments.
 usage() {
-    die "usage: $0 build NEW_BUILD_DIRECTORY KERNEL_MAKE_WRAPPER [MAKE_ARGS...] | preflight NEW_RECEIPT_DIRECTORY CANDIDATE_KO EXPECTED_FIT_SHA256 EXPECTED_WIRED_INTERFACE ROUTER_IPV4 | sample NEW_RECEIPT_DIRECTORY LEASE_RECEIPT PHASE"
+    die "usage: $0 build MODULE NEW_BUILD_DIRECTORY KERNEL_MAKE_WRAPPER [MAKE_ARGS...] | preflight NEW_RECEIPT_DIRECTORY CANDIDATE_KO EXPECTED_FIT_SHA256 EXPECTED_WIRED_INTERFACE ROUTER_IPV4 | sample NEW_RECEIPT_DIRECTORY LEASE_RECEIPT PHASE"
 }
 # Match the coordinator's recorded exclusive lease format. A local
 # receipt is not a substitute for checking scope with the coordinator.
@@ -36,17 +36,29 @@ validate_lease() {
 (( $# > 0 )) || usage
 case $1 in
 build)
-    (( $# >= 3 )) || usage
-    out=$(realpath -m "$2")
-    wrapper=$(realpath "$3")
+    (( $# >= 4 )) || usage
+    module=$2
+    out=$(realpath -m "$3")
+    wrapper=$(realpath "$4")
     [[ -x $wrapper ]] || die "kernel make wrapper is not executable"
-    shift 3
+    shift 4
     root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
     mkdir -- "$out"
-    cp -- "$root/kernel/probe/wave7_fence_capture.Kbuild" "$out/Kbuild"
-    cp -- "$root/kernel/probe/"{wave7_fence_capture.c,wave7_dma_fence_helper.c,wave7_dma_fence.h} "$out/"
+    case $module in
+    gcc)
+        cp -- "$root/kernel/probe/wave7_fence_capture.Kbuild" "$out/Kbuild"
+        cp -- "$root/kernel/probe/"{wave7_fence_capture.c,wave7_dma_fence_helper.c,wave7_dma_fence.h} "$out/"
+        name=wireless_wave7_fence_capture
+        ;;
+    stock-ce)
+        cp -- "$root/kernel/probe/wave7_stock_ce_capture.Kbuild" "$out/Kbuild"
+        cp -- "$root/kernel/probe/wave7_stock_ce_capture.c" "$out/"
+        name=wireless_wave7_stock_ce
+        ;;
+    *) die "unknown observer module" ;;
+    esac
     "$wrapper" "$@" M="$out" modules
-    sha256sum "$out/wireless_wave7_fence_capture.ko"
+    sha256sum "$out/$name.ko"
     ;;
 preflight)
     [[ $# == 6 ]] || usage
@@ -107,6 +119,34 @@ REMOTE
 set -eu
 cat /proc/kallsyms
 REMOTE
+    if [[ $(modinfo -F name "$candidate") == wireless_wave7_stock_ce ]]; then
+        # The stock HIF observer deliberately targets one exact compiled
+        # driver ABI; do not infer private layout from the kernel vermagic.
+        # shellcheck disable=SC2119 # Fixed remote command has no positional arguments.
+        wave > "$out/stock-ce-core.txt" <<'REMOTE'
+set -eu
+sha256sum "/lib/modules/$(uname -r)/ath12k.ko"
+cat /sys/module/ath12k/sections/.text
+REMOTE
+        read -r core_sha _ < "$out/stock-ce-core.txt"
+        [[ $core_sha == 0305f554c045bdb7df6caf0fd8e978744bc719617d4966b7caeb6c0bf9313d30 ]] || die "unexpected stock ath12k core ABI"
+        base=$(tail -1 "$out/stock-ce-core.txt")
+        [[ $base =~ ^0x[0-9a-f]{16}$ ]] || die "invalid stock text base"
+        while read -r symbol offset; do
+            addr=$(awk -v s="$symbol" '$3==s && $4=="[ath12k]" {print $1; n++} END{if(n!=1)exit 1}' "$scratch/kallsyms")
+            [[ $addr =~ ^[0-9a-f]{16}$ ]] || die "missing exact stock symbol"
+            (( 0x$addr == base + offset )) || die "stock symbol address disagrees: $symbol"
+            printf '%s %s %s\n' "$symbol" "$offset" "$addr"
+        done > "$out/stock-ce-symbols.txt" <<'SYMBOLS'
+ath12k_ahb_probe 0x4b0d8
+ath12k_ahb_remove 0x4be08
+ath12k_qmi_firmware_stop 0x32168
+ath12k_ahb_stop 0x4c308
+ath12k_pcic_stop 0x45430
+ath12k_ahb_read32 0x4bff8
+ath12k_pcic_ipci_read32 0x454b8
+SYMBOLS
+    fi
     # shellcheck disable=SC2119 # Fixed remote command has no positional arguments.
     wave > "$out/live-end.txt" <<'REMOTE'
 set -eu
