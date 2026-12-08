@@ -11,9 +11,9 @@ contains exactly `wireless_ath12k_native separate\n`. The diagnostic
 package is not the physical module and must never install this marker.
 
 The external OpenWrt implementation is checkpointed at
-[c50ac4ba7559e975fa574022e2ad2a399021b52e](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/c50ac4ba7559e975fa574022e2ad2a399021b52e)
+[b7e1ef8b3bef50f02ee19dd945b5035fe4bd1de2](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/b7e1ef8b3bef50f02ee19dd945b5035fe4bd1de2)
 on `wave7-native-production-20261207-8e61`, based on OpenWrt main
-`c3a979f18ba8d46fe284608ab7eee670110e1630`. It adds an opt-in
+`1607040ac0f35aaaccf71494dfe6c1497d61ffd2`. It adds an opt-in
 `acer_wave7_native` image and production-only package, preserves stock
 and diagnostic selections, excludes the C stack, and checks assembled
 NAND/RAM FIT roots before image generation. Kconfig excludes the
@@ -565,3 +565,17 @@ managed cache reproduced the linker failure; an explicit SDK `-L`
 resolved it. The common Rust link flags now carry OpenWrt target
 library search paths instead of relying on the linker's ambient
 search path. No compiler cache bypass was used.
+
+OpenWrt [#50](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/50)
+merged at `1607040ac0f35aaaccf71494dfe6c1497d61ffd2`; all required CI
+checks passed. The real OpenWrt ARM64 libstd build completed, and the
+published #376 source produced `wireless-dfs-store-20261208~78c2679-r1.apk`
+with installed size 54340 bytes, `aarch64_cortex-a53`, runtime dependencies
+libc and libgcc1 only. Signature verification and actual isolated APK
+installation passed (SHA-256 under the temporary build key:
+`656710c1a549f2c246f5c774cecc266f015755c9ffac422412826355ab3aa524`).
+The managed Rust link-capture path still loses the exported STAGING_DIR
+and default SDK lookup; minimal positive/negative reproducer filed as
+[sccache #1195](https://github.com/codeandsolder/sccache-deduplicated/issues/1195).
+No cache bypass. The real lifecycle test initially stopped at an ELF
+inspection pipe's SIGPIPE; probe output is now captured before matching.
