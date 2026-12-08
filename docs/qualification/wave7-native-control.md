@@ -43,7 +43,12 @@ radio-wide power-save pool. There is no separate peer table or TIM authority.
   The original REO queue owns the agreement and only installs or clears it
   after the exact update status. The command modifies window/SSN, not PN.
   Failed updates fault that queue; timeouts require original boot fencing.
-  TX BA remains firmware-owned, matching ath12k.
+  TX BA remains firmware-owned, matching ath12k. RX BA dispatch consumes
+  admitted management, bound to association revision and authenticated key
+  epoch. PMF policy derives from the negotiated station and actual key table.
+  ADDBA replies use the original management TX owner and interface sequence
+  authority; success requires the acknowledged REO agreement epoch, rechecked
+  at publication. Declines preserve the original dialog token and TID.
 
 ## Qualification
 
@@ -60,14 +65,16 @@ C differential. Concrete ARM64 adapter probes instantiate association,
 management, authorization, key and BA methods in a temporary qualification
 copy; this does not establish production module registration. Association
 preparation now uses staged bounded calls; the largest measured Wave7 AP
-control frame is 1600 bytes, with BA start at 512 bytes.
+control frame in the latest concrete probe is 1840 bytes (BA reply
+preparation), below the 2048-byte qualification target. The latest focused
+management/key/REO regression run passed all 32 tests and strict Clippy.
 
 ## Outstanding integration
 
 Complete actual frontend module-entry (#355) and datapath (#357) composition,
 including sole port borrowing, management dispatch and physical producer
-gates around key and BA updates. Join RX BA inactivity timers and response
-transmission to the admitted management path. Current small-layout REO
+gates around key and BA updates. Join RX BA inactivity timers and the existing frontend's management TX
+queue and per-TID RX producer fences to the admitted management path. Current small-layout REO
 descriptors permit a 256-slot maximum; 1K EHT requires a separately qualified
 descriptor-layout transition (not rewriting live descriptor headers).
 GTK default selection is host state until actual firmware multicast selection

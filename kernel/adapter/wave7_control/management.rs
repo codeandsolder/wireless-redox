@@ -156,6 +156,7 @@ impl Ap {
 
     /// Qualify the exact AP and peer before allocating a packet or consuming
     /// a nonce. The original upper owner supplies its nl80211 cookie.
+    #[inline(never)]
     pub(crate) fn management_tx<'a, P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
         &self,
         runtime: &Runtime<'_, P>,
@@ -319,6 +320,7 @@ impl Qualified<'_> {
         })
     }
 
+    #[inline(never)]
     pub(crate) fn clear(self) -> Outcome<Tx> {
         let length = self.plan.clear().map_err(Error::Policy)?.len();
         self.packet(length, KeyProof::Clear, |plan, output| {
@@ -327,6 +329,7 @@ impl Qualified<'_> {
         })
     }
 
+    #[inline(never)]
     pub(crate) fn firmware(self, keys: &mut Keys<Key>, epoch: KeyEpoch) -> Outcome<Tx> {
         let length = self.plan.firmware_len(epoch).map_err(Error::Policy)?;
         self.packet(length, KeyProof::Firmware(epoch), |plan, output| {

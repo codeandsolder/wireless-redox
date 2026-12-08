@@ -159,6 +159,23 @@ impl Reply {
             .payload
             .write_frame(route.bssid, peer.address, sequence, &mut frame)
             .map_err(TxError::Policy)?;
+        let mut tx = Self::prepare_unicast(peer, ap, runtime, authority, keys, frame)?;
+        tx.require_block_ack(guard);
+        Ok(tx)
+    }
+
+    // Separate the bounded reply encoding and route checks from the
+    // potentially larger allocation and protection preparation frame.
+    #[inline(never)]
+    fn prepare_unicast<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+        peer: &ApPeer,
+        ap: &Ap,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        keys: &mut Keys<Key>,
+        frame: &[u8],
+    ) -> core::result::Result<super::management::Tx, super::management::Error> {
+        use super::management::Error as TxError;
         let request = FrameTx {
             frame,
             frequency_khz: None,
@@ -168,16 +185,14 @@ impl Reply {
             link: None,
         };
         let qualified = ap.management_tx(runtime, authority, request, Some(peer), None)?;
-        let mut tx = match qualified.protection() {
+        match qualified.protection() {
             Protection::Clear => qualified.clear(),
             Protection::Firmware(_) => {
                 let key = keys.epoch(0).ok_or(TxError::Kernel(EACCES))?;
                 qualified.firmware(keys, key)
             }
             Protection::Integrity(_) => Err(TxError::Kernel(EINVAL)),
-        }?;
-        tx.require_block_ack(guard);
-        Ok(tx)
+        }
     }
 }
 
