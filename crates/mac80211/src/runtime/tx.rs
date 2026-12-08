@@ -32,6 +32,8 @@ use crate::{
 pub enum Error {
     /// Foreign or retired connection, link, key, queue or physical attempt.
     Stale,
+    /// The original private attempt is live but its publication policy changed.
+    PublicationChanged,
     /// The actual MLME association/port does not permit the traffic.
     Admission,
     /// The original Ethernet protocol or route is inconsistent.
@@ -813,6 +815,20 @@ impl<L: Copy> Publication<L> {
     }
 }
 
+impl<L: Copy + Eq> Publication<L> {
+    /// Distinguish a changed live policy from a different/retired attempt.
+    /// Only the former permits an immediate fresh physical plan.
+    fn verify(&self, current: &Self) -> Result<(), Error> {
+        if self.reservation != current.reservation || self.receipt != current.receipt {
+            return Err(Error::Stale);
+        }
+        if self != current {
+            return Err(Error::PublicationChanged);
+        }
+        Ok(())
+    }
+}
+
 impl<L: Copy + Into<Source>> Publication<L> {
     /// Use one physical terminal metadata type for all original roles.
     /// This does not convert an AP admission into station admission.
@@ -1236,10 +1252,7 @@ where
         station: &mlme::Station,
         publication: Publication,
     ) -> Result<(), Error> {
-        if self.prepare(peer, station, publication.reservation)? != publication {
-            return Err(Error::Stale);
-        }
-        Ok(())
+        publication.verify(&self.prepare(peer, station, publication.reservation)?)
     }
 
     /// Arm an already validated complete physical batch. The closure

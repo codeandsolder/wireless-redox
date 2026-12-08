@@ -494,10 +494,7 @@ where
         >,
         publication: &Publication<ApSource>,
     ) -> Result<(), Error> {
-        if self.prepare_ap(link, publication.reservation)? != *publication {
-            return Err(Error::Stale);
-        }
-        Ok(())
+        publication.verify(&self.prepare_ap(link, publication.reservation)?)
     }
 
     /// Atomically arm an actual batch of AP attempts, resolving each original

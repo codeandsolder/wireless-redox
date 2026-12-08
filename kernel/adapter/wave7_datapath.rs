@@ -878,11 +878,15 @@ where
         if link.vdev() != plan.vdev || link.identity(publication.mac().route())? != plan.peer {
             return Err(dispatch::Error::STALE.into());
         }
+        // First validate the exact live shared publication. A changed
+        // key/aggregation epoch is a fresh-plan request, not a lost route.
+        // The metadata comparison remains private; rollback this arm on
+        // any failure before attempting the physical producer.
+        link.arm(authorities, publication)?;
+        self.armed = true;
         if link.metadata(publication.mac())? != plan.metadata {
             return Err(dispatch::Error::STALE.into());
         }
-        link.arm(authorities, publication)?;
-        self.armed = true;
         let result = controller.with_tx_route(packet.route(), || {
             for &ring in rings {
                 match self

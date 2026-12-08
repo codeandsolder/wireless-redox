@@ -227,9 +227,7 @@ where
         link: &Link<'_, K, C, T>,
         publication: &Publication<GroupSource>,
     ) -> Result<(), Error> {
-        if self.prepare_group(link, publication.reservation)? != *publication {
-            return Err(Error::Stale);
-        }
+        publication.verify(&self.prepare_group(link, publication.reservation)?)?;
         self.scheduler
             .arm_batch(&[publication.receipt])
             .map_err(Into::into)

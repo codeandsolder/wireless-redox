@@ -618,7 +618,10 @@ fn firmware_group_uses_self_link_and_original_gtk_through_terminal() -> Test {
         keys: &keys,
         selected: keys.epoch(2),
     };
-    assert_eq!(radio.arm_group(&rotated, &publication), Err(Error::Stale));
+    assert_eq!(
+        radio.arm_group(&rotated, &publication),
+        Err(Error::PublicationChanged)
+    );
     let foreign = Keys::<[u8; 16]>::new(
         Scope::Group {
             peer: source.peer,
@@ -640,21 +643,29 @@ fn firmware_group_uses_self_link_and_original_gtk_through_terminal() -> Test {
         keys: &keys,
         selected: keys.epoch(2),
     };
+    check(radio.return_queue(q, 2))?;
+    let old = publication;
+    assert!(check(radio.cancel(reservation, p, Cancel::Requeue, 3))?.is_none());
+    let q = selected(&mut radio)?;
+    let (p, reservation) = check(radio.reserve_group(&rotated, q, |_| 100))?.into_parts();
+    assert_eq!(p.as_ptr(), pointer);
+    assert!(radio.arm_group(&rotated, &old).is_err());
     let publication = check(radio.prepare_group(&rotated, reservation))?;
+    assert_ne!(publication, old);
     assert_eq!(
         publication.protection(),
         Protection::Hardware(keys.epoch(2).ok_or("rotated key")?)
     );
     check(radio.arm_group(&rotated, &publication))?;
-    check(radio.return_queue(q, 2))?;
+    check(radio.return_queue(q, 4))?;
     check(radio.close_group(&mut group))?;
     assert!(radio.retire_group(&mut group).is_err());
-    let terminal = check(radio.complete(publication.erase(), Completion::Unmeasured, 3))?;
+    let terminal = check(radio.complete(publication.erase(), Completion::Unmeasured, 5))?;
     assert_eq!(terminal.ethernet(), Some((route.erase(), true)));
     assert!(terminal.status().is_none());
     assert!(
         radio
-            .complete(publication.erase(), Completion::Unmeasured, 4)
+            .complete(publication.erase(), Completion::Unmeasured, 6)
             .is_err()
     );
     check(radio.retire_group(&mut group))?;

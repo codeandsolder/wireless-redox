@@ -53,6 +53,7 @@ pub fn channel_use(grant: &Grant) -> ChannelUse {
 pub const fn mac_error(error: mac::Error) -> Error {
     match error {
         mac::Error::Stale => Error::STALE,
+        mac::Error::PublicationChanged => Error::AGAIN,
         mac::Error::Admission => Error::NOT_CONNECTED,
         mac::Error::Protocol => Error::PROTOCOL,
         mac::Error::Protection => Error::PERMISSION,

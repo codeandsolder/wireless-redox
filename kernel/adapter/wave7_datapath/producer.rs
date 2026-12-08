@@ -642,7 +642,12 @@ impl Cursor {
         } else {
             staged.return_unpublished(radio, &mut self.pending)?;
         }
-        let retry = matches!(&error, Failure::Kernel(e) if *e == EBUSY || *e == ENOMEM)
+        let replan = matches!(
+            &error,
+            Failure::Shared(dispatch::Error::AGAIN) | Failure::Mac(mac::Error::PublicationChanged)
+        );
+        let retry = replan
+            || matches!(&error, Failure::Kernel(e) if *e == EBUSY || *e == ENOMEM)
             || matches!(
                 &error,
                 Failure::Shared(
@@ -665,6 +670,9 @@ impl Cursor {
         if self.retired.is_some() {
             self.progressed[ac.index()] = true;
             Ok(Step::Retired(error))
+        } else if replan {
+            self.progressed[ac.index()] = true;
+            Ok(Step::Retry)
         } else {
             Ok(Step::Backpressure(error))
         }

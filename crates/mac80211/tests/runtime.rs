@@ -391,7 +391,10 @@ fn rekey_and_port_revocation_between_mapping_and_doorbell_are_fenced() -> Test {
         Err(Error::Protection)
     );
     check(peer.select_key(Some(0)))?;
-    assert_eq!(radio.validate(&peer, &sta, old), Err(Error::Stale));
+    assert_eq!(
+        radio.validate(&peer, &sta, old),
+        Err(Error::PublicationChanged)
+    );
     let current = check(radio.prepare(&peer, &sta, reservation))?;
     assert_ne!(current.protection(), old.protection());
     assert!(
@@ -404,6 +407,19 @@ fn rekey_and_port_revocation_between_mapping_and_doorbell_are_fenced() -> Test {
             .is_err()
     );
     check(radio.validate(&peer, &sta, current))?;
+    check(radio.return_queue(q, 6001))?;
+    assert_eq!(radio.pending_us(), 100);
+    // The physical producer has unmapped the private attempt. A live
+    // policy change returns the original Ethernet owner to its FIFO.
+    assert!(check(radio.cancel(reservation, skb, Cancel::Requeue, 6002))?.is_none());
+    assert_eq!(radio.pending_us(), 0);
+    let q = next(&mut radio, Ac::BestEffort)?;
+    let (skb, reservation) = check(radio.reserve(&peer, &sta, q, |_| 100))?.into_parts();
+    assert_eq!(skb.as_ptr(), ptr);
+    assert!(radio.validate(&peer, &sta, current).is_err());
+    let current = check(radio.prepare(&peer, &sta, reservation))?;
+    assert_ne!(current, old);
+    assert_eq!(radio.pending_us(), 100);
     authorize(&peer, &mut sta, false, 20)?;
     assert_eq!(
         radio.arm_batch(
@@ -594,7 +610,10 @@ fn external_hardware_key_authority_has_no_second_key_table() -> Test {
     check(peer.refresh_hardware_keys(&keys))?;
     let new = check(radio.prepare(&peer, &sta, reservation))?;
     assert_ne!(old.protection(), new.protection());
-    assert_eq!(radio.validate(&peer, &sta, old), Err(Error::Stale));
+    assert_eq!(
+        radio.validate(&peer, &sta, old),
+        Err(Error::PublicationChanged)
+    );
     check(radio.return_queue(queue, 6001))?;
     let _ = check(radio.cancel_reserved(&mut slot, Cancel::Return, 6002))?;
     check(radio.close(&peer))?;
