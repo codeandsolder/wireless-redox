@@ -14,6 +14,7 @@ use wireless_mac80211::{
         topology::{Address, Target as Topology},
         wire,
     },
+    pmf,
     runtime::tx::PortPolicy,
 };
 
@@ -57,6 +58,7 @@ pub struct Request<B> {
     port: ControlPort,
     policy: PortPolicy,
     handshake_1x: bool,
+    mfp: u32,
 }
 
 impl<B> fmt::Debug for Request<B> {
@@ -108,7 +110,7 @@ impl<B: AsRef<[u8]>> Request<B> {
 
     fn fields(
         command: &dispatch::Command<'_>,
-    ) -> Result<(Target, Mode, ControlPort, PortPolicy, bool)> {
+    ) -> Result<(Target, Mode, ControlPort, PortPolicy, bool, u32)> {
         let (Operation::Authenticate(request)
         | Operation::Associate(request)
         | Operation::Connect(request)) = command.operation
@@ -129,13 +131,21 @@ impl<B: AsRef<[u8]>> Request<B> {
             port,
             policy,
             crypto.handshake_1x,
+            crypto.mfp,
         ))
     }
 
     fn retain(
         buffer: &mut Option<B>,
         transport: Transport,
-        (target, mode, port, policy, handshake_1x): (Target, Mode, ControlPort, PortPolicy, bool),
+        (target, mode, port, policy, handshake_1x, mfp): (
+            Target,
+            Mode,
+            ControlPort,
+            PortPolicy,
+            bool,
+            u32,
+        ),
     ) -> Result<Self> {
         Ok(Self {
             buffer: buffer.take().ok_or(Error::INVALID)?,
@@ -145,6 +155,7 @@ impl<B: AsRef<[u8]>> Request<B> {
             port,
             policy,
             handshake_1x,
+            mfp,
         })
     }
 
@@ -423,6 +434,18 @@ pub enum DriverCompletion {
     Firmware(core::result::Result<mlme::topology::Association, u16>),
 }
 
+mod security;
+
+/// Management protection selected against the actual association IEs,
+/// distinct from the original nl80211 request's MFP preference.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ManagementProtection {
+    /// Negotiated protected management frames.
+    pub pmf: bool,
+    /// Negotiated beacon protection.
+    pub beacon: bool,
+}
+
 /// Original connection resources kept through all native MLME transitions.
 /// The driver keeps any other peer/link/key/physical owners for this ID.
 #[derive(Debug)]
@@ -433,6 +456,7 @@ pub struct Connection<B> {
     authentication: Authentication,
     transmission: Option<Ticket>,
     association: Option<Request<B>>,
+    management: Option<ManagementProtection>,
 }
 
 /// Returned only after the actual native drain acknowledgment.
@@ -538,6 +562,7 @@ impl<B: AsRef<[u8]>> Connection<B> {
                 authentication: selected.authentication,
                 transmission: None,
                 association: None,
+                management: None,
             },
             effect,
         ))
@@ -604,6 +629,85 @@ impl<B: AsRef<[u8]>> Connection<B> {
         match self.primary.mode {
             Mode::Connect => Some(&self.primary),
             _ => self.association.as_ref(),
+        }
+    }
+
+    /// Retain the actual selected management protection policy once.
+    /// The caller qualifies it against the retained BSS and complete
+    /// association IEs before publishing the association transmission.
+    /// An optional MFP request does not by itself establish negotiation.
+    /// # Errors
+    /// Incompatible requested policy, stale owner or conflicting selection.
+    pub fn qualify_management(
+        &mut self,
+        native: &mlme::Station,
+        id: mlme::ConnectionId,
+        selected: ManagementProtection,
+    ) -> Result<()> {
+        if id != self.binding.id() || native.current() != Some(id) {
+            return Err(Error::STALE);
+        }
+        let request = self.association().ok_or(Error::NOT_CONNECTED)?;
+        let compatible = match request.mfp {
+            0 => !selected.pmf,
+            1 => selected.pmf,
+            2 => true,
+            _ => false,
+        };
+        if !compatible || (selected.beacon && !selected.pmf) {
+            return Err(Error::INVALID);
+        }
+        if self.management.is_some_and(|old| old != selected) {
+            return Err(Error::BUSY);
+        }
+        self.management = Some(selected);
+        Ok(())
+    }
+
+    /// The original shared MLME determines association state. The original
+    /// native replay table independently supplies pairwise key history.
+    /// # Errors
+    /// Stale owner or required/optional MFP selection not yet qualified.
+    pub fn management_peer(&self, native: &mlme::Station) -> Result<pmf::Peer> {
+        if native.current() != Some(self.binding.id()) {
+            return Err(Error::STALE);
+        }
+        let selected = match (self.association(), self.management) {
+            (_, Some(selected)) => selected,
+            (None, None) => ManagementProtection::default(),
+            (Some(request), None) if request.mfp == 0 => ManagementProtection::default(),
+            _ => return Err(Error::BUSY),
+        };
+        Ok(pmf::Peer::Known {
+            associated: native.connected(),
+            pmf: selected.pmf,
+            pairwise_required: false,
+            beacon_required: selected.beacon,
+            encrypted_association: matches!(
+                station::algorithm_from_uapi(self.authentication.algorithm)?.wire(),
+                4..=6
+            ),
+        })
+    }
+
+    /// Authentication precedes association protection negotiation. Only
+    /// the authenticated original receive path may select this policy
+    /// for an actual authentication subtype. Never bypass live PMF.
+    /// # Errors
+    /// Stale owner or unqualified policy on an established connection.
+    pub fn authentication_peer(&self, native: &mlme::Station) -> Result<pmf::Peer> {
+        match self.management_peer(native) {
+            Err(Error::BUSY) if !native.connected() => Ok(pmf::Peer::Known {
+                associated: false,
+                pmf: false,
+                pairwise_required: false,
+                beacon_required: false,
+                encrypted_association: matches!(
+                    station::algorithm_from_uapi(self.authentication.algorithm)?.wire(),
+                    4..=6
+                ),
+            }),
+            result => result,
         }
     }
 
@@ -752,7 +856,9 @@ impl<B: AsRef<[u8]>> Connection<B> {
     }
 
     /// Borrow the original accepted association request for an actual
-    /// current association/reassociation TX, not a comeback timer.
+    /// current association/reassociation TX, not a comeback timer. This
+    /// inspection precedes protection qualification; the physical encoder
+    /// and publication owner must check `management_peer` before sending.
     /// # Errors
     /// Stale or wrong-phase operation or invalid retained request.
     pub fn association_tx<'a>(
