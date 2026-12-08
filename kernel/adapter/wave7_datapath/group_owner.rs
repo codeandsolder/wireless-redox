@@ -9,7 +9,7 @@ use super::{
     GroupLink, mac,
 };
 use core::borrow::Borrow;
-use kernel::{prelude::*, sync::Arc};
+use kernel::sync::Arc;
 use wireless_cfg80211::{
     dispatch::{self, Result as DResult},
     regulatory::Grant,
