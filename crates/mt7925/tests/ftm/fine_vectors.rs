@@ -1065,7 +1065,7 @@ pub struct CapturedStage {
     pub gain: u32,
     pub candidates: &'static [(i16, u32)],
     pub residual: u32,
-    pub expected: wireless_mt7925::ftm::FineStageResult,
+    pub expected: wireless_mt7925::ftm::fine::FineStageResult,
 }
 
 pub const CAPTURED_STAGES: &[CapturedStage] = &[
@@ -1077,12 +1077,12 @@ pub const CAPTURED_STAGES: &[CapturedStage] = &[
         gain: 56,
         candidates: &[(1041, 16_572_186)],
         residual: 0,
-        expected: wireless_mt7925::ftm::FineStageResult {
+        expected: wireless_mt7925::ftm::fine::FineStageResult {
             selected: 1041,
             distribution: -550,
             spread: 0,
             strength: 453_145,
-            energy: wireless_mt7925::ftm::FineStageEnergy {
+            energy: wireless_mt7925::ftm::fine::FineStageEnergy {
                 threshold: 55_328,
                 remaining: 432_105,
                 previous: 0,
@@ -1099,12 +1099,12 @@ pub const CAPTURED_STAGES: &[CapturedStage] = &[
         gain: 56,
         candidates: &[(1041, 16_133_898), (1041, 14_969_658)],
         residual: 12_026,
-        expected: wireless_mt7925::ftm::FineStageResult {
+        expected: wireless_mt7925::ftm::fine::FineStageResult {
             selected: 1041,
             distribution: -550,
             spread: 0,
             strength: 858_816,
-            energy: wireless_mt7925::ftm::FineStageEnergy {
+            energy: wireless_mt7925::ftm::fine::FineStageEnergy {
                 threshold: 55_328,
                 remaining: 26_434,
                 previous: 453_145,
@@ -1121,12 +1121,12 @@ pub const CAPTURED_STAGES: &[CapturedStage] = &[
         gain: 56,
         candidates: &[(1037, 36_323_874)],
         residual: 0,
-        expected: wireless_mt7925::ftm::FineStageResult {
+        expected: wireless_mt7925::ftm::fine::FineStageResult {
             selected: 1037,
             distribution: -550,
             spread: 0,
             strength: 993_230,
-            energy: wireless_mt7925::ftm::FineStageEnergy {
+            energy: wireless_mt7925::ftm::fine::FineStageEnergy {
                 threshold: 56_266,
                 remaining: 4_294_874_322,
                 previous: 0,
@@ -1143,12 +1143,12 @@ pub const CAPTURED_STAGES: &[CapturedStage] = &[
         gain: 56,
         candidates: &[(1237, 18_643_344)],
         residual: 0,
-        expected: wireless_mt7925::ftm::FineStageResult {
+        expected: wireless_mt7925::ftm::fine::FineStageResult {
             selected: 1237,
             distribution: -550,
             spread: 0,
             strength: 509_778,
-            energy: wireless_mt7925::ftm::FineStageEnergy {
+            energy: wireless_mt7925::ftm::fine::FineStageEnergy {
                 threshold: 55_705,
                 remaining: 381_502,
                 previous: 0,
@@ -1165,12 +1165,12 @@ pub const CAPTURED_STAGES: &[CapturedStage] = &[
         gain: 56,
         candidates: &[(1237, 39_234_090), (1237, 36_567_048)],
         residual: 11_805,
-        expected: wireless_mt7925::ftm::FineStageResult {
+        expected: wireless_mt7925::ftm::fine::FineStageResult {
             selected: 1237,
             distribution: -550,
             spread: 0,
             strength: 809_312,
-            energy: wireless_mt7925::ftm::FineStageEnergy {
+            energy: wireless_mt7925::ftm::fine::FineStageEnergy {
                 threshold: 55_705,
                 remaining: 81_968,
                 previous: 509_778,
@@ -1187,12 +1187,12 @@ pub const CAPTURED_STAGES: &[CapturedStage] = &[
         gain: 56,
         candidates: &[(1237, 15_551_144), (1329, 40_658_754), (1076, 8_438_280)],
         residual: 12_117,
-        expected: wireless_mt7925::ftm::FineStageResult {
+        expected: wireless_mt7925::ftm::fine::FineStageResult {
             selected: 1076,
             distribution: 258,
             spread: 66,
             strength: 879_200,
-            energy: wireless_mt7925::ftm::FineStageEnergy {
+            energy: wireless_mt7925::ftm::fine::FineStageEnergy {
                 threshold: 55_705,
                 remaining: 12_080,
                 previous: 809_312,
@@ -1209,12 +1209,12 @@ pub const CAPTURED_STAGES: &[CapturedStage] = &[
         gain: 56,
         candidates: &[(1057, 13_231_354)],
         residual: 0,
-        expected: wireless_mt7925::ftm::FineStageResult {
+        expected: wireless_mt7925::ftm::fine::FineStageResult {
             selected: 1057,
             distribution: -550,
             spread: 0,
             strength: 361_794,
-            energy: wireless_mt7925::ftm::FineStageEnergy {
+            energy: wireless_mt7925::ftm::fine::FineStageEnergy {
                 threshold: 49_203,
                 remaining: 425_454,
                 previous: 0,
@@ -1231,12 +1231,12 @@ pub const CAPTURED_STAGES: &[CapturedStage] = &[
         gain: 56,
         candidates: &[(1119, 16_510_944)],
         residual: 0,
-        expected: wireless_mt7925::ftm::FineStageResult {
+        expected: wireless_mt7925::ftm::fine::FineStageResult {
             selected: 1119,
             distribution: -550,
             spread: 0,
             strength: 451_471,
-            energy: wireless_mt7925::ftm::FineStageEnergy {
+            energy: wireless_mt7925::ftm::fine::FineStageEnergy {
                 threshold: 54_700,
                 remaining: 423_739,
                 previous: 0,
@@ -1253,12 +1253,12 @@ pub const CAPTURED_STAGES: &[CapturedStage] = &[
         gain: 56,
         candidates: &[(1119, 15_333_568), (1119, 7_361_884)],
         residual: 11_092,
-        expected: wireless_mt7925::ftm::FineStageResult {
+        expected: wireless_mt7925::ftm::fine::FineStageResult {
             selected: 1119,
             distribution: -550,
             spread: 0,
             strength: 649_600,
-            energy: wireless_mt7925::ftm::FineStageEnergy {
+            energy: wireless_mt7925::ftm::fine::FineStageEnergy {
                 threshold: 54_700,
                 remaining: 225_610,
                 previous: 451_471,
@@ -1275,12 +1275,12 @@ pub const CAPTURED_STAGES: &[CapturedStage] = &[
         gain: 56,
         candidates: &[(1119, 14_489_128), (1443, 7_708_868), (841, 6_750_960)],
         residual: 11_903,
-        expected: wireless_mt7925::ftm::FineStageResult {
+        expected: wireless_mt7925::ftm::fine::FineStageResult {
             selected: 841,
             distribution: 620,
             spread: 112,
             strength: 831_264,
-            energy: wireless_mt7925::ftm::FineStageEnergy {
+            energy: wireless_mt7925::ftm::fine::FineStageEnergy {
                 threshold: 54_700,
                 remaining: 43_946,
                 previous: 649_600,
@@ -1302,12 +1302,12 @@ pub const CAPTURED_STAGES: &[CapturedStage] = &[
             (812, 1_001_386),
         ],
         residual: 12_020,
-        expected: wireless_mt7925::ftm::FineStageResult {
+        expected: wireless_mt7925::ftm::fine::FineStageResult {
             selected: 812,
             distribution: 688,
             spread: 329,
             strength: 857_472,
-            energy: wireless_mt7925::ftm::FineStageEnergy {
+            energy: wireless_mt7925::ftm::fine::FineStageEnergy {
                 threshold: 27_350,
                 remaining: 17_738,
                 previous: 831_264,
@@ -1324,12 +1324,12 @@ pub const CAPTURED_STAGES: &[CapturedStage] = &[
         gain: 56,
         candidates: &[(1099, 12_736_578)],
         residual: 0,
-        expected: wireless_mt7925::ftm::FineStageResult {
+        expected: wireless_mt7925::ftm::fine::FineStageResult {
             selected: 1099,
             distribution: -550,
             spread: 0,
             strength: 348_265,
-            energy: wireless_mt7925::ftm::FineStageEnergy {
+            energy: wireless_mt7925::ftm::fine::FineStageEnergy {
                 threshold: 807_709,
                 remaining: 12_575_079,
                 previous: 0,

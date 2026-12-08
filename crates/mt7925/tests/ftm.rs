@@ -844,7 +844,7 @@ fn raw_timing_report_rejects_bad_packet_geometry() {
 #[test]
 fn latched_phy_and_raw_report_reconstruct_pre_correction_intervals() -> Result<(), String> {
     use wireless_ieee80211::scatter::Span;
-    use wireless_mt7925::ftm::{FineEstimate, PhyTimingInput, TimingReport};
+    use wireless_mt7925::ftm::{PhyTimingInput, TimingReport, fine::FineEstimate};
 
     // First two successive hardware reports and their latched register
     // captures from h0aoGA. The external dialog feedback is 139778992
@@ -920,7 +920,7 @@ fn latched_phy_and_raw_report_reconstruct_pre_correction_intervals() -> Result<(
 
 #[test]
 fn phy_coarse_wrap_preserves_signed_fraction_and_format_boundary() {
-    use wireless_mt7925::ftm::{FineEstimate, PhyTimingInput};
+    use wireless_mt7925::ftm::{PhyTimingInput, fine::FineEstimate};
 
     let mut phy = PhyTimingInput {
         words: [0; 7],
@@ -1053,7 +1053,7 @@ fn captured_timing_report_sequence_skips_zero_and_distinguishes_retries() -> Res
 #[test]
 fn captured_single_pass_fine_estimates_reproduce_scaled_and_stored_timestamps() -> Result<(), String>
 {
-    use wireless_mt7925::ftm::FineEstimate;
+    use wireless_mt7925::ftm::fine::FineEstimate;
 
     // Seven newly completed stock firmware results, repeated unchanged
     // across adjacent capture records. Exact raw estimates at +0xd0,
@@ -1120,7 +1120,7 @@ fn captured_single_pass_fine_estimates_reproduce_scaled_and_stored_timestamps() 
 
 #[test]
 fn signed_fine_scaling_and_counter_wrap() -> Result<(), String> {
-    use wireless_mt7925::ftm::{FineEstimate, PhyTimingInput};
+    use wireless_mt7925::ftm::{PhyTimingInput, fine::FineEstimate};
     let negative = FineEstimate::new(-65).ok_or("negative estimate")?;
     let positive = FineEstimate::new(65).ok_or("positive estimate")?;
     assert_eq!(negative.scaled_ticks(), -50);
@@ -1149,7 +1149,7 @@ fn signed_fine_scaling_and_counter_wrap() -> Result<(), String> {
 
 #[test]
 fn captured_fine_complex_samples_and_candidate_powers() -> Result<(), String> {
-    use wireless_mt7925::ftm::FineComplexSample;
+    use wireless_mt7925::ftm::fine::FineComplexSample;
     // Raw final engine words, decoded component arrays and separately stored
     // candidate powers from two stock-firmware captures (channels 6 and 11).
     let cases = [
@@ -1209,7 +1209,7 @@ fn captured_fine_complex_samples_and_candidate_powers() -> Result<(), String> {
 
 #[test]
 fn fine_complex_sample_signed_shift_and_saturation() -> Result<(), String> {
-    use wireless_mt7925::ftm::FineComplexSample;
+    use wireless_mt7925::ftm::fine::FineComplexSample;
     // -3 with exponent -4: floor to -2, not truncation toward zero.
     // 511 with exponent 15: saturates, never wraps.
     assert_eq!(
@@ -1236,7 +1236,7 @@ mod fine_vectors;
 
 #[test]
 fn fine_delay_selection_matches_lifted_firmware_execution() {
-    use wireless_mt7925::ftm::{FineDelayCandidate, select_fine_delay};
+    use wireless_mt7925::ftm::fine::{FineDelayCandidate, select_fine_delay};
     for &(entries, mode, earliest_only, expected) in fine_vectors::FINE_WEIGHT_CASES {
         let candidates: Vec<_> = entries
             .iter()
@@ -1257,7 +1257,7 @@ fn fine_delay_selection_matches_lifted_firmware_execution() {
 
 #[test]
 fn fine_candidate_decodes_delay_magnitude_and_sample_groups() {
-    use wireless_mt7925::ftm::FineDelayCandidate;
+    use wireless_mt7925::ftm::fine::FineDelayCandidate;
     let candidate = FineDelayCandidate::from_engine_words([
         0x3ffd,
         0x374a_02ed,
@@ -1279,7 +1279,7 @@ fn fine_candidate_decodes_delay_magnitude_and_sample_groups() {
 
 #[test]
 fn fine_convergence_matches_lifted_firmware_execution() {
-    use wireless_mt7925::ftm::{
+    use wireless_mt7925::ftm::fine::{
         FineDelayCandidate, FineStageEnergy, fine_phase_distribution, fine_prior_spread,
         fine_should_continue,
     };
@@ -1321,7 +1321,7 @@ fn fine_convergence_matches_lifted_firmware_execution() {
 
 #[test]
 fn captured_stage_progression_matches_stock_firmware() -> Result<(), String> {
-    use wireless_mt7925::ftm::{FineDelayCandidate, FineEstimate, FineSearch};
+    use wireless_mt7925::ftm::fine::{FineDelayCandidate, FineEstimate, FineSearch};
 
     let mut search = FineSearch::from_registers(0, 0, 0).ok_or("mode zero")?;
     let mut selector = 255;
@@ -1360,7 +1360,7 @@ fn captured_stage_progression_matches_stock_firmware() -> Result<(), String> {
 
 #[test]
 fn fine_pass_average_uses_firmware_running_rounding() -> Result<(), String> {
-    use wireless_mt7925::ftm::FineEstimate;
+    use wireless_mt7925::ftm::fine::FineEstimate;
     let one = FineEstimate::new(1).ok_or("one")?;
     let two = FineEstimate::new(2).ok_or("two")?;
     let negative_one = FineEstimate::new(-1).ok_or("negative one")?;
@@ -1395,7 +1395,7 @@ fn next_fixture_value<T: core::str::FromStr>(
 
 #[test]
 fn full_fine_search_matches_original_firmware_loop() -> Result<(), String> {
-    use wireless_mt7925::ftm::{
+    use wireless_mt7925::ftm::fine::{
         FineDelayCandidate, FineEstimate, FineSearch, FineStageEnergy, FineStageResult,
     };
     // QEMU executes the original search and all recovered arithmetic
