@@ -115,6 +115,55 @@ struct umac_sample {
 	u32 base_msb, misc, head, tail;
 };
 
+/*
+ * QCN9224 v2 public WBM HWIO headers match the Wave7 WBM ring
+ * geometry. Observe the candidate status words through the existing
+ * HIF mapping; do not treat cross-chip definitions as a fence.
+ * No request, flush, reset or debug-selector writes.
+ */
+static const struct {
+	const char *name;
+	u32 offset;
+} wbm_status[] = {
+	{ "enable", 0x0000 },
+	{ "posted_write", 0x000c },
+	{ "release_enable", 0x0014 },
+	{ "release_enable2", 0x0018 },
+	{ "msdu_enable", 0x001c },
+	{ "link_enable", 0x0020 },
+	{ "chip_id", 0x0024 },
+	{ "out1_cfg", 0x0028 },
+	{ "out2_cfg", 0x002c },
+	{ "misc_enable", 0x0030 },
+	{ "release", 0x0034 },
+	{ "release2", 0x0038 },
+	{ "msdu_ring", 0x004c },
+	{ "link_ring", 0x0050 },
+	{ "misc_ring", 0x0054 },
+	{ "release_flush", 0x0058 },
+	{ "idle", 0x005c },
+	{ "idle_sequence", 0x0070 },
+	{ "parser", 0x0078 },
+	{ "sm0", 0x2010 },
+	{ "sm1", 0x2014 },
+	{ "sm2", 0x2018 },
+};
+
+/* Both archived Wave7 PD images also use these four MLO ring bases. */
+static const struct {
+	const char *name;
+	u32 base, head, writeback;
+} mlo_rings[] = {
+	{ "in1",  0x11c8, 0x3108, 0x11e4 },
+	{ "in2",  0x1258, 0x3110, 0x1274 },
+	{ "out1", 0x12e8, 0x3118, 0x12fc },
+	{ "out2", 0x1378, 0x3120, 0x138c },
+};
+
+struct mlo_sample {
+	u32 base_lsb, base_msb, misc, head, tail, writeback_lsb, writeback_msb;
+};
+
 struct ce_sample {
 	int state; /* 0 unobserved, 1 filling, 2 complete, 3 rejected */
 	u64 begin_ns, end_ns;
@@ -123,6 +172,10 @@ struct ce_sample {
 	struct umac_sample umac[ARRAY_SIZE(umac_rings)];
 	unsigned int umac_count;
 	u32 reo_enable, idle_control, idle_size;
+	u32 wbm[ARRAY_SIZE(wbm_status)];
+	unsigned int wbm_count;
+	struct mlo_sample mlo[ARRAY_SIZE(mlo_rings)];
+	unsigned int mlo_count;
 };
 
 struct member {
@@ -331,6 +384,36 @@ static void notrace observe_ce(unsigned long ip, unsigned long parent_ip,
 		    sample->idle_control == U32_MAX ||
 		    sample->idle_size == U32_MAX || !powered_mapping(m, sample))
 			goto rejected;
+		for (word = 0; word < ARRAY_SIZE(wbm_status); word++) {
+			u32 value = m->read(ab, 0xa34000 + wbm_status[word].offset);
+
+			if (value == U32_MAX)
+				goto rejected;
+			sample->wbm[word] = value;
+			sample->wbm_count++;
+		}
+		for (word = 0; word < ARRAY_SIZE(mlo_rings); word++) {
+			const u32 base = 0xa34000 + mlo_rings[word].base;
+			const u32 head = 0xa34000 + mlo_rings[word].head;
+			const u32 wb = 0xa34000 + mlo_rings[word].writeback;
+			struct mlo_sample *ring = &sample->mlo[word];
+
+			ring->base_lsb = m->read(ab, base);
+			ring->base_msb = m->read(ab, base + 4);
+			ring->misc = m->read(ab, base + 0x10);
+			ring->head = m->read(ab, head);
+			ring->tail = m->read(ab, head + 4);
+			ring->writeback_lsb = m->read(ab, wb);
+			ring->writeback_msb = m->read(ab, wb + 4);
+			if (ring->base_lsb == U32_MAX || ring->base_msb == U32_MAX ||
+			    ring->misc == U32_MAX || ring->head == U32_MAX ||
+			    ring->tail == U32_MAX || ring->writeback_lsb == U32_MAX ||
+			    ring->writeback_msb == U32_MAX)
+				goto rejected;
+			sample->mlo_count++;
+		}
+		if (!powered_mapping(m, sample))
+			goto rejected;
 		sample->end_ns = ktime_get_boottime_ns();
 		smp_store_release(&sample->state, CE_STATE_DONE);
 		return;
@@ -378,6 +461,17 @@ static int ce_show(struct seq_file *s, void *unused)
 			}
 			seq_printf(s, "reo_enable=%08x idle_control=%08x idle_size=%08x\n",
 				   sample->reo_enable, sample->idle_control, sample->idle_size);
+			for (word = 0; word < sample->wbm_count; word++)
+				seq_printf(s, "wbm=%s value=%08x\n",
+					   wbm_status[word].name, sample->wbm[word]);
+			for (word = 0; word < sample->mlo_count; word++) {
+				const struct mlo_sample *ring = &sample->mlo[word];
+
+				seq_printf(s, "wbm_mlo=%s base_lsb=%08x base_msb=%08x misc=%08x head=%08x tail=%08x wb_lsb=%08x wb_msb=%08x\n",
+					   mlo_rings[word].name, ring->base_lsb,
+					   ring->base_msb, ring->misc, ring->head, ring->tail,
+					   ring->writeback_lsb, ring->writeback_msb);
+			}
 		}
 	}
 	return 0;
