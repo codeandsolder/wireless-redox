@@ -323,3 +323,21 @@ completion. The native kernel probe instantiates both actual transport
 operations. This is a firmware-command and ownership implementation,
 not a hardware association qualification; initial peer preparation,
 physical event fencing and service composition remain separate work.
+
+### Initial physical peer preparation
+
+The original association owner mints a peer identity tied to the physical
+interface. Prepare qualifies the pending MLME ticket, held BSS and live
+shared/native RF grants, then reserves a dynamic WCID and attaches a closed
+RX policy. The physical transaction encodes the disconnected BSS (including
+observed beacon timing and operating channel) before STA_REC with AID zero
+and state None. The same WCID and management source survive authentication
+and association. Unpublished failure cancels the private reservation;
+uncertain firmware completion or failed cleanup requests recovery.
+After acknowledgement, the shared authority is checked again before joining
+the management source and completing Prepare.
+
+The pre-association PHY evidence is still supplied by the upper caller;
+the production service must derive it from the selected BSS and local PHY
+inventory and supply the original RF permit. Controlled-port installation,
+service composition, and hardware qualification remain separate.

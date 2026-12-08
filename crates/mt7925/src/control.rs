@@ -1191,6 +1191,129 @@ pub struct BssMembership {
     pub mac: [u8; 6],
 }
 
+/// Qualified PHY/rate information for the pre-association management
+/// link. The upper MAC obtains these from the held BSS and its local
+/// PHY inventory, not from an arbitrary firmware WCID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InitialPhy {
+    /// Peer PHY and aggregation geometry.
+    pub peer: PeerPhy,
+    /// Firmware BSS legacy and extended PHY mode bitsets.
+    pub modes: [u8; 2],
+    /// Band-local supported legacy rate bitmap.
+    pub rates: u16,
+    /// Whether the original peer advertises WMM.
+    pub qos: bool,
+}
+
+/// The exact initial BSS/peer configuration for a client association.
+/// The BSS stays disconnected and data admission is closed. Only
+/// management framing uses the newly prepared WCID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InitialPeer {
+    /// Selected AP link address.
+    pub address: [u8; 6],
+    /// Observed beacon interval in TU.
+    pub interval: u16,
+    /// Observed DTIM period; zero if the beacon was not observed.
+    pub dtim: u8,
+    /// Qualified operating channel.
+    pub channel: ChannelContext,
+    /// Original peer capability evidence.
+    pub phy: InitialPhy,
+}
+
+impl InitialPeer {
+    fn selectors(self, registry: &Registry, target: Target) -> Result<Selectors, Error> {
+        if target.ticket().operation() != Operation::Install
+            || !matches!(target.kind(), Kind::Peer { .. })
+            || registry.target(target.ticket())? != target
+            || !unicast(self.address)
+            || self.interval == 0
+            || self.channel.control.band != self.phy.peer.band
+            || self.phy.modes == [0, 0]
+            || registry
+                .record_ref(target.interface())?
+                .bss_profile()
+                .is_none_or(|profile| {
+                    profile.connection != Connection::InfrastructureStation
+                        || profile.state != BssState::Disconnected
+                })
+        {
+            return Err(Error::Target);
+        }
+        Ok(registry
+            .tx_bss_ref(target.interface())?
+            .ok_or(Error::Target)?
+            .selectors)
+    }
+
+    /// Encode the BSS update before the original peer install. The BMC
+    /// route and MAC/radio selectors come only from the actual parent.
+    /// # Errors
+    /// Invalid or stale client link configuration.
+    #[inline(never)]
+    pub fn bss<'a>(
+        self,
+        registry: &Registry,
+        target: Target,
+        output: &'a mut [u8],
+    ) -> Result<Request<'a>, Error> {
+        let selectors = self.selectors(registry, target)?;
+        let broadcast = registry
+            .tx_bss_ref(target.interface())?
+            .ok_or(Error::Target)?
+            .broadcast;
+        let mut bss = Bss::new(target, selectors, output)?;
+        bss.basic(
+            registry,
+            BasicBss {
+                connection: Connection::InfrastructureStation,
+                state: BssState::Disconnected,
+                broadcast,
+                station: target.station(),
+                bssid: self.address,
+                beacon_interval: self.interval,
+                dtim_period: self.dtim,
+                phy_mode: self.phy.modes,
+                non_ht_phy: match self.channel.control.band {
+                    Band::Ghz2 => 1,
+                    Band::Ghz5 | Band::Ghz6 => 3,
+                    _ => return Err(Error::Target),
+                },
+            },
+        )?;
+        bss.channel(self.channel)?;
+        bss.finish()
+    }
+
+    /// Install the initial peer state on this same reserved WCID.
+    /// Native management RX is used before association and key setup.
+    /// # Errors
+    /// Invalid or stale client link configuration.
+    #[inline(never)]
+    pub fn station<'a>(
+        self,
+        registry: &Registry,
+        target: Target,
+        output: &'a mut [u8],
+    ) -> Result<Request<'a>, Error> {
+        let mut sta = Sta::new(target, self.selectors(registry, target)?, output)?;
+        sta.basic(BasicStation {
+            connection: Connection::InfrastructureAp,
+            address: self.address,
+            aid: 0,
+            qos: self.phy.qos,
+            newly: true,
+        })?;
+        sta.phy(self.phy.peer)?;
+        sta.rates(self.phy.peer.band, self.phy.rates, None)?;
+        sta.state(StationState::None, None)?;
+        sta.translation(Distribution::ToDs, false)?;
+        sta.finish()
+    }
+}
+
 /// Basic STAREC payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BasicStation {
@@ -2056,7 +2179,7 @@ impl<'a> Plan<'a> {
             return Err(Error::Target);
         }
         match (next, self.requests) {
-            (StationState::Authenticated, [_]) => Ok(()),
+            (StationState::Authenticated, [_]) if sta.bytes.len() == 24 => Ok(()),
             (StationState::Associated, [update, _])
                 if update.form == Form::Bss(Some(BssState::Connected))
                     && update.role == Some(Connection::InfrastructureStation)

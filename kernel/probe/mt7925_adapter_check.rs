@@ -461,10 +461,11 @@ mod lifecycle_check {
     #[used]
     static RESERVE_PEER: fn(
         &Live<'_>,
+        status::Station,
     ) -> core::result::Result<
         core::num::NonZeroU64,
         mt7925_association::Failure,
-    > = |live| live.association.reserve_peer();
+    > = |live, origin| live.association.reserve_peer(origin);
     #[used]
     static MANAGEMENT_SOURCE: fn(
         &Live<'_>,
@@ -667,9 +668,10 @@ mod lifecycle_check {
     #[used]
     static RETIRE_PEER: fn(
         &Live<'_>,
+        status::Station,
         core::num::NonZeroU64,
     ) -> core::result::Result<(), mt7925_association::Failure> =
-        |live, peer| live.association.retire_peer(peer);
+        |live, origin, peer| live.association.retire_peer(origin, peer);
 
     #[used]
     static REGULATORY: fn(

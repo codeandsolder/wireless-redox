@@ -122,6 +122,18 @@ impl LinkOwner {
     }
 }
 
+/// Original selected primary link and retained BSS identity, before
+/// the physical peer has been installed. No duplicate connection owner.
+#[derive(Clone, Copy)]
+pub(crate) struct Preparation {
+    pub(crate) interface: PhysicalStation,
+    pub(crate) peer: NonZeroU64,
+    pub(crate) number: u8,
+    pub(crate) link: mlme::topology::Link,
+    pub(crate) bss: dispatch::bss::Id,
+    pub(crate) protocol: u16,
+}
+
 /// One original Linux interface and its MLME. The association request
 /// owns its secure buffer and BSS hold until the real drainage completion.
 pub(crate) struct StationOwner {
@@ -171,6 +183,10 @@ impl StationOwner {
             qos_map: None,
             admin_effect: None,
         } ? Error))
+    }
+
+    pub(crate) const fn physical(&self) -> PhysicalStation {
+        self.physical
     }
 
     fn management_binding(
@@ -662,6 +678,84 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .find(|entry| entry.id.wire() == id)
             .map(|entry| &**entry)
             .ok_or(dispatch::Error::STALE)
+    }
+
+    /// Resolve the original pending Prepare against a live inventory link,
+    /// its held BSS and current shared client RF grant. The native permit
+    /// must describe the same tuning context and power class.
+    #[inline(never)]
+    pub(crate) fn preparation(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        grant: rf::Ticket,
+        permit: wireless_mt7925::regulatory::Permit,
+        now: u64,
+    ) -> dispatch::Result<Preparation> {
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        if connection.binding().id() != ticket.connection()
+            || registry.running(id)? != connection.binding().activation()
+            || owner
+                .native
+                .driver_work(ticket)
+                .map_err(dispatch::owners::mlme_error)?
+                != mlme::Work::Prepare(ticket)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let original = owner
+            .native
+            .request(ticket.connection())
+            .ok_or(dispatch::Error::STALE)?;
+        let number = original.target.primary();
+        let link = original
+            .target
+            .link(number)
+            .ok_or(dispatch::Error::NO_LINK)?;
+        if owner
+            .management
+            .get(usize::from(number))
+            .is_none_or(Option::is_some)
+        {
+            return Err(dispatch::Error::BUSY);
+        }
+        let inventory = registry.resolve_link(
+            id,
+            if original.target.mld() {
+                LinkNumber::Mld(number)
+            } else {
+                LinkNumber::Legacy
+            },
+        )?;
+        let spec = registry.live_link(inventory)?;
+        let mut rf = self.rf.owner();
+        let proof = rf
+            .validate(grant, true, now)
+            .map_err(|_| dispatch::Error::PERMISSION)?;
+        if inventory.lifetime() != link.lifetime
+            || spec.address != link.local.bytes()
+            || spec.radio != proof.context.id.radio()
+            || spec.channel != Some(station::channel_use(proof))
+            || proof.request.channel != proof.context.channel
+            || permit.channel().control != link.channel
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        scheduled::qualify_client_grant(proof, link.peer.bytes(), permit)
+            .map_err(|_| dispatch::Error::PERMISSION)?;
+        Ok(Preparation {
+            interface: owner.physical,
+            peer: original.peer_lifetime,
+            number,
+            link,
+            bss: connection.binding().bss(),
+            protocol: connection.primary().port_policy().ethertype,
+        })
     }
 
     /// Install the actual native management source before accepting its

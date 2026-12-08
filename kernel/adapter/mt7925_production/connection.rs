@@ -7,6 +7,7 @@
 use super::{DResult, Device};
 use crate::{
     genl::RequestBuffer,
+    mt7925_device::PeerPreparation,
     mt7925_driver::{Frontend, Port},
     mt7925_mac::PacketStorage,
     mt7925_netdev::scheduled::{self, Account, Pending, Proofs, terminal},
@@ -34,9 +35,10 @@ pub(crate) type ReleasedConnection = Released<RequestBuffer>;
 fn advance_error(error: crate::mt7925_device::Failure) -> dispatch::Error {
     match error {
         crate::mt7925_device::Failure::Kernel(error)
-        | crate::mt7925_device::Failure::Station(crate::mt7925_station::Failure::Kernel(error)) => {
-            dispatch::Error::platform(error.to_errno())
-        }
+        | crate::mt7925_device::Failure::Station(crate::mt7925_station::Failure::Kernel(error))
+        | crate::mt7925_device::Failure::Association(crate::mt7925_association::Failure::Kernel(
+            error,
+        )) => dispatch::Error::platform(error.to_errno()),
         other => {
             pr_warn!("mt7925 association state programming: {:?}\n", other);
             dispatch::Error::PROTOCOL
@@ -52,6 +54,67 @@ where
     G: Send + 'static,
     S: terminal::Sink,
 {
+    /// Resolve the original BSS's observed timing and the exact shared
+    /// topology before handing a private physical preparation to Port.
+    #[inline(never)]
+    fn peer_preparation(
+        &mut self,
+        registry: &Registry<'_, I>,
+        id: InterfaceId,
+        ticket: Ticket,
+        grant: wireless_cfg80211::regulatory::Ticket,
+        permit: wireless_mt7925::regulatory::Permit,
+        phy: wireless_mt7925::control::InitialPhy,
+        now: u64,
+    ) -> DResult<PeerPreparation> {
+        use wireless_ieee80211::element::{ElementId, Elements};
+        let route = self
+            .data
+            .preparation(registry, id, ticket, grant, permit, now)?;
+        let (cache, _) = self
+            .scan
+            .as_mut()
+            .ok_or(dispatch::Error::NO_DEVICE)?
+            .connection_resources();
+        let view = cache.view(route.bss, now).ok_or(dispatch::Error::STALE)?;
+        if !view.held
+            || view.preferred.bssid != route.link.peer.bytes()
+            || Some(view.metadata.frequency_khz) != route.link.channel.frequency_khz()
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        // A probe response need not contain a TIM. Do not invent a
+        // DTIM period: zero is the firmware's unknown preassociation value.
+        let mut dtim = None;
+        if let Some(beacon) = view.beacon {
+            for element in Elements::new(beacon.ies) {
+                let element = element.map_err(|_| dispatch::Error::PROTOCOL)?;
+                if element.id == ElementId::Standard(5) {
+                    let bytes = element.payload;
+                    if bytes.len() < 4 || bytes[1] == 0 || bytes[0] >= bytes[1] || dtim.is_some() {
+                        return Err(dispatch::Error::PROTOCOL);
+                    }
+                    dtim = Some(bytes[1]);
+                }
+            }
+        }
+        Ok(PeerPreparation {
+            interface: route.interface,
+            peer: route.peer,
+            number: route.number,
+            lifetime: route.link.lifetime,
+            local: route.link.local.bytes(),
+            protocol: route.protocol,
+            initial: wireless_mt7925::control::InitialPeer {
+                address: route.link.peer.bytes(),
+                interval: view.interval_tu,
+                dtim: dtim.unwrap_or(0),
+                channel: permit.channel(),
+                phy,
+            },
+        })
+    }
+
     /// Borrow the original Port/Core/terminal path without retaining a
     /// borrow into the frontend. The management worker calls submit only
     /// outside Core and retains its private CPU frame on admission failure.
@@ -512,6 +575,120 @@ where
     G: Send + 'static,
     S: terminal::Sink,
 {
+    /// Mint the original native peer owner before accepting a topology.
+    /// The caller retains the identity through selection or returns it
+    /// with retire_unstarted_peer if selection fails.
+    pub(crate) fn reserve_peer_identity(&self) -> DResult<core::num::NonZeroU64> {
+        self.port
+            .with_live(|live| {
+                let origin = self.core.live(self.wiphy, |frontend, registry| {
+                    registry.running(self.interface)?;
+                    let owner = (self.project)(frontend)?.data.station_mut(self.interface)?;
+                    if owner.native.current().is_some() {
+                        return Err(dispatch::Error::BUSY);
+                    }
+                    Ok(owner.physical())
+                })??;
+                live.association
+                    .reserve_peer(origin)
+                    .map_err(|error| advance_error(error.into()))
+            })
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?
+    }
+
+    /// Retire the unused original identity; the physical owner itself
+    /// checks that no WCID, group table or outstanding key lease exists.
+    pub(crate) fn retire_unstarted_peer(&self, peer: core::num::NonZeroU64) -> DResult<()> {
+        self.port
+            .with_live(|live| {
+                let origin = self.core.live(self.wiphy, |frontend, _| {
+                    let owner = (self.project)(frontend)?.data.station_mut(self.interface)?;
+                    if owner
+                        .native
+                        .current()
+                        .and_then(|id| owner.native.request(id))
+                        .is_some_and(|request| request.peer_lifetime == peer)
+                    {
+                        return Err(dispatch::Error::BUSY);
+                    }
+                    Ok(owner.physical())
+                })??;
+                live.association
+                    .retire_peer(origin, peer)
+                    .map_err(|error| advance_error(error.into()))
+            })
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?
+    }
+
+    /// Execute the exact original MLME Prepare. The actual held BSS,
+    /// shared RF context and native permit are qualified before the
+    /// physical station is reserved. Join the original management source
+    /// before allowing the first authentication frame to be transmitted.
+    #[inline(never)]
+    pub(crate) fn prepare_peer(
+        &self,
+        ticket: Ticket,
+        grant: wireless_cfg80211::regulatory::Ticket,
+        permit: wireless_mt7925::regulatory::Permit,
+        phy: wireless_mt7925::control::InitialPhy,
+    ) -> DResult<Effect> {
+        self.port
+            .with_live(|mut live| {
+                let config = self.core.live(self.wiphy, |frontend, registry| {
+                    (self.project)(frontend)?.peer_preparation(
+                        registry,
+                        self.interface,
+                        ticket,
+                        grant,
+                        permit,
+                        phy,
+                        crate::mt7925::monotonic_ms(),
+                    )
+                })??;
+                let source = live.prepare_peer(&config, permit).map_err(advance_error)?;
+                let joined = self
+                    .core
+                    .live(self.wiphy, |frontend, registry| {
+                        let device = (self.project)(frontend)?;
+                        // Check the original ticket and current RF evidence again
+                        // after the MCU acknowledgement, before publishing its source.
+                        let current = device.data.preparation(
+                            registry,
+                            self.interface,
+                            ticket,
+                            grant,
+                            permit,
+                            crate::mt7925::monotonic_ms(),
+                        )?;
+                        if current.interface != config.interface
+                            || current.peer != config.peer
+                            || current.number != config.number
+                            || current.link.lifetime != config.lifetime
+                            || current.link.local.bytes() != config.local
+                            || current.link.peer.bytes() != config.initial.address
+                            || current.protocol != config.protocol
+                        {
+                            return Err(dispatch::Error::STALE);
+                        }
+                        device
+                            .data
+                            .bind_management(registry, self.interface, source)?;
+                        device.complete_connection(
+                            self.interface,
+                            ticket,
+                            DriverCompletion::Prepared(true),
+                            crate::mt7925::monotonic_ms(),
+                        )
+                    })
+                    .and_then(|result| result);
+                if joined.is_err() {
+                    live.interface_fault(kernel::error::code::EIO);
+                }
+                joined
+            })
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?
+    }
+
     #[inline(never)]
     fn driver_route(
         &self,

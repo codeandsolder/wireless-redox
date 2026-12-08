@@ -310,6 +310,19 @@ where
     pub(crate) inventory: Inventory,
 }
 
+/// Original shared topology, resolved before touching the physical station
+/// registry. The native peer lifetime was minted by this association owner.
+#[derive(Clone, Copy)]
+pub(crate) struct PeerPreparation {
+    pub(crate) interface: Station,
+    pub(crate) peer: core::num::NonZeroU64,
+    pub(crate) number: u8,
+    pub(crate) lifetime: core::num::NonZeroU64,
+    pub(crate) local: [u8; 6],
+    pub(crate) protocol: u16,
+    pub(crate) initial: wireless_mt7925::control::InitialPeer,
+}
+
 /// One native doorbell under station-operation -> association -> Core.
 /// This receipt owns no data and is consumed by the producer write.
 pub(crate) struct TxPublication<
@@ -556,6 +569,155 @@ where
             return Err(error.into());
         }
         Ok(link)
+    }
+
+    /// Prepare a fresh original management WCID and its closed data policy.
+    /// The original association peer is already reserved; unpublished
+    /// failures release only this private link, leaving the peer retryable.
+    /// Uncertain firmware commands retain the original registry/peer and
+    /// request device recovery, never recycle the numeric WCID.
+    #[inline(never)]
+    pub(crate) fn prepare_peer(
+        &mut self,
+        config: &PeerPreparation,
+        permit: wireless_mt7925::regulatory::Permit,
+    ) -> core::result::Result<wireless_mt7925::management_rx::Source, Failure> {
+        use wireless_mac80211::rx_data::{Cleartext, Port, Role};
+        use wireless_mt7925::{regulatory::Usage, rx_admission, rx_normalize};
+        if permit.channel() != config.initial.channel
+            || !matches!(permit.usage(), Usage::Client(_))
+            || !self.context.regulatory().current(permit)
+            || config.protocol < 1536
+        {
+            return Err(EACCES.into());
+        }
+        self.engine.check_data_idle()?;
+        let station = self.stations.reserve_peer(
+            config.interface,
+            config.peer,
+            config.number,
+            config.lifetime,
+        )?;
+        let link = rx_admission::Link {
+            station,
+            peer: config.peer,
+            id: config.number,
+            lifetime: config.lifetime,
+            revision: station.incarnation,
+            addresses: rx_normalize::Context {
+                local: config.local,
+                peer: config.initial.address,
+                bssid: config.initial.address,
+            },
+        };
+        let policy = rx_admission::Policy {
+            role: Role::Station,
+            four_address: false,
+            direct_link_peer: false,
+            port: Port {
+                authorized: false,
+                protocol: config.protocol,
+            },
+            cleartext: Cleartext::Rejected,
+            offload: rx_admission::Offload {
+                translation: false,
+                tkip: rx_admission::TkipMic::Unverified,
+            },
+        };
+        if let Err(error) = self.association.attach(link, policy) {
+            if let Err(cancel) = self.stations.cancel(station) {
+                self.interface_fault(EIO);
+                return Err(cancel.into());
+            }
+            return Err(error.into());
+        }
+        if let Err(error) = self.install_initial_peer(station, config.initial, permit) {
+            self.cleanup_initial_peer(station)?;
+            return Err(error);
+        }
+        // A newly reserved slot can only be virgin in this reset-fenced
+        // epoch, or released after the previous station's physical fence.
+        // Port excludes concurrent physical operations throughout.
+        let result = unsafe { self.activate_link_after_fence(station) };
+        let result = result.and_then(|link| {
+            self.association
+                .management_source(link)
+                .ok_or_else(|| Failure::Kernel(EPIPE))
+        });
+        if result.is_err() {
+            self.interface_fault(EIO);
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn install_initial_peer(
+        &mut self,
+        station: Station,
+        initial: wireless_mt7925::control::InitialPeer,
+        permit: wireless_mt7925::regulatory::Permit,
+    ) -> core::result::Result<(), Failure> {
+        use wireless_mt7925::station::Operation;
+        let ticket = self.stations.begin(station, Operation::Install)?;
+        let mut bytes = [[0u8; 128]; 2];
+        let [bss, sta] = &mut bytes;
+        let result = self.program_advance(ticket, Some(permit), |registry, target, requests| {
+            Self::encode_initial_bss(initial, registry, target, bss, requests)?;
+            Self::encode_initial_sta(initial, registry, target, sta, requests)
+        });
+        if result.is_err() {
+            self.finish_failed_advance(ticket)?;
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn encode_initial_bss<'a>(
+        initial: wireless_mt7925::control::InitialPeer,
+        registry: &wireless_mt7925::station::Registry,
+        target: wireless_mt7925::station::Target,
+        bytes: &'a mut [u8],
+        requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+    ) -> core::result::Result<(), wireless_mt7925::control::Error> {
+        requests
+            .push(initial.bss(registry, target, bytes)?, GFP_KERNEL)
+            .map_err(|_| wireless_mt7925::control::Error::Storage)
+    }
+
+    #[inline(never)]
+    fn encode_initial_sta<'a>(
+        initial: wireless_mt7925::control::InitialPeer,
+        registry: &wireless_mt7925::station::Registry,
+        target: wireless_mt7925::station::Target,
+        bytes: &'a mut [u8],
+        requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+    ) -> core::result::Result<(), wireless_mt7925::control::Error> {
+        requests
+            .push(initial.station(registry, target, bytes)?, GFP_KERNEL)
+            .map_err(|_| wireless_mt7925::control::Error::Storage)
+    }
+
+    #[inline(never)]
+    fn cleanup_initial_peer(&mut self, station: Station) -> core::result::Result<(), Failure> {
+        use wireless_mt7925::station::Phase;
+        let phase = self
+            .stations
+            .encode(|registry| registry.record(station).map(|record| record.phase))
+            .map_err(mt7925_station::Failure::Registry)?;
+        if phase == Phase::Reserved {
+            let result = (|| {
+                self.association.detach(station)?;
+                self.stations.cancel(station)?;
+                Ok(())
+            })();
+            if result.is_err() {
+                self.interface_fault(EIO);
+            }
+            result
+        } else {
+            self.interface_fault(EIO);
+            Ok(())
+        }
     }
 
     /// Execute an original pre-key authentication/association transition

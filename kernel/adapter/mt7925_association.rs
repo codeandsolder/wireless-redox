@@ -170,14 +170,20 @@ struct FragmentEntry {
 }
 
 struct PeerEntry {
+    origin: Station,
     owner: NativePeer,
     integrity: Storage<Option<KBox<Integrity>>>,
     fragments: KVVec<FragmentEntry>,
 }
 
 impl PeerEntry {
-    fn allocate(epoch: Epoch, identity: NonZeroU64) -> core::result::Result<Self, Failure> {
+    fn allocate(
+        epoch: Epoch,
+        identity: NonZeroU64,
+        origin: Station,
+    ) -> core::result::Result<Self, Failure> {
         Ok(Self {
+            origin,
             owner: Peer::new(
                 epoch,
                 identity,
@@ -1027,11 +1033,23 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
     }
 
     /// Mint a nonreusable peer identity before reserving any WCIDs.
-    pub(crate) fn reserve_peer(&self) -> core::result::Result<NonZeroU64, Failure> {
+    pub(crate) fn reserve_peer(
+        &self,
+        origin: Station,
+    ) -> core::result::Result<NonZeroU64, Failure> {
         let _gate = self.gate.lock();
         let mut state = self.state.lock();
         if !self.admitted(&state) || state.peers.len() == STATION_COUNT {
             return Err(EBUSY.into());
+        }
+        if self
+            .stations
+            .active(origin.epoch, origin.wlan)
+            .is_none_or(|record| {
+                record.station != origin || !matches!(record.kind, Kind::Interface { .. })
+            })
+        {
+            return Err(EINVAL.into());
         }
         let id = state
             .serial
@@ -1039,7 +1057,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
             .and_then(NonZeroU64::new)
             .ok_or(EOVERFLOW)?;
         state.serial = id.get();
-        let peer = PeerEntry::allocate(self.epoch, id)?;
+        let peer = PeerEntry::allocate(self.epoch, id, origin)?;
         state.peers.push(peer, GFP_KERNEL)?;
         Ok(id)
     }
@@ -1064,6 +1082,11 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
             return Err(EINVAL.into());
         }
         let entry = state.peer(link.peer).ok_or(ENOENT)?;
+        if entry.owner.stations().next().is_none()
+            && !matches!(record.kind, Kind::Peer { interface, .. } if interface == entry.origin)
+        {
+            return Err(EINVAL.into());
+        }
         let group = table(
             Scope::Group {
                 peer: link.peer,
@@ -1177,13 +1200,17 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
 
     /// Discard CPU-only deferred owners only after every link and lease
     /// has been retired. The minted peer identity is never reused.
-    pub(crate) fn retire_peer(&self, peer: NonZeroU64) -> core::result::Result<(), Failure> {
+    pub(crate) fn retire_peer(
+        &self,
+        origin: Station,
+        peer: NonZeroU64,
+    ) -> core::result::Result<(), Failure> {
         let _gate = self.gate.lock();
         let mut state = self.state.lock();
         let index = state
             .peers
             .iter()
-            .position(|entry| entry.owner.identity() == peer)
+            .position(|entry| entry.owner.identity() == peer && entry.origin == origin)
             .ok_or(ENOENT)?;
         let entry = state.peers.get(index).ok_or(ENOENT)?;
         if entry.owner.stations().next().is_some()

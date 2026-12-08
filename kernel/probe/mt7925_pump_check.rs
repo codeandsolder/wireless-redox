@@ -1131,6 +1131,20 @@ static TAKE_MANAGEMENT_EFFECT: fn(&mut MtDevice, InterfaceId) -> DResult<Option<
     MtDevice::take_management_effect;
 
 #[used]
+static RESERVE_NATIVE_PEER: fn(&ManagementTransport) -> DResult<core::num::NonZeroU64> =
+    ManagementTransport::reserve_peer_identity;
+#[used]
+static RETIRE_UNSTARTED_PEER: fn(&ManagementTransport, core::num::NonZeroU64) -> DResult<()> =
+    ManagementTransport::retire_unstarted_peer;
+#[used]
+static PREPARE_NATIVE_PEER: fn(
+    &ManagementTransport,
+    mlme::Ticket,
+    wireless_cfg80211::regulatory::Ticket,
+    wireless_mt7925::regulatory::Permit,
+    wireless_mt7925::control::InitialPhy,
+) -> DResult<mlme::Effect> = ManagementTransport::prepare_peer;
+#[used]
 static MARK_AUTHENTICATED: fn(&ManagementTransport, mlme::Ticket) -> DResult<mlme::Effect> =
     ManagementTransport::mark_authenticated;
 #[inline(never)]

@@ -1533,9 +1533,29 @@ const fn association_channel() -> ChannelContext {
     }
 }
 
+const fn initial_peer() -> control::InitialPeer {
+    control::InitialPeer {
+        address: MAC,
+        interval: 100,
+        dtim: 2,
+        channel: association_channel(),
+        phy: control::InitialPhy {
+            peer: PeerPhy {
+                band: Band::Ghz5,
+                modes: 8,
+                ampdu_exponent: 0,
+                ampdu_density: 0,
+            },
+            modes: [1, 0],
+            rates: 0xff,
+            qos: true,
+        },
+    }
+}
+
 /// Start with actual acknowledged BSS and `STA_REC` commands, rather than
 /// manufacturing a registry state which never went through the encoder.
-fn unassociated_peer(registry: &mut Registry) -> Result<(Station, Station), Error> {
+fn unassociated_interface(registry: &mut Registry) -> Result<Station, Error> {
     let interface = registry.reserve_interface()?;
     let ticket = registry.begin(interface, Operation::Install)?;
     let target = registry.target(ticket)?;
@@ -1544,19 +1564,13 @@ fn unassociated_peer(registry: &mut Registry) -> Result<(Station, Station), Erro
     let dev = control::device(target, SELECTORS, [2, 0, 0, 0, 0, 9], true, &mut device)?;
     let mut record = Bss::new(target, SELECTORS, &mut bss)?;
     record.basic(registry, basic(interface, BssState::Disconnected))?;
-    let channel = Channel {
-        band: Band::Ghz5,
-        number: 36,
-    };
-    record.channel(ChannelContext {
-        control: channel,
-        center: channel,
-        second: None,
-        width: Bandwidth::Mhz20,
-        streams: [2, 2],
-    })?;
     Plan::new(registry, ticket, &[dev, record.finish()?])?.complete(registry, Outcome::Accepted)?;
     registry.activate(interface)?;
+    Ok(interface)
+}
+
+fn unassociated_peer(registry: &mut Registry) -> Result<(Station, Station), Error> {
+    let interface = unassociated_interface(registry)?;
     let peer = registry.reserve_peer(
         interface,
         NonZeroU64::MIN,
@@ -1564,27 +1578,86 @@ fn unassociated_peer(registry: &mut Registry) -> Result<(Station, Station), Erro
         NonZeroU64::MIN.saturating_add(100),
     )?;
     let ticket = registry.begin(peer, Operation::Install)?;
-    let mut bytes = [0; 256];
-    let mut sta = Sta::new(registry.target(ticket)?, SELECTORS, &mut bytes)?;
-    sta.basic(BasicStation {
-        connection: Connection::InfrastructureAp,
-        address: MAC,
-        aid: 0,
-        qos: true,
-        newly: true,
-    })?;
-    sta.phy(PeerPhy {
-        band: Band::Ghz5,
-        modes: 2,
-        ampdu_exponent: 0,
-        ampdu_density: 0,
-    })?;
-    sta.rates(Band::Ghz5, 0xff, None)?;
-    sta.state(StationState::None, None)?;
-    sta.translation(Distribution::ToDs, false)?;
-    Plan::new(registry, ticket, &[sta.finish()?])?.complete(registry, Outcome::Accepted)?;
+    let initial = initial_peer();
+    let target = registry.target(ticket)?;
+    let mut bss_bytes = [0; 128];
+    let mut sta_bytes = [0; 128];
+    let requests = [
+        initial.bss(registry, target, &mut bss_bytes)?,
+        initial.station(registry, target, &mut sta_bytes)?,
+    ];
+    let plan = Plan::new(registry, ticket, &requests)?;
+    assert_eq!(
+        execute_association(&plan, ResultMode::Success),
+        Outcome::Accepted
+    );
+    plan.complete(registry, Outcome::Accepted)?;
+    assert_eq!(
+        registry.tx_bss(interface)?.ok_or(Error::Target)?.channel,
+        Some(initial.channel)
+    );
+    let program = registry.record(peer)?.peer_program().ok_or(Error::Target)?;
+    assert_eq!(program.address, initial.address);
+    assert_eq!(program.state, StationState::None);
+    assert_eq!(program.aid, 0);
     registry.activate(peer)?;
     Ok((interface, peer))
+}
+
+#[test]
+fn preparation_failure_retains_the_original_firmware_prefix() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let interface = unassociated_interface(&mut registry)?;
+    let peer = registry.reserve_peer(
+        interface,
+        NonZeroU64::MIN,
+        0,
+        NonZeroU64::MIN.saturating_add(100),
+    )?;
+    let ticket = registry.begin(peer, Operation::Install)?;
+    let target = registry.target(ticket)?;
+    let mut bss_bytes = [0; 128];
+    let mut sta_bytes = [0; 128];
+    let initial = initial_peer();
+    assert!(
+        control::InitialPeer {
+            address: [0; 6],
+            ..initial
+        }
+        .bss(&registry, target, &mut bss_bytes)
+        .is_err()
+    );
+    assert!(
+        control::InitialPeer {
+            interval: 0,
+            ..initial
+        }
+        .station(&registry, target, &mut sta_bytes)
+        .is_err()
+    );
+    let requests = [
+        initial.bss(&registry, target, &mut bss_bytes)?,
+        initial.station(&registry, target, &mut sta_bytes)?,
+    ];
+    let plan = Plan::new(&registry, ticket, &requests)?;
+    let outcome = execute_association(&plan, ResultMode::Partial);
+    assert_eq!(outcome, Outcome::Failed);
+    plan.complete(&mut registry, outcome)?;
+    assert_eq!(registry.record(peer)?.phase, Phase::Faulted);
+    assert!(registry.tx_bss(interface)?.is_none());
+    assert!(registry.cancel(peer).is_err());
+    assert!(registry.activate(peer).is_err());
+    assert!(
+        registry
+            .reserve_peer(
+                interface,
+                NonZeroU64::MIN,
+                0,
+                NonZeroU64::MIN.saturating_add(100)
+            )
+            .is_err()
+    );
+    Ok(())
 }
 
 fn reject_key_during_advance(registry: &Registry, peer: Station) -> Result<(), Error> {
