@@ -247,6 +247,31 @@ impl Observation {
         })
     }
 
+    /// Directions requiring a halt acknowledgement, including disabled
+    /// configured rings and any outstanding or inconsistent control state.
+    #[must_use]
+    pub fn required_halts(&self) -> Directions {
+        self.directions(|engine| {
+            (
+                engine.source.configured() || engine.source_halt() != Halt::Clear,
+                engine.destination.configured()
+                    || engine.status.configured()
+                    || engine.destination_halt() != Halt::Clear,
+            )
+        })
+    }
+
+    /// Directions with both a halt request and its acknowledgement.
+    #[must_use]
+    pub fn acknowledged(&self) -> Directions {
+        self.directions(|engine| {
+            (
+                engine.source_halt() == Halt::Acknowledged,
+                engine.destination_halt() == Halt::Acknowledged,
+            )
+        })
+    }
+
     /// Configured directions lacking a matching halt request and ack.
     ///
     /// Disabled-but-configured rings and status-only receive directions
@@ -255,18 +280,12 @@ impl Observation {
     /// authorize DMA reclamation.
     #[must_use]
     pub fn unacknowledged(&self) -> Directions {
-        self.directions(|engine| {
-            let pending = |configured, halt| {
-                halt != Halt::Acknowledged && (configured || halt != Halt::Clear)
-            };
-            (
-                pending(engine.source.configured(), engine.source_halt()),
-                pending(
-                    engine.destination.configured() || engine.status.configured(),
-                    engine.destination_halt(),
-                ),
-            )
-        })
+        let required = self.required_halts();
+        let acknowledged = self.acknowledged();
+        Directions {
+            source: required.source & !acknowledged.source,
+            destination: required.destination & !acknowledged.destination,
+        }
     }
 
     fn directions(&self, mut predicate: impl FnMut(Engine) -> (bool, bool)) -> Directions {
