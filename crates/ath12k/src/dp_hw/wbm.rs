@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Powered WBM observation, including firmware-owned inter-radio rings.
+//!
 //! The WBM layout is corroborated by the Wave7 firmware and stock readbacks.
 //! These are observations, not proof of DMA isolation or safe reclamation.
 
