@@ -227,11 +227,14 @@ fn cancellation_before_visibility_returns_owner_but_failure_after_start_retains_
     Ok(())
 }
 
+const RSN_REQUIRED: &[u8] =
+    b"\x30\x14\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x08\xc0\x00";
+
 #[test]
 fn retained_network_identity_and_replacement_geometry() -> Result<(), String> {
     use wireless_ath12k::ap_control::{Network, StartIntent};
     let dtim = NonZeroU8::new(2).ok_or("period")?;
-    let head = [HEAD.as_slice(), b"\x00\x06native"].concat();
+    let head = [HEAD.as_slice(), b"\x00\x06native", RSN_REQUIRED].concat();
     let frame = check(BeaconTemplate::new(&head, &[]))?;
     let intent = check(StartIntent::new(
         TARGET,
@@ -240,7 +243,6 @@ fn retained_network_identity_and_replacement_geometry() -> Result<(), String> {
         Network {
             ssid: Some(b"native"),
             hidden: 0,
-            pmf: true,
             interval: 100,
             dtim,
         },
@@ -277,7 +279,6 @@ fn retained_network_identity_and_replacement_geometry() -> Result<(), String> {
             Network {
                 ssid: None,
                 hidden: 1,
-                pmf: false,
                 interval: 100,
                 dtim
             }
@@ -291,7 +292,6 @@ fn retained_network_identity_and_replacement_geometry() -> Result<(), String> {
         Network {
             ssid: Some(b"native"),
             hidden: 1,
-            pmf: false,
             interval: 100,
             dtim,
         },
@@ -383,6 +383,64 @@ fn single_association_owns_all_negotiated_variable_parameters() -> Result<(), St
             }
         )
         .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn ap_beacon_pmf_policy_cannot_be_downgraded_or_invented_by_update() -> Result<(), String> {
+    use wireless_ath12k::ap_control::{Network, StartIntent};
+    use wireless_ieee80211::security::rsn::ManagementProtection;
+    let head = [HEAD.as_slice(), b"\x00\x06native"].concat();
+    let request = Network {
+        ssid: None,
+        hidden: 0,
+        interval: 100,
+        dtim: NonZeroU8::new(2).ok_or("period")?,
+    };
+    let required = check(BeaconTemplate::new(&head, RSN_REQUIRED))?;
+    let intent = check(StartIntent::new(TARGET, ADDRESS, required, request))?;
+    assert_eq!(
+        intent.management_protection(),
+        ManagementProtection::Required
+    );
+    assert!(!intent.management_protection().accepts(false));
+    let open = check(BeaconTemplate::new(&head, &[]))?;
+    assert_eq!(intent.validate(TARGET, ADDRESS, open), Err(Error::Template));
+    let open_intent = check(StartIntent::new(TARGET, ADDRESS, open, request))?;
+    assert_eq!(
+        open_intent.management_protection(),
+        ManagementProtection::Disabled
+    );
+    assert_eq!(
+        open_intent.validate(TARGET, ADDRESS, required),
+        Err(Error::Template)
+    );
+    let mut capable = RSN_REQUIRED.to_vec();
+    capable[20] = 0x80;
+    let frame = check(BeaconTemplate::new(&head, &capable))?;
+    let optional = check(StartIntent::new(TARGET, ADDRESS, frame, request))?;
+    assert_eq!(
+        optional.management_protection(),
+        ManagementProtection::Capable
+    );
+    assert!(optional.management_protection().accepts(false));
+    assert!(optional.management_protection().accepts(true));
+    assert_eq!(
+        intent.validate(TARGET, ADDRESS, frame),
+        Err(Error::Template)
+    );
+    capable[20] = 0x40;
+    let malformed = check(BeaconTemplate::new(&head, &capable))?;
+    assert_eq!(
+        StartIntent::new(TARGET, ADDRESS, malformed, request),
+        Err(Error::Template)
+    );
+    let duplicate = [RSN_REQUIRED, RSN_REQUIRED].concat();
+    let duplicate = check(BeaconTemplate::new(&head, &duplicate))?;
+    assert_eq!(
+        StartIntent::new(TARGET, ADDRESS, duplicate, request),
+        Err(Error::Template)
     );
     Ok(())
 }

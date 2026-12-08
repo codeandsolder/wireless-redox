@@ -9,6 +9,8 @@ use wireless_mac80211::ap::{
     lifecycle::{ApLink, Operation, Outcome, Retained, Ticket},
 };
 
+use wireless_ieee80211::security::rsn::{ManagementProtection, Rsn};
+
 use crate::{
     transport::VifTarget,
     vdev::{self, Command, Completion, Receipt},
@@ -389,7 +391,7 @@ pub struct StartIntent {
     ssid: [u8; 32],
     len: u8,
     hidden: u32,
-    pmf: bool,
+    pmf: ManagementProtection,
     interval: u16,
     dtim: core::num::NonZeroU8,
 }
@@ -401,8 +403,6 @@ pub struct Network<'a> {
     pub ssid: Option<&'a [u8]>,
     /// nl80211 hidden SSID representation.
     pub hidden: u32,
-    /// Protected management capability requested by the caller.
-    pub pmf: bool,
     /// Beacon interval in TU.
     pub interval: u16,
     /// DTIM period.
@@ -423,11 +423,10 @@ impl StartIntent {
         let Network {
             ssid,
             hidden,
-            pmf,
             interval,
             dtim,
         } = request;
-        let advertised = Self::advertised(frame)?;
+        let (advertised, pmf) = Self::advertised(frame)?;
         let network = ssid.unwrap_or(advertised);
         if network.is_empty() || network.len() > 32 {
             return Err(Error::Template);
@@ -446,9 +445,10 @@ impl StartIntent {
         Ok(intent)
     }
 
-    fn advertised(frame: BeaconTemplate<'_>) -> Result<&[u8], Error> {
+    fn advertised(frame: BeaconTemplate<'_>) -> Result<(&[u8], ManagementProtection), Error> {
         use wireless_ieee80211::element::{ElementId, Elements};
         let mut ssid = None;
+        let mut rsn = None;
         for element in Elements::new(&frame.head()[36..]).chain(Elements::new(frame.tail())) {
             let element = element.map_err(|_| Error::Template)?;
             match element.id {
@@ -457,11 +457,25 @@ impl StartIntent {
                         return Err(Error::Template);
                     }
                 }
+                ElementId::Standard(48) => {
+                    let policy = Rsn::parse(element.payload)
+                        .and_then(Rsn::management_protection)
+                        .map_err(|_| Error::Template)?;
+                    if rsn.replace(policy).is_some() {
+                        return Err(Error::Template);
+                    }
+                }
                 ElementId::Standard(71) => return Err(Error::Unsupported),
                 _ => {}
             }
         }
-        ssid.ok_or(Error::Template)
+        Ok((ssid.ok_or(Error::Template)?, rsn.unwrap_or_default()))
+    }
+
+    /// Advertised BSS management protection policy.
+    #[must_use]
+    pub const fn management_protection(self) -> ManagementProtection {
+        self.pmf
     }
 
     /// The initial empty TIM for a newly started BSS.
@@ -481,7 +495,10 @@ impl StartIntent {
         address: [u8; 6],
         frame: BeaconTemplate<'_>,
     ) -> Result<usize, Error> {
-        let advertised = Self::advertised(frame)?;
+        let (advertised, pmf) = Self::advertised(frame)?;
+        if pmf != self.pmf {
+            return Err(Error::Template);
+        }
         let network = &self.ssid[..usize::from(self.len)];
         let valid_ssid = match self.hidden {
             0 => advertised == network,
@@ -510,7 +527,7 @@ impl StartIntent {
             kind: StartKind::Initial {
                 ssid: &self.ssid[..usize::from(self.len)],
                 hidden: self.hidden != 0,
-                pmf: self.pmf,
+                pmf: self.pmf.capable(),
                 multi_link: None,
             },
             channel: profile.channel,
