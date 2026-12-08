@@ -68,6 +68,12 @@ impl Binding {
         })
     }
 
+    /// Exact original running interface activation.
+    #[must_use = "retain the original AP interface incarnation"]
+    pub const fn activation(self) -> Activation {
+        self.activation
+    }
+
     /// Original inventory link, retained through stop and producer drainage.
     #[must_use = "retain the original inventory owner"]
     pub const fn inventory(self) -> LinkId {

@@ -10,7 +10,9 @@
 use core::{num::NonZeroU64, ops::DerefMut};
 use wireless_ieee80211::msdu::EthernetHeader;
 
+pub mod ap;
 pub mod ba;
+pub mod group;
 pub mod key;
 pub mod queues;
 pub use crate::tx_scheduler::{SequenceAssignment, SequenceRange, SequenceSource};
@@ -77,6 +79,49 @@ pub struct PortPolicy {
     pub protected_data: bool,
 }
 
+impl PortPolicy {
+    pub(crate) fn protection<K: KeyAuthority>(
+        self,
+        keys: &K,
+        selected: Option<KeyEpoch>,
+        control: bool,
+    ) -> Result<Protection, Error> {
+        if !keys.available() || keys.receive_only() {
+            return Err(Error::Protection);
+        }
+        if control && self.clear_control {
+            return Ok(Protection::Clear);
+        }
+        if let Some(epoch) = selected
+            && keys.epoch(epoch.identity().index) != Some(epoch)
+        {
+            return Err(Error::Protection);
+        }
+        match selected {
+            Some(epoch) if keys.software_tx() => Ok(Protection::Software(epoch)),
+            Some(epoch) => Ok(Protection::Hardware(epoch)),
+            None if control || !self.protected_data => Ok(Protection::Clear),
+            None => Err(Error::Protection),
+        }
+    }
+
+    pub(crate) const fn receive(
+        self,
+        authorized: bool,
+    ) -> (crate::rx_data::Port, crate::rx_data::Cleartext) {
+        let port = crate::rx_data::Port {
+            authorized,
+            protocol: self.ethertype,
+        };
+        let cleartext = if self.protected_data {
+            crate::rx_data::Cleartext::ControlPortOnly
+        } else {
+            crate::rx_data::Cleartext::Allowed
+        };
+        (port, cleartext)
+    }
+}
+
 /// Origin-specific packet treatment. Only the dedicated control-port
 /// enqueue path may set an explicit per-packet unencrypted request.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -113,18 +158,31 @@ impl Intent {
 /// Not cloneable: one successful terminal transition yields one status.
 #[derive(Debug)]
 pub struct Terminal {
-    route: Route,
+    route: Route<Source>,
     cookie: Option<NonZeroU64>,
+    ethernet: bool,
     published: bool,
 }
 
 impl Terminal {
+    /// Original host Ethernet receipt and whether a physical completion
+    /// was joined. Netlink control frames, including those without a
+    /// requested status, never contribute to Linux netdev TX counters.
+    #[must_use = "account the original netdev packet once"]
+    pub const fn ethernet(&self) -> Option<(Route<Source>, bool)> {
+        if self.ethernet {
+            Some((self.route, self.published))
+        } else {
+            None
+        }
+    }
+
     /// Inspect the retained terminal status identity, if originally requested.
     /// Keep the owner until actual publication or definitive destination loss.
     /// The last flag says whether physical publication occurred; only an
     /// actually qualified hardware ACK may set ACK in a status report.
     #[must_use = "publish the actual original control-port status"]
-    pub fn status(&self) -> Option<(Route, NonZeroU64, bool)> {
+    pub fn status(&self) -> Option<(Route<Source>, NonZeroU64, bool)> {
         self.cookie
             .map(|cookie| (self.route, cookie, self.published))
     }
@@ -150,15 +208,96 @@ pub enum Protection {
     Software(KeyEpoch),
 }
 
+/// Shared pairwise security authority, independent of the association
+/// role. The exact material or hardware epoch view has one owner.
+#[derive(Debug)]
+struct PeerSecurity<K> {
+    policy: PortPolicy,
+    keys: K,
+    selected_key: Option<KeyEpoch>,
+}
+
+impl<K: KeyAuthority> PeerSecurity<K> {
+    fn new(lifetime: NonZeroU64, policy: PortPolicy, keys: K) -> Result<Self, Error> {
+        if policy.ethertype < 1536 {
+            return Err(Error::Protocol);
+        }
+        if keys.scope() != (Scope::Pairwise { peer: lifetime }) || keys.receive_only() {
+            return Err(Error::Protection);
+        }
+        Ok(Self {
+            policy,
+            keys,
+            selected_key: None,
+        })
+    }
+
+    fn select_key(&mut self, index: Option<u8>) -> Result<(), Error> {
+        if !self.keys.available() || self.keys.receive_only() {
+            return Err(Error::Protection);
+        }
+        self.selected_key = index
+            .map(|i| self.keys.epoch(i).ok_or(Error::Protection))
+            .transpose()?;
+        Ok(())
+    }
+
+    fn protection(&self, control: bool) -> Result<Protection, Error> {
+        self.policy
+            .protection(&self.keys, self.selected_key, control)
+    }
+
+    fn admit(&self, control: bool, intent: Intent) -> Result<Protection, Error> {
+        if !self.keys.available() {
+            return Err(Error::Protection);
+        }
+        if matches!(
+            intent,
+            Intent::Control {
+                no_encrypt: true,
+                ..
+            }
+        ) {
+            return Ok(Protection::Clear);
+        }
+        self.protection(control)
+    }
+
+    const fn receive_policy(
+        &self,
+        authorized: bool,
+    ) -> (crate::rx_data::Port, crate::rx_data::Cleartext) {
+        self.policy.receive(authorized)
+    }
+}
+
+impl PeerSecurity<key::HardwareKeys> {
+    const fn revoke(&mut self) {
+        self.selected_key = None;
+        self.keys.revoke();
+    }
+
+    fn refresh<M>(&mut self, keys: &Keys<M>) -> Result<(), Error> {
+        self.revoke();
+        self.keys.refresh(keys)?;
+        let mut live = (0..4).filter_map(|index| self.keys.epoch(index));
+        let epoch = live.next();
+        if live.next().is_some() {
+            self.revoke();
+            return Err(Error::Protection);
+        }
+        self.selected_key = epoch;
+        Ok(())
+    }
+}
+
 /// One original peer and its pairwise security/airtime ownership.
 #[derive(Debug)]
 pub struct Peer<K> {
     connection: ConnectionId,
     lifetime: NonZeroU64,
     owner: OwnerId,
-    policy: PortPolicy,
-    keys: K,
-    selected_key: Option<KeyEpoch>,
+    security: PeerSecurity<K>,
 }
 
 impl<K: KeyAuthority> Peer<K> {
@@ -183,19 +322,19 @@ impl<K: KeyAuthority> Peer<K> {
     /// Original negotiated security policy, checked by the transport owner.
     #[must_use = "match the accepted association policy"]
     pub const fn policy(&self) -> PortPolicy {
-        self.policy
+        self.security.policy
     }
 
     /// Actual pairwise key owner.
     #[must_use = "validate the original programming epoch"]
     pub const fn keys(&self) -> &K {
-        &self.keys
+        &self.security.keys
     }
 
     /// Program or retire keys through their existing native transactions.
     /// The caller serializes those operations with physical TX.
     pub const fn keys_mut(&mut self) -> &mut K {
-        &mut self.keys
+        &mut self.security.keys
     }
 
     /// Select a definitively installed transmit key, or clear selection.
@@ -204,38 +343,7 @@ impl<K: KeyAuthority> Peer<K> {
     /// # Errors
     /// The selected key is not live or not qualified for TX.
     pub fn select_key(&mut self, index: Option<u8>) -> Result<(), Error> {
-        if !self.keys.available() || self.keys.receive_only() {
-            return Err(Error::Protection);
-        }
-        self.selected_key = index
-            .map(|i| self.keys.epoch(i).ok_or(Error::Protection))
-            .transpose()?;
-        Ok(())
-    }
-
-    fn key(&self) -> Result<Option<KeyEpoch>, Error> {
-        if let Some(epoch) = self.selected_key
-            && self.keys.epoch(epoch.identity().index) != Some(epoch)
-        {
-            return Err(Error::Protection);
-        }
-        Ok(self.selected_key)
-    }
-
-    fn protection(&self, control: bool) -> Result<Protection, Error> {
-        if !self.keys.available() {
-            return Err(Error::Protection);
-        }
-        if control && self.policy.clear_control {
-            return Ok(Protection::Clear);
-        }
-        let key = self.key()?;
-        match key {
-            Some(epoch) if self.keys.software_tx() => Ok(Protection::Software(epoch)),
-            Some(epoch) => Ok(Protection::Hardware(epoch)),
-            None if control || !self.policy.protected_data => Ok(Protection::Clear),
-            None => Err(Error::Protection),
-        }
+        self.security.select_key(index)
     }
 
     /// Request authorization only through the live MLME and selected key
@@ -253,7 +361,7 @@ impl<K: KeyAuthority> Peer<K> {
             return Err(Error::Stale);
         }
         if open {
-            self.protection(false)?;
+            self.security.protection(false)?;
         }
         station.port(self.connection, open, now).map_err(Into::into)
     }
@@ -303,16 +411,7 @@ impl<K: KeyAuthority> Peer<K> {
             Admission::ControlPort => false,
             Admission::Data => true,
         };
-        let port = crate::rx_data::Port {
-            authorized,
-            protocol: self.policy.ethertype,
-        };
-        let cleartext = if self.policy.protected_data {
-            crate::rx_data::Cleartext::ControlPortOnly
-        } else {
-            crate::rx_data::Cleartext::Allowed
-        };
-        Ok((port, cleartext))
+        Ok(self.security.receive_policy(authorized))
     }
 
     fn admit(&self, station: &mlme::Station, route: Route) -> Result<Protection, Error> {
@@ -326,7 +425,7 @@ impl<K: KeyAuthority> Peer<K> {
         intent: Intent,
     ) -> Result<Protection, Error> {
         self.check(station, route)?;
-        if !self.keys.available() {
+        if !self.security.keys.available() {
             return Err(Error::Protection);
         }
         let control = route.control();
@@ -335,24 +434,14 @@ impl<K: KeyAuthority> Peer<K> {
             Admission::ControlPort if control => (),
             _ => return Err(Error::Admission),
         }
-        if matches!(
-            intent,
-            Intent::Control {
-                no_encrypt: true,
-                ..
-            }
-        ) {
-            return Ok(Protection::Clear);
-        }
-        self.protection(control)
+        self.security.admit(control, intent)
     }
 }
 
 impl Peer<key::HardwareKeys> {
     /// Close all TX admission before borrowing the actual native key table.
     pub const fn revoke_hardware_keys(&mut self) {
-        self.selected_key = None;
-        self.keys.revoke();
+        self.security.revoke();
     }
 
     /// Rejoin the original hardware key authority after definitive native
@@ -363,31 +452,72 @@ impl Peer<key::HardwareKeys> {
     /// Unavailable/foreign table or multiple simultaneously live data keys.
     /// On failure the original TX projection stays closed.
     pub fn refresh_hardware_keys<M>(&mut self, keys: &Keys<M>) -> Result<(), Error> {
-        self.revoke_hardware_keys();
-        self.keys.refresh(keys)?;
-        let mut live = (0..4).filter_map(|index| self.keys.epoch(index));
-        let epoch = live.next();
-        if live.next().is_some() {
-            self.revoke_hardware_keys();
-            return Err(Error::Protection);
-        }
-        self.selected_key = epoch;
-        Ok(())
+        self.security.refresh(keys)
     }
 }
 
-/// Exact native route, produced only by registering a queue for the actual
-/// MLME topology. Legacy and explicit MLD zero never alias.
+/// Original AP peer and AP link incarnations, never synthesized from a
+/// station MLME connection. Link identity includes the original AP lifetime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Route {
+pub struct ApSource {
+    /// Logical association and shared AID owner.
+    pub association: crate::ap::lifecycle::Association,
+    /// Exact AP link registration.
+    pub link: crate::ap::lifecycle::LinkIdentity,
+}
+
+/// Original AP multicast/broadcast source, not a remote association.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GroupSource {
+    /// Logical AP link incarnation.
+    pub link: crate::ap::lifecycle::LinkIdentity,
+    /// Original physical self peer incarnation.
+    pub peer: NonZeroU64,
+    /// Original physical self link incarnation.
+    pub key_link: NonZeroU64,
+}
+
+/// Role-qualified source of one queue in the common radio scheduler.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Source {
+    /// Station MLME association and link.
+    Station(RxLink),
+    /// AP association and link.
+    Ap(ApSource),
+    /// AP interface-owned group traffic.
+    Group(GroupSource),
+}
+
+impl From<RxLink> for Source {
+    fn from(value: RxLink) -> Self {
+        Self::Station(value)
+    }
+}
+
+impl From<ApSource> for Source {
+    fn from(value: ApSource) -> Self {
+        Self::Ap(value)
+    }
+}
+
+impl From<GroupSource> for Source {
+    fn from(value: GroupSource) -> Self {
+        Self::Group(value)
+    }
+}
+
+/// Exact native route, typed by the actual association authority at
+/// admission and publication. Legacy and explicit MLD zero never alias.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Route<L = RxLink> {
     owner: OwnerId,
     queue: QueueId,
-    source: RxLink,
+    source: L,
     link: Option<u8>,
     traffic: Traffic,
 }
 
-impl Route {
+impl<L: Copy> Route<L> {
     /// Shared scheduler owner of this station.
     #[must_use = "route accounting to the exact original peer"]
     pub const fn owner(self) -> OwnerId {
@@ -400,9 +530,9 @@ impl Route {
         self.queue
     }
 
-    /// Original MLME connection and physical link incarnation.
+    /// Original role-specific association and link incarnation.
     #[must_use = "qualify against the original link before publication"]
-    pub const fn source(self) -> RxLink {
+    pub const fn source(self) -> L {
         self.source
     }
 
@@ -431,12 +561,65 @@ impl Route {
             traffic: self.traffic,
         }
     }
+
+    const fn with_source<T>(self, source: T) -> Route<T> {
+        Route {
+            owner: self.owner,
+            queue: self.queue,
+            source,
+            link: self.link,
+            traffic: self.traffic,
+        }
+    }
+}
+
+impl<L: Copy + Into<Source>> Route<L> {
+    /// Store the exact original role alongside the shared scheduler receipt.
+    #[must_use = "retain the original role-qualified route"]
+    pub fn erase(self) -> Route<Source> {
+        self.with_source(self.source.into())
+    }
+}
+
+impl Route<Source> {
+    /// Recover a station route only from an actual station association.
+    ///
+    /// # Errors
+    /// The route belongs to an AP association.
+    pub const fn station(self) -> Result<Route, Error> {
+        match self.source {
+            Source::Station(source) => Ok(self.with_source(source)),
+            Source::Ap(_) | Source::Group(_) => Err(Error::Stale),
+        }
+    }
+
+    /// Recover an AP route only from an actual AP association.
+    ///
+    /// # Errors
+    /// The route belongs to a station association.
+    pub const fn ap(self) -> Result<Route<ApSource>, Error> {
+        match self.source {
+            Source::Ap(source) => Ok(self.with_source(source)),
+            Source::Station(_) | Source::Group(_) => Err(Error::Stale),
+        }
+    }
+
+    /// Recover the original interface group route.
+    ///
+    /// # Errors
+    /// The route belongs to a remote association.
+    pub const fn group(self) -> Result<Route<GroupSource>, Error> {
+        match self.source {
+            Source::Group(source) => Ok(self.with_source(source)),
+            Source::Station(_) | Source::Ap(_) => Err(Error::Stale),
+        }
+    }
 }
 
 /// Original queue owner and immutable classification metadata.
 #[derive(Debug)]
 pub struct Packet<P> {
-    route: Route,
+    route: Route<Source>,
     intent: Intent,
     owner: P,
 }
@@ -444,7 +627,7 @@ pub struct Packet<P> {
 impl<P> Packet<P> {
     /// Exact registered queue and link.
     #[must_use = "retain the original route across staging"]
-    pub const fn route(&self) -> Route {
+    pub const fn route(&self) -> Route<Source> {
         self.route
     }
 
@@ -468,6 +651,7 @@ impl<P> Packet<P> {
             Terminal {
                 route: self.route,
                 cookie: self.intent.cookie(),
+                ethernet: matches!(self.intent, Intent::Ethernet),
                 published: false,
             },
         )
@@ -476,16 +660,16 @@ impl<P> Packet<P> {
 
 /// Private scheduler reservation, retained even on definite staging failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Reservation {
-    route: Route,
+pub struct Reservation<L = RxLink> {
+    route: Route<L>,
     intent: Intent,
     ticket: Ticket,
 }
 
-impl Reservation {
+impl<L: Copy> Reservation<L> {
     /// Exact route retained by the private packet.
     #[must_use = "revalidate the original route"]
-    pub const fn route(self) -> Route {
+    pub const fn route(self) -> Route<L> {
         self.route
     }
     /// Original control-port status cookie carried by this reservation.
@@ -495,24 +679,74 @@ impl Reservation {
     }
 }
 
+impl<L: Copy + Into<Source>> Reservation<L> {
+    /// Retain the same private receipt with its original role identity.
+    #[must_use = "retain the original scheduler reservation"]
+    pub fn erase(self) -> Reservation<Source> {
+        Reservation {
+            route: self.route.erase(),
+            intent: self.intent,
+            ticket: self.ticket,
+        }
+    }
+}
+
+impl Reservation<Source> {
+    /// Recover the original station receipt; reject a foreign AP owner.
+    ///
+    /// # Errors
+    /// The reservation belongs to an AP association.
+    pub fn station(self) -> Result<Reservation, Error> {
+        Ok(Reservation {
+            route: self.route.station()?,
+            intent: self.intent,
+            ticket: self.ticket,
+        })
+    }
+
+    /// Recover the original AP receipt; reject a foreign station owner.
+    ///
+    /// # Errors
+    /// The reservation belongs to a station association.
+    pub fn ap(self) -> Result<Reservation<ApSource>, Error> {
+        Ok(Reservation {
+            route: self.route.ap()?,
+            intent: self.intent,
+            ticket: self.ticket,
+        })
+    }
+
+    /// Recover the original group reservation.
+    ///
+    /// # Errors
+    /// The reservation belongs to a remote association.
+    pub fn group(self) -> Result<Reservation<GroupSource>, Error> {
+        Ok(Reservation {
+            route: self.route.group()?,
+            intent: self.intent,
+            ticket: self.ticket,
+        })
+    }
+}
+
 /// Selected packet removed from the software queue, but not published.
 #[derive(Debug)]
 #[must_use = "stage the original packet or cancel its exact reservation"]
-pub struct Reserved<P> {
-    reservation: Reservation,
+pub struct Reserved<P, L = RxLink> {
+    reservation: Reservation<L>,
     packet: P,
 }
 
-impl<P> Reserved<P> {
+impl<P, L: Copy> Reserved<P, L> {
     /// Inspect the exact private reservation while retaining the packet.
     #[must_use = "prepare or cancel this exact original reservation"]
-    pub const fn reservation(&self) -> Reservation {
+    pub const fn reservation(&self) -> Reservation<L> {
         self.reservation
     }
 
     /// Move the original packet and receipt into the hardware staging owner.
     #[must_use = "retain both owners through DMA staging"]
-    pub fn into_parts(self) -> (P, Reservation) {
+    pub fn into_parts(self) -> (P, Reservation<L>) {
         (self.packet, self.reservation)
     }
 }
@@ -523,24 +757,24 @@ impl<P> Reserved<P> {
 /// Only the original terminal owner discharges its receipt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[must_use = "retain through definite rollback or terminal retirement"]
-pub struct Publication {
-    reservation: Reservation,
+pub struct Publication<L = RxLink> {
+    reservation: Reservation<L>,
     receipt: Receipt,
     protection: Protection,
     aggregation: crate::tx_ba::TxDisposition,
     sequence: SequenceAssignment,
 }
 
-impl Publication {
+impl<L: Copy> Publication<L> {
     /// Original qualified packet route.
     #[must_use = "use the original station/link"]
-    pub const fn route(self) -> Route {
+    pub const fn route(self) -> Route<L> {
         self.reservation.route
     }
 
     /// Original reservation retained by this physical attempt.
     #[must_use = "cancel the exact reservation when staging never becomes visible"]
-    pub const fn reservation(self) -> Reservation {
+    pub const fn reservation(self) -> Reservation<L> {
         self.reservation
     }
 
@@ -576,6 +810,21 @@ impl Publication {
     #[must_use = "apply the qualified encryption mode and key"]
     pub const fn protection(self) -> Protection {
         self.protection
+    }
+}
+
+impl<L: Copy + Into<Source>> Publication<L> {
+    /// Use one physical terminal metadata type for all original roles.
+    /// This does not convert an AP admission into station admission.
+    #[must_use = "retain the original physical publication"]
+    pub fn erase(self) -> Publication<Source> {
+        Publication {
+            reservation: self.reservation.erase(),
+            receipt: self.receipt,
+            protection: self.protection,
+            aggregation: self.aggregation,
+            sequence: self.sequence,
+        }
     }
 }
 
@@ -647,21 +896,18 @@ where
         if station.current() != Some(id) {
             return Err(Error::Stale);
         }
-        if policy.ethertype < 1536 {
-            return Err(Error::Protocol);
-        }
         let request = station.request(id).ok_or(Error::Stale)?;
         let lifetime = request.peer_lifetime;
-        if keys.scope() != (Scope::Pairwise { peer: lifetime }) || keys.receive_only() {
-            return Err(Error::Protection);
-        }
+        let security = PeerSecurity::new(lifetime, policy, keys)?;
         Ok(Peer {
             connection: id,
             lifetime,
-            owner: self.scheduler.add_peer(lifetime, sequences)?,
-            policy,
-            keys,
-            selected_key: None,
+            owner: self.scheduler.add_peer(
+                lifetime,
+                tx::PeerAssociation::Station(id),
+                sequences,
+            )?,
+            security,
         })
     }
 
@@ -705,7 +951,7 @@ where
         })
     }
 
-    fn check_route(&self, route: Route) -> Result<(), Error> {
+    fn check_route<L: Copy>(&self, route: Route<L>) -> Result<(), Error> {
         if self.scheduler.key(route.queue)? != route.key() {
             return Err(Error::Stale);
         }
@@ -782,11 +1028,11 @@ where
         let (now, intent) = options;
         let valid = self.check_route(route).and_then(|()| {
             let header = header(&packet).ok_or(Error::Protocol)?;
-            if (header.protocol == peer.policy.ethertype) != route.control() {
+            if (header.protocol == peer.security.policy.ethertype) != route.control() {
                 return Err(Error::Protocol);
             }
             if matches!(intent, Intent::Control { .. })
-                && header.protocol != peer.policy.ethertype
+                && header.protocol != peer.security.policy.ethertype
                 && header.protocol != 0x88c7
             {
                 return Err(Error::Protocol);
@@ -796,11 +1042,21 @@ where
         if let Err(reason) = valid {
             return Err(Rejected { reason, packet });
         }
+        self.enqueue_admitted(route, packet, intent, now)
+    }
+
+    fn enqueue_admitted<L: Copy + Into<Source>>(
+        &mut self,
+        route: Route<L>,
+        packet: P,
+        intent: Intent,
+        now: u64,
+    ) -> Result<(), Rejected<P>> {
         self.scheduler
             .enqueue(
                 route.queue,
                 Packet {
-                    route,
+                    route: route.erase(),
                     intent,
                     owner: packet,
                 },
@@ -832,6 +1088,14 @@ where
     /// # Errors
     /// Stale or empty queue.
     pub fn route(&self, queue: QueueId) -> Result<Route, Error> {
+        self.selected_route(queue)?.station()
+    }
+
+    /// Route of the original selected packet, retaining its actual role.
+    ///
+    /// # Errors
+    /// The queue is stale or no original owner is ready.
+    pub fn selected_route(&self, queue: QueueId) -> Result<Route<Source>, Error> {
         Ok(self.scheduler.head(queue)?.route)
     }
 
@@ -856,8 +1120,20 @@ where
         estimate: impl FnOnce(&P) -> u32,
     ) -> Result<Reserved<P>, Error> {
         let head = self.scheduler.head(queue)?;
-        let (route, intent) = (head.route, head.intent);
+        let (route, intent) = (head.route.station()?, head.intent);
         peer.admit_intent(station, route, intent)?;
+        self.reserve_admitted(route, queue, estimate)
+    }
+
+    fn reserve_admitted<L: Copy + Into<Source>>(
+        &mut self,
+        route: Route<L>,
+        queue: QueueId,
+        estimate: impl FnOnce(&P) -> u32,
+    ) -> Result<Reserved<P, L>, Error> {
+        if self.scheduler.head(queue)?.route != route.erase() {
+            return Err(Error::Stale);
+        }
         let (packet, ticket) = self
             .scheduler
             .reserve(queue, |packet| estimate(&packet.owner))?
@@ -865,7 +1141,7 @@ where
         Ok(Reserved {
             reservation: Reservation {
                 route,
-                intent,
+                intent: packet.intent,
                 ticket,
             },
             packet: packet.owner,
@@ -892,10 +1168,18 @@ where
         reservation: Reservation,
         count: core::num::NonZeroU16,
     ) -> Result<SequenceRange, Error> {
+        peer.admit_intent(station, reservation.route, reservation.intent)?;
+        self.assign_admitted(reservation, count)
+    }
+
+    fn assign_admitted<L: Copy>(
+        &mut self,
+        reservation: Reservation<L>,
+        count: core::num::NonZeroU16,
+    ) -> Result<SequenceRange, Error> {
         if self.scheduler.reserved_queue(reservation.ticket)? != reservation.route.queue {
             return Err(Error::Stale);
         }
-        peer.admit_intent(station, reservation.route, reservation.intent)?;
         self.scheduler
             .assign_sequences(reservation.ticket, count)
             .map_err(Into::into)
@@ -912,10 +1196,18 @@ where
         station: &mlme::Station,
         reservation: Reservation,
     ) -> Result<Publication, Error> {
+        let protection = peer.admit_intent(station, reservation.route, reservation.intent)?;
+        self.prepare_admitted(reservation, protection)
+    }
+
+    fn prepare_admitted<L: Copy>(
+        &self,
+        reservation: Reservation<L>,
+        protection: Protection,
+    ) -> Result<Publication<L>, Error> {
         if self.scheduler.reserved_queue(reservation.ticket)? != reservation.route.queue {
             return Err(Error::Stale);
         }
-        let protection = peer.admit_intent(station, reservation.route, reservation.intent)?;
         let receipt = self.scheduler.prepare_publication(reservation.ticket)?;
         let aggregation = self.scheduler.ba_disposition(reservation.route.queue)?;
         if matches!(
@@ -976,7 +1268,10 @@ where
     ///
     /// # Errors
     /// Stale or unarmed receipt. Ownership and credits remain unchanged.
-    pub fn rollback_unpublished(&mut self, publication: Publication) -> Result<Reservation, Error> {
+    pub fn rollback_unpublished<L: Copy>(
+        &mut self,
+        publication: Publication<L>,
+    ) -> Result<Reservation<L>, Error> {
         self.scheduler.rollback_unpublished(publication.receipt)?;
         Ok(publication.reservation)
     }
@@ -986,9 +1281,9 @@ where
     ///
     /// # Errors
     /// Stale or still armed reservation; returns original packet intact.
-    pub fn cancel(
+    pub fn cancel<L: Copy + Into<Source>>(
         &mut self,
-        reservation: Reservation,
+        reservation: Reservation<L>,
         packet: P,
         how: Cancel,
         now: u64,
@@ -1005,7 +1300,7 @@ where
             .cancel(
                 reservation.ticket,
                 Packet {
-                    route: reservation.route,
+                    route: reservation.route.erase(),
                     intent: reservation.intent,
                     owner: packet,
                 },
@@ -1025,9 +1320,9 @@ where
     ///
     /// # Errors
     /// Foreign or still armed reservation.
-    pub fn cancel_reserved(
+    pub fn cancel_reserved<L: Copy + Into<Source>>(
         &mut self,
-        slot: &mut Option<Reserved<P>>,
+        slot: &mut Option<Reserved<P, L>>,
         how: Cancel,
         now: u64,
     ) -> Result<Option<Packet<P>>, Error> {
@@ -1048,17 +1343,18 @@ where
     ///
     /// # Errors
     /// Stale, duplicate or unarmed receipt.
-    pub fn complete(
+    pub fn complete<L: Copy + Into<Source>>(
         &mut self,
-        publication: Publication,
+        publication: Publication<L>,
         completion: Completion,
         now: u64,
     ) -> Result<Terminal, Error> {
         self.scheduler
             .complete(publication.receipt, completion, now)?;
         Ok(Terminal {
-            route: publication.route(),
+            route: publication.route().erase(),
             cookie: publication.reservation.intent.cookie(),
+            ethernet: matches!(publication.reservation.intent, Intent::Ethernet),
             published: true,
         })
     }
@@ -1072,7 +1368,10 @@ where
     ///
     /// # Errors
     /// Stale or already retired physical attempt.
-    pub fn discard_after_fence(&mut self, publication: Publication) -> Result<Terminal, Error> {
+    pub fn discard_after_fence<L: Copy + Into<Source>>(
+        &mut self,
+        publication: Publication<L>,
+    ) -> Result<Terminal, Error> {
         self.scheduler.discard_after_fence(publication.receipt)?;
         Ok(Self::discarded(publication))
     }
@@ -1082,15 +1381,19 @@ where
     /// # Errors
     /// Stale receipt or still armed reservation. The original owner
     /// remains with the caller; no ACK may be inferred.
-    pub fn discard_unpublished(&mut self, publication: Publication) -> Result<Terminal, Error> {
+    pub fn discard_unpublished<L: Copy + Into<Source>>(
+        &mut self,
+        publication: Publication<L>,
+    ) -> Result<Terminal, Error> {
         self.scheduler.discard_unpublished(publication.receipt)?;
         Ok(Self::discarded(publication))
     }
 
-    const fn discarded(publication: Publication) -> Terminal {
+    fn discarded<L: Copy + Into<Source>>(publication: Publication<L>) -> Terminal {
         Terminal {
-            route: publication.route(),
+            route: publication.route().erase(),
             cookie: publication.reservation.intent.cookie(),
+            ethernet: matches!(publication.reservation.intent, Intent::Ethernet),
             published: false,
         }
     }
@@ -1122,9 +1425,9 @@ where
     ///
     /// # Errors
     /// Stale route, or unauthorized attempt to override the port stop.
-    pub fn stop(
+    pub fn stop<L: Copy>(
         &mut self,
-        route: Route,
+        route: Route<L>,
         reason: StopReason,
         stopped: bool,
         now: u64,
@@ -1142,7 +1445,7 @@ where
     ///
     /// # Errors
     /// Stale queue.
-    pub fn close_queue(&mut self, route: Route) -> Result<(), Error> {
+    pub fn close_queue<L: Copy>(&mut self, route: Route<L>) -> Result<(), Error> {
         self.check_route(route)?;
         self.scheduler.close_queue(route.queue).map_err(Into::into)
     }
@@ -1175,7 +1478,11 @@ where
         peer: &Peer<K>,
         queue: QueueId,
     ) -> Result<Option<Packet<P>>, Error> {
-        if self.scheduler.key(queue)?.owner != peer.owner {
+        self.drain_owner(peer.owner, queue)
+    }
+
+    fn drain_owner(&mut self, owner: OwnerId, queue: QueueId) -> Result<Option<Packet<P>>, Error> {
+        if self.scheduler.key(queue)?.owner != owner {
             return Err(Error::Stale);
         }
         self.scheduler.drain(queue).map_err(Into::into)
@@ -1190,7 +1497,11 @@ where
         peer: &Peer<K>,
         queue: QueueId,
     ) -> Result<(), Error> {
-        if self.scheduler.key(queue)?.owner != peer.owner {
+        self.retire_owner_queue(peer.owner, queue)
+    }
+
+    fn retire_owner_queue(&mut self, owner: OwnerId, queue: QueueId) -> Result<(), Error> {
+        if self.scheduler.key(queue)?.owner != owner {
             return Err(Error::Stale);
         }
         self.scheduler.retire_queue(queue).map_err(Into::into)
@@ -1204,7 +1515,7 @@ where
     pub fn retire<K: KeyAuthority>(&mut self, peer: &mut Option<Peer<K>>) -> Result<K, Error> {
         let owner = peer.as_ref().ok_or(Error::Stale)?.owner;
         self.scheduler.retire_owner(owner)?;
-        Ok(peer.take().ok_or(Error::Stale)?.keys)
+        Ok(peer.take().ok_or(Error::Stale)?.security.keys)
     }
 
     /// Device-wide pending estimated airtime (microseconds).

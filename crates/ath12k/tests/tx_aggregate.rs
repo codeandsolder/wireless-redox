@@ -179,6 +179,7 @@ fn complete_out_of_order<'a>(
         } else {
             let done = done.ok_or_else(|| "shared owner missing".to_owned())?;
             assert!(!done.acknowledged);
+            assert!(!done.fenced);
             assert_eq!(done.owner.id, 99);
             drop(done);
         }
@@ -336,6 +337,7 @@ fn quiesced_drain_and_unpublished_cancellation() -> Result<(), String> {
             let done = done.ok_or_else(|| "missing aggregate".to_owned())?;
             assert_eq!(done.owner, 42);
             assert!(!done.acknowledged);
+            assert!(done.fenced);
         }
     }
     assert_eq!(extensions, [10, 11]);
