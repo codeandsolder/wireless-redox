@@ -25,14 +25,14 @@ pub struct InstallationId([u8; 16]);
 
 impl InstallationId {
     /// Stable identifier bytes.
-    #[must_use]
+    #[must_use = "use the original installation identity"]
     pub const fn bytes(self) -> [u8; 16] {
         self.0
     }
 
     /// Bind history to a platform-assigned installation identifier. Relocation
     /// requires an explicit new identifier, not automatic rotation on upgrade.
-    #[must_use]
+    #[must_use = "reject invalid installation identities"]
     pub fn new(bytes: [u8; 16]) -> Option<Self> {
         (bytes != [0; 16]).then_some(Self(bytes))
     }
@@ -50,13 +50,13 @@ pub struct ClockBounds {
 
 impl ClockBounds {
     /// Inclusive UTC bounds in milliseconds.
-    #[must_use]
+    #[must_use = "retain both limits of the qualified UTC interval"]
     pub const fn bounds(self) -> (u64, u64) {
         (self.earliest_ms, self.latest_ms)
     }
 
     /// Construct a nonempty interval, with zero reserved for unknown UTC.
-    #[must_use]
+    #[must_use = "reject invalid UTC evidence"]
     pub const fn new(earliest_ms: u64, latest_ms: u64) -> Option<Self> {
         if earliest_ms != 0 && earliest_ms <= latest_ms {
             Some(Self {
@@ -80,7 +80,7 @@ pub struct DfsCheckpoint {
 
 impl DfsCheckpoint {
     /// Number of initialized bytes to atomically replace in the journal.
-    #[must_use]
+    #[must_use = "write only the initialized snapshot bytes"]
     pub const fn encoded_len(self) -> usize {
         self.len
     }
@@ -376,13 +376,13 @@ impl<P: PolicyProvider> Owner<'_, P> {
     }
 
     /// A DFS state change or new detector reservation needs a durable write.
-    #[must_use]
+    #[must_use = "schedule outstanding durable writes"]
     pub const fn dfs_checkpoint_needed(&self) -> bool {
         self.state.persistence_dirty
     }
 
     /// Maximum required output allocation for the current channel inventory.
-    #[must_use]
+    #[must_use = "allocate enough storage for the complete snapshot"]
     pub const fn dfs_checkpoint_capacity(&self) -> usize {
         HEADER.saturating_add(RECORD.saturating_mul(self.dfs.len()))
     }

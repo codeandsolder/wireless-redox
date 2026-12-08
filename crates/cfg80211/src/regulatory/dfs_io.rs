@@ -64,7 +64,7 @@ pub struct ClockSample {
 impl ClockSample {
     /// Translate a recent sample to the owner's monotonic time.
     /// Include clock-rate and millisecond-rounding uncertainty.
-    #[must_use]
+    #[must_use = "do not substitute an unqualified clock sample"]
     pub fn at(self, now: u64) -> Option<ClockBounds> {
         let delta = now.checked_sub(self.monotonic_ms)?;
         // A sample is not a continuous clock-quality guarantee. Requery rather
