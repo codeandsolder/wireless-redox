@@ -73,6 +73,25 @@ independent requirements. Family registration hands the verified database and
 world snapshot to the concrete global control constructor; any subsequent
 country change requires revocation of the original radio owners.
 
+Wave7 ath12k is explicitly firmware self-managed, as in the pinned
+backports 7.2 ath12k_reg_init() and Linux ignore_reg_update(). The
+global verified domain is used for global GET_REG discovery and
+kernel-managed devices, not intersected a second time into Wave7 RF
+admission. Initial Wave7 radio programming uses its original boot
+firmware domain; an explicit user country hint uses the actual correlated
+firmware country command. The global world table has no 6 GHz entry and
+must not suppress an otherwise authorized self-managed radio.
+HostDomain makes the distinction explicit in shared policy; real
+firmware and board sources, per-class and network authority, DFS and
+AFC requirements remain unchanged. MT7925's existing kernel-managed
+board policy continues to use the original host domain.
+
+Native scan input retains the original physical radio, power evidence
+and optional explicit user country through programming. Actual firmware
+rules determine the region-specific upper-5 GHz exception and independent
+EIRP/PSD/gain limits; the self-managed preflight does not presume a global
+country. Indoor-only rules prohibit outdoor transmission, not passive RX.
+
 The released 2026.09.03-1 fixture is test-only (182 countries, 1014 ordered
 references). Run the cfg80211 regdb test and the isolated real-kernel signed
 loader qualification. The latter builds the actual loader helper against a

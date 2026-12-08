@@ -83,9 +83,10 @@ impl Candidate {
     ) -> impl Iterator<Item = Self> + 'a {
         let eligible = profile.band() == channel.band
             && profile.channels().any(|original| original == channel)
-            && channel.frequency_khz().is_some_and(|center| {
-                profile.permits_region(center / 1000, 20, host.dfs_region as u8)
-            })
+            && (matches!(host.kernel, rf::HostDomain::SelfManaged)
+                || channel.frequency_khz().is_some_and(|center| {
+                    profile.permits_region(center / 1000, 20, host.dfs_region as u8)
+                }))
             && policy.environment == environment(host.environment);
         [
             Modulation::Cck,
@@ -105,7 +106,6 @@ impl Candidate {
             // No 20 MHz waveform can supply more than nominal 20 MHz
             // spreading credit. Keep smaller qualified values exactly.
             power.spectral_spreading = power.spectral_spreading.min(1300);
-            host.limits.conducted(power).ok()?;
             Some(Self {
                 channel,
                 ordinal,

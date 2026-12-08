@@ -680,7 +680,9 @@ mod native_scan {
         let board = [board_rule(kernel[0])];
         let host = rf::HostScanPolicy {
             channels: &radio,
-            kernel: rf::Source::ordered(&kernel),
+            kernel: wireless_cfg80211::regulatory::HostDomain::Managed(rf::Source::ordered(
+                &kernel,
+            )),
             board: rf::Source::constraints(&board),
             environment: rf::Environment::Indoor,
             dfs_region: rf::DfsRegion::Etsi,
@@ -758,7 +760,9 @@ mod native_scan {
         let board = [board_rule(kernel[0])];
         let host = rf::HostScanPolicy {
             channels: &radio,
-            kernel: rf::Source::ordered(&kernel),
+            kernel: wireless_cfg80211::regulatory::HostDomain::Managed(rf::Source::ordered(
+                &kernel,
+            )),
             board: rf::Source::constraints(&board),
             environment: rf::Environment::Unknown,
             dfs_region: rf::DfsRegion::Etsi,
@@ -804,6 +808,32 @@ mod native_scan {
                 .collect();
         let row = Candidate::project(&candidates, parsed).ok_or("indoor LPI row")?;
         assert!(!row.passive);
+
+        // A self-managed firmware radio does not get the global world
+        // domain's absent 6 GHz band imposed on it. Board-only preflight
+        // retains conducted evidence; the real event supplies EIRP/PSD.
+        let self_managed = rf::HostScanPolicy {
+            kernel: rf::HostDomain::SelfManaged,
+            ..indoor
+        };
+        let candidates: Vec<_> =
+            Candidate::for_channel(&profile, self_managed, policy, channel, |m| {
+                Some(evidence(m))
+            })
+            .collect();
+        let row = Candidate::project(&candidates, parsed).ok_or("self-managed LPI row")?;
+        assert_eq!((row.reg_power, row.max_power), (6, 0));
+        assert!(!row.passive);
+        let no_firmware_class = Policy {
+            six_ghz: SixGhz::Ap(PowerClass::VeryLow),
+            ..policy
+        };
+        let candidates: Vec<_> =
+            Candidate::for_channel(&profile, self_managed, no_firmware_class, channel, |m| {
+                Some(evidence(m))
+            })
+            .collect();
+        assert!(Candidate::project(&candidates, parsed).is_none());
         Ok(())
     }
 }
