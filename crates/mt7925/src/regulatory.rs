@@ -326,10 +326,10 @@ impl Table {
                     .restrictions()
                 | if caps.phy.supports_he() { 0 } else { f::NO_HE }
                 | if eht { 0 } else { f::NO_EHT };
-            if flags & f::INDOOR_ONLY != 0 && policy.environment != Environment::Indoor {
-                continue;
-            }
             let mut access = host.access.min(restriction.access);
+            if flags & f::INDOOR_ONLY != 0 && policy.environment != Environment::Indoor {
+                access = Access::Listen;
+            }
             if flags & f::NO_IR != 0 {
                 access = access.min(Access::Client);
             }
@@ -506,11 +506,15 @@ impl Restriction {
         let bits = rule.flags;
         // NL80211 regulatory rule flags differ from Linux channel flags.
         // Unknown restrictive flags cannot become transmit authorization.
-        if bits & !0x07ff_f9ff != 0
-            || bits & (1 << 2) != 0 && environment != Environment::Outdoor
+        if bits & !0x07ff_f9ff != 0 {
+            return None;
+        }
+        // Installation restrictions govern emission, not reception.
+        // Retain the occupied spectrum and clamp both TX classes.
+        if bits & (1 << 2) != 0 && environment != Environment::Outdoor
             || bits & (1 << 3) != 0 && environment != Environment::Indoor
         {
-            return None;
+            self.access = Access::Listen;
         }
         self.no_cck |= bits & (1 << 1) != 0;
         if bits & ((1 << 5) | (1 << 6)) != 0 {

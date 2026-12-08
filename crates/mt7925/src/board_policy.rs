@@ -692,8 +692,6 @@ impl<'a> Board<'a> {
             radar_regions: rf::DfsRegions::NONE,
         };
         if let Some((limits, restrictions, width)) = country_channel(channel)
-            && (!restrictions.intersects(INDOOR)
-                || self.installation.environment == Environment::Indoor)
             && (channel.band != Band::Ghz6 || self.unii & 2 != 0)
         {
             snap.flags = band.flags() | native_flags(restrictions) | width_flags(width);
