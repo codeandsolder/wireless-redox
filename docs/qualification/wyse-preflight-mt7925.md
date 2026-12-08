@@ -1,6 +1,6 @@
 # Wyse MT7925 physical qualification preflight (#353)
 
-Status: **blocked before module load or boot**, 2026-12-08. Independent
+Status: **managed native kernel build in progress**, 2026-12-08. Independent
 of the MT7925 adapter implementation (#266); physical integration is #312.
 No configuration, installed package, module binding or boot entry on Wyse
 was changed.
@@ -77,185 +77,167 @@ qualification artifact. The stock adapter mismatches were reported to
 
 ## Pinned native boot option
 
-Prefer the same native Linux 6.18.64 ABI as the existing target
-qualification, with its native netlink dispatch patch. Use a fresh scratch
-directory for the native-only capture, or omit capture-native if the full
-stock capture already populated the target inputs. Run capture under the
-Wyse hardware lease. On Asus:
+The stock kernel is not an appropriate second native-driver ABI. Use
+the already-supported patched Linux 6.18.64 source and native generic
+netlink dispatch, with a separate target-specific configuration.
+The native-only input capture records the actual target configuration,
+loaded modules, boot ID, root UUID, ESP PARTUUID, selected/default BLS
+entry and hashes of the stock loader config, entry and boot artifacts.
+It verifies both transfer integrity and that the boot state did not
+change during capture.
 
-```sh
-q=/home/jan/build/wireless-redox/quality/qualification-20261205-genl
-scripts/physical-wireless/wyse-preflight.sh capture-native "$scratch"
-scripts/physical-wireless/wyse-preflight.sh native-config "$scratch" "$q/source" "$q/make-x86"
-scripts/physical-wireless/wyse-preflight.sh link-check "$scratch" "$q/source" "$q/make-x86"
-scripts/physical-wireless/wyse-preflight.sh native-build "$scratch" "$q/source" "$q/make-x86" 8
-scripts/physical-wireless/wyse-preflight.sh native-stage "$scratch" "$q/source" "$q/make-x86" 8
-```
+Observed Wyse inputs:
 
-Configuration was resolved from the actual stock config and lsmod,
-followed by explicit built-in boot/storage, wired management and
-crypto prerequisites. CFG80211_HEADERS=y; legacy CFG80211 and MAC80211
-disabled; WLAN disabled; Rust enabled. eMMC controller 8086:31cc
-requires MMC, MMC_BLOCK, MMC_SDHCI, MMC_SDHCI_PCI and RPMB built in
-(RPMB=m otherwise leaves MMC_BLOCK modular). Root is ext4
-/dev/mmcblk0p2, PARTUUID 9699f6e1-d808-424b-8cca-64a1e87fc381.
-R8169 and REALTEK_PHY are built in to retain the separate wired path.
-The configuration also preserves EFI stub, VFAT/NLS, namespaces,
-cgroups, firmware loading, and CCM/GCM/CMAC. LTO and BTF are disabled
-for the initial shared-kernel qualification configuration.
-The resolved release is 6.18.64-wireless-redox-wyse; the observed
-configuration has 232 modular options. This is configuration evidence,
-not a successfully built or booted kernel.
+- eMMC root: ext4 /dev/mmcblk0p2, PARTUUID
+  9699f6e1-d808-424b-8cca-64a1e87fc381, filesystem UUID
+  e82dd6e5-7450-409a-b861-f6c11149b896.
+- ESP: /dev/mmcblk0p1, PARTUUID
+  6cb6966f-e502-4c19-9cfc-d1dd0a27c485.
+- Selected and persistent default: wifi7-lab.conf. systemd-boot 261.2
+  supports one-shot selection. UEFI Secure Boot disabled.
+- Stock mkinitcpio 42.2 uses systemd hooks, Intel early microcode and
+  zstd. Observed free space: 459 MiB ESP, 7.1 GiB root.
+- Wired management eno1 uses r8169 and remains independent of the
+  MT7925 radio. The host has passwordless sudo and wdat_wdt, but
+  an independently operable cold-reset path has not been demonstrated.
 
-Native build checks the patched generic-netlink exports and uses a
-nonbinding production-test module without legacy wireless imports or
-module dependencies. It cannot certify the physical MT7925 driver.
-
-### Boot and rollback gate
-
-Only after a complete managed build, clean static module qualification,
-and review of kernel/initramfs contents, arrange the explicit physical
-lease and local recovery access. Use a distinct release and distinct
-boot files and an additional systemd-boot entry. Preserve the existing
-wifi7-lab.conf default, stock image, stock initramfs and modules; compare
-their hashes before and after staging. Root partition identity must
-be checked on the actual device. Stage matching kernel modules under
-the distinct release and generate a matching initramfs; verify
-storage/root and wired driver closure. Select the new entry once
-using systemd-boot's one-shot facility, only with a recovery path.
-Do not replace the default or rely on Wi-Fi for management.
-
-After boot check actual release, root mount, wired route, no legacy
-cfg80211/mac80211 and no existing conflicting nl80211 family, then
-perform the explicitly leased nonbinding qualification before any
-physical-driver work. If the image fails, reboot/select the unchanged
-stock default using the recovery path. No automated reboot or remote
-installation is in the script.
-
-## Current infrastructure blocker
-
-[sccache-deduplicated #1089](https://github.com/codeandsolder/sccache-deduplicated/issues/1089):
-the managed standalone Rust host tool link fails. An initial inherited
-make wrapper omitted HOSTRUSTC and was stopped when discovered; the
-script now explicitly sets managed HOSTRUSTC. The corrected managed
-Kbuild fails linking scripts/generate_rust_target with missing
-rustc temporary symbols.o and rcgu.o inputs, including when using the
-direct nested linker. A minimal standalone executable with explicit
---emit=dep-info=... and --emit=link=... reproduces exit 254,
-"Remote compilation rejected: unsupported --emit". Do not bypass cache.
-
-Local checks: bash -n, shellcheck, symbol closure positive/negative
-self-tests; successful read-only capture and independent matching
-hashes, exact stock compiler identity, partial stock Kbuild and native
-configuration as above. Full native kernel/module build, boot and load
-remain outstanding. Keep #353 unpublished until qualification is
-complete or the coordinator changes its acceptance criteria.
-
-Detailed local receipts are in the worker's build directory under
-issue-campaign-20261205/build/wr-native-20261207-a63e/wyse.
-
-## 2026-12-08 recovery and exact boot qualification checkpoint
-
-The prior #353 checkpoint 738de928 was recovered on current main.
-The native-only input capture is intentionally much smaller than the
-stock headers/toolchain capture. It records the actual stock .config,
-loaded module inventory, boot ID, mounted root UUID and ESP PARTUUID,
-bootctl's selected/default entry and the stock image, initramfs, loader
-configuration and entry hashes. It verifies all transferred content
-and checks the target before and after the capture. The actual
-stock root UUID is e82dd6e5-7450-409a-b861-f6c11149b896 and ESP
-PARTUUID 6cb6966f-e502-4c19-9cfc-d1dd0a27c485. The selected stock
-entry is wifi7-lab.conf and remains the persistent default.
-Wyse's systemd-boot 261.2 supports one-shot selection; UEFI Secure Boot
-is currently disabled. The stock initramfs uses mkinitcpio 42.2,
-systemd hooks, Intel early microcode and zstd compression. Observed
-free space was 459 MiB on the ESP and 7.1 GiB on root.
-
-Two fresh managed configurations from the same captured inputs yielded
-identical .config SHA-256:
+Three clean configuration runs from the captured target inputs
+produced the same SHA-256:
 
     9b445bb3330328823ff7c389c4da4a2e2274dd0314207469a4982b6557c731e7
 
-The native configuration has 232 modular options. It explicitly requires
-built-in initramfs/zstd, EFI variables, file handles and other essential
-systemd interfaces in addition to the eMMC storage, root filesystem and
-wired management closure. localmodconfig uses explicit default input
-rather than an EOF-dependent interactive prompt. No legacy cfg80211
-or mac80211 is enabled.
+The native release is 6.18.64-wireless-redox-wyse, with 2280 built-in
+configuration options and 232 modular options. These counts are Kconfig
+options, not counts of kernel objects. The actual eMMC controller
+8086:31cc requires MMC, MMC_BLOCK, MMC_SDHCI, MMC_SDHCI_PCI, CQHCI
+and RPMB built in (RPMB=m otherwise leaves MMC_BLOCK modular).
+The config retains ext4 root, EFI stub/efivarfs, VFAT/NLS, initramfs
+and zstd/gzip decoding, systemd prerequisites, R8169/REALTEK_PHY,
+namespaces/cgroups, firmware loading, and CCM/GCM/CMAC. Rust and
+CFG80211_HEADERS enabled; legacy CFG80211, MAC80211 and WLAN disabled.
+LTO and BTF disabled. localmodconfig receives explicit default input
+rather than an EOF-dependent interactive prompt.
 
-### Managed host link gate
+### Reproduce the exact managed build
 
-A minimal executable uses the pinned Kbuild HOSTRUSTC out-dir and split
-dep-info/link output paths, GCC-style linker flavor and the existing
-managed Clang wrapper. The script requires both a runnable executable
-and source-bearing depfile on each of two invocations, after removal of
-both outputs between attempts. It is not a cache-hit metric.
+Use a fresh scratch directory outside the checkout, or omit
+capture-native when the full stock capture already populated target
+inputs. Run capture under the Wyse hardware lease. On Asus:
 
-On the deployed managed compiler, the exact rule still fails with exit
-254, now reporting "missing crate_name". Supplying a crate name and
-output directory experimentally still rejects explicit --emit, and the
-ordinary emit form rejects crate-type bin. The sccache #1089 / PR #1110
-fix remains unpublished at this checkpoint. The full native build must
-not start until this gate passes. No compiler workaround was introduced.
+    q=/home/jan/build/wireless-redox/quality/qualification-20261205-genl
+    preflight=scripts/physical-wireless/wyse-preflight.sh
+    "$preflight" self-test
+    "$preflight" capture-native "$scratch"
+    "$preflight" native-config "$scratch" "$q/source" "$q/make-x86"
+    "$preflight" link-check "$scratch" "$q/source" "$q/make-x86"
+    "$preflight" native-build "$scratch" "$q/source" "$q/make-x86" 32
+    "$preflight" native-vm "$scratch"
+    "$preflight" native-stage "$scratch" "$q/source" "$q/make-x86" 32
 
-### Offline staging and exact pre-reboot verification
+For long builds use the authorized long-running host execution
+facility, retaining the managed compiler and worker heartbeat. The
+first combined capture/config/build command was interrupted by the
+ordinary 600-second execution limit during Kbuild setup, not by a
+compiler error. The same output directory was resumed.
 
-The offline native-stage action is gated by a successful complete
-kernel/module build and matching input and output manifests. It installs
-the actual in-tree modules into a private destination, removes only the
-nonportable Kbuild build symlink, adds the statically verified nonbinding
-wireless_production_test module, checks depmod symbol closure and indexes,
-and records all module payload hashes. The candidate kernel and BLS
-entry are separate from the stock system. The candidate entry is not
-placed in loader/entries until its initramfs exists.
+The host link gate reproduces pinned Kbuild's split dep-info and link
+output paths, out-dir, GCC-style linker flavor and existing managed
+Clang wrapper. It requires a runnable executable and source-bearing
+depfile on each of two invocations after removing both outputs in
+between. This is a materialization test, not a measured cache hit.
+The former infrastructure blocker
+[sccache #1089](https://github.com/codeandsolder/sccache-deduplicated/issues/1089)
+was fixed by [PR #1110](https://github.com/codeandsolder/sccache-deduplicated/pull/1110),
+merged 2026-12-08 00:42:21 UTC. The actual deployed compiler passes
+the gate on Asus. No Kbuild rewrite or local compiler fallback.
 
-The generated entry was checked against the actual captured stock root
-and options. Unit-level shell tests cover wrong selected entry, multiline
-options, modified module payload, and the existing missing/ambiguous
-export checks. The action rejects an unbuilt kernel before any install.
-The complete offline bundle and live staged verification are gated on
-the actual native kernel build; they have not been qualified on a
-generated image yet.
+Native build checks patched generic-netlink exports, exact kernel
+release and module vermagic, ELF architecture, actual export closure,
+absence of legacy wireless imports/module dependencies, and objtool
+diagnostics. The diagnostic module is a simulated production nl80211
+registration, not a physical driver. The existing actual iw KVM
+lifecycle harness must pass against the same candidate kernel and
+module before staging. The stage gate checks the image, module,
+source tree, config and VM receipts, installs in-tree modules into
+a private destination, removes only the nonportable Kbuild build
+symlink, and adds the verified nonbinding production test module.
+It records the entire installed module file manifest and exact module
+payload hashes. No physical target is modified by these build actions.
 
-After the managed build and native-stage pass, transfer the completed
-stage directory to a dedicated scratch directory on Wyse. Verify the
-bundle and module payload manifests before changing anything. With the
-physical lease, actual local recovery access, and root authorization,
-the following commands describe the separate installation boundary;
-do not run them before the successful build and artifact review.
+### Install and verify the distinct candidate
 
-    # Run as root on Wyse, with the reviewed absolute stage directory as $stage.
-    set -euo pipefail
-    release=6.18.64-wireless-redox-wyse
-    test "$(uname -r)" = 7.4.0-rc1-2-cachyos-rc
-    (cd "$stage"; sha256sum -c bundle.sha256)
-    (cd "$stage/lib/modules/$release"; sha256sum -c "$stage/modules.sha256")
-    test ! -e "/usr/lib/modules/$release"
-    test ! -e "/boot/vmlinuz-$release"
-    test ! -e "/boot/initramfs-$release.img"
-    test ! -e /boot/loader/entries/wireless-redox-wyse.conf
-    install -d "/usr/lib/modules/$release"
-    cp -a "$stage/lib/modules/$release/." "/usr/lib/modules/$release/"
-    depmod -a "$release"
-    install -m 0644 "$stage/boot/vmlinuz-$release" "/boot/vmlinuz-$release"
-    mkinitcpio -k "$release" -g "/boot/initramfs-$release.img"
-    lsinitcpio -a "/boot/initramfs-$release.img"
-    install -m 0644 "$stage/wireless-redox-wyse.conf" /boot/loader/entries/wireless-redox-wyse.conf
+After the managed build, exact-image KVM test and offline stage pass,
+acquire the physical Wyse lease. With the actual local recovery path
+confirmed and root privileges available, invoke:
 
-From Asus, under the same lease, run
-scripts/physical-wireless/wyse-preflight.sh verify-staged "$scratch".
-It verifies the unchanged stock boot snapshot before/after, exact kernel
-and entry hashes, complete installed module payloads, initramfs release,
-and candidate/stock selection state. Only after that verification and
-confirmation of the local recovery path, the root operator may select
-the candidate using:
+    "$preflight" install-staged "$scratch"
+    "$preflight" verify-staged "$scratch"
+
+The installation action transfers the reviewed bundle into a unique
+temporary directory below /home/jan/build/wireless-redox/wyse-preflight
+on Wyse. Before any privileged write it verifies the complete module
+file manifest, image and entry receipts, stock boot identity and stock
+artifact hashes. It refuses to overwrite an existing candidate.
+Under sudo it installs only the distinct release, runs depmod and
+checks the payload hashes. It creates a candidate initramfs with
+mkinitcpio using the actual target hardware and candidate kernel
+image, without global post hooks; checks release, systemd and early
+Intel microcode; rejects legacy wireless and diagnostic modules in
+early userspace. The new image and initramfs are installed before
+the candidate boot entry. Failure before commit removes only the
+newly created candidate paths. It never selects or reboots.
+
+The verify-staged action independently checks the unchanged stock
+boot snapshot, exact candidate kernel and entry hashes, full installed
+module payload inventory, initramfs release and the actual stock
+default/selected and candidate entry states. Neither the stock
+kernel, initramfs, module tree nor permanent default is replaced.
+
+### One-shot physical boot and load/unload
+
+Do not select the candidate until an independent recovery path exists.
+A one-shot selection guarantees that a *subsequent* boot uses stock;
+it cannot by itself reset a hung kernel. With the lease and recovery
+path in place, run as root on Wyse:
 
     bootctl set-oneshot wireless-redox-wyse.conf
 
-Keep wifi7-lab.conf as the permanent default; do not set-default or
-replace the stock image. Confirm the one-shot selection, then reboot
-under the physical lease. After the native boot, check uname, actual
-root and wired management, absence of legacy wireless modules/family,
-then load the nonbinding test module as root and inspect real
-initialization/unload evidence. Do not bind MT7925 until its physical
-integration gate. No target installation or reboot was performed here.
+Confirm the one-shot selection and then reboot. Keep wifi7-lab.conf
+as the permanent default; do not set-default. After wired SSH returns,
+run under the same lease from Asus:
+
+    "$preflight" verify-running "$scratch"
+    "$preflight" probe-running "$scratch"
+
+verify-running checks the actual new boot ID and release, running
+/proc/config.gz hash, mounted root/ESP identities, candidate image
+and module hashes, wired SSH route and carrier, actual PCI device
+unbound, absence of legacy wireless, and unchanged stock boot files.
+It confirms the candidate is selected and stock is still the default.
+
+probe-running requires no preexisting nl80211 family, loads only the
+exact nonbinding simulated production registration, verifies actual
+sysfs and iw inventory/loopback/regulatory queries, unloads, checks
+family and class-device removal and unchanged PCI binding/wired
+carrier, and requires fresh kernel log registration/drain receipts.
+On failure it unloads its own module. Do not bind MT7925 until #363.
+If the candidate fails to boot, use the independent recovery path
+to reset into the unchanged default; the stock entry remains intact.
+
+### Evidence and remaining gates
+
+Shell syntax, ShellCheck (including nested privileged installer),
+symbol closure, selected-entry/multiline-option and payload-change
+behavioral self-tests pass. Actual target capture and distinct BLS
+generation passed; unbuilt staging is rejected. The exact deployed
+managed host link gate now passes. Full candidate image/modpost,
+exact-image KVM, real staged installation and physical boot/load
+remain to be measured; do not publish #353 before its acceptance
+criteria are satisfied. #359 and #363 depend on this qualification.
+No physical target installation, boot selection or reboot has been
+performed in the current checkpoint.
+
+The earlier stock ABI and failed linker evidence was preserved in
+campaign checkpoint 312607f446cc503330564f6a49fdfe394e6cdab7 and
+the associated Notion qualification page. Current worker scratch:
+issue-campaign-20261205/build/wr-native-20261207-9f2d/wyse.
