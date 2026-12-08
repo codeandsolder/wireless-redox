@@ -120,7 +120,10 @@ fn bounded_string(image: &[u8], offset: usize) -> Option<&str> {
     std::str::from_utf8(&tail[..end]).ok()
 }
 
-fn exports(image: &[u8], imports: &BTreeSet<String>) -> Result<BTreeMap<String, Export>> {
+fn export_candidates(
+    image: &[u8],
+    imports: &BTreeSet<String>,
+) -> Result<BTreeMap<String, Vec<Export>>> {
     if image.get(56..60) != Some(b"ARMd") {
         return Err("not an ARM64 Image".into());
     }
@@ -130,10 +133,10 @@ fn exports(image: &[u8], imports: &BTreeSet<String>) -> Result<BTreeMap<String, 
             .map_err(|_| "invalid Image size")?,
     );
     let mapped_size = usize::try_from(image_size).map_err(|_| "Image size overflow")?;
-    if mapped_size < image.len() || imports.is_empty() {
-        return Err("invalid mapped Image size or empty import set".into());
+    if mapped_size < image.len() || imports.len() < 2 {
+        return Err("invalid mapped Image size or insufficient imports".into());
     }
-    let mut found = BTreeMap::new();
+    let mut found = BTreeMap::<String, Vec<Export>>::new();
     for record in (64..image.len().saturating_sub(11)).step_by(4) {
         let Some(name) = relative(image, record + 4).and_then(|at| bounded_string(image, at))
         else {
@@ -152,21 +155,15 @@ fn exports(image: &[u8], imports: &BTreeSet<String>) -> Result<BTreeMap<String, 
         if !namespace.bytes().all(|b| b.is_ascii_graphic()) {
             continue;
         }
-        let export = Export {
+        found.entry(name.to_owned()).or_default().push(Export {
             record,
             value,
             namespace: namespace.into(),
-        };
-        if found.insert(name.to_owned(), export).is_some() {
-            return Err(format!("ambiguous PREL32 export for {name}"));
-        }
+        });
     }
     for import in imports {
-        let export = found
-            .get(import)
-            .ok_or_else(|| format!("missing export {import}"))?;
-        if !export.namespace.is_empty() {
-            return Err(format!("namespaced import {import}: {}", export.namespace));
+        if !found.contains_key(import) {
+            return Err(format!("missing export candidate {import}"));
         }
     }
     Ok(found)
@@ -187,31 +184,43 @@ fn imports(input: &str) -> Result<BTreeSet<String>> {
     Ok(names)
 }
 
-fn live_base(exports: &BTreeMap<String, Export>, symbols: &str) -> Result<u64> {
-    let mut base = None;
-    let mut matched = BTreeSet::new();
+fn live_symbol(symbols: &str, name: &str) -> Result<Option<u64>> {
+    let mut found = None;
     for line in symbols.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
-        if let [address, _, name] = fields.as_slice() {
-            if let Some(export) = exports.get(*name) {
+        if let [address, _, symbol] = fields.as_slice() {
+            if *symbol == name {
                 let address =
                     u64::from_str_radix(address, 16).map_err(|_| "invalid symbol address")?;
-                let value = u64::try_from(export.value).map_err(|_| "export value overflow")?;
-                let candidate = address
-                    .checked_sub(value)
-                    .ok_or("invalid live export address")?;
-                if candidate == 0 || base.is_some_and(|prior| prior != candidate) {
-                    return Err(format!("inconsistent live export address: {name}"));
+                if address == 0 || found.replace(address).is_some() {
+                    return Err(format!("invalid or duplicate live symbol {name}"));
                 }
-                base = Some(candidate);
-                matched.insert(*name);
             }
         }
     }
-    if matched.len() < 2 {
-        return Err("insufficient live export addresses".into());
+    Ok(found)
+}
+
+/// Infer the image base jointly from every imported core symbol. An
+/// unrelated PREL32-shaped byte sequence is not an export and must not
+/// make an otherwise uniquely identified table entry ambiguous.
+fn live_bases(
+    candidates: &BTreeMap<String, Vec<Export>>,
+    addresses: &BTreeMap<String, u64>,
+) -> BTreeSet<u64> {
+    let mut bases: Option<BTreeSet<u64>> = None;
+    for (name, &address) in addresses {
+        let possible = candidates[name]
+            .iter()
+            .filter_map(|record| address.checked_sub(u64::try_from(record.value).ok()?))
+            .filter(|&base| base != 0)
+            .collect::<BTreeSet<_>>();
+        bases = Some(match bases {
+            Some(prior) => prior.intersection(&possible).copied().collect(),
+            None => possible,
+        });
     }
-    base.ok_or_else(|| "no live export address match".into())
+    bases.unwrap_or_default()
 }
 
 /// Resolve the actual live export table bounds, independently of the
@@ -225,22 +234,11 @@ fn live_table(
     stop: &str,
 ) -> Result<std::ops::Range<usize>> {
     let find = |name| -> Result<usize> {
-        let mut found = None;
-        for line in symbols.lines() {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            if let [address, _, symbol] = fields.as_slice() {
-                if *symbol == name {
-                    let absolute = u64::from_str_radix(address, 16)
-                        .map_err(|_| "invalid table symbol address")?;
-                    let offset = absolute.checked_sub(base).ok_or("table before image")?;
-                    let offset = usize::try_from(offset).map_err(|_| "table offset overflow")?;
-                    if found.replace(offset).is_some() {
-                        return Err(format!("duplicate table symbol {name}"));
-                    }
-                }
-            }
-        }
-        found.ok_or_else(|| format!("missing live table symbol {name}"))
+        let offset = live_symbol(symbols, name)?
+            .ok_or_else(|| format!("missing live table symbol {name}"))?
+            .checked_sub(base)
+            .ok_or("table before image")?;
+        usize::try_from(offset).map_err(|_| "table offset overflow".into())
     };
     let start = find(start)?;
     let stop = find(stop)?;
@@ -255,12 +253,13 @@ fn live_table(
     Ok(start..stop)
 }
 
-fn verify_tables(
-    exports: &BTreeMap<String, Export>,
+fn select_exports(
+    candidates: &BTreeMap<String, Vec<Export>>,
+    addresses: &BTreeMap<String, u64>,
     symbols: &str,
     base: u64,
     image_len: usize,
-) -> Result<()> {
+) -> Result<BTreeMap<String, Export>> {
     let normal = live_table(
         symbols,
         base,
@@ -278,14 +277,65 @@ fn verify_tables(
     if normal.start < gpl.end && gpl.start < normal.end {
         return Err("overlapping live export tables".into());
     }
-    for (name, export) in exports {
-        if ![&normal, &gpl].iter().any(|table| {
-            table.contains(&export.record) && (export.record - table.start).is_multiple_of(12)
-        }) {
-            return Err(format!("{name} is outside the actual live export tables"));
+    let mut found = BTreeMap::new();
+    for (name, records) in candidates {
+        let mut inside = records.iter().filter(|export| {
+            [&normal, &gpl].iter().any(|table| {
+                table.contains(&export.record) && (export.record - table.start).is_multiple_of(12)
+            })
+        });
+        let export = inside
+            .next()
+            .ok_or_else(|| format!("missing actual table export {name}"))?;
+        if inside.next().is_some() {
+            return Err(format!("duplicate actual table export {name}"));
+        }
+        if !export.namespace.is_empty() {
+            return Err(format!("namespaced import {name}: {}", export.namespace));
+        }
+        let value = u64::try_from(export.value).map_err(|_| "export value overflow")?;
+        if addresses
+            .get(name)
+            .is_some_and(|&address| base.checked_add(value) != Some(address))
+        {
+            return Err(format!("inconsistent live export address: {name}"));
+        }
+        found.insert(name.clone(), export.clone());
+    }
+    Ok(found)
+}
+
+fn exports(
+    image: &[u8],
+    imports: &BTreeSet<String>,
+    symbols: &str,
+) -> Result<(u64, BTreeMap<String, Export>)> {
+    let candidates = export_candidates(image, imports)?;
+    // CONFIG_KALLSYMS_ALL may be absent, so some exported data symbols
+    // are not listed. Actual table membership is authoritative; match
+    // every visible symbol and require multiple independent base anchors.
+    let mut addresses = BTreeMap::new();
+    for name in imports {
+        if let Some(address) = live_symbol(symbols, name)? {
+            addresses.insert(name.clone(), address);
         }
     }
-    Ok(())
+    if addresses.len() < 2 {
+        return Err("insufficient live export addresses".into());
+    }
+    let mut found = None;
+    let mut failure = "no consistent live image base".to_owned();
+    for base in live_bases(&candidates, &addresses) {
+        match select_exports(&candidates, &addresses, symbols, base, image.len()) {
+            Ok(exports) => {
+                if found.replace((base, exports)).is_some() {
+                    return Err("ambiguous actual export tables".into());
+                }
+            }
+            Err(error) => failure = error,
+        }
+    }
+    found.ok_or(failure)
 }
 
 fn run() -> Result<()> {
@@ -300,16 +350,22 @@ fn run() -> Result<()> {
         [cmd, image, undefined, kallsyms] if cmd == "exports" => {
             let image = fs::read(image).map_err(|e| e.to_string())?;
             let names = imports(&fs::read_to_string(undefined).map_err(|e| e.to_string())?)?;
-            let found = exports(&image, &names)?;
             let symbols = fs::read_to_string(kallsyms).map_err(|e| e.to_string())?;
-            let base = live_base(&found, &symbols)?;
-            verify_tables(&found, &symbols, base, image.len())?;
+            let (base, found) = exports(&image, &names, &symbols)?;
             println!("live_base={base:016x}");
             for (name, export) in &found {
                 let address = base
                     .checked_add(u64::try_from(export.value).map_err(|_| "export value overflow")?)
                     .ok_or("export address overflow")?;
-                println!("{name}\t{address:016x}\tPREL32@{:x}", export.record);
+                let provenance = if live_symbol(&symbols, name)?.is_some() {
+                    "live-symbol"
+                } else {
+                    "image-table"
+                };
+                println!(
+                    "{name}\t{address:016x}\tPREL32@{:x}\t{provenance}",
+                    export.record
+                );
             }
             println!("checked_imports={}", found.len());
             Ok(())
@@ -348,19 +404,32 @@ mod tests {
         image
     }
 
+    const SYMBOLS: &str = "100050 T alpha\n100060 T beta\n100080 R __start___ksymtab\n10008c R __stop___ksymtab\n10008c R __start___ksymtab_gpl\n100098 R __stop___ksymtab_gpl\n";
+
     #[test]
     fn resolves_negative_value_offsets_and_exact_live_base() -> Result<()> {
         let image = fixture();
         let wanted = imports(" U alpha\n U beta\n")?;
-        let found = exports(&image, &wanted)?;
+        let (base, found) = exports(&image, &wanted, SYMBOLS)?;
         assert_eq!(found["alpha"].value, 80);
         assert_eq!(found["beta"].value, 96);
-        assert_eq!(
-            live_base(&found, "100050 T alpha\n100060 T beta\n")?,
-            0x100000
+        assert_eq!(base, 0x100000);
+        assert!(
+            exports(
+                &image,
+                &wanted,
+                &SYMBOLS.replace("100060 T beta", "100064 T beta")
+            )
+            .is_err()
         );
-        assert!(live_base(&found, "100050 T alpha\n100064 T beta\n").is_err());
-        assert!(live_base(&found, "100050 T alpha\n100060 T beta [module]\n").is_err());
+        assert!(
+            exports(
+                &image,
+                &wanted,
+                &SYMBOLS.replace("100060 T beta", "100060 T beta [module]")
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -369,26 +438,32 @@ mod tests {
         let wanted = imports("U alpha\nU beta\n")?;
         let mut image = fixture();
         image[272] = b'X';
-        assert!(exports(&image, &wanted).is_err());
+        assert!(exports(&image, &wanted, SYMBOLS).is_err());
         let mut image = fixture();
         image[300] = b'X';
-        assert!(exports(&image, &wanted).is_err());
+        assert!(exports(&image, &wanted, SYMBOLS).is_err());
         let mut image = fixture();
-        // Another valid alpha record at 160, same value and name.
-        image[160..172].copy_from_slice(&[0xb0, 0xff, 0xff, 0xff, 92, 0, 0, 0, 132, 0, 0, 0]);
-        assert!(exports(&image, &wanted).is_err());
+        // Another valid alpha record at 152, in the GPL table.
+        image[152..164].copy_from_slice(&[0xb8, 0xff, 0xff, 0xff, 100, 0, 0, 0, 140, 0, 0, 0]);
+        let extended = SYMBOLS.replace(
+            "100098 R __stop___ksymtab_gpl",
+            "1000a4 R __stop___ksymtab_gpl",
+        );
+        assert!(exports(&image, &wanted, &extended).is_err());
         assert!(imports("U alpha\nU alpha\n").is_err());
         Ok(())
     }
 
     #[test]
-    fn rejects_patterns_outside_live_export_tables() -> Result<()> {
-        let image = fixture();
+    fn ignores_lookalikes_outside_actual_live_export_tables() -> Result<()> {
+        let mut image = fixture();
         let wanted = imports("U alpha\nU beta\n")?;
-        let found = exports(&image, &wanted)?;
-        let symbols = "100080 R __start___ksymtab\n10008c R __stop___ksymtab\n10008c R __start___ksymtab_gpl\n100098 R __stop___ksymtab_gpl\n";
-        verify_tables(&found, symbols, 0x100000, image.len())?;
-        let outside = symbols
+        // Byte pattern matches the same live value and name but lives
+        // outside both export tables.
+        image[160..172].copy_from_slice(&[0xb0, 0xff, 0xff, 0xff, 92, 0, 0, 0, 132, 0, 0, 0]);
+        let (_, found) = exports(&image, &wanted, SYMBOLS)?;
+        assert_eq!(found["alpha"].record, 128);
+        let outside = SYMBOLS
             .replace(
                 "10008c R __start___ksymtab_gpl",
                 "1000a4 R __start___ksymtab_gpl",
@@ -397,12 +472,30 @@ mod tests {
                 "100098 R __stop___ksymtab_gpl",
                 "1000b0 R __stop___ksymtab_gpl",
             );
-        assert!(verify_tables(&found, &outside, 0x100000, image.len()).is_err());
-        let overlap = symbols.replace(
+        assert!(exports(&image, &wanted, &outside).is_err());
+        let overlap = SYMBOLS.replace(
             "10008c R __start___ksymtab_gpl",
             "100080 R __start___ksymtab_gpl",
         );
-        assert!(verify_tables(&found, &overlap, 0x100000, image.len()).is_err());
+        assert!(exports(&image, &wanted, &overlap).is_err());
+        Ok(())
+    }
+    #[test]
+    fn actual_data_export_need_not_appear_in_kallsyms() -> Result<()> {
+        let mut image = fixture();
+        // Data export gamma at offset 152, value at 400, name at 320.
+        image[152..164].copy_from_slice(&[248, 0, 0, 0, 164, 0, 0, 0, 140, 0, 0, 0]);
+        image[320..326].copy_from_slice(b"gamma\0");
+        let wanted = imports("U alpha\nU beta\nU gamma\n")?;
+        let extended = SYMBOLS.replace(
+            "100098 R __stop___ksymtab_gpl",
+            "1000a4 R __stop___ksymtab_gpl",
+        );
+        let (_, found) = exports(&image, &wanted, &extended)?;
+        assert_eq!(found["gamma"].value, 400);
+        assert!(exports(&image, &wanted, SYMBOLS).is_err());
+        let disagree = format!("{extended}100191 D gamma\n");
+        assert!(exports(&image, &wanted, &disagree).is_err());
         Ok(())
     }
 }
