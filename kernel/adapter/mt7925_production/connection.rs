@@ -412,6 +412,7 @@ where
             profile,
             OfferRequest {
                 width,
+                streams: channel.streams,
                 disabled,
                 afc_client,
                 ht: request.ht,

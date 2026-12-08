@@ -52,6 +52,8 @@ impl LocalPhy {
 pub struct OfferRequest<'a> {
     /// Actual channel geometry, not the widest band advertisement.
     pub width: Width,
+    /// Acknowledged RLM TX and RX spatial-stream counts.
+    pub streams: [u8; 2],
     /// Disable HT, VHT, HE, EHT and UHR in bit order.
     pub disabled: u8,
     /// Whether the live 6 GHz channel permits AFC client operation.
@@ -150,10 +152,32 @@ impl AssociationOffer {
         request: OfferRequest<'_>,
         ap_ies: &[u8],
     ) -> Result<Self, Error> {
-        if profile.width() < request.width {
-            return Err(Error::Geometry);
+        let mut disabled = request.disabled;
+        if let Some((value, mask)) = request.ht {
+            if value.len() != 26 || mask.len() != 26 {
+                return Err(Error::Geometry);
+            }
+            let no_ht40 = profile.ht().is_some()
+                && ((mask[0] & 2 != 0 && value[0] & 2 == 0)
+                    || (mask[1] & 0x40 != 0 && value[1] & 0x40 != 0));
+            if no_ht40 {
+                if request.width > Width::Mhz20 {
+                    return Err(Error::Geometry);
+                }
+                if profile.band() == Band::Ghz5 {
+                    disabled |= 1 << 1;
+                }
+            }
         }
-        let mut local = LocalPhy::new(profile.connection(request.width, request.disabled));
+        let profile = profile
+            .connection(request.width, disabled, request.streams)
+            .map_err(|_| Error::Geometry)?;
+        let mut local = LocalPhy::new(profile);
+        if let Some(eht) = &mut local.eht
+            && request.width < Width::Mhz80
+        {
+            eht.phy[6] &= !0x10; // no 80 MHz MCS15 on this connection
+        }
         if let Some((value, mask)) = request.ht {
             if value.len() != 26 || mask.len() != 26 {
                 return Err(Error::Geometry);
@@ -208,7 +232,10 @@ impl AssociationOffer {
         let allowed = ((1u8 << ceiling) - 1) << 4;
         width == self.width
             && self.selected.peer().modes & 0xf0 & !allowed == 0
-            && self.connectivity == afc_client.map(|afc| 7 | (u8::from(afc) << 3))
+            && matches!(
+                (self.connectivity, afc_client),
+                (Some(7), Some(_)) | (Some(15), Some(true)) | (None, None)
+            )
     }
 
     /// Initial negotiated peer modes and rate set.
@@ -396,7 +423,7 @@ impl Writer<'_> {
                 + usize::from(matches!(element.id, ElementId::Extension(_)))
                 == 255;
             self.ie(element.id, element.payload)?;
-            extra.next();
+            let _ = extra.next();
         }
         Ok(())
     }

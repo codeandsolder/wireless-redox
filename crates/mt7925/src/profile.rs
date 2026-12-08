@@ -294,15 +294,39 @@ fn mcs_map(streams: u8, value: u16) -> [u8; 2] {
 
 impl BandProfile {
     /// Restrict the boot-derived inventory to the original connection's
-    /// operating width and userspace generation ceiling. A connection
-    /// cannot re-enable a PHY absent from the boot profile.
-    #[must_use]
-    pub fn connection(mut self, width: Width, disabled: u8) -> Self {
-        self.width = self.width.min(width);
-        self.he_width = self.he_width.min(width.for_he(self.band));
+    /// operating width, stream inventory and userspace generation ceiling.
+    /// The HE 40/80 bit in non-2GHz bands remains set on a 40 MHz
+    /// connection if the boot profile qualified that combined capability.
+    ///
+    /// # Errors
+    /// The original channel exceeds the qualified width or stream count.
+    pub fn connection(
+        mut self,
+        width: Width,
+        disabled: u8,
+        streams: [u8; 2],
+    ) -> Result<Self, Error> {
+        if width > self.width
+            || streams
+                .iter()
+                .any(|&count| count == 0 || count > self.streams)
+        {
+            return Err(Error::Geometry);
+        }
+        self.width = width;
+        let he_limit = if width == Width::Mhz40 && self.band != Band::Ghz2 {
+            Width::Mhz80
+        } else {
+            width.for_he(self.band)
+        };
+        self.he_width = self.he_width.min(he_limit);
+        // The firmware boot profile advertises a symmetric spatial-stream
+        // capability. A narrower physical chain selection must cap it in
+        // both directions, including the HT equal RX/TX MCS field.
+        self.streams = streams[0].min(streams[1]);
         let ceiling = disabled.trailing_zeros().min(4);
         self.modes.0 &= (1u8 << ceiling) - 1;
-        self
+        Ok(self)
     }
 
     /// Original band.

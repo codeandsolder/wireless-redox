@@ -225,6 +225,7 @@ fn association_offer_bounds_response_to_original_request_and_wire_maps() -> Resu
         five,
         OfferRequest {
             width: Width::Mhz20,
+            streams: [2, 2],
             afc_client: None,
             disabled: 1 << 1, // VHT and subsequent generations disabled
             ht: Some((&value, &mask)),
@@ -284,11 +285,12 @@ fn six_ghz_offer_uses_station_mcs_formats_and_live_connectivity() -> Result<(), 
     let mut eht = [0; 17];
     eht[11..].fill(0x22);
     extension(&mut ap, 108, &eht)?;
-    for (width, expected) in [(Width::Mhz20, 4), (Width::Mhz160, 6)] {
+    for (width, expected) in [(Width::Mhz20, 4), (Width::Mhz40, 3), (Width::Mhz160, 6)] {
         let offer = AssociationOffer::select(
             six,
             OfferRequest {
                 width,
+                streams: [2, 2],
                 disabled: 0,
                 afc_client: Some(false),
                 ht: None,
@@ -314,12 +316,88 @@ fn six_ghz_offer_uses_station_mcs_formats_and_live_connectivity() -> Result<(), 
         assert!(cap[11..].iter().all(|&map| map == 0x22));
         let he = find(ElementId::Extension(35))?;
         let mcs_len = if width == Width::Mhz160 { 8 } else { 4 };
-        let ppe = if width == Width::Mhz160 { 7 } else { 3 };
+        let ppe = match width {
+            Width::Mhz160 => 7,
+            Width::Mhz40 => 6,
+            _ => 3,
+        };
         assert_eq!(he.len(), 17 + mcs_len + ppe);
         assert!(offer.permitted(width, 0, Some(false)));
         assert!(!offer.permitted(width, 1 << 2, Some(false)));
-        assert!(!offer.permitted(width, 0, Some(true)));
+        assert!(offer.permitted(width, 0, Some(true)));
         assert_eq!(offer.response(&ap)?.peer().modes, 0xc8);
     }
+    Ok(())
+}
+
+#[test]
+fn association_offer_uses_rlm_streams_and_preserves_fragmented_extras() -> Result<(), Error> {
+    use wireless_ieee80211::element::{ElementId, Elements};
+    use wireless_mt7925::control::{AssociationOffer, OfferRequest};
+    let band = local(Band::Ghz5, Width::Mhz80, 2, Modes::ALL)?;
+    let mut ap = vec![1, 3, 0x8c, 0x98, 0xb0];
+    let mut ht = [0; 26];
+    ht[..2].copy_from_slice(&0x0fffu16.to_le_bytes());
+    ht[3..5].fill(0xff);
+    ie(&mut ap, 45, &ht)?;
+    let request = OfferRequest {
+        width: Width::Mhz40,
+        streams: [1, 1],
+        disabled: 0,
+        afc_client: None,
+        ht: None,
+        vht: None,
+    };
+    let offer = AssociationOffer::select(band, request, &ap)?;
+    let mut extras = vec![127, 1, 2, 221, 255];
+    extras.extend([0x42; 255]);
+    extras.extend([242, 3, 0xaa, 0xbb, 0xcc]);
+    let mut bytes = [0; 512];
+    let encoded = offer.write_ies(b"test", &extras, &mut bytes)?;
+    let mut elements = Elements::new(encoded);
+    let mut ht_found = false;
+    for element in elements.by_ref() {
+        let element = element.map_err(|_| Error::Records)?;
+        if element.id == ElementId::Standard(45) {
+            assert_eq!(&element.payload[3..5], &[0xff, 0]);
+            ht_found = true;
+            break;
+        }
+    }
+    assert!(ht_found);
+    assert_eq!(
+        elements
+            .next()
+            .transpose()
+            .map_err(|_| Error::Records)?
+            .ok_or(Error::Records)?
+            .id,
+        ElementId::Standard(127)
+    );
+    assert!(encoded.ends_with(&extras[3..]));
+    assert!(
+        AssociationOffer::select(
+            band,
+            OfferRequest {
+                streams: [3, 3],
+                ..request
+            },
+            &ap
+        )
+        .is_err()
+    );
+    let mut mask = [0; 26];
+    mask[0] = 2;
+    assert!(
+        AssociationOffer::select(
+            band,
+            OfferRequest {
+                ht: Some((&[0; 26], &mask)),
+                ..request
+            },
+            &ap
+        )
+        .is_err()
+    );
     Ok(())
 }
