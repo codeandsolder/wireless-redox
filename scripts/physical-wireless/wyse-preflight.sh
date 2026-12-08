@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
 # Exact stock-Wyse ABI audit and separate pinned native kernel boot preflight.
-# Read-only on Wyse; all compilation on Asus with the managed compiler.
+# All compilation on Asus; only probe-running loads a nonbinding module on Wyse.
 set -euo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 source "$here/lib.sh"
@@ -21,12 +21,15 @@ wyse-preflight.sh native-config ROOT PINNED_KERNEL_SOURCE MANAGED_MAKE
 wyse-preflight.sh native-build ROOT PINNED_KERNEL_SOURCE MANAGED_MAKE [JOBS]
 wyse-preflight.sh native-stage ROOT PINNED_KERNEL_SOURCE MANAGED_MAKE [JOBS]
 wyse-preflight.sh verify-staged ROOT
+wyse-preflight.sh verify-running ROOT
+wyse-preflight.sh probe-running ROOT
 wyse-preflight.sh link-check ROOT PINNED_KERNEL_SOURCE MANAGED_MAKE
 wyse-preflight.sh verify ROOT MODULE MODE
     MODE: stock or native; ROOT contains the actual kernel build inputs.
 wyse-preflight.sh self-test
 ROOT is an existing, dedicated scratch directory outside the source tree.
-capture is read-only on Wyse; no command here installs modules or reboots it.
+Capture and verification are read-only; probe-running loads and unloads the
+nonbinding diagnostic under a physical lease. No action installs or reboots.
 HELP
 }
 symbol_closure() {
@@ -499,7 +502,7 @@ native_stage() (
     [[ ! -e $root/stage ]] || die "Remove previous staging bundle before retrying"
     staging=$(mktemp -d "$root/stage.XXXXXXXX")
     trap 'rm -rf -- "$staging"' EXIT
-    native_make -j"$jobs" INSTALL_MOD_PATH="$staging" modules_install
+    native_make -j"$jobs" INSTALL_MOD_PATH="$staging" INSTALL_MOD_STRIP=1 modules_install
     modules="$staging/lib/modules/$native_release"
     [[ -d $modules && -s $modules/modules.order && -f $modules/modules.builtin && -f $modules/modules.builtin.modinfo ]] ||
         die "Incomplete installed module tree"
@@ -571,6 +574,135 @@ REMOTE
     printf 'WYSE STAGED BOOT VERIFICATION PASS (stock still selected/default)\n'
 }
 
+# The candidate must be the actually selected one-shot entry while the
+# permanent default remains stock. Verify both disk and running identities.
+verify_running() {
+    local stage="$root/stage" uuid esp cfg_hash image_hash module_hash
+    [[ -s $root/staged-snapshot-after.txt ]] || die "No pre-reboot verification receipt"
+    (cd "$stage"; sha256sum -c bundle.sha256)
+    uuid=$(sed -n 's/^root_uuid=//p' "$stage/stock-snapshot.txt")
+    esp=$(sed -n 's/^boot_partuuid=//p' "$stage/stock-snapshot.txt")
+    cfg_hash=$(sha256sum "$root/native-kernel/.config" | cut -d ' ' -f1)
+    image_hash=$(sha256sum "$stage/boot/vmlinuz-$native_release" | cut -d ' ' -f1)
+    module_hash=$(sha256sum "$stage/lib/modules/$native_release/updates/wireless_production_test.ko" | cut -d ' ' -f1)
+    wyse "$native_release" "$uuid" "$esp" "$cfg_hash" "$image_hash" "$module_hash" > "$root/running.txt" <<'REMOTE'
+set -euo pipefail
+test "$(uname -r)" = "$1"
+test "$(uname -m)" = x86_64
+test "$(lsblk -dnro UUID "$(findmnt -no SOURCE /)")" = "$2"
+test "$(lsblk -dnro PARTUUID "$(findmnt -no SOURCE /boot)")" = "$3"
+test "$(zcat /proc/config.gz | sha256sum | cut -d ' ' -f1)" = "$4"
+test "$(sha256sum "/boot/vmlinuz-$1" | cut -d ' ' -f1)" = "$5"
+test "$(sha256sum "/usr/lib/modules/$1/updates/wireless_production_test.ko" | cut -d ' ' -f1)" = "$6"
+test "$(cat /sys/class/net/eno1/carrier)" = 1
+test "$(basename "$(readlink /sys/class/net/eno1/device/driver)")" = r8169
+read -r peer _ local_ip _ <<< "$SSH_CONNECTION"
+route=$(ip route get "$peer" from "$local_ip")
+printf '%s\n' "$route"
+rg -q ' dev eno1( |$)' <<< "$route"
+pci=/sys/bus/pci/devices/0000:02:00.0
+test "$(cat "$pci/vendor")" = 0x14c3
+test "$(cat "$pci/device")" = 0x7925
+test ! -e "$pci/driver"
+for mod in cfg80211 mac80211 mt7925e wireless_mt7925_native wireless_production_test; do
+    test ! -d "/sys/module/$mod"
+done
+if test -d /sys/class/ieee80211; then
+    test -z "$(find /sys/class/ieee80211 -mindepth 1 -maxdepth 1 -print -quit)"
+fi
+uname -a
+cat /proc/cmdline
+printf 'boot_id=%s\n' "$(cat /proc/sys/kernel/random/boot_id)"
+findmnt -no SOURCE,FSTYPE,OPTIONS /
+findmnt -no SOURCE,FSTYPE,OPTIONS /boot
+ip -br addr
+lsmod
+lspci -nnk -s 02:00.0
+REMOTE
+    [[ $(sed -n 's/^boot_id=//p' "$root/running.txt") != "$(sed -n 's/^boot_id=//p' "$stage/stock-snapshot.txt")" ]] ||
+        die "No new boot observed"
+    wyse > "$root/running-boot-entries.json" <<'REMOTE'
+set -eu
+bootctl list --json=short
+REMOTE
+    jq -e 'map(select(.isDefault)) | length == 1 and .[0].id=="wifi7-lab.conf"' "$root/running-boot-entries.json" >/dev/null ||
+        die "Stock entry is no longer the persistent default"
+    jq -e 'map(select(.isSelected)) | length == 1 and .[0].id=="wireless-redox-wyse.conf"' "$root/running-boot-entries.json" >/dev/null ||
+        die "Native candidate is not the selected entry"
+    wyse "$stock_release" > "$root/running-stock-hashes.txt" <<'REMOTE'
+set -eu
+sha256sum "/usr/lib/modules/$1/build/.config" /boot/loader/loader.conf \
+    /boot/loader/entries/wifi7-lab.conf /boot/vmlinuz-linux-cachyos-rc \
+    /boot/initramfs-linux-cachyos-rc.img
+REMOTE
+    rg '^[0-9a-f]{64}  /' "$stage/stock-snapshot.txt" > "$root/expected-stock-hashes.txt"
+    cmp "$root/expected-stock-hashes.txt" "$root/running-stock-hashes.txt"
+    printf 'WYSE EXACT NATIVE BOOT VERIFICATION PASS\n'
+}
+
+probe_running() {
+    local hash
+    verify_running
+    hash=$(sha256sum "$root/stage/lib/modules/$native_release/updates/wireless_production_test.ko" | cut -d ' ' -f1)
+    # This intentionally loads ONLY the simulated registration module, never
+    # a device driver. On any failure unload our own module before returning.
+    wyse "$native_release" "$hash" 2>&1 <<'REMOTE' | tee "$root/running-probe.log"
+set -euo pipefail
+export LC_ALL=C
+test "$(uname -r)" = "$1"
+module="/usr/lib/modules/$1/updates/wireless_production_test.ko"
+test "$(sha256sum "$module" | cut -d ' ' -f1)" = "$2"
+test ! -d /sys/module/wireless_production_test
+test ! -e /sys/bus/pci/devices/0000:02:00.0/driver
+no_family() {
+    local output
+    if output=$(sudo -n iw phy 2>&1); then
+        printf 'Unexpected active nl80211 family: %s\n' "$output" >&2
+        return 1
+    fi
+    printf '%s\n' "$output" | rg -Fx 'nl80211 not found.'
+}
+no_family
+cursor=$(sudo -n journalctl -k -b -n 1 --show-cursor --no-pager -o cat | sed -n 's/^-- cursor: //p')
+test -n "$cursor"
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    if test -d /sys/module/wireless_production_test; then
+        sudo -n rmmod wireless_production_test || rc=1
+    fi
+    sudo -n journalctl -k -b --after-cursor="$cursor" --no-pager -o cat || rc=1
+    exit "$rc"
+}
+trap cleanup EXIT
+sudo -n insmod "$module"
+test -d /sys/class/ieee80211/redox-prod0
+phy=$(sudo -n iw phy redox-prod0 info)
+printf '%s\n' "$phy"
+rg -Fxq 'Wiphy redox-prod0' <<< "$phy"
+interfaces=$(sudo -n iw dev)
+printf '%s\n' "$interfaces"
+rg -q 'Interface lo' <<< "$interfaces"
+reg=$(sudo -n iw reg get)
+printf '%s\n' "$reg"
+rg -q '^country PL:' <<< "$reg"
+sudo -n rmmod wireless_production_test
+test ! -d /sys/module/wireless_production_test
+test ! -e /sys/class/ieee80211/redox-prod0
+test ! -e /sys/bus/pci/devices/0000:02:00.0/driver
+no_family
+test "$(cat /sys/class/net/eno1/carrier)" = 1
+REMOTE
+    rg -Fq 'wireless-redox production test registered and notified' "$root/running-probe.log" ||
+        die "Missing actual registration receipt"
+    rg -Fq 'wireless-redox production test drained' "$root/running-probe.log" ||
+        die "Missing actual drain receipt"
+    if rg -q 'wireless-redox production test failed to drain|BUG:|WARNING: CPU:|Oops:|Kernel panic' "$root/running-probe.log"; then
+        die "Kernel diagnostic failure during qualification"
+    fi
+    printf 'WYSE NONBINDING PRODUCTION LOAD/UNLOAD PASS\n'
+}
+
 case "$action" in
     capture) [[ $# == 0 ]] || die "Unexpected capture arguments"; capture;;
     capture-native) [[ $# == 0 ]] || die "Unexpected capture arguments"; capture_native;;
@@ -595,6 +727,8 @@ case "$action" in
         elif [[ $action == native-stage ]]; then native_stage "$@"
         else native_build "$@"; fi;;
     verify-staged) [[ $# == 0 ]] || die "Unexpected verify-staged arguments"; verify_staged;;
+    verify-running) [[ $# == 0 ]] || die "Unexpected verify-running arguments"; verify_running;;
+    probe-running) [[ $# == 0 ]] || die "Unexpected probe-running arguments"; probe_running;;
     verify) [[ $# == 2 ]] || die "Expected MODULE MODE"; verify_module "$1" "$2";;
     *) usage; exit 2;;
 esac
