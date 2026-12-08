@@ -182,14 +182,18 @@ fn start_update_and_stop_follow_original_hardware_publications() -> Result<(), S
     let stop = check(link.stop())?;
     let mut tx = check(Transaction::new(TARGET, link, stop))?;
     assert!(!link.data_allowed());
+    assert_eq!(tx.step(), Step::Drain);
+    assert!(matches!(tx.command(link, None, TIM), Err(Error::Busy)));
+    assert!(matches!(tx.complete(link), Err(Error::Busy)));
+    check(tx.drained())?;
+    assert_eq!(tx.step(), Step::Down);
+    assert_eq!(tx.drained(), Err(Error::Busy));
     submit(&mut tx, link, &mut lane)?;
     let ticket = submit(&mut tx, link, &mut lane)?;
     assert_eq!(tx.awaiting(), Some(ticket));
     let completion = check(lane.receive(BOOT, Event::Stopped(TARGET.vdev)))?;
     check(tx.receive(Receipt { ticket, completion }))?;
-    assert_eq!(tx.step(), Step::Drain);
-    assert!(matches!(tx.complete(link), Err(Error::Busy)));
-    check(tx.drained())?;
+    assert_eq!(tx.step(), Step::Complete);
     assert!(check(tx.complete(link))?.active.is_some());
     assert_eq!(link.phase(), Phase::Stopped);
     Ok(())
@@ -477,5 +481,26 @@ fn beacon_security_elements_are_immutable_during_live_replacement() -> Result<()
         intent.validate_update(TARGET, ADDRESS, current, only_rsn),
         Err(Error::Template)
     );
+    Ok(())
+}
+
+#[test]
+fn failed_stop_cannot_reopen_after_upper_teardown() -> Result<(), String> {
+    let mut ap = ap()?;
+    let id = check(ap.add_link(LinkId::LEGACY))?;
+    let link = check(ap.link_mut(id))?;
+    let mut lane = created()?;
+    let shared = check(link.start(config()?))?;
+    let mut tx = check(Transaction::new(TARGET, link, shared))?;
+    started(&mut tx, link, &mut lane)?;
+    let stop = check(link.stop())?;
+    let mut tx = check(Transaction::new(TARGET, link, stop))?;
+    assert_eq!(tx.step(), Step::Drain);
+    // Peer and key teardown may already have side effects before any WMI
+    // doorbell, so failure cannot restore the running AP.
+    assert!(check(tx.fail(link))?.active.is_none());
+    assert_eq!(link.phase(), Phase::Faulted);
+    assert!(!link.data_allowed());
+    assert!(link.active().is_some());
     Ok(())
 }

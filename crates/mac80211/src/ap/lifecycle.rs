@@ -600,6 +600,23 @@ impl<C, T> ApLink<C, T> {
         Ok(retired)
     }
 
+    /// Close an operation with uncertain external state, retaining every
+    /// active resource. Upper-layer teardown may have side effects even
+    /// before the first hardware command is published.
+    ///
+    /// # Errors
+    /// The ticket does not own the current operation.
+    pub fn fault(&mut self, ticket: Ticket) -> Result<Retained<C, T>, Error> {
+        if self.pending != Some(ticket) {
+            return Err(Error::Stale);
+        }
+        self.pending = None;
+        self.published = false;
+        self.phase = Phase::Faulted;
+        self.pause_clock();
+        Ok(Retained::empty())
+    }
+
     /// Retire the exact published lifecycle operation. On successful switch,
     /// the adapter must have confirmed the actual target channel context and
     /// retired the old template. On stop it must have drained all producers.
@@ -791,6 +808,12 @@ where
     #[must_use = "route TIM changes to this exact interface"]
     pub const fn interface(&self) -> NonZeroU64 {
         self.interface
+    }
+
+    /// Whether any original shared association still owns an AID.
+    #[must_use]
+    pub fn has_associations(&self) -> bool {
+        self.associations.as_ref().iter().any(Option::is_some)
     }
 
     /// Check that the supplied association still belongs to this AP.

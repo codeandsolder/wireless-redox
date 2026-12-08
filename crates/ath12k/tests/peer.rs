@@ -918,3 +918,42 @@ fn drained_disassociation_retains_the_firmware_peer_but_requires_new_association
         Ok(())
     })
 }
+
+#[test]
+fn retained_vif_links_include_unpublished_and_deleting_peers() -> Result<(), Error> {
+    with_registry(|table| {
+        let local = table.reserve_single(spec(0, A))?;
+        let remote = table.reserve_single(spec(0, B))?;
+        let foreign = table.reserve_single(spec(2, M))?;
+        let target = spec(0, A).vif;
+        let remote_present =
+            |table: &Registry<'_>| table.vif_links(target).any(|link| link != local.link());
+        assert!(remote_present(table));
+        assert_eq!(table.vif_links(spec(2, M).vif).next(), Some(foreign.link()));
+        let mut bytes = [0; 36];
+        let ticket = table
+            .prepare_create(remote.link(), Kind::Default, &mut bytes)?
+            .ticket();
+        table.publication(ticket)?.commit();
+        table.map_link(0, boot(0), map(spec(0, B), 42))?;
+        table.activate(remote.link())?;
+        table.begin_delete(remote.link())?;
+        assert!(remote_present(table));
+        let ticket = table.prepare_delete(remote.link(), &mut [0; 20])?.ticket();
+        table.publication(ticket)?.commit();
+        table.delete_response(
+            0,
+            boot(0),
+            Address {
+                vdev: target.vdev,
+                peer: B,
+            },
+        )?;
+        table.unmap_link(0, boot(0), 42)?;
+        assert!(remote_present(table));
+        table.retire_link_drained(remote.link())?;
+        assert!(!remote_present(table));
+        assert_eq!(table.vif_links(target).next(), Some(local.link()));
+        Ok(())
+    })
+}

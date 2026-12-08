@@ -77,7 +77,7 @@ pub enum Step {
     Down,
     /// Stop and await firmware acknowledgement.
     Stop,
-    /// Wait for host packet, peer and beacon consumers to drain.
+    /// Drain host packet, remote peer, key and beacon consumers before down.
     Drain,
     /// The complete operation may retire its shared ticket.
     Complete,
@@ -138,7 +138,7 @@ impl Transaction {
         let step = match ticket.operation() {
             Operation::Start => Step::Start,
             Operation::Update => Step::Beacon,
-            Operation::Stop => Step::Down,
+            Operation::Stop => Step::Drain,
             Operation::Switch => return Err(Error::Unsupported),
         };
         Ok(Self {
@@ -328,7 +328,7 @@ impl Transaction {
         }
         self.step = match (self.step, receipt.completion) {
             (Step::Start, Completion::Started(_)) => Step::Beacon,
-            (Step::Stop, Completion::Stopped) => Step::Drain,
+            (Step::Stop, Completion::Stopped) => Step::Complete,
             (Step::Start, Completion::StartFailed(_)) => Step::Faulted,
             _ => return Err(Error::Stale),
         };
@@ -340,15 +340,15 @@ impl Transaction {
     }
 
     /// The caller has stopped and drained every original upper producer.
-    /// A STOP response alone is not this barrier.
+    /// Keep the VDEV running until peer/key retirement has completed.
     ///
     /// # Errors
-    /// Firmware stop has not been acknowledged.
+    /// The operation is not awaiting the producer drain.
     pub fn drained(&mut self) -> Result<(), Error> {
         if self.step != Step::Drain || self.flight.is_some() {
             return Err(Error::Busy);
         }
-        self.step = Step::Complete;
+        self.step = Step::Down;
         Ok(())
     }
 
@@ -366,6 +366,8 @@ impl Transaction {
 
     /// Fail or cancel after returning any unpublished transport reservation.
     /// Once any command is visible, retain the shared owners for recovery.
+    /// Stop may have already retired upper peers and keys before publication,
+    /// so failure of a reserved stop must never restore data admission.
     ///
     /// # Errors
     /// Stale shared ticket or an unpublished command is still retained.
@@ -374,7 +376,9 @@ impl Transaction {
         if matches!(self.flight, Some(Flight::Prepared(_))) {
             return Err(Error::Busy);
         }
-        let retired = if self.published {
+        let retired = if self.shared.operation() == Operation::Stop {
+            link.fault(self.shared)?
+        } else if self.published {
             link.complete(self.shared, Outcome::Uncertain)?
         } else {
             link.cancel(self.shared)?

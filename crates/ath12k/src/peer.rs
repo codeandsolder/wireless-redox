@@ -1404,10 +1404,17 @@ impl<'a> Registry<'a> {
     /// firmware owner, on this exact VIF incarnation. Drain before VDEV reuse.
     #[must_use = "a retained peer prevents VIF retirement"]
     pub fn has_vif(&self, vif: VifTarget) -> bool {
+        self.vif_links(vif).next().is_some()
+    }
+
+    /// Enumerate the exact VIF's retained link identities, including pending
+    /// creation, deletion and faulted owners. Not merely the mapped peers.
+    pub fn vif_links(&self, vif: VifTarget) -> impl Iterator<Item = LinkId> + '_ {
         self.links
             .iter()
             .filter_map(|slot| slot.0)
-            .any(|link| link.spec.vif == vif)
+            .filter(move |link| link.spec.vif == vif)
+            .map(|link| link.id)
     }
 
     /// Deliver one ordered event under the same registry serialization as CE publication.

@@ -229,6 +229,28 @@ impl Ap {
             .map_err(invalid)
     }
 
+    /// Both inventories must agree that no remote peer remains. The AP's
+    /// original local self-peer stays provisioned across stop/restart.
+    fn retired_clients<P: htc::Protocol>(&self, runtime: &Runtime<'_, P>) -> Outcome<()> {
+        self.self_peer.validate(runtime).map_err(Failure::Kernel)?;
+        if self.shared.has_associations() || !self.group.drained() {
+            return Err(Failure::State(ApError::Busy));
+        }
+        let own = self.self_peer.identity().link();
+        let target = self.target();
+        runtime
+            .controller
+            .peers()
+            .with_peers(|peers| {
+                let peers = peers.ok_or(ENODEV)?;
+                if peers.vif_links(target).any(|link| link != own) {
+                    return Err(EBUSY);
+                }
+                Ok(())
+            })
+            .map_err(Failure::Kernel)
+    }
+
     /// Retain the original RF owner only after all fallible request preparation.
     /// On rejection, return it to the frontend for regulatory retirement.
     pub(crate) fn start<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
@@ -241,6 +263,7 @@ impl Ap {
         if self.pending.is_some() || self.intent.is_some() || self.phase()? != Phase::Stopped {
             return Err(Failure::State(ApError::Busy));
         }
+        self.retired_clients(runtime)?;
         checked_beacon(request.beacon)?;
         let mut port_policy = PortPolicy {
             ethertype: request.crypto.port.ethertype,
@@ -434,11 +457,13 @@ impl Ap {
     }
 
     /// # Safety
-    /// The original peer, TX/RX and beacon producers have all drained.
-    pub(crate) unsafe fn drained(&mut self) -> Outcome<()> {
-        if !self.group.drained() {
-            return Err(Failure::State(ApError::Busy));
-        }
+    /// The original remote peer, TX/RX and host beacon consumers have all
+    /// drained. The VDEV remains running until this barrier succeeds.
+    pub(crate) unsafe fn drained<P: htc::Protocol>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+    ) -> Outcome<()> {
+        self.retired_clients(runtime)?;
         let pending = self
             .pending
             .as_mut()
@@ -456,6 +481,9 @@ impl Ap {
             .pending
             .as_ref()
             .ok_or(Failure::State(ApError::Stale))?;
+        if pending.operation == Operation::Stop {
+            self.retired_clients(runtime)?;
+        }
         let retired = pending.owner.complete(
             runtime,
             authority,
