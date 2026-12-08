@@ -8,7 +8,7 @@
 #        wave7-diagnostic-package OPENWRT KERNEL DIAGNOSTIC_APK SCRATCH
 #        wave7-package OPENWRT KERNEL DIAGNOSTIC_APK WPAD_APK COMMON_APK SCRATCH
 #        wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK
-#            REBUILT_APK NAND_SYSUPGRADE SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH
+#            REBUILT_APK NAND_SYSUPGRADE RAM_FIT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH
 set -eu
 
 # Use the actual Wave7 OpenWrt checkout's authoritative diagnostic APK
@@ -18,10 +18,10 @@ wave7_preflight() (
     phase=$1
     shift
     case "$phase:$#" in
-        diagnostic:4|complete:6|production:12) ;;
+        diagnostic:4|complete:6|production:13) ;;
         *) echo "usage: $0 wave7-diagnostic-package OPENWRT KERNEL DIAGNOSTIC_APK SCRATCH" >&2
            echo "       $0 wave7-package OPENWRT KERNEL DIAGNOSTIC_APK WPAD_APK COMMON_APK SCRATCH" >&2
-           echo "       $0 wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK REBUILT_APK NAND_SYSUPGRADE SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
+           echo "       $0 wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK REBUILT_APK NAND_SYSUPGRADE RAM_FIT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
            exit 2 ;;
     esac
     scripts=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -40,11 +40,12 @@ wave7_preflight() (
     if [ "$phase" = production ]; then
         rebuilt=$(realpath "$1")
         image=$(realpath "$2")
-        archive=$(realpath "$3")
-        source_revision=$4
-        module=$5
-        layout=$6
-        shift 6
+        ram_fit=$(realpath "$3")
+        archive=$(realpath "$4")
+        source_revision=$5
+        module=$6
+        layout=$7
+        shift 7
     fi
     scratch=$(realpath "$1")
     cd "$tree"
@@ -95,6 +96,12 @@ wave7_preflight() (
         "$tree/scripts/wave7/host/extract-wave7-sysupgrade.sh" \
             "$image" "$tree/staging_dir/host/bin" "$normal_kernel" "$normal_dtb" "$work/nand"
         image_root="$work/nand/root"
+        ram_kernel="$(dirname "$kernel")/vmlinux-initramfs"
+        ram_debug="$(dirname "$kernel")/vmlinux-initramfs.debug"
+        ram_dtb="$(dirname "$kernel")/image-ipq5332-acer-wave7-initramfs.dtb"
+        sha256sum "$ram_fit" "$ram_kernel" "$ram_debug" "$ram_dtb" >> "$work/inputs.sha256"
+        "$tree/scripts/wave7/host/verify-wave7-ram-fit.sh" \
+            "$ram_fit" "$ram_kernel" "$ram_debug" "$ram_dtb" "$image_root" "$work"
         "$scripts/wave7-production-package.sh" "$tree" "$kernel" "$wireless_apk" \
             "$rebuilt" "$image_root" "$archive" "$source_revision" "$module" "$layout" "$work"
     else
@@ -268,7 +275,7 @@ wave7_preflight() (
     test "$(git rev-parse HEAD)" = "$revision"
     sha256sum -c "$work/inputs.sha256"
     if [ "$phase" = production ]; then
-        printf '%s\n' 'WAVE7 PRODUCTION PACKAGE AND USERSPACE PASS (no physical RF test)'
+        printf '%s\n' 'WAVE7 PRODUCTION NAND/RAM PACKAGE AND USERSPACE PASS (no physical RF test)'
     else
         printf '%s\n' 'WAVE7 PACKAGE ARTIFACT PREFLIGHT PASS (diagnostic and userspace artifacts; no physical RF test)'
     fi
