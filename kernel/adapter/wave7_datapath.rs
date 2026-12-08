@@ -231,6 +231,24 @@ impl<K: KeyAuthority, C: Borrow<Grant>, T> ApLink<'_, K, C, T> {
         Ok(peer)
     }
 
+    #[inline(never)]
+    fn prepare<I: ProfileSource, R: PolicyProvider>(
+        &self,
+        authorities: &mut Authorities<'_, '_, '_, I, R>,
+        reservation: mac::Reservation<mac::ApSource>,
+    ) -> core::result::Result<Publication, Failure> {
+        let grant = self.grant(authorities)?;
+        let mac = authorities
+            .radio
+            .prepare_ap(&self.shared, reservation)
+            .map_err(station::mac_error)?;
+        Ok(Publication::Ap {
+            binding: self.binding,
+            grant,
+            mac,
+        })
+    }
+
     fn grant<I: ProfileSource, R: PolicyProvider>(
         &self,
         authorities: &mut Authorities<'_, '_, '_, I, R>,
@@ -279,6 +297,24 @@ impl<C: Borrow<Grant>, T> GroupLink<'_, C, T> {
             return Err(dispatch::Error::STALE.into());
         }
         Ok(peer)
+    }
+
+    #[inline(never)]
+    fn prepare<I: ProfileSource, R: PolicyProvider>(
+        &self,
+        authorities: &mut Authorities<'_, '_, '_, I, R>,
+        reservation: mac::Reservation<mac::GroupSource>,
+    ) -> core::result::Result<Publication, Failure> {
+        let grant = self.grant(authorities)?;
+        let mac = authorities
+            .radio
+            .prepare_group(&self.shared, reservation)
+            .map_err(station::mac_error)?;
+        Ok(Publication::Group {
+            binding: self.binding,
+            grant,
+            mac,
+        })
     }
 
     fn grant<I: ProfileSource, R: PolicyProvider>(
@@ -455,30 +491,8 @@ impl<S: KeyAuthority, A: KeyAuthority, C: Borrow<Grant>, T> Link<'_, S, A, C, T>
                     .gate()
                     .prepare(&link.shared, reservation.station()?)?,
             )),
-            Self::Ap(link) => {
-                let grant = link.grant(authorities)?;
-                let mac = authorities
-                    .radio
-                    .prepare_ap(&link.shared, reservation.ap()?)
-                    .map_err(station::mac_error)?;
-                Ok(Publication::Ap {
-                    binding: link.binding,
-                    grant,
-                    mac,
-                })
-            }
-            Self::Group(link) => {
-                let grant = link.grant(authorities)?;
-                let mac = authorities
-                    .radio
-                    .prepare_group(&link.shared, reservation.group()?)
-                    .map_err(station::mac_error)?;
-                Ok(Publication::Group {
-                    binding: link.binding,
-                    grant,
-                    mac,
-                })
-            }
+            Self::Ap(link) => link.prepare(authorities, reservation.ap()?),
+            Self::Group(link) => link.prepare(authorities, reservation.group()?),
         }
     }
 
@@ -525,7 +539,7 @@ impl<S: KeyAuthority, A: KeyAuthority, C: Borrow<Grant>, T> Link<'_, S, A, C, T>
                 }
                 authorities
                     .radio
-                    .arm_group(&link.shared, *mac)
+                    .arm_group(&link.shared, mac)
                     .map_err(station::mac_error)?;
             }
             _ => return Err(dispatch::Error::STALE.into()),

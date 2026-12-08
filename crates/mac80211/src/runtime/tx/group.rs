@@ -212,9 +212,9 @@ where
     pub fn arm_group<K: KeyAuthority, C, T>(
         &mut self,
         link: &Link<'_, K, C, T>,
-        publication: Publication<GroupSource>,
+        publication: &Publication<GroupSource>,
     ) -> Result<(), Error> {
-        if self.prepare_group(link, publication.reservation)? != publication {
+        if self.prepare_group(link, publication.reservation)? != *publication {
             return Err(Error::Stale);
         }
         self.scheduler

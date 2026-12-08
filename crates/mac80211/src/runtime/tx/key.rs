@@ -52,6 +52,7 @@ impl<M> KeyAuthority for Keys<M> {
 }
 
 /// Retain the actual key authority in caller-owned stable storage.
+///
 /// Kernel callers need not move a full replay/crypto table through a
 /// bounded-stack registration or retirement. Every query is delegated to
 /// the original owner, not to an independently mutable epoch cache.

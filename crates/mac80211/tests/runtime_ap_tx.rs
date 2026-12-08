@@ -590,14 +590,14 @@ fn firmware_group_uses_self_link_and_original_gtk_through_terminal() -> Test {
         ..live
     };
     assert_eq!(
-        radio.arm_group(&unavailable, publication),
+        radio.arm_group(&unavailable, &publication),
         Err(Error::Protection)
     );
     let live = group::Link {
         selected: selected_key,
         ..unavailable
     };
-    check(radio.arm_group(&live, publication))?;
+    check(radio.arm_group(&live, &publication))?;
     check(radio.return_queue(q, 2))?;
     check(radio.close_group(&mut group))?;
     assert!(radio.retire_group(&mut group).is_err());
