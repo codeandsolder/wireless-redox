@@ -78,7 +78,7 @@ use super::{host_skb::HostSkb, wave7_datapath as wave, wireless_core};
 type Profile = wireless_cfg80211::inventory::Profile<'static>;
 type Policy = wireless_cfg80211::regulatory::Policy<'static>;
 type Authorities<'a, 'i, 'r> = wave::Authorities<'a, 'i, 'r, Profile, Policy>;
-type StationKeys = wireless_mac80211::rx_security::Keys<[u8; 16]>;
+type StationKeys = wave::ap_owner::Pairwise<super::crypto::Key>;
 type ApKeys = wave::ap_owner::Pairwise<super::crypto::Key>;
 type Link<'a> = wave::Link<'a, StationKeys, ApKeys, KBox<wireless_cfg80211::regulatory::Grant>, ()>;
 type Staged = wave::Staged<WaveProtocol>;
@@ -641,3 +641,58 @@ static GROUP_RETIRE: fn(
     &mut Option<GroupOwner>,
     &mut wireless_core::Radio<HostSkb>,
 ) -> DResult<()> = GroupOwner::retire;
+
+type StationOwner = wave::station_owner::Owner<super::crypto::Key>;
+type NativeStation = wireless_mac80211::mlme::Station;
+type Rf<'a> = wireless_cfg80211::regulatory::Owner<'a, Policy>;
+#[used]
+static STA_REGISTER: fn(
+    &mut wireless_core::Radio<HostSkb>,
+    &NativeStation,
+    wave::station_owner::Spec,
+    super::data_vdev::Binding,
+    &super::data_peer::Owner,
+    kernel::sync::Arc<super::netdev::TxStats>,
+) -> DResult<KBox<StationOwner>> = StationOwner::register;
+#[used]
+static STA_POPULATE: fn(
+    &mut StationOwner,
+    &mut wireless_core::Radio<HostSkb>,
+    &NativeStation,
+    bool,
+) -> DResult<()> = StationOwner::populate;
+#[used]
+static STA_BIND: fn(
+    &mut StationOwner,
+    &Registry<'_>,
+    &mut Rf<'_>,
+    &NativeStation,
+    wireless_cfg80211::regulatory::Ticket,
+    u64,
+) -> DResult<()> = StationOwner::bind;
+#[used]
+static STA_PROJECT: for<'a> fn(
+    &'a StationOwner,
+    &'a NativeStation,
+    &'a super::data_peer::Owner,
+    Option<wave::RawSequence>,
+) -> DResult<wave::StationLink<'a, StationKeys>> = StationOwner::link;
+#[used]
+static STA_KEYS: fn(
+    &mut StationOwner,
+) -> DResult<wireless_mac80211::rx_security::KeyTables<'_, super::crypto::Key>> =
+    StationOwner::key_tables;
+#[used]
+static STA_CLOSE: fn(&mut StationOwner, &mut wireless_core::Radio<HostSkb>) -> DResult<()> =
+    StationOwner::close;
+#[used]
+static STA_DRAIN: fn(
+    &StationOwner,
+    &mut wireless_core::Radio<HostSkb>,
+) -> DResult<Option<wireless_mac80211::runtime::tx::Packet<HostSkb>>> = StationOwner::drain;
+#[used]
+static STA_RETIRE: fn(
+    &mut StationOwner,
+    &mut wireless_core::Radio<HostSkb>,
+    &wave::status::Queue,
+) -> DResult<wave::station_owner::Retired<super::crypto::Key>> = StationOwner::retire;

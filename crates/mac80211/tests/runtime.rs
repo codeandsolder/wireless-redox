@@ -649,6 +649,7 @@ fn exact_link_queues_classify_control_and_drain_partial_registration() -> Test {
         vec![None; LINK_QUEUES],
     ))?;
     assert!(!queues.ready());
+    assert_eq!(queues.binding_route(), Err(Error::Admission));
     assert_eq!(
         queues.select(false, PriorityInput::Default, Wmm::default(), None),
         Err(Error::Admission)
@@ -656,6 +657,9 @@ fn exact_link_queues_classify_control_and_drain_partial_registration() -> Test {
     check(queues.populate(&mut radio, &peer, &sta))?;
     check(queues.populate(&mut radio, &peer, &sta))?;
     assert!(queues.ready());
+    let binding = check(queues.binding_route())?;
+    assert_eq!(binding.source(), queues.source());
+    assert!(queues.contains(binding));
     let voice = check(queues.select(false, PriorityInput::Dscp(46), Wmm::default(), None))?;
     assert_eq!(voice.traffic(), Traffic::Data(Tid::new(6).ok_or("tid")?));
     let control = check(queues.select(true, PriorityInput::Dscp(0), Wmm::default(), None))?;
@@ -677,6 +681,7 @@ fn exact_link_queues_classify_control_and_drain_partial_registration() -> Test {
     check(enqueue(&mut radio, &peer, &sta, control, packet(0x888e)))?;
     check(queues.close(&mut radio))?;
     assert!(!queues.contains(control));
+    assert_eq!(queues.binding_route(), Err(Error::Admission));
     assert!(queues.retire(&mut radio, &peer).is_err());
     let drained = check(queues.drain(&mut radio, &peer))?.ok_or("drained skb")?;
     assert_eq!(drained.retire().0[12..14], [0x88, 0x8e]);
@@ -712,6 +717,7 @@ fn exact_link_queues_classify_control_and_drain_partial_registration() -> Test {
     check(radio.retire_queue(&peer, freed.queue()))?;
     assert!(partial.populate(&mut radio, &peer, &sta).is_err());
     assert!(!partial.ready());
+    assert_eq!(partial.binding_route(), Err(Error::Admission));
     check(partial.close(&mut radio))?;
     check(partial.retire(&mut radio, &peer))?;
     check(radio.close(&peer))?;

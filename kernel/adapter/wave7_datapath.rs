@@ -18,10 +18,14 @@ pub(crate) mod producer;
 pub(crate) mod pump;
 #[path = "wave7_datapath/receive.rs"]
 pub(crate) mod receive;
+#[path = "wave7_datapath/station_owner.rs"]
+pub(crate) mod station_owner;
 #[path = "wave7_datapath/status.rs"]
 pub(crate) mod status;
 #[path = "wave7_datapath/terminal.rs"]
 pub(crate) mod terminal;
+#[path = "wave7_datapath/unicast.rs"]
+mod unicast;
 
 use core::borrow::Borrow;
 use kernel::{prelude::*, sync::Arc};

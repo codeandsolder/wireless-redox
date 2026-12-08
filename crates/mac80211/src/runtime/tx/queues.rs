@@ -218,6 +218,18 @@ impl<S: DerefMut<Target = [Option<Route<L>>]>, L: Copy + Eq> LinkQueues<S, L> {
             .ok_or(Error::Stale)
     }
 
+    /// One exact original route for binding the whole link to its RF owner.
+    /// This does not select or reserve a packet.
+    ///
+    /// # Errors
+    /// Partial or closed queue registration.
+    pub fn binding_route(&self) -> Result<Route<L>, Error> {
+        if !self.ready() {
+            return Err(Error::Admission);
+        }
+        self.routes.first().copied().flatten().ok_or(Error::Stale)
+    }
+
     /// Match an already selected exact queue and original link.
     #[must_use = "resolve only original live queue receipts"]
     pub fn contains(&self, route: Route<L>) -> bool {

@@ -7,7 +7,7 @@
 
 use super::{
     super::{data_peer, data_vdev, host_skb::HostSkb, netdev::TxStats, wireless_core},
-    ApLink, RawSequence, mac, status,
+    ApLink, RawSequence, mac, status, unicast,
 };
 use core::borrow::Borrow;
 use kernel::{prelude::*, sync::Arc};
@@ -18,26 +18,20 @@ use wireless_cfg80211::{
 };
 use wireless_mac80211::{
     ap::{lifecycle::LinkIdentity, port::Port, power_save::Station},
-    runtime::tx::{
-        key::KeyStorage,
-        queues::{LINK_QUEUES, LinkQueues},
-    },
-    rx_security::{Keys, Scope},
+    runtime::tx::queues::LinkQueues,
+    rx_security::Keys,
 };
 
-pub(crate) type Pairwise<M> = KeyStorage<KBox<Keys<M>>>;
+pub(crate) use super::unicast::Pairwise;
 type Peer<M> = mac::ap::Peer<Pairwise<M>>;
-type Routes = wireless_core::Arena<Option<mac::Route<mac::ApSource>>>;
-type Queues = LinkQueues<Routes, mac::ApSource>;
+type Queues = unicast::Queues<mac::ApSource>;
 
 /// One original AP association's TX/key owner. Not an interface or a
 /// second peer database. A disassociation may retain the physical peer
 /// but must retire this owner before registering the new association.
 #[must_use = "retain through the original queue, key and terminal drains"]
 pub(crate) struct Owner<M> {
-    peer: Option<Peer<M>>,
-    queues: Option<Queues>,
-    stats: Arc<TxStats>,
+    owners: unicast::Owners<Peer<M>, mac::ApSource>,
 }
 
 impl<M> Owner<M> {
@@ -53,37 +47,31 @@ impl<M> Owner<M> {
     ) -> DResult<KBox<Self>> {
         let slot = KBox::new_uninit(GFP_KERNEL)
             .map_err(|error| dispatch::Error::platform(Error::from(error).to_errno()))?;
-        let keys = Self::allocate_keys(spec.lifetime)?;
+        let keys = unicast::pairwise(spec.lifetime)?;
         let peer = radio.register_ap(ap, spec, keys).map_err(mac_error)?;
         Ok(slot.write(Self {
-            peer: Some(peer),
-            queues: None,
-            stats,
+            owners: unicast::Owners::new(peer, stats),
         }))
     }
 
-    #[inline(never)]
-    fn allocate_keys(lifetime: core::num::NonZeroU64) -> DResult<Pairwise<M>> {
-        let slot = KBox::new_uninit(GFP_KERNEL)
-            .map_err(|error| dispatch::Error::platform(Error::from(error).to_errno()))?;
-        Ok(KeyStorage::new(slot.write(Keys::new(
-            Scope::Pairwise { peer: lifetime },
-            false,
-        ))))
-    }
-
     pub(crate) fn peer(&self) -> DResult<&Peer<M>> {
-        self.peer.as_ref().ok_or(dispatch::Error::STALE)
+        self.owners.peer()
     }
 
     /// The original key table, including its material and replay authority.
     /// Do not lease or mutate it independently of the real control gate.
     pub(crate) fn keys_mut(&mut self) -> DResult<&mut Keys<M>> {
-        Ok(&mut **self.peer.as_mut().ok_or(dispatch::Error::STALE)?.keys_mut())
+        Ok(&mut **self
+            .owners
+            .peer
+            .as_mut()
+            .ok_or(dispatch::Error::STALE)?
+            .keys_mut())
     }
 
     pub(crate) fn select_key(&mut self, index: Option<u8>) -> DResult<()> {
-        self.peer
+        self.owners
+            .peer
             .as_mut()
             .ok_or(dispatch::Error::STALE)?
             .select_key(index)
@@ -102,7 +90,7 @@ impl<M> Owner<M> {
         identity: LinkIdentity,
         qos: bool,
     ) -> DResult<()> {
-        let peer = self.peer.as_ref().ok_or(dispatch::Error::STALE)?;
+        let peer = self.owners.peer.as_ref().ok_or(dispatch::Error::STALE)?;
         let link = mac::ap::Link {
             ap,
             peer,
@@ -110,30 +98,20 @@ impl<M> Owner<M> {
             power_save: station,
             identity,
         };
-        if self.queues.is_none() {
-            let storage =
-                wireless_core::Arena::allocate(if qos { LINK_QUEUES } else { 2 }, || None)
-                    .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
-            self.queues = Some(LinkQueues::new_ap(&link, qos, storage).map_err(mac_error)?);
-        }
-        let queues = self.queues.as_mut().ok_or(dispatch::Error::STALE)?;
-        if queues.qos() != qos {
-            return Err(dispatch::Error::STALE);
-        }
+        let queues = unicast::queues(&mut self.owners.queues, qos, |storage| {
+            LinkQueues::new_ap(&link, qos, storage)
+        })?;
         queues.populate_ap(radio, &link).map_err(mac_error)
     }
 
     pub(crate) fn queues(&self) -> DResult<&Queues> {
-        self.queues
-            .as_ref()
-            .filter(|queues| queues.ready())
-            .ok_or(dispatch::Error::BUSY)
+        self.owners.queues()
     }
 
     /// Resolve the original queue, never a firmware peer number. The
     /// frontend separately obtains the original live Port from ApPeer.
     pub(crate) fn contains(&self, route: mac::Route<mac::ApSource>) -> bool {
-        self.queues().is_ok_and(|queues| queues.contains(route))
+        self.owners.contains(route)
     }
 
     /// Project the original owners into the common physical producer.
@@ -177,18 +155,16 @@ impl<M> Owner<M> {
     /// the noncopyable terminal; no current port permission is required.
     pub(crate) fn stats(&self, route: mac::Route<mac::Source>) -> Option<&TxStats> {
         let route = route.ap().ok()?;
-        let peer = self.peer.as_ref()?;
-        let queues = self.queues.as_ref()?;
-        (route.owner() == peer.owner() && route.source() == queues.source()).then_some(&*self.stats)
+        self.owners.stats(self.owners.peer.as_ref()?.owner(), route)
     }
 
     /// Seal original scheduler admission. Control closes the sole Port
     /// before this call, and independently joins the physical peer.
     pub(crate) fn close(&mut self, radio: &mut wireless_core::Radio<HostSkb>) -> DResult<()> {
-        if let Some(peer) = self.peer.as_mut() {
+        if let Some(peer) = self.owners.peer.as_mut() {
             radio.close_ap(peer).map_err(mac_error)?;
         }
-        if let Some(queues) = self.queues.as_mut() {
+        if let Some(queues) = self.owners.queues.as_mut() {
             queues.close(radio).map_err(mac_error)?;
         }
         Ok(())
@@ -201,7 +177,7 @@ impl<M> Owner<M> {
         &self,
         radio: &mut wireless_core::Radio<HostSkb>,
     ) -> DResult<Option<mac::Packet<HostSkb>>> {
-        let Some(queues) = self.queues.as_ref() else {
+        let Some(queues) = self.owners.queues.as_ref() else {
             return Ok(None);
         };
         queues.drain_ap(radio, self.peer()?).map_err(mac_error)
@@ -216,15 +192,15 @@ impl<M> Owner<M> {
         radio: &mut wireless_core::Radio<HostSkb>,
         statuses: &status::Queue,
     ) -> DResult<KBox<Keys<M>>> {
-        let peer = self.peer.as_ref().ok_or(dispatch::Error::STALE)?;
+        let peer = self.owners.peer.as_ref().ok_or(dispatch::Error::STALE)?;
         if statuses.owns_peer(peer.owner()) {
             return Err(dispatch::Error::BUSY);
         }
-        if let Some(queues) = self.queues.as_mut() {
+        if let Some(queues) = self.owners.queues.as_mut() {
             queues.retire_ap(radio, peer).map_err(mac_error)?;
         }
-        let keys = radio.retire_ap(&mut self.peer).map_err(mac_error)?;
-        self.queues = None;
+        let keys = radio.retire_ap(&mut self.owners.peer).map_err(mac_error)?;
+        self.owners.queues = None;
         Ok(keys.into_storage())
     }
 }
