@@ -478,3 +478,50 @@ host HIF busy bit zero (ROM 0x83247c), enabled host interrupts
 firmware-derived predicates; they do not justify substituting a
 sampled idle bit for a producer/publication barrier. Evidence is
 retained in rom-publication, including raw capture and disassembly.
+
+### MCU-stream marker and completed RX prefix (2026-12-08)
+
+Disassembly of unified command 0x16 at e00508f6 shows that a four-byte
+header with no TLV returns success before dispatch. The generic result
+producer e002ef1c calls e00850e6 with type 6, argument zero, exactly
+like the scan-done producer. Both follow the same PSE enqueue path.
+This makes a zero-TLV command an ordered marker on the MCU publication
+stream after autonomous scan cleanup, rather than a guessed delay or
+the stop command's earlier ACK.
+
+A real stock-driver diagnostic on Wyse issued that exact four-byte
+zero payload at idle, after natural scan 0x91, after canceled scan 0x92,
+and after subsequent scan 0x93. All four commands returned status zero,
+with their distinct matching ACK sequences 15, 2, 5 and 7. Measured
+command-to-ACK intervals were 6.343, 6.208, 1.986 and 6.202 ms; these
+are observed intervals, not a timeout or retirement criterion.
+All eight scan/control commands received status zero; natural scans
+produced DONE 0x91 and 0x93, with no DONE for the canceled scan.
+
+The additional capture at mt7925_queue_rx_skb recorded all 34 RX
+packets without loss: 18 type-7 flag-0 MCU events and 16 type-7 flag-1
+firmware-forwarded MAC frames, all on the stock MCU queue (queue 1).
+No scan frame followed its corresponding marker in this experiment.
+The native worker now issues the marker once for the exact retained
+ticket after its guarded cleanup observation, using the existing
+serialized command session and matching response validation.
+It retains a separate platform publication qualification for other
+RX paths. These observations do not establish an unconditional
+cross-stream or per-WCID fence, and native RF is not enabled by them.
+
+The host RX drain now snapshots the contiguous DDONE descriptor prefix
+rather than the number of posted buffers, validates geometry without
+taking ownership, and waits for the terminal frame boundary. Subsequent
+arrivals do not extend the snapshot. Invalid descriptor geometry retains
+all owners for fault retirement. Regression tests exercise actual wrap
+on the 1536-entry ring, later arrivals, ownership and invalid lengths.
+
+The ordinary MAC parser and adapter also now accept genuine Connac3
+NormalMcu frames as well as Normal and the software-frame override,
+while command events cannot enter MAC normalization. The normalization
+regression checks all fragment splits for all three wire encodings
+and rejects an ordinary type-7 event.
+
+Raw physical captures, diagnostic and BPF source, timestamp analysis,
+disassembly, and validation receipts are retained in scan-marker and
+rx-prefix evidence directories.
