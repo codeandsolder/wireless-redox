@@ -145,6 +145,7 @@ fn prospective_expiry_and_policy_replacement_cannot_commit() -> Result<(), Error
 
 fn pre_cac(owner: &mut Owner<'_, Policy<'_>>, target: ChannelDef) -> Result<(), Error> {
     let cac = owner.request(tx(target, Operation::Cac(PowerClass::Legacy), DAY), 1)?;
+    checkpoint(owner, 2, None)?;
     owner.cac_started(cac.ticket, 2)?;
     owner.cac_completed(cac.ticket, CacOutcome::Complete, 2 + u64::from(CAC))?;
     owner.release_after_drain(cac.ticket, None, 3 + u64::from(CAC))
@@ -176,6 +177,7 @@ fn prospective_dfs_requires_fresh_cac_and_actual_target_detector() -> Result<(),
     owner.prepare_retune(change, now)?;
     owner.commit_retune(change, now)?;
     assert_eq!(owner.validate(c.ticket, true, now), Err(Error::Dfs));
+    checkpoint(&mut owner, now, None)?;
     owner.monitor_started(c.ticket, now)?;
     assert_eq!(owner.validate(c.ticket, true, now), Ok(&c));
     owner.radar(c.ticket, now + 1)?;

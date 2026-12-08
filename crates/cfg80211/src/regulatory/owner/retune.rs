@@ -278,6 +278,7 @@ impl<P: PolicyProvider> Owner<'_, P> {
     }
 
     fn remove_targets(&mut self, change: Retuning) {
+        self.state.persistence_dirty = true;
         for slot in &mut *self.grants {
             if slot
                 .0

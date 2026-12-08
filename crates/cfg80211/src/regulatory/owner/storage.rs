@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Allocation-backed RF state and non-copy physical recovery history.
 
+use super::persistence::{ClockBounds, DfsCheckpoint, InstallationId, restore_records};
 use super::retune::Retuning;
 use super::{
-    DfsSlot, Error, GrantSlot, NetworkSlot, Owner, PolicyProvider, clear_availability,
+    DfsSlot, Error, GrantSlot, NetworkSlot, Owner, PolicyProvider, clear_timed_availability,
     ensure_dfs_slots, validate_policy,
 };
 use core::num::NonZeroU64;
@@ -13,6 +14,7 @@ pub(super) struct Identity {
     pub(super) radio: NonZeroU64,
     pub(super) serial: u64,
     pub(super) now: u64,
+    pub(super) installation: Option<InstallationId>,
 }
 
 #[derive(Debug)]
@@ -22,6 +24,8 @@ pub(super) struct State<P> {
     pub(super) policy_open: bool,
     pub(super) policy: P,
     pub(super) retune: Option<Retuning>,
+    pub(super) pending_checkpoint: Option<DfsCheckpoint>,
+    pub(super) persistence_dirty: bool,
 }
 
 /// The original physical radio history, retained independently of its
@@ -47,6 +51,7 @@ impl<D: AsRef<[DfsSlot]>> History<D> {
                 radio,
                 serial: 0,
                 now,
+                installation: None,
             },
             dfs,
         })
@@ -109,7 +114,7 @@ where
     N: AsRef<[NetworkSlot]> + AsMut<[NetworkSlot]>,
 {
     /// Start a fresh or recovered RF authority with all allocations owned.
-    /// Clear prior CAC credit but never discard retained NOP. The same
+    /// Clear timed CAC credit but retain ETSI installation credit and NOP. The same
     /// physical identity and serial sequence survive a firmware reset.
     /// # Errors
     /// Clock rollback, invalid policy, occupied or inadequate storage.
@@ -146,7 +151,7 @@ where
         }) {
             return Err((error, resources));
         }
-        clear_availability(resources.history.dfs.as_mut());
+        clear_timed_availability(resources.history.dfs.as_mut());
         let Resources {
             history,
             policy,
@@ -162,6 +167,8 @@ where
                 policy_open: true,
                 policy,
                 retune: None,
+                pending_checkpoint: None,
+                persistence_dirty: true,
             },
             dfs,
             grants,
@@ -193,6 +200,7 @@ where
     pub fn into_resources(self) -> Result<Resources<P, D, G, N>, Self> {
         if !self.state.closed
             || self.state.retune.is_some()
+            || self.state.pending_checkpoint.is_some()
             || self.grants.as_ref().iter().any(|slot| slot.0.is_some())
             || self.networks.as_ref().iter().any(|slot| slot.0.is_some())
         {
@@ -211,6 +219,35 @@ where
 }
 
 impl<D: AsRef<[DfsSlot]> + AsMut<[DfsSlot]>> History<D> {
+    /// Restore a trusted, durably committed snapshot for the same installation.
+    /// A fresh radio incarnation and clock domain are mandatory after reboot.
+    /// The caller must distinguish first installation from missing/corrupt
+    /// history; this method never turns damaged data into an empty history.
+    /// # Errors
+    /// Malformed snapshot, installation mismatch, nonempty or inadequate storage.
+    /// Returns the original storage unchanged on failure.
+    pub fn restore(
+        radio: NonZeroU64,
+        installation: InstallationId,
+        now: u64,
+        clock: Option<ClockBounds>,
+        mut dfs: D,
+        bytes: &[u8],
+    ) -> Result<Self, (Error, D)> {
+        if let Err(error) = restore_records(installation, now, clock, dfs.as_mut(), bytes) {
+            return Err((error, dfs));
+        }
+        Ok(Self {
+            identity: Identity {
+                radio,
+                serial: 0,
+                now,
+                installation: Some(installation),
+            },
+            dfs,
+        })
+    }
+
     /// Move every assigned channel's DFS history into an empty replacement
     /// allocation, returning the original vacant storage. Only closed,
     /// drained authorities expose this history owner. No history is lost

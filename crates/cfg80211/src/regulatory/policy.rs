@@ -1017,9 +1017,18 @@ impl Policy<'_> {
                 {
                     return Err(Error::Evidence);
                 }
-                if local.cac_ms == 0 {
-                    local.cac_ms = 60_000;
-                }
+                let (first, second) = request.channel.segments();
+                let weather = |range: super::geometry::SpectralRange| {
+                    range.low < 5_650_000 && range.high > 5_600_000
+                };
+                let minimum = if self.dfs_region == DfsRegion::Etsi
+                    && (weather(first) || second.is_some_and(weather))
+                {
+                    600_000
+                } else {
+                    60_000
+                };
+                local.cac_ms = local.cac_ms.max(minimum);
                 resolved.admission.dfs_region = self.dfs_region;
                 resolved.dfs_mask |= 1 << index;
             }

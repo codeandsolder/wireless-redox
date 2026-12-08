@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use core::num::NonZeroU64;
 use wireless_cfg80211::regulatory::{
-    Afc, Authority, CacOutcome, ChannelDef, Classes, DfsRegion, DfsRegions, DfsSlot, DfsState,
-    Edca, Environment, Error, GrantSlot, History, Limits, NetworkEvidence, NetworkSlot, Operation,
-    OwnedPolicy, Phy, Policy, PolicyProvider, PowerClass, PowerEvidence, RadioChannel,
-    RadioFeatures, Request, Resources, Restrictions, Rule, Source, Width, Wmm,
+    Afc, Authority, CacOutcome, ChannelDef, Classes, ClockBounds, DfsRegion, DfsRegions, DfsSlot,
+    DfsState, Edca, Environment, Error, GrantSlot, History, InstallationId, Limits,
+    NetworkEvidence, NetworkSlot, Operation, OwnedPolicy, Phy, Policy, PolicyProvider, PowerClass,
+    PowerEvidence, RadioChannel, RadioFeatures, Request, Resources, Restrictions, Rule, Source,
+    Width, Wmm,
 };
 use wireless_ieee80211::channel::{Band, Channel};
 
@@ -30,6 +31,22 @@ where
         0,
     )
     .map_err(|(error, _)| error)
+}
+
+fn installation() -> Result<InstallationId, Error> {
+    InstallationId::new([1; 16]).ok_or(Error::Evidence)
+}
+
+fn checkpoint<P: PolicyProvider>(
+    owner: &mut wireless_cfg80211::regulatory::Owner<'_, P>,
+    now: u64,
+    clock: Option<ClockBounds>,
+) -> Result<Vec<u8>, Error> {
+    let mut bytes = vec![0; owner.dfs_checkpoint_capacity()];
+    let snapshot = owner.begin_dfs_checkpoint(installation()?, now, clock, &mut bytes)?;
+    bytes.truncate(snapshot.encoded_len());
+    owner.confirm_dfs_checkpoint(snapshot)?;
+    Ok(bytes)
 }
 
 const DAY: u64 = 86_400_000;
@@ -518,6 +535,8 @@ fn dfs_cac_requires_real_start_and_monitor_handoff() -> Result<(), Error> {
         owner.cac_completed(first.ticket, CacOutcome::Continuous, 100),
         Err(Error::Stale)
     );
+    assert_eq!(owner.cac_started(first.ticket, 100), Err(Error::Dfs));
+    checkpoint(&mut owner, 100, None)?;
     owner.cac_started(first.ticket, 100)?;
     assert_eq!(
         owner.cac_completed(first.ticket, CacOutcome::Continuous, u64::from(CAC)),
@@ -529,6 +548,7 @@ fn dfs_cac_requires_real_start_and_monitor_handoff() -> Result<(), Error> {
     );
     owner.release_after_drain(first.ticket, None, 61_000)?;
     let second = owner.request(cac, 61_000)?;
+    checkpoint(&mut owner, 62_000, None)?;
     owner.cac_started(second.ticket, 62_000)?;
     owner.cac_completed(second.ticket, CacOutcome::Continuous, 122_000)?;
     assert_eq!(
@@ -537,6 +557,7 @@ fn dfs_cac_requires_real_start_and_monitor_handoff() -> Result<(), Error> {
     );
     let ap = owner.request(initiate, 125_000)?;
     assert_eq!(owner.validate(ap.ticket, true, 125_000), Err(Error::Dfs));
+    checkpoint(&mut owner, 125_000, None)?;
     owner.monitor_started(ap.ticket, 125_000)?;
     owner.release_after_drain(second.ticket, Some(125_000), 125_001)?;
     assert_eq!(owner.validate(ap.ticket, true, 126_000)?.ticket, ap.ticket);
@@ -549,8 +570,18 @@ fn dfs_cac_requires_real_start_and_monitor_handoff() -> Result<(), Error> {
         }
     );
     owner.release_after_drain(ap.ticket, None, 126_101)?;
-    assert_eq!(owner.request(cac, 126_102), Err(Error::Dfs));
-    assert!(owner.request(cac, 126_100 + NOP).is_ok());
+    assert_eq!(owner.request(initiate, 126_102), Err(Error::Dfs));
+    let end = 126_100 + NOP;
+    let next = owner.request(cac, end - u64::from(CAC))?;
+    checkpoint(&mut owner, end - u64::from(CAC), None)?;
+    owner.cac_started(next.ticket, end - u64::from(CAC))?;
+    assert_eq!(
+        owner.validate(next.ticket, true, end - 1),
+        Err(Error::Prohibited)
+    );
+    owner.cac_completed(next.ticket, CacOutcome::Complete, end)?;
+    owner.release_after_drain(next.ticket, None, end)?;
+    assert!(owner.request(initiate, end).is_ok());
     Ok(())
 }
 
@@ -571,6 +602,7 @@ fn radar_history_survives_replacement_and_recovery() -> Result<(), Error> {
         DAY,
     );
     let cac = owner.request(request, 0)?;
+    checkpoint(&mut owner, 1, None)?;
     owner.cac_started(cac.ticket, 1)?;
     owner.close(2)?;
     owner.radar(cac.ticket, 3)?;
@@ -589,7 +621,17 @@ fn radar_history_survives_replacement_and_recovery() -> Result<(), Error> {
         recovered.dfs_state(shifted[0].channel, 5)?,
         DfsState::NonOccupancy { until_ms: 3 + NOP }
     );
-    assert_eq!(recovered.request(shifted_request, 5), Err(Error::Dfs));
+    assert_eq!(
+        recovered.request(
+            tx(
+                def(Band::Ghz5, 53)?,
+                Operation::Initiate(PowerClass::Legacy),
+                DAY
+            ),
+            5
+        ),
+        Err(Error::Dfs)
+    );
     assert_eq!(recovered.radar(cac.ticket, 5), Err(Error::Stale));
     recovered
         .replace_policy(
@@ -820,6 +862,7 @@ fn dfs_slots_can_be_reclaimed_only_after_nop_and_producer_drain() -> Result<(), 
     let g = owner.request(request, 0)?;
     assert_eq!(g.admission.cac_ms, CAC);
     assert_eq!(g.admission.dfs_region, DfsRegion::Etsi);
+    checkpoint(&mut owner, 1, None)?;
     owner.cac_started(g.ticket, 1)?;
     assert!(matches!(
         owner.replace_policy(replacement, 2),
@@ -947,6 +990,7 @@ fn recovery_resizes_history_without_dropping_radar_or_identity() -> Result<(), E
         ),
         1,
     )?;
+    checkpoint(&mut rf.owner(), 2, None)?;
     rf.owner().cac_started(cac.ticket, 2)?;
     rf.owner().close(3)?;
     rf.owner().radar(cac.ticket, 4)?;
@@ -999,7 +1043,17 @@ fn recovery_resizes_history_without_dropping_radar_or_identity() -> Result<(), E
         recovered.owner().dfs_state(channel, 6)?,
         DfsState::NonOccupancy { until_ms: 4 + NOP }
     );
-    assert_eq!(recovered.owner().request(request, 6), Err(Error::Dfs));
+    assert_eq!(
+        recovered.owner().request(
+            tx(
+                def(Band::Ghz5, 53)?,
+                Operation::Initiate(PowerClass::Legacy),
+                DAY
+            ),
+            6
+        ),
+        Err(Error::Dfs)
+    );
     assert_eq!(recovered.owner().radar(cac.ticket, 7), Err(Error::Stale));
     let next = recovered.owner().request(request, 4 + NOP)?;
     assert_eq!(next.context.id.radio(), cac.context.id.radio());
@@ -1064,6 +1118,8 @@ fn failed_policy_install_returns_allocations_and_preserves_history() -> Result<(
     Ok(())
 }
 
+#[path = "regulatory/dfs_persistence.rs"]
+mod dfs_persistence;
 #[path = "regulatory/retune.rs"]
 mod retune;
 

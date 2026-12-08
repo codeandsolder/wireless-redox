@@ -9,8 +9,9 @@ mod policy;
 
 pub use geometry::{ChannelDef, Error, SpectralRange, Subchannel, Width, valid_puncturing};
 pub use owner::{
-    Authority, CacOutcome, Context, ContextId, DfsSlot, DfsState, Grant, GrantSlot, History,
-    NetworkGrant, NetworkSlot, Owner, Resources, RetuneId, StartError, Ticket,
+    Authority, CacOutcome, ClockBounds, Context, ContextId, DfsCheckpoint, DfsSlot, DfsState,
+    Grant, GrantSlot, History, InstallationId, NetworkGrant, NetworkSlot, Owner, Resources,
+    RetuneId, StartError, Ticket,
 };
 pub use policy::{
     Admission, Afc, Classes, DfsRegion, DfsRegions, Edca, Environment, Limits, NetworkEvidence,
