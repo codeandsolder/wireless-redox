@@ -100,7 +100,7 @@ const fn rule(start_khz: u32, end_khz: u32, max_bw_khz: u32) -> Rule {
 const fn policy<'a>(channels: &'a [RadioChannel], rules: &'a [Rule]) -> Policy<'a> {
     Policy {
         channels,
-        kernel: Source::constraints(rules),
+        kernel: wireless_cfg80211::regulatory::HostDomain::Managed(Source::constraints(rules)),
         firmware: Source::constraints(rules),
         board: Source::constraints(rules),
         environment: Environment::Indoor,
@@ -288,7 +288,7 @@ fn independent_sources_and_partial_spectral_constraints() -> Result<(), Error> {
         },
     ];
     let p = Policy {
-        kernel: Source::constraints(&narrower),
+        kernel: wireless_cfg80211::regulatory::HostDomain::Managed(Source::constraints(&narrower)),
         ..policy(&channels, &broad)
     };
     let dfs = [DfsSlot::empty(); 1];
@@ -314,7 +314,9 @@ fn independent_sources_and_partial_spectral_constraints() -> Result<(), Error> {
     owner
         .replace_policy(
             Policy {
-                kernel: Source::constraints(&gap),
+                kernel: wireless_cfg80211::regulatory::HostDomain::Managed(Source::constraints(
+                    &gap,
+                )),
                 ..p
             },
             1,
@@ -791,7 +793,7 @@ fn kernel_order_preserves_overlapping_alternatives_and_adjacent_rules() -> Resul
     let kernel = [main, channel14];
     let broad = [rule(2_400_000, 2_494_000, 40_000)];
     let p = Policy {
-        kernel: Source::ordered(&kernel),
+        kernel: wireless_cfg80211::regulatory::HostDomain::Managed(Source::ordered(&kernel)),
         ..policy(&channels, &broad)
     };
     let dfs = [DfsSlot::empty(); 2];
@@ -817,7 +819,9 @@ fn kernel_order_preserves_overlapping_alternatives_and_adjacent_rules() -> Resul
     owner
         .replace_policy(
             Policy {
-                kernel: Source::ordered(&adjacent),
+                kernel: wireless_cfg80211::regulatory::HostDomain::Managed(Source::ordered(
+                    &adjacent,
+                )),
                 ..p
             },
             2,
@@ -829,7 +833,9 @@ fn kernel_order_preserves_overlapping_alternatives_and_adjacent_rules() -> Resul
     owner
         .replace_policy(
             Policy {
-                kernel: Source::constraints(&kernel),
+                kernel: wireless_cfg80211::regulatory::HostDomain::Managed(Source::constraints(
+                    &kernel,
+                )),
                 ..p
             },
             5,
@@ -1081,14 +1087,29 @@ fn failed_policy_install_returns_allocations_and_preserves_history() -> Result<(
         1,
     )?;
     let replacement = owned_policy(&[], &[rule(5_150_000, 5_250_000, 80_000)])?;
-    let replacement_ptr = replacement.policy().kernel.rules.as_ptr();
+    let replacement_ptr = replacement
+        .policy()
+        .kernel
+        .source()
+        .ok_or(Error::Policy)?
+        .rules
+        .as_ptr();
     let (error, rejected) = rf
         .owner()
         .replace_policy(replacement, 2)
         .err()
         .ok_or(Error::Policy)?;
     assert_eq!(error, Error::Policy);
-    assert_eq!(rejected.policy().kernel.rules.as_ptr(), replacement_ptr);
+    assert_eq!(
+        rejected
+            .policy()
+            .kernel
+            .source()
+            .ok_or(Error::Policy)?
+            .rules
+            .as_ptr(),
+        replacement_ptr
+    );
     assert_eq!(
         rf.owner().validate(original.ticket, true, 2),
         Err(Error::Stale)
@@ -1100,10 +1121,23 @@ fn failed_policy_install_returns_allocations_and_preserves_history() -> Result<(
     let (error, mut resources) = Authority::start(resources, 5).err().ok_or(Error::Policy)?;
     assert_eq!(error, Error::Policy);
     assert_eq!(
-        resources.policy.policy().kernel.rules.as_ptr(),
+        resources
+            .policy
+            .policy()
+            .kernel
+            .source()
+            .ok_or(Error::Policy)?
+            .rules
+            .as_ptr(),
         replacement_ptr
     );
-    let old_ptr = old.policy().kernel.rules.as_ptr();
+    let old_ptr = old
+        .policy()
+        .kernel
+        .source()
+        .ok_or(Error::Policy)?
+        .rules
+        .as_ptr();
     resources.policy = old;
     let mut recovered = Authority::start(resources, 6).map_err(|(error, _)| error)?;
     let replacement = owned_policy(
@@ -1114,7 +1148,15 @@ fn failed_policy_install_returns_allocations_and_preserves_history() -> Result<(
         .owner()
         .replace_policy(replacement, 7)
         .map_err(|(error, _)| error)?;
-    assert_eq!(old.policy().kernel.rules.as_ptr(), old_ptr);
+    assert_eq!(
+        old.policy()
+            .kernel
+            .source()
+            .ok_or(Error::Policy)?
+            .rules
+            .as_ptr(),
+        old_ptr
+    );
     Ok(())
 }
 
@@ -1152,7 +1194,9 @@ fn owned_policy_preserves_independent_source_semantics_after_input_drops() -> Re
         let board = [broad];
         OwnedPolicy::try_copy(
             Policy {
-                kernel: Source::ordered(&kernel),
+                kernel: wireless_cfg80211::regulatory::HostDomain::Managed(Source::ordered(
+                    &kernel,
+                )),
                 firmware: Source::constraints(&firmware),
                 ..policy(&channels, &board)
             },
@@ -1187,5 +1231,149 @@ fn owned_policy_preserves_independent_source_semantics_after_input_drops() -> Re
     assert_eq!(owner.validate(grant.ticket, true, 1), Err(Error::Stale));
     owner.release_after_drain(grant.ticket, None, 2)?;
     assert_eq!(owner.request(request, 2), Err(Error::Prohibited));
+    Ok(())
+}
+
+#[test]
+fn released_generic_regdb_ceiling_preserves_client_use_without_granting_another_class()
+-> Result<(), Box<dyn std::error::Error>> {
+    use wireless_cfg80211::regulatory::regdb::Database;
+    let check = |e| format!("{e:?}");
+    let db = Database::parse(include_bytes!("regdb-fixtures/regulatory-2026.09.03.db"))
+        .map_err(check)?;
+    let country = db.country(*b"US").map_err(check)?.ok_or("US")?;
+    let kernel = country
+        .rules()
+        .map(|r| r.and_then(wireless_cfg80211::regulatory::regdb::Record::policy_rule))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(check)?;
+    let channel = ch(Band::Ghz6, 1);
+    let channels = [entry(channel)];
+    // Independent class-specific limits in this test, not a claim about
+    // any particular board's real certification or firmware capability.
+    let firmware = [Rule {
+        classes: Classes::one(PowerClass::Vlp),
+        ..rule(5_925_000, 7_125_000, 320_000)
+    }];
+    let board = [rule(5_925_000, 7_125_000, 320_000)];
+    let p = Policy {
+        kernel: wireless_cfg80211::regulatory::HostDomain::Managed(Source::ordered(&kernel)),
+        firmware: Source::constraints(&firmware),
+        board: Source::constraints(&board),
+        ..policy(&channels, &board)
+    };
+    let mut authority = authority(
+        p,
+        [DfsSlot::empty(); 1],
+        [GrantSlot::empty(); 2],
+        [NetworkSlot::empty(); 2],
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let mut owner = authority.owner();
+    let channel = def(Band::Ghz6, 1).map_err(|e| format!("{e:?}"))?;
+    let evidence = NetworkEvidence {
+        bssid: [2, 0, 0, 0, 0, 1],
+        channel,
+        class: PowerClass::Vlp,
+        limits: Limits {
+            eirp_mbm: Some(2000),
+            ..Limits::default()
+        },
+        expires_ms: 100,
+    };
+    // Original US v20 rule: NO_IR, NO_OUTDOOR, 12 dBm EIRP.
+    // NO_IR does not prohibit an independently authorized client.
+    assert_eq!(
+        owner.request(tx(channel, Operation::Initiate(PowerClass::Vlp), 100), 0),
+        Err(Error::Prohibited)
+    );
+    let network = owner
+        .authorize_network(evidence, 1)
+        .map_err(|e| format!("{e:?}"))?;
+    let grant = owner
+        .request(tx(channel, Operation::Client(network), 100), 2)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(grant.admission.conducted_mbm, Some(600));
+    let other = owner
+        .authorize_network(
+            NetworkEvidence {
+                class: PowerClass::Standard,
+                ..evidence
+            },
+            3,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        owner.request(tx(channel, Operation::Client(other), 100), 4),
+        Err(Error::Prohibited)
+    );
+    Ok(())
+}
+
+#[test]
+fn self_managed_radio_uses_actual_firmware_domain_not_global_world() -> Result<(), Error> {
+    use wireless_cfg80211::regulatory::HostDomain;
+    let channels = [entry(ch(Band::Ghz6, 1))];
+    let world = [rule(2_402_000, 2_472_000, 40_000)];
+    let firmware = [Rule {
+        classes: Classes::one(PowerClass::Lpi),
+        limits: Limits {
+            eirp_mbm: Some(2300),
+            ..Limits::default()
+        },
+        ..rule(5_945_000, 6_425_000, 320_000)
+    }];
+    let board = [rule(5_945_000, 6_425_000, 320_000)];
+    let managed = Policy {
+        kernel: HostDomain::Managed(Source::ordered(&world)),
+        firmware: Source::ordered(&firmware),
+        board: Source::constraints(&board),
+        ..policy(&channels, &board)
+    };
+    let request = tx(
+        def(Band::Ghz6, 1)?,
+        Operation::Initiate(PowerClass::Lpi),
+        100,
+    );
+    let mut managed_owner = authority(managed, [DfsSlot::empty(); 1], [GrantSlot::empty(); 1], [])?;
+    assert_eq!(
+        managed_owner.owner().request(request, 0),
+        Err(Error::Prohibited)
+    );
+
+    let actual = Policy {
+        kernel: HostDomain::SelfManaged,
+        ..managed
+    };
+    let copy = OwnedPolicy::try_copy(
+        actual,
+        |rows| Ok::<_, Error>(rows.to_vec()),
+        |rows| Ok(rows.to_vec()),
+    )?;
+    assert!(matches!(copy.policy().kernel, HostDomain::SelfManaged));
+    let mut self_managed = authority(copy, [DfsSlot::empty(); 1], [GrantSlot::empty(); 1], [])?;
+    let grant = self_managed.owner().request(request, 0)?;
+    assert_eq!(grant.admission.conducted_mbm, Some(1700));
+
+    // Delegation never substitutes for the actual firmware or board.
+    for missing in [
+        Policy {
+            firmware: Source::ordered(&[]),
+            ..actual
+        },
+        Policy {
+            board: Source::constraints(&[]),
+            ..actual
+        },
+        Policy {
+            kernel: HostDomain::Managed(Source::ordered(&[])),
+            ..actual
+        },
+    ] {
+        assert!(matches!(
+            authority(missing, [DfsSlot::empty(); 1], [GrantSlot::empty(); 1], []),
+            Err(Error::Policy)
+        ));
+    }
     Ok(())
 }

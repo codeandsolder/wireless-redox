@@ -115,6 +115,12 @@ impl<F: Frontend> State<F> {
         }
         // Private assembly has never published anything.
         self.pending = None;
+        // Failure or cancellation before retention owns only private
+        // resources. Unwind them normally, without powered register access
+        // or a fabricated physical DMA fence.
+        if self.group.as_ref().is_some_and(|group| group.is_private()) {
+            self.group = None;
+        }
         if let Some(group) = self.group.as_mut() {
             loop {
                 match group.advance() {

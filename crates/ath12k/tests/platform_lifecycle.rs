@@ -57,13 +57,27 @@ impl Ops for Backend {
         })
     }
 
+    fn join_producers(&mut self) -> Result<(), Self::Error> {
+        self.record(Progress::Group {
+            phase: Phase::JoinProducers,
+        })
+    }
+
+    fn join_group_callbacks(&mut self) -> Result<(), Self::Error> {
+        self.record(Progress::Group {
+            phase: Phase::JoinGroupCallbacks,
+        })
+    }
+
     fn drain_group(&mut self, proof: &DevicesDrained<'_>) -> Result<(), Self::Error> {
         assert_eq!(
             proof.quiesced().contains(A),
             !proof.quiesced().contains(OLD)
         );
         assert!(proof.quiesced().contains(B));
-        self.record(Progress::Group)
+        self.record(Progress::Group {
+            phase: Phase::DrainGroup,
+        })
     }
 
     fn release(&mut self, boot: BootIdentity, proof: &GroupDrained<'_>) -> Result<(), Self::Error> {
@@ -107,7 +121,10 @@ fn fail_then_pass(
     assert_eq!(ops.events.len(), count);
     assert_eq!(
         recovery.quiesced().is_some(),
-        !matches!(phase, Phase::Shutdown(_))
+        !matches!(
+            phase,
+            Phase::Shutdown(_) | Phase::JoinProducers | Phase::JoinGroupCallbacks
+        )
     );
     assert_eq!(
         recovery.devices_drained().is_some(),
@@ -129,19 +146,32 @@ fn every_group_barrier_covers_all_producers_and_failure_is_retryable() -> Result
     let stages = [
         Phase::Shutdown(Shutdown::CloseAdmission),
         Phase::Shutdown(Shutdown::MaskInterrupts),
+        Phase::JoinProducers,
         Phase::Shutdown(Shutdown::JoinCallbacks),
+        Phase::JoinGroupCallbacks,
+        Phase::Shutdown(Shutdown::HaltPoweredDma),
         Phase::Shutdown(Shutdown::StopFirmware),
         Phase::Shutdown(Shutdown::StopDma),
         Phase::DrainOwners,
     ];
     for phase in stages {
+        if matches!(phase, Phase::JoinProducers | Phase::JoinGroupCallbacks) {
+            fail_then_pass(&mut recovery, &mut ops, Progress::Group { phase })?;
+            continue;
+        }
         for boot in [A, B] {
             fail_then_pass(&mut recovery, &mut ops, Progress::Device { boot, phase })?;
         }
     }
     assert_eq!(recovery.phase(), Phase::DrainGroup);
     assert!(recovery.restart().is_err());
-    fail_then_pass(&mut recovery, &mut ops, Progress::Group)?;
+    fail_then_pass(
+        &mut recovery,
+        &mut ops,
+        Progress::Group {
+            phase: Phase::DrainGroup,
+        },
+    )?;
     for boot in [A, B] {
         fail_then_pass(
             &mut recovery,
@@ -154,7 +184,7 @@ fn every_group_barrier_covers_all_producers_and_failure_is_retryable() -> Result
     }
     assert_eq!(recovery.phase(), Phase::Retired);
     assert_eq!(check(recovery.advance(&mut ops))?, None);
-    assert_eq!(ops.events.len(), 15);
+    assert_eq!(ops.events.len(), 19);
     let restart = check(recovery.restart())?;
     assert_eq!(restart.old(), &inventory);
     let mut next = [None; MAX_DEVICES];
@@ -266,6 +296,7 @@ mod bound {
         RetainShared,
         Local(Progress),
         Close,
+        JoinProducers,
         Join,
         Drain,
         Release,
@@ -340,6 +371,10 @@ mod bound {
 
         fn close(&mut self) -> Result<(), Self::Error> {
             record(&self.log, Event::Close)
+        }
+
+        fn join_producers(&mut self) -> Result<(), Self::Error> {
+            record(&self.log, Event::JoinProducers)
         }
 
         fn join(&mut self) -> Result<(), Self::Error> {
@@ -417,6 +452,10 @@ mod bound {
             assert_eq!(err, Some(expected_error));
             assert_eq!(log.borrow().events, expected[..index]);
             assert_eq!(
+                owner.is_private(),
+                matches!(failing, Event::Start(_, StartupStage::Preflight))
+            );
+            assert_eq!(
                 owner.start_once(&Admission::new()),
                 Err(StartupFailure::Consumed)
             );
@@ -427,12 +466,15 @@ mod bound {
         let mut owner = group(inv, &log)?;
         check(owner.start_once(&Admission::new()))?;
         assert_eq!(log.borrow().events, expected);
+        assert!(!owner.is_private());
         assert_eq!(
             owner.start_once(&Admission::new()),
             Err(StartupFailure::Consumed)
         );
         let mut never_started = group(inv, &log)?;
+        assert!(never_started.is_private());
         let _ = check(never_started.advance())?;
+        assert!(!never_started.is_private());
         assert_eq!(
             never_started.start_once(&Admission::new()),
             Err(StartupFailure::Consumed)
@@ -464,6 +506,10 @@ mod bound {
                 Err(StartupFailure::Admission(AdmissionError::Closed))
             );
             assert_eq!(log.borrow().events, expected[..=index]);
+            assert_eq!(
+                owner.is_private(),
+                matches!(event, Event::Start(_, StartupStage::Preflight))
+            );
             assert!(admission.drained());
             assert_eq!(owner.start_once(&admission), Err(StartupFailure::Consumed));
             while check(owner.advance())?.is_some() {}
@@ -478,6 +524,7 @@ mod bound {
             Err(StartupFailure::Admission(AdmissionError::Closed))
         );
         assert_eq!(log.borrow().events, []);
+        assert!(owner.is_private());
         assert!(admission.drained());
         Ok(())
     }
@@ -536,14 +583,13 @@ mod bound {
         let log = Log::default();
         let mut group = group(inventory, &log)?;
         let mut expected = vec![Event::Close];
-        for action in [
-            Shutdown::CloseAdmission,
-            Shutdown::MaskInterrupts,
-            Shutdown::JoinCallbacks,
-        ] {
+        for action in [Shutdown::CloseAdmission, Shutdown::MaskInterrupts] {
             expected.extend([A, B].map(|boot| local(boot, Phase::Shutdown(action))));
         }
+        expected.push(Event::JoinProducers);
+        expected.extend([A, B].map(|boot| local(boot, Phase::Shutdown(Shutdown::JoinCallbacks))));
         expected.push(Event::Join);
+        expected.extend([A, B].map(|boot| local(boot, Phase::Shutdown(Shutdown::HaltPoweredDma))));
         expected.extend([A, B].map(|boot| local(boot, Phase::Shutdown(Shutdown::StopFirmware))));
         expected.extend([A, B].map(|boot| local(boot, Phase::Shutdown(Shutdown::StopDma))));
         expected.extend([A, B].map(|boot| local(boot, Phase::DrainOwners)));
@@ -551,7 +597,9 @@ mod bound {
         expected.extend([A, B].map(|boot| local(boot, Phase::ReleaseResources)));
         for event in [
             Event::Close,
+            Event::JoinProducers,
             Event::Join,
+            local(B, Phase::Shutdown(Shutdown::HaltPoweredDma)),
             local(B, Phase::Shutdown(Shutdown::StopFirmware)),
             Event::Drain,
             Event::Release,
@@ -573,15 +621,35 @@ mod bound {
         }
         while check(group.advance())?.is_some() {}
         assert_eq!(group.phase(), Phase::Retired);
-        // Retrying shared join revisits the idempotent final local join;
-        // every other successful action is performed exactly once.
-        let mut actual = log.borrow().events.clone();
-        actual.dedup();
-        assert_eq!(actual, expected);
+        // Each successful barrier is executed exactly once, even when a
+        // later group-wide barrier fails.
+        assert_eq!(log.borrow().events, expected);
         let (restart, shared) = check(Group::restart(&mut Some(group)))?;
         assert_eq!(restart.old(), &inventory);
         assert_eq!(shared.inventory(), &inventory);
         assert!(Rc::ptr_eq(&shared.log, &log));
         Ok(())
     }
+}
+
+#[test]
+fn owned_activity_survives_original_runtime_borrow_and_close() -> Result<(), String> {
+    use std::{sync::Arc, thread};
+    let barrier = Arc::new(Admission::new());
+    let activity = check(Admission::enter_owned(barrier.clone()))?;
+    let borrowed = check(barrier.enter())?;
+    let observed = barrier.clone();
+    barrier.close();
+    drop(borrowed);
+    assert!(!observed.drained());
+    drop(barrier);
+    assert_eq!(
+        Admission::enter_owned(observed.clone()).err(),
+        Some(AdmissionError::Closed)
+    );
+    thread::spawn(move || drop(activity))
+        .join()
+        .map_err(|_| "producer thread failed".to_owned())?;
+    assert!(observed.drained());
+    Ok(())
 }
