@@ -136,4 +136,33 @@ apk_list depends "$work/bad.metadata" > "$work/bad.deps"
 cmp "$work/deps" "$work/bad.deps"
 count=$((count+1))
 
+# A real Git history exercises the release boundary. A locally available
+# checkpoint is not a published source, and ignored outputs are not edits.
+source_repo="$work/source"
+git init -q -b main "$source_repo"
+printf 'build/\n' > "$source_repo/.gitignore"
+printf 'published\n' > "$source_repo/driver.rs"
+git -C "$source_repo" add .gitignore driver.rs
+git -C "$source_repo" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm published
+published=$(git -C "$source_repo" rev-parse HEAD)
+git -C "$source_repo" update-ref refs/remotes/origin/main "$published"
+pass check_published_source "$source_repo" "$published"
+pass check_clean_tree "$source_repo"
+mkdir "$source_repo/build"
+touch "$source_repo/build/output.ko"
+pass check_clean_tree "$source_repo"
+printf 'uncommitted source\n' > "$source_repo/new.patch"
+reject untracked-source check_clean_tree "$source_repo"
+rm "$source_repo/new.patch"
+printf 'changed\n' >> "$source_repo/driver.rs"
+reject modified-source check_clean_tree "$source_repo"
+git -C "$source_repo" add driver.rs
+git -C "$source_repo" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm unpublished
+unpublished=$(git -C "$source_repo" rev-parse HEAD)
+reject unpublished-source check_published_source "$source_repo" "$unpublished"
+pass check_clean_tree "$source_repo"
+git -C "$source_repo" update-ref refs/remotes/origin/main "$unpublished"
+pass check_published_source "$source_repo" "$unpublished"
+pass check_published_source "$source_repo" "$published"
+
 printf 'Wave7 production package acceptance contract: %d checks passed\n' "$count"
