@@ -401,7 +401,9 @@ where
             let header = header(&packet).ok_or(Error::Protocol)?;
             if header.destination != link.peer.address
                 || (header.protocol == link.peer.security.policy.ethertype) != route.control()
-                || matches!(intent, Intent::Control { .. }) && !route.control()
+                || matches!(intent, Intent::Control { .. })
+                    && !route.control()
+                    && header.protocol != 0x88c7
             {
                 return Err(Error::Protocol);
             }

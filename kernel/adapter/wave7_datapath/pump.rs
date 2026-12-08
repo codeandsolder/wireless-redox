@@ -78,13 +78,13 @@ where
         registry: &Registry<'_, I>,
         target: Target,
         frame: ControlFrame<'a>,
-    ) -> dispatch::Result<control_port::Transmit<'a>>;
+    ) -> dispatch::Result<control_port::Transmit<'a, super::mac::Source>>;
     fn enqueue_control(
         &mut self,
         registry: &mut Registry<'_, I>,
         target: Target,
         frame: ControlFrame<'_>,
-        request: control_port::Transmit<'_>,
+        request: control_port::Transmit<'_, super::mac::Source>,
         packet: HostSkb,
         clock: Clock,
     ) -> core::result::Result<Option<NonZeroU64>, Rejected>;
@@ -331,7 +331,7 @@ where
             let ac = Ac::ALL[index];
             scratch.next_ac = (index + 1) % 4;
             match self.step(controller, scratch, ac)? {
-                Step::Idle | Step::Deferred(_) => active[ac.index()] = false,
+                Step::Idle => active[ac.index()] = false,
                 Step::Backpressure(error) => {
                     resource_retry |= matches!(
                         error,
@@ -339,7 +339,7 @@ where
                     );
                     active[ac.index()] = false;
                 }
-                Step::Published(_) | Step::Retired(_) | Step::Retry => (),
+                Step::Published(_) | Step::Retired(_) | Step::Retry | Step::Deferred(_) => (),
                 Step::Ready => return Err(Failure::Ownership),
             }
         }
@@ -526,7 +526,7 @@ where
     S: terminal::Sink<P::Metadata>,
 {
     pump: Arc<Pump<P, I, F, G, S>>,
-    request: control_port::Request<RequestBuffer>,
+    request: control_port::Request<RequestBuffer, super::mac::Source>,
 }
 
 impl<P, I, F, G, S> ControlWork<P, I, F, G, S>

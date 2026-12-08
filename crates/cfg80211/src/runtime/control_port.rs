@@ -33,6 +33,7 @@ use crate::{
     runtime::connection::Connection,
 };
 
+pub mod ap;
 pub mod status;
 
 /// IEEE 802.1X PAE group address.
@@ -49,6 +50,71 @@ pub struct Binding {
     socket: Option<Socket>,
     port: ControlPort,
     security: PortPolicy,
+}
+
+/// Exact original status destination, shared by both association roles.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StatusTarget {
+    activation: Activation,
+    namespace: Namespace,
+    source: StatusSource,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StatusSource {
+    Station(ConnectionId),
+    Ap(wireless_mac80211::ap::lifecycle::LinkIdentity),
+}
+
+impl From<Binding> for StatusTarget {
+    fn from(binding: Binding) -> Self {
+        Self {
+            activation: binding.activation,
+            namespace: binding.namespace,
+            source: StatusSource::Station(binding.connection),
+        }
+    }
+}
+
+impl StatusTarget {
+    fn matches(self, route: Route<mac::Source>) -> bool {
+        match (self.source, route.source()) {
+            (StatusSource::Station(connection), mac::Source::Station(source)) => {
+                connection == source.connection
+            }
+            (StatusSource::Ap(link), mac::Source::Ap(source)) => {
+                link == source.link
+                    && source.association.interface() == self.activation.interface().wire()
+            }
+            _ => false,
+        }
+    }
+
+    fn status<'a, P: ProfileSource>(
+        self,
+        registry: &Registry<'_, P>,
+        terminal: &mac::Terminal,
+        frame: Span<'a>,
+        acked: bool,
+    ) -> Result<Option<ControlStatus<'a>>> {
+        let Some((route, cookie, published)) = terminal.status() else {
+            return Ok(None);
+        };
+        if !self.matches(route) {
+            return Err(Error::STALE);
+        }
+        if acked && !published {
+            return Err(Error::PROTOCOL);
+        }
+        let interface = registry.terminal_interface(self.namespace, self.activation.interface())?;
+        Ok(Some(ControlStatus {
+            interface,
+            namespace: self.namespace,
+            cookie,
+            frame,
+            acked,
+        }))
+    }
 }
 
 /// Actual native station/key owner and physical receive or transmit link.
@@ -85,21 +151,44 @@ pub struct ReceiveIdentity {
     pub local: [u8; 6],
     /// Remote link address.
     pub remote: [u8; 6],
+    destination: StatusTarget,
+    transport: PortTransport,
+    socket: Option<Socket>,
 }
 
 /// Scoped ordered receive policy. Constructed only by the live association.
 #[derive(Debug)]
 pub struct Receive<'a> {
-    binding: &'a Binding,
     interface: InterfaceView,
-    original: &'a mlme::Request,
-    source: RxLink,
+    role: ReceiveRole<'a>,
+    transport: PortTransport,
+    socket: Option<Socket>,
+    link: Option<u8>,
     identity: ReceiveIdentity,
     port: Port,
     cleartext: Cleartext,
 }
 
+#[derive(Debug)]
+enum ReceiveRole<'a> {
+    Station(&'a mlme::Request),
+    Ap,
+}
+
 impl Receive<'_> {
+    /// Whether this scope belongs to an actual AP association.
+    #[must_use = "qualify the original physical receive role"]
+    pub const fn is_ap(&self) -> bool {
+        matches!(self.role, ReceiveRole::Ap)
+    }
+
+    fn local(&self) -> [u8; 6] {
+        match self.role {
+            ReceiveRole::Station(original) => original.target.local().bytes(),
+            ReceiveRole::Ap => self.identity.local,
+        }
+    }
+
     /// Physical route identity for matching an authenticated MPDU.
     #[must_use = "match the exact original physical peer and VDEV"]
     pub const fn identity(&self) -> ReceiveIdentity {
@@ -125,32 +214,38 @@ impl Receive<'_> {
         delivery
             .check(header.protocol)
             .map_err(|_| Error::PERMISSION)?;
-        let original = self.original;
-        let destination = header.destination;
+        let local = self.local();
         let control = delivery.control(header.protocol);
-        if control
-            && destination != PAE_GROUP
-            && destination != original.target.local().bytes()
-            && !(0..15)
-                .filter_map(|id| original.target.link(id))
-                .any(|l| l.local.bytes() == destination)
-        {
-            return Err(Error::PERMISSION);
+        if control {
+            let destination = header.destination;
+            let allowed = destination == PAE_GROUP
+                || destination == local
+                || match self.role {
+                    ReceiveRole::Station(original) => (0..15)
+                        .filter_map(|id| original.target.link(id))
+                        .any(|l| l.local.bytes() == destination),
+                    ReceiveRole::Ap => false,
+                };
+            if !allowed
+                || matches!(self.role, ReceiveRole::Ap) && header.source != self.identity.remote
+            {
+                return Err(Error::PERMISSION);
+            }
         }
-        if let PortTransport::Netlink { no_preauth } = self.binding.port.transport
+        if let PortTransport::Netlink { no_preauth } = self.transport
             && (control || (header.protocol == PREAUTH && !no_preauth))
         {
             return Ok(Delivery::Netlink(ControlRx {
                 interface: self.interface,
-                socket: self.binding.socket.ok_or(Error::STALE)?,
-                link: original.target.mld().then_some(self.source.id),
+                socket: self.socket.ok_or(Error::STALE)?,
+                link: self.link,
                 header,
                 unencrypted: !protected,
             }));
         }
         let mut header = header;
         if control {
-            header.destination = original.target.local().bytes();
+            header.destination = local;
         }
         Ok(Delivery::Ethernet(header))
     }
@@ -159,15 +254,16 @@ impl Receive<'_> {
 /// Qualified netlink TX request. Build an original Ethernet skb once from
 /// these fields; the frame payload still borrows the accepted request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Transmit<'a> {
+pub struct Transmit<'a, L = RxLink> {
     header: EthernetHeader,
     payload: &'a [u8],
     no_encrypt: bool,
     status: bool,
-    route: Route,
+    route: Route<L>,
+    destination: StatusTarget,
 }
 
-impl Transmit<'_> {
+impl<L: Copy> Transmit<'_, L> {
     /// Exact Ethernet header selected by live MLME and original request.
     #[must_use = "construct the original skb with this header"]
     pub const fn header(&self) -> EthernetHeader {
@@ -186,28 +282,82 @@ impl Transmit<'_> {
         self.status
     }
 
+    /// Explicit unencrypted request, not the current selected key mode.
+    #[must_use = "preserve the accepted control port intent"]
+    pub const fn no_encrypt(&self) -> bool {
+        self.no_encrypt
+    }
+
     /// Exact original native route for the allocated skb.
     #[must_use = "keep the original link and traffic identity"]
-    pub const fn route(&self) -> Route {
+    pub const fn route(&self) -> Route<L> {
         self.route
+    }
+}
+
+impl<'a, L: Copy + Into<mac::Source>> Transmit<'a, L> {
+    /// Retain the original role-qualified request in a shared producer.
+    #[must_use = "retain the original role and destination"]
+    pub fn erase(self) -> Transmit<'a, mac::Source> {
+        Transmit {
+            header: self.header,
+            payload: self.payload,
+            no_encrypt: self.no_encrypt,
+            status: self.status,
+            route: self.route.erase(),
+            destination: self.destination,
+        }
+    }
+}
+
+impl<'a> Transmit<'a, mac::Source> {
+    /// Recover the original station request, without changing its identity.
+    ///
+    /// # Errors
+    /// The original request belongs to an AP association.
+    pub fn station(self) -> Result<Transmit<'a>> {
+        Ok(Transmit {
+            header: self.header,
+            payload: self.payload,
+            no_encrypt: self.no_encrypt,
+            status: self.status,
+            route: self.route.station().map_err(super::station::mac_error)?,
+            destination: self.destination,
+        })
+    }
+
+    /// Recover the original AP request, without changing its identity.
+    ///
+    /// # Errors
+    /// The original request belongs to a station association.
+    pub fn ap(self) -> Result<Transmit<'a, mac::ApSource>> {
+        Ok(Transmit {
+            header: self.header,
+            payload: self.payload,
+            no_encrypt: self.no_encrypt,
+            status: self.status,
+            route: self.route.ap().map_err(super::station::mac_error)?,
+            destination: self.destination,
+        })
     }
 }
 
 /// Retained exact original netlink request and the qualified native TX
 /// selection. Work can allocate the skb outside shared serialization
 /// without copying the netlink payload or holding a self-borrow.
-pub struct Request<B> {
+pub struct Request<B, L = RxLink> {
     buffer: B,
     target: Target,
     header: EthernetHeader,
     payload: Range<usize>,
     no_encrypt: bool,
     status: bool,
-    route: Route,
+    route: Route<L>,
+    destination: StatusTarget,
     link: Option<u8>,
 }
 
-impl<B> fmt::Debug for Request<B> {
+impl<B, L: fmt::Debug> fmt::Debug for Request<B, L> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Request")
             .field("target", &self.target)
@@ -216,7 +366,7 @@ impl<B> fmt::Debug for Request<B> {
     }
 }
 
-impl<B: AsRef<[u8]>> Request<B> {
+impl<B: AsRef<[u8]>, L: Copy> Request<B, L> {
     /// Retain the original checked request only after native qualification.
     /// The caller supplies the same input slice that the command borrows,
     /// and immutable retained storage with exactly those bytes. On failure
@@ -228,7 +378,7 @@ impl<B: AsRef<[u8]>> Request<B> {
         buffer: &mut Option<B>,
         original: &[u8],
         command: &Command<'_>,
-        qualified: Transmit<'_>,
+        qualified: Transmit<'_, L>,
     ) -> Result<Self> {
         let Operation::ControlPort(target, frame) = command.operation else {
             return Err(Error::UNSUPPORTED);
@@ -270,6 +420,7 @@ impl<B: AsRef<[u8]>> Request<B> {
             no_encrypt: qualified.no_encrypt,
             status: qualified.status,
             route: qualified.route,
+            destination: qualified.destination,
             link: frame.link,
         })
     }
@@ -280,7 +431,7 @@ impl<B: AsRef<[u8]>> Request<B> {
     ///
     /// # Errors
     /// The storage no longer exposes the original immutable extent.
-    pub fn view(&self) -> Result<(Target, ControlFrame<'_>, Transmit<'_>)> {
+    pub fn view(&self) -> Result<(Target, ControlFrame<'_>, Transmit<'_, L>)> {
         let payload = self
             .buffer
             .as_ref()
@@ -302,6 +453,7 @@ impl<B: AsRef<[u8]>> Request<B> {
                 no_encrypt: self.no_encrypt,
                 status: self.status,
                 route: self.route,
+                destination: self.destination,
             },
         ))
     }
@@ -401,15 +553,19 @@ impl Binding {
             .receive_policy(station, source)
             .map_err(super::station::mac_error)?;
         Ok(Receive {
-            binding: self,
             interface,
-            original,
-            source,
+            role: ReceiveRole::Station(original),
+            transport: self.port.transport,
+            socket: self.socket,
+            link: original.target.mld().then_some(source.id),
             identity: ReceiveIdentity {
                 link: id,
                 peer_lifetime: original.peer_lifetime,
                 local: actual.local.bytes(),
                 remote: actual.peer.bytes(),
+                destination: (*self).into(),
+                transport: self.port.transport,
+                socket: self.socket,
             },
             port,
             cleartext,
@@ -468,24 +624,7 @@ impl Binding {
         frame: Span<'a>,
         acked: bool,
     ) -> Result<Option<ControlStatus<'a>>> {
-        let Some((route, cookie, published)) = terminal.status() else {
-            return Ok(None);
-        };
-        let route = route.station().map_err(|_| Error::STALE)?;
-        if route.source().connection != self.connection {
-            return Err(Error::STALE);
-        }
-        if acked && !published {
-            return Err(Error::PROTOCOL);
-        }
-        let interface = registry.terminal_interface(self.namespace, self.activation.interface())?;
-        Ok(Some(ControlStatus {
-            interface,
-            namespace: self.namespace,
-            cookie,
-            frame,
-            acked,
-        }))
+        StatusTarget::from(*self).status(registry, terminal, frame, acked)
     }
 
     /// Qualify the exact selected TX route for an accepted netlink request.
@@ -526,13 +665,14 @@ impl Binding {
         Ok(Transmit {
             header: EthernetHeader {
                 destination: request.destination,
-                source: scope.original.target.local().bytes(),
+                source: scope.local(),
                 protocol: request.protocol,
             },
             payload: request.payload,
             no_encrypt: request.no_encrypt,
             status: request.status,
             route,
+            destination: (*self).into(),
         })
     }
 }

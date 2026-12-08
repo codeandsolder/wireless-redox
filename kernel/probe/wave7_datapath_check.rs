@@ -81,7 +81,6 @@ type Authorities<'a, 'i, 'r> = wave::Authorities<'a, 'i, 'r, Profile, Policy>;
 type StationKeys = wireless_mac80211::rx_security::Keys<[u8; 16]>;
 type ApKeys = wireless_mac80211::runtime::tx::key::HardwareKeys;
 type Link<'a> = wave::Link<'a, StationKeys, ApKeys, KBox<wireless_cfg80211::regulatory::Grant>, ()>;
-type StationLink<'a> = wave::StationLink<'a, StationKeys>;
 type Staged = wave::Staged<WaveProtocol>;
 #[used]
 static WAVE_NEW: fn(
@@ -274,13 +273,13 @@ static WAVE_CLOSE: fn(
 #[used]
 static WAVE_CONTROL_ENQUEUE: fn(
     &mut Authorities<'_, '_, '_>,
-    &StationLink<'_>,
+    &Link<'_>,
     wireless_cfg80211::dispatch::Target,
     wireless_cfg80211::dispatch::operations::ControlFrame<'_>,
-    &wireless_cfg80211::runtime::control_port::Transmit<'_>,
+    &wireless_cfg80211::runtime::control_port::Transmit<'_, wireless_mac80211::runtime::tx::Source>,
     HostSkb,
     &mut wave::status::Queue,
-    wireless_cfg80211::runtime::control_port::Binding,
+    wave::producer::ControlBinding,
     &super::genl::Net,
 ) -> core::result::Result<
     Option<core::num::NonZeroU64>,
@@ -349,7 +348,8 @@ type Act = wireless_cfg80211::endpoint::Activation<wireless_cfg80211::inventory:
 type Rejected = wireless_cfg80211::runtime::station::Rejected<HostSkb>;
 type Frame<'a> = wireless_cfg80211::dispatch::operations::ControlFrame<'a>;
 type Target = wireless_cfg80211::dispatch::Target;
-type Tx<'a> = wireless_cfg80211::runtime::control_port::Transmit<'a>;
+type Tx<'a> =
+    wireless_cfg80211::runtime::control_port::Transmit<'a, wireless_mac80211::runtime::tx::Source>;
 type DResult<T> = wireless_cfg80211::dispatch::Result<T>;
 type Registry<'a> = wireless_cfg80211::inventory::Registry<'a, Profile>;
 type Clock = wave::pump::Clock;

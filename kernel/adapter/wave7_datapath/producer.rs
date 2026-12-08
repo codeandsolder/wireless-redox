@@ -5,7 +5,7 @@
 //! No second station FIFO, deficit, airtime credit or packet owner exists.
 
 use super::super::{genl, host_skb::HostSkb, htc, native_station_tx, tx_skb, wireless_core};
-use super::{Authorities, Failure, Link, Pending, Staged, StationLink, mac, status};
+use super::{Authorities, Failure, Link, Pending, Staged, mac, status};
 use core::{borrow::Borrow, num::NonZeroU64};
 use kernel::prelude::*;
 use wireless_ath12k::cookie_pool::Identity;
@@ -136,55 +136,117 @@ pub(crate) fn enqueue<
     }
 }
 
+/// Retained original control-port transport for the actual association role.
+#[derive(Clone, Copy)]
+pub(crate) enum ControlBinding {
+    Station(wireless_cfg80211::runtime::control_port::Binding),
+    Ap(wireless_cfg80211::runtime::control_port::ap::Binding),
+}
+
+impl ControlBinding {
+    fn status(self) -> wireless_cfg80211::runtime::control_port::StatusTarget {
+        match self {
+            Self::Station(binding) => binding.into(),
+            Self::Ap(binding) => binding.into(),
+        }
+    }
+
+    /// Qualify the exact accepted request using the resolved original peer.
+    pub(crate) fn transmit<
+        'a,
+        I: ProfileSource,
+        S: KeyAuthority,
+        A: KeyAuthority,
+        C: Borrow<Grant>,
+        T,
+    >(
+        self,
+        registry: &wireless_cfg80211::inventory::Registry<'_, I>,
+        link: &Link<'_, S, A, C, T>,
+        route: mac::Route<mac::Source>,
+        target: dispatch::Target,
+        original: wireless_cfg80211::dispatch::operations::ControlFrame<'a>,
+    ) -> dispatch::Result<wireless_cfg80211::runtime::control_port::Transmit<'a, mac::Source>> {
+        use wireless_cfg80211::runtime::{control_port, station::mac_error};
+        match (self, link) {
+            (Self::Station(binding), Link::Station(link)) => {
+                let route = route.station().map_err(mac_error)?;
+                let native = control_port::Link {
+                    station: link.shared.station,
+                    peer: link.shared.peer,
+                    source: route.source(),
+                };
+                Ok(binding
+                    .transmit(registry, &native, route, target, original)?
+                    .erase())
+            }
+            (Self::Ap(binding), Link::Ap(link)) => {
+                if binding.link() != link.binding {
+                    return Err(dispatch::Error::STALE);
+                }
+                Ok(binding
+                    .transmit(
+                        registry,
+                        &link.shared,
+                        route.ap().map_err(mac_error)?,
+                        target,
+                        original,
+                    )?
+                    .erase())
+            }
+            _ => Err(dispatch::Error::STALE),
+        }
+    }
+}
+
 /// Admit the original accepted netlink control-port request. Its cookie
 /// is committed by the shared gate, never by the physical ring number.
-pub(crate) fn enqueue_control<I: ProfileSource, R: PolicyProvider, K: KeyAuthority>(
+pub(crate) fn enqueue_control<
+    I: ProfileSource,
+    R: PolicyProvider,
+    S: KeyAuthority,
+    A: KeyAuthority,
+    C: Borrow<Grant>,
+    T,
+>(
     authorities: &mut Authorities<'_, '_, '_, I, R>,
-    link: &StationLink<'_, K>,
+    link: &Link<'_, S, A, C, T>,
     target: dispatch::Target,
     original: wireless_cfg80211::dispatch::operations::ControlFrame<'_>,
-    request: &wireless_cfg80211::runtime::control_port::Transmit<'_>,
+    request: &wireless_cfg80211::runtime::control_port::Transmit<'_, mac::Source>,
     packet: HostSkb,
     statuses: &mut status::Queue,
-    binding: wireless_cfg80211::runtime::control_port::Binding,
+    binding: ControlBinding,
     namespace: &genl::Net,
 ) -> core::result::Result<Option<NonZeroU64>, wireless_cfg80211::runtime::station::Rejected<HostSkb>>
 {
+    use wireless_cfg80211::runtime::station::Rejected;
     if let Err(failure) = link.identity(request.route()) {
-        let reason = match failure {
-            Failure::Kernel(error) => dispatch::Error::platform(error.to_errno()),
-            Failure::Shared(error) => error,
-            _ => dispatch::Error::STALE,
-        };
-        return Err(wireless_cfg80211::runtime::station::Rejected { reason, packet });
+        return Err(Rejected {
+            reason: failure.dispatch(),
+            packet,
+        });
     }
-    let native = wireless_cfg80211::runtime::control_port::Link {
-        station: link.shared.station,
-        peer: link.shared.peer,
-        source: request.route().source(),
-    };
     match binding.transmit(
         authorities.registry,
-        &native,
+        link,
         request.route(),
         target,
         original,
     ) {
         Ok(current) if current == *request => (),
         Ok(_) => {
-            return Err(wireless_cfg80211::runtime::station::Rejected {
+            return Err(Rejected {
                 reason: dispatch::Error::STALE,
                 packet,
             });
         }
-        Err(reason) => {
-            return Err(wireless_cfg80211::runtime::station::Rejected { reason, packet });
-        }
+        Err(reason) => return Err(Rejected { reason, packet }),
     }
     let bytes = match tx_skb::linear_bytes(&packet) {
         Ok(bytes) => bytes,
         Err(error) => {
-            return Err(wireless_cfg80211::runtime::station::Rejected {
+            return Err(Rejected {
                 reason: dispatch::Error::platform(error.to_errno()),
                 packet,
             });
@@ -193,35 +255,67 @@ pub(crate) fn enqueue_control<I: ProfileSource, R: PolicyProvider, K: KeyAuthori
     if bytes.get(..14) != Some(request.header().to_wire().as_slice())
         || bytes.get(14..) != Some(request.payload())
     {
-        return Err(wireless_cfg80211::runtime::station::Rejected {
+        return Err(Rejected {
             reason: dispatch::Error::INVALID,
             packet,
         });
     }
     let credit = if request.status_requested() {
         if bytes.len() > usize::from(u16::MAX) - 4 {
-            return Err(wireless_cfg80211::runtime::station::Rejected {
+            return Err(Rejected {
                 reason: dispatch::Error::MESSAGE_SIZE,
                 packet,
             });
         }
-        match statuses.reserve(binding, request, namespace.id(), namespace.clone()) {
+        match statuses.reserve(binding.status(), request, namespace.id(), namespace.clone()) {
             Ok(credit) => Some(credit),
-            Err(reason) => {
-                return Err(wireless_cfg80211::runtime::station::Rejected { reason, packet });
-            }
+            Err(reason) => return Err(Rejected { reason, packet }),
         }
     } else {
         None
     };
     let cookie = credit.as_ref().map(|credit| credit.cookie());
-    native_station_tx::enqueue_control(
-        &mut authorities.gate(),
-        &link.shared,
-        request,
-        packet,
-        cookie,
-    )?;
+    match link {
+        Link::Station(link) => {
+            let request = match request.station() {
+                Ok(request) => request,
+                Err(reason) => return Err(Rejected { reason, packet }),
+            };
+            native_station_tx::enqueue_control(
+                &mut authorities.gate(),
+                &link.shared,
+                &request,
+                packet,
+                cookie,
+            )?;
+        }
+        Link::Ap(link) => {
+            let request = match request.ap() {
+                Ok(request) => request,
+                Err(reason) => return Err(Rejected { reason, packet }),
+            };
+            if let Err(failure) = link.grant(authorities) {
+                return Err(Rejected {
+                    reason: failure.dispatch(),
+                    packet,
+                });
+            }
+            authorities
+                .radio
+                .enqueue_ap_control(
+                    &link.shared,
+                    request.route(),
+                    packet,
+                    |skb| skb.header().filter(|header| *header == request.header()),
+                    mac::ControlOptions {
+                        no_encrypt: request.no_encrypt(),
+                        cookie,
+                        now_us: authorities.clock.1,
+                    },
+                )
+                .map_err(Rejected::from)?;
+        }
+    }
     if let Some(credit) = credit {
         credit.commit();
     }

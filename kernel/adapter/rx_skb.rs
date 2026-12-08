@@ -156,66 +156,54 @@ impl Delivery {
     }
 }
 
-/// Immutable identity of the admitted delivery destination. The live
-/// station binding retains the original association and socket policy.
+/// Original authenticated peer and endpoint. AP and STA use the same
+/// negotiated transport scope; no Ethernet fallback bypasses AP policy.
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum DestinationIdentity {
-    Ap(data_vdev::Binding),
-    Station(data_vdev::Binding, control_port::ReceiveIdentity),
+struct DestinationIdentity {
+    vdev: data_vdev::Binding,
+    scope: control_port::ReceiveIdentity,
 }
 
-/// Resolve ordinary Ethernet and negotiated station control-port delivery
-/// under the same ordered RX lock as authentication and replay.
-pub(crate) enum Destination<'a> {
-    /// An AP using Ethernet control-port delivery.
-    ApEthernet { vdev: data_vdev::Binding },
-    /// The original shared station association and matching physical VDEV.
-    Station {
-        scope: &'a control_port::Receive<'a>,
-        vdev: data_vdev::Binding,
-        /// Actual Generic Netlink alignment requirement of the target kernel.
-        align64: bool,
-    },
+pub(crate) struct Destination<'a> {
+    pub(crate) scope: &'a control_port::Receive<'a>,
+    pub(crate) vdev: data_vdev::Binding,
+    pub(crate) align64: bool,
 }
 
 impl Destination<'_> {
     fn identity(&self) -> DestinationIdentity {
-        match self {
-            Self::ApEthernet { vdev } => DestinationIdentity::Ap(*vdev),
-            Self::Station { scope, vdev, .. } => {
-                DestinationIdentity::Station(*vdev, scope.identity())
-            }
+        DestinationIdentity {
+            vdev: self.vdev,
+            scope: self.scope.identity(),
         }
     }
 
     fn check(&self, peer: Resolved, policy: Policy) -> core::result::Result<(), DeliveryError> {
-        match self {
-            Self::ApEthernet { vdev }
-                if policy.role == Role::AccessPoint
-                    && vdev.role() == wireless_cfg80211::inventory::capability::Role::Ap
-                    && vdev.target() == peer.spec.vif
-                    && vdev.address() == policy.local =>
-            {
-                Ok(())
-            }
-            Self::Station { scope, vdev, .. } => {
-                let identity = scope.identity();
-                if policy.role != Role::Station
-                    || vdev.role() != wireless_cfg80211::inventory::capability::Role::Station
-                    || identity.link != vdev.link()
-                    || identity.local != vdev.address()
-                    || identity.remote != peer.spec.address
-                    || identity.peer_lifetime != peer.station.generation()
-                    || peer.spec.vif != vdev.target()
-                    || policy.local != identity.local
-                    || (policy.port, policy.cleartext) != scope.policy()
-                {
-                    return Err(dispatch::Error::STALE.into());
-                }
-                Ok(())
-            }
-            Self::ApEthernet { .. } => Err(dispatch::Error::UNSUPPORTED.into()),
+        let identity = self.scope.identity();
+        let (role, vdev_role) = if self.scope.is_ap() {
+            (
+                Role::AccessPoint,
+                wireless_cfg80211::inventory::capability::Role::Ap,
+            )
+        } else {
+            (
+                Role::Station,
+                wireless_cfg80211::inventory::capability::Role::Station,
+            )
+        };
+        if policy.role != role
+            || self.vdev.role() != vdev_role
+            || identity.link != self.vdev.link()
+            || identity.local != self.vdev.address()
+            || identity.remote != peer.spec.address
+            || identity.peer_lifetime != peer.station.generation()
+            || peer.spec.vif != self.vdev.target()
+            || policy.local != identity.local
+            || (policy.port, policy.cleartext) != self.scope.policy()
+        {
+            return Err(dispatch::Error::STALE.into());
         }
+        Ok(())
     }
 
     fn select(
@@ -223,10 +211,7 @@ impl Destination<'_> {
         frame: Ethernet<'_>,
         protected: bool,
     ) -> core::result::Result<control_port::Delivery, DeliveryError> {
-        match self {
-            Self::ApEthernet { .. } => Ok(control_port::Delivery::Ethernet(frame.header)),
-            Self::Station { scope, .. } => Ok(scope.deliver(frame.header, protected)?),
-        }
+        Ok(self.scope.deliver(frame.header, protected)?)
     }
 
     fn netlink(
@@ -234,10 +219,7 @@ impl Destination<'_> {
         rx: ControlRx,
         payload: Span<'_>,
     ) -> core::result::Result<ControlFrame, DeliveryError> {
-        match self {
-            Self::Station { align64, .. } => ControlFrame::encode(rx, payload, *align64),
-            Self::ApEthernet { .. } => Err(EINVAL.into()),
-        }
+        ControlFrame::encode(rx, payload, self.align64)
     }
 }
 
@@ -705,11 +687,7 @@ pub(crate) struct Batch {
 
 impl Batch {
     pub(crate) fn activation(&self) -> wireless_cfg80211::inventory::Activation {
-        match self.destination {
-            DestinationIdentity::Ap(vdev) | DestinationIdentity::Station(vdev, _) => {
-                vdev.activation()
-            }
-        }
+        self.destination.vdev.activation()
     }
 
     /// Revalidate the actual live peer, original destination and key epoch

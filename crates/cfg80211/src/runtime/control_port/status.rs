@@ -8,7 +8,7 @@ use core::{num::NonZeroU64, ops::DerefMut};
 use wireless_ieee80211::scatter::Span;
 use wireless_mac80211::runtime::tx::{Route, Terminal};
 
-use super::{Binding, Cookies, Transmit};
+use super::{Cookies, StatusTarget, Transmit};
 use crate::{
     dispatch::{
         Error, Result,
@@ -30,6 +30,7 @@ pub struct Completed<P> {
 
 #[derive(Debug)]
 enum State<P> {
+    Reserved,
     Awaiting,
     Ready(Completed<P>),
     Sending(Completed<P>),
@@ -38,8 +39,8 @@ enum State<P> {
 #[derive(Debug)]
 struct Status<P, N> {
     cookie: NonZeroU64,
-    route: Route,
-    binding: Binding,
+    route: Route<wireless_mac80211::runtime::tx::Source>,
+    binding: StatusTarget,
     net: N,
     state: State<P>,
 }
@@ -54,25 +55,43 @@ impl<P, N> Slot<P, N> {
     pub const EMPTY: Self = Self(None);
 }
 
-/// Private credit before scheduler admission. Dropping this reservation
-/// leaves the slot empty; the consumed cookie number is never reused.
+/// Private credit before scheduler admission.
+///
+/// The original status is
+/// constructed in its preallocated slot, not moved through the caller's
+/// stack. Dropping the reservation rolls back the slot without reusing
+/// the consumed cookie number.
 #[must_use = "commit only after original packet acceptance"]
 #[derive(Debug)]
 pub struct Credit<'a, P, N> {
-    slot: &'a mut Slot<P, N>,
-    status: Status<P, N>,
+    status: &'a mut Option<Status<P, N>>,
+    cookie: NonZeroU64,
 }
 
 impl<P, N> Credit<'_, P, N> {
     /// Original cookie to attach to the scheduler packet.
     #[must_use = "accept the original status cookie with the packet"]
     pub const fn cookie(&self) -> NonZeroU64 {
-        self.status.cookie
+        self.cookie
     }
 
     /// Join the original credit after successful packet admission.
     pub fn commit(self) {
-        self.slot.0 = Some(self.status);
+        if let Some(status) = self.status.as_mut() {
+            status.state = State::Awaiting;
+        }
+    }
+}
+
+impl<P, N> Drop for Credit<'_, P, N> {
+    fn drop(&mut self) {
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|s| matches!(s.state, State::Reserved))
+        {
+            *self.status = None;
+        }
     }
 }
 
@@ -105,16 +124,20 @@ impl<P, N, S: DerefMut<Target = [Slot<P, N>]>> Queue<P, N, S> {
     ///
     /// # Errors
     /// Missing status request, foreign association/namespace or capacity.
-    pub fn reserve(
+    // Keep credit construction out of the packet enqueue stack frame.
+    #[inline(never)]
+    pub fn reserve<L: Copy + Into<wireless_mac80211::runtime::tx::Source>>(
         &mut self,
-        binding: Binding,
-        request: &Transmit<'_>,
+        binding: impl Into<StatusTarget>,
+        request: &Transmit<'_, L>,
         namespace: Namespace,
         net: N,
     ) -> Result<Credit<'_, P, N>> {
-        let route = request.route();
+        let binding = binding.into();
+        let route = request.route().erase();
         if !request.status_requested()
-            || route.source().connection != binding.connection
+            || request.destination != binding
+            || !binding.matches(route)
             || namespace != binding.namespace
         {
             return Err(Error::STALE);
@@ -125,15 +148,16 @@ impl<P, N, S: DerefMut<Target = [Slot<P, N>]>> Queue<P, N, S> {
             .find(|slot| slot.0.is_none())
             .ok_or(Error::NO_SPACE)?;
         let cookie = self.cookies.allocate()?;
+        slot.0 = Some(Status {
+            cookie,
+            route,
+            binding,
+            net,
+            state: State::Reserved,
+        });
         Ok(Credit {
-            slot,
-            status: Status {
-                cookie,
-                route,
-                binding,
-                net,
-                state: State::Awaiting,
-            },
+            status: &mut slot.0,
+            cookie,
         })
     }
 
@@ -149,7 +173,7 @@ impl<P, N, S: DerefMut<Target = [Slot<P, N>]>> Queue<P, N, S> {
     ) -> Result<()> {
         let Some(cookie) = cookie else { return Ok(()) };
         let status = self.find(cookie)?;
-        if status.route.erase() != route.erase() || !matches!(status.state, State::Awaiting) {
+        if status.route != route.erase() || !matches!(status.state, State::Awaiting) {
             return Err(Error::STALE);
         }
         Ok(())
@@ -186,7 +210,7 @@ impl<P, N, S: DerefMut<Target = [Slot<P, N>]>> Queue<P, N, S> {
         let Ok(status) = self.find_mut(cookie) else {
             return Err(completed);
         };
-        if status.route.erase() != route
+        if status.route != route
             || !matches!(status.state, State::Awaiting)
             || completed.acked && !published
         {
