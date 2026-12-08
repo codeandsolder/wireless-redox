@@ -347,6 +347,7 @@ pub struct Peer {
 }
 
 /// Retained timing correction inputs from the hardware result workspace.
+///
 /// These are post-processing values, not the original signed input record.
 /// In particular, the firmware can replace signed correction fields with
 /// magnitudes, so the original sign cannot be inferred from these alone.
