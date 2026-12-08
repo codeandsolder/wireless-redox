@@ -117,6 +117,14 @@ removes only MTD and its dependent options. Revised SHA-256:
 
     c75e9876a0f34168ec6bfa85097fb6135c96a9ba326d3b05165a71e2cff4f23e
 
+The first clean replay differed at byte 5491, line 220, and stopped
+before compilation. A second clean replay retained the full config
+and comparison, and matches the revised hash exactly; the initial
+transient did not reproduce. The compiler-option probes for Clang
+fallthrough support and the intentional INT128 macro conflict each
+returned the expected result five consecutive times. The build checks
+the audited input manifest again after Kbuild synchronization.
+
 The native release is 6.18.64-wireless-redox-wyse, with 2264 built-in
 configuration options and 228 modular options. These counts are Kconfig
 options, not counts of kernel objects. The actual eMMC controller
@@ -174,7 +182,13 @@ Its init verifies the mounted root filesystem type, block major/minor
 against mmcblk0p2 and MMC card identity. This exercises the built-in
 storage/root path, not physical Intel SDHCI or EFI/systemd-boot.
 Its console receipt is bound to the exact candidate image alongside
-the iw lifecycle and stack receipts. The stage gate checks the image, module,
+the iw lifecycle and stack receipts. The relative native-abi.sha256
+manifest records the prepared generated config, target JSON, Rust
+metadata/proc-macros, modpost/objtool, export table and System.map;
+subsequent workers validate it from the exact native-kernel directory
+before and after external builds. The staged candidate requires all
+these receipts. Retain one prepared kernel basis for #359/#363 before
+campaign publication deletes the worker scratch. The stage gate checks the image, module,
 source tree, config and VM receipts, installs in-tree modules into
 a private destination, removes only the nonportable Kbuild build
 symlink, and adds the verified nonbinding production test module.

@@ -602,6 +602,16 @@ native_build() {
         "$kernel/System.map" "$kernel/include/config/kernel.release" "$output/wireless_production_test.ko" > "$root/native-image.sha256"
     printf 'PINNED NATIVE KERNEL + NONBINDING PROBE STATIC PREFLIGHT PASS\n'
 }
+# Relative paths make the prepared ABI receipt independently verifiable
+# by downstream module workers without a duplicate kernel build.
+native_abi_receipt() (
+    cd "$root/native-kernel"
+    sha256sum .config include/config/auto.conf include/config/kernel.release \
+        include/generated/autoconf.h include/generated/rustc_cfg include/generated/utsrelease.h \
+        scripts/target.json scripts/basic/fixdep scripts/mod/modpost tools/objtool/objtool \
+        Module.symvers System.map rust/*.rmeta rust/*.so
+)
+
 native_vm() {
     local kernel="$root/native-kernel" module="$root/native-module/wireless_production_test.ko"
     local frame_limit
@@ -609,6 +619,7 @@ native_vm() {
     [[ $frame_limit =~ ^[1-9][0-9]*$ ]] || die "Missing actual target stack limit"
     sha256sum -c "$root/native-image.sha256"
     sha256sum -c "$root/native-objtool.sha256"
+    native_abi_receipt > "$root/native-abi.sha256"
     [[ -x $kernel/usr/gen_init_cpio ]] || die "Missing actual target initramfs generator"
     "$repo/kernel/probe/check-stack.sh" "$frame_limit" \
         "$root/native-module/production_core_test.o" "$root/native-module/wireless_mac80211.o" \
@@ -623,7 +634,7 @@ native_vm() {
     "$repo/kernel/probe/check-emmc-boot.sh" "$kernel/arch/x86/boot/bzImage" "$root" > "$root/native-emmc.log" 2>&1 ||
         { tail -100 "$root/native-emmc.log" >&2; return 1; }
     sha256sum "$kernel/arch/x86/boot/bzImage" "$module" "$root/native-vm.log" "$root/native-stack.log" \
-        "$root/native-emmc.log" > "$root/native-vm.sha256"
+        "$root/native-emmc.log" "$root/native-abi.sha256" > "$root/native-vm.sha256"
     printf 'EXACT WYSE IMAGE KVM PRODUCTION LIFECYCLE PASS\n'
 }
 
@@ -638,6 +649,7 @@ native_stage() (
     sha256sum -c "$root/native-image.sha256"
     sha256sum -c "$root/native-objtool.sha256"
     sha256sum -c "$root/native-vm.sha256"
+    (cd "$kernel"; sha256sum -c "$root/native-abi.sha256")
     [[ $(cat "$kernel/include/config/kernel.release") == "$native_release" ]] || die "Generated kernel release mismatch"
     local revision
     revision=$(cat "$root/native-source-revision.txt")
