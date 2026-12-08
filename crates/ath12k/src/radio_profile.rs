@@ -22,8 +22,6 @@ pub const UPPER_5G_SERVICE: u16 = 247;
 pub enum Error {
     /// Physical band or stream geometry is unusable.
     Geometry,
-    /// External RF selection is absent or not qualified for this board.
-    Board,
     /// EHT advertised without a matching complete PHY record.
     MissingEht,
     /// A firmware PPE field cannot be encoded in the IEEE element.
@@ -476,6 +474,10 @@ pub enum Wave7Rf {
     External6,
 }
 
+/// External RF selection is absent or not qualified for this board.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnqualifiedRf;
+
 impl Wave7Rf {
     /// Decode the original physical chip and DT board ID.
     /// # Errors
@@ -483,12 +485,12 @@ impl Wave7Rf {
     pub const fn from_board(
         chip: crate::ce_hw::Chip,
         board_id: Option<u32>,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, UnqualifiedRf> {
         match (chip, board_id) {
             (crate::ce_hw::Chip::Ipq5332, _) => Ok(Self::Integrated),
             (crate::ce_hw::Chip::Qcn6432, Some(0x53)) => Ok(Self::External5),
             (crate::ce_hw::Chip::Qcn6432, Some(0x91)) => Ok(Self::External6),
-            _ => Err(Error::Board),
+            _ => Err(UnqualifiedRf),
         }
     }
 
