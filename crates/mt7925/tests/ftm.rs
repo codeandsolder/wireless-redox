@@ -1382,3 +1382,76 @@ fn fine_pass_average_uses_firmware_running_rounding() -> Result<(), String> {
     assert_eq!(FineEstimate::average_passes(255, &[two; 64]), Some(two));
     Ok(())
 }
+
+fn next_fixture_value<T: core::str::FromStr>(
+    fields: &mut core::str::SplitAsciiWhitespace<'_>,
+) -> Result<T, String> {
+    fields
+        .next()
+        .ok_or_else(|| "truncated firmware oracle fixture".to_owned())?
+        .parse()
+        .map_err(|_| "invalid firmware oracle fixture value".to_owned())
+}
+
+#[test]
+fn full_fine_search_matches_original_firmware_loop() -> Result<(), String> {
+    use wireless_mt7925::ftm::{
+        FineDelayCandidate, FineEstimate, FineSearch, FineStageEnergy, FineStageResult,
+    };
+    // QEMU executes the original search and all recovered arithmetic
+    // routines; the hardware sample and gain reads are supplied as data.
+    // 31 complete searches / 199 stages, including six 16-stage limits.
+    let mut fields = include_str!("ftm/search-vectors.txt").split_ascii_whitespace();
+    let searches: usize = next_fixture_value(&mut fields)?;
+    assert_eq!(searches, 31);
+    let mut stage_total = 0;
+    for case in 0..searches {
+        let mode = next_fixture_value(&mut fields)?;
+        let initial: u32 = next_fixture_value(&mut fields)?;
+        let gain: u32 = next_fixture_value(&mut fields)?;
+        let count: usize = next_fixture_value(&mut fields)?;
+        let mut search =
+            FineSearch::from_registers(mode, initial | 0xc000_0000, gain | 0xffff_fc00)
+                .ok_or("invalid oracle mode")?;
+        assert!((1..=16).contains(&count));
+        stage_total += count;
+        let mut last = FineEstimate::ZERO;
+        for stage in 0..count {
+            let residual = next_fixture_value(&mut fields)?;
+            let expected = FineStageResult {
+                selected: next_fixture_value(&mut fields)?,
+                distribution: next_fixture_value(&mut fields)?,
+                spread: next_fixture_value(&mut fields)?,
+                strength: next_fixture_value(&mut fields)?,
+                energy: FineStageEnergy {
+                    threshold: next_fixture_value(&mut fields)?,
+                    remaining: next_fixture_value(&mut fields)?,
+                    previous: next_fixture_value(&mut fields)?,
+                },
+                earliest_only: next_fixture_value::<u8>(&mut fields)? == 1,
+                continue_search: next_fixture_value::<u8>(&mut fields)? == 1,
+            };
+            let mut candidates = Vec::new();
+            for _ in 0..=stage {
+                candidates.push(FineDelayCandidate {
+                    delay: next_fixture_value(&mut fields)?,
+                    power: next_fixture_value(&mut fields)?,
+                });
+            }
+            assert_eq!(search.estimate(), None);
+            assert_eq!(
+                search.advance(&candidates, residual),
+                Some(expected),
+                "search {case}, stage {stage}"
+            );
+            assert_eq!(expected.continue_search, stage + 1 < count);
+            last = FineEstimate::new(expected.selected).ok_or("oracle estimate domain")?;
+        }
+        assert_eq!(search.estimate(), Some(last));
+        assert_eq!(search.advance(&[], 0), None);
+    }
+    assert_eq!(stage_total, 199);
+    assert_eq!(fields.next(), None);
+    assert_eq!(FineSearch::from_registers(5, 0, 0), None);
+    Ok(())
+}
