@@ -114,3 +114,38 @@ upper AP/STA control (#356), and packet/completion ownership (#357).
 No dummy fence, unconnected upper or legacy fallback is permitted.
 The present checkpoint is object-qualified, not a linked or physically
 bound native module.
+
+## Firmware-domain reporting and WLFW retirement
+
+The original acknowledged firmware scan program now materializes its
+selected source rules and the corresponding nl80211 regulatory reply
+together. The private domain carries the exact radio, control ticket,
+firmware revision, alpha2 and DFS region. It preserves rule ordering,
+explicit or resolved automatic bandwidth, antenna/EIRP units, signed
+PSD, and CAC duration. The frontend must validate domain_current and
+publish the original wiphy identity under the same policy gate. Disabled
+rows and restrictions not represented by the regulatory-rule ABI remain
+in actual channel policy; the report itself grants no RF admission.
+
+Closing WLFW now closes normal dispatch and joins both worker items and
+the QRTR/HIF wake callbacks without destroying the original socket.
+Retirement uses that same lane, socket, boot and service incarnation.
+If WLAN ON was already published, it first waits for the correlated
+original response using its unchanged deadline. It publishes only the
+single WLAN OFF transaction, accepts only the correlated response, and
+does not dispatch startup indications or extend deadlines. An unstarted
+member does not send ON or claim an OFF acknowledgment. Rejected,
+expired or uncertain publication cannot certify shutdown. The physical
+backend receives this original retirement owner during HaltPoweredDma;
+StopFirmware finishes the service only after the backend completes its
+powered operation. An OFF acknowledgment alone does not establish a DMA
+fence. The typed Off witness from #354 must be returned directly by the
+original lane when those changes are integrated.
+
+Qualification: 43 focused tests passed (WLFW, firmware boot, platform
+lifecycle, firmware regulatory and regulatory replies); strict affected
+Clippy passed. Native ARM64 module objects and the instantiated adapter
+probe plus QRTR helper compiled against Linux 6.18.64. All five production
+object frame maxima remain within 2048 bytes. Physical OFF, CE halt and
+group-isolation qualification require the actual #354 backend; this
+checkpoint is not a physically bound module.

@@ -847,6 +847,11 @@ mod startup_codegen {
     #[used]
     static DOMAIN_DFS: fn(&FirmwareDomain) -> rf::DfsRegion = FirmwareDomain::dfs_region;
     #[used]
+    static DOMAIN_REPORT: fn(
+        &FirmwareDomain,
+        wireless_cfg80211::inventory::WiphyId,
+    ) -> wireless_cfg80211::dispatch::replies::RegDomain<'_> = FirmwareDomain::report;
+    #[used]
     static DOMAIN_CHANNELS: fn(&FirmwareDomain) -> &[wireless_ath12k::wmi_regulatory::ScanChannel] =
         FirmwareDomain::channels;
     #[used]
