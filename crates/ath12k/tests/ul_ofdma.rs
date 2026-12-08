@@ -297,6 +297,15 @@ fn exact_commands() -> Result<(), Box<dyn std::error::Error>> {
         );
         let mu = request(&users, Trigger::Mu);
         let mut txn = Transaction::reserve(mu, &caps, table).map_err(|e| format!("{e:?}"))?;
+        // Changing only the later peer's admitted rate set does not alter
+        // the MU wire bytes, but it does invalidate the reserved snapshot.
+        let mut changed = users;
+        changed[1].rates.mcs ^= 1;
+        assert_eq!(
+            txn.arm(request(&changed, Trigger::Mu), &caps, table),
+            Err(Error::Identity)
+        );
+        assert_eq!(txn.phase(), Phase::Reserved);
         assert_eq!(
             txn.arm(mu, &caps, table),
             Ok(wire(&[

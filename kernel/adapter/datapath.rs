@@ -855,6 +855,9 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
         with(&self.command, |command| {
             command.drain(proof, |aborted| self.sink.reo_aborted(aborted))
         })?;
+        // The group fence and joined admission make this pool exclusive.
+        // Move its original worker out of the IRQ-save lock before invoking
+        // upper retirement; never unmap DMA or enter Core with it held.
         with(&self.tx, |tx| {
             tx.drain(proof, |owner| self.sink.tx_aborted(owner, proof))
         })?;
@@ -1077,6 +1080,7 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
 
     /// Select a TCL ring only at publication. EBUSY leaves the exact
     /// original prepared packet available to retry another ring.
+    #[inline(never)]
     pub(crate) fn submit(
         &self,
         index: u8,

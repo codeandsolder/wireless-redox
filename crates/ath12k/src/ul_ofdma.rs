@@ -182,7 +182,15 @@ fn live(registry: &Registry<'_>, peer: Resolved) -> Result<(), Error> {
 }
 
 impl Request<'_> {
-    fn prepare(self, services: &Services, registry: &Registry<'_>) -> Result<Prepared, Error> {
+    // Visit the validated members individually rather than constructing a
+    // second full transaction on the kernel stack during revalidation.
+    #[inline(never)]
+    fn qualify(
+        &self,
+        services: &Services,
+        registry: &Registry<'_>,
+        mut member: impl FnMut(usize, Member),
+    ) -> Result<([u8; MAX_BYTES], usize), Error> {
         if self.role != Kind::Ap || !services.contains(SERVICE) || !services.contains(HE_SERVICE) {
             return Err(Error::Unsupported);
         }
@@ -198,7 +206,6 @@ impl Request<'_> {
             return Err(Error::Geometry);
         }
         let first = self.users.first().ok_or(Error::Geometry)?;
-        let mut members = [None; MAX_PEERS];
         let mut occupied = [0; 4];
         for (index, user) in self.users.iter().enumerate() {
             live(registry, user.peer)?;
@@ -234,25 +241,19 @@ impl Request<'_> {
                 }
                 *used |= new;
             }
-            members[index] = Some(Member {
-                peer: user.peer,
-                scope: user.scope,
-                footprint,
-                rates: user.rates,
-            });
+            member(
+                index,
+                Member {
+                    peer: user.peer,
+                    scope: user.scope,
+                    footprint,
+                    rates: user.rates,
+                },
+            );
         }
-        let (bytes, len) = self.encode(first, count)?;
-        Ok(Prepared {
-            route: self.route,
-            generation: self.generation,
-            trigger: self.trigger,
-            members,
-            timeout_ns: self.timeout_ns,
-            bytes,
-            len,
-        })
+        self.encode(first, count)
     }
-    fn encode(self, first: &User<'_>, count: usize) -> Result<([u8; MAX_BYTES], usize), Error> {
+    fn encode(&self, first: &User<'_>, count: usize) -> Result<([u8; MAX_BYTES], usize), Error> {
         let mut bytes = [0; MAX_BYTES];
         let len = match self.trigger {
             Trigger::Su(su) => {
@@ -566,13 +567,27 @@ impl Transaction {
         services: &Services,
         registry: &Registry<'_>,
     ) -> Result<Self, Error> {
-        Ok(Self {
-            prepared: request.prepare(services, registry)?,
+        let mut transaction = Self {
+            prepared: Prepared {
+                route: request.route,
+                generation: request.generation,
+                trigger: request.trigger,
+                members: [None; MAX_PEERS],
+                timeout_ns: request.timeout_ns,
+                bytes: [0; MAX_BYTES],
+                len: 0,
+            },
             phase: Phase::Reserved,
             published: None,
             last: None,
             feedback: None,
-        })
+        };
+        let (bytes, len) = request.qualify(services, registry, |index, member| {
+            transaction.prepared.members[index] = Some(member);
+        })?;
+        transaction.prepared.bytes = bytes;
+        transaction.prepared.len = len;
+        Ok(transaction)
     }
 
     /// Revalidate the original snapshot immediately before publication.
@@ -587,7 +602,16 @@ impl Transaction {
         if self.phase != Phase::Reserved {
             return Err(Error::Phase);
         }
-        if request.prepare(services, registry)? != self.prepared {
+        let prepared = &self.prepared;
+        let mut same = request.route == prepared.route
+            && request.generation == prepared.generation
+            && request.trigger == prepared.trigger
+            && request.timeout_ns == prepared.timeout_ns
+            && request.users.len() == prepared.members.iter().flatten().count();
+        let (bytes, len) = request.qualify(services, registry, |index, member| {
+            same &= prepared.members[index] == Some(member);
+        })?;
+        if !same || bytes != prepared.bytes || len != prepared.len {
             return Err(Error::Identity);
         }
         self.phase = Phase::Armed;
