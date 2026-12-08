@@ -279,3 +279,47 @@ fn six_ghz_eht_320_requires_actual_common_width_and_complete_capabilities() -> R
     );
     Ok(())
 }
+
+#[test]
+fn station_capability_dependencies_reject_invalid_associations() -> Result<(), String> {
+    let caps = inventory(0, true)?;
+    let radio = check(BandProfile::new(&caps, Band::Ghz5, true))?.ok_or("mid band")?;
+    let streams = Streams { tx: 4, rx: 3 };
+    let he = he();
+    let ht = ht();
+    let eht = [0; 20];
+    let input = station(&[12, 24, 48, 108]);
+    for peer in [
+        Peer {
+            he: Some(&he),
+            flags: None,
+            ..input
+        },
+        Peer {
+            eht: Some(&eht),
+            ..input
+        },
+        Peer {
+            he: Some(&he),
+            he_6ghz: Some(0x061d),
+            ht: Some(&ht),
+            ..input
+        },
+    ] {
+        assert_eq!(
+            negotiate(TARGET, context(&radio, 28, streams), peer).err(),
+            Some(Error::Capability)
+        );
+    }
+    let params = check(negotiate(
+        TARGET,
+        context(&radio, 10, streams),
+        Peer {
+            ht: Some(&ht),
+            flags: None,
+            ..input
+        },
+    ))?;
+    assert_eq!(params.parameters().ht_rates, []);
+    Ok(())
+}
