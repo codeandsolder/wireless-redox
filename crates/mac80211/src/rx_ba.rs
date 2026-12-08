@@ -179,6 +179,12 @@ impl Agreement {
         )
     }
 
+    /// Encoding negotiated with the peer for subsequent action frames.
+    #[must_use]
+    pub const fn encoding(self) -> Encoding {
+        self.encoding
+    }
+
     /// Encode the success response into caller-provided storage.
     ///
     /// The advertised receiver A-MSDU capability is independent of whether

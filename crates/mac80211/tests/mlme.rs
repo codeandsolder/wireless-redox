@@ -923,6 +923,54 @@ fn standalone_mlo_extends_exact_primary_and_gates_dormant_links() -> Test {
     check(sta.port_result(opening, true, 10))?;
     assert_eq!(sta.admission(source(id, primary, 0)), Admission::Data);
     assert_eq!(sta.admission(source(id, secondary, 3)), Admission::Closed);
+    check_secondary_management(&mut sta, id, primary, secondary)
+}
+
+fn check_secondary_management(
+    sta: &mut Station,
+    id: ConnectionId,
+    primary: Link,
+    secondary: Link,
+) -> Test {
+    // Dormant data link is still part of the associated management
+    // topology. Public/action/beacon ingress retains its exact link.
+    assert_eq!(
+        receive(
+            sta,
+            source(id, secondary, 3),
+            secondary.local,
+            secondary.peer,
+            13,
+            &[4, 0],
+            11
+        )?,
+        Effect::NONE
+    );
+    let mut beacon = [0; 36];
+    beacon[0] = 0x80;
+    beacon[4..10].fill(255);
+    beacon[10..16].copy_from_slice(&secondary.peer.bytes());
+    beacon[16..22].copy_from_slice(&secondary.peer.bytes());
+    let parsed = check(Frame::parse(&beacon))?;
+    let admitted = Admitted {
+        header: check(Header::parse(parsed))?,
+        wire_header: parsed.header(),
+        body: parsed.body(),
+        proof: None,
+    };
+    let mut scratch = Scratch {
+        multi_link: &mut [],
+        profile: &mut [],
+    };
+    assert_eq!(
+        check(sta.receive(source(id, secondary, 3), &admitted, &mut scratch, 12))?,
+        Effect::NONE
+    );
+    assert!(
+        sta.receive(source(id, primary, 0), &admitted, &mut scratch, 12)
+            .is_err()
+    );
+    assert!(sta.connected());
     Ok(())
 }
 

@@ -1214,13 +1214,22 @@ impl Station {
         let addresses = frame.header.addresses;
         let subtype = frame.header.control.subtype();
         let disconnect = matches!(subtype, 10 | 12);
+        // Management reception is not restricted to the primary link.
+        // Auth/assoc exchanges are; admitted action and beacon frames
+        // belong to any actually associated link. Group disconnect and
+        // beacon traffic must use the broadcast address.
+        let connected_management = matches!(subtype, 8 | 13);
+        let group = disconnect || connected_management;
+        if disconnect && frame.header.group() && addresses.receiver != [255; 6] {
+            return Err(Error::Stale);
+        }
         if !live.request.target.matches(
             source.id,
             source.lifetime,
             addresses.receiver,
             addresses.transmitter,
             addresses.bssid.ok_or(Error::Stale)?,
-            disconnect,
+            group,
         ) {
             return Err(Error::Stale);
         }
@@ -1260,6 +1269,14 @@ impl Station {
                 return Ok(Effect::NONE);
             }
             return self.retire(id, Cause::Peer(kind, wire::reason(frame.body)?), false, now);
+        }
+        if connected_management && let Phase::Connected(assoc, _) = live.phase {
+            if assoc.links & (1 << source.id) == 0 {
+                return Err(Error::Stale);
+            }
+            // The original admitted frame continues to the real action
+            // or beacon owner; it is not an authentication transition.
+            return Ok(Effect::NONE);
         }
         if source.id != live.request.target.primary() {
             return Err(Error::Stale);

@@ -259,10 +259,12 @@ mod lifecycle_check {
         fn data(&self, _: wireless_mt7925::rx_admission::Link, _: mt7925_rx::EthernetBatch) {}
     }
     impl mt7925_association::Management for Diagnostic {
+        fn receive_management(&self, _: mt7925_rx::ManagementPacket) -> Result {
+            Ok(())
+        }
         fn non_data(
             &self,
             _: Epoch,
-            _: Option<wireless_mt7925::management_rx::Capture>,
             _: rx_normalize::Frame<'_, '_, streaming::CpuPacket>,
         ) -> Result {
             Ok(())
@@ -443,7 +445,7 @@ mod lifecycle_check {
     }
 
     fn publish(live: &Live<'_>) -> core::result::Result<usize, tx::Error<Error>> {
-        live.publish_tx(&mut ())
+        live.with_tx_publication(|producer| producer.publish(&mut ()))
     }
 
     unsafe fn suspend(live: &mut Live<'_>) -> core::result::Result<(), mt7925_setup::Failure> {
@@ -470,17 +472,36 @@ mod lifecycle_check {
     ) -> Option<wireless_mt7925::management_rx::Source> =
         |live, link| live.association.management_source(link);
     #[used]
-    static REVALIDATE_MANAGEMENT: fn(
+    static ADMIT_MANAGEMENT: fn(
+        &Live<'_>,
+        wireless_mt7925::management_rx::Capture,
+        &[u8],
+        wireless_mac80211::pmf::Peer,
+        wireless_ieee80211::channel::Channel,
+    )
+        -> core::result::Result<(), wireless_mt7925::management_rx::Error> =
+        |live, capture, bytes, policy, channel| {
+            live.association.with_management(capture, |admission| {
+                admission.admit(bytes, policy, channel).map(|_| ())
+            })
+        };
+    #[used]
+    static INSTALL_INTEGRITY: fn(
         &Live<'_>,
         wireless_mt7925::management_rx::Source,
-        fn(
-            wireless_mt7925::rx_admission::Link,
-            &mut wireless_mac80211::rx_security::KeyTables<'_, mt7925_association::Material>,
-        ) -> Result<()>,
-    ) -> Option<Result<()>> = |live, source, admit| {
+        u8,
+        Option<wireless_mac80211::rx_fragments::PacketNumber>,
+        super::mt7925_runtime_control::integrity::Prepared,
+    ) -> Result<wireless_mac80211::rx_security::Identity> = |live, source, index, initial, key| {
         live.association
-            .with_management(source, admit, |result| result)
+            .install_integrity(source, index, initial, key)
     };
+    #[used]
+    static REMOVE_INTEGRITY: fn(
+        &Live<'_>,
+        wireless_mt7925::management_rx::Source,
+        wireless_mac80211::rx_security::Identity,
+    ) -> Result = |live, source, identity| live.association.remove_integrity(source, identity);
     #[used]
     static ATTACH: fn(
         &Live<'_>,
@@ -561,13 +582,18 @@ mod lifecycle_check {
     ) -> core::result::Result<
         mt7925_association::Lease,
         mt7925_association::Failure,
-    > = |live, peer| live.association.take_pairwise_key(peer);
+    > = |live, peer| {
+        live.association
+            .with_producer(|producer| producer.take_pairwise_key(peer))
+    };
     #[used]
     static REFRESH_PAIRWISE: fn(
         &Live<'_>,
         &mut HardwarePeer,
-    ) -> core::result::Result<(), mt7925_association::Failure> =
-        |live, peer| live.association.refresh_tx_keys(peer);
+    ) -> core::result::Result<(), mt7925_association::Failure> = |live, peer| {
+        live.association
+            .with_producer(|producer| producer.refresh_tx_keys(peer))
+    };
     #[used]
     static RESTORE_KEY: fn(
         &Live<'_>,
@@ -587,18 +613,20 @@ mod lifecycle_check {
         &Live<'_>,
         core::num::NonZeroU64,
         wireless_ieee80211::qos::Tid,
+        Option<wireless_mt7925::rx_dispatch::peer::LaneTicket>,
     ) -> core::result::Result<
         wireless_mt7925::rx_dispatch::peer::LaneTicket,
         mt7925_association::Failure,
-    > = |live, peer, tid| live.association.close_ba(peer, tid);
+    > = |live, peer, tid, expected| live.association.close_ba(peer, tid, expected);
     #[used]
     static SETUP_BA: fn(
         &Live<'_>,
         wireless_mt7925::rx_dispatch::peer::LaneTicket,
-        wireless_mac80211::rx_ba::Agreement,
+        mt7925_association::Ba,
+        Option<wireless_mac80211::rx_ba::Agreement>,
         &[control::BaLink],
     ) -> core::result::Result<(), mt7925_device::Failure> =
-        |live, ticket, agreement, links| live.setup_rx_ba(ticket, agreement, links);
+        |live, ticket, lane, previous, links| live.setup_rx_ba(ticket, lane, previous, links);
     #[used]
     static STOP_BA: fn(
         &Live<'_>,
@@ -695,9 +723,11 @@ mod lifecycle_check {
         now_ms: u64,
         resolve: Resolve<'a>,
     ) -> core::result::Result<usize, tx::Error<Error>> {
-        live.publish_tx(&mut scheduled::SharedBatch::new(
-            registry, rf, radio, scratch, now_ms, resolve,
-        ))
+        live.with_tx_publication(|producer| {
+            producer.publish(&mut scheduled::SharedBatch::new(
+                registry, rf, radio, scratch, now_ms, resolve,
+            ))
+        })
     }
 
     #[used]
@@ -777,6 +807,41 @@ mod lifecycle_check {
 #[allow(dead_code, reason = "compile-only native association qualification")]
 #[path = "../adapter/mt7925_association.rs"]
 mod mt7925_association;
+
+#[allow(
+    dead_code,
+    reason = "compile-only native management inbox qualification"
+)]
+#[path = "../adapter/mt7925_runtime_control.rs"]
+mod mt7925_runtime_control;
+
+mod management_inbox_check {
+    use super::{
+        mt7925_runtime_control::{DeferredRx, Receive},
+        mt7925_rx::ManagementPacket,
+    };
+    use core::num::NonZeroUsize;
+    use kernel::{prelude::*, sync::Arc};
+
+    struct Sink;
+    impl Receive for Sink {
+        fn receive(&self, packet: ManagementPacket) {
+            let _ = packet.with_bytes(|bytes| (packet.capture(), bytes.len()));
+        }
+        fn inactive(&self, _: super::mt7925_runtime_control::ba::Inactive) {}
+    }
+
+    #[used]
+    static ALLOCATE: fn(NonZeroUsize) -> Result<Arc<DeferredRx<Sink>>> =
+        |capacity| DeferredRx::allocate(Sink, capacity);
+    #[used]
+    static ENQUEUE: fn(
+        &Arc<DeferredRx<Sink>>,
+        ManagementPacket,
+    ) -> core::result::Result<(), ManagementPacket> = DeferredRx::enqueue;
+    #[used]
+    static SEAL: fn(&Arc<DeferredRx<Sink>>) = DeferredRx::seal_join;
+}
 
 #[allow(dead_code, reason = "compile-only native netdev TX qualification")]
 #[path = "../adapter/mt7925_netdev.rs"]

@@ -349,14 +349,131 @@ static CLOSE_MANAGEMENT: fn(
     wireless_mt7925::management_rx::Source,
 ) -> DResult<()> = Shared::close_management;
 #[used]
+static QUALIFY_MANAGEMENT: fn(
+    &mut Shared,
+    &Inv<'_>,
+    InterfaceId,
+    mlme::ConnectionId,
+    wireless_cfg80211::runtime::connection::ManagementProtection,
+) -> DResult<()> = Shared::qualify_management;
+#[used]
 static RECEIVE_MANAGEMENT: fn(
     &mut Shared,
     &Inv<'_>,
     wireless_mt7925::management_rx::Capture,
-    &wireless_mac80211::pmf::Admitted<'_>,
+    fn(
+        wireless_mac80211::pmf::Peer,
+        wireless_ieee80211::channel::Channel,
+    ) -> core::result::Result<
+        wireless_mac80211::pmf::Admitted<'static>,
+        wireless_mt7925::management_rx::Error,
+    >,
     &mut mlme::topology::Scratch<'_>,
     u64,
-) -> DResult<mlme::Effect> = Shared::receive_management;
+) -> core::result::Result<
+    super::mt7925_runtime_control::ingress::AcceptedManagement,
+    super::mt7925_runtime_control::ingress::Rejection,
+> = Shared::receive_management;
+type NativeAssociation = super::mt7925_association::Association<Account, Status, Arc<RxReceiver>>;
+type MgmtIngress<'a> = super::mt7925_runtime_control::ingress::Ingress<
+    'a,
+    CompositeProfile,
+    CompositeFrontend,
+    (),
+    RfPolicy,
+>;
+#[used]
+static ROUTE_MANAGEMENT: fn(
+    &MgmtIngress<'_>,
+    &NativeAssociation,
+    super::mt7925_rx::ManagementPacket,
+    &mut mlme::topology::Scratch<'_>,
+    u64,
+) -> core::result::Result<
+    super::mt7925_runtime_control::ingress::Routed,
+    super::mt7925_runtime_control::ingress::Rejected,
+> = |ingress, association, packet, scratch, now| ingress.route(association, packet, scratch, now);
+#[used]
+static PMF_NOTICE_REPORT: fn(
+    &MgmtIngress<'_>,
+    &mut super::mt7925_runtime_control::ingress::Notices,
+    super::mt7925_runtime_control::ingress::Rejected,
+    u64,
+) -> DResult<bool> =
+    |ingress, notices, rejected, now| ingress.report_rejection(notices, rejected, now);
+#[used]
+static PMF_NOTICE_JOIN: fn(
+    &MgmtIngress<'_>,
+    &mut super::mt7925_runtime_control::ingress::Notices,
+) -> DResult<()> = |ingress, notices| ingress.join_notices(notices);
+struct ManagementEffects;
+impl super::mt7925_runtime_control::service::Effects for ManagementEffects {
+    fn accepted(&self, _: super::mt7925_runtime_control::ingress::Routed) {}
+    fn rejected(&self, _: super::mt7925_runtime_control::ingress::Rejection, _: DResult<bool>) {}
+    fn expired(
+        &self,
+        _: super::mt7925_runtime_control::ba::Inactive,
+        _: DResult<Option<super::mt7925_runtime_control::ba::ActionTx>>,
+    ) {
+    }
+}
+type ManagementRxService = super::mt7925_runtime_control::service::Service<
+    PciFrontend,
+    CompositeProfile,
+    CompositeFrontend,
+    (),
+    RfPolicy,
+    ManagementEffects,
+>;
+#[used]
+static ALLOCATE_MANAGEMENT_RX: fn(
+    Epoch,
+    ManagementEffects,
+    NonZeroUsize,
+) -> Result<ManagementRxService> = ManagementRxService::allocate;
+#[used]
+static BIND_MANAGEMENT_RX: fn(
+    &ManagementRxService,
+    Arc<super::mt7925_driver::Port<PciFrontend>>,
+    super::production_core::Core<CompositeProfile, CompositeFrontend, ()>,
+    WiphyId,
+    fn(&mut CompositeFrontend) -> DResult<&mut Shared>,
+    super::genl::Publisher,
+    NonZeroUsize,
+) -> DResult<()> = ManagementRxService::bind;
+#[used]
+static ENQUEUE_MANAGEMENT_RX: fn(
+    &ManagementRxService,
+    super::mt7925_rx::ManagementPacket,
+) -> core::result::Result<(), super::mt7925_rx::ManagementPacket> = ManagementRxService::enqueue;
+#[used]
+static ENQUEUE_BA_EXPIRY: fn(
+    &ManagementRxService,
+    super::mt7925_runtime_control::ba::Inactive,
+) -> core::result::Result<
+    (),
+    super::mt7925_runtime_control::ba::Inactive,
+> = ManagementRxService::enqueue_inactive;
+#[used]
+static JOIN_MANAGEMENT_RX: fn(&ManagementRxService) -> DResult<()> =
+    ManagementRxService::close_join;
+#[used]
+static RX_BA_ACTION: fn(
+    &MgmtIngress<'_>,
+    &Port<PciFrontend>,
+    super::mt7925_runtime_control::ingress::Routed,
+    wireless_mac80211::rx_ba::Capabilities,
+) -> DResult<super::mt7925_runtime_control::ba::Outcome> =
+    |ingress, port, routed, caps| ingress.receive_rx_ba(port, routed, caps);
+#[used]
+static TAKE_ADMITTED_FRAME: fn(
+    super::mt7925_runtime_control::ingress::Routed,
+) -> Result<(usize, bool)> =
+    |routed| routed.into_admitted(|_, _, frame| (frame.body.len(), frame.proof.is_some()));
+#[used]
+static ADMITTED_FRAME: fn(
+    &super::mt7925_runtime_control::ingress::Routed,
+) -> Result<(usize, usize)> = |routed| routed.with_frame(|header, body| (header.len(), body.len()));
 #[used]
 static REGISTER_PEER: fn(&mut Shared, &Inv<'_>, InterfaceId) -> DResult<()> = Shared::register_peer;
 #[used]
@@ -995,6 +1112,11 @@ type ManagementTransport = prod::connection::ManagementTransport<
     Sink,
 >;
 #[used]
+static SEND_BA_REPLY: fn(
+    &ManagementTransport,
+    &mut Option<super::mt7925_runtime_control::ba::ActionTx>,
+) -> DResult<()> = ManagementTransport::submit_ba;
+#[used]
 static MANAGEMENT_TRANSPORT: fn(&MtDevice, InterfaceId) -> DResult<ManagementTransport> =
     MtDevice::management_transport;
 #[used]
@@ -1013,6 +1135,12 @@ static PREPARE_MANAGEMENT_AUTH: fn(
     &ManagementTransport,
     mlme::Ticket,
 ) -> DResult<prod::connection::PreparedManagement> = ManagementTransport::prepare_authentication;
+#[used]
+static TRANSPORT_QUALIFY_MANAGEMENT: fn(
+    &ManagementTransport,
+    mlme::ConnectionId,
+    wireless_cfg80211::runtime::connection::ManagementProtection,
+) -> DResult<()> = ManagementTransport::qualify_management;
 #[used]
 static PREPARE_MANAGEMENT_ASSOC: fn(
     &ManagementTransport,

@@ -310,6 +310,66 @@ where
     pub(crate) inventory: Inventory,
 }
 
+/// One native doorbell under station-operation -> association -> Core.
+/// This receipt owns no data and is consumed by the producer write.
+pub(crate) struct TxPublication<
+    'a,
+    T: Send + 'static,
+    C: Delivery<T>,
+    D: mt7925_association::Delivery,
+> {
+    context: &'a Context,
+    stations: &'a Stations<T, C>,
+    tx: &'a Tx<T, C>,
+    producer: mt7925_association::Producer<'a, T, C, D>,
+}
+
+impl<T: Send + 'static, C: Delivery<T>, D: mt7925_association::Delivery>
+    TxPublication<'_, T, C, D>
+{
+    /// The association gate is already held, so the accepted BA response
+    /// cannot race an inactivity expiry or replacement at the doorbell.
+    pub(crate) fn check_ba(&self, reply: &super::mt7925_runtime_control::ba::ActionTx) -> Result {
+        use super::mt7925_runtime_control::ba::Guard;
+        let current = match reply.guard() {
+            Guard::None => true,
+            Guard::Active(ticket) => self.producer.check_ba(ticket, false),
+            Guard::Retired(ticket) => self.producer.check_ba(ticket, true),
+        };
+        if !current {
+            return Err(Error::from_errno(
+                wireless_cfg80211::dispatch::Error::STALE.linux(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Revalidate native owners and the shared batch before the doorbell.
+    #[inline(never)]
+    pub(crate) fn publish(
+        self,
+        upper: &mut impl tx::Publication<T, Error>,
+    ) -> core::result::Result<usize, tx::Error<Error>> {
+        self.producer.with_tx(|peer| {
+            self.stations.encode(|registry| {
+                if !self.context.ready_for(registry.epoch()) || !self.context.home_tx_allowed() {
+                    return Err(tx::Error::Publication(EBUSY));
+                }
+                self.tx.publish_checked(&mut AccountPublication {
+                    upper,
+                    validate_native: |owner: &Mapped<T>| {
+                        owner
+                            .authority()
+                            .ok_or(EIO)?
+                            .check(registry, self.context.regulatory(), &mut *peer)
+                            .map_err(|_| EACCES)
+                    },
+                })
+            })
+        })
+    }
+}
+
 impl<T, C, E, D, S, F> Live<'_, T, C, E, D, S, F>
 where
     T: Send + 'static,
@@ -451,31 +511,20 @@ where
             .and_then(core::convert::identity)
     }
 
-    /// Revalidate the original prepared batch while the association and
-    /// station registry remain serialized through the producer write.
-    /// A stale owner leaves the entire batch unpublished for cancellation.
+    /// Enter both native producer gates before borrowing shared Core. The
+    /// scoped receipt cannot escape these gates or reacquire them.
     #[inline(never)]
-    pub(crate) fn publish_tx(
+    pub(crate) fn with_tx_publication<R>(
         &self,
-        upper: &mut impl tx::Publication<T, Error>,
-    ) -> core::result::Result<usize, tx::Error<Error>> {
+        operation: impl for<'gate> FnOnce(TxPublication<'gate, T, C, D>) -> R,
+    ) -> R {
         self.stations.serialize_tx(|| {
-            self.association.with_tx(|peer| {
-                self.stations.encode(|registry| {
-                    if !self.context.ready_for(registry.epoch()) || !self.context.home_tx_allowed()
-                    {
-                        return Err(tx::Error::Publication(EBUSY));
-                    }
-                    self.tx.publish_checked(&mut AccountPublication {
-                        upper,
-                        validate_native: |owner: &Mapped<T>| {
-                            owner
-                                .authority()
-                                .ok_or(EIO)?
-                                .check(registry, self.context.regulatory(), &mut *peer)
-                                .map_err(|_| EACCES)
-                        },
-                    })
+            self.association.with_producer(|producer| {
+                operation(TxPublication {
+                    context: self.context,
+                    stations: self.stations,
+                    tx: self.tx,
+                    producer,
                 })
             })
         })
@@ -517,11 +566,22 @@ where
     pub(crate) fn setup_rx_ba(
         &self,
         ticket: wireless_mt7925::rx_dispatch::peer::LaneTicket,
-        agreement: wireless_mac80211::rx_ba::Agreement,
+        lane: mt7925_association::Ba,
+        previous: Option<wireless_mac80211::rx_ba::Agreement>,
         links: &[wireless_mt7925::control::BaLink],
     ) -> core::result::Result<(), Failure> {
+        let agreement = lane.agreement();
+        if lane.domain().peer != ticket.peer() {
+            return Err(EINVAL.into());
+        }
         self.association.qualify_ba(ticket, agreement, links)?;
-        let lane = Association::<T, C, D>::prepare_ba(ticket.peer(), agreement)?;
+        // Replacement closes the old software window first and explicitly
+        // disables its firmware agreement while the lane remains closed.
+        // Never allow direct RX between the old and new window.
+        if let Some(previous) = previous {
+            self.association.qualify_ba(ticket, previous, links)?;
+            self.program_rx_ba(ticket, previous, links, false)?;
+        }
         self.program_rx_ba(ticket, agreement, links, true)?;
         Association::install_ba(self.association, ticket, lane).map_err(|_| EPIPE)?;
         Ok(())
@@ -583,6 +643,7 @@ where
             lease.keys(),
             operation,
             &[binding],
+            false,
         )?;
         Ok(())
     }
@@ -598,8 +659,15 @@ where
         if lease.epoch() != self.context.mailbox.epoch() {
             return Err(Failure::Kernel(EINVAL));
         }
-        self.stations
-            .program_key(self.context, self.engine, lease.keys(), operation, bindings)?;
+        let initial = lease.initial();
+        self.stations.program_key(
+            self.context,
+            self.engine,
+            lease.keys(),
+            operation,
+            bindings,
+            initial,
+        )?;
         Ok(())
     }
 }

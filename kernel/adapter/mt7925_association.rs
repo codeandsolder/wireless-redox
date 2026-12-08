@@ -21,12 +21,13 @@ use wireless_ieee80211::{
     scatter::Cursor,
 };
 use wireless_mac80211::{
+    pmf,
     reorder::{Discard, Slot},
     runtime::tx::{Peer as TxPeer, key::HardwareKeys},
     rx_ba::Agreement,
     rx_data::AggregateFormat,
-    rx_fragments::Progress,
-    rx_security::{KeyTables, Keys, Scope},
+    rx_fragments::{PacketNumber, Progress},
+    rx_security::{Identity, KeyTables, Keys, Scope},
 };
 use wireless_mt7925::{
     key::local,
@@ -50,7 +51,11 @@ use super::{
     irq_lock::{flush, reschedule},
     mt7925::monotonic_ms,
     mt7925_inbox::Mailbox,
-    mt7925_rx::{self, Complete, EthernetBatch, EthernetStage, Fragments, Queued, ReceiveError},
+    mt7925_runtime_control::integrity::{Integrity, Prepared},
+    mt7925_rx::{
+        self, Complete, EthernetBatch, EthernetStage, Fragments, ManagementPacket, Queued,
+        ReceiveError,
+    },
     mt7925_station::Stations,
     mt7925_status,
     streaming::{self, CpuPacket},
@@ -166,6 +171,7 @@ struct FragmentEntry {
 
 struct PeerEntry {
     owner: NativePeer,
+    integrity: Storage<Option<KBox<Integrity>>>,
     fragments: KVVec<FragmentEntry>,
 }
 
@@ -179,6 +185,7 @@ impl PeerEntry {
                 Storage::allocate(peer::LINKS, || None)?,
                 Storage::allocate(peer::LANES, || Lane::Vacant)?,
             )?,
+            integrity: Storage::allocate(peer::LINKS, || None)?,
             fragments: KVVec::new(),
         })
     }
@@ -312,14 +319,12 @@ impl State {
 /// commands or acquire an RX ring lock. Queue control work instead.
 pub(crate) trait Management: Send + Sync + 'static {
     // A management capture is minted only from the actual open peer and
-    // station registry, before the ring may reuse the descriptor. Other
-    // non-data frames still retain their original bytes for discovery.
-    fn non_data(
-        &self,
-        epoch: Epoch,
-        source: Option<ManagementCapture>,
-        frame: rx_normalize::Frame<'_, '_, CpuPacket>,
-    ) -> Result;
+    // station registry, before the ring may reuse the descriptor. It is
+    // detached before publication to the control inbox.
+    fn receive_management(&self, packet: ManagementPacket) -> Result;
+    // Non-data without a qualified receipt is discovery/monitor input,
+    // never a deferred connection event or a new WCID lookup.
+    fn non_data(&self, epoch: Epoch, frame: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result;
     fn rejected(&self, epoch: Epoch, error: ReceiveError);
     fn malformed(&self, epoch: Epoch, packet: PacketKind, error: mac_rx::Error);
     fn discarded(&self, link: Link, reason: Discard);
@@ -443,6 +448,183 @@ fn record_matches(record: Record, link: Link) -> bool {
         && matches!(record.kind, Kind::Peer { peer, link: id, lifetime, .. } if peer == link.peer && id == link.id && lifetime == link.lifetime)
 }
 
+/// Scoped access under the native delivery gate. The original source
+/// can be authenticated once, while shared Core still owns its policy.
+pub(crate) struct ManagementAdmission<
+    'a,
+    T: Send + 'static,
+    C: mt7925_status::Delivery<T>,
+    D: Delivery,
+> {
+    association: &'a Association<T, C, D>,
+    capture: ManagementCapture,
+}
+
+impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery>
+    ManagementAdmission<'_, T, C, D>
+{
+    pub(crate) fn admit<'a>(
+        self,
+        bytes: &'a [u8],
+        policy: pmf::Peer,
+        channel: wireless_ieee80211::channel::Channel,
+    ) -> core::result::Result<pmf::Admitted<'a>, wireless_mt7925::management_rx::Error> {
+        self.association
+            .admit_management_locked(self.capture, bytes, policy, channel)
+    }
+}
+
+/// Scoped delivery-gate ownership for native producers that also join Core.
+/// Enter this gate before Core, then borrow the short association state and
+/// station registry only inside the producer. No MCU wait under this gate.
+pub(crate) struct Producer<'a, T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> {
+    association: &'a Association<T, C, D>,
+}
+
+impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Producer<'_, T, C, D> {
+    pub(super) fn with_tx<R>(
+        &self,
+        operation: impl FnOnce(&mut dyn FnMut(Station) -> Option<OwnerContext>) -> R,
+    ) -> R {
+        self.association.with_tx_locked(operation)
+    }
+
+    /// Access the original host integrity table under the existing gate.
+    /// The caller can join shared Core before entering the native state.
+    pub(crate) fn integrity<R>(
+        &self,
+        source: ManagementSource,
+        operation: impl FnOnce(&mut Integrity) -> R,
+    ) -> Result<R> {
+        self.association.with_integrity_locked(source, operation)
+    }
+
+    /// Rejoin the admitted original action to the same current native
+    /// link and (if protected) exact programming epoch, without replaying.
+    pub(crate) fn check_action(
+        &self,
+        source: ManagementSource,
+        proof: Option<&wireless_mac80211::rx_security::Proof>,
+    ) -> Result {
+        let mut state = self.association.state.lock();
+        if !self.association.admitted(&state) {
+            return Err(EPIPE);
+        }
+        let original = source.link();
+        let entry = state.peer(original.peer).ok_or(ENOENT)?;
+        entry
+            .owner
+            .with_link(original.station, |link, _, keys| {
+                self.association
+                    .stations
+                    .encode(|registry| source.check(registry, link))
+                    .map_err(|_| ENOENT)?;
+                if let Some(proof) = proof {
+                    let scope = Scope::Pairwise { peer: link.peer };
+                    let epoch = keys
+                        .get(scope)
+                        .map_err(|_| EACCES)?
+                        .epoch(proof.identity().index)
+                        .ok_or(EACCES)?;
+                    if proof.identity().scope != scope
+                        || proof.traffic() != wireless_mac80211::rx_security::Traffic::Management
+                        || !proof.matches_epoch(epoch)
+                    {
+                        return Err(EACCES);
+                    }
+                }
+                Ok(())
+            })
+            .ok_or(ENOENT)?
+    }
+
+    /// Inspect the installed recipient BA lane under the already-held
+    /// association gate; do not enter a second producer transaction.
+    pub(crate) fn check_ba(&self, ticket: LaneTicket, retired: bool) -> bool {
+        if retired {
+            self.association.retired_ba(ticket.peer(), ticket.tid()) == Some(ticket)
+        } else {
+            self.association
+                .active_ba(ticket.peer(), ticket.tid())
+                .is_some_and(|(active, _)| active == ticket)
+        }
+    }
+
+    /// Borrow the exact live association key table without duplicating
+    /// either the material or its replay owner.
+    pub(crate) fn data_key<R>(
+        &self,
+        source: ManagementSource,
+        scope: Scope,
+        operation: impl FnOnce(&mut Keys<Material>) -> R,
+    ) -> Result<R> {
+        let mut state = self.association.state.lock();
+        if !self.association.admitted(&state) {
+            return Err(EPIPE);
+        }
+        let original = source.link();
+        state
+            .peer(original.peer)
+            .ok_or(ENOENT)?
+            .owner
+            .with_link(original.station, |link, _, keys| {
+                self.association
+                    .stations
+                    .encode(|registry| source.check(registry, link))
+                    .map_err(|_| ENOENT)?;
+                Ok(operation(keys.get_mut(scope).map_err(|_| EACCES)?))
+            })
+            .ok_or(ENOENT)?
+    }
+
+    /// Check out a virgin key scope while the active station identities
+    /// stay in place. Revoke the shared pairwise view only after checkout.
+    pub(crate) fn take_initial_key(
+        &self,
+        scope: Scope,
+        tx: &mut TxPeer<HardwareKeys>,
+    ) -> core::result::Result<Lease, Failure> {
+        let mut state = self.association.state.lock();
+        if !self.association.admitted(&state) {
+            return Err(EPIPE.into());
+        }
+        let peer = match scope {
+            Scope::Pairwise { peer } | Scope::Group { peer, .. } => peer,
+        };
+        if peer != tx.lifetime() {
+            return Err(EINVAL.into());
+        }
+        let lease = state
+            .peer(peer)
+            .ok_or(ENOENT)?
+            .owner
+            .take_initial_key(scope)?;
+        if matches!(scope, Scope::Pairwise { .. }) {
+            tx.revoke_hardware_keys();
+        }
+        Ok(lease)
+    }
+
+    /// Rejoin only after the actual programming lease has returned.
+    pub(crate) fn refresh_tx_keys(
+        &self,
+        tx: &mut TxPeer<HardwareKeys>,
+    ) -> core::result::Result<(), Failure> {
+        self.association.refresh_tx_keys_locked(tx)
+    }
+
+    /// Revoke shared TX and check out the original closed pairwise table.
+    pub(crate) fn take_pairwise_key(
+        &self,
+        tx: &mut TxPeer<HardwareKeys>,
+    ) -> core::result::Result<Lease, Failure> {
+        tx.revoke_hardware_keys();
+        self.association.take_key_locked(Scope::Pairwise {
+            peer: tx.lifetime(),
+        })
+    }
+}
+
 impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<T, C, D> {
     pub(crate) fn allocate(
         mailbox: Arc<Mailbox>,
@@ -504,34 +686,133 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         (source.link() == link).then_some(source)
     }
 
-    /// Revalidate the exact deferred source. The admission callback may
-    /// commit replay using the original key tables, but must not enter
-    /// Core or wait for firmware. Release state/registry locks before
-    /// delivering the admitted result, still under the delivery gate.
-    pub(crate) fn with_management<A, R>(
+    /// Enter the original delivery gate before entering shared Core.
+    /// The scoped admission can only authenticate this original frame;
+    /// replay and MLME mutation happen under the same ordered gates.
+    /// The closure must not perform hardware access or publish notices.
+    pub(crate) fn with_management<R>(
+        &self,
+        capture: ManagementCapture,
+        route: impl for<'gate> FnOnce(ManagementAdmission<'gate, T, C, D>) -> R,
+    ) -> R {
+        let _gate = self.gate.lock();
+        route(ManagementAdmission {
+            association: self,
+            capture,
+        })
+    }
+
+    fn admit_management_locked<'a>(
+        &self,
+        capture: ManagementCapture,
+        bytes: &'a [u8],
+        policy: pmf::Peer,
+        channel: wireless_ieee80211::channel::Channel,
+    ) -> core::result::Result<pmf::Admitted<'a>, wireless_mt7925::management_rx::Error> {
+        use wireless_mt7925::management_rx::Error as RxError;
+        let source = capture.source();
+        let original = source.link();
+        let mut state = self.state.lock();
+        if !self.admitted(&state) {
+            return Err(RxError::Stale);
+        }
+        let entry = state.peer(original.peer).ok_or(RxError::Stale)?;
+        let integrity = entry
+            .integrity
+            .0
+            .get_mut(usize::from(original.id))
+            .and_then(Option::as_mut)
+            .ok_or(RxError::Stale)?;
+        entry
+            .owner
+            .with_link(original.station, |link, _, keys| {
+                self.stations
+                    .encode(|registry| source.check(registry, link))?;
+                let pmf::Peer::Known {
+                    associated,
+                    pmf,
+                    beacon_required,
+                    encrypted_association,
+                    ..
+                } = policy
+                else {
+                    return Err(RxError::Stale);
+                };
+                let pairwise_required = keys
+                    .pairwise
+                    .as_deref()
+                    .ok_or(RxError::Stale)?
+                    .has_programmed();
+                let policy = pmf::Peer::Known {
+                    associated,
+                    pmf,
+                    beacon_required,
+                    encrypted_association,
+                    pairwise_required,
+                };
+                if capture.hardware_protected() {
+                    capture.admit_hardware(bytes, policy, channel, keys)
+                } else {
+                    integrity.admit(capture, bytes, policy, channel)
+                }
+            })
+            .ok_or(RxError::Stale)?
+    }
+
+    /// Install a host-owned IGTK/BIGTK on the original active link.
+    /// The prepared transform is allocated before acquiring the delivery
+    /// gate. No WFDMA or firmware key table is programmed here.
+    pub(crate) fn install_integrity(
         &self,
         source: ManagementSource,
-        admit: impl FnOnce(Link, &mut KeyTables<'_, Material>) -> A,
-        deliver: impl FnOnce(A) -> R,
-    ) -> Option<R> {
-        let _gate = self.gate.lock();
+        index: u8,
+        initial: Option<PacketNumber>,
+        key: Prepared,
+    ) -> Result<Identity> {
+        self.with_integrity(source, |integrity| integrity.install(index, initial, key))?
+    }
+
+    pub(crate) fn remove_integrity(&self, source: ManagementSource, identity: Identity) -> Result {
+        self.with_integrity(source, |integrity| integrity.remove(identity))?
+    }
+
+    fn with_integrity<R>(
+        &self,
+        source: ManagementSource,
+        operation: impl FnOnce(&mut Integrity) -> R,
+    ) -> Result<R> {
+        self.with_producer(|producer| producer.integrity(source, operation))
+    }
+
+    fn with_integrity_locked<R>(
+        &self,
+        source: ManagementSource,
+        operation: impl FnOnce(&mut Integrity) -> R,
+    ) -> Result<R> {
+        let mut state = self.state.lock();
+        if !self.admitted(&state) {
+            return Err(EPIPE);
+        }
         let original = source.link();
-        let admitted = {
-            let mut state = self.state.lock();
-            if !self.admitted(&state) {
-                return None;
-            }
-            state
-                .peer(original.peer)?
-                .owner
-                .with_link(original.station, |link, _, keys| {
-                    self.stations
-                        .encode(|registry| source.check(registry, link))
-                        .ok()?;
-                    Some(admit(link, keys))
-                })??
-        };
-        Some(deliver(admitted))
+        let entry = state.peer(original.peer).ok_or(ENOENT)?;
+        entry
+            .owner
+            .with_link(original.station, |link, _, _| {
+                self.stations
+                    .encode(|registry| source.check(registry, link))
+            })
+            .ok_or(ENOENT)?
+            .map_err(|_| ENOENT)?;
+        let integrity = entry
+            .integrity
+            .0
+            .get_mut(usize::from(original.id))
+            .and_then(Option::as_mut)
+            .ok_or(ENOENT)?;
+        if integrity.station() != original.station {
+            return Err(ENOENT);
+        }
+        Ok(operation(integrity))
     }
 
     fn capture_management(
@@ -551,15 +832,34 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         bytes[..2].copy_from_slice(&control.to_wire());
         let length = control.fixed_header_len();
         cursor.read_into(bytes.get_mut(2..length)?).ok()?;
-        let source = self.capture_source(epoch, frame.metadata().wlan)?;
-        ManagementCapture::new(
-            source,
-            epoch,
-            frame.metadata(),
-            frame.plan().format(),
-            &bytes[..length],
-        )
-        .ok()
+        let mut state = self.state.lock();
+        if !self.admitted(&state) {
+            return None;
+        }
+        let (station, peer) = self.identity(epoch, frame.metadata().wlan)?;
+        let entry = state.peer(peer)?;
+        entry.owner.with_link(station, |link, _, keys| {
+            let source = self
+                .stations
+                .encode(|registry| ManagementSource::new(registry, link).ok())?;
+            let integrity = entry
+                .integrity
+                .0
+                .get(usize::from(link.id))?
+                .as_ref()?
+                .epochs(link)
+                .ok()?;
+            ManagementCapture::new(
+                source,
+                epoch,
+                frame.metadata(),
+                frame.plan().format(),
+                &bytes[..length],
+                keys,
+                integrity,
+            )
+            .ok()
+        })?
     }
 
     fn arm(this: &Arc<Self>, state: &mut State, now: u64) {
@@ -578,11 +878,25 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
     /// Keep the association revision and peer policy stable across the
     /// checked TX stage or doorbell. The station operation gate must be
     /// acquired first, before this gate and the station registry.
+    pub(crate) fn with_producer<R>(
+        &self,
+        operation: impl for<'gate> FnOnce(Producer<'gate, T, C, D>) -> R,
+    ) -> R {
+        let _gate = self.gate.lock();
+        operation(Producer { association: self })
+    }
+
     pub(super) fn with_tx<R>(
         &self,
         operation: impl FnOnce(&mut dyn FnMut(Station) -> Option<OwnerContext>) -> R,
     ) -> R {
-        let _gate = self.gate.lock();
+        self.with_producer(|producer| producer.with_tx(operation))
+    }
+
+    fn with_tx_locked<R>(
+        &self,
+        operation: impl FnOnce(&mut dyn FnMut(Station) -> Option<OwnerContext>) -> R,
+    ) -> R {
         let mut state = self.state.lock();
         let admitted = self.admitted(&state);
         operation(&mut |station| {
@@ -757,7 +1071,17 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
             },
             true,
         )?;
+        let slot = entry
+            .integrity
+            .0
+            .get_mut(usize::from(link.id))
+            .ok_or(EINVAL)?;
+        if slot.is_some() {
+            return Err(EBUSY.into());
+        }
+        let integrity = Integrity::allocate(link)?;
         entry.owner.attach(link, policy, group)?;
+        *slot = Some(integrity);
         Ok(())
     }
 
@@ -839,7 +1163,14 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
             .iter_mut()
             .find(|entry| entry.owner.stations().any(|id| id == station))
             .ok_or(ENOENT)?;
+        let slot = entry
+            .integrity
+            .0
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|key| key.station() == station))
+            .ok_or(ENOENT)?;
         drop(entry.owner.detach(station)?);
+        drop(slot.take());
         entry.discard_fragments(station);
         Ok(())
     }
@@ -855,22 +1186,23 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
             .position(|entry| entry.owner.identity() == peer)
             .ok_or(ENOENT)?;
         let entry = state.peers.get(index).ok_or(ENOENT)?;
-        if entry.owner.stations().next().is_some() || !entry.owner.keys_returned() {
+        if entry.owner.stations().next().is_some()
+            || !entry.owner.keys_returned()
+            || entry.integrity.0.iter().any(Option::is_some)
+        {
             return Err(EBUSY.into());
         }
         drop(state.peers.remove(index).map_err(|_| EINVAL)?);
         Ok(())
     }
 
-    /// Rejoin the shared TX view of the original native pairwise table.
-    /// Caller holds the upper Core/Port serialization across this and the
-    /// eventual station activation. No material or replay state is copied.
-    pub(crate) fn refresh_tx_keys(
+    /// Rejoin the shared TX view under the existing producer gate.
+    /// No material or replay state is copied.
+    fn refresh_tx_keys_locked(
         &self,
         tx: &mut TxPeer<HardwareKeys>,
     ) -> core::result::Result<(), Failure> {
         tx.revoke_hardware_keys();
-        let _gate = self.gate.lock();
         let mut state = self.state.lock();
         if !self.admitted(&state) {
             return Err(EPIPE.into());
@@ -880,31 +1212,16 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         tx.refresh_hardware_keys(table).map_err(|_| EACCES.into())
     }
 
-    /// Transfer the exact closed pairwise replay/programming table and
-    /// revoke the corresponding shared TX view first. The caller retains
-    /// the original lease through MCU programming and returns it even
-    /// after a failure. No shared gate may reopen it until refresh.
-    pub(crate) fn take_pairwise_key(
-        &self,
-        tx: &mut TxPeer<HardwareKeys>,
-    ) -> core::result::Result<Lease, Failure> {
-        tx.revoke_hardware_keys();
-        self.take_key(Scope::Pairwise {
-            peer: tx.lifetime(),
-        })
-    }
-
     /// Transfer the exact closed remote group replay table. Pairwise
     /// checkout must also revoke the original shared scheduler owner.
     pub(crate) fn take_group_key(&self, scope: Scope) -> core::result::Result<Lease, Failure> {
         if !matches!(scope, Scope::Group { .. }) {
             return Err(EINVAL.into());
         }
-        self.take_key(scope)
+        self.with_producer(|_| self.take_key_locked(scope))
     }
 
-    fn take_key(&self, scope: Scope) -> core::result::Result<Lease, Failure> {
-        let _gate = self.gate.lock();
+    fn take_key_locked(&self, scope: Scope) -> core::result::Result<Lease, Failure> {
         let mut state = self.state.lock();
         if !self.admitted(&state) {
             return Err(EPIPE.into());
@@ -926,8 +1243,12 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         entry.owner.restore_key(lease)
     }
 
-    pub(crate) fn agreement(&self, peer: NonZeroU64, tid: Tid) -> Option<Agreement> {
-        self.state.lock().peer(peer)?.owner.agreement(tid)
+    pub(crate) fn active_ba(&self, peer: NonZeroU64, tid: Tid) -> Option<(LaneTicket, Agreement)> {
+        self.state.lock().peer(peer)?.owner.active_agreement(tid)
+    }
+
+    pub(crate) fn retired_ba(&self, peer: NonZeroU64, tid: Tid) -> Option<LaneTicket> {
+        self.state.lock().peer(peer)?.owner.retired_lane(tid)
     }
 
     /// Allocate the original window before programming BA in firmware.
@@ -953,6 +1274,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         &self,
         peer: NonZeroU64,
         tid: Tid,
+        expected: Option<LaneTicket>,
     ) -> core::result::Result<LaneTicket, Failure> {
         let _gate = self.gate.lock();
         let mut state = self.state.lock();
@@ -960,7 +1282,9 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
             return Err(EPIPE.into());
         }
         let owner = &mut state.peer(peer).ok_or(ENOENT)?.owner;
-        if owner.pending_lane(tid).is_some() {
+        if owner.pending_lane(tid).is_some()
+            || owner.active_agreement(tid).map(|(ticket, _)| ticket) != expected
+        {
             return Err(EBUSY.into());
         }
         Ok(owner.close_lane(tid, drop)?)
@@ -1239,8 +1563,12 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> mt7925_rx::O
         let _gate = self.gate.lock();
         let admitted = self.admitted(&self.state.lock());
         if admitted {
-            let source = self.capture_management(epoch, &frame);
-            self.delivery.management().non_data(epoch, source, frame)
+            if let Some(capture) = self.capture_management(epoch, &frame) {
+                let packet = ManagementPacket::detach(frame, capture)?;
+                self.delivery.management().receive_management(packet)
+            } else {
+                self.delivery.management().non_data(epoch, frame)
+            }
         } else {
             Ok(())
         }
