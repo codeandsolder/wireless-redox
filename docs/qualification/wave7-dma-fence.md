@@ -603,3 +603,83 @@ flush diagnostics are distinct. A positively checked, held,
 group-wide completion contract is still required. No live hardware
 mutation or additional direct AP register access was performed
 during this investigation.
+
+### CE halt register and secure-stop boundary follow-up (2026-12-08)
+
+Both archived WBE 1.3 and 1.4 firmware pairs contain the same CE halt
+handshake. PD1 helper b00107e0 selects the source path at b0010844
+through b0010888 (source base + engine*0x2000 + 0x58, writes
+(old & 0x1b) | 4, polls bit 3) or destination path at b0010800
+through b0010840 (destination base + engine*0x2000 + 0xb8,
+writes (old & 0xe) | 1, polls bit 1). PD2 helper d0010b30 has
+the matching destination path d0010b50..d0010b90 and source path
+d0010b94..d0010bd8. Each returns zero on acknowledgement or four
+after the ten-iteration bounded poll. The enclosing CE teardown
+still discards that failure result.
+
+The archived November 23 WBE 1.3 runtime core corroborates separate
+bases: physical 0x4b433a74/78 contain 0xa0060000/0xa0061000, and
+0x4baa1a8c/90 contain 0x1bb80000/0x1bb81000. Adjacent words at
+0x4b433a7c and 0x4baa1a94 contain 0x00740000 and 0x1bb80000.
+Relative to the common CE engine base the halt registers are
++0x58 and +0x10b8. This agrees with the existing native ring
+geometry (integrated CopyEngine aperture, hybrid Device CE_BASE
+0x01b80000, 0x2000 engine stride, destination +0x1000).
+Firmware virtual addresses are not AP access permissions. This
+is a candidate per-engine quiescence handshake while the radio
+is powered, not a qualified AP write sequence or an interconnect
+drain receipt. The host-configured rings do not cover every
+firmware/partner-owned CE engine.
+
+QSDK IPQ5332 reference checkout cebcb559b8e9f8bc92c1e442615ea039715fff9c:
+ipq5332.dtsi declares tcsr_q6_block at 0x01945000, length 0xe000;
+ipq5332-mi01.7.dts uses qcom,halt-regs with offsets 0xa000, 0x18,
+0x0 for the MPD nodes. Offset 0x18 is exactly the AP address
+0x01945018 that aborted on the previous leased Wave7 attempt.
+The MPD driver qcom_q6v5_mpd.c does not consume these properties.
+The separate qcom_q6v5_wcss.c generic halt helpers use req/ack/idle
+offsets 0/4/8, return void, log failures, and clear the request.
+The root firmware's bridge reset uses different polarity (write
+zero/check zero). Neither the generic driver nor the DT property
+establishes a checked held halt on this platform.
+
+Archived QSEE SVC IO access is not a suitable alternative:
+SMC dispatch records at file offsets 0xc2c34/0xc2c4c map
+0x02000501/0x02000502 to 0x4a62dc84/0x4a62dc18. Both compare
+the address to the six-entry table at 0x4a6b1640 (file 0xb6640):
+0x0193d100, 0x0193d014, 0x0b188030, 0x0b198030, 0x0b1a8030,
+0x0b1b8030. Neither bridge nor PCIe flush registers are admitted.
+Read-only Ghidra export and independent AArch64 instruction checks:
+Acer /home/jan/analysis/wave7-dma-fence-354-20261207/scm-io-handlers.txt.
+
+Root WCSS QDI 0x106 is also not a fence: the dispatch table at
+0xc008feb4 selects 0xc0025974, which calls 0xc0025e4c (single
+return instruction) and returns zero. The root SMP2P path at
+0xc000c444 instead calls 0xc0024934 and checks its result before
+subsequent SMP2P operations. On its conditional request path,
+0xc0024934 calls 0xc0024e1c with service/command 10/3, type 1,
+timeout 3000000, and a 12-byte payload; if the transport succeeds
+it propagates the response word at stack+0x10. The service and
+command match the previously traced QSEE root PAS request. This
+corroborates a checked TME-mediated stop path, but the relevant
+TME ROM implementation and its actual DMA completion semantics
+remain unestablished.
+
+Integration boundary: a powered CE quiescence stage cannot simply
+be added to the existing post-root-offline fence_dma callback.
+Group recovery needs a separately sequenced powered stage if a
+legitimate owner can establish and hold the necessary barriers,
+followed by verified stop/drain completion. Do not treat either
+individual CE acknowledgement or generic root-stop success as
+a complete group receipt.
+
+Two leased read-only wired identity probes were attempted at
+192.168.76.1 (enp4s0f4u2u4, source 192.168.76.2). First SSH
+negotiation offered only ssh-rsa; second used the existing pinned
+RSA host-key entry, per-command algorithm selection, strict host
+key checking and no host-key updates, and the server closed the
+connection before execution. Both leases released; no target
+mutation. No fresh boot identity or firmware hash was obtained.
+Receipts in physical-qualification-20261206:
+wave7-fence-354-20261208-firmware-identity and
+wave7-fence-354-20261208-firmware-identity-pinned-rsa.
