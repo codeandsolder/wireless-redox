@@ -236,6 +236,13 @@ main() (
     test -f "$installed" && test ! -L "$installed"
     cmp -s "$binary" "$installed" || fail 'image module differs from qualified APK'
     cmp -s "$work/files/etc/wave7/native-radio-policy" "$root/etc/wave7/native-radio-policy"
+    for rf_band in 5g 6g; do
+        rf_manifest="etc/wave7/native-radio-firmware-$rf_band.sha256"
+        test -f "$work/files/$rf_manifest" && test ! -L "$work/files/$rf_manifest"
+        "$tree/scripts/wave7/stage-firmware.sh" manifest "$rf_band" > "$work/expected-rf"
+        cmp -s "$work/expected-rf" "$work/files/$rf_manifest" || fail "APK RF pin mismatch: $rf_band"
+        cmp -s "$work/files/$rf_manifest" "$root/$rf_manifest" || fail "image RF pin mismatch: $rf_band"
+    done
     # Verify the real package database, not just files staged into a root.
     installed_pkg() {
         "$apk" --root "$root" --arch "$arch" --network=no --logfile=no \
@@ -257,7 +264,8 @@ main() (
         --candidate "$root/lib/modules" --kernel-symvers "$kernel/Module.symvers" \
         --nm llvm-nm --kernel "$release" --vermagic "$vermagic" \
         --require-module "$module.ko" > "$work/closure.json"
-    "$tree/scripts/wave7/stage-firmware.sh" verify-root "$root"
+    band=$("$tree/scripts/wave7/stage-firmware.sh" selected-band "$config")
+    "$tree/scripts/wave7/stage-firmware.sh" verify-root "$root" "$band"
 
     cat "$work/metadata" "$work/elf" "$work/closure.json"
     modinfo "$binary"
