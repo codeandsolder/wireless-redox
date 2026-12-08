@@ -137,6 +137,8 @@ pub struct StationWme {
 pub struct Peer<'a> {
     /// Peer MAC; absent on delete means all peers.
     pub address: Option<[u8; 6]>,
+    /// MLD address, distinct from the original link address.
+    pub mld_address: Option<[u8; 6]>,
     /// Optional MLO link.
     pub link: Option<u8>,
     /// Association ID.
@@ -205,29 +207,81 @@ fn station_wme<'a>(attrs: &impl Get<'a>) -> Result<Option<StationWme>> {
     }))
 }
 
-fn peer<'a>(attrs: &Request<'a, '_>, command: u8) -> Result<Peer<'a>> {
+fn peer<'a>(attrs: &Request<'a, '_>, command: u8, role: Role) -> Result<Peer<'a>> {
     let address = attrs.mac(u::NL80211_ATTR_MAC)?;
     if address.is_none() && command != u::NL80211_CMD_DEL_STATION
         || address.is_some_and(|a| !unicast(a))
     {
         return Err(Error::INVALID);
     }
-    let flags = attrs
+    let mut flags = attrs
         .bytes(u::NL80211_ATTR_STA_FLAGS2)
         .map(|s| {
             let v = s.first_chunk::<8>().ok_or(Error::INVALID)?;
             let mask = u32::from_ne_bytes([v[0], v[1], v[2], v[3]]);
             let set = u32::from_ne_bytes([v[4], v[5], v[6], v[7]]);
+            if mask & 1 != 0 {
+                return Err(Error::INVALID);
+            }
             Ok::<_, Error>((mask, set & mask))
         })
         .transpose()?;
+    if flags.is_none()
+        && let Some(legacy) = attrs.attr(u::NL80211_ATTR_STA_FLAGS)
+    {
+        let mask = match role {
+            Role::Ap | Role::ApVlan | Role::P2pGo => 0x1e,
+            Role::Station | Role::P2pClient => 0x42,
+            Role::Mesh => 0x32,
+            _ => return Err(Error::INVALID),
+        };
+        let mut set = 0u32;
+        for flag in legacy.children() {
+            if flag.kind() > u::NL80211_STA_FLAG_TDLS_PEER {
+                return Err(Error::INVALID);
+            }
+            if flag.kind() != 0 {
+                set |= 1 << flag.kind();
+            }
+        }
+        flags = Some((mask, set & mask));
+    }
+    let mut aid = attrs.u16(u::NL80211_ATTR_STA_AID)?;
+    let listen_interval = attrs.u16(u::NL80211_ATTR_STA_LISTEN_INTERVAL)?;
+    let rates = attrs.bytes(u::NL80211_ATTR_STA_SUPPORTED_RATES);
+    let mld_address = attrs.mac(u::NL80211_ATTR_MLD_ADDR)?;
+    if mld_address.is_some_and(|mac| !unicast(mac)) {
+        return Err(Error::INVALID);
+    }
+    if command == u::NL80211_CMD_NEW_STATION {
+        if let Some(peer_aid) = attrs.u16(u::NL80211_ATTR_PEER_AID)? {
+            if matches!(role, Role::Ap | Role::ApVlan | Role::P2pGo | Role::Mesh) {
+                return Err(Error::INVALID);
+            }
+            aid = Some(peer_aid);
+        }
+        if aid.is_none() || listen_interval.is_none() || rates.is_none() {
+            return Err(Error::INVALID);
+        }
+        if matches!(role, Role::Ap | Role::ApVlan | Role::P2pGo) {
+            let (mut mask, mut set) = flags.unwrap_or_default();
+            let auth_assoc =
+                (1 << u::NL80211_STA_FLAG_AUTHENTICATED) | (1 << u::NL80211_STA_FLAG_ASSOCIATED);
+            if mask & auth_assoc == 0 {
+                mask |= auth_assoc;
+                set |= auth_assoc;
+            }
+            flags = Some((mask, set));
+        }
+    }
     Ok(Peer {
         address,
+        mld_address,
         link: link_number(attrs)?,
-        aid: attrs.u16(u::NL80211_ATTR_STA_AID)?,
-        listen_interval: attrs.u16(u::NL80211_ATTR_STA_LISTEN_INTERVAL)?,
+        aid,
+        listen_interval,
         flags,
-        rates: attrs.bytes(u::NL80211_ATTR_STA_SUPPORTED_RATES),
+        rates,
         capability: attrs.u16(u::NL80211_ATTR_STA_CAPABILITY)?,
         extended: attrs.bytes(u::NL80211_ATTR_STA_EXT_CAPABILITY),
         ht: attrs.bytes(u::NL80211_ATTR_HT_CAPABILITY),
@@ -794,9 +848,15 @@ fn interface_operation<'a, P: ProfileSource>(
         u::NL80211_CMD_GET_STATION => {
             Operation::GetStation(t, required(attrs.mac(u::NL80211_ATTR_MAC)?)?)
         }
-        u::NL80211_CMD_NEW_STATION => Operation::NewStation(t, peer(attrs, cmd)?),
-        u::NL80211_CMD_SET_STATION => Operation::SetStation(t, peer(attrs, cmd)?),
-        u::NL80211_CMD_DEL_STATION => Operation::DeleteStation(t, peer(attrs, cmd)?),
+        u::NL80211_CMD_NEW_STATION => {
+            Operation::NewStation(t, peer(attrs, cmd, t.interface.spec.role)?)
+        }
+        u::NL80211_CMD_SET_STATION => {
+            Operation::SetStation(t, peer(attrs, cmd, t.interface.spec.role)?)
+        }
+        u::NL80211_CMD_DEL_STATION => {
+            Operation::DeleteStation(t, peer(attrs, cmd, t.interface.spec.role)?)
+        }
         u::NL80211_CMD_REGISTER_FRAME => Operation::RegisterFrame(
             t,
             attrs.u16(u::NL80211_ATTR_FRAME_TYPE)?.unwrap_or(0x00d0),

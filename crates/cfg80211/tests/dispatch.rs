@@ -2149,6 +2149,11 @@ fn station_mutation_preserves_wme_and_link_capabilities() -> TestResult {
         let request = message(command, |a| {
             index(a)?;
             a.push(u::NL80211_ATTR_MAC, &PEER)?;
+            if command == u::NL80211_CMD_NEW_STATION {
+                a.u16(u::NL80211_ATTR_STA_AID, 23)?;
+                a.u16(u::NL80211_ATTR_STA_LISTEN_INTERVAL, 7)?;
+                a.push(u::NL80211_ATTR_STA_SUPPORTED_RATES, &[12, 24, 48])?;
+            }
             a.push(u::NL80211_ATTR_STA_FLAGS2, &flags)?;
             a.push(u::NL80211_ATTR_HE_6GHZ_CAPABILITY, &[0x35, 0x12])?;
             a.u8(u::NL80211_ATTR_OPMODE_NOTIF, 0x21)?;
@@ -2165,6 +2170,12 @@ fn station_mutation_preserves_wme_and_link_capabilities() -> TestResult {
         assert_eq!(peer.flag(u::NL80211_STA_FLAG_WME), Some(true));
         assert_eq!(peer.flag(u::NL80211_STA_FLAG_AUTHORIZED), Some(false));
         assert_eq!(peer.flag(u::NL80211_STA_FLAG_MFP), None);
+        if command == u::NL80211_CMD_NEW_STATION {
+            assert_eq!(peer.flag(u::NL80211_STA_FLAG_AUTHENTICATED), Some(true));
+            assert_eq!(peer.flag(u::NL80211_STA_FLAG_ASSOCIATED), Some(true));
+        } else {
+            assert_eq!(peer.flag(u::NL80211_STA_FLAG_ASSOCIATED), None);
+        }
         assert_eq!(peer.he_6ghz, Some(0x1235));
         assert_eq!(peer.operating_mode, Some(0x21));
         let wme = peer.wme.ok_or("lost WME")?;

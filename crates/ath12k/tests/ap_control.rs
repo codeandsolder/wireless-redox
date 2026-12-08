@@ -444,3 +444,38 @@ fn ap_beacon_pmf_policy_cannot_be_downgraded_or_invented_by_update() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn beacon_security_elements_are_immutable_during_live_replacement() -> Result<(), String> {
+    use wireless_ath12k::ap_control::{Network, StartIntent};
+    let mut head = [HEAD.as_slice(), b"\x00\x06native"].concat();
+    head[34] |= 0x10;
+    let request = Network {
+        ssid: None,
+        hidden: 0,
+        interval: 100,
+        dtim: NonZeroU8::new(2).ok_or("period")?,
+    };
+    let wpa = b"\xdd\x16\x00\x50\xf2\x01\x01\x00\x00\x50\xf2\x02\x01\x00\x00\x50\xf2\x04\x01\x00\x00\x50\xf2\x02";
+    let tail = [RSN_REQUIRED, wpa.as_slice()].concat();
+    let current = check(BeaconTemplate::new(&head, &tail))?;
+    let intent = check(StartIntent::new(TARGET, ADDRESS, current, request))?;
+    let security = intent.security();
+    assert!(security.privacy && security.rsn && security.wpa);
+    let unrelated = [tail.as_slice(), &[1, 1, 0x82]].concat();
+    let update = check(BeaconTemplate::new(&head, &unrelated))?;
+    check(intent.validate_update(TARGET, ADDRESS, current, update))?;
+    let mut changed = tail.clone();
+    changed[7] = 8; // group cipher changed, PMF policy unchanged.
+    let update = check(BeaconTemplate::new(&head, &changed))?;
+    assert_eq!(
+        intent.validate_update(TARGET, ADDRESS, current, update),
+        Err(Error::Template)
+    );
+    let only_rsn = check(BeaconTemplate::new(&head, RSN_REQUIRED))?;
+    assert_eq!(
+        intent.validate_update(TARGET, ADDRESS, current, only_rsn),
+        Err(Error::Template)
+    );
+    Ok(())
+}
