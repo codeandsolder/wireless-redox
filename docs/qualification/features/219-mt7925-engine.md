@@ -145,6 +145,57 @@ Oracle sources and disassembly under
 Commands use uv Python, managed sccache clang and qemu-riscv32.
 No need to retain compiled oracle executables.
 
+## Bounded native transaction
+
+The native executor in `ftm/engine/transaction.rs` consumes the
+recovered register plans and original fine search rather than
+replicating the arithmetic. Its `EngineIo` contract requires a live
+report owner, exclusion of the MCU report handler, serialized both-bank
+PHY/remap access and a boot epoch checked throughout the transaction.
+A noncopyable `EngineHistory` is tied to the existing device-instance
+and boot-generation identity, and persists the residual across stages,
+passes and reports. Loss of ownership or failed cleanup invalidates
+the history. A newly booted device needs independently initialized or
+imported residual state.
+
+The executor enables the ordinary two-bank path, selects mode 3,
+initializes and uploads 1344 coefficients, runs bounded initial-power
+and fresh-candidate searches, averages the signed per-pass estimates
+and disables the original receive-mode/enable fields. The original
+per-operation polling limit and a separate total poll budget prevent
+unbounded waits. The execution path currently admits logical/physical
+zero and ordinary mode zero; the ROM reset dispatch for logical one
+is unresolved, unlike the pure register-planning arithmetic.
+
+The caller retains the unacknowledged report until cleanup and
+correlation complete. No implicit RMAC acknowledgement is performed
+by the executor. A failed cleanup returns no successful estimate
+and requires recovery. Coefficient RAM and the other original setup
+registers are retained after successful teardown, matching the stock
+path; this is not a blanket snapshot/restore of unrelated PHY state.
+
+Behavioral integration tests use a modeled device with independent
+sample-bank changes. The test sequence initial strength 1024, gain 64,
+candidate power 16384, first delay 100, second-stage fresh delays 99
+and 90, residual 8, was separately executed using the original RV32
+search oracle (result 90, two stages). Tests require fresh rereads of
+the earlier candidate, not just reads of the newly appended one.
+They also cover a timed-out upload, partially applied writes,
+ownership loss during a write, stale ownership before the first
+write, cross-boot history rejection and final cleanup failure.
+All six transaction and six engine/oracle tests passed, with
+strict Clippy for the affected library and integration targets.
+
+The platform backend remains to be implemented/qualified. The stock
+driver's remap mapping operations do not share an explicit lock
+with the diagnostic module: its saved selector bookkeeping is
+internal to the driver. Do not retain remap selectors across ordinary
+stock driver activity. Conversely, do not stop all host CPUs for
+an entire potentially long coefficient upload/search. A live test
+must use bounded accesses with restored remaps and verify route,
+latch identity and device epoch, or use the exclusive native BAR
+owner with an appropriate PHY ownership contract.
+
 ## Remaining qualification
 
 Native host execution must own the still-latched report, both affected
