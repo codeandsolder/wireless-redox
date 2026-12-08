@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Common CCMP/GCMP extended-IV wire layout.
 
+pub mod rsn;
 /// Failure to decode or construct a cipher IV.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
