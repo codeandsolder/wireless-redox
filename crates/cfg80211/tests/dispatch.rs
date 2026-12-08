@@ -2134,3 +2134,56 @@ fn runtime_driver_completion_and_exact_timer_retry() -> TestResult {
     checked(cache.release(retired.bss))?;
     Ok(())
 }
+
+#[test]
+fn station_mutation_preserves_wme_and_link_capabilities() -> TestResult {
+    use wireless_mac80211::ap::{AccessCategories, power_save::MaxService};
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Ap)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let mask = (1u32 << u::NL80211_STA_FLAG_WME) | (1 << u::NL80211_STA_FLAG_AUTHORIZED);
+    let set = 1u32 << u::NL80211_STA_FLAG_WME;
+    let flags = [mask.to_ne_bytes(), set.to_ne_bytes()].concat();
+    for command in [u::NL80211_CMD_NEW_STATION, u::NL80211_CMD_SET_STATION] {
+        let request = message(command, |a| {
+            index(a)?;
+            a.push(u::NL80211_ATTR_MAC, &PEER)?;
+            a.push(u::NL80211_ATTR_STA_FLAGS2, &flags)?;
+            a.push(u::NL80211_ATTR_HE_6GHZ_CAPABILITY, &[0x35, 0x12])?;
+            a.u8(u::NL80211_ATTR_OPMODE_NOTIF, 0x21)?;
+            a.nest(u::NL80211_ATTR_STA_WME, |wme| {
+                wme.u8(u::NL80211_STA_WME_UAPSD_QUEUES, 5)?;
+                wme.u8(u::NL80211_STA_WME_MAX_SP, 3)
+            })
+        })?;
+        let (Operation::NewStation(_, peer) | Operation::SetStation(_, peer)) =
+            checked(prepare(context(), &request, 0, &registry, &frontend))?.operation
+        else {
+            return Err("station mutation".into());
+        };
+        assert_eq!(peer.flag(u::NL80211_STA_FLAG_WME), Some(true));
+        assert_eq!(peer.flag(u::NL80211_STA_FLAG_AUTHORIZED), Some(false));
+        assert_eq!(peer.flag(u::NL80211_STA_FLAG_MFP), None);
+        assert_eq!(peer.he_6ghz, Some(0x1235));
+        assert_eq!(peer.operating_mode, Some(0x21));
+        let wme = peer.wme.ok_or("lost WME")?;
+        assert_eq!(wme.delivery, checked(AccessCategories::new(5))?);
+        assert_eq!(wme.max_service, MaxService::Six);
+    }
+    for (queues, max_sp) in [(16, 0), (0, 4)] {
+        let request = message(u::NL80211_CMD_SET_STATION, |a| {
+            index(a)?;
+            a.push(u::NL80211_ATTR_MAC, &PEER)?;
+            a.nest(u::NL80211_ATTR_STA_WME, |wme| {
+                wme.u8(u::NL80211_STA_WME_UAPSD_QUEUES, queues)?;
+                wme.u8(u::NL80211_STA_WME_MAX_SP, max_sp)
+            })
+        })?;
+        assert_eq!(
+            error(prepare(context(), &request, 0, &registry, &frontend)),
+            Some(-22)
+        );
+    }
+    Ok(())
+}
