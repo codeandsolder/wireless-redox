@@ -211,7 +211,7 @@ staging tree. The 25-transition RF matrix, supervisor contrast and
 upgrade identity regressions passed. Physical 6 GHz guard passed as
 above. See OpenWrt native-wireless-production.md for exact staging.
 
-The wireless-side focused gate exercises 87 cases (all passed on
+The wireless-side focused gate exercises 96 cases (all passed on
 2026-12-08; the ten real Kconfig scenarios passed again):
 
 ```sh
@@ -318,3 +318,12 @@ the latter lacks the target context and emits an empty KERNELRELEASE.
 The actual target resolves LINUX_VERSION=6.18.64, raw compiler path,
 staging and Rust linker correctly. Reuse prepared objects only with
 matching Kbuild commands; never suppress command-dependency checking.
+
+The production source revision must be reachable from the fetched
+wireless-redox origin/main, not merely available locally or published
+as a campaign checkpoint. Fetch origin/main before final acceptance.
+OpenWrt source must have no tracked modifications or nonignored
+untracked files. Normal ignored build outputs and the separately
+verified private firmware staging tree remain permitted. Nine real
+Git-history/tree-state predicate regressions passed, bringing the
+focused acceptance suite to 96 checks.
