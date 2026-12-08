@@ -99,7 +99,8 @@ fn decode_captured_phy_input_before_stock_correction() -> Result<(), String> {
         ],
         width_config: 0x8000_0000,
     };
-    let input = EngineInput::decode(report, phy, 0, 0, 0x001f_945a, 0).ok_or("normal report")?;
+    let input = EngineInput::decode(report, phy, 0, 0x0101_0000, 0x801f_945a, 0x2002_0c00)
+        .ok_or("normal report")?;
     assert_eq!(
         (input.width, input.mode, input.request, input.primary),
         (0, 0, 2, 0)
@@ -142,5 +143,77 @@ fn stage_configuration_matches_original_execution() -> Result<(), String> {
     // must not assert those bits.
     let first = StageConfig::new(0, 0, 0, [0; 16]).ok_or("first stage")?;
     assert_eq!(first.state_word(0x0808_4000), 0x4080);
+    Ok(())
+}
+
+#[test]
+fn preparation_matches_original_pass_arguments() -> Result<(), String> {
+    use wireless_mt7925::ftm::engine::Preparation;
+    let fixture = include_bytes!("ftm/engine-pass.bin");
+    let mut records = fixture.as_chunks::<12>().0.iter();
+    let mut input = EngineInput {
+        banks: Banks::new(0, 0).ok_or("banks")?,
+        request: 2,
+        mode: 0,
+        width: 0,
+        primary: 0,
+        signal_class: 0,
+        noise_signal: 6,
+        groups: 1,
+        chains: 2,
+        paths: 2,
+        gain_class: 0,
+        retained_gain: 0,
+        retained_flag: false,
+    };
+    let mut compare = |input, index| -> Result<(), String> {
+        let plan = Preparation::new(input).ok_or("preparation")?;
+        let pass = plan.pass(index).ok_or("pass")?;
+        let expected = records.next().ok_or("fixture")?.as_chunks::<2>().0;
+        assert_eq!(
+            [
+                pass.gain,
+                pass.paths,
+                pass.csd[0][0],
+                pass.csd[0][1],
+                pass.csd[1][0],
+                pass.csd[1][1]
+            ],
+            core::array::from_fn(|i| u16::from_le_bytes(expected[i])),
+            "{input:?} pass {index}"
+        );
+        assert!(plan.pass(plan.pass_count()).is_none());
+        Ok(())
+    };
+    for width in 0..5 {
+        for mode in 0..5 {
+            for primary in 0..16 {
+                for gain_class in [0, 1, 2, 4, 5] {
+                    input.width = width;
+                    input.mode = mode;
+                    input.primary = primary;
+                    input.gain_class = gain_class;
+                    compare(input, 0)?;
+                }
+            }
+        }
+    }
+    input.width = 0;
+    input.mode = 0;
+    input.primary = 0;
+    input.gain_class = 1;
+    for chains in 1..=4 {
+        for groups in 1..=8 {
+            input.chains = chains;
+            input.groups = groups;
+            input.paths = chains * groups;
+            for index in 0..=(input.paths >> 2) {
+                compare(input, index)?;
+            }
+        }
+    }
+    assert!(records.next().is_none());
+    input.chains = 0;
+    assert!(Preparation::new(input).is_none());
     Ok(())
 }
