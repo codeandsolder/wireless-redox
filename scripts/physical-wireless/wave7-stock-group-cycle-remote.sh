@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Idle lab AP only. Temporary source-level stock probe; no installed files changed.
 set -eu
-[ "$#" = 4 ]
-candidate=$1 boot=$2 sha=$3 ssid=$4
+[ "$#" = 5 ]
+candidate=$1 boot=$2 sha=$3 ssid=$4 mode=$5
+case "$mode" in observe) probe=1 ;; halt) probe=2 ;; *) exit 1 ;; esac
 modules=/lib/modules/6.18.64
 driver=/sys/bus/platform/drivers/ath12k_wifi7_ahb
 trace_root=/sys/kernel/tracing
@@ -128,10 +129,10 @@ trap 'cleanup "$@"' EXIT
 trap 'exit 1' HUP INT TERM
 changed=1
 if ! down || ! unload; then die 'original unload failed'; fi
-insmod "$candidate" "$@" wave7_group_probe=1
+insmod "$candidate" "$@" wave7_group_probe="$probe"
 insmod "$modules/ath12k_wifi7.ko"
 if ! bind || ! wifi up || ! wait_ap; then die 'candidate startup failed'; fi
-[ "$(cat /sys/module/ath12k/parameters/wave7_group_probe)" = Y ] || die 'group probe not enabled'
+[ "$(cat /sys/module/ath12k/parameters/wave7_group_probe)" = "$probe" ] || die 'group probe not enabled'
 echo 'candidate AP ready'
 [ -z "$(iw dev "$ap" station dump)" ] || die 'station appeared'
 down || die 'candidate AP did not stop'
@@ -140,7 +141,7 @@ mkdir "$trace"
 echo 0 > "$trace/tracing_on"
 echo 2048 > "$trace/buffer_size_kb"
 echo boot > "$trace/trace_clock"
-awk '$1 ~ /^(ath12k_wave7_group_(cleanup|observe|ce_join)(\..*)?|ath12k_qmi_firmware_stop|ath12k_core_hw_group_cleanup|ath12k_dp_pdev_free|ath12k_dp_rx_pdev_reo_cleanup|ath12k_ce_cleanup_pipes|ath12k_dp_cmn_device_deinit|ath12k_ahb_remove|rproc_shutdown|qcom_scm_pas_shutdown)$/ {print $1}' "$trace_root/available_filter_functions" | sort -u > "$trace/set_ftrace_filter"
+awk '$1 ~ /^(ath12k_wave7_group_(cleanup|observe|ce_join|ce_halt)(\..*)?|ath12k_qmi_firmware_stop|ath12k_core_hw_group_cleanup|ath12k_dp_pdev_free|ath12k_dp_rx_pdev_reo_cleanup|ath12k_ce_cleanup_pipes|ath12k_dp_cmn_device_deinit|ath12k_ahb_remove|rproc_shutdown|qcom_scm_pas_shutdown)$/ {print $1}' "$trace_root/available_filter_functions" | sort -u > "$trace/set_ftrace_filter"
 grep -q '^ath12k_wave7_group_observe' "$trace/set_ftrace_filter" || die 'group observer missing'
 for event in dma_free dma_free_pages dma_free_sgt dma_unmap_phys dma_unmap_sg; do
     dir="$trace/events/dma/$event"
@@ -150,6 +151,8 @@ done
 echo function > "$trace/current_tracer"
 echo 1 > "$trace/tracing_on"
 tracing=1
+tag="wave7-group-run: $$"
+printf '%s\n' "$tag" > /dev/kmsg
 echo group-unbind-start > "$trace/trace_marker"
 unbind || die 'candidate unbind failed'
 echo group-unbind-end > "$trace/trace_marker"
@@ -158,7 +161,7 @@ for p in /sys/class/remoteproc/*; do
     [ "$(cat "$p/state")" = offline ] || die 'processor did not stop'
 done
 echo '=== group logs ==='
-dmesg | grep 'wave7-group:'
+dmesg | awk -v tag="$tag" 'index($0, tag) {seen=1;next} seen && /wave7-group:/ {print}'
 restore "$@" || die 'stock restoration failed'
 changed=0
 [ ! -e /sys/module/ath12k/parameters/wave7_group_probe ] || die 'candidate still loaded'
