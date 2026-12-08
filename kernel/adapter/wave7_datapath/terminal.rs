@@ -81,6 +81,7 @@ impl<M> Queue<M> {
 /// FIFO transfer reverses a detached list outside the IRQ-save lock.
 #[pin_data]
 pub(crate) struct Deferred<M, S> {
+    boot: wireless_ath12k::transport::BootIdentity,
     sink: S,
     #[pin]
     queue: Lock<Queue<M>, IrqSave>,
@@ -94,9 +95,10 @@ kernel::impl_has_delayed_work! {
 }
 
 impl<M: Copy + Send + Sync + 'static, S: Sink<M>> Deferred<M, S> {
-    pub(crate) fn allocate(sink: S) -> Result<Arc<Self>> {
+    pub(crate) fn allocate(boot: wireless_ath12k::transport::BootIdentity, sink: S) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
+                boot,
                 sink,
                 queue <- Lock::new(
                     Queue::new(),
@@ -112,6 +114,14 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<M>> Deferred<M, S> {
             }),
             GFP_KERNEL,
         )
+    }
+
+    pub(crate) fn boot(&self) -> wireless_ath12k::transport::BootIdentity {
+        self.boot
+    }
+
+    pub(crate) fn producer_fault(&self, failure: Failure) {
+        self.sink.status_fault(failure);
     }
 
     fn arm(this: &Arc<Self>, queue: &mut Queue<M>, delay: kernel::time::Jiffies) {

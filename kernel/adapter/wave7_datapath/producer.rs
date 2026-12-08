@@ -173,6 +173,8 @@ pub(crate) fn enqueue_control<I: ProfileSource, R: PolicyProvider, K>(
 
 #[derive(Debug)]
 pub(crate) enum Step {
+    /// Original reservation and immutable physical plan are retained.
+    Ready,
     Published(Identity),
     /// No eligible queue at present. Wait for producer/completion wakeup.
     Idle,
@@ -195,6 +197,7 @@ pub(crate) struct Cursor {
     selected: Option<QueueId>,
     pending: Option<Pending>,
     retired: Option<mac::Packet<HostSkb>>,
+    joined: Option<(HostSkb, mac::Terminal, bool)>,
 }
 
 impl Cursor {
@@ -205,10 +208,11 @@ impl Cursor {
             selected: None,
             pending: None,
             retired: None,
+            joined: None,
         }
     }
 
-    pub(crate) fn take_retired(
+    fn take_retired(
         &mut self,
         statuses: &status::Queue,
     ) -> core::result::Result<Option<mac::Packet<HostSkb>>, Failure> {
@@ -216,6 +220,37 @@ impl Cursor {
             statuses.awaiting(packet.route(), packet.status_cookie())?;
         }
         Ok(self.retired.take())
+    }
+
+    pub(crate) fn idle(&self) -> bool {
+        self.selected.is_none()
+            && self.pending.is_none()
+            && self.retired.is_none()
+            && self.joined.is_none()
+    }
+
+    /// Retire the software packet exactly once. A failed status join retains
+    /// the already retired original skb, never another scheduler receipt.
+    pub(crate) fn finish_retired(
+        &mut self,
+        statuses: &mut status::Queue,
+    ) -> core::result::Result<Option<HostSkb>, Failure> {
+        if self.joined.is_none() {
+            if let Some(packet) = self.take_retired(statuses)? {
+                let (skb, terminal) = packet.retire();
+                self.joined = Some((skb, terminal, false));
+            }
+        }
+        let Some((skb, terminal, acked)) = self.joined.take() else {
+            return Ok(None);
+        };
+        match status::complete(statuses, skb, terminal, acked) {
+            Ok(returned) => Ok(returned),
+            Err(retained) => {
+                self.joined = Some(retained);
+                Err(Failure::Ownership)
+            }
+        }
     }
 
     fn release(
@@ -236,7 +271,7 @@ impl Cursor {
         how: Cancel,
         now: u64,
     ) -> core::result::Result<(), Failure> {
-        if self.retired.is_some() {
+        if self.retired.is_some() || self.joined.is_some() {
             return Err(Failure::Ownership);
         }
         let pending = self.pending.as_mut().ok_or(Failure::Ownership)?;
@@ -250,7 +285,7 @@ impl Cursor {
     /// pool and is retired by WBM or fenced drain.
     pub(crate) fn close<P: htc::Protocol>(
         &mut self,
-        staged: &mut Staged<'_, P>,
+        staged: &mut Staged<P>,
         radio: &mut wireless_core::Radio<HostSkb>,
         now: u64,
     ) -> core::result::Result<(), Failure>
@@ -259,7 +294,9 @@ impl Cursor {
     {
         self.rounds.fill(false);
         self.progressed.fill(false);
-        if !staged.idle() {
+        if let Some(pending) = self.pending.as_ref() {
+            staged.cancel_plan(pending)?;
+        } else if !staged.idle() {
             staged.return_unpublished(radio, &mut self.pending)?;
         }
         if self.pending.is_some() {
@@ -268,19 +305,15 @@ impl Cursor {
         self.release(radio, now)
     }
 
-    /// One bounded scheduling step under the original MAC/RF/control gate.
-    /// Caller chooses the AC and real available TCL rings, and supplies
-    /// the actual live link for the selected immutable route. On an
-    /// invariant failure retain the cursor and staging allocation and
-    /// initiate group recovery; do not silently drop either owner.
+    /// Select and prepare one original packet under Core. Release the
+    /// exact selected queue before returning to the unlocked DMA phase.
     #[inline(never)]
-    pub(crate) fn step<'a, P, I, R, K: 'a>(
+    pub(crate) fn pick<'a, P, I, R, K: 'a>(
         &mut self,
-        staged: &mut Staged<'_, P>,
+        staged: &mut Staged<P>,
         controller: &htc::Controller<P>,
         authorities: &mut Authorities<'_, '_, '_, I, R>,
         ac: Ac,
-        rings: &[u8],
         estimate: fn(&HostSkb) -> u32,
         resolve: impl FnOnce(mac::Route) -> core::result::Result<StationLink<'a, K>, Failure>,
     ) -> core::result::Result<Step, Failure>
@@ -290,11 +323,7 @@ impl Cursor {
         I: ProfileSource,
         R: PolicyProvider,
     {
-        if self.selected.is_some()
-            || self.pending.is_some()
-            || self.retired.is_some()
-            || !staged.idle()
-        {
+        if !self.idle() || !staged.idle() {
             return Err(Failure::Ownership);
         }
         let now = authorities.clock.1;
@@ -309,9 +338,6 @@ impl Cursor {
             Selection::Ready(queue) => queue,
             Selection::Blocked => {
                 self.rounds[ac.index()] = false;
-                // A round with progress can have more work even without a
-                // physical completion (e.g. canceled stale packets). Give
-                // it another bounded pass, but don't spin on a blocked AC.
                 return Ok(if core::mem::take(&mut self.progressed[ac.index()]) {
                     Step::Retry
                 } else {
@@ -321,7 +347,13 @@ impl Cursor {
             Selection::Retry => return Ok(Step::Retry),
         };
         self.selected = Some(queue);
-        let route = authorities.radio.route(queue)?;
+        let route = match authorities.radio.route(queue) {
+            Ok(route) => route,
+            Err(error) => {
+                self.release(authorities.radio, now)?;
+                return Ok(Step::Deferred(error.into()));
+            }
+        };
         let link = match resolve(route) {
             Ok(link) => link,
             Err(error) => {
@@ -333,55 +365,106 @@ impl Cursor {
             self.release(authorities.radio, now)?;
             return Ok(Step::Deferred(error));
         }
-        let result = staged
-            .prepare(controller, authorities, &link, &mut self.pending)
-            .and_then(|()| staged.publish(controller, authorities, &link, rings));
+        let result = staged.plan(
+            controller,
+            authorities,
+            &link,
+            self.pending.as_ref().ok_or(Failure::Ownership)?,
+        );
+        self.release(authorities.radio, now)?;
+        match result {
+            Ok(()) => Ok(Step::Ready),
+            Err(error) => self.reject(staged, authorities.radio, ac, error, now),
+        }
+    }
+
+    /// Perform only the physical mapping phase, outside Core.
+    pub(crate) fn stage<P: htc::Protocol>(
+        &mut self,
+        staged: &mut Staged<P>,
+    ) -> core::result::Result<(), Failure>
+    where
+        P::Metadata: From<super::DataCharge>,
+    {
+        staged.stage(&mut self.pending)
+    }
+
+    /// Reborrow the actual live link after DMA mapping, then arm the exact
+    /// original shared receipt through the physical doorbell.
+    #[inline(never)]
+    pub(crate) fn publish<'a, P, I, R, K: 'a>(
+        &mut self,
+        staged: &mut Staged<P>,
+        controller: &htc::Controller<P>,
+        authorities: &mut Authorities<'_, '_, '_, I, R>,
+        ac: Ac,
+        rings: &[u8],
+        resolve: impl FnOnce(mac::Route) -> core::result::Result<StationLink<'a, K>, Failure>,
+    ) -> core::result::Result<Step, Failure>
+    where
+        P: htc::Protocol,
+        P::Metadata: From<super::DataCharge>,
+        I: ProfileSource,
+        R: PolicyProvider,
+    {
+        let result = resolve(staged.route()?)
+            .and_then(|link| staged.publish(controller, authorities, &link, rings));
         match result {
             Ok(identity) => {
-                self.release(authorities.radio, now)?;
                 self.progressed[ac.index()] = true;
                 Ok(Step::Published(identity))
             }
-            Err(Failure::RecoveryRequired) => {
-                self.release(authorities.radio, now)?;
-                Err(Failure::RecoveryRequired)
-            }
-            Err(error) => {
-                // A failed prepare leaves pending intact. A failed
-                // publication must first return its private mapped owner.
-                if self.pending.is_none() {
-                    staged.return_unpublished(authorities.radio, &mut self.pending)?;
-                }
-                let retry = matches!(&error, Failure::Kernel(e) if *e == EBUSY || *e == ENOMEM)
-                    || matches!(
-                        &error,
-                        Failure::Shared(
-                            dispatch::Error::BUSY
-                                | dispatch::Error::NO_MEMORY
-                                | dispatch::Error::NO_SPACE
-                        )
-                    );
-                self.cancel(
-                    authorities.radio,
-                    if retry {
-                        Cancel::Requeue
-                    } else {
-                        Cancel::Return
-                    },
-                    now,
-                )?;
-                if matches!(&error, Failure::Kernel(e) if *e == EIO)
-                    || matches!(&error, Failure::Ownership)
-                {
-                    return Err(Failure::RecoveryRequired);
-                }
-                if self.retired.is_some() {
-                    self.progressed[ac.index()] = true;
-                    Ok(Step::Retired(error))
-                } else {
-                    Ok(Step::Backpressure(error))
-                }
-            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A failed mapping or publication is either definitely private or
+    /// the physical pool retains the original owner. Never manufacture a
+    /// replacement receipt, or retire ambiguous physical ownership.
+    pub(crate) fn reject<P: htc::Protocol>(
+        &mut self,
+        staged: &mut Staged<P>,
+        radio: &mut wireless_core::Radio<HostSkb>,
+        ac: Ac,
+        error: Failure,
+        now: u64,
+    ) -> core::result::Result<Step, Failure>
+    where
+        P::Metadata: From<super::DataCharge>,
+    {
+        if matches!(error, Failure::RecoveryRequired) {
+            return Err(error);
+        }
+        if let Some(pending) = self.pending.as_ref() {
+            staged.cancel_plan(pending)?;
+        } else {
+            staged.return_unpublished(radio, &mut self.pending)?;
+        }
+        let retry = matches!(&error, Failure::Kernel(e) if *e == EBUSY || *e == ENOMEM)
+            || matches!(
+                &error,
+                Failure::Shared(
+                    dispatch::Error::BUSY | dispatch::Error::NO_MEMORY | dispatch::Error::NO_SPACE
+                )
+            );
+        self.cancel(
+            radio,
+            if retry {
+                Cancel::Requeue
+            } else {
+                Cancel::Return
+            },
+            now,
+        )?;
+        if matches!(&error, Failure::Kernel(e) if *e == EIO) || matches!(&error, Failure::Ownership)
+        {
+            return Err(Failure::RecoveryRequired);
+        }
+        if self.retired.is_some() {
+            self.progressed[ac.index()] = true;
+            Ok(Step::Retired(error))
+        } else {
+            Ok(Step::Backpressure(error))
         }
     }
 

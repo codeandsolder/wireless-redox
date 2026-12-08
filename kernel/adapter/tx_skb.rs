@@ -19,7 +19,7 @@ use kernel::{
 use wireless_ath12k::{
     cookie_pool::{self, Identity},
     dp_hw::{self, Role},
-    platform_lifecycle::{Activity, GroupDrained, Quiesced},
+    platform_lifecycle::{Admission as Barrier, GroupDrained, OwnedActivity, Quiesced},
     srng,
     tcl::{self, Checksums, CommandBuffer, Mapping},
     transport::BootIdentity,
@@ -425,14 +425,14 @@ impl Device {
 
     /// No ownership is transferred until shape, policy, DMA and extension
     /// encoding have succeeded. On failure input remains the original skb.
-    pub(super) fn prepare<'a, M: Copy>(
+    pub(super) fn prepare<M: Copy>(
         &self,
-        activity: Activity<'a>,
+        activity: OwnedActivity<Arc<Barrier>>,
         input: &mut Option<Skb>,
         context: M,
         route: tx_bank::Route,
         metadata: tx_bank::Packet,
-    ) -> Result<Prepared<'a, M>> {
+    ) -> Result<Prepared<M>> {
         let qualified = self.banks.qualify(route, metadata).map_err(|_| EINVAL)?;
         let policy = qualified.policy();
         let mode = qualified.mode();
@@ -523,15 +523,15 @@ impl Device {
     /// ordinary Ethernet packets retain the zero-copy DMA path.
     /// All pre-doorbell failures retain the original Ethernet skb.
     #[inline(never)]
-    pub(super) fn prepare_clear_control<'a, M: Copy>(
+    pub(super) fn prepare_clear_control<M: Copy>(
         &self,
-        activity: Activity<'a>,
+        activity: OwnedActivity<Arc<Barrier>>,
         input: &mut Option<Skb>,
         context: M,
         route: tx_bank::Route,
         tid: Option<wireless_ieee80211::qos::Tid>,
         sequence: wireless_ieee80211::sequence::SequenceControl,
-    ) -> Result<Prepared<'a, M>> {
+    ) -> Result<Prepared<M>> {
         let original = input.as_ref().ok_or(EINVAL)?;
         let shape = Shape::read(original)?;
         if shape.gso || shape.partial {
@@ -593,15 +593,15 @@ impl Device {
 /// Retryable preparation, independent of the selected TCL ring. Failed
 /// ring capacity checks and descriptor writes leave the same DMA owner
 /// here. A successful submission leaves no caller-owned packet.
-pub(crate) struct Prepared<'a, M> {
+pub(crate) struct Prepared<M> {
     boot: BootIdentity,
     buffer: CommandBuffer,
     qualified: tx_bank::Qualified,
     owner: Option<Mapped<M>>,
-    activity: Option<Activity<'a>>,
+    activity: Option<OwnedActivity<Arc<Barrier>>>,
 }
 
-impl<M> Prepared<'_, M> {
+impl<M> Prepared<M> {
     pub(crate) const fn route(&self) -> tx_bank::Route {
         self.qualified.route()
     }
@@ -651,7 +651,7 @@ impl Tcl {
     pub(crate) fn submit<M: Copy>(
         &mut self,
         owners: &mut packets::Tx<Owner<M>>,
-        prepared: &mut Prepared<'_, M>,
+        prepared: &mut Prepared<M>,
         account: impl FnOnce(Charge<M>, Identity),
     ) -> Result<Identity> {
         if prepared.boot != self.boot || owners.boot() != self.boot {
@@ -968,15 +968,15 @@ pub(crate) fn aborted<M: Copy>(
 
 /// Unpublished aggregate retaining all extension and shared packet maps.
 /// The producer lease remains live through failed publication and retry.
-pub(crate) struct PreparedTso<'a, M> {
+pub(crate) struct PreparedTso<M> {
     entries: KVec<Submission<Owner<M>>>,
     aggregate: AggregateCell<M>,
     boot: BootIdentity,
     qualified: tx_bank::Qualified,
-    activity: Option<Activity<'a>>,
+    activity: Option<OwnedActivity<Arc<Barrier>>>,
 }
 
-impl<M: Copy> PreparedTso<'_, M> {
+impl<M: Copy> PreparedTso<M> {
     pub(crate) const fn route(&self) -> tx_bank::Route {
         self.qualified.route()
     }
@@ -1044,14 +1044,14 @@ impl Device {
 
     /// Preflight the actual Linux skb without changing its ownership.
     /// Copy only a header whose DMA end cannot meet the hardware alignment.
-    pub(super) fn prepare_tso<'a, M: Copy>(
+    pub(super) fn prepare_tso<M: Copy>(
         &self,
-        activity: Activity<'a>,
+        activity: OwnedActivity<Arc<Barrier>>,
         input: &mut Option<Skb>,
         context: M,
         route: tx_bank::Route,
         metadata: tx_bank::Packet,
-    ) -> Result<PreparedTso<'a, M>> {
+    ) -> Result<PreparedTso<M>> {
         if route.config().format() != wireless_ath12k::wmi_vdev::DataFormat::Ethernet {
             return Err(unsupported());
         }
@@ -1188,7 +1188,7 @@ impl Tcl {
     pub(crate) fn submit_tso<M: Copy>(
         &mut self,
         owners: &mut packets::Tx<Owner<M>>,
-        prepared: &mut PreparedTso<'_, M>,
+        prepared: &mut PreparedTso<M>,
         account: impl FnOnce(Charge<M>, &[Submission<Owner<M>>]),
     ) -> Result<u32> {
         if prepared.boot != self.boot || owners.boot() != self.boot {

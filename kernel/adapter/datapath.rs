@@ -660,7 +660,7 @@ impl<T> RadioOwners<T> {
 /// per-origin packet access. The caller retains an Arc for retirement
 /// after the Linux IRQ/NAPI set has been closed and joined.
 pub(crate) struct Radio<T, S> {
-    admission: Admission,
+    admission: Arc<Admission>,
     boot: BootIdentity,
     chip: Chip,
     pools: Arc<Pools>,
@@ -694,7 +694,7 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
         let common = KBox::<Common>::new_uninit(GFP_KERNEL)?;
         let radio = Arc::new(
             Self {
-                admission: Admission::new(),
+                admission: Arc::new(Admission::new(), GFP_KERNEL)?,
                 boot,
                 chip,
                 pools,
@@ -1042,9 +1042,9 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
         context: M,
         route: wireless_ath12k::tx_bank::Route,
         metadata: wireless_ath12k::tx_bank::Packet,
-    ) -> Result<tx_skb::Prepared<'_, M>> {
+    ) -> Result<tx_skb::Prepared<M>> {
         let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
-        let activity = self.admission.enter().map_err(|_| EBUSY)?;
+        let activity = Admission::enter_owned(self.admission.clone()).map_err(|_| EBUSY)?;
         self.device
             .prepare(activity, input, context, route, metadata)
     }
@@ -1058,9 +1058,9 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
         route: wireless_ath12k::tx_bank::Route,
         tid: Option<wireless_ieee80211::qos::Tid>,
         sequence: wireless_ieee80211::sequence::SequenceControl,
-    ) -> Result<tx_skb::Prepared<'_, M>> {
+    ) -> Result<tx_skb::Prepared<M>> {
         let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
-        let activity = self.admission.enter().map_err(|_| EBUSY)?;
+        let activity = Admission::enter_owned(self.admission.clone()).map_err(|_| EBUSY)?;
         self.device
             .prepare_clear_control(activity, input, context, route, tid, sequence)
     }
@@ -1071,9 +1071,9 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
         context: M,
         route: wireless_ath12k::tx_bank::Route,
         metadata: wireless_ath12k::tx_bank::Packet,
-    ) -> Result<tx_skb::PreparedTso<'_, M>> {
+    ) -> Result<tx_skb::PreparedTso<M>> {
         let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
-        let activity = self.admission.enter().map_err(|_| EBUSY)?;
+        let activity = Admission::enter_owned(self.admission.clone()).map_err(|_| EBUSY)?;
         self.device
             .prepare_tso(activity, input, context, route, metadata)
     }
@@ -1084,7 +1084,7 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
     pub(crate) fn submit(
         &self,
         index: u8,
-        packet: &mut tx_skb::Prepared<'_, M>,
+        packet: &mut tx_skb::Prepared<M>,
         account: impl FnOnce(tx_skb::Charge<M>, wireless_ath12k::cookie_pool::Identity),
     ) -> Result<wireless_ath12k::cookie_pool::Identity> {
         let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
@@ -1098,7 +1098,7 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
     pub(crate) fn submit_tso(
         &self,
         index: u8,
-        packet: &mut tx_skb::PreparedTso<'_, M>,
+        packet: &mut tx_skb::PreparedTso<M>,
         account: impl FnOnce(
             tx_skb::Charge<M>,
             &[wireless_ath12k::tx_owner::Submission<tx_skb::Owner<M>>],

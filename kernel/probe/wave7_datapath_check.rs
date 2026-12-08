@@ -79,24 +79,29 @@ type Profile = wireless_cfg80211::inventory::Profile<'static>;
 type Policy = wireless_cfg80211::regulatory::Policy<'static>;
 type Authorities<'a, 'i, 'r> = wave::Authorities<'a, 'i, 'r, Profile, Policy>;
 type Link<'a> = wave::StationLink<'a, [u8; 16]>;
-type Staged<'a> = wave::Staged<'a, WaveProtocol>;
+type Staged = wave::Staged<WaveProtocol>;
 #[used]
-static WAVE_NEW: for<'a> fn(
-    &'a super::datapath::RadioOf<WaveProtocol>,
-) -> Result<KBox<Staged<'a>>> = |physical| Staged::new(physical);
+static WAVE_NEW: fn(
+    kernel::sync::Arc<super::datapath::RadioOf<WaveProtocol>>,
+) -> Result<KBox<Staged>> = Staged::new;
 #[used]
-static WAVE_PREPARE: fn(
-    &mut Staged<'_>,
+static WAVE_PLAN: fn(
+    &mut Staged,
     &htc::Controller<WaveProtocol>,
     &mut Authorities<'_, '_, '_>,
     &Link<'_>,
-    &mut Option<wave::Pending>,
-) -> core::result::Result<(), wave::Failure> = |staged, controller, authorities, link, slot| {
-    staged.prepare(controller, authorities, link, slot)
+    &wave::Pending,
+) -> core::result::Result<(), wave::Failure> = |staged, controller, authorities, link, pending| {
+    staged.plan(controller, authorities, link, pending)
 };
 #[used]
+static WAVE_STAGE: fn(
+    &mut Staged,
+    &mut Option<wave::Pending>,
+) -> core::result::Result<(), wave::Failure> = Staged::stage;
+#[used]
 static WAVE_PUBLISH: fn(
-    &mut Staged<'_>,
+    &mut Staged,
     &htc::Controller<WaveProtocol>,
     &mut Authorities<'_, '_, '_>,
     &Link<'_>,
@@ -109,7 +114,7 @@ static WAVE_PUBLISH: fn(
 };
 #[used]
 static WAVE_RETURN: fn(
-    &mut Staged<'_>,
+    &mut Staged,
     &mut wireless_core::Radio<HostSkb>,
     &mut Option<wave::Pending>,
 ) -> core::result::Result<(), wave::Failure> =
@@ -194,29 +199,54 @@ static WAVE_ENQUEUE: fn(
     HostSkb,
 ) -> super::netdev::Submission = wave::producer::enqueue;
 
+fn link_copy<'a>(link: &Link<'a>) -> Link<'a> {
+    wave::StationLink {
+        shared: wireless_cfg80211::runtime::station::TxLink {
+            binding: link.shared.binding,
+            peer: link.shared.peer,
+            station: link.shared.station,
+        },
+        vdev: link.vdev,
+        peer: link.peer,
+        raw_sequence: link.raw_sequence,
+    }
+}
+
 #[used]
-static WAVE_STEP: fn(
+static WAVE_PICK: fn(
     &mut wave::producer::Cursor,
-    &mut Staged<'_>,
+    &mut Staged,
+    &htc::Controller<WaveProtocol>,
+    &mut Authorities<'_, '_, '_>,
+    &Link<'_>,
+    wireless_mac80211::tx_scheduler::Ac,
+    fn(&HostSkb) -> u32,
+) -> core::result::Result<wave::producer::Step, wave::Failure> =
+    |cursor, staged, controller, authorities, link, ac, estimate| {
+        cursor.pick(staged, controller, authorities, ac, estimate, |_| {
+            Ok(link_copy(link))
+        })
+    };
+
+#[used]
+static WAVE_CURSOR_STAGE: fn(
+    &mut wave::producer::Cursor,
+    &mut Staged,
+) -> core::result::Result<(), wave::Failure> = wave::producer::Cursor::stage;
+
+#[used]
+static WAVE_CURSOR_PUBLISH: fn(
+    &mut wave::producer::Cursor,
+    &mut Staged,
     &htc::Controller<WaveProtocol>,
     &mut Authorities<'_, '_, '_>,
     &Link<'_>,
     wireless_mac80211::tx_scheduler::Ac,
     &[u8],
-    fn(&HostSkb) -> u32,
 ) -> core::result::Result<wave::producer::Step, wave::Failure> =
-    |cursor, staged, controller, authorities, link, ac, rings, estimate| {
-        cursor.step(staged, controller, authorities, ac, rings, estimate, |_| {
-            Ok(wave::StationLink {
-                shared: wireless_cfg80211::runtime::station::TxLink {
-                    binding: link.shared.binding,
-                    peer: link.shared.peer,
-                    station: link.shared.station,
-                },
-                vdev: link.vdev,
-                peer: link.peer,
-                raw_sequence: link.raw_sequence,
-            })
+    |cursor, staged, controller, authorities, link, ac, rings| {
+        cursor.publish(staged, controller, authorities, ac, rings, |_| {
+            Ok(link_copy(link))
         })
     };
 
@@ -248,7 +278,7 @@ static WAVE_STATUS_COMPLETE: fn(
 #[used]
 static WAVE_CLOSE: fn(
     &mut wave::producer::Cursor,
-    &mut Staged<'_>,
+    &mut Staged,
     &mut wireless_core::Radio<HostSkb>,
     u64,
 ) -> core::result::Result<(), wave::Failure> =
@@ -309,7 +339,7 @@ static WAVE_DETACH: fn(&TerminalSink) -> wireless_cfg80211::dispatch::Result<()>
     |sink| sink.detach();
 type PhysicalOwner = super::tx_skb::Owner<wave::DataCharge>;
 #[used]
-static WAVE_INBOX: fn(TerminalSink) -> Result<kernel::sync::Arc<TerminalInbox>> =
+static WAVE_INBOX: fn(BootIdentity, TerminalSink) -> Result<kernel::sync::Arc<TerminalInbox>> =
     TerminalInbox::allocate;
 #[used]
 static WAVE_INBOX_TERMINAL: fn(
@@ -328,8 +358,150 @@ static WAVE_INBOX_FENCED: fn(
 #[used]
 static WAVE_INBOX_JOIN: fn(&kernel::sync::Arc<TerminalInbox>) -> Result = TerminalInbox::seal_join;
 
+type Act = wireless_cfg80211::endpoint::Activation<wireless_cfg80211::inventory::Activation>;
+type Rejected = wireless_cfg80211::runtime::station::Rejected<HostSkb>;
+type Frame<'a> = wireless_cfg80211::dispatch::operations::ControlFrame<'a>;
+type Target = wireless_cfg80211::dispatch::Target;
+type Tx<'a> = wireless_cfg80211::runtime::control_port::Transmit<'a>;
 type DResult<T> = wireless_cfg80211::dispatch::Result<T>;
 type Registry<'a> = wireless_cfg80211::inventory::Registry<'a, Profile>;
+type Clock = wave::pump::Clock;
+type Cursor = wave::producer::Cursor;
+type Ac = wireless_mac80211::tx_scheduler::Ac;
+type StepResult = core::result::Result<wave::producer::Step, wave::Failure>;
+
+// The compile-only frontend calls externally supplied projections, so
+// codegen cannot discard the accepted, rejected, or retry paths.
+struct PumpFrontend {
+    boot: BootIdentity,
+    radio: wireless_core::Radio<HostSkb>,
+    statuses: wave::status::Queue,
+    enqueue:
+        fn(&mut Self, &mut Registry<'_>, Act, HostSkb, Clock) -> core::result::Result<(), Rejected>,
+    qualify: for<'a> fn(&Self, &Registry<'_>, Target, Frame<'a>) -> DResult<Tx<'a>>,
+    control: fn(
+        &mut Self,
+        &mut Registry<'_>,
+        Target,
+        Frame<'_>,
+        Tx<'_>,
+        HostSkb,
+        Clock,
+    ) -> core::result::Result<Option<core::num::NonZeroU64>, Rejected>,
+    pick: fn(
+        &mut Self,
+        &mut Registry<'_>,
+        &htc::Controller<WaveProtocol>,
+        &mut Cursor,
+        &mut Staged,
+        Ac,
+        Clock,
+    ) -> StepResult,
+    publish: fn(
+        &mut Self,
+        &mut Registry<'_>,
+        &htc::Controller<WaveProtocol>,
+        &mut Cursor,
+        &mut Staged,
+        Ac,
+        &[u8],
+        Clock,
+    ) -> StepResult,
+}
+
+impl wave::pump::Owner<WaveProtocol, Profile> for PumpFrontend {
+    fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+    fn tx_owners(
+        &mut self,
+    ) -> DResult<(&mut wireless_core::Radio<HostSkb>, &mut wave::status::Queue)> {
+        Ok((&mut self.radio, &mut self.statuses))
+    }
+    fn enqueue(
+        &mut self,
+        r: &mut Registry<'_>,
+        a: Act,
+        p: HostSkb,
+        c: Clock,
+    ) -> core::result::Result<(), Rejected> {
+        (self.enqueue)(self, r, a, p, c)
+    }
+    fn qualify_control<'a>(&self, r: &Registry<'_>, t: Target, f: Frame<'a>) -> DResult<Tx<'a>> {
+        (self.qualify)(self, r, t, f)
+    }
+    fn enqueue_control(
+        &mut self,
+        r: &mut Registry<'_>,
+        t: Target,
+        f: Frame<'_>,
+        q: Tx<'_>,
+        p: HostSkb,
+        c: Clock,
+    ) -> core::result::Result<Option<core::num::NonZeroU64>, Rejected> {
+        (self.control)(self, r, t, f, q, p, c)
+    }
+    fn pick(
+        &mut self,
+        r: &mut Registry<'_>,
+        h: &htc::Controller<WaveProtocol>,
+        c: &mut Cursor,
+        s: &mut Staged,
+        a: Ac,
+        clock: Clock,
+    ) -> StepResult {
+        (self.pick)(self, r, h, c, s, a, clock)
+    }
+    fn publish(
+        &mut self,
+        r: &mut Registry<'_>,
+        h: &htc::Controller<WaveProtocol>,
+        c: &mut Cursor,
+        s: &mut Staged,
+        a: Ac,
+        rings: &[u8],
+        clock: Clock,
+    ) -> StepResult {
+        (self.publish)(self, r, h, c, s, a, rings, clock)
+    }
+}
+
+type PumpSink =
+    kernel::sync::Arc<wave::core_sink::CoreSink<Profile, PumpFrontend, (), ProbeSignals>>;
+type PumpWorker = wave::terminal::Deferred<wave::DataCharge, PumpSink>;
+type Pump = wave::pump::Pump<WaveProtocol, Profile, PumpFrontend, (), PumpSink>;
+type PumpTx = wave::pump::EndpointTx<WaveProtocol, Profile, PumpFrontend, (), PumpSink>;
+type ControlWork = wave::pump::ControlWork<WaveProtocol, Profile, PumpFrontend, (), PumpSink>;
+
+#[used]
+static WAVE_PUMP: fn(
+    super::production_core::Core<Profile, PumpFrontend, ()>,
+    wireless_cfg80211::inventory::WiphyId,
+    super::hif_start::Owner<WaveProtocol>,
+    kernel::sync::Arc<PumpWorker>,
+    core::num::NonZeroUsize,
+    &[u8],
+) -> Result<kernel::sync::Arc<Pump>> = Pump::allocate;
+#[used]
+static WAVE_PUMP_KICK: fn(&kernel::sync::Arc<Pump>) = Pump::kick;
+#[used]
+static WAVE_PUMP_CLOSE: fn(&kernel::sync::Arc<Pump>) -> core::result::Result<(), wave::Failure> =
+    Pump::close_join;
+#[used]
+static WAVE_PUMP_ENQUEUE: fn(&PumpTx, Act, HostSkb) -> super::netdev::Submission =
+    <PumpTx as super::netdev::Transmit>::submit;
+#[used]
+static WAVE_PUMP_CONTROL: fn(
+    &kernel::sync::Arc<Pump>,
+    &PumpFrontend,
+    &Registry<'_>,
+    wireless_cfg80211::runtime::production::Reservation<'_, '_, super::genl::RequestBuffer>,
+) -> DResult<ControlWork> = Pump::reserve_control;
+#[used]
+static WAVE_PUMP_EXECUTE: fn(
+    ControlWork,
+) -> DResult<wireless_cfg80211::runtime::production::Response> = ControlWork::execute;
+
 type RxResult = core::result::Result<wave::receive::Report, super::rx_skb::DeliveryError>;
 type RxPrepared =
     core::result::Result<wave::receive::Publication<WaveEndpoint>, super::rx_skb::DeliveryError>;

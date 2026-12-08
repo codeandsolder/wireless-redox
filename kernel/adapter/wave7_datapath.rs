@@ -10,6 +10,8 @@
 pub(crate) mod core_sink;
 #[path = "wave7_datapath/producer.rs"]
 pub(crate) mod producer;
+#[path = "wave7_datapath/pump.rs"]
+pub(crate) mod pump;
 #[path = "wave7_datapath/receive.rs"]
 pub(crate) mod receive;
 #[path = "wave7_datapath/status.rs"]
@@ -17,7 +19,7 @@ pub(crate) mod status;
 #[path = "wave7_datapath/terminal.rs"]
 pub(crate) mod terminal;
 
-use kernel::prelude::*;
+use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     cookie_pool::Identity,
     peer::Single,
@@ -293,21 +295,21 @@ struct Plan {
 /// Reusable DMA staging storage. Allocate this once with the physical
 /// producer, not on the per-packet kernel stack.
 #[must_use = "publish or return the original mapped owner and receipt"]
-pub(crate) struct Staged<'a, P: htc::Protocol> {
-    physical: &'a datapath::RadioOf<P>,
+pub(crate) struct Staged<P: htc::Protocol> {
+    physical: Arc<datapath::RadioOf<P>>,
     publication: Option<station::Publication>,
     plan: Option<Plan>,
-    packet: Option<tx_skb::Prepared<'a, P::Metadata>>,
+    packet: Option<tx_skb::Prepared<P::Metadata>>,
     returned: Option<HostSkb>,
     armed: bool,
     visible: bool,
 }
 
-impl<'a, P: htc::Protocol> Staged<'a, P>
+impl<P: htc::Protocol> Staged<P>
 where
     P::Metadata: From<DataCharge>,
 {
-    pub(crate) fn new(physical: &'a datapath::RadioOf<P>) -> Result<KBox<Self>> {
+    pub(crate) fn new(physical: Arc<datapath::RadioOf<P>>) -> Result<KBox<Self>> {
         KBox::new_uninit(GFP_KERNEL)?.write_init(try_init!(Self {
             physical,
             publication: None,
@@ -328,30 +330,36 @@ where
             && !self.visible
     }
 
-    /// Map the original normalized Ethernet skb, copying only the
-    /// exceptional native control frame when required by firmware.
-    /// The slot remains occupied on all pre-staging errors. No RF or
-    /// physical route is inferred from a numeric link or peer ID.
+    /// Plan only under the shared control gate. No DMA ownership changes.
     #[inline(never)]
-    pub(crate) fn prepare<I: ProfileSource, R: PolicyProvider, K>(
+    pub(crate) fn plan<I: ProfileSource, R: PolicyProvider, K>(
         &mut self,
         controller: &htc::Controller<P>,
         authorities: &mut Authorities<'_, '_, '_, I, R>,
         link: &StationLink<'_, K>,
-        slot: &mut Option<Pending>,
+        pending: &Pending,
     ) -> core::result::Result<(), Failure> {
         if !self.idle() {
             return Err(Failure::Ownership);
         }
-        let pending = slot.as_mut().ok_or(Failure::Ownership)?;
         self.prepare_shared(authorities, link, pending.reservation)?;
         if let Err(error) = self.qualify(controller, link, pending.reservation) {
             self.publication = None;
             return Err(error);
         }
+        Ok(())
+    }
+
+    /// Map outside the shared gate, retaining the original admission lease.
+    pub(crate) fn stage(&mut self, slot: &mut Option<Pending>) -> core::result::Result<(), Failure> {
+        let pending = slot.as_mut().ok_or(Failure::Ownership)?;
         let plan = self.plan.as_ref().ok_or(Failure::Ownership)?;
+        if pending.reservation != plan.reservation || self.packet.is_some()
+            || self.armed || self.visible || self.returned.is_some() {
+            return Err(Failure::Ownership);
+        }
         match Self::map(
-            self.physical,
+            &self.physical,
             pending,
             self.publication.as_ref().ok_or(Failure::Ownership)?.mac(),
             plan.route,
@@ -368,6 +376,37 @@ where
                 Err(error.into())
             }
         }
+    }
+
+    pub(crate) fn route(&self) -> core::result::Result<mac::Route, Failure> {
+        Ok(self.plan.as_ref().ok_or(Failure::Ownership)?.reservation.route())
+    }
+
+    pub(crate) fn cancel_plan(&mut self, pending: &Pending) -> core::result::Result<(), Failure> {
+        if self.packet.is_some() || self.armed || self.visible || self.returned.is_some()
+            || self.plan.as_ref().is_some_and(|p| p.reservation != pending.reservation) {
+            return Err(Failure::Ownership);
+        }
+        self.plan = None;
+        self.publication = None;
+        Ok(())
+    }
+
+    /// Unmap only a private owner, outside Core; retain the CPU owner until
+    /// the exact shared armed receipt can be rolled back.
+    pub(crate) fn unmap_private(&mut self) -> core::result::Result<(), Failure> {
+        if self.visible {
+            return Err(Failure::RecoveryRequired);
+        }
+        if let Some(packet) = self.packet.as_ref() {
+            if !packet.is_private() || self.returned.is_some() {
+                return Err(Failure::Ownership);
+            }
+            let (skb, _) = self.packet.take().ok_or(Failure::Ownership)?
+                .cancel().ok_or(Failure::Ownership)?;
+            self.returned = Some(skb);
+        }
+        Ok(())
     }
 
     #[inline(never)]
@@ -412,12 +451,12 @@ where
 
     #[inline(never)]
     fn map(
-        physical: &'a datapath::RadioOf<P>,
+        physical: &datapath::RadioOf<P>,
         pending: &mut Pending,
         publication: mac::Publication,
         route: tx_bank::Route,
         metadata: TxMode,
-    ) -> Result<tx_skb::Prepared<'a, P::Metadata>> {
+    ) -> Result<tx_skb::Prepared<P::Metadata>> {
         let context = DataCharge::new(physical.boot(), publication).into();
         match metadata {
             TxMode::Ethernet(metadata) => {
@@ -510,10 +549,8 @@ where
         }
         let plan = self.plan.as_ref().ok_or(Failure::Ownership)?;
         let publication = self.publication.as_ref().ok_or(Failure::Ownership)?;
-        if self.returned.is_none() {
-            let packet = self.packet.take().ok_or(Failure::Ownership)?;
-            let (skb, _) = packet.cancel().ok_or(Failure::Ownership)?;
-            self.returned = Some(skb);
+        if self.packet.is_some() || self.returned.is_none() {
+            return Err(Failure::Ownership);
         }
         if self.armed {
             radio.rollback_unpublished(publication.mac())?;
