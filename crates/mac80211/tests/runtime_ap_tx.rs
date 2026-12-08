@@ -613,3 +613,84 @@ fn firmware_group_uses_self_link_and_original_gtk_through_terminal() -> Test {
     assert_eq!(radio.pending_us(), 0);
     Ok(())
 }
+
+#[test]
+fn firmware_group_cannot_survive_ap_restart_or_bypass_host_dtim() -> Test {
+    use wireless_mac80211::runtime::tx::{GroupSource, group};
+    let (mut ap, id) = ap()?;
+    let native = check(ap.link_mut(id))?;
+    let source = GroupSource {
+        link: id,
+        peer: nz(99)?,
+        key_link: nz(100)?,
+    };
+    let mut radio = radio()?;
+    assert!(matches!(
+        radio.register_group(native, source, PORT.ethertype, false),
+        Err(Error::Admission)
+    ));
+    let config = || Configuration {
+        channel: 36,
+        template: 1,
+        dtim_period: NonZeroU8::MIN,
+        beacon_owner: BeaconOwner::Firmware,
+        group_owner: GroupOwner::Firmware,
+    };
+    let stop = check(native.stop())?;
+    check(native.publish(stop))?;
+    check(native.complete(stop, ApOutcome::Applied))?;
+    let start = check(native.start(config()))?;
+    check(native.publish(start))?;
+    check(native.complete(start, ApOutcome::Applied))?;
+    let mut group = check(radio.register_group(native, source, PORT.ethertype, false))?;
+    check(radio.populate_group(&mut group))?;
+    let keys = Keys::<[u8; 16]>::new(
+        Scope::Group {
+            peer: source.peer,
+            link: source.key_link,
+        },
+        false,
+    );
+    let mut original = packet(0x0800);
+    original[..6].fill(0xff);
+    let live = group::Link {
+        group: &group,
+        ap: native,
+        keys: &keys,
+        selected: None,
+    };
+    check(radio.enqueue_group(&live, original, header, 0))?;
+    let q = selected(&mut radio)?;
+    let (p, reservation) = check(radio.reserve_group(&live, q, |_| 1))?.into_parts();
+    let publication = check(radio.prepare_group(&live, reservation))?;
+    assert_eq!(publication.protection(), Protection::Clear);
+    let stop = check(native.stop())?;
+    check(native.publish(stop))?;
+    check(native.complete(stop, ApOutcome::Applied))?;
+    let start = check(native.start(config()))?;
+    check(native.publish(start))?;
+    check(native.complete(start, ApOutcome::Applied))?;
+    let restarted = group::Link {
+        group: &group,
+        ap: native,
+        keys: &keys,
+        selected: None,
+    };
+    assert_eq!(radio.arm_group(&restarted, &publication), Err(Error::Stale));
+    check(radio.return_queue(q, 1))?;
+    check(radio.close_group(&mut group))?;
+    let original =
+        check(radio.cancel(reservation.erase(), p, Cancel::Return, 2))?.ok_or("lost original")?;
+    let (_, terminal) = original.retire();
+    assert_eq!(
+        terminal.ethernet(),
+        Some((publication.route().erase(), false))
+    );
+    check(radio.retire_group(&mut group))?;
+    let mut fresh = check(radio.register_group(native, source, PORT.ethertype, false))?;
+    check(radio.populate_group(&mut fresh))?;
+    assert_ne!(fresh.route(), Some(publication.route()));
+    check(radio.close_group(&mut fresh))?;
+    check(radio.retire_group(&mut fresh))?;
+    Ok(())
+}

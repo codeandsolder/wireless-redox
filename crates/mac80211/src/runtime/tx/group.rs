@@ -8,7 +8,7 @@ use super::{
     Reserved, Route, key::KeyAuthority,
 };
 use crate::{
-    ap::{GroupOwner, lifecycle::ApLink},
+    ap::{BeaconIdentity, GroupOwner, lifecycle::ApLink},
     rx_security::{KeyEpoch, Scope},
     tx_scheduler::{OwnerId, OwnerSlot, PacketSlot, QueueId, QueueKey, QueueSlot, Traffic},
 };
@@ -19,6 +19,7 @@ use wireless_ieee80211::msdu::EthernetHeader;
 #[derive(Debug)]
 pub struct Group {
     source: GroupSource,
+    start: BeaconIdentity,
     owner: OwnerId,
     route: Option<Route<GroupSource>>,
     closing: bool,
@@ -56,7 +57,10 @@ pub struct Link<'a, K, C, T> {
 impl<K: KeyAuthority, C, T> Link<'_, K, C, T> {
     fn protection(&self, route: Route<GroupSource>) -> Result<Protection, Error> {
         let source = self.group.source;
-        if self.ap.identity() != source.link || self.group.route != Some(route) {
+        if self.ap.identity() != source.link
+            || self.ap.beacon_identity() != Some(self.group.start)
+            || self.group.route != Some(route)
+        {
             return Err(Error::Stale);
         }
         if self.group.closing
@@ -115,8 +119,17 @@ where
         if ap.identity() != source.link {
             return Err(Error::Stale);
         }
+        let start = ap.beacon_identity().ok_or(Error::Admission)?;
+        if !ap.data_allowed()
+            || ap
+                .active()
+                .is_none_or(|config| config.group_owner != GroupOwner::Firmware)
+        {
+            return Err(Error::Admission);
+        }
         Ok(Group {
             source,
+            start,
             owner: self.scheduler.add_group(source.peer, source.link)?,
             route: None,
             closing: false,
