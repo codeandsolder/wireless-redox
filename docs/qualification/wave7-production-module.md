@@ -83,6 +83,26 @@ changing the global report. Persistent DFS primitives from #376 are now
 in the base; #377 must connect their actual storage and radar ownership
 to the production radio lifecycle.
 
+
+Read-only stock Wave7 evidence (2026-12-08, Linux 6.18.64, boot
+a0a58c7e-3367-47f1-b2ce-6817babc4ff1): the global PL DFS-ETSI
+domain contains seven rules, while self-managed phy#9 has eight.
+The global 5470–5725 MHz rule reports 26 dBm and 0 ms CAC; the
+firmware domain splits 5490–5590, 5590–5650, and 5650–5710 MHz,
+each at 30 dBm, with 600000 ms CAC only on the middle interval.
+The connected MLD remained on 2412 MHz / 20 MHz and 5975 MHz /
+160 MHz. These are stock report observations, not a native grant,
+a new firmware transaction, or evidence that arbitrary listed RF
+power is authorized. The lease was released with no configuration
+changes. Raw log SHA-256:
+e5b24d50a42937c2ce21569a555a25bf4f0d63439f0a24189bef33c3049bc096.
+
+The global control path must distinguish user, cell-base, and indoor
+regulatory hints, including socket-owned indoor hints without an alpha2.
+Cross-radio changes must route to the actual live frontends rather than
+only replacing a discovery snapshot. The reserved decoder/router owners
+were notified in #360 and #357 respectively.
+
 ## Partial startup recovery
 
 Private preflight, retained preboot registrations, and irreversible
@@ -127,6 +147,13 @@ against prepared Linux 6.18.64 succeeds: module 1968, ath12k 1952,
 mac80211 1744, cfg80211 1456, ieee80211 544 bytes maximum. Managed
 sccache and pinned nightly used.
 
+
+The preboot rollback checkpoint ce3619e was reconciled with native DFS
+requests and radar events (main 4c7deea). At merge 315d1bc all 152
+focused ath12k/cfg80211 tests passed, including lifecycle, firmware boot,
+WLFW, WMI regulation, dispatch, production, regulatory database, replies,
+policy and constraint tests.
+
 ## Integration boundary
 
 The archived 933c924 shared PHY/wiphy report, verified regulatory
@@ -136,6 +163,12 @@ upper AP/STA control (#356), and packet/completion ownership (#357).
 No dummy fence, unconnected upper or legacy fallback is permitted.
 The present checkpoint is object-qualified, not a linked or physically
 bound native module.
+
+
+The group retains executable module text until its physical owners have
+been successfully retired. Package teardown must explicitly unbind the
+devices before rmmod; a failed non-fallible unbind may leave the module
+pinned for recovery. #272 owns package integration and was notified.
 
 ## Firmware-domain reporting and WLFW retirement
 
