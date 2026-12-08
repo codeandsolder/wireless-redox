@@ -50,6 +50,8 @@ is used by MT7925. It does not establish regulatory authorization.
 Both drivers derive their own capabilities using the shared IEEE HT/VHT/HE/EHT
 wire types and a single native wiphy serializer. EHT MCS/NSS and PPE
 attributes carry their actual wire extent rather than backing-array padding.
+The shared report requires identical physical channel order and retains all
+intrinsic PHY restrictions even after live regulatory policy is installed.
 
 ## Qualification boundary
 
