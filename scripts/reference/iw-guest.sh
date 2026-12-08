@@ -14,11 +14,11 @@ scratch=$(realpath "${4:?scratch directory}")
 iw=$(realpath "${5:?iw executable}")
 shift 5
 : "${1:?managed compiler required}"
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 work=$(mktemp -d "$scratch/iw-client-vm.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
-. "$here/build-oracle.sh"
-compile_oracle "$work" "$init_source" init "$@" -std=gnu17 -O2 -Wall -Wextra -Werror
+. "$here/build-fixture.sh"
+compile_fixture "$work" "$init_source" init "$@" -std=gnu17 -O2 -Wall -Wextra -Werror
 (cd "$work"; "$@" -static init.o -o init)
 for p in "$work" "$image" "$module" "$gen_cpio" "$iw"; do
     case "$p" in *[[:space:]]*) exit 2;; esac
