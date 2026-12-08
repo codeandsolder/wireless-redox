@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Concrete Wyse MT7925 production module ownership. Initial discovery
-//! does not claim RF transmit, scan, connection or data qualification.
+//! exposes qualified passive discovery; RF transmit, connection and data
+//! remain unavailable until their respective owners are qualified.
 
 use core::num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::pin::Pin;
@@ -20,8 +21,10 @@ use wireless_cfg80211::{
         capability,
     },
     nl80211::uapi as u,
+    regulatory as rf,
     runtime::production::{Accepted, Control, Frontend, Reservation, Response, WiphyReport},
 };
+use wireless_ieee80211::channel::{Band, Channel};
 use wireless_mac80211::{mlme, tx_scheduler};
 use wireless_mt7925::{
     board_policy::{Board, Identity, Installation},
@@ -31,6 +34,7 @@ use wireless_mt7925::{
     profile,
     rx::{Frame, PacketKind},
     rx_normalize,
+    scan::retirement::Layout,
     session::{Epoch, Event},
     status, txfree,
 };
@@ -89,7 +93,12 @@ impl dispatch::Policy for Composite {
     fn supports(&self, id: Option<WiphyId>, command: u8) -> bool {
         matches!(
             command,
-            u::NL80211_CMD_GET_WIPHY | u::NL80211_CMD_GET_INTERFACE
+            u::NL80211_CMD_GET_WIPHY
+                | u::NL80211_CMD_GET_INTERFACE
+                | u::NL80211_CMD_NEW_INTERFACE
+                | u::NL80211_CMD_TRIGGER_SCAN
+                | u::NL80211_CMD_ABORT_SCAN
+                | u::NL80211_CMD_GET_SCAN
         ) && self.0.supports(id, command)
     }
     fn limits(&self, id: WiphyId) -> Limits<'_> {
@@ -122,12 +131,15 @@ impl Control<Published, RequestBuffer> for Composite {
     type Completion = prod::Completion;
     fn reserve(
         &mut self,
-        _: &mut Registry<'_, Published>,
-        _: Reservation<'_, '_, RequestBuffer>,
+        registry: &mut Registry<'_, Published>,
+        request: Reservation<'_, '_, RequestBuffer>,
     ) -> DResult<Accepted<Work>> {
-        // Discovery is executed by Core itself; no mutable command is
-        // admitted until its original management/data owner is qualified.
-        Err(dispatch::Error::UNSUPPORTED)
+        match request.command().operation {
+            dispatch::Operation::NewInterface(..)
+            | dispatch::Operation::TriggerScan(..)
+            | dispatch::Operation::AbortScan(..) => self.0.reserve(registry, request),
+            _ => Err(dispatch::Error::UNSUPPORTED),
+        }
     }
     fn complete(
         &mut self,
@@ -156,15 +168,15 @@ impl Frontend<Published, RequestBuffer> for Composite {
         self.0.interface_report(view, generation)
     }
     fn scan_generation(&self) -> Option<u32> {
-        None
+        self.0.scan_generation()
     }
     fn next_bss(
         &self,
-        _: InterfaceView,
-        _: Option<dispatch::bss::Id>,
-        _: u64,
+        interface: InterfaceView,
+        after: Option<dispatch::bss::Id>,
+        now_ms: u64,
     ) -> DResult<Option<replies::ScanResult<'_>>> {
-        Err(dispatch::Error::UNSUPPORTED)
+        self.0.next_bss(interface, after, now_ms)
     }
     fn close(&mut self, registry: &mut Registry<'_, Published>, id: WiphyId) {
         self.0.close(registry, id);
@@ -465,11 +477,7 @@ impl Management for Callbacks {
         Ok(())
     }
 
-    fn non_data(
-        &self,
-        epoch: Epoch,
-        _: rx_normalize::Frame<'_, '_, CpuPacket>,
-    ) -> Result {
+    fn non_data(&self, epoch: Epoch, _: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result {
         if epoch != self.0.epoch {
             return Err(EIO);
         }
@@ -515,25 +523,53 @@ impl production_rx::Observer for Callbacks {
     }
 }
 
-// Uninhabited qualification: the physical owner is never handed a scan
-// service until a real autonomous-waveform fence and board grant exist.
-enum NoScan {}
-// SAFETY: no value can be constructed; no scan callback can be installed.
-unsafe impl scan_service::Qualification<Native> for NoScan {
-    fn retirement_layout(&self) -> wireless_mt7925::scan::retirement::Layout {
-        match *self {}
+// Board::new already checked the exact PCI identity, firmware images
+// and installation. This capability authorizes reception only.
+struct WyseScan {
+    layout: Layout,
+    expires_ms: u64,
+}
+
+// SAFETY: no initiating waveform is admitted. Cleanup and the MCU
+// publication path are bound to the exact qualified firmware layout;
+// a transmit fence cannot be produced by this receive-only owner.
+unsafe impl scan_service::Qualification<Native> for WyseScan {
+    fn retirement_layout(&self) -> Layout {
+        self.layout
     }
 
     fn requests(
         &mut self,
-        _: wireless_ieee80211::channel::Channel,
-        _: bool,
-        _: u64,
+        channel: Channel,
+        passive: bool,
+        now_ms: u64,
     ) -> DResult<scan_service::Requests> {
-        match *self {}
+        if !passive || self.expires_ms <= now_ms {
+            return Err(dispatch::Error::PERMISSION);
+        }
+        let (class, phy) = match channel.band {
+            Band::Ghz2 | Band::Ghz5 => (rf::PowerClass::Legacy, rf::Phy::Ofdm),
+            Band::Ghz6 => (rf::PowerClass::Lpi, rf::Phy::He),
+            _ => return Err(dispatch::Error::INVALID),
+        };
+        let frequency = channel.frequency_khz().ok_or(dispatch::Error::INVALID)?;
+        let channel = rf::ChannelDef::new(channel, rf::Width::Mhz20, frequency, None, 0)
+            .map_err(|_| dispatch::Error::INVALID)?;
+        let expires_ms = now_ms.saturating_add(5_000).min(self.expires_ms);
+        Ok(scan_service::Requests {
+            primary: rf::Request {
+                channel,
+                operation: rf::Operation::Listen(class),
+                phy,
+                power: None,
+                expires_ms,
+            },
+            secondary: None,
+        })
     }
-    fn fence(&mut self, _: &mut Live<'_, Native>, _: offchannel::Ticket) -> Result<bool> {
-        match *self {}
+
+    fn transmit_fence(&mut self, _: &mut Live<'_, Native>, _: offchannel::Ticket) -> Result<bool> {
+        Err(EACCES)
     }
 }
 
@@ -568,7 +604,7 @@ unsafe impl Host for Wyse {
     type Events = Callbacks;
     type Other = Callbacks;
     type Recovery = Callbacks;
-    type Scan = NoScan;
+    type Scan = WyseScan;
     fn prepare(pdev: &pci::Device<DeviceCore>, epoch: Epoch) -> Result<Self> {
         let identity = board_policy::identity(pdev)?;
         let family = family_clone(FAMILY.lock().as_ref().ok_or(ENODEV)?);
@@ -706,8 +742,20 @@ unsafe impl Host for Wyse {
         );
         Ok(initial)
     }
-    fn scan(&mut self, _: &Published) -> Result<Option<physical::Scan<NoScan>>> {
-        Ok(None)
+    fn scan(&mut self, _: &Published) -> Result<Option<physical::Scan<WyseScan>>> {
+        let board = self.board.ok_or(ENODEV)?;
+        let layout = board.scan_layout();
+        Ok(Some(physical::Scan {
+            qualification: WyseScan {
+                layout,
+                expires_ms: board.expires_ms(),
+            },
+            timing: scan_service::Timing {
+                drain_ms: const { NonZeroU64::new(3000).unwrap() },
+                poll_ms: const { NonZeroU32::new(10).unwrap() },
+            },
+            records: const { NonZeroUsize::new(256).unwrap() },
+        }))
     }
     fn wrap(device: KBox<Device>) -> Composite {
         Composite(device)

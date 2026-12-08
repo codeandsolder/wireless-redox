@@ -238,3 +238,26 @@ fn cleared_scan_with_retained_retry_cannot_retire() -> Result<(), &'static str> 
     );
     Ok(())
 }
+
+#[test]
+fn discovery_uses_only_the_qualified_firmware_forwarded_stream() -> Result<(), &'static str> {
+    use wireless_mt7925::pci::RingKind;
+    let layout = layout()?;
+    // Full raw Wyse captures: channel 1, channel 36 and channel 6.
+    for header in [0x3801_0177, 0x3801_0176, 0x3801_01e1, 0x3f81_0177] {
+        assert!(layout.report_source(RingKind::RxMcu, header));
+        assert!(!layout.report_source(RingKind::RxData, header));
+        assert!(!layout.report_source(RingKind::TxMcu, header));
+    }
+    for header in [
+        0x3800_0177,
+        0x3802_0177,
+        0x1000_0177,
+        0x4000_0177,
+        0x7801_0177,
+        0x3811_0177,
+    ] {
+        assert!(!layout.report_source(RingKind::RxMcu, header));
+    }
+    Ok(())
+}

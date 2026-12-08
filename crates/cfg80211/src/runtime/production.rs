@@ -71,7 +71,7 @@ pub enum Accepted<W> {
 /// A checked command passed to its single original native owner.
 pub struct Reservation<'a, 'b, B> {
     /// Exact checked command; all borrowed fields expire on return.
-    command: Command<'a>,
+    command: &'b Command<'a>,
     payload: &'a [u8],
     /// Original transport facts for retaining an asynchronous request.
     transport: Transport,
@@ -86,7 +86,7 @@ impl<'a, B> Reservation<'a, '_, B> {
     /// Borrow the exact decoded operation.
     #[must_use = "dispatch the original qualified operation"]
     pub const fn command(&self) -> &Command<'a> {
-        &self.command
+        self.command
     }
 
     /// Trusted sender context and transport facts.
@@ -121,7 +121,7 @@ impl<B: AsRef<[u8]>> Reservation<'_, '_, B> {
     /// # Errors
     /// Wrong command or no retained allocation.
     pub fn connection_request(&mut self) -> Result<super::connection::Request<B>> {
-        super::connection::Request::from_checked(self.retained, self.transport, &self.command)
+        super::connection::Request::from_checked(self.retained, self.transport, self.command)
     }
 
     /// Transfer the exact original checked control-port request after native
@@ -133,7 +133,7 @@ impl<B: AsRef<[u8]>> Reservation<'_, '_, B> {
         &mut self,
         qualified: super::control_port::Transmit<'_>,
     ) -> Result<super::control_port::Request<B>> {
-        super::control_port::Request::retain(self.retained, self.payload, &self.command, qualified)
+        super::control_port::Request::retain(self.retained, self.payload, self.command, qualified)
     }
 
     /// Move the original checked scan request and caller-owned frequency
@@ -149,7 +149,7 @@ impl<B: AsRef<[u8]>> Reservation<'_, '_, B> {
             self.retained,
             frequencies,
             self.transport,
-            &self.command,
+            self.command,
             policy,
         )
     }
@@ -1099,7 +1099,7 @@ where
         }
         let ticket = self.next_ticket(destination, Purpose::Dispatch)?;
         let request = Reservation {
-            command,
+            command: &command,
             payload,
             transport,
             retained,

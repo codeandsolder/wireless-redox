@@ -345,7 +345,9 @@ where
     admin: Arc<dyn native_netdev::Control>,
     wake: Arc<dyn Wake>,
     tx: Tx<P, I, F, G, S>,
-    configuration: Configuration,
+    host_capacity: NonZeroUsize,
+    host_budget: NonZeroUsize,
+    timing: mlme::Timing,
     net: Net,
 }
 
@@ -367,7 +369,9 @@ where
             admin,
             wake,
             tx,
-            configuration,
+            host_capacity,
+            host_budget,
+            timing,
             net,
         } = self;
         let id = original.id();
@@ -378,15 +382,7 @@ where
             // it retains its physical parent and notifier through actual
             // registration and explicit cleanup outside Core.
             unsafe {
-                creation.execute(
-                    notifier,
-                    phy,
-                    configuration.host_capacity,
-                    configuration.host_budget,
-                    configuration.timing,
-                    tx,
-                    admin,
-                )
+                creation.execute(notifier, phy, host_capacity, host_budget, timing, tx, admin)
             }
             .map_err(|error| dispatch::Error::platform(error.to_errno()))
         });
@@ -657,7 +653,9 @@ where
                     admin: binding.admin.clone(),
                     wake: binding.wake.clone(),
                     tx: pump::EndpointTx(binding.pump.clone()),
-                    configuration: self.configuration,
+                    host_capacity: self.configuration.host_capacity,
+                    host_budget: self.configuration.host_budget,
+                    timing: self.configuration.timing,
                     net: self.net.clone(),
                 })))
             }

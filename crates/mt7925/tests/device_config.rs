@@ -273,14 +273,20 @@ fn unified_result_requires_event_and_command_identity() -> TestResult {
     frame[37] = ticket.sequence().get();
     frame[36] = 2;
     frame[44] = 0x2d;
-    assert_eq!(checked(session.receive(epoch, &frame))?, Ingress::Unmatched);
+    assert_eq!(
+        checked(session.receive(epoch, wireless_mt7925::pci::RingKind::RxMcu, &frame))?,
+        Ingress::Unmatched
+    );
     frame[36] = 1;
     frame[44] = 0x2c;
-    assert_eq!(checked(session.receive(epoch, &frame))?, Ingress::Unmatched);
+    assert_eq!(
+        checked(session.receive(epoch, wireless_mt7925::pci::RingKind::RxMcu, &frame))?,
+        Ingress::Unmatched
+    );
     frame[44] = 0x2d;
     frame[48] = 9;
     assert_eq!(
-        checked(session.receive(epoch, &frame))?,
+        checked(session.receive(epoch, wireless_mt7925::pci::RingKind::RxMcu, &frame))?,
         Ingress::Completed {
             ticket,
             response: Response::Status(9)

@@ -6,7 +6,7 @@
 //! callback. This is autonomous-work retirement evidence, not proof
 //! that the downstream event/DMA pipeline is drained.
 
-use crate::board_policy::Digests;
+use crate::{board_policy::Digests, pci::RingKind};
 
 const BASE: u32 = 0x0224_ace0;
 const HEAD: u32 = BASE + 0x18c;
@@ -40,6 +40,15 @@ impl Layout {
     #[must_use = "do not use an unqualified firmware memory layout"]
     pub fn qualify(digests: Digests) -> Option<Self> {
         (digests == Digests::WYSE).then_some(Self(()))
+    }
+
+    /// Admit discovery observations only from the qualified firmware
+    /// forwarding stream. Ordinary hardware RX belongs to the MAC path,
+    /// not to the scan result receipt. Software-frame override type 7,
+    /// flag 1 is the observed report encoding for this image.
+    #[must_use = "do not attribute other RX streams to the scan"]
+    pub const fn report_source(self, ring: RingKind, rxd0: u32) -> bool {
+        matches!(ring, RingKind::RxMcu) && (rxd0 >> 16) & 0xf87f == 0x3801
     }
 
     /// Read the live scan state within the original serialized control

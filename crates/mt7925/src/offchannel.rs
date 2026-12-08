@@ -636,6 +636,15 @@ impl Owner {
         match event.id {
             scan::EVENT => {
                 let completion = scan::completion(event.payload)?;
+                if completion.immediate.is_some()
+                    && matches!(
+                        self.active.as_ref().map(|active| &active.operation),
+                        Some(Operation::Scan(_))
+                    )
+                    && event.ring != crate::pci::RingKind::RxMcu
+                {
+                    return Err(Error::Target);
+                }
                 let mut immediate = None;
                 if let Some(done) = completion.immediate
                     && let Some(active) = &mut self.active

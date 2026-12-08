@@ -101,6 +101,7 @@ impl Fixture {
 
 const fn event(id: u8, payload: &[u8]) -> Event<'_> {
     Event {
+        ring: wireless_mt7925::pci::RingKind::RxMcu,
         id,
         extended_id: 0,
         sequence: 0,
@@ -389,6 +390,21 @@ fn captured_scan_done_identifies_only_its_original_wire_request() -> Result<(), 
     );
     assert_eq!(
         owner.progress(&f.radio, 2),
+        Progress::Scanning(first.ticket)
+    );
+    assert_eq!(
+        owner.event(
+            EPOCH,
+            Event {
+                ring: wireless_mt7925::pci::RingKind::RxData,
+                ..event(scan::EVENT, &CAPTURE_FIRST)
+            },
+            3
+        ),
+        Err(offchannel::Error::Target)
+    );
+    assert_eq!(
+        owner.progress(&f.radio, 3),
         Progress::Scanning(first.ticket)
     );
     assert_eq!(

@@ -3,7 +3,10 @@
 
 use core::num::NonZeroU64;
 
-use crate::mcu::{self, Command, Response, Sequence};
+use crate::{
+    mcu::{self, Command, Response, Sequence},
+    pci::RingKind,
+};
 
 /// Boot identity supplied by the device owner, including device instance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,13 +45,15 @@ pub enum Reply {
     Event(u8),
     /// Match the unified result event and its command identifier, then decode status.
     UnifiedResult,
+    /// Unified command result on the ordered MCU receive stream.
+    UnifiedMcuResult,
 }
 
 impl Reply {
     pub(crate) const fn event_id(self) -> Option<u8> {
         match self {
             Self::Event(id) => Some(id),
-            Self::UnifiedResult => Some(1),
+            Self::UnifiedResult | Self::UnifiedMcuResult => Some(1),
             _ => None,
         }
     }
@@ -60,7 +65,7 @@ impl Reply {
         packet: &[u8],
     ) -> Result<Response<'_>, mcu::Error> {
         let response = command.response(sequence, packet)?;
-        if self != Self::UnifiedResult {
+        if !matches!(self, Self::UnifiedResult | Self::UnifiedMcuResult) {
             return Ok(response);
         }
         let Command::Unified { id, .. } = command else {
@@ -100,6 +105,8 @@ pub enum Error {
     WrongTicket,
     /// Device generation does not match the required epoch.
     WrongEpoch,
+    /// A frame arrived from a ring outside its receive contract.
+    WrongRing,
     /// Unique host transaction serial has been exhausted.
     Exhausted,
     /// Raw firmware scatter cannot reserve a solicited response.
@@ -113,6 +120,8 @@ pub enum Error {
 /// Unsolicited event view; unknown identifiers remain available to dispatch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Event<'a> {
+    /// Physical receive stream, independent of the wire event identity.
+    pub ring: RingKind,
     /// Primary firmware event identifier.
     pub id: u8,
     /// Extended firmware event identifier.
@@ -206,7 +215,7 @@ impl Session {
         if command == Command::FirmwareScatter && reply != Reply::None {
             return Err(Error::ScatterReply);
         }
-        if reply == Reply::UnifiedResult
+        if matches!(reply, Reply::UnifiedResult | Reply::UnifiedMcuResult)
             && !matches!(command, Command::Unified { id, operation: mcu::Operation::Set } if !matches!(id, 0x07 | 0x0e | 0x32 | 0x46))
         {
             return Err(Error::ReplyPolicy);
@@ -238,7 +247,9 @@ impl Session {
         let pending = self.prepared(ticket)?;
         self.state = match pending.reply {
             Reply::None => State::Idle,
-            Reply::Expected | Reply::Event(_) | Reply::UnifiedResult => State::Waiting(pending),
+            Reply::Expected | Reply::Event(_) | Reply::UnifiedResult | Reply::UnifiedMcuResult => {
+                State::Waiting(pending)
+            }
         };
         Ok(())
     }
@@ -292,12 +303,20 @@ impl Session {
     ///
     /// # Errors
     /// Wrong device epoch or malformed packet; a faulted owner rejects ingress.
-    pub fn receive<'a>(&mut self, epoch: Epoch, packet: &'a [u8]) -> Result<Ingress<'a>, Error> {
+    pub fn receive<'a>(
+        &mut self,
+        epoch: Epoch,
+        ring: RingKind,
+        packet: &'a [u8],
+    ) -> Result<Ingress<'a>, Error> {
         if epoch != self.epoch {
             return Err(Error::WrongEpoch);
         }
         if self.state == State::Faulted {
             return Err(Error::RecoveryRequired);
+        }
+        if ring.is_tx() {
+            return Err(Error::WrongRing);
         }
         let prefix = packet
             .first_chunk::<40>()
@@ -307,6 +326,7 @@ impl Session {
                 .first_chunk::<{ mcu::RX_HEADER_LEN }>()
                 .ok_or(Error::Wire(mcu::Error::TruncatedResponse))?;
             return Ok(Ingress::Event(Event {
+                ring,
                 id: header[36],
                 extended_id: header[40],
                 sequence: header[37],
@@ -328,6 +348,9 @@ impl Session {
             .decode(pending.command, pending.ticket.sequence, packet)
         {
             Ok(response) => {
+                if pending.reply == Reply::UnifiedMcuResult && ring != RingKind::RxMcu {
+                    return Err(Error::WrongRing);
+                }
                 self.state = State::Idle;
                 Ok(Ingress::Completed {
                     ticket: pending.ticket,
