@@ -176,6 +176,7 @@ mod linux {
     use kernel::prelude::*;
     use wireless_ath12k::{
         ce_hw::{Chip, halt, observation},
+        dp_hw,
         firmware_boot::Off,
         qrtr::Instance,
         transport::BootIdentity,
@@ -222,6 +223,22 @@ mod linux {
         let observed = owner.with(|armed| armed.fixed_mapping()?.observe_ce())?;
         firmware.verify_powered()?;
         if observed.boot() != owner.boot() || observed.chip() != owner.chip() {
+            return Err(EINVAL);
+        }
+        Ok(observed)
+    }
+
+    /// Common UMAC observation at the original powered recovery stage.
+    /// This does not cover firmware-owned LMAC or interconnect queues.
+    pub(crate) fn observe_powered_umac(
+        owner: &Owner,
+        firmware: &UserPd,
+    ) -> Result<dp_hw::observation::Observation> {
+        validate_powered_member(owner, firmware)?;
+        firmware.verify_powered()?;
+        let observed = owner.with(|armed| armed.fixed_mapping()?.observe_umac())?;
+        firmware.verify_powered()?;
+        if observed.boot() != owner.boot() {
             return Err(EINVAL);
         }
         Ok(observed)
@@ -286,7 +303,7 @@ mod linux {
 }
 
 #[cfg(not(test))]
-pub(crate) use linux::{Observation, PoweredCe, observe, observe_powered_ce};
+pub(crate) use linux::{Observation, PoweredCe, observe, observe_powered_ce, observe_powered_umac};
 
 #[cfg(test)]
 mod tests {

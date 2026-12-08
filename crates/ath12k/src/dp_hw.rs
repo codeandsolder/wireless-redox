@@ -7,6 +7,8 @@
 
 use core::num::NonZeroU32;
 
+pub mod observation;
+
 use crate::{
     qmi_target::DeviceMemory,
     ring_claim,
@@ -183,6 +185,10 @@ impl RingSpec {
         }
     }
 
+    const fn registers(self) -> Result<Registers, srng_hw::Error> {
+        Registers::new(Space::Device, self.base, self.head)
+    }
+
     fn plan(
         self,
         profile: MemoryProfile,
@@ -200,7 +206,7 @@ impl RingSpec {
             u32::try_from(self.descriptor_bytes).map_err(|_| srng_hw::Error::Field)?,
         )?;
         Ok(srng_hw::Plan::new(Parameters {
-            registers: Registers::new(Space::Device, self.base, self.head)?,
+            registers: self.registers()?,
             direction: self.direction,
             ring_id: self.id,
             geometry,
