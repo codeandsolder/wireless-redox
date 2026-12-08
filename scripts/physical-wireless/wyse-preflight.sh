@@ -1,0 +1,600 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Exact stock-Wyse ABI audit and separate pinned native kernel boot preflight.
+# Read-only on Wyse; all compilation on Asus with the managed compiler.
+set -euo pipefail
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+source "$here/lib.sh"
+repo=$(realpath "$here/../..")
+cache=/usr/local/libexec/sccache-client
+stock_release=7.4.0-rc1-2-cachyos-rc
+native_release=6.18.64-wireless-redox-wyse
+
+usage() {
+    cat <<'HELP'
+wyse-preflight.sh capture ROOT
+wyse-preflight.sh capture-native ROOT
+wyse-preflight.sh boot-entry ROOT
+wyse-preflight.sh toolchain ROOT
+wyse-preflight.sh stock-build ROOT [JOBS]
+wyse-preflight.sh native-config ROOT PINNED_KERNEL_SOURCE MANAGED_MAKE
+wyse-preflight.sh native-build ROOT PINNED_KERNEL_SOURCE MANAGED_MAKE [JOBS]
+wyse-preflight.sh native-stage ROOT PINNED_KERNEL_SOURCE MANAGED_MAKE [JOBS]
+wyse-preflight.sh verify-staged ROOT
+wyse-preflight.sh link-check ROOT PINNED_KERNEL_SOURCE MANAGED_MAKE
+wyse-preflight.sh verify ROOT MODULE MODE
+    MODE: stock or native; ROOT contains the actual kernel build inputs.
+wyse-preflight.sh self-test
+ROOT is an existing, dedicated scratch directory outside the source tree.
+capture is read-only on Wyse; no command here installs modules or reboots it.
+HELP
+}
+symbol_closure() {
+    # Inputs: nm POSIX undefined symbols, actual Kbuild Module.symvers,
+    # output resolved owner/export rows. Weak undefined symbols need no
+    # export; strong imports must resolve to exactly one actual export.
+    [[ -s $2 ]] || { printf 'Missing or empty export table\n' >&2; return 1; }
+    awk '
+      NR==FNR {
+        if (NF>=4) { count[$2]++; row[$2]=$0 }
+        next
+      }
+      $2=="U" {
+        if (count[$1]!=1) {
+          print "missing or ambiguous export: " $1 > "/dev/stderr"; bad=1
+        } else print row[$1]
+      }
+      END { exit bad }
+    ' "$2" "$1" > "$3"
+}
+# The candidate uses the actual stock root and kernel options, but a distinct
+# image and initramfs. Never replace the persistent stock entry.
+boot_entry() {
+    local target=$1 options
+    options=$(jq -er '.[] | select(.id=="wifi7-lab.conf" and .isDefault and .isSelected) |
+        .options | select(type=="string" and length>0 and (explode|all(.>=32 and .!=127)))' \
+        "$target/boot-entries.json")
+    [[ -n $options ]] || die "Missing audited stock boot options"
+    printf 'title   Wireless Redox Wyse (%s)\nlinux   /vmlinuz-%s\ninitrd  /initramfs-%s.img\noptions %s\n' \
+        "$native_release" "$native_release" "$native_release" "$options"
+}
+
+module_payloads() (
+    cd "$1"
+    # Includes installed compressed modules and the exact nonbinding probe.
+    find . -type f \( -name '*.ko' -o -name '*.ko.gz' -o -name '*.ko.xz' -o -name '*.ko.zst' \) \
+        -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+)
+
+self_test() (
+    # Subshell owns its scratch and exit trap.
+    scratch=$(mktemp -d)
+    trap 'rm -rf -- "$scratch"' EXIT
+    cat > "$scratch/exports" <<'SYMS'
+0x11111111	alpha	vmlinux	EXPORT_SYMBOL_GPL
+0x22222222	beta	drivers/example	EXPORT_SYMBOL
+SYMS
+    printf 'alpha U\nbeta U\nweak w\n' > "$scratch/imports"
+    symbol_closure "$scratch/imports" "$scratch/exports" "$scratch/resolved"
+    [[ $(wc -l < "$scratch/resolved") == 2 ]]
+    printf 'missing U\n' >> "$scratch/imports"
+    if symbol_closure "$scratch/imports" "$scratch/exports" "$scratch/resolved" 2>/dev/null; then
+        die "Accepted missing export"
+    fi
+    printf 'alpha U\n' > "$scratch/imports"
+    printf '0x33333333\talpha\tother\tEXPORT_SYMBOL\n' >> "$scratch/exports"
+    if symbol_closure "$scratch/imports" "$scratch/exports" "$scratch/resolved" 2>/dev/null; then
+        die "Accepted ambiguous export"
+    fi
+    : > "$scratch/exports"
+    if symbol_closure "$scratch/imports" "$scratch/exports" "$scratch/resolved" 2>/dev/null; then
+        die "Accepted empty export table"
+    fi
+    mkdir "$scratch/target"
+    cat > "$scratch/target/boot-entries.json" <<'JSON'
+[
+  {"id":"wifi7-lab.conf","isDefault":true,"isSelected":true,
+   "options":"root=UUID=12345678-0000-0000-0000-000000000001 rw rootwait"},
+  {"id":"another.conf","isDefault":false,"isSelected":false,"options":"root=/dev/other"}
+]
+JSON
+    cat > "$scratch/expected-entry" <<'ENTRY'
+title   Wireless Redox Wyse (6.18.64-wireless-redox-wyse)
+linux   /vmlinuz-6.18.64-wireless-redox-wyse
+initrd  /initramfs-6.18.64-wireless-redox-wyse.img
+options root=UUID=12345678-0000-0000-0000-000000000001 rw rootwait
+ENTRY
+    boot_entry "$scratch/target" > "$scratch/entry"
+    cmp "$scratch/entry" "$scratch/expected-entry"
+    jq 'map(if .id=="wifi7-lab.conf" then .options += "\nlinux /wrong" else . end)' \
+        "$scratch/target/boot-entries.json" > "$scratch/invalid.json"
+    mv "$scratch/invalid.json" "$scratch/target/boot-entries.json"
+    if (boot_entry "$scratch/target") >/dev/null 2>&1; then
+        die "Accepted a multi-line kernel option"
+    fi
+    jq 'map(.isSelected=false)' "$scratch/target/boot-entries.json" > "$scratch/invalid.json"
+    mv "$scratch/invalid.json" "$scratch/target/boot-entries.json"
+    if (boot_entry "$scratch/target") >/dev/null 2>&1; then
+        die "Accepted missing selected stock boot entry"
+    fi
+    mkdir -p "$scratch/modules/kernel" "$scratch/modules/updates"
+    printf 'first' > "$scratch/modules/kernel/z.ko.zst"
+    printf 'second' > "$scratch/modules/updates/a.ko"
+    printf 'not module payload' > "$scratch/modules/modules.dep"
+    (cd "$scratch/modules"; sha256sum ./kernel/z.ko.zst ./updates/a.ko) > "$scratch/expected-payloads"
+    module_payloads "$scratch/modules" > "$scratch/payloads"
+    cmp "$scratch/payloads" "$scratch/expected-payloads"
+    printf 'modified' >> "$scratch/modules/updates/a.ko"
+    module_payloads "$scratch/modules" > "$scratch/payloads"
+    if cmp -s "$scratch/payloads" "$scratch/expected-payloads"; then
+        die "Failed to detect module payload change"
+    fi
+    printf 'WYSE PREFLIGHT SELF-TEST PASS\n'
+)
+if [[ ${1:-} == self-test ]]; then
+    [[ $# == 1 ]] || die "Unexpected self-test arguments"
+    self_test
+    exit
+fi
+[[ $# -ge 2 ]] || { usage; exit 2; }
+action=$1
+root=$(realpath -e -- "$2")
+shift 2
+[[ -d $root && $root != "$repo" && $root != "$repo/"* && $root != / ]] ||
+    die "Use a dedicated scratch directory outside the source tree"
+# Make command-line compiler paths must remain a single shell word.
+[[ $root =~ ^/[a-zA-Z0-9_./-]+$ && $repo =~ ^/[a-zA-Z0-9_./-]+$ ]] ||
+    die "Unsupported Kbuild path"
+exec 9>"$root/.preflight.lock"
+flock -n 9 || die "Another Wyse preflight owns this directory"
+
+target_snapshot() {
+    wyse "$stock_release" <<'REMOTE'
+set -eu
+test "$(uname -r)" = "$1"
+test "$(uname -m)" = x86_64
+test -d /sys/firmware/efi/efivars
+test "$(findmnt -no FSTYPE /)" = ext4
+test "$(findmnt -no FSTYPE /boot)" = vfat
+root_device=$(findmnt -no SOURCE /)
+boot_device=$(findmnt -no SOURCE /boot)
+root_uuid=$(lsblk -dnro UUID "$root_device")
+boot_partuuid=$(lsblk -dnro PARTUUID "$boot_device")
+test -n "$root_uuid"
+test -n "$boot_partuuid"
+printf 'release=%s\nroot_device=%s\nroot_uuid=%s\nboot_device=%s\nboot_partuuid=%s\nboot_id=%s\n' \
+    "$1" "$root_device" "$root_uuid" "$boot_device" "$boot_partuuid" \
+    "$(cat /proc/sys/kernel/random/boot_id)"
+sha256sum "/usr/lib/modules/$1/build/.config" /boot/loader/loader.conf \
+    /boot/loader/entries/wifi7-lab.conf /boot/vmlinuz-linux-cachyos-rc \
+    /boot/initramfs-linux-cachyos-rc.img
+REMOTE
+}
+
+# Native qualification needs the real target config and boot identity, not
+# a second copy of the large incompatible stock build tree.
+capture_native() {
+    local target="$root/target" config_hash entry_hash uuid
+    [[ ! -e $target ]] || die "Capture requires a fresh target input directory"
+    mkdir "$target"
+    target_snapshot > "$target/snapshot-before.txt"
+    wyse "$stock_release" > "$target/.config" <<'REMOTE'
+set -eu
+test "$(uname -r)" = "$1"
+cat "/usr/lib/modules/$1/build/.config"
+REMOTE
+    wyse "$stock_release" > "$target/lsmod" <<'REMOTE'
+set -eu
+test "$(uname -r)" = "$1"
+lsmod
+REMOTE
+    wyse "$stock_release" > "$target/boot-entries.json" <<'REMOTE'
+set -eu
+test "$(uname -r)" = "$1"
+bootctl list --json=short
+REMOTE
+    wyse "$stock_release" > "$target/stock-entry.conf" <<'REMOTE'
+set -eu
+test "$(uname -r)" = "$1"
+cat /boot/loader/entries/wifi7-lab.conf
+REMOTE
+    target_snapshot > "$target/snapshot-after.txt"
+    cmp "$target/snapshot-before.txt" "$target/snapshot-after.txt"
+    config_hash=$(awk -v path="/usr/lib/modules/$stock_release/build/.config" '$2==path {print $1}' "$target/snapshot-before.txt")
+    entry_hash=$(awk '$2=="/boot/loader/entries/wifi7-lab.conf" {print $1}' "$target/snapshot-before.txt")
+    printf '%s  %s\n' "$config_hash" "$target/.config" "$entry_hash" "$target/stock-entry.conf" | sha256sum -c -
+    # Observe the actual selected/default entry, not only loader.conf.
+    jq -e 'map(select(.isDefault or .isSelected)) | length == 1 and
+        .[0].id == "wifi7-lab.conf" and .[0].isDefault and .[0].isSelected and
+        .[0].linux == "/vmlinuz-linux-cachyos-rc" and
+        .[0].initrd == ["/initramfs-linux-cachyos-rc.img"]' "$target/boot-entries.json" >/dev/null ||
+        die "Stock entry is not the selected persistent default"
+    uuid=$(sed -n 's/^root_uuid=//p' "$target/snapshot-before.txt")
+    [[ $uuid =~ ^[0-9a-fA-F-]+$ ]] || die "Invalid root UUID"
+    jq -e --arg root "root=UUID=$uuid" 'map(select(.id=="wifi7-lab.conf"))[0].options |
+        split(" ") | map(select(startswith("root="))) == [$root]' "$target/boot-entries.json" >/dev/null ||
+        die "Boot entry root does not match the mounted filesystem"
+    (cd "$target"; sha256sum .config lsmod boot-entries.json stock-entry.conf snapshot-before.txt snapshot-after.txt > inputs.sha256)
+    printf 'NATIVE TARGET INPUT CAPTURE PASS\n'
+}
+
+capture() {
+    [[ ! -e $root/headers ]] || die "Capture requires a fresh scratch directory"
+    capture_native
+    mkdir "$root/headers"
+    # Preserve the exact prepared metadata, not just headers or release text.
+    wyse "$stock_release" > "$root/inventory.txt" <<'REMOTE'
+set -eu
+test "$(uname -r)" = "$1"
+test "$(uname -m)" = x86_64
+k="/usr/lib/modules/$1/build"
+uname -a
+cat /proc/version /proc/cmdline
+pacman -Qi linux-cachyos-rc linux-cachyos-rc-headers
+findmnt -no SOURCE,FSTYPE,OPTIONS /
+findmnt -no SOURCE,FSTYPE,OPTIONS /boot
+lsblk -o NAME,TYPE,FSTYPE,PARTUUID,UUID,TRAN
+lspci -nnk
+ip -br link
+iw dev
+lsmod
+cat /proc/sys/kernel/modules_disabled
+cat /sys/module/module/parameters/sig_enforce
+cat /sys/kernel/security/lockdown 2>/dev/null || true
+for f in /boot/loader/entries/*.conf; do cat "$f"; done
+sha256sum /boot/vmlinuz-linux-cachyos-rc /boot/initramfs-linux-cachyos-rc.img /boot/loader/entries/*.conf
+test -s "$k/Module.symvers"
+REMOTE
+    wyse "$stock_release" > "$root/stock-vermagic.txt" <<'REMOTE'
+set -eu
+test "$(uname -r)" = "$1"
+modinfo -F vermagic mt7925e
+REMOTE
+    wyse "$stock_release" > "$root/lsmod" <<'REMOTE'
+set -eu
+test "$(uname -r)" = "$1"
+lsmod
+REMOTE
+    wyse "$stock_release" > "$root/stock-inputs.sha256" <<'REMOTE'
+set -eu
+test "$(uname -r)" = "$1"
+cd "/usr/lib/modules/$1/build"
+sha256sum .config Module.symvers vmlinux rust/*.rmeta rust/*.so
+REMOTE
+    wyse "$stock_release" > "$root/boot-id" <<'REMOTE'
+set -eu
+test "$(uname -r)" = "$1"
+cat /proc/sys/kernel/random/boot_id
+REMOTE
+    ssh -o BatchMode=yes -o ConnectTimeout=5 acer "ssh -o BatchMode=yes -o ConnectTimeout=5 wyse-eth 'tar -C /usr/lib/modules/$stock_release/build -cf - .'" |
+        tar -xf - -C "$root/headers"
+    (cd "$root/headers"; sha256sum -c "$root/stock-inputs.sha256")
+    cmp "$root/target/.config" "$root/headers/.config"
+    wyse "$stock_release" > "$root/stock-inputs-after.sha256" <<'REMOTE'
+set -eu
+test "$(uname -r)" = "$1"
+cd "/usr/lib/modules/$1/build"
+sha256sum .config Module.symvers vmlinux rust/*.rmeta rust/*.so
+REMOTE
+    wyse "$stock_release" > "$root/boot-id-after" <<'REMOTE'
+set -eu
+test "$(uname -r)" = "$1"
+cat /proc/sys/kernel/random/boot_id
+REMOTE
+    cmp "$root/boot-id" "$root/boot-id-after"
+    cmp "$root/stock-inputs.sha256" "$root/stock-inputs-after.sha256"
+    printf 'STOCK INPUT CAPTURE PASS\n'
+}
+
+toolchain() {
+    [[ -s $root/headers/.config ]] || die "Capture target inputs first"
+    [[ ! -e $root/toolchain && ! -e $root/packages ]] || die "Use a fresh compiler prefix"
+    mkdir "$root/toolchain" "$root/packages"
+    # Archive package versions are explicit for this exact running kernel.
+    local pkg ver hash url file
+    while read -r pkg ver hash; do
+        file="$pkg-$ver-x86_64.pkg.tar.zst"
+        url="https://archive.archlinux.org/packages/${pkg:0:1}/$pkg/$file"
+        curl -fLsS --retry 2 -o "$root/packages/$pkg.pkg.tar.zst" "$url"
+        curl -fLsS --retry 2 -o "$root/packages/$pkg.pkg.tar.zst.sig" "$url.sig"
+        printf '%s  %s\n' "$hash" "$root/packages/$pkg.pkg.tar.zst" | sha256sum -c -
+        pacman-key --verify "$root/packages/$pkg.pkg.tar.zst.sig" "$root/packages/$pkg.pkg.tar.zst"
+        bsdtar -xpf "$root/packages/$pkg.pkg.tar.zst" -C "$root/toolchain" --exclude .BUILDINFO --exclude .MTREE --exclude .PKGINFO
+    done <<'PACKAGES'
+rust 1%3A1.99.1-1 d81d9152170af841156c114fed543dc2e3d71f681bb786737cd8c0c015a93672
+llvm 23.1.4-1 b5f894952b907a50dfc5000fb41f220ede3119703fce3e02f12214a20be31f7b
+llvm-libs 23.1.4-1 033a4c9b70686f2dca142087961add7db81ae816d85eb060bee91d05461ec5bd
+lld 23.1.4-1 ee0d30ba61239e72c07176f936e16d77f65857d22d2b9d9a7c03c58e9d8a5a40
+clang 23.1.4-1 382e6b98109a2f4f4a5a8e35a86ea90375bb8ecca3f44b9a83091e4fe61afed0
+clang-libs 23.1.4-1 1e93ad8dddbb4e89fd6a3ae6cb57266be3969d7b7d3d5a39d65c0e99337a98ee
+rust-bindgen 0.73.2-1 baefc812b8f757671e7d53775573094cb0ea368e6f6a35d2c09235fb2e2672a4
+PACKAGES
+    check_toolchain
+    printf 'EXACT STOCK COMPILER IDENTITY PASS\n'
+}
+check_toolchain() {
+    local bin="$root/toolchain/usr/bin" cfg="$root/headers/.config"
+    local rust clang bindgen
+    # The uninstalled signed distro compiler needs its own shared libraries.
+    export LD_LIBRARY_PATH="$root/toolchain/usr/lib"
+    rust=$("$bin/rustc" --version)
+    clang=$("$bin/clang" --version | sed -n '1p')
+    bindgen=$("$bin/bindgen" --version)
+    rg -Fxq "CONFIG_RUSTC_VERSION_TEXT=\"$rust\"" "$cfg" || die "Rust compiler identity mismatch"
+    rg -Fxq "CONFIG_CC_VERSION_TEXT=\"$clang\"" "$cfg" || die "Clang compiler identity mismatch"
+    rg -Fxq "CONFIG_BINDGEN_VERSION_TEXT=\"$bindgen\"" "$cfg" || die "Bindgen identity mismatch"
+    [[ $("$bin/ld.lld" --version) == 'LLD 23.1.4 (compatible with GNU linkers)' ]] || die "LLD identity mismatch"
+    [[ -x $root/toolchain/usr/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-objcopy ]] ||
+        die "Incomplete real Rust toolchain dependency closure"
+    { "$bin/rustc" -vV; "$bin/clang" --version; "$bin/ld.lld" --version; "$bin/bindgen" --version; } > "$root/compiler.txt"
+}
+verify_module() {
+    local module mode kernel name vermagic out
+    module=$(realpath -e -- "$1")
+    mode=$2
+    case "$mode" in
+      stock) kernel="$root/headers"; name=wireless_mt7925_probe
+             vermagic=$(cat "$root/stock-vermagic.txt");;
+      native) kernel="$root/native-kernel"; name=wireless_production_test
+              # Same actual kernel .mod.c flags, not guessed from a release.
+              vermagic=$(cat "$root/native-vermagic.txt");;
+      *) die "Unknown module mode";;
+    esac
+    out="$root/verify-$mode"
+    mkdir -p "$out"
+    [[ $(modinfo -F name "$module") == "$name" ]] || die "Unexpected module identity"
+    [[ $(modinfo -F vermagic "$module") == "$vermagic" ]] || die "Exact vermagic mismatch"
+    [[ -z $(modinfo -F alias "$module") ]] || die "Unexpected device autoload aliases"
+    [[ $(modinfo -F license "$module") == GPL ]] || die "Unexpected module license"
+    llvm-readelf -h "$module" > "$out/elf.txt"
+    if ! rg -q 'Class:.*ELF64' "$out/elf.txt" || ! rg -q 'Type:.*REL' "$out/elf.txt" ||
+       ! rg -q 'Machine:.*(X86-64|x86-64)' "$out/elf.txt"; then
+        die "Wrong kernel ELF"
+    fi
+    llvm-nm --undefined-only --format=posix "$module" > "$out/imports.txt"
+    symbol_closure "$out/imports.txt" "$kernel/Module.symvers" "$out/resolved.tsv"
+    if rg -q '__[us]?(div|mod)(ti3|modti4)|__multi3|__muloti4' "$out/imports.txt"; then
+        die "Unsupported arithmetic runtime dependency"
+    fi
+    modinfo "$module" > "$out/modinfo.txt"
+    if [[ $mode == native ]]; then
+        if rg -q '(^|[[:space:]/])(cfg80211|mac80211)([[:space:]/]|$)' "$out/resolved.tsv" ||
+           rg -q '^(cfg80211_|ieee80211_|wiphy_(new|register|unregister))' "$out/imports.txt"; then
+            die "Legacy wireless dependency in native diagnostic"
+        fi
+        [[ -z $(modinfo -F depends "$module") ]] || die "Native diagnostic requires module dependencies"
+    fi
+    sha256sum "$module" "$kernel/.config" "$kernel/Module.symvers" > "$out/identity.sha256"
+    printf '%s MODULE STATIC VERIFICATION PASS (%s resolved strong imports)\n' "$mode" "$(wc -l < "$out/resolved.tsv")"
+}
+check_jobs() { if [[ ! $1 =~ ^[1-9][0-9]?$ ]] || (( $1 > 32 )); then die "JOBS must be 1..32"; fi; }
+stock_build() {
+    local jobs=${1:-8} bin="$root/toolchain/usr/bin" output="$root/stock-module"
+    check_jobs "$jobs"
+    (cd "$root/headers"; sha256sum -c "$root/stock-inputs.sha256")
+    check_toolchain
+    # Fresh output prevents stale objects and suppressed objtool diagnostics.
+    mkdir "$output" || die "Remove previous stock-module scratch before retrying"
+    git -C "$repo" rev-parse HEAD > "$root/stock-source-revision.txt"
+    git -C "$repo" diff --exit-code HEAD -- kernel crates > "$root/stock-source.diff"
+    make -C "$root/headers" M="$repo/kernel/probe" MO="$output" LLVM="$bin/" \
+        CC="$cache $bin/clang" RUSTC="$cache $bin/rustc" BINDGEN="$bin/bindgen" HOSTRUSTC="$cache $bin/rustc" \
+        HOSTCC="$cache $bin/clang" HOSTCXX="$cache $bin/clang++" \
+        -j"$jobs" wireless_mt7925_probe.ko 2>&1 | tee "$root/stock-build.log"
+    # An objtool failure is a real blocker for physical loading, even when
+    # modpost/link succeeds. Do not waive it by passing SKIP_STACK_VALIDATION.
+    if rg -q 'warning: objtool:.*(falls through|!ENDBR|unreachable instruction|stack state mismatch)' "$root/stock-build.log"; then
+        die "Unresolved objtool validation"
+    fi
+    verify_module "$output/wireless_mt7925_probe.ko" stock
+}
+native_make() {
+    "$managed_make" O="$root/native-kernel" KERNELRELEASE="$native_release" HOSTRUSTC="$kernel_rustc" "$@"
+}
+native_config_check() {
+    local cfg="$root/native-kernel/.config" opt
+    for opt in X86_64 RUST RUST_FW_LOADER_ABSTRACTIONS CFG80211_HEADERS MMC MMC_BLOCK MMC_SDHCI MMC_SDHCI_PCI RPMB \
+        EXT4_FS VFAT_FS R8169 REALTEK_PHY EFI_STUB MODULES MODULE_UNLOAD CGROUPS \
+        NAMESPACES CRYPTO_CCM CRYPTO_GCM CRYPTO_CMAC DEVTMPFS DEVTMPFS_MOUNT \
+        BLK_DEV_INITRD RD_ZSTD EFIVAR_FS FHANDLE PROC_FS SYSFS TMPFS INOTIFY_USER \
+        EFI EFI_PARTITION FW_LOADER FW_LOADER_COMPRESS_ZSTD NLS_CODEPAGE_437 NLS_ISO8859_1 PCI INET; do
+        rg -qx "CONFIG_${opt}=y" "$cfg" || die "Missing built-in prerequisite: $opt"
+    done
+    ! rg -q '^CONFIG_(CFG80211|MAC80211)=[ym]' "$cfg" || die "Legacy wireless stack enabled"
+    rg -Fxq 'CONFIG_LOCALVERSION="-wireless-redox-wyse"' "$cfg" || die "Unexpected configured release suffix"
+    [[ $(native_make -s kernelversion) == 6.18.64 ]] || die "Wrong native kernel version"
+    [[ $(native_make -s kernelrelease) == "$native_release" ]] || die "Wrong native release"
+}
+native_config() {
+    [[ ! -e $root/native-kernel ]] || die "Use a fresh native kernel output"
+    (cd "$root/target"; sha256sum -c inputs.sha256)
+    mkdir "$root/native-kernel"
+    cp "$root/target/.config" "$root/native-kernel/.config"
+    native_make olddefconfig
+    native_make LSMOD="$root/target/lsmod" localmodconfig < <(yes "")
+    local config="$kernel_source/scripts/config" cfg="$root/native-kernel/.config"
+    "$config" --file "$cfg" --set-str LOCALVERSION -wireless-redox-wyse --disable LOCALVERSION_AUTO \
+        --disable CFG80211 --disable MAC80211 --enable WIRELESS --enable CFG80211_HEADERS --disable WLAN \
+        --enable RUST --enable RUST_FW_LOADER_ABSTRACTIONS --enable FW_LOADER --enable FW_LOADER_COMPRESS \
+        --enable FW_LOADER_COMPRESS_ZSTD --enable MODULES --enable MODULE_UNLOAD --enable EFI \
+        --enable BLK_DEV_INITRD --enable RD_ZSTD --enable EFIVAR_FS --enable FHANDLE --enable INOTIFY_USER \
+        --enable EFI_STUB --enable EFI_PARTITION --enable MMC --enable MMC_BLOCK --enable RPMB --enable MMC_SDHCI \
+        --enable MMC_SDHCI_PCI --enable EXT4_FS --enable FAT_FS --enable VFAT_FS --enable NLS \
+        --enable NLS_CODEPAGE_437 --enable NLS_ISO8859_1 --enable PCI --enable PCI_MSI --enable NETDEVICES \
+        --enable ETHERNET --enable NET_VENDOR_REALTEK --enable R8169 --enable REALTEK_PHY --enable PHYLIB \
+        --enable INET --enable IPV6 --enable PACKET --enable UNIX --enable DEVTMPFS --enable DEVTMPFS_MOUNT \
+        --enable TMPFS --enable TMPFS_POSIX_ACL --enable CGROUPS --enable NAMESPACES --enable BPF_SYSCALL \
+        --enable SECCOMP --enable SYSVIPC --enable IPC_NS --enable CRYPTO --enable CRYPTO_AES --enable CRYPTO_CCM \
+        --enable CRYPTO_GCM --enable CRYPTO_CMAC --enable CRYPTO_SHA256 --enable CRYPTO_SHA512 --enable CRYPTO_HMAC \
+        --disable DEBUG_INFO_BTF --disable DEBUG_INFO_BTF_MODULES --enable LTO_NONE --disable LTO_CLANG_THIN \
+        --disable LTO_CLANG_FULL --enable DEBUG_INFO_REDUCED --set-str SYSTEM_TRUSTED_KEYS "" \
+        --set-str SYSTEM_REVOCATION_KEYS "" --enable IKCONFIG --enable IKCONFIG_PROC
+    native_make olddefconfig
+    native_config_check
+    sha256sum "$cfg" "$kernel_source/net/netlink/af_netlink.c" "$kernel_source/net/netlink/genetlink.c" \
+        "$kernel_source/net/wireless/Kconfig" "$managed_make" "$kernel_rustc" > "$root/native-inputs.sha256"
+}
+link_check() (
+    # Mirror the pinned Kbuild HOSTRUSTC rule. Both invocations must materialize
+    # a runnable executable and depfile; the second exercises output replay.
+    local scratch attempt
+    scratch=$(mktemp -d "$root/host-link.XXXXXXXX")
+    trap 'rm -rf -- "$scratch"' EXIT
+    cd "$scratch"
+    printf 'fn main() { println!("wireless host link"); }\n' > probe.rs
+    for attempt in 1 2; do
+        printf 'Managed host link attempt %s\n' "$attempt"
+        "$kernel_rustc" --out-dir "$scratch" --emit=dep-info="$scratch/probe.d" \
+            --emit=link="$scratch/probe" -Clinker-flavor=gcc \
+            -Clinker=/usr/local/libexec/sccache-strict-wrappers/clang probe.rs
+        [[ -s probe.d && -x probe && $(./probe) == 'wireless host link' ]]
+        rg -Fq "probe.rs" probe.d || die "Host link omitted source dependency"
+        rm -- probe.d probe
+    done
+    printf 'MANAGED KBUILD HOSTRUSTC LINK PASS\n'
+)
+
+native_build() {
+    local jobs=${1:-8} kernel="$root/native-kernel" output="$root/native-module"
+    check_jobs "$jobs"
+    native_config_check
+    sha256sum -c "$root/native-inputs.sha256"
+    link_check
+    native_make -j"$jobs" bzImage modules 2>&1 | tee "$root/native-build.log"
+    [[ -s $kernel/arch/x86/boot/bzImage && -s $kernel/Module.symvers ]] || die "Incomplete kernel build"
+    for symbol in netlink_unicast_cookie genl_sender_cookie genl_register_family genl_unregister_family; do
+        awk -v sym="$symbol" '$2==sym {found++} END{exit found!=1}' "$kernel/Module.symvers" ||
+            die "Missing native dispatch export: $symbol"
+    done
+    # Native module exact vermagic derived from a real in-tree module.
+    local reference
+    reference=$(find "$kernel" -name '*.ko' -print -quit)
+    [[ -n $reference ]] || die "No in-tree module available for exact vermagic"
+    modinfo -F vermagic "$reference" > "$root/native-vermagic.txt"
+    mkdir "$output" || die "Remove previous native-module scratch before retrying"
+    git -C "$repo" rev-parse HEAD > "$root/native-source-revision.txt"
+    git -C "$repo" diff --exit-code HEAD -- kernel crates > "$root/native-source.diff"
+    native_make -j"$jobs" M="$repo/kernel/probe" MO="$output" WIRELESS_REDOX_PRODUCTION_TEST=1 \
+        wireless_production_test.ko 2>&1 | tee "$root/native-probe.log"
+    if rg -q 'warning: objtool:.*(falls through|!ENDBR|unreachable instruction|stack state mismatch)' "$root/native-probe.log"; then
+        die "Unresolved native objtool validation"
+    fi
+    verify_module "$output/wireless_production_test.ko" native
+    sha256sum "$kernel/arch/x86/boot/bzImage" "$kernel/.config" "$kernel/Module.symvers" \
+        "$kernel/System.map" "$kernel/include/config/kernel.release" "$output/wireless_production_test.ko" > "$root/native-image.sha256"
+    printf 'PINNED NATIVE KERNEL + NONBINDING PROBE STATIC PREFLIGHT PASS\n'
+}
+native_stage() (
+    local jobs=${1:-8} kernel="$root/native-kernel" probe="$root/native-module/wireless_production_test.ko"
+    local staging modules
+    check_jobs "$jobs"
+    native_config_check
+    (cd "$root/target"; sha256sum -c inputs.sha256)
+    sha256sum -c "$root/native-inputs.sha256"
+    sha256sum -c "$root/native-image.sha256"
+    [[ $(cat "$kernel/include/config/kernel.release") == "$native_release" ]] || die "Generated kernel release mismatch"
+    [[ $(cat "$root/native-source-revision.txt") == "$(git -C "$repo" rev-parse HEAD)" ]] ||
+        die "Probe and current source revisions differ"
+    verify_module "$probe" native
+    [[ ! -e $root/stage ]] || die "Remove previous staging bundle before retrying"
+    staging=$(mktemp -d "$root/stage.XXXXXXXX")
+    trap 'rm -rf -- "$staging"' EXIT
+    native_make -j"$jobs" INSTALL_MOD_PATH="$staging" modules_install
+    modules="$staging/lib/modules/$native_release"
+    [[ -d $modules && -s $modules/modules.order && -f $modules/modules.builtin && -f $modules/modules.builtin.modinfo ]] ||
+        die "Incomplete installed module tree"
+    # Kbuild's build symlink refers to Asus, not a deployable Wyse input.
+    [[ -L $modules/build ]] || die "Missing expected Kbuild build link"
+    rm -- "$modules/build"
+    [[ -z $(find "$modules" -type l -print -quit) ]] || die "Unexpected installed module symlink"
+    mkdir "$modules/updates"
+    install -m 0644 "$probe" "$modules/updates/wireless_production_test.ko"
+    depmod -b "$staging" -e -F "$kernel/System.map" "$native_release" 2> "$staging/depmod.log"
+    if rg -qi 'needs unknown symbol|disagrees about version' "$staging/depmod.log"; then
+        die "Installed module dependency closure failed"
+    fi
+    [[ -s $modules/modules.dep && -s $modules/modules.dep.bin ]] ||
+        die "Missing installed module dependency index"
+    module_payloads "$modules" > "$staging/modules.sha256"
+    [[ -s $staging/modules.sha256 ]] || die "No installed module payloads"
+    mkdir "$staging/boot"
+    install -m 0644 "$kernel/arch/x86/boot/bzImage" "$staging/boot/vmlinuz-$native_release"
+    # Do not place the candidate inside loader/entries before its initramfs exists.
+    boot_entry "$root/target" > "$staging/wireless-redox-wyse.conf"
+    cp "$root/target/snapshot-before.txt" "$staging/stock-snapshot.txt"
+    cp "$root/native-source-revision.txt" "$staging/source-revision.txt"
+    (cd "$staging"; sha256sum "boot/vmlinuz-$native_release" wireless-redox-wyse.conf \
+        stock-snapshot.txt source-revision.txt modules.sha256 > bundle.sha256)
+    mv -- "$staging" "$root/stage"
+    printf 'WYSE NATIVE OFFLINE STAGING PASS (no target changes)\n'
+)
+
+verify_staged() {
+    local stage="$root/stage" image_hash entry_hash
+    [[ -d $stage ]] || die "No qualified staging bundle"
+    (cd "$stage"; sha256sum -c bundle.sha256)
+    target_snapshot > "$root/staged-snapshot-before.txt"
+    cmp "$stage/stock-snapshot.txt" "$root/staged-snapshot-before.txt"
+    image_hash=$(sha256sum "$stage/boot/vmlinuz-$native_release" | cut -d ' ' -f1)
+    entry_hash=$(sha256sum "$stage/wireless-redox-wyse.conf" | cut -d ' ' -f1)
+    wyse "$stock_release" "$native_release" "$image_hash" "$entry_hash" > "$root/staged-initramfs.txt" <<'REMOTE'
+set -eu
+test "$(uname -r)" = "$1"
+test "$(sha256sum "/boot/vmlinuz-$2" | cut -d ' ' -f1)" = "$3"
+test "$(sha256sum /boot/loader/entries/wireless-redox-wyse.conf | cut -d ' ' -f1)" = "$4"
+test -s "/boot/initramfs-$2.img"
+test -s "/usr/lib/modules/$2/modules.dep.bin"
+lsinitcpio -a "/boot/initramfs-$2.img"
+REMOTE
+    [[ $(awk '$1=="==>" && $2=="Kernel:" {print $3}' "$root/staged-initramfs.txt") == "$native_release" ]] ||
+        die "Initramfs kernel release mismatch"
+    wyse "$native_release" > "$root/staged-module-payloads.sha256" <<'REMOTE'
+set -euo pipefail
+cd "/usr/lib/modules/$1"
+find . -type f \( -name '*.ko' -o -name '*.ko.gz' -o -name '*.ko.xz' -o -name '*.ko.zst' \) \
+    -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+REMOTE
+    cmp "$stage/modules.sha256" "$root/staged-module-payloads.sha256"
+    wyse > "$root/staged-boot-entries.json" <<'REMOTE'
+set -eu
+bootctl list --json=short
+REMOTE
+    jq -e --arg linux "/vmlinuz-$native_release" --arg initrd "/initramfs-$native_release.img" '
+        (map(select(.isDefault or .isSelected)) | length == 1 and
+            .[0].id=="wifi7-lab.conf" and .[0].isDefault and .[0].isSelected) and
+        (map(select(.id=="wireless-redox-wyse.conf")) | length == 1 and
+            .[0].linux==$linux and .[0].initrd==[$initrd] and
+            (.[0].isDefault|not) and (.[0].isSelected|not))' "$root/staged-boot-entries.json" >/dev/null ||
+        die "Candidate or stock default boot entry mismatch"
+    target_snapshot > "$root/staged-snapshot-after.txt"
+    cmp "$stage/stock-snapshot.txt" "$root/staged-snapshot-after.txt"
+    printf 'WYSE STAGED BOOT VERIFICATION PASS (stock still selected/default)\n'
+}
+
+case "$action" in
+    capture) [[ $# == 0 ]] || die "Unexpected capture arguments"; capture;;
+    capture-native) [[ $# == 0 ]] || die "Unexpected capture arguments"; capture_native;;
+    boot-entry) [[ $# == 0 ]] || die "Unexpected boot-entry arguments"; (cd "$root/target"; sha256sum -c --status inputs.sha256); boot_entry "$root/target";;
+    toolchain) [[ $# == 0 ]] || die "Unexpected compiler arguments"; toolchain;;
+    stock-build) [[ $# -le 1 ]] || die "Unexpected build arguments"; stock_build "$@";;
+    native-config|native-build|native-stage|link-check)
+        [[ $# -ge 2 && $# -le 3 ]] || die "Expected source and exact managed make command"
+        kernel_source=$(realpath -e -- "$1")
+        managed_make=$(realpath -e -- "$2")
+        kernel_rustc=$(realpath -e -- "$(dirname "$managed_make")/tools/rustc")
+        shift 2
+        [[ -x $managed_make && -x $kernel_source/scripts/config ]] || die "Missing managed kernel build input"
+        if ! rg -q 'EXPORT_SYMBOL_GPL\(netlink_unicast_cookie\)' "$kernel_source/net/netlink/af_netlink.c" ||
+           ! rg -q 'EXPORT_SYMBOL_GPL\(genl_sender_cookie\)' "$kernel_source/net/netlink/genetlink.c"; then
+            die "Missing pinned native netlink patch"
+        fi
+        [[ $(realpath -e -- "$(dirname "$managed_make")/source") == "$kernel_source" ]] ||
+            die "Managed build source does not match audited source"
+        if [[ $action == native-config ]]; then [[ $# == 0 ]] || die "Unexpected config argument"; native_config
+        elif [[ $action == link-check ]]; then [[ $# == 0 ]] || die "Unexpected link-check argument"; link_check
+        elif [[ $action == native-stage ]]; then native_stage "$@"
+        else native_build "$@"; fi;;
+    verify-staged) [[ $# == 0 ]] || die "Unexpected verify-staged arguments"; verify_staged;;
+    verify) [[ $# == 2 ]] || die "Expected MODULE MODE"; verify_module "$1" "$2";;
+    *) usage; exit 2;;
+esac
