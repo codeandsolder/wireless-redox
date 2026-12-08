@@ -66,7 +66,7 @@ fi
 printf 'gcc-readback:\n'
 map=/sys/kernel/debug/regmap/1800000.clock-controller
 test "$(cat "$map/range")" = 0-3f024
-for reg in 18000 18004 18008 2505c 25060 25068 25074 25098 2509c 2e0b0 2e0b4 28000 28030 28038 28040 28048 28054 28058 28070; do
+for reg in 18000 18004 18008 2500c 25010 25014 25018 2501c 25020 25024 25058 250a0 2505c 25060 25068 25074 25098 2509c 2e0b0 2e0b4 28000 28030 28038 28040 28048 28054 28058 28070; do
     line=$(dd if="$map/registers" bs=16 skip=$((0x$reg / 4)) count=1 2>/dev/null)
     printf "%s\n" "$line" | grep -Eq "^$reg: [0-9a-f]{8}$"
     printf "%s\n" "$line"
