@@ -6,9 +6,11 @@ On Wyse MT7925, WM 20260813113118, with Asus AX200 as the responder
 (2437 MHz, eight-frame ASAP FTM burst), the host receives a raw hardware
 type-4 timing record when band-0 WF_DMA+0x1c is changed from 0xd803
 to 0xd001 (mask 0x3802, value 0x1000). No firmware code modification.
-This has been reproduced twice, with one timing record and eight FTM
-response frames in each capture. All experiments succeeded at the responder
-and all modified route bits were restored and read back.
+The first two host-only captures each produced one timing record.
+Acknowledging the RMAC latch after reading its PHY registers subsequently
+produced 77 records for 77 received frames across five monitored bursts.
+All modified route bits were restored and read back. One longer burst
+terminated early; no responder failure counter increment was observed.
 This does not qualify a complete ranging session or calibrated timestamps.
 
 ## Register provenance
@@ -71,7 +73,8 @@ DW0 0x27000030, length 48, selector 245, peer 08:5b:d6:35:2e:2e.
 First normal frame (dialog 11, RXV 246) received at 9.863 ms relative
 to the snapshot start; timing record at 9.877 ms. Dialog 12 carries
 followup 11. Subsequent RXV sequences wrap from 255 to 4. This directly
-validates selector = RXV - 1 modulo 256 for the captured pair.
+validates the predecessor relationship for that pair. The longer captures
+below correct the initial modulo-256 hypothesis at wrap.
 Second raw record, Oej6mz:
 ```
 30000027d605400302016406085b3006d6352e2ec26a0e0100001a10010613418597ffffd4de00000000100e00000000
@@ -93,8 +96,7 @@ its timing packet:
 ```
 Width/status input 0x83081000 = 0x80000000.
 These are independently captured hardware values, not substituted
-firmware workspace contents. Fine correction acquisition and rearm
-remain to be established. No claim of distance accuracy.
+firmware workspace contents. Fine correction acquisition remains to be established. No claim of distance accuracy.
 
 Supporting traces: timing-handoff/{ftm-fieldmap-lookup,ftm-enable-rom-decoded,
 location-registers-decoded,pse-rx-queues-decoded,location-dispatch-decoded,
@@ -103,3 +105,104 @@ Vendor evidence: timing-handoff/vendor-tmr, Motorola source revision
 6d1f7b3ca7a6c42141af60c6ce573eac73c45e84, MT7925 PSE header and PCI maps.
 The physical harness source and exact capture module hashes are retained
 in timing-handoff and each capture directory.
+
+## Host latch acknowledgement and continuous capture
+
+ROM pointer 0x8293b8 resolves to 0x82b4cc. Its band argument selects
+field 0x1302c3 + (band << 16), i.e. WF_RMAC+0x60 bit 28.
+Argument 1 zero polls the field for 1, bounded to 101 iterations;
+nonzero writes 1 to acknowledge it. Firmware e0060a72 calls this
+after PHY capture cleanup. On the host-only route the write-one
+acknowledgement alone releases the captured PHY latch. Observed
+RMAC transition: f0d34d34 -> e0d34d34. No additional PHY writes were
+needed in these experiments.
+
+The diagnostic module reads the seven PHY words, width/status and
+coarse repeat, then acknowledges the latch under stop_machine only
+with the experimental route active and firmware state 6. It guards
+against duplicate coarse values and bounds acknowledgement count.
+This is a measurement harness, not a production interrupt handler.
+
+| Capture | MHz | Requested | Spacing | Normal RX | TMR | Ack | AX200 success delta |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| h0aoGA | 2437 | 8 | 10 ms | 8 | 8 | 8 | 1 |
+| 4oGtkz | 2462 | 16 | 10 ms | 13 | 13 | 13 | 0 |
+| RO7lvd | 2462 | 8 | 10 ms | 8 | 8 | 8 | 1 |
+| 4OmdT8 | 2437 | 16 | 5 ms | 17 | 17 | 16 | 1 |
+| uwvCvO | 2437 | 31 | 2 ms | 31 | 31 | 31 | 1 |
+
+All five monitored bursts have zero probe errors/drops. The 16-frame
+10 ms burst terminated at dialog zero/follow-up 22; a duration limit
+is plausible but not proven. The 17-frame capture includes a retry
+of dialog 20: RXV 240 and 241, selectors 239 and 240, with retry flag
+on the latter. The last latch remained readable after the original
+16-ack diagnostic cap; later harness caps include extra attempts.
+Do not collapse attempts by dialog token or assign ambiguous remote
+feedback to a chosen retry. The minimum observed frame spacing in
+uwvCvO was 2034.259 us; first-burst sample/ack work took approximately
+490-615 us. Normal RX and TMR delivery can arrive in either order.
+
+The actual RXV counter skips zero: uwvCvO dialog 23, RXV 1,
+selector 255, following RXV 253/selector 252. Candidate association
+uses a nonzero 1..255 cycle, not modulo 256. Selector zero is not a
+qualified association. All 31 records in this capture associate with
+the observed predecessor rule; session and epoch must still constrain
+matching. Wrap report:
+```
+30000027ff0540030201f708085b8006d6352e2e3ea0770900001a10010613418095ffffd3dd00000000900b00000000
+```
+
+The normal-mode control vxqPS9 (no monitor interface) produced two
+host type-4 reports, no ordinary host FTM response frames, and one
+host acknowledgement. Firmware consumed ordinary frames and changed
+state 6 -> 8 -> 9 -> 1, which stopped the diagnostic acknowledgement
+guard. AX200 success incremented. Raw TMR routing therefore works
+without monitor mode, but ordinary management-frame ownership is
+a separate requirement. Do not present monitor mode as production
+ranging.
+
+## Native partial timestamp arithmetic
+
+The native decoder validates complete raw RX_TMR packets without
+flattening fragmented spans and retains the original packet tail.
+PacketKind recognizes hardware type 4. TimingInput exposes the
+nonzero RXV candidate and first timestamp before calibration-table
+correction. PhyTimingInput captures the original seven hardware
+words and width register, and decodes the non-alternate coarse
+second timestamp before fine/table correction. The alternate-format
+path is not silently treated as the coarse path.
+
+ROM 0x845620 identifies alternate format (PHY word 3 bit 22).
+0x845652 reads the coarse 43-bit value (word 4 plus low 11 bits
+of word 5); 0x84564c reads fraction word 2 bits 22:8, signed
+through bit 10 when set. Width config bits 27:24 select fractional
+scaling. The nominal coarse unit is 6.25 ns; workspace unit 250 ps.
+The common coarse expression is coarse*25 - 38400 +
+fraction*(200 >> width_shift), modulo 48 bits, before fine correction.
+First timestamp correction follows the unsigned midpoint of the
+two six-bit fields, wrapping 32-bit multiplication by 33 after
+subtracting 3, logical shift by 2, and the metadata low-bit term.
+
+Captured h0aoGA first two PHY records:
+```
+00000591 00240003 4c803608 1f037800 000b62da 02040000 20020c00
+00000570 001c0002 52805808 3c837800 00295a8a 02040000 20020c00
+```
+Width 80000000. First/second pre-correction pairs in nominal ticks:
+19180430/18627450, 68190030/67733050. Local intervals 138245000 ps
+and 114245000 ps, remote intervals 139778992 ps and 115845107 ps.
+Residuals 1533992 ps and 1600107 ps respectively. Other sampled
+residuals are of similar magnitude (up to approximately 2 us).
+These are **not distances**. Fine correction and calibration-table
+semantics, host-owned management initiation and per-attempt feedback
+ownership remain open; no production PMSR capability is exposed.
+
+Evidence: timing-handoff/phy-rearm-rom.txt,
+timing-handoff/rearm-module/ftm_active_fast.c,
+hostapd-preparation/test-leased-rearm.sh and
+timing-handoff/host-rxd/tmr-check.bpf.c. The new capture records
+are 288 bytes (two u64 monotonic bounds, 68 u32 words); words
+48/49 contain DMA/RMAC before, 53 DMA after route write,
+54..60 PHY, 61 width, 62..65 additional sources, 66 acknowledgement
+count, 67 RMAC after acknowledgement. Exact hashes are retained
+in timing-handoff/rearm-evidence.sha256.

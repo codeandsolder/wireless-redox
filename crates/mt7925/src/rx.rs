@@ -383,7 +383,7 @@ pub enum PacketKind {
     TxFree,
     /// TX status records.
     TxStatus,
-    /// Raw hardware timing measurement report (RX_TMR).
+    /// Raw hardware timing measurement report (`RX_TMR`).
     TimingReport,
     /// Unhandled raw five-bit hardware packet type.
     Other(u8),
