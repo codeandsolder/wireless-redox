@@ -75,6 +75,15 @@ impl<P: Frontend, I: ProfileSource, F, G, R: PolicyProvider> Bound<P, I, F, G, R
             wiphy: *wiphy,
             project: *project,
         };
+        // Complete any fallible linearization before acquiring Port,
+        // replay state or the shared MLME. Retain the same allocation
+        // through admitted effects and rejected-frame notices.
+        let packet = match packet.prepare() {
+            Ok(packet) => packet,
+            Err((error, _original)) => {
+                return Outcome::Rejected(Rejection::Packet(error), Ok(false));
+            }
+        };
         // Linear ownership even if the Port closes before entry.
         let mut original = Some(packet);
         let mut scratch = Scratch {

@@ -128,7 +128,7 @@ impl Ticket {
     }
 
     /// An in-place pre-key association transition, not a closed-WCID update.
-    #[must_use]
+    #[must_use = "the requested station transition must be applied"]
     pub const fn advance(self) -> Option<crate::control::StationState> {
         self.advance
     }
@@ -222,13 +222,13 @@ impl Record {
     }
 
     /// Last acknowledged peer address, role and authentication/association state.
-    #[must_use]
+    #[must_use = "the acknowledged peer state determines the next transition"]
     pub const fn peer_program(self) -> Option<crate::control::PeerProgram> {
         self.peer_program
     }
 
     /// A live command reservation may not overlap a key or close operation.
-    #[must_use]
+    #[must_use = "an outstanding reservation prevents overlapping commands"]
     pub const fn programming(self) -> bool {
         self.transaction.is_some()
     }

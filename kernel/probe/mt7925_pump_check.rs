@@ -386,7 +386,7 @@ type MgmtIngress<'a> = super::mt7925_runtime_control::ingress::Ingress<
 static ROUTE_MANAGEMENT: fn(
     &MgmtIngress<'_>,
     &NativeAssociation,
-    super::mt7925_rx::ManagementPacket,
+    super::mt7925_rx::PreparedManagementPacket,
     &mut mlme::topology::Scratch<'_>,
     u64,
 ) -> core::result::Result<

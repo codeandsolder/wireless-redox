@@ -23,7 +23,7 @@ use wireless_mt7925::management_rx;
 use crate::{
     genl::Publisher,
     mt7925_association::{Association, Delivery},
-    mt7925_rx::ManagementPacket,
+    mt7925_rx::PreparedManagementPacket,
     mt7925_status,
     production_core::Core,
     production_station::Datapath,
@@ -97,7 +97,7 @@ pub(crate) struct AcceptedManagement {
 #[must_use = "execute or retain the original effect and frame"]
 pub(crate) struct Routed {
     accepted: AcceptedManagement,
-    packet: ManagementPacket,
+    packet: PreparedManagementPacket,
 }
 
 impl Routed {
@@ -122,32 +122,30 @@ impl Routed {
         consume: impl FnOnce(NoticeRoute, mlme::Effect, pmf::Admitted<'_>) -> R,
     ) -> Result<R> {
         let Self { accepted, packet } = self;
-        packet.with_bytes(|bytes| {
-            let (wire_header, rest) = bytes.split_at_checked(accepted.header_len).ok_or(EINVAL)?;
-            let body = rest.get(..accepted.body_len).ok_or(EINVAL)?;
-            Ok(consume(
-                accepted.route,
-                accepted.effect,
-                pmf::Admitted {
-                    header: accepted.header,
-                    wire_header,
-                    body,
-                    proof: accepted.proof,
-                },
-            ))
-        })?
+        let bytes = packet.bytes()?;
+        let (wire_header, rest) = bytes.split_at_checked(accepted.header_len).ok_or(EINVAL)?;
+        let body = rest.get(..accepted.body_len).ok_or(EINVAL)?;
+        Ok(consume(
+            accepted.route,
+            accepted.effect,
+            pmf::Admitted {
+                header: accepted.header,
+                wire_header,
+                body,
+                proof: accepted.proof,
+            },
+        ))
     }
 
     /// Borrow the admitted wire header and body, excluding the MMIE.
-    /// A scatter frame is linearized only in sleepable context.
+    /// Reuse the view prepared before replay/MLME admission.
     pub(crate) fn with_frame<R>(&self, consume: impl FnOnce(&[u8], &[u8]) -> R) -> Result<R> {
-        self.packet.with_bytes(|bytes| {
-            let (header, rest) = bytes
-                .split_at_checked(self.accepted.header_len)
-                .ok_or(EINVAL)?;
-            let body = rest.get(..self.accepted.body_len).ok_or(EINVAL)?;
-            Ok(consume(header, body))
-        })?
+        let bytes = self.packet.bytes()?;
+        let (header, rest) = bytes
+            .split_at_checked(self.accepted.header_len)
+            .ok_or(EINVAL)?;
+        let body = rest.get(..self.accepted.body_len).ok_or(EINVAL)?;
+        Ok(consume(header, body))
     }
 }
 
@@ -155,7 +153,7 @@ impl Routed {
 /// or accounting. Never retry admission after an authenticated transition.
 pub(crate) struct Rejected {
     pub(crate) error: Rejection,
-    pub(crate) packet: ManagementPacket,
+    pub(crate) packet: PreparedManagementPacket,
 }
 
 /// Borrow the single module-owned family; no second frontend or queue.
@@ -199,15 +197,14 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
         else {
             return Ok(false);
         };
-        rejected
+        let bytes = rejected
             .packet
-            .with_bytes(|bytes| {
-                let Some(notice) = pmf::Notice::from_rejection(bytes, error) else {
-                    return Ok(false);
-                };
-                self.publish_notice(notices, route, notice, now)
-            })
-            .map_err(|error| dispatch::Error::platform(error.to_errno()))?
+            .bytes()
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        let Some(notice) = pmf::Notice::from_rejection(bytes, error) else {
+            return Ok(false);
+        };
+        self.publish_notice(notices, route, notice, now)
     }
 
     #[inline(never)]
@@ -276,13 +273,13 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
     pub(crate) fn route<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery>(
         &self,
         association: &Association<T, C, D>,
-        packet: ManagementPacket,
+        packet: PreparedManagementPacket,
         scratch: &mut Scratch<'_>,
         now: u64,
     ) -> core::result::Result<Routed, Rejected> {
         let capture = packet.capture();
-        let result = packet.with_bytes(|bytes| {
-            association.with_management(capture, |admission| {
+        let result = match packet.bytes() {
+            Ok(bytes) => association.with_management(capture, |admission| {
                 self.core
                     .live(self.wiphy, |frontend, registry| {
                         let data = (self.project)(frontend)?;
@@ -295,15 +292,12 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
                         )
                     })
                     .map_err(Rejection::Route)?
-            })
-        });
-        match result {
-            Ok(Ok(accepted)) => Ok(Routed { accepted, packet }),
-            Ok(Err(error)) => Err(Rejected { error, packet }),
-            Err(error) => Err(Rejected {
-                error: Rejection::Packet(error),
-                packet,
             }),
+            Err(error) => Err(Rejection::Packet(error)),
+        };
+        match result {
+            Ok(accepted) => Ok(Routed { accepted, packet }),
+            Err(error) => Err(Rejected { error, packet }),
         }
     }
 }

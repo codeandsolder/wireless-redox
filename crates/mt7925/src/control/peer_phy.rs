@@ -490,25 +490,25 @@ impl InitialPhy {
     }
 
     /// The actual qualified peer modes and basic-rate set.
-    #[must_use]
+    #[must_use = "the qualified peer capabilities constrain transmission"]
     pub const fn peer(self) -> PeerPhy {
         self.peer
     }
 
     /// Supported legacy rates, in the local band's rate inventory.
-    #[must_use]
+    #[must_use = "the supported rate mask constrains transmission"]
     pub const fn rates(self) -> u16 {
         self.rates
     }
 
     /// BSS PHY flags.
-    #[must_use]
+    #[must_use = "the BSS PHY flags constrain configuration"]
     pub const fn modes(self) -> [u8; 2] {
         self.modes
     }
 
     /// Whether this AP supports `QoS`.
-    #[must_use]
+    #[must_use = "peer QoS capability constrains framing"]
     pub const fn qos(self) -> bool {
         self.qos
     }

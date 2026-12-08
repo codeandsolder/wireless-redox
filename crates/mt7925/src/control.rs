@@ -240,7 +240,7 @@ impl<'a> Request<'a> {
 
     /// AID in the original encoded peer BASIC record. Zero represents
     /// an AP which did not supply a valid AID, not a synthetic assignment.
-    #[must_use]
+    #[must_use = "the association ID must come from the peer response"]
     pub fn association_id(self) -> Option<u16> {
         if self.form != Form::Station {
             return None;

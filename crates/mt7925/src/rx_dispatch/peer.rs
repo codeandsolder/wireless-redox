@@ -116,7 +116,7 @@ impl<K> KeyLease<K> {
     }
 
     /// Whether this lease keeps the original active WCIDs in place.
-    #[must_use]
+    #[must_use = "the lease determines whether WCID replacement is allowed"]
     pub const fn initial(&self) -> bool {
         self.initial
     }

@@ -851,7 +851,11 @@ mod management_inbox_check {
     struct Sink;
     impl Receive for Sink {
         fn receive(&self, packet: ManagementPacket) {
-            let _ = packet.with_bytes(|bytes| (packet.capture(), bytes.len()));
+            if let Ok(prepared) = packet.prepare() {
+                let _ = prepared
+                    .bytes()
+                    .map(|bytes| (prepared.capture(), bytes.len()));
+            }
         }
         fn inactive(&self, _: super::mt7925_runtime_control::ba::Inactive) {}
     }

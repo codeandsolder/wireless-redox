@@ -180,7 +180,7 @@ impl Agreement {
     }
 
     /// Encoding negotiated with the peer for subsequent action frames.
-    #[must_use]
+    #[must_use = "subsequent BA actions must use the negotiated encoding"]
     pub const fn encoding(self) -> Encoding {
         self.encoding
     }

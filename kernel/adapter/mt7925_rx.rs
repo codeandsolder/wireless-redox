@@ -155,32 +155,60 @@ impl ManagementPacket {
         self.0.capture
     }
 
-    /// Borrow the original normalized bytes. Contiguous frames need no
-    /// payload allocation; only an actually scattered frame is linearized
-    /// in the sleepable control worker, not in the native RX callback.
+    /// Prepare a stable linear view before authentication or MLME commits.
+    /// The original skb owners remain attached through effect execution.
+    /// A failed allocation returns the unmodified original receipt.
     #[inline(never)]
-    pub(crate) fn with_bytes<R>(&self, visit: impl FnOnce(&[u8]) -> R) -> Result<R> {
-        let original = &self.0.original;
-        let mut inline = [&[][..]; 2];
-        let mut allocated;
-        let slices = if original.chunk_count() <= inline.len() {
-            &mut inline[..]
-        } else {
-            allocated = scratch(original.chunk_count())?;
-            allocated.as_mut_slice()
-        };
-        let span = original
-            .span(slices)
-            .map_err(|_| Error::from_errno(-(kernel::bindings::EPROTO as i32)))?;
-        if let Some(bytes) = span.contiguous() {
-            return Ok(visit(bytes));
+    pub(crate) fn prepare(self) -> core::result::Result<PreparedManagementPacket, (Error, Self)> {
+        let result = (|| {
+            let original = &self.0.original;
+            if original
+                .contiguous()
+                .map_err(|_| Error::from_errno(-(kernel::bindings::EPROTO as i32)))?
+                .is_some()
+            {
+                return Ok(None);
+            }
+            let mut bytes = KVVec::with_capacity(original.plan().len(), GFP_KERNEL)?;
+            bytes.resize(original.plan().len(), 0, GFP_KERNEL)?;
+            original
+                .copy_into(bytes.as_mut_slice())
+                .map_err(|_| Error::from_errno(-(kernel::bindings::EPROTO as i32)))?;
+            Ok(Some(bytes))
+        })();
+        match result {
+            Ok(linearized) => Ok(PreparedManagementPacket {
+                packet: self,
+                linearized,
+            }),
+            Err(error) => Err((error, self)),
         }
-        let mut bytes = KVVec::with_capacity(span.len(), GFP_KERNEL)?;
-        bytes.resize(span.len(), 0, GFP_KERNEL)?;
-        Cursor::new(span.chunks())
-            .read_into(bytes.as_mut_slice())
-            .map_err(|_| Error::from_errno(-(kernel::bindings::EPROTO as i32)))?;
-        Ok(visit(bytes.as_slice()))
+    }
+}
+
+/// A management receipt with all fallible payload allocation completed.
+/// No second allocation can fail after replay or MLME has committed.
+/// The original packet remains owned, including its capture-time identity.
+pub(crate) struct PreparedManagementPacket {
+    packet: ManagementPacket,
+    linearized: Option<KVVec<u8>>,
+}
+
+impl PreparedManagementPacket {
+    pub(crate) fn capture(&self) -> ManagementCapture {
+        self.packet.capture()
+    }
+
+    pub(crate) fn bytes(&self) -> Result<&[u8]> {
+        if let Some(bytes) = &self.linearized {
+            return Ok(bytes.as_slice());
+        }
+        self.packet
+            .0
+            .original
+            .contiguous()
+            .map_err(|_| Error::from_errno(-(kernel::bindings::EPROTO as i32)))?
+            .ok_or_else(|| Error::from_errno(-(kernel::bindings::EPROTO as i32)))
     }
 }
 

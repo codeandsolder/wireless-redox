@@ -226,7 +226,7 @@ impl AssociationOffer {
 
     /// Check that the retained offer still fits the live policy without
     /// changing the original on-air capability bytes.
-    #[must_use]
+    #[must_use = "the retained offer must satisfy current RF policy"]
     pub fn permitted(&self, width: Width, disabled: u8, afc_client: Option<bool>) -> bool {
         let ceiling = disabled.trailing_zeros().min(4);
         let allowed = ((1u8 << ceiling) - 1) << 4;
@@ -239,7 +239,7 @@ impl AssociationOffer {
     }
 
     /// Initial negotiated peer modes and rate set.
-    #[must_use]
+    #[must_use = "the negotiated peer configuration must be preserved"]
     pub const fn selected(&self) -> &InitialPhy {
         &self.selected
     }

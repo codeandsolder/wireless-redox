@@ -34,7 +34,7 @@ impl Suites<'_> {
     }
 
     /// Check for an exact advertised selector.
-    #[must_use]
+    #[must_use = "the advertised suite determines security negotiation"]
     pub fn contains(self, suite: u32) -> bool {
         self.iter().any(|entry| entry == suite)
     }
@@ -141,13 +141,13 @@ impl<'a> Rsn<'a> {
     }
 
     /// Management frame protection capable (MFPC).
-    #[must_use]
+    #[must_use = "peer PMF capability constrains negotiation"]
     pub const fn capable(self) -> bool {
         self.capabilities & (1 << 7) != 0
     }
 
     /// Management frame protection required (MFPR).
-    #[must_use]
+    #[must_use = "required PMF must be enforced"]
     pub const fn required(self) -> bool {
         self.capabilities & (1 << 6) != 0
     }

@@ -105,7 +105,7 @@ pub fn rates(band: Band) -> &'static [Rate] {
 pub const HE_MCS0_SLOT: u8 = 26;
 
 /// Fixed table entries and their exact RF modulation class.
-#[must_use]
+#[must_use = "RF modulation class constrains transmission"]
 pub fn fixed_phy(slot: u8) -> Option<crate::regulatory::Phy> {
     if slot == HE_MCS0_SLOT {
         return Some(crate::regulatory::Phy::He);
@@ -126,7 +126,7 @@ pub fn fixed_table() -> impl Iterator<Item = (u8, u32)> {
 
 /// Select the fixed management rate from the actual AP basic rate set.
 /// Returns no slot for an invalid band, empty or out-of-band rate mask.
-#[must_use]
+#[must_use = "the selected slot must match the AP basic rates"]
 pub fn management_slot(band: Band, basic: u16) -> Option<u8> {
     let rates = rates(band);
     if rates.is_empty() || basic == 0 || basic >> rates.len() != 0 {
