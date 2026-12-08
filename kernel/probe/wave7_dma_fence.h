@@ -24,6 +24,15 @@ struct wireless_redox_wave7_gcc {
 	u32 pcie_axi_s_bridge;
 	u32 pcie_link_down;
 	u32 pcie_sticky;
+	u32 q6_axim;
+	u32 q6_axis;
+	u32 q6_ahb;
+	u32 q6_ahb_s;
+	u32 q6ss_atbm;
+	u32 q6_tsctr;
+	u32 q6ss_pclkdbg;
+	u32 wcss_ecahb;
+	u32 q6ss_trig;
 };
 
 int wireless_redox_wave7_gcc_snapshot(struct wireless_redox_wave7_gcc *out);
