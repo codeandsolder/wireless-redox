@@ -7,7 +7,7 @@ repository.workspace = true
 
 [dependencies]
 wireless-cfg80211 = { path = "../../crates/cfg80211" }
-libc = "=0.2.186"
+libc = "=0.2.191"
 
 [lints.rust]
 unsafe_code = "deny"
