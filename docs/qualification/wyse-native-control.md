@@ -564,3 +564,42 @@ sources, analysis and SHA256SUMS. Native production Kbuild linked,
 but the initial stack check found a 2760-byte shared dispatch frame
 against the existing 2048-byte limit. Native scan execution requires
 the corrected stack check and physical verification.
+
+### Native physical scan (2026-12-08)
+
+With the exact qualified x86-64 kernel and current firmware digests,
+the production module bound the physical PCI function, created an
+actual native station netdev (renamed by udev to enp2s0), and brought
+it up. NetworkManager did not recognize the native netdev. The
+active scan request was rejected. Passive scans on 2412/2437/2462 and
+5500/5520/5745/5765 MHz returned through the real nl80211 scan path;
+the BSS dump included actual received beacons. A seven-frequency scan
+was triggered and aborted; the userspace listener observed the actual
+scan-aborted event before a successful subsequent passive scan. An
+immediate restart before the terminal event correctly returned busy.
+
+The native interface was brought down and the original driver unbound,
+rebound, unbound again and unloaded, with both retirement receipts
+reporting faulted false, no legacy wireless module, and wired management
+retained. Evidence is retained in native-scan, including the actual
+module digest, kernel and firmware verification, event and BSS logs,
+dependency manifest and script. Initial harness failures were ordinary
+udev renaming / absent NetworkManager device, not driver failures.
+
+The production stack limit was met without a waiver: the shared
+reservation now borrows its already decoded command, interface creation
+retains only the necessary configuration fields, and a distinct native
+reservation phase avoids concurrent large decoded/work stack values.
+Production maximum frames 1896/936 bytes, all 22 immutable ABI hashes
+verified. 565 shared cfg80211 and MT7925 tests passed (3 ignored), with
+strict all-target/all-feature Clippy passing.
+
+The physical attempt on 5180–5240 MHz exposed unnecessary environment
+gating of passive reception. The board inventory now retains otherwise
+qualified frequencies with their indoor restriction intact; the native
+signed-rule intersection and channel table reduce both TX classes to
+Listen when the physical environment does not match. This aligns with
+the shared RF authority's existing Listen behavior. No conducted power
+is granted, and the inactive SKU sentinel remains in use. Independent
+board and native tests check passive admission and rejection of
+initiation/client emission for unknown/outdoor environments.
