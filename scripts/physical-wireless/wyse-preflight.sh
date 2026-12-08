@@ -399,7 +399,7 @@ native_make() {
 }
 native_config_check() {
     local cfg="$root/native-kernel/.config" opt
-    for opt in X86_64 RUST RUST_FW_LOADER_ABSTRACTIONS CFG80211_HEADERS MMC MMC_BLOCK MMC_SDHCI MMC_SDHCI_PCI RPMB \
+    for opt in X86_64 RUST RUST_FW_LOADER_ABSTRACTIONS CFG80211_HEADERS MMC MMC_BLOCK MMC_SDHCI MMC_SDHCI_PCI MMC_CQHCI RPMB \
         EXT4_FS VFAT_FS R8169 REALTEK_PHY EFI_STUB MODULES MODULE_UNLOAD CGROUPS \
         NAMESPACES CRYPTO_CCM CRYPTO_GCM CRYPTO_CMAC DEVTMPFS DEVTMPFS_MOUNT \
         BLK_DEV_INITRD RD_ZSTD RD_GZIP SERIAL_8250_CONSOLE IKCONFIG_PROC EFIVAR_FS FHANDLE PROC_FS SYSFS TMPFS INOTIFY_USER \
@@ -492,8 +492,14 @@ native_build() {
 }
 native_vm() {
     local kernel="$root/native-kernel" module="$root/native-module/wireless_production_test.ko"
+    local frame_limit
+    frame_limit=$(sed -n 's/^CONFIG_FRAME_WARN=//p' "$kernel/.config")
+    [[ $frame_limit =~ ^[1-9][0-9]*$ ]] || die "Missing actual target stack limit"
     sha256sum -c "$root/native-image.sha256"
     [[ -x $kernel/usr/gen_init_cpio ]] || die "Missing actual target initramfs generator"
+    "$repo/kernel/probe/check-stack.sh" "$frame_limit" \
+        "$root/native-module/production_core_test.o" "$root/native-module/wireless_mac80211.o" \
+        | tee "$root/native-stack.log"
     # The existing actual-client harness uses an isolated simulated radio;
     # neither the Wyse radio nor Asus radio is passed through to this guest.
     "$repo/scripts/production-core-client.sh" "$kernel/arch/x86/boot/bzImage" \
@@ -501,7 +507,7 @@ native_vm() {
         > "$root/native-vm.log" 2>&1 || { tail -100 "$root/native-vm.log" >&2; return 1; }
     rg -Fq 'PRODUCTION CORE PASS' "$root/native-vm.log"
     rg -Fq 'wireless-redox production test drained' "$root/native-vm.log"
-    sha256sum "$kernel/arch/x86/boot/bzImage" "$module" "$root/native-vm.log" > "$root/native-vm.sha256"
+    sha256sum "$kernel/arch/x86/boot/bzImage" "$module" "$root/native-vm.log" "$root/native-stack.log" > "$root/native-vm.sha256"
     printf 'EXACT WYSE IMAGE KVM PRODUCTION LIFECYCLE PASS\n'
 }
 
