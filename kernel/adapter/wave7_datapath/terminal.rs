@@ -218,7 +218,7 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<M>> WorkItem for Deferred<M, S> {
             }
             progress = true;
         }
-        if credit || progress {
+        if !failed && (credit || progress) {
             this.sink.wake();
         }
         {
@@ -226,6 +226,9 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<M>> WorkItem for Deferred<M, S> {
             queue.ready = ready;
             queue.armed = false;
             queue.failed |= failed;
+            if failed {
+                queue.credit |= credit || progress;
+            }
             Self::arm(&this, &mut queue);
         }
         if failed {

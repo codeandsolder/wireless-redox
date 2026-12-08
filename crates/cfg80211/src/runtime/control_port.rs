@@ -471,6 +471,7 @@ impl Binding {
         let Some((route, cookie, published)) = terminal.status() else {
             return Ok(None);
         };
+        let route = route.station().map_err(|_| Error::STALE)?;
         if route.source().connection != self.connection {
             return Err(Error::STALE);
         }

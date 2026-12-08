@@ -182,7 +182,7 @@ impl<P, N, S: DerefMut<Target = [Slot<P, N>]>> Queue<P, N, S> {
         let Ok(status) = self.find_mut(cookie) else {
             return Err(completed);
         };
-        if status.route != route
+        if status.route.erase() != route
             || !matches!(status.state, State::Awaiting)
             || completed.acked && !published
         {

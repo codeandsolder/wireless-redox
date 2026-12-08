@@ -213,7 +213,7 @@ impl Cursor {
         statuses: &status::Queue,
     ) -> core::result::Result<Option<mac::Packet<HostSkb>>, Failure> {
         if let Some(packet) = self.retired.as_ref() {
-            statuses.awaiting(packet.route(), packet.status_cookie())?;
+            statuses.awaiting(packet.route().station()?, packet.status_cookie())?;
         }
         Ok(self.retired.take())
     }
