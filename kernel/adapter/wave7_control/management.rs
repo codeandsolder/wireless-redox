@@ -309,6 +309,7 @@ impl Qualified<'_> {
         Ok(Tx {
             witness: self.witness,
             key,
+            block_ack: None,
             intent: self.plan.intent(),
             state: State::Before {
                 packet: Some(packet),
@@ -370,6 +371,7 @@ enum State {
 pub(crate) struct Tx {
     witness: Witness,
     key: KeyProof,
+    block_ack: Option<super::ba::ReplyGuard>,
     intent: Intent,
     state: State,
 }
@@ -392,6 +394,10 @@ pub(crate) struct Cancelled {
 }
 
 impl Tx {
+    pub(super) fn require_block_ack(&mut self, guard: super::ba::ReplyGuard) {
+        self.block_ack = Some(guard);
+    }
+
     /// Original peer reservation, for frontend teardown and key fences.
     pub(crate) const fn peer(&self) -> Option<Single> {
         self.witness.peer
@@ -440,6 +446,9 @@ impl Tx {
             return Err(Error::Kernel(EINVAL));
         }
         self.key.validate(ap, keys)?;
+        if let Some(guard) = self.block_ack {
+            guard.check(peer.ok_or(Error::Kernel(EINVAL))?, ap, runtime, authority)?;
+        }
         let State::Before {
             packet,
             pending,

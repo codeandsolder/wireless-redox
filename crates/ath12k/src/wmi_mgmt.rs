@@ -722,6 +722,20 @@ pub struct BlockAck<'a> {
 }
 
 impl<'a> BlockAck<'a> {
+    /// The receive traffic domain to fence before consuming this action.
+    /// Firmware-owned TX responses and recipient-originated DELBA do not
+    /// alter a host RX agreement.
+    #[must_use]
+    pub const fn receive_tid(&self) -> Option<wireless_ieee80211::qos::Tid> {
+        match self.action {
+            block_ack::Action::AddRequest(request) => Some(request.parameters.tid()),
+            block_ack::Action::Delete(request) if request.parameters.initiator() => {
+                Some(request.parameters.tid())
+            }
+            _ => None,
+        }
+    }
+
     /// Resolve the admitted action at its actual mutation boundary.
     ///
     /// # Errors
