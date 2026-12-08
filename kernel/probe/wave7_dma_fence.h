@@ -28,25 +28,4 @@ struct wireless_redox_wave7_gcc {
 
 int wireless_redox_wave7_gcc_snapshot(struct wireless_redox_wave7_gcc *out);
 
-struct wireless_redox_wave7_bridge {
-	u32 master_request;
-	u32 master_ack;
-	u32 slave_request;
-	u32 slave_ack;
-};
-
-int wireless_redox_wave7_bridge_snapshot(struct wireless_redox_wave7_bridge *out);
-
-struct wireless_redox_wave7_parf {
-	u32 sys_ctrl;
-	u32 pm_status;
-	u32 wr_addr_halt;
-	u32 ltssm;
-	u32 int_status;
-	u32 status;
-	u32 link_status;
-};
-
-int wireless_redox_wave7_parf_snapshot(struct wireless_redox_wave7_parf *out);
-
 #endif
