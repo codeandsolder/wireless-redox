@@ -11,7 +11,7 @@ contains exactly `wireless_ath12k_native separate\n`. The diagnostic
 package is not the physical module and must never install this marker.
 
 The external OpenWrt implementation is checkpointed at
-[24852ece58bacf2d27f08068a7788fe6c7006935](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/24852ece58bacf2d27f08068a7788fe6c7006935)
+[47a46f534950df6e37c6a2b60f54d97b84a7acc0](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/47a46f534950df6e37c6a2b60f54d97b84a7acc0)
 on `wave7-native-production-20261207-8e61`, based on OpenWrt main
 `6d5c19f7836a82e78499b86e4b60df4f287b8503`. It adds an opt-in
 `acer_wave7_native` image and production-only package, preserves stock
@@ -426,3 +426,33 @@ The physical stock secondary-AP acceptance scripts still expect
 ap-mld0; the native physical qualification owner must use the converted
 configuration and appropriate overlay handling rather than repurposing
 the old stock role unchanged.
+
+## Live immutable payload identity (2026-12-08)
+
+The production marker selects the module from /rom, but the normal
+kmodloader resolves modules and firmware through the live filesystem.
+The native one-shot startup worker now checks the entire current-release
+module file inventory and contents against /rom before insertion,
+including transport/crypto modules and modules.builtin metadata.
+Rejects missing, extra, changed or nonregular entries. Both regulatory
+files must match /rom exactly; rejects higher-priority raw firmware
+lookup overrides. The existing RF manifest guard remains in force;
+the driver independently verifies the regulatory signature.
+The RAM image has no separate lower root; actual artifact attestation
+and local payload shape checks apply. The image assembly guard invokes
+the same payload checker before either FIT. No automatic overlay
+cleanup or user configuration migration.
+
+Read-only hardware lease on the restored stock Wave7, 08:53 Warsaw:
+r0+39019-fd9d5b09c1-ap-dhcp-guard8, boot
+a0a58c7e-3367-47f1-b2ce-6817babc4ff1. The actual BusyBox comparison
+of /rom and live current-release module trees passed: 78 files,
+0.52 seconds. The old stock signed-pair predicate correctly rejected
+the missing detached signature. No device writes, lease released.
+Expanded boot and image guard fixture regression passes. It rejects
+stale native or dependency module bytes, stale builtin metadata,
+extra/missing/symlinked module entries, changed database or signature,
+all three raw higher-priority lookup directories and unbootable image
+payload shapes before any explicit module insertion. ShellCheck ash
+and sh pass. OpenWrt production checkpoint
+47a46f534950df6e37c6a2b60f54d97b84a7acc0.
