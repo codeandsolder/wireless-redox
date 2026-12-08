@@ -6,6 +6,8 @@
 //! the physical peer/ingress lock. WBM callbacks return the original skb
 //! with its exact scheduler receipt, not a lookup by reusable firmware ID.
 
+#[path = "wave7_datapath/core_sink.rs"]
+pub(crate) mod core_sink;
 #[path = "wave7_datapath/producer.rs"]
 pub(crate) mod producer;
 #[path = "wave7_datapath/receive.rs"]
@@ -43,10 +45,27 @@ use super::{
 };
 
 /// Copyable receipt metadata; the skb itself has a single physical owner.
-/// A concrete module may wrap this in its common AP/STA metadata enum.
+/// The original role identity survives in the erased receipt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct StationCharge {
-    publication: mac::Publication,
+pub(crate) struct DataCharge {
+    boot: wireless_ath12k::transport::BootIdentity,
+    publication: mac::Publication<mac::Source>,
+}
+
+impl DataCharge {
+    pub(crate) fn new<L: Copy + Into<mac::Source>>(
+        boot: wireless_ath12k::transport::BootIdentity,
+        publication: mac::Publication<L>,
+    ) -> Self {
+        Self {
+            boot,
+            publication: publication.erase(),
+        }
+    }
+
+    pub(crate) const fn boot(self) -> wireless_ath12k::transport::BootIdentity {
+        self.boot
+    }
 }
 
 #[derive(Debug)]
@@ -286,7 +305,7 @@ pub(crate) struct Staged<'a, P: htc::Protocol> {
 
 impl<'a, P: htc::Protocol> Staged<'a, P>
 where
-    P::Metadata: From<StationCharge>,
+    P::Metadata: From<DataCharge>,
 {
     pub(crate) fn new(physical: &'a datapath::RadioOf<P>) -> Result<KBox<Self>> {
         KBox::new_uninit(GFP_KERNEL)?.write_init(try_init!(Self {
@@ -399,7 +418,7 @@ where
         route: tx_bank::Route,
         metadata: TxMode,
     ) -> Result<tx_skb::Prepared<'a, P::Metadata>> {
-        let context = StationCharge { publication }.into();
+        let context = DataCharge::new(physical.boot(), publication).into();
         match metadata {
             TxMode::Ethernet(metadata) => {
                 physical.prepare(&mut pending.packet, context, route, metadata)
@@ -515,7 +534,7 @@ where
 #[must_use = "join the original terminal skb and scheduler receipt"]
 pub(crate) struct Terminal<M> {
     packet: Option<tx_skb::Completed<M>>,
-    station: StationCharge,
+    station: DataCharge,
 }
 
 impl<M: Copy> Terminal<M> {
@@ -523,7 +542,7 @@ impl<M: Copy> Terminal<M> {
     /// the station variant from a common AP/STA metadata enum.
     pub(crate) fn from_completed(
         completed: tx_skb::Completed<M>,
-        station: impl FnOnce(M) -> Option<StationCharge>,
+        station: impl FnOnce(M) -> Option<DataCharge>,
     ) -> core::result::Result<Self, tx_skb::Completed<M>> {
         let Some(station) = station(completed.charge().context) else {
             return Err(completed);

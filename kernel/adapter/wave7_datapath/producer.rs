@@ -213,7 +213,7 @@ impl Cursor {
         statuses: &status::Queue,
     ) -> core::result::Result<Option<mac::Packet<HostSkb>>, Failure> {
         if let Some(packet) = self.retired.as_ref() {
-            statuses.awaiting(packet.route().station()?, packet.status_cookie())?;
+            statuses.awaiting(packet.route(), packet.status_cookie())?;
         }
         Ok(self.retired.take())
     }
@@ -255,7 +255,7 @@ impl Cursor {
         now: u64,
     ) -> core::result::Result<(), Failure>
     where
-        P::Metadata: From<super::StationCharge>,
+        P::Metadata: From<super::DataCharge>,
     {
         self.rounds.fill(false);
         self.progressed.fill(false);
@@ -286,7 +286,7 @@ impl Cursor {
     ) -> core::result::Result<Step, Failure>
     where
         P: htc::Protocol,
-        P::Metadata: From<super::StationCharge>,
+        P::Metadata: From<super::DataCharge>,
         I: ProfileSource,
         R: PolicyProvider,
     {

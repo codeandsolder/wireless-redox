@@ -620,6 +620,18 @@ impl<L: Copy> Reservation<L> {
     }
 }
 
+impl<L: Copy + Into<Source>> Reservation<L> {
+    /// Retain the same private receipt with its original role identity.
+    #[must_use = "retain the original scheduler reservation"]
+    pub fn erase(self) -> Reservation<Source> {
+        Reservation {
+            route: self.route.erase(),
+            intent: self.intent,
+            ticket: self.ticket,
+        }
+    }
+}
+
 /// Selected packet removed from the software queue, but not published.
 #[derive(Debug)]
 #[must_use = "stage the original packet or cancel its exact reservation"]
@@ -701,6 +713,21 @@ impl<L: Copy> Publication<L> {
     #[must_use = "apply the qualified encryption mode and key"]
     pub const fn protection(self) -> Protection {
         self.protection
+    }
+}
+
+impl<L: Copy + Into<Source>> Publication<L> {
+    /// Use one physical terminal metadata type for all original roles.
+    /// This does not convert an AP admission into station admission.
+    #[must_use = "retain the original physical publication"]
+    pub fn erase(self) -> Publication<Source> {
+        Publication {
+            reservation: self.reservation.erase(),
+            receipt: self.receipt,
+            protection: self.protection,
+            aggregation: self.aggregation,
+            sequence: self.sequence,
+        }
     }
 }
 

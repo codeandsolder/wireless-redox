@@ -7,6 +7,7 @@ use super::super::{
     irq_lock::{IrqSave, flush, reschedule},
     tx_skb,
 };
+use super::Failure;
 use kernel::{
     prelude::*,
     sync::{Arc, lock::Lock},
@@ -21,6 +22,13 @@ pub(crate) enum FinishFailure<M> {
     Stored,
 }
 
+pub(crate) enum StatusPass {
+    Idle,
+    Progress,
+    Retry,
+    Fault(Failure),
+}
+
 /// Process-context operations of the actual original frontend. The
 /// implementation must route closed epochs for terminal joins, but never
 /// wake a replacement endpoint using a retired owner's identity.
@@ -31,12 +39,16 @@ pub(crate) trait Sink<M>: Send + Sync + 'static {
     /// status delivery from the original shared status owner.
     fn wake(&self);
 
+    /// Retry a retained CPU owner or deliver one original status.
+    fn status(&self) -> StatusPass;
+
     /// No outstanding joined status/terminal owner remains.
     fn drained(&self) -> bool;
 
     /// Queue the original recovery; never synchronously join this worker.
     /// Callable from NAPI and from this worker, outside the inbox lock.
     fn fault(&self);
+    fn status_fault(&self, reason: Failure);
 }
 
 struct Queue<M> {
@@ -102,10 +114,10 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<M>> Deferred<M, S> {
         )
     }
 
-    fn arm(this: &Arc<Self>, queue: &mut Queue<M>) {
+    fn arm(this: &Arc<Self>, queue: &mut Queue<M>, delay: kernel::time::Jiffies) {
         if !queue.armed && !queue.failed && queue.pending() {
             queue.armed = true;
-            reschedule(this.clone(), 0);
+            reschedule(this.clone(), delay);
         }
     }
 
@@ -122,7 +134,7 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<M>> Deferred<M, S> {
             if late {
                 queue.failed = true;
             }
-            Self::arm(this, &mut queue);
+            Self::arm(this, &mut queue, 0);
             late
         };
         if late {
@@ -153,6 +165,15 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<M>> Deferred<M, S> {
         Ok(())
     }
 
+    /// Schedule status work for a privately canceled software packet.
+    pub(crate) fn kick(this: &Arc<Self>) {
+        let mut queue = this.queue.lock();
+        if !queue.sealed {
+            queue.credit = true;
+            Self::arm(this, &mut queue, 0);
+        }
+    }
+
     /// Close only after all physical callbacks and fenced producers have
     /// joined. Never wait here with the shared control/physical locks held.
     /// A failed join leaves its exact pending owners for explicit recovery.
@@ -161,7 +182,8 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<M>> Deferred<M, S> {
             let mut queue = this.queue.lock();
             queue.sealed = true;
             queue.failed = false;
-            Self::arm(this, &mut queue);
+            queue.credit = true;
+            Self::arm(this, &mut queue, 0);
         }
         loop {
             flush(&this.work);
@@ -206,33 +228,54 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<M>> WorkItem for Deferred<M, S> {
             ready = incoming.reversed();
         }
         let mut progress = false;
-        let mut failed = false;
-        for _ in 0..64 {
-            let Some(packet) = ready.pop() else { break };
-            if let Err(failure) = this.sink.finish(packet) {
-                if let FinishFailure::Unjoined(packet) = failure {
-                    ready.push(packet);
+        // First retry a previously joined terminal before another physical
+        // receipt can consume the single retained CPU slot.
+        let mut status = this.sink.status();
+        let mut failed = matches!(status, StatusPass::Fault(_));
+        if !failed {
+            for _ in 0..64 {
+                let Some(packet) = ready.pop() else { break };
+                if let Err(failure) = this.sink.finish(packet) {
+                    if let FinishFailure::Unjoined(packet) = failure {
+                        ready.push(packet);
+                    }
+                    failed = true;
+                    break;
                 }
-                failed = true;
-                break;
+                progress = true;
             }
-            progress = true;
         }
         if !failed && (credit || progress) {
             this.sink.wake();
         }
+        if !failed && !matches!(status, StatusPass::Retry) {
+            // Bounded transport work, always outside the IRQ inbox lock.
+            for _ in 0..32 {
+                status = this.sink.status();
+                if !matches!(status, StatusPass::Progress) {
+                    break;
+                }
+            }
+        }
+        let retry = matches!(status, StatusPass::Retry);
+        let more = matches!(status, StatusPass::Progress | StatusPass::Retry);
+        failed |= matches!(status, StatusPass::Fault(_));
         {
             let mut queue = this.queue.lock();
             queue.ready = ready;
             queue.armed = false;
             queue.failed |= failed;
-            if failed {
-                queue.credit |= credit || progress;
+            queue.credit |= more || failed;
+            // Do not spin indefinitely in the synchronous fenced join on
+            // allocation pressure. A retry retains all original receipts.
+            if !(queue.sealed && retry) {
+                Self::arm(&this, &mut queue, if retry { 1 } else { 0 });
             }
-            Self::arm(&this, &mut queue);
         }
-        if failed {
-            this.sink.fault();
+        match status {
+            StatusPass::Fault(reason) => this.sink.status_fault(reason),
+            _ if failed => this.sink.fault(),
+            _ => (),
         }
     }
 }

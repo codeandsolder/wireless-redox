@@ -142,10 +142,14 @@ impl<P, N, S: DerefMut<Target = [Slot<P, N>]>> Queue<P, N, S> {
     ///
     /// # Errors
     /// Foreign route, stale cookie or already joined terminal.
-    pub fn awaiting(&self, route: Route, cookie: Option<NonZeroU64>) -> Result<()> {
+    pub fn awaiting<L: Copy + Into<wireless_mac80211::runtime::tx::Source>>(
+        &self,
+        route: Route<L>,
+        cookie: Option<NonZeroU64>,
+    ) -> Result<()> {
         let Some(cookie) = cookie else { return Ok(()) };
         let status = self.find(cookie)?;
-        if status.route != route || !matches!(status.state, State::Awaiting) {
+        if status.route.erase() != route.erase() || !matches!(status.state, State::Awaiting) {
             return Err(Error::STALE);
         }
         Ok(())

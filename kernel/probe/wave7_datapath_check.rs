@@ -6,22 +6,22 @@ use kernel::prelude::*;
 use wireless_ath12k::{htc_ingress, transport::BootIdentity};
 
 struct WaveProtocol;
-impl super::datapath::Sink<super::tx_skb::Owner<super::wave7_datapath::StationCharge>>
+impl super::datapath::Sink<super::tx_skb::Owner<super::wave7_datapath::DataCharge>>
     for WaveProtocol
 {
-    fn tx_eligible(&self, _: &super::tx_skb::Owner<super::wave7_datapath::StationCharge>) -> bool {
+    fn tx_eligible(&self, _: &super::tx_skb::Owner<super::wave7_datapath::DataCharge>) -> bool {
         true
     }
     fn tx_retired(
         &self,
-        _: super::completions::TxResult<super::tx_skb::Owner<super::wave7_datapath::StationCharge>>,
+        _: super::completions::TxResult<super::tx_skb::Owner<super::wave7_datapath::DataCharge>>,
     ) {
     }
     fn tx_notification(&self, _: wireless_ath12k::wbm::Completion) {}
     fn tx_invalid(&self, _: wireless_ath12k::wbm::Completion, _: wireless_ath12k::cookie::Error) {}
     fn tx_aborted(
         &self,
-        _: super::tx_skb::Owner<super::wave7_datapath::StationCharge>,
+        _: super::tx_skb::Owner<super::wave7_datapath::DataCharge>,
         _: &wireless_ath12k::platform_lifecycle::Quiesced,
     ) {
     }
@@ -62,7 +62,7 @@ impl super::datapath::Sink<super::tx_skb::Owner<super::wave7_datapath::StationCh
     }
 }
 impl htc::Protocol for WaveProtocol {
-    type Metadata = super::wave7_datapath::StationCharge;
+    type Metadata = super::wave7_datapath::DataCharge;
     type Sink = Self;
     fn datapath_sink(&self, _: BootIdentity) -> Result<Self::Sink> {
         Ok(Self)
@@ -116,14 +116,14 @@ static WAVE_RETURN: fn(
     |staged, radio, output| staged.return_unpublished(radio, output);
 #[used]
 static WAVE_TERMINAL: fn(
-    super::tx_skb::Completed<wave::StationCharge>,
+    super::tx_skb::Completed<wave::DataCharge>,
 ) -> core::result::Result<
-    wave::Terminal<wave::StationCharge>,
-    super::tx_skb::Completed<wave::StationCharge>,
+    wave::Terminal<wave::DataCharge>,
+    super::tx_skb::Completed<wave::DataCharge>,
 > = |completed| wave::Terminal::from_completed(completed, Some);
 #[used]
 static WAVE_COMPLETE: fn(
-    &mut wave::Terminal<wave::StationCharge>,
+    &mut wave::Terminal<wave::DataCharge>,
     &mut wireless_core::Radio<HostSkb>,
     &wave::status::Queue,
     u64,
@@ -272,24 +272,42 @@ static WAVE_CONTROL_ENQUEUE: fn(
 
 // Retain the actual NAPI-to-worker terminal bridge, including its
 // monomorphized WorkItem trampoline and final producer join.
-struct TerminalSink;
-impl wave::terminal::Sink<wave::StationCharge> for TerminalSink {
-    fn finish(
-        &self,
-        packet: super::tx_skb::Completed<wave::StationCharge>,
-    ) -> core::result::Result<(), wave::terminal::FinishFailure<wave::StationCharge>> {
-        // This fixture never runs; the production owner must join the
-        // actual frontend. Retain the original rather than fake success.
-        Err(wave::terminal::FinishFailure::Unjoined(packet))
-    }
+struct ProbeSignals;
+impl wave::core_sink::Signals for ProbeSignals {
     fn wake(&self) {}
-    fn drained(&self) -> bool {
-        false
-    }
-    fn fault(&self) {}
+    fn fault(&self, _: wave::Failure) {}
+    fn lost(&self, _: wireless_cfg80211::dispatch::Error) {}
 }
-type TerminalInbox = wave::terminal::Deferred<wave::StationCharge, TerminalSink>;
-type PhysicalOwner = super::tx_skb::Owner<wave::StationCharge>;
+struct ProbeFrontend {
+    boot: BootIdentity,
+    radio: wireless_core::Radio<HostSkb>,
+    statuses: wave::status::Queue,
+}
+type TerminalSink =
+    kernel::sync::Arc<wave::core_sink::CoreSink<Profile, ProbeFrontend, (), ProbeSignals>>;
+type TerminalInbox = wave::terminal::Deferred<wave::DataCharge, TerminalSink>;
+#[used]
+static WAVE_SINK: fn(BootIdentity, ProbeSignals) -> Result<TerminalSink> =
+    wave::core_sink::CoreSink::allocate;
+#[used]
+static WAVE_BIND: fn(
+    &TerminalSink,
+    super::production_core::Core<Profile, ProbeFrontend, ()>,
+    wireless_cfg80211::inventory::WiphyId,
+    super::genl::Publisher,
+) -> wireless_cfg80211::dispatch::Result<()> = |sink, core, id, publisher| {
+    sink.bind(core, id, publisher, |frontend| {
+        Ok(wave::core_sink::Projection {
+            boot: frontend.boot,
+            radio: &mut frontend.radio,
+            statuses: &mut frontend.statuses,
+        })
+    })
+};
+#[used]
+static WAVE_DETACH: fn(&TerminalSink) -> wireless_cfg80211::dispatch::Result<()> =
+    |sink| sink.detach();
+type PhysicalOwner = super::tx_skb::Owner<wave::DataCharge>;
 #[used]
 static WAVE_INBOX: fn(TerminalSink) -> Result<kernel::sync::Arc<TerminalInbox>> =
     TerminalInbox::allocate;
