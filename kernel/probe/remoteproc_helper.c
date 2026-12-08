@@ -23,6 +23,9 @@ struct redox_rproc_pair {
 int wireless_redox_userpd_with_pair(void *handle, void *owner,
 		int (*callback)(void *, const struct redox_rproc_pair *));
 
+int wireless_redox_userpd_with_group(void *first, void *second, void *owner,
+		int (*callback)(void *, const struct redox_rproc_pair *));
+
 int wireless_redox_userpd_get(struct device *device, void **handle,
 			     u32 *pd, bool *hybrid);
 void wireless_redox_userpd_put(void *handle);
@@ -208,47 +211,104 @@ int wireless_redox_userpd_root_snapshot(void *handle, u32 *references, u32 *stat
  * wait for an SSR worker. A new asynchronous physical fault is still
  * possible; reject already queued/reported crash work, not just OFFLINE.
  */
-int wireless_redox_userpd_with_pair(void *handle, void *owner,
-		int (*callback)(void *, const struct redox_rproc_pair *))
+static bool crash_pending(struct rproc *processor)
 {
-	struct redox_userpd *pair = handle;
-	struct rproc *child = pair->child, *root = pair->root;
-	struct device *root_dev = pair->root_dev;
-	struct redox_rproc_pair snapshot;
+	return work_busy(&processor->crash_handler);
+}
+
+static int snapshot_pair_locked(struct redox_userpd *pair,
+				struct redox_rproc_pair *snapshot)
+{
+	int ret;
+
+	ret = wireless_redox_snapshot_locked(pair->child,
+					     &snapshot->child_references,
+					     &snapshot->child_state);
+	if (ret)
+		return ret;
+	ret = wireless_redox_snapshot_locked(pair->root,
+					     &snapshot->root_references,
+					     &snapshot->root_state);
+	if (ret)
+		return ret;
+	snapshot->child_crashes = pair->child->crash_cnt;
+	snapshot->root_crashes = pair->root->crash_cnt;
+	return 0;
+}
+
+/*
+ * The root binding mutex serializes all calls of this helper, including
+ * single-member calls. Both children are locked before the shared root,
+ * following the MPD child-to-root power order. The caller must not
+ * enter remoteproc or await firmware/SSR while these locks are held.
+ */
+static int with_members(struct redox_userpd *first, struct redox_userpd *second,
+			void *owner,
+			int (*callback)(void *, const struct redox_rproc_pair *))
+{
+	struct rproc *root = first->root;
+	struct device *root_dev = first->root_dev;
+	struct redox_rproc_pair snapshots[2];
 	int ret = -ENODEV;
+
+	if (second && (second->root != root || second->root_dev != root_dev ||
+		       first->child == second->child))
+		return -EINVAL;
 
 	device_lock(root_dev);
 	if (dev_get_drvdata(root_dev) != root)
 		goto unlock_device;
 
-	mutex_lock(&child->lock);
-	mutex_lock_nested(&root->lock, SINGLE_DEPTH_NESTING);
-	ret = wireless_redox_snapshot_locked(child, &snapshot.child_references,
-					     &snapshot.child_state);
-	if (ret)
-		goto unlock_pair;
-	ret = wireless_redox_snapshot_locked(root, &snapshot.root_references,
-					     &snapshot.root_state);
-	if (ret)
-		goto unlock_pair;
-
-	if (work_busy(&child->crash_handler) || work_busy(&root->crash_handler)) {
-		ret = -EBUSY;
-		goto unlock_pair;
+	mutex_lock(&first->child->lock);
+	if (second) {
+		mutex_lock_nested(&second->child->lock, SINGLE_DEPTH_NESTING);
+		mutex_lock_nested(&root->lock, 2);
+	} else {
+		mutex_lock_nested(&root->lock, SINGLE_DEPTH_NESTING);
 	}
-	snapshot.child_crashes = child->crash_cnt;
-	snapshot.root_crashes = root->crash_cnt;
-	ret = callback(owner, &snapshot);
-	if (!ret && (work_busy(&child->crash_handler) ||
-		     work_busy(&root->crash_handler)))
+
+	ret = -EBUSY;
+	if (crash_pending(first->child) || crash_pending(root) ||
+	    (second && crash_pending(second->child)))
+		goto unlock_members;
+
+	ret = snapshot_pair_locked(first, &snapshots[0]);
+	if (ret)
+		goto unlock_members;
+	if (second) {
+		ret = snapshot_pair_locked(second, &snapshots[1]);
+		if (ret)
+			goto unlock_members;
+	}
+
+	ret = callback(owner, snapshots);
+	if (!ret && (crash_pending(first->child) || crash_pending(root) ||
+		     (second && crash_pending(second->child))))
 		ret = -EBUSY;
 
-unlock_pair:
+unlock_members:
 	mutex_unlock(&root->lock);
-	mutex_unlock(&child->lock);
+	if (second)
+		mutex_unlock(&second->child->lock);
+	mutex_unlock(&first->child->lock);
 unlock_device:
 	device_unlock(root_dev);
 	return ret;
+}
+
+int wireless_redox_userpd_with_pair(void *handle, void *owner,
+		int (*callback)(void *, const struct redox_rproc_pair *))
+{
+	return with_members(handle, NULL, owner, callback);
+}
+
+int wireless_redox_userpd_with_group(void *first, void *second, void *owner,
+		int (*callback)(void *, const struct redox_rproc_pair *))
+{
+	if (!second)
+		return -EINVAL;
+
+	return with_members(first, second, owner, callback);
 }
 
 bool wireless_redox_userpd_same_root(void *first, void *second)

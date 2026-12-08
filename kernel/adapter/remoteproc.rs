@@ -23,6 +23,17 @@ struct RawPair {
     root_crashes: u32,
 }
 
+impl RawPair {
+    fn decode(&self) -> Result<PairSnapshot> {
+        Ok(PairSnapshot {
+            child: snapshot(self.child_references, self.child_state)?,
+            root: snapshot(self.root_references, self.root_state)?,
+            child_crashes: self.child_crashes,
+            root_crashes: self.root_crashes,
+        })
+    }
+}
+
 fn snapshot(references: u32, state: u32) -> Result<Snapshot> {
     let state = match state {
         0 => State::Offline,
@@ -49,12 +60,22 @@ where
     let raw = unsafe { &*pair };
     call.result = Some((|| {
         let callback = call.callback.take().ok_or(EIO)?;
-        callback(PairSnapshot {
-            child: snapshot(raw.child_references, raw.child_state)?,
-            root: snapshot(raw.root_references, raw.root_state)?,
-            child_crashes: raw.child_crashes,
-            root_crashes: raw.root_crashes,
-        })
+        callback(raw.decode()?)
+    })());
+    0
+}
+
+unsafe extern "C" fn group_callback<F, R>(owner: *mut c_void, pairs: *const RawPair) -> c_int
+where
+    F: FnOnce([PairSnapshot; 2]) -> Result<R>,
+{
+    // SAFETY: the C group helper synchronously supplies two initialized
+    // snapshots and the original stack-owned callback context.
+    let call = unsafe { &mut *owner.cast::<PairCall<F, R>>() };
+    let raw = unsafe { &*pairs.cast::<[RawPair; 2]>() };
+    call.result = Some((|| {
+        let callback = call.callback.take().ok_or(EIO)?;
+        callback([raw[0].decode()?, raw[1].decode()?])
     })());
     0
 }
@@ -73,6 +94,12 @@ unsafe extern "C" {
     ) -> c_int;
     fn wireless_redox_userpd_with_pair(
         handle: *mut c_void,
+        owner: *mut c_void,
+        callback: unsafe extern "C" fn(*mut c_void, *const RawPair) -> c_int,
+    ) -> c_int;
+    fn wireless_redox_userpd_with_group(
+        first: *mut c_void,
+        second: *mut c_void,
         owner: *mut c_void,
         callback: unsafe extern "C" fn(*mut c_void, *const RawPair) -> c_int,
     ) -> c_int;
@@ -154,6 +181,28 @@ impl Handle {
                 self.raw.as_ptr(),
                 (&raw mut call).cast(),
                 pair_callback::<F, R>,
+            )
+        })?;
+        call.result.ok_or(EIO)?
+    }
+
+    #[inline(never)]
+    fn with_group<F, R>(&self, peer: &Self, callback: F) -> Result<R>
+    where
+        F: FnOnce([PairSnapshot; 2]) -> Result<R>,
+    {
+        let mut call = PairCall {
+            callback: Some(callback),
+            result: None,
+        };
+        // SAFETY: both original referenced handles and the stack callback
+        // live through the synchronous call. The helper validates the root.
+        status(unsafe {
+            wireless_redox_userpd_with_group(
+                self.raw.as_ptr(),
+                peer.raw.as_ptr(),
+                (&raw mut call).cast(),
+                group_callback::<F, R>,
             )
         })?;
         call.result.ok_or(EIO)?
@@ -414,6 +463,42 @@ impl UserPd {
                 return Err(EBUSY);
             }
             callback()
+        })
+    }
+
+    /// Execute a group operation with both original child transitions and
+    /// the shared root excluded. The callback may use either original
+    /// mapping but must not re-enter remoteproc or await firmware work.
+    pub(super) fn with_powered_group<R>(
+        &self,
+        peer: &Self,
+        callback: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        if self.boot.device == peer.boot.device
+            || self.power.phase() != Phase::Held
+            || peer.power.phase() != Phase::Held
+        {
+            return Err(EBUSY);
+        }
+        let epochs = [self.epoch.ok_or(EBUSY)?, peer.epoch.ok_or(EBUSY)?];
+        let invalidated = || {
+            [self, peer].into_iter().any(|member| {
+                member
+                    .watch
+                    .as_ref()
+                    .is_some_and(|watch| watch.callback.gate.invalidated())
+            })
+        };
+        self.handle.with_group(&peer.handle, |pairs| {
+            Epoch::powered_group(epochs, pairs).map_err(|_| EBUSY)?;
+            if invalidated() {
+                return Err(EBUSY);
+            }
+            let result = callback()?;
+            if invalidated() {
+                return Err(EBUSY);
+            }
+            Ok(result)
         })
     }
 

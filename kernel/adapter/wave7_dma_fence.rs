@@ -256,6 +256,25 @@ mod linux {
         Ok(observed)
     }
 
+    /// Correlate both original WBM inventories with all three processor
+    /// transition locks held. The caller has joined the group producers.
+    /// This establishes numeric extent correspondence, not DMA isolation.
+    pub(crate) fn observe_group_wbm(
+        owners: [&Owner; 2],
+        firmware: [&UserPd; 2],
+    ) -> Result<dp_hw::wbm::Topology> {
+        validate_group(firmware[0], firmware[1])?;
+        for (owner, member) in owners.into_iter().zip(firmware) {
+            validate_powered_member(owner, member)?;
+        }
+        let boots = [owners[0].boot(), owners[1].boot()];
+        firmware[0].with_powered_group(firmware[1], || {
+            let first = owners[0].with(|armed| armed.fixed_mapping()?.observe_wbm())?;
+            let second = owners[1].with(|armed| armed.fixed_mapping()?.observe_wbm())?;
+            dp_hw::wbm::Topology::correlate(boots, &first, &second).map_err(|_| EINVAL)
+        })
+    }
+
     fn validate_powered_member(owner: &Owner, firmware: &UserPd) -> Result {
         let chip = owner.chip();
         let pd = match chip {
@@ -284,6 +303,35 @@ mod linux {
                 owner: owner.clone(),
                 session: halt::Session::new(owner.boot(), owner.chip()),
             }
+        }
+
+        /// Halt both physical CE inventories in one original powered epoch.
+        /// Requires actual OFF acknowledgements on both members and the
+        /// group producer-join barrier. No allocation release is permitted.
+        pub(crate) fn halt_group(
+            &mut self,
+            peer: &mut Self,
+            firmware: [&UserPd; 2],
+            off: [Off; 2],
+        ) -> Result {
+            validate_group(firmware[0], firmware[1])?;
+            for ((session, member), acknowledgement) in
+                [&*self, &*peer].into_iter().zip(firmware).zip(off)
+            {
+                validate_powered_member(&session.owner, member)?;
+                if acknowledgement.identity().boot != session.owner.boot()
+                    || acknowledgement.chip() != session.owner.chip()
+                {
+                    return Err(EINVAL);
+                }
+            }
+
+            firmware[0].with_powered_group(firmware[1], || {
+                self.owner
+                    .with(|armed| armed.fixed_mapping()?.halt_ce_after_off(&mut self.session))?;
+                peer.owner
+                    .with(|armed| armed.fixed_mapping()?.halt_ce_after_off(&mut peer.session))
+            })
         }
 
         /// Halt the host CE directions while the original firmware remains
@@ -316,7 +364,8 @@ mod linux {
 
 #[cfg(not(test))]
 pub(crate) use linux::{
-    Observation, PoweredCe, observe, observe_powered_ce, observe_powered_umac, observe_powered_wbm,
+    Observation, PoweredCe, observe, observe_group_wbm, observe_powered_ce, observe_powered_umac,
+    observe_powered_wbm,
 };
 
 #[cfg(test)]
