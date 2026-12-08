@@ -200,3 +200,126 @@ fn six_ghz_he_eht_intersection_and_truncated_optional_maps() -> Result<(), Error
     assert!(InitialPhy::from_bss(six, &malformed).is_err());
     Ok(())
 }
+
+#[test]
+fn association_offer_bounds_response_to_original_request_and_wire_maps() -> Result<(), Error> {
+    use wireless_ieee80211::element::{ElementId, Elements};
+    use wireless_mt7925::control::{AssociationOffer, OfferRequest};
+    let five = local(Band::Ghz5, Width::Mhz160, 2, Modes::ALL)?;
+    let mut ies = vec![1, 3, 0x8c, 0x98, 0xb0];
+    let mut ht = [0; 26];
+    ht[..2].copy_from_slice(&0x0fffu16.to_le_bytes());
+    ht[3..5].fill(0xff);
+    ie(&mut ies, 45, &ht)?;
+    let mut vht = [0; 12];
+    vht[..4].copy_from_slice(&0x3000_0066u32.to_le_bytes());
+    vht[4..6].copy_from_slice(&0xfffau16.to_le_bytes());
+    vht[8..10].copy_from_slice(&0xfffau16.to_le_bytes());
+    ie(&mut ies, 191, &vht)?;
+    let mut value = [0; 26];
+    let mut mask = [0; 26];
+    mask[0] = 0x42; // disable HT40 and SGI40
+    mask[4] = 0xff; // remove second spatial stream
+    value[3] = 0xff;
+    let offer = AssociationOffer::select(
+        five,
+        OfferRequest {
+            width: Width::Mhz20,
+            afc_client: None,
+            disabled: 1 << 1, // VHT and subsequent generations disabled
+            ht: Some((&value, &mask)),
+            vht: None,
+        },
+        &ies,
+    )?;
+    let mut output = [0; 512];
+    let extra = [48, 2, 1, 0, 221, 3, 1, 2, 3];
+    let written = offer.write_ies(b"network", &extra, &mut output)?;
+    let elements: Vec<_> = Elements::new(written)
+        .collect::<Result<_, _>>()
+        .map_err(|_| Error::Records)?;
+    assert_eq!(
+        elements.iter().map(|ie| ie.id).collect::<Vec<_>>(),
+        [
+            ElementId::Standard(0),
+            ElementId::Standard(1),
+            ElementId::Standard(48),
+            ElementId::Standard(45),
+            ElementId::Standard(221),
+            ElementId::Standard(221),
+        ]
+    );
+    assert_eq!(elements[0].payload, b"network");
+    assert_eq!(elements[1].payload, &[12, 24, 48]);
+    assert_eq!(elements[3].payload[0] & 0x42, 0);
+    assert_eq!(&elements[3].payload[3..5], &[0xff, 0]);
+    assert_eq!(elements[4].payload, &[0, 0x50, 0xf2, 2, 0, 1, 0]);
+    assert_eq!(elements[5].payload, &[1, 2, 3]);
+    // The AP may send VHT and more rates in the response. Neither may
+    // become enabled merely because they are part of the boot inventory.
+    ies[1] = 4;
+    ies.insert(5, 108);
+    let response = offer.response(&ies)?;
+    assert_eq!(response.peer().modes, 0x18);
+    assert_eq!(response.rates(), 0x15);
+    let encoded = records(response)?;
+    assert_eq!(&record(&encoded, 1)?[2..4], &[0xff, 0]);
+    assert!(record(&encoded, 10).is_err());
+    assert!(offer.write_ies(b"network", &[45, 0], &mut output).is_err());
+    assert!(offer.write_ies(b"network", &extra, &mut [0; 12]).is_err());
+    Ok(())
+}
+
+#[test]
+fn six_ghz_offer_uses_station_mcs_formats_and_live_connectivity() -> Result<(), Error> {
+    use wireless_ieee80211::element::{ElementId, Elements};
+    use wireless_mt7925::control::{AssociationOffer, OfferRequest};
+    let six = local(Band::Ghz6, Width::Mhz160, 2, Modes::ALL)?;
+    let mut ap = Vec::new();
+    let mut he = [0; 25];
+    he[6] = 0xc;
+    he[17..25].copy_from_slice(&[0xfa, 0xff, 0xfa, 0xff, 0xfa, 0xff, 0xfa, 0xff]);
+    extension(&mut ap, 35, &he)?;
+    extension(&mut ap, 59, &0x003bu16.to_le_bytes())?;
+    let mut eht = [0; 17];
+    eht[11..].fill(0x22);
+    extension(&mut ap, 108, &eht)?;
+    for (width, expected) in [(Width::Mhz20, 4), (Width::Mhz160, 6)] {
+        let offer = AssociationOffer::select(
+            six,
+            OfferRequest {
+                width,
+                disabled: 0,
+                afc_client: Some(false),
+                ht: None,
+                vht: None,
+            },
+            &ap,
+        )?;
+        let mut bytes = [0; 256];
+        let ies = offer.write_ies(b"six", &[], &mut bytes)?;
+        let elements: Vec<_> = Elements::new(ies)
+            .collect::<Result<_, _>>()
+            .map_err(|_| Error::Records)?;
+        let find = |id| {
+            elements
+                .iter()
+                .find(|element| element.id == id)
+                .map(|element| element.payload)
+                .ok_or(Error::Records)
+        };
+        assert_eq!(find(ElementId::Extension(137))?, &[7]);
+        let cap = find(ElementId::Extension(108))?;
+        assert_eq!(cap.len(), 11 + expected);
+        assert!(cap[11..].iter().all(|&map| map == 0x22));
+        let he = find(ElementId::Extension(35))?;
+        let mcs_len = if width == Width::Mhz160 { 8 } else { 4 };
+        let ppe = if width == Width::Mhz160 { 7 } else { 3 };
+        assert_eq!(he.len(), 17 + mcs_len + ppe);
+        assert!(offer.permitted(width, 0, Some(false)));
+        assert!(!offer.permitted(width, 1 << 2, Some(false)));
+        assert!(!offer.permitted(width, 0, Some(true)));
+        assert_eq!(offer.response(&ap)?.peer().modes, 0xc8);
+    }
+    Ok(())
+}

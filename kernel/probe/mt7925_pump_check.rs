@@ -1166,16 +1166,9 @@ static PREPARE_MANAGEMENT_AUTH: fn(
     mlme::Ticket,
 ) -> DResult<prod::connection::PreparedManagement> = ManagementTransport::prepare_authentication;
 #[used]
-static TRANSPORT_QUALIFY_MANAGEMENT: fn(
-    &ManagementTransport,
-    mlme::ConnectionId,
-    wireless_cfg80211::runtime::connection::ManagementProtection,
-) -> DResult<()> = ManagementTransport::qualify_management;
-#[used]
 static PREPARE_MANAGEMENT_ASSOC: fn(
     &ManagementTransport,
     mlme::Ticket,
-    mlme::wire::AssocRequest<'_>,
 ) -> DResult<prod::connection::PreparedManagement> = ManagementTransport::prepare_association;
 
 type Deadline = prod::deadline::DeadlineService<CompositeProfile, CompositeFrontend, (), RfPolicy>;

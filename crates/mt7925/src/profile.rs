@@ -293,6 +293,18 @@ fn mcs_map(streams: u8, value: u16) -> [u8; 2] {
 }
 
 impl BandProfile {
+    /// Restrict the boot-derived inventory to the original connection's
+    /// operating width and userspace generation ceiling. A connection
+    /// cannot re-enable a PHY absent from the boot profile.
+    #[must_use]
+    pub fn connection(mut self, width: Width, disabled: u8) -> Self {
+        self.width = self.width.min(width);
+        self.he_width = self.he_width.min(width.for_he(self.band));
+        let ceiling = disabled.trailing_zeros().min(4);
+        self.modes.0 &= (1u8 << ceiling) - 1;
+        self
+    }
+
     /// Original band.
     #[must_use = "retain band identity"]
     pub const fn band(self) -> Band {

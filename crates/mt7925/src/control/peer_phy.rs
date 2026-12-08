@@ -3,7 +3,10 @@
 //! station profile into Connac3 peer records. The AP's directional MCS
 //! maps are intersected with the opposite local direction.
 use super::{Eht, Error, He, PeerPhy, Sta, Vht};
-use crate::profile::{BandProfile, Role, Width};
+use crate::profile::{BandProfile, Width};
+mod offer;
+use offer::LocalPhy;
+pub use offer::{AssociationOffer, OfferRequest};
 use wireless_ieee80211::{
     channel::Band,
     element::{ElementId, Elements},
@@ -153,11 +156,11 @@ struct Ht {
     density: u8,
 }
 
-fn ht(local: BandProfile, bytes: &[u8]) -> Result<Option<Ht>, Error> {
+fn ht(local: &LocalPhy, bytes: &[u8]) -> Result<Option<Ht>, Error> {
     if bytes.len() != 26 {
         return Err(Error::Geometry);
     }
-    let Some(own) = local.ht() else {
+    let Some(own) = local.ht else {
         return Ok(None);
     };
     let mut cap = word(bytes)?;
@@ -180,11 +183,11 @@ fn ht(local: BandProfile, bytes: &[u8]) -> Result<Option<Ht>, Error> {
     }))
 }
 
-fn vht(local: BandProfile, bytes: &[u8]) -> Result<Option<Vht>, Error> {
+fn vht(local: &LocalPhy, bytes: &[u8]) -> Result<Option<Vht>, Error> {
     if bytes.len() != 12 {
         return Err(Error::Geometry);
     }
-    let Some(own) = local.vht() else {
+    let Some(own) = local.vht else {
         return Ok(None);
     };
     let peer = u32::from_le_bytes(bytes[..4].try_into().map_err(|_| Error::Geometry)?);
@@ -218,7 +221,7 @@ fn vht(local: BandProfile, bytes: &[u8]) -> Result<Option<Vht>, Error> {
     }))
 }
 
-fn he(local: BandProfile, bytes: &[u8]) -> Result<Option<He>, Error> {
+fn he(local: &LocalPhy, bytes: &[u8]) -> Result<Option<He>, Error> {
     let mac: [u8; 6] = bytes
         .get(..6)
         .ok_or(Error::Geometry)?
@@ -243,7 +246,7 @@ fn he(local: BandProfile, bytes: &[u8]) -> Result<Option<He>, Error> {
     if bytes.len() != length + ppe {
         return Err(Error::Geometry);
     }
-    let Some(own) = local.he(Role::Station) else {
+    let Some(own) = local.he else {
         return Ok(None);
     };
     let mcs80 = mcs_map(word(&bytes[17..])?, word(&own.mcs[2..])?);
@@ -279,7 +282,7 @@ fn nss(peer: u8, local: u8) -> u8 {
 }
 
 fn eht(
-    local: BandProfile,
+    local: &LocalPhy,
     he_width: u8,
     bytes: &[u8],
     negotiated_he: He,
@@ -314,10 +317,10 @@ fn eht(
     {
         return Err(Error::Geometry);
     }
-    let Some(own) = local.eht(Role::Station) else {
+    let Some(own) = local.eht else {
         return Ok(None);
     };
-    let local20 = local.he_width() == Width::Mhz20;
+    let local20 = local.profile.he_width() == Width::Mhz20;
     let narrow = negotiated_he.phy[0] & 6 == 0;
     let local_first = if local20 {
         [
@@ -370,8 +373,13 @@ impl InitialPhy {
     /// or no common usable modulation.
     #[inline(never)]
     pub fn from_bss(local: BandProfile, ies: &[u8]) -> Result<Self, Error> {
+        Self::from_local(&LocalPhy::new(local), ies)
+    }
+
+    #[inline(never)]
+    fn from_local(local: &LocalPhy, ies: &[u8]) -> Result<Self, Error> {
         let ap = Ap::parse(ies)?;
-        let band = local.band();
+        let band = local.profile.band();
         let ht = ap.ht.map(|b| ht(local, b)).transpose()?.flatten();
         let vht = ap
             .vht
@@ -436,7 +444,16 @@ impl InitialPhy {
                 _ => 8,
             };
         }
-        let (rates, basic_rates) = ap.rates(local, peer_modes)?;
+        let (mut rates, basic_rates) = ap.rates(local.profile, peer_modes)?;
+        if let Some(offered) = local.rates {
+            if basic_rates & !offered != 0 {
+                return Err(Error::Geometry);
+            }
+            rates &= offered;
+            if rates == 0 {
+                return Err(Error::Geometry);
+            }
+        }
         Ok(Self {
             peer: PeerPhy {
                 band,
@@ -454,6 +471,22 @@ impl InitialPhy {
             six,
             eht,
         })
+    }
+
+    fn supports_width(&self, width: Width) -> bool {
+        match width {
+            Width::Mhz20 => true,
+            Width::Mhz40 => {
+                self.ht.is_some_and(|(cap, _)| cap & 2 != 0)
+                    || self.vht.is_some()
+                    || self.he.is_some_and(|he| he.phy[0] & 6 != 0)
+            }
+            Width::Mhz80 => self.vht.is_some() || self.he.is_some_and(|he| he.phy[0] & 4 != 0),
+            Width::Mhz160 => {
+                self.vht.is_some_and(|vht| vht.capability & 0xc != 0)
+                    || self.he.is_some_and(|he| he.mcs160.is_some())
+            }
+        }
     }
 
     /// The actual qualified peer modes and basic-rate set.

@@ -2246,3 +2246,87 @@ fn station_authorization_is_connection_wide_and_exact() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn association_protection_uses_exact_ap_and_station_rsn() -> TestResult {
+    use wireless_cfg80211::runtime::connection::ManagementProtection;
+    use wireless_ieee80211::security::rsn::Rsn;
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let msg = message(u::NL80211_CMD_ASSOCIATE, |a| {
+        index(a)?;
+        a.push(u::NL80211_ATTR_MAC, &PEER)?;
+        a.push(u::NL80211_ATTR_SSID, b"test")?;
+        a.u32(u::NL80211_ATTR_WIPHY_FREQ, 2412)?;
+        a.flag(u::NL80211_ATTR_PRIVACY)?;
+        a.u32(u::NL80211_ATTR_WPA_VERSIONS, 2)?;
+        a.u32(u::NL80211_ATTR_CIPHER_SUITE_GROUP, CIPHERS[0])?;
+        a.push(
+            u::NL80211_ATTR_CIPHER_SUITES_PAIRWISE,
+            &CIPHERS[0].to_ne_bytes(),
+        )?;
+        a.push(u::NL80211_ATTR_AKM_SUITES, &AKMS[0].to_ne_bytes())?;
+        a.u32(u::NL80211_ATTR_USE_MFP, 1)
+    })?;
+    let Operation::Associate(request) =
+        checked(prepare(context(), &msg, 0, &registry, &frontend))?.operation
+    else {
+        return Err("association".into());
+    };
+    let mut limits = frontend.limits(target.id().wiphy());
+    let mut ap = vec![
+        48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0xc0, 0,
+    ];
+    let mut sta = ap.clone();
+    sta[20] = 0x80;
+    let selected = checked(ManagementProtection::negotiate(
+        request.crypto,
+        limits,
+        &ap,
+        &sta,
+    ))?;
+    assert_eq!(
+        selected,
+        ManagementProtection {
+            pmf: true,
+            beacon: false
+        }
+    );
+    let parsed = checked(Rsn::from_ies(&sta))?.ok_or("rsn")?;
+    assert_eq!(parsed.management, 0x000f_ac06);
+    assert_eq!(parsed.pairwise.iter().collect::<Vec<_>>(), [0x000f_ac04]);
+    assert!(parsed.capable() && !parsed.required());
+    sta[20] = 0;
+    assert!(ManagementProtection::negotiate(request.crypto, limits, &ap, &sta).is_err());
+    sta[20] = 0x80;
+    sta[19] = 1; // different AKM from the original AP and accepted request
+    assert!(ManagementProtection::negotiate(request.crypto, limits, &ap, &sta).is_err());
+    sta[19] = 2;
+    let ext = [127, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
+    ap.extend(ext);
+    sta.extend(ext);
+    assert_eq!(
+        ManagementProtection::negotiate(request.crypto, limits, &ap, &sta),
+        Err(Error::UNSUPPORTED)
+    );
+    limits.features = limits.features.union(Qualified::BEACON_PROTECTION);
+    assert_eq!(
+        checked(ManagementProtection::negotiate(
+            request.crypto,
+            limits,
+            &ap,
+            &sta
+        ))?,
+        ManagementProtection {
+            pmf: true,
+            beacon: true
+        }
+    );
+    sta.extend_from_slice(&ap[..22]); // duplicate RSNE
+    assert!(Rsn::from_ies(&sta).is_err());
+    assert!(Rsn::parse(&[1, 0, 0]).is_err());
+    assert!(Rsn::parse(&[2, 0]).is_err());
+    Ok(())
+}

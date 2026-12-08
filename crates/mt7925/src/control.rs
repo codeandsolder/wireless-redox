@@ -1197,7 +1197,7 @@ pub struct BssMembership {
 }
 
 mod peer_phy;
-pub use peer_phy::InitialPhy;
+pub use peer_phy::{AssociationOffer, InitialPhy, OfferRequest};
 
 /// The exact initial BSS/peer configuration for a client association.
 /// The BSS stays disconnected and data admission is closed. Only

@@ -22,12 +22,16 @@ use wireless_cfg80211::{
     dispatch::{self, bss},
     inventory::{InterfaceId, ProfileSource, Registry, WiphyId},
     runtime::connection::{
-        AssociationTx, AuthenticationTx, Connection, Decode, DriverCompletion,
-        ManagementProtection, Released, Request, Retired, Selection, Superseded,
+        AuthenticationTx, Connection, Decode, DriverCompletion, ManagementProtection, Released,
+        Request, Retired, Selection, Superseded,
     },
 };
-use wireless_mac80211::mlme::{ConnectionId, Effect, Ticket, topology::Target, wire};
-use wireless_mt7925::mac_tx;
+use wireless_mac80211::mlme::{Effect, Ticket, topology::Target, wire};
+use wireless_mt7925::{
+    control::{AssociationOffer, Bandwidth, ChannelContext, InitialPhy, OfferRequest},
+    mac_tx,
+    profile::Width,
+};
 
 pub(crate) type Original = Request<RequestBuffer>;
 pub(crate) type RetiredConnection = Retired<RequestBuffer>;
@@ -102,9 +106,19 @@ where
         permit: wireless_mt7925::regulatory::Permit,
         ies: &[u8],
     ) -> DResult<wireless_mt7925::control::InitialPeer> {
-        use wireless_ieee80211::element::{ElementId, Elements};
         // A probe response need not contain a TIM. Do not invent a
         // DTIM period: zero is the firmware's unknown preassociation value.
+        let phy = Self::initial_phy(hardware, permit.channel(), ies)?;
+        Self::peer_records(view, permit.channel(), phy)
+    }
+
+    #[inline(never)]
+    fn peer_records(
+        view: &bss::View<'_>,
+        channel: ChannelContext,
+        phy: InitialPhy,
+    ) -> DResult<wireless_mt7925::control::InitialPeer> {
+        use wireless_ieee80211::element::{ElementId, Elements};
         let mut dtim = None;
         if let Some(beacon) = view.beacon {
             for element in Elements::new(beacon.ies) {
@@ -118,19 +132,26 @@ where
                 }
             }
         }
-        let band = hardware
-            .bands()
-            .find(|band| band.band() == permit.channel().control.band)
-            .ok_or(dispatch::Error::UNSUPPORTED)?;
-        let phy = wireless_mt7925::control::InitialPhy::from_bss(band, ies)
-            .map_err(|_| dispatch::Error::PROTOCOL)?;
         Ok(wireless_mt7925::control::InitialPeer {
             address: view.preferred.bssid,
             interval: view.interval_tu,
             dtim: dtim.unwrap_or(0),
-            channel: permit.channel(),
+            channel,
             phy,
         })
+    }
+
+    #[inline(never)]
+    fn initial_phy(
+        hardware: wireless_mt7925::profile::Profile,
+        channel: ChannelContext,
+        ies: &[u8],
+    ) -> DResult<InitialPhy> {
+        let band = hardware
+            .bands()
+            .find(|band| band.band() == channel.control.band)
+            .ok_or(dispatch::Error::UNSUPPORTED)?;
+        InitialPhy::from_bss(band, ies).map_err(|_| dispatch::Error::PROTOCOL)
     }
 
     /// Resolve the admitted association response against the still-held
@@ -159,9 +180,14 @@ where
         if route.interface != id
             || rx.connection != connection.binding().id()
             || rx.id != original.target.primary()
+            || owner.prepared_channel != Some(permit.channel())
         {
             return Err(dispatch::Error::STALE);
         }
+        let offer = owner
+            .association_offer
+            .as_ref()
+            .ok_or(dispatch::Error::STALE)?;
         let bss_id = connection.binding().bss();
         let (cache, _) = self
             .scan
@@ -186,7 +212,10 @@ where
                 {
                     return Err(dispatch::Error::STALE);
                 }
-                Self::peer_configuration(self.profile.hardware(), &view, permit, response.ies)
+                let phy = offer
+                    .response(response.ies)
+                    .map_err(|_| dispatch::Error::PROTOCOL)?;
+                Self::peer_records(&view, permit.channel(), phy)
             })
             .map_err(|error| dispatch::Error::platform(error.to_errno()))?
     }
@@ -247,13 +276,7 @@ where
     }
 
     #[inline(never)]
-    fn encode_association(
-        &mut self,
-        id: InterfaceId,
-        ticket: Ticket,
-        qualified: wire::AssocRequest<'_>,
-        output: &mut [u8],
-    ) -> DResult<usize> {
+    fn association_extent(&mut self, id: InterfaceId, ticket: Ticket) -> DResult<usize> {
         let owner = self.data.station_mut(id)?;
         let (_, index) = self
             .scan
@@ -264,7 +287,6 @@ where
             .connection
             .as_ref()
             .ok_or(dispatch::Error::NOT_CONNECTED)?;
-        connection.management_peer(&owner.native)?;
         let plan = connection.association_tx(
             &owner.native,
             ticket,
@@ -273,30 +295,40 @@ where
                 index,
             },
         )?;
-        Ok(plan.write(qualified, output)?.len())
+        // SSID, supported/extended rates and local HT/VHT/HE/EHT,
+        // connectivity and WMM records fit within this fixed wire bound.
+        plan.request()
+            .ies
+            .len()
+            .checked_add(256)
+            .ok_or(dispatch::Error::MESSAGE_SIZE)
     }
 
-    /// Borrow the original association request and its held BSS under
-    /// Core, so the actual PHY negotiation owner can build the complete IEs.
+    /// Build the complete association request from the original held AP,
+    /// original userspace fields and acknowledged physical geometry.
     #[inline(never)]
-    pub(crate) fn with_association_tx<R>(
+    fn build_association(
         &mut self,
         id: InterfaceId,
         ticket: Ticket,
+        draft: &mut Option<AssociationOffer>,
+        output: &mut [u8],
         now: u64,
-        consume: impl FnOnce(AssociationTx<'_>, bss::View<'_>) -> DResult<R>,
-    ) -> DResult<R> {
+    ) -> DResult<AssociationDraft> {
+        use wireless_cfg80211::nl80211::uapi as u;
+        use wireless_ieee80211::channel::Band;
         let owner = self.data.station_mut(id)?;
+        let channel = owner.prepared_channel.ok_or(dispatch::Error::STALE)?;
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
         let (cache, index) = self
             .scan
             .as_mut()
             .ok_or(dispatch::Error::NO_DEVICE)?
             .connection_resources();
-        let connection = owner
-            .connection
-            .as_ref()
-            .ok_or(dispatch::Error::NOT_CONNECTED)?;
-        let bss = cache
+        let view = cache
             .view(connection.binding().bss(), now)
             .ok_or(dispatch::Error::STALE)?;
         let plan = connection.association_tx(
@@ -307,7 +339,165 @@ where
                 index,
             },
         )?;
-        consume(plan, bss)
+        let link = plan
+            .target()
+            .link(plan.target().primary())
+            .ok_or(dispatch::Error::NO_LINK)?;
+        if plan.target().mld() || wire::has_multi_link(plan.request().ies) {
+            return Err(dispatch::Error::UNSUPPORTED);
+        }
+        if !view.held
+            || view.preferred.bssid != link.peer.bytes()
+            || channel.control != link.channel
+            || channel.control.frequency_khz() != Some(view.metadata.frequency_khz)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let row = self
+            .channels
+            .as_ref()
+            .and_then(|rows| rows.frequency(view.metadata.frequency_khz))
+            .ok_or(dispatch::Error::PERMISSION)?;
+        let has = |flag| row.flags.attributes().any(|entry| entry == flag);
+        if has(u::NL80211_FREQUENCY_ATTR_DISABLED) || has(u::NL80211_FREQUENCY_ATTR_NO_20MHZ) {
+            return Err(dispatch::Error::PERMISSION);
+        }
+        let width = match channel.width {
+            Bandwidth::Mhz20 => Width::Mhz20,
+            Bandwidth::Mhz40 => Width::Mhz40,
+            Bandwidth::Mhz80 => Width::Mhz80,
+            Bandwidth::Mhz160 => Width::Mhz160,
+            _ => return Err(dispatch::Error::UNSUPPORTED),
+        };
+        let request = plan.request();
+        let protection = ManagementProtection::negotiate(
+            request.crypto,
+            self.configuration.limits,
+            view.preferred.ies,
+            request.ies,
+        )?;
+        let privacy = view.capability & 0x10 != 0;
+        if privacy != request.crypto.requires_protection()
+            || (channel.control.band == Band::Ghz6 && !protection.pmf)
+        {
+            return Err(dispatch::Error::PERMISSION);
+        }
+        let profile = self
+            .profile
+            .hardware()
+            .bands()
+            .find(|band| band.band() == channel.control.band)
+            .ok_or(dispatch::Error::UNSUPPORTED)?;
+        let mut disabled = request.disabled_generations;
+        if request
+            .crypto
+            .pairwise
+            .iter()
+            .any(|cipher| matches!(cipher, 0x000f_ac01 | 0x000f_ac02 | 0x000f_ac05))
+        {
+            disabled |= 1;
+        }
+        if has(u::NL80211_FREQUENCY_ATTR_NO_HE) {
+            disabled |= 1 << 2;
+        }
+        if has(u::NL80211_FREQUENCY_ATTR_NO_EHT) {
+            disabled |= 1 << 3;
+        }
+        // Once the first attempt was encoded, retain its actual local
+        // capability offer through retries and the final AP response.
+        let afc_client = (channel.control.band == Band::Ghz6)
+            .then(|| !has(u::NL80211_FREQUENCY_ATTR_NO_6GHZ_AFC_CLIENT));
+        Self::select_offer(
+            &owner.association_offer,
+            profile,
+            OfferRequest {
+                width,
+                disabled,
+                afc_client,
+                ht: request.ht,
+                vht: request.vht,
+            },
+            view.preferred.ies,
+            draft,
+        )?;
+        let offer = draft.as_ref().ok_or(dispatch::Error::STALE)?;
+        let length = offer
+            .write_ies(request.bss.ssid, request.ies, output)
+            .map_err(|_| dispatch::Error::PROTOCOL)?
+            .len();
+        let mut capability = view.capability & 0x10; // AP privacy policy
+        if channel.control.band == Band::Ghz2 {
+            capability |= 0x0420; // short slot and short preamble
+        }
+        if offer.selected().peer().modes & 0x80 == 0 {
+            capability |= 1; // pre-EHT infrastructure compatibility
+        }
+        Ok(AssociationDraft {
+            capability,
+            previous: plan.previous().map(|address| address.bytes()),
+            protection,
+            length,
+        })
+    }
+
+    #[inline(never)]
+    fn select_offer(
+        previous: &Option<AssociationOffer>,
+        profile: wireless_mt7925::profile::BandProfile,
+        request: OfferRequest<'_>,
+        ap_ies: &[u8],
+        output: &mut Option<AssociationOffer>,
+    ) -> DResult<()> {
+        *output = Some(match previous {
+            Some(offer) if offer.permitted(request.width, request.disabled, request.afc_client) => {
+                *offer
+            }
+            Some(_) => return Err(dispatch::Error::PERMISSION),
+            None => AssociationOffer::select(profile, request, ap_ies)
+                .map_err(|_| dispatch::Error::PROTOCOL)?,
+        });
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn encode_association(
+        &mut self,
+        id: InterfaceId,
+        ticket: Ticket,
+        qualified: wire::AssocRequest<'_>,
+        draft: &AssociationOffer,
+        protection: ManagementProtection,
+        output: &mut [u8],
+    ) -> DResult<usize> {
+        let owner = self.data.station_mut(id)?;
+        let (_, index) = self
+            .scan
+            .as_mut()
+            .ok_or(dispatch::Error::NO_DEVICE)?
+            .connection_resources();
+        let connection = owner
+            .connection
+            .as_mut()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        if owner
+            .association_offer
+            .as_ref()
+            .is_some_and(|old| old != draft)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let plan = connection.association_tx(
+            &owner.native,
+            ticket,
+            &mut Decode {
+                limits: self.configuration.limits,
+                index,
+            },
+        )?;
+        let length = plan.write(qualified, output)?.len();
+        connection.qualify_management(&owner.native, ticket.connection(), protection)?;
+        owner.association_offer = Some(*draft);
+        Ok(length)
     }
 
     /// Select only from this device's actual scan cache, using the
@@ -399,6 +589,8 @@ where
             },
             now,
         )?;
+        owner.prepared_channel = None;
+        owner.association_offer = None;
         owner.connection = Some(connection);
         self.data.wake_deadline();
         Ok(effect)
@@ -607,6 +799,13 @@ where
     }
 }
 
+struct AssociationDraft {
+    capability: u16,
+    previous: Option<[u8; 6]>,
+    protection: ManagementProtection,
+    length: usize,
+}
+
 /// Original private CPU frame constructed from the retained connection.
 /// No caller may substitute an arbitrary byte buffer at physical admission.
 #[must_use = "retain the original frame until submitted or canceled"]
@@ -747,6 +946,8 @@ where
                         device
                             .data
                             .bind_management(registry, self.interface, source)?;
+                        device.data.station_mut(self.interface)?.prepared_channel =
+                            Some(config.initial.channel);
                         device.complete_connection(
                             self.interface,
                             ticket,
@@ -1092,46 +1293,33 @@ where
         })
     }
 
-    /// Borrow the actual held advertisement and original request for
-    /// association capability and IE negotiation. Do not retain borrowed
-    /// fields outside the callback or perform hardware access under Core.
-    pub(crate) fn association<R>(
-        &self,
-        ticket: Ticket,
-        now: u64,
-        consume: impl FnOnce(AssociationTx<'_>, bss::View<'_>) -> DResult<R>,
-    ) -> DResult<R> {
-        self.core.live(self.wiphy, |frontend, _| {
-            (self.project)(frontend)?.with_association_tx(self.interface, ticket, now, consume)
-        })?
-    }
-
-    /// Join the actual negotiated protection policy to the original
-    /// connection after inspecting the BSS and association request.
-    pub(crate) fn qualify_management(
-        &self,
-        id: ConnectionId,
-        selected: ManagementProtection,
-    ) -> DResult<()> {
-        self.core.live(self.wiphy, |frontend, registry| {
-            (self.project)(frontend)?.data.qualify_management(
-                registry,
-                self.interface,
-                id,
-                selected,
-            )
-        })?
-    }
-
-    /// Encode the complete qualified association IE stream into its final
-    /// CPU skb. The qualifier used association() above with the exact BSS
-    /// and request; the original transmission is rechecked here.
+    /// Prepare the original association transmission, using the one
+    /// retained BSS and boot hardware profile. No caller-supplied frame or
+    /// capability blob can bypass the actual negotiation.
     #[inline(never)]
-    pub(crate) fn prepare_association(
-        &self,
-        ticket: Ticket,
-        qualified: wire::AssocRequest<'_>,
-    ) -> DResult<PreparedManagement> {
+    pub(crate) fn prepare_association(&self, ticket: Ticket) -> DResult<PreparedManagement> {
+        let extent = self.core.live(self.wiphy, |frontend, _| {
+            (self.project)(frontend)?.association_extent(self.interface, ticket)
+        })??;
+        let errno = |_| dispatch::Error::NO_MEMORY;
+        let mut bytes = KVVec::with_capacity(extent, GFP_KERNEL).map_err(errno)?;
+        bytes.resize(extent, 0, GFP_KERNEL).map_err(errno)?;
+        let mut offer = KBox::new(None, GFP_KERNEL).map_err(errno)?;
+        let draft = self.core.live(self.wiphy, |frontend, _| {
+            (self.project)(frontend)?.build_association(
+                self.interface,
+                ticket,
+                &mut offer,
+                bytes.as_mut_slice(),
+                crate::mt7925::monotonic_ms(),
+            )
+        })??;
+        let qualified = wire::AssocRequest {
+            capability: draft.capability,
+            listen_interval: 5, // same fixed non-power-save policy as mac80211 default
+            previous_ap: draft.previous,
+            ies: &bytes[..draft.length],
+        };
         let length = (if qualified.previous_ap.is_some() {
             34usize
         } else {
@@ -1139,8 +1327,17 @@ where
         })
         .checked_add(qualified.ies.len())
         .ok_or(dispatch::Error::MESSAGE_SIZE)?;
+        let offer = offer.as_ref().ok_or(dispatch::Error::STALE)?;
         self.prepare(ticket, length, |device, output| {
-            if device.encode_association(self.interface, ticket, qualified, output)? != length {
+            if device.encode_association(
+                self.interface,
+                ticket,
+                qualified,
+                offer,
+                draft.protection,
+                output,
+            )? != length
+            {
                 return Err(dispatch::Error::STALE);
             }
             Ok(())

@@ -434,6 +434,8 @@ pub enum DriverCompletion {
     Firmware(core::result::Result<mlme::topology::Association, u16>),
 }
 
+mod security;
+
 /// Management protection selected against the actual association IEs,
 /// distinct from the original nl80211 request's MFP preference.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

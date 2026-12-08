@@ -149,6 +149,8 @@ pub(crate) struct StationOwner {
     net: Net,
     pub(crate) native: KBox<mlme::Station>,
     pub(crate) connection: Option<Connection<RequestBuffer>>,
+    pub(crate) prepared_channel: Option<wireless_mt7925::control::ChannelContext>,
+    pub(crate) association_offer: Option<wireless_mt7925::control::AssociationOffer>,
     peer: Option<TxPeer>,
     links: Arena<Option<LinkOwner>>,
     management: Arena<Option<management_rx::Binding>>,
@@ -178,6 +180,8 @@ impl StationOwner {
             net,
             native,
             connection: None,
+            prepared_channel: None,
+            association_offer: None,
             peer: None,
             links: Arena::allocate(LINK_COUNT, || None)?,
             management: Arena::allocate(LINK_COUNT, || None)?,
@@ -1602,6 +1606,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         }
         let result = Connection::drained(&mut owner.connection, &mut owner.native, ticket, now);
         if let Ok(retired) = &result {
+            owner.prepared_channel = None;
+            owner.association_offer = None;
             owner.observe_effect(retired.effect);
         }
         self.wake_deadline();
