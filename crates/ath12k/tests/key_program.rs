@@ -651,3 +651,28 @@ fn duplicate_unrelated_and_changed_queue_inventories_are_rejected() -> TestResul
         Ok(())
     })
 }
+
+#[test]
+fn previously_active_tx_key_cannot_be_reprogrammed_without_nonce_restoration() -> TestResult {
+    with_station(|registry, station, _links| {
+        let mut keys = Keys::new(
+            Scope::Pairwise {
+                peer: station.generation(),
+            },
+            false,
+        );
+        let install = stage(&mut keys)?;
+        // This is the already accepted shared key, not a new firmware key.
+        check(keys.finish_install(install, Outcome::Accepted))?;
+        let retry = check(keys.reprogram_quiesced(install.identity()))?;
+        let mut steps = [None; 2];
+        let mut queues = [];
+        assert!(matches!(
+            Transaction::new(registry, station, &mut keys, retry, &mut steps, &mut queues),
+            Err(Error::Key(wireless_mac80211::rx_security::Error::KeyReuse))
+        ));
+        // Rejection has not claimed the key; original recovery still owns it.
+        check(keys.finish_install(retry, Outcome::Rejected))?;
+        Ok(())
+    })
+}

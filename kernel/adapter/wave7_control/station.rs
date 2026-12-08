@@ -65,7 +65,7 @@ impl ApPeer {
         policy: StationPolicy,
     ) -> Outcome<Progress> {
         self.check(ap)?;
-        if self.closing || self.pending_station.is_some() {
+        if self.closing || self.pending_station.is_some() || self.key_request.is_some() {
             return Err(Failure::State(ApError::Busy));
         }
         let Mutation {
@@ -174,7 +174,7 @@ impl ApPeer {
         selected: Option<KeyEpoch>,
     ) -> Outcome<()> {
         self.check(ap)?;
-        if self.closing {
+        if self.closing || self.key_request.is_some() {
             return Err(Failure::State(ApError::Busy));
         }
         let Some(Pending::Authorization(open)) = self.pending_station else {
@@ -219,6 +219,9 @@ impl ApPeer {
             })
         ) {
             return Err(Failure::State(ApError::Stale));
+        }
+        if self.key_request.is_some() {
+            return Err(Failure::State(ApError::Busy));
         }
         self.retired_keys(keys)?;
         let association = self

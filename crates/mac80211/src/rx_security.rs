@@ -756,6 +756,21 @@ impl<K> BipKeys<K> {
         self.slots[2..].iter().any(Option::is_some)
     }
 
+    /// Actual last used host transmit IPN, not the receive replay floor.
+    ///
+    /// # Errors
+    /// Stale, blocked, or receive-only key.
+    pub fn transmit_ipn(&self, identity: Identity) -> Result<PacketNumber, Error> {
+        if self.receive_only || self.blocked {
+            return Err(Error::WrongPhase);
+        }
+        let record = self.record(identity)?;
+        if record.phase != Phase::Live {
+            return Err(Error::WrongPhase);
+        }
+        PacketNumber::new(record.last[1]).ok_or(Error::InvalidSequence)
+    }
+
     /// Burn a transmit IPN before authentication or publication. It cannot
     /// be reused after crypto failure or a dropped packet.
     /// # Errors
@@ -1305,7 +1320,12 @@ impl<K: AsRef<[u8]>, A: Suite, const D: usize> KeyTable<K, A, D> {
             if record.phase == Phase::Live {
                 return Err(Error::RetireRequired);
             }
-            if record.phase != Phase::Retired {
+            // A definitively rejected fresh install has never reached the
+            // hardware; replacing that material needs no removal command.
+            // A rejected recovery of a previously used key is different.
+            if record.phase != Phase::Retired
+                && (record.phase != Phase::Retryable || record.possibly_installed)
+            {
                 return Err(Error::Busy);
             }
             if retired.is_some() {

@@ -3,6 +3,8 @@
 //! existing inventory, RF authority, and original firmware peer owners.
 //! No separate VDEV, peer, key, or beacon state machine is instantiated here.
 
+#[path = "wave7_control/keys.rs"]
+pub(crate) mod keys;
 #[path = "wave7_control/management.rs"]
 pub(crate) mod management;
 #[path = "wave7_control/station.rs"]
@@ -66,6 +68,7 @@ pub(crate) struct Ap {
     binding: Binding,
     provision: data_vdev::Binding,
     self_peer: ApSelf,
+    group: keys::Group,
     identity: LinkIdentity,
     intent: Option<StartIntent>,
     port_policy: Option<PortPolicy>,
@@ -139,6 +142,7 @@ impl Ap {
             binding,
             provision,
             self_peer,
+            group: keys::Group::new(self_peer.identity()).map_err(Failure::Kernel)?,
             identity,
             intent: None,
             port_policy: None,
@@ -430,6 +434,9 @@ impl Ap {
     /// # Safety
     /// The original peer, TX/RX and beacon producers have all drained.
     pub(crate) unsafe fn drained(&mut self) -> Outcome<()> {
+        if !self.group.drained() {
+            return Err(Failure::State(ApError::Busy));
+        }
         let pending = self
             .pending
             .as_mut()
@@ -541,6 +548,7 @@ pub(crate) struct ApPeer {
     physical: KBox<super::data_peer::Owner>,
     intent: KBox<StationIntent>,
     pending_station: Option<station::Pending>,
+    key_request: Option<keys::DataRequest>,
     association: Option<PeerAssociation>,
     closing: bool,
 }
@@ -578,6 +586,7 @@ impl ApPeer {
             physical,
             intent,
             pending_station: None,
+            key_request: None,
             association: None,
             closing: false,
         })
@@ -595,8 +604,78 @@ impl ApPeer {
         Ok(())
     }
 
+    /// The original port is borrowed by the shared TX scheduler; no mirrored authorization.
+    pub(crate) fn port(&self) -> Option<&Port> {
+        if self.closing || self.station_blocked() || self.key_request.is_some() {
+            return None;
+        }
+        self.association
+            .as_ref()
+            .map(|association| &association.port)
+    }
+
     pub(crate) fn identity(&self) -> wireless_ath12k::peer::Single {
         self.physical.identity()
+    }
+
+    // Keep the firmware capability snapshot, band projection, negotiation
+    // output and power-save registration out of one kernel stack frame.
+    #[inline(never)]
+    fn association_radio<P: htc::Protocol>(
+        runtime: &Runtime<'_, P>,
+        band: wireless_ieee80211::channel::Band,
+        eht: bool,
+    ) -> Outcome<KBox<wireless_ath12k::radio_profile::BandProfile>> {
+        let caps = runtime
+            .controller
+            .phy_capabilities()
+            .map_err(|_| Failure::Kernel(EIO))?
+            .ok_or(Failure::Kernel(ENODEV))?;
+        let radio = wireless_ath12k::radio_profile::BandProfile::new(&caps, band, eht)
+            .map_err(|_| Failure::Kernel(EINVAL))?
+            .ok_or(Failure::Kernel(ENODEV))?;
+        KBox::new(radio, GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))
+    }
+
+    #[inline(never)]
+    fn negotiate_association<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+        &self,
+        ap: &Ap,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        request: wireless_cfg80211::dispatch::operations::Peer<'_>,
+    ) -> Outcome<KBox<wireless_ath12k::wmi_assoc::SingleAssociation>> {
+        let grant = ap.data_grant(runtime, authority)?;
+        let start = runtime
+            .controller
+            .vdev_started(self.target)
+            .map_err(Failure::Prepare)?
+            .ok_or(Failure::State(ApError::Stale))?;
+        let radio = Self::association_radio(
+            runtime,
+            grant.request.channel.primary().band,
+            start.channel.mode >= 24,
+        )?;
+        let intent = ap.intent.ok_or(Failure::State(ApError::Stale))?;
+        let security = intent.security();
+        let parameters = wireless_ath12k::wmi_assoc::ap::negotiate(
+            wireless_ath12k::wmi_peer::Target {
+                vif: self.target,
+                address: self.address,
+            },
+            wireless_ath12k::wmi_assoc::ap::Context {
+                radio: &radio,
+                start,
+                pairwise_handshake: security.rsn || security.wpa,
+                group_handshake: security.wpa,
+            },
+            request,
+        )
+        .map_err(|_| Failure::Kernel(EINVAL))?;
+        if !intent.management_protection().accepts(parameters.pmf()) {
+            return Err(Failure::State(ApError::Template));
+        }
+        KBox::new(parameters, GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))
     }
 
     /// Retain the negotiated capabilities and exact shared AP AID. The
@@ -616,54 +695,11 @@ impl ApPeer {
         if self.closing || self.association.is_some() {
             return Err(Failure::State(ApError::Busy));
         }
-        let grant = ap.data_grant(runtime, authority)?;
-        let start = runtime
-            .controller
-            .vdev_started(self.target)
-            .map_err(Failure::Prepare)?
-            .ok_or(Failure::State(ApError::Stale))?;
-        let caps = runtime
-            .controller
-            .phy_capabilities()
-            .map_err(|_| Failure::Kernel(EIO))?
-            .ok_or(Failure::Kernel(ENODEV))?;
-        let radio = wireless_ath12k::radio_profile::BandProfile::new(
-            &caps,
-            grant.request.channel.primary().band,
-            start.channel.mode >= 24,
-        )
-        .map_err(|_| Failure::Kernel(EINVAL))?
-        .ok_or(Failure::Kernel(ENODEV))?;
-        let security = ap.intent.ok_or(Failure::State(ApError::Stale))?.security();
-        let parameters = wireless_ath12k::wmi_assoc::ap::negotiate(
-            wireless_ath12k::wmi_peer::Target {
-                vif: self.target,
-                address: self.address,
-            },
-            wireless_ath12k::wmi_assoc::ap::Context {
-                radio: &radio,
-                start,
-                pairwise_handshake: security.rsn || security.wpa,
-                group_handshake: security.wpa,
-            },
-            request,
-        )
-        .map_err(|_| Failure::Kernel(EINVAL))?;
-        let pmf = parameters.parameters().flags.basic & wireless_ath12k::wmi_assoc::Flags::PMF != 0;
-        if !ap
-            .intent
-            .ok_or(Failure::State(ApError::Stale))?
-            .management_protection()
-            .accepts(pmf)
-        {
-            return Err(Failure::State(ApError::Template));
-        }
+        let parameters = self.negotiate_association(ap, runtime, authority, request)?;
         let aid = wireless_mac80211::ap::Aid::new(
-            u16::try_from(parameters.parameters().aid).map_err(|_| Failure::Kernel(EINVAL))?,
+            u16::try_from(parameters.aid()).map_err(|_| Failure::Kernel(EINVAL))?,
         )
         .map_err(invalid)?;
-        let parameters =
-            KBox::new(parameters, GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))?;
         let wme = request.wme.filter(|_| {
             request.flag(wireless_cfg80211::nl80211::uapi::NL80211_STA_FLAG_WME) == Some(true)
         });
@@ -812,6 +848,9 @@ impl ApPeer {
         runtime: &Runtime<'_, P>,
         pool: &wireless_core::ApPackets<B>,
     ) -> Outcome<()> {
+        if self.key_request.is_some() {
+            return Err(Failure::State(ApError::Busy));
+        }
         if let Some(association) = &self.association
             && !association.station.drained(pool).map_err(invalid)?
         {
@@ -846,7 +885,7 @@ impl ApPeer {
         pool: &mut wireless_core::ApPackets<B>,
     ) -> Outcome<()> {
         self.check(ap)?;
-        if !self.closing {
+        if !self.closing || self.key_request.is_some() {
             return Err(Failure::State(ApError::Busy));
         }
         // SAFETY: the exact original peer is fenced by the caller.
@@ -861,6 +900,9 @@ impl ApPeer {
         pool: &mut wireless_core::ApPackets<B>,
     ) -> Outcome<()> {
         self.check(ap)?;
+        if self.key_request.is_some() {
+            return Err(Failure::State(ApError::Busy));
+        }
         self.close(pool)?;
         self.physical
             .retire_fenced(proof)
@@ -934,7 +976,11 @@ impl ApPeer {
         frame: &'a [u8],
     ) -> Outcome<wireless_ath12k::wmi_mgmt::Associated<'a>> {
         self.check(ap)?;
-        if self.closing || self.station_blocked() || self.association.is_none() {
+        if self.closing
+            || self.station_blocked()
+            || self.key_request.is_some()
+            || self.association.is_none()
+        {
             return Err(Failure::State(ApError::Busy));
         }
         let route = ap.receive_route(runtime, authority)?;
@@ -957,7 +1003,7 @@ impl ApPeer {
 }
 
 impl ApPeer {
-    fn check_live_port<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+    pub(crate) fn check_live_port<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
         &self,
         ap: &Ap,
         runtime: &Runtime<'_, P>,
@@ -965,7 +1011,11 @@ impl ApPeer {
     ) -> Outcome<()> {
         self.check(ap)?;
         ap.data_grant(runtime, authority)?;
-        if self.closing || self.station_blocked() || self.association.is_none() {
+        if self.closing
+            || self.station_blocked()
+            || self.key_request.is_some()
+            || self.association.is_none()
+        {
             return Err(Failure::State(ApError::Busy));
         }
         let identity = self.identity();

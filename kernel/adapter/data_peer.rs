@@ -58,6 +58,10 @@ pub(crate) struct ApSelf {
 }
 
 impl ApSelf {
+    pub(crate) const fn identity(self) -> Single {
+        self.single
+    }
+
     pub(crate) fn matches(self, binding: Binding) -> bool {
         self.binding == binding
     }
