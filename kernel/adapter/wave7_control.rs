@@ -966,10 +966,10 @@ impl ApPeer {
     }
 
     /// Resolve established management on the exact retained association.
-    /// The borrow prevents retirement by the serialized AP peer owner while
-    /// the caller uses its existing PMF/key provider outside the IRQ lock.
-    pub(crate) fn associated_receive<'a, P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
-        &'a self,
+    /// The serialized AP peer owner authenticates outside the IRQ lock;
+    /// the captured association revision is checked again for BA mutations.
+    fn associated_receive<'a, P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+        &self,
         ap: &Ap,
         runtime: &Runtime<'_, P>,
         authority: &mut Authority<'_, '_, '_, I, R>,
