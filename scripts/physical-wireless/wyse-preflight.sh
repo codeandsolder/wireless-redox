@@ -502,13 +502,36 @@ link_check() (
     printf 'MANAGED KBUILD HOSTRUSTC LINK PASS\n'
 )
 
+native_objtool_source_check() {
+    local patch="$repo/kernel/probe/patches/0003-objtool-rust-noreturn-stack-metadata.patch"
+    git -C "$kernel_source" apply --reverse --check "$patch" ||
+        die "Apply the pinned Rust objtool patch to the prepared kernel source before qualification"
+}
+
+check_objtool_log() {
+    if rg -q '(warning|error): objtool:' "$1"; then
+        die "Unresolved objtool diagnostics in $1"
+    fi
+}
+
+native_objtool_check() {
+    local kernel="$root/native-kernel" patch="$repo/kernel/probe/patches/0003-objtool-rust-noreturn-stack-metadata.patch"
+    native_objtool_source_check
+    "$repo/kernel/probe/check-objtool-rust.sh" "$kernel/tools/objtool/objtool" "$root" | tee "$root/native-objtool.log"
+    sha256sum "$patch" "$kernel_source/tools/objtool/check.c" "$kernel/tools/objtool/objtool" \
+        "$repo/kernel/probe/check-objtool-rust.sh" "$root/native-objtool.log" > "$root/native-objtool.sha256"
+}
+
 native_build() {
     local jobs=${1:-8} kernel="$root/native-kernel" output="$root/native-module"
     check_jobs "$jobs"
     native_config_check
+    native_objtool_source_check
     sha256sum -c "$root/native-inputs.sha256"
     link_check
     native_make -j"$jobs" bzImage modules 2>&1 | tee "$root/native-build.log"
+    check_objtool_log "$root/native-build.log"
+    native_objtool_check
     [[ -s $kernel/arch/x86/boot/bzImage && -s $kernel/Module.symvers ]] || die "Incomplete kernel build"
     for symbol in netlink_unicast_cookie genl_sender_cookie genl_register_family genl_unregister_family; do
         awk -v sym="$symbol" '$2==sym {found++} END{exit found!=1}' "$kernel/Module.symvers" ||
@@ -524,9 +547,7 @@ native_build() {
     git -C "$repo" diff --exit-code HEAD -- kernel crates > "$root/native-source.diff"
     native_make -j"$jobs" M="$repo/kernel/probe" MO="$output" WIRELESS_REDOX_PRODUCTION_TEST=1 \
         wireless_production_test.ko 2>&1 | tee "$root/native-probe.log"
-    if rg -q 'warning: objtool:.*(falls through|!ENDBR|unreachable instruction|stack state mismatch)' "$root/native-probe.log"; then
-        die "Unresolved native objtool validation"
-    fi
+    check_objtool_log "$root/native-probe.log"
     verify_module "$output/wireless_production_test.ko" native
     sha256sum "$kernel/arch/x86/boot/bzImage" "$kernel/.config" "$kernel/Module.symvers" \
         "$kernel/System.map" "$kernel/include/config/kernel.release" "$output/wireless_production_test.ko" > "$root/native-image.sha256"
@@ -538,6 +559,7 @@ native_vm() {
     frame_limit=$(sed -n 's/^CONFIG_FRAME_WARN=//p' "$kernel/.config")
     [[ $frame_limit =~ ^[1-9][0-9]*$ ]] || die "Missing actual target stack limit"
     sha256sum -c "$root/native-image.sha256"
+    sha256sum -c "$root/native-objtool.sha256"
     [[ -x $kernel/usr/gen_init_cpio ]] || die "Missing actual target initramfs generator"
     "$repo/kernel/probe/check-stack.sh" "$frame_limit" \
         "$root/native-module/production_core_test.o" "$root/native-module/wireless_mac80211.o" \
@@ -558,9 +580,11 @@ native_stage() (
     local staging modules
     check_jobs "$jobs"
     native_config_check
+    native_objtool_source_check
     (cd "$root/target"; sha256sum -c inputs.sha256)
     sha256sum -c "$root/native-inputs.sha256"
     sha256sum -c "$root/native-image.sha256"
+    sha256sum -c "$root/native-objtool.sha256"
     sha256sum -c "$root/native-vm.sha256"
     [[ $(cat "$kernel/include/config/kernel.release") == "$native_release" ]] || die "Generated kernel release mismatch"
     local revision

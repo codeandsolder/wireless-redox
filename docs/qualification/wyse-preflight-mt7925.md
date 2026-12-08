@@ -164,6 +164,55 @@ symlink, and adds the verified nonbinding production test module.
 It records the entire installed module file manifest and exact module
 payload hashes. No physical target is modified by these build actions.
 
+### Pinned x86 objtool correction
+
+Apply the committed
+`kernel/probe/patches/0003-objtool-rust-noreturn-stack-metadata.patch`
+to the prepared Linux 6.18.64 source before the native build (coordinate
+with other users of a shared source tree; never edit it during Kbuild).
+This host-tool-only correction retains IBT, ORC and all normal objtool
+validation. It recognizes the actual diverging Rust core symbols and
+exempts only nonallocated LLVM stack-size records from IBT data
+relocation checking.
+
+Independent qualification of queued #359 commit
+`0eaf19419e7c57d88e576cc60f0e3bdc2742cfca` against the generated Wyse
+`.config`, `libkernel.rmeta` and `autoconf.h` produced all Rust/C
+objects and the ELF64 x86-64 relocatable composite without changing
+those inputs. No forbidden wide arithmetic imports were found.
+Measured maximum frames (limit 2048 bytes):
+
+| Object | Functions | Maximum bytes |
+| --- | ---: | ---: |
+| module.o | 1026 | 1848 |
+| wireless_mt7925.o | 303 | 888 |
+| wireless_mac80211.o | 447 | 1688 |
+
+The unmodified objtool emitted 687 warnings: 680 IBT relocations from
+nonallocated SHF_LINK_ORDER .stack_sizes sections and seven apparent
+fall-throughs. Disassembly of each affected function showed calls to
+the diverging length-23 div/rem-by-zero panic functions or the renamed
+slice copy length-mismatch failure. Pinned Rust 1.99 core source
+confirms these are all `-> !`. The panic_const matcher previously
+assumed identifier length 24; the patch checks the actual encoded
+length and identifier, and recognizes the exact renamed slice and
+sort panic functions.
+
+A separate managed build of corrected objtool, using the original
+Kbuild check.c flags and unchanged other host objects, validated a
+freshly relinked complete production composite with its exact original
+Kbuild objtool arguments plus --Werror: zero diagnostics, exit 0.
+The new `kernel/probe/check-objtool-rust.sh` exercises real ELF
+objects: valid noreturn calls and nonallocated stack records pass;
+malformed symbol lengths, returning-function fall-throughs,
+allocated .stack_sizes and ordinary .data indirect targets without
+ENDBR fail. Actual native Kbuild must use the corrected source and
+pass this regression with its own objtool binary. Its source, patch,
+binary and regression log are hashed into the qualification receipt;
+both the kernel and diagnostic build logs must be free of objtool
+diagnostics. This isolated result is not yet final modpost or
+physical loading qualification.
+
 ### Install and verify the distinct candidate
 
 After the managed build, exact-image KVM test and offline stage pass,
