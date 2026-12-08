@@ -118,12 +118,12 @@ static WAVE_RETURN: fn(
 static WAVE_TERMINAL: fn(
     super::tx_skb::Completed<wave::StationCharge>,
 ) -> core::result::Result<
-    wave::Terminal,
+    wave::Terminal<wave::StationCharge>,
     super::tx_skb::Completed<wave::StationCharge>,
 > = |completed| wave::Terminal::from_completed(completed, Some);
 #[used]
 static WAVE_COMPLETE: fn(
-    &mut wave::Terminal,
+    &mut wave::Terminal<wave::StationCharge>,
     &mut wireless_core::Radio<HostSkb>,
     &wave::status::Queue,
     u64,
@@ -268,3 +268,43 @@ static WAVE_CONTROL_ENQUEUE: fn(
     Option<core::num::NonZeroU64>,
     wireless_cfg80211::runtime::station::Rejected<HostSkb>,
 > = wave::producer::enqueue_control;
+
+// Retain the actual NAPI-to-worker terminal bridge, including its
+// monomorphized WorkItem trampoline and final producer join.
+struct TerminalSink;
+impl wave::terminal::Sink<wave::StationCharge> for TerminalSink {
+    fn finish(
+        &self,
+        packet: super::tx_skb::Completed<wave::StationCharge>,
+    ) -> core::result::Result<(), wave::terminal::FinishFailure<wave::StationCharge>> {
+        // This fixture never runs; the production owner must join the
+        // actual frontend. Retain the original rather than fake success.
+        Err(wave::terminal::FinishFailure::Unjoined(packet))
+    }
+    fn wake(&self) {}
+    fn drained(&self) -> bool {
+        false
+    }
+    fn fault(&self) {}
+}
+type TerminalInbox = wave::terminal::Deferred<wave::StationCharge, TerminalSink>;
+type PhysicalOwner = super::tx_skb::Owner<wave::StationCharge>;
+#[used]
+static WAVE_INBOX: fn(TerminalSink) -> Result<kernel::sync::Arc<TerminalInbox>> =
+    TerminalInbox::allocate;
+#[used]
+static WAVE_INBOX_TERMINAL: fn(
+    &kernel::sync::Arc<TerminalInbox>,
+    wireless_ath12k::tx_owner::Retirement<PhysicalOwner>,
+) -> core::result::Result<
+    (),
+    wireless_ath12k::tx_owner::Retirement<PhysicalOwner>,
+> = TerminalInbox::terminal;
+#[used]
+static WAVE_INBOX_FENCED: fn(
+    &kernel::sync::Arc<TerminalInbox>,
+    PhysicalOwner,
+    &wireless_ath12k::platform_lifecycle::Quiesced,
+) -> core::result::Result<(), PhysicalOwner> = TerminalInbox::fenced;
+#[used]
+static WAVE_INBOX_JOIN: fn(&kernel::sync::Arc<TerminalInbox>) -> Result = TerminalInbox::seal_join;

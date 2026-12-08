@@ -12,6 +12,8 @@ pub(crate) mod producer;
 pub(crate) mod receive;
 #[path = "wave7_datapath/status.rs"]
 pub(crate) mod status;
+#[path = "wave7_datapath/terminal.rs"]
+pub(crate) mod terminal;
 
 use kernel::prelude::*;
 use wireless_ath12k::{
@@ -511,33 +513,30 @@ where
 /// Original physical terminal owner with shared accounting still pending.
 /// The caller keeps this object until the receipt joins successfully.
 #[must_use = "join the original terminal skb and scheduler receipt"]
-pub(crate) struct Terminal {
-    packet: Option<tx_skb::Completed<StationCharge>>,
+pub(crate) struct Terminal<M> {
+    packet: Option<tx_skb::Completed<M>>,
+    station: StationCharge,
 }
 
-impl Terminal {
-    /// Segment-only retirement is not original skb completion. The native
-    /// tx_skb aggregate owner returns Completed exactly once at the end.
-    pub(crate) fn from_completed<M: Copy>(
+impl<M: Copy> Terminal<M> {
+    /// Retain the actual original metadata allocation even when projecting
+    /// the station variant from a common AP/STA metadata enum.
+    pub(crate) fn from_completed(
         completed: tx_skb::Completed<M>,
         station: impl FnOnce(M) -> Option<StationCharge>,
     ) -> core::result::Result<Self, tx_skb::Completed<M>> {
-        let Some(context) = station(completed.charge.context) else {
+        let Some(station) = station(completed.charge().context) else {
             return Err(completed);
         };
         Ok(Self {
-            packet: Some(tx_skb::Completed {
-                packet: completed.packet,
-                charge: tx_skb::Charge {
-                    context,
-                    bytes: completed.charge.bytes,
-                    link: completed.charge.link,
-                },
-                acknowledged: completed.acknowledged,
-                status: completed.status,
-                fenced: completed.fenced,
-            }),
+            packet: Some(completed),
+            station,
         })
+    }
+
+    /// Return the original owner when the shared join has not committed.
+    pub(crate) fn into_unjoined(self) -> Option<tx_skb::Completed<M>> {
+        self.packet
     }
 
     /// WBM carries an ACK and rate/timestamp metadata, not measured per-skb
@@ -550,14 +549,15 @@ impl Terminal {
         now: u64,
     ) -> core::result::Result<(HostSkb, mac::Terminal, bool), Failure> {
         let packet = self.packet.as_ref().ok_or(Failure::Ownership)?;
-        let publication = packet.charge.context.publication;
+        let publication = self.station.publication;
         statuses.awaiting(publication.route(), publication.status_cookie())?;
-        let terminal = if packet.fenced {
+        let terminal = if packet.fenced() {
             radio.discard_after_fence(publication)?
         } else {
             radio.complete(publication, Completion::Unmeasured, now)?
         };
         let packet = self.packet.take().ok_or(Failure::Ownership)?;
-        Ok((packet.packet, terminal, packet.acknowledged))
+        let (packet, _, acknowledged, _) = packet.into_parts();
+        Ok((packet, terminal, acknowledged))
     }
 }

@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Deferred physical TX retirement for the original shared frontend.
+//! Native callbacks never enter Core or wait for process-context work.
+//! The CPU metadata node was allocated before physical publication.
+
+use super::super::{
+    irq_lock::{IrqSave, flush, reschedule},
+    tx_skb,
+};
+use kernel::{
+    prelude::*,
+    sync::{Arc, lock::Lock},
+    workqueue::{DelayedWork, WorkItem},
+};
+use wireless_ath12k::{platform_lifecycle::Quiesced, tx_owner::Retirement};
+
+/// An unsuccessful shared join retains either the original unjoined node
+/// or the already-joined skb/status in its original frontend.
+pub(crate) enum FinishFailure<M> {
+    Unjoined(tx_skb::Completed<M>),
+    Stored,
+}
+
+/// Process-context operations of the actual original frontend. The
+/// implementation must route closed epochs for terminal joins, but never
+/// wake a replacement endpoint using a retired owner's identity.
+pub(crate) trait Sink<M>: Send + Sync + 'static {
+    fn finish(&self, packet: tx_skb::Completed<M>) -> core::result::Result<(), FinishFailure<M>>;
+
+    /// A physical credit or scheduler credit was returned. Also request
+    /// status delivery from the original shared status owner.
+    fn wake(&self);
+
+    /// No outstanding joined status/terminal owner remains.
+    fn drained(&self) -> bool;
+
+    /// Queue the original recovery; never synchronously join this worker.
+    /// Callable from NAPI and from this worker, outside the inbox lock.
+    fn fault(&self);
+}
+
+struct Queue<M> {
+    incoming: tx_skb::Retained<M>,
+    ready: tx_skb::Retained<M>,
+    credit: bool,
+    armed: bool,
+    sealed: bool,
+    failed: bool,
+}
+
+impl<M> Queue<M> {
+    const fn new() -> Self {
+        Self {
+            incoming: tx_skb::Retained::new(),
+            ready: tx_skb::Retained::new(),
+            credit: false,
+            armed: false,
+            sealed: false,
+            failed: false,
+        }
+    }
+
+    fn pending(&self) -> bool {
+        self.credit || !self.incoming.is_empty() || !self.ready.is_empty()
+    }
+}
+
+/// One original frontend's terminal inbox, shared across NAPI producers.
+/// FIFO transfer reverses a detached list outside the IRQ-save lock.
+#[pin_data]
+pub(crate) struct Deferred<M, S> {
+    sink: S,
+    #[pin]
+    queue: Lock<Queue<M>, IrqSave>,
+    #[pin]
+    work: DelayedWork<Self>,
+}
+
+kernel::impl_has_delayed_work! {
+    impl{M: Copy + Send + Sync + 'static, S: Sink<M>}
+        HasDelayedWork<Deferred<M, S>> for Deferred<M, S> { self.work }
+}
+
+impl<M: Copy + Send + Sync + 'static, S: Sink<M>> Deferred<M, S> {
+    pub(crate) fn allocate(sink: S) -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                sink,
+                queue <- Lock::new(
+                    Queue::new(),
+                    kernel::c_str!("wave7-terminal"),
+                    kernel::static_lock_class!(),
+                ),
+                work <- DelayedWork::new(
+                    kernel::c_str!("wave7-terminal-work"),
+                    kernel::static_lock_class!(),
+                    kernel::c_str!("wave7-terminal-timer"),
+                    kernel::static_lock_class!(),
+                ),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    fn arm(this: &Arc<Self>, queue: &mut Queue<M>) {
+        if !queue.armed && !queue.failed && queue.pending() {
+            queue.armed = true;
+            reschedule(this.clone(), 0);
+        }
+    }
+
+    /// Accept actual physical credit even for a non-final TSO segment.
+    /// The original upper receipt is queued only once on final retirement.
+    fn retired(this: &Arc<Self>, retired: tx_skb::Retired<M>) {
+        let late = {
+            let mut queue = this.queue.lock();
+            queue.credit = true;
+            if let Some(packet) = retired.completed {
+                queue.incoming.push(packet);
+            }
+            let late = queue.sealed;
+            if late {
+                queue.failed = true;
+            }
+            Self::arm(this, &mut queue);
+            late
+        };
+        if late {
+            this.sink.fault();
+        }
+    }
+
+    /// The original terminal WBM owner is transferred only after DMA unmap.
+    /// Any invariant rejection returns the exact physical owner for retention.
+    pub(crate) fn terminal(
+        this: &Arc<Self>,
+        retirement: Retirement<tx_skb::Owner<M>>,
+    ) -> core::result::Result<(), Retirement<tx_skb::Owner<M>>> {
+        let retired = tx_skb::complete(retirement)?;
+        Self::retired(this, retired);
+        Ok(())
+    }
+
+    /// Same handoff for a physical owner recovered by the actual group
+    /// fence. The proof must cover the original boot, including segments.
+    pub(crate) fn fenced(
+        this: &Arc<Self>,
+        owner: tx_skb::Owner<M>,
+        proof: &Quiesced,
+    ) -> core::result::Result<(), tx_skb::Owner<M>> {
+        let retired = tx_skb::aborted(owner, proof)?;
+        Self::retired(this, retired);
+        Ok(())
+    }
+
+    /// Close only after all physical callbacks and fenced producers have
+    /// joined. Never wait here with the shared control/physical locks held.
+    /// A failed join leaves its exact pending owners for explicit recovery.
+    pub(crate) fn seal_join(this: &Arc<Self>) -> Result {
+        {
+            let mut queue = this.queue.lock();
+            queue.sealed = true;
+            queue.failed = false;
+            Self::arm(this, &mut queue);
+        }
+        loop {
+            flush(&this.work);
+            let queue = this.queue.lock();
+            if queue.failed {
+                return Err(EIO);
+            }
+            if !queue.armed {
+                let empty = !queue.pending();
+                drop(queue);
+                return if empty && this.sink.drained() {
+                    Ok(())
+                } else {
+                    Err(EBUSY)
+                };
+            }
+        }
+    }
+}
+
+impl<M: Copy + Send + Sync + 'static, S: Sink<M>> WorkItem for Deferred<M, S> {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        let (mut ready, incoming, credit) = {
+            let mut queue = this.queue.lock();
+            if queue.failed {
+                queue.armed = false;
+                return;
+            }
+            let ready = core::mem::replace(&mut queue.ready, tx_skb::Retained::new());
+            let incoming = if ready.is_empty() {
+                core::mem::replace(&mut queue.incoming, tx_skb::Retained::new())
+            } else {
+                tx_skb::Retained::new()
+            };
+            (ready, incoming, core::mem::take(&mut queue.credit))
+        };
+        // Linear reversal is off the IRQ path, and the original metadata
+        // nodes are retained throughout. New arrivals remain behind this batch.
+        if ready.is_empty() {
+            ready = incoming.reversed();
+        }
+        let mut progress = false;
+        let mut failed = false;
+        for _ in 0..64 {
+            let Some(packet) = ready.pop() else { break };
+            if let Err(failure) = this.sink.finish(packet) {
+                if let FinishFailure::Unjoined(packet) = failure {
+                    ready.push(packet);
+                }
+                failed = true;
+                break;
+            }
+            progress = true;
+        }
+        if credit || progress {
+            this.sink.wake();
+        }
+        {
+            let mut queue = this.queue.lock();
+            queue.ready = ready;
+            queue.armed = false;
+            queue.failed |= failed;
+            Self::arm(&this, &mut queue);
+        }
+        if failed {
+            this.sink.fault();
+        }
+    }
+}
