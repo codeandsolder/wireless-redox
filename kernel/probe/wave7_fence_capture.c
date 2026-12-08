@@ -46,6 +46,15 @@ static int gcc_show(struct seq_file *s, void *unused)
 	FIELD(s, g, pcie_axi_s_bridge);
 	FIELD(s, g, pcie_link_down);
 	FIELD(s, g, pcie_sticky);
+	FIELD(s, g, q6_axim);
+	FIELD(s, g, q6_axis);
+	FIELD(s, g, q6_ahb);
+	FIELD(s, g, q6_ahb_s);
+	FIELD(s, g, q6ss_atbm);
+	FIELD(s, g, q6_tsctr);
+	FIELD(s, g, q6ss_pclkdbg);
+	FIELD(s, g, wcss_ecahb);
+	FIELD(s, g, q6ss_trig);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(gcc);
