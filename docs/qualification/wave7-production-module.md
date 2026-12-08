@@ -85,13 +85,35 @@ to the production radio lifecycle.
 
 ## Partial startup recovery
 
-Private preflight is separate from irreversible retention. The original
-group may unwind normally if startup was rejected or cancelled before
-the first retain attempt. Once retention has been attempted, even on
-error, the exact group remains owned by the recovery cursor. Exposed
-recovery closes admission, joins all submission producers, joins native
-callbacks, halts powered DMA before firmware shutdown, establishes
-actual group isolation, and only then drains and releases resources.
+Private preflight, retained preboot registrations, and irreversible
+firmware ingress are separate states. A failed retain or lookup keeps
+the exact original group until rollback. The QRTR lookup registers
+each original socket but its worker leaves datagrams queued; only
+successful activation after all members connect enables the firmware
+command path. Activation wakes every member before the first physical
+boot call, because one UserPD can start the shared root. A rejected
+activation leaves ingress unopened. An admitted activation is
+irreversible, even if cancellation prevents the first boot call.
+
+Preboot rollback closes the shared gate first, detaches and joins the
+original QRTR/HIF wake and remoteproc notifier registrations, verifies
+the children and shared root are offline, and reverts the retained
+platform resources to private destruction. A failed rollback retains
+the original group and may be retried. No Quiesced or GroupDrained
+receipt is issued by this path. It does not read powered DMA registers.
+After successful activation, recovery closes admission, joins all
+submission producers and native callbacks, halts powered DMA before
+firmware shutdown, establishes actual group isolation, and only then
+drains and releases resources.
+
+Eleven lifecycle tests exercise all startup failure and cancellation
+boundaries, retry at every preboot rollback operation, and the complete
+physical recovery path after activation. ARM64 instantiated adapter and
+production object compilation pass against Linux 6.18.64. Production
+object frames are within 2048 bytes. The instantiated adapter probe now
+emits stack-size metadata and exposes an existing 2208-byte RX admission
+frame in rx_skb::admit_packets; #357 owns that reserved source and has
+the exact measurement (issue comment 7515834403).
 
 ## Checkpoint qualification
 

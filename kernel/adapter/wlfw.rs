@@ -420,6 +420,11 @@ impl<C: Control> State<C> {
             if !self.engine.group.active() {
                 return Err(ENODEV.into());
             }
+            // A lookup may wake before the first firmware boot attempt.
+            // Leave all datagrams queued; activation wakes every member.
+            if !self.engine.group.activated() {
+                return Ok(false);
+            }
             let now = worker.now();
             if let Some(lane) = &mut self.engine.lane {
                 lane.check_deadline(now)?;
@@ -690,7 +695,7 @@ impl<C: Control> Registration<C> {
             return Err(EBUSY);
         }
         let mut socket = Socket::new(self.worker.boot, incarnation, instance, self.worker.clone())?;
-        if let Err(error) = self.group.publish(self.worker.boot, || socket.start())? {
+        if let Err(error) = self.group.lookup(self.worker.boot, || socket.start())? {
             self.worker.fail(&mut state, Failure::Kernel(error));
             return Err(error);
         }

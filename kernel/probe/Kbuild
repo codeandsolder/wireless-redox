@@ -57,7 +57,7 @@ RUSTFLAGS_production_core_test.o := $(redox-extern-ieee) $(redox-extern-mac) $(r
 RUSTFLAGS_probe_main.o := $(redox-extern-ieee) $(redox-extern-mac) \
 	$(redox-extern-ath) $(redox-extern-cfg) -Ldependency=$(obj)
 RUSTFLAGS_ath12k_adapter_check.o := $(redox-extern-ieee) $(redox-extern-mac) \
-	$(redox-extern-ath) $(redox-extern-cfg) -Ldependency=$(obj)
+	$(redox-extern-ath) $(redox-extern-cfg) -Ldependency=$(obj) -Zemit-stack-sizes
 RUSTFLAGS_mt7925_probe_main.o := $(redox-extern-mt) -Ldependency=$(obj)
 RUSTFLAGS_mt7925_adapter_check.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-cfg) $(redox-extern-mt) -Ldependency=$(obj) -Zemit-stack-sizes
 

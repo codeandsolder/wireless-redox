@@ -115,11 +115,18 @@ impl<F: Frontend> State<F> {
         }
         // Private assembly has never published anything.
         self.pending = None;
-        // Failure or cancellation before retention owns only private
-        // resources. Unwind them normally, without powered register access
-        // or a fabricated physical DMA fence.
-        if self.group.as_ref().is_some_and(|group| group.is_private()) {
-            self.group = None;
+        // Before firmware ingress opens, join only the original preboot
+        // registrations. No powered register access or physical proof is
+        // necessary. After activation use the complete physical barriers.
+        if let Some(group) = self.group.as_mut() {
+            match group.cancel_unbooted() {
+                Ok(true) => self.group = None,
+                Ok(false) => (),
+                Err(failure) => {
+                    pr_err!("ath12k preboot rollback failed: {:?}\n", failure);
+                    return Err(EIO);
+                }
+            }
         }
         if let Some(group) = self.group.as_mut() {
             loop {

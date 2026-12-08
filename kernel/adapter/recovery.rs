@@ -283,6 +283,9 @@ impl<B: Platform, P: htc::Protocol> StartupDevice for Device<B, P> {
     fn boot_firmware(&mut self) -> Result {
         self.0.boot_firmware()
     }
+    fn cancel_unbooted(&mut self) -> Result {
+        self.0.cancel_unbooted()
+    }
 }
 
 /// Other station-wide owners, including external callback producers,
@@ -508,6 +511,24 @@ impl<B: Platform, P: htc::Protocol> StartupDevice for DeviceState<B, P> {
     fn boot_firmware(&mut self) -> Result {
         self.firmware.start().map_err(power_error)
     }
+
+    fn cancel_unbooted(&mut self) -> Result {
+        // The shared gate has permanently closed before this operation.
+        // Neither the private HIF nor the upper frontend could publish.
+        self.firmware.close_watch();
+        if let Some(qmi) = &self.parts.qmi {
+            qmi.close();
+            qmi.join()?;
+            qmi.finish()?;
+        }
+        self.firmware.join_watch()?;
+        self.firmware.verify_preboot()?;
+        // SAFETY: the original group never opened firmware ingress and
+        // all of this member's preboot registrations have joined.
+        unsafe { self.resources.as_ref().ok_or(EINVAL)?.cancel_unbooted() }?;
+        self.exposed = false;
+        Ok(())
+    }
 }
 
 impl<U: GroupUpper> StartupShared for Shared<U> {
@@ -516,6 +537,29 @@ impl<U: GroupUpper> StartupShared for Shared<U> {
             return Err(EBUSY);
         }
         self.exposed = true;
+        Ok(())
+    }
+
+    fn activate_firmware(&mut self) -> Result {
+        self.resources.wlfw.activate()
+    }
+
+    fn close_unbooted(&mut self) -> Result {
+        self.resources.wlfw.close();
+        if self.resources.wlfw.activated() {
+            return Err(EBUSY);
+        }
+        self.resources.memory.close();
+        Ok(())
+    }
+
+    fn cancel_unbooted(&mut self) -> Result {
+        if self.resources.wlfw.activated() || !self.resources.wlfw.joined() {
+            return Err(EBUSY);
+        }
+        // No firmware ingress or upper publication occurred. The original
+        // private resources can drop, without a DMA retirement proof.
+        self.exposed = false;
         Ok(())
     }
 }

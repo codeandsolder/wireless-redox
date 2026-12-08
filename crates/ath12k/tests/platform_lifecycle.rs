@@ -294,6 +294,10 @@ mod bound {
     enum Event {
         Start(BootIdentity, StartupStage),
         RetainShared,
+        Activate,
+        CloseUnbooted,
+        CancelDevice(BootIdentity),
+        CancelShared,
         Local(Progress),
         Close,
         JoinProducers,
@@ -414,10 +418,22 @@ mod bound {
         fn boot_firmware(&mut self) -> Result<(), Self::Error> {
             record(&self.log, Event::Start(self.boot, StartupStage::Boot))
         }
+        fn cancel_unbooted(&mut self) -> Result<(), Self::Error> {
+            record(&self.log, Event::CancelDevice(self.boot))
+        }
     }
     impl StartupShared for Shared {
         fn retain(&mut self) -> Result<(), Self::Error> {
             record(&self.log, Event::RetainShared)
+        }
+        fn activate_firmware(&mut self) -> Result<(), Self::Error> {
+            record(&self.log, Event::Activate)
+        }
+        fn close_unbooted(&mut self) -> Result<(), Self::Error> {
+            record(&self.log, Event::CloseUnbooted)
+        }
+        fn cancel_unbooted(&mut self) -> Result<(), Self::Error> {
+            record(&self.log, Event::CancelShared)
         }
     }
 
@@ -432,6 +448,7 @@ mod bound {
             Event::Start(B, StartupStage::Retain),
             Event::Start(A, StartupStage::Connect),
             Event::Start(B, StartupStage::Connect),
+            Event::Activate,
             Event::Start(A, StartupStage::Boot),
             Event::Start(B, StartupStage::Boot),
         ];
@@ -447,6 +464,7 @@ mod bound {
                     reason: "injected",
                 },
                 Event::RetainShared => StartupFailure::Shared("injected"),
+                Event::Activate => StartupFailure::Activate("injected"),
                 _ => return Err("not a startup event".into()),
             };
             assert_eq!(err, Some(expected_error));
@@ -459,14 +477,24 @@ mod bound {
                 owner.start_once(&Admission::new()),
                 Err(StartupFailure::Consumed)
             );
-            while check(owner.advance())?.is_some() {}
-            assert_eq!(owner.phase(), Phase::Retired);
+            let preboot = !matches!(failing, Event::Start(_, StartupStage::Boot));
+            assert_eq!(check(owner.cancel_unbooted())?, preboot);
+            if preboot {
+                let rollback = if index < 2 { &[][..] } else { &ROLLBACK[..] };
+                assert_eq!(&log.borrow().events[index..], rollback);
+                assert!(owner.is_private());
+                assert_eq!(owner.phase(), Phase::Shutdown(Shutdown::CloseAdmission));
+            } else {
+                while check(owner.advance())?.is_some() {}
+                assert_eq!(owner.phase(), Phase::Retired);
+            }
         }
         let log = Log::default();
         let mut owner = group(inv, &log)?;
         check(owner.start_once(&Admission::new()))?;
         assert_eq!(log.borrow().events, expected);
         assert!(!owner.is_private());
+        assert!(!check(owner.cancel_unbooted())?);
         assert_eq!(
             owner.start_once(&Admission::new()),
             Err(StartupFailure::Consumed)
@@ -493,6 +521,7 @@ mod bound {
             Event::Start(B, StartupStage::Retain),
             Event::Start(A, StartupStage::Connect),
             Event::Start(B, StartupStage::Connect),
+            Event::Activate,
             Event::Start(A, StartupStage::Boot),
             Event::Start(B, StartupStage::Boot),
         ];
@@ -512,8 +541,17 @@ mod bound {
             );
             assert!(admission.drained());
             assert_eq!(owner.start_once(&admission), Err(StartupFailure::Consumed));
-            while check(owner.advance())?.is_some() {}
-            assert_eq!(owner.phase(), Phase::Retired);
+            let preboot = !matches!(event, Event::Activate | Event::Start(_, StartupStage::Boot));
+            assert_eq!(check(owner.cancel_unbooted())?, preboot);
+            if preboot {
+                let rollback = if index < 2 { &[][..] } else { &ROLLBACK[..] };
+                assert_eq!(&log.borrow().events[index + 1..], rollback);
+                assert!(owner.is_private());
+                assert_eq!(owner.phase(), Phase::Shutdown(Shutdown::CloseAdmission));
+            } else {
+                while check(owner.advance())?.is_some() {}
+                assert_eq!(owner.phase(), Phase::Retired);
+            }
         }
         let admission = Admission::new();
         admission.close();
@@ -526,6 +564,47 @@ mod bound {
         assert_eq!(log.borrow().events, []);
         assert!(owner.is_private());
         assert!(admission.drained());
+        Ok(())
+    }
+
+    const ROLLBACK: [Event; 4] = [
+        Event::CloseUnbooted,
+        Event::CancelDevice(A),
+        Event::CancelDevice(B),
+        Event::CancelShared,
+    ];
+
+    #[test]
+    fn preboot_rollback_failure_retains_the_original_group_until_retry() -> Result<(), String> {
+        let inv = check(inventory(A, B))?;
+        for (index, failing) in ROLLBACK.iter().copied().enumerate() {
+            let log = Log::default();
+            let mut owner = group(inv, &log)?;
+            log.borrow_mut().fail = Some(Event::Start(B, StartupStage::Connect));
+            assert!(owner.start_once(&Admission::new()).is_err());
+            log.borrow_mut().events.clear();
+            log.borrow_mut().fail = Some(failing);
+            assert_eq!(
+                owner.cancel_unbooted(),
+                Err(OwnedError::Backend("injected"))
+            );
+            assert_eq!(log.borrow().events, ROLLBACK[..index]);
+            assert!(!owner.is_private());
+            assert_eq!(
+                owner.start_once(&Admission::new()),
+                Err(StartupFailure::Consumed)
+            );
+            assert_eq!(owner.phase(), Phase::Shutdown(Shutdown::CloseAdmission));
+
+            log.borrow_mut().events.clear();
+            assert!(check(owner.cancel_unbooted())?);
+            assert!(owner.is_private());
+            assert_eq!(log.borrow().events, ROLLBACK);
+            assert!(check(owner.cancel_unbooted())?);
+            assert_eq!(log.borrow().events, ROLLBACK);
+            let mut owner = Some(owner);
+            assert_eq!(Group::restart(&mut owner).err(), Some(Error::NotRetired));
+        }
         Ok(())
     }
 

@@ -655,6 +655,13 @@ pub trait StartupDevice: DeviceOps {
     /// # Errors
     /// Firmware start failed or has uncertain effects.
     fn boot_firmware(&mut self) -> Result<(), Self::Error>;
+    /// Cancel only the original preboot registrations, after the shared
+    /// firmware ingress gate has permanently closed without ever opening.
+    /// No physical fence or DMA retirement proof is issued by this path.
+    /// The operation must be retry-safe, even after partial retention.
+    /// # Errors
+    /// Original callback join or private-resource rollback failed.
+    fn cancel_unbooted(&mut self) -> Result<(), Self::Error>;
 }
 
 /// Shared resource transition before any physical member is exposed.
@@ -663,6 +670,21 @@ pub trait StartupShared: SharedOps {
     /// # Errors
     /// The group cannot enter the exposed state.
     fn retain(&mut self) -> Result<(), Self::Error>;
+    /// Open firmware ingress for the entire original group immediately
+    /// before the first physical boot. A successful call is irreversible.
+    /// # Errors
+    /// Gate could not be opened; an error must leave ingress unopened.
+    fn activate_firmware(&mut self) -> Result<(), Self::Error>;
+    /// Permanently close the original preboot gate. A backend must reject
+    /// this path if firmware ingress ever opened.
+    /// # Errors
+    /// Firmware admission was opened or closure failed.
+    fn close_unbooted(&mut self) -> Result<(), Self::Error>;
+    /// Verify that all original preboot registrations have joined, without
+    /// issuing a physical fence. Private upper owners may then drop normally.
+    /// # Errors
+    /// Original registration or exposure remains.
+    fn cancel_unbooted(&mut self) -> Result<(), Self::Error>;
 }
 
 /// First failed startup barrier. A failed attempt can only recover.
@@ -675,6 +697,8 @@ pub enum StartupFailure<E> {
     Admission(AdmissionError),
     /// Shared resource retention failed.
     Shared(E),
+    /// The original firmware ingress gate could not be opened.
+    Activate(E),
     /// Exact member and stage that failed.
     Device {
         /// Original physical boot.
@@ -760,6 +784,7 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> Ops for BoundOps<D, G> {
 enum Startup {
     PrivateReady,
     PrivateConsumed,
+    RetainedUnbooted,
     Retained,
 }
 
@@ -814,12 +839,15 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
         self.recovery.phase()
     }
 
-    /// No retention or recovery operation has been attempted. Private
-    /// preflight may fail without publishing any external owner. Even
-    /// a failed retention must keep the original recovery owner.
+    /// No retention was attempted, or all preboot registrations have
+    /// been cancelled successfully. A failed retention or rollback must
+    /// keep the original recovery owner.
     #[must_use = "discard only a provably private group"]
     pub const fn is_private(&self) -> bool {
-        !matches!(self.startup, Startup::Retained)
+        matches!(
+            self.startup,
+            Startup::PrivateReady | Startup::PrivateConsumed
+        )
     }
 
     /// Advance the original bound backend exactly one step.
@@ -851,6 +879,36 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
 }
 
 impl<D: StartupDevice, G: StartupShared<Error = D::Error>> OwnedRecovery<D, G> {
+    /// Cancel a startup that never attempted to open firmware ingress.
+    /// The shared gate closes before joining any member; a failed step
+    /// retains the original group for retry. This is not a DMA fence and
+    /// does not advance the physical recovery cursor.
+    /// # Errors
+    /// Original preboot closure, join or rollback failed.
+    pub fn cancel_unbooted(&mut self) -> Result<bool, OwnedError<D::Error>> {
+        match self.startup {
+            Startup::PrivateReady | Startup::PrivateConsumed => {
+                self.startup = Startup::PrivateConsumed;
+                return Ok(true);
+            }
+            Startup::Retained => return Ok(false),
+            Startup::RetainedUnbooted => (),
+        }
+        self.ops
+            .shared
+            .close_unbooted()
+            .map_err(OwnedError::Backend)?;
+        for device in self.ops.devices.iter_mut().flatten() {
+            device.cancel_unbooted().map_err(OwnedError::Backend)?;
+        }
+        self.ops
+            .shared
+            .cancel_unbooted()
+            .map_err(OwnedError::Backend)?;
+        self.startup = Startup::PrivateConsumed;
+        Ok(true)
+    }
+
     /// Start the complete original group exactly once. Every stage covers
     /// every member before the next stage begins. The group already owns
     /// recovery, so even a failed partial startup retains the exact backend.
@@ -876,8 +934,16 @@ impl<D: StartupDevice, G: StartupShared<Error = D::Error>> OwnedRecovery<D, G> {
         ] {
             if stage == StartupStage::Retain {
                 let _activity = admission.enter().map_err(StartupFailure::Admission)?;
-                self.startup = Startup::Retained;
+                self.startup = Startup::RetainedUnbooted;
                 self.ops.shared.retain().map_err(StartupFailure::Shared)?;
+            }
+            if stage == StartupStage::Boot {
+                let _activity = admission.enter().map_err(StartupFailure::Admission)?;
+                self.ops
+                    .shared
+                    .activate_firmware()
+                    .map_err(StartupFailure::Activate)?;
+                self.startup = Startup::Retained;
             }
             for device in self.ops.devices.iter_mut().flatten() {
                 let _activity = admission.enter().map_err(StartupFailure::Admission)?;
