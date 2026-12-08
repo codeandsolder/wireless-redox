@@ -1221,3 +1221,31 @@ Both normal stock unbind/rebind cycles restored original AP and
 wireless configuration within 15 s, same boot, all remoteprocs running.
 Lease released. This qualifies AHB host CE request/ack, not the
 hybrid writes, WBM/REO/TCL drain, or held group interconnect fence.
+
+### Combined physical host CE halt (2026-12-08)
+
+The hybrid stock HIF omits synchronous RX replenish timer retirement.
+The exact stock timer is at ab+0x2098, with original callback
+.text+0x415a8 (verified against timer initialization and core-free
+callsites). The explicit both-halt experiment closes this original
+timer with timer_shutdown_sync in process context after AP shutdown,
+under the original device lock; verifies null callback and no pending
+timer, and requires complete original unbind/reprobe during recovery.
+No timer or halt write is performed in observe mode.
+
+Observer SHA256 85bd9cc798daaaf3f074eaea56762a58b5659f338191b20513e7b403ab9fc7b9;
+ABI receipt wave7-fence-354-20261208-ce-both-abi.
+Physical receipt wave7-fence-354-20261208-ce-both-halt/cycle.txt,
+SHA256 e442e74d224123673c758a6728fd24125eca31193ce230d835b90b824875d9a7.
+Both original OFF transactions verified from actual successful wire
+responses and decoded completion. AHB txn 38, ack after 2967958 ns;
+host inventory/write/ack elapsed 42291 ns. Hybrid txn 52, ack after
+2884625 ns; original replenish timer closed, host elapsed 149166 ns.
+Both chips CE0/3/4 source 0->0xc and CE1/2/5/9 destination 0->3;
+all complementary firmware acknowledgements preserved, CE7/10/11
+remain unconfigured. All fourteen host directions acknowledged.
+12901 trace entries, no drops/overruns. Original AP/config restored
+in 14.2 s, same boot; config SHA256 unchanged. Lease released.
+This qualifies both powered CE halt handshakes, not a held group DMA
+fence: stock teardown still frees one member before OFF on its peer,
+and WBM/REO/TCL/interconnect drain is not established by CE ACKs.
