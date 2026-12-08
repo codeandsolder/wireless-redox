@@ -8,7 +8,10 @@
 use crate::wmi_regulatory::{
     ClientClass, Event, Modulation, PowerClass, Rule, RuleSet, ScanChannel,
 };
+use wireless_cfg80211::regulatory as rf;
 use wireless_ieee80211::channel::Band;
+
+pub mod native;
 
 const DISABLED: u16 = 1;
 const NO_IR: u16 = 1 << 1;
@@ -77,17 +80,40 @@ impl Policy {
     /// No coverage or prohibited width means no authorization.
     #[must_use = "intersect firmware limits with the original host and board request"]
     pub fn limits(self, event: Event<'_>, band: Band, center: u32, width: u16) -> Option<Limits> {
+        let psd_increment = match width {
+            20 => 1300,
+            40 => 1600,
+            80 => 1900,
+            160 => 2200,
+            320 => 2500,
+            _ => return None,
+        };
+        let raw = self.resolve(event, band, center, width)?;
+        Some(Limits {
+            power_half_dbm: i16::try_from(
+                raw.ceilings
+                    .eirp_ceiling(psd_increment)
+                    .ok()?
+                    .div_euclid(50),
+            )
+            .ok()?,
+            antenna_half_dbi: u16::try_from(raw.ceilings.antenna_gain_mbi?.div_euclid(50)).ok()?,
+            access: raw.access,
+            modulation: raw.modulation,
+            eht: raw.eht,
+        })
+    }
+
+    /// Keep the original raw power constraints separate from their
+    /// legacy nominal-bandwidth projection. Native scan candidates use
+    /// actual waveform gain/spreading instead of nominal PSD credit.
+    fn resolve(self, event: Event<'_>, band: Band, center: u32, width: u16) -> Option<RawLimits> {
         let set = self.set(band)?;
         let [min, max] = event.bandwidth(set);
         let width_u32 = u32::from(width);
-        let psd_increment = match width {
-            20 => 26,
-            40 => 32,
-            80 => 38,
-            160 => 44,
-            320 => 50,
-            _ => return None,
-        };
+        if !matches!(width, 20 | 40 | 80 | 160 | 320) {
+            return None;
+        }
         if event.status() != 0
             || width_u32 < min
             || width_u32 > max
@@ -115,21 +141,20 @@ impl Policy {
             }
         }
         let mut flags = 0;
-        let mut power = i16::MAX;
-        let mut gain = u16::MAX;
+        let mut ceilings = rf::Limits::default();
         for rule in event
             .rules(set)
             .filter(|rule| u32::from(rule.start_mhz) < end && u32::from(rule.end_mhz) > start)
         {
             flags |= rule.flags;
-            power = power.min(i16::from(rule.power) * 2);
-            gain = gain.min(u16::from(rule.antenna_gain) * 2);
-            if let Some(psd) = rule.psd_eirp {
-                // Reference passes the firmware PSD word to an s8 dBm/MHz
-                // field. Convert to half-dBm and floor 10log10(width).
-                let psd = i8::from_le_bytes([psd.to_le_bytes()[0]]);
-                power = power.min(i16::from(psd) * 2 + psd_increment);
-            }
+            ceilings = ceilings.intersection(rf::Limits {
+                eirp_mbm: Some(i32::from(rule.power) * 100),
+                antenna_gain_mbi: Some(i32::from(rule.antenna_gain) * 100),
+                psd_mbm_mhz: rule
+                    .psd_eirp
+                    .map(|word| i32::from(i8::from_le_bytes([word.to_le_bytes()[0]])) * 100),
+                conducted_mbm: None,
+            });
         }
         if flags & (DISABLED | NO_20) != 0
             || width > 20 && flags & NO_HT40 != 0
@@ -158,9 +183,8 @@ impl Policy {
         }
         let radar = flags & RADAR != 0;
         let indoor = flags & INDOOR != 0;
-        Some(Limits {
-            power_half_dbm: power,
-            antenna_half_dbi: gain,
+        Some(RawLimits {
+            ceilings,
             access: match (
                 flags & NO_IR != 0 || (indoor && self.environment != Environment::Indoor),
                 radar,
@@ -194,6 +218,13 @@ impl Policy {
         }
         Some(channel)
     }
+}
+
+struct RawLimits {
+    ceilings: rf::Limits,
+    access: Access,
+    modulation: Modulation,
+    eht: bool,
 }
 
 fn covers(rule: Rule, start: u32, end: u32) -> bool {
