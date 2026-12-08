@@ -452,6 +452,10 @@ mod bound {
             assert_eq!(err, Some(expected_error));
             assert_eq!(log.borrow().events, expected[..index]);
             assert_eq!(
+                owner.is_private(),
+                matches!(failing, Event::Start(_, StartupStage::Preflight))
+            );
+            assert_eq!(
                 owner.start_once(&Admission::new()),
                 Err(StartupFailure::Consumed)
             );
@@ -462,12 +466,15 @@ mod bound {
         let mut owner = group(inv, &log)?;
         check(owner.start_once(&Admission::new()))?;
         assert_eq!(log.borrow().events, expected);
+        assert!(!owner.is_private());
         assert_eq!(
             owner.start_once(&Admission::new()),
             Err(StartupFailure::Consumed)
         );
         let mut never_started = group(inv, &log)?;
+        assert!(never_started.is_private());
         let _ = check(never_started.advance())?;
+        assert!(!never_started.is_private());
         assert_eq!(
             never_started.start_once(&Admission::new()),
             Err(StartupFailure::Consumed)
@@ -499,6 +506,10 @@ mod bound {
                 Err(StartupFailure::Admission(AdmissionError::Closed))
             );
             assert_eq!(log.borrow().events, expected[..=index]);
+            assert_eq!(
+                owner.is_private(),
+                matches!(event, Event::Start(_, StartupStage::Preflight))
+            );
             assert!(admission.drained());
             assert_eq!(owner.start_once(&admission), Err(StartupFailure::Consumed));
             while check(owner.advance())?.is_some() {}
@@ -513,6 +524,7 @@ mod bound {
             Err(StartupFailure::Admission(AdmissionError::Closed))
         );
         assert_eq!(log.borrow().events, []);
+        assert!(owner.is_private());
         assert!(admission.drained());
         Ok(())
     }

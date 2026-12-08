@@ -756,13 +756,20 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> Ops for BoundOps<D, G> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Startup {
+    PrivateReady,
+    PrivateConsumed,
+    Retained,
+}
+
 /// Recovery owner that retains the actual device and shared resources.
 ///
 /// The group cannot dispatch a barrier to a different backend on retry.
 /// All constructors preflight the inventory before transferring any owner.
 #[derive(Debug)]
 pub struct OwnedRecovery<D, G> {
-    startup_available: bool,
+    startup: Startup,
     recovery: Recovery,
     ops: BoundOps<D, G>,
 }
@@ -790,7 +797,7 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
         let shared = shared.take().ok_or(OwnedError::Inventory)?;
         Ok(Self {
             recovery: Recovery::new(inventory),
-            startup_available: true,
+            startup: Startup::PrivateReady,
             ops: BoundOps {
                 devices,
                 shared,
@@ -807,11 +814,19 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
         self.recovery.phase()
     }
 
+    /// No retention or recovery operation has been attempted. Private
+    /// preflight may fail without publishing any external owner. Even
+    /// a failed retention must keep the original recovery owner.
+    #[must_use = "discard only a provably private group"]
+    pub const fn is_private(&self) -> bool {
+        !matches!(self.startup, Startup::Retained)
+    }
+
     /// Advance the original bound backend exactly one step.
     /// # Errors
     /// Retains all original owners and the failed barrier cursor.
     pub fn advance(&mut self) -> Result<Option<Progress>, Failure<OwnedError<D::Error>>> {
-        self.startup_available = false;
+        self.startup = Startup::Retained;
         self.recovery.advance(&mut self.ops)
     }
 
@@ -849,10 +864,10 @@ impl<D: StartupDevice, G: StartupShared<Error = D::Error>> OwnedRecovery<D, G> {
     /// # Errors
     /// Consumed attempt, closed admission or the first failing startup action.
     pub fn start_once(&mut self, admission: &Admission) -> Result<(), StartupFailure<D::Error>> {
-        if !self.startup_available {
+        if self.startup != Startup::PrivateReady {
             return Err(StartupFailure::Consumed);
         }
-        self.startup_available = false;
+        self.startup = Startup::PrivateConsumed;
         for stage in [
             StartupStage::Preflight,
             StartupStage::Retain,
@@ -861,6 +876,7 @@ impl<D: StartupDevice, G: StartupShared<Error = D::Error>> OwnedRecovery<D, G> {
         ] {
             if stage == StartupStage::Retain {
                 let _activity = admission.enter().map_err(StartupFailure::Admission)?;
+                self.startup = Startup::Retained;
                 self.ops.shared.retain().map_err(StartupFailure::Shared)?;
             }
             for device in self.ops.devices.iter_mut().flatten() {
