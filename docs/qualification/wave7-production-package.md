@@ -11,7 +11,7 @@ contains exactly `wireless_ath12k_native separate\n`. The diagnostic
 package is not the physical module and must never install this marker.
 
 The external OpenWrt implementation is checkpointed at
-[47a46f534950df6e37c6a2b60f54d97b84a7acc0](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/47a46f534950df6e37c6a2b60f54d97b84a7acc0)
+[18ceca8b069ea7b728c52868f9eb5579f9ce6ba5](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/18ceca8b069ea7b728c52868f9eb5579f9ce6ba5)
 on `wave7-native-production-20261207-8e61`, based on OpenWrt main
 `6d5c19f7836a82e78499b86e4b60df4f287b8503`. It adds an opt-in
 `acer_wave7_native` image and production-only package, preserves stock
@@ -457,7 +457,7 @@ extra/missing/symlinked module entries, changed database or signature,
 all three raw higher-priority lookup directories and unbootable image
 payload shapes before any explicit module insertion. ShellCheck ash
 and sh pass. OpenWrt production checkpoint
-47a46f534950df6e37c6a2b60f54d97b84a7acc0.
+18ceca8b069ea7b728c52868f9eb5579f9ce6ba5.
 
 ## Dynamic runtime provider closure (2026-12-08)
 
@@ -487,3 +487,40 @@ The full focused suite passed 115 cases and ten real profile cases.
 A subsequent actual-ELF check also confirms early provider failure
 propagates even when the caller uses a conditional shell invocation.
 ShellCheck passes. No new target build or physical radio mutation.
+
+## Native pre-service payload qualification (2026-12-08)
+
+The delayed native insertion was too late to guard normal procd
+autoload from stale UBIFS modules. Native selection is now latched
+from the original immutable marker before pivot in the 05 watchdog.
+The 81 preinit hook runs after complete 80 mount_root/config restore
+and before 82 config generation, with a matching initramfs hook
+registration. It checks the correct root, complete module closure,
+regulatory pair, and no competing autoload. It does not depend on
+physical remoteproc registration or firmware readiness at that early
+stage. The delayed native worker waits for the volatile receipt,
+rechecks the payload and verifies actual physical offline identities
+and RF firmware before one-shot insertion. No stock acceptance on
+lost lower marker or failed native mount; independent 120-second
+hard watchdog remains armed. Root validation and bootfail commit use
+the effective last root= argument, consistent with policy selection.
+
+The common OpenWrt native image guard verifies byte identity of
+the four boot-owner scripts (helper, 05 watchdog, 81 payload hook,
+late failsafe); removed duplicate comparison from the wireless gate,
+which invokes this common guard. Actual hook runner order tests and
+expanded native boot/image tests pass. Missing, stale or symlinked
+boot-owner files rejected. Physical providers can register later;
+tests prove early gate passes without remoteproc class, while
+insertion gate rejects it. Correct stock path remains unaffected.
+The full existing OpenWrt host harness passed on the production branch.
+
+Read-only hardware lease at 09:51 Warsaw, same original stock boot:
+effective /dev/ubiblock0_2, /rom SquashFS 254:0, /overlay dedicated
+ubi1:openwrt_data UBIFS. Real target BusyBox NAND predicate passed.
+No hardware writes; lease released.
+
+Independent OpenWrt PR #49 contains the common native boot and RF
+staging tooling, leaving the actual driver package and native image
+profile on the gated development branch. Exact shared RF stage
+regression uses private firmware inputs and actual donor files.
