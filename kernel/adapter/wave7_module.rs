@@ -409,8 +409,16 @@ where
         + 'static,
     F::Work: Execute<Completion = F::Completion>,
 {
-    pub(crate) fn register(global: G, capacity: production_core::Capacities) -> Result<Self> {
-        let registration = Registration::register(global, capacity)?;
+    /// Initialize the one global control owner with the authenticated world
+    /// domain before publishing the native family. The owner retains this
+    /// database for later country changes through its radio revocation gate.
+    pub(crate) fn register(
+        global: impl FnOnce(super::regdb::Verified, super::regdb::Domain) -> Result<G>,
+        capacity: production_core::Capacities,
+    ) -> Result<Self> {
+        let database = super::regdb::Verified::load()?;
+        let world = database.country(*b"00")?;
+        let registration = Registration::register(global(database, world)?, capacity)?;
         let notifier = Arc::new(native_netdev::Notifier::register()?, GFP_KERNEL)?;
         Ok(Self {
             registration,
@@ -591,7 +599,7 @@ where
     /// The frontend must retain the real qualified physical fence.
     pub(crate) unsafe fn register(
         module: &'static ThisModule,
-        global: G,
+        global: impl FnOnce(super::regdb::Verified, super::regdb::Domain) -> Result<G>,
         capacity: production_core::Capacities,
         slot: impl FnOnce(&Family<F, G>) -> Result<S>,
     ) -> Result<Self> {
