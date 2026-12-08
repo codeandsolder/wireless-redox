@@ -11,7 +11,7 @@ contains exactly `wireless_ath12k_native separate\n`. The diagnostic
 package is not the physical module and must never install this marker.
 
 The external OpenWrt implementation is checkpointed at
-[e54d53b5085d6abfe2a34bdec1384457767339e6](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/e54d53b5085d6abfe2a34bdec1384457767339e6)
+[a0603f812350cc15e284498e6cb33a8612992b4e](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/a0603f812350cc15e284498e6cb33a8612992b4e)
 on `wave7-native-production-20261207-8e61`, based on OpenWrt main
 `3ab0d21f1369688c2728f5163740535be4250750`. It adds an opt-in
 `acer_wave7_native` image and production-only package, preserves stock
@@ -50,7 +50,7 @@ Invoke from the wireless-redox worktree:
 ```sh
 scripts/target-kbuild-qualification.sh wave7-production-package \
     "$OPENWRT" "$KERNEL" "$PRODUCTION_APK" "$WPAD_APK" "$COMMON_APK" \
-    "$REBUILT_APK" "$NAND_SYSUPGRADE" "$SOURCE_ARCHIVE" "$SOURCE_REV" \
+    "$REBUILT_APK" "$NAND_SYSUPGRADE" "$RAM_FIT" "$SOURCE_ARCHIVE" "$SOURCE_REV" \
     wireless_ath12k_native separate "$SCRATCH"
 ```
 
@@ -61,8 +61,15 @@ this archive identity. The production gate extracts the emitted NAND
 sysupgrade artifact with OpenWrt host tools, checks the exact board metadata,
 FIT CRC32/SHA1, decompressed normal-build kernel and DTB, NAND boot
 arguments and SquashFS root revision. A staged root cannot substitute for
-that image. Both FIT pipelines guard the assembled root; separate emitted
-RAM artifact and hardware boot qualification remain outstanding.
+that image. Both FIT pipelines guard the assembled root. The emitted
+RAM FIT must match the independently built kernel binary and RAM DTB,
+FIT hashes and exact zero padding. The verifier derives the compressed
+initramfs boundaries from the real linked Kbuild ELF, reproduces the
+flat binary, then compares the actual newc archive to the attested NAND
+root: every regular file, symlink, directory, permission and root owner,
+plus exactly the declared RAM init script and device nodes. Retain the
+normal and initramfs Kbuild outputs (including vmlinux-initramfs.debug)
+through qualification. Physical native NAND and RAM boot remain outstanding.
 
 The acceptance gate uses the actual generated config and package inventory,
 kernel Module.symvers and in-tree module vermagic, immutable source commit
@@ -155,7 +162,24 @@ SquashFS is
 This is extraction regression evidence, not a native production image.
 See the external `scripts/wave7/host/tests/test-wave7-sysupgrade-extraction.sh`.
 
-The wireless-side focused gate exercises 83 cases (all passed on
+Real paired RAM/NAND regression passed using the 2026-11-19
+prod-integrated-0fbc2cc77b stock images. Embedded LZMA archive offset
+0xeceb64, length 12464784, compressed SHA-256
+fab28d8be81f604d51295094ece10ed0fdb36e0642c9dc0dba40387c2dcdde5b.
+The kernel's actual size word agreed with the stream boundary. The
+historical debug ELF was removed; the regression constructs only a
+symbol fixture from the real binary and recorded boundaries.
+Separately, a real 6.18.64 diagnostic ARM64 Kbuild ELF and GNU
+OpenWrt objcopy flat binary matched LLVM objcopy exactly; the actual
+symbol range extracted the kernel's own 512-byte initramfs witness.
+Production uses the independently built actual debug ELF, not the
+historical test fixture. Real paired images matched 1,046 shared
+entries and ten exact RAM-specific entries; thirteen negative RAM
+cases and all six previous NAND rejection cases passed. Root
+ownership and CPIO parent ordering are checked. See the external
+`scripts/wave7/host/tests/test-wave7-ram-fit.sh`.
+
+The wireless-side focused gate exercises 84 cases (all passed on
 2026-12-08; the eight real Kconfig scenarios passed again):
 
 ```sh
@@ -173,7 +197,7 @@ the actual prepared ARM64 Wave7 kernel. These tests are acceptance
 predicate regressions, not a production image result.
 
 After #355 publication, reconcile the external branch with current main,
-repin and validate the actual production APK and assembled image, merge
+repin and validate the actual production APK and emitted NAND/RAM images, merge
 the external protected PR only after its tests, then publish #272 through
 the sole campaign validator with the real focused qualification command.
 See [#272](https://github.com/codeandsolder/wireless-redox/issues/272),

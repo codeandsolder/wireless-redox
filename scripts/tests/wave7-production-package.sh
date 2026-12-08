@@ -48,7 +48,7 @@ pass selected_profile "$work/native.config" "$pkg"
 reject diagnostic-only selected_profile "$test_config" "$pkg"
 sed '/^CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native=y$/d' "$work/native.config" > "$work/bad.config"
 reject missing-native-profile selected_profile "$work/bad.config" "$pkg"
-for symbol in CONFIG_TARGET_MULTI_PROFILE CONFIG_TARGET_PER_DEVICE_ROOTFS CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7; do
+for symbol in CONFIG_TARGET_MULTI_PROFILE CONFIG_TARGET_PER_DEVICE_ROOTFS CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7; do
     cp "$work/native.config" "$work/bad.config"
     printf '%s=y\n' "$symbol" >> "$work/bad.config"
     reject "$symbol" selected_profile "$work/bad.config" "$pkg"
