@@ -53,7 +53,7 @@ for symbol in CONFIG_TARGET_MULTI_PROFILE CONFIG_TARGET_PER_DEVICE_ROOTFS CONFIG
     printf '%s=y\n' "$symbol" >> "$work/bad.config"
     reject "$symbol" selected_profile "$work/bad.config" "$pkg"
 done
-for required in TARGET_ROOTFS_SQUASHFS TARGET_ROOTFS_INITRAMFS TARGET_INITRAMFS_COMPRESSION_LZMA; do
+for required in TARGET_ROOTFS_SQUASHFS TARGET_ROOTFS_INITRAMFS TARGET_INITRAMFS_COMPRESSION_LZMA SIGNED_PACKAGES SIGNATURE_CHECK SIGN_EACH_PACKAGE; do
     sed "/^CONFIG_$required=y$/d" "$work/native.config" > "$work/bad.config"
     reject "missing $required" selected_profile "$work/bad.config" "$pkg"
 done
