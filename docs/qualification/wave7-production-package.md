@@ -11,7 +11,7 @@ contains exactly `wireless_ath12k_native separate\n`. The diagnostic
 package is not the physical module and must never install this marker.
 
 The external OpenWrt implementation is checkpointed at
-[a0603f812350cc15e284498e6cb33a8612992b4e](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/a0603f812350cc15e284498e6cb33a8612992b4e)
+[e2b18a7bf3f302feb05552c80aa97c10c6d4b607](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/e2b18a7bf3f302feb05552c80aa97c10c6d4b607)
 on `wave7-native-production-20261207-8e61`, based on OpenWrt main
 `3ab0d21f1369688c2728f5163740535be4250750`. It adds an opt-in
 `acer_wave7_native` image and production-only package, preserves stock
@@ -27,6 +27,17 @@ The native package requires QRTR SMD/MHI and CMAC. The latter is modular
 in the real 6.18.64 kernel; dynamic `cmac(aes)` allocation would otherwise
 fail despite a successful modpost. CCM/GCM and AES/ARC4 library support
 are built in; the recipe and artifact verifier check their prerequisites.
+
+The external RF path is an explicit 5/6 GHz Kconfig choice.
+5 GHz uses board ID 0x53 and GPIO49 high/GPIO50 low; 6 GHz uses
+0x91 and the inverse state. Both native DTBs and the firmware source
+manifest are selected together. Only the two external board/calibration
+pins change. The APK contains both exact complete manifests independent
+of band. The preinit startup owner checks the live firmware against
+immutable selected pins and rejects higher-priority loader paths before
+modprobe. The emitted image gate checks both DTBs and the APK/installed
+manifest contents. The existing stock MLO configuration is not
+automatically reused for the initial separate-wiphy driver.
 
 **Publication gate:** the external checkpoint still carries the old
 diagnostic source pin (intentionally fails the production Kbuild gate).
@@ -125,8 +136,17 @@ owner before another physical operation; no SSH configuration was changed.
 At 01:49 Warsaw a fresh exclusive lease confirmed vendor fallback using
 the already pinned vendor SSH identity: Acer T7c 19.07-SNAPSHOT
 r6-43ef078dc, release 1.01.000067, Linux 5.4.213. The lease was released
-without writes; #354 hardware owner notified. No native physical test
-is claimed.
+without writes; #354 hardware owner notified. On 2026-12-08, #354
+restored and persistently approved the exact stock image; a new leased
+read-only test on boot a0a58c7e-3367-47f1-b2ce-6817babc4ff1 confirmed
+board ID 0x91, 6 GHz channel 5/EHT160, 2.4 GHz channel 1/EHT20.
+The apparent default-manifest mismatch was precisely the two expected
+6 GHz external board/calibration files. All 46 hashes and file names
+match the 6 GHz manifest in both immutable /rom and live /lib roots.
+The new firmware guard ran on the physical device with real BusyBox
+and sysfs, no custom or higher-priority loader path, result
+REAL_WAVE7_FIRMWARE_BOOT_GUARD_PASS. Leases released, no device writes.
+No native physical test is claimed.
 
 ## Focused regression receipt
 
@@ -135,7 +155,8 @@ existing qualified real diagnostic package and kernel on Acer (read-only).
 The OpenWrt branch generated eight Kconfig cases: stock, diagnostic,
 production, two legacy/native conflicts, stock with explicit native
 package, and production with diagnostic requested as m or y.
-All passed. The existing native boot-policy regression plus structural
+All passed, plus native 6 GHz selection and rejected stock 6 GHz
+request (ten scenarios total). The existing native boot-policy regression plus structural
 image-root positive and rejection fixtures passed. Actual #313 diagnostic
 APK and wpad/common preflight passed again, including all eight compiled
 feature queries. Actual APK installed-version matching was checked using
@@ -178,6 +199,17 @@ entries and ten exact RAM-specific entries; thirteen negative RAM
 cases and all six previous NAND rejection cases passed. Root
 ownership and CPIO parent ordering are checked. See the external
 `scripts/wave7/host/tests/test-wave7-ram-fit.sh`.
+
+The original and both native RF NAND/RAM DTB pairs compiled
+using the prepared ARM64 CPP and kernel DT compiler; both native pairs
+matched the existing exact RF transition inventory. Both resolved
+native profiles staged actual pinned vendor/donor firmware, passed the
+actual image recipe and rejected cross-band recipe invocation. The
+real package install recipe generated both exact complete manifests.
+Corrupted and symlinked donors were rejected before changing the valid
+staging tree. The 25-transition RF matrix, supervisor contrast and
+upgrade identity regressions passed. Physical 6 GHz guard passed as
+above. See OpenWrt native-wireless-production.md for exact staging.
 
 The wireless-side focused gate exercises 84 cases (all passed on
 2026-12-08; the eight real Kconfig scenarios passed again):
