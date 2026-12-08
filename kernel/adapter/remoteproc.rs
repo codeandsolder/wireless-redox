@@ -70,7 +70,7 @@ impl Drop for Handle {
 }
 
 impl Handle {
-    fn inspect(&mut self, root: bool) -> Result<Snapshot> {
+    fn inspect(&self, root: bool) -> Result<Snapshot> {
         let mut references = 0;
         let mut state = 0;
         // SAFETY: the retained child handle and both output locations are live.
@@ -328,7 +328,7 @@ impl UserPd {
     /// Check the original powered epoch before accessing a powered
     /// peripheral register. The caller serializes the whole observation
     /// against firmware stop/restart; a snapshot alone is not a power lock.
-    pub(super) fn verify_powered(&mut self) -> Result {
+    pub(super) fn verify_powered(&self) -> Result {
         if self.power.phase() != Phase::Held {
             return Err(EBUSY);
         }

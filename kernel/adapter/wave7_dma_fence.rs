@@ -176,6 +176,7 @@ mod linux {
     use kernel::prelude::*;
     use wireless_ath12k::{
         ce_hw::{Chip, observation},
+        firmware_boot::Off,
         qrtr::Instance,
         transport::BootIdentity,
     };
@@ -214,8 +215,19 @@ mod linux {
     /// any DMA allocation.
     pub(crate) fn observe_powered_ce(
         owner: &Owner,
-        firmware: &mut UserPd,
+        firmware: &UserPd,
     ) -> Result<observation::Observation> {
+        validate_powered_member(owner, firmware)?;
+        firmware.verify_powered()?;
+        let observed = owner.with(|armed| armed.fixed_mapping()?.observe_ce())?;
+        firmware.verify_powered()?;
+        if observed.boot() != owner.boot() || observed.chip() != owner.chip() {
+            return Err(EINVAL);
+        }
+        Ok(observed)
+    }
+
+    fn validate_powered_member(owner: &Owner, firmware: &UserPd) -> Result {
         let chip = owner.chip();
         let pd = match chip {
             Chip::Ipq5332 => 1,
@@ -226,11 +238,25 @@ mod linux {
         {
             return Err(EINVAL);
         }
+        Ok(())
+    }
 
+    /// Halt the host CE directions while the original firmware remains
+    /// powered, after its correlated OFF acknowledgement and all producer
+    /// joins. The group owner still owes the independent interconnect fence.
+    pub(crate) fn halt_powered_ce(
+        owner: &Owner,
+        firmware: &UserPd,
+        off: Off,
+    ) -> Result<observation::Observation> {
+        validate_powered_member(owner, firmware)?;
+        if off.identity().boot != owner.boot() || off.chip() != owner.chip() {
+            return Err(EINVAL);
+        }
         firmware.verify_powered()?;
-        let observed = owner.with(|armed| armed.fixed_mapping()?.observe_ce())?;
+        let observed = owner.with(|armed| armed.fixed_mapping()?.halt_ce_after_off())?;
         firmware.verify_powered()?;
-        if observed.boot() != owner.boot() || observed.chip() != chip {
+        if observed.boot() != owner.boot() || observed.chip() != owner.chip() {
             return Err(EINVAL);
         }
         Ok(observed)
@@ -250,7 +276,7 @@ mod linux {
 }
 
 #[cfg(not(test))]
-pub(crate) use linux::{Observation, observe, observe_powered_ce};
+pub(crate) use linux::{Observation, halt_powered_ce, observe, observe_powered_ce};
 
 #[cfg(test)]
 mod tests {

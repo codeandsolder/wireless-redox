@@ -801,32 +801,60 @@ impl Mapping {
         })
     }
 
+    fn verify_ce_window(&self) -> Result<ce_hw::Chip> {
+        match &self.registers {
+            Registers::Direct { .. } => Ok(ce_hw::Chip::Ipq5332),
+            Registers::Hybrid { bar, .. } => {
+                let bytes = u32::try_from(bar.io().maxsize()).map_err(|_| EOVERFLOW)?;
+                let selector = bar.io().try_read32(mmio::SELECTOR as usize)?;
+                FixedWindows::verify(bytes, selector).map_err(|_| EIO)?;
+                Ok(ce_hw::Chip::Qcn6432)
+            }
+        }
+    }
+
+    fn read_register(&self, register: Register) -> Result<u32> {
+        let (region, offset) = self.resolve(register)?;
+        region.io().try_read32(offset)
+    }
+
+    fn write_register(&self, register: Register, value: u32) -> Result {
+        let (region, offset) = self.resolve(register)?;
+        region.io().try_write32(value, offset)
+    }
+
     /// Read all physical CE engines without creating a new mapping.
     /// The caller must retain the original powered boot and serialize
     /// access against power/reset transitions. A fixed-window witness
     /// is not valid across a reset, so recheck the hybrid selector.
     pub(super) fn observe_ce(&self) -> Result<ce_hw::observation::Observation> {
-        let verify_window = || -> Result<ce_hw::Chip> {
-            match &self.registers {
-                Registers::Direct { .. } => Ok(ce_hw::Chip::Ipq5332),
-                Registers::Hybrid { bar, .. } => {
-                    let bytes = u32::try_from(bar.io().maxsize()).map_err(|_| EOVERFLOW)?;
-                    let selector = bar.io().try_read32(mmio::SELECTOR as usize)?;
-                    FixedWindows::verify(bytes, selector).map_err(|_| EIO)?;
-                    Ok(ce_hw::Chip::Qcn6432)
-                }
-            }
-        };
-        let chip = verify_window()?;
+        let chip = self.verify_ce_window()?;
         let observed = ce_hw::observation::Observation::read(self.boot, chip, |register| {
-            let (region, offset) = self.resolve(register)?;
-            region.io().try_read32(offset)
+            self.read_register(register)
         })
         .map_err(|error| match error {
             ce_hw::observation::Error::Access(error) => error,
             ce_hw::observation::Error::Unavailable(_) => EIO,
         })?;
-        verify_window()?;
+        self.verify_ce_window()?;
+        Ok(observed)
+    }
+
+    /// Powered host-side halt, with original firmware OFF and host joins
+    /// established by the recovery caller. Never an allocation-release proof.
+    pub(super) fn halt_ce_after_off(&self) -> Result<ce_hw::observation::Observation> {
+        use ce_hw::{halt, observation};
+        let chip = self.verify_ce_window()?;
+        let observed =
+            halt::after_off(chip, &mut PoweredCeIo(self)).map_err(|error| match error {
+                halt::Error::Observe(observation::Error::Access(error))
+                | halt::Error::Write(error) => error,
+                halt::Error::FirmwareActive(_) => EBUSY,
+                halt::Error::Foreign => EINVAL,
+                halt::Error::Timeout(_) => ETIMEDOUT,
+                _ => EIO,
+            })?;
+        self.verify_ce_window()?;
         Ok(observed)
     }
 
@@ -849,6 +877,28 @@ impl Mapping {
             }
         };
         Ok((region, usize::try_from(offset).map_err(|_| EOVERFLOW)?))
+    }
+}
+
+struct PoweredCeIo<'a>(&'a Mapping);
+
+impl ce_hw::halt::Io for PoweredCeIo<'_> {
+    type Error = Error;
+
+    fn boot(&self) -> BootIdentity {
+        self.0.boot
+    }
+
+    fn read(&mut self, register: Register) -> Result<u32> {
+        self.0.read_register(register)
+    }
+
+    fn write(&mut self, register: Register, value: u32) -> Result {
+        self.0.write_register(register, value)
+    }
+
+    fn wait(&mut self) {
+        kernel::time::delay::fsleep(kernel::time::Delta::from_millis(1));
     }
 }
 
@@ -962,13 +1012,11 @@ impl srng_hw::Io for Initializer<'_> {
     type Error = Error;
 
     fn write32(&mut self, register: Register, value: u32) -> Result {
-        let (region, offset) = self.mapping.resolve(register)?;
-        region.io().try_write32(value, offset)
+        self.mapping.write_register(register, value)
     }
 
     fn read32(&mut self, register: Register) -> Result<u32> {
-        let (region, offset) = self.mapping.resolve(register)?;
-        region.io().try_read32(offset)
+        self.mapping.read_register(register)
     }
 
     fn zero_dma(&mut self, region: DmaRegion) -> Result {
@@ -1908,13 +1956,11 @@ impl wireless_ath12k::tx_bank::Io for BankIo<'_> {
     }
 
     fn write(&mut self, register: Register, value: u32) -> Result {
-        let (region, offset) = self.0.resolve(register)?;
-        region.io().try_write32(value, offset)
+        self.0.write_register(register, value)
     }
 
     fn read(&mut self, register: Register) -> Result<u32> {
-        let (region, offset) = self.0.resolve(register)?;
-        region.io().try_read32(offset)
+        self.0.read_register(register)
     }
 }
 
