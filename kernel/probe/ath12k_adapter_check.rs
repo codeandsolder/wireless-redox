@@ -602,15 +602,14 @@ mod startup_codegen {
         &mut Option<super::tx_skb::Skb>,
         (),
         wireless_ath12k::tx_bank::Packet,
-    ) -> Result<super::tx_skb::Prepared<'a, ()>> =
-        |runtime, target, link, input, context, packet| {
-            runtime.prepare_data(target, link, input, context, packet)
-        };
+    ) -> Result<super::tx_skb::Prepared<()>> = |runtime, target, link, input, context, packet| {
+        runtime.prepare_data(target, link, input, context, packet)
+    };
     #[used]
     static DATA_SUBMIT: fn(
         &Live<'_>,
         u8,
-        &mut super::tx_skb::Prepared<'_, ()>,
+        &mut super::tx_skb::Prepared<()>,
     ) -> Result<wireless_ath12k::cookie_pool::Identity> =
         |runtime, ring, packet| runtime.submit_data(ring, packet, |_, _| {});
     #[used]
@@ -621,16 +620,13 @@ mod startup_codegen {
         &mut Option<super::tx_skb::Skb>,
         (),
         wireless_ath12k::tx_bank::Packet,
-    ) -> Result<super::tx_skb::PreparedTso<'a, ()>> =
+    ) -> Result<super::tx_skb::PreparedTso<()>> =
         |runtime, target, link, input, context, packet| {
             runtime.prepare_data_tso(target, link, input, context, packet)
         };
     #[used]
-    static DATA_SUBMIT_TSO: fn(
-        &Live<'_>,
-        u8,
-        &mut super::tx_skb::PreparedTso<'_, ()>,
-    ) -> Result<u32> = |runtime, ring, packet| runtime.submit_data_tso(ring, packet, |_, _| {});
+    static DATA_SUBMIT_TSO: fn(&Live<'_>, u8, &mut super::tx_skb::PreparedTso<()>) -> Result<u32> =
+        |runtime, ring, packet| runtime.submit_data_tso(ring, packet, |_, _| {});
 
     #[used]
     static MONITOR_RESERVE: fn(
@@ -949,3 +945,26 @@ static PLATFORM_SEAL: fn(
     u8,
 ) -> Result<ath12k_platform::ReadyGroup, kernel::error::Error> =
     ath12k_platform::PendingGroup::seal;
+
+#[path = "../adapter/genl.rs"]
+#[allow(dead_code, reason = "compile-only native Wave7 qualification")]
+mod genl;
+
+#[path = "../adapter/netdev.rs"]
+#[allow(dead_code, reason = "compile-only native Wave7 qualification")]
+mod netdev;
+
+#[path = "../adapter/native_netdev.rs"]
+#[allow(dead_code, reason = "compile-only native Wave7 qualification")]
+mod native_netdev;
+
+#[path = "../adapter/production_core.rs"]
+#[allow(dead_code, reason = "compile-only native Wave7 qualification")]
+mod production_core;
+
+#[path = "../adapter/wave7_datapath.rs"]
+#[allow(dead_code, reason = "compile-only native Wave7 qualification")]
+mod wave7_datapath;
+
+#[path = "wave7_datapath_check.rs"]
+mod wave7_datapath_check;
