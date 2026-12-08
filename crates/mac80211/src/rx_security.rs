@@ -652,6 +652,30 @@ impl<K> Keys<K> {
         self.software_tx && !self.receive_only
     }
 
+    /// Reserve the host-generated extended IV for a hardware-encrypted
+    /// management MPDU. The driver must qualify its firmware's mixed
+    /// host-management/device-data PN contract before using this path.
+    ///
+    /// # Errors
+    /// Stale key, receive-only or software-owned TX, non-AEAD cipher, or exhaustion.
+    pub fn hardware_management_iv(&mut self, epoch: KeyEpoch) -> Result<[u8; 8], Error> {
+        use wireless_ieee80211::security::ExtendedIv;
+        if self.software_tx || self.receive_only || epoch.algorithm() == Algorithm::Tkip {
+            return Err(Error::WrongPhase);
+        }
+        self.check_epoch(epoch)?;
+        let record = self.record_mut(epoch.identity())?;
+        let number = PacketNumber::new(record.tx_pn + 1).ok_or(Error::GenerationExhausted)?;
+        let bytes = number.get().to_le_bytes();
+        let iv = ExtendedIv::new(
+            [bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]],
+            epoch.identity().index,
+        )
+        .map_err(|_| Error::InvalidIndex)?;
+        record.tx_pn = number.get();
+        Ok(iv.to_wire())
+    }
+
     pub(crate) fn reserve_tx_numbers(
         &mut self,
         epoch: KeyEpoch,
