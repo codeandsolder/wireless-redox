@@ -374,20 +374,67 @@ On failure it unloads its own module. Do not bind MT7925 until #363.
 If the candidate fails to boot, use the independent recovery path
 to reset into the unchanged default; the stock entry remains intact.
 
-### Evidence and remaining gates
+### Physical qualification — 2026-12-08
 
-Shell syntax, ShellCheck (including nested privileged installer),
-symbol closure, selected-entry/multiline-option and payload-change
-behavioral self-tests pass. Actual target capture and distinct BLS
-generation passed; unbuilt staging is rejected. The exact deployed
-managed host link gate now passes. Full candidate image/modpost,
-exact-image KVM, real staged installation and physical boot/load
-remain to be measured; do not publish #353 before its acceptance
-criteria are satisfied. #359 and #363 depend on this qualification.
-No physical target installation, boot selection or reboot has been
-performed in the current checkpoint.
+The exact native image passed managed kernel build and module modpost,
+configuration replay and embedded-config equality, actual iw KVM
+registration/drain/unload, direct read-only eMMC root boot, offline
+staging, and the installed EFI/initramfs read-write tests on virtual
+SATA and virtio. The physical installation contains 218 module payloads.
+The actual queued #359 production module (source
+0eaf19419e7c57d88e576cc60f0e3bdc2742cfca) passed static qualification
+against this kernel, with maximum stack frames 1848/888/1688 bytes
+for the module, MT7925 and mac80211 objects respectively (2048 limit).
+Both external modules emit the nonallocated LLVM stack measurement
+section warning in modpost; no unresolved imports or objtool warnings.
 
-The earlier stock ABI and failed linker evidence was preserved in
-campaign checkpoint 312607f446cc503330564f6a49fdfe394e6cdab7 and
-the associated Notion qualification page. Current worker scratch:
-issue-campaign-20261205/build/wr-native-20261207-9f2d/wyse.
+With the physical recovery path confirmed available, the one-shot
+candidate boot was selected at 05:31:37 CET. Wired SSH returned at
+05:32:10 CET reporting 6.18.64-wireless-redox-wyse. The physical
+verify-running and probe-running actions both passed at 05:32:23.
+The actual Intel eMMC root was mounted read-write, the expected ESP
+and wired r8169 link were present, the actual MT7925 remained unbound,
+and there were no legacy wireless module owners. The real iw wiphy,
+loopback interface and regulatory queries succeeded. The nonbinding
+module registered/notified, drained and unloaded, removing the
+nl80211 family and class device; no panic, oops or storage I/O failure
+was found. Systemd was running with zero failed units.
+
+The journal did report a dirty FAT volume warning and a touchpad
+capability query failure; the out-of-tree diagnostic tainted the kernel
+because it was unsigned. The synthetic radio inventory still has iw
+parse diagnostics for its radio attributes. These are retained in the
+receipts; no claim of complete real-radio semantics or RF operation is
+made by this independent preflight.
+
+A normal reboot without selecting another entry returned to the
+unchanged stock kernel at 05:33:21 CET. Independent staged verification
+passed again; wifi7-lab.conf remained selected/default, stock hashes
+were unchanged, and mt7925e was bound again. No manual reset was
+needed. The physical lease was released.
+
+| Qualified artifact | SHA-256 |
+| --- | --- |
+| bzImage | 13a2e57e3756a21ef184626e9c3a7f38bb13f38aeb9b7b0e9392ecd84be6b4fe |
+| Embedded config | c75e9876a0f34168ec6bfa85097fb6135c96a9ba326d3b05165a71e2cff4f23e |
+| Module.symvers | a2c35bef37a06552c831e978e2449718c4a601b820a46cd2251a22bb25208393 |
+| Nonbinding diagnostic | f0a61b912f3c92b46e1b971417b198b1153668809de1d6f3190826ce524ac8e2 |
+| Installed initramfs | 939f95b1ef58662ea98de86eb2e577d75b514bd831a663f6962f248936bfd476 |
+| Physical qualification manifest | 96a2e30cfbdc494d43acd9f27a65d6871c399f2b709da31545193318882ebd40 |
+
+The single exact prepared kernel basis and physical evidence have been
+moved out of the disposable worker build directory to
+/home/jan/build/wireless-redox/quality/qualification-20261205-genl/wyse-native-6.18.64-13a2e57e.
+The relative native-abi.sha256 and physical-qualification.sha256
+manifests verify after the move. Older absolute-path receipts retain
+their original paths as historical evidence. Use the retained
+native-kernel directory as O= with the pinned managed make wrapper
+and KERNELRELEASE=6.18.64-wireless-redox-wyse; validate the relative
+ABI manifest before and after each downstream external-module build.
+The moved directory has not yet been used for an additional external
+module build. Keep it until #359/#363 qualification is complete.
+The physical candidate remains installed but unselected.
+
+This satisfies the independent #353 gate. Physical MT7925 bind,
+firmware initialization and RF operation belong to the subsequent
+driver qualification (#363), not the nonbinding test.
