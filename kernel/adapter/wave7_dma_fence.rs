@@ -260,24 +260,15 @@ mod linux {
         /// Halt the host CE directions while the original firmware remains
         /// powered, after its correlated OFF acknowledgement and all producer
         /// joins. The group owner still owes the independent interconnect fence.
-        pub(crate) fn halt(
-            &mut self,
-            firmware: &UserPd,
-            off: Off,
-        ) -> Result<observation::Observation> {
+        pub(crate) fn halt(&mut self, firmware: &UserPd, off: Off) -> Result {
             validate_powered_member(&self.owner, firmware)?;
             if off.identity().boot != self.owner.boot() || off.chip() != self.owner.chip() {
                 return Err(EINVAL);
             }
             firmware.verify_powered()?;
-            let observed = self
-                .owner
+            self.owner
                 .with(|armed| armed.fixed_mapping()?.halt_ce_after_off(&mut self.session))?;
-            firmware.verify_powered()?;
-            if observed.boot() != self.owner.boot() || observed.chip() != self.owner.chip() {
-                return Err(EINVAL);
-            }
-            Ok(observed)
+            firmware.verify_powered()
         }
     }
 
