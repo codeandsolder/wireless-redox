@@ -5,7 +5,9 @@ use core::num::NonZeroU64;
 
 mod persistence;
 mod retune;
-pub use persistence::{ClockBounds, DfsCheckpoint, InstallationId};
+pub use persistence::{
+    ClockBounds, DfsCheckpoint, InstallationId, journal_installation, new_installation_journal,
+};
 mod storage;
 pub use retune::RetuneId;
 use storage::State;

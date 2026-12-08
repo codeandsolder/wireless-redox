@@ -24,6 +24,12 @@ const MIN_NOP_MS: u64 = 1_800_000;
 pub struct InstallationId([u8; 16]);
 
 impl InstallationId {
+    /// Stable identifier bytes.
+    #[must_use]
+    pub const fn bytes(self) -> [u8; 16] {
+        self.0
+    }
+
     /// Bind history to a platform-assigned installation identifier. Relocation
     /// requires an explicit new identifier, not automatic rotation on upgrade.
     #[must_use]
@@ -43,6 +49,12 @@ pub struct ClockBounds {
 }
 
 impl ClockBounds {
+    /// Inclusive UTC bounds in milliseconds.
+    #[must_use]
+    pub const fn bounds(self) -> (u64, u64) {
+        (self.earliest_ms, self.latest_ms)
+    }
+
     /// Construct a nonempty interval, with zero reserved for unknown UTC.
     #[must_use]
     pub const fn new(earliest_ms: u64, latest_ms: u64) -> Option<Self> {
@@ -260,11 +272,60 @@ impl Saved {
         DfsSlot {
             channel: Some(self.channel),
             state,
-            radar_ms: exposed.then_some(now),
+            radar_ms: None,
             radar_utc_latest_ms: if exposed { None } else { self.radar_utc },
             nop_utc_latest_ms: if exposed { None } else { self.deadline_utc },
         }
     }
+}
+
+fn validated_records(bytes: &[u8]) -> Result<(InstallationId, &[[u8; RECORD]]), Error> {
+    if bytes.len() < HEADER || &bytes[..8] != MAGIC || u32_at(bytes, 28)? != crc(bytes) {
+        return Err(Error::Evidence);
+    }
+    let installation = InstallationId::new(bytes[8..24].try_into().map_err(|_| Error::Evidence)?)
+        .ok_or(Error::Evidence)?;
+    let count = usize::try_from(u32_at(bytes, 24)?).map_err(|_| Error::Capacity)?;
+    if count
+        .checked_mul(RECORD)
+        .and_then(|len| len.checked_add(HEADER))
+        != Some(bytes.len())
+    {
+        return Err(Error::Evidence);
+    }
+    let (records, _) = bytes[HEADER..].as_chunks::<RECORD>();
+    for (index, record) in records.iter().enumerate() {
+        let saved = Saved::read(record)?;
+        for previous in &records[..index] {
+            if Saved::read(previous)?.channel == saved.channel {
+                return Err(Error::Evidence);
+            }
+        }
+    }
+    Ok((installation, records))
+}
+
+/// Validate a complete journal and return its installation identity.
+/// # Errors
+/// Invalid or damaged journal.
+pub fn journal_installation(bytes: &[u8]) -> Result<InstallationId, Error> {
+    validated_records(bytes).map(|(installation, _)| installation)
+}
+
+/// Encode an empty journal for explicit physical installation only.
+/// # Errors
+/// Insufficient output storage.
+pub fn new_installation_journal(
+    installation: InstallationId,
+    bytes: &mut [u8],
+) -> Result<usize, Error> {
+    let header = bytes.get_mut(..HEADER).ok_or(Error::Capacity)?;
+    header.fill(0);
+    header[..8].copy_from_slice(MAGIC);
+    header[8..24].copy_from_slice(&installation.0);
+    let checksum = crc(header);
+    put32(header, 28, checksum);
+    Ok(HEADER)
 }
 
 pub(super) fn restore_records(
@@ -277,33 +338,12 @@ pub(super) fn restore_records(
     if slots.iter().any(|slot| slot.channel.is_some()) {
         return Err(Error::Busy);
     }
-    if bytes.len() < HEADER
-        || &bytes[..8] != MAGIC
-        || bytes[8..24] != installation.0
-        || u32_at(bytes, 28)? != crc(bytes)
-    {
+    let (saved_installation, records) = validated_records(bytes)?;
+    if saved_installation != installation {
         return Err(Error::Evidence);
     }
-    let count = usize::try_from(u32_at(bytes, 24)?).map_err(|_| Error::Capacity)?;
-    if count
-        .checked_mul(RECORD)
-        .and_then(|len| len.checked_add(HEADER))
-        != Some(bytes.len())
-    {
-        return Err(Error::Evidence);
-    }
-    if count > slots.len() {
+    if records.len() > slots.len() {
         return Err(Error::Capacity);
-    }
-    // Validate the entire journal before mutating any caller-owned slot.
-    let (records, _) = bytes[HEADER..].as_chunks::<RECORD>();
-    for (index, record) in records.iter().enumerate() {
-        let saved = Saved::read(record)?;
-        for previous in &records[..index] {
-            if Saved::read(previous)?.channel == saved.channel {
-                return Err(Error::Evidence);
-            }
-        }
     }
     for (slot, record) in slots.iter_mut().zip(records) {
         *slot = Saved::read(record)?.restore(now, clock);

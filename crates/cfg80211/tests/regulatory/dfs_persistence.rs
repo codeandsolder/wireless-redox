@@ -55,7 +55,7 @@ fn cac(owner: &mut Owner<'_, Policy<'_>>, channel: ChannelDef, start: u64) -> Re
     owner.release_after_drain(grant.ticket, None, end)?;
     Ok(end)
 }
-fn ap(channel: ChannelDef) -> Request {
+const fn ap(channel: ChannelDef) -> Request {
     tx(channel, Operation::Initiate(PowerClass::Legacy), DAY)
 }
 fn radar(owner: &mut Owner<'_, Policy<'_>>, channel: ChannelDef, at: u64) -> Result<(), Error> {
@@ -313,5 +313,50 @@ fn etsi_weather_cac_uses_nominal_width_and_exact_interval_edges() -> Result<(), 
     let wide = ChannelDef::new(ch(Band::Ghz5, 116), Width::Mhz80, 5_610_000, None, 0)?;
     let grant = owner.request(tx(wide, Operation::Cac(PowerClass::Legacy), DAY), 0)?;
     assert_eq!(grant.admission.cac_ms, 600_000);
+    Ok(())
+}
+
+#[test]
+fn unknown_history_is_not_a_new_installation() -> Result<(), Error> {
+    let now = 1234;
+    let history = History::recover_unknown(
+        NonZeroU64::MIN,
+        installation()?,
+        now,
+        NOP,
+        [DfsSlot::empty(); 3],
+        &[CHANNELS[0].channel, CHANNELS[4].channel],
+    )
+    .map_err(|(error, _)| error)?;
+    assert_eq!(
+        history.dfs()[0].state(),
+        Some((
+            CHANNELS[0].channel,
+            DfsState::NonOccupancy {
+                until_ms: now + NOP
+            }
+        ))
+    );
+    assert_eq!(
+        history.dfs()[1].state(),
+        Some((
+            CHANNELS[4].channel,
+            DfsState::NonOccupancy {
+                until_ms: now + NOP
+            }
+        ))
+    );
+    assert_eq!(history.dfs()[2].state(), None);
+    assert!(
+        History::recover_unknown(
+            NonZeroU64::MIN,
+            installation()?,
+            now,
+            NOP,
+            [DfsSlot::empty(); 2],
+            &[CHANNELS[0].channel, CHANNELS[0].channel],
+        )
+        .is_err()
+    );
     Ok(())
 }

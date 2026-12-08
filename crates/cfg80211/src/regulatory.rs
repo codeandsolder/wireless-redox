@@ -3,6 +3,7 @@
 //! power/gain quantities are hundredths of a dB. No country database or
 //! hardware capabilities are inferred from channel numbering.
 
+pub mod dfs_io;
 mod geometry;
 mod owner;
 mod policy;
@@ -11,7 +12,7 @@ pub use geometry::{ChannelDef, Error, SpectralRange, Subchannel, Width, valid_pu
 pub use owner::{
     Authority, CacOutcome, ClockBounds, Context, ContextId, DfsCheckpoint, DfsSlot, DfsState,
     Grant, GrantSlot, History, InstallationId, NetworkGrant, NetworkSlot, Owner, Resources,
-    RetuneId, StartError, Ticket,
+    RetuneId, StartError, Ticket, journal_installation, new_installation_journal,
 };
 pub use policy::{
     Admission, Afc, Classes, DfsRegion, DfsRegions, Edca, Environment, Limits, NetworkEvidence,

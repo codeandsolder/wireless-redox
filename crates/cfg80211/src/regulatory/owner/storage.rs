@@ -248,6 +248,57 @@ impl<D: AsRef<[DfsSlot]> + AsMut<[DfsSlot]>> History<D> {
         })
     }
 
+    /// Reconstruct unknown history without granting CAC credit or skipping a
+    /// possible NOP. The platform supplies every physically possible DFS
+    /// primary (including those currently prohibited by policy).
+    /// # Errors
+    /// Nonempty or insufficient storage, invalid/duplicate channels or NOP.
+    pub fn recover_unknown(
+        radio: NonZeroU64,
+        installation: InstallationId,
+        now: u64,
+        nop_ms: u64,
+        mut dfs: D,
+        channels: &[wireless_ieee80211::channel::Channel],
+    ) -> Result<Self, (Error, D)> {
+        if dfs.as_ref().iter().any(|slot| slot.channel.is_some()) {
+            return Err((Error::Busy, dfs));
+        }
+        if channels.len() > dfs.as_ref().len() {
+            return Err((Error::Capacity, dfs));
+        }
+        if nop_ms < 1_800_000
+            || channels.iter().enumerate().any(|(i, channel)| {
+                !channel.frequency_khz().is_some_and(|freq| {
+                    crate::regulatory::geometry::valid_primary(channel.band, freq)
+                }) || channels[..i].contains(channel)
+            })
+        {
+            return Err((Error::Evidence, dfs));
+        }
+        let Some(until_ms) = now.checked_add(nop_ms) else {
+            return Err((Error::Time, dfs));
+        };
+        for (slot, channel) in dfs.as_mut().iter_mut().zip(channels) {
+            *slot = DfsSlot {
+                channel: Some(*channel),
+                state: super::DfsState::NonOccupancy { until_ms },
+                radar_ms: None,
+                radar_utc_latest_ms: None,
+                nop_utc_latest_ms: None,
+            };
+        }
+        Ok(Self {
+            identity: Identity {
+                radio,
+                serial: 0,
+                now,
+                installation: Some(installation),
+            },
+            dfs,
+        })
+    }
+
     /// Move every assigned channel's DFS history into an empty replacement
     /// allocation, returning the original vacant storage. Only closed,
     /// drained authorities expose this history owner. No history is lost
