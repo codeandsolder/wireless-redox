@@ -232,7 +232,7 @@ fn boot_inventory_is_atomic_ordered_and_bound_to_physical_radio() -> Result<(), 
 fn wave7_projects_only_the_wired_front_end() -> Result<(), String> {
     use wireless_ath12k::{
         ce_hw::Chip,
-        radio_profile::{BootBands, Wave7Rf},
+        radio_profile::{BootBands, UnqualifiedRf, Wave7Rf},
     };
     let caps = inventory(0, true)?;
     for (chip, id, expected) in [
@@ -250,7 +250,7 @@ fn wave7_projects_only_the_wired_front_end() -> Result<(), String> {
         assert_eq!(bands.radio().boot, caps.boot);
     }
     for id in [None, Some(0), Some(0xff), Some(u32::MAX), Some(0x9153)] {
-        assert_eq!(Wave7Rf::from_board(Chip::Qcn6432, id), Err(Error::Board));
+        assert_eq!(Wave7Rf::from_board(Chip::Qcn6432, id), Err(UnqualifiedRf));
     }
     assert_eq!(BootBands::new(&caps, true, &[]), Err(Error::Geometry));
     Ok(())
