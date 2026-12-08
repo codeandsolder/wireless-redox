@@ -56,11 +56,35 @@ enum {
 struct ath12k_base;
 typedef u32 (*stock_read32)(struct ath12k_base *, u32);
 
+/*
+ * The three SRNG bases are the actual stock HAL source/destination/status
+ * ring bases. MISC bit 6 is SRNG_ENABLE. Retain the raw geometry and
+ * control words: an enabled ring is not necessarily a pending transfer.
+ */
+enum ce_word {
+	SRC_HALT, DST_HALT, SRC_MISC, DST_MISC, STATUS_MISC,
+	SRC_SIZE, DST_SIZE, STATUS_SIZE, CE_WORDS,
+};
+
+static const struct {
+	const char *name;
+	u32 offset;
+} ce_registers[CE_WORDS] = {
+	[SRC_HALT] = { "source", CE_SOURCE_HALT },
+	[DST_HALT] = { "destination", CE_DEST_HALT },
+	[SRC_MISC] = { "source_misc", 0x10 },
+	[DST_MISC] = { "destination_misc", 0x1010 },
+	[STATUS_MISC] = { "status_misc", 0x1068 },
+	[SRC_SIZE] = { "source_size", 0x4 },
+	[DST_SIZE] = { "destination_size", 0x1004 },
+	[STATUS_SIZE] = { "status_size", 0x105c },
+};
+
 struct ce_sample {
 	int state; /* 0 unobserved, 1 filling, 2 complete, 3 rejected */
 	u64 begin_ns, end_ns;
 	u32 selector, count;
-	u32 source[CE_COUNT], dest[CE_COUNT];
+	u32 words[CE_COUNT][CE_WORDS];
 };
 
 struct member {
@@ -198,7 +222,7 @@ static void notrace observe_ce(unsigned long ip, unsigned long parent_ip,
 			      struct ftrace_ops *ops, struct ftrace_regs *fregs)
 {
 	struct ath12k_base *ab;
-	unsigned int i, ce;
+	unsigned int i, ce, word;
 	int phase;
 
 	if (!fregs)
@@ -234,12 +258,13 @@ static void notrace observe_ce(unsigned long ip, unsigned long parent_ip,
 		for (ce = 0; ce < CE_COUNT; ce++) {
 			u32 base = m->ce_base + ce * CE_STRIDE;
 
-			sample->source[ce] = m->read(ab, base + CE_SOURCE_HALT);
-			if (sample->source[ce] == U32_MAX)
-				goto rejected;
-			sample->dest[ce] = m->read(ab, base + CE_DEST_HALT);
-			if (sample->dest[ce] == U32_MAX)
-				goto rejected;
+			for (word = 0; word < CE_WORDS; word++) {
+				u32 value = m->read(ab, base + ce_registers[word].offset);
+
+				if (value == U32_MAX)
+					goto rejected;
+				sample->words[ce][word] = value;
+			}
 			sample->count++;
 		}
 		sample->end_ns = ktime_get_boottime_ns();
@@ -254,7 +279,7 @@ rejected:
 
 static int ce_show(struct seq_file *s, void *unused)
 {
-	unsigned int i, phase, ce;
+	unsigned int i, phase, ce, word;
 
 	for (i = 0; i < ARRAY_SIZE(members); i++) {
 		struct member *m = &members[i];
@@ -272,9 +297,14 @@ static int ce_show(struct seq_file *s, void *unused)
 				   sample->begin_ns, sample->end_ns);
 			seq_printf(s, "selector=%08x count=%u\n",
 				   sample->selector, sample->count);
-			for (ce = 0; ce < sample->count; ce++)
-				seq_printf(s, "ce=%u source=%08x destination=%08x\n",
-					   ce, sample->source[ce], sample->dest[ce]);
+			for (ce = 0; ce < sample->count; ce++) {
+				seq_printf(s, "ce=%u", ce);
+				for (word = 0; word < CE_WORDS; word++)
+					seq_printf(s, " %s=%08x",
+						   ce_registers[word].name,
+						   sample->words[ce][word]);
+				seq_putc(s, '\n');
+			}
 		}
 	}
 	return 0;
