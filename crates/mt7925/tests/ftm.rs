@@ -1146,3 +1146,87 @@ fn signed_fine_scaling_and_counter_wrap() -> Result<(), String> {
     assert_eq!(phy.second_before_table(positive), Some(50));
     Ok(())
 }
+
+#[test]
+fn captured_fine_complex_samples_and_candidate_powers() -> Result<(), String> {
+    use wireless_mt7925::ftm::FineComplexSample;
+    // Raw final engine words, decoded component arrays and separately stored
+    // candidate powers from two stock-firmware captures (channels 6 and 11).
+    let cases = [
+        (
+            0x374a_02ed,
+            [[640, 1992], [-2200, -91], [640, 1992], [-2200, -91]],
+            18_451_890_u32,
+        ),
+        (
+            0x3882_011b,
+            [[476, 3232], [2264, 130], [476, 3232], [2264, 130]],
+            31_629_992_u32,
+        ),
+        (
+            0x3771_02e6,
+            [[7, 808], [-2256, -72], [7, 808], [-2256, -72]],
+            11_495_266_u32,
+        ),
+        (
+            0x3c80_82cb,
+            [[626, 902], [-2472, 514], [626, 902], [-2472, 514]],
+            15_160_920_u32,
+        ),
+        (
+            0x00a1_7676,
+            [[1428, 238], [-394, 2576], [1428, 238], [-394, 2576]],
+            17_773_680_u32,
+        ),
+        (
+            0x3d4d_f19a,
+            [[2648, -427], [205, -714], [2648, -427], [205, -714]],
+            15_492_108_u32,
+        ),
+        (
+            0x3ed4_f690,
+            [[321, -427], [-368, 1700], [321, -427], [-368, 1700]],
+            6_621_588_u32,
+        ),
+        (
+            0x393d_6946,
+            [[423, -458], [40, -195], [423, -458], [40, -195]],
+            856_636_u32,
+        ),
+    ];
+    for (raw, components, power) in cases {
+        let last = FineComplexSample::decode(raw);
+        assert_eq!(last.components(), components[3]);
+        assert_eq!(FineComplexSample::decode(raw | 0xc000_0000), last);
+        let mut samples = [last; 4];
+        for (sample, [low, high]) in samples.iter_mut().zip(components) {
+            *sample = FineComplexSample::new(low, high).ok_or("invalid captured component")?;
+        }
+        assert_eq!(FineComplexSample::candidate_power(samples), power);
+    }
+    Ok(())
+}
+
+#[test]
+fn fine_complex_sample_signed_shift_and_saturation() -> Result<(), String> {
+    use wireless_mt7925::ftm::FineComplexSample;
+    // -3 with exponent -4: floor to -2, not truncation toward zero.
+    // 511 with exponent 15: saturates, never wraps.
+    assert_eq!(
+        FineComplexSample::decode(0x73fd | (0x3dff << 15)).components(),
+        [-2, 16383]
+    );
+    // -512 with exponent 15 and +1 with exponent -16.
+    assert_eq!(
+        FineComplexSample::decode(0x3e00 | (0x4001 << 15)).components(),
+        [-16383, 0]
+    );
+    assert!(FineComplexSample::new(-16384, 0).is_none());
+    assert!(FineComplexSample::new(0, 16384).is_none());
+    let maximum = FineComplexSample::new(16383, -16383).ok_or("valid maximum")?;
+    assert_eq!(
+        FineComplexSample::candidate_power([maximum; 4]),
+        2_147_221_512
+    );
+    Ok(())
+}
