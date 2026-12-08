@@ -100,7 +100,7 @@ impl<P: Frontend, S: Selector<P>> NativeTx<P, S> {
             }
             return Submission::Dropped;
         }
-        match live.publish_tx(&mut ()) {
+        match live.with_tx_publication(|producer| producer.publish(&mut ())) {
             Ok(1) => Submission::Accepted,
             Err(_) => {
                 // cancel_tx only works on a definite pre-doorbell failure.

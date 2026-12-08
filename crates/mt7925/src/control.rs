@@ -185,6 +185,71 @@ impl<'a> Request<'a> {
         }
     }
 
+    // The immutable payload comes from the typed writers in this module.
+    fn record(self, tag: u16) -> Option<&'a [u8]> {
+        let mut bytes = self.bytes.get(match self.form {
+            Form::Station => 8..,
+            Form::Bss(_) => 4..,
+            _ => return None,
+        })?;
+        while !bytes.is_empty() {
+            let (record, rest) = tlv::split(bytes).ok()?;
+            if record.tag == tag {
+                return Some(record.body);
+            }
+            bytes = rest;
+        }
+        None
+    }
+
+    fn peer_program(self, previous: Option<PeerProgram>) -> Option<PeerProgram> {
+        if self.form != Form::Station {
+            return previous;
+        }
+        let basic = self.record(0);
+        let state = match self.record(7).and_then(|state| state.first()).copied() {
+            Some(0) => StationState::None,
+            Some(1) => StationState::Authenticated,
+            Some(2) => StationState::Associated,
+            Some(_) => return None,
+            None => previous?.state,
+        };
+        let (connection, address) = if let Some(basic) = basic {
+            (
+                u32::from_le_bytes(basic.get(..4)?.try_into().ok()?),
+                basic.get(8..14)?.try_into().ok()?,
+            )
+        } else {
+            let original = previous?;
+            (original.connection, original.address)
+        };
+        Some(PeerProgram {
+            connection,
+            address,
+            state,
+            translation: self
+                .record(0x2b)
+                .and_then(|body| body.get(2))
+                .map(|disabled| *disabled == 0)
+                .or_else(|| previous.and_then(|original| original.translation)),
+            aid: self
+                .association_id()
+                .or_else(|| previous.map(|original| original.aid))?,
+        })
+    }
+
+    /// AID in the original encoded peer BASIC record. Zero represents
+    /// an AP which did not supply a valid AID, not a synthetic assignment.
+    #[must_use = "the association ID must come from the peer response"]
+    pub fn association_id(self) -> Option<u16> {
+        if self.form != Form::Station {
+            return None;
+        }
+        Some(u16::from_le_bytes(
+            self.record(0)?.get(6..8)?.try_into().ok()?,
+        ))
+    }
+
     /// Exact firmware payload bytes.
     #[must_use = "retain the validated command extent"]
     pub const fn bytes(self) -> &'a [u8] {
@@ -649,6 +714,7 @@ impl<'a> Bss<'a> {
     ///
     /// # Errors
     /// Invalid selectors or storage.
+    #[inline(never)]
     pub fn new(target: Target, selectors: Selectors, output: &'a mut [u8]) -> Result<Self, Error> {
         selectors.validate()?;
         Ok(Self {
@@ -669,6 +735,7 @@ impl<'a> Bss<'a> {
     ///
     /// # Errors
     /// Wrong broadcast owner, operation, BSS state or record order.
+    #[inline(never)]
     pub fn basic(&mut self, registry: &Registry, basic: BasicBss) -> Result<(), Error> {
         if registry.target(self.target.ticket())? != self.target
             || !(basic.broadcast == self.target.interface()
@@ -876,6 +943,7 @@ impl<'a> Bss<'a> {
     ///
     /// # Errors
     /// Missing required records or incompatible removal state.
+    #[inline(never)]
     pub fn finish(self) -> Result<Request<'a>, Error> {
         if self.writer.count == 0
             || self.target.ticket().operation() != Operation::Update && self.state.is_none()
@@ -1128,6 +1196,207 @@ pub struct BssMembership {
     pub mac: [u8; 6],
 }
 
+mod peer_phy;
+pub use peer_phy::{AssociationOffer, InitialPhy, OfferRequest};
+
+/// The exact initial BSS/peer configuration for a client association.
+/// The BSS stays disconnected and data admission is closed. Only
+/// management framing uses the newly prepared WCID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InitialPeer {
+    /// Selected AP link address.
+    pub address: [u8; 6],
+    /// Observed beacon interval in TU.
+    pub interval: u16,
+    /// Observed DTIM period; zero if the beacon was not observed.
+    pub dtim: u8,
+    /// Qualified operating channel.
+    pub channel: ChannelContext,
+    /// Original peer capability evidence.
+    pub phy: InitialPhy,
+}
+
+impl InitialPeer {
+    fn selectors(
+        self,
+        registry: &Registry,
+        target: Target,
+        associated: bool,
+    ) -> Result<Selectors, Error> {
+        let ticket = target.ticket();
+        let phase = if associated {
+            ticket.advance() == Some(StationState::Associated)
+                && registry
+                    .record_ref(target.station())?
+                    .peer_program()
+                    .is_some_and(|program| {
+                        program.state == StationState::Authenticated
+                            && program.address == self.address
+                    })
+        } else {
+            ticket.operation() == Operation::Install && ticket.advance().is_none()
+        };
+        if !phase
+            || !matches!(target.kind(), Kind::Peer { .. })
+            || registry.target(ticket)? != target
+            || !unicast(self.address)
+            || self.interval == 0
+            || self.channel.control.band != self.phy.peer.band
+            || self.phy.modes == [0, 0]
+            || registry
+                .record_ref(target.interface())?
+                .bss_profile()
+                .is_none_or(|profile| {
+                    profile.connection != Connection::InfrastructureStation
+                        || profile.state != BssState::Disconnected
+                })
+        {
+            return Err(Error::Target);
+        }
+        let bss = registry
+            .tx_bss_ref(target.interface())?
+            .ok_or(Error::Target)?;
+        if associated
+            && bss
+                .channel
+                .is_none_or(|old| old.control != self.channel.control)
+        {
+            return Err(Error::Target);
+        }
+        Ok(bss.selectors)
+    }
+
+    /// Encode the BSS update before the original peer install.
+    /// # Errors
+    /// Invalid or stale client link configuration.
+    #[inline(never)]
+    pub fn bss<'a>(
+        self,
+        registry: &Registry,
+        target: Target,
+        output: &'a mut [u8],
+    ) -> Result<Request<'a>, Error> {
+        self.encode_bss(registry, target, false, output)
+    }
+
+    /// Encode the accepted association on the original authenticated peer.
+    /// # Errors
+    /// Stale peer, incorrect phase, or invalid configuration.
+    #[inline(never)]
+    pub fn associated_bss<'a>(
+        self,
+        registry: &Registry,
+        target: Target,
+        output: &'a mut [u8],
+    ) -> Result<Request<'a>, Error> {
+        self.encode_bss(registry, target, true, output)
+    }
+
+    #[inline(never)]
+    fn encode_bss<'a>(
+        self,
+        registry: &Registry,
+        target: Target,
+        associated: bool,
+        output: &'a mut [u8],
+    ) -> Result<Request<'a>, Error> {
+        let selectors = self.selectors(registry, target, associated)?;
+        let broadcast = registry
+            .tx_bss_ref(target.interface())?
+            .ok_or(Error::Target)?
+            .broadcast;
+        let mut bss = Bss::new(target, selectors, output)?;
+        bss.basic(
+            registry,
+            BasicBss {
+                connection: Connection::InfrastructureStation,
+                state: if associated {
+                    BssState::Connected
+                } else {
+                    BssState::Disconnected
+                },
+                broadcast,
+                station: target.station(),
+                bssid: self.address,
+                beacon_interval: self.interval,
+                dtim_period: self.dtim,
+                phy_mode: self.phy.modes,
+                non_ht_phy: match self.channel.control.band {
+                    Band::Ghz2 => 1,
+                    Band::Ghz5 | Band::Ghz6 => 3,
+                    _ => return Err(Error::Target),
+                },
+            },
+        )?;
+        bss.channel(self.channel)?;
+        bss.qos(self.phy.qos)?;
+        bss.finish()
+    }
+
+    /// Install the initial peer state on this same reserved WCID.
+    /// # Errors
+    /// Invalid or stale client link configuration.
+    #[inline(never)]
+    pub fn station<'a>(
+        self,
+        registry: &Registry,
+        target: Target,
+        output: &'a mut [u8],
+    ) -> Result<Request<'a>, Error> {
+        self.encode_station(registry, target, None, output)
+    }
+
+    /// Update the original authenticated WCID using the accepted AID and PHY.
+    /// Zero AID represents an AP with a broken AID, not a new identity.
+    /// # Errors
+    /// Stale peer, incorrect phase, or invalid configuration.
+    #[inline(never)]
+    pub fn associated_station<'a>(
+        self,
+        registry: &Registry,
+        target: Target,
+        aid: u16,
+        output: &'a mut [u8],
+    ) -> Result<Request<'a>, Error> {
+        self.encode_station(registry, target, Some(aid), output)
+    }
+
+    #[inline(never)]
+    fn encode_station<'a>(
+        self,
+        registry: &Registry,
+        target: Target,
+        aid: Option<u16>,
+        output: &'a mut [u8],
+    ) -> Result<Request<'a>, Error> {
+        let mut sta = Sta::new(
+            target,
+            self.selectors(registry, target, aid.is_some())?,
+            output,
+        )?;
+        sta.basic(BasicStation {
+            connection: Connection::InfrastructureAp,
+            address: self.address,
+            aid: aid.unwrap_or(0),
+            qos: self.phy.qos,
+            newly: aid.is_none(),
+        })?;
+        self.phy.encode(&mut sta)?;
+        sta.state(
+            if aid.is_some() {
+                StationState::Associated
+            } else {
+                StationState::None
+            },
+            None,
+        )?;
+        if aid.is_none() {
+            sta.translation(Distribution::ToDs, true)?;
+        }
+        sta.finish()
+    }
+}
+
 /// Basic STAREC payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BasicStation {
@@ -1166,6 +1435,21 @@ pub enum StationState {
     Authenticated = 1,
     /// Associated.
     Associated = 2,
+}
+
+/// Acknowledged identity and state of the original firmware peer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeerProgram {
+    /// Firmware connection type.
+    pub connection: u32,
+    /// Original peer link MAC.
+    pub address: [u8; 6],
+    /// Last acknowledged `STA_REC_STATE`.
+    pub state: StationState,
+    /// Original acknowledged peer association identifier.
+    pub aid: u16,
+    /// Last acknowledged header-translation state, if explicitly programmed.
+    pub translation: Option<bool>,
 }
 
 /// Block Ack direction.
@@ -1312,6 +1596,8 @@ pub struct PeerPhy {
     pub band: Band,
     /// Firmware PHY bitset.
     pub modes: u8,
+    /// Basic legacy rates, in the local band inventory order.
+    pub basic_rates: u16,
     /// Negotiated A-MPDU maximum exponent.
     pub ampdu_exponent: u8,
     /// Negotiated A-MPDU density.
@@ -1401,6 +1687,7 @@ impl<'a> Sta<'a> {
     ///
     /// # Errors
     /// Invalid selectors or insufficient storage.
+    #[inline(never)]
     pub fn new(target: Target, selectors: Selectors, output: &'a mut [u8]) -> Result<Self, Error> {
         if matches!(target.kind(), Kind::Broadcast { .. }) {
             return Err(Error::Target);
@@ -1426,6 +1713,7 @@ impl<'a> Sta<'a> {
     ///
     /// # Errors
     /// Wrong role, invalid peer address/AID or duplicate record.
+    #[inline(never)]
     pub fn basic(&mut self, basic: BasicStation) -> Result<(), Error> {
         if !matches!(self.target.kind(), Kind::Peer { .. })
             || self.target.ticket().operation() == Operation::Remove
@@ -1452,16 +1740,20 @@ impl<'a> Sta<'a> {
     ///
     /// # Errors
     /// Invalid RF band or A-MPDU limits, duplicate record.
+    #[inline(never)]
     pub fn phy(&mut self, phy: PeerPhy) -> Result<(), Error> {
-        let rates = match phy.band {
-            Band::Ghz2 => 0x000f_u16,
-            Band::Ghz5 | Band::Ghz6 => 0x0540_u16,
+        let mask = match phy.band {
+            Band::Ghz2 => 0x0fff_u16,
+            Band::Ghz5 | Band::Ghz6 => 0x00ff_u16,
             _ => return Err(Error::Geometry),
         };
         if phy.ampdu_exponent > 7 || phy.ampdu_density > 7 || phy.modes == 0 {
             return Err(Error::Geometry);
         }
-        let [lo, hi] = rates.to_le_bytes();
+        if phy.basic_rates == 0 || phy.basic_rates & !mask != 0 {
+            return Err(Error::Geometry);
+        }
+        let [lo, hi] = phy.basic_rates.to_le_bytes();
         self.writer.append(
             0x15,
             &[
@@ -1743,6 +2035,7 @@ impl<'a> Sta<'a> {
     ///
     /// # Errors
     /// Empty command or missing lifecycle records.
+    #[inline(never)]
     pub fn finish(self) -> Result<Request<'a>, Error> {
         let operation = self.target.ticket().operation();
         if self.writer.count == 0
@@ -1908,6 +2201,9 @@ impl<'a> Plan<'a> {
         if registry.target(self.ticket())? != self.target {
             return Err(Error::Target);
         }
+        if let Some(next) = self.ticket().advance() {
+            self.validate_advance(registry, next)?;
+        }
         let alias = registry.grouped_broadcast(self.ticket())?;
         if let Some(alias) = alias
             && (self.requests.len() != 2
@@ -1945,6 +2241,58 @@ impl<'a> Plan<'a> {
             }
         }
         Ok(())
+    }
+
+    fn validate_advance(&self, registry: &Registry, next: StationState) -> Result<(), Error> {
+        let original = registry
+            .record(self.target.station())?
+            .peer_program()
+            .ok_or(Error::Target)?;
+        let bss = registry
+            .tx_bss_ref(self.target.interface())?
+            .ok_or(Error::Target)?;
+        let sta = self
+            .requests
+            .last()
+            .filter(|request| request.form == Form::Station)
+            .ok_or(Error::Records)?;
+        if sta.record(7).is_none()
+            || sta.peer_program(Some(original)).is_none_or(|program| {
+                program.connection != original.connection
+                    || program.address != original.address
+                    || program.state != next
+                    || program.translation != original.translation
+            })
+            || sta.record(0).is_some_and(|body| body.get(14) != Some(&1))
+            || sta.record(6).is_some()
+            || sta.selectors != bss.selectors
+        {
+            return Err(Error::Target);
+        }
+        match (next, self.requests) {
+            (StationState::Authenticated, [_]) if sta.bytes.len() == 24 => Ok(()),
+            (StationState::Associated, [update, _])
+                if update.form == Form::Bss(Some(BssState::Connected))
+                    && update.role == Some(Connection::InfrastructureStation)
+                    && update.references[..2]
+                        == [Some(bss.broadcast), Some(self.target.station())]
+                    && update.record(0).and_then(|body| body.get(10..16))
+                        == Some(&original.address[..])
+                    && update
+                        .membership
+                        .is_none_or(|member| Some(member) == bss.membership)
+                    && update.channel.is_some_and(|channel| {
+                        bss.channel
+                            .is_some_and(|old| channel.control == old.control)
+                    })
+                    && sta.record(0).is_some()
+                    && sta.record(0x15).is_some()
+                    && sta.record(1).is_some() =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::Records),
+        }
     }
 
     /// Whether this batch can change shared BSS transmission authority.
@@ -2018,7 +2366,21 @@ impl<'a> Plan<'a> {
             beacon = None;
             tx = None;
         }
+        let peer_program = if outcome == Outcome::Accepted
+            && self.ticket().operation() != Operation::Remove
+            && matches!(self.target.kind(), Kind::Peer { .. })
+        {
+            self.requests.iter().fold(
+                registry.record(self.target.station())?.peer_program(),
+                |previous, request| request.peer_program(previous),
+            )
+        } else {
+            None
+        };
         registry.complete(self.ticket(), outcome)?;
+        if let Some(program) = peer_program {
+            registry.set_peer_program(self.target.station(), program)?;
+        }
         if outcome != Outcome::Unpublished && touched {
             registry.set_bss_state(interface, profile, beacon, tx)?;
         }
