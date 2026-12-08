@@ -1,0 +1,288 @@
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -5,6 +5,8 @@
+  */
+ 
+ #include <linux/export.h>
++#include <linux/delay.h>
++#include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/slab.h>
+ #include <linux/remoteproc.h>
+@@ -40,6 +42,11 @@
+ MODULE_PARM_DESC(tx_tso, "Enable experimental Ethernet TX segmentation offload");
+ EXPORT_SYMBOL(ath12k_tx_tso);
+ 
++/* Test module only; never use this path for crash recovery or partial boot. */
++static bool wave7_group_probe;
++module_param(wave7_group_probe, bool, 0400);
++MODULE_PARM_DESC(wave7_group_probe, "Lab: retain both Wave7 DMA ring owners through the powered group barrier");
++
+ /* protected with ath12k_hw_group_mutex */
+ static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
+ 
+@@ -2199,6 +2206,163 @@
+ 	}
+ }
+ 
++static bool wave7_group_eligible(struct ath12k_hw_group *ag)
++{
++	unsigned int i, chips = 0;
++
++	if (!wave7_group_probe || !of_machine_is_compatible("acer,wave7") ||
++	    ag->num_devices != 2 || ag->num_started != 2 ||
++	    !test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags))
++		return false;
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++
++		if (!ab || ab->hif.bus != ATH12K_BUS_AHB ||
++		    !ab->hw_group_ref ||
++		    !ath12k_ab_to_ahb(ab)->userpd_booted ||
++		    READ_ONCE(ath12k_ab_to_ahb(ab)->root_ssr_crashed) ||
++		    test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) ||
++		    ab->hw_params->ce_count != 12)
++			return false;
++		if (ab->hw_rev == ATH12K_HW_IPQ5332_HW10)
++			chips |= BIT(0);
++		else if (ab->hw_rev == ATH12K_HW_QCN6432_HW10)
++			chips |= BIT(1);
++		else
++			return false;
++	}
++	return chips == 3;
++}
++
++/* Observe only previously qualified register paths. This stage is before
++ * pdev SRNG, REO destination, CE and common DP cleanup on either member.
++ * A readback is not an interconnect drain or allocation-release witness.
++ */
++static noinline void ath12k_wave7_group_observe(struct ath12k_base *ab)
++{
++	static const u32 status[] = {
++		0xa34000, 0xa34014, 0xa34018, 0xa34020, 0xa34030,
++		0xa34034, 0xa34038, 0xa3404c, 0xa34050, 0xa34054,
++		0xa34058, 0xa3405c, 0xa34070, 0xa34078, 0xa36010,
++		0xa36014, 0xa36018, 0xa38000,
++		0xa351c8, 0xa351cc, 0xa351d8, 0xa37108, 0xa3710c,
++		0xa35258, 0xa3525c, 0xa35268, 0xa37110, 0xa37114,
++		0xa352e8, 0xa352ec, 0xa352f8, 0xa37118, 0xa3711c,
++		0xa35378, 0xa3537c, 0xa35388, 0xa37120, 0xa37124,
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(status); i++)
++		pr_info("wave7-group: member=%s register=%08x value=%08x\n",
++			dev_name(ab->dev), status[i],
++			ath12k_hif_read32(ab, status[i]));
++}
++
++/* Source-level lab variant of final normal group removal. Unlike the
++ * production driver, this places both actual OFF transactions and both
++ * software joins before any pdev/common/CE ring allocation retirement.
++ * Do not change recovery or partial startup teardown.
++ */
++static noinline void ath12k_wave7_group_cleanup(struct ath12k_hw_group *ag)
++{
++	struct ath12k_base *ab;
++	unsigned int i;
++	bool acknowledged = true;
++	int ret;
++
++	lockdep_assert_held(&ag->mutex);
++	clear_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags);
++
++	/* Drop DP callback admission and unregister thermal before MAC. Keep
++	 * the original pdev objects and their DMA storage until the barrier.
++	 */
++	for (i = 2; i-- > 0;) {
++		struct ath12k_dp *dp;
++		unsigned int radio;
++
++		ab = ag->ab[i];
++		clear_bit(ATH12K_FLAG_REGISTERED, &ab->dev_flags);
++		mutex_lock(&ab->core_lock);
++		ath12k_hif_irq_disable(ab);
++		ath12k_thermal_unregister(ab);
++		dp = ath12k_ab_to_dp(ab);
++		for (radio = 0; radio < ab->num_radios; radio++)
++			rcu_assign_pointer(dp->dp_pdevs[ab->pdevs[radio].ar->pdev_idx], NULL);
++		synchronize_rcu();
++		mutex_unlock(&ab->core_lock);
++	}
++
++	ath12k_mac_unregister(ag);
++	ath12k_mac_mlo_teardown(ag);
++
++	for (i = 0; i < 2; i++) {
++		ab = ag->ab[i];
++		mutex_lock(&ab->core_lock);
++		ath12k_dp_rx_reo_stop(ath12k_ab_to_dp(ab));
++		ath12k_wmi_tx_close(ab);
++		ath12k_link_sta_rhash_tbl_destroy(ab);
++		ath12k_core_to_group_ref_put(ab);
++		if (test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
++			ret = -EIO;
++		else
++			ret = ath12k_qmi_firmware_stop(ab);
++		if (ret < 0)
++			acknowledged = false;
++		pr_info("wave7-group: off member=%s result=%d ns=%llu\n",
++			dev_name(ab->dev), ret, ktime_get_boottime_ns());
++		ath12k_acpi_stop(ab);
++		mutex_unlock(&ab->core_lock);
++	}
++
++	for (i = 0; i < 2; i++) {
++		ab = ag->ab[i];
++		mutex_lock(&ab->core_lock);
++		ath12k_wave7_group_ce_join(ab);
++		mutex_unlock(&ab->core_lock);
++		pr_info("wave7-group: joined member=%s ns=%llu\n",
++			dev_name(ab->dev), ktime_get_boottime_ns());
++	}
++
++	/* Both processors must still be powered. This stock qualification
++	 * only observes the existing mappings; it does not assert new WBM,
++	 * REO, TCL or interconnect control bits.
++	 */
++	for (i = 0; i < 2; i++) {
++		struct ath12k_ahb *ahb = ath12k_ab_to_ahb(ag->ab[i]);
++
++		if (READ_ONCE(ahb->root_ssr_crashed) ||
++		    READ_ONCE(ahb->tgt_rproc->state) != RPROC_RUNNING)
++			acknowledged = false;
++	}
++	pr_info("wave7-group: retained-barrier ack=%d ns=%llu\n",
++		acknowledged, ktime_get_boottime_ns());
++	if (acknowledged)
++		for (i = 0; i < 2; i++)
++			ath12k_wave7_group_observe(ag->ab[i]);
++
++	/* Continue the original stock retirement/reprobe even if the
++	 * observation was rejected. This lab path is not a production fence.
++	 */
++	pr_info("wave7-group: retire ns=%llu\n", ktime_get_boottime_ns());
++	for (i = 2; i-- > 0;) {
++		ab = ag->ab[i];
++		mutex_lock(&ab->core_lock);
++		ath12k_dp_pdev_free(ab);
++		mutex_unlock(&ab->core_lock);
++	}
++	ath12k_mac_destroy(ag);
++
++	for (i = 0; i < 2; i++) {
++		ab = ag->ab[i];
++		mutex_lock(&ab->core_lock);
++		ath12k_dp_rx_pdev_reo_cleanup(ab);
++		ath12k_ce_cleanup_pipes(ab);
++		ath12k_wmi_detach(ab);
++		ath12k_dp_cmn_device_deinit(ath12k_ab_to_dp(ab));
++		mutex_unlock(&ab->core_lock);
++	}
++}
++
+ void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
+ {
+ 	struct ath12k_base *ab;
+@@ -2216,6 +2380,12 @@
+ 
+ 	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
+ 
++	if (wave7_group_eligible(ag)) {
++		ath12k_wave7_group_cleanup(ag);
++		mutex_unlock(&ag->mutex);
++		return;
++	}
++
+ 	ath12k_core_hw_group_stop(ag);
+ 
+ 	for (i = 0; i < ag->num_devices; i++) {
+--- a/drivers/net/wireless/ath/ath12k/ahb.c
++++ b/drivers/net/wireless/ath/ath12k/ahb.c
+@@ -325,6 +325,21 @@
+ 	ath12k_ce_cleanup_pipes(ab);
+ }
+ 
++/* Lab-only final removal: join both original HIFs without freeing CE
++ * buffers. The full unbind/reprobe recreates the retired retry timer.
++ */
++void ath12k_wave7_group_ce_join(struct ath12k_base *ab)
++{
++	if (ab->hw_rev == ATH12K_HW_QCN6432_HW10) {
++		ath12k_pcic_ce_irq_disable_sync(ab);
++	} else {
++		ath12k_ahb_ce_irqs_disable(ab);
++		ath12k_ahb_sync_ce_irqs(ab);
++		ath12k_ahb_cancel_workqueue(ab);
++	}
++	timer_shutdown_sync(&ab->rx_replenish_retry);
++}
++
+ /*
+  * Remoteproc exclusively owns UserPD firmware, PAS, SMP2P handshakes and
+  * the shared root-Q6 lifetime.  HIF holds precisely one rproc boot ref.
+--- a/drivers/net/wireless/ath/ath12k/ahb.h
++++ b/drivers/net/wireless/ath/ath12k/ahb.h
+@@ -48,6 +48,8 @@
+ 	return (struct ath12k_ahb *)ab->drv_priv;
+ }
+ 
++void ath12k_wave7_group_ce_join(struct ath12k_base *ab);
++
+ int ath12k_ahb_register_driver(const enum ath12k_device_family device_id,
+ 			       struct ath12k_ahb_driver *driver);
+ void ath12k_ahb_unregister_driver(const enum ath12k_device_family device_id);
+--- a/drivers/net/wireless/ath/ath12k/qmi.c
++++ b/drivers/net/wireless/ath/ath12k/qmi.c
+@@ -3927,16 +3927,12 @@
+ 
+ 	ret = qmi_txn_wait(&txn, msecs_to_jiffies(ATH12K_QMI_WLANFW_TIMEOUT_MS));
+ 	if (ret < 0) {
+-		if (mode == ATH12K_FIRMWARE_MODE_OFF && ret == -ENETRESET) {
+-			ath12k_warn(ab, "WLFW service is dis-connected\n");
+-			return 0;
+-		}
+ 		ath12k_warn(ab, "qmi failed set mode request, mode: %d, err = %d\n",
+ 			    mode, ret);
+ 		goto out;
+ 	}
+ 
+-	if (resp.resp.result != QMI_RESULT_SUCCESS_V01) {
++	if (resp.resp.result != QMI_RESULT_SUCCESS_V01 || resp.resp.error) {
+ 		ath12k_warn(ab, "Mode request failed, mode: %d, result: %d err: %d\n",
+ 			    mode, resp.resp.result, resp.resp.error);
+ 		ret = -EINVAL;
+@@ -4084,17 +4080,16 @@
+ 	return ret;
+ }
+ 
+-void ath12k_qmi_firmware_stop(struct ath12k_base *ab)
++int ath12k_qmi_firmware_stop(struct ath12k_base *ab)
+ {
+ 	int ret;
+ 
+ 	clear_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags);
+-
+ 	ret = ath12k_qmi_wlanfw_mode_send(ab, ATH12K_FIRMWARE_MODE_OFF);
+-	if (ret < 0) {
++	if (ret < 0)
+ 		ath12k_warn(ab, "qmi failed to send wlan mode off\n");
+-		return;
+-	}
++	return ret;
++
+ }
+ 
+ int ath12k_qmi_firmware_start(struct ath12k_base *ab,
+--- a/drivers/net/wireless/ath/ath12k/qmi.h
++++ b/drivers/net/wireless/ath/ath12k/qmi.h
+@@ -717,7 +717,7 @@
+ 
+ int ath12k_qmi_firmware_start(struct ath12k_base *ab,
+ 			      u32 mode);
+-void ath12k_qmi_firmware_stop(struct ath12k_base *ab);
++int ath12k_qmi_firmware_stop(struct ath12k_base *ab);
+ void ath12k_qmi_deinit_service(struct ath12k_base *ab);
+ int ath12k_qmi_init_service(struct ath12k_base *ab);
+ void ath12k_qmi_free_resource(struct ath12k_base *ab);

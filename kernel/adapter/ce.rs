@@ -873,21 +873,36 @@ impl Mapping {
     /// Powered host-side halt, with original firmware OFF and host joins
     /// established by the recovery caller. Never an allocation-release proof.
     pub(super) fn halt_ce_after_off(&self, session: &mut ce_hw::halt::Session) -> Result {
+        self.with_ce_halt(session, |session, io| session.after_off(io))
+    }
+
+    /// Recheck the retained powered CE requests without writing hardware.
+    pub(super) fn verify_ce_held(&self, session: &mut ce_hw::halt::Session) -> Result {
+        self.with_ce_halt(session, |session, io| session.verify_held(io))
+    }
+
+    fn with_ce_halt(
+        &self,
+        session: &mut ce_hw::halt::Session,
+        operation: impl FnOnce(
+            &mut ce_hw::halt::Session,
+            &mut PoweredCeIo<'_>,
+        ) -> core::result::Result<(), ce_hw::halt::Error<Error>>,
+    ) -> Result {
         use ce_hw::{halt, observation};
         let chip = self.verify_fixed_windows()?;
         if session.boot() != self.boot || session.chip() != chip {
             return Err(EINVAL);
         }
-        session
-            .after_off(&mut PoweredCeIo(self))
-            .map_err(|error| match error {
-                halt::Error::Observe(observation::Error::Access(error))
-                | halt::Error::Write(error) => error,
-                halt::Error::FirmwareActive(_) => EBUSY,
-                halt::Error::Foreign => EINVAL,
-                halt::Error::Timeout(_) => ETIMEDOUT,
-                _ => EIO,
-            })?;
+        operation(session, &mut PoweredCeIo(self)).map_err(|error| match error {
+            halt::Error::Observe(observation::Error::Access(error)) | halt::Error::Write(error) => {
+                error
+            }
+            halt::Error::FirmwareActive(_) => EBUSY,
+            halt::Error::Foreign => EINVAL,
+            halt::Error::Timeout(_) => ETIMEDOUT,
+            _ => EIO,
+        })?;
         self.verify_fixed_windows()?;
         Ok(())
     }
