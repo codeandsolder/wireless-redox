@@ -8,6 +8,11 @@
 
 mod coefficients;
 mod preparation;
+mod transaction;
+
+pub use transaction::{
+    EngineFailure, EngineFault, EngineHistory, EngineIo, EngineMeasurement, measure,
+};
 
 pub use preparation::{PassConfig, Preparation};
 
