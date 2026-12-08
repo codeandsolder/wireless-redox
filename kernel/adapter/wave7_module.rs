@@ -638,8 +638,12 @@ impl<F: Frontend<Published, RequestBuffer>, G, U: super::recovery::GroupUpper>
         close.and(upper)
     }
 
-    fn join(&mut self) -> Result {
+    fn join_producers(&mut self) -> Result {
         self.publications.for_each(|owner| owner.join_commands())?;
+        self.upper.join_producers()
+    }
+
+    fn join(&mut self) -> Result {
         self.upper.join()
     }
 
