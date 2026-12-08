@@ -3,7 +3,7 @@
 use super::{
     Context, DiscoveryNetdev, Error, Limits, LinkTarget, Policy, Result, Target, ap,
     attributes::{Get, chandef, frequency, link_number, required, selector, unicast},
-    common, existing_link, keys, scan, station, support, target, wiphy,
+    common, dfs, existing_link, keys, scan, station, support, target, wiphy,
 };
 use crate::{
     inventory::{
@@ -414,6 +414,10 @@ pub enum Operation<'a> {
     ChannelSwitch(ap::Switch<'a>),
     /// Set channel.
     SetChannel(Target, LinkTarget, ChannelDef),
+    /// Start actual DFS observation (not a transmit authorization).
+    RadarDetect(dfs::Start),
+    /// Privileged external radar indication; cannot establish RF authority.
+    NotifyRadar(dfs::Report),
     /// Get station information.
     GetStation(Target, [u8; 6]),
     /// Enumerate actual stations or query exactly one original peer.
@@ -633,7 +637,9 @@ const fn route(cmd: u8, dump: bool) -> Result<Route> {
         u::NL80211_CMD_START_AP
         | u::NL80211_CMD_SET_BEACON
         | u::NL80211_CMD_STOP_AP
-        | u::NL80211_CMD_CHANNEL_SWITCH => Route::new(Ap, true, true),
+        | u::NL80211_CMD_CHANNEL_SWITCH
+        | u::NL80211_CMD_RADAR_DETECT
+        | u::NL80211_CMD_NOTIFY_RADAR => Route::new(Ap, true, true),
         u::NL80211_CMD_CONTROL_PORT_FRAME => Route::new(Interface, true, true),
         _ => return Err(Error::UNSUPPORTED),
     })
@@ -877,6 +883,13 @@ fn ap_operation<'a, P: ProfileSource>(
             existing_link(registry, t, attrs)?,
             policy,
         )?),
+        u::NL80211_CMD_RADAR_DETECT => Operation::RadarDetect(dfs::start(
+            attrs,
+            t,
+            existing_link(registry, t, attrs)?,
+            policy,
+        )?),
+        u::NL80211_CMD_NOTIFY_RADAR => Operation::NotifyRadar(dfs::report(attrs, t)?),
         u::NL80211_CMD_SET_CHANNEL => {
             Operation::SetChannel(t, existing_link(registry, t, attrs)?, chandef(attrs)?)
         }
