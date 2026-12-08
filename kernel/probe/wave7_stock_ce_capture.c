@@ -20,6 +20,7 @@
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
 #include <linux/uaccess.h>
+#include <linux/timer.h>
 
 enum {
 	CE_COUNT = 12,
@@ -40,6 +41,8 @@ enum {
 	ABI_AHB_CLEANUP_RETURN = 0x4c3e8,
 	ABI_HYBRID_CLEANUP_RETURN = 0x45458,
 	ABI_QMI_HANDLE = 0x20,
+	ABI_REPLENISH_TIMER = 0x2098,
+	ABI_REPLENISH_CALLBACK = 0x415a8,
 	ABI_MODE_SEND_RETURN = 0x2ecc4,
 	ABI_QMI_SEND = 0x1a58,
 	ABI_QMI_DECODE = 0x1008,
@@ -85,9 +88,9 @@ enum halt_state {
 	HALT_UNSEEN, HALT_OBSERVED, HALT_ACKNOWLEDGED, HALT_REJECTED,
 };
 
-static bool qualify_ahb_halt;
-module_param(qualify_ahb_halt, bool, 0400);
-MODULE_PARM_DESC(qualify_ahb_halt, "Lab only: halt integrated host CE after verified OFF and stock producer joins");
+static unsigned int qualify_ce_halt;
+module_param(qualify_ce_halt, uint, 0400);
+MODULE_PARM_DESC(qualify_ce_halt, "Lab only: 1=integrated, 3=both after verified OFF and producer joins");
 
 /*
  * The three SRNG bases are the actual stock HAL source/destination/status
@@ -222,6 +225,7 @@ struct member {
 	stock_read32 read;
 	stock_write32 write;
 	int off_state, halt_state;
+	bool timer_closed;
 	struct qmi_txn *off_txn;
 	void *off_dest;
 	struct task_struct *off_task;
@@ -479,9 +483,9 @@ static bool notrace ce_joined(struct member *m)
 		    (((r[DST_MISC] | r[STATUS_MISC]) & 0x40) ||
 		     ((r[DST_SIZE] || r[STATUS_SIZE] || (r[DST_HALT] & 3)) && (r[DST_HALT] & 3) != 3)))
 			return false;
-		if ((host_source & BIT(ce)) && (r[SRC_HALT] & 0xc) == 8)
+		if ((host_source & BIT(ce)) && (!r[SRC_SIZE] || (r[SRC_HALT] & 0xc) == 8))
 			return false;
-		if ((host_destination & BIT(ce)) && (r[DST_HALT] & 3) == 2)
+		if ((host_destination & BIT(ce)) && (!r[DST_SIZE] || !r[STATUS_SIZE] || (r[DST_HALT] & 3) == 2))
 			return false;
 	}
 	return powered_mapping(m, &selector);
@@ -489,11 +493,11 @@ static bool notrace ce_joined(struct member *m)
 
 /*
  * Bounded, lab-only test. Integrated HIF has joined CE IRQ/work/timer
- * producers before this entry. Hybrid HIF has not joined its timer, so
- * never write its registers. Keep every asserted halt request in place;
+ * producers before this entry. Hybrid HIF requires the separate original
+ * timer shutdown in process context. Keep asserted requests in place;
  * the normal stock shutdown/restart owns the remaining lifecycle.
  */
-static bool notrace halt_ahb_host(struct member *m)
+static bool notrace halt_host(struct member *m)
 {
 	const u32 host_source = BIT(0) | BIT(3) | BIT(4);
 	const u32 host_destination = BIT(1) | BIT(2) | BIT(5) | BIT(9);
@@ -502,7 +506,7 @@ static bool notrace halt_ahb_host(struct member *m)
 
 	for (ce = 0; ce < CE_COUNT; ce++) {
 		u32 *r = m->joined[ce];
-		u32 base = ce * CE_STRIDE;
+		u32 base = m->ce_base + ce * CE_STRIDE;
 
 		if ((host_source & BIT(ce)) && !(r[SRC_HALT] & 4))
 			m->write(m->ab, base + CE_SOURCE_HALT, (r[SRC_HALT] & 0x1b) | 4);
@@ -513,7 +517,7 @@ static bool notrace halt_ahb_host(struct member *m)
 	for (poll = 0; poll < 10; poll++) {
 		all = true;
 		for (ce = 0; ce < CE_COUNT; ce++) {
-			u32 base = ce * CE_STRIDE;
+			u32 base = m->ce_base + ce * CE_STRIDE;
 			u32 src = m->read(m->ab, base + CE_SOURCE_HALT);
 			u32 dst = m->read(m->ab, base + CE_DEST_HALT);
 
@@ -550,8 +554,13 @@ static void notrace observe_join(struct member *m)
 	if (smp_load_acquire(&m->off_state) == OFF_ACKNOWLEDGED &&
 	    current == m->off_task && ce_joined(m)) {
 		result = HALT_OBSERVED;
-		if (!m->ce_base && qualify_ahb_halt)
-			result = halt_ahb_host(m) ? HALT_ACKNOWLEDGED : HALT_REJECTED;
+		if ((!m->ce_base && (qualify_ce_halt & 1)) ||
+		    (m->ce_base && (qualify_ce_halt & 2))) {
+			if (m->ce_base && !smp_load_acquire(&m->timer_closed))
+				result = HALT_REJECTED;
+			else
+				result = halt_host(m) ? HALT_ACKNOWLEDGED : HALT_REJECTED;
+		}
 	}
 	m->halt_end_ns = ktime_get_boottime_ns();
 	smp_store_release(&m->halt_state, result);
@@ -560,7 +569,7 @@ static void notrace observe_join(struct member *m)
 /*
  * The exact stock group cleanup holds both its group and member core
  * serialization across QMI OFF and HIF stop. Observation callbacks do
- * not sleep or use a separate mapping. Only explicit AHB test writes. Only the original
+ * not sleep or use a separate mapping. Only explicit CE halt tests write. Only the original
  * two device arguments and exact callsites are accepted.
  */
 static void notrace observe_ce(unsigned long ip, unsigned long parent_ip,
@@ -736,9 +745,9 @@ static int ce_show(struct seq_file *s, void *unused)
 					   ring->writeback_lsb, ring->writeback_msb);
 			}
 		}
-		seq_printf(s, "join_member=%s off=%d halt=%d txn=%u sent_ns=%llu ack_ns=%llu begin_ns=%llu end_ns=%llu\n",
+		seq_printf(s, "join_member=%s off=%d halt=%d timer_closed=%u txn=%u sent_ns=%llu ack_ns=%llu begin_ns=%llu end_ns=%llu\n",
 			   m->name, smp_load_acquire(&m->off_state),
-			   smp_load_acquire(&m->halt_state), m->off_id,
+			   smp_load_acquire(&m->halt_state), smp_load_acquire(&m->timer_closed), m->off_id,
 			   m->off_sent_ns, m->off_ack_ns,
 			   m->halt_begin_ns, m->halt_end_ns);
 		for (ce = 0; ce < CE_COUNT; ce++)
@@ -750,6 +759,55 @@ static int ce_show(struct seq_file *s, void *unused)
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(ce);
+
+/*
+ * The original hybrid stop omits timer_delete_sync. Only the explicit
+ * both-chip experiment may retire the original retry timer, in sleepable
+ * context while its binding is pinned. The harness must fully unbind and
+ * reprobe even on failure; wifi up alone cannot restore this timer.
+ */
+static ssize_t prepare_hybrid(struct file *file, const char __user *buffer,
+			      size_t count, loff_t *offset)
+{
+	struct member *m = &members[1];
+	struct timer_list *timer;
+	char request[2];
+	ssize_t ret = -EINVAL;
+
+	if (qualify_ce_halt != 3 || count != sizeof(request) || *offset ||
+	    copy_from_user(request, buffer, sizeof(request)) ||
+	    request[0] != '1' || request[1] != '\n')
+		return -EINVAL;
+
+	device_lock(m->dev);
+	if (dev_get_drvdata(m->dev) != m->ab ||
+	    !m->dev->driver || strcmp(m->dev->driver->name, "ath12k_wifi7_ahb") ||
+	    smp_load_acquire(&m->off_state) != OFF_UNSEEN ||
+	    smp_load_acquire(&m->halt_state) != HALT_UNSEEN ||
+	    smp_load_acquire(&m->timer_closed))
+		goto unlock;
+
+	timer = (void *)((u8 *)m->ab + ABI_REPLENISH_TIMER);
+	if ((unsigned long)READ_ONCE(timer->function) != text_base + ABI_REPLENISH_CALLBACK)
+		goto unlock;
+
+	timer_shutdown_sync(timer);
+	if (READ_ONCE(timer->function) || timer_pending(timer))
+		goto unlock;
+
+	smp_store_release(&m->timer_closed, true);
+	*offset += count;
+	ret = count;
+unlock:
+	device_unlock(m->dev);
+	return ret;
+}
+
+static const struct file_operations prepare_fops = {
+	.owner = THIS_MODULE,
+	.open = nonseekable_open,
+	.write = prepare_hybrid,
+};
 
 static void release_capture(void)
 {
@@ -777,6 +835,8 @@ static int __init capture_init(void)
 	struct dentry *file;
 	int ret;
 
+	if (qualify_ce_halt != 0 && qualify_ce_halt != 1 && qualify_ce_halt != 3)
+		return -EINVAL;
 	if (!of_machine_is_compatible("acer,wave7"))
 		return -ENODEV;
 	trace_ops.func = observe_ce;
@@ -817,6 +877,13 @@ static int __init capture_init(void)
 	if (IS_ERR_OR_NULL(file)) {
 		ret = file ? PTR_ERR(file) : -ENOMEM;
 		goto fail;
+	}
+	if (qualify_ce_halt == 3) {
+		file = debugfs_create_file("prepare_hybrid", 0200, capture_dir, NULL, &prepare_fops);
+		if (IS_ERR_OR_NULL(file)) {
+			ret = file ? PTR_ERR(file) : -ENOMEM;
+			goto fail;
+		}
 	}
 	ret = register_ftrace_function(&trace_ops);
 	if (ret)
