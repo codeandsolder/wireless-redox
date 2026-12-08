@@ -567,6 +567,148 @@ pub fn select_fine_delay(
     Some(i16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
+// Original 64-entry phase-distribution table at DLM 0x02217f44.
+const FINE_DISTRIBUTION_WEIGHTS: [u32; 64] = [
+    64, 64, 64, 64, 64, 64, 64, 64, 63, 63, 63, 63, 63, 62, 62, 62, 62, 61, 61, 61, 60, 60, 59, 59,
+    59, 58, 58, 57, 57, 56, 56, 55, 54, 54, 53, 53, 52, 52, 51, 50, 50, 49, 48, 48, 47, 46, 45, 45,
+    44, 43, 42, 42, 41, 40, 39, 39, 38, 37, 36, 36, 35, 34, 33, 32,
+];
+const FINE_DISTRIBUTION_POSITIONS: [i32; 16] = [
+    -1203, -532, 0, 423, 758, 1024, 1235, 1403, 1536, 1642, 1725, 1792, 1845, 1887, 1920, 1946,
+];
+
+fn estimator_signed_phase(delay: i16) -> i32 {
+    let delay = i32::from(delay);
+    if delay & 0x2000 != 0 {
+        delay | !0x3fff
+    } else {
+        delay
+    }
+}
+
+/// Evaluate the recovered per-stage phase-distribution score.
+///
+/// The last candidate has already been replaced with the selected delay,
+/// as in the firmware workspace after delay selection. The calculation
+/// uses bandwidth-dependent bin spacing and a fixed 64-entry kernel.
+/// A positive score sets the estimator's sticky earliest-only flag.
+/// The low-energy sentinel is the original positive value 64536, not a
+/// successful fine measurement or a physical error bound.
+#[must_use = "use the score in the estimator convergence decision"]
+pub fn fine_phase_distribution(
+    candidates: &[FineDelayCandidate],
+    selected: i16,
+    mode: u8,
+) -> Option<i32> {
+    if candidates.is_empty() || candidates.len() > 16 {
+        return None;
+    }
+    let (stride, scale) = match mode {
+        1 => (2, 128),
+        2 => (1, 64),
+        3 => (1, 32),
+        _ => (4, 256),
+    };
+    let selected = estimator_signed_phase(selected);
+    let mut bins = [0_u32; 16];
+    let mut total = 0_u32;
+    for candidate in candidates {
+        let delay = estimator_signed_phase(candidate.delay) - selected;
+        let power = candidate.power >> 4;
+        for (index, bin) in bins.iter_mut().enumerate().step_by(stride) {
+            let center = i32::try_from(index).ok()? * 64;
+            let position = ((delay - center).unsigned_abs() * 64 / scale).min(127) as usize;
+            let weight = if position < 64 {
+                FINE_DISTRIBUTION_WEIGHTS[position]
+            } else {
+                64 - FINE_DISTRIBUTION_WEIGHTS[127 - position]
+            };
+            let contribution = power.wrapping_mul(weight);
+            *bin = bin.wrapping_add(contribution);
+            total = total.wrapping_add(contribution);
+        }
+    }
+    if total < 4096 {
+        return Some(64_536);
+    }
+    let scale = total >> 12;
+    let score = bins
+        .into_iter()
+        .zip(FINE_DISTRIBUTION_POSITIONS)
+        .step_by(stride)
+        .fold(0_i32, |sum, (power, position)| {
+            sum.wrapping_add(position.wrapping_mul((power / scale).cast_signed()))
+        });
+    Some(score >> 12)
+}
+
+/// Power-weighted mean displacement of the *prior* stage's candidates.
+///
+/// The current stage's last entry is intentionally excluded. An empty
+/// prior stage or zero total power yields zero, as in the firmware.
+#[must_use = "retain the spread used to decide whether another stage is required"]
+pub fn fine_prior_spread(candidates: &[FineDelayCandidate]) -> Option<u32> {
+    let (_, prior) = candidates.split_last()?;
+    if candidates.len() > 16 {
+        return None;
+    }
+    let Some(minimum) = prior.iter().map(|candidate| candidate.delay).min() else {
+        return Some(0);
+    };
+    let (sum, power) = prior
+        .iter()
+        .fold((0_u64, 0_u64), |(sum, power), candidate| {
+            let displacement = (i32::from(candidate.delay) - i32::from(minimum)).unsigned_abs();
+            let weight = u64::from(candidate.power);
+            (sum + u64::from(displacement) * weight, power + weight)
+        });
+    u32::try_from(sum.checked_div(power).unwrap_or(0)).ok()
+}
+
+/// Energy inputs to the fine-estimator stage termination rule.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FineStageEnergy {
+    /// Stage-dependent threshold derived from the initial hardware power.
+    pub threshold: u32,
+    /// Initial hardware power less the current stage's measured strength.
+    pub remaining: u32,
+    /// Previous stage's measured strength.
+    pub previous: u32,
+}
+
+/// Decide whether the recovered fine estimator would collect another stage.
+///
+/// The sticky flag must include the current distribution result. Modes
+/// 0..=4 have defined firmware threshold multipliers. Sixteen collected
+/// candidates exhaust the firmware's stage budget regardless of power.
+/// This arithmetic alone does not qualify a hardware transaction.
+#[must_use = "do not execute an unbounded estimator stage sequence"]
+pub fn fine_should_continue(
+    candidates: &[FineDelayCandidate],
+    mode: u8,
+    earliest_only: bool,
+    energy: FineStageEnergy,
+) -> Option<bool> {
+    let multiplier = *[8_u32, 11, 16, 22, 32].get(usize::from(mode))?;
+    let spread = fine_prior_spread(candidates)?;
+    if candidates.len() == 16 {
+        return Some(false);
+    }
+    let minimum = if earliest_only {
+        energy.threshold >> 2
+    } else {
+        energy.threshold
+    };
+    if energy.remaining < minimum {
+        return Some(false);
+    }
+    let limit = energy
+        .threshold
+        .wrapping_sub(energy.previous)
+        .wrapping_mul(multiplier);
+    Some(energy.remaining <= limit && spread <= 256)
+}
+
 /// Retained timing correction inputs from the hardware result workspace.
 ///
 /// These are post-processing values, not the original signed input record.
