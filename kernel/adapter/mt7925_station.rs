@@ -146,6 +146,22 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         Ok(self.registry.lock().begin(station, operation)?)
     }
 
+    /// Reserve the original active pre-key peer without recycling its
+    /// status or link owner. All physical publication remains serialized
+    /// by the Port and station-operation gate.
+    #[inline(never)]
+    pub(crate) fn begin_advance(
+        &self,
+        station: Station,
+        next: control::StationState,
+    ) -> core::result::Result<Ticket, Failure> {
+        let _operation = self.operation.lock();
+        if !self.status.all_idle() {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        Ok(self.registry.lock().begin_advance(station, next)?)
+    }
+
     pub(super) fn begin_interface(
         &self,
         station: Station,
@@ -266,7 +282,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             }
             let plan = control::Plan::new(&registry, ticket, requests).map_err(Failure::Control)?;
             // Firmware may steer packets from another WCID through this BSS.
-            if plan.changes_bss()
+            if (plan.changes_bss() || ticket.advance().is_some())
                 && (!self.status.all_idle() || context.offchannel.immediate_scan_retained())
             {
                 return Err(Failure::Kernel(EBUSY));
@@ -313,8 +329,14 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
                 .map_err(Failure::Control)?;
             return Err(Failure::Hardware(error));
         }
-        plan.complete(&mut self.registry.lock(), outcome)
-            .map_err(Failure::Control)?;
+        {
+            let mut registry = self.registry.lock();
+            plan.complete(&mut registry, outcome)
+                .map_err(Failure::Control)?;
+            if ticket.advance().is_some() && outcome == Outcome::Failed {
+                self.status.close_station(ticket.station())?;
+            }
+        }
         result.map_err(Failure::Kernel)?.map_err(Failure::Firmware)
     }
 
@@ -358,6 +380,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         keys: &mut Keys<K>,
         operation: rx_security::Operation,
         bindings: &[key::Binding],
+        initial: bool,
     ) -> core::result::Result<(), Failure> {
         let _operation = self.operation.lock();
         let (phase, _) = keys
@@ -369,19 +392,20 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         let mut inventory = KBox::new_uninit(GFP_KERNEL)
             .map_err(|_| Failure::Kernel(ENOMEM))?
             .write(const { key::Inventory::new() });
-        let batch = key::Batch::new(
-            &self.registry.lock(),
-            keys,
-            operation,
-            bindings,
-            &mut inventory,
-        )
+        let batch = {
+            let registry = self.registry.lock();
+            if initial {
+                key::Batch::initial(&registry, keys, operation, bindings, &mut inventory)
+            } else {
+                key::Batch::new(&registry, keys, operation, bindings, &mut inventory)
+            }
+        }
         .map_err(Failure::Key)?;
         if !context.ready_for(self.status.epoch()) {
             return Err(Failure::Hardware(boot::Error::WrongEpoch));
         }
         for station in batch.affected() {
-            if self.registry.lock().record(station)?.phase != Phase::Prepared {
+            if !initial && self.registry.lock().record(station)?.phase != Phase::Prepared {
                 self.status.quiesced(station)?;
             }
         }
@@ -394,7 +418,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             Ok(receipt) => {
                 if let Err(error) = receipt.commit(&mut registry) {
                     for station in batch.affected() {
-                        Self::fault_key_station(&mut registry, station)?;
+                        self.fault_key_station(&mut registry, station)?;
                     }
                     return Err(Failure::Key(error));
                 }
@@ -409,7 +433,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
                     }
                 ) {
                     for station in batch.affected() {
-                        Self::fault_key_station(&mut registry, station)?;
+                        self.fault_key_station(&mut registry, station)?;
                     }
                 }
                 Err(Failure::KeyFirmware(error))
@@ -418,13 +442,17 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
     }
 
     fn fault_key_station(
+        &self,
         registry: &mut Registry,
         station: Station,
     ) -> core::result::Result<(), Failure> {
-        if registry.record(station)?.phase == Phase::Prepared {
-            registry.fail_prepared(station)?;
-        } else {
-            registry.fail_closed(station)?;
+        match registry.record(station)?.phase {
+            Phase::Prepared => registry.fail_prepared(station)?,
+            Phase::Active => {
+                registry.fail_active_key(station)?;
+                self.status.close_station(station)?;
+            }
+            _ => registry.fail_closed(station)?,
         }
         Ok(())
     }

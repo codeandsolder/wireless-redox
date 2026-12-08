@@ -135,6 +135,12 @@ mod mt7925_pci;
 mod mt7925_production;
 #[allow(
     dead_code,
+    reason = "management service is staged until operational admission is qualified"
+)]
+#[path = "../../adapter/mt7925_runtime_control.rs"]
+mod mt7925_runtime_control;
+#[allow(
+    dead_code,
     reason = "native graph also contains independently staged frontend operations"
 )]
 #[path = "../../adapter/mt7925_regulatory.rs"]
