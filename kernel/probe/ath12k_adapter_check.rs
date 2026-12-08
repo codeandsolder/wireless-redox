@@ -674,6 +674,9 @@ mod startup_codegen {
         fn join(&mut self) -> Result {
             Err(ENOTSUPP)
         }
+        fn halt_powered_dma(&mut self, _: &super::remoteproc::UserPd) -> Result {
+            Err(ENOTSUPP)
+        }
         fn fence_dma(&mut self) -> Result {
             Err(ENOTSUPP)
         }
@@ -686,6 +689,9 @@ mod startup_codegen {
     }
     struct ProbeUpper;
     impl super::recovery::GroupUpper for ProbeUpper {
+        fn join_producers(&mut self) -> Result {
+            Err(ENOTSUPP)
+        }
         fn close(&mut self) -> Result {
             Err(ENOTSUPP)
         }

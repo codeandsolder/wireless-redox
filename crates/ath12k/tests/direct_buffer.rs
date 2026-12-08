@@ -483,6 +483,12 @@ impl wireless_ath12k::platform_lifecycle::Ops for FenceOps {
     ) -> Result<(), ()> {
         Ok(())
     }
+    fn join_producers(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn join_group_callbacks(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
     fn drain_group(
         &mut self,
         _: &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
