@@ -25,6 +25,15 @@ pub(crate) struct GccRegisters {
     pub(crate) pcie_axi_s_bridge: u32,
     pub(crate) pcie_link_down: u32,
     pub(crate) pcie_sticky: u32,
+    pub(crate) q6_axim: u32,
+    pub(crate) q6_axis: u32,
+    pub(crate) q6_ahb: u32,
+    pub(crate) q6_ahb_s: u32,
+    pub(crate) q6ss_atbm: u32,
+    pub(crate) q6_tsctr: u32,
+    pub(crate) q6ss_pclkdbg: u32,
+    pub(crate) wcss_ecahb: u32,
+    pub(crate) q6ss_trig: u32,
 }
 
 /// Readback of one reset request, not the associated hardware completion.
@@ -317,6 +326,7 @@ mod tests {
             pcie_axi_s_bridge: 0xffff_fffb,
             pcie_link_down: 0xffff_fffe,
             pcie_sticky: 0xffff_fff0,
+            ..Default::default()
         };
         assert!(
             RESETS
