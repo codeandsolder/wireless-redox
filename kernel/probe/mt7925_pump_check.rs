@@ -940,6 +940,7 @@ static PREPARE_BOOT: fn(
 // evidence callbacks. No instance is constructed or registered by this
 // module, and neither callback manufactures a publication fence.
 struct ScanQualification {
+    layout: wireless_mt7925::scan::retirement::Layout,
     request: fn(
         wireless_ieee80211::channel::Channel,
         bool,
@@ -954,6 +955,10 @@ struct ScanQualification {
 // SAFETY: this is a code-generation witness for a host-supplied physical
 // qualification. A real binding must supply the documented evidence.
 unsafe impl prod::scan_service::Qualification<PciFrontend> for ScanQualification {
+    fn retirement_layout(&self) -> wireless_mt7925::scan::retirement::Layout {
+        self.layout
+    }
+
     fn requests(
         &mut self,
         channel: wireless_ieee80211::channel::Channel,

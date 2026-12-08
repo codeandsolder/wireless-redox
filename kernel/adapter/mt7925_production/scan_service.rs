@@ -18,7 +18,7 @@ use wireless_cfg80211::{
     scan::Ticket,
 };
 use wireless_ieee80211::channel::{Band, Channel};
-use wireless_mt7925::offchannel;
+use wireless_mt7925::{offchannel, scan::retirement::Layout};
 
 use super::{DResult, Device, Wake, scan::ScanState};
 use crate::{
@@ -56,6 +56,8 @@ impl Requests {
 /// timer, quiet RX queue or scan-done event alone is not that guarantee.
 /// Callbacks must not acquire the original Core or reenter the Port.
 pub(crate) unsafe trait Qualification<P: Frontend>: Send + 'static {
+    /// The actual original firmware images must qualify this layout.
+    fn retirement_layout(&self) -> Layout;
     fn requests(&mut self, channel: Channel, passive: bool, now_ms: u64) -> DResult<Requests>;
     fn fence(&mut self, live: &mut Live<'_, P>, ticket: offchannel::Ticket) -> Result<bool>;
 }
@@ -277,7 +279,7 @@ where
         revision: wireless_mt7925::regulatory_gate::Ticket,
     ) -> DResult<()> {
         let session = Session::prepare::<P>(live, ticket, input, revision).map_err(errno)?;
-        self.batch = Some(Batch::new(session, self.timing.drain_ms));
+        self.batch = Some(Batch::new(session, self.timing.drain_ms, self.qualified.retirement_layout()));
         Ok(())
     }
 

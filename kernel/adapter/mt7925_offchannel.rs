@@ -10,7 +10,10 @@ use kernel::{
     sync::{Arc, Mutex},
 };
 use wireless_mt7925::{
+    boot::{self, Control},
     dma_link,
+    mmio::Address,
+    scan::retirement::{Layout, Observation},
     mcu::Response,
     offchannel::{self, Notice, Owner, Prepared, Progress, Ticket},
     regulatory::Regulatory,
@@ -23,6 +26,7 @@ use wireless_mt7925::{
 use super::{
     mt7925::{ReceiveSink, monotonic_ms},
     mt7925_inbox::Events,
+    mt7925_irq::ControlPlane,
     mt7925_scan::Routes,
     mt7925_service::Engine,
 };
@@ -262,6 +266,35 @@ impl Controller {
                 },
             )
             .map_err(Failure::Kernel)?
+    }
+
+    /// Observe the original scan's autonomous cleanup before attempting
+    /// the separate firmware publication barrier. The original Port
+    /// excludes competing off-channel operations throughout this call.
+    pub(crate) fn scan_cleanup(
+        &self,
+        control: &Arc<ControlPlane>,
+        layout: Layout,
+        ticket: Ticket,
+    ) -> Result<bool> {
+        let _operation = self.operation.lock();
+        if control.epoch() != self.epoch {
+            return Err(EINVAL);
+        }
+        let sequence = self.state.lock().scan_retirement_sequence(ticket).map_err(|_| EINVAL)?;
+        let observed = ControlPlane::port(control)
+            .transaction(|registers, _| {
+                layout.observe(sequence, |address| {
+                    registers.read(Address::Physical(address)).map_err(boot::Error::Register)
+                })
+            })
+            .map_err(|_| EIO)?;
+        match observed {
+            Observation::Pending => Ok(false),
+            Observation::Clean => Ok(true),
+            Observation::LayoutMismatch => Err(ENODEV),
+            Observation::Unavailable => Err(EIO),
+        }
     }
 
     /// # Safety
