@@ -9,19 +9,19 @@
  #include <linux/module.h>
  #include <linux/slab.h>
  #include <linux/remoteproc.h>
-@@ -40,6 +42,11 @@
+@@ -39,6 +41,11 @@
+ module_param_named(tx_tso, ath12k_tx_tso, bool, 0444);
  MODULE_PARM_DESC(tx_tso, "Enable experimental Ethernet TX segmentation offload");
  EXPORT_SYMBOL(ath12k_tx_tso);
- 
++
 +/* Test module only; never use this path for crash recovery or partial boot. */
 +static bool wave7_group_probe;
 +module_param(wave7_group_probe, bool, 0400);
 +MODULE_PARM_DESC(wave7_group_probe, "Lab: retain both Wave7 DMA ring owners through the powered group barrier");
-+
+ 
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
- 
-@@ -2199,6 +2206,163 @@
+@@ -2199,6 +2206,165 @@
  	}
  }
  
@@ -36,16 +36,18 @@
 +	for (i = 0; i < 2; i++) {
 +		struct ath12k_base *ab = ag->ab[i];
 +
-+		if (!ab || ab->hif.bus != ATH12K_BUS_AHB ||
++		if (!ab ||
 +		    !ab->hw_group_ref ||
 +		    !ath12k_ab_to_ahb(ab)->userpd_booted ||
 +		    READ_ONCE(ath12k_ab_to_ahb(ab)->root_ssr_crashed) ||
 +		    test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) ||
 +		    ab->hw_params->ce_count != 12)
 +			return false;
-+		if (ab->hw_rev == ATH12K_HW_IPQ5332_HW10)
++		if (ab->hw_rev == ATH12K_HW_IPQ5332_HW10 &&
++		    ab->hif.bus == ATH12K_BUS_AHB)
 +			chips |= BIT(0);
-+		else if (ab->hw_rev == ATH12K_HW_QCN6432_HW10)
++		else if (ab->hw_rev == ATH12K_HW_QCN6432_HW10 &&
++			 ab->hif.bus == ATH12K_BUS_HYBRID)
 +			chips |= BIT(1);
 +		else
 +			return false;
@@ -185,19 +187,19 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2216,6 +2380,12 @@
+@@ -2215,6 +2381,12 @@
+ 	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
- 
++
 +	if (wave7_group_eligible(ag)) {
 +		ath12k_wave7_group_cleanup(ag);
 +		mutex_unlock(&ag->mutex);
 +		return;
 +	}
-+
+ 
  	ath12k_core_hw_group_stop(ag);
  
- 	for (i = 0; i < ag->num_devices; i++) {
 --- a/drivers/net/wireless/ath/ath12k/ahb.c
 +++ b/drivers/net/wireless/ath/ath12k/ahb.c
 @@ -325,6 +325,21 @@
