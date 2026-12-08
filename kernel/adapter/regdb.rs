@@ -86,6 +86,10 @@ pub(crate) struct Domain {
 }
 
 impl Domain {
+    pub(crate) const fn alpha2(&self) -> [u8; 2] {
+        self.alpha2
+    }
+
     pub(crate) fn source(&self) -> Source<'_> {
         Source::ordered(self.rules.as_slice())
     }

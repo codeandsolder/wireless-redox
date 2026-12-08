@@ -14,7 +14,8 @@ pub use owner::{
     NetworkGrant, NetworkSlot, Owner, Resources, RetuneId, StartError, Ticket,
 };
 pub use policy::{
-    Admission, Afc, Classes, DfsRegion, DfsRegions, Edca, Environment, Limits, NetworkEvidence,
-    Operation, OwnedPolicy, Phy, Policy, PolicyProvider, PowerClass, PowerEvidence, RadioChannel,
-    RadioFeatures, Request, Restrictions, Rule, Source, Wmm,
+    Admission, Afc, Classes, DfsRegion, DfsRegions, Edca, Environment, HostScanPolicy, Limits,
+    NetworkEvidence, Operation, OwnedPolicy, Phy, Policy, PolicyProvider, PowerClass,
+    PowerEvidence, RadioChannel, RadioFeatures, Request, Restrictions, Rule, ScanCeiling, Source,
+    Wmm,
 };
