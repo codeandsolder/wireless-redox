@@ -23,6 +23,10 @@ pub const DEFAULT_ENTRIES: u32 =
 /// Maximum hardware link-bank count encoded by descriptor cookies.
 pub const MAX_BANKS: usize = rx_link::BANKS as usize;
 
+pub(crate) const fn registers() -> Result<Registers, srng_hw::Error> {
+    Registers::new(Space::Device, 0x00a3_4d3c, 0x00a3_70b8)
+}
+
 /// Invalid idle-list geometry or initialization state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -139,7 +143,7 @@ impl Plan {
             return Err(Error::Capacity);
         }
         let ring = srng_hw::Plan::new(Parameters {
-            registers: Registers::new(Space::Device, 0x00a3_4d3c, 0x00a3_70b8)?,
+            registers: registers()?,
             direction: Direction::Source,
             ring_id: srng_hw::WBM_IDLE_RING_ID,
             geometry,

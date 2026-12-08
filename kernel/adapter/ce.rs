@@ -801,7 +801,7 @@ impl Mapping {
         })
     }
 
-    fn verify_ce_window(&self) -> Result<ce_hw::Chip> {
+    fn verify_fixed_windows(&self) -> Result<ce_hw::Chip> {
         match &self.registers {
             Registers::Direct { .. } => Ok(ce_hw::Chip::Ipq5332),
             Registers::Hybrid { bar, .. } => {
@@ -828,7 +828,7 @@ impl Mapping {
     /// access against power/reset transitions. A fixed-window witness
     /// is not valid across a reset, so recheck the hybrid selector.
     pub(super) fn observe_ce(&self) -> Result<ce_hw::observation::Observation> {
-        let chip = self.verify_ce_window()?;
+        let chip = self.verify_fixed_windows()?;
         let observed = ce_hw::observation::Observation::read(self.boot, chip, |register| {
             self.read_register(register)
         })
@@ -836,7 +836,23 @@ impl Mapping {
             ce_hw::observation::Error::Access(error) => error,
             ce_hw::observation::Error::Unavailable(_) => EIO,
         })?;
-        self.verify_ce_window()?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Read the common UMAC inventory and WBM idle link list through
+    /// the original powered fixed-window mapping.
+    pub(super) fn observe_umac(&self) -> Result<dp_hw::observation::Observation> {
+        self.verify_fixed_windows()?;
+        let observed = dp_hw::observation::Observation::read(self.boot, |register| {
+            self.read_register(register)
+        })
+        .map_err(|error| match error {
+            dp_hw::observation::Error::Read(srng_hw::ReadError::Access(error)) => error,
+            dp_hw::observation::Error::Read(srng_hw::ReadError::Unavailable(_)) => EIO,
+            dp_hw::observation::Error::Geometry(_) => EINVAL,
+        })?;
+        self.verify_fixed_windows()?;
         Ok(observed)
     }
 
@@ -844,7 +860,7 @@ impl Mapping {
     /// established by the recovery caller. Never an allocation-release proof.
     pub(super) fn halt_ce_after_off(&self, session: &mut ce_hw::halt::Session) -> Result {
         use ce_hw::{halt, observation};
-        let chip = self.verify_ce_window()?;
+        let chip = self.verify_fixed_windows()?;
         if session.boot() != self.boot || session.chip() != chip {
             return Err(EINVAL);
         }
@@ -858,7 +874,7 @@ impl Mapping {
                 halt::Error::Timeout(_) => ETIMEDOUT,
                 _ => EIO,
             })?;
-        self.verify_ce_window()?;
+        self.verify_fixed_windows()?;
         Ok(())
     }
 
