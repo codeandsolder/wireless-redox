@@ -35,6 +35,10 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
+    pub(crate) const fn activation(self) -> Activation {
+        self.activation
+    }
+
     pub(crate) const fn target(self) -> VifTarget {
         self.target
     }
@@ -55,7 +59,7 @@ impl Binding {
         self.physical
     }
 
-    fn validate<P: ProfileSource>(&self, registry: &Registry<'_, P>) -> Result {
+    pub(crate) fn validate<P: ProfileSource>(&self, registry: &Registry<'_, P>) -> Result {
         let interface = self.activation.interface();
         let view = registry
             .resolve(

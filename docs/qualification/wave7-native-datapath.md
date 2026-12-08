@@ -1,0 +1,167 @@
+# Wave7 native datapath
+
+## Station TX transaction (issue #357)
+
+The station bridge retains the scheduler reservation while mapping the
+original skb. A reusable process-context staging allocation separates
+RF admission, physical-peer qualification and DMA mapping. The caller
+must serialize the shared station, key and RF state through publication.
+A physical route is checked again under the controller's original peer
+and ingress locks. AQL arming precedes the descriptor doorbell; a failed
+unpublished transaction returns the original skb and reservation.
+Once the accounting callback indicates possible visibility, only the
+original physical terminal or fenced recovery path may retire it.
+
+The station terminal joins the complete physical owner, not a TSO
+segment. It discharges AQL with unmeasured airtime, preserves actual ACK
+evidence and returns the original skb for status or disposal.
+
+The current Ethernet offload path qualifies only the supported
+single-link station route and exact hardware key authority. Clear
+control-port traffic after key installation needs the actual native
+WiFi/HTT firmware exception, not an Ethernet descriptor with invented
+crypto metadata. AP and STA runtime producer integration, the remaining
+RX delivery and control/status path, and physical qualification are
+still part of #357.
+
+## Target build evidence
+
+On the Wave7 ARM64 Linux 6.18.64 target, the station transaction and
+existing adapter code were instantiated together on the published
+#265 foundation (199cb71). The new compile-only fixture is
+`kernel/probe/wave7_datapath_check.rs`. Integration into the shared
+probe requires declaring the Wave7 datapath and fixture modules, and
+adding `-Zemit-stack-sizes` to the ath12k adapter object's Rust flags.
+Those shared probe files remain with the #266 owner for coordination.
+
+With these declarations, the actual target object compiled and
+`kernel/probe/check-stack.sh 2048 ath12k_adapter_check.o` passed:
+1,205 functions, maximum frame 2,032 bytes. The new physical TX
+publication path is at most 1,952 bytes. The existing RX admission
+frame was reduced by separating single-MSDU and aggregate scratch;
+ordinary single-MSDU admission still needs no new allocation.
+
+This is code-generation evidence, not a physical traffic result.
+
+## Scheduler producer and deferred delivery checkpoint
+
+The station cursor now executes bounded AC rounds against the original
+shared scheduler; the resolver returns the actual live link for the selected
+route. It tries qualified physical rings without remapping a private skb,
+requeues only definite never-visible backpressure, retires failed originals
+with their status owner, and releases every selected queue. A lost private
+physical owner requires group recovery, and empty staging activity must not
+obstruct the fence. The common endpoint accepts the original normalized skb
+into the shared queue, while netlink control requests commit their actual
+cookies through the same gate.
+
+Deferred RX captures the original endpoint activation, verifies it matches
+the actual inventory activation, revalidates the live physical peer, key
+epoch and authenticated proof, and checks current controlled-port admission
+for every delivered frame. Process-context Ethernet uses netif_rx, retaining
+the exact endpoint through enqueue; netlink traffic retains the original
+encoded destination without Ethernet fallback. Terminal TX status uses the
+original CPU-owned linear skb, retains pre-send failures, and never retries
+an attempted multicast (which may partially succeed).
+
+Actual target object qualification on bc474a1 with both the endpoint and
+genlink adapters instantiated: 1,242 functions, maximum frame 2,032 bytes,
+2,048-byte limit. No physical traffic claim. The production frontend must
+supply real link resolution, worker wakeups and the original namespace;
+AP/control integration and native-WiFi clear EAPOL exception remain.
+
+## Published-foundation reconciliation
+
+#266 published at 182f06d and #334 at 9b000ed. The Wave7 candidate
+uses the actual common link queue index and WMM classification (including
+the original skb priority), exact endpoint activation, native pairwise
+key table and common bounded control-port status queue. Reserve a
+notification credit before acceptance and commit only after successful
+scheduler enqueue. Requalify the retained netlink request under the
+current association and check its actual Ethernet bytes. Before terminal
+completion or cancellation, match the reserved route/cookie. Original
+linear skb storage backs status encoding; the common frontend event
+transaction must send outside its control lock and finish exactly once
+after transport. No second status owner or allocator is needed.
+
+Upstream scatter control-port RX encoding is retained. The final candidate
+on 9b000ed passed ARM64 ath12k adapter object code generation with 1,257
+functions and maximum 2,032-byte stack frame (2,048-byte limit). The
+compile-only probe includes genl and netdev adapters and uses the managed
+cache. No installable production module or physical traffic is claimed.
+
+## Recovered datapath, clear control exception and fenced retirement (2026-12-08)
+
+Recovered e4048ee onto c7803ec without conflicts (ecf7d05).
+The clear EAPOL path constructs the original AP/STA three-address native
+802.11 MPDU with the appropriate DS bits, SNAP and optional QoS control.
+The original Ethernet skb is retained unchanged until retirement;
+only the exceptional native frame and its extension are separately mapped.
+Normal Ethernet TX remains on the existing DMA path. The original boot-scoped
+Ethernet bank and peer route are retained, and the per-packet TCL metadata
+sets VALID_HTT and TO_FW. The 72-byte MSDU extension overrides RAW/OPEN;
+its aligned 32-byte HTT trailer has the no-encryption flag, host descriptor
+pool, and zero remaining words. Reference: pinned Linux 6.18.64
+ath12k/dp_tx.c (extension, HTT metadata and different-encapsulation branches),
+hal_desc.h and dp.h. Actual firmware assignment of raw-frame sequence
+numbers is not inferred from Ethernet encapsulation. A device-qualified
+raw sequence owner or an original host-assigned sequence is required;
+non-QoS uses the original interface sequence owner, not a new counter.
+
+Terminal retirement preserves original boot identity and rejects foreign
+quiescence proofs. A genuine WBM completion and a fence-aborted packet are
+distinct even when neither has positive ACK evidence. Aggregates preserve
+whether any constituent required fenced retirement. Shared station AQL uses
+discard_after_fence for aborted owners and complete for WBM terminal owners.
+
+Focused host evidence: 103 ce_owner tests (including exact EAPOL descriptor,
+AP/STA framing, QoS/non-QoS, original Ethernet bytes), two tx_aggregate
+tests, seven ul_ofdma tests; strict affected Clippy passed. Actual ARM64
+6.18.64 adapter object: 1,269 functions, max 2,032 bytes. The entire ath12k
+object: 760 functions, max 1,952 bytes. Shared MAC: 446 functions, max 1,744
+bytes. All pass the 2,048-byte limit. Enabling stack metadata for the whole
+ath12k crate exposed 3,152-byte UL OFDMA arm and two other oversized frames.
+Reserve/revalidate now visit individual qualified members rather than
+copying a second full Prepared snapshot; tests reject a changed non-wire
+member rate admission before permitting the original unchanged request.
+The publication call boundary also avoids excess inlined stack scratch.
+The source is ee19617; compile-only declarations and stack metadata flags
+were applied only in scratch, not to another worker's Kbuild ownership.
+
+Remaining: concrete #355/#356 module and control composition, real deferred
+terminal/credit work and AP TX/PS wiring, raw EAPOL sequence ownership and
+physical behavior verification. No hardware traffic or installable Wave7
+module claimed. #361's queued dc17a9b changes the common endpoint Submission
+and credit/TX statistics contract; reconcile the Wave7 producer against the
+actual publication order, using deferred acceptance and terminal accounting
+rather than counting shared enqueue as a physical transmission.
+
+## Combined AP/STA ownership and split producer recovery
+
+Recovered 2fec48d's common AP scheduler, role-specific route receipts,
+intrusive allocation-free terminal list and firmware clear-control exception.
+DataCharge erases the role type without erasing the original route, ticket
+or boot. Failed shared terminal/status joins retain the original owner.
+RX delivers bounded whole-MPDU batches with exact endpoint activation and
+out-of-Core control transport. The restored TX pump plans under Core, stages
+and unmaps private DMA outside Core, and revalidates the original publication
+before the physical doorbell. Staging retains an owned admission lease.
+Producer join precedes the physical fence. No separate packet queue,
+authorization database or scheduler credit is introduced.
+
+164 focused host tests passed (MAC runtime, AP runtime TX, terminal,
+cfg80211 dispatch, ath12k RX delivery, TX aggregate and CE owner).
+Linux 6.18.64 ARM64 combined compile-only object qualification at e46b703:
+adapter 1380 functions, maximum 2032 bytes; MAC 446, maximum 1744;
+ath12k 762, maximum 1952. All 2588 functions pass the 2048-byte limit.
+The isolated build incorporated the #355-owned admission API (9b66bde)
+and UL OFDMA stack correction (e9d7272), plus temporary probe module
+declarations, lifetime annotations and stack instrumentation. These
+qualification-only changes are not a second implementation.
+
+Remaining: actual #355/#356 module and control-owner integration,
+AP physical dequeue/link projection and control-port bindings, #361
+deferred endpoint acceptance/terminal statistics, hardware fence and RF
+qualification. Station-only producer selection defers a selected AP route;
+the combined AP/STA physical producer must resolve both original roles.
+No installable module or physical traffic result is claimed.

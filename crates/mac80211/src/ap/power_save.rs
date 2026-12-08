@@ -406,6 +406,15 @@ impl Station {
         self.asleep
     }
 
+    /// Whether ordinary scheduler TX may be handed to the physical
+    /// producer. Firmware-owned buffering accepts packets while asleep;
+    /// a host-owned service period must retain its exclusive dispatch.
+    #[must_use = "keep ordinary traffic outside an active host service period"]
+    pub const fn ordinary_tx(&self) -> bool {
+        matches!(self.policy.service, PowerSaveOwner::Firmware)
+            || (!self.asleep && self.service.is_none())
+    }
+
     /// Change the station sleep state. Existing packets remain owned; wake
     /// drainage is explicit and must wait for an outstanding service status.
     ///

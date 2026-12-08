@@ -108,6 +108,7 @@ enum State<T> {
         shared: ManuallyDrop<T>,
         remaining: u16,
         failed: bool,
+        fenced: bool,
     },
     Finished,
 }
@@ -119,6 +120,8 @@ pub struct Completed<T> {
     pub owner: T,
     /// Whether every segment reported acknowledgment.
     pub acknowledged: bool,
+    /// Whether any segment required a device fence rather than terminal WBM.
+    pub fenced: bool,
 }
 
 /// Failed aggregate batch submission.
@@ -270,6 +273,7 @@ impl<T> Aggregate<T> {
             shared: ManuallyDrop::new(shared),
             remaining: self.count.get(),
             failed: false,
+            fenced: false,
         };
         match pool.submit_batch(ring, entries, write, account) {
             Ok(count) => Ok(count),
@@ -300,26 +304,38 @@ impl<T> Aggregate<T> {
         &mut self,
         segment: Segment<E>,
         acknowledged: bool,
+        fence: bool,
         cleanup: impl FnOnce(E),
     ) -> Option<Completed<T>> {
         // Caller already validated a published aggregate and its unique
         // segment token. Finish all extension accesses before decrementing.
         cleanup(segment.extension);
         if let State::Published {
-            remaining, failed, ..
+            remaining,
+            failed,
+            fenced,
+            ..
         } = &mut self.state
         {
             *failed |= !acknowledged;
+            *fenced |= fence;
             *remaining -= 1;
             if *remaining != 0 {
                 return None;
             }
         }
         let state = replace(&mut self.state, State::Finished);
-        if let State::Published { shared, failed, .. } = state {
+        if let State::Published {
+            shared,
+            failed,
+            fenced,
+            ..
+        } = state
+        {
             Some(Completed {
                 owner: ManuallyDrop::into_inner(shared),
                 acknowledged: !failed,
+                fenced,
             })
         } else {
             self.state = state;
@@ -351,7 +367,7 @@ impl<T> Aggregate<T> {
             });
         }
         let acknowledged = completion.terminal.release().acknowledged();
-        Ok(self.retire(completion.owner, acknowledged, cleanup))
+        Ok(self.retire(completion.owner, acknowledged, false, cleanup))
     }
 
     /// Retire a segment recovered by the quiesced cookie-pool drain.
@@ -377,7 +393,7 @@ impl<T> Aggregate<T> {
                 owner: segment,
             });
         }
-        Ok(self.retire(segment, false, cleanup))
+        Ok(self.retire(segment, false, true, cleanup))
     }
 
     /// Abandon a never-published aggregate and recover the shared owner.
