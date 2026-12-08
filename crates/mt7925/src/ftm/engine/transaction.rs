@@ -2,7 +2,10 @@
 //! Ordered, bounded TOAE measurement on an independently owned PHY.
 
 use super::{Banks, EngineInput, Preparation, RegisterChange, StageConfig, candidate_selector};
-use crate::ftm::fine::{FineDelayCandidate, FineEstimate, FineSearch};
+use crate::{
+    ftm::fine::{FineDelayCandidate, FineEstimate, FineSearch},
+    session::Epoch,
+};
 
 const RESET: u32 = 0x830a_5bc4;
 const RESET_MASK: u32 = 1 << 17;
@@ -21,11 +24,11 @@ pub trait EngineIo {
     /// Platform access or ownership failure.
     type Error;
 
-    /// Verify that the exact original report and hardware epoch are owned.
+    /// Verify that the exact original report is owned and return its boot epoch.
     ///
     /// # Errors
     /// The latch, route, power state or ownership epoch is no longer valid.
-    fn verify_owner(&mut self) -> Result<(), Self::Error>;
+    fn verify_owner(&mut self) -> Result<Epoch, Self::Error>;
 
     /// Read one device physical register.
     ///
@@ -49,23 +52,25 @@ pub trait EngineIo {
 /// The first stage does not update this history. A newly owned engine
 /// must import the actual retained value, or use zero after a known
 /// initialization of the scratch. Discard history after ownership loss.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct EngineHistory {
+    epoch: Epoch,
     residual: Option<u32>,
 }
 
 impl EngineHistory {
-    /// Seed the original 19-bit residual scratch from known provenance.
+    /// Seed the original 19-bit residual scratch for the identified boot.
     #[must_use = "carry history across passes and consecutive reports"]
-    pub const fn from_residual(word: u32) -> Self {
+    pub const fn from_residual(epoch: Epoch, word: u32) -> Self {
         Self {
+            epoch,
             residual: Some(word & 0x7_ffff),
         }
     }
 
     /// Retained residual, absent after a failed cleanup or ownership loss.
     #[must_use = "reinitialize only with a new verified hardware epoch"]
-    pub const fn residual(self) -> Option<u32> {
+    pub const fn residual(&self) -> Option<u32> {
         self.residual
     }
 }
@@ -92,6 +97,8 @@ pub enum EngineFault<E> {
     Busy,
     /// Ownership of this report or hardware epoch failed verification.
     Ownership(E),
+    /// The owner belongs to a different device or boot generation.
+    EpochChanged,
     /// Physical register access failed.
     Io(E),
     /// A busy-poll operation or the whole transaction exhausted its budget.
@@ -121,12 +128,17 @@ type ResultOf<I, T> = Result<T, EngineFault<<I as EngineIo>::Error>>;
 struct Transaction<'a, I> {
     io: &'a mut I,
     banks: Banks,
+    epoch: Epoch,
     polls: u32,
 }
 
 impl<I: EngineIo> Transaction<'_, I> {
     fn verify(&mut self) -> ResultOf<I, ()> {
-        self.io.verify_owner().map_err(EngineFault::Ownership)
+        let epoch = self.io.verify_owner().map_err(EngineFault::Ownership)?;
+        if epoch != self.epoch {
+            return Err(EngineFault::EpochChanged);
+        }
+        Ok(())
     }
 
     fn read(&mut self, address: u32) -> ResultOf<I, u32> {
@@ -373,10 +385,14 @@ pub fn measure<I: EngineIo>(
     let mut transaction = Transaction {
         io,
         banks: input.banks,
+        epoch: history.epoch,
         polls: poll_budget,
     };
     if let Err(error) = transaction.preflight() {
-        if matches!(&error, EngineFault::Ownership(_) | EngineFault::Io(_)) {
+        if matches!(
+            &error,
+            EngineFault::Ownership(_) | EngineFault::Io(_) | EngineFault::EpochChanged
+        ) {
             history.residual = None;
         }
         return Err(EngineFailure::Rejected(error));
@@ -391,7 +407,12 @@ pub fn measure<I: EngineIo>(
         },
         Err(cause) => {
             let cleanup = transaction.finish(true);
-            if cleanup.is_err() {
+            if cleanup.is_err()
+                || matches!(
+                    &cause,
+                    EngineFault::Ownership(_) | EngineFault::EpochChanged
+                )
+            {
                 history.residual = None;
             }
             Err(EngineFailure::Interrupted { cause, cleanup })
