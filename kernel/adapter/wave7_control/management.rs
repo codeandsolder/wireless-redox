@@ -20,7 +20,7 @@ use wireless_cfg80211::{
 use wireless_ieee80211::{frame::Frame, management::Header, security::rsn::ManagementProtection};
 use wireless_mac80211::{
     bip::Crypto,
-    rx_security::{BipAlgorithm, BipKeys, KeyEpoch, Keys, Scope},
+    rx_security::{BipAlgorithm, KeyEpoch, Keys, Scope},
 };
 
 use super::super::{crypto::Key, streaming::CpuPacket};
@@ -66,7 +66,11 @@ impl Ap {
             .management_protection();
         if let Some(peer) = peer {
             peer.check(self).map_err(Error::Route)?;
-            if peer.closing || peer.station_blocked() || peer.address != address {
+            if peer.closing
+                || peer.station_blocked()
+                || peer.key_request.is_some()
+                || peer.address != address
+            {
                 return Err(Error::Kernel(EBUSY));
             }
         }
@@ -193,11 +197,11 @@ enum KeyProof {
 pub(crate) enum KeyCheck<'a> {
     Clear,
     Firmware(&'a Keys<Key>),
-    Integrity(&'a BipKeys<Key>),
+    Integrity,
 }
 
 impl KeyProof {
-    fn validate(self, keys: KeyCheck<'_>) -> Outcome<()> {
+    fn validate(self, ap: &Ap, keys: KeyCheck<'_>) -> Outcome<()> {
         let valid = match (self, keys) {
             (Self::Clear, KeyCheck::Clear) => true,
             (Self::Firmware(epoch), KeyCheck::Firmware(keys)) => {
@@ -206,8 +210,8 @@ impl KeyProof {
                     && !keys.receive_only()
                     && keys.check_epoch(epoch).is_ok()
             }
-            (Self::Integrity(epoch), KeyCheck::Integrity(keys)) => {
-                keys.stable() && !keys.receive_only() && keys.check_epoch(epoch).is_ok()
+            (Self::Integrity(epoch), KeyCheck::Integrity) => {
+                ap.group_integrity_epoch() == Some(epoch)
             }
             _ => false,
         };
@@ -273,12 +277,10 @@ impl Qualified<'_> {
 
     /// The original IGTK is host-owned; never install a second firmware
     /// IPN generator for this key.
-    pub(crate) fn integrity(
-        self,
-        keys: &mut BipKeys<Key>,
-        epoch: KeyEpoch<BipAlgorithm>,
-        crypto: &mut impl Crypto<Key>,
-    ) -> Outcome<Tx> {
+    pub(crate) fn integrity(self, ap: &mut Ap, crypto: &mut impl Crypto<Key>) -> Outcome<Tx> {
+        let (keys, epoch) = ap
+            .group_integrity()
+            .ok_or(Error::Policy(ap::Error::Protection))?;
         let length = self.plan.integrity_len(epoch).map_err(Error::Policy)?;
         self.packet(length, KeyProof::Integrity(epoch), |plan, output| {
             plan.write_integrity(keys, epoch, crypto, output)
@@ -377,7 +379,7 @@ impl Tx {
         if ap.tx_witness(runtime, authority, self.witness.address, peer)? != self.witness {
             return Err(Error::Kernel(EINVAL));
         }
-        self.key.validate(keys)?;
+        self.key.validate(ap, keys)?;
         let State::Before {
             packet,
             pending,

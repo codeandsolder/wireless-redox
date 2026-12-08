@@ -577,6 +577,18 @@ impl SingleAssociation {
         })
     }
 
+    /// Association identifier from the retained negotiated parameters.
+    #[must_use]
+    pub const fn aid(&self) -> u32 {
+        self.scalar.aid
+    }
+
+    /// The original negotiated protected-management flag.
+    #[must_use]
+    pub const fn pmf(&self) -> bool {
+        self.scalar.flags.basic & Flags::PMF != 0
+    }
+
     /// Borrow the exact original negotiated parameters for firmware encoding.
     #[must_use]
     pub fn parameters(&self) -> Association<'_> {

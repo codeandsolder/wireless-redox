@@ -167,3 +167,22 @@ fn old_terminal_state_cannot_complete_a_different_programming_epoch() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn rejected_fresh_material_can_be_replaced_without_firmware_removal() -> Result<(), Error> {
+    let mut keys = Keys::new(PAIR, false);
+    let mut first = Mutation::install(PAIR, 0, Algorithm::Ccmp128, None, [0x11; 16]);
+    let old = program(&mut first, &mut keys, Outcome::Rejected)?;
+    let mut second = Mutation::install(PAIR, 0, Algorithm::Ccmp128, None, [0x22; 16]);
+    let Progress::Program(op) = second.next(&mut keys)? else {
+        return Err(Error::WrongPhase);
+    };
+    assert_ne!(old.identity(), op.identity());
+    assert_eq!(keys.phase(op.identity())?, Phase::Installing);
+    assert!(keys.fresh_install(op)?);
+    let claim = keys.claim_programming(op)?;
+    keys.finish_claim(&claim, Outcome::Accepted)?;
+    second.complete(&keys, op, Outcome::Accepted)?;
+    assert_eq!(keys.material(op.identity())?, &[0x22; 16]);
+    Ok(())
+}
