@@ -23,6 +23,8 @@ wyse-preflight.sh native-vm ROOT
 wyse-preflight.sh native-stage ROOT PINNED_KERNEL_SOURCE MANAGED_MAKE [JOBS]
 wyse-preflight.sh install-staged ROOT
 wyse-preflight.sh verify-staged ROOT
+wyse-preflight.sh capture-installed-boot ROOT
+wyse-preflight.sh installed-vm ROOT
 wyse-preflight.sh verify-running ROOT
 wyse-preflight.sh probe-running ROOT
 wyse-preflight.sh link-check ROOT PINNED_KERNEL_SOURCE MANAGED_MAKE
@@ -692,7 +694,7 @@ native_vm() {
     if rg -q 'Kernel panic|BUG:|Oops:|WARNING: CPU:' "$root/native-vm.log"; then
         die "Kernel diagnostic failure during exact-image production lifecycle"
     fi
-    "$repo/kernel/probe/check-emmc-boot.sh" "$kernel/arch/x86/boot/bzImage" "$root" > "$root/native-emmc.log" 2>&1 ||
+    "$repo/kernel/probe/check-emmc-boot.sh" direct-emmc-ro "$kernel/arch/x86/boot/bzImage" "$root" > "$root/native-emmc.log" 2>&1 ||
         { tail -100 "$root/native-emmc.log" >&2; return 1; }
     sha256sum "$kernel/arch/x86/boot/bzImage" "$module" "$root/native-vm.log" "$root/native-stack.log" \
         "$root/native-emmc.log" "$root/native-abi.sha256" "$root/native-embedded-config.txt" \
@@ -945,6 +947,61 @@ REMOTE
     printf 'WYSE STAGED BOOT VERIFICATION PASS (stock still selected/default)\n'
 }
 
+# Capture the actual installed initramfs and firmware-loaded EFI binary,
+# not a second local reconstruction of the physical boot chain.
+capture_installed_boot() (
+    local capture path
+    verify_staged
+    [[ ! -e $root/installed-boot ]] || die "Remove previous installed boot capture before retrying"
+    capture=$(mktemp -d "$root/installed-boot.XXXXXXXX")
+    trap 'rm -rf -- "$capture"' EXIT
+    wyse "$native_release" > "$capture/physical.sha256" <<'REMOTE'
+set -eu
+cd /boot
+test "$(realpath "$(sudo -n bootctl --print-loader-path)")" -ef EFI/BOOT/BOOTX64.EFI
+sha256sum "initramfs-$1.img" EFI/BOOT/BOOTX64.EFI loader/entries/wireless-redox-wyse.conf
+REMOTE
+    wyse "$native_release" <<'REMOTE' | tar -xf - -C "$capture"
+set -eu
+tar -C /boot -cf - "initramfs-$1.img" EFI/BOOT/BOOTX64.EFI loader/entries/wireless-redox-wyse.conf
+REMOTE
+    (cd "$capture"; sha256sum -c physical.sha256)
+    path="$capture/initramfs-$native_release.img"
+    [[ $(sha256sum "$path" | cut -d ' ' -f1) == "$(sed -n 's/^initramfs_sha256=//p' "$root/staged-initramfs.txt")" ]] ||
+        die "Captured initramfs differs from verified installed initramfs"
+    cmp "$capture/loader/entries/wireless-redox-wyse.conf" "$root/stage/wireless-redox-wyse.conf"
+    target_snapshot > "$root/installed-boot-snapshot.txt"
+    cmp "$root/stage/stock-snapshot.txt" "$root/installed-boot-snapshot.txt"
+    mv "$capture" "$root/installed-boot"
+    printf 'WYSE INSTALLED BOOT CAPTURE PASS\n'
+)
+
+installed_vm() (
+    local capture="$root/installed-boot" storage
+    [[ -s $capture/physical.sha256 ]] || die "Missing audited physical boot capture"
+    (cd "$capture"; sha256sum -c physical.sha256)
+    sha256sum -c "$root/native-vm.sha256"
+    stage_identity "$root" "$root/stage"
+    [[ $(sha256sum "$capture/initramfs-$native_release.img" | cut -d ' ' -f1) == "$(sed -n 's/^initramfs_sha256=//p' "$root/staged-initramfs.txt")" ]] ||
+        die "Installed initramfs identity changed"
+    cmp "$capture/loader/entries/wireless-redox-wyse.conf" "$root/stage/wireless-redox-wyse.conf"
+    # QEMU 11.1.3 eMMC rw fails for both the candidate and running stock
+    # kernel. Keep the independent native-vm direct-emmc-ro test, and
+    # separately prove the exact EFI/initramfs chain with real rw storage.
+    for storage in sata virtio; do
+        "$repo/kernel/probe/check-emmc-boot.sh" "efi-$storage" "$root/stage/boot/vmlinuz-$native_release" "$root" \
+            "$capture/initramfs-$native_release.img" "$capture/EFI/BOOT/BOOTX64.EFI" \
+            "$capture/loader/entries/wireless-redox-wyse.conf" > "$root/installed-efi-$storage.log" 2>&1 ||
+            { tail -60 "$root/installed-efi-$storage.log" >&2; die "Installed EFI $storage boot failed"; }
+        tail -4 "$root/installed-efi-$storage.log"
+    done
+    sha256sum "$root/native-vm.sha256" "$capture/physical.sha256" "$capture/initramfs-$native_release.img" \
+        "$capture/EFI/BOOT/BOOTX64.EFI" "$capture/loader/entries/wireless-redox-wyse.conf" \
+        "$root/installed-efi-sata.log" "$root/installed-efi-virtio.log" \
+        "$repo/kernel/probe/check-emmc-boot.sh" > "$root/installed-vm.sha256"
+    printf 'WYSE INSTALLED EFI INITRAMFS VM QUALIFICATION PASS\n'
+)
+
 # The candidate must be the actually selected one-shot entry while the
 # permanent default remains stock. Verify both disk and running identities.
 verify_running() {
@@ -1106,6 +1163,8 @@ case "$action" in
     native-vm) [[ $# == 0 ]] || die "Unexpected native-vm arguments"; native_vm;;
     install-staged) [[ $# == 0 ]] || die "Unexpected install-staged arguments"; install_staged;;
     verify-staged) [[ $# == 0 ]] || die "Unexpected verify-staged arguments"; verify_staged;;
+    capture-installed-boot) [[ $# == 0 ]] || die "Unexpected capture-installed-boot arguments"; capture_installed_boot;;
+    installed-vm) [[ $# == 0 ]] || die "Unexpected installed-vm arguments"; installed_vm;;
     verify-running) [[ $# == 0 ]] || die "Unexpected verify-running arguments"; verify_running;;
     probe-running) [[ $# == 0 ]] || die "Unexpected probe-running arguments"; probe_running;;
     verify) [[ $# == 2 ]] || die "Expected MODULE MODE"; verify_module "$1" "$2";;

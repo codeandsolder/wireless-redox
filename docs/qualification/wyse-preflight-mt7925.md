@@ -178,8 +178,8 @@ registration, not a physical driver. The existing actual iw KVM
 lifecycle harness must pass against the same candidate kernel and
 module before staging. The independent eMMC boot check uses QEMU
 SDHCI/eMMC with a GPT ESP and ext4 root partition, without initramfs.
-Its init verifies the mounted root filesystem type, block major/minor
-against mmcblk0p2 and MMC card identity. This exercises the built-in
+Its init verifies the read-only mounted root filesystem type, block
+major/minor against mmcblk0p2 and MMC card identity. This exercises the built-in
 storage/root path, not physical Intel SDHCI or EFI/systemd-boot.
 Its console receipt is bound to the exact candidate image alongside
 the iw lifecycle and stack receipts. The relative native-abi.sha256
@@ -285,6 +285,10 @@ file inventory, qualified image/module/revision byte identity, image,
 objtool and VM receipts, entry receipts, stock boot identity and stock
 artifact hashes. A self-consistent manifest for a different image or an
 extra unlisted module is rejected. It refuses to overwrite an existing candidate.
+JSON validation stays on Asus; the privileged transaction checks the
+digest of the exact observed boot list and compares presence and hashes
+of the EFI default, one-shot, selected and failure choice variables.
+Wyse needs no additional jq installation.
 Under sudo it installs only the distinct release, runs depmod and
 checks the payload hashes. It creates a candidate initramfs with
 mkinitcpio using the actual target hardware and candidate kernel
@@ -299,6 +303,39 @@ boot snapshot, exact candidate kernel and entry hashes, full installed
 module payload inventory, initramfs release and the actual stock
 default/selected and candidate entry states. Neither the stock
 kernel, initramfs, module tree nor permanent default is replaced.
+
+### Installed EFI and initramfs qualification
+
+After installation, capture the actual physical boot artifacts under the
+Wyse lease, then run the independent VM tests on Asus:
+
+    "$preflight" capture-installed-boot "$scratch"
+    "$preflight" installed-vm "$scratch"
+
+The capture hashes the installed initramfs, candidate entry and actual
+firmware-loaded EFI binary. It checks the hash of the independently
+verified initramfs and the exact staged entry, and confirms the stock
+snapshot did not change. The installed-vm action verifies those receipts,
+uses fresh OVMF NVRAM and an isolated GPT disk with an ESP and ext4 root
+partition carrying the actual root UUID, and adds only serial-console
+diagnostics to the copied entry. Neither physical boot state nor the
+installed images are modified. Both virtual SATA and virtio modes must
+reach the actual systemd initramfs switch-root, mount partition 2 as
+ext4, write/fsync/read a file on that root and power down without kernel
+or storage failures. The output receipt includes the actual input
+artifacts and console logs.
+
+QEMU 11.1.3's emulated eMMC failed on read-write root mounting, both
+with EFI/initramfs and directly with the native kernel; the card
+reported busy timeouts and ext4 superblock/journal I/O failures. The
+same EFI/eMMC test with the unmodified stock 7.4.0-rc1-2-cachyos-rc
+kernel and initramfs reproduced the read/write errors and busy-card
+failure. PIO also failed with the candidate. This is a shared
+emulation-path limitation, not evidence of candidate-specific
+regression. The read-only native eMMC test and independent installed
+EFI/initramfs read-write tests remain distinct; neither is a claim of
+physical eMMC read-write qualification. No production boot options or
+driver code were changed to bypass the emulated failure.
 
 ### One-shot physical boot and load/unload
 
