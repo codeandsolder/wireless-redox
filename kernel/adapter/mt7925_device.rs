@@ -582,7 +582,10 @@ where
         config: &PeerPreparation,
         permit: wireless_mt7925::regulatory::Permit,
     ) -> core::result::Result<wireless_mt7925::management_rx::Source, Failure> {
-        use wireless_mac80211::rx_data::{Cleartext, Port, Role};
+        use wireless_mac80211::{
+            mlme::Admission,
+            rx_data::{Cleartext, Role},
+        };
         use wireless_mt7925::{regulatory::Usage, rx_admission, rx_normalize};
         if permit.channel() != config.initial.channel
             || !matches!(permit.usage(), Usage::Client(_))
@@ -614,10 +617,8 @@ where
             role: Role::Station,
             four_address: false,
             direct_link_peer: false,
-            port: Port {
-                authorized: false,
-                protocol: config.protocol,
-            },
+            admission: Admission::Closed,
+            protocol: config.protocol,
             cleartext: Cleartext::Rejected,
             offload: rx_admission::Offload {
                 translation: true,

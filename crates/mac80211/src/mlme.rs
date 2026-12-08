@@ -1388,6 +1388,26 @@ impl Station {
         self.install(id, association, now)
     }
 
+    /// Data admission that an exact pending port acknowledgment may publish.
+    ///
+    /// A concurrent revocation keeps the data gate closed even while the
+    /// original outstanding open command still has to be joined.
+    /// # Errors
+    /// Foreign or superseded port ticket.
+    pub fn pending_port_admission(&self, ticket: Ticket) -> Result<Admission, Error> {
+        match self.phase(ticket.connection())? {
+            Phase::Connected(_, Port::Opening(expected, _)) if expected == ticket => {
+                Ok(Admission::Data)
+            }
+            Phase::Connected(_, Port::Revoking(expected, _) | Port::Closing(expected, _))
+                if expected == ticket =>
+            {
+                Ok(Admission::ControlPort)
+            }
+            _ => Err(Error::Stale),
+        }
+    }
+
     fn install(&mut self, id: ConnectionId, assoc: Association, now: u64) -> Result<Effect, Error> {
         if !assoc.valid_for(&self.live(id)?.request.target) {
             return Err(Error::Request);

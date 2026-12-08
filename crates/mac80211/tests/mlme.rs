@@ -417,14 +417,27 @@ fn exercise_port_revocation(
     let id = rx.connection;
     let port_ticket = port(check(sta.port(id, true, drain_or_deadline + 3))?, true)?;
     assert_eq!(
+        check(sta.pending_port_admission(port_ticket))?,
+        Admission::Data
+    );
+    assert_eq!(
         check(sta.port(id, false, drain_or_deadline + 4))?,
         Effect::NONE
     );
     assert_eq!(sta.admission(rx), Admission::ControlPort);
+    assert_eq!(
+        check(sta.pending_port_admission(port_ticket))?,
+        Admission::ControlPort
+    );
     let close = port(
         check(sta.port_result(port_ticket, true, drain_or_deadline + 5))?,
         false,
     )?;
+    assert_eq!(
+        check(sta.pending_port_admission(close))?,
+        Admission::ControlPort
+    );
+    assert!(sta.pending_port_admission(port_ticket).is_err());
     assert_eq!(sta.admission(rx), Admission::ControlPort);
     assert!(
         sta.port_result(port_ticket, true, drain_or_deadline + 6)

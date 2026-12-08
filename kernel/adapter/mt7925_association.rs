@@ -561,17 +561,16 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Producer<'_,
     /// Port and the producer gate serialize the shared and native join.
     pub(crate) fn data_policy(
         &self,
-        links: &[Link],
-        policy: Policy,
+        updates: &[(Link, Policy)],
     ) -> core::result::Result<(), Failure> {
         use wireless_mt7925::control::{BssState, StationState};
-        let first = links.first().ok_or(EINVAL)?;
+        let (first, _) = updates.first().ok_or(EINVAL)?;
         let mut state = self.association.state.lock();
         if !self.association.admitted(&state) {
             return Err(EPIPE.into());
         }
         let entry = state.peer(first.peer).ok_or(ENOENT)?;
-        for link in links {
+        for (link, policy) in updates {
             if link.peer != first.peer || !self.association.current(*link) {
                 return Err(ENOENT.into());
             }
@@ -594,8 +593,8 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Producer<'_,
                 })
                 .map_err(super::mt7925_station::Failure::Registry)?;
         }
-        if entry.owner.data_policy(links, policy)? {
-            for link in links {
+        if entry.owner.data_policy(updates)? {
+            for (link, _) in updates {
                 entry.discard_fragments(link.station);
             }
         }

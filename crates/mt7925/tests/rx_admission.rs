@@ -58,10 +58,8 @@ const POLICY: Policy = Policy {
     role: Role::Station,
     four_address: false,
     direct_link_peer: false,
-    port: wireless_mac80211::rx_data::Port {
-        authorized: true,
-        protocol: 0x888e,
-    },
+    admission: wireless_mac80211::mlme::Admission::Data,
+    protocol: 0x888e,
     cleartext: Cleartext::Allowed,
     offload: Offload {
         translation: true,
@@ -606,10 +604,8 @@ fn translated_frame_roles_port_and_group_key_scope() -> Result<(), String> {
     };
     let ip = spec.packet(&ethernet(LOCAL, SOURCE, 0x0800, b"ip"))?;
     let blocked = Policy {
-        port: wireless_mac80211::rx_data::Port {
-            authorized: false,
-            protocol: 0x888e,
-        },
+        admission: wireless_mac80211::mlme::Admission::ControlPort,
+        protocol: 0x888e,
         ..POLICY
     };
     let part = ip.part(LINK, stamped(blocked), &tables)?;
@@ -1276,10 +1272,8 @@ fn translated_delivery_uses_negotiated_control_port() -> Result<(), String> {
         ..Spec::native(1, 1)
     };
     let custom = Policy {
-        port: wireless_mac80211::rx_data::Port {
-            protocol: 0x88b5,
-            authorized: false,
-        },
+        admission: wireless_mac80211::mlme::Admission::ControlPort,
+        protocol: 0x88b5,
         ..POLICY
     };
     for (number, protocol) in [(1, 0x888e), (2, 0x88b5)] {
@@ -1357,28 +1351,33 @@ fn data_port_revision_never_revives_old_rx_or_changes_management_link() -> Resul
     other.metadata.wlan = second.station.wlan;
     let other = capture_for(&mut owner, &other, second.station)?;
     let closed = Policy {
-        port: wireless_mac80211::rx_data::Port {
-            authorized: false,
-            ..POLICY.port
-        },
+        admission: wireless_mac80211::mlme::Admission::ControlPort,
         ..POLICY
     };
     let mut wrong = second;
     wrong.revision = second.revision.saturating_add(100);
-    assert!(owner.data_policy(&[first, wrong], closed).is_err());
-    assert!(owner.data_policy(&[first, first], closed).is_err());
+    assert!(
+        owner
+            .data_policy(&[(first, closed), (wrong, closed)])
+            .is_err()
+    );
+    assert!(
+        owner
+            .data_policy(&[(first, closed), (first, closed)])
+            .is_err()
+    );
     assert_eq!(
         owner.with_link(first.station, |_, policy, _| policy.configuration()),
         Some(POLICY)
     );
-    check(owner.data_policy(&[first], closed))?;
+    check(owner.data_policy(&[(first, closed), (second, POLICY)]))?;
     assert_eq!(
         owner.with_link(first.station, |link, _, _| link),
         Some(first)
     );
     let during = Spec::native(3, 3).packet(&llc(0x0800, b"during"))?;
     let during = capture_for(&mut owner, &during, first.station)?;
-    check(owner.data_policy(&[first], POLICY))?;
+    check(owner.data_policy(&[(first, POLICY)]))?;
     let mut releases = Releases::default();
     owner.receive(old, 1, |_| true, |event| releases.emit(event));
     owner.receive(during, 2, |_| true, |event| releases.emit(event));
@@ -1400,7 +1399,7 @@ fn data_port_revision_never_revives_old_rx_or_changes_management_link() -> Resul
     let fresh = Spec::native(4, 4).packet(&llc(0x0800, b"fresh"))?;
     let fresh = capture_for(&mut owner, &fresh, first.station)?;
     // Idempotent acknowledgement does not mint a different incarnation.
-    check(owner.data_policy(&[first], POLICY))?;
+    check(owner.data_policy(&[(first, POLICY)]))?;
     owner.receive(fresh, 4, |_| true, |event| releases.emit(event));
     assert_eq!(releases.delivered, [2, 4]);
     assert_eq!(
@@ -1412,6 +1411,58 @@ fn data_port_revision_never_revives_old_rx_or_changes_management_link() -> Resul
             .with_link(first.station, |_, _, tables| floor(tables, identity))
             .ok_or("link")??,
         Some(pn(4)?)
+    );
+    Ok(())
+}
+
+#[test]
+fn management_only_link_cannot_admit_protected_control_port_data() -> Result<(), String> {
+    use wireless_mac80211::mlme::Admission;
+    let mut keys = Box::new(Keys::new(SCOPE, false));
+    let identity = install(&mut keys, Algorithm::Ccmp128, 0)?;
+    let mut owner = peer_owner(LINK.peer, keys)?;
+    let link = attach(&mut owner, LINK)?;
+    let packet = Spec::native(1, 1).packet(&llc(0x888e, b"eapol"))?;
+    let old = capture_for(&mut owner, &packet, link.station)?;
+    let disabled = Policy {
+        admission: Admission::Closed,
+        ..POLICY
+    };
+    check(owner.data_policy(&[(link, disabled)]))?;
+    assert_eq!(
+        owner.with_link(link.station, |live, policy, tables| {
+            assert_eq!(live, link);
+            rx_admission::capture(EPOCH, live, packet.input(), policy, tables)
+        }),
+        Some(Err(Error::Mac(
+            wireless_mac80211::rx_data::Error::ClosedPort
+        )))
+    );
+    let control = Policy {
+        admission: Admission::ControlPort,
+        ..POLICY
+    };
+    check(owner.data_policy(&[(link, control)]))?;
+    let fresh = capture_for(&mut owner, &packet, link.station)?;
+    let mut releases = Releases::default();
+    owner.receive(old, 1, |_| true, |event| releases.emit(event));
+    assert_eq!(
+        releases.rejected,
+        [(1, rx_dispatch::Error::Admission(Error::Changed))]
+    );
+    assert_eq!(
+        owner
+            .with_link(link.station, |_, _, tables| floor(tables, identity))
+            .ok_or("link")??,
+        Some(pn(0)?)
+    );
+    owner.receive(fresh, 2, |_| true, |event| releases.emit(event));
+    assert_eq!(releases.delivered, [1]);
+    assert_eq!(
+        owner
+            .with_link(link.station, |_, _, tables| floor(tables, identity))
+            .ok_or("link")??,
+        Some(pn(1)?)
     );
     Ok(())
 }

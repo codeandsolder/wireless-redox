@@ -160,10 +160,8 @@ fn install_peer(
             role: Role::Station,
             four_address: false,
             direct_link_peer: false,
-            port: wireless_mac80211::rx_data::Port {
-                authorized: true,
-                protocol: 0x888e,
-            },
+            admission: wireless_mac80211::mlme::Admission::Data,
+            protocol: 0x888e,
             cleartext: Cleartext::Allowed,
             offload: Offload {
                 translation: true,
@@ -379,7 +377,12 @@ fn controlled_port_and_exact_key_identity() -> Result<(), String> {
         key: None,
         grants: &grants,
     };
-    peer.policy.port.authorized = false;
+    peer.policy.admission = wireless_mac80211::mlme::Admission::Closed;
+    assert_eq!(
+        admit(&registry, &rf, intent, &EAPOL, &[peer]),
+        Err(Error::Port)
+    );
+    peer.policy.admission = wireless_mac80211::mlme::Admission::ControlPort;
     assert_eq!(
         admit(&registry, &rf, intent, &DATA, &[peer]),
         Err(Error::Port)
@@ -387,14 +390,14 @@ fn controlled_port_and_exact_key_identity() -> Result<(), String> {
     check(admit(&registry, &rf, intent, &EAPOL, &[peer]))?;
     let mut custom = EAPOL;
     custom[12..14].copy_from_slice(&0x88b5_u16.to_be_bytes());
-    peer.policy.port.protocol = 0x88b5;
+    peer.policy.protocol = 0x88b5;
     assert_eq!(
         admit(&registry, &rf, intent, &EAPOL, &[peer]),
         Err(Error::Port)
     );
     check(admit(&registry, &rf, intent, &custom, &[peer]))?;
-    peer.policy.port.protocol = 0x888e;
-    peer.policy.port.authorized = true;
+    peer.policy.protocol = 0x888e;
+    peer.policy.admission = wireless_mac80211::mlme::Admission::Data;
     peer.policy.cleartext = Cleartext::ControlPortOnly;
     assert_eq!(
         admit(&registry, &rf, intent, &DATA, &[peer]),

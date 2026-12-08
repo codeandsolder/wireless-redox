@@ -1680,10 +1680,10 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         registry: &Registry<'_, impl ProfileSource>,
         id: InterfaceId,
         ticket: mlme::Ticket,
-        links: &mut KVVec<rx_admission::Link>,
+        updates: &mut KVVec<(rx_admission::Link, rx_admission::Policy)>,
         now: u64,
-    ) -> dispatch::Result<(DriverCompletion, rx_admission::Policy)> {
-        use wireless_mac80211::rx_data::{Cleartext, Port, Role};
+    ) -> dispatch::Result<DriverCompletion> {
+        use wireless_mac80211::rx_data::{Cleartext, Role};
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
         let connection = owner
             .connection
@@ -1703,18 +1703,26 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .native
             .driver_work(ticket)
             .map_err(dispatch::owners::mlme_error)?;
-        let (completion, authorized, required) = match work {
+        let (completion, admission, required) = match work {
             mlme::Work::InstallAssociation(_, association) => (
                 DriverCompletion::Installed(true),
-                false,
-                Some(association.links),
+                Admission::ControlPort,
+                Some(association),
             ),
-            mlme::Work::SetPort(_, open) => (DriverCompletion::Port(true), open, None),
+            mlme::Work::SetPort(..) => (
+                DriverCompletion::Port(true),
+                owner
+                    .native
+                    .pending_port_admission(ticket)
+                    .map_err(dispatch::owners::mlme_error)?,
+                None,
+            ),
             _ => return Err(dispatch::Error::STALE),
         };
         let original = owner.original()?;
         let mut mask = 0u16;
-        links.clear();
+        let port = peer.policy();
+        updates.clear();
         for link in owner.links.iter().flatten() {
             let number = link.number();
             let bit = 1u16
@@ -1734,45 +1742,50 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 .map_err(station::mac_error)?;
             let binding = link.binding.ok_or(dispatch::Error::STALE)?;
             // Revocation must remain possible when RF has already expired.
-            if authorized || required.is_some() {
+            if admission == Admission::Data || required.is_some() {
                 link.proofs
                     .validate(&mut self.rf.owner(), now)
                     .map_err(|_| dispatch::Error::PERMISSION)?;
                 binding.validate(registry, &mut self.rf.owner(), &owner.native, route, now)?;
             }
-            links
-                .push(link.native, GFP_KERNEL)
+            let selected = if required.is_some_and(|association| association.dormant & bit != 0) {
+                Admission::Closed
+            } else {
+                admission
+            };
+            updates
+                .push(
+                    (
+                        link.native,
+                        rx_admission::Policy {
+                            role: Role::Station,
+                            four_address: false,
+                            direct_link_peer: false,
+                            admission: selected,
+                            protocol: port.ethertype,
+                            cleartext: if port.protected_data {
+                                Cleartext::ControlPortOnly
+                            } else {
+                                Cleartext::Allowed
+                            },
+                            offload: rx_admission::Offload {
+                                translation: true,
+                                tkip: rx_admission::TkipMic::Unverified,
+                            },
+                        },
+                    ),
+                    GFP_KERNEL,
+                )
                 .map_err(|_| dispatch::Error::NO_MEMORY)?;
             mask |= bit;
         }
         if mask == 0
-            || required.is_some_and(|required| mask != required)
+            || required.is_some_and(|required| mask != required.links)
             || (required.is_some() && mask & (1 << original.target.primary()) == 0)
         {
             return Err(dispatch::Error::NO_LINK);
         }
-        let port = peer.policy();
-        Ok((
-            completion,
-            rx_admission::Policy {
-                role: Role::Station,
-                four_address: false,
-                direct_link_peer: false,
-                port: Port {
-                    authorized,
-                    protocol: port.ethertype,
-                },
-                cleartext: if port.protected_data {
-                    Cleartext::ControlPortOnly
-                } else {
-                    Cleartext::Allowed
-                },
-                offload: rx_admission::Offload {
-                    translation: true,
-                    tkip: rx_admission::TkipMic::Unverified,
-                },
-            },
-        ))
+        Ok(completion)
     }
 
     /// The actual original peer and its current keys decide whether a

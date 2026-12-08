@@ -554,7 +554,10 @@ fn qualify_packet(
             let port = peer
                 .policy
                 .cleartext
-                .admit(intent.key.is_some(), peer.policy.port)
+                .admit(
+                    intent.key.is_some(),
+                    peer.policy.port().map_err(|_| Error::Port)?,
+                )
                 .map_err(|_| Error::Port)?;
             let control_port = frame
                 .protocol

@@ -311,52 +311,52 @@ where
         Ok(())
     }
 
-    /// Atomically change the host-only data policy of the supplied active
-    /// links, retaining management RX and key/replay ownership. All old
-    /// buffered data owners are rejected before reorder/delivery; a
-    /// return to an identical policy cannot revive a previous capture.
+    /// Atomically change host-only data policies on original active links.
+    ///
+    /// Management RX, key ownership and replay floors are unchanged.
+    /// Every changed data revision excludes all earlier captures. Links
+    /// with identical policy retain their original admission revision.
     /// # Errors
     /// Empty, duplicate or stale links, changed physical RX configuration,
     /// unavailable keys, or revision exhaustion. No partial change.
-    pub fn data_policy<M>(&mut self, links: &[Link], policy: Policy) -> Result<bool, Error>
+    pub fn data_policy<M>(&mut self, updates: &[(Link, Policy)]) -> Result<bool, Error>
     where
         K: DerefMut<Target = Keys<M>>,
     {
-        if links.is_empty() || self.pairwise.is_none() || policy.port.protocol < 1536 {
+        if updates.is_empty() || self.pairwise.is_none() {
             return Err(Error::State);
         }
         let slots = self.links.as_ref();
-        for (index, link) in links.iter().enumerate() {
+        let mut changed = false;
+        for (index, (link, policy)) in updates.iter().enumerate() {
             let slot = slots
                 .get(usize::from(link.id))
                 .and_then(Option::as_ref)
                 .filter(|slot| slot.open && slot.link == *link && slot.group.is_some())
                 .ok_or(Error::Identity)?;
             let previous = slot.policy.configuration();
-            if links[..index].iter().any(|old| old.id == link.id)
+            if policy.protocol < 1536
+                || updates[..index].iter().any(|(old, _)| old.id == link.id)
                 || previous.role != policy.role
                 || previous.four_address != policy.four_address
                 || previous.direct_link_peer != policy.direct_link_peer
                 || previous.offload != policy.offload
-                || previous.port.protocol != policy.port.protocol
+                || previous.protocol != policy.protocol
             {
                 return Err(Error::Identity);
             }
+            changed |= previous != *policy;
         }
-        // The entire batch is already validated. An unchanged policy is
-        // idempotent and need not discard valid queued packets.
-        if links.iter().all(|link| {
-            slots[usize::from(link.id)]
-                .as_ref()
-                .is_some_and(|slot| slot.policy.configuration() == policy)
-        }) {
+        if !changed {
             return Ok(false);
         }
         let revision = next_revision(&mut self.revision)?;
-        for link in links {
+        for (link, policy) in updates {
             // The checked exclusive slots cannot change here.
-            if let Some(slot) = self.links.as_mut()[usize::from(link.id)].as_mut() {
-                slot.policy = DataPolicy::new(policy, revision);
+            if let Some(slot) = self.links.as_mut()[usize::from(link.id)].as_mut()
+                && slot.policy.configuration() != *policy
+            {
+                slot.policy = DataPolicy::new(*policy, revision);
             }
         }
         Ok(true)

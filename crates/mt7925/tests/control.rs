@@ -1535,6 +1535,10 @@ const fn association_channel() -> ChannelContext {
 }
 
 fn initial_peer() -> Result<control::InitialPeer, Error> {
+    peer_configuration(&[1, 8, 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108])
+}
+
+fn peer_configuration(ies: &[u8]) -> Result<control::InitialPeer, Error> {
     use wireless_mt7925::{
         capability::Capabilities,
         profile::{BandLimit, Limits, Modes, Profile, Role, Roles, Width},
@@ -1567,7 +1571,7 @@ fn initial_peer() -> Result<control::InitialPeer, Error> {
         interval: 100,
         dtim: 2,
         channel: association_channel(),
-        phy: control::InitialPhy::from_bss(local, &[1, 8, 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108])?,
+        phy: control::InitialPhy::from_bss(local, ies)?,
     })
 }
 
@@ -1760,34 +1764,26 @@ fn first_association_updates_original_wcid_and_bss_without_reactivation() -> Res
     let request = sta.finish()?;
     assert!(Plan::new(&registry, assoc, &[request]).is_err());
     let mut bss_bytes = [0; 128];
-    let mut bss = Bss::new(target, SELECTORS, &mut bss_bytes)?;
-    bss.basic(
-        &registry,
-        BasicBss {
-            station: peer,
-            ..basic(interface, BssState::Connected)
-        },
-    )?;
-    bss.channel(association_channel())?;
-    let bss_request = bss.finish()?;
-    let mut sta = Sta::new(target, SELECTORS, &mut bytes)?;
-    sta.basic(BasicStation {
-        connection: Connection::InfrastructureAp,
-        address: MAC,
-        aid: 42,
-        qos: true,
-        newly: false,
-    })?;
-    sta.phy(PeerPhy {
-        band: Band::Ghz5,
-        basic_rates: 0x15,
-        modes: 2,
-        ampdu_exponent: 0,
-        ampdu_density: 0,
-    })?;
-    sta.rates(Band::Ghz5, 0xff, None)?;
-    sta.state(StationState::Associated, None)?;
-    let requests = [bss_request, sta.finish()?];
+    // The AP negotiates a smaller legacy rate set in its association
+    // response than in its original beacon. Firmware must receive that
+    // exact result, on the same station and BSS.
+    let response = peer_configuration(&[1, 3, 0x8c, 0x98, 0xb0])?;
+    assert!(
+        control::InitialPeer {
+            address: [2, 0, 0, 0, 0, 8],
+            ..response
+        }
+        .associated_station(&registry, target, 42, &mut bytes)
+        .is_err()
+    );
+    assert!(response.station(&registry, target, &mut bytes).is_err());
+    let requests = [
+        response.associated_bss(&registry, target, &mut bss_bytes)?,
+        response.associated_station(&registry, target, 42, &mut bytes)?,
+    ];
+    assert_eq!(requests[1].association_id(), Some(42));
+    // Legacy STAREC rate bits use the Connac OFDM offset (six).
+    assert_eq!(&requests[1].bytes()[44..46], &(0x15u16 << 6).to_le_bytes());
     let plan = Plan::new(&registry, assoc, &requests)?;
     assert_eq!(
         execute_association(&plan, ResultMode::Success),

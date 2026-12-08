@@ -14,6 +14,7 @@ use wireless_ieee80211::{
     sequence::{Sequence, SequenceControl},
 };
 use wireless_mac80211::{
+    mlme::Admission as DataAdmission,
     rx_assembly::{self, Boundary},
     rx_data::{self, Admission, AggregateFormat, CipherClass, Cleartext, Delivery, Port, Role},
     rx_fragments::{self, PacketNumber, Protection},
@@ -77,12 +78,29 @@ pub struct Policy {
     pub four_address: bool,
     /// Direct-link peer uses the direct data path.
     pub direct_link_peer: bool,
-    /// The peer's controlled port is authorized.
-    pub port: Port,
+    /// Live associated data admission, distinct from management RX.
+    pub admission: DataAdmission,
+    /// Exact negotiated control-port `EtherType`, retained while disabled.
+    pub protocol: u16,
     /// Current association's cleartext policy.
     pub cleartext: Cleartext,
     /// Qualified firmware receive guarantees.
     pub offload: Offload,
+}
+
+impl Policy {
+    /// Resolve the shared delivery policy only for an associated data link.
+    /// # Errors
+    /// Data admission is completely closed (including the control port).
+    pub const fn port(self) -> Result<Port, rx_data::Error> {
+        match self.admission {
+            DataAdmission::Closed => Err(rx_data::Error::ClosedPort),
+            DataAdmission::ControlPort | DataAdmission::Data => Ok(Port {
+                authorized: matches!(self.admission, DataAdmission::Data),
+                protocol: self.protocol,
+            }),
+        }
+    }
 }
 
 /// Live data-plane policy incarnation.
@@ -507,6 +525,7 @@ pub fn capture<K>(
     if link.station.epoch != epoch || link.station.wlan != input.metadata.wlan {
         return Err(Error::Link);
     }
+    policy.port()?;
     if input.metadata.fcs_error()
         || input.metadata.security.icv_error
         || input.metadata.security.tkip_mic_error
@@ -780,7 +799,9 @@ fn delivery<'a, K: AsRef<[u8]>>(
     tables: &KeyTables<'_, K>,
 ) -> Result<Option<Delivery<'a>>, Error> {
     let binding = part.binding;
-    let delivery_port = policy.cleartext.admit(binding.key.is_some(), policy.port)?;
+    let delivery_port = policy
+        .cleartext
+        .admit(binding.key.is_some(), policy.port()?)?;
     let result = match part.input.format {
         Format::Ethernet => {
             if binding
@@ -986,7 +1007,9 @@ pub fn admit_fragments<'data: 'a, 'a, K: AsRef<[u8]>>(
     }
     let policy = policy.configuration();
     let payload = michael(binding, frame, payload, policy, tables, numbers)?;
-    let port = policy.cleartext.admit(binding.key.is_some(), policy.port)?;
+    let port = policy
+        .cleartext
+        .admit(binding.key.is_some(), policy.port()?)?;
     let delivery = checked_delivery(native_delivery(
         binding,
         frame,

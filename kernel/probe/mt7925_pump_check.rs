@@ -1152,95 +1152,12 @@ static REQUEST_PORT: fn(&ManagementTransport, bool) -> DResult<mlme::Effect> =
 #[used]
 static MARK_AUTHENTICATED: fn(&ManagementTransport, mlme::Ticket) -> DResult<mlme::Effect> =
     ManagementTransport::mark_authenticated;
-#[inline(never)]
-fn association_bss<'a>(
-    registry: &wireless_mt7925::station::Registry,
-    target: wireless_mt7925::station::Target,
-    selectors: wireless_mt7925::control::Selectors,
-    basic: wireless_mt7925::control::BasicBss,
-    channel: wireless_mt7925::control::ChannelContext,
-    bytes: &'a mut [u8],
-    requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
-) -> core::result::Result<(), wireless_mt7925::control::Error> {
-    let mut bss = wireless_mt7925::control::Bss::new(target, selectors, bytes)?;
-    bss.basic(registry, basic)?;
-    bss.channel(channel)?;
-    requests
-        .push(bss.finish()?, GFP_KERNEL)
-        .map_err(|_| wireless_mt7925::control::Error::Storage)
-}
-
-#[inline(never)]
-fn association_sta<'a>(
-    target: wireless_mt7925::station::Target,
-    selectors: wireless_mt7925::control::Selectors,
-    address: [u8; 6],
-    aid: u16,
-    phy: wireless_mt7925::control::PeerPhy,
-    rates: u16,
-    bytes: &'a mut [u8],
-    requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
-) -> core::result::Result<(), wireless_mt7925::control::Error> {
-    use wireless_mt7925::control;
-    let mut sta = control::Sta::new(target, selectors, bytes)?;
-    sta.basic(control::BasicStation {
-        connection: control::Connection::InfrastructureAp,
-        address,
-        aid,
-        qos: true,
-        newly: false,
-    })?;
-    sta.phy(phy)?;
-    sta.rates(phy.band, rates, None)?;
-    sta.state(control::StationState::Associated, None)?;
-    requests
-        .push(sta.finish()?, GFP_KERNEL)
-        .map_err(|_| control::Error::Storage)
-}
-
 #[used]
 static PROGRAM_ASSOCIATION: fn(
     &ManagementTransport,
-    mlme::Ticket,
-    u8,
+    &super::mt7925_runtime_control::ingress::Routed,
     wireless_mt7925::regulatory::Permit,
-    wireless_mt7925::control::BasicBss,
-    wireless_mt7925::control::PeerPhy,
-    u16,
-    &mut [[u8; 256]; 2],
-) -> DResult<()> = |transport, ticket, link, permit, basic, phy, rates, buffers| {
-    use wireless_mt7925::control;
-    let [bss_bytes, sta_bytes] = buffers;
-    transport.program_association(
-        ticket,
-        link,
-        permit,
-        |registry, target, association, requests| {
-            let config = registry
-                .tx_bss_ref(target.interface())?
-                .ok_or(control::Error::Target)?;
-            association_bss(
-                registry,
-                target,
-                config.selectors,
-                basic,
-                permit.channel(),
-                bss_bytes,
-                requests,
-            )?;
-            association_sta(
-                target,
-                config.selectors,
-                basic.bssid,
-                association.aid.map_or(0, core::num::NonZeroU16::get),
-                phy,
-                rates,
-                sta_bytes,
-                requests,
-            )
-        },
-    )
-};
+) -> DResult<()> = ManagementTransport::program_association;
 #[used]
 static PREPARE_MANAGEMENT_AUTH: fn(
     &ManagementTransport,

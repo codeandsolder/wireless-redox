@@ -1217,10 +1217,28 @@ pub struct InitialPeer {
 }
 
 impl InitialPeer {
-    fn selectors(self, registry: &Registry, target: Target) -> Result<Selectors, Error> {
-        if target.ticket().operation() != Operation::Install
+    fn selectors(
+        self,
+        registry: &Registry,
+        target: Target,
+        associated: bool,
+    ) -> Result<Selectors, Error> {
+        let ticket = target.ticket();
+        let phase = if associated {
+            ticket.advance() == Some(StationState::Associated)
+                && registry
+                    .record_ref(target.station())?
+                    .peer_program()
+                    .is_some_and(|program| {
+                        program.state == StationState::Authenticated
+                            && program.address == self.address
+                    })
+        } else {
+            ticket.operation() == Operation::Install && ticket.advance().is_none()
+        };
+        if !phase
             || !matches!(target.kind(), Kind::Peer { .. })
-            || registry.target(target.ticket())? != target
+            || registry.target(ticket)? != target
             || !unicast(self.address)
             || self.interval == 0
             || self.channel.control.band != self.phy.peer.band
@@ -1235,14 +1253,20 @@ impl InitialPeer {
         {
             return Err(Error::Target);
         }
-        Ok(registry
+        let bss = registry
             .tx_bss_ref(target.interface())?
-            .ok_or(Error::Target)?
-            .selectors)
+            .ok_or(Error::Target)?;
+        if associated
+            && bss
+                .channel
+                .is_none_or(|old| old.control != self.channel.control)
+        {
+            return Err(Error::Target);
+        }
+        Ok(bss.selectors)
     }
 
-    /// Encode the BSS update before the original peer install. The BMC
-    /// route and MAC/radio selectors come only from the actual parent.
+    /// Encode the BSS update before the original peer install.
     /// # Errors
     /// Invalid or stale client link configuration.
     #[inline(never)]
@@ -1252,7 +1276,31 @@ impl InitialPeer {
         target: Target,
         output: &'a mut [u8],
     ) -> Result<Request<'a>, Error> {
-        let selectors = self.selectors(registry, target)?;
+        self.encode_bss(registry, target, false, output)
+    }
+
+    /// Encode the accepted association on the original authenticated peer.
+    /// # Errors
+    /// Stale peer, incorrect phase, or invalid configuration.
+    #[inline(never)]
+    pub fn associated_bss<'a>(
+        self,
+        registry: &Registry,
+        target: Target,
+        output: &'a mut [u8],
+    ) -> Result<Request<'a>, Error> {
+        self.encode_bss(registry, target, true, output)
+    }
+
+    #[inline(never)]
+    fn encode_bss<'a>(
+        self,
+        registry: &Registry,
+        target: Target,
+        associated: bool,
+        output: &'a mut [u8],
+    ) -> Result<Request<'a>, Error> {
+        let selectors = self.selectors(registry, target, associated)?;
         let broadcast = registry
             .tx_bss_ref(target.interface())?
             .ok_or(Error::Target)?
@@ -1262,7 +1310,11 @@ impl InitialPeer {
             registry,
             BasicBss {
                 connection: Connection::InfrastructureStation,
-                state: BssState::Disconnected,
+                state: if associated {
+                    BssState::Connected
+                } else {
+                    BssState::Disconnected
+                },
                 broadcast,
                 station: target.station(),
                 bssid: self.address,
@@ -1277,11 +1329,11 @@ impl InitialPeer {
             },
         )?;
         bss.channel(self.channel)?;
+        bss.qos(self.phy.qos)?;
         bss.finish()
     }
 
     /// Install the initial peer state on this same reserved WCID.
-    /// Native management RX is used before association and key setup.
     /// # Errors
     /// Invalid or stale client link configuration.
     #[inline(never)]
@@ -1291,17 +1343,56 @@ impl InitialPeer {
         target: Target,
         output: &'a mut [u8],
     ) -> Result<Request<'a>, Error> {
-        let mut sta = Sta::new(target, self.selectors(registry, target)?, output)?;
+        self.encode_station(registry, target, None, output)
+    }
+
+    /// Update the original authenticated WCID using the accepted AID and PHY.
+    /// Zero AID represents an AP with a broken AID, not a new identity.
+    /// # Errors
+    /// Stale peer, incorrect phase, or invalid configuration.
+    #[inline(never)]
+    pub fn associated_station<'a>(
+        self,
+        registry: &Registry,
+        target: Target,
+        aid: u16,
+        output: &'a mut [u8],
+    ) -> Result<Request<'a>, Error> {
+        self.encode_station(registry, target, Some(aid), output)
+    }
+
+    #[inline(never)]
+    fn encode_station<'a>(
+        self,
+        registry: &Registry,
+        target: Target,
+        aid: Option<u16>,
+        output: &'a mut [u8],
+    ) -> Result<Request<'a>, Error> {
+        let mut sta = Sta::new(
+            target,
+            self.selectors(registry, target, aid.is_some())?,
+            output,
+        )?;
         sta.basic(BasicStation {
             connection: Connection::InfrastructureAp,
             address: self.address,
-            aid: 0,
+            aid: aid.unwrap_or(0),
             qos: self.phy.qos,
-            newly: true,
+            newly: aid.is_none(),
         })?;
         self.phy.encode(&mut sta)?;
-        sta.state(StationState::None, None)?;
-        sta.translation(Distribution::ToDs, true)?;
+        sta.state(
+            if aid.is_some() {
+                StationState::Associated
+            } else {
+                StationState::None
+            },
+            None,
+        )?;
+        if aid.is_none() {
+            sta.translation(Distribution::ToDs, true)?;
+        }
         sta.finish()
     }
 }

@@ -11,7 +11,7 @@ use crate::{
     mt7925_driver::{Frontend, Port},
     mt7925_mac::PacketStorage,
     mt7925_netdev::scheduled::{self, Account, Pending, Proofs, terminal},
-    mt7925_runtime_control::ba,
+    mt7925_runtime_control::{ba, ingress::Routed},
     production_core::Core,
     streaming::CpuPacket,
 };
@@ -66,7 +66,6 @@ where
         permit: wireless_mt7925::regulatory::Permit,
         now: u64,
     ) -> DResult<PeerPreparation> {
-        use wireless_ieee80211::element::{ElementId, Elements};
         let route = self
             .data
             .preparation(registry, id, ticket, grant, permit, now)?;
@@ -82,6 +81,27 @@ where
         {
             return Err(dispatch::Error::STALE);
         }
+        let initial =
+            Self::peer_configuration(self.profile.hardware(), &view, permit, view.preferred.ies)?;
+        Ok(PeerPreparation {
+            interface: route.interface,
+            peer: route.peer,
+            number: route.number,
+            lifetime: route.link.lifetime,
+            local: route.link.local.bytes(),
+            protocol: route.protocol,
+            initial,
+        })
+    }
+
+    #[inline(never)]
+    fn peer_configuration(
+        hardware: wireless_mt7925::profile::Profile,
+        view: &bss::View<'_>,
+        permit: wireless_mt7925::regulatory::Permit,
+        ies: &[u8],
+    ) -> DResult<wireless_mt7925::control::InitialPeer> {
+        use wireless_ieee80211::element::{ElementId, Elements};
         // A probe response need not contain a TIM. Do not invent a
         // DTIM period: zero is the firmware's unknown preassociation value.
         let mut dtim = None;
@@ -97,29 +117,77 @@ where
                 }
             }
         }
-        let band = self
-            .profile
-            .hardware()
+        let band = hardware
             .bands()
             .find(|band| band.band() == permit.channel().control.band)
             .ok_or(dispatch::Error::UNSUPPORTED)?;
-        let phy = wireless_mt7925::control::InitialPhy::from_bss(band, view.preferred.ies)
+        let phy = wireless_mt7925::control::InitialPhy::from_bss(band, ies)
             .map_err(|_| dispatch::Error::PROTOCOL)?;
-        Ok(PeerPreparation {
-            interface: route.interface,
-            peer: route.peer,
-            number: route.number,
-            lifetime: route.link.lifetime,
-            local: route.link.local.bytes(),
-            protocol: route.protocol,
-            initial: wireless_mt7925::control::InitialPeer {
-                address: route.link.peer.bytes(),
-                interval: view.interval_tu,
-                dtim: dtim.unwrap_or(0),
-                channel: permit.channel(),
-                phy,
-            },
+        Ok(wireless_mt7925::control::InitialPeer {
+            address: view.preferred.bssid,
+            interval: view.interval_tu,
+            dtim: dtim.unwrap_or(0),
+            channel: permit.channel(),
+            phy,
         })
+    }
+
+    /// Resolve the admitted association response against the still-held
+    /// BSS and boot hardware profile. The original MLME binding selects
+    /// both the physical link and the association result.
+    #[inline(never)]
+    fn association_configuration(
+        &mut self,
+        id: InterfaceId,
+        routed: &Routed,
+        permit: wireless_mt7925::regulatory::Permit,
+        association: wireless_mac80211::mlme::topology::Association,
+        now: u64,
+    ) -> DResult<wireless_mt7925::control::InitialPeer> {
+        let route = routed.route();
+        let owner = self.data.station_mut(id)?;
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        let rx = route.binding.rx();
+        let original = owner
+            .native
+            .request(rx.connection)
+            .ok_or(dispatch::Error::STALE)?;
+        if route.interface != id
+            || rx.connection != connection.binding().id()
+            || rx.id != original.target.primary()
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let bss_id = connection.binding().bss();
+        let (cache, _) = self
+            .scan
+            .as_mut()
+            .ok_or(dispatch::Error::NO_DEVICE)?
+            .connection_resources();
+        let view = cache.view(bss_id, now).ok_or(dispatch::Error::STALE)?;
+        let link = route.binding.source().link();
+        if !view.held
+            || view.preferred.bssid != link.addresses.peer
+            || Some(view.metadata.frequency_khz) != permit.channel().control.frequency_khz()
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        routed
+            .with_frame(|_, body| {
+                let response =
+                    wire::AssocResponse::parse(body).map_err(|_| dispatch::Error::PROTOCOL)?;
+                if response.status != 0
+                    || response.aid != association.aid
+                    || response.capability != association.capability
+                {
+                    return Err(dispatch::Error::STALE);
+                }
+                Self::peer_configuration(self.profile.hardware(), &view, permit, response.ies)
+            })
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?
     }
 
     /// Borrow the original Port/Core/terminal path without retaining a
@@ -774,64 +842,102 @@ where
             .map_err(errno)?
     }
 
-    /// Apply the actual accepted association to one original physical link.
-    /// The caller encodes the negotiated PHY/security from the retained
-    /// admitted response. The expected AID and accepted link inventory are
-    /// taken from the pending MLME ticket, not the caller's parameters.
-    /// The final Installed acknowledgement is separate: all accepted links,
-    /// scheduler queues and controlled-port policy must first be installed.
+    /// Execute the exact admitted association response against its original
+    /// authenticated physical peer. Do not accept caller-constructed PHY
+    /// or BASIC records. The final Installed acknowledgement remains separate.
     #[inline(never)]
-    pub(crate) fn program_association<'a>(
+    pub(crate) fn program_association(
         &self,
-        ticket: Ticket,
-        number: u8,
+        routed: &Routed,
         permit: wireless_mt7925::regulatory::Permit,
-        encode: impl FnOnce(
-            &wireless_mt7925::station::Registry,
-            wireless_mt7925::station::Target,
-            wireless_mac80211::mlme::topology::Association,
-            &mut KVVec<wireless_mt7925::control::Request<'a>>,
-        ) -> core::result::Result<(), wireless_mt7925::control::Error>,
     ) -> DResult<()> {
         use wireless_mac80211::mlme::Work;
-        use wireless_mt7925::control::{self, StationState};
+        use wireless_mt7925::control::StationState;
+        let Work::InstallAssociation(ticket, accepted) = routed.effect().work else {
+            return Err(dispatch::Error::STALE);
+        };
+        let route = routed.route();
+        let number = route.binding.rx().id;
+        if route.interface != self.interface
+            || accepted.links
+                & (1u16
+                    .checked_shl(u32::from(number))
+                    .ok_or(dispatch::Error::NO_LINK)?)
+                == 0
+        {
+            return Err(dispatch::Error::STALE);
+        }
         let errno = |error: Error| dispatch::Error::platform(error.to_errno());
         self.port
             .with_live(|mut live| {
                 let (work, source, program) = self.driver_route(&live, ticket, Some(number))?;
-                let Work::InstallAssociation(_, association) = work else {
+                if work != routed.effect().work || source != route.binding.source() {
                     return Err(dispatch::Error::STALE);
-                };
-                if association.links
-                    & (1u16
-                        .checked_shl(u32::from(number))
-                        .ok_or(dispatch::Error::NO_LINK)?)
-                    == 0
-                {
-                    return Err(dispatch::Error::NO_LINK);
                 }
-                let aid = association.aid.map_or(0, NonZeroU16::get);
+                let aid = accepted.aid.map_or(0, NonZeroU16::get);
                 if program.state == StationState::Associated {
-                    if program.aid != aid {
-                        return Err(dispatch::Error::STALE);
-                    }
-                    return Ok(());
+                    return if program.aid == aid {
+                        Ok(())
+                    } else {
+                        Err(dispatch::Error::STALE)
+                    };
                 }
+                let config = self.core.live(self.wiphy, |frontend, _| {
+                    (self.project)(frontend)?.association_configuration(
+                        self.interface,
+                        routed,
+                        permit,
+                        accepted,
+                        crate::mt7925::monotonic_ms(),
+                    )
+                })??;
+                let mut buffers = KBox::new([[0u8; 256]; 2], GFP_KERNEL)
+                    .map_err(|_| dispatch::Error::NO_MEMORY)?;
+                let [bss, sta] = &mut *buffers;
                 live.advance_peer(
                     source.link().station,
                     StationState::Associated,
                     Some(permit),
                     |registry, target, requests| {
-                        encode(registry, target, association, requests)?;
-                        if requests.len() != 2 || requests[1].association_id() != Some(aid) {
-                            return Err(control::Error::Geometry);
-                        }
-                        Ok(())
+                        Self::encode_associated_bss(&config, registry, target, bss, requests)?;
+                        Self::encode_associated_station(
+                            &config, registry, target, aid, sta, requests,
+                        )
                     },
                 )
                 .map_err(advance_error)
             })
             .map_err(errno)?
+    }
+
+    #[inline(never)]
+    fn encode_associated_bss<'a>(
+        config: &wireless_mt7925::control::InitialPeer,
+        registry: &wireless_mt7925::station::Registry,
+        target: wireless_mt7925::station::Target,
+        bytes: &'a mut [u8],
+        requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+    ) -> core::result::Result<(), wireless_mt7925::control::Error> {
+        requests
+            .push(config.associated_bss(registry, target, bytes)?, GFP_KERNEL)
+            .map_err(|_| wireless_mt7925::control::Error::Storage)
+    }
+
+    #[inline(never)]
+    fn encode_associated_station<'a>(
+        config: &wireless_mt7925::control::InitialPeer,
+        registry: &wireless_mt7925::station::Registry,
+        target: wireless_mt7925::station::Target,
+        aid: u16,
+        bytes: &'a mut [u8],
+        requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+    ) -> core::result::Result<(), wireless_mt7925::control::Error> {
+        requests
+            .push(
+                config.associated_station(registry, target, aid, bytes)?,
+                GFP_KERNEL,
+            )
+            .map_err(|_| wireless_mt7925::control::Error::Storage)
     }
 
     /// Apply the host-controlled port to the original associated WCIDs,
@@ -849,7 +955,7 @@ where
                     self.core.live(self.wiphy, |frontend, registry| {
                         let device = (self.project)(frontend)?;
                         let now = crate::mt7925::monotonic_ms();
-                        let (completion, policy) = device.data.data_transition(
+                        let completion = device.data.data_transition(
                             registry,
                             self.interface,
                             ticket,
@@ -857,10 +963,15 @@ where
                             now,
                         )?;
                         let peer = device.data.station_mut(self.interface)?.peer_mut()?;
-                        producer
-                            .refresh_tx_keys(peer)
-                            .map_err(|error| advance_error(error.into()))?;
-                        if policy.port.authorized
+                        let authorized = links.iter().any(|(_, policy)| {
+                            policy.admission == wireless_mac80211::mlme::Admission::Data
+                        });
+                        if authorized || matches!(completion, DriverCompletion::Installed(true)) {
+                            producer
+                                .refresh_tx_keys(peer)
+                                .map_err(|error| advance_error(error.into()))?;
+                        }
+                        if authorized
                             && peer.policy().protected_data
                             && !(0..4).any(|index| {
                                 wireless_mac80211::runtime::tx::key::KeyAuthority::epoch(
@@ -873,7 +984,7 @@ where
                             return Err(dispatch::Error::PERMISSION);
                         }
                         producer
-                            .data_policy(&links, policy)
+                            .data_policy(&links)
                             .map_err(|error| advance_error(error.into()))?;
                         applied = true;
                         device.complete_connection(self.interface, ticket, completion, now)
