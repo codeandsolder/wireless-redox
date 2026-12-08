@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
 # Exact stock-Wyse ABI audit and separate pinned native kernel boot preflight.
-# All compilation on Asus; only probe-running loads a nonbinding module on Wyse.
+# All compilation on Asus; staged candidate installation and diagnostic load on Wyse.
 set -euo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 source "$here/lib.sh"
@@ -21,6 +21,7 @@ wyse-preflight.sh native-config ROOT PINNED_KERNEL_SOURCE MANAGED_MAKE
 wyse-preflight.sh native-build ROOT PINNED_KERNEL_SOURCE MANAGED_MAKE [JOBS]
 wyse-preflight.sh native-vm ROOT
 wyse-preflight.sh native-stage ROOT PINNED_KERNEL_SOURCE MANAGED_MAKE [JOBS]
+wyse-preflight.sh install-staged ROOT
 wyse-preflight.sh verify-staged ROOT
 wyse-preflight.sh verify-running ROOT
 wyse-preflight.sh probe-running ROOT
@@ -29,8 +30,9 @@ wyse-preflight.sh verify ROOT MODULE MODE
     MODE: stock or native; ROOT contains the actual kernel build inputs.
 wyse-preflight.sh self-test
 ROOT is an existing, dedicated scratch directory outside the source tree.
-Capture and verification are read-only; probe-running loads and unloads the
-nonbinding diagnostic under a physical lease. No action installs or reboots.
+Capture and verification are read-only; install-staged installs only the
+distinct candidate, and probe-running loads the nonbinding diagnostic.
+Both require a physical lease; no action selects or reboots.
 HELP
 }
 symbol_closure() {
@@ -495,7 +497,7 @@ native_vm() {
     # The existing actual-client harness uses an isolated simulated radio;
     # neither the Wyse radio nor Asus radio is passed through to this guest.
     "$repo/scripts/production-core-client.sh" "$kernel/arch/x86/boot/bzImage" \
-        "$module" "$kernel/usr/gen_init_cpio" "$root" "$(command -v iw)" "$cache" clang \
+        "$module" "$kernel/usr/gen_init_cpio" "$root" "$(command -v iw)" "$cache" cc \
         > "$root/native-vm.log" 2>&1 || { tail -100 "$root/native-vm.log" >&2; return 1; }
     rg -Fq 'PRODUCTION CORE PASS' "$root/native-vm.log"
     rg -Fq 'wireless-redox production test drained' "$root/native-vm.log"
@@ -539,6 +541,7 @@ native_stage() (
     [[ -s $modules/modules.dep && -s $modules/modules.dep.bin ]] ||
         die "Missing installed module dependency index"
     module_payloads "$modules" > "$staging/modules.sha256"
+    (cd "$modules"; find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum) > "$staging/module-files.sha256"
     [[ -s $staging/modules.sha256 ]] || die "No installed module payloads"
     mkdir "$staging/boot"
     install -m 0644 "$kernel/arch/x86/boot/bzImage" "$staging/boot/vmlinuz-$native_release"
@@ -547,9 +550,134 @@ native_stage() (
     cp "$root/target/snapshot-before.txt" "$staging/stock-snapshot.txt"
     cp "$root/native-source-revision.txt" "$staging/source-revision.txt"
     (cd "$staging"; sha256sum "boot/vmlinuz-$native_release" wireless-redox-wyse.conf \
-        stock-snapshot.txt source-revision.txt modules.sha256 > bundle.sha256)
+        stock-snapshot.txt source-revision.txt modules.sha256 module-files.sha256 > bundle.sha256)
     mv -- "$staging" "$root/stage"
     printf 'WYSE NATIVE OFFLINE STAGING PASS (no target changes)\n'
+)
+
+# The stage directory is produced on Asus only after exact-image VM
+# qualification. Transfer it into an owned temporary directory on Wyse,
+# verify it again there, and install ONLY the separate release. The caller
+# must hold the Wyse hardware lease. This action never selects or reboots.
+install_staged() (
+    local stage="$root/stage" remote_root=/home/jan/build/wireless-redox/wyse-preflight
+    local token_name module_hash
+    [[ -s $root/native-vm.sha256 && -s $stage/bundle.sha256 ]] || die "No qualified stage bundle"
+    sha256sum -c "$root/native-vm.sha256"
+    (cd "$stage"; sha256sum -c bundle.sha256)
+    (cd "$stage/lib/modules/$native_release"; sha256sum -c --status "$stage/module-files.sha256")
+    target_snapshot > "$root/install-before.txt"
+    cmp "$stage/stock-snapshot.txt" "$root/install-before.txt"
+    token_name=$(wyse <<'REMOTE'
+set -eu
+root=/home/jan/build/wireless-redox/wyse-preflight
+mkdir -p "$root"
+cd "$root"
+mktemp -d install.XXXXXXXX
+REMOTE
+)
+    [[ $token_name =~ ^install\.[a-zA-Z0-9]{8}$ ]] || die "Unexpected remote staging directory"
+    # All temporary paths derive from the validated mktemp basename.
+    cleanup_transfer() {
+        wyse "$token_name" <<'REMOTE' >/dev/null
+set -eu
+rm -rf -- "/home/jan/build/wireless-redox/wyse-preflight/$1"
+REMOTE
+    }
+    trap cleanup_transfer EXIT
+    tar -C "$stage" -cf - . |
+        ssh -o BatchMode=yes -o ConnectTimeout=5 acer \
+            "ssh -o BatchMode=yes -o ConnectTimeout=5 wyse-eth 'tar -xf - -C $remote_root/$token_name'"
+    module_hash=$(sha256sum "$stage/lib/modules/$native_release/updates/wireless_production_test.ko" | cut -d ' ' -f1)
+    wyse "$token_name" "$stock_release" "$native_release" "$module_hash" <<'REMOTE' 2>&1 | tee "$root/install.log"
+set -euo pipefail
+stage="/home/jan/build/wireless-redox/wyse-preflight/$1"
+stock=$2
+release=$3
+expected_module=$4
+(cd "$stage"; sha256sum -c bundle.sha256)
+(cd "$stage/lib/modules/$release"; sha256sum -c --status "$stage/module-files.sha256")
+test "$(sha256sum "$stage/lib/modules/$release/updates/wireless_production_test.ko" | cut -d ' ' -f1)" = "$expected_module"
+# Privileged changes are confined to the exact candidate release. Stock
+# input hashes and boot identity must match immediately before installation.
+sudo -n bash -s -- "$stage" "$stock" "$release" <<'ROOT'
+set -euo pipefail
+export LC_ALL=C
+stage=$1
+stock=$2
+release=$3
+test "$release" = 6.18.64-wireless-redox-wyse
+test "$(uname -r)" = "$stock"
+test "$(cat /proc/sys/kernel/random/boot_id)" = "$(sed -n 's/^boot_id=//p' "$stage/stock-snapshot.txt")"
+test "$(lsblk -dnro UUID "$(findmnt -no SOURCE /)")" = "$(sed -n 's/^root_uuid=//p' "$stage/stock-snapshot.txt")"
+test "$(lsblk -dnro PARTUUID "$(findmnt -no SOURCE /boot)")" = "$(sed -n 's/^boot_partuuid=//p' "$stage/stock-snapshot.txt")"
+stock_hashes() { rg '^[0-9a-f]{64}  /' "$stage/stock-snapshot.txt" | sha256sum -c -; }
+stock_hashes
+bootctl list --json=short | jq -e 'map(select(.isDefault or .isSelected)) |
+    length == 1 and .[0].id=="wifi7-lab.conf" and .[0].isDefault and .[0].isSelected' >/dev/null
+modules="/usr/lib/modules/$release"
+image="/boot/vmlinuz-$release"
+initrd="/boot/initramfs-$release.img"
+entry=/boot/loader/entries/wireless-redox-wyse.conf
+for path in "$modules" "$image" "$initrd" "$entry"; do
+    test ! -e "$path" && test ! -L "$path"
+done
+# No candidate existed at entry; cleanup is restricted to our own names.
+# The stock release, EFI default and other boot files are never modified.
+committed=false
+cleanup() {
+    rc=$?
+    trap - EXIT
+    if ! "$committed"; then
+        rm -f -- "$entry" "$initrd" "$image"
+        rm -rf -- "$modules"
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir "$modules"
+cp -a --no-preserve=ownership "$stage/lib/modules/$release/." "$modules/"
+depmod -a "$release"
+(cd "$modules"; sha256sum -c --status "$stage/modules.sha256")
+# Autodetect uses the now-installed candidate module tree and actual target
+# hardware. Disable global post hooks; do not generate or update other entries.
+mkinitcpio --nopost --nocolor -k "$stage/boot/vmlinuz-$release" -g "$stage/candidate-initramfs.img"
+lsinitcpio -n -a "$stage/candidate-initramfs.img" | tee "$stage/candidate-initramfs.txt"
+test "$(awk '$1=="==>" && $2=="Kernel:" {print $3}' "$stage/candidate-initramfs.txt")" = "$release"
+lsinitcpio -n -l "$stage/candidate-initramfs.img" > "$stage/candidate-initramfs-files.txt"
+rg -q '^usr/lib/systemd/systemd$' "$stage/candidate-initramfs-files.txt"
+rg -q '^kernel/x86/microcode/GenuineIntel.bin$' "$stage/candidate-initramfs-files.txt"
+# Refuse legacy wireless or diagnostic autoload in early userspace.
+if rg -q '/(cfg80211|mac80211|mt7925e|wireless_production_test)\.ko(\.|$)' "$stage/candidate-initramfs-files.txt"; then
+    printf 'Unexpected wireless module in candidate initramfs\n' >&2
+    exit 1
+fi
+# The entry is installed last, only once both images have been verified.
+install -m 0644 "$stage/boot/vmlinuz-$release" "$image"
+install -m 0644 "$stage/candidate-initramfs.img" "$initrd"
+cmp "$image" "$stage/boot/vmlinuz-$release"
+cmp "$initrd" "$stage/candidate-initramfs.img"
+install -m 0644 "$stage/wireless-redox-wyse.conf" "$entry"
+cmp "$entry" "$stage/wireless-redox-wyse.conf"
+stock_hashes
+bootctl list --json=short | jq -e --arg linux "/vmlinuz-$release" --arg initrd "/initramfs-$release.img" '
+    (map(select(.isDefault or .isSelected)) | length == 1 and
+        .[0].id=="wifi7-lab.conf" and .[0].isDefault and .[0].isSelected) and
+    (map(select(.id=="wireless-redox-wyse.conf")) | length == 1 and
+        .[0].linux==$linux and .[0].initrd==[$initrd] and
+        (.[0].isDefault|not) and (.[0].isSelected|not))' >/dev/null
+sync
+committed=true
+printf 'WYSE DISTINCT CANDIDATE INSTALL PASS (stock remains selected/default)\n'
+ROOT
+REMOTE
+    rg -Fq 'WYSE DISTINCT CANDIDATE INSTALL PASS' "$root/install.log"
+    verify_staged
+    cleanup_transfer
+    trap - EXIT
 )
 
 verify_staged() {
@@ -567,7 +695,7 @@ test "$(sha256sum "/boot/vmlinuz-$2" | cut -d ' ' -f1)" = "$3"
 test "$(sha256sum /boot/loader/entries/wireless-redox-wyse.conf | cut -d ' ' -f1)" = "$4"
 test -s "/boot/initramfs-$2.img"
 test -s "/usr/lib/modules/$2/modules.dep.bin"
-lsinitcpio -a "/boot/initramfs-$2.img"
+lsinitcpio -n -a "/boot/initramfs-$2.img"
 REMOTE
     [[ $(awk '$1=="==>" && $2=="Kernel:" {print $3}' "$root/staged-initramfs.txt") == "$native_release" ]] ||
         die "Initramfs kernel release mismatch"
@@ -695,6 +823,9 @@ cleanup() {
     exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 sudo -n insmod "$module"
 test -d /sys/class/ieee80211/redox-prod0
 phy=$(sudo -n iw phy redox-prod0 info)
@@ -747,6 +878,7 @@ case "$action" in
         elif [[ $action == native-stage ]]; then native_stage "$@"
         else native_build "$@"; fi;;
     native-vm) [[ $# == 0 ]] || die "Unexpected native-vm arguments"; native_vm;;
+    install-staged) [[ $# == 0 ]] || die "Unexpected install-staged arguments"; install_staged;;
     verify-staged) [[ $# == 0 ]] || die "Unexpected verify-staged arguments"; verify_staged;;
     verify-running) [[ $# == 0 ]] || die "Unexpected verify-running arguments"; verify_running;;
     probe-running) [[ $# == 0 ]] || die "Unexpected probe-running arguments"; probe_running;;
