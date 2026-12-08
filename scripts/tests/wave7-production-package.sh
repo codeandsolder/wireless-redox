@@ -60,7 +60,7 @@ for required in TARGET_ROOTFS_SQUASHFS TARGET_ROOTFS_INITRAMFS TARGET_INITRAMFS_
 done
 sed 's|^CONFIG_EXTERNAL_CPIO=.*|CONFIG_EXTERNAL_CPIO="/tmp/unrelated.cpio"|' "$work/native.config" > "$work/bad.config"
 reject external-initramfs selected_profile "$work/bad.config" "$pkg"
-for required in "$pkg" iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
+for required in "$pkg" iw wifi-scripts wireless-regdb wireless-dfs-store wpad-basic-mbedtls hostapd-common \
     ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr kmod-qrtr-smd kmod-qrtr-mhi kmod-mhi-bus kmod-crypto-cmac; do
     sed "/^CONFIG_PACKAGE_$required=y$/d" "$work/native.config" > "$work/bad.config"
     reject "missing $required" selected_profile "$work/bad.config" "$pkg"
