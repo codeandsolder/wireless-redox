@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Powered host CE halt after acknowledged WLAN OFF.
+//!
+//! This operation belongs before remoteproc shutdown and after the
+//! original host producers have stopped. It never resets rings, clears
+//! requests, retires resources or grants the group DMA fence.
+
+use super::{
+    Chip, engine_base,
+    observation::{self, Directions, Halt, Observation, Side},
+};
+use crate::{ce_profile, srng_hw::Register, transport::BootIdentity};
+
+const POLLS: usize = 10;
+
+/// Original powered CE register access and bounded polling delay.
+pub trait Io {
+    /// Original register access error.
+    type Error;
+
+    /// Epoch of the existing physical mapping.
+    fn boot(&self) -> BootIdentity;
+
+    /// Read through the original mapping.
+    /// # Errors
+    /// The register cannot be accessed.
+    fn read(&mut self, register: Register) -> Result<u32, Self::Error>;
+
+    /// Write one host halt request through the original mapping.
+    /// # Errors
+    /// The write may have partially modified hardware.
+    fn write(&mut self, register: Register, value: u32) -> Result<(), Self::Error>;
+
+    /// Delay one millisecond between acknowledgement polls.
+    fn wait(&mut self);
+}
+
+/// The powered CE stage could not establish the requested readback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error<E> {
+    /// Failed or inaccessible original register observation.
+    Observe(observation::Error<E>),
+    /// A firmware-owned side is still enabled or lacks its halt ack.
+    FirmwareActive(Directions),
+    /// The original epoch changed during the operation.
+    Foreign,
+    /// An acknowledgement exists without its corresponding request.
+    UnexpectedAck(Register),
+    /// An asserted request disappeared during polling.
+    RequestLost(Register),
+    /// A bounded acknowledgement poll did not converge.
+    Timeout(Register),
+    /// An attempted request write failed; ownership must be retained.
+    Write(E),
+    /// The final full inventory contains unacknowledged directions.
+    Incomplete(Directions),
+}
+
+fn host_directions() -> Directions {
+    let mut result = Directions::default();
+    for (index, profile) in ce_profile::HOST.iter().enumerate() {
+        if profile.source_entries != 0 {
+            result.source |= 1 << index;
+        }
+        if profile.destination_entries != 0 {
+            result.destination |= 1 << index;
+        }
+    }
+    result
+}
+
+fn verify_firmware_off<E>(observation: &Observation, host: Directions) -> Result<(), Error<E>> {
+    let enabled = observation.enabled();
+    let pending = observation.unacknowledged();
+    let active = Directions {
+        source: (enabled.source | pending.source) & !host.source,
+        destination: (enabled.destination | pending.destination) & !host.destination,
+    };
+    if active != Directions::default() {
+        return Err(Error::FirmwareActive(active));
+    }
+    Ok(())
+}
+
+fn read_word<I: Io>(io: &mut I, register: Register) -> Result<u32, Error<I::Error>> {
+    let value = io
+        .read(register)
+        .map_err(|error| Error::Observe(observation::Error::Access(error)))?;
+    if value == u32::MAX {
+        return Err(Error::Observe(observation::Error::Unavailable(register)));
+    }
+    Ok(value)
+}
+
+fn halt_one<I: Io>(io: &mut I, register: Register, side: Side) -> Result<(), Error<I::Error>> {
+    let word = read_word(io, register)?;
+    match side.decode(word) {
+        Halt::Acknowledged => return Ok(()),
+        Halt::UnexpectedAck => return Err(Error::UnexpectedAck(register)),
+        Halt::Requested => {}
+        Halt::Clear => {
+            io.write(register, side.request(word))
+                .map_err(Error::Write)?;
+        }
+    }
+    for poll in 0..POLLS {
+        match side.decode(read_word(io, register)?) {
+            Halt::Acknowledged => return Ok(()),
+            Halt::UnexpectedAck => return Err(Error::UnexpectedAck(register)),
+            Halt::Clear => return Err(Error::RequestLost(register)),
+            Halt::Requested => {
+                if poll + 1 != POLLS {
+                    io.wait();
+                }
+            }
+        }
+    }
+    Err(Error::Timeout(register))
+}
+
+/// Halt every configured host direction after firmware OFF.
+///
+/// The caller must own the original powered mapping, have received the
+/// original WLFW OFF acknowledgement, and have joined all original host
+/// producers. Serialize against firmware restart and power transitions.
+/// Firmware-owned directions must be disabled and acknowledged (or
+/// unconfigured). All host requests remain asserted, including on failure.
+///
+/// The returned readback is only the powered CE portion of shutdown.
+/// It does not certify WBM/REO/TCL, interconnect drainage, or isolation.
+///
+/// # Errors
+/// Missing register observations, firmware still active, inconsistent
+/// handshakes, write or polling failure, foreign epoch or incomplete
+/// final readback. Never release resources based on an error or this
+/// successful CE observation alone.
+pub fn after_off<I: Io>(chip: Chip, io: &mut I) -> Result<Observation, Error<I::Error>> {
+    let boot = io.boot();
+    let before =
+        Observation::read(boot, chip, |register| io.read(register)).map_err(Error::Observe)?;
+    let host = host_directions();
+    verify_firmware_off(&before, host)?;
+    let pending = before.unacknowledged();
+    // Reject inconsistent host acknowledgements before any write.
+    for (index, engine) in (0u8..).zip(before.engines()) {
+        let (space, base) = engine_base(chip, index);
+        for side in [Side::Source, Side::Destination] {
+            if side.pending(host, index)
+                && side.decode(side.control(*engine)) == Halt::UnexpectedAck
+            {
+                return Err(Error::UnexpectedAck(Register {
+                    space,
+                    offset: base + side.offset(),
+                }));
+            }
+        }
+    }
+
+    for (index, _) in (0u8..).zip(before.engines()) {
+        let (space, base) = engine_base(chip, index);
+        for side in [Side::Source, Side::Destination] {
+            if side.pending(host, index) && side.pending(pending, index) {
+                if io.boot() != boot {
+                    return Err(Error::Foreign);
+                }
+                halt_one(
+                    io,
+                    Register {
+                        space,
+                        offset: base + side.offset(),
+                    },
+                    side,
+                )?;
+            }
+        }
+    }
+
+    let after =
+        Observation::read(boot, chip, |register| io.read(register)).map_err(Error::Observe)?;
+    if io.boot() != boot {
+        return Err(Error::Foreign);
+    }
+    verify_firmware_off(&after, host)?;
+    let pending = after.unacknowledged();
+    if pending != Directions::default() {
+        return Err(Error::Incomplete(pending));
+    }
+    Ok(after)
+}
