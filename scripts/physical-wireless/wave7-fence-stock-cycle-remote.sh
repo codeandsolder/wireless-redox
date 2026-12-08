@@ -131,6 +131,14 @@ for event in dma_free dma_free_pages dma_free_sgt dma_unmap_phys dma_unmap_sg; d
     printf '%s\n' 'device == "c000000.wifi" || device == "soc@0:wifi"' > "$dir/filter"
     echo 1 > "$dir/enable"
 done
+# Capture the original PAS call and result, not just its entry function.
+# These are the standard 32/64-bit SIP shutdown and auth/reset calls.
+# Restrict trace payloads to those operations.
+for event in scm_smc_request scm_smc_done; do
+    dir="$trace/events/qcom_scm/$event"
+    printf '%s\n' 'smc_id == 0x02000206 || smc_id == 0x42000206 || smc_id == 0x02000205 || smc_id == 0x42000205' > "$dir/filter"
+    echo 1 > "$dir/enable"
+done
 echo function > "$trace/current_tracer"
 echo 1 > "$trace/tracing_on"
 tracing=1
