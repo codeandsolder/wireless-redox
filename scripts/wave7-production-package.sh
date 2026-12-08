@@ -89,6 +89,48 @@ check_kernel_crypto() {
     rg -qx 'CONFIG_CRYPTO_CMAC=[ym]' "$config" || fail 'missing CMAC provider'
 }
 
+# Socket-family and crypto algorithm availability are not proven by a
+# successful ELF symbol closure: they are selected dynamically at runtime.
+# Built-in providers need no APK module or autoload entry. Modular
+# transport providers must retain the target's normal OpenWrt autoload,
+# and the actual module must advertise the corresponding protocol alias.
+check_dynamic_provider() (
+    local config=$1 root=$2 release=$3 feature=$4 filename=$5 alias=$6 autoload=$7
+    local binary="$root/lib/modules/$release/$filename" name
+    name=${filename%.ko}
+    name=${name//-/_}
+    if rg -Fxq "CONFIG_$feature=y" "$config"; then
+        return 0
+    fi
+    rg -Fxq "CONFIG_$feature=m" "$config" || fail "missing dynamic provider $feature"
+    test -s "$binary" && test -f "$binary" && test ! -L "$binary" ||
+        fail "missing regular provider $filename"
+    test "$(modinfo -F name "$binary")" = "$name" || fail "wrong provider module $filename"
+    if [[ -n "$alias" ]]; then
+        modinfo -F alias "$binary" | rg -Fxq "$alias" || fail "missing provider alias $alias"
+    fi
+    if [[ "$autoload" == yes ]]; then
+        shopt -s nullglob
+        local files=("$root/etc/modules.d/"* "$root/etc/modules-boot.d/"*)
+        (( ${#files[@]} )) || fail "no provider autoload entries"
+        awk -v expected="$name" '
+            { name=$1; gsub(/-/, "_", name); if (name==expected) found=1 }
+            END { exit !found }
+        ' "${files[@]}" || fail "missing provider autoload: $name"
+    fi
+)
+
+check_dynamic_providers() {
+    local config=$1 root=$2 release=$3
+    check_dynamic_provider "$config" "$root" "$release" QRTR qrtr.ko net-pf-42 yes || return 1
+    check_dynamic_provider "$config" "$root" "$release" QRTR_SMD qrtr-smd.ko rpmsg:IPCRTR yes || return 1
+    check_dynamic_provider "$config" "$root" "$release" QRTR_MHI qrtr-mhi.ko mhi:IPCR yes || return 1
+    check_dynamic_provider "$config" "$root" "$release" MHI_BUS mhi.ko '' yes || return 1
+    # The crypto API can request CMAC on demand, so its real alias is
+    # sufficient; an autoload entry is not a necessary restriction.
+    check_dynamic_provider "$config" "$root" "$release" CRYPTO_CMAC cmac.ko crypto-cmac no
+}
+
 # Both the package and the extracted image must carry exactly the same policy.
 # Reuse the board's real boot parser and autoload gate, not a second grammar.
 check_policy() {
@@ -250,10 +292,7 @@ main() (
     for path in lib/preinit/05_wave7_firstboot_watchdog etc/init.d/wave7-firstboot-failsafe; do
         cmp -s "$tree/target/linux/qualcommbe/ipq53xx/base-files/$path" "$root/$path" || fail "image boot owner differs from source: $path"
     done
-    if rg -Fxq 'CONFIG_CRYPTO_CMAC=m' "$kernel/.config"; then
-        test -f "$root/lib/modules/$release/cmac.ko" || fail 'missing modular CMAC provider'
-        modinfo -F alias "$root/lib/modules/$release/cmac.ko" | rg -Fxq crypto-cmac
-    fi
+    check_dynamic_providers "$kernel/.config" "$root" "$release"
     installed="$root/lib/modules/$release/$module.ko"
     test -f "$installed" && test ! -L "$installed"
     cmp -s "$binary" "$installed" || fail 'image module differs from qualified APK'
