@@ -3,7 +3,13 @@
 //! observable abort/cleanup behavior. Arithmetic outputs use the original
 //! RV32 search oracle (documented in 219-mt7925-engine.md).
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU64};
+use wireless_mt7925::session::Epoch;
+
+const EPOCH: Epoch = Epoch {
+    device: NonZeroU64::MIN,
+    generation: NonZeroU64::MIN,
+};
 
 use wireless_mt7925::ftm::engine::{
     Banks, EngineFailure, EngineFault, EngineHistory, EngineInput, EngineIo, measure,
@@ -32,6 +38,7 @@ struct Device {
     writes: usize,
     fail_write: Option<usize>,
     lose_at_write: Option<usize>,
+    epoch: Epoch,
     owned: bool,
     stuck: bool,
 }
@@ -56,6 +63,7 @@ impl Device {
             writes: 0,
             fail_write: None,
             lose_at_write: None,
+            epoch: EPOCH,
             owned: true,
             stuck: false,
         }
@@ -81,9 +89,9 @@ impl Device {
 impl EngineIo for Device {
     type Error = BusFault;
 
-    fn verify_owner(&mut self) -> Result<(), Self::Error> {
+    fn verify_owner(&mut self) -> Result<Epoch, Self::Error> {
         if self.owned {
-            Ok(())
+            Ok(self.epoch)
         } else {
             Err(BusFault::Lost)
         }
@@ -179,7 +187,7 @@ fn input() -> Result<EngineInput, String> {
 #[test]
 fn owns_fresh_complete_stage_prefixes_and_releases_engine() -> Result<(), String> {
     let mut device = Device::new();
-    let mut history = EngineHistory::from_residual(0);
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
     let result = measure(&mut device, input()?, &mut history, 20_000)
         .map_err(|error| format!("{error:?}"))?;
     // The independently lifted original search returns 90 after two
@@ -210,7 +218,7 @@ fn timeout_and_partial_write_failure_release_engine_if_owner_survives() -> Resul
         let mut device = Device::new();
         device.fail_write = fail_write;
         device.stuck = fail_write.is_none();
-        let mut history = EngineHistory::from_residual(0);
+        let mut history = EngineHistory::from_residual(EPOCH, 0);
         let result = measure(&mut device, input()?, &mut history, 10_000);
         match fail_write {
             None => assert_eq!(
@@ -238,7 +246,7 @@ fn timeout_and_partial_write_failure_release_engine_if_owner_survives() -> Resul
 fn ownership_loss_never_writes_cleanup_into_a_new_epoch() -> Result<(), String> {
     let mut device = Device::new();
     device.lose_at_write = Some(30);
-    let mut history = EngineHistory::from_residual(0);
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
     assert_eq!(
         measure(&mut device, input()?, &mut history, 20_000),
         Err(EngineFailure::Interrupted {
@@ -260,7 +268,7 @@ fn ownership_loss_never_writes_cleanup_into_a_new_epoch() -> Result<(), String> 
 fn rejects_stale_owner_before_touching_engine_and_discards_history() -> Result<(), String> {
     let mut device = Device::new();
     device.owned = false;
-    let mut history = EngineHistory::from_residual(123);
+    let mut history = EngineHistory::from_residual(EPOCH, 123);
     assert_eq!(
         measure(&mut device, input()?, &mut history, 20_000),
         Err(EngineFailure::Rejected(EngineFault::Ownership(
@@ -275,16 +283,30 @@ fn rejects_stale_owner_before_touching_engine_and_discards_history() -> Result<(
 #[test]
 fn failed_final_cleanup_never_exposes_measurement_as_success() -> Result<(), String> {
     let mut device = Device::new();
-    let mut history = EngineHistory::from_residual(0);
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
     measure(&mut device, input()?, &mut history, 20_000).map_err(|error| format!("{error:?}"))?;
     let final_write = device.writes;
     let mut device = Device::new();
     device.fail_write = Some(final_write);
-    let mut history = EngineHistory::from_residual(0);
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
     assert_eq!(
         measure(&mut device, input()?, &mut history, 20_000),
         Err(EngineFailure::Cleanup(EngineFault::Io(BusFault::Failed)))
     );
+    assert_eq!(history.residual(), None);
+    Ok(())
+}
+
+#[test]
+fn rejects_history_from_another_boot_even_with_a_valid_latch() -> Result<(), String> {
+    let mut device = Device::new();
+    device.epoch.generation = NonZeroU64::new(2).ok_or("generation")?;
+    let mut history = EngineHistory::from_residual(EPOCH, 123);
+    assert_eq!(
+        measure(&mut device, input()?, &mut history, 20_000),
+        Err(EngineFailure::Rejected(EngineFault::EpochChanged))
+    );
+    assert_eq!(device.writes, 0);
     assert_eq!(history.residual(), None);
     Ok(())
 }
