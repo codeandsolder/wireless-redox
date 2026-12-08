@@ -78,15 +78,16 @@ qualification artifact. The stock adapter mismatches were reported to
 ## Pinned native boot option
 
 Prefer the same native Linux 6.18.64 ABI as the existing target
-Use a fresh scratch directory for the native-only capture, or omit
-capture-native if the full stock capture has already populated the target inputs.
-qualification, with its native netlink dispatch patch. On Asus:
+qualification, with its native netlink dispatch patch. Use a fresh scratch
+directory for the native-only capture, or omit capture-native if the full
+stock capture already populated the target inputs. Run capture under the
+Wyse hardware lease. On Asus:
 
 ```sh
 q=/home/jan/build/wireless-redox/quality/qualification-20261205-genl
 scripts/physical-wireless/wyse-preflight.sh capture-native "$scratch"
-scripts/physical-wireless/wyse-preflight.sh link-check "$scratch" "$q/source" "$q/make-x86"
 scripts/physical-wireless/wyse-preflight.sh native-config "$scratch" "$q/source" "$q/make-x86"
+scripts/physical-wireless/wyse-preflight.sh link-check "$scratch" "$q/source" "$q/make-x86"
 scripts/physical-wireless/wyse-preflight.sh native-build "$scratch" "$q/source" "$q/make-x86" 8
 scripts/physical-wireless/wyse-preflight.sh native-stage "$scratch" "$q/source" "$q/make-x86" 8
 ```
@@ -223,7 +224,8 @@ physical lease, actual local recovery access, and root authorization,
 the following commands describe the separate installation boundary;
 do not run them before the successful build and artifact review.
 
-    # Run as root on Wyse, with the reviewed stage directory as $stage.
+    # Run as root on Wyse, with the reviewed absolute stage directory as $stage.
+    set -euo pipefail
     release=6.18.64-wireless-redox-wyse
     test "$(uname -r)" = 7.4.0-rc1-2-cachyos-rc
     (cd "$stage"; sha256sum -c bundle.sha256)
