@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Actual AP association and native scheduler interoperability.
+use core::num::{NonZeroU8, NonZeroU16, NonZeroU64};
+use wireless_ieee80211::{
+    msdu::{Ethernet, EthernetHeader},
+    scatter::Span,
+};
+use wireless_mac80211::{
+    ap::{
+        AccessCategories, Aid, BeaconOwner, GroupOwner,
+        buffer::{Limits as PsLimits, OwnerSlot as PsOwner, PacketSlot as PsPacket, Pool},
+        lifecycle::{
+            AccessPoint, ApLink, Configuration, LinkId, LinkIdentity, Outcome as ApOutcome, Role,
+        },
+        power_save::{MaxService, PowerSaveOwner, Station, StationPolicy},
+    },
+    runtime::tx::{
+        self, ControlOptions, Error, PortPolicy, Protection, Radio, SequenceSource,
+        ap::{Link, Spec},
+    },
+    rx_security::{Algorithm, Install, Keys, Outcome, Scope},
+    tx_scheduler::{
+        Ac, Cancel, Completion, Limits, OwnerSlot, PacketSlot, Policy, QueueSlot, Selection,
+        Traffic,
+    },
+};
+
+type Test<T = ()> = Result<T, String>;
+type Skb = Box<[u8]>;
+type TestAp = AccessPoint<u32, u32, [Option<NonZeroU64>; 2], Vec<Option<ApLink<u32, u32>>>>;
+type TestRadio = Radio<Skb, Vec<OwnerSlot>, Vec<QueueSlot>, Vec<PacketSlot<tx::Packet<Skb>>>>;
+type TestPool = Pool<Skb, Vec<PsOwner>, Vec<PsPacket<Skb>>>;
+type TestPeer = tx::ap::Peer<Keys<[u8; 16]>>;
+const ADDRESS: [u8; 6] = [2, 0, 0, 0, 0, 1];
+const PORT: PortPolicy = PortPolicy {
+    ethertype: 0x888e,
+    clear_control: true,
+    protected_data: true,
+};
+const HOST: StationPolicy = StationPolicy {
+    sleep: PowerSaveOwner::Host,
+    service: PowerSaveOwner::Host,
+    tim: PowerSaveOwner::Host,
+};
+const FIRMWARE: StationPolicy = StationPolicy {
+    sleep: PowerSaveOwner::Firmware,
+    service: PowerSaveOwner::Firmware,
+    tim: PowerSaveOwner::Firmware,
+};
+
+fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Test<T> {
+    r.map_err(|e| format!("{e:?}"))
+}
+fn nz(n: u64) -> Test<NonZeroU64> {
+    NonZeroU64::new(n).ok_or_else(|| "identity".into())
+}
+fn radio() -> Test<TestRadio> {
+    check(Radio::new(
+        nz(71)?,
+        Policy {
+            aql: true,
+            tx_airtime: true,
+            rx_airtime: true,
+            threshold: 1024,
+            limits: [Limits::new(512, 1024).ok_or("limit")?; 4],
+            weight: NonZeroU16::new(256).ok_or("weight")?,
+            active_us: 100_000,
+        },
+        (0..8).map(|_| OwnerSlot::default()).collect::<Vec<_>>(),
+        (0..32).map(|_| QueueSlot::default()).collect::<Vec<_>>(),
+        (0..64).map(|_| PacketSlot::default()).collect::<Vec<_>>(),
+    ))
+}
+fn ap() -> Test<(TestAp, LinkIdentity)> {
+    let mut ap = check(AccessPoint::new(
+        nz(1)?,
+        Role::Ap,
+        [None; 2],
+        vec![None, None],
+    ))?;
+    let id = check(ap.add_link(LinkId::LEGACY))?;
+    let link = check(ap.link_mut(id))?;
+    let ticket = check(link.start(Configuration {
+        channel: 36,
+        template: 1,
+        dtim_period: NonZeroU8::MIN,
+        beacon_owner: BeaconOwner::Host,
+        group_owner: GroupOwner::Host,
+    }))?;
+    check(link.publish(ticket))?;
+    check(link.complete(ticket, ApOutcome::Applied))?;
+    Ok((ap, id))
+}
+fn pool() -> Test<TestPool> {
+    check(Pool::new(
+        nz(8)?,
+        PsLimits {
+            normal: 16,
+            filtered: 8,
+        },
+        (0..2).map(|_| PsOwner::default()).collect::<Vec<_>>(),
+        (0..24).map(|_| PsPacket::default()).collect::<Vec<_>>(),
+    ))
+}
+fn peer(
+    ap: &mut TestAp,
+    pool: &mut TestPool,
+    radio: &mut TestRadio,
+    policy: StationPolicy,
+) -> Test<(TestPeer, Station)> {
+    let association = check(ap.associate(check(Aid::new(1))?))?;
+    let ps = check(Station::new(
+        pool,
+        association,
+        policy,
+        check(AccessCategories::new(15))?,
+        MaxService::Two,
+    ))?;
+    let spec = Spec {
+        association,
+        lifetime: nz(88)?,
+        address: ADDRESS,
+        policy: PORT,
+        sequences: [SequenceSource::Device; 16],
+    };
+    let peer = check(radio.register_ap(
+        ap,
+        spec,
+        Keys::new(
+            Scope::Pairwise {
+                peer: spec.lifetime,
+            },
+            false,
+        ),
+    ))?;
+    // The logical association, not a separately supplied peer generation,
+    // determines whether this registration is a duplicate.
+    let duplicate = Spec {
+        lifetime: nz(89)?,
+        ..spec
+    };
+    assert!(matches!(
+        radio.register_ap(
+            ap,
+            duplicate,
+            Keys::<[u8; 16]>::new(
+                Scope::Pairwise {
+                    peer: duplicate.lifetime
+                },
+                false
+            )
+        ),
+        Err(Error::Queue(_))
+    ));
+    Ok((peer, ps))
+}
+type TestLink<'a> =
+    Link<'a, Keys<[u8; 16]>, u32, u32, [Option<NonZeroU64>; 2], Vec<Option<ApLink<u32, u32>>>>;
+
+const fn link<'a>(
+    ap: &'a TestAp,
+    peer: &'a TestPeer,
+    ps: &'a Station,
+    id: LinkIdentity,
+) -> TestLink<'a> {
+    Link {
+        ap,
+        peer,
+        power_save: ps,
+        identity: id,
+    }
+}
+fn packet(protocol: u16) -> Skb {
+    let mut bytes = Box::new([0; 32]);
+    bytes[..6].copy_from_slice(&ADDRESS);
+    bytes[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 9]);
+    bytes[12..14].copy_from_slice(&protocol.to_be_bytes());
+    bytes
+}
+fn header(p: &Skb) -> Option<EthernetHeader> {
+    Ethernet::from_wire(Span::linear(p)).ok().map(|f| f.header)
+}
+fn selected(radio: &mut TestRadio) -> Test<wireless_mac80211::tx_scheduler::QueueId> {
+    if !radio.start_round(Ac::BestEffort) {
+        return Err("no round".into());
+    }
+    for _ in 0..64 {
+        match check(radio.next_queue(Ac::BestEffort))? {
+            Selection::Ready(q) => return Ok(q),
+            Selection::Blocked => return Err("blocked".into()),
+            Selection::Retry => (),
+        }
+    }
+    Err("no selection".into())
+}
+fn key(peer: &mut TestPeer) -> Test {
+    let mut proposed = Some([0x42; 16]);
+    let mut retired = None;
+    let Install::Program(op) =
+        check(
+            peer.keys_mut()
+                .stage(0, Algorithm::Ccmp128, None, &mut proposed, &mut retired),
+        )?
+    else {
+        return Err("program".into());
+    };
+    check(peer.keys_mut().finish_install(op, Outcome::Accepted))?;
+    check(peer.select_key(Some(0)))
+}
+
+#[test]
+fn ap_control_then_keyed_data_with_sleep_and_revocation_between_mapping_and_doorbell() -> Test {
+    let (mut ap, id) = ap()?;
+    let mut pool = pool()?;
+    let mut radio = radio()?;
+    let (mut peer, mut ps) = peer(&mut ap, &mut pool, &mut radio, HOST)?;
+    let l = link(&ap, &peer, &ps, id);
+    let data = check(radio.add_ap_queue(&l, Traffic::NonQos))?;
+    let control = check(radio.add_ap_queue(&l, Traffic::ControlPort(None)))?;
+    let rejected = radio
+        .enqueue_ap(&l, data, packet(0x800), header, 0)
+        .err()
+        .ok_or("closed port accepted")?;
+    assert_eq!(rejected.reason, Error::Admission);
+    assert_eq!(peer.port(&ap, true), Err(Error::Protection));
+    let skb = packet(0x888e);
+    let ptr = skb.as_ptr();
+    let cookie = nz(4)?;
+    check(radio.enqueue_ap_control(
+        &link(&ap, &peer, &ps, id),
+        control,
+        skb,
+        header,
+        ControlOptions {
+            no_encrypt: true,
+            cookie: Some(cookie),
+            now_us: 0,
+        },
+    ))?;
+    let q = selected(&mut radio)?;
+    assert_eq!(q, control.queue());
+    let route = check(radio.selected_route(q))?;
+    assert_eq!(route, control.erase());
+    assert_eq!(radio.route(q), Err(Error::Stale));
+    let (skb, res) = check(radio.reserve_ap(&link(&ap, &peer, &ps, id), q, |_| 31))?.into_parts();
+    assert_eq!(skb.as_ptr(), ptr);
+    let pub1 = check(radio.prepare_ap(&link(&ap, &peer, &ps, id), res))?;
+    assert_eq!(pub1.protection(), Protection::Clear);
+    check(radio.arm_ap_batch(&[pub1], |p| p, |_| Ok(link(&ap, &peer, &ps, id))))?;
+    check(radio.return_queue(q, 1))?;
+    let done = check(radio.complete(pub1, Completion::Unmeasured, 2))?;
+    assert_eq!(done.status(), Some((control.erase(), cookie, true)));
+    assert!(done.ethernet().is_none());
+    assert_eq!(radio.pending_us(), 0);
+    drop(skb);
+    key(&mut peer)?;
+    check(peer.port(&ap, true))?;
+    let original = rejected.packet;
+    let ptr = original.as_ptr();
+    check(radio.enqueue_ap(&link(&ap, &peer, &ps, id), data, original, header, 3))?;
+    let q = selected(&mut radio)?;
+    let (skb, res) = check(radio.reserve_ap(&link(&ap, &peer, &ps, id), q, |_| 31))?.into_parts();
+    let pub2 = check(radio.prepare_ap(&link(&ap, &peer, &ps, id), res))?;
+    assert!(matches!(pub2.protection(), Protection::Hardware(_)));
+    check(ps.set_asleep(peer.association(), PowerSaveOwner::Host, true))?;
+    assert!(
+        radio
+            .arm_ap_batch(&[pub2], |p| p, |_| Ok(link(&ap, &peer, &ps, id)))
+            .is_err()
+    );
+    check(radio.synchronize_ap(&link(&ap, &peer, &ps, id), data, 4))?;
+    assert!(check(radio.cancel(res, skb, Cancel::Requeue, 4))?.is_none());
+    check(radio.return_queue(q, 4))?;
+    assert_eq!(radio.pending_us(), 0);
+    check(ps.set_asleep(peer.association(), PowerSaveOwner::Host, false))?;
+    check(radio.synchronize_ap(&link(&ap, &peer, &ps, id), data, 5))?;
+    let q = selected(&mut radio)?;
+    let (skb, res) = check(radio.reserve_ap(&link(&ap, &peer, &ps, id), q, |_| 31))?.into_parts();
+    assert_eq!(skb.as_ptr(), ptr);
+    let pub3 = check(radio.prepare_ap(&link(&ap, &peer, &ps, id), res))?;
+    check(peer.port(&ap, false))?;
+    assert_eq!(
+        radio.arm_ap_batch(&[pub3], |p| p, |_| Ok(link(&ap, &peer, &ps, id))),
+        Err(Error::Admission)
+    );
+    check(peer.port(&ap, true))?;
+    check(radio.arm_ap_batch(&[pub3], |p| p, |_| Ok(link(&ap, &peer, &ps, id))))?;
+    check(radio.return_queue(q, 6))?;
+    check(radio.close_ap(&mut peer))?;
+    assert!(radio.retire_ap_queue(&peer, data.queue()).is_err());
+    let terminal = check(radio.discard_after_fence(pub3))?;
+    assert_eq!(terminal.ethernet(), Some((data.erase(), false)));
+    assert_eq!(radio.pending_us(), 0);
+    drop(skb);
+    check(radio.retire_ap_queue(&peer, data.queue()))?;
+    check(radio.retire_ap_queue(&peer, control.queue()))?;
+    let association = peer.association();
+    let mut peer = Some(peer);
+    let keys = check(radio.retire_ap(&mut peer))?;
+    assert!(peer.is_none());
+    assert!(keys.epoch(0).is_some());
+    check(ps.close(&mut pool))?;
+    check(ps.retire(&mut pool))?;
+    check(ap.disassociate(association))?;
+    Ok(())
+}
+
+#[test]
+fn firmware_sleep_owner_accepts_original_unicast_but_not_foreign_destinations() -> Test {
+    let (mut ap, id) = ap()?;
+    let mut pool = pool()?;
+    let mut radio = radio()?;
+    let (mut peer, mut ps) = peer(&mut ap, &mut pool, &mut radio, FIRMWARE)?;
+    key(&mut peer)?;
+    check(peer.port(&ap, true))?;
+    check(ps.set_asleep(peer.association(), PowerSaveOwner::Firmware, true))?;
+    let l = link(&ap, &peer, &ps, id);
+    let route = check(radio.add_ap_queue(&l, Traffic::NonQos))?;
+    let mut wrong = packet(0x800);
+    wrong[5] = 77;
+    let ptr = wrong.as_ptr();
+    let rejected = radio
+        .enqueue_ap(&l, route, wrong, header, 0)
+        .err()
+        .ok_or("foreign destination accepted")?;
+    assert_eq!(rejected.reason, Error::Protocol);
+    assert_eq!(rejected.packet.as_ptr(), ptr);
+    check(radio.enqueue_ap(&l, route, packet(0x800), header, 0))?;
+    let q = selected(&mut radio)?;
+    let (skb, res) = check(radio.reserve_ap(&l, q, |_| 31))?.into_parts();
+    let p = check(radio.prepare_ap(&l, res))?;
+    check(radio.arm_ap_batch(&[p], |p| p, |_| Ok(link(&ap, &peer, &ps, id))))?;
+    check(radio.return_queue(q, 1))?;
+    check(radio.complete(p, Completion::Unmeasured, 2))?;
+    drop(skb);
+    assert_eq!(radio.pending_us(), 0);
+    Ok(())
+}
+
+#[test]
+fn ap_link_queue_index_preserves_classification_and_drains_exact_owners() -> Test {
+    use wireless_mac80211::{
+        runtime::tx::queues::LinkQueues,
+        tx_scheduler::{PriorityInput, Wmm},
+    };
+    let (mut ap, id) = ap()?;
+    let mut pool = pool()?;
+    let mut radio = radio()?;
+    let (mut peer, ps) = peer(&mut ap, &mut pool, &mut radio, HOST)?;
+    key(&mut peer)?;
+    check(peer.port(&ap, true))?;
+    let l = link(&ap, &peer, &ps, id);
+    let mut queues = check(LinkQueues::new_ap(&l, true, vec![None; 16]))?;
+    check(queues.populate_ap(&mut radio, &l))?;
+    check(queues.populate_ap(&mut radio, &l))?;
+    let data = check(queues.select(false, PriorityInput::Dscp(46), Wmm::default(), None))?;
+    let control = check(queues.select(true, PriorityInput::Default, Wmm::default(), None))?;
+    assert_eq!(
+        data.traffic(),
+        Traffic::Data(wireless_ieee80211::qos::Tid::new(6).ok_or("tid")?)
+    );
+    assert!(matches!(control.traffic(), Traffic::ControlPort(_)));
+    assert!(queues.contains(data));
+    let owner = packet(0x800);
+    let pointer = owner.as_ptr();
+    check(radio.enqueue_ap(&l, data, owner, header, 0))?;
+    check(queues.close(&mut radio))?;
+    assert!(!queues.contains(data));
+    assert!(queues.retire_ap(&mut radio, &peer).is_err());
+    let drained = check(queues.drain_ap(&mut radio, &peer))?.ok_or("drained skb")?;
+    assert_eq!(drained.retire().0.as_ptr(), pointer);
+    assert!(check(queues.drain_ap(&mut radio, &peer))?.is_none());
+    check(queues.retire_ap(&mut radio, &peer))?;
+    check(radio.close_ap(&mut peer))?;
+    let _keys = check(radio.retire_ap(&mut Some(peer)))?;
+    Ok(())
+}

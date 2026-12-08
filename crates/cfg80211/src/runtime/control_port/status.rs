@@ -8,7 +8,7 @@ use core::{num::NonZeroU64, ops::DerefMut};
 use wireless_ieee80211::scatter::Span;
 use wireless_mac80211::runtime::tx::{Route, Terminal};
 
-use super::{Binding, Cookies, Transmit};
+use super::{Cookies, StatusTarget, Transmit};
 use crate::{
     dispatch::{
         Error, Result,
@@ -39,8 +39,8 @@ enum State<P> {
 #[derive(Debug)]
 struct Status<P, N> {
     cookie: NonZeroU64,
-    route: Route,
-    binding: Binding,
+    route: Route<wireless_mac80211::runtime::tx::Source>,
+    binding: StatusTarget,
     net: N,
     state: State<P>,
 }
@@ -126,16 +126,18 @@ impl<P, N, S: DerefMut<Target = [Slot<P, N>]>> Queue<P, N, S> {
     /// Missing status request, foreign association/namespace or capacity.
     // Keep credit construction out of the packet enqueue stack frame.
     #[inline(never)]
-    pub fn reserve(
+    pub fn reserve<L: Copy + Into<wireless_mac80211::runtime::tx::Source>>(
         &mut self,
-        binding: Binding,
-        request: &Transmit<'_>,
+        binding: impl Into<StatusTarget>,
+        request: &Transmit<'_, L>,
         namespace: Namespace,
         net: N,
     ) -> Result<Credit<'_, P, N>> {
-        let route = request.route();
+        let binding = binding.into();
+        let route = request.route().erase();
         if !request.status_requested()
-            || route.source().connection != binding.connection
+            || request.destination != binding
+            || !binding.matches(route)
             || namespace != binding.namespace
         {
             return Err(Error::STALE);
@@ -164,10 +166,14 @@ impl<P, N, S: DerefMut<Target = [Slot<P, N>]>> Queue<P, N, S> {
     ///
     /// # Errors
     /// Foreign route, stale cookie or already joined terminal.
-    pub fn awaiting(&self, route: Route, cookie: Option<NonZeroU64>) -> Result<()> {
+    pub fn awaiting<L: Copy + Into<wireless_mac80211::runtime::tx::Source>>(
+        &self,
+        route: Route<L>,
+        cookie: Option<NonZeroU64>,
+    ) -> Result<()> {
         let Some(cookie) = cookie else { return Ok(()) };
         let status = self.find(cookie)?;
-        if status.route != route || !matches!(status.state, State::Awaiting) {
+        if status.route != route.erase() || !matches!(status.state, State::Awaiting) {
             return Err(Error::STALE);
         }
         Ok(())

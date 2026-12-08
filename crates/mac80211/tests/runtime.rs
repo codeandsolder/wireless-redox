@@ -1003,3 +1003,209 @@ fn rx_policy_revalidates_exact_mlme_port_and_negotiated_protocol() -> Test {
 
 #[path = "runtime/mlo_ba.rs"]
 mod mlo_ba;
+
+mod mixed_role {
+    use super::*;
+    use wireless_mac80211::{
+        ap::{
+            AccessCategories, Aid, BeaconOwner, GroupOwner,
+            buffer::{Limits as PsLimits, OwnerSlot as PsOwner, PacketSlot as PsPacket, Pool},
+            lifecycle::{AccessPoint, Configuration, LinkId, Outcome as ApOutcome, Role},
+            power_save::{MaxService, PowerSaveOwner, Station, StationPolicy},
+        },
+        runtime::tx::{
+            SequenceSource, Source,
+            ap::{Link as ApLink, Spec},
+        },
+        rx_security::{Keys, Scope},
+    };
+    type Ap = AccessPoint<
+        u32,
+        u32,
+        [Option<NonZeroU64>; 2],
+        Vec<Option<wireless_mac80211::ap::lifecycle::ApLink<u32, u32>>>,
+    >;
+    type Ps = Pool<Skb, [PsOwner; 2], Vec<PsPacket<Skb>>>;
+    type LiveLink<'a> = ApLink<
+        'a,
+        Keys<[u8; 16]>,
+        u32,
+        u32,
+        [Option<NonZeroU64>; 2],
+        Vec<Option<wireless_mac80211::ap::lifecycle::ApLink<u32, u32>>>,
+    >;
+    struct Fixture {
+        ap: Ap,
+        peer: runtime::ap::Peer<Keys<[u8; 16]>>,
+        ps: Station,
+        identity: wireless_mac80211::ap::lifecycle::LinkIdentity,
+        _pool: Ps,
+    }
+
+    impl Fixture {
+        fn new(radio: &mut TestRadio, policy: PortPolicy) -> Test<Self> {
+            let mut ap = check(AccessPoint::new(
+                nz(17)?,
+                Role::Ap,
+                [None; 2],
+                vec![None, None],
+            ))?;
+            let aid = check(ap.add_link(LinkId::LEGACY))?;
+            let link = check(ap.link_mut(aid))?;
+            let start = check(link.start(Configuration {
+                channel: 36,
+                template: 1,
+                dtim_period: core::num::NonZeroU8::MIN,
+                beacon_owner: BeaconOwner::Host,
+                group_owner: GroupOwner::Host,
+            }))?;
+            check(link.publish(start))?;
+            check(link.complete(start, ApOutcome::Applied))?;
+            let association = check(ap.associate(check(Aid::new(1))?))?;
+            let mut pool = check(Pool::<Skb, _, _>::new(
+                nz(19)?,
+                PsLimits {
+                    normal: 16,
+                    filtered: 8,
+                },
+                [PsOwner::default(), PsOwner::default()],
+                (0..24).map(|_| PsPacket::default()).collect::<Vec<_>>(),
+            ))?;
+            let ps = check(Station::new(
+                &mut pool,
+                association,
+                StationPolicy {
+                    sleep: PowerSaveOwner::Firmware,
+                    service: PowerSaveOwner::Firmware,
+                    tim: PowerSaveOwner::Firmware,
+                },
+                check(AccessCategories::new(15))?,
+                MaxService::Two,
+            ))?;
+            let lifetime = nz(999)?;
+            let mut ap_peer = check(radio.register_ap(
+                &ap,
+                Spec {
+                    association,
+                    lifetime,
+                    address: [2, 0, 0, 0, 0, 2],
+                    policy,
+                    sequences: [SequenceSource::Device; 16],
+                },
+                Keys::<[u8; 16]>::new(Scope::Pairwise { peer: lifetime }, false),
+            ))?;
+            check(ap_peer.port(&ap, true))?;
+            Ok(Self {
+                ap,
+                peer: ap_peer,
+                ps,
+                identity: aid,
+                _pool: pool,
+            })
+        }
+
+        const fn link(&self) -> LiveLink<'_> {
+            ApLink {
+                ap: &self.ap,
+                peer: &self.peer,
+                power_save: &self.ps,
+                identity: self.identity,
+            }
+        }
+    }
+
+    #[test]
+    fn station_and_ap_share_radio_airtime_and_original_completion_receipts() -> Test {
+        let mut radio = radio()?;
+        let (mut sta, id, sta_link, prep) = station(1, Security::Open)?;
+        let policy = PortPolicy {
+            protected_data: false,
+            ..POLICY
+        };
+        let peer: TestPeer = check(radio.register(
+            &sta,
+            id,
+            policy,
+            KeyOwner::Hardware,
+            [SequenceSource::Device; 16],
+        ))?;
+        let Work::SetPort(ticket, true) = associate(&mut sta, id, sta_link, prep)?.work else {
+            return Err("port".into());
+        };
+        check(sta.port_result(ticket, true, 6))?;
+        let sr = check(radio.add_queue(&peer, &sta, 0, Traffic::NonQos))?;
+        let fixture = Fixture::new(&mut radio, policy)?;
+        let al = fixture.link();
+        let ar = check(radio.add_ap_queue(&al, Traffic::NonQos))?;
+        let sp = packet(0x800);
+        let ap_packet = packet(0x800);
+        let sp_ptr = sp.as_ptr();
+        let ap_ptr = ap_packet.as_ptr();
+        check(enqueue(&mut radio, &peer, &sta, sr, sp))?;
+        check(radio.enqueue_ap(
+            &al,
+            ar,
+            ap_packet,
+            |p| Ethernet::from_wire(Span::linear(p)).ok().map(|f| f.header),
+            6000,
+        ))?;
+        let mut station_seen = false;
+        let mut ap_seen = false;
+        for i in 0..2 {
+            let q = next(&mut radio, Ac::BestEffort)?;
+            let route = check(radio.selected_route(q))?;
+            match route.source() {
+                Source::Station(_) => {
+                    assert!(!station_seen);
+                    station_seen = true;
+                    assert_eq!(route, sr.erase());
+                    let (p, r) = check(radio.reserve(&peer, &sta, q, |_| 100))?.into_parts();
+                    assert_eq!(p.as_ptr(), sp_ptr);
+                    assert!(r.erase().ap().is_err());
+                    let publication =
+                        check(radio.prepare(&peer, &sta, check(r.erase().station())?))?;
+                    check(radio.arm_batch(&[publication], |p| *p, |_| Ok((&peer, &sta))))?;
+                    check(radio.return_queue(q, 6001 + i))?;
+                    let terminal = check(radio.complete(
+                        publication.erase(),
+                        Completion::Unmeasured,
+                        6100 + i,
+                    ))?;
+                    assert_eq!(terminal.ethernet(), Some((route, true)));
+                    assert!(terminal.status().is_none());
+                    assert!(
+                        radio
+                            .complete(publication, Completion::Unmeasured, 6100 + i)
+                            .is_err()
+                    );
+                }
+                Source::Ap(_) => {
+                    assert!(!ap_seen);
+                    ap_seen = true;
+                    assert_eq!(route, ar.erase());
+                    let (p, r) = check(radio.reserve_ap(&al, q, |_| 100))?.into_parts();
+                    assert_eq!(p.as_ptr(), ap_ptr);
+                    assert!(r.erase().station().is_err());
+                    let publication = check(radio.prepare_ap(&al, check(r.erase().ap())?))?;
+                    check(radio.arm_ap_batch(&[publication], |p| p, |_| Ok(fixture.link())))?;
+                    check(radio.return_queue(q, 6001 + i))?;
+                    let terminal = check(radio.complete(
+                        publication.erase(),
+                        Completion::Unmeasured,
+                        6100 + i,
+                    ))?;
+                    assert_eq!(terminal.ethernet(), Some((route, true)));
+                    assert!(terminal.status().is_none());
+                    assert!(
+                        radio
+                            .complete(publication, Completion::Unmeasured, 6100 + i)
+                            .is_err()
+                    );
+                }
+            }
+            assert_eq!(radio.pending_us(), 0);
+        }
+        assert!(station_seen && ap_seen);
+        Ok(())
+    }
+}

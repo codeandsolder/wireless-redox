@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Caller-allocated storage and opaque incarnation-qualified identities.
 
+use super::PeerAssociation;
 use super::sequence::{Lease, State};
 use super::{Ac, BaState, Limits, effective_deficit};
 use crate::tx_ba::DialogTokens;
@@ -191,12 +192,18 @@ pub(super) struct CreditState {
     pub(super) last_tx_metered: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PeerIdentity {
+    pub(super) lifetime: NonZeroU64,
+    pub(super) association: PeerAssociation,
+}
+
 /// Storage for one station/interface, allocated before admission starts.
 #[derive(Debug, Default)]
 pub struct OwnerSlot {
     pub(super) id: Option<OwnerId>,
     pub(super) kind: OwnerKind,
-    pub(super) peer_lifetime: Option<NonZeroU64>,
+    pub(super) peer: Option<PeerIdentity>,
     pub(super) closing: bool,
     pub(super) weight: u16,
     pub(super) airtime: [Airtime; 4],
