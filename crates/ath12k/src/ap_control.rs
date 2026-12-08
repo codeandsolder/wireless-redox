@@ -391,9 +391,30 @@ pub struct StartIntent {
     ssid: [u8; 32],
     len: u8,
     hidden: u32,
-    pmf: ManagementProtection,
+    security: Security,
     interval: u16,
     dtim: core::num::NonZeroU8,
+}
+
+/// BSS security derived from the exact beacon elements.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Security {
+    /// Beacon capability privacy bit.
+    pub privacy: bool,
+    /// BSS management protection policy.
+    pub pmf: ManagementProtection,
+    /// RSN information element present.
+    pub rsn: bool,
+    /// Legacy WPA information element present.
+    pub wpa: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Advertised<'a> {
+    ssid: &'a [u8],
+    rsn: Option<&'a [u8]>,
+    wpa: Option<&'a [u8]>,
+    security: Security,
 }
 
 /// Borrowed network and timing parameters from the original AP request.
@@ -426,8 +447,8 @@ impl StartIntent {
             interval,
             dtim,
         } = request;
-        let (advertised, pmf) = Self::advertised(frame)?;
-        let network = ssid.unwrap_or(advertised);
+        let advertised = Self::advertised(frame)?;
+        let network = ssid.unwrap_or(advertised.ssid);
         if network.is_empty() || network.len() > 32 {
             return Err(Error::Template);
         }
@@ -437,7 +458,7 @@ impl StartIntent {
             ssid: bytes,
             len: u8::try_from(network.len()).map_err(|_| Error::Template)?,
             hidden,
-            pmf,
+            security: advertised.security,
             interval,
             dtim,
         };
@@ -445,10 +466,12 @@ impl StartIntent {
         Ok(intent)
     }
 
-    fn advertised(frame: BeaconTemplate<'_>) -> Result<(&[u8], ManagementProtection), Error> {
+    fn advertised(frame: BeaconTemplate<'_>) -> Result<Advertised<'_>, Error> {
         use wireless_ieee80211::element::{ElementId, Elements};
         let mut ssid = None;
         let mut rsn = None;
+        let mut wpa = None;
+        let mut pmf = ManagementProtection::Disabled;
         for element in Elements::new(&frame.head()[36..]).chain(Elements::new(frame.tail())) {
             let element = element.map_err(|_| Error::Template)?;
             match element.id {
@@ -458,10 +481,16 @@ impl StartIntent {
                     }
                 }
                 ElementId::Standard(48) => {
-                    let policy = Rsn::parse(element.payload)
+                    pmf = Rsn::parse(element.payload)
                         .and_then(Rsn::management_protection)
                         .map_err(|_| Error::Template)?;
-                    if rsn.replace(policy).is_some() {
+                    if rsn.replace(element.payload).is_some() {
+                        return Err(Error::Template);
+                    }
+                }
+                ElementId::Standard(221) if element.payload.starts_with(&[0, 0x50, 0xf2, 1]) => {
+                    Rsn::parse(&element.payload[4..]).map_err(|_| Error::Template)?;
+                    if wpa.replace(element.payload).is_some() {
                         return Err(Error::Template);
                     }
                 }
@@ -469,13 +498,29 @@ impl StartIntent {
                 _ => {}
             }
         }
-        Ok((ssid.ok_or(Error::Template)?, rsn.unwrap_or_default()))
+        Ok(Advertised {
+            ssid: ssid.ok_or(Error::Template)?,
+            rsn,
+            wpa,
+            security: Security {
+                privacy: frame.head()[34] & 0x10 != 0,
+                pmf,
+                rsn: rsn.is_some(),
+                wpa: wpa.is_some(),
+            },
+        })
     }
 
     /// Advertised BSS management protection policy.
     #[must_use]
     pub const fn management_protection(self) -> ManagementProtection {
-        self.pmf
+        self.security.pmf
+    }
+
+    /// Original RSN/WPA presence and management protection.
+    #[must_use]
+    pub const fn security(self) -> Security {
+        self.security
     }
 
     /// The initial empty TIM for a newly started BSS.
@@ -495,15 +540,18 @@ impl StartIntent {
         address: [u8; 6],
         frame: BeaconTemplate<'_>,
     ) -> Result<usize, Error> {
-        let (advertised, pmf) = Self::advertised(frame)?;
-        if pmf != self.pmf {
+        let advertised = Self::advertised(frame)?;
+        if advertised.security != self.security {
             return Err(Error::Template);
         }
         let network = &self.ssid[..usize::from(self.len)];
         let valid_ssid = match self.hidden {
-            0 => advertised == network,
-            1 => advertised.is_empty(),
-            2 => advertised.len() == network.len() && advertised.iter().all(|byte| *byte == 0),
+            0 => advertised.ssid == network,
+            1 => advertised.ssid.is_empty(),
+            2 => {
+                advertised.ssid.len() == network.len()
+                    && advertised.ssid.iter().all(|byte| *byte == 0)
+            }
             _ => false,
         };
         if !valid_ssid {
@@ -519,6 +567,25 @@ impl StartIntent {
         Ok(template.bytes()?)
     }
 
+    /// Validate a replacement without altering the RSN/WPA suite negotiation.
+    ///
+    /// # Errors
+    /// Invalid beacon or a security element change requiring a new BSS.
+    pub fn validate_update(
+        self,
+        target: VifTarget,
+        address: [u8; 6],
+        current: BeaconTemplate<'_>,
+        next: BeaconTemplate<'_>,
+    ) -> Result<usize, Error> {
+        let before = Self::advertised(current)?;
+        let after = Self::advertised(next)?;
+        if before.rsn != after.rsn || before.wpa != after.wpa {
+            return Err(Error::Template);
+        }
+        self.validate(target, address, next)
+    }
+
     /// Encode the initial firmware request using the currently qualified RF profile.
     #[must_use]
     pub fn command(&self, target: VifTarget, profile: crate::wmi_vdev::StartProfile) -> Start<'_> {
@@ -527,7 +594,7 @@ impl StartIntent {
             kind: StartKind::Initial {
                 ssid: &self.ssid[..usize::from(self.len)],
                 hidden: self.hidden != 0,
-                pmf: self.pmf.capable(),
+                pmf: self.security.pmf.capable(),
                 multi_link: None,
             },
             channel: profile.channel,

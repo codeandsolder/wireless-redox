@@ -3,8 +3,10 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 //! WMI peer association command, following the pinned ath12k WMI builder.
 //!
-//! The shared MAC supplies negotiated capabilities; this module handles only
+//! The association projection supplies negotiated capabilities; the encoder handles only
 //! firmware representation and the reference authorization flag policy.
+pub mod ap;
+
 use crate::{wmi::MessageId, wmi_peer::Target};
 
 const FIXED_BYTES: usize = 252;
