@@ -253,6 +253,7 @@ static WAVE_STATUS_ALLOCATE: fn(
 #[used]
 static WAVE_STATUS_COMPLETE: fn(
     &mut wave::status::Queue,
+    &dyn wave::status::Accounting,
     HostSkb,
     wireless_mac80211::runtime::tx::Terminal,
     bool,
@@ -294,10 +295,23 @@ impl wave::core_sink::Signals for ProbeSignals {
     fn fault(&self, _: wave::Failure) {}
     fn lost(&self, _: wireless_cfg80211::dispatch::Error) {}
 }
+struct ProbeAccounting {
+    route: wireless_mac80211::runtime::tx::Route<wireless_mac80211::runtime::tx::Source>,
+    stats: super::netdev::TxStats,
+}
+impl wave::status::Accounting for ProbeAccounting {
+    fn stats(
+        &self,
+        route: wireless_mac80211::runtime::tx::Route<wireless_mac80211::runtime::tx::Source>,
+    ) -> Option<&super::netdev::TxStats> {
+        (route == self.route).then_some(&self.stats)
+    }
+}
 struct ProbeFrontend {
     boot: BootIdentity,
     radio: wireless_core::Radio<HostSkb>,
     statuses: wave::status::Queue,
+    accounting: ProbeAccounting,
 }
 type TerminalSink =
     kernel::sync::Arc<wave::core_sink::CoreSink<Profile, ProbeFrontend, (), ProbeSignals>>;
@@ -317,6 +331,7 @@ static WAVE_BIND: fn(
             boot: frontend.boot,
             radio: &mut frontend.radio,
             statuses: &mut frontend.statuses,
+            accounting: &frontend.accounting,
         })
     })
 };
@@ -363,6 +378,7 @@ struct PumpFrontend {
     boot: BootIdentity,
     radio: wireless_core::Radio<HostSkb>,
     statuses: wave::status::Queue,
+    accounting: ProbeAccounting,
     enqueue:
         fn(&mut Self, &mut Registry<'_>, Act, HostSkb, Clock) -> core::result::Result<(), Rejected>,
     qualify: for<'a> fn(&Self, &Registry<'_>, Target, Frame<'a>) -> DResult<Tx<'a>>,
@@ -400,10 +416,13 @@ impl wave::pump::Owner<WaveProtocol, Profile> for PumpFrontend {
     fn boot(&self) -> BootIdentity {
         self.boot
     }
-    fn tx_owners(
-        &mut self,
-    ) -> DResult<(&mut wireless_core::Radio<HostSkb>, &mut wave::status::Queue)> {
-        Ok((&mut self.radio, &mut self.statuses))
+    fn tx_owners(&mut self) -> DResult<wave::core_sink::Projection<'_>> {
+        Ok(wave::core_sink::Projection {
+            boot: self.boot,
+            radio: &mut self.radio,
+            statuses: &mut self.statuses,
+            accounting: &self.accounting,
+        })
     }
     fn enqueue(
         &mut self,

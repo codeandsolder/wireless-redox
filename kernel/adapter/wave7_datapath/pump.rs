@@ -5,8 +5,9 @@
 
 use super::{
     DataCharge, Failure, Staged,
+    core_sink::Projection,
     producer::{Cursor, Step},
-    status, terminal,
+    terminal,
 };
 use crate::{
     genl::RequestBuffer,
@@ -16,7 +17,6 @@ use crate::{
     irq_lock::{flush, reschedule},
     netdev::{Submission, Transmit},
     production_core::Core,
-    wireless_core::Radio,
 };
 use core::num::{NonZeroU64, NonZeroUsize};
 use kernel::{
@@ -28,7 +28,7 @@ use kernel::{
 use wireless_ath12k::transport::BootIdentity;
 use wireless_cfg80211::{
     dispatch::{self, Operation, Target, operations::ControlFrame},
-    endpoint::Activation,
+    endpoint::{Activation, RetryWhen},
     inventory::{self, ProfileSource, Registry, WiphyId},
     runtime::{
         control_port,
@@ -65,7 +65,7 @@ where
     P::Metadata: From<DataCharge>,
 {
     fn boot(&self) -> BootIdentity;
-    fn tx_owners(&mut self) -> dispatch::Result<(&mut Radio<HostSkb>, &mut status::Queue)>;
+    fn tx_owners(&mut self) -> dispatch::Result<Projection<'_>>;
     fn enqueue(
         &mut self,
         registry: &mut Registry<'_, I>,
@@ -241,7 +241,7 @@ where
         scratch.staged.unmap_private()?;
         self.core.terminal(self.id, |owner, _| {
             self.check(owner)?;
-            let (radio, _) = owner.tx_owners()?;
+            let radio = owner.tx_owners()?.radio;
             scratch
                 .cursor
                 .reject(&mut scratch.staged, radio, ac, error, Clock::now().us)
@@ -252,8 +252,8 @@ where
     fn finish(&self, cursor: &mut Cursor) -> Outcome<()> {
         let released = self.core.terminal(self.id, |owner, _| {
             self.check(owner)?;
-            let (_, statuses) = owner.tx_owners()?;
-            cursor.finish_retired(statuses)
+            let data = owner.tx_owners()?;
+            cursor.finish_retired(data.statuses, data.accounting)
         })??;
         drop(released);
         terminal::Deferred::kick(&self.terminal);
@@ -366,7 +366,7 @@ where
             scratch.staged.unmap_private()?;
             this.core.terminal(this.id, |owner, _| {
                 this.check(owner)?;
-                let (radio, _) = owner.tx_owners()?;
+                let radio = owner.tx_owners()?.radio;
                 let Scratch { cursor, staged, .. } = &mut *scratch;
                 cursor.close(staged, radio, Clock::now().us)
             })??;
@@ -501,15 +501,13 @@ where
         match result {
             Ok(()) => {
                 Pump::kick(pump);
-                Submission::Accepted
+                Submission::Deferred
             }
-            Err(rejected)
-                if matches!(
-                    rejected.reason,
-                    dispatch::Error::NO_SPACE | dispatch::Error::BUSY | dispatch::Error::NO_MEMORY
-                ) =>
-            {
-                Submission::Retry(rejected.packet)
+            Err(rejected) if rejected.reason == dispatch::Error::NO_SPACE => {
+                Submission::Retry(rejected.packet, RetryWhen::Credit)
+            }
+            Err(rejected) if rejected.reason == dispatch::Error::NO_MEMORY => {
+                Submission::Retry(rejected.packet, RetryWhen::Ready)
             }
             Err(_) => Submission::Dropped,
         }

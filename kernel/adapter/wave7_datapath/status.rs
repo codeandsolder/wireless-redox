@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Shared bounded control-port credits with original Wave7 skb ownership.
 
-use super::super::{genl, host_skb::HostSkb, tx_skb, wireless_core::Arena};
+use super::super::{genl, host_skb::HostSkb, netdev::TxStats, tx_skb, wireless_core::Arena};
 use core::num::NonZeroU64;
 use kernel::prelude::*;
 use wireless_cfg80211::{
@@ -23,14 +23,31 @@ pub(crate) fn allocate(count: usize, cookies: Cookies) -> Result<Queue> {
         .map_err(|error| Error::from_errno(error.linux()))
 }
 
+/// Borrow the original netdev counters through the retained association.
+/// Resolve the exact role-qualified route; never a replacement netdev
+/// with a recycled ifindex or peer number. Lookup does not mutate state.
+pub(crate) trait Accounting {
+    fn stats(&self, route: mac::Route<mac::Source>) -> Option<&TxStats>;
+}
+
 /// Join the original terminal owner with its reserved status credit.
 /// Failure returns all original ownership for recovery; no extra FIFO.
 pub(crate) fn complete(
     queue: &mut Queue,
+    accounting: &dyn Accounting,
     packet: HostSkb,
     terminal: mac::Terminal,
     acked: bool,
 ) -> core::result::Result<Option<HostSkb>, (HostSkb, mac::Terminal, bool)> {
+    if let Some((route, published)) = terminal.ethernet() {
+        let Some(stats) = accounting.stats(route) else {
+            return Err((packet, terminal, acked));
+        };
+        // This is the last fallible step. Host Ethernet has no status
+        // cookie, so transport retry cannot repeat this accounting.
+        stats.record(packet.len(), published);
+        return Ok(Some(packet));
+    }
     if terminal.status().is_none() {
         return Ok(Some(packet));
     }

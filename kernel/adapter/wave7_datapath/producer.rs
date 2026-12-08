@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Bounded station dequeue driven by the original radio scheduler.
+//! Bounded AP and station dequeue driven by the original radio scheduler.
 //!
 //! The physical producer selects a ring only after shared queue selection.
 //! No second station FIFO, deficit, airtime credit or packet owner exists.
@@ -385,6 +385,7 @@ impl Cursor {
     pub(crate) fn finish_retired(
         &mut self,
         statuses: &mut status::Queue,
+        accounting: &dyn status::Accounting,
     ) -> core::result::Result<Option<HostSkb>, Failure> {
         if self.joined.is_none() {
             if let Some(packet) = self.take_retired(statuses)? {
@@ -395,7 +396,7 @@ impl Cursor {
         let Some((skb, terminal, acked)) = self.joined.take() else {
             return Ok(None);
         };
-        match status::complete(statuses, skb, terminal, acked) {
+        match status::complete(statuses, accounting, skb, terminal, acked) {
             Ok(returned) => Ok(returned),
             Err(retained) => {
                 self.joined = Some(retained);

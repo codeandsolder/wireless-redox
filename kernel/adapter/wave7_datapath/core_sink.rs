@@ -25,6 +25,7 @@ pub(crate) struct Projection<'a> {
     pub(crate) boot: BootIdentity,
     pub(crate) radio: &'a mut wireless_core::Radio<HostSkb>,
     pub(crate) statuses: &'a mut status::Queue,
+    pub(crate) accounting: &'a dyn status::Accounting,
 }
 
 type Project<F> = for<'a> fn(&'a mut F) -> dispatch::Result<Projection<'a>>;
@@ -313,7 +314,7 @@ where
         let result = target.core.terminal(target.id, |frontend, _| {
             let data = target.owner(frontend)?;
             let (skb, receipt, acked) = terminal.join(data.radio, data.statuses, now)?;
-            match status::complete(data.statuses, skb, receipt, acked) {
+            match status::complete(data.statuses, data.accounting, skb, receipt, acked) {
                 Ok(packet) => Ok(packet),
                 Err(retained) => {
                     *joined = Some(retained);
@@ -345,7 +346,7 @@ where
                 let result = target.core.terminal(target.id, |frontend, _| {
                     let data = target.owner(frontend)?;
                     let (skb, receipt, acked) = joined.take().ok_or(Failure::Ownership)?;
-                    match status::complete(data.statuses, skb, receipt, acked) {
+                    match status::complete(data.statuses, data.accounting, skb, receipt, acked) {
                         Ok(packet) => Ok(packet),
                         Err(retained) => {
                             *joined = Some(retained);

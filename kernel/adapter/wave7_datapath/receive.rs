@@ -264,22 +264,24 @@ where
             self.reporter.report(Err(dispatch::Error::STALE.into()));
             return;
         }
-        let result = self
-            .core
-            .live_owned(self.id, batch, |owner, registry, batch| {
-                if owner.boot() != self.boot {
-                    return Err((dispatch::Error::STALE, batch));
-                }
-                Ok(owner.deliver(registry, batch))
-            });
-        // Report and release any routing rejection outside Core.
-        match result {
-            Ok(Ok(outcome)) => self.reporter.report(outcome.map(Publication::finish)),
-            Ok(Err((error, batch))) | Err((error, batch)) => {
-                drop(batch);
-                self.reporter.report(Err(error.into()));
+        // A routing rejection leaves the original batch in this slot.
+        // Do not return the entire admitted MPDU through each routing
+        // result, which duplicates large peer/security identities on stack.
+        let mut batch = Some(batch);
+        let result = self.core.live(self.id, |owner, registry| {
+            if owner.boot() != self.boot {
+                return Err(dispatch::Error::STALE.into());
             }
-        }
+            let batch = batch.take().ok_or(dispatch::Error::PROTOCOL)?;
+            owner.deliver(registry, batch)
+        });
+        // Release any routing rejection outside Core, including all
+        // original page-pool references.
+        drop(batch);
+        self.reporter.report(match result {
+            Ok(outcome) => outcome.map(Publication::finish),
+            Err(error) => Err(error.into()),
+        });
     }
 }
 
