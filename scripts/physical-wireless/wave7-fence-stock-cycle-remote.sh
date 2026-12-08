@@ -156,7 +156,23 @@ for p in /sys/class/remoteproc/*; do
     [ "$(cat "$p/state")" = offline ] || die "remoteproc not offline after stock removal"
 done
 printf '\n=== CE shutdown observations ===\n'
-cat "$ce_capture"
+ce_samples=$(cat "$ce_capture")
+printf '%s\n' "$ce_samples"
+# Complete original-boot evidence is required for every CE on both radios.
+printf '%s\n' "$ce_samples" | awk '
+    /^member=/ {
+        if (group && count != 12) exit 1
+        if ($3 != "state=2" || seen[$1 FS $2]++) exit 1
+        if ($1 != "member=c000000.wifi" && $1 != "member=soc@0:wifi") exit 1
+        if ($2 != "phase=before-off" && $2 != "phase=after-off") exit 1
+        group++; count=0
+    }
+    /^ce=/ {
+        if (!group || $1 != "ce=" count || NF != 9) exit 1
+        count++
+    }
+    END { if (group != 4 || count != 12) exit 1 }
+' || die "incomplete CE observations"
 rmmod wireless_wave7_stock_ce
 ce_loaded=0
 marker restore-start
