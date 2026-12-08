@@ -22,11 +22,44 @@ use wireless_ath12k::{
 pub(crate) struct Packet {
     pub packet: CpuPacket,
     pub cookie: Option<NonZeroU64>,
+    status_frame: Option<KVVec<u8>>,
+}
+
+impl Packet {
+    pub(crate) fn new(
+        packet: CpuPacket,
+        cookie: Option<NonZeroU64>,
+        original: &[u8],
+    ) -> Result<Self> {
+        let status_frame = if cookie.is_some() && packet.bytes() != original {
+            let mut bytes = KVVec::with_capacity(original.len(), GFP_KERNEL)?;
+            bytes.resize(original.len(), 0, GFP_KERNEL)?;
+            bytes.copy_from_slice(original);
+            Some(bytes)
+        } else {
+            None
+        };
+        Ok(Self {
+            packet,
+            cookie,
+            status_frame,
+        })
+    }
+
+    /// The original userspace frame, not the IV/MIC-expanded MPDU.
+    pub(crate) fn status_frame(&self) -> Option<&[u8]> {
+        self.cookie.map(|_| {
+            self.status_frame
+                .as_ref()
+                .map_or_else(|| self.packet.bytes(), |bytes| bytes.as_slice())
+        })
+    }
 }
 
 pub(super) struct Dma {
     packet: Tx,
     cookie: Option<NonZeroU64>,
+    status_frame: Option<KVVec<u8>>,
 }
 
 impl Dma {
@@ -34,6 +67,7 @@ impl Dma {
         Packet {
             packet: self.packet.into_cpu(),
             cookie: self.cookie,
+            status_frame: self.status_frame,
         }
     }
 }
@@ -162,18 +196,27 @@ impl<P: Protocol> Controller<P> {
         input: &mut Option<Packet>,
     ) -> core::result::Result<Mapped<Dma>, ErrorKind> {
         let prefix = Prefix::new(input.as_ref().ok_or(ErrorKind::Input)?.packet.bytes())?;
-        let Packet { packet, cookie } = input.take().ok_or(ErrorKind::Input)?;
+        let Packet {
+            packet,
+            cookie,
+            status_frame,
+        } = input.take().ok_or(ErrorKind::Input)?;
         let packet = match Tx::from_cpu(self.shared.device.clone(), packet) {
             Ok(packet) => packet,
             Err(error) => {
                 *input = Some(Packet {
                     packet: error.owner,
                     cookie,
+                    status_frame,
                 });
                 return Err(error.reason.into());
             }
         };
-        let dma = Dma { packet, cookie };
+        let dma = Dma {
+            packet,
+            cookie,
+            status_frame,
+        };
         let (address, length) = dma.packet.extent();
         let mapping = NonZeroU64::new(address)
             .ok_or(mgmt_tx::Error::Extent)
