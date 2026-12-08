@@ -232,12 +232,16 @@ impl Ap {
             Network {
                 ssid: request.ssid,
                 hidden: request.hidden,
-                pmf: request.crypto.mfp != 0,
                 interval: request.interval,
                 dtim,
             },
         )
         .map_err(Failure::State)?;
+        use wireless_ieee80211::security::rsn::ManagementProtection;
+        match (request.crypto.mfp, intent.management_protection()) {
+            (0, _) | (1, ManagementProtection::Required) | (2, ManagementProtection::Capable) => (),
+            _ => return Err(Failure::State(ApError::Template)),
+        }
         let scratch = scratch(
             intent
                 .validate(self.target(), self.provision.address(), frame)
@@ -574,6 +578,15 @@ impl ApPeer {
         ap.data_grant(runtime, authority)?;
         if self.closing || self.association.is_some() {
             return Err(Failure::State(ApError::Busy));
+        }
+        let pmf = parameters.flags.basic & wireless_ath12k::wmi_assoc::Flags::PMF != 0;
+        if !ap
+            .intent
+            .ok_or(Failure::State(ApError::Stale))?
+            .management_protection()
+            .accepts(pmf)
+        {
+            return Err(Failure::State(ApError::Template));
         }
         let aid = wireless_mac80211::ap::Aid::new(
             u16::try_from(parameters.aid).map_err(|_| Failure::Kernel(EINVAL))?,
