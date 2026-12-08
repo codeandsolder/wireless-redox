@@ -35,7 +35,11 @@ pub(crate) trait Platform {
     fn join(&mut self) -> Result;
     /// Halt producers that require powered registers, before any firmware stop.
     /// This does not certify complete group DMA isolation.
-    fn halt_powered_dma(&mut self, firmware: &remoteproc::UserPd) -> Result;
+    fn halt_powered_dma(
+        &mut self,
+        firmware: &remoteproc::UserPd,
+        service: Option<&dyn wlfw::Retirement>,
+    ) -> Result;
     fn fence_dma(&mut self) -> Result;
     fn drain(&mut self, proof: &Quiesced) -> Result;
     fn release(&mut self, proof: &GroupDrained<'_>) -> Result;
@@ -141,8 +145,19 @@ impl<B: Platform, P: htc::Protocol> DeviceOps for DeviceState<B, P> {
             Shutdown::CloseAdmission => self.close(),
             Shutdown::MaskInterrupts => self.mask(),
             Shutdown::JoinCallbacks => self.join(),
-            Shutdown::HaltPoweredDma => self.platform.halt_powered_dma(&self.firmware),
-            Shutdown::StopFirmware => self.firmware.stop_firmware().map_err(power_error),
+            Shutdown::HaltPoweredDma => self.platform.halt_powered_dma(
+                &self.firmware,
+                self.parts
+                    .qmi
+                    .as_deref()
+                    .map(|qmi| qmi as &dyn wlfw::Retirement),
+            ),
+            Shutdown::StopFirmware => {
+                if let Some(qmi) = &self.parts.qmi {
+                    qmi.finish()?;
+                }
+                self.firmware.stop_firmware().map_err(power_error)
+            }
             Shutdown::StopDma => {
                 self.firmware.verify_root_offline()?;
                 self.platform.fence_dma()

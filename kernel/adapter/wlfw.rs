@@ -10,7 +10,7 @@ use core::num::NonZeroU64;
 use kernel::{
     prelude::*,
     sync::{Arc, ArcBorrow, Mutex, lock::Lock},
-    time::{Instant, Monotonic, msecs_to_jiffies},
+    time::{Delta, Instant, Monotonic, delay::fsleep, msecs_to_jiffies},
     workqueue::{self, DelayedWork, WorkItem},
 };
 use wireless_ath12k::{
@@ -21,7 +21,7 @@ use wireless_ath12k::{
     qmi_target::{Image, TargetResponse},
     qrtr::Event as QrtrEvent,
     transport::BootIdentity,
-    wlfw::{self, Backlog, Deferred, Event, Lane},
+    wlfw::{self, Backlog, Deferred, Event, Lane, StopProgress},
 };
 
 use super::{
@@ -336,12 +336,16 @@ impl<C: Control> Engine<C> {
         Ok(true)
     }
 
+    fn quiesce(&mut self) {
+        self.hif.detach_wake();
+        self.backlog = Backlog::new();
+    }
+
     fn close(&mut self) {
         if let Some(lane) = &mut self.lane {
             let _ = lane.close();
         }
-        self.hif.detach_wake();
-        self.backlog = Backlog::new();
+        self.quiesce();
     }
 
     fn origin(&self) -> Option<Identity> {
@@ -353,12 +357,56 @@ struct State<C: Control> {
     engine: Engine<C>,
     socket: Option<Socket<Worker<C>>>,
     receive: KVVec<u8>,
+    joined: bool,
 }
 
 impl<C: Control> State<C> {
+    fn quiesce(&mut self) {
+        if let Some(socket) = &mut self.socket {
+            socket.detach_wake();
+        }
+        self.engine.quiesce();
+    }
+
     fn close(&mut self) {
         drop(self.socket.take());
         self.engine.close();
+    }
+
+    // Called only after both queued work items and socket callbacks joined.
+    // The closed group gate excludes normal dispatch. Retirement owns the
+    // original service and its deadlines, without another lookup or socket.
+    fn stop(&mut self) -> Outcome<StopProgress> {
+        if !self.joined {
+            return Err(EBUSY.into());
+        }
+        let Some(lane) = &mut self.engine.lane else {
+            return Ok(StopProgress::Unstarted);
+        };
+        let socket = self.socket.as_mut().ok_or(ENODEV)?;
+        loop {
+            let progress = lane
+                .stop(
+                    elapsed_ms(self.engine.epoch),
+                    &mut self.engine.output,
+                    |origin, bytes| socket.send_command(origin, bytes),
+                )
+                .map_err(Failure::Publish)?;
+            if progress != StopProgress::Waiting {
+                return Ok(progress);
+            }
+            match socket
+                .receive(&mut self.receive)
+                .map_err(Failure::Receive)?
+            {
+                Some(QrtrEvent::Data { origin, datagram }) => {
+                    lane.receive_stopping(origin, datagram, elapsed_ms(self.engine.epoch))?;
+                }
+                Some(QrtrEvent::Ignore) => (),
+                Some(QrtrEvent::Connected(_) | QrtrEvent::Lost(_)) => return Err(ENODEV.into()),
+                None => fsleep(Delta::from_millis(10)),
+            }
+        }
     }
 
     fn pass(&mut self, worker: &Worker<C>) -> Outcome<bool> {
@@ -460,7 +508,7 @@ impl<C: Control> Worker<C> {
         *self.closed.lock() = true;
         let origin = state.engine.origin();
         let first = state.engine.group.fail(self.boot);
-        state.close();
+        state.quiesce();
         if first {
             state.engine.control.failed(self.boot, origin, reason);
         }
@@ -507,11 +555,20 @@ impl<C: Control> WorkItem<1> for Worker<C> {
     }
 }
 
+/// The original service is retained after normal callbacks join. Its final
+/// mode transaction is not a physical DMA-fence witness.
+pub(crate) trait Retirement: Send + Sync {
+    fn boot(&self) -> BootIdentity;
+    fn close(&self);
+    fn join(&self) -> Result;
+    fn stop(&self) -> Result<StopProgress>;
+    fn finish(&self) -> Result;
+}
+
 /// The recovery owner closes and joins this concrete callback registration
 /// before stopping firmware or releasing the original platform mappings.
-pub(crate) trait Callbacks<P: htc::Protocol>: Send + Sync {
+pub(crate) trait Callbacks<P: htc::Protocol>: Retirement {
     fn start(&self, firmware: &remoteproc::UserPd, incarnation: NonZeroU64) -> Result;
-    fn boot(&self) -> BootIdentity;
     fn uses(
         &self,
         resources: &platform_resources::Owner,
@@ -519,12 +576,10 @@ pub(crate) trait Callbacks<P: htc::Protocol>: Send + Sync {
         group: &wlfw_group::Group,
         hif: &hif_start::Owner<P>,
     ) -> bool;
-    fn close(&self);
-    fn join(&self) -> Result;
 }
 
 /// Single owned service registration. Retained by recovery even if startup
-/// fails. The socket callback holds a worker Arc; close breaks that cycle.
+/// fails. The socket holds a worker Arc; finish or Drop breaks that cycle.
 pub(crate) struct Registration<C: Control> {
     worker: Arc<Worker<C>>,
     hif: hif_start::Owner<C::Protocol>,
@@ -584,6 +639,7 @@ impl<C: Control> Registration<C> {
             },
             socket: None,
             receive,
+            joined: false,
         };
         let worker = Arc::pin_init(
             pin_init!(Worker {
@@ -652,10 +708,6 @@ impl<C: Control> Callbacks<C::Protocol> for Registration<C> {
     fn start(&self, firmware: &remoteproc::UserPd, incarnation: NonZeroU64) -> Result {
         Registration::start(self, firmware, incarnation)
     }
-    fn boot(&self) -> BootIdentity {
-        self.worker.boot
-    }
-
     fn uses(
         &self,
         resources: &platform_resources::Owner,
@@ -668,12 +720,18 @@ impl<C: Control> Callbacks<C::Protocol> for Registration<C> {
             && self.memory.same_group(memory)
             && self.group.same_group(group)
     }
+}
+
+impl<C: Control> Retirement for Registration<C> {
+    fn boot(&self) -> BootIdentity {
+        self.worker.boot
+    }
 
     fn close(&self) {
         // Do not hold the spin gate while waiting for the worker mutex or
         // detaching the socket callback. No new work can queue after close.
         *self.worker.closed.lock() = true;
-        self.worker.state.lock().close();
+        self.worker.state.lock().quiesce();
         self.group.detach(self.worker.boot);
     }
 
@@ -684,6 +742,23 @@ impl<C: Control> Callbacks<C::Protocol> for Registration<C> {
         // Flushing, not canceling, reclaims the queued Rust Arc owners.
         flush(&self.worker.timer);
         flush(&self.worker.receive);
+        self.worker.state.lock().joined = true;
+        Ok(())
+    }
+
+    fn stop(&self) -> Result<StopProgress> {
+        self.worker.state.lock().stop().map_err(|reason| {
+            pr_warn!("ath12k WLAN retirement failed: {:?}\n", reason);
+            EIO
+        })
+    }
+
+    fn finish(&self) -> Result {
+        let mut state = self.worker.state.lock();
+        if !state.joined {
+            return Err(EBUSY);
+        }
+        state.close();
         Ok(())
     }
 }
@@ -692,5 +767,6 @@ impl<C: Control> Drop for Registration<C> {
     fn drop(&mut self) {
         self.close();
         let _ = self.join();
+        let _ = self.finish();
     }
 }

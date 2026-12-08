@@ -674,7 +674,11 @@ mod startup_codegen {
         fn join(&mut self) -> Result {
             Err(ENOTSUPP)
         }
-        fn halt_powered_dma(&mut self, _: &super::remoteproc::UserPd) -> Result {
+        fn halt_powered_dma(
+            &mut self,
+            _: &super::remoteproc::UserPd,
+            _: Option<&dyn super::wlfw::Retirement>,
+        ) -> Result {
             Err(ENOTSUPP)
         }
         fn fence_dma(&mut self) -> Result {
