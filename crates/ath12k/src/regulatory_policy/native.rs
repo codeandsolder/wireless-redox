@@ -25,7 +25,7 @@ pub struct Candidate {
     policy: Policy,
 }
 
-fn class(policy: Policy, band: Band) -> Option<rf::PowerClass> {
+const fn class(policy: Policy, band: Band) -> Option<rf::PowerClass> {
     match band {
         Band::Ghz2 | Band::Ghz5 => Some(rf::PowerClass::Legacy),
         Band::Ghz6 => {
@@ -43,7 +43,7 @@ fn class(policy: Policy, band: Band) -> Option<rf::PowerClass> {
     }
 }
 
-fn environment(host: rf::Environment) -> Environment {
+const fn environment(host: rf::Environment) -> Environment {
     match host {
         rf::Environment::Unknown => Environment::Unknown,
         rf::Environment::Indoor => Environment::Indoor,
@@ -61,7 +61,7 @@ fn supported(profile: &BandProfile, modulation: Modulation) -> bool {
     }
 }
 
-fn phy(modulation: Modulation) -> rf::Phy {
+const fn phy(modulation: Modulation) -> rf::Phy {
     match modulation {
         Modulation::He => rf::Phy::He,
         Modulation::Vht | Modulation::Ht | Modulation::Legacy => rf::Phy::Ofdm,
@@ -153,17 +153,14 @@ impl Candidate {
             let Some(next) = candidate.restrict(&raw) else {
                 break;
             };
-            row = Some(match row {
-                None => next,
-                Some(old) => ScanChannel {
-                    max_power: next.max_power.min(old.max_power),
-                    reg_power: next.reg_power.min(old.reg_power),
-                    antenna_gain: next.antenna_gain.min(old.antenna_gain),
-                    passive: next.passive || old.passive,
-                    radar: next.radar || old.radar,
-                    ..next
-                },
-            });
+            row = Some(row.map_or(next, |old| ScanChannel {
+                max_power: next.max_power.min(old.max_power),
+                reg_power: next.reg_power.min(old.reg_power),
+                antenna_gain: next.antenna_gain.min(old.antenna_gain),
+                passive: next.passive || old.passive,
+                radar: next.radar || old.radar,
+                ..next
+            }));
         }
         row
     }

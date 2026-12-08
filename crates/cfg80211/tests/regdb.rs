@@ -82,8 +82,8 @@ fn country_rules_preserve_order_units_flags_and_wmm() -> Test {
     );
     let rule = check(b.policy_rule())?;
     assert!(rule.classes.contains(PowerClass::Lpi));
-    assert!(!rule.classes.contains(PowerClass::Vlp));
-    assert!(!rule.classes.contains(PowerClass::Standard));
+    assert!(rule.classes.contains(PowerClass::Vlp));
+    assert!(rule.classes.contains(PowerClass::Standard));
     assert!(rule.restrictions.intersects(Restrictions::INDOOR));
     assert!(rule.restrictions.intersects(Restrictions::DFS));
     assert!(rule.auto_bw);
@@ -92,19 +92,24 @@ fn country_rules_preserve_order_units_flags_and_wmm() -> Test {
 }
 
 #[test]
-fn ambiguous_six_ghz_rule_preserves_position_but_cannot_grant_tx() -> Test {
-    let mut data = FIXTURE;
-    // The v20 encoding lacks a class field, and this rule is not indoor-only.
-    data[53] = 0;
-    let country = check(check(Database::parse(&data))?.country(*b"PL"))?.ok_or("PL")?;
-    let original = check(country.rules().nth(1).ok_or("rule")?)?;
-    assert!(!original.flags.contains(Flags::NO_OUTDOOR));
-    assert_eq!(original.flags.nl80211(), 0);
-    let policy = check(original.policy_rule())?;
-    assert!(policy.classes.contains(PowerClass::Lpi));
-    assert!(policy.restrictions.intersects(Restrictions::NO_IR));
-    assert!(policy.restrictions.intersects(Restrictions::NO_CLIENT));
-    assert!(!policy.classes.contains(PowerClass::Standard));
+fn generic_six_ghz_ceiling_preserves_original_flags_for_each_class() -> Test {
+    for flags in [0, 8] {
+        let mut data = FIXTURE;
+        data[53] = flags;
+        let country = check(check(Database::parse(&data))?.country(*b"PL"))?.ok_or("PL")?;
+        let original = check(country.rules().nth(1).ok_or("rule")?)?;
+        assert!(!original.flags.contains(Flags::NO_OUTDOOR));
+        let policy = check(original.policy_rule())?;
+        for class in [PowerClass::Lpi, PowerClass::Vlp, PowerClass::Standard] {
+            assert!(policy.classes.contains(class));
+        }
+        assert!(!policy.classes.contains(PowerClass::Legacy));
+        assert_eq!(
+            policy.restrictions.intersects(Restrictions::NO_IR),
+            flags == 8
+        );
+        assert!(!policy.restrictions.intersects(Restrictions::NO_CLIENT));
+    }
     Ok(())
 }
 

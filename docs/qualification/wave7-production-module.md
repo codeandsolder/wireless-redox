@@ -65,11 +65,11 @@ CONFIG_SYSTEM_DATA_VERIFICATION; no unsigned database fallback is provided.
 The shared cfg80211 regdb parser handles version 20 collections, exact ordered
 rules, DFS region, CAC duration, flags and WMM records. A single verified
 database owns both the exact nl80211 report and the independent normalized RF
-source. In v20 the 6 GHz power class is not explicit: indoor-only rules wholly
-within 6 GHz constrain LPI, and ambiguous entries retain their position with
-no-initiation/no-client restrictions. The source never grants VLP or AFC by
-inference and cannot replace the physical board, firmware, network or
-installation authority. Family registration hands the verified database and
+source. In v20 the 6 GHz power class is not explicit: the original generic
+spectral ceiling and flags constrain the independently selected class. No
+NO_IR or NO_CLIENT flag is invented. Class-specific firmware and board
+authority, network evidence and AFC for standard-power initiation remain
+independent requirements. Family registration hands the verified database and
 world snapshot to the concrete global control constructor; any subsequent
 country change requires revocation of the original radio owners.
 

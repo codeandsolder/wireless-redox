@@ -181,7 +181,6 @@ impl Input {
             };
             if flags & ((1 << 0) | (1 << 11)) != 0
                 || !profile.permits_region(row.channel.frequency / 1000, 20, change.dfs_region)
-                || (environment == Environment::Outdoor && flags & (1 << 9) != 0)
             {
                 continue;
             }

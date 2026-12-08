@@ -47,7 +47,7 @@ impl kernel::Module for RegdbTest {
         let lpi = source.rules.get(5).ok_or(EINVAL)?;
         let wmm = lpi.wmm.ok_or(EINVAL)?;
         if !lpi.classes.contains(PowerClass::Lpi)
-            || lpi.classes.contains(PowerClass::Standard)
+            || !lpi.classes.contains(PowerClass::Standard)
             || wmm.client[0].cot != 62
             || wmm.ap[2].cw_max != 63
         {
