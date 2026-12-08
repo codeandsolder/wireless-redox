@@ -317,6 +317,18 @@ impl ReadyGroup {
         &self.inventory
     }
 
+    /// Share the exact already allocated peer authority, not a second
+    /// registry populated from firmware IDs. The upper owners and every
+    /// physical controller retain the same allocation through recovery.
+    pub(crate) fn peers(&self) -> peer_group::Group {
+        self.resources.peers.clone()
+    }
+
+    /// The original sparse device ordering and binding evidence.
+    pub(crate) fn bindings(&self) -> impl Iterator<Item = Binding> + '_ {
+        self.members.iter().flatten().map(|member| member.binding())
+    }
+
     /// Prepare all HIF storage and exact WLFW workers without opening any
     /// socket. The supplied upper owners are constructed once per member.
     pub(crate) fn prepare<C: wlfw::Control>(

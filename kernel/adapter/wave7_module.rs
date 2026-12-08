@@ -421,7 +421,7 @@ impl<U: RuntimeUpper> super::wlfw::Control for BootControl<U> {
 pub(crate) fn prepare_group<B, U, R>(
     group: super::ath12k_platform::ReadyGroup,
     fault: Arc<dyn ath12k_production::FaultSignal>,
-    mut member: impl FnMut(Binding) -> Result<(R::Protocol, R)>,
+    mut member: impl FnMut(Binding, &super::peer_group::Group) -> Result<(R::Protocol, R)>,
     platform: impl FnMut(BootIdentity, &super::platform_resources::Owner) -> Result<B>,
     upper: U,
 ) -> Result<super::recovery::Group<B, R::Protocol, U>>
@@ -430,9 +430,10 @@ where
     U: super::recovery::GroupUpper,
     R: RuntimeUpper,
 {
+    let peers = group.peers();
     group
         .prepare(|binding| {
-            let (protocol, runtime) = member(binding)?;
+            let (protocol, runtime) = member(binding, &peers)?;
             Ok((protocol, BootControl::new(binding, fault.clone(), runtime)?))
         })?
         .bind(platform, upper, fault)
@@ -539,7 +540,13 @@ impl<F, G> Publications<F, G> {
     }
 
     /// Reserve, prepare callback routes, project and publish the exact
-    /// boot once. Retain the reservation even if any later stage fails.
+    /// boot once. Failed preflight leaves the original private owners in
+    /// input; after reservation the recovery slot owns the exact frontend.
+    ///
+    /// The preparation callback runs outside Core and may use the private
+    /// registration to install the concrete process workers. It may
+    /// enter Core using the same original ID, but must never publish an
+    /// independent userspace registration.
     ///
     /// # Safety
     /// Called only inside the original WLFW group's startup gate, which
@@ -549,11 +556,11 @@ impl<F, G> Publications<F, G> {
     pub(crate) unsafe fn publish(
         &self,
         core: &Core<Published, F, G>,
-        net: genl::Net,
-        profile: Published,
-        frontend: F,
-        prepare: impl FnOnce(&mut F, WiphyId) -> dispatch::Result<()>,
+        net: &genl::Net,
+        input: &mut Option<(Published, F)>,
+        prepare: impl FnOnce(&RadioRegistration<F, G>) -> dispatch::Result<()>,
     ) -> dispatch::Result<WiphyId> {
+        let profile = &input.as_ref().ok_or(dispatch::Error::INVALID)?.0;
         let index = usize::from(
             self.0
                 .inventory
@@ -566,11 +573,19 @@ impl<F, G> Publications<F, G> {
                 return Err(dispatch::Error::BUSY);
             }
         }
-        let mut owner = RadioRegistration::reserve(core, net, profile, frontend)
-            .map_err(|(error, _, _)| error)?;
+        let (profile, frontend) = input.take().ok_or(dispatch::Error::INVALID)?;
+        let mut owner = match RadioRegistration::reserve(core, net.clone(), profile, frontend) {
+            Ok(owner) => owner,
+            Err((error, profile, frontend)) => {
+                *input = Some((profile, frontend));
+                return Err(error);
+            }
+        };
         let id = owner.id();
         let result = (|| {
-            owner.preparing(|frontend| prepare(frontend, id))??;
+            // Preparation may bind the original Core and HIF worker
+            // handles. No nested Core lock from a preparing callback.
+            prepare(&owner)?;
             // SAFETY: caller provides the original group gate, lock context
             // and lifetime of the retained physical parent.
             unsafe { owner.attach() }?;
