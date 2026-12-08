@@ -599,7 +599,8 @@ where
         // large kernel stack frame.
         let mut requests =
             KVVec::with_capacity(2, GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))?;
-        self.encode_advance(ticket, &mut requests, encode)?;
+        self.encode_advance(ticket, &mut requests, encode)
+            .map_err(mt7925_station::Failure::Control)?;
         self.stations
             .program(self.context, self.engine, ticket, &requests, permit)?;
         Ok(())
@@ -615,14 +616,9 @@ where
             wireless_mt7925::station::Target,
             &mut KVVec<wireless_mt7925::control::Request<'a>>,
         ) -> core::result::Result<(), wireless_mt7925::control::Error>,
-    ) -> core::result::Result<(), Failure> {
-        self.stations.encode(|registry| {
-            let target = registry
-                .target(ticket)
-                .map_err(mt7925_station::Failure::Registry)?;
-            encode(registry, target, requests).map_err(mt7925_station::Failure::Control)
-        })?;
-        Ok(())
+    ) -> core::result::Result<(), wireless_mt7925::control::Error> {
+        self.stations
+            .encode(|registry| encode(registry, registry.target(ticket)?, requests))
     }
 
     #[inline(never)]
