@@ -197,6 +197,7 @@ struct HaltModel {
     blocked: Option<u32>,
     lose_request: Option<u32>,
     restart_target: bool,
+    erase_original: bool,
 }
 
 impl HaltModel {
@@ -209,18 +210,15 @@ impl HaltModel {
             blocked: None,
             lose_request: None,
             restart_target: false,
+            erase_original: false,
         })
     }
 
-    fn base(&self) -> u32 {
+    const fn base(&self) -> u32 {
         match self.chip {
             Chip::Ipq5332 => 0,
             Chip::Qcn6432 => 0x01b8_0000,
         }
-    }
-
-    fn halt(&mut self) -> Result<Observation, wireless_ath12k::ce_hw::halt::Error<String>> {
-        wireless_ath12k::ce_hw::halt::after_off(self.chip, self)
     }
 }
 
@@ -270,6 +268,12 @@ impl wireless_ath12k::ce_hw::halt::Io for HaltModel {
             let offset = self.base() + 0x2010;
             self.registers.insert(offset, 0xc0);
         }
+        if self.erase_original && self.writes.len() == 7 {
+            let base = self.base();
+            self.registers.insert(base + 0x58, 0);
+            self.registers.insert(base + 0x10, 0x80);
+            self.registers.insert(base + 4, 0);
+        }
         Ok(())
     }
 
@@ -296,10 +300,13 @@ impl wireless_ath12k::ce_hw::halt::Io for HaltModel {
 fn powered_host_halt_retains_requests_and_covers_all_original_engines() -> Result<(), String> {
     for chip in [Chip::Ipq5332, Chip::Qcn6432] {
         let mut model = HaltModel::new(chip, true)?;
+        let mut session = wireless_ath12k::ce_hw::halt::Session::new(BOOT, chip);
         // Preserve unrelated writable control bits.
         model.registers.insert(model.base() + 0x58, 0x11);
         model.registers.insert(model.base() + 0x30b8, 8);
-        let observed = model.halt().map_err(|error| format!("{error:?}"))?;
+        let observed = session
+            .after_off(&mut model)
+            .map_err(|error| format!("{error:?}"))?;
         assert_eq!(observed.unacknowledged(), Directions::default());
         // A held CE halt is independent of the ring-enable bits.
         assert_eq!(
@@ -326,7 +333,9 @@ fn powered_host_halt_retains_requests_and_covers_all_original_engines() -> Resul
                 (0x130b8, 1),
             ]
         );
-        let again = model.halt().map_err(|error| format!("{error:?}"))?;
+        let again = session
+            .after_off(&mut model)
+            .map_err(|error| format!("{error:?}"))?;
         assert_eq!(again, observed);
         assert_eq!(model.writes.len(), 7);
     }
@@ -337,13 +346,21 @@ fn powered_host_halt_retains_requests_and_covers_all_original_engines() -> Resul
 fn active_firmware_and_inconsistent_ack_are_rejected_before_writes() -> Result<(), String> {
     use wireless_ath12k::ce_hw::halt::Error;
     let mut model = HaltModel::new(Chip::Ipq5332, false)?;
-    assert!(matches!(model.halt(), Err(Error::FirmwareActive(_))));
-    assert!(model.writes.is_empty());
+    let mut session = wireless_ath12k::ce_hw::halt::Session::new(BOOT, Chip::Ipq5332);
+    assert!(matches!(
+        session.after_off(&mut model),
+        Err(Error::FirmwareActive(_))
+    ));
+    assert_eq!(model.writes, []);
 
     let mut model = HaltModel::new(Chip::Ipq5332, true)?;
+    let mut session = wireless_ath12k::ce_hw::halt::Session::new(BOOT, Chip::Ipq5332);
     model.registers.insert(0x58, 8);
-    assert!(matches!(model.halt(), Err(Error::UnexpectedAck(_))));
-    assert!(model.writes.is_empty());
+    assert!(matches!(
+        session.after_off(&mut model),
+        Err(Error::UnexpectedAck(_))
+    ));
+    assert_eq!(model.writes, []);
     Ok(())
 }
 
@@ -351,9 +368,10 @@ fn active_firmware_and_inconsistent_ack_are_rejected_before_writes() -> Result<(
 fn partial_timeout_keeps_original_requests_for_retry() -> Result<(), String> {
     use wireless_ath12k::ce_hw::halt::Error;
     let mut model = HaltModel::new(Chip::Ipq5332, true)?;
+    let mut session = wireless_ath12k::ce_hw::halt::Session::new(BOOT, Chip::Ipq5332);
     model.blocked = Some(0x30b8);
     assert_eq!(
-        model.halt(),
+        session.after_off(&mut model),
         Err(Error::Timeout(Register {
             space: Space::CopyEngine,
             offset: 0x30b8,
@@ -364,7 +382,9 @@ fn partial_timeout_keeps_original_requests_for_retry() -> Result<(), String> {
     assert_eq!(model.registers.get(&0x30b8), Some(&1));
 
     model.blocked = None;
-    let observed = model.halt().map_err(|error| format!("{error:?}"))?;
+    let observed = session
+        .after_off(&mut model)
+        .map_err(|error| format!("{error:?}"))?;
     assert_eq!(observed.unacknowledged(), Directions::default());
     // Reuse the outstanding request rather than rewriting or clearing it.
     assert_eq!(model.writes.len(), 7);
@@ -375,13 +395,47 @@ fn partial_timeout_keeps_original_requests_for_retry() -> Result<(), String> {
 fn lost_request_and_restarted_firmware_cannot_report_success() -> Result<(), String> {
     use wireless_ath12k::ce_hw::halt::Error;
     let mut model = HaltModel::new(Chip::Ipq5332, true)?;
+    let mut session = wireless_ath12k::ce_hw::halt::Session::new(BOOT, Chip::Ipq5332);
     model.lose_request = Some(0x58);
-    assert!(matches!(model.halt(), Err(Error::RequestLost(_))));
+    assert!(matches!(
+        session.after_off(&mut model),
+        Err(Error::RequestLost(_))
+    ));
     assert_eq!(model.writes.len(), 1);
 
     let mut model = HaltModel::new(Chip::Qcn6432, true)?;
+    let mut session = wireless_ath12k::ce_hw::halt::Session::new(BOOT, Chip::Qcn6432);
     model.restart_target = true;
-    assert!(matches!(model.halt(), Err(Error::FirmwareActive(_))));
+    assert!(matches!(
+        session.after_off(&mut model),
+        Err(Error::FirmwareActive(_))
+    ));
+    assert_eq!(model.writes.len(), 7);
+    Ok(())
+}
+
+#[test]
+fn original_direction_cannot_disappear_from_final_halt_check() -> Result<(), String> {
+    use wireless_ath12k::ce_hw::halt::Error;
+    let mut model = HaltModel::new(Chip::Ipq5332, true)?;
+    let mut session = wireless_ath12k::ce_hw::halt::Session::new(BOOT, Chip::Ipq5332);
+    model.erase_original = true;
+    assert_eq!(
+        session.after_off(&mut model),
+        Err(Error::Incomplete(Directions {
+            source: 1,
+            destination: 0,
+        }))
+    );
+    assert_eq!(model.writes.len(), 7);
+    model.erase_original = false;
+    assert_eq!(
+        session.after_off(&mut model),
+        Err(Error::Incomplete(Directions {
+            source: 1,
+            destination: 0
+        }))
+    );
     assert_eq!(model.writes.len(), 7);
     Ok(())
 }
