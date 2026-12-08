@@ -183,9 +183,11 @@ fn intentional_root_shutdown_is_disarmed_and_late_shutdown_is_detected() {
     let closed = RootWatch::new(boot);
     assert!(closed.arm());
     closed.close();
+    assert!(!closed.invalidated());
     assert_eq!(closed.notify(RootEvent::BeforeShutdown, &admission), None);
     assert_eq!(closed.notify(RootEvent::AfterShutdown, &admission), None);
     assert!(!closed.arm());
+    assert!(closed.invalidated());
     assert!(admission.is_open());
     let active = RootWatch::new(boot);
     assert!(active.arm());
@@ -194,5 +196,107 @@ fn intentional_root_shutdown_is_disarmed_and_late_shutdown_is_detected() {
         Some(boot)
     );
     assert!(admission.drained());
+    assert!(active.invalidated());
+    active.close();
+    assert!(active.invalidated());
     assert_eq!(active.notify(RootEvent::BeforeShutdown, &admission), None);
+}
+
+#[test]
+fn original_epoch_rejects_recovered_root_or_child_even_if_running()
+-> Result<(), wireless_ath12k::remoteproc_power::EpochError> {
+    use wireless_ath12k::remoteproc_power::{Epoch, EpochError, PairSnapshot};
+    let preboot = PairSnapshot {
+        child: Snapshot {
+            references: 0,
+            state: State::Offline,
+        },
+        root: Snapshot {
+            references: 0,
+            state: State::Offline,
+        },
+        child_crashes: 3,
+        root_crashes: 5,
+    };
+    let epoch = Epoch::prepare(preboot)?;
+    let running = PairSnapshot {
+        child: Snapshot {
+            references: 1,
+            state: State::Running,
+        },
+        root: Snapshot {
+            references: 2,
+            state: State::Running,
+        },
+        ..preboot
+    };
+    epoch.powered(running)?;
+    assert_eq!(
+        epoch.powered(PairSnapshot {
+            root_crashes: 6,
+            ..running
+        }),
+        Err(EpochError::Changed)
+    );
+    assert_eq!(
+        epoch.powered(PairSnapshot {
+            child_crashes: 4,
+            ..running
+        }),
+        Err(EpochError::Changed)
+    );
+    assert_eq!(Epoch::prepare(running), Err(EpochError::State));
+    for pair in [
+        PairSnapshot {
+            child: Snapshot {
+                references: 0,
+                state: State::Running,
+            },
+            ..running
+        },
+        PairSnapshot {
+            child: Snapshot {
+                references: 2,
+                state: State::Running,
+            },
+            ..running
+        },
+        PairSnapshot {
+            child: Snapshot {
+                references: 1,
+                state: State::Crashed,
+            },
+            ..running
+        },
+        PairSnapshot {
+            root: Snapshot {
+                references: 0,
+                state: State::Running,
+            },
+            ..running
+        },
+        PairSnapshot {
+            root: Snapshot {
+                references: 2,
+                state: State::Crashed,
+            },
+            ..running
+        },
+        preboot,
+    ] {
+        assert_eq!(epoch.powered(pair), Err(EpochError::State));
+    }
+    // A genuinely new, offline epoch may capture the incremented
+    // counters. It must not be used to revive the former owner.
+    let next = Epoch::prepare(PairSnapshot {
+        child_crashes: 4,
+        root_crashes: 6,
+        ..preboot
+    })?;
+    next.powered(PairSnapshot {
+        child_crashes: 4,
+        root_crashes: 6,
+        ..running
+    })?;
+    Ok(())
 }
