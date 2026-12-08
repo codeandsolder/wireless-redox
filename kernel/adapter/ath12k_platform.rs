@@ -11,6 +11,7 @@ use wireless_ath12k::{
     ce_hw::Chip,
     platform_group::{Node, NodeId, Topology},
     platform_lifecycle::MAX_DEVICES,
+    radio_profile::Wave7Rf,
 };
 
 #[repr(C)]
@@ -23,6 +24,7 @@ struct RawNode {
 }
 
 unsafe extern "C" {
+    fn wireless_redox_wave7_board_id(device: *mut c_void, board_id: *mut u32) -> c_int;
     fn wireless_redox_platform_node(device: *mut c_void) -> *mut c_void;
     fn wireless_redox_platform_node_put(node: *mut c_void);
     fn wireless_redox_platform_node_info(node: *mut c_void, info: *mut RawNode) -> c_int;
@@ -172,6 +174,7 @@ use wireless_ath12k::{
 /// Acquired original platform member. No boot, socket, ring or callback has
 /// been published. Every partially acquired resource can roll back normally.
 pub(crate) struct PreparedMember {
+    rf: Wave7Rf,
     graph: Graph,
     resources: platform_resources::Prepared,
     firmware: remoteproc::UserPd,
@@ -194,11 +197,23 @@ impl PreparedMember {
         if node.chip != resources.chip() {
             return Err(EINVAL);
         }
+        let mut board_id = 0;
+        // SAFETY: the original bound device remains live and the output is
+        // writable. The helper only reads its immutable device tree.
+        let board_id = match kernel::error::to_result(unsafe {
+            wireless_redox_wave7_board_id(resources.device().raw().cast(), &mut board_id)
+        }) {
+            Ok(()) => Some(board_id),
+            Err(ENOENT) => None,
+            Err(error) => return Err(error),
+        };
+        let rf = Wave7Rf::from_board(node.chip, board_id).map_err(|_| EINVAL)?;
         // SAFETY: caller retains original device and owns UserPD control.
         let firmware =
             unsafe { remoteproc::UserPd::acquire(resources.device().clone(), boot, node.chip) }?;
         let files = wlfw_files::Files::acquire(&firmware)?;
         Ok(storage.write(Self {
+            rf,
             graph,
             resources,
             firmware,
@@ -213,7 +228,7 @@ impl PreparedMember {
     pub(crate) fn binding(&self) -> Binding {
         Binding {
             node: self.graph.origin(),
-            chip: self.resources.chip(),
+            rf: self.rf,
             boot: self.firmware.boot(),
             firmware_mlo: self.files.mlo(),
         }
@@ -343,6 +358,7 @@ impl ReadyGroup {
         let storage = KBox::new_uninit(GFP_KERNEL)?;
         let (protocol, control) = upper(member.binding())?;
         let PreparedMember {
+            rf: _,
             graph,
             resources,
             firmware,
