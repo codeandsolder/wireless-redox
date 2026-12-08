@@ -341,3 +341,30 @@ The pre-association PHY evidence is still supplied by the upper caller;
 the production service must derive it from the selected BSS and local PHY
 inventory and supply the original RF permit. Controlled-port installation,
 service composition, and hardware qualification remain separate.
+
+### Recovered control implementation and prepared RX (2026-12-08)
+
+Recovered the expired #360 checkpoint b3bca37 on physically qualified
+main d957515 without replacing the EEPROM or CLC wire fixes. Recovered
+production module built against the exact Wyse 6.18.64 ABI; maximum
+stack frame 1864 bytes. Focused control/security/MLME tests: 172 passed,
+two ignored. The subsequent management RX change retains the original
+detached packet, prepares a stable byte view before replay and MLME
+admission, and reuses it for dispatch and notification. Contiguous
+packets remain borrowed; scattered packets are copied only once.
+All eight RX normalization tests passed, including every fragment
+extent, exact-size copy checks and original owner lifetime. The kernel
+diagnostic instantiating the actual management service built with a
+1944-byte maximum frame (limit 2048). Strict four-crate Clippy passed.
+
+Firmware investigation uses the existing August 2026 captured device
+memory and PP16 dictionary. The unified command dispatch table starts
+at 0x221bf3c (GP 0x2212800), with scan command 0x16 at 0xe00508f6
+and station-record command 0x03 at 0xe002a836. The scan handler
+checks TLV bounds and dispatches tags 1/2 to 0xe0051de8 and tags
+3/4/5 to 0xe00a718c. This establishes concrete control-flow roots,
+not an event publication barrier. Captured hashes and decoded
+instructions are retained in the qualification evidence directory.
+The concrete module remains discovery-only: the management executor,
+RF authority and scan/per-WCID publication fences still require
+composition and qualification.
