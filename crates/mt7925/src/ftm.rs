@@ -460,6 +460,113 @@ fn decode_fine_component(word: u32) -> i16 {
     i16::from_le_bytes([bytes[0], bytes[1]])
 }
 
+/// A delay candidate and the power of its four complex samples.
+///
+/// The delay is the signed halfword held in the estimator's candidate
+/// array, after the engine's initial magnitude conversion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FineDelayCandidate {
+    /// Candidate delay in the estimator's phase domain.
+    pub delay: i16,
+    /// Sum of squared complex sample components.
+    pub power: u32,
+}
+
+impl FineDelayCandidate {
+    /// Decode the five indexed engine words belonging to one candidate.
+    #[must_use = "retain the delay and its corresponding sample power"]
+    pub fn from_engine_words([delay, a, b, c, d]: [u32; 5]) -> Self {
+        // e0061da0: bit 13 selects the negative-magnitude conversion.
+        // Otherwise the firmware stores the original low halfword.
+        let delay = if delay & 0x2000 == 0 {
+            delay
+        } else {
+            0x4000 - (delay & 0x3fff)
+        };
+        let bytes = delay.to_le_bytes();
+        Self {
+            delay: i16::from_le_bytes([bytes[0], bytes[1]]),
+            power: FineComplexSample::candidate_power([a, b, c, d].map(FineComplexSample::decode)),
+        }
+    }
+}
+
+// Forty-two original coefficients at August DLM 0x02217e68, in six
+// rows with stride seven. The power-ratio bucket addresses columns 0..5.
+const FINE_WEIGHT: [[i32; 7]; 6] = [
+    [64, 47, 26, 0, 0, 0, 0],
+    [64, 53, 47, 26, 0, 0, 0],
+    [64, 58, 53, 47, 26, 0, 0],
+    [64, 64, 63, 58, 53, 47, 26],
+    [64, 64, 64, 64, 63, 58, 53],
+    [64, 64, 64, 64, 64, 64, 63],
+];
+
+/// Reproduce the August firmware's per-stage delay selection.
+///
+/// Uses the circular phase difference, the 384-unit earlier-candidate
+/// acceptance window, and the original power-ratio weighting table.
+/// `earliest_only` selects the unweighted earliest accepted delay.
+/// The mode byte is the original workspace +0x10d value, not a host
+/// bandwidth enumeration. The output is the signed 16-bit intermediate;
+/// it is not an authenticated or calibrated fine correction.
+///
+/// Returns `None` if the stage has no candidates or exceeds the
+/// sixteen entries in the hardware candidate array.
+#[must_use = "use the result only with the corresponding estimator stage"]
+pub fn select_fine_delay(
+    candidates: &[FineDelayCandidate],
+    mode: u8,
+    earliest_only: bool,
+) -> Option<i16> {
+    let (first, rest) = candidates.split_first()?;
+    if candidates.len() > 16 {
+        return None;
+    }
+    let mut earliest = i32::from(first.delay);
+    let mut earliest_power = first.power;
+    let mut next = 0;
+    let mut next_power = 0;
+    let mut selected = earliest;
+    let shift = if mode <= 4 { 7 - mode } else { 0 };
+    for candidate in rest {
+        let mut delay = i32::from(candidate.delay);
+        let difference = delay - earliest;
+        if difference > 2047 {
+            delay -= 4096;
+        } else if difference < -2048 {
+            delay += 4096;
+        }
+        if delay < earliest - 384 {
+            continue;
+        }
+        if delay < earliest {
+            next = earliest;
+            next_power = earliest_power;
+            earliest = delay;
+            earliest_power = candidate.power;
+        } else if delay < next {
+            next = delay;
+            next_power = candidate.power;
+        }
+        let delta = next - earliest;
+        let coefficient = if earliest_only {
+            64
+        } else {
+            // RV32 left shifts intentionally discard high bits. A negative
+            // shifted delay is compared unsigned and selects the last row.
+            let row = (delta >> shift).cast_unsigned().min(5) as usize;
+            let column = (1..=5)
+                .filter(|&bit| next_power >= earliest_power.wrapping_shl(bit))
+                .count();
+            FINE_WEIGHT[row][column]
+        };
+        selected = next - ((coefficient * delta) >> 6);
+    }
+    let bytes = selected.to_le_bytes();
+    Some(i16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
 /// Retained timing correction inputs from the hardware result workspace.
 ///
 /// These are post-processing values, not the original signed input record.
