@@ -40,7 +40,7 @@ selected_profile() {
     local config=$1 package=$2 feature pkg
     rg -Fxq 'CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native=y' "$config" ||
         fail 'native Wave7 device profile required'
-    reject_match '^CONFIG_TARGET_(MULTI_PROFILE|PER_DEVICE_ROOTFS|qualcommbe_ipq53xx_DEVICE_acer_wave7)=[ym]$' "$config"
+    reject_match '^CONFIG_TARGET_(MULTI_PROFILE|PER_DEVICE_ROOTFS|ROOTFS_INITRAMFS_SEPARATE|qualcommbe_ipq53xx_DEVICE_acer_wave7)=[ym]$' "$config"
     rg -Fxq 'CONFIG_EXTERNAL_CPIO=""' "$config" || fail 'external initramfs root is not the selected image root'
     for feature in CONFIG_TARGET_ROOTFS_SQUASHFS CONFIG_TARGET_ROOTFS_INITRAMFS \
         CONFIG_TARGET_INITRAMFS_COMPRESSION_LZMA CONFIG_KERNEL_RUST CONFIG_EXTERNAL_SCCACHE \
