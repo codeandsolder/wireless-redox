@@ -700,6 +700,7 @@ test "$(uname -r)" = "$1"
 test "$(sha256sum "/boot/vmlinuz-$2" | cut -d ' ' -f1)" = "$3"
 test "$(sha256sum /boot/loader/entries/wireless-redox-wyse.conf | cut -d ' ' -f1)" = "$4"
 test -s "/boot/initramfs-$2.img"
+printf 'initramfs_sha256=%s\n' "$(sha256sum "/boot/initramfs-$2.img" | cut -d ' ' -f1)"
 test -s "/usr/lib/modules/$2/modules.dep.bin"
 lsinitcpio -n -a "/boot/initramfs-$2.img"
 REMOTE
@@ -731,15 +732,17 @@ REMOTE
 # The candidate must be the actually selected one-shot entry while the
 # permanent default remains stock. Verify both disk and running identities.
 verify_running() {
-    local stage="$root/stage" uuid esp cfg_hash image_hash module_hash
+    local stage="$root/stage" uuid esp cfg_hash image_hash module_hash initramfs_hash
     [[ -s $root/staged-snapshot-after.txt ]] || die "No pre-reboot verification receipt"
+    initramfs_hash=$(sed -n 's/^initramfs_sha256=//p' "$root/staged-initramfs.txt")
+    [[ $initramfs_hash =~ ^[0-9a-f]{64}$ ]] || die "Missing exact staged initramfs digest"
     (cd "$stage"; sha256sum -c bundle.sha256)
     uuid=$(sed -n 's/^root_uuid=//p' "$stage/stock-snapshot.txt")
     esp=$(sed -n 's/^boot_partuuid=//p' "$stage/stock-snapshot.txt")
     cfg_hash=$(sha256sum "$root/native-kernel/.config" | cut -d ' ' -f1)
     image_hash=$(sha256sum "$stage/boot/vmlinuz-$native_release" | cut -d ' ' -f1)
     module_hash=$(sha256sum "$stage/lib/modules/$native_release/updates/wireless_production_test.ko" | cut -d ' ' -f1)
-    wyse "$native_release" "$uuid" "$esp" "$cfg_hash" "$image_hash" "$module_hash" > "$root/running.txt" <<'REMOTE'
+    wyse "$native_release" "$uuid" "$esp" "$cfg_hash" "$image_hash" "$module_hash" "$initramfs_hash" > "$root/running.txt" <<'REMOTE'
 set -euo pipefail
 test "$(uname -r)" = "$1"
 test "$(uname -m)" = x86_64
@@ -748,6 +751,7 @@ test "$(lsblk -dnro PARTUUID "$(findmnt -no SOURCE /boot)")" = "$3"
 test "$(zcat /proc/config.gz | sha256sum | cut -d ' ' -f1)" = "$4"
 test "$(sha256sum "/boot/vmlinuz-$1" | cut -d ' ' -f1)" = "$5"
 test "$(sha256sum "/usr/lib/modules/$1/updates/wireless_production_test.ko" | cut -d ' ' -f1)" = "$6"
+test "$(sha256sum "/boot/initramfs-$1.img" | cut -d ' ' -f1)" = "$7"
 test "$(cat /sys/class/net/eno1/carrier)" = 1
 test "$(basename "$(readlink /sys/class/net/eno1/device/driver)")" = r8169
 read -r peer _ local_ip _ <<< "$SSH_CONNECTION"
