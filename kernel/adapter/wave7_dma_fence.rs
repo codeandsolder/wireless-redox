@@ -330,7 +330,11 @@ mod linux {
                 self.owner
                     .with(|armed| armed.fixed_mapping()?.halt_ce_after_off(&mut self.session))?;
                 peer.owner
-                    .with(|armed| armed.fixed_mapping()?.halt_ce_after_off(&mut peer.session))
+                    .with(|armed| armed.fixed_mapping()?.halt_ce_after_off(&mut peer.session))?;
+                self.owner
+                    .with(|armed| armed.fixed_mapping()?.verify_ce_held(&mut self.session))?;
+                peer.owner
+                    .with(|armed| armed.fixed_mapping()?.verify_ce_held(&mut peer.session))
             })
         }
 

@@ -442,3 +442,35 @@ fn original_direction_cannot_disappear_from_final_halt_check() -> Result<(), Str
     assert_eq!(model.writes.len(), 7);
     Ok(())
 }
+
+#[test]
+fn peer_operation_cannot_silently_invalidate_an_earlier_ce_halt() -> Result<(), String> {
+    use wireless_ath12k::ce_hw::halt::{Error, Session};
+    for chip in [Chip::Ipq5332, Chip::Qcn6432] {
+        let mut model = HaltModel::new(chip, true)?;
+        let mut session = Session::new(BOOT, chip);
+        session
+            .after_off(&mut model)
+            .map_err(|e| format!("{e:?}"))?;
+        session
+            .verify_held(&mut model)
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(model.writes.len(), 7);
+
+        let base = model.base();
+        // Another group operation lost a previously held host request.
+        // Erasing its geometry as well must not remove the required ACK.
+        model.registers.insert(base + 0x58, 0);
+        model.registers.insert(base + 0x10, 0x80);
+        model.registers.insert(base + 4, 0);
+        assert!(matches!(
+            session.verify_held(&mut model),
+            Err(Error::Incomplete(Directions {
+                source: 1,
+                destination: 0
+            }))
+        ));
+        assert_eq!(model.writes.len(), 7);
+    }
+    Ok(())
+}

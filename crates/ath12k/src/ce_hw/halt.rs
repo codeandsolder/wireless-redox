@@ -234,13 +234,30 @@ impl Session {
             }
         }
 
-        let after =
-            Observation::read(boot, chip, |register| io.read(register)).map_err(Error::Observe)?;
-        if io.boot() != boot {
+        self.verify_held(io)
+    }
+
+    /// Recheck all original required directions without issuing any write.
+    ///
+    /// Call after the original host halt and again after peer operations
+    /// that could invalidate it. Retain newly observed directions even on
+    /// failure; only a fresh successful halt attempt can restore a lost ACK.
+    ///
+    /// # Errors
+    /// A foreign epoch, missing/inaccessible observation, active firmware
+    /// side, or any missing request/acknowledgement rejects the readback.
+    #[inline(never)]
+    pub fn verify_held<I: Io>(&mut self, io: &mut I) -> Result<(), Error<I::Error>> {
+        if io.boot() != self.boot {
+            return Err(Error::Foreign);
+        }
+        let after = Observation::read(self.boot, self.chip, |register| io.read(register))
+            .map_err(Error::Observe)?;
+        if io.boot() != self.boot {
             return Err(Error::Foreign);
         }
         self.retain(after.required_halts());
-        verify_firmware_off(&after, host)?;
+        verify_firmware_off(&after, host_directions())?;
         // Keep every original direction in the final check. An unexpected
         // loss of ring geometry cannot make an earlier request disappear
         // from the required acknowledgement set.
