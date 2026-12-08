@@ -9,7 +9,7 @@
 use core::num::NonZeroU64;
 use kernel::prelude::*;
 use wireless_cfg80211::{dispatch::Target, regulatory::Grant, scan::Ticket as HostTicket};
-use wireless_mt7925::{offchannel::Ticket, transport::Doorbell};
+use wireless_mt7925::{offchannel::Ticket, scan::retirement::Layout, transport::Doorbell};
 
 use super::{
     mt7925::monotonic_ms,
@@ -21,6 +21,7 @@ use super::{
 /// One physical context, not a second logical host scan owner.
 pub(crate) struct Batch {
     session: Session,
+    layout: Layout,
     drain_ms: NonZeroU64,
     drain_deadline: Option<u64>,
     firmware_fenced: Option<Ticket>,
@@ -44,9 +45,10 @@ pub(crate) enum Pass {
 }
 
 impl Batch {
-    pub(crate) const fn new(session: Session, drain_ms: NonZeroU64) -> Self {
+    pub(crate) const fn new(session: Session, drain_ms: NonZeroU64, layout: Layout) -> Self {
         Self {
             session,
+            layout,
             drain_ms,
             drain_deadline: None,
             firmware_fenced: None,
@@ -156,6 +158,11 @@ impl Batch {
                     let _ = routes.retire(native);
                 }
                 if self.firmware_fenced != Some(native) {
+                    match live.context.offchannel.scan_cleanup(&live.context.control, self.layout, native) {
+                        Ok(false) => return Pass::Pending,
+                        Ok(true) => {}
+                        Err(error) => return self.fault::<P>(live, routes, error),
+                    }
                     match firmware_fence(live, native) {
                         Ok(false) => return Pass::Pending,
                         Ok(true) => self.firmware_fenced = Some(native),
