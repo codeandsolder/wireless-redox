@@ -29,6 +29,8 @@ pub enum Publication<E> {
 pub struct Received {
     /// Device epoch assigned when the frame entered the receive path.
     pub epoch: Epoch,
+    /// Physical receive stream carrying the original frame.
+    pub ring: RingKind,
     /// Actual byte count copied to the caller-provided receive storage.
     pub len: usize,
 }
@@ -377,12 +379,12 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         validate: impl FnOnce(Event<'_>) -> Result<T, V>,
     ) -> Result<T, EventFailure<L::Error, V>> {
         loop {
-            let len = self
+            let frame = self
                 .receive_frame(deadline)
                 .map_err(EventFailure::Transport)?;
             match self
                 .session
-                .receive(self.session.epoch(), &self.scratch[..len])
+                .receive(frame.epoch, frame.ring, &self.scratch[..frame.len])
                 .map_err(|error| EventFailure::Transport(Error::Session(error)))?
             {
                 Ingress::Event(event) if event.id == event_id => {
@@ -400,7 +402,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         }
     }
 
-    fn receive_frame(&mut self, deadline: u64) -> Result<usize, Error<L::Error>> {
+    fn receive_frame(&mut self, deadline: u64) -> Result<Received, Error<L::Error>> {
         loop {
             if self.link.now_ms() >= deadline {
                 return Err(Error::Timeout);
@@ -417,17 +419,17 @@ impl<'a, L: Link> SessionTransport<'a, L> {
                 continue;
             }
             self.scratch.get(..frame.len).ok_or(Error::FrameExtent)?;
-            return Ok(frame.len);
+            return Ok(frame);
         }
     }
 
     fn wait(&mut self, ticket: Ticket, deadline: u64) -> Result<usize, Error<L::Error>> {
         loop {
-            let len = self.receive_frame(deadline)?;
-            let packet = &self.scratch[..len];
+            let frame = self.receive_frame(deadline)?;
+            let packet = &self.scratch[..frame.len];
             match self
                 .session
-                .receive(self.session.epoch(), packet)
+                .receive(frame.epoch, frame.ring, packet)
                 .map_err(Error::Session)?
             {
                 Ingress::Event(event) => self.link.event(event).map_err(Error::Event)?,
@@ -438,7 +440,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
                     if completed != ticket {
                         return Err(Error::UnexpectedTicket);
                     }
-                    return Ok(len);
+                    return Ok(frame.len);
                 }
             }
         }

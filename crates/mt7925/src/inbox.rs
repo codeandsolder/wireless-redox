@@ -5,6 +5,7 @@
 //! into a mailbox does not copy its packet bytes or allocate memory.
 
 use crate::{
+    pci::RingKind,
     rx::{self, Frame},
     session::Epoch,
 };
@@ -134,13 +135,15 @@ pub enum Error {
     Incomplete,
     /// Scratch or an actual packet extent disagrees with descriptor metadata.
     Extent,
+    /// The physical ring is not a receive ring.
+    Source,
 }
 
 /// A movable MCU message record with preallocated CPU-only fragment slots.
 #[derive(Debug)]
 pub struct Message<S> {
     storage: S,
-    epoch: Option<Epoch>,
+    origin: Option<(Epoch, RingKind)>,
     count: usize,
     length: usize,
 }
@@ -156,7 +159,7 @@ impl<S: rx::Storage> Message<S> {
         }
         Ok(Self {
             storage,
-            epoch: None,
+            origin: None,
             count: 0,
             length: 0,
         })
@@ -167,8 +170,16 @@ impl<S: rx::Storage> Message<S> {
     ///
     /// # Errors
     /// Storage is occupied, too small, or the frame no longer owns all bytes.
-    pub fn fill(&mut self, epoch: Epoch, frame: &mut Frame<'_, S::Owner>) -> Result<(), Error> {
-        if self.epoch.is_some() {
+    pub fn fill(
+        &mut self,
+        epoch: Epoch,
+        ring: RingKind,
+        frame: &mut Frame<'_, S::Owner>,
+    ) -> Result<(), Error> {
+        if ring.is_tx() {
+            return Err(Error::Source);
+        }
+        if self.origin.is_some() {
             return Err(Error::Storage);
         }
         let count = frame.fragments().count();
@@ -191,14 +202,14 @@ impl<S: rx::Storage> Message<S> {
         }
         self.count = count;
         self.length = frame.length();
-        self.epoch = Some(epoch);
+        self.origin = Some((epoch, ring));
         Ok(())
     }
 
-    /// Epoch carried with the queued frame, including before a copy.
+    /// Original epoch and physical receive stream, including before a copy.
     #[must_use = "match the message to the active MCU session"]
-    pub const fn epoch(&self) -> Option<Epoch> {
-        self.epoch
+    pub const fn origin(&self) -> Option<(Epoch, RingKind)> {
+        self.origin
     }
 
     /// Copy the complete response into the caller's contiguous scratch
@@ -211,7 +222,7 @@ impl<S: rx::Storage> Message<S> {
         scratch: &mut [u8],
         bytes: impl for<'a> Fn(&'a S::Owner) -> &'a [u8],
     ) -> Result<usize, Error> {
-        if self.epoch.is_none() {
+        if self.origin.is_none() {
             return Err(Error::Incomplete);
         }
         let output = scratch.get_mut(..self.length).ok_or(Error::Extent)?;
@@ -243,7 +254,7 @@ impl<S: rx::Storage> Message<S> {
         for slot in &mut self.storage.slots_mut()[..self.count] {
             *slot = None;
         }
-        self.epoch = None;
+        self.origin = None;
         self.count = 0;
         self.length = 0;
     }

@@ -284,6 +284,7 @@ impl Link for MockLink {
         scratch[40] = status;
         Ok(Some(Received {
             epoch: self.epoch,
+            ring: wireless_mt7925::pci::RingKind::RxMcu,
             len: if matches!(id, 7 | 0x10) { 41 } else { 44 },
         }))
     }
@@ -617,7 +618,11 @@ impl Link for ConfigLink {
         scratch[36] = exchange.event;
         scratch[37] = seq;
         scratch[44..len].copy_from_slice(&exchange.response);
-        Ok(Some(Received { epoch: EPOCH, len }))
+        Ok(Some(Received {
+            epoch: EPOCH,
+            ring: wireless_mt7925::pci::RingKind::RxMcu,
+            len,
+        }))
     }
 
     fn event(&mut self, _: Event<'_>) -> Result<(), u8> {

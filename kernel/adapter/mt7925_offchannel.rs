@@ -314,7 +314,7 @@ impl Controller {
                 match transport
                     .transact(
                         wireless_mt7925::scan::COMMAND,
-                        Reply::UnifiedResult,
+                        Reply::UnifiedMcuResult,
                         &[0; 4],
                     )
                     .map_err(|_| EIO)?

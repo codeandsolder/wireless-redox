@@ -253,6 +253,7 @@ impl Link for RegulatoryLink {
         scratch[..self.response.len()].copy_from_slice(&self.response);
         Ok(Some(Received {
             epoch: EPOCH,
+            ring: wireless_mt7925::pci::RingKind::RxMcu,
             len: self.response.len(),
         }))
     }
