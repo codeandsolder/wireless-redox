@@ -150,12 +150,13 @@ fn recovery_roundtrip(broker: &kernel::sync::Arc<dfs_store::Broker>) -> Result {
         now,
     )
     .map_err(|_| EINVAL)?;
-    checkpoint_roundtrip(&journal, &mut rf.owner(), channel, now)
+    checkpoint_roundtrip(journal, broker, &mut rf.owner(), channel, now)
 }
 
 #[inline(never)]
 fn checkpoint_roundtrip(
-    journal: &dfs_store::Journal,
+    journal: dfs_store::Journal,
+    broker: &kernel::sync::Arc<dfs_store::Broker>,
     owner: &mut wireless_cfg80211::regulatory::Owner<'_, wireless_cfg80211::regulatory::Policy<'_>>,
     channel: wireless_ieee80211::channel::Channel,
     now: u64,
@@ -199,9 +200,80 @@ fn checkpoint_roundtrip(
         .release_after_drain(grant.ticket, None, dfs_store::monotonic_ms())
         .map_err(|_| EINVAL)?;
     let bytes = dfs_store::Journal::buffer(owner.dfs_checkpoint_capacity())?;
-    journal
-        .begin(owner, journal.clock(), bytes)?
-        .write()
-        .complete(owner)?;
+    let pending = journal.begin(owner, journal.clock(), bytes)?;
+    let key = RadioKey([3; 16]);
+    check_exclusive(broker, key, channel)?;
+    drop(journal);
+    check_exclusive(broker, key, channel)?;
+    let complete = pending.write();
+    check_exclusive(broker, key, channel)?;
+    complete.complete(owner)?;
+    // The final snapshot has retired and the original journal is gone.
+    let (_journal, _) = dfs_store::Journal::recover(
+        broker.clone(),
+        key,
+        core::num::NonZeroU64::MIN,
+        [wireless_cfg80211::regulatory::DfsSlot::empty(); 1],
+        &[channel],
+        1_800_000,
+    )?;
+    pr_info!("DFS STORE EXCLUSIVE JOURNAL PASS\n");
+    Ok(())
+}
+
+fn check_exclusive(
+    broker: &kernel::sync::Arc<dfs_store::Broker>,
+    key: RadioKey,
+    channel: wireless_ieee80211::channel::Channel,
+) -> Result {
+    use core::num::NonZeroU64;
+    use wireless_cfg80211::regulatory::DfsSlot;
+    for (key, radio) in [
+        (key, NonZeroU64::new(2).ok_or(EINVAL)?),
+        (RadioKey([4; 16]), NonZeroU64::MIN),
+    ] {
+        match dfs_store::Journal::recover(
+            broker.clone(),
+            key,
+            radio,
+            [DfsSlot::empty(); 1],
+            &[channel],
+            1_800_000,
+        ) {
+            Err(EBUSY) => (),
+            _ => return Err(EINVAL),
+        }
+    }
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn wireless_redox_dfs_test_concurrent(index: u32) -> i32 {
+    concurrent(index).map_or_else(|e| e.to_errno(), |()| 0)
+}
+
+fn concurrent(index: u32) -> Result {
+    use core::num::NonZeroU64;
+    use wireless_cfg80211::regulatory::{DfsSlot, DfsState};
+    use wireless_ieee80211::channel::{Band, Channel};
+    let index = u8::try_from(index).map_err(|_| EINVAL)?;
+    if !(5..=6).contains(&index) {
+        return Err(EINVAL);
+    }
+    let broker = dfs_store::current_broker()?;
+    let channel = Channel::from_frequency_khz(Band::Ghz5, 5_260_000).ok_or(EINVAL)?;
+    let (_journal, history) = dfs_store::Journal::recover(
+        broker,
+        RadioKey([index; 16]),
+        NonZeroU64::new(u64::from(index)).ok_or(EINVAL)?,
+        [DfsSlot::empty(); 1],
+        &[channel],
+        1_800_000,
+    )?;
+    if !matches!(history.dfs()[0].state(), Some((c, DfsState::NonOccupancy { .. })) if c == channel)
+    {
+        return Err(EINVAL);
+    }
+    pr_info!("DFS STORE CONCURRENT RECOVERY PASS {}\n", index);
     Ok(())
 }
