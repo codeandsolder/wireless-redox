@@ -3,6 +3,9 @@
 //! existing inventory, RF authority, and original firmware peer owners.
 //! No separate VDEV, peer, key, or beacon state machine is instantiated here.
 
+#[path = "wave7_control/management.rs"]
+pub(crate) mod management;
+
 use core::num::NonZeroU8;
 use kernel::prelude::*;
 use wireless_ath12k::{
