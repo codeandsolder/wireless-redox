@@ -3,7 +3,11 @@
 
 use core::num::NonZeroU64;
 
+mod persistence;
 mod retune;
+pub use persistence::{
+    ClockBounds, DfsCheckpoint, InstallationId, journal_installation, new_installation_journal,
+};
 mod storage;
 pub use retune::RetuneId;
 use storage::State;
@@ -29,7 +33,12 @@ pub enum DfsState {
         /// Absolute pre-CAC expiry.
         until_ms: u64,
     },
-    /// Radar observed; no TX or CAC before this time.
+    /// ETSI CAC credit remains valid at the same installation until radar.
+    AvailableIndefinitely {
+        /// Qualified duration of continuous observation in milliseconds.
+        observed_ms: u32,
+    },
+    /// Radar observed; no TX before this time. Receive-only ETSI CAC may overlap NOP.
     NonOccupancy {
         /// Absolute NOP expiry.
         until_ms: u64,
@@ -44,6 +53,9 @@ pub enum DfsState {
 pub struct DfsSlot {
     channel: Option<Channel>,
     state: DfsState,
+    radar_ms: Option<u64>,
+    radar_utc_latest_ms: Option<u64>,
+    nop_utc_latest_ms: Option<u64>,
 }
 
 impl DfsSlot {
@@ -53,6 +65,9 @@ impl DfsSlot {
         Self {
             channel: None,
             state: DfsState::Usable,
+            radar_ms: None,
+            radar_utc_latest_ms: None,
+            nop_utc_latest_ms: None,
         }
     }
 
@@ -180,6 +195,7 @@ struct Record {
     monitor_started_ms: Option<u64>,
     revoked: bool,
     nop_ms: u64,
+    durable_exposure: bool,
 }
 
 impl Record {
@@ -192,6 +208,14 @@ impl Record {
             channel: self.grant.request.channel,
             mask: self.dfs_mask,
         }
+    }
+
+    const fn needs_exposure(&self) -> bool {
+        self.dfs_mask != 0
+            && matches!(
+                self.grant.request.operation,
+                Operation::Cac(_) | Operation::Initiate(_)
+            )
     }
 
     const fn monitoring(&self) -> bool {
@@ -386,6 +410,11 @@ impl<P: PolicyProvider> Owner<'_, P> {
         Ok(match state {
             _ if self.is_monitored(channel) => DfsState::Monitoring,
             DfsState::Available { until_ms } if until_ms > now => state,
+            DfsState::AvailableIndefinitely { .. }
+                if self.state.policy.policy().dfs_region == DfsRegion::Etsi =>
+            {
+                state
+            }
             _ => DfsState::Usable,
         })
     }
@@ -448,7 +477,8 @@ impl<P: PolicyProvider> Owner<'_, P> {
         Ok(())
     }
 
-    fn check_dfs(&self, request: Request, dfs_mask: u16) -> Result<(), Error> {
+    fn check_dfs(&self, request: Request, resolved: Resolved) -> Result<(), Error> {
+        let dfs_mask = resolved.dfs_mask;
         let initiating = matches!(request.operation, Operation::Initiate(_));
         let cac = matches!(request.operation, Operation::Cac(_));
         if cac && dfs_mask == 0 {
@@ -462,13 +492,22 @@ impl<P: PolicyProvider> Owner<'_, P> {
                 Channel::from_frequency_khz(request.channel.primary().band, sub.center_khz)
                     .ok_or(Error::Geometry)?;
             let slot = self.dfs_slot(channel)?;
-            if self.nop_until(channel).is_some() {
+            if self.nop_until(channel).is_some()
+                && !(cac && resolved.admission.dfs_region == DfsRegion::Etsi)
+            {
                 return Err(Error::Dfs);
             }
             if initiating
                 && dfs_mask & (1 << i) != 0
-                && !matches!(slot.state, DfsState::Available { until_ms } if until_ms > self.state.identity.now)
-                && !self.is_monitored(channel)
+                && !match slot.state {
+                    DfsState::Available { until_ms } => until_ms > self.state.identity.now,
+                    DfsState::AvailableIndefinitely { observed_ms } => {
+                        resolved.admission.dfs_region == DfsRegion::Etsi
+                            && observed_ms >= resolved.admission.cac_ms
+                    }
+                    _ => false,
+                }
+                && !(resolved.admission.dfs_region != DfsRegion::Etsi && self.is_monitored(channel))
             {
                 return Err(Error::Dfs);
             }
@@ -490,7 +529,7 @@ impl<P: PolicyProvider> Owner<'_, P> {
         }
         let policy = self.state.policy.policy();
         let resolved = policy.resolve(request, now)?;
-        self.check_dfs(request, resolved.dfs_mask)?;
+        self.check_dfs(request, resolved)?;
         Ok(resolved)
     }
 
@@ -558,7 +597,16 @@ impl<P: PolicyProvider> Owner<'_, P> {
             monitor_started_ms: None,
             revoked: false,
             nop_ms,
+            durable_exposure: false,
         });
+        if resolved.dfs_mask != 0
+            && matches!(
+                request.operation,
+                Operation::Cac(_) | Operation::Initiate(_)
+            )
+        {
+            self.state.persistence_dirty = true;
+        }
         Ok(grant)
     }
 
@@ -571,6 +619,9 @@ impl<P: PolicyProvider> Owner<'_, P> {
         let record = self.record(ticket)?;
         if !self.admissible(record, now) {
             return Err(Error::Stale);
+        }
+        if record.needs_exposure() && !record.durable_exposure {
+            return Err(Error::Dfs);
         }
         if transmit {
             if !record.grant.request.operation.transmitting() {
@@ -602,7 +653,16 @@ impl<P: PolicyProvider> Owner<'_, P> {
         {
             return Err(Error::Dfs);
         }
-        self.check_dfs(record.grant.request, record.dfs_mask)?;
+        if !record.durable_exposure {
+            return Err(Error::Dfs);
+        }
+        self.check_dfs(
+            record.grant.request,
+            Resolved {
+                admission: record.grant.admission,
+                dfs_mask: record.dfs_mask,
+            },
+        )?;
         self.record_mut(ticket)?.monitor_started_ms = Some(now);
         Ok(())
     }
@@ -617,6 +677,9 @@ impl<P: PolicyProvider> Owner<'_, P> {
         let record = self.record(ticket)?;
         if !self.admissible(record, now) || record.cac != CacState::Reserved {
             return Err(Error::Stale);
+        }
+        if !record.durable_exposure {
+            return Err(Error::Dfs);
         }
         let record = self.record_mut(ticket)?;
         if now
@@ -654,10 +717,37 @@ impl<P: PolicyProvider> Owner<'_, P> {
             return if success { Err(Error::Dfs) } else { Ok(()) };
         }
         let coverage = record.coverage();
-        let until_ms = now.saturating_add(self.state.policy.policy().pre_cac_ms);
-        for channel in coverage.channels() {
-            self.dfs_slot_mut(channel)?.state = DfsState::Available { until_ms };
+        if record.grant.request.channel.subchannels().any(|sub| {
+            Channel::from_frequency_khz(record.grant.request.channel.primary().band, sub.center_khz)
+                .is_some_and(|channel| self.nop_until(channel).is_some())
+        }) {
+            // Only a detector that remains continuously active may later
+            // complete the same observation at the end of NOP.
+            if outcome == CacOutcome::Complete {
+                self.record_mut(ticket)?.revoked = true;
+            }
+            return Err(Error::Dfs);
         }
+        let credit = if record.grant.admission.dfs_region == DfsRegion::Etsi {
+            DfsState::AvailableIndefinitely {
+                observed_ms: u32::try_from(now - started).unwrap_or(u32::MAX),
+            }
+        } else {
+            DfsState::Available {
+                until_ms: now.saturating_add(self.state.policy.policy().pre_cac_ms),
+            }
+        };
+        for channel in coverage.channels() {
+            let slot = self.dfs_slot_mut(channel)?;
+            if !matches!((slot.state, credit), (DfsState::AvailableIndefinitely { observed_ms: old }, DfsState::AvailableIndefinitely { observed_ms: new }) if old > new)
+            {
+                slot.state = credit;
+            }
+            slot.radar_ms = None;
+            slot.radar_utc_latest_ms = None;
+            slot.nop_utc_latest_ms = None;
+        }
+        self.state.persistence_dirty = true;
         let record = self.record_mut(ticket)?;
         record.cac = CacState::Complete;
         record.monitor_started_ms = (outcome == CacOutcome::Continuous).then_some(started);
@@ -679,13 +769,24 @@ impl<P: PolicyProvider> Owner<'_, P> {
         {
             return Err(Error::Stale);
         }
-        let coverage = record.coverage();
-        if coverage.mask == 0 {
+        if record.dfs_mask == 0 {
             return Err(Error::Dfs);
         }
+        // The firmware event identifies the operating context, not a
+        // localized 20 MHz radar frequency. Exclude its occupied spectrum.
+        let coverage = Coverage {
+            channel: record.grant.context.channel,
+            mask: u16::MAX,
+        };
         let until_ms = now.saturating_add(record.nop_ms.max(self.state.policy.policy().nop_ms));
-        for channel in coverage.channels() {
-            let slot = self.dfs_slot_mut(channel)?;
+        for slot in &mut *self.dfs {
+            if !slot.channel.is_some_and(|channel| {
+                coverage
+                    .channels()
+                    .any(|observed| spectral_overlap(channel, observed))
+            }) {
+                continue;
+            }
             let old = match slot.state {
                 DfsState::NonOccupancy { until_ms } => until_ms,
                 _ => 0,
@@ -693,7 +794,11 @@ impl<P: PolicyProvider> Owner<'_, P> {
             slot.state = DfsState::NonOccupancy {
                 until_ms: until_ms.max(old),
             };
+            slot.radar_ms = Some(now);
+            slot.radar_utc_latest_ms = None;
+            slot.nop_utc_latest_ms = None;
         }
+        self.state.persistence_dirty = true;
         for active in self.grants.iter_mut().filter_map(|slot| slot.0.as_mut()) {
             if overlaps_dfs(active, coverage) {
                 active.revoked = true;
@@ -709,10 +814,6 @@ impl<P: PolicyProvider> Owner<'_, P> {
         self.advance(now)?;
         let record = self.record_mut(ticket)?;
         record.revoked = true;
-        let coverage = record.coverage();
-        if record.monitoring() {
-            self.finish_monitor(coverage, None)?;
-        }
         Ok(())
     }
 
@@ -723,7 +824,10 @@ impl<P: PolicyProvider> Owner<'_, P> {
                 continue;
             }
             let slot = self.dfs_slot_mut(channel)?;
-            if matches!(slot.state, DfsState::NonOccupancy { .. }) {
+            if matches!(
+                slot.state,
+                DfsState::NonOccupancy { .. } | DfsState::AvailableIndefinitely { .. }
+            ) {
                 continue;
             }
             slot.state = stopped_ms.map_or(DfsState::Usable, |stopped| DfsState::Available {
@@ -758,6 +862,9 @@ impl<P: PolicyProvider> Owner<'_, P> {
         let coverage = record.coverage();
         let monitoring = record.monitoring();
         let stopped = if record.live(now) { stopped_ms } else { None };
+        if record.needs_exposure() {
+            self.state.persistence_dirty = true;
+        }
         self.grants.get_mut(ticket.index).ok_or(Error::Stale)?.0 = None;
         if monitoring {
             self.finish_monitor(coverage, stopped)?;
@@ -798,7 +905,7 @@ impl<P: PolicyProvider> Owner<'_, P> {
         for slot in &mut *self.networks {
             slot.0 = None;
         }
-        clear_availability(self.dfs);
+        clear_timed_availability(self.dfs);
     }
 
     /// Close admission for this running authority. Retain radar history and
@@ -897,9 +1004,9 @@ fn overlaps_dfs(active: &Record, radar: Coverage) -> bool {
     })
 }
 
-fn clear_availability(slots: &mut [DfsSlot]) {
+fn clear_timed_availability(slots: &mut [DfsSlot]) {
     for slot in slots {
-        if !matches!(slot.state, DfsState::NonOccupancy { .. }) {
+        if matches!(slot.state, DfsState::Available { .. }) {
             slot.state = DfsState::Usable;
         }
     }
@@ -938,6 +1045,7 @@ fn ensure_dfs_slots(
         slot.channel.is_none_or(|channel| {
             !channels.iter().any(|entry| entry.channel == channel)
                 && !matches!(slot.state, DfsState::NonOccupancy { until_ms } if until_ms > now)
+                && !matches!(slot.state, DfsState::AvailableIndefinitely { .. })
                 && !grants
                     .iter()
                     .filter_map(|grant| grant.0.as_ref())
@@ -961,6 +1069,9 @@ fn ensure_dfs_slots(
             *slot = DfsSlot {
                 channel: Some(entry.channel),
                 state: DfsState::Usable,
+                radar_ms: None,
+                radar_utc_latest_ms: None,
+                nop_utc_latest_ms: None,
             };
         }
     }
