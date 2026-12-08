@@ -374,6 +374,25 @@ impl FineEstimate {
         }
     }
 
+    /// Reproduce the firmware's running signed average across estimator passes.
+    ///
+    /// The outer loop executes `(paths >> 2) + 1` times. Each intermediate
+    /// division truncates toward zero, so a single division of the sum
+    /// at the end is not equivalent. The path byte is the raw workspace
+    /// count, not a claim that those RF paths have been qualified.
+    #[must_use = "retain the averaged correction only for a complete pass sequence"]
+    pub fn average_passes(paths: u8, passes: &[Self]) -> Option<Self> {
+        if passes.len() != usize::from(paths >> 2) + 1 {
+            return None;
+        }
+        let mut average = 0_i32;
+        for (index, pass) in passes.iter().enumerate() {
+            let previous = i32::try_from(index).ok()?;
+            average = (previous * average + i32::from(pass.raw())) / (previous + 1);
+        }
+        Self::new(i16::try_from(average).ok()?)
+    }
+
     /// The original signed estimate.
     #[must_use = "preserve the unscaled signed estimator output"]
     pub const fn raw(self) -> i16 {
@@ -689,9 +708,21 @@ pub fn fine_should_continue(
     earliest_only: bool,
     energy: FineStageEnergy,
 ) -> Option<bool> {
-    let multiplier = *[8_u32, 11, 16, 22, 32].get(usize::from(mode))?;
     let spread = fine_prior_spread(candidates)?;
-    if candidates.len() == 16 {
+    fine_continuation(candidates.len(), mode, earliest_only, energy, spread)
+}
+
+const FINE_THRESHOLD_MULTIPLIERS: [u32; 5] = [8, 11, 16, 22, 32];
+
+fn fine_continuation(
+    count: usize,
+    mode: u8,
+    earliest_only: bool,
+    energy: FineStageEnergy,
+    spread: u32,
+) -> Option<bool> {
+    let multiplier = *FINE_THRESHOLD_MULTIPLIERS.get(usize::from(mode))?;
+    if count == 16 {
         return Some(false);
     }
     let minimum = if earliest_only {
@@ -707,6 +738,176 @@ pub fn fine_should_continue(
         .wrapping_sub(energy.previous)
         .wrapping_mul(multiplier);
     Some(energy.remaining <= limit && spread <= 256)
+}
+
+// e0061be8: original DLM multiplier and shift entries at 6, 8 and 9.
+const fn fine_stage_threshold(initial: u32, stage: usize, earliest_only: bool) -> u32 {
+    if earliest_only {
+        initial >> 5
+    } else if stage <= 2 {
+        initial >> 4
+    } else {
+        initial.wrapping_mul(5) >> 7
+    }
+}
+
+// e0061816: signed 13-bit mantissa, signed six-bit exponent plus one.
+// The product is signed and the hardware routine saturates to 28 bits.
+fn fine_residual_strength(word: u32, gain: u32) -> Option<u32> {
+    let mantissa = i32::from_ne_bytes(((word & 0x1fff) << 19).to_ne_bytes()) >> 19;
+    let exponent = i32::from_ne_bytes(((word & 0x7e000) << 13).to_ne_bytes()) >> 26;
+    let shift = exponent + 1;
+    let product = i64::from(mantissa) * i64::from(gain);
+    let value = if shift >= 0 {
+        product << shift
+    } else {
+        product >> -shift
+    };
+    u32::try_from(value.clamp(0, 0x0fff_ffff)).ok()
+}
+
+/// One completed arithmetic stage of the August fine estimator.
+///
+/// This carries internal diagnostics, not calibrated range or a hardware
+/// ownership receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FineStageResult {
+    /// Selected signed intermediate delay.
+    pub selected: i16,
+    /// Recovered phase-distribution score.
+    pub distribution: i32,
+    /// Power-weighted spread of the prior candidate prefix.
+    pub spread: u32,
+    /// Recovered stage strength.
+    pub strength: u32,
+    /// Threshold, remaining and prior-stage strength.
+    pub energy: FineStageEnergy,
+    /// Sticky earliest-only state after the current distribution.
+    pub earliest_only: bool,
+    /// Whether a new hardware measurement stage is required.
+    pub continue_search: bool,
+}
+
+/// Arithmetic state of one fine-estimator pass, independent of hardware IO.
+///
+/// A caller must supply the entire freshly measured candidate prefix at
+/// each stage, not append a new candidate to old power/sample data. The
+/// firmware rereads all candidates after each engine iteration. Construct
+/// a new search for every pass and retain hardware ownership separately.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FineSearch {
+    mode: u8,
+    initial: u32,
+    gain: u32,
+    previous: u32,
+    stages: usize,
+    earliest_only: bool,
+    completed: Option<i16>,
+}
+
+impl FineSearch {
+    /// Start a pass using the raw 0x830a5e6c initial-power register and
+    /// 0x830a5e18 gain register (band-relative offsets). The firmware reads
+    /// the low 30 and low 10 bits respectively.
+    ///
+    /// Only the five modes with defined continuation coefficients are
+    /// accepted. Mode is workspace +0x10d, not a public bandwidth enum.
+    #[must_use = "start a new arithmetic search for each owned hardware pass"]
+    pub fn from_registers(mode: u8, initial_word: u32, gain_word: u32) -> Option<Self> {
+        FINE_THRESHOLD_MULTIPLIERS.get(usize::from(mode))?;
+        Some(Self {
+            mode,
+            initial: initial_word & 0x3fff_ffff,
+            gain: gain_word & 0x3ff,
+            previous: 0,
+            stages: 0,
+            earliest_only: false,
+            completed: None,
+        })
+    }
+
+    const fn accepts(self, count: usize) -> bool {
+        self.completed.is_none() && self.stages < 16 && count == self.stages + 1
+    }
+
+    /// Apply delay selection and evaluate a newly collected candidate prefix.
+    ///
+    /// From stage one onward, the packed residual-power word is the raw
+    /// first word of the 0x830a5e9c bank. Stage zero instead uses the first
+    /// candidate's complex-sample power, so the residual word is ignored.
+    /// No state is changed if the stage is out of order or the pass is done.
+    #[must_use = "follow the completed stage's continuation decision"]
+    pub fn advance(
+        &mut self,
+        candidates: &[FineDelayCandidate],
+        residual_word: u32,
+    ) -> Option<FineStageResult> {
+        if !self.accepts(candidates.len()) {
+            return None;
+        }
+        let selected = select_fine_delay(candidates, self.mode, self.earliest_only)?;
+        let mut storage = [FineDelayCandidate { delay: 0, power: 0 }; 16];
+        let prefix = storage.get_mut(..candidates.len())?;
+        prefix.copy_from_slice(candidates);
+        prefix.last_mut()?.delay = selected;
+        self.advance_selected(prefix, residual_word)
+    }
+
+    /// Replay the continuation decision from a captured *post-selection*
+    /// firmware workspace. The last delay must already contain the selected
+    /// value, as written by the firmware. This entry point cannot establish
+    /// the freshness, ownership or correctness of delay selection itself.
+    #[must_use = "keep diagnostic replay distinct from hardware ownership"]
+    pub fn advance_selected(
+        &mut self,
+        candidates: &[FineDelayCandidate],
+        residual_word: u32,
+    ) -> Option<FineStageResult> {
+        if !self.accepts(candidates.len()) {
+            return None;
+        }
+        let selected = candidates.last()?.delay;
+        let threshold = fine_stage_threshold(self.initial, self.stages, self.earliest_only);
+        let strength = if self.stages == 0 {
+            // Gain is ten bits; even the full u32 power domain fits after shift.
+            u32::try_from((u64::from(candidates.first()?.power) * u64::from(self.gain)) >> 11)
+                .ok()?
+        } else {
+            fine_residual_strength(residual_word, self.gain)?
+        };
+        let energy = FineStageEnergy {
+            threshold,
+            remaining: self.initial.wrapping_sub(strength),
+            previous: self.previous,
+        };
+        let distribution = fine_phase_distribution(candidates, selected, self.mode)?;
+        let earliest_only = self.earliest_only || distribution > 0;
+        let spread = fine_prior_spread(candidates)?;
+        let continue_search =
+            fine_continuation(candidates.len(), self.mode, earliest_only, energy, spread)?;
+        self.previous = strength;
+        self.earliest_only = earliest_only;
+        self.stages += 1;
+        if !continue_search {
+            self.completed = Some(selected);
+        }
+        Some(FineStageResult {
+            selected,
+            distribution,
+            spread,
+            strength,
+            energy,
+            earliest_only,
+            continue_search,
+        })
+    }
+
+    /// A signed 14-bit estimate is available only after the stage search
+    /// terminates. An out-of-domain intermediate is not a correction.
+    #[must_use = "do not scale an incomplete or out-of-domain estimate"]
+    pub fn estimate(self) -> Option<FineEstimate> {
+        FineEstimate::new(self.completed?)
+    }
 }
 
 /// Retained timing correction inputs from the hardware result workspace.

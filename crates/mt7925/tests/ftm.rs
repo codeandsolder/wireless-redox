@@ -1318,3 +1318,67 @@ fn fine_convergence_matches_lifted_firmware_execution() {
         );
     }
 }
+
+#[test]
+fn captured_stage_progression_matches_stock_firmware() -> Result<(), String> {
+    use wireless_mt7925::ftm::{FineDelayCandidate, FineEstimate, FineSearch};
+
+    let mut search = FineSearch::from_registers(0, 0, 0).ok_or("mode zero")?;
+    let mut selector = 255;
+    for case in fine_vectors::CAPTURED_STAGES {
+        if selector != case.selector {
+            search = FineSearch::from_registers(0, case.initial, case.gain).ok_or("mode zero")?;
+            selector = case.selector;
+        }
+        let candidates: Vec<_> = case
+            .candidates
+            .iter()
+            .map(|&(delay, power)| FineDelayCandidate { delay, power })
+            .collect();
+        assert_eq!(case.stage + 1, candidates.len());
+        assert_eq!(search.estimate(), None);
+        let before = search;
+        assert_eq!(search.advance_selected(&[], case.residual), None);
+        assert_eq!(search, before);
+        assert_eq!(
+            search.advance_selected(&candidates, case.residual),
+            Some(case.expected),
+            "selector {selector}, stage {}",
+            case.stage
+        );
+        if case.expected.continue_search {
+            assert_eq!(search.estimate(), None);
+        } else {
+            assert_eq!(search.estimate(), FineEstimate::new(case.expected.selected));
+            let finished = search;
+            assert_eq!(search.advance_selected(&candidates, case.residual), None);
+            assert_eq!(search, finished);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fine_pass_average_uses_firmware_running_rounding() -> Result<(), String> {
+    use wireless_mt7925::ftm::FineEstimate;
+    let one = FineEstimate::new(1).ok_or("one")?;
+    let two = FineEstimate::new(2).ok_or("two")?;
+    let negative_one = FineEstimate::new(-1).ok_or("negative one")?;
+    let negative_two = FineEstimate::new(-2).ok_or("negative two")?;
+    assert_eq!(FineEstimate::average_passes(2, &[two]), Some(two));
+    assert_eq!(
+        FineEstimate::average_passes(8, &[FineEstimate::ZERO, one, two]),
+        Some(FineEstimate::ZERO)
+    );
+    assert_eq!(
+        FineEstimate::average_passes(11, &[FineEstimate::ZERO, negative_one, negative_two]),
+        Some(FineEstimate::ZERO)
+    );
+    assert_eq!(
+        FineEstimate::average_passes(4, &[negative_two, one]),
+        Some(FineEstimate::ZERO)
+    );
+    assert_eq!(FineEstimate::average_passes(8, &[one, two]), None);
+    assert_eq!(FineEstimate::average_passes(255, &[two; 64]), Some(two));
+    Ok(())
+}
