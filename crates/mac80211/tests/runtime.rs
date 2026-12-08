@@ -1210,6 +1210,7 @@ mod mixed_role {
                             .is_err()
                     );
                 }
+                Source::Group(_) => return Err("unexpected group packet".into()),
             }
             assert_eq!(radio.pending_us(), 0);
         }

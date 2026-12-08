@@ -250,11 +250,88 @@ impl<K: KeyAuthority, C: Borrow<Grant>, T> ApLink<'_, K, C, T> {
     }
 }
 
+/// AP interface-owned group traffic uses the actual self peer and
+/// original local GTK table, never an associated unicast peer.
+pub(crate) struct GroupLink<'a, C, T> {
+    pub(crate) shared:
+        mac::group::Link<'a, wireless_mac80211::rx_security::Keys<super::crypto::Key>, C, T>,
+    pub(crate) binding: ap::Binding,
+    pub(crate) vdev: data_vdev::Binding,
+    pub(crate) peer: &'a data_peer::Owner,
+}
+
+impl<C: Borrow<Grant>, T> GroupLink<'_, C, T> {
+    fn identity(
+        &self,
+        route: mac::Route<mac::GroupSource>,
+    ) -> core::result::Result<Single, Failure> {
+        let peer = self.peer.group_tx_identity(self.vdev)?;
+        let source = self.shared.group.source();
+        if self.vdev.role() != Role::Ap
+            || self.vdev.link() != self.binding.inventory()
+            || self.binding.native() != self.shared.ap.identity()
+            || self.shared.group.route() != Some(route)
+            || source.link != self.binding.native()
+            || source.peer != peer.station().generation()
+            || source.key_link != peer.link().generation()
+            || route.link().is_some()
+        {
+            return Err(dispatch::Error::STALE.into());
+        }
+        Ok(peer)
+    }
+
+    fn grant<I: ProfileSource, R: PolicyProvider>(
+        &self,
+        authorities: &mut Authorities<'_, '_, '_, I, R>,
+    ) -> core::result::Result<Grant, Failure> {
+        self.vdev.validate(authorities.registry)?;
+        Ok(*self.binding.validate(
+            authorities.registry,
+            authorities.rf,
+            self.shared.ap,
+            authorities.clock.0,
+        )?)
+    }
+
+    fn metadata(
+        &self,
+        publication: mac::Publication<mac::Source>,
+    ) -> core::result::Result<TxMode, Failure> {
+        let keys = self.shared.keys;
+        if keys.software_tx() || !keys.available() || keys.receive_only() {
+            return Err(dispatch::Error::PERMISSION.into());
+        }
+        // Ethernet encapsulation has no per-packet GTK index. The pinned
+        // original programs the self peer's multicast key through WMI.
+        // Do not guess firmware selection while multiple GTKs are installed.
+        let mut live = (0..4).filter_map(|index| keys.epoch(index));
+        let first = live.next();
+        match publication.protection() {
+            Protection::Clear if first.is_none() => (),
+            Protection::Hardware(epoch) if first == Some(epoch) && live.next().is_none() => (),
+            _ => return Err(dispatch::Error::UNSUPPORTED.into()),
+        }
+        if publication.route().traffic() != Traffic::NonQos
+            || publication.sequence() != SequenceAssignment::Other
+            || publication.aggregation() != TxDisposition::Legacy
+        {
+            return Err(dispatch::Error::UNSUPPORTED.into());
+        }
+        Ok(TxMode::Ethernet(tx_bank::Packet {
+            tid: 0,
+            checksums: Checksums::default(),
+            raw_encryption: None,
+        }))
+    }
+}
+
 /// A selected original peer may belong to either role. No conversion to
 /// a synthetic station connection, second scheduler, or physical FIFO.
 pub(crate) enum Link<'a, S, A, C, T> {
     Station(StationLink<'a, S>),
     Ap(ApLink<'a, A, C, T>),
+    Group(GroupLink<'a, C, T>),
 }
 
 enum Publication {
@@ -264,6 +341,11 @@ enum Publication {
         grant: Grant,
         mac: mac::Publication<mac::ApSource>,
     },
+    Group {
+        binding: ap::Binding,
+        grant: Grant,
+        mac: mac::Publication<mac::GroupSource>,
+    },
 }
 
 impl Publication {
@@ -271,6 +353,7 @@ impl Publication {
         match self {
             Self::Station(publication) => publication.mac().erase(),
             Self::Ap { mac, .. } => mac.erase(),
+            Self::Group { mac, .. } => mac.erase(),
         }
     }
 }
@@ -280,13 +363,14 @@ impl<S: KeyAuthority, A: KeyAuthority, C: Borrow<Grant>, T> Link<'_, S, A, C, T>
         match self {
             Self::Station(link) => link.vdev,
             Self::Ap(link) => link.vdev,
+            Self::Group(link) => link.vdev,
         }
     }
 
     fn kind(&self) -> Kind {
         match self {
             Self::Station(_) => Kind::Station,
-            Self::Ap(_) => Kind::Ap,
+            Self::Ap(_) | Self::Group(_) => Kind::Ap,
         }
     }
 
@@ -294,6 +378,7 @@ impl<S: KeyAuthority, A: KeyAuthority, C: Borrow<Grant>, T> Link<'_, S, A, C, T>
         match self {
             Self::Station(link) => link.identity(route.station()?),
             Self::Ap(link) => link.identity(route.ap()?),
+            Self::Group(link) => link.identity(route.group()?),
         }
     }
 
@@ -316,6 +401,7 @@ impl<S: KeyAuthority, A: KeyAuthority, C: Borrow<Grant>, T> Link<'_, S, A, C, T>
                 link.raw_sequence,
                 publication,
             ),
+            Self::Group(link) => link.metadata(publication),
         }
     }
 
@@ -344,6 +430,16 @@ impl<S: KeyAuthority, A: KeyAuthority, C: Borrow<Grant>, T> Link<'_, S, A, C, T>
                         .map_err(station::mac_error)?,
                 ))
             }
+            Self::Group(link) => {
+                self.identity(authorities.radio.selected_route(queue)?)?;
+                link.grant(authorities)?;
+                Ok(Pending::new(
+                    authorities
+                        .radio
+                        .reserve_group(&link.shared, queue, estimate)
+                        .map_err(station::mac_error)?,
+                ))
+            }
         }
     }
 
@@ -366,6 +462,18 @@ impl<S: KeyAuthority, A: KeyAuthority, C: Borrow<Grant>, T> Link<'_, S, A, C, T>
                     .prepare_ap(&link.shared, reservation.ap()?)
                     .map_err(station::mac_error)?;
                 Ok(Publication::Ap {
+                    binding: link.binding,
+                    grant,
+                    mac,
+                })
+            }
+            Self::Group(link) => {
+                let grant = link.grant(authorities)?;
+                let mac = authorities
+                    .radio
+                    .prepare_group(&link.shared, reservation.group()?)
+                    .map_err(station::mac_error)?;
+                Ok(Publication::Group {
                     binding: link.binding,
                     grant,
                     mac,
@@ -402,6 +510,22 @@ impl<S: KeyAuthority, A: KeyAuthority, C: Borrow<Grant>, T> Link<'_, S, A, C, T>
                 authorities
                     .radio
                     .arm_ap_batch(core::slice::from_ref(mac), |item| item, |_| Ok(link.shared))
+                    .map_err(station::mac_error)?;
+            }
+            (
+                Self::Group(link),
+                Publication::Group {
+                    binding,
+                    grant,
+                    mac,
+                },
+            ) => {
+                if link.binding != *binding || !link.grant(authorities)?.extends(grant) {
+                    return Err(dispatch::Error::STALE.into());
+                }
+                authorities
+                    .radio
+                    .arm_group(&link.shared, *mac)
                     .map_err(station::mac_error)?;
             }
             _ => return Err(dispatch::Error::STALE.into()),

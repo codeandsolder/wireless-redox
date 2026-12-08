@@ -39,6 +39,7 @@ use storage::{Flight, FlightPhase, Identity, PacketState, PeerIdentity, RoundVis
 pub(crate) enum PeerAssociation {
     Station(crate::mlme::ConnectionId),
     Ap(crate::ap::lifecycle::Association),
+    Group(crate::ap::lifecycle::LinkIdentity),
 }
 
 /// One BA owner resides in its peer/TID, independent of link queues.
@@ -315,6 +316,27 @@ where
         )?;
         self.owners[id.0.index].sequences = sequences.map(sequence::State::from);
         Ok(id)
+    }
+
+    pub(crate) fn add_group(
+        &mut self,
+        lifetime: NonZeroU64,
+        link: crate::ap::lifecycle::LinkIdentity,
+    ) -> Result<OwnerId, Error> {
+        let association = PeerAssociation::Group(link);
+        if self.owners.iter().any(|slot| {
+            slot.peer
+                .is_some_and(|peer| peer.lifetime == lifetime || peer.association == association)
+        }) {
+            return Err(Error::Duplicate);
+        }
+        self.register_owner(
+            OwnerKind::Interface,
+            Some(PeerIdentity {
+                lifetime,
+                association,
+            }),
+        )
     }
 
     fn register_owner(

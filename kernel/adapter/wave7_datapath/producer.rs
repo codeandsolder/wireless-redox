@@ -25,6 +25,7 @@ use wireless_mac80211::{
 pub(crate) enum Queues<'a> {
     Station(&'a LinkQueues<wireless_core::Arena<Option<mac::Route>>>),
     Ap(&'a LinkQueues<wireless_core::Arena<Option<mac::Route<mac::ApSource>>>, mac::ApSource>),
+    Group,
 }
 
 /// Admit the original normalized Ethernet skb into the common scheduler.
@@ -84,6 +85,12 @@ pub(crate) fn enqueue<
                 )
                 .map_err(mac_error)?
                 .erase(),
+            (Link::Group(link), Queues::Group) => link
+                .shared
+                .group
+                .route()
+                .ok_or(dispatch::Error::STALE)?
+                .erase(),
             _ => return Err(dispatch::Error::STALE),
         };
         link.identity(route).map_err(Failure::dispatch)?;
@@ -131,6 +138,18 @@ pub(crate) fn enqueue<
                     HostSkb::header,
                     authorities.clock.1,
                 )
+                .map_err(Into::into)
+        }
+        Link::Group(link) => {
+            if let Err(failure) = link.grant(authorities) {
+                return Err(Rejected {
+                    reason: failure.dispatch(),
+                    packet,
+                });
+            }
+            authorities
+                .radio
+                .enqueue_group(&link.shared, packet, HostSkb::header, authorities.clock.1)
                 .map_err(Into::into)
         }
     }
@@ -314,6 +333,12 @@ pub(crate) fn enqueue_control<
                     },
                 )
                 .map_err(Rejected::from)?;
+        }
+        Link::Group(_) => {
+            return Err(Rejected {
+                reason: dispatch::Error::INVALID,
+                packet,
+            });
         }
     }
     if let Some(credit) = credit {

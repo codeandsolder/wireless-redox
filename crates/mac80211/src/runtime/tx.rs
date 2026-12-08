@@ -12,6 +12,7 @@ use wireless_ieee80211::msdu::EthernetHeader;
 
 pub mod ap;
 pub mod ba;
+pub mod group;
 pub mod key;
 pub mod queues;
 pub use crate::tx_scheduler::{SequenceAssignment, SequenceRange, SequenceSource};
@@ -465,6 +466,17 @@ pub struct ApSource {
     pub link: crate::ap::lifecycle::LinkIdentity,
 }
 
+/// Original AP multicast/broadcast source, not a remote association.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GroupSource {
+    /// Logical AP link incarnation.
+    pub link: crate::ap::lifecycle::LinkIdentity,
+    /// Original physical self peer incarnation.
+    pub peer: NonZeroU64,
+    /// Original physical self link incarnation.
+    pub key_link: NonZeroU64,
+}
+
 /// Role-qualified source of one queue in the common radio scheduler.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Source {
@@ -472,6 +484,8 @@ pub enum Source {
     Station(RxLink),
     /// AP association and link.
     Ap(ApSource),
+    /// AP interface-owned group traffic.
+    Group(GroupSource),
 }
 
 impl From<RxLink> for Source {
@@ -483,6 +497,12 @@ impl From<RxLink> for Source {
 impl From<ApSource> for Source {
     fn from(value: ApSource) -> Self {
         Self::Ap(value)
+    }
+}
+
+impl From<GroupSource> for Source {
+    fn from(value: GroupSource) -> Self {
+        Self::Group(value)
     }
 }
 
@@ -569,7 +589,7 @@ impl Route<Source> {
     pub const fn station(self) -> Result<Route, Error> {
         match self.source {
             Source::Station(source) => Ok(self.with_source(source)),
-            Source::Ap(_) => Err(Error::Stale),
+            Source::Ap(_) | Source::Group(_) => Err(Error::Stale),
         }
     }
 
@@ -580,7 +600,18 @@ impl Route<Source> {
     pub const fn ap(self) -> Result<Route<ApSource>, Error> {
         match self.source {
             Source::Ap(source) => Ok(self.with_source(source)),
-            Source::Station(_) => Err(Error::Stale),
+            Source::Station(_) | Source::Group(_) => Err(Error::Stale),
+        }
+    }
+
+    /// Recover the original interface group route.
+    ///
+    /// # Errors
+    /// The route belongs to a remote association.
+    pub const fn group(self) -> Result<Route<GroupSource>, Error> {
+        match self.source {
+            Source::Group(source) => Ok(self.with_source(source)),
+            Source::Station(_) | Source::Ap(_) => Err(Error::Stale),
         }
     }
 }
@@ -680,6 +711,18 @@ impl Reservation<Source> {
     pub fn ap(self) -> Result<Reservation<ApSource>, Error> {
         Ok(Reservation {
             route: self.route.ap()?,
+            intent: self.intent,
+            ticket: self.ticket,
+        })
+    }
+
+    /// Recover the original group reservation.
+    ///
+    /// # Errors
+    /// The reservation belongs to a remote association.
+    pub fn group(self) -> Result<Reservation<GroupSource>, Error> {
+        Ok(Reservation {
+            route: self.route.group()?,
             intent: self.intent,
             ticket: self.ticket,
         })
