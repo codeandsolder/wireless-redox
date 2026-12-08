@@ -219,9 +219,8 @@ mod linux {
         firmware: &UserPd,
     ) -> Result<observation::Observation> {
         validate_powered_member(owner, firmware)?;
-        firmware.verify_powered()?;
-        let observed = owner.with(|armed| armed.fixed_mapping()?.observe_ce())?;
-        firmware.verify_powered()?;
+        let observed =
+            firmware.with_powered(|| owner.with(|armed| armed.fixed_mapping()?.observe_ce()))?;
         if observed.boot() != owner.boot() || observed.chip() != owner.chip() {
             return Err(EINVAL);
         }
@@ -235,9 +234,8 @@ mod linux {
         firmware: &UserPd,
     ) -> Result<dp_hw::observation::Observation> {
         validate_powered_member(owner, firmware)?;
-        firmware.verify_powered()?;
-        let observed = owner.with(|armed| armed.fixed_mapping()?.observe_umac())?;
-        firmware.verify_powered()?;
+        let observed =
+            firmware.with_powered(|| owner.with(|armed| armed.fixed_mapping()?.observe_umac()))?;
         if observed.boot() != owner.boot() {
             return Err(EINVAL);
         }
@@ -282,10 +280,10 @@ mod linux {
             if off.identity().boot != self.owner.boot() || off.chip() != self.owner.chip() {
                 return Err(EINVAL);
             }
-            firmware.verify_powered()?;
-            self.owner
-                .with(|armed| armed.fixed_mapping()?.halt_ce_after_off(&mut self.session))?;
-            firmware.verify_powered()
+            firmware.with_powered(|| {
+                self.owner
+                    .with(|armed| armed.fixed_mapping()?.halt_ce_after_off(&mut self.session))
+            })
         }
     }
 
