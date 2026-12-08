@@ -11,13 +11,18 @@ contains exactly `wireless_ath12k_native separate\n`. The diagnostic
 package is not the physical module and must never install this marker.
 
 The external OpenWrt implementation is checkpointed at
-[3e2536500c746c0adc9d878007c652e16bedd60f](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/3e2536500c746c0adc9d878007c652e16bedd60f)
+[85be2c5a9b27f3b600b9d24724a7dadd2586aa58](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/85be2c5a9b27f3b600b9d24724a7dadd2586aa58)
 on `wave7-native-production-20261207-8e61`, based on OpenWrt main
 `3ab0d21f1369688c2728f5163740535be4250750`. It adds an opt-in
 `acer_wave7_native` image and production-only package, preserves stock
 and diagnostic selections, excludes the C stack, and checks assembled
 NAND/RAM FIT roots before image generation. Kconfig excludes the
 production package from stock and the diagnostic from production.
+The boot guard requires exactly one wiphy per original physical chip
+in separate mode. The entire native module namespace is exclusive,
+including future diagnostics; the image guard checks nested and
+compressed competing modules and the package verifier uses that same
+guard before its complete ELF module-closure audit.
 The native package requires QRTR SMD/MHI and CMAC. The latter is modular
 in the real 6.18.64 kernel; dynamic `cmac(aes)` allocation would otherwise
 fail despite a successful modpost. CCM/GCM and AES/ARC4 library support
@@ -62,6 +67,45 @@ runtime library closure and compiled VHT/HE/EHT/SAE queries in QEMU.
 Independent build receipts are required; byte equality alone does not
 prove independent rebuilds.
 
+## Physical stock preflight (2026-12-08)
+
+Two short, exclusive scheduler-managed Wave7 leases were acquired
+and released after read-only tests. No driver, firmware, network,
+flash or remoteproc state changed. The actual proposed boot helper
+ran against the physical board's live sysfs; it correctly selected
+the two original OF platform nodes and mapped their real phandles
+to the shared root and distinct UserPDs:
+
+| Physical identity | Observed node |
+| --- | --- |
+| IPQ5332 | /sys/devices/platform/soc@0/c000000.wifi |
+| QCN6432 | /sys/devices/platform/soc@0/soc@0:wifi |
+| Root remoteproc | d100000.remoteproc, remoteproc0 |
+| IPQ5332 UserPD | remoteproc-pd1, remoteproc1 |
+| QCN6432 UserPD | remoteproc-pd2, remoteproc2 |
+
+All three remoteprocs were running with the stock q6_fw0/1/2.mdt
+images under ath12k/IPQ5332/hw1.0. Both platforms were bound to
+ath12k_wifi7_ahb, and stock exposed one grouped wiphy under IPQ5332.
+The actual helper chose the immutable NAND /rom marker location
+despite multiple root= boot arguments, verified the marker was absent,
+and rejected stock autoload and both native readiness states.
+The physical stock OpenWrt revision is
+r0+39019-fd9d5b09c1-ap-dhcp-guard8, kernel 6.18.64 with APK ABI
+2c4167e3a7fc2f21704310674d4bd696; the existing Rust diagnostic
+kernel has ABI acea0c779303a41aeb9f3d5638d8f074. Matching release
+strings are therefore insufficient for an on-device package test.
+Use the exact new native image/kernel; never install a qualification
+APK into the stock kernel. Result:
+WAVE7_REAL_STOCK_IDENTITY_AND_EXCLUSION_PASS.
+This is physical stock identity/exclusion evidence, not native RF
+or native startup evidence.
+A third short lease for live firmware hash comparison was released
+without reading any hashes: the Wave7 management endpoint subsequently
+offered only the ssh-rsa host-key algorithm, unlike the earlier OpenWrt
+session. Confirm the current boot/management identity with the hardware
+owner before another physical operation; no SSH configuration was changed.
+
 ## Focused regression receipt
 
 On 2026-12-07/08, the worker used actual OpenWrt Kconfig output and the
@@ -77,7 +121,8 @@ the real apk-tools 3.0.5 and libc/libgcc1 APKs. The diagnostic source
 archive was independently compared to its pinned Git tree and file modes.
 The real prepared kernel's CMAC module exports the crypto-cmac alias.
 
-The wireless-side focused gate exercises 72 cases:
+The wireless-side focused gate exercises 78 cases (all passed on
+2026-12-08; the eight real Kconfig scenarios passed again):
 
 ```sh
 shellcheck -x scripts/tests/wave7-production-package.sh \
