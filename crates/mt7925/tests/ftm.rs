@@ -631,6 +631,8 @@ fn coarse_reconstruction_preserves_sign_ambiguity_wrap_and_path_gates() {
         alternate: 0x1234,
         fraction: 2,
         fine: 7,
+        last_fine_estimate: 0,
+        fine_paths: 0,
         table_state: 0,
         table_bias: 123,
     };
@@ -842,7 +844,7 @@ fn raw_timing_report_rejects_bad_packet_geometry() {
 #[test]
 fn latched_phy_and_raw_report_reconstruct_pre_correction_intervals() -> Result<(), String> {
     use wireless_ieee80211::scatter::Span;
-    use wireless_mt7925::ftm::{PhyTimingInput, TimingReport};
+    use wireless_mt7925::ftm::{PhyTimingInput, TimingReport, fine::FineEstimate};
 
     // First two successive hardware reports and their latched register
     // captures from h0aoGA. The external dialog feedback is 139778992
@@ -910,7 +912,7 @@ fn latched_phy_and_raw_report_reconstruct_pre_correction_intervals() -> Result<(
         assert_eq!(phy.fraction_bits(), fraction);
         assert_eq!(phy.width_shift(), 0);
         assert_eq!(report.input().first_before_table(), a);
-        assert_eq!(phy.second_before_fine_and_table(), Some(b));
+        assert_eq!(phy.second_before_table(FineEstimate::ZERO), Some(b));
         assert_eq!((a - b) * 250, interval);
     }
     Ok(())
@@ -918,7 +920,7 @@ fn latched_phy_and_raw_report_reconstruct_pre_correction_intervals() -> Result<(
 
 #[test]
 fn phy_coarse_wrap_preserves_signed_fraction_and_format_boundary() {
-    use wireless_mt7925::ftm::PhyTimingInput;
+    use wireless_mt7925::ftm::{PhyTimingInput, fine::FineEstimate};
 
     let mut phy = PhyTimingInput {
         words: [0; 7],
@@ -927,16 +929,19 @@ fn phy_coarse_wrap_preserves_signed_fraction_and_format_boundary() {
     // -1 at the original 11-bit sign boundary, 50 ticks at width shift 2.
     phy.words[2] = 0x7ff00;
     phy.words[4] = 1536;
-    assert_eq!(phy.second_before_fine_and_table(), Some((1_u64 << 48) - 50));
+    assert_eq!(
+        phy.second_before_table(FineEstimate::ZERO),
+        Some((1_u64 << 48) - 50)
+    );
     // Full high counter word is retained; not a 32-bit timestamp.
     phy.words[5] = 1;
     assert_eq!(phy.coarse(), (1_u64 << 32) + 1536);
     assert_eq!(
-        phy.second_before_fine_and_table(),
+        phy.second_before_table(FineEstimate::ZERO),
         Some((1_u64 << 32) * 25 - 50)
     );
     phy.words[3] = 1 << 22;
-    assert_eq!(phy.second_before_fine_and_table(), None);
+    assert_eq!(phy.second_before_table(FineEstimate::ZERO), None);
 }
 
 #[test]
@@ -1042,5 +1047,411 @@ fn captured_timing_report_sequence_skips_zero_and_distinguishes_retries() -> Res
     unqualified[4] = 0;
     let timing = TimingReport::parse(Span::linear(&unqualified)).map_err(|e| format!("{e:?}"))?;
     assert_eq!(timing.input().rx_vector_candidate(), None);
+    Ok(())
+}
+
+#[test]
+fn captured_single_pass_fine_estimates_reproduce_scaled_and_stored_timestamps() -> Result<(), String>
+{
+    use wireless_mt7925::ftm::fine::FineEstimate;
+
+    // Seven newly completed stock firmware results, repeated unchanged
+    // across adjacent capture records. Exact raw estimates at +0xd0,
+    // scaled magnitudes at +0xd2, and stored second-lane timestamp.
+    // 3TJIIS, n1xbwj, lKQ4c8, I5jTjs; hashes and selectors in #375.
+    for (coarse, fraction, raw, scaled, stored, status) in [
+        (1_394_682_u32, 68_u16, 910_i16, 710_i16, 34_842_960_u32, 0),
+        (9_946_528, 74, 824, 643, 248_640_243, 0),
+        (1_052_146, 49, 1035, 808, 26_275_858, 0),
+        (11_986_360, 82, 1018, 795, 299_637_795, 16),
+        (700_924, 42, 876, 684, 17_493_784, 0),
+        (1_534_942, 78, 890, 695, 38_351_445, 16),
+        (11_701_724, 57, 898, 701, 292_516_801, 16),
+    ] {
+        let mut ram = active_capture();
+        ram[0x5da9c] = 0;
+        ram[0x5daa0] = 0;
+        ram[0x5daa8] = status;
+        ram[0x5daaa..0x5daac].copy_from_slice(&fraction.to_le_bytes());
+        ram[0x5dac0..0x5dac4].copy_from_slice(&coarse.to_le_bytes());
+        ram[0x5dac4..0x5dac6].fill(0);
+        ram[0x5da64..0x5da66].copy_from_slice(&raw.to_le_bytes());
+        ram[0x5da66..0x5da68].copy_from_slice(&scaled.to_le_bytes());
+        ram[0x5db00] = 2;
+        ram[0x5dad0..0x5dad4].copy_from_slice(&stored.to_le_bytes());
+        ram[0x5dad4..0x5dad6].fill(0);
+        ram[0x300a1] = 0;
+        let snap = Snapshot::decode(&ram).map_err(|e| format!("{e:?}"))?;
+        let correction = snap.workspace.correction;
+        let estimate = correction.single_pass_fine().ok_or("missing estimate")?;
+        assert_eq!(estimate.raw(), raw);
+        assert_eq!(estimate.scaled_ticks(), i64::from(scaled));
+        // Recreate the independently recovered raw PHY register geometry
+        // using the observed positive fractional input for these records.
+        // Expected second value is the actual firmware stored result.
+        let phy = wireless_mt7925::ftm::PhyTimingInput {
+            words: [0, 0, u32::from(fraction) << 8, 0, coarse, 0, 0],
+            width_config: 0,
+        };
+        assert_eq!(phy.second_before_table(estimate), Some(u64::from(stored)));
+        assert_eq!(snap.workspace.pair.second, u64::from(stored));
+        assert_eq!(snap.workspace.status, status);
+        assert_eq!(
+            wireless_mt7925::ftm::WorkspaceCorrection {
+                fine_paths: 4,
+                ..correction
+            }
+            .single_pass_fine(),
+            None
+        );
+        assert_eq!(
+            wireless_mt7925::ftm::WorkspaceCorrection {
+                fine: scaled + 1,
+                ..correction
+            }
+            .single_pass_fine(),
+            None
+        );
+    }
+    assert_eq!(FineEstimate::new(-8193), None);
+    assert_eq!(FineEstimate::new(8192), None);
+    Ok(())
+}
+
+#[test]
+fn signed_fine_scaling_and_counter_wrap() -> Result<(), String> {
+    use wireless_mt7925::ftm::{PhyTimingInput, fine::FineEstimate};
+    let negative = FineEstimate::new(-65).ok_or("negative estimate")?;
+    let positive = FineEstimate::new(65).ok_or("positive estimate")?;
+    assert_eq!(negative.scaled_ticks(), -50);
+    assert_eq!(positive.scaled_ticks(), 50);
+    assert_eq!(
+        FineEstimate::new(-1).map(FineEstimate::scaled_ticks),
+        Some(0)
+    );
+    assert_eq!(
+        FineEstimate::new(-8192).map(FineEstimate::scaled_ticks),
+        Some(-6400)
+    );
+    assert_eq!(
+        FineEstimate::new(8191).map(FineEstimate::scaled_ticks),
+        Some(6399)
+    );
+
+    let phy = PhyTimingInput {
+        words: [0, 0, 0, 0, 1536, 0, 0],
+        width_config: 0,
+    };
+    assert_eq!(phy.second_before_table(negative), Some((1_u64 << 48) - 50));
+    assert_eq!(phy.second_before_table(positive), Some(50));
+    Ok(())
+}
+
+#[test]
+fn captured_fine_complex_samples_and_candidate_powers() -> Result<(), String> {
+    use wireless_mt7925::ftm::fine::FineComplexSample;
+    // Raw final engine words, decoded component arrays and separately stored
+    // candidate powers from two stock-firmware captures (channels 6 and 11).
+    let cases = [
+        (
+            0x374a_02ed,
+            [[640, 1992], [-2200, -91], [640, 1992], [-2200, -91]],
+            18_451_890_u32,
+        ),
+        (
+            0x3882_011b,
+            [[476, 3232], [2264, 130], [476, 3232], [2264, 130]],
+            31_629_992_u32,
+        ),
+        (
+            0x3771_02e6,
+            [[7, 808], [-2256, -72], [7, 808], [-2256, -72]],
+            11_495_266_u32,
+        ),
+        (
+            0x3c80_82cb,
+            [[626, 902], [-2472, 514], [626, 902], [-2472, 514]],
+            15_160_920_u32,
+        ),
+        (
+            0x00a1_7676,
+            [[1428, 238], [-394, 2576], [1428, 238], [-394, 2576]],
+            17_773_680_u32,
+        ),
+        (
+            0x3d4d_f19a,
+            [[2648, -427], [205, -714], [2648, -427], [205, -714]],
+            15_492_108_u32,
+        ),
+        (
+            0x3ed4_f690,
+            [[321, -427], [-368, 1700], [321, -427], [-368, 1700]],
+            6_621_588_u32,
+        ),
+        (
+            0x393d_6946,
+            [[423, -458], [40, -195], [423, -458], [40, -195]],
+            856_636_u32,
+        ),
+    ];
+    for (raw, components, power) in cases {
+        let last = FineComplexSample::decode(raw);
+        assert_eq!(last.components(), components[3]);
+        assert_eq!(FineComplexSample::decode(raw | 0xc000_0000), last);
+        let mut samples = [last; 4];
+        for (sample, [low, high]) in samples.iter_mut().zip(components) {
+            *sample = FineComplexSample::new(low, high).ok_or("invalid captured component")?;
+        }
+        assert_eq!(FineComplexSample::candidate_power(samples), power);
+    }
+    Ok(())
+}
+
+#[test]
+fn fine_complex_sample_signed_shift_and_saturation() -> Result<(), String> {
+    use wireless_mt7925::ftm::fine::FineComplexSample;
+    // -3 with exponent -4: floor to -2, not truncation toward zero.
+    // 511 with exponent 15: saturates, never wraps.
+    assert_eq!(
+        FineComplexSample::decode(0x73fd | (0x3dff << 15)).components(),
+        [-2, 16383]
+    );
+    // -512 with exponent 15 and +1 with exponent -16.
+    assert_eq!(
+        FineComplexSample::decode(0x3e00 | (0x4001 << 15)).components(),
+        [-16383, 0]
+    );
+    assert!(FineComplexSample::new(-16384, 0).is_none());
+    assert!(FineComplexSample::new(0, 16384).is_none());
+    let maximum = FineComplexSample::new(16383, -16383).ok_or("valid maximum")?;
+    assert_eq!(
+        FineComplexSample::candidate_power([maximum; 4]),
+        2_147_221_512
+    );
+    Ok(())
+}
+
+#[path = "ftm/fine_vectors.rs"]
+mod fine_vectors;
+
+#[test]
+fn fine_delay_selection_matches_lifted_firmware_execution() {
+    use wireless_mt7925::ftm::fine::{FineDelayCandidate, select_fine_delay};
+    for &(entries, mode, earliest_only, expected) in fine_vectors::FINE_WEIGHT_CASES {
+        let candidates: Vec<_> = entries
+            .iter()
+            .map(|&(delay, power)| FineDelayCandidate { delay, power })
+            .collect();
+        assert_eq!(
+            select_fine_delay(&candidates, mode, earliest_only),
+            Some(expected),
+            "{entries:?}, mode {mode}, earliest-only {earliest_only}"
+        );
+    }
+    assert_eq!(select_fine_delay(&[], 1, false), None);
+    assert_eq!(
+        select_fine_delay(&[FineDelayCandidate { delay: 0, power: 0 }; 17], 1, false),
+        None
+    );
+}
+
+#[test]
+fn fine_candidate_decodes_delay_magnitude_and_sample_groups() {
+    use wireless_mt7925::ftm::fine::FineDelayCandidate;
+    let candidate = FineDelayCandidate::from_engine_words([
+        0x3ffd,
+        0x374a_02ed,
+        0x374a_02ed,
+        0x374a_02ed,
+        0x374a_02ed,
+    ]);
+    assert_eq!(candidate.delay, 3);
+    assert_eq!(candidate.power, 19_393_124);
+    assert_eq!(
+        FineDelayCandidate::from_engine_words([0x2000, 0, 0, 0, 0]).delay,
+        8192
+    );
+    assert_eq!(
+        FineDelayCandidate::from_engine_words([0x1fff, 0, 0, 0, 0]).delay,
+        8191
+    );
+}
+
+#[test]
+fn fine_convergence_matches_lifted_firmware_execution() {
+    use wireless_mt7925::ftm::fine::{
+        FineDelayCandidate, FineStageEnergy, fine_phase_distribution, fine_prior_spread,
+        fine_should_continue,
+    };
+    for case in fine_vectors::CONVERGENCE_CASES {
+        let candidates: Vec<_> = case
+            .candidates
+            .iter()
+            .map(|&(delay, power)| FineDelayCandidate { delay, power })
+            .collect();
+        let [threshold, remaining, previous] = case.energy;
+        let energy = FineStageEnergy {
+            threshold,
+            remaining,
+            previous,
+        };
+        assert_eq!(
+            fine_phase_distribution(&candidates, case.selected, case.mode),
+            Some(case.distribution),
+            "distribution: {:?}, mode {}, selected {}",
+            case.candidates,
+            case.mode,
+            case.selected
+        );
+        assert_eq!(
+            fine_prior_spread(&candidates),
+            Some(case.spread),
+            "spread: {:?}",
+            case.candidates
+        );
+        assert_eq!(
+            fine_should_continue(&candidates, case.mode, case.earliest_only, energy),
+            Some(case.continue_search),
+            "continue: {:?}, mode {}, energy {energy:?}",
+            case.candidates,
+            case.mode
+        );
+    }
+}
+
+#[test]
+fn captured_stage_progression_matches_stock_firmware() -> Result<(), String> {
+    use wireless_mt7925::ftm::fine::{FineDelayCandidate, FineEstimate, FineSearch};
+
+    let mut search = FineSearch::from_registers(0, 0, 0).ok_or("mode zero")?;
+    let mut selector = 255;
+    for case in fine_vectors::CAPTURED_STAGES {
+        if selector != case.selector {
+            search = FineSearch::from_registers(0, case.initial, case.gain).ok_or("mode zero")?;
+            selector = case.selector;
+        }
+        let candidates: Vec<_> = case
+            .candidates
+            .iter()
+            .map(|&(delay, power)| FineDelayCandidate { delay, power })
+            .collect();
+        assert_eq!(case.stage + 1, candidates.len());
+        assert_eq!(search.estimate(), None);
+        let before = search;
+        assert_eq!(search.advance_selected(&[], case.residual), None);
+        assert_eq!(search, before);
+        assert_eq!(
+            search.advance_selected(&candidates, case.residual),
+            Some(case.expected),
+            "selector {selector}, stage {}",
+            case.stage
+        );
+        if case.expected.continue_search {
+            assert_eq!(search.estimate(), None);
+        } else {
+            assert_eq!(search.estimate(), FineEstimate::new(case.expected.selected));
+            let finished = search;
+            assert_eq!(search.advance_selected(&candidates, case.residual), None);
+            assert_eq!(search, finished);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fine_pass_average_uses_firmware_running_rounding() -> Result<(), String> {
+    use wireless_mt7925::ftm::fine::FineEstimate;
+    let one = FineEstimate::new(1).ok_or("one")?;
+    let two = FineEstimate::new(2).ok_or("two")?;
+    let negative_one = FineEstimate::new(-1).ok_or("negative one")?;
+    let negative_two = FineEstimate::new(-2).ok_or("negative two")?;
+    assert_eq!(FineEstimate::average_passes(2, &[two]), Some(two));
+    assert_eq!(
+        FineEstimate::average_passes(8, &[FineEstimate::ZERO, one, two]),
+        Some(FineEstimate::ZERO)
+    );
+    assert_eq!(
+        FineEstimate::average_passes(11, &[FineEstimate::ZERO, negative_one, negative_two]),
+        Some(FineEstimate::ZERO)
+    );
+    assert_eq!(
+        FineEstimate::average_passes(4, &[negative_two, one]),
+        Some(FineEstimate::ZERO)
+    );
+    assert_eq!(FineEstimate::average_passes(8, &[one, two]), None);
+    assert_eq!(FineEstimate::average_passes(255, &[two; 64]), Some(two));
+    Ok(())
+}
+
+fn next_fixture_value<T: core::str::FromStr>(
+    fields: &mut core::str::SplitAsciiWhitespace<'_>,
+) -> Result<T, String> {
+    fields
+        .next()
+        .ok_or_else(|| "truncated firmware oracle fixture".to_owned())?
+        .parse()
+        .map_err(|_| "invalid firmware oracle fixture value".to_owned())
+}
+
+#[test]
+fn full_fine_search_matches_original_firmware_loop() -> Result<(), String> {
+    use wireless_mt7925::ftm::fine::{
+        FineDelayCandidate, FineEstimate, FineSearch, FineStageEnergy, FineStageResult,
+    };
+    // QEMU executes the original search and all recovered arithmetic
+    // routines; the hardware sample and gain reads are supplied as data.
+    // 31 complete searches / 199 stages, including six 16-stage limits.
+    let mut fields = include_str!("ftm/search-vectors.txt").split_ascii_whitespace();
+    let searches: usize = next_fixture_value(&mut fields)?;
+    assert_eq!(searches, 31);
+    let mut stage_total = 0;
+    for case in 0..searches {
+        let mode = next_fixture_value(&mut fields)?;
+        let initial: u32 = next_fixture_value(&mut fields)?;
+        let gain: u32 = next_fixture_value(&mut fields)?;
+        let count: usize = next_fixture_value(&mut fields)?;
+        let mut search =
+            FineSearch::from_registers(mode, initial | 0xc000_0000, gain | 0xffff_fc00)
+                .ok_or("invalid oracle mode")?;
+        assert!((1..=16).contains(&count));
+        stage_total += count;
+        let mut last = FineEstimate::ZERO;
+        for stage in 0..count {
+            let residual = next_fixture_value(&mut fields)?;
+            let expected = FineStageResult {
+                selected: next_fixture_value(&mut fields)?,
+                distribution: next_fixture_value(&mut fields)?,
+                spread: next_fixture_value(&mut fields)?,
+                strength: next_fixture_value(&mut fields)?,
+                energy: FineStageEnergy {
+                    threshold: next_fixture_value(&mut fields)?,
+                    remaining: next_fixture_value(&mut fields)?,
+                    previous: next_fixture_value(&mut fields)?,
+                },
+                earliest_only: next_fixture_value::<u8>(&mut fields)? == 1,
+                continue_search: next_fixture_value::<u8>(&mut fields)? == 1,
+            };
+            let mut candidates = Vec::new();
+            for _ in 0..=stage {
+                candidates.push(FineDelayCandidate {
+                    delay: next_fixture_value(&mut fields)?,
+                    power: next_fixture_value(&mut fields)?,
+                });
+            }
+            assert_eq!(search.estimate(), None);
+            assert_eq!(
+                search.advance(&candidates, residual),
+                Some(expected),
+                "search {case}, stage {stage}"
+            );
+            assert_eq!(expected.continue_search, stage + 1 < count);
+            last = FineEstimate::new(expected.selected).ok_or("oracle estimate domain")?;
+        }
+        assert_eq!(search.estimate(), Some(last));
+        assert_eq!(search.advance(&[], 0), None);
+    }
+    assert_eq!(stage_total, 199);
+    assert_eq!(fields.next(), None);
+    assert_eq!(FineSearch::from_registers(5, 0, 0), None);
     Ok(())
 }
