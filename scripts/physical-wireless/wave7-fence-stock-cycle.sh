@@ -18,9 +18,14 @@ sha=$(cat "$abi/candidate.sha256")
 boot=$(head -1 "$abi/live-start.txt")
 [[ $sha =~ ^[0-9a-f]{64}$ && $boot =~ ^[0-9a-f-]{36}$ ]] || die "invalid ABI receipt"
 [[ $(sha256sum "$candidate" | awk '{print $1}') == "$sha" ]] || die "candidate changed"
+# Obsolete modules exported the AP-inaccessible raw transport.
+params=$(modinfo -p "$candidate") || die "cannot inspect candidate parameters"
+if rg -q "^qualify_raw:" <<< "$params"; then die "retired raw-access candidate"; fi
 # Refuse to operate over a wireless or unexpected management path.
 [[ ! -e /sys/class/net/$iface/phy80211 && ! -d /sys/class/net/$iface/wireless ]] || die "wireless management route"
-route=$(ip -j route get "$router")
+route=$(ip -j route get "$router" oif "$iface")
+source_ip=$(jq -er '.[0].prefsrc' <<< "$route")
+ipv4 "$source_ip" || die "missing wired source address"
 jq -e --arg iface "$iface" 'length==1 and .[0].dev==$iface' <<< "$route" >/dev/null || die "unexpected route"
 mkdir -- "$out"
 printf 'incomplete\n' > "$out/status"
@@ -33,7 +38,7 @@ cp "$(dirname "$0")/wave7-fence-stock-cycle-remote.sh" "$scratch/cycle.sh"
 # Run inside campaign hardware-run, which validates the live exclusive lease.
 # Recheck the exact boot and remote module digest before changing the AP.
 tar -C "$scratch" -cf - capture.ko cycle.sh |
-    ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt "set -eu; d=\$(mktemp -d /tmp/wave7-fence-cycle.XXXXXX); trap 'rm -rf -- \"\$d\"' EXIT; tar -xf - -C \"\$d\"; sh \"\$d/cycle.sh\" \"\$d/capture.ko\" $boot $sha $ssid" \
+    ssh -b "$source_ip" -o HostName="$router" -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt "set -eu; d=\$(mktemp -d /tmp/wave7-fence-cycle.XXXXXX); trap 'rm -rf -- \"\$d\"' EXIT; tar -xf - -C \"\$d\"; sh \"\$d/cycle.sh\" \"\$d/capture.ko\" $boot $sha $ssid" \
         > "$out/cycle.txt" 2> "$out/stderr"
 rg -qx 'stock-cycle-restored-not-fenced' "$out/cycle.txt" || die "missing restoration receipt"
 printf 'stock-cycle-restored-not-fenced\n' > "$out/status"

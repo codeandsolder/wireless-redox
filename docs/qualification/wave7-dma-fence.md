@@ -1,4 +1,9 @@
 # Wave7 DMA fence evidence (#354)
+**2026-12-08 superseding result:** direct AP TCSR bridge access caused a
+fatal external abort and reboot. The router recovered. Direct bridge and
+PCIe MMIO transports and the raw opt-in have been removed; only the
+existing GCC provider is used. Earlier raw-access design notes below
+are historical, not instructions. See the latest physical receipt.
 
 This is the investigation checkpoint, not a physical DMA-fence receipt.
 Recovery must retain every DMA allocation and the associated device
@@ -160,9 +165,9 @@ children and root, establish the actual physical fence for each
 member, then release the original DMA owners. No independent
 second remoteproc shutdown or success-valued stand-in.
 
-Under the explicit physical lease requested on #354, first establish
-safe AP access to the relevant controller/bridge status registers,
-including actual power and clock prerequisites. Observe the stock
+Under an explicit physical lease, use a firmware-mediated or otherwise
+independently qualified controller owner; do not directly access the
+AP-inaccessible bridge registers. Observe the stock
 shutdown and restart sequence with wired management and restoration
 receipts. Qualify a held endpoint/link isolation plus transaction
 drain for the hybrid member, and a complete initiator/drain contract
@@ -268,12 +273,11 @@ frames 16 bytes (reset decoder), 16 (epoch edge), 96 (PCIe observer),
 The separate C qualification module shares the production observation
 helper and header. It never binds or unbinds a radio, writes an MMIO
 register, changes a clock, or invokes remoteproc/reset. Its debugfs
-files are mode 0400. By default only GCC is exposed; bridge and PCIe
-are exposed only with the explicit load-time `qualify_raw=1` parameter.
+files are mode 0400. Only GCC is exposed; the historical raw opt-in
+and its bridge/PCIe debugfs files have been removed.
 Each read records a boottime-ns interval and complete raw register
 snapshot. This is diagnostic C glue, not a replacement driver or a
-DMA fence. Do not opt in or sample raw blocks unless stable AP access
-has been independently established, including during any transition.
+DMA fence. Do not access AP-inaccessible raw register blocks.
 
 Build using the actual target's prepared kernel wrapper:
 
@@ -302,14 +306,12 @@ hardware configuration:
 
 ```sh
 scripts/physical-wireless/wave7-fence-capture.sh sample \
-    "$new_receipt_dir" "$lease_receipt" gcc before-stop
+    "$new_receipt_dir" "$lease_receipt" before-stop
 ```
 
-Repeat with the specific qualified raw block (bridge or pcie) and
-phase only where AP access is safe. A sample is labelled
-observation-not-fenced, never qualified. No raw live reads or module
-loads have occurred. The physical lease and held drain contract
-remain outstanding.
+Only GCC samples are supported. A sample is labelled
+observation-not-fenced, never qualified. See the latest physical
+receipt for actual capture and restoration results.
 
 ## 21:48 CET deployed-stock capture-module ABI preflight
 
@@ -443,11 +445,74 @@ released or non-Wave7 lease receipts before SSH. It copies and
 revalidates the lease before observation and checks that the original
 receipt remains active and byte-identical afterwards. This validates
 the recorded receipt, not the scope granted by the coordinator;
-the operator must still hold the exclusive physical lease and qualify
-raw MMIO access. The focused capture test exercises admission,
+the operator must still hold the exclusive physical lease. The
+focused capture test exercises admission,
 transport failure and a lease revoked during observation without
 touching the router. Run with an existing worker scratch directory:
 
 ```sh
 scripts/physical-wireless/wave7-fence-capture-test.sh "$scratch"
 ```
+
+## 2026-12-08 leased stock shutdown and negative AP-access qualification
+
+Worker wr-native-20261207-6b8f29, recovered onto c7803ec. The
+original stock ABI preflight (candidate SHA256
+d02f7575edf9e8661b9f4c7625816b8e67ad3251da97908ad4762e2969e13781)
+matched the running boot and archived kernel FIT again. Fresh verifier
+compilation failed in managed sccache with a scratch-directory conflict;
+the unchanged boot, module and FIT were compared against the previous
+complete receipt instead. No compiler bypass was used.
+
+With the original diagnostic module loaded in GCC-only mode under an
+exclusive lease, three complete 19-word observations matched; each took
+114–119 microseconds. The module unloaded without a reboot or taint
+change (receipt wave7-fence-354-20261208-live-gcc).
+
+A separately leased controlled idle lab AP cycle recorded 14,047 trace
+events with zero overruns/drops, using a private trace instance. The
+root and both UserPDs reached offline and both driver bindings and the
+original MLO AP were restored. All five GCC samples, including the
+offline group, were identical. Before the first child PAS shutdown:
+
+| Device | DMA frees | Bytes freed | Streaming unmaps | Bytes unmapped |
+| --- | ---: | ---: | ---: | ---: |
+| c000000.wifi | 167 | 8568856 | 5627 | 19943192 |
+| soc@0:wifi | 167 | 8568856 | 6654 | 24141796 |
+
+A further 13 frees (65360 bytes) per member followed root PAS.
+First child PAS timestamp 534570.347531; second 534570.612511;
+root 534570.613419; q6 unprepare 534570.616328. The pinned stock
+core cleanup path releases datapath allocations before hif power-down.
+This proves ordering, not outstanding DMA or actual corruption.
+The stock sequence cannot serve as evidence of a native held fence.
+Receipt wave7-fence-354-20261208-stock-cycle/cycle.txt SHA256
+89fbb5e65e2afcb8685ca3a039dcc93865c0244c5eaa32b11ef7414cde9c6eda.
+
+A subsequent separate exclusive lease attempted one TCSR bridge read.
+The assumption that the DT syscon range and existing regmap provider
+implied AP access permission was wrong. The first read at physical
+0x01945018 (syscon offset 0xe018) generated synchronous external abort
+ESR 0x96000210 in regmap_mmio_read32le, from
+wireless_redox_wave7_bridge_snapshot. Kernel panic triggered an
+automatic reboot. No PCIe read, register write, or flash change occurred.
+Original boot df1b10e3-c878-426e-9ead-e89e23f8ebaf changed to
+7b734d66-6595-45fe-b7b6-aef8d9f2bcf1. Radio startup completed 49.148 s
+after boot; both UserPDs, the root and original MLO AP recovered.
+Wireless config SHA256 remained
+aa28aa73291f2f7156f67e31b4afd3a545c22f3cd88c08974a16628d307eb183.
+The panic evidence is in
+wave7-fence-354-20261208-live-tcsr/reboot-evidence.txt under the
+physical qualification directory. All physical leases were released.
+
+Remove the raw AP transport, including the debugfs opt-in, FFI and
+C implementation. Preserve the pure PARF decoder for externally
+supplied observations only. Reject the obsolete module before deployment
+and retire its ABI receipt. The cycle harness selects the actual wired
+interface and binds SSH to its source address; automatic route selection
+can pick the wrong Asus NIC on this subnet.
+
+The physical fence remains unqualified. Firmware-side ownership and
+a complete held isolation/drain contract are required for both members.
+Do not infer success from PAS shutdown or GCC readback. No more direct
+AP bridge or firmware-owned PCIe reads.
