@@ -10,6 +10,8 @@
 pub(crate) mod ap_owner;
 #[path = "wave7_datapath/core_sink.rs"]
 pub(crate) mod core_sink;
+#[path = "wave7_datapath/group_owner.rs"]
+pub(crate) mod group_owner;
 #[path = "wave7_datapath/producer.rs"]
 pub(crate) mod producer;
 #[path = "wave7_datapath/pump.rs"]

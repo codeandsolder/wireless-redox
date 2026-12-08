@@ -602,3 +602,42 @@ static AP_RETIRE: fn(
     &mut wireless_core::Radio<HostSkb>,
     &wave::status::Queue,
 ) -> DResult<KBox<wireless_mac80211::rx_security::Keys<super::crypto::Key>>> = ApOwner::retire;
+
+type GroupOwner = wave::group_owner::Owner;
+type NativeApLink = wireless_mac80211::ap::lifecycle::ApLink<ApGrant, ()>;
+#[used]
+static GROUP_REGISTER: fn(
+    &mut wireless_core::Radio<HostSkb>,
+    &NativeApLink,
+    wireless_cfg80211::runtime::ap::Binding,
+    super::data_vdev::Binding,
+    &super::data_peer::Owner,
+    wireless_mac80211::runtime::tx::PortPolicy,
+    kernel::sync::Arc<super::netdev::TxStats>,
+) -> DResult<GroupOwner> = GroupOwner::register;
+#[used]
+static GROUP_POPULATE: fn(&mut GroupOwner, &mut wireless_core::Radio<HostSkb>) -> DResult<()> =
+    GroupOwner::populate;
+#[used]
+static GROUP_PROJECT: for<'a> fn(
+    &'a GroupOwner,
+    &'a NativeApLink,
+    wireless_cfg80211::runtime::ap::Binding,
+    super::data_vdev::Binding,
+    &'a super::data_peer::Owner,
+    &'a wireless_mac80211::rx_security::Keys<super::crypto::Key>,
+    Option<wireless_mac80211::rx_security::KeyEpoch>,
+) -> DResult<wave::GroupLink<'a, ApGrant, ()>> = GroupOwner::link;
+#[used]
+static GROUP_CLOSE: fn(&mut GroupOwner, &mut wireless_core::Radio<HostSkb>) -> DResult<()> =
+    GroupOwner::close;
+#[used]
+static GROUP_DRAIN: fn(
+    &GroupOwner,
+    &mut wireless_core::Radio<HostSkb>,
+) -> DResult<Option<wireless_mac80211::runtime::tx::Packet<HostSkb>>> = GroupOwner::drain;
+#[used]
+static GROUP_RETIRE: fn(
+    &mut Option<GroupOwner>,
+    &mut wireless_core::Radio<HostSkb>,
+) -> DResult<()> = GroupOwner::retire;
