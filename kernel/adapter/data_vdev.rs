@@ -35,6 +35,10 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
+    pub(crate) const fn activation(self) -> Activation {
+        self.activation
+    }
+
     pub(crate) const fn target(self) -> VifTarget {
         self.target
     }

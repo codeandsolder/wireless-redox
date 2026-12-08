@@ -410,7 +410,7 @@ fn send_control(
     checked(radio.arm_batch(&[retry], |p| *p, |_| Ok((link.peer, link.station))))?;
     checked(radio.return_queue(q, 10_002))?;
     let terminal = checked(radio.complete(retry, Completion::Unmeasured, 10_003))?;
-    assert_eq!(terminal.status(), Some((route, cookie, true)));
+    assert_eq!(terminal.status(), Some((route.erase(), cookie, true)));
     assert!(
         radio
             .complete(staged, Completion::Unmeasured, 10_004)
@@ -456,7 +456,11 @@ fn finish_status(
     let (route, cookie, _) = completed.terminal.status().ok_or("cookie")?;
     let pointer = completed.packet.as_ptr();
     checked(statuses.complete(completed))?;
-    assert!(statuses.awaiting(route, Some(cookie)).is_err());
+    assert!(
+        statuses
+            .awaiting(checked(route.station())?, Some(cookie))
+            .is_err()
+    );
     assert_eq!(statuses.ready(), Some((cookie, &NS)));
     assert!(statuses.finish(cookie).is_err());
     assert!(matches!(
@@ -533,7 +537,7 @@ fn drain_status(
         .ok_or("drained skb")?
         .retire();
     assert_eq!(packet.as_ptr(), pointer);
-    assert_eq!(terminal.status(), Some((route, next, false)));
+    assert_eq!(terminal.status(), Some((route.erase(), next, false)));
     let frame = Span::linear(&packet);
     assert!(matches!(
         binding.status(reg, &terminal, frame, true),
