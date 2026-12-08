@@ -140,7 +140,7 @@ impl<'a> Config<'a> {
             let Response::Data(data) = transport
                 .transact(
                     eeprom::READ,
-                    Reply::Expected,
+                    Reply::Event(eeprom::READ_EVENT),
                     &eeprom::read_request(eeprom::HARDWARE_TYPE),
                 )
                 .map_err(Error::Transport)?

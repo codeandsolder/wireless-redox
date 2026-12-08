@@ -36,3 +36,29 @@ modpost retains nonallocated .stack_sizes warning. Actual module
 depends on libarc4, qualified installed payload SHA256
 cd748b83cacad4930a05b97f021d6a5d486e5a151e8c1c36cb6cd35216c82b4a.
 Physical bind is not yet demonstrated.
+
+## First physical probe and wire correction
+
+One-shot native boot returned over wired SSH at 06:17:35 CET. Both
+installed firmware images matched the exact previously qualified
+uncompressed hashes. The original module loaded its actual libarc4
+dependency, enabled PCI and performed the secondary-bus reset, but
+failed in Discover / Setup / Configuration / Eeprom(Geometry). It
+retired with faulted false, PCI remained unbound, and nl80211 and both
+test-loaded modules were removed. The failure reproduced with a
+temporary bounded solicited MCU reply trace.
+
+The pinned source drivers/net/wireless/mediatek/mt76/mt7925/mcu.c,
+mt7925_mcu_read_eeprom, sends tag 1 with length 28, and its reply struct
+contains a 4-byte prefix, tag/len, 40 metadata bytes, and 32 data bytes.
+The actual firmware 20260813113118 returned an RX descriptor of 44 bytes,
+event ID 0x48, sequence 13, and an 80-byte body. The reply tag is **2**,
+inclusive length 76, address 0xa70, valid 1. Data starts at body offset
+48: the first byte (0xa70) is 0x82 and the second (0xa71, the requested
+hardware type) is 0, selecting board 0. The previous native parser and
+synthetic tests incorrectly reused request tag 1; the session also did
+not constrain the event ID. The actual literal payload now supplies the
+positive parser regression, with all truncated prefixes, wrong address,
+invalid validity and request-tag negative cases. The end-to-end
+configuration fixtures now model event 0x48 and response tag 2.
+Temporary trace instrumentation was removed before the fix build.

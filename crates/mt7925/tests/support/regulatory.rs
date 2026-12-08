@@ -149,7 +149,7 @@ fn configure(image: &[u8], encapsulation: u8) -> Result<Config<'_>, String> {
     ];
     caps.extend((1u64 << 5).to_le_bytes());
     let mut board = vec![0; 80];
-    board[4] = 1;
+    board[4] = 2;
     board[6] = 76;
     board[12..16].copy_from_slice(&0xa70u32.to_le_bytes());
     board[16] = 1;
@@ -165,7 +165,7 @@ fn configure(image: &[u8], encapsulation: u8) -> Result<Config<'_>, String> {
             ConfigExchange {
                 command: 0x2d,
                 request: eeprom::read_request(0xa71).to_vec(),
-                event: 0x2d,
+                event: 0x48,
                 response: board,
             },
             ConfigExchange {

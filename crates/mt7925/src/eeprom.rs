@@ -13,6 +13,10 @@ pub const READ: Command = Command::Unified {
     id: 0x2d,
     operation: Operation::Query,
 };
+/// Solicited eFuse read event (physical MT7925 firmware event 0x48).
+pub const READ_EVENT: u8 = 0x48;
+/// The eFuse read response uses tag 2, distinct from request tag 1.
+const READ_RESPONSE_TAG: u16 = 2;
 /// Configure the firmware's EEPROM source.
 pub const SELECT: Command = Command::Unified {
     id: 0x2d,
@@ -80,7 +84,7 @@ impl Block {
     pub fn parse(bytes: &[u8], offset: u32) -> Result<Self, Error> {
         let (record, rest) =
             tlv::split(bytes.get(4..).ok_or(Error::Geometry)?).map_err(|_| Error::Geometry)?;
-        if record.tag != 1 || !rest.is_empty() {
+        if record.tag != READ_RESPONSE_TAG || !rest.is_empty() {
             return Err(Error::Geometry);
         }
         let b = record.body.first_chunk::<72>().ok_or(Error::Geometry)?;

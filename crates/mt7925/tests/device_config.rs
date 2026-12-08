@@ -63,18 +63,33 @@ fn eeprom_request_and_address_identity() -> TestResult {
     let request = eeprom::read_request(0xa71);
     assert_eq!(&request[..12], &[0, 0, 0, 0, 1, 0, 28, 0, 0x70, 0x0a, 0, 0]);
     assert!(request[12..].iter().all(|&b| b == 0));
-    let mut body = [0; 72];
-    body[4..8].copy_from_slice(&0xa70u32.to_le_bytes());
-    body[8] = 1;
-    body[41] = 0x91;
-    let mut response = vec![0; 4];
-    append_tlv(&mut response, 1, &body)?;
+    // Exact 80-byte payload from physical Wyse, firmware build
+    // 20260813113118, RX event 0x48, seq 13, 2026-12-08.
+    let response: [u8; 80] = [
+        0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x4c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x70, 0x0a, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x82, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
     let block = checked(Block::parse(&response, 0xa71))?;
-    assert_eq!(block.byte(0xa71), Some(0x91));
+    assert_eq!(block.byte(0xa70), Some(0x82));
+    assert_eq!(block.byte(0xa71), Some(0));
     assert_eq!(block.byte(0xa80), None);
     assert_eq!(Block::parse(&response, 0xa80), Err(eeprom::Error::Address));
-    response[16] = 0;
-    assert_eq!(Block::parse(&response, 0xa71), Err(eeprom::Error::Invalid));
+    for len in 0..response.len() {
+        assert_eq!(
+            Block::parse(&response[..len], 0xa71),
+            Err(eeprom::Error::Geometry)
+        );
+    }
+    let mut invalid = response;
+    invalid[16] = 0;
+    assert_eq!(Block::parse(&invalid, 0xa71), Err(eeprom::Error::Invalid));
+    invalid = response;
+    invalid[4] = 1; // request tag, not a response
+    assert_eq!(Block::parse(&invalid, 0xa71), Err(eeprom::Error::Geometry));
     Ok(())
 }
 

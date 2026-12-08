@@ -173,8 +173,10 @@ REMOTE
         [[ $(modinfo -F name "$module") == "$driver" ]] || die "Wrong module"
         vermagic=$(modinfo -F vermagic "$module")
         [[ ${vermagic%% *} == "$release" ]] || die "Wrong module release"
-        llvm-readelf -h "$module" | rg -q 'Machine:.*X86-64'
-        modinfo -F alias "$module" | rg -iq '^pci:v000014c3d00007925'
+        llvm-readelf -h "$module" > "$root/module-elf.txt"
+        rg -q 'Machine:.*X86-64' "$root/module-elf.txt" || die "Wrong module architecture"
+        modinfo -F alias "$module" > "$root/module-aliases.txt"
+        rg -iq '^pci:v000014c3d00007925' "$root/module-aliases.txt" || die "Missing MT7925 PCI alias"
         # Resolve dependencies from the exact qualified stage, in loader
         # order. Reject install commands and paths outside this inventory.
         dependencies=$(modinfo -F depends "$module")
@@ -265,7 +267,10 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 check_bound() {
     local phy path
-    test "$(basename "$(readlink "$pci/driver")")" = "$driver"
+    if ! test -L "$pci/driver" || ! test "$(basename "$(readlink "$pci/driver")")" = "$driver"; then
+        printf 'Native driver did not bind the PCI function\n' >&2
+        return 1
+    fi
     local -a phys=(/sys/class/ieee80211/*)
     test "${#phys[@]}" = 1
     test -e "${phys[0]}"
