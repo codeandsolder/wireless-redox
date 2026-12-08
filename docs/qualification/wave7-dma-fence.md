@@ -352,7 +352,8 @@ Read-only preflight (run from Asus, with the candidate accessible locally):
 ```sh
 scripts/physical-wireless/wave7-fence-capture.sh preflight \
     "$new_receipt_dir" "$candidate_ko" \
-    59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e
+    59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e \
+    enp4s0f4u2u4 192.168.76.1
 ```
 
 This checks active volume identity, expected FIT hash and byte count,

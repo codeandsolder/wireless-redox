@@ -3,17 +3,17 @@
 set -euo pipefail
 # shellcheck source=scripts/physical-wireless/lib.sh
 source "$(dirname "$0")/lib.sh"
-[[ $# == 6 ]] || die "Usage: $0 NEW_RECEIPT LEASE ABI_RECEIPT EXPECTED_WIRED_INTERFACE ROUTER_IPV4 LAB_SSID"
+[[ $# == 7 ]] || die "Usage: $0 NEW_RECEIPT LEASE ABI_RECEIPT CANDIDATE_KO EXPECTED_WIRED_INTERFACE ROUTER_IPV4 LAB_SSID"
 out=$(realpath -m "$1")
 lease=$(realpath "$2")
 abi=$(realpath "$3")
-iface=$4 router=$5 ssid=$6
+candidate=$(realpath -e "$4")
+iface=$5 router=$6 ssid=$7
 if ! token "$iface" || ! ipv4 "$router" || ! token "$ssid"; then die "invalid lab target"; fi
 [[ -s $lease && -f $lease ]] || die "lease receipt required"
 rg -q '^devices=(.*,)?Wave7(,.*)?$' "$lease" || die "Wave7 lease required"
 rg -q '^scope=.*unbind/rebind' "$lease" || die "stock cycle must be explicitly leased"
 [[ $(cat "$abi/status") == abi-shape-and-export-preflight-not-loaded ]] || die "stock ABI preflight required"
-candidate="$abi/wireless_wave7_fence_capture.ko"
 sha=$(cat "$abi/candidate.sha256")
 boot=$(head -1 "$abi/live-start.txt")
 [[ $sha =~ ^[0-9a-f]{64}$ && $boot =~ ^[0-9a-f-]{36}$ ]] || die "invalid ABI receipt"
