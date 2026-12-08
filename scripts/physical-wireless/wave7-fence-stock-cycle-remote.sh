@@ -1,0 +1,156 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Executed on an isolated Wave7 lab AP under the caller's exclusive lease.
+# Only normal stock driver remove/probe and volatile wifi state are changed.
+# The separate capture module exposes GCC observations, never raw MMIO.
+set -eu
+[ "$#" = 4 ]
+module=$1
+expected_boot=$2
+expected_sha=$3
+ssid=$4
+driver=/sys/bus/platform/drivers/ath12k_wifi7_ahb
+capture=/sys/kernel/debug/wireless_wave7_fence
+trace_root=/sys/kernel/tracing
+trace="$trace_root/instances/wave7-fence-$$"
+ap="ap-mld0"
+loaded=0
+tracing=0
+changed=0
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+marker() { printf '%s\n' "$*" > "$trace/trace_marker"; }
+boot_id() { cat /proc/sys/kernel/random/boot_id; }
+wireless_hash() { uci export wireless | sha256sum | awk '{print $1}'; }
+ap_shape() {
+    iw dev | awk '/^[[:space:]]*(Interface|addr|ssid|type|MLD with links:| - link ID|channel|Radios:)/ { print }'
+}
+running() {
+    [ -L "$driver/c000000.wifi" ] && [ -L "$driver/soc@0:wifi" ] || return 1
+    for p in /sys/class/remoteproc/*; do
+        [ "$(cat "$p/state")" = running ] || return 1
+    done
+}
+snapshot() {
+    marker "$1"
+    printf '\n=== %s ===\n' "$1"
+    printf 'boot=%s\n' "$(boot_id)"
+    for p in /sys/class/remoteproc/*; do
+        printf '%s %s\n' "$(cat "$p/name")" "$(cat "$p/state")"
+    done
+    for d in c000000.wifi soc@0:wifi; do
+        if [ -L "$driver/$d" ]; then printf '%s bound\n' "$d"; else printf '%s unbound\n' "$d"; fi
+    done
+    cat "$capture/gcc"
+}
+restore() {
+    # Never initiate a new test during restoration. Bring back both original
+    # bindings in normal order, and request the original wireless config.
+    result=0
+    for d in c000000.wifi soc@0:wifi; do
+        if [ ! -L "$driver/$d" ]; then
+            printf '%s\n' "$d" > "$driver/bind" || result=1
+        fi
+    done
+    wifi up || result=1
+    i=0
+    while [ "$i" -lt 60 ]; do
+        if running && [ "$(ap_shape)" = "$original_ap" ]; then
+            [ "$(wireless_hash)" = "$original_config" ] || result=1
+            return "$result"
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+cleanup() {
+    rc=$?
+    trap - EXIT HUP INT TERM
+    set +e
+    if [ "$changed" = 1 ]; then
+        printf '\n=== recovery attempt ===\n'
+        restore || { echo "RESTORATION FAILED" >&2; rc=1; }
+    fi
+    if [ "$tracing" = 1 ]; then
+        echo 0 > "$trace/tracing_on"
+        printf '\n=== trace ===\n'
+        cat "$trace/trace"
+        printf '\n=== trace stats ===\n'
+        for stats in "$trace"/per_cpu/cpu*/stats; do cat "$stats"; done
+        echo nop > "$trace/current_tracer"
+        echo 0 > "$trace/events/enable"
+    fi
+    if [ -d "$trace" ]; then rmdir "$trace" || rc=1; fi
+    if [ "$loaded" = 1 ]; then rmmod wireless_wave7_fence_capture || rc=1; fi
+    [ "$(boot_id)" = "$expected_boot" ] || rc=1
+    exit "$rc"
+}
+
+# Explicit guards before any state change. A different AP, associated
+# station, missing binding, kernel boot, or existing observer is not a
+# suitable test target. The operator also verifies the wired host route.
+[ "$(boot_id)" = "$expected_boot" ] || die "unexpected boot"
+[ "$(uname -r)" = 6.18.64 ] || die "unexpected stock kernel"
+[ "$(sha256sum "$module" | awk '{print $1}')" = "$expected_sha" ] || die "candidate hash mismatch"
+[ ! -d /sys/module/wireless_wave7_fence_capture ] || die "observer already loaded"
+running || die "both stock devices and remoteprocs must be running"
+[ "$(iw dev | awk '/^[[:space:]]*Interface / {print $2}')" = "$ap" ] || die "not the isolated test AP"
+[ "$(iw dev "$ap" info | awk '/^[[:space:]]*ssid / {print $2}')" = "$ssid" ] || die "unexpected AP SSID"
+[ -z "$(iw dev "$ap" station dump)" ] || die "AP has stations"
+original_ap=$(ap_shape)
+original_config=$(wireless_hash)
+printf 'original AP:\n%s\nconfig hash=%s\n' "$original_ap" "$original_config"
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+insmod "$module" qualify_raw=0
+loaded=1
+[ "$(cat /sys/module/wireless_wave7_fence_capture/parameters/qualify_raw)" = N ] || die "raw access unexpectedly enabled"
+[ ! -e "$capture/pcie" ] && [ ! -e "$capture/bridge" ] || die "raw access exposed"
+
+# Private trace instance; do not touch global tracing or other instances.
+mkdir "$trace"
+echo 0 > "$trace/tracing_on"
+echo 2048 > "$trace/buffer_size_kb"
+echo boot > "$trace/trace_clock"
+awk '$1 ~ /^(ath12k_ahb_remove|ath12k_ahb_power_down|ath12k_core_hw_group_cleanup|ath12k_wifi7_dp_device_free|ath12k_wifi7_arch_deinit|rproc_shutdown|__rproc_shutdown|q6_wcss_stop|wcss_pd_stop|qcom_scm_pas_shutdown|qcom_q6v5_request_stop|qcom_q6v5_unprepare|rproc_boot|q6_wcss_start|wcss_pd_start|qcom_scm_pas_auth_and_reset)$/ {print $1}' "$trace_root/available_filter_functions" | sort -u > "$trace/set_ftrace_filter"
+for f in rproc_shutdown q6_wcss_stop wcss_pd_stop qcom_scm_pas_shutdown ath12k_ahb_remove ath12k_wifi7_dp_device_free; do
+    awk -v f="$f" '$1==f{found=1} END{exit !found}' "$trace/set_ftrace_filter" || die "missing required trace function $f"
+done
+for event in dma_free dma_free_pages dma_free_sgt dma_unmap_phys dma_unmap_sg; do
+    dir="$trace/events/dma/$event"
+    printf '%s\n' 'device == "c000000.wifi" || device == "soc@0:wifi"' > "$dir/filter"
+    echo 1 > "$dir/enable"
+done
+echo function > "$trace/current_tracer"
+echo 1 > "$trace/tracing_on"
+tracing=1
+snapshot before-stop
+[ -z "$(iw dev "$ap" station dump)" ] || die "station appeared before test"
+changed=1
+marker wifi-down
+wifi down
+i=0
+while iw dev "$ap" info >/dev/null 2>&1; do
+    [ "$i" -lt 20 ] || die "AP did not go down"
+    sleep 1
+    i=$((i + 1))
+done
+snapshot ap-down
+marker unbind-hybrid
+printf '%s\n' soc@0:wifi > "$driver/unbind"
+snapshot hybrid-unbound
+marker unbind-ahb
+printf '%s\n' c000000.wifi > "$driver/unbind"
+snapshot group-unbound
+for p in /sys/class/remoteproc/*; do
+    [ "$(cat "$p/state")" = offline ] || die "remoteproc not offline after stock removal"
+done
+marker restore-start
+restore || die "stock restoration failed"
+changed=0
+snapshot restored
+marker restore-complete
+printf 'restored AP:\n%s\n' "$(ap_shape)"
+printf 'config hash=%s\n' "$(wireless_hash)"
+printf 'stock-cycle-restored-not-fenced\n'
