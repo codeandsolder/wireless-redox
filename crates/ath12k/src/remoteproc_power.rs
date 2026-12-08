@@ -102,6 +102,26 @@ impl Epoch {
         }
         Ok(())
     }
+
+    /// Verify both original members under a common root transition lock.
+    ///
+    /// # Errors
+    /// Requires exactly two owned child references to the original root
+    /// and rejects a recovered, unowned or independently stopped member.
+    /// The caller verifies the two child handles are distinct and actually
+    /// share the same root object.
+    pub fn powered_group(epochs: [Self; 2], pairs: [PairSnapshot; 2]) -> Result<(), EpochError> {
+        for (epoch, pair) in epochs.into_iter().zip(pairs) {
+            epoch.powered(pair)?;
+        }
+        if pairs[0].root != pairs[1].root
+            || pairs[0].root.references != 2
+            || pairs[0].root_crashes != pairs[1].root_crashes
+        {
+            return Err(EpochError::State);
+        }
+        Ok(())
+    }
 }
 
 /// Original child processor operations, serialized by the platform owner.

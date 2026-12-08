@@ -300,3 +300,104 @@ fn original_epoch_rejects_recovered_root_or_child_even_if_running()
     })?;
     Ok(())
 }
+
+#[test]
+fn powered_group_requires_both_original_children_and_exclusive_root()
+-> Result<(), wireless_ath12k::remoteproc_power::EpochError> {
+    use wireless_ath12k::remoteproc_power::{Epoch, EpochError, PairSnapshot};
+    let first = PairSnapshot {
+        child: OFFLINE,
+        root: OFFLINE,
+        child_crashes: 2,
+        root_crashes: 5,
+    };
+    let second = PairSnapshot {
+        child_crashes: 9,
+        ..first
+    };
+    let epochs = [Epoch::prepare(first)?, Epoch::prepare(second)?];
+    let running = Snapshot {
+        references: 2,
+        state: State::Running,
+    };
+    let first = PairSnapshot {
+        child: RUNNING,
+        root: running,
+        ..first
+    };
+    let second = PairSnapshot {
+        child: RUNNING,
+        root: running,
+        ..second
+    };
+    Epoch::powered_group(epochs, [first, second])?;
+    for references in [0, 1, 3, 4] {
+        let root = Snapshot {
+            references,
+            ..running
+        };
+        assert_eq!(
+            Epoch::powered_group(
+                epochs,
+                [
+                    PairSnapshot { root, ..first },
+                    PairSnapshot { root, ..second }
+                ]
+            ),
+            Err(EpochError::State),
+        );
+    }
+    assert_eq!(
+        Epoch::powered_group(
+            epochs,
+            [
+                first,
+                PairSnapshot {
+                    child_crashes: 10,
+                    ..second
+                }
+            ]
+        ),
+        Err(EpochError::Changed),
+    );
+    assert_eq!(
+        Epoch::powered_group(
+            epochs,
+            [
+                PairSnapshot {
+                    root_crashes: 6,
+                    ..first
+                },
+                second
+            ]
+        ),
+        Err(EpochError::Changed),
+    );
+    assert_eq!(
+        Epoch::powered_group(
+            epochs,
+            [
+                first,
+                PairSnapshot {
+                    child: OFFLINE,
+                    ..second
+                }
+            ]
+        ),
+        Err(EpochError::State),
+    );
+    assert_eq!(
+        Epoch::powered_group(
+            epochs,
+            [
+                first,
+                PairSnapshot {
+                    root: RUNNING,
+                    ..second
+                }
+            ]
+        ),
+        Err(EpochError::State),
+    );
+    Ok(())
+}
