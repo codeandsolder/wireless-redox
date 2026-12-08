@@ -228,3 +228,53 @@ probe declarations/stack flags. Publication must reconcile these real
 prerequisites, not rely on the scratch patch or duplicate them.
 #355/#356 must attach the actual control owners, terminal/credit and RX
 callbacks; a production module and RF traffic are not yet qualified.
+
+## Live publication changes and cross-driver integration
+
+A live private publication whose protection or sequence/aggregation policy
+changes now reports PublicationChanged (EAGAIN at the cfg80211 boundary).
+A different reservation or receipt remains Stale. Wave7 checks and arms the
+exact shared publication before physical metadata comparison, rolls back
+only a definitely private arm, and requeues the original skb with its
+reservation credit returned. Tests exercise fresh reservation after PTK
+and GTK rotation, not merely error classification. No ambiguous visible
+packet is retried. Station arm also accepts a renewed RF grant only when
+Grant::extends proves unchanged authority and nondecreasing expiry.
+Actual revocation continues to fence admission.
+
+58c36a5: 60 focused tests; the final changed runtime/AP TX suite is
+23/23, strict Clippy passes, ARM64 2642 frames max 2032/2048 bytes.
+f77f27b: 10/10 cfg80211 runtime tests (including expiry-only renewal).
+
+Detached combined qualification used f77f27b, main 78c2679 (DFS
+persistence), #355 2ace677, #356 50adb9b and queued #361 dc17a9b.
+The three #356 conflicts in cfg80211 runtime/ap.rs, mac80211 ap/port.rs
+and runtime/tx.rs retain the #357 versions, including the original sole
+Port and the common policy helpers. The #361 runtime/tx.rs conflict
+also retains #357's role-neutral terminal receipts. Three assertions in
+#361's station-drain test must compare control.erase(); MT7925's terminal
+accounting must convert route.station() before extracting the connection,
+retaining the faulted packet on a foreign role. The combined data_peer
+tx_identity_for rejects disassociating as well as closing, drained and
+retired peers. These fixes belong in the eventual merged sources, not a
+second independent owner. The earlier #355 OwnedActivity delta is still
+needed; UL OFDMA correction is already present in 2ace677. Probe
+declarations and stack instrumentation were qualification-only.
+
+80/80 combined focused host tests passed (MAC runtime, AP runtime TX,
+AP port, key update, cfg runtime, dispatch, endpoint, AP station intent).
+Actual Linux 6.18.64 ARM64 combined adapter object build:
+ath12k adapter 1439 frames max 2016, MT7925 adapter 1380 max 2016,
+mac80211 448 max 1744, ath12k 802 max 1952, mt7925 319 max 1072 bytes.
+All 4388 measured frames pass the 2048-byte gate. These are adapter
+fixtures, not proof of an installable production module or RF traffic.
+
+MT7925's existing native batch cancellation delivers never-visible
+terminal packets on every failed publish, including a changed live
+policy. The new EAGAIN semantic therefore needs explicit original
+packet requeue at the MT7925 batch cancellation boundary; do not
+convert a failed/ambiguous native cancellation into a retry. The
+Wave7 producer already implements this distinction. The #356 actual
+frontend must attach the sole AP port, physical peer, scheduler owner,
+PS state and the original GTK table (including open BSS with no GTK).
+The production entry/physical fence remains with #355/#354.
