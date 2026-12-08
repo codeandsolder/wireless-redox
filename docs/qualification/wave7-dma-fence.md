@@ -968,3 +968,33 @@ idle-list size=00020002 both unchanged. Firmware OFF does not
 disable common UMAC rings. Equal HP/TP is not an interconnect drain
 or an empty WBM internal list; the idle-link ring intentionally
 contains published descriptors. No new register writes were used.
+
+Native observation shares SRNG register geometry with initialization
+and reads all 19 rings through the original powered mapping. The
+physical capture fixture has 76 ring samples and associated controls.
+23 focused tests and strict Clippy passed. Combined ARM64 adapter
+compile passed with the UMAC observer wrapper at 1088 bytes and its
+reader at 464 bytes (2048-byte per-frame limit). Checkpoint 62a919a.
+
+The optional reversible host-CE write experiment compiled, but the
+hardware preflight tool invocation was explicitly blocked before
+execution. Its changes were reverted (5d00f52), and the lease released.
+No physical write acknowledgement was obtained.
+
+### Archived secondary deinit dispatch
+
+In WBE1.4 PD1, platform_deinit's post-CE call at b033512c enters
+b02567c0, which dispatches request 0x52e via object b04a1378.
+The static constructor b0239034 installs vtable b044318c, whose
+slot +8 contains b0259a64. Its 0x500-class dispatch selects the
+subobject at +0x24 and b025ac18. The switch entry for 0x2e at
+b044615c selects b025ad9c, then b025ae00 calls slot 0xb4 of
+vtable b04439ac. That slot contains b023cd00, a single jumpr r31.
+PD2 has the same route: d035a320 -> d027424c, object d0509778,
+constructor d0256884, vtable d04a5ff4 +8 -> d02774c8,
+subobject +0x24 -> d027867c, table d04a902c index 0x2e ->
+d0278800, vtable d04a6814 +0xb4 -> d025a590 (jumpr r31).
+Both conclusions use the actual archived binary table words and
+instruction disassembly, not live dynamic object traces. Neither
+static route supplies evidence of a WBM drain. Other deinit calls
+and runtime vtable replacement remain to be resolved.
