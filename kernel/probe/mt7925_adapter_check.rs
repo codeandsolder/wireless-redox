@@ -1182,7 +1182,7 @@ mod worker_check {
     };
 
     #[used]
-    static NEW: fn(Session, NonZeroU64) -> Batch = Batch::new;
+    static NEW: fn(Session, NonZeroU64, wireless_mt7925::scan::retirement::Layout) -> Batch = Batch::new;
     #[used]
     static ADVANCE: unsafe fn(
         &mut Batch,

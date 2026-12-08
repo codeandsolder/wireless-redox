@@ -240,6 +240,10 @@ fn scan_early_completion_and_fence() -> Result<(), String> {
         owner.progress(&f.radio, 0),
         Progress::Starting(prepared.ticket)
     );
+    assert_eq!(
+        owner.scan_retirement_sequence(prepared.ticket),
+        Err(offchannel::Error::State)
+    );
     let done = [
         0x81, 0, 0, 0, 0, 0, 12, 0, 1, 7, 4, 0, 2, 0, 0, 0, 2, 0, 8, 0, 0, b'P', b'L', 0,
     ];
@@ -261,6 +265,10 @@ fn scan_early_completion_and_fence() -> Result<(), String> {
         owner.progress(&f.radio, 2),
         Progress::Draining(prepared.ticket)
     );
+    assert_eq!(
+        check(owner.scan_retirement_sequence(prepared.ticket))?,
+        0x81
+    );
     assert!(owner.references(f.stations[0]));
     assert_eq!(
         owner.prepare_scan(
@@ -278,6 +286,10 @@ fn scan_early_completion_and_fence() -> Result<(), String> {
         Termination::ScanComplete
     );
     assert_eq!(owner.progress(&f.radio, 2), Progress::Idle);
+    assert_eq!(
+        owner.scan_retirement_sequence(prepared.ticket),
+        Err(offchannel::Error::Stale)
+    );
     let next = check(owner.prepare_scan(
         &f.registry,
         &f.radio,

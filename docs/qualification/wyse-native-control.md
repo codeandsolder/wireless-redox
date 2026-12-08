@@ -394,3 +394,47 @@ by 0xe00503fc drives the scan state machine toward state zero.
 The state-zero handler 0xe004ff62 performs scan and timer cleanup.
 This does not yet establish a WFDMA event publication fence; sequence
 wrap and autonomous RF completion remain distinct from that fence.
+
+### Live scan cleanup observation (2026-12-08)
+
+A stock-driver trace combined timestamped MCU TX/RX captures with
+71 guarded firmware RAM samples, using the existing PCI remap window.
+The MCU register-query command returned zero for known nonzero words;
+the physical remap read path instead verified the exact dispatch
+entries at 0x022162b8 and 0x022162bc. The host serialized remap
+transactions without stopping the MCU. Ten MCU records were captured
+without loss: four commands, four ACKs and two scan-done events.
+
+The three-channel scan (0x97) completed at 372.777 ms and the first
+subsequent idle sample was at 382.787 ms. The seven-channel scan (0x98)
+was canceled with bare sequence 0x18; ACK at 920.680 ms preceded the
+idle sample at 921.080 ms, with no scan-done event. The following scan
+(0x99) completed at 1292.174 ms and was observed idle at 1309.878 ms.
+These are observation times, not precise firmware transition latencies.
+
+The native retirement layout is selected by the exact uncompressed
+Wyse image digests and checked against both live dispatch words.
+At context 0x0224ace0 the idle state and previous state are zero,
+kind is six, the context sequence is zero, the pending list links
+both point to its own head, and the count and callback fields are
+zero. Word 0x0222ff80 retains the completed wire sequence in byte one
+with active byte zero. State, identity and active word are bracketed
+to detect changes while reading. Bus failures, unavailable words
+and layout mismatch cannot satisfy cleanup.
+
+The worker now observes this predicate through the original serialized
+control transaction after the exact ticket reaches Draining, before
+attempting the separate firmware publication barrier. Captured running
+and retired values, cancellation, subsequent operation, partial cleanup,
+changed samples and unavailable or foreign firmware are covered by
+focused tests. Forty tests passed (one ignored); native diagnostic
+build passed with maximum frames of 1944 bytes (adapter) and 936 bytes
+(crate), with the original 22 ABI hashes unchanged.
+
+The event callback calls 0xe00850e6 and the publication path reaches
+0xe007ccaa, which invokes a ROM service through 0x00829020.
+The autonomous state predicate alone does not establish that queued
+events or received frames have crossed WFDMA. Native RF scan publication
+remains gated on that separate barrier and board qualification.
+Raw captures, timestamp decoder, diagnostic sources, firmware disassembly
+and build/test logs are retained in the scan-retirement evidence directory.
