@@ -998,3 +998,69 @@ Both conclusions use the actual archived binary table words and
 instruction disassembly, not live dynamic object traces. Neither
 static route supplies evidence of a WBM drain. Other deinit calls
 and runtime vtable replacement remain to be resolved.
+
+### Original remoteproc epoch and powered-operation serialization
+
+Recovered 34 retained commits onto d957515e179536f3d682f6b20c74531c1649c53a
+(checkpoint f86143243edbeb58ac6117866a15cf0727fd7c4f).
+The existing before/after state snapshots were not a transition lock:
+a Linux-recovered root or child could appear running on both reads.
+The C handle now retains the original child and the exact root
+remoteproc, root platform device and root implementation module.
+Same-root checks compare the retained processor objects. Root binding
+replacement is rejected, rather than following new driver data.
+
+The synchronous paired operation holds the root binding lock and
+child then root remoteproc mutexes, following the MPD child-to-root
+power call order. It reads both power counts, states and crash counts
+under those locks, rejects observed pending/running crash work before
+and after the operation, and does not permit callbacks to reenter
+remoteproc or wait for firmware/SSR work. Resource-owner access is
+nested inside this operation, never the reverse. Rust captures the
+crash-count baseline while both processors are offline, checks it
+after startup and for every powered CE/UMAC operation, and rejects
+even a running recovered processor. Closing root notification
+scheduling no longer clears epoch invalidation, and shutdown events
+received before notifier unregister completes still invalidate it.
+The existing exclusive power-owner contract remains necessary.
+Sudden physical failure and a crash-work race after the final check
+are not excluded; this is not a hardware fence.
+
+Validation: 25 focused tests passed (7 remoteproc power, 8 CE
+observation/halt, 3 DP observation, 7 firmware boot); strict Clippy
+passed; combined real ARM64 kernel adapter and C helper compile
+passed. New CE/UMAC paired callback frames 1360/1104 bytes,
+paired wrapper frames 496/400, outer wrappers 912/768; halt
+session remains 1520 bytes. Per-frame budget 2048 bytes, not a
+cumulative stack measurement. New work_busy, get_device, put_device,
+try_module_get and module_put imports are in target Module.symvers.
+No live native module qualification or new router mutation.
+
+### WBM drain descriptor cross-version check
+
+WBE1.4 PD1 WBM descriptors b0550df0/e00/e10 have aligned
+pointer references b03fd058/5c/60 in the contiguous global dictionary
+b03fc4dc..b0407a20 (11602 entries, indices 735..737).
+PD2 d05cee20/30/40 similarly reference d0426f54/58/5c in
+d04263cc..d0431dc4 (11903 entries, indices 738..740).
+No exact executable references were resolved by scanning literal
+addresses, packet-relative addresses or GP-relative offsets (GP
+b0549000/d05b6000). These are dictionary entries, not a proven
+executable drain path; indirect references remain possible.
+
+The offline WBE1.6-01270 archive on Acer contains test-signed
+IPQ5332/QCN6432 ELF32 images, not a qualified production update.
+PD1 SHA256 9141d8648c4e550bae1ba6fb946a82af8cfb264e6d19649fe5e403875f0b46a8;
+PD2 14bfca2732357aafe37d89cf9e059d34128c315be43f933582df490b49bea67e.
+The generated descriptor inventories contain 8900/9501 entries.
+WBM drain descriptors b04d5f30/40/50 and d0563f60/70/80
+(lines 936/948/963) again have aligned dictionary-only references
+b041991c/20/24 and d048f688/8c/90; no exact direct executable
+absolute or PC-relative reference resolved. Unlike WBE1.4, platform
+deinit b03289a0/d0357618 has direct post-thread-deletion calls:
+PD1 b0312760, b01ded70, b0335330 (arg 0x100012),
+b031ac04, b0100758, b0017c50; PD2 d033ec00, d01fd8f0,
+d034b488 (arg 0x100012), d0363750, d0347744, d011f120,
+d001bbe0. These are comparison candidates, not proven DMA drains.
+The archived WBM descriptors do not establish that an executable
+drain is called during firmware OFF.

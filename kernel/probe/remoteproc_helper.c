@@ -4,7 +4,24 @@
 #include <linux/remoteproc.h>
 #include <linux/remoteproc/qcom_rproc.h>
 #include <linux/notifier.h>
+#include <linux/module.h>
+#include <linux/workqueue.h>
 #include <linux/slab.h>
+
+struct redox_userpd {
+	struct rproc *child;
+	struct rproc *root;
+	struct module *root_owner;
+	struct device *root_dev;
+};
+
+struct redox_rproc_pair {
+	u32 child_references, child_state, child_crashes;
+	u32 root_references, root_state, root_crashes;
+};
+
+int wireless_redox_userpd_with_pair(void *handle, void *owner,
+		int (*callback)(void *, const struct redox_rproc_pair *));
 
 int wireless_redox_userpd_get(struct device *device, void **handle,
 			     u32 *pd, bool *hybrid);
@@ -31,7 +48,9 @@ int wireless_redox_userpd_get(struct device *device, void **handle,
 {
 	struct of_phandle_args spawn;
 	struct device_node *node;
-	struct rproc *processor;
+	struct rproc *processor, *root;
+	struct redox_userpd *pair;
+	struct device *root_dev;
 	int index, ret;
 
 	node = of_parse_phandle(device->of_node, "qcom,rproc", 0);
@@ -71,13 +90,42 @@ int wireless_redox_userpd_get(struct device *device, void **handle,
 		ret = -EPROBE_DEFER;
 		goto put_node;
 	}
-	if (!wireless_redox_root(processor)) {
-		rproc_put(processor);
+	root_dev = wireless_redox_root(processor);
+	if (!root_dev) {
 		ret = -EINVAL;
-		goto put_node;
+		goto put_child;
 	}
-	*handle = processor;
+	pair = kzalloc(sizeof(*pair), GFP_KERNEL);
+	if (!pair) {
+		ret = -ENOMEM;
+		goto put_child;
+	}
+
+	/* The root node need not have a phandle. Pin the exact bound root
+	 * object and its implementation under the binding lock instead of
+	 * resolving driver data again after each restart.
+	 */
+	device_lock(root_dev);
+	root = dev_get_drvdata(root_dev);
+	if (!root || root->dev.parent != root_dev || !root_dev->driver ||
+	    !try_module_get(root_dev->driver->owner)) {
+		ret = -EPROBE_DEFER;
+		device_unlock(root_dev);
+		kfree(pair);
+		goto put_child;
+	}
+	pair->root_owner = root_dev->driver->owner;
+	pair->root_dev = get_device(root_dev);
+	get_device(&root->dev);
+	pair->root = root;
+	pair->child = processor;
+	device_unlock(root_dev);
+	*handle = pair;
 	ret = 0;
+	goto put_node;
+
+put_child:
+	rproc_put(processor);
 put_node:
 	of_node_put(node);
 	return ret;
@@ -85,20 +133,23 @@ put_node:
 
 void wireless_redox_userpd_put(void *handle)
 {
-	rproc_put(handle);
+	struct redox_userpd *pair = handle;
+
+	rproc_put(pair->child);
+	put_device(&pair->root->dev);
+	put_device(pair->root_dev);
+	module_put(pair->root_owner);
+	kfree(pair);
 }
 
-static int wireless_redox_snapshot(struct rproc *processor, u32 *references,
-				   u32 *state)
+/* Caller holds the processor mutex. */
+static int wireless_redox_snapshot_locked(struct rproc *processor,
+					  u32 *references, u32 *state)
 {
-	int count;
+	int count = atomic_read(&processor->power);
 
-	mutex_lock(&processor->lock);
-	count = atomic_read(&processor->power);
-	if (count < 0) {
-		mutex_unlock(&processor->lock);
+	if (count < 0 || READ_ONCE(processor->deleting))
 		return -EIO;
-	}
 
 	*references = count;
 	switch (processor->state) {
@@ -115,50 +166,110 @@ static int wireless_redox_snapshot(struct rproc *processor, u32 *references,
 		*state = 3;
 		break;
 	}
-	mutex_unlock(&processor->lock);
 	return 0;
+}
+
+static int wireless_redox_snapshot(struct rproc *processor, u32 *references,
+				   u32 *state)
+{
+	int ret;
+
+	mutex_lock(&processor->lock);
+	ret = wireless_redox_snapshot_locked(processor, references, state);
+	mutex_unlock(&processor->lock);
+	return ret;
 }
 
 int wireless_redox_userpd_snapshot(void *handle, u32 *references, u32 *state)
 {
-	return wireless_redox_snapshot(handle, references, state);
+	struct redox_userpd *pair = handle;
+
+	return wireless_redox_snapshot(pair->child, references, state);
 }
 
 int wireless_redox_userpd_root_snapshot(void *handle, u32 *references, u32 *state)
 {
-	struct device *root_dev = wireless_redox_root(handle);
-	struct rproc *root;
+	struct redox_userpd *pair = handle;
+	struct device *root_dev = pair->root_dev;
 	int ret = -ENODEV;
 
-	if (!root_dev)
-		return ret;
-	/* The child handle keeps the device hierarchy alive. The parent
-	 * binding lock protects its driver data against concurrent unbind.
-	 * Called only after all child shutdowns, never from an SSR callback.
-	 */
 	device_lock(root_dev);
-	root = dev_get_drvdata(root_dev);
-	if (root && root->dev.parent == root_dev)
-		ret = wireless_redox_snapshot(root, references, state);
+	if (dev_get_drvdata(root_dev) == pair->root)
+		ret = wireless_redox_snapshot(pair->root, references, state);
+	device_unlock(root_dev);
+	return ret;
+}
+
+/*
+ * Keep the original root binding and both remoteproc transition locks
+ * throughout a synchronous observation or powered operation. MPD child
+ * start/stop acquires the root mutex while holding the child mutex, so
+ * use that same order. The callback must not re-enter remoteproc or
+ * wait for an SSR worker. A new asynchronous physical fault is still
+ * possible; reject already queued/reported crash work, not just OFFLINE.
+ */
+int wireless_redox_userpd_with_pair(void *handle, void *owner,
+		int (*callback)(void *, const struct redox_rproc_pair *))
+{
+	struct redox_userpd *pair = handle;
+	struct rproc *child = pair->child, *root = pair->root;
+	struct device *root_dev = pair->root_dev;
+	struct redox_rproc_pair snapshot;
+	int ret = -ENODEV;
+
+	device_lock(root_dev);
+	if (dev_get_drvdata(root_dev) != root)
+		goto unlock_device;
+
+	mutex_lock(&child->lock);
+	mutex_lock_nested(&root->lock, SINGLE_DEPTH_NESTING);
+	ret = wireless_redox_snapshot_locked(child, &snapshot.child_references,
+					     &snapshot.child_state);
+	if (ret)
+		goto unlock_pair;
+	ret = wireless_redox_snapshot_locked(root, &snapshot.root_references,
+					     &snapshot.root_state);
+	if (ret)
+		goto unlock_pair;
+
+	if (work_busy(&child->crash_handler) || work_busy(&root->crash_handler)) {
+		ret = -EBUSY;
+		goto unlock_pair;
+	}
+	snapshot.child_crashes = child->crash_cnt;
+	snapshot.root_crashes = root->crash_cnt;
+	ret = callback(owner, &snapshot);
+	if (!ret && (work_busy(&child->crash_handler) ||
+		     work_busy(&root->crash_handler)))
+		ret = -EBUSY;
+
+unlock_pair:
+	mutex_unlock(&root->lock);
+	mutex_unlock(&child->lock);
+unlock_device:
 	device_unlock(root_dev);
 	return ret;
 }
 
 bool wireless_redox_userpd_same_root(void *first, void *second)
 {
-	struct device *root = wireless_redox_root(first);
+	struct redox_userpd *a = first, *b = second;
 
-	return root && root == wireless_redox_root(second);
+	return a->root == b->root;
 }
 
 int wireless_redox_userpd_boot(void *handle)
 {
-	return rproc_boot(handle);
+	struct redox_userpd *pair = handle;
+
+	return rproc_boot(pair->child);
 }
 
 int wireless_redox_userpd_shutdown(void *handle)
 {
-	return rproc_shutdown(handle);
+	struct redox_userpd *pair = handle;
+
+	return rproc_shutdown(pair->child);
 }
 
 /* Generic SRCU notifier registration glue. The Rust owner decides which
@@ -197,10 +308,11 @@ int wireless_redox_root_watch_register(struct device *device, void *child,
 		const void *owner, void (*event)(const void *, u32), void **output)
 {
 	struct redox_root_watch *watch;
+	struct redox_userpd *pair = child;
 	const char *name;
 	int ret;
 
-	if (!wireless_redox_root(child))
+	if (wireless_redox_root(pair->child) != pair->root_dev)
 		return -EINVAL;
 	ret = of_property_read_string(device->of_node, "qcom,root-ssr-name", &name);
 	if (ret)
