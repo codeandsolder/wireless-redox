@@ -347,3 +347,18 @@ fn physical_spectrum_is_exact_union_of_enabled_primary_intervals() -> Result<(),
     }
     Ok(())
 }
+
+#[test]
+fn management_rate_selection_matches_band_basic_rate_inventory() {
+    use wireless_mt7925::regulatory::Phy;
+    assert_eq!(legacy::management_slot(Band::Ghz2, 0x11), Some(14));
+    assert_eq!(legacy::management_slot(Band::Ghz2, 0x10), Some(18));
+    assert_eq!(legacy::management_slot(Band::Ghz5, 0x04), Some(20));
+    assert_eq!(legacy::management_slot(Band::Ghz6, 0x15), Some(26));
+    assert_eq!(legacy::management_slot(Band::Ghz5, 0x100), None);
+    assert_eq!(legacy::management_slot(Band::Ghz2, 0), None);
+    assert_eq!(legacy::fixed_phy(14), Some(Phy::Cck));
+    assert_eq!(legacy::fixed_phy(18), Some(Phy::Ofdm));
+    assert_eq!(legacy::fixed_phy(26), Some(Phy::He));
+    assert_eq!(legacy::fixed_phy(27), None);
+}

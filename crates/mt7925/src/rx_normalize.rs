@@ -477,6 +477,56 @@ impl<T: AsRef<[u8]>, S: AsRef<[Option<FragmentRange<T>>]>> Owned<T, S> {
         usize::from(!self.plan.prefix().is_empty()) + self.storage.as_ref().iter().flatten().count()
     }
 
+    fn chunks(&self) -> impl Iterator<Item = Result<&[u8], Error>> {
+        core::iter::once(self.plan.prefix())
+            .filter(|prefix| !prefix.is_empty())
+            .map(Ok)
+            .chain(
+                self.fragments()
+                    .map(|fragment| fragment.bytes().map_err(|_| Error::Truncated)),
+            )
+    }
+
+    /// Borrow the original bytes directly if no linearization is required.
+    ///
+    /// # Errors
+    /// The detached backing extent does not match the normalized plan.
+    pub fn contiguous(&self) -> Result<Option<&[u8]>, Error> {
+        let mut chunks = self.chunks();
+        let first = chunks.next().transpose()?.unwrap_or_default();
+        if chunks.next().transpose()?.is_some() {
+            return Ok(None);
+        }
+        if first.len() != self.plan.len() {
+            return Err(Error::Truncated);
+        }
+        Ok(Some(first))
+    }
+
+    /// Linearize the normalized frame into caller-owned storage of its
+    /// exact checked size. No slice table or temporary payload is needed.
+    ///
+    /// # Errors
+    /// The destination or original backing extent is inconsistent. A
+    /// failed copy must not be used by the caller.
+    pub fn copy_into(&self, mut output: &mut [u8]) -> Result<(), Error> {
+        if output.len() != self.plan.len() {
+            return Err(Error::Truncated);
+        }
+        for chunk in self.chunks() {
+            let chunk = chunk?;
+            let (destination, rest) = output
+                .split_at_mut_checked(chunk.len())
+                .ok_or(Error::Truncated)?;
+            destination.copy_from_slice(chunk);
+            output = rest;
+        }
+        if !output.is_empty() {
+            return Err(Error::Truncated);
+        }
+        Ok(())
+    }
+
     /// Borrow the exact normalized original bytes after leaving the ring.
     ///
     /// # Errors
@@ -486,13 +536,8 @@ impl<T: AsRef<[u8]>, S: AsRef<[Option<FragmentRange<T>>]>> Owned<T, S> {
         scratch: &'view mut [&'data [u8]],
     ) -> Result<Span<'view>, Error> {
         let mut count = 0;
-        if !self.plan.prefix().is_empty() {
-            *scratch.get_mut(count).ok_or(Error::Truncated)? = self.plan.prefix();
-            count += 1;
-        }
-        for fragment in self.storage.as_ref().iter().flatten() {
-            *scratch.get_mut(count).ok_or(Error::Truncated)? =
-                fragment.bytes().map_err(|_| Error::Truncated)?;
+        for chunk in self.chunks() {
+            *scratch.get_mut(count).ok_or(Error::Truncated)? = chunk?;
             count += 1;
         }
         let span = Span::new(&scratch[..count])?;

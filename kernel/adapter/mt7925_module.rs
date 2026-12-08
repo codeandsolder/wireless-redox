@@ -455,10 +455,19 @@ impl ReceiveSink for Callbacks {
     }
 }
 impl Management for Callbacks {
+    fn receive_management(&self, packet: mt7925_rx::ManagementPacket) -> Result {
+        if packet.capture().source().link().station.epoch != self.0.epoch {
+            return Err(EIO);
+        }
+        // Discovery-only ownership has no admitted MLME connection.
+        // Retire the detached original, never reinterpret its receipt.
+        self.rejected();
+        Ok(())
+    }
+
     fn non_data(
         &self,
         epoch: Epoch,
-        _: Option<wireless_mt7925::management_rx::Capture>,
         _: rx_normalize::Frame<'_, '_, CpuPacket>,
     ) -> Result {
         if epoch != self.0.epoch {
