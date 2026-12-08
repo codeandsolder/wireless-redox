@@ -842,11 +842,18 @@ impl Mapping {
 
     /// Powered host-side halt, with original firmware OFF and host joins
     /// established by the recovery caller. Never an allocation-release proof.
-    pub(super) fn halt_ce_after_off(&self) -> Result<ce_hw::observation::Observation> {
+    pub(super) fn halt_ce_after_off(
+        &self,
+        session: &mut ce_hw::halt::Session,
+    ) -> Result<ce_hw::observation::Observation> {
         use ce_hw::{halt, observation};
         let chip = self.verify_ce_window()?;
-        let observed =
-            halt::after_off(chip, &mut PoweredCeIo(self)).map_err(|error| match error {
+        if session.boot() != self.boot || session.chip() != chip {
+            return Err(EINVAL);
+        }
+        let observed = session
+            .after_off(&mut PoweredCeIo(self))
+            .map_err(|error| match error {
                 halt::Error::Observe(observation::Error::Access(error))
                 | halt::Error::Write(error) => error,
                 halt::Error::FirmwareActive(_) => EBUSY,
