@@ -1,0 +1,78 @@
+# Installation-bound ETSI DFS persistence
+
+Shared RF authority and durable storage transport, #376. Production integration
+and physical qualification are separate from the isolated transport probe.
+
+## Contract
+
+- Qualified ETSI CAC is indefinite for the same installation, subject to current
+  regulatory and detector qualification. Equivalent policy replacement and clean
+  owner restart retain it; relocation requires explicit new installation.
+- NOP is per affected spectral channel. Radar invalidates overlapping grants and
+  availability. A 60 s CAC (600 s where nominal spectrum overlaps 5600–5650 MHz)
+  may run receive-only during NOP, but cannot authorize TX before NOP expires.
+- Unknown or damaged history is not a new installation. Restore a conservative
+  NOP only for supplied physically possible DFS channels. An unclean session
+  invalidates persisted credit and conservatively restores NOP for its marked
+  exposure, not for unaffected channels.
+- The owner gates actual CAC/monitor activation on the exact durable exposure
+  checkpoint. Successful completion and radar events dirty the journal.
+  Confirm only the original checkpoint; failed writes cannot authorize an
+  unpersisted detector activation. Retain exposure until physical drain.
+- Within a boot use monotonic elapsed time. Across boots, retain known remaining
+  NOP and optionally reduce it using qualified UTC bounds (never a bare wall
+  clock). Linux daemon uses read-only adjtimex, rejects TIME_ERROR, STA_UNSYNC
+  and STA_CLOCKERR, includes maxerror, sampling and rate uncertainty. A later
+  qualified clock can reconcile a restored NOP. Valid CAC and unrelated
+  channels do not depend on clock synchronization.
+
+## Storage and integration
+
+`wireless-dfs-store serve` uses /etc/wireless-redox-dfs and
+/dev/wireless-redox-dfs by default. Root-owned 0700 directory, 0600 journals,
+stable physical radio keys, exclusive file lock (CONFIG_FILE_LOCKING=y),
+same-directory replacement, file fsync and directory fsync before ACK.
+Preserve the live directory through sysupgrade and package reinstall; a stale
+backup is not a safe replacement. Storage never grants RF authority itself.
+
+`wireless-dfs-store install RADIO_KEY [directory]` explicitly initializes an
+installation after physical relocation or qualified first installation, only
+while the radio is drained and daemon stopped. Never invoke automatically at
+boot, upgrade or package installation.
+
+Production module must own the broker registration and file-operation
+lifetime. Recover with the stable physical hardware key, a new runtime radio
+epoch, complete physical DFS inventory and applicable NOP. Reconcile current
+detector qualification. Obtain optional clock sample and allocate snapshot
+buffer outside the owner lock; under the lock call Journal::begin, then write
+outside the lock and complete against the original owner under the lock.
+Schedule dirty journal writes on real CAC, radar, monitor and physical drain
+events. The delivered storage request is not abandoned while a writer may
+still commit it. An unavailable service must not prevent unrelated non-DFS
+operation.
+
+The kernel/probe/dfs_store_helper.c registration is a small C file-operation
+shim; the protocol, broker, ownership and journal are Rust. The test-only
+device is excluded from production.
+
+## Evidence
+
+- 47 regulatory, 6 constraints, 27 dispatch and 8 runtime tests passed;
+  three filesystem store tests passed; all-target Clippy for cfg80211 and
+  dfs-store passed with warnings denied.
+- Native x86_64 Linux 6.18.64 module/daemon guest test passed with no qualified
+  wall clock: missing journal, durable acknowledgement, actual owner gate,
+  daemon stop/module unload, reload and retained journal.
+- Initial minimized guest lacked CONFIG_FILE_LOCKING; full target kernel
+  configuration supports it. ARM64 transport module linked against the
+  prepared target ABI. This is not on-air radar qualification.
+- Managed sccache timed out during musl daemon build; native daemon build and
+  guest tests passed. No compiler wrapper bypass.
+
+Production Wave7 detector callbacks, delegated detector relationship, stable
+key selection, nl80211 events and package lifecycle integration require the
+concrete driver work in #355/#356/#272 and physical qualification. Do not
+advertise radar capability without actual qualification.
+
+Normative source: ETSI EN 301 893 V2.2.1 §4.2.6.1.4.1, §4.2.6.2.6.2, Table D.1.
+Linux clock API: adjtimex(2).

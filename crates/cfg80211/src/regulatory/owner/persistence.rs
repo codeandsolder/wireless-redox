@@ -135,10 +135,15 @@ fn tighter(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 fn utc_at(clock: Option<ClockBounds>, now: u64, time: u64) -> Option<u64> {
     let latest = clock?.latest_ms;
+    let elapsed = now.abs_diff(time);
+    // The sample bounds apply at now, not at a historical/future monotonic
+    // instant. Include a conservative 1000 ppm rate tolerance (oscillator
+    // plus Linux clock discipline) and one millisecond of quantization.
+    let margin = elapsed.div_ceil(1000).checked_add(1)?;
     nonzero(if time >= now {
-        latest.checked_add(time - now)?
+        latest.checked_add(elapsed)?.checked_add(margin)?
     } else {
-        latest.checked_sub(now - time)?
+        latest.checked_sub(elapsed.saturating_sub(margin))?
     })
 }
 

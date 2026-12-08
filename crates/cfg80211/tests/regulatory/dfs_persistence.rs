@@ -145,22 +145,27 @@ fn distinct_radar_deadlines_and_unaffected_channels_survive_reboot() -> Result<(
         100,
         ClockBounds::new(earliest, earliest + 200).ok_or(Error::Time)?,
     )?;
-    assert_eq!(
-        boot.owner().dfs_state(CHANNELS[0].channel, 100)?,
-        DfsState::NonOccupancy {
-            until_ms: 100 + first_remaining - 500_000 + 10
-        }
-    );
-    assert_eq!(
-        boot.owner().dfs_state(CHANNELS[4].channel, 100)?,
-        DfsState::NonOccupancy {
-            until_ms: 100 + NOP - 500_000 + 10
-        }
-    );
+    let DfsState::NonOccupancy {
+        until_ms: first_end,
+    } = boot.owner().dfs_state(CHANNELS[0].channel, 100)?
+    else {
+        return Err(Error::Dfs);
+    };
+    let DfsState::NonOccupancy {
+        until_ms: second_end,
+    } = boot.owner().dfs_state(CHANNELS[4].channel, 100)?
+    else {
+        return Err(Error::Dfs);
+    };
+    // Never expire before the latest possible UTC deadline. Clock-rate
+    // uncertainty is bounded and does not restart the full NOP.
+    let first_min = 100 + first_remaining - 500_000 + 10;
+    let second_min = 100 + NOP - 500_000 + 10;
+    assert!((first_min..first_min + 2000).contains(&first_end));
+    assert!((second_min..second_min + 2000).contains(&second_end));
     // A subsequently stepped-back realtime clock cannot extend or restore NOP.
     boot.owner()
         .reconcile_dfs_clock(200, ClockBounds::new(UTC, UTC + 200).ok_or(Error::Time)?)?;
-    let first_end = 100 + first_remaining - 500_000 + 10;
     assert_eq!(
         boot.owner().dfs_state(CHANNELS[0].channel, first_end)?,
         DfsState::Usable
