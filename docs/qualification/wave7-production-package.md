@@ -11,7 +11,7 @@ contains exactly `wireless_ath12k_native separate\n`. The diagnostic
 package is not the physical module and must never install this marker.
 
 The external OpenWrt implementation is checkpointed at
-[91ba7373357a956f4e8dec16d76e97bd42fd5901](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/91ba7373357a956f4e8dec16d76e97bd42fd5901)
+[f9c8f28e36d2fd7163c76cb49f0a0c9b055d1227](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/f9c8f28e36d2fd7163c76cb49f0a0c9b055d1227)
 on `wave7-native-production-20261207-8e61`, based on OpenWrt main
 `3ab0d21f1369688c2728f5163740535be4250750`. It adds an opt-in
 `acer_wave7_native` image and production-only package, preserves stock
@@ -211,8 +211,8 @@ staging tree. The 25-transition RF matrix, supervisor contrast and
 upgrade identity regressions passed. Physical 6 GHz guard passed as
 above. See OpenWrt native-wireless-production.md for exact staging.
 
-The wireless-side focused gate exercises 84 cases (all passed on
-2026-12-08; the eight real Kconfig scenarios passed again):
+The wireless-side focused gate exercises 87 cases (all passed on
+2026-12-08; the ten real Kconfig scenarios passed again):
 
 ```sh
 shellcheck -x scripts/tests/wave7-production-package.sh \
@@ -270,3 +270,34 @@ files, and its original detached signature verified with target kernel
 certificates. RAM/NAND identity covers the database and signature.
 The production module's compile, complete modpost, and physical
 qualification still require the concrete #355/#354 publication.
+
+### External-toolchain correction and physical regulatory preflight
+
+The old isolated kernel build mistakenly invoked the staged SDK's
+userspace compiler wrapper. It injects libc/UAPI include directories
+ahead of kernel headers even with -nostdinc; a real ARM64 compile of
+a Linux offsetof assertion reproduced the error. The same compilation
+with the underlying external compiler through the managed client passed.
+The actual OpenWrt rules.mk and include/kernel.mk select the real GCC
+through TARGET_PATH, not the staged wrapper. Use the actual KERNEL_MAKE
+invocation. The corrected isolated target passed devicetable-offsets
+and generated the normal ARM64/Rust build inputs.
+
+The downstream unsigned db.txt world-domain patch is removed; the signed
+release is authoritative in both image profiles. A fresh clean build
+after removing the obsolete patch was byte-identical to the original
+signed APK, and the five signed-regdb rejection cases passed again.
+World-domain AP operation on channels 36–48 must not depend on the
+old patch. The existing lab configuration is already explicit PL.
+
+Read-only Wave7 lease on 2026-12-08 05:34 Warsaw confirmed the restored
+stock Linux 6.18.64 r0+39019-fd9d5b09c1-ap-dhcp-guard8, unchanged boot
+a0a58c7e-3367-47f1-b2ce-6817babc4ff1. Both configured radios specify PL,
+2.4 GHz EHT20 channel 1 and 6 GHz EHT160 channel 5. The live global and
+self-managed phy regulatory domains are PL/DFS-ETSI. The immutable and
+live regulatory.db both hash to
+c682b8e0f2f61385929586409f092638ba84dd795503d220be15b5c3d16dd75d;
+the detached signature is absent from both. The firmware custom path
+is empty. This confirms the actual deployed image needs the signed
+pair update, without any device write or change to the lab country.
+Lease released.
