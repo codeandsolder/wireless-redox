@@ -21,8 +21,8 @@ use wireless_mac80211::{
 use wireless_mt7925::{
     mac_rx::{self, Metadata},
     rx_admission::{
-        self, Admitted, Assembly, Binding, Error, Input, Limits, Link, Offload, Part, Policy,
-        Progress, TkipMic,
+        self, Admitted, Assembly, Binding, DataPolicy, Error, Input, Limits, Link, Offload, Part,
+        Policy, Progress, TkipMic,
     },
     rx_dispatch::{self, Software},
     rx_normalize::{Context, Format, Plan},
@@ -68,6 +68,9 @@ const POLICY: Policy = Policy {
         tkip: TkipMic::Unverified,
     },
 };
+const fn stamped(policy: Policy) -> DataPolicy {
+    DataPolicy::new(policy, NonZeroU64::MIN)
+}
 const SCOPE: Scope = Scope::Pairwise { peer: LINK.peer };
 
 fn check<T, E: Debug>(result: Result<T, E>) -> Result<T, String> {
@@ -244,7 +247,7 @@ impl Packet {
     fn part<'a, K>(
         &'a self,
         link: Link,
-        policy: Policy,
+        policy: DataPolicy,
         keys: &KeyTables<'_, K>,
     ) -> Result<Part<'a>, String> {
         let input = self.input();
@@ -320,19 +323,20 @@ impl rx_dispatch::Mpdu for Ordered<'_> {
 
 #[test]
 fn station_wide_reorder_precedes_replay_and_rejects_stale_link_and_key() -> Result<(), String> {
+    let policy = stamped(POLICY);
     let mut keys = Keys::new(SCOPE, false);
     let identity = install(&mut keys, Algorithm::Ccmp128, 0)?;
     let mut tables = table(&mut keys);
     let a = Spec::native(1, 1).packet(&llc(0x0800, b"a"))?;
     let b = Spec::native(2, 2).packet(&llc(0x0800, b"b"))?;
-    let a = a.part(LINK, POLICY, &tables)?;
+    let a = a.part(LINK, policy, &tables)?;
     // A second link has a distinct WCID incarnation, but shares pairwise replay
     // and the Block Ack window. Use the same on-wire addresses for this fixture.
     let mut second = LINK;
     second.station.incarnation = NonZeroU64::new(2).ok_or("WCID incarnation")?;
     second.lifetime = LINK.lifetime.saturating_add(1);
     second.id = 1;
-    let b = b.part(second, POLICY, &tables)?;
+    let b = b.part(second, policy, &tables)?;
     assert_eq!(a.binding.block_ack_domain(), b.binding.block_ack_domain());
     assert_eq!(floor(&tables, identity)?, Some(pn(0)?));
     let slots = (0..8).map(|_| Slot::empty()).collect::<Vec<_>>();
@@ -344,64 +348,49 @@ fn station_wide_reorder_precedes_replay_and_rejects_stale_link_and_key() -> Resu
         0,
     ))?;
     let mut events = Vec::new();
-    check(lane.receive(Ordered(a), LINK, &tables, 1, |event| events.push(event)))?;
+    check(lane.receive(Ordered(a), LINK, policy, &tables, 1, |event| {
+        events.push(event);
+    }))?;
     // Deliver first to activate the negotiated window, then observe reorder
     // across a gap on two links (sequence 4 before sequence 3).
     let c = Spec::native(3, 3).packet(&llc(0x0800, b"c"))?;
     let d = Spec::native(4, 4).packet(&llc(0x0800, b"d"))?;
-    let c = c.part(LINK, POLICY, &tables)?;
-    let d = d.part(second, POLICY, &tables)?;
-    check(lane.receive(Ordered(b), second, &tables, 2, |event| events.push(event)))?;
-    check(lane.receive(Ordered(d), second, &tables, 3, |event| events.push(event)))?;
+    let c = c.part(LINK, policy, &tables)?;
+    let d = d.part(second, policy, &tables)?;
+    check(
+        lane.receive(Ordered(b), second, policy, &tables, 2, |event| {
+            events.push(event);
+        }),
+    )?;
+    check(
+        lane.receive(Ordered(d), second, policy, &tables, 3, |event| {
+            events.push(event);
+        }),
+    )?;
     assert_eq!(events.len(), 2);
     assert!(lane.reorder_deadline().is_some());
     let deadline = lane.inactivity_deadline();
     let rejected = lane
-        .receive(Ordered(c), second, &tables, 4, |event| events.push(event))
+        .receive(Ordered(c), second, policy, &tables, 4, |event| {
+            events.push(event);
+        })
         .err()
         .ok_or("stale link")?;
     assert_eq!(rejected.reason, rx_dispatch::Error::Admission(Error::Link));
     assert_eq!(lane.inactivity_deadline(), deadline);
-    check(lane.receive(rejected.owner, LINK, &tables, 5, |event| events.push(event)))?;
+    check(
+        lane.receive(rejected.owner, LINK, policy, &tables, 5, |event| {
+            events.push(event);
+        }),
+    )?;
     assert_eq!(floor(&tables, identity)?, Some(pn(0)?));
-    let mut order = Vec::new();
-    for event in events {
-        let Event::Deliver {
-            packet: Ordered(part),
-            sequence,
-            ..
-        } = event
-        else {
-            return Err("unexpected discard".into());
-        };
-        let mut output = [None];
-        let admitted = check(rx_admission::admit(
-            &[part],
-            part.binding.link(),
-            POLICY,
-            AggregateFormat::Plain,
-            &mut tables,
-            &mut output,
-        ))?;
-        let Admitted::Protected(proof) = admitted else {
-            return Err("open".into());
-        };
-        assert_eq!(
-            proof.range(),
-            (
-                pn(u64::from(sequence.get()))?,
-                pn(u64::from(sequence.get()))?
-            )
-        );
-        order.push(sequence.get());
-    }
-    assert_eq!(order, [1, 2, 3, 4]);
+    verify_order(events, policy, &mut tables)?;
     assert_eq!(floor(&tables, identity)?, Some(pn(4)?));
     let keys = tables.pairwise.as_deref_mut().ok_or("table")?;
     let operation = check(keys.reprogram_quiesced(identity))?;
     check(keys.finish_install(operation, Outcome::Accepted))?;
     let rejected = lane
-        .receive(Ordered(c), LINK, &tables, 6, |_| {})
+        .receive(Ordered(c), LINK, policy, &tables, 6, |_| {})
         .err()
         .ok_or("stale key")?;
     assert!(matches!(
@@ -419,11 +408,51 @@ fn station_wide_reorder_precedes_replay_and_rejects_stale_link_and_key() -> Resu
     Ok(())
 }
 
+fn verify_order(
+    events: Vec<Event<Ordered<'_>>>,
+    policy: DataPolicy,
+    tables: &mut KeyTables<'_, Vec<u8>>,
+) -> Result<(), String> {
+    let mut order = Vec::new();
+    for event in events {
+        let Event::Deliver {
+            packet: Ordered(part),
+            sequence,
+            ..
+        } = event
+        else {
+            return Err("unexpected discard".into());
+        };
+        let mut output = [None];
+        let admitted = check(rx_admission::admit(
+            &[part],
+            part.binding.link(),
+            policy,
+            AggregateFormat::Plain,
+            tables,
+            &mut output,
+        ))?;
+        let Admitted::Protected(proof) = admitted else {
+            return Err("open".into());
+        };
+        assert_eq!(
+            proof.range(),
+            (
+                pn(u64::from(sequence.get()))?,
+                pn(u64::from(sequence.get()))?
+            )
+        );
+        order.push(sequence.get());
+    }
+    assert_eq!(order, [1, 2, 3, 4]);
+    Ok(())
+}
+
 fn verify_split_assembly(
-    first_part: Part<'_>,
-    middle_part: Part<'_>,
-    last_part: Part<'_>,
-    wrong_pn: Part<'_>,
+    first_part: &Part<'_>,
+    middle_part: &Part<'_>,
+    last_part: &Part<'_>,
+    wrong_pn: &Part<'_>,
 ) -> Result<(), String> {
     let limits = Limits {
         parts: NonZeroU16::new(3).ok_or("parts")?,
@@ -489,12 +518,12 @@ fn split_mpdu_has_one_replay_commit_and_no_partial_output() -> Result<(), String
         ..spec
     }
     .packet(&[0; 12])?;
-    let first_part = first.part(LINK, POLICY, &tables)?;
-    let middle_part = middle.part(LINK, POLICY, &tables)?;
-    let last_part = last.part(LINK, POLICY, &tables)?;
-    let wrong_pn = bad_pn.part(LINK, POLICY, &tables)?;
-    let broken_part = malformed.part(LINK, POLICY, &tables)?;
-    verify_split_assembly(first_part, middle_part, last_part, wrong_pn)?;
+    let first_part = first.part(LINK, stamped(POLICY), &tables)?;
+    let middle_part = middle.part(LINK, stamped(POLICY), &tables)?;
+    let last_part = last.part(LINK, stamped(POLICY), &tables)?;
+    let wrong_pn = bad_pn.part(LINK, stamped(POLICY), &tables)?;
+    let broken_part = malformed.part(LINK, stamped(POLICY), &tables)?;
+    verify_split_assembly(&first_part, &middle_part, &last_part, &wrong_pn)?;
     let mut out = [None, None, None];
     for parts in [
         [first_part, middle_part, wrong_pn],
@@ -504,7 +533,7 @@ fn split_mpdu_has_one_replay_commit_and_no_partial_output() -> Result<(), String
             rx_admission::admit(
                 &parts,
                 LINK,
-                POLICY,
+                stamped(POLICY),
                 AggregateFormat::Plain,
                 &mut tables,
                 &mut out
@@ -518,7 +547,7 @@ fn split_mpdu_has_one_replay_commit_and_no_partial_output() -> Result<(), String
         rx_admission::admit(
             &[first_part],
             LINK,
-            POLICY,
+            stamped(POLICY),
             AggregateFormat::Plain,
             &mut tables,
             &mut [None]
@@ -528,7 +557,7 @@ fn split_mpdu_has_one_replay_commit_and_no_partial_output() -> Result<(), String
     let Admitted::Protected(proof) = check(rx_admission::admit(
         &[first_part, middle_part, last_part],
         LINK,
-        POLICY,
+        stamped(POLICY),
         AggregateFormat::Plain,
         &mut tables,
         &mut out,
@@ -546,7 +575,7 @@ fn split_mpdu_has_one_replay_commit_and_no_partial_output() -> Result<(), String
         rx_admission::admit(
             &[first_part, middle_part, last_part],
             LINK,
-            POLICY,
+            stamped(POLICY),
             AggregateFormat::Plain,
             &mut tables,
             &mut out
@@ -583,7 +612,7 @@ fn translated_frame_roles_port_and_group_key_scope() -> Result<(), String> {
         },
         ..POLICY
     };
-    let part = ip.part(LINK, blocked, &tables)?;
+    let part = ip.part(LINK, stamped(blocked), &tables)?;
     assert!(part.checksum_verified(0x0800));
     assert!(!part.checksum_verified(0x888e));
     assert_eq!(
@@ -596,7 +625,7 @@ fn translated_frame_roles_port_and_group_key_scope() -> Result<(), String> {
     let Admitted::Protected(_) = check(rx_admission::admit(
         &[part],
         LINK,
-        blocked,
+        stamped(blocked),
         AggregateFormat::Plain,
         &mut tables,
         &mut out,
@@ -607,11 +636,11 @@ fn translated_frame_roles_port_and_group_key_scope() -> Result<(), String> {
     assert!(out[0].is_none());
     assert_eq!(floor(&tables, pairwise_id)?, Some(pn(1)?));
     let eapol = Spec { number: 2, ..spec }.packet(&ethernet(LOCAL, SOURCE, 0x888e, b"eapol"))?;
-    let part = eapol.part(LINK, blocked, &tables)?;
+    let part = eapol.part(LINK, stamped(blocked), &tables)?;
     let _admitted = check(rx_admission::admit(
         &[part],
         LINK,
-        blocked,
+        stamped(blocked),
         AggregateFormat::Plain,
         &mut tables,
         &mut out,
@@ -624,7 +653,7 @@ fn translated_frame_roles_port_and_group_key_scope() -> Result<(), String> {
         ..spec
     }
     .packet(&ethernet(GROUP, SOURCE, 0x0800, b"group"))?;
-    let part = group.part(LINK, POLICY, &tables)?;
+    let part = group.part(LINK, stamped(POLICY), &tables)?;
     assert_eq!(
         part.binding
             .key_epoch()
@@ -636,7 +665,7 @@ fn translated_frame_roles_port_and_group_key_scope() -> Result<(), String> {
     let _admitted = check(rx_admission::admit(
         &[part],
         LINK,
-        POLICY,
+        stamped(POLICY),
         AggregateFormat::Plain,
         &mut tables,
         &mut out,
@@ -654,13 +683,13 @@ fn reject_translated_wrong_destination(
 ) -> Result<(), String> {
     let forged =
         Spec { number: 3, ..spec }.packet(&ethernet(SOURCE, PEER, 0x0800, b"wrong destination"))?;
-    let part = forged.part(LINK, POLICY, tables)?;
+    let part = forged.part(LINK, stamped(POLICY), tables)?;
     let mut out = [None];
     assert!(matches!(
         rx_admission::admit(
             &[part],
             LINK,
-            POLICY,
+            stamped(POLICY),
             AggregateFormat::Plain,
             tables,
             &mut out
@@ -688,7 +717,7 @@ fn translation_requires_programmed_offload() -> Result<(), String> {
         ..POLICY
     };
     assert_eq!(
-        rx_admission::capture(EPOCH, LINK, packet.input(), disabled, &tables),
+        rx_admission::capture(EPOCH, LINK, packet.input(), stamped(disabled), &tables),
         Err(Error::Translation)
     );
     Ok(())
@@ -719,9 +748,9 @@ fn first_fragment_reverse_translation_and_scatter_reassembly_commit_consecutive_
         ..spec
     }
     .packet(b"last")?;
-    let a = first.part(LINK, POLICY, &tables)?;
-    let b = last.part(LINK, POLICY, &tables)?;
-    let c = bad.part(LINK, POLICY, &tables)?;
+    let a = first.part(LINK, stamped(POLICY), &tables)?;
+    let b = last.part(LINK, stamped(POLICY), &tables)?;
+    let c = bad.part(LINK, stamped(POLICY), &tables)?;
     assert!(a.binding.fragmented());
     assert!(b.binding.fragmented());
     assert_eq!(a.binding.block_ack_domain(), None);
@@ -750,7 +779,14 @@ fn first_fragment_reverse_translation_and_scatter_reassembly_commit_consecutive_
     let ordered: Vec<_> = set.fragments().map(|part| part.owner).collect();
     let mut scratch = [&[][..]; 8];
     assert!(matches!(
-        rx_admission::admit_fragments(&[a, c], LINK, POLICY, &mut tables, 1024, &mut scratch),
+        rx_admission::admit_fragments(
+            &[a, c],
+            LINK,
+            stamped(POLICY),
+            &mut tables,
+            1024,
+            &mut scratch
+        ),
         Err(Error::Fragment(rx_fragments::Error::ReplayMismatch))
     ));
     assert_eq!(floor(&tables, identity)?, Some(pn(0)?));
@@ -758,7 +794,7 @@ fn first_fragment_reverse_translation_and_scatter_reassembly_commit_consecutive_
     let mut admitted = check(rx_admission::admit_fragments(
         &ordered,
         LINK,
-        POLICY,
+        stamped(POLICY),
         &mut tables,
         1024,
         &mut scratch,
@@ -800,12 +836,12 @@ fn retained_tkip_michael_is_verified_before_replay() -> Result<(), String> {
     let mut corrupted = body.clone();
     corrupted[8] ^= 1;
     let wrong = spec.packet(&corrupted)?;
-    let wrong = wrong.part(LINK, policy, &tables)?;
+    let wrong = wrong.part(LINK, stamped(policy), &tables)?;
     let mut out = [None];
     let result = rx_admission::admit(
         &[wrong],
         LINK,
-        policy,
+        stamped(policy),
         AggregateFormat::Plain,
         &mut tables,
         &mut out,
@@ -814,12 +850,12 @@ fn retained_tkip_michael_is_verified_before_replay() -> Result<(), String> {
     assert!(out[0].is_none());
     assert_eq!(floor(&tables, identity)?, None);
     let good = spec.packet(&body)?;
-    let good = good.part(LINK, policy, &tables)?;
+    let good = good.part(LINK, stamped(policy), &tables)?;
     assert!(matches!(
         rx_admission::admit(
             &[good],
             LINK,
-            POLICY,
+            stamped(POLICY),
             AggregateFormat::Plain,
             &mut tables,
             &mut out
@@ -829,7 +865,7 @@ fn retained_tkip_michael_is_verified_before_replay() -> Result<(), String> {
     let _admitted = check(rx_admission::admit(
         &[good],
         LINK,
-        policy,
+        stamped(policy),
         AggregateFormat::Plain,
         &mut tables,
         &mut out,
@@ -1249,12 +1285,12 @@ fn translated_delivery_uses_negotiated_control_port() -> Result<(), String> {
     for (number, protocol) in [(1, 0x888e), (2, 0x88b5)] {
         let wire =
             Spec { number, ..spec }.packet(&ethernet(LOCAL, SOURCE, protocol, b"control"))?;
-        let part = wire.part(LINK, custom, &tables)?;
+        let part = wire.part(LINK, stamped(custom), &tables)?;
         let mut delivery = [None];
         let _admitted = check(rx_admission::admit(
             &[part],
             LINK,
-            custom,
+            stamped(custom),
             AggregateFormat::Plain,
             &mut tables,
             &mut delivery,
@@ -1305,5 +1341,77 @@ fn first_key_lease_blocks_capture_without_changing_live_link_revision() -> Resul
         Some((first, Some(group_identity)))
     );
     assert!(owner.take_initial_key(group).is_err());
+    Ok(())
+}
+
+#[test]
+fn data_port_revision_never_revives_old_rx_or_changes_management_link() -> Result<(), String> {
+    let mut keys = Box::new(Keys::new(SCOPE, false));
+    let identity = install(&mut keys, Algorithm::Ccmp128, 0)?;
+    let mut owner = peer_owner(LINK.peer, keys)?;
+    let first = attach(&mut owner, LINK)?;
+    let second = attach(&mut owner, second_link()?)?;
+    let old = Spec::native(1, 1).packet(&llc(0x0800, b"old"))?;
+    let old = capture_for(&mut owner, &old, first.station)?;
+    let mut other = Spec::native(2, 2).packet(&llc(0x0800, b"other"))?;
+    other.metadata.wlan = second.station.wlan;
+    let other = capture_for(&mut owner, &other, second.station)?;
+    let closed = Policy {
+        port: wireless_mac80211::rx_data::Port {
+            authorized: false,
+            ..POLICY.port
+        },
+        ..POLICY
+    };
+    let mut wrong = second;
+    wrong.revision = second.revision.saturating_add(100);
+    assert!(owner.data_policy(&[first, wrong], closed).is_err());
+    assert!(owner.data_policy(&[first, first], closed).is_err());
+    assert_eq!(
+        owner.with_link(first.station, |_, policy, _| policy.configuration()),
+        Some(POLICY)
+    );
+    check(owner.data_policy(&[first], closed))?;
+    assert_eq!(
+        owner.with_link(first.station, |link, _, _| link),
+        Some(first)
+    );
+    let during = Spec::native(3, 3).packet(&llc(0x0800, b"during"))?;
+    let during = capture_for(&mut owner, &during, first.station)?;
+    check(owner.data_policy(&[first], POLICY))?;
+    let mut releases = Releases::default();
+    owner.receive(old, 1, |_| true, |event| releases.emit(event));
+    owner.receive(during, 2, |_| true, |event| releases.emit(event));
+    assert_eq!(
+        releases.rejected,
+        [
+            (1, rx_dispatch::Error::Admission(Error::Changed)),
+            (3, rx_dispatch::Error::Admission(Error::Changed))
+        ]
+    );
+    assert_eq!(
+        owner
+            .with_link(first.station, |_, _, tables| floor(tables, identity))
+            .ok_or("link")??,
+        Some(pn(0)?)
+    );
+    owner.receive(other, 3, |_| true, |event| releases.emit(event));
+    assert_eq!(releases.delivered, [2]);
+    let fresh = Spec::native(4, 4).packet(&llc(0x0800, b"fresh"))?;
+    let fresh = capture_for(&mut owner, &fresh, first.station)?;
+    // Idempotent acknowledgement does not mint a different incarnation.
+    check(owner.data_policy(&[first], POLICY))?;
+    owner.receive(fresh, 4, |_| true, |event| releases.emit(event));
+    assert_eq!(releases.delivered, [2, 4]);
+    assert_eq!(
+        owner.with_link(first.station, |link, _, _| link),
+        Some(first)
+    );
+    assert_eq!(
+        owner
+            .with_link(first.station, |_, _, tables| floor(tables, identity))
+            .ok_or("link")??,
+        Some(pn(4)?)
+    );
     Ok(())
 }

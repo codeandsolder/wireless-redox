@@ -22,7 +22,7 @@ use wireless_mt7925::{
     management_rx::Capture as ManagementCapture,
     rx::{FragmentRange, PacketKind},
     rx_admission::{
-        self, Admitted, Assembly, Binding, Input, Limits, Link, Part, Policy, Progress,
+        self, Admitted, Assembly, Binding, DataPolicy, Input, Limits, Link, Part, Progress,
     },
     rx_dispatch,
     rx_normalize::{self, Context, Format},
@@ -200,7 +200,7 @@ impl Queued {
         frame: rx_normalize::Frame<'_, '_, CpuPacket>,
         epoch: Epoch,
         link: Link,
-        policy: Policy,
+        policy: DataPolicy,
         tables: &KeyTables<'_, K>,
     ) -> core::result::Result<Self, ReceiveError> {
         let count = frame.owner_count();
@@ -396,6 +396,7 @@ impl Fragments {
         &mut self,
         packet: Queued,
         link: Link,
+        policy: DataPolicy,
         tables: &KeyTables<'_, K>,
         now: u64,
     ) -> core::result::Result<rx_fragments::Progress, FragmentReject> {
@@ -405,7 +406,7 @@ impl Fragments {
                 error: rx_admission::Error::Link,
             });
         }
-        if let Err(error) = packet.binding().check_current(link, tables) {
+        if let Err(error) = packet.binding().check_current(link, policy, tables) {
             return Err(FragmentReject {
                 owner: packet,
                 error,
@@ -516,7 +517,7 @@ impl Complete {
     pub(crate) fn admit<K: AsRef<[u8]>, S: Stage>(
         self,
         link: Link,
-        policy: Policy,
+        policy: DataPolicy,
         aggregate: AggregateFormat,
         tables: &mut KeyTables<'_, K>,
         mut stage: S,
@@ -561,7 +562,7 @@ impl CompleteFragments {
     pub(crate) fn admit<K: AsRef<[u8]>, S: Stage>(
         self,
         link: Link,
-        policy: Policy,
+        policy: DataPolicy,
         tables: &mut KeyTables<'_, K>,
         payload_limit: usize,
         mut stage: S,
@@ -618,7 +619,7 @@ pub(crate) trait Owner {
         &mut self,
         epoch: Epoch,
         metadata: &Metadata,
-        visit: impl FnOnce(Link, Policy, &KeyTables<'_, Self::Key>) -> R,
+        visit: impl FnOnce(Link, DataPolicy, &KeyTables<'_, Self::Key>) -> R,
     ) -> Option<R>;
 
     fn mpdu(&mut self, packet: Complete) -> Result;

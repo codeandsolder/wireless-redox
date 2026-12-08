@@ -227,6 +227,11 @@ impl<'a> Request<'a> {
             connection,
             address,
             state,
+            translation: self
+                .record(0x2b)
+                .and_then(|body| body.get(2))
+                .map(|disabled| *disabled == 0)
+                .or_else(|| previous.and_then(|original| original.translation)),
             aid: self
                 .association_id()
                 .or_else(|| previous.map(|original| original.aid))?,
@@ -1191,20 +1196,8 @@ pub struct BssMembership {
     pub mac: [u8; 6],
 }
 
-/// Qualified PHY/rate information for the pre-association management
-/// link. The upper MAC obtains these from the held BSS and its local
-/// PHY inventory, not from an arbitrary firmware WCID.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct InitialPhy {
-    /// Peer PHY and aggregation geometry.
-    pub peer: PeerPhy,
-    /// Firmware BSS legacy and extended PHY mode bitsets.
-    pub modes: [u8; 2],
-    /// Band-local supported legacy rate bitmap.
-    pub rates: u16,
-    /// Whether the original peer advertises WMM.
-    pub qos: bool,
-}
+mod peer_phy;
+pub use peer_phy::InitialPhy;
 
 /// The exact initial BSS/peer configuration for a client association.
 /// The BSS stays disconnected and data admission is closed. Only
@@ -1306,10 +1299,9 @@ impl InitialPeer {
             qos: self.phy.qos,
             newly: true,
         })?;
-        sta.phy(self.phy.peer)?;
-        sta.rates(self.phy.peer.band, self.phy.rates, None)?;
+        self.phy.encode(&mut sta)?;
         sta.state(StationState::None, None)?;
-        sta.translation(Distribution::ToDs, false)?;
+        sta.translation(Distribution::ToDs, true)?;
         sta.finish()
     }
 }
@@ -1365,6 +1357,8 @@ pub struct PeerProgram {
     pub state: StationState,
     /// Original acknowledged peer association identifier.
     pub aid: u16,
+    /// Last acknowledged header-translation state, if explicitly programmed.
+    pub translation: Option<bool>,
 }
 
 /// Block Ack direction.
@@ -1511,6 +1505,8 @@ pub struct PeerPhy {
     pub band: Band,
     /// Firmware PHY bitset.
     pub modes: u8,
+    /// Basic legacy rates, in the local band inventory order.
+    pub basic_rates: u16,
     /// Negotiated A-MPDU maximum exponent.
     pub ampdu_exponent: u8,
     /// Negotiated A-MPDU density.
@@ -1655,15 +1651,18 @@ impl<'a> Sta<'a> {
     /// Invalid RF band or A-MPDU limits, duplicate record.
     #[inline(never)]
     pub fn phy(&mut self, phy: PeerPhy) -> Result<(), Error> {
-        let rates = match phy.band {
-            Band::Ghz2 => 0x000f_u16,
-            Band::Ghz5 | Band::Ghz6 => 0x0540_u16,
+        let mask = match phy.band {
+            Band::Ghz2 => 0x0fff_u16,
+            Band::Ghz5 | Band::Ghz6 => 0x00ff_u16,
             _ => return Err(Error::Geometry),
         };
         if phy.ampdu_exponent > 7 || phy.ampdu_density > 7 || phy.modes == 0 {
             return Err(Error::Geometry);
         }
-        let [lo, hi] = rates.to_le_bytes();
+        if phy.basic_rates == 0 || phy.basic_rates & !mask != 0 {
+            return Err(Error::Geometry);
+        }
+        let [lo, hi] = phy.basic_rates.to_le_bytes();
         self.writer.append(
             0x15,
             &[
@@ -2171,6 +2170,7 @@ impl<'a> Plan<'a> {
                 program.connection != original.connection
                     || program.address != original.address
                     || program.state != next
+                    || program.translation != original.translation
             })
             || sta.record(0).is_some_and(|body| body.get(14) != Some(&1))
             || sta.record(6).is_some()

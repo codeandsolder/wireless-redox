@@ -7,7 +7,7 @@
 
 use super::{Error as DispatchError, Mpdu, Rejected, Software};
 use crate::{
-    rx_admission::{Binding, Error as AdmissionError, Link, Policy},
+    rx_admission::{Binding, DataPolicy, Error as AdmissionError, Link, Policy},
     session::Epoch,
     status::Station,
 };
@@ -46,7 +46,7 @@ pub enum Error {
 #[derive(Debug)]
 pub struct LinkState<K> {
     link: Link,
-    policy: Policy,
+    policy: DataPolicy,
     group: Option<K>,
     open: bool,
 }
@@ -241,7 +241,7 @@ where
         link.revision = next_revision(&mut self.revision)?;
         self.links.as_mut()[usize::from(link.id)] = Some(LinkState {
             link,
-            policy,
+            policy: DataPolicy::new(policy, link.revision),
             group: Some(group),
             open: false,
         });
@@ -298,7 +298,7 @@ where
         Ok(())
     }
 
-    /// Change policy only on a closed link.
+    /// Change physical receive framing only on a closed link.
     /// # Errors
     /// Missing station or still-open admission.
     pub fn policy(&mut self, station: Station, policy: Policy) -> Result<(), Error> {
@@ -306,8 +306,60 @@ where
         if slot.open {
             return Err(Error::State);
         }
-        slot.policy = policy;
+        // Opening renews both the physical link and data revisions.
+        slot.policy = DataPolicy::new(policy, slot.link.revision);
         Ok(())
+    }
+
+    /// Atomically change the host-only data policy of the supplied active
+    /// links, retaining management RX and key/replay ownership. All old
+    /// buffered data owners are rejected before reorder/delivery; a
+    /// return to an identical policy cannot revive a previous capture.
+    /// # Errors
+    /// Empty, duplicate or stale links, changed physical RX configuration,
+    /// unavailable keys, or revision exhaustion. No partial change.
+    pub fn data_policy<M>(&mut self, links: &[Link], policy: Policy) -> Result<bool, Error>
+    where
+        K: DerefMut<Target = Keys<M>>,
+    {
+        if links.is_empty() || self.pairwise.is_none() || policy.port.protocol < 1536 {
+            return Err(Error::State);
+        }
+        let slots = self.links.as_ref();
+        for (index, link) in links.iter().enumerate() {
+            let slot = slots
+                .get(usize::from(link.id))
+                .and_then(Option::as_ref)
+                .filter(|slot| slot.open && slot.link == *link && slot.group.is_some())
+                .ok_or(Error::Identity)?;
+            let previous = slot.policy.configuration();
+            if links[..index].iter().any(|old| old.id == link.id)
+                || previous.role != policy.role
+                || previous.four_address != policy.four_address
+                || previous.direct_link_peer != policy.direct_link_peer
+                || previous.offload != policy.offload
+                || previous.port.protocol != policy.port.protocol
+            {
+                return Err(Error::Identity);
+            }
+        }
+        // The entire batch is already validated. An unchanged policy is
+        // idempotent and need not discard valid queued packets.
+        if links.iter().all(|link| {
+            slots[usize::from(link.id)]
+                .as_ref()
+                .is_some_and(|slot| slot.policy.configuration() == policy)
+        }) {
+            return Ok(false);
+        }
+        let revision = next_revision(&mut self.revision)?;
+        for link in links {
+            // The checked exclusive slots cannot change here.
+            if let Some(slot) = self.links.as_mut()[usize::from(link.id)].as_mut() {
+                slot.policy = DataPolicy::new(policy, revision);
+            }
+        }
+        Ok(true)
     }
 
     /// Open an original link after acknowledged firmware programming and
@@ -329,6 +381,7 @@ where
             return Err(Error::State);
         }
         slot.link.revision = next_revision(&mut self.revision)?;
+        slot.policy = DataPolicy::new(slot.policy.configuration(), slot.link.revision);
         slot.open = true;
         Ok(slot.link)
     }
@@ -365,7 +418,7 @@ where
     pub fn with_link<M, R>(
         &mut self,
         station: Station,
-        visit: impl FnOnce(Link, Policy, &mut KeyTables<'_, M>) -> R,
+        visit: impl FnOnce(Link, DataPolicy, &mut KeyTables<'_, M>) -> R,
     ) -> Option<R>
     where
         K: DerefMut<Target = Keys<M>>,
@@ -483,7 +536,7 @@ fn resolve<'a, K, M>(
     pairwise: &'a mut Option<K>,
     links: &'a mut [Option<LinkState<K>>],
     station: Station,
-) -> Option<(Link, Policy, KeyTables<'a, M>)>
+) -> Option<(Link, DataPolicy, KeyTables<'a, M>)>
 where
     K: DerefMut<Target = Keys<M>>,
 {
@@ -509,7 +562,7 @@ pub enum Released<'a, M, P> {
         /// Current link including its admission revision.
         link: Link,
         /// Current association policy.
-        policy: Policy,
+        policy: DataPolicy,
         /// Exact live pairwise and group tables.
         tables: KeyTables<'a, M>,
     },
@@ -542,13 +595,13 @@ fn validate<K, M>(
 where
     K: DerefMut<Target = Keys<M>>,
 {
-    let (link, _, tables) =
+    let (link, policy, tables) =
         resolve(pairwise, links, binding.link().station).ok_or(DispatchError::Closed)?;
     if !current(link) {
         return Err(DispatchError::Admission(AdmissionError::Link));
     }
     binding
-        .check_current(link, &tables)
+        .check_current(link, policy, &tables)
         .map_err(DispatchError::Admission)
 }
 
@@ -569,7 +622,7 @@ fn deliver<K, M, P: Mpdu>(
                 return Err(DispatchError::Admission(AdmissionError::Link));
             }
             binding
-                .check_current(link, &tables)
+                .check_current(link, policy, &tables)
                 .map_err(DispatchError::Admission)?;
             Ok((link, policy, tables))
         });

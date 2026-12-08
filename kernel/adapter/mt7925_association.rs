@@ -35,7 +35,7 @@ use wireless_mt7925::{
     mac_txs::Status,
     management_rx::{Capture as ManagementCapture, Source as ManagementSource},
     rx::PacketKind,
-    rx_admission::{Binding, Error as AdmissionError, Link, Policy},
+    rx_admission::{Binding, DataPolicy, Error as AdmissionError, Link, Policy},
     rx_dispatch::{
         self, Mpdu, Software,
         peer::{self, KeyLease, Lane, LaneTicket, LinkState, Peer, Released},
@@ -238,7 +238,7 @@ impl PeerEntry {
         let fragments = &mut self.fragments;
         self.owner
             .with_link(binding.link().station, |link, policy, tables| {
-                binding.check_current(link, tables)?;
+                binding.check_current(link, policy, tables)?;
                 // A sequence is link- and traffic-domain specific, unlike BA.
                 let index = fragments.iter().position(|entry| {
                     entry.binding.link() == link
@@ -265,7 +265,7 @@ impl PeerEntry {
                     }
                 };
                 let entry = fragments.get_mut(index).ok_or(EINVAL)?;
-                match entry.collector.push(packet, link, tables, now) {
+                match entry.collector.push(packet, link, policy, tables, now) {
                     Ok(Progress::Pending) => Ok(None),
                     Ok(Progress::Complete) => {
                         let entry = fragments.remove(index).map_err(|_| EINVAL)?;
@@ -554,6 +554,52 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Producer<'_,
                 .active_ba(ticket.peer(), ticket.tid())
                 .is_some_and(|(active, _)| active == ticket)
         }
+    }
+
+    /// Update host data authorization on the acknowledged associated
+    /// WCIDs without closing management RX or resetting key replay state.
+    /// Port and the producer gate serialize the shared and native join.
+    pub(crate) fn data_policy(
+        &self,
+        links: &[Link],
+        policy: Policy,
+    ) -> core::result::Result<(), Failure> {
+        use wireless_mt7925::control::{BssState, StationState};
+        let first = links.first().ok_or(EINVAL)?;
+        let mut state = self.association.state.lock();
+        if !self.association.admitted(&state) {
+            return Err(EPIPE.into());
+        }
+        let entry = state.peer(first.peer).ok_or(ENOENT)?;
+        for link in links {
+            if link.peer != first.peer || !self.association.current(*link) {
+                return Err(ENOENT.into());
+            }
+            self.association
+                .stations
+                .encode(|registry| {
+                    let record = registry.record(link.station)?;
+                    let (interface, _) = registry.interface(link.station)?;
+                    let parent = registry.record(interface)?;
+                    if record.peer_program().is_none_or(|program| {
+                        program.state != StationState::Associated
+                            || program.translation != Some(policy.offload.translation)
+                    }) || parent
+                        .bss_profile()
+                        .is_none_or(|profile| profile.state != BssState::Connected)
+                    {
+                        return Err(wireless_mt7925::station::Error::Phase);
+                    }
+                    Ok(())
+                })
+                .map_err(super::mt7925_station::Failure::Registry)?;
+        }
+        if entry.owner.data_policy(links, policy)? {
+            for link in links {
+                entry.discard_fragments(link.station);
+            }
+        }
+        Ok(())
     }
 
     /// Borrow the exact live association key table without duplicating
@@ -927,7 +973,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
             entry.owner.with_link(station, |link, policy, keys| {
                 OwnerContext::Peer(PeerContext {
                     link,
-                    policy,
+                    policy: policy.configuration(),
                     key: keys.pairwise.as_deref().and_then(local::live_epoch),
                 })
             })
@@ -1512,7 +1558,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> mt7925_rx::O
         &mut self,
         epoch: Epoch,
         metadata: &Metadata,
-        visit: impl FnOnce(Link, Policy, &KeyTables<'_, Material>) -> R,
+        visit: impl FnOnce(Link, DataPolicy, &KeyTables<'_, Material>) -> R,
     ) -> Option<R> {
         let mut state = self.state.lock();
         if !self.admitted(&state) {

@@ -1142,8 +1142,13 @@ static PREPARE_NATIVE_PEER: fn(
     mlme::Ticket,
     wireless_cfg80211::regulatory::Ticket,
     wireless_mt7925::regulatory::Permit,
-    wireless_mt7925::control::InitialPhy,
 ) -> DResult<mlme::Effect> = ManagementTransport::prepare_peer;
+#[used]
+static JOIN_DATA_POLICY: fn(&ManagementTransport, mlme::Ticket) -> DResult<mlme::Effect> =
+    ManagementTransport::join_data_policy;
+#[used]
+static REQUEST_PORT: fn(&ManagementTransport, bool) -> DResult<mlme::Effect> =
+    ManagementTransport::request_port;
 #[used]
 static MARK_AUTHENTICATED: fn(&ManagementTransport, mlme::Ticket) -> DResult<mlme::Effect> =
     ManagementTransport::mark_authenticated;

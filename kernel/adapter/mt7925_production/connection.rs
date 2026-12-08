@@ -64,7 +64,6 @@ where
         ticket: Ticket,
         grant: wireless_cfg80211::regulatory::Ticket,
         permit: wireless_mt7925::regulatory::Permit,
-        phy: wireless_mt7925::control::InitialPhy,
         now: u64,
     ) -> DResult<PeerPreparation> {
         use wireless_ieee80211::element::{ElementId, Elements};
@@ -98,6 +97,14 @@ where
                 }
             }
         }
+        let band = self
+            .profile
+            .hardware()
+            .bands()
+            .find(|band| band.band() == permit.channel().control.band)
+            .ok_or(dispatch::Error::UNSUPPORTED)?;
+        let phy = wireless_mt7925::control::InitialPhy::from_bss(band, view.preferred.ies)
+            .map_err(|_| dispatch::Error::PROTOCOL)?;
         Ok(PeerPreparation {
             interface: route.interface,
             peer: route.peer,
@@ -630,7 +637,6 @@ where
         ticket: Ticket,
         grant: wireless_cfg80211::regulatory::Ticket,
         permit: wireless_mt7925::regulatory::Permit,
-        phy: wireless_mt7925::control::InitialPhy,
     ) -> DResult<Effect> {
         self.port
             .with_live(|mut live| {
@@ -641,7 +647,6 @@ where
                         ticket,
                         grant,
                         permit,
-                        phy,
                         crate::mt7925::monotonic_ms(),
                     )
                 })??;
@@ -827,6 +832,71 @@ where
                 .map_err(advance_error)
             })
             .map_err(errno)?
+    }
+
+    /// Apply the host-controlled port to the original associated WCIDs,
+    /// then acknowledge the exact MLME work while the producer gate still
+    /// excludes concurrent native data capture and doorbell admission.
+    #[inline(never)]
+    pub(crate) fn join_data_policy(&self, ticket: Ticket) -> DResult<Effect> {
+        let mut links =
+            KVVec::with_capacity(wireless_mac80211::mlme::topology::LINK_COUNT, GFP_KERNEL)
+                .map_err(|_| dispatch::Error::NO_MEMORY)?;
+        self.port
+            .with_live(|mut live| {
+                let mut applied = false;
+                let result = live.association.with_producer(|producer| {
+                    self.core.live(self.wiphy, |frontend, registry| {
+                        let device = (self.project)(frontend)?;
+                        let now = crate::mt7925::monotonic_ms();
+                        let (completion, policy) = device.data.data_transition(
+                            registry,
+                            self.interface,
+                            ticket,
+                            &mut links,
+                            now,
+                        )?;
+                        let peer = device.data.station_mut(self.interface)?.peer_mut()?;
+                        producer
+                            .refresh_tx_keys(peer)
+                            .map_err(|error| advance_error(error.into()))?;
+                        if policy.port.authorized
+                            && peer.policy().protected_data
+                            && !(0..4).any(|index| {
+                                wireless_mac80211::runtime::tx::key::KeyAuthority::epoch(
+                                    peer.keys(),
+                                    index,
+                                )
+                                .is_some()
+                            })
+                        {
+                            return Err(dispatch::Error::PERMISSION);
+                        }
+                        producer
+                            .data_policy(&links, policy)
+                            .map_err(|error| advance_error(error.into()))?;
+                        applied = true;
+                        device.complete_connection(self.interface, ticket, completion, now)
+                    })?
+                });
+                if applied && result.is_err() {
+                    live.interface_fault(kernel::error::code::EIO);
+                }
+                result
+            })
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?
+    }
+
+    /// Request a controlled-port transition from the actual shared peer.
+    pub(crate) fn request_port(&self, open: bool) -> DResult<Effect> {
+        self.core.live(self.wiphy, |frontend, registry| {
+            (self.project)(frontend)?.data.request_port(
+                registry,
+                self.interface,
+                open,
+                crate::mt7925::monotonic_ms(),
+            )
+        })?
     }
 
     /// Encode the actual retained authentication request into its final

@@ -85,6 +85,35 @@ pub struct Policy {
     pub offload: Offload,
 }
 
+/// Live data-plane policy incarnation.
+///
+/// Management RX uses the separate
+/// link revision: opening/closing the controlled port must not replace a
+/// WCID, reset replay, or invalidate the ongoing management exchange.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DataPolicy {
+    configuration: Policy,
+    revision: NonZeroU64,
+}
+
+impl DataPolicy {
+    /// Bind the configuration to an original non-reusable policy revision.
+    /// The association owner allocates a new revision for each change.
+    #[must_use = "retain the original data admission incarnation"]
+    pub const fn new(configuration: Policy, revision: NonZeroU64) -> Self {
+        Self {
+            configuration,
+            revision,
+        }
+    }
+
+    /// Original configuration.
+    #[must_use = "apply the actual current data policy"]
+    pub const fn configuration(self) -> Policy {
+        self.configuration
+    }
+}
+
 /// Original receive metadata and its normalized borrowed bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct Input<'a> {
@@ -198,6 +227,7 @@ fn native_header(bytes: Span<'_>) -> Result<([u8; MAX_DATA_HEADER_BYTES], usize)
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding {
     link: Link,
+    data_revision: NonZeroU64,
     control: FrameControl,
     sequence: SequenceControl,
     qos: Option<QosControl>,
@@ -285,9 +315,17 @@ impl Binding {
     ///
     /// # Errors
     /// Retired/recreated WCID, association or key.
-    pub fn check_current<K>(self, link: Link, tables: &KeyTables<'_, K>) -> Result<(), Error> {
+    pub fn check_current<K>(
+        self,
+        link: Link,
+        policy: DataPolicy,
+        tables: &KeyTables<'_, K>,
+    ) -> Result<(), Error> {
         if self.link != link {
             return Err(Error::Link);
+        }
+        if self.data_revision != policy.revision {
+            return Err(Error::Changed);
         }
         if let Some(key) = self.key_epoch() {
             tables.get(key.identity().scope)?.check_epoch(key)?;
@@ -297,6 +335,7 @@ impl Binding {
 
     fn same_mpdu(&self, other: &Self) -> bool {
         self.link == other.link
+            && self.data_revision == other.data_revision
             && self.control == other.control
             && self.sequence == other.sequence
             && self.qos == other.qos
@@ -460,9 +499,11 @@ pub fn capture<K>(
     epoch: Epoch,
     link: Link,
     input: Input<'_>,
-    policy: Policy,
+    policy: DataPolicy,
     tables: &KeyTables<'_, K>,
 ) -> Result<Binding, Error> {
+    let data_revision = policy.revision;
+    let policy = policy.configuration();
     if link.station.epoch != epoch || link.station.wlan != input.metadata.wlan {
         return Err(Error::Link);
     }
@@ -492,6 +533,7 @@ pub fn capture<K>(
     let key = capture_key(input, link, header, tables)?;
     let binding = Binding {
         link,
+        data_revision,
         control: header.control,
         sequence: header.sequence,
         qos: header.qos,
@@ -590,19 +632,23 @@ pub enum Admitted {
 }
 
 fn recheck<K>(
-    part: Part<'_>,
+    part: &Part<'_>,
     link: Link,
-    policy: Policy,
+    policy: DataPolicy,
     tables: &KeyTables<'_, K>,
 ) -> Result<(), Error> {
-    part.binding.check_current(link, tables)?;
+    part.binding.check_current(link, policy, tables)?;
     if capture(link.station.epoch, link, part.input, policy, tables)? != part.binding {
         return Err(Error::Changed);
     }
     Ok(())
 }
 
-fn translated(part: Part<'_>, policy: Policy, delivery_port: Port) -> Result<Delivery<'_>, Error> {
+fn translated<'a>(
+    part: &Part<'a>,
+    policy: Policy,
+    delivery_port: Port,
+) -> Result<Delivery<'a>, Error> {
     let binding = part.binding;
     let ethernet = Ethernet::from_wire(part.input.bytes).map_err(rx_data::Error::from)?;
     let destination = ethernet.header.destination;
@@ -635,7 +681,9 @@ fn translated(part: Part<'_>, policy: Policy, delivery_port: Port) -> Result<Del
     Ok(Delivery::ethernet(ethernet, delivery_port)?)
 }
 
-fn native_body(part: Part<'_>) -> Result<([u8; MAX_DATA_HEADER_BYTES], usize, Span<'_>), Error> {
+fn native_body<'a>(
+    part: &Part<'a>,
+) -> Result<([u8; MAX_DATA_HEADER_BYTES], usize, Span<'a>), Error> {
     let (storage, len) = native_header(part.input.bytes)?;
     let iv = if matches!(part.input.format, Format::Native { restored_iv: true }) {
         8
@@ -726,7 +774,7 @@ fn michael<'a, K: AsRef<[u8]>>(
 }
 
 fn delivery<'a, K: AsRef<[u8]>>(
-    part: Part<'a>,
+    part: &Part<'a>,
     policy: Policy,
     aggregate: AggregateFormat,
     tables: &KeyTables<'_, K>,
@@ -781,7 +829,7 @@ fn commit<K>(
 pub fn admit<'a, K: AsRef<[u8]>>(
     parts: &[Part<'a>],
     link: Link,
-    policy: Policy,
+    policy: DataPolicy,
     aggregate: AggregateFormat,
     tables: &mut KeyTables<'_, K>,
     output: &mut [Option<Delivery<'a>>],
@@ -799,7 +847,7 @@ pub fn admit<'a, K: AsRef<[u8]>>(
 fn admit_inner<'a, K: AsRef<[u8]>>(
     parts: &[Part<'a>],
     link: Link,
-    policy: Policy,
+    policy: DataPolicy,
     aggregate: AggregateFormat,
     tables: &mut KeyTables<'_, K>,
     output: &mut [Option<Delivery<'a>>],
@@ -813,8 +861,8 @@ fn admit_inner<'a, K: AsRef<[u8]>>(
         if part.binding.boundary != expected || !first.same_mpdu(&part.binding) {
             return Err(Error::Boundary);
         }
-        recheck(*part, link, policy, tables)?;
-        *slot = delivery(*part, policy, aggregate, tables)?;
+        recheck(part, link, policy, tables)?;
+        *slot = delivery(part, policy.configuration(), aggregate, tables)?;
     }
     let number = first.key.map(CapturedKey::number);
     commit(first, tables, number.as_slice())
@@ -835,7 +883,7 @@ impl Binding {
         {
             return Err(Error::Boundary);
         }
-        let (storage, len, body) = native_body(Part {
+        let (storage, len, body) = native_body(&Part {
             binding: self,
             input,
         })?;
@@ -890,7 +938,7 @@ pub struct Reassembled<'a> {
 pub fn admit_fragments<'data: 'a, 'a, K: AsRef<[u8]>>(
     parts: &[Part<'data>],
     link: Link,
-    policy: Policy,
+    policy: DataPolicy,
     tables: &mut KeyTables<'_, K>,
     payload_limit: usize,
     scratch: &'a mut [&'data [u8]],
@@ -901,14 +949,14 @@ pub fn admit_fragments<'data: 'a, 'a, K: AsRef<[u8]>>(
     let first = parts.first().ok_or(Error::Boundary)?;
     let binding = first.binding;
     let signature = binding.fragment(first.input)?;
-    let (storage, header_len, _) = native_body(*first)?;
+    let (storage, header_len, _) = native_body(first)?;
     let frame = Frame::parse(&storage[..header_len]).map_err(|_| Error::Header)?;
     let mut numbers = [PacketNumber::from_le_octets([0; 6]); rx_fragments::FRAGMENTS];
     let mut count = 0;
     let mut payload_length = 0usize;
     let mut number_count = 0;
     for (index, part) in parts.iter().enumerate() {
-        recheck(*part, link, policy, tables)?;
+        recheck(part, link, policy, tables)?;
         let fragment = part.binding.fragment(part.input)?;
         signature.check_sequence(fragment)?;
         if usize::from(fragment.number()) != index
@@ -917,7 +965,7 @@ pub fn admit_fragments<'data: 'a, 'a, K: AsRef<[u8]>>(
         {
             return Err(Error::Boundary);
         }
-        let (_, _, body) = native_body(*part)?;
+        let (_, _, body) = native_body(part)?;
         payload_length = payload_length
             .checked_add(body.len())
             .filter(|length| *length <= payload_limit)
@@ -936,6 +984,7 @@ pub fn admit_fragments<'data: 'a, 'a, K: AsRef<[u8]>>(
     if payload.len() != payload_length {
         return Err(Error::Storage);
     }
+    let policy = policy.configuration();
     let payload = michael(binding, frame, payload, policy, tables, numbers)?;
     let port = policy.cleartext.admit(binding.key.is_some(), policy.port)?;
     let delivery = checked_delivery(native_delivery(

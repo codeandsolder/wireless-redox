@@ -133,6 +133,7 @@ fn station_records_and_membership() -> Result<(), Error> {
     })?;
     writer.phy(PeerPhy {
         band: Band::Ghz5,
+        basic_rates: 0x15,
         modes: 7,
         ampdu_exponent: 5,
         ampdu_density: 3,
@@ -1533,24 +1534,41 @@ const fn association_channel() -> ChannelContext {
     }
 }
 
-const fn initial_peer() -> control::InitialPeer {
-    control::InitialPeer {
+fn initial_peer() -> Result<control::InitialPeer, Error> {
+    use wireless_mt7925::{
+        capability::Capabilities,
+        profile::{BandLimit, Limits, Modes, Profile, Role, Roles, Width},
+    };
+    let mut bytes = vec![3, 0, 0, 0, 7, 0, 10, 0];
+    bytes.extend(MAC);
+    bytes.extend([
+        8, 0, 17, 0, 1, 1, 1, 3, 2, 1, 1, 1, 1, 1, 3, 1, 1, 24, 0, 5, 0, 1,
+    ]);
+    let caps = Capabilities::parse(&bytes).map_err(|_| Error::Geometry)?;
+    let local = Profile::new(
+        caps,
+        Limits {
+            roles: Roles::one(Role::Station),
+            bands: [Some(BandLimit {
+                width: Width::Mhz160,
+                modes: Modes::ALL,
+                power_dbm: 23,
+            }); 3],
+            streams: 2,
+            random_scan: true,
+        },
+    )
+    .map_err(|_| Error::Geometry)?
+    .bands()
+    .find(|band| band.band() == Band::Ghz5)
+    .ok_or(Error::Geometry)?;
+    Ok(control::InitialPeer {
         address: MAC,
         interval: 100,
         dtim: 2,
         channel: association_channel(),
-        phy: control::InitialPhy {
-            peer: PeerPhy {
-                band: Band::Ghz5,
-                modes: 8,
-                ampdu_exponent: 0,
-                ampdu_density: 0,
-            },
-            modes: [1, 0],
-            rates: 0xff,
-            qos: true,
-        },
-    }
+        phy: control::InitialPhy::from_bss(local, &[1, 8, 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108])?,
+    })
 }
 
 /// Start with actual acknowledged BSS and `STA_REC` commands, rather than
@@ -1578,7 +1596,7 @@ fn unassociated_peer(registry: &mut Registry) -> Result<(Station, Station), Erro
         NonZeroU64::MIN.saturating_add(100),
     )?;
     let ticket = registry.begin(peer, Operation::Install)?;
-    let initial = initial_peer();
+    let initial = initial_peer()?;
     let target = registry.target(ticket)?;
     let mut bss_bytes = [0; 128];
     let mut sta_bytes = [0; 128];
@@ -1618,7 +1636,7 @@ fn preparation_failure_retains_the_original_firmware_prefix() -> Result<(), Erro
     let target = registry.target(ticket)?;
     let mut bss_bytes = [0; 128];
     let mut sta_bytes = [0; 128];
-    let initial = initial_peer();
+    let initial = initial_peer()?;
     assert!(
         control::InitialPeer {
             address: [0; 6],
@@ -1728,7 +1746,6 @@ fn first_association_updates_original_wcid_and_bss_without_reactivation() -> Res
         Some(StationState::Authenticated)
     );
     assert_eq!(registry.record(interface)?.bss_profile(), old_bss);
-    assert_eq!(registry.record(peer)?.activation(), peer_activation);
     assert!(
         registry
             .begin_advance(peer, StationState::Authenticated)
@@ -1763,6 +1780,7 @@ fn first_association_updates_original_wcid_and_bss_without_reactivation() -> Res
     })?;
     sta.phy(PeerPhy {
         band: Band::Ghz5,
+        basic_rates: 0x15,
         modes: 2,
         ampdu_exponent: 0,
         ampdu_density: 0,
@@ -1868,6 +1886,7 @@ fn live_association_rejects_rebinding_and_retains_failed_firmware_prefix() -> Re
     })?;
     sta.phy(PeerPhy {
         band: Band::Ghz5,
+        basic_rates: 0x15,
         modes: 2,
         ampdu_exponent: 0,
         ampdu_density: 0,

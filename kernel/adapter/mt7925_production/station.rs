@@ -322,6 +322,30 @@ impl StationOwner {
             .ok_or(dispatch::Error::STALE)
     }
 
+    fn data_link(
+        &self,
+        registry: &Registry<'_, impl ProfileSource>,
+        ticket: mlme::Ticket,
+        link: &LinkOwner,
+    ) -> dispatch::Result<management_rx::Binding> {
+        let binding = self
+            .management
+            .get(usize::from(link.number()))
+            .and_then(|binding| *binding)
+            .ok_or(dispatch::Error::NO_LINK)?;
+        if binding.rx().connection != ticket.connection()
+            || binding.rx().lifetime != link.inventory.lifetime()
+            || registry.live_link(link.inventory)?.address != link.native.addresses.local
+            || binding.source().link() != link.native
+            || management_rx::Binding::new(binding.source(), self.physical, &self.native)
+                .map_err(management_error)?
+                != binding
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(binding)
+    }
+
     /// Retain the current association's negotiated QoS map. Validation
     /// precedes replacing original storage; None restores default DSCP.
     pub(crate) fn qos_map(&mut self, map: Option<KVVec<u8>>) -> dispatch::Result<()> {
@@ -1645,6 +1669,136 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return Err(dispatch::Error::STALE);
         }
         Ok(number)
+    }
+
+    /// Revalidate the exact shared installation/authorization work and
+    /// return the original native links whose data policy must be joined.
+    /// No data transition can acknowledge unqualified scheduler queues.
+    #[inline(never)]
+    pub(crate) fn data_transition(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        links: &mut KVVec<rx_admission::Link>,
+        now: u64,
+    ) -> dispatch::Result<(DriverCompletion, rx_admission::Policy)> {
+        use wireless_mac80211::rx_data::{Cleartext, Port, Role};
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        let activation = connection.binding().activation();
+        let peer = owner.peer()?;
+        if connection.binding().id() != ticket.connection()
+            || peer.connection() != ticket.connection()
+            || registry.running(id)? != activation
+            || owner.activation.is_none()
+            || owner.key_pending.is_some()
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let work = owner
+            .native
+            .driver_work(ticket)
+            .map_err(dispatch::owners::mlme_error)?;
+        let (completion, authorized, required) = match work {
+            mlme::Work::InstallAssociation(_, association) => (
+                DriverCompletion::Installed(true),
+                false,
+                Some(association.links),
+            ),
+            mlme::Work::SetPort(_, open) => (DriverCompletion::Port(true), open, None),
+            _ => return Err(dispatch::Error::STALE),
+        };
+        let original = owner.original()?;
+        let mut mask = 0u16;
+        links.clear();
+        for link in owner.links.iter().flatten() {
+            let number = link.number();
+            let bit = 1u16
+                .checked_shl(u32::from(number))
+                .ok_or(dispatch::Error::NO_LINK)?;
+            let management = owner.data_link(registry, ticket, link)?;
+            let source = management.rx();
+            if required.is_none() && owner.native.admission(source) == Admission::Closed {
+                continue;
+            }
+            if mask & bit != 0 || link.native != management.source().link() {
+                return Err(dispatch::Error::STALE);
+            }
+            let route = link
+                .queues
+                .select(true, PriorityInput::Default, link.wmm, None)
+                .map_err(station::mac_error)?;
+            let binding = link.binding.ok_or(dispatch::Error::STALE)?;
+            // Revocation must remain possible when RF has already expired.
+            if authorized || required.is_some() {
+                link.proofs
+                    .validate(&mut self.rf.owner(), now)
+                    .map_err(|_| dispatch::Error::PERMISSION)?;
+                binding.validate(registry, &mut self.rf.owner(), &owner.native, route, now)?;
+            }
+            links
+                .push(link.native, GFP_KERNEL)
+                .map_err(|_| dispatch::Error::NO_MEMORY)?;
+            mask |= bit;
+        }
+        if mask == 0
+            || required.is_some_and(|required| mask != required)
+            || (required.is_some() && mask & (1 << original.target.primary()) == 0)
+        {
+            return Err(dispatch::Error::NO_LINK);
+        }
+        let port = peer.policy();
+        Ok((
+            completion,
+            rx_admission::Policy {
+                role: Role::Station,
+                four_address: false,
+                direct_link_peer: false,
+                port: Port {
+                    authorized,
+                    protocol: port.ethertype,
+                },
+                cleartext: if port.protected_data {
+                    Cleartext::ControlPortOnly
+                } else {
+                    Cleartext::Allowed
+                },
+                offload: rx_admission::Offload {
+                    translation: true,
+                    tkip: rx_admission::TkipMic::Unverified,
+                },
+            },
+        ))
+    }
+
+    /// The actual original peer and its current keys decide whether a
+    /// userspace authorization request can enter MLME.
+    pub(crate) fn request_port(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        open: bool,
+        now: u64,
+    ) -> dispatch::Result<mlme::Effect> {
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        if registry.running(id)? != connection.binding().activation() {
+            return Err(dispatch::Error::STALE);
+        }
+        let peer = owner.peer.as_ref().ok_or(dispatch::Error::STALE)?;
+        let effect = peer
+            .port(&mut owner.native, open, now)
+            .map_err(station::mac_error)?;
+        owner.observe_effect(effect);
+        self.wake_deadline();
+        Ok(effect)
     }
 
     /// Retain the original acknowledged native link and private queue index.

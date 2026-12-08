@@ -620,7 +620,7 @@ where
             },
             cleartext: Cleartext::Rejected,
             offload: rx_admission::Offload {
-                translation: false,
+                translation: true,
                 tkip: rx_admission::TkipMic::Unverified,
             },
         };
@@ -659,7 +659,7 @@ where
     ) -> core::result::Result<(), Failure> {
         use wireless_mt7925::station::Operation;
         let ticket = self.stations.begin(station, Operation::Install)?;
-        let mut bytes = [[0u8; 128]; 2];
+        let mut bytes = [[0u8; 256]; 2];
         let [bss, sta] = &mut bytes;
         let result = self.program_advance(ticket, Some(permit), |registry, target, requests| {
             Self::encode_initial_bss(initial, registry, target, bss, requests)?;
