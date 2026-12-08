@@ -579,6 +579,7 @@ native_build() {
     link_check
     native_make -j"$jobs" bzImage modules 2>&1 | tee "$root/native-build.log"
     check_objtool_log "$root/native-build.log"
+    sha256sum -c "$root/native-inputs.sha256"
     native_objtool_check
     [[ -s $kernel/arch/x86/boot/bzImage && -s $kernel/Module.symvers ]] || die "Incomplete kernel build"
     for symbol in netlink_unicast_cookie genl_sender_cookie genl_register_family genl_unregister_family; do
@@ -619,7 +620,10 @@ native_vm() {
         > "$root/native-vm.log" 2>&1 || { tail -100 "$root/native-vm.log" >&2; return 1; }
     rg -Fq 'PRODUCTION CORE PASS' "$root/native-vm.log"
     rg -Fq 'wireless-redox production test drained' "$root/native-vm.log"
-    sha256sum "$kernel/arch/x86/boot/bzImage" "$module" "$root/native-vm.log" "$root/native-stack.log" > "$root/native-vm.sha256"
+    "$repo/kernel/probe/check-emmc-boot.sh" "$kernel/arch/x86/boot/bzImage" "$root" > "$root/native-emmc.log" 2>&1 ||
+        { tail -100 "$root/native-emmc.log" >&2; return 1; }
+    sha256sum "$kernel/arch/x86/boot/bzImage" "$module" "$root/native-vm.log" "$root/native-stack.log" \
+        "$root/native-emmc.log" > "$root/native-vm.sha256"
     printf 'EXACT WYSE IMAGE KVM PRODUCTION LIFECYCLE PASS\n'
 }
 

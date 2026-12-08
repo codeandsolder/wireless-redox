@@ -168,7 +168,13 @@ absence of legacy wireless imports/module dependencies, and objtool
 diagnostics. The diagnostic module is a simulated production nl80211
 registration, not a physical driver. The existing actual iw KVM
 lifecycle harness must pass against the same candidate kernel and
-module before staging. The stage gate checks the image, module,
+module before staging. The independent eMMC boot check uses QEMU
+SDHCI/eMMC with a GPT ESP and ext4 root partition, without initramfs.
+Its init verifies the mounted root filesystem type, block major/minor
+against mmcblk0p2 and MMC card identity. This exercises the built-in
+storage/root path, not physical Intel SDHCI or EFI/systemd-boot.
+Its console receipt is bound to the exact candidate image alongside
+the iw lifecycle and stack receipts. The stage gate checks the image, module,
 source tree, config and VM receipts, installs in-tree modules into
 a private destination, removes only the nonportable Kbuild build
 symlink, and adds the verified nonbinding production test module.
