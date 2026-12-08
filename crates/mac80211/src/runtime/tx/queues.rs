@@ -5,11 +5,12 @@
 //! only the exact allocated routes, so partial setup and physical drain
 //! cannot lose a queue identity or confuse legacy and MLD link zero.
 
-use core::ops::DerefMut;
+use core::{num::NonZeroU64, ops::DerefMut};
 use wireless_ieee80211::qos::Tid;
 
-use super::{Error, Packet, Peer, Radio, Route, key::KeyAuthority};
+use super::{ApSource, Error, Packet, Peer, Radio, Route, ap, key::KeyAuthority};
 use crate::{
+    ap::{buffer::Storage, lifecycle::ApLink},
     mlme::{RxLink, Station},
     tx_scheduler::{
         OwnerId, OwnerSlot, PacketSlot, PriorityInput, QosMap, QueueSlot, Traffic, Wmm,
@@ -21,9 +22,9 @@ pub const LINK_QUEUES: usize = 16;
 
 /// Original per-link queue index.
 #[derive(Debug)]
-pub struct LinkQueues<S> {
+pub struct LinkQueues<S, L = RxLink> {
     owner: OwnerId,
-    source: RxLink,
+    source: L,
     qos: bool,
     closed: bool,
     routes: S,
@@ -47,26 +48,101 @@ impl<S: DerefMut<Target = [Option<Route>]>> LinkQueues<S> {
         if station.current() != Some(connection) || original.peer_lifetime != peer.lifetime() {
             return Err(Error::Stale);
         }
+        Self::from_source(
+            peer.owner(),
+            RxLink {
+                connection,
+                id: link,
+                lifetime: link_owner.lifetime,
+            },
+            qos,
+            routes,
+        )
+    }
+
+    fn check<K: KeyAuthority>(&self, peer: &Peer<K>) -> Result<(), Error> {
+        if self.owner != peer.owner() || self.source.connection != peer.connection() {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    /// Allocate every exact queue, preserving partial original receipts.
+    ///
+    /// # Errors
+    /// Foreign/closed association or insufficient scheduler storage.
+    pub fn populate<P, O, Q, A, K: KeyAuthority>(
+        &mut self,
+        radio: &mut Radio<P, O, Q, A>,
+        peer: &Peer<K>,
+        station: &Station,
+    ) -> Result<(), Error>
+    where
+        O: DerefMut<Target = [OwnerSlot]>,
+        Q: DerefMut<Target = [QueueSlot]>,
+        A: DerefMut<Target = [PacketSlot<Packet<P>>]>,
+    {
+        self.check(peer)?;
+        peer.check_source(station, self.source)?;
+        let link = self.source.id;
+        self.populate_with(|traffic| radio.add_queue(peer, station, link, traffic))
+    }
+
+    /// Drain one original software packet for disposal outside locks.
+    ///
+    /// # Errors
+    /// Foreign peer, unclosed admission or stale queue receipt.
+    pub fn drain<P, O, Q, A, K: KeyAuthority>(
+        &self,
+        radio: &mut Radio<P, O, Q, A>,
+        peer: &Peer<K>,
+    ) -> Result<Option<Packet<P>>, Error>
+    where
+        O: DerefMut<Target = [OwnerSlot]>,
+        Q: DerefMut<Target = [QueueSlot]>,
+        A: DerefMut<Target = [PacketSlot<Packet<P>>]>,
+    {
+        self.check(peer)?;
+        self.drain_with(|queue| radio.drain(peer, queue))
+    }
+
+    /// Retire the exact closed set after physical drain.
+    ///
+    /// # Errors
+    /// Foreign peer, open admission or outstanding queue/physical owner.
+    pub fn retire<P, O, Q, A, K: KeyAuthority>(
+        &mut self,
+        radio: &mut Radio<P, O, Q, A>,
+        peer: &Peer<K>,
+    ) -> Result<(), Error>
+    where
+        O: DerefMut<Target = [OwnerSlot]>,
+        Q: DerefMut<Target = [QueueSlot]>,
+        A: DerefMut<Target = [PacketSlot<Packet<P>>]>,
+    {
+        self.check(peer)?;
+        self.retire_with(|queue| radio.retire_queue(peer, queue))
+    }
+}
+
+impl<S: DerefMut<Target = [Option<Route<L>>]>, L: Copy + Eq> LinkQueues<S, L> {
+    fn from_source(owner: OwnerId, source: L, qos: bool, routes: S) -> Result<Self, Error> {
         let count = if qos { LINK_QUEUES } else { 2 };
         if routes.len() != count || routes.iter().any(Option::is_some) {
             return Err(Error::Queue(crate::tx_scheduler::Error::Invalid));
         }
         Ok(Self {
-            owner: peer.owner(),
-            source: RxLink {
-                connection,
-                id: link,
-                lifetime: link_owner.lifetime,
-            },
+            owner,
+            source,
             qos,
             closed: false,
             routes,
         })
     }
 
-    /// Exact MLME link selected at registration.
+    /// Exact association and link selected at registration.
     #[must_use = "retain the original connection and link lifetime"]
-    pub const fn source(&self) -> RxLink {
+    pub const fn source(&self) -> L {
         self.source
     }
 
@@ -80,13 +156,6 @@ impl<S: DerefMut<Target = [Option<Route>]>> LinkQueues<S> {
     #[must_use = "do not admit packets into a partially registered set"]
     pub fn ready(&self) -> bool {
         !self.closed && self.routes.iter().all(Option::is_some)
-    }
-
-    fn check<K: KeyAuthority>(&self, peer: &Peer<K>) -> Result<(), Error> {
-        if self.owner != peer.owner() || self.source.connection != peer.connection() {
-            return Err(Error::Stale);
-        }
-        Ok(())
     }
 
     fn traffic(qos: bool, slot: usize) -> Traffic {
@@ -107,36 +176,16 @@ impl<S: DerefMut<Target = [Option<Route>]>> LinkQueues<S> {
         }
     }
 
-    /// Allocate every exact queue, preserving partial original receipts
-    /// when the scheduler rejects the next allocation. Retry does not
-    /// create a second queue for an already allocated class.
-    ///
-    /// # Errors
-    /// Foreign/closed association or insufficient scheduler storage.
-    pub fn populate<P, O, Q, A, K: KeyAuthority>(
+    fn populate_with(
         &mut self,
-        radio: &mut Radio<P, O, Q, A>,
-        peer: &Peer<K>,
-        station: &Station,
-    ) -> Result<(), Error>
-    where
-        O: DerefMut<Target = [OwnerSlot]>,
-        Q: DerefMut<Target = [QueueSlot]>,
-        A: DerefMut<Target = [PacketSlot<Packet<P>>]>,
-    {
-        self.check(peer)?;
-        peer.check_source(station, self.source)?;
+        mut allocate: impl FnMut(Traffic) -> Result<Route<L>, Error>,
+    ) -> Result<(), Error> {
         if self.closed {
             return Err(Error::Admission);
         }
         for (index, slot) in self.routes.iter_mut().enumerate() {
             if slot.is_none() {
-                *slot = Some(radio.add_queue(
-                    peer,
-                    station,
-                    self.source.id,
-                    Self::traffic(self.qos, index),
-                )?);
+                *slot = Some(allocate(Self::traffic(self.qos, index))?);
             }
         }
         Ok(())
@@ -152,7 +201,7 @@ impl<S: DerefMut<Target = [Option<Route>]>> LinkQueues<S> {
         priority: PriorityInput,
         wmm: Wmm,
         map: Option<QosMap<'_>>,
-    ) -> Result<Route, Error> {
+    ) -> Result<Route<L>, Error> {
         if !self.ready() {
             return Err(Error::Admission);
         }
@@ -171,7 +220,7 @@ impl<S: DerefMut<Target = [Option<Route>]>> LinkQueues<S> {
 
     /// Match an already selected exact queue and original link.
     #[must_use = "resolve only original live queue receipts"]
-    pub fn contains(&self, route: Route) -> bool {
+    pub fn contains(&self, route: Route<L>) -> bool {
         self.ready() && self.routes.contains(&Some(route))
     }
 
@@ -192,60 +241,129 @@ impl<S: DerefMut<Target = [Option<Route>]>> LinkQueues<S> {
         Ok(())
     }
 
-    /// Return one original software packet for disposal outside locks.
-    ///
-    /// # Errors
-    /// Foreign peer, unclosed admission or stale queue receipt.
-    pub fn drain<P, O, Q, A, K: KeyAuthority>(
+    fn drain_with<P>(
         &self,
-        radio: &mut Radio<P, O, Q, A>,
-        peer: &Peer<K>,
-    ) -> Result<Option<Packet<P>>, Error>
-    where
-        O: DerefMut<Target = [OwnerSlot]>,
-        Q: DerefMut<Target = [QueueSlot]>,
-        A: DerefMut<Target = [PacketSlot<Packet<P>>]>,
-    {
-        self.check(peer)?;
+        mut drain: impl FnMut(crate::tx_scheduler::QueueId) -> Result<Option<Packet<P>>, Error>,
+    ) -> Result<Option<Packet<P>>, Error> {
         if !self.closed {
             return Err(Error::Admission);
         }
         for route in self.routes.iter().flatten() {
-            if let Some(packet) = radio.drain(peer, route.queue())? {
+            if let Some(packet) = drain(route.queue())? {
                 return Ok(Some(packet));
             }
         }
         Ok(None)
     }
 
-    /// Retire the exact closed set after physical drain. A busy receipt
-    /// stays in the original slot, while successfully joined slots clear.
-    ///
-    /// # Errors
-    /// Foreign peer, open admission or outstanding queue/physical owner.
-    pub fn retire<P, O, Q, A, K: KeyAuthority>(
+    fn retire_with(
         &mut self,
-        radio: &mut Radio<P, O, Q, A>,
-        peer: &Peer<K>,
-    ) -> Result<(), Error>
-    where
-        O: DerefMut<Target = [OwnerSlot]>,
-        Q: DerefMut<Target = [QueueSlot]>,
-        A: DerefMut<Target = [PacketSlot<Packet<P>>]>,
-    {
-        self.check(peer)?;
+        mut retire: impl FnMut(crate::tx_scheduler::QueueId) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         if !self.closed {
             return Err(Error::Admission);
         }
         let mut failure = None;
         for slot in self.routes.iter_mut() {
             if let Some(route) = *slot {
-                match radio.retire_queue(peer, route.queue()) {
+                match retire(route.queue()) {
                     Ok(()) => *slot = None,
                     Err(error) => failure = Some(error),
                 }
             }
         }
         failure.map_or(Ok(()), Err)
+    }
+}
+
+impl<S: DerefMut<Target = [Option<Route<ApSource>>]>> LinkQueues<S, ApSource> {
+    /// Initialize private AP receipts against the original association.
+    ///
+    /// # Errors
+    /// Stale association/link or incorrect receipt storage.
+    pub fn new_ap<C, T, K: KeyAuthority>(
+        link: &ap::Link<
+            '_,
+            K,
+            C,
+            T,
+            impl Storage<Option<NonZeroU64>>,
+            impl Storage<Option<ApLink<C, T>>>,
+        >,
+        qos: bool,
+        routes: S,
+    ) -> Result<Self, Error> {
+        Self::from_source(link.peer.owner(), link.source()?, qos, routes)
+    }
+
+    fn check_ap<K: KeyAuthority>(&self, peer: &ap::Peer<K>) -> Result<(), Error> {
+        if self.owner != peer.owner() || self.source.association != peer.association() {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    /// Populate exact AP queue receipts, preserving partial setup on failure.
+    ///
+    /// # Errors
+    /// Foreign/closed association or insufficient scheduler storage.
+    pub fn populate_ap<P, O, Q, A, C, T, K: KeyAuthority>(
+        &mut self,
+        radio: &mut Radio<P, O, Q, A>,
+        link: &ap::Link<
+            '_,
+            K,
+            C,
+            T,
+            impl Storage<Option<NonZeroU64>>,
+            impl Storage<Option<ApLink<C, T>>>,
+        >,
+    ) -> Result<(), Error>
+    where
+        O: DerefMut<Target = [OwnerSlot]>,
+        Q: DerefMut<Target = [QueueSlot]>,
+        A: DerefMut<Target = [PacketSlot<Packet<P>>]>,
+    {
+        self.check_ap(link.peer)?;
+        if self.source != link.source()? {
+            return Err(Error::Stale);
+        }
+        self.populate_with(|traffic| radio.add_ap_queue(link, traffic))
+    }
+
+    /// Drain one original AP software packet after closing admission.
+    ///
+    /// # Errors
+    /// Foreign peer, unclosed admission or stale queue receipt.
+    pub fn drain_ap<P, O, Q, A, K: KeyAuthority>(
+        &self,
+        radio: &mut Radio<P, O, Q, A>,
+        peer: &ap::Peer<K>,
+    ) -> Result<Option<Packet<P>>, Error>
+    where
+        O: DerefMut<Target = [OwnerSlot]>,
+        Q: DerefMut<Target = [QueueSlot]>,
+        A: DerefMut<Target = [PacketSlot<Packet<P>>]>,
+    {
+        self.check_ap(peer)?;
+        self.drain_with(|queue| radio.drain_ap(peer, queue))
+    }
+
+    /// Retire closed AP receipts only after original owners have joined.
+    ///
+    /// # Errors
+    /// Foreign peer, open admission or outstanding queue/physical owner.
+    pub fn retire_ap<P, O, Q, A, K: KeyAuthority>(
+        &mut self,
+        radio: &mut Radio<P, O, Q, A>,
+        peer: &ap::Peer<K>,
+    ) -> Result<(), Error>
+    where
+        O: DerefMut<Target = [OwnerSlot]>,
+        Q: DerefMut<Target = [QueueSlot]>,
+        A: DerefMut<Target = [PacketSlot<Packet<P>>]>,
+    {
+        self.check_ap(peer)?;
+        self.retire_with(|queue| radio.retire_ap_queue(peer, queue))
     }
 }

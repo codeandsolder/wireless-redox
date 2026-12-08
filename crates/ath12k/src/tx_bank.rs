@@ -6,6 +6,15 @@
 //! AP/STA framing profiles once after firmware INIT, before NAPI starts;
 //! never recycle or modify a bank within the same boot.
 
+use core::num::NonZeroU16;
+use wireless_ieee80211::{
+    frame::{DataHeader, FrameControl},
+    msdu::{Ethernet, RFC1042},
+    qos::{QosControl, Tid},
+    scatter::Span,
+    sequence::SequenceControl,
+};
+
 use crate::{
     peer::{self, LinkId, Registry, Resolved},
     srng_hw::{Register, Space},
@@ -188,6 +197,32 @@ impl Table {
             mode,
         })
     }
+
+    /// Qualify the explicit clear-EAPOL firmware exception on the original
+    /// committed Ethernet VDEV. The normal immutable bank and search
+    /// route are unchanged; only this exact packet goes to firmware.
+    ///
+    /// # Errors
+    /// Foreign or unsupported VDEV/peer/packet framing.
+    pub fn qualify_clear_control(self, frame: &ClearControl<'_>) -> Result<Qualified, Error> {
+        let mut qualified = self.qualify(
+            frame.route,
+            Packet {
+                // Linux's non-QoS TID 16 occupies a four-bit hardware
+                // field and therefore encodes as zero.
+                tid: frame.header.qos.map_or(0, |qos| qos.tid().get()),
+                checksums: Checksums::default(),
+                raw_encryption: None,
+            },
+        )?;
+        qualified.policy.to_firmware = true;
+        qualified.policy.metadata |= 1 << 2;
+        qualified.mode = ExtensionMode::Override {
+            encapsulation: Encapsulation::Raw,
+            encryption: Encryption::Open,
+        };
+        Ok(qualified)
+    }
 }
 
 /// Live original peer and committed VDEV evidence for baseline single-link
@@ -268,6 +303,108 @@ impl Route {
     #[must_use = "retain through WBM completion or original fenced abort"]
     pub const fn link(self) -> LinkId {
         self.peer.link
+    }
+}
+
+/// Native 802.11 image of the original clear Ethernet EAPOL skb.
+///
+/// The caller supplies the original qualified sequence responsibility.
+/// Encoding never changes the original Ethernet bytes retained for
+/// control-port completion or definite retry.
+#[derive(Debug)]
+pub struct ClearControl<'a> {
+    route: Route,
+    header: DataHeader,
+    payload: &'a [u8],
+    bytes: NonZeroU16,
+}
+
+impl<'a> ClearControl<'a> {
+    /// Build the three-address AP/STA header for an actual Ethernet VDEV
+    /// and selected original peer. This exception is specific to `ETH_P_PAE`
+    /// in the pinned ath12k firmware producer, not an arbitrary `EtherType`.
+    ///
+    /// # Errors
+    /// Foreign peer/source, unsupported framing/protocol or length.
+    pub fn new(
+        route: Route,
+        original: &'a [u8],
+        tid: Option<Tid>,
+        sequence: SequenceControl,
+    ) -> Result<Self, Error> {
+        let config = route.config;
+        if config.format() != DataFormat::Ethernet || sequence.fragment() != 0 {
+            return Err(Error::Profile);
+        }
+        let ethernet = Ethernet::from_wire(Span::linear(original)).map_err(|_| Error::Geometry)?;
+        let header = ethernet.header;
+        if header.protocol != 0x888e || original.get(..14) != Some(&header.to_wire()) {
+            return Err(Error::Profile);
+        }
+        if header.source == [0; 6] || header.source[0] & 1 != 0 {
+            return Err(Error::Peer);
+        }
+        let (ds, receiver, transmitter, third) = match config.kind() {
+            Kind::Station if header.source == config.address() => {
+                (1, config.bssid(), config.address(), header.destination)
+            }
+            Kind::Ap
+                if header.destination == route.peer.spec.address
+                    || (header.destination[0] & 1 != 0
+                        && route.peer.spec.address == config.address()) =>
+            {
+                (2, header.destination, config.address(), header.source)
+            }
+            Kind::Station | Kind::Ap => return Err(Error::Peer),
+            _ => return Err(Error::Profile),
+        };
+        let qos = tid.map(|tid| QosControl::from_wire([tid.get(), 0]));
+        let control = FrameControl::from_wire([if qos.is_some() { 0x88 } else { 0x08 }, ds]);
+        let payload = original.get(14..).ok_or(Error::Geometry)?;
+        let bytes = payload
+            .len()
+            .checked_add(control.fixed_header_len() + 8)
+            .and_then(|bytes| u16::try_from(bytes).ok())
+            .and_then(NonZeroU16::new)
+            .ok_or(Error::Geometry)?;
+        Ok(Self {
+            route,
+            header: DataHeader {
+                control,
+                duration: 0,
+                receiver,
+                transmitter,
+                third,
+                fourth: None,
+                sequence,
+                qos,
+                ht: None,
+            },
+            payload,
+            bytes,
+        })
+    }
+
+    /// Exact native MPDU extent excluding FCS, IV and MIC.
+    #[must_use = "map the complete encoded frame"]
+    pub const fn bytes(&self) -> NonZeroU16 {
+        self.bytes
+    }
+
+    /// Encode directly into the original DMA image's writable allocation.
+    /// No encryption or crypto trailer is generated in software.
+    ///
+    /// # Errors
+    /// Output must match the validated complete frame extent.
+    pub fn encode(&self, output: &mut [u8]) -> Result<(), Error> {
+        if output.len() != usize::from(self.bytes.get()) {
+            return Err(Error::Geometry);
+        }
+        let offset = self.header.encode(output).map_err(|_| Error::Profile)?;
+        output[offset..offset + 6].copy_from_slice(&RFC1042);
+        output[offset + 6..offset + 8].copy_from_slice(&0x888e_u16.to_be_bytes());
+        output[offset + 8..].copy_from_slice(self.payload);
+        Ok(())
     }
 }
 

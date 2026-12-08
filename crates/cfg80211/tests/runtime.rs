@@ -342,7 +342,7 @@ fn reserve(
 }
 
 #[test]
-fn rf_renewal_and_revocation_between_mapping_and_publication_are_fenced() -> Test {
+fn rf_expiry_extension_preserves_private_publication_but_revocation_is_fenced() -> Test {
     let mut rf = rf_authority()?;
     let mut rf = rf.owner();
     let grant = grant(&mut rf, BSSID, 1)?;
@@ -364,27 +364,15 @@ fn rf_renewal_and_revocation_between_mapping_and_publication_are_fenced() -> Tes
     let first = check(binding.prepare(&reg, &mut rf, &radio, (&peer, &sta), reservation, 6))?;
     assert_eq!(first.grant(), grant);
     check(rf.renew(grant.ticket, 2000, 7))?;
-    assert_eq!(
-        station::arm_batch(
-            &reg,
-            &mut rf,
-            &mut radio,
-            &[(first, 7u8)],
-            |p| &p.0,
-            8,
-            |_| Ok((&peer, &sta))
-        ),
-        Err(Error::STALE)
-    );
-    let renewed = check(binding.prepare(&reg, &mut rf, &radio, (&peer, &sta), reservation, 9))?;
-    assert_ne!(renewed, first);
+    // The exact original tuning, limits and operation remain identical;
+    // only expiry was extended. The mapped owner remains usable.
     check(station::arm_batch(
         &reg,
         &mut rf,
         &mut radio,
-        &[renewed],
-        |p| p,
-        10,
+        &[(first, 7u8)],
+        |p| &p.0,
+        8,
         |_| Ok((&peer, &sta)),
     ))?;
     check(radio.return_queue(q, 10001))?;
@@ -397,7 +385,7 @@ fn rf_renewal_and_revocation_between_mapping_and_publication_are_fenced() -> Tes
     // RF revoke cannot release the old DMA owner. Actual terminal retirement
     // remains valid even after the control/RF identity has been closed.
     assert_eq!(radio.pending_us(), 100);
-    check(radio.complete(renewed.mac(), Completion::Unmeasured, 12001))?;
+    check(radio.complete(first.mac(), Completion::Unmeasured, 12001))?;
     assert_eq!(radio.pending_us(), 0);
     assert_eq!(&packet[12..14], &[8, 0]);
     check(rf.release_after_drain(grant.ticket, None, 13))?;
