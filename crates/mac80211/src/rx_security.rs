@@ -18,6 +18,8 @@
 //! is one replay unit, after reorder. Fragment sequences can be checked
 //! transactionally before whole-MSDU authentication and commit.
 
+pub mod update;
+
 use crate::rx_fragments::{PacketNumber, raw::Cipher};
 use core::num::NonZeroU64;
 use wireless_ieee80211::{
