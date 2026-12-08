@@ -18,7 +18,7 @@ use crate::{
         self, BootIdentity, ControlFrame, ControlPhase, ControlTicket, Inbound, ReadyEvent,
         Reservation, RetirementError, Transport, TransportSlot,
     },
-    vdev, wmi_key, wmi_mgmt, wmi_regulatory,
+    vdev, wmi_dfs, wmi_key, wmi_mgmt, wmi_regulatory,
 };
 
 /// Rejection of a receive packet or boot transition.
@@ -112,6 +112,13 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Radar observed by the original firmware physical radio.
+    Radar {
+        /// Original boot/PDEV observation, retained without a packet borrow.
+        observation: wmi_dfs::Observation,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Exact hardware scan notification.
     Scan {
         /// Original scan identity and state update.
@@ -200,6 +207,13 @@ impl Event {
                     start: 8,
                     len: payload.len(),
                 },
+                poll_tx_pipe,
+            },
+            Inbound::Radar {
+                observation,
+                poll_tx_pipe,
+            } => Self::Radar {
+                observation,
                 poll_tx_pipe,
             },
             Inbound::Scan {

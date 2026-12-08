@@ -12,8 +12,8 @@ use crate::{
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, key_program, mgmt_tx, peer,
     qmi_wlan::{Configuration, Route, RouteError},
-    regulatory, regulatory_policy, scan, spatial_reuse_control as sr_control, vdev, wmi, wmi_init,
-    wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory, wmi_startup, wmi_vdev,
+    regulatory, regulatory_policy, scan, spatial_reuse_control as sr_control, vdev, wmi, wmi_dfs,
+    wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory, wmi_startup, wmi_vdev,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_mac80211::rx_security::Keys;
@@ -76,6 +76,8 @@ pub enum Error {
     Scan(scan::Error),
     /// Original key programming transaction failed.
     Key(key_program::Error),
+    /// A firmware radar report could not be routed unambiguously.
+    Radar(wmi_dfs::Error),
     /// Management RX event validation failed.
     ManagementRx(wmi_mgmt::Error),
     /// Management TX command or completion validation failed.
@@ -280,6 +282,7 @@ enum Operation {
         metadata: htt::MetadataVersion,
     },
     LmacSetup(dp_lmac::Step),
+    DfsOffload,
     MonitorFilter(dp_lmac::MonitorMode),
     Country {
         host: regulatory::HostRevision,
@@ -333,6 +336,8 @@ pub type InitFrame = CommandFrame<{ wmi_init::INIT_BYTES + 8 }>;
 pub type HttVersionFrame = CommandFrame<16>;
 /// Encoded firmware ring setup command.
 pub type LmacFrame = CommandFrame<{ dp_lmac::MAX_COMMAND_BYTES + 8 }>;
+/// Original PDEV DFS offload enable command.
+pub type DfsOffloadFrame = CommandFrame<20>;
 /// Country selection and its exact response reservation.
 pub type CountryFrame = CommandFrame<28>;
 
@@ -535,6 +540,13 @@ pub enum Inbound<'a> {
         /// Complete validated payload containing the rule arrays.
         payload: &'a [u8],
         /// Transmit pipe to poll for completion progress.
+        poll_tx_pipe: u8,
+    },
+    /// Unsequenced radar observation from the original acknowledged radio.
+    Radar {
+        /// Boot/PDEV-qualified observation.
+        observation: wmi_dfs::Observation,
+        /// Transmit pipe to poll after delivery.
         poll_tx_pipe: u8,
     },
     /// Exact firmware scan notification, including nonterminal progress.
@@ -765,6 +777,7 @@ pub struct Transport {
     discovered_plan: Option<wmi_init::Plan>,
     radio_ready: Option<RadioReady>,
     htt_version: Option<HttVersion>,
+    dfs_offload: Option<ControlTicket>,
     lmac: Option<dp_lmac::Program>,
     monitor_pending: Option<Command>,
     scan_pending: Option<Command>,
@@ -815,6 +828,7 @@ impl TransportSlot {
             discovered_plan: None,
             radio_ready: None,
             htt_version: None,
+            dfs_offload: None,
             lmac: None,
             monitor_pending: None,
             scan_pending: None,
@@ -1202,6 +1216,35 @@ impl Transport {
             .ok_or(Error::MissingService)?;
         self.prepare_command(Operation::LmacSetup(step), endpoint, &payload[..length])
             .map(Some)
+    }
+
+    /// Prepare the stock PDEV DFS PHY-error offload enable after Unified
+    /// Ready. This command has no explicit firmware response; only the
+    /// original CE publication is recorded, never a qualified detector.
+    /// # Errors
+    /// Radio not ready or occupied control lane.
+    pub fn prepare_dfs_offload(&mut self) -> Result<Option<DfsOffloadFrame>, Error> {
+        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+        if self.dfs_offload.is_some() {
+            return Ok(None);
+        }
+        self.prepare_command(
+            Operation::DfsOffload,
+            ready.plan().endpoint(),
+            &wmi_dfs::enable(ready.radio()),
+        )
+        .map(Some)
+    }
+
+    /// The original firmware offload command was published in this boot.
+    /// Actual monitor activation and CAC still require separate evidence.
+    #[must_use = "distinguish command publication from actual detector readiness"]
+    pub const fn dfs_offload_publication(&self) -> Option<ControlTicket> {
+        if matches!(self.lane, Lane::Faulted) {
+            None
+        } else {
+            self.dfs_offload
+        }
     }
 
     /// Next firmware ring setup step, unless the transport faulted.
@@ -2423,6 +2466,7 @@ impl Transport {
             Operation::WmiInit(_)
             | Operation::HttVersion { .. }
             | Operation::LmacSetup(_)
+            | Operation::DfsOffload
             | Operation::MonitorFilter(_)
             | Operation::Country { .. }
             | Operation::ScanBatch { .. }
@@ -2568,6 +2612,7 @@ impl Transport {
                 wmi_vdev::is_command(id)
                     || wmi_peer::is_command(id)
                     || wmi_regulatory::is_command(id)
+                    || wmi_dfs::is_command(id)
                     || sr_control::owns_command(payload)
                     || matches!(
                         id,
@@ -2717,6 +2762,10 @@ impl Transport {
                 Lane::Running
             }
             Operation::Setup => Lane::Running,
+            Operation::DfsOffload => {
+                self.dfs_offload = Some(command.ticket);
+                Lane::Running
+            }
             Operation::LmacSetup(step) => {
                 if let Some(program) = &mut self.lmac {
                     program.step = step.next();
@@ -2894,6 +2943,7 @@ impl Transport {
                     Operation::WmiInit(_)
                     | Operation::HttVersion { .. }
                     | Operation::LmacSetup(_)
+                    | Operation::DfsOffload
                     | Operation::Country { .. }
                     | Operation::ScanBatch { .. } => self.lane = Lane::Running,
                     Operation::Connect { .. } | Operation::Setup => self.lane = Lane::Connecting,
@@ -3099,6 +3149,9 @@ impl Transport {
                     match wmi::Header::from_wire(*header).id {
                         wmi::MessageId::REG_CHAN_LIST_EXT => {
                             return self.accept_regulatory(binding, frame);
+                        }
+                        wmi::MessageId::RADAR_DETECTED => {
+                            return self.accept_radar(endpoint, binding, frame);
                         }
                         wmi::MessageId::SCAN => return self.accept_scan(endpoint, binding, frame),
                         wmi::MessageId::INSTALL_KEY_COMPLETE => {
@@ -3370,6 +3423,39 @@ impl Transport {
             .map_err(|_| peer::Error::Wire(wmi_peer::Error::InvalidEvent))?;
         let event = wmi_peer::Event::parse(message).map_err(peer::Error::from)?;
         self.accept_peer(peers, peer::WireEvent::Wmi(event), Some(binding.tx_pipe))
+    }
+
+    fn accept_radar<'a>(
+        &mut self,
+        endpoint: Endpoint,
+        binding: Binding,
+        frame: htc::Frame<'a>,
+    ) -> Result<Inbound<'a>, Error> {
+        // Unlike a command receipt, radar can arrive during an unrelated
+        // pending control transaction. Retain the acknowledged boot radio
+        // directly, not the Running-only runtime admission accessor.
+        let result = (|| {
+            self.apply_credits(frame.trailer)?;
+            let ready = self.radio_ready.ok_or(Error::RadioNotReady)?;
+            if endpoint != ready.plan().endpoint() {
+                return Err(Error::InvalidService);
+            }
+            let observation = wmi_dfs::Radar::parse(frame.payload)
+                .and_then(|radar| radar.observe(ready.radio()))
+                .map_err(Error::Radar)?;
+            Ok(Inbound::Radar {
+                observation,
+                poll_tx_pipe: binding.tx_pipe,
+            })
+        })();
+        if result.is_err() && self.radio_ready.is_some() {
+            // An ambiguous radar report must not leave the original
+            // detector/TX epoch running. The upper recovery owner closes
+            // physical producers and retains unresolved journal exposure.
+            self.invalidate_capture();
+            self.lane = Lane::Faulted;
+        }
+        result
     }
 
     fn accept_beacon_status<'a>(

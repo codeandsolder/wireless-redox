@@ -35,6 +35,10 @@ impl MessageId {
     pub const BEACON_TX_STATUS: Self = Self(0x7004);
     /// Management frame transmission completion event.
     pub const MGMT_TX_COMPLETE: Self = Self(0x7006);
+    /// Enable firmware DFS PHY-error offload for the original PDEV.
+    pub const DFS_OFFLOAD_ENABLE: Self = Self(0xa005);
+    /// Physical-device firmware DFS radar event.
+    pub const RADAR_DETECTED: Self = Self(0xa001);
     /// Start-scan command and scan event identifier in their respective directions.
     pub const SCAN: Self = Self(0x3001);
     /// Stop a firmware scan.
@@ -128,6 +132,10 @@ impl Header {
 pub struct Tag(pub u16);
 
 impl Tag {
+    /// Fixed PDEV DFS PHY-error offload enable command record.
+    pub const DFS_OFFLOAD_ENABLE: Self = Self(592);
+    /// Physical-device firmware radar detection record.
+    pub const RADAR_DETECTED: Self = Self(596);
     /// Fixed firmware initialization command record.
     pub const INIT: Self = Self(74);
     /// Firmware resource configuration record.
@@ -355,6 +363,8 @@ impl<'a> Message<'a> {
 
 /// Supported service identifiers are 0..462 in the pinned source.
 pub const SERVICE_LIMIT: u16 = 462;
+/// Firmware advertises DFS PHY-error offload. This is not detector qualification.
+pub const DFS_PHYERR_OFFLOAD: u16 = 113;
 /// Firmware service identifier for Ethernet offload.
 pub const ETH_OFFLOAD: u16 = 461;
 const BASE_LIMIT: u16 = 128;

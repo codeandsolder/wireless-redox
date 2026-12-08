@@ -51,6 +51,10 @@ pub(crate) trait Protocol: Send + Sync + 'static {
     /// It must not acquire HIF, WLFW group, RTNL, wiphy or monitor locks,
     /// including in any callback or synchronous shutdown method.
     fn datapath_sink(&self, boot: BootIdentity) -> Result<Self::Sink>;
+    /// Dispatch original ingress synchronously. For Radar, close affected
+    /// RF admission before returning and schedule physical shutdown and
+    /// durable journal work outside the ingress lock. No CAC credit follows
+    /// from this unsequenced observation.
     fn receive(&self, boot: BootIdentity, event: Event, packet: CpuPacket);
     /// Original independent management MPDU after its terminal event or
     /// fenced recovery. The packet is CPU-owned; never reenter HIF.
@@ -638,6 +642,38 @@ impl<P: Protocol> Controller<P> {
         self.finish_mapping(
             pipe,
             Some(identify(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
+        .map(Some)
+    }
+
+    /// Publish the original PDEV DFS offload command via the normal WMI
+    /// control lane. Mapping and CE publication remain separately owned.
+    pub(crate) fn prepare_dfs_offload(
+        &self,
+    ) -> core::result::Result<Option<Pending>, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            let Some(frame) = transport.prepare_dfs_offload()? else {
+                return Ok(None);
+            };
+            (pipe, frame)
+        };
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::Startup(ticket)),
             frame.into_reservation(),
             mapped,
         )
@@ -1590,6 +1626,7 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     | Event::ManagementRx { poll_tx_pipe, .. }
                     | Event::ManagementTx { poll_tx_pipe, .. }
                     | Event::BeaconStatus { poll_tx_pipe, .. }
+                    | Event::Radar { poll_tx_pipe, .. }
                     | Event::Scan { poll_tx_pipe, .. }
                     | Event::Vdev { poll_tx_pipe, .. }
                     | Event::Regulatory { poll_tx_pipe, .. } => Some(poll_tx_pipe),
