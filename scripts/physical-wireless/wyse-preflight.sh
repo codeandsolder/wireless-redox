@@ -100,6 +100,23 @@ stage_identity() {
         die "Staged module inventory mismatch"
 }
 
+# These are host-side verification tools, never Kbuild module inputs.
+# Their identities belong in the qualification receipts, not the module
+# source comparison. All other kernel/crate files remain covered.
+module_source_diff() {
+    local checkout=$1
+    shift
+    git -C "$checkout" diff "$@" -- kernel crates \
+        ':(exclude)kernel/probe/check-stack.sh' \
+        ':(exclude)kernel/probe/check-objtool-rust.sh' \
+        ':(exclude)kernel/probe/check-emmc-boot.sh'
+}
+
+module_sources_match() {
+    module_source_diff "$1" --quiet "$2" HEAD &&
+        module_source_diff "$1" --quiet HEAD
+}
+
 boot_builtin_closure() {
     local inventory=$1 module
     # Actual Kbuild-generated inventory, not merely requested Kconfig values.
@@ -217,6 +234,31 @@ ENTRY
     fi
     rm "$modules/extra.ko"
     stage_identity "$basis" "$stage"
+    local source_fixture="$scratch/source-fixture" source_revision
+    mkdir -p "$source_fixture/kernel/probe" "$source_fixture/crates/example"
+    git -C "$source_fixture" init -q
+    printf 'module source' > "$source_fixture/kernel/probe/module.rs"
+    printf 'crate source' > "$source_fixture/crates/example/lib.rs"
+    printf 'host test' > "$source_fixture/kernel/probe/check-emmc-boot.sh"
+    git -C "$source_fixture" add .
+    git -C "$source_fixture" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm initial
+    source_revision=$(git -C "$source_fixture" rev-parse HEAD)
+    printf 'revised host test' > "$source_fixture/kernel/probe/check-emmc-boot.sh"
+    git -C "$source_fixture" add .
+    git -C "$source_fixture" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm host-test
+    module_sources_match "$source_fixture" "$source_revision" ||
+        die "Rejected host-only verification change"
+    printf 'different module source' > "$source_fixture/kernel/probe/module.rs"
+    if module_sources_match "$source_fixture" "$source_revision"; then
+        die "Accepted changed module source"
+    fi
+    git -C "$source_fixture" restore kernel/probe/module.rs
+    printf 'different crate source' > "$source_fixture/crates/example/lib.rs"
+    git -C "$source_fixture" add .
+    git -C "$source_fixture" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm source
+    if module_sources_match "$source_fixture" "$source_revision"; then
+        die "Accepted changed crate source"
+    fi
     cat > "$scratch/boot-builtins" <<'BUILTINS'
 kernel/drivers/mmc/core/mmc_core.ko
 kernel/drivers/mmc/core/mmc_block.ko
@@ -653,7 +695,11 @@ native_vm() {
     "$repo/kernel/probe/check-emmc-boot.sh" "$kernel/arch/x86/boot/bzImage" "$root" > "$root/native-emmc.log" 2>&1 ||
         { tail -100 "$root/native-emmc.log" >&2; return 1; }
     sha256sum "$kernel/arch/x86/boot/bzImage" "$module" "$root/native-vm.log" "$root/native-stack.log" \
-        "$root/native-emmc.log" "$root/native-abi.sha256" "$root/native-embedded-config.txt" > "$root/native-vm.sha256"
+        "$root/native-emmc.log" "$root/native-abi.sha256" "$root/native-embedded-config.txt" \
+        "$repo/kernel/probe/check-emmc-boot.sh" "$repo/kernel/probe/check-stack.sh" \
+        "$repo/scripts/production-core-client.sh" "$repo/scripts/reference/iw-guest.sh" \
+        "$repo/scripts/reference/production_core_init.c" "$repo/scripts/reference/build-fixture.sh" \
+        > "$root/native-vm.sha256"
     printf 'EXACT WYSE IMAGE KVM PRODUCTION LIFECYCLE PASS\n'
 }
 
@@ -672,9 +718,8 @@ native_stage() (
     [[ $(cat "$kernel/include/config/kernel.release") == "$native_release" ]] || die "Generated kernel release mismatch"
     local revision
     revision=$(cat "$root/native-source-revision.txt")
-    git -C "$repo" diff --quiet "$revision" HEAD -- kernel crates ||
-        die "Probe and current module source trees differ"
-    git -C "$repo" diff --quiet HEAD -- kernel crates || die "Uncommitted module source changes"
+    module_sources_match "$repo" "$revision" ||
+        die "Probe and current module compilation sources differ"
     verify_module "$probe" native
     [[ ! -e $root/stage ]] || die "Remove previous staging bundle before retrying"
     staging=$(mktemp -d "$root/stage.XXXXXXXX")
