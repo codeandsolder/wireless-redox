@@ -11,7 +11,7 @@ contains exactly `wireless_ath12k_native separate\n`. The diagnostic
 package is not the physical module and must never install this marker.
 
 The external OpenWrt implementation is checkpointed at
-[0df7e3afc0301be20f3075c0420589d30b7b20c9](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/0df7e3afc0301be20f3075c0420589d30b7b20c9)
+[5d7fb45e764087478c6c0e8d9fd76c2448efda48](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/5d7fb45e764087478c6c0e8d9fd76c2448efda48)
 on `wave7-native-production-20261207-8e61`, based on OpenWrt main
 `3ab0d21f1369688c2728f5163740535be4250750`. It adds an opt-in
 `acer_wave7_native` image and production-only package, preserves stock
@@ -53,15 +53,23 @@ Build in a dedicated OpenWrt tree with the real target kernel and managed
 `/usr/local/libexec/sccache-client`. Resolve the production config using
 the stock base plus the production fragment and external managed cache
 config. Run the normal package/kernel and image build, then repeat the
-production package build from clean output (retain both managed build
-receipts). Do not build an independent compiler cache or bypass it.
+production package build twice from clean output using the actual
+OpenWrt helper. Keep its receipts outside the checkout:
+
+```sh
+"$OPENWRT/scripts/wave7/host/rebuild-package.sh" build \
+    "$OPENWRT" "$OPENWRT/package/kernel/wireless-redox" \
+    "$PRODUCTION_APK" "$REBUILD_RECEIPT" 8
+```
+
+Do not build an independent compiler cache or bypass it.
 
 Invoke from the wireless-redox worktree:
 
 ```sh
 scripts/target-kbuild-qualification.sh wave7-production-package \
     "$OPENWRT" "$KERNEL" "$PRODUCTION_APK" "$WPAD_APK" "$COMMON_APK" \
-    "$REBUILT_APK" "$REGDB_APK" "$NAND_SYSUPGRADE" "$RAM_FIT" "$SOURCE_ARCHIVE" "$SOURCE_REV" \
+    "$REBUILD_RECEIPT" "$REGDB_APK" "$NAND_SYSUPGRADE" "$RAM_FIT" "$SOURCE_ARCHIVE" "$SOURCE_REV" \
     wireless_ath12k_native separate "$SCRATCH"
 ```
 
@@ -86,14 +94,17 @@ The acceptance gate uses the actual generated config and package inventory,
 kernel Module.symvers and in-tree module vermagic, immutable source commit
 and archive hash/content/modes, default apk-tools 3.0.5 DEFLATE header,
 actual package metadata, exact kernel ABI, conflicts and transport/crypto
-dependencies, two distinct byte-identical APK paths, AArch64 ELF, both
+dependencies, three preserved, byte-identical APK files and clean-build receipts, AArch64 ELF, both
 platform aliases, complete extracted root module closure (GPL and
 namespace rules), firmware manifest, boot marker and installed boot owner
 sources, installed APK versions and exact module bytes. The ordinary
 hostapd/supplicant binaries are checked against actual image files,
 runtime library closure and compiled VHT/HE/EHT/SAE queries in QEMU.
-Independent build receipts are required; byte equality alone does not
-prove independent rebuilds.
+The helper actually executes both clean/compile rounds, requiring clean
+to remove the APK each time. The gate checks the retained original,
+both rebuilds, revision and source-input digests, distinct regular
+files, and the presence of all four command logs. Receipt verification
+does not independently authenticate log authorship.
 
 ## Physical stock preflight (2026-12-08)
 
@@ -263,7 +274,7 @@ this document predates these additional verification providers.
 
 The production profile explicitly enables signed packages, signature
 checking and individual APK signatures. The release gate authenticates
-all five supplied APKs using the exact OpenWrt build public key installed
+all six supplied APKs using the exact OpenWrt build public key installed
 in the actual NAND image. The regulatory package is separately compared
 against its pinned source archive, installed version and actual image
 files, and its original detached signature verified with target kernel
@@ -327,3 +338,34 @@ untracked files. Normal ignored build outputs and the separately
 verified private firmware staging tree remain permitted. Nine real
 Git-history/tree-state predicate regressions passed, bringing the
 focused acceptance suite to 96 checks.
+
+### Full target kernel and clean rebuild receipt (2026-12-08)
+
+The exact Qualcomm target Makefile completed `Image modules` for the
+actual package-metadata-derived native kernel configuration, using the
+managed compiler client and existing target toolchain. The full kernel
+exports `verify_pkcs7_signature` (GPL), `keyring_alloc`,
+`key_create_or_update` and `key_put`. All four are imports of the
+actual signed-regdb test composite built from the #355 checkpoint
+`4233289823f4366c8ce55e9d867fbe3e60baf955`. Kbuild and modpost pass;
+the ELF is AArch64 and its vermagic is
+`6.18.64 SMP mod_unload aarch64`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Resolved kernel config | fb1e740057f8b0e2bba66b4f37312c7f387d3866c9c14d67459fae177a57942c |
+| Module.symvers | 6909ebab39f1b1164cc11d5678fa1a17640285d237115b1c2d9068e23b2884f5 |
+| vmlinux | c7b6dae135f911cd116c408faa9dca309e90193b36bebfa4d8c71ba538b4ebb3 |
+| ARM64 Image | e9d78a04c550a9e1d933cb46767d0de3ea264d434807c5548d3a5394f1f32329 |
+| wireless_regdb_test.ko | d3f366bf61e47758a30388663f6f54c27c12404ff99f2048b45c78a4ecee11d6 |
+
+The OpenWrt clean/compile helper was exercised on the real signed
+wireless-regdb-2026.09.03-r2 APK. Two independent clean rounds each ran
+`apk mkpkg` and reproduced the original bytes with the same temporary
+key. All three signatures verified. APK SHA-256:
+39d2454c5d2665c9d0abd899ff0e579e9bb4e6204a44e1c9052d85b2ca6bbe59.
+The receipt verifier rejected missing logs, changed source digests,
+hardlinked outputs and changed APK bytes. The release gate now takes
+the receipt directory rather than an arbitrary rebuilt APK path.
+Temporary builds and keys were cleaned. Actual production composite and
+physical native boot still depend on #355 and #354.
