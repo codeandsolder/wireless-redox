@@ -217,3 +217,60 @@ fn preparation_matches_original_pass_arguments() -> Result<(), String> {
     assert!(Preparation::new(input).is_none());
     Ok(())
 }
+
+#[test]
+fn preparation_register_images_match_original_mmio_execution() -> Result<(), String> {
+    use wireless_mt7925::ftm::engine::Preparation;
+    let fixture = include_bytes!("ftm/engine-mmio.bin");
+    assert_eq!(fixture.len(), 128 * 34 * 4);
+    for record in fixture.as_chunks::<{ 34 * 4 }>().0 {
+        let words: [u32; 34] =
+            core::array::from_fn(|i| u32::from_le_bytes(record.as_chunks::<4>().0[i]));
+        let byte = |index: usize| words[index].to_le_bytes()[0];
+        let chains = byte(8);
+        let input = EngineInput {
+            banks: Banks::new(byte(1), byte(11)).ok_or("banks")?,
+            request: byte(3),
+            mode: byte(6),
+            width: byte(5),
+            primary: byte(4),
+            signal_class: byte(2),
+            noise_signal: words[7],
+            groups: byte(9) / chains,
+            chains,
+            paths: byte(9),
+            gain_class: [0, 1, 2, 4, 5][usize::from(byte(10))],
+            retained_gain: 0,
+            retained_flag: false,
+        };
+        let plan = Preparation::new(input).ok_or("plan")?;
+        let registers = [
+            0x830a_5bc4,
+            0x830a_5e10,
+            0x830a_5e50,
+            0x830a_5e54,
+            0x830a_5e58,
+            0x830a_5e5c,
+            0x830a_5e60,
+        ]
+        .map(|addr| input.banks.phy_register(addr));
+        let mut image: [u32; 7] = words[13..20].try_into().map_err(|_| "image")?;
+        let apply = |image: &mut [u32; 7],
+                     writes: &[wireless_mt7925::ftm::engine::RegisterChange]|
+         -> Result<(), String> {
+            for change in writes {
+                let position = registers
+                    .iter()
+                    .position(|&addr| addr == change.address())
+                    .ok_or("unexpected register")?;
+                image[position] = change.apply(image[position]);
+            }
+            Ok(())
+        };
+        apply(&mut image, &plan.initial_writes())?;
+        assert_eq!(image, words[20..27], "{input:?} initial");
+        apply(&mut image, &plan.pass_writes(byte(0)).ok_or("pass")?)?;
+        assert_eq!(image, words[27..34], "{input:?} pass {}", byte(0));
+    }
+    Ok(())
+}
