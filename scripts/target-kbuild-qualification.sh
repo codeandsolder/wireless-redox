@@ -8,7 +8,7 @@
 #        wave7-diagnostic-package OPENWRT KERNEL DIAGNOSTIC_APK SCRATCH
 #        wave7-package OPENWRT KERNEL DIAGNOSTIC_APK WPAD_APK COMMON_APK SCRATCH
 #        wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK
-#            REBUILT_APK NAND_SYSUPGRADE RAM_FIT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH
+#            REBUILT_APK REGDB_APK NAND_SYSUPGRADE RAM_FIT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH
 set -eu
 
 # Use the actual Wave7 OpenWrt checkout's authoritative diagnostic APK
@@ -18,10 +18,10 @@ wave7_preflight() (
     phase=$1
     shift
     case "$phase:$#" in
-        diagnostic:4|complete:6|production:13) ;;
+        diagnostic:4|complete:6|production:14) ;;
         *) echo "usage: $0 wave7-diagnostic-package OPENWRT KERNEL DIAGNOSTIC_APK SCRATCH" >&2
            echo "       $0 wave7-package OPENWRT KERNEL DIAGNOSTIC_APK WPAD_APK COMMON_APK SCRATCH" >&2
-           echo "       $0 wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK REBUILT_APK NAND_SYSUPGRADE RAM_FIT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
+           echo "       $0 wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK REBUILT_APK REGDB_APK NAND_SYSUPGRADE RAM_FIT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
            exit 2 ;;
     esac
     scripts=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -39,13 +39,14 @@ wave7_preflight() (
     fi
     if [ "$phase" = production ]; then
         rebuilt=$(realpath "$1")
-        image=$(realpath "$2")
-        ram_fit=$(realpath "$3")
-        archive=$(realpath "$4")
-        source_revision=$5
-        module=$6
-        layout=$7
-        shift 7
+        regdb=$(realpath "$2")
+        image=$(realpath "$3")
+        ram_fit=$(realpath "$4")
+        archive=$(realpath "$5")
+        source_revision=$6
+        module=$7
+        layout=$8
+        shift 8
     fi
     scratch=$(realpath "$1")
     cd "$tree"
@@ -100,6 +101,10 @@ wave7_preflight() (
         "$tree/scripts/wave7/host/extract-wave7-sysupgrade.sh" \
             "$image" "$tree/staging_dir/host/bin" "$normal_kernel" "$normal_dtb" "$work/nand"
         image_root="$work/nand/root"
+        "$tree/scripts/wave7/host/verify-wave7-apk-signatures.sh" "$tree" "$image_root" "$work" \
+            "$wireless_apk" "$rebuilt" "$wpad" "$common"
+        sha256sum "$regdb" >> "$work/inputs.sha256"
+        "$tree/scripts/wave7/host/verify-wave7-regdb.sh" "$tree" "$kernel" "$regdb" "$image_root" "$work"
         ram_kernel="$(dirname "$kernel")/vmlinux-initramfs"
         ram_debug="$(dirname "$kernel")/vmlinux-initramfs.debug"
         sha256sum "$ram_fit" "$ram_kernel" "$ram_debug" "$ram_dtb" >> "$work/inputs.sha256"
