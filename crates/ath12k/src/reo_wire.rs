@@ -90,6 +90,21 @@ impl Command {
                             1 | (enable << 10),
                         )
                     }
+                    Operation::ConfigureBlockAck { address, agreement } => {
+                        // ath12k_hal_reo_cmd_update_rx_queue: set BA window;
+                        // on ADDBA also update SSN. DELBA leaves SSN alone.
+                        // Minimum hardware BA field is 2-1.
+                        let window = agreement.map_or(1, |a| a.window().get()).max(2);
+                        let ssn = agreement.map_or(0, |a| u32::from(a.start().get()));
+                        (
+                            339,
+                            36,
+                            address,
+                            (1 << 18) | (u32::from(agreement.is_some()) << 26),
+                            0,
+                            u32::from(window - 1) | (ssn << 11),
+                        )
+                    }
                     // Preserve the driver's valid-bit update workaround
                     // and the encoder's minimum BA window field (2-1).
                     Operation::Delete { address } => (339, 36, address, 1 << 9, 1 << 16, 1),

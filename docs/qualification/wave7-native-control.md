@@ -30,9 +30,20 @@ radio-wide power-save pool. There is no separate peer table or TIM authority.
   Directional MCS maps, bandwidth, NSS ratio, aggregation and PPE are derived
   from the common capabilities. SingleAssociation owns all variable fields
   across asynchronous WMI/REO work. MLO is not supported.
-- Controlled-port authorization uses the original key ownership authority.
-  AID and radio-wide power-save registrations are returned on normal/fenced
-  retirement after producer drainage.
+- Partial station changes retain the original nl80211 intent; the shared
+  port is the sole authorization authority. Disassociation closes admission,
+  retires the old REO queues and returns the AID/PS registration without
+  deleting the firmware peer. Reassociation requires fresh WMI evidence.
+- Pairwise/GTK changes retain exact original key operations and WMI/REO
+  completions. Identical live reinstall does not reset counters; replacement
+  waits for removal. Previously active hardware TX keys cannot be restored
+  without TX PN evidence. Group BIP uses the AP's own IGTK table and actual
+  host IPN, with selected epoch revalidation before management publication.
+- RX ADDBA/DELBA derives aggregation mode from the acknowledged association.
+  The original REO queue owns the agreement and only installs or clears it
+  after the exact update status. The command modifies window/SSN, not PN.
+  Failed updates fault that queue; timeouts require original boot fencing.
+  TX BA remains firmware-owned, matching ath12k.
 
 ## Qualification
 
@@ -43,18 +54,26 @@ is host-side; station VIF WMI authorization is not an AP replacement.
 
 Focused portable tests exercise reference-derived expected values, malformed
 capability combinations, common bandwidth/stream limits, beacon security,
-management and port policy, and station decoding. These are not a compiled C
-differential. Strict affected Clippy passes. Concrete ARM64 adapter probes
-instantiate association, management and authorization methods in a temporary
-qualification copy; this does not establish production module registration.
+management and port policy, station decoding/retention, peer disassociation,
+key replacement and exact REO command/status handling. These are not a compiled
+C differential. Concrete ARM64 adapter probes instantiate association,
+management, authorization, key and BA methods in a temporary qualification
+copy; this does not establish production module registration. Association
+preparation now uses staged bounded calls; the largest measured Wave7 AP
+control frame is 1600 bytes, with BA start at 512 bytes.
 
 ## Outstanding integration
 
-Complete retained station mutation/reauthentication state across partial
-NEW_STATION and SET_STATION requests, key and BA operation dispatch/recovery,
-and actual frontend module-entry (#355) and datapath (#357) composition.
-Do not advertise independent beacon/probe/association templates, firmware
-802.1X/PMK handshake offload, or MLO.
+Complete actual frontend module-entry (#355) and datapath (#357) composition,
+including sole port borrowing, management dispatch and physical producer
+gates around key and BA updates. Join RX BA inactivity timers and response
+transmission to the admitted management path. Current small-layout REO
+descriptors permit a 256-slot maximum; 1K EHT requires a separately qualified
+descriptor-layout transition (not rewriting live descriptor headers).
+GTK default selection is host state until actual firmware multicast selection
+is qualified. Hardware TX PN query/restore, extended pairwise key IDs and
+BIGTK are not qualified; do not advertise them or independent beacon/probe/
+association templates, firmware 802.1X/PMK handshake offload, or MLO.
 
 Physical association requires production module registration and a campaign
 hardware lease for Wave7 and the client radio, preserving wired management.
