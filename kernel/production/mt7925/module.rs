@@ -133,6 +133,8 @@ mod mt7925_pci;
 )]
 #[path = "../../adapter/mt7925_production.rs"]
 mod mt7925_production;
+#[path = "../../adapter/mt7925_runtime_control.rs"]
+mod mt7925_runtime_control;
 #[allow(
     dead_code,
     reason = "native graph also contains independently staged frontend operations"
