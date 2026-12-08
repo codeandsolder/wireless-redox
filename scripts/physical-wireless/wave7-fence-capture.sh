@@ -148,6 +148,7 @@ ath12k_pcic_ipci_read32 0x454b8
 ath12k_ahb_write32 0x4a888
 ath12k_pcic_ipci_write32 0x45550
 ath12k_ce_cleanup_pipes 0x413b0
+ath12k_ce_rx_replenish_retry 0x415a8
 SYMBOLS
         # shellcheck disable=SC2119 # Fixed remote command has no positional arguments.
         wave > "$out/stock-qmi-core.txt" <<'REMOTE'
