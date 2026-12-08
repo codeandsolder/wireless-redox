@@ -1162,3 +1162,62 @@ powered callback 784 B, lock wrapper 304 B, entry 560 B, scalar
 reader 32 B. The temporary probe used a typed function reference to
 the new entry; no production driver was loaded. Both Wave7 leases
 released and original AP preserved.
+
+### Physically qualified integrated host CE halt (2026-12-08)
+
+Exact deployed ath12k.ko digest
+0305f554c045bdb7df6caf0fd8e978744bc719617d4966b7caeb6c0bf9313d30.
+Stock WLAN_MODE helper .text+0x2ec48 sends OFF at +0x2ecc0,
+waits at +0x2ecd8, checks decoded QMI result at +0x2ece8.
+The -ENETRESET branch +0x2ed40..0x2ed64 deliberately returns zero
+without a response. The public stop wrapper at +0x32168 returns void.
+Do not use wrapper return or the after-OFF callback as acknowledgement.
+
+The live kernel lacks kprobes/fprobe/function-graph support.
+Exact qmi_helpers.ko SHA256
+4670105958f65fbe4fed38348dcf259cc66b04caa2d26a0608ddd190b8a57be8.
+Use existing ftrace entry hooks to correlate the original stock OFF
+send (+0x2ecc4 return into ath12k), qmi_helpers decode
+(+0x1828 return), and complete (+0x183c return) for the same
+QMI transaction, handle, destination, response ID 0x22 and success
+TLV. Actual qmi_txn_init confirms size 0x68, id+8,
+completion+0x30, decode result+0x50, response destination+0x60.
+No arbitrary addresses or probe patching. The QMI module is pinned
+through symbol_get while the observer is registered. Both stock
+module digests, exact symbols and live ABI shape are checked.
+Original group/driver lifetime serialization remains in force.
+
+AHB HIF stop calls timer_delete_sync before CE cleanup
+(.text+0x4c3e4 call, return +0x4c3e8). Hybrid HIF calls
+ath12k_pcic_ce_irq_disable_sync and CE cleanup
+(+0x45454 call, return +0x45458) but does NOT join its replenish
+timer; core destruction deletes that timer later. Do not equate
+hybrid cleanup entry with complete producer join. Only the AHB
+lab experiment is enabled for writes. Require original successful
+OFF, same shutdown task, original mapping, unchanged geometry,
+disabled/acknowledged or unconfigured firmware CE directions.
+Assert seven host requests via original HIF write32 and poll
+concurrently (up to ten passes, 100 us spacing). No request is
+cleared. Explicit observe/ahb-halt harness mode, active test requires
+lease scope naming AHB host CE halt. No WBM/bridge/PCIe writes.
+This is a stock physical qualification, not a production replacement.
+
+Both trials used boot a0a58c7e-3367-47f1-b2ce-6817babc4ff1;
+observer SHA256 f6e5138bf5a648a089fb7ce5971d60e2a66522379d54bec008cef3c8aa358216.
+Live ABI preflight wave7-fence-354-20261208-ce-ack-abi.
+- Read-only wave7-fence-354-20261208-ce-ack-observe/cycle.txt:
+  SHA256 eb5de2d3f39d79e5a6004d2393c5330fa61a67c4ae0896591380ce9779cc4bab;
+  12940 trace events, zero drops/overruns. Both actual OFF responses
+  accepted; host directions remain unhalted at cleanup.
+- Active wave7-fence-354-20261208-ce-ack-ahb-halt/cycle.txt:
+  SHA256 769bb3298b9ce6040c674e12748b28c69f2afab6cb6d0065c0740181d1cfc5a0;
+  12938 trace events, zero drops/overruns. AHB txn 38, wire success
+  after 3000333 ns, cleanup sample begins 236333 ns after ACK.
+  42292 ns total inventory/write/first-poll readback. CE0/3/4
+  source 0->0xc; CE1/2/5/9 destination 0->3; all original
+  firmware ACKs retained; CE7/10/11 remain zero.
+  Hybrid txn 52 successful; read-only geometry/controls unchanged.
+Both normal stock unbind/rebind cycles restored original AP and
+wireless configuration within 15 s, same boot, all remoteprocs running.
+Lease released. This qualifies AHB host CE request/ack, not the
+hybrid writes, WBM/REO/TCL drain, or held group interconnect fence.
