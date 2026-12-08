@@ -135,3 +135,33 @@ module claimed. #361's queued dc17a9b changes the common endpoint Submission
 and credit/TX statistics contract; reconcile the Wave7 producer against the
 actual publication order, using deferred acceptance and terminal accounting
 rather than counting shared enqueue as a physical transmission.
+
+## Combined AP/STA ownership and split producer recovery
+
+Recovered 2fec48d's common AP scheduler, role-specific route receipts,
+intrusive allocation-free terminal list and firmware clear-control exception.
+DataCharge erases the role type without erasing the original route, ticket
+or boot. Failed shared terminal/status joins retain the original owner.
+RX delivers bounded whole-MPDU batches with exact endpoint activation and
+out-of-Core control transport. The restored TX pump plans under Core, stages
+and unmaps private DMA outside Core, and revalidates the original publication
+before the physical doorbell. Staging retains an owned admission lease.
+Producer join precedes the physical fence. No separate packet queue,
+authorization database or scheduler credit is introduced.
+
+164 focused host tests passed (MAC runtime, AP runtime TX, terminal,
+cfg80211 dispatch, ath12k RX delivery, TX aggregate and CE owner).
+Linux 6.18.64 ARM64 combined compile-only object qualification at e46b703:
+adapter 1380 functions, maximum 2032 bytes; MAC 446, maximum 1744;
+ath12k 762, maximum 1952. All 2588 functions pass the 2048-byte limit.
+The isolated build incorporated the #355-owned admission API (9b66bde)
+and UL OFDMA stack correction (e9d7272), plus temporary probe module
+declarations, lifetime annotations and stack instrumentation. These
+qualification-only changes are not a second implementation.
+
+Remaining: actual #355/#356 module and control-owner integration,
+AP physical dequeue/link projection and control-port bindings, #361
+deferred endpoint acceptance/terminal statistics, hardware fence and RF
+qualification. Station-only producer selection defers a selected AP route;
+the combined AP/STA physical producer must resolve both original roles.
+No installable module or physical traffic result is claimed.
