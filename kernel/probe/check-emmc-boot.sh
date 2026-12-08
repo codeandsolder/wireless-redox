@@ -99,13 +99,13 @@ if ! timeout 120 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 5
     -device sdhci-pci,id=mmc,sd-spec-version=3 \
     -drive if=none,id=emmc-drive,file=disk.raw,format=raw \
     -device emmc,drive=emmc-drive \
-    -append "console=ttyS0 root=PARTUUID=$partuuid rootwait ro init=/sbin/init panic=-1" \
+    -append "console=ttyS0 loglevel=7 root=PARTUUID=$partuuid rootwait ro init=/sbin/init panic=-1" \
     > console.log 2>&1; then
     cat console.log >&2
     exit 1
 fi
 cat console.log
-rg -q '^WYSE EMMC EXT4 BOOT PASS: root=[0-9]+:[0-9]+ type=MMC' console.log
+rg -q 'WYSE EMMC EXT4 BOOT PASS: root=[0-9]+:[0-9]+ type=MMC' console.log
 if rg -q 'Kernel panic|BUG:|Oops:' console.log; then
     echo "Kernel failure during eMMC root boot" >&2
     exit 1
