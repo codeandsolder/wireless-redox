@@ -145,6 +145,28 @@ ath12k_ahb_stop 0x4c308
 ath12k_pcic_stop 0x45430
 ath12k_ahb_read32 0x4bff8
 ath12k_pcic_ipci_read32 0x454b8
+ath12k_ahb_write32 0x4a888
+ath12k_pcic_ipci_write32 0x45550
+ath12k_ce_cleanup_pipes 0x413b0
+SYMBOLS
+        # shellcheck disable=SC2119 # Fixed remote command has no positional arguments.
+        wave > "$out/stock-qmi-core.txt" <<'REMOTE'
+set -eu
+sha256sum "/lib/modules/$(uname -r)/qmi_helpers.ko"
+cat /sys/module/qmi_helpers/sections/.text
+REMOTE
+        read -r qmi_sha _ < "$out/stock-qmi-core.txt"
+        [[ $qmi_sha == 4670105958f65fbe4fed38348dcf259cc66b04caa2d26a0608ddd190b8a57be8 ]] || die "unexpected stock QMI ABI"
+        qmi_base=$(tail -1 "$out/stock-qmi-core.txt")
+        [[ $qmi_base =~ ^0x[0-9a-f]{16}$ ]] || die "invalid stock QMI text base"
+        while read -r symbol offset; do
+            addr=$(awk -v s="$symbol" '$3==s && $4=="[qmi_helpers]" {print $1; n++} END{if(n!=1)exit 1}' "$scratch/kallsyms")
+            [[ $addr =~ ^[0-9a-f]{16}$ ]] || die "missing exact QMI symbol"
+            (( 0x$addr == qmi_base + offset )) || die "QMI symbol address disagrees: $symbol"
+            printf '%s %s %s\n' "$symbol" "$offset" "$addr"
+        done > "$out/stock-qmi-symbols.txt" <<'SYMBOLS'
+qmi_send_request 0x1a58
+qmi_decode_message 0x1008
 SYMBOLS
     fi
     # shellcheck disable=SC2119 # Fixed remote command has no positional arguments.
