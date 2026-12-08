@@ -5,7 +5,10 @@
 //! Boot-derived band inventory and Linux IEEE capability fields.
 
 use wireless_cfg80211::inventory::capability::Role;
-use wireless_ieee80211::channel::{Band, Channel};
+use wireless_ieee80211::{
+    channel::{Band, Channel},
+    phy::capability::{Eht, He, Ht, Vht},
+};
 
 use crate::{wmi_init::Capabilities, wmi_startup::EhtPhy, wmi_vdev::Streams};
 
@@ -65,94 +68,6 @@ const RATES: [Rate; 12] = [
     rate(480, 0, 0, 1 << 1),
     rate(540, 4, 0, 1 << 1),
 ];
-
-/// HT capability wire fields.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Ht {
-    /// IEEE HT capability bits.
-    pub cap: u16,
-    /// AMPDU exponent.
-    pub factor: u8,
-    /// Minimum MPDU spacing selector.
-    pub density: u8,
-    /// Full supported MCS field.
-    pub mcs: [u8; 16],
-}
-
-/// VHT capability wire fields.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Vht {
-    /// IEEE VHT capability bits.
-    pub cap: u32,
-    /// RX/TX MCS maps and highest-rate fields.
-    pub mcs: [u8; 8],
-}
-
-/// HE capability wire fields.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct He {
-    /// MAC element.
-    pub mac: [u8; 6],
-    /// PHY element.
-    pub phy: [u8; 11],
-    /// RX/TX maps for <=80, 160 and 80+80 MHz.
-    pub mcs: [u8; 12],
-    /// PPE threshold element storage.
-    pub ppe: [u8; 25],
-    /// 6 GHz capability word.
-    pub six_ghz: [u8; 2],
-}
-
-/// EHT capability wire fields.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Eht {
-    /// MAC element.
-    pub mac: [u8; 2],
-    /// PHY element.
-    pub phy: [u8; 9],
-    /// 20 MHz-only or <=80/160/320 MHz MCS union.
-    pub mcs: [u8; 9],
-    /// PPE threshold element storage.
-    pub ppe: [u8; 32],
-}
-
-impl Eht {
-    /// Actual role-specific MCS/NSS wire extent, excluding union padding.
-    #[must_use = "publish the actual EHT MCS/NSS extent"]
-    pub fn mcs_bytes(&self, he: &He, role: Role) -> &[u8] {
-        let widths = he.phy[0];
-        let count = if widths & 2 != 0 {
-            3
-        } else {
-            3 * (usize::from(widths & 4 != 0)
-                + usize::from(widths & 8 != 0)
-                + usize::from(self.phy[0] & 2 != 0))
-        };
-        let len = if count != 0 {
-            count
-        } else if role == Role::Ap {
-            3
-        } else {
-            4
-        };
-        &self.mcs[..len]
-    }
-
-    /// Exact packed PPE field size; absent thresholds have zero wire bytes.
-    /// # Errors
-    /// Malformed header exceeds the original backing field.
-    pub fn ppe_bytes(&self) -> Result<&[u8], Error> {
-        if self.phy[5] & 8 == 0 {
-            return Ok(&[]);
-        }
-        let header = u16::from_le_bytes([self.ppe[0], self.ppe[1]]);
-        let nss = usize::from(header & 15) + 1;
-        let ru = (header & 0x1f0).count_ones() as usize;
-        self.ppe
-            .get(..(9 + 6 * nss * ru).div_ceil(8))
-            .ok_or(Error::Ppe)
-    }
-}
 
 /// Resolved band capabilities. Regulatory power and board channel policy
 /// are independent inputs to registration, not inferred from these bits.
