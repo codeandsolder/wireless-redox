@@ -13,6 +13,7 @@ use crate::{
     wmi::{self, Message, MessageId, Tag},
 };
 use wireless_ieee80211::{
+    block_ack,
     channel::Channel,
     discovery::{self, Observation},
     frame::{Frame, FrameType},
@@ -21,7 +22,7 @@ use wireless_ieee80211::{
 use wireless_mac80211::{
     bip::{Binding, Crypto},
     pmf::{self, Admitted, Decrypt, Peer},
-    rx_security::{BipKeys, Keys, Scope},
+    rx_security::{BipKeys, Keys, Proof, Scope, Traffic},
 };
 
 /// Original firmware management receive status bitfield.
@@ -539,6 +540,7 @@ impl ApRoute {
 #[derive(Debug)]
 pub struct Associated<'a> {
     peer: Resolved,
+    revision: Option<u64>,
     frame: Frame<'a>,
     header: Header,
     bytes: &'a [u8],
@@ -578,6 +580,7 @@ impl ApRoute {
         }
         Ok(Associated {
             peer,
+            revision: registry.tx_revision(link).ok(),
             frame,
             header,
             bytes,
@@ -586,6 +589,13 @@ impl ApRoute {
 }
 
 impl<'a> Associated<'a> {
+    /// Whether the admitted wire frame carries the encrypted-body flag.
+    /// This is a path selector, never authentication evidence.
+    #[must_use]
+    pub const fn protected(&self) -> bool {
+        self.header.control.protected()
+    }
+
     const fn group(&self) -> Scope {
         Scope::Group {
             peer: self.peer.station.generation(),
@@ -603,7 +613,7 @@ impl<'a> Associated<'a> {
         policy: Peer,
         keys: Option<&mut BipKeys<K>>,
         crypto: &mut impl Crypto<K>,
-    ) -> Result<Admitted<'a>, Error> {
+    ) -> Result<AssociatedAdmission<'a>, Error> {
         if !matches!(
             policy,
             Peer::Known {
@@ -618,9 +628,12 @@ impl<'a> Associated<'a> {
             transmitter: self.peer.spec.address,
             bssid: self.header.addresses.bssid.ok_or(Error::WrongAssociation)?,
         };
-        Ok(pmf::clear_or_bip(
-            self.bytes, policy, binding, keys, crypto,
-        )?)
+        let admitted = pmf::clear_or_bip(self.bytes, policy, binding, keys, crypto)?;
+        Ok(AssociatedAdmission {
+            peer: self.peer,
+            revision: self.revision,
+            admitted,
+        })
     }
 
     /// Authenticate protected management and commit the original replay
@@ -635,7 +648,7 @@ impl<'a> Associated<'a> {
         keys: &mut Keys<K>,
         crypto: &mut impl Decrypt<K>,
         scratch: &'a mut [u8],
-    ) -> Result<Admitted<'a>, Error> {
+    ) -> Result<AssociatedAdmission<'a>, Error> {
         if !matches!(
             policy,
             Peer::Known {
@@ -652,8 +665,91 @@ impl<'a> Associated<'a> {
                 peer: self.peer.station.generation(),
             }
         };
-        Ok(pmf::encrypted(
-            self.frame, policy, scope, keys, crypto, scratch,
-        )?)
+        let admitted = pmf::encrypted(self.frame, policy, scope, keys, crypto, scratch)?;
+        Ok(AssociatedAdmission {
+            peer: self.peer,
+            revision: self.revision,
+            admitted,
+        })
+    }
+}
+
+/// Management admission coupled to the exact original peer and association
+/// revision. An authenticated action must not survive reassociation merely
+/// because the same firmware peer number is retained.
+#[derive(Debug)]
+pub struct AssociatedAdmission<'a> {
+    peer: Resolved,
+    revision: Option<u64>,
+    admitted: Admitted<'a>,
+}
+
+impl<'a> AssociatedAdmission<'a> {
+    /// Borrow the admitted plaintext for ordinary MLME indication.
+    #[must_use]
+    pub const fn admitted(&self) -> &Admitted<'a> {
+        &self.admitted
+    }
+
+    /// Consume the admitted action before host RX Block Ack dispatch.
+    ///
+    /// # Errors
+    /// Group frames, non-BA actions, malformed bodies or no live association.
+    pub fn block_ack(self) -> Result<BlockAck<'a>, Error> {
+        if self.admitted.header.group() || self.admitted.header.control.subtype() != 13 {
+            return Err(Error::InvalidFrame);
+        }
+        let revision = self.revision.ok_or(Error::WrongAssociation)?;
+        let action =
+            block_ack::Action::parse_body(self.admitted.body).map_err(|_| Error::InvalidFrame)?;
+        Ok(BlockAck {
+            peer: self.peer,
+            revision,
+            proof: self.admitted.proof,
+            action,
+        })
+    }
+}
+
+/// One admitted unicast Block Ack action. Only the original management
+/// admission path can construct this witness.
+#[derive(Debug)]
+pub struct BlockAck<'a> {
+    peer: Resolved,
+    revision: u64,
+    proof: Option<Proof>,
+    action: block_ack::Action<'a>,
+}
+
+impl<'a> BlockAck<'a> {
+    /// Resolve the admitted action at its actual mutation boundary.
+    ///
+    /// # Errors
+    /// Stale or foreign association or key epoch, including a retained map after reauth.
+    pub fn resolve<K>(
+        self,
+        registry: &Registry<'_>,
+        link: LinkId,
+        keys: &Keys<K>,
+    ) -> Result<block_ack::Action<'a>, Error> {
+        if self.peer.link != link
+            || registry.live_link(link)? != self.peer
+            || registry.tx_revision(link)? != self.revision
+        {
+            return Err(Error::WrongAssociation);
+        }
+        let scope = Scope::Pairwise {
+            peer: self.peer.station.generation(),
+        };
+        if keys.scope() != scope || !keys.stable() || keys.receive_only() {
+            return Err(Error::Protection(pmf::Error::WrongScope));
+        }
+        if let Some(proof) = self.proof {
+            if proof.identity().scope != scope || proof.traffic() != Traffic::Management {
+                return Err(Error::Protection(pmf::Error::WrongScope));
+            }
+            keys.check_proof(&proof).map_err(pmf::Error::from)?;
+        }
+        Ok(self.action)
     }
 }

@@ -11,8 +11,9 @@ use wireless_ath12k::{
         ap::{self, Plan, Receiver},
     },
     peer::{Phase, Single},
+    transport::Radio,
     wmi_assoc::Flags,
-    wmi_mgmt::ApRoute,
+    wmi_mgmt::{self, ApRoute, AssociatedAdmission, Metadata},
 };
 use wireless_cfg80211::{
     dispatch::operations::FrameTx, inventory::ProfileSource, regulatory::PolicyProvider,
@@ -20,6 +21,7 @@ use wireless_cfg80211::{
 use wireless_ieee80211::{frame::Frame, management::Header, security::rsn::ManagementProtection};
 use wireless_mac80211::{
     bip::Crypto,
+    pmf::{self, Decrypt},
     rx_security::{BipAlgorithm, KeyEpoch, Keys, Scope},
 };
 
@@ -175,6 +177,64 @@ impl Ap {
             plan,
             cookie,
         })
+    }
+}
+
+/// Preserve native protection failures separately from routing/ownership
+/// failures so the upper MLME can report the actual unprotected indication.
+#[derive(Debug)]
+pub(crate) enum ReceiveError {
+    Route(Failure),
+    Admission(wmi_mgmt::Error),
+}
+
+impl ApPeer {
+    /// Authenticate associated management using the original negotiated PMF
+    /// flag and live pairwise table. No caller-supplied policy may downgrade
+    /// the actual association. The AP's local IGTK is a transmit authority,
+    /// not an inbound integrity key for remote infrastructure stations.
+    pub(crate) fn admit_management<'a, P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+        &self,
+        ap: &Ap,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        source: Radio,
+        metadata: Metadata,
+        frame: &'a [u8],
+        keys: &mut Keys<Key>,
+        crypto: &mut (impl Crypto<Key> + Decrypt<Key>),
+        scratch: &'a mut [u8],
+    ) -> core::result::Result<AssociatedAdmission<'a>, ReceiveError> {
+        let routed = self
+            .associated_receive(ap, runtime, authority, source, metadata, frame)
+            .map_err(ReceiveError::Route)?;
+        if keys.scope()
+            != (Scope::Pairwise {
+                peer: self.identity().station().generation(),
+            })
+            || keys.receive_only()
+            || keys.software_tx()
+            || !keys.stable()
+        {
+            return Err(ReceiveError::Route(Failure::Kernel(EACCES)));
+        }
+        let association = self
+            .association
+            .as_ref()
+            .ok_or(ReceiveError::Route(Failure::Kernel(ENODEV)))?;
+        let policy = pmf::Peer::Known {
+            associated: true,
+            pmf: association.parameters.pmf(),
+            pairwise_required: (0..4).any(|index| keys.epoch(index).is_some()),
+            beacon_required: false,
+            encrypted_association: false,
+        };
+        if routed.protected() {
+            routed.admit_encrypted(policy, keys, crypto, scratch)
+        } else {
+            routed.admit_clear(policy, None, crypto)
+        }
+        .map_err(ReceiveError::Admission)
     }
 }
 

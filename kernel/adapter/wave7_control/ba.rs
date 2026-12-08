@@ -4,7 +4,7 @@
 use super::super::data_peer::ba::{Failure as PhysicalFailure, Progress};
 use super::*;
 use wireless_ath12k::{reo, wmi_assoc::Flags};
-use wireless_ieee80211::block_ack::{AddRequest, Delete, Encoding};
+use wireless_ieee80211::block_ack::{Action, AddRequest, Delete, Encoding};
 use wireless_mac80211::rx_ba::{AggregationMode, Capabilities, Reject};
 
 #[derive(Debug)]
@@ -20,6 +20,52 @@ impl From<Failure> for Error {
 }
 
 impl ApPeer {
+    /// Dispatch an authenticated management action on the original peer.
+    /// No BA mutation accepts an arbitrary caller-supplied action body.
+    /// A DELBA directed at firmware-owned TX or ADDBA response is not a
+    /// host RX operation.
+    ///
+    /// # Safety
+    /// The caller holds the affected TID's original RX producer fence.
+    pub(crate) unsafe fn receive_block_ack<
+        P: htc::Protocol,
+        I: ProfileSource,
+        R: PolicyProvider,
+    >(
+        &mut self,
+        ap: &Ap,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        admitted: wireless_ath12k::wmi_mgmt::BlockAck<'_>,
+        keys: &wireless_mac80211::rx_security::Keys<super::super::crypto::Key>,
+        receive_amsdu: bool,
+    ) -> core::result::Result<Option<Progress>, Error> {
+        self.check_live_port(ap, runtime, authority)?;
+        let action = runtime
+            .controller
+            .peers()
+            .with_peers(|peers| {
+                admitted
+                    .resolve(peers.ok_or(ENODEV)?, self.identity().link(), keys)
+                    .map_err(|_| EINVAL)
+            })
+            .map_err(Failure::Kernel)?;
+        match action {
+            Action::AddRequest(request) => {
+                // SAFETY: the frontend retains the original RX fence.
+                unsafe { self.start_rx_ba(ap, runtime, authority, request, receive_amsdu) }
+                    .map(Some)
+            }
+            Action::Delete(request) if request.parameters.initiator() => {
+                // SAFETY: the frontend retains the original RX fence.
+                unsafe { self.stop_rx_ba(ap, runtime, authority, request) }
+                    .map(Some)
+                    .map_err(Error::Control)
+            }
+            Action::AddResponse(_) | Action::Delete(_) => Ok(None),
+        }
+    }
+
     /// Start RX BA only for the original live associated station.
     /// Capability mode derives from the acknowledged association, and the
     /// physical queue bounds the actual initialized descriptor geometry.
@@ -27,7 +73,7 @@ impl ApPeer {
     /// # Safety
     /// The upper RX owner has drained the affected TID and gates it until
     /// the exact terminal hardware status has been processed.
-    pub(crate) unsafe fn start_rx_ba<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+    unsafe fn start_rx_ba<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
         &mut self,
         ap: &Ap,
         runtime: &Runtime<'_, P>,
@@ -71,7 +117,7 @@ impl ApPeer {
     ///
     /// # Safety
     /// The affected RX TID is drained and remains gated until completion.
-    pub(crate) unsafe fn stop_rx_ba<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+    unsafe fn stop_rx_ba<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
         &mut self,
         ap: &Ap,
         runtime: &Runtime<'_, P>,
