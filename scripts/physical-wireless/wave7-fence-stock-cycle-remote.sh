@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # Executed on an isolated Wave7 lab AP under the caller's exclusive lease.
-# Explicit ahb-halt mode also requests the seven original integrated host CE halts.
+# Explicit halt modes request original host CE halts; both-halt retires the hybrid retry timer.
 # The separate capture module exposes GCC observations, never raw MMIO.
 set -eu
 [ "$#" = 7 ]
@@ -12,7 +12,7 @@ ssid=$4
 ce_module=$5
 ce_sha=$6
 mode=$7
-case "$mode" in observe|ahb-halt) ;; *) exit 1 ;; esac
+case "$mode" in observe|ahb-halt|both-halt) ;; *) exit 1 ;; esac
 ce_capture=/sys/kernel/debug/wireless_wave7_stock_ce/samples
 ce_loaded=0
 driver=/sys/bus/platform/drivers/ath12k_wifi7_ahb
@@ -23,6 +23,7 @@ ap="ap-mld0"
 loaded=0
 tracing=0
 changed=0
+hybrid_prepared=0
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
 marker() { printf '%s\n' "$*" > "$trace/trace_marker"; }
@@ -53,6 +54,16 @@ restore() {
     # Never initiate a new test during restoration. Bring back both original
     # bindings in normal order, and request the original wireless config.
     result=0
+    if [ "$hybrid_prepared" = 1 ]; then
+        # The old retry timer cannot be rearmed. Never return an old
+        # binding to service, even if prepare/unbind failed partway.
+        for d in soc@0:wifi c000000.wifi; do
+            if [ -L "$driver/$d" ]; then
+                printf '%s\n' "$d" > "$driver/unbind" || return 1
+            fi
+        done
+        hybrid_prepared=0
+    fi
     for d in c000000.wifi soc@0:wifi; do
         if [ ! -L "$driver/$d" ]; then
             printf '%s\n' "$d" > "$driver/bind" || result=1
@@ -116,8 +127,9 @@ trap 'exit 1' HUP INT TERM
 insmod "$module"
 loaded=1
 case "$mode" in
-    observe) insmod "$ce_module" qualify_ahb_halt=0 ;;
-    ahb-halt) insmod "$ce_module" qualify_ahb_halt=1 ;;
+    observe) insmod "$ce_module" qualify_ce_halt=0 ;;
+    ahb-halt) insmod "$ce_module" qualify_ce_halt=1 ;;
+    both-halt) insmod "$ce_module" qualify_ce_halt=3 ;;
 esac
 ce_loaded=1
 [ -r "$ce_capture" ] || die "missing CE observation endpoint"
@@ -160,12 +172,18 @@ while iw dev "$ap" info >/dev/null 2>&1; do
     i=$((i + 1))
 done
 snapshot ap-down
+if [ "$mode" = both-halt ]; then
+    hybrid_prepared=1
+    marker prepare-hybrid-timer
+    echo 1 > /sys/kernel/debug/wireless_wave7_stock_ce/prepare_hybrid
+fi
 marker unbind-hybrid
 printf '%s\n' soc@0:wifi > "$driver/unbind"
 snapshot hybrid-unbound
 marker unbind-ahb
 printf '%s\n' c000000.wifi > "$driver/unbind"
 snapshot group-unbound
+hybrid_prepared=0
 for p in /sys/class/remoteproc/*; do
     [ "$(cat "$p/state")" = offline ] || die "remoteproc not offline after stock removal"
 done
@@ -206,9 +224,10 @@ printf '%s\n' "$ce_samples" | awk -v mode="$mode" '
     /^join_member=/ {
         if (seen[$1]++ || $2 != "off=3") exit 1
         if ($1 == "join_member=c000000.wifi") {
-            if ($3 != (mode == "ahb-halt" ? "halt=2" : "halt=1")) exit 1
+            if ($3 != (mode == "observe" ? "halt=1" : "halt=2")) exit 1
         } else if ($1 == "join_member=soc@0:wifi") {
-            if ($3 != "halt=1") exit 1
+            if ($3 != (mode == "both-halt" ? "halt=2" : "halt=1")) exit 1
+            if ($4 != (mode == "both-halt" ? "timer_closed=1" : "timer_closed=0")) exit 1
         } else exit 1
         joins++
     }

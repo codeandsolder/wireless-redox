@@ -3,7 +3,7 @@
 set -euo pipefail
 # shellcheck source=scripts/physical-wireless/lib.sh
 source "$(dirname "$0")/lib.sh"
-[[ $# == 10 ]] || die "Usage: $0 NEW_RECEIPT LEASE GCC_ABI GCC_KO CE_ABI CE_KO EXPECTED_WIRED_INTERFACE ROUTER_IPV4 LAB_SSID observe|ahb-halt"
+[[ $# == 10 ]] || die "Usage: $0 NEW_RECEIPT LEASE GCC_ABI GCC_KO CE_ABI CE_KO EXPECTED_WIRED_INTERFACE ROUTER_IPV4 LAB_SSID observe|ahb-halt|both-halt"
 out=$(realpath -m "$1")
 lease=$(realpath "$2")
 abi=$(realpath "$3")
@@ -11,12 +11,14 @@ candidate=$(realpath -e "$4")
 ce_abi=$(realpath "$5")
 ce_candidate=$(realpath -e "$6")
 iface=$7 router=$8 ssid=$9 mode=${10}
-[[ $mode == observe || $mode == ahb-halt ]] || die "invalid experiment mode"
+[[ $mode == observe || $mode == ahb-halt || $mode == both-halt ]] || die "invalid experiment mode"
 if ! token "$iface" || ! ipv4 "$router" || ! token "$ssid"; then die "invalid lab target"; fi
 [[ -s $lease && -f $lease ]] || die "lease receipt required"
 rg -q '^devices=(.*,)?Wave7(,.*)?$' "$lease" || die "Wave7 lease required"
 rg -q '^scope=.*unbind/rebind' "$lease" || die "stock cycle must be explicitly leased"
-if [[ $mode == ahb-halt ]]; then
+if [[ $mode == both-halt ]]; then
+    rg -q '^scope=.*both host CE halts' "$lease" || die "both host halts need explicit lease scope"
+elif [[ $mode == ahb-halt ]]; then
     rg -q '^scope=.*AHB host CE halt' "$lease" || die "AHB host halt needs explicit lease scope"
 fi
 [[ $(cat "$abi/status") == abi-shape-and-export-preflight-not-loaded ]] || die "stock ABI preflight required"
