@@ -213,6 +213,24 @@ both the kernel and diagnostic build logs must be free of objtool
 diagnostics. This isolated result is not yet final modpost or
 physical loading qualification.
 
+The actual shared prepared source was patched only after the previous
+failed build had stopped and no active make remained. The resumed managed
+Kbuild rebuilt its objtool, passed the ELF behavior regression, and
+compiled the same #359 composite with zero diagnostics. The resulting
+composite SHA-256 e471562388f49195b8f9d52edfc403527e6d4b2f6e75be884c8d094205aca225
+matches the isolated corrected composite exactly; configuration, Rust
+metadata, autoconf and actual objtool hashes were unchanged during the
+external build. All three stack maxima were reproduced.
+
+The preceding full kernel invocation failed on a separate intermittent
+managed Clang host executable issue: Kbuild immediately executing SELinux
+genheaders received ETXTBSY. Reported as sccache-deduplicated #1144 with
+the exact host-link command and original log. Eight isolated exact
+host-link/immediate-execution trials passed and reproduced the same
+executable hash; the incremental resumed build generated both SELinux
+headers successfully. No sleep, retry or compiler bypass was added to
+Kbuild. The full kernel build is still in progress.
+
 ### Install and verify the distinct candidate
 
 After the managed build, exact-image KVM test and offline stage pass,
