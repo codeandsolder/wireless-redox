@@ -104,13 +104,13 @@ check_policy() {
 
 main() (
     if (( $# != 10 )); then
-        echo "usage: $0 OPENWRT KERNEL APK REBUILT_APK IMAGE_ROOT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
+        echo "usage: $0 OPENWRT KERNEL APK REBUILD_RECEIPT IMAGE_ROOT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
         exit 2
     fi
     tree=$(realpath -e "$1")
     kernel=$(realpath -e "$2")
     package=$(realpath -e "$3")
-    rebuilt=$(realpath -e "$4")
+    receipt=$(realpath -e "$4")
     root=$(realpath -e "$5")
     archive=$(realpath -e "$6")
     source_revision=$7
@@ -143,10 +143,10 @@ main() (
     release=$(cat "$kernel/include/config/kernel.release")
     [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'invalid kernel release'
 
-    # Source and rebuilt artifacts are distinct; a copy or hardlink is not
-    # a build receipt. The caller must retain both managed build logs.
-    test ! "$package" -ef "$rebuilt" || fail 'distinct clean-rebuild APK path required'
-    cmp -s "$package" "$rebuilt" || fail 'clean production APK rebuild differs'
+    # Require the actual clean-build receipts from the OpenWrt helper,
+    # including source inputs, original APK and both independent outputs.
+    "$tree/scripts/wave7/host/rebuild-package.sh" verify \
+        "$tree" "$(dirname "$recipe")" "$package" "$receipt"
     rg -Fxq "PKG_SOURCE_VERSION:=$source_revision" "$recipe"
     test "${archive##*/}" = "wireless-redox-$source_revision.tar.gz"
     archive_hash=$(sha256sum "$archive")
@@ -159,7 +159,9 @@ main() (
     check_clean_tree "$tree"
     owrt_revision=$(git -C "$tree" rev-parse HEAD)
     sha256sum "$config" "$kernel/.config" "$kernel/Module.symvers" \
-        "$kernel/.vermagic" "$recipe" "$inventory" "$archive" "$package" "$rebuilt" > "$work/inputs.sha256"
+        "$kernel/.vermagic" "$recipe" "$inventory" "$archive" "$package" "$receipt/image.apk" "$receipt/first.apk" "$receipt/second.apk" \
+        "$receipt/openwrt-revision" "$receipt/source-inputs.sha256" "$receipt/apk.sha256" \
+        "$receipt/first.clean.log" "$receipt/first.compile.log" "$receipt/second.clean.log" "$receipt/second.compile.log" > "$work/inputs.sha256"
     # Verify the exact extracted source against the pinned Git tree,
     # including file names, contents, symlink destinations and executable bits.
     mkdir "$work/pinned" "$work/download"
