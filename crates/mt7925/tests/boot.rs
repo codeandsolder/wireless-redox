@@ -399,9 +399,9 @@ fn complete_boot_and_runtime_ownership() -> Result<(), String> {
         .copied()
         .filter(|(addr, _)| matches!(*addr, 0x3_43b0 | 0x3_43b8 | 0x3_43bc))
         .collect();
-    let expected: Vec<_> = [0, 1, 2, 3, 75, 79, 74, 78, 73, 77, 72, 76]
+    let expected: Vec<_> = [0, 1, 2, 3, 75, 79, 74, 78, 73, 77, 72, 76, 512]
         .into_iter()
-        .zip(14..26)
+        .zip(14..27)
         .flat_map(|(rate, index)| {
             [
                 (0x3_43b8, rate),

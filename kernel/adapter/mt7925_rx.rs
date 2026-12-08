@@ -19,9 +19,10 @@ use wireless_mac80211::{
 use wireless_mt7925::{
     mac_rx::{self, Metadata, Payload},
     mac_txs::Status,
+    management_rx::Capture as ManagementCapture,
     rx::{FragmentRange, PacketKind},
     rx_admission::{
-        self, Admitted, Assembly, Binding, Input, Limits, Link, Part, Policy, Progress,
+        self, Admitted, Assembly, Binding, DataPolicy, Input, Limits, Link, Part, Progress,
     },
     rx_dispatch,
     rx_normalize::{self, Context, Format},
@@ -127,6 +128,62 @@ impl From<rx_admission::Error> for ReceiveError {
 
 type Original = rx_normalize::Owned<CpuPacket, Ranges<FragmentRange<CpuPacket>>>;
 
+/// Deferred management frame with its arrival-time security and route
+/// receipt. The original skb owners are detached before DMA-ring reuse.
+pub(crate) struct ManagementPacket(KBox<ManagementData>);
+
+struct ManagementData {
+    original: Original,
+    capture: ManagementCapture,
+}
+
+impl ManagementPacket {
+    #[inline(never)]
+    pub(crate) fn detach(
+        frame: rx_normalize::Frame<'_, '_, CpuPacket>,
+        capture: ManagementCapture,
+    ) -> Result<Self> {
+        let slots = Ranges::allocate(frame.owner_count())?;
+        let storage = KBox::new_uninit(GFP_KERNEL)?;
+        let original = frame
+            .detach(slots)
+            .map_err(|_| Error::from_errno(-(kernel::bindings::EPROTO as i32)))?;
+        Ok(Self(storage.write(ManagementData { original, capture })))
+    }
+
+    pub(crate) fn capture(&self) -> ManagementCapture {
+        self.0.capture
+    }
+
+    /// Borrow the original normalized bytes. Contiguous frames need no
+    /// payload allocation; only an actually scattered frame is linearized
+    /// in the sleepable control worker, not in the native RX callback.
+    #[inline(never)]
+    pub(crate) fn with_bytes<R>(&self, visit: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        let original = &self.0.original;
+        let mut inline = [&[][..]; 2];
+        let mut allocated;
+        let slices = if original.chunk_count() <= inline.len() {
+            &mut inline[..]
+        } else {
+            allocated = scratch(original.chunk_count())?;
+            allocated.as_mut_slice()
+        };
+        let span = original
+            .span(slices)
+            .map_err(|_| Error::from_errno(-(kernel::bindings::EPROTO as i32)))?;
+        if let Some(bytes) = span.contiguous() {
+            return Ok(visit(bytes));
+        }
+        let mut bytes = KVVec::with_capacity(span.len(), GFP_KERNEL)?;
+        bytes.resize(span.len(), 0, GFP_KERNEL)?;
+        Cursor::new(span.chunks())
+            .read_into(bytes.as_mut_slice())
+            .map_err(|_| Error::from_errno(-(kernel::bindings::EPROTO as i32)))?;
+        Ok(visit(bytes.as_slice()))
+    }
+}
+
 /// The original unmapped packet plus capture-time security and ordering
 /// evidence. It owns its metadata independently of the RX ring.
 pub(crate) struct Queued(KBox<QueuedData>);
@@ -143,7 +200,7 @@ impl Queued {
         frame: rx_normalize::Frame<'_, '_, CpuPacket>,
         epoch: Epoch,
         link: Link,
-        policy: Policy,
+        policy: DataPolicy,
         tables: &KeyTables<'_, K>,
     ) -> core::result::Result<Self, ReceiveError> {
         let count = frame.owner_count();
@@ -339,6 +396,7 @@ impl Fragments {
         &mut self,
         packet: Queued,
         link: Link,
+        policy: DataPolicy,
         tables: &KeyTables<'_, K>,
         now: u64,
     ) -> core::result::Result<rx_fragments::Progress, FragmentReject> {
@@ -348,7 +406,7 @@ impl Fragments {
                 error: rx_admission::Error::Link,
             });
         }
-        if let Err(error) = packet.binding().check_current(link, tables) {
+        if let Err(error) = packet.binding().check_current(link, policy, tables) {
             return Err(FragmentReject {
                 owner: packet,
                 error,
@@ -459,7 +517,7 @@ impl Complete {
     pub(crate) fn admit<K: AsRef<[u8]>, S: Stage>(
         self,
         link: Link,
-        policy: Policy,
+        policy: DataPolicy,
         aggregate: AggregateFormat,
         tables: &mut KeyTables<'_, K>,
         mut stage: S,
@@ -504,7 +562,7 @@ impl CompleteFragments {
     pub(crate) fn admit<K: AsRef<[u8]>, S: Stage>(
         self,
         link: Link,
-        policy: Policy,
+        policy: DataPolicy,
         tables: &mut KeyTables<'_, K>,
         payload_limit: usize,
         mut stage: S,
@@ -561,7 +619,7 @@ pub(crate) trait Owner {
         &mut self,
         epoch: Epoch,
         metadata: &Metadata,
-        visit: impl FnOnce(Link, Policy, &KeyTables<'_, Self::Key>) -> R,
+        visit: impl FnOnce(Link, DataPolicy, &KeyTables<'_, Self::Key>) -> R,
     ) -> Option<R>;
 
     fn mpdu(&mut self, packet: Complete) -> Result;
