@@ -90,15 +90,18 @@ wave7_preflight() (
     if [ "$phase" = production ]; then
         # The real NAND FIT uses KDIR/vmlinux (not the subsequently relinked
         # initramfs kernel). Bind the emitted artifact to that normal build.
+        band=$("$tree/scripts/wave7/stage-firmware.sh" selected-band "$config")
         normal_kernel="$(dirname "$kernel")/vmlinux"
-        normal_dtb="$(dirname "$kernel")/image-ipq5332-acer-wave7.dtb"
+        normal_dtb="$(dirname "$kernel")/image-ipq5332-acer-wave7-native-$band.dtb"
+        ram_dtb="$(dirname "$kernel")/image-ipq5332-acer-wave7-native-$band-initramfs.dtb"
+        uv run --offline --no-project python -B "$tree/scripts/wave7/host/verify-wave7-native-rf.py" \
+            "$band" "$normal_dtb" "$ram_dtb"
         sha256sum "$image" "$normal_kernel" "$normal_dtb" >> "$work/inputs.sha256"
         "$tree/scripts/wave7/host/extract-wave7-sysupgrade.sh" \
             "$image" "$tree/staging_dir/host/bin" "$normal_kernel" "$normal_dtb" "$work/nand"
         image_root="$work/nand/root"
         ram_kernel="$(dirname "$kernel")/vmlinux-initramfs"
         ram_debug="$(dirname "$kernel")/vmlinux-initramfs.debug"
-        ram_dtb="$(dirname "$kernel")/image-ipq5332-acer-wave7-initramfs.dtb"
         sha256sum "$ram_fit" "$ram_kernel" "$ram_debug" "$ram_dtb" >> "$work/inputs.sha256"
         "$tree/scripts/wave7/host/verify-wave7-ram-fit.sh" \
             "$ram_fit" "$ram_kernel" "$ram_debug" "$ram_dtb" "$image_root" "$work"
