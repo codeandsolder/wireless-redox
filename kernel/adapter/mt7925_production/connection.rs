@@ -970,15 +970,15 @@ where
                             {
                                 return Err(dispatch::Error::STALE);
                             }
-                            device
-                                .data
-                                .bind_management(registry, self.interface, source)?;
                             proofs
                                 .validate(
                                     &mut device.data.rf.owner(),
                                     crate::mt7925::monotonic_ms(),
                                 )
                                 .map_err(|_| dispatch::Error::PERMISSION)?;
+                            device
+                                .data
+                                .bind_management(registry, self.interface, source)?;
                             device.data.station_mut(self.interface)?.prepared =
                                 Some(ManagementContext {
                                     channel: config.initial.channel,
@@ -1216,33 +1216,40 @@ where
                     )
                     .map_err(advance_error)?;
                 }
-                let descriptor =
-                    Self::management_descriptor(&live, source.interface(), config.phy)?;
-                let joined = self
-                    .core
-                    .live(self.wiphy, |frontend, registry| {
-                        let device = (self.project)(frontend)?;
-                        let (work, binding) = device.data.driver_binding(
-                            registry,
-                            self.interface,
-                            ticket,
-                            Some(number),
-                        )?;
-                        if work != routed.effect().work || binding.source() != source {
-                            return Err(dispatch::Error::STALE);
-                        }
-                        let owner = device.data.station_mut(self.interface)?;
-                        let prepared = owner.prepared.as_mut().ok_or(dispatch::Error::STALE)?;
-                        if descriptor.basic_rate != basic
-                            || !core::ptr::eq(&*prepared.proofs, &*proofs)
-                        {
-                            return Err(dispatch::Error::STALE);
-                        }
-                        prepared.phy = config.phy;
-                        prepared.descriptor = descriptor;
-                        Ok(())
-                    })
-                    .and_then(|result| result);
+                let joined = (|| {
+                    let descriptor =
+                        Self::management_descriptor(&live, source.interface(), config.phy)?;
+                    self.core
+                        .live(self.wiphy, |frontend, registry| {
+                            let device = (self.project)(frontend)?;
+                            let (work, binding) = device.data.driver_binding(
+                                registry,
+                                self.interface,
+                                ticket,
+                                Some(number),
+                            )?;
+                            if work != routed.effect().work || binding.source() != source {
+                                return Err(dispatch::Error::STALE);
+                            }
+                            proofs
+                                .validate(
+                                    &mut device.data.rf.owner(),
+                                    crate::mt7925::monotonic_ms(),
+                                )
+                                .map_err(|_| dispatch::Error::PERMISSION)?;
+                            let owner = device.data.station_mut(self.interface)?;
+                            let prepared = owner.prepared.as_mut().ok_or(dispatch::Error::STALE)?;
+                            if descriptor.basic_rate != basic
+                                || !core::ptr::eq(&*prepared.proofs, &*proofs)
+                            {
+                                return Err(dispatch::Error::STALE);
+                            }
+                            prepared.phy = config.phy;
+                            prepared.descriptor = descriptor;
+                            Ok(())
+                        })
+                        .and_then(|result| result)
+                })();
                 if joined.is_err() {
                     live.interface_fault(EIO);
                 }
