@@ -1014,8 +1014,9 @@ mod mixed_role {
             power_save::{MaxService, PowerSaveOwner, Station, StationPolicy},
         },
         runtime::tx::{
-            SequenceSource, Source,
+            GroupSource, SequenceSource, Source,
             ap::{Link as ApLink, Spec},
+            group,
         },
         rx_security::{Keys, Scope},
     };
@@ -1058,7 +1059,7 @@ mod mixed_role {
                 template: 1,
                 dtim_period: core::num::NonZeroU8::MIN,
                 beacon_owner: BeaconOwner::Host,
-                group_owner: GroupOwner::Host,
+                group_owner: GroupOwner::Firmware,
             }))?;
             check(link.publish(start))?;
             check(link.complete(start, ApOutcome::Applied))?;
@@ -1123,7 +1124,7 @@ mod mixed_role {
     }
 
     #[test]
-    fn station_and_ap_share_radio_airtime_and_original_completion_receipts() -> Test {
+    fn station_ap_unicast_and_group_share_original_radio_and_completion_receipts() -> Test {
         let mut radio = radio()?;
         let (mut sta, id, sta_link, prep) = station(1, Security::Open)?;
         let policy = PortPolicy {
@@ -1145,6 +1146,37 @@ mod mixed_role {
         let fixture = Fixture::new(&mut radio, policy)?;
         let al = fixture.link();
         let ar = check(radio.add_ap_queue(&al, Traffic::NonQos))?;
+        let native = check(fixture.ap.link(fixture.identity))?;
+        let source = GroupSource {
+            link: fixture.identity,
+            peer: nz(1001)?,
+            key_link: nz(1002)?,
+        };
+        let mut group = check(radio.register_group(native, source, policy.ethertype, false))?;
+        check(radio.populate_group(&mut group))?;
+        let gr = group.route().ok_or("group route")?;
+        let keys = Keys::<[u8; 16]>::new(
+            Scope::Group {
+                peer: source.peer,
+                link: source.key_link,
+            },
+            false,
+        );
+        let gl = group::Link {
+            group: &group,
+            ap: native,
+            keys: &keys,
+            selected: None,
+        };
+        let mut gp = packet(0x800);
+        gp[..6].fill(0xff);
+        let gp_ptr = gp.as_ptr();
+        check(radio.enqueue_group(
+            &gl,
+            gp,
+            |p| Ethernet::from_wire(Span::linear(p)).ok().map(|f| f.header),
+            6000,
+        ))?;
         let sp = packet(0x800);
         let ap_packet = packet(0x800);
         let sp_ptr = sp.as_ptr();
@@ -1159,7 +1191,8 @@ mod mixed_role {
         ))?;
         let mut station_seen = false;
         let mut ap_seen = false;
-        for i in 0..2 {
+        let mut group_seen = false;
+        for i in 0..3 {
             let q = next(&mut radio, Ac::BestEffort)?;
             let route = check(radio.selected_route(q))?;
             match route.source() {
@@ -1210,11 +1243,36 @@ mod mixed_role {
                             .is_err()
                     );
                 }
-                Source::Group(_) => return Err("unexpected group packet".into()),
+                Source::Group(_) => {
+                    assert!(!group_seen);
+                    group_seen = true;
+                    assert_eq!(route, gr.erase());
+                    let (p, r) = check(radio.reserve_group(&gl, q, |_| 100))?.into_parts();
+                    assert_eq!(p.as_ptr(), gp_ptr);
+                    assert!(r.erase().station().is_err());
+                    assert!(r.erase().ap().is_err());
+                    let publication = check(radio.prepare_group(&gl, check(r.erase().group())?))?;
+                    check(radio.arm_group(&gl, &publication))?;
+                    check(radio.return_queue(q, 6001 + i))?;
+                    let terminal = check(radio.complete(
+                        publication.erase(),
+                        Completion::Unmeasured,
+                        6100 + i,
+                    ))?;
+                    assert_eq!(terminal.ethernet(), Some((route, true)));
+                    assert!(terminal.status().is_none());
+                    assert!(
+                        radio
+                            .complete(publication, Completion::Unmeasured, 6100 + i)
+                            .is_err()
+                    );
+                }
             }
             assert_eq!(radio.pending_us(), 0);
         }
-        assert!(station_seen && ap_seen);
+        assert!(station_seen && ap_seen && group_seen);
+        check(radio.close_group(&mut group))?;
+        check(radio.retire_group(&mut group))?;
         Ok(())
     }
 }

@@ -593,11 +593,59 @@ fn firmware_group_uses_self_link_and_original_gtk_through_terminal() -> Test {
         radio.arm_group(&unavailable, &publication),
         Err(Error::Protection)
     );
-    let live = group::Link {
-        selected: selected_key,
-        ..unavailable
+    // A real key installation during private mapping cannot arm the old
+    // publication even when its old key is still live during GTK overlap.
+    let mut new_material = Some([9u8; 16]);
+    let Install::Program(op) =
+        check(keys.stage(2, Algorithm::Ccmp128, None, &mut new_material, &mut None))?
+    else {
+        return Err("rotation programming".into());
     };
-    check(radio.arm_group(&live, &publication))?;
+    let pending = group::Link {
+        group: &group,
+        ap: native,
+        keys: &keys,
+        selected: selected_key,
+    };
+    assert_eq!(
+        radio.arm_group(&pending, &publication),
+        Err(Error::Protection)
+    );
+    check(keys.finish_install(op, Outcome::Accepted))?;
+    let rotated = group::Link {
+        group: &group,
+        ap: native,
+        keys: &keys,
+        selected: keys.epoch(2),
+    };
+    assert_eq!(radio.arm_group(&rotated, &publication), Err(Error::Stale));
+    let foreign = Keys::<[u8; 16]>::new(
+        Scope::Group {
+            peer: source.peer,
+            link: nz(101)?,
+        },
+        false,
+    );
+    let foreign = group::Link {
+        keys: &foreign,
+        ..rotated
+    };
+    assert_eq!(
+        radio.arm_group(&foreign, &publication),
+        Err(Error::Protection)
+    );
+    let rotated = group::Link {
+        group: &group,
+        ap: native,
+        keys: &keys,
+        selected: keys.epoch(2),
+    };
+    let publication = check(radio.prepare_group(&rotated, reservation))?;
+    assert_eq!(
+        publication.protection(),
+        Protection::Hardware(keys.epoch(2).ok_or("rotated key")?)
+    );
+    check(radio.arm_group(&rotated, &publication))?;
     check(radio.return_queue(q, 2))?;
     check(radio.close_group(&mut group))?;
     assert!(radio.retire_group(&mut group).is_err());
