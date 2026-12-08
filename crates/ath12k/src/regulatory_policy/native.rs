@@ -2,10 +2,10 @@
 //! Native scan-list projection. Preserve separate verified host, board and
 //! actual firmware inputs. A scan-list entry is not an RF grant.
 
-use super::{Environment, Policy, SixGhz};
+use super::{Environment, Policy};
 use crate::{
     radio_profile::BandProfile,
-    wmi_regulatory::{Event, Modulation, PowerClass, ScanChannel},
+    wmi_regulatory::{Event, Modulation, ScanChannel},
 };
 use wireless_cfg80211::regulatory as rf;
 use wireless_ieee80211::channel::{Band, Channel};
@@ -23,24 +23,6 @@ pub struct Candidate {
     host: rf::ScanCeiling,
     power: rf::PowerEvidence,
     policy: Policy,
-}
-
-const fn class(policy: Policy, band: Band) -> Option<rf::PowerClass> {
-    match band {
-        Band::Ghz2 | Band::Ghz5 => Some(rf::PowerClass::Legacy),
-        Band::Ghz6 => {
-            let power = match policy.six_ghz {
-                SixGhz::Disabled => return None,
-                SixGhz::Ap(power) | SixGhz::Client(power, _) => power,
-            };
-            Some(match power {
-                PowerClass::Indoor => rf::PowerClass::Lpi,
-                PowerClass::Standard => rf::PowerClass::Standard,
-                PowerClass::VeryLow => rf::PowerClass::Vlp,
-            })
-        }
-        _ => None,
-    }
 }
 
 const fn environment(host: rf::Environment) -> Environment {
@@ -100,7 +82,7 @@ impl Candidate {
         .enumerate()
         .map_while(move |(ordinal, modulation)| {
             let host = host
-                .ceiling(channel, class(policy, channel.band)?, phy(modulation))
+                .ceiling(channel, policy.class(channel.band)?, phy(modulation))
                 .ok()?;
             let mut power = evidence(modulation)?;
             // No 20 MHz waveform can supply more than nominal 20 MHz

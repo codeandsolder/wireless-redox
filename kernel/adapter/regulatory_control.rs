@@ -281,6 +281,43 @@ struct Mapped {
     superseded: bool,
 }
 
+/// Materialized selected firmware rules for one complete scan program.
+///
+/// This is a source for the shared RF owner, not a second authority.
+/// Consumers must retain the matching program identity and revoke their
+/// grants when it ceases to be current.
+pub(crate) struct FirmwareDomain {
+    radio: transport::Radio,
+    ticket: ControlTicket,
+    revision: regulatory::Revision,
+    alpha2: [u8; 2],
+    dfs_region: rf::DfsRegion,
+    rules: KVVec<rf::Rule>,
+    channels: KVVec<ScanChannel>,
+}
+
+impl FirmwareDomain {
+    pub(crate) fn source(&self) -> rf::Source<'_> {
+        rf::Source::ordered(self.rules.as_slice())
+    }
+
+    pub(crate) fn radio(&self) -> transport::Radio {
+        self.radio
+    }
+
+    pub(crate) fn alpha2(&self) -> [u8; 2] {
+        self.alpha2
+    }
+
+    pub(crate) fn dfs_region(&self) -> rf::DfsRegion {
+        self.dfs_region
+    }
+
+    pub(crate) fn channels(&self) -> &[ScanChannel] {
+        self.channels.as_slice()
+    }
+}
+
 /// Own all unpublished mappings until cancellation or a real HIF fence.
 pub(super) struct Owner {
     input: Option<(HostRevision, Input)>,
@@ -579,6 +616,86 @@ impl Owner {
             ))) => Ok(Progress::Retry(RETRY_MS)),
             Err(_) => Err(EIO),
         }
+    }
+
+    /// Materialize the exact completed program and its original firmware
+    /// rules. Allocate outside the ingress lock, then verify the program
+    /// again before copying the selected domain.
+    pub(crate) fn firmware_domain<P: htc::Protocol>(
+        &self,
+        runtime: &Runtime<'_, P>,
+    ) -> Result<Option<FirmwareDomain>> {
+        let (Some((_, input)), Some(program)) = (&self.input, &self.program) else {
+            return Ok(None);
+        };
+        if input.expired(now_ms()) {
+            return Ok(None);
+        }
+        let policy = input.policy;
+        let expected = runtime
+            .controller
+            .programmed_rules(program, |rules| {
+                rules.map(|rules| (rules.revision, policy.rules(rules.event).count()))
+            })
+            .map_err(|_| EIO)?;
+        let Some((revision, count)) = expected else {
+            return Ok(None);
+        };
+        let mut selected = KVVec::with_capacity(count, GFP_KERNEL)?;
+        let mut channels = KVVec::with_capacity(program.channels().len(), GFP_KERNEL)?;
+        for &channel in program.channels() {
+            channels.push(channel, GFP_KERNEL)?;
+        }
+        let metadata = runtime
+            .controller
+            .programmed_rules(program, |rules| -> Result<_> {
+                let Some(rules) = rules.filter(|rules| rules.revision == revision) else {
+                    return Ok(None);
+                };
+                for rule in policy.rules(rules.event) {
+                    selected.push(rule, GFP_ATOMIC)?;
+                }
+                let dfs_region = match rules.event.linux_dfs_region() {
+                    1 => rf::DfsRegion::Fcc,
+                    2 => rf::DfsRegion::Etsi,
+                    3 => rf::DfsRegion::Jp,
+                    _ => rf::DfsRegion::Unset,
+                };
+                Ok(Some((rules.event.alpha2(), dfs_region)))
+            })
+            .map_err(|_| EIO)??;
+        let Some((alpha2, dfs_region)) = metadata else {
+            return Ok(None);
+        };
+        Ok(Some(FirmwareDomain {
+            radio: program.radio(),
+            ticket: program.ticket(),
+            revision,
+            alpha2,
+            dfs_region,
+            rules: selected,
+            channels,
+        }))
+    }
+
+    /// Validate a snapshot before consuming it or retaining its grants.
+    pub(crate) fn domain_current<P: htc::Protocol>(
+        &self,
+        runtime: &Runtime<'_, P>,
+        domain: &FirmwareDomain,
+    ) -> Result<bool> {
+        let (Some((_, input)), Some(program)) = (&self.input, &self.program) else {
+            return Ok(false);
+        };
+        if input.expired(now_ms()) || program.ticket() != domain.ticket {
+            return Ok(false);
+        }
+        runtime
+            .controller
+            .programmed_rules(program, |rules| {
+                rules.is_some_and(|rules| rules.revision == domain.revision)
+            })
+            .map_err(|_| EIO)
     }
 
     /// Prepare a scan using this owner's original committed regulatory program.

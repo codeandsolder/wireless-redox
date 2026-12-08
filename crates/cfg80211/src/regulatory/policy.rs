@@ -537,56 +537,9 @@ impl<'a> Source<'a> {
         }
     }
 
-    fn covering(self, center: u32, class: PowerClass) -> Option<usize> {
-        let lower = center.checked_sub(10_000)?;
-        let upper = center.checked_add(10_000)?;
-        self.rules.iter().position(|rule| {
-            rule.classes.contains(class) && rule.start_khz <= lower && rule.end_khz >= upper
-        })
-    }
-
-    fn selected(self, center: u32, class: PowerClass) -> Option<(usize, Option<usize>)> {
-        if let Some(index) = self.covering(center, class) {
-            return Some((index, None));
-        }
-        let left = self.covering(center.checked_sub(20_000)?, class)?;
-        let right = self.covering(center.checked_add(20_000)?, class)?;
-        let a = self.rules.get(left)?;
-        let b = self.rules.get(right)?;
-        (a.end_khz == b.start_khz
-            && a.start_khz <= center.checked_sub(10_000)?
-            && b.end_khz >= center.checked_add(10_000)?)
-        .then_some((left, Some(right)))
-    }
-
-    fn contiguous_span(self, index: usize, class: PowerClass, rule: Rule) -> u32 {
+    fn contiguous_span(self, class: PowerClass, rule: Rule) -> u32 {
         let mut start = rule.start_khz;
         let mut end = rule.end_khz;
-        if self.selection == Selection::Ordered {
-            let mut range = rule;
-            for previous in self.rules[..index]
-                .iter()
-                .rev()
-                .filter(|r| r.classes.contains(class))
-            {
-                if previous.end_khz < range.start_khz {
-                    break;
-                }
-                range = *previous;
-            }
-            start = range.start_khz;
-            range = rule;
-            for next in self.rules[index + 1..]
-                .iter()
-                .filter(|r| r.classes.contains(class))
-            {
-                if next.start_khz > range.end_khz {
-                    break;
-                }
-                range = *next;
-            }
-            return range.end_khz.saturating_sub(start);
-        }
         loop {
             let before = (start, end);
             for other in self
@@ -617,23 +570,11 @@ impl<'a> Source<'a> {
         if !rule.auto_bw {
             return Some(rule.max_bw_khz);
         }
-        let flags = rule.restrictions;
-        let mut bw = self.contiguous_span(index, class, rule);
-        for (restriction, limit) in [
-            (Restrictions::NO_320, 160_000),
-            (Restrictions::NO_160, 80_000),
-            (Restrictions::NO_80, 40_000),
-        ] {
-            if flags.intersects(restriction) {
-                bw = bw.min(limit);
-            }
-        }
-        if flags.intersects(Restrictions::NO_HT40_PLUS)
-            && flags.intersects(Restrictions::NO_HT40_MINUS)
-        {
-            bw = bw.min(20_000);
-        }
-        Some(bw)
+        let span = match self.selection {
+            Selection::Ordered => ordered_span(&|i| self.rules.get(i).copied(), index, class, rule),
+            Selection::Constraints => self.contiguous_span(class, rule),
+        };
+        Some(limit_auto_bw(span, rule.restrictions))
     }
 
     /// Intersect two raw rules using their original domain-specific automatic
@@ -658,6 +599,113 @@ impl<'a> Source<'a> {
         };
         a.intersection(b)
     }
+}
+
+fn limit_auto_bw(mut bw: u32, flags: Restrictions) -> u32 {
+    for (restriction, limit) in [
+        (Restrictions::NO_320, 160_000),
+        (Restrictions::NO_160, 80_000),
+        (Restrictions::NO_80, 40_000),
+    ] {
+        if flags.intersects(restriction) {
+            bw = bw.min(limit);
+        }
+    }
+    if flags.intersects(Restrictions::NO_HT40_PLUS) && flags.intersects(Restrictions::NO_HT40_MINUS)
+    {
+        bw = bw.min(20_000);
+    }
+    bw
+}
+
+fn ordered_span(
+    at: &impl Fn(usize) -> Option<Rule>,
+    index: usize,
+    class: PowerClass,
+    rule: Rule,
+) -> u32 {
+    let mut range = rule;
+    for i in (0..index).rev() {
+        let Some(previous) = at(i).filter(|r| r.classes.contains(class)) else {
+            continue;
+        };
+        if previous.end_khz < range.start_khz {
+            break;
+        }
+        range = previous;
+    }
+    let start = range.start_khz;
+    range = rule;
+    for i in index + 1.. {
+        let Some(next) = at(i) else { break };
+        if !next.classes.contains(class) {
+            continue;
+        }
+        if next.start_khz > range.end_khz {
+            break;
+        }
+        range = next;
+    }
+    range.end_khz.saturating_sub(start)
+}
+
+fn ordered_covering(
+    at: &impl Fn(usize) -> Option<Rule>,
+    center: u32,
+    class: PowerClass,
+) -> Option<(usize, Rule)> {
+    let lower = center.checked_sub(10_000)?;
+    let upper = center.checked_add(10_000)?;
+    for index in 0.. {
+        let rule = at(index)?;
+        if rule.classes.contains(class) && rule.start_khz <= lower && rule.end_khz >= upper {
+            return Some((index, rule));
+        }
+    }
+    None
+}
+
+/// Select the original ordered constraints for a physical 20 MHz primary.
+///
+/// Both materialized Linux domains and lazily decoded firmware rule
+/// sequences use this exact selection. The index reader must represent
+/// a dense, immutable sequence and return None after its final rule.
+/// The full requested contiguous width must fit every selected rule's
+/// resolved bandwidth. This is a spectral calculation, not an RF grant.
+#[must_use]
+pub fn ordered_rules_at(
+    at: impl Fn(usize) -> Option<Rule>,
+    center_khz: u32,
+    width_khz: u32,
+    class: PowerClass,
+) -> Option<(Rule, Option<Rule>)> {
+    let (first, second) = if let Some(first) = ordered_covering(&at, center_khz, class) {
+        (first, None)
+    } else {
+        let left = ordered_covering(&at, center_khz.checked_sub(20_000)?, class)?;
+        let right = ordered_covering(&at, center_khz.checked_add(20_000)?, class)?;
+        if left.1.end_khz != right.1.start_khz
+            || left.1.start_khz > center_khz.checked_sub(10_000)?
+            || right.1.end_khz < center_khz.checked_add(10_000)?
+        {
+            return None;
+        }
+        (left, Some(right))
+    };
+    for (index, rule) in [Some(first), second].into_iter().flatten() {
+        if !rule.raw_valid() {
+            return None;
+        }
+        let limit = if rule.auto_bw {
+            limit_auto_bw(ordered_span(&at, index, class, rule), rule.restrictions)
+        } else {
+            rule.max_bw_khz
+        };
+        if limit < width_khz {
+            return None;
+        }
+    }
+    Some((first.1, second.map(|(_, rule)| rule)))
 }
 
 /// Ownership of the host regulatory domain for one physical radio.
@@ -947,17 +995,12 @@ fn rule_constraints(
     let bw = request.channel.width().segment_khz();
     let class = request.operation.class();
     if source.selection == Selection::Ordered {
-        let (first, second) = source
-            .selected(sub.center_khz, class)
-            .ok_or(Error::Prohibited)?;
-        for index in [Some(first), second].into_iter().flatten() {
-            if source
-                .effective_bandwidth(index, class)
-                .is_none_or(|limit| limit < bw)
-            {
-                return Err(Error::Prohibited);
-            }
-            result.include(*source.rules.get(index).ok_or(Error::Policy)?);
+        let (first, second) =
+            ordered_rules_at(|i| source.rules.get(i).copied(), sub.center_khz, bw, class)
+                .ok_or(Error::Prohibited)?;
+        result.include(first);
+        if let Some(second) = second {
+            result.include(second);
         }
         return Ok(());
     }

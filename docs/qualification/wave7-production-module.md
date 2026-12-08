@@ -92,6 +92,18 @@ rules determine the region-specific upper-5 GHz exception and independent
 EIRP/PSD/gain limits; the self-managed preflight does not presume a global
 country. Indoor-only rules prohibit outdoor transmission, not passive RX.
 
+Firmware rule alternatives retain their original ordering, using the same
+ordered selection and AUTO_BW calculations as the global source (Linux
+reg.c freq_reg_info_regd and reg_get_max_bandwidth_from_range). Separate
+board, firmware and network constraints still intersect. The original
+ath12k ETSI weather radar split applies 600000 ms CAC only to the
+intersection with 5590-5650 MHz, not the entire DFS band or all mapped
+ETSI-like firmware regions. A materialized firmware domain contains the
+selected role/power-class rules, actual alpha2 and DFS region, and exact
+completed scan program channels. Its revision and original program ticket
+must remain current; it is not itself an RF grant or a firmware ACK of the
+scan list. The concrete radio owner must revoke grants when superseded.
+
 The released 2026.09.03-1 fixture is test-only (182 countries, 1014 ordered
 references). Run the cfg80211 regdb test and the isolated real-kernel signed
 loader qualification. The latter builds the actual loader helper against a
