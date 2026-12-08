@@ -78,3 +78,43 @@ permission are inferred. The corrected parser checks the count, byte
 extent, tag, each row and solicited event identity; malformed lengths,
 tags, counts, frequencies and trailing data are rejected. The temporary
 trace has again been removed.
+
+## Physical acceptance — 2026-12-08 06:35 CET
+
+With both wire corrections, source 5732fa0, actual production module
+95318874bfa17944ede7ceca2e88c6f45301fdce1c7874933832d28ef76e0a5a
+passed managed x86 Kbuild, ABI verification, stack frames
+1848/888/1688 bytes (2048-byte limit), zero objtool warnings, 55
+focused tests (two ignored vendor fixtures), and strict Clippy.
+The first successful probe exposed two smoke-harness assumptions:
+the wiphy class directory lies between PCI device and phy, and a
+bound driver holds a module reference. Check the actual device
+symlink; explicitly unbind before unload, including failure cleanup.
+A manual checked unbind/unload first succeeded, then the corrected
+harness completed the entire cycle without intervention.
+
+Physical PCI 0000:02:00.0 bound to wireless_mt7925_native; phy0
+reported HT/VHT/HE/EHT and two-stream capabilities over all three
+bands via actual iw. The discovery-only frontend exposes get_wiphy
+and get_interface, no transmit permission. Explicit unbind removed
+the phy and retired device without faults. Rebind created phy1,
+and a second firmware boot and receive-only regulatory transaction
+were acknowledged. Second explicit unbind, module unload, class
+removal and nl80211 disappearance all passed. Both retirement
+receipts: MCU 0, other RX 0, rejected 0, terminal 0, faulted false.
+Wired carrier and SSH persisted. No scan, association, TX or data
+qualification was attempted.
+
+Normal reboot restored stock 7.4.0-rc1-2-cachyos-rc, original
+mt7925e binding, original permanent stock selector and exact firmware
+hashes. Stock verification passed at 06:37:01 CET; hardware lease
+released. No manual power cycle or forced unload was used.
+
+Evidence retained once under qualification-20261205-genl/
+wyse-native-6.18.64-13a2e57e/physical-mt7925-363-5732fa0, alongside
+the qualified kernel ABI. The exact qualified module is retained
+for downstream physical qualification; all other compilation
+outputs are disposable. Exercise receipt SHA256:
+c71facc4c2d08c34f61c166ee4fe1f6ba272dc2f2b73800967c4a723dde2340f.
+Stock verification receipt SHA256:
+f697f7b485ff97fe5a610821870ff650b054ee7528f21669b9917fe2de9e06ce.

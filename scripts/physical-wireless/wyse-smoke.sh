@@ -254,6 +254,10 @@ cleanup() {
     trap - EXIT
     # Never force an unload, or suppress a retained/quarantined owner.
     if test -d "/sys/module/$driver"; then
+        if test -L "$pci/driver" &&
+            test "$(basename "$(readlink "$pci/driver")")" = "$driver"; then
+            printf '%s\n' "$bdf" | sudo -n tee "/sys/bus/pci/drivers/$driver/unbind" >/dev/null || rc=1
+        fi
         sudo -n rmmod "$driver" || rc=1
     fi
     for ((i=${#loaded[@]}-1;i>=0;i--)); do
@@ -275,7 +279,8 @@ check_bound() {
     test "${#phys[@]}" = 1
     test -e "${phys[0]}"
     path=$(realpath "${phys[0]}")
-    test "$(dirname "$path")" = "$(realpath "$pci")"
+    test -L "${phys[0]}/device"
+    test "$(realpath "${phys[0]}/device")" = "$(realpath "$pci")"
     phy=$(basename "$path")
     printf 'PCI_WIPHY %s %s\n' "$bdf" "$phy"
     test "$(cat "${phys[0]}/name")" = "$phy"
@@ -308,6 +313,10 @@ printf 'FIRST_UNBIND_PASS\n'
 printf '%s\n' "$bdf" | sudo -n tee "/sys/bus/pci/drivers/$driver/bind" >/dev/null
 check_bound
 printf 'REBIND_PASS\n'
+printf '%s\n' "$bdf" | sudo -n tee "/sys/bus/pci/drivers/$driver/unbind" >/dev/null
+test ! -e "$pci/driver"
+no_wiphy
+printf 'SECOND_UNBIND_PASS\n'
 sudo -n rmmod "$driver"
 test ! -d "/sys/module/$driver"
 test ! -e "$pci/driver"
@@ -316,7 +325,7 @@ no_family
 test "$(cat /sys/class/net/eno1/carrier)" = 1
 printf 'FINAL_UNLOAD_PASS\n'
 REMOTE
-        for marker in FIRST_BIND_PASS FIRST_UNBIND_PASS REBIND_PASS FINAL_UNLOAD_PASS; do
+        for marker in FIRST_BIND_PASS FIRST_UNBIND_PASS REBIND_PASS SECOND_UNBIND_PASS FINAL_UNLOAD_PASS; do
             rg -Fxq "$marker" "$root/physical-bind.log" || die "Missing $marker"
         done
         [[ $(rg -c 'MT7925 native firmware boot and receive-only regulatory transaction acknowledged' "$root/physical-bind.log") == 2 ]] ||
