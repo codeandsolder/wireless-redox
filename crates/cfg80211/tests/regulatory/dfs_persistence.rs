@@ -365,3 +365,83 @@ fn unknown_history_is_not_a_new_installation() -> Result<(), Error> {
     );
     Ok(())
 }
+
+#[test]
+fn fenced_detector_loss_preserves_exclusion_even_after_a_clean_checkpoint() -> Result<(), Error> {
+    let mut rf = radio()?;
+    let wide = ChannelDef::new(CHANNELS[0].channel, Width::Mhz80, 5_290_000, None, 0)?;
+    let end = cac(&mut rf.owner(), wide, 0)?;
+    let end = cac(&mut rf.owner(), def(Band::Ghz5, 100)?, end)?;
+    let mut owner = rf.owner();
+    let grant = owner.request(ap(wide), end)?;
+    checkpoint(&mut owner, end, None)?;
+    owner.monitor_started(grant.ticket, end)?;
+    let narrow = owner.request(ap(def(Band::Ghz5, 52)?), end)?;
+    checkpoint(&mut owner, end, None)?;
+    let mut stale = vec![0; owner.dfs_checkpoint_capacity()];
+    let pending = owner.begin_dfs_checkpoint(installation()?, end, None, &mut stale)?;
+    let fenced_at = end + 100;
+    owner.release_after_uncertain_drain(grant.ticket, fenced_at)?;
+    assert!(owner.validate(narrow.ticket, true, fenced_at).is_err());
+    owner.release_after_drain(narrow.ticket, None, fenced_at)?;
+    owner.confirm_dfs_checkpoint(pending)?;
+    assert!(owner.dfs_checkpoint_needed());
+    let committed = checkpoint(&mut owner, fenced_at, None)?;
+    for channel in &CHANNELS[..4] {
+        assert_eq!(
+            owner.dfs_state(channel.channel, fenced_at)?,
+            DfsState::NonOccupancy {
+                until_ms: fenced_at + NOP
+            }
+        );
+    }
+    assert_eq!(
+        owner.dfs_state(CHANNELS[4].channel, fenced_at)?,
+        DfsState::AvailableIndefinitely { observed_ms: CAC }
+    );
+    let mut boot = restore(&committed, 0, None)?;
+    for channel in &CHANNELS[..4] {
+        assert_eq!(
+            boot.owner().dfs_state(channel.channel, 0)?,
+            DfsState::NonOccupancy { until_ms: NOP }
+        );
+    }
+    assert!(boot.owner().request(ap(def(Band::Ghz5, 100)?), 0).is_ok());
+    Ok(())
+}
+
+#[test]
+fn lost_start_receipt_is_not_clean_retirement_but_unarmed_reservation_is() -> Result<(), Error> {
+    let mut rf = radio()?;
+    let channel = def(Band::Ghz5, 52)?;
+    let end = cac(&mut rf.owner(), channel, 0)?;
+    let mut owner = rf.owner();
+    let reserved = owner.request(ap(channel), end)?;
+    owner.release_after_uncertain_drain(reserved.ticket, end)?;
+    assert_eq!(
+        owner.dfs_state(channel.primary(), end)?,
+        DfsState::AvailableIndefinitely { observed_ms: CAC }
+    );
+    let exposed = owner.request(ap(channel), end)?;
+    checkpoint(&mut owner, end, None)?;
+    // The hardware command could have reached the detector before the crash,
+    // even though monitor_started was never delivered.
+    owner.release_after_uncertain_drain(exposed.ticket, end + 1)?;
+    assert_eq!(
+        owner.dfs_state(channel.primary(), end + 1)?,
+        DfsState::NonOccupancy {
+            until_ms: end + 1 + NOP
+        }
+    );
+    assert_eq!(
+        owner.release_after_uncertain_drain(exposed.ticket, end + 2),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        owner.dfs_state(channel.primary(), end + 2)?,
+        DfsState::NonOccupancy {
+            until_ms: end + 1 + NOP
+        }
+    );
+    Ok(())
+}

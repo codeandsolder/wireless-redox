@@ -772,13 +772,24 @@ impl<P: PolicyProvider> Owner<'_, P> {
         if record.dfs_mask == 0 {
             return Err(Error::Dfs);
         }
-        // The firmware event identifies the operating context, not a
-        // localized 20 MHz radar frequency. Exclude its occupied spectrum.
+        self.exclude_context(record.grant.context.channel, record.nop_ms, now, true);
+        Ok(())
+    }
+
+    fn exclude_context(
+        &mut self,
+        channel: ChannelDef,
+        nop_ms: u64,
+        now: u64,
+        confirmed_radar: bool,
+    ) {
+        // A report or unresolved detector exposure identifies the operating
+        // context, not a localized 20 MHz frequency.
         let coverage = Coverage {
-            channel: record.grant.context.channel,
+            channel,
             mask: u16::MAX,
         };
-        let until_ms = now.saturating_add(record.nop_ms.max(self.state.policy.policy().nop_ms));
+        let until_ms = now.saturating_add(nop_ms.max(self.state.policy.policy().nop_ms));
         for slot in &mut *self.dfs {
             if !slot.channel.is_some_and(|channel| {
                 coverage
@@ -794,8 +805,11 @@ impl<P: PolicyProvider> Owner<'_, P> {
             slot.state = DfsState::NonOccupancy {
                 until_ms: until_ms.max(old),
             };
-            slot.radar_ms = Some(now);
-            slot.radar_utc_latest_ms = None;
+            if confirmed_radar {
+                slot.radar_ms = Some(now);
+                slot.radar_utc_latest_ms = None;
+            }
+            // Any previous absolute NOP bound cannot shorten the new interval.
             slot.nop_utc_latest_ms = None;
         }
         self.state.persistence_dirty = true;
@@ -804,7 +818,6 @@ impl<P: PolicyProvider> Owner<'_, P> {
                 active.revoked = true;
             }
         }
-        Ok(())
     }
 
     /// Close admission for an exact grant, retaining the producer owner.
@@ -838,9 +851,11 @@ impl<P: PolicyProvider> Owner<'_, P> {
     }
 
     /// Return the producer slot only after physical TX/RX/monitor events,
-    /// DMA and callbacks for this ticket have drained. A verified monitor
-    /// stop timestamp may retain pre-CAC authority; unknown stop time
-    /// supplies no credit. Revoked or expired owners never extend credit.
+    /// DMA and callbacks for this ticket have drained without losing radar
+    /// events. A verified monitor stop timestamp may retain timed pre-CAC
+    /// authority; unknown stop time supplies no new credit. Revoked or expired
+    /// owners never extend credit. Use `Self::release_after_uncertain_drain`
+    /// when a physical fence succeeds but detector-event continuity is lost.
     /// # Errors
     /// Unknown ticket, invalid stop timestamp or time rollback.
     pub fn release_after_drain(
@@ -870,6 +885,31 @@ impl<P: PolicyProvider> Owner<'_, P> {
             self.finish_monitor(coverage, stopped)?;
         }
         Ok(())
+    }
+
+    /// Retire a physically fenced producer after possible loss of radar events.
+    /// The caller must close affected admission immediately on detector loss,
+    /// then stop all affected physical producers before calling this method.
+    /// A durable reservation may have exposed its full tuning context even if
+    /// monitor-start acknowledgement was lost. Establish a channel-specific
+    /// exclusion from the fence time, not an invented radar detection time.
+    /// Reservations without durable authorization cannot acquire detector exposure.
+    /// Unaffected channels retain their CAC history.
+    /// # Errors
+    /// Unknown ticket or time rollback.
+    pub fn release_after_uncertain_drain(&mut self, ticket: Ticket, now: u64) -> Result<(), Error> {
+        self.advance(now)?;
+        let record = self.record(ticket)?;
+        if record.needs_exposure()
+            && record.durable_exposure
+            && !self
+                .state
+                .retune
+                .is_some_and(|change| change.prospective(record) && !change.armed())
+        {
+            self.exclude_context(record.grant.context.channel, record.nop_ms, now, false);
+        }
+        self.release_after_drain(ticket, None, now)
     }
 
     /// Replace the policy atomically. First revoke all old RF and network
