@@ -711,6 +711,61 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(())
     }
 
+    /// Resolve an exact pending physical transition to the original
+    /// current management link, before leaving Core for firmware I/O.
+    pub(crate) fn driver_binding(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        number: Option<u8>,
+    ) -> dispatch::Result<(mlme::Work, management_rx::Binding)> {
+        let owner = self.station_mut(id)?;
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        if connection.binding().id() != ticket.connection()
+            || registry.running(id)? != connection.binding().activation()
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let work = owner
+            .native
+            .driver_work(ticket)
+            .map_err(dispatch::owners::mlme_error)?;
+        let original = owner
+            .native
+            .request(ticket.connection())
+            .ok_or(dispatch::Error::STALE)?;
+        let number = number.unwrap_or_else(|| original.target.primary());
+        let inventory = registry.resolve_link(
+            id,
+            if original.target.mld() {
+                LinkNumber::Mld(number)
+            } else if number == 0 {
+                LinkNumber::Legacy
+            } else {
+                return Err(dispatch::Error::NO_LINK);
+            },
+        )?;
+        let binding = owner
+            .management
+            .get(usize::from(number))
+            .copied()
+            .flatten()
+            .ok_or(dispatch::Error::NO_LINK)?;
+        if binding.rx().connection != ticket.connection()
+            || binding.rx().lifetime != inventory.lifetime()
+            || management_rx::Binding::new(binding.source(), owner.physical, &owner.native)
+                .map_err(management_error)?
+                != binding
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok((work, binding))
+    }
+
     /// Reserve an original CPU-owned management frame for the native ring.
     /// The caller preallocates its storage outside Core and retains both
     /// owners if admission rejects before physical staging.

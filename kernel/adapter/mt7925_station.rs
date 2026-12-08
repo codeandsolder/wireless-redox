@@ -146,6 +146,22 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         Ok(self.registry.lock().begin(station, operation)?)
     }
 
+    /// Reserve the original active pre-key peer without recycling its
+    /// status or link owner. All physical publication remains serialized
+    /// by the Port and station-operation gate.
+    #[inline(never)]
+    pub(crate) fn begin_advance(
+        &self,
+        station: Station,
+        next: control::StationState,
+    ) -> core::result::Result<Ticket, Failure> {
+        let _operation = self.operation.lock();
+        if !self.status.all_idle() {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        Ok(self.registry.lock().begin_advance(station, next)?)
+    }
+
     pub(super) fn begin_interface(
         &self,
         station: Station,
@@ -266,7 +282,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             }
             let plan = control::Plan::new(&registry, ticket, requests).map_err(Failure::Control)?;
             // Firmware may steer packets from another WCID through this BSS.
-            if plan.changes_bss()
+            if (plan.changes_bss() || ticket.advance().is_some())
                 && (!self.status.all_idle() || context.offchannel.immediate_scan_retained())
             {
                 return Err(Failure::Kernel(EBUSY));
@@ -313,8 +329,14 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
                 .map_err(Failure::Control)?;
             return Err(Failure::Hardware(error));
         }
-        plan.complete(&mut self.registry.lock(), outcome)
-            .map_err(Failure::Control)?;
+        {
+            let mut registry = self.registry.lock();
+            plan.complete(&mut registry, outcome)
+                .map_err(Failure::Control)?;
+            if ticket.advance().is_some() && outcome == Outcome::Failed {
+                self.status.close_station(ticket.station())?;
+            }
+        }
         result.map_err(Failure::Kernel)?.map_err(Failure::Firmware)
     }
 

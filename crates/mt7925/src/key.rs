@@ -299,7 +299,7 @@ impl<'a> Batch<'a> {
             .filter(|r| matches!(r.kind, Kind::Peer { peer:p,.. } if p==peer))
         {
             let station = record.station;
-            if !self.admissible(record.phase) {
+            if record.programming() || !self.admissible(record.phase) {
                 return Err(Error::Inventory);
             }
             let mut candidates = bindings.iter().filter(|binding| binding.station == station);
@@ -338,7 +338,8 @@ impl<'a> Batch<'a> {
     ) -> Result<(), Error> {
         binding.validate()?;
         let owner = registry.record(binding.station)?;
-        if !self.admissible(owner.phase) || binding.address != binding.bssid {
+        if owner.programming() || !self.admissible(owner.phase) || binding.address != binding.bssid
+        {
             return Err(Error::Inventory);
         }
         let (interface, bss) = registry.interface(binding.station)?;
@@ -363,7 +364,9 @@ impl<'a> Batch<'a> {
                 if peer == interface.incarnation && link == interface.incarnation => {}
             _ => return Err(Error::Inventory),
         }
-        if !self.admissible(registry.record(interface)?.phase) {
+        if registry.record(interface)?.programming()
+            || !self.admissible(registry.record(interface)?.phase)
+        {
             return Err(Error::Inventory);
         }
         self.affect(interface);
@@ -378,7 +381,7 @@ impl<'a> Batch<'a> {
             .records()
             .filter(|r| r.kind.parent() == Some(interface))
         {
-            if !self.admissible(dependent.phase) {
+            if dependent.programming() || !self.admissible(dependent.phase) {
                 return Err(Error::Inventory);
             }
             self.affect(dependent.station);
@@ -561,7 +564,8 @@ impl Receipt<'_> {
         };
         for station in self.targets.iter().flatten().map(|target| target.station) {
             let record = registry.record(station)?;
-            if record.data_key() != expected
+            if record.programming()
+                || record.data_key() != expected
                 || if self.initial {
                     record.phase != station::Phase::Active
                 } else {

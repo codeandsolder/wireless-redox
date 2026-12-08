@@ -295,3 +295,31 @@ Qualification: 52 focused MT7925 tests (control, key, management RX, RX
 admission), strict all-target/all-feature Clippy, and cfg80211-free ARM64
 kernel probe build/modpost and 2048-byte stack gate passed. No physical
 firmware or over-the-air validation is implied by these host/probe checks.
+
+### Live pre-key station-state transitions
+
+The native station registry now retains the peer BASIC address, firmware
+role, AID, and STA_REC_STATE from the acknowledged command bytes. A
+pre-key client peer can reserve a monotonic authentication/association
+advance without replacing its active WCID, activation, management link,
+or status pool. The reservation excludes overlapping related key and
+station transactions. The original MLME and Port owners keep data
+publication closed during the transition.
+
+Authentication uses the retained management source and exact pending
+MarkAuthenticated ticket. Association uses the actual accepted link
+inventory and AID from the pending InstallAssociation ticket. The
+firmware batch must contain BSS Connected followed by the corresponding
+peer BASIC/PHY/rates/state command, on the original BSS and channel
+authority. No synthetic AID is supplied. The caller still joins
+Installed after the link policy and scheduler owners are actually
+installed. An unpublished failure returns the same active station;
+an ambiguous or partially acknowledged batch faults the record, revokes
+affected BSS authority and closes its status gate for recovery.
+
+Focused regressions cover the original activation across both advances,
+pending-key exclusion, wrong peer/BSS, retry, and partial firmware
+completion. The native kernel probe instantiates both actual transport
+operations. This is a firmware-command and ownership implementation,
+not a hardware association qualification; initial peer preparation,
+physical event fencing and service composition remain separate work.

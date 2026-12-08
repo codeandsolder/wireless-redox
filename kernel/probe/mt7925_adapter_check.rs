@@ -601,6 +601,29 @@ mod lifecycle_check {
     ) -> core::result::Result<(), mt7925_association::Lease> =
         |live, lease| live.association.restore_key(lease);
     #[used]
+    static ADVANCE_PEER: fn(
+        &mut Live<'_>,
+        status::Station,
+    ) -> core::result::Result<(), mt7925_device::Failure> = |live, station| {
+        let mut output = [0; 64];
+        live.advance_peer(
+            station,
+            wireless_mt7925::control::StationState::Authenticated,
+            None,
+            |registry, target, requests| {
+                let bss = registry
+                    .tx_bss_ref(target.interface())?
+                    .ok_or(wireless_mt7925::control::Error::Target)?;
+                let mut sta =
+                    wireless_mt7925::control::Sta::new(target, bss.selectors, &mut output)?;
+                sta.state(wireless_mt7925::control::StationState::Authenticated, None)?;
+                requests
+                    .push(sta.finish()?, GFP_KERNEL)
+                    .map_err(|_| wireless_mt7925::control::Error::Storage)
+            },
+        )
+    };
+    #[used]
     static PROGRAM_KEY: fn(
         &Live<'_>,
         &mut mt7925_association::Lease,

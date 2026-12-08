@@ -160,10 +160,13 @@ fn connect(sta: &mut Station, request: Request) -> Result<(ConnectionId, Link, T
     let link_owner = some(request.target.link(0))?;
     let (id, effect) = check(sta.start(request, 0))?;
     let prep = ticket(effect, Work::Prepare)?;
+    assert_eq!(sta.driver_work(prep), Ok(Work::Prepare(prep)));
     let auth = ticket(
         check(sta.prepared(prep, true, 1))?,
         Work::SendAuthentication,
     )?;
+    assert_eq!(sta.driver_work(auth), Err(Error::Stale));
+    assert_eq!(sta.driver_work(prep), Err(Error::Stale));
     let mark = ticket(
         receive(
             sta,
@@ -177,7 +180,9 @@ fn connect(sta: &mut Station, request: Request) -> Result<(ConnectionId, Link, T
         Work::MarkAuthenticated,
     )?;
     assert!(sta.tx_status(auth, true, 3).is_err());
+    assert_eq!(sta.driver_work(mark), Ok(Work::MarkAuthenticated(mark)));
     let assoc = assoc_ticket(check(sta.authenticated(mark, true, 3))?, None)?;
+    assert_eq!(sta.driver_work(mark), Err(Error::Stale));
     let (t, first) = install(receive(
         sta,
         source(id, link_owner, 0),
@@ -187,6 +192,7 @@ fn connect(sta: &mut Station, request: Request) -> Result<(ConnectionId, Link, T
         ASSOC_OK,
         4,
     )?)?;
+    assert_eq!(sta.driver_work(t), Ok(Work::InstallAssociation(t, first)));
     assert_eq!(first.links, 1);
     assert_eq!(first.aid.map(core::num::NonZeroU16::get), Some(7));
     assert!(sta.tx_status(assoc, true, 5).is_err());

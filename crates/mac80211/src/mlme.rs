@@ -649,6 +649,43 @@ impl Station {
         self.set(id, Phase::Split(state))
     }
 
+    /// Revalidate exact driver work before physical execution. A timer
+    /// ticket alone does not distinguish an expired transmission from a
+    /// currently pending firmware or host-state transition.
+    ///
+    /// # Errors
+    /// Foreign, superseded or non-driver ticket.
+    pub fn driver_work(&self, ticket: Ticket) -> Result<Work, Error> {
+        match self.phase(ticket.connection())? {
+            Phase::Preparing(expected, _) if expected == ticket => Ok(Work::Prepare(ticket)),
+            Phase::Marking(expected, _) | Phase::SplitMarking(expected, _)
+                if expected == ticket =>
+            {
+                Ok(Work::MarkAuthenticated(ticket))
+            }
+            Phase::AssociationPreparing(expected, _) if expected == ticket => {
+                Ok(Work::PrepareAssociation(ticket))
+            }
+            Phase::Firmware(expected, _) if expected == ticket => Ok(Work::FirmwareConnect(ticket)),
+            Phase::Installing(expected, _, association) if expected == ticket => {
+                Ok(Work::InstallAssociation(ticket, association))
+            }
+            Phase::Connected(_, Port::Opening(expected, _) | Port::Revoking(expected, _))
+                if expected == ticket =>
+            {
+                Ok(Work::SetPort(ticket, true))
+            }
+            Phase::Connected(_, Port::Closing(expected, _)) if expected == ticket => {
+                Ok(Work::SetPort(ticket, false))
+            }
+            Phase::Draining(expected, Some(_), retirement) if expected == ticket => {
+                Ok(Work::Drain(ticket, retirement))
+            }
+            Phase::Draining(expected, None, _) if expected == ticket => Ok(Work::Recover(ticket)),
+            _ => Err(Error::Stale),
+        }
+    }
+
     /// Current operation's deadline. A timer must retain this ticket and
     /// recheck the deadline after serializing with RX and TX completion.
     #[must_use = "schedule or cancel the qualified timer"]

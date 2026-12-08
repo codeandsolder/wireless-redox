@@ -31,6 +31,19 @@ pub(crate) type Original = Request<RequestBuffer>;
 pub(crate) type RetiredConnection = Retired<RequestBuffer>;
 pub(crate) type ReleasedConnection = Released<RequestBuffer>;
 
+fn advance_error(error: crate::mt7925_device::Failure) -> dispatch::Error {
+    match error {
+        crate::mt7925_device::Failure::Kernel(error)
+        | crate::mt7925_device::Failure::Station(crate::mt7925_station::Failure::Kernel(error)) => {
+            dispatch::Error::platform(error.to_errno())
+        }
+        other => {
+            pr_warn!("mt7925 association state programming: {:?}\n", other);
+            dispatch::Error::PROTOCOL
+        }
+    }
+}
+
 impl<P, I, F, G, S> Device<P, I, F, G, S>
 where
     P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
@@ -499,6 +512,146 @@ where
     G: Send + 'static,
     S: terminal::Sink,
 {
+    #[inline(never)]
+    fn driver_route(
+        &self,
+        live: &crate::mt7925_driver::Live<'_, P>,
+        ticket: Ticket,
+        number: Option<u8>,
+    ) -> DResult<(
+        wireless_mac80211::mlme::Work,
+        wireless_mt7925::management_rx::Source,
+        wireless_mt7925::control::PeerProgram,
+    )> {
+        let (work, binding) = self.core.live(self.wiphy, |frontend, registry| {
+            (self.project)(frontend)?
+                .data
+                .driver_binding(registry, self.interface, ticket, number)
+        })??;
+        let source = binding.source();
+        let link = source.link();
+        if live.association.management_source(link) != Some(source) {
+            return Err(dispatch::Error::STALE);
+        }
+        let program = live.stations.encode(|registry| {
+            let record = registry
+                .record(link.station)
+                .map_err(|_| dispatch::Error::STALE)?;
+            let program = record.peer_program().ok_or(dispatch::Error::STALE)?;
+            if program.address != link.addresses.peer {
+                return Err(dispatch::Error::STALE);
+            }
+            Ok(program)
+        })?;
+        Ok((work, source, program))
+    }
+
+    /// Execute MarkAuthenticated against the original live management
+    /// WCID, then join the real firmware acknowledgement to that exact
+    /// shared ticket. A retry of a completed physical step is idempotent.
+    #[inline(never)]
+    pub(crate) fn mark_authenticated(&self, ticket: Ticket) -> DResult<Effect> {
+        use wireless_mac80211::mlme::Work;
+        use wireless_mt7925::control::{self, StationState};
+        let errno = |error: Error| dispatch::Error::platform(error.to_errno());
+        self.port
+            .with_live(|mut live| {
+                let (work, source, program) = self.driver_route(&live, ticket, None)?;
+                if work != Work::MarkAuthenticated(ticket) {
+                    return Err(dispatch::Error::STALE);
+                }
+                let link = source.link();
+                if program.state != StationState::Authenticated {
+                    let mut bytes = [0; 64];
+                    live.advance_peer(
+                        link.station,
+                        StationState::Authenticated,
+                        None,
+                        |registry, target, requests| {
+                            let bss = registry
+                                .tx_bss_ref(target.interface())?
+                                .ok_or(control::Error::Target)?;
+                            let mut sta = control::Sta::new(target, bss.selectors, &mut bytes)?;
+                            sta.state(StationState::Authenticated, None)?;
+                            requests
+                                .push(sta.finish()?, GFP_KERNEL)
+                                .map_err(|_| control::Error::Storage)
+                        },
+                    )
+                    .map_err(advance_error)?;
+                }
+                self.core.live(self.wiphy, |frontend, _| {
+                    (self.project)(frontend)?.complete_connection(
+                        self.interface,
+                        ticket,
+                        DriverCompletion::Authenticated(true),
+                        crate::mt7925::monotonic_ms(),
+                    )
+                })?
+            })
+            .map_err(errno)?
+    }
+
+    /// Apply the actual accepted association to one original physical link.
+    /// The caller encodes the negotiated PHY/security from the retained
+    /// admitted response. The expected AID and accepted link inventory are
+    /// taken from the pending MLME ticket, not the caller's parameters.
+    /// The final Installed acknowledgement is separate: all accepted links,
+    /// scheduler queues and controlled-port policy must first be installed.
+    #[inline(never)]
+    pub(crate) fn program_association<'a>(
+        &self,
+        ticket: Ticket,
+        number: u8,
+        permit: wireless_mt7925::regulatory::Permit,
+        encode: impl FnOnce(
+            &wireless_mt7925::station::Registry,
+            wireless_mt7925::station::Target,
+            wireless_mac80211::mlme::topology::Association,
+            &mut KVVec<wireless_mt7925::control::Request<'a>>,
+        ) -> core::result::Result<(), wireless_mt7925::control::Error>,
+    ) -> DResult<()> {
+        use wireless_mac80211::mlme::Work;
+        use wireless_mt7925::control::{self, StationState};
+        let errno = |error: Error| dispatch::Error::platform(error.to_errno());
+        self.port
+            .with_live(|mut live| {
+                let (work, source, program) = self.driver_route(&live, ticket, Some(number))?;
+                let Work::InstallAssociation(_, association) = work else {
+                    return Err(dispatch::Error::STALE);
+                };
+                if association.links
+                    & (1u16
+                        .checked_shl(u32::from(number))
+                        .ok_or(dispatch::Error::NO_LINK)?)
+                    == 0
+                {
+                    return Err(dispatch::Error::NO_LINK);
+                }
+                let aid = association.aid.map_or(0, NonZeroU16::get);
+                if program.state == StationState::Associated {
+                    if program.aid != aid {
+                        return Err(dispatch::Error::STALE);
+                    }
+                    return Ok(());
+                }
+                live.advance_peer(
+                    source.link().station,
+                    StationState::Associated,
+                    Some(permit),
+                    |registry, target, requests| {
+                        encode(registry, target, association, requests)?;
+                        if requests.len() != 2 || requests[1].association_id() != Some(aid) {
+                            return Err(control::Error::Geometry);
+                        }
+                        Ok(())
+                    },
+                )
+                .map_err(advance_error)
+            })
+            .map_err(errno)?
+    }
+
     /// Encode the actual retained authentication request into its final
     /// CPU skb. The allocation happens outside Core; recheck the original
     /// transmission before writing it.

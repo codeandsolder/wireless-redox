@@ -558,6 +558,95 @@ where
         Ok(link)
     }
 
+    /// Execute an original pre-key authentication/association transition
+    /// on the already installed WCID. The caller retains its MLME ticket
+    /// and keeps data admission closed until this physical acknowledgement.
+    /// No registry/association mutex is held across the firmware command.
+    #[inline(never)]
+    pub(crate) fn advance_peer<'a>(
+        &mut self,
+        station: Station,
+        next: wireless_mt7925::control::StationState,
+        permit: Option<wireless_mt7925::regulatory::Permit>,
+        encode: impl FnOnce(
+            &wireless_mt7925::station::Registry,
+            wireless_mt7925::station::Target,
+            &mut KVVec<wireless_mt7925::control::Request<'a>>,
+        ) -> core::result::Result<(), wireless_mt7925::control::Error>,
+    ) -> core::result::Result<(), Failure> {
+        self.engine.check_data_idle()?;
+        let ticket = self.stations.begin_advance(station, next)?;
+        let result = self.program_advance(ticket, permit, encode);
+        if result.is_err() {
+            self.finish_failed_advance(ticket)?;
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn program_advance<'a>(
+        &self,
+        ticket: wireless_mt7925::station::Ticket,
+        permit: Option<wireless_mt7925::regulatory::Permit>,
+        encode: impl FnOnce(
+            &wireless_mt7925::station::Registry,
+            wireless_mt7925::station::Target,
+            &mut KVVec<wireless_mt7925::control::Request<'a>>,
+        ) -> core::result::Result<(), wireless_mt7925::control::Error>,
+    ) -> core::result::Result<(), Failure> {
+        // The two native commands are constructed directly into one
+        // heap-owned batch. Do not copy multi-record results through a
+        // large kernel stack frame.
+        let mut requests =
+            KVVec::with_capacity(2, GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))?;
+        self.encode_advance(ticket, &mut requests, encode)?;
+        self.stations
+            .program(self.context, self.engine, ticket, &requests, permit)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn encode_advance<'a>(
+        &self,
+        ticket: wireless_mt7925::station::Ticket,
+        requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+        encode: impl FnOnce(
+            &wireless_mt7925::station::Registry,
+            wireless_mt7925::station::Target,
+            &mut KVVec<wireless_mt7925::control::Request<'a>>,
+        ) -> core::result::Result<(), wireless_mt7925::control::Error>,
+    ) -> core::result::Result<(), Failure> {
+        self.stations.encode(|registry| {
+            let target = registry
+                .target(ticket)
+                .map_err(mt7925_station::Failure::Registry)?;
+            encode(registry, target, requests).map_err(mt7925_station::Failure::Control)
+        })?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn finish_failed_advance(
+        &mut self,
+        ticket: wireless_mt7925::station::Ticket,
+    ) -> core::result::Result<(), Failure> {
+        use wireless_mt7925::station::Phase;
+        let (pending, phase) = self
+            .stations
+            .encode(|registry| {
+                registry
+                    .record(ticket.station())
+                    .map(|record| (record.programming(), record.phase))
+            })
+            .map_err(mt7925_station::Failure::Registry)?;
+        if pending {
+            self.stations.abort(ticket)?;
+        } else if phase == Phase::Faulted {
+            self.interface_fault(EIO);
+        }
+        Ok(())
+    }
+
     /// Program every active link and publish the exact pending host window
     /// only after the complete firmware batch acknowledged. The upper MAC
     /// serializes negotiations, and fences a previous ambiguous operation

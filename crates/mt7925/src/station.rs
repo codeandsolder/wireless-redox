@@ -111,6 +111,7 @@ pub struct Ticket {
     station: Station,
     serial: NonZeroU64,
     operation: Operation,
+    advance: Option<crate::control::StationState>,
 }
 
 impl Ticket {
@@ -124,6 +125,12 @@ impl Ticket {
     #[must_use = "compare acknowledged configuration revisions exactly"]
     pub const fn serial(self) -> NonZeroU64 {
         self.serial
+    }
+
+    /// An in-place pre-key association transition, not a closed-WCID update.
+    #[must_use]
+    pub const fn advance(self) -> Option<crate::control::StationState> {
+        self.advance
     }
 
     /// The reserved operation.
@@ -188,6 +195,7 @@ pub struct Record {
     data_key: Option<Identity>,
     bss_profile: Option<crate::control::BssProfile>,
     beacon_timing: Option<crate::control::BeaconTiming>,
+    peer_program: Option<crate::control::PeerProgram>,
 }
 
 impl Record {
@@ -211,6 +219,18 @@ impl Record {
     #[must_use = "do not carry prepared traffic across a close and reopen"]
     pub const fn activation(self) -> Option<NonZeroU64> {
         self.activation
+    }
+
+    /// Last acknowledged peer address, role and authentication/association state.
+    #[must_use]
+    pub const fn peer_program(self) -> Option<crate::control::PeerProgram> {
+        self.peer_program
+    }
+
+    /// A live command reservation may not overlap a key or close operation.
+    #[must_use]
+    pub const fn programming(self) -> bool {
+        self.transaction.is_some()
     }
 
     /// Last confirmed hardware data-key assignment to this WCID.
@@ -294,6 +314,7 @@ impl Registry {
             data_key: None,
             bss_profile: None,
             beacon_timing: None,
+            peer_program: None,
         });
         Ok(station)
     }
@@ -436,10 +457,10 @@ impl Registry {
         Ok(self.tx_bss_ref(interface)?.copied())
     }
 
-    pub(crate) fn tx_bss_ref(
-        &self,
-        interface: Station,
-    ) -> Result<Option<&crate::control::TxBss>, Error> {
+    /// Borrow the acknowledged TX configuration without copying its entire record.
+    /// # Errors
+    /// Stale station or non-interface identity.
+    pub fn tx_bss_ref(&self, interface: Station) -> Result<Option<&crate::control::TxBss>, Error> {
         let Kind::Interface { bss } = self.record_ref(interface)?.kind else {
             return Err(Error::Geometry);
         };
@@ -451,13 +472,13 @@ impl Registry {
     /// # Errors
     /// Stale identity or global station (which has no BSS).
     pub fn interface(&self, station: Station) -> Result<(Station, u8), Error> {
-        let record = self.record(station)?;
+        let record = self.record_ref(station)?;
         let interface = match record.kind {
             Kind::Interface { .. } => station,
             Kind::Peer { interface, .. } | Kind::Broadcast { interface } => interface,
             Kind::Global => return Err(Error::Geometry),
         };
-        let Kind::Interface { bss } = self.record(interface)?.kind else {
+        let Kind::Interface { bss } = self.record_ref(interface)?.kind else {
             return Err(Error::Geometry);
         };
         Ok((interface, bss))
@@ -468,7 +489,7 @@ impl Registry {
     /// # Errors
     /// Stale operation or target without a BSS.
     pub fn target(&self, ticket: Ticket) -> Result<Target, Error> {
-        let record = self.record(ticket.station)?;
+        let record = self.record_ref(ticket.station)?;
         if record.transaction != Some(ticket) {
             return Err(Error::Stale);
         }
@@ -540,7 +561,7 @@ impl Registry {
     /// Station not active, or a dependent peer is not closed for an interface update.
     pub fn close(&mut self, station: Station) -> Result<(), Error> {
         let record = self.record(station)?;
-        if record.phase != Phase::Active {
+        if record.phase != Phase::Active || record.programming() {
             return Err(Error::Phase);
         }
         if self.records.iter().flatten().any(|r| {
@@ -561,6 +582,79 @@ impl Registry {
     /// Invalid phase, stale record, dependent peers or exhausted serial.
     pub fn begin(&mut self, station: Station, operation: Operation) -> Result<Ticket, Error> {
         self.begin_group(station, operation, None)
+    }
+
+    /// Reserve a monotonic first-association update on an active, unkeyed
+    /// peer WCID. No activation serial is renewed and no PID is recycled.
+    /// The original MLME/Port must prevent data publication until the
+    /// association completion and serialize hardware programming.
+    ///
+    /// # Errors
+    /// Stale, already associated, keyed or overlapping BSS/peer operation.
+    pub fn begin_advance(
+        &mut self,
+        station: Station,
+        next: crate::control::StationState,
+    ) -> Result<Ticket, Error> {
+        use crate::control::{BssState, Connection, StationState};
+        let record = self.record(station)?;
+        let Kind::Peer {
+            interface, peer, ..
+        } = record.kind
+        else {
+            return Err(Error::Geometry);
+        };
+        let original = record.peer_program.ok_or(Error::Phase)?;
+        let owner = self.record(interface)?;
+        if record.phase != Phase::Active
+            || owner.phase != Phase::Active
+            || original.connection != Connection::InfrastructureAp as u32
+            || !matches!(
+                (original.state, next),
+                (
+                    StationState::None,
+                    StationState::Authenticated | StationState::Associated
+                ) | (StationState::Authenticated, StationState::Associated)
+            )
+            || owner.bss_profile.is_none_or(|profile| {
+                profile.connection != Connection::InfrastructureStation
+                    || profile.state != BssState::Disconnected
+            })
+            || self.records_ref().any(|other| {
+                (other.station == interface
+                    || other.kind.parent() == Some(interface)
+                    || matches!(other.kind, Kind::Peer { peer: p, .. } if p == peer))
+                    && (other.data_key.is_some()
+                        || other.programming()
+                        || !matches!(
+                            other.phase,
+                            Phase::Active | Phase::Reserved | Phase::Prepared
+                        ))
+            })
+        {
+            return Err(Error::Phase);
+        }
+        let ticket = Ticket {
+            station,
+            serial: self.serial()?,
+            operation: Operation::Update,
+            advance: Some(next),
+        };
+        self.exact_mut(station)?.transaction = Some(ticket);
+        Ok(ticket)
+    }
+
+    pub(crate) fn set_peer_program(
+        &mut self,
+        station: Station,
+        program: crate::control::PeerProgram,
+    ) -> Result<(), Error> {
+        let record = self.exact_mut(station)?;
+        if !matches!(record.kind, Kind::Peer { .. }) {
+            return Err(Error::Geometry);
+        }
+        record.peer_program = Some(program);
+        Ok(())
     }
 
     /// Reserve a single interface lifecycle operation including its optional
@@ -687,6 +781,7 @@ impl Registry {
             station,
             serial: self.serial()?,
             operation,
+            advance: None,
         };
         let record = self.exact_mut(station)?;
         record.phase = phase;
@@ -733,6 +828,11 @@ impl Registry {
             return Err(Error::Stale);
         }
         record.phase = match (ticket.operation, outcome) {
+            (Operation::Update, Outcome::Accepted | Outcome::Unpublished)
+                if ticket.advance.is_some() =>
+            {
+                Phase::Active
+            }
             (_, Outcome::Failed) => Phase::Faulted,
             (Operation::Install, Outcome::Unpublished) => Phase::Reserved,
             (_, Outcome::Unpublished) => Phase::Closing,
@@ -747,6 +847,7 @@ impl Registry {
         {
             record.bss_profile = None;
             record.beacon_timing = None;
+            record.peer_program = None;
         }
         if ticket.operation == Operation::Remove && outcome == Outcome::Accepted {
             record.data_key = None;
@@ -862,7 +963,8 @@ impl Registry {
         initial: bool,
     ) -> Result<(), Error> {
         let record = self.exact_mut(station)?;
-        if record.data_key != expected
+        if record.programming()
+            || record.data_key != expected
             || if initial {
                 record.phase != Phase::Active || expected.is_some() || next.is_none()
             } else {
