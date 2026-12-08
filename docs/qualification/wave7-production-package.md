@@ -224,7 +224,7 @@ staging tree. The 25-transition RF matrix, supervisor contrast and
 upgrade identity regressions passed. Physical 6 GHz guard passed as
 above. See OpenWrt native-wireless-production.md for exact staging.
 
-The wireless-side focused gate exercises 96 cases (all passed on
+The wireless-side focused gate exercises 115 cases (all passed on
 2026-12-08; the ten real Kconfig scenarios passed again):
 
 ```sh
@@ -232,13 +232,15 @@ shellcheck -x scripts/tests/wave7-production-package.sh \
     scripts/wave7-production-package.sh scripts/target-kbuild-qualification.sh
 scripts/tests/wave7-production-package.sh \
     "$DIAGNOSTIC_CONFIG" "$NATIVE_CONFIG" "$BOOT_SCRIPT" \
-    "$DIAGNOSTIC_APK_ADBDUMP" "$REAL_KERNEL_CONFIG" "$SCRATCH"
+    "$DIAGNOSTIC_APK_ADBDUMP" "$REAL_KERNEL_CONFIG" "$REAL_PROVIDER_IMAGE_ROOT" "$SCRATCH"
 ```
 
 Generate both configurations with the real OpenWrt config tool on the
 checkpoint branch. The diagnostic APK metadata comes from `apk adbdump`
 on the existing qualified diagnostic APK. The reference kernel config is
-the actual prepared ARM64 Wave7 kernel. These tests are acceptance
+the actual prepared ARM64 Wave7 kernel. Extract lib/modules and both
+etc/modules.d and etc/modules-boot.d from the real retained stock
+image into REAL_PROVIDER_IMAGE_ROOT. These tests are acceptance
 predicate regressions, not a production image result.
 
 After #355 publication, reconcile the external branch with current main,
@@ -456,3 +458,32 @@ all three raw higher-priority lookup directories and unbootable image
 payload shapes before any explicit module insertion. ShellCheck ash
 and sh pass. OpenWrt production checkpoint
 47a46f534950df6e37c6a2b60f54d97b84a7acc0.
+
+## Dynamic runtime provider closure (2026-12-08)
+
+The latest #355 adapter graph checkpoint 933c924 uses the kernel
+AF_QIPCRTR socket API, direct remoteproc and regmap boundary, and
+dynamically allocates cmac(aes). The actual prepared Wave7 kernel
+provides REMOTEPROC, QCOM_Q6V5_MPD, QCOM_Q6V5_COMMON, QCOM_SCM,
+QCOM_SMEM/SMEM_STATE/SMP2P, REGMAP/REGMAP_MMIO and FW_LOADER built
+in. rproc_boot/shutdown/get_by_phandle, SSR notifier registration,
+regmap_read/dev_get_regmap, request_firmware and socket API symbols
+are present in the real target Module.symvers. No additional C
+wireless ABI dependencies found in this checkpoint.
+
+Unlike direct ELF imports, socket and crypto provider availability
+requires runtime module selection. The acceptance gate now checks
+the actual modular provider files, normalized module identity and
+protocol aliases: qrtr (net-pf-42), qrtr-smd (rpmsg:IPCRTR),
+qrtr-mhi (mhi:IPCR), mhi, and cmac (crypto-cmac). Modular transport
+providers retain normal OpenWrt autoload entries from the selected
+packages. A built-in provider needs neither a module file nor an
+autoload entry; CMAC can load on demand through its alias. Actual
+retained 6 GHz stock image has all five modules and original
+autoload entries. Nineteen additional predicates exercised real
+module bytes, missing Kconfig selections, missing/nonregular/wrong
+modules and missing autoload, plus the built-in transport case.
+The full focused suite passed 115 cases and ten real profile cases.
+A subsequent actual-ELF check also confirms early provider failure
+propagates even when the caller uses a conditional shell invocation.
+ShellCheck passes. No new target build or physical radio mutation.
