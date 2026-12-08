@@ -161,28 +161,14 @@ impl ParfRegisters {
 }
 
 #[cfg(not(test))]
-/// Raw request and acknowledgement words from the WCSS bridge controller.
-/// A matching request/acknowledgement alone is not a DMA-drain proof.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[repr(C)]
-pub(crate) struct BridgeRegisters {
-    pub(crate) master_request: u32,
-    pub(crate) master_ack: u32,
-    pub(crate) slave_request: u32,
-    pub(crate) slave_ack: u32,
-}
-
-#[cfg(not(test))]
 mod linux {
-    use super::{BridgeRegisters, GccRegisters, ParfRegisters};
+    use super::GccRegisters;
     use crate::remoteproc::UserPd;
     use kernel::prelude::*;
     use wireless_ath12k::{ce_hw::Chip, qrtr::Instance, transport::BootIdentity};
 
     unsafe extern "C" {
         fn wireless_redox_wave7_gcc_snapshot(out: *mut GccRegisters) -> core::ffi::c_int;
-        fn wireless_redox_wave7_bridge_snapshot(out: *mut BridgeRegisters) -> core::ffi::c_int;
-        fn wireless_redox_wave7_parf_snapshot(out: *mut ParfRegisters) -> core::ffi::c_int;
     }
 
     /// The caller holds the original group serialization, outside the
@@ -218,56 +204,10 @@ mod linux {
             registers: gcc,
         })
     }
-
-    /// # Safety
-    /// The caller must establish that AP access to the WCSS TCSR bridge
-    /// registers is valid in the current power state and serialize both
-    /// UserPDs. Do not invoke this during an unqualified transition.
-    pub(crate) unsafe fn observe_bridge(
-        ahb: &UserPd,
-        hybrid: &UserPd,
-    ) -> Result<Observation<BridgeRegisters>> {
-        validate_group(ahb, hybrid)?;
-        let mut bridge = BridgeRegisters::default();
-        // SAFETY: the caller establishes access and the output is valid.
-        kernel::error::to_result(unsafe { wireless_redox_wave7_bridge_snapshot(&mut bridge) })?;
-        Ok(Observation {
-            ahb: ahb.boot(),
-            hybrid: hybrid.boot(),
-            registers: bridge,
-        })
-    }
-
-    /// # Safety
-    /// The caller must serialize the group and qualify stable AP access
-    /// to the firmware-owned PCIe PARF and DBI blocks. A GCC snapshot
-    /// alone cannot guarantee either mapping remains accessible.
-    pub(crate) unsafe fn observe_pcie(
-        ahb: &UserPd,
-        hybrid: &UserPd,
-    ) -> Result<Observation<ParfRegisters>> {
-        validate_group(ahb, hybrid)?;
-        let mut registers = ParfRegisters::default();
-        // SAFETY: the caller establishes access and output is initialized.
-        kernel::error::to_result(unsafe { wireless_redox_wave7_parf_snapshot(&mut registers) })?;
-        Ok(Observation {
-            ahb: ahb.boot(),
-            hybrid: hybrid.boot(),
-            registers,
-        })
-    }
-
-    impl Observation<ParfRegisters> {
-        pub(crate) fn completion_rise_since(&self, before: &Self) -> bool {
-            self.ahb == before.ahb
-                && self.hybrid == before.hybrid
-                && self.registers.completion_rise_since(before.registers)
-        }
-    }
 }
 
 #[cfg(not(test))]
-pub(crate) use linux::{Observation, observe, observe_bridge, observe_pcie};
+pub(crate) use linux::{Observation, observe};
 
 #[cfg(test)]
 mod tests {

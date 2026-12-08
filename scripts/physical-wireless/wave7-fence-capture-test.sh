@@ -35,7 +35,7 @@ expiry=$expiry
 scope=read-only GCC capture during explicitly coordinated shutdown
 LEASE
 run_sample() {
-    PATH="$scratch/bin:$PATH" "$capture" sample "$1" "$2" gcc before-stop
+    PATH="$scratch/bin:$PATH" "$capture" sample "$1" "$2" before-stop
 }
 reject_without_transport() {
     rm -f ssh-called
