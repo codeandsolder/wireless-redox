@@ -11,9 +11,9 @@ contains exactly `wireless_ath12k_native separate\n`. The diagnostic
 package is not the physical module and must never install this marker.
 
 The external OpenWrt implementation is checkpointed at
-[b37e103390b6570ab458b751ea09acce1cbbd02f](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/b37e103390b6570ab458b751ea09acce1cbbd02f)
+[24852ece58bacf2d27f08068a7788fe6c7006935](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/24852ece58bacf2d27f08068a7788fe6c7006935)
 on `wave7-native-production-20261207-8e61`, based on OpenWrt main
-`0d295c3e94be3a3e65943b62b11bc2c78b3437f5`. It adds an opt-in
+`6d5c19f7836a82e78499b86e4b60df4f287b8503`. It adds an opt-in
 `acer_wave7_native` image and production-only package, preserves stock
 and diagnostic selections, excludes the C stack, and checks assembled
 NAND/RAM FIT roots before image generation. Kconfig excludes the
@@ -36,8 +36,10 @@ pins change. The APK contains both exact complete manifests independent
 of band. The preinit startup owner checks the live firmware against
 immutable selected pins and rejects higher-priority loader paths before
 modprobe. The emitted image gate checks both DTBs and the APK/installed
-manifest contents. The existing stock MLO configuration is not
-automatically reused for the initial separate-wiphy driver.
+manifest contents. The initial separate-wiphy driver uses the published offline configuration
+converter in OpenWrt scripts/wave7/separate-wiphy-config.md. The stock
+MLO-derived role acceptance and persistent overlay need adaptation by
+the physical qualification owner.
 
 **Publication gate:** the external checkpoint still carries the old
 diagnostic source pin (intentionally fails the production Kbuild gate).
@@ -394,3 +396,33 @@ physical native boot still depend on #355 and #354.
   Common procedures are linked to the published documentation rather
   than duplicated. Both temporary PR worktrees and branches were removed.
   Production package/source pin still awaits #355 and #354.
+
+## Independent separate-wiphy configuration (2026-12-08)
+
+OpenWrt [#48](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/48)
+merged at 6d5c19f7836a82e78499b86e4b60df4f287b8503.
+The offline host converter uses actual libuci and maps the 2.4 GHz
+radio to platform/soc@0/c000000.wifi and the selected external radio to
+platform/soc@0/soc@0:wifi. Removes grouped radio indices, splits each
+supported two-radio MLO AP into independent APs, expands station/VLAN
+interface references, preserves credentials, security and all unrelated
+UCI values. Source and router are unchanged. Output is mode 0600,
+and is not placed in Git. Mixed or legacy MLO authentication requires
+an explicit standalone policy because it can change effective AKMs.
+Cross-band conversion and fixed interface identities also require
+explicit configuration decisions.
+
+Actual retained 5 GHz and 6 GHz stock images (guard8 20261120 and
+band-6g160 20261128) were extracted privately. Genuine AArch64 ucode
+2026.10.28~dfc64d41 and libuci 2025.12.02~66127cd7 APKs under QEMU
+parsed and committed both configurations. Original source digests and
+all unrelated UCI values match; SAE and required PMF preserved.
+2.4 GHz EHT20 channel 1, 5 GHz EHT80 channel 36 or 6 GHz EHT160
+channel 5, country PL. Extra station/VLAN policy, list-valued options
+and quoted credentials passed the actual semantic comparison. Nine
+rejection cases passed. Temporary extracted packages/configs removed.
+Both PR and required CI gate pass; production branch incorporates main.
+The physical stock secondary-AP acceptance scripts still expect
+ap-mld0; the native physical qualification owner must use the converted
+configuration and appropriate overlay handling rather than repurposing
+the old stock role unchanged.
