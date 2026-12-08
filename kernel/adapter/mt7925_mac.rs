@@ -448,7 +448,7 @@ impl<M: MacRx, S: ReceiveSink> ReceiveSink for MacSink<M, S> {
         frame: &mut rx::Frame<'_, CpuPacket>,
     ) -> Result {
         match packet {
-            PacketKind::Normal => {
+            PacketKind::Normal | PacketKind::NormalMcu => {
                 let parsed = rx_normalize::Frame::parse(frame, |metadata| {
                     self.mac.reverse_context(epoch, metadata)
                 });

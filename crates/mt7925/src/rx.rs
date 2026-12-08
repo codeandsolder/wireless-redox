@@ -381,6 +381,15 @@ pub enum PacketKind {
     Other(u8),
 }
 
+impl PacketKind {
+    /// Both ordinary and MCU-forwarded MAC frames use the Connac3 MAC
+    /// descriptor layout. MCU command events are not MAC frames.
+    #[must_use = "route both MAC receive formats"]
+    pub const fn is_mac_frame(self) -> bool {
+        matches!(self, Self::Normal | Self::NormalMcu)
+    }
+}
+
 /// Classify the first receive descriptor word, preserving the Connac3
 /// software-frame override and the event-to-normal-MCU flag conversion.
 ///
