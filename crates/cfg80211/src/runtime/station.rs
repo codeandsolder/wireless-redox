@@ -330,7 +330,8 @@ where
                     let link = station
                         .request(source.connection)
                         .and_then(|request| request.target.link(source.id));
-                    if *grant != p.grant || peer.lifetime() != p.peer || link != Some(p.link) {
+                    if !grant.extends(&p.grant) || peer.lifetime() != p.peer || link != Some(p.link)
+                    {
                         return Err(Error::STALE);
                     }
                     Ok((peer, station))
