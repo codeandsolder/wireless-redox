@@ -368,3 +368,29 @@ instructions are retained in the qualification evidence directory.
 The concrete module remains discovery-only: the management executor,
 RF authority and scan/per-WCID publication fences still require
 composition and qualification.
+
+### Physically verified immediate scan completion identity (2026-12-08)
+
+Stock Wyse (MT7925e, firmware ____000000-20260813113118) MCU send/receive
+capture correlates four natural completions with full request bytes
+0x97, 0x98, 0x99 and 0x9b. The canceled request 0x9a used cancel
+sequence 0x1a and had no observed completion. All six TX and four RX
+records were captured with zero capture errors. The test ran over wired
+management with the hardware lease, and left the WLAN disconnected.
+Raw packets, capture program, runner, logs and decoded firmware paths
+are retained in the qualification evidence scan-sequence directory.
+
+The unified scan callback at 0xe0051b10 stores the original sequence
+in the event payload before publication of event 0x0e. The BASIC TLV
+has an eight-byte body: completed channel count, scan state, version,
+PNO-enabled flag and little-endian beacon count. Immediate scan owner
+now matches the entire wire sequence (including radio bit), while
+cancel still encodes only the seven-bit counter. Malformed BASIC
+records fail parsing and delayed mismatched completions cannot advance
+the current scan. Tests use actual literal captured event bytes.
+
+The cancel path 0xe0051d76 -> 0xe005042c -> 0xe00a82b6 followed
+by 0xe00503fc drives the scan state machine toward state zero.
+The state-zero handler 0xe004ff62 performs scan and timer cleanup.
+This does not yet establish a WFDMA event publication fence; sequence
+wrap and autonomous RF completion remain distinct from that fence.
