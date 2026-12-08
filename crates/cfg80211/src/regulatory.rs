@@ -6,6 +6,7 @@
 mod geometry;
 mod owner;
 mod policy;
+pub mod regdb;
 
 pub use geometry::{ChannelDef, Error, SpectralRange, Subchannel, Width, valid_puncturing};
 pub use owner::{
