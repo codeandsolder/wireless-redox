@@ -65,7 +65,8 @@ device is excluded from production.
   daemon stop/module unload, reload and retained journal.
 - Initial minimized guest lacked CONFIG_FILE_LOCKING; full target kernel
   configuration supports it. ARM64 transport module linked against the
-  prepared target ABI. This is not on-air radar qualification.
+  prepared target ABI; the probe maximum compiler-reported stack frame is
+  1712 bytes (2048-byte limit). This is not on-air radar qualification.
 - Managed sccache timed out during musl daemon build; native daemon build and
   guest tests passed. No compiler wrapper bypass.
 

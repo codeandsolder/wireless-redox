@@ -97,9 +97,8 @@ fn recovery_roundtrip(broker: &kernel::sync::Arc<dfs_store::Broker>) -> Result {
         return Err(EINVAL);
     }
     use wireless_cfg80211::regulatory::{
-        Authority, ChannelDef, Classes, DfsRegion, DfsRegions, Environment, GrantSlot, Limits,
-        Operation as RfOperation, Phy, Policy, PowerClass, PowerEvidence, RadioChannel,
-        RadioFeatures, Request, Resources, Restrictions, Rule, Source, Width,
+        Authority, Classes, DfsRegion, DfsRegions, Environment, GrantSlot, Limits, Policy,
+        RadioChannel, RadioFeatures, Resources, Restrictions, Rule, Source,
     };
     let channels = [RadioChannel {
         channel,
@@ -128,6 +127,8 @@ fn recovery_roundtrip(broker: &kernel::sync::Arc<dfs_store::Broker>) -> Result {
         wmm: None,
     }];
     let now = history.last_time();
+    let mut grants = KVVec::new();
+    grants.push(GrantSlot::empty(), GFP_KERNEL)?;
     let mut rf = Authority::start(
         Resources {
             history,
@@ -143,13 +144,25 @@ fn recovery_roundtrip(broker: &kernel::sync::Arc<dfs_store::Broker>) -> Result {
                 pre_cac_ms: 0,
                 afc: None,
             },
-            grants: [GrantSlot::empty(); 1],
+            grants: grants.as_mut_slice(),
             networks: [],
         },
         now,
     )
     .map_err(|_| EINVAL)?;
-    let mut owner = rf.owner();
+    checkpoint_roundtrip(&journal, &mut rf.owner(), channel, now)
+}
+
+#[inline(never)]
+fn checkpoint_roundtrip(
+    journal: &dfs_store::Journal,
+    owner: &mut wireless_cfg80211::regulatory::Owner<'_, wireless_cfg80211::regulatory::Policy<'_>>,
+    channel: wireless_ieee80211::channel::Channel,
+    now: u64,
+) -> Result {
+    use wireless_cfg80211::regulatory::{
+        ChannelDef, Operation as RfOperation, Phy, PowerClass, PowerEvidence, Request, Width,
+    };
     let grant = owner
         .request(
             Request {
@@ -174,9 +187,9 @@ fn recovery_roundtrip(broker: &kernel::sync::Arc<dfs_store::Broker>) -> Result {
     let bytes = dfs_store::Journal::buffer(owner.dfs_checkpoint_capacity())?;
     let clock = journal.clock();
     journal
-        .begin(&mut owner, clock, bytes)?
+        .begin(owner, clock, bytes)?
         .write()
-        .complete(&mut owner)?;
+        .complete(owner)?;
     // The test only exercises authorization to start observation. It never
     // reports a successful CAC or fabricates a physical radar event.
     owner
@@ -187,8 +200,8 @@ fn recovery_roundtrip(broker: &kernel::sync::Arc<dfs_store::Broker>) -> Result {
         .map_err(|_| EINVAL)?;
     let bytes = dfs_store::Journal::buffer(owner.dfs_checkpoint_capacity())?;
     journal
-        .begin(&mut owner, journal.clock(), bytes)?
+        .begin(owner, journal.clock(), bytes)?
         .write()
-        .complete(&mut owner)?;
+        .complete(owner)?;
     Ok(())
 }
