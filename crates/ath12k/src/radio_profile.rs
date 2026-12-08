@@ -4,6 +4,7 @@
 // wmi.h and hw.h. The monitor role exposes PHY receive capabilities only.
 //! Boot-derived band inventory and Linux IEEE capability fields.
 
+use wireless_cfg80211::inventory::capability::Role;
 use wireless_ieee80211::channel::{Band, Channel};
 
 use crate::{wmi_init::Capabilities, wmi_startup::EhtPhy, wmi_vdev::Streams};
@@ -113,6 +114,44 @@ pub struct Eht {
     pub mcs: [u8; 9],
     /// PPE threshold element storage.
     pub ppe: [u8; 32],
+}
+
+impl Eht {
+    /// Actual role-specific MCS/NSS wire extent, excluding union padding.
+    #[must_use = "publish the actual EHT MCS/NSS extent"]
+    pub fn mcs_bytes(&self, he: &He, role: Role) -> &[u8] {
+        let widths = he.phy[0];
+        let count = if widths & 2 != 0 {
+            3
+        } else {
+            3 * (usize::from(widths & 4 != 0)
+                + usize::from(widths & 8 != 0)
+                + usize::from(self.phy[0] & 2 != 0))
+        };
+        let len = if count != 0 {
+            count
+        } else if role == Role::Ap {
+            3
+        } else {
+            4
+        };
+        &self.mcs[..len]
+    }
+
+    /// Exact packed PPE field size; absent thresholds have zero wire bytes.
+    /// # Errors
+    /// Malformed header exceeds the original backing field.
+    pub fn ppe_bytes(&self) -> Result<&[u8], Error> {
+        if self.phy[5] & 8 == 0 {
+            return Ok(&[]);
+        }
+        let header = u16::from_le_bytes([self.ppe[0], self.ppe[1]]);
+        let nss = usize::from(header & 15) + 1;
+        let ru = (header & 0x1f0).count_ones() as usize;
+        self.ppe
+            .get(..(9 + 6 * nss * ru).div_ceil(8))
+            .ok_or(Error::Ppe)
+    }
 }
 
 /// Resolved band capabilities. Regulatory power and board channel policy
@@ -403,6 +442,61 @@ impl BandProfile {
             he,
             eht,
         }))
+    }
+
+    /// The original firmware capabilities projected for a supported data
+    /// role, using the reference ath12k HE/EHT role restrictions. Monitor
+    /// has no association capability record; the caller separately gates
+    /// roles by implemented host operations.
+    #[must_use = "publish the PHY fields for the actual interface role"]
+    pub fn role_phy(&self, role: Role) -> Option<(He, Option<Eht>)> {
+        let mut he = self.he?;
+        let mut eht = self.eht;
+        match role {
+            Role::Ap => {
+                he.mac[2] &= !0x10;
+                he.phy[3] &= !3;
+                he.phy[9] |= 8;
+                if let Some(eht) = &mut eht {
+                    eht.phy[0] &= !4;
+                    eht.phy[4] &= !1;
+                    eht.phy[5] &= !2;
+                }
+            }
+            Role::Station => {
+                he.mac[0] = (he.mac[0] & !4) | 2;
+                he.phy[9] |= 4;
+                if let Some(eht) = &mut eht {
+                    eht.phy[7] &= !0x7e;
+                }
+            }
+            Role::Mesh => {
+                // Masks are the union of the named fields in the pinned
+                // ath12k_mac_filter_{he,eht}_cap_mesh routines.
+                for (value, mask) in he.mac.iter_mut().zip([6, 0, 0x54, 0x50, 5, 0xcc]) {
+                    *value &= !mask;
+                }
+                for (value, mask) in he
+                    .phy
+                    .iter_mut()
+                    .zip([0, 0, 0xc0, 0x5b, 2, 0x80, 0x5a, 0xc3, 0x0f, 0x3f, 0])
+                {
+                    *value &= !mask;
+                }
+                if let Some(eht) = &mut eht {
+                    eht.mac[0] &= !1;
+                    for (value, mask) in eht
+                        .phy
+                        .iter_mut()
+                        .zip([0x10, 0, 0, 0xd4, 0x0f, 0xc7, 7, 0x7e, 0])
+                    {
+                        *value &= !mask;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some((he, eht))
     }
 
     /// The physical band represented by this profile.

@@ -265,3 +265,78 @@ fn wave7_projects_only_the_wired_front_end() -> Result<(), String> {
     assert_eq!(BootBands::new(&caps, true, &[]), Err(Error::Geometry));
     Ok(())
 }
+
+#[test]
+fn discovery_projects_role_specific_phy_without_changing_original() -> Result<(), String> {
+    use wireless_cfg80211::inventory::capability::Role;
+    let mut caps = inventory(0, true)?;
+    // Set each role-sensitive field so that clearing a bit is observable.
+    caps.phy.he_mac[1] = [u32::MAX; 2];
+    caps.phy.he_phy[1] = [u32::MAX; 3];
+    // Do not request malformed PPE data.
+    caps.phy.he_phy[1][1] &= !(0x80 << 16);
+    let mut raw = caps.eht.ok_or("EHT")?;
+    raw.mac_5g = [u32::MAX; 2];
+    raw.phy_5g = [u32::MAX; 3];
+    raw.phy_5g[1] &= !(8 << 8);
+    caps.eht = Some(raw);
+    let profile = check(BandProfile::new(&caps, Band::Ghz6, true))?.ok_or("6 GHz")?;
+    let original = profile;
+    let (ap, ap_eht) = profile.role_phy(Role::Ap).ok_or("AP")?;
+    let (sta, sta_eht) = profile.role_phy(Role::Station).ok_or("STA")?;
+    let (mesh, mesh_eht) = profile.role_phy(Role::Mesh).ok_or("mesh")?;
+    assert_eq!(ap.mac[2] & 0x10, 0);
+    assert_eq!(ap.phy[3] & 3, 0);
+    assert_ne!(ap.phy[9] & 8, 0);
+    assert_eq!(sta.mac[0] & 6, 2);
+    assert_ne!(sta.phy[9] & 4, 0);
+    assert_eq!(mesh.mac[0] & 6, 0);
+    assert_eq!(mesh.phy[2] & 0xc0, 0);
+    assert_eq!(mesh.phy[9] & 0x3f, 0);
+    let ap_eht = ap_eht.ok_or("AP EHT")?;
+    let sta_eht = sta_eht.ok_or("STA EHT")?;
+    let mesh_eht = mesh_eht.ok_or("mesh EHT")?;
+    assert_eq!(ap_eht.phy[0] & 4, 0);
+    assert_eq!(ap_eht.phy[4] & 1, 0);
+    assert_eq!(ap_eht.phy[5] & 2, 0);
+    assert_eq!(sta_eht.phy[7] & 0x7e, 0);
+    assert_eq!(mesh_eht.mac[0] & 1, 0);
+    assert_eq!(mesh_eht.phy[3] & 0xd4, 0);
+    assert_eq!(ap_eht.mcs_bytes(&ap, Role::Ap).len(), 9);
+    assert_eq!(sta_eht.mcs_bytes(&sta, Role::Station).len(), 9);
+    assert!(
+        sta_eht
+            .ppe_bytes()
+            .map_err(|e| format!("{e:?}"))?
+            .is_empty()
+    );
+    assert!(profile.role_phy(Role::Monitor).is_none());
+    assert_eq!(profile, original);
+    Ok(())
+}
+
+#[test]
+fn eht_wire_extents_exclude_padding_and_preserve_packed_thresholds() -> Result<(), String> {
+    use wireless_cfg80211::inventory::capability::Role;
+    let mut caps = inventory(0, true)?;
+    caps.phy.he_phy[0][0] &= !0x0e;
+    let mut raw = caps.eht.ok_or("EHT")?;
+    raw.phy_2g[1] |= 8 << 8;
+    raw.ppe_2g[0] = 1; // two spatial streams
+    raw.ppe_2g[1] = 5; // two RU indices
+    raw.ppe_2g[2] = 0x12345;
+    raw.ppe_2g[3] = 0x54321;
+    caps.eht = Some(raw);
+    let profile = check(BandProfile::new(&caps, Band::Ghz2, true))?.ok_or("2 GHz")?;
+    let (ap, eht) = profile.role_phy(Role::Ap).ok_or("AP")?;
+    let eht = eht.ok_or("EHT")?;
+    assert_eq!(eht.mcs_bytes(&ap, Role::Ap).len(), 3);
+    assert_eq!(eht.mcs_bytes(&ap, Role::Station).len(), 4);
+    let ppe = check(eht.ppe_bytes())?;
+    assert_eq!(ppe.len(), 5); // ceil((9 + 2 * 2 * 6) / 8)
+    assert_eq!(ppe[0], 0x51);
+    let mut invalid = eht;
+    invalid.ppe[..2].copy_from_slice(&0x01ffu16.to_le_bytes());
+    assert_eq!(invalid.ppe_bytes(), Err(Error::Ppe));
+    Ok(())
+}
