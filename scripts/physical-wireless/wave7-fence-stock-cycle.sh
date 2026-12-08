@@ -3,7 +3,7 @@
 set -euo pipefail
 # shellcheck source=scripts/physical-wireless/lib.sh
 source "$(dirname "$0")/lib.sh"
-[[ $# == 9 || $# == 10 ]] || die "Usage: $0 NEW_RECEIPT LEASE GCC_ABI GCC_KO CE_ABI CE_KO EXPECTED_WIRED_INTERFACE ROUTER_IPV4 LAB_SSID [host-halt]"
+[[ $# == 9 ]] || die "Usage: $0 NEW_RECEIPT LEASE GCC_ABI GCC_KO CE_ABI CE_KO EXPECTED_WIRED_INTERFACE ROUTER_IPV4 LAB_SSID"
 out=$(realpath -m "$1")
 lease=$(realpath "$2")
 abi=$(realpath "$3")
@@ -11,12 +11,6 @@ candidate=$(realpath -e "$4")
 ce_abi=$(realpath "$5")
 ce_candidate=$(realpath -e "$6")
 iface=$7 router=$8 ssid=$9
-mode=${10:-observe}
-case $mode in
-    observe) ;;
-    host-halt) rg -q '^scope=.*reversible host CE halt handshake' "$lease" || die "explicit reversible host CE halt lease required" ;;
-    *) die "unknown cycle mode" ;;
-esac
 if ! token "$iface" || ! ipv4 "$router" || ! token "$ssid"; then die "invalid lab target"; fi
 [[ -s $lease && -f $lease ]] || die "lease receipt required"
 rg -q '^devices=(.*,)?Wave7(,.*)?$' "$lease" || die "Wave7 lease required"
@@ -54,7 +48,7 @@ cp "$(dirname "$0")/wave7-fence-stock-cycle-remote.sh" "$scratch/cycle.sh"
 # Run inside campaign hardware-run, which validates the live exclusive lease.
 # Recheck the exact boot and remote module digest before changing the AP.
 tar -C "$scratch" -cf - capture.ko ce.ko cycle.sh |
-    ssh -b "$source_ip" -o HostName="$router" -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt "set -eu; d=\$(mktemp -d /tmp/wave7-fence-cycle.XXXXXX); trap 'rm -rf -- \"\$d\"' EXIT; tar -xf - -C \"\$d\"; sh \"\$d/cycle.sh\" \"\$d/capture.ko\" $boot $sha $ssid \"\$d/ce.ko\" $ce_sha $mode" \
+    ssh -b "$source_ip" -o HostName="$router" -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt "set -eu; d=\$(mktemp -d /tmp/wave7-fence-cycle.XXXXXX); trap 'rm -rf -- \"\$d\"' EXIT; tar -xf - -C \"\$d\"; sh \"\$d/cycle.sh\" \"\$d/capture.ko\" $boot $sha $ssid \"\$d/ce.ko\" $ce_sha" \
         > "$out/cycle.txt" 2> "$out/stderr"
 rg -qx 'stock-cycle-restored-not-fenced' "$out/cycle.txt" || die "missing restoration receipt"
 printf 'stock-cycle-restored-not-fenced\n' > "$out/status"
