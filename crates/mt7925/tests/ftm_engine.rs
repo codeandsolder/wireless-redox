@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Compare TOAE register geometry and coefficient upload against original firmware.
+
+use wireless_mt7925::ftm::{
+    PhyTimingInput, TimingInput,
+    engine::{Banks, CoefficientUpload, EngineInput, StageConfig, candidate_selector},
+};
+
+#[test]
+fn coefficient_upload_matches_original_instruction_execution() -> Result<(), String> {
+    let fixture = include_bytes!("ftm/engine-coefficients.bin");
+    assert_eq!(fixture.len(), (1_344 + 224) * 4);
+    for width in 0..=4 {
+        for primary in 0..=15 {
+            let upload = CoefficientUpload::new(width, primary).ok_or("valid table input")?;
+            assert_eq!(upload.len(), 1_344);
+            // The original mapping assigns subchannels across the FFT halves.
+            // Independent oracle fixture holds the full positive sequence and
+            // the negative final filter; masks obtained by executing all 80
+            // width/primary combinations in the original oracle.
+            let inverted = [0, 2, 14, 252, 65280][usize::from(width)] & (1 << primary) != 0;
+            for (i, item) in upload.enumerate() {
+                let index = if inverted && i >= 1_120 { i + 224 } else { i };
+                let bytes = fixture.get(index * 4..index * 4 + 4).ok_or("fixture")?;
+                let expected = [
+                    u16::from_le_bytes([bytes[0], bytes[1]]),
+                    u16::from_le_bytes([bytes[2], bytes[3]]),
+                ];
+                assert_eq!(
+                    [item.value, item.index],
+                    expected,
+                    "width {width}, primary {primary}, item {i}"
+                );
+            }
+        }
+    }
+    assert!(CoefficientUpload::new(5, 0).is_none());
+    assert!(CoefficientUpload::new(0, 16).is_none());
+    Ok(())
+}
+
+#[test]
+fn bank_geometry_matches_stock_enable_and_host_only_idle_capture() -> Result<(), String> {
+    let banks = Banks::new(0, 0).ok_or("band zero")?;
+    let changes = banks.enable(true);
+    assert_eq!(
+        changes.map(wireless_mt7925::ftm::engine::RegisterChange::address),
+        [0x8308_0004, 0x8308_0008, 0x830a_3050, 0x830a_3054]
+    );
+    assert_eq!(
+        changes.map(|change| change.apply(0)),
+        [0x2000_0002, 0x2000_0002, 0xc, 0xc]
+    );
+    assert_eq!(changes[2].apply(0xc0), 0xcc);
+    let disable = banks.enable(false);
+    assert_eq!(disable[2].apply(0xcc), 0xc0);
+    let other = Banks::new(1, 0).ok_or("logical bank one")?;
+    assert_eq!(other.indexed_ports(), banks.indexed_ports());
+    assert_eq!(other.enable(true)[0].address(), 0x8309_0004);
+    let second_phy = Banks::new(0, 1).ok_or("physical bank one")?;
+    assert_eq!(second_phy.enable(true)[0].address(), 0x8308_0004);
+    assert_eq!(second_phy.indexed_ports(), [0x831a_5e64, 0x831a_5e68]);
+    assert_eq!(second_phy.availability(), 0x831a_5e88);
+    assert_eq!(Banks::BUSY_STATUS, 0x830a_5e88);
+    assert_eq!(candidate_selector(0, 4), Some(0x8b));
+    assert_eq!(candidate_selector(1, 4), Some(0x12b));
+    assert_eq!(candidate_selector(3, 4), Some(0x26b));
+    assert_eq!(candidate_selector(15, 4), Some(0x9eb));
+    assert_eq!(candidate_selector(16, 0), None);
+    assert_eq!(candidate_selector(0, 5), None);
+    Ok(())
+}
+
+#[test]
+fn decode_captured_phy_input_before_stock_correction() -> Result<(), String> {
+    // First latched record of 2z2UN7; exact firmware fields were retained
+    // in the workspace before loading the coefficients.
+    let report = TimingInput {
+        flags: 0,
+        selector: 96,
+        code: 0,
+        metadata: 0x0340,
+        header: 0x0102,
+        address: [0; 6],
+        optional: None,
+        input_ticks: 0,
+        timing_metadata: 0,
+        trailing_metadata: [0; 4],
+    };
+    let phy = PhyTimingInput {
+        words: [
+            0x100a,
+            0x001c_0006,
+            0x5000_3408,
+            0x0003_8000,
+            0xaa098,
+            0x0604_0000,
+            0x2002_0c00,
+        ],
+        width_config: 0x8000_0000,
+    };
+    let input = EngineInput::decode(report, phy, 0, 0, 0x001f_945a, 0).ok_or("normal report")?;
+    assert_eq!(
+        (input.width, input.mode, input.request, input.primary),
+        (0, 0, 2, 0)
+    );
+    assert_eq!((input.groups, input.chains, input.paths), (1, 2, 2));
+    assert_eq!(input.noise_signal, 6);
+    assert_eq!(input.retained_gain, 0x001f_945a);
+    assert_eq!(input.filter_index(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn stage_configuration_matches_original_execution() -> Result<(), String> {
+    let fixture = include_bytes!("ftm/engine-stage.bin");
+    assert_eq!(fixture.len(), 128 * 23 * 4);
+    for record in fixture.as_chunks::<{ 23 * 4 }>().0 {
+        let mut words = [0_u32; 23];
+        for (word, bytes) in words.iter_mut().zip(record.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*bytes);
+        }
+        let prior: [u32; 16] = words[3..19].try_into().map_err(|_| "bank")?;
+        let algorithm = u8::try_from(words[1]).map_err(|_| "algorithm")?;
+        let stage = u8::try_from(words[2]).map_err(|_| "stage")?;
+        let actual = StageConfig::new(algorithm, stage, words[0], prior).ok_or("stage")?;
+        assert_eq!(
+            [
+                u32::from(actual.state),
+                u32::from(actual.stage),
+                actual.fft[0],
+                actual.fft[1]
+            ],
+            words[19..],
+            "algorithm {algorithm}, stage {stage}, initial {}",
+            words[0]
+        );
+    }
+    assert!(StageConfig::new(2, 0, 0, [0; 16]).is_none());
+    assert!(StageConfig::new(0, 16, 0, [0; 16]).is_none());
+    // Actual stock readback has extra high status bits; the write value
+    // must not assert those bits.
+    let first = StageConfig::new(0, 0, 0, [0; 16]).ok_or("first stage")?;
+    assert_eq!(first.state_word(0x0808_4000), 0x4080);
+    Ok(())
+}
