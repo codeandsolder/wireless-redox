@@ -225,7 +225,9 @@ fn retire(arena: &mut TestArena, installed: usize) -> Result<(), String> {
                     seen[i].push(offset);
                 }
             }
-            Operation::ConfigureReplay { .. } | Operation::ConfigureBlockAck { .. } => {
+            Operation::ConfigureReplay { .. }
+            | Operation::ConfigureBlockAck { .. }
+            | Operation::ObserveBlockAck { .. } => {
                 return Err("unexpected configuration".into());
             }
         }

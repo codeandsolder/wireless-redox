@@ -34,11 +34,11 @@ fn allocation(serial: u64, address: u64, bytes: u32, tid: Tid) -> Result<Allocat
     )
 }
 fn status(number: u16, kind: Kind, result: u8, flush: u32) -> Result<Status, Error> {
-    let mut bytes = [0; 12];
+    let mut bytes = [0; 104];
     let word = u32::from(number) | (321 << 16) | (u32::from(result) << 26);
     bytes[..4].copy_from_slice(&word.to_le_bytes());
     bytes[4..8].copy_from_slice(&1234u32.to_le_bytes());
-    bytes[8..].copy_from_slice(&flush.to_le_bytes());
+    bytes[8..12].copy_from_slice(&flush.to_le_bytes());
     Status::parse(kind.status_tag(), &bytes)
 }
 

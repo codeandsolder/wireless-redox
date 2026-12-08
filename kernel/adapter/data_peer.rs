@@ -603,7 +603,7 @@ impl Owner {
         }
         if matches!(
             completion.owner.operation(),
-            reo::Operation::ConfigureBlockAck { .. }
+            reo::Operation::ConfigureBlockAck { .. } | reo::Operation::ObserveBlockAck { .. }
         ) {
             return self.ba_complete(completion);
         }

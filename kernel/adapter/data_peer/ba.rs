@@ -25,6 +25,19 @@ impl From<Error> for Failure {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Request {
+    Configure(Option<Agreement>),
+    Observe,
+}
+
+/// Terminal hardware observation or a still-pending original command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Sample {
+    Wait,
+    Complete(core::result::Result<reo::Observation, reo::Outcome>),
+}
+
 pub(super) struct Pending {
     tid: Tid,
     ticket: Ticket,
@@ -71,7 +84,8 @@ impl Owner {
         match rx_ba::negotiate(request, caps, queue.agreement()).map_err(Failure::Rejected)? {
             Decision::Repeat(agreement) => Ok(Progress::Complete(Some(agreement))),
             Decision::Install(agreement) | Decision::Replace(agreement) => self
-                .stage_ba(runtime, tid, Some(agreement))
+                .stage_ba(runtime, tid, Request::Configure(Some(agreement)))
+                .map(Progress::Pending)
                 .map_err(Failure::Kernel),
         }
     }
@@ -91,15 +105,16 @@ impl Owner {
         if queue.agreement().is_none() {
             return Ok(Progress::Complete(None));
         }
-        self.stage_ba(runtime, tid, None)
+        self.stage_ba(runtime, tid, Request::Configure(None))
+            .map(Progress::Pending)
     }
 
     fn stage_ba<P: htc::Protocol>(
         &mut self,
         runtime: &Runtime<'_, P>,
         tid: Tid,
-        agreement: Option<Agreement>,
-    ) -> Result<Progress> {
+        request: Request,
+    ) -> Result<Ticket> {
         let queue = self
             .queues
             .as_deref_mut()
@@ -109,12 +124,18 @@ impl Owner {
         let ticket = runtime.radio.command(|command| {
             let ring = command.ring()?;
             ring.refresh().map_err(|_| EIO)?;
-            match ring.stage_block_ack(
-                queue,
-                agreement,
-                now_ms().saturating_mul(1_000_000),
-                |io, slot, bytes| io.write(slot, 0, bytes),
-            ) {
+            let now = now_ms().saturating_mul(1_000_000);
+            let staged = match request {
+                Request::Configure(agreement) => {
+                    ring.stage_block_ack(queue, agreement, now, |io, slot, bytes| {
+                        io.write(slot, 0, bytes)
+                    })
+                }
+                Request::Observe => {
+                    ring.stage_statistics(queue, now, |io, slot, bytes| io.write(slot, 0, bytes))
+                }
+            };
+            match staged {
                 Ok(ticket) => {
                     // Queue/ring ownership already retains the exact ticket.
                     ring.publish();
@@ -132,7 +153,7 @@ impl Owner {
             }
         })?;
         self.ba = Some(Pending { tid, ticket });
-        Ok(Progress::Pending(ticket))
+        Ok(ticket)
     }
 
     pub(super) fn ba_complete(&mut self, completion: &reo::Completion<Ticket>) -> Result {
@@ -147,6 +168,42 @@ impl Owner {
             .map_err(|_| EINVAL)
     }
 
+    /// Observe actual MPDU/BAR counters without closing receive admission.
+    /// The original pending slot prevents key changes and retirement until
+    /// the exact status is joined, just like BA configuration.
+    pub(crate) fn sample_ba<P: htc::Protocol>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        tid: Tid,
+    ) -> Result<Ticket> {
+        self.check_ba(runtime)?;
+        self.stage_ba(runtime, tid, Request::Observe)
+    }
+
+    /// Consume the exact terminal observation. A failed read does not
+    /// mutate the agreement, and a missing status still requires recovery.
+    pub(crate) fn finish_ba_sample<P: htc::Protocol>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        ticket: Ticket,
+    ) -> Result<Sample> {
+        self.check_boot(runtime)?;
+        let pending = self.ba.as_ref().ok_or(ENODEV)?;
+        if pending.ticket != ticket
+            || !matches!(ticket.operation(), reo::Operation::ObserveBlockAck { .. })
+        {
+            return Err(EINVAL);
+        }
+        let queues = self.queues.as_deref_mut().ok_or(ENODEV)?;
+        runtime.check_reo_deadline(queues, now_ms())?;
+        let queue = queues.queue_mut(pending.tid).ok_or(ENODEV)?;
+        let Some(result) = queue.finish_statistics(ticket).map_err(|_| EINVAL)? else {
+            return Ok(Sample::Wait);
+        };
+        self.ba = None;
+        Ok(Sample::Complete(result))
+    }
+
     /// A success response may be generated only from this acknowledged result.
     /// EAGAIN retains the original request; timeout requires boot fencing.
     pub(crate) fn finish_ba<P: htc::Protocol>(
@@ -156,7 +213,9 @@ impl Owner {
     ) -> Result<Progress> {
         self.check_boot(runtime)?;
         let pending = self.ba.as_ref().ok_or(ENODEV)?;
-        if pending.ticket != ticket {
+        if pending.ticket != ticket
+            || !matches!(ticket.operation(), reo::Operation::ConfigureBlockAck { .. })
+        {
             return Err(EINVAL);
         }
         let queues = self.queues.as_deref().ok_or(ENODEV)?;

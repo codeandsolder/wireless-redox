@@ -365,6 +365,33 @@ impl ApPeer {
         unsafe { self.physical.stop_ba(runtime, tid) }.map_err(Failure::Kernel)
     }
 
+    /// Sample the original receive agreement without interrupting traffic.
+    /// The returned ticket is joined by the normal REO completion dispatch.
+    pub(crate) fn sample_rx_ba<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+        &mut self,
+        ap: &Ap,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        tid: reo::Tid,
+    ) -> Outcome<reo::Ticket> {
+        self.check_live_port(ap, runtime, authority)?;
+        self.physical
+            .sample_ba(runtime, tid)
+            .map_err(Failure::Kernel)
+    }
+
+    /// Join the read-only sample while retaining the original peer even
+    /// during teardown. No absent/failed statistic is treated as idleness.
+    pub(crate) fn finish_rx_ba_sample<P: htc::Protocol>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        ticket: reo::Ticket,
+    ) -> Outcome<super::super::data_peer::ba::Sample> {
+        self.physical
+            .finish_ba_sample(runtime, ticket)
+            .map_err(Failure::Kernel)
+    }
+
     /// Finish an exact pending RX BA request after real REO status. Keep
     /// failures closed at the upper peer until the frontend retires it.
     pub(crate) fn finish_rx_ba<P: htc::Protocol>(

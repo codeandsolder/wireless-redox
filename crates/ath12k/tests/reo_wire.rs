@@ -467,3 +467,146 @@ fn test_ba_agreement() -> Result<wireless_mac80211::rx_ba::Agreement, TestError>
     };
     Ok(agreement)
 }
+
+#[test]
+fn live_ba_statistics_is_read_only_correlated_and_epoch_bound() -> Result<(), TestError> {
+    let serial = NonZeroU64::MIN;
+    let boot = BootIdentity {
+        device: serial,
+        generation: serial,
+    };
+    let allocation = Allocation::new(
+        AllocationId { boot, serial },
+        0x20000,
+        1536,
+        Peer::Link(2),
+        Tid::new(3).ok_or(TestError::Stage)?,
+    )?;
+    let agreement = test_ba_agreement()?;
+    let mut queue = Queue::new(allocation, ());
+    let backend = Backend::default();
+    let mut pending: [Option<Pending<Ticket>>; 4] = core::array::from_fn(|_| None);
+    let source = Source::new(Geometry::new(4, 48)?, backend.clone());
+    let mut ring = CommandRing::new(boot, &mut Some((source, pending.as_mut_slice())))?;
+    assert!(
+        ring.stage_statistics(&mut queue, 1_000_000, Backend::write)
+            .is_err()
+    );
+    ring.stage_block_ack(&mut queue, Some(agreement), 1_000_000, Backend::write)
+        .map_err(|_| TestError::Stage)?;
+    assert_eq!(ring.publish(), 1);
+    backend.consume_published();
+    assert_eq!(ring.refresh()?, 1);
+    let status = reo_wire::decode_status(&make_status(1, Kind::UpdateQueue, 0, 0))?;
+    queue.apply_completion(&ring.complete(boot, status)?, 2)?;
+    let (_, epoch) = queue.acknowledged_agreement().ok_or(TestError::Stage)?;
+
+    let sample = ring
+        .stage_statistics(&mut queue, 3_000_000, Backend::write)
+        .map_err(|_| TestError::Stage)?;
+    assert_eq!(queue.state(), State::Live);
+    assert_eq!(queue.acknowledged_agreement(), Some((agreement, epoch)));
+    assert_eq!(queue.pending(), Some((sample, 3)));
+    assert!(!queue.can_detach());
+    assert!(
+        ring.stage_block_ack(&mut queue, None, 4_000_000, Backend::write)
+            .is_err()
+    );
+    assert!(
+        ring.stage_statistics(&mut queue, 4_000_000, Backend::write)
+            .is_err()
+    );
+    let status = sample_status()?;
+    assert!(ring.complete(boot, status).is_err());
+    assert_eq!(ring.publish(), 1);
+    backend.consume_published();
+    assert_eq!(ring.refresh()?, 1);
+    assert_eq!(queue.finish_statistics(sample)?, None);
+    assert!(
+        ring.complete(
+            boot,
+            reo_wire::decode_status(&make_status(2, Kind::UpdateQueue, 0, 0))?
+        )
+        .is_err()
+    );
+    let completion = ring.complete(boot, status)?;
+    queue.apply_completion(&completion, 5)?;
+    assert!(queue.apply_completion(&completion, 5).is_err());
+    assert_eq!(queue.pending(), None);
+    assert!(!queue.can_detach());
+    let observation = queue
+        .finish_statistics(sample)?
+        .ok_or(TestError::Stage)?
+        .map_err(|_| TestError::Stage)?;
+    assert_eq!(observation.epoch, epoch);
+    check_observation(&observation);
+    assert!(queue.finish_statistics(sample).is_err());
+    assert!(queue.can_detach());
+    let failed = ring
+        .stage_statistics(&mut queue, 6_000_000, Backend::write)
+        .map_err(|_| TestError::Stage)?;
+    assert_eq!(ring.publish(), 1);
+    let status = reo_wire::decode_status(&make_status(3, Kind::QueueStats, 2, 0))?;
+    assert!(status.statistics().is_none());
+    queue.apply_completion(&ring.complete(boot, status)?, 7)?;
+    assert_eq!(queue.finish_statistics(failed)?, Some(Err(Outcome::Failed)));
+    assert_eq!(queue.acknowledged_agreement(), Some((agreement, epoch)));
+    assert!(queue.can_detach());
+    check_sample_command(&backend)?;
+    Ok(())
+}
+
+fn sample_status() -> Result<reo::Status, TestError> {
+    let mut wire = make_status(2, Kind::QueueStats, 0, 0);
+    // Independent offsets from packed wifi7/hal_desc.h, including the TLV.
+    for (offset, value) in [
+        (12, 0x1234),
+        (36, 0xffff_fffe),
+        (40, 0x4321),
+        (80, 0x75),
+        (84, 0xabcd_0000),
+        (88, 0xf000_0000),
+        (92, 0x1234_5678),
+        (96, 0x8765_4321),
+    ] {
+        wire[offset..offset + 4].copy_from_slice(&u32::to_le_bytes(value));
+    }
+    Ok(reo_wire::decode_status(&wire)?)
+}
+
+fn check_sample_command(backend: &Backend) -> Result<(), TestError> {
+    let state = backend.0.borrow();
+    let entry = &state.entries[1].1;
+    assert_eq!(
+        u32::from_le_bytes(*entry[..4].first_chunk::<4>().ok_or(TestError::Stage)?),
+        (281 << 1) | (40 << 10)
+    );
+    assert_eq!(
+        u32::from_le_bytes(*entry[16..20].first_chunk::<4>().ok_or(TestError::Stage)?),
+        0
+    );
+    Ok(())
+}
+
+fn check_observation(observation: &reo::Observation) {
+    assert_eq!(
+        (
+            observation.submitted_ns,
+            observation.completed_ms,
+            observation.device_timestamp
+        ),
+        (3_000_000, 5, 0x1234)
+    );
+    assert_eq!(
+        observation.statistics,
+        reo::Statistics {
+            last_enqueue: 0xffff_fffe,
+            last_dequeue: 0x4321,
+            mpdus: 0x1234_5678,
+            msdus: 0x8765_4321,
+            bars: 0xf0,
+            duplicates: 0xabcd,
+            buffered_mpdus: 0x75,
+        }
+    );
+}

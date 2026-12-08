@@ -115,6 +115,56 @@ pub enum Outcome {
     ResourceBlocked,
 }
 
+/// Read-only activity counters from the Wi-Fi 7 queue statistics status.
+///
+/// Times are raw device clock ticks; no host clock conversion is implied.
+/// The BAR counter is eight bits and must not be used as an unbounded total.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Statistics {
+    /// Last MPDU arrival timestamp.
+    pub last_enqueue: u32,
+    /// Last MPDU forwarding timestamp (not evidence of a new reception).
+    pub last_dequeue: u32,
+    /// Number of processed MPDUs.
+    pub mpdus: u32,
+    /// Number of processed MSDUs.
+    pub msdus: u32,
+    /// Number of received BAR frames, modulo the hardware field width.
+    pub bars: u8,
+    /// Number of detected duplicates.
+    pub duplicates: u16,
+    /// Number of MPDUs currently held in the queue.
+    pub buffered_mpdus: u8,
+}
+
+impl Statistics {
+    fn parse(payload: &[u8]) -> Result<Self, Error> {
+        let read = |offset: usize| {
+            let word = payload
+                .get(offset..offset + 4)
+                .and_then(|bytes| bytes.first_chunk::<4>())
+                .ok_or(Error::TruncatedStatus)?;
+            Ok::<_, Error>(u32::from_le_bytes(*word))
+        };
+        // Full packed wifi7/hal_desc.h hal_reo_get_queue_stats_status.
+        if payload.len() < 104 {
+            return Err(Error::TruncatedStatus);
+        }
+        let info1 = read(72)?.to_le_bytes();
+        let info2 = read(76)?.to_le_bytes();
+        let info3 = read(80)?.to_le_bytes();
+        Ok(Self {
+            last_enqueue: read(28)?,
+            last_dequeue: read(32)?,
+            mpdus: read(84)?,
+            msdus: read(88)?,
+            bars: info3[3],
+            duplicates: u16::from_le_bytes([info2[2], info2[3]]),
+            buffered_mpdus: info1[0] & 0x7f,
+        })
+    }
+}
+
 /// A status decoded from the payload of a Wi-Fi 7 HAL status TLV.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Status {
@@ -123,6 +173,7 @@ pub struct Status {
     outcome: Outcome,
     execution_us: u16,
     timestamp: u32,
+    statistics: Option<Statistics>,
 }
 
 impl Status {
@@ -155,12 +206,19 @@ impl Status {
                 outcome = Outcome::Failed;
             }
         }
+        let statistics = if kind == Kind::QueueStats {
+            let stats = Statistics::parse(payload)?;
+            (outcome == Outcome::Success).then_some(stats)
+        } else {
+            None
+        };
         Ok(Self {
             number,
             kind,
             outcome,
             execution_us,
             timestamp: u32::from_le_bytes([s0, s1, s2, s3]),
+            statistics,
         })
     }
 
@@ -186,6 +244,12 @@ impl Status {
     #[must_use = "the execution time excludes command queueing delay"]
     pub const fn execution_us(self) -> u16 {
         self.execution_us
+    }
+
+    /// A successful queue statistics response, never a failed command.
+    #[must_use]
+    pub const fn statistics(self) -> Option<Statistics> {
+        self.statistics
     }
 
     /// Raw hardware completion timestamp.
@@ -671,6 +735,12 @@ pub enum Operation {
         /// Negotiated agreement, or reset to the non-BA `QoS` window.
         agreement: Option<Agreement>,
     },
+    /// Read the original active agreement's hardware counters without
+    /// resetting them or pausing receive admission.
+    ObserveBlockAck {
+        /// Exact live queue address.
+        address: u64,
+    },
     /// Delete the queue descriptor.
     Delete {
         /// DMA base address of the queue to delete.
@@ -698,6 +768,7 @@ impl Operation {
                 Kind::UpdateQueue
             }
             Self::Flush { .. } => Kind::FlushCache,
+            Self::ObserveBlockAck { .. } => Kind::QueueStats,
         }
     }
 }
@@ -765,6 +836,35 @@ pub struct AgreementEpoch {
     attempt: NonZeroU64,
 }
 
+/// A statistics response tied to the exact acknowledged agreement and
+/// original hardware command. Host and device times remain distinct.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Observation {
+    /// Original agreement epoch.
+    pub epoch: AgreementEpoch,
+    /// Host submission timestamp (nanoseconds).
+    pub submitted_ns: u64,
+    /// Host completion dispatch timestamp (milliseconds).
+    pub completed_ms: u64,
+    /// Raw REO completion timestamp.
+    pub device_timestamp: u32,
+    /// Queue activity counters, from successful hardware status only.
+    pub statistics: Statistics,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Sampling {
+    Pending {
+        ticket: Ticket,
+        since_ms: u64,
+        epoch: AgreementEpoch,
+    },
+    Complete {
+        ticket: Ticket,
+        result: Result<Observation, Outcome>,
+    },
+}
+
 /// One mapping owner.
 ///
 /// The resource is deliberately not dropped if this
@@ -777,6 +877,7 @@ pub struct Queue<T> {
     owner: ManuallyDrop<T>,
     state: State,
     agreement: Option<(Agreement, NonZeroU64)>,
+    sampling: Option<Sampling>,
     attempt: u64,
 }
 
@@ -797,6 +898,7 @@ impl<T> Queue<T> {
             owner: ManuallyDrop::new(owner),
             state: State::Live,
             agreement: None,
+            sampling: None,
             attempt: 0,
         }
     }
@@ -813,6 +915,32 @@ impl<T> Queue<T> {
         self.state
     }
 
+    /// Outstanding exact command and host submission time, including
+    /// a non-mutating statistics read on an otherwise live queue.
+    #[must_use]
+    pub const fn pending(&self) -> Option<(Ticket, u64)> {
+        if let State::InFlight { ticket, since_ms } = self.state {
+            return Some((ticket, since_ms));
+        }
+        match self.sampling {
+            Some(Sampling::Pending {
+                ticket, since_ms, ..
+            }) => Some((ticket, since_ms)),
+            _ => None,
+        }
+    }
+
+    /// The original queue may be detached only after the statistics reader
+    /// and any other command owner have joined.
+    #[must_use]
+    pub const fn can_detach(&self) -> bool {
+        self.sampling.is_none()
+            && matches!(
+                self.state,
+                State::Live | State::ReplayFaulted | State::BlockAckFaulted
+            )
+    }
+
     /// Detach the live lookup reference, then retain the owner for deletion.
     /// The callback must compare the allocation identity, clear only the
     /// matching reference, and order the DMA update/cache clear. A replaced
@@ -826,10 +954,7 @@ impl<T> Queue<T> {
         now_ms: u64,
         unlink: impl FnOnce(Allocation) -> Result<(), E>,
     ) -> Result<(), QueueStageError<E>> {
-        if !matches!(
-            self.state,
-            State::Live | State::ReplayFaulted | State::BlockAckFaulted
-        ) {
+        if !self.can_detach() {
             return Err(QueueStageError::State(Error::WrongState));
         }
         unlink(self.allocation).map_err(QueueStageError::Submit)?;
@@ -883,7 +1008,7 @@ impl<T> Queue<T> {
         now_ms: u64,
         submit: impl FnOnce(Ticket) -> Result<(), E>,
     ) -> Result<Ticket, QueueStageError<E>> {
-        if self.state != State::Live {
+        if self.state != State::Live || self.sampling.is_some() {
             return Err(QueueStageError::State(Error::WrongState));
         }
         self.stage_operation(
@@ -944,7 +1069,7 @@ impl<T> Queue<T> {
         let max = self
             .max_ba_window()
             .ok_or(QueueStageError::State(Error::InvalidAllocation))?;
-        if self.state != State::Live {
+        if self.state != State::Live || self.sampling.is_some() {
             return Err(QueueStageError::State(Error::WrongState));
         }
         if agreement.is_some_and(|a| a.tid().get() != self.allocation.tid.get() || a.window() > max)
@@ -961,23 +1086,83 @@ impl<T> Queue<T> {
         )
     }
 
+    /// Stage a read-only sample while the acknowledged BA remains usable.
+    /// No statistics reset, second command namespace or fake receive event.
+    ///
+    /// # Errors
+    /// No active agreement, busy observation or failed command submission.
+    pub fn stage_statistics<E>(
+        &mut self,
+        now_ms: u64,
+        submit: impl FnOnce(Ticket) -> Result<(), E>,
+    ) -> Result<Ticket, QueueStageError<E>> {
+        let (_, epoch) = self
+            .acknowledged_agreement()
+            .ok_or(QueueStageError::State(Error::WrongState))?;
+        if self.sampling.is_some() {
+            return Err(QueueStageError::State(Error::WrongState));
+        }
+        let ticket = self
+            .next_ticket(Operation::ObserveBlockAck {
+                address: self.allocation.address,
+            })
+            .map_err(QueueStageError::State)?;
+        submit(ticket).map_err(QueueStageError::Submit)?;
+        self.sampling = Some(Sampling::Pending {
+            ticket,
+            since_ms: now_ms,
+            epoch,
+        });
+        Ok(ticket)
+    }
+
+    /// Transfer the exact terminal observation (or explicit failure).
+    /// None means the original hardware command is still outstanding.
+    ///
+    /// # Errors
+    /// A different or retired ticket cannot consume this sample.
+    pub fn finish_statistics(
+        &mut self,
+        ticket: Ticket,
+    ) -> Result<Option<Result<Observation, Outcome>>, Error> {
+        match self.sampling {
+            Some(Sampling::Pending {
+                ticket: current, ..
+            }) if current == ticket => Ok(None),
+            Some(Sampling::Complete {
+                ticket: current,
+                result,
+            }) if current == ticket => {
+                self.sampling = None;
+                Ok(Some(result))
+            }
+            _ => Err(Error::WrongTicket),
+        }
+    }
+
+    fn next_ticket(&mut self, operation: Operation) -> Result<Ticket, Error> {
+        let attempt = self
+            .attempt
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::AttemptExhausted)?;
+        self.attempt = attempt.get();
+        Ok(Ticket {
+            id: self.allocation.id,
+            attempt,
+            operation,
+        })
+    }
+
     fn stage_operation<E>(
         &mut self,
         operation: Operation,
         now_ms: u64,
         submit: impl FnOnce(Ticket) -> Result<(), E>,
     ) -> Result<Ticket, QueueStageError<E>> {
-        let attempt = self
-            .attempt
-            .checked_add(1)
-            .and_then(NonZeroU64::new)
-            .ok_or(QueueStageError::State(Error::AttemptExhausted))?;
-        let ticket = Ticket {
-            id: self.allocation.id,
-            attempt,
-            operation,
-        };
-        self.attempt = attempt.get();
+        let ticket = self
+            .next_ticket(operation)
+            .map_err(QueueStageError::State)?;
         if let Err(error) = submit(ticket) {
             if !matches!(
                 operation,
@@ -997,6 +1182,7 @@ impl<T> Queue<T> {
     const fn retry(&mut self, operation: Operation, now_ms: u64) {
         let not_before_ms = now_ms.saturating_add(RETRY_MS);
         self.state = match operation {
+            Operation::ObserveBlockAck { .. } => self.state,
             Operation::ConfigureReplay { .. } => State::ReplayFaulted,
             Operation::ConfigureBlockAck { .. } => State::BlockAckFaulted,
             Operation::Delete { .. } => State::DeletePending { not_before_ms },
@@ -1031,6 +1217,7 @@ impl<T> Queue<T> {
             return Ok(());
         }
         self.state = match ticket.operation {
+            Operation::ObserveBlockAck { .. } => return Err(Error::WrongTicket),
             Operation::ConfigureReplay { .. } => State::Live,
             Operation::ConfigureBlockAck { agreement, .. } => {
                 self.agreement = agreement.map(|agreement| (agreement, ticket.attempt));
@@ -1092,6 +1279,7 @@ pub type QueueSubmitError<E> = QueueStageError<StageError<DescriptorError<E>, Ti
 enum Configuration {
     Replay(Replay),
     BlockAck(Option<Agreement>),
+    Statistics,
 }
 
 impl<B: SourceIo, S: PendingStorage<Ticket>> CommandRing<B, Ticket, S> {
@@ -1150,6 +1338,20 @@ impl<B: SourceIo, S: PendingStorage<Ticket>> CommandRing<B, Ticket, S> {
         self.stage_configuration(queue, Configuration::BlockAck(agreement), now_ns, write)
     }
 
+    /// Read the exact live BA queue's counters through the same status
+    /// correlation ring. This does not reset statistics or alter REO state.
+    ///
+    /// # Errors
+    /// Wrong boot, inactive queue, unavailable command slot or failed write.
+    pub fn stage_statistics<T, E>(
+        &mut self,
+        queue: &mut Queue<T>,
+        now_ns: u64,
+        write: impl FnOnce(&mut B, Slot, &[u8; crate::reo_wire::COMMAND_BYTES]) -> Result<(), E>,
+    ) -> Result<Ticket, QueueSubmitError<E>> {
+        self.stage_configuration(queue, Configuration::Statistics, now_ns, write)
+    }
+
     fn stage_configuration<T, E>(
         &mut self,
         queue: &mut Queue<T>,
@@ -1172,6 +1374,7 @@ impl<B: SourceIo, S: PendingStorage<Ticket>> CommandRing<B, Ticket, S> {
             .map(|_| ())
         };
         match configuration {
+            Configuration::Statistics => queue.stage_statistics(now_ns / 1_000_000, submit),
             Configuration::Replay(replay) => queue.stage_replay(replay, now_ns / 1_000_000, submit),
             Configuration::BlockAck(agreement) => {
                 queue.stage_block_ack(agreement, now_ns / 1_000_000, submit)
@@ -1193,6 +1396,35 @@ impl<T> Queue<T> {
     ) -> Result<(), Error> {
         if completion.status.kind() != completion.owner.operation.kind() {
             return Err(Error::WrongTicket);
+        }
+        if matches!(
+            completion.owner.operation,
+            Operation::ObserveBlockAck { .. }
+        ) {
+            let Some(Sampling::Pending { ticket, epoch, .. }) = self.sampling else {
+                return Err(Error::WrongTicket);
+            };
+            if ticket != completion.owner
+                || self.acknowledged_agreement().map(|(_, current)| current) != Some(epoch)
+            {
+                return Err(Error::WrongTicket);
+            }
+            let result = if completion.status.outcome() == Outcome::Success {
+                Ok(Observation {
+                    epoch,
+                    submitted_ns: completion.submitted_ns,
+                    completed_ms: now_ms,
+                    device_timestamp: completion.status.timestamp(),
+                    statistics: completion
+                        .status
+                        .statistics()
+                        .ok_or(Error::TruncatedStatus)?,
+                })
+            } else {
+                Err(completion.status.outcome())
+            };
+            self.sampling = Some(Sampling::Complete { ticket, result });
+            return Ok(());
         }
         self.complete(completion.owner, completion.status.outcome(), now_ms)
     }

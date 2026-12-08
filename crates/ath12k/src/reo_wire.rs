@@ -77,6 +77,7 @@ impl Command {
                     return Err(Error::StatusRequired);
                 }
                 match operation {
+                    Operation::ObserveBlockAck { address } => (281, 40, address, 0, 0, 0),
                     Operation::ConfigureReplay { address, replay } => {
                         let enable = u32::from(replay == Replay::Enable48);
                         // PN check, PN size, sequence valid, PN valid and PN.
