@@ -359,6 +359,12 @@ impl BandProfile {
         }))
     }
 
+    /// The physical band represented by this profile.
+    #[must_use = "use the original band identity"]
+    pub const fn band(&self) -> Band {
+        self.band
+    }
+
     /// The original firmware capabilities projected for a supported data
     /// role, using the reference ath12k HE/EHT role restrictions. Monitor
     /// has no association capability record; the caller separately gates
@@ -412,12 +418,6 @@ impl BandProfile {
             _ => return None,
         }
         Some((he, eht))
-    }
-
-    /// The physical band represented by this profile.
-    #[must_use = "use the original band identity"]
-    pub const fn band(&self) -> Band {
-        self.band
     }
 
     /// Original physical channel table, restricted to the selected PHY's
