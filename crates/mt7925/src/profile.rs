@@ -614,24 +614,9 @@ impl Profile {
     /// overlapping/touching 20 MHz intervals merge, gaps remain gaps.
     /// No wider operating channel is authorized by this projection.
     pub fn spectral_ranges(self) -> impl Iterator<Item = (u32, u32)> {
-        let mut centers = self
-            .bands()
-            .flat_map(BandProfile::channels)
-            .filter_map(Channel::frequency_khz)
-            .peekable();
-        core::iter::from_fn(move || {
-            let first = centers.next()?;
-            let low = first - 10_000;
-            let mut high = first + 10_000;
-            while let Some(&next) = centers.peek() {
-                if next - 10_000 > high {
-                    break;
-                }
-                high = high.max(next + 10_000);
-                let _ = centers.next();
-            }
-            Some((low, high))
-        })
+        wireless_ieee80211::channel::spectral_ranges_20mhz(
+            self.bands().flat_map(BandProfile::channels),
+        )
     }
 }
 
