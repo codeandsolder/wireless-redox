@@ -18,11 +18,15 @@ use wireless_cfg80211::{
 };
 use wireless_mac80211::{
     ap::{lifecycle::LinkIdentity, port::Port, power_save::Station},
-    runtime::tx::queues::{LINK_QUEUES, LinkQueues},
+    runtime::tx::{
+        key::KeyStorage,
+        queues::{LINK_QUEUES, LinkQueues},
+    },
     rx_security::{Keys, Scope},
 };
 
-type Peer<M> = mac::ap::Peer<Keys<M>>;
+pub(crate) type Pairwise<M> = KeyStorage<KBox<Keys<M>>>;
+type Peer<M> = mac::ap::Peer<Pairwise<M>>;
 type Routes = wireless_core::Arena<Option<mac::Route<mac::ApSource>>>;
 type Queues = LinkQueues<Routes, mac::ApSource>;
 
@@ -49,18 +53,23 @@ impl<M> Owner<M> {
     ) -> DResult<KBox<Self>> {
         let slot = KBox::new_uninit(GFP_KERNEL)
             .map_err(|error| dispatch::Error::platform(Error::from(error).to_errno()))?;
-        let keys = Keys::new(
-            Scope::Pairwise {
-                peer: spec.lifetime,
-            },
-            false,
-        );
+        let keys = Self::allocate_keys(spec.lifetime)?;
         let peer = radio.register_ap(ap, spec, keys).map_err(mac_error)?;
         Ok(slot.write(Self {
             peer: Some(peer),
             queues: None,
             stats,
         }))
+    }
+
+    #[inline(never)]
+    fn allocate_keys(lifetime: core::num::NonZeroU64) -> DResult<Pairwise<M>> {
+        let slot = KBox::new_uninit(GFP_KERNEL)
+            .map_err(|error| dispatch::Error::platform(Error::from(error).to_errno()))?;
+        Ok(KeyStorage::new(slot.write(Keys::new(
+            Scope::Pairwise { peer: lifetime },
+            false,
+        ))))
     }
 
     pub(crate) fn peer(&self) -> DResult<&Peer<M>> {
@@ -70,7 +79,7 @@ impl<M> Owner<M> {
     /// The original key table, including its material and replay authority.
     /// Do not lease or mutate it independently of the real control gate.
     pub(crate) fn keys_mut(&mut self) -> DResult<&mut Keys<M>> {
-        Ok(self.peer.as_mut().ok_or(dispatch::Error::STALE)?.keys_mut())
+        Ok(&mut **self.peer.as_mut().ok_or(dispatch::Error::STALE)?.keys_mut())
     }
 
     pub(crate) fn select_key(&mut self, index: Option<u8>) -> DResult<()> {
@@ -137,7 +146,7 @@ impl<M> Owner<M> {
         vdev: data_vdev::Binding,
         physical: &'a data_peer::Owner,
         raw_sequence: Option<RawSequence>,
-    ) -> DResult<ApLink<'a, Keys<M>, C, T>> {
+    ) -> DResult<ApLink<'a, Pairwise<M>, C, T>> {
         let peer = self.peer()?;
         let queues = self.queues()?;
         let identity = binding.native();
@@ -206,7 +215,7 @@ impl<M> Owner<M> {
         &mut self,
         radio: &mut wireless_core::Radio<HostSkb>,
         statuses: &status::Queue,
-    ) -> DResult<Keys<M>> {
+    ) -> DResult<KBox<Keys<M>>> {
         let peer = self.peer.as_ref().ok_or(dispatch::Error::STALE)?;
         if statuses.owns_peer(peer.owner()) {
             return Err(dispatch::Error::BUSY);
@@ -216,6 +225,6 @@ impl<M> Owner<M> {
         }
         let keys = radio.retire_ap(&mut self.peer).map_err(mac_error)?;
         self.queues = None;
-        Ok(keys)
+        Ok(keys.into_storage())
     }
 }

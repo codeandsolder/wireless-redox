@@ -457,3 +457,45 @@ fn scheduler_cannot_borrow_a_foreign_controlled_port() -> Test {
     drop(skb);
     Ok(())
 }
+
+#[test]
+fn allocated_ap_key_authority_retains_the_original_table_through_retirement() -> Test {
+    use wireless_mac80211::runtime::tx::key::{KeyAuthority, KeyStorage};
+    let (mut ap, _) = ap()?;
+    let association = check(ap.associate(check(Aid::new(1))?))?;
+    let mut radio = radio()?;
+    let lifetime = nz(88)?;
+    let table = Box::new(Keys::new(Scope::Pairwise { peer: lifetime }, false));
+    let address = core::ptr::from_ref(table.as_ref());
+    let mut peer = check(radio.register_ap(
+        &ap,
+        Spec {
+            association,
+            lifetime,
+            address: ADDRESS,
+            policy: PORT,
+            sequences: [SequenceSource::Device; 16],
+        },
+        KeyStorage::new(table),
+    ))?;
+    assert_eq!(core::ptr::from_ref(&**peer.keys()), address);
+    let mut material = Some([7u8; 16]);
+    let Install::Program(operation) =
+        check(
+            peer.keys_mut()
+                .stage(0, Algorithm::Ccmp128, None, &mut material, &mut None),
+        )?
+    else {
+        return Err("missing original key operation".into());
+    };
+    assert!(!KeyAuthority::available(peer.keys()));
+    check(peer.keys_mut().finish_install(operation, Outcome::Accepted))?;
+    let epoch = KeyAuthority::epoch(peer.keys(), 0).ok_or("missing epoch")?;
+    check(peer.select_key(Some(0)))?;
+    assert_eq!(peer.selected_key(), Some(epoch));
+    check(radio.close_ap(&mut peer))?;
+    let table = check(radio.retire_ap(&mut Some(peer)))?.into_storage();
+    assert_eq!(core::ptr::from_ref(table.as_ref()), address);
+    assert_eq!(table.epoch(0), Some(epoch));
+    Ok(())
+}

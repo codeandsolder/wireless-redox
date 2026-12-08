@@ -79,7 +79,7 @@ type Profile = wireless_cfg80211::inventory::Profile<'static>;
 type Policy = wireless_cfg80211::regulatory::Policy<'static>;
 type Authorities<'a, 'i, 'r> = wave::Authorities<'a, 'i, 'r, Profile, Policy>;
 type StationKeys = wireless_mac80211::rx_security::Keys<[u8; 16]>;
-type ApKeys = wireless_mac80211::rx_security::Keys<super::crypto::Key>;
+type ApKeys = wave::ap_owner::Pairwise<super::crypto::Key>;
 type Link<'a> = wave::Link<'a, StationKeys, ApKeys, KBox<wireless_cfg80211::regulatory::Grant>, ()>;
 type Staged = wave::Staged<WaveProtocol>;
 #[used]
@@ -601,4 +601,4 @@ static AP_RETIRE: fn(
     &mut ApOwner,
     &mut wireless_core::Radio<HostSkb>,
     &wave::status::Queue,
-) -> DResult<ApKeys> = ApOwner::retire;
+) -> DResult<KBox<wireless_mac80211::rx_security::Keys<super::crypto::Key>>> = ApOwner::retire;

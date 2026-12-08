@@ -51,6 +51,70 @@ impl<M> KeyAuthority for Keys<M> {
     }
 }
 
+/// Retain the actual key authority in caller-owned stable storage.
+/// Kernel callers need not move a full replay/crypto table through a
+/// bounded-stack registration or retirement. Every query is delegated to
+/// the original owner, not to an independently mutable epoch cache.
+#[derive(Debug)]
+pub struct KeyStorage<S>(S);
+
+impl<S> KeyStorage<S> {
+    /// Wrap the original allocated authority.
+    #[must_use = "retain the original key allocation"]
+    pub const fn new(storage: S) -> Self {
+        Self(storage)
+    }
+
+    /// Return the original allocation unchanged at retirement.
+    #[must_use = "retire the original key material"]
+    pub fn into_storage(self) -> S {
+        self.0
+    }
+}
+
+impl<S: core::ops::Deref> core::ops::Deref for KeyStorage<S> {
+    type Target = S::Target;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<S: core::ops::DerefMut> core::ops::DerefMut for KeyStorage<S> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<S: core::ops::Deref> KeyAuthority for KeyStorage<S>
+where
+    S::Target: KeyAuthority,
+{
+    fn scope(&self) -> Scope {
+        self.0.scope()
+    }
+
+    fn available(&self) -> bool {
+        self.0.available()
+    }
+
+    fn software_tx(&self) -> bool {
+        self.0.software_tx()
+    }
+
+    fn receive_only(&self) -> bool {
+        self.0.receive_only()
+    }
+
+    fn epoch(&self, index: u8) -> Option<KeyEpoch> {
+        self.0.epoch(index)
+    }
+
+    fn proof_current(&self, proof: &Proof) -> bool {
+        self.0.proof_current(proof)
+    }
+}
+
 /// Compact projection of the native hardware-owned pairwise table.
 /// No key bytes, replay floors, PN counters or independently generated
 /// key incarnations. It cannot grant TX while the real owner is leased.
