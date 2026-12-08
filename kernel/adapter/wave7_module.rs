@@ -8,7 +8,7 @@ use kernel::{driver, platform, prelude::*, sync::Arc};
 use wireless_ath12k::{
     platform_group::Binding,
     platform_lifecycle::DevicesDrained,
-    radio_profile::{BandProfile, BootBands},
+    radio_profile::{BandProfile, BootBands, Wave7Rf},
     transport::BootIdentity,
 };
 use wireless_cfg80211::{
@@ -27,6 +27,10 @@ use super::{
     production_core::{self, Core, DeviceRegistration, Execute, Registration, native_wiphy},
     streaming::DeviceRef,
 };
+
+unsafe extern "C" {
+    fn wireless_redox_wave7_board_id(device: *mut c_void, board_id: *mut u32) -> c_int;
+}
 
 struct Hardware {
     binding: Binding,
@@ -59,6 +63,17 @@ impl Hardware {
             return Err(EINVAL);
         }
         let parent = hif.parent()?;
+        let mut board_id = 0;
+        // SAFETY: parent retains the original device and the output is a
+        // writable u32; the helper only reads its immutable DT properties.
+        let board_id = match kernel::error::to_result(unsafe {
+            wireless_redox_wave7_board_id(parent.raw().cast(), &mut board_id)
+        }) {
+            Ok(()) => Some(board_id),
+            Err(ENOENT) => None,
+            Err(error) => return Err(error),
+        };
+        let rf = Wave7Rf::from_board(binding.chip, board_id).map_err(|_| EINVAL)?;
         // Obtain the acknowledged firmware identity under its original
         // HIF lock. Never register Linux objects while holding that lock.
         let (mac, bands) = hif.with_runtime(|runtime| {
@@ -79,7 +94,7 @@ impl Hardware {
             {
                 return Err(EINVAL);
             }
-            let bands = BootBands::new(&caps, allow_eht).map_err(|_| EINVAL)?;
+            let bands = BootBands::new(&caps, allow_eht, &[rf.band()]).map_err(|_| EINVAL)?;
             let mac = ready.mac();
             if bands.radio() != ready.radio() || mac == [0; 6] || mac[0] & 1 != 0 {
                 return Err(EINVAL);

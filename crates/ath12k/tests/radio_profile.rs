@@ -194,9 +194,10 @@ fn monitor_tuning_selects_actual_generation_and_clamps_firmware_power() -> Resul
 fn boot_inventory_is_atomic_ordered_and_bound_to_physical_radio() -> Result<(), String> {
     use core::num::NonZeroU64;
     use wireless_ath12k::radio_profile::BootBands;
+    const ALL: [Band; 3] = [Band::Ghz2, Band::Ghz5, Band::Ghz6];
 
     let caps = inventory(0, true)?;
-    let bands = check(BootBands::new(&caps, true))?;
+    let bands = check(BootBands::new(&caps, true, &ALL))?;
     assert_eq!(bands.radio().boot, caps.boot);
     assert_eq!(bands.radio().firmware_pdev, 42);
     assert_eq!(
@@ -207,7 +208,7 @@ fn boot_inventory_is_atomic_ordered_and_bound_to_physical_radio() -> Result<(), 
 
     let mut next = caps;
     next.boot.generation = NonZeroU64::new(caps.boot.generation.get() + 1).ok_or("generation")?;
-    let restricted = check(BootBands::new(&next, false))?;
+    let restricted = check(BootBands::new(&next, false, &ALL))?;
     assert_ne!(bands.radio(), restricted.radio());
     assert!(restricted.bands().all(|band| band.eht.is_none()));
     assert_eq!(
@@ -222,7 +223,35 @@ fn boot_inventory_is_atomic_ordered_and_bound_to_physical_radio() -> Result<(), 
     );
 
     let missing = inventory(3, true)?;
-    assert_eq!(BootBands::new(&missing, true), Err(Error::MissingEht));
-    assert!(BootBands::new(&missing, false).is_ok());
+    assert_eq!(BootBands::new(&missing, true, &ALL), Err(Error::MissingEht));
+    assert!(BootBands::new(&missing, false, &ALL).is_ok());
+    Ok(())
+}
+
+#[test]
+fn wave7_projects_only_the_wired_front_end() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        radio_profile::{BootBands, Wave7Rf},
+    };
+    let caps = inventory(0, true)?;
+    for (chip, id, expected) in [
+        (Chip::Ipq5332, None, Band::Ghz2),
+        (Chip::Qcn6432, Some(0x53), Band::Ghz5),
+        (Chip::Qcn6432, Some(0x91), Band::Ghz6),
+    ] {
+        let rf = check(Wave7Rf::from_board(chip, id))?;
+        let bands = check(BootBands::new(&caps, true, &[rf.band()]))?;
+        assert_eq!(
+            bands.bands().map(BandProfile::band).collect::<Vec<_>>(),
+            [expected]
+        );
+        assert!(bands.band(expected).is_some());
+        assert_eq!(bands.radio().boot, caps.boot);
+    }
+    for id in [None, Some(0), Some(0xff), Some(u32::MAX), Some(0x9153)] {
+        assert_eq!(Wave7Rf::from_board(Chip::Qcn6432, id), Err(Error::Board));
+    }
+    assert_eq!(BootBands::new(&caps, true, &[]), Err(Error::Geometry));
     Ok(())
 }
