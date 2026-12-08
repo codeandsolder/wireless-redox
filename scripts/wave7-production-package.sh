@@ -28,6 +28,15 @@ apk_list() {
     ' "$2"
 }
 
+# Read the resolved OpenWrt package inventory, not a second version formula.
+inventory_field() {
+    awk -v name="$1" -v key="$2:" '
+        /^Package: / { active=($2==name) }
+        active && $1==key { print $2; n++ }
+        END { if(n!=1) exit 1 }
+    ' "$3"
+}
+
 reject_match() {
     if rg -q "$1" "$2"; then
         fail "unexpected matching content in $2: $1"
@@ -234,18 +243,10 @@ main() (
     test "$(apk_field arch "$work/metadata")" = "$arch"
     test "$(apk_field license "$work/metadata")" = GPL-2.0-only
     version=$(apk_field version "$work/metadata")
-    expected=$(awk -v name="$package_name" '
-        /^Package: / { active=($2==name) }
-        active && /^Version: / { print $2; n++ }
-        END { if(n!=1) exit 1 }
-    ' "$inventory")
+    expected=$(inventory_field "$package_name" Version "$inventory")
     expected=${expected//<LINUX_VERSION>/$release}
     test "$version" = "$expected" || fail 'APK version differs from resolved package inventory'
-    expected_archive=$(awk -v name="$package_name" '
-        /^Package: / { active=($2==name) }
-        active && /^Source: / { print $2; n++ }
-        END { if(n!=1) exit 1 }
-    ' "$inventory")
+    expected_archive=$(inventory_field "$package_name" Source "$inventory")
     test "$expected_archive" = "${archive##*/}"
     size=$(apk_field installed-size "$work/metadata")
     [[ "$size" =~ ^[1-9][0-9]*$ ]]
@@ -315,7 +316,10 @@ main() (
     "$apk" adbdump "$dfs_apk" > "$work/dfs.metadata"
     test "$(apk_field name "$work/dfs.metadata")" = wireless-dfs-store
     dfs_version=$(apk_field version "$work/dfs.metadata")
-    [[ "$version" == "$release."* && "$dfs_version" == "${version#"$release."}" ]] ||
+    test "$dfs_version" = "$(inventory_field wireless-dfs-store Version "$inventory")" ||
+        fail 'DFS APK version differs from resolved package inventory'
+    # Packaging-only releases may advance independently; source must agree.
+    [[ "${version%-r*}" == "$release.${dfs_version%-r*}" ]] ||
         fail 'DFS daemon source version differs from kernel package'
     test "$(apk_field arch "$work/dfs.metadata")" = "$arch"
     installed_pkg "wireless-dfs-store=$dfs_version" || fail 'DFS daemon version absent from image'
