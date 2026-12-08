@@ -762,7 +762,7 @@ native_stage() (
 # must hold the Wyse hardware lease. This action never selects or reboots.
 install_staged() (
     local stage="$root/stage" remote_root=/home/jan/build/wireless-redox/wyse-preflight
-    local token_name module_hash
+    local token_name module_hash boot_entries_hash
     [[ -s $root/native-vm.sha256 && -s $stage/bundle.sha256 ]] || die "No qualified stage bundle"
     sha256sum -c "$root/native-image.sha256"
     sha256sum -c "$root/native-objtool.sha256"
@@ -770,6 +770,16 @@ install_staged() (
     stage_identity "$root" "$stage"
     target_snapshot > "$root/install-before.txt"
     cmp "$stage/stock-snapshot.txt" "$root/install-before.txt"
+    # JSON interpretation belongs to the controller, not the physical target.
+    # Bind the privileged transaction to these exact observed boot entries.
+    wyse > "$root/install-boot-entries.json" <<'REMOTE'
+set -eu
+bootctl list --json=short
+REMOTE
+    jq -e 'map(select(.isDefault or .isSelected)) |
+        length == 1 and .[0].id=="wifi7-lab.conf" and .[0].isDefault and .[0].isSelected' \
+        "$root/install-boot-entries.json" >/dev/null
+    boot_entries_hash=$(sha256sum "$root/install-boot-entries.json" | cut -d ' ' -f1)
     token_name=$(wyse <<'REMOTE'
 set -eu
 root=/home/jan/build/wireless-redox/wyse-preflight
@@ -791,7 +801,7 @@ REMOTE
         ssh -o BatchMode=yes -o ConnectTimeout=5 acer \
             "ssh -o BatchMode=yes -o ConnectTimeout=5 wyse-eth 'tar -xf - -C $remote_root/$token_name'"
     module_hash=$(sha256sum "$stage/lib/modules/$native_release/updates/wireless_production_test.ko" | cut -d ' ' -f1)
-    wyse "$token_name" "$stock_release" "$native_release" "$module_hash" <<'REMOTE' 2>&1 | tee "$root/install.log"
+    wyse "$token_name" "$stock_release" "$native_release" "$module_hash" "$boot_entries_hash" <<'REMOTE' 2>&1 | tee "$root/install.log"
 set -euo pipefail
 stage="/home/jan/build/wireless-redox/wyse-preflight/$1"
 stock=$2
@@ -802,7 +812,7 @@ expected_module=$4
 test "$(sha256sum "$stage/lib/modules/$release/updates/wireless_production_test.ko" | cut -d ' ' -f1)" = "$expected_module"
 # Privileged changes are confined to the exact candidate release. Stock
 # input hashes and boot identity must match immediately before installation.
-sudo -n bash -s -- "$stage" "$stock" "$release" <<'ROOT'
+sudo -n bash -s -- "$stage" "$stock" "$release" "$5" <<'ROOT'
 set -euo pipefail
 export LC_ALL=C
 stage=$1
@@ -815,8 +825,21 @@ test "$(lsblk -dnro UUID "$(findmnt -no SOURCE /)")" = "$(sed -n 's/^root_uuid=/
 test "$(lsblk -dnro PARTUUID "$(findmnt -no SOURCE /boot)")" = "$(sed -n 's/^boot_partuuid=//p' "$stage/stock-snapshot.txt")"
 stock_hashes() { rg '^[0-9a-f]{64}  /' "$stage/stock-snapshot.txt" | sha256sum -c -; }
 stock_hashes
-bootctl list --json=short | jq -e 'map(select(.isDefault or .isSelected)) |
-    length == 1 and .[0].id=="wifi7-lab.conf" and .[0].isDefault and .[0].isSelected' >/dev/null
+test "$(bootctl list --json=short | sha256sum | cut -d ' ' -f1)" = "$4"
+# Neither the persistent choice nor any one-shot/selected/failure choice
+# may change during installation. Capture both presence and contents.
+loader_choices() {
+    local name path
+    for name in LoaderEntryDefault LoaderEntryOneShot LoaderEntrySelected LoaderEntrySysFail; do
+        path="/sys/firmware/efi/efivars/$name-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+        if test -e "$path"; then
+            sha256sum "$path"
+        else
+            printf 'absent %s\n' "$name"
+        fi
+    done
+}
+choices_before=$(loader_choices)
 modules="/usr/lib/modules/$release"
 image="/boot/vmlinuz-$release"
 initrd="/boot/initramfs-$release.img"
@@ -865,12 +888,9 @@ cmp "$initrd" "$stage/candidate-initramfs.img"
 install -m 0644 "$stage/wireless-redox-wyse.conf" "$entry"
 cmp "$entry" "$stage/wireless-redox-wyse.conf"
 stock_hashes
-bootctl list --json=short | jq -e --arg linux "/vmlinuz-$release" --arg initrd "/initramfs-$release.img" '
-    (map(select(.isDefault or .isSelected)) | length == 1 and
-        .[0].id=="wifi7-lab.conf" and .[0].isDefault and .[0].isSelected) and
-    (map(select(.id=="wireless-redox-wyse.conf")) | length == 1 and
-        .[0].linux==$linux and .[0].initrd==[$initrd] and
-        (.[0].isDefault|not) and (.[0].isSelected|not))' >/dev/null
+test "$(loader_choices)" = "$choices_before"
+# The controller independently validates the resulting structured entry
+# list before permitting any future boot. No selector is written here.
 sync
 committed=true
 printf 'WYSE DISTINCT CANDIDATE INSTALL PASS (stock remains selected/default)\n'
