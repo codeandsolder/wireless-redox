@@ -8,6 +8,7 @@
 use core::num::NonZeroU32;
 
 pub mod observation;
+pub mod wbm;
 
 use crate::{
     qmi_target::DeviceMemory,

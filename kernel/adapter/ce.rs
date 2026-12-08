@@ -856,6 +856,20 @@ impl Mapping {
         Ok(observed)
     }
 
+    /// Sample firmware-owned WBM MLO rings through the original mapping.
+    pub(super) fn observe_wbm(&self) -> Result<dp_hw::wbm::Observation> {
+        self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::wbm::Observation::read(self.boot, |register| self.read_register(register))
+                .map_err(|error| match error {
+                    dp_hw::observation::Error::Read(srng_hw::ReadError::Access(error)) => error,
+                    dp_hw::observation::Error::Read(srng_hw::ReadError::Unavailable(_)) => EIO,
+                    dp_hw::observation::Error::Geometry(_) => EINVAL,
+                })?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
     /// Powered host-side halt, with original firmware OFF and host joins
     /// established by the recovery caller. Never an allocation-release proof.
     pub(super) fn halt_ce_after_off(&self, session: &mut ce_hw::halt::Session) -> Result {
