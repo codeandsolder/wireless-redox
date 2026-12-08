@@ -282,7 +282,7 @@ DMA fence. Do not access AP-inaccessible raw register blocks.
 Build using the actual target's prepared kernel wrapper:
 
 ```sh
-scripts/physical-wireless/wave7-fence-capture.sh build \
+scripts/physical-wireless/wave7-fence-capture.sh build gcc \
     "$new_build_dir" "$exact_kernel_make_wrapper" -j4
 ```
 
