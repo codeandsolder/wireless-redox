@@ -8,7 +8,14 @@ use wireless_cfg80211::{
         self,
         replies::{self, Capability, Frequency, RolePhy},
     },
+    inventory::capability::Role,
+    nl80211::uapi as u,
     runtime::production::WiphyReport,
+};
+
+use wireless_ieee80211::{
+    channel::Band,
+    phy::capability::{Eht, He, Ht, Vht},
 };
 
 /// Small owned capability bytes. Exact native HE/EHT/legacy fields fit
@@ -42,7 +49,7 @@ impl OwnedCapability {
     }
 }
 
-pub(super) fn add(caps: &mut KVVec<OwnedCapability>, kind: u16, bytes: &[u8]) -> Result {
+fn add(caps: &mut KVVec<OwnedCapability>, kind: u16, bytes: &[u8]) -> Result {
     caps.push(OwnedCapability::new(kind, bytes)?, GFP_KERNEL)?;
     Ok(())
 }
@@ -58,6 +65,81 @@ pub(super) struct BandData {
     pub(super) rates: KVVec<replies::Rate>,
     pub(super) legacy: KVVec<OwnedCapability>,
     pub(super) roles: KVVec<RoleData>,
+}
+
+/// Encode the common legacy PHY capability attributes from the actual wire fields.
+#[inline(never)]
+pub(super) fn legacy(ht: Option<Ht>, vht: Option<Vht>) -> Result<KVVec<OwnedCapability>> {
+    let mut caps = KVVec::new();
+    if let Some(ht) = ht {
+        add(&mut caps, u::NL80211_BAND_ATTR_HT_MCS_SET, &ht.mcs)?;
+        add(
+            &mut caps,
+            u::NL80211_BAND_ATTR_HT_CAPA,
+            &ht.cap.to_ne_bytes(),
+        )?;
+        add(
+            &mut caps,
+            u::NL80211_BAND_ATTR_HT_AMPDU_FACTOR,
+            &[ht.factor],
+        )?;
+        add(
+            &mut caps,
+            u::NL80211_BAND_ATTR_HT_AMPDU_DENSITY,
+            &[ht.density],
+        )?;
+    }
+    if let Some(vht) = vht {
+        add(&mut caps, u::NL80211_BAND_ATTR_VHT_MCS_SET, &vht.mcs)?;
+        add(
+            &mut caps,
+            u::NL80211_BAND_ATTR_VHT_CAPA,
+            &vht.cap.to_ne_bytes(),
+        )?;
+    }
+    Ok(caps)
+}
+
+impl RoleData {
+    /// Encode the already-qualified role-specific PHY inventory. No hardware
+    /// feature or role is inferred by the shared serializer.
+    #[inline(never)]
+    pub(super) fn new(role: Role, band: Band, he: &He, eht: Option<&Eht>) -> Result<Self> {
+        let mut caps = KVVec::new();
+        add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_HE_CAP_MAC, &he.mac)?;
+        add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_HE_CAP_PHY, &he.phy)?;
+        add(
+            &mut caps,
+            u::NL80211_BAND_IFTYPE_ATTR_HE_CAP_MCS_SET,
+            &he.mcs,
+        )?;
+        add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_HE_CAP_PPE, &he.ppe)?;
+        if let Some(eht) = eht {
+            add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_EHT_CAP_MAC, &eht.mac)?;
+            add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_EHT_CAP_PHY, &eht.phy)?;
+            add(
+                &mut caps,
+                u::NL80211_BAND_IFTYPE_ATTR_EHT_CAP_MCS_SET,
+                eht.mcs_bytes(he, matches!(role, Role::Ap | Role::P2pGo)),
+            )?;
+            add(
+                &mut caps,
+                u::NL80211_BAND_IFTYPE_ATTR_EHT_CAP_PPE,
+                eht.ppe_bytes().ok_or(EINVAL)?,
+            )?;
+        }
+        if band == Band::Ghz6 {
+            add(
+                &mut caps,
+                u::NL80211_BAND_IFTYPE_ATTR_HE_6GHZ_CAPA,
+                &he.six_ghz,
+            )?;
+        }
+        Ok(Self {
+            roles: role.bit(),
+            caps,
+        })
+    }
 }
 
 /// Immutable capability storage, allocated before wiphy publication.

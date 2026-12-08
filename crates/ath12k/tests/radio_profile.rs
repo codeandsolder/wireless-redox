@@ -302,14 +302,9 @@ fn discovery_projects_role_specific_phy_without_changing_original() -> Result<()
     assert_eq!(sta_eht.phy[7] & 0x7e, 0);
     assert_eq!(mesh_eht.mac[0] & 1, 0);
     assert_eq!(mesh_eht.phy[3] & 0xd4, 0);
-    assert_eq!(ap_eht.mcs_bytes(&ap, Role::Ap).len(), 9);
-    assert_eq!(sta_eht.mcs_bytes(&sta, Role::Station).len(), 9);
-    assert!(
-        sta_eht
-            .ppe_bytes()
-            .map_err(|e| format!("{e:?}"))?
-            .is_empty()
-    );
+    assert_eq!(ap_eht.mcs_bytes(&ap, true).len(), 9);
+    assert_eq!(sta_eht.mcs_bytes(&sta, false).len(), 9);
+    assert_eq!(sta_eht.ppe_bytes().ok_or("PPE")?, []);
     assert!(profile.role_phy(Role::Monitor).is_none());
     assert_eq!(profile, original);
     Ok(())
@@ -330,13 +325,13 @@ fn eht_wire_extents_exclude_padding_and_preserve_packed_thresholds() -> Result<(
     let profile = check(BandProfile::new(&caps, Band::Ghz2, true))?.ok_or("2 GHz")?;
     let (ap, eht) = profile.role_phy(Role::Ap).ok_or("AP")?;
     let eht = eht.ok_or("EHT")?;
-    assert_eq!(eht.mcs_bytes(&ap, Role::Ap).len(), 3);
-    assert_eq!(eht.mcs_bytes(&ap, Role::Station).len(), 4);
-    let ppe = check(eht.ppe_bytes())?;
+    assert_eq!(eht.mcs_bytes(&ap, true).len(), 3);
+    assert_eq!(eht.mcs_bytes(&ap, false).len(), 4);
+    let ppe = eht.ppe_bytes().ok_or("PPE")?;
     assert_eq!(ppe.len(), 5); // ceil((9 + 2 * 2 * 6) / 8)
     assert_eq!(ppe[0], 0x51);
     let mut invalid = eht;
     invalid.ppe[..2].copy_from_slice(&0x01ffu16.to_le_bytes());
-    assert_eq!(invalid.ppe_bytes(), Err(Error::Ppe));
+    assert_eq!(invalid.ppe_bytes(), None);
     Ok(())
 }

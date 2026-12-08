@@ -247,33 +247,7 @@ fn prepare_band(profile: &BandProfile, roles: u16) -> Result<report::BandData> {
             GFP_KERNEL,
         )?;
     }
-    let mut legacy = KVVec::new();
-    if let Some(ht) = profile.ht {
-        report::add(&mut legacy, u::NL80211_BAND_ATTR_HT_MCS_SET, &ht.mcs)?;
-        report::add(
-            &mut legacy,
-            u::NL80211_BAND_ATTR_HT_CAPA,
-            &ht.cap.to_ne_bytes(),
-        )?;
-        report::add(
-            &mut legacy,
-            u::NL80211_BAND_ATTR_HT_AMPDU_FACTOR,
-            &[ht.factor],
-        )?;
-        report::add(
-            &mut legacy,
-            u::NL80211_BAND_ATTR_HT_AMPDU_DENSITY,
-            &[ht.density],
-        )?;
-    }
-    if let Some(vht) = profile.vht {
-        report::add(&mut legacy, u::NL80211_BAND_ATTR_VHT_MCS_SET, &vht.mcs)?;
-        report::add(
-            &mut legacy,
-            u::NL80211_BAND_ATTR_VHT_CAPA,
-            &vht.cap.to_ne_bytes(),
-        )?;
-    }
+    let legacy = report::legacy(profile.ht, profile.vht)?;
     let mut role_data = KVVec::new();
     for role in [Role::Station, Role::Ap, Role::Mesh] {
         if roles & role.bit() != 0
@@ -296,40 +270,12 @@ fn prepare_role(profile: &BandProfile, role: Role) -> Result<Option<report::Role
     let Some((he, eht)) = profile.role_phy(role) else {
         return Ok(None);
     };
-    let mut caps = KVVec::new();
-    report::add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_HE_CAP_MAC, &he.mac)?;
-    report::add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_HE_CAP_PHY, &he.phy)?;
-    report::add(
-        &mut caps,
-        u::NL80211_BAND_IFTYPE_ATTR_HE_CAP_MCS_SET,
-        &he.mcs,
-    )?;
-    report::add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_HE_CAP_PPE, &he.ppe)?;
-    if let Some(eht) = eht {
-        report::add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_EHT_CAP_MAC, &eht.mac)?;
-        report::add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_EHT_CAP_PHY, &eht.phy)?;
-        report::add(
-            &mut caps,
-            u::NL80211_BAND_IFTYPE_ATTR_EHT_CAP_MCS_SET,
-            eht.mcs_bytes(&he, role),
-        )?;
-        report::add(
-            &mut caps,
-            u::NL80211_BAND_IFTYPE_ATTR_EHT_CAP_PPE,
-            eht.ppe_bytes().map_err(|_| EINVAL)?,
-        )?;
-    }
-    if profile.band() == wireless_ieee80211::channel::Band::Ghz6 {
-        report::add(
-            &mut caps,
-            u::NL80211_BAND_IFTYPE_ATTR_HE_6GHZ_CAPA,
-            &he.six_ghz,
-        )?;
-    }
-    Ok(Some(report::RoleData {
-        roles: role.bit(),
-        caps,
-    }))
+    Ok(Some(report::RoleData::new(
+        role,
+        profile.band(),
+        &he,
+        eht.as_ref(),
+    )?))
 }
 
 impl ProfileSource for Published {
