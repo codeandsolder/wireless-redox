@@ -4,11 +4,15 @@
 # Only normal stock driver remove/probe and volatile wifi state are changed.
 # The separate capture module exposes GCC observations, never raw MMIO.
 set -eu
-[ "$#" = 4 ]
+[ "$#" = 6 ]
 module=$1
 expected_boot=$2
 expected_sha=$3
 ssid=$4
+ce_module=$5
+ce_sha=$6
+ce_capture=/sys/kernel/debug/wireless_wave7_stock_ce/samples
+ce_loaded=0
 driver=/sys/bus/platform/drivers/ath12k_wifi7_ahb
 capture=/sys/kernel/debug/wireless_wave7_fence
 trace_root=/sys/kernel/tracing
@@ -82,6 +86,7 @@ cleanup() {
         echo 0 > "$trace/events/enable"
     fi
     if [ -d "$trace" ]; then rmdir "$trace" || rc=1; fi
+    if [ "$ce_loaded" = 1 ]; then rmmod wireless_wave7_stock_ce || rc=1; fi
     if [ "$loaded" = 1 ]; then rmmod wireless_wave7_fence_capture || rc=1; fi
     [ "$(boot_id)" = "$expected_boot" ] || rc=1
     exit "$rc"
@@ -93,7 +98,9 @@ cleanup() {
 [ "$(boot_id)" = "$expected_boot" ] || die "unexpected boot"
 [ "$(uname -r)" = 6.18.64 ] || die "unexpected stock kernel"
 [ "$(sha256sum "$module" | awk '{print $1}')" = "$expected_sha" ] || die "candidate hash mismatch"
-[ ! -d /sys/module/wireless_wave7_fence_capture ] || die "observer already loaded"
+[ "$(sha256sum "$ce_module" | awk '{print $1}')" = "$ce_sha" ] || die "CE module hash mismatch"
+[ "$(sha256sum "/lib/modules/$(uname -r)/ath12k.ko" | awk '{print $1}')" = 0305f554c045bdb7df6caf0fd8e978744bc719617d4966b7caeb6c0bf9313d30 ] || die "stock core changed"
+[ ! -d /sys/module/wireless_wave7_fence_capture ] && [ ! -d /sys/module/wireless_wave7_stock_ce ] || die "observer already loaded"
 running || die "both stock devices and remoteprocs must be running"
 [ "$(iw dev | awk '/^[[:space:]]*Interface / {print $2}')" = "$ap" ] || die "not the isolated test AP"
 [ "$(iw dev "$ap" info | awk '/^[[:space:]]*ssid / {print $2}')" = "$ssid" ] || die "unexpected AP SSID"
@@ -105,6 +112,9 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 insmod "$module"
 loaded=1
+insmod "$ce_module"
+ce_loaded=1
+[ -r "$ce_capture" ] || die "missing CE observation endpoint"
 [ ! -e "$capture/pcie" ] && [ ! -e "$capture/bridge" ] || die "raw access exposed"
 
 # Private trace instance; do not touch global tracing or other instances.
@@ -145,6 +155,10 @@ snapshot group-unbound
 for p in /sys/class/remoteproc/*; do
     [ "$(cat "$p/state")" = offline ] || die "remoteproc not offline after stock removal"
 done
+printf '\n=== CE shutdown observations ===\n'
+cat "$ce_capture"
+rmmod wireless_wave7_stock_ce
+ce_loaded=0
 marker restore-start
 restore || die "stock restoration failed"
 changed=0
