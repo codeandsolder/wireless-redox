@@ -520,6 +520,10 @@ impl production_rx::Observer for Callbacks {
 enum NoScan {}
 // SAFETY: no value can be constructed; no scan callback can be installed.
 unsafe impl scan_service::Qualification<Native> for NoScan {
+    fn retirement_layout(&self) -> wireless_mt7925::scan::retirement::Layout {
+        match *self {}
+    }
+
     fn requests(
         &mut self,
         _: wireless_ieee80211::channel::Channel,
