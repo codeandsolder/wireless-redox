@@ -849,3 +849,50 @@ No fresh external token required. Wave7 lease released.
 Receipt wave7-fence-354-20261208-persistent-approval/{approval.txt,reboot.log}
 in the usual Asus physical-qualification directory. This is a restored
 lab-platform qualification, not evidence of physical DMA drain.
+
+### 2026-12-08 04:35 CET — physical CE ownership boundary
+
+The exact loaded stock ath12k core (SHA256
+0305f554c045bdb7df6caf0fd8e978744bc719617d4966b7caeb6c0bf9313d30)
+has ftrace arguments. The qualification observer retains the original
+two platform devices and core module, verifies their driver data, HIF
+read callbacks and fixed CE mapping geometry, and observes only the
+exact core_stop callsites for QMI OFF and HIF stop. No independent MMIO
+mapping. Actual live kernel FIT/export-table preflight is required.
+The PREL32 verifier now resolves actual kernel export tables jointly
+with visible live addresses; out-of-table byte lookalikes cannot cause
+a false duplicate, and an exported data symbol absent from kallsyms is
+checked through the real table rather than invented live evidence.
+
+Two completed exclusive stock cycles: receipts
+wave7-fence-354-20261208-stock-ce-cycle (cycle SHA256
+24596735f0136e24ea51b951c0e8ac5454f17c8d2eee577205bdc56cc58601c7)
+and wave7-fence-354-20261208-stock-ce-ring-cycle (SHA256
+544afa3fba113151a2b84740bdaf9ba306d0ac7722f94153426fa1f2d712a778).
+Both use boot a0a58c7e-3367-47f1-b2ce-6817babc4ff1, with all original
+bindings, remoteprocs and AP configuration restored. The first cycle
+has 12,942 trace events, zero drops/overruns.
+
+Every source/destination halt control on both chips is zero before
+WLAN OFF. After the void stock QMI OFF function returns, source
+controls on CE1/2/5/6/8/9 read 0x0c; destination controls on
+CE0/3/4/6/8 read 0x03. Both samples have all 12 engines. This is
+direct physical corroboration of the firmware halt request/ack bits.
+The additional capture measures three SRNG MISC words (enable bit 6)
+and base-MSB/geometry words per engine. CE7/10/11 have zero geometry
+and disabled rings throughout. CE6/8 have all three rings disabled
+after OFF, with both halt acknowledgements. CE0/3/4 retain enabled
+host source rings and CE1/2/5/9 retain enabled host destination and
+status rings, with their own halt controls still zero. Firmware OFF
+has halted/disabled its own sides only, not the whole CE engine.
+There is no proof of posted-write drainage from this observation.
+
+Checkpoint 24e2ec28c730f0e69de21afb51367a1c82b297f4 includes the
+expanded read-only observer. The #355 powered stage checkpoint
+d09c1adbf7168fe50786a1d21c52cccb32a33fb1 adds a mandatory pre-stop
+halt_powered_dma operation after all callback joins. A native powered
+CE operation must retain the original mapping/epoch, explicitly halt
+host-owned sides, reject any still-running target-owned side, and
+must not construct the final group Quiesced proof. The actual native
+WLFW worker does not yet invoke firmware_boot::prepare_stop; merely
+closing/joining its callback worker is not WLAN OFF.
