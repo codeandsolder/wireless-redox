@@ -133,7 +133,7 @@ pub struct StationWme {
 }
 
 /// Station mutation arguments.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Peer<'a> {
     /// Peer MAC; absent on delete means all peers.
     pub address: Option<[u8; 6]>,

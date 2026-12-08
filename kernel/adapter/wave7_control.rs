@@ -232,7 +232,7 @@ impl Ap {
             return Err(Failure::State(ApError::Busy));
         }
         checked_beacon(request.beacon)?;
-        let port_policy = PortPolicy {
+        let mut port_policy = PortPolicy {
             ethertype: request.crypto.port.ethertype,
             clear_control: request.crypto.port.no_encrypt,
             protected_data: request.crypto.requires_protection(),
@@ -257,6 +257,8 @@ impl Ap {
             },
         )
         .map_err(Failure::State)?;
+        let security = intent.security();
+        port_policy.protected_data |= security.privacy || security.rsn || security.wpa;
         use wireless_ieee80211::security::rsn::ManagementProtection;
         match (request.crypto.mfp, intent.management_protection()) {
             (0, _) | (1, ManagementProtection::Required) | (2, ManagementProtection::Capable) => (),
@@ -325,7 +327,7 @@ impl Ap {
         let frame = beacon.template(Some(current)).map_err(Failure::Dispatch)?;
         let scratch = scratch(
             intent
-                .validate(self.target(), self.provision.address(), frame)
+                .validate_update(self.target(), self.provision.address(), current, frame)
                 .map_err(Failure::State)?,
         )?;
         let template = template(frame)?;
@@ -593,17 +595,47 @@ impl ApPeer {
         runtime: &Runtime<'_, P>,
         authority: &mut Authority<'_, '_, '_, I, R>,
         pool: &mut wireless_core::ApPackets<B>,
-        parameters: wireless_ath12k::wmi_assoc::Association<'_>,
+        request: wireless_cfg80211::dispatch::operations::Peer<'_>,
         policy: wireless_mac80211::ap::power_save::StationPolicy,
-        delivery: wireless_mac80211::ap::AccessCategories,
-        max_service: wireless_mac80211::ap::power_save::MaxService,
     ) -> Outcome<()> {
         self.check(ap)?;
-        ap.data_grant(runtime, authority)?;
         if self.closing || self.association.is_some() {
             return Err(Failure::State(ApError::Busy));
         }
-        let pmf = parameters.flags.basic & wireless_ath12k::wmi_assoc::Flags::PMF != 0;
+        let grant = ap.data_grant(runtime, authority)?;
+        let start = runtime
+            .controller
+            .vdev_started(self.target)
+            .map_err(Failure::Prepare)?
+            .ok_or(Failure::State(ApError::Stale))?;
+        let caps = runtime
+            .controller
+            .phy_capabilities()
+            .map_err(Failure::Prepare)?
+            .ok_or(Failure::Kernel(ENODEV))?;
+        let radio = wireless_ath12k::radio_profile::BandProfile::new(
+            &caps,
+            grant.request.channel.primary().band,
+            start.channel.mode >= 24,
+        )
+        .map_err(|_| Failure::Kernel(EINVAL))?
+        .ok_or(Failure::Kernel(ENODEV))?;
+        let security = ap.intent.ok_or(Failure::State(ApError::Stale))?.security();
+        let parameters = wireless_ath12k::wmi_assoc::ap::negotiate(
+            wireless_ath12k::wmi_peer::Target {
+                vif: self.target,
+                address: self.address,
+            },
+            wireless_ath12k::wmi_assoc::ap::Context {
+                radio: &radio,
+                start,
+                pairwise_handshake: security.rsn || security.wpa,
+                group_handshake: security.wpa,
+            },
+            request,
+        )
+        .map_err(|_| Failure::Kernel(EINVAL))?;
+        let pmf = parameters.parameters().flags.basic & wireless_ath12k::wmi_assoc::Flags::PMF != 0;
         if !ap
             .intent
             .ok_or(Failure::State(ApError::Stale))?
@@ -613,21 +645,18 @@ impl ApPeer {
             return Err(Failure::State(ApError::Template));
         }
         let aid = wireless_mac80211::ap::Aid::new(
-            u16::try_from(parameters.aid).map_err(|_| Failure::Kernel(EINVAL))?,
+            u16::try_from(parameters.parameters().aid).map_err(|_| Failure::Kernel(EINVAL))?,
         )
         .map_err(invalid)?;
-        let parameters = KBox::new(
-            wireless_ath12k::wmi_assoc::SingleAssociation::new(
-                wireless_ath12k::wmi_peer::Target {
-                    vif: self.target,
-                    address: self.address,
-                },
-                parameters,
-            )
-            .map_err(|_| Failure::Kernel(EINVAL))?,
-            GFP_KERNEL,
-        )
-        .map_err(|error| Failure::Kernel(error.into()))?;
+        let parameters =
+            KBox::new(parameters, GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))?;
+        let (delivery, max_service) = match request.wme {
+            Some(wme) => (wme.delivery, wme.max_service),
+            None => (
+                wireless_mac80211::ap::AccessCategories::new(0).map_err(invalid)?,
+                wireless_mac80211::ap::power_save::MaxService::Unlimited,
+            ),
+        };
         let port_policy = ap.port_policy.ok_or(Failure::State(ApError::Stale))?;
         let association = ap.shared.associate(aid).map_err(invalid)?;
         let port = match Port::new(
