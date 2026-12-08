@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Read-only FTM diagnostics recovered from the MT7925 August 2026 image.
+//! FTM diagnostics and raw timing reports recovered from the MT7925 August 2026 image.
 //!
 //! The RAM snapshot is an internal firmware format. The NAN completion
 //! decoder is a separate, firmware-produced unified MCU event. Neither
 //! qualifies a host ranging request, session identity, or RF activation.
 //! See docs/qualification/features/219-mt7925-mcu.md and
 //! docs/qualification/features/219-mt7925-implementation.md and
-//! docs/qualification/features/219-mt7925-selector.md for provenance.
+//! docs/qualification/features/219-mt7925-selector.md and
+//! docs/qualification/features/219-mt7925-tmr-route.md for provenance.
 
 use wireless_ieee80211::{
     element::ElementId,
     ranging::{ErrorField, ErrorKind, Ftm, TICK_PS, TIMESTAMP_BITS},
+    scatter::Span,
 };
 use wireless_mac80211::{
     clock_correlation::Class,
@@ -20,7 +22,11 @@ use wireless_mac80211::{
     telemetry::Stamp,
 };
 
-use crate::{session::Event, tlv};
+use crate::{
+    rx::{self, PacketKind},
+    session::Event,
+    tlv,
+};
 
 /// Unified NAN event containing the recovered FTM completion tag.
 pub const NAN_EVENT_ID: u8 = 0x56;
@@ -750,5 +756,62 @@ impl TimingInput {
             timing_metadata: word(bytes, 0x1c),
             trailing_metadata: array(bytes, 0x24),
         })
+    }
+}
+
+/// Invalid raw hardware timing report, as distinct from the MCU event envelope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TimingReportError {
+    /// The fixed timing-input prefix is incomplete.
+    Truncated,
+    /// The receive descriptor does not identify a hardware timing report.
+    PacketType,
+    /// The descriptor byte count does not equal the complete logical packet extent.
+    Length,
+}
+
+/// Validated raw type-4 RX_TMR packet, with the original borrowed wire bytes.
+///
+/// Two real host captures establish a 48-byte record; only its first 40
+/// bytes have a recovered layout. Preserve all remaining bytes rather than
+/// assigning unqualified meanings or treating them as a second timestamp.
+/// A valid packet does not establish a ranging session or calibrated pair.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimingReport<'a> {
+    input: TimingInput,
+    raw: Span<'a>,
+}
+
+impl<'a> TimingReport<'a> {
+    /// Validate the complete logical packet extent and decode its known prefix.
+    ///
+    /// # Errors
+    /// Truncated prefix, wrong receive packet type, or inconsistent byte count.
+    pub fn parse(raw: Span<'a>) -> Result<Self, TimingReportError> {
+        let header = raw.read::<4>(0).map_err(|_| TimingReportError::Truncated)?;
+        if rx::classify(u32::from_le_bytes(header)) != PacketKind::TimingReport {
+            return Err(TimingReportError::PacketType);
+        }
+        let length = usize::from(u16::from_le_bytes([header[0], header[1]]));
+        if length != raw.len() {
+            return Err(TimingReportError::Length);
+        }
+        let prefix = raw
+            .read::<{ TimingInput::PREFIX_LEN }>(0)
+            .map_err(|_| TimingReportError::Truncated)?;
+        let input = TimingInput::decode(&prefix).map_err(|_| TimingReportError::Truncated)?;
+        Ok(Self { input, raw })
+    }
+
+    /// Recovered timing input, prior to correction and session attribution.
+    #[must_use = "retain the original report selector and timing metadata"]
+    pub const fn input(self) -> TimingInput {
+        self.input
+    }
+
+    /// Original packet, including the still opaque trailing bytes.
+    #[must_use = "preserve the complete hardware record"]
+    pub const fn raw(self) -> Span<'a> {
+        self.raw
     }
 }

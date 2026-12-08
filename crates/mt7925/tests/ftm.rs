@@ -765,3 +765,76 @@ fn captured_ftm_descriptors_preserve_rx_vector_and_followup_identity() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn captured_host_timing_reports_preserve_complete_extent_and_input() -> Result<(), String> {
+    use wireless_ieee80211::scatter::Span;
+    use wireless_mt7925::ftm::TimingReport;
+
+    // Real host RX_TMR packets captured on Wyse under #373. See the
+    // capture IDs and original byte strings in the qualification document.
+    let first = [
+        0x30, 0x00, 0x00, 0x27, 0xf5, 0x05, 0x40, 0x03, 0x02, 0x01, 0x10, 0x04, 0x08, 0x5b, 0xc0,
+        0x06, 0xd6, 0x35, 0x2e, 0x2e, 0x2e, 0x40, 0x0e, 0x01, 0x00, 0x00, 0x1a, 0x10, 0x01, 0x06,
+        0x13, 0x41, 0x7b, 0x96, 0xff, 0xff, 0xd0, 0xd9, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x0c, 0x00,
+        0x00, 0x00, 0x00,
+    ];
+    let second = [
+        0x30, 0x00, 0x00, 0x27, 0xd6, 0x05, 0x40, 0x03, 0x02, 0x01, 0x64, 0x06, 0x08, 0x5b, 0x30,
+        0x06, 0xd6, 0x35, 0x2e, 0x2e, 0xc2, 0x6a, 0x0e, 0x01, 0x00, 0x00, 0x1a, 0x10, 0x01, 0x06,
+        0x13, 0x41, 0x85, 0x97, 0xff, 0xff, 0xd4, 0xde, 0x00, 0x00, 0x00, 0x00, 0x10, 0x0e, 0x00,
+        0x00, 0x00, 0x00,
+    ];
+    for (bytes, selector, optional, ticks, metadata) in [
+        (first, 245, 0x06c0, 0x010e_402e, [0xd0, 0xd9, 0, 0]),
+        (second, 214, 0x0630, 0x010e_6ac2, [0xd4, 0xde, 0, 0]),
+    ] {
+        for split in 0..=bytes.len() {
+            let slices = [&bytes[..split], &[][..], &bytes[split..]];
+            let raw = Span::new(&slices).map_err(|e| format!("{e:?}"))?;
+            let report = TimingReport::parse(raw).map_err(|e| format!("{e:?}"))?;
+            let input = report.input();
+            assert_eq!(report.raw(), Span::linear(&bytes));
+            assert_eq!(input.flags, 0x2700);
+            assert_eq!(input.selector, selector);
+            assert_eq!(input.code, 5);
+            assert_eq!(input.metadata, 0x0340);
+            assert_eq!(input.header, 0x0102);
+            assert_eq!(input.address, [0x08, 0x5b, 0xd6, 0x35, 0x2e, 0x2e]);
+            assert_eq!(input.optional, Some(optional));
+            assert_eq!(input.input_ticks, ticks);
+            assert_eq!(input.timing_metadata, 0x4113_0601);
+            assert_eq!(input.trailing_metadata, metadata);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_timing_report_rejects_bad_packet_geometry() {
+    use wireless_ieee80211::scatter::Span;
+    use wireless_mt7925::ftm::{TimingReport, TimingReportError};
+
+    let mut bytes = [0; 48];
+    bytes[0] = 48;
+    bytes[3] = 0x27;
+    for len in 0..bytes.len() {
+        assert!(TimingReport::parse(Span::linear(&bytes[..len])).is_err());
+    }
+    bytes[3] = 0x10;
+    assert_eq!(
+        TimingReport::parse(Span::linear(&bytes)),
+        Err(TimingReportError::PacketType)
+    );
+    bytes[3] = 0x27;
+    bytes[0] = 47;
+    assert_eq!(
+        TimingReport::parse(Span::linear(&bytes)),
+        Err(TimingReportError::Length)
+    );
+    bytes[0] = 39;
+    assert_eq!(
+        TimingReport::parse(Span::linear(&bytes[..39])),
+        Err(TimingReportError::Truncated)
+    );
+}

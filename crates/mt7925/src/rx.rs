@@ -383,6 +383,8 @@ pub enum PacketKind {
     TxFree,
     /// TX status records.
     TxStatus,
+    /// Raw hardware timing measurement report (RX_TMR).
+    TimingReport,
     /// Unhandled raw five-bit hardware packet type.
     Other(u8),
 }
@@ -401,6 +403,7 @@ pub const fn classify(word: u32) -> PacketKind {
     } else {
         match kind {
             0 => PacketKind::TxStatus,
+            4 => PacketKind::TimingReport,
             6 => PacketKind::TxFree,
             7 if flags == 1 => PacketKind::NormalMcu,
             7 => PacketKind::McuEvent,

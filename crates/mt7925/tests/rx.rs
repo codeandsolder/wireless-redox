@@ -158,6 +158,7 @@ fn all_type_flag_combinations_and_every_prefix_partition() {
         let expected = match normalized {
             0 => PacketKind::TxStatus,
             2 => PacketKind::Normal,
+            4 => PacketKind::TimingReport,
             6 => PacketKind::TxFree,
             7 => PacketKind::McuEvent,
             8 => PacketKind::NormalMcu,
