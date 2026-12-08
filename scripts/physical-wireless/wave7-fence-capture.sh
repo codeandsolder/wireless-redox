@@ -3,8 +3,9 @@
 set -euo pipefail
 # shellcheck source=scripts/physical-wireless/lib.sh
 source "$(dirname "$0")/lib.sh"
+# shellcheck disable=SC2119 # The fixed Wave7 observations pass no remote arguments.
 usage() {
-    die "usage: $0 build NEW_BUILD_DIRECTORY KERNEL_MAKE_WRAPPER [MAKE_ARGS...] | preflight NEW_RECEIPT_DIRECTORY CANDIDATE_KO EXPECTED_FIT_SHA256 | sample NEW_RECEIPT_DIRECTORY LEASE_RECEIPT {gcc|bridge|pcie} PHASE"
+    die "usage: $0 build NEW_BUILD_DIRECTORY KERNEL_MAKE_WRAPPER [MAKE_ARGS...] | preflight NEW_RECEIPT_DIRECTORY CANDIDATE_KO EXPECTED_FIT_SHA256 | sample NEW_RECEIPT_DIRECTORY LEASE_RECEIPT PHASE"
 }
 # Match the coordinator's recorded exclusive lease format. A local
 # receipt is not a substitute for checking scope with the coordinator.
@@ -53,6 +54,8 @@ preflight)
     candidate=$(realpath "$3")
     expected=$4
     [[ -f $candidate && $expected =~ ^[0-9a-f]{64}$ ]] || die "candidate and archived FIT digest required"
+    params=$(modinfo -p "$candidate") || die "cannot inspect candidate parameters"
+    if rg -q "^qualify_raw:" <<< "$params"; then die "retired raw-access candidate"; fi
     mkdir -- "$out"
     printf 'incomplete\n' > "$out/status"
     scratch=$(mktemp -d "$out/.scratch.XXXXXXXX")
@@ -62,6 +65,7 @@ preflight)
     sha256sum "$scratch/candidate.ko" | awk '{print $1}' > "$out/candidate.sha256"
     # Boot identity brackets all reads. Only the currently mounted rootfs
     # volume's corresponding kernel is accepted, not the inactive slot.
+    # shellcheck disable=SC2119 # Fixed remote command has no positional arguments.
     wave > "$out/live-start.txt" <<'REMOTE'
 set -eu
 tr '\000' '\n' < /sys/firmware/devicetree/base/compatible | grep -Fxq acer,wave7
@@ -76,20 +80,24 @@ mtd=$(cat /sys/class/ubi/ubi0/mtd_num)
 grep -E "^mtd$mtd: .* \"rootfs\"$" /proc/mtd
 cat /sys/class/ubi/ubi0_1/data_bytes
 REMOTE
+    # shellcheck disable=SC2119 # Fixed remote command has no positional arguments.
     wave > "$scratch/kernel.fit" <<'REMOTE'
 set -eu
 cat /dev/ubi0_1
 REMOTE
     printf '%s  %s\n' "$expected" "$scratch/kernel.fit" | sha256sum -c
     test "$(stat -c %s "$scratch/kernel.fit")" = "$(tail -1 "$out/live-start.txt")"
+    # shellcheck disable=SC2119 # Fixed remote command has no positional arguments.
     wave > "$scratch/stock.ko" <<'REMOTE'
 set -eu
 cat "/lib/modules/$(uname -r)/ath12k_wifi7.ko"
 REMOTE
+    # shellcheck disable=SC2119 # Fixed remote command has no positional arguments.
     wave > "$scratch/kallsyms" <<'REMOTE'
 set -eu
 cat /proc/kallsyms
 REMOTE
+    # shellcheck disable=SC2119 # Fixed remote command has no positional arguments.
     wave > "$out/live-end.txt" <<'REMOTE'
 set -eu
 cat /proc/sys/kernel/random/boot_id
@@ -134,28 +142,27 @@ REMOTE
     printf '%s\n' "$out"
     ;;
 sample)
-    [[ $# == 5 ]] || usage
-    out=$2 lease=$3 kind=$4 phase=$5
+    [[ $# == 4 ]] || usage
+    out=$2 lease=$3 phase=$4
     validate_lease "$lease"
-    case $kind in gcc|bridge|pcie) ;; *) usage ;; esac
     token "$phase" || die "invalid qualification phase"
     mkdir -- "$out"
     cp -- "$lease" "$out/lease.txt"
     validate_lease "$out/lease.txt"
     printf 'incomplete\n' > "$out/status"
     printf '%s\n' "$phase" > "$out/phase"
-    wave "$kind" > "$out/snapshot.txt" <<'REMOTE'
+    # shellcheck disable=SC2119 # Fixed remote command has no positional arguments.
+    wave > "$out/snapshot.txt" <<'REMOTE'
 set -eu
-kind=$1
 boot=$(cat /proc/sys/kernel/random/boot_id)
 printf 'boot=%s\nkernel=%s\n' "$boot" "$(uname -r)"
 tr '\000' '\n' < /sys/firmware/devicetree/base/compatible | grep -Fxq acer,wave7
 module=/sys/module/wireless_wave7_fence_capture
 test -d "$module"
-printf 'raw_opt_in=%s\n' "$(cat "$module/parameters/qualify_raw")"
-case "$kind" in gcc|bridge|pcie) ;; *) exit 1 ;; esac
-printf 'kind=%s\n' "$kind"
-cat "/sys/kernel/debug/wireless_wave7_fence/$kind"
+test ! -e /sys/kernel/debug/wireless_wave7_fence/bridge
+test ! -e /sys/kernel/debug/wireless_wave7_fence/pcie
+printf 'kind=gcc\n'
+cat /sys/kernel/debug/wireless_wave7_fence/gcc
 test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
 printf 'boot-end=%s\n' "$boot"
 REMOTE
