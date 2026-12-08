@@ -7,6 +7,9 @@
 //! See docs/qualification/features/219-mt7925-engine.md.
 
 mod coefficients;
+mod preparation;
+
+pub use preparation::{PassConfig, Preparation};
 
 use coefficients::{COARSE_DELTA, FILTER_MAP, FINAL_FILTER, FINE_DELTA};
 
