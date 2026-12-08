@@ -15,6 +15,9 @@ use crate::{
     tlv,
 };
 
+/// Revision-bound autonomous scan retirement observation.
+pub mod retirement;
+
 /// Unified scan request/cancel command.
 pub const COMMAND: Command = Command::Unified {
     id: 0x16,

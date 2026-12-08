@@ -909,6 +909,27 @@ impl Owner {
         Ok(())
     }
 
+    /// Resolve the exact wire identity only after the scan reaches its
+    /// terminal-evidence stage. Never use a stale or non-scan ticket
+    /// to qualify firmware cleanup.
+    ///
+    /// # Errors
+    /// Wrong ticket, operation or phase.
+    pub fn scan_retirement_sequence(&self, ticket: Ticket) -> Result<u8, Error> {
+        let active = self
+            .active
+            .as_ref()
+            .filter(|active| active.ticket == ticket)
+            .ok_or(Error::Stale)?;
+        if active.stage != Stage::Draining {
+            return Err(Error::State);
+        }
+        let Operation::Scan(scan) = &active.operation else {
+            return Err(Error::State);
+        };
+        Ok(scan.wire_sequence)
+    }
+
     /// Retire the original operation after the platform has established
     /// that autonomous RF work stopped, drained all prior notifications
     /// and retired off-channel TX. Never substitute command ACK alone.
