@@ -11,6 +11,10 @@ use crate::board_policy::Digests;
 const BASE: u32 = 0x0224_ace0;
 const HEAD: u32 = BASE + 0x18c;
 const ACTIVE: u32 = 0x0222_ff80;
+// Firmware 0xe00518d4 reserves one of two retry records and increments
+// byte 0x0222ff7e; 0xe0051870 clears the record and decrements that byte.
+const RETRY_COUNT: u32 = 0x0222_ff7c;
+const RETRY_SLOTS: u32 = 0x0224_b468;
 
 /// Firmware data layout, admitted only for the exact downloaded images.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -22,7 +26,7 @@ pub enum Observation {
     /// Original scan is still active, the sample changed, or another
     /// request identity is retained. The caller must not release it.
     Pending,
-    /// The exact scan's work list, callback and state are retired.
+    /// The exact scan's work list, callback, retry records and state are retired.
     /// A separate publication fence and host drain are still required.
     Clean,
     /// The running dispatch table does not match the admitted image.
@@ -56,6 +60,12 @@ impl Layout {
         }
         if guards != [0xe005_201a, 0xe005_2096] {
             return Ok(Observation::LayoutMismatch);
+        }
+        // An empty slot has a valid all-ones reason sentinel, not a bus
+        // failure. Check the count independently of adjacent scan counters.
+        let retry_before = read(RETRY_COUNT)?;
+        if retry_before == u32::MAX {
+            return Ok(Observation::Unavailable);
         }
         let addresses = [
             ACTIVE,
@@ -96,7 +106,26 @@ impl Layout {
             sequence_after,
             active_after,
         ] = words;
-        let clean = active == active_after
+        let mut retry_empty = true;
+        for offset in [0, 12] {
+            let kind = read(RETRY_SLOTS + offset)?;
+            let reason = read(RETRY_SLOTS + offset + 4)?;
+            let length = read(RETRY_SLOTS + offset + 8)?;
+            if kind == u32::MAX || length == u32::MAX {
+                return Ok(Observation::Unavailable);
+            }
+            retry_empty &= (kind, reason, length) == (2, u32::MAX, 0);
+        }
+        let retry_after = read(RETRY_COUNT)?;
+        let final_active = read(ACTIVE)?;
+        if retry_after == u32::MAX || final_active == u32::MAX {
+            return Ok(Observation::Unavailable);
+        }
+        let clean = retry_before.to_le_bytes()[2] == 0
+            && retry_after.to_le_bytes()[2] == 0
+            && retry_empty
+            && active == final_active
+            && active == active_after
             && active & 0xffff == u32::from(wire_sequence) << 8
             && state == 0
             && state_after == state
