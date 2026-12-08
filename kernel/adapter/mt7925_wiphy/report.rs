@@ -17,7 +17,7 @@ use wireless_ieee80211::channel::{Band, Channel};
 use wireless_mt7925::{
     host_regulatory::ChannelSnapshot,
     legacy::Modulation,
-    profile::{BandProfile, Profile, Role, Width},
+    profile::{BandProfile, Profile, Role},
     regulatory::{self, flags as f},
     regulatory_gate::{Gate, Ticket as Revision},
 };
@@ -152,49 +152,20 @@ impl Channels {
 
 #[path = "../wiphy_report.rs"]
 mod shared;
-use shared::{BandData, RoleData, add};
+use shared::{BandData, RoleData};
 
 impl RoleData {
     #[inline(never)]
-    fn prepare(profile: BandProfile, role: Role, roles: u16) -> Result<Option<Self>> {
+    fn prepare(profile: BandProfile, role: Role, shared: SharedRole) -> Result<Option<Self>> {
         let Some(he) = profile.he(role) else {
             return Ok(None);
         };
-        let mut caps = KVVec::new();
-        add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_HE_CAP_MAC, &he.mac)?;
-        add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_HE_CAP_PHY, &he.phy)?;
-        add(
-            &mut caps,
-            u::NL80211_BAND_IFTYPE_ATTR_HE_CAP_MCS_SET,
-            &he.mcs,
-        )?;
-        add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_HE_CAP_PPE, &he.ppe)?;
-        if let Some(eht) = profile.eht(role) {
-            // The Linux reference uses the actual EHT MCS/NSS extent,
-            // not the full padded nine-byte kernel union. MT7925 does
-            // not advertise 320 MHz or EHT PPE thresholds.
-            let mcs_len = match profile.he_width() {
-                Width::Mhz20 if matches!(role, Role::Station | Role::P2pClient) => 4,
-                Width::Mhz20 | Width::Mhz40 | Width::Mhz80 => 3,
-                Width::Mhz160 => 6,
-            };
-            add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_EHT_CAP_MAC, &eht.mac)?;
-            add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_EHT_CAP_PHY, &eht.phy)?;
-            add(
-                &mut caps,
-                u::NL80211_BAND_IFTYPE_ATTR_EHT_CAP_MCS_SET,
-                &eht.mcs[..mcs_len],
-            )?;
-            add(&mut caps, u::NL80211_BAND_IFTYPE_ATTR_EHT_CAP_PPE, &[])?;
-        }
-        if profile.band() == Band::Ghz6 {
-            add(
-                &mut caps,
-                u::NL80211_BAND_IFTYPE_ATTR_HE_6GHZ_CAPA,
-                &he.six_ghz,
-            )?;
-        }
-        Ok(Some(Self { roles, caps }))
+        Ok(Some(Self::new(
+            shared,
+            profile.band(),
+            &he,
+            profile.eht(role).as_ref(),
+        )?))
     }
 }
 
@@ -221,33 +192,7 @@ impl BandData {
                 GFP_KERNEL,
             )?;
         }
-        let mut legacy = KVVec::new();
-        if let Some(ht) = profile.ht() {
-            add(&mut legacy, u::NL80211_BAND_ATTR_HT_MCS_SET, &ht.mcs)?;
-            add(
-                &mut legacy,
-                u::NL80211_BAND_ATTR_HT_CAPA,
-                &ht.cap.to_ne_bytes(),
-            )?;
-            add(
-                &mut legacy,
-                u::NL80211_BAND_ATTR_HT_AMPDU_FACTOR,
-                &[ht.factor],
-            )?;
-            add(
-                &mut legacy,
-                u::NL80211_BAND_ATTR_HT_AMPDU_DENSITY,
-                &[ht.density],
-            )?;
-        }
-        if let Some(vht) = profile.vht() {
-            add(&mut legacy, u::NL80211_BAND_ATTR_VHT_MCS_SET, &vht.mcs)?;
-            add(
-                &mut legacy,
-                u::NL80211_BAND_ATTR_VHT_CAPA,
-                &vht.cap.to_ne_bytes(),
-            )?;
-        }
+        let legacy = shared::legacy(profile.ht(), profile.vht())?;
         let mut role_data = KVVec::new();
         for (role, shared) in [
             (Role::Station, SharedRole::Station),
@@ -256,7 +201,7 @@ impl BandData {
             (Role::P2pGo, SharedRole::P2pGo),
         ] {
             if roles & shared.bit() != 0
-                && let Some(data) = RoleData::prepare(profile, role, shared.bit())?
+                && let Some(data) = RoleData::prepare(profile, role, shared)?
             {
                 role_data.push(data, GFP_KERNEL)?;
             }
