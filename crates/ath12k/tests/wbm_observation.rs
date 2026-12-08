@@ -33,10 +33,10 @@ fn capture(member: usize, phase: &str) -> Result<BTreeMap<u32, u32>, String> {
             let mut fields = line.split_whitespace();
             let label = fields.next().ok_or("missing label")?;
             let geometry = match label {
-                "wbm_mlo=in1" => Some((0xa351c8, 0xa37108, 0xa351e4)),
-                "wbm_mlo=in2" => Some((0xa35258, 0xa37110, 0xa35274)),
-                "wbm_mlo=out1" => Some((0xa352e8, 0xa37118, 0xa352fc)),
-                "wbm_mlo=out2" => Some((0xa35378, 0xa37120, 0xa3538c)),
+                "wbm_mlo=in1" => Some((0xa3_51c8, 0xa3_7108, 0xa3_51e4)),
+                "wbm_mlo=in2" => Some((0xa3_5258, 0xa3_7110, 0xa3_5274)),
+                "wbm_mlo=out1" => Some((0xa3_52e8, 0xa3_7118, 0xa3_52fc)),
+                "wbm_mlo=out2" => Some((0xa3_5378, 0xa3_7120, 0xa3_538c)),
                 _ => None,
             };
             for field in fields {
@@ -50,7 +50,7 @@ fn capture(member: usize, phase: &str) -> Result<BTreeMap<u32, u32>, String> {
                     (Some((_, _, wb)), "wb_lsb") => wb,
                     (Some((_, _, wb)), "wb_msb") => wb + 4,
                     (None, "value") => {
-                        0xa34000
+                        0xa3_4000
                             + match label {
                                 "wbm=enable" => 0,
                                 "wbm=posted_write" => 0xc,
@@ -118,7 +118,7 @@ fn firmware_off_preserves_both_shared_ring_extents_and_non_idle_state() -> Resul
         let before =
             observe(member, &capture(member, "before-off")?).map_err(|e| format!("{e:?}"))?;
         assert_eq!(&before, observed);
-        assert_eq!(observed.idle_status(), 0x174fff);
+        assert_eq!(observed.idle_status(), 0x17_4fff);
         assert_eq!(observed.idle_sequence(), 0);
         assert!(!observed.idle_indicated());
         assert_eq!(observed.secondary_release_status(), 2 << member);
@@ -135,7 +135,7 @@ fn firmware_off_preserves_both_shared_ring_extents_and_non_idle_state() -> Resul
             outbound.extent.address(),
             outbound.extent.bytes()
         ),
-        (0, 1, 0x4e0bdf40, 131_072)
+        (0, 1, 0x4e0b_df40, 131_072)
     );
     assert_eq!(
         (
@@ -144,12 +144,12 @@ fn firmware_off_preserves_both_shared_ring_extents_and_non_idle_state() -> Resul
             inbound.extent.address(),
             inbound.extent.bytes()
         ),
-        (1, 0, 0x4e23df40, 131_072)
+        (1, 0, 0x4e23_df40, 131_072)
     );
     assert!(topology.links[0][1].is_none());
     assert!(topology.links[1][0].is_none());
-    assert_eq!(after[0].rings[2].writeback, 0x4e0ddf80);
-    assert_eq!(after[1].rings[1].writeback, 0x4e0ddfc0);
+    assert_eq!(after[0].rings[2].writeback, 0x4e0d_df80);
+    assert_eq!(after[1].rings[1].writeback, 0x4e0d_dfc0);
     Ok(())
 }
 
@@ -195,12 +195,12 @@ fn incomplete_or_ambiguous_peer_geometry_is_rejected() -> Result<(), String> {
 #[test]
 fn missing_or_inaccessible_register_invalidates_sample() -> Result<(), String> {
     let mut words = capture(0, "after-off")?;
-    words.remove(&0xa351e4);
+    words.remove(&0xa3_51e4);
     assert!(matches!(
         observe(0, &words),
         Err(Error::Read(ReadError::Access(_)))
     ));
-    words.insert(0xa351e4, u32::MAX);
+    words.insert(0xa3_51e4, u32::MAX);
     assert!(matches!(
         observe(0, &words),
         Err(Error::Read(ReadError::Unavailable(_)))
