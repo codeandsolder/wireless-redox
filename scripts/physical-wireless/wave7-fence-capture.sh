@@ -5,7 +5,7 @@ set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 # shellcheck disable=SC2119 # The fixed Wave7 observations pass no remote arguments.
 usage() {
-    die "usage: $0 build NEW_BUILD_DIRECTORY KERNEL_MAKE_WRAPPER [MAKE_ARGS...] | preflight NEW_RECEIPT_DIRECTORY CANDIDATE_KO EXPECTED_FIT_SHA256 | sample NEW_RECEIPT_DIRECTORY LEASE_RECEIPT PHASE"
+    die "usage: $0 build NEW_BUILD_DIRECTORY KERNEL_MAKE_WRAPPER [MAKE_ARGS...] | preflight NEW_RECEIPT_DIRECTORY CANDIDATE_KO EXPECTED_FIT_SHA256 EXPECTED_WIRED_INTERFACE ROUTER_IPV4 | sample NEW_RECEIPT_DIRECTORY LEASE_RECEIPT PHASE"
 }
 # Match the coordinator's recorded exclusive lease format. A local
 # receipt is not a substitute for checking scope with the coordinator.
@@ -49,14 +49,24 @@ build)
     sha256sum "$out/wireless_wave7_fence_capture.ko"
     ;;
 preflight)
-    [[ $# == 4 ]] || usage
+    [[ $# == 6 ]] || usage
     out=$(realpath -m "$2")
     candidate=$(realpath "$3")
-    expected=$4
+    expected=$4 iface=$5 router=$6
+    if ! token "$iface" || ! ipv4 "$router"; then die "invalid lab target"; fi
+    [[ -d /sys/class/net/$iface && ! -e /sys/class/net/$iface/phy80211 && ! -d /sys/class/net/$iface/wireless ]] || die "expected wired interface required"
+    route=$(ip -j route get "$router" oif "$iface")
+    source_ip=$(jq -er '.[0].prefsrc' <<< "$route")
+    ipv4 "$source_ip" || die "missing wired source address"
+    jq -e --arg iface "$iface" 'length==1 and .[0].dev==$iface' <<< "$route" >/dev/null || die "unexpected route"
+    wave() {
+        ssh -b "$source_ip" -o HostName="$router" -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt "sh -s"
+    }
     [[ -f $candidate && $expected =~ ^[0-9a-f]{64}$ ]] || die "candidate and archived FIT digest required"
     params=$(modinfo -p "$candidate") || die "cannot inspect candidate parameters"
     if rg -q "^qualify_raw:" <<< "$params"; then die "retired raw-access candidate"; fi
     mkdir -- "$out"
+    printf '%s\n' "$route" > "$out/route.json"
     printf 'incomplete\n' > "$out/status"
     scratch=$(mktemp -d "$out/.scratch.XXXXXXXX")
     trap 'rm -rf -- "$scratch"' EXIT
