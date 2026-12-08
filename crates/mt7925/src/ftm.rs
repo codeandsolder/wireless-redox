@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Read-only FTM diagnostics recovered from the MT7925 August 2026 image.
+//! FTM diagnostics and raw timing reports recovered from the MT7925 August 2026 image.
 //!
 //! The RAM snapshot is an internal firmware format. The NAN completion
 //! decoder is a separate, firmware-produced unified MCU event. Neither
 //! qualifies a host ranging request, session identity, or RF activation.
 //! See docs/qualification/features/219-mt7925-mcu.md and
 //! docs/qualification/features/219-mt7925-implementation.md and
-//! docs/qualification/features/219-mt7925-selector.md for provenance.
+//! docs/qualification/features/219-mt7925-selector.md and
+//! docs/qualification/features/219-mt7925-tmr-route.md for provenance.
 
 use wireless_ieee80211::{
     element::ElementId,
     ranging::{ErrorField, ErrorKind, Ftm, TICK_PS, TIMESTAMP_BITS},
+    scatter::Span,
 };
 use wireless_mac80211::{
     clock_correlation::Class,
@@ -20,7 +22,11 @@ use wireless_mac80211::{
     telemetry::Stamp,
 };
 
-use crate::{session::Event, tlv};
+use crate::{
+    rx::{self, PacketKind},
+    session::Event,
+    tlv,
+};
 
 /// Unified NAN event containing the recovered FTM completion tag.
 pub const NAN_EVENT_ID: u8 = 0x56;
@@ -371,6 +377,13 @@ pub struct WorkspaceCorrection {
     pub table_bias: i32,
 }
 
+// Shared non-alternate-format arithmetic. Signed corrections are in the
+// recovered nominal 250 ps workspace units; the coarse counter is 6.25 ns.
+fn coarse_with_corrections(coarse: u64, fraction: i64, width: u8, fine: i64) -> u64 {
+    let fraction = fraction * i64::from(200_u32 >> (width & 31));
+    (coarse * 25).wrapping_add_signed(-38_400 + fraction + fine) & COUNTER_MASK
+}
+
 impl WorkspaceCorrection {
     /// Reconstruct the four possible sign combinations of the non-format-one,
     /// table-disabled coarse correction path at 0xe006093a..0xe0060a70.
@@ -388,14 +401,13 @@ impl WorkspaceCorrection {
         if self.format == 1 || self.table_state == 1 || self.coarse > COUNTER_MASK {
             return None;
         }
-        let base = self.coarse * 25;
-        let fraction = i64::from(self.fraction) * i64::from(200_u32 >> (self.width_shift & 31));
+        let fraction = i64::from(self.fraction);
         let fine = i64::from(self.fine);
         Some([
-            base.wrapping_add_signed(-38_400 + fraction + fine) & COUNTER_MASK,
-            base.wrapping_add_signed(-38_400 + fraction - fine) & COUNTER_MASK,
-            base.wrapping_add_signed(-38_400 - fraction + fine) & COUNTER_MASK,
-            base.wrapping_add_signed(-38_400 - fraction - fine) & COUNTER_MASK,
+            coarse_with_corrections(self.coarse, fraction, self.width_shift, fine),
+            coarse_with_corrections(self.coarse, fraction, self.width_shift, -fine),
+            coarse_with_corrections(self.coarse, -fraction, self.width_shift, fine),
+            coarse_with_corrections(self.coarse, -fraction, self.width_shift, -fine),
         ])
     }
 }
@@ -720,6 +732,37 @@ impl TimingInput {
     /// Length of the recovered prefix, not necessarily the complete record.
     pub const PREFIX_LEN: usize = 0x28;
 
+    /// Candidate RX-vector sequence observed for this report on the August
+    /// MT7925 firmware. The hardware counter cycles through 1..=255, not
+    /// 0..=255. A report selector of zero has no qualified correlation.
+    ///
+    /// The selector alone cannot identify a session, peer, retry or epoch.
+    #[must_use = "correlate with independently retained frame and session identity"]
+    pub const fn rx_vector_candidate(self) -> Option<core::num::NonZeroU8> {
+        match self.selector {
+            0 => None,
+            255 => Some(core::num::NonZeroU8::MIN),
+            selector => core::num::NonZeroU8::new(selector + 1),
+        }
+    }
+
+    /// Recovered first-lane computation before optional calibration-table
+    /// correction (0xe00607da..0xe006082c). This is in nominal workspace
+    /// ticks, not a calibrated timestamp or proof of its on-air role.
+    #[must_use = "retain uncalibrated timing separately from observations"]
+    pub fn first_before_table(self) -> u64 {
+        let mean = u32::midpoint(
+            u32::from(self.code & 0x3f),
+            (self.timing_metadata >> 8) & 0x3f,
+        );
+        // The firmware uses a 32-bit modular multiply and logical shift.
+        let delay = mean.wrapping_sub(3).wrapping_mul(33) >> 2;
+        let flag_delay = (self.timing_metadata & 1) << 2;
+        self.input_ticks
+            .wrapping_sub(u64::from(delay) + u64::from(flag_delay))
+            & COUNTER_MASK
+    }
+
     /// Read only the fields whose locations are established by the original
     /// firmware's parser and timestamp computation.
     ///
@@ -750,5 +793,127 @@ impl TimingInput {
             timing_metadata: word(bytes, 0x1c),
             trailing_metadata: array(bytes, 0x24),
         })
+    }
+}
+
+/// Invalid raw hardware timing report, as distinct from the MCU event envelope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TimingReportError {
+    /// The fixed timing-input prefix is incomplete.
+    Truncated,
+    /// The receive descriptor does not identify a hardware timing report.
+    PacketType,
+    /// The descriptor byte count does not equal the complete logical packet extent.
+    Length,
+}
+
+/// Validated raw type-4 `RX_TMR` packet, with the original borrowed wire bytes.
+///
+/// Two real host captures establish a 48-byte record; only its first 40
+/// bytes have a recovered layout. Preserve all remaining bytes rather than
+/// assigning unqualified meanings or treating them as a second timestamp.
+/// A valid packet does not establish a ranging session or calibrated pair.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimingReport<'a> {
+    input: TimingInput,
+    raw: Span<'a>,
+}
+
+impl<'a> TimingReport<'a> {
+    /// Validate the complete logical packet extent and decode its known prefix.
+    ///
+    /// # Errors
+    /// Truncated prefix, wrong receive packet type, or inconsistent byte count.
+    pub fn parse(raw: Span<'a>) -> Result<Self, TimingReportError> {
+        let header = raw.read::<4>(0).map_err(|_| TimingReportError::Truncated)?;
+        if rx::classify(u32::from_le_bytes(header)) != PacketKind::TimingReport {
+            return Err(TimingReportError::PacketType);
+        }
+        let length = usize::from(u16::from_le_bytes([header[0], header[1]]));
+        if length != raw.len() {
+            return Err(TimingReportError::Length);
+        }
+        let prefix = raw
+            .read::<{ TimingInput::PREFIX_LEN }>(0)
+            .map_err(|_| TimingReportError::Truncated)?;
+        let input = TimingInput::decode(&prefix).map_err(|_| TimingReportError::Truncated)?;
+        Ok(Self { input, raw })
+    }
+
+    /// Recovered timing input, prior to correction and session attribution.
+    #[must_use = "retain the original report selector and timing metadata"]
+    pub const fn input(self) -> TimingInput {
+        self.input
+    }
+
+    /// Original packet, including the still opaque trailing bytes.
+    #[must_use = "preserve the complete hardware record"]
+    pub const fn raw(self) -> Span<'a> {
+        self.raw
+    }
+}
+
+/// Original latched PHY input registers, before firmware fine correction.
+///
+/// Read in order from 0x83080cb0..0x83080cc8 (band zero) or
+/// 0x83090cb0..0x83090cc8 (band one), and 0x83081000/0x83091000.
+/// A coherent capture must precede the RMAC timing-report acknowledgement.
+/// No validity, freshness, identity or calibration is inferred by decoding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PhyTimingInput {
+    /// Seven consecutive hardware words retained without interpretation loss.
+    pub words: [u32; 7],
+    /// Original PHY configuration/width word.
+    pub width_config: u32,
+}
+
+impl PhyTimingInput {
+    /// Firmware classification selecting the alternate second-lane path.
+    #[must_use = "do not apply the coarse path to the alternate format"]
+    pub const fn alternate_format(self) -> bool {
+        self.words[3] & (1 << 22) != 0
+    }
+
+    /// Coarse counter used by the non-alternate-format path, prior to scaling.
+    #[must_use = "retain the original coarse counter"]
+    pub fn coarse(self) -> u64 {
+        u64::from(self.words[4]) | (u64::from(self.words[5] & 0x7ff) << 32)
+    }
+
+    /// Raw 15-bit fractional field extracted by ROM 0x84564c.
+    #[must_use = "preserve the fraction before firmware sign handling"]
+    pub const fn fraction_bits(self) -> u16 {
+        ((self.words[2] >> 8) & 0x7fff) as u16
+    }
+
+    /// Shift count selected by the firmware for the fractional correction.
+    #[must_use = "retain the bandwidth-dependent shift"]
+    pub const fn width_shift(self) -> u8 {
+        ((self.width_config >> 24) & 0xf) as u8
+    }
+
+    /// Second-lane coarse computation before fine and optional table correction.
+    ///
+    /// The firmware interprets bit 10 as the sign, extending from that bit
+    /// only when it is set. Unlike the workspace's later magnitude, the
+    /// latched register retains the sign. Return no value for the alternate
+    /// format, whose calculation uses a different counter.
+    #[must_use = "the result is not a calibrated timestamp"]
+    pub fn second_before_fine_and_table(self) -> Option<u64> {
+        if self.alternate_format() {
+            return None;
+        }
+        let bits = self.fraction_bits();
+        let fraction = if bits & 0x400 != 0 {
+            i64::from(bits & 0x7ff) - 0x800
+        } else {
+            i64::from(bits)
+        };
+        Some(coarse_with_corrections(
+            self.coarse(),
+            fraction,
+            self.width_shift(),
+            0,
+        ))
     }
 }
