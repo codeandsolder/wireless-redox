@@ -48,11 +48,17 @@ pass selected_profile "$work/native.config" "$pkg"
 reject diagnostic-only selected_profile "$test_config" "$pkg"
 sed '/^CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native=y$/d' "$work/native.config" > "$work/bad.config"
 reject missing-native-profile selected_profile "$work/bad.config" "$pkg"
-for symbol in CONFIG_TARGET_MULTI_PROFILE CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7; do
+for symbol in CONFIG_TARGET_MULTI_PROFILE CONFIG_TARGET_PER_DEVICE_ROOTFS CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7; do
     cp "$work/native.config" "$work/bad.config"
     printf '%s=y\n' "$symbol" >> "$work/bad.config"
     reject "$symbol" selected_profile "$work/bad.config" "$pkg"
 done
+for required in TARGET_ROOTFS_SQUASHFS TARGET_ROOTFS_INITRAMFS TARGET_INITRAMFS_COMPRESSION_LZMA; do
+    sed "/^CONFIG_$required=y$/d" "$work/native.config" > "$work/bad.config"
+    reject "missing $required" selected_profile "$work/bad.config" "$pkg"
+done
+sed 's|^CONFIG_EXTERNAL_CPIO=.*|CONFIG_EXTERNAL_CPIO="/tmp/unrelated.cpio"|' "$work/native.config" > "$work/bad.config"
+reject external-initramfs selected_profile "$work/bad.config" "$pkg"
 for required in "$pkg" iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
     ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr kmod-qrtr-smd kmod-qrtr-mhi kmod-mhi-bus kmod-crypto-cmac; do
     sed "/^CONFIG_PACKAGE_$required=y$/d" "$work/native.config" > "$work/bad.config"
