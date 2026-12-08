@@ -166,7 +166,7 @@ impl Session {
     /// Firmware-owned directions must be disabled and acknowledged (or
     /// unconfigured). All host requests remain asserted, including on failure.
     ///
-    /// The returned readback is only the powered CE portion of shutdown.
+    /// Success completes only the powered CE portion of shutdown.
     /// It does not certify WBM/REO/TCL, interconnect drainage, or isolation.
     ///
     /// # Errors
@@ -174,7 +174,10 @@ impl Session {
     /// handshakes, write or polling failure, foreign epoch or incomplete
     /// final readback. Never release resources based on an error or this
     /// successful CE observation alone.
-    pub fn after_off<I: Io>(&mut self, io: &mut I) -> Result<Observation, Error<I::Error>> {
+    // Keep the full hardware observations out of the platform owner's
+    // resource-lock frame on the target kernel.
+    #[inline(never)]
+    pub fn after_off<I: Io>(&mut self, io: &mut I) -> Result<(), Error<I::Error>> {
         let boot = self.boot;
         let chip = self.chip;
         if io.boot() != boot {
@@ -251,6 +254,6 @@ impl Session {
         if pending != Directions::default() {
             return Err(Error::Incomplete(pending));
         }
-        Ok(after)
+        Ok(())
     }
 }
