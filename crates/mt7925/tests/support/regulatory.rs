@@ -209,10 +209,9 @@ impl Link for RegulatoryLink {
         self.response = vec![0; 44];
         self.response[37] = header[39];
         if cid == 0x2c && payload[4] == 6 {
-            self.response[36] = 0x2c;
-            let len = 24 + 32 * RULES.len();
-            let mut body = vec![0; 4 + len];
-            body[4] = 6;
+            self.response[36] = 0x98;
+            let len = 32 * RULES.len();
+            let mut body = vec![0; 28 + len];
             body[6..8].copy_from_slice(
                 &u16::try_from(len)
                     .map_err(|_| Publication::Unpublished(2))?

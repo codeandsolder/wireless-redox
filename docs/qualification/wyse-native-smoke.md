@@ -62,3 +62,19 @@ positive parser regression, with all truncated prefixes, wrong address,
 invalid validity and request-tag negative cases. The end-to-end
 configuration fixtures now model event 0x48 and response tag 2.
 Temporary trace instrumentation was removed before the fix build.
+
+The corrected EEPROM parser passed 54 focused tests (two ignored vendor
+fixtures) and strict Clippy. Its physical module
+3a7d2d018c25ee14c1562ca74aadfc56c0022b17845f6aad3711149eb3638fcf
+passed EEPROM discovery, then failed signed regulatory reply geometry.
+Retirement was clean again. A second temporary trace captured event
+0x98, sequence 3, at 264 bytes including the 44-byte RX descriptor.
+The 220-byte body has a 28-byte header, tag zero, length 192 counting
+only the rule array, six rules, DFS selector 2, and six 32-byte rows.
+The request uses tag 6; the reply does not. The exact captured rows
+are preserved in the regression, including raw zero EIRP fields and
+flags 0x40800, 0x40890 and 0x40880. No EIRP units or transmit
+permission are inferred. The corrected parser checks the count, byte
+extent, tag, each row and solicited event identity; malformed lengths,
+tags, counts, frequencies and trailing data are rejected. The temporary
+trace has again been removed.

@@ -1185,7 +1185,11 @@ impl<'a> Selection<'a> {
         if let Some(entry) = self.signed {
             let len = entry.encode(scratch)?;
             let Response::Data(payload) = transport
-                .transact(POWER_LIMIT, Reply::Expected, &scratch[..len])
+                .transact(
+                    POWER_LIMIT,
+                    Reply::Event(clc::VERIFIED_RULES_EVENT),
+                    &scratch[..len],
+                )
                 .map_err(Failure::Transport)?
             else {
                 return Err(Failure::Response);

@@ -7,6 +7,8 @@ use crate::{eeprom::Encapsulation, firmware::Ram};
 
 /// Maximum firmware regulatory rules in one response.
 pub const MAX_REG_RULES: usize = 128;
+/// Firmware event reporting the verified signed regulatory rules.
+pub const VERIFIED_RULES_EVENT: u8 = 0x98;
 const HEADER: usize = 16;
 const MAX_PAYLOAD: usize = u16::MAX as usize - crate::mcu::UNIFIED_HEADER_LEN;
 
@@ -515,22 +517,28 @@ impl<'a> VerifiedRules<'a> {
     /// # Errors
     /// Wrong tag, count, extent, or invalid frequencies.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
-        let (rec, rest) = crate::tlv::split(bytes.get(4..).ok_or(Error::Geometry)?)
-            .map_err(|_| Error::Geometry)?;
-        if rec.tag != 6 || !rest.is_empty() {
+        // The signed-rules event has its own envelope: tag zero and a
+        // length counting only the rule array, not an inclusive TLV length.
+        let h = bytes.first_chunk::<28>().ok_or(Error::Geometry)?;
+        if u16::from_le_bytes([h[4], h[5]]) != 0 {
             return Err(Error::Geometry);
         }
-        let h = rec.body.first_chunk::<20>().ok_or(Error::Geometry)?;
-        let n = usize::try_from(word(h, 0)?).map_err(|_| Error::Geometry)?;
-        let (rows, extra) = rec.body[20..].as_chunks::<32>();
-        if n == 0 || n > MAX_REG_RULES || n != rows.len() || !extra.is_empty() {
+        let rule_bytes = usize::from(u16::from_le_bytes([h[6], h[7]]));
+        let n = usize::try_from(word(h, 8)?).map_err(|_| Error::Geometry)?;
+        let (rows, extra) = bytes[28..].as_chunks::<32>();
+        if n == 0
+            || n > MAX_REG_RULES
+            || n != rows.len()
+            || !extra.is_empty()
+            || rule_bytes != bytes.len() - h.len()
+        {
             return Err(Error::Geometry);
         }
         for row in rows {
             rule(row)?;
         }
         Ok(Self {
-            dfs_region: h[4],
+            dfs_region: h[12],
             rows,
         })
     }
