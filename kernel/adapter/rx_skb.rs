@@ -53,6 +53,11 @@ unsafe extern "C" {
         dev: *mut net_device,
         checksum_verified: bool,
     ) -> c_int;
+    fn wireless_redox_rx_skb_enqueue(
+        skb: *mut sk_buff,
+        dev: *mut net_device,
+        checksum_verified: bool,
+    ) -> c_int;
 }
 
 pub(crate) struct Frame {
@@ -61,6 +66,28 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
+    pub(crate) fn len(&self) -> u32 {
+        self.skb.len()
+    }
+
+    fn protocol(&self) -> Option<u16> {
+        self.skb.header().map(|header| header.protocol)
+    }
+
+    /// Enqueue from process context, rather than calling the NAPI-only
+    /// receive helper from a sleepable endpoint worker.
+    ///
+    /// # Safety
+    /// Retain the actual registered device through enqueue; unregister
+    /// must join the endpoint and Linux backlog before freeing it.
+    pub(crate) unsafe fn enqueue(self, dev: NonNull<net_device>) -> c_int {
+        // SAFETY: the caller holds the original live endpoint; the skb
+        // is CPU-owned and contains the complete Ethernet header.
+        unsafe {
+            wireless_redox_rx_skb_enqueue(self.skb.into_raw(), dev.as_ptr(), self.checksum_verified)
+        }
+    }
+
     /// Transfer the staged Ethernet frame to Linux receive processing.
     ///
     /// # Safety
@@ -80,6 +107,7 @@ impl Frame {
 /// allocation. Publish only to the exact socket in the event; a failed
 /// netlink notification never falls back to the Ethernet path.
 pub(crate) struct ControlFrame {
+    protocol: u16,
     pub event: Event,
     pub output: KVec<u8>,
 }
@@ -104,7 +132,11 @@ impl ControlFrame {
                     .map_err(|_| wireless_cfg80211::nl80211::Error::Payload)
             },
         )?;
-        Ok(Self { event, output })
+        Ok(Self {
+            protocol: rx.header.protocol,
+            event,
+            output,
+        })
     }
 }
 
@@ -112,6 +144,24 @@ impl ControlFrame {
 pub(crate) enum Delivery {
     Ethernet(Frame),
     Netlink(ControlFrame),
+}
+
+impl Delivery {
+    pub(crate) fn allowed(&self, port: wireless_mac80211::rx_data::Port) -> bool {
+        let protocol = match self {
+            Self::Ethernet(frame) => frame.protocol(),
+            Self::Netlink(frame) => Some(frame.protocol),
+        };
+        protocol.is_some_and(|protocol| port.check(protocol).is_ok())
+    }
+}
+
+/// Immutable identity of the admitted delivery destination. The live
+/// station binding retains the original association and socket policy.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DestinationIdentity {
+    Ap(data_vdev::Binding),
+    Station(data_vdev::Binding, control_port::ReceiveIdentity),
 }
 
 /// Resolve ordinary Ethernet and negotiated station control-port delivery
@@ -129,6 +179,15 @@ pub(crate) enum Destination<'a> {
 }
 
 impl Destination<'_> {
+    fn identity(&self) -> DestinationIdentity {
+        match self {
+            Self::ApEthernet { vdev } => DestinationIdentity::Ap(*vdev),
+            Self::Station { scope, vdev, .. } => {
+                DestinationIdentity::Station(*vdev, scope.identity())
+            }
+        }
+    }
+
     fn check(&self, peer: Resolved, policy: Policy) -> core::result::Result<(), DeliveryError> {
         match self {
             Self::ApEthernet { vdev }
@@ -383,6 +442,7 @@ impl Queued {
         self.packet.length()
     }
 
+    #[inline(never)]
     pub(crate) fn part<'data: 'scratch, 'scratch>(
         &'data self,
         slices: &'scratch mut [&'data [u8]],
@@ -637,8 +697,63 @@ pub(crate) const WINDOWS: usize = 1 + (0x3fffusize - (WINDOW_PAYLOAD - 3)).div_c
 
 pub(crate) struct Batch {
     pub binding: Binding,
+    destination: DestinationIdentity,
+    policy: Policy,
     pub admitted: Admitted,
     pub frames: KVec<Delivery>,
+}
+
+impl Batch {
+    pub(crate) fn activation(&self) -> wireless_cfg80211::inventory::Activation {
+        match self.destination {
+            DestinationIdentity::Ap(vdev) | DestinationIdentity::Station(vdev, _) => {
+                vdev.activation()
+            }
+        }
+    }
+
+    /// Revalidate the actual live peer, original destination and key epoch
+    /// after deferred authentication and before Linux or netlink delivery.
+    /// Do not commit replay twice. A port transition may still permit
+    /// control frames; the caller checks each frame against the returned
+    /// current port. A change to framing or association policy is stale.
+    pub(crate) fn revalidate<K>(
+        &self,
+        registry: &Registry<'_>,
+        tables: &KeyTables<'_, K>,
+        current: Policy,
+        destination: &Destination<'_>,
+    ) -> core::result::Result<wireless_mac80211::rx_data::Port, DeliveryError> {
+        self.binding.check_current(registry, tables)?;
+        destination.check(self.binding.peer(), current)?;
+        if self.destination != destination.identity()
+            || self.policy
+                != (Policy {
+                    port: wireless_mac80211::rx_data::Port {
+                        authorized: self.policy.port.authorized,
+                        ..current.port
+                    },
+                    ..current
+                })
+        {
+            return Err(dispatch::Error::STALE.into());
+        }
+        let protected = match &self.admitted {
+            Admitted::Open => false,
+            Admitted::Protected(proof) => {
+                tables
+                    .get(proof.identity().scope)
+                    .map_err(rx_admission::Error::from)?
+                    .check_proof(proof)
+                    .map_err(rx_admission::Error::from)?;
+                true
+            }
+        };
+        current
+            .cleartext
+            .admit(protected, current.port)
+            .map_err(|_| dispatch::Error::PERMISSION.into())
+    }
 }
 
 /// Admit exactly one complete MPDU after any required software reorder.
@@ -669,9 +784,27 @@ pub(crate) fn prepare_mpdu<K: AsRef<[u8]>>(
     drop(complete);
     Ok(Batch {
         binding,
+        destination: destination.identity(),
+        policy,
         admitted,
         frames,
     })
+}
+
+// Keep cryptographic admission's transient normalization and replay state
+// out of the frame holding the original scatter-view storage.
+#[inline(never)]
+fn admit_views<'a, K: AsRef<[u8]>>(
+    registry: &Registry<'_>,
+    parts: &[Part<'a>],
+    tables: &mut KeyTables<'_, K>,
+    policy: Policy,
+    michael: &mut impl MichaelVerifier<K>,
+    output: &mut [Option<wireless_ath12k::rx_decap::Received<'a>>],
+) -> core::result::Result<Admitted, DeliveryError> {
+    Ok(rx_admission::admit(
+        registry, parts, tables, policy, michael, output,
+    )?)
 }
 
 // The queued owner remains in the caller until all borrowed staging has
@@ -686,41 +819,88 @@ fn admit_packets<K: AsRef<[u8]>>(
     format: AggregateFormat,
     destination: &Destination<'_>,
 ) -> core::result::Result<(Admitted, KVec<Delivery>), DeliveryError> {
-    let result = if let [packet] = packets {
-        // Ordinary single-MSDU traffic does not allocate admission scratch.
-        let mut slices = [&[][..]; WINDOWS];
-        let parts = [packet.part(&mut slices)?];
-        let mut output = [None];
-        let admitted = rx_admission::admit(registry, &parts, tables, policy, michael, &mut output)?;
-        let protected = matches!(&admitted, Admitted::Protected(_));
-        (
-            admitted,
-            stage_received(packets, &mut output, format, destination, protected)?,
-        )
-    } else {
-        let count = packets.len();
-        let mut slices = KVec::with_capacity(count, GFP_ATOMIC).map_err(|_| ENOMEM)?;
-        let mut parts = KVec::with_capacity(count, GFP_ATOMIC).map_err(|_| ENOMEM)?;
-        let mut output = KVec::with_capacity(count, GFP_ATOMIC).map_err(|_| ENOMEM)?;
-        for _ in 0..count {
-            slices
-                .push([&[][..]; WINDOWS], GFP_ATOMIC)
-                .map_err(|_| ENOMEM)?;
-            output.push(None, GFP_ATOMIC).map_err(|_| ENOMEM)?;
-        }
-        for (packet, storage) in packets.iter().zip(slices.iter_mut()) {
-            parts
-                .push(packet.part(storage)?, GFP_ATOMIC)
-                .map_err(|_| ENOMEM)?;
-        }
-        let admitted = rx_admission::admit(registry, &parts, tables, policy, michael, &mut output)?;
-        let protected = matches!(&admitted, Admitted::Protected(_));
-        (
-            admitted,
-            stage_received(packets, &mut output, format, destination, protected)?,
-        )
-    };
-    Ok(result)
+    match packets {
+        [packet] => admit_single(
+            packet,
+            registry,
+            tables,
+            policy,
+            michael,
+            format,
+            destination,
+        ),
+        _ => admit_multiple(
+            packets,
+            registry,
+            tables,
+            policy,
+            michael,
+            format,
+            destination,
+        ),
+    }
+}
+
+// Single MSDU scratch never overlaps the aggregate allocation path.
+#[inline(never)]
+fn admit_single<K: AsRef<[u8]>>(
+    packet: &Queued,
+    registry: &Registry<'_>,
+    tables: &mut KeyTables<'_, K>,
+    policy: Policy,
+    michael: &mut impl MichaelVerifier<K>,
+    format: AggregateFormat,
+    destination: &Destination<'_>,
+) -> core::result::Result<(Admitted, KVec<Delivery>), DeliveryError> {
+    // Ordinary single-MSDU traffic does not allocate admission scratch.
+    let mut slices = [&[][..]; WINDOWS];
+    let parts = [packet.part(&mut slices)?];
+    let mut output = [None];
+    let admitted = admit_views(registry, &parts, tables, policy, michael, &mut output)?;
+    let protected = matches!(&admitted, Admitted::Protected(_));
+    Ok((
+        admitted,
+        stage_received(
+            core::slice::from_ref(packet),
+            &mut output,
+            format,
+            destination,
+            protected,
+        )?,
+    ))
+}
+
+#[inline(never)]
+fn admit_multiple<K: AsRef<[u8]>>(
+    packets: &[Queued],
+    registry: &Registry<'_>,
+    tables: &mut KeyTables<'_, K>,
+    policy: Policy,
+    michael: &mut impl MichaelVerifier<K>,
+    format: AggregateFormat,
+    destination: &Destination<'_>,
+) -> core::result::Result<(Admitted, KVec<Delivery>), DeliveryError> {
+    let count = packets.len();
+    let mut slices = KVec::with_capacity(count, GFP_ATOMIC).map_err(|_| ENOMEM)?;
+    let mut parts = KVec::with_capacity(count, GFP_ATOMIC).map_err(|_| ENOMEM)?;
+    let mut output = KVec::with_capacity(count, GFP_ATOMIC).map_err(|_| ENOMEM)?;
+    for _ in 0..count {
+        slices
+            .push([&[][..]; WINDOWS], GFP_ATOMIC)
+            .map_err(|_| ENOMEM)?;
+        output.push(None, GFP_ATOMIC).map_err(|_| ENOMEM)?;
+    }
+    for (packet, storage) in packets.iter().zip(slices.iter_mut()) {
+        parts
+            .push(packet.part(storage)?, GFP_ATOMIC)
+            .map_err(|_| ENOMEM)?;
+    }
+    let admitted = admit_views(registry, &parts, tables, policy, michael, &mut output)?;
+    let protected = matches!(&admitted, Admitted::Protected(_));
+    Ok((
+        admitted,
+        stage_received(packets, &mut output, format, destination, protected)?,
+    ))
 }
 
 // Delivery consumes normalized scatter views independently of admission

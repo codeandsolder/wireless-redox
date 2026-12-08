@@ -172,6 +172,45 @@ unsafe fn head(packet: &Skb, bytes: u32) -> Result<&[u8]> {
     Ok(unsafe { core::slice::from_raw_parts(data.as_ptr(), count) })
 }
 
+/// Borrow a complete, CPU-owned linear skb without a payload copy.
+pub(crate) fn linear_bytes(packet: &Skb) -> Result<&[u8]> {
+    let shape = Shape::read(packet)?;
+    if shape.head != shape.total || shape.count != 0 {
+        return Err(EINVAL);
+    }
+    // SAFETY: HostSkb owns a live, unmapped CPU skb, and shape checked the
+    // complete linear extent. No mutable mapping can coexist with this borrow.
+    unsafe { head(packet, shape.head) }
+}
+
+/// A terminal skb whose entire CPU-owned payload was validated as linear.
+/// No mutable access or DMA mapping escapes this owner.
+pub(crate) struct Linear {
+    packet: Skb,
+    bytes: usize,
+}
+
+impl Linear {
+    pub(crate) fn new(packet: Skb) -> core::result::Result<Self, Skb> {
+        let Ok(bytes) = linear_bytes(&packet).map(<[u8]>::len) else {
+            return Err(packet);
+        };
+        Ok(Self { packet, bytes })
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: new validated the exact linear extent. The sole retained
+        // skb owner cannot be mapped, mutated or freed during this borrow.
+        unsafe {
+            core::slice::from_raw_parts(wireless_redox_skb_data(self.packet.raw()), self.bytes)
+        }
+    }
+
+    pub(crate) fn into_packet(self) -> Skb {
+        self.packet
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RawMap {
     address: u64,
@@ -287,9 +326,18 @@ struct Extended {
     _maps: Maps,
 }
 
+/// A separate wire image only for the firmware-directed native-WiFi
+/// exception. Keep both mappings alive under the original cookie;
+/// the unchanged Ethernet skb remains the sole upper packet owner.
+struct FirmwareFrame {
+    _extension: streaming::Tx,
+    _frame: streaming::Tx,
+}
+
 enum Dma {
     Direct(Single),
     Extended(KBox<Extended>),
+    Firmware(KBox<FirmwareFrame>),
 }
 
 /// Upper-layer identity/accounting travels with the original skb, not
@@ -307,6 +355,7 @@ pub(crate) struct Mapped<M> {
     dma: Dma,
     packet: Skb,
     charge: Charge<M>,
+    boot: BootIdentity,
 }
 
 impl<M> Mapped<M> {
@@ -321,10 +370,12 @@ impl<M> Mapped<M> {
             dma,
             packet,
             charge,
+            ..
         } = self;
         match dma {
             Dma::Direct(map) => drop(map),
             Dma::Extended(owner) => drop(owner),
+            Dma::Firmware(owner) => drop(owner),
         }
         (packet, charge)
     }
@@ -455,11 +506,79 @@ impl Device {
             buffer,
             qualified,
             owner: Some(Mapped {
+                boot: self.boot,
                 dma,
                 packet: input.take().ok_or(EINVAL)?,
                 charge: Charge {
                     context,
                     bytes: NonZeroU32::from(admission.total()),
+                    link: route.link(),
+                },
+            }),
+            activity: Some(activity),
+        })
+    }
+
+    /// Prepare one original clear EAPOL packet for the Ethernet VDEV's
+    /// firmware exception. Only the small exceptional frame is copied;
+    /// ordinary Ethernet packets retain the zero-copy DMA path.
+    /// All pre-doorbell failures retain the original Ethernet skb.
+    #[inline(never)]
+    pub(super) fn prepare_clear_control<'a, M: Copy>(
+        &self,
+        activity: Activity<'a>,
+        input: &mut Option<Skb>,
+        context: M,
+        route: tx_bank::Route,
+        tid: Option<wireless_ieee80211::qos::Tid>,
+        sequence: wireless_ieee80211::sequence::SequenceControl,
+    ) -> Result<Prepared<'a, M>> {
+        let original = input.as_ref().ok_or(EINVAL)?;
+        let shape = Shape::read(original)?;
+        if shape.gso || shape.partial {
+            return Err(unsupported());
+        }
+        let bytes = NonZeroU32::new(shape.total).ok_or(EINVAL)?;
+        let frame = tx_bank::ClearControl::new(route, linear_bytes(original)?, tid, sequence)
+            .map_err(|_| EINVAL)?;
+        let qualified = self
+            .banks
+            .qualify_clear_control(&frame)
+            .map_err(|_| EINVAL)?;
+        let wire = streaming::Tx::prepare(self.dma.clone(), frame.bytes(), |target| {
+            frame.encode(target).map_err(|_| EINVAL)
+        })?;
+        let mapping = Mapping::new(wire.window().address(), NonZeroU32::from(frame.bytes()))
+            .map_err(|_| EOVERFLOW)?;
+        let extent = mapping.buffer(0, frame.bytes()).map_err(|_| EINVAL)?;
+        let descriptor = tcl::clear_control_extension(extent).map_err(|_| EINVAL)?;
+        let size = NonZeroU16::new(tcl::FIRMWARE_EXTENSION_BYTES_U16).ok_or(EINVAL)?;
+        let extension = streaming::Tx::prepare(self.dma.clone(), size, |target| {
+            target.copy_from_slice(&descriptor);
+            Ok(())
+        })?;
+        let mapping = Mapping::new(extension.window().address(), NonZeroU32::from(size))
+            .map_err(|_| EOVERFLOW)?;
+        let buffer = CommandBuffer::Extension(mapping.buffer(0, size).map_err(|_| EINVAL)?);
+        qualified.policy().command(0, buffer).map_err(|_| EINVAL)?;
+        let dma = Dma::Firmware(KBox::new(
+            FirmwareFrame {
+                _extension: extension.into_owner(),
+                _frame: wire.into_owner(),
+            },
+            GFP_ATOMIC,
+        )?);
+        Ok(Prepared {
+            boot: self.boot,
+            buffer,
+            qualified,
+            owner: Some(Mapped {
+                boot: self.boot,
+                dma,
+                packet: input.take().ok_or(EINVAL)?,
+                charge: Charge {
+                    context,
+                    bytes,
                     link: route.link(),
                 },
             }),
@@ -482,6 +601,13 @@ pub(crate) struct Prepared<'a, M> {
 impl<M> Prepared<'_, M> {
     pub(crate) const fn route(&self) -> tx_bank::Route {
         self.qualified.route()
+    }
+
+    /// The original DMA mapping is still private to this staging slot.
+    /// If false after an error, the physical pool may retain its owner;
+    /// release the empty staging activity and fence that original pool.
+    pub(crate) const fn is_private(&self) -> bool {
+        self.owner.is_some()
     }
 
     pub(crate) fn cancel(mut self) -> Option<(Skb, Charge<M>)> {
@@ -641,6 +767,8 @@ pub(crate) struct Completed<M> {
     pub charge: Charge<M>,
     pub acknowledged: bool,
     pub status: Option<wbm::Completion>,
+    /// True if any part of the original packet required fenced retirement.
+    pub fenced: bool,
 }
 
 impl<M> Completed<M> {
@@ -649,6 +777,7 @@ impl<M> Completed<M> {
             packet,
             charge,
             acknowledged: completed.acknowledged,
+            fenced: completed.fenced,
             status: None,
         })
     }
@@ -686,6 +815,7 @@ pub(crate) fn complete<M: Copy>(
                     packet,
                     charge,
                     acknowledged: terminal.release().acknowledged(),
+                    fenced: false,
                     status: Some(completion),
                 }),
             })
@@ -746,6 +876,9 @@ pub(crate) fn aborted<M: Copy>(
 ) -> core::result::Result<Retired<M>, Owner<M>> {
     match owner {
         Owner::Packet(owner) => {
+            if !proof.contains(owner.boot) {
+                return Err(Owner::Packet(owner));
+            }
             let (packet, charge) = owner.complete();
             Ok(Retired {
                 charge,
@@ -755,6 +888,7 @@ pub(crate) fn aborted<M: Copy>(
                     packet,
                     charge,
                     acknowledged: false,
+                    fenced: true,
                     status: None,
                 }),
             })
