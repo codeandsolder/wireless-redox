@@ -11,7 +11,7 @@ contains exactly `wireless_ath12k_native separate\n`. The diagnostic
 package is not the physical module and must never install this marker.
 
 The external OpenWrt implementation is checkpointed at
-[f9c8f28e36d2fd7163c76cb49f0a0c9b055d1227](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/f9c8f28e36d2fd7163c76cb49f0a0c9b055d1227)
+[0df7e3afc0301be20f3075c0420589d30b7b20c9](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/0df7e3afc0301be20f3075c0420589d30b7b20c9)
 on `wave7-native-production-20261207-8e61`, based on OpenWrt main
 `3ab0d21f1369688c2728f5163740535be4250750`. It adds an opt-in
 `acer_wave7_native` image and production-only package, preserves stock
@@ -301,3 +301,20 @@ the detached signature is absent from both. The firmware custom path
 is empty. This confirms the actual deployed image needs the signed
 pair update, without any device write or change to the lab country.
 Lease released.
+
+The signed APK regression now has ten rejection cases. Two actual
+copies of the built APK are re-signed by an independent ephemeral
+ECDSA key or stripped of signatures. The foreign key independently
+authenticates its derived package; the production gate rejects it,
+the unsigned package, and an invalid package followed by a valid one.
+It rejects symlinked image trust and firmware parent directories,
+even if the redirected bytes match. The real APK uses v3 noarch.
+The retained stock SquashFS confirms /etc/apk/keys and /lib/firmware
+are real root-owned directories, not symlinks.
+
+The target Kbuild replay must enter the actual Qualcomm target
+Makefile, not merely include kernel.mk from a standalone makefile:
+the latter lacks the target context and emits an empty KERNELRELEASE.
+The actual target resolves LINUX_VERSION=6.18.64, raw compiler path,
+staging and Rust linker correctly. Reuse prepared objects only with
+matching Kbuild commands; never suppress command-dependency checking.
