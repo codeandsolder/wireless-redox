@@ -352,6 +352,43 @@ pub struct Peer {
     pub estimator: EstimatorDiagnostics,
 }
 
+/// Signed result of the original PHY fine estimator, before multiplication
+/// by 50/64.
+///
+/// This is a raw device-specific correction, not the shared
+/// calibrated ranging uncertainty or proof of measurement ownership.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FineEstimate(i16);
+
+impl FineEstimate {
+    /// Explicit zero correction, for pre-fine diagnostic arithmetic.
+    pub const ZERO: Self = Self(0);
+
+    /// Accept the signed 14-bit estimator domain, not a scaled magnitude.
+    #[must_use = "retain the signed estimator result"]
+    pub const fn new(value: i16) -> Option<Self> {
+        if value >= -8192 && value <= 8191 {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    /// The original signed estimate.
+    #[must_use = "preserve the unscaled signed estimator output"]
+    pub const fn raw(self) -> i16 {
+        self.0
+    }
+
+    /// Apply the firmware's magnitude-first 50/64 scaling, then restore sign.
+    /// Both signs truncate toward zero; an arithmetic shift of the signed
+    /// product would round negative nonmultiples in the wrong direction.
+    #[must_use = "use the correction in nominal 250 ps workspace ticks"]
+    pub fn scaled_ticks(self) -> i64 {
+        i64::from(self.0) * 50 / 64
+    }
+}
+
 /// Retained timing correction inputs from the hardware result workspace.
 ///
 /// These are post-processing values, not the original signed input record.
@@ -371,6 +408,10 @@ pub struct WorkspaceCorrection {
     pub fraction: i16,
     /// Retained scaled fine correction (+0xd2) after sign handling.
     pub fine: i16,
+    /// Last signed estimator output (+0xd0), not necessarily the average.
+    pub last_fine_estimate: i16,
+    /// Original path-count byte (+0x16c), controlling estimator repetitions.
+    pub fine_paths: u8,
     /// Raw global calibration-table enable byte (one enables the table path).
     pub table_state: u8,
     /// Retained correction accumulator (+0x14c), after any table update.
@@ -385,6 +426,22 @@ fn coarse_with_corrections(coarse: u64, fraction: i64, width: u8, fine: i64) -> 
 }
 
 impl WorkspaceCorrection {
+    /// Recover the candidate pre-scaling signed estimate for a single-pass
+    /// result. The outer estimator iterates through `paths >> 2` inclusive;
+    /// after more than one pass the last estimate is not necessarily the
+    /// averaged input to timestamp correction.
+    ///
+    /// The magnitude must reproduce the retained scaled result. This checks
+    /// internal consistency only, not freshness or hardware estimator success.
+    #[must_use = "reject an ambiguous or inconsistent retained fine estimate"]
+    pub fn single_pass_fine(self) -> Option<FineEstimate> {
+        if !(1..=3).contains(&self.fine_paths) {
+            return None;
+        }
+        let estimate = FineEstimate::new(self.last_fine_estimate)?;
+        (estimate.scaled_ticks().abs() == i64::from(self.fine)).then_some(estimate)
+    }
+
     /// Reconstruct the four possible sign combinations of the non-format-one,
     /// table-disabled coarse correction path at 0xe006093a..0xe0060a70.
     ///
@@ -576,6 +633,8 @@ impl Snapshot {
                     alternate: ticks(work, 0x134, 0x138),
                     fraction: i16::from_le_bytes(array(work, 0x116)),
                     fine: i16::from_le_bytes(array(work, 0xd2)),
+                    last_fine_estimate: i16::from_le_bytes(array(work, 0xd0)),
+                    fine_paths: work[0x16c],
                     table_state: region[0x3_00a1],
                     table_bias: i32::from_le_bytes(array(work, 0x14c)),
                 },
@@ -892,14 +951,15 @@ impl PhyTimingInput {
         ((self.width_config >> 24) & 0xf) as u8
     }
 
-    /// Second-lane coarse computation before fine and optional table correction.
+    /// Second-lane coarse computation including the supplied signed fine
+    /// estimate, before optional calibration-table correction.
     ///
     /// The firmware interprets bit 10 as the sign, extending from that bit
     /// only when it is set. Unlike the workspace's later magnitude, the
     /// latched register retains the sign. Return no value for the alternate
     /// format, whose calculation uses a different counter.
     #[must_use = "the result is not a calibrated timestamp"]
-    pub fn second_before_fine_and_table(self) -> Option<u64> {
+    pub fn second_before_table(self, fine: FineEstimate) -> Option<u64> {
         if self.alternate_format() {
             return None;
         }
@@ -913,7 +973,7 @@ impl PhyTimingInput {
             self.coarse(),
             fraction,
             self.width_shift(),
-            0,
+            fine.scaled_ticks(),
         ))
     }
 }

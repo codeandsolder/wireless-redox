@@ -631,6 +631,8 @@ fn coarse_reconstruction_preserves_sign_ambiguity_wrap_and_path_gates() {
         alternate: 0x1234,
         fraction: 2,
         fine: 7,
+        last_fine_estimate: 0,
+        fine_paths: 0,
         table_state: 0,
         table_bias: 123,
     };
@@ -842,7 +844,7 @@ fn raw_timing_report_rejects_bad_packet_geometry() {
 #[test]
 fn latched_phy_and_raw_report_reconstruct_pre_correction_intervals() -> Result<(), String> {
     use wireless_ieee80211::scatter::Span;
-    use wireless_mt7925::ftm::{PhyTimingInput, TimingReport};
+    use wireless_mt7925::ftm::{FineEstimate, PhyTimingInput, TimingReport};
 
     // First two successive hardware reports and their latched register
     // captures from h0aoGA. The external dialog feedback is 139778992
@@ -910,7 +912,7 @@ fn latched_phy_and_raw_report_reconstruct_pre_correction_intervals() -> Result<(
         assert_eq!(phy.fraction_bits(), fraction);
         assert_eq!(phy.width_shift(), 0);
         assert_eq!(report.input().first_before_table(), a);
-        assert_eq!(phy.second_before_fine_and_table(), Some(b));
+        assert_eq!(phy.second_before_table(FineEstimate::ZERO), Some(b));
         assert_eq!((a - b) * 250, interval);
     }
     Ok(())
@@ -918,7 +920,7 @@ fn latched_phy_and_raw_report_reconstruct_pre_correction_intervals() -> Result<(
 
 #[test]
 fn phy_coarse_wrap_preserves_signed_fraction_and_format_boundary() {
-    use wireless_mt7925::ftm::PhyTimingInput;
+    use wireless_mt7925::ftm::{FineEstimate, PhyTimingInput};
 
     let mut phy = PhyTimingInput {
         words: [0; 7],
@@ -927,16 +929,19 @@ fn phy_coarse_wrap_preserves_signed_fraction_and_format_boundary() {
     // -1 at the original 11-bit sign boundary, 50 ticks at width shift 2.
     phy.words[2] = 0x7ff00;
     phy.words[4] = 1536;
-    assert_eq!(phy.second_before_fine_and_table(), Some((1_u64 << 48) - 50));
+    assert_eq!(
+        phy.second_before_table(FineEstimate::ZERO),
+        Some((1_u64 << 48) - 50)
+    );
     // Full high counter word is retained; not a 32-bit timestamp.
     phy.words[5] = 1;
     assert_eq!(phy.coarse(), (1_u64 << 32) + 1536);
     assert_eq!(
-        phy.second_before_fine_and_table(),
+        phy.second_before_table(FineEstimate::ZERO),
         Some((1_u64 << 32) * 25 - 50)
     );
     phy.words[3] = 1 << 22;
-    assert_eq!(phy.second_before_fine_and_table(), None);
+    assert_eq!(phy.second_before_table(FineEstimate::ZERO), None);
 }
 
 #[test]
@@ -1042,5 +1047,102 @@ fn captured_timing_report_sequence_skips_zero_and_distinguishes_retries() -> Res
     unqualified[4] = 0;
     let timing = TimingReport::parse(Span::linear(&unqualified)).map_err(|e| format!("{e:?}"))?;
     assert_eq!(timing.input().rx_vector_candidate(), None);
+    Ok(())
+}
+
+#[test]
+fn captured_single_pass_fine_estimates_reproduce_scaled_and_stored_timestamps() -> Result<(), String>
+{
+    use wireless_mt7925::ftm::FineEstimate;
+
+    // Seven newly completed stock firmware results, repeated unchanged
+    // across adjacent capture records. Exact raw estimates at +0xd0,
+    // scaled magnitudes at +0xd2, and stored second-lane timestamp.
+    // 3TJIIS, n1xbwj, lKQ4c8, I5jTjs; hashes and selectors in #375.
+    for (coarse, fraction, raw, scaled, stored, status) in [
+        (1_394_682_u32, 68_u16, 910_i16, 710_i16, 34_842_960_u32, 0),
+        (9_946_528, 74, 824, 643, 248_640_243, 0),
+        (1_052_146, 49, 1035, 808, 26_275_858, 0),
+        (11_986_360, 82, 1018, 795, 299_637_795, 16),
+        (700_924, 42, 876, 684, 17_493_784, 0),
+        (1_534_942, 78, 890, 695, 38_351_445, 16),
+        (11_701_724, 57, 898, 701, 292_516_801, 16),
+    ] {
+        let mut ram = active_capture();
+        ram[0x5da9c] = 0;
+        ram[0x5daa0] = 0;
+        ram[0x5daa8] = status;
+        ram[0x5daaa..0x5daac].copy_from_slice(&fraction.to_le_bytes());
+        ram[0x5dac0..0x5dac4].copy_from_slice(&coarse.to_le_bytes());
+        ram[0x5dac4..0x5dac6].fill(0);
+        ram[0x5da64..0x5da66].copy_from_slice(&raw.to_le_bytes());
+        ram[0x5da66..0x5da68].copy_from_slice(&scaled.to_le_bytes());
+        ram[0x5db00] = 2;
+        ram[0x5dad0..0x5dad4].copy_from_slice(&stored.to_le_bytes());
+        ram[0x5dad4..0x5dad6].fill(0);
+        ram[0x300a1] = 0;
+        let snap = Snapshot::decode(&ram).map_err(|e| format!("{e:?}"))?;
+        let correction = snap.workspace.correction;
+        let estimate = correction.single_pass_fine().ok_or("missing estimate")?;
+        assert_eq!(estimate.raw(), raw);
+        assert_eq!(estimate.scaled_ticks(), i64::from(scaled));
+        // Recreate the independently recovered raw PHY register geometry
+        // using the observed positive fractional input for these records.
+        // Expected second value is the actual firmware stored result.
+        let phy = wireless_mt7925::ftm::PhyTimingInput {
+            words: [0, 0, u32::from(fraction) << 8, 0, coarse, 0, 0],
+            width_config: 0,
+        };
+        assert_eq!(phy.second_before_table(estimate), Some(u64::from(stored)));
+        assert_eq!(snap.workspace.pair.second, u64::from(stored));
+        assert_eq!(snap.workspace.status, status);
+        assert_eq!(
+            wireless_mt7925::ftm::WorkspaceCorrection {
+                fine_paths: 4,
+                ..correction
+            }
+            .single_pass_fine(),
+            None
+        );
+        assert_eq!(
+            wireless_mt7925::ftm::WorkspaceCorrection {
+                fine: scaled + 1,
+                ..correction
+            }
+            .single_pass_fine(),
+            None
+        );
+    }
+    assert_eq!(FineEstimate::new(-8193), None);
+    assert_eq!(FineEstimate::new(8192), None);
+    Ok(())
+}
+
+#[test]
+fn signed_fine_scaling_and_counter_wrap() -> Result<(), String> {
+    use wireless_mt7925::ftm::{FineEstimate, PhyTimingInput};
+    let negative = FineEstimate::new(-65).ok_or("negative estimate")?;
+    let positive = FineEstimate::new(65).ok_or("positive estimate")?;
+    assert_eq!(negative.scaled_ticks(), -50);
+    assert_eq!(positive.scaled_ticks(), 50);
+    assert_eq!(
+        FineEstimate::new(-1).map(FineEstimate::scaled_ticks),
+        Some(0)
+    );
+    assert_eq!(
+        FineEstimate::new(-8192).map(FineEstimate::scaled_ticks),
+        Some(-6400)
+    );
+    assert_eq!(
+        FineEstimate::new(8191).map(FineEstimate::scaled_ticks),
+        Some(6399)
+    );
+
+    let phy = PhyTimingInput {
+        words: [0, 0, 0, 0, 1536, 0, 0],
+        width_config: 0,
+    };
+    assert_eq!(phy.second_before_table(negative), Some((1_u64 << 48) - 50));
+    assert_eq!(phy.second_before_table(positive), Some(50));
     Ok(())
 }
