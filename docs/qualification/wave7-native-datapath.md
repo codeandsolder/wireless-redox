@@ -324,3 +324,10 @@ compatibility layer is introduced. Actual module/control attachment and
 fence remain dependent on #355/#356/#354, and full physical traffic on
 #311. The validator must reconcile the published interfaces and run the
 target qualification on the actual combined source.
+
+3579c29 registers the actual Wave7 probe and per-object stack metadata
+in the submitted source, including the owned Prepared/PreparedTso API
+migration. Thus serial validation can build the merged candidate directly
+without a scratch prerequisite or probe overlay. The #355 owner was
+notified of the limited overlapping probe/Kbuild scope; publication
+remains ordered after #355, #356 and #361.
