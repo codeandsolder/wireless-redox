@@ -115,14 +115,12 @@ impl Hardware {
 
 /// Inputs to the original native radio's firmware country transaction.
 pub(crate) struct ScanPolicy<'a> {
-    pub domain: &'a super::regdb::Domain,
+    /// Explicit user country request, or None for the original boot domain.
+    pub country: Option<wireless_ath12k::wmi_regulatory::Country>,
     pub channels: &'a [wireless_cfg80211::regulatory::RadioChannel],
     pub board: wireless_cfg80211::regulatory::Source<'a>,
     pub firmware: wireless_ath12k::regulatory_policy::Policy,
     pub expires_ms: u64,
-    /// False only for initial world policy, which intersects the original
-    /// boot firmware rules rather than sending an unsolicited country hint.
-    pub program_country: bool,
 }
 
 impl Published {
@@ -192,9 +190,9 @@ impl Published {
         self.0.hardware.bands.bands()
     }
 
-    /// Prepare a native scan list from the original authenticated domain
-    /// and actual independent board limits. Country identity and host
-    /// rules cannot be supplied as unrelated inputs.
+    /// Prepare a native scan list from actual board limits. Wave7 is
+    /// firmware self-managed: the global regdb report is not its domain.
+    /// The original firmware country transaction selects the radio rules.
     pub(crate) fn scan_input(
         &self,
         input: ScanPolicy<'_>,
@@ -207,29 +205,19 @@ impl Published {
         use wireless_cfg80211::regulatory as rf;
         let host = rf::HostScanPolicy {
             channels: input.channels,
-            kernel: input.domain.source(),
+            kernel: rf::HostDomain::SelfManaged,
             board: input.board,
             environment: match input.firmware.environment {
                 Environment::Unknown => rf::Environment::Unknown,
                 Environment::Indoor => rf::Environment::Indoor,
                 Environment::Outdoor => rf::Environment::Outdoor,
             },
-            dfs_region: input.domain.dfs_region(),
-        };
-        let country = if input.program_country {
-            Some(
-                wireless_ath12k::wmi_regulatory::Country::new(input.domain.alpha2())
-                    .map_err(|_| EINVAL)?,
-            )
-        } else if input.domain.alpha2() == *b"00" {
-            None
-        } else {
-            return Err(EINVAL);
+            dfs_region: rf::DfsRegion::Unset,
         };
         super::regulatory_control::Input::native(
             &self.0.hardware.bands,
             host,
-            country,
+            input.country,
             input.firmware,
             input.expires_ms,
             power,

@@ -77,7 +77,9 @@ fn radio(id: NonZeroU64) -> TestResult<Rf> {
             history,
             policy: rf::Policy {
                 channels: &CHANNELS,
-                kernel: rf::Source::constraints(&RULES),
+                kernel: wireless_cfg80211::regulatory::HostDomain::Managed(
+                    rf::Source::constraints(&RULES),
+                ),
                 firmware: rf::Source::constraints(&RULES),
                 board: rf::Source::constraints(&RULES),
                 environment: rf::Environment::Indoor,

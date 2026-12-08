@@ -660,6 +660,28 @@ impl<'a> Source<'a> {
     }
 }
 
+/// Ownership of the host regulatory domain for one physical radio.
+#[derive(Clone, Copy, Debug)]
+pub enum HostDomain<'a> {
+    /// A kernel-managed radio must additionally obey the global domain.
+    Managed(Source<'a>),
+    /// The actual acknowledged firmware domain is authoritative for
+    /// a self-managed radio. The global nl80211 report is not a
+    /// second radio constraint. Firmware and board limits remain required.
+    SelfManaged,
+}
+
+impl<'a> HostDomain<'a> {
+    /// Additional global constraints only for kernel-managed devices.
+    #[must_use]
+    pub const fn source(self) -> Option<Source<'a>> {
+        match self {
+            Self::Managed(source) => Some(source),
+            Self::SelfManaged => None,
+        }
+    }
+}
+
 /// Host and board inputs for a firmware scan-list candidate.
 ///
 /// The firmware rule event is deliberately not included: country selection
@@ -669,8 +691,8 @@ impl<'a> Source<'a> {
 pub struct HostScanPolicy<'a> {
     /// Original physical primary-channel inventory.
     pub channels: &'a [RadioChannel],
-    /// Verified host regulatory domain.
-    pub kernel: Source<'a>,
+    /// Host domain ownership, independent of board constraints.
+    pub kernel: HostDomain<'a>,
     /// Independent board/SAR/user limits.
     pub board: Source<'a>,
     /// Qualified installation environment.
@@ -692,7 +714,7 @@ pub struct ScanCeiling {
 }
 
 impl HostScanPolicy<'_> {
-    /// Resolve a candidate from the two actual independent host sources.
+    /// Resolve a candidate from actual board and applicable host limits.
     /// Use the same rule intersection and geometry as RF admission; do
     /// not substitute a guessed firmware authority or create a grant.
     ///
@@ -736,7 +758,9 @@ impl HostScanPolicy<'_> {
             restrictions: entry.restrictions,
             ..Admission::default()
         };
-        rule_constraints(self.kernel, request, sub, &mut host)?;
+        if let Some(kernel) = self.kernel.source() {
+            rule_constraints(kernel, request, sub, &mut host)?;
+        }
         let mut board = Admission::default();
         rule_constraints(self.board, request, sub, &mut board)?;
         if board.limits.conducted_mbm.is_none() {
@@ -767,8 +791,8 @@ impl HostScanPolicy<'_> {
 pub struct Policy<'a> {
     /// Explicit physical channel inventory.
     pub channels: &'a [RadioChannel],
-    /// Kernel authority.
-    pub kernel: Source<'a>,
+    /// Host domain ownership for this physical radio.
+    pub kernel: HostDomain<'a>,
     /// Firmware authority.
     pub firmware: Source<'a>,
     /// Board/SAR/user authority.
@@ -777,7 +801,8 @@ pub struct Policy<'a> {
     pub environment: Environment,
     /// Absolute monotonic expiry of this snapshot, milliseconds.
     pub expires_ms: u64,
-    /// Common qualified kernel/firmware DFS regulatory region.
+    /// Qualified DFS region: firmware for self-managed radios, common
+    /// host/firmware region for kernel-managed radios.
     pub dfs_region: DfsRegion,
     /// Qualified DFS nonoccupancy interval; never below Linux's 30 min.
     pub nop_ms: u64,
@@ -801,8 +826,11 @@ impl Policy<'_> {
                         .iter()
                         .any(|old| old.channel == entry.channel)
             })
-            && [self.kernel, self.firmware, self.board]
-                .iter()
+            && self
+                .kernel
+                .source()
+                .into_iter()
+                .chain([self.firmware, self.board])
                 .all(|source| {
                     !source.rules.is_empty() && source.rules.iter().all(|rule| rule.raw_valid())
                 })
@@ -1105,7 +1133,7 @@ impl Policy<'_> {
                 restrictions: entry.restrictions,
                 ..Admission::default()
             };
-            for source in [self.kernel, self.firmware] {
+            for source in self.kernel.source().into_iter().chain([self.firmware]) {
                 rule_constraints(source, request, sub, &mut local)?;
             }
             let mut board = Admission::default();
@@ -1183,7 +1211,7 @@ pub trait PolicyProvider {
 #[derive(Debug)]
 pub struct OwnedPolicy<C, S> {
     channels: C,
-    kernel: (Selection, S),
+    kernel: Option<(Selection, S)>,
     firmware: (Selection, S),
     board: (Selection, S),
     environment: Environment,
@@ -1208,7 +1236,11 @@ impl<C: AsRef<[RadioChannel]>, S: AsRef<[Rule]>> OwnedPolicy<C, S> {
     ) -> Result<Self, E> {
         Ok(Self {
             channels: copy_channels(policy.channels)?,
-            kernel: (policy.kernel.selection, copy_rules(policy.kernel.rules)?),
+            kernel: policy
+                .kernel
+                .source()
+                .map(|source| Ok((source.selection, copy_rules(source.rules)?)))
+                .transpose()?,
             firmware: (
                 policy.firmware.selection,
                 copy_rules(policy.firmware.rules)?,
@@ -1237,7 +1269,12 @@ impl<C: AsRef<[RadioChannel]>, S: AsRef<[Rule]>> PolicyProvider for OwnedPolicy<
         }
         Policy {
             channels: self.channels.as_ref(),
-            kernel: source(&self.kernel),
+            kernel: self
+                .kernel
+                .as_ref()
+                .map_or(HostDomain::SelfManaged, |owned| {
+                    HostDomain::Managed(source(owned))
+                }),
             firmware: source(&self.firmware),
             board: source(&self.board),
             environment: self.environment,
