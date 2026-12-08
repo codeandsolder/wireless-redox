@@ -216,8 +216,8 @@ impl Boot {
         Ok(())
     }
 
-    /// Program the twelve fixed legacy rate entries consumed by Connac3
-    /// descriptors. These are the reference `MT792x` indices 14 through 25.
+    /// Program the fixed legacy and HE management-rate entries consumed
+    /// by Connac3 descriptors, using the native rate table inventory.
     /// No TX producer may run until the table has been initialized.
     /// # Errors
     /// Wrong epoch, firmware not ready, or checked register access failed.
@@ -236,14 +236,10 @@ impl Boot {
             const CONTROL: Address = Address::Physical(0x820d_43b0);
             const DATA0: Address = Address::Physical(0x820d_43b8);
             const DATA1: Address = Address::Physical(0x820d_43bc);
-            // MT_TX_RATE_MODE=bits 9:6, MT_TX_RATE_IDX=bits 5:0.
-            // CCK mode zero; OFDM mode one.
-            for (index, rate) in (u32::from(crate::legacy::FIRST_SLOT)..).zip(crate::legacy::RATES)
-            {
-                regs.write(DATA0, rate.fixed_word())
-                    .map_err(Error::Register)?;
+            for (index, word) in crate::legacy::fixed_table() {
+                regs.write(DATA0, word).map_err(Error::Register)?;
                 regs.write(DATA1, 1 << 6).map_err(Error::Register)?;
-                regs.write(CONTROL, (1 << 31) | (1 << 16) | index)
+                regs.write(CONTROL, (1 << 31) | (1 << 16) | u32::from(index))
                     .map_err(Error::Register)?;
             }
             // Flush posted writes through the same mapped register window.

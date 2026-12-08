@@ -480,6 +480,7 @@ fn key_operations_and_owner_checks() -> TestResult {
         interface: target.interface,
         index: 1,
         peer: Some(PEER),
+        link: None,
         cipher: Some(0x000f_ac04),
         sequence: Some(&[1, 2, 3, 4, 5, 6]),
     };
@@ -1625,6 +1626,7 @@ fn owned_split_confirm(
 fn protected_association_message() -> TestResult<Vec<u8>> {
     message(u::NL80211_CMD_ASSOCIATE, |a| {
         index(a)?;
+        a.u32(u::NL80211_ATTR_USE_MFP, 1)?;
         a.push(u::NL80211_ATTR_MAC, &PEER)?;
         a.push(u::NL80211_ATTR_SSID, b"test")?;
         a.u32(u::NL80211_ATTR_WIPHY_FREQ, 2412)?;
@@ -1647,9 +1649,12 @@ fn protected_association_message() -> TestResult<Vec<u8>> {
 )]
 fn runtime_retains_split_retry_and_actual_association_until_native_drain() -> TestResult {
     use wireless_cfg80211::runtime::connection::{
-        Authentication, Connection, DriverCompletion, Selection,
+        Authentication, Connection, DriverCompletion, ManagementProtection, Selection,
     };
-    use wireless_mac80211::mlme::{AuthOwner, Work, policy::Algorithm};
+    use wireless_mac80211::{
+        mlme::{AuthOwner, Work, policy::Algorithm},
+        pmf::Peer,
+    };
     let mut authority = authority()?;
     let mut registry = authority.registry();
     let target = setup(&mut registry, Role::Station)?;
@@ -1723,29 +1728,97 @@ fn runtime_retains_split_retry_and_actual_association_until_native_drain() -> Te
         &mut decode,
         8,
     ))?;
-    assert!(matches!(effect.work, Work::MarkAuthenticated(_)));
+    let Work::MarkAuthenticated(mark) = effect.work else {
+        return Err("mark authenticated".into());
+    };
     assert!(incoming.is_none());
     let policy = connection
         .association()
         .ok_or("missing association request")?
         .port_policy();
     assert!(policy.protected_data && policy.clear_control);
+    assert_eq!(connection.management_peer(&native), Err(Error::BUSY));
+    assert_eq!(
+        connection.authentication_peer(&native),
+        Ok(Peer::Known {
+            associated: false,
+            pmf: false,
+            pairwise_required: false,
+            beacon_required: false,
+            encrypted_association: false,
+        })
+    );
+    let Work::PrepareAssociation(prepare) = checked(connection.complete_driver(
+        &mut native,
+        mark,
+        DriverCompletion::Authenticated(true),
+        9,
+    ))?
+    .work
+    else {
+        return Err("prepare association".into());
+    };
+    let Work::SendAssociation(tx, _) = checked(connection.complete_driver(
+        &mut native,
+        prepare,
+        DriverCompletion::AssociationPrepared(true),
+        10,
+    ))?
+    .work
+    else {
+        return Err("send association".into());
+    };
+    let plan = checked(connection.association_tx(&native, tx, &mut decode))?;
+    assert_eq!(plan.request().crypto.mfp, 1);
+    assert_eq!(connection.management_peer(&native), Err(Error::BUSY));
+    let id = connection.binding().id();
+    assert_eq!(
+        connection.qualify_management(&native, id, ManagementProtection::default()),
+        Err(Error::INVALID)
+    );
+    let selected = ManagementProtection {
+        pmf: true,
+        beacon: false,
+    };
+    checked(connection.qualify_management(&native, id, selected))?;
+    checked(connection.qualify_management(&native, id, selected))?;
+    assert_eq!(
+        connection.qualify_management(
+            &native,
+            id,
+            ManagementProtection {
+                pmf: true,
+                beacon: true
+            }
+        ),
+        Err(Error::BUSY)
+    );
+    assert_eq!(
+        connection.management_peer(&native),
+        Ok(Peer::Known {
+            associated: false,
+            pmf: true,
+            pairwise_required: false,
+            beacon_required: false,
+            encrypted_association: false,
+        })
+    );
     let mut slot = Some(connection);
     assert_eq!(
-        Connection::drained(&mut slot, &mut native, prep, 9).err(),
+        Connection::drained(&mut slot, &mut native, prep, 11).err(),
         Some(Error::NOT_CONNECTED)
     );
     assert!(cache.expire(100_000, None).is_none());
     let Work::Drain(drain, _) = checked(slot.as_mut().ok_or("connection")?.socket_closed(
         &mut native,
         context().socket,
-        10,
+        12,
     ))?
     .work
     else {
         return Err("drain".into());
     };
-    let retired = checked(Connection::drained(&mut slot, &mut native, drain, 11))?;
+    let retired = checked(Connection::drained(&mut slot, &mut native, drain, 13))?;
     assert!(slot.is_none());
     let original = retired.association.ok_or("lost association")?.into_buffer();
     assert_eq!(original.as_ptr(), pointer);
@@ -2132,5 +2205,128 @@ fn runtime_driver_completion_and_exact_timer_retry() -> TestResult {
     let original = retired.primary.into_buffer();
     assert_eq!(original.as_ptr(), pointer);
     checked(cache.release(retired.bss))?;
+    Ok(())
+}
+
+#[test]
+fn station_authorization_is_connection_wide_and_exact() -> TestResult {
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let mut flags = [0; 8];
+    let authorized = 1u32 << u::NL80211_STA_FLAG_AUTHORIZED;
+    flags[..4].copy_from_slice(&authorized.to_ne_bytes());
+    for open in [true, false] {
+        flags[4..].copy_from_slice(&(if open { authorized } else { 0 }).to_ne_bytes());
+        let msg = message(u::NL80211_CMD_SET_STATION, |a| {
+            index(a)?;
+            a.push(u::NL80211_ATTR_MAC, &PEER)?;
+            a.push(u::NL80211_ATTR_STA_FLAGS2, &flags)
+        })?;
+        let Operation::SetStation(resolved, peer) =
+            checked(prepare(context(), &msg, 0, &registry, &frontend))?.operation
+        else {
+            return Err("set station".into());
+        };
+        assert_eq!(resolved, target);
+        assert_eq!(checked(peer.authorization())?, (PEER, open));
+        let mut mixed = peer;
+        mixed.flags = Some((authorized | 4, authorized));
+        assert_eq!(mixed.authorization(), Err(Error::UNSUPPORTED));
+        let mut linked = peer;
+        linked.link = Some(0);
+        assert_eq!(linked.authorization(), Err(Error::UNSUPPORTED));
+        let mut changed = peer;
+        changed.aid = Some(1);
+        assert_eq!(changed.authorization(), Err(Error::UNSUPPORTED));
+        let mut missing = peer;
+        missing.address = None;
+        assert_eq!(missing.authorization(), Err(Error::INVALID));
+    }
+    Ok(())
+}
+
+#[test]
+fn association_protection_uses_exact_ap_and_station_rsn() -> TestResult {
+    use wireless_cfg80211::runtime::connection::ManagementProtection;
+    use wireless_ieee80211::security::rsn::Rsn;
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let msg = message(u::NL80211_CMD_ASSOCIATE, |a| {
+        index(a)?;
+        a.push(u::NL80211_ATTR_MAC, &PEER)?;
+        a.push(u::NL80211_ATTR_SSID, b"test")?;
+        a.u32(u::NL80211_ATTR_WIPHY_FREQ, 2412)?;
+        a.flag(u::NL80211_ATTR_PRIVACY)?;
+        a.u32(u::NL80211_ATTR_WPA_VERSIONS, 2)?;
+        a.u32(u::NL80211_ATTR_CIPHER_SUITE_GROUP, CIPHERS[0])?;
+        a.push(
+            u::NL80211_ATTR_CIPHER_SUITES_PAIRWISE,
+            &CIPHERS[0].to_ne_bytes(),
+        )?;
+        a.push(u::NL80211_ATTR_AKM_SUITES, &AKMS[0].to_ne_bytes())?;
+        a.u32(u::NL80211_ATTR_USE_MFP, 1)
+    })?;
+    let Operation::Associate(request) =
+        checked(prepare(context(), &msg, 0, &registry, &frontend))?.operation
+    else {
+        return Err("association".into());
+    };
+    let mut limits = frontend.limits(target.id().wiphy());
+    let mut ap = vec![
+        48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0xc0, 0,
+    ];
+    let mut sta = ap.clone();
+    sta[20] = 0x80;
+    let selected = checked(ManagementProtection::negotiate(
+        request.crypto,
+        limits,
+        &ap,
+        &sta,
+    ))?;
+    assert_eq!(
+        selected,
+        ManagementProtection {
+            pmf: true,
+            beacon: false
+        }
+    );
+    let parsed = checked(Rsn::from_ies(&sta))?.ok_or("rsn")?;
+    assert_eq!(parsed.management, 0x000f_ac06);
+    assert_eq!(parsed.pairwise.iter().collect::<Vec<_>>(), [0x000f_ac04]);
+    assert!(parsed.capable() && !parsed.required());
+    sta[20] = 0;
+    assert!(ManagementProtection::negotiate(request.crypto, limits, &ap, &sta).is_err());
+    sta[20] = 0x80;
+    sta[19] = 1; // different AKM from the original AP and accepted request
+    assert!(ManagementProtection::negotiate(request.crypto, limits, &ap, &sta).is_err());
+    sta[19] = 2;
+    let ext = [127, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
+    ap.extend(ext);
+    sta.extend(ext);
+    assert_eq!(
+        ManagementProtection::negotiate(request.crypto, limits, &ap, &sta),
+        Err(Error::UNSUPPORTED)
+    );
+    limits.features = limits.features.union(Qualified::BEACON_PROTECTION);
+    assert_eq!(
+        checked(ManagementProtection::negotiate(
+            request.crypto,
+            limits,
+            &ap,
+            &sta
+        ))?,
+        ManagementProtection {
+            pmf: true,
+            beacon: true
+        }
+    );
+    sta.extend_from_slice(&ap[..22]); // duplicate RSNE
+    assert!(Rsn::from_ies(&sta).is_err());
+    assert!(Rsn::parse(&[1, 0, 0]).is_err());
+    assert!(Rsn::parse(&[2, 0]).is_err());
     Ok(())
 }

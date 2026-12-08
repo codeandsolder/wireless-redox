@@ -1020,6 +1020,8 @@ pub struct KeyState<'a> {
     pub index: u8,
     /// Optional original peer selector.
     pub peer: Option<[u8; 6]>,
+    /// Exact explicit MLD link, absent for legacy and pairwise keys.
+    pub link: Option<u8>,
     /// Actual cipher or absent when unavailable.
     pub cipher: Option<u32>,
     /// Actual sequence in original suite-specific byte order.
@@ -1045,6 +1047,9 @@ impl KeyState<'_> {
             a.u8(u::NL80211_ATTR_KEY_IDX, self.index)?;
             if let Some(peer) = self.peer {
                 a.push(u::NL80211_ATTR_MAC, &peer)?;
+            }
+            if let Some(link) = self.link {
+                a.u8(u::NL80211_ATTR_MLO_LINK_ID, link)?;
             }
             optional(a, u::NL80211_ATTR_KEY_SEQ, self.sequence)?;
             if let Some(cipher) = self.cipher {

@@ -90,7 +90,7 @@ enum Stage {
 struct Scan {
     station: Station,
     bss: u8,
-    sequence: u8,
+    wire_sequence: u8,
     permit: Permit,
     done: bool,
 }
@@ -419,7 +419,7 @@ impl Owner {
             &Operation::Scan(Scan {
                 station,
                 bss,
-                sequence,
+                wire_sequence: sequence | target.radio << 7,
                 permit,
                 done: false,
             }),
@@ -637,9 +637,10 @@ impl Owner {
             scan::EVENT => {
                 let completion = scan::completion(event.payload)?;
                 let mut immediate = None;
-                if completion.done
+                if let Some(done) = completion.immediate
                     && let Some(active) = &mut self.active
                     && let Operation::Scan(scan) = &mut active.operation
+                    && done.sequence == scan.wire_sequence
                     && matches!(
                         active.stage,
                         Stage::Starting | Stage::Running | Stage::Stopping
@@ -851,7 +852,7 @@ impl Owner {
         }
         let (command, len) = match &active.operation {
             Operation::Scan(scan) => {
-                let bytes = scan::cancel(scan.bss, scan.sequence)?;
+                let bytes = scan::cancel(scan.bss, scan.wire_sequence & 127)?;
                 output
                     .get_mut(..bytes.len())
                     .ok_or(Error::Output)?
