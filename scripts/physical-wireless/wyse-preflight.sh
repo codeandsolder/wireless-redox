@@ -645,6 +645,9 @@ native_vm() {
         > "$root/native-vm.log" 2>&1 || { tail -100 "$root/native-vm.log" >&2; return 1; }
     rg -Fq 'PRODUCTION CORE PASS' "$root/native-vm.log"
     rg -Fq 'wireless-redox production test drained' "$root/native-vm.log"
+    if rg -q 'Kernel panic|BUG:|Oops:|WARNING: CPU:' "$root/native-vm.log"; then
+        die "Kernel diagnostic failure during exact-image production lifecycle"
+    fi
     "$repo/kernel/probe/check-emmc-boot.sh" "$kernel/arch/x86/boot/bzImage" "$root" > "$root/native-emmc.log" 2>&1 ||
         { tail -100 "$root/native-emmc.log" >&2; return 1; }
     sha256sum "$kernel/arch/x86/boot/bzImage" "$module" "$root/native-vm.log" "$root/native-stack.log" \

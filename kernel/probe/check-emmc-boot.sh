@@ -93,6 +93,7 @@ truncate -s 64M root.ext4
 mkfs.ext4 -q -F -b 4096 -d root root.ext4
 dd if=root.ext4 of=disk.raw bs=1M seek=17 conv=notrunc,sparse status=none
 rm root.ext4
+sfdisk --verify disk.raw
 if ! timeout 120 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 512M \
     -nodefaults -nographic -serial stdio -no-reboot -kernel "$image" \
     -device sdhci-pci,id=mmc,sd-spec-version=3 \
@@ -105,3 +106,7 @@ if ! timeout 120 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 5
 fi
 cat console.log
 rg -q '^WYSE EMMC EXT4 BOOT PASS: root=[0-9]+:[0-9]+ type=MMC' console.log
+if rg -q 'Kernel panic|BUG:|Oops:' console.log; then
+    echo "Kernel failure during eMMC root boot" >&2
+    exit 1
+fi
