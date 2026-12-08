@@ -185,3 +185,203 @@ fn unavailable_or_missing_word_invalidates_complete_inventory() -> Result<(), St
     assert!(matches!(observe(chip, &registers), Err(Error::Access(_))));
     Ok(())
 }
+
+/// Replay the actual stock register inventory; acknowledgements are
+/// modeled as hardware state transitions, not precomputed return values.
+#[derive(Debug)]
+struct HaltModel {
+    chip: Chip,
+    registers: BTreeMap<u32, u32>,
+    writes: Vec<(Register, u32)>,
+    pending: Vec<Register>,
+    blocked: Option<u32>,
+    lose_request: Option<u32>,
+    restart_target: bool,
+}
+
+impl HaltModel {
+    fn new(chip: Chip, after: bool) -> Result<Self, String> {
+        Ok(Self {
+            chip,
+            registers: capture(chip, after)?,
+            writes: Vec::new(),
+            pending: Vec::new(),
+            blocked: None,
+            lose_request: None,
+            restart_target: false,
+        })
+    }
+
+    fn base(&self) -> u32 {
+        match self.chip {
+            Chip::Ipq5332 => 0,
+            Chip::Qcn6432 => 0x01b8_0000,
+        }
+    }
+
+    fn halt(&mut self) -> Result<Observation, wireless_ath12k::ce_hw::halt::Error<String>> {
+        wireless_ath12k::ce_hw::halt::after_off(self.chip, self)
+    }
+}
+
+impl wireless_ath12k::ce_hw::halt::Io for HaltModel {
+    type Error = String;
+
+    fn boot(&self) -> BootIdentity {
+        BOOT
+    }
+
+    fn read(&mut self, register: Register) -> Result<u32, Self::Error> {
+        let space = match self.chip {
+            Chip::Ipq5332 => Space::CopyEngine,
+            Chip::Qcn6432 => Space::Device,
+        };
+        if register.space != space {
+            return Err("wrong register space".into());
+        }
+        self.registers
+            .get(&register.offset)
+            .copied()
+            .ok_or_else(|| format!("unmapped register {register:?}"))
+    }
+
+    fn write(&mut self, register: Register, value: u32) -> Result<(), Self::Error> {
+        let request = match (register.offset - self.base()) % 0x2000 {
+            0x58 => 4,
+            0x10b8 => 1,
+            _ => return Err("unexpected register write".into()),
+        };
+        if value & request == 0 {
+            return Err("halt was cleared instead of retained".into());
+        }
+        if !self.registers.contains_key(&register.offset) {
+            return Err("unmapped register write".into());
+        }
+        self.writes.push((register, value));
+        if self.lose_request == Some(register.offset) {
+            self.registers.insert(register.offset, 0);
+        } else {
+            self.registers.insert(register.offset, value);
+            self.pending.push(register);
+        }
+        if self.restart_target && self.writes.len() == 7 {
+            // Simulate firmware resuming a previously disabled target
+            // source on the final host halt.
+            let offset = self.base() + 0x2010;
+            self.registers.insert(offset, 0xc0);
+        }
+        Ok(())
+    }
+
+    fn wait(&mut self) {
+        let base = self.base();
+        self.pending.retain(|register| {
+            if self.blocked == Some(register.offset) {
+                return true;
+            }
+            if let Some(value) = self.registers.get_mut(&register.offset) {
+                let ack = if (register.offset - base) % 0x2000 == 0x58 {
+                    8
+                } else {
+                    2
+                };
+                *value |= ack;
+            }
+            false
+        });
+    }
+}
+
+#[test]
+fn powered_host_halt_retains_requests_and_covers_all_original_engines() -> Result<(), String> {
+    for chip in [Chip::Ipq5332, Chip::Qcn6432] {
+        let mut model = HaltModel::new(chip, true)?;
+        // Preserve unrelated writable control bits.
+        model.registers.insert(model.base() + 0x58, 0x11);
+        model.registers.insert(model.base() + 0x30b8, 8);
+        let observed = model.halt().map_err(|error| format!("{error:?}"))?;
+        assert_eq!(observed.unacknowledged(), Directions::default());
+        // A held CE halt is independent of the ring-enable bits.
+        assert_eq!(
+            observed.enabled(),
+            Directions {
+                source: 0x19,
+                destination: 0x226,
+            }
+        );
+        let actual: Vec<_> = model
+            .writes
+            .iter()
+            .map(|(register, value)| (register.offset - model.base(), *value))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (0x58, 0x15),
+                (0x30b8, 9),
+                (0x50b8, 1),
+                (0x6058, 4),
+                (0x8058, 4),
+                (0xb0b8, 1),
+                (0x130b8, 1),
+            ]
+        );
+        let again = model.halt().map_err(|error| format!("{error:?}"))?;
+        assert_eq!(again, observed);
+        assert_eq!(model.writes.len(), 7);
+    }
+    Ok(())
+}
+
+#[test]
+fn active_firmware_and_inconsistent_ack_are_rejected_before_writes() -> Result<(), String> {
+    use wireless_ath12k::ce_hw::halt::Error;
+    let mut model = HaltModel::new(Chip::Ipq5332, false)?;
+    assert!(matches!(model.halt(), Err(Error::FirmwareActive(_))));
+    assert!(model.writes.is_empty());
+
+    let mut model = HaltModel::new(Chip::Ipq5332, true)?;
+    model.registers.insert(0x58, 8);
+    assert!(matches!(model.halt(), Err(Error::UnexpectedAck(_))));
+    assert!(model.writes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn partial_timeout_keeps_original_requests_for_retry() -> Result<(), String> {
+    use wireless_ath12k::ce_hw::halt::Error;
+    let mut model = HaltModel::new(Chip::Ipq5332, true)?;
+    model.blocked = Some(0x30b8);
+    assert_eq!(
+        model.halt(),
+        Err(Error::Timeout(Register {
+            space: Space::CopyEngine,
+            offset: 0x30b8,
+        }))
+    );
+    assert_eq!(model.writes.len(), 2);
+    assert_eq!(model.registers.get(&0x58), Some(&0xc));
+    assert_eq!(model.registers.get(&0x30b8), Some(&1));
+
+    model.blocked = None;
+    let observed = model.halt().map_err(|error| format!("{error:?}"))?;
+    assert_eq!(observed.unacknowledged(), Directions::default());
+    // Reuse the outstanding request rather than rewriting or clearing it.
+    assert_eq!(model.writes.len(), 7);
+    Ok(())
+}
+
+#[test]
+fn lost_request_and_restarted_firmware_cannot_report_success() -> Result<(), String> {
+    use wireless_ath12k::ce_hw::halt::Error;
+    let mut model = HaltModel::new(Chip::Ipq5332, true)?;
+    model.lose_request = Some(0x58);
+    assert!(matches!(model.halt(), Err(Error::RequestLost(_))));
+    assert_eq!(model.writes.len(), 1);
+
+    let mut model = HaltModel::new(Chip::Qcn6432, true)?;
+    model.restart_target = true;
+    assert!(matches!(model.halt(), Err(Error::FirmwareActive(_))));
+    assert_eq!(model.writes.len(), 7);
+    Ok(())
+}
