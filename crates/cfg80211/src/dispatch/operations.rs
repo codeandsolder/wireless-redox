@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Typed nl80211 request routing. No transport-owned data is retained.
+pub mod ap_station;
 use super::{
     Context, DiscoveryNetdev, Error, Limits, LinkTarget, Policy, Result, Target, ap,
     attributes::{Get, Nested, chandef, frequency, link_number, required, selector, unicast},

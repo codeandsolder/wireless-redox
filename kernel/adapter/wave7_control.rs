@@ -5,6 +5,8 @@
 
 #[path = "wave7_control/management.rs"]
 pub(crate) mod management;
+#[path = "wave7_control/station.rs"]
+pub(crate) mod station;
 
 use core::num::NonZeroU8;
 use kernel::prelude::*;
@@ -15,7 +17,9 @@ use wireless_ath12k::{
     wmi_vdev::StartProfile,
 };
 use wireless_cfg80211::{
-    dispatch::{LinkTarget, Socket, Target, ap, owners},
+    dispatch::{
+        LinkTarget, Socket, Target, ap, operations::ap_station::Intent as StationIntent, owners,
+    },
     inventory::{ProfileSource, Registry},
     regulatory::{Grant, PolicyProvider},
     runtime::ap::Binding,
@@ -535,6 +539,8 @@ pub(crate) struct ApPeer {
     target: VifTarget,
     address: [u8; 6],
     physical: KBox<super::data_peer::Owner>,
+    intent: KBox<StationIntent>,
+    pending_station: Option<station::Pending>,
     association: Option<PeerAssociation>,
     closing: bool,
 }
@@ -553,6 +559,11 @@ impl ApPeer {
         address: [u8; 6],
     ) -> Outcome<Self> {
         ap.data_grant(runtime, authority)?;
+        let intent = KBox::new(
+            StationIntent::new(address).map_err(Failure::Dispatch)?,
+            GFP_KERNEL,
+        )
+        .map_err(|error| Failure::Kernel(error.into()))?;
         let physical = super::data_peer::Owner::reserve(
             runtime,
             authority.registry,
@@ -565,6 +576,8 @@ impl ApPeer {
             target: ap.target(),
             address,
             physical,
+            intent,
+            pending_station: None,
             association: None,
             closing: false,
         })
@@ -589,7 +602,8 @@ impl ApPeer {
     /// Retain the negotiated capabilities and exact shared AP AID. The
     /// power-save policy is supplied by the qualified physical frontend,
     /// not inferred from requested station capabilities.
-    pub(crate) fn associate<P: htc::Protocol, I: ProfileSource, R: PolicyProvider, B>(
+    #[inline(never)]
+    fn prepare_association<P: htc::Protocol, I: ProfileSource, R: PolicyProvider, B>(
         &mut self,
         ap: &mut Ap,
         runtime: &Runtime<'_, P>,
@@ -650,7 +664,10 @@ impl ApPeer {
         .map_err(invalid)?;
         let parameters =
             KBox::new(parameters, GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))?;
-        let (delivery, max_service) = match request.wme {
+        let wme = request.wme.filter(|_| {
+            request.flag(wireless_cfg80211::nl80211::uapi::NL80211_STA_FLAG_WME) == Some(true)
+        });
+        let (delivery, max_service) = match wme {
             Some(wme) => (wme.delivery, wme.max_service),
             None => (
                 wireless_mac80211::ap::AccessCategories::new(0).map_err(invalid)?,
@@ -700,14 +717,35 @@ impl ApPeer {
         runtime: &mut Runtime<'_, P>,
         authority: &mut Authority<'_, '_, '_, I, R>,
     ) -> Outcome<super::data_peer::Progress> {
+        use super::data_peer::Progress;
         self.check(ap)?;
-        if !self.closing {
+        if let Some(station::Pending::Disassociate {
+            completed: true, ..
+        }) = &self.pending_station
+        {
+            if !self.closing {
+                return Ok(Progress::Disassociated);
+            }
+        }
+        let disassociating = self.disassociating();
+        if !self.closing && !disassociating {
             ap.data_grant(runtime, authority)?;
         }
-        let parameters = self.association.as_ref().map(|a| a.parameters.parameters());
-        self.physical
+        let parameters = (!disassociating)
+            .then(|| self.association.as_ref().map(|a| a.parameters.parameters()))
+            .flatten();
+        let progress = self
+            .physical
             .advance(runtime, authority.registry, parameters.as_ref())
-            .map_err(Failure::Kernel)
+            .map_err(Failure::Kernel)?;
+        if progress == Progress::Disassociated {
+            let Some(station::Pending::Disassociate { completed, .. }) = &mut self.pending_station
+            else {
+                return Err(Failure::State(ApError::Stale));
+            };
+            *completed = true;
+        }
+        Ok(progress)
     }
 
     pub(crate) fn mapped<P: htc::Protocol>(
@@ -729,7 +767,7 @@ impl ApPeer {
     ) -> Outcome<()> {
         self.check(ap)?;
         ap.data_grant(runtime, authority)?;
-        if self.association.is_none() || self.closing {
+        if self.association.is_none() || self.closing || self.disassociating() {
             return Err(Failure::State(ApError::Busy));
         }
         // SAFETY: the frontend supplies and retains the original producers.
@@ -761,6 +799,7 @@ impl ApPeer {
             association.station.close(pool).map_err(invalid)?;
         }
         self.closing = true;
+        self.pending_station = None;
         self.physical.close();
         Ok(())
     }
@@ -895,7 +934,7 @@ impl ApPeer {
         frame: &'a [u8],
     ) -> Outcome<wireless_ath12k::wmi_mgmt::Associated<'a>> {
         self.check(ap)?;
-        if self.closing || self.association.is_none() {
+        if self.closing || self.station_blocked() || self.association.is_none() {
             return Err(Failure::State(ApError::Busy));
         }
         let route = ap.receive_route(runtime, authority)?;
@@ -926,7 +965,7 @@ impl ApPeer {
     ) -> Outcome<()> {
         self.check(ap)?;
         ap.data_grant(runtime, authority)?;
-        if self.closing || self.association.is_none() {
+        if self.closing || self.station_blocked() || self.association.is_none() {
             return Err(Failure::State(ApError::Busy));
         }
         let identity = self.identity();
@@ -950,37 +989,6 @@ impl ApPeer {
                 Ok(())
             })
             .map_err(Failure::Kernel)
-    }
-
-    /// The AP authorized flag is host-side, not a second WMI association.
-    /// Opening requires the original active peer and native key authority;
-    /// closing does not wait for hardware or for key programming.
-    pub(crate) fn authorize<
-        P: htc::Protocol,
-        I: ProfileSource,
-        R: PolicyProvider,
-        K: KeyAuthority,
-    >(
-        &mut self,
-        ap: &Ap,
-        runtime: &Runtime<'_, P>,
-        authority: &mut Authority<'_, '_, '_, I, R>,
-        open: bool,
-        keys: &K,
-        selected: Option<KeyEpoch>,
-    ) -> Outcome<()> {
-        self.check(ap)?;
-        if open {
-            self.check_live_port(ap, runtime, authority)?;
-        }
-        let association = self
-            .association
-            .as_mut()
-            .ok_or(Failure::State(ApError::Stale))?;
-        association
-            .port
-            .authorize(association.station.association(), open, keys, selected)
-            .map_err(|_| Failure::Kernel(EACCES))
     }
 
     /// Resolve receive admission again at the actual delivery boundary.

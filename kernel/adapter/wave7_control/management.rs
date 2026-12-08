@@ -45,6 +45,7 @@ struct Witness {
     receiver: Receiver,
     address: [u8; 6],
     peer: Option<Single>,
+    association: Option<wireless_mac80211::ap::lifecycle::Association>,
     policy: ManagementProtection,
 }
 
@@ -65,7 +66,7 @@ impl Ap {
             .management_protection();
         if let Some(peer) = peer {
             peer.check(self).map_err(Error::Route)?;
-            if peer.closing || peer.address != address {
+            if peer.closing || peer.station_blocked() || peer.address != address {
                 return Err(Error::Kernel(EBUSY));
             }
         }
@@ -138,6 +139,11 @@ impl Ap {
             receiver,
             address,
             peer: peer.map(ApPeer::identity),
+            association: peer.and_then(|peer| {
+                peer.association
+                    .as_ref()
+                    .map(|association| association.station.association())
+            }),
             policy,
         })
     }
