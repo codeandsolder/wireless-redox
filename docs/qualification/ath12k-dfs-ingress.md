@@ -67,3 +67,16 @@ wrong pipe, unrelated control transaction, credit return, malformed radar
 fault, offload cancellation and original publication, no raw disable bypass.
 Tests use original startup wire exchanges and existing hardware fixtures;
 no live radar or transmission assertion.
+
+Final ingress simplification repeated all 116 focused tests, passed the full
+strict ath12k Clippy matrix (all targets/features), and compiled the actual
+ARM64 kernel adapter probe against the prepared OpenWrt 6.18.64 kernel.
+
+Read-only Wave7 stock inspection on 2026-12-08 under the campaign hardware
+lease found the live 2.4/6 GHz profile (2412 MHz and 5975 MHz, both AP links
+intact). Its self-managed PL/DFS-ETSI rules include 5250–5330 MHz indoor DFS,
+5490–5590 MHz DFS, 5590–5650 MHz DFS with 600000 ms CAC, and 5650–5710 MHz
+DFS. Advertised radar widths alone do not prove a usable 5 GHz detector in
+the selected profile. No RF configuration was changed and the lease was
+released. Actual native 5 GHz detector activation and radar qualification
+remain part of #377; no stock or synthetic report constitutes that proof.
