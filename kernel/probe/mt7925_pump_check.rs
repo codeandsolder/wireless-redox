@@ -1147,8 +1147,10 @@ static PREPARE_NATIVE_PEER: fn(
 static JOIN_DATA_POLICY: fn(&ManagementTransport, mlme::Ticket) -> DResult<mlme::Effect> =
     ManagementTransport::join_data_policy;
 #[used]
-static REQUEST_PORT: fn(&ManagementTransport, bool) -> DResult<mlme::Effect> =
-    ManagementTransport::request_port;
+static REQUEST_PORT: fn(
+    &ManagementTransport,
+    super::production_station::PortRequest,
+) -> DResult<()> = ManagementTransport::request_port;
 #[used]
 static MARK_AUTHENTICATED: fn(&ManagementTransport, mlme::Ticket) -> DResult<mlme::Effect> =
     ManagementTransport::mark_authenticated;

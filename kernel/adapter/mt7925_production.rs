@@ -36,7 +36,7 @@ use super::{
     netdev::Endpoint,
     production_core::{Core, Execute},
     production_owners::{Create, Interfaces},
-    production_station::Datapath,
+    production_station::{Datapath, PortRequest},
     wireless_core::RfPolicy,
 };
 
@@ -470,12 +470,14 @@ where
     Create(CreateWork<P, I, F, G, S>),
     ControlPort(ControlWork<P, I, F, G, S>),
     Key(station_keys::Work<P, I, F, G, S>),
+    Port(connection::ManagementTransport<P, I, F, G, S>, PortRequest),
 }
 
 pub(crate) enum Completion {
     Created(InterfaceId, DResult<()>),
     ControlPort(DResult<Response>),
     Key(station_keys::Completion),
+    Port(DResult<()>),
 }
 
 impl<P, I, F, G, S> Execute for Work<P, I, F, G, S>
@@ -492,6 +494,7 @@ where
             Self::Create(work) => work.run(publisher),
             Self::ControlPort(work) => Completion::ControlPort(work.execute()),
             Self::Key(work) => Completion::Key(work.execute()),
+            Self::Port(transport, request) => Completion::Port(transport.request_port(request)),
         }
     }
 }
@@ -532,6 +535,13 @@ where
                 .iter()
                 .copied()
                 .any(station_keys::supported_cipher);
+        }
+        if command == u::NL80211_CMD_SET_STATION {
+            return self
+                .profile
+                .hardware()
+                .roles()
+                .contains(wireless_mt7925::profile::Role::Station);
         }
         matches!(
             command,
@@ -679,6 +689,13 @@ where
                     action,
                 })))
             }
+            Operation::SetStation(target, peer) => {
+                let request = self.data.port_request(registry, target, peer)?;
+                Ok(Accepted::Execute(Work::Port(
+                    self.management_transport(target.id())?,
+                    request,
+                )))
+            }
             Operation::ControlPort(..) => Ok(Accepted::Execute(Work::ControlPort(
                 Pump::reserve_control(&binding.pump, &self.data, registry, request)?,
             ))),
@@ -702,6 +719,7 @@ where
                 ))
             }
             Completion::ControlPort(result) => result,
+            Completion::Port(result) => result.map(|()| Response::Ack),
             Completion::Key(completed) => {
                 let view = self.data.finish_key(registry, completed.route)?;
                 completed.response(view, output)

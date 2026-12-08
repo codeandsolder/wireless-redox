@@ -77,6 +77,13 @@ fn management_tx_error(error: management_tx::Error) -> dispatch::Error {
     }
 }
 
+/// Accepted command identity, not a mutable station or a reused MAC address.
+#[derive(Clone, Copy)]
+pub(crate) struct PortRequest {
+    pub(crate) connection: mlme::ConnectionId,
+    pub(crate) open: bool,
+}
+
 type TxPeer = Peer<HardwareKeys>;
 type Queues = LinkQueues<Arena<Option<Route>>>;
 
@@ -574,6 +581,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         let mut pass = DeadlinePass::default();
         for owner in self.stations.iter_mut().flatten() {
             if owner.management_effect.is_some() {
+                pass.effects = true;
                 continue;
             }
             let owner = &mut **owner;
@@ -1788,13 +1796,38 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(completion)
     }
 
+    /// Reserve the exact association, not just its peer address.
+    pub(crate) fn port_request(
+        &self,
+        registry: &Registry<'_, impl ProfileSource>,
+        target: Target,
+        peer: dispatch::operations::Peer<'_>,
+    ) -> dispatch::Result<PortRequest> {
+        if target.interface.spec.role != wireless_cfg80211::inventory::capability::Role::Station {
+            return Err(dispatch::Error::UNSUPPORTED);
+        }
+        let (address, open) = peer.authorization()?;
+        let owner = Self::find(&self.stations, target.id().wire())?;
+        if target.activation != Some(registry.running(target.id())?)
+            || owner.original()?.target.peer().bytes() != address
+            || !owner.native.connected()
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(PortRequest {
+            connection: owner.peer()?.connection(),
+            open,
+        })
+    }
+
     /// The actual original peer and its current keys decide whether a
-    /// userspace authorization request can enter MLME.
+    /// userspace authorization request can enter MLME. Called under the
+    /// native producer gate, together with the policy commit.
     pub(crate) fn request_port(
         &mut self,
         registry: &Registry<'_, impl ProfileSource>,
         id: InterfaceId,
-        open: bool,
+        request: PortRequest,
         now: u64,
     ) -> dispatch::Result<mlme::Effect> {
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
@@ -1802,16 +1835,41 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .connection
             .as_ref()
             .ok_or(dispatch::Error::NOT_CONNECTED)?;
-        if registry.running(id)? != connection.binding().activation() {
+        if registry.running(id)? != connection.binding().activation()
+            || connection.binding().id() != request.connection
+            || owner.native.current() != Some(request.connection)
+            || !owner.native.connected()
+        {
             return Err(dispatch::Error::STALE);
         }
+        if owner.management_effect.is_some()
+            || owner.admin_effect.is_some()
+            || owner.key_pending.is_some()
+            || owner.native.deadline().is_some()
+        {
+            return Err(dispatch::Error::BUSY);
+        }
         let peer = owner.peer.as_ref().ok_or(dispatch::Error::STALE)?;
-        let effect = peer
-            .port(&mut owner.native, open, now)
-            .map_err(station::mac_error)?;
-        owner.observe_effect(effect);
+        peer.port(&mut owner.native, request.open, now)
+            .map_err(station::mac_error)
+    }
+
+    /// The management worker consumes the original notification or drain
+    /// effect from the existing retained slot.
+    pub(crate) fn retain_management_effect(
+        &mut self,
+        id: InterfaceId,
+        effect: mlme::Effect,
+    ) -> dispatch::Result<()> {
+        let owner = self.station_mut(id)?;
+        if owner.management_effect.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        if effect != mlme::Effect::NONE {
+            owner.management_effect = Some(effect);
+        }
         self.wake_deadline();
-        Ok(effect)
+        Ok(())
     }
 
     /// Retain the original acknowledged native link and private queue index.

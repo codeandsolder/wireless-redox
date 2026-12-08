@@ -2207,3 +2207,42 @@ fn runtime_driver_completion_and_exact_timer_retry() -> TestResult {
     checked(cache.release(retired.bss))?;
     Ok(())
 }
+
+#[test]
+fn station_authorization_is_connection_wide_and_exact() -> TestResult {
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let mut flags = [0; 8];
+    let authorized = 1u32 << u::NL80211_STA_FLAG_AUTHORIZED;
+    flags[..4].copy_from_slice(&authorized.to_ne_bytes());
+    for open in [true, false] {
+        flags[4..].copy_from_slice(&(if open { authorized } else { 0 }).to_ne_bytes());
+        let msg = message(u::NL80211_CMD_SET_STATION, |a| {
+            index(a)?;
+            a.push(u::NL80211_ATTR_MAC, &PEER)?;
+            a.push(u::NL80211_ATTR_STA_FLAGS2, &flags)
+        })?;
+        let Operation::SetStation(resolved, peer) =
+            checked(prepare(context(), &msg, 0, &registry, &frontend))?.operation
+        else {
+            return Err("set station".into());
+        };
+        assert_eq!(resolved, target);
+        assert_eq!(checked(peer.authorization())?, (PEER, open));
+        let mut mixed = peer;
+        mixed.flags = Some((authorized | 4, authorized));
+        assert_eq!(mixed.authorization(), Err(Error::UNSUPPORTED));
+        let mut linked = peer;
+        linked.link = Some(0);
+        assert_eq!(linked.authorization(), Err(Error::UNSUPPORTED));
+        let mut changed = peer;
+        changed.aid = Some(1);
+        assert_eq!(changed.authorization(), Err(Error::UNSUPPORTED));
+        let mut missing = peer;
+        missing.address = None;
+        assert_eq!(missing.authorization(), Err(Error::INVALID));
+    }
+    Ok(())
+}
