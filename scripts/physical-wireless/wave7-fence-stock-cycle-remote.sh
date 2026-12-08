@@ -4,13 +4,15 @@
 # Only normal stock driver remove/probe and volatile wifi state are changed.
 # The separate capture module exposes GCC observations, never raw MMIO.
 set -eu
-[ "$#" = 6 ]
+[ "$#" = 7 ]
 module=$1
 expected_boot=$2
 expected_sha=$3
 ssid=$4
 ce_module=$5
 ce_sha=$6
+mode=$7
+case $mode in observe|host-halt) ;; *) exit 1 ;; esac
 ce_capture=/sys/kernel/debug/wireless_wave7_stock_ce/samples
 ce_loaded=0
 driver=/sys/bus/platform/drivers/ath12k_wifi7_ahb
@@ -112,7 +114,11 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 insmod "$module"
 loaded=1
-insmod "$ce_module"
+if [ "$mode" = host-halt ]; then
+    insmod "$ce_module" qualify_halt=1
+else
+    insmod "$ce_module"
+fi
 ce_loaded=1
 [ -r "$ce_capture" ] || die "missing CE observation endpoint"
 [ ! -e "$capture/pcie" ] && [ ! -e "$capture/bridge" ] || die "raw access exposed"
@@ -177,6 +183,14 @@ printf '%s\n' "$ce_samples" | awk '
     }
     END { if (group != 4 || count != 12 || umac != 19) exit 1 }
 ' || die "incomplete CE observations"
+halt_result=not-requested
+if [ "$mode" = host-halt ]; then
+    halt_result=complete
+    for d in c000000.wifi soc@0:wifi; do
+        printf '%s\n' "$ce_samples" | grep -Fx "host-halt member=$d state=2 attempted=23f acknowledged=23f held=23f restored=23f" || halt_result=incomplete
+    done
+fi
+printf 'host-halt-result=%s\n' "$halt_result"
 rmmod wireless_wave7_stock_ce
 ce_loaded=0
 marker restore-start

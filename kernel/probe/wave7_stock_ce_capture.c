@@ -11,6 +11,7 @@
 #include <linux/atomic.h>
 #include <linux/debugfs.h>
 #include <linux/device.h>
+#include <linux/delay.h>
 #include <linux/ftrace.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
@@ -32,10 +33,16 @@ enum {
 	ABI_HYBRID_STOP = 0x45430,
 	ABI_AHB_READ = 0x4bff8,
 	ABI_HYBRID_READ = 0x454b8,
+	ABI_AHB_WRITE = 0x4a888,
+	ABI_HYBRID_WRITE = 0x45550,
+	ABI_CE_CLEANUP = 0x413b0,
+	ABI_AHB_CLEANUP_RETURN = 0x4c3e8,
+	ABI_HYBRID_CLEANUP_RETURN = 0x45458,
 	ABI_HIF_OPS = 0x1560,
 	ABI_HW_REV = 0,
 	ABI_PDEV = 8,
 	ABI_READ_OP = 0,
+	ABI_WRITE_OP = 8,
 	ABI_MEM = 0x1530,
 	ABI_MEM_LEN = 0x1538,
 	ABI_MEM_CE = 0x1540,
@@ -55,6 +62,12 @@ enum {
 
 struct ath12k_base;
 typedef u32 (*stock_read32)(struct ath12k_base *, u32);
+typedef void (*stock_write32)(struct ath12k_base *, u32, u32);
+
+/* Qualification-only. Default capture never writes hardware. */
+static bool qualify_halt;
+module_param(qualify_halt, bool, 0400);
+MODULE_PARM_DESC(qualify_halt, "Reversible host CE halt at stock joined cleanup");
 
 /*
  * The three SRNG bases are the actual stock HAL source/destination/status
@@ -125,16 +138,24 @@ struct ce_sample {
 	u32 reo_enable, idle_control, idle_size;
 };
 
+struct halt_sample {
+	int state;
+	u16 attempted, acknowledged, held, restored;
+	u32 request[CE_COUNT], held_word[CE_COUNT], restored_word[CE_COUNT];
+};
+
 struct member {
 	const char *name;
 	u32 hw_rev;
 	unsigned long read_offset;
-	unsigned long stop_offset;
+	unsigned long stop_offset, write_offset, cleanup_return;
 	u32 ce_base;
 	struct device *dev;
 	struct ath12k_base *ab;
 	stock_read32 read;
+	stock_write32 write;
 	struct ce_sample sample[2];
+	struct halt_sample halt;
 };
 
 static struct member members[] = {
@@ -143,12 +164,16 @@ static struct member members[] = {
 		.hw_rev = 3,
 		.read_offset = ABI_AHB_READ,
 		.stop_offset = ABI_AHB_STOP,
+		.write_offset = ABI_AHB_WRITE,
+		.cleanup_return = ABI_AHB_CLEANUP_RETURN,
 	},
 	{
 		.name = "soc@0:wifi",
 		.hw_rev = 6,
 		.read_offset = ABI_HYBRID_READ,
 		.stop_offset = ABI_HYBRID_STOP,
+		.write_offset = ABI_HYBRID_WRITE,
+		.cleanup_return = ABI_HYBRID_CLEANUP_RETURN,
 		.ce_base = CE_HYBRID_BASE,
 	},
 };
@@ -212,6 +237,12 @@ static int validate_member(struct member *m)
 	    (unsigned long)m->read != base + m->read_offset)
 		goto unlock;
 
+	if (qualify_halt &&
+	    (copy_from_kernel_nofault(&m->write, (const u8 *)hif_ops + ABI_WRITE_OP,
+				      sizeof(m->write)) ||
+	     (unsigned long)m->write != base + m->write_offset))
+		goto unlock;
+
 	ret = 0;
 unlock:
 	device_unlock(m->dev);
@@ -255,9 +286,148 @@ static bool powered_mapping(struct member *m, struct ce_sample *sample)
 }
 
 /*
+ * Verify the actual firmware-OFF ownership shape again at the cleanup
+ * boundary. Only the seven observed host directions can be changed.
+ * This is a fixed-stock qualification, not a production halt policy.
+ */
+static int host_direction(unsigned int ce)
+{
+	if (BIT(ce) & 0x19)
+		return SRC_HALT;
+	if (BIT(ce) & 0x226)
+		return DST_HALT;
+	return -1;
+}
+
+static bool off_shape(struct member *m)
+{
+	struct ce_sample mapping = { };
+	unsigned int ce, word;
+
+	if (!powered_mapping(m, &mapping))
+		return false;
+	for (ce = 0; ce < CE_COUNT; ce++) {
+		u32 values[CE_WORDS];
+		u32 base = m->ce_base + ce * CE_STRIDE;
+		int host = host_direction(ce);
+
+		for (word = 0; word < CE_WORDS; word++) {
+			values[word] = m->read(m->ab, base + ce_registers[word].offset);
+			if (values[word] == U32_MAX)
+				return false;
+		}
+		if (host == SRC_HALT) {
+			if (values[SRC_HALT] != 0 ||
+			    (values[DST_HALT] & 3) != 3 ||
+			    !(values[SRC_MISC] & 0x40) ||
+			    ((values[DST_MISC] | values[STATUS_MISC]) & 0x40))
+				return false;
+		} else if (host == DST_HALT) {
+			if (values[DST_HALT] != 0 ||
+			    (values[SRC_HALT] & 0xc) != 0xc ||
+			    (values[SRC_MISC] & 0x40) ||
+			    !(values[DST_MISC] & 0x40) ||
+			    !(values[STATUS_MISC] & 0x40))
+				return false;
+		} else {
+			if ((values[SRC_MISC] | values[DST_MISC] |
+			     values[STATUS_MISC]) & 0x40)
+				return false;
+			if (ce == 6 || ce == 8) {
+				if ((values[SRC_HALT] & 0xc) != 0xc ||
+				    (values[DST_HALT] & 3) != 3)
+					return false;
+			} else if (values[SRC_SIZE] || values[DST_SIZE] ||
+				   values[STATUS_SIZE] || values[SRC_HALT] ||
+				   values[DST_HALT]) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+static u32 poll_halt(struct member *m, u32 reg, u32 bits, bool asserted)
+{
+	unsigned int i;
+	u32 value = U32_MAX;
+
+	for (i = 0; i < 10; i++) {
+		value = m->read(m->ab, reg);
+		if (value == U32_MAX || (asserted ? (value & bits) == bits :
+							 !(value & bits)))
+			break;
+		udelay(10);
+	}
+	return value;
+}
+
+/* Reversible experiment at the original joined cleanup boundary. Hold
+ * every host request simultaneously, then restore its original zero.
+ * No ring reset, allocation change or DMA-release proof is involved.
+ */
+static void test_host_halt(struct member *m)
+{
+	struct halt_sample *h = &m->halt;
+	unsigned int ce;
+
+	if (cmpxchg(&h->state, 0, 1) != 0)
+		return;
+	if (!off_shape(m)) {
+		smp_store_release(&h->state, CE_STATE_REJECTED);
+		return;
+	}
+	for (ce = 0; ce < CE_COUNT; ce++) {
+		int dir = host_direction(ce);
+		u32 reg, request, bits;
+
+		if (dir < 0)
+			continue;
+		reg = m->ce_base + ce * CE_STRIDE + ce_registers[dir].offset;
+		request = dir == SRC_HALT ? 4 : 1;
+		bits = dir == SRC_HALT ? 0xc : 3;
+		if (m->read(m->ab, reg) != 0)
+			break;
+		h->attempted |= BIT(ce);
+		m->write(m->ab, reg, request);
+		h->request[ce] = poll_halt(m, reg, bits, true);
+		if (h->request[ce] == U32_MAX ||
+		    (h->request[ce] & bits) != bits)
+			break;
+		h->acknowledged |= BIT(ce);
+	}
+	for (ce = 0; ce < CE_COUNT; ce++) {
+		int dir = host_direction(ce);
+		u32 bits, reg;
+
+		if (!(h->attempted & BIT(ce)))
+			continue;
+		reg = m->ce_base + ce * CE_STRIDE + ce_registers[dir].offset;
+		bits = dir == SRC_HALT ? 0xc : 3;
+		h->held_word[ce] = m->read(m->ab, reg);
+		if (h->held_word[ce] != U32_MAX && (h->held_word[ce] & bits) == bits)
+			h->held |= BIT(ce);
+	}
+	for (ce = 0; ce < CE_COUNT; ce++) {
+		int dir = host_direction(ce);
+		u32 bits, reg;
+
+		if (!(h->attempted & BIT(ce)))
+			continue;
+		reg = m->ce_base + ce * CE_STRIDE + ce_registers[dir].offset;
+		bits = dir == SRC_HALT ? 0xc : 3;
+		m->write(m->ab, reg, 0);
+		h->restored_word[ce] = poll_halt(m, reg, bits, false);
+		if (h->restored_word[ce] == 0)
+			h->restored |= BIT(ce);
+	}
+	smp_store_release(&h->state, CE_STATE_DONE);
+}
+
+/*
  * The exact stock group cleanup holds both its group and member core
  * serialization across QMI OFF and HIF stop. No callback takes a lock,
- * sleeps, writes hardware or uses a separate mapping. Only the original
+ * sleeps or uses a separate mapping. Only the opt-in experiment writes halt requests. Only the original
  * two device arguments and exact callsites are accepted.
  */
 static void notrace observe_ce(unsigned long ip, unsigned long parent_ip,
@@ -276,6 +446,13 @@ static void notrace observe_ce(unsigned long ip, unsigned long parent_ip,
 
 		if (ab != m->ab)
 			continue;
+		if (qualify_halt && ip == text_base + ABI_CE_CLEANUP + TRACE_INSN &&
+		    parent_ip == text_base + m->cleanup_return &&
+		    smp_load_acquire(&m->sample[AFTER_OFF].state) == CE_STATE_DONE &&
+		    READ_ONCE(m->dev->driver_data) == ab) {
+			test_host_halt(m);
+			return;
+		}
 		if (ip == text_base + ABI_QMI_STOP + TRACE_INSN &&
 		    parent_ip == text_base + ABI_CORE_STOP_QMI_RETURN) {
 			phase = BEFORE_OFF;
@@ -379,6 +556,20 @@ static int ce_show(struct seq_file *s, void *unused)
 			seq_printf(s, "reo_enable=%08x idle_control=%08x idle_size=%08x\n",
 				   sample->reo_enable, sample->idle_control, sample->idle_size);
 		}
+		if (qualify_halt) {
+			struct halt_sample *h = &m->halt;
+			int state = smp_load_acquire(&h->state);
+
+			seq_printf(s, "host-halt member=%s state=%d attempted=%03x acknowledged=%03x held=%03x restored=%03x\n",
+				   m->name, state, h->attempted, h->acknowledged,
+				   h->held, h->restored);
+			if (state == CE_STATE_DONE)
+				for (ce = 0; ce < CE_COUNT; ce++)
+					if (h->attempted & BIT(ce))
+						seq_printf(s, "halt-ce=%u request=%08x held=%08x restored=%08x\n",
+							   ce, h->request[ce],
+							   h->held_word[ce], h->restored_word[ce]);
+		}
 	}
 	return 0;
 }
@@ -401,7 +592,7 @@ static void release_capture(void)
 
 static int __init capture_init(void)
 {
-	unsigned long ips[3];
+	unsigned long ips[4];
 	unsigned int i;
 	struct dentry *file;
 	int ret;
@@ -418,7 +609,8 @@ static int __init capture_init(void)
 	ips[0] = text_base + ABI_QMI_STOP + TRACE_INSN;
 	ips[1] = text_base + ABI_AHB_STOP + TRACE_INSN;
 	ips[2] = text_base + ABI_HYBRID_STOP + TRACE_INSN;
-	ret = ftrace_set_filter_ips(&trace_ops, ips, ARRAY_SIZE(ips), 0, 1);
+	ips[3] = text_base + ABI_CE_CLEANUP + TRACE_INSN;
+	ret = ftrace_set_filter_ips(&trace_ops, ips, qualify_halt ? 4 : 3, 0, 1);
 	if (ret)
 		goto fail;
 	capture_dir = debugfs_create_dir("wireless_wave7_stock_ce", NULL);
@@ -450,4 +642,4 @@ static void __exit capture_exit(void)
 module_init(capture_init);
 module_exit(capture_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Wave7 exact-stock read-only CE shutdown observation");
+MODULE_DESCRIPTION("Wave7 exact-stock CE/UMAC observation and optional reversible CE halt");

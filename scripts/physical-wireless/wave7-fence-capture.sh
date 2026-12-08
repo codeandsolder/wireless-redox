@@ -145,6 +145,9 @@ ath12k_ahb_stop 0x4c308
 ath12k_pcic_stop 0x45430
 ath12k_ahb_read32 0x4bff8
 ath12k_pcic_ipci_read32 0x454b8
+ath12k_ahb_write32 0x4a888
+ath12k_pcic_ipci_write32 0x45550
+ath12k_ce_cleanup_pipes 0x413b0
 SYMBOLS
     fi
     # shellcheck disable=SC2119 # Fixed remote command has no positional arguments.
