@@ -69,7 +69,7 @@ impl<I, F, G> Target<I, F, G> {
 
 struct InFlight {
     work: Option<EventWork<NonZeroU64>>,
-    delivered: dispatch::Result<()>,
+    delivered: Option<dispatch::Result<()>>,
 }
 
 struct StatusPublisher {
@@ -103,7 +103,7 @@ impl StatusPublisher {
         if let Some(pending) = self.pending.as_mut() {
             let (owners, delivered) = target.core.finish_notification(
                 &mut pending.work,
-                pending.delivered,
+                pending.delivered.ok_or(dispatch::Error::PROTOCOL)?,
                 |frontend, _, cookie, result| {
                     (
                         target
@@ -169,7 +169,7 @@ impl StatusPublisher {
                     // its retained Core receipt, never send a second event.
                     self.pending = Some(InFlight {
                         work: Some(work),
-                        delivered: error.delivery.ok_or(dispatch::Error::PROTOCOL)?,
+                        delivered: error.delivery,
                     });
                     return Err(error.error);
                 }

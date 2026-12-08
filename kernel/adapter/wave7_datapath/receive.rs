@@ -76,7 +76,7 @@ impl Deferred {
 
     /// Validate the original arrival-time security proof without modifying
     /// replay twice. The short physical registry/key lock must end before
-    /// calling Validated::publish.
+    /// calling Validated::prepare.
     pub(crate) fn validate<K>(
         self,
         registry: &Registry<'_>,
@@ -97,17 +97,32 @@ impl Deferred {
     }
 }
 
+/// Retain the already qualified control events, original namespace and
+/// endpoint across the out-of-Core transport phase. A closed or replaced
+/// activation rejects the whole remaining set. No second payload copy.
+pub(crate) struct Publication<C: netdev::Transmit<Route = inventory::Activation>> {
+    report: Report,
+    control: KVec<rx_skb::ControlFrame>,
+    endpoint: Arc<netdev::Endpoint<C>>,
+    activation: Activation<inventory::Activation>,
+    publisher: genl::Publisher,
+    namespace: genl::Net,
+}
+
 impl Validated {
-    /// Publish only the validated original MPDU and exact endpoint.
-    /// Netlink rejection never redirects a control frame into Ethernet.
-    pub(crate) fn publish<C: netdev::Transmit<Route = inventory::Activation>>(
+    /// Commit the original receive admission under Core and after physical
+    /// locks have ended. Ethernet enqueue is asynchronous; retain encoded
+    /// control frames for the separate process transport phase.
+    pub(crate) fn prepare<C: netdev::Transmit<Route = inventory::Activation>>(
         self,
-        endpoint: &netdev::Endpoint<C>,
+        endpoint: &Arc<netdev::Endpoint<C>>,
         publisher: genl::Publisher,
         namespace: &genl::Net,
-    ) -> core::result::Result<Report, rx_skb::DeliveryError> {
+    ) -> core::result::Result<Publication<C>, rx_skb::DeliveryError> {
         let Self { deferred, port } = self;
-        Ok(endpoint.with_receive(deferred.activation, |receive| {
+        let activation = deferred.activation;
+        let mut control = KVec::new();
+        let report = endpoint.with_receive(activation, |receive| {
             let mut report = Report::default();
             for delivery in deferred.batch.frames {
                 if !delivery.allowed(port) {
@@ -117,9 +132,8 @@ impl Validated {
                 match delivery {
                     rx_skb::Delivery::Ethernet(frame) => {
                         let bytes = frame.len();
-                        // SAFETY: with_receive holds the exact original
-                        // registration live across the process-context
-                        // enqueue. All native RX borrows have ended.
+                        // SAFETY: with_receive retains the original device;
+                        // netif_rx queues the skb, never calls Core inline.
                         let accepted = unsafe { frame.enqueue(receive.device()) } == 0;
                         receive.account(bytes, accepted);
                         if accepted {
@@ -129,31 +143,76 @@ impl Validated {
                         }
                     }
                     rx_skb::Delivery::Netlink(frame) => {
-                        match publisher.notify(Some(namespace), frame.event, &frame.output) {
-                            Ok(()) => report.netlink += 1,
-                            Err(error) => {
-                                report.rejected += 1;
-                                report.notification_error = Some(error);
-                            }
+                        if control.push(frame, GFP_KERNEL).is_err() {
+                            report.rejected += 1;
+                            report.notification_error = Some(dispatch::Error::NO_MEMORY);
                         }
                     }
                 }
             }
             report
-        })?)
+        })?;
+        Ok(Publication {
+            report,
+            control,
+            endpoint: endpoint.clone(),
+            activation,
+            publisher,
+            namespace: namespace.clone(),
+        })
+    }
+}
+
+impl<C: netdev::Transmit<Route = inventory::Activation>> Publication<C> {
+    /// The original shared control lock has ended. The receive activation
+    /// is joined with endpoint close, and the original socket incarnation
+    /// is checked by the transport. Every message has one attempt only.
+    #[inline(never)]
+    pub(crate) fn finish(self) -> Report {
+        let Self {
+            mut report,
+            control,
+            endpoint,
+            activation,
+            publisher,
+            namespace,
+        } = self;
+        if control.is_empty() {
+            return report;
+        }
+        let count = control.len();
+        if endpoint
+            .with_receive(activation, |_| {
+                for frame in control {
+                    match publisher.notify(Some(&namespace), frame.event, &frame.output) {
+                        Ok(()) => report.netlink += 1,
+                        Err(error) => {
+                            report.rejected += 1;
+                            report.notification_error = Some(error);
+                        }
+                    }
+                }
+            })
+            .is_err()
+        {
+            report.rejected += count;
+            report.notification_error = Some(dispatch::Error::STALE);
+        }
+        report
     }
 }
 
 /// Original frontend consumes a complete captured batch in process context.
 /// It may obtain physical validation briefly, but must release all physical
-/// locks before calling Validated::publish.
+/// locks before calling Validated::prepare.
 pub(crate) trait Owner<I: ProfileSource>: Send + 'static {
+    type Endpoint: netdev::Transmit<Route = inventory::Activation>;
     fn boot(&self) -> BootIdentity;
     fn deliver(
         &mut self,
         registry: &mut inventory::Registry<'_, I>,
         batch: Deferred,
-    ) -> core::result::Result<Report, rx_skb::DeliveryError>;
+    ) -> core::result::Result<Publication<Self::Endpoint>, rx_skb::DeliveryError>;
 }
 
 pub(crate) trait Reporter: Send + Sync + 'static {
@@ -199,6 +258,7 @@ where
     G: Send + 'static,
     H: Reporter,
 {
+    #[inline(never)]
     fn deliver(&self, batch: Deferred) {
         if batch.boot() != self.boot {
             self.reporter.report(Err(dispatch::Error::STALE.into()));
@@ -214,13 +274,19 @@ where
             });
         // Report and release any routing rejection outside Core.
         match result {
-            Ok(Ok(outcome)) => self.reporter.report(outcome),
+            Ok(Ok(outcome)) => self.reporter.report(outcome.map(Publication::finish)),
             Ok(Err((error, batch))) | Err((error, batch)) => {
                 drop(batch);
                 self.reporter.report(Err(error.into()));
             }
         }
     }
+}
+
+/// Rejected whole receive owner. A boot mismatch is not backpressure.
+pub(crate) enum IngressRejected {
+    Foreign(Deferred),
+    Queue(Rejected<Deferred>),
 }
 
 struct State {
@@ -271,12 +337,12 @@ impl<S: Sink> Worker<S> {
     pub(crate) fn push(
         this: &Arc<Self>,
         batch: Deferred,
-    ) -> core::result::Result<(), Rejected<Deferred>> {
+    ) -> core::result::Result<(), IngressRejected> {
         if batch.boot() != this.boot {
-            return Err(Rejected::Closed(batch));
+            return Err(IngressRejected::Foreign(batch));
         }
         let mut state = this.state.lock();
-        state.queue.push(batch)?;
+        state.queue.push(batch).map_err(IngressRejected::Queue)?;
         if !state.armed {
             state.armed = true;
             reschedule(this.clone(), 0);

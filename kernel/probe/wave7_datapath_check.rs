@@ -183,15 +183,18 @@ static WAVE_RX_VALIDATE: fn(
 > = wave::receive::Deferred::validate;
 
 #[used]
-static WAVE_RX_PUBLISH: fn(
+static WAVE_RX_PREPARE: fn(
     wave::receive::Validated,
-    &super::netdev::Endpoint<WaveEndpoint>,
+    &kernel::sync::Arc<super::netdev::Endpoint<WaveEndpoint>>,
     super::genl::Publisher,
     &super::genl::Net,
 ) -> core::result::Result<
-    wave::receive::Report,
+    wave::receive::Publication<WaveEndpoint>,
     super::rx_skb::DeliveryError,
-> = wave::receive::Validated::publish;
+> = wave::receive::Validated::prepare;
+#[used]
+static WAVE_RX_FINISH: fn(wave::receive::Publication<WaveEndpoint>) -> wave::receive::Report =
+    wave::receive::Publication::finish;
 
 #[used]
 static WAVE_ENQUEUE: fn(
@@ -526,15 +529,18 @@ static WAVE_PUMP_EXECUTE: fn(
 ) -> DResult<wireless_cfg80211::runtime::production::Response> = ControlWork::execute;
 
 type RxResult = core::result::Result<wave::receive::Report, super::rx_skb::DeliveryError>;
+type RxPrepared =
+    core::result::Result<wave::receive::Publication<WaveEndpoint>, super::rx_skb::DeliveryError>;
 struct RxFrontend {
     boot: BootIdentity,
-    deliver: fn(&mut Self, &mut Registry<'_>, Deferred) -> RxResult,
+    deliver: fn(&mut Self, &mut Registry<'_>, Deferred) -> RxPrepared,
 }
 impl wave::receive::Owner<Profile> for RxFrontend {
+    type Endpoint = WaveEndpoint;
     fn boot(&self) -> BootIdentity {
         self.boot
     }
-    fn deliver(&mut self, r: &mut Registry<'_>, batch: Deferred) -> RxResult {
+    fn deliver(&mut self, r: &mut Registry<'_>, batch: Deferred) -> RxPrepared {
         (self.deliver)(self, r, batch)
     }
 }
@@ -563,9 +569,6 @@ static WAVE_RX_WORKER: fn(
 static WAVE_RX_PUSH: fn(
     &kernel::sync::Arc<RxWorker>,
     Deferred,
-) -> core::result::Result<
-    (),
-    wireless_ath12k::rx_delivery::Rejected<Deferred>,
-> = RxWorker::push;
+) -> core::result::Result<(), wave::receive::IngressRejected> = RxWorker::push;
 #[used]
 static WAVE_RX_CLOSE: fn(&kernel::sync::Arc<RxWorker>) -> Result = RxWorker::close_join;
