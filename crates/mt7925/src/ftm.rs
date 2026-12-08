@@ -5,7 +5,8 @@
 //! decoder is a separate, firmware-produced unified MCU event. Neither
 //! qualifies a host ranging request, session identity, or RF activation.
 //! See docs/qualification/features/219-mt7925-mcu.md and
-//! docs/qualification/features/219-mt7925-implementation.md for provenance.
+//! docs/qualification/features/219-mt7925-implementation.md and
+//! docs/qualification/features/219-mt7925-selector.md for provenance.
 
 use wireless_ieee80211::{
     element::ElementId,
@@ -345,6 +346,60 @@ pub struct Peer {
     pub estimator: EstimatorDiagnostics,
 }
 
+/// Retained timing correction inputs from the hardware result workspace.
+///
+/// These are post-processing values, not the original signed input record.
+/// In particular, the firmware can replace signed correction fields with
+/// magnitudes, so the original sign cannot be inferred from these alone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkspaceCorrection {
+    /// Original classification at workspace +0x108; one selects another path.
+    pub format: u8,
+    /// Shift count used for the coarse fractional correction (+0x10c).
+    pub width_shift: u8,
+    /// Original coarse 48-bit value (+0x12c/+0x130).
+    pub coarse: u64,
+    /// Alternate source for format one (+0x134/+0x138).
+    pub alternate: u64,
+    /// Retained fractional input (+0x116) after sign handling.
+    pub fraction: i16,
+    /// Retained scaled fine correction (+0xd2) after sign handling.
+    pub fine: i16,
+    /// Raw global calibration-table enable byte (one enables the table path).
+    pub table_state: u8,
+    /// Retained correction accumulator (+0x14c), after any table update.
+    pub table_bias: i32,
+}
+
+impl WorkspaceCorrection {
+    /// Reconstruct the four possible sign combinations of the non-format-one,
+    /// table-disabled coarse correction path at 0xe006093a..0xe0060a70.
+    ///
+    /// The firmware overwrites signed inputs with magnitudes; ordering is
+    /// (+fraction,+fine), (+fraction,-fine), (-fraction,+fine),
+    /// (-fraction,-fine). All candidates are reduced to 48 bits. Equality
+    /// to a stored workspace value is diagnostic arithmetic, not evidence
+    /// of freshness, calibrated accuracy, or a valid exchange.
+    ///
+    /// The alternate-format and enabled-table paths have different inputs;
+    /// do not apply this expression to either of them.
+    #[must_use = "keep sign ambiguity and calibration provenance"]
+    pub fn coarse_candidates(self) -> Option<[u64; 4]> {
+        if self.format == 1 || self.table_state == 1 || self.coarse > COUNTER_MASK {
+            return None;
+        }
+        let base = self.coarse * 25;
+        let fraction = i64::from(self.fraction) * i64::from(200_u32 >> (self.width_shift & 31));
+        let fine = i64::from(self.fine);
+        Some([
+            base.wrapping_add_signed(-38_400 + fraction + fine) & COUNTER_MASK,
+            base.wrapping_add_signed(-38_400 + fraction - fine) & COUNTER_MASK,
+            base.wrapping_add_signed(-38_400 - fraction + fine) & COUNTER_MASK,
+            base.wrapping_add_signed(-38_400 - fraction - fine) & COUNTER_MASK,
+        ])
+    }
+}
+
 /// Original hardware timing-result workspace.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Workspace {
@@ -358,6 +413,8 @@ pub struct Workspace {
     pub ready: u8,
     /// Pair in the order in which the consumer copies it into the peer context.
     pub pair: Pair,
+    /// Original correction inputs, without inferring their calibration validity.
+    pub correction: WorkspaceCorrection,
 }
 
 impl Workspace {
@@ -500,6 +557,16 @@ impl Snapshot {
                     first: ticks(work, 0x144, 0x148),
                     second: ticks(work, 0x13c, 0x140),
                 },
+                correction: WorkspaceCorrection {
+                    format: work[0x108],
+                    width_shift: work[0x10c],
+                    coarse: ticks(work, 0x12c, 0x130),
+                    alternate: ticks(work, 0x134, 0x138),
+                    fraction: i16::from_le_bytes(array(work, 0x116)),
+                    fine: i16::from_le_bytes(array(work, 0xd2)),
+                    table_state: region[0x3_00a1],
+                    table_bias: i32::from_le_bytes(array(work, 0x14c)),
+                },
             },
         })
     }
@@ -628,6 +695,8 @@ fn ticks(bytes: &[u8], low: usize, high: usize) -> u64 {
 pub struct TimingInput {
     /// Word inspected for the optional field at offset 0x0e.
     pub flags: u16,
+    /// Original completion selector (byte 4), copied to workspace +0x126.
+    pub selector: u8,
     /// Original byte at offset 5, masked by the firmware arithmetic.
     pub code: u8,
     /// Original 16-bit metadata word at offset 6.
@@ -671,6 +740,7 @@ impl TimingInput {
         ];
         Ok(Self {
             flags,
+            selector: bytes[4],
             code: bytes[5],
             metadata: u16::from_le_bytes(array(bytes, 6)),
             header: u16::from_le_bytes(array(bytes, 8)),

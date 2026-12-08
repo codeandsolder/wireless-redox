@@ -294,6 +294,15 @@ pub struct Metadata {
 }
 
 impl Metadata {
+    /// Original RX-vector sequence (RXD3 bits 0..7), not the WLAN index.
+    /// This eight-bit value wraps and is not a session or exchange identity.
+    /// In particular, do not assume equality with a separate location-report
+    /// selector; that relationship must be qualified for the hardware path.
+    #[must_use = "retain the original receive-vector sequence for correlation"]
+    pub const fn rx_vector_sequence(&self) -> u8 {
+        self.raw[3].to_le_bytes()[0]
+    }
+
     /// Hardware marked the receive FCS invalid.
     #[must_use = "preserve FCS errors for monitor-only handling"]
     pub const fn fcs_error(&self) -> bool {
