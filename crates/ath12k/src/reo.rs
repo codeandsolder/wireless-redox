@@ -757,6 +757,14 @@ pub enum State {
     Reclaimable,
 }
 
+/// Identity of one acknowledged receive BA configuration. Even identical
+/// parameters reinstalled after teardown have a different epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AgreementEpoch {
+    allocation: AllocationId,
+    attempt: NonZeroU64,
+}
+
 /// One mapping owner.
 ///
 /// The resource is deliberately not dropped if this
@@ -768,7 +776,7 @@ pub struct Queue<T> {
     allocation: Allocation,
     owner: ManuallyDrop<T>,
     state: State,
-    agreement: Option<Agreement>,
+    agreement: Option<(Agreement, NonZeroU64)>,
     attempt: u64,
 }
 
@@ -902,11 +910,24 @@ impl<T> Queue<T> {
     /// The currently acknowledged agreement, usable only while live.
     #[must_use]
     pub fn agreement(&self) -> Option<Agreement> {
-        if self.state == State::Live {
-            self.agreement
-        } else {
-            None
+        self.acknowledged_agreement()
+            .map(|(agreement, _)| agreement)
+    }
+
+    /// The actual acknowledged agreement and its original REO update epoch.
+    #[must_use]
+    pub fn acknowledged_agreement(&self) -> Option<(Agreement, AgreementEpoch)> {
+        if self.state != State::Live {
+            return None;
         }
+        let (agreement, attempt) = self.agreement?;
+        Some((
+            agreement,
+            AgreementEpoch {
+                allocation: self.allocation.id,
+                attempt,
+            },
+        ))
     }
 
     /// Stage a negotiated agreement or teardown; the old agreement remains
@@ -1012,7 +1033,7 @@ impl<T> Queue<T> {
         self.state = match ticket.operation {
             Operation::ConfigureReplay { .. } => State::Live,
             Operation::ConfigureBlockAck { agreement, .. } => {
-                self.agreement = agreement;
+                self.agreement = agreement.map(|agreement| (agreement, ticket.attempt));
                 State::Live
             }
             Operation::Delete { .. } => State::FlushPending {

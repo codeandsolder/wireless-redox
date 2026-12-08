@@ -1,14 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! AP-owned hardware RX aggregation. TX aggregation stays with firmware.
 
-use super::super::data_peer::ba::{Failure as PhysicalFailure, Progress};
+use super::super::crypto::Key;
+use super::super::data_peer::ba::{Failure as PhysicalFailure, Progress as PhysicalProgress};
 use super::*;
-use wireless_ath12k::{reo, wmi_assoc::Flags};
+use wireless_ath12k::{
+    mgmt_tx::ap::{BlockAckReply, Protection},
+    peer::Single,
+    reo,
+    wmi_assoc::Flags,
+};
+use wireless_cfg80211::dispatch::operations::FrameTx;
 use wireless_ieee80211::block_ack::{Action, AddRequest, Delete, Encoding};
-use wireless_mac80211::rx_ba::{AggregationMode, Capabilities, Reject};
+use wireless_ieee80211::sequence::Sequence;
+use wireless_mac80211::{
+    ap::lifecycle::Association,
+    rx_ba::{AggregationMode, Capabilities, Reject},
+    rx_security::{Keys, Scope},
+};
 
 #[derive(Debug)]
-pub(crate) enum Error {
+enum Error {
     Control(Failure),
     Rejected(Reject),
 }
@@ -19,7 +31,178 @@ impl From<Failure> for Error {
     }
 }
 
+/// Original station incarnation and acknowledgement revision, retained
+/// across the physical update and the resulting management publication.
+#[derive(Clone, Copy)]
+struct Witness {
+    peer: Single,
+    association: Association,
+    revision: u64,
+}
+
+pub(crate) struct Pending {
+    ticket: reo::Ticket,
+    witness: Witness,
+    add: bool,
+}
+
+impl Pending {
+    pub(crate) const fn ticket(&self) -> reo::Ticket {
+        self.ticket
+    }
+}
+
+/// An actual acknowledged ADDBA or a definite negotiation decline.
+#[must_use = "send via the original management owner or retire on teardown"]
+pub(crate) struct Reply {
+    guard: ReplyGuard,
+    payload: BlockAckReply,
+}
+
+pub(crate) enum Received {
+    Ignored,
+    Complete,
+    Reply(Reply),
+    Pending(Pending),
+}
+
+pub(crate) enum Completion {
+    Wait,
+    Complete,
+    Reply(Reply),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReplyGuard {
+    witness: Witness,
+    agreement: Option<(reo::Tid, reo::AgreementEpoch)>,
+}
+
+impl ReplyGuard {
+    /// Recheck the acknowledged BA agreement before any actual WMI doorbell.
+    /// A later DELBA, replacement or reassociation invalidates this reply.
+    pub(super) fn check<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+        self,
+        peer: &ApPeer,
+        ap: &Ap,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+    ) -> core::result::Result<(), super::management::Error> {
+        use super::management::Error as TxError;
+        peer.check_live_port(ap, runtime, authority)
+            .map_err(TxError::Route)?;
+        if peer.identity() != self.witness.peer
+            || peer.association.as_ref().map(|a| a.station.association())
+                != Some(self.witness.association)
+        {
+            return Err(TxError::Kernel(EINVAL));
+        }
+        runtime
+            .controller
+            .peers()
+            .with_peers(|peers| {
+                let peers = peers.ok_or(ENODEV)?;
+                if peers.tx_revision(peer.identity().link()).map_err(|_| EIO)?
+                    != self.witness.revision
+                {
+                    return Err(EINVAL);
+                }
+                Ok(())
+            })
+            .map_err(TxError::Kernel)?;
+        if let Some((tid, epoch)) = self.agreement {
+            if peer
+                .physical
+                .queue(tid)
+                .and_then(|queue| queue.acknowledged_agreement())
+                .map(|(_, current)| current)
+                != Some(epoch)
+            {
+                return Err(TxError::Kernel(EINVAL));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Reply {
+    /// Prepare the response through the actual management path, using the
+    /// current pairwise key and original interface sequence assignment.
+    /// The same route and epoch are rechecked again at DMA publication.
+    pub(crate) fn prepare<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+        self,
+        peer: &ApPeer,
+        ap: &Ap,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        keys: &mut Keys<Key>,
+        sequence: Sequence,
+    ) -> core::result::Result<super::management::Tx, super::management::Error> {
+        use super::management::Error as TxError;
+        let guard = self.guard;
+        guard.check(peer, ap, runtime, authority)?;
+        if keys.scope()
+            != (Scope::Pairwise {
+                peer: peer.identity().station().generation(),
+            })
+            || !keys.stable()
+            || keys.receive_only()
+            || keys.software_tx()
+        {
+            return Err(TxError::Kernel(EINVAL));
+        }
+        let route = ap
+            .receive_route(runtime, authority)
+            .map_err(TxError::Route)?;
+        let mut frame = [0; 36];
+        let frame = self
+            .payload
+            .write_frame(route.bssid, peer.address, sequence, &mut frame)
+            .map_err(TxError::Policy)?;
+        let request = FrameTx {
+            frame,
+            frequency_khz: None,
+            offchannel: false,
+            duration_ms: None,
+            no_ack: false,
+            link: None,
+        };
+        let qualified = ap.management_tx(runtime, authority, request, Some(peer), None)?;
+        let mut tx = match qualified.protection() {
+            Protection::Clear => qualified.clear(),
+            Protection::Firmware(_) => {
+                let key = keys.epoch(0).ok_or(TxError::Kernel(EACCES))?;
+                qualified.firmware(keys, key)
+            }
+            Protection::Integrity(_) => Err(TxError::Kernel(EINVAL)),
+        }?;
+        tx.require_block_ack(guard);
+        Ok(tx)
+    }
+}
+
 impl ApPeer {
+    fn ba_reply(&self, witness: Witness, payload: BlockAckReply) -> Outcome<Reply> {
+        let agreement = if let Some(expected) = payload.agreement() {
+            let tid = reo::Tid::new(expected.tid().get()).ok_or(Failure::Kernel(EINVAL))?;
+            let (current, epoch) = self
+                .physical
+                .queue(tid)
+                .and_then(|queue| queue.acknowledged_agreement())
+                .ok_or(Failure::State(ApError::Stale))?;
+            if current != expected {
+                return Err(Failure::State(ApError::Stale));
+            }
+            Some((tid, epoch))
+        } else {
+            None
+        };
+        Ok(Reply {
+            guard: ReplyGuard { witness, agreement },
+            payload,
+        })
+    }
+
     /// Dispatch an authenticated management action on the original peer.
     /// No BA mutation accepts an arbitrary caller-supplied action body.
     /// A DELBA directed at firmware-owned TX or ADDBA response is not a
@@ -39,30 +222,64 @@ impl ApPeer {
         admitted: wireless_ath12k::wmi_mgmt::BlockAck<'_>,
         keys: &wireless_mac80211::rx_security::Keys<super::super::crypto::Key>,
         receive_amsdu: bool,
-    ) -> core::result::Result<Option<Progress>, Error> {
+    ) -> Outcome<Received> {
         self.check_live_port(ap, runtime, authority)?;
-        let action = runtime
+        let (action, revision) = runtime
             .controller
             .peers()
             .with_peers(|peers| {
-                admitted
-                    .resolve(peers.ok_or(ENODEV)?, self.identity().link(), keys)
-                    .map_err(|_| EINVAL)
+                let peers = peers.ok_or(ENODEV)?;
+                let link = self.identity().link();
+                let revision = peers.tx_revision(link).map_err(|_| EINVAL)?;
+                let action = admitted.resolve(peers, link, keys).map_err(|_| EINVAL)?;
+                Ok((action, revision))
             })
             .map_err(Failure::Kernel)?;
+        let witness = Witness {
+            peer: self.identity(),
+            association: self
+                .association
+                .as_ref()
+                .ok_or(Failure::State(ApError::Stale))?
+                .station
+                .association(),
+            revision,
+        };
         match action {
             Action::AddRequest(request) => {
                 // SAFETY: the frontend retains the original RX fence.
-                unsafe { self.start_rx_ba(ap, runtime, authority, request, receive_amsdu) }
-                    .map(Some)
+                match unsafe { self.start_rx_ba(ap, runtime, authority, request, receive_amsdu) } {
+                    Ok(PhysicalProgress::Complete(Some(agreement))) => self
+                        .ba_reply(witness, BlockAckReply::Accepted(agreement))
+                        .map(Received::Reply),
+                    Ok(PhysicalProgress::Pending(ticket)) => Ok(Received::Pending(Pending {
+                        ticket,
+                        witness,
+                        add: true,
+                    })),
+                    Err(Error::Rejected(reason)) => self
+                        .ba_reply(
+                            witness,
+                            BlockAckReply::declined(request, reason, receive_amsdu),
+                        )
+                        .map(Received::Reply),
+                    Err(Error::Control(error)) => Err(error),
+                    Ok(PhysicalProgress::Complete(None)) => Err(Failure::State(ApError::Stale)),
+                }
             }
             Action::Delete(request) if request.parameters.initiator() => {
                 // SAFETY: the frontend retains the original RX fence.
-                unsafe { self.stop_rx_ba(ap, runtime, authority, request) }
-                    .map(Some)
-                    .map_err(Error::Control)
+                match unsafe { self.stop_rx_ba(ap, runtime, authority, request) }? {
+                    PhysicalProgress::Complete(None) => Ok(Received::Complete),
+                    PhysicalProgress::Pending(ticket) => Ok(Received::Pending(Pending {
+                        ticket,
+                        witness,
+                        add: false,
+                    })),
+                    PhysicalProgress::Complete(Some(_)) => Err(Failure::State(ApError::Stale)),
+                }
             }
-            Action::AddResponse(_) | Action::Delete(_) => Ok(None),
+            Action::AddResponse(_) | Action::Delete(_) => Ok(Received::Ignored),
         }
     }
 
@@ -80,7 +297,7 @@ impl ApPeer {
         authority: &mut Authority<'_, '_, '_, I, R>,
         request: AddRequest<'_>,
         receive_amsdu: bool,
-    ) -> core::result::Result<Progress, Error> {
+    ) -> core::result::Result<PhysicalProgress, Error> {
         self.check_live_port(ap, runtime, authority)?;
         let flags = self
             .association
@@ -123,7 +340,7 @@ impl ApPeer {
         runtime: &Runtime<'_, P>,
         authority: &mut Authority<'_, '_, '_, I, R>,
         request: Delete<'_>,
-    ) -> Outcome<Progress> {
+    ) -> Outcome<PhysicalProgress> {
         self.check_live_port(ap, runtime, authority)?;
         if request.encoding != Encoding::Normal || !request.parameters.initiator() {
             return Err(Failure::Kernel(EINVAL));
@@ -138,10 +355,27 @@ impl ApPeer {
     pub(crate) fn finish_rx_ba<P: htc::Protocol>(
         &mut self,
         runtime: &Runtime<'_, P>,
-        ticket: reo::Ticket,
-    ) -> Outcome<Progress> {
-        match self.physical.finish_ba(runtime, ticket) {
-            Ok(progress) => Ok(progress),
+        pending: &mut Option<Pending>,
+    ) -> Outcome<Completion> {
+        let request = pending.as_ref().ok_or(Failure::State(ApError::Stale))?;
+        if self.identity() != request.witness.peer
+            || self.association.as_ref().map(|a| a.station.association())
+                != Some(request.witness.association)
+        {
+            return Err(Failure::State(ApError::Stale));
+        }
+        match self.physical.finish_ba(runtime, request.ticket) {
+            Ok(PhysicalProgress::Pending(_)) => Ok(Completion::Wait),
+            Ok(PhysicalProgress::Complete(agreement)) => {
+                let request = pending.take().ok_or(Failure::State(ApError::Stale))?;
+                match (request.add, agreement) {
+                    (true, Some(agreement)) => self
+                        .ba_reply(request.witness, BlockAckReply::Accepted(agreement))
+                        .map(Completion::Reply),
+                    (false, None) => Ok(Completion::Complete),
+                    _ => Err(Failure::State(ApError::Stale)),
+                }
+            }
             Err(error) => {
                 if error == EIO || error == ETIMEDOUT {
                     self.closing = true;

@@ -318,3 +318,70 @@ fn group_robust_management_uses_original_igtk_and_monotonic_ipn() -> Test {
     assert_eq!(plan.integrity_len(beacon), Err(Error::Protection));
     Ok(())
 }
+
+#[test]
+fn block_ack_reply_preserves_protocol_and_uses_original_management_protection() -> Test {
+    use core::num::NonZeroU16;
+    use wireless_ath12k::mgmt_tx::ap::BlockAckReply;
+    use wireless_ieee80211::{
+        block_ack::{Action, AddRequest, Encoding, Parameters},
+        frame::Frame,
+        sequence::{Sequence, SequenceControl},
+    };
+    use wireless_mac80211::rx_ba::{self, AggregationMode, Capabilities, Decision, Reject};
+    let request = AddRequest {
+        encoding: Encoding::Normal,
+        dialog_token: 51,
+        parameters: Parameters::from_wire((64u16 << 6 | 3 << 2 | 3).to_le_bytes()),
+        timeout_tu: 200,
+        start: SequenceControl::from_wire([0x50, 0]),
+        elements: &[],
+    };
+    let Decision::Install(agreement) = check(rx_ba::negotiate(
+        request,
+        Capabilities {
+            mode: Some(AggregationMode::He),
+            max_window: NonZeroU16::new(32).ok_or("window")?,
+            admit: true,
+            delayed_policy: false,
+            encoding: Encoding::Normal,
+            receive_amsdu: true,
+        },
+        None,
+    ))?
+    else {
+        return Err("agreement".into());
+    };
+    for (reply, status, window) in [
+        (BlockAckReply::Accepted(agreement), 0, 32),
+        (
+            BlockAckReply::declined(request, Reject::AdmissionBlocked, true),
+            37,
+            0,
+        ),
+    ] {
+        let mut bytes = [0; 36];
+        let wire = check(reply.write_frame(LOCAL, REMOTE, Sequence::new(0xabc), &mut bytes))?;
+        let frame = check(Frame::parse(wire))?;
+        assert_eq!(
+            frame.sequence_control().ok_or("sequence")?.sequence(),
+            Sequence::new(0xabc)
+        );
+        let Action::AddResponse(response) = check(Action::from_frame(frame))? else {
+            return Err("response".into());
+        };
+        assert_eq!(response.dialog_token, 51);
+        assert_eq!(response.status, status);
+        assert_eq!(response.parameters.tid().get(), 3);
+        assert_eq!(response.parameters.buffer_size(None), window);
+        assert_eq!(response.timeout_tu, 200);
+        let plan = check(Plan::new(
+            ROUTE,
+            self::request(wire),
+            PMF,
+            ManagementProtection::Required,
+        ))?;
+        assert_eq!(plan.protection(), Protection::Firmware(PAIRWISE));
+    }
+    Ok(())
+}
