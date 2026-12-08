@@ -1103,3 +1103,54 @@ mem_req_invalid=0. The installed driver's qdss.c requires an accepted
 ETR allocation for raw_etr. Current status therefore does not qualify
 NoC tracing; no QDSS start/reload/clear was performed. No host CE
 halt write was attempted in this pass.
+
+### WBM state and inter-radio ownership (2026-12-08)
+
+Reference: Qualcomm QCN9224 v2 public register layout, Android Google
+modules wlan/qcom/wcn6740/wlan, android-gs-akita-android16,
+[fw-api/hw/qcn9224/v2/wcss_seq_hwioreg_umac.h](https://android.googlesource.com/kernel/google-modules/wlan/qcom/wcn6740/wlan/+/refs/heads/android-gs-akita-android16/fw-api/hw/qcn9224/v2/wcss_seq_hwioreg_umac.h)
+(SHA256 ca0077943d36278105e4b8e01a5ccc36fa07932f7abb91ce1d2af00a1e841ea4).
+WBM base/ring geometry agrees with Wave7; v1 differs, and v2 TCL
+geometry is not identical. WBE1.4 PD1 b007a248 and PD2 d00816fc
+enable WBM with 0x7d; b007a7e8..b007a808 / d0081e20..d0081e44
+toggle 0x1d. b007a498..b007a4f4 / d0081990..d00819e4
+control link distribution at +0x20 bit4 and poll +0x50 bit4
+clear. PD2 d00824b8/24c4 sets secondary release enable 2 or 4.
+PD2 d0081f90/d00821f0 configure MLO output +0x28/+0x2c;
+d008203c..2050 / d0082274..2284 select corresponding MLO ring
+bases. PD1 b007a9d4..a9d8 / b007abe8..abec agree. These identify
+specific controls, not a complete group drain sequence.
+
+Both stock cycles used the original powered HIF mappings and existing
+WLAN OFF instrumentation, without WBM writes. Both live ABI checks
+passed and both original AP configurations were restored in the same
+boot. Receipts:
+- wave7-fence-354-20261208-wbm-status-cycle/cycle.txt:
+  SHA256 0b08ee6bf3b8cf498c2de7eec0db29ade9e0a881c050ec83f6cd789c9abaab69,
+  13033 trace events, zero drops/overruns.
+- wave7-fence-354-20261208-wbm-mlo-cycle/cycle.txt:
+  SHA256 8fc0d5ffb40fbf718768720faca41a836a970aad0a4d1f77181e2472539e056b,
+  12925 trace events, zero drops/overruns.
+  Fixture wave7-wbm-mlo-capture.txt preserves all 200 WBM words.
+
+All observed WBM words were unchanged before/after OFF. Aggregate
+idle status 0x174fff, idle sequence 0, parser 0x420, state machines
+0/0/0. Under v2 definitions ALL_IN_IDLE (status bit15) and
+WBM_IN_IDLE (sequence bit4) are clear; aggregate semantics remain
+cross-chip candidates. General enable 0x7d, release enable 0x3e,
+link enable 0x13. Secondary release enable/status 2 on IPQ5332,
+4 on QCN6432; misc enable 0x2df/0x4df respectively.
+
+| Producer | Consumer | Numeric descriptor address | Words | Producer pointer writeback | Consumer pointer writeback |
+| --- | --- | --- | --- | --- | --- |
+| IPQ5332 OUT1 | QCN6432 IN2 | 0x4e0bdf40 | 32768 | 0x4e0ddf80 | 0x4e0ddfc0 |
+| QCN6432 OUT2 | IPQ5332 IN1 | 0x4e23df40 | 32768 | 0x4e25df80 | 0x4e25dfc0 |
+
+All four configured rings had MISC=0x43 and head=tail=0; the
+remaining four had zero geometry, MISC=0x80. The numeric shared
+extents and separate writebacks persist across OFF. Address equality
+does not independently establish translation or physical aliasing.
+Both members must be retained for group recovery; zero cursors and
+disabled enable bits cannot authorize reclamation. Native WBM
+observation/correlation uses the original powered boot and retains
+disabled-but-configured geometry; no drain witness is issued.
