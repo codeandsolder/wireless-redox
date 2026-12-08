@@ -278,3 +278,49 @@ Wave7 producer already implements this distinction. The #356 actual
 frontend must attach the sole AP port, physical peer, scheduler owner,
 PS state and the original GTK table (including open BSS with no GTK).
 The production entry/physical fence remains with #355/#354.
+
+## Concrete station attachment and shared unicast storage (2026-12-08)
+
+Recovered a9afea9 on published DFS foundation 22a9444 without conflicts
+(70cfe3e). The station_owner::Owner takes the accepted original
+Connection<RequestBuffer>, MLME station, sequence sources, VDEV,
+physical peer and endpoint counters. It derives security from the
+accepted association request, validates its activation, legacy link,
+local address and physical peer generation, and allocates the original
+pairwise and receive-only remote GTK tables before registering the MAC
+peer. key_tables() borrows both original tables for programming and RX;
+select_key() selects only a pairwise epoch. populate() preserves exact
+queue receipts even on partial allocation; bind() derives LinkBinding
+from a fully populated original route and the real RF grant. link()
+projects the common producer's StationLink. The original MLME and
+physical peer remain frontend-owned. Close, drain and retire only after
+the original deferred RX, physical TX and notification joins. Retirement
+returns the original key allocations, not reconstructed tables.
+
+The AP and STA attachments share unicast::Owners, stable key allocation,
+queue allocation, and terminal accounting; group remains an interface
+queue, not an invented associated peer. The actual boxed crypto::Key
+type is instantiated for both unicast roles in the ARM64 probe.
+178742b implements ownership and d99bc91 separates station preparation
+(2144-byte combined frame eliminated) and derives policy from the
+accepted connection. The regression at 3b1ba13 verifies that a live
+receive-only GTK at the PTK index cannot authorize TX, the real PTK
+authorizes and retires the packet, and both original table allocations
+and epochs survive retirement.
+
+70 focused host tests (69 on the initial attachment and 17/17 runtime
+tests after adding the regression, replacing the earlier 16/16 runtime
+result). Final affected strict Clippy, examples, all targets and format
+pass. Actual Linux 6.18.64 ARM64 probe at d99bc91: adapter 1448 frames
+max 2032 bytes, MAC 448 max 1744, ath12k 766 max 1952, all 2662 within
+2048. This qualification uses the isolated #355 OwnedActivity/stack
+fixes, #361 deferred endpoint/netdev ABI and probe declarations/flags.
+The earlier combined two-driver result is separate evidence. No
+installable module or physical traffic is claimed by this object build.
+
+Publication order explicitly includes #361 because Wave7 consumes its
+shared deferred endpoint ABI; no duplicate implementation or artificial
+compatibility layer is introduced. Actual module/control attachment and
+fence remain dependent on #355/#356/#354, and full physical traffic on
+#311. The validator must reconcile the published interfaces and run the
+target qualification on the actual combined source.
