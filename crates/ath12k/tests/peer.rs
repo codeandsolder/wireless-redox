@@ -876,3 +876,45 @@ fn management_lookup_includes_pending_peers_and_exact_vdev_incarnation() -> Resu
         Ok(())
     })
 }
+
+#[test]
+fn drained_disassociation_retains_the_firmware_peer_but_requires_new_association()
+-> Result<(), Error> {
+    with_registry(|table| {
+        let a = spec(0, A);
+        let single = table.reserve_single(a)?;
+        let link = single.link();
+        let create = table
+            .prepare_create(link, Kind::Default, &mut [0; 36])?
+            .ticket();
+        table.publication(create)?.commit();
+        table.map_link(0, boot(0), map(a, 42))?;
+        let params = Association {
+            nss: 1,
+            new_assoc: true,
+            ..Association::default()
+        };
+        assert_eq!(table.disassociate_drained(single), Err(Error::WrongPhase));
+        let first = publish_assoc(table, link, &params)?;
+        assert_eq!(table.disassociate_drained(single), Err(Error::WrongPhase));
+        assert_eq!(confirm(table, a), Ok(Receipt::Associated(first)));
+        table.activate(link)?;
+        let revision = table.tx_revision(link)?;
+        let mapped = table.live_link(link)?;
+        table.disassociate_drained(single)?;
+        assert_eq!(table.phase(link), Ok(Phase::Mapped));
+        assert_eq!(table.associated(link), Ok(false));
+        assert_eq!(table.resolve(origin(a), 42), Err(Error::WrongPhase));
+        assert_eq!(table.tx_revision(link), Err(Error::WrongPhase));
+        assert_eq!(table.mapped_link(link)?, mapped);
+        assert_eq!(table.link_for_address(a.vif, a.address)?, Some(link));
+        assert_eq!(confirm(table, a), Err(Error::WrongOperation));
+        let second = publish_assoc(table, link, &params)?;
+        assert_ne!(first, second);
+        assert_eq!(confirm(table, a), Ok(Receipt::Associated(second)));
+        table.activate(link)?;
+        assert!(table.tx_revision(link)? > revision);
+        assert_eq!(table.live_link(link)?, mapped);
+        Ok(())
+    })
+}
