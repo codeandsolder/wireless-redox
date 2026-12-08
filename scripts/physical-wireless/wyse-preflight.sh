@@ -19,6 +19,7 @@ wyse-preflight.sh toolchain ROOT
 wyse-preflight.sh stock-build ROOT [JOBS]
 wyse-preflight.sh native-config ROOT PINNED_KERNEL_SOURCE MANAGED_MAKE
 wyse-preflight.sh native-build ROOT PINNED_KERNEL_SOURCE MANAGED_MAKE [JOBS]
+wyse-preflight.sh native-vm ROOT
 wyse-preflight.sh native-stage ROOT PINNED_KERNEL_SOURCE MANAGED_MAKE [JOBS]
 wyse-preflight.sh verify-staged ROOT
 wyse-preflight.sh verify-running ROOT
@@ -399,7 +400,7 @@ native_config_check() {
     for opt in X86_64 RUST RUST_FW_LOADER_ABSTRACTIONS CFG80211_HEADERS MMC MMC_BLOCK MMC_SDHCI MMC_SDHCI_PCI RPMB \
         EXT4_FS VFAT_FS R8169 REALTEK_PHY EFI_STUB MODULES MODULE_UNLOAD CGROUPS \
         NAMESPACES CRYPTO_CCM CRYPTO_GCM CRYPTO_CMAC DEVTMPFS DEVTMPFS_MOUNT \
-        BLK_DEV_INITRD RD_ZSTD EFIVAR_FS FHANDLE PROC_FS SYSFS TMPFS INOTIFY_USER \
+        BLK_DEV_INITRD RD_ZSTD RD_GZIP SERIAL_8250_CONSOLE IKCONFIG_PROC EFIVAR_FS FHANDLE PROC_FS SYSFS TMPFS INOTIFY_USER \
         EFI EFI_PARTITION FW_LOADER FW_LOADER_COMPRESS_ZSTD NLS_CODEPAGE_437 NLS_ISO8859_1 PCI INET; do
         rg -qx "CONFIG_${opt}=y" "$cfg" || die "Missing built-in prerequisite: $opt"
     done
@@ -487,6 +488,21 @@ native_build() {
         "$kernel/System.map" "$kernel/include/config/kernel.release" "$output/wireless_production_test.ko" > "$root/native-image.sha256"
     printf 'PINNED NATIVE KERNEL + NONBINDING PROBE STATIC PREFLIGHT PASS\n'
 }
+native_vm() {
+    local kernel="$root/native-kernel" module="$root/native-module/wireless_production_test.ko"
+    sha256sum -c "$root/native-image.sha256"
+    [[ -x $kernel/usr/gen_init_cpio ]] || die "Missing actual target initramfs generator"
+    # The existing actual-client harness uses an isolated simulated radio;
+    # neither the Wyse radio nor Asus radio is passed through to this guest.
+    "$repo/scripts/production-core-client.sh" "$kernel/arch/x86/boot/bzImage" \
+        "$module" "$kernel/usr/gen_init_cpio" "$root" "$(command -v iw)" "$cache" clang \
+        > "$root/native-vm.log" 2>&1 || { tail -100 "$root/native-vm.log" >&2; return 1; }
+    rg -Fq 'PRODUCTION CORE PASS' "$root/native-vm.log"
+    rg -Fq 'wireless-redox production test drained' "$root/native-vm.log"
+    sha256sum "$kernel/arch/x86/boot/bzImage" "$module" "$root/native-vm.log" > "$root/native-vm.sha256"
+    printf 'EXACT WYSE IMAGE KVM PRODUCTION LIFECYCLE PASS\n'
+}
+
 native_stage() (
     local jobs=${1:-8} kernel="$root/native-kernel" probe="$root/native-module/wireless_production_test.ko"
     local staging modules
@@ -495,9 +511,13 @@ native_stage() (
     (cd "$root/target"; sha256sum -c inputs.sha256)
     sha256sum -c "$root/native-inputs.sha256"
     sha256sum -c "$root/native-image.sha256"
+    sha256sum -c "$root/native-vm.sha256"
     [[ $(cat "$kernel/include/config/kernel.release") == "$native_release" ]] || die "Generated kernel release mismatch"
-    [[ $(cat "$root/native-source-revision.txt") == "$(git -C "$repo" rev-parse HEAD)" ]] ||
-        die "Probe and current source revisions differ"
+    local revision
+    revision=$(cat "$root/native-source-revision.txt")
+    git -C "$repo" diff --quiet "$revision" HEAD -- kernel crates ||
+        die "Probe and current module source trees differ"
+    git -C "$repo" diff --quiet HEAD -- kernel crates || die "Uncommitted module source changes"
     verify_module "$probe" native
     [[ ! -e $root/stage ]] || die "Remove previous staging bundle before retrying"
     staging=$(mktemp -d "$root/stage.XXXXXXXX")
@@ -726,6 +746,7 @@ case "$action" in
         elif [[ $action == link-check ]]; then [[ $# == 0 ]] || die "Unexpected link-check argument"; link_check
         elif [[ $action == native-stage ]]; then native_stage "$@"
         else native_build "$@"; fi;;
+    native-vm) [[ $# == 0 ]] || die "Unexpected native-vm arguments"; native_vm;;
     verify-staged) [[ $# == 0 ]] || die "Unexpected verify-staged arguments"; verify_staged;;
     verify-running) [[ $# == 0 ]] || die "Unexpected verify-running arguments"; verify_running;;
     probe-running) [[ $# == 0 ]] || die "Unexpected probe-running arguments"; probe_running;;
