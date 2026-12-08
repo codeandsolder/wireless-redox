@@ -15,10 +15,10 @@ use crate::{
 
 /// Drain a finite prefix of an ordered producer after its publication fence.
 ///
-/// Capture the number of outstanding slots after the producer has guaranteed
-/// that all old output is visible and no more can arrive. New traffic cannot
-/// extend this bound. A genuine empty observation at a frame boundary may
-/// finish early; an incomplete chain must reach its terminal boundary.
+/// Capture the exact completed descriptor prefix after the producer has
+/// guaranteed that all old output is visible and no more can arrive.
+/// New complete frames cannot extend this bound; an incomplete chain
+/// must still reach its terminal boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DrainPrefix {
     remaining: usize,
@@ -26,12 +26,12 @@ pub struct DrainPrefix {
 }
 
 impl DrainPrefix {
-    /// Capture the outstanding slot bound, not a hardware fence itself.
+    /// Capture the completed prefix, not a hardware fence itself.
     #[must_use = "retain the finite original producer prefix"]
-    pub const fn new(outstanding: usize, boundary: bool) -> Self {
+    pub const fn new(completed: usize, boundary: bool) -> Self {
         Self {
-            remaining: outstanding,
-            done: outstanding == 0 && boundary,
+            remaining: completed,
+            done: completed == 0 && boundary,
         }
     }
 
@@ -39,14 +39,6 @@ impl DrainPrefix {
     pub const fn retired(&mut self, boundary: bool) {
         self.remaining = self.remaining.saturating_sub(1);
         self.done |= self.remaining == 0 && boundary;
-    }
-
-    /// Observe an empty producer queue after the publication fence.
-    pub const fn idle(&mut self, boundary: bool) {
-        if boundary {
-            self.remaining = 0;
-            self.done = true;
-        }
     }
 
     /// Completion is sticky despite subsequent unrelated traffic.
