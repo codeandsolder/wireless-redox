@@ -497,6 +497,18 @@ pub struct Frequency {
     pub cac_ms: Option<u32>,
 }
 
+impl Frequency {
+    /// A live regulatory report must preserve the immutable channel identity
+    /// and all physical restrictions. The closed inventory's DISABLED bit
+    /// denotes lack of an active policy, not a physical restriction.
+    /// Power, PSD and DFS state are supplied by the actual policy owner.
+    #[must_use = "reject reports that widen the physical inventory"]
+    pub const fn preserves_physical(&self, closed: &Self) -> bool {
+        let required = closed.flags.0 & !FrequencyFlags::DISABLED.0;
+        self.khz == closed.khz && self.flags.0 & required == required
+    }
+}
+
 /// Advertised bitrate.
 #[derive(Clone, Copy, Debug)]
 pub struct Rate {
