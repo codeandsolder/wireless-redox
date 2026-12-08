@@ -944,3 +944,28 @@ router mutation was attempted in this implementation pass. The
 #355 owner must integrate the actual WLFW OFF acknowledgement and
 powered halt stage; independent WBM/REO/TCL/interconnect drain and
 held group isolation remain outstanding.
+
+### Physical common UMAC shutdown observation
+
+Extended the original exact-stock HIF observer with the 18 common
+host datapath SRNGs plus the WBM idle link ring. Addresses derive from
+the IPQ5332/QCN6432 stock HAL tables. The observer checks the original
+AHB mapping extent and hybrid fixed windows before reading. Both
+observer binaries passed live FIT/export ABI preflight; the exclusive
+stock unbind/rebind cycle completed on boot
+a0a58c7e-3367-47f1-b2ce-6817babc4ff1.
+
+Receipt: wave7-fence-354-20261208-stock-umac-cycle; cycle SHA256
+41feb41f15d0ce16275c05769506f2ff4dc22fefd37b878a1bc8bb29514321c5.
+13,053 trace entries, zero drops/overruns. Original AP/config restored.
+
+All 19 common UMAC rings on each chip retain SRNG_ENABLE across
+firmware OFF, with all captured geometry/MISC/head/tail words
+unchanged. The 18 ordinary ring cursor pairs are zero on this idle
+AP cycle. Idle-link HP=fffe, TP=1d0 (integrated) / 2d0 (hybrid);
+REO GEN_ENABLE=007bff0d, WBM idle-list control=00000010,
+idle-list size=00020002 both unchanged. Firmware OFF does not
+disable common UMAC rings. Equal HP/TP is not an interconnect drain
+or an empty WBM internal list; the idle-link ring intentionally
+contains published descriptors. No new register writes were used.
+
