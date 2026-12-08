@@ -204,30 +204,38 @@ impl Limits {
         }
     }
 
-    fn conducted(self, power: PowerEvidence) -> Result<i32, Error> {
+    /// Compute the EIRP ceiling for the actual qualified waveform.
+    /// PSD spreading credit is evidence, not the nominal channel width.
+    /// This is a calculation only, never an RF grant.
+    ///
+    /// # Errors
+    /// Missing EIRP/PSD authority, negative spreading, or overflow.
+    pub fn eirp_ceiling(self, spreading: i32) -> Result<i32, Error> {
+        if spreading < 0 {
+            return Err(Error::Evidence);
+        }
+        let density = self
+            .psd_mbm_mhz
+            .map(|psd| psd.checked_add(spreading).ok_or(Error::Policy))
+            .transpose()?;
+        min_option(self.eirp_mbm, density).ok_or(Error::Evidence)
+    }
+
+    /// Convert independently qualified power ceilings to programmed
+    /// conducted power. This alone does not authorize radiation.
+    ///
+    /// # Errors
+    /// Missing board limit, incompatible antenna evidence or power overflow.
+    pub fn conducted(self, power: PowerEvidence) -> Result<i32, Error> {
         if self
             .antenna_gain_mbi
             .is_some_and(|max| power.antenna_gain > max)
-            || power.spectral_spreading < 0
         {
             return Err(Error::Evidence);
         }
-        if self.eirp_mbm.is_none() && self.psd_mbm_mhz.is_none() {
-            return Err(Error::Evidence);
-        }
-        let mut conducted = self.conducted_mbm.ok_or(Error::Evidence)?;
-        if let Some(eirp) = self.eirp_mbm {
-            conducted = conducted.min(eirp.checked_sub(power.eirp_gain).ok_or(Error::Policy)?);
-        }
-        if let Some(psd) = self.psd_mbm_mhz {
-            let density = psd
-                .checked_sub(power.eirp_gain)
-                .and_then(|limit| limit.checked_add(power.spectral_spreading))
-                .ok_or(Error::Policy)?;
-            Ok(conducted.min(density))
-        } else {
-            Ok(conducted)
-        }
+        let conducted = self.conducted_mbm.ok_or(Error::Evidence)?;
+        let eirp = self.eirp_ceiling(power.spectral_spreading)?;
+        Ok(conducted.min(eirp.checked_sub(power.eirp_gain).ok_or(Error::Policy)?))
     }
 }
 
@@ -652,6 +660,107 @@ impl<'a> Source<'a> {
     }
 }
 
+/// Host and board inputs for a firmware scan-list candidate.
+///
+/// The firmware rule event is deliberately not included: country selection
+/// can replace that event before the scan list is programmed. This view
+/// cannot issue an RF grant.
+#[derive(Clone, Copy, Debug)]
+pub struct HostScanPolicy<'a> {
+    /// Original physical primary-channel inventory.
+    pub channels: &'a [RadioChannel],
+    /// Verified host regulatory domain.
+    pub kernel: Source<'a>,
+    /// Independent board/SAR/user limits.
+    pub board: Source<'a>,
+    /// Qualified installation environment.
+    pub environment: Environment,
+    /// Host domain DFS region, before firmware intersection.
+    pub dfs_region: DfsRegion,
+}
+
+/// Host-only ceiling and scan restrictions for one 20 MHz waveform.
+/// The actual firmware rule revision must still narrow this ceiling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScanCeiling {
+    /// Combined host and board power limits, still in original units.
+    pub limits: Limits,
+    /// Host policy requires passive scanning.
+    pub passive: bool,
+    /// Host policy requires radar observation.
+    pub radar: bool,
+}
+
+impl HostScanPolicy<'_> {
+    /// Resolve a candidate from the two actual independent host sources.
+    /// Use the same rule intersection and geometry as RF admission; do
+    /// not substitute a guessed firmware authority or create a grant.
+    ///
+    /// # Errors
+    /// Unsupported waveform/channel, missing or prohibited rule, or
+    /// absent board transmit ceiling.
+    pub fn ceiling(
+        self,
+        channel: Channel,
+        class: PowerClass,
+        phy: Phy,
+    ) -> Result<ScanCeiling, Error> {
+        let frequency = channel.frequency_khz().ok_or(Error::Geometry)?;
+        let width = if phy == Phy::Cck {
+            Width::Legacy20
+        } else {
+            Width::Mhz20
+        };
+        let request = Request {
+            channel: ChannelDef::new(channel, width, frequency, None, 0)?,
+            operation: Operation::Listen(class),
+            phy,
+            power: None,
+            expires_ms: u64::MAX,
+        };
+        check_waveform(request)?;
+        let entry = self
+            .channels
+            .iter()
+            .find(|row| row.channel == channel)
+            .ok_or(Error::Prohibited)?;
+        if !entry.allows(request) {
+            return Err(Error::Prohibited);
+        }
+        let sub = request
+            .channel
+            .subchannels()
+            .next()
+            .ok_or(Error::Geometry)?;
+        let mut host = Admission {
+            restrictions: entry.restrictions,
+            ..Admission::default()
+        };
+        rule_constraints(self.kernel, request, sub, &mut host)?;
+        let mut board = Admission::default();
+        rule_constraints(self.board, request, sub, &mut board)?;
+        if board.limits.conducted_mbm.is_none() {
+            return Err(Error::Evidence);
+        }
+        merge_admission(&mut host, board);
+        check_restrictions(host.restrictions, request, sub, self.environment)?;
+        let radar = host.restrictions.intersects(Restrictions::DFS);
+        let passive = radar
+            || host.restrictions.intersects(Restrictions::NO_IR)
+            || (host.restrictions.intersects(Restrictions::INDOOR)
+                && self.environment != Environment::Indoor)
+            || (host.restrictions.intersects(Restrictions::NO_INDOOR)
+                && self.environment != Environment::Outdoor)
+            || (class == PowerClass::Lpi && self.environment != Environment::Indoor)
+            || class == PowerClass::Standard;
+        Ok(ScanCeiling {
+            limits: host.limits,
+            passive,
+            radar,
+        })
+    }
+}
+
 /// Immutable policy snapshot. The upper owner supplies policy replacement
 /// only after the country/firmware and board sources have been resolved.
 #[derive(Clone, Copy, Debug)]
@@ -864,7 +973,7 @@ fn rule_constraints(
     Ok(())
 }
 
-fn operation_expiry(request: Request, policy: Policy<'_>) -> Result<u64, Error> {
+fn check_waveform(request: Request) -> Result<(), Error> {
     let class = request.operation.class();
     let band = request.channel.primary().band;
     if (band == Band::Ghz6) == (class == PowerClass::Legacy)
@@ -875,12 +984,20 @@ fn operation_expiry(request: Request, policy: Policy<'_>) -> Result<u64, Error> 
         || (request.phy == Phy::Cck
             && (band != Band::Ghz2 || request.channel.width().segment_khz() != 20_000))
         || (request.channel.primary().frequency_khz() == Some(2_484_000) && request.phy != Phy::Cck)
-        || (class == PowerClass::Lpi
-            && policy.environment != Environment::Indoor
-            && matches!(
-                request.operation,
-                Operation::Initiate(_) | Operation::Cac(_)
-            ))
+    {
+        return Err(Error::Prohibited);
+    }
+    Ok(())
+}
+
+fn operation_expiry(request: Request, policy: Policy<'_>) -> Result<u64, Error> {
+    check_waveform(request)?;
+    if request.operation.class() == PowerClass::Lpi
+        && policy.environment != Environment::Indoor
+        && matches!(
+            request.operation,
+            Operation::Initiate(_) | Operation::Cac(_)
+        )
     {
         return Err(Error::Prohibited);
     }

@@ -112,6 +112,18 @@ impl Hardware {
     }
 }
 
+/// Inputs to the original native radio's firmware country transaction.
+pub(crate) struct ScanPolicy<'a> {
+    pub domain: &'a super::regdb::Domain,
+    pub channels: &'a [wireless_cfg80211::regulatory::RadioChannel],
+    pub board: wireless_cfg80211::regulatory::Source<'a>,
+    pub firmware: wireless_ath12k::regulatory_policy::Policy,
+    pub expires_ms: u64,
+    /// False only for initial world policy, which intersects the original
+    /// boot firmware rules rather than sending an unsolicited country hint.
+    pub program_country: bool,
+}
+
 impl Published {
     /// Separate physical radios at initial qualification. The supplied
     /// Common is the actual host implementation's capability intersection.
@@ -177,6 +189,50 @@ impl Published {
 
     pub(crate) fn bands(&self) -> impl Iterator<Item = &BandProfile> {
         self.0.hardware.bands.bands()
+    }
+
+    /// Prepare a native scan list from the original authenticated domain
+    /// and actual independent board limits. Country identity and host
+    /// rules cannot be supplied as unrelated inputs.
+    pub(crate) fn scan_input(
+        &self,
+        input: ScanPolicy<'_>,
+        power: impl FnMut(
+            wireless_ieee80211::channel::Channel,
+            wireless_ath12k::wmi_regulatory::Modulation,
+        ) -> Option<wireless_cfg80211::regulatory::PowerEvidence>,
+    ) -> Result<super::regulatory_control::Input> {
+        use wireless_ath12k::regulatory_policy::Environment;
+        use wireless_cfg80211::regulatory as rf;
+        let host = rf::HostScanPolicy {
+            channels: input.channels,
+            kernel: input.domain.source(),
+            board: input.board,
+            environment: match input.firmware.environment {
+                Environment::Unknown => rf::Environment::Unknown,
+                Environment::Indoor => rf::Environment::Indoor,
+                Environment::Outdoor => rf::Environment::Outdoor,
+            },
+            dfs_region: input.domain.dfs_region(),
+        };
+        let country = if input.program_country {
+            Some(
+                wireless_ath12k::wmi_regulatory::Country::new(input.domain.alpha2())
+                    .map_err(|_| EINVAL)?,
+            )
+        } else if input.domain.alpha2() == *b"00" {
+            None
+        } else {
+            return Err(EINVAL);
+        };
+        super::regulatory_control::Input::native(
+            &self.0.hardware.bands,
+            host,
+            country,
+            input.firmware,
+            input.expires_ms,
+            power,
+        )
     }
 
     pub(crate) fn radio(&self) -> wireless_ath12k::transport::Radio {
