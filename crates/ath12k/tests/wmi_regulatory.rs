@@ -322,39 +322,26 @@ fn rule(
 }
 
 #[test]
-fn regulatory_policy_covers_every_subchannel_and_intersects_overlapping_limits() -> Result<(), Error>
-{
+fn regulatory_policy_selects_ordered_rules_and_covers_every_subchannel() -> Result<(), Error> {
     use wireless_ath12k::regulatory_policy::Policy;
     let mut fixed = [0; 78];
     fixed[10] = 20;
     fixed[11] = 160;
-    fixed[13] = 3;
+    fixed[13] = 2;
     let mut rules = Vec::new();
-    rules.extend(rule(5170, 5210, 40, 30, 6, 0, None));
-    rules.extend(rule(5210, 5250, 40, 24, 4, 1 << 3, None));
-    rules.extend(rule(5190, 5230, 40, 20, 2, 1 << 1, None));
+    rules.extend(rule(5170, 5250, 80, 30, 6, 0, None));
+    rules.extend(rule(5190, 5250, 40, 20, 2, 1 << 1, None));
     let bytes = event(&fixed, &rules);
     let parsed = Event::parse(Message::parse(&bytes)?)?;
     let limits = Policy::MONITOR
         .limits(parsed, Band::Ghz5, 5210, 80)
         .ok_or(Error::Rule)?;
-    assert_eq!(limits.power_half_dbm, 40);
-    assert_eq!(limits.antenna_half_dbi, 4);
-    assert!(limits.access.radar() && limits.access.passive() && limits.eht);
-    assert!(limits.access.initiation_forbidden());
-    // Radar alone requires CAC, not a permanent ban on initiation.
-    fixed[13] = 2;
-    let radar_bytes = event(&fixed, &rules[..10]);
-    let radar_limits = Policy::MONITOR
-        .limits(
-            Event::parse(Message::parse(&radar_bytes)?)?,
-            Band::Ghz5,
-            5210,
-            80,
-        )
-        .ok_or(Error::Rule)?;
-    assert!(radar_limits.access.radar() && radar_limits.access.passive());
-    assert!(!radar_limits.access.initiation_forbidden());
+    // The first complete covering rule wins; a later alternative is not
+    // an independent power restriction or an extra NO_IR requirement.
+    assert_eq!(limits.power_half_dbm, 60);
+    assert_eq!(limits.antenna_half_dbi, 12);
+    assert!(!limits.access.passive());
+    assert!(limits.eht);
     assert!(
         Policy::MONITOR
             .limits(parsed, Band::Ghz5, 5250, 160)
@@ -365,6 +352,23 @@ fn regulatory_policy_covers_every_subchannel_and_intersects_overlapping_limits()
             .limits(parsed, Band::Ghz5, 5210, 320)
             .is_none()
     );
+
+    rules.clear();
+    rules.extend(rule(5170, 5210, 40, 30, 6, 0, None));
+    rules.extend(rule(5210, 5250, 40, 24, 4, 1 << 3, None));
+    let radar_bytes = event(&fixed, &rules);
+    let radar_limits = Policy::MONITOR
+        .limits(
+            Event::parse(Message::parse(&radar_bytes)?)?,
+            Band::Ghz5,
+            5210,
+            80,
+        )
+        .ok_or(Error::Rule)?;
+    assert_eq!(radar_limits.power_half_dbm, 48);
+    assert_eq!(radar_limits.antenna_half_dbi, 8);
+    assert!(radar_limits.access.radar() && radar_limits.access.passive());
+    assert!(!radar_limits.access.initiation_forbidden());
     // Shift one edge by one MHz: a single uncovered subchannel is fatal.
     fixed[13] = 2;
     rules.clear();
@@ -382,6 +386,43 @@ fn regulatory_policy_covers_every_subchannel_and_intersects_overlapping_limits()
             .limits(parsed, Band::Ghz5, 5190, 40)
             .is_some()
     );
+    Ok(())
+}
+
+#[test]
+fn weather_radar_cac_is_limited_to_the_actual_etsi_interval() -> Result<(), Error> {
+    use wireless_ath12k::regulatory_policy::Policy;
+    let mut fixed = [0; 78];
+    fixed[10] = 20;
+    fixed[11] = 160;
+    fixed[13] = 1;
+    for region in [1, 2, 5] {
+        fixed[6] = region;
+        let bytes = event(&fixed, &rule(5470, 5730, 160, 30, 6, 1 << 3, None));
+        let parsed = Event::parse(Message::parse(&bytes)?)?;
+        let rules: Vec<_> = Policy::MONITOR.rules(parsed).collect();
+        let geometry: Vec<_> = rules
+            .iter()
+            .map(|r| (r.start_khz, r.end_khz, r.cac_ms))
+            .collect();
+        if region == 2 {
+            assert_eq!(
+                geometry,
+                [
+                    (5_470_000, 5_590_000, 0),
+                    (5_590_000, 5_650_000, 600_000),
+                    (5_650_000, 5_730_000, 0)
+                ]
+            );
+        } else {
+            assert_eq!(geometry, [(5_470_000, 5_730_000, 0)]);
+        }
+        assert!(
+            Policy::MONITOR
+                .limits(parsed, Band::Ghz5, 5610, 80)
+                .is_some()
+        );
+    }
     Ok(())
 }
 
@@ -572,7 +613,11 @@ fn regulatory_policy_respects_explicit_width_flags() -> Result<(), Error> {
                 Policy::MONITOR
                     .limits(parsed, Band::Ghz5, 5250, width)
                     .is_some(),
-                width <= max
+                if flags == 1 << 11 {
+                    width > 20
+                } else {
+                    width <= max
+                }
             );
         }
     }

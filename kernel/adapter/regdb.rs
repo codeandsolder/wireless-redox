@@ -108,8 +108,7 @@ fn report_rule(records: &[Record], index: usize, record: Record) -> Result<RegRu
     let bandwidth = if let Some(raw) = NonZeroU32::new(record.max_bw_khz) {
         RegBandwidth::Explicit(raw)
     } else {
-        // The global report describes the original v20 collection, not
-        // the additional 6 GHz restrictions in its RF projection.
+        // The global report describes the original ordered v20 collection.
         let mut first = record;
         let mut last = record;
         for previous in records[..index].iter().rev() {

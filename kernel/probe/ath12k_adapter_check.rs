@@ -810,6 +810,54 @@ mod startup_codegen {
         wireless_ath12k::wmi_key::Receipt,
         htc_ingress::Error,
     > = Controller::key_timeout;
+    use super::regulatory_control::{
+        FirmwareDomain, Input as RegulatoryInput, Owner as RegulatoryOwner,
+    };
+    use wireless_ath12k::{
+        radio_profile::BootBands,
+        regulatory_policy::Policy,
+        wmi_regulatory::{Country, Modulation},
+    };
+    use wireless_cfg80211::regulatory as rf;
+    use wireless_ieee80211::channel::Channel;
+
+    type ScanPower = fn(Channel, Modulation) -> Option<rf::PowerEvidence>;
+    #[used]
+    static NATIVE_REGULATORY_INPUT: fn(
+        &BootBands,
+        rf::HostScanPolicy<'_>,
+        Option<Country>,
+        Policy,
+        u64,
+        ScanPower,
+    ) -> Result<RegulatoryInput> = RegulatoryInput::native;
+    #[used]
+    static REGULATORY_DEADLINE: fn(&RegulatoryOwner) -> Option<u64> = RegulatoryOwner::deadline;
+    #[used]
+    static DOMAIN_SOURCE: for<'a> fn(&'a FirmwareDomain) -> rf::Source<'a> = FirmwareDomain::source;
+    #[used]
+    static DOMAIN_RADIO: fn(&FirmwareDomain) -> wireless_ath12k::transport::Radio =
+        FirmwareDomain::radio;
+    #[used]
+    static DOMAIN_ALPHA2: fn(&FirmwareDomain) -> [u8; 2] = FirmwareDomain::alpha2;
+    #[used]
+    static DOMAIN_DFS: fn(&FirmwareDomain) -> rf::DfsRegion = FirmwareDomain::dfs_region;
+    #[used]
+    static DOMAIN_CHANNELS: fn(&FirmwareDomain) -> &[wireless_ath12k::wmi_regulatory::ScanChannel] =
+        FirmwareDomain::channels;
+    #[used]
+    static FIRMWARE_DOMAIN: for<'a> fn(
+        &super::regulatory_control::Owner,
+        &hif_start::Runtime<'a, ProbeProtocol>,
+    ) -> Result<
+        Option<super::regulatory_control::FirmwareDomain>,
+    > = super::regulatory_control::Owner::firmware_domain::<ProbeProtocol>;
+    #[used]
+    static DOMAIN_CURRENT: for<'a> fn(
+        &super::regulatory_control::Owner,
+        &hif_start::Runtime<'a, ProbeProtocol>,
+        &super::regulatory_control::FirmwareDomain,
+    ) -> Result<bool> = super::regulatory_control::Owner::domain_current::<ProbeProtocol>;
     #[used]
     static SCAN_START: for<'a, 'b> fn(
         &super::regulatory_control::Owner,

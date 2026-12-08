@@ -76,7 +76,25 @@ impl Policy {
         }
     }
 
-    /// Intersect every applicable frequency rule over the contiguous channel.
+    const fn class(self, band: Band) -> Option<rf::PowerClass> {
+        match self.set(band) {
+            Some(set) => Some(rule_class(set)),
+            None => None,
+        }
+    }
+
+    /// Normalize the actual selected rule sets for the common RF owner.
+    /// Keep the firmware's ordering, classes, restrictions, and raw power
+    /// units. Only primaries in the matching published scan program can
+    /// participate in the installed radio policy.
+    pub fn rules(self, event: Event<'_>) -> impl Iterator<Item = rf::Rule> + '_ {
+        [Band::Ghz2, Band::Ghz5, Band::Ghz6]
+            .into_iter()
+            .filter_map(move |band| self.set(band))
+            .flat_map(move |set| normalized(event, set))
+    }
+
+    /// Resolve the original ordered firmware rules over the contiguous channel.
     /// No coverage or prohibited width means no authorization.
     #[must_use = "intersect firmware limits with the original host and board request"]
     pub fn limits(self, event: Event<'_>, band: Band, center: u32, width: u16) -> Option<Limits> {
@@ -124,51 +142,38 @@ impl Policy {
         }
         let start = center.checked_sub(width_u32 / 2)?;
         let end = center.checked_add(width_u32 / 2)?;
-        if band == Band::Ghz2 {
-            if !event
-                .rules(set)
-                .any(|rule| covers(rule, start, end) && rule.max_bw_mhz >= width)
-            {
-                return None;
-            }
-        } else {
-            // AUTO_BW permits adjacent 20 MHz channels to share a wider
-            // allocation, not an individual 20 MHz channel spanning a gap.
-            for edge in (start..end).step_by(20) {
-                if !event.rules(set).any(|rule| covers(rule, edge, edge + 20)) {
-                    return None;
-                }
-            }
-        }
-        let mut flags = 0;
+        let class = self.class(band)?;
+        let at = |index| normalized_at(event, set, index);
+        let mut flags = rf::Restrictions::NONE;
         let mut ceilings = rf::Limits::default();
-        for rule in event
-            .rules(set)
-            .filter(|rule| u32::from(rule.start_mhz) < end && u32::from(rule.end_mhz) > start)
-        {
-            flags |= rule.flags;
-            ceilings = ceilings.intersection(rf::Limits {
-                eirp_mbm: Some(i32::from(rule.power) * 100),
-                antenna_gain_mbi: Some(i32::from(rule.antenna_gain) * 100),
-                psd_mbm_mhz: rule
-                    .psd_eirp
-                    .map(|word| i32::from(i8::from_le_bytes([word.to_le_bytes()[0]])) * 100),
-                conducted_mbm: None,
-            });
+        for edge in (start..end).step_by(20) {
+            let (first, second) = rf::ordered_rules_at(
+                at,
+                edge.checked_add(10)?.checked_mul(1000)?,
+                width_u32 * 1000,
+                class,
+            )?;
+            for rule in [Some(first), second].into_iter().flatten() {
+                flags = flags.union(rule.restrictions);
+                ceilings = ceilings.intersection(rule.limits);
+            }
         }
-        if flags & (DISABLED | NO_20) != 0
-            || width > 20 && flags & NO_HT40 != 0
-            || width > 40 && flags & NO_80 != 0
-            || width > 80 && flags & NO_160 != 0
+        if width == 20 && flags.intersects(rf::Restrictions::NO_20)
+            || width > 20
+                && flags.intersects(
+                    rf::Restrictions::NO_HT40_PLUS.union(rf::Restrictions::NO_HT40_MINUS),
+                )
+            || width > 40 && flags.intersects(rf::Restrictions::NO_80)
+            || width > 80 && flags.intersects(rf::Restrictions::NO_160)
         {
             return None;
         }
-        let modulation = if flags & NO_OFDM != 0 {
+        let modulation = if flags.intersects(rf::Restrictions::NO_OFDM) {
             if band != Band::Ghz2 || width != 20 {
                 return None;
             }
             Modulation::Cck
-        } else if event.phy_bitmap() & NO_HE == 0 {
+        } else if !flags.intersects(rf::Restrictions::NO_HE) {
             Modulation::He
         } else if band == Band::Ghz6 {
             return None;
@@ -177,15 +182,18 @@ impl Policy {
         } else {
             Modulation::Vht
         };
-        if width == 320 && (event.phy_bitmap() & NO_EHT != 0 || modulation != Modulation::He) {
+        if width == 320
+            && (flags.intersects(rf::Restrictions::NO_EHT) || modulation != Modulation::He)
+        {
             return None;
         }
-        let radar = flags & RADAR != 0;
-        let indoor = flags & INDOOR != 0;
+        let radar = flags.intersects(rf::Restrictions::DFS);
+        let indoor = flags.intersects(rf::Restrictions::INDOOR);
         Some(RawLimits {
             ceilings,
             access: match (
-                flags & NO_IR != 0 || (indoor && self.environment != Environment::Indoor),
+                flags.intersects(rf::Restrictions::NO_IR)
+                    || (indoor && self.environment != Environment::Indoor),
                 radar,
             ) {
                 (false, false) => Access::Active,
@@ -194,7 +202,8 @@ impl Policy {
                 (true, true) => Access::PassiveRadar,
             },
             modulation,
-            eht: event.phy_bitmap() & (NO_EHT | NO_HE) == 0 && modulation == Modulation::He,
+            eht: !flags.intersects(rf::Restrictions::NO_EHT.union(rf::Restrictions::NO_HE))
+                && modulation == Modulation::He,
         })
     }
 
@@ -226,8 +235,135 @@ struct RawLimits {
     eht: bool,
 }
 
-fn covers(rule: Rule, start: u32, end: u32) -> bool {
-    u32::from(rule.start_mhz) <= start && u32::from(rule.end_mhz) >= end
+const fn rule_class(set: RuleSet) -> rf::PowerClass {
+    match set {
+        RuleSet::Ghz2 | RuleSet::Ghz5 => rf::PowerClass::Legacy,
+        RuleSet::Ap(power) | RuleSet::Client(power, _) => match power {
+            PowerClass::Indoor => rf::PowerClass::Lpi,
+            PowerClass::Standard => rf::PowerClass::Standard,
+            PowerClass::VeryLow => rf::PowerClass::Vlp,
+        },
+    }
+}
+
+fn normalized(event: Event<'_>, set: RuleSet) -> impl Iterator<Item = rf::Rule> + '_ {
+    let [min, max] = event.bandwidth(set);
+    let phy = event.phy_bitmap();
+    let etsi = event.dfs_region() == 2;
+    event
+        .rules(set)
+        .filter(move |_| event.status() == 0)
+        .flat_map(move |rule| {
+            let base = project_rule(rule, set, min, max, phy);
+            (0..3).filter_map(move |part| weather_segment(base, etsi, part))
+        })
+}
+
+// Keep the no-allocation lookup's temporaries out of the rule-selection
+// caller's kernel stack frame.
+#[inline(never)]
+fn normalized_at(event: Event<'_>, set: RuleSet, index: usize) -> Option<rf::Rule> {
+    normalized(event, set).nth(index)
+}
+
+/// Use the original ath12k reg.c conversion: 5/6 GHz `AUTO_BW`,
+/// set-wide width flags and ETSI weather radar CAC only in its actual
+/// spectral interval. Unlike a blanket CAC or a union of classes, these
+/// restrictions are applied to the original selected rules.
+#[inline(never)]
+fn project_rule(rule: Rule, set: RuleSet, min: u32, max: u32, phy: u32) -> rf::Rule {
+    use rf::Restrictions as R;
+    let ht40 = R::NO_HT40_PLUS.union(R::NO_HT40_MINUS);
+    let mut restrictions = R::NONE;
+    for (bit, flag) in [
+        (NO_IR, R::NO_IR),
+        (RADAR, R::DFS),
+        (NO_HT40, ht40),
+        (NO_OFDM, R::NO_OFDM),
+        (NO_80, R::NO_80),
+        (NO_160, R::NO_160),
+        (INDOOR, R::INDOOR),
+        (NO_20, R::NO_20),
+    ] {
+        if rule.flags & bit != 0 {
+            restrictions = restrictions.union(flag);
+        }
+    }
+    for (bit, flag) in [(NO_HE, R::NO_HE), (NO_EHT, R::NO_EHT)] {
+        if phy & bit != 0 {
+            restrictions = restrictions.union(flag);
+        }
+    }
+    let cap = max.min(match set {
+        RuleSet::Ghz2 => 40,
+        RuleSet::Ghz5 => 160,
+        _ => 320,
+    });
+    for (width, flag) in [
+        (40, ht40),
+        (80, R::NO_80),
+        (160, R::NO_160),
+        (320, R::NO_320),
+    ] {
+        if cap < width {
+            restrictions = restrictions.union(flag);
+        }
+    }
+    if min > 20 {
+        restrictions = restrictions.union(R::NO_20);
+    }
+    let disabled = rule.flags & DISABLED != 0 || cap < 20 || min > cap;
+    let start = u32::from(rule.start_mhz);
+    let end = u32::from(rule.end_mhz);
+    let bw = if disabled {
+        0
+    } else {
+        u32::from(rule.max_bw_mhz)
+            .min(cap)
+            .min(if rule.flags & NO_HT40 != 0 { 20 } else { cap })
+    };
+    rf::Rule {
+        start_khz: start * 1000,
+        end_khz: end * 1000,
+        max_bw_khz: bw.min(end - start) * 1000,
+        auto_bw: !disabled && set != RuleSet::Ghz2,
+        classes: rf::Classes::one(rule_class(set)),
+        restrictions,
+        limits: rf::Limits {
+            eirp_mbm: Some(i32::from(rule.power) * 100),
+            antenna_gain_mbi: Some(i32::from(rule.antenna_gain) * 100),
+            psd_mbm_mhz: rule
+                .psd_eirp
+                .map(|word| i32::from(i8::from_le_bytes([word.to_le_bytes()[0]])) * 100),
+            conducted_mbm: None,
+        },
+        cac_ms: 0,
+        wmm: None,
+    }
+}
+
+fn weather_segment(base: rf::Rule, etsi: bool, part: u8) -> Option<rf::Rule> {
+    const LOW: u32 = 5_590_000;
+    const HIGH: u32 = 5_650_000;
+    if !etsi
+        || !base.restrictions.intersects(rf::Restrictions::DFS)
+        || base.end_khz <= LOW
+        || base.start_khz >= HIGH
+    {
+        return (part == 0).then_some(base);
+    }
+    let (low, high, cac_ms) = match part {
+        0 => (base.start_khz, base.end_khz.min(LOW), 0),
+        1 => (base.start_khz.max(LOW), base.end_khz.min(HIGH), 600_000),
+        _ => (base.start_khz.max(HIGH), base.end_khz, 0),
+    };
+    (low < high).then(|| rf::Rule {
+        start_khz: low,
+        end_khz: high,
+        max_bw_khz: base.max_bw_khz.min(high - low),
+        cac_ms,
+        ..base
+    })
 }
 
 /// Independent initiating-radiation and radar restrictions.

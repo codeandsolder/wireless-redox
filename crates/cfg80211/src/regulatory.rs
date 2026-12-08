@@ -17,5 +17,5 @@ pub use policy::{
     Admission, Afc, Classes, DfsRegion, DfsRegions, Edca, Environment, HostDomain, HostScanPolicy,
     Limits, NetworkEvidence, Operation, OwnedPolicy, Phy, Policy, PolicyProvider, PowerClass,
     PowerEvidence, RadioChannel, RadioFeatures, Request, Restrictions, Rule, ScanCeiling, Source,
-    Wmm,
+    Wmm, ordered_rules_at,
 };
