@@ -304,9 +304,10 @@ fn powered_host_halt_retains_requests_and_covers_all_original_engines() -> Resul
         // Preserve unrelated writable control bits.
         model.registers.insert(model.base() + 0x58, 0x11);
         model.registers.insert(model.base() + 0x30b8, 8);
-        let observed = session
+        session
             .after_off(&mut model)
             .map_err(|error| format!("{error:?}"))?;
+        let observed = observe(chip, &model.registers).map_err(|e| format!("{e:?}"))?;
         assert_eq!(observed.unacknowledged(), Directions::default());
         // A held CE halt is independent of the ring-enable bits.
         assert_eq!(
@@ -333,9 +334,10 @@ fn powered_host_halt_retains_requests_and_covers_all_original_engines() -> Resul
                 (0x130b8, 1),
             ]
         );
-        let again = session
+        session
             .after_off(&mut model)
             .map_err(|error| format!("{error:?}"))?;
+        let again = observe(chip, &model.registers).map_err(|e| format!("{e:?}"))?;
         assert_eq!(again, observed);
         assert_eq!(model.writes.len(), 7);
     }
@@ -382,9 +384,10 @@ fn partial_timeout_keeps_original_requests_for_retry() -> Result<(), String> {
     assert_eq!(model.registers.get(&0x30b8), Some(&1));
 
     model.blocked = None;
-    let observed = session
+    session
         .after_off(&mut model)
         .map_err(|error| format!("{error:?}"))?;
+    let observed = observe(model.chip, &model.registers).map_err(|e| format!("{e:?}"))?;
     assert_eq!(observed.unacknowledged(), Directions::default());
     // Reuse the outstanding request rather than rewriting or clearing it.
     assert_eq!(model.writes.len(), 7);
