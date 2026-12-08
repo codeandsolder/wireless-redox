@@ -438,3 +438,43 @@ events or received frames have crossed WFDMA. Native RF scan publication
 remains gated on that separate barrier and board qualification.
 Raw captures, timestamp decoder, diagnostic sources, firmware disassembly
 and build/test logs are retained in the scan-retirement evidence directory.
+
+### Scan-event retry records and ROM publication (2026-12-08)
+
+The exact ROM table slot 0x00829020 resolves to 0x00830f5a. The
+scan event path e0051b10 -> e00850e6 -> e008516c -> e0085052 ->
+e0084fb6 reaches e007ccaa and this ROM service. The service invokes
+0x0083086e, which writes the hardware PSE enqueue command at
+0x820c8320 and polls its execution bit 31 before returning. This
+proves enqueue completion, not completion of the downstream RX DMA.
+
+On allocation failure, e0051b56 -> e00518d4 reserves one of two
+records at 0x0224b468 and 0x0224b474. It increments the count byte at
+GP+0x1d77e = 0x0222ff7e. e0051870 clears matching records and
+decrements that count. Each empty record is (2, 0xffffffff, 0).
+A second stock Wyse trace (71 samples, six MCU RX and four TX packets,
+zero capture loss) observed scan 0x99, canceled 0x9a and scan 0x9b.
+All retry records were empty. The canceled scan left the adjacent byte
+one at five (word 0x00000500), but byte two remained zero. Checking the
+entire word would incorrectly prevent a valid cancellation from retiring.
+
+The native retirement check now brackets the retry count, checks both
+records, and rechecks the original active/sequence word. The legitimate
+all-ones reason sentinel is not interpreted as a bus failure. Independent
+tests cover every occupied or inconsistent record, a changing retry count,
+the actual cancellation word, and unavailable reads. 41 focused tests
+passed (one ignored), strict all-target/all-feature Clippy passed, and
+native diagnostic Kbuild/modpost passed at 1944/936-byte maximum stack
+frames, with all 22 immutable ABI hashes unchanged.
+
+Physical PSE status 0x820c80b0 was 0x9fffffff at idle and 0x9ffffff7
+during one active scan sample; 0x820c80b4=0 and 0x820c80bc=0xffff9fbf.
+ROM 0x00830dbc tests specific PSE bits; its callers do not prove an
+end-to-end scan publication fence. The separate HIF command 0x07
+handler e00308c4 invokes e00307a6, and the PCI suspend path waits via
+e0077c76 on e00793e2 and e0079372. The latter checks MCU-wrap and
+host HIF busy bit zero (ROM 0x83247c), enabled host interrupts
+(0x832468) and RX ring capacity (e00ad230). These are concrete
+firmware-derived predicates; they do not justify substituting a
+sampled idle bit for a producer/publication barrier. Evidence is
+retained in rom-publication, including raw capture and disassembly.
