@@ -772,7 +772,7 @@ impl<O: Owner> MacRx for Receiver<O> {
     }
 
     fn malformed(&mut self, epoch: Epoch, packet: PacketKind, error: mac_rx::Error) {
-        if packet == PacketKind::Normal {
+        if packet.is_mac_frame() {
             self.discard_incomplete();
         }
         self.owner.malformed(epoch, packet, error);

@@ -14,6 +14,7 @@ use wireless_mt7925::{offchannel::Ticket, scan::retirement::Layout, transport::D
 use super::{
     mt7925::monotonic_ms,
     mt7925_driver::{Frontend, Live},
+    mt7925_offchannel::Controller,
     mt7925_scan::{Bss, Routes, Session, State},
     mt7925_setup,
 };
@@ -24,6 +25,7 @@ pub(crate) struct Batch {
     layout: Layout,
     drain_ms: NonZeroU64,
     drain_deadline: Option<u64>,
+    mcu_ordered: Option<Ticket>,
     firmware_fenced: Option<Ticket>,
     host_drained: bool,
     observation: Option<Ticket>,
@@ -51,6 +53,7 @@ impl Batch {
             layout,
             drain_ms,
             drain_deadline: None,
+            mcu_ordered: None,
             firmware_fenced: None,
             host_drained: false,
             observation: None,
@@ -157,12 +160,20 @@ impl Batch {
                 if !self.session.observes() {
                     let _ = routes.retire(native);
                 }
-                if self.firmware_fenced != Some(native) {
-                    match live.context.offchannel.scan_cleanup(&live.context.control, self.layout, native) {
+                if self.mcu_ordered != Some(native) {
+                    match Controller::scan_event_marker(
+                        &live.context.offchannel,
+                        live.engine,
+                        &live.context.control,
+                        self.layout,
+                        native,
+                    ) {
                         Ok(false) => return Pass::Pending,
-                        Ok(true) => {}
+                        Ok(true) => self.mcu_ordered = Some(native),
                         Err(error) => return self.fault::<P>(live, routes, error),
                     }
+                }
+                if self.firmware_fenced != Some(native) {
                     match firmware_fence(live, native) {
                         Ok(false) => return Pass::Pending,
                         Ok(true) => self.firmware_fenced = Some(native),

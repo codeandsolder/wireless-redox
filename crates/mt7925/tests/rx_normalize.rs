@@ -475,3 +475,21 @@ fn detached_management_linear_view_survives_ring_reuse() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn firmware_forwarded_mac_frames_share_normalization_but_events_do_not() -> Result<(), Error> {
+    let mut frame = native(0x0080);
+    frame.extend(0x30..0x60);
+    let mut bytes = descriptor(0, 0, 0);
+    bytes.extend(&frame);
+    // Connac3 normal (2), normal MCU (8), and the observed scan
+    // software-frame override (type 7, flag 1).
+    for header in [0x1000_0000_u32, 0x4000_0000, 0x3801_0000] {
+        bytes[..4].copy_from_slice(&header.to_le_bytes());
+        all_splits(&bytes, &frame, None)?;
+    }
+    // A type-7 ordinary command/event record must never enter MAC parsing.
+    bytes[..4].copy_from_slice(&0x3800_0000_u32.to_le_bytes());
+    assert_eq!(mac_rx::parse(bytes.chunks(1)), Err(Error::PacketType));
+    Ok(())
+}
