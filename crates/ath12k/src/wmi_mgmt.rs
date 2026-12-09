@@ -13,6 +13,7 @@ use crate::{
     wmi::{self, Message, MessageId, Tag},
 };
 use wireless_ieee80211::{
+    block_ack,
     channel::Channel,
     discovery::{self, Observation},
     frame::{Frame, FrameType},
@@ -21,7 +22,7 @@ use wireless_ieee80211::{
 use wireless_mac80211::{
     bip::{Binding, Crypto},
     pmf::{self, Admitted, Decrypt, Peer},
-    rx_security::{BipKeys, Keys, Scope},
+    rx_security::{BipKeys, Keys, Proof, Scope, Traffic},
 };
 
 /// Original firmware management receive status bitfield.
@@ -439,4 +440,330 @@ pub struct Discovery<'a> {
     pub metadata: Metadata,
     /// Parsed shared MAC discovery observation.
     pub observation: Observation<'a>,
+}
+
+/// Live AP receive route selected by the original inventory and RF owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ApRoute {
+    /// Original transmitting VDEV incarnation.
+    pub target: VifTarget,
+    /// Qualified primary channel.
+    pub channel: Channel,
+    /// Original AP BSSID.
+    pub bssid: [u8; 6],
+}
+
+/// Unassociated management indication. This never creates, authenticates
+/// or authorizes a station. Only the original userspace/MLME owner may do so.
+#[derive(Debug)]
+pub struct Unassociated<'a> {
+    /// Exact AP incarnation receiving this indication.
+    pub target: VifTarget,
+    /// Firmware metadata retained for the nl80211 frame indication.
+    pub metadata: Metadata,
+    /// Original unchanged MPDU, borrowing the returned CPU packet.
+    pub frame: &'a [u8],
+}
+
+impl ApRoute {
+    fn qualify(self, source: Radio, metadata: Metadata) -> Result<(), Error> {
+        if source != self.target.radio || metadata.pdev != source.firmware_pdev {
+            return Err(Error::WrongRadio);
+        }
+        if !metadata.status.clean() {
+            return Err(Error::ReceiveStatus);
+        }
+        let frequency = self.channel.frequency_khz().ok_or(Error::WrongChannel)?;
+        if metadata.frequency != 0 {
+            if metadata.frequency.checked_mul(1000) != Some(frequency) {
+                return Err(Error::WrongChannel);
+            }
+        } else if metadata.channel != u32::from(self.channel.number) {
+            return Err(Error::WrongChannel);
+        }
+        Ok(())
+    }
+
+    /// Admit initial management traffic on the exact running AP.
+    /// Use only when the original peer lookup found no established peer;
+    /// established peers require the separate association/PMF admission path.
+    ///
+    /// # Errors
+    /// Foreign radio/channel, damaged frame, foreign addresses, or a frame
+    /// which requires an established association or cryptographic proof.
+    pub fn unassociated(
+        self,
+        source: Radio,
+        metadata: Metadata,
+        bytes: &[u8],
+    ) -> Result<Unassociated<'_>, Error> {
+        self.qualify(source, metadata)?;
+        let frame = Frame::parse(bytes).map_err(|_| Error::InvalidFrame)?;
+        let header = Header::parse(frame).map_err(pmf::Error::from)?;
+        let addresses = header.addresses;
+        if addresses.transmitter == [0; 6]
+            || addresses.transmitter[0] & 1 != 0
+            || addresses.transmitter == self.bssid
+        {
+            return Err(Error::WrongAssociation);
+        }
+        if pmf::plan(frame, Peer::Unknown)? != pmf::Plan::Clear {
+            return Err(Error::WrongAssociation);
+        }
+        let broadcast = [255; 6];
+        let kind = header.kind(frame.body()).map_err(pmf::Error::from)?;
+        let wildcard = header.control.subtype() == 4
+            || matches!(kind, wireless_ieee80211::management::Kind::Action(action) if !action.robust());
+        if addresses.receiver != self.bssid && !(wildcard && addresses.receiver == broadcast) {
+            return Err(Error::WrongReceiver);
+        }
+        if addresses.bssid != Some(self.bssid) && !(wildcard && addresses.bssid == Some(broadcast))
+        {
+            return Err(Error::WrongAssociation);
+        }
+        if !matches!(header.control.subtype(), 0 | 2 | 4 | 11 | 13) {
+            return Err(Error::WrongAssociation);
+        }
+        Ok(Unassociated {
+            target: self.target,
+            metadata,
+            frame: bytes,
+        })
+    }
+}
+
+/// Established AP management frame selected by exact firmware peer and RF
+/// evidence.
+///
+/// Authentication runs outside the IRQ-safe peer-registry lock;
+/// the process-context caller retains the original serialized peer owner.
+#[derive(Debug)]
+pub struct Associated<'a> {
+    peer: Resolved,
+    revision: Option<u64>,
+    frame: Frame<'a>,
+    header: Header,
+    bytes: &'a [u8],
+}
+
+impl ApRoute {
+    /// Resolve management RX on the original associated AP peer. The WMI
+    /// association receipt is mandatory, but ordinary data activation need
+    /// not have finished yet. No transitional peer falls back to this path.
+    ///
+    /// # Errors
+    /// Foreign or stale routing, wrong channel, bad frame or association.
+    pub fn associated<'a>(
+        self,
+        registry: &Registry<'_>,
+        link: LinkId,
+        source: Radio,
+        metadata: Metadata,
+        bytes: &'a [u8],
+    ) -> Result<Associated<'a>, Error> {
+        self.qualify(source, metadata)?;
+        let state = registry.snapshot(link)?;
+        if state.busy || !state.associated {
+            return Err(Error::WrongAssociation);
+        }
+        let peer = registry.mapped_link(link)?;
+        if peer.spec.vif != self.target {
+            return Err(Error::WrongAssociation);
+        }
+        let frame = Frame::parse(bytes).map_err(|_| Error::InvalidFrame)?;
+        let header = Header::parse(frame).map_err(pmf::Error::from)?;
+        if header.addresses.transmitter != peer.spec.address
+            || header.addresses.bssid != Some(self.bssid)
+            || (header.addresses.receiver != self.bssid && !header.group())
+        {
+            return Err(Error::WrongAssociation);
+        }
+        Ok(Associated {
+            peer,
+            revision: registry.tx_revision(link).ok(),
+            frame,
+            header,
+            bytes,
+        })
+    }
+}
+
+impl<'a> Associated<'a> {
+    /// Whether the admitted wire frame carries the encrypted-body flag.
+    /// This is a path selector, never authentication evidence.
+    #[must_use]
+    pub const fn protected(&self) -> bool {
+        self.header.control.protected()
+    }
+
+    const fn group(&self) -> Scope {
+        Scope::Group {
+            peer: self.peer.station.generation(),
+            link: self.peer.link.generation(),
+        }
+    }
+
+    /// Admit clear or integrity-protected management with the original
+    /// negotiated security policy and key authority.
+    ///
+    /// # Errors
+    /// Unknown policy, wrong key scope, missing protection or failed MIC.
+    pub fn admit_clear<K>(
+        self,
+        policy: Peer,
+        keys: Option<&mut BipKeys<K>>,
+        crypto: &mut impl Crypto<K>,
+    ) -> Result<AssociatedAdmission<'a>, Error> {
+        if !matches!(
+            policy,
+            Peer::Known {
+                associated: true,
+                ..
+            }
+        ) {
+            return Err(Error::WrongAssociation);
+        }
+        let binding = Binding {
+            scope: self.group(),
+            transmitter: self.peer.spec.address,
+            bssid: self.header.addresses.bssid.ok_or(Error::WrongAssociation)?,
+        };
+        let admitted = pmf::clear_or_bip(self.bytes, policy, binding, keys, crypto)?;
+        Ok(AssociatedAdmission {
+            peer: self.peer,
+            revision: self.revision,
+            admitted,
+        })
+    }
+
+    /// Authenticate protected management and commit the original replay
+    /// state only after validation. The caller retains the serialized
+    /// original peer and key owner during this operation.
+    ///
+    /// # Errors
+    /// Wrong association, missing key, invalid tag, replay or body.
+    pub fn admit_encrypted<K>(
+        self,
+        policy: Peer,
+        keys: &mut Keys<K>,
+        crypto: &mut impl Decrypt<K>,
+        scratch: &'a mut [u8],
+    ) -> Result<AssociatedAdmission<'a>, Error> {
+        if !matches!(
+            policy,
+            Peer::Known {
+                associated: true,
+                ..
+            }
+        ) {
+            return Err(Error::WrongAssociation);
+        }
+        let scope = if self.header.group() {
+            self.group()
+        } else {
+            Scope::Pairwise {
+                peer: self.peer.station.generation(),
+            }
+        };
+        let admitted = pmf::encrypted(self.frame, policy, scope, keys, crypto, scratch)?;
+        Ok(AssociatedAdmission {
+            peer: self.peer,
+            revision: self.revision,
+            admitted,
+        })
+    }
+}
+
+/// Management admission coupled to the exact original peer and association
+/// revision. An authenticated action must not survive reassociation merely
+/// because the same firmware peer number is retained.
+#[derive(Debug)]
+pub struct AssociatedAdmission<'a> {
+    peer: Resolved,
+    revision: Option<u64>,
+    admitted: Admitted<'a>,
+}
+
+impl<'a> AssociatedAdmission<'a> {
+    /// Borrow the admitted plaintext for ordinary MLME indication.
+    #[must_use]
+    pub const fn admitted(&self) -> &Admitted<'a> {
+        &self.admitted
+    }
+
+    /// Consume the admitted action before host RX Block Ack dispatch.
+    ///
+    /// # Errors
+    /// Group frames, non-BA actions, malformed bodies or no live association.
+    pub fn block_ack(self) -> Result<BlockAck<'a>, Error> {
+        if self.admitted.header.group() || self.admitted.header.control.subtype() != 13 {
+            return Err(Error::InvalidFrame);
+        }
+        let revision = self.revision.ok_or(Error::WrongAssociation)?;
+        let action =
+            block_ack::Action::parse_body(self.admitted.body).map_err(|_| Error::InvalidFrame)?;
+        Ok(BlockAck {
+            peer: self.peer,
+            revision,
+            proof: self.admitted.proof,
+            action,
+        })
+    }
+}
+
+/// One admitted unicast Block Ack action. Only the original management
+/// admission path can construct this witness.
+#[derive(Debug)]
+pub struct BlockAck<'a> {
+    peer: Resolved,
+    revision: u64,
+    proof: Option<Proof>,
+    action: block_ack::Action<'a>,
+}
+
+impl<'a> BlockAck<'a> {
+    /// The receive traffic domain to fence before consuming this action.
+    /// Firmware-owned TX responses and recipient-originated DELBA do not
+    /// alter a host RX agreement.
+    #[must_use]
+    pub const fn receive_tid(&self) -> Option<wireless_ieee80211::qos::Tid> {
+        match self.action {
+            block_ack::Action::AddRequest(request) => Some(request.parameters.tid()),
+            block_ack::Action::Delete(request) if request.parameters.initiator() => {
+                Some(request.parameters.tid())
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolve the admitted action at its actual mutation boundary.
+    ///
+    /// # Errors
+    /// Stale or foreign association or key epoch, including a retained map after reauth.
+    pub fn resolve<K>(
+        self,
+        registry: &Registry<'_>,
+        link: LinkId,
+        keys: &Keys<K>,
+    ) -> Result<block_ack::Action<'a>, Error> {
+        if self.peer.link != link
+            || registry.live_link(link)? != self.peer
+            || registry.tx_revision(link)? != self.revision
+        {
+            return Err(Error::WrongAssociation);
+        }
+        let scope = Scope::Pairwise {
+            peer: self.peer.station.generation(),
+        };
+        if keys.scope() != scope || !keys.stable() || keys.receive_only() {
+            return Err(Error::Protection(pmf::Error::WrongScope));
+        }
+        if let Some(proof) = self.proof {
+            if proof.identity().scope != scope || proof.traffic() != Traffic::Management {
+                return Err(Error::Protection(pmf::Error::WrongScope));
+            }
+            keys.check_proof(&proof).map_err(pmf::Error::from)?;
+        }
+        Ok(self.action)
+    }
 }

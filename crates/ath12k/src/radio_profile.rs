@@ -122,6 +122,7 @@ pub struct BandProfile {
     band: Band,
     range: [u32; 2],
     upper_5g: bool,
+    nss_ratio: u32,
     /// Actual physical TX/RX antenna masks.
     pub antennas: [u32; 2],
     /// HT capability, absent in 6 GHz.
@@ -397,12 +398,19 @@ impl BandProfile {
             band,
             range: limits.range,
             upper_5g: caps.services.contains(UPPER_5G_SERVICE),
+            nss_ratio: caps.phy.nss_ratio,
             antennas: [limits.tx_chains, limits.rx_chains],
             ht,
             vht,
             he,
             eht,
         }))
+    }
+
+    /// Apply the original firmware 160 MHz NSS ratio to a qualified chain count.
+    #[must_use]
+    pub const fn wide_streams(&self, streams: u8) -> u8 {
+        wide_streams(streams, self.nss_ratio)
     }
 
     /// The physical band represented by this profile.

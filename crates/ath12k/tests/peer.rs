@@ -850,3 +850,110 @@ fn single_peer_map_is_available_for_queue_setup_before_admission_and_retirement_
         Ok(())
     })
 }
+
+#[test]
+fn management_lookup_includes_pending_peers_and_exact_vdev_incarnation() -> Result<(), Error> {
+    with_registry(|registry| {
+        let original = spec(0, A);
+        assert_eq!(registry.link_for_address(original.vif, A)?, None);
+        let reservation = registry.reserve_single(original)?;
+        assert_eq!(
+            registry.link_for_address(original.vif, A)?,
+            Some(reservation.link())
+        );
+        assert_eq!(registry.link_for_address(original.vif, B)?, None);
+        assert_eq!(
+            registry.link_for_address(
+                VifTarget {
+                    incarnation: NonZeroU64::MIN.saturating_add(1),
+                    ..original.vif
+                },
+                A
+            )?,
+            None
+        );
+        assert_eq!(registry.link_for_address(spec(2, A).vif, A)?, None);
+        Ok(())
+    })
+}
+
+#[test]
+fn drained_disassociation_retains_the_firmware_peer_but_requires_new_association()
+-> Result<(), Error> {
+    with_registry(|table| {
+        let a = spec(0, A);
+        let single = table.reserve_single(a)?;
+        let link = single.link();
+        let create = table
+            .prepare_create(link, Kind::Default, &mut [0; 36])?
+            .ticket();
+        table.publication(create)?.commit();
+        table.map_link(0, boot(0), map(a, 42))?;
+        let params = Association {
+            nss: 1,
+            new_assoc: true,
+            ..Association::default()
+        };
+        assert_eq!(table.disassociate_drained(single), Err(Error::WrongPhase));
+        let first = publish_assoc(table, link, &params)?;
+        assert_eq!(table.disassociate_drained(single), Err(Error::WrongPhase));
+        assert_eq!(confirm(table, a), Ok(Receipt::Associated(first)));
+        table.activate(link)?;
+        let revision = table.tx_revision(link)?;
+        let mapped = table.live_link(link)?;
+        table.disassociate_drained(single)?;
+        assert_eq!(table.phase(link), Ok(Phase::Mapped));
+        assert_eq!(table.associated(link), Ok(false));
+        assert_eq!(table.resolve(origin(a), 42), Err(Error::WrongPhase));
+        assert_eq!(table.tx_revision(link), Err(Error::WrongPhase));
+        assert_eq!(table.mapped_link(link)?, mapped);
+        assert_eq!(table.link_for_address(a.vif, a.address)?, Some(link));
+        assert_eq!(confirm(table, a), Err(Error::WrongOperation));
+        let second = publish_assoc(table, link, &params)?;
+        assert_ne!(first, second);
+        assert_eq!(confirm(table, a), Ok(Receipt::Associated(second)));
+        table.activate(link)?;
+        assert!(table.tx_revision(link)? > revision);
+        assert_eq!(table.live_link(link)?, mapped);
+        Ok(())
+    })
+}
+
+#[test]
+fn retained_vif_links_include_unpublished_and_deleting_peers() -> Result<(), Error> {
+    with_registry(|table| {
+        let local = table.reserve_single(spec(0, A))?;
+        let remote = table.reserve_single(spec(0, B))?;
+        let foreign = table.reserve_single(spec(2, M))?;
+        let target = spec(0, A).vif;
+        let remote_present =
+            |table: &Registry<'_>| table.vif_links(target).any(|link| link != local.link());
+        assert!(remote_present(table));
+        assert_eq!(table.vif_links(spec(2, M).vif).next(), Some(foreign.link()));
+        let mut bytes = [0; 36];
+        let ticket = table
+            .prepare_create(remote.link(), Kind::Default, &mut bytes)?
+            .ticket();
+        table.publication(ticket)?.commit();
+        table.map_link(0, boot(0), map(spec(0, B), 42))?;
+        table.activate(remote.link())?;
+        table.begin_delete(remote.link())?;
+        assert!(remote_present(table));
+        let ticket = table.prepare_delete(remote.link(), &mut [0; 20])?.ticket();
+        table.publication(ticket)?.commit();
+        table.delete_response(
+            0,
+            boot(0),
+            Address {
+                vdev: target.vdev,
+                peer: B,
+            },
+        )?;
+        table.unmap_link(0, boot(0), 42)?;
+        assert!(remote_present(table));
+        table.retire_link_drained(remote.link())?;
+        assert!(!remote_present(table));
+        assert_eq!(table.vif_links(target).next(), Some(local.link()));
+        Ok(())
+    })
+}

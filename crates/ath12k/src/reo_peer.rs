@@ -374,7 +374,7 @@ impl<T, S: AsRef<[QueueSlot]> + AsMut<[QueueSlot]>> Arena<T, S> {
             .as_mut()
             .iter_mut()
             .flatten()
-            .find(|queue| matches!(queue.state(), State::Live | State::ReplayFaulted))
+            .find(|queue| queue.can_detach())
         else {
             return Ok(false);
         };
@@ -432,13 +432,10 @@ impl<T, S: AsRef<[QueueSlot]> + AsMut<[QueueSlot]>> Arena<T, S> {
             .as_ref()
             .iter()
             .flatten()
-            .find_map(|queue| match queue.state() {
-                State::InFlight { ticket, since_ms }
-                    if now_ms.saturating_sub(since_ms) >= timeout_ms && published(&ticket) =>
-                {
-                    Some(ticket)
-                }
-                _ => None,
+            .filter_map(Queue::pending)
+            .find_map(|(ticket, since_ms)| {
+                (now_ms.saturating_sub(since_ms) >= timeout_ms && published(&ticket))
+                    .then_some(ticket)
             })
     }
 
