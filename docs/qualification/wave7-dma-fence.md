@@ -1513,3 +1513,63 @@ extents still enabled after the aggregate TCL stage. This proves
 MLO enable mapping, not a drain order or safe retirement of peer
 storage. Next qualify the actual RXDMA gate sequence and remaining
 WBM/REO paths; do not treat inactive cursor equality as full drain.
+
+### Physical RXDMA0 receive gate qualification (2026-12-09)
+
+The original runtime REO ring object is resolved: PD1
+b0062328..b0062338 loads b051627c (second allocation from
+b00612c0..b00612cc), calls b00745a0, which initializes the
+local consumer's pointer to 0xe5a38098 if present. Its local
+MISC register is +0x10. The PD2 equivalent b00745a0 is
+d007b478 (exact instruction listing at d007b4a8..
+d007b4c0, which chooses device+0xa38098). Firmware's local
+stop b007fa8c..b007fab4 clears enable bit6 and waits bit7.
+The exact group gate order is as documented above.
+
+Physical post-TCL original inventory capture
+wave7-fence-354-20261209-group-rx-observe/cycle.txt SHA256
+fdb911f3fa5f6b5e2dfad2de7f63fa57a16d9b020674ed2e46982429f6f59e59.
+Both members have all three firmware-owned rings configured:
+WBM2RXDMA0_LINK at 0xa34b74, destination-style HP writeback
+at 0xa34b88 (not +0x1c), 128 words, stride 2, HP 0x70
+TP 0: 56 of 64 descriptors queued; MISC 0x004000c3.
+RXDMA0_RELEASE at 0xa3455c, TP writeback 0xa34578,
+512 words, stride 8, empty, MISC 0xc3. RXDMA2REO0 at
+0xa38098, TP writeback 0xa380b4, 8192 words, stride 8,
+empty, MISC 0xc3. Firmware-owned numeric DMA addresses
+are not host allocations and are not independently freed.
+Capture had 11647 complete trace events and original AP restored.
+
+Native dp_hw::rx_gate::Session retains all three geometries,
+validates both cursors even for nonempty rings, retains verified
+cleared control bits and original REO local disable across retries.
+PoweredCe::halt_receive_group requires original CE, local-source and
+aggregate TCL barriers; preflights both members, advances one
+gate at a time across both members, rechecks previous and current
+stages. This gate stop is not a full receive subsystem or DMA fence.
+
+Physical mode rx-gates candidate SHA256
+b455e00e4852529993e9ebf617e23e2ab64ab68049c42b4f3fde1819533bcdf4.
+Receipt wave7-fence-354-20261209-group-rx-gates/cycle.txt SHA256
+bb87480198fa080b2565063c23da3e5b64e7d34de1de8528f22a26bb05fccbfb.
+After both actual OFF replies, callback joins, CE, local source and
+aggregate TCL barriers, both chips reached:
+
+- Link gate 0x13 -> 0x03, status zero, retained HP 0x70 TP 0.
+- Release gate 0x3e -> 0x1e, status zero, retained empty ring.
+- REO receive gate 0x007bff0d -> 0x007bf10d, MISC 0xc3 -> 0x83,
+  PD1 status zero and PD2 status 0x10 (bit2 clear on both).
+  All six per-member polls returned on first sample; each stage
+  rechecked both earlier held gates, and final CE/source/TCL states
+  were rechecked. All original geometry retained. No ring pointers reset.
+- 11649 complete trace events, zero drops/overruns and zero early
+  coherent frees; early streaming unmaps 4 integrated, 5 hybrid,
+  180 coherent frees per member after the normal stock retirement.
+  Original boot, AP and config restored; lease released.
+
+WBM aggregate still 0x174fff, idle-sequence 0, inter-radio rings
+remain enabled. Public QCN9224-v2 WBM MISC_RING_STATUS does not
+map MLO output status bits9/10 to output enable bits9/10: those
+status bits describe SW4/error release rings. Do not equate masks.
+13 focused tests including captured original inventory and strict
+Clippy passed.
