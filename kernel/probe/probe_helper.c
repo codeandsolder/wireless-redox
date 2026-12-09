@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/* Shared native datapath ABI. No legacy wireless subsystem dependency. */
 #include <linux/skbuff.h>
 #include <linux/if_vlan.h>
 #include <linux/if_arp.h>
@@ -9,24 +10,8 @@
 #include <linux/dma-mapping.h>
 #include <linux/highmem.h>
 #include <linux/mm.h>
-#include <linux/delay.h>
-#include <linux/spinlock.h>
-#include <asm/barrier.h>
-#include <net/mac80211.h>
-
-/*
- * Compile in the actual kernel/backports header context. No raw sk_buff
- * or ieee80211_tx_info pointer crosses this diagnostic boundary.
- */
-u64 wireless_redox_probe_layout(void);
-
-u64 wireless_redox_probe_layout(void)
-{
-	return (u64)sizeof(struct ieee80211_tx_info) << 32 |
-	       sizeof_field(struct sk_buff, cb);
-}
-
-
+#include <linux/overflow.h>
+#include <net/page_pool/helpers.h>
 
 /*
  * SPTs are immutable device-read-only RAM pages. Never export coherent DMA
@@ -85,7 +70,6 @@ void wireless_redox_spt_unmap(struct device *device, u64 address, u32 bytes)
 }
 
 /* RXDMA uses the original page-pool mapping, excluding skb headroom. */
-#include <net/page_pool/helpers.h>
 
 #define REDOX_RX_BYTES 2048U
 #define REDOX_RX_HEADROOM ALIGN(NET_SKB_PAD, 128)
