@@ -239,3 +239,46 @@ probe plus QRTR helper compiled against Linux 6.18.64. All five production
 object frame maxima remain within 2048 bytes. Physical OFF, CE halt and
 group-isolation qualification require the actual #354 backend; this
 checkpoint is not a physically bound module.
+
+## Single installed native RF policy and discovery
+
+The native regulatory transaction retains its original independent host
+and board sources (including ordered versus conjunctive rule semantics)
+and the board channel inventory narrowed by the actual boot-derived PHY.
+OFDM/HT/VHT, HE and EHT widths are intersected independently; a supported
+HE width does not confer the same VHT width. Unconnected channels and
+unsupported 80+80 are excluded. Detector and power evidence are not
+inferred from service bits.
+
+The completed scan program exposes an exact ProgramIdentity (physical
+radio, publication ticket and rule revision). Owner::native_policy
+materializes the original selected firmware rules, the same private
+domain report, retained independent sources and programmed channel list
+into NativePolicy. Install this in wireless_core::Rf<NativePolicy>.
+The frontend checks NativePolicy::current_policy against the actual
+controller and revalidates the original publication identity at RF
+publication. A regulatory event must invalidate admission synchronously,
+retaining producer ownership until physical drain. A later same-country
+program cannot make the previous identity current again.
+
+Published::with_report and Published::private_regulatory borrow this
+same authority, not separately supplied channel rows or a global-domain
+substitute. The report retains immutable physical capabilities and shows
+only current primary-channel constraints, independent power/PSD limits
+and actual DFS history. Expired/replaced policy leaves channels closed;
+stronger ETSI CAC requirements invalidate insufficient previous credit,
+and retained NOP remains visible even if the new rule omits DFS. Wider
+channel flags are primary constraints, not evidence that an entire
+wide channel is usable or an RF grant. Exact occupied-spectrum,
+waveform, client/AFC and board evidence remain mandatory at admission.
+
+Qualification at d2df5d7: 255 focused regressions (103 CE-owner, 11
+platform lifecycle, 10 radio-profile, 13 WMI regulatory, 32 dispatch,
+20 production, 55 regulatory, 6 constraints, 5 regulatory replies).
+Strict affected Clippy passes. Wave7 and MT7925 production ARM64 objects
+compile against Linux 6.18.64, with maximum frames of 1968 and 1920
+bytes respectively; all measured production Rust objects remain within
+2048. Instantiated adapter probe compiles; its existing unrelated
+rx_skb::admit_packets frame remains 2208 bytes (#357). This is
+object-level qualification: actual Wave7 RF programming, physical
+fence and upper frontend composition still require #354/#356/#357.
