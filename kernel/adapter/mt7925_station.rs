@@ -321,7 +321,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         };
         if outcome == Outcome::Accepted
             && ticket.operation() == Operation::Remove
-            && let Err(error) = self.clear_removed_counters(context, ticket, alias)
+            && let Err(error) = self.finish_removed_stations(context, ticket, alias)
         {
             plan.complete(&mut self.registry.lock(), Outcome::Failed)
                 .map_err(Failure::Control)?;
@@ -339,17 +339,31 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
     }
 
     #[inline(never)]
-    fn clear_removed_counters(
+    fn finish_removed_stations(
         &self,
         context: &Context,
         ticket: Ticket,
         alias: Option<Station>,
     ) -> core::result::Result<(), Failure> {
-        // The station operation gate excludes a concurrent group change.
-        // These are synchronous checked MMIO reads/writes, not MCU waits
-        // or callbacks into the registry.
-        let registry = self.registry.lock();
-        for member in Iterator::chain(registry.removal_members(ticket.station())?, alias) {
+        // Retain identities while the operation gate excludes group changes.
+        // Neither the cleanup observation nor WTBL polling may sleep under
+        // the registry lock.
+        let mut members = [None; status::STATION_COUNT];
+        {
+            let registry = self.registry.lock();
+            for member in Iterator::chain(registry.removal_members(ticket.station())?, alias) {
+                let peer = matches!(registry.record(member)?.kind, station::Kind::Peer { .. });
+                members[usize::from(member.wlan)] = Some((member, peer));
+            }
+        }
+        for (member, peer) in members.iter().flatten() {
+            if *peer {
+                context
+                    .observe_peer_removal(*member)
+                    .map_err(Failure::Kernel)?;
+            }
+        }
+        for (member, _) in members.into_iter().flatten() {
             context
                 .clear_station_counters(member)
                 .map_err(Failure::Hardware)?;

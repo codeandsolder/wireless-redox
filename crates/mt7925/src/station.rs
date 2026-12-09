@@ -4,6 +4,8 @@
 //! The physical WCID is reusable, but its host incarnation never is. A
 //! firmware result is not a fence for old DMA, RX or TX-status events.
 
+pub mod retirement;
+
 use core::num::NonZeroU64;
 use wireless_mac80211::rx_security::{Identity, Scope};
 
