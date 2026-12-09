@@ -261,12 +261,12 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             let target = registry.target(ticket)?;
             let alias = registry.grouped_broadcast(ticket)?;
             if ticket.operation() == Operation::Remove {
-                for member in registry.removal_members(ticket.station())?.chain(alias) {
+                for member in Iterator::chain(registry.removal_members(ticket.station())?, alias) {
                     if context.offchannel.references(member) || context.cqm.references(member) {
                         return Err(Failure::Kernel(EBUSY));
                     }
                 }
-                for owner in registry.removal_dependencies(ticket.station())?.chain(alias) {
+                for owner in Iterator::chain(registry.removal_dependencies(ticket.station())?, alias) {
                     self.status.quiesced(owner)?;
                 }
             }
@@ -347,7 +347,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         // These are synchronous checked MMIO reads/writes, not MCU waits
         // or callbacks into the registry.
         let registry = self.registry.lock();
-        for member in registry.removal_members(ticket.station())?.chain(alias) {
+        for member in Iterator::chain(registry.removal_members(ticket.station())?, alias) {
             context.clear_station_counters(member).map_err(Failure::Hardware)?;
         }
         Ok(())
