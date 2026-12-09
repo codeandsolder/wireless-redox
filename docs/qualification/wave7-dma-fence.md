@@ -1450,3 +1450,66 @@ Do not assume the same mask or layout for PD1 without evidence.
 No new TCL block-control write was performed. Full fence still
 requires firmware-owned producers, WBM/REO/RXDMA and interconnect
 retirement rather than just local host source stops.
+
+### Paired aggregate TCL halt (2026-12-09)
+
+The IPQ5332 WBE1.4 routine b00803d0..b00803f8 accesses virtual
+0xe5a44020 (the device TCL+0x20 control) and toggles mask 0x378.
+The corresponding strict idle path b008048c..b0080520 polls
+bit19 and checks 0x37800. QCN6432 uses 0x778 and 0x77800 as above.
+The exact signed firmware tables at b04578e0 and d04bad88 contain
+the same six request values 8,10,20,40,100,200 (hex), corresponding
+ACKs shifted eight, and per-ring fallback heuristics. The hybrid
+aggregate also includes bit10. The alternate firmware fallback is
+not used: require the actual full request and ACK masks and idle.
+
+Native dp_hw::tcl_halt::Session retains boot, chip and prior verified
+request state across retries. Both local source and CE stages must
+remain held. PoweredCe::halt_tcl_group preflights both original
+members, issues both requests, waits and verifies both original
+local stages and aggregate stops under group power serialization.
+No request is released by this API and no DMA release witness is
+created. Eight focused tests (four new and four local-source
+regressions), strict Clippy and ARM64 compile-only passed.
+
+Physical stock group mode tcl-block, candidate SHA256
+203473b41fd1806f2f2b3ba4b985902ec543bc6f9633a0286bb94bd993fb5ae2.
+Receipt wave7-fence-354-20261209-group-tcl-block/cycle.txt SHA256
+d23312872c4619a84bbfa73aae985b112b09f3305182e25340d8244a5956e35e.
+After both actual OFF replies, joins, CE and all fourteen local
+host source stops, the IPQ5332 control 03780004 -> 037b7b7c,
+QCN6432 0b780004 -> 0b7f7f7c. Both first-poll full requests,
+ACKs and bit19 set; original local source geometry and readbacks
+unchanged, both CE sets rechecked. All 11649 trace events complete,
+zero drops/overruns, no early coherent frees, five early streaming
+completion unmaps per member and 180 coherent frees per member
+after retirement. Original boot, AP, configuration restored; lease
+released. The measured elapsed includes printk and is not hardware
+acknowledgement latency. WBM still reports 0x174fff, idle-sequence
+zero and enabled inter-radio rings. No whole-group fence claimed.
+
+### Exact RXDMA gating order and WBM MLO enable evidence
+
+In both WBE1.4 user-PDs, the same receive gating wrapper branches
+on enable/disable. On disable PD1 b006f078 -> b006f0b4 calls
+b007a498 (WBM+0x20 bit4, geometry +0xb78, poll +0x50 bit4 clear),
+then b006f1d0 -> b007a394 (WBM+0x14 bit5, geometry +0x560,
+poll +0x34 bit5 clear), then b0074b88 (REO+0x0 mask 0xe00,
+conditional local SRNG stop, poll chip-specific status bit2 clear).
+PD2 d0075be8 -> d0075c24 calls d008197c, d0075d40 ->
+d008186c, d007bb08 in exactly the same order. Enable follows the
+reverse order. Firmware's REO local SRNG helper uses a retained
+runtime ring object (object+0x38, requires object+0x30 zero) rather
+than all REO rings. The observed gate order is stronger evidence
+than standalone register writes; does not yet establish all
+RXDMA/REO source retirement or REO cache writeback.
+
+Exact WBE1.4 PD2 setup d0081fbc..d0081fc4 and d008221c..d0082224
+sets WBM+0x30 bits9/10 for the two MLO outputs; d00824b8..d00824c4
+sets WBM+0x18 bit1/2 for inputs. PD1 corresponding setup
+b007a960..b007a968 and b007ab94..b007ab9c has same output gates.
+Physical readbacks show the original paired numeric descriptor
+extents still enabled after the aggregate TCL stage. This proves
+MLO enable mapping, not a drain order or safe retirement of peer
+storage. Next qualify the actual RXDMA gate sequence and remaining
+WBM/REO paths; do not treat inactive cursor equality as full drain.
