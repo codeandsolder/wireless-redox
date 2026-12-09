@@ -72,7 +72,7 @@ static void roundtrip(void)
 	if (child < 0)
 		fail("fork");
 	if (!child) {
-		execl("/dfs-store", "wireless-dfs-store", "serve", "/etc/wireless-redox-dfs",
+		execl("/dfs-store", "wireless-dfs-store", "serve", "/persistent/wireless-redox-dfs",
 		      "/dev/wireless-redox-dfs", (char *)NULL);
 		_exit(127);
 	}
@@ -106,11 +106,16 @@ int main(void)
 	setvbuf(stdout, NULL, _IONBF, 0);
 	if (mount("devtmpfs", "/dev", "devtmpfs", 0, NULL))
 		fail("devtmpfs");
+	if (mount("/dev/vda", "/persistent", "ext4", MS_NODEV | MS_NOSUID, NULL))
+		fail("persistent ext4");
 	load();
 	roundtrip();
 	load();
 	roundtrip();
 	puts("DFS STORE KERNEL RELOAD PASS");
+	if (umount("/persistent"))
+		fail("unmount persistent journal");
+	puts("DFS STORE PERSISTENT BOOT PASS");
 	reboot(RB_AUTOBOOT);
 	return 0;
 }
