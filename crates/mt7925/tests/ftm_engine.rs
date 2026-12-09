@@ -274,3 +274,72 @@ fn preparation_register_images_match_original_mmio_execution() -> Result<(), Str
     }
     Ok(())
 }
+
+fn next_raw<T: core::str::FromStr>(
+    fields: &mut core::str::SplitAsciiWhitespace<'_>,
+) -> Result<T, String> {
+    fields
+        .next()
+        .ok_or_else(|| "truncated raw firmware oracle fixture".to_owned())?
+        .parse()
+        .map_err(|_| "invalid raw firmware oracle fixture value".to_owned())
+}
+
+#[test]
+fn raw_indexed_samples_match_original_firmware_search() -> Result<(), String> {
+    use wireless_mt7925::ftm::fine::{
+        FineDelayCandidate, FineEstimate, FineSearch, FineStageEnergy, FineStageResult,
+    };
+
+    // The oracle executes e0061d58, e0061722 and e0061446 as well as
+    // the original search; only the physical indexed reads are supplied.
+    let mut fields = include_str!("ftm/raw-search-vectors.txt").split_ascii_whitespace();
+    let searches: usize = next_raw(&mut fields)?;
+    assert_eq!(searches, 64);
+    let mut stage_total = 0;
+    for case in 0..searches {
+        let mode = next_raw(&mut fields)?;
+        let initial = next_raw(&mut fields)?;
+        let gain = next_raw(&mut fields)?;
+        let count: usize = next_raw(&mut fields)?;
+        let estimate: i16 = next_raw(&mut fields)?;
+        let mut search = FineSearch::from_registers(mode, initial, gain).ok_or("oracle mode")?;
+        assert!((1..=16).contains(&count));
+        stage_total += count;
+        for stage in 0..count {
+            let residual = next_raw(&mut fields)?;
+            let expected = FineStageResult {
+                selected: next_raw(&mut fields)?,
+                distribution: next_raw(&mut fields)?,
+                spread: next_raw(&mut fields)?,
+                strength: next_raw(&mut fields)?,
+                energy: FineStageEnergy {
+                    threshold: next_raw(&mut fields)?,
+                    remaining: next_raw(&mut fields)?,
+                    previous: next_raw(&mut fields)?,
+                },
+                earliest_only: next_raw::<u8>(&mut fields)? == 1,
+                continue_search: next_raw::<u8>(&mut fields)? == 1,
+            };
+            let mut candidates = Vec::new();
+            for _ in 0..=stage {
+                let mut words = [0; 5];
+                for word in &mut words {
+                    *word = next_raw(&mut fields)?;
+                }
+                candidates.push(FineDelayCandidate::from_engine_words(words));
+            }
+            assert_eq!(search.estimate(), None);
+            assert_eq!(
+                search.advance(&candidates, residual),
+                Some(expected),
+                "raw search {case}, stage {stage}"
+            );
+            assert_eq!(expected.continue_search, stage + 1 < count);
+        }
+        assert_eq!(search.estimate(), FineEstimate::new(estimate));
+    }
+    assert_eq!(stage_total, 287);
+    assert_eq!(fields.next(), None);
+    Ok(())
+}
