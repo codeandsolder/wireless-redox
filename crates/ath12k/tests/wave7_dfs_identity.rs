@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Portable behavior tests for the actual kernel adapter's factory key parser.
 
-#[allow(
+#[expect(
     clippy::redundant_pub_crate,
     reason = "shared kernel adapter requires restricted visibility under unreachable_pub"
 )]
