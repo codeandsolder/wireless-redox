@@ -322,39 +322,26 @@ fn rule(
 }
 
 #[test]
-fn regulatory_policy_covers_every_subchannel_and_intersects_overlapping_limits() -> Result<(), Error>
-{
+fn regulatory_policy_selects_ordered_rules_and_covers_every_subchannel() -> Result<(), Error> {
     use wireless_ath12k::regulatory_policy::Policy;
     let mut fixed = [0; 78];
     fixed[10] = 20;
     fixed[11] = 160;
-    fixed[13] = 3;
+    fixed[13] = 2;
     let mut rules = Vec::new();
-    rules.extend(rule(5170, 5210, 40, 30, 6, 0, None));
-    rules.extend(rule(5210, 5250, 40, 24, 4, 1 << 3, None));
-    rules.extend(rule(5190, 5230, 40, 20, 2, 1 << 1, None));
+    rules.extend(rule(5170, 5250, 80, 30, 6, 0, None));
+    rules.extend(rule(5190, 5250, 40, 20, 2, 1 << 1, None));
     let bytes = event(&fixed, &rules);
     let parsed = Event::parse(Message::parse(&bytes)?)?;
     let limits = Policy::MONITOR
         .limits(parsed, Band::Ghz5, 5210, 80)
         .ok_or(Error::Rule)?;
-    assert_eq!(limits.power_half_dbm, 40);
-    assert_eq!(limits.antenna_half_dbi, 4);
-    assert!(limits.access.radar() && limits.access.passive() && limits.eht);
-    assert!(limits.access.initiation_forbidden());
-    // Radar alone requires CAC, not a permanent ban on initiation.
-    fixed[13] = 2;
-    let radar_bytes = event(&fixed, &rules[..10]);
-    let radar_limits = Policy::MONITOR
-        .limits(
-            Event::parse(Message::parse(&radar_bytes)?)?,
-            Band::Ghz5,
-            5210,
-            80,
-        )
-        .ok_or(Error::Rule)?;
-    assert!(radar_limits.access.radar() && radar_limits.access.passive());
-    assert!(!radar_limits.access.initiation_forbidden());
+    // The first complete covering rule wins; a later alternative is not
+    // an independent power restriction or an extra NO_IR requirement.
+    assert_eq!(limits.power_half_dbm, 60);
+    assert_eq!(limits.antenna_half_dbi, 12);
+    assert!(!limits.access.passive());
+    assert!(limits.eht);
     assert!(
         Policy::MONITOR
             .limits(parsed, Band::Ghz5, 5250, 160)
@@ -365,6 +352,23 @@ fn regulatory_policy_covers_every_subchannel_and_intersects_overlapping_limits()
             .limits(parsed, Band::Ghz5, 5210, 320)
             .is_none()
     );
+
+    rules.clear();
+    rules.extend(rule(5170, 5210, 40, 30, 6, 0, None));
+    rules.extend(rule(5210, 5250, 40, 24, 4, 1 << 3, None));
+    let radar_bytes = event(&fixed, &rules);
+    let radar_limits = Policy::MONITOR
+        .limits(
+            Event::parse(Message::parse(&radar_bytes)?)?,
+            Band::Ghz5,
+            5210,
+            80,
+        )
+        .ok_or(Error::Rule)?;
+    assert_eq!(radar_limits.power_half_dbm, 48);
+    assert_eq!(radar_limits.antenna_half_dbi, 8);
+    assert!(radar_limits.access.radar() && radar_limits.access.passive());
+    assert!(!radar_limits.access.initiation_forbidden());
     // Shift one edge by one MHz: a single uncovered subchannel is fatal.
     fixed[13] = 2;
     rules.clear();
@@ -382,6 +386,43 @@ fn regulatory_policy_covers_every_subchannel_and_intersects_overlapping_limits()
             .limits(parsed, Band::Ghz5, 5190, 40)
             .is_some()
     );
+    Ok(())
+}
+
+#[test]
+fn weather_radar_cac_is_limited_to_the_actual_etsi_interval() -> Result<(), Error> {
+    use wireless_ath12k::regulatory_policy::Policy;
+    let mut fixed = [0; 78];
+    fixed[10] = 20;
+    fixed[11] = 160;
+    fixed[13] = 1;
+    for region in [1, 2, 5] {
+        fixed[6] = region;
+        let bytes = event(&fixed, &rule(5470, 5730, 160, 30, 6, 1 << 3, None));
+        let parsed = Event::parse(Message::parse(&bytes)?)?;
+        let rules: Vec<_> = Policy::MONITOR.rules(parsed).collect();
+        let geometry: Vec<_> = rules
+            .iter()
+            .map(|r| (r.start_khz, r.end_khz, r.cac_ms))
+            .collect();
+        if region == 2 {
+            assert_eq!(
+                geometry,
+                [
+                    (5_470_000, 5_590_000, 0),
+                    (5_590_000, 5_650_000, 600_000),
+                    (5_650_000, 5_730_000, 0)
+                ]
+            );
+        } else {
+            assert_eq!(geometry, [(5_470_000, 5_730_000, 0)]);
+        }
+        assert!(
+            Policy::MONITOR
+                .limits(parsed, Band::Ghz5, 5610, 80)
+                .is_some()
+        );
+    }
     Ok(())
 }
 
@@ -519,7 +560,9 @@ fn regulatory_policy_clamps_signed_psd_and_environment_and_modulation() -> Resul
         environment: Environment::Outdoor,
         ..Policy::MONITOR
     };
-    assert!(outdoor.restrict_scan(parsed, channel).is_none());
+    let outdoor = outdoor.restrict_scan(parsed, channel).ok_or(Error::Rule)?;
+    assert!(outdoor.passive);
+    assert_eq!(outdoor.max_power, -14);
     assert!(
         indoor
             .restrict_scan(
@@ -570,9 +613,272 @@ fn regulatory_policy_respects_explicit_width_flags() -> Result<(), Error> {
                 Policy::MONITOR
                     .limits(parsed, Band::Ghz5, 5250, width)
                     .is_some(),
-                width <= max
+                if flags == 1 << 11 {
+                    width > 20
+                } else {
+                    width <= max
+                }
             );
         }
     }
     Ok(())
+}
+
+#[path = "support/radio_profile.rs"]
+mod radio_fixture;
+
+mod native_scan {
+    use super::*;
+    use wireless_ath12k::{
+        radio_profile::BandProfile,
+        regulatory_policy::{Environment, Policy, SixGhz, native::Candidate},
+    };
+    use wireless_cfg80211::regulatory as rf;
+
+    type Test = Result<(), String>;
+
+    const fn mid_channel() -> Channel {
+        Channel {
+            band: Band::Ghz5,
+            number: 36,
+        }
+    }
+
+    fn radio(channel: Channel) -> rf::RadioChannel {
+        rf::RadioChannel {
+            channel,
+            max_bw_khz: 320_000,
+            ofdm_bw_khz: if channel.band == Band::Ghz6 {
+                0
+            } else {
+                160_000
+            },
+            he_bw_khz: 160_000,
+            eht_bw_khz: 320_000,
+            restrictions: rf::Restrictions::NONE,
+            features: if channel.band == Band::Ghz2 {
+                rf::RadioFeatures::CCK
+            } else {
+                rf::RadioFeatures::NONE
+            },
+            radar_regions: rf::DfsRegions::NONE,
+        }
+    }
+
+    fn host_rule(channel: Channel, class: rf::PowerClass) -> Result<rf::Rule, String> {
+        let center = channel.frequency_khz().ok_or("frequency")?;
+        Ok(rf::Rule {
+            start_khz: center - 10_000,
+            end_khz: center + 10_000,
+            max_bw_khz: 20_000,
+            auto_bw: false,
+            classes: rf::Classes::one(class),
+            restrictions: rf::Restrictions::NONE,
+            limits: rf::Limits {
+                eirp_mbm: Some(3000),
+                antenna_gain_mbi: Some(600),
+                ..rf::Limits::default()
+            },
+            cac_ms: 0,
+            wmm: None,
+        })
+    }
+
+    fn board_rule(base: rf::Rule) -> rf::Rule {
+        rf::Rule {
+            limits: rf::Limits {
+                conducted_mbm: Some(2200),
+                ..rf::Limits::default()
+            },
+            ..base
+        }
+    }
+
+    const fn evidence(modulation: Modulation) -> rf::PowerEvidence {
+        match modulation {
+            Modulation::Legacy => rf::PowerEvidence {
+                eirp_gain: 500,
+                antenna_gain: 400,
+                spectral_spreading: 800,
+            },
+            _ => rf::PowerEvidence {
+                eirp_gain: 300,
+                antenna_gain: 300,
+                spectral_spreading: 1300,
+            },
+        }
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Event<'_>, String> {
+        Event::parse(Message::parse(bytes).map_err(|e| format!("{e:?}"))?)
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    #[test]
+    fn native_program_intersects_every_enabled_waveform_and_actual_signed_psd() -> Test {
+        let channel = mid_channel();
+        let caps = radio_fixture::inventory(0, true)?;
+        let profile = radio_fixture::check(BandProfile::new(&caps, Band::Ghz5, true))?
+            .ok_or("5GHz profile")?;
+        let radio = [radio(channel)];
+        let kernel = [host_rule(channel, rf::PowerClass::Legacy)?];
+        let board = [board_rule(kernel[0])];
+        let host = rf::HostScanPolicy {
+            channels: &radio,
+            kernel: wireless_cfg80211::regulatory::HostDomain::Managed(rf::Source::ordered(
+                &kernel,
+            )),
+            board: rf::Source::constraints(&board),
+            environment: rf::Environment::Indoor,
+            dfs_region: rf::DfsRegion::Etsi,
+        };
+        let policy = Policy {
+            environment: Environment::Indoor,
+            ..Policy::MONITOR
+        };
+        let candidates: Vec<_> =
+            Candidate::for_channel(&profile, host, policy, channel, |m| Some(evidence(m)))
+                .collect();
+        let mut fixed = [0; 78];
+        fixed[10] = 20;
+        fixed[11] = 160;
+        fixed[13] = 1;
+        let rules = rule(5170, 5250, 80, 24, 6, 0, Some(10));
+        let bytes = event(&fixed, &rules);
+        let parsed = parse(&bytes)?;
+        let row = Candidate::project(&candidates, parsed).ok_or("scan row")?;
+        // Legacy waveform is the limiting waveform despite advertising HE:
+        // min(24 dBm, 10 dBm/MHz + 8 dB spreading) - 5 dB gain = 13 dBm.
+        assert_eq!(row.modulation, Modulation::He);
+        assert_eq!(
+            (row.reg_power, row.max_power, row.antenna_gain),
+            (36, 26, 12)
+        );
+        assert!(!row.passive && !row.radar);
+        // Existing transport validation must accept the exact stricter row.
+        assert_eq!(policy.restrict_scan(parsed, row), Some(row));
+
+        // HE suppression uses the same original lower waveform evidence.
+        fixed[7] = 1 << 5;
+        let radar = rule(5170, 5250, 80, 24, 6, 1 << 3, Some(10));
+        let bytes = event(&fixed, &radar);
+        let row = Candidate::project(&candidates, parse(&bytes)?).ok_or("radar row")?;
+        assert_eq!(row.modulation, Modulation::Vht);
+        assert_eq!((row.reg_power, row.max_power), (36, 26));
+        assert!(row.passive && row.radar);
+
+        // A missing lower mode's evidence cannot enable a higher mode.
+        let missing: Vec<_> = Candidate::for_channel(&profile, host, policy, channel, |m| {
+            (m != Modulation::Legacy).then(|| evidence(m))
+        })
+        .collect();
+        assert!(Candidate::project(&missing, parsed).is_none());
+        assert!(Candidate::project(&candidates[1..], parsed).is_none());
+
+        // No real board ceiling, no program candidate.
+        let incomplete = rf::HostScanPolicy {
+            board: rf::Source::constraints(&[]),
+            ..host
+        };
+        assert_eq!(
+            Candidate::for_channel(&profile, incomplete, policy, channel, |m| Some(evidence(m)))
+                .count(),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_6ghz_scan_selects_exact_class_and_indoor_evidence() -> Test {
+        let channel = Channel {
+            band: Band::Ghz6,
+            number: 1,
+        };
+        let caps = radio_fixture::inventory(0, true)?;
+        let profile = radio_fixture::check(BandProfile::new(&caps, Band::Ghz6, true))?
+            .ok_or("6GHz profile")?;
+        let radio = [radio(channel)];
+        let kernel = [rf::Rule {
+            restrictions: rf::Restrictions::INDOOR,
+            ..host_rule(channel, rf::PowerClass::Lpi)?
+        }];
+        let board = [board_rule(kernel[0])];
+        let host = rf::HostScanPolicy {
+            channels: &radio,
+            kernel: wireless_cfg80211::regulatory::HostDomain::Managed(rf::Source::ordered(
+                &kernel,
+            )),
+            board: rf::Source::constraints(&board),
+            environment: rf::Environment::Unknown,
+            dfs_region: rf::DfsRegion::Etsi,
+        };
+        let policy = Policy::MONITOR;
+        let candidates: Vec<_> =
+            Candidate::for_channel(&profile, host, policy, channel, |m| Some(evidence(m)))
+                .collect();
+        let mut fixed = [0; 78];
+        fixed[35] = 20;
+        fixed[36] = 320;
+        fixed[64] = 1;
+        fixed[33] = 20;
+        fixed[34] = 320;
+        fixed[63] = 1;
+        let mut rules = Vec::from(rule(5925, 7125, 320, 24, 6, 1 << 9, Some(-10)));
+        rules.extend(rule(5925, 7125, 320, 36, 6, 0, None));
+        let bytes = event(&fixed, &rules);
+        let parsed = parse(&bytes)?;
+        let row = Candidate::project(&candidates, parsed).ok_or("LPI row")?;
+        assert_eq!(row.modulation, Modulation::He);
+        assert_eq!((row.reg_power, row.max_power), (6, 0));
+        assert!(row.passive);
+        let standard = Policy {
+            six_ghz: SixGhz::Ap(PowerClass::Standard),
+            ..policy
+        };
+        assert_eq!(
+            Candidate::for_channel(&profile, host, standard, channel, |m| Some(evidence(m)))
+                .count(),
+            0
+        );
+        let indoor = rf::HostScanPolicy {
+            environment: rf::Environment::Indoor,
+            ..host
+        };
+        let policy = Policy {
+            environment: Environment::Indoor,
+            ..policy
+        };
+        let candidates: Vec<_> =
+            Candidate::for_channel(&profile, indoor, policy, channel, |m| Some(evidence(m)))
+                .collect();
+        let row = Candidate::project(&candidates, parsed).ok_or("indoor LPI row")?;
+        assert!(!row.passive);
+
+        // A self-managed firmware radio does not get the global world
+        // domain's absent 6 GHz band imposed on it. Board-only preflight
+        // retains conducted evidence; the real event supplies EIRP/PSD.
+        let self_managed = rf::HostScanPolicy {
+            kernel: rf::HostDomain::SelfManaged,
+            ..indoor
+        };
+        let candidates: Vec<_> =
+            Candidate::for_channel(&profile, self_managed, policy, channel, |m| {
+                Some(evidence(m))
+            })
+            .collect();
+        let row = Candidate::project(&candidates, parsed).ok_or("self-managed LPI row")?;
+        assert_eq!((row.reg_power, row.max_power), (6, 0));
+        assert!(!row.passive);
+        let no_firmware_class = Policy {
+            six_ghz: SixGhz::Ap(PowerClass::VeryLow),
+            ..policy
+        };
+        let candidates: Vec<_> =
+            Candidate::for_channel(&profile, self_managed, no_firmware_class, channel, |m| {
+                Some(evidence(m))
+            })
+            .collect();
+        assert!(Candidate::project(&candidates, parsed).is_none());
+        Ok(())
+    }
 }

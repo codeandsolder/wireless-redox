@@ -34,6 +34,24 @@ void wireless_redox_platform_xo_put(void *handle);
 int wireless_redox_platform_claim(u64 base, u64 bytes);
 void wireless_redox_platform_release(u64 base, u64 bytes);
 
+int wireless_redox_wave7_board_id(struct device *device, u32 *board_id);
+
+int wireless_redox_wave7_board_id(struct device *device, u32 *board_id)
+{
+	struct device_node *node = device->of_node;
+	int count;
+
+	if (!dev_is_platform(device) || !node ||
+	    !of_machine_is_compatible("acer,wave7"))
+		return -ENODEV;
+	if (!of_property_present(node, "qcom,board_id"))
+		return -ENOENT;
+	count = of_property_count_u32_elems(node, "qcom,board_id");
+	if (count != 1)
+		return -EINVAL;
+	return of_property_read_u32(node, "qcom,board_id", board_id);
+}
+
 static int wireless_redox_platform_reservation(struct device_node *node,
 					       const char *name,
 					       bool required,

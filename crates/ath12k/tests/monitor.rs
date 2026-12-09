@@ -170,6 +170,12 @@ impl Ops for Fence {
     fn drain(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), ()> {
         Ok(())
     }
+    fn join_producers(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn join_group_callbacks(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
     fn drain_group(&mut self, _: &DevicesDrained<'_>) -> Result<(), ()> {
         Ok(())
     }

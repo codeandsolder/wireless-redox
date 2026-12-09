@@ -465,6 +465,12 @@ fn published_timeout_fences_vif_until_producer_reset() -> Result<(), Error> {
         fn drain(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), Error> {
             Ok(())
         }
+        fn join_producers(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn join_group_callbacks(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
         fn drain_group(&mut self, _: &DevicesDrained<'_>) -> Result<(), Error> {
             Ok(())
         }

@@ -674,6 +674,13 @@ mod startup_codegen {
         fn join(&mut self) -> Result {
             Err(ENOTSUPP)
         }
+        fn halt_powered_dma(
+            &mut self,
+            _: &super::remoteproc::UserPd,
+            _: Option<&dyn super::wlfw::Retirement>,
+        ) -> Result {
+            Err(ENOTSUPP)
+        }
         fn fence_dma(&mut self) -> Result {
             Err(ENOTSUPP)
         }
@@ -686,6 +693,9 @@ mod startup_codegen {
     }
     struct ProbeUpper;
     impl super::recovery::GroupUpper for ProbeUpper {
+        fn join_producers(&mut self) -> Result {
+            Err(ENOTSUPP)
+        }
         fn close(&mut self) -> Result {
             Err(ENOTSUPP)
         }
@@ -804,6 +814,91 @@ mod startup_codegen {
         wireless_ath12k::wmi_key::Receipt,
         htc_ingress::Error,
     > = Controller::key_timeout;
+    use super::regulatory_control::{
+        FirmwareDomain, Input as RegulatoryInput, Owner as RegulatoryOwner,
+    };
+    use wireless_ath12k::{
+        radio_profile::BootBands,
+        regulatory_policy::Policy,
+        wmi_regulatory::{Country, Modulation},
+    };
+    use wireless_cfg80211::regulatory as rf;
+    use wireless_ieee80211::channel::Channel;
+
+    type ScanPower = fn(Channel, Modulation) -> Option<rf::PowerEvidence>;
+    #[used]
+    static NATIVE_REGULATORY_INPUT: fn(
+        &BootBands,
+        rf::HostScanPolicy<'_>,
+        Option<Country>,
+        Policy,
+        u64,
+        ScanPower,
+    ) -> Result<RegulatoryInput> = RegulatoryInput::native;
+    #[used]
+    static REGULATORY_DEADLINE: fn(&RegulatoryOwner) -> Option<u64> = RegulatoryOwner::deadline;
+    #[used]
+    static DOMAIN_SOURCE: for<'a> fn(&'a FirmwareDomain) -> rf::Source<'a> = FirmwareDomain::source;
+    #[used]
+    static DOMAIN_RADIO: fn(&FirmwareDomain) -> wireless_ath12k::transport::Radio =
+        FirmwareDomain::radio;
+    #[used]
+    static DOMAIN_ALPHA2: fn(&FirmwareDomain) -> [u8; 2] = FirmwareDomain::alpha2;
+    #[used]
+    static DOMAIN_DFS: fn(&FirmwareDomain) -> rf::DfsRegion = FirmwareDomain::dfs_region;
+    #[used]
+    static DOMAIN_REPORT: fn(
+        &FirmwareDomain,
+        wireless_cfg80211::inventory::WiphyId,
+    ) -> wireless_cfg80211::dispatch::replies::RegDomain<'_> = FirmwareDomain::report;
+    #[used]
+    static DOMAIN_CHANNELS: fn(&FirmwareDomain) -> &[wireless_ath12k::wmi_regulatory::ScanChannel] =
+        FirmwareDomain::channels;
+    #[used]
+    static FIRMWARE_DOMAIN: for<'a> fn(
+        &super::regulatory_control::Owner,
+        &hif_start::Runtime<'a, ProbeProtocol>,
+    ) -> Result<
+        Option<super::regulatory_control::FirmwareDomain>,
+    > = super::regulatory_control::Owner::firmware_domain::<ProbeProtocol>;
+    #[used]
+    static NATIVE_POLICY: for<'a> fn(
+        &super::regulatory_control::Owner,
+        &hif_start::Runtime<'a, ProbeProtocol>,
+    )
+        -> Result<Option<super::regulatory_control::NativePolicy>> =
+        super::regulatory_control::Owner::native_policy::<ProbeProtocol>;
+    #[used]
+    static NATIVE_FREQUENCY: fn(
+        &super::wireless_core::Rf<super::regulatory_control::NativePolicy>,
+        Channel,
+        wireless_cfg80211::dispatch::replies::Frequency,
+        u64,
+    ) -> wireless_cfg80211::dispatch::Result<
+        wireless_cfg80211::dispatch::replies::Frequency,
+    > = super::regulatory_control::NativePolicy::frequency;
+    #[used]
+    static COMPLETE_RADAR: fn(
+        &Controller,
+        wireless_ath12k::wmi_dfs::Receipt,
+    )
+        -> core::result::Result<(), wireless_ath12k::htc_ingress::Error> =
+        Controller::complete_radar;
+    #[used]
+    static NATIVE_CURRENT: for<'a> fn(
+        &'a super::wireless_core::Rf<super::regulatory_control::NativePolicy>,
+        &Controller,
+        wireless_ath12k::transport::Radio,
+        u64,
+    ) -> wireless_cfg80211::dispatch::Result<
+        Option<&'a super::regulatory_control::NativePolicy>,
+    > = super::regulatory_control::NativePolicy::current_policy::<ProbeProtocol>;
+    #[used]
+    static DOMAIN_CURRENT: for<'a> fn(
+        &super::regulatory_control::Owner,
+        &hif_start::Runtime<'a, ProbeProtocol>,
+        &super::regulatory_control::FirmwareDomain,
+    ) -> Result<bool> = super::regulatory_control::Owner::domain_current::<ProbeProtocol>;
     #[used]
     static SCAN_START: for<'a, 'b> fn(
         &super::regulatory_control::Owner,

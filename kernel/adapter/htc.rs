@@ -51,10 +51,11 @@ pub(crate) trait Protocol: Send + Sync + 'static {
     /// It must not acquire HIF, WLFW group, RTNL, wiphy or monitor locks,
     /// including in any callback or synchronous shutdown method.
     fn datapath_sink(&self, boot: BootIdentity) -> Result<Self::Sink>;
-    /// Dispatch original ingress synchronously. For Radar, close affected
-    /// RF admission before returning and schedule physical shutdown and
-    /// durable journal work outside the ingress lock. No CAC credit follows
-    /// from this unsequenced observation.
+    /// Dispatch original ingress synchronously. For Radar the transport
+    /// has already gated new RF publication. Retain the exact receipt and
+    /// enqueue the original RF owner's exclusion, producer-stop and journal
+    /// work. Complete the receipt only after those operations succeed.
+    /// No CAC credit follows from the observation.
     fn receive(&self, boot: BootIdentity, event: Event, packet: CpuPacket);
     /// Original independent management MPDU after its terminal event or
     /// fenced recovery. The packet is CPU-owned; never reenter HIF.
@@ -873,6 +874,39 @@ impl<P: Protocol> Controller<P> {
         let mut ingress = self.shared.ingress.lock();
         self.admission()?;
         Ok(project(ingress.transport_mut()?.programmed_rules(program)))
+    }
+
+    /// Read the exact current programmed policy under the original ingress
+    /// lock; a new rule event invalidates this before upper callbacks run.
+    pub(crate) fn regulatory_current(&self, identity: regulatory::ProgramIdentity) -> bool {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission().is_ok()
+            && ingress
+                .transport_mut()
+                .is_ok_and(|transport| transport.regulatory_current(identity))
+    }
+
+    /// Query the exact programmed domain and ingress radar gate together.
+    pub(crate) fn rf_current(&self, identity: regulatory::ProgramIdentity) -> bool {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission().is_ok()
+            && ingress.transport_mut().is_ok_and(|transport| {
+                transport.regulatory_current(identity) && !transport.radar_pending()
+            })
+    }
+
+    /// Acknowledge one original delivered radar event after the actual
+    /// regulatory owner completed exclusion, producer stop and durability.
+    pub(crate) fn complete_radar(
+        &self,
+        receipt: wireless_ath12k::wmi_dfs::Receipt,
+    ) -> core::result::Result<(), htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        ingress
+            .transport_mut()?
+            .complete_radar(receipt)
+            .map_err(htc_ingress::Error::Transport)
     }
 
     pub(crate) fn regulatory_programmed(&self) -> core::result::Result<bool, htc_ingress::Error> {
