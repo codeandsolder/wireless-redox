@@ -325,7 +325,12 @@ main() (
     installed_pkg "wireless-dfs-store=$dfs_version" || fail 'DFS daemon version absent from image'
     mkdir "$work/dfs"
     "$apk" --allow-untrusted extract --destination "$work/dfs" --no-chown "$dfs_apk"
-    test ! -e "$work/dfs/etc/wireless-redox-dfs" && test ! -L "$work/dfs/etc/wireless-redox-dfs"
+    for journal in etc/wireless-redox-dfs overlay/persistent; do
+        test ! -e "$work/dfs/$journal" && test ! -L "$work/dfs/$journal"
+        test ! -e "$root/$journal" && test ! -L "$root/$journal"
+    done
+    installed_pkg "fstools=$(inventory_field fstools Version "$inventory")" ||
+        fail 'image lacks resolved persistent-overlay reset implementation'
     for path in usr/sbin/wireless-dfs-store etc/init.d/wireless-dfs-store etc/hotplug.d/misc/90-wireless-dfs-store; do
         test -f "$work/dfs/$path" && test ! -L "$work/dfs/$path"
         test -f "$root/$path" && test ! -L "$root/$path"
