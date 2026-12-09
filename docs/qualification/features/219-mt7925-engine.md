@@ -183,18 +183,82 @@ the earlier candidate, not just reads of the newly appended one.
 They also cover a timed-out upload, partially applied writes,
 ownership loss during a write, stale ownership before the first
 write, cross-boot history rejection and final cleanup failure.
-All six transaction and six engine/oracle tests passed, with
-strict Clippy for the affected library and integration targets.
+Seventeen focused tests (seven oracle/geometry and ten transaction)
+and strict Clippy for the affected library and integration targets
+passed on nightly-2026-12-03 with managed sccache.
 
-The platform backend remains to be implemented/qualified. The stock
-driver's remap mapping operations do not share an explicit lock
-with the diagnostic module: its saved selector bookkeeping is
-internal to the driver. Do not retain remap selectors across ordinary
-stock driver activity. Conversely, do not stop all host CPUs for
-an entire potentially long coefficient upload/search. A live test
-must use bounded accesses with restored remaps and verify route,
-latch identity and device epoch, or use the exclusive native BAR
-owner with an appropriate PHY ownership contract.
+## Native execution on Wyse, 2026-12-09
+
+The diagnostic module links the actual native Rust estimator crate
+and drives its resumable transaction from a stock-kernel platform
+backend. The owner is the boot epoch plus a non-reusable report
+serial; the laboratory adapter additionally checks live route, MCU
+state, coarse latch and previous MCU report selector. Each bounded
+32-unit stop-machine batch restores both PCI remap selectors before
+releasing host CPU exclusion. Original receipt acknowledgement is
+outside the Rust transaction, after successful cleanup. This is a
+diagnostic owner for the observed stream, not production RF admission.
+
+Three leased executions on channel 6 used the same AX200 responder,
+host-only DMA 0xd001 and ordinary logical/physical bank zero. Each
+completed the coefficient upload, initial power and gain reads, one
+refinement trigger, five indexed candidate reads, teardown, and
+acknowledgement of its owned latch. Each restored the route and
+collected all 640 snapshots without capture errors.
+
+| Capture | Initial power | Gain | Time (ms) | Max CPU exclusion (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| riqnEd | 890678 | 56 | 220.039 | 1.856 |
+| vObnso | 882534 | 56 | 217.952 | 1.620 |
+| O72Roz | 889982 | 56 | 221.293 | 1.585 |
+
+All three used 211 batches. All five indexed sample words were zero
+in each run, despite nonzero initial power and actual refinement
+busy transitions. The original RV32 search replays these exact inputs
+to zero in all three cases. This is an invalid measurement, not a
+qualified zero-delay correction. Responder success count remained 40;
+no native exchange completed as a successful ranging burst.
+The transaction now rejects a whole fresh candidate prefix with no
+signal power as EmptySamples and executes abort cleanup. A genuinely
+zero delay with nonzero signal power is distinct.
+
+Physical traces exposed two sign-extension errors:
+- e00ac634 C.LUI immediate 0x3f is -1; the actual preserve mask
+  is 0xfffff07f, not 0x0003f07f. Preserve the antenna/path map
+  (stock 0x08084000 -> 0x08084080 -> 0x08084088).
+- e00ac81c C.LUI immediate 0x24 is -28; preserve mask is
+  0xfffe3fff, not 0x00023fff. Preserve receive-control bit 30
+  (stock 0x40000000 -> 0x4000c000 -> 0x40000000).
+
+The independent stage-write.S and mode-write.S harnesses execute
+unmodified standard RV32C instructions from the CRAM image, confirming
+both transformations. The third physical execution included both fixes;
+the empty sample bank remained.
+
+An extended original-instruction oracle executes e0061d58 indexed
+sample decoding, e0061722 packed signed sample conversion, e0061446
+power accumulation and the complete original search. Raw hardware
+inputs replace only MMIO reads. 64 searches / 287 stages, including
+ten 16-stage searches, agree at every stage with native arithmetic.
+Fixture raw-search-vectors.txt SHA256:
+840f298a8cade88bad2523928d1d124b0764bff6ce9dd4f718a54b34bd0926a3.
+Sources lift-raw-search.py, raw-search-vectors.py and
+replay-native-trace.py under timing-handoff/fine-correction.
+
+Evidence under hostapd-preparation/ap-test-{riqnEd,vObnso,O72Roz}
+in the Asus investigation root. SHA256 native-trace.bin:
+- riqnEd: a3a1fd0b18559290736a029ea1699d3b60a0f622bca6a6c5118d6b14330ad4f1
+- vObnso: 23441cf0c4917debbde4222ed1edabbf957ae07524bfee4b871f750d19974b68
+- O72Roz: 824f8636a52a3b02f491608c57e0c9994480c568ffc925cd69fe3327e9dfe0ac
+
+Each directory also has native-capture.bin, native-result.bin,
+native-replay.json, stock-driver and responder evidence, and exact
+loaded module SHA256. Module sources under
+timing-handoff/engine-ownership/native-module. Build against exact
+Wyse stock headers 7.4.0-rc1-2-cachyos-rc using signed Arch
+rust 1:1.99.1-1 and LLVM 23.1.3-2, managed sccache. Rustup
+same-version compiler is not metadata-compatible with this kernel.
+Pinned Cargo validation compiler remains unchanged.
 
 ## Remaining qualification
 
@@ -202,7 +266,48 @@ Native host execution must own the still-latched report, both affected
 receive enables, the physical engine and remap access, retain residual
 history and detect epoch/latch invalidation. The ordinary report route
 experiment establishes MCU handler exclusion for that report stream,
-not a blanket exclusion guarantee. A host-driven measurement and
-cleanup with a live fresh latch, matched to a real RX frame/report, is
-still required. The special report path, unobserved bank reset mapping
+not a blanket exclusion guarantee. Host-driven execution and cleanup on a live latch have been
+demonstrated, but the captured candidate bank contains no signal.
+Resolve the empty-bank cause and qualify nonzero signal power, compare
+real fine corrections and complete a successful physical exchange.
+Stock upload completes in approximately 12 ms; the native diagnostic
+held the latch about 220 ms. Latency and capture-data retention are
+open hypotheses, not established causes. The special report path, unobserved bank reset mapping
 and physical timestamp calibration remain unqualified.
+
+## Empty-bank rejection and PCIe page mapping
+
+Two additional leased executions retained the all-zero failure. In
+LSRrXC all five samples were read immediately and again 100 us later;
+both sets were zero. Initial power 887170, gain 56. Native output
+status -2, cause -9 (EmptySamples), cleanup zero, latch acknowledged.
+Route restored, 640 snapshots, capture error zero. Elapsed 215.978 ms.
+
+The same run established actual offset addressing through the L2
+aperture: with L1 set to 0x18500000 and L2 to 0x830a0000,
+BAR 0x135bc4 and 0x135e88 read 0x01800000 and 0x08000000,
+respectively, identical to the separate exact-address L2 accesses.
+
+cLQnBw validates the faster stock-kernel diagnostic access backend.
+The backend rechecks the above two independent registers on the
+current device; only the 0x830a0000 PHY page uses a cached L2 base
+and offset, other addresses keep exact mapping. Every access retains
+the original route/power/latch guard; every batch restores L1/L2.
+Posted writes are flushed by the following guard read and the final
+batch verification before remap restoration. This reduced the owned
+transaction from approximately 220 ms to 160.507 ms (211 batches,
+maximum CPU exclusion 1.311 ms). EmptySamples still occurred,
+cleanup and latch acknowledgement succeeded, original route restored,
+all 640 snapshots captured without error. Responder count remained
+40, so neither additional attempt qualifies a successful exchange.
+This proves offset mapping for this PHY page, not all L2 targets.
+The generic production MMIO owner has not yet been changed.
+
+Evidence: hostapd-preparation/ap-test-LSRrXC and ap-test-cLQnBw.
+LSRrXC native-trace.bin SHA256
+be81c6117d7c76fa6571efd01bc674d89baffc0b9a93f23375f348855060473e.
+cLQnBw native-trace.bin SHA256
+e93f4cdd565a75e089f350f30748145fec6b08c93900b937fb41074c80dd0103.
+The adapter source preserves the exact-address and settling variants
+as native_probe-before-settle.h and native_probe-settle.h.
+The current native_probe.h is the measured page-offset variant.
