@@ -42,6 +42,7 @@ impl Stage {
                 status: device(WBM_BASE + 0x50),
                 active: 1 << 4,
                 base: WBM_BASE + 0xb74,
+                writeback: WBM_BASE + 0xb88,
                 cursor: WBM_BASE + 0x3098,
                 polls: 1000,
                 delay: 4,
@@ -52,6 +53,7 @@ impl Stage {
                 status: device(WBM_BASE + 0x34),
                 active: 1 << 5,
                 base: WBM_BASE + 0x55c,
+                writeback: WBM_BASE + 0x578,
                 cursor: WBM_BASE + 0x3030,
                 polls: 80,
                 delay: 50,
@@ -68,6 +70,7 @@ impl Stage {
                 ),
                 active: 1 << 2,
                 base: REO_BASE + 0x98,
+                writeback: REO_BASE + 0xb4,
                 cursor: REO_BASE + 0x3000,
                 polls: 80,
                 delay: 50,
@@ -83,6 +86,7 @@ struct Layout {
     status: Register,
     active: u32,
     base: u32,
+    writeback: u32,
     cursor: u32,
     polls: usize,
     delay: u32,
@@ -214,8 +218,8 @@ impl Session {
             base: word(io, device(layout.base))?,
             msb: word(io, device(layout.base + 4))?,
             id: word(io, device(layout.base + 8))?,
-            writeback: u64::from(word(io, device(layout.base + 0x1c))?)
-                | (u64::from(word(io, device(layout.base + 0x20))?) << 32),
+            writeback: u64::from(word(io, device(layout.writeback))?)
+                | (u64::from(word(io, device(layout.writeback + 4))?) << 32),
         };
         let gate = word(io, layout.gate)?;
         let status = word(io, layout.status)?;

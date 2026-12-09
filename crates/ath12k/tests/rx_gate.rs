@@ -33,26 +33,35 @@ struct Model {
 }
 
 impl Model {
-    fn captured(chip: Chip) -> Self {
+    fn captured(chip: Chip) -> Result<Self, &'static str> {
         let member = match chip {
             Chip::Ipq5332 => "member=c000000.wifi",
             Chip::Qcn6432 => "member=soc@0:wifi",
         };
-        let words = include_str!("fixtures/wave7-rx-gate-capture.txt")
-            .lines()
-            .filter(|line| line.starts_with(member))
-            .map(|line| {
-                let mut fields = line.split_whitespace().skip(1);
-                let register = fields.next().unwrap().strip_prefix("register=").unwrap();
-                let value = fields.next().unwrap().strip_prefix("value=").unwrap();
-                (
-                    u32::from_str_radix(register, 16).unwrap(),
-                    u32::from_str_radix(value, 16).unwrap(),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        assert_eq!(words.len(), 31);
-        Self {
+        let mut words = BTreeMap::new();
+        for line in include_str!("fixtures/wave7-rx-gate-capture.txt").lines() {
+            if !line.starts_with(member) {
+                continue;
+            }
+            let mut fields = line.split_whitespace().skip(1);
+            let register = fields
+                .next()
+                .and_then(|field| field.strip_prefix("register="))
+                .ok_or("missing register")?;
+            let value = fields
+                .next()
+                .and_then(|field| field.strip_prefix("value="))
+                .ok_or("missing value")?;
+            let register = u32::from_str_radix(register, 16).map_err(|_| "invalid register")?;
+            let value = u32::from_str_radix(value, 16).map_err(|_| "invalid value")?;
+            if words.insert(register, value).is_some() {
+                return Err("duplicate register");
+            }
+        }
+        if words.len() != 31 {
+            return Err("incomplete original receipt");
+        }
+        Ok(Self {
             words,
             boot: BOOT,
             writes: Vec::new(),
@@ -60,7 +69,7 @@ impl Model {
             clear_on_wait: None,
             uncertain_write: None,
             ignored_write: None,
-        }
+        })
     }
 
     fn set(&mut self, offset: u32, value: u32) {
@@ -107,17 +116,17 @@ impl Io for Model {
 }
 
 fn stop_all(session: &mut Session, io: &mut Model) {
-    session.prepare(io).unwrap();
+    assert_eq!(session.prepare(io), Ok(()));
     for stage in Stage::ALL {
-        session.stop(io, stage).unwrap();
+        assert_eq!(session.stop(io, stage), Ok(()));
     }
-    session.verify_held(io).unwrap();
+    assert_eq!(session.verify_held(io), Ok(()));
 }
 
 #[test]
-fn captured_firmware_rings_are_retained_instead_of_emptied_or_reset() {
+fn captured_firmware_rings_are_retained_instead_of_emptied_or_reset() -> Result<(), &'static str> {
     for chip in [Chip::Ipq5332, Chip::Qcn6432] {
-        let mut io = Model::captured(chip);
+        let mut io = Model::captured(chip)?;
         let mut session = Session::new(BOOT, chip);
         let mut expected = io.words.clone();
         assert_eq!(expected[&0x00a3_7098], 0x70);
@@ -138,17 +147,18 @@ fn captured_firmware_rings_are_retained_instead_of_emptied_or_reset() {
         stop_all(&mut session, &mut io);
         assert_eq!(io.writes.len(), 4);
     }
+    Ok(())
 }
 
 #[test]
-fn cannot_skip_stages_or_continue_while_previous_gate_is_active() {
-    let mut io = Model::captured(Chip::Ipq5332);
+fn cannot_skip_stages_or_continue_while_previous_gate_is_active() -> Result<(), &'static str> {
+    let mut io = Model::captured(Chip::Ipq5332)?;
     let mut session = Session::new(BOOT, Chip::Ipq5332);
     assert_eq!(
         session.stop(&mut io, Stage::LinkSupply),
         Err(Error::Order(Stage::LinkSupply))
     );
-    session.prepare(&mut io).unwrap();
+    assert_eq!(session.prepare(&mut io), Ok(()));
     assert_eq!(
         session.stop(&mut io, Stage::ReleaseInput),
         Err(Error::Order(Stage::ReleaseInput))
@@ -166,7 +176,7 @@ fn cannot_skip_stages_or_continue_while_previous_gate_is_active() {
         Err(Error::Order(Stage::ReleaseInput))
     );
     io.clear_on_wait = Some(LINK_STATUS);
-    session.stop(&mut io, Stage::LinkSupply).unwrap();
+    assert_eq!(session.stop(&mut io, Stage::LinkSupply), Ok(()));
     assert_eq!(io.writes, [(LINK, 3)]);
     io.set(LINK_STATUS, 0x10);
     assert_eq!(
@@ -174,21 +184,22 @@ fn cannot_skip_stages_or_continue_while_previous_gate_is_active() {
         Err(Error::Busy(Stage::LinkSupply))
     );
     assert_eq!(io.writes, [(LINK, 3)]);
+    Ok(())
 }
 
 #[test]
-fn each_chip_requires_its_own_receive_status_and_the_local_ring_idle() {
+fn each_chip_requires_its_own_receive_status_and_the_local_ring_idle() -> Result<(), &'static str> {
     for (chip, status, other) in [
         (Chip::Ipq5332, PD1_REO_STATUS, PD2_REO_STATUS),
         (Chip::Qcn6432, PD2_REO_STATUS, PD1_REO_STATUS),
     ] {
-        let mut io = Model::captured(chip);
+        let mut io = Model::captured(chip)?;
         let mut session = Session::new(BOOT, chip);
-        session.prepare(&mut io).unwrap();
-        session.stop(&mut io, Stage::LinkSupply).unwrap();
+        assert_eq!(session.prepare(&mut io), Ok(()));
+        assert_eq!(session.stop(&mut io, Stage::LinkSupply), Ok(()));
         io.set(RELEASE_STATUS, 0x20);
         io.clear_on_wait = Some(RELEASE_STATUS);
-        session.stop(&mut io, Stage::ReleaseInput).unwrap();
+        assert_eq!(session.stop(&mut io, Stage::ReleaseInput), Ok(()));
         assert_eq!(io.waits, [50]);
         io.set(status, 4);
         io.set(other, 4);
@@ -205,18 +216,20 @@ fn each_chip_requires_its_own_receive_status_and_the_local_ring_idle() {
             Err(Error::Timeout(Stage::ReoReceive))
         );
         io.clear_on_wait = Some(REO_MISC);
-        session.stop(&mut io, Stage::ReoReceive).unwrap();
+        assert_eq!(session.stop(&mut io, Stage::ReoReceive), Ok(()));
         assert_eq!(io.writes.len(), 4);
-        session.verify_held(&mut io).unwrap();
+        assert_eq!(session.verify_held(&mut io), Ok(()));
         assert_eq!(io.words[&other], 4);
     }
+    Ok(())
 }
 
 #[test]
-fn uncertain_write_and_retry_never_forget_original_geometry_or_held_gates() {
-    let mut io = Model::captured(Chip::Ipq5332);
+fn uncertain_write_and_retry_never_forget_original_geometry_or_held_gates()
+-> Result<(), &'static str> {
+    let mut io = Model::captured(Chip::Ipq5332)?;
     let mut session = Session::new(BOOT, Chip::Ipq5332);
-    session.prepare(&mut io).unwrap();
+    assert_eq!(session.prepare(&mut io), Ok(()));
     io.uncertain_write = Some(LINK);
     assert_eq!(
         session.stop(&mut io, Stage::LinkSupply),
@@ -227,8 +240,8 @@ fn uncertain_write_and_retry_never_forget_original_geometry_or_held_gates() {
         Err(Error::Order(Stage::ReleaseInput))
     );
     io.uncertain_write = None;
-    session.prepare(&mut io).unwrap();
-    session.stop(&mut io, Stage::LinkSupply).unwrap();
+    assert_eq!(session.prepare(&mut io), Ok(()));
+    assert_eq!(session.stop(&mut io, Stage::LinkSupply), Ok(()));
     assert_eq!(io.writes.len(), 1);
     io.ignored_write = Some(RELEASE);
     assert_eq!(
@@ -236,15 +249,15 @@ fn uncertain_write_and_retry_never_forget_original_geometry_or_held_gates() {
         Err(Error::Reenabled(Stage::ReleaseInput))
     );
     io.ignored_write = None;
-    session.stop(&mut io, Stage::ReleaseInput).unwrap();
+    assert_eq!(session.stop(&mut io, Stage::ReleaseInput), Ok(()));
     io.set(0x00a3_8098, 0x4c67_d404);
     assert_eq!(
         session.prepare(&mut io),
         Err(Error::Geometry(Stage::ReoReceive))
     );
     io.set(0x00a3_8098, 0x4c67_d400);
-    session.prepare(&mut io).unwrap();
-    session.stop(&mut io, Stage::ReoReceive).unwrap();
+    assert_eq!(session.prepare(&mut io), Ok(()));
+    assert_eq!(session.stop(&mut io, Stage::ReoReceive), Ok(()));
     io.set(LINK, 0x13);
     assert_eq!(
         session.verify_held(&mut io),
@@ -254,11 +267,12 @@ fn uncertain_write_and_retry_never_forget_original_geometry_or_held_gates() {
         session.prepare(&mut io),
         Err(Error::Reenabled(Stage::LinkSupply))
     );
+    Ok(())
 }
 
 #[test]
-fn invalid_preflight_never_writes_and_original_boot_is_mandatory() {
-    let mut io = Model::captured(Chip::Qcn6432);
+fn invalid_preflight_never_writes_and_original_boot_is_mandatory() -> Result<(), &'static str> {
+    let mut io = Model::captured(Chip::Qcn6432)?;
     let mut session = Session::new(BOOT, Chip::Qcn6432);
     io.set(0x00a3_7098, 0x71);
     assert_eq!(
@@ -275,11 +289,12 @@ fn invalid_preflight_never_writes_and_original_boot_is_mandatory() {
         })))
     );
     io.set(RELEASE_STATUS, 0);
-    session.prepare(&mut io).unwrap();
+    assert_eq!(session.prepare(&mut io), Ok(()));
     io.boot.generation = NonZeroU64::MIN.saturating_add(1);
     assert_eq!(
         session.stop(&mut io, Stage::LinkSupply),
         Err(Error::Foreign)
     );
     assert_eq!(io.writes, [] as [(u32, u32); 0]);
+    Ok(())
 }

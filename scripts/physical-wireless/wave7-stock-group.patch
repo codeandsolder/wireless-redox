@@ -17,11 +17,11 @@
 +/* Test module only; never use this path for crash recovery or partial boot. */
 +static unsigned int wave7_group_probe;
 +module_param(wave7_group_probe, uint, 0400);
-+MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt");
++MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates");
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,546 @@
+@@ -2199,6 +2206,714 @@
  	}
  }
  
@@ -29,7 +29,7 @@
 +{
 +	unsigned int i, chips = 0;
 +
-+	if ((wave7_group_probe < 1 || wave7_group_probe > 5) ||
++	if ((wave7_group_probe < 1 || wave7_group_probe > 6) ||
 +	    !of_machine_is_compatible("acer,wave7") ||
 +	    ag->num_devices != 2 || ag->num_started != 2 ||
 +	    !test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags))
@@ -410,6 +410,169 @@
 +	return all;
 +}
 +
++/*
++ * Exact WBE1.4 receive gate sequence, retaining the firmware-owned
++ * link supply (which need not be empty), release and REO ring storage.
++ */
++static const struct wave7_rx_layout {
++	u32 gate, mask, status, active, base, wb, head, polls;
++} wave7_rx_gates[] = {
++	{ 0xa34020, BIT(4), 0xa34050, BIT(4), 0xa34b74, 0xa34b88, 0xa37098, 1000 },
++	{ 0xa34014, BIT(5), 0xa34034, BIT(5), 0xa3455c, 0xa34578, 0xa37030, 80 },
++	{ 0xa38000, 0xe00, 0xa3a0a4, BIT(2), 0xa38098, 0xa380b4, 0xa3b000, 80 },
++};
++
++struct wave7_rx_snapshot {
++	struct wave7_source_snapshot ring;
++	u32 gate, status;
++};
++
++static bool wave7_rx_read(struct ath12k_base *ab, unsigned int stage,
++			  struct wave7_rx_snapshot *sample)
++{
++	const struct wave7_rx_layout *l = &wave7_rx_gates[stage];
++	struct wave7_source_snapshot *r = &sample->ring;
++	u32 status = l->status, size, stride;
++
++	if (!wave7_powered_mapping(ab))
++		return false;
++	if (stage == 2 && ab->hw_rev != ATH12K_HW_IPQ5332_HW10)
++		status += 8;
++	sample->gate = ath12k_hif_read32(ab, l->gate);
++	sample->status = ath12k_hif_read32(ab, status);
++	r->low = ath12k_hif_read32(ab, l->base);
++	r->high = ath12k_hif_read32(ab, l->base + 4);
++	r->id = ath12k_hif_read32(ab, l->base + 8);
++	r->misc = ath12k_hif_read32(ab, l->base + 0x10);
++	r->wb_low = ath12k_hif_read32(ab, l->wb);
++	r->wb_high = ath12k_hif_read32(ab, l->wb + 4);
++	r->head = ath12k_hif_read32(ab, l->head);
++	r->tail = ath12k_hif_read32(ab, l->head + 4);
++	size = (r->high >> 8) & 0xffff;
++	stride = r->id & 0xff;
++	return sample->gate != U32_MAX && sample->status != U32_MAX &&
++	       r->low != U32_MAX && r->high != U32_MAX && r->id != U32_MAX &&
++	       r->misc != U32_MAX && r->wb_low != U32_MAX && r->wb_high <= 0xff &&
++	       (r->low || (r->high & 0xff)) && !(r->low & 3) &&
++	       (r->wb_low || r->wb_high) && !(r->wb_low & 3) &&
++	       size && stride && !(size % stride) &&
++	       r->head < size && r->tail < size &&
++	       !(r->head % stride) && !(r->tail % stride) &&
++	       wave7_powered_mapping(ab);
++}
++
++static bool wave7_rx_same_geometry(const struct wave7_rx_snapshot *a,
++				   const struct wave7_rx_snapshot *b)
++{
++	return a->ring.low == b->ring.low && a->ring.high == b->ring.high &&
++	       a->ring.id == b->ring.id && a->ring.wb_low == b->ring.wb_low &&
++	       a->ring.wb_high == b->ring.wb_high;
++}
++
++static bool wave7_rx_held(unsigned int stage, const struct wave7_rx_snapshot *s)
++{
++	const struct wave7_rx_layout *l = &wave7_rx_gates[stage];
++
++	return !(s->gate & l->mask) && !(s->status & l->active) &&
++	       (stage != 2 || (s->ring.misc & 0xc0) == 0x80);
++}
++
++static noinline bool ath12k_wave7_group_rx_gate_halt(struct ath12k_hw_group *ag)
++{
++	struct wave7_rx_snapshot original[2][ARRAY_SIZE(wave7_rx_gates)], sample;
++	struct wave7_source_snapshot sources[2][ARRAY_SIZE(wave7_host_sources)], source;
++	struct wave7_ce_snapshot ce;
++	unsigned int i, ring, stage, poll;
++	u32 ctl, required;
++
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++
++		for (stage = 0; stage < ARRAY_SIZE(wave7_rx_gates); stage++)
++			if (!wave7_rx_read(ab, stage, &original[i][stage]))
++				return false;
++		for (ring = 0; ring < ARRAY_SIZE(wave7_host_sources); ring++)
++			if (!wave7_source_read(ab, ring, &sources[i][ring]) ||
++			    (sources[i][ring].misc & 0xc0) != 0x80)
++				return false;
++	}
++
++	for (stage = 0; stage < ARRAY_SIZE(wave7_rx_gates); stage++) {
++		const struct wave7_rx_layout *l = &wave7_rx_gates[stage];
++
++		for (i = 0; i < 2; i++) {
++			struct ath12k_base *ab = ag->ab[i];
++			const struct wave7_rx_snapshot *r = &original[i][stage];
++
++			if (!wave7_rx_read(ab, stage, &sample) ||
++			    !wave7_rx_same_geometry(r, &sample))
++				return false;
++			if (sample.gate & l->mask)
++				ath12k_hif_write32(ab, l->gate, sample.gate & ~l->mask);
++			if (!wave7_rx_read(ab, stage, &sample) ||
++			    !wave7_rx_same_geometry(r, &sample) || (sample.gate & l->mask))
++				return false;
++			if (stage == 2 && (sample.ring.misc & BIT(6)))
++				ath12k_hif_write32(ab, l->base + 0x10, sample.ring.misc & ~BIT(6));
++			for (poll = 0; poll < l->polls; poll++) {
++				if (!wave7_rx_read(ab, stage, &sample) ||
++				    !wave7_rx_same_geometry(r, &sample) ||
++				    (sample.gate & l->mask) ||
++				    (stage == 2 && (sample.ring.misc & BIT(6))))
++					return false;
++				if (wave7_rx_held(stage, &sample))
++					break;
++				if (poll + 1 != l->polls) {
++					if (stage == 0)
++						udelay(4);
++					else
++						udelay(50);
++				}
++			}
++			if (poll == l->polls)
++				return false;
++			pr_info("wave7-group: rx-gate member=%s stage=%u before=%08x after=%08x status=%08x misc=%08x head=%08x tail=%08x poll=%u ns=%llu\n",
++				dev_name(ab->dev), stage, r->gate, sample.gate, sample.status,
++				sample.ring.misc, sample.ring.head, sample.ring.tail, poll,
++				ktime_get_boottime_ns());
++		}
++		/* Every earlier gate stays held after the peer operation. */
++		for (i = 0; i < 2; i++)
++			for (ring = 0; ring <= stage; ring++)
++				if (!wave7_rx_read(ag->ab[i], ring, &sample) ||
++				    !wave7_rx_same_geometry(&original[i][ring], &sample) ||
++				    !wave7_rx_held(ring, &sample))
++					return false;
++		pr_info("wave7-group: rx-gate-stage stage=%u ack=1 ns=%llu\n",
++			stage, ktime_get_boottime_ns());
++	}
++
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++
++		if (!wave7_ce_read(ab, &ce))
++			return false;
++		for (ring = 0; ring < 12; ring++) {
++			const u32 *r = ce.words[ring];
++
++			if ((W7_HOST_SRC & BIT(ring)) && (r[W7_SRC_HALT] & 0xc) != 0xc)
++				return false;
++			if ((W7_HOST_DST & BIT(ring)) && (r[W7_DST_HALT] & 3) != 3)
++				return false;
++		}
++		for (ring = 0; ring < ARRAY_SIZE(wave7_host_sources); ring++)
++			if (!wave7_source_read(ab, ring, &source) ||
++			    memcmp(&sources[i][ring], &source, sizeof(source)))
++				return false;
++		required = ab->hw_rev == ATH12K_HW_IPQ5332_HW10 ? 0x378 : 0x778;
++		required |= (required << 8) | BIT(19);
++		ctl = ath12k_hif_read32(ab, 0xa44020);
++		if (ctl == U32_MAX || (ctl & required) != required)
++			return false;
++	}
++	return true;
++}
++
 +/* Observe only previously qualified register paths. This stage is before
 + * pdev SRNG, REO destination, CE and common DP cleanup on either member.
 + * A readback is not an interconnect drain or allocation-release witness.
@@ -533,9 +696,14 @@
 +			count == 4 ? "tcl" : "source", acknowledged,
 +			ktime_get_boottime_ns());
 +	}
-+	if (acknowledged && wave7_group_probe == 5) {
++	if (acknowledged && wave7_group_probe >= 5) {
 +		acknowledged = ath12k_wave7_group_tcl_block_halt(ag);
 +		pr_info("wave7-group: tcl-block-barrier ack=%d ns=%llu\n",
++			acknowledged, ktime_get_boottime_ns());
++	}
++	if (acknowledged && wave7_group_probe == 6) {
++		acknowledged = ath12k_wave7_group_rx_gate_halt(ag);
++		pr_info("wave7-group: rx-gate-barrier ack=%d ns=%llu\n",
 +			acknowledged, ktime_get_boottime_ns());
 +	}
 +	if (acknowledged)
@@ -568,7 +736,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +2762,12 @@
+@@ -2215,6 +2930,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
