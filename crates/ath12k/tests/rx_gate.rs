@@ -298,3 +298,37 @@ fn invalid_preflight_never_writes_and_original_boot_is_mandatory() -> Result<(),
     assert_eq!(io.writes, [] as [(u32, u32); 0]);
     Ok(())
 }
+
+#[test]
+fn paired_stage_barrier_detects_lost_peer_state_before_following_stage() -> Result<(), &'static str>
+{
+    let mut first = Model::captured(Chip::Ipq5332)?;
+    let mut second = Model::captured(Chip::Qcn6432)?;
+    second.boot.device = NonZeroU64::MIN.saturating_add(1);
+    let mut a = Session::new(first.boot, Chip::Ipq5332);
+    let mut b = Session::new(second.boot, Chip::Qcn6432);
+    assert_eq!(a.prepare(&mut first), Ok(()));
+    assert_eq!(b.prepare(&mut second), Ok(()));
+    assert_eq!(a.stop(&mut first, Stage::LinkSupply), Ok(()));
+    assert_eq!(
+        b.verify_through(&mut second, Stage::LinkSupply),
+        Err(Error::Order(Stage::LinkSupply))
+    );
+    assert_eq!(b.stop(&mut second, Stage::LinkSupply), Ok(()));
+    assert_eq!(b.verify_through(&mut second, Stage::LinkSupply), Ok(()));
+    first.set(LINK_STATUS, 0x10);
+    assert_eq!(
+        a.verify_through(&mut first, Stage::LinkSupply),
+        Err(Error::Busy(Stage::LinkSupply))
+    );
+    assert_eq!(first.writes, [(LINK, 3)]);
+    assert_eq!(second.writes, [(LINK, 3)]);
+    first.set(LINK_STATUS, 0);
+    assert_eq!(a.verify_through(&mut first, Stage::LinkSupply), Ok(()));
+    assert_eq!(b.verify_through(&mut second, Stage::LinkSupply), Ok(()));
+    assert_eq!(a.stop(&mut first, Stage::ReleaseInput), Ok(()));
+    assert_eq!(b.stop(&mut second, Stage::ReleaseInput), Ok(()));
+    assert_eq!(a.verify_through(&mut first, Stage::ReleaseInput), Ok(()));
+    assert_eq!(b.verify_through(&mut second, Stage::ReleaseInput), Ok(()));
+    Ok(())
+}

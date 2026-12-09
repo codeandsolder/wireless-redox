@@ -335,11 +335,12 @@ impl Session {
         Err(Error::Timeout(stage))
     }
 
-    /// Verify all held receive gates, including the local REO SRNG.
+    /// Recheck the completed prefix after a peer operation, before
+    /// either original member advances to the following stage.
     /// # Errors
-    /// A stage is missing, active, foreign or has changed geometry.
-    pub fn verify_held<I: Io>(&self, io: &mut I) -> Result<(), Error<I::Error>> {
-        for stage in Stage::ALL {
+    /// A prerequisite is missing, active, foreign or has changed geometry.
+    pub fn verify_through<I: Io>(&self, io: &mut I, through: Stage) -> Result<(), Error<I::Error>> {
+        for stage in Stage::ALL.into_iter().take(through.index() + 1) {
             if !self.prepared || stage.index() >= self.completed {
                 return Err(Error::Order(stage));
             }
@@ -348,5 +349,12 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Verify all held receive gates, including the local REO SRNG.
+    /// # Errors
+    /// A stage is missing, active, foreign or has changed geometry.
+    pub fn verify_held<I: Io>(&self, io: &mut I) -> Result<(), Error<I::Error>> {
+        self.verify_through(io, Stage::ReoReceive)
     }
 }

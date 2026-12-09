@@ -493,6 +493,15 @@ mod linux {
                                 .with_rx_gate(&mut member.rx, |session, io| session.stop(io, stage))
                         })?;
                     }
+                    for member in [&mut *self, &mut *peer] {
+                        member.owner.with(|armed| {
+                            armed
+                                .fixed_mapping()?
+                                .with_rx_gate(&mut member.rx, |session, io| {
+                                    session.verify_through(io, stage)
+                                })
+                        })?;
+                    }
                 }
                 for (member, stop) in [&mut *self, &mut *peer].into_iter().zip(stops) {
                     member.owner.with(|armed| {

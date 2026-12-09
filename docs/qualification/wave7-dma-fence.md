@@ -1571,5 +1571,6 @@ WBM aggregate still 0x174fff, idle-sequence 0, inter-radio rings
 remain enabled. Public QCN9224-v2 WBM MISC_RING_STATUS does not
 map MLO output status bits9/10 to output enable bits9/10: those
 status bits describe SW4/error release rings. Do not equate masks.
-13 focused tests including captured original inventory and strict
+14 focused tests including captured original inventory, per-stage peer
+recheck regression, and strict
 Clippy passed.
