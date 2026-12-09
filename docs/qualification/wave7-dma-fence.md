@@ -1313,3 +1313,46 @@ its offset differs, 0xa3a0ac on PD2 (d007bb70), 0xa3a0a4 on PD1
 sufficient basis for transplanting this control. The WBM general
 enable helper clears only mask 0x1d. No complete WBM/REO/TCL drain
 or interconnect completion is established by these routines.
+
+### Retained local host TCL source stop (2026-12-09)
+
+Stock source-level group probe mode 3 first establishes both OFF responses,
+producer joins and the fourteen-direction CE barrier, then preflights the
+four host TCL source rings of each radio using original HIF mappings.
+It preserves base low/high, ID, writeback low/high and both cursors;
+clears only MISC bit6 and waits for bit7 set on all eight rings.
+No firmware-owned rings, bridge or raw PCIe registers are written.
+
+Receipt wave7-fence-354-20261209-group-tcl/cycle.txt, SHA256
+88511f72efb522752473c0fd88f909d7395399718435e75e7919e2243708d1d2.
+Candidate SHA256 51afda3ab74e3a07ed33c09a8dd3acd141979607d034bbedebfac729cf8cb830.
+All eight TCL MISC values 0xc2 -> 0x82, first poll successful, zero
+cursors and unchanged geometry/writeback. CE first-poll elapsed
+305417 ns. The recorded TCL elapsed includes serial printk output and
+is not hardware acknowledgement latency. 11648 trace events, zero drops
+or overruns; no early coherent frees, five streaming completion unmaps
+per radio before retirement, 180 coherent frees per radio after.
+Original AP, configuration and boot restored. Lease released.
+WBM idle status remains 0x174fff and idle-sequence remains zero on both
+radios. This is local host source stop, not an entire TCL block drain.
+
+The native local stop derives immutable geometry and writeback from the
+original initialized ring plans, retains the pre-join cursor baseline
+across retries, preflights both sets before the first write, and rechecks
+both CE and TCL sets after peer operations while holding the powered
+group serialization. A failed preflight cannot authorize a partial
+write through TclStop. Unavailable reads, changed geometry/epoch/cursor,
+lost enable write, non-idle or timeout retain owners. No stop API
+produces a DMA-release witness. CE and SRNG share powered register I/O.
+Integration: derive and retain TclStop from the existing Initialized
+inventory (hardware.umac before bind_origin or UmacInventory::initialized
+after it), call PoweredCe::halt_group then halt_tcl_group with both
+original UserPds, after both producer joins. Incomplete initialization
+must not fabricate a witness.
+
+Receipt validation now checks both original successful OFF replies,
+independent producer joins, mode-specific halt acknowledgement ordering,
+trace completeness and coherent free ordering, original AP and config
+restoration. It accepts both prior successful receipts and rejects
+missing acknowledgement, early free, trace loss, wrong mode, original
+failed experiment path, duplicate member and changed configuration.
