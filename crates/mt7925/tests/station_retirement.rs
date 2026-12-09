@@ -31,7 +31,8 @@ fn exact_peer_removal_and_all_access_categories() -> Result<(), ()> {
         let registers = [
             (0x0221_bf4c, 3),
             (0x0221_bf50, 0xe002_a836),
-            (0x0082_909c, 0x0083_1892),
+            (0x0221_9938, 0xe009_9612),
+            (0x0221_99c0, 0xe009_9764),
             (active, 0x00ff_0000),
             (mld, 0xffff_0000),
             (0x820c_0600, u32::MAX),
@@ -74,7 +75,7 @@ fn exact_peer_removal_and_all_access_categories() -> Result<(), ()> {
             Observation::LayoutMismatch
         );
         assert_eq!(
-            observe(Some((0x0082_909c, u32::MAX)))?,
+            observe(Some((0x0221_99c0, u32::MAX)))?,
             Observation::Unavailable
         );
     }
@@ -122,7 +123,8 @@ fn changing_station_state_or_layout_is_not_clean() -> Result<(), ()> {
             match addr {
                 0x0221_bf4c => Ok(3),
                 0x0221_bf50 => Ok(0xe002_a836),
-                0x0082_909c => Ok(0x0083_1892),
+                0x0221_9938 => Ok(0xe009_9612),
+                0x0221_99c0 => Ok(0xe009_9764),
                 0x0223_3fb0 => Ok(0x00ff_0000),
                 0x0223_4074 => Ok(0xffff_0000),
                 0x820c_0600 | 0x820c_0700 | 0x820c_0800 | 0x820c_0900 => Ok(u32::MAX),

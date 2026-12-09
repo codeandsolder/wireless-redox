@@ -26,7 +26,7 @@ pub enum Observation {
     Pending,
     /// Firmware station is inactive and its four PLE queues are empty.
     Clean,
-    /// Dispatch table or ROM function identity disagrees with the image.
+    /// Live firmware dispatch table disagrees with the image.
     LayoutMismatch,
     /// Device returned an unavailable value for a non-queue register.
     Unavailable,
@@ -45,7 +45,7 @@ impl Layout {
     /// The caller excludes new publication/reallocation of this station.
     /// Checks the state and MLD index around all four PLE queue reads.
     /// All-ones queue masks are legitimate; separately verify live
-    /// firmware and ROM guards before and after the observation.
+    /// firmware command and tag dispatch guards before and after the observation.
     ///
     /// # Errors
     /// A physical register access failed.
@@ -57,13 +57,19 @@ impl Layout {
         if usize::from(station.wlan) >= crate::status::STATION_COUNT {
             return Ok(Observation::InvalidStation);
         }
-        let mut guards =
-            || Ok::<_, E>([read(0x0221_bf4c)?, read(0x0221_bf50)?, read(0x0082_909c)?]);
+        let mut guards = || {
+            Ok::<_, E>([
+                read(0x0221_bf4c)?,
+                read(0x0221_bf50)?,
+                read(0x0221_9938)?,
+                read(0x0221_99c0)?,
+            ])
+        };
         let before = guards()?;
         if before.contains(&u32::MAX) {
             return Ok(Observation::Unavailable);
         }
-        if before != [3, 0xe002_a836, 0x0083_1892] {
+        if before != [3, 0xe002_a836, 0xe009_9612, 0xe009_9764] {
             return Ok(Observation::LayoutMismatch);
         }
         let base = STATION_BASE + u32::from(station.wlan) * STATION_STRIDE;
@@ -76,7 +82,12 @@ impl Layout {
         }
         let mld_after = read(base + MLD)?;
         let active_after = read(base + ACTIVE)?;
-        let after = [read(0x0221_bf4c)?, read(0x0221_bf50)?, read(0x0082_909c)?];
+        let after = [
+            read(0x0221_bf4c)?,
+            read(0x0221_bf50)?,
+            read(0x0221_9938)?,
+            read(0x0221_99c0)?,
+        ];
         if after.contains(&u32::MAX) || [active, active_after, mld, mld_after].contains(&u32::MAX) {
             return Ok(Observation::Unavailable);
         }
