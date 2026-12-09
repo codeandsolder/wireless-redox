@@ -266,7 +266,9 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
                         return Err(Failure::Kernel(EBUSY));
                     }
                 }
-                for owner in Iterator::chain(registry.removal_dependencies(ticket.station())?, alias) {
+                for owner in
+                    Iterator::chain(registry.removal_dependencies(ticket.station())?, alias)
+                {
                     self.status.quiesced(owner)?;
                 }
             }
@@ -348,7 +350,9 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         // or callbacks into the registry.
         let registry = self.registry.lock();
         for member in Iterator::chain(registry.removal_members(ticket.station())?, alias) {
-            context.clear_station_counters(member).map_err(Failure::Hardware)?;
+            context
+                .clear_station_counters(member)
+                .map_err(Failure::Hardware)?;
         }
         Ok(())
     }
