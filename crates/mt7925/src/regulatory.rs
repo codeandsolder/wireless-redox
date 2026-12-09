@@ -326,10 +326,12 @@ impl Table {
                     .restrictions()
                 | if caps.phy.supports_he() { 0 } else { f::NO_HE }
                 | if eht { 0 } else { f::NO_EHT };
-            let mut access = host.access.min(restriction.access);
-            if flags & f::INDOOR_ONLY != 0 && policy.environment != Environment::Indoor {
-                access = Access::Listen;
-            }
+            let mut access =
+                if flags & f::INDOOR_ONLY != 0 && policy.environment != Environment::Indoor {
+                    Access::Listen
+                } else {
+                    host.access.min(restriction.access)
+                };
             if flags & f::NO_IR != 0 {
                 access = access.min(Access::Client);
             }
