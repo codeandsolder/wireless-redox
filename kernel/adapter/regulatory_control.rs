@@ -391,7 +391,7 @@ impl NativePolicy {
     }
 
     pub(crate) fn current<P: htc::Protocol>(&self, controller: &htc::Controller<P>) -> bool {
-        controller.regulatory_current(self.domain().identity)
+        controller.rf_current(self.domain().identity)
     }
 
     pub(crate) fn class(&self, band: Band) -> Option<rf::PowerClass> {

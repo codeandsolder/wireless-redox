@@ -878,6 +878,13 @@ mod startup_codegen {
         wireless_cfg80211::dispatch::replies::Frequency,
     > = super::regulatory_control::NativePolicy::frequency;
     #[used]
+    static COMPLETE_RADAR: fn(
+        &Controller,
+        wireless_ath12k::wmi_dfs::Receipt,
+    )
+        -> core::result::Result<(), wireless_ath12k::htc_ingress::Error> =
+        Controller::complete_radar;
+    #[used]
     static NATIVE_CURRENT: for<'a> fn(
         &'a super::wireless_core::Rf<super::regulatory_control::NativePolicy>,
         &Controller,

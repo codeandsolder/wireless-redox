@@ -449,6 +449,7 @@ pub struct Reservation {
     header: Header,
     credits: u32,
     purpose: Purpose,
+    radar_revision: u64,
 }
 
 impl Reservation {
@@ -546,6 +547,9 @@ pub enum Inbound<'a> {
     Radar {
         /// Boot/PDEV-qualified observation.
         observation: wmi_dfs::Observation,
+        /// Original ingress delivery receipt; RF publication remains gated
+        /// until the upper owner processes every pending receipt.
+        receipt: wmi_dfs::Receipt,
         /// Transmit pipe to poll after delivery.
         poll_tx_pipe: u8,
     },
@@ -778,6 +782,7 @@ pub struct Transport {
     radio_ready: Option<RadioReady>,
     htt_version: Option<HttVersion>,
     dfs_offload: Option<ControlTicket>,
+    radar_delivery: wmi_dfs::Delivery,
     lmac: Option<dp_lmac::Program>,
     monitor_pending: Option<Command>,
     scan_pending: Option<Command>,
@@ -829,6 +834,7 @@ impl TransportSlot {
             radio_ready: None,
             htt_version: None,
             dfs_offload: None,
+            radar_delivery: wmi_dfs::Delivery::new(),
             lmac: None,
             monitor_pending: None,
             scan_pending: None,
@@ -1382,7 +1388,7 @@ impl Transport {
         mode: dp_lmac::MonitorMode,
         current: dp_lmac::MonitorMode,
     ) -> Result<(), Error> {
-        if matches!(mode, dp_lmac::MonitorMode::Capture(_)) && !self.regulatory_programmed() {
+        if matches!(mode, dp_lmac::MonitorMode::Capture(_)) && !self.rf_programmed() {
             return Err(regulatory::Error::NotProgrammed.into());
         }
         if let dp_lmac::MonitorMode::Capture(target) = mode {
@@ -1460,6 +1466,39 @@ impl Transport {
     pub fn regulatory_programmed(&self) -> bool {
         self.radio_ready()
             .is_some_and(|ready| self.regulatory.programmed(ready.plan().radio().phy()))
+    }
+
+    /// True while the original regulatory owner has unprocessed radar
+    /// observations. This gate closes under the same ingress serialization
+    /// as CE/TCL publication, before dispatching the event to process context.
+    #[must_use]
+    pub const fn radar_pending(&self) -> bool {
+        self.radar_delivery.pending()
+    }
+
+    /// Retire the exact delivered radar report after the original RF owner
+    /// has revoked affected grants, stopped their producers and committed
+    /// required durable exclusion. The caller must serialize this with
+    /// shared RF admission. Neither this receipt nor a successful return
+    /// certifies a physical DMA fence or establishes new CAC credit.
+    ///
+    /// # Errors
+    /// Faulted epoch, foreign, duplicate or out-of-order receipt.
+    pub fn complete_radar(&mut self, receipt: wmi_dfs::Receipt) -> Result<(), Error> {
+        if self.lane == Lane::Faulted {
+            return Err(Error::ControlState);
+        }
+        let radio = self.radio_ready.ok_or(Error::RadioNotReady)?.radio();
+        self.radar_delivery
+            .complete(radio, receipt)
+            .map_err(Error::Radar)
+    }
+
+    /// Actual current scan program and absence of an unprocessed radar
+    /// observation. Passive discovery can still inspect the retained domain.
+    #[must_use]
+    pub fn rf_programmed(&self) -> bool {
+        !self.radar_pending() && self.regulatory_programmed()
     }
 
     fn regulatory_idle(&self) -> Result<RadioReady, Error> {
@@ -1733,7 +1772,7 @@ impl Transport {
         if self.lane != Lane::Running {
             return Err(Error::ControlState);
         }
-        if !self.regulatory.complete_program(program.ticket) {
+        if self.radar_pending() || !self.regulatory.complete_program(program.ticket) {
             return Err(regulatory::Error::NotProgrammed.into());
         }
         for frequency in request
@@ -1887,7 +1926,10 @@ impl Transport {
     /// Stale or unconfigured VDEV, inactive transport or regulatory policy.
     pub fn tx_config(&self, target: VifTarget) -> Result<vdev::TxConfig, Error> {
         self.check_management_vif(target)?;
-        Ok(self.vdevs.tx_config(target)?)
+        Ok(self
+            .vdevs
+            .tx_config(target)?
+            .with_radar_revision(self.radar_delivery.revision()))
     }
 
     /// Exact published firmware response, not an unpublished reservation.
@@ -1982,7 +2024,7 @@ impl Transport {
             Self::check_peer_drain(peers, command.target())?;
         }
         let ready = self.runtime_radio()?;
-        if rf && !self.regulatory_programmed() {
+        if rf && !self.rf_programmed() {
             return Err(regulatory::Error::NotProgrammed.into());
         }
         let endpoint = ready.plan().endpoint();
@@ -2066,7 +2108,7 @@ impl Transport {
             }
         }
         if command.rf
-            && (!self.regulatory_programmed()
+            && (!self.rf_programmed()
                 || self.monitor_pending.is_some()
                 || matches!(self.monitor_mode(), Some(dp_lmac::MonitorMode::Capture(_)))
                 || !self
@@ -2175,7 +2217,7 @@ impl Transport {
         if self.lane != Lane::Running {
             return Err(Error::ControlState);
         }
-        if !self.regulatory_programmed() {
+        if !self.rf_programmed() {
             return Err(regulatory::Error::NotProgrammed.into());
         }
         self.check_peer_vif(target)?;
@@ -2361,11 +2403,23 @@ impl Transport {
         peers: Option<&peer::Registry<'_>>,
         publish: bool,
     ) -> Result<Option<wmi_key::Ticket>, Error> {
+        if publish
+            && !self.radar_pending()
+            && matches!(
+                reservation.purpose,
+                Purpose::Management(_)
+                    | Purpose::Vdev { rf: true, .. }
+                    | Purpose::SpatialReuse { rf: true, .. }
+            )
+            && reservation.radar_revision != self.radar_delivery.revision()
+        {
+            return Err(regulatory::Error::Stale.into());
+        }
         match reservation.purpose {
             Purpose::SpatialReuse { vdev_revision, rf } if publish => {
                 if vdev_revision != self.vdev_revision
                     || (rf
-                        && (!self.regulatory_programmed()
+                        && (!self.rf_programmed()
                             || self.monitor_pending.is_some()
                             || matches!(
                                 self.monitor_mode(),
@@ -2389,7 +2443,7 @@ impl Transport {
             {
                 Err(wmi_key::Error::Busy.into())
             }
-            Purpose::Vdev { rf: true, .. } if publish && !self.regulatory_programmed() => {
+            Purpose::Vdev { rf: true, .. } if publish && !self.rf_programmed() => {
                 Err(regulatory::Error::NotProgrammed.into())
             }
             Purpose::Vdev {
@@ -2645,6 +2699,7 @@ impl Transport {
 
     fn reserve(&mut self, endpoint: Endpoint, payload_len: usize) -> Result<Reservation, Error> {
         let boot = self.boot;
+        let radar_revision = self.radar_delivery.revision();
         let size = u32::from(self.credit_size.get());
         let state = self.state_mut(endpoint);
         let binding = state.binding.ok_or(Error::UnboundEndpoint)?;
@@ -2673,6 +2728,7 @@ impl Transport {
             header,
             credits,
             purpose: Purpose::Service,
+            radar_revision,
         })
     }
 
@@ -2703,7 +2759,10 @@ impl Transport {
                 match command.operation {
                     Operation::ScanStart { identity, program } => {
                         self.check_scan_vif(identity.target())?;
-                        if !self.regulatory.complete_program(program) {
+                        if self.radar_pending()
+                            || reservation.radar_revision != self.radar_delivery.revision()
+                            || !self.regulatory.complete_program(program)
+                        {
                             return Err(regulatory::Error::Stale.into());
                         }
                         self.scan
@@ -2726,6 +2785,11 @@ impl Transport {
                     return Err(Error::InvalidReservation);
                 };
                 self.validate_monitor(mode, self.monitor_mode().ok_or(Error::LmacNotReady)?)?;
+                if matches!(mode, dp_lmac::MonitorMode::Capture(_))
+                    && reservation.radar_revision != self.radar_delivery.revision()
+                {
+                    return Err(regulatory::Error::Stale.into());
+                }
                 Ok(Some(command))
             }
             (
@@ -3425,8 +3489,13 @@ impl Transport {
             let observation = wmi_dfs::Radar::parse(frame.payload)
                 .and_then(|radar| radar.observe(ready.radio()))
                 .map_err(Error::Radar)?;
+            let receipt = self
+                .radar_delivery
+                .observe(observation.radio)
+                .map_err(Error::Radar)?;
             Ok(Inbound::Radar {
                 observation,
+                receipt,
                 poll_tx_pipe: binding.tx_pipe,
             })
         })();
