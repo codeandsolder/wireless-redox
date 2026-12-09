@@ -120,7 +120,7 @@ impl Banks {
     }
 
     /// Exact mode-select write from e00ac810, not a generic bandwidth enum.
-    /// The hardware may retain read-only high bits after the write.
+    /// Preserve high receive-control bits: the original C.LUI is signed.
     #[must_use = "apply only in the recovered engine transaction"]
     pub const fn receive_mode(self, mode: u8) -> Option<RegisterChange> {
         if mode > 4 {
@@ -128,7 +128,7 @@ impl Banks {
         }
         Some(RegisterChange::new(
             self.logical_register(0x8308_0ca4),
-            !0x0002_3fff,
+            !0xfffe_3fff,
             (mode as u32) << 14,
         ))
     }

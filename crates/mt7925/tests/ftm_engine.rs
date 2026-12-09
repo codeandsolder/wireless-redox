@@ -52,6 +52,10 @@ fn bank_geometry_matches_stock_enable_and_host_only_idle_capture() -> Result<(),
         [0x2000_0002, 0x2000_0002, 0xc, 0xc]
     );
     assert_eq!(changes[2].apply(0xc0), 0xcc);
+    let mode = banks.receive_mode(3).ok_or("fine mode")?;
+    assert_eq!(mode.apply(0x4000_0000), 0x4000_c000);
+    let idle = banks.receive_mode(0).ok_or("idle mode")?;
+    assert_eq!(idle.apply(0x4000_c000), 0x4000_0000);
     let disable = banks.enable(false);
     assert_eq!(disable[2].apply(0xcc), 0xc0);
     let other = Banks::new(1, 0).ok_or("logical bank one")?;
