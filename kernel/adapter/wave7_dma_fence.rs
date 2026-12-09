@@ -296,6 +296,7 @@ mod linux {
         owner: Owner,
         session: halt::Session,
         tcl: dp_hw::tcl_halt::Session,
+        rx: dp_hw::rx_gate::Session,
     }
 
     impl PoweredCe {
@@ -304,6 +305,7 @@ mod linux {
                 owner: owner.clone(),
                 session: halt::Session::new(owner.boot(), owner.chip()),
                 tcl: dp_hw::tcl_halt::Session::new(owner.boot(), owner.chip()),
+                rx: dp_hw::rx_gate::Session::new(owner.boot(), owner.chip()),
             }
         }
 
@@ -447,6 +449,60 @@ mod linux {
                         mapping.verify_host_sources_held(stop)?;
                         mapping
                             .with_tcl_halt(&mut member.tcl, |session, io| session.verify_held(io))
+                    })?;
+                }
+                Ok(())
+            })
+        }
+
+        /// Hold both members' original RXDMA0 receive gates in firmware
+        /// order, after the paired CE, host-source and TCL barriers. Every
+        /// stage reaches its local readback on both members before the
+        /// next stage; no firmware-owned allocation is retired here.
+        pub(crate) fn halt_receive_group(
+            &mut self,
+            peer: &mut Self,
+            firmware: [&UserPd; 2],
+            stops: [&dp_hw::HostSourceStop; 2],
+        ) -> Result {
+            validate_group(firmware[0], firmware[1])?;
+            for ((session, member), stop) in [&*self, &*peer].into_iter().zip(firmware).zip(stops) {
+                validate_powered_member(&session.owner, member)?;
+                if stop.boot() != session.owner.boot() {
+                    return Err(EINVAL);
+                }
+            }
+
+            firmware[0].with_powered_group(firmware[1], || {
+                for (member, stop) in [&mut *self, &mut *peer].into_iter().zip(stops) {
+                    member.owner.with(|armed| {
+                        let mapping = armed.fixed_mapping()?;
+                        mapping.verify_ce_held(&mut member.session)?;
+                        mapping.verify_host_sources_held(stop)?;
+                        mapping.with_tcl_halt(&mut member.tcl, |session, io| {
+                            session.verify_held(io)
+                        })?;
+                        mapping.with_rx_gate(&mut member.rx, |session, io| session.prepare(io))
+                    })?;
+                }
+                for stage in dp_hw::rx_gate::Stage::ALL {
+                    for member in [&mut *self, &mut *peer] {
+                        member.owner.with(|armed| {
+                            armed
+                                .fixed_mapping()?
+                                .with_rx_gate(&mut member.rx, |session, io| session.stop(io, stage))
+                        })?;
+                    }
+                }
+                for (member, stop) in [&mut *self, &mut *peer].into_iter().zip(stops) {
+                    member.owner.with(|armed| {
+                        let mapping = armed.fixed_mapping()?;
+                        mapping.verify_ce_held(&mut member.session)?;
+                        mapping.verify_host_sources_held(stop)?;
+                        mapping.with_tcl_halt(&mut member.tcl, |session, io| {
+                            session.verify_held(io)
+                        })?;
+                        mapping.with_rx_gate(&mut member.rx, |session, io| session.verify_held(io))
                     })?;
                 }
                 Ok(())

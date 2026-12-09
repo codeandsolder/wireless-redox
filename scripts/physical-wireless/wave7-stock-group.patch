@@ -21,7 +21,7 @@
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,539 @@
+@@ -2199,6 +2206,546 @@
  	}
  }
  
@@ -421,6 +421,13 @@
 +		0xa34034, 0xa34038, 0xa3404c, 0xa34050, 0xa34054,
 +		0xa34058, 0xa3405c, 0xa34070, 0xa34078, 0xa36010,
 +		0xa36014, 0xa36018, 0xa38000,
++		/* Exact firmware receive-gate geometry and local state. */
++		0xa34b74, 0xa34b78, 0xa34b7c, 0xa34b84, 0xa34b88, 0xa34b8c,
++		0xa37098, 0xa3709c,
++		0xa3455c, 0xa34560, 0xa34564, 0xa3456c, 0xa34578, 0xa3457c,
++		0xa37030, 0xa37034,
++		0xa38098, 0xa3809c, 0xa380a0, 0xa380a8, 0xa380b4, 0xa380b8,
++		0xa3b000, 0xa3b004, 0xa3a0a4, 0xa3a0ac,
 +		0xa351c8, 0xa351cc, 0xa351d8, 0xa37108, 0xa3710c,
 +		0xa35258, 0xa3525c, 0xa35268, 0xa37110, 0xa37114,
 +		0xa352e8, 0xa352ec, 0xa352f8, 0xa37118, 0xa3711c,
@@ -561,7 +568,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +2755,12 @@
+@@ -2215,6 +2762,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);

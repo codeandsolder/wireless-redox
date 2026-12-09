@@ -950,6 +950,32 @@ impl Mapping {
         Ok(())
     }
 
+    /// Execute a receive-gate phase against the original powered mapping.
+    pub(super) fn with_rx_gate(
+        &self,
+        session: &mut dp_hw::rx_gate::Session,
+        operation: impl FnOnce(
+            &mut dp_hw::rx_gate::Session,
+            &mut PoweredRegisterIo<'_>,
+        ) -> core::result::Result<(), dp_hw::rx_gate::Error<Error>>,
+    ) -> Result {
+        use dp_hw::rx_gate::Error as GateError;
+        use srng_hw::ReadError;
+        let chip = self.verify_fixed_windows()?;
+        if session.boot() != self.boot || session.chip() != chip {
+            return Err(EINVAL);
+        }
+        operation(session, &mut PoweredRegisterIo(self)).map_err(|error| match error {
+            GateError::Read(ReadError::Access(error)) | GateError::Write(error) => error,
+            GateError::Foreign | GateError::Geometry(_) | GateError::Order(_) => EINVAL,
+            GateError::Busy(_) => EBUSY,
+            GateError::Timeout(_) => ETIMEDOUT,
+            _ => EIO,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(())
+    }
+
     fn with_ce_halt(
         &self,
         session: &mut ce_hw::halt::Session,
