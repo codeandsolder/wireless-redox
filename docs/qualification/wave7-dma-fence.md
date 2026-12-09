@@ -1356,3 +1356,12 @@ trace completeness and coherent free ordering, original AP and config
 restoration. It accepts both prior successful receipts and rejects
 missing acknowledgement, early free, trace loss, wrong mode, original
 failed experiment path, duplicate member and changed configuration.
+
+Native validation: 36 focused tests (CE observation 10, DP observation 3,
+firmware boot 7, remoteproc power 8, TCL stop 4, WBM observation 4)
+and strict Clippy passed. ARM64 kernel adapter compile passed after
+managed sccache generation-change retry; no cache bypass. Stack frames:
+TCL group entry 176 bytes, group callback 160, remoteproc with_group
+112, mapping prepare 96 and mapping verify 80. Build log and stack
+receipt retained beside physical group-tcl cycle. Temporary build
+trees removed.
