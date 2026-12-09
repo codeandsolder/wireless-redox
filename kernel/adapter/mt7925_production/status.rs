@@ -131,7 +131,7 @@ impl StatusPublisher {
                 Ok(Progress::Drained)
             }
             DrainPass::Drained | DrainPass::Packet(Joined::Status) => Ok(Progress::Drained),
-            DrainPass::Packet(Joined::Management(..) | Joined::Fault) => {
+            DrainPass::Packet(Joined::Management(..) | Joined::Requeued | Joined::Fault) => {
                 Err(dispatch::Error::PROTOCOL)
             }
         }
@@ -357,7 +357,7 @@ where
                 self.signals.management(interface);
                 Ok(())
             }
-            Ok(Joined::Status) => Ok(()),
+            Ok(Joined::Status | Joined::Requeued) => Ok(()),
             Ok(Joined::Fault) => Err(FinishFailure::Stored),
             Err(pending) => Err(FinishFailure::Retain(pending)),
         }

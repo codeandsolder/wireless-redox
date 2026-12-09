@@ -608,6 +608,11 @@ where
                 },
             )
         });
+        // EAGAIN from the shared publication gate means that an otherwise
+        // live original receipt needs freshly qualified protection or
+        // sequence/aggregation policy. The native queue still has to
+        // prove each canceled owner never became visible.
+        let replan = matches!(&result, Ok(Err(tx::Error::Publication(error))) if *error == EAGAIN);
         match result {
             Ok(Ok(n)) if n == staged => Pass::Progress,
             Ok(Ok(n)) if n != 0 => Pass::Fault,
@@ -616,7 +621,11 @@ where
                     match live.cancel_tx() {
                         Ok(Some(packet)) => terminal::Deferred::enqueue(
                             &self.terminal,
-                            Pending::never_visible(packet),
+                            if replan {
+                                Pending::replan(packet)
+                            } else {
+                                Pending::never_visible(packet)
+                            },
                         ),
                         // Failed or ambiguous cancellation retains the
                         // native suffix until its original physical fence.

@@ -16,7 +16,7 @@ use wireless_mac80211::{
     mlme,
     runtime::tx::{self as mac, Peer, Route, SequenceAssignment},
     rx_security::KeyEpoch,
-    tx_scheduler::{Ac, Completion, Traffic},
+    tx_scheduler::{Ac, Cancel, Completion, Traffic},
 };
 use wireless_mt7925::{
     control::Bandwidth,
@@ -503,6 +503,9 @@ pub(crate) enum Retirement {
     },
     /// Original private owner returned before any possible visibility.
     NeverVisible,
+    /// Exact canceled private attempt requires fresh shared admission.
+    /// This is consumed by requeue, never emitted as terminal evidence.
+    Replan,
     /// Original owner returned only after the actual physical fence.
     Fenced,
 }
@@ -534,6 +537,14 @@ impl Pending {
 
     pub(crate) fn never_visible(mut packet: Packet<Account>) -> Self {
         packet.account.retirement = Retirement::NeverVisible;
+        Self(packet)
+    }
+
+    /// Only after native cancel_staged returned the original unmapped
+    /// packet and joined its private PID. The shared receipt and netlink
+    /// credit stay live until requeue or an actual closing-queue return.
+    pub(crate) fn replan(mut packet: Packet<Account>) -> Self {
+        packet.account.retirement = Retirement::Replan;
         Self(packet)
     }
 
@@ -587,7 +598,7 @@ impl Pending {
                     _ => Err(EINVAL),
                 }
             }
-            Retirement::Physical { .. } => Err(EINVAL),
+            Retirement::Physical { .. } | Retirement::Replan => Err(EINVAL),
         }
     }
 
@@ -599,7 +610,7 @@ impl Pending {
         self,
         radio: &mut Radio<CpuPacket>,
         now_us: u64,
-    ) -> core::result::Result<TerminalPacket, RetirementFailure> {
+    ) -> core::result::Result<Option<TerminalPacket>, RetirementFailure> {
         let Self(mut packet) = self;
         if packet.lease.is_some() {
             return Err(RetirementFailure {
@@ -652,6 +663,32 @@ impl Pending {
                 radio.complete(publication, Completion::Unmeasured, now_us)
             }
             Retirement::NeverVisible => radio.discard_unpublished(publication),
+            Retirement::Replan => {
+                return match radio.cancel(
+                    publication.reservation(),
+                    original,
+                    Cancel::Requeue,
+                    now_us,
+                ) {
+                    Ok(None) => Ok(None),
+                    Ok(Some(returned)) => {
+                        let (packet, terminal) = returned.retire();
+                        Ok(Some(TerminalPacket {
+                            packet,
+                            terminal,
+                            acked: false,
+                            evidence: Retirement::NeverVisible,
+                        }))
+                    }
+                    Err(rejected) => {
+                        packet.restore_single_cpu(rejected.packet);
+                        Err(RetirementFailure {
+                            pending: Self(packet),
+                            reason: EIO,
+                        })
+                    }
+                };
+            }
             Retirement::Fenced => radio.discard_after_fence(publication),
         };
         let terminal = match result {
@@ -664,12 +701,12 @@ impl Pending {
                 });
             }
         };
-        Ok(TerminalPacket {
+        Ok(Some(TerminalPacket {
             packet: original,
             terminal,
             acked,
             evidence,
-        })
+        }))
     }
 }
 

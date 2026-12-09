@@ -381,6 +381,7 @@ pub(crate) enum Joined {
     Release(Completed),
     Management(InterfaceId, Pending),
     Status,
+    Requeued,
     Fault,
 }
 
@@ -1346,14 +1347,19 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         {
             return Err(pending);
         }
-        let TerminalPacket {
+        let Some(TerminalPacket {
             packet,
             terminal,
             acked,
             evidence,
-        } = pending
+        }) = pending
             .retire(&mut self.radio, clock.us)
-            .map_err(|error| error.pending)?;
+            .map_err(|error| error.pending)?
+        else {
+            // The original status credit remains awaiting; no false
+            // netdev completion or status notification is generated.
+            return Ok(Joined::Requeued);
+        };
         Ok(self.join_completed(Completed {
             packet: Frame { packet, evidence },
             terminal,
@@ -1913,7 +1919,7 @@ where
         match joined {
             Joined::Release(completed) => Ok(Some(completed.packet.packet)),
             Joined::Status => Ok(None),
-            Joined::Management(..) | Joined::Fault => Err(EIO),
+            Joined::Management(..) | Joined::Requeued | Joined::Fault => Err(EIO),
         }
     }
 }

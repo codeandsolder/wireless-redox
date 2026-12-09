@@ -755,7 +755,8 @@ mod lifecycle_check {
         Pending,
         &mut ScheduledRadio,
         u64,
-    ) -> core::result::Result<TerminalPacket, RetirementFailure> = Pending::retire;
+    )
+        -> core::result::Result<Option<TerminalPacket>, RetirementFailure> = Pending::retire;
 
     #[used]
     static COMPLETE_SHARED: fn(
