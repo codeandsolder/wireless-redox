@@ -637,6 +637,16 @@ pub fn primary_channels(band: Band) -> impl Iterator<Item = Channel> {
         .filter(|channel| primary(*channel))
 }
 
+/// Resolve an exact center frequency against the physical primary inventory.
+/// The generic IEEE channel arithmetic permits out-of-band numbers; those
+/// must not shadow a real primary on another band.
+#[must_use = "use the physical primary rather than a generic channel grid"]
+pub fn primary_from_frequency_khz(frequency: u32) -> Option<Channel> {
+    BANDS.into_iter().find_map(|band| {
+        Channel::from_frequency_khz(band, frequency).filter(|channel| primary(*channel))
+    })
+}
+
 pub(crate) fn primary_index(channel: Channel) -> Option<usize> {
     let n = usize::from(channel.number);
     match channel.band {

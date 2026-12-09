@@ -338,31 +338,53 @@ if [[ $7 == scan ]]; then
     monitor=$!
     sleep 0.3
     kill -0 "$monitor"
-    # Each call waits for the real completion notification and GET_SCAN.
-    timeout 15s sudo -n iw dev "$netdev" scan freq 2412 2437 2462 passive
-    echo NATIVE_SCAN_24_PASS
-    timeout 15s sudo -n iw dev "$netdev" scan freq 5500 5520 5745 5765 passive
-    echo NATIVE_SCAN_5_PASS
-    timeout 15s sudo -n iw dev "$netdev" scan freq 5180 5200 5220 5240 passive
-    echo NATIVE_SCAN_LOW5_PASS
-    timeout 15s sudo -n iw dev "$netdev" scan freq 5955 5975 5995 6015 passive
-    echo NATIVE_SCAN_6_PASS
-    sudo -n iw dev "$netdev" scan dump
-    abort_scan() {
-        local before after i
-        before=$(rg -ic 'scan aborted:' "$eventlog" || true)
-        sudo -n iw dev "$netdev" scan trigger freq 2412 2437 2462 5500 5520 5745 5765 passive
-        sudo -n iw dev "$netdev" scan abort
+    # iw scan returns success even for an asynchronous scan abort.
+    # Require exactly the expected terminal event for every request.
+    terminal_count() {
+        rg -c 'scan (finished|aborted):' "$eventlog" || true
+    }
+    await_terminal() {
+        local before=$1 expected=$2 after i
         for ((i=0;i<100;i++)); do
-            after=$(rg -ic 'scan aborted:' "$eventlog" || true)
-            if (( after == before + 1 )); then return 0; fi
+            after=$(terminal_count)
+            if (( after > before )); then
+                if (( after == before + 1 )) &&
+                    rg 'scan (finished|aborted):' "$eventlog" | tail -1 | rg -q "scan $expected:"; then
+                    return 0
+                fi
+                break
+            fi
             sleep .05
         done
         cat "$eventlog"
         return 1
     }
+    finish_scan() {
+        local before
+        before=$(terminal_count)
+        before=${before:-0}
+        timeout 15s sudo -n iw dev "$netdev" scan freq "$@" passive
+        await_terminal "$before" finished
+    }
+    abort_scan() {
+        local before
+        before=$(terminal_count)
+        before=${before:-0}
+        sudo -n iw dev "$netdev" scan trigger freq 2412 2437 2462 5500 5520 5745 5765 passive
+        sudo -n iw dev "$netdev" scan abort
+        await_terminal "$before" aborted
+    }
+    finish_scan 2412 2437 2462
+    echo NATIVE_SCAN_24_PASS
+    finish_scan 5500 5520 5745 5765
+    echo NATIVE_SCAN_5_PASS
+    finish_scan 5180 5200 5220 5240
+    echo NATIVE_SCAN_LOW5_PASS
+    finish_scan 5955 5975 5995 6015
+    echo NATIVE_SCAN_6_PASS
+    sudo -n iw dev "$netdev" scan dump
     abort_scan
-    timeout 15s sudo -n iw dev "$netdev" scan freq 2412 passive
+    finish_scan 2412
     echo NATIVE_SCAN_CANCEL_RESTART_PASS
     # Exercise more than one seven-bit native sequence space. An abort
     # event must be observed before the next request can be admitted.
@@ -373,9 +395,9 @@ if [[ $7 == scan ]]; then
             frequency=2412
             case $((i % 3)) in
                 1) frequency=5180;;
-                2) frequency=5955;;
+                2) frequency=5995;;
             esac
-            timeout 15s sudo -n iw dev "$netdev" scan freq "$frequency" passive >/dev/null
+            finish_scan "$frequency"
         fi
         printf 'NATIVE_SCAN_CYCLE %03d PASS\n' "$i"
     done
@@ -413,6 +435,8 @@ REMOTE
                 die "Incomplete scan sequence exercise"
             [[ $(rg -ic 'scan aborted:' "$root/physical-bind.log") == 36 ]] ||
                 die "Incorrect terminal abort count"
+            [[ $(rg -ic 'scan finished:' "$root/physical-bind.log") == 110 ]] ||
+                die "Incorrect terminal completion count"
         fi
         for marker in FIRST_BIND_PASS FIRST_UNBIND_PASS REBIND_PASS SECOND_UNBIND_PASS FINAL_UNLOAD_PASS; do
             rg -Fxq "$marker" "$root/physical-bind.log" || die "Missing $marker"
