@@ -46,6 +46,7 @@ struct Device {
     report: NonZeroU64,
     owned: bool,
     stuck: bool,
+    empty_samples: bool,
 }
 
 impl Device {
@@ -72,6 +73,7 @@ impl Device {
             report: NonZeroU64::MIN,
             owned: true,
             stuck: false,
+            empty_samples: false,
         }
     }
 
@@ -120,6 +122,9 @@ impl EngineIo for Device {
         if address == DATA {
             let index = (self.register(SELECTOR) >> 5) & 0xfff;
             self.samples.push((self.stages, index));
+            if self.empty_samples {
+                return Ok(0);
+            }
             // Four samples with mantissa eight, exponent zero give
             // exactly 16384 power. At stage one even candidate zero
             // changes delay, so an implementation may not reuse it.
@@ -411,5 +416,22 @@ fn cancel_during_pending_busy_poll_releases_same_owner() -> Result<(), String> {
         .map_err(|error| format!("{error:?}"))?;
     device.idle();
     assert_eq!(tx.into_history().residual(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn empty_sample_bank_is_not_a_valid_zero_correction() -> Result<(), String> {
+    let mut device = Device::new();
+    device.empty_samples = true;
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
+    assert_eq!(
+        measure(&mut device, input()?, &mut history, 20_000),
+        Err(EngineFailure::Interrupted {
+            cause: EngineFault::EmptySamples,
+            cleanup: Ok(())
+        })
+    );
+    assert_eq!(device.samples, (0..5).map(|i| (1, i)).collect::<Vec<_>>());
+    device.idle();
     Ok(())
 }

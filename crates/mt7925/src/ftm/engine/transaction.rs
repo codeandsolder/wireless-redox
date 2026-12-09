@@ -123,6 +123,8 @@ pub enum EngineFault<E> {
     Io(E),
     /// A busy-poll operation or the whole transaction exhausted its budget.
     Timeout,
+    /// No signal power in the entire freshly read candidate prefix.
+    EmptySamples,
     /// Original signed estimator result is not representable.
     Estimate,
 }
@@ -490,6 +492,12 @@ impl EngineTransaction {
             self.history.residual = Some(tx.read(tx.banks.residual_base())? & 0x7_ffff);
         }
         let count = usize::from(self.stage) + 1;
+        if self.candidates[..count]
+            .iter()
+            .all(|candidate| candidate.power == 0)
+        {
+            return Err(EngineFault::EmptySamples);
+        }
         let search = self.search.as_mut().ok_or(EngineFault::Estimate)?;
         let result = search
             .advance(
