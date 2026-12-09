@@ -1249,3 +1249,67 @@ in 14.2 s, same boot; config SHA256 unchanged. Lease released.
 This qualifies both powered CE halt handshakes, not a held group DMA
 fence: stock teardown still frees one member before OFF on its peer,
 and WBM/REO/TCL/interconnect drain is not established by CE ACKs.
+
+### Retained coherent group CE barrier (2026-12-08)
+
+The source-level stock experiment replays the original compiler commands
+and verifies stripped-debug core.o, qmi.o and ahb.o hashes against the
+archived driver. The replacement preserves module ABI and 132 export
+names. The opt-in group path retains coherent allocations on both chips
+through both successful OFF responses and producer joins, including the
+original hybrid replenish timer. A first attempt missed the experimental
+path because QCN6432 uses ATH12K_BUS_HYBRID; that receipt is not a
+qualification. The guard was corrected and the original AP restored.
+
+Read-only retained-group receipt wave7-fence-354-20261208-group-retention-v2/cycle.txt:
+SHA256 7099e1c10db1389f38b5e68080ade2be8cd28cf8dd44964204733f71acb8c87b.
+11646 trace events; no drops; zero coherent frees before retirement.
+Five streaming completion unmaps per radio precede the barrier.
+Both original OFF replies decode successfully (result length 7).
+
+Active retained-group receipt wave7-fence-354-20261208-group-halt/cycle.txt:
+SHA256 1d5fed6dce542af9e0f87fa1b7022b94e63c9cb04893a4b0d8e79203b792e007.
+Candidate SHA256 f3f923819d9a9dcdd3d6c015d090632c717b2689a9eceab5bba9b5afb50b0db1.
+Boot a0a58c7e-3367-47f1-b2ce-6817babc4ff1. OFF replies at
+32482093371779/32482097075571 ns, producer joins at
+32482099211696/32482106260446 ns, retained barrier at 32482112551821 ns.
+All fourteen host CE directions acknowledged on the first poll in
+306125 ns. CE barrier at 32482124870071 ns, coherent retirement begins
+at 32482663582571 ns. 11645 events, no drops or overruns; zero coherent
+frees before retirement, four streaming completion unmaps per radio
+before retirement. After retirement, 180 coherent frees and 5624
+streaming unmaps per radio. This does not claim that streaming
+completions were all retained. Same boot and original two-link AP
+configuration restored (config hash aa28aa73291f2f7156f67e31b4afd3a545c22f3cd88c08974a16628d307eb183).
+
+Both WBM MLO pairs remained enabled (MISC 0x43), zero cursors, same
+32768-word extents at 0x4e0bdf40 and 0x4e23df40. General enable 0x7d,
+idle status 0x174fff and idle-sequence 0 remained unchanged after CE
+halt. Therefore neither the retained coherent barrier nor all CE
+acknowledgements establish WBM/REO/TCL or interconnect drain.
+
+Native powered group operation now serializes both original child
+remoteprocs and their shared root, checks both original epochs and OFF
+witnesses, halts both sets and rechecks both acknowledgements after peer
+operations. The platform recovery owner must call this group operation
+after both producer joins. It is not a whole-group DMA fence.
+
+### Firmware RXDMA/REO gating evidence (2026-12-09)
+
+Archived WBE1.4 PD2 d008197c..d00819e8 and PD1 b007a498..b007a4f8
+check RXDMA0 link ring geometry (WBM+0xb78 bits 8..23), toggle
+WBM+0x20 bit4 and on disable poll WBM+0x50 bit4 clear. PD2
+d008186c..d0081930 and PD1 b007a394..b007a44c check RXDMA0
+release ring geometry (+0x560), toggle WBM+0x14 bit5 and poll
++0x34 bit5 clear; additional firmware context/semaphore handling is
+present. These are individual RXDMA gates, not aggregate WBM idle.
+PD2 d007bb08..d007bb98 and PD1 b0074b88..b0074c08 conditionally
+clear REO+0x0 bits 9..11 based on RXDMA2REO0 geometry (+0x9c),
+then invoke SRNG control. The underlying routines d00872a0 and
+b007fa00 clear MISC bit6 and poll bit7 SET (up to 200 2-us waits).
+The subsequent REO status poll waits for bit2 CLEAR; importantly
+its offset differs, 0xa3a0ac on PD2 (d007bb70), 0xa3a0a4 on PD1
+(b0074be0). The generic QCN9224-v2 name for +0x20ac is not a
+sufficient basis for transplanting this control. The WBM general
+enable helper clears only mask 0x1d. No complete WBM/REO/TCL drain
+or interconnect completion is established by these routines.
