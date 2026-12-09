@@ -130,3 +130,24 @@ test "$(rg -c 'DFS STORE PASS clock=None' "$log")" -eq 2
 rg -qF 'DFS STORE PERSISTENT BOOT PASS' "$log"
 if rg -qF 'DFS STORE CRASH EXPOSURE COMMITTED RADAR NOT SAVED' "$log"; then exit 1; fi
 printf 'DFS STORE ABRUPT POWER LOSS PASS\n'
+
+# Real Linux adjtimex evidence across a controlled 600 s offline interval.
+# All time changes are confined to the guest, and the original no-clock
+# fixture remains independently checked by the ordinary module open.
+for mode in clock-seed clock-verify; do
+    log="$work/$mode.log"
+    clean_boot "$log" "$mode"
+    cat "$log"
+    test "$(rg -c 'DFS CLOCK UNSYNCHRONIZED REJECTED' "$log")" -eq 1
+    test "$(rg -c 'DFS CLOCK GUEST PASS' "$log")" -eq 1
+    test "$(rg -c 'DFS STORE PASS clock=None' "$log")" -eq 2
+    rg -qF 'DFS STORE PERSISTENT BOOT PASS' "$log"
+    if test "$mode" = clock-seed; then
+        rg -qF 'DFS CLOCK QUALIFIED CHECKPOINT PASS' "$log"
+    else
+        rg -qF 'DFS CLOCK DELAYED SYNCHRONIZATION PASS' "$log"
+        rg -qF 'DFS CLOCK QUALIFIED RECOVERY PASS' "$log"
+        rg -qF 'DFS CLOCK BACKWARD STEP PASS' "$log"
+    fi
+done
+printf 'DFS STORE QUALIFIED CLOCK PASS\n'

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Actual privileged journal transport, isolated from RF hardware.
 use kernel::prelude::*;
+#[path = "dfs_store_test_clock.rs"]
+mod clock;
 #[path = "../adapter/dfs_store.rs"]
 mod dfs_store;
 #[path = "dfs_store_test_reboot.rs"]
@@ -253,6 +255,11 @@ fn check_exclusive(
 #[unsafe(no_mangle)]
 extern "C" fn wireless_redox_dfs_test_concurrent(index: u32) -> i32 {
     let result = match index {
+        12 => return clock::phase() as i32,
+        13 => clock::advance(),
+        9 => dfs_store::current_broker().and_then(|broker| clock::unsynchronized(&broker)),
+        10 => dfs_store::current_broker().and_then(|broker| clock::seed(&broker)),
+        11 => dfs_store::current_broker().and_then(clock::verify),
         7 | 8 => dfs_store::current_broker()
             .and_then(|broker| reboot::exercise_crash(&broker, index == 7)),
         _ => concurrent(index),

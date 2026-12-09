@@ -12,6 +12,8 @@
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/timex.h>
+#include <time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -67,7 +69,85 @@ static void concurrent(pid_t daemon, int fd)
 	puts("DFS STORE SERIALIZED RECOVERY PASS");
 }
 
-static void roundtrip(const char *mode)
+/* Only this isolated guest's clock is changed. The actual daemon reads
+ * Linux's adjtimex status and error bound without any test override. */
+static void clock_quality(int qualified)
+{
+	struct timex tx = {
+		.modes = ADJ_STATUS | ADJ_MAXERROR | ADJ_ESTERROR,
+		.status = qualified ? 0 : STA_UNSYNC,
+		.maxerror = 2000000,
+		.esterror = 100000,
+	};
+	int state = adjtimex(&tx);
+	if (state < 0 || (qualified ? state != TIME_OK : state != TIME_ERROR))
+		fail("adjtimex quality");
+}
+
+static void clock_at(time_t seconds)
+{
+	struct timespec time = { .tv_sec = seconds };
+	if (clock_settime(CLOCK_REALTIME, &time))
+		fail("clock_settime");
+	clock_quality(0);
+}
+
+static void clock_phase(int fd, pid_t child, int expected)
+{
+	int status;
+	for (unsigned i = 0; i < 500; ++i) {
+		int phase = ioctl(fd, 12, 0);
+		if (phase == expected)
+			return;
+		if (phase < 0 || waitpid(child, &status, WNOHANG) != 0)
+			fail("clock qualification child");
+		usleep(10000);
+	}
+	errno = ETIMEDOUT;
+	fail("clock qualification phase");
+}
+
+static void qualified_clock(int fd, int seed)
+{
+	clock_at(seed ? 1700000000 : 1700000600);
+	if (ioctl(fd, 9, 0) < 0)
+		fail("unqualified clock");
+	if (seed) {
+		clock_quality(1);
+		if (ioctl(fd, 10, 0) < 0)
+			fail("clock seed");
+	} else {
+		int status;
+		pid_t child = fork();
+		if (child < 0)
+			fail("clock fork");
+		if (!child) {
+			if (ioctl(fd, 11, 0) < 0) {
+				perror("clock verify");
+				_exit(1);
+			}
+			_exit(0);
+		}
+		clock_phase(fd, child, 1);
+		clock_quality(1);
+		if (ioctl(fd, 13, 0) < 0)
+			fail("synchronized phase");
+		clock_phase(fd, child, 3);
+		clock_at(1700000000);
+		clock_quality(1);
+		if (ioctl(fd, 13, 0) < 0)
+			fail("rollback phase");
+		if (waitpid(child, &status, 0) != child ||
+		    !WIFEXITED(status) || WEXITSTATUS(status)) {
+			errno = EINVAL;
+			fail("clock verification");
+		}
+	}
+	clock_quality(0);
+	puts("DFS CLOCK GUEST PASS");
+}
+
+static void roundtrip(const char *mode, int first)
 {
 	pid_t child = fork();
 	if (child < 0)
@@ -98,6 +178,10 @@ static void roundtrip(const char *mode)
 	}
 	if (!strcmp(mode, "verify-crash") && ioctl(fd, 8, 0) < 0)
 		fail("verify crash exposure");
+	if (first && !strcmp(mode, "clock-seed"))
+		qualified_clock(fd, 1);
+	if (first && !strcmp(mode, "clock-verify"))
+		qualified_clock(fd, 0);
 	concurrent(child, fd);
 	close(fd);
 	/* VFS module ownership must retain the module during the live fd. */
@@ -116,7 +200,8 @@ int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	const char *mode = argc > 1 ? argv[1] : "clean";
-	if (strcmp(mode, "clean") && strcmp(mode, "crash") && strcmp(mode, "verify-crash")) {
+	if (strcmp(mode, "clean") && strcmp(mode, "crash") && strcmp(mode, "verify-crash") &&
+	    strcmp(mode, "clock-seed") && strcmp(mode, "clock-verify")) {
 		errno = EINVAL;
 		fail("boot mode");
 	}
@@ -125,9 +210,9 @@ int main(int argc, char **argv)
 	if (mount("/dev/vda", "/persistent", "ext4", MS_NODEV | MS_NOSUID, NULL))
 		fail("persistent ext4");
 	load();
-	roundtrip(mode);
+	roundtrip(mode, 1);
 	load();
-	roundtrip(mode);
+	roundtrip(mode, 0);
 	puts("DFS STORE KERNEL RELOAD PASS");
 	if (umount("/persistent"))
 		fail("unmount persistent journal");
