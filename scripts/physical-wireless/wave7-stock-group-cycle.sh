@@ -36,4 +36,5 @@ cp "$(dirname "$0")/wave7-stock-group-cycle-remote.sh" "$scratch/cycle.sh"
 tar -C "$scratch" -cf - candidate.ko cycle.sh |
     ssh -b "$source_ip" -o HostName="$router" -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt "set -eu; d=\$(mktemp -d /tmp/wave7-group.XXXXXX); trap 'rm -rf -- \"\$d\"' EXIT; tar -xf - -C \"\$d\"; sh \"\$d/cycle.sh\" \"\$d/candidate.ko\" $boot $sha $ssid $mode" > "$out/cycle.txt" 2> "$out/stderr"
 rg -qx 'stock-group-cycle-restored-not-fenced' "$out/cycle.txt" || die "missing restoration receipt"
+uv run --no-project python "$(dirname "$0")/wave7-stock-group-verify.py" "$out/cycle.txt" "$mode" > "$out/qualification.txt"
 printf 'stock-group-cycle-restored-not-fenced\n' > "$out/status"

@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Verify the retained-coherent stock group experiment, not a DMA fence."""
+import argparse
+from collections import Counter
+from decimal import Decimal
+from pathlib import Path
+import re
+
+MEMBERS = {"c000000.wifi", "soc@0:wifi"}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def verify(receipt, mode):
+    def one(pattern, source):
+        matches = re.findall(pattern, source, re.MULTILINE)
+        require(len(matches) == 1, f"expected one {pattern}, found {len(matches)}")
+        return matches[0]
+
+    before, remainder = receipt.split("=== trace ===\n", 1)
+    trace, remainder = remainder.split("=== trace stats ===\n", 1)
+    stats, remainder = remainder.split("=== group logs ===\n", 1)
+    logs, restored = remainder.split("restored AP:\n", 1)
+    require(restored.rstrip().endswith("\nstock-group-cycle-restored-not-fenced"),
+            "missing restoration receipt")
+    require(one(r"^config hash=([0-9a-f]{64})$", before)
+            == one(r"^config hash=([0-9a-f]{64})$", restored), "configuration changed")
+    original_shape = before.split("original AP:\n", 1)[1].split("stock parameters:", 1)[0]
+    require(original_shape == restored.split("config hash=", 1)[0], "AP shape changed")
+
+    entries, written, cpus = map(int, one(
+        r"^# entries-in-buffer/entries-written: (\d+)/(\d+)\s+#P:(\d+)$", trace))
+    require(entries == written and entries > 0, "trace truncated")
+    for field in ("overrun", "commit overrun", "dropped events"):
+        values = list(map(int, re.findall(rf"^{field}: (\d+)$", stats, re.MULTILINE)))
+        require(len(values) == cpus and not any(values), f"trace {field}")
+    require(sum(map(int, re.findall(r"^entries: (\d+)$", stats, re.MULTILINE))) == entries,
+            "trace entries mismatch")
+
+    def member_times(pattern):
+        rows = re.findall(pattern, logs, re.MULTILINE)
+        require(len(rows) == 2 and {row[0] for row in rows} == MEMBERS,
+                "missing or duplicate member")
+        return {member: int(ns) for member, ns in rows}
+
+    off = member_times(r"wave7-group: off member=(\S+) result=7 ns=(\d+)$")
+    joined = member_times(r"wave7-group: joined member=(\S+) ns=(\d+)$")
+    retained = int(one(r"wave7-group: retained-barrier ack=1 ns=(\d+)$", logs))
+    retire = int(one(r"wave7-group: retire ns=(\d+)$", logs))
+    require(max(off.values()) < min(joined.values()) <= max(joined.values()) < retained < retire,
+            "OFF/join/retire ordering")
+    barrier = retained
+    if mode == "halt":
+        _, elapsed = one(r"wave7-group: ce-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
+        barrier = int(one(r"wave7-group: ce-barrier ack=1 ns=(\d+)$", logs))
+        require(retained < barrier < retire and 0 < int(elapsed) <= barrier - retained,
+                "CE halt ordering")
+    else:
+        require("wave7-group: ce-halt " not in logs and "wave7-group: ce-barrier " not in logs,
+                "unexpected CE halt in observe mode")
+
+    events = re.findall(r"^.*?\s(\d+\.\d+): (.+)$", trace, re.MULTILINE)
+    require(len(events) == entries, "missing trace lines")
+    start = Decimal(one(r"\s(\d+\.\d+): tracing_mark_write: group-unbind-start$", trace))
+    end = Decimal(one(r"\s(\d+\.\d+): tracing_mark_write: group-unbind-end$", trace))
+    ns = Decimal(1_000_000_000)
+    require(start * ns < min(off.values()) and retire < end * ns, "barrier outside trace")
+    frees, completions = Counter(), Counter()
+    for timestamp, event in events:
+        parts = event.split()
+        kind = parts[0]
+        if kind.startswith(("dma_free", "dma_unmap")):
+            require(len(parts) >= 2 and parts[1] in MEMBERS, "unexpected DMA device")
+            if kind.startswith("dma_free"):
+                require(Decimal(timestamp) * ns >= retire, "coherent free before retirement")
+                frees[parts[1]] += 1
+            elif Decimal(timestamp) * ns < retire:
+                completions[parts[1]] += 1
+    require(set(frees) == MEMBERS, "missing coherent retirement for a member")
+    print(f"{mode}: {entries} complete events; both OFF/join acknowledgements; "
+          f"no early coherent frees; early streaming unmaps {dict(completions)}; "
+          f"coherent frees {dict(frees)}; restored AP; not fenced")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("receipt", type=Path)
+    parser.add_argument("mode", choices=("observe", "halt"))
+    args = parser.parse_args()
+    try:
+        verify(args.receipt.read_text(), args.mode)
+    except ValueError as exc:
+        parser.exit(1, f"invalid group receipt: {exc}\n")
