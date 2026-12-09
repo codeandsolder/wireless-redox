@@ -335,3 +335,85 @@ fn eht_wire_extents_exclude_padding_and_preserve_packed_thresholds() -> Result<(
     assert_eq!(invalid.ppe_bytes(), None);
     Ok(())
 }
+
+#[test]
+fn board_channel_is_narrowed_by_each_boot_waveform() -> Result<(), String> {
+    use wireless_cfg80211::regulatory::{DfsRegions, RadioChannel, RadioFeatures, Restrictions};
+    use wireless_ieee80211::channel::Channel;
+    let caps = inventory(0, true)?;
+    let high = check(BandProfile::new(&caps, Band::Ghz6, true))?.ok_or("6 GHz")?;
+    let entry = RadioChannel {
+        channel: Channel {
+            band: Band::Ghz6,
+            number: 1,
+        },
+        max_bw_khz: 320_000,
+        ofdm_bw_khz: 160_000,
+        he_bw_khz: 320_000,
+        eht_bw_khz: 320_000,
+        restrictions: Restrictions::NO_IR,
+        features: RadioFeatures::CCK
+            .union(RadioFeatures::NONCONTIGUOUS)
+            .union(RadioFeatures::RADAR)
+            .union(RadioFeatures::PUNCTURING),
+        radar_regions: DfsRegions::NONE,
+    };
+    let qualified = high.qualify_channel(entry).ok_or("channel")?;
+    assert_eq!(
+        (
+            qualified.ofdm_bw_khz,
+            qualified.he_bw_khz,
+            qualified.eht_bw_khz
+        ),
+        (0, 160_000, 320_000)
+    );
+    assert!(!qualified.features.contains(RadioFeatures::CCK));
+    assert!(!qualified.features.contains(RadioFeatures::NONCONTIGUOUS));
+    assert!(qualified.features.contains(RadioFeatures::RADAR));
+    assert_eq!(qualified.restrictions, entry.restrictions);
+    let no_eht = check(BandProfile::new(&caps, Band::Ghz6, false))?.ok_or("6 GHz")?;
+    let qualified = no_eht.qualify_channel(entry).ok_or("channel")?;
+    assert_eq!((qualified.max_bw_khz, qualified.eht_bw_khz), (160_000, 0));
+    assert!(!qualified.features.contains(RadioFeatures::PUNCTURING));
+    let narrow = high
+        .qualify_channel(RadioChannel {
+            max_bw_khz: 40_000,
+            ..entry
+        })
+        .ok_or("channel")?;
+    assert_eq!(
+        (narrow.max_bw_khz, narrow.he_bw_khz, narrow.eht_bw_khz),
+        (40_000, 40_000, 40_000)
+    );
+    assert!(
+        high.qualify_channel(RadioChannel {
+            channel: Channel {
+                band: Band::Ghz5,
+                number: 36
+            },
+            ..entry
+        })
+        .is_none()
+    );
+    let mut mid = check(BandProfile::new(&caps, Band::Ghz5, true))?.ok_or("5 GHz")?;
+    mid.vht.as_mut().ok_or("VHT")?.cap &= !0xc;
+    let qualified = mid
+        .qualify_channel(RadioChannel {
+            channel: Channel {
+                band: Band::Ghz5,
+                number: 36,
+            },
+            ..entry
+        })
+        .ok_or("channel")?;
+    assert_eq!(
+        (
+            qualified.max_bw_khz,
+            qualified.ofdm_bw_khz,
+            qualified.he_bw_khz,
+            qualified.eht_bw_khz
+        ),
+        (160_000, 80_000, 160_000, 160_000)
+    );
+    Ok(())
+}

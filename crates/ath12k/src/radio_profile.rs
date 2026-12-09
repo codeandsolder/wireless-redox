@@ -447,27 +447,91 @@ impl BandProfile {
         permits_region(self.band, self.upper_5g, center_mhz, width_mhz, dfs_region)
     }
 
+    // OFDM/HT/VHT, HE and EHT are independent waveform capabilities.
+    // In particular a 160 MHz HE PHY cannot authorize a 160 MHz VHT VDEV.
+    fn waveform_widths(&self) -> [u32; 3] {
+        let ofdm = if self.band == Band::Ghz6 {
+            0
+        } else if self.vht.is_some_and(|vht| vht.cap & 0xc == 4) {
+            160_000
+        } else if self.vht.is_some() {
+            80_000
+        } else if self.ht.is_some_and(|ht| ht.cap & 2 != 0) {
+            40_000
+        } else {
+            20_000
+        };
+        let he = self.he.map_or(0, |he| {
+            if self.band == Band::Ghz2 {
+                if he.phy[0] & 2 != 0 { 40_000 } else { 20_000 }
+            } else if he.phy[0] & 8 != 0 {
+                160_000
+            } else if he.phy[0] & 4 != 0 {
+                80_000
+            } else {
+                20_000
+            }
+        });
+        let eht = self.eht.map_or(0, |eht| {
+            if self.band == Band::Ghz6 && eht.phy[0] & 2 != 0 {
+                320_000
+            } else {
+                he
+            }
+        });
+        [ofdm, he, eht]
+    }
+
     /// Whether the physical PHY profile permits the contiguous width.
     #[must_use = "intersect regulatory authorization with PHY width capability"]
     pub fn supports_width(&self, mhz: u16) -> bool {
-        match mhz {
-            20 => true,
-            40 => {
-                self.he.is_some_and(|he| he.phy[0] & 0x0e != 0)
-                    || self.ht.is_some_and(|ht| ht.cap & 2 != 0)
-            }
-            80 => {
-                self.band != Band::Ghz2
-                    && (self.he.is_some_and(|he| he.phy[0] & 0x0c != 0) || self.vht.is_some())
-            }
-            160 => {
-                self.band != Band::Ghz2
-                    && (self.he.is_some_and(|he| he.phy[0] & 8 != 0)
-                        || self.vht.is_some_and(|vht| vht.cap & 0xc == 4))
-            }
-            320 => self.band == Band::Ghz6 && self.eht.is_some_and(|eht| eht.phy[0] & 2 != 0),
-            _ => false,
+        matches!(mhz, 20 | 40 | 80 | 160 | 320)
+            && self
+                .waveform_widths()
+                .into_iter()
+                .any(|width| width >= u32::from(mhz) * 1000)
+    }
+
+    /// Narrow the independently qualified board channel to the actual boot PHY.
+    /// No detector, puncturing or power permission is inferred from PHY service bits.
+    #[must_use = "retain only physically qualified channel capabilities"]
+    pub fn qualify_channel(
+        &self,
+        mut channel: wireless_cfg80211::regulatory::RadioChannel,
+    ) -> Option<wireless_cfg80211::regulatory::RadioChannel> {
+        use wireless_cfg80211::regulatory::RadioFeatures as Features;
+        if !self.channels().any(|original| original == channel.channel) {
+            return None;
         }
+        let [ofdm, he, eht] = self.waveform_widths();
+        channel.ofdm_bw_khz = channel.ofdm_bw_khz.min(ofdm).min(channel.max_bw_khz);
+        channel.he_bw_khz = channel.he_bw_khz.min(he).min(channel.max_bw_khz);
+        channel.eht_bw_khz = channel.eht_bw_khz.min(eht).min(channel.max_bw_khz);
+        let mut features = Features::NONE;
+        for (feature, supported) in [
+            (Features::CCK, self.band == Band::Ghz2),
+            (Features::PUNCTURING, channel.eht_bw_khz >= 80_000),
+            (Features::RADAR, true),
+        ] {
+            if supported && channel.features.contains(feature) {
+                features = features.union(feature);
+            }
+        }
+        // The native PHY profile explicitly removes unsupported 80+80.
+        channel.features = features;
+        let cck = if features.contains(Features::CCK) {
+            20_000
+        } else {
+            0
+        };
+        channel.max_bw_khz = channel.max_bw_khz.min(
+            channel
+                .ofdm_bw_khz
+                .max(channel.he_bw_khz)
+                .max(channel.eht_bw_khz)
+                .max(cck),
+        );
+        (channel.max_bw_khz >= 20_000).then_some(channel)
     }
 }
 

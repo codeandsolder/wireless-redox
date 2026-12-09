@@ -82,7 +82,7 @@ impl Candidate {
         .enumerate()
         .map_while(move |(ordinal, modulation)| {
             let host = host
-                .ceiling(channel, policy.class(channel.band)?, phy(modulation))
+                .ceiling(channel, policy.power_class(channel.band)?, phy(modulation))
                 .ok()?;
             let mut power = evidence(modulation)?;
             // No 20 MHz waveform can supply more than nominal 20 MHz

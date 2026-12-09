@@ -1423,3 +1423,6 @@ fn self_managed_radio_uses_actual_firmware_domain_not_global_world() -> Result<(
     }
     Ok(())
 }
+
+#[path = "regulatory/advertisement.rs"]
+mod advertisement;

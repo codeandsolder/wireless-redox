@@ -27,6 +27,8 @@ use wireless_ieee80211::channel::{Band, Channel};
 use super::geometry::{ChannelDef, Error, Subchannel, Width, valid_primary};
 use super::owner::NetworkGrant;
 
+mod advertisement;
+
 /// 6 GHz power categories are distinct authorities, never interchangeable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PowerClass {
@@ -749,6 +751,72 @@ pub struct HostScanPolicy<'a> {
     pub dfs_region: DfsRegion,
 }
 
+/// Owned host/board inputs retained across the original asynchronous
+/// firmware country and scan-list transaction. No firmware authority is
+/// inferred while that transaction is pending.
+#[derive(Debug)]
+pub struct OwnedHostScanPolicy<C, S> {
+    channels: C,
+    kernel: Option<(Selection, S)>,
+    board: (Selection, S),
+    environment: Environment,
+    dfs_region: DfsRegion,
+}
+
+fn owned_source<S: AsRef<[Rule]>>(owned: &(Selection, S)) -> Source<'_> {
+    Source {
+        rules: owned.1.as_ref(),
+        selection: owned.0,
+    }
+}
+
+fn copy_source<S, E>(
+    source: Source<'_>,
+    copy: &mut impl FnMut(&[Rule]) -> Result<S, E>,
+) -> Result<(Selection, S), E> {
+    Ok((source.selection, copy(source.rules)?))
+}
+
+impl<C: AsRef<[RadioChannel]>, S: AsRef<[Rule]>> OwnedHostScanPolicy<C, S> {
+    /// Capture the exact original independent source semantics.
+    ///
+    /// # Errors
+    /// The caller's first storage allocation error.
+    pub fn try_copy<E>(
+        host: HostScanPolicy<'_>,
+        copy_channels: impl FnOnce(&[RadioChannel]) -> Result<C, E>,
+        mut copy_rules: impl FnMut(&[Rule]) -> Result<S, E>,
+    ) -> Result<Self, E> {
+        Ok(Self {
+            channels: copy_channels(host.channels)?,
+            kernel: host
+                .kernel
+                .source()
+                .map(|source| copy_source(source, &mut copy_rules))
+                .transpose()?,
+            board: copy_source(host.board, &mut copy_rules)?,
+            environment: host.environment,
+            dfs_region: host.dfs_region,
+        })
+    }
+
+    /// Borrow the exact original inputs for the next firmware revision.
+    pub fn view(&self) -> HostScanPolicy<'_> {
+        HostScanPolicy {
+            channels: self.channels.as_ref(),
+            kernel: self
+                .kernel
+                .as_ref()
+                .map_or(HostDomain::SelfManaged, |source| {
+                    HostDomain::Managed(owned_source(source))
+                }),
+            board: owned_source(&self.board),
+            environment: self.environment,
+            dfs_region: self.dfs_region,
+        }
+    }
+}
+
 /// Host-only ceiling and scan restrictions for one 20 MHz waveform.
 /// The actual firmware rule revision must still narrow this ceiling.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -992,11 +1060,28 @@ fn rule_constraints(
     sub: Subchannel,
     result: &mut Admission,
 ) -> Result<(), Error> {
-    let bw = request.channel.width().segment_khz();
-    let class = request.operation.class();
+    source_constraints(
+        source,
+        request.channel.width().segment_khz(),
+        request.operation.class(),
+        sub.center_khz,
+        result,
+    )
+}
+
+// A local primary-channel constraint, used by full admission and the
+// per-primary nl80211 bandwidth advertisement. Only the former grants
+// permission after checking every occupied subchannel and waveform.
+fn source_constraints(
+    source: Source<'_>,
+    bw: u32,
+    class: PowerClass,
+    center_khz: u32,
+    result: &mut Admission,
+) -> Result<(), Error> {
     if source.selection == Selection::Ordered {
         let (first, second) =
-            ordered_rules_at(|i| source.rules.get(i).copied(), sub.center_khz, bw, class)
+            ordered_rules_at(|i| source.rules.get(i).copied(), center_khz, bw, class)
                 .ok_or(Error::Prohibited)?;
         result.include(first);
         if let Some(second) = second {
@@ -1004,8 +1089,8 @@ fn rule_constraints(
         }
         return Ok(());
     }
-    let lower = sub.center_khz - 10_000;
-    let upper = sub.center_khz + 10_000;
+    let lower = center_khz - 10_000;
+    let upper = center_khz + 10_000;
     // Normalized rule sources describe conjunctive restrictions, including
     // those that cover only part of an occupied 20 MHz subchannel. Require
     // continuous coverage and apply every overlapping limit. This also
@@ -1291,13 +1376,10 @@ impl<C: AsRef<[RadioChannel]>, S: AsRef<[Rule]>> OwnedPolicy<C, S> {
             kernel: policy
                 .kernel
                 .source()
-                .map(|source| Ok((source.selection, copy_rules(source.rules)?)))
+                .map(|source| copy_source(source, &mut copy_rules))
                 .transpose()?,
-            firmware: (
-                policy.firmware.selection,
-                copy_rules(policy.firmware.rules)?,
-            ),
-            board: (policy.board.selection, copy_rules(policy.board.rules)?),
+            firmware: copy_source(policy.firmware, &mut copy_rules)?,
+            board: copy_source(policy.board, &mut copy_rules)?,
             environment: policy.environment,
             expires_ms: policy.expires_ms,
             dfs_region: policy.dfs_region,
@@ -1313,22 +1395,16 @@ impl<C: AsRef<[RadioChannel]>, S: AsRef<[Rule]>> OwnedPolicy<C, S> {
 
 impl<C: AsRef<[RadioChannel]>, S: AsRef<[Rule]>> PolicyProvider for OwnedPolicy<C, S> {
     fn policy(&self) -> Policy<'_> {
-        fn source<S: AsRef<[Rule]>>(owned: &(Selection, S)) -> Source<'_> {
-            Source {
-                rules: owned.1.as_ref(),
-                selection: owned.0,
-            }
-        }
         Policy {
             channels: self.channels.as_ref(),
             kernel: self
                 .kernel
                 .as_ref()
                 .map_or(HostDomain::SelfManaged, |owned| {
-                    HostDomain::Managed(source(owned))
+                    HostDomain::Managed(owned_source(owned))
                 }),
-            firmware: source(&self.firmware),
-            board: source(&self.board),
+            firmware: owned_source(&self.firmware),
+            board: owned_source(&self.board),
             environment: self.environment,
             expires_ms: self.expires_ms,
             dfs_region: self.dfs_region,

@@ -5,7 +5,7 @@ use super::{Error, Limits, Policy, Result, Socket};
 use crate::{
     inventory::{InterfaceView, Namespace, ProfileSource, WiphyId},
     nl80211::{Attributes, Error as WireError, Multicast, uapi as u},
-    regulatory::{ChannelDef, Width},
+    regulatory::{ChannelDef, ChannelStatus, DfsState, PowerClass, Restrictions, Width},
 };
 use core::num::NonZeroU32;
 
@@ -504,6 +504,71 @@ pub struct Frequency {
 }
 
 impl Frequency {
+    /// Project the original installed primary constraints and the driver's
+    /// actually programmed conducted ceiling into the immutable PHY row.
+    /// No grant, waveform or wider tuning is inferred from this report.
+    ///
+    /// # Errors
+    /// Foreign channel or density outside the signed nl80211 ABI.
+    pub fn from_status(self, status: ChannelStatus, programmed_mbm: i32) -> Result<Self> {
+        if status.channel.frequency_khz() != Some(self.khz) {
+            return Err(Error::STALE);
+        }
+        let mut flags = FrequencyFlags(self.flags.0 & !FrequencyFlags::DISABLED.0);
+        for (restriction, flag) in [
+            (Restrictions::NO_IR, FrequencyFlags::NO_IR),
+            (Restrictions::DFS, FrequencyFlags::RADAR),
+            (Restrictions::INDOOR, FrequencyFlags::INDOOR_ONLY),
+            (Restrictions::NO_HT40_MINUS, FrequencyFlags::NO_HT40_MINUS),
+            (Restrictions::NO_HT40_PLUS, FrequencyFlags::NO_HT40_PLUS),
+            (Restrictions::NO_80, FrequencyFlags::NO_80),
+            (Restrictions::NO_160, FrequencyFlags::NO_160),
+            (Restrictions::NO_320, FrequencyFlags::NO_320),
+            (Restrictions::NO_20, FrequencyFlags::NO_20),
+            (Restrictions::NO_HE, FrequencyFlags::NO_HE),
+            (Restrictions::NO_EHT, FrequencyFlags::NO_EHT),
+        ] {
+            if status.restrictions.intersects(restriction) {
+                flags = flags.union(flag);
+            }
+        }
+        if status.restrictions.intersects(Restrictions::NO_CLIENT) {
+            flags = flags.union(match status.class {
+                PowerClass::Vlp => FrequencyFlags::NO_VLP_CLIENT,
+                PowerClass::Standard => FrequencyFlags::NO_AFC_CLIENT,
+                _ => FrequencyFlags::EMPTY,
+            });
+        }
+        // A retained NOP applies even when the replacement domain
+        // does not require radar on this channel.
+        let dfs_state = status.dfs.map(|state| match state {
+            DfsState::Usable => 0,
+            DfsState::NonOccupancy { .. } => 1,
+            DfsState::Monitoring
+            | DfsState::Available { .. }
+            | DfsState::AvailableIndefinitely { .. } => 2,
+        });
+        if dfs_state.is_some() {
+            flags = flags.union(FrequencyFlags::RADAR);
+        }
+        let psd_dbm_mhz = status
+            .limits
+            .psd_mbm_mhz
+            .map(|value| i8::try_from(value.div_euclid(100)).map_err(|_| Error::INVALID))
+            .transpose()?;
+        Ok(Self {
+            khz: self.khz,
+            power: status
+                .limits
+                .conducted_mbm
+                .map_or(programmed_mbm, |limit| limit.min(programmed_mbm)),
+            flags,
+            psd_dbm_mhz,
+            dfs_state,
+            cac_ms: status.cac_ms,
+        })
+    }
+
     /// A live regulatory report must preserve the immutable channel identity
     /// and all physical restrictions. The closed inventory's DISABLED bit
     /// denotes lack of an active policy, not a physical restriction.

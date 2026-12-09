@@ -17,13 +17,22 @@ use wireless_ath12k::{
     },
 };
 use wireless_cfg80211::{
-    dispatch::replies::{RegDevice, RegDomain, RegRule, RegScope},
+    dispatch::{
+        self,
+        replies::{Frequency, FrequencyFlags, RegDevice, RegDomain, RegRule, RegScope},
+    },
     inventory::WiphyId,
     regulatory as rf,
 };
 use wireless_ieee80211::channel::{Band, Channel};
 
-use super::{hif_start::Runtime, htc, monitor_control::now_ms, wiphy};
+use super::{
+    hif_start::Runtime,
+    htc,
+    monitor_control::now_ms,
+    wiphy,
+    wireless_core::{self, Arena, Rf, RfPolicy},
+};
 
 const RESPONSE_MS: u64 = 5_000;
 const RETRY_MS: u32 = 10;
@@ -45,10 +54,13 @@ pub(crate) struct Candidate {
     pub initiating: bool,
 }
 
+type NativeHost = rf::OwnedHostScanPolicy<Arena<rf::RadioChannel>, Arena<rf::Rule>>;
+
 enum HostChannels {
     Legacy(Channels),
     Native {
         radio: transport::Radio,
+        host: KBox<NativeHost>,
         candidates: KVVec<NativeScan>,
     },
 }
@@ -243,6 +255,25 @@ impl Input {
         expires_ms: u64,
         mut power: impl FnMut(Channel, Modulation) -> Option<rf::PowerEvidence>,
     ) -> Result<Self> {
+        let mut qualified = KVVec::with_capacity(host.channels.len(), GFP_KERNEL)?;
+        for &channel in host.channels {
+            if let Some(channel) = bands
+                .band(channel.channel.band)
+                .and_then(|band| band.qualify_channel(channel))
+            {
+                qualified.push(channel, GFP_KERNEL)?;
+            }
+        }
+        let host = rf::HostScanPolicy {
+            channels: qualified.as_slice(),
+            ..host
+        };
+        // Retain the same immutable host and board sources used for the
+        // original scan candidates, including their selection semantics.
+        let host = KBox::new(
+            rf::OwnedHostScanPolicy::try_copy(host, Arena::copy_from, Arena::copy_from)?,
+            GFP_KERNEL,
+        )?;
         let count = bands
             .bands()
             .map(|band| band.channels().count())
@@ -250,9 +281,11 @@ impl Input {
         let mut candidates = KVVec::with_capacity(count.saturating_mul(5), GFP_KERNEL)?;
         for band in bands.bands() {
             for channel in band.channels() {
-                for candidate in NativeScan::for_channel(band, host, policy, channel, |mode| {
-                    power(channel, mode)
-                }) {
+                for candidate in
+                    NativeScan::for_channel(band, host.view(), policy, channel, |mode| {
+                        power(channel, mode)
+                    })
+                {
                     candidates.push(candidate, GFP_KERNEL)?;
                 }
             }
@@ -263,6 +296,7 @@ impl Input {
             expires_ms: Some(expires_ms),
             channels: HostChannels::Native {
                 radio: bands.radio(),
+                host,
                 candidates,
             },
         })
@@ -291,9 +325,7 @@ struct Mapped {
 /// Consumers must retain the matching program identity and revoke their
 /// grants when it ceases to be current.
 pub(crate) struct FirmwareDomain {
-    radio: transport::Radio,
-    ticket: ControlTicket,
-    revision: regulatory::Revision,
+    identity: regulatory::ProgramIdentity,
     alpha2: [u8; 2],
     dfs_region: rf::DfsRegion,
     rules: KVVec<rf::Rule>,
@@ -307,7 +339,7 @@ impl FirmwareDomain {
     }
 
     pub(crate) fn radio(&self) -> transport::Radio {
-        self.radio
+        self.identity.radio()
     }
 
     pub(crate) fn alpha2(&self) -> [u8; 2] {
@@ -335,6 +367,104 @@ impl FirmwareDomain {
 
     pub(crate) fn channels(&self) -> &[ScanChannel] {
         self.channels.as_slice()
+    }
+}
+
+/// The actual installed policy retains the original completed firmware
+/// program, the independent host and board sources, and the same domain
+/// report. A frontend cannot substitute unrelated rules or scan rows.
+pub(crate) struct NativePolicy {
+    domain: FirmwareDomain,
+    policy: RfPolicy,
+    selection: Policy,
+}
+
+impl rf::PolicyProvider for NativePolicy {
+    fn policy(&self) -> rf::Policy<'_> {
+        rf::PolicyProvider::policy(&self.policy)
+    }
+}
+
+impl NativePolicy {
+    pub(crate) fn domain(&self) -> &FirmwareDomain {
+        &self.domain
+    }
+
+    pub(crate) fn current<P: htc::Protocol>(&self, controller: &htc::Controller<P>) -> bool {
+        controller.regulatory_current(self.domain().identity)
+    }
+
+    pub(crate) fn class(&self, band: Band) -> Option<rf::PowerClass> {
+        self.selection.power_class(band)
+    }
+
+    /// The frontend retains this single physical authority. Check the
+    /// original HIF program before exposing either RF or discovery state.
+    pub(crate) fn current_policy<'a, P: htc::Protocol>(
+        authority: &'a Rf<Self>,
+        controller: &htc::Controller<P>,
+        radio: transport::Radio,
+        now: u64,
+    ) -> dispatch::Result<Option<&'a Self>> {
+        let policy = authority
+            .current_policy(now)
+            .map_err(|_| dispatch::Error::STALE)?;
+        match policy {
+            Some(policy) if policy.domain.radio() != radio => Err(dispatch::Error::STALE),
+            Some(policy) if policy.current(controller) => Ok(Some(policy)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Derive the channel row from the exact policy and program retained
+    /// by the original RF authority, not a separately supplied row array.
+    /// The caller checks current_policy before and after the projection.
+    #[inline(never)]
+    pub(crate) fn frequency(
+        authority: &Rf<Self>,
+        channel: Channel,
+        closed: Frequency,
+        now: u64,
+    ) -> dispatch::Result<Frequency> {
+        let Some(policy) = authority
+            .current_policy(now)
+            .map_err(|_| dispatch::Error::STALE)?
+        else {
+            return Ok(closed);
+        };
+        let Some(row) = policy
+            .domain
+            .channels()
+            .iter()
+            .find(|row| row.channel == channel)
+        else {
+            return Ok(closed);
+        };
+        let Some(class) = policy.class(channel.band) else {
+            return Ok(closed);
+        };
+        let Some(status) = authority
+            .channel_status(channel, class, now)
+            .map_err(|_| dispatch::Error::STALE)?
+        else {
+            return Ok(closed);
+        };
+        let mut frequency = closed.from_status(status, i32::from(row.max_power) * 50)?;
+        // Standard-power initiation is unavailable without an actual AFC
+        // provider; LPI AP initiation is indoor-only. Keep raw DFS and
+        // indoor restrictions distinct from the scan-list passive bit.
+        if channel.band == Band::Ghz6 {
+            match policy.selection.six_ghz {
+                SixGhz::Ap(FirmwarePowerClass::Standard) => {
+                    frequency.flags = frequency.flags.union(FrequencyFlags::NO_IR);
+                }
+                SixGhz::Ap(FirmwarePowerClass::Indoor) => {
+                    frequency.flags = frequency.flags.union(FrequencyFlags::INDOOR_ONLY);
+                }
+                _ => {}
+            }
+        }
+        Ok(frequency)
     }
 }
 
@@ -713,9 +843,7 @@ impl Owner {
             return Ok(None);
         };
         Ok(Some(FirmwareDomain {
-            radio: program.radio(),
-            ticket: program.ticket(),
-            revision,
+            identity: program.identity(),
             alpha2,
             dfs_region,
             report: domain_report(selected.as_slice())?,
@@ -733,15 +861,70 @@ impl Owner {
         let (Some((_, input)), Some(program)) = (&self.input, &self.program) else {
             return Ok(false);
         };
-        if input.expired(now_ms()) || program.ticket() != domain.ticket {
-            return Ok(false);
+        Ok(!input.expired(now_ms())
+            && program.identity() == domain.identity
+            && runtime.controller.regulatory_current(domain.identity))
+    }
+
+    /// Materialize the exact current native RF policy from the original
+    /// immutable host inputs and completed firmware list. The frontend
+    /// installs this policy in its single shared RF authority, and can
+    /// query its identity under ingress serialization at every publication.
+    #[inline(never)]
+    pub(crate) fn native_policy<P: htc::Protocol>(
+        &self,
+        runtime: &Runtime<'_, P>,
+    ) -> Result<Option<NativePolicy>> {
+        let Some((_, input)) = &self.input else {
+            return Ok(None);
+        };
+        let HostChannels::Native { host, .. } = &input.channels else {
+            return Err(EINVAL);
+        };
+        let Some(domain) = self.firmware_domain(runtime)? else {
+            return Ok(None);
+        };
+        let host = host.view();
+        // Keep only physical primaries admitted to this exact original list.
+        let mut channels = KVVec::with_capacity(domain.channels().len(), GFP_KERNEL)?;
+        for entry in host.channels {
+            if domain
+                .channels()
+                .iter()
+                .any(|row| row.channel == entry.channel)
+            {
+                channels.push(*entry, GFP_KERNEL)?;
+            }
         }
-        runtime
-            .controller
-            .programmed_rules(program, |rules| {
-                rules.is_some_and(|rules| rules.revision == domain.revision)
-            })
-            .map_err(|_| EIO)
+        if channels.len() != domain.channels().len() {
+            return Err(EINVAL);
+        }
+        let dfs_region = match host.kernel {
+            rf::HostDomain::SelfManaged => domain.dfs_region(),
+            rf::HostDomain::Managed(_) => host.dfs_region.intersection(domain.dfs_region()),
+        };
+        let policy = wireless_core::capture_rf(rf::Policy {
+            channels: channels.as_slice(),
+            kernel: host.kernel,
+            firmware: domain.source(),
+            board: host.board,
+            environment: host.environment,
+            expires_ms: input.expires_ms.ok_or(EINVAL)?,
+            dfs_region,
+            // Pinned Linux cfg80211 NOP and non-ETSI pre-CAC grace.
+            nop_ms: 1_800_000,
+            pre_cac_ms: 2_000,
+            afc: None,
+        })?;
+        // A replacement may have arrived while copying allocations.
+        if !self.domain_current(runtime, &domain)? {
+            return Ok(None);
+        }
+        Ok(Some(NativePolicy {
+            domain,
+            policy,
+            selection: input.policy,
+        }))
     }
 
     /// Prepare a scan using this owner's original committed regulatory program.

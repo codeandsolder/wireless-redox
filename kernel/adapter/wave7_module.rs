@@ -25,7 +25,7 @@ use wireless_cfg80211::{
         capability::{Combination, Common, Role},
     },
     nl80211::uapi as u,
-    runtime::production::{Frontend, GlobalControl, WiphyReport},
+    runtime::production::{Frontend, GlobalControl, PrivateRegulatory, WiphyReport},
 };
 
 use super::{
@@ -33,7 +33,9 @@ use super::{
     genl::{self, RequestBuffer},
     hif_start, htc, native_netdev,
     production_core::{self, Core, DeviceRegistration, Execute, Registration, native_wiphy},
+    regulatory_control::NativePolicy,
     streaming::DeviceRef,
+    wireless_core::Rf,
 };
 
 #[path = "wiphy_report.rs"]
@@ -162,20 +164,67 @@ impl Published {
         )?))
     }
 
-    /// Borrow the native discovery report. A current regulatory owner
-    /// supplies rows for the exact original boot in physical band order.
-    /// With no acknowledged policy all channels remain disabled.
-    pub(crate) fn with_report<R>(
+    /// Borrow native discovery from the actual original RF authority.
+    /// The same current program supplies private GET_REG and every channel
+    /// row. An expired or replaced firmware program leaves the PHY inventory
+    /// visible but closed. Never accept separately supplied live rows.
+    pub(crate) fn with_report<P: htc::Protocol, R>(
         &self,
-        channels: Option<(BootIdentity, &[KVVec<Frequency>])>,
+        authority: Option<&Rf<NativePolicy>>,
+        controller: &htc::Controller<P>,
         consume: impl FnOnce(WiphyReport<'_>) -> dispatch::Result<R>,
     ) -> dispatch::Result<R> {
-        let rows = match channels {
-            Some((boot, rows)) if boot == self.boot() => Some(rows),
-            Some(_) => return Err(dispatch::Error::STALE),
-            None => None,
+        let now = super::monitor_control::now_ms();
+        let Some(authority) = authority else {
+            return self.0.report.with(None, consume);
         };
-        self.0.report.with(rows, consume)
+        if NativePolicy::current_policy(authority, controller, self.radio(), now)?.is_none() {
+            return self.0.report.with(None, consume);
+        }
+        let mut rows = KVVec::new();
+        for profile in self.bands() {
+            let flags = closed_flags(profile);
+            let mut band = KVVec::new();
+            for channel in profile.channels() {
+                let closed = closed_frequency(channel, flags).map_err(|_| dispatch::Error::INVALID)?;
+                let row = NativePolicy::frequency(authority, channel, closed, now)?;
+                band.push(row, GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
+            }
+            rows.push(band, GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
+        }
+        // A firmware event can supersede the immutable list while this
+        // projection is allocated, even under the shared Core lock.
+        let current = NativePolicy::current_policy(
+            authority,
+            controller,
+            self.radio(),
+            super::monitor_control::now_ms(),
+        )?
+        .is_some();
+        self.0
+            .report
+            .with(current.then_some(rows.as_slice()), consume)
+    }
+
+    /// Private self-managed domain from the same authority as GET_WIPHY.
+    pub(crate) fn private_regulatory<'a, P: htc::Protocol>(
+        &self,
+        authority: Option<&'a Rf<NativePolicy>>,
+        controller: &htc::Controller<P>,
+        wiphy: WiphyId,
+    ) -> dispatch::Result<PrivateRegulatory<'a>> {
+        let Some(authority) = authority else {
+            return Ok(PrivateRegulatory::SelfManagedUnavailable);
+        };
+        let policy = NativePolicy::current_policy(
+            authority,
+            controller,
+            self.radio(),
+            super::monitor_control::now_ms(),
+        )?;
+        Ok(policy.map_or(PrivateRegulatory::SelfManagedUnavailable, |p| {
+            PrivateRegulatory::Private(p.domain().report(wiphy))
+        }))
     }
 
     pub(crate) fn boot(&self) -> BootIdentity {
@@ -239,15 +288,7 @@ fn prepare_report(bands: &BootBands, roles: u16) -> Result<report::Report> {
     Ok(report::Report::new(rows))
 }
 
-#[inline(never)]
-fn prepare_band(profile: &BandProfile, roles: u16) -> Result<report::BandData> {
-    use wireless_ieee80211::channel::Band;
-    let index = match profile.band() {
-        Band::Ghz2 => u::NL80211_BAND_2GHZ,
-        Band::Ghz5 => u::NL80211_BAND_5GHZ,
-        Band::Ghz6 => u::NL80211_BAND_6GHZ,
-        _ => return Err(EINVAL),
-    };
+fn closed_flags(profile: &BandProfile) -> Flags {
     let mut flags = Flags::DISABLED;
     if !profile.supports_width(40) {
         flags = flags.union(Flags::NO_HT40_MINUS).union(Flags::NO_HT40_PLUS);
@@ -267,19 +308,33 @@ fn prepare_band(profile: &BandProfile, roles: u16) -> Result<report::BandData> {
     if profile.eht.is_none() {
         flags = flags.union(Flags::NO_EHT);
     }
+    flags
+}
+
+fn closed_frequency(channel: wireless_ieee80211::channel::Channel, flags: Flags) -> Result<Frequency> {
+    Ok(Frequency {
+        khz: channel.frequency_khz().ok_or(EINVAL)?,
+        power: 0,
+        flags,
+        psd_dbm_mhz: None,
+        dfs_state: None,
+        cac_ms: None,
+    })
+}
+
+#[inline(never)]
+fn prepare_band(profile: &BandProfile, roles: u16) -> Result<report::BandData> {
+    use wireless_ieee80211::channel::Band;
+    let index = match profile.band() {
+        Band::Ghz2 => u::NL80211_BAND_2GHZ,
+        Band::Ghz5 => u::NL80211_BAND_5GHZ,
+        Band::Ghz6 => u::NL80211_BAND_6GHZ,
+        _ => return Err(EINVAL),
+    };
+    let flags = closed_flags(profile);
     let mut closed = KVVec::new();
     for channel in profile.channels() {
-        closed.push(
-            Frequency {
-                khz: channel.frequency_khz().ok_or(EINVAL)?,
-                power: 0,
-                flags,
-                psd_dbm_mhz: None,
-                dfs_state: None,
-                cac_ms: None,
-            },
-            GFP_KERNEL,
-        )?;
+        closed.push(closed_frequency(channel, flags)?, GFP_KERNEL)?;
     }
     let mut rates = KVVec::with_capacity(profile.rates().len(), GFP_KERNEL)?;
     for rate in profile.rates() {

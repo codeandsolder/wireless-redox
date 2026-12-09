@@ -393,6 +393,41 @@ fn scan_program_only_advances_at_publication_and_revocation_rejects_stale_batche
 }
 
 #[test]
+fn copied_program_identity_is_current_only_after_the_exact_list_is_published() -> Result<(), String>
+{
+    use wireless_ath12k::regulatory_policy::Policy;
+    let (mut transport, endpoint) = vdev_runtime()?;
+    let host = check(transport.revoke_regulatory(None))?;
+    let revision = transport.regulatory_rules().ok_or("rules")?.revision;
+    let radio = transport.radio_ready().ok_or("ready")?.radio();
+    let channels = [channel(36)];
+    let list = check(ChannelList::new(radio, &channels))?;
+    let first = check(transport.begin_scan_program(host, revision, Policy::MONITOR, list))?;
+    let identity = first.identity();
+    assert_eq!(identity.radio(), radio);
+    assert!(!transport.regulatory_current(identity));
+    let mut scratch = [0; 52];
+    let frame = check(transport.prepare_scan_batch(&first, &mut scratch))?.ok_or("scan")?;
+    assert!(!transport.regulatory_current(identity));
+    check(transport.published(frame.into_reservation(), None))?;
+    assert!(transport.regulatory_current(identity));
+
+    // Even an identical list/country and rule revision has a distinct
+    // original publication. It cannot revive a previous copied receipt.
+    let second = check(transport.begin_scan_program(host, revision, Policy::MONITOR, list))?;
+    assert_ne!(second.identity(), identity);
+    assert!(!transport.regulatory_current(identity));
+    assert!(!transport.regulatory_current(second.identity()));
+    let frame = check(transport.prepare_scan_batch(&second, &mut scratch))?.ok_or("scan")?;
+    check(transport.published(frame.into_reservation(), None))?;
+    assert!(transport.regulatory_current(second.identity()));
+    assert!(!transport.regulatory_current(identity));
+    check(transport.receive(PIPE.boot, 2, &event(endpoint, 0, *b"DE", 0)?, None))?;
+    assert!(!transport.regulatory_current(second.identity()));
+    Ok(())
+}
+
+#[test]
 fn host_revocation_closes_prepared_vdev_and_raw_regulatory_bypass() -> Result<(), String> {
     use regulatory::Error as RegError;
     let (mut transport, endpoint) = vdev_runtime()?;

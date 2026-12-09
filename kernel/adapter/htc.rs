@@ -875,6 +875,16 @@ impl<P: Protocol> Controller<P> {
         Ok(project(ingress.transport_mut()?.programmed_rules(program)))
     }
 
+    /// Read the exact current programmed policy under the original ingress
+    /// lock; a new rule event invalidates this before upper callbacks run.
+    pub(crate) fn regulatory_current(&self, identity: regulatory::ProgramIdentity) -> bool {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission().is_ok()
+            && ingress
+                .transport_mut()
+                .is_ok_and(|transport| transport.regulatory_current(identity))
+    }
+
     pub(crate) fn regulatory_programmed(&self) -> core::result::Result<bool, htc_ingress::Error> {
         let mut ingress = self.shared.ingress.lock();
         self.admission()?;

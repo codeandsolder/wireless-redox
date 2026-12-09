@@ -76,7 +76,9 @@ impl Policy {
         }
     }
 
-    const fn class(self, band: Band) -> Option<rf::PowerClass> {
+    /// Selected normalized RF power category for this physical band.
+    #[must_use]
+    pub const fn power_class(self, band: Band) -> Option<rf::PowerClass> {
         match self.set(band) {
             Some(set) => Some(rule_class(set)),
             None => None,
@@ -142,7 +144,7 @@ impl Policy {
         }
         let start = center.checked_sub(width_u32 / 2)?;
         let end = center.checked_add(width_u32 / 2)?;
-        let class = self.class(band)?;
+        let class = self.power_class(band)?;
         let at = |index| normalized_at(event, set, index);
         let mut flags = rf::Restrictions::NONE;
         let mut ceilings = rf::Limits::default();

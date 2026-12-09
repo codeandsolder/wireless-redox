@@ -862,6 +862,31 @@ mod startup_codegen {
         Option<super::regulatory_control::FirmwareDomain>,
     > = super::regulatory_control::Owner::firmware_domain::<ProbeProtocol>;
     #[used]
+    static NATIVE_POLICY: for<'a> fn(
+        &super::regulatory_control::Owner,
+        &hif_start::Runtime<'a, ProbeProtocol>,
+    )
+        -> Result<Option<super::regulatory_control::NativePolicy>> =
+        super::regulatory_control::Owner::native_policy::<ProbeProtocol>;
+    #[used]
+    static NATIVE_FREQUENCY: fn(
+        &super::wireless_core::Rf<super::regulatory_control::NativePolicy>,
+        Channel,
+        wireless_cfg80211::dispatch::replies::Frequency,
+        u64,
+    ) -> wireless_cfg80211::dispatch::Result<
+        wireless_cfg80211::dispatch::replies::Frequency,
+    > = super::regulatory_control::NativePolicy::frequency;
+    #[used]
+    static NATIVE_CURRENT: for<'a> fn(
+        &'a super::wireless_core::Rf<super::regulatory_control::NativePolicy>,
+        &Controller,
+        wireless_ath12k::transport::Radio,
+        u64,
+    ) -> wireless_cfg80211::dispatch::Result<
+        Option<&'a super::regulatory_control::NativePolicy>,
+    > = super::regulatory_control::NativePolicy::current_policy::<ProbeProtocol>;
+    #[used]
     static DOMAIN_CURRENT: for<'a> fn(
         &super::regulatory_control::Owner,
         &hif_start::Runtime<'a, ProbeProtocol>,

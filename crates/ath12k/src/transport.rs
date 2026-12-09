@@ -1443,6 +1443,18 @@ impl Transport {
         self.regulatory_rules()
     }
 
+    /// Revalidate the exact originally published list and firmware rule
+    /// identity, without borrowing its retained channel allocation.
+    #[must_use = "do not publish a stale regulatory report or RF policy"]
+    pub fn regulatory_current(&self, identity: regulatory::ProgramIdentity) -> bool {
+        self.radio_ready()
+            .is_some_and(|ready| ready.radio() == identity.radio)
+            && self.regulatory.complete_program(identity.ticket)
+            && self
+                .regulatory_rules()
+                .is_some_and(|rules| rules.revision == identity.revision)
+    }
+
     /// Whether the current rule revision's complete list reached CE.
     #[must_use = "do not start RF owners before ordered list publication"]
     pub fn regulatory_programmed(&self) -> bool {
