@@ -652,3 +652,17 @@ version, absence of image-owned installation state and actual target
 BusyBox stat format behavior. Package inventory version comparison
 normalizes only terminal full Git version hashes to their actual APK
 abbreviation. No compiler cache bypass was used.
+
+OpenWrt #52 merged as `00f3f022b594b3ed517be14435cec8034047b1f9`
+with all required checks passing. Production branch reconciled to
+`1430433b72eda6fc3df885e6653465fc44c22fca`.
+The real native-config ARM64 BusyBox build completed with managed
+sccache, yielding `busybox-1.38.0-r6.apk`, signature verified,
+SHA-256 `2bb7fb6e618d1ce43ce627dcd4493a255b84e5bc69eaf2aa7d82a3e35c97cda1`.
+Extracted target BusyBox with actual target libc/libgcc and ran its
+stat applet under the target loader/QEMU: `%u:%a` and `%d` exactly
+matched the actual fixture values (`REAL_NATIVE_BUSYBOX_STAT_PASS`).
+Private Acer build/worktree, temporary signing key, test roots and
+Asus scratch draft removed. Both shared OpenWrt PRs merged, temporary
+PR worktrees and branches removed, no active hardware leases. No full
+native production image or physical radar/reset claim is made.
