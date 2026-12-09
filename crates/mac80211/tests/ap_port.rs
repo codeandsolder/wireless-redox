@@ -144,3 +144,41 @@ fn open_association_still_requires_explicit_host_authorization() -> Result<(), S
     );
     Ok(())
 }
+
+#[test]
+fn original_group_default_does_not_fall_back_to_cleartext() -> Result<(), String> {
+    use wireless_mac80211::ap::port::group_epoch;
+    let open = PortPolicy {
+        protected_data: false,
+        ..POLICY
+    };
+    let mut keys = Keys::new(
+        Scope::Group {
+            peer: NonZeroU64::MIN,
+            link: NonZeroU64::MAX,
+        },
+        false,
+    );
+    assert_eq!(group_epoch(open, &keys, None), Ok(None));
+    assert_eq!(group_epoch(POLICY, &keys, None), Err(Error::Protection));
+    assert_eq!(group_epoch(open, &keys, Some(1)), Err(Error::Protection));
+    let mut material = Some([7u8; 16]);
+    let Install::Program(operation) =
+        check(keys.stage(1, Algorithm::Ccmp128, None, &mut material, &mut None))?
+    else {
+        return Err("missing original group install".into());
+    };
+    assert_eq!(group_epoch(open, &keys, None), Err(Error::Protection));
+    check(keys.finish_install(operation, Outcome::Accepted))?;
+    let epoch = keys.epoch(1).ok_or("missing GTK")?;
+    assert_eq!(group_epoch(open, &keys, None), Err(Error::Protection));
+    assert_eq!(group_epoch(POLICY, &keys, Some(1)), Ok(Some(epoch)));
+    let remove = check(keys.begin_remove(epoch.identity()))?;
+    assert_eq!(group_epoch(POLICY, &keys, Some(1)), Err(Error::Protection));
+    check(keys.finish_remove(remove, Outcome::Accepted))?;
+    assert_eq!(group_epoch(open, &keys, Some(1)), Err(Error::Protection));
+    assert_eq!(group_epoch(open, &keys, None), Ok(None));
+    let wrong = Keys::<[u8; 16]>::new(SCOPE, false);
+    assert_eq!(group_epoch(open, &wrong, None), Err(Error::Protection));
+    Ok(())
+}

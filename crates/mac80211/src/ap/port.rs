@@ -124,3 +124,29 @@ impl Port {
         self.policy.protection(keys, selected, control)
     }
 }
+
+/// Resolve the original AP group transmit key selection.
+///
+/// An open BSS may use its stable empty table without a key. Installing
+/// material without a valid default does not authorize cleartext.
+/// Hardware-specific selection of a live epoch is separately qualified
+/// at actual publication.
+///
+/// # Errors
+/// Wrong domain, unavailable keys, stale selection or missing protection.
+pub fn group_epoch<K: KeyAuthority>(
+    policy: PortPolicy,
+    keys: &K,
+    default: Option<u8>,
+) -> Result<Option<KeyEpoch>, Error> {
+    if !matches!(keys.scope(), Scope::Group { .. }) || !keys.available() || keys.receive_only() {
+        return Err(Error::Protection);
+    }
+    match default {
+        Some(index) => keys.epoch(index).map(Some).ok_or(Error::Protection),
+        None if !policy.protected_data && (0..4).all(|index| keys.epoch(index).is_none()) => {
+            Ok(None)
+        }
+        None => Err(Error::Protection),
+    }
+}

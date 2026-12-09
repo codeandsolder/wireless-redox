@@ -460,15 +460,12 @@ impl Ap {
             return None;
         }
         let policy = self.port_policy?;
-        let epoch = match self.group.default_data {
-            Some(index) => Some(self.group.data.epoch(index)?),
-            None if !policy.protected_data
-                && (0..4).all(|index| self.group.data.epoch(index).is_none()) =>
-            {
-                None
-            }
-            None => return None,
-        };
+        let epoch = wireless_mac80211::ap::port::group_epoch(
+            policy,
+            &*self.group.data,
+            self.group.default_data,
+        )
+        .ok()?;
         // The physical producer must still qualify firmware key selection.
         Some((&self.group.data, epoch))
     }
