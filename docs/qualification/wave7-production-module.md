@@ -330,3 +330,45 @@ The previously documented 2208-byte unrelated RX admission probe frame
 remains #357's responsibility. The new factory-identity and DFS
 reboot qualifications from main cb3c9c5 are merged into this branch.
 No live Wave7 RF qualification is implied.
+
+## Serialized HTC callback delivery
+
+The shared allocation-free FIFO now lives in wireless_ieee80211 and
+both the MT7925 mailbox and HTC use its original optional-slot storage
+contract. Serial adds a single draining owner, not a second FIFO. The
+first enqueue claims dispatch; the final empty observation releases the
+claim under the same queue lock. push_from reserves a vacancy before
+invoking a constructor that may consume a physical owner.
+
+The HTC adapter preallocates 1280 delivery slots from the complete CE
+destination-ring inventory. It queues the original CPU packet, validated
+ingress disposition, and original management-TX retirement in the
+order the original ingress lock admits them. Dispatch runs outside the
+peer, ingress, delivery, and management locks; a concurrent producer
+cannot overtake the current callback. No cross-pipe hardware ordering is
+assumed. This is a synchronous CE callback drainer, not an additional
+process worker; the protocol's existing nonblocking enqueue contract
+still applies. Fault notification from hard IRQ can close the group
+independently of normal event delivery.
+
+Refill can replenish CE entries while delivery is active; a full queue
+therefore faults the original group before decoding or consuming the
+incoming completion. The original management table, outstanding
+physical owners, and accepted queued terminal deliveries remain
+available for recovery. No completion or radar exclusion is synthesized.
+Terminal ingress events close admission immediately under serialization.
+The HIF callback join also verifies the queue is empty and no active
+drainer remains, before retiring management or datapath ownership.
+Ordered radar receipts no longer need callback-side reordering within
+this ingress stream, but actual exclusion and journal completion still
+belong to the frontend.
+
+70108e9: 254 focused regressions pass, including shared FIFO original
+owner retention on overflow, active-drainer handoff across an empty
+queue, and MT7925 mailbox regressions. Strict all-target/all-feature
+Clippy passes for ieee80211, ath12k, cfg80211, and mt7925. ARM64 Wave7
+and MT7925 production objects compile and pass 2048-byte stack checks.
+The instantiated adapter also compiles. Splitting controller construction
+out of HIF preparation resolved the new 2176-byte frame; the known
+unrelated RX admission frame remains 2208 bytes (#357). This is
+host-regression and instantiated object qualification, not a live RF test.
