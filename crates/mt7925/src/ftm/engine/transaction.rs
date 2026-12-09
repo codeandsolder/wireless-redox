@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Ordered, bounded TOAE measurement on an independently owned PHY.
 
-use super::{Banks, EngineInput, Preparation, RegisterChange, StageConfig, candidate_selector};
+use core::num::{NonZeroU32, NonZeroU64};
+
+use super::{
+    Banks, CoefficientUpload, EngineInput, Preparation, RegisterChange, StageConfig,
+    candidate_selector,
+};
 use crate::{
     ftm::fine::{FineDelayCandidate, FineEstimate, FineSearch},
     session::Epoch,
@@ -12,6 +17,17 @@ const RESET_MASK: u32 = 1 << 17;
 const ENGINE_MODE: u32 = 0x830a_481c;
 const BUSY_MASK: u32 = 0x1ff;
 const MAX_OPERATION_POLLS: u32 = 0xfa00;
+
+/// Host-owned identity of a particular timing report, independent of the
+/// wrapping hardware selector. The platform allocates a new serial for each
+/// admitted latch within a device boot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EngineOwner {
+    /// Existing driver device instance and boot identity.
+    pub epoch: Epoch,
+    /// Unique report serial within that boot.
+    pub report: NonZeroU64,
+}
 
 /// Register access by the exclusive owner of a live timing report.
 ///
@@ -24,11 +40,11 @@ pub trait EngineIo {
     /// Platform access or ownership failure.
     type Error;
 
-    /// Verify that the exact original report is owned and return its boot epoch.
+    /// Verify that the exact original report is owned and return its boot and report identity.
     ///
     /// # Errors
     /// The latch, route, power state or ownership epoch is no longer valid.
-    fn verify_owner(&mut self) -> Result<Epoch, Self::Error>;
+    fn verify_owner(&mut self) -> Result<EngineOwner, Self::Error>;
 
     /// Read one device physical register.
     ///
@@ -99,6 +115,10 @@ pub enum EngineFault<E> {
     Ownership(E),
     /// The owner belongs to a different device or boot generation.
     EpochChanged,
+    /// A different report was admitted within the same boot.
+    ReportChanged,
+    /// The transaction has already terminated.
+    Terminated,
     /// Physical register access failed.
     Io(E),
     /// A busy-poll operation or the whole transaction exhausted its budget.
@@ -128,15 +148,17 @@ type ResultOf<I, T> = Result<T, EngineFault<<I as EngineIo>::Error>>;
 struct Transaction<'a, I> {
     io: &'a mut I,
     banks: Banks,
-    epoch: Epoch,
-    polls: u32,
+    owner: EngineOwner,
 }
 
 impl<I: EngineIo> Transaction<'_, I> {
     fn verify(&mut self) -> ResultOf<I, ()> {
-        let epoch = self.io.verify_owner().map_err(EngineFault::Ownership)?;
-        if epoch != self.epoch {
+        let owner = self.io.verify_owner().map_err(EngineFault::Ownership)?;
+        if owner.epoch != self.owner.epoch {
             return Err(EngineFault::EpochChanged);
+        }
+        if owner.report != self.owner.report {
+            return Err(EngineFault::ReportChanged);
         }
         Ok(())
     }
@@ -161,18 +183,6 @@ impl<I: EngineIo> Transaction<'_, I> {
         Ok(())
     }
 
-    fn poll(&mut self, interval: u32) -> ResultOf<I, ()> {
-        for _ in 0..MAX_OPERATION_POLLS {
-            self.polls = self.polls.checked_sub(1).ok_or(EngineFault::Timeout)?;
-            let busy = self.read(Banks::BUSY_STATUS)? & BUSY_MASK != 0;
-            self.io.delay_us(interval);
-            if !busy {
-                return Ok(());
-            }
-        }
-        Err(EngineFault::Timeout)
-    }
-
     fn bit(&mut self, address: u32, mask: u32, enabled: bool) -> ResultOf<I, ()> {
         self.change(RegisterChange::new(
             address,
@@ -184,33 +194,6 @@ impl<I: EngineIo> Transaction<'_, I> {
     fn reset(&mut self) -> ResultOf<I, ()> {
         self.bit(RESET, RESET_MASK, true)?;
         self.bit(RESET, RESET_MASK, false)
-    }
-
-    fn pulse_selector(&mut self, enabled: bool) -> ResultOf<I, ()> {
-        self.bit(self.banks.indexed_ports()[0], 1, enabled)?;
-        self.poll(2)
-    }
-
-    fn initial_power(&mut self) -> ResultOf<I, u32> {
-        let control = self.banks.stage_control();
-        self.bit(control, 1, true)?;
-        self.poll(2)?;
-        let initial = self.read(self.banks.strength_ports()[0])? & 0x3fff_ffff;
-        self.reset()?;
-        self.bit(control, 1, false)?;
-        Ok(initial)
-    }
-
-    fn start_stage(&mut self, stage: StageConfig) -> ResultOf<I, ()> {
-        self.pulse_selector(true)?;
-        let control = self.banks.stage_control();
-        let previous = self.read(control)?;
-        self.write(control, stage.state_word(previous))?;
-        self.poll(2)?;
-        self.write(self.banks.phy_register(0x830a_5e8c), stage.fft[0])?;
-        self.write(self.banks.phy_register(0x830a_5e90), stage.fft[1])?;
-        self.bit(control, 2, true)?;
-        self.poll(1)
     }
 
     fn candidate(&mut self, index: u8) -> ResultOf<I, FineDelayCandidate> {
@@ -226,43 +209,6 @@ impl<I: EngineIo> Transaction<'_, I> {
         Ok(FineDelayCandidate::from_engine_words(words))
     }
 
-    fn pass(&mut self, history: &mut EngineHistory, mode: u8) -> ResultOf<I, (FineEstimate, u8)> {
-        let initial = self.initial_power()?;
-        let gain = self.read(self.banks.strength_ports()[1])?;
-        let mut search =
-            FineSearch::from_registers(mode, initial, gain).ok_or(EngineFault::Input)?;
-        let mut candidates = [FineDelayCandidate { delay: 0, power: 0 }; 16];
-        for stage in 0..16_u8 {
-            self.verify()?;
-            let mut residual = [0; 16];
-            residual[0] = history.residual.ok_or(EngineFault::Input)?;
-            self.start_stage(
-                StageConfig::new(0, stage, initial, residual).ok_or(EngineFault::Input)?,
-            )?;
-            let count = usize::from(stage) + 1;
-            for (index, candidate) in (0..=stage).zip(&mut candidates[..count]) {
-                *candidate = self.candidate(index)?;
-            }
-            // e0061de4 returns before writing the retained scratch at
-            // stage zero. The first subsequent stage uses old history.
-            if stage != 0 {
-                history.residual = Some(self.read(self.banks.residual_base())? & 0x7_ffff);
-            }
-            let result = search
-                .advance(
-                    &candidates[..count],
-                    history.residual.ok_or(EngineFault::Input)?,
-                )
-                .ok_or(EngineFault::Estimate)?;
-            self.reset()?;
-            self.bit(self.banks.stage_control(), 2, false)?;
-            if !result.continue_search {
-                return Ok((search.estimate().ok_or(EngineFault::Estimate)?, stage + 1));
-            }
-        }
-        Err(EngineFault::Estimate)
-    }
-
     fn preflight(&mut self) -> ResultOf<I, ()> {
         self.verify()?;
         if self.read(self.banks.availability())? & (1 << 27) == 0
@@ -276,12 +222,7 @@ impl<I: EngineIo> Transaction<'_, I> {
         Ok(())
     }
 
-    fn run(
-        &mut self,
-        preparation: Preparation,
-        input: EngineInput,
-        history: &mut EngineHistory,
-    ) -> ResultOf<I, EngineMeasurement> {
+    fn prepare(&mut self, preparation: Preparation) -> ResultOf<I, ()> {
         // e0061302 enables both logical banks before e006239c enables the
         // selected bank again and selects the fine receive mode.
         for logical in 0..2 {
@@ -293,29 +234,7 @@ impl<I: EngineIo> Transaction<'_, I> {
         }
         self.changes(&self.banks.enable(true))?;
         self.change(self.banks.receive_mode(3).ok_or(EngineFault::Input)?)?;
-        self.changes(&preparation.initial_writes())?;
-        let selector = self.banks.indexed_ports()[0];
-        for coefficient in preparation.coefficients().ok_or(EngineFault::Input)? {
-            self.write(selector, coefficient.selector_word())?;
-            self.pulse_selector(true)?;
-            self.pulse_selector(false)?;
-        }
-        let mut passes = [FineEstimate::ZERO; 9];
-        let mut stages = 0_u16;
-        for index in 0..preparation.pass_count() {
-            self.verify()?;
-            self.changes(&preparation.pass_writes(index).ok_or(EngineFault::Input)?)?;
-            let (estimate, count) = self.pass(history, input.mode)?;
-            passes[usize::from(index)] = estimate;
-            stages += u16::from(count);
-        }
-        let passes = &passes[..usize::from(preparation.pass_count())];
-        Ok(EngineMeasurement {
-            estimate: FineEstimate::average_passes(input.paths, passes)
-                .ok_or(EngineFault::Estimate)?,
-            passes: preparation.pass_count(),
-            stages,
-        })
+        self.changes(&preparation.initial_writes())
     }
 
     fn finish(&mut self, abort: bool) -> ResultOf<I, ()> {
@@ -350,72 +269,422 @@ impl<I: EngineIo> Transaction<'_, I> {
     }
 }
 
-/// Execute the original ordinary fine measurement under a live latch owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Prepare,
+    Coefficient,
+    CoefficientSet,
+    CoefficientClear,
+    Pass,
+    InitialPower,
+    StageSelect,
+    StageState,
+    StageTrigger,
+    Candidate,
+    StageFinish,
+    Finish,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Wait {
+    remaining: u32,
+    interval: u32,
+}
+
+/// Progress of an exclusive measurement transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EngineProgress {
+    /// More bounded work is necessary; the same latch remains owned.
+    Pending,
+    /// All original measurement and cleanup operations completed.
+    Complete(EngineMeasurement),
+}
+
+/// Resumable TOAE execution across short MMIO batches.
 ///
-/// The current target's CPU path uses logical/physical zero and algorithm
-/// zero; the ROM reset dispatch for logical one is unresolved. Pure plans
-/// remain available for other original table domains. The poll budget is a
-/// total bound in addition to the per-operation limit.
+/// One work unit is a single status poll, one coefficient operation,
+/// one candidate read, or one small fixed-size preparation/cleanup group.
+/// The caller may restore PCI remaps and release host CPU exclusion between
+/// batches, but must retain the exact PHY/report owner throughout.
 ///
-/// Successful cleanup follows e0060a72 but deliberately leaves the RMAC
-/// acknowledgement to the caller, which must correlate the output with
-/// the report before releasing it. Coefficients and configuration data
-/// remain in the engine, as in the original teardown.
+/// A dropped pending transaction requires platform recovery; its history
+/// cannot be reused. Call cancel while the original owner is still live.
+#[must_use = "drive to completion or explicitly cancel before releasing the PHY"]
+#[derive(Debug)]
+pub struct EngineTransaction {
+    owner: EngineOwner,
+    preparation: Preparation,
+    input: EngineInput,
+    history: EngineHistory,
+    phase: Phase,
+    wait: Option<Wait>,
+    polls: u32,
+    coefficients: CoefficientUpload,
+    pass: u8,
+    stage: u8,
+    candidate: u8,
+    initial: u32,
+    search: Option<FineSearch>,
+    candidates: [FineDelayCandidate; 16],
+    passes: [FineEstimate; 9],
+    stages: u16,
+    modified: bool,
+}
+
+impl EngineTransaction {
+    /// Construct a transaction without touching hardware. The ordinary
+    /// target path admits logical/physical zero and mode zero; the ROM
+    /// reset dispatch for logical one is unresolved.
+    ///
+    /// # Errors
+    /// Unsupported input or invalid/foreign residual history.
+    pub fn new(
+        owner: EngineOwner,
+        input: EngineInput,
+        mut history: EngineHistory,
+        poll_budget: u32,
+    ) -> Result<Self, EngineHistory> {
+        if owner.epoch != history.epoch {
+            history.residual = None;
+            return Err(history);
+        }
+        let Some(preparation) = Preparation::new(input) else {
+            return Err(history);
+        };
+        let Some(coefficients) = preparation.coefficients() else {
+            return Err(history);
+        };
+        if input.banks.logical() != 0
+            || input.banks.physical() != 0
+            || input.mode != 0
+            || history.residual.is_none()
+            || poll_budget == 0
+        {
+            return Err(history);
+        }
+        Ok(Self {
+            owner,
+            preparation,
+            input,
+            history,
+            phase: Phase::Prepare,
+            wait: None,
+            polls: poll_budget,
+            coefficients,
+            pass: 0,
+            stage: 0,
+            candidate: 0,
+            initial: 0,
+            search: None,
+            candidates: [FineDelayCandidate { delay: 0, power: 0 }; 16],
+            passes: [FineEstimate::ZERO; 9],
+            stages: 0,
+            modified: false,
+        })
+    }
+
+    const fn wait(&mut self, interval: u32, next: Phase) {
+        self.wait = Some(Wait {
+            remaining: MAX_OPERATION_POLLS,
+            interval,
+        });
+        self.phase = next;
+    }
+
+    fn step<I: EngineIo>(&mut self, tx: &mut Transaction<'_, I>) -> ResultOf<I, ()> {
+        if let Some(wait) = &mut self.wait {
+            self.polls = self.polls.checked_sub(1).ok_or(EngineFault::Timeout)?;
+            wait.remaining = wait.remaining.checked_sub(1).ok_or(EngineFault::Timeout)?;
+            let busy = tx.read(Banks::BUSY_STATUS)? & BUSY_MASK != 0;
+            tx.io.delay_us(wait.interval);
+            if !busy {
+                self.wait = None;
+            } else if wait.remaining == 0 {
+                return Err(EngineFault::Timeout);
+            }
+            return Ok(());
+        }
+        let selector = tx.banks.indexed_ports()[0];
+        let control = tx.banks.stage_control();
+        match self.phase {
+            Phase::Prepare => {
+                tx.preflight()?;
+                // Even a failed first write may have reached hardware.
+                self.modified = true;
+                tx.prepare(self.preparation)?;
+                self.phase = Phase::Coefficient;
+            }
+            Phase::Coefficient => {
+                if let Some(coefficient) = self.coefficients.next() {
+                    tx.write(selector, coefficient.selector_word())?;
+                    self.phase = Phase::CoefficientSet;
+                } else {
+                    self.phase = Phase::Pass;
+                }
+            }
+            Phase::CoefficientSet => {
+                tx.bit(selector, 1, true)?;
+                self.wait(2, Phase::CoefficientClear);
+            }
+            Phase::CoefficientClear => {
+                tx.bit(selector, 1, false)?;
+                self.wait(2, Phase::Coefficient);
+            }
+            Phase::Pass => {
+                tx.changes(
+                    &self
+                        .preparation
+                        .pass_writes(self.pass)
+                        .ok_or(EngineFault::Input)?,
+                )?;
+                tx.bit(control, 1, true)?;
+                self.wait(2, Phase::InitialPower);
+            }
+            Phase::InitialPower => {
+                self.initial = tx.read(tx.banks.strength_ports()[0])? & 0x3fff_ffff;
+                tx.reset()?;
+                tx.bit(control, 1, false)?;
+                let gain = tx.read(tx.banks.strength_ports()[1])?;
+                self.search = Some(
+                    FineSearch::from_registers(self.input.mode, self.initial, gain)
+                        .ok_or(EngineFault::Input)?,
+                );
+                self.stage = 0;
+                self.phase = Phase::StageSelect;
+            }
+            Phase::StageSelect => {
+                tx.bit(selector, 1, true)?;
+                self.wait(2, Phase::StageState);
+            }
+            Phase::StageState => {
+                let previous = tx.read(control)?;
+                tx.write(control, self.stage_config()?.state_word(previous))?;
+                self.wait(2, Phase::StageTrigger);
+            }
+            Phase::StageTrigger => {
+                let config = self.stage_config()?;
+                tx.write(tx.banks.phy_register(0x830a_5e8c), config.fft[0])?;
+                tx.write(tx.banks.phy_register(0x830a_5e90), config.fft[1])?;
+                tx.bit(control, 2, true)?;
+                self.candidate = 0;
+                self.wait(1, Phase::Candidate);
+            }
+            Phase::Candidate => {
+                self.candidates[usize::from(self.candidate)] = tx.candidate(self.candidate)?;
+                if self.candidate == self.stage {
+                    self.phase = Phase::StageFinish;
+                } else {
+                    self.candidate += 1;
+                }
+            }
+            Phase::StageFinish => self.finish_stage(tx)?,
+            Phase::Finish | Phase::Done => return Err(EngineFault::Terminated),
+        }
+        Ok(())
+    }
+
+    fn finish_stage<I: EngineIo>(&mut self, tx: &mut Transaction<'_, I>) -> ResultOf<I, ()> {
+        // e0061de4 returns before writing retained scratch at stage zero.
+        if self.stage != 0 {
+            self.history.residual = Some(tx.read(tx.banks.residual_base())? & 0x7_ffff);
+        }
+        let count = usize::from(self.stage) + 1;
+        let search = self.search.as_mut().ok_or(EngineFault::Estimate)?;
+        let result = search
+            .advance(
+                &self.candidates[..count],
+                self.history.residual.ok_or(EngineFault::Input)?,
+            )
+            .ok_or(EngineFault::Estimate)?;
+        tx.reset()?;
+        tx.bit(tx.banks.stage_control(), 2, false)?;
+        self.stages += 1;
+        if result.continue_search {
+            self.stage += 1;
+            self.phase = Phase::StageSelect;
+        } else {
+            self.passes[usize::from(self.pass)] = search.estimate().ok_or(EngineFault::Estimate)?;
+            self.pass += 1;
+            self.phase = if self.pass == self.preparation.pass_count() {
+                Phase::Finish
+            } else {
+                Phase::Pass
+            };
+        }
+        Ok(())
+    }
+
+    fn stage_config<E>(&self) -> Result<StageConfig, EngineFault<E>> {
+        let mut residual = [0; 16];
+        residual[0] = self.history.residual.ok_or(EngineFault::Input)?;
+        StageConfig::new(0, self.stage, self.initial, residual).ok_or(EngineFault::Input)
+    }
+
+    fn interrupt<I: EngineIo>(
+        &mut self,
+        tx: &mut Transaction<'_, I>,
+        cause: EngineFault<I::Error>,
+    ) -> EngineFailure<I::Error> {
+        self.phase = Phase::Done;
+        let lost = matches!(
+            &cause,
+            EngineFault::Ownership(_) | EngineFault::EpochChanged | EngineFault::ReportChanged
+        );
+        if !self.modified {
+            if lost || matches!(&cause, EngineFault::Io(_)) {
+                self.history.residual = None;
+            }
+            return EngineFailure::Rejected(cause);
+        }
+        let cleanup = tx.finish(true);
+        if lost || cleanup.is_err() {
+            self.history.residual = None;
+        }
+        EngineFailure::Interrupted { cause, cleanup }
+    }
+
+    /// Advance a bounded number of work units. Every call revalidates the
+    /// exact report identity before any access, including during a wait.
+    /// No complete coefficient upload or long busy-poll loop runs in one
+    /// indivisible unit. The IO backend also guards ownership on accesses.
+    ///
+    /// # Errors
+    /// Rejected input, lost owner, access failure, timeout or failed cleanup.
+    pub fn advance<I: EngineIo>(
+        &mut self,
+        io: &mut I,
+        units: NonZeroU32,
+    ) -> Result<EngineProgress, EngineFailure<I::Error>> {
+        if self.phase == Phase::Done {
+            return Err(EngineFailure::Rejected(EngineFault::Terminated));
+        }
+        let mut tx = Transaction {
+            io,
+            banks: self.input.banks,
+            owner: self.owner,
+        };
+        if let Err(cause) = tx.verify() {
+            return Err(self.interrupt(&mut tx, cause));
+        }
+        for _ in 0..units.get() {
+            if self.phase == Phase::Finish {
+                let estimate = FineEstimate::average_passes(
+                    self.input.paths,
+                    &self.passes[..usize::from(self.pass)],
+                )
+                .ok_or(EngineFault::Estimate);
+                let estimate = match estimate {
+                    Ok(value) => value,
+                    Err(cause) => return Err(self.interrupt(&mut tx, cause)),
+                };
+                self.phase = Phase::Done;
+                if let Err(error) = tx.finish(false) {
+                    self.history.residual = None;
+                    return Err(EngineFailure::Cleanup(error));
+                }
+                return Ok(EngineProgress::Complete(EngineMeasurement {
+                    estimate,
+                    passes: self.pass,
+                    stages: self.stages,
+                }));
+            }
+            if let Err(cause) = self.step(&mut tx) {
+                return Err(self.interrupt(&mut tx, cause));
+            }
+        }
+        if let Err(cause) = tx.verify() {
+            return Err(self.interrupt(&mut tx, cause));
+        }
+        Ok(EngineProgress::Pending)
+    }
+
+    /// Abort a pending transaction. The exact owner must still exist;
+    /// never write cleanup to a different latch or boot.
+    ///
+    /// # Errors
+    /// Ownership or register cleanup failed, requiring device recovery.
+    pub fn cancel<I: EngineIo>(&mut self, io: &mut I) -> Result<(), EngineFault<I::Error>> {
+        if self.phase == Phase::Done {
+            return Err(EngineFault::Terminated);
+        }
+        self.phase = Phase::Done;
+        let mut tx = Transaction {
+            io,
+            banks: self.input.banks,
+            owner: self.owner,
+        };
+        let result = if self.modified {
+            tx.finish(true)
+        } else {
+            tx.verify()
+        };
+        if result.is_err() {
+            self.history.residual = None;
+        }
+        result
+    }
+
+    /// Recover residual history after a terminal result or cancellation.
+    /// Pending destruction invalidates history; hardware recovery is required.
+    #[must_use = "retain the history only for the same boot epoch"]
+    pub fn into_history(mut self) -> EngineHistory {
+        if self.phase != Phase::Done {
+            self.history.residual = None;
+        }
+        self.history
+    }
+}
+
+/// Execute the ordinary estimator with continuous exclusive access.
+///
+/// Platforms needing to release CPU exclusion/remap access between batches
+/// use `EngineTransaction` directly. Neither API acknowledges the RX latch.
 ///
 /// # Errors
 /// Invalid input or ownership, register failure, timeout, invalid estimate,
-/// or failed cleanup. A cleanup failure requires device recovery; history
-/// is invalidated and no valid measurement is returned.
+/// or failed cleanup.
 pub fn measure<I: EngineIo>(
     io: &mut I,
     input: EngineInput,
     history: &mut EngineHistory,
     poll_budget: u32,
 ) -> Result<EngineMeasurement, EngineFailure<I::Error>> {
-    let rejected = || EngineFailure::Rejected(EngineFault::Input);
-    let preparation = Preparation::new(input).ok_or_else(rejected)?;
-    if input.banks.logical() != 0
-        || input.banks.physical() != 0
-        || input.mode != 0
-        || history.residual.is_none()
-        || poll_budget == 0
-    {
-        return Err(rejected());
+    if history.residual.is_none() {
+        return Err(EngineFailure::Rejected(EngineFault::Input));
     }
-    let mut transaction = Transaction {
-        io,
-        banks: input.banks,
-        epoch: history.epoch,
-        polls: poll_budget,
-    };
-    if let Err(error) = transaction.preflight() {
-        if matches!(
-            &error,
-            EngineFault::Ownership(_) | EngineFault::Io(_) | EngineFault::EpochChanged
-        ) {
+    let owner = match io.verify_owner() {
+        Ok(owner) => owner,
+        Err(error) => {
             history.residual = None;
+            return Err(EngineFailure::Rejected(EngineFault::Ownership(error)));
         }
-        return Err(EngineFailure::Rejected(error));
+    };
+    if owner.epoch != history.epoch {
+        history.residual = None;
+        return Err(EngineFailure::Rejected(EngineFault::EpochChanged));
     }
-    match transaction.run(preparation, input, history) {
-        Ok(measurement) => match transaction.finish(false) {
-            Ok(()) => Ok(measurement),
-            Err(error) => {
-                history.residual = None;
-                Err(EngineFailure::Cleanup(error))
-            }
+    let old = core::mem::replace(
+        history,
+        EngineHistory {
+            epoch: owner.epoch,
+            residual: None,
         },
-        Err(cause) => {
-            let cleanup = transaction.finish(true);
-            if cleanup.is_err()
-                || matches!(
-                    &cause,
-                    EngineFault::Ownership(_) | EngineFault::EpochChanged
-                )
-            {
-                history.residual = None;
-            }
-            Err(EngineFailure::Interrupted { cause, cleanup })
+    );
+    let mut transaction = match EngineTransaction::new(owner, input, old, poll_budget) {
+        Ok(tx) => tx,
+        Err(old) => {
+            *history = old;
+            return Err(EngineFailure::Rejected(EngineFault::Input));
         }
-    }
+    };
+    let result = loop {
+        match transaction.advance(io, NonZeroU32::MIN) {
+            Ok(EngineProgress::Pending) => {}
+            Ok(EngineProgress::Complete(result)) => break Ok(result),
+            Err(error) => break Err(error),
+        }
+    };
+    *history = transaction.into_history();
+    result
 }
