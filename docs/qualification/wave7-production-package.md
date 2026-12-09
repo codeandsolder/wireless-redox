@@ -741,3 +741,54 @@ signature verified and all 17 expanded runtime cases passed on the
 extracted ARM64 binaries and target musl/libgcc/libubox. No physical
 factory reset or flash write. See OpenWrt
 scripts/wave7/persistent-installation-state.md.
+
+## Same-slot upgrade configuration and installation state (2026-12-09)
+
+The existing Wave7 stage2 ignored UPGRADE_BACKUP and retained the entire
+UBI1 upper/work even for sysupgrade -n. This could shadow a new native
+image's immutable modules, APK database and separate-wiphy defaults.
+The independent OpenWrt correction in
+[#54](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/54)
+implements ordinary OpenWrt backup semantics without reformatting UBI1.
+Before UBI0 writes, stage2 checks the actual named detached UBI1 root,
+mounts it once, validates and stages the requested backup (or removes
+the old backup for -n), synchronizes it, commits the existing fstools
+pending state, synchronizes, removes old upper/work, synchronizes and
+unmounts. No change to persistent/ or UBI layout. Pending recovery
+retains the backup and installation state, and fopivot moves only the
+backup to the new upperdir. Invalid backup, wrong/ambiguous/read-only
+mount, failed I/O or unmount prevents proceeding to UBI0 writes.
+The commit point is the durable pending marker: interrupted image
+writes may still result in configuration reset/restore, but installation
+history is retained. The currently deployed older updater must first
+be replaced by a corrected stock release or an explicitly qualified
+transition must prepare its old overlay; a new target image alone
+does not change the running stage2. Do not retain grouped wireless
+config when transitioning to separate wiphys.
+
+The actual physical read-only stock lease found UBI1 4472 KiB filesystem,
+4164 KiB available, .fs_state=2, nine upper/etc files, no upper lib,
+usr, sbin or bin files. No device writes or private config contents
+recorded. The actual retained stock image's ARM64 BusyBox 1.38.0 ash
+and applets under QEMU passed all 14 upgrade-preparation cases (also
+passed host bash). Tests use actual mountinfo parser, backup tar,
+file operations and synchronization; only mount/unmount and injected
+failure boundaries are substituted.
+
+The real fstools r4 pending-recovery test reproduced execution of
+stale upper/sbin/block extroot before cleanup. The corrected r5
+explicit named local volume policy prevents both ROM and overlay
+extroot from superseding the selected volume. Default unnamed extroot
+still executes its original program. Actual ARM64 factoryreset,
+mount_root, libfstools.so targets linked using managed cache; all 22
+expanded runtime cases passed. Actual mount_root pending recovery
+and fopivot restore handoff checked both keep and discard modes:
+old upper/work absent, new upper/work created, exact backup only
+when requested and journal/raw-volume sentinel unchanged.
+No physical flash or pivot was attempted. #377 notified of orderly
+drain and conservative crash recovery requirements.
+
+The 19 previously unresolved native datapath ABI imports have since
+been separated from legacy diagnostic code by #395, published at
+32e8231d37f1f70fd417f8b9cebf264ff205729b. The #355 owner must include
+probe_helper.o in the production Kbuild and finish its concrete entry.
