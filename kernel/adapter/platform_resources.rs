@@ -453,6 +453,21 @@ impl Owner {
         })
     }
 
+    /// Return the original resource owner to private destruction.
+    /// # Safety
+    /// Firmware ingress never opened, no boot was attempted and the original
+    /// preboot callbacks have joined. The caller retains the group until
+    /// every member has completed this rollback.
+    pub(super) unsafe fn cancel_unbooted(&self) -> Result {
+        self.with(|armed| {
+            if armed.1 == Retention::Released || armed.0.memory.is_some() {
+                return Err(EBUSY);
+            }
+            armed.1 = Retention::Private;
+            Ok(())
+        })
+    }
+
     pub(super) fn exposed(&self) -> Result {
         self.with(|armed| armed.require_exposed())
     }

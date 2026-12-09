@@ -8,6 +8,7 @@ use crate::{
     ce_hw::Chip,
     platform_lifecycle::{Inventory, MAX_DEVICES},
     qmi_group::Member,
+    radio_profile::Wave7Rf,
     transport::BootIdentity,
 };
 
@@ -134,12 +135,40 @@ impl Topology {
 pub struct Binding {
     /// Node from this physical topology.
     pub node: NodeId,
-    /// Chip established by the platform resource owner.
-    pub chip: Chip,
+    /// Physical RF path established by the original platform owner.
+    pub rf: Wave7Rf,
     /// Exact fresh physical boot allocated by the binding owner.
     pub boot: BootIdentity,
     /// MLO feature from the actual selected image, if present.
     pub firmware_mlo: Option<bool>,
+}
+
+impl Binding {
+    /// Host advertisement for the original bound Wave7 radio.
+    ///
+    /// Pinned backports 7.2 `wifi7/hw.c` and `OpenWrt` patch 701 select
+    /// QDSS configuration-missing for IPQ5332, and the actual root DT
+    /// model for QCN6432. Neither uses the internal sleep clock.
+    /// Memory mode and completed calibration remain platform-owned.
+    #[must_use]
+    pub fn host_settings(
+        self,
+        memory_mode: u8,
+        calibration_done: u8,
+        model: Option<&[u8]>,
+    ) -> crate::firmware_boot::HostSettings<'_> {
+        let (features, platform_name) = match self.rf.chip() {
+            Chip::Ipq5332 => (NonZeroU64::new(1 << 3), None),
+            Chip::Qcn6432 => (None, model.map(|name| &name[..name.len().min(64)])),
+        };
+        crate::firmware_boot::HostSettings {
+            memory_mode,
+            calibration_done,
+            internal_sleep_clock: false,
+            features,
+            platform_name,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -194,7 +223,7 @@ impl<T> Assembly<T> {
     /// or missing original owner.
     pub fn admit(&mut self, binding: Binding, input: &mut Option<T>) -> Result<(), Error> {
         let slot = self.topology.slot(binding.node).ok_or(Error::Foreign)?;
-        if self.topology.ordered[slot].is_none_or(|node| node.chip != binding.chip) {
+        if self.topology.ordered[slot].is_none_or(|node| node.chip != binding.rf.chip()) {
             return Err(Error::Foreign);
         }
         if self.members[slot].is_some()
@@ -242,7 +271,7 @@ impl<T> Assembly<T> {
             let index = u8::try_from(i).map_err(|_| Error::Count)?;
             // Wave 7 patch 714: one default PHY, max_mlo_peer = 256
             // on both IPQ5332 and QCN6432. Patch 105 uses WSI device ID.
-            let radios = NonZeroU8::new(binding.chip.wmi_endpoints()).ok_or(Error::Foreign)?;
+            let radios = NonZeroU8::new(binding.rf.chip().wmi_endpoints()).ok_or(Error::Foreign)?;
             boots[i] = Some(binding.boot);
             members[i] = Some(Member {
                 boot: binding.boot,
@@ -348,7 +377,7 @@ impl Bindings {
             return Err(Error::Closed);
         }
         let slot = self.topology.slot(binding.node).ok_or(Error::Foreign)?;
-        if self.topology.ordered[slot].is_none_or(|node| node.chip != binding.chip) {
+        if self.topology.ordered[slot].is_none_or(|node| node.chip != binding.rf.chip()) {
             return Err(Error::Foreign);
         }
         if self.slots[slot].is_some()

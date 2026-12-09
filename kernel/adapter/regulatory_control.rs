@@ -7,16 +7,21 @@ use wireless_ath12k::{
     htc_ingress,
     monitor_channel::Request,
     monitor_control::Tuning,
-    radio_profile::{self, BandProfile},
+    radio_profile::{self, BandProfile, BootBands},
     regulatory::{self, CountryState, HostRevision, Program},
-    regulatory_policy::{Environment, Policy, SixGhz},
+    regulatory_policy::{Environment, Policy, SixGhz, native::Candidate as NativeScan},
     transport::{self, ControlTicket, RetirementError},
     wmi_regulatory::{
-        ChannelList, Country, MAX_SCAN_BYTES, Modulation, PowerClass as FirmwarePowerClass,
+        self, ChannelList, Country, MAX_SCAN_BYTES, Modulation, PowerClass as FirmwarePowerClass,
         ScanChannel,
     },
 };
-use wireless_ieee80211::channel::Band;
+use wireless_cfg80211::{
+    dispatch::replies::{RegDevice, RegDomain, RegRule, RegScope},
+    inventory::WiphyId,
+    regulatory as rf,
+};
+use wireless_ieee80211::channel::{Band, Channel};
 
 use super::{hif_start::Runtime, htc, monitor_control::now_ms, wiphy};
 
@@ -40,10 +45,79 @@ pub(crate) struct Candidate {
     pub initiating: bool,
 }
 
+enum HostChannels {
+    Legacy(Channels),
+    Native {
+        radio: transport::Radio,
+        candidates: KVVec<NativeScan>,
+    },
+}
+
+impl HostChannels {
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Legacy(rows) => rows.0.len(),
+            Self::Native { candidates, .. } => candidates.len(),
+        }
+    }
+
+    fn radio(&self) -> Option<transport::Radio> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::Native { radio, .. } => Some(*radio),
+        }
+    }
+
+    fn project(
+        &self,
+        event: wmi_regulatory::Event<'_>,
+        policy: Policy,
+        upper_5g: bool,
+        output: &mut KVVec<ScanChannel>,
+    ) -> Result {
+        let eligible = |channel: Channel| {
+            channel.frequency_khz().is_some_and(|khz| {
+                radio_profile::permits_region(
+                    channel.band,
+                    upper_5g,
+                    khz / 1000,
+                    20,
+                    event.linux_dfs_region(),
+                )
+            })
+        };
+        match self {
+            Self::Legacy(rows) => {
+                for &channel in rows.as_ref() {
+                    if eligible(channel.channel)
+                        && let Some(row) = policy.restrict_scan(event, channel)
+                    {
+                        output.push(row, GFP_ATOMIC)?;
+                    }
+                }
+            }
+            Self::Native { candidates, .. } => {
+                for group in candidates
+                    .as_slice()
+                    .chunk_by(|a, b| a.channel() == b.channel())
+                {
+                    if eligible(group[0].channel())
+                        && let Some(row) = NativeScan::project(group, event)
+                    {
+                        output.push(row, GFP_ATOMIC)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Input {
     country: Option<Country>,
     policy: Policy,
-    channels: Channels,
+    channels: HostChannels,
+    expires_ms: Option<u64>,
 }
 
 fn modulation(profile: &BandProfile, flags: u32) -> Modulation {
@@ -111,7 +185,6 @@ impl Input {
             };
             if flags & ((1 << 0) | (1 << 11)) != 0
                 || !profile.permits_region(row.channel.frequency / 1000, 20, change.dfs_region)
-                || (environment == Environment::Outdoor && flags & (1 << 9) != 0)
             {
                 continue;
             }
@@ -155,8 +228,47 @@ impl Input {
                 environment,
                 ..Policy::MONITOR
             },
-            channels: Channels(channels),
+            channels: HostChannels::Legacy(Channels(channels)),
+            expires_ms: None,
         })
+    }
+    /// Native host/board input for the exact acknowledged radio. Retain
+    /// the waveform-specific ceilings until the firmware has accepted
+    /// the requested country and supplied its original rules.
+    pub(crate) fn native(
+        bands: &BootBands,
+        host: rf::HostScanPolicy<'_>,
+        country: Option<Country>,
+        policy: Policy,
+        expires_ms: u64,
+        mut power: impl FnMut(Channel, Modulation) -> Option<rf::PowerEvidence>,
+    ) -> Result<Self> {
+        let count = bands
+            .bands()
+            .map(|band| band.channels().count())
+            .sum::<usize>();
+        let mut candidates = KVVec::with_capacity(count.saturating_mul(5), GFP_KERNEL)?;
+        for band in bands.bands() {
+            for channel in band.channels() {
+                for candidate in NativeScan::for_channel(band, host, policy, channel, |mode| {
+                    power(channel, mode)
+                }) {
+                    candidates.push(candidate, GFP_KERNEL)?;
+                }
+            }
+        }
+        Ok(Self {
+            country,
+            policy,
+            expires_ms: Some(expires_ms),
+            channels: HostChannels::Native {
+                radio: bands.radio(),
+                candidates,
+            },
+        })
+    }
+    fn expired(&self, now: u64) -> bool {
+        self.expires_ms.is_some_and(|deadline| deadline <= now)
     }
 }
 
@@ -171,6 +283,84 @@ struct Mapped {
     packet: htc::Pending,
     country: bool,
     superseded: bool,
+}
+
+/// Materialized selected firmware rules for one complete scan program.
+///
+/// This is a source for the shared RF owner, not a second authority.
+/// Consumers must retain the matching program identity and revoke their
+/// grants when it ceases to be current.
+pub(crate) struct FirmwareDomain {
+    radio: transport::Radio,
+    ticket: ControlTicket,
+    revision: regulatory::Revision,
+    alpha2: [u8; 2],
+    dfs_region: rf::DfsRegion,
+    rules: KVVec<rf::Rule>,
+    report: KVVec<RegRule>,
+    channels: KVVec<ScanChannel>,
+}
+
+impl FirmwareDomain {
+    pub(crate) fn source(&self) -> rf::Source<'_> {
+        rf::Source::ordered(self.rules.as_slice())
+    }
+
+    pub(crate) fn radio(&self) -> transport::Radio {
+        self.radio
+    }
+
+    pub(crate) fn alpha2(&self) -> [u8; 2] {
+        self.alpha2
+    }
+
+    pub(crate) fn dfs_region(&self) -> rf::DfsRegion {
+        self.dfs_region
+    }
+
+    /// Discovery of the same selected firmware rule collection. Only the
+    /// original frontend may supply its wiphy, after checking domain_current
+    /// and installing this exact snapshot under its shared policy gate.
+    pub(crate) fn report(&self, wiphy: WiphyId) -> RegDomain<'_> {
+        RegDomain {
+            alpha2: self.alpha2,
+            dfs_region: self.dfs_region,
+            rules: self.report.as_slice(),
+            scope: RegScope::Private(RegDevice {
+                wiphy,
+                self_managed: true,
+            }),
+        }
+    }
+
+    pub(crate) fn channels(&self) -> &[ScanChannel] {
+        self.channels.as_slice()
+    }
+}
+
+// This is outside the ingress lock. Retain the original rule order and
+// selected class; never combine two unrelated 6 GHz power categories.
+#[inline(never)]
+fn domain_report(rules: &[rf::Rule]) -> Result<KVVec<RegRule>> {
+    let source = rf::Source::ordered(rules);
+    let mut report = KVVec::with_capacity(rules.len(), GFP_KERNEL)?;
+    for (index, rule) in rules.iter().enumerate() {
+        let class = [
+            rf::PowerClass::Legacy,
+            rf::PowerClass::Lpi,
+            rf::PowerClass::Vlp,
+            rf::PowerClass::Standard,
+        ]
+        .into_iter()
+        .find(|&class| rule.classes == rf::Classes::one(class))
+        .ok_or(EINVAL)?;
+        if let Some(row) = RegRule::from_source(source, index, class)
+            .map_err(|error| Error::from_errno(error.linux()))?
+        {
+            report.push(row, GFP_KERNEL)?;
+        }
+    }
+    Ok(report)
 }
 
 /// Own all unpublished mappings until cancellation or a real HIF fence.
@@ -215,6 +405,21 @@ impl Owner {
         runtime: &Runtime<'_, P>,
         input: Input,
     ) -> Result {
+        if let Some(expected) = input.channels.radio() {
+            let radio = runtime
+                .controller
+                .radio_ready()
+                .map_err(|_| EIO)?
+                .ok_or(ENODEV)?
+                .radio();
+            if radio != expected {
+                return Err(EINVAL);
+            }
+        }
+        if input.expired(now_ms()) {
+            self.revoke(runtime)?;
+            return Err(EINVAL);
+        }
         let host = runtime
             .controller
             .revoke_regulatory(input.country)
@@ -225,6 +430,13 @@ impl Owner {
             mapped.superseded = true;
         }
         Ok(())
+    }
+
+    /// The process worker must schedule this deadline even when no
+    /// country/scan-list command is outstanding. The common RF owner
+    /// independently expires and retires all original operation grants.
+    pub(crate) fn deadline(&self) -> Option<u64> {
+        self.input.as_ref().and_then(|(_, input)| input.expires_ms)
     }
 
     pub(super) fn outstanding(&self) -> bool {
@@ -326,6 +538,16 @@ impl Owner {
         &mut self,
         runtime: &Runtime<'_, P>,
     ) -> Result<Progress> {
+        if self
+            .input
+            .as_ref()
+            .is_some_and(|(_, input)| input.expired(now_ms()))
+        {
+            // Invalidate before any unpublished batch can reach CE.
+            // Retain the original mapped/awaiting command for cancellation
+            // or its matching terminal response.
+            self.revoke(runtime)?;
+        }
         if let Some(failed) = self.unmapped.take() {
             if let Err(failed) = runtime.controller.cancel_unmapped(failed.reservation) {
                 self.unmapped = Some(failed);
@@ -405,25 +627,15 @@ impl Owner {
             .map_err(|_| EIO)?
             .is_some_and(|caps| caps.services.contains(radio_profile::UPPER_5G_SERVICE));
         let policy = input.policy;
-        let mut channels = KVVec::with_capacity(input.channels.0.len(), GFP_KERNEL)?;
+        let mut channels = KVVec::with_capacity(input.channels.capacity(), GFP_KERNEL)?;
         let revision = runtime
             .controller
             .regulatory_rules(|rules| -> Result<_> {
                 let Some(rules) = rules else { return Ok(None) };
-                for &channel in input.channels.as_ref() {
-                    let mhz = channel.channel.frequency_khz().ok_or(EINVAL)? / 1000;
-                    if radio_profile::permits_region(
-                        channel.channel.band,
-                        upper_5g,
-                        mhz,
-                        20,
-                        rules.event.linux_dfs_region(),
-                    ) && let Some(channel) = policy.restrict_scan(rules.event, channel)
-                    {
-                        // Capacity was allocated before entering the IRQ-save lock.
-                        channels.push(channel, GFP_ATOMIC)?;
-                    }
-                }
+                // Capacity was allocated before entering the IRQ-save lock.
+                input
+                    .channels
+                    .project(rules.event, policy, upper_5g, &mut channels)?;
                 Ok(Some(rules.revision))
             })
             .map_err(|_| EIO)??;
@@ -451,6 +663,87 @@ impl Owner {
         }
     }
 
+    /// Materialize the exact completed program and its original firmware
+    /// rules. Allocate outside the ingress lock, then verify the program
+    /// again before copying the selected domain.
+    pub(crate) fn firmware_domain<P: htc::Protocol>(
+        &self,
+        runtime: &Runtime<'_, P>,
+    ) -> Result<Option<FirmwareDomain>> {
+        let (Some((_, input)), Some(program)) = (&self.input, &self.program) else {
+            return Ok(None);
+        };
+        if input.expired(now_ms()) {
+            return Ok(None);
+        }
+        let policy = input.policy;
+        let expected = runtime
+            .controller
+            .programmed_rules(program, |rules| {
+                rules.map(|rules| (rules.revision, policy.rules(rules.event).count()))
+            })
+            .map_err(|_| EIO)?;
+        let Some((revision, count)) = expected else {
+            return Ok(None);
+        };
+        let mut selected = KVVec::with_capacity(count, GFP_KERNEL)?;
+        let mut channels = KVVec::with_capacity(program.channels().len(), GFP_KERNEL)?;
+        for &channel in program.channels() {
+            channels.push(channel, GFP_KERNEL)?;
+        }
+        let metadata = runtime
+            .controller
+            .programmed_rules(program, |rules| -> Result<_> {
+                let Some(rules) = rules.filter(|rules| rules.revision == revision) else {
+                    return Ok(None);
+                };
+                for rule in policy.rules(rules.event) {
+                    selected.push(rule, GFP_ATOMIC)?;
+                }
+                let dfs_region = match rules.event.linux_dfs_region() {
+                    1 => rf::DfsRegion::Fcc,
+                    2 => rf::DfsRegion::Etsi,
+                    3 => rf::DfsRegion::Jp,
+                    _ => rf::DfsRegion::Unset,
+                };
+                Ok(Some((rules.event.alpha2(), dfs_region)))
+            })
+            .map_err(|_| EIO)??;
+        let Some((alpha2, dfs_region)) = metadata else {
+            return Ok(None);
+        };
+        Ok(Some(FirmwareDomain {
+            radio: program.radio(),
+            ticket: program.ticket(),
+            revision,
+            alpha2,
+            dfs_region,
+            report: domain_report(selected.as_slice())?,
+            rules: selected,
+            channels,
+        }))
+    }
+
+    /// Validate a snapshot before consuming it or retaining its grants.
+    pub(crate) fn domain_current<P: htc::Protocol>(
+        &self,
+        runtime: &Runtime<'_, P>,
+        domain: &FirmwareDomain,
+    ) -> Result<bool> {
+        let (Some((_, input)), Some(program)) = (&self.input, &self.program) else {
+            return Ok(false);
+        };
+        if input.expired(now_ms()) || program.ticket() != domain.ticket {
+            return Ok(false);
+        }
+        runtime
+            .controller
+            .programmed_rules(program, |rules| {
+                rules.is_some_and(|rules| rules.revision == domain.revision)
+            })
+            .map_err(|_| EIO)
+    }
+
     /// Prepare a scan using this owner's original committed regulatory program.
     /// A caller retains the mapped command through CE publication or cancellation.
     pub(super) fn prepare_scan_start<P: htc::Protocol>(
@@ -460,6 +753,13 @@ impl Owner {
         request: wireless_ath12k::scan::Request<'_>,
         scratch: &mut [u8],
     ) -> core::result::Result<htc::Pending, htc::PrepareError> {
+        if self
+            .input
+            .as_ref()
+            .is_none_or(|(_, input)| input.expired(now_ms()))
+        {
+            return Err(transport::Error::RegulatoryState(regulatory::Error::NotProgrammed).into());
+        }
         let program = self
             .program
             .as_ref()
@@ -481,6 +781,9 @@ impl Owner {
         let (Some((_, input)), Some(program)) = (&self.input, &self.program) else {
             return Ok(None);
         };
+        if input.expired(now_ms()) {
+            return Ok(None);
+        }
         if !runtime
             .controller
             .regulatory_programmed()

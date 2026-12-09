@@ -1,0 +1,206 @@
+# Wave7 production module
+
+## Physical RF ownership
+
+The immutable Acer Wave 7 RF selection belongs to the original platform
+binding, not the QMI board-data identity. The package's two device-tree
+profiles select opposite GPIO 49/50 values and matching calibration
+firmware. The IPQ5332 integrated radio is connected to 2.4 GHz; QCN6432
+board 0x53 is connected to 5 GHz, and board 0x91 is connected to 6 GHz.
+A missing or unknown QCN6432 selector fails platform preparation before
+the original UserPD is acquired. The bound device must be a platform
+device on the acer,wave7 machine. The C boundary only reads the exact
+single-cell DT property; native Rust owns the RF policy.
+
+Binding retains Wave7Rf, from which the chip and physical band are
+derived. Exact callback and assembly identities include that RF choice.
+The boot-scoped wiphy inventory intersects the connected band with the
+original firmware PHY capabilities; it cannot advertise the disconnected
+front end. The selected RF path does not confer regulatory admission.
+
+Pinned backports 7.2 (OpenWrt revision
+cddc97c3999149e28f42fe0a2f5ede28868d7506), ath12k/qmi.c and
+ath12k/core.c, use the correlated QMI target identity for board-data
+lookup and QMI transfer file ID. Do not substitute the DT selector for
+that identity. The OpenWrt native package verifies the matching physical
+firmware/calibration manifest separately.
+
+## Actual router evidence
+
+Read-only leased observation on 2026-12-08, stock ath12k, Linux 6.18.64,
+boot a0a58c7e-3367-47f1-b2ce-6817babc4ff1:
+- Root compatible: acer,wave7 qcom,ipq5332.
+- QCN6432 DT qcom,board_id: 00000091 (big-endian).
+- QCN6432 QMI board ID: 0xff; IPQ5332 QMI board ID: 0xffffffff.
+- Operating links: 2412 MHz / 20 MHz and 5975 MHz / 160 MHz.
+
+Both leases were released after read-only inspection. This is physical
+evidence of the board identity distinction, not native driver RF
+qualification.
+
+## Original group composition
+
+Binding owns the chip-specific host advertisement. IPQ5332 advertises
+QDSS configuration-missing; QCN6432 supplies the actual root DT model
+(up to 64 bytes). WLFW retains the real memory mode, and a fresh normal
+boot does not claim completed calibration or an internal sleep clock.
+
+The original platform group prepares private member owners before
+publication. BootControl routes asynchronous failures to the physical
+group coordinator; it does not join the notifying WLFW worker.
+Publications and GroupRecovery share the same group inventory and
+registration slots. The concrete fence and upper owners must establish
+producer drainage and hardware quiescence before retiring the group.
+
+Physical spectrum ranges use the shared IEEE 802.11 union of occupied
+20 MHz intervals, preserving gaps rather than advertising a continuous
+min/max envelope. Both hardware families use this shared helper.
+
+The production Kbuild excludes the legacy netdev helper and emits stack
+sizes for all five Rust objects. The production qualification script
+requires a clean committed source tree and checks the actual linked
+ARM64 module, native-only target configuration, OF aliases, imports,
+entry/exit symbols, ABI release and stack bounds. The exact qualified
+module bytes and receipts are retained for physical qualification.
+
+## Regulatory ownership
+
+The module retains the original signed regulatory database and verified
+world domain before native family registration. The database is verified
+against the pinned kernel trust anchors and parsed in native Rust; no
+unchecked substitute or guessed country is accepted. Global discovery
+and RF policy are distinct projections of the same original ordered
+rules. Radio capabilities are additionally restricted to the connected
+physical band and acknowledged firmware PHY, without widening the
+physical restrictions in the live report.
+
+Wave7's firmware-managed domain is not replaced by the global world
+domain. Per-radio policy preserves original regulatory rule alternatives,
+passive receive, and exact firmware-programmed scan geometry. Weather
+radar CAC is scoped to affected channels. A user country transition must
+notify the original per-radio owner and revoke obsolete admission before
+changing the global report. Persistent DFS primitives from #376 are now
+in the base; #377 must connect their actual storage and radar ownership
+to the production radio lifecycle.
+
+
+Read-only stock Wave7 evidence (2026-12-08, Linux 6.18.64, boot
+a0a58c7e-3367-47f1-b2ce-6817babc4ff1): the global PL DFS-ETSI
+domain contains seven rules, while self-managed phy#9 has eight.
+The global 5470–5725 MHz rule reports 26 dBm and 0 ms CAC; the
+firmware domain splits 5490–5590, 5590–5650, and 5650–5710 MHz,
+each at 30 dBm, with 600000 ms CAC only on the middle interval.
+The connected MLD remained on 2412 MHz / 20 MHz and 5975 MHz /
+160 MHz. These are stock report observations, not a native grant,
+a new firmware transaction, or evidence that arbitrary listed RF
+power is authorized. The lease was released with no configuration
+changes. Raw log SHA-256:
+e5b24d50a42937c2ce21569a555a25bf4f0d63439f0a24189bef33c3049bc096.
+
+The global control path must distinguish user, cell-base, and indoor
+regulatory hints, including socket-owned indoor hints without an alpha2.
+Cross-radio changes must route to the actual live frontends rather than
+only replacing a discovery snapshot. The reserved decoder/router owners
+were notified in #360 and #357 respectively.
+
+## Partial startup recovery
+
+Private preflight, retained preboot registrations, and irreversible
+firmware ingress are separate states. A failed retain or lookup keeps
+the exact original group until rollback. The QRTR lookup registers
+each original socket but its worker leaves datagrams queued; only
+successful activation after all members connect enables the firmware
+command path. Activation wakes every member before the first physical
+boot call, because one UserPD can start the shared root. A rejected
+activation leaves ingress unopened. An admitted activation is
+irreversible, even if cancellation prevents the first boot call.
+
+Preboot rollback closes the shared gate first, detaches and joins the
+original QRTR/HIF wake and remoteproc notifier registrations, verifies
+the children and shared root are offline, and reverts the retained
+platform resources to private destruction. A failed rollback retains
+the original group and may be retried. No Quiesced or GroupDrained
+receipt is issued by this path. It does not read powered DMA registers.
+After successful activation, recovery closes admission, joins all
+submission producers and native callbacks, halts powered DMA before
+firmware shutdown, establishes actual group isolation, and only then
+drains and releases resources.
+
+Eleven lifecycle tests exercise all startup failure and cancellation
+boundaries, retry at every preboot rollback operation, and the complete
+physical recovery path after activation. ARM64 instantiated adapter and
+production object compilation pass against Linux 6.18.64. Production
+object frames are within 2048 bytes. The instantiated adapter probe now
+emits stack-size metadata and exposes an existing 2208-byte RX admission
+frame in rx_skb::admit_packets; #357 owns that reserved source and has
+the exact measurement (issue comment 7515834403).
+
+## Checkpoint qualification
+
+Recovered regression suite: 306 passed, one pre-existing ignored fixture.
+Post-merge focused suite covering recovery, WSI, primary migration and
+regulatory/DFS integration: 190 passed. Strict affected Clippy passed,
+including the DFS store crate. The original UL OFDMA streaming
+revalidation fix keeps its previously reproduced 3152-byte ARM64 stack
+frame below the 2048-byte target bound. Native ARM64 object compilation
+against prepared Linux 6.18.64 succeeds: module 1968, ath12k 1952,
+mac80211 1744, cfg80211 1456, ieee80211 544 bytes maximum. Managed
+sccache and pinned nightly used.
+
+
+The preboot rollback checkpoint ce3619e was reconciled with native DFS
+requests and radar events (main 4c7deea). At merge 315d1bc all 152
+focused ath12k/cfg80211 tests passed, including lifecycle, firmware boot,
+WLFW, WMI regulation, dispatch, production, regulatory database, replies,
+policy and constraint tests.
+
+## Integration boundary
+
+The archived 933c924 shared PHY/wiphy report, verified regulatory
+database and per-radio policy changes have been reconciled with current
+main. The concrete module still requires the actual DMA fence (#354),
+upper AP/STA control (#356), and packet/completion ownership (#357).
+No dummy fence, unconnected upper or legacy fallback is permitted.
+The present checkpoint is object-qualified, not a linked or physically
+bound native module.
+
+
+The group retains executable module text until its physical owners have
+been successfully retired. Package teardown must explicitly unbind the
+devices before rmmod; a failed non-fallible unbind may leave the module
+pinned for recovery. #272 owns package integration and was notified.
+
+## Firmware-domain reporting and WLFW retirement
+
+The original acknowledged firmware scan program now materializes its
+selected source rules and the corresponding nl80211 regulatory reply
+together. The private domain carries the exact radio, control ticket,
+firmware revision, alpha2 and DFS region. It preserves rule ordering,
+explicit or resolved automatic bandwidth, antenna/EIRP units, signed
+PSD, and CAC duration. The frontend must validate domain_current and
+publish the original wiphy identity under the same policy gate. Disabled
+rows and restrictions not represented by the regulatory-rule ABI remain
+in actual channel policy; the report itself grants no RF admission.
+
+Closing WLFW now closes normal dispatch and joins both worker items and
+the QRTR/HIF wake callbacks without destroying the original socket.
+Retirement uses that same lane, socket, boot and service incarnation.
+If WLAN ON was already published, it first waits for the correlated
+original response using its unchanged deadline. It publishes only the
+single WLAN OFF transaction, accepts only the correlated response, and
+does not dispatch startup indications or extend deadlines. An unstarted
+member does not send ON or claim an OFF acknowledgment. Rejected,
+expired or uncertain publication cannot certify shutdown. The physical
+backend receives this original retirement owner during HaltPoweredDma;
+StopFirmware finishes the service only after the backend completes its
+powered operation. An OFF acknowledgment alone does not establish a DMA
+fence. The typed Off witness from #354 must be returned directly by the
+original lane when those changes are integrated.
+
+Qualification: 43 focused tests passed (WLFW, firmware boot, platform
+lifecycle, firmware regulatory and regulatory replies); strict affected
+Clippy passed. Native ARM64 module objects and the instantiated adapter
+probe plus QRTR helper compiled against Linux 6.18.64. All five production
+object frame maxima remain within 2048 bytes. Physical OFF, CE halt and
+group-isolation qualification require the actual #354 backend; this
+checkpoint is not a physically bound module.
