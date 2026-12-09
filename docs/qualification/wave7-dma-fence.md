@@ -1365,3 +1365,38 @@ TCL group entry 176 bytes, group callback 160, remoteproc with_group
 112, mapping prepare 96 and mapping verify 80. Build log and stack
 receipt retained beside physical group-tcl cycle. Temporary build
 trees removed.
+
+### Exact installed WBE1.4 root and user-PD identity (2026-12-09)
+
+Under a separate read-only Wave7 lease, boot
+a0a58c7e-3367-47f1-b2ce-6817babc4ff1 was bracketed around hashes of
+the firmware files named by the three running remoteprocs. All twelve
+root split files (b00..b09, b11, mdt) and the two user-PD full b02
+ELFs match Acer's vendor-radio/wbe1.4-01734 archive exactly.
+Root mdt SHA256 368b3a1bd7b4a9977dd8b82e8d26a3885688afa535d6d31650ad077f5da5c3f1;
+PD1 e6393d201ab084f11bb891efe558e6431d50bdc259b9e8c1b22e54323c0f1f3c;
+PD2 5048f644f4c8a7aae0ff24ab362ceb86ede2cd9fd12a813cb6ebbbb4540d0fd1.
+The root is not the earlier stock067 root. Receipt
+wave7-fence-354-20261209-installed-firmware/live.txt SHA256
+11c8d2b4859a85e6b0f5cbfd12392b829ff17749f6668c99d63709f433eb2b0a;
+archive.txt and root-disassembly.txt accompany it. No configuration
+or register writes, lease released.
+
+Reassembled PT_LOAD file ranges from the exact split files (each
+size checked against original MDT, entry translated to virtual).
+Analysis-only ELF SHA256
+f37fd67532cd5fa9af942bbe237d234815502b6d4d85a8b5f2d1569a8d548a22.
+The WCSS dispatcher c0025b38 uses the actual ten-entry table at
+c009103c: methods 0x105 -> c0025d58 -> c0026080 -> c0025f40
+and 0x106 -> c0025d64 -> c002624c. The latter is a single
+jumpr r31; dispatcher returns zero. The former asserts bridge
+request zero, polls both acknowledgements zero, performs the
+MPM/reset sequence, then sets both requests to one at c002606c
+and reinitializes clocks and WCSS. It is not held isolation.
+The deployed root also has the checked SMP2P shutdown path:
+c000c448 -> c0024d24, with service 10 command 3 at c0024d98,
+12-byte payload and 3000000 timeout, calls c002520c and returns
+transport or response status. No independent interconnect drain
+found in this path. These exact-root findings supersede the
+address-specific stock067 analysis above; its conclusions about
+reset/re-enable and the no-op method remain corroborated.
