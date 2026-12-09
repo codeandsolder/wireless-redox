@@ -17,7 +17,7 @@ use wireless_cfg80211::{
     runtime::production::{EventPhase, EventWork},
     scan::Ticket,
 };
-use wireless_ieee80211::channel::{Band, Channel};
+use wireless_ieee80211::channel::Channel;
 use wireless_mt7925::{offchannel, scan::retirement::Layout};
 
 use super::{DResult, Device, Wake, scan::ScanState};
@@ -114,9 +114,7 @@ fn kernel_error(error: DError) -> Error {
 }
 
 fn channel(frequency: u32) -> DResult<Channel> {
-    [Band::Ghz2, Band::Ghz5, Band::Ghz6]
-        .into_iter()
-        .find_map(|band| Channel::from_frequency_khz(band, frequency))
+    wireless_mt7925::regulatory::primary_from_frequency_khz(frequency)
         .ok_or(DError::INVALID)
 }
 
