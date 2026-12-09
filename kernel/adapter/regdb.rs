@@ -4,14 +4,18 @@
 //! Load and prepare outside Core. Install domain snapshots only through
 //! the original global regulatory owner and its radio revocation gate.
 
-use core::num::NonZeroU32;
-use kernel::prelude::*;
+use core::num::{NonZeroU32, NonZeroU64};
+use kernel::{prelude::*, sync::Arc};
 use wireless_cfg80211::{
-    dispatch::replies::{RegBandwidth, RegDomain, RegRule, RegScope},
+    dispatch::{
+        self,
+        replies::{RegBandwidth, RegDomain, RegRule, RegScope},
+    },
     regulatory::{
         DfsRegion, Rule, Source,
         regdb::{self, Record},
     },
+    runtime::regulatory::{self, CountryDomain},
 };
 
 use super::firmware_blob::Firmware;
@@ -136,4 +140,53 @@ fn report_rule(records: &[Record], index: usize, record: Record) -> Result<RegRu
         cac_ms: record.cac_ms,
         psd_dbm_mhz: None,
     })
+}
+
+/// Clones retain the original authenticated database, never reload an
+/// uncorrelated country file during an out-of-lock country lookup.
+#[derive(Clone)]
+pub(crate) struct Loader(Arc<Verified>);
+
+/// Retain the exact selected rule storage for all affected radio owners.
+#[derive(Clone)]
+pub(crate) struct Snapshot(Arc<Domain>);
+
+impl CountryDomain for Snapshot {
+    fn alpha2(&self) -> [u8; 2] {
+        self.0.alpha2
+    }
+
+    fn report(&self, scope: RegScope) -> RegDomain<'_> {
+        self.0.report(scope)
+    }
+}
+
+impl Snapshot {
+    pub(crate) fn domain(&self) -> &Domain {
+        &self.0
+    }
+}
+
+impl regulatory::Loader for Loader {
+    type Domain = Snapshot;
+
+    fn country(&self, alpha2: [u8; 2]) -> dispatch::Result<Snapshot> {
+        let domain = self
+            .0
+            .country(alpha2)
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        Ok(Snapshot(
+            Arc::new(domain, GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?,
+        ))
+    }
+}
+
+/// The actual module-wide control authority uses the same native router
+/// implementation tested with retained frontend slots.
+pub(crate) type Global = regulatory::Controller<Loader>;
+
+pub(crate) fn global() -> Result<Global> {
+    let verified = Arc::new(Verified::load()?, GFP_KERNEL)?;
+    // The C family bridge admits one registration per module lifetime.
+    Global::new(NonZeroU64::MIN, Loader(verified)).map_err(|error| Error::from_errno(error.linux()))
 }

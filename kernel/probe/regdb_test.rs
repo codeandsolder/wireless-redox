@@ -63,6 +63,18 @@ impl kernel::Module for RegdbTest {
         {
             return Err(EINVAL);
         }
+        let global = regdb::global()?;
+        let initial = global.snapshot();
+        if initial
+            .domain
+            .domain()
+            .report(RegScope::Global { cell_hint: false })
+            .alpha2
+            != *b"00"
+            || initial.revision != 1
+        {
+            return Err(EINVAL);
+        }
         pr_info!("wireless-redox: verified regulatory.db and exact PL/world projections\n");
         Ok(Self)
     }

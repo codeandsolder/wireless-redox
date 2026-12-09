@@ -48,8 +48,11 @@ mod production_core;
 #[path = "../adapter/wireless_core.rs"]
 mod wireless_core;
 
-type Registration =
-    production_core::Registration<frontend::Profile, frontend::Device, frontend::Device>;
+type Registration = production_core::Registration<
+    frontend::Profile,
+    frontend::Device,
+    wireless_cfg80211::runtime::production::NoGlobal,
+>;
 
 impl production_core::Execute for frontend::Work {
     type Completion = frontend::Completion;
@@ -84,7 +87,7 @@ impl kernel::Module for NativeNetdevTest {
         kernel::error::to_result(unsafe { wireless_redox_test_rx_payload() })?;
         let notifier = Arc::new(native_netdev::Notifier::register()?, GFP_KERNEL)?;
         let registration = Registration::register(
-            frontend::Device::new(NonZeroU64::MIN, notifier.clone())?,
+            wireless_cfg80211::runtime::production::NoGlobal,
             production_core::Capacities {
                 inventory: (2, 8, 0),
                 devices: 2,

@@ -38,7 +38,7 @@ impl production_core::Execute for frontend::Work {
     }
 }
 type Registration =
-    production_core::Registration<frontend::Profile, frontend::Device, frontend::Device>;
+    production_core::Registration<frontend::Profile, frontend::Device, frontend::Global>;
 module! {
     type: ProductionTest,
     name: "wireless_production_test",
@@ -54,7 +54,7 @@ struct ProductionTest {
     registration: Registration,
     _parent: physical_parent::Parent,
     device:
-        production_core::DeviceRegistration<frontend::Profile, frontend::Device, frontend::Device>,
+        production_core::DeviceRegistration<frontend::Profile, frontend::Device, frontend::Global>,
 }
 impl kernel::Module for ProductionTest {
     fn init(_: &'static ThisModule) -> Result<Self> {
@@ -95,8 +95,8 @@ impl Drop for ProductionTest {
 
 #[inline(never)]
 fn register_family() -> Result<Registration> {
-    let mut global = frontend::Device::new(NonZeroU64::MIN);
-    global.set_domain(*b"00", replies::RegScope::Global { cell_hint: false });
+    let global = frontend::Global::new(NonZeroU64::MIN, frontend::Loader)
+        .map_err(|error| Error::from_errno(error.linux()))?;
     Registration::register(
         global,
         production_core::Capacities {
@@ -110,7 +110,7 @@ fn register_family() -> Result<Registration> {
 
 #[inline(never)]
 fn install_and_notify(
-    core: &production_core::Core<frontend::Profile, frontend::Device, frontend::Device>,
+    core: &production_core::Core<frontend::Profile, frontend::Device, frontend::Global>,
     id: wireless_cfg80211::inventory::WiphyId,
     net: &genl::Net,
     publisher: genl::Publisher,
@@ -180,12 +180,12 @@ fn install_and_notify(
 
 #[inline(never)]
 fn register_device(
-    core: &production_core::Core<frontend::Profile, frontend::Device, frontend::Device>,
+    core: &production_core::Core<frontend::Profile, frontend::Device, frontend::Global>,
     net: &genl::Net,
     parent: &physical_parent::Parent,
     radio: NonZeroU64,
 ) -> Result<
-    production_core::DeviceRegistration<frontend::Profile, frontend::Device, frontend::Device>,
+    production_core::DeviceRegistration<frontend::Profile, frontend::Device, frontend::Global>,
 > {
     let mut device = production_core::DeviceRegistration::reserve(
         core,
@@ -222,7 +222,7 @@ fn register_device(
 
 #[inline(never)]
 fn private_transaction(
-    core: &production_core::Core<frontend::Profile, frontend::Device, frontend::Device>,
+    core: &production_core::Core<frontend::Profile, frontend::Device, frontend::Global>,
     net: &genl::Net,
     parent: &physical_parent::Parent,
 ) -> Result {

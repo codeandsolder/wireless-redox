@@ -560,7 +560,12 @@ mod production {
         }
     }
 
-    type ProductionRouter = Router<Device, Device, Vec<DeviceSlot<Device>>, Vec<WorkSlot>>;
+    type ProductionRouter = Router<
+        Device,
+        wireless_cfg80211::runtime::production::NoGlobal,
+        Vec<DeviceSlot<Device>>,
+        Vec<WorkSlot>,
+    >;
 
     fn register(
         reg: &mut Registry<'_, Profile<'static>>,
@@ -653,7 +658,7 @@ mod production {
         let mut reg = inv.registry();
         let mut router = checked(Router::new(
             NS,
-            Device::new(),
+            wireless_cfg80211::runtime::production::NoGlobal,
             vec![DeviceSlot::EMPTY],
             vec![WorkSlot::EMPTY],
         ))?;

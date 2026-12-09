@@ -25,7 +25,7 @@ use wireless_cfg80211::{
         capability::{Combination, Common, Role},
     },
     nl80211::uapi as u,
-    runtime::production::{Control, Frontend, WiphyReport},
+    runtime::production::{Frontend, GlobalControl, WiphyReport},
 };
 
 use super::{
@@ -373,6 +373,14 @@ impl<F, G> RadioRegistration<F, G> {
         self.device.preparing(prepare)
     }
 
+    /// Borrow the original global owner with the reserved frontend.
+    pub(crate) fn preparing_with_global<T>(
+        &self,
+        prepare: impl FnOnce(&G, &mut F) -> T,
+    ) -> dispatch::Result<T> {
+        self.device.preparing_with_global(prepare)
+    }
+
     /// Only call after the exact frontend callback routes have been prepared.
     /// Does not invent a MAC mask or alternate addresses.
     /// # Safety
@@ -434,36 +442,27 @@ type PlatformRegistration<B> =
 /// physical group. Register before the bus, and unregister the bus before
 /// releasing this family. A caller-owned static slot exposes clones to the
 /// concrete Frontend::prepare callback.
-pub(crate) struct Family<F, G>
+pub(crate) struct Family<F>
 where
     F: Frontend<Published, RequestBuffer> + Send + 'static,
-    G: Control<Published, RequestBuffer, Work = F::Work, Completion = F::Completion>
-        + Send
-        + 'static,
+    super::regdb::Global: GlobalControl<Published, RequestBuffer, F>,
     F::Work: Execute<Completion = F::Completion>,
 {
-    registration: Registration<Published, F, G>,
+    registration: Registration<Published, F, super::regdb::Global>,
     notifier: Arc<native_netdev::Notifier>,
 }
 
-impl<F, G> Family<F, G>
+impl<F> Family<F>
 where
     F: Frontend<Published, RequestBuffer> + Send + 'static,
-    G: Control<Published, RequestBuffer, Work = F::Work, Completion = F::Completion>
-        + Send
-        + 'static,
+    super::regdb::Global: GlobalControl<Published, RequestBuffer, F>,
     F::Work: Execute<Completion = F::Completion>,
 {
     /// Initialize the one global control owner with the authenticated world
     /// domain before publishing the native family. The owner retains this
     /// database for later country changes through its radio revocation gate.
-    pub(crate) fn register(
-        global: impl FnOnce(super::regdb::Verified, super::regdb::Domain) -> Result<G>,
-        capacity: production_core::Capacities,
-    ) -> Result<Self> {
-        let database = super::regdb::Verified::load()?;
-        let world = database.country(*b"00")?;
-        let registration = Registration::register(global(database, world)?, capacity)?;
+    pub(crate) fn register(capacity: production_core::Capacities) -> Result<Self> {
+        let registration = Registration::register(super::regdb::global()?, capacity)?;
         let notifier = Arc::new(native_netdev::Notifier::register()?, GFP_KERNEL)?;
         Ok(Self {
             registration,
@@ -471,7 +470,7 @@ where
         })
     }
 
-    pub(crate) fn core(&self) -> Core<Published, F, G> {
+    pub(crate) fn core(&self) -> Core<Published, F, super::regdb::Global> {
         self.registration.core()
     }
 
@@ -614,27 +613,23 @@ where
 /// then the caller's family-access slot closes, then the family and native
 /// notifier are released. On a failed bus registration the private slot
 /// and family roll back in that same order.
-pub(crate) struct ModuleRegistration<B, F, G, S>
+pub(crate) struct ModuleRegistration<B, F, S>
 where
     B: ath12k_production::Frontend,
     F: Frontend<Published, RequestBuffer> + Send + 'static,
-    G: Control<Published, RequestBuffer, Work = F::Work, Completion = F::Completion>
-        + Send
-        + 'static,
+    super::regdb::Global: GlobalControl<Published, RequestBuffer, F>,
     F::Work: Execute<Completion = F::Completion>,
 {
     _platform: PlatformRegistration<B>,
     _slot: S,
-    _family: Family<F, G>,
+    _family: Family<F>,
 }
 
-impl<B, F, G, S> ModuleRegistration<B, F, G, S>
+impl<B, F, S> ModuleRegistration<B, F, S>
 where
     B: ath12k_production::Frontend,
     F: Frontend<Published, RequestBuffer> + Send + 'static,
-    G: Control<Published, RequestBuffer, Work = F::Work, Completion = F::Completion>
-        + Send
-        + 'static,
+    super::regdb::Global: GlobalControl<Published, RequestBuffer, F>,
     F::Work: Execute<Completion = F::Completion>,
 {
     /// # Safety
@@ -643,11 +638,10 @@ where
     /// The frontend must retain the real qualified physical fence.
     pub(crate) unsafe fn register(
         module: &'static ThisModule,
-        global: impl FnOnce(super::regdb::Verified, super::regdb::Domain) -> Result<G>,
         capacity: production_core::Capacities,
-        slot: impl FnOnce(&Family<F, G>) -> Result<S>,
+        slot: impl FnOnce(&Family<F>) -> Result<S>,
     ) -> Result<Self> {
-        let family = Family::register(global, capacity)?;
+        let family = Family::register(capacity)?;
         let slot = slot(&family)?;
         // SAFETY: family is already accessible to the original probe path;
         // the unique module lifetime and real frontend are caller-proven.
