@@ -811,7 +811,7 @@ where
     }
 
     /// Whether any original shared association still owns an AID.
-    #[must_use]
+    #[must_use = "retain the AP until all associations retire"]
     pub fn has_associations(&self) -> bool {
         self.associations.as_ref().iter().any(Option::is_some)
     }

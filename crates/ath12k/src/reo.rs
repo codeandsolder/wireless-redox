@@ -251,7 +251,7 @@ impl Status {
     }
 
     /// A successful queue statistics response, never a failed command.
-    #[must_use]
+    #[must_use = "consume the original REO statistics"]
     pub const fn statistics(self) -> Option<Statistics> {
         self.statistics
     }
@@ -864,31 +864,31 @@ pub enum Activity {
 
 impl Observation {
     /// Original agreement epoch.
-    #[must_use]
+    #[must_use = "match the acknowledged agreement incarnation"]
     pub const fn epoch(self) -> AgreementEpoch {
         self.epoch
     }
 
     /// Host submission timestamp (nanoseconds).
-    #[must_use]
+    #[must_use = "correlate the original statistics sampling interval"]
     pub const fn submitted_ns(self) -> u64 {
         self.submitted_ns
     }
 
     /// Host completion dispatch timestamp (milliseconds).
-    #[must_use]
+    #[must_use = "correlate the original statistics completion"]
     pub const fn completed_ms(self) -> u64 {
         self.completed_ms
     }
 
     /// Raw REO completion timestamp.
-    #[must_use]
+    #[must_use = "correlate the device observation time"]
     pub const fn device_timestamp(self) -> u32 {
         self.device_timestamp
     }
 
     /// Original hardware counters, without host clock conversion.
-    #[must_use]
+    #[must_use = "consume the original REO statistics"]
     pub const fn statistics(self) -> Statistics {
         self.statistics
     }
@@ -988,7 +988,7 @@ impl<T> Queue<T> {
 
     /// Outstanding exact command and host submission time, including
     /// a non-mutating statistics read on an otherwise live queue.
-    #[must_use]
+    #[must_use = "join the original pending REO transaction"]
     pub const fn pending(&self) -> Option<(Ticket, u64)> {
         if let State::InFlight { ticket, since_ms } = self.state {
             return Some((ticket, since_ms));
@@ -1003,7 +1003,7 @@ impl<T> Queue<T> {
 
     /// The original queue may be detached only after the statistics reader
     /// and any other command owner have joined.
-    #[must_use]
+    #[must_use = "retain the original queue until it can detach"]
     pub const fn can_detach(&self) -> bool {
         self.sampling.is_none()
             && matches!(
@@ -1094,7 +1094,7 @@ impl<T> Queue<T> {
 
     /// The initialized small-bitmap layout supports up to 256 sequence
     /// slots. Reserved 1K capacity does not initialize the large layout.
-    #[must_use]
+    #[must_use = "bound the agreement to the descriptor geometry"]
     pub const fn max_ba_window(&self) -> Option<NonZeroU16> {
         if self.allocation.tid.get() < 8 && self.allocation.bytes >= 4 * CACHE_LINE_BYTES {
             NonZeroU16::new(256)
@@ -1104,14 +1104,14 @@ impl<T> Queue<T> {
     }
 
     /// The currently acknowledged agreement, usable only while live.
-    #[must_use]
+    #[must_use = "qualify the original receive agreement"]
     pub fn agreement(&self) -> Option<Agreement> {
         self.acknowledged_agreement()
             .map(|(agreement, _)| agreement)
     }
 
     /// The actual acknowledged agreement and its original REO update epoch.
-    #[must_use]
+    #[must_use = "match the actual acknowledged agreement epoch"]
     pub fn acknowledged_agreement(&self) -> Option<(Agreement, AgreementEpoch)> {
         if self.state != State::Live {
             return None;
@@ -1309,7 +1309,7 @@ impl<T> Queue<T> {
 
     /// Transfer the mapped allocation to software only after retirement.
     /// On failure the original queue remains in its slot.
-    #[must_use]
+    #[must_use = "retire the returned original resource"]
     pub fn reclaim(slot: &mut Option<Self>) -> Option<T> {
         if slot.as_ref()?.state != State::Reclaimable {
             return None;
@@ -1321,7 +1321,7 @@ impl<T> Queue<T> {
     /// Reclaim after actual device quiescence, including a stopped DMA
     /// engine and drained/discarded old status ring. A timeout or changed
     /// generation alone is not proof. A foreign fence leaves the slot intact.
-    #[must_use]
+    #[must_use = "retire the returned original fenced resource"]
     pub fn reclaim_quiesced(
         slot: &mut Option<Self>,
         proof: &crate::platform_lifecycle::Quiesced,

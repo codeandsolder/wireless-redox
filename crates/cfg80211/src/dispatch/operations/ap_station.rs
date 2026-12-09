@@ -136,7 +136,7 @@ impl Intent {
     }
 
     /// Requested station state; this does not authorize hardware access.
-    #[must_use]
+    #[must_use = "respect the original station phase"]
     pub const fn phase(&self) -> Phase {
         if self.flags.1 & ASSOC != 0 {
             Phase::Associated
@@ -148,7 +148,7 @@ impl Intent {
     }
 
     /// Borrow complete retained parameters for the original association.
-    #[must_use]
+    #[must_use = "encode the original retained parameters"]
     pub fn parameters(&self) -> Peer<'_> {
         Peer {
             address: Some(self.address),

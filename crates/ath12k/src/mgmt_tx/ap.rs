@@ -168,19 +168,19 @@ impl<'a> Plan<'a> {
     }
 
     /// Original qualified WMI route and acknowledgement request.
-    #[must_use]
+    #[must_use = "preserve the original management request"]
     pub const fn intent(&self) -> Intent {
         self.intent
     }
 
     /// Protection required by this exact management request.
-    #[must_use]
+    #[must_use = "apply the original management protection policy"]
     pub const fn protection(&self) -> Protection {
         self.protection
     }
 
     /// Original userspace plaintext bytes for terminal TX status.
-    #[must_use]
+    #[must_use = "retain the original frame through terminal status"]
     pub const fn original(&self) -> &'a [u8] {
         self.bytes
     }
@@ -306,7 +306,7 @@ pub enum BlockAckReply {
 
 impl BlockAckReply {
     /// Retain the decline independent of the receive packet's lifetime.
-    #[must_use]
+    #[must_use = "transmit the qualified decline response"]
     pub fn declined(
         request: wireless_ieee80211::block_ack::AddRequest<'_>,
         reason: wireless_mac80211::rx_ba::Reject,
@@ -329,7 +329,7 @@ impl BlockAckReply {
     }
 
     /// The actual acknowledged agreement, if any.
-    #[must_use]
+    #[must_use = "qualify the original receive agreement"]
     pub const fn agreement(self) -> Option<wireless_mac80211::rx_ba::Agreement> {
         match self {
             Self::Accepted(agreement) => Some(agreement),

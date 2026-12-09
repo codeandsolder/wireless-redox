@@ -578,25 +578,25 @@ impl SingleAssociation {
     }
 
     /// Association identifier from the retained negotiated parameters.
-    #[must_use]
+    #[must_use = "register the original negotiated association ID"]
     pub const fn aid(&self) -> u32 {
         self.scalar.aid
     }
 
     /// The original negotiated protected-management flag.
-    #[must_use]
+    #[must_use = "apply negotiated management protection"]
     pub const fn pmf(&self) -> bool {
         self.scalar.flags.basic & Flags::PMF != 0
     }
 
     /// Whether the original negotiated association uses QoS.
-    #[must_use]
+    #[must_use = "select the negotiated queue geometry"]
     pub const fn qos(&self) -> bool {
         self.scalar.flags.basic & Flags::QOS != 0
     }
 
     /// Borrow the exact original negotiated parameters for firmware encoding.
-    #[must_use]
+    #[must_use = "encode the original retained parameters"]
     pub fn parameters(&self) -> Association<'_> {
         Association {
             legacy_rates: &self.rates[..self.lengths[0]],

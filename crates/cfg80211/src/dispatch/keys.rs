@@ -450,7 +450,7 @@ pub enum Cipher {
 
 impl Cipher {
     /// IEEE suite selector for this actual native algorithm.
-    #[must_use]
+    #[must_use = "encode the original cipher selector"]
     pub const fn uapi(self) -> u32 {
         use wireless_mac80211::rx_security::{Algorithm as A, BipAlgorithm as B};
         match self {

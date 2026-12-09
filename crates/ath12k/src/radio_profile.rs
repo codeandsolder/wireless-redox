@@ -408,7 +408,7 @@ impl BandProfile {
     }
 
     /// Apply the original firmware 160 MHz NSS ratio to a qualified chain count.
-    #[must_use]
+    #[must_use = "bound wide-channel spatial streams"]
     pub const fn wide_streams(&self, streams: u8) -> u8 {
         wide_streams(streams, self.nss_ratio)
     }

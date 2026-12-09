@@ -516,19 +516,19 @@ impl StartIntent {
     }
 
     /// Advertised BSS management protection policy.
-    #[must_use]
+    #[must_use = "apply the negotiated management protection policy"]
     pub const fn management_protection(self) -> ManagementProtection {
         self.security.pmf
     }
 
     /// Original RSN/WPA presence and management protection.
-    #[must_use]
+    #[must_use = "qualify the original security contract"]
     pub const fn security(self) -> Security {
         self.security
     }
 
     /// The initial empty TIM for a newly started BSS.
-    #[must_use]
+    #[must_use = "encode the original initial TIM"]
     pub const fn initial_tim(self) -> [u8; 6] {
         [5, 4, 0, self.dtim.get(), 0, 0]
     }
@@ -591,7 +591,7 @@ impl StartIntent {
     }
 
     /// Encode the initial firmware request using the currently qualified RF profile.
-    #[must_use]
+    #[must_use = "publish the original qualified firmware command"]
     pub fn command(&self, target: VifTarget, profile: crate::wmi_vdev::StartProfile) -> Start<'_> {
         Start {
             target,

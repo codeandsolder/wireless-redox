@@ -69,7 +69,7 @@ impl Binding {
     }
 
     /// Original interface activation, independent of registration reuse.
-    #[must_use]
+    #[must_use = "match the original active interface"]
     pub const fn activation(self) -> Activation {
         self.activation
     }

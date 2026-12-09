@@ -176,7 +176,7 @@ pub struct Peer<'a> {
 
 impl Peer<'_> {
     /// Return only explicitly updated station flag values.
-    #[must_use]
+    #[must_use = "distinguish absent and explicitly changed station flags"]
     pub const fn flag(self, flag: u16) -> Option<bool> {
         let Some(bit) = 1u32.checked_shl(flag as u32) else {
             return None;

@@ -43,13 +43,13 @@ impl ManagementProtection {
     }
 
     /// Whether this BSS supports protected management.
-    #[must_use]
+    #[must_use = "apply the original management protection capability"]
     pub const fn capable(self) -> bool {
         !matches!(self, Self::Disabled)
     }
 
     /// Whether the original peer negotiation satisfies the BSS policy.
-    #[must_use]
+    #[must_use = "reject incompatible management protection negotiation"]
     pub const fn accepts(self, negotiated: bool) -> bool {
         match self {
             Self::Disabled => !negotiated,

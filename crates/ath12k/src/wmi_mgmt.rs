@@ -591,7 +591,7 @@ impl ApRoute {
 impl<'a> Associated<'a> {
     /// Whether the admitted wire frame carries the encrypted-body flag.
     /// This is a path selector, never authentication evidence.
-    #[must_use]
+    #[must_use = "use the actual authenticated protection state"]
     pub const fn protected(&self) -> bool {
         self.header.control.protected()
     }
@@ -686,7 +686,7 @@ pub struct AssociatedAdmission<'a> {
 
 impl<'a> AssociatedAdmission<'a> {
     /// Borrow the admitted plaintext for ordinary MLME indication.
-    #[must_use]
+    #[must_use = "retain the original admitted management frame"]
     pub const fn admitted(&self) -> &Admitted<'a> {
         &self.admitted
     }
@@ -725,7 +725,7 @@ impl<'a> BlockAck<'a> {
     /// The receive traffic domain to fence before consuming this action.
     /// Firmware-owned TX responses and recipient-originated DELBA do not
     /// alter a host RX agreement.
-    #[must_use]
+    #[must_use = "select the original receive agreement domain"]
     pub const fn receive_tid(&self) -> Option<wireless_ieee80211::qos::Tid> {
         match self.action {
             block_ack::Action::AddRequest(request) => Some(request.parameters.tid()),

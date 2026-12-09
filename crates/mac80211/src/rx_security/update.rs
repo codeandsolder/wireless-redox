@@ -99,7 +99,7 @@ impl<K, A: Suite> Mutation<K, A> {
     }
 
     /// Original table scope.
-    #[must_use]
+    #[must_use = "retain the original key domain"]
     pub const fn scope(&self) -> Scope {
         self.scope
     }
