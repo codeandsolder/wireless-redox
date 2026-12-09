@@ -1,0 +1,2 @@
+# Userspace emulation for cross-target Cargo tests.
+qemu-user
