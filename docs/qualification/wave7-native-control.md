@@ -86,3 +86,47 @@ Physical association requires production module registration and a campaign
 hardware lease for Wave7 and the client radio, preserving wired management.
 Do not reserve radios during host-only work. Keep the issue open until the
 complete behavior passes the serial campaign validator and physical checks.
+
+## Recovered AP control and datapath prerequisites (2026-12-09)
+
+Recovered the expired #356 checkpoint on the published DFS foundation.
+The original AP data projection exposes the acknowledged link, binding,
+VDEV, port policy, physical peer, sole controlled port, PS registration
+and negotiated QoS. The group-data projection returns the original table
+and an optional exact GTK epoch. The shared group_epoch helper accepts a
+stable empty table on an open BSS only; an installed key without a valid
+default, an unavailable table or a stale selected index cannot silently
+fall back to cleartext. Physical GTK selection remains a separate check.
+
+121 original focused tests passed on the recovered branch. The final
+group-selection regression and existing association/control tests passed
+14/14; strict affected Clippy (ieee80211/mac80211/cfg80211/ath12k, all
+targets and features), source policy and formatting passed at 63f80f9.
+A managed cache generation change interrupted the initial final lint;
+the approved-wrapper rerun completed successfully.
+
+Actual tracked ARM64 adapter build on 63f80f9: 1329 functions, maximum
+2016 bytes; shared MAC 447 functions, maximum 1744. Standalone ath12k
+still has the original #355 UL OFDMA stack frames (2272/3152/2112);
+a separate combined control build with the already-qualified #355
+correction passes all 2573 measured frames (adapter 1330 max 2016,
+MAC 447 max 1744, ath12k 796 max 1952). The serial validator must build
+the actual combined candidate after #355 publication.
+
+Reconciled the pending #357 source 6939366 with #356 63f80f9 in an
+isolated worktree: four conflicts. Retain #357 runtime/ap.rs (the
+activation accessor differs only in documentation), runtime/tx.rs
+(common role-neutral terminal and security policy), and ap/port.rs
+(the exact matches/admit helpers); append #356 group_epoch to that port
+module and retain #356 tests/ap_port.rs, a strict superset. The resulting
+four focused suites passed 37/37. At actual #357 recovery also include
+the disassociating flag in data_peer::Owner::tx_identity_for; the
+automatic merge otherwise misses it. Reuse group_epoch in shared group
+admission to prevent cleartext when no default is selected but live
+GTKs remain. Neither queue nor original worker's branch was modified
+by the integration check.
+
+Physical Wave7 control and data attachment remain dependent on the
+production frontend, original producer/terminal fences and leased
+hardware verification. The pinned original ath12k deauthorization
+clears peer keys before returning to mac80211; retain that behavior.
