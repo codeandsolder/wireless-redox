@@ -53,7 +53,7 @@ def verify(receipt, mode):
     require(max(off.values()) < min(joined.values()) <= max(joined.values()) < retained < retire,
             "OFF/join/retire ordering")
     barrier = retained
-    if mode in ("halt", "tcl"):
+    if mode in ("halt", "tcl", "sources"):
         _, elapsed = one(r"wave7-group: ce-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
         barrier = int(one(r"wave7-group: ce-barrier ack=1 ns=(\d+)$", logs))
         require(retained < barrier < retire and 0 < int(elapsed) <= barrier - retained,
@@ -62,22 +62,23 @@ def verify(receipt, mode):
         require("wave7-group: ce-halt " not in logs and "wave7-group: ce-barrier " not in logs,
                 "unexpected CE halt in observe mode")
 
-    if mode == "tcl":
-        _, elapsed = one(r"wave7-group: tcl-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
-        tcl_barrier = int(one(r"wave7-group: tcl-barrier ack=1 ns=(\d+)$", logs))
+    if mode in ("tcl", "sources"):
+        stage, count = ("tcl", 4) if mode == "tcl" else ("source", 7)
+        _, elapsed = one(rf"wave7-group: {stage}-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
+        tcl_barrier = int(one(rf"wave7-group: {stage}-barrier ack=1 ns=(\d+)$", logs))
         require(barrier < tcl_barrier < retire and 0 < int(elapsed) <= tcl_barrier - barrier,
-                "TCL halt ordering")
-        rows = re.findall(r"wave7-group: tcl member=(\S+) ring=(\d+) before=([0-9a-f]{8}) "
+                "source halt ordering")
+        rows = re.findall(rf"wave7-group: {stage} " r"member=(\S+) ring=(\d+) before=([0-9a-f]{8}) "
                           r"after=([0-9a-f]{8}) head=([0-9a-f]{8}) tail=([0-9a-f]{8})$", logs,
                           re.MULTILINE)
-        require(len(rows) == 8 and {(m, int(r)) for m, r, *_ in rows}
-                == {(m, r) for m in MEMBERS for r in range(4)}, "missing TCL rings")
+        require(len(rows) == 2 * count and {(m, int(r)) for m, r, *_ in rows}
+                == {(m, r) for m in MEMBERS for r in range(count)}, "missing host source rings")
         for _, _, old, new, head, tail in rows:
             require(int(old, 16) & 0xc0 == 0xc0 and int(new, 16) & 0xc0 == 0x80
-                    and head == tail, "TCL ring not disabled and idle")
+                    and head == tail, "source ring not disabled and idle")
     else:
-        require("wave7-group: tcl-halt " not in logs and "wave7-group: tcl-barrier " not in logs,
-                "unexpected TCL halt")
+        require(not re.search(r"wave7-group: (?:tcl|source)-(?:halt|barrier) ", logs),
+                "unexpected host source halt")
     events = re.findall(r"^.*?\s(\d+\.\d+): (.+)$", trace, re.MULTILINE)
     require(len(events) == entries, "missing trace lines")
     start = Decimal(one(r"\s(\d+\.\d+): tracing_mark_write: group-unbind-start$", trace))
@@ -104,7 +105,7 @@ def verify(receipt, mode):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt", type=Path)
-    parser.add_argument("mode", choices=("observe", "halt", "tcl"))
+    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources"))
     args = parser.parse_args()
     try:
         verify(args.receipt.read_text(), args.mode)

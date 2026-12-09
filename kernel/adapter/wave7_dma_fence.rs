@@ -348,15 +348,15 @@ mod linux {
             })
         }
 
-        /// Hold both original host TCL submission inventories after the
+        /// Hold both original common UMAC host source inventories after the
         /// group CE barrier. The recovery owner retains the original stop
         /// plans across retries and joins both producer sets before entry.
         /// This is a local SRNG stage, not a group DMA-release proof.
-        pub(crate) fn halt_tcl_group(
+        pub(crate) fn halt_host_sources_group(
             &mut self,
             peer: &mut Self,
             firmware: [&UserPd; 2],
-            stops: [&mut dp_hw::TclStop; 2],
+            stops: [&mut dp_hw::HostSourceStop; 2],
         ) -> Result {
             validate_group(firmware[0], firmware[1])?;
             let [first, second] = stops;
@@ -377,22 +377,22 @@ mod linux {
                 peer.owner
                     .with(|armed| armed.fixed_mapping()?.verify_ce_held(&mut peer.session))?;
                 self.owner
-                    .with(|armed| armed.fixed_mapping()?.prepare_tcl_stop(first))?;
+                    .with(|armed| armed.fixed_mapping()?.prepare_host_source_stop(first))?;
                 peer.owner
-                    .with(|armed| armed.fixed_mapping()?.prepare_tcl_stop(second))?;
+                    .with(|armed| armed.fixed_mapping()?.prepare_host_source_stop(second))?;
                 self.owner
-                    .with(|armed| armed.fixed_mapping()?.halt_tcl(first))?;
+                    .with(|armed| armed.fixed_mapping()?.halt_host_sources(first))?;
                 peer.owner
-                    .with(|armed| armed.fixed_mapping()?.halt_tcl(second))?;
+                    .with(|armed| armed.fixed_mapping()?.halt_host_sources(second))?;
                 self.owner.with(|armed| {
                     let mapping = armed.fixed_mapping()?;
                     mapping.verify_ce_held(&mut self.session)?;
-                    mapping.verify_tcl_held(first)
+                    mapping.verify_host_sources_held(first)
                 })?;
                 peer.owner.with(|armed| {
                     let mapping = armed.fixed_mapping()?;
                     mapping.verify_ce_held(&mut peer.session)?;
-                    mapping.verify_tcl_held(second)
+                    mapping.verify_host_sources_held(second)
                 })
             })
         }

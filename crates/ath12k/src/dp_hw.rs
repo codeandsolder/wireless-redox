@@ -568,22 +568,30 @@ impl Initialized {
         Ok(self.plan.ring(index)?.parameters())
     }
 
-    /// Retain the original four host TCL source-ring stop plans.
+    /// Retain every original common UMAC host source-ring stop plan.
     /// The caller holds this inventory through both member producer joins.
     /// # Errors
     /// The original ring configuration is incomplete or invalid.
-    pub fn tcl_stop(&self) -> Result<TclStop, Error> {
+    pub fn host_source_stop(&self) -> Result<HostSourceStop, Error> {
         let boot = self.plan.init.boot();
-        let source = |logical| {
+        let source = |role| {
             let index = RINGS
                 .iter()
-                .position(|spec| spec.role == Role::Tcl(logical))
+                .position(|spec| spec.role == role)
                 .ok_or(Error::Claim(ring_claim::Error::Unavailable))?;
             Ok::<_, Error>(srng_hw::stop::Source::new(boot, self.plan.ring(index)?)?)
         };
-        Ok(TclStop {
+        Ok(HostSourceStop {
             boot,
-            rings: [source(0)?, source(1)?, source(2)?, source(3)?],
+            rings: [
+                source(Role::Tcl(0))?,
+                source(Role::Tcl(1))?,
+                source(Role::Tcl(2))?,
+                source(Role::Tcl(3))?,
+                source(Role::Reinject)?,
+                source(Role::ReoCommand)?,
+                source(Role::LinkRelease)?,
+            ],
             prepared: false,
         })
     }
@@ -594,16 +602,16 @@ impl Initialized {
     }
 }
 
-/// Retained local stop for the four original host TCL submission rings.
+/// Retained local stop for every original common UMAC host source ring.
 /// No completion, firmware-owned or idle-link ring is modified.
 #[derive(Debug)]
-pub struct TclStop {
+pub struct HostSourceStop {
     boot: BootIdentity,
-    rings: [srng_hw::stop::Source; 4],
+    rings: [srng_hw::stop::Source; 7],
     prepared: bool,
 }
 
-impl TclStop {
+impl HostSourceStop {
     /// Original initialized physical boot.
     #[must_use]
     pub const fn boot(&self) -> BootIdentity {
@@ -625,7 +633,7 @@ impl TclStop {
         Ok(())
     }
 
-    /// Stop the four idle sources after both members have been preflighted.
+    /// Stop all seven idle sources after both members have been preflighted.
     /// # Errors
     /// A failed or partial local stop retains all original DMA owners.
     pub fn stop<I: srng_hw::stop::Io>(
@@ -641,7 +649,7 @@ impl TclStop {
         self.verify_held(io)
     }
 
-    /// Recheck all four original local stops after peer operations.
+    /// Recheck all seven original local stops after peer operations.
     /// # Errors
     /// Lost idle/disable state, geometry, cursor or epoch rejects readback.
     pub fn verify_held<I: srng_hw::stop::Io>(

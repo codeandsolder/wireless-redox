@@ -886,22 +886,22 @@ impl Mapping {
         self.with_ce_halt(session, |session, io| session.verify_held(io))
     }
 
-    /// Preflight original TCL source rings while their producers are joined.
-    pub(super) fn prepare_tcl_stop(&self, stop: &mut dp_hw::TclStop) -> Result {
-        self.with_tcl_stop(stop.boot(), |io| stop.prepare(io))
+    /// Preflight original common UMAC host source rings while their producers are joined.
+    pub(super) fn prepare_host_source_stop(&self, stop: &mut dp_hw::HostSourceStop) -> Result {
+        self.with_host_source_stop(stop.boot(), |io| stop.prepare(io))
     }
 
-    /// Hold only the original local TCL source rings disabled and idle.
-    pub(super) fn halt_tcl(&self, stop: &dp_hw::TclStop) -> Result {
-        self.with_tcl_stop(stop.boot(), |io| stop.stop(io))
+    /// Hold only the original local common UMAC host source rings disabled and idle.
+    pub(super) fn halt_host_sources(&self, stop: &dp_hw::HostSourceStop) -> Result {
+        self.with_host_source_stop(stop.boot(), |io| stop.stop(io))
     }
 
     /// Recheck original local stops after peer operations.
-    pub(super) fn verify_tcl_held(&self, stop: &dp_hw::TclStop) -> Result {
-        self.with_tcl_stop(stop.boot(), |io| stop.verify_held(io))
+    pub(super) fn verify_host_sources_held(&self, stop: &dp_hw::HostSourceStop) -> Result {
+        self.with_host_source_stop(stop.boot(), |io| stop.verify_held(io))
     }
 
-    fn with_tcl_stop(
+    fn with_host_source_stop(
         &self,
         boot: BootIdentity,
         operation: impl FnOnce(

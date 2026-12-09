@@ -4,7 +4,7 @@ use core::num::NonZeroU64;
 use std::collections::BTreeMap;
 use wireless_ath12k::{
     ce_hw::Chip,
-    dp_hw::{self, TclStop},
+    dp_hw::{self, HostSourceStop},
     htc::Endpoint,
     qmi_target::DeviceMemory,
     srng_hw::{self, DmaRegion, Register, Space, stop},
@@ -20,7 +20,15 @@ const BOOT: BootIdentity = BootIdentity {
     device: NonZeroU64::MIN,
     generation: NonZeroU64::MIN,
 };
-const MISC: [u32; 4] = [0x00a4_4920, 0x00a4_4998, 0x00a4_4a10, 0x00a4_4a88];
+const MISC: [u32; 7] = [
+    0x00a4_4920,
+    0x00a4_4998,
+    0x00a4_4a10,
+    0x00a4_4a88,
+    0x00a3_8330,
+    0x00a3_82b8,
+    0x00a3_438c,
+];
 
 fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
     r.map_err(|error| format!("{error:?}"))
@@ -98,7 +106,7 @@ impl stop::Io for Model {
     }
 }
 
-fn initialized(chip: Chip) -> Result<(TclStop, Model), String> {
+fn initialized(chip: Chip) -> Result<(HostSourceStop, Model), String> {
     let mut model = Model {
         boot: BOOT,
         words: BTreeMap::new(),
@@ -120,17 +128,17 @@ fn initialized(chip: Chip) -> Result<(TclStop, Model), String> {
     ))?;
     let initialized =
         wmi_fixture::publish(check(dp_hw::Plan::new(init, cmem, &memory))?, &mut model)?;
-    // Hardware reports the idle bit while the four original host source
+    // Hardware reports the idle bit while the seven original host source
     // rings remain enabled, as seen in the physical Wave7 receipt.
     for offset in MISC {
-        let word = model.words.get_mut(&offset).ok_or("missing TCL ring")?;
+        let word = model.words.get_mut(&offset).ok_or("missing source ring")?;
         *word |= 0x80;
     }
-    Ok((check(initialized.tcl_stop())?, model))
+    Ok((check(initialized.host_source_stop())?, model))
 }
 
 #[test]
-fn stops_only_original_idle_tcl_sources_and_preserves_every_other_word() -> Result<(), String> {
+fn stops_every_original_idle_host_source_and_preserves_every_other_word() -> Result<(), String> {
     for chip in [Chip::Ipq5332, Chip::Qcn6432] {
         let (mut stop, mut model) = initialized(chip)?;
         let before = model.words.clone();
@@ -159,12 +167,12 @@ fn stops_only_original_idle_tcl_sources_and_preserves_every_other_word() -> Resu
 fn preflight_rejects_busy_missing_and_foreign_original_rings() -> Result<(), String> {
     let (mut stop, mut model) = initialized(Chip::Ipq5332)?;
     assert_eq!(stop.verify_held(&mut model), Err(stop::Error::NotPrepared));
-    model.words.insert(0x00a4_601c, 8);
+    model.words.insert(0x00a3_7014, 8);
     assert_eq!(stop.prepare(&mut model), Err(stop::Error::Busy));
     assert_eq!(stop.stop(&mut model), Err(stop::Error::NotPrepared));
     assert_eq!(model.writes, [] as [u32; 0]);
-    model.words.insert(0x00a4_601c, 0);
-    model.words.insert(0x00a4_4a7c, 0);
+    model.words.insert(0x00a3_7014, 0);
+    model.words.insert(0x00a3_437c, 0);
     assert_eq!(stop.prepare(&mut model), Err(stop::Error::Geometry));
     model.boot.generation = NonZeroU64::MIN.saturating_add(1);
     assert_eq!(stop.prepare(&mut model), Err(stop::Error::Foreign));
@@ -197,18 +205,18 @@ fn peer_recheck_rejects_geometry_cursor_and_enable_changes() -> Result<(), Strin
     let (mut stop, mut model) = initialized(Chip::Qcn6432)?;
     check(stop.prepare(&mut model))?;
     check(stop.stop(&mut model))?;
-    model.words.insert(MISC[3], 0xc2);
+    model.words.insert(MISC[6], 0xc2);
     assert_eq!(stop.verify_held(&mut model), Err(stop::Error::Enable));
-    model.words.insert(MISC[3], 0x82);
-    model.words.insert(0x00a4_6018, 8);
-    model.words.insert(0x00a4_601c, 8);
+    model.words.insert(MISC[6], 0x82);
+    model.words.insert(0x00a3_7010, 8);
+    model.words.insert(0x00a3_7014, 8);
     assert_eq!(stop.verify_held(&mut model), Err(stop::Error::Cursor));
     assert_eq!(stop.prepare(&mut model), Err(stop::Error::Cursor));
     assert_eq!(stop.stop(&mut model), Err(stop::Error::NotPrepared));
-    model.words.insert(0x00a4_6018, 0);
-    model.words.insert(0x00a4_601c, 0);
+    model.words.insert(0x00a3_7010, 0);
+    model.words.insert(0x00a3_7014, 0);
     check(stop.prepare(&mut model))?;
-    model.words.insert(0x00a4_4a94, 0);
+    model.words.insert(0x00a3_4398, 0);
     assert_eq!(stop.verify_held(&mut model), Err(stop::Error::Geometry));
     Ok(())
 }
