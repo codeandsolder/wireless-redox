@@ -792,3 +792,13 @@ The 19 previously unresolved native datapath ABI imports have since
 been separated from legacy diagnostic code by #395, published at
 32e8231d37f1f70fd417f8b9cebf264ff205729b. The #355 owner must include
 probe_helper.o in the production Kbuild and finish its concrete entry.
+
+OpenWrt #54 merged at `cb26f62361622e2d719d6f1c801fcb5398b604ce`
+with all required checks passing. Production branch reconciled to
+`bf3259942403d1848256b352aac08ddbb70ccdce`.
+Actual signed ARM64 `fstools-2026.11.28~b5f65a44-r5.apk`
+SHA-256 under temporary key
+`925f86a5b0f5d13d3ea888843bd87d40b874a2a72290d8a99fe82eb6f059ad24`.
+Signature verified and all 22 actual runtime cases passed again after
+extraction with the target musl/libgcc/libubox closure. Managed cache
+used for all compilation.
