@@ -1547,3 +1547,108 @@ fn station_boxed_pairwise_and_receive_group_keys_remain_distinct_through_termina
     assert_eq!(radio.pending_us(), 0);
     Ok(())
 }
+
+#[test]
+fn replan_batch_preserves_original_fifo_and_netlink_status_until_terminal() -> Test {
+    let mut radio = radio()?;
+    let (mut sta, id, link, prep) = station(1, Security::Controlled)?;
+    let policy = PortPolicy {
+        clear_control: false,
+        ..POLICY
+    };
+    let mut peer = check(radio.register(
+        &sta,
+        id,
+        policy,
+        KeyOwner::Hardware,
+        [runtime::SequenceSource::Device; 16],
+    ))?;
+    associate(&mut sta, id, link, prep)?;
+    let key = stage_key(&mut peer, 1)?;
+    authorize(&peer, &mut sta, true, 7)?;
+    let route = check(radio.add_queue(&peer, &sta, 0, Traffic::ControlPort(None)))?;
+    let mut original = Vec::new();
+    for serial in 42..45 {
+        let p = packet(0x888e);
+        let cookie = nz(serial)?;
+        original.push((p.as_ptr(), cookie));
+        check(radio.enqueue_control(
+            &peer,
+            &sta,
+            route,
+            p,
+            |p| Ethernet::from_wire(Span::linear(p)).ok().map(|f| f.header),
+            runtime::ControlOptions {
+                no_encrypt: false,
+                cookie: Some(cookie),
+                now_us: 6000,
+            },
+        ))?;
+    }
+    let q = next(&mut radio, Ac::BestEffort)?;
+    let mut staged = Vec::new();
+    for &(ptr, cookie) in &original[..2] {
+        let (p, r) = check(radio.reserve(&peer, &sta, q, |_| 100))?.into_parts();
+        assert_eq!(p.as_ptr(), ptr);
+        let publication = check(radio.prepare(&peer, &sta, r))?;
+        assert_eq!(publication.status_cookie(), Some(cookie));
+        staged.push((p, publication));
+    }
+    check(radio.return_queue(q, 6001))?;
+    let operation = check(peer.keys_mut().reprogram_quiesced(key))?;
+    check(peer.keys_mut().finish_install(operation, Outcome::Accepted))?;
+    check(peer.select_key(Some(0)))?;
+    assert_eq!(
+        radio.arm_batch(
+            &staged,
+            |(_, publication)| *publication,
+            |_| Ok((&peer, &sta))
+        ),
+        Err(Error::PublicationChanged),
+    );
+    // The WFDMA producer cancels its staged descriptors from the tail.
+    // Restore both original owners without retiring either status cookie.
+    for (p, publication) in staged.into_iter().rev() {
+        assert!(
+            check(radio.cancel(publication.reservation(), p, Cancel::Requeue, 6002))?.is_none()
+        );
+    }
+    assert_eq!(radio.pending_us(), 0);
+    let q = next(&mut radio, Ac::BestEffort)?;
+    let (p, r) = check(radio.reserve(&peer, &sta, q, |_| 100))?.into_parts();
+    assert_eq!(p.as_ptr(), original[0].0);
+    let publication = check(radio.prepare(&peer, &sta, r))?;
+    check(radio.arm_batch(&[publication], |p| *p, |_| Ok((&peer, &sta))))?;
+    let terminal = check(radio.complete(publication, Completion::Unmeasured, 6003))?;
+    assert_eq!(
+        terminal.status(),
+        Some((route.erase(), original[0].1, true))
+    );
+    assert!(terminal.ethernet().is_none());
+    let (p, r) = check(radio.reserve(&peer, &sta, q, |_| 100))?.into_parts();
+    assert_eq!(p.as_ptr(), original[1].0);
+    check(radio.return_queue(q, 6004))?;
+    // Closure racing the deferred cancellation must not resurrect the
+    // old queue or lose the original netlink completion.
+    check(radio.close(&peer))?;
+    let (returned, terminal) = check(radio.cancel(r, p, Cancel::Requeue, 6005))?
+        .ok_or("closed queue resurrected")?
+        .retire();
+    assert_eq!(returned.as_ptr(), original[1].0);
+    assert_eq!(
+        terminal.status(),
+        Some((route.erase(), original[1].1, false))
+    );
+    let (returned, terminal) = check(radio.drain(&peer, q))?
+        .ok_or("missing FIFO tail")?
+        .retire();
+    assert_eq!(returned.as_ptr(), original[2].0);
+    assert_eq!(
+        terminal.status(),
+        Some((route.erase(), original[2].1, false))
+    );
+    assert_eq!(radio.pending_us(), 0);
+    check(radio.retire_queue(&peer, q))?;
+    let _keys = check(radio.retire(&mut Some(peer)))?;
+    Ok(())
+}
