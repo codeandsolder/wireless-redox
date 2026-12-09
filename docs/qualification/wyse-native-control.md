@@ -603,3 +603,31 @@ the shared RF authority's existing Listen behavior. No conducted power
 is granted, and the inactive SKU sentinel remains in use. Independent
 board and native tests check passive admission and rejection of
 initiation/client emission for unknown/outdoor environments.
+
+### Native physical sequence reuse and complete 6 GHz terminal result (2026-12-09)
+
+The previous 140-cycle run actually contained one unintended abort of
+5955/5975/5995/6015 MHz. iw scan can return success on a scan-aborted
+event. The generic inverse 5 GHz channel arithmetic accepted 5995 MHz
+as channel 199, shadowing its actual 6 GHz primary 9. Native resolution
+now filters the band-specific conversion through the physical primary
+inventory. The independent frequency-grid regression covers all 101
+primaries and unsupported grid points, including the 4.9 GHz exception.
+
+The maintained scan harness now checks exactly one expected terminal
+notification for every request. On the actual Wyse PCI radio, the
+corrected module completed 110 natural scans and 36 intentional aborts
+(140 repeated cycles plus initial band and restart checks). The full
+5955/5975/5995/6015 MHz scan explicitly finished; the repeated 6 GHz
+test uses 5995 MHz, not the previously unaffected 5955 MHz. Active
+scan rejection, physical interface activation, unbind/rebind/unload
+passed. Both native retirement receipts were fault-free. Stock boot,
+firmware digests and wired management verified after restoration;
+hardware lease released.
+
+Exact tested source d2548c3e881c39014592e6ad0cd15dfee17f27f3;
+573 cfg80211/MT7925 tests passed, three ignored; strict Clippy passed.
+Production stack maxima 1896 and 936 bytes, pinned kernel ABI
+unchanged. Evidence: mt7925-control-360-20261208/native-scan-frequency-20261209.
+This qualifies passive scanning, not active TX, MLME association,
+keys, or general per-WCID event fencing.
