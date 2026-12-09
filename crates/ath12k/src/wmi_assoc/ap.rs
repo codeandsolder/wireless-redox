@@ -617,7 +617,7 @@ pub fn negotiate(
     a.ht_rates = &n.ht[..n.ht_len];
     a.he.mcs = &n.he[..n.he_len];
     a.eht.mcs = &n.eht[..n.eht_len];
-    SingleAssociation::new(target, a)
+    SingleAssociation::new(target, &a)
 }
 
 fn vht_capability(peer: u32, local: u32) -> u32 {

@@ -534,7 +534,7 @@ impl SingleAssociation {
     ///
     /// # Errors
     /// Invalid target, unsupported multi-link input, capabilities or flags.
-    pub fn new(target: Target, input: Association<'_>) -> Result<Self, Error> {
+    pub fn new(target: Target, input: &Association<'_>) -> Result<Self, Error> {
         if input.mlo.is_some() {
             return Err(Error::Capability);
         }
@@ -567,7 +567,7 @@ impl SingleAssociation {
                     ..input.eht
                 },
                 mlo: None,
-                ..input
+                ..*input
             },
             rates,
             ht,
@@ -589,7 +589,7 @@ impl SingleAssociation {
         self.scalar.flags.basic & Flags::PMF != 0
     }
 
-    /// Whether the original negotiated association uses QoS.
+    /// Whether the original negotiated association uses `QoS`.
     #[must_use = "select the negotiated queue geometry"]
     pub const fn qos(&self) -> bool {
         self.scalar.flags.basic & Flags::QOS != 0

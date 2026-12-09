@@ -356,7 +356,7 @@ fn single_association_owns_all_negotiated_variable_parameters() -> Result<(), St
             .write(target, &mut expected)
             .map_err(|e| format!("{e:?}"))?;
         (
-            SingleAssociation::new(target, input).map_err(|e| format!("{e:?}"))?,
+            SingleAssociation::new(target, &input).map_err(|e| format!("{e:?}"))?,
             len,
         )
     };
@@ -370,7 +370,7 @@ fn single_association_owns_all_negotiated_variable_parameters() -> Result<(), St
     assert!(
         SingleAssociation::new(
             target,
-            Association {
+            &Association {
                 nss: 0,
                 ..Association::default()
             }
@@ -380,7 +380,7 @@ fn single_association_owns_all_negotiated_variable_parameters() -> Result<(), St
     assert!(
         SingleAssociation::new(
             target,
-            Association {
+            &Association {
                 nss: 1,
                 legacy_rates: &[0; 129],
                 ..Association::default()
