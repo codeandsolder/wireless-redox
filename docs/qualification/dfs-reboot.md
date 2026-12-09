@@ -40,3 +40,36 @@ qualification-20261205-genl/wyse-native-6.18.64-13a2e57e/native-kernel
 supports these options; the older minimal same-kernel-client image
 does not. Run scripts/dfs-store-qualification.sh with that image,
 the matching WIRELESS_REDOX_DFS_STORE_TEST=1 module and actual daemon.
+
+## Abrupt loss of power (#390)
+
+After the two independent clean boots, the qualification creates another
+test-only journal with completed 60-second CAC on channels 52 and 56,
+a modeled radar report on channel 60, and untouched channel 64. It
+reserves AP initiation on channel 52, verifies TX admission is closed
+before the real durable exposure ACK, acknowledges the modeled monitor
+start, verifies admission, then models a radar event and immediate
+revocation. The final radar report is deliberately never checkpointed.
+
+The guest signals readiness only after the actual durable exposure ACK
+and the unsaved modeled radar transition. The host sends SIGKILL to
+the QEMU process, with no guest unmount, synchronization, daemon exit,
+or orderly kernel restart. A separate QEMU process boots the same
+disk; ext4 journal recovery must preserve the acknowledged exposure
+snapshot. Both module lifecycles verify the restored state and actual
+RF reservation gates:
+
+- Channel 52: full 1800000 ms NOP from recovery; AP initiation denied.
+- Channel 56: original indefinite 60000 ms CAC credit; AP reservation
+  succeeds (no physical TX is attempted).
+- Channel 60: independently retained 1770001 ms remaining NOP;
+  AP initiation denied.
+- Channel 64: unchanged usable state; AP initiation still needs CAC.
+
+No qualified UTC clock was present. The clean fixture was independently
+retained across the abrupt power cut. Asus qualification completed all
+four separate kernel boots, including ext4 recovery and two explicit
+crash-history verifications, with the original concurrent daemon and
+module-lifetime tests. The matching ARM64 module linked with a maximum
+1520-byte probe frame. The test only models RF events; this establishes
+the real storage and restart behavior, not physical detector operation.

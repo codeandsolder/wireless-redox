@@ -12,7 +12,16 @@ shift 5
 : "${1:?managed compiler required}"
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 work=$(mktemp -d "$scratch/dfs-store-vm.XXXXXXXX")
-trap 'rm -rf -- "$work"' EXIT HUP INT TERM
+vm_pid=
+cleanup() {
+    if test -n "$vm_pid"; then
+        kill -KILL "$vm_pid" 2>/dev/null || :
+        wait "$vm_pid" 2>/dev/null || :
+    fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 . "$here/reference/build-fixture.sh"
 compile_fixture "$work" "$here/reference/dfs_store_init.c" init "$@" -std=gnu17 -O2 -Wall -Wextra -Werror
 (cd "$work"; "$@" -static init.o -o init)
@@ -44,16 +53,28 @@ gzip -n "$work/initramfs.cpio"
 # or privileges, and all disk artifacts are removed by the scratch trap.
 truncate -s 32M "$work/journal.ext4"
 mkfs.ext4 -q -F "$work/journal.ext4"
-for boot in first second; do
-    log="$work/$boot.log"
-    if ! timeout 120 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 384M \
+run_guest() {
+    exec qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 384M \
         -nodefaults -nographic -serial stdio -no-reboot -kernel "$image" \
         -drive "file=$work/journal.ext4,format=raw,if=virtio,cache=none" \
-        -initrd "$work/initramfs.cpio.gz" -append "console=ttyS0 loglevel=7 rdinit=/init panic=-1" \
-        > "$log" 2>&1; then
-        cat "$log"
-        exit 1
-    fi
+        -initrd "$work/initramfs.cpio.gz" -append "console=ttyS0 loglevel=7 rdinit=/init panic=-1 -- $1"
+}
+clean_boot() {
+    log=$1
+    (run_guest "$2") > "$log" 2>&1 &
+    vm_pid=$!
+    elapsed=0
+    while kill -0 "$vm_pid" 2>/dev/null; do
+        if test "$elapsed" -ge 1200; then cat "$log"; exit 1; fi
+        sleep 0.1
+        elapsed=$((elapsed + 1))
+    done
+    if ! wait "$vm_pid"; then cat "$log"; exit 1; fi
+    vm_pid=
+}
+for boot in first second; do
+    log="$work/$boot.log"
+    clean_boot "$log" clean
     printf '\n=== DFS persistent boot %s ===\n' "$boot"
     cat "$log"
     test "$(rg -c 'DFS STORE PASS clock=' "$log")" -eq 2
@@ -68,10 +89,44 @@ for boot in first second; do
         test "$(rg -c 'DFS STORE REBOOT FIXTURE COMMITTED' "$log")" -eq 1
         test "$(rg -c 'DFS STORE REBOOT HISTORY RETAINED' "$log")" -eq 1
     else
-        ! rg -qF 'DFS STORE INITIAL MISSING' "$log"
-        ! rg -qF 'DFS STORE REBOOT FIXTURE COMMITTED' "$log"
+        if rg -qF 'DFS STORE INITIAL MISSING' "$log"; then exit 1; fi
+        if rg -qF 'DFS STORE REBOOT FIXTURE COMMITTED' "$log"; then exit 1; fi
         test "$(rg -c 'DFS STORE RETAINED JOURNAL' "$log")" -eq 2
         test "$(rg -c 'DFS STORE REBOOT HISTORY RETAINED' "$log")" -eq 2
     fi
 done
 printf 'DFS STORE INDEPENDENT BOOTS PASS\n'
+
+# Make an abrupt power cut only after the actual durable exposure ACK and
+# modeled unsaved radar report. The guest is intentionally left mounted.
+log="$work/crash.log"
+(run_guest crash) > "$log" 2>&1 &
+vm_pid=$!
+elapsed=0
+until rg -qF 'DFS STORE POWER CUT READY' "$log"; do
+    if ! kill -0 "$vm_pid" 2>/dev/null || test "$elapsed" -ge 1200; then
+        cat "$log"
+        exit 1
+    fi
+    sleep 0.1
+    elapsed=$((elapsed + 1))
+done
+kill -KILL "$vm_pid"
+if wait "$vm_pid" 2>/dev/null; then
+    echo "VM did not terminate abruptly" >&2
+    exit 1
+fi
+vm_pid=
+cat "$log"
+rg -qF 'DFS STORE CRASH EXPOSURE COMMITTED RADAR NOT SAVED' "$log"
+if rg -qF 'DFS STORE PERSISTENT BOOT PASS' "$log"; then exit 1; fi
+
+log="$work/recover.log"
+clean_boot "$log" verify-crash
+cat "$log"
+test "$(rg -c 'DFS STORE CRASH HISTORY RETAINED' "$log")" -eq 2
+test "$(rg -c 'DFS STORE REBOOT HISTORY RETAINED' "$log")" -eq 2
+test "$(rg -c 'DFS STORE PASS clock=None' "$log")" -eq 2
+rg -qF 'DFS STORE PERSISTENT BOOT PASS' "$log"
+if rg -qF 'DFS STORE CRASH EXPOSURE COMMITTED RADAR NOT SAVED' "$log"; then exit 1; fi
+printf 'DFS STORE ABRUPT POWER LOSS PASS\n'
