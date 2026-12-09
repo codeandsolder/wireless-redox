@@ -924,6 +924,32 @@ impl Mapping {
         Ok(())
     }
 
+    /// Execute an aggregate TCL phase through the original powered mapping.
+    pub(super) fn with_tcl_halt(
+        &self,
+        session: &mut dp_hw::tcl_halt::Session,
+        operation: impl FnOnce(
+            &mut dp_hw::tcl_halt::Session,
+            &mut PoweredRegisterIo<'_>,
+        ) -> core::result::Result<(), dp_hw::tcl_halt::Error<Error>>,
+    ) -> Result {
+        use dp_hw::tcl_halt::Error as TclError;
+        use srng_hw::ReadError;
+        let chip = self.verify_fixed_windows()?;
+        if session.boot() != self.boot || session.chip() != chip {
+            return Err(EINVAL);
+        }
+        operation(session, &mut PoweredRegisterIo(self)).map_err(|error| match error {
+            TclError::Read(ReadError::Access(error)) | TclError::Write(error) => error,
+            TclError::Foreign | TclError::NotPrepared => EINVAL,
+            TclError::Busy => EBUSY,
+            TclError::Timeout => ETIMEDOUT,
+            _ => EIO,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(())
+    }
+
     fn with_ce_halt(
         &self,
         session: &mut ce_hw::halt::Session,
@@ -972,7 +998,7 @@ impl Mapping {
     }
 }
 
-struct PoweredRegisterIo<'a>(&'a Mapping);
+pub(super) struct PoweredRegisterIo<'a>(&'a Mapping);
 
 impl srng_hw::stop::Io for PoweredRegisterIo<'_> {
     type Error = Error;

@@ -295,6 +295,7 @@ mod linux {
     pub(crate) struct PoweredCe {
         owner: Owner,
         session: halt::Session,
+        tcl: dp_hw::tcl_halt::Session,
     }
 
     impl PoweredCe {
@@ -302,6 +303,7 @@ mod linux {
             Self {
                 owner: owner.clone(),
                 session: halt::Session::new(owner.boot(), owner.chip()),
+                tcl: dp_hw::tcl_halt::Session::new(owner.boot(), owner.chip()),
             }
         }
 
@@ -394,6 +396,60 @@ mod linux {
                     mapping.verify_ce_held(&mut peer.session)?;
                     mapping.verify_host_sources_held(second)
                 })
+            })
+        }
+
+        /// Hold both chip-specific TCL common consumer stops after the
+        /// paired local source barrier. Preflight both before asserting
+        /// either request, then recheck the original local and aggregate
+        /// states together. This does not authorize DMA reclamation.
+        pub(crate) fn halt_tcl_group(
+            &mut self,
+            peer: &mut Self,
+            firmware: [&UserPd; 2],
+            stops: [&dp_hw::HostSourceStop; 2],
+        ) -> Result {
+            validate_group(firmware[0], firmware[1])?;
+            for ((session, member), stop) in [&*self, &*peer].into_iter().zip(firmware).zip(stops) {
+                validate_powered_member(&session.owner, member)?;
+                if stop.boot() != session.owner.boot() {
+                    return Err(EINVAL);
+                }
+            }
+
+            firmware[0].with_powered_group(firmware[1], || {
+                for (member, stop) in [&mut *self, &mut *peer].into_iter().zip(stops) {
+                    member.owner.with(|armed| {
+                        let mapping = armed.fixed_mapping()?;
+                        mapping.verify_ce_held(&mut member.session)?;
+                        mapping.verify_host_sources_held(stop)?;
+                        mapping.with_tcl_halt(&mut member.tcl, |session, io| session.prepare(io))
+                    })?;
+                }
+                for member in [&mut *self, &mut *peer] {
+                    member.owner.with(|armed| {
+                        armed
+                            .fixed_mapping()?
+                            .with_tcl_halt(&mut member.tcl, |session, io| session.request(io))
+                    })?;
+                }
+                for member in [&mut *self, &mut *peer] {
+                    member.owner.with(|armed| {
+                        armed
+                            .fixed_mapping()?
+                            .with_tcl_halt(&mut member.tcl, |session, io| session.wait_held(io))
+                    })?;
+                }
+                for (member, stop) in [&mut *self, &mut *peer].into_iter().zip(stops) {
+                    member.owner.with(|armed| {
+                        let mapping = armed.fixed_mapping()?;
+                        mapping.verify_ce_held(&mut member.session)?;
+                        mapping.verify_host_sources_held(stop)?;
+                        mapping
+                            .with_tcl_halt(&mut member.tcl, |session, io| session.verify_held(io))
+                    })?;
+                }
+                Ok(())
             })
         }
 
