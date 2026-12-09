@@ -3,7 +3,10 @@
 //! observable abort/cleanup behavior. Arithmetic outputs use the original
 //! RV32 search oracle (documented in 219-mt7925-engine.md).
 
-use std::{collections::BTreeMap, num::NonZeroU64};
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU32, NonZeroU64},
+};
 use wireless_mt7925::session::Epoch;
 
 const EPOCH: Epoch = Epoch {
@@ -12,7 +15,8 @@ const EPOCH: Epoch = Epoch {
 };
 
 use wireless_mt7925::ftm::engine::{
-    Banks, EngineFailure, EngineFault, EngineHistory, EngineInput, EngineIo, measure,
+    Banks, EngineFailure, EngineFault, EngineHistory, EngineInput, EngineIo, EngineOwner,
+    EngineProgress, EngineTransaction, measure,
 };
 
 const STATUS: u32 = 0x830a_5e88;
@@ -39,6 +43,7 @@ struct Device {
     fail_write: Option<usize>,
     lose_at_write: Option<usize>,
     epoch: Epoch,
+    report: NonZeroU64,
     owned: bool,
     stuck: bool,
 }
@@ -64,6 +69,7 @@ impl Device {
             fail_write: None,
             lose_at_write: None,
             epoch: EPOCH,
+            report: NonZeroU64::MIN,
             owned: true,
             stuck: false,
         }
@@ -89,9 +95,12 @@ impl Device {
 impl EngineIo for Device {
     type Error = BusFault;
 
-    fn verify_owner(&mut self) -> Result<Epoch, Self::Error> {
+    fn verify_owner(&mut self) -> Result<EngineOwner, Self::Error> {
         if self.owned {
-            Ok(self.epoch)
+            Ok(EngineOwner {
+                epoch: self.epoch,
+                report: self.report,
+            })
         } else {
             Err(BusFault::Lost)
         }
@@ -308,5 +317,99 @@ fn rejects_history_from_another_boot_even_with_a_valid_latch() -> Result<(), Str
     );
     assert_eq!(device.writes, 0);
     assert_eq!(history.residual(), None);
+    Ok(())
+}
+
+#[test]
+fn suspended_batches_keep_exact_report_and_poll_progress() -> Result<(), String> {
+    let mut device = Device::new();
+    let owner = device
+        .verify_owner()
+        .map_err(|error| format!("{error:?}"))?;
+    let history = EngineHistory::from_residual(EPOCH, 0);
+    let mut tx =
+        EngineTransaction::new(owner, input()?, history, 20_000).map_err(|_| "transaction")?;
+    let mut batches = 0;
+    let result = loop {
+        let before = device.writes;
+        let polls = device.waits.len();
+        let progress = tx
+            .advance(&mut device, NonZeroU32::MIN)
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(device.writes - before <= 20);
+        assert!(device.waits.len() - polls <= 1);
+        batches += 1;
+        if let EngineProgress::Complete(result) = progress {
+            break result;
+        }
+        assert!(batches < 15_000);
+    };
+    assert_eq!(
+        (result.estimate.raw(), result.passes, result.stages),
+        (90, 1, 2)
+    );
+    assert_eq!(device.uploads, 1344);
+    assert_eq!(tx.into_history().residual(), Some(8));
+    device.idle();
+    Ok(())
+}
+
+#[test]
+fn different_report_in_same_boot_cannot_resume_or_clean_up_old_latch() -> Result<(), String> {
+    let mut device = Device::new();
+    let owner = device
+        .verify_owner()
+        .map_err(|error| format!("{error:?}"))?;
+    let mut tx = EngineTransaction::new(
+        owner,
+        input()?,
+        EngineHistory::from_residual(EPOCH, 0),
+        20_000,
+    )
+    .map_err(|_| "transaction")?;
+    assert_eq!(
+        tx.advance(&mut device, NonZeroU32::new(32).ok_or("batch")?),
+        Ok(EngineProgress::Pending)
+    );
+    let before = device.writes;
+    device.report = NonZeroU64::new(2).ok_or("report")?;
+    assert_eq!(
+        tx.advance(&mut device, NonZeroU32::MIN),
+        Err(EngineFailure::Interrupted {
+            cause: EngineFault::ReportChanged,
+            cleanup: Err(EngineFault::ReportChanged)
+        })
+    );
+    assert_eq!(device.writes, before);
+    assert_eq!(tx.into_history().residual(), None);
+    Ok(())
+}
+
+#[test]
+fn cancel_during_pending_busy_poll_releases_same_owner() -> Result<(), String> {
+    let mut device = Device::new();
+    let owner = device
+        .verify_owner()
+        .map_err(|error| format!("{error:?}"))?;
+    let mut tx = EngineTransaction::new(
+        owner,
+        input()?,
+        EngineHistory::from_residual(EPOCH, 0),
+        20_000,
+    )
+    .map_err(|_| "transaction")?;
+    device.stuck = true;
+    for _ in 0..10 {
+        assert_eq!(
+            tx.advance(&mut device, NonZeroU32::MIN),
+            Ok(EngineProgress::Pending)
+        );
+    }
+    assert_eq!(device.uploads, 0);
+    assert!(device.busy != 0);
+    tx.cancel(&mut device)
+        .map_err(|error| format!("{error:?}"))?;
+    device.idle();
+    assert_eq!(tx.into_history().residual(), Some(0));
     Ok(())
 }

@@ -11,7 +11,8 @@ mod preparation;
 mod transaction;
 
 pub use transaction::{
-    EngineFailure, EngineFault, EngineHistory, EngineIo, EngineMeasurement, measure,
+    EngineFailure, EngineFault, EngineHistory, EngineIo, EngineMeasurement, EngineOwner,
+    EngineProgress, EngineTransaction, measure,
 };
 
 pub use preparation::{PassConfig, Preparation};
