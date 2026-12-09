@@ -2344,7 +2344,7 @@ impl<'a> Plan<'a> {
 
     /// The exact stations affected by a membership rewrite, not all
     /// links of the logical peer. A referenced link can participate in
-    /// routing before it has installed its own STA_REC_MLD.
+    /// routing before it has installed its own `STA_REC_MLD`.
     #[must_use = "fault the affected firmware routing owners on uncertainty"]
     pub fn affects_mld(&self, record: &station::Record) -> bool {
         self.requests.iter().any(|request| {
