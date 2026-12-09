@@ -158,10 +158,23 @@ impl Intent {
 pub struct Terminal {
     route: Route,
     cookie: Option<NonZeroU64>,
+    ethernet: bool,
     published: bool,
 }
 
 impl Terminal {
+    /// Original host Ethernet receipt and whether a physical completion
+    /// was joined. Netlink control frames (even without requested status)
+    /// never contribute to the Linux netdev's transmit packet counters.
+    #[must_use = "account the original netdev packet once"]
+    pub const fn ethernet(&self) -> Option<(Route, bool)> {
+        if self.ethernet {
+            Some((self.route, self.published))
+        } else {
+            None
+        }
+    }
+
     /// Inspect the retained terminal status identity, if originally requested.
     /// Keep the owner until actual publication or definitive destination loss.
     /// The last flag says whether physical publication occurred; only an
@@ -482,6 +495,7 @@ impl<P> Packet<P> {
             Terminal {
                 route: self.route,
                 cookie: self.intent.cookie(),
+                ethernet: matches!(self.intent, Intent::Ethernet),
                 published: false,
             },
         )
@@ -1073,6 +1087,7 @@ where
         Ok(Terminal {
             route: publication.route(),
             cookie: publication.reservation.intent.cookie(),
+            ethernet: matches!(publication.reservation.intent, Intent::Ethernet),
             published: true,
         })
     }
@@ -1105,6 +1120,7 @@ where
         Terminal {
             route: publication.route(),
             cookie: publication.reservation.intent.cookie(),
+            ethernet: matches!(publication.reservation.intent, Intent::Ethernet),
             published: false,
         }
     }
