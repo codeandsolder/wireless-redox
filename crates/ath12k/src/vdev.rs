@@ -323,13 +323,13 @@ pub struct TxConfig {
     address: [u8; 6],
     bssid: [u8; 6],
     revision: u64,
-    radar_revision: u64,
+    radar_revision: u32,
 }
 impl TxConfig {
     // Stamp the transport's original ingress observation sequence. The
     // route equality check at TCL publication rejects a staged descriptor
     // even if the upper owner has since completed the radar handoff.
-    pub(crate) const fn with_radar_revision(mut self, revision: u64) -> Self {
+    pub(crate) const fn with_radar_revision(mut self, revision: u32) -> Self {
         self.radar_revision = revision;
         self
     }

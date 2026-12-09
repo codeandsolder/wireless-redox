@@ -865,8 +865,8 @@ fn radar(
         2,
         0x1234_5678,
         1,
-        0xfffffff3,
-        0xffffff80,
+        0xffff_fff3,
+        0xffff_ff80,
     ] {
         payload.extend_from_slice(&word.to_le_bytes());
     }

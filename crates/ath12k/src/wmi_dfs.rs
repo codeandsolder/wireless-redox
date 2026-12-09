@@ -153,13 +153,14 @@ pub struct Observation {
     pub radar: Radar,
 }
 
-/// Exact host delivery of one original radar report. The firmware does not
-/// supply a sequence; the ingress owner allocates this receipt before
+/// Exact host delivery of one original radar report.
+///
+/// The firmware does not supply a sequence; the ingress owner allocates this receipt before
 /// releasing its serialization. It is not a CAC or physical stop proof.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Receipt {
     radio: Radio,
-    serial: u64,
+    serial: u32,
 }
 
 impl Receipt {
@@ -168,6 +169,13 @@ impl Receipt {
     pub const fn radio(self) -> Radio {
         self.radio
     }
+
+    /// Monotonic host ordering within this exact radio boot. This lets
+    /// concurrent ingress callbacks enqueue in original observation order.
+    #[must_use]
+    pub const fn serial(self) -> u32 {
+        self.serial
+    }
 }
 
 /// Bounded, allocation-free handoff from IRQ ingress to the original
@@ -175,8 +183,8 @@ impl Receipt {
 /// an acknowledgment cannot skip over an earlier undelivered report.
 #[derive(Debug)]
 pub(crate) struct Delivery {
-    observed: u64,
-    completed: u64,
+    observed: u32,
+    completed: u32,
 }
 
 impl Delivery {
@@ -187,7 +195,7 @@ impl Delivery {
         }
     }
 
-    pub(crate) const fn revision(&self) -> u64 {
+    pub(crate) const fn revision(&self) -> u32 {
         self.observed
     }
 

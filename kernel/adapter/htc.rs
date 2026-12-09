@@ -903,7 +903,10 @@ impl<P: Protocol> Controller<P> {
     ) -> core::result::Result<(), htc_ingress::Error> {
         let mut ingress = self.shared.ingress.lock();
         self.admission()?;
-        Ok(ingress.transport_mut()?.complete_radar(receipt)?)
+        ingress
+            .transport_mut()?
+            .complete_radar(receipt)
+            .map_err(htc_ingress::Error::Transport)
     }
 
     pub(crate) fn regulatory_programmed(&self) -> core::result::Result<bool, htc_ingress::Error> {

@@ -209,7 +209,7 @@ fn actual_boot_and_pipe_routing_preserves_pending_control_and_credits() -> Resul
     assert_eq!(transport.control_phase(), ControlPhase::Awaiting);
     let frame = wmi_fixture::htc_event(endpoint, &REPORT)?;
     let second = receipt(check(transport.receive(BOOT, 2, &frame, None))?)?;
-    assert_ne!(first, second);
+    assert!(first.serial() < second.serial());
     assert_eq!(
         transport.complete_radar(second),
         Err(transport::Error::Radar(wmi_dfs::Error::Receipt))

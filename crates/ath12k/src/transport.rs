@@ -449,7 +449,7 @@ pub struct Reservation {
     header: Header,
     credits: u32,
     purpose: Purpose,
-    radar_revision: u64,
+    radar_revision: u32,
 }
 
 impl Reservation {
