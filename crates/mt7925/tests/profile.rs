@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-use wireless_ieee80211::channel::Band;
+use wireless_ieee80211::channel::{Band, Channel};
 use wireless_mt7925::{
     capability::Capabilities,
     legacy::{self, Modulation},
@@ -361,4 +361,46 @@ fn management_rate_selection_matches_band_basic_rate_inventory() {
     assert_eq!(legacy::fixed_phy(18), Some(Phy::Ofdm));
     assert_eq!(legacy::fixed_phy(26), Some(Phy::He));
     assert_eq!(legacy::fixed_phy(27), None);
+}
+
+#[test]
+fn physical_frequency_resolution_never_confuses_bands() {
+    // All supported primary centers, independently specified by IEEE
+    // channel ranges and spacing. In particular 5995 MHz is 6 GHz ch9,
+    // not the arithmetic 5 GHz ch199.
+    let inventory = [
+        (Band::Ghz2, 1, 13, 1, 2_407_000),
+        (Band::Ghz5, 36, 64, 4, 5_000_000),
+        (Band::Ghz5, 100, 144, 4, 5_000_000),
+        (Band::Ghz5, 149, 177, 4, 5_000_000),
+        (Band::Ghz6, 1, 233, 4, 5_950_000),
+    ];
+    let mut expected = std::collections::BTreeMap::new();
+    expected.insert(
+        2_484_000,
+        Channel {
+            band: Band::Ghz2,
+            number: 14,
+        },
+    );
+    for (band, first, last, step, base) in inventory {
+        for number in (first..=last).step_by(step) {
+            assert!(
+                expected
+                    .insert(base + u32::from(number) * 5_000, Channel { band, number })
+                    .is_none()
+            );
+        }
+    }
+    for frequency in
+        (2_400_000..=7_125_000)
+            .step_by(5_000)
+            .chain([2_484_000, 5_995_001, 0, u32::MAX])
+    {
+        assert_eq!(
+            regulatory::primary_from_frequency_khz(frequency),
+            expected.get(&frequency).copied(),
+            "{frequency} kHz"
+        );
+    }
 }
