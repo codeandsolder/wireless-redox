@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Portable behavior tests for the actual kernel adapter's factory key parser.
 
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "shared kernel adapter requires restricted visibility under unreachable_pub"
+)]
 #[path = "../../../kernel/adapter/wave7_dfs_identity_key.rs"]
 mod identity;
 

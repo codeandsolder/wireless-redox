@@ -3,10 +3,10 @@
 
 /// Immutable factory board record, validated before deriving either key.
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub struct FactoryIdentity([u8; 12]);
+pub(crate) struct FactoryIdentity([u8; 12]);
 
 impl FactoryIdentity {
-    pub fn from_factory_record(bytes: [u8; 12]) -> Option<Self> {
+    pub(crate) fn from_factory_record(bytes: [u8; 12]) -> Option<Self> {
         fn valid(mac: &[u8]) -> bool {
             mac[0].trailing_zeros() >= 2 && mac.iter().any(|byte| *byte != 0)
         }
@@ -19,13 +19,13 @@ impl FactoryIdentity {
     }
 
     /// Stable key for the integrated physical radio.
-    pub fn ipq5332_key(self) -> [u8; 16] {
+    pub(crate) fn ipq5332_key(self) -> [u8; 16] {
         self.key(0)
     }
 
     /// Stable key for the hybrid physical radio, irrespective of 5/6 GHz
     /// front-end selection. This is not a firmware PDEV or link index.
-    pub fn qcn6432_key(self) -> [u8; 16] {
+    pub(crate) fn qcn6432_key(self) -> [u8; 16] {
         self.key(1)
     }
 
