@@ -5,6 +5,8 @@ use kernel::prelude::*;
 mod clock;
 #[path = "../adapter/dfs_store.rs"]
 mod dfs_store;
+#[path = "dfs_store_test_inventory.rs"]
+mod inventory;
 #[path = "dfs_store_test_reboot.rs"]
 mod reboot;
 use wireless_cfg80211::regulatory::dfs_io::{Operation, RadioKey};
@@ -78,6 +80,7 @@ fn run() -> Result {
     }
     recovery_roundtrip(&broker)?;
     reboot::exercise(&broker)?;
+    inventory::exercise(&broker)?;
     pr_info!("DFS STORE PASS clock={:?}\n", clock.clock);
     Ok(())
 }
@@ -93,9 +96,10 @@ fn recovery_roundtrip(broker: &kernel::sync::Arc<dfs_store::Broker>) -> Result {
         broker.clone(),
         key,
         NonZeroU64::MIN,
-        [DfsSlot::empty(); 1],
+        &[channel],
         &[channel],
         1_800_000,
+        |_| Ok([DfsSlot::empty(); 1]),
     )?;
     if !matches!(history.dfs()[0].state(), Some((c, DfsState::NonOccupancy { .. })) if c == channel)
     {
@@ -218,9 +222,10 @@ fn checkpoint_roundtrip(
         broker.clone(),
         key,
         core::num::NonZeroU64::MIN,
-        [wireless_cfg80211::regulatory::DfsSlot::empty(); 1],
+        &[channel],
         &[channel],
         1_800_000,
+        |_| Ok([wireless_cfg80211::regulatory::DfsSlot::empty(); 1]),
     )?;
     pr_info!("DFS STORE EXCLUSIVE JOURNAL PASS\n");
     Ok(())
@@ -241,9 +246,10 @@ fn check_exclusive(
             broker.clone(),
             key,
             radio,
-            [DfsSlot::empty(); 1],
+            &[channel],
             &[channel],
             1_800_000,
+            |_| Ok([DfsSlot::empty(); 1]),
         ) {
             Err(EBUSY) => (),
             _ => return Err(EINVAL),
@@ -281,9 +287,10 @@ fn concurrent(index: u32) -> Result {
         broker,
         RadioKey([index; 16]),
         NonZeroU64::new(u64::from(index)).ok_or(EINVAL)?,
-        [DfsSlot::empty(); 1],
+        &[channel],
         &[channel],
         1_800_000,
+        |_| Ok([DfsSlot::empty(); 1]),
     )?;
     if !matches!(history.dfs()[0].state(), Some((c, DfsState::NonOccupancy { .. })) if c == channel)
     {

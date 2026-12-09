@@ -346,16 +346,39 @@ impl Journal {
     /// Restore the journal after the daemon connects. Missing/corrupt state
     /// conservatively retains possible NOP on every supplied physical DFS
     /// primary; it is not equivalent to explicit first installation.
+    /// Allocate the union of complete physical inventory and retained
+    /// historical channels after loading, never from the active band alone.
+    /// The caller supplies board-qualified unknown-exposure candidates,
+    /// not arbitrary country hints. Call in process context before RF
+    /// publication, and use the original allocated History in the owner.
     pub(crate) fn recover<D: AsRef<[DfsSlot]> + AsMut<[DfsSlot]>>(
         broker: Arc<Broker>,
         key: RadioKey,
         radio: NonZeroU64,
-        dfs: D,
+        physical: &[Channel],
         possible_dfs: &[Channel],
         nop_ms: u64,
+        allocate: impl FnOnce(usize) -> Result<D>,
     ) -> Result<(Self, History<D>)> {
+        if possible_dfs
+            .iter()
+            .enumerate()
+            .any(|(i, channel)| !physical.contains(channel) || possible_dfs[..i].contains(channel))
+        {
+            return Err(EINVAL);
+        }
         let lease = Lease::reserve(broker, key, radio)?;
         let reply = lease.broker.transact(Operation::Load, key, &[])?;
+        let records = match reply.status {
+            Status::Ok => Some(reply.journal()),
+            Status::Missing | Status::Invalid => None,
+            Status::Io => return Err(EIO),
+        };
+        let capacity = History::<D>::recovery_capacity(physical, records).map_err(|_| EINVAL)?;
+        let dfs = allocate(capacity)?;
+        if dfs.as_ref().len() < capacity {
+            return Err(ENOMEM);
+        }
         let now = monotonic_ms();
         let clock = reply.clock.and_then(|sample| sample.at(now));
         let (installation, history) = match reply.status {

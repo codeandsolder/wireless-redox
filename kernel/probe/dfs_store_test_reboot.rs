@@ -219,11 +219,21 @@ pub(super) fn with_recovered_owner(
     key: RadioKey,
     use_owner: impl FnOnce(&Journal, &mut Owner<'_, Policy<'_>>, u64) -> Result,
 ) -> Result {
-    let mut slots = KVVec::new();
-    slots.resize(CHANNELS.len(), DfsSlot::empty(), GFP_KERNEL)?;
     let radio = NonZeroU64::new(8).ok_or(EINVAL)?;
-    let (journal, history) =
-        Journal::recover(broker, key, radio, slots.as_mut_slice(), &CHANNELS, NOP)?;
+    let mut slots = KVVec::new();
+    let slots = &mut slots;
+    let (journal, history) = Journal::recover(
+        broker,
+        key,
+        radio,
+        &CHANNELS,
+        &CHANNELS,
+        NOP,
+        move |capacity| {
+            slots.resize(capacity, DfsSlot::empty(), GFP_KERNEL)?;
+            Ok(slots.as_mut_slice())
+        },
+    )?;
     let now = history.last_time();
     // Assert a real new monotonic domain rather than reusing the modeled one.
     if now >= START {

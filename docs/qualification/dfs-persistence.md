@@ -42,7 +42,17 @@ boot, upgrade or package installation.
 
 Production module must own the broker registration and file-operation
 lifetime. Recover with the stable physical hardware key, a new runtime radio
-epoch, complete physical DFS inventory and applicable NOP. Reconcile current
+epoch, complete physical primary inventory, qualified possible DFS exposure
+candidates (a subset of that inventory), and applicable NOP. The journal
+loads before allocating the history: supply an allocator callback, e.g.
+`|count| Arena::allocate(count, DfsSlot::empty)`. The capacity includes
+the exact union of validated retained records and current physical primaries,
+not merely the currently selected band or enabled regulatory channels.
+Consequently the QCN6432 may select 6 GHz without losing retained 5 GHz
+CAC/NOP or blocking non-DFS operation. Previously recorded channels outside
+today's inventory are not interpreted as permission for new channels.
+Unknown-history candidates must be unique and physically possible; an invalid
+inventory is a caller error, not evidence of physical relocation. Reconcile current
 detector qualification. Obtain optional clock sample and allocate snapshot
 buffer outside the owner lock; under the lock call Journal::begin, then write
 outside the lock and complete against the original owner under the lock.

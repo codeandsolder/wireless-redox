@@ -11,7 +11,7 @@
 use core::num::NonZeroU64;
 use wireless_ieee80211::channel::{Band, Channel};
 
-use super::{Coverage, DfsSlot, DfsState, Error, Owner, PolicyProvider, spectral_overlap};
+use super::{Coverage, DfsSlot, DfsState, Error, History, Owner, PolicyProvider, spectral_overlap};
 use crate::regulatory::geometry::valid_primary;
 
 const MAGIC: &[u8; 8] = b"WRDFS\x01\0\0";
@@ -331,6 +331,35 @@ pub fn new_installation_journal(
     let checksum = crc(header);
     put32(header, 28, checksum);
     Ok(HEADER)
+}
+
+impl<D: AsRef<[DfsSlot]>> History<D> {
+    /// Capacity for the exact union of the complete physical inventory and
+    /// retained journal channels. A previous profile may contain channels
+    /// absent from today's physical capabilities or regulatory view.
+    /// Missing history still requires room for every physical primary.
+    /// # Errors
+    /// Invalid or duplicate physical channels, malformed journal or overflow.
+    pub fn recovery_capacity(physical: &[Channel], journal: Option<&[u8]>) -> Result<usize, Error> {
+        if physical.iter().enumerate().any(|(i, channel)| {
+            !channel
+                .frequency_khz()
+                .is_some_and(|freq| valid_primary(channel.band, freq))
+                || physical[..i].contains(channel)
+        }) {
+            return Err(Error::Evidence);
+        }
+        let mut capacity = physical.len();
+        if let Some(bytes) = journal {
+            let (_, records) = validated_records(bytes)?;
+            for record in records {
+                if !physical.contains(&Saved::read(record)?.channel) {
+                    capacity = capacity.checked_add(1).ok_or(Error::Capacity)?;
+                }
+            }
+        }
+        Ok(capacity)
+    }
 }
 
 pub(super) fn restore_records(

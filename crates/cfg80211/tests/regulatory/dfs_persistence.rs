@@ -445,3 +445,99 @@ fn lost_start_receipt_is_not_clean_retirement_but_unarmed_reservation_is() -> Re
     );
     Ok(())
 }
+
+#[test]
+fn recovery_capacity_is_union_of_retained_history_and_physical_inventory() -> Result<(), Error> {
+    type H = History<[DfsSlot; 12]>;
+    let mut rf = radio()?;
+    let end = cac(&mut rf.owner(), def(Band::Ghz5, 52)?, 0)?;
+    radar(&mut rf.owner(), def(Band::Ghz5, 100)?, end)?;
+    let bytes = checkpoint(&mut rf.owner(), end + 1, None)?;
+    let physical = [ch(Band::Ghz6, 1), ch(Band::Ghz6, 5), ch(Band::Ghz5, 52)];
+    assert_eq!(H::recovery_capacity(&physical, Some(&bytes))?, 4);
+    assert_eq!(H::recovery_capacity(&physical, None)?, 3);
+    assert_eq!(H::recovery_capacity(&[], Some(&bytes))?, 2);
+    assert_eq!(
+        H::recovery_capacity(&[physical[0], physical[0]], Some(&bytes)),
+        Err(Error::Evidence)
+    );
+    assert_eq!(
+        H::recovery_capacity(&physical, Some(&bytes[..bytes.len() - 1])),
+        Err(Error::Evidence)
+    );
+    Ok(())
+}
+
+#[test]
+fn band_switch_preserves_radar_and_cac_without_blocking_new_band() -> Result<(), Error> {
+    let mut rf = radio()?;
+    let end = cac(&mut rf.owner(), def(Band::Ghz5, 52)?, 0)?;
+    radar(&mut rf.owner(), def(Band::Ghz5, 100)?, end)?;
+    let bytes = checkpoint(&mut rf.owner(), end + 1, None)?;
+    let new = [entry(ch(Band::Ghz6, 1)), entry(ch(Band::Ghz6, 5))];
+    let new_rules = [rule(5_945_000, 5_985_000, 40_000)];
+    let old = [CHANNELS[0], CHANNELS[4]];
+    let physical = new.map(|entry| entry.channel);
+    let capacity = History::<Vec<DfsSlot>>::recovery_capacity(&physical, Some(&bytes))?;
+    let history = History::restore(
+        NonZeroU64::MIN,
+        installation()?,
+        0,
+        None,
+        vec![DfsSlot::empty(); capacity],
+        &bytes,
+    )
+    .map_err(|(error, _)| error)?;
+    let mut rf = Authority::start(
+        Resources {
+            history,
+            policy: policy(&new, &new_rules),
+            grants: [GrantSlot::empty(); 1],
+            networks: [],
+        },
+        0,
+    )
+    .map_err(|(error, _)| error)?;
+    let mut owner = rf.owner();
+    let request = tx(
+        def(Band::Ghz6, 1)?,
+        Operation::Initiate(PowerClass::Lpi),
+        DAY,
+    );
+    let grant = owner.request(request, 0)?;
+    assert!(owner.validate(grant.ticket, true, 0).is_ok());
+    owner.release_after_drain(grant.ticket, None, 0)?;
+    let switched = checkpoint(&mut owner, 0, None)?;
+    // A cold return to the original band must retain the old qualified CAC
+    // and radar deadline, even though neither was in the intervening policy.
+    let physical = old.map(|entry| entry.channel);
+    let capacity = History::<Vec<DfsSlot>>::recovery_capacity(&physical, Some(&switched))?;
+    let history = History::restore(
+        NonZeroU64::new(2).ok_or(Error::Time)?,
+        installation()?,
+        100,
+        None,
+        vec![DfsSlot::empty(); capacity],
+        &switched,
+    )
+    .map_err(|(error, _)| error)?;
+    let mut restored = Authority::start(
+        Resources {
+            history,
+            policy: policy(&old, &RULES),
+            grants: [GrantSlot::empty(); 1],
+            networks: [],
+        },
+        100,
+    )
+    .map_err(|(error, _)| error)?;
+    let mut owner = restored.owner();
+    assert!(owner.request(ap(def(Band::Ghz5, 52)?), 100).is_ok());
+    assert_eq!(
+        owner.dfs_state(CHANNELS[4].channel, 100)?,
+        DfsState::NonOccupancy {
+            until_ms: NOP + 100
+        }
+    );
+    Ok(())
+}
