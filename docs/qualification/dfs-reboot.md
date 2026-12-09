@@ -73,3 +73,33 @@ crash-history verifications, with the original concurrent daemon and
 module-lifetime tests. The matching ARM64 module linked with a maximum
 1520-byte probe frame. The test only models RF events; this establishes
 the real storage and restart behavior, not physical detector operation.
+
+## Qualified Linux clock evidence (#392)
+
+Two additional independent QEMU boots use the actual daemon's read-only
+adjtimex implementation and kernel broker, not an injected clock provider.
+The isolated guest sets its own realtime clock to a fixed test epoch and
+sets Linux time quality with ADJ_STATUS, ADJ_MAXERROR (2000000 us) and
+ADJ_ESTERROR. No host clock is changed; controlled time quality is a
+fixture, not evidence that a real NTP source is synchronized.
+
+The seed boot verifies that the unsynchronized clock supplies no bounds,
+then qualifies the clock and saves the original modeled CAC and two
+independent radar histories with an actual UTC sample. Both bounds must
+retain the supplied nonzero error (interval width at least 4000 ms).
+The verification boot starts 600 seconds later, initially unsynchronized.
+The real Journal::recover retains both original remaining NOPs until
+qualified time becomes available. A guest process establishes qualified
+time while the original RF authority remains live. Journal::clock and
+Owner::reconcile_dfs_clock refine both deadlines, retaining their
+independent 30-second separation and unaffected CAC/usable states.
+A separate recovery under qualified time checks the actual Load response
+path. With that authority still live, the guest steps realtime backward
+600 seconds, requalifies the clock and confirms neither established
+deadline changes. All transitions use the actual daemon and kernel clock
+sample; only RF observations and elapsed offline time are modeled.
+
+Actual Asus qualification: all six independent guest boots passed,
+including the clean, abrupt-power-loss and qualified-clock cases.
+Both x86_64 and ARM64 modules linked; the ARM64 probe maximum compiler
+reported frame remains 1520 bytes. No production RF or host-time changes.

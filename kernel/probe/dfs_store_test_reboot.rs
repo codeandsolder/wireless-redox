@@ -5,10 +5,10 @@
 use core::num::NonZeroU64;
 use kernel::{prelude::*, sync::Arc};
 use wireless_cfg80211::regulatory::{
-    Authority, CacOutcome, ChannelDef, Classes, DfsRegion, DfsRegions, DfsSlot, DfsState,
-    Environment, GrantSlot, History, InstallationId, Limits, Operation, Owner, Phy, Policy,
-    PowerClass, PowerEvidence, RadioChannel, RadioFeatures, Request, Resources, Restrictions, Rule,
-    Source, Width,
+    Authority, CacOutcome, ChannelDef, Classes, ClockBounds, DfsRegion, DfsRegions, DfsSlot,
+    DfsState, Environment, GrantSlot, History, InstallationId, Limits, Operation, Owner, Phy,
+    Policy, PowerClass, PowerEvidence, RadioChannel, RadioFeatures, Request, Resources,
+    Restrictions, Rule, Source, Width,
     dfs_io::{Operation as Storage, RadioKey, Status},
 };
 use wireless_ieee80211::channel::{Band, Channel};
@@ -17,15 +17,15 @@ use super::dfs_store::{Broker, Journal};
 
 const KEY: RadioKey = RadioKey([7; 16]);
 const CRASH_KEY: RadioKey = RadioKey([8; 16]);
-const NOP: u64 = 1_800_000;
-const CAC: u64 = 60_000;
+pub(super) const NOP: u64 = 1_800_000;
+pub(super) const CAC: u64 = 60_000;
 // Use a deliberately different monotonic epoch from the guest's boot time.
 const START: u64 = 10_000_000;
-const FIRST_RADAR: u64 = START + CAC + 1;
-const SECOND_RADAR: u64 = FIRST_RADAR + 30_000;
-const SAVED: u64 = SECOND_RADAR + 20_000;
+pub(super) const FIRST_RADAR: u64 = START + CAC + 1;
+pub(super) const SECOND_RADAR: u64 = FIRST_RADAR + 30_000;
+pub(super) const SAVED: u64 = SECOND_RADAR + 20_000;
 
-const CHANNELS: [Channel; 4] = [
+pub(super) const CHANNELS: [Channel; 4] = [
     Channel {
         band: Band::Ghz5,
         number: 52,
@@ -114,10 +114,20 @@ fn request(channel: Channel) -> Result<Request> {
 
 #[inline(never)]
 fn save(broker: &Broker, key: RadioKey, owner: &mut Owner<'_, Policy<'_>>, now: u64) -> Result {
+    save_with_clock(broker, key, owner, now, None)
+}
+
+pub(super) fn save_with_clock(
+    broker: &Broker,
+    key: RadioKey,
+    owner: &mut Owner<'_, Policy<'_>>,
+    now: u64,
+    clock: Option<ClockBounds>,
+) -> Result {
     let installation = InstallationId::new(key.0).ok_or(EINVAL)?;
     let mut bytes = Journal::buffer(owner.dfs_checkpoint_capacity())?;
     let snapshot = owner
-        .begin_dfs_checkpoint(installation, now, None, &mut bytes)
+        .begin_dfs_checkpoint(installation, now, clock, &mut bytes)
         .map_err(|_| EINVAL)?;
     let response = broker.transact(Storage::Save, key, &bytes[..snapshot.encoded_len()])?;
     if response.status != Status::Ok {
@@ -159,7 +169,9 @@ fn modeled_observation(
 }
 
 #[inline(never)]
-fn seed(broker: &Broker, crash: bool) -> Result {
+pub(super) fn with_fresh_owner(
+    use_owner: impl FnOnce(&mut Owner<'_, Policy<'_>>) -> Result,
+) -> Result {
     let mut slots = KVVec::new();
     slots.resize(CHANNELS.len(), DfsSlot::empty(), GFP_KERNEL)?;
     let history =
@@ -176,32 +188,41 @@ fn seed(broker: &Broker, crash: bool) -> Result {
         START,
     )
     .map_err(|_| EINVAL)?;
-    let mut owner = rf.owner();
-    if crash {
-        return seed_exposure(broker, &mut owner);
-    }
-    modeled_observation(broker, KEY, &mut owner, CHANNELS[0], START, true)?;
-    modeled_observation(broker, KEY, &mut owner, CHANNELS[1], FIRST_RADAR - 1, false)?;
-    modeled_observation(
-        broker,
-        KEY,
-        &mut owner,
-        CHANNELS[2],
-        SECOND_RADAR - 1,
-        false,
-    )?;
-    save(broker, KEY, &mut owner, SAVED)?;
-    pr_info!("DFS STORE REBOOT FIXTURE COMMITTED\n");
-    Ok(())
+    use_owner(&mut rf.owner())
+}
+
+pub(super) fn seed_history(
+    broker: &Broker,
+    key: RadioKey,
+    owner: &mut Owner<'_, Policy<'_>>,
+) -> Result {
+    modeled_observation(broker, key, owner, CHANNELS[0], START, true)?;
+    modeled_observation(broker, key, owner, CHANNELS[1], FIRST_RADAR - 1, false)?;
+    modeled_observation(broker, key, owner, CHANNELS[2], SECOND_RADAR - 1, false)
+}
+
+fn seed(broker: &Broker, crash: bool) -> Result {
+    with_fresh_owner(|owner| {
+        if crash {
+            return seed_exposure(broker, owner);
+        }
+        seed_history(broker, KEY, owner)?;
+        save(broker, KEY, owner, SAVED)?;
+        pr_info!("DFS STORE REBOOT FIXTURE COMMITTED\n");
+        Ok(())
+    })
 }
 
 #[inline(never)]
-fn verify(broker: Arc<Broker>, crash: bool) -> Result {
+pub(super) fn with_recovered_owner(
+    broker: Arc<Broker>,
+    key: RadioKey,
+    use_owner: impl FnOnce(&Journal, &mut Owner<'_, Policy<'_>>, u64) -> Result,
+) -> Result {
     let mut slots = KVVec::new();
     slots.resize(CHANNELS.len(), DfsSlot::empty(), GFP_KERNEL)?;
     let radio = NonZeroU64::new(8).ok_or(EINVAL)?;
-    let key = if crash { CRASH_KEY } else { KEY };
-    let (_journal, history) =
+    let (journal, history) =
         Journal::recover(broker, key, radio, slots.as_mut_slice(), &CHANNELS, NOP)?;
     let now = history.last_time();
     // Assert a real new monotonic domain rather than reusing the modeled one.
@@ -220,29 +241,35 @@ fn verify(broker: Arc<Broker>, crash: bool) -> Result {
         now,
     )
     .map_err(|_| EINVAL)?;
-    let mut owner = rf.owner();
-    if crash {
-        return verify_exposure(&mut owner, now);
-    }
-    let expected = [
-        DfsState::AvailableIndefinitely {
-            observed_ms: 60_000,
-        },
-        DfsState::NonOccupancy {
-            until_ms: now + NOP - (SAVED - FIRST_RADAR),
-        },
-        DfsState::NonOccupancy {
-            until_ms: now + NOP - (SAVED - SECOND_RADAR),
-        },
-        DfsState::Usable,
-    ];
-    for (channel, state) in CHANNELS.into_iter().zip(expected) {
-        if owner.dfs_state(channel, now).map_err(|_| EINVAL)? != state {
-            return Err(EIO);
+    use_owner(&journal, &mut rf.owner(), now)
+}
+
+fn verify(broker: Arc<Broker>, crash: bool) -> Result {
+    let key = if crash { CRASH_KEY } else { KEY };
+    with_recovered_owner(broker, key, |_, owner, now| {
+        if crash {
+            return verify_exposure(owner, now);
         }
-    }
-    pr_info!("DFS STORE REBOOT HISTORY RETAINED\n");
-    Ok(())
+        let expected = [
+            DfsState::AvailableIndefinitely {
+                observed_ms: 60_000,
+            },
+            DfsState::NonOccupancy {
+                until_ms: now + NOP - (SAVED - FIRST_RADAR),
+            },
+            DfsState::NonOccupancy {
+                until_ms: now + NOP - (SAVED - SECOND_RADAR),
+            },
+            DfsState::Usable,
+        ];
+        for (channel, state) in CHANNELS.into_iter().zip(expected) {
+            if owner.dfs_state(channel, now).map_err(|_| EINVAL)? != state {
+                return Err(EIO);
+            }
+        }
+        pr_info!("DFS STORE REBOOT HISTORY RETAINED\n");
+        Ok(())
+    })
 }
 
 pub(super) fn exercise(broker: &Arc<Broker>) -> Result {
