@@ -1400,3 +1400,53 @@ transport or response status. No independent interconnect drain
 found in this path. These exact-root findings supersede the
 address-specific stock067 analysis above; its conclusions about
 reset/re-enable and the no-op method remain corroborated.
+
+### All common UMAC host sources (2026-12-09)
+
+Supersedes the narrower native TCL-only API: retain
+Initialized::host_source_stop() -> HostSourceStop, then call
+PoweredCe::halt_host_sources_group after both actual OFF replies,
+producer joins and the paired CE halt. All seven common host source
+rings per member are included: TCL0..3, REO reinject, REO command,
+WBM link release. The other ring types are not eligible. Both original
+inventories are checked before writes, and both CE and source groups
+are rechecked after the peer operations.
+
+Physical stock group mode sources, candidate SHA256
+0bdd9b8ed6726b48b99fd30a234ccd3fa765db154ff1fae4c9e9a5b41cc356fb.
+Receipt wave7-fence-354-20261209-group-host-sources/cycle.txt SHA256
+7d6581af47b8d5bc9143a70292045be29e4c8600c4e8a68a396a809117fc2548.
+All fourteen source rings reported MISC 0xc2 -> 0x82 on first poll,
+with zero cursors and unchanged original address, size, ID and
+writeback geometry. CE elapsed 304250 ns. Source elapsed includes
+serial logging, not hardware latency. 11646 trace events complete,
+zero dropped or overwritten; four streaming completion unmaps per
+member before retirement, zero coherent frees before retirement,
+180 coherent frees per member after retirement. Original boot, AP
+and configuration restored. Lease released. WBM aggregate idle
+status remains 0x174fff and idle-sequence remains zero.
+
+Native 36 focused tests and strict Clippy passed. ARM64 compile-only
+adapter check passed using the managed compiler wrapper. Stack:
+group entry 176 bytes, callback 160, remoteproc with_group 112,
+mapping halt 128, prepare/verify 96 each. Integration probe initially
+needed explicit typed references for the reexported interfaces to
+satisfy unused-import denial; the retry passed.
+
+### TCL aggregate halt evidence (exact WBE1.4 PD2)
+
+Separate from the physically qualified local ring MISC stop,
+d0087d04..d0087d30 performs a read/modify/write at 0xa44020,
+toggling mask 0x778 according to its argument. Individual request
+bits 3, 4, 5 and corresponding acknowledgements 11, 12, 13
+are corroborated by d008795c..d0087a08. The aggregate routine
+d0087dc8..d0087e74 checks additional source geometries, polls
+bit19 and checks acknowledgement mask 0x77800. Its alternate
+heuristic fallback is not sufficient for a strict fence.
+The public QCN9224 v2 CONS_RING_CMN_CTRL_REG fields agree with
+this PD2 interpretation (request bits 3..10, ACK shift 8,
+TCL_IDLE bit19). Mask 0x778 excludes bit7 (SW2TCL5).
+Do not assume the same mask or layout for PD1 without evidence.
+No new TCL block-control write was performed. Full fence still
+requires firmware-owned producers, WBM/REO/RXDMA and interconnect
+retirement rather than just local host source stops.
