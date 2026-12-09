@@ -666,3 +666,78 @@ Private Acer build/worktree, temporary signing key, test roots and
 Asus scratch draft removed. Both shared OpenWrt PRs merged, temporary
 PR worktrees and branches removed, no active hardware leases. No full
 native production image or physical radar/reset claim is made.
+
+## Real package build preflight and mount lookup correction (2026-12-09)
+
+The #355 development checkpoint
+`3af4b5f5a34b24e7f2995ceab518d0e38fce9ec6` was used only in an
+isolated build checkout, not selected as a release source. The actual
+codeload archive SHA-256 was
+`9763c11805078d9d609344bc14aaa650e10532ca14b12a9e4f6c079a46e277c3`.
+OpenWrt Build/Prepare unpacked it and compared the exact native
+generic-netlink patch successfully. Native profile selection was
+resolved by actual defconfig.
+
+The real Qualcomm target Makefile must be entered with TARGET_BUILD=1,
+as the top-level target/linux wrapper does, to execute the actual
+Kernel/Configure/Default macro and regenerate .config.target,
+.config.override, .config.set and .vermagic. The first private replay
+omitted TARGET_BUILD and retained the old diagnostic override; this
+was a qualification invocation error, not a production config defect.
+With TARGET_BUILD=1 the actual ARM64 6.18.64 Image/modules built and
+linked through managed sccache, with the real signed-regdb providers
+and CONFIG_FILE_LOCKING=y and without C cfg80211/mac80211.
+
+| Actual build artifact | SHA-256 |
+| --- | --- |
+| .config | dfc4effa234eb6eb5600c1f410dcee6927bf56449ebb22eb29f01d2cd2e6f133 |
+| Module.symvers | dbc4aae8b47f65aa68f6d466216bc7c8f422d14e948f53c17526495ec2e2433e |
+| vmlinux | 28cf67f1d8612cc496a9ebe85e34c74bd1fef6e56ceaa39a3eee729473f48cec |
+| Image | a26591f57f52fdadb2e5d62c4249974e48fb4803a9f923bd6ff6ee9cfc979a93 |
+
+Actual OpenWrt kernel ABI: `240bf5b76825712c676c89267dc525d3`.
+The actual package Build/Compile/Native exposed a double-expanded Make
+regex that consumed the trailing dollar and quote. Corrected with
+`grep -Exq 'CONFIG_CRYPTO_CMAC=[ym]'` at OpenWrt eaf29654ab.
+No substituted module entry or helper source.
+
+The actual package compiled all five Rust objects, all listed C
+boundary objects, and linked wireless_ath12k_native.o (SHA-256
+`d731de5762338a06646916861c9878038f7ee8b647a7d6bc5c80243372a75fed`).
+All 2083 measured functions satisfy the 2048-byte stack threshold:
+module 1968, ieee80211 544, mac80211 1744, cfg80211 1456, ath12k 1952.
+Modpost correctly rejects the absent concrete module entry/license
+and 19 missing production C boundary imports. The exact composite
+undefined symbols compared against the actual kernel exports are
+wireless_redox_monitor_{dev_hold,dev_put,frag_limit,skb_chain,skb_deliver},
+wireless_redox_napi_{complete,schedule},
+wireless_redox_rx_{page_alloc,page_put,page_sync,pool_create,pool_destroy,skb_fragment},
+wireless_redox_spt_{alloc,free,map,unmap,write}, wireless_redox_tx_unmap.
+All are currently defined in kernel/probe/probe_helper.c; #355 owns
+their appropriate production split/reuse. __this_module is the expected
+generated module object import. Owner notified in
+[#355 comment](https://github.com/codeandsolder/wireless-redox/issues/355#issuecomment-7551032973).
+No APK emitted, no incomplete module loaded, release pin unchanged.
+
+The actual read-only Wave7 lease confirmed stock boot
+a0a58c7e-3367-47f1-b2ce-6817babc4ff1, UBI1 volume name openwrt_data,
+character device /dev/ubi1_1 244:2, 7110656 data bytes, and exact
+mountinfo source ubi1:openwrt_data. The existing downstream
+100-ubi-mount-by-volume-name patch already maps the canonical name.
+Replaced mocked volume/mount lookup with actual target library
+discovery and parsing over redirected proc/sys fixtures. The original
+ten actual cases pass. Reproduced three additional failures:
+optional propagation fields rejected a valid mount; a mounted
+subtree and hidden stacked mount were accepted. The common whole-line
+mountinfo parser handles separator/optional fields and escaped paths.
+Destructive reset requires an exact, unique full root and named
+selection searches /overlay rather than an unrelated alias.
+OpenWrt [#53](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/53)
+merged at `fc5a60861aea4fb2e1fd301e1bf4a768a824e0f5` with all required
+CI checks. Actual signed `fstools-2026.11.28~b5f65a44-r4.apk`
+SHA-256 under temporary key
+`906d836084618331a1ac3059de72f1f767755efff820ffda3d0c031ef02cb643`;
+signature verified and all 17 expanded runtime cases passed on the
+extracted ARM64 binaries and target musl/libgcc/libubox. No physical
+factory reset or flash write. See OpenWrt
+scripts/wave7/persistent-installation-state.md.
