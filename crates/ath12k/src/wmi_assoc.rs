@@ -589,6 +589,12 @@ impl SingleAssociation {
         self.scalar.flags.basic & Flags::PMF != 0
     }
 
+    /// Whether the original negotiated association uses QoS.
+    #[must_use]
+    pub const fn qos(&self) -> bool {
+        self.scalar.flags.basic & Flags::QOS != 0
+    }
+
     /// Borrow the exact original negotiated parameters for firmware encoding.
     #[must_use]
     pub fn parameters(&self) -> Association<'_> {

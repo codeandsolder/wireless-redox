@@ -449,20 +449,28 @@ impl Ap {
         })
     }
 
-    /// Borrow the sole group data producer's table and exact host-selected
-    /// epoch. The physical multicast producer must qualify its key selection
-    /// at publication; this is not evidence that hardware selects that index.
-    pub(crate) fn group_data(&self) -> Option<(&Keys<Key>, KeyEpoch)> {
+    /// Borrow the original group table and exact selected epoch.
+    /// An open BSS with no live GTK retains its actual empty table.
+    /// Missing, stale or ambiguous selection never authorizes cleartext.
+    pub(crate) fn group_data(&self) -> Option<(&Keys<Key>, Option<KeyEpoch>)> {
         if self.group.pending.is_some()
             || !self.group.data.stable()
             || !self.shared.link(self.identity).ok()?.data_allowed()
         {
             return None;
         }
-        Some((
-            &self.group.data,
-            self.group.data.epoch(self.group.default_data?)?,
-        ))
+        let policy = self.port_policy?;
+        let epoch = match self.group.default_data {
+            Some(index) => Some(self.group.data.epoch(index)?),
+            None if !policy.protected_data
+                && (0..4).all(|index| self.group.data.epoch(index).is_none()) =>
+            {
+                None
+            }
+            None => return None,
+        };
+        // The physical producer must still qualify firmware key selection.
+        Some((&self.group.data, epoch))
     }
 
     /// Borrow the actual host BIP table, never copy or reset its counter.

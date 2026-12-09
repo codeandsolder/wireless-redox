@@ -112,6 +112,26 @@ fn checked_beacon(beacon: ap::Beacon<'_>) -> Outcome<()> {
     Ok(())
 }
 
+/// Borrowed original AP data authorities; no independent RF or port state.
+pub(crate) struct ApData<'a> {
+    pub(crate) shared: &'a SharedAp,
+    pub(crate) link: &'a wireless_mac80211::ap::lifecycle::ApLink<KBox<Grant>, TemplateBytes>,
+    pub(crate) binding: Binding,
+    pub(crate) vdev: data_vdev::Binding,
+    pub(crate) policy: PortPolicy,
+}
+
+/// Borrowed original association and physical owner for the shared producer.
+/// The frontend keeps the corresponding scheduler/key owner until all
+/// original producers and terminal callbacks have joined.
+pub(crate) struct PeerData<'a> {
+    pub(crate) physical: &'a super::data_peer::Owner,
+    pub(crate) port: &'a Port,
+    pub(crate) station: &'a wireless_mac80211::ap::power_save::Station,
+    pub(crate) address: [u8; 6],
+    pub(crate) qos: bool,
+}
+
 impl Ap {
     pub(crate) fn new<I: ProfileSource>(
         registry: &Registry<'_, I>,
@@ -158,6 +178,22 @@ impl Ap {
 
     pub(crate) fn shared(&self) -> &SharedAp {
         &self.shared
+    }
+
+    /// Project the original running AP; physical RF validation still
+    /// occurs under the publication gate.
+    pub(crate) fn data(&self) -> Outcome<ApData<'_>> {
+        let link = self.shared.link(self.identity).map_err(invalid)?;
+        if !link.data_allowed() {
+            return Err(Failure::State(ApError::Busy));
+        }
+        Ok(ApData {
+            shared: &self.shared,
+            link,
+            binding: self.binding,
+            vdev: self.provision,
+            policy: self.port_policy.ok_or(Failure::State(ApError::Stale))?,
+        })
     }
 
     pub(crate) fn phase(&self) -> Outcome<Phase> {
@@ -642,6 +678,25 @@ impl ApPeer {
         self.association
             .as_ref()
             .map(|association| &association.port)
+    }
+
+    /// Project only the original association; keep the AID, port and PS
+    /// registration together even before physical activation. The physical
+    /// producer independently checks the live peer before publication.
+    pub(crate) fn data(&self, ap: &Ap) -> Outcome<PeerData<'_>> {
+        self.check(ap)?;
+        let port = self.port().ok_or(Failure::State(ApError::Busy))?;
+        let association = self
+            .association
+            .as_ref()
+            .ok_or(Failure::State(ApError::Stale))?;
+        Ok(PeerData {
+            physical: &self.physical,
+            port,
+            station: &association.station,
+            address: self.address,
+            qos: association.parameters.qos(),
+        })
     }
 
     pub(crate) fn identity(&self) -> wireless_ath12k::peer::Single {
