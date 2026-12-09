@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Module-wide regulatory request ownership, independent of physical grants.
+//!
 //! Country materialization runs outside Core; the actual current frontend
 //! set is invalidated before a new global snapshot becomes visible.
 
@@ -94,7 +95,7 @@ impl Indoor {
         }
     }
 
-    fn set(&mut self, asserted: bool, owner: Option<Socket>) {
+    const fn set(&mut self, asserted: bool, owner: Option<Socket>) {
         self.asserted = asserted;
         if !asserted {
             self.owner = None;
@@ -184,7 +185,7 @@ impl<D: CountryDomain> Owner<D> {
         ticket: CountryTicket,
         candidate: Result<D>,
         invalidate: impl FnOnce(Change<'_, D>),
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if ticket.family != self.family
             || ticket.serial.get() <= self.committed
             || ticket.serial.get() > self.serial
@@ -194,6 +195,13 @@ impl<D: CountryDomain> Owner<D> {
         let domain = candidate?;
         if domain.alpha2() != ticket.alpha2 {
             return Err(Error::STALE);
+        }
+        // The loader retains an immutable authenticated database. Repeated
+        // selection of the same domain and provenance changes no policy,
+        // but still supersedes older pending requests.
+        if self.domain.alpha2() == ticket.alpha2 && self.cell_hint == ticket.cell_base {
+            self.committed = ticket.serial.get();
+            return Ok(false);
         }
         let revision = self.revision.saturating_add(1);
         invalidate(Change {
@@ -209,7 +217,7 @@ impl<D: CountryDomain> Owner<D> {
         self.cell_hint = ticket.cell_base;
         self.revision = revision;
         self.committed = ticket.serial.get();
-        Ok(())
+        Ok(true)
     }
 
     /// Apply original indoor evidence. Withdrawing indoor evidence does
@@ -286,8 +294,9 @@ impl<L: Loader> CountryWork<L> {
     }
 }
 
-/// Actual original radio's regulatory admission owner. For self-managed
-/// radios a country is a firmware hint; for kernel-managed radios the
+/// Actual original radio's regulatory admission owner.
+///
+/// For self-managed radios a country is a firmware hint; for kernel-managed radios the
 /// authenticated domain is an independent ceiling. Neither is permission.
 pub trait RadioPolicy<P: ProfileSource, D: CountryDomain> {
     /// This live radio actually advertises cellular hint support.
@@ -317,7 +326,6 @@ pub struct Controller<L: Loader> {
 
 impl<L: Loader> core::fmt::Debug for Controller<L>
 where
-    L: core::fmt::Debug,
     L::Domain: core::fmt::Debug,
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -348,10 +356,10 @@ impl<L: Loader> Controller<L> {
 fn invalidate<P: ProfileSource, D: CountryDomain, F: RadioPolicy<P, D>>(
     registry: &mut Registry<'_, P>,
     devices: &mut GlobalDevices<'_, F>,
-    change: Change<'_, D>,
+    change: &Change<'_, D>,
 ) {
     for (id, phase, device) in devices.iter_mut() {
-        device.regulatory_changed(registry, id, phase, &change);
+        device.regulatory_changed(registry, id, phase, change);
     }
     registry.discovery_changed();
 }
@@ -400,7 +408,7 @@ where
             }) => {
                 let owner = socket_owner.then_some(request.transport().context.socket);
                 self.owner.indoor(indoor, owner, |change| {
-                    invalidate(registry, &mut devices, change);
+                    invalidate(registry, &mut devices, &change);
                 });
                 Ok(Accepted::Respond(Response::Ack))
             }
@@ -427,9 +435,11 @@ where
         } else {
             candidate
         };
-        self.owner.complete_country(ticket, candidate, |change| {
-            invalidate(registry, &mut devices, change);
-        })?;
+        if !self.owner.complete_country(ticket, candidate, |change| {
+            invalidate(registry, &mut devices, &change);
+        })? {
+            return Ok(Response::Ack);
+        }
         // Encoding/transport is best effort after committing actual policy.
         let event = RegChange {
             command: RegChangeCommand::Global,
@@ -461,7 +471,7 @@ where
         socket: Socket,
     ) {
         self.owner.socket_closed(socket, |change| {
-            invalidate(registry, &mut devices, change);
+            invalidate(registry, &mut devices, &change);
         });
     }
 }

@@ -154,6 +154,12 @@ struct Peer {
     rx_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellularHints {
+    Unsupported,
+    Supported,
+}
+
 #[derive(Debug)]
 pub(super) struct Device {
     radio: NonZeroU64,
@@ -166,7 +172,7 @@ pub(super) struct Device {
     policy_revision: u64,
     policy_country: [u8; 2],
     environment: Environment,
-    cellular: bool,
+    cellular: CellularHints,
     self_managed_unavailable: bool,
     station: Option<InterfaceId>,
     station_revision: u64,
@@ -223,7 +229,7 @@ impl TryFrom<Completion> for CountryCompletion<Domain> {
 
 impl RadioPolicy<Profile, Domain> for Device {
     fn cellular_hints(&self) -> bool {
-        self.cellular
+        self.cellular == CellularHints::Supported
     }
 
     fn regulatory_changed(
@@ -258,7 +264,7 @@ impl Device {
 
     #[cfg(test)]
     pub(super) const fn enable_cellular(&mut self) {
-        self.cellular = true;
+        self.cellular = CellularHints::Supported;
     }
 
     pub(super) const fn new(radio: NonZeroU64) -> Self {
@@ -273,7 +279,7 @@ impl Device {
             policy_revision: 0,
             policy_country: *b"00",
             environment: Environment::Unknown,
-            cellular: false,
+            cellular: CellularHints::Unsupported,
             self_managed_unavailable: false,
             station: None,
             station_revision: 0,

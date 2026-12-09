@@ -701,6 +701,29 @@ mod diagnostic_dumps {
         })
     }
 
+    fn check_inherited_and_private(
+        reg: &mut Registry<'_, Profile>,
+        router: &mut Routing,
+        new_live: WiphyId,
+        dump: &[u8],
+    ) -> Test {
+        // Per-radio firmware domain is NOT overwritten by the global hint.
+        let payload = check(single_domain(reg, router, Some(new_live)))?;
+        assert_eq!(
+            field(&payload, u::NL80211_ATTR_REG_ALPHA2)?,
+            Some(b"PL\0".as_slice())
+        );
+        // The private owner is in another namespace; GET_REG dump reports it.
+        let mut cursor = check(begin(reg, router, NS, dump))?;
+        let _ = next(reg, router, &mut cursor)?;
+        let (_, payload) = next(reg, router, &mut cursor)?;
+        assert_eq!(
+            field(&payload, u::NL80211_ATTR_REG_ALPHA2)?,
+            Some(b"US\0".as_slice())
+        );
+        Ok(())
+    }
+
     #[test]
     fn country_commit_reaches_current_original_radios_across_namespaces() -> Test {
         use wireless_cfg80211::{
@@ -789,20 +812,7 @@ mod diagnostic_dumps {
                 (2, *b"PL", Environment::Unknown, true)
             );
         }
-        // Per-radio firmware domain is NOT overwritten by the global hint.
-        let payload = check(single_domain(&mut reg, &mut router, Some(new_live)))?;
-        assert_eq!(
-            field(&payload, u::NL80211_ATTR_REG_ALPHA2)?,
-            Some(b"PL\0".as_slice())
-        );
-        // The private owner is in another namespace; GET_REG dump reports it.
-        let mut cursor = check(begin(&reg, &router, NS, &dump))?;
-        let _ = next(&reg, &router, &mut cursor)?;
-        let (_, payload) = next(&reg, &router, &mut cursor)?;
-        assert_eq!(
-            field(&payload, u::NL80211_ATTR_REG_ALPHA2)?,
-            Some(b"US\0".as_slice())
-        );
+        check_inherited_and_private(&mut reg, &mut router, new_live, &dump)?;
         // Private preparation can read the original global owner and exact
         // device together, with no second inventory or stale snapshot.
         let prepared = check(
@@ -866,6 +876,49 @@ mod diagnostic_dumps {
         assert_eq!(
             check(router.inspect_retained(id, |f, _| f.policy().1))?,
             *b"JP"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_country_does_not_invalidate_policy_or_resurrect_pending_change() -> Test {
+        let (mut inv, mut router) = init_with_work(3)?;
+        let mut reg = inv.registry();
+        let id = add(&mut reg, &mut router, NS, nz(2)?)?;
+        let t = transport(NS, NS, 0);
+        let first = work(check(dispatch(
+            &mut reg,
+            &mut router,
+            t,
+            &country(*b"PL", false)?,
+        ))?)?;
+        assert!(matches!(
+            check(complete(&mut reg, &mut router, first))?,
+            Response::Notify(_)
+        ));
+        let prior = check(router.inspect_retained(id, |f, _| f.policy()))?;
+        let revision = router.global().snapshot().revision;
+        let pending = work(check(dispatch(
+            &mut reg,
+            &mut router,
+            t,
+            &country(*b"JP", false)?,
+        ))?)?;
+        let repeated = work(check(dispatch(
+            &mut reg,
+            &mut router,
+            t,
+            &country(*b"PL", false)?,
+        ))?)?;
+        assert_eq!(
+            check(complete(&mut reg, &mut router, repeated))?,
+            Response::Ack
+        );
+        assert_eq!(complete(&mut reg, &mut router, pending), Err(Error::STALE));
+        assert_eq!(router.global().snapshot().revision, revision);
+        assert_eq!(
+            check(router.inspect_retained(id, |f, _| f.policy()))?,
+            prior
         );
         Ok(())
     }

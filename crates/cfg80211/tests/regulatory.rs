@@ -702,6 +702,52 @@ fn afc_class_and_lifetime_are_explicit() -> Result<(), Error> {
 }
 
 #[test]
+fn policy_invalidation_before_async_replacement_retains_original_producers() -> Result<(), Error> {
+    let channels = [entry(ch(Band::Ghz5, 36))];
+    let rules = [Rule {
+        restrictions: Restrictions::NO_IR,
+        ..rule(5_150_000, 5_250_000, 80_000)
+    }];
+    let p = policy(&channels, &rules);
+    let mut authority = authority(
+        p,
+        [DfsSlot::empty(); 1],
+        [GrantSlot::empty(); 2],
+        [NetworkSlot::empty(); 1],
+    )?;
+    let mut owner = authority.owner();
+    let channel = def(Band::Ghz5, 36)?;
+    let evidence = NetworkEvidence {
+        bssid: [2, 0, 0, 0, 0, 1],
+        channel,
+        class: PowerClass::Legacy,
+        limits: Limits {
+            eirp_mbm: Some(1800),
+            ..Limits::default()
+        },
+        expires_ms: 100,
+    };
+    let network = owner.authorize_network(evidence, 1)?;
+    let request = tx(channel, Operation::Client(network), 1000);
+    let grant = owner.request(request, 2)?;
+    owner.invalidate_policy();
+    owner.invalidate_policy();
+    assert_eq!(owner.validate(grant.ticket, true, 3), Err(Error::Stale));
+    assert_eq!(owner.request(request, 3), Err(Error::Policy));
+    assert_eq!(owner.authorize_network(evidence, 3), Err(Error::Policy));
+    assert_eq!(owner.retiring(3)?.collect::<Vec<_>>(), [grant.ticket]);
+    owner.replace_policy(p, 4).map_err(|(err, _)| err)?;
+    assert_eq!(owner.request(request, 4), Err(Error::Stale));
+    let new = owner.authorize_network(evidence, 4)?;
+    assert_ne!(network, new);
+    let request = tx(channel, Operation::Client(new), 1000);
+    assert_eq!(owner.request(request, 4), Err(Error::Busy));
+    owner.release_after_drain(grant.ticket, None, 5)?;
+    assert_ne!(owner.request(request, 6)?.ticket, grant.ticket);
+    Ok(())
+}
+
+#[test]
 fn malformed_policy_replacement_closes_all_grants() -> Result<(), Error> {
     let channels = [entry(ch(Band::Ghz5, 36)), entry(ch(Band::Ghz5, 40))];
     let rules = [rule(5_150_000, 5_250_000, 80_000)];

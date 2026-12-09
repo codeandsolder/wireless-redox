@@ -97,11 +97,46 @@ power is authorized. The lease was released with no configuration
 changes. Raw log SHA-256:
 e5b24d50a42937c2ce21569a555a25bf4f0d63439f0a24189bef33c3049bc096.
 
-The global control path must distinguish user, cell-base, and indoor
-regulatory hints, including socket-owned indoor hints without an alpha2.
-Cross-radio changes must route to the actual live frontends rather than
-only replacing a discovery snapshot. The reserved decoder/router owners
-were notified in #360 and #357 respectively.
+The common global controller now distinguishes user, cell-base and indoor
+hints. Country work retains the same authenticated database allocation and
+materializes the country outside Core; completion reaches the current original
+frontend slots across namespaces, including reserved and closing owners.
+Newer successful requests supersede older pending results; failed lookups
+preserve the current policy. An identical country and provenance is a no-op
+for RF policy and discovery revision, not another grant invalidation. Indoor
+assertions are bound to the exact owning socket incarnation; withdrawal
+removes indoor evidence without inventing outdoor evidence. Cellular hints
+require a live supporting frontend at both reservation and completion.
+
+Wave7 Family now constructs the verified controller rather than accepting
+an unrelated global owner. A frontend implements RadioPolicy against its
+original physical authority; Owner::invalidate_policy closes grants and
+network evidence synchronously without allocation or time failure, retaining
+producer tickets and radar history. Hardware work runs on the frontend's
+joined worker; failed scheduling must fault and close admission. A new
+frontend can inspect the same global snapshot while privately preparing
+its registration. No shadow inventory or manufactured firmware acknowledgement.
+Self-managed firmware-domain reports stay separate. The existing MT7925
+initial registration uses NoGlobal until its actual frontend is connected.
+
+The shared router borrows decoded commands and isolates work reservation in
+a separate frame, matching #360's independently developed stack fix. Native
+MT7925 ARM64 module frame maximum dropped from 2672 to 1920 bytes; driver
+object maximum 1072 bytes. Production-core, native-netdev, and regdb ARM64
+fixture frames were 1744, 1760, and 784 bytes respectively. The probe/MT7925
+Kbuild does not emit stack metadata for the standalone cfg80211 crate;
+these are measured object maxima, not a full composite stack qualification.
+
+An isolated native Linux 6.18.64 x86 guest using the existing Wyse-qualified
+kernel and unmodified iw exercised actual generic-netlink country operations
+with the fixture country loader: world -> JP -> world, unknown ZZ rejection
+preserving JP, unchanged private PL domain, and clean frontend/module drain.
+The real signed loader and world controller compile in the ARM64 regdb
+fixture; this guest does not claim actual Wave7 firmware programming.
+The final focused regression suite passes 166 tests and strict affected
+Clippy, including current-slot routing, supersession, same-country no-op,
+exact indoor ownership and actual RF grant invalidation. Concrete hardware
+RadioPolicy callbacks and physical qualification remain integration work.
 
 ## Partial startup recovery
 

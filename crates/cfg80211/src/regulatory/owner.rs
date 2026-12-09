@@ -926,7 +926,7 @@ impl<P: PolicyProvider> Owner<'_, P> {
         if self.state.closed {
             return Err((Error::Policy, policy));
         }
-        self.close_admission();
+        self.invalidate_policy();
         let view = policy.policy();
         if let Err(error) = validate_policy(view, now)
             .and_then(|()| ensure_dfs_slots(self.dfs, view.channels, self.grants, now))
@@ -937,7 +937,13 @@ impl<P: PolicyProvider> Owner<'_, P> {
         Ok(core::mem::replace(&mut self.state.policy, policy))
     }
 
-    fn close_admission(&mut self) {
+    /// Invalidate the current policy before asynchronous replacement.
+    ///
+    /// This operation cannot fail or allocate: old RF/network admission
+    /// closes immediately, producer receipts and radar history stay owned,
+    /// and only a validated replacement may reopen admission. It is not a
+    /// physical drain receipt or permanent device shutdown.
+    pub fn invalidate_policy(&mut self) {
         self.state.policy_open = false;
         for record in self.grants.iter_mut().filter_map(|slot| slot.0.as_mut()) {
             record.revoked = true;
@@ -956,7 +962,7 @@ impl<P: PolicyProvider> Owner<'_, P> {
     pub fn close(&mut self, now: u64) -> Result<(), Error> {
         self.advance(now)?;
         self.state.closed = true;
-        self.close_admission();
+        self.invalidate_policy();
         Ok(())
     }
 
