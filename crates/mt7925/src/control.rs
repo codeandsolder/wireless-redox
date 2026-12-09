@@ -202,6 +202,16 @@ impl<'a> Request<'a> {
         None
     }
 
+    fn mld_primary(self) -> Option<NonZeroU64> {
+        let body = self.record(0x20)?;
+        let primary = u16::from_le_bytes(body.get(6..8)?.try_into().ok()?);
+        self.references
+            .into_iter()
+            .flatten()
+            .find(|station| station.wlan == primary)
+            .map(|station| station.incarnation)
+    }
+
     fn peer_program(self, previous: Option<PeerProgram>) -> Option<PeerProgram> {
         if self.form != Form::Station {
             return previous;
@@ -2214,7 +2224,31 @@ impl<'a> Plan<'a> {
             return Err(Error::Target);
         }
         let mut profile = registry.record(self.target.interface())?.bss_profile();
+        let mut mld_primary = registry.record(self.target.station())?.mld_primary();
         for request in self.requests {
+            if let Some(primary) = request.mld_primary() {
+                // A primary change requires retiring the original group;
+                // do not silently migrate a live firmware membership.
+                if mld_primary.is_some_and(|old| old != primary)
+                    || request.references.iter().flatten().any(|station| {
+                        !registry.record(*station).is_ok_and(|record| {
+                            record.mld_primary().is_none_or(|old| old == primary)
+                        })
+                    })
+                    || registry.records_ref().any(|record| {
+                        record.station != self.target.station()
+                            && record.mld_primary() == Some(primary)
+                            && (record.programming()
+                                || matches!(
+                                    record.phase,
+                                    Phase::Retired | Phase::Faulted | Phase::Removing
+                                ))
+                    })
+                {
+                    return Err(Error::Target);
+                }
+                mld_primary = Some(primary);
+            }
             if request.form == Form::Edca
                 && profile.is_none_or(|profile| profile.state == BssState::Inactive)
             {
@@ -2377,7 +2411,20 @@ impl<'a> Plan<'a> {
         } else {
             None
         };
+        let mld_primary = if outcome != Outcome::Unpublished {
+            self.requests
+                .iter()
+                .filter_map(|request| request.mld_primary())
+                .next_back()
+        } else {
+            None
+        };
         registry.complete(self.ticket(), outcome)?;
+        // An ambiguous membership change must retain its primary reference
+        // too: the firmware may have created the group before failing.
+        if let Some(primary) = mld_primary {
+            registry.set_mld_primary(self.target.station(), primary)?;
+        }
         if let Some(program) = peer_program {
             registry.set_peer_program(self.target.station(), program)?;
         }
