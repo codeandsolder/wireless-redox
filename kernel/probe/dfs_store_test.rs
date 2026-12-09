@@ -3,6 +3,8 @@
 use kernel::prelude::*;
 #[path = "../adapter/dfs_store.rs"]
 mod dfs_store;
+#[path = "dfs_store_test_reboot.rs"]
+mod reboot;
 use wireless_cfg80211::regulatory::dfs_io::{Operation, RadioKey};
 
 module! {
@@ -73,6 +75,7 @@ fn run() -> Result {
         return Err(EIO);
     }
     recovery_roundtrip(&broker)?;
+    reboot::exercise(&broker)?;
     pr_info!("DFS STORE PASS clock={:?}\n", clock.clock);
     Ok(())
 }
