@@ -684,6 +684,16 @@ impl Registry {
         Ok(())
     }
 
+    /// Shared firmware MLD routing was possibly changed. The caller
+    /// serialized and drained all affected transmit owners before the
+    /// command. Retain every original index and invalidate admission.
+    pub(crate) fn fault_mld_members(&mut self, affected: impl Fn(&Record) -> bool) {
+        for record in self.records.iter_mut().flatten().filter(|r| affected(r)) {
+            record.phase = Phase::Faulted;
+            record.peer_program = None;
+        }
+    }
+
     fn removal_member(target: &Record, candidate: &Record) -> bool {
         target.station == candidate.station
             || target.mld_primary.is_some() && target.mld_primary == candidate.mld_primary

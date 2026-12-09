@@ -2237,11 +2237,15 @@ impl<'a> Plan<'a> {
                     })
                     || registry.records_ref().any(|record| {
                         record.station != self.target.station()
-                            && record.mld_primary() == Some(primary)
+                            && (record.mld_primary() == Some(primary)
+                                || request.references.contains(&Some(record.station)))
                             && (record.programming()
-                                || matches!(
+                                || !matches!(
                                     record.phase,
-                                    Phase::Retired | Phase::Faulted | Phase::Removing
+                                    Phase::Prepared
+                                        | Phase::Active
+                                        | Phase::Closing
+                                        | Phase::Reconfigured
                                 ))
                     })
                 {
@@ -2327,6 +2331,28 @@ impl<'a> Plan<'a> {
             }
             _ => Err(Error::Records),
         }
+    }
+
+    /// Whether the plan rewrites firmware MLD routing, including shared
+    /// WTBL link selection for the explicitly referenced peer records.
+    #[must_use = "drain shared MLD transmit owners before programming"]
+    pub fn changes_mld(&self) -> bool {
+        self.requests
+            .iter()
+            .any(|request| request.mld_primary().is_some())
+    }
+
+    /// The exact stations affected by a membership rewrite, not all
+    /// links of the logical peer. A referenced link can participate in
+    /// routing before it has installed its own STA_REC_MLD.
+    #[must_use = "fault the affected firmware routing owners on uncertainty"]
+    pub fn affects_mld(&self, record: &station::Record) -> bool {
+        self.requests.iter().any(|request| {
+            request.mld_primary().is_some_and(|primary| {
+                record.mld_primary() == Some(primary)
+                    || request.references.contains(&Some(record.station))
+            })
+        })
     }
 
     /// Whether this batch can change shared BSS transmission authority.
@@ -2424,6 +2450,9 @@ impl<'a> Plan<'a> {
         // too: the firmware may have created the group before failing.
         if let Some(primary) = mld_primary {
             registry.set_mld_primary(self.target.station(), primary)?;
+            if outcome == Outcome::Failed {
+                registry.fault_mld_members(|record| self.affects_mld(record));
+            }
         }
         if let Some(program) = peer_program {
             registry.set_peer_program(self.target.station(), program)?;

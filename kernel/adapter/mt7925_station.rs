@@ -284,7 +284,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             }
             let plan = control::Plan::new(&registry, ticket, requests).map_err(Failure::Control)?;
             // Firmware may steer packets from another WCID through this BSS.
-            if (plan.changes_bss() || ticket.advance().is_some())
+            if (plan.changes_bss() || plan.changes_mld() || ticket.advance().is_some())
                 && (!self.status.all_idle() || context.offchannel.immediate_scan_retained())
             {
                 return Err(Failure::Kernel(EBUSY));
@@ -309,8 +309,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
                     alias.map_or(Ok(()), |station| context.clear_station_counters(station))
                 })
         {
-            plan.complete(&mut self.registry.lock(), Outcome::Failed)
-                .map_err(Failure::Control)?;
+            self.complete_program(&plan, Outcome::Failed)?;
             return Err(Failure::Hardware(error));
         }
         let result = engine.command(|transport| plan.execute(transport));
@@ -323,19 +322,38 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             && ticket.operation() == Operation::Remove
             && let Err(error) = self.finish_removed_stations(context, ticket, alias)
         {
-            plan.complete(&mut self.registry.lock(), Outcome::Failed)
-                .map_err(Failure::Control)?;
+            self.complete_program(&plan, Outcome::Failed)?;
             return Err(error);
         }
-        {
-            let mut registry = self.registry.lock();
-            plan.complete(&mut registry, outcome)
-                .map_err(Failure::Control)?;
-            if ticket.advance().is_some() && outcome == Outcome::Failed {
-                self.status.close_station(ticket.station())?;
+        self.complete_program(&plan, outcome)?;
+        result.map_err(Failure::Kernel)?.map_err(Failure::Firmware)
+    }
+
+    #[inline(never)]
+    fn complete_program(
+        &self,
+        plan: &control::Plan<'_>,
+        outcome: Outcome,
+    ) -> core::result::Result<(), Failure> {
+        let mut registry = self.registry.lock();
+        let mut status_result = Ok(());
+        if outcome == Outcome::Failed {
+            let ticket = plan.ticket();
+            for record in registry.records().filter(|record| {
+                record.phase == Phase::Active
+                    && (plan.affects_mld(record)
+                        || ticket.advance().is_some() && record.station == ticket.station())
+            }) {
+                // Invalidate every admission owner even if one status pool
+                // is inconsistent. Do not lose the firmware outcome.
+                if let Err(error) = self.status.close_station(record.station) {
+                    status_result = Err(error);
+                }
             }
         }
-        result.map_err(Failure::Kernel)?.map_err(Failure::Firmware)
+        plan.complete(&mut registry, outcome)
+            .map_err(Failure::Control)?;
+        status_result.map_err(Failure::Status)
     }
 
     #[inline(never)]

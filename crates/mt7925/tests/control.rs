@@ -314,6 +314,12 @@ fn firmware_mld_primary_reference_blocks_independent_reuse() -> Result<(), Error
         )?;
         activate(&mut registry, primary)?;
         install_group_link(&mut registry, member, primary, &[primary, member], outcome)?;
+        if outcome == Outcome::Failed {
+            assert_eq!(registry.record(primary)?.phase, Phase::Faulted);
+            assert!(registry.active(EPOCH, primary.wlan).is_none());
+            assert!(registry.release_after_fence(primary).is_err());
+            continue;
+        }
         registry.close(primary)?;
         // The primary itself has not joined the firmware group; issuing
         // MLD_OFF against it cannot retire a different member's group.
@@ -327,6 +333,65 @@ fn firmware_mld_primary_reference_blocks_independent_reuse() -> Result<(), Error
             registry.release_after_fence(member)?;
             remove_group_link(&mut registry, primary, Outcome::Accepted)?;
             registry.release_after_fence(primary)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn uncertain_mld_install_faults_existing_routing_owners_only() -> Result<(), Error> {
+    for outcome in [Outcome::Accepted, Outcome::Unpublished, Outcome::Failed] {
+        let mut registry = Registry::new(EPOCH);
+        let mut peers = Vec::new();
+        for link in 0..4 {
+            let interface = registry.reserve_interface()?;
+            activate(&mut registry, interface)?;
+            peers.push(registry.reserve_peer(
+                interface,
+                NonZeroU64::MIN,
+                link,
+                NonZeroU64::MIN.saturating_add(u64::from(link) + 100),
+            )?);
+        }
+        let primary = peers[0];
+        let existing = peers[1];
+        let added = peers[2];
+        let independent = peers[3];
+        install_group_link(
+            &mut registry,
+            primary,
+            primary,
+            &[primary],
+            Outcome::Accepted,
+        )?;
+        install_group_link(
+            &mut registry,
+            existing,
+            primary,
+            &[primary, existing],
+            Outcome::Accepted,
+        )?;
+        activate(&mut registry, independent)?;
+        install_group_link(
+            &mut registry,
+            added,
+            primary,
+            &[primary, existing, added],
+            outcome,
+        )?;
+        let phase = if outcome == Outcome::Failed {
+            Phase::Faulted
+        } else {
+            Phase::Active
+        };
+        assert_eq!(registry.record(primary)?.phase, phase);
+        assert_eq!(registry.record(existing)?.phase, phase);
+        assert_eq!(registry.record(independent)?.phase, Phase::Active);
+        assert!(registry.active(EPOCH, independent.wlan).is_some());
+        if outcome == Outcome::Failed {
+            assert!(registry.active(EPOCH, primary.wlan).is_none());
+            assert!(registry.active(EPOCH, existing.wlan).is_none());
+            assert!(registry.release_after_fence(existing).is_err());
         }
     }
     Ok(())
