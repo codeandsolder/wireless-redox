@@ -7,7 +7,8 @@ use kernel::{prelude::*, sync::Arc};
 use wireless_cfg80211::regulatory::{
     Authority, CacOutcome, ChannelDef, Classes, DfsRegion, DfsRegions, DfsSlot, DfsState,
     Environment, GrantSlot, History, InstallationId, Limits, Operation, Owner, Phy, Policy,
-    PowerClass, RadioChannel, RadioFeatures, Request, Resources, Restrictions, Rule, Source, Width,
+    PowerClass, PowerEvidence, RadioChannel, RadioFeatures, Request, Resources, Restrictions, Rule,
+    Source, Width,
     dfs_io::{Operation as Storage, RadioKey, Status},
 };
 use wireless_ieee80211::channel::{Band, Channel};
@@ -15,6 +16,7 @@ use wireless_ieee80211::channel::{Band, Channel};
 use super::dfs_store::{Broker, Journal};
 
 const KEY: RadioKey = RadioKey([7; 16]);
+const CRASH_KEY: RadioKey = RadioKey([8; 16]);
 const NOP: u64 = 1_800_000;
 const CAC: u64 = 60_000;
 // Use a deliberately different monotonic epoch from the guest's boot time.
@@ -111,13 +113,13 @@ fn request(channel: Channel) -> Result<Request> {
 }
 
 #[inline(never)]
-fn save(broker: &Broker, owner: &mut Owner<'_, Policy<'_>>, now: u64) -> Result {
-    let installation = InstallationId::new([7; 16]).ok_or(EINVAL)?;
+fn save(broker: &Broker, key: RadioKey, owner: &mut Owner<'_, Policy<'_>>, now: u64) -> Result {
+    let installation = InstallationId::new(key.0).ok_or(EINVAL)?;
     let mut bytes = Journal::buffer(owner.dfs_checkpoint_capacity())?;
     let snapshot = owner
         .begin_dfs_checkpoint(installation, now, None, &mut bytes)
         .map_err(|_| EINVAL)?;
-    let response = broker.transact(Storage::Save, KEY, &bytes[..snapshot.encoded_len()])?;
+    let response = broker.transact(Storage::Save, key, &bytes[..snapshot.encoded_len()])?;
     if response.status != Status::Ok {
         return Err(EIO);
     }
@@ -127,6 +129,7 @@ fn save(broker: &Broker, owner: &mut Owner<'_, Policy<'_>>, now: u64) -> Result 
 #[inline(never)]
 fn modeled_observation(
     broker: &Broker,
+    key: RadioKey,
     owner: &mut Owner<'_, Policy<'_>>,
     channel: Channel,
     start: u64,
@@ -137,7 +140,7 @@ fn modeled_observation(
         .map_err(|_| EINVAL)?;
     // The test drives the model's detector transitions on virtual time, but
     // every admission checkpoint is genuinely acknowledged by the daemon.
-    save(broker, owner, start)?;
+    save(broker, key, owner, start)?;
     owner.cac_started(grant.ticket, start).map_err(|_| EINVAL)?;
     let end = if completed {
         let end = start + CAC;
@@ -156,7 +159,7 @@ fn modeled_observation(
 }
 
 #[inline(never)]
-fn seed(broker: &Broker) -> Result {
+fn seed(broker: &Broker, crash: bool) -> Result {
     let mut slots = KVVec::new();
     slots.resize(CHANNELS.len(), DfsSlot::empty(), GFP_KERNEL)?;
     let history =
@@ -174,21 +177,32 @@ fn seed(broker: &Broker) -> Result {
     )
     .map_err(|_| EINVAL)?;
     let mut owner = rf.owner();
-    modeled_observation(broker, &mut owner, CHANNELS[0], START, true)?;
-    modeled_observation(broker, &mut owner, CHANNELS[1], FIRST_RADAR - 1, false)?;
-    modeled_observation(broker, &mut owner, CHANNELS[2], SECOND_RADAR - 1, false)?;
-    save(broker, &mut owner, SAVED)?;
+    if crash {
+        return seed_exposure(broker, &mut owner);
+    }
+    modeled_observation(broker, KEY, &mut owner, CHANNELS[0], START, true)?;
+    modeled_observation(broker, KEY, &mut owner, CHANNELS[1], FIRST_RADAR - 1, false)?;
+    modeled_observation(
+        broker,
+        KEY,
+        &mut owner,
+        CHANNELS[2],
+        SECOND_RADAR - 1,
+        false,
+    )?;
+    save(broker, KEY, &mut owner, SAVED)?;
     pr_info!("DFS STORE REBOOT FIXTURE COMMITTED\n");
     Ok(())
 }
 
 #[inline(never)]
-fn verify(broker: Arc<Broker>) -> Result {
+fn verify(broker: Arc<Broker>, crash: bool) -> Result {
     let mut slots = KVVec::new();
     slots.resize(CHANNELS.len(), DfsSlot::empty(), GFP_KERNEL)?;
     let radio = NonZeroU64::new(8).ok_or(EINVAL)?;
+    let key = if crash { CRASH_KEY } else { KEY };
     let (_journal, history) =
-        Journal::recover(broker, KEY, radio, slots.as_mut_slice(), &CHANNELS, NOP)?;
+        Journal::recover(broker, key, radio, slots.as_mut_slice(), &CHANNELS, NOP)?;
     let now = history.last_time();
     // Assert a real new monotonic domain rather than reusing the modeled one.
     if now >= START {
@@ -207,6 +221,9 @@ fn verify(broker: Arc<Broker>) -> Result {
     )
     .map_err(|_| EINVAL)?;
     let mut owner = rf.owner();
+    if crash {
+        return verify_exposure(&mut owner, now);
+    }
     let expected = [
         DfsState::AvailableIndefinitely {
             observed_ms: 60_000,
@@ -231,8 +248,104 @@ fn verify(broker: Arc<Broker>) -> Result {
 pub(super) fn exercise(broker: &Arc<Broker>) -> Result {
     let before = broker.transact(Storage::Load, KEY, &[])?;
     match before.status {
-        Status::Missing => seed(broker),
-        Status::Ok => verify(broker.clone()),
+        Status::Missing => seed(broker, false),
+        Status::Ok => verify(broker.clone(), false),
+        _ => Err(EIO),
+    }
+}
+
+// This fixture models a qualified AP on a previously available channel.
+// A durable marker must exist before monitor/TX admission. After the
+// modeled radar event, deliberately omit any further storage transaction.
+const EXPOSED: u64 = START + 2 * CAC + 30_000;
+
+fn ap_request(channel: Channel) -> Result<Request> {
+    Ok(Request {
+        operation: Operation::Initiate(PowerClass::Legacy),
+        power: Some(PowerEvidence {
+            eirp_gain: 600,
+            antenna_gain: 400,
+            spectral_spreading: 1000,
+        }),
+        ..request(channel)?
+    })
+}
+
+#[inline(never)]
+fn seed_exposure(broker: &Broker, owner: &mut Owner<'_, Policy<'_>>) -> Result {
+    modeled_observation(broker, CRASH_KEY, owner, CHANNELS[0], START, true)?;
+    modeled_observation(broker, CRASH_KEY, owner, CHANNELS[1], START + CAC, true)?;
+    modeled_observation(
+        broker,
+        CRASH_KEY,
+        owner,
+        CHANNELS[2],
+        START + 2 * CAC,
+        false,
+    )?;
+    save(broker, CRASH_KEY, owner, EXPOSED)?;
+    let grant = owner
+        .request(ap_request(CHANNELS[0])?, EXPOSED)
+        .map_err(|_| EINVAL)?;
+    if owner.validate(grant.ticket, true, EXPOSED).is_ok() {
+        return Err(EINVAL);
+    }
+    save(broker, CRASH_KEY, owner, EXPOSED)?;
+    owner
+        .monitor_started(grant.ticket, EXPOSED)
+        .map_err(|_| EINVAL)?;
+    owner
+        .validate(grant.ticket, true, EXPOSED)
+        .map_err(|_| EINVAL)?;
+    owner.radar(grant.ticket, EXPOSED + 1).map_err(|_| EINVAL)?;
+    if owner.validate(grant.ticket, true, EXPOSED + 1).is_ok() || !owner.dfs_checkpoint_needed() {
+        return Err(EINVAL);
+    }
+    pr_info!("DFS STORE CRASH EXPOSURE COMMITTED RADAR NOT SAVED\n");
+    Ok(())
+}
+
+#[inline(never)]
+fn verify_exposure(owner: &mut Owner<'_, Policy<'_>>, now: u64) -> Result {
+    let expected = [
+        DfsState::NonOccupancy {
+            until_ms: now + NOP,
+        },
+        DfsState::AvailableIndefinitely {
+            observed_ms: 60_000,
+        },
+        DfsState::NonOccupancy {
+            until_ms: now + NOP - 29_999,
+        },
+        DfsState::Usable,
+    ];
+    for (channel, state) in CHANNELS.into_iter().zip(expected) {
+        if owner.dfs_state(channel, now).map_err(|_| EINVAL)? != state {
+            return Err(EIO);
+        }
+    }
+    for channel in [CHANNELS[0], CHANNELS[2], CHANNELS[3]] {
+        if owner.request(ap_request(channel)?, now)
+            != Err(wireless_cfg80211::regulatory::Error::Dfs)
+        {
+            return Err(EINVAL);
+        }
+    }
+    let grant = owner
+        .request(ap_request(CHANNELS[1])?, now)
+        .map_err(|_| EINVAL)?;
+    owner
+        .release_after_drain(grant.ticket, None, now)
+        .map_err(|_| EINVAL)?;
+    pr_info!("DFS STORE CRASH HISTORY RETAINED\n");
+    Ok(())
+}
+
+pub(super) fn exercise_crash(broker: &Arc<Broker>, seed_crash: bool) -> Result {
+    let before = broker.transact(Storage::Load, CRASH_KEY, &[])?;
+    match (seed_crash, before.status) {
+        (true, Status::Missing) => seed(broker, true),
+        (false, Status::Ok) => verify(broker.clone(), true),
         _ => Err(EIO),
     }
 }

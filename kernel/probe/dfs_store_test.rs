@@ -252,7 +252,12 @@ fn check_exclusive(
 
 #[unsafe(no_mangle)]
 extern "C" fn wireless_redox_dfs_test_concurrent(index: u32) -> i32 {
-    concurrent(index).map_or_else(|e| e.to_errno(), |()| 0)
+    let result = match index {
+        7 | 8 => dfs_store::current_broker()
+            .and_then(|broker| reboot::exercise_crash(&broker, index == 7)),
+        _ => concurrent(index),
+    };
+    result.map_or_else(|e| e.to_errno(), |()| 0)
 }
 
 fn concurrent(index: u32) -> Result {
