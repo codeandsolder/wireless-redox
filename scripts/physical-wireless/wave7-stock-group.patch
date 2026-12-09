@@ -17,11 +17,11 @@
 +/* Test module only; never use this path for crash recovery or partial boot. */
 +static unsigned int wave7_group_probe;
 +module_param(wave7_group_probe, uint, 0400);
-+MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets there");
++MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings");
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,318 @@
+@@ -2199,6 +2206,414 @@
  	}
  }
  
@@ -29,7 +29,7 @@
 +{
 +	unsigned int i, chips = 0;
 +
-+	if ((wave7_group_probe != 1 && wave7_group_probe != 2) ||
++	if ((wave7_group_probe < 1 || wave7_group_probe > 3) ||
 +	    !of_machine_is_compatible("acer,wave7") ||
 +	    ag->num_devices != 2 || ag->num_started != 2 ||
 +	    !test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags))
@@ -203,6 +203,97 @@
 +	return all;
 +}
 +
++/*
++ * Local SRNG stop, matching the firmware clear-enable/wait-idle sequence.
++ * Only the four original host SW2TCL rings are eligible. Both producers
++ * must already be joined, both CEs held, and each ring empty and idle.
++ * This is a local consumer acknowledgement, not an interconnect drain.
++ */
++struct wave7_tcl_snapshot {
++	u32 low, high, id, misc, head, tail, wb_low, wb_high;
++};
++
++static bool wave7_tcl_read(struct ath12k_base *ab, unsigned int ring,
++			  struct wave7_tcl_snapshot *r)
++{
++	u32 base = 0xa44910 + ring * 0x78;
++	u32 head = 0xa46000 + ring * 8;
++
++	if (!wave7_powered_mapping(ab))
++		return false;
++	r->low = ath12k_hif_read32(ab, base);
++	r->high = ath12k_hif_read32(ab, base + 4);
++	r->id = ath12k_hif_read32(ab, base + 8);
++	r->misc = ath12k_hif_read32(ab, base + 0x10);
++	r->wb_low = ath12k_hif_read32(ab, base + 0x1c);
++	r->wb_high = ath12k_hif_read32(ab, base + 0x20);
++	r->head = ath12k_hif_read32(ab, head);
++	r->tail = ath12k_hif_read32(ab, head + 4);
++	return r->low != U32_MAX && r->high != U32_MAX &&
++	       r->id != U32_MAX && r->misc != U32_MAX &&
++	       r->wb_low != U32_MAX && r->wb_high != U32_MAX &&
++	       r->head != U32_MAX && r->tail != U32_MAX &&
++	       (r->high >> 8) && (r->low || (r->high & 0xff)) &&
++	       (r->wb_low || r->wb_high) && wave7_powered_mapping(ab);
++}
++
++static noinline bool ath12k_wave7_group_tcl_halt(struct ath12k_hw_group *ag)
++{
++	struct wave7_tcl_snapshot original[2][4], final[2][4];
++	unsigned int i, ring, poll;
++	bool all;
++	u64 begin = ktime_get_boottime_ns();
++
++	/* Validate both chips before any change, retaining original geometry. */
++	for (i = 0; i < 2; i++)
++		for (ring = 0; ring < 4; ring++) {
++			struct wave7_tcl_snapshot *r = &original[i][ring];
++
++			if (!wave7_tcl_read(ag->ab[i], ring, r) ||
++			    (r->misc & 0xc0) != 0xc0 || r->head != r->tail)
++				return false;
++		}
++
++	for (i = 0; i < 2; i++) {
++		if (!wave7_powered_mapping(ag->ab[i]))
++			return false;
++		for (ring = 0; ring < 4; ring++)
++			ath12k_hif_write32(ag->ab[i], 0xa44920 + ring * 0x78,
++					   original[i][ring].misc & ~BIT(6));
++	}
++
++	for (poll = 0; poll < 200; poll++) {
++		all = true;
++		for (i = 0; i < 2; i++)
++			for (ring = 0; ring < 4; ring++) {
++				const struct wave7_tcl_snapshot *r = &original[i][ring];
++				struct wave7_tcl_snapshot *f = &final[i][ring];
++
++				if (!wave7_tcl_read(ag->ab[i], ring, f) ||
++				    r->low != f->low || r->high != f->high ||
++				    r->id != f->id || r->wb_low != f->wb_low ||
++				    r->wb_high != f->wb_high ||
++				    r->head != f->head || r->tail != f->tail ||
++				    (f->misc & BIT(6)))
++					return false;
++				if (!(f->misc & BIT(7)))
++					all = false;
++			}
++		if (all)
++			break;
++		if (poll != 199)
++			udelay(2);
++	}
++	for (i = 0; i < 2; i++)
++		for (ring = 0; ring < 4; ring++)
++			pr_info("wave7-group: tcl member=%s ring=%u before=%08x after=%08x head=%08x tail=%08x\n",
++				dev_name(ag->ab[i]->dev), ring, original[i][ring].misc,
++				final[i][ring].misc, final[i][ring].head, final[i][ring].tail);
++	pr_info("wave7-group: tcl-halt ack=%d poll=%u elapsed_ns=%llu\n",
++		all, poll, ktime_get_boottime_ns() - begin);
++	return all;
++}
++
 +/* Observe only previously qualified register paths. This stage is before
 + * pdev SRNG, REO destination, CE and common DP cleanup on either member.
 + * A readback is not an interconnect drain or allocation-release witness.
@@ -305,9 +396,14 @@
 +	}
 +	pr_info("wave7-group: retained-barrier ack=%d ns=%llu\n",
 +		acknowledged, ktime_get_boottime_ns());
-+	if (acknowledged && wave7_group_probe == 2) {
++	if (acknowledged && wave7_group_probe >= 2) {
 +		acknowledged = ath12k_wave7_group_ce_halt(ag);
 +		pr_info("wave7-group: ce-barrier ack=%d ns=%llu\n",
++			acknowledged, ktime_get_boottime_ns());
++	}
++	if (acknowledged && wave7_group_probe == 3) {
++		acknowledged = ath12k_wave7_group_tcl_halt(ag);
++		pr_info("wave7-group: tcl-barrier ack=%d ns=%llu\n",
 +			acknowledged, ktime_get_boottime_ns());
 +	}
 +	if (acknowledged)
@@ -340,7 +436,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +2534,12 @@
+@@ -2215,6 +2630,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);

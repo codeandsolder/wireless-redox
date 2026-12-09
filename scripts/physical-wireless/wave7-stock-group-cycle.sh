@@ -3,18 +3,21 @@
 set -euo pipefail
 # shellcheck source=scripts/physical-wireless/lib.sh
 source "$(dirname "$0")/lib.sh"
-[[ $# == 8 ]] || die "Usage: $0 RECEIPT LEASE CANDIDATE BOOT WIRED_INTERFACE ROUTER_IPV4 LAB_SSID observe|halt"
+[[ $# == 8 ]] || die "Usage: $0 RECEIPT LEASE CANDIDATE BOOT WIRED_INTERFACE ROUTER_IPV4 LAB_SSID observe|halt|tcl"
 out=$(realpath -m "$1")
 lease=$(realpath -e "$2")
 candidate=$(realpath -e "$3")
 boot=$4 iface=$5 router=$6 ssid=$7 mode=$8
-[[ $mode == observe || $mode == halt ]] || die "wrong mode"
+[[ $mode == observe || $mode == halt || $mode == tcl ]] || die "wrong mode"
 [[ $boot =~ ^[0-9a-f-]{36}$ ]] || die "invalid boot"
 if ! token "$iface" || ! ipv4 "$router" || ! token "$ssid"; then die "invalid lab target"; fi
 rg -q '^devices=(.*,)?Wave7(,.*)?$' "$lease" || die "Wave7 lease required"
 rg -q '^scope=.*stock module replacement.*group unbind/rebind' "$lease" || die "explicit group replacement lease required"
-if [[ $mode == halt ]]; then
+if [[ $mode != observe ]]; then
     rg -q '^scope=.*both host CE halts' "$lease" || die "explicit CE halt lease required"
+fi
+if [[ $mode == tcl ]]; then
+    rg -q '^scope=.*host TCL local halt' "$lease" || die "explicit TCL halt lease required"
 fi
 [[ $(modinfo -F name "$candidate") == ath12k ]] || die "wrong candidate"
 modinfo -p "$candidate" | rg -q '^wave7_group_probe:' || die "missing lab probe parameter"
