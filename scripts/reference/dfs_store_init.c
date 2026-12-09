@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
@@ -66,13 +67,13 @@ static void concurrent(pid_t daemon, int fd)
 	puts("DFS STORE SERIALIZED RECOVERY PASS");
 }
 
-static void roundtrip(void)
+static void roundtrip(const char *mode)
 {
 	pid_t child = fork();
 	if (child < 0)
 		fail("fork");
 	if (!child) {
-		execl("/dfs-store", "wireless-dfs-store", "serve", "/etc/wireless-redox-dfs",
+		execl("/dfs-store", "wireless-dfs-store", "serve", "/persistent/wireless-redox-dfs",
 		      "/dev/wireless-redox-dfs", (char *)NULL);
 		_exit(127);
 	}
@@ -87,6 +88,16 @@ static void roundtrip(void)
 	}
 	if (fd < 0)
 		fail("daemon not connected");
+	if (!strcmp(mode, "crash")) {
+		if (ioctl(fd, 7, 0) < 0)
+			fail("seed crash exposure");
+		puts("DFS STORE POWER CUT READY");
+		/* The host kills the VM without a guest unmount or sync. */
+		for (;;)
+			pause();
+	}
+	if (!strcmp(mode, "verify-crash") && ioctl(fd, 8, 0) < 0)
+		fail("verify crash exposure");
 	concurrent(child, fd);
 	close(fd);
 	/* VFS module ownership must retain the module during the live fd. */
@@ -101,16 +112,26 @@ static void roundtrip(void)
 		fail("unload");
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
+	const char *mode = argc > 1 ? argv[1] : "clean";
+	if (strcmp(mode, "clean") && strcmp(mode, "crash") && strcmp(mode, "verify-crash")) {
+		errno = EINVAL;
+		fail("boot mode");
+	}
 	if (mount("devtmpfs", "/dev", "devtmpfs", 0, NULL))
 		fail("devtmpfs");
+	if (mount("/dev/vda", "/persistent", "ext4", MS_NODEV | MS_NOSUID, NULL))
+		fail("persistent ext4");
 	load();
-	roundtrip();
+	roundtrip(mode);
 	load();
-	roundtrip();
+	roundtrip(mode);
 	puts("DFS STORE KERNEL RELOAD PASS");
+	if (umount("/persistent"))
+		fail("unmount persistent journal");
+	puts("DFS STORE PERSISTENT BOOT PASS");
 	reboot(RB_AUTOBOOT);
 	return 0;
 }

@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Isolated read-only physical factory identity probe; no radio registration.
+obj-m += wave7_identity_probe.o
+rustflags-remove-y += --edition=2021
+rustflags-y += --edition=2024
+RUSTFLAGS_wave7_identity_probe.o := -Zemit-stack-sizes

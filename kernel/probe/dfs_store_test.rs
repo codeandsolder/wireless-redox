@@ -3,6 +3,8 @@
 use kernel::prelude::*;
 #[path = "../adapter/dfs_store.rs"]
 mod dfs_store;
+#[path = "dfs_store_test_reboot.rs"]
+mod reboot;
 use wireless_cfg80211::regulatory::dfs_io::{Operation, RadioKey};
 
 module! {
@@ -73,6 +75,7 @@ fn run() -> Result {
         return Err(EIO);
     }
     recovery_roundtrip(&broker)?;
+    reboot::exercise(&broker)?;
     pr_info!("DFS STORE PASS clock={:?}\n", clock.clock);
     Ok(())
 }
@@ -249,7 +252,12 @@ fn check_exclusive(
 
 #[unsafe(no_mangle)]
 extern "C" fn wireless_redox_dfs_test_concurrent(index: u32) -> i32 {
-    concurrent(index).map_or_else(|e| e.to_errno(), |()| 0)
+    let result = match index {
+        7 | 8 => dfs_store::current_broker()
+            .and_then(|broker| reboot::exercise_crash(&broker, index == 7)),
+        _ => concurrent(index),
+    };
+    result.map_or_else(|e| e.to_errno(), |()| 0)
 }
 
 fn concurrent(index: u32) -> Result {
