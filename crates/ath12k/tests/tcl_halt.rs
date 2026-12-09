@@ -14,8 +14,15 @@ const BOOT: BootIdentity = BootIdentity {
 };
 const CONTROL: Register = Register {
     space: Space::Device,
-    offset: 0xa44020,
+    offset: 0x00a4_4020,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteDisposition {
+    Apply,
+    Ignore,
+    Uncertain,
+}
 
 struct Model {
     boot: BootIdentity,
@@ -25,8 +32,7 @@ struct Model {
     hardware_mask: u32,
     idle: bool,
     ack: bool,
-    ignore: bool,
-    fail: bool,
+    disposition: WriteDisposition,
 }
 
 impl Model {
@@ -39,8 +45,7 @@ impl Model {
             hardware_mask,
             idle: true,
             ack: true,
-            ignore: false,
-            fail: false,
+            disposition: WriteDisposition::Apply,
         }
     }
 }
@@ -60,10 +65,10 @@ impl Io for Model {
     fn write(&mut self, register: Register, value: u32) -> Result<(), Self::Error> {
         assert_eq!(register, CONTROL);
         self.writes.push(value);
-        if !self.ignore {
+        if self.disposition != WriteDisposition::Ignore {
             self.control = (self.control & !self.hardware_mask) | (value & self.hardware_mask);
         }
-        if self.fail {
+        if self.disposition == WriteDisposition::Uncertain {
             Err("uncertain write")
         } else {
             Ok(())
@@ -89,7 +94,7 @@ fn chip_specific_requests_preserve_unrelated_control_and_wait_for_hardware() {
         let mut session = Session::new(BOOT, chip);
         assert_eq!(session.request(&mut io), Err(Error::NotPrepared));
         assert_eq!(session.prepare(&mut io), Ok(()));
-        assert!(io.writes.is_empty());
+        assert_eq!(io.writes, [] as [u32; 0]);
         assert_eq!(session.request(&mut io), Ok(()));
         assert_eq!(io.writes, [0x0800_0004 | mask]);
         assert_eq!(session.verify_held(&mut io), Err(Error::Busy));
@@ -145,7 +150,7 @@ fn invalid_preflight_never_writes_and_retry_does_not_forget_requests() {
     assert_eq!(session.request(&mut io), Err(Error::NotPrepared));
     io.boot.generation = NonZeroU64::MIN.saturating_add(1);
     assert_eq!(session.prepare(&mut io), Err(Error::Foreign));
-    assert!(io.writes.is_empty());
+    assert_eq!(io.writes, [] as [u32; 0]);
 }
 
 #[test]
@@ -153,17 +158,16 @@ fn lost_or_uncertain_write_cannot_authorize_held_state() {
     let mut io = Model::new(0x778);
     let mut session = Session::new(BOOT, Chip::Qcn6432);
     assert_eq!(session.prepare(&mut io), Ok(()));
-    io.ignore = true;
+    io.disposition = WriteDisposition::Ignore;
     assert_eq!(session.request(&mut io), Err(Error::RequestLost));
     assert_eq!(session.verify_held(&mut io), Err(Error::NotPrepared));
-    io.ignore = false;
-    io.fail = true;
+    io.disposition = WriteDisposition::Uncertain;
     assert_eq!(
         session.request(&mut io),
         Err(Error::Write("uncertain write"))
     );
     assert_eq!(session.verify_held(&mut io), Err(Error::NotPrepared));
-    io.fail = false;
+    io.disposition = WriteDisposition::Apply;
     assert_eq!(session.prepare(&mut io), Ok(()));
     assert_eq!(session.request(&mut io), Ok(()));
     assert_eq!(session.wait_held(&mut io), Ok(()));

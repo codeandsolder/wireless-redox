@@ -17,11 +17,11 @@
 +/* Test module only; never use this path for crash recovery or partial boot. */
 +static unsigned int wave7_group_probe;
 +module_param(wave7_group_probe, uint, 0400);
-+MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source");
++MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt");
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,434 @@
+@@ -2199,6 +2206,539 @@
  	}
  }
  
@@ -29,7 +29,7 @@
 +{
 +	unsigned int i, chips = 0;
 +
-+	if ((wave7_group_probe < 1 || wave7_group_probe > 4) ||
++	if ((wave7_group_probe < 1 || wave7_group_probe > 5) ||
 +	    !of_machine_is_compatible("acer,wave7") ||
 +	    ag->num_devices != 2 || ag->num_started != 2 ||
 +	    !test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags))
@@ -310,6 +310,106 @@
 +	return all;
 +}
 +
++/*
++ * Exact WBE1.4 PD1/PD2 common consumer control. The masks are
++ * deliberately different. Run only after both local source barriers.
++ * The native stage uses the same strict ACK + idle rule, not the
++ * firmware timeout fallback. This does not cover interconnect DMA.
++ */
++static noinline bool ath12k_wave7_group_tcl_block_halt(struct ath12k_hw_group *ag)
++{
++	struct wave7_source_snapshot original[2][ARRAY_SIZE(wave7_host_sources)], final;
++	struct wave7_ce_snapshot ce;
++	u32 before[2], after[2], mask[2];
++	unsigned int i, ring, poll;
++	bool all = false;
++	u64 begin = ktime_get_boottime_ns();
++
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++
++		if (!wave7_powered_mapping(ab))
++			return false;
++		mask[i] = ab->hw_rev == ATH12K_HW_IPQ5332_HW10 ? 0x378 : 0x778;
++		before[i] = ath12k_hif_read32(ab, 0xa44020);
++		if (before[i] == U32_MAX || ((before[i] >> 8) & mask[i] & ~before[i]))
++			return false;
++		for (ring = 0; ring < ARRAY_SIZE(wave7_host_sources); ring++) {
++			struct wave7_source_snapshot *r = &original[i][ring];
++
++			if (!wave7_source_read(ab, ring, r) ||
++			    (r->misc & 0xc0) != 0x80 || r->head != r->tail)
++				return false;
++		}
++	}
++
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++		u32 control;
++
++		if (!wave7_powered_mapping(ab))
++			return false;
++		control = ath12k_hif_read32(ab, 0xa44020);
++		if (control == U32_MAX || ((control >> 8) & mask[i] & ~control) ||
++		    (control & before[i] & mask[i]) != (before[i] & mask[i]))
++			return false;
++		if ((control & mask[i]) != mask[i])
++			ath12k_hif_write32(ab, 0xa44020, control | mask[i]);
++	}
++
++	for (poll = 0; poll < 1000; poll++) {
++		all = true;
++		for (i = 0; i < 2; i++) {
++			if (!wave7_powered_mapping(ag->ab[i]))
++				return false;
++			after[i] = ath12k_hif_read32(ag->ab[i], 0xa44020);
++			if (after[i] == U32_MAX || (after[i] & mask[i]) != mask[i])
++				return false;
++			if ((after[i] & ((mask[i] << 8) | BIT(19))) !=
++			    ((mask[i] << 8) | BIT(19)))
++				all = false;
++		}
++		if (all)
++			break;
++		if (poll != 999)
++			udelay(10);
++	}
++
++	/* Verify that the previously qualified local stops survived. */
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++
++		if (!wave7_ce_read(ab, &ce))
++			return false;
++		for (ring = 0; ring < 12; ring++) {
++			const u32 *r = ce.words[ring];
++
++			if ((W7_HOST_SRC & BIT(ring)) && (r[W7_SRC_HALT] & 0xc) != 0xc)
++				return false;
++			if ((W7_HOST_DST & BIT(ring)) && (r[W7_DST_HALT] & 3) != 3)
++				return false;
++		}
++		for (ring = 0; ring < ARRAY_SIZE(wave7_host_sources); ring++) {
++			if (!wave7_source_read(ab, ring, &final) ||
++			    memcmp(&original[i][ring], &final, sizeof(final)))
++				return false;
++		}
++	}
++	for (i = 0; i < 2; i++) {
++		after[i] = ath12k_hif_read32(ag->ab[i], 0xa44020);
++		if (after[i] == U32_MAX ||
++		    (after[i] & (mask[i] | (mask[i] << 8) | BIT(19))) !=
++		    (mask[i] | (mask[i] << 8) | BIT(19)))
++			all = false;
++	}
++	for (i = 0; i < 2; i++)
++		pr_info("wave7-group: tcl-block member=%s mask=%08x before=%08x after=%08x\n",
++			dev_name(ag->ab[i]->dev), mask[i], before[i], after[i]);
++	pr_info("wave7-group: tcl-block-halt ack=%d poll=%u elapsed_ns=%llu\n",
++		all, poll, ktime_get_boottime_ns() - begin);
++	return all;
++}
++
 +/* Observe only previously qualified register paths. This stage is before
 + * pdev SRNG, REO destination, CE and common DP cleanup on either member.
 + * A readback is not an interconnect drain or allocation-release witness.
@@ -426,6 +526,11 @@
 +			count == 4 ? "tcl" : "source", acknowledged,
 +			ktime_get_boottime_ns());
 +	}
++	if (acknowledged && wave7_group_probe == 5) {
++		acknowledged = ath12k_wave7_group_tcl_block_halt(ag);
++		pr_info("wave7-group: tcl-block-barrier ack=%d ns=%llu\n",
++			acknowledged, ktime_get_boottime_ns());
++	}
 +	if (acknowledged)
 +		for (i = 0; i < 2; i++)
 +			ath12k_wave7_group_observe(ag->ab[i]);
@@ -456,7 +561,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +2650,12 @@
+@@ -2215,6 +2755,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
