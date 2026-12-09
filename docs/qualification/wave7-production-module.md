@@ -282,3 +282,51 @@ bytes respectively; all measured production Rust objects remain within
 rx_skb::admit_packets frame remains 2208 bytes (#357). This is
 object-level qualification: actual Wave7 RF programming, physical
 fence and upper frontend composition still require #354/#356/#357.
+
+## Radar ingress publication fence
+
+Radar handoff now closes RF publication in the original HTC transport
+lock before the event reaches an asynchronous frontend callback. It
+carries an exact boot/PDEV receipt with monotonically increasing host
+sequence, independent of the raw firmware timestamp. Multiple reports
+cannot collapse into one bit: completing a later report, duplicating a
+receipt or supplying another boot's receipt is rejected. The sequence
+fits the existing reservation padding; exhaustion faults the boot
+instead of permitting reuse.
+
+The gate blocks new or staged data, management, beacon, VDEV RF start,
+scan start, monitor activation and RF spatial-reuse publication while
+any report is pending. The existing typed reservation and TCL route
+also retain the original observation revision, so completing a report
+cannot resurrect a command or descriptor prepared before it. Teardown
+commands, credit return and unrelated firmware startup control remain
+available. No country change or new scan-list programming is required
+merely to process radar. Passive capture delivery is not a new RF
+transmit permission.
+
+The original frontend must retain the observation and receipt, including
+events before wiphy publication, and enqueue its actual RF/DFS owner
+work. Concurrent callback delivery can be reordered by the receipt's
+serial within the same boot. Complete in order through
+Controller::complete_radar only after the actual exclusion, affected
+producer stop and required durable journal commit have succeeded.
+Queue failure or inability to establish these conditions requires
+original epoch recovery, not an artificial completion. The temporary
+radio-wide publication gate avoids relying on unqualified firmware
+detector geometry; the eventual persistent DFS authority owns exact
+affected-context exclusion. NativePolicy::current uses the original
+program identity and pending-radar gate; the retained rule domain itself
+does not change. Actual autonomous RF shutdown and persistent exclusion
+remain the responsibility of #377 and the concrete frontend.
+
+At 0da9ef8: 248 focused regressions pass, including original radar
+wire/boot/credit behavior, out-of-order and foreign completions,
+pending and already-completed handoff rejection of staged commands,
+TCL route revalidation and active VDEV shutdown. Strict all-target
+all-feature ath12k/cfg80211 Clippy passes. Instantiated ARM64 adapter
+and all five Wave7 production objects compile; production frames
+1968/1952/1744/1456/544 bytes (module/ath12k/mac80211/cfg80211/ieee80211).
+The previously documented 2208-byte unrelated RX admission probe frame
+remains #357's responsibility. The new factory-identity and DFS
+reboot qualifications from main cb3c9c5 are merged into this branch.
+No live Wave7 RF qualification is implied.
