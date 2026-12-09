@@ -30,11 +30,19 @@ apk_list() {
 
 # Read the resolved OpenWrt package inventory, not a second version formula.
 inventory_field() {
-    awk -v name="$1" -v key="$2:" '
+    local value
+    value=$(awk -v name="$1" -v key="$2:" '
         /^Package: / { active=($2==name) }
         active && $1==key { print $2; n++ }
         END { if(n!=1) exit 1 }
-    ' "$3"
+    ' "$3") || return 1
+    # OpenWrt version_abbrev uses the full source hash in DUMP metadata
+    # but eight hex digits in the actual package version.
+    if [[ "$2" == Version ]]; then
+        printf '%s\n' "$value" | sed -E 's/~([0-9a-f]{8})[0-9a-f]{32}(-r[0-9]+)$/~\1\2/'
+    else
+        printf '%s\n' "$value"
+    fi
 }
 
 reject_match() {
@@ -331,6 +339,17 @@ main() (
     done
     installed_pkg "fstools=$(inventory_field fstools Version "$inventory")" ||
         fail 'image lacks resolved persistent-overlay reset implementation'
+    # Verify the actual installed BusyBox applet, not merely the hidden
+    # package-default Kconfig flag used to select it.
+    loader="$root/lib/ld-musl-aarch64.so.1"
+    busybox="$root/bin/busybox"
+    test -x "$loader" && test -x "$busybox"
+    for format in '%u:%a' '%d'; do
+        actual=$(qemu-aarch64 -L "$root" "$loader" \
+            --library-path "$root/lib:$root/usr/lib" "$busybox" stat -c "$format" "$root/etc/openwrt_release")
+        test "$actual" = "$(stat -c "$format" "$root/etc/openwrt_release")" ||
+            fail "image BusyBox stat format unavailable: $format"
+    done
     for path in usr/sbin/wireless-dfs-store etc/init.d/wireless-dfs-store etc/hotplug.d/misc/90-wireless-dfs-store; do
         test -f "$work/dfs/$path" && test ! -L "$work/dfs/$path"
         test -f "$root/$path" && test ! -L "$root/$path"
