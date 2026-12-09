@@ -121,3 +121,29 @@ passed all six independent boots and eleven retained-inventory union checks
 (three old 5 GHz records plus two new 6 GHz primaries). Full strict cfg80211
 Clippy passed. Both native modules linked; ARM64 probe maximum frame 1584
 bytes. No physical RF detector or band-switch test is claimed.
+
+## Interrupted directory provisioning (#394)
+
+On every successful Store::open, acquire the exclusive writer lock,
+synchronize the journal directory and its existing same-filesystem
+ancestor chain before any journal acknowledgement. This includes
+directories visible after an earlier process was interrupted between
+mkdir and parent fsync. Stop at a filesystem boundary; no periodic
+sync or whole-system sync is required. Normalize relative paths
+after opening the original directory without following a final
+symlink. Retain the directory descriptor for the final post-rename
+fsync. Explicitly unlock at Store retirement so a concurrently
+forked process cannot transiently retain ownership via an inherited
+open file description.
+
+Asus qualification: five daemon filesystem/CLI tests and strict
+Clippy passed. Actual strace fault injection on an existing nested
+directory forced the parent fsync to fail with EIO: installation
+failed before creating a journal. Normal retry synchronized each
+ancestor up to the /home ZFS mount root (not the enclosing filesystem),
+then synchronized the new file, renamed it and synchronized the
+original directory. Linux 6.18.64 UBIFS directory fops implement
+ubifs_fsync, which synchronizes the inode and related write buffers.
+All six actual kernel/daemon guest boots on ext4 passed with the
+updated daemon, including the abrupt-power-loss, qualified-clock and
+inventory recovery checks. This is not a physical NAND power-cut test.
