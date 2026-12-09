@@ -139,10 +139,12 @@ fn stage_configuration_matches_original_execution() -> Result<(), String> {
     }
     assert!(StageConfig::new(2, 0, 0, [0; 16]).is_none());
     assert!(StageConfig::new(0, 16, 0, [0; 16]).is_none());
-    // Actual stock readback has extra high status bits; the write value
-    // must not assert those bits.
+    // The stock live stage transitions preserve the path map.
+    // e00ac634 is C.LUI with signed immediate -1, not unsigned 63.
     let first = StageConfig::new(0, 0, 0, [0; 16]).ok_or("first stage")?;
-    assert_eq!(first.state_word(0x0808_4000), 0x4080);
+    assert_eq!(first.state_word(0x0808_4000), 0x0808_4080);
+    let next = StageConfig::new(0, 1, 0, [0; 16]).ok_or("next stage")?;
+    assert_eq!(next.state_word(0x0808_4080), 0x0808_4088);
     Ok(())
 }
 

@@ -459,7 +459,7 @@ impl StageConfig {
     /// Exact original state/iteration write expression from e00ac622.
     #[must_use = "preserve the distinction between write value and hardware readback"]
     pub const fn state_word(self, previous: u32) -> u32 {
-        (((previous & 0x0003_f07f) | ((self.state as u32) << 7)) & !0x78)
+        (((previous & 0xffff_f07f) | ((self.state as u32) << 7)) & !0x78)
             | ((self.stage as u32) << 3)
     }
 }
