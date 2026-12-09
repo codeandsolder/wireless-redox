@@ -6,6 +6,8 @@
 
 use crate::srng::Geometry;
 
+pub mod stop;
+
 const ADDRESS_LIMIT: u64 = 1 << 40;
 
 /// WBM idle link list is a source ring without DMA tail writeback.

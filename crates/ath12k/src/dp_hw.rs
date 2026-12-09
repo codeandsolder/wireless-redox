@@ -568,9 +568,93 @@ impl Initialized {
         Ok(self.plan.ring(index)?.parameters())
     }
 
+    /// Retain the original four host TCL source-ring stop plans.
+    /// The caller holds this inventory through both member producer joins.
+    /// # Errors
+    /// The original ring configuration is incomplete or invalid.
+    pub fn tcl_stop(&self) -> Result<TclStop, Error> {
+        let boot = self.plan.init.boot();
+        let source = |logical| {
+            let index = RINGS
+                .iter()
+                .position(|spec| spec.role == Role::Tcl(logical))
+                .ok_or(Error::Claim(ring_claim::Error::Unavailable))?;
+            Ok::<_, Error>(srng_hw::stop::Source::new(boot, self.plan.ring(index)?)?)
+        };
+        Ok(TclStop {
+            boot,
+            rings: [source(0)?, source(1)?, source(2)?, source(3)?],
+            prepared: false,
+        })
+    }
+
     /// Enumerate ring parameters without materializing a register-plan array.
     pub fn rings(&self) -> impl ExactSizeIterator<Item = Result<Parameters, Error>> + '_ {
         (0..RING_COUNT).map(|index| self.parameters(index))
+    }
+}
+
+/// Retained local stop for the four original host TCL submission rings.
+/// No completion, firmware-owned or idle-link ring is modified.
+#[derive(Debug)]
+pub struct TclStop {
+    boot: BootIdentity,
+    rings: [srng_hw::stop::Source; 4],
+    prepared: bool,
+}
+
+impl TclStop {
+    /// Original initialized physical boot.
+    #[must_use]
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    /// Check all original local rings before either member issues a write.
+    /// # Errors
+    /// An inaccessible, changed or non-idle ring rejects the stage.
+    pub fn prepare<I: srng_hw::stop::Io>(
+        &mut self,
+        io: &mut I,
+    ) -> Result<(), srng_hw::stop::Error<I::Error>> {
+        self.prepared = false;
+        for ring in &mut self.rings {
+            ring.prepare(io)?;
+        }
+        self.prepared = true;
+        Ok(())
+    }
+
+    /// Stop the four idle sources after both members have been preflighted.
+    /// # Errors
+    /// A failed or partial local stop retains all original DMA owners.
+    pub fn stop<I: srng_hw::stop::Io>(
+        &self,
+        io: &mut I,
+    ) -> Result<(), srng_hw::stop::Error<I::Error>> {
+        if !self.prepared {
+            return Err(srng_hw::stop::Error::NotPrepared);
+        }
+        for ring in &self.rings {
+            ring.stop(io)?;
+        }
+        self.verify_held(io)
+    }
+
+    /// Recheck all four original local stops after peer operations.
+    /// # Errors
+    /// Lost idle/disable state, geometry, cursor or epoch rejects readback.
+    pub fn verify_held<I: srng_hw::stop::Io>(
+        &self,
+        io: &mut I,
+    ) -> Result<(), srng_hw::stop::Error<I::Error>> {
+        if !self.prepared {
+            return Err(srng_hw::stop::Error::NotPrepared);
+        }
+        for ring in &self.rings {
+            ring.verify_held(io)?;
+        }
+        Ok(())
     }
 }
 

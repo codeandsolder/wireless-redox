@@ -222,7 +222,7 @@ impl HaltModel {
     }
 }
 
-impl wireless_ath12k::ce_hw::halt::Io for HaltModel {
+impl wireless_ath12k::srng_hw::stop::Io for HaltModel {
     type Error = String;
 
     fn boot(&self) -> BootIdentity {
@@ -277,7 +277,8 @@ impl wireless_ath12k::ce_hw::halt::Io for HaltModel {
         Ok(())
     }
 
-    fn wait(&mut self) {
+    fn wait(&mut self, micros: u32) {
+        assert_eq!(micros, 1_000);
         let base = self.base();
         self.pending.retain(|register| {
             if self.blocked == Some(register.offset) {
@@ -472,5 +473,18 @@ fn peer_operation_cannot_silently_invalidate_an_earlier_ce_halt() -> Result<(), 
         ));
         assert_eq!(model.writes.len(), 7);
     }
+    Ok(())
+}
+
+#[test]
+fn fresh_ce_session_cannot_claim_a_held_barrier() -> Result<(), String> {
+    use wireless_ath12k::ce_hw::halt::{Error, Session};
+    let mut model = HaltModel::new(Chip::Ipq5332, true)?;
+    let mut session = Session::new(BOOT, Chip::Ipq5332);
+    assert_eq!(session.verify_held(&mut model), Err(Error::NotPrepared));
+    assert_eq!(
+        model.writes,
+        [] as [(wireless_ath12k::srng_hw::Register, u32); 0]
+    );
     Ok(())
 }

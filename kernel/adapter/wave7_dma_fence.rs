@@ -327,6 +327,16 @@ mod linux {
             }
 
             firmware[0].with_powered_group(firmware[1], || {
+                self.owner.with(|armed| {
+                    armed
+                        .fixed_mapping()?
+                        .prepare_ce_after_off(&mut self.session)
+                })?;
+                peer.owner.with(|armed| {
+                    armed
+                        .fixed_mapping()?
+                        .prepare_ce_after_off(&mut peer.session)
+                })?;
                 self.owner
                     .with(|armed| armed.fixed_mapping()?.halt_ce_after_off(&mut self.session))?;
                 peer.owner
@@ -335,6 +345,55 @@ mod linux {
                     .with(|armed| armed.fixed_mapping()?.verify_ce_held(&mut self.session))?;
                 peer.owner
                     .with(|armed| armed.fixed_mapping()?.verify_ce_held(&mut peer.session))
+            })
+        }
+
+        /// Hold both original host TCL submission inventories after the
+        /// group CE barrier. The recovery owner retains the original stop
+        /// plans across retries and joins both producer sets before entry.
+        /// This is a local SRNG stage, not a group DMA-release proof.
+        pub(crate) fn halt_tcl_group(
+            &mut self,
+            peer: &mut Self,
+            firmware: [&UserPd; 2],
+            stops: [&mut dp_hw::TclStop; 2],
+        ) -> Result {
+            validate_group(firmware[0], firmware[1])?;
+            let [first, second] = stops;
+            for ((session, member), stop) in [&*self, &*peer]
+                .into_iter()
+                .zip(firmware)
+                .zip([&*first, &*second])
+            {
+                validate_powered_member(&session.owner, member)?;
+                if stop.boot() != session.owner.boot() {
+                    return Err(EINVAL);
+                }
+            }
+
+            firmware[0].with_powered_group(firmware[1], || {
+                self.owner
+                    .with(|armed| armed.fixed_mapping()?.verify_ce_held(&mut self.session))?;
+                peer.owner
+                    .with(|armed| armed.fixed_mapping()?.verify_ce_held(&mut peer.session))?;
+                self.owner
+                    .with(|armed| armed.fixed_mapping()?.prepare_tcl_stop(first))?;
+                peer.owner
+                    .with(|armed| armed.fixed_mapping()?.prepare_tcl_stop(second))?;
+                self.owner
+                    .with(|armed| armed.fixed_mapping()?.halt_tcl(first))?;
+                peer.owner
+                    .with(|armed| armed.fixed_mapping()?.halt_tcl(second))?;
+                self.owner.with(|armed| {
+                    let mapping = armed.fixed_mapping()?;
+                    mapping.verify_ce_held(&mut self.session)?;
+                    mapping.verify_tcl_held(first)
+                })?;
+                peer.owner.with(|armed| {
+                    let mapping = armed.fixed_mapping()?;
+                    mapping.verify_ce_held(&mut peer.session)?;
+                    mapping.verify_tcl_held(second)
+                })
             })
         }
 

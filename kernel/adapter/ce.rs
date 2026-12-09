@@ -870,6 +870,11 @@ impl Mapping {
         Ok(observed)
     }
 
+    /// Validate the original post-OFF inventory before either member writes.
+    pub(super) fn prepare_ce_after_off(&self, session: &mut ce_hw::halt::Session) -> Result {
+        self.with_ce_halt(session, |session, io| session.prepare_after_off(io))
+    }
+
     /// Powered host-side halt, with original firmware OFF and host joins
     /// established by the recovery caller. Never an allocation-release proof.
     pub(super) fn halt_ce_after_off(&self, session: &mut ce_hw::halt::Session) -> Result {
@@ -881,12 +886,50 @@ impl Mapping {
         self.with_ce_halt(session, |session, io| session.verify_held(io))
     }
 
+    /// Preflight original TCL source rings while their producers are joined.
+    pub(super) fn prepare_tcl_stop(&self, stop: &mut dp_hw::TclStop) -> Result {
+        self.with_tcl_stop(stop.boot(), |io| stop.prepare(io))
+    }
+
+    /// Hold only the original local TCL source rings disabled and idle.
+    pub(super) fn halt_tcl(&self, stop: &dp_hw::TclStop) -> Result {
+        self.with_tcl_stop(stop.boot(), |io| stop.stop(io))
+    }
+
+    /// Recheck original local stops after peer operations.
+    pub(super) fn verify_tcl_held(&self, stop: &dp_hw::TclStop) -> Result {
+        self.with_tcl_stop(stop.boot(), |io| stop.verify_held(io))
+    }
+
+    fn with_tcl_stop(
+        &self,
+        boot: BootIdentity,
+        operation: impl FnOnce(
+            &mut PoweredRegisterIo<'_>,
+        ) -> core::result::Result<(), srng_hw::stop::Error<Error>>,
+    ) -> Result {
+        use srng_hw::{ReadError, stop::Error as StopError};
+        self.verify_fixed_windows()?;
+        if boot != self.boot {
+            return Err(EINVAL);
+        }
+        operation(&mut PoweredRegisterIo(self)).map_err(|error| match error {
+            StopError::Read(ReadError::Access(error)) | StopError::Write(error) => error,
+            StopError::Foreign | StopError::Geometry | StopError::NotPrepared => EINVAL,
+            StopError::Busy => EBUSY,
+            StopError::Timeout => ETIMEDOUT,
+            _ => EIO,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(())
+    }
+
     fn with_ce_halt(
         &self,
         session: &mut ce_hw::halt::Session,
         operation: impl FnOnce(
             &mut ce_hw::halt::Session,
-            &mut PoweredCeIo<'_>,
+            &mut PoweredRegisterIo<'_>,
         ) -> core::result::Result<(), ce_hw::halt::Error<Error>>,
     ) -> Result {
         use ce_hw::{halt, observation};
@@ -894,7 +937,7 @@ impl Mapping {
         if session.boot() != self.boot || session.chip() != chip {
             return Err(EINVAL);
         }
-        operation(session, &mut PoweredCeIo(self)).map_err(|error| match error {
+        operation(session, &mut PoweredRegisterIo(self)).map_err(|error| match error {
             halt::Error::Observe(observation::Error::Access(error)) | halt::Error::Write(error) => {
                 error
             }
@@ -929,9 +972,9 @@ impl Mapping {
     }
 }
 
-struct PoweredCeIo<'a>(&'a Mapping);
+struct PoweredRegisterIo<'a>(&'a Mapping);
 
-impl ce_hw::halt::Io for PoweredCeIo<'_> {
+impl srng_hw::stop::Io for PoweredRegisterIo<'_> {
     type Error = Error;
 
     fn boot(&self) -> BootIdentity {
@@ -946,8 +989,8 @@ impl ce_hw::halt::Io for PoweredCeIo<'_> {
         self.0.write_register(register, value)
     }
 
-    fn wait(&mut self) {
-        kernel::time::delay::fsleep(kernel::time::Delta::from_millis(1));
+    fn wait(&mut self, micros: u32) {
+        kernel::time::delay::fsleep(kernel::time::Delta::from_micros(i64::from(micros)));
     }
 }
 

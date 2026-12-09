@@ -9,31 +9,13 @@ use super::{
     Chip, engine_base,
     observation::{self, Directions, Halt, Observation, Side},
 };
-use crate::{ce_profile, srng_hw::Register, transport::BootIdentity};
+use crate::{
+    ce_profile,
+    srng_hw::{Register, stop::Io},
+    transport::BootIdentity,
+};
 
 const POLLS: usize = 10;
-
-/// Original powered CE register access and bounded polling delay.
-pub trait Io {
-    /// Original register access error.
-    type Error;
-
-    /// Epoch of the existing physical mapping.
-    fn boot(&self) -> BootIdentity;
-
-    /// Read through the original mapping.
-    /// # Errors
-    /// The register cannot be accessed.
-    fn read(&mut self, register: Register) -> Result<u32, Self::Error>;
-
-    /// Write one host halt request through the original mapping.
-    /// # Errors
-    /// The write may have partially modified hardware.
-    fn write(&mut self, register: Register, value: u32) -> Result<(), Self::Error>;
-
-    /// Delay one millisecond between acknowledgement polls.
-    fn wait(&mut self);
-}
 
 /// The powered CE stage could not establish the requested readback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,6 +24,8 @@ pub enum Error<E> {
     Observe(observation::Error<E>),
     /// A firmware-owned side is still enabled or lacks its halt ack.
     FirmwareActive(Directions),
+    /// No checked post-OFF inventory was retained.
+    NotPrepared,
     /// The original epoch changed during the operation.
     Foreign,
     /// An acknowledgement exists without its corresponding request.
@@ -110,7 +94,7 @@ fn halt_one<I: Io>(io: &mut I, register: Register, side: Side) -> Result<(), Err
             Halt::Clear => return Err(Error::RequestLost(register)),
             Halt::Requested => {
                 if poll + 1 != POLLS {
-                    io.wait();
+                    io.wait(1_000);
                 }
             }
         }
@@ -125,6 +109,7 @@ pub struct Session {
     boot: BootIdentity,
     chip: Chip,
     required: Directions,
+    prepared: bool,
 }
 
 impl Session {
@@ -138,6 +123,7 @@ impl Session {
                 source: 0,
                 destination: 0,
             },
+            prepared: false,
         }
     }
 
@@ -156,6 +142,57 @@ impl Session {
     const fn retain(&mut self, observed: Directions) {
         self.required.source |= observed.source;
         self.required.destination |= observed.destination;
+    }
+
+    /// Validate and retain this member's post-OFF inventory without writes.
+    /// The original group owner checks both members before starting a halt.
+    /// # Errors
+    /// Foreign or incomplete geometry, inaccessible registers, active
+    /// firmware directions, or inconsistent host acknowledgements.
+    pub fn prepare_after_off<I: Io>(&mut self, io: &mut I) -> Result<(), Error<I::Error>> {
+        self.checked_before(io).map(|_| ())
+    }
+
+    #[inline(never)]
+    fn checked_before<I: Io>(&mut self, io: &mut I) -> Result<Observation, Error<I::Error>> {
+        let boot = self.boot;
+        let chip = self.chip;
+        if io.boot() != boot {
+            return Err(Error::Foreign);
+        }
+        let before =
+            Observation::read(boot, chip, |register| io.read(register)).map_err(Error::Observe)?;
+        if io.boot() != boot {
+            return Err(Error::Foreign);
+        }
+        let required = before.required_halts();
+        let missing = Directions {
+            source: self.required.source & !required.source,
+            destination: self.required.destination & !required.destination,
+        };
+        self.retain(required);
+        if missing != Directions::default() {
+            return Err(Error::Incomplete(missing));
+        }
+        let host = host_directions();
+        verify_firmware_off(&before, host)?;
+        // Reject inconsistent host acknowledgements before any write.
+        for (index, engine) in (0u8..).zip(before.engines()) {
+            let (space, base) = engine_base(chip, index);
+            for side in [Side::Source, Side::Destination] {
+                if side.pending(host, index)
+                    && side.decode(side.control(*engine)) == Halt::UnexpectedAck
+                {
+                    return Err(Error::UnexpectedAck(Register {
+                        space,
+                        offset: base + side.offset(),
+                    }));
+                }
+            }
+        }
+
+        self.prepared = true;
+        Ok(before)
     }
 
     /// Halt every configured host direction after firmware OFF.
@@ -178,43 +215,11 @@ impl Session {
     // resource-lock frame on the target kernel.
     #[inline(never)]
     pub fn after_off<I: Io>(&mut self, io: &mut I) -> Result<(), Error<I::Error>> {
+        let before = self.checked_before(io)?;
         let boot = self.boot;
         let chip = self.chip;
-        if io.boot() != boot {
-            return Err(Error::Foreign);
-        }
-        let before =
-            Observation::read(boot, chip, |register| io.read(register)).map_err(Error::Observe)?;
-        if io.boot() != boot {
-            return Err(Error::Foreign);
-        }
-        let required = before.required_halts();
-        let missing = Directions {
-            source: self.required.source & !required.source,
-            destination: self.required.destination & !required.destination,
-        };
-        self.retain(required);
-        if missing != Directions::default() {
-            return Err(Error::Incomplete(missing));
-        }
         let host = host_directions();
-        verify_firmware_off(&before, host)?;
         let pending = before.unacknowledged();
-        // Reject inconsistent host acknowledgements before any write.
-        for (index, engine) in (0u8..).zip(before.engines()) {
-            let (space, base) = engine_base(chip, index);
-            for side in [Side::Source, Side::Destination] {
-                if side.pending(host, index)
-                    && side.decode(side.control(*engine)) == Halt::UnexpectedAck
-                {
-                    return Err(Error::UnexpectedAck(Register {
-                        space,
-                        offset: base + side.offset(),
-                    }));
-                }
-            }
-        }
-
         for (index, _) in (0u8..).zip(before.engines()) {
             let (space, base) = engine_base(chip, index);
             for side in [Side::Source, Side::Destination] {
@@ -248,6 +253,9 @@ impl Session {
     /// side, or any missing request/acknowledgement rejects the readback.
     #[inline(never)]
     pub fn verify_held<I: Io>(&mut self, io: &mut I) -> Result<(), Error<I::Error>> {
+        if !self.prepared {
+            return Err(Error::NotPrepared);
+        }
         if io.boot() != self.boot {
             return Err(Error::Foreign);
         }
