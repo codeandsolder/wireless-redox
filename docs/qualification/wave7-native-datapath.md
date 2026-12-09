@@ -331,3 +331,47 @@ migration. Thus serial validation can build the merged candidate directly
 without a scratch prerequisite or probe overlay. The #355 owner was
 notified of the limited overlapping probe/Kbuild scope; publication
 remains ordered after #355, #356 and #361.
+
+## Cross-driver queued-source reconciliation (2026-12-09)
+
+The independent qualification checkpoint combines published a5583a4,
+queued #356 9532178, #361 dc17a9b, and #357 6939366. It is not a
+replacement for the serial queue or authorization to merge these jobs
+out of order. Resolve the four conflicts as in c93d129: retain #357
+runtime/ap.rs and runtime/tx.rs, combine its ap/port.rs matches/admit
+helpers with #356 group_epoch, and retain #356's superset ap_port tests.
+Group registration retains the original full PortPolicy, and group
+admission uses the same group_epoch as AP control, comparing the exact
+returned epoch with the original selected epoch. No live GTK plus no
+default may silently become cleartext. The physical peer rejects TX
+during disassociation, and MT7925 terminal accounting resolves the
+original station route before looking up its counters. Foreign roles
+retain the faulted packet rather than attributing it to another netdev.
+
+452e262 implements MT7925 replan after EAGAIN from the shared batch
+publication gate: only after successful native cancel_staged (including
+private PID release and original CPU owner recovery) may deferred
+retirement requeue that exact original reservation. Cancel::Requeue
+restores FIFO position and returns its AQL credit; the original netlink
+cookie remains awaiting, without a false TX terminal. If admission
+closed meanwhile, the original packet returns for a never-visible
+terminal. Failed or ambiguous cancellation still requires recovery.
+c2a17be tests reverse staged cancellation, FIFO order, original skb
+identity, status ownership and concurrent closure; it also exercises
+open BSS clear-to-GTK transition with absent default and changed
+publication epoch. Native ring tests separately exercise actual
+pre-doorbell cancellation and rejection of ambiguous cancellation.
+
+102/102 focused tests passed (MAC runtime/AP TX/AP port, cfg runtime/
+dispatch/endpoint, MT7925 behavior_datapath/ring). Strict affected
+Clippy for mac80211/cfg80211/ath12k/mt7925, all targets/features and
+examples, format and source policy passed. No new suppressions.
+Actual ARM64 Linux 6.18.64 compile-only fixtures: Wave7 adapter 1597
+frames max 2016, MT7925 adapter 1386 max 2016, MAC 448 max 1744,
+ath12k 802 max 1952, mt7925 319 max 1072 bytes; all 4552 frames pass
+2048. The target build required the existing #355-owned
+platform_lifecycle.rs delta from 9b66bde and ul_ofdma.rs delta from
+e9d7272, applied only in scratch and reverted afterward. These
+prerequisites remain owned by #355; the remote checkpoint contains
+only the queued sources, merge resolution, retry correction and tests.
+No RF traffic or installable production module is claimed here.
