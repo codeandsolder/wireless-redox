@@ -2411,13 +2411,13 @@ impl<'a> Plan<'a> {
         } else {
             None
         };
-        let mld_primary = if outcome != Outcome::Unpublished {
+        let mld_primary = if outcome == Outcome::Unpublished {
+            None
+        } else {
             self.requests
                 .iter()
                 .filter_map(|request| request.mld_primary())
                 .next_back()
-        } else {
-            None
         };
         registry.complete(self.ticket(), outcome)?;
         // An ambiguous membership change must retain its primary reference

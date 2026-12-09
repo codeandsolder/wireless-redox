@@ -775,6 +775,61 @@ impl Registry {
         self.begin_group(station, operation, alias)
     }
 
+    fn validate_removal(&self, record: &Record) -> Result<(), Error> {
+        let affected = |r: &Record| Self::removal_member(record, r);
+        // MLD_OFF executes before STA_REC_REMOVE and tears down the
+        // entire firmware group. Its primary may be a different host
+        // link. Do not remove that anchor independently while other
+        // members still reference it.
+        if self
+            .records_ref()
+            .any(|r| r.mld_primary == Some(record.station.incarnation) && !affected(r))
+        {
+            return Err(Error::Dependents);
+        }
+        for member in self.records_ref().filter(|r| affected(r)) {
+            if member.phase != Phase::Closing || member.programming() {
+                return Err(Error::Phase);
+            }
+            if let Some(key) = member.data_key {
+                let Kind::Peer { peer, .. } = member.kind else {
+                    return Err(Error::Phase);
+                };
+                let mut surviving = false;
+                for sibling in self.records_ref().filter(|r| {
+                    !affected(r)
+                        && matches!(r.kind, Kind::Peer { peer:p,.. } if p==peer)
+                        && r.data_key == Some(key)
+                }) {
+                    if sibling.phase != Phase::Closing {
+                        return Err(Error::Phase);
+                    }
+                    surviving = true;
+                }
+                if !surviving {
+                    return Err(Error::Phase);
+                }
+            }
+            if let Kind::Peer {
+                interface,
+                peer,
+                lifetime,
+                ..
+            } = member.kind
+                && self.record(interface)?.data_key.is_some_and(|key| {
+                    key.scope
+                        == Scope::Group {
+                            peer,
+                            link: lifetime,
+                        }
+                })
+            {
+                return Err(Error::Phase);
+            }
+        }
+        Ok(())
+    }
+
     fn begin_group(
         &mut self,
         station: Station,
@@ -790,57 +845,7 @@ impl Registry {
         };
         let group = record.mld_primary;
         if operation == Operation::Remove {
-            let affected = |r: &Record| Self::removal_member(&record, r);
-            // MLD_OFF executes before STA_REC_REMOVE and tears down the
-            // entire firmware group. Its primary may be a different host
-            // link. Do not remove that anchor independently while other
-            // members still reference it.
-            if self
-                .records_ref()
-                .any(|r| r.mld_primary == Some(station.incarnation) && !affected(r))
-            {
-                return Err(Error::Dependents);
-            }
-            for member in self.records_ref().filter(|r| affected(r)) {
-                if member.phase != Phase::Closing || member.programming() {
-                    return Err(Error::Phase);
-                }
-                if let Some(key) = member.data_key {
-                    let Kind::Peer { peer, .. } = member.kind else {
-                        return Err(Error::Phase);
-                    };
-                    let mut surviving = false;
-                    for sibling in self.records_ref().filter(|r| {
-                        !affected(r)
-                            && matches!(r.kind, Kind::Peer { peer:p,.. } if p==peer)
-                            && r.data_key == Some(key)
-                    }) {
-                        if sibling.phase != Phase::Closing {
-                            return Err(Error::Phase);
-                        }
-                        surviving = true;
-                    }
-                    if !surviving {
-                        return Err(Error::Phase);
-                    }
-                }
-                if let Kind::Peer {
-                    interface,
-                    peer,
-                    lifetime,
-                    ..
-                } = member.kind
-                    && self.record(interface)?.data_key.is_some_and(|key| {
-                        key.scope
-                            == Scope::Group {
-                                peer,
-                                link: lifetime,
-                            }
-                    })
-                {
-                    return Err(Error::Phase);
-                }
-            }
+            self.validate_removal(&record)?;
         }
         if matches!(operation, Operation::Install | Operation::Remove)
             && self
