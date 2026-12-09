@@ -600,3 +600,55 @@ also passed after merging #50. The resolved package inventory checks
 match driver and daemon source versions while permitting independent
 packaging release numbers. Private build trees, receipts, test journals,
 and ephemeral signing key were removed.
+
+## Physical installation storage and factory reset (2026-12-09)
+
+The deployed NAND design has 56 logical eraseblocks in the dedicated
+UBI1 `openwrt_data` volume. The DFS journal resides at
+`/overlay/persistent/wireless-redox-dfs`, outside the configuration
+upper/work directories. No repartition or migration is needed; the former
+`/etc` path was never deployed. Normal same-slot sysupgrade updates UBI0,
+and configuration backups walk `/overlay/upper`, not this reserved state.
+The RAM FIT deliberately has no durable journal service. A physical
+relocation can reset one installation explicitly with the daemon stopped;
+destructive vendor reformat or physical flash replacement still requires
+qualified state transfer.
+
+The service validates the effective NAND root, one real writable UBIFS
+mount of `ubi1:openwrt_data`, no mounts over the reserved subtree, and
+private directory ownership and filesystem identity. The parent is
+synced before journal creation. The actual Wave7 read-only stock mount
+predicate passed (`a0a58c7e-3367-47f1-b2ce-6817babc4ff1`,
+`r0+39019-fd9d5b09c1-ap-dhcp-guard8`). The router lacks stat in stock
+BusyBox; native package selection enables STAT and FEATURE_STAT_FORMAT.
+The directory/mount host fixture passed, including wrong root, read-only,
+wrong-volume, child-mount, unsafe ownership and symlink rejection.
+All ten actual profile configuration cases passed; the generated BusyBox
+configuration contains both required applets/options.
+
+The common named-overlay correction [#51](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/51)
+merged as `14016a1f9f579adccf8d7edc9c67f8e609ac8f62` after required CI.
+The actual fstools source at `b5f65a44b78bb0e7af8819d0f1ebacb2137fce3c`
+was compiled and linked for ARM64 through managed sccache. The real
+factoryreset, mount_root and libfstools.so targets passed all ten reset
+and pending/unknown/ready recovery cases using target musl/QEMU and a
+private mount namespace, substituting only device/mount boundaries.
+Journal and raw-volume sentinel hashes survived every named case;
+ordinary and nested same-named configuration was erased, raw mark and
+wrong/missing mount refused, default overlay reset unchanged.
+No physical factory reset was attempted.
+
+The isolated full package initially lacked the util-linux development
+header; real Meson configuration generated it from the pinned source.
+APK dependency checking exposed a missing direct libubox declaration;
+[#52](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/52) fixes
+it and bumps fstools to r3. The actual signed ARM64
+`fstools-2026.11.28~b5f65a44-r3.apk` passed signature verification and
+all ten runtime cases again after APK extraction with real target
+runtime dependencies. Temporary-key SHA-256:
+`25b9103adb69a10ade5fd7e4b213c83ad86466a049ca94a8317ca751982dd8ed`.
+The production artifact verifier checks the resolved fstools package
+version, absence of image-owned installation state and actual target
+BusyBox stat format behavior. Package inventory version comparison
+normalizes only terminal full Git version hashes to their actual APK
+abbreviation. No compiler cache bypass was used.
