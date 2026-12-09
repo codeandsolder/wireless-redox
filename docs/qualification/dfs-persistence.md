@@ -104,3 +104,20 @@ advertise radar capability without actual qualification.
 
 Normative source: ETSI EN 301 893 V2.2.1 §4.2.6.1.4.1, §4.2.6.2.6.2, Table D.1.
 Linux clock API: adjtimex(2).
+
+## Physical inventory changes (#393)
+
+The shared recovery capacity calculation validates the complete physical
+inventory and committed journal, counting each retained channel exactly once.
+The kernel Journal::recover loads under its exclusive lease before invoking
+the allocator callback. Unknown-exposure candidates must be a unique subset
+of the supplied inventory. Retained channels absent from the current band
+remain in history without conferring admission.
+
+Qualification on Asus: twelve focused persistence tests passed, including
+5-to-6-to-5 GHz authority startup with unaffected 6 GHz AP admission,
+retained 5 GHz CAC, and independent NOP. The actual broker/daemon guest
+passed all six independent boots and eleven retained-inventory union checks
+(three old 5 GHz records plus two new 6 GHz primaries). Full strict cfg80211
+Clippy passed. Both native modules linked; ARM64 probe maximum frame 1584
+bytes. No physical RF detector or band-switch test is claimed.
