@@ -196,6 +196,9 @@ pub struct Record {
     bss_profile: Option<crate::control::BssProfile>,
     beacon_timing: Option<crate::control::BeaconTiming>,
     peer_program: Option<crate::control::PeerProgram>,
+    // Firmware MLD table is keyed by primary WCID, not by the host link.
+    // Store the exact primary incarnation, not a reusable wire index.
+    mld_primary: Option<NonZeroU64>,
 }
 
 impl Record {
@@ -225,6 +228,12 @@ impl Record {
     #[must_use = "the acknowledged peer state determines the next transition"]
     pub const fn peer_program(self) -> Option<crate::control::PeerProgram> {
         self.peer_program
+    }
+
+    /// Primary incarnation of the acknowledged (or uncertain) firmware MLD.
+    #[must_use = "MLD_OFF retires every member, not only its command target"]
+    pub const fn mld_primary(self) -> Option<NonZeroU64> {
+        self.mld_primary
     }
 
     /// A live command reservation may not overlap a key or close operation.
@@ -315,6 +324,7 @@ impl Registry {
             bss_profile: None,
             beacon_timing: None,
             peer_program: None,
+            mld_primary: None,
         });
         Ok(station)
     }
@@ -657,6 +667,70 @@ impl Registry {
         Ok(())
     }
 
+    pub(crate) fn set_mld_primary(
+        &mut self,
+        station: Station,
+        primary: NonZeroU64,
+    ) -> Result<(), Error> {
+        let record = self.exact_mut(station)?;
+        if !matches!(record.kind, Kind::Peer { .. })
+            || record.mld_primary.is_some_and(|old| old != primary)
+        {
+            return Err(Error::Phase);
+        }
+        record.mld_primary = Some(primary);
+        Ok(())
+    }
+
+    fn removal_member(target: &Record, candidate: &Record) -> bool {
+        target.station == candidate.station
+            || target.mld_primary.is_some() && target.mld_primary == candidate.mld_primary
+    }
+
+    fn removal_dependency(&self, target: &Record, candidate: &Record) -> bool {
+        if Self::removal_member(target, candidate) {
+            return true;
+        }
+        let (Kind::Peer { peer, .. }, Some(key)) = (candidate.kind, candidate.data_key) else {
+            return false;
+        };
+        self.records_ref().any(|member| {
+            Self::removal_member(target, member)
+                && matches!(member.kind, Kind::Peer { peer: p, .. } if p == peer)
+                && member.data_key == Some(key)
+        })
+    }
+
+    /// Members affected by a station removal. Only actual acknowledged
+    /// firmware MLD membership joins records; a host peer can also have
+    /// independently programmed links.
+    /// # Errors
+    /// Unknown or stale station.
+    pub fn removal_members(
+        &self,
+        station: Station,
+    ) -> Result<impl Iterator<Item = Station> + '_, Error> {
+        let target = self.record_ref(station)?;
+        Ok(self.records_ref().filter_map(move |record| {
+            Self::removal_member(target, record).then_some(record.station)
+        }))
+    }
+
+    /// All owners that must quiesce for removal, including surviving
+    /// stations which share the exact same hardware key scope.
+    /// # Errors
+    /// Unknown or stale station.
+    pub fn removal_dependencies(
+        &self,
+        station: Station,
+    ) -> Result<impl Iterator<Item = Station> + '_, Error> {
+        let target = self.record_ref(station)?;
+        Ok(self.records_ref().filter_map(move |record| {
+            self.removal_dependency(target, record)
+                .then_some(record.station)
+        }))
+    }
+
     /// Reserve a single interface lifecycle operation including its optional
     /// independently allocated broadcast WCID. Both owners share its outcome.
     ///
@@ -714,46 +788,59 @@ impl Registry {
             (Phase::Closing, Operation::Remove) => Phase::Removing,
             _ => return Err(Error::Phase),
         };
-        if operation == Operation::Remove
-            && let Some(key) = record.data_key
-        {
-            // A peer-link deletion can retire just that WCID while the
-            // station-wide key survives on other quiesced MLO links.
-            let Kind::Peer { peer, .. } = record.kind else {
-                return Err(Error::Phase);
-            };
-            let mut other = false;
-            for sibling in self.records().filter(|r| {
-                r.station != station
-                    && matches!(r.kind, Kind::Peer { peer:p,.. } if p==peer)
-                    && r.data_key == Some(key)
-            }) {
-                if sibling.phase != Phase::Closing {
+        let group = record.mld_primary;
+        if operation == Operation::Remove {
+            let affected = |r: &Record| Self::removal_member(&record, r);
+            // MLD_OFF executes before STA_REC_REMOVE and tears down the
+            // entire firmware group. Its primary may be a different host
+            // link. Do not remove that anchor independently while other
+            // members still reference it.
+            if self
+                .records_ref()
+                .any(|r| r.mld_primary == Some(station.incarnation) && !affected(r))
+            {
+                return Err(Error::Dependents);
+            }
+            for member in self.records_ref().filter(|r| affected(r)) {
+                if member.phase != Phase::Closing || member.programming() {
                     return Err(Error::Phase);
                 }
-                other = true;
-            }
-            if !other {
-                return Err(Error::Phase);
-            }
-        }
-        if operation == Operation::Remove
-            && let Kind::Peer {
-                interface,
-                peer,
-                lifetime,
-                ..
-            } = record.kind
-            && self.record(interface)?.data_key.is_some_and(|key| {
-                key.scope
-                    == Scope::Group {
-                        peer,
-                        link: lifetime,
+                if let Some(key) = member.data_key {
+                    let Kind::Peer { peer, .. } = member.kind else {
+                        return Err(Error::Phase);
+                    };
+                    let mut surviving = false;
+                    for sibling in self.records_ref().filter(|r| {
+                        !affected(r)
+                            && matches!(r.kind, Kind::Peer { peer:p,.. } if p==peer)
+                            && r.data_key == Some(key)
+                    }) {
+                        if sibling.phase != Phase::Closing {
+                            return Err(Error::Phase);
+                        }
+                        surviving = true;
                     }
-            })
-        {
-            // The receive GTK belongs to this exact remote transmitter.
-            return Err(Error::Phase);
+                    if !surviving {
+                        return Err(Error::Phase);
+                    }
+                }
+                if let Kind::Peer {
+                    interface,
+                    peer,
+                    lifetime,
+                    ..
+                } = member.kind
+                    && self.record(interface)?.data_key.is_some_and(|key| {
+                        key.scope
+                            == Scope::Group {
+                                peer,
+                                link: lifetime,
+                            }
+                    })
+                {
+                    return Err(Error::Phase);
+                }
+            }
         }
         if matches!(operation, Operation::Install | Operation::Remove)
             && self
@@ -791,6 +878,17 @@ impl Registry {
             record.phase = phase;
             record.transaction = Some(ticket);
         }
+        if operation == Operation::Remove && group.is_some() {
+            for member in self
+                .records
+                .iter_mut()
+                .flatten()
+                .filter(|r| r.station != station && r.mld_primary == group)
+            {
+                member.phase = phase;
+                member.transaction = Some(ticket);
+            }
+        }
         Ok(ticket)
     }
 
@@ -823,10 +921,28 @@ impl Registry {
         } else {
             None
         };
-        let record = self.exact_mut(ticket.station)?;
-        if record.transaction != Some(ticket) {
+        let target = self.record(ticket.station)?;
+        if target.transaction != Some(ticket)
+            || ticket.operation == Operation::Remove
+                && self.records_ref().any(|record| {
+                    Self::removal_member(&target, record) && record.transaction != Some(ticket)
+                })
+        {
             return Err(Error::Stale);
         }
+        if ticket.operation == Operation::Remove && outcome == Outcome::Failed {
+            // A partial/uncertain group removal may also affect a key
+            // retained by independently programmed, quiesced peer links.
+            for index in 0..self.records.len() {
+                if self.records[index].as_ref().is_some_and(|candidate| {
+                    candidate.phase == Phase::Closing && self.removal_dependency(&target, candidate)
+                }) && let Some(candidate) = self.records[index].as_mut()
+                {
+                    candidate.phase = Phase::Faulted;
+                }
+            }
+        }
+        let record = self.exact_mut(ticket.station)?;
         record.phase = match (ticket.operation, outcome) {
             (Operation::Update, Outcome::Accepted | Outcome::Unpublished)
                 if ticket.advance.is_some() =>
@@ -849,34 +965,40 @@ impl Registry {
             record.beacon_timing = None;
             record.peer_program = None;
         }
+        let group = record.mld_primary;
         if ticket.operation == Operation::Remove && outcome == Outcome::Accepted {
             record.data_key = None;
+            record.mld_primary = None;
         }
         let kind = record.kind;
-        let data_key = record.data_key;
         if let Kind::Interface { bss } = kind
             && (outcome == Outcome::Failed
                 || (outcome == Outcome::Accepted && ticket.operation == Operation::Remove))
         {
             self.tx_bss[usize::from(bss)] = None;
         }
-        if ticket.operation == Operation::Remove
-            && outcome == Outcome::Failed
-            && let Kind::Peer { peer, .. } = kind
-            && let Some(key) = data_key
-        {
-            for sibling in self.records.iter_mut().flatten().filter(|r| {
-                matches!(r.kind, Kind::Peer { peer:p,.. } if p==peer)
-                    && r.data_key == Some(key)
-                    && r.phase == Phase::Closing
-            }) {
-                sibling.phase = Phase::Faulted;
-            }
-        }
         if let Some(alias) = alias {
             let record = self.exact_mut(alias)?;
             record.phase = phase;
             record.transaction = None;
+        }
+        if ticket.operation == Operation::Remove && group.is_some() {
+            for member in self
+                .records
+                .iter_mut()
+                .flatten()
+                .filter(|r| r.station != ticket.station && r.mld_primary == group)
+            {
+                member.transaction = None;
+                member.phase = phase;
+                if outcome != Outcome::Unpublished {
+                    member.peer_program = None;
+                }
+                if outcome == Outcome::Accepted {
+                    member.data_key = None;
+                    member.mld_primary = None;
+                }
+            }
         }
         // A BMC command changes the parent's firmware BSS routing.
         // On uncertainty the entire closed BSS must stay unavailable.
@@ -1028,7 +1150,11 @@ impl Registry {
         if self.record(station)?.phase != Phase::Retired {
             return Err(Error::Phase);
         }
-        if self.dependents(station) {
+        if self.dependents(station)
+            || self
+                .records_ref()
+                .any(|r| r.mld_primary == Some(station.incarnation))
+        {
             return Err(Error::Dependents);
         }
         self.records[usize::from(station.wlan)] = None;

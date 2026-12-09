@@ -166,6 +166,172 @@ fn station_records_and_membership() -> Result<(), Error> {
     Ok(())
 }
 
+// Exercise the real typed STA_REC_MLD and REMOVE plans, not a separately
+// simulated group registry. Firmware groups are keyed by primary WCID.
+fn install_group_link(
+    registry: &mut Registry,
+    station: Station,
+    primary: Station,
+    links: &[Station],
+    outcome: Outcome,
+) -> Result<(), Error> {
+    let ticket = registry.begin(station, Operation::Install)?;
+    let mut bytes = [0; 256];
+    let mut writer = Sta::new(registry.target(ticket)?, SELECTORS, &mut bytes)?;
+    writer.basic(BasicStation {
+        connection: Connection::InfrastructureAp,
+        address: MAC,
+        aid: 42,
+        qos: true,
+        newly: true,
+    })?;
+    writer.phy(PeerPhy {
+        band: Band::Ghz5,
+        basic_rates: 0x15,
+        modes: 7,
+        ampdu_exponent: 5,
+        ampdu_density: 3,
+    })?;
+    writer.rates(Band::Ghz5, 0xff, None)?;
+    writer.state(StationState::Associated, None)?;
+    writer.translation(Distribution::ToDs, true)?;
+    writer.mld(registry, MAC, primary, links)?;
+    let requests = [writer.finish()?];
+    Plan::new(registry, ticket, &requests)?.complete(registry, outcome)?;
+    if outcome == Outcome::Accepted {
+        registry.activate(station)?;
+    }
+    Ok(())
+}
+
+fn remove_group_link(
+    registry: &mut Registry,
+    station: Station,
+    outcome: Outcome,
+) -> Result<(), Error> {
+    let ticket = registry.begin(station, Operation::Remove)?;
+    let mut bytes = [0; 64];
+    let mut writer = Sta::new(registry.target(ticket)?, SELECTORS, &mut bytes)?;
+    writer.remove()?;
+    let requests = [writer.finish()?];
+    let plan = Plan::new(registry, ticket, &requests)?;
+    // The captured wire command executes MLD_OFF before REMOVE even
+    // though its encoded TLVs appear in the opposite order.
+    assert_eq!(
+        &requests[0].bytes()[8..],
+        &[0x25, 0, 8, 0, 0, 0, 0, 0, 0x23, 0, 4, 0]
+    );
+    plan.complete(registry, outcome)
+}
+
+#[test]
+fn firmware_mld_removal_is_one_transaction() -> Result<(), Error> {
+    for outcome in [Outcome::Accepted, Outcome::Unpublished, Outcome::Failed] {
+        let mut registry = Registry::new(EPOCH);
+        let mut peers = Vec::new();
+        for link in 0..3 {
+            let interface = registry.reserve_interface()?;
+            activate(&mut registry, interface)?;
+            peers.push(registry.reserve_peer(
+                interface,
+                NonZeroU64::MIN,
+                link,
+                NonZeroU64::MIN.saturating_add(u64::from(link) + 100),
+            )?);
+        }
+        let left = peers[0];
+        let right = peers[1];
+        let independent = peers[2];
+        install_group_link(&mut registry, left, left, &[left], Outcome::Accepted)?;
+        install_group_link(
+            &mut registry,
+            right,
+            left,
+            &[left, right],
+            Outcome::Accepted,
+        )?;
+        // This is the same host peer but a different, non-MLD firmware
+        // record. The group operation must not affect its admission.
+        activate(&mut registry, independent)?;
+        registry.close(right)?;
+        assert_eq!(
+            registry.begin(right, Operation::Remove),
+            Err(wireless_mt7925::station::Error::Phase)
+        );
+        assert_eq!(registry.record(left)?.phase, Phase::Active);
+        assert_eq!(registry.record(right)?.phase, Phase::Closing);
+        registry.close(left)?;
+        let ticket = registry.begin(right, Operation::Remove)?;
+        assert_eq!(registry.record(left)?.phase, Phase::Removing);
+        assert_eq!(registry.record(right)?.phase, Phase::Removing);
+        assert_eq!(
+            registry.release_after_fence(left),
+            Err(wireless_mt7925::station::Error::Phase)
+        );
+        assert_eq!(registry.record(independent)?.phase, Phase::Active);
+        registry.complete(ticket, Outcome::Unpublished)?;
+        remove_group_link(&mut registry, right, outcome)?;
+        let expected = match outcome {
+            Outcome::Accepted => Phase::Retired,
+            Outcome::Unpublished => Phase::Closing,
+            Outcome::Failed => Phase::Faulted,
+        };
+        assert_eq!(registry.record(left)?.phase, expected);
+        assert_eq!(registry.record(right)?.phase, expected);
+        assert_eq!(registry.record(independent)?.phase, Phase::Active);
+        if outcome == Outcome::Accepted {
+            registry.release_after_fence(left)?;
+            registry.release_after_fence(right)?;
+        } else {
+            assert_eq!(
+                registry.release_after_fence(left),
+                Err(wireless_mt7925::station::Error::Phase)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn firmware_mld_primary_reference_blocks_independent_reuse() -> Result<(), Error> {
+    for outcome in [Outcome::Accepted, Outcome::Failed] {
+        let mut registry = Registry::new(EPOCH);
+        let first = registry.reserve_interface()?;
+        let second = registry.reserve_interface()?;
+        activate(&mut registry, first)?;
+        activate(&mut registry, second)?;
+        let primary = registry.reserve_peer(
+            first,
+            NonZeroU64::MIN,
+            0,
+            NonZeroU64::MIN.saturating_add(100),
+        )?;
+        let member = registry.reserve_peer(
+            second,
+            NonZeroU64::MIN,
+            1,
+            NonZeroU64::MIN.saturating_add(101),
+        )?;
+        activate(&mut registry, primary)?;
+        install_group_link(&mut registry, member, primary, &[primary, member], outcome)?;
+        registry.close(primary)?;
+        // The primary itself has not joined the firmware group; issuing
+        // MLD_OFF against it cannot retire a different member's group.
+        assert_eq!(
+            registry.begin(primary, Operation::Remove),
+            Err(wireless_mt7925::station::Error::Dependents)
+        );
+        if outcome == Outcome::Accepted {
+            registry.close(member)?;
+            remove_group_link(&mut registry, member, Outcome::Accepted)?;
+            registry.release_after_fence(member)?;
+            remove_group_link(&mut registry, primary, Outcome::Accepted)?;
+            registry.release_after_fence(primary)?;
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn ba_and_removal_records() -> Result<(), Error> {
     let mut registry = Registry::new(EPOCH);
