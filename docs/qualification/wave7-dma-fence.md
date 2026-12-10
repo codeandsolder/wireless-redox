@@ -2115,3 +2115,23 @@ remoteprocs running. Lease released. The next qualification must
 establish a pre-OFF admission sequence and check its persistence
 across OFF, or establish an independent powered isolation path.
 No firmware diagnostic writes have been issued.
+
+### Reversible pre-OFF firmware TQM prefetch control
+
+Mode 12 (fw-tqm) after MAC unregister and before each member's
+OFF exercises standard ATHDIAG_WRITE (0x31, type 0, counted
+4-byte data in TLV 3), via the original live WLFW handle.
+Both members returned original 1; same-value write/read succeeded;
+write 9/read 9 succeeded and independent host HIF read returned 9;
+restore 1/read 1 succeeded. All six transaction statuses per member
+were zero. No post-OFF diagnostic write. This resolves the prior
+QCN6432 host-write refusal via the normal firmware-side control path,
+but does not demonstrate simultaneous hold or survival of OFF.
+
+Source 3964c2b7, candidate SHA256
+a9d92e6abd93beeaa30abc6ee8937dbfcc5ac91f5640c0c97667ae71d5344e9b.
+Receipt wave7-fence-354-20261210-fw-tqm/cycle.txt SHA256
+5169f4f69d3f243416d593a18d5785cb09cfb1f47c838754081d975c11cd0fd3.
+11646 complete events, no early coherent frees, 5 early streaming
+unmaps and 180 subsequent coherent frees/member; original AP, config
+and boot restored; lease released.
