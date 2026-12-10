@@ -54,17 +54,21 @@ uname -r
 iw dev "$iface" link
 printf '%s\n' "$before_route"
 modinfo -F srcversion mt7925_common
-rg -q '^mt7925_mac_add_txs ' "$tracefs/available_filter_functions"
+for symbol in mt7925_mac_add_txs mt7925_rx_check; do
+    rg -q "^$symbol " "$tracefs/available_filter_functions"
+done
 mkdir "$instance"
-registered=0
+registered=()
 cloned=0
 assigned=0
 cleanup() {
     local result=$?
     set +e
     echo 0 > "$instance/tracing_on" || result=1
-    if ((registered)); then
-        echo 0 > "$instance/events/$group/record/enable" || result=1
+    if ((${#registered[@]})); then
+        for event in "${registered[@]}"; do
+            echo 0 > "$instance/events/$group/$event/enable" || result=1
+        done
         echo TRACE
         cat "$instance/trace" || result=1
         echo 'TRACE END'
@@ -84,16 +88,16 @@ cleanup() {
         nmcli connection delete id "$temp" || result=1
     fi
     rmdir "$instance" || result=1
-    if ((registered)); then
-        printf -- '-:%s/record\n' "$group" >> "$tracefs/kprobe_events" || result=1
-    fi
+    for event in "${registered[@]}"; do
+        printf -- '-:%s/%s\n' "$group" "$event" >> "$tracefs/kprobe_events" || result=1
+    done
     echo RESTORED
     iw dev "$iface" link
     ip -4 route
     [[ "$(iw dev "$iface" link)" == "Not connected." ]] || result=1
     [[ "$(ip -4 route)" == "$before_route" ]] || result=1
     [[ "$(ip -4 -o addr show dev "$iface")" == "$before_address" ]] || result=1
-    if rg -q "$group/record" "$tracefs/kprobe_events"; then result=1; fi
+    if rg -q "$group/" "$tracefs/kprobe_events"; then result=1; fi
     if [[ -e "$instance" ]]; then result=1; fi
     if nmcli -g connection.id connection show "$temp" >/dev/null 2>&1; then result=1; fi
     exit "$result"
@@ -104,16 +108,26 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 echo 0 > "$instance/tracing_on"
 echo mono > "$instance/trace_clock"
-# The exact pinned mt7925 handler receives a pointer to a 48-byte record
-# as argument two. Capture the original words before the C owner checks.
-probe="p:$group/record mt7925_mac_add_txs"
+# Observe the original raw DMA extent and delimit each RX check.
+# A handler invocation outside a matching raw RX check is not proof of
+# a 48-byte record: the stock skb path uses different framing.
+echo 1024 > "$instance/buffer_size_kb"
+register() {
+    local event=$1 probe=$2
+    printf '%s\n' "$probe" >> "$tracefs/kprobe_events"
+    registered+=("$event")
+    cat "$instance/events/$group/$event/format"
+}
+register rx "p:$group/rx mt7925_rx_check buffer=\$arg2:x64 len=\$arg3:u32 h0=+0(\$arg2):x32"
+register rx_end "r:$group/rx_end mt7925_rx_check accepted=\$retval:u8"
+probe="p:$group/record mt7925_mac_add_txs address=\$arg2:x64"
 for ((i=0;i<12;i++)); do
     probe+=" w$i=+$((4*i))(\$arg2):x32"
 done
-printf '%s\n' "$probe" >> "$tracefs/kprobe_events"
-registered=1
-cat "$instance/events/$group/record/format"
-echo 1 > "$instance/events/$group/record/enable"
+register record "$probe"
+for event in "${registered[@]}"; do
+    echo 1 > "$instance/events/$group/$event/enable"
+done
 echo 1 > "$instance/tracing_on"
 nmcli connection clone "$profile" "$temp"
 cloned=1
