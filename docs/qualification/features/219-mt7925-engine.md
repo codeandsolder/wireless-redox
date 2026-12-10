@@ -2271,3 +2271,65 @@ Reproduce on Asus in
 with `uv run --no-project python analyze.py`.
 Script SHA256 348e447e23684ef077559d65af484272283ce5a0bed192dbd475ada51592db96;
 result SHA256 548544bab7582f59a92c0547816e12f369dbd9fd8cd9d4eceb6da2caf7daeabe.
+
+### Rebuilt native diagnostic, matched channel-6 spacing — 2026-12-10
+
+Rebuilt the isolated diagnostic against the recovered current Rust
+implementation (45aa4f7a) and exact Wyse stock 7.4.0-rc1-2-cachyos-rc
+headers/toolchain through managed sccache. Module SHA256
+dbb2bc6efe2b37a5f8b72c977b967a1c17f68e8eb2e9d15511fdc58188d7d54f.
+Link, modpost, BTF, vermagic and stack gates passed: native.o
+19 functions / 1432 B maximum, mt7925 334 / 872 B, mac80211
+447 / 1688 B. The initial final module-object compilation hit ZFS
+allocation-clock EIO; managed retry succeeded (sccache-deduplicated
+#1243, comment 7593778307). No local compilation bypass.
+
+Atomic Wyse/Asus lease; ap-test-i1z6rE, channel 6, 31 requested,
+delta 255, 64 work units per batch, selector shadow, mode 7.
+Warmup 136.685591 ms, 106 batches, two stages, 1344 coefficient
+writes. Six subsequent reports and five peer follow-ups, zero BPF
+capture errors. All seven measurements including warmup match
+independent RV32 search and timestamp oracles. All cleanup and
+exact report ACK verified; all fresh reports single pass, five
+single-stage and one two-stage, no coefficient reload. Fresh mean
+service 2.171810 ms, range 1.844721–2.876204 ms, maximum batch
+2.402069 ms. Host route d001 restored to d803, original network
+connections restored and both leases released.
+
+| Dialog | Condition bits 25:24 | Peer-minus-local residual (ps) |
+| ---: | ---: | ---: |
+| 12 | 3 | 2183555 |
+| 13 | 0 | 1758962 |
+| 14 | 0 | 1758038 |
+| 15 | 3 | 2184218 |
+| 16 | 0 | 1759128 |
+
+Clear median 1758962 ps is 1573 ps below the separate stock control
+R1kEL2 median at matching requested channel and spacing. Flagged
+excess relative to native clear median 424593 and 425256 ps.
+The residual class persists with current implementation and exact
+oracles; this is not calibrated ranging or an identified correction.
+No flagged owned stock pair has been qualified.
+
+Aggregate: ten warmed bursts, ten warmups, 71 fresh native reports,
+62 complete follow-ups (nine flagged and 53 clear). New fixture
+24951 bytes, SHA256
+3fbbbc73f4fc62c90ef39ba8630a7c6e879341327c4b9ab52e6d66309d94b57e.
+All six records retain raw frame and report, actual bracketed table
+gate/bias, independent ancillary words and oracle timestamp lanes.
+
+Evidence root: /home/jan/analysis/mt7925-ftm-20261207/hostapd-preparation/ap-test-i1z6rE.
+SHA256:
+- burst-receipts.bin 0a542a024e251705f7a3deb3e34134cc25333d626626165290f8f4261fce43a9
+- burst-trace.bin 6847abea2c8c38b0b5641332d944c9bea62cf888ad4f24969c42bff8efc9b2ed
+- host-rxd.bin bfd137235162233350a70290a76f72a10d50b79fe3ee6dbfe03bea3970c95119
+- snapshots.bin f6f7ee20579e76fee1cf3fc350b63988b437cf91898b63b38609b64889badaf1
+- qualification-summary.json eed6e3860c8025ae86178e789b2344f143adace6de57f9498c170680521ba7ab
+- repeat-first-capture.bin 21bc8f06846d32e0f1dc882c246598d368933f2d19782b423548a144806f1e00
+- repeat-first-result.bin 1b0ace37dc0f1c4a3813db36aba4cee8f15f70360639a8480313bda1feb8a03c
+
+Canonical diagnostic sources retained unchanged. Isolated build
+source hashes: Kbuild 9a817396ed44779b888dbe414f560fac7656f7ad6efbe8da653a32f48900e545,
+capture.c 4827d65a50738bc8fd949d22bc82351ff969d5a3af47f6a47f3778ab89942f28,
+native.rs 4f75c651730de5d5a19d8a26033a93e9a115dcaafc843d64f06e5d59febced28,
+native_probe.h 908b95f570c9b0a734f19105c5fbf1408f2aa1cccc8533b9bf20e82142c4bdc3.
