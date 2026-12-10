@@ -51,6 +51,10 @@ pub struct Extent {
 }
 
 impl Extent {
+    const fn new(start: usize, len: usize) -> Self {
+        Self { start, len }
+    }
+
     /// Borrow this validated extent from the exact returned packet.
     #[must_use = "bound the protocol payload to the validated CE completion"]
     pub fn bytes(self, packet: &[u8]) -> Option<&[u8]> {
@@ -156,6 +160,17 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Original TWT event on the acknowledged physical radio.
+    Twt {
+        /// Boot/PDEV identity from the negotiated WMI route.
+        radio: transport::Radio,
+        /// Validated complete WMI record within the original CPU packet.
+        payload: Extent,
+        /// Original result/ACK observation stamped at ingress, not dispatch.
+        observation: Option<crate::twt_dialog::owner::Observation>,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Unsequenced AP beacon transmission observation.
     BeaconStatus {
         /// Original AP incarnation and raw status.
@@ -239,10 +254,7 @@ impl Event {
             } => Self::ManagementRx {
                 radio,
                 metadata: received.metadata(),
-                frame: Extent {
-                    start: 8 + received.offset(),
-                    len: received.bytes().len(),
-                },
+                frame: Extent::new(8 + received.offset(), received.bytes().len()),
                 poll_tx_pipe,
             },
             Inbound::ManagementTx {
@@ -250,6 +262,17 @@ impl Event {
                 poll_tx_pipe,
             } => Self::ManagementTx {
                 completion,
+                poll_tx_pipe,
+            },
+            Inbound::Twt {
+                radio,
+                payload,
+                observation,
+                poll_tx_pipe,
+            } => Self::Twt {
+                radio,
+                payload: Self::htc_payload_extent(payload),
+                observation,
                 poll_tx_pipe,
             },
             Inbound::BeaconStatus {
@@ -273,10 +296,7 @@ impl Event {
                 receipt,
                 poll_tx_pipe,
             },
-            Inbound::RawHtt(payload) => Self::RawHtt(Extent {
-                start: 0,
-                len: payload.len(),
-            }),
+            Inbound::RawHtt(payload) => Self::RawHtt(Extent::new(0, payload.len())),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
         }
