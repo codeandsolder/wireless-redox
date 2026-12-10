@@ -363,7 +363,7 @@ pub(crate) struct Publication<'a> {
 }
 
 impl Publication<'_> {
-    pub(crate) fn commit(self) {
+    pub(crate) const fn commit(self) {
         self.state.pending = None;
         self.state.submitted = Some(self.ticket.load);
     }
