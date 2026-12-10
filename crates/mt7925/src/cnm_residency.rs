@@ -333,19 +333,19 @@ pub struct Raw {
 
 impl Raw {
     /// Original mailbox receipt.
-    #[must_use]
+    #[must_use = "preserve original mailbox receipt"]
     pub const fn received(self) -> Origin {
         self.received
     }
 
     /// Original flag, quota and opaque known-record fields.
-    #[must_use]
+    #[must_use = "retain raw CNM fields"]
     pub const fn report(self) -> Report {
         self.report
     }
 
     /// Original extended ID, sequence, options and source/destination.
-    #[must_use]
+    #[must_use = "retain original wire provenance"]
     pub const fn header(self) -> [u8; 4] {
         self.header
     }
@@ -359,9 +359,37 @@ pub enum Ingest {
     /// Raw observation only, without qualified BSS/link attribution.
     Unbound,
     /// New qualified observation for the original active binding.
-    Observed,
+    /// The original receipt is returned directly to the serialized consumer.
+    Observed(Receipt),
     /// Exact already-consumed receipt.
     Duplicate,
+}
+
+impl Ingest {
+    /// Optional flight-recorder sample from this newly admitted original
+    /// receipt. Unbound, unknown and duplicate observations never generate
+    /// a residency sample. No additional clock read or registry lookup.
+    ///
+    /// The caller supplies its original device/radio/interface incarnation
+    /// scope, not firmware indices. Residency is per link, not per peer.
+    /// # Errors
+    /// The scope does not name this original link or is peer-specific.
+    pub fn telemetry(self, scope: telemetry::Scope) -> Result<Option<telemetry::Sample>, Error> {
+        let Self::Observed(receipt) = self else {
+            return Ok(None);
+        };
+        if scope.interface.is_none()
+            || scope.link != Some(receipt.binding.link.incarnation)
+            || scope.peer.is_some()
+        {
+            return Err(Error::Link);
+        }
+        Ok(receipt.telemetry_event().map(|event| telemetry::Sample {
+            at: receipt.received.stamp(),
+            scope,
+            event,
+        }))
+    }
 }
 
 /// Qualified CNM observation, suitable for deferred delivery and telemetry.
@@ -648,7 +676,7 @@ impl Owner {
         let disposition = match self.attribute(registry, raw) {
             None => Ingest::Unbound,
             Some(receipt) => match self.observe(registry, receipt)? {
-                Update::Observed => Ingest::Observed,
+                Update::Observed => Ingest::Observed(receipt),
                 Update::Duplicate => Ingest::Duplicate,
             },
         };
@@ -665,7 +693,7 @@ impl Owner {
 
     /// Last raw observation for the given physical BSS selector.
     /// Unknown selectors are retained only in one bounded diagnostic slot.
-    #[must_use]
+    #[must_use = "inspect raw observations without granting RF authority"]
     pub fn latest_raw(&self, bss: u8) -> Option<Raw> {
         self.raw
             .get(usize::from(bss))

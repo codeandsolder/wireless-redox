@@ -633,6 +633,86 @@ fn shared_telemetry_inverts_absence_without_inventing_rf_availability() -> Resul
 }
 
 #[test]
+fn recorder_samples_use_original_ingress_and_never_repeat_unbound_or_duplicate_events()
+-> Result<(), String> {
+    use wireless_mac80211::telemetry::{Activity, Event as Telemetry, Recorder, Scope};
+    let mut registry = Registry::new(EPOCH);
+    let station = activate(&mut registry, 13, 30)?;
+    let mut owner = Owner::new(EPOCH, CLOCK);
+    let mut ingress = Sequencer::new(EPOCH, CLOCK);
+    let scope = Scope {
+        device: number(100)?,
+        radio: number(101)?,
+        interface: Some(number(102)?),
+        link: Some(number(30)?),
+        peer: None,
+    };
+    let unbound = check(ingress.stamp(RingKind::RxMcu, 1))?;
+    assert_eq!(
+        check(check(ingest(&mut owner, &registry, event(&ABSENT), unbound))?.telemetry(scope))?,
+        None
+    );
+    let binding = bind(&mut owner, &registry, station, 13, 30, &ingress)?;
+    let original = check(ingress.stamp(RingKind::RxData, 2))?;
+    let admitted = check(ingest(&mut owner, &registry, event(&ABSENT), original))?;
+    let Ingest::Observed(receipt) = admitted else {
+        return Err("missing observation".into());
+    };
+    assert_eq!(owner.latest(&registry, binding), Some(receipt));
+    assert_eq!(
+        admitted.telemetry(Scope {
+            link: Some(number(31)?),
+            ..scope
+        }),
+        Err(Error::Link)
+    );
+    assert_eq!(
+        admitted.telemetry(Scope {
+            peer: Some(number(30)?),
+            ..scope
+        }),
+        Err(Error::Link)
+    );
+    assert_eq!(
+        admitted.telemetry(Scope {
+            interface: None,
+            ..scope
+        }),
+        Err(Error::Link)
+    );
+    let sample = check(admitted.telemetry(scope))?.ok_or("missing sample")?;
+    assert_eq!(sample.at, original.stamp());
+    assert_eq!(sample.scope, scope);
+    assert_eq!(
+        sample.event,
+        Telemetry::State {
+            activity: Activity::Residency,
+            id: 0,
+            state: 0,
+            detail: 2
+        }
+    );
+    let mut slots = [None; 2];
+    let mut recorder =
+        Recorder::new(number(103)?, &mut slots[..]).map_err(|(error, _)| format!("{error:?}"))?;
+    check(recorder.record(sample))?;
+    assert_eq!(
+        check(check(ingest(&mut owner, &registry, event(&ABSENT), original))?.telemetry(scope))?,
+        None
+    );
+    let mut unknown = PRESENT;
+    unknown[8] = 2;
+    let next = check(ingress.stamp(RingKind::RxMcu, 3))?;
+    assert_eq!(
+        check(check(ingest(&mut owner, &registry, event(&unknown), next))?.telemetry(scope))?,
+        None
+    );
+    assert_eq!(recorder.pop().ok_or("missing record")?.sample, sample);
+    assert!(recorder.pop().is_none());
+    Ok(())
+}
+
+#[test]
 fn queued_raw_events_cannot_cross_binding_boundaries() -> Result<(), String> {
     let mut registry = Registry::new(EPOCH);
     let station = activate(&mut registry, 1, 21)?;
@@ -774,10 +854,12 @@ fn raw_diagnostic_ingress_never_creates_or_rebinds_link_authority() -> Result<()
     );
 
     let second = check(ingress.stamp(RingKind::RxMcu, 12))?;
-    assert_eq!(
-        check(ingest(&mut owner, &registry, event(&PRESENT), second))?,
-        Ingest::Observed
-    );
+    let Ingest::Observed(receipt) = check(ingest(&mut owner, &registry, event(&PRESENT), second))?
+    else {
+        return Err("missing original qualified receipt".into());
+    };
+    assert_eq!(owner.latest(&registry, binding), Some(receipt));
+    assert_eq!(receipt.received(), second);
     let qualified = owner
         .latest(&registry, binding)
         .ok_or("missing qualified observation")?;
@@ -804,10 +886,12 @@ fn raw_diagnostic_ingress_never_creates_or_rebinds_link_authority() -> Result<()
     );
 
     let latest = check(ingress.stamp(RingKind::RxMcu, 14))?;
-    assert_eq!(
-        check(ingest(&mut owner, &registry, event(&ABSENT), latest))?,
-        Ingest::Observed
-    );
+    let Ingest::Observed(receipt) = check(ingest(&mut owner, &registry, event(&ABSENT), latest))?
+    else {
+        return Err("missing original qualified receipt".into());
+    };
+    assert_eq!(owner.latest(&registry, replacement), Some(receipt));
+    assert_eq!(receipt.received(), latest);
     assert_eq!(
         owner
             .latest(&registry, replacement)
@@ -889,10 +973,12 @@ fn logical_link_close_does_not_depend_on_bss_station_closure() -> Result<(), Str
     };
     let original = check(owner.bind_after_fence(&registry, station, link, ingress.boundary()))?;
     let first = check(ingress.stamp(RingKind::RxMcu, 1))?;
-    assert_eq!(
-        check(ingest(&mut owner, &registry, event(&ABSENT), first))?,
-        Ingest::Observed
-    );
+    let Ingest::Observed(receipt) = check(ingest(&mut owner, &registry, event(&ABSENT), first))?
+    else {
+        return Err("missing original qualified receipt".into());
+    };
+    assert_eq!(owner.latest(&registry, original), Some(receipt));
+    assert_eq!(receipt.received(), first);
     let pending = check(ingress.stamp(RingKind::RxMcu, 2))?;
     let captured = check(capture(&owner, &registry, event(&PRESENT), pending))?
         .ok_or("missing deferred receipt")?;
@@ -914,10 +1000,12 @@ fn logical_link_close_does_not_depend_on_bss_station_closure() -> Result<(), Str
     assert_eq!(owner.close(original), Err(Error::Target));
     assert_eq!(owner.latest(&registry, replacement), None);
     let third = check(ingress.stamp(RingKind::RxData, 3))?;
-    assert_eq!(
-        check(ingest(&mut owner, &registry, event(&ABSENT), third))?,
-        Ingest::Observed
-    );
+    let Ingest::Observed(receipt) = check(ingest(&mut owner, &registry, event(&ABSENT), third))?
+    else {
+        return Err("missing original qualified receipt".into());
+    };
+    assert_eq!(owner.latest(&registry, replacement), Some(receipt));
+    assert_eq!(receipt.received(), third);
     assert_eq!(
         owner
             .latest(&registry, replacement)
