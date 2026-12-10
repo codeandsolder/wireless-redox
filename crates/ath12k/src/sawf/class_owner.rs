@@ -43,7 +43,7 @@ impl From<super::Error> for Error {
     }
 }
 
-/// Exact consumer of one class on its original SoC.
+/// Exact consumer of one class on its original `SoC`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Consumer {
     owner: NonZeroU64,
@@ -178,7 +178,7 @@ pub struct Table<S, C> {
 }
 
 impl<S: DerefMut<Target = [ClassSlot]>, C: DerefMut<Target = [ConsumerSlot]>> Table<S, C> {
-    /// Initialize a fresh original SoC class table with empty storage.
+    /// Initialize a fresh original `SoC` class table with empty storage.
     ///
     /// # Errors
     /// Unqualified boot, invalid inventory or nonempty/wrong-sized storage.
@@ -241,7 +241,7 @@ impl<S: DerefMut<Target = [ClassSlot]>, C: DerefMut<Target = [ConsumerSlot]>> Ta
             .ok_or(Error::Identity)
     }
 
-    fn active(&self) -> Result<(), Error> {
+    const fn active(&self) -> Result<(), Error> {
         if self.closed {
             Err(Error::Closed)
         } else {
@@ -249,7 +249,7 @@ impl<S: DerefMut<Target = [ClassSlot]>, C: DerefMut<Target = [ConsumerSlot]>> Ta
         }
     }
 
-    /// Join a real installing shared contract to its SoC class. Equal wire
+    /// Join a real installing shared contract to its `SoC` class. Equal wire
     /// configurations may share; different offered-load estimates alone do
     /// not require distinct firmware classes. Incompatible wire settings
     /// cannot overwrite another live consumer's global class.
