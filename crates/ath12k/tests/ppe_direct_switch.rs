@@ -71,25 +71,6 @@ fn rings() -> Result<Rings, String> {
 
 #[test]
 fn pinned_full_primary_descriptors_and_dma_window_boundaries() -> Result<(), String> {
-    use wireless_ath12k::rx_wire::{BufferType, PushReason, ReoDestination};
-
-    // QCN6432 REO destination, including both converted identity words
-    // and the ring status word. The old two-DWORD overlay is not its ABI.
-    let reo = [
-        0x78, 0x56, 0x34, 0x12, 0x12, 0xe7, 0xcd, 0xab, 0x01, 0x00, 0x00, 0x00, 0x44, 0x33, 0x22,
-        0x11, 0x83, 0x09, 0x00, 0x00, 0x56, 0x34, 0x12, 0x00, 0, 0, 0, 0, 0x02, 0x40, 0xa0, 0x00,
-    ];
-    let entry = check(ReoDestination::parse(&reo))?;
-    assert_eq!(entry.buffer().address, 0x12_1234_5678);
-    assert_eq!(entry.buffer().cookie.raw(), 0xabcde);
-    assert_eq!(entry.buffer().manager, 7);
-    assert_eq!(entry.converted(), Some(0x0012_3456));
-    assert_eq!(entry.buffer_type(), BufferType::Msdu);
-    assert_eq!(entry.reason(), PushReason::Routing);
-    assert_eq!(entry.source_link(), 2);
-    assert_eq!(entry.ring_id(), 10);
-    assert_eq!(entry.msdu().length_field(), 304);
-
     // Independent full PPE RX primary wire fixture, based on the pinned
     // firmware masks checked by OpenWrt's test-ppe-ds-hal.py.
     let raw = [
@@ -123,7 +104,6 @@ fn pinned_full_primary_descriptors_and_dma_window_boundaries() -> Result<(), Str
         Err(Error::Geometry)
     );
     for length in 0..32 {
-        assert!(ReoDestination::parse(&reo[..length]).is_err());
         assert_eq!(PpeToTcl::parse(&raw[..length]), Err(Error::Wire));
     }
     for bit in [2, 128] {
@@ -1332,25 +1312,31 @@ fn edma_completion_rejects_nonshared_or_foreign_mappings() -> Result<(), String>
 #[test]
 fn edma_conversion_is_not_a_raw_cookie_or_unaligned_identity() -> Result<(), String> {
     use wireless_ath12k::{cookie, rx_route};
-    for converted in [21 << 9, 0x20001] {
+    for (converted, upper, error) in [
+        (
+            21 << 9,
+            0,
+            rx_route::Error::Conversion(cookie::Error::UnknownConversion),
+        ),
+        (
+            0x20001,
+            0,
+            rx_route::Error::Conversion(cookie::Error::UnknownConversion),
+        ),
+        (0x20000, 1, rx_route::Error::PpeConversionWidth),
+    ] {
         let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
         check(activate(&mut owner))?;
         let group = rx_group(BOOT, 0x20000)?;
-        trace
-            .borrow_mut()
-            .rx_completions
-            .push_back(rx_record(converted));
+        let mut record = rx_record(converted);
+        record[4] = upper;
+        trace.borrow_mut().rx_completions.push_back(record);
         let mut called = false;
         let result = owner.poll_rx::<_, Packet>(&group, |_| {
             called = true;
             Err(wireless_ath12k::rx_owner::Error::MissingBuffer)
         });
-        assert_eq!(
-            result.err(),
-            Some(OperationError::RxRoute(rx_route::Error::Conversion(
-                cookie::Error::UnknownConversion
-            )))
-        );
+        assert_eq!(result.err(), Some(OperationError::RxRoute(error)));
         assert!(!called);
         assert_eq!(owner.phase(), Phase::Faulted);
         check(owner.stop())?;

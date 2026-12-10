@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! QCN6432 PPE direct-switch DMA and virtual-port ownership.
 //!
-//! The descriptor field layouts follow the Wave7 OpenWrt HAL
+//! The descriptor field layouts follow the Wave7 `OpenWrt` HAL
 //! and independently pinned QCN6432 firmware ABI. VP and routing layouts are recovered from
 //! Wave 7 stock 067 host code; see qualification feature 243.
 //! No platform backend or Linux offload admission is implied by these
@@ -69,8 +69,9 @@ fn direct_extent(region: DmaRegion) -> bool {
 
 /// Full eight-DWORD PPE RX primary descriptor consumed by WLAN TCL.
 ///
-/// REO-to-PPE uses the existing 32-byte `rx_wire::ReoDestination`
-/// format. Neither shared data ring is a host-produced packet ring.
+/// REO-to-PPE has the same 32-byte stride as the ordinary REO destination
+/// ring, but its PPE-specific overlay must be qualified independently.
+/// Neither shared data ring is a host-produced packet ring.
 /// This copied descriptor is for inspection; it does not confer DMA
 /// ownership. The original host owner remains in its cookie pool.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -115,7 +116,10 @@ impl PpeToTcl {
     /// Source and destination information words.
     #[must_use]
     pub const fn source_destination(self) -> (u16, u16) {
-        (self.words[4] as u16, (self.words[4] >> 16) as u16)
+        (
+            (self.words[4] & 0xffff) as u16,
+            (self.words[4] >> 16) as u16,
+        )
     }
 
     /// Service code selected by PPE.
@@ -142,7 +146,7 @@ impl PpeToTcl {
         ((self.words[5] >> 18) & 63) as u8
     }
 
-    /// Wi-Fi QoS byte.
+    /// Wi-Fi `QoS` byte.
     #[must_use]
     pub const fn wifi_qos(self) -> u8 {
         (self.words[5] >> 24) as u8
@@ -1382,6 +1386,13 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
                 return Err(OperationError::Backend(error));
             }
         };
+        // TXCMPL carries two opaque DWORDs. Never silently truncate a
+        // foreign upper word into a valid local conversion identity.
+        if record[4..8] != [0; 4] {
+            self.phase = Phase::Faulted;
+            self.rx_uncertain = true;
+            return Err(OperationError::RxRoute(rx_route::Error::PpeConversionWidth));
+        }
         let converted = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
         let (origin, cookie) = group.ppe_return(self.boot, converted).map_err(|error| {
             self.phase = Phase::Faulted;
