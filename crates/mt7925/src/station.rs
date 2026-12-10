@@ -803,6 +803,9 @@ impl Registry {
         let tx = self.tx_bss_ref(interface)?.ok_or(Error::Phase)?;
         if owner.phase != Phase::Reconfigured
             || owner.programming()
+            || owner
+                .activation
+                .is_some_and(|serial| serial >= ticket.serial())
             || profile.state != BssState::Disconnected
             || profile.revision() != ticket
             || tx.revision() != ticket
@@ -1310,17 +1313,14 @@ impl Registry {
         {
             return Err(Error::Phase);
         }
-        if current
-            .bss_profile
-            .is_some_and(|profile| profile.revision().restores_client())
-            && self.tx_bss_ref(station)?.is_some_and(|bss| {
-                bss.broadcast != station
-                    && !self
-                        .record_ref(bss.broadcast)
-                        .is_ok_and(|alias| alias.phase == Phase::Active)
-            })
-        {
-            return Err(Error::Dependents);
+        if current.bss_profile.is_some_and(|profile| {
+            let revision = profile.revision();
+            revision.restores_client()
+                && current
+                    .activation
+                    .is_none_or(|serial| serial < revision.serial())
+        }) {
+            return Err(Error::Phase);
         }
         if let Some(interface) = current.kind.parent()
             && self.record(interface)?.phase != Phase::Active

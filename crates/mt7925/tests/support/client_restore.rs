@@ -135,8 +135,8 @@ fn restores_exact_original_disconnected_basic_and_activates_both_owners() -> Res
                 BssState::Disconnected
             );
             assert!(registry.active(EPOCH, original.interface.wlan).is_none());
+            assert!(registry.activate(original.interface).is_err());
             if separate_bmc {
-                assert!(registry.activate(original.interface).is_err());
                 assert!(registry.active(EPOCH, original.broadcast.wlan).is_none());
             }
             registry.activate_restored_client(restore)?;
@@ -148,6 +148,18 @@ fn restores_exact_original_disconnected_basic_and_activates_both_owners() -> Res
             assert!(registry.active(EPOCH, original.interface.wlan).is_some());
             assert!(registry.active(EPOCH, original.broadcast.wlan).is_some());
             assert!(registry.activate_restored_client(restore).is_err());
+            // A later ordinary close/cancel does not revive the consumed receipt.
+            if separate_bmc {
+                registry.close(original.broadcast)?;
+            }
+            registry.close(original.interface)?;
+            registry.cancel_close(original.interface)?;
+            assert!(registry.activate_restored_client(restore).is_err());
+            registry.activate(original.interface)?;
+            if separate_bmc {
+                registry.cancel_close(original.broadcast)?;
+                registry.activate(original.broadcast)?;
+            }
             // A second association may reuse a numeric WCID, but not the old incarnation.
             let next = unassociated_peer_on(&mut registry, original.interface)?;
             assert_eq!(next.wlan, peer.wlan);
