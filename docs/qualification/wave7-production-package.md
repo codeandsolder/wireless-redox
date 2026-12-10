@@ -1246,3 +1246,39 @@ unblocked storage package sequence and separate e2fsprogs build;
 busybox and dropbear continue through managed compiler cache.
 Evidence in the same wave7-package-inventory-20261210-1028 admission
 directory. No production source pin changes or radio operations.
+
+### Real indexed APK installation semantics and assembled partial root
+
+The six-package direct-install identity test was insufficient for
+the actual OpenWrt rootfs path. A signed indexed installation of
+100 available selected APKs showed apk-tools stores a different
+digest for repository installs: the index computes a 32-byte
+package identity, and the installed DB C:Q1 holds its first 20
+bytes. For dnsmasq the archive metadata was b21955a8... but the
+actual index was aa205ef9... and the installed database held
+aa205ef9... (20 bytes). The gate now regenerates the index from the
+actual build archives and checks these exact indexed identities.
+It does not accept a direct-install digest as a fallback. The
+behavioral test now installs/reinstalls from a real signed index.
+Checkpoint `349bcb28` passes that test, including altered identity
+and missing archive rejections.
+
+With the fixed gate, the actual signed index was used to install
+all 101 available selected packages into an isolated temporary
+root. All 101 installed identities and signatures pass. Actual
+installed module closure: 60 ARM64 modules, 2936 imports, 417
+module exports, 10635 built-in exports, exact production ABI.
+iw and losetup version execution pass using the target musl loader.
+nft --version opens a netlink socket and fails in QEMU user-mode
+(AF_NETLINK unsupported); no runtime nftables qualification is
+claimed from that invocation. Complete selection solver at 100/129
+reported only 29 not-yet-built packages, no additional missing
+dependency name or version conflict. Dropbear completed during the
+subsequent 101-package root test. All temporary extracted roots
+removed. Remaining base, storage, network and e2fs builds in the
+retained private OpenWrt tree; no native driver APK/source pin or
+actual emitted image claimed.
+
+Evidence: indexed test, full solver output, actual root installed
+list, signature/identity logs and module closure JSON in the same
+wave7-package-inventory-20261210-1028 admission directory.
