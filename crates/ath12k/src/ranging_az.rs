@@ -11,6 +11,8 @@ use crate::{
 };
 /// Recovered inclusive-length OEM measurement request dialect.
 pub mod oem;
+/// Recovered OEM response and bounded fragment handling.
+pub mod response;
 
 use core::num::{NonZeroU8, NonZeroU64};
 use wireless_mac80211::{
