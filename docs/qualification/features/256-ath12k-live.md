@@ -66,6 +66,10 @@ The original #332 implementation is already published; #256 integrates
 its typed publication boundary. Physical acceptance is #422, which
 depends on this implementation and the native Wave 7 baseline #311.
 
+## Qualification receipt
+
+Hosted integration revision `0d0f7b4f708fcb5324bc972f8a83c9bfbd1d4af1` passed 145 tests (118 CE owner, 7 ath12k SMPS, 10 transport, 10 shared SMPS) and strict all-target/all-feature Clippy. Target qualification of the subsequent retained-selection refinement `2dc784ed901e61d92cf4d6279674e72e1f84cf87` passed actual ARM64 Kbuild, with all 27 SMPS-related frames at or below 1040 bytes and the scoped publisher at 800 bytes, reduced from 1936 bytes. The final hosted/Clippy rerun is a separate receipt; do not infer its outcome from the earlier revision. Evidence hashes and stack reports are retained in the directory above; private target objects were removed.
+
 ## Physical acceptance (not yet performed)
 
 After #311 and an exclusive campaign hardware lease, establish an actual
