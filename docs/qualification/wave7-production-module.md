@@ -372,3 +372,61 @@ The instantiated adapter also compiles. Splitting controller construction
 out of HIF preparation resolved the new 2176-byte frame; the known
 unrelated RX admission frame remains 2208 bytes (#357). This is
 host-regression and instantiated object qualification, not a live RF test.
+
+## 2026-12-10: paired recovery and common module registration
+
+The group recovery cursor now makes both powered DMA halt and final DMA
+fence mandatory **group** operations. Neither can be implemented as a
+sequence of independently acknowledged device shutdowns. The backend
+borrows the original sparse inventory of physical members (including
+their platform, remoteproc, resources and retained HIF) on each attempt.
+Only successful completion of the final whole-group fence permits the
+quiesced witness and subsequent owner drain. A failed operation retains
+the original owners. This supersedes the earlier per-device DMA barrier
+description.
+
+The joined WLFW retirement service provides a typed, original boot/chip
+qualified WLAN OFF acknowledgement through PoweredMember::stop_wlan.
+Unstarted mode is explicitly not evidence that firmware never accessed
+memory. A backend can use an independently qualified physical reset path
+for crashed or partially started firmware, but cannot fabricate OFF.
+The physical #354 backend still needs to implement the paired barriers.
+
+Wave7 and MT7925 use the common kernel/adapter/family.rs Handles,
+Registration and Module owners. Family/notifier registration precedes
+slot publication and physical bus registration; teardown and rollback
+reverse that order. The real MT7925 module and native netdev fixture use
+this implementation, rather than a second registration path.
+
+### Evidence
+
+- d72bac33573598ab0bf040e06d02926ec66d02a1: paired recovery and typed OFF;
+  f26b6bb6c55fea92a275716f1b6e30ebfee6c96f: common family lifecycle.
+- 320 focused host tests passed; ath12k strict all-target/all-feature
+  Clippy passed. ARM64 production objects pass the 2048-byte stack limit
+  (Wave7 1968, MT7925 1920 maximum module frames). The standalone Wave7
+  adapter probe still has the known 2208-byte RX frame; combined below
+  includes the submitted correction.
+- Native Linux 6.18.64 guest: real iw/ip registration, administrative
+  state, rename, delete, event delivery and clean unload passed
+  (NATIVE NETDEV CLIENT PASS). No physical RF test claimed.
+- Separate candidate integration/wave7-native-20261210 at
+  47cb0712aa7c8a13daa22af0823e691b802b33fe combines this checkpoint
+  with exact pending submissions #356 (9532178), #357 (6939366)
+  and #361 (dc17a9b). It reconciles six merge conflicts, the borrowed
+  command interface, AP port/group-key authority, role-neutral terminal
+  receipts, station-role validation and the shared family-handle clone.
+  AP TX rejects a disassociating peer and cannot fall back to cleartext
+  with a live unselected GTK. A regression retains the original packet
+  across preparation, key installation, rejection and keyed completion.
+  107 combined focused tests plus the new GTK regression passed.
+  Both ARM64 adapter probes maximum 2016 bytes; shared ath12k 1952,
+  mac80211 1744 and mt7925 1072 bytes. 4655 measured functions.
+  Candidate preserved for the serial validator, not independently
+  merged to main or submitted as another campaign job.
+
+The qualified #354 paired CE, common UMAC host-source, TCL and RXDMA
+gates are important physical evidence but not a full fence. WBM
+aggregate and MLO ring ownership plus interconnect drain remain open.
+Do not publish a physical module or claim physical quiescence from the
+partial barriers.
