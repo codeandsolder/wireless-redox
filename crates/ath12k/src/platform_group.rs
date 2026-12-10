@@ -116,6 +116,31 @@ impl Topology {
         Ok(Self { ordered })
     }
 
+    /// The physically qualified Wave7 ring has the integrated IPQ5332
+    /// as WSI controller and one QCN6432 companion. A generic valid
+    /// topology is not sufficient to authorize this board's powered
+    /// recovery sequence (standalone or larger groups need their own
+    /// physical backend).
+    #[must_use]
+    pub const fn wave7_pair(&self) -> bool {
+        matches!(
+            self.ordered,
+            [
+                Some(Node {
+                    chip: Chip::Ipq5332,
+                    controller: true,
+                    ..
+                }),
+                Some(Node {
+                    chip: Chip::Qcn6432,
+                    controller: false,
+                    ..
+                }),
+                None
+            ]
+        )
+    }
+
     /// Original nodes in physical WSI order.
     pub fn nodes(&self) -> impl Iterator<Item = Node> + '_ {
         self.ordered.iter().flatten().copied()

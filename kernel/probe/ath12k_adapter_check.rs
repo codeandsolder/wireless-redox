@@ -728,6 +728,10 @@ mod startup_codegen {
         type Upper = ProbeUpper;
         type Persistent = ();
 
+        fn qualify_topology(_: &wireless_ath12k::platform_group::Topology) -> Result {
+            Ok(())
+        }
+
         fn persistent(_: &super::ath12k_platform::ReadyGroup) -> Result<()> {
             Ok(())
         }
