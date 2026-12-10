@@ -1,0 +1,174 @@
+--- a/capture.c
++++ b/capture.c
+@@ -238,0 +239,46 @@
++/* Restore the scoped host route promptly after a terminal measurement
++ * retires, or a terminal feedback-only frame's bounded admission window
++ * expires with no pending TMR. All other CPUs are stopped. Keep sampling
++ * until the independent MCU session actually returns to idle. */
++static int finish_terminal_route(struct fast_transfer *t)
++{
++    unsigned long irq;
++    bool complete, pending = false;
++    unsigned int i;
++    u64 now = ktime_get_ns();
++    if (!native_burst_active || native_route_closed || native_active ||
++        native_pending || !route_changed)
++        return 0;
++    raw_spin_lock_irqsave(&pair_lock, irq);
++    complete = terminal_retired ||
++        (terminal_ns && now >= max(terminal_ns, pair_since_ns) &&
++         now - max(terminal_ns, pair_since_ns) >= LATCH_ADMISSION_NS);
++    for (i = 1; complete && i < ARRAY_SIZE(pairs); ++i)
++        if (pairs[i].reports) {
++            pending = true;
++            break;
++        }
++    if (!complete || pending) {
++        raw_spin_unlock_irqrestore(&pair_lock, irq);
++        return 0;
++    }
++    /* Check physical readiness again at the route handoff, not just
++     * the prior sampled status. Do not acknowledge an unrelated latch. */
++    if (readl(t->bar + DMA0) != 0xd001 ||
++        (readl(t->bar + RMAC0) >> 28) != 14) {
++        raw_spin_unlock_irqrestore(&pair_lock, irq);
++        return 0;
++    }
++    writel(route_saved, t->bar + DMA0);
++    if (readl(t->bar + DMA0) != route_saved) {
++        raw_spin_unlock_irqrestore(&pair_lock, irq);
++        return -EIO;
++    }
++    WRITE_ONCE(native_route_closed, true);
++    route_restored = true;
++    raw_spin_unlock_irqrestore(&pair_lock, irq);
++    pr_info("ftm_active: terminal route restored after %s\n",
++            terminal_retired ? "exact ACK" : "feedback-only fence");
++    return 0;
++}
++
+@@ -243,0 +290 @@
++    int outcome = 0;
+@@ -344,2 +391,3 @@
+-        le32_to_cpu(t->out->words[58]) != 0 &&
+-        le32_to_cpu(t->out->words[58]) != last_ack_coarse &&
++        (lean_capture() ||
++         (le32_to_cpu(t->out->words[58]) != 0 &&
++          le32_to_cpu(t->out->words[58]) != last_ack_coarse)) &&
+@@ -357,2 +405,15 @@
+-        if (!ftm_native_coherent_phy(le32_to_cpu(t->out->words[112]), first,
+-                                     second, le32_to_cpu(t->out->words[113])))
++        if (lean_capture()) {
++            u32 check = ftm_native_ordinary_snapshot(
++                le32_to_cpu(t->out->words[112]), first, second,
++                le32_to_cpu(t->out->words[113]), ack_count ? last_ack_phy : NULL);
++            if (!check)
++                goto no_ack;
++            if (check != 1) {
++                pr_err("ftm_active: ordinary snapshot rejected reason=%u previous=%08x:%08x current=%08x:%08x\n",
++                       check, last_ack_phy[5] & 0x7ff, last_ack_phy[4],
++                       first[5] & 0x7ff, first[4]);
++                outcome = -ESTALE;
++                goto no_ack;
++            }
++        } else if (!ftm_native_coherent_phy(le32_to_cpu(t->out->words[112]), first,
++                                            second, le32_to_cpu(t->out->words[113])))
+@@ -425,0 +487,8 @@
++    if (!outcome && lean_capture() && !native_pending &&
++        le32_to_cpu(t->out->words[0]) == 6 &&
++        le32_to_cpu(t->out->words[30]) == 6 &&
++        le32_to_cpu(t->out->words[48]) == 0xd001 &&
++        le32_to_cpu(t->out->words[53]) == 0xd001 &&
++        le32_to_cpu(t->out->words[112]) >> 28 == 14 &&
++        le32_to_cpu(t->out->words[113]) >> 28 == 14)
++        outcome = finish_terminal_route(t);
+@@ -429 +498 @@
+-    return readl(t->bar + L1) == l1 && readl(t->bar + L2) == l2 ? 0 : -EIO;
++    return readl(t->bar + L1) == l1 && readl(t->bar + L2) == l2 ? outcome : -EIO;
+@@ -438,0 +508,2 @@
++    if (native_route_closed)
++        return (cur & route_mask) == (route_saved & route_mask) ? 0 : -EIO;
+@@ -444,0 +516,2 @@
++    if (route_restored)
++        WRITE_ONCE(native_route_closed, true);
+@@ -459,0 +533,2 @@
++        if (t.out->end_ns)
++            WRITE_ONCE(sample_count, n+1);
+@@ -462 +536,0 @@
+-        WRITE_ONCE(sample_count, n+1);
+@@ -618,0 +693,3 @@
++        terminal_ns = 0;
++        terminal_retired = false;
++        WRITE_ONCE(native_route_closed, false);
+--- a/native_probe.h
++++ b/native_probe.h
+@@ -47,0 +48,2 @@
++extern u32 ftm_native_ordinary_snapshot(u32 before, const u32 *first,
++    const u32 *second, u32 after, const u32 *previous);
+@@ -48,0 +51,3 @@
++static u32 last_ack_phy[8];
++static u64 terminal_ns;
++static bool terminal_retired, native_route_closed;
+@@ -188 +193,2 @@
+-    if (!READ_ONCE(route_changed) || !native_measure || !data || len < 16)
++    if (!READ_ONCE(route_changed) || READ_ONCE(native_route_closed) ||
++        !native_measure || !data || len < 16)
+@@ -205 +211 @@
+-        if (ns < pair_since_ns) {
++        if (!READ_ONCE(route_changed) || READ_ONCE(native_route_closed) || ns < pair_since_ns) {
+@@ -238,0 +245,10 @@
++    if (!READ_ONCE(route_changed) || READ_ONCE(native_route_closed)) {
++        raw_spin_unlock_irqrestore(&pair_lock, irq);
++        return 0;
++    }
++    /* Terminal feedback is independent of the next measurement window.
++     * Preserve it even if delivered before the preceding report's ACK.
++     * Require the full fixed action body and nonzero followup token. */
++    if (native_burst_active && ns >= route_ns && !hdr[26] && hdr[27] &&
++        off + 44 <= len)
++        terminal_ns = max(terminal_ns, ns);
+@@ -570,0 +587,3 @@
++    memcpy(last_ack_phy, native_cap.phy, sizeof(last_ack_phy));
++    if (native_burst_active && !native_cap.dialog)
++        terminal_retired = true;
+--- a/native.rs
++++ b/native.rs
+@@ -57,0 +58,7 @@
++fn decode_phy(words: [u32; 8]) -> PhyTimingInput {
++    PhyTimingInput {
++        words: [words[0], words[1], words[2], words[3], words[4], words[5], words[6]],
++        width_config: words[7],
++    }
++}
++
+@@ -62,8 +69,2 @@
+-    fn decode(words: [u32; 8]) -> PhyTimingInput {
+-        PhyTimingInput {
+-            words: [words[0], words[1], words[2], words[3], words[4], words[5], words[6]],
+-            width_config: words[7],
+-        }
+-    }
+-    let first = decode(unsafe { *first.cast::<[u32; 8]>() });
+-    let second = decode(unsafe { *second.cast::<[u32; 8]>() });
++    let first = decode_phy(unsafe { *first.cast::<[u32; 8]>() });
++    let second = decode_phy(unsafe { *second.cast::<[u32; 8]>() });
+@@ -70,0 +72,19 @@
++}
++
++#[unsafe(no_mangle)]
++unsafe extern "C" fn ftm_native_ordinary_snapshot(
++    before: u32, first: *const u32, second: *const u32, after: u32,
++    previous: *const u32,
++) -> u32 {
++    use wireless_mt7925::ftm::admission::{checked_ordinary_snapshot, OrdinarySnapshotError};
++    let first = decode_phy(unsafe { *first.cast::<[u32; 8]>() });
++    let second = decode_phy(unsafe { *second.cast::<[u32; 8]>() });
++    let previous = if previous.is_null() { None } else {
++        Some(decode_phy(unsafe { *previous.cast::<[u32; 8]>() }))
++    };
++    match checked_ordinary_snapshot(before, first, second, after, previous) {
++        Ok(_) => 1,
++        Err(OrdinarySnapshotError::Incoherent) => 0,
++        Err(OrdinarySnapshotError::StaleCoarse) => 2,
++        Err(OrdinarySnapshotError::AlternateFormat) => 3,
++    }

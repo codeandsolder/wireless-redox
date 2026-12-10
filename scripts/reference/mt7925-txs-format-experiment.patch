@@ -1,0 +1,73 @@
+--- a/mt7925/mac.c
++++ b/mt7925/mac.c
+@@ -4,6 +4,7 @@
+ #include <linux/devcoredump.h>
+ #include <linux/etherdevice.h>
+ #include <linux/timekeeping.h>
++#include <linux/moduleparam.h>
+ #include "mt7925.h"
+ #include "lab_trace.h"
+ #include "p2p.h"
+@@ -12,6 +13,11 @@
+ #include "mac.h"
+ #include "mcu.h"
+ 
++/* Lab-only load-time selector. Default matches the reference exactly. */
++static bool lab_aggregate_txs;
++module_param_named(lab_aggregate_txs, lab_aggregate_txs, bool, 0400);
++MODULE_PARM_DESC(lab_aggregate_txs, "Request format-one TXS for tracked peer data only");
++
+ bool mt7925_mac_wtbl_update(struct mt792x_dev *dev, int idx, u32 mask)
+ {
+ 	u32 wtbl_update;
+@@ -857,6 +863,11 @@
+ 	val = FIELD_PREP(MT_TXD5_PID, pid);
+ 	if (pid >= MT_PACKET_ID_FIRST) {
+ 		val |= MT_TXD5_TX_STATUS_HOST;
++		if (lab_aggregate_txs && mt76_is_mmio(dev) && !is_mt7928(dev) &&
++		    wcid->sta && !(info->flags & IEEE80211_TX_CTL_NO_ACK) &&
++		    (is_8023 || (skb_headlen(skb) >= 2 &&
++		     ieee80211_is_data_present(((struct ieee80211_hdr *)skb->data)->frame_control))))
++			val |= MT_TXD5_TX_STATUS_FMT;
+ 		txwi[3] |= cpu_to_le32(MT_TXD3_BA_DISABLE);
+ 		txwi[3] &= ~cpu_to_le32(MT_TXD3_HW_AMSDU);
+ 	}
+@@ -903,6 +914,10 @@
+ 	}
+ 
+ 	mt7925_p2p_txwi_override(dev, txwi, skb);
++	if (pid >= MT_PACKET_ID_FIRST)
++		trace_mt7925_lab_txs_request(wcid->idx, pid,
++					    le32_to_cpu(txwi[5]), skb->len);
++
+ 
+ 	if (trace_mt7925_lab_mgmt_txd_enabled()) {
+ 		const struct ieee80211_hdr *hdr = mt7925_lab_mgmt_header(skb);
+--- a/mt7925/lab_trace.h
++++ b/mt7925/lab_trace.h
+@@ -722,6 +722,25 @@
+ 		  __entry->stage, __entry->ret, __entry->count)
+ );
+ 
++TRACE_EVENT(mt7925_lab_txs_request,
++	TP_PROTO(u16 wcid, u8 pid, u32 txd5, u32 length),
++	TP_ARGS(wcid, pid, txd5, length),
++	TP_STRUCT__entry(
++		__field(u16, wcid)
++		__field(u8, pid)
++		__field(u32, txd5)
++		__field(u32, length)
++	),
++	TP_fast_assign(
++		__entry->wcid = wcid;
++		__entry->pid = pid;
++		__entry->txd5 = txd5;
++		__entry->length = length;
++	),
++	TP_printk("wcid=%u pid=%u txd5=0x%x length=%u",
++		  __entry->wcid, __entry->pid, __entry->txd5, __entry->length)
++);
++
+ TRACE_EVENT(mt7925_lab_txs_peer_data,
+ 	TP_PROTO(u16 wcid, u8 link, bool valid, u8 band, u8 pid,
+ 		 u8 format, u8 ack_error, bool encap, u32 length),
