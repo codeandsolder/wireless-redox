@@ -211,6 +211,16 @@ pub enum Event {
         /// Transmit pipe to poll after delivery.
         poll_tx_pipe: u8,
     },
+    /// Original optional PPDU telemetry; the profile and peer occurrence
+    /// must still be resolved by the original protocol owner.
+    Ppdu {
+        /// Exact original message extent within the returned packet.
+        payload: Extent,
+        /// Checked report header or diagnostic framing failure.
+        header: Result<crate::ppdu_telemetry::Header, crate::ppdu_telemetry::Error>,
+        /// Transmit pipe to poll when delivered through HTC.
+        poll_tx_pipe: Option<u8>,
+    },
     /// Raw HTT payload extent within the returned packet.
     RawHtt(Extent),
     /// Frame consumed without further protocol dispatch.
@@ -285,7 +295,7 @@ impl Event {
                 poll_tx_pipe,
             } => Self::Twt {
                 radio,
-                payload: Self::htc_payload_extent(payload),
+                payload: Extent::from_payload(8, payload),
                 observation,
                 poll_tx_pipe,
             },
@@ -325,6 +335,11 @@ impl Event {
                 poll_tx_pipe,
             },
             Inbound::RawHtt(payload) => Self::RawHtt(Extent::from_payload(0, payload)),
+            Inbound::Ppdu {
+                bytes,
+                header,
+                poll_tx_pipe,
+            } => Self::from_ppdu(bytes, header, poll_tx_pipe),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
         }
@@ -339,6 +354,33 @@ impl Event {
             radio,
             metadata: received.metadata(),
             frame: Extent::from_payload(8 + received.offset(), received.bytes()),
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_management_rx(
+        radio: transport::Radio,
+        received: wmi_mgmt::Received<'_>,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::ManagementRx {
+            radio,
+            metadata: received.metadata(),
+            frame: Extent::new(8 + received.offset(), received.bytes().len()),
+            poll_tx_pipe,
+        }
+    }
+
+    // Native CE5 carries the HTT payload directly; the negotiated HTC
+    // service carries the same report behind its original 8-byte header.
+    const fn from_ppdu(
+        bytes: &[u8],
+        header: Result<crate::ppdu_telemetry::Header, crate::ppdu_telemetry::Error>,
+        poll_tx_pipe: Option<u8>,
+    ) -> Self {
+        Self::Ppdu {
+            payload: Extent::from_payload(if poll_tx_pipe.is_some() { 8 } else { 0 }, bytes),
+            header,
             poll_tx_pipe,
         }
     }
