@@ -446,14 +446,9 @@ impl DatapathStorage {
             .umac
             .as_ref()
             .ok_or(DatapathFailure::Resource(EINVAL))?;
-        // Allocate the host owner before the idle ring is published.
-        let idle = KBox::<IdleBanks>::new_uninit(GFP_KERNEL)
-            .map_err(|error| DatapathFailure::Resource(error.into()))?;
         output.idle = Some(
-            idle.write(
-                initialize_idle(umac, device, mapping, read, &mut self.idle)
-                    .map_err(DatapathFailure::Idle)?,
-            ),
+            initialize_idle(umac, device, mapping, read, &mut self.idle)
+                .map_err(DatapathFailure::Idle)?,
         );
         Ok(())
     }
@@ -1523,13 +1518,18 @@ fn prepare_idle(
 
 /// Publish the hardware idle list and transfer its actual allocations and
 /// state into a worker-owned object. Failure leaves input armed and intact.
-pub(crate) fn initialize_idle(
+#[inline(never)]
+fn initialize_idle(
     hardware: &dp_hw::Initialized,
     device: u8,
     mapping: &Mapping,
     pointers: &ReadPointers,
     input: &mut Option<KBox<IdleStorage>>,
-) -> core::result::Result<IdleBanks, IdleInitFailure> {
+) -> core::result::Result<KBox<IdleBanks>, IdleInitFailure> {
+    // Allocate before publication, and construct directly in this frame
+    // rather than passing the entire bank inventory through the caller.
+    let idle = KBox::<IdleBanks>::new_uninit(GFP_KERNEL)
+        .map_err(|error| IdleInitFailure::Resource(error.into()))?;
     let boot = hardware.init().boot();
     let storage = input
         .as_deref_mut()
@@ -1567,10 +1567,10 @@ pub(crate) fn initialize_idle(
         .map_err(IdleInitFailure::Io)?;
     let allocations = core::mem::take(&mut storage.allocations);
     *input = None;
-    Ok(IdleBanks {
+    Ok(idle.write(IdleBanks {
         initialized,
         allocations,
-    })
+    }))
 }
 
 /// Real link bank owner, movable into a long-lived worker.

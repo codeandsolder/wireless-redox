@@ -2968,3 +2968,45 @@ firmware manifest request fallback (60-second probe timeout), which
 the existing stock teardown hook cannot safely unwind a successful
 whole-cache block with uncertain unblock. Native retained-ring
 integration and physical terminal isolation are still required.
+
+### Retained same-boot UMAC ring reconstruction (2026-12-10)
+
+QSDK host-cmn 4bc763707049adeb4d0161900b86e88cc48af033
+`hal_srng.c:2125` invokes reset disable, `hal_generic_api.h:181-200`
+excludes firmware-owned LMAC, disables MISC and saves/clears source
+prefetch, and :257-265 / :452-457 check local idle. `dp_main.c:12947-12963`
+requires the all-ring disable, 2 ms settling interval, and reconstruction.
+Matching generated QCA5332 and QCN6432 UMAC maps confirm source prefetch
++0x40 from ring base (WBM release 0x37c, idle 0xd3c; REO command 0x2a8,
+reinject 0x320; TCL 0x910/0x988/0xa00/0xa78). Source copies retained at
+Acer `/home/jan/firmware/wave7/research/20261210-dbr-sounding/host-cmn/`.
+SHA256 hal_generic_api.h 402e6fc3268b5e427965bf7295055c7e939f387b96e3d48df74e62207aa2fd3c,
+hal_srng.c e7faaf5618b819db37b1b5bec6bef086bc77439cffd541013defaba74de4b2db.
+
+3229e5f8 and d12075b3 implement boot-bound original `Ring` reconstruction,
+source prefetch preservation and timed original HAL I/O, verified geometry,
+zero cursors and original remote pointer. Recovery metadata allocated at
+initial UMAC binding. Kernel Pointer/DescriptorWords/ReadPointers use
+retained powered mapping/allocations, not a replacement ring. Native
+IdleBanks rebuild only device-owned slots, preserving host-held bytes,
+claims, original cookies and monotonic serial. The original source and
+destination cursor rebase only on first verified restore for that serial;
+`AlreadyRestored` deliberately does not reset subsequently advanced cursors.
+121 focused tests pass and library + srng_restore strict Clippy passes.
+
+The paired PostResetStart owner must join both services, disable every
+original host-managed UMAC ring including both idle rings, collect maximum
+returned earliest restore time, reconcile existing packets/cookies/REO
+status ownership, then reconstruct and restore common configuration/TIDs
+before readmission. No CE/LMAC reset from this contract, no synthetic
+Quiesced or terminal DMA release authority. No hardware session this turn.
+Handoff: https://github.com/codeandsolder/wireless-redox/issues/355#issuecomment-7596887173.
+
+Explicit temporary ARM64 entrypoints instantiate both physical cursor
+backends and IdleBanks; measured recovery frames at most 368 B, wrappers
+32–48 B. The enlarged idle-bank startup constructor initially reached
+2176 B. Construct the preallocated boxed owner in a separate frame,
+without moving the aggregate through the caller: caller 64 B, helper
+1968 B. The scoped adapter retains only the pre-existing 2208 B RX
+admission exception; combined #355 already addresses it. No witness
+entrypoints are committed. The physical recovery remains unqualified.
