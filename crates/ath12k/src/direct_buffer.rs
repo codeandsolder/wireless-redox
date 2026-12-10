@@ -12,6 +12,8 @@ use crate::{
 use core::mem::ManuallyDrop;
 
 pub mod cfr;
+/// Original Gen3 spectral DMA report framing.
+pub mod spectral;
 pub mod wire;
 
 /// Direct-ring consumer identifiers in firmware capabilities.
@@ -120,18 +122,22 @@ pub struct Owner<'a, B, T> {
     cap: wire::Capability,
     slots: &'a mut [Slot<T>],
     config: wire::Config,
-    prefix: u32,
     next: usize,
     stopped: bool,
 }
 
-const COOKIE_LIMIT: u32 = 1 << 18;
+// Stock Wave7 qca_ol.ko posts bits 12..30 and extracts exactly 19 bits.
+const COOKIE_LIMIT: u32 = 1 << 19;
+// The OEM host uses 32-bit DMA addresses. A wider native DMA aperture
+// must be separately qualified; firmware clears upper-word bit 5.
+const DMA_LIMIT: u64 = 1 << 32;
 
 impl<'a, B: RxIo, T> Owner<'a, B, T> {
     /// Bind an exclusively initialized source ring and empty caller storage.
-    /// The caller qualifies the two-bit software PDEV cookie prefix, which
-    /// is distinct from the firmware PDEV number. No cookie repeats in this
-    /// owner incarnation. Reinitialization requires a new fenced boot.
+    /// Use the original Wave7 19-bit context namespace and 32-bit DMA
+    /// aperture. Radio identity comes from the original ingress, not a
+    /// synthetic PDEV prefix. No cookie repeats in this owner incarnation.
+    /// Reinitialization requires a new fenced boot.
     ///
     /// # Errors
     /// Invalid capability, radio, ring, or owner inventory.
@@ -141,12 +147,13 @@ impl<'a, B: RxIo, T> Owner<'a, B, T> {
         cap: wire::Capability,
         config: wire::Config,
         slots: &'a mut [Slot<T>],
-        cookie_pdev: u8,
     ) -> Result<Self, Error> {
         config.encode(cap)?;
         let ring = source.as_ref().ok_or(Error::Geometry)?;
         if cap.pdev != radio.firmware_pdev
-            || cookie_pdev >= 4
+            || !dma_extent(config.base, u64::from(config.entries) * 8)
+            || !dma_extent(config.head, 4)
+            || !dma_extent(config.tail, 4)
             || ring.geometry().stride_words() != 2
             || ring.geometry().entries() != config.entries
             || ring.outstanding() != 0
@@ -165,7 +172,6 @@ impl<'a, B: RxIo, T> Owner<'a, B, T> {
             cap,
             slots,
             config,
-            prefix: u32::from(cookie_pdev) << 18,
             next: 0,
             stopped: false,
         })
@@ -199,7 +205,7 @@ impl<'a, B: RxIo, T> Owner<'a, B, T> {
         let (index, cookie) = self.available().map_err(PostError::Owner)?;
         let descriptor = wire::Descriptor {
             address: buffer.address,
-            cookie: self.prefix | cookie,
+            cookie,
             manager: 0,
         };
         let bytes = descriptor.encode().map_err(PostError::Owner)?;
@@ -224,10 +230,7 @@ impl<'a, B: RxIo, T> Owner<'a, B, T> {
         }
         if buffer.bytes != self.config.bytes
             || !buffer.address.is_multiple_of(u64::from(self.cap.alignment))
-            || buffer
-                .address
-                .checked_add(u64::from(buffer.bytes))
-                .is_none_or(|end| end > 1 << 40)
+            || !dma_extent(buffer.address, u64::from(buffer.bytes))
         {
             return Err(Error::Geometry);
         }
@@ -282,10 +285,10 @@ impl<'a, B: RxIo, T> Owner<'a, B, T> {
     }
 
     fn lookup(&self, descriptor: wire::Descriptor) -> Result<usize, Error> {
-        let cookie = descriptor.cookie & (COOKIE_LIMIT - 1);
+        let cookie = descriptor.cookie;
         let index = cookie as usize % self.slots.len();
         let slot = &self.slots[index];
-        if descriptor.cookie & !(COOKIE_LIMIT - 1) != self.prefix
+        if cookie >= COOKIE_LIMIT
             || descriptor.manager != 0
             || slot.cookie != Some(cookie)
             || slot.marked
@@ -329,7 +332,7 @@ impl<'a, B: RxIo, T> Owner<'a, B, T> {
             }
         }
         for (descriptor, metadata) in event.descriptors().zip(event.metadata()) {
-            let index = (descriptor.cookie & (COOKIE_LIMIT - 1)) as usize % self.slots.len();
+            let index = descriptor.cookie as usize % self.slots.len();
             let slot = &mut self.slots[index];
             slot.marked = false;
             if let Some(buffer) = slot.buffer.take() {
@@ -363,7 +366,17 @@ impl<'a, B: RxIo, T> Owner<'a, B, T> {
             if let Some(buffer) = slot.buffer.take() {
                 deliver(ManuallyDrop::into_inner(buffer));
             }
+            // Only the complete physical fence makes these contexts
+            // reusable by a newly initialized boot owner.
+            slot.cookie = None;
+            slot.marked = false;
         }
         Ok(ManuallyDrop::into_inner(owner.source).into_io())
     }
+}
+
+fn dma_extent(address: u64, bytes: u64) -> bool {
+    address
+        .checked_add(bytes)
+        .is_some_and(|end| end <= DMA_LIMIT)
 }
