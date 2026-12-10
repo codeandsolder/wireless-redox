@@ -1450,3 +1450,21 @@ remain pending. The active kernel build is RAM-configured; restore the
 normal .modules target before building native driver APKs. No FIT image
 or physical deployment has been qualified. The only missing selected APK
 is kmod-wireless-redox-ath12k, dependent on concrete native driver work.
+
+Completed follow-up (12:55 Warsaw): RAM resume job exited zero.
+Actual dual-kernel closure passes: 10,635 built-in exports in each,
+matching Module.symvers, all 60 installed modules verified in both.
+Independent ELF flatten and linked initramfs extraction verified 1,005
+shared entries and 10 RAM-specific entries against the staged NAND root.
+RAM flat SHA256 b6607732e7165f762a2635490e54fb1fd4cd48b6b829659202956bdfda1ff978.
+Compressed linked initramfs SHA256
+1332d94240b1de7883c18ae41572ccd092b10cc17169857e48483f98630312b1.
+Both distinct actual kernels retain all 84 bytes of their allocatable
+notes at 0xe6e934, matching their respective linked ELFs.
+The complete combined hardware-independent Wave7 harness passes.
+Production branch pushed at 229c913dd9 with both build fixes and audit.
+The native guard still refuses the incomplete staging root; no FIT was
+emitted. The current build is RAM-configured, so use the normal .modules
+target to restore the normal kernel ABI for native module packaging.
+Evidence: linked-kernel.sha256, linked-module-closure.json, ram-verify.log,
+linked-notes.log, native-guard.log and build-resume.log in the above directory.
