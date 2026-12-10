@@ -328,14 +328,21 @@ mod tests {
             fit(&captures, Chip::Ipq5332, policy(6_000_000_000_000)?)?,
             fit(&captures, Chip::Qcn6432, policy(6_000_000_000_000)?)?,
         ];
-        for (index, mapping) in mappings.iter().enumerate() {
+        for (mapping, (original_interior, before, after)) in mappings.iter().zip([
+            (6_753_309_805, 11_037_922_920_387, 11_037_922_921_012),
+            (6_753_206_571, 11_037_819_687_929, 11_037_819_689_554),
+        ]) {
             assert_eq!(mapping.sample_count(), 40);
-            let original_interior = [6_753_309_805, 6_753_206_571][index];
-            let projected = checked(mapping.project(CrossTime::point(Stamp {
-                clock: mapping.pair().source().clock,
-                ticks: original_interior,
-            })))?;
+            let projected = checked(mapping.project(CrossTime::new(
+                Stamp {
+                    clock: mapping.pair().source().clock,
+                    ticks: original_interior,
+                },
+                checked(Interval::new(-1000, 1000))?,
+            )))?;
             assert_eq!(projected.anchor().clock, HOST.clock);
+            let [lo, hi] = checked(projected.tick_bounds())?;
+            assert!(lo.ticks <= after && hi.ticks >= before);
         }
         let mut audit = [Audit::default(), Audit::default()];
         for entry in capture.entries() {
