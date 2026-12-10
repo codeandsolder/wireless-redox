@@ -333,48 +333,7 @@ fn firmware_mld_removal_is_one_transaction() -> Result<(), Error> {
         assert_eq!(registry.record(right)?.phase, expected);
         assert_eq!(registry.record(independent)?.phase, Phase::Active);
         if outcome == Outcome::Accepted {
-            let removed = registry.removed(removal)?;
-            assert_eq!(registry.removed_for(left)?, removed);
-            assert_eq!(registry.removed_for(right)?, removed);
-            assert_eq!(registry.record(left)?.mld_primary(), None);
-            assert_eq!(registry.record(right)?.mld_primary(), None);
-            assert_eq!(
-                registry.removed_members(removed)?.collect::<Vec<_>>(),
-                vec![left, right]
-            );
-            assert!(
-                registry
-                    .release_removed_after_fence(removed, independent)
-                    .is_err()
-            );
-            // The original command target may be released first. The
-            // remaining group must survive its numeric index being reused.
-            registry.release_removed_after_fence(removed, right)?;
-            let replacement = registry.reserve_peer(
-                registry
-                    .record(independent)?
-                    .kind
-                    .parent()
-                    .ok_or(Error::Target)?,
-                NonZeroU64::MIN.saturating_add(1000),
-                0,
-                NonZeroU64::MIN.saturating_add(1001),
-            )?;
-            assert_eq!(replacement.wlan, right.wlan);
-            assert_ne!(replacement, right);
-            assert_eq!(registry.removed_for(left)?, removed);
-            assert!(registry.removed_for(replacement).is_err());
-            assert_eq!(
-                registry.removed_members(removed)?.collect::<Vec<_>>(),
-                vec![left]
-            );
-            assert!(
-                registry
-                    .release_removed_after_fence(removed, replacement)
-                    .is_err()
-            );
-            registry.release_removed_after_fence(removed, left)?;
-            assert!(registry.removed_members(removed).is_err());
+            assert_group_receipt_survives_reuse(&mut registry, removal, left, right, independent)?;
         } else {
             assert!(registry.removed(removal).is_err());
             assert_eq!(
@@ -383,6 +342,58 @@ fn firmware_mld_removal_is_one_transaction() -> Result<(), Error> {
             );
         }
     }
+    Ok(())
+}
+
+fn assert_group_receipt_survives_reuse(
+    registry: &mut Registry,
+    removal: wireless_mt7925::station::Ticket,
+    left: Station,
+    right: Station,
+    independent: Station,
+) -> Result<(), Error> {
+    let removed = registry.removed(removal)?;
+    assert_eq!(registry.removed_for(left)?, removed);
+    assert_eq!(registry.removed_for(right)?, removed);
+    assert_eq!(registry.record(left)?.mld_primary(), None);
+    assert_eq!(registry.record(right)?.mld_primary(), None);
+    assert_eq!(
+        registry.removed_members(removed)?.collect::<Vec<_>>(),
+        vec![left, right]
+    );
+    assert!(
+        registry
+            .release_removed_after_fence(removed, independent)
+            .is_err()
+    );
+    // The original command target may be released first. The
+    // remaining group must survive its numeric index being reused.
+    registry.release_removed_after_fence(removed, right)?;
+    let replacement = registry.reserve_peer(
+        registry
+            .record(independent)?
+            .kind
+            .parent()
+            .ok_or(Error::Target)?,
+        NonZeroU64::MIN.saturating_add(1000),
+        0,
+        NonZeroU64::MIN.saturating_add(1001),
+    )?;
+    assert_eq!(replacement.wlan, right.wlan);
+    assert_ne!(replacement, right);
+    assert_eq!(registry.removed_for(left)?, removed);
+    assert!(registry.removed_for(replacement).is_err());
+    assert_eq!(
+        registry.removed_members(removed)?.collect::<Vec<_>>(),
+        vec![left]
+    );
+    assert!(
+        registry
+            .release_removed_after_fence(removed, replacement)
+            .is_err()
+    );
+    registry.release_removed_after_fence(removed, left)?;
+    assert!(registry.removed_members(removed).is_err());
     Ok(())
 }
 
@@ -2174,23 +2185,7 @@ fn disconnect_retains_exact_client_basic_and_never_reopens_admission() -> Result
         };
         let mut registry = Registry::new(EPOCH);
         let (interface, peer) = unassociated_peer(&mut registry)?;
-        let auth = registry.begin_advance(peer, StationState::Authenticated)?;
-        let mut sta_bytes = [0; 256];
-        let mut sta = Sta::new(registry.target(auth)?, SELECTORS, &mut sta_bytes)?;
-        sta.state(StationState::Authenticated, None)?;
-        Plan::new(&registry, auth, &[sta.finish()?])?.complete(&mut registry, Outcome::Accepted)?;
-        let assoc = registry.begin_advance(peer, StationState::Associated)?;
-        let target = registry.target(assoc)?;
-        let response = peer_configuration(&[1, 3, 0x8c, 0x98, 0xb0])?;
-        let mut bss_bytes = [0; 128];
-        let mut edca = [0; 52];
-        let requests = [
-            response.associated_bss(&registry, target, &mut bss_bytes)?,
-            response.associated_station(&registry, target, 42, &mut sta_bytes)?,
-            response.contention(&registry, target, &mut edca)?,
-        ];
-        let original = requests[0].bytes()[..36].to_vec();
-        Plan::new(&registry, assoc, &requests)?.complete(&mut registry, Outcome::Accepted)?;
+        let original = associate_for_disconnect(&mut registry, peer)?;
         let previous = registry.tx_bss(interface)?.ok_or(Error::Target)?;
         assert!(registry.close(interface).is_err());
         registry.close(peer)?;
@@ -2266,6 +2261,27 @@ fn disconnect_retains_exact_client_basic_and_never_reopens_admission() -> Result
         }
     }
     Ok(())
+}
+
+fn associate_for_disconnect(registry: &mut Registry, peer: Station) -> Result<Vec<u8>, Error> {
+    let auth = registry.begin_advance(peer, StationState::Authenticated)?;
+    let mut sta_bytes = [0; 256];
+    let mut sta = Sta::new(registry.target(auth)?, SELECTORS, &mut sta_bytes)?;
+    sta.state(StationState::Authenticated, None)?;
+    Plan::new(registry, auth, &[sta.finish()?])?.complete(registry, Outcome::Accepted)?;
+    let assoc = registry.begin_advance(peer, StationState::Associated)?;
+    let target = registry.target(assoc)?;
+    let response = peer_configuration(&[1, 3, 0x8c, 0x98, 0xb0])?;
+    let mut bss_bytes = [0; 128];
+    let mut edca = [0; 52];
+    let requests = [
+        response.associated_bss(registry, target, &mut bss_bytes)?,
+        response.associated_station(registry, target, 42, &mut sta_bytes)?,
+        response.contention(registry, target, &mut edca)?,
+    ];
+    let original = requests[0].bytes()[..36].to_vec();
+    Plan::new(registry, assoc, &requests)?.complete(registry, Outcome::Accepted)?;
+    Ok(original)
 }
 
 fn execute_disconnect(
