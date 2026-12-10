@@ -182,6 +182,7 @@ kernel::impl_has_delayed_work! {
 }
 
 impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
+    #[inline(never)]
     pub(crate) fn allocate(epoch: Epoch, delivery: C) -> Result<Arc<Self>> {
         let table = Table::allocate()?;
         Arc::pin_init(
