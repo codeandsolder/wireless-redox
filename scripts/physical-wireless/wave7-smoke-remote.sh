@@ -801,9 +801,11 @@ coldboot_irq_snapshot() (
     printf '%s\n' '--- irq snapshot uptime before ---'
     cat "$proc_root/uptime" || return 1
     printf '%s\n' '--- interrupts ---'
-    cat "$proc_root/interrupts" || return 1
+    # Procfs reports zero stat size even for populated counters. Qualify
+    # actual rows, not the pseudo-file's inode length.
+    awk 'NF {seen=1} {print} END {exit !seen}' "$proc_root/interrupts" || return 1
     printf '%s\n' '--- softirqs ---'
-    cat "$proc_root/softirqs" || return 1
+    awk 'NF {seen=1} {print} END {exit !seen}' "$proc_root/softirqs" || return 1
     printf '%s\n' '--- irq snapshot uptime after ---'
     cat "$proc_root/uptime" || return 1
     [ "$(cat "$proc_root/sys/kernel/random/boot_id")" = "$expected" ] || return 1

@@ -1212,6 +1212,12 @@ FIXTURE
         start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
         reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
     done
+    sed '/^COLD_BOOT_IRQ_SNAPSHOT_PASS pre-start /p' "$tmp/start.good" >"$tmp/start-fixture/start.stdout"
+    start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+    reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
+    sed 's/^COLD_BOOT_IRQ_SNAPSHOT_PASS pre-start /COLD_BOOT_IRQ_SNAPSHOT_PASS TEMP /; s/^COLD_BOOT_IRQ_SNAPSHOT_PASS post-start /COLD_BOOT_IRQ_SNAPSHOT_PASS pre-start /; s/^COLD_BOOT_IRQ_SNAPSHOT_PASS TEMP /COLD_BOOT_IRQ_SNAPSHOT_PASS post-start /' "$tmp/start.good" >"$tmp/start-fixture/start.stdout"
+    start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+    reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
     sed "s/^COLD_BOOT_IRQ_SNAPSHOT_PASS post-start .*/COLD_BOOT_IRQ_SNAPSHOT_PASS post-start 66666666-7777-8888-9999-aaaaaaaaaaaa/" "$tmp/start.good" >"$tmp/start-fixture/start.stdout"
     start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
     reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
@@ -1453,6 +1459,9 @@ IRQ_FIXTURE
     rg -Fx ' 42:          1          2    GICv3  42 Level  ce0' "$tmp/irq-pre" >/dev/null
     rg -Fx '   NET_RX:          3          4' "$tmp/irq-pre" >/dev/null
     reject bash "$tmp/irq-fixture" "$tmp/live-log-functions" 66666666-7777-8888-9999-aaaaaaaaaaaa post-start "$irq_proc"
+    : >"$irq_proc/softirqs"
+    reject bash "$tmp/irq-fixture" "$tmp/live-log-functions" "$fixture_boot" diagnostic "$irq_proc"
+    if rg -q '^COLD_BOOT_IRQ_SNAPSHOT_PASS' "$tmp/rejected"; then die 'empty counter capture admitted'; fi
     rm "$irq_proc/interrupts"
     reject bash "$tmp/irq-fixture" "$tmp/live-log-functions" "$fixture_boot" diagnostic "$irq_proc"
     if rg -q '^COLD_BOOT_IRQ_SNAPSHOT_PASS' "$tmp/rejected"; then die 'incomplete counter capture admitted'; fi
