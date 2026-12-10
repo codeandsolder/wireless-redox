@@ -6,6 +6,10 @@
 //! an independently identified firmware image and validated capture decoder.
 //! Neither source is an authorization to skip calibration or transmit.
 
+pub mod exchange;
+pub mod latency;
+pub mod retention;
+
 use core::num::NonZeroU64;
 
 use crate::{
@@ -241,26 +245,76 @@ impl<'a> Snapshot<'a> {
     }
 }
 
-// Order: RXDCO, Comb, current temperature, synopsis temperature, calibration
-// counts, switch site 1, switch site 2, PAPRD. Source descriptor exports are
-// indexed by the exact firmware image, not by a guessed universal ID.
-const STOCK_PD1: [u32; 8] = [7398, 7403, 7481, 7483, 7372, 9527, 9530, 7366];
-const STOCK_PD2: [u32; 8] = [7659, 7664, 7742, 7744, 7633, 9800, 9803, 7627];
-const WBE_PD1: [u32; 8] = [6864, 6870, 6955, 6957, 6834, 9349, 9352, 6828];
-const WBE_PD2: [u32; 8] = [7118, 7124, 7209, 7211, 7088, 9621, 9624, 7082];
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Site {
+    Rxdco,
+    Combined,
+    CurrentTemperature,
+    SynopsisTemperature,
+    Counts,
+    SwitchFirst,
+    SwitchSecond,
+    Paprd,
+    HalSwitch,
+    HalStages,
+    WalStages,
+    SaveHome,
+    SavePrimary20,
+    SaveS2w,
+    SaveScan,
+    DecisionChannel,
+    DecisionDtim,
+    DecisionScanFirst,
+    DecisionScanSecond,
+    FailureDtim,
+    FailureHome,
+    FailureAgileScan,
+    FailureScan,
+    Retention(retention::Site),
+}
 
-fn index(profile: Profile, identifier: Identifier) -> Result<usize, Error> {
+// Image-local IDs: stock IPQ5332, stock QCN6432, WBE IPQ5332,
+// WBE QCN6432. Embedded ordinals are never accepted as dictionary IDs.
+const SITES: [(Site, [u32; 4]); 23] = [
+    (Site::Rxdco, [7398, 7659, 6864, 7118]),
+    (Site::Combined, [7403, 7664, 6870, 7124]),
+    (Site::CurrentTemperature, [7481, 7742, 6955, 7209]),
+    (Site::SynopsisTemperature, [7483, 7744, 6957, 7211]),
+    (Site::Counts, [7372, 7633, 6834, 7088]),
+    (Site::SwitchFirst, [9527, 9800, 9349, 9621]),
+    (Site::SwitchSecond, [9530, 9803, 9352, 9624]),
+    (Site::Paprd, [7366, 7627, 6828, 7082]),
+    (Site::HalSwitch, [658, 660, 687, 690]),
+    (Site::HalStages, [659, 661, 688, 691]),
+    (Site::WalStages, [4538, 4745, 3748, 3951]),
+    (Site::SaveHome, [3463, 3671, 3291, 3495]),
+    (Site::SavePrimary20, [3465, 3673, 3293, 3497]),
+    (Site::SaveS2w, [3467, 3675, 3295, 3499]),
+    (Site::SaveScan, [3468, 3676, 3296, 3500]),
+    (Site::DecisionChannel, [7321, 7582, 6782, 7036]),
+    (Site::DecisionDtim, [7336, 7597, 6797, 7051]),
+    (Site::DecisionScanFirst, [7339, 7600, 6800, 7054]),
+    (Site::DecisionScanSecond, [7343, 7604, 6804, 7058]),
+    (Site::FailureDtim, [8478, 8742, 8100, 8357]),
+    (Site::FailureHome, [8481, 8745, 8104, 8361]),
+    (Site::FailureAgileScan, [8483, 8747, 8106, 8363]),
+    (Site::FailureScan, [8484, 8748, 8107, 8364]),
+];
+
+fn site(profile: Profile, identifier: Identifier) -> Result<Site, Error> {
     let id = profile
         .number(identifier)
         .map_err(|_| Error::UnknownIdentifier)?;
-    let ids = match (profile.chip(), profile.release()) {
-        (Chip::Ipq5332, Release::Stock) => STOCK_PD1,
-        (Chip::Qcn6432, Release::Stock) => STOCK_PD2,
-        (Chip::Ipq5332, Release::Wbe) => WBE_PD1,
-        (Chip::Qcn6432, Release::Wbe) => WBE_PD2,
+    let image = match (profile.chip(), profile.release()) {
+        (Chip::Ipq5332, Release::Stock) => 0,
+        (Chip::Qcn6432, Release::Stock) => 1,
+        (Chip::Ipq5332, Release::Wbe) => 2,
+        (Chip::Qcn6432, Release::Wbe) => 3,
     };
-    ids.iter()
-        .position(|candidate| *candidate == id)
+    SITES
+        .iter()
+        .find_map(|(site, ids)| (ids[image] == id).then_some(*site))
+        .or_else(|| retention::lookup(image, id).map(Site::Retention))
         .ok_or(Error::UnknownIdentifier)
 }
 
@@ -405,6 +459,198 @@ pub struct Paprd {
     pub current_time_raw: Option<u32>,
 }
 
+/// HAL switch summary, with original signed words. The duration unit and
+/// clock of this particular logging site are not inferred from other sites.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HalSwitch {
+    /// PHY channel-switch duration.
+    pub phy: i32,
+    /// Transmit reset duration.
+    pub transmit_reset: i32,
+    /// Total switch duration.
+    pub total: i32,
+    /// PHY page faults.
+    pub phy_page_faults: i32,
+    /// Total page faults.
+    pub total_page_faults: i32,
+}
+
+/// HAL channel-switch phase observations in the firmware's raw timebase.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HalStages {
+    /// Home-channel work.
+    pub home_channel: i32,
+    /// MAC work.
+    pub mac: i32,
+    /// HAL PHY clock reset.
+    pub phy_clock_reset: i32,
+    /// MAC MTU work.
+    pub mac_mtu: i32,
+    /// Apply-DSS mutex unlock.
+    pub dss_unlock: i32,
+}
+
+/// WAL channel-change phases in the firmware's raw timebase.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WalStages {
+    /// DPD/spectral abort.
+    pub dpd_abort_spectral: i32,
+    /// TX abort.
+    pub tx_abort: i32,
+    /// RX suspend.
+    pub rx_suspend: i32,
+    /// Power management pre-switch.
+    pub pm_pre: i32,
+    /// HAL channel switch.
+    pub hal_switch: i32,
+    /// Power management post-switch.
+    pub pm_post: i32,
+    /// RX resume.
+    pub rx_resume: i32,
+    /// TX resume.
+    pub tx_resume: i32,
+    /// DPD/spectral resume.
+    pub dpd_resume_spectral: i32,
+}
+
+/// Original firmware save path; the reported flags retain their raw meaning.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SavePath {
+    /// Home-channel save.
+    Home {
+        /// Combined IQ calibration flag.
+        combined_iq: Validity,
+    },
+    /// Primary-20 save.
+    Primary20,
+    /// S2W save (firmware name).
+    S2w {
+        /// Combined IQ calibration flag.
+        combined_iq: Validity,
+    },
+    /// Scan save.
+    Scan {
+        /// Current scan calibration success field.
+        calibration_success: Validity,
+    },
+}
+
+/// PHY RRI/RFA save observation. A saved slot alone is not a cache hit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Save {
+    /// Raw PHY identifier.
+    pub phy: i32,
+    /// Raw save/restore slot index.
+    pub index: i32,
+    /// Raw RRI save success field.
+    pub success: Validity,
+    /// RXDCO calibration flag, in the path-specific control object.
+    pub rxdco: Validity,
+    /// Original logging path and path-specific fields.
+    pub path: SavePath,
+}
+
+/// Distinct scan calibration decision sites, even when format strings match.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScanDecisionSite {
+    /// Earlier source line.
+    First,
+    /// Later source line.
+    Second,
+}
+
+/// Calibration control decisions, not actual completion or RF authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Decision {
+    /// Normal channel-switch calibration control.
+    Channel {
+        /// Overall calibration flag.
+        overall: Validity,
+        /// Combined IQ flag.
+        combined_iq: Validity,
+        /// RXDCO flag.
+        rxdco: Validity,
+        /// PDC flag.
+        pdc: Validity,
+        /// RX spur flag.
+        rx_spur: Validity,
+        /// WBE PDET flag; absent in stock diagnostic.
+        pdet: Option<Validity>,
+    },
+    /// DTIM primary-20 control.
+    Dtim {
+        /// DTIM RXDCO flag.
+        rxdco: Validity,
+    },
+    /// Scan calibration control.
+    Scan {
+        /// Original source site.
+        site: ScanDecisionSite,
+        /// Raw scan slot index.
+        index: i32,
+        /// Scan RXDCO flag.
+        rxdco: Validity,
+    },
+}
+
+/// Calibration decision with its original firmware calling context.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CalibrationDecision {
+    /// Raw PHY identifier.
+    pub phy: i32,
+    /// Raw firmware calling context.
+    pub calling_context: i32,
+    /// Path-specific flags.
+    pub decision: Decision,
+}
+
+/// Explicit firmware FCS failure site. No failure event is not success.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FcsFailure {
+    /// DTIM W2S fast calibration rejected.
+    Dtim {
+        /// Raw PHY identifier.
+        phy: i32,
+        /// RXDCO calibration flag.
+        rxdco: Validity,
+    },
+    /// Home fast channel-switch eligibility rejected.
+    Home {
+        /// Raw PHY identifier.
+        phy: i32,
+        /// TPC calibration flag.
+        tpc: Validity,
+        /// RXDCO calibration flag.
+        rxdco: Validity,
+        /// Combined IQ flag.
+        combined_iq: Validity,
+        /// INI reload flag.
+        reload_ini: Validity,
+        /// Home2 flag.
+        home2: Validity,
+    },
+    /// Agile scan eligibility rejected.
+    AgileScan {
+        /// Raw PHY identifier.
+        phy: i32,
+        /// Raw scan calibration flag.
+        scan: Validity,
+        /// Raw INI reload flag.
+        reload_ini: Validity,
+    },
+    /// Scan eligibility rejected.
+    Scan {
+        /// Raw PHY identifier.
+        phy: i32,
+        /// Raw scan calibration flag.
+        scan: Validity,
+        /// Raw TPC calibration flag.
+        tpc: Validity,
+        /// Raw INI reload flag.
+        reload_ini: Validity,
+    },
+}
+
 /// Typed projection of normalized target diagnostic arguments.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Diagnostic {
@@ -420,6 +666,20 @@ pub enum Diagnostic {
     Switch(EndToEnd),
     /// PAPRD/DPD state.
     Paprd(Paprd),
+    /// HAL switch summary.
+    HalSwitch(HalSwitch),
+    /// HAL switch phases.
+    HalStages(HalStages),
+    /// WAL switch phases.
+    WalStages(WalStages),
+    /// RRI/RFA save state.
+    Save(Save),
+    /// Calibration control flags.
+    Decision(CalibrationDecision),
+    /// Explicit FCS failure.
+    FcsFailure(FcsFailure),
+    /// Register retention and fast-switch eligibility observations.
+    Retention(retention::Diagnostic),
 }
 
 /// Independently established observation provenance, not inferred from a log.
@@ -469,86 +729,32 @@ impl Observation {
         if context.chip != profile.chip() {
             return Err(Error::WrongChip);
         }
-        let index = index(profile, identifier)?;
-        let diagnostic = match (index, words) {
-            (0, &[phy, chain, database, result, pins]) => Diagnostic::Rxdco(Rxdco {
-                phy: signed(phy),
-                chain: signed(chain),
-                database: signed(database),
-                result: Validity::decode(result),
-                pin_test_mask: pins,
-            }),
-            (1, &[table, chain, offset, combined, result, temperature]) => {
-                Diagnostic::Combined(Combined {
-                    table: signed(table),
-                    chain: signed(chain),
-                    chain_offset: signed(offset),
-                    reported_chain: signed(combined),
-                    result: Validity::decode(result),
-                    temperature_result: Validity::decode(temperature),
-                })
+        let site = site(profile, identifier)?;
+        let diagnostic = match site {
+            Site::Rxdco
+            | Site::Combined
+            | Site::CurrentTemperature
+            | Site::SynopsisTemperature
+            | Site::Counts
+            | Site::SwitchFirst
+            | Site::SwitchSecond
+            | Site::Paprd => decode_base(site, profile.release(), words)?,
+            Site::HalSwitch | Site::HalStages | Site::WalStages => decode_timing(site, words)?,
+            Site::SaveHome
+            | Site::SavePrimary20
+            | Site::SaveS2w
+            | Site::SaveScan
+            | Site::DecisionChannel
+            | Site::DecisionDtim
+            | Site::DecisionScanFirst
+            | Site::DecisionScanSecond
+            | Site::FailureDtim
+            | Site::FailureHome
+            | Site::FailureAgileScan
+            | Site::FailureScan => decode_control(site, profile.release(), words)?,
+            Site::Retention(site) => {
+                Diagnostic::Retention(retention::decode(site, profile.release(), words)?)
             }
-            (2, &[latest, saved, hysteresis]) => Diagnostic::Temperature(Temperature {
-                site: TemperatureSite::Current,
-                latest: signed(latest),
-                saved: signed(saved),
-                hysteresis_c: signed(hysteresis),
-            }),
-            (3, &[latest, entry, saved, hysteresis]) => Diagnostic::Temperature(Temperature {
-                site: TemperatureSite::Synopsis(signed(entry)),
-                latest: signed(latest),
-                saved: signed(saved),
-                hysteresis_c: signed(hysteresis),
-            }),
-            (4, &[profile, kind, triggered, failed, fcs, fcs_failed]) => {
-                Diagnostic::Counts(Counts {
-                    profile: signed(profile),
-                    calibration_type: signed(kind),
-                    triggered: signed(triggered),
-                    failed: signed(failed),
-                    fast_switch: signed(fcs),
-                    fast_switch_failed: signed(fcs_failed),
-                })
-            }
-            (5 | 6, &[vdev, duration, faults]) => Diagnostic::Switch(EndToEnd {
-                site: if index == 5 {
-                    SwitchSite::First
-                } else {
-                    SwitchSite::Second
-                },
-                vdev: signed(vdev),
-                duration_us: duration,
-                page_faults: signed(faults),
-            }),
-            (
-                7,
-                &[
-                    phy,
-                    home,
-                    channel,
-                    cal,
-                    timer,
-                    state,
-                    valid,
-                    status,
-                    ref tail @ ..,
-                ],
-            ) if (profile.release() == Release::Stock && tail.is_empty())
-                || (profile.release() == Release::Wbe && tail.len() == 1) =>
-            {
-                Diagnostic::Paprd(Paprd {
-                    phy: signed(phy),
-                    home: signed(home),
-                    channel: signed(channel),
-                    calibration_channel: signed(cal),
-                    timer_active: signed(timer),
-                    dpd_state: signed(state),
-                    valid: Validity::decode(valid),
-                    status: signed(status),
-                    current_time_raw: tail.first().copied(),
-                })
-            }
-            _ => return Err(Error::ArgumentCount),
         };
         Ok(Self {
             profile,
@@ -557,4 +763,238 @@ impl Observation {
             diagnostic,
         })
     }
+}
+
+fn decode_base(site: Site, release: Release, words: &[u32]) -> Result<Diagnostic, Error> {
+    Ok(match (site, words) {
+        (Site::Rxdco, &[phy, chain, database, result, pins]) => Diagnostic::Rxdco(Rxdco {
+            phy: signed(phy),
+            chain: signed(chain),
+            database: signed(database),
+            result: Validity::decode(result),
+            pin_test_mask: pins,
+        }),
+        (Site::Combined, &[table, chain, offset, combined, result, temperature]) => {
+            Diagnostic::Combined(Combined {
+                table: signed(table),
+                chain: signed(chain),
+                chain_offset: signed(offset),
+                reported_chain: signed(combined),
+                result: Validity::decode(result),
+                temperature_result: Validity::decode(temperature),
+            })
+        }
+        (Site::CurrentTemperature, &[latest, saved, hysteresis]) => {
+            Diagnostic::Temperature(Temperature {
+                site: TemperatureSite::Current,
+                latest: signed(latest),
+                saved: signed(saved),
+                hysteresis_c: signed(hysteresis),
+            })
+        }
+        (Site::SynopsisTemperature, &[latest, entry, saved, hysteresis]) => {
+            Diagnostic::Temperature(Temperature {
+                site: TemperatureSite::Synopsis(signed(entry)),
+                latest: signed(latest),
+                saved: signed(saved),
+                hysteresis_c: signed(hysteresis),
+            })
+        }
+        (Site::Counts, &[profile, kind, triggered, failed, fcs, fcs_failed]) => {
+            Diagnostic::Counts(Counts {
+                profile: signed(profile),
+                calibration_type: signed(kind),
+                triggered: signed(triggered),
+                failed: signed(failed),
+                fast_switch: signed(fcs),
+                fast_switch_failed: signed(fcs_failed),
+            })
+        }
+        (Site::SwitchFirst | Site::SwitchSecond, &[vdev, duration, faults]) => {
+            Diagnostic::Switch(EndToEnd {
+                site: if site == Site::SwitchFirst {
+                    SwitchSite::First
+                } else {
+                    SwitchSite::Second
+                },
+                vdev: signed(vdev),
+                duration_us: duration,
+                page_faults: signed(faults),
+            })
+        }
+        (
+            Site::Paprd,
+            &[
+                phy,
+                home,
+                channel,
+                cal,
+                timer,
+                state,
+                valid,
+                status,
+                ref tail @ ..,
+            ],
+        ) if (release == Release::Stock && tail.is_empty())
+            || (release == Release::Wbe && tail.len() == 1) =>
+        {
+            Diagnostic::Paprd(Paprd {
+                phy: signed(phy),
+                home: signed(home),
+                channel: signed(channel),
+                calibration_channel: signed(cal),
+                timer_active: signed(timer),
+                dpd_state: signed(state),
+                valid: Validity::decode(valid),
+                status: signed(status),
+                current_time_raw: tail.first().copied(),
+            })
+        }
+        _ => return Err(Error::ArgumentCount),
+    })
+}
+
+const fn decode_timing(site: Site, words: &[u32]) -> Result<Diagnostic, Error> {
+    Ok(match (site, words) {
+        (Site::HalSwitch, &[phy, tx, total, phy_pf, total_pf]) => {
+            Diagnostic::HalSwitch(HalSwitch {
+                phy: signed(phy),
+                transmit_reset: signed(tx),
+                total: signed(total),
+                phy_page_faults: signed(phy_pf),
+                total_page_faults: signed(total_pf),
+            })
+        }
+        (Site::HalStages, &[home, mac, clock, mtu, unlock]) => Diagnostic::HalStages(HalStages {
+            home_channel: signed(home),
+            mac: signed(mac),
+            phy_clock_reset: signed(clock),
+            mac_mtu: signed(mtu),
+            dss_unlock: signed(unlock),
+        }),
+        (
+            Site::WalStages,
+            &[
+                abort,
+                tx,
+                rx,
+                pre,
+                hal,
+                post,
+                rx_resume,
+                tx_resume,
+                dpd_resume,
+            ],
+        ) => Diagnostic::WalStages(WalStages {
+            dpd_abort_spectral: signed(abort),
+            tx_abort: signed(tx),
+            rx_suspend: signed(rx),
+            pm_pre: signed(pre),
+            hal_switch: signed(hal),
+            pm_post: signed(post),
+            rx_resume: signed(rx_resume),
+            tx_resume: signed(tx_resume),
+            dpd_resume_spectral: signed(dpd_resume),
+        }),
+        _ => return Err(Error::ArgumentCount),
+    })
+}
+
+fn decode_control(site: Site, release: Release, words: &[u32]) -> Result<Diagnostic, Error> {
+    Ok(match (site, words) {
+        (Site::SaveHome | Site::SaveS2w | Site::SaveScan, &[phy, slot, saved, rx, extra]) => {
+            Diagnostic::Save(Save {
+                phy: signed(phy),
+                index: signed(slot),
+                success: Validity::decode(saved),
+                rxdco: Validity::decode(rx),
+                path: match site {
+                    Site::SaveHome => SavePath::Home {
+                        combined_iq: Validity::decode(extra),
+                    },
+                    Site::SaveS2w => SavePath::S2w {
+                        combined_iq: Validity::decode(extra),
+                    },
+                    Site::SaveScan => SavePath::Scan {
+                        calibration_success: Validity::decode(extra),
+                    },
+                    _ => return Err(Error::ArgumentCount),
+                },
+            })
+        }
+        (Site::SavePrimary20, &[phy, slot, saved, rx]) => Diagnostic::Save(Save {
+            phy: signed(phy),
+            index: signed(slot),
+            success: Validity::decode(saved),
+            rxdco: Validity::decode(rx),
+            path: SavePath::Primary20,
+        }),
+        (Site::DecisionChannel, &[phy, calling, all, iq, rx, pdc, spur, ref tail @ ..])
+            if (release == Release::Stock && tail.is_empty())
+                || (release == Release::Wbe && tail.len() == 1) =>
+        {
+            Diagnostic::Decision(CalibrationDecision {
+                phy: signed(phy),
+                calling_context: signed(calling),
+                decision: Decision::Channel {
+                    overall: Validity::decode(all),
+                    combined_iq: Validity::decode(iq),
+                    rxdco: Validity::decode(rx),
+                    pdc: Validity::decode(pdc),
+                    rx_spur: Validity::decode(spur),
+                    pdet: tail.first().copied().map(Validity::decode),
+                },
+            })
+        }
+        (Site::DecisionDtim, &[phy, calling, rx]) => Diagnostic::Decision(CalibrationDecision {
+            phy: signed(phy),
+            calling_context: signed(calling),
+            decision: Decision::Dtim {
+                rxdco: Validity::decode(rx),
+            },
+        }),
+        (Site::DecisionScanFirst | Site::DecisionScanSecond, &[phy, calling, slot, rx]) => {
+            Diagnostic::Decision(CalibrationDecision {
+                phy: signed(phy),
+                calling_context: signed(calling),
+                decision: Decision::Scan {
+                    site: if site == Site::DecisionScanFirst {
+                        ScanDecisionSite::First
+                    } else {
+                        ScanDecisionSite::Second
+                    },
+                    index: signed(slot),
+                    rxdco: Validity::decode(rx),
+                },
+            })
+        }
+        (Site::FailureDtim, &[phy, rx]) => Diagnostic::FcsFailure(FcsFailure::Dtim {
+            phy: signed(phy),
+            rxdco: Validity::decode(rx),
+        }),
+        (Site::FailureHome, &[phy, tpc, rx, iq, ini, home]) => {
+            Diagnostic::FcsFailure(FcsFailure::Home {
+                phy: signed(phy),
+                tpc: Validity::decode(tpc),
+                rxdco: Validity::decode(rx),
+                combined_iq: Validity::decode(iq),
+                reload_ini: Validity::decode(ini),
+                home2: Validity::decode(home),
+            })
+        }
+        (Site::FailureAgileScan, &[phy, scan, ini]) => {
+            Diagnostic::FcsFailure(FcsFailure::AgileScan {
+                phy: signed(phy),
+                scan: Validity::decode(scan),
+                reload_ini: Validity::decode(ini),
+            })
+        }
+        (Site::FailureScan, &[phy, scan, tpc, ini]) => Diagnostic::FcsFailure(FcsFailure::Scan {
+            phy: signed(phy),
+            scan: Validity::decode(scan),
+            tpc: Validity::decode(tpc),
+            reload_ini: Validity::decode(ini),
+        }),
+        _ => return Err(Error::ArgumentCount),
+    })
 }
