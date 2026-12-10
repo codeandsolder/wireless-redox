@@ -144,3 +144,11 @@ static POWERED_STOPS: fn(&pre_off::Pair<'_, Protocol>) -> Result<pre_off::Powere
 #[used]
 static POWERED_HALT: fn(&mut pre_off::PoweredStops, &pre_off::Pair<'_, Protocol>) -> Result =
     pre_off::PoweredStops::halt;
+
+// Code-generate the actual joined host REO command/status retirement
+// separately from the independently qualified physical fence.
+#[used]
+static REO_CACHE: fn(
+    &mut pre_off::Owner,
+    &pre_off::Pair<'_, Protocol>,
+) -> Result<[wireless_ath12k::reo::CacheFlush; 2]> = pre_off::Owner::flush_reo;

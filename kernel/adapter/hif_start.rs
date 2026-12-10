@@ -1502,6 +1502,33 @@ impl<P: htc::Protocol> Owner<P> {
         Ok(())
     }
 
+    /// Take one bounded retirement pass on the original initialized
+    /// REO command/status rings after all normal HIF producers join.
+    /// No normal runtime handle or upper callback is returned.
+    #[inline(never)]
+    pub(crate) fn cache_retirement_step(
+        &self,
+        deadline_ns: u64,
+    ) -> Result<wireless_ath12k::reo::CacheProgress> {
+        let radio = {
+            let state = self.0.state.lock();
+            if !state.closed || !state.joined || state.drained || state.released {
+                return Err(EBUSY);
+            }
+            state
+                .datapath
+                .as_ref()
+                .and_then(|dp| dp.runtime.as_ref())
+                .and_then(|runtime| runtime.installed_radio())
+                .cloned()
+                .ok_or(ENODEV)?
+        };
+        if radio.boot() != self.boot() {
+            return Err(EINVAL);
+        }
+        radio.cache_retirement_step(deadline_ns)
+    }
+
     /// Transfer the single retained stop plan derived from the exact
     /// initialized UMAC inventory, including initialization that completed
     /// before runtime/cursor binding. Only the joined recovery owner may

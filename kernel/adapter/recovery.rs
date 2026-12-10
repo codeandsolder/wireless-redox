@@ -140,6 +140,19 @@ impl<P: htc::Protocol> JoinedMember<'_, P> {
         self.service.diagnostic(origin, command)
     }
 
+    /// Advance the original joined REO cache command under the caller's
+    /// powered epoch lock. No normal producer is reopened.
+    pub(crate) fn cache_retirement_step(
+        &self,
+        deadline_ns: u64,
+    ) -> Result<wireless_ath12k::reo::CacheProgress> {
+        let hif = self.hif.ok_or(ENODEV)?;
+        if hif.boot() != self.boot() || !hif.uses_resources(self.resources) {
+            return Err(EINVAL);
+        }
+        hif.cache_retirement_step(deadline_ns)
+    }
+
     /// Transfer the original initialized host-ring stop plan once.
     /// Partial setup without an initialized witness cannot use this
     /// stage as evidence of absent DMA. The backend retains the plan

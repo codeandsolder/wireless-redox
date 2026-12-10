@@ -741,6 +741,21 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
         action(tx.as_mut().ok_or(EINVAL)?)
     }
 
+    /// Exclusive original command/status lane after every ordinary
+    /// producer has drained. The HIF recovery owner additionally proves
+    /// NAPI and callback join and holds the original powered epoch.
+    #[inline(never)]
+    pub(super) fn cache_retirement_step(&self, deadline_ns: u64) -> Result<reo::CacheProgress> {
+        if !self.admission.drained() || !self.pools.admission.drained() {
+            return Err(EBUSY);
+        }
+        with(&self.common, |common| {
+            with(&self.command, |command| {
+                command.cache_retirement_step(&mut common.status, deadline_ns)
+            })
+        })
+    }
+
     /// Run control publication against the original REO command owner.
     pub(crate) fn command<R>(&self, action: impl FnOnce(&mut Command) -> Result<R>) -> Result<R> {
         let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;

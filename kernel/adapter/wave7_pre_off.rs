@@ -143,6 +143,22 @@ impl<'a, P: htc::Protocol> Pair<'a, P> {
         fence::observe_group_peer_admission(self.resources(), self.firmware(), family)
     }
 
+    /// Bounded host-ring access under both original powered locks.
+    /// Waiting for DMA status must occur outside those locks.
+    fn cache_retirement_step(
+        &self,
+        member: usize,
+        deadline_ns: u64,
+    ) -> Result<wireless_ath12k::reo::CacheProgress> {
+        let [first, second] = self.firmware();
+        first.with_powered_group(second, || {
+            self.members
+                .get(member)
+                .ok_or(EINVAL)?
+                .cache_retirement_step(deadline_ns)
+        })
+    }
+
     fn off(&self, member: usize, origin: Identity) -> Result<Off> {
         self.powered()?;
         let StopOutcome::Off(off) = self.members.get(member).ok_or(EINVAL)?.stop_wlan()? else {
@@ -168,6 +184,8 @@ pub(crate) struct Owner {
     prefetch: Option<tqm::HeldPair>,
     rx: Option<KBox<Session>>,
     tx: Option<KBox<Session>>,
+    cache_deadline: Option<u64>,
+    cache_flush: [Option<wireless_ath12k::reo::CacheFlush>; 2],
     off_started: bool,
     off: [Option<Off>; 2],
 }
@@ -182,6 +200,8 @@ impl Owner {
             prefetch: None,
             rx: None,
             tx: None,
+            cache_deadline: None,
+            cache_flush: [None, None],
             off_started: false,
             off: [None, None],
         })
@@ -308,6 +328,61 @@ impl Owner {
             .map_err(|_| EBUSY)
     }
 
+    #[inline(never)]
+    fn hold_peers<P: htc::Protocol>(&mut self, pair: &Pair<'_, P>) -> Result {
+        self.hold_prefetch(pair)?;
+        Self::close_family(&mut self.rx, self.origins, pair, PeerMlo::RxDmaReo)?;
+        Self::close_family(&mut self.tx, self.origins, pair, PeerMlo::Tqm)?;
+        Self::close_family(&mut self.rx, self.origins, pair, PeerMlo::RxDmaReo)?;
+        self.host_held(pair)
+    }
+
+    /// Drive the status-bearing entire-cache operation before OFF and
+    /// before host source-ring stops. This is separate from the current
+    /// qualified local stop sequence: command success alone does not
+    /// establish an aggregate cache/idle barrier.
+    #[inline(never)]
+    pub(crate) fn flush_reo<P: htc::Protocol>(
+        &mut self,
+        pair: &Pair<'_, P>,
+    ) -> Result<[wireless_ath12k::reo::CacheFlush; 2]> {
+        use kernel::time::{ClockSource, Delta, Monotonic, delay};
+        use wireless_ath12k::reo::CacheProgress;
+        self.matches(pair)?;
+        if self.off_started {
+            return Err(EBUSY);
+        }
+        self.hold_peers(pair)?;
+        let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)?;
+        // Match the existing five-second REO queue command deadline.
+        // Retain one absolute group deadline across all retries.
+        let deadline = *self
+            .cache_deadline
+            .get_or_insert(now.saturating_add(5_000_000_000));
+        loop {
+            for member in 0..2 {
+                if self.cache_flush[member].is_some() {
+                    continue;
+                }
+                if let CacheProgress::Complete(receipt) =
+                    pair.cache_retirement_step(member, deadline)?
+                {
+                    if receipt.boot() != self.origins[member].boot {
+                        return Err(EINVAL);
+                    }
+                    self.cache_flush[member] = Some(receipt);
+                }
+            }
+            if let [Some(first), Some(second)] = self.cache_flush {
+                self.hold_peers(pair)?;
+                return Ok([first, second]);
+            }
+            // Normal NAPI is joined and IRQs are masked. Only this
+            // original recovery owner polls the destination ring.
+            delay::fsleep(Delta::from_millis(1));
+        }
+    }
+
     /// Hold both originally qualified peer families, then obtain the
     /// original paired WLAN OFF acknowledgements. Success does not
     /// establish local idle or interconnect isolation.
@@ -315,13 +390,11 @@ impl Owner {
     pub(crate) fn stop<P: htc::Protocol>(&mut self, pair: &Pair<'_, P>) -> Result<[Off; 2]> {
         self.matches(pair)?;
         if !self.off_started {
-            self.hold_prefetch(pair)?;
-            Self::close_family(&mut self.rx, self.origins, pair, PeerMlo::RxDmaReo)?;
-            Self::close_family(&mut self.tx, self.origins, pair, PeerMlo::Tqm)?;
-            // Recheck the first family after the last operation on the
-            // second, while its original RXDMA producer is still visible.
-            Self::close_family(&mut self.rx, self.origins, pair, PeerMlo::RxDmaReo)?;
-            self.host_held(pair)?;
+            // Do not bypass an attempted but incomplete cache command.
+            if self.cache_deadline.is_some() && self.cache_flush.iter().any(Option::is_none) {
+                return Err(EBUSY);
+            }
+            self.hold_peers(pair)?;
             self.off_started = true;
         }
         for (member, origin) in self.origins.into_iter().enumerate() {

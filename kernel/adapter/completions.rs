@@ -415,6 +415,34 @@ impl Command {
         }
     }
 
+    /// Advance one bounded process-context retirement pass through the
+    /// original command and status ring. The caller has joined ordinary
+    /// producers and holds the original powered epoch. No upper callback
+    /// runs here and no old queue mapping is released.
+    #[inline(never)]
+    pub(crate) fn cache_retirement_step(
+        &mut self,
+        status: &mut Status,
+        deadline_ns: u64,
+    ) -> Result<reo::CacheProgress> {
+        let boot = self.boot;
+        let ring = self.ring()?;
+        ring.begin_cache_retirement(deadline_ns)
+            .map_err(cache_error)?;
+        let progress = ring
+            .cache_retirement_progress(cache_now())
+            .map_err(cache_error)?;
+        if matches!(progress, reo::CacheProgress::Complete(_)) {
+            return Ok(progress);
+        }
+        status.poll_cache(boot, ring)?;
+        ring.advance_cache_retirement(cache_now(), |io, slot, bytes| io.write(slot, 0, bytes))
+            .map_err(|reason| match reason {
+                reo::DescriptorError::Wire(reo_wire::Error::Status(error)) => cache_error(error),
+                reo::DescriptorError::Write(_) | reo::DescriptorError::Wire(_) => EIO,
+            })
+    }
+
     pub(crate) fn ring(&mut self) -> Result<&mut CommandRing> {
         self.ring.as_mut().ok_or(EINVAL)
     }
@@ -447,6 +475,20 @@ impl Command {
             return Err(EBUSY);
         }
         ce::release_slots(core::slice::from_mut(&mut self.retired), proof)
+    }
+}
+
+fn cache_now() -> u64 {
+    use kernel::time::{ClockSource, Monotonic};
+    u64::try_from(Monotonic::ktime_get()).unwrap_or_default()
+}
+
+fn cache_error(reason: reo::Error) -> Error {
+    pr_warn!("Wave7 original REO cache retirement failed: {:?}\n", reason);
+    if reason == reo::Error::RetirementTimeout {
+        ETIMEDOUT
+    } else {
+        EIO
     }
 }
 
@@ -536,6 +578,48 @@ impl Status {
             more: poll.remaining() != 0,
             fault,
         })
+    }
+
+    /// Read and correlate the original finite status snapshot without
+    /// delivering normal queue callbacks after the producer join.
+    #[inline(never)]
+    fn poll_cache(&mut self, boot: BootIdentity, ring: &mut CommandRing) -> Result {
+        let worker = self.worker.as_mut().ok_or(EINVAL)?;
+        if worker.boot() != boot || worker.role() != Role::ReoStatus {
+            return Err(EINVAL);
+        }
+        let mut poll = worker.snapshot().map_err(|_| EIO)?;
+        while poll.remaining() != 0 {
+            let report = poll.status(self.scratch.as_mut_slice()).map_err(|_| EIO)?;
+            let mut failure = None;
+            // Drain the entire copied scratch batch even on malformed
+            // status. The original owner remains retained in the ring.
+            for status in self
+                .scratch
+                .as_mut_slice()
+                .iter_mut()
+                .filter_map(Option::take)
+            {
+                if failure.is_some() {
+                    continue;
+                }
+                let result = match status {
+                    Ok(status) => ring.cache_retirement_status(boot, status, cache_now()),
+                    Err(reo_wire::Error::Status(reason)) => ring.fault_cache_retirement(reason),
+                    Err(_) => ring.fault_cache_retirement(reo::Error::TruncatedStatus),
+                };
+                if let Err(reason) = result {
+                    failure = Some(reason);
+                }
+            }
+            if let Some(reason) = failure {
+                return Err(cache_error(reason));
+            }
+            if report.fault.is_some() || report.copied == 0 {
+                return Err(EIO);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
