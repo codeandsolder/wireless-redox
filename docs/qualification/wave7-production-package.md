@@ -1085,3 +1085,60 @@ built-in provider dependency package, not an additional module.
 Receipts: provider-apk.log, provider-apk-closure.json, *.adb,
 provider-direct-package.log. These are provider packages, not the
 unavailable wireless-redox production APK or a complete firmware image.
+
+### Production userspace and DTB qualification (2026-12-10)
+
+Same clean OpenWrt revision cb3b8c0a7203d2c94e7061fc585a2fb0a483ef74,
+production kernel and build key as above. Actual package subdirectory
+recipes produced wireless-regdb 2026.09.03-r2, wireless-dfs-store
+20261208~78c2679-r1, wpad-basic-mbedtls and hostapd-common
+2026.08.07~831364bf-r10, and iw 6.17-r1. The published DFS source pin
+remains 78c26792cda21d457e99de43376c86d727066c6f; repin only together
+with the actual published driver.
+
+Both regdb and DFS APKs pass signature verification, isolated actual
+installation and two independent clean byte-identical rebuilds each.
+The regdb CMS verifies against the actual kernel anchors (sforshee/wens);
+the ARM64 DFS daemon runs under QEMU with its actual musl interpreter,
+preserving two journals across package removal and reinstallation and
+resetting only the requested journal. APK SHA-256:
+- regdb: 2958858364eb1a257368035ec67fe422ade8f8af98faf678446c8d568d798e3a
+- DFS: 9aedd59ca03a3c7e28dedfb7f3bde8f580bb7f0bfba526b8334c4fd37066ed89
+- wpad: 2ee53d413a3482cd81d4ffa49b997e9c287aab567fe97cdb062a5566a70acc0b
+- common: 7059f9acc1f387194bea32906d2f8af3b6fce776bf40bcc7b73e2e1c2beb3d51
+- iw: 7be07452b91daf80c74c44aebc675481fb85fa9ddf7c1bc36e3cc4bba4a00d76
+
+The standalone gate can be run before the actual driver becomes available:
+
+    scripts/target-kbuild-qualification.sh wave7-userspace OPENWRT KERNEL WPAD_APK COMMON_APK SCRATCH
+
+It uses the production profile/crypto/frame/signed-regdb predicates,
+authenticates the build key and all 19 installed solver-selected packages
+from the actual offline repository, resolves the target dynamic loader,
+runs hostapd and wpa_supplicant 2.12 and verifies 11ac/11ax/11be/SAE in both
+applets, then executes iw 6.17. The positive run passed; corrupted wpad
+and swapped valid signed APK inputs were rejected. ShellCheck and shell
+syntax passed. The final image gate additionally compares authenticated
+wpad applet scripts, init script, iw and resolved library bytes with the
+extracted image; that final path requires the actual native image.
+
+Actual OpenWrt image Makefile compiled all four 5/6 GHz NAND/RAM device
+trees, and the native RF and boot-mode validators accepted each pair.
+5 GHz remains the retained resolved build profile; the 6 GHz variant
+used the explicit image recipe override, not a second complete image.
+Hashes (NAND then RAM):
+- 5 GHz: ea9466820067177c2442e4924874b25996a8fa490705e5abfad26214fc526c32
+  0711cee046a85d46c060bfcc2f257fcefe4d99aac007cda309e155823fa99243
+- 6 GHz: 8c61958ee56c064deec60f377bcf29d44818befa5d24cc92a82ac6afbc36226c
+  43bbbc7ee81a0dc26365a368a18bdb3338b01da3385cdc95b235db76f9995526
+
+The original config, kernel config, Module.symvers and libkernel metadata
+hashes remain unchanged. The initial combined userspace build timed out
+at 600 seconds; resuming the ordinary package recipe completed it using
+managed sccache. Receipts under wr-package-20261210-0856:
+regdb-verify.log, regdb-rebuild.log, dfs-apk-lifecycle.log,
+dfs-rebuild.log, userspace-preflight.log, userspace-{corrupt,swapped}-apk.log,
+dtb-qualification.log, and the real build logs. These are prerequisite
+qualifications, not a final driver/image or physical test. #354 remains
+the concrete platform-fence dependency. The coordinator rejected a
+premature claim on blocked smoke task #362; do not bypass the scheduler.
