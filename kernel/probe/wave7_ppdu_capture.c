@@ -21,11 +21,14 @@ enum {
 	CAPTURE_BYTES = 4 * 1024 * 1024,
 	MAX_MESSAGE_BYTES = 16 + 65535,
 	PPDU_MESSAGE = 0x1d,
+	/* Exact deployed ath12k.ko, SHA256 recorded in qualification. */
+	ABI_PROBE = 0x4b0d8,
+	ABI_REMOVE = 0x4be08,
+	ABI_HTT_ENTRY = 0x3c890,
+	ABI_FTRACE_INSN = 4,
 };
 
 struct ath12k_base;
-extern void ath12k_dp_htt_htc_t2h_msg_handler(struct ath12k_base *,
-					      struct sk_buff *);
 
 struct member {
 	const char *name;
@@ -55,6 +58,12 @@ struct record_header {
 	__le32 bytes;
 };
 
+/* The deployed handler loads skb->data at +0xc8 and the linear
+ * length from len/data_len at +0x70/+0x74. Match the exact kernel.
+ */
+static_assert(offsetof(struct sk_buff, data) == 0xc8);
+static_assert(offsetof(struct sk_buff, len) == 0x70);
+static_assert(offsetof(struct sk_buff, data_len) == 0x74);
 static_assert(sizeof(struct capture_header) == 48);
 static_assert(sizeof(struct record_header) == 16);
 
@@ -62,7 +71,7 @@ static DEFINE_RAW_SPINLOCK(capture_lock);
 static DEFINE_MUTEX(freeze_lock);
 static struct ftrace_ops trace_ops;
 static struct dentry *capture_dir;
-static typeof(&ath12k_dp_htt_htc_t2h_msg_handler) handler;
+static unsigned long stock_text;
 static struct module *stock_owner;
 static u8 *capture;
 static size_t used = sizeof(struct capture_header);
@@ -77,6 +86,8 @@ static bool original_binding(const struct member *m)
 
 static int bind_member(struct member *m)
 {
+	struct platform_driver *driver;
+	unsigned long base;
 	int ret = -ENODEV;
 
 	m->dev = bus_find_device_by_name(&platform_bus_type, NULL, m->name);
@@ -89,6 +100,13 @@ static int bind_member(struct member *m)
 	    !m->dev->driver->owner ||
 	    strcmp(module_name(m->dev->driver->owner), "ath12k"))
 		goto unlock;
+	driver = to_platform_driver(m->dev->driver);
+	if (!driver->probe || !driver->remove)
+		goto unlock;
+	base = (unsigned long)driver->probe - ABI_PROBE;
+	if ((unsigned long)driver->remove != base + ABI_REMOVE ||
+	    (stock_text && stock_text != base))
+		goto unlock;
 	if (!stock_owner) {
 		if (!try_module_get(m->dev->driver->owner))
 			goto unlock;
@@ -96,6 +114,7 @@ static int bind_member(struct member *m)
 	}
 	if (m->dev->driver->owner != stock_owner)
 		goto unlock;
+	stock_text = base;
 	m->driver = m->dev->driver;
 	m->ab = dev_get_drvdata(m->dev);
 	if (m->ab)
@@ -115,7 +134,7 @@ static void notrace observe(unsigned long ip, unsigned long parent_ip,
 	unsigned int i, len;
 	u8 message;
 
-	if (!regs)
+	if (!regs || ip != stock_text + ABI_HTT_ENTRY + ABI_FTRACE_INSN)
 		goto unclassifiable;
 	ab = (void *)ftrace_regs_get_argument(regs, 0);
 	skb = (void *)ftrace_regs_get_argument(regs, 1);
@@ -220,8 +239,6 @@ static void release_capture(void)
 	if (registered)
 		unregister_ftrace_function(&trace_ops);
 	ftrace_free_filter(&trace_ops);
-	if (handler)
-		symbol_put(ath12k_dp_htt_htc_t2h_msg_handler);
 	if (stock_owner)
 		module_put(stock_owner);
 	for (i = 0; i < ARRAY_SIZE(members); i++)
@@ -248,11 +265,6 @@ static int __init capture_init(void)
 		ret = -EINVAL;
 		goto fail;
 	}
-	handler = symbol_get(ath12k_dp_htt_htc_t2h_msg_handler);
-	if (!handler) {
-		ret = -ENODEV;
-		goto fail;
-	}
 	capture = kvzalloc(CAPTURE_BYTES, GFP_KERNEL);
 	if (!capture) {
 		ret = -ENOMEM;
@@ -260,10 +272,11 @@ static int __init capture_init(void)
 	}
 	trace_ops.func = observe;
 	trace_ops.flags = FTRACE_OPS_FL_SAVE_ARGS | FTRACE_OPS_FL_RECURSION;
-	/* On the exact archived ARM64 stock kernel, the ftrace call is
-	 * the second instruction of the exported function (BTI prefix).
+	/* Actual stock ELF has two entry NOPs and the live ftrace address
+	 * is the second instruction. Both driver callbacks and the loaded
+	 * stock module digest must match the independent admission receipt.
 	 */
-	ip = (unsigned long)handler + 4;
+	ip = stock_text + ABI_HTT_ENTRY + ABI_FTRACE_INSN;
 	ret = ftrace_set_filter_ips(&trace_ops, &ip, 1, 0, 1);
 	if (ret)
 		goto fail;

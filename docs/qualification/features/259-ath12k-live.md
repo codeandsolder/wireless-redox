@@ -32,7 +32,7 @@ preflight is reusable; do not treat vermagic alone as an ABI proof.
 
 `kernel/probe/wave7_ppdu_capture.c` is a standalone diagnostic observer,
 not a native production dependency. It pins the original stock ath12k
-module and both original platform device bindings, filters the exported
+module and both original platform device bindings, filters the exact stock
 HTT callback through ftrace SAVE_ARGS, then copies only complete message
 0x1d skbs with skb_copy_bits. No firmware command, MMIO write, skb
 ownership transfer or original completion-path change. It identifies
@@ -68,6 +68,55 @@ Use campaign pinned nightly/managed cache, not a local fallback.
 The example returns failure for loss, empty captures or firmware decode
 errors while printing the original report metadata and TLV shapes.
 
+## Exact deployed stock entry correction (12:40 Warsaw)
+
+Initial ARM64 observer compiled and modpost passed against stock
+Module.symvers deb03395fd135a8bc0327ab85b73c9c7886a3a33fcb9fcaed51ac5530a20814b.
+The target config intentionally strips MODULE_DESCRIPTION; no unresolved
+imports or module dependencies. Candidate 956611a26143431cc3e39c44ffe1b8cc4894cb7ee2a28b3a632c22aa6308f938
+passed generic #354 FIT/ABI/export preflight after retry from the scoped
+worktree (the first invocation from the home directory failed managed
+sccache scratch-path admission). **This candidate is obsolete and was
+never inserted.**
+
+The actual router core ELF hash exactly matches the expected stock.
+Unlike the archived source, the file has a local, non-exported HTT
+handler; the runtime kallsyms reports it as T but there is no corresponding
+export table entry. Linux 6.18 __symbol_get only admits GPL-only exports,
+so the initial symbol_get design cannot work. Exact ELF and live
+observations during boot b916552d-0815-4b7b-b39b-0a49020f2117:
+
+| Symbol | ELF offset | Live address |
+| --- | --- | --- |
+| ath12k module text | 0 | ffffffc0796e1ec0 |
+| ath12k_ahb_probe | 0x4b0d8 | ffffffc07972cf98 |
+| ath12k_ahb_remove | 0x4be08 | ffffffc07972dcc8 |
+| ath12k_dp_htt_htc_t2h_msg_handler | 0x3c890 | ffffffc07971e750 |
+| actual ftrace instruction | 0x3c894 | ffffffc07971e754 |
+
+The first two entry instructions are NOPs (not BTI); original handler
+loads skb data at +0xc8 and linear length via len/data_len at
++0x70/+0x74, with PPDU dispatch explicitly comparing type 0x1d.
+Compile-time skb offset checks and exact original driver probe/remove
+pair now constrain the observer. The independent physical preflight
+also verifies module hash, original symbols and exact ftrace instruction.
+No use of symbol_get or arbitrary caller-supplied address.
+
+The new host/remote harness binds the generic exact-stock ABI receipt
+to candidate digest, actual boot, wired route, stock ELF hash, live
+symbols and ftrace site. It inserts only the temporary observer, freezes
+the capture, unloads it on exit and compares original boot, module hash,
+both stock driver bindings, committed configuration and AP info. A
+short bounded interval minimizes diagnostic overhead; an empty or
+lossy capture is not accepted as producer qualification. ShellCheck
+passed for both scripts. The second read-only lease was released while
+rebuilding; no observer has yet been inserted.
+
+Physical receipts on Asus:
+`/home/jan/build/wireless-redox/quality/physical-qualification-20261206/wave7-ppdu-259-20261210`.
+The original candidate must not be used; rerun preflight for the corrected
+artifact and the actual current boot.
+
 ## Validation and next steps
 
 Pinned nightly 2026-12-03, managed sccache: eight existing PPDU tests
@@ -76,10 +125,9 @@ integration test and example passed. Tests include every truncation
 of a complete capture, distinct physical sources with identical PPDU
 numbers, malformed source/message/time/size, preserved original suffix,
 explicit loss metadata and independent firmware decode rejection.
-The stock ARM64 module build was started against the archived exact
+The corrected stock ARM64 module build was started against the archived
 stock kernel tree on Acer using managed sccache; physical capture and
-actual producer layout remain unqualified. Wave7 is reserved by the
-critical #354 DMA fence worker at this checkpoint.
+actual producer layout remain unqualified.
 
 Next: finish exact stock module compile/modpost and preflight, capture
 under a fresh Wave7 lease with original bindings and wired management,
