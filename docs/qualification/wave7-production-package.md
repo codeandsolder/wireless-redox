@@ -1617,3 +1617,47 @@ the evidence directory. No final APK, root or FIT success inferred
 from the prelink; no hardware exposed. Normal production six ABI
 hashes still pass. No compiler cache bypass, production source
 repin, warm reset, or unqualified DMA fence.
+
+### Complete real diagnostic root (15:35 Warsaw)
+
+Post-kernel job_9797a387e08c succeeded. The real normal diagnostic
+kernel and all kernel-dependent APKs were rebuilt, including external
+gpio-button-hotplug and actual native Kbuild module. The exact
+129/129 selected packages were installed by OpenWrt package/install.
+All 129 signed APK identities, every exact kernel ABI dependency and
+all 63 installed kernel module/table files match authenticated
+package payloads. Complete diagnostic root native/firmware and
+crypto, dynamic QRTR/MHI/CMAC, regdb checks pass; 156 Linux ELF,
+21 firmware ELF fragments, 56 dynamic executables, no loader failures.
+
+Actual native APK SHA256
+184d3df12c15eeb7148e0240b75193b0c2163f8ea7bbca79f67c50abb876f0c3.
+Installed module SHA256
+c5796b175a84b9e506b62ec60f262acf1bf315136d709dadbf51249b04291e0f,
+build ID e15fe73e441d16c03f895db128f8098ef0c30bc7, exact note SHA256
+a0606a37e11d4e8d7c78bb40ef27636369025277ff119cff6971f2aceaa74918.
+Original linked module SHA256
+8f20716850bb3222b09927abb5e249ac50026d94945eb0d3b37cb4107adc02dd.
+Installed module retains the original note; vermagic
+6.18.64 SMP aarch64 lacks mod_unload. Actual dedicated native
+Kbuild identity test passes. Diagnostic modinfo has no OF aliases;
+#355 notified about production gate requirements, diagnostic explicit
+load is unaffected. Actual native module 326 resolved imports,
+159 GPL-only imports, no namespace violations.
+
+The real linked diagnostic normal ELF and flat image pass full
+symbol/namespace/license closure: 10189 built-in exports match
+Module.symvers; all 61 installed ARM64 modules, 3081 imports and
+411 module exports verified. ELF SHA256
+d8853a59d41a4245217c48a8e89e954f063f8f7c25ea2fcc7ecf7d3999537f6c;
+flat SHA256 4d069cabfd031fb3aac53f4a3a3b80d3522f05bc1a808f26f4ba7991a09745b1.
+This normal flat kernel is not a bootable diagnostic FIT receipt.
+The actual RAM-only image build is in the initramfs phase under
+job_277267a81bb4; full linked RAM closure, exact root/config and FIT
+layout remain required before #404 handoff. No physical exposure.
+#355 comment 7589353940 and #404 comment 7589354760 record actual
+module/root receipts. Evidence: actual-native-module.sha256,
+actual-native-module.note, diagnostic-normal-closure.json,
+diagnostic-normal-linked.sha256, diagnostic-userspace-closure.json,
+installed-identities, kernel-payload.expected, and package logs in
+the same admission directory.
