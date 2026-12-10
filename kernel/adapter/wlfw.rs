@@ -94,6 +94,8 @@ pub(crate) trait Control: Send + 'static {
         image: Option<&wireless_ath12k::diagnostic_catalog::LoadedImage>,
     ) -> Result<bool>;
     /// Upper runtime deadline in absolute host monotonic nanoseconds.
+    /// May retire an expired host-only observation even during runtime pause;
+    /// must never acquire HIF or publish firmware work.
     fn runtime_deadline_ns(&self) -> Option<u64>;
     /// Explicit RX decapsulation policy; independent of factory-test metadata.
     fn decap(&self) -> wireless_ath12k::wmi_init::Decap;

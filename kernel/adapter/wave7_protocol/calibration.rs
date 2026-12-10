@@ -94,11 +94,24 @@ impl State {
         })
     }
 
-    pub(super) fn deadline(&self) -> Option<u64> {
-        match self {
-            Self::Await { expires_ns, .. } => Some(*expires_ns),
-            _ => None,
+    pub(super) fn deadline(&mut self) -> Option<u64> {
+        let Self::Await {
+            ticket,
+            context,
+            expires_ns,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        // This is a host-local published exchange, not a live mapping.
+        // Expire even if the group runtime is temporarily paused.
+        if Self::timestamp(context.radio.boot).is_ok_and(|stamp| stamp.ticks < *expires_ns) {
+            return Some(*expires_ns);
         }
+        pr_warn!("Wave7 calibration response timeout: {:?}\n", ticket);
+        *self = Self::Done;
+        None
     }
 
     fn cancel(
