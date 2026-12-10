@@ -988,3 +988,13 @@ candidate merges cleanly with that main. The #249 exact full stack
 audit reports 2781 functions, maximum 2032/2048 bytes.
 No Wave7 operation: the critical #404 owner has its active and held
 hardware lease. Do not equate implementation publication with #410.
+
+Exact target rebuild at 2f4f5dec on main 9f396afc with published
+bounded RX split: all five AArch64 objects pass the 2048-byte stack
+gate. IEEE80211 69 frames/max544 B, cfg80211 225/max1456 B,
+mac80211 452/max1744 B, ath12k 861/max1952 B, adapter
+1299/max2032 B (2906 total). Actual kernel stack audit succeeded
+(job_bee6cdaacceb); the previous RX2208 B violation is resolved.
+Original 319 hosted tests and strict Clippy at 5a1d1e15 passed.
+Re-submit through original serial validator, no physical acceptance
+claim. #259 recovered source 32c8d7b0 is queued independently.
