@@ -2175,3 +2175,33 @@ f959fa800d1d025654ef591f52c9899111abdbf5ba119c668a503d00e5fa49e9.
 11651 complete events, no early coherent frees, 5 streaming unmaps
 and 180 subsequent coherent frees/member; stock AP, original boot
 and configuration restored. Lease released. No DMA fence.
+
+### Firmware RXDMA/REO MLO local enable qualification
+
+WBE1.4 PD1 b00619cc/b0061b30 and PD2 d0067a74/d0067ba8
+poll MISC SM1/SM2 (bits 8..13) and MLO SM3 (bits 7..8)
+before changing local MISC enable bit 6. The four physical
+ring MISC offsets are 0x942808/0x942898 (RXDMA outputs)
+and 0xa38120/0xa381b0 (REO inputs). Use WLFW while alive,
+not host LMAC MMIO.
+
+Mode 15 retained the paired TQM gate, sampled all eight RXDMA/REO
+endpoints, correlated the two configured peer links, and disabled
+both producers before both consumers. The four configured MISC
+words changed from 0x43 to 0x03; all four write/readback pairs
+succeeded. Both engines on each link remained at 0xa0415,
+occupancy 0x3ff80000, and descriptor/route/writeback geometry
+unchanged. Consumer-first restoration returned all four MISC
+words to 0x43, also with four successful write/readback pairs.
+Inactive ring controls remained 0x80. The configured rings'
+local idle bit 7 did not assert. This is enable readback and
+sampled state-machine/occupancy evidence, not full idle.
+
+Source 21065926, candidate SHA256
+36e659279dea783b22ffdaca78ecfeca77b53290505389e568fab338fa935a8a.
+Receipt wave7-fence-354-20261210-fw-rxmlo/cycle.txt SHA256
+63bcb730963e2be5b124a3c2a4ba31add908c4931f696826ba9d3762937f04b8.
+11663 complete events, no early coherent frees, 14/13 streaming
+unmaps and 180 subsequent coherent frees/member; original stock
+AP/config/boot restored and lease released. No post-OFF access
+to RXDMA is qualified; never infer its state from REO alone.
