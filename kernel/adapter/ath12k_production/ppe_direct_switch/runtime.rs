@@ -378,6 +378,9 @@ pub(in super::super::super) struct Poll {
     pub tx_records: usize,
     pub rx: usize,
     pub refill: usize,
+    /// Progress of original WLAN RXDMA refill, independently of PPE RXFILL.
+    pub wlan_refill: Pending,
+    /// Completion backlog and dedicated PPE refill readiness.
     pub pending: Pending,
 }
 
@@ -559,6 +562,7 @@ impl Runtime {
                 tx_records: 0,
                 rx: 0,
                 refill: 0,
+                wlan_refill: Pending::Idle,
                 pending: Pending::Idle,
             });
         };
@@ -593,12 +597,19 @@ impl Runtime {
                 break;
             }
         }
+        // A purely offloaded stream need not raise a normal WLAN RX
+        // IRQ. Repay the shared origin's debt under the same admitted
+        // pass, even when this node has no further completions. A
+        // competing NAPI refill is serialized by the original lease.
+        let wlan_refill = activity.refill(u32::try_from(budget.get()).map_err(|_| EOVERFLOW)?)?;
         let count = budget.get().min(self.scratch.len());
         let progress =
             Self::replenish(owner, &mut self.scratch[..count], self.offset, self.length)?;
-        let pending = if progress.shortage() {
+        let pending = if !tx_idle || !rx_idle {
+            Pending::Immediate
+        } else if progress.shortage() {
             Pending::Deferred
-        } else if !tx_idle || !rx_idle || progress.published == count {
+        } else if progress.published == count {
             Pending::Immediate
         } else {
             Pending::Idle
@@ -608,6 +619,7 @@ impl Runtime {
             tx_records,
             rx,
             refill: progress.published,
+            wlan_refill,
             pending,
         })
     }

@@ -102,6 +102,13 @@ impl PpeActivity<'_> {
     {
         self.pools.poll_ppe(owner)
     }
+
+    /// Repay the original shared RXDMA debt even when no ordinary
+    /// WLAN completion interrupt is raised. The same per-origin worker
+    /// leases serialize us with NAPI; no second allocator or debt ledger.
+    pub(super) fn refill(&self, limit: u32) -> Result<Pending> {
+        self.pools.refill_admitted(limit)
+    }
 }
 
 /// Partial startup ownership lives in the group before any ring claim.
@@ -308,6 +315,10 @@ impl Pools {
             Err(AdmissionError::Closed) => return Ok(Pending::Idle),
             Err(_) => return Err(EOVERFLOW),
         };
+        self.refill_admitted(limit)
+    }
+
+    fn refill_admitted(&self, limit: u32) -> Result<Pending> {
         let mut pending = Pending::Idle;
         for (index, device) in self.devices.iter().enumerate() {
             if self.debt.lock().outstanding()[index] == 0 {
