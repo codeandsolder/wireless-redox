@@ -221,3 +221,35 @@ clear S1G, not a second management transport. #341 was informed of
 the general observed/accepted flow reservation contract. Actual
 associated AP negotiation, firmware agreement installation, service
 windows, wake/teardown, reset and #312 baseline remain physical gates.
+
+## Concrete dialogue code generation, 2026-12-10 15:21 Warsaw
+
+Request mode leaves the target wake time unset (zero); Suggest and Demand
+retain the proposed TSF. The mode distinction is verified by independently
+decoding the emitted request. See the IEEE 802.11 TWT element editor sample,
+table 9-297 and target wake time field paragraph:
+https://www.ieee802.org/11/email/stds-802-11-editors/pdfWfrAqBDNQm.pdf.
+
+Exact disposable merge of `c540b0b46de05904ae10d406d50aff4a98f505ef`
+and qualified #360 `f9e8cee5ba815d916d007eb32ab98c1935d4da17`:
+tree `d3be0382523c758e280f8b406a0f4c40b6413d84`. Compile-only
+function references instantiate the dialogue against the native
+heap-backed `Authority<Arena<Slot>>`; no code is invoked or installed.
+Kbuild/modpost passed, ABI manifest unchanged, 2048-byte stack gate
+passed. New/arm/cancel/receive frames: 616/472/248/1352 bytes;
+receive closures 904/8 bytes. Module/MT7925/MAC80211 maxima
+2040/1064/1688 bytes (1429/402/455 functions).
+Module SHA256:
+`e459a51f08a2c2625b67f693b697e51541322a4ba980609f3c08274672824e79`.
+The original compile receipt extraction failed only because Rust's
+demangled spelling included angle brackets; corrected extraction and
+the final independent rebuild both passed. Patch, ABI checks, stack
+and build logs: `qualification-20261205-genl/twt-342-20261210/dialog-codegen`.
+Disposable source and generated objects removed.
+
+All 46 focused hosted tests pass (28 MT7925, 11 shared, 7 ath12k).
+No live association, agreement installation or service-window evidence
+is claimed from this compile-only checkpoint. #360 action transport
+is still BA-specific; the handoff requests category-aware S1G
+dispatch using its original management TX/RX owner. The #312 gate
+is still blocked on #360 and #361.
