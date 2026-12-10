@@ -26,6 +26,9 @@ pub enum Error {
     Version(u8),
     /// The counted record prefix is incomplete.
     Truncated,
+    /// The declared DMA extent is smaller than the header, unaligned,
+    /// or differs from the synchronized receive extent.
+    Extent,
     /// The final two-ID word would exceed the declared MSDU count.
     Count,
 }
@@ -35,8 +38,8 @@ pub enum Error {
 pub struct Header {
     /// Number of non-sentinel MSDU IDs in the counted prefix.
     pub count: u16,
-    /// Firmware's byte-length field; the actual synchronized RX extent
-    /// bounds parsing, as in the reference.
+    /// Firmware's byte-length field, checked against the original
+    /// synchronized raw PCIe receive extent.
     pub rx_bytes: u16,
     /// Wire version (four through fifteen).
     pub version: u8,
@@ -278,11 +281,12 @@ pub struct Notification<'a, I> {
 
 impl<'a, I: Iterator<Item = &'a [u8]> + Clone> Notification<'a, I> {
     /// Validate the counted prefix of the complete synchronized RX frame.
-    /// Following bytes are ignored, as in the reference implementation.
+    /// Trailing complete words inside the declared extent are ignored
+    /// after the counted token prefix, as in the reference implementation.
     ///
     /// # Errors
     /// Invalid fixed header, packet type, unsupported version, or a
-    /// truncated/over-counted token prefix.
+    /// inconsistent declared DMA extent or truncated/over-counted token prefix.
     pub fn parse(fragments: I) -> Result<Self, Error> {
         let mut words = Cursor::new(fragments);
         let first = words.word().map_err(|_| Error::Header)?;
@@ -299,6 +303,11 @@ impl<'a, I: Iterator<Item = &'a [u8]> + Clone> Notification<'a, I> {
             rx_bytes: (first & 0xffff) as u16,
             version,
         };
+        let declared = usize::from(header.rx_bytes);
+        let actual = words.clone().remaining().map_err(|_| Error::Extent)?;
+        if declared.checked_sub(8) != Some(actual) || !declared.is_multiple_of(4) {
+            return Err(Error::Extent);
+        }
         let mut remaining = header.count;
         let mut wlan = None;
         let mut validation = words.clone();

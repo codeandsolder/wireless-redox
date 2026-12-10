@@ -99,7 +99,7 @@ fn malformed_count_and_truncation_are_rejected_before_records_escape() {
             Some(if length < 8 {
                 Error::Header
             } else {
-                Error::Truncated
+                Error::Extent
             })
         );
     }
@@ -120,6 +120,59 @@ fn malformed_count_and_truncation_are_rejected_before_records_escape() {
         Notification::parse(core::iter::once(wrong.as_slice())).err(),
         Some(Error::PacketType)
     );
+}
+
+#[test]
+fn declared_extent_is_independent_of_counted_token_prefix() -> Result<(), Error> {
+    let words = [
+        0x8000_1000,
+        0x4100_0000,
+        1 | (0x7fff << 15),
+        0xdead_beef, // suffix inside the declared extent, not a token
+    ];
+    let valid = frame(1, 4, &words);
+    for declared in [0_u16, 4, 7, 8, 12, 16, 20, 23, 25, 28, u16::MAX] {
+        let mut bad = valid.clone();
+        bad[..2].copy_from_slice(&declared.to_le_bytes());
+        assert_eq!(
+            Notification::parse(bad.chunks(3)).err(),
+            Some(Error::Extent)
+        );
+    }
+    let complete = Notification::parse(valid.chunks(3))?;
+    assert_eq!(
+        complete.releases().collect::<Vec<_>>(),
+        [Release {
+            id: 1,
+            wlan: Some(1)
+        }]
+    );
+    // Removing only the ignored suffix is still a broken DMA extent.
+    assert_eq!(
+        Notification::parse(valid[..20].chunks(3)).err(),
+        Some(Error::Extent)
+    );
+    let mut extra = valid.clone();
+    extra.extend([0; 4]);
+    assert_eq!(
+        Notification::parse(extra.chunks(3)).err(),
+        Some(Error::Extent)
+    );
+    // A coherent declared length cannot turn partial words into padding.
+    let mut unaligned = valid;
+    unaligned.push(0);
+    unaligned[..2].copy_from_slice(&25_u16.to_le_bytes());
+    assert_eq!(
+        Notification::parse(unaligned.chunks(3)).err(),
+        Some(Error::Extent)
+    );
+    // An internally short counted prefix still has its own error.
+    let missing = frame(2, 4, &words[..3]);
+    assert_eq!(
+        Notification::parse(missing.chunks(3)).err(),
+        Some(Error::Truncated)
+    );
+    Ok(())
 }
 
 #[test]
