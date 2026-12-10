@@ -611,7 +611,11 @@ enum Purpose {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SmpsKind {
     Policy(smps::Ticket),
-    Peer(smps::PeerProjection),
+    Peer {
+        original: peer::Resolved,
+        revision: u64,
+        selection: wireless_mac80211::smps::Selection,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2709,7 +2713,7 @@ impl Transport {
         if self.smps_prepared.is_some() {
             return Err(Error::Smps(smps::Error::Busy));
         }
-        let policy = command.ticket();
+        let (policy, payload) = command.into_parts();
         let target = policy.target();
         if self.check_smps_target(target)?.kind != Some(wmi_vdev::Kind::Station) {
             return Err(Error::Smps(smps::Error::Blocked));
@@ -2720,9 +2724,8 @@ impl Transport {
             return Err(Error::Smps(smps::Error::Unsupported));
         }
         let ticket = self.next_ticket()?;
-        let payload = command.bytes();
         let mut frame = [0; 28];
-        frame[8..].copy_from_slice(payload);
+        frame[8..].copy_from_slice(&payload);
         let mut reservation = self.reserve(ready.plan().endpoint(), payload.len())?;
         frame[..8].copy_from_slice(&reservation.header.to_wire());
         reservation.purpose = Purpose::Smps(ticket);
@@ -2781,7 +2784,11 @@ impl Transport {
             ticket,
             target,
             vdev_revision: self.vdev_revision,
-            kind: SmpsKind::Peer(*projection),
+            kind: SmpsKind::Peer {
+                original: peer,
+                revision: projection.peer_revision(),
+                selection: projection.selection(),
+            },
         });
         Ok(CommandFrame {
             frame,
@@ -2799,11 +2806,13 @@ impl Transport {
             return Err(Error::Smps(smps::Error::Identity));
         }
         self.check_smps_target(pending.target)?;
-        if let SmpsKind::Peer(projection) = pending.kind {
+        if let SmpsKind::Peer {
+            original, revision, ..
+        } = pending.kind
+        {
             let peers = peers.ok_or(Error::PeerRegistryRequired)?;
-            let original = projection.peer();
             if peers.live_link(original.link)? != original
-                || peers.tx_revision(original.link)? != projection.peer_revision()
+                || peers.tx_revision(original.link)? != revision
             {
                 return Err(Error::Smps(smps::Error::Identity));
             }
@@ -2846,21 +2855,32 @@ impl Transport {
                 Some((controller, original))
             }
             (
-                SmpsKind::Peer(projection),
+                SmpsKind::Peer {
+                    original,
+                    selection,
+                    ..
+                },
                 smps::Authorization::Peer {
                     authority,
                     context,
                     local_tx_nss,
                 },
             ) => {
-                projection
-                    .validate(
-                        peers.as_deref().ok_or(Error::PeerRegistryRequired)?,
-                        authority,
-                        context,
-                        local_tx_nss,
-                    )
-                    .map_err(Error::Smps)?;
+                let fresh = smps::peer_projection(
+                    peers.as_deref().ok_or(Error::PeerRegistryRequired)?,
+                    original,
+                    smps::Route {
+                        vif: pending.target,
+                        shared: selection.binding,
+                    },
+                    authority,
+                    context,
+                    local_tx_nss,
+                )
+                .map_err(Error::Smps)?;
+                if fresh.selection() != selection {
+                    return Err(Error::Smps(smps::Error::Identity));
+                }
                 None
             }
             _ => return Err(Error::InvalidReservation),
@@ -3177,6 +3197,28 @@ impl Transport {
         })
     }
 
+    fn validate_smps_reservation(
+        &self,
+        ticket: ControlTicket,
+        peers: Option<&peer::Registry<'_>>,
+        publish: bool,
+    ) -> Result<(), Error> {
+        let pending = self
+            .smps_prepared
+            .as_ref()
+            .filter(|pending| pending.ticket == ticket)
+            .ok_or(Error::InvalidReservation)?;
+        if publish {
+            if self.smps_armed != Some(ticket) {
+                return Err(Error::InvalidReservation);
+            }
+            self.check_smps_prepared(pending, peers)?;
+        } else if self.smps_armed.is_some() {
+            return Err(Error::InvalidReservation);
+        }
+        Ok(())
+    }
+
     fn validate_dependencies(
         &self,
         reservation: &Reservation,
@@ -3239,21 +3281,9 @@ impl Transport {
                     Ok(None)
                 }
             }
-            Purpose::Smps(ticket) => {
-                let pending = self
-                    .smps_prepared
-                    .filter(|pending| pending.ticket == ticket)
-                    .ok_or(Error::InvalidReservation)?;
-                if publish {
-                    if self.smps_armed != Some(ticket) {
-                        return Err(Error::InvalidReservation);
-                    }
-                    self.check_smps_prepared(&pending, peers)?;
-                } else if self.smps_armed.is_some() {
-                    return Err(Error::InvalidReservation);
-                }
-                Ok(None)
-            }
+            Purpose::Smps(ticket) => self
+                .validate_smps_reservation(ticket, peers, publish)
+                .map(|()| None),
             Purpose::Key(serial) => self.validate_key(serial, peers, publish).map(Some),
             Purpose::Management(identity) if publish => {
                 self.check_management_vif(identity.target).map(|()| None)

@@ -190,6 +190,11 @@ impl Command {
         &self.bytes
     }
 
+    // Move the original command into its unique transport reservation.
+    pub(crate) const fn into_parts(self) -> (Ticket, [u8; 20]) {
+        (self.ticket, self.bytes)
+    }
+
     /// The original armed firmware operation.
     #[must_use = "correlate publication with the original controller"]
     pub const fn ticket(&self) -> Ticket {

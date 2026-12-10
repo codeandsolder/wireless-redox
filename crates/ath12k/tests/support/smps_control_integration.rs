@@ -202,6 +202,153 @@ fn claimed_service() -> Result<Services, String> {
     Ok(services)
 }
 
+fn reject_mixed(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    tx: &mut Tx<u32, Backend, &mut [OwnerSlot<u32>]>,
+    pending: &mut [Option<ce_owner::HtcSend<u32>>; 1],
+    transport_ticket: transport::ControlTicket,
+    controller: &mut FirmwareControl,
+    evidence: PolicyEvidence,
+) -> Result<(), String> {
+    let rejected = Err(IoError::Owner(ce_owner::Error::Transport(
+        transport::Error::InvalidReservation,
+    )));
+    // A mixed doorbell cannot interleave another command with the
+    // live authorization. Test both positions, retaining both owners.
+    let unrelated = check(transport.prepare(endpoint, &0x4003_u32.to_le_bytes()))?;
+    let mut batch = [
+        pending[0].take(),
+        Some(ce_owner::HtcSend {
+            buffer: super::buffer(2, 12)?.ok_or("unrelated mapping")?,
+            reservation: unrelated,
+        }),
+    ];
+    for _ in 0..2 {
+        assert_eq!(
+            check(transport.publish_smps(
+                transport_ticket,
+                Authorization::Policy {
+                    controller,
+                    evidence
+                },
+                None,
+                |transport, peers| tx.submit_htc(HTC_PIPE, transport, &mut batch, peers),
+            ))?,
+            rejected
+        );
+        assert_eq!(transport.reserved(endpoint), 2);
+        batch.swap(0, 1);
+    }
+    pending[0] = batch[0].take();
+    check(transport.cancel(batch[1].take().ok_or("unrelated")?.reservation, None))?;
+    Ok(())
+}
+
+fn exercise_policy_ce(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    controller: &mut FirmwareControl,
+    frame: transport::SmpsPolicyFrame,
+    ticket: smps_control::Ticket,
+    evidence: PolicyEvidence,
+) -> Result<(), String> {
+    let transport_ticket = frame.ticket();
+    assert_eq!(
+        &frame.bytes()[8..],
+        &[
+            2, 0x20, 2, 0, 12, 0, 0xda, 0, 0, 0, 0, 0, 3, 0, 0, 0, 17, 0, 0, 0
+        ]
+    );
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = check(Tx::new(&mut Some((
+        initialize(HTC_PIPE)?.tx.ok_or("source")?,
+        backend.clone(),
+        &mut slots[..],
+    ))))?;
+    let mut pending = [vdev_packet(frame, 1)?];
+    let rejected = Err(IoError::Owner(ce_owner::Error::Transport(
+        transport::Error::InvalidReservation,
+    )));
+    assert_eq!(
+        tx.submit_htc(HTC_PIPE, transport, &mut pending, None),
+        rejected
+    );
+    reject_mixed(
+        transport,
+        endpoint,
+        &mut tx,
+        &mut pending,
+        transport_ticket,
+        controller,
+        evidence,
+    )?;
+    let mut sleeping = evidence;
+    sleeping.context.admission = Admission::Blocked;
+    assert_eq!(
+        transport.publish_smps(
+            transport_ticket,
+            Authorization::Policy {
+                controller,
+                evidence: sleeping
+            },
+            None,
+            |_, _| (),
+        ),
+        Err(transport::Error::Smps(smps_control::Error::Blocked))
+    );
+    backend.fail(true);
+    assert_eq!(
+        check(transport.publish_smps(
+            transport_ticket,
+            Authorization::Policy {
+                controller,
+                evidence
+            },
+            None,
+            |transport, peers| tx.submit_htc(HTC_PIPE, transport, &mut pending, peers),
+        ))?,
+        Err(IoError::Io("write"))
+    );
+    assert!(!controller.idle());
+    assert_eq!(transport.reserved(endpoint), 1);
+    backend.fail(false);
+    assert_eq!(
+        check(check(transport.publish_smps(
+            transport_ticket,
+            Authorization::Policy {
+                controller,
+                evidence
+            },
+            None,
+            |transport, peers| tx.submit_htc(HTC_PIPE, transport, &mut pending, peers),
+        ))?)?,
+        1
+    );
+    assert_eq!(
+        controller.publication(ticket, Publication::Sent),
+        Err(smps_control::Error::State)
+    );
+    assert!(!controller.idle());
+    assert_eq!(
+        controller.reserve(Parameter::DtimSingleRx(true)),
+        Err(smps_control::Error::Busy)
+    );
+    check(controller.reconciled(ticket, evidence.route, evidence.owner, evidence.coverage))?;
+    assert!(controller.idle());
+    assert_eq!(transport.reserved(endpoint), 0);
+    backend.remote(4);
+    assert_eq!(check(tx.refresh(HTC_PIPE))?, 1);
+    assert_eq!(
+        check(tx.complete(HTC_PIPE))?
+            .ok_or("completion")?
+            .into_owner(),
+        1
+    );
+    Ok(())
+}
+
 #[test]
 fn smps_policy_uses_actual_service_and_original_ce_publication() -> Result<(), String> {
     for supported in [false, true] {
@@ -241,145 +388,95 @@ fn smps_policy_uses_actual_service_and_original_ce_publication() -> Result<(), S
             continue;
         }
         let frame = check(result)?;
-        let transport_ticket = frame.ticket();
-        assert_eq!(
-            &frame.bytes()[8..],
-            &[
-                2, 0x20, 2, 0, 12, 0, 0xda, 0, 0, 0, 0, 0, 3, 0, 0, 0, 17, 0, 0, 0
-            ]
-        );
-        let backend = Backend::default();
-        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
-        let mut tx = check(Tx::new(&mut Some((
-            initialize(HTC_PIPE)?.tx.ok_or("source")?,
-            backend.clone(),
-            &mut slots[..],
-        ))))?;
-        let mut pending = [vdev_packet(frame, 1)?];
-        let evidence = PolicyEvidence {
-            route,
-            owner: ONE,
-            coverage: Coverage::Device,
-            context: ctx,
-        };
-        let rejected = Err(IoError::Owner(ce_owner::Error::Transport(
-            transport::Error::InvalidReservation,
-        )));
-        assert_eq!(
-            tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None),
-            rejected
-        );
-        let mut sleeping = evidence;
-        sleeping.context.admission = Admission::Blocked;
-        assert_eq!(
-            transport.publish_smps(
-                transport_ticket,
-                Authorization::Policy {
-                    controller: &mut controller,
-                    evidence: sleeping
-                },
-                None,
-                |_, _| (),
-            ),
-            Err(transport::Error::Smps(smps_control::Error::Blocked))
-        );
-        backend.fail(true);
-        assert_eq!(
-            check(transport.publish_smps(
-                transport_ticket,
-                Authorization::Policy {
-                    controller: &mut controller,
-                    evidence
-                },
-                None,
-                |transport, peers| tx.submit_htc(HTC_PIPE, transport, &mut pending, peers),
-            ))?,
-            Err(IoError::Io("write"))
-        );
-        assert!(!controller.idle());
-        assert_eq!(transport.reserved(endpoint), 1);
-        backend.fail(false);
-        assert_eq!(
-            check(check(transport.publish_smps(
-                transport_ticket,
-                Authorization::Policy {
-                    controller: &mut controller,
-                    evidence
-                },
-                None,
-                |transport, peers| tx.submit_htc(HTC_PIPE, transport, &mut pending, peers),
-            ))?)?,
-            1
-        );
-        assert_eq!(
-            controller.publication(ticket, Publication::Sent),
-            Err(smps_control::Error::State)
-        );
-        assert!(!controller.idle());
-        assert_eq!(
-            controller.reserve(Parameter::DtimSingleRx(true)),
-            Err(smps_control::Error::Busy)
-        );
-        check(controller.reconciled(ticket, route, ONE, Coverage::Device))?;
-        assert!(controller.idle());
-        assert_eq!(transport.reserved(endpoint), 0);
-        backend.remote(4);
-        assert_eq!(check(tx.refresh(HTC_PIPE))?, 1);
-        assert_eq!(
-            check(tx.complete(HTC_PIPE))?
-                .ok_or("completion")?
-                .into_owner(),
-            1
-        );
+        exercise_policy_ce(
+            &mut transport,
+            endpoint,
+            &mut controller,
+            frame,
+            ticket,
+            PolicyEvidence {
+                route,
+                owner: ONE,
+                coverage: Coverage::Device,
+                context: ctx,
+            },
+        )?;
     }
     Ok(())
+}
+
+fn live_ap_peer(
+    peers: &mut peer::Registry<'_>,
+) -> Result<(Transport, Endpoint, peer::Resolved), String> {
+    let (mut transport, endpoint) = runtime(true)?;
+    let target = up(&mut transport, endpoint, Kind::Ap)?;
+    let link = reserve_link(peers, target, PEER)?;
+    let create = check(transport.prepare_peer(
+        peers,
+        peer::Command::Create {
+            link,
+            kind: PeerKind::Default,
+        },
+        &mut [0; wireless_ath12k::wmi_assoc::MAX_BYTES],
+    ))?;
+    let reservation = create.into_reservation();
+    let credits = reservation.credits();
+    check(transport.published(reservation, Some(peers)))?;
+    regulatory_fixture::credits(&mut transport, endpoint, credits)?;
+    check(transport.receive(PIPE.boot, 5, &peer_map(target, 11, PEER)?, Some(peers)))?;
+    check(peers.activate(link))?;
+    let original = check(peers.live_link(link))?;
+    Ok((transport, endpoint, original))
+}
+
+fn prepare_current_peer_projection(
+    transport: &mut Transport,
+    peers: &peer::Registry<'_>,
+    shared: &mut Authority,
+    route: Route,
+    ctx: Context,
+    original: peer::Resolved,
+) -> Result<smps_control::PeerProjection, String> {
+    let projection = check(smps_control::peer_projection(
+        peers,
+        original,
+        route,
+        shared,
+        ctx,
+        streams(2)?,
+    ))?;
+    check(shared.observe(route.shared, Notification::Smps(Smps::Static)))?;
+    assert_eq!(
+        transport
+            .prepare_smps_peer(&projection, peers, shared, ctx, streams(2)?)
+            .err(),
+        Some(transport::Error::Smps(smps_control::Error::Identity))
+    );
+    let projection = check(smps_control::peer_projection(
+        peers,
+        original,
+        route,
+        shared,
+        ctx,
+        streams(2)?,
+    ))?;
+    Ok(projection)
 }
 
 #[test]
 fn smps_peer_ce_rejects_replaced_or_retired_peer_and_preserves_credit() -> Result<(), String> {
     with_peer_registry(|peers| {
-        let (mut transport, endpoint) = runtime(true)?;
-        let target = up(&mut transport, endpoint, Kind::Ap)?;
-        let (mut shared, route, ctx) = authority(target, Role::Ap)?;
-        let link = reserve_link(peers, target, PEER)?;
-        let create = check(transport.prepare_peer(
+        let (mut transport, endpoint, original) = live_ap_peer(peers)?;
+        let link = original.link;
+        let (mut shared, route, ctx) = authority(original.spec.vif, Role::Ap)?;
+        let projection = prepare_current_peer_projection(
+            &mut transport,
             peers,
-            peer::Command::Create {
-                link,
-                kind: PeerKind::Default,
-            },
-            &mut [0; wireless_ath12k::wmi_assoc::MAX_BYTES],
-        ))?;
-        let reservation = create.into_reservation();
-        let credits = reservation.credits();
-        check(transport.published(reservation, Some(peers)))?;
-        regulatory_fixture::credits(&mut transport, endpoint, credits)?;
-        check(transport.receive(PIPE.boot, 5, &peer_map(target, 11, PEER)?, Some(peers)))?;
-        check(peers.activate(link))?;
-        let original = check(peers.live_link(link))?;
-        let projection = check(smps_control::peer_projection(
-            peers,
-            original,
+            &mut shared,
             route,
-            &shared,
             ctx,
-            streams(2)?,
-        ))?;
-        check(shared.observe(route.shared, Notification::Smps(Smps::Static)))?;
-        assert_eq!(
-            transport
-                .prepare_smps_peer(&projection, peers, &shared, ctx, streams(2)?)
-                .err(),
-            Some(transport::Error::Smps(smps_control::Error::Identity))
-        );
-        let projection = check(smps_control::peer_projection(
-            peers,
             original,
-            route,
-            &shared,
-            ctx,
-            streams(2)?,
-        ))?;
+        )?;
         let initial = transport.available(endpoint);
         let frame =
             check(transport.prepare_smps_peer(&projection, peers, &shared, ctx, streams(2)?))?;
@@ -389,7 +486,7 @@ fn smps_peer_ce_rejects_replaced_or_retired_peer_and_preserves_credit() -> Resul
         let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
         let mut tx = check(Tx::new(&mut Some((
             initialize(HTC_PIPE)?.tx.ok_or("source")?,
-            backend,
+            backend.clone(),
             &mut slots[..],
         ))))?;
         let mut pending = [vdev_packet(frame, 1)?];
@@ -399,6 +496,33 @@ fn smps_peer_ce_rejects_replaced_or_retired_peer_and_preserves_credit() -> Resul
                 transport::Error::InvalidReservation
             )))
         );
+        assert_eq!(
+            check(check(transport.publish_smps(
+                transport_ticket,
+                Authorization::Peer {
+                    authority: &shared,
+                    context: ctx,
+                    local_tx_nss: streams(2)?
+                },
+                Some(peers),
+                |transport, peers| tx.submit_htc(HTC_PIPE, transport, &mut pending, peers),
+            ))?)?,
+            1
+        );
+        assert_eq!(transport.reserved(endpoint), 0);
+        backend.remote(4);
+        assert_eq!(check(tx.refresh(HTC_PIPE))?, 1);
+        assert_eq!(
+            check(tx.complete(HTC_PIPE))?
+                .ok_or("completion")?
+                .into_owner(),
+            1
+        );
+        regulatory_fixture::credits(&mut transport, endpoint, 1)?;
+        let frame =
+            check(transport.prepare_smps_peer(&projection, peers, &shared, ctx, streams(2)?))?;
+        let transport_ticket = frame.ticket();
+        pending[0] = vdev_packet(frame, 2)?;
         check(shared.observe(route.shared, Notification::Smps(Smps::Dynamic)))?;
         assert_eq!(
             transport.publish_smps(
