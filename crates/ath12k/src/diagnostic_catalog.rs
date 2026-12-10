@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Digest-qualified diagnostic namespaces shared by target decoders.
 
-use crate::ce_hw::Chip;
+use crate::{ce_hw::Chip, transport::BootIdentity};
 
 /// Failure to establish the original diagnostic namespace.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,6 +19,29 @@ pub enum Identifier {
     DictionaryId(u32),
     /// Embedded descriptor ordinal (not a proven live firmware log ID).
     EmbeddedOrdinal(u32),
+}
+
+/// Original firmware-loader receipt.
+///
+/// Digests describe the exact MDT object
+/// and the concatenated file-backed loadable extents in program-header order.
+/// The latter is the original segment digest when exactly one segment loads.
+/// A provider must obtain this receipt from the original successful boot;
+/// re-reading a firmware filename cannot establish loaded-image provenance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LoadedImage {
+    /// Original physical boot retained by the successful load owner.
+    pub boot: BootIdentity,
+    /// Original physical chip that loaded the image.
+    pub chip: Chip,
+    /// Number of original loadable segments, including zero-fill-only ones.
+    pub loadable_segments: u32,
+    /// Sum of original file-backed lengths, excluding zero-fill tails.
+    pub file_bytes: u64,
+    /// Exact outer MDT object's SHA-256, retaining the original load geometry.
+    pub metadata_digest: [u8; 32],
+    /// SHA-256 of copied file extents, in program-header order.
+    pub payload_digest: [u8; 32],
 }
 
 /// Exact known firmware diagnostic catalog.
@@ -68,6 +91,35 @@ impl Profile {
             _ => return Err(Error::UnknownImage),
         };
         Ok(Self { chip, release })
+    }
+
+    /// Select the known single-segment DSP diagnostic namespace from an
+    /// original loader receipt. The payload must be exactly the known
+    /// segment, rather than a concatenation with the same digest.
+    /// The original metadata digest remains in the caller's receipt;
+    /// this catalog identifies DSP bytes, not the whole signed boot bundle.
+    ///
+    /// # Errors
+    /// Unknown image, mismatched chip or unsupported loaded extent geometry.
+    pub fn from_loaded_image(
+        boot: BootIdentity,
+        chip: Chip,
+        image: &LoadedImage,
+    ) -> Result<Self, Error> {
+        if image.boot != boot || image.chip != chip || image.loadable_segments != 1 {
+            return Err(Error::UnknownImage);
+        }
+        let profile = Self::from_sha256(chip, image.payload_digest)?;
+        let expected = match (profile.chip, profile.release) {
+            (Chip::Ipq5332, Release::Stock) => 0x56_8f10,
+            (Chip::Qcn6432, Release::Stock) => 0x5e_9250,
+            (Chip::Ipq5332, Release::Wbe) => 0x57_e520,
+            (Chip::Qcn6432, Release::Wbe) => 0x5f_d7f0,
+        };
+        if image.file_bytes != expected {
+            return Err(Error::UnknownImage);
+        }
+        Ok(profile)
     }
 
     /// Select a catalog from a canonical lowercase hexadecimal capture digest.
