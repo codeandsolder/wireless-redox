@@ -252,7 +252,7 @@ wave7_preflight() (
         done
         cmp -s "$work/common/etc/init.d/wpad" "$image_root/etc/init.d/wpad"
         for package in wpad-basic-mbedtls hostapd-common; do
-            "$apk" --root "$image_root" --arch "$arch" --network=no --logfile=no \
+            "$apk" --root "$image_root" --arch "$arch" --no-cache --network=no --logfile=no \
                 --repositories-file /dev/null info -e "$package=$version" >/dev/null
         done
     fi
@@ -275,18 +275,18 @@ wave7_preflight() (
     if [ "$phase" = userspace ] || [ "$phase" = production ]; then
         # The local index is deliberately unsigned, but every package in the
         # solver's actual installed closure must authenticate with this key.
-        "$apk" --root "$work/root" --arch "$arch" --network=no --logfile=no \
+        "$apk" --root "$work/root" --arch "$arch" --no-cache --network=no --logfile=no \
             --repositories-file /dev/null info -v > "$work/installed-packages"
         test -s "$work/installed-packages"
         while IFS= read -r installed; do
             test -f "$work/repo/$installed.apk"
             "$apk" --keys-dir "$work/keys" --network=no --logfile=no verify "$work/repo/$installed.apk"
         done < "$work/installed-packages"
-        "$apk" --root "$work/root" --network=no --logfile=no --repositories-file /dev/null \
+        "$apk" --root "$work/root" --no-cache --network=no --logfile=no --repositories-file /dev/null \
             info -e "iw=$iw_version" >/dev/null
         test -f "$work/root/usr/sbin/iw" && test -x "$work/root/usr/sbin/iw" && test ! -L "$work/root/usr/sbin/iw"
         if [ "$phase" = production ]; then
-            "$apk" --root "$image_root" --network=no --logfile=no --repositories-file /dev/null \
+            "$apk" --root "$image_root" --no-cache --network=no --logfile=no --repositories-file /dev/null \
                 info -e "iw=$iw_version" >/dev/null
             cmp -s "$image_root/usr/sbin/iw" "$work/root/usr/sbin/iw"
         fi

@@ -81,7 +81,7 @@ check_selected_packages() (
     local expected="$scratch/selected-packages" installed="$scratch/installed-package-names"
     selected_package_names "$config" "$inventory" > "$expected" || return 1
     test -s "$expected" || return 1
-    "$apk" --root "$root" --network=no --logfile=no --repositories-file /dev/null \
+    "$apk" --root "$root" --no-cache --network=no --logfile=no --repositories-file /dev/null \
         query --installed --fields name --format json '*' |
         jq -er '.[].name' | LC_ALL=C sort -u > "$installed" || return 1
     LC_ALL=C comm -23 "$expected" "$installed" > "$scratch/missing-packages" || return 1
@@ -220,7 +220,7 @@ check_installed_package_identities() (
     test -s "$records" || return 1
     # Ensure no installed records were omitted by the identity parser.
     awk -F '\t' '{print $1 "-" $2}' "$records" | LC_ALL=C sort > "$names" || return 1
-    "$apk" --root "$root" --network=no --logfile=no --repositories-file /dev/null \
+    "$apk" --root "$root" --no-cache --network=no --logfile=no --repositories-file /dev/null \
         info -v | LC_ALL=C sort > "$actual" || return 1
     cmp -s "$names" "$actual" || fail 'installed APK database inventory differs'
     # Index generation hashes the actual archives, independently of any
@@ -310,11 +310,17 @@ MAKE
         "VERIFY_ROOT=$replay/root" "APK_KEYS=$replay/keys" "SOURCE_DATE_EPOCH=$epoch" \
         -j1 V=s replay-image-root > "$scratch/root-replay.log" 2>&1 ||
         fail 'independent signed root installation failed'
-    # The actual selected-package query creates two empty APK cache
-    # directories even with network disabled. Reproduce the same query
-    # before comparing, not an arbitrary ignore list for image files.
     check_selected_packages "$tree/.config" "$tree/tmp/.packageinfo" \
         "$tree/staging_dir/host/bin/apk" "$replay/root" "$replay" || return 1
+    # An image may have been queried by APK before the final link.
+    # Reproduce that exact optional build operation inside the private
+    # replay only. The inventory still compares both directories, modes
+    # and contents, and rejects any unexpected cache files.
+    if [[ -d "$root/tmp/cache/apk" && ! -L "$root/tmp/cache" && ! -L "$root/tmp/cache/apk" ]]; then
+        "$tree/staging_dir/host/bin/apk" --root "$replay/root" --network=no --logfile=no \
+            --repositories-file /dev/null query --installed --fields name --format json '*' > /dev/null ||
+            return 1
+    fi
     uv run --offline --no-project python -B "$scripts/wave7-root-inventory.py" \
         "$replay/root" "$root" "$report" || return 1
 )
@@ -660,7 +666,7 @@ main() (
     done
     # Verify the real package database, not just files staged into a root.
     installed_pkg() {
-        "$apk" --root "$root" --arch "$arch" --network=no --logfile=no \
+        "$apk" --root "$root" --arch "$arch" --no-cache --network=no --logfile=no \
             --repositories-file /dev/null info -e "$1" >/dev/null
     }
     installed_pkg "$package_name=$version" || fail 'production APK version absent from image'
