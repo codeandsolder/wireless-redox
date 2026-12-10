@@ -331,6 +331,23 @@ mod linux {
         })
     }
 
+    /// Reobserve both original REO gate samples under powered group locks.
+    /// The RXDMA producer state is not host-accessible.
+    pub(crate) fn observe_group_reo_admission(
+        owners: [&Owner; 2],
+        firmware: [&UserPd; 2],
+    ) -> Result<[dp_hw::peer::rxdma::admission::ReoSample; 2]> {
+        validate_group(firmware[0], firmware[1])?;
+        for (owner, member) in owners.into_iter().zip(firmware) {
+            validate_powered_member(owner, member)?;
+        }
+        firmware[0].with_powered_group(firmware[1], || {
+            let first = owners[0].with(|armed| armed.fixed_mapping()?.observe_reo_mlo_admission())?;
+            let second = owners[1].with(|armed| armed.fixed_mapping()?.observe_reo_mlo_admission())?;
+            Ok([first, second])
+        })
+    }
+
     /// Preserve original REO MLO input routes even if the corresponding
     /// remote RXDMA producers have not yet been resolved.
     pub(crate) fn observe_powered_reo_inputs(
@@ -697,7 +714,9 @@ mod linux {
 
 #[cfg(not(test))]
 pub(crate) use linux::{
-    Observation, PoweredCe, observe, observe_group_tqm, observe_group_wbm, observe_powered_ce, observe_powered_reo_inputs, observe_powered_umac,
+    Observation, PoweredCe, observe, observe_group_reo_admission, observe_group_tqm,
+    observe_group_tqm_prefetch, observe_group_wbm, observe_powered_ce, observe_powered_reo_inputs,
+    observe_powered_umac,
     observe_powered_wbm,
 };
 

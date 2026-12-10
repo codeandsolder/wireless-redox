@@ -914,6 +914,16 @@ impl Mapping {
         Ok(observed)
     }
 
+    /// Observe the original REO local MLO gates, without RXDMA host access.
+    pub(super) fn observe_reo_mlo_admission(&self) -> Result<dp_hw::peer::rxdma::admission::ReoSample> {
+        self.verify_fixed_windows()?;
+        let observed = dp_hw::peer::rxdma::admission::ReoSample::read(self.boot, |register| {
+            self.read_register(register)
+        }).map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
     /// Read the original firmware-owned REO MLO inputs.
     pub(super) fn observe_reo_inputs(&self) -> Result<dp_hw::peer::Inventory<2>> {
         self.verify_fixed_windows()?;

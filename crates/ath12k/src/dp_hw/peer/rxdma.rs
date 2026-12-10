@@ -18,6 +18,7 @@ use crate::{
 /// RXDMA MLO producer ring bases, corroborated by WBE1.4 PD1 and PD2
 /// firmware and standard WLFW diagnostic readback on both physical radios.
 const OUTPUTS: [MloRing; 2] = [MloRing::RxDmaOut1, MloRing::RxDmaOut2];
+pub mod admission;
 
 /// Failure to read one firmware-owned register.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

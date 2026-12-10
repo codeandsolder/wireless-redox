@@ -2223,3 +2223,30 @@ a02fd04662c4f9c6c2773de3d7a10bfe4c404b99d16f4141d57401dc946f4888.
 11657 events, no early coherent frees, 10/11 early streaming
 unmaps and 180 subsequent coherent frees/member; stock AP,
 config and original boot restored. Lease released.
+
+Mode 17 retained the paired TQM and pre-OFF RXDMA/REO gates,
+then independently rechecked the REO inputs after OFF, CE joins,
+host source/TCL/RXDMA0/WBM MLO admission gates, and throughout
+the ordinary UMAC idle request. Both REO local enables stayed
+clear and TQM prefetch gates stayed set. Nevertheless UMAC
+signal remained 0x14 (request 0x7df), WBM 0x174fff, idle
+sequence 0, REO cache configuration 0x8609ff, nonempty mask 0,
+all four TQM state words 0 and REO idle word 0. Request restored
+after 2000 polls. Clearing these REO admission bits did not
+resolve aggregate idle. RXDMA post-OFF persistence and fabric
+isolation are still unproven.
+
+Source 25bef481, candidate SHA256
+270b2381ec31a07a9c7a209f40101902140f5f62f1e3870b575c5685f7defd1b.
+Receipt wave7-fence-354-20261210-fw-rxmlo-idle/cycle.txt SHA256
+8678ee02efa15b8ef5f87a73650b129d0d1b85940a2f9a62ac46c99615f34942.
+11662 events, no early coherent frees, 10/11 early streaming
+unmaps and 180 subsequent coherent frees/member; stock AP,
+configuration and original boot restored. Lease released.
+
+Native admission retains the original paired WLFW identities and
+all eight endpoint geometries. Source-first closure emits at
+most one pending operation and requires fresh, matching readback
+before advancing. Independent post-OFF REO observation is limited
+to the qualified UMAC mapping. Neither this admission session
+nor any local register sample creates a DMA fence witness.
