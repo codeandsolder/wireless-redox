@@ -622,25 +622,19 @@ fn request_requires_original_acknowledged_radio_and_complete_startup() -> Result
         Chip::Ipq5332,
         "e6393d201ab084f11bb891efe558e6431d50bdc259b9e8c1b22e54323c0f1f3c",
     ))?;
-    let mut owner = Owner::new(BOOT, vec![0; 2048]);
+    let mut owner = Owner::new(BOOT, profile, vec![0; 2048]);
     assert_eq!(
-        owner
-            .prepare_transport(h.transport()?, profile, CONTEXT)
-            .err(),
+        owner.prepare_transport(h.transport()?, CONTEXT).err(),
         Some(Error::Transport(transport::Error::RadioNotReady))
     );
     let (hardware, cookies) = h.acknowledge_radio()?;
     assert_eq!(
-        owner
-            .prepare_transport(h.transport()?, profile, CONTEXT)
-            .err(),
+        owner.prepare_transport(h.transport()?, CONTEXT).err(),
         Some(Error::Transport(transport::Error::HttNotReady))
     );
     h.negotiate_htt()?;
     assert_eq!(
-        owner
-            .prepare_transport(h.transport()?, profile, CONTEXT)
-            .err(),
+        owner.prepare_transport(h.transport()?, CONTEXT).err(),
         Some(Error::Transport(transport::Error::LmacNotReady))
     );
     h.publish_lmac(&hardware, &cookies)?;
@@ -662,9 +656,7 @@ fn request_requires_original_acknowledged_radio_and_complete_startup() -> Result
         },
     ] {
         assert_eq!(
-            owner
-                .prepare_transport(h.transport()?, profile, invalid)
-                .err(),
+            owner.prepare_transport(h.transport()?, invalid).err(),
             Some(Error::Transport(transport::Error::WrongRadioPlan))
         );
     }
@@ -676,9 +668,7 @@ fn request_requires_original_acknowledged_radio_and_complete_startup() -> Result
         ..CONTEXT
     };
     assert_eq!(
-        owner
-            .prepare_transport(h.transport()?, profile, stale)
-            .err(),
+        owner.prepare_transport(h.transport()?, stale).err(),
         Some(Error::WrongBoot)
     );
     assert_eq!(owner.pending_radio(), None);
@@ -689,9 +679,8 @@ fn request_requires_original_acknowledged_radio_and_complete_startup() -> Result
 fn cancel_after_descriptor_failure(
     h: &mut Harness,
     owner: &mut Owner<Vec<u8>>,
-    profile: Profile,
 ) -> Result<exchange::owner::Ticket, String> {
-    let cancelled = check(owner.prepare_transport(h.transport()?, profile, CONTEXT))?;
+    let cancelled = check(owner.prepare_transport(h.transport()?, CONTEXT))?;
     let cancelled_ticket = cancelled.ticket();
     let mut pending = Some(map(cancelled)?);
     h.tx_bus.0.borrow_mut().fail = true;
@@ -722,8 +711,8 @@ fn original_ce_publication_and_ingress_own_calibration_exchange() -> Result<(), 
         Chip::Ipq5332,
         "e6393d201ab084f11bb891efe558e6431d50bdc259b9e8c1b22e54323c0f1f3c",
     ))?;
-    let mut owner = Owner::new(BOOT, vec![0; 2048]);
-    let cancelled_ticket = cancel_after_descriptor_failure(&mut h, &mut owner, profile)?;
+    let mut owner = Owner::new(BOOT, profile, vec![0; 2048]);
+    let cancelled_ticket = cancel_after_descriptor_failure(&mut h, &mut owner)?;
     let stale = Context {
         radio: Radio {
             boot: OTHER,
@@ -731,7 +720,7 @@ fn original_ce_publication_and_ingress_own_calibration_exchange() -> Result<(), 
         },
         ..CONTEXT
     };
-    let reserved = check(owner.prepare_transport(h.transport()?, profile, CONTEXT))?;
+    let reserved = check(owner.prepare_transport(h.transport()?, CONTEXT))?;
     let ticket = reserved.ticket();
     assert_ne!(ticket.cookie(), cancelled_ticket.cookie());
     let endpoint = h
@@ -811,8 +800,8 @@ fn framed_htt_ingress_uses_only_original_extent_and_rejects_lost_packet() -> Res
         Chip::Ipq5332,
         "e6393d201ab084f11bb891efe558e6431d50bdc259b9e8c1b22e54323c0f1f3c",
     ))?;
-    let mut owner = Owner::new(BOOT, vec![0; 2048]);
-    let reserved = check(owner.prepare_transport(h.transport()?, profile, CONTEXT))?;
+    let mut owner = Owner::new(BOOT, profile, vec![0; 2048]);
+    let reserved = check(owner.prepare_transport(h.transport()?, CONTEXT))?;
     let ticket = reserved.ticket();
     assert_eq!(check(h.submit(&mut Some(map(reserved)?)))?, 1);
     check(owner.published(ticket))?;
@@ -842,7 +831,7 @@ fn framed_htt_ingress_uses_only_original_extent_and_rejects_lost_packet() -> Res
     assert_eq!(check(h.tx.refresh(h.tx.identity()))?, 1);
     let _ = check(h.tx.complete(h.tx.identity()))?.ok_or("original TX owner")?;
 
-    let reserved = check(owner.prepare_transport(h.transport()?, profile, CONTEXT))?;
+    let reserved = check(owner.prepare_transport(h.transport()?, CONTEXT))?;
     let ticket = reserved.ticket();
     assert_eq!(check(h.submit(&mut Some(map(reserved)?)))?, 1);
     check(owner.published(ticket))?;
@@ -867,5 +856,40 @@ fn framed_htt_ingress_uses_only_original_extent_and_rejects_lost_packet() -> Res
     h.tx_bus.0.borrow_mut().remote = 8;
     assert_eq!(check(h.tx.refresh(h.tx.identity()))?, 1);
     let _ = check(h.tx.complete(h.tx.identity()))?.ok_or("original TX owner")?;
+    Ok(())
+}
+
+#[test]
+fn response_before_original_doorbell_cannot_be_published() -> Result<(), String> {
+    let mut h = Harness::runtime()?;
+    let profile = check(Profile::from_digest(
+        Chip::Ipq5332,
+        "e6393d201ab084f11bb891efe558e6431d50bdc259b9e8c1b22e54323c0f1f3c",
+    ))?;
+    let mut owner = Owner::new(BOOT, profile, vec![0; 2048]);
+    let reserved = check(owner.prepare_transport(h.transport()?, CONTEXT))?;
+    let ticket = reserved.ticket();
+    let pending = map(reserved)?;
+    check(owner.validate_publication(ticket))?;
+    let event = h
+        .ingress
+        .receive(h.raw.complete(&response(ticket))?, Vec::as_slice, None);
+    assert_eq!(
+        check(owner.observe_event(BOOT, CONTEXT, check(event.result)?, &event.owner))?,
+        Progress::Complete
+    );
+    assert_eq!(
+        owner.validate_publication(ticket),
+        Err(Error::PublicationConflict)
+    );
+    assert_eq!(h.tx_bus.0.borrow().published, [] as [u32; 0]);
+    check(h.transport()?.cancel(pending.reservation, None))?;
+    assert_eq!(
+        owner.cancel_unpublished(ticket),
+        Err(Error::PublicationConflict)
+    );
+    assert_eq!(owner.report(ticket).err(), Some(Error::Unpublished));
+    check(owner.abandon(ticket))?;
+    assert_eq!(owner.validate_publication(ticket), Err(Error::WrongTicket));
     Ok(())
 }
