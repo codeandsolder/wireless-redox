@@ -1201,3 +1201,141 @@ Evidence paths and hashes:
 - capture.c: b44c085750c0517128d41120179a878edd17acfd2a8e1aa64cdc071d6acf0d91
 - replay-native-trace.py: 433d0eb79ca66c8274cd37b9f5237aee85dc642c9a3f91a3c7baa567c401bd6a
 - native-burst.bin: f04b79f9b4e4b2c8e8c769bb4dd04460a872e4ba347972efce22316f2e3b3d59
+
+
+### Multi-channel native burst repeatability — 2026-12-10
+
+Repeated the mode-7 independent warm-up + native burst with the
+same previously linked module
+5b0c8ebce8c2ea844a85e0866cbd4da8d1fc126e0a17fa73a207ec8fec3bf24a
+on 2.4 GHz channels 1, 11, then 6. Physical equipment was not
+intentionally moved; actual antenna separation/path not measured.
+Only channel changed; normal wireless restored after each run.
+Three runs, all six delivered native reports (five previous-dialog
+feedback pairs and terminal dialog zero) per fresh exchange.
+All 21 transactions including warm-ups exactly match independent
+original RV32 fine and both timestamp-lane oracles. All 18 fresh
+reports have zero coefficient uploads, complete frame/report
+accounting and ACKs; no BPF invalid/read/output errors.
+
+| Capture | Channel | Mean service ms | Max service ms | Peer minus local nominal residuals ps |
+|---|---:|---:|---:|---|
+| yeedP0 | 1 | 1.967302 | 2.231755 | 1814703,1816123,1816444,1815768,1815455 |
+| TXi7uu | 11 | 2.153566 | 2.940485 | 1801631,1768417,2193191,1766454,1763811 |
+| 4PofjS | 6 | 1.916330 | 2.244527 | 1796641,1799326,1796875,1796751,1798000 |
+
+Medians 1815768,1768417,1796875 ps respectively. Within-run
+span 1741 ps on channel 1, 2685 ps on channel 6. Prior channel
+6 NZPjJa median 1766662 ps, difference 30213 ps between sessions.
+Channel 11 third dialog 14 residual 2193191 ps vs median
+1768417 ps, local elapsed 113625000 ps vs neighboring ordinary
+114004750/114047000 ps. Firmware arithmetic exactly reproduced
+for this report too; no invalid selector/readback/remap/cleanup.
+Do not silently remove or calibrate away outliers. Its raw interval
+428600 ticks, first correction -28, second correction -25928
+(-26800 fraction/offset plus 872 fine), fine estimate 1117,
+gain and samples retained in the report replay. Raw timing inputs
+and fractional/coarse alignment differ, not a Rust arithmetic
+mismatch. No exact cause of the outlier established.
+All peer error words zero, no finite reported error bound.
+Medians differ across both channel and time, so one constant
+offset is not validated. Ordinary ppm-level clock error over
+~115 us cannot by itself account for ~1.8 us offset (would need
+~1.5% relative rate error); RF delays, reference-point mismatch,
+and firmware/peer-specific calibration still need separation.
+No physical distance claimed.
+
+The expanded compact native-burst.bin fixture contains four
+bursts (original NZPjJa and the three new ones), 24 frame/TMR
+pairs, actual coherent PHY words, original oracle fine, table
+gate/bias, and independently reproduced timestamp lanes. It checks
+actual Rust TimestampCorrection calculation before pairing the
+five follow-ups in each burst through the shared parser. Layout:
+u8 channel, u8 count; repeated LE u16 frame extent, original
+Connac3 frame, 48-byte TMR, eight LE u32 PHY words, LE i16
+fine, u8 gate, LE i32 bias, two LE u64 oracle lanes.
+No assumed calibration constant.
+
+Evidence paths and hashes:
+- yeedP0/burst-receipts.bin: ab4ac6bd4ab0632a6490d388ab7400e19cc77c3e93962505c0be374d9171fa82
+- yeedP0/burst-trace.bin: 265e4bd0a8e2c101fbcc6cd04e48f73e4e9bc27c664476ee5019a4c26d6c11f7
+- yeedP0/channel-summary.json: eda5b4862fadae9b4236ae1824a79e7f790d8416d3b3155dd398393a8276ba8c
+- yeedP0/host-rxd.bin: 180947bcd40c0f08a65568a04aca1b8465340ed62dc6a9226a0b0ad89b8ed291
+- yeedP0/host-rxd.log: 8b1fc655c9da34485797ed04f67fdbada1142e95e3a154d7c9fc5339c9b9dee5
+- yeedP0/hostapd.conf: 07184a610bb5408761b77a528c4cfcbe528cc201b5463b2c8ff6ae0b0d314eee
+- yeedP0/module-sha256.txt: 52d75ea5912aef6f87eaf233938c1402885cd1df684c9d94daeb7feb7594129b
+- yeedP0/repeat-first-capture.bin: da1f3ce8913e4a4994480719b31f7ddba1f9dfeaf9e106d00ca5b6a566b80e27
+- yeedP0/repeat-first-result.bin: ef20cd9fee89bdacdde9fdb4c0abbf0ef41683b0ef56eb2e325b0954a75606ff
+- yeedP0/repeat-first-trace.bin: 4c75ce48a3abdb097518bfe22ab65a5ca5e65e210d1d547d74428e3f401ce108
+- yeedP0/report-1-replay.json: 2974a1c3fdde2626785834e6e031ccf1bac666ab156bff7b5b19029d095d4a82
+- yeedP0/report-1-timestamp-oracle.json: 42ed79cfa18d01038659ebbcc22f2218c76886973eb3befe5f147635f7c58385
+- yeedP0/report-2-replay.json: 997702509edc1b161b1360d9121d3b0712ee9f71caa2692f9c5d608561acf418
+- yeedP0/report-2-timestamp-oracle.json: d74277a0049d984e53bb28113b3bb07cb234f4d0f3d74cac9e33611666c78440
+- yeedP0/report-3-replay.json: 2d830fa61bb1b2b1452ca69541031ba46a24bcd372a5aae6279bd9167e15114e
+- yeedP0/report-3-timestamp-oracle.json: 9812bd87d70f9df8964fab6bba9d607d3cb269098fd2403fe365b274b4aad9d1
+- yeedP0/report-4-replay.json: 94d26c02763a05775fe9299ed4317179bd95321e099dc5745d2fd3a23cfdfe1a
+- yeedP0/report-4-timestamp-oracle.json: 020883fb5f090bd531234736d3913206759d37694eda36fb76885ddf8ec8e26e
+- yeedP0/report-5-replay.json: a41197b61d49fccc010bd5bc16d85bf6b4c4d2e2cce5a56ad6ad7442252206f9
+- yeedP0/report-5-timestamp-oracle.json: 0f823730d2e4de1f1bd6808ca9a0ffbaad77d33a3accb64521fedcd5af440ebe
+- yeedP0/report-6-replay.json: 62bb2f79ae70f1e59495a3502e4fed19bdf9dd0fcf6f1add2ea62e27da082370
+- yeedP0/report-6-timestamp-oracle.json: 4b1f124c70b7b902293288a0c93c63e509ea3a49b773bd54b4499987cdec79ec
+- yeedP0/snapshots.bin: f2d835c790637e2ae7f5cb2e8e7e2149b9dc96775ccf0d642eaaf4cfb2120d6f
+- yeedP0/warm-baseline.bin: cfad30bb4f855eb74c334d62b1af0b76b994883b65e226bb9967ba8cb0bd85c1
+- yeedP0/warm-replay.json: 4269d41dcd20abe74aeb0369657d92c5a283582840d43196de2f812428360156
+- yeedP0/warm-snapshots.bin: 86769b3ca938186789d638815dacc9c4c734cb6cdcc0f52c9b5fecb5fcdeda3e
+- yeedP0/warm-timestamp-oracle.json: e298f2072fb3fa3fe5e1b2d27562b73f393f3fc644d888e1176a196b165ab97d
+- TXi7uu/burst-receipts.bin: 2b43ffceac649a7aa866ce7dae2a7bd289e1196c503fb63c64be202c49ce3620
+- TXi7uu/burst-trace.bin: 7a896697f30d7c5221535687f1440158b3323abc38910f9f9a719e0582275033
+- TXi7uu/channel-summary.json: 52af6a65e2767b6f31d01b37ce7208bb9ccc38530ec704db9a3e4c891e8a9576
+- TXi7uu/host-rxd.bin: f752b665c1cd60d06e116a13ba84bccaf792005c4dd094201ca98a7a4657700e
+- TXi7uu/host-rxd.log: fe8e0b22c58a8a9f95c7cc8d3a5db4dc450dda9af3e3a28ba582e9f4c931c4b3
+- TXi7uu/hostapd.conf: 30d73a2be6e3316e1df53126f63fe3acd0f8af969ce866cd9458e78e1222702f
+- TXi7uu/module-sha256.txt: 52d75ea5912aef6f87eaf233938c1402885cd1df684c9d94daeb7feb7594129b
+- TXi7uu/repeat-first-capture.bin: b26fd38b0dfbe2de9c1e0ea1bcad780d71cf0be9020d37f7ae9cd6b08b7afcd8
+- TXi7uu/repeat-first-result.bin: a6364b90ed870f42557384857fb80a098b22fdfe05952985a3e6258984184a90
+- TXi7uu/repeat-first-trace.bin: 502810485ce8b6933ae8ffb976db18924615cdc0e870e4314c56acef77eb048f
+- TXi7uu/report-1-replay.json: 7b904117c177ebc3d4c1ff68d1544b78132d9c4deaffe3e32b99250ae7bd29df
+- TXi7uu/report-1-timestamp-oracle.json: 292a59a43d36925f114efd67d1e0a5bb7d5a0477b0148dcdd62e134cd7754689
+- TXi7uu/report-2-replay.json: 840c2ec4bd878bae20dc107266578e9d38210c7f8ac69dc27a920026aa679297
+- TXi7uu/report-2-timestamp-oracle.json: 6de6206716862a4056632a6b837b470cb47ab10101c2b930f3a52fadd9b1000d
+- TXi7uu/report-3-replay.json: f031def54afff1c86043f7aa11197ffd5232dfa489a7e55b47342e7f088a8173
+- TXi7uu/report-3-timestamp-oracle.json: a7873d71db0d926d1d5c2e2c97fb61374c6054a5c65fd7a32f97dee9a32c796f
+- TXi7uu/report-4-replay.json: f8fd77ae12c4d1aa48200f8a239531fd30aacc2f1b56a4899a6fa5cdc82e2921
+- TXi7uu/report-4-timestamp-oracle.json: 8cf62d5035e3f8a7f0bc84a751a2d9f226674eb216a9a8f83c76d57049d8376a
+- TXi7uu/report-5-replay.json: 5f05991c98caeb09e703f94274f9799c56f2f26e93cae3c32b733a3bafd13240
+- TXi7uu/report-5-timestamp-oracle.json: f4aca07f616e5ed994b2568f105e6397aa6d9910640b49d1c8ebf04bffe00ac6
+- TXi7uu/report-6-replay.json: 30df174dde04fe21848122efd42d62345eb41247cd29e5a44209c9352e562823
+- TXi7uu/report-6-timestamp-oracle.json: 6aaf2b01e37f33d91617f54e7956a36f09d2c33d494895235eef3cd679c7a64c
+- TXi7uu/snapshots.bin: 835c6066fb72a9bda59ca963341891198044b3e284a48bae38cc97fbf1145246
+- TXi7uu/warm-baseline.bin: 9ce5cedc7ccd04ed1f11a2d5d0b9c5ace3da7baff4dc8626a6bc4e7766ab577c
+- TXi7uu/warm-replay.json: 60631aa8b402091d48d451559ad8e446095ee319a36a031acff1888fb2ff00be
+- TXi7uu/warm-snapshots.bin: bc8688d79e1a2ad2f59a0363594618d471207e87dd20515fdafe59bf7d56397f
+- TXi7uu/warm-timestamp-oracle.json: 8356a660bb567d8ad243d1a3d0cc903b33ef6af2d058b0bf08e22cb6a8a75a33
+- 4PofjS/burst-receipts.bin: 3d63056098643a54f12cdde9e151fa322f8f2c9a95046d7811175d9f6c9d04e9
+- 4PofjS/burst-trace.bin: c1d8fd29a51180965694469a8340900d80798e1870b61d20b1404007d8cd58c8
+- 4PofjS/channel-summary.json: 2864e7c4f20437cd6038d8b888027846ee70988e8ef20600048a2f685920141f
+- 4PofjS/host-rxd.bin: edead960ed8e67bb8981a799df93a6e72c746a8b2cd739de858f94d44f44195d
+- 4PofjS/host-rxd.log: 7eabaf0974f303952c7676508a22ccb2c37205429bf59120031bab34b4da8ca6
+- 4PofjS/hostapd.conf: 6287f3fa8df651fb7180e0ebeda5d4441d9fe105440e1612a4e7be42291ccd17
+- 4PofjS/module-sha256.txt: 52d75ea5912aef6f87eaf233938c1402885cd1df684c9d94daeb7feb7594129b
+- 4PofjS/repeat-first-capture.bin: e6f28f43f2b2793cfe3554ae286d16f97613ab50cea5f740193529f6738e0e82
+- 4PofjS/repeat-first-result.bin: 5bae2094f7da3b130de577ec3a327e594a3c38b838b4e4599e087c32ef32383a
+- 4PofjS/repeat-first-trace.bin: a70c78b3edd39e1f31d746e0a0c4922d1747da2df724de1db8ded87fea1f2808
+- 4PofjS/report-1-replay.json: 0984ff8dbaca5bb3efce485086f0989353304f3b9e17c4f1205e9218f17847f0
+- 4PofjS/report-1-timestamp-oracle.json: b510c74accf4bed888ef9f8d3000cb653e00e9f4f4c6bfc6a9ec41cf9f343a4e
+- 4PofjS/report-2-replay.json: 51221cb95e44f0b0020b4b8bc55e0a570f99612f56c35fbd9023b5766c44c6f5
+- 4PofjS/report-2-timestamp-oracle.json: a0c4ffaa79141eb1e4cee39418e13a9d83e4a02a6ca0625c7b87619415c761da
+- 4PofjS/report-3-replay.json: 7f4edc8a5a0598c8a4680b2dfb0c6bb8185dd33f1986d5d26f45dd277bce7564
+- 4PofjS/report-3-timestamp-oracle.json: 968615486cafd05a43cddab049b1dd5c0142d70e6a29cff7f8352d6fffb497c6
+- 4PofjS/report-4-replay.json: 1b43fdf52bfdfe69f6aaefc13f3ead574ee5f7f10a45091b338b4e6e5e40485f
+- 4PofjS/report-4-timestamp-oracle.json: 184cdbdfb04361d6e8169d892d7395cfc5e5b9508dc73b192d6ac01c5eece0e5
+- 4PofjS/report-5-replay.json: 0a73e922e1e1d651381bb98f2209df0573a01fcd9115cff086f098f1646edc3e
+- 4PofjS/report-5-timestamp-oracle.json: 72869dc1be93085232c3517c6bfc58be59e478a9937907988d8b1243cfeed707
+- 4PofjS/report-6-replay.json: d1d4b583b632501385f73b863bb60e6b38f74d1385321473df95ebdd45b2866f
+- 4PofjS/report-6-timestamp-oracle.json: f8b452ed23ca1e06760f2c94b4ce40b9790243ca48ca5070cfb2292865275aca
+- 4PofjS/snapshots.bin: e706c08e6351f79e8b931c59d1ad4c6cfd4efe9c84effa60a832dd4213d02f8d
+- 4PofjS/warm-baseline.bin: af6dbb8d724ee28f37640b136da448d9fa5e48534685d0cedb4ab9c3c7dad281
+- 4PofjS/warm-replay.json: ecb9ee9f25d134b75708d05adab5f597ddd2730edeb3a719532c99dd2fc85664
+- 4PofjS/warm-snapshots.bin: 7bbe8c07e83bb7b2b73e1478b357c86c143ff32d47630872a991d62f96203c57
+- 4PofjS/warm-timestamp-oracle.json: 132489db5ab90b84972d2726b03d992da7b9567574854637de1e9ac19598d013
+- native-burst.bin: 783a1b4a5fe3b799b3b213c1339a928109331d87c40c9238e847d567c7ed86c3
