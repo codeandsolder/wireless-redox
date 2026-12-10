@@ -160,10 +160,13 @@ fn connect(sta: &mut Station, request: Request) -> Result<(ConnectionId, Link, T
     let link_owner = some(request.target.link(0))?;
     let (id, effect) = check(sta.start(request, 0))?;
     let prep = ticket(effect, Work::Prepare)?;
+    assert_eq!(sta.driver_work(prep), Ok(Work::Prepare(prep)));
     let auth = ticket(
         check(sta.prepared(prep, true, 1))?,
         Work::SendAuthentication,
     )?;
+    assert_eq!(sta.driver_work(auth), Err(Error::Stale));
+    assert_eq!(sta.driver_work(prep), Err(Error::Stale));
     let mark = ticket(
         receive(
             sta,
@@ -177,7 +180,9 @@ fn connect(sta: &mut Station, request: Request) -> Result<(ConnectionId, Link, T
         Work::MarkAuthenticated,
     )?;
     assert!(sta.tx_status(auth, true, 3).is_err());
+    assert_eq!(sta.driver_work(mark), Ok(Work::MarkAuthenticated(mark)));
     let assoc = assoc_ticket(check(sta.authenticated(mark, true, 3))?, None)?;
+    assert_eq!(sta.driver_work(mark), Err(Error::Stale));
     let (t, first) = install(receive(
         sta,
         source(id, link_owner, 0),
@@ -187,6 +192,7 @@ fn connect(sta: &mut Station, request: Request) -> Result<(ConnectionId, Link, T
         ASSOC_OK,
         4,
     )?)?;
+    assert_eq!(sta.driver_work(t), Ok(Work::InstallAssociation(t, first)));
     assert_eq!(first.links, 1);
     assert_eq!(first.aid.map(core::num::NonZeroU16::get), Some(7));
     assert!(sta.tx_status(assoc, true, 5).is_err());
@@ -411,14 +417,27 @@ fn exercise_port_revocation(
     let id = rx.connection;
     let port_ticket = port(check(sta.port(id, true, drain_or_deadline + 3))?, true)?;
     assert_eq!(
+        check(sta.pending_port_admission(port_ticket))?,
+        Admission::Data
+    );
+    assert_eq!(
         check(sta.port(id, false, drain_or_deadline + 4))?,
         Effect::NONE
     );
     assert_eq!(sta.admission(rx), Admission::ControlPort);
+    assert_eq!(
+        check(sta.pending_port_admission(port_ticket))?,
+        Admission::ControlPort
+    );
     let close = port(
         check(sta.port_result(port_ticket, true, drain_or_deadline + 5))?,
         false,
     )?;
+    assert_eq!(
+        check(sta.pending_port_admission(close))?,
+        Admission::ControlPort
+    );
+    assert!(sta.pending_port_admission(port_ticket).is_err());
     assert_eq!(sta.admission(rx), Admission::ControlPort);
     assert!(
         sta.port_result(port_ticket, true, drain_or_deadline + 6)
@@ -923,6 +942,54 @@ fn standalone_mlo_extends_exact_primary_and_gates_dormant_links() -> Test {
     check(sta.port_result(opening, true, 10))?;
     assert_eq!(sta.admission(source(id, primary, 0)), Admission::Data);
     assert_eq!(sta.admission(source(id, secondary, 3)), Admission::Closed);
+    check_secondary_management(&mut sta, id, primary, secondary)
+}
+
+fn check_secondary_management(
+    sta: &mut Station,
+    id: ConnectionId,
+    primary: Link,
+    secondary: Link,
+) -> Test {
+    // Dormant data link is still part of the associated management
+    // topology. Public/action/beacon ingress retains its exact link.
+    assert_eq!(
+        receive(
+            sta,
+            source(id, secondary, 3),
+            secondary.local,
+            secondary.peer,
+            13,
+            &[4, 0],
+            11
+        )?,
+        Effect::NONE
+    );
+    let mut beacon = [0; 36];
+    beacon[0] = 0x80;
+    beacon[4..10].fill(255);
+    beacon[10..16].copy_from_slice(&secondary.peer.bytes());
+    beacon[16..22].copy_from_slice(&secondary.peer.bytes());
+    let parsed = check(Frame::parse(&beacon))?;
+    let admitted = Admitted {
+        header: check(Header::parse(parsed))?,
+        wire_header: parsed.header(),
+        body: parsed.body(),
+        proof: None,
+    };
+    let mut scratch = Scratch {
+        multi_link: &mut [],
+        profile: &mut [],
+    };
+    assert_eq!(
+        check(sta.receive(source(id, secondary, 3), &admitted, &mut scratch, 12))?,
+        Effect::NONE
+    );
+    assert!(
+        sta.receive(source(id, primary, 0), &admitted, &mut scratch, 12)
+            .is_err()
+    );
+    assert!(sta.connected());
     Ok(())
 }
 
@@ -1494,4 +1561,112 @@ fn deadline_delay_uses_wrapping_monotonic_time() {
     assert_eq!(remaining_ms(101, 100), 0);
     assert_eq!(remaining_ms(u64::MAX - 4, 5), 10);
     assert_eq!(remaining_ms(2, u64::MAX - 4), 0);
+}
+
+#[test]
+fn live_notice_admission_tracks_original_phase_and_peer() -> Test {
+    let mut sta = station(true, false)?;
+    let (id, link, install) = connect(
+        &mut sta,
+        request(1, 2, AuthOwner::Open, RequestKind::Connect, Security::Open)?,
+    )?;
+    assert!(!sta.accepts_notice(Notice::Port(id, true)));
+    let effect = check(sta.installed(install, true, 6))?;
+    let associated = some(effect.notice)?;
+    assert!(sta.accepts_notice(associated));
+    assert!(!sta.accepts_notice(Notice::Port(id, true)));
+    let ticket = port(effect, true)?;
+    let opened = some(check(sta.port_result(ticket, true, 8))?.notice)?;
+    assert!(sta.accepts_notice(opened));
+    assert!(!sta.accepts_notice(Notice::Port(id, false)));
+    let (ticket, _) = drain(
+        check(sta.disconnect(id, DisconnectKind::Disassociation, 8, false, 9))?,
+        Cause::Local(DisconnectKind::Disassociation, 8),
+    )?;
+    assert!(!sta.accepts_notice(associated));
+    assert!(!sta.accepts_notice(opened));
+    check(sta.drained(ticket, 10))?;
+    assert!(!sta.accepts_notice(associated));
+    let (new, _, _) = connect(
+        &mut sta,
+        request(3, 4, AuthOwner::Open, RequestKind::Connect, Security::Open)?,
+    )?;
+    assert_ne!(new, id);
+    assert_eq!(sta.admission(source(id, link, 0)), Admission::Closed);
+    assert!(!sta.accepts_notice(associated));
+    Ok(())
+}
+
+#[test]
+fn administrative_drain_supersedes_unexecuted_work_without_losing_notices() -> Test {
+    let mut sta = station(true, false)?;
+    let (first, initial) = check(sta.start(
+        request(1, 2, AuthOwner::Open, RequestKind::Connect, Security::Open)?,
+        0,
+    ))?;
+    let prepare = ticket(initial, Work::Prepare)?;
+    let mut pending = Some(initial);
+    let admin = check(sta.down(1))?;
+    let (draining, original) = drain(admin, Cause::Down)?;
+    assert!(!original.transmit && !original.connected);
+    assert_eq!(
+        check(sta.take_effect(&mut pending, Some(&admin)))?,
+        Some(admin)
+    );
+    assert!(pending.is_none());
+    assert!(sta.prepared(prepare, true, 2).is_err());
+    let recovery = check(sta.expire(draining, 1001))?;
+    assert_eq!(check(sta.retirement(draining))?, original);
+    assert_eq!(
+        check(sta.take_effect(&mut pending, Some(&admin)))?,
+        Some(recovery)
+    );
+    let completed = check(sta.drained(draining, 1002))?;
+    assert_eq!(
+        completed.notice,
+        Some(Notice::Disconnected(first, original))
+    );
+    check(sta.up())?;
+
+    let (second, initial2) = check(sta.start(
+        request(3, 4, AuthOwner::Open, RequestKind::Connect, Security::Open)?,
+        1003,
+    ))?;
+    assert_ne!(first, second);
+    let auth = check(sta.prepared(ticket(initial2, Work::Prepare)?, true, 1004))?;
+    assert!(matches!(auth.work, Work::SendAuthentication(_)));
+    let admin2 = check(sta.down(1005))?;
+    let (draining2, original2) = drain(admin2, Cause::Down)?;
+    pending = Some(auth);
+    // The old administrative ticket cannot consume the new work.
+    assert!(sta.take_effect(&mut pending, Some(&admin)).is_err());
+    assert_eq!(pending, Some(auth));
+    // A real retained notice from the old attempt still has precedence.
+    pending = Some(completed);
+    assert_eq!(
+        check(sta.take_effect(&mut pending, Some(&admin2)))?,
+        Some(completed)
+    );
+    // A foreign, work-only receipt is not silently discarded.
+    pending = Some(initial);
+    assert_eq!(
+        sta.take_effect(&mut pending, Some(&admin2)),
+        Err(Error::Stale)
+    );
+    assert_eq!(pending, Some(initial));
+    // The unexecuted authentication TX is superseded, but the actual
+    // exposed peer still requires the exact physical drain.
+    pending = Some(auth);
+    assert_eq!(
+        check(sta.take_effect(&mut pending, Some(&admin2)))?,
+        Some(admin2)
+    );
+    assert!(pending.is_none());
+    assert_eq!(sta.up(), Err(Error::Busy));
+    assert_eq!(
+        check(sta.drained(draining2, 1006))?.notice,
+        Some(Notice::Disconnected(second, original2))
+    );
+    check(sta.up())?;
+    Ok(())
 }

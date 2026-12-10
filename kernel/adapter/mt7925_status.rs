@@ -20,6 +20,7 @@ use kernel::{
 };
 use wireless_mt7925::{
     mac_rx::{self, Metadata},
+    pci::RingKind,
     rx::PacketKind,
     rx_normalize::{self, Context},
 };
@@ -758,8 +759,13 @@ impl<T: Send + 'static, C: Delivery<T>, M: MacRx> MacRx for RxStatus<T, C, M> {
         self.mac.reverse_context(epoch, metadata)
     }
 
-    fn data(&mut self, epoch: Epoch, frame: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result {
-        self.mac.data(epoch, frame)
+    fn data(
+        &mut self,
+        epoch: Epoch,
+        kind: RingKind,
+        frame: rx_normalize::Frame<'_, '_, CpuPacket>,
+    ) -> Result {
+        self.mac.data(epoch, kind, frame)
     }
 
     fn status(&mut self, epoch: Epoch, report: Status) -> Result {

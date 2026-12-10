@@ -14,6 +14,7 @@ use wireless_mac80211::{
         topology::{Address, Target as Topology},
         wire,
     },
+    pmf,
     runtime::tx::PortPolicy,
 };
 
@@ -21,11 +22,99 @@ use crate::{
     dispatch::{
         self, Context, Error, Limits, Operation, Policy, Result, Target, bss,
         owners::{self, ConnectionBinding},
+        replies,
         station::{self, Connect, ControlPort, Mode},
     },
     inventory::{ProfileSource, Registry},
     nl80211::decoder::{Features, INDEX_LEN, RequestHeader},
 };
+
+/// The exact original initial request's terminal identity, captured
+/// before draining its native owner. The returned original request
+/// allocations remain retained until this event is joined.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PrivateTerminal {
+    connection: mlme::ConnectionId,
+    kind: mlme::RequestKind,
+    peer: [u8; 6],
+    retirement: mlme::Retirement,
+}
+
+impl PrivateTerminal {
+    /// Capture the exact native request before its private peer is returned.
+    ///
+    /// # Errors
+    /// The ticket does not own an unconnected, nontransmitting drain.
+    pub fn capture(native: &mlme::Station, ticket: Ticket) -> Result<Self> {
+        let retirement = native.retirement(ticket).map_err(owners::mlme_error)?;
+        if retirement.connected || retirement.transmit {
+            return Err(Error::STALE);
+        }
+        let request = native.request(ticket.connection()).ok_or(Error::STALE)?;
+        Ok(Self {
+            connection: ticket.connection(),
+            kind: request.kind,
+            peer: request.target.peer().bytes(),
+            retirement,
+        })
+    }
+
+    /// The original connection incarnation.
+    #[must_use]
+    pub const fn connection(self) -> mlme::ConnectionId {
+        self.connection
+    }
+
+    /// Emit the terminal notification for the exact retired request.
+    ///
+    /// # Errors
+    /// The notice has another incarnation or exposed association, or the
+    /// output cannot represent the event.
+    pub fn encode(
+        self,
+        notice: mlme::Notice,
+        mlme: replies::Mlme,
+        output: replies::Encoding<'_>,
+    ) -> dispatch::Result<replies::Event> {
+        let mlme::Notice::Disconnected(id, retirement) = notice else {
+            return Err(dispatch::Error::STALE);
+        };
+        if id != self.connection || retirement != self.retirement {
+            return Err(dispatch::Error::STALE);
+        }
+        // No frame was received during private preparation. The split
+        // SME's no-response notification carries the original peer;
+        // the combined SME receives a failed connection result.
+        match self.kind {
+            mlme::RequestKind::Authenticate => {
+                mlme.timeout(replies::MlmeFrame::Authentication, self.peer, output)
+            }
+            mlme::RequestKind::Connect => {
+                let status = match retirement.cause {
+                    mlme::Cause::Timeout => replies::ConnectStatus::Timeout(0),
+                    mlme::Cause::Rejected(status) if status != 0 => {
+                        replies::ConnectStatus::Status(status)
+                    }
+                    _ => replies::ConnectStatus::Status(1), // IEEE unspecified failure
+                };
+                mlme.connection(
+                    replies::Connection {
+                        peer: Some(self.peer),
+                        outcome: replies::ConnectionOutcome::Connect {
+                            status,
+                            assoc_encrypted: false,
+                        },
+                        request_ies: None,
+                        response_ies: None,
+                        links: &[],
+                        fils: replies::Fils::default(),
+                    },
+                    output,
+                )
+            }
+        }
+    }
+}
 
 /// Original trusted transport facts, retained separately from untrusted bytes.
 #[derive(Clone, Copy, Debug)]
@@ -57,6 +146,7 @@ pub struct Request<B> {
     port: ControlPort,
     policy: PortPolicy,
     handshake_1x: bool,
+    mfp: u32,
 }
 
 impl<B> fmt::Debug for Request<B> {
@@ -108,7 +198,7 @@ impl<B: AsRef<[u8]>> Request<B> {
 
     fn fields(
         command: &dispatch::Command<'_>,
-    ) -> Result<(Target, Mode, ControlPort, PortPolicy, bool)> {
+    ) -> Result<(Target, Mode, ControlPort, PortPolicy, bool, u32)> {
         let (Operation::Authenticate(request)
         | Operation::Associate(request)
         | Operation::Connect(request)) = command.operation
@@ -129,13 +219,21 @@ impl<B: AsRef<[u8]>> Request<B> {
             port,
             policy,
             crypto.handshake_1x,
+            crypto.mfp,
         ))
     }
 
     fn retain(
         buffer: &mut Option<B>,
         transport: Transport,
-        (target, mode, port, policy, handshake_1x): (Target, Mode, ControlPort, PortPolicy, bool),
+        (target, mode, port, policy, handshake_1x, mfp): (
+            Target,
+            Mode,
+            ControlPort,
+            PortPolicy,
+            bool,
+            u32,
+        ),
     ) -> Result<Self> {
         Ok(Self {
             buffer: buffer.take().ok_or(Error::INVALID)?,
@@ -145,6 +243,7 @@ impl<B: AsRef<[u8]>> Request<B> {
             port,
             policy,
             handshake_1x,
+            mfp,
         })
     }
 
@@ -171,19 +270,22 @@ impl<B: AsRef<[u8]>> Request<B> {
     ///
     /// # Errors
     /// Invalid retained request, closed cache or no eligible matching BSS.
-    pub fn select_bss<T: AsRef<[u8]>, S: AsRef<[bss::Slot<T>]> + AsMut<[bss::Slot<T>]>>(
+    pub fn select_bss<T: AsRef<[u8]>, S: AsRef<[bss::Slot<T>]> + AsMut<[bss::Slot<T>]>, Q>(
         &self,
         cache: &mut bss::Cache<T, S>,
         decode: &mut Decode<'_>,
         now: u64,
-        eligible: impl Fn(&bss::View<'_>) -> bool,
-    ) -> Result<bss::Hold> {
+        mut eligible: impl FnMut(&Connect<'_>, &bss::View<'_>) -> Option<Q>,
+    ) -> Result<(bss::Hold, Q)> {
         let request = self.view(decode)?;
         if request.mode == Mode::Associate {
             return Err(Error::INVALID);
         }
         cache.select(request.bss, now, |view| {
-            view.id.wiphy() == self.target.id().wiphy() && eligible(view)
+            if view.id.wiphy() != self.target.id().wiphy() {
+                return None;
+            }
+            eligible(&request, view)
         })
     }
 
@@ -197,6 +299,12 @@ impl<B: AsRef<[u8]>> Request<B> {
     #[must_use = "qualify the exact interface incarnation"]
     pub const fn target(&self) -> Target {
         self.target
+    }
+
+    /// Exact accepted station operation.
+    #[must_use]
+    pub const fn mode(&self) -> Mode {
+        self.mode
     }
 
     /// Original sender namespace, retained independently of the connection
@@ -226,7 +334,7 @@ impl<B: AsRef<[u8]>> Request<B> {
 }
 
 /// Actual algorithm selected from the qualified capabilities and BSS security.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Authentication {
     /// Selected nl80211 authentication selector, including for automatic mode.
     pub algorithm: u32,
@@ -423,6 +531,18 @@ pub enum DriverCompletion {
     Firmware(core::result::Result<mlme::topology::Association, u16>),
 }
 
+mod security;
+
+/// Management protection selected against the actual association IEs,
+/// distinct from the original nl80211 request's MFP preference.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ManagementProtection {
+    /// Negotiated protected management frames.
+    pub pmf: bool,
+    /// Negotiated beacon protection.
+    pub beacon: bool,
+}
+
 /// Original connection resources kept through all native MLME transitions.
 /// The driver keeps any other peer/link/key/physical owners for this ID.
 #[derive(Debug)]
@@ -433,6 +553,7 @@ pub struct Connection<B> {
     authentication: Authentication,
     transmission: Option<Ticket>,
     association: Option<Request<B>>,
+    management: Option<ManagementProtection>,
 }
 
 /// Returned only after the actual native drain acknowledgment.
@@ -538,6 +659,7 @@ impl<B: AsRef<[u8]>> Connection<B> {
                 authentication: selected.authentication,
                 transmission: None,
                 association: None,
+                management: None,
             },
             effect,
         ))
@@ -562,8 +684,7 @@ impl<B: AsRef<[u8]>> Connection<B> {
         let view = owner.view(decode)?;
         selected.authentication.validate(&view, decode.limits)?;
         let hold = selected.bss.as_ref().ok_or(Error::INVALID)?;
-        let bss = cache.view(hold.id(), now).ok_or(Error::STALE)?;
-        validate_bss(&bss, &selected.topology, &view)?;
+        Self::validate_selected(cache, hold, &selected.topology, &view, now)?;
         let selection = owners::Selected {
             bss: hold,
             topology: selected.topology,
@@ -578,6 +699,18 @@ impl<B: AsRef<[u8]>> Connection<B> {
             &selection,
             now,
         )
+    }
+
+    #[inline(never)]
+    fn validate_selected<T: AsRef<[u8]>, S: AsRef<[bss::Slot<T>]> + AsMut<[bss::Slot<T>]>>(
+        cache: &bss::Cache<T, S>,
+        hold: &bss::Hold,
+        topology: &Topology,
+        request: &Connect<'_>,
+        now: u64,
+    ) -> Result<()> {
+        let view = cache.view(hold.id(), now).ok_or(Error::STALE)?;
+        validate_bss(&view, topology, request)
     }
 
     /// Exact original native connection and socket identity.
@@ -604,6 +737,85 @@ impl<B: AsRef<[u8]>> Connection<B> {
         match self.primary.mode {
             Mode::Connect => Some(&self.primary),
             _ => self.association.as_ref(),
+        }
+    }
+
+    /// Retain the actual selected management protection policy once.
+    /// The caller qualifies it against the retained BSS and complete
+    /// association IEs before publishing the association transmission.
+    /// An optional MFP request does not by itself establish negotiation.
+    /// # Errors
+    /// Incompatible requested policy, stale owner or conflicting selection.
+    pub fn qualify_management(
+        &mut self,
+        native: &mlme::Station,
+        id: mlme::ConnectionId,
+        selected: ManagementProtection,
+    ) -> Result<()> {
+        if id != self.binding.id() || native.current() != Some(id) {
+            return Err(Error::STALE);
+        }
+        let request = self.association().ok_or(Error::NOT_CONNECTED)?;
+        let compatible = match request.mfp {
+            0 => !selected.pmf,
+            1 => selected.pmf,
+            2 => true,
+            _ => false,
+        };
+        if !compatible || (selected.beacon && !selected.pmf) {
+            return Err(Error::INVALID);
+        }
+        if self.management.is_some_and(|old| old != selected) {
+            return Err(Error::BUSY);
+        }
+        self.management = Some(selected);
+        Ok(())
+    }
+
+    /// The original shared MLME determines association state. The original
+    /// native replay table independently supplies pairwise key history.
+    /// # Errors
+    /// Stale owner or required/optional MFP selection not yet qualified.
+    pub fn management_peer(&self, native: &mlme::Station) -> Result<pmf::Peer> {
+        if native.current() != Some(self.binding.id()) {
+            return Err(Error::STALE);
+        }
+        let selected = match (self.association(), self.management) {
+            (_, Some(selected)) => selected,
+            (None, None) => ManagementProtection::default(),
+            (Some(request), None) if request.mfp == 0 => ManagementProtection::default(),
+            _ => return Err(Error::BUSY),
+        };
+        Ok(pmf::Peer::Known {
+            associated: native.connected(),
+            pmf: selected.pmf,
+            pairwise_required: false,
+            beacon_required: selected.beacon,
+            encrypted_association: matches!(
+                station::algorithm_from_uapi(self.authentication.algorithm)?.wire(),
+                4..=6
+            ),
+        })
+    }
+
+    /// Authentication precedes association protection negotiation. Only
+    /// the authenticated original receive path may select this policy
+    /// for an actual authentication subtype. Never bypass live PMF.
+    /// # Errors
+    /// Stale owner or unqualified policy on an established connection.
+    pub fn authentication_peer(&self, native: &mlme::Station) -> Result<pmf::Peer> {
+        match self.management_peer(native) {
+            Err(Error::BUSY) if !native.connected() => Ok(pmf::Peer::Known {
+                associated: false,
+                pmf: false,
+                pairwise_required: false,
+                beacon_required: false,
+                encrypted_association: matches!(
+                    station::algorithm_from_uapi(self.authentication.algorithm)?.wire(),
+                    4..=6
+                ),
+            }),
+            result => result,
         }
     }
 
@@ -752,7 +964,9 @@ impl<B: AsRef<[u8]>> Connection<B> {
     }
 
     /// Borrow the original accepted association request for an actual
-    /// current association/reassociation TX, not a comeback timer.
+    /// current association/reassociation TX, not a comeback timer. This
+    /// inspection precedes protection qualification; the physical encoder
+    /// and publication owner must check `management_peer` before sending.
     /// # Errors
     /// Stale or wrong-phase operation or invalid retained request.
     pub fn association_tx<'a>(

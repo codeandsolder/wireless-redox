@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Connac3 immediate scan request and completion records.
 //!
-//! The reference firmware completion has no documented request identity.
-//! The off-channel owner retains the lane until terminal evidence and an
-//! external event-drain fence; the command sequence alone is not that fence.
+//! The immediate completion echoes the full eight-bit request sequence
+//! (seven-bit counter and radio selector). The off-channel owner retains
+//! the lane until terminal evidence and an external event-drain fence;
+//! matching a wrapping wire sequence alone is not that fence.
 
 use wireless_ieee80211::{channel::Band, element::Elements};
 
@@ -13,6 +14,9 @@ use crate::{
     regulatory::{Access, Permit, Regulatory},
     tlv,
 };
+
+/// Revision-bound autonomous scan retirement observation.
+pub mod retirement;
 
 /// Unified scan request/cancel command.
 pub const COMMAND: Command = Command::Unified {
@@ -438,12 +442,30 @@ pub const fn cancel(bss: u8, sequence: u8) -> Result<[u8; 12], Error> {
     Ok([sequence, bss, 0, 0, 2, 0, 8, 0, 0, 0, 0, 0])
 }
 
+/// The exact immediate scan result, including the original wire identity.
+/// The basic record is confirmed by raw Wyse 20260813113118 MCU captures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Immediate {
+    /// Request sequence, including the high radio-selection bit.
+    pub sequence: u8,
+    /// Number of completed scan channels.
+    pub completed_channels: u8,
+    /// Firmware scan state at completion.
+    pub state: u8,
+    /// Firmware basic record version.
+    pub version: u8,
+    /// Firmware PNO-enabled indication.
+    pub pno_enabled: bool,
+    /// Beacon count accumulated during scanning.
+    pub beacon_count: u32,
+}
+
 /// Complete validated scan notification. The country hint is not an
 /// authorization to change policy; the platform regulatory owner decides.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Completion {
-    /// Immediate scan terminal record was present.
-    pub done: bool,
+    /// Immediate scan terminal record with its exact wire identity.
+    pub immediate: Option<Immediate>,
     /// Channel-information country hint (including original third byte).
     pub country: Option<[u8; 3]>,
     /// Scheduled-scan result notification was present.
@@ -455,13 +477,25 @@ pub struct Completion {
 /// # Errors
 /// Truncated prefix, malformed records or duplicate terminal/hint records.
 pub fn completion(payload: &[u8]) -> Result<Completion, Error> {
-    let mut input = payload.get(4..).ok_or(Error::Geometry)?;
+    let [sequence, _, _, _] = *payload.first_chunk::<4>().ok_or(Error::Geometry)?;
+    let mut input = &payload[4..];
     let mut event = Completion::default();
     while !input.is_empty() {
         let (record, rest) = tlv::split(input)?;
         input = rest;
         match record.tag {
-            0 if !event.done => event.done = true,
+            0 if event.immediate.is_none() => {
+                let [completed_channels, state, version, pno, a, b, c, d] =
+                    *record.body.first_chunk::<8>().ok_or(Error::Geometry)?;
+                event.immediate = Some(Immediate {
+                    sequence,
+                    completed_channels,
+                    state,
+                    version,
+                    pno_enabled: pno != 0,
+                    beacon_count: u32::from_le_bytes([a, b, c, d]),
+                });
+            }
             2 if event.country.is_none() => {
                 let body = record.body.first_chunk::<4>().ok_or(Error::Geometry)?;
                 event.country = Some([body[1], body[2], body[3]]);
