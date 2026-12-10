@@ -35,6 +35,7 @@ use super::{
 /// frame until its effect has been executed or definitively retired.
 /// A failed effect must not retry authentication or synthesize success.
 pub(crate) trait Effects: Send + Sync + 'static {
+    fn admitting(&self) -> bool;
     fn accepted(&self, routed: Routed);
     fn rejected(&self, reason: Rejection, notification: dispatch::Result<bool>);
     /// A definitive local BA timeout result, outside all service gates.
@@ -153,6 +154,9 @@ where
     Executor: Effects,
 {
     fn receive(&self, packet: ManagementPacket) {
+        if !self.effects.admitting() {
+            return;
+        }
         let result = {
             let mut phase = self.phase.lock();
             match &mut *phase {
@@ -169,6 +173,9 @@ where
     }
 
     fn inactive(&self, event: ba::Inactive) {
+        if !self.effects.admitting() {
+            return;
+        }
         let result = {
             let phase = self.phase.lock();
             match &*phase {

@@ -408,6 +408,9 @@ static PMF_NOTICE_JOIN: fn(
 ) -> DResult<()> = |ingress, notices| ingress.join_notices(notices);
 struct ManagementEffects;
 impl super::mt7925_runtime_control::service::Effects for ManagementEffects {
+    fn admitting(&self) -> bool {
+        true
+    }
     fn wake(&self) {}
     fn accepted(&self, _: super::mt7925_runtime_control::ingress::Routed) {}
     fn rejected(&self, _: super::mt7925_runtime_control::ingress::Rejection, _: DResult<bool>) {}
@@ -1146,7 +1149,6 @@ static PREPARE_NATIVE_PEER: fn(
     &ManagementTransport,
     mlme::Ticket,
     &wireless_mt7925::board_policy::Board<&'static [wireless_mt7925::board_policy::PowerRange]>,
-    wireless_mt7925::control::ChannelContext,
 ) -> DResult<mlme::Effect> = ManagementTransport::prepare_peer;
 #[used]
 static REVOKE_CLIENT: fn(&mut Shared, InterfaceId, mlme::Ticket, u64) -> DResult<()> =
@@ -1166,7 +1168,6 @@ static MARK_AUTHENTICATED: fn(&ManagementTransport, mlme::Ticket) -> DResult<mlm
 static PROGRAM_ASSOCIATION: fn(
     &ManagementTransport,
     &super::mt7925_runtime_control::ingress::Routed,
-    wireless_mt7925::regulatory::Permit,
 ) -> DResult<()> = ManagementTransport::program_association;
 #[used]
 static PREPARE_MANAGEMENT_AUTH: fn(

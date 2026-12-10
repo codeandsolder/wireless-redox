@@ -149,6 +149,7 @@ pub(crate) struct Preparation {
 /// by the connection, not supplied independently on every frame.
 pub(crate) struct ManagementContext {
     pub(crate) channel: wireless_mt7925::control::ChannelContext,
+    pub(crate) permit: wireless_mt7925::regulatory::Permit,
     pub(crate) descriptor: mac_tx::Link,
     pub(crate) proofs: Arc<Proofs>,
     pub(crate) phy: wireless_mt7925::control::InitialPhy,

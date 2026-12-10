@@ -136,3 +136,53 @@ fn stale_and_conflicting_wire_observations_cannot_qualify() -> TestResult {
     assert!(evidence(primary, &duplicate, Width::Mhz80, 5_985_000, 201).is_err());
     Ok(())
 }
+
+#[test]
+fn primary_contiguous_uses_aligned_unpunctured_original_segment() -> TestResult {
+    for number in (1..=61).step_by(4) {
+        let primary = channel(Band::Ghz6, number);
+        let full = checked(ChannelDef::new(primary, Width::Mhz320, 6_105_000, None, 0))?;
+        for width in [
+            Width::Mhz20,
+            Width::Mhz40,
+            Width::Mhz80,
+            Width::Mhz160,
+            Width::Mhz320,
+        ] {
+            let selected = checked(full.primary_contiguous(width))?;
+            assert_eq!(selected.width(), width);
+            assert_eq!(selected.primary(), primary);
+            assert_eq!(full.compatible(selected), Some(full));
+        }
+    }
+    let primary = channel(Band::Ghz6, 5);
+    // Primary 5 in the first 80 MHz; the puncture excludes one of
+    // the other subchannels in that 80 MHz but not its primary 40.
+    let full = checked(ChannelDef::new(
+        primary,
+        Width::Mhz160,
+        6_025_000,
+        None,
+        0x4,
+    ))?;
+    let selected = checked(full.primary_contiguous(Width::Mhz160))?;
+    assert_eq!(selected.width(), Width::Mhz40);
+    assert_eq!(selected.center_khz(), 5_965_000);
+    assert_eq!(selected.punctured(), 0);
+    assert_eq!(full.compatible(selected), Some(full));
+
+    let primary = channel(Band::Ghz5, 36);
+    let split = checked(ChannelDef::new(
+        primary,
+        Width::Mhz80P80,
+        5_210_000,
+        Some(5_530_000),
+        0,
+    ))?;
+    let selected = checked(split.primary_contiguous(Width::Mhz160))?;
+    assert_eq!(selected.width(), Width::Mhz80);
+    assert_eq!(selected.center_khz(), 5_210_000);
+    assert_eq!(selected.second_khz(), None);
+    assert_eq!(split.compatible(selected), Some(split));
+    Ok(())
+}

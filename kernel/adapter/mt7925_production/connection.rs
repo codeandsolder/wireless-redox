@@ -67,7 +67,6 @@ where
         registry: &Registry<'_, I>,
         id: InterfaceId,
         ticket: Ticket,
-        channel: ChannelContext,
         now: u64,
     ) -> DResult<(
         PeerPreparation,
@@ -83,7 +82,6 @@ where
         let advertisement = view.latest();
         if !view.held
             || !bss::recent(now, advertisement.metadata.seen_ms)
-            || channel.control != route.link.channel
             || advertisement.bssid != route.link.peer.bytes()
             || Some(advertisement.metadata.frequency_khz) != route.link.channel.frequency_khz()
         {
@@ -94,8 +92,8 @@ where
             route.link.channel,
         )
         .map_err(|_| dispatch::Error::PROTOCOL)?;
-        let used = scheduled::definition(channel, ap.channel())
-            .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        let (channel, used) =
+            Self::select_channel(self.profile.hardware(), ap.channel(), advertisement.ies)?;
         let evidence = ap
             .evidence(used, now)
             .map_err(|_| dispatch::Error::PROTOCOL)?;
@@ -112,6 +110,58 @@ where
                 initial,
             },
             evidence,
+        ))
+    }
+
+    /// Select a real mutually supported primary-containing context.
+    /// MT7925 supports contiguous unpunctured widths through 160 MHz;
+    /// wider, noncontiguous and punctured AP operations are projected
+    /// onto their actual primary segment, never a fabricated center.
+    #[inline(never)]
+    fn select_channel(
+        hardware: wireless_mt7925::profile::Profile,
+        ap: wireless_cfg80211::regulatory::ChannelDef,
+        ies: &[u8],
+    ) -> DResult<(ChannelContext, wireless_cfg80211::regulatory::ChannelDef)> {
+        use wireless_cfg80211::regulatory::Width as RfWidth;
+        use wireless_ieee80211::channel::Channel;
+        let primary = ap.primary();
+        let band = hardware
+            .bands()
+            .find(|band| band.band() == primary.band)
+            .ok_or(dispatch::Error::UNSUPPORTED)?;
+        let phy = InitialPhy::from_bss(band, ies).map_err(|_| dispatch::Error::PROTOCOL)?;
+        let ceiling = [Width::Mhz160, Width::Mhz80, Width::Mhz40, Width::Mhz20]
+            .into_iter()
+            .find(|&width| width <= band.width() && phy.supports_width(width))
+            .ok_or(dispatch::Error::UNSUPPORTED)?;
+        let maximum = match ceiling {
+            Width::Mhz20 => RfWidth::Mhz20,
+            Width::Mhz40 => RfWidth::Mhz40,
+            Width::Mhz80 => RfWidth::Mhz80,
+            Width::Mhz160 => RfWidth::Mhz160,
+        };
+        let selected = ap
+            .primary_contiguous(maximum)
+            .map_err(|_| dispatch::Error::PROTOCOL)?;
+        let width = match selected.width() {
+            RfWidth::Legacy20 | RfWidth::Mhz20 => Bandwidth::Mhz20,
+            RfWidth::Mhz40 => Bandwidth::Mhz40,
+            RfWidth::Mhz80 => Bandwidth::Mhz80,
+            RfWidth::Mhz160 => Bandwidth::Mhz160,
+            _ => return Err(dispatch::Error::PROTOCOL),
+        };
+        let center = Channel::from_frequency_khz(primary.band, selected.center_khz())
+            .ok_or(dispatch::Error::PROTOCOL)?;
+        Ok((
+            ChannelContext {
+                control: primary,
+                center,
+                second: None,
+                width,
+                streams: [hardware.streams(); 2],
+            },
+            selected,
         ))
     }
 
@@ -922,7 +972,6 @@ where
         &self,
         ticket: Ticket,
         board: &wireless_mt7925::board_policy::Board<B>,
-        channel: ChannelContext,
     ) -> DResult<Effect> {
         self.port
             .with_live(|mut live| {
@@ -930,13 +979,8 @@ where
                     self.core.live(self.wiphy, |frontend, registry| {
                         let device = (self.project)(frontend)?;
                         let now = crate::mt7925::monotonic_ms();
-                        let (config, evidence) = device.peer_preparation(
-                            registry,
-                            self.interface,
-                            ticket,
-                            channel,
-                            now,
-                        )?;
+                        let (config, evidence) =
+                            device.peer_preparation(registry, self.interface, ticket, now)?;
                         let (proofs, permit) = device.data.reserve_client(
                             registry,
                             self.interface,
@@ -1042,6 +1086,7 @@ where
                             device.data.station_mut(self.interface)?.prepared =
                                 Some(ManagementContext {
                                     channel: config.initial.channel,
+                                    permit,
                                     descriptor,
                                     proofs,
                                     phy: config.initial.phy,
@@ -1189,11 +1234,7 @@ where
     /// authenticated physical peer. Do not accept caller-constructed PHY
     /// or BASIC records. The final Installed acknowledgement remains separate.
     #[inline(never)]
-    pub(crate) fn program_association(
-        &self,
-        routed: &Routed,
-        permit: wireless_mt7925::regulatory::Permit,
-    ) -> DResult<()> {
+    pub(crate) fn program_association(&self, routed: &Routed) -> DResult<()> {
         use wireless_mac80211::mlme::Work;
         use wireless_mt7925::control::StationState;
         let Work::InstallAssociation(ticket, accepted) = routed.effect().work else {
@@ -1222,6 +1263,17 @@ where
                 if installed && program.aid != aid {
                     return Err(dispatch::Error::STALE);
                 }
+                let permit = self.core.live(self.wiphy, |frontend, _| {
+                    Ok::<_, dispatch::Error>(
+                        (self.project)(frontend)?
+                            .data
+                            .station_mut(self.interface)?
+                            .prepared
+                            .as_ref()
+                            .ok_or(dispatch::Error::STALE)?
+                            .permit,
+                    )
+                })??;
                 let config = self.core.live(self.wiphy, |frontend, _| {
                     (self.project)(frontend)?.association_configuration(
                         self.interface,

@@ -55,6 +55,11 @@ use crate::{
         physical::{self, Family, Host, Initial, NativeDevice, Physical},
         scan_service,
     },
+    mt7925_runtime_control::{
+        ba,
+        ingress::{Rejection, Routed},
+        service::{Effects, Service},
+    },
     mt7925_rx, mt7925_service, mt7925_setup,
     mt7925_station::Stations,
     mt7925_wiphy::Published,
@@ -73,6 +78,12 @@ type Sink = Arc<CoreSink<Published, Composite, Global, RfPolicy, Callbacks>>;
 type Status = Arc<terminal::Deferred<Sink>>;
 type Work = prod::Work<Native, Published, Composite, Global, Sink>;
 type Device = NativeDevice<Wyse>;
+type ManagementService = Service<Native, Published, Composite, Global, RfPolicy, Callbacks>;
+type BoardOwner = Arc<Board<board_policy::Ranges>>;
+
+fn control_data(frontend: &mut Composite) -> DResult<&mut prod::Data> {
+    Ok(&mut frontend.0.data)
+}
 type PciRegistration = Pin<KBox<driver::Registration<pci::Adapter<mt7925_driver::Driver<Native>>>>>;
 type FamilyRegistration = production_core::Registration<Published, Composite, Global>;
 
@@ -242,6 +253,8 @@ struct Destination {
     core: SharedCore,
     id: WiphyId,
     port: Arc<Port<Native>>,
+    control: Arc<dyn Wake>,
+    board: BoardOwner,
 }
 
 #[derive(Default)]
@@ -269,6 +282,8 @@ struct CallbackState {
     #[pin]
     destination: Mutex<Option<Destination>>,
     #[pin]
+    pending: Mutex<PendingControl>,
+    #[pin]
     work: DelayedWork<Self>,
 }
 kernel::impl_has_delayed_work! { impl HasDelayedWork<CallbackState> for CallbackState { self.work } }
@@ -282,6 +297,7 @@ impl Callbacks {
                 epoch,
                 gate <- Lock::new(Gate::default(), kernel::c_str!("mt7925-host-callback"), kernel::static_lock_class!()),
                 destination <- kernel::new_mutex!(None, "mt7925-host-destination"),
+                pending <- kernel::new_mutex!(PendingControl::default(), "mt7925-control-effect"),
                 work <- DelayedWork::new(kernel::c_str!("mt7925-host-work"), kernel::static_lock_class!(), kernel::c_str!("mt7925-host-timer"), kernel::static_lock_class!()),
             }),
             GFP_KERNEL,
@@ -325,10 +341,17 @@ impl Callbacks {
         Ok(())
     }
 
-    fn seal_join(&self) -> Result {
+    fn seal_work(&self) -> Result {
         self.0.gate.lock().sealed = true;
         flush(&self.0.work);
         if self.0.gate.lock().armed {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    fn detach(&self) -> Result {
+        if !self.0.gate.lock().sealed {
             return Err(EBUSY);
         }
         let destination = self.0.destination.lock().take();
@@ -341,6 +364,198 @@ impl Callbacks {
         gate.rejected = gate.rejected.saturating_add(1);
     }
 }
+/// One currently executing original effect, not another queue. On a
+/// failed or not-yet-qualified transition keep its frame and private TX
+/// owner until the original device is fenced. Never replay RX admission.
+#[derive(Default)]
+struct PendingControl {
+    effect: Option<(InterfaceId, mlme::Effect)>,
+    routed: Option<Routed>,
+    frame: Option<prod::connection::PreparedManagement>,
+    ba: Option<ba::ActionTx>,
+}
+
+impl PendingControl {
+    fn empty(&self) -> bool {
+        self.effect.is_none() && self.routed.is_none() && self.frame.is_none() && self.ba.is_none()
+    }
+}
+
+impl Destination {
+    #[inline(never)]
+    fn execute(&self, pending: &mut PendingControl) -> DResult<()> {
+        // Only this FIFO worker may execute an accepted effect. All
+        // physical calls enter the original Port outside shared Core.
+        while let Some((id, effect)) = pending.effect {
+            if effect.notice.is_some() {
+                // Publication of original MLME notifications is a
+                // distinct owner. Do not execute following work early.
+                return Err(dispatch::Error::UNSUPPORTED);
+            }
+            let transport = self
+                .core
+                .live(self.id, |frontend, _| frontend.0.management_transport(id))??;
+            let next = match effect.work {
+                mlme::Work::None => mlme::Effect::NONE,
+                mlme::Work::Prepare(ticket) => transport.prepare_peer(ticket, &self.board)?,
+                mlme::Work::MarkAuthenticated(ticket) => transport.mark_authenticated(ticket)?,
+                mlme::Work::SplitAuthentication(ticket, _) => {
+                    self.core.live(self.id, |frontend, registry| {
+                        let owner = frontend.0.data.station_mut(id)?;
+                        if owner.native.deadline().map(|(current, _)| current) != Some(ticket) {
+                            return Err(dispatch::Error::STALE);
+                        }
+                        frontend.0.initial_authentication(
+                            registry,
+                            id,
+                            crate::mt7925::monotonic_ms(),
+                        )
+                    })??
+                }
+                mlme::Work::SendAuthentication(ticket)
+                | mlme::Work::SendExternalAuthentication(_, ticket)
+                | mlme::Work::RetrySplitAuthentication(_, _, ticket) => {
+                    pending.frame = Some(transport.prepare_authentication(ticket)?);
+                    transport.submit(&mut pending.frame)?;
+                    mlme::Effect::NONE
+                }
+                mlme::Work::SendAssociation(ticket, _) => {
+                    pending.frame = Some(transport.prepare_association(ticket)?);
+                    transport.submit(&mut pending.frame)?;
+                    mlme::Effect::NONE
+                }
+                mlme::Work::SetPort(ticket, _) => transport.join_data_policy(ticket)?,
+                // The association/data owner, userspace notifications and
+                // per-WCID physical fence are independent publication gates.
+                // Keep the accepted response and exact transition, not a
+                // fabricated Installed or Drained acknowledgement.
+                _ => return Err(dispatch::Error::UNSUPPORTED),
+            };
+            pending.effect = (next != mlme::Effect::NONE).then_some((id, next));
+        }
+        pending.routed = None;
+        Ok(())
+    }
+
+    fn send_ba(&self, pending: &mut PendingControl) -> DResult<()> {
+        let reply = pending.ba.as_ref().ok_or(dispatch::Error::STALE)?;
+        let transport = self.core.live(self.id, |frontend, _| {
+            frontend.0.management_transport(reply.route.interface)
+        })??;
+        transport.submit_ba(&mut pending.ba)
+    }
+}
+
+impl Effects for Callbacks {
+    fn admitting(&self) -> bool {
+        let gate = self.0.gate.lock();
+        !gate.faulted && !gate.sealed
+    }
+
+    fn accepted(&self, routed: Routed) {
+        let effect = routed.effect();
+        if effect == mlme::Effect::NONE {
+            // No MLME transition. Other admitted action classes need
+            // their negotiated owner before they can be handled.
+            self.rejected();
+            return;
+        }
+        let mut pending = self.0.pending.lock();
+        if !pending.empty() {
+            self.notify(true);
+            return;
+        }
+        pending.effect = Some((routed.interface(), effect));
+        pending.routed = Some(routed);
+        let destination = self.0.destination.lock().clone();
+        let result = destination
+            .ok_or(dispatch::Error::STALE)
+            .and_then(|destination| destination.execute(&mut pending));
+        if let Err(error) = result {
+            pr_err!(
+                "MT7925 native management transition retained: {:?}\n",
+                error
+            );
+            self.notify(true);
+        }
+    }
+
+    fn rejected(&self, _: Rejection, notification: DResult<bool>) {
+        self.rejected();
+        if let Err(error) = notification {
+            pr_err!("MT7925 native management notice failed: {:?}\n", error);
+            self.notify(true);
+        }
+    }
+
+    fn expired(&self, _: ba::Inactive, action: DResult<Option<ba::ActionTx>>) {
+        match action {
+            Ok(Some(reply)) => {
+                let mut pending = self.0.pending.lock();
+                if !pending.empty() {
+                    self.notify(true);
+                    return;
+                }
+                pending.ba = Some(reply);
+                let destination = self.0.destination.lock().clone();
+                if let Err(error) = destination
+                    .ok_or(dispatch::Error::STALE)
+                    .and_then(|destination| destination.send_ba(&mut pending))
+                {
+                    pr_err!("MT7925 native BA reply retained: {:?}\n", error);
+                    self.notify(true);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                pr_err!("MT7925 native BA expiry failed: {:?}\n", error);
+                self.notify(true);
+            }
+        }
+    }
+
+    fn wake(&self) {
+        if !self.admitting() {
+            return;
+        }
+        let Some(destination) = self.0.destination.lock().clone() else {
+            return;
+        };
+        let mut pending = self.0.pending.lock();
+        if !pending.empty() {
+            self.notify(true);
+            return;
+        }
+        loop {
+            let effect = destination.core.live(destination.id, |frontend, _| {
+                let Some(id) = frontend.0.next_management_effect() else {
+                    return Ok(None);
+                };
+                Ok::<_, dispatch::Error>(
+                    frontend
+                        .0
+                        .take_management_effect(id)?
+                        .map(|effect| (id, effect)),
+                )
+            });
+            match effect {
+                Ok(Ok(Some(effect))) => pending.effect = Some(effect),
+                Ok(Ok(None)) | Err(dispatch::Error::STALE | dispatch::Error::NO_DEVICE) => return,
+                Ok(Err(error)) | Err(error) => {
+                    pr_err!("MT7925 native management wake failed: {:?}\n", error);
+                    self.notify(true);
+                    return;
+                }
+            }
+            if let Err(error) = destination.execute(&mut pending) {
+                pr_err!("MT7925 native management work retained: {:?}\n", error);
+                self.notify(true);
+                return;
+            }
+        }
+    }
+}
+
 impl WorkItem for CallbackState {
     type Pointer = Arc<Self>;
     fn run(this: Arc<Self>) {
@@ -369,6 +584,9 @@ impl WorkItem for CallbackState {
                 let _ = destination
                     .core
                     .inspect_retained(destination.id, |frontend, _| frontend.0.wake());
+                // Both terminal and deadline signals enter the original
+                // management FIFO; this worker never executes MLME itself.
+                destination.control.kick();
             }
         }
         let mut gate = this.gate.lock();
@@ -463,60 +681,86 @@ impl ReceiveSink for Callbacks {
         Ok(())
     }
 }
-impl Management for Callbacks {
+/// The native RX callback retains the actual deferred service, not a
+/// second queue or a direct Core/Port entry. It can run during unbind;
+/// closure is checked against the original host gate.
+#[derive(Clone)]
+struct ControlRx {
+    callbacks: Callbacks,
+    service: ManagementService,
+}
+
+impl Management for ControlRx {
     fn receive_management(&self, packet: mt7925_rx::ManagementPacket) -> Result {
-        if packet.capture().source().link().station.epoch != self.0.epoch {
+        if packet.capture().source().link().station.epoch != self.callbacks.0.epoch {
             return Err(EIO);
         }
-        // Discovery-only ownership has no admitted MLME connection.
-        // Retire the detached original, never reinterpret its receipt.
-        self.rejected();
+        if self.service.enqueue(packet).is_err() {
+            self.callbacks.rejected();
+        }
         Ok(())
     }
 
     fn non_data(&self, epoch: Epoch, _: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result {
-        if epoch != self.0.epoch {
+        if epoch != self.callbacks.0.epoch {
             return Err(EIO);
         }
-        self.rejected();
+        self.callbacks.rejected();
         Ok(())
     }
+
     fn rejected(&self, _: Epoch, _: mt7925_rx::ReceiveError) {
-        self.rejected();
+        self.callbacks.rejected();
     }
+
     fn malformed(&self, _: Epoch, _: PacketKind, _: mac_rx::Error) {
-        self.rejected();
+        self.callbacks.rejected();
     }
+
     fn discarded(
         &self,
         _: wireless_mt7925::rx_admission::Link,
         _: wireless_mac80211::reorder::Discard,
     ) {
-        self.rejected();
+        self.callbacks.rejected();
     }
+
     fn inactive(
         &self,
-        _: NonZeroU64,
-        _: wireless_mac80211::rx_ba::Agreement,
-        _: core::result::Result<
+        peer: NonZeroU64,
+        agreement: wireless_mac80211::rx_ba::Agreement,
+        ticket: core::result::Result<
             wireless_mt7925::rx_dispatch::peer::LaneTicket,
             wireless_mt7925::rx_dispatch::peer::Error,
         >,
     ) {
-        self.rejected();
-        self.notify(false);
+        let event = ba::Inactive {
+            peer,
+            agreement,
+            ticket,
+        };
+        if self.service.enqueue_inactive(event).is_err() {
+            // The original timer has already closed the lane. Losing an
+            // admitted expiry in a live epoch is a containment condition,
+            // not an ordinary RX pressure drop.
+            let sealed = self.callbacks.0.gate.lock().sealed;
+            if !sealed {
+                self.callbacks.notify(true);
+            }
+        }
     }
 }
-impl production_rx::Observer for Callbacks {
+
+impl production_rx::Observer for ControlRx {
     fn data_result(
         &self,
         _: wireless_mt7925::rx_admission::Link,
         result: DResult<production_rx::Report>,
     ) {
         if result.is_err() {
-            self.notify(true);
+            self.callbacks.notify(true);
         }
-        self.rejected();
+        self.callbacks.rejected();
     }
 }
 
@@ -579,8 +823,9 @@ struct Wyse {
     family: Family<Self>,
     identity: Identity,
     callbacks: Callbacks,
+    management: ManagementService,
     installation: Option<Installation<board_policy::Ranges>>,
-    board: Option<Board<board_policy::Ranges>>,
+    board: Option<BoardOwner>,
 }
 fn family_clone(family: &Family<Wyse>) -> Family<Wyse> {
     Family {
@@ -598,7 +843,7 @@ unsafe impl Host for Wyse {
     type Composite = Composite;
     type Global = Global;
     type Signals = Callbacks;
-    type Management = Callbacks;
+    type Management = ControlRx;
     type Events = Callbacks;
     type Other = Callbacks;
     type Recovery = Callbacks;
@@ -607,10 +852,17 @@ unsafe impl Host for Wyse {
         let identity = board_policy::identity(pdev)?;
         let installation = board_policy::load(pdev)?;
         let family = family_clone(FAMILY.lock().as_ref().ok_or(ENODEV)?);
+        let callbacks = Callbacks::allocate(epoch)?;
+        let management = ManagementService::allocate(
+            epoch,
+            callbacks.clone(),
+            const { NonZeroUsize::new(64).unwrap() },
+        )?;
         Ok(Self {
             family,
             identity,
-            callbacks: Callbacks::allocate(epoch)?,
+            callbacks,
+            management,
             installation: Some(installation),
             board: None,
         })
@@ -642,11 +894,14 @@ unsafe impl Host for Wyse {
     fn signals(&self) -> Callbacks {
         self.callbacks.clone()
     }
-    fn management(&self) -> Callbacks {
-        self.callbacks.clone()
+    fn management(&self) -> ControlRx {
+        ControlRx {
+            callbacks: self.callbacks.clone(),
+            service: self.management.clone(),
+        }
     }
     fn management_wake(&self) -> Result<Arc<dyn Wake>> {
-        Ok(Arc::new(self.callbacks.clone(), GFP_KERNEL)?)
+        Ok(Arc::new(self.management.clone(), GFP_KERNEL)?)
     }
     fn recovery(&self) -> Callbacks {
         self.callbacks.clone()
@@ -726,7 +981,7 @@ unsafe impl Host for Wyse {
         let installation = self.installation.take().ok_or(ENODEV)?;
         let (initial, board) =
             board_policy::prepare::<Self, _>(self.identity, live, &mut boot, installation)?;
-        self.board = Some(board);
+        self.board = Some(Arc::new(board, GFP_KERNEL)?);
         pr_info!(
             "MT7925 native firmware boot and receive-only regulatory transaction acknowledged\n"
         );
@@ -757,20 +1012,39 @@ unsafe impl Host for Wyse {
         Ok(&frontend.0)
     }
     fn bind(&mut self, family: &Family<Self>, id: WiphyId, port: &Arc<Port<Native>>) -> Result {
+        self.management
+            .bind(
+                port.clone(),
+                family.core.clone(),
+                id,
+                control_data,
+                family.publisher,
+                const { NonZeroUsize::new(65536).unwrap() },
+            )
+            .map_err(|error| Error::from_errno(error.linux()))?;
         self.callbacks.bind(Destination {
             core: family.core.clone(),
             id,
             port: port.clone(),
+            control: self.management_wake()?,
+            board: self.board.as_ref().ok_or(ENODEV)?.clone(),
         })
     }
     fn close(&mut self) -> Result {
-        self.callbacks.seal_join()
+        // Stop wake producers, then join the single management FIFO
+        // while its exact effect destination is still retained.
+        self.callbacks.seal_work()?;
+        self.management
+            .close_join()
+            .map_err(|error| Error::from_errno(error.linux()))?;
+        self.callbacks.detach()
     }
     fn retired(&mut self, retired: &DeviceRetirement<'_, Native>) -> Result {
         if retired.epoch() != self.callbacks.0.epoch {
             return Err(EINVAL);
         }
-        self.callbacks.seal_join()?;
+        self.close()?;
+        *self.callbacks.0.pending.lock() = PendingControl::default();
         let gate = self.callbacks.0.gate.lock();
         pr_info!(
             "MT7925 native retired: MCU {}, other RX {}, rejected {}, terminal {}, faulted {}\n",

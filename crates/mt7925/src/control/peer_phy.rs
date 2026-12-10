@@ -473,7 +473,10 @@ impl InitialPhy {
         })
     }
 
-    fn supports_width(&self, width: Width) -> bool {
+    /// Whether the mutually qualified peer PHY supports the chosen
+    /// contiguous operating width.
+    #[must_use = "do not tune wider than the mutually supported PHY"]
+    pub fn supports_width(&self, width: Width) -> bool {
         match width {
             Width::Mhz20 => true,
             Width::Mhz40 => {
