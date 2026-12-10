@@ -19,7 +19,6 @@ mt7925-hminfo/capture.c collector in the combined integration checkout:
 ```sh
 /usr/local/libexec/sccache-client clang -g -O2 -target bpf -D__TARGET_ARCH_x86 -I/usr/include/x86_64-linux-gnu -c packets.bpf.c -o /path/to/scratch/packets.bpf.o
 /usr/local/libexec/sccache-client clang -O2 -Wall -Wextra -Werror -c ../mt7925-hminfo/capture.c -o /path/to/scratch/capture.o
-uv run --no-project python test-decode.py
 ```
 
 The runner is only for the existing authorized isolated lab, under an
@@ -27,8 +26,13 @@ active coordinated Wave7/Wyse lease. It requires the stock Wyse driver,
 wired management, a disconnected client and the established single-link
 lab profile. It stages the objects and existing reversible stock
 capture helper in a private directory, collects only the metadata
-packets and restores the original connection state. The decoder
-requires the complete binary capture and collector log with zero loss.
+packets and restores the original connection state. The historical offline decoder requires the complete binary capture and
+collector log with zero loss. Its original source and tests are preserved
+at [dbcc6939](https://github.com/codeandsolder/wireless-redox/tree/dbcc6939f422a7676201c56da1528f5b3fb213e0/scripts/reference/mt7925-txfree),
+retained by origin/archive/campaign-checkpoints. Extract decode.py and
+test-decode.py into an external evidence directory and run them with uv.
+The maintained native parser and physical fixture regressions live in
+crates/mt7925.
 
 The preceding physical TXS A/B/A and stock raw traces independently
 recorded 324 TX-free RX envelopes: 319 of 20 bytes with one token,
