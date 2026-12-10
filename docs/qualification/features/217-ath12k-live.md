@@ -48,9 +48,26 @@ Offsets below are text offsets, except identified file-offset strings.
   file offset 0x3b133c). Do not assign semantics to that field without
   further evidence. Three participating links have a separate central
   selection path at 0x2c5a80.
+- qca_ol.ko ol_ath_soc_attach at 0x21cd4..0x21cec gets the SoC
+  WMI handle and registers the migration handler (host enum 268; not
+  wire ID 268) without a local dedicated service check. The handler
+  uses its originating PSOC to decode and resolve the event VDEV
+  (0xc330..0xc3cc) before checking MLO context and outstanding ML peer
+  migration (0xc400..0xc52c). This proves PSOC-local lookup, not which
+  physical boot the firmware actually chooses to emit the event.
+- wifi_3_0.ko dp_htt_t2h_msg_handler at 0x56f30..0x56f48 calls
+  dp_htt_reo_migration with the ingress SoC context. That routine
+  resolves the destination chip at 0xcc000..0xcc00c into r11, and
+  calls dp_h2t_ptqm_migration_msg_send on that destination (r0=r11)
+  for both response paths at 0xcc764..0xcc790 and
+  0xcc7d8..0xcc804. The sender loads the selected SoC's HTT context
+  (+0x18 at 0x57dc8), packet endpoint (+0x30 at 0x57f9c), and
+  HTC handle (+0x28 at 0x57fc8) before htc_send_pkt at 0x57fcc.
+  Therefore the successful response must use the destination SoC's
+  negotiated HTT service, independently of the indication ingress.
 - No dedicated service bit was identified in these functions. This is
-  static eligibility evidence, not proof of actual firmware capability
-  or which boot produces the WMI completion and HTT indication/response.
+  static eligibility and routing evidence, not proof of actual firmware
+  capability or exact live WMI completion/HTT indication boot mapping.
   Keep those bindings explicitly qualified, not inferred from chip index.
 
 ## Ownership regression fixes
@@ -73,6 +90,12 @@ cargo test -p wireless-ath12k --test primary_migration: 12 passed,
 0 failed, 0 ignored. The physical retirement proof in the tests is a
 fixture, not a physical DMA qualification.
 
+- 97e76a561e4925e8d346171b4880680b21615e21: Owner::encode returns
+  the original VIF/boot/PDEV together with encoded length, and the
+  PreparedResponse::frame returns the destination boot together with
+  the original 12 bytes. Neither is a publication receipt from hardware.
+  A new regression covers independent ingress and destination routing.
+
 ## Production integration contract and remaining acceptance
 
 The current #355 Wave7 module explicitly rejects nonzero MLO roles. Do not
@@ -91,9 +114,10 @@ reused numeric peer ID after queueing. Drain both ingress streams and
 deferred work before claiming Events. Keep admission closed on an
 uncertain publication; preserve the real mapped packet and credit owners.
 
-The existing Binding deliberately leaves completion/HTT routing
-unqualified. Capture actual original firmware command/response/indication
-and event routes passively under an authorized hardware lease with a
+The existing Binding deliberately leaves completion and HTT indication
+ingress unqualified. The response route derives from the qualified
+destination peer boot, not the indication ingress. Capture actual
+original firmware command/response/indication and event routes passively under an authorized hardware lease with a
 qualified MLO peer, before enabling migration. Confirm real independent
 producer holds and both physical boot retirement/recovery paths; ordinary
 native association and traffic alone are not MLO or migration acceptance.
