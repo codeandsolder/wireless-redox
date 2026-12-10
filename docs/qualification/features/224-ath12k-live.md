@@ -303,3 +303,11 @@ publication. Raw generic send cannot bypass admission. No pending
 exclusive response lane: the event 0x5005 is an independently owned
 observation, not a completion receipt. Native physical service
 admission and actual captured snapshot remain outstanding.
+
+Final validation at 6b080cc7: 130 focused behavior checks (1 library,
+108 CE owner, 14 clock telemetry, 7 HTT), strict Clippy passes on
+all four targets. Actual AArch64 at f7fcce17 (subsequent change
+test-only): 764 crate and 1178 adapter functions, exactly the four
+existing stack violations, no new violation. Binding::observe 256 B,
+Transport::check_snapshot_target 528 B,
+Transport::prepare_clock_snapshot 128 B.
