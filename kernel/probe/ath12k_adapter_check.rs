@@ -905,6 +905,46 @@ mod startup_codegen {
     > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
+    use super::ath12k_production::sawf as native_sawf;
+    #[used]
+    static SAWF_NEW: fn(
+        &hif_start::Runtime<'_, ProbeProtocol>,
+        core::num::NonZeroU64,
+        wireless_ath12k::sawf::Qualification,
+        usize,
+    ) -> core::result::Result<native_sawf::Owner, native_sawf::Error> =
+        native_sawf::Owner::new::<ProbeProtocol>;
+    #[used]
+    static SAWF_ATTACH: fn(
+        &mut native_sawf::Owner,
+        wireless_ath12k::sawf::Binding,
+        wireless_mac80211::service_policy::EntryView,
+        wireless_ath12k::sawf::Extras,
+    ) -> core::result::Result<wireless_ath12k::sawf::class_owner::Consumer, native_sawf::Error> =
+        native_sawf::Owner::attach;
+    #[used]
+    static SAWF_SUBMITTED: fn(
+        &native_sawf::Owner,
+        wireless_ath12k::sawf::class_owner::Consumer,
+    ) -> core::result::Result<bool, native_sawf::Error> = native_sawf::Owner::submitted;
+    #[used]
+    static SAWF_ADVANCE: fn(
+        &mut native_sawf::Owner,
+        &hif_start::Runtime<'_, ProbeProtocol>,
+    ) -> core::result::Result<native_sawf::Progress, native_sawf::Error> =
+        native_sawf::Owner::advance::<ProbeProtocol>;
+    #[used]
+    static SAWF_RETIRE_CONSUMER: fn(
+        &mut native_sawf::Owner,
+        wireless_ath12k::sawf::class_owner::Consumer,
+    ) -> core::result::Result<(), native_sawf::Error> = native_sawf::Owner::retire_consumer;
+    #[used]
+    static SAWF_CLOSE: fn(&mut native_sawf::Owner) = native_sawf::Owner::close;
+    #[used]
+    static SAWF_FENCE: fn(
+        &mut native_sawf::Owner,
+        &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
+    ) -> core::result::Result<(), native_sawf::Error> = native_sawf::Owner::retire_fenced;
     type TwtDialogs = wireless_ath12k::twt_dialog::owner::Dialogs<[wireless_ath12k::twt_dialog::owner::DialogSlot; 2]>;
     type TwtAuthority = wireless_mac80211::twt::Authority<[wireless_mac80211::twt::Slot; 2]>;
     #[used]

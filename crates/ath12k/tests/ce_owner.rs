@@ -5229,3 +5229,159 @@ fn wmi_echo_receipt_requires_real_ce_publication_and_firmware_reply() -> Result<
     assert_eq!(transport.echo_state(ticket), State::Received(receipt));
     Ok(())
 }
+
+#[path = "support/sawf.rs"]
+mod sawf_fixture;
+
+fn sawf_associated_binding(
+    transport: &mut Transport,
+    peers: &mut wireless_ath12k::peer::Registry<'_>,
+    endpoint: Endpoint,
+) -> Result<wireless_ath12k::sawf::Binding, String> {
+    use wireless_ath12k::{peer::Command, wmi::MessageId, wmi_assoc::Association};
+    let vif = check(transport.allocate_vdev())?;
+    let create = check(transport.prepare_vdev(vdev_create(vif), Some(peers)))?;
+    check(transport.published(create.into_reservation(), Some(peers)))?;
+    let link = mapped_association_peer(transport, peers, vif)?;
+    let parameters = Association {
+        nss: 2,
+        new_assoc: true,
+        legacy_rates: &[2, 4, 11, 22],
+        ..Association::default()
+    };
+    let frame = check(transport.prepare_peer(
+        peers,
+        Command::Associate {
+            link,
+            parameters: &parameters,
+        },
+        &mut [0; wireless_ath12k::wmi_assoc::MAX_BYTES],
+    ))?;
+    check(transport.published(frame.into_reservation(), Some(peers)))?;
+    let confirmation = vdev_response(
+        endpoint,
+        MessageId::PEER_ASSOCIATED,
+        434,
+        &[vif.vdev, 2, 0x0100],
+    )?;
+    check(transport.receive(PIPE.boot, 2, &confirmation, Some(peers)))?;
+    check(peers.activate(link))?;
+    Ok(wireless_ath12k::sawf::Binding {
+        route: check(peers.live_link(link))?,
+        interface: vif.incarnation,
+        peer: NonZeroU64::MIN.saturating_add(57),
+    })
+}
+
+#[test]
+fn sawf_class_transport_preserves_credits_and_class_owner_until_real_doorbell() -> Result<(), String>
+{
+    use wireless_ath12k::sawf::{self, class_owner};
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint) = vdev_runtime()?;
+        let binding = sawf_associated_binding(&mut transport, peers, endpoint)?;
+        let (mut authority, install) = sawf_fixture::admit(binding)?;
+        let entry = sawf_fixture::entry(&authority, install)?;
+        let mut table = sawf_fixture::class_table(NonZeroU64::MIN, PIPE.boot)?;
+        let consumer = check(table.attach(peers, binding, entry, sawf::Extras::default()))?;
+        for command in [0x49001u32, 0x49002] {
+            assert_eq!(
+                transport.prepare(endpoint, &command.to_le_bytes()).err(),
+                Some(transport::Error::ControlState)
+            );
+        }
+        let available = transport.available(endpoint);
+        let frame = check(transport.prepare_sawf_class(&mut table, consumer.class()))?
+            .ok_or("class frame")?;
+        let ticket = frame.ticket();
+        assert_eq!(
+            &frame.bytes()[8..20],
+            &[1, 0x90, 4, 0, 0x38, 0, 0x0a, 4, 127, 0, 0, 0]
+        );
+        let rejected = transport
+            .published(frame.into_reservation(), Some(peers))
+            .err()
+            .ok_or("generic publication")?;
+        assert_eq!(rejected.reason, transport::Error::InvalidReservation);
+        let rejected = transport
+            .cancel(rejected.reservation, Some(peers))
+            .err()
+            .ok_or("generic cancellation")?;
+        assert_eq!(rejected.reason, transport::Error::InvalidReservation);
+        let mut foreign = sawf_fixture::class_table(NonZeroU64::MIN.saturating_add(1), PIPE.boot)?;
+        let rejected = transport
+            .cancel_sawf_class(&mut foreign, rejected.reservation)
+            .err()
+            .ok_or("foreign cancellation")?;
+        assert_eq!(
+            rejected.reason,
+            transport::Error::SawfClass(class_owner::Error::Identity)
+        );
+        check(table.validate(ticket))?;
+        assert!(transport.available(endpoint) < available);
+        check(transport.cancel_sawf_class(&mut table, rejected.reservation))?;
+        assert_eq!(transport.available(endpoint), available);
+        assert_eq!(table.submitted(consumer), Ok(false));
+
+        let frame =
+            check(transport.prepare_sawf_class(&mut table, consumer.class()))?.ok_or("retry")?;
+        let ticket = frame.ticket();
+        let length = check(u16::try_from(frame.bytes().len()))?;
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut tx = check(Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend.clone(),
+            &mut slots,
+        ))))?;
+        let mut pending = [Some(ce_owner::HtcSend {
+            buffer: buffer(1, length)?.ok_or("buffer")?,
+            reservation: frame.into_reservation(),
+        })];
+        let credits = transport.reserved(endpoint);
+        assert!(
+            tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, Some(peers))
+                .is_err()
+        );
+        assert_eq!(transport.reserved(endpoint), credits);
+        backend.0.borrow_mut().fail_at = Some(0);
+        let failed = check(
+            transport.publish_sawf_class(&mut table, ticket, |transport| {
+                tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers))
+            }),
+        )?;
+        assert_eq!(failed, Err(IoError::Io("write")));
+        assert_eq!(transport.reserved(endpoint), credits);
+        assert_eq!(table.submitted(consumer), Ok(false));
+        backend.0.borrow_mut().fail_at = None;
+        let submitted = check(
+            transport.publish_sawf_class(&mut table, ticket, |transport| {
+                tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers))
+            }),
+        )?;
+        assert_eq!(check(submitted)?, 1);
+        assert_eq!(transport.reserved(endpoint), 0);
+        assert_eq!(table.submitted(consumer), Ok(true));
+        assert_eq!(sawf_fixture::entry(&authority, install)?.accepted, None);
+        // No queue mapping or peer latency was installed by this transaction.
+        check(authority.finish_install(
+            install,
+            wireless_mac80211::service_policy::Install::Rejected,
+            sawf_fixture::stamp(100_001),
+        ))?;
+        check(table.retire_consumer(consumer))?;
+        let disable =
+            check(transport.prepare_sawf_class(&mut table, consumer.class()))?.ok_or("disable")?;
+        assert_eq!(disable.ticket().action(), class_owner::Action::Disable);
+        assert_eq!(
+            &disable.bytes()[8..],
+            &[2, 0x90, 4, 0, 4, 0, 0x0b, 4, 127, 0, 0, 0]
+        );
+        check(transport.cancel_sawf_class(&mut table, disable.into_reservation()))?;
+        let retry = check(transport.prepare_sawf_class(&mut table, consumer.class()))?
+            .ok_or("disable retry")?;
+        assert_eq!(retry.ticket().action(), class_owner::Action::Disable);
+        check(transport.cancel_sawf_class(&mut table, retry.into_reservation()))?;
+        Ok(())
+    })
+}

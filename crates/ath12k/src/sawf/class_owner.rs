@@ -342,6 +342,31 @@ impl<S: DerefMut<Target = [ClassSlot]>, C: DerefMut<Target = [ConsumerSlot]>> Ta
         Ok(())
     }
 
+    /// Next dirty class in wire-index order. This is a work selection,
+    /// not a polling policy; the upper owner drives it on actual events.
+    ///
+    /// # Errors
+    /// The original class authority is closed.
+    pub fn next_dirty(&self) -> Result<Option<ClassId>, Error> {
+        self.active()?;
+        let users = self
+            .consumers
+            .iter()
+            .filter_map(|slot| slot.0)
+            .fold(0u128, |mask, retained| {
+                mask | (1u128 << retained.consumer.class.wire())
+            });
+        Ok(self
+            .classes
+            .iter()
+            .filter_map(|slot| {
+                let config = slot.config?;
+                let active = users & (1u128 << config.id().wire()) != 0;
+                (slot.pending.is_none() && slot.submitted != active).then_some(config.id())
+            })
+            .next())
+    }
+
     /// Prepare one original absolute class command, if dirty. An empty
     /// class without an installed configuration is a no-op, not a disable.
     /// No state or output is modified on encoding failure.

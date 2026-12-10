@@ -616,13 +616,13 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
     ///
     /// # Errors
     /// Returns the original reservation when either owner rejects retirement.
-    pub fn cancel_sawf_class<S, C>(
+    pub fn cancel_sawf_class<K, C>(
         &mut self,
-        owner: &mut crate::sawf::class_owner::Table<S, C>,
+        owner: &mut crate::sawf::class_owner::Table<K, C>,
         reservation: Reservation,
     ) -> Result<(), RetirementError>
     where
-        S: core::ops::DerefMut<Target = [crate::sawf::class_owner::ClassSlot]>,
+        K: core::ops::DerefMut<Target = [crate::sawf::class_owner::ClassSlot]>,
         C: core::ops::DerefMut<Target = [crate::sawf::class_owner::ConsumerSlot]>,
     {
         match self.transport.get_mut() {
