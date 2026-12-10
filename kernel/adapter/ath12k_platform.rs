@@ -34,6 +34,22 @@ unsafe extern "C" {
     fn wireless_redox_platform_node_info(node: *mut c_void, info: *mut RawNode) -> c_int;
 }
 
+/// Preserve the original error while identifying the actual acquisition
+/// stage. A deferred dependency is not a permanent probe failure.
+pub(super) fn probe_stage<T>(
+    device: &Device<Bound>,
+    stage: &'static str,
+    result: Result<T>,
+) -> Result<T> {
+    result.inspect_err(|error| {
+        if *error == EPROBE_DEFER {
+            kernel::dev_info!(device, "native Wave7 {} deferred: {:?}\n", stage, error);
+        } else {
+            kernel::dev_err!(device, "native Wave7 {} failed: {:?}\n", stage, error);
+        }
+    })
+}
+
 /// Exact OF reference. Linux owns the immutable target DT and its lifetime.
 struct NodeRef(NonNull<c_void>);
 
@@ -188,10 +204,16 @@ impl PreparedMember {
     /// SAFETY: the platform callback owns exclusive original binding and
     /// power-control serialization, retained until the complete group retires.
     pub(crate) unsafe fn acquire(device: &Device<Bound>, boot: BootIdentity) -> Result<KBox<Self>> {
-        let storage = KBox::new_uninit(GFP_KERNEL)?;
-        let graph = Graph::discover(device)?;
+        let storage = probe_stage(
+            device,
+            "member allocation",
+            KBox::new_uninit(GFP_KERNEL).map_err(Into::into),
+        )?;
+        let graph = probe_stage(device, "member graph", Graph::discover(device))?;
         // SAFETY: exact original bound device under exclusive probe lifetime.
-        let resources = unsafe { platform_resources::Prepared::acquire(device, boot) }?;
+        let resources = probe_stage(device, "platform resources", unsafe {
+            platform_resources::Prepared::acquire(device, boot)
+        })?;
         let node = graph
             .topology()
             .nodes()
@@ -210,11 +232,28 @@ impl PreparedMember {
             Err(ENOENT) => None,
             Err(error) => return Err(error),
         };
-        let rf = Wave7Rf::from_board(node.chip, board_id).map_err(|_| EINVAL)?;
+        let rf = probe_stage(
+            device,
+            "physical RF selector",
+            Wave7Rf::from_board(node.chip, board_id).map_err(|_| EINVAL),
+        )?;
         // SAFETY: caller retains original device and owns UserPD control.
-        let firmware =
-            unsafe { remoteproc::UserPd::acquire(resources.device().clone(), boot, node.chip) }?;
-        let files = wlfw_files::Files::acquire(&firmware)?;
+        let firmware = probe_stage(device, "remoteproc acquisition", unsafe {
+            remoteproc::UserPd::acquire(resources.device().clone(), boot, node.chip)
+        })?;
+        let files = probe_stage(
+            device,
+            "firmware manifest",
+            wlfw_files::Files::acquire(&firmware),
+        )?;
+        kernel::dev_info!(
+            device,
+            "native Wave7 member prepared: boot={:?} rf={:?} instance={:?} image_mlo={:?}\n",
+            boot,
+            rf,
+            firmware.instance(),
+            files.mlo()
+        );
         Ok(storage.write(Self {
             rf,
             graph,

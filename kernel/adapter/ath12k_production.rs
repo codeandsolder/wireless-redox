@@ -20,7 +20,7 @@ use wireless_ath12k::{
 };
 
 use super::{
-    ath12k_platform::{Graph, PendingGroup, PreparedMember, ReadyGroup},
+    ath12k_platform::{Graph, PendingGroup, PreparedMember, ReadyGroup, probe_stage},
     irq_lock::{IrqSave, flush},
     recovery,
     streaming::DeviceRef,
@@ -416,6 +416,13 @@ impl<F: Frontend> Worker<F> {
         }
         state.bound[slot] = Some(device);
         state.bindings = callbacks;
+        pr_info!(
+            "Wave7 native binding: boot={:?} group={} slot={} complete={}\n",
+            binding.boot,
+            this.id,
+            slot,
+            inventory.is_some()
+        );
         if let Some(inventory) = inventory {
             let mut gate = this.gate.lock();
             gate.progress = Some(BootProgress::new(inventory));
@@ -719,9 +726,14 @@ impl<F: Frontend> platform::Driver for Driver<F> {
         )?;
         let device: &Device<Core> = pdev.as_ref();
         let bound: &Device<Bound> = device;
-        let graph = Graph::discover(bound)?;
-        F::qualify_topology(graph.topology())?;
-        let lease = admit::<F>(graph, bound, next_boot()?)?;
+        let graph = probe_stage(bound, "physical topology", Graph::discover(bound))?;
+        probe_stage(
+            bound,
+            "topology qualification",
+            F::qualify_topology(graph.topology()),
+        )?;
+        let boot = probe_stage(bound, "boot identity", next_boot())?;
+        let lease = probe_stage(bound, "group admission", admit::<F>(graph, bound, boot))?;
         *driver.lease.lock() = Some(lease);
         Ok(driver)
     }
