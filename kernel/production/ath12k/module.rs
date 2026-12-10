@@ -13,6 +13,13 @@ mod ath12k_platform;
 #[allow(dead_code, reason = "production integration in progress")]
 #[path = "../../adapter/ath12k_production.rs"]
 mod ath12k_production;
+
+// Export the same OF IDs consumed by the actual production probe.
+// Neither the cold-boot diagnostic nor adapter-check modules autoload.
+#[cfg(not(wireless_redox_cold_boot))]
+use ath12k_production::OF_IDS;
+#[cfg(not(wireless_redox_cold_boot))]
+kernel::module_device_table!("of", NATIVE_WAVE7, OF_IDS);
 #[allow(dead_code, reason = "production integration in progress")]
 #[path = "../../adapter/ce.rs"]
 mod ce;
