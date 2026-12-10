@@ -35,7 +35,7 @@ use super::{
     wlfw_group,
 };
 
-const PASS_BUDGET: NonZeroUsize = NonZeroUsize::new(64).unwrap_or(NonZeroUsize::MIN);
+const PASS_BUDGET: NonZeroUsize = NonZeroUsize::MIN.saturating_add(63);
 
 fn elapsed_ms(epoch: Instant<Monotonic>) -> u64 {
     u64::try_from(epoch.elapsed().as_millis()).unwrap_or(0)

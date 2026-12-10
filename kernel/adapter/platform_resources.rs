@@ -232,6 +232,10 @@ impl Prepared {
         self.0.chip
     }
 
+    pub(super) const fn fixed(&self) -> Fixed {
+        self.0.fixed
+    }
+
     pub(super) fn device(&self) -> &DeviceRef {
         &self.0.device
     }
