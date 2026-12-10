@@ -730,3 +730,16 @@ its historical receipts remain preserved. Live read-only admission still
 requires panic=0 and every sysfs mount read-only independently of those
 file identities. Missing, changed, substituted or differently targeted
 policy entries fail the manifest fixture.
+
+The actual stock board's read-only NAND admission was independently
+exercised again on 2026-12-10, using the reusable remote program's
+unmodified guard, complete partition read and health functions over
+the same leased SSH shell transport. Stock snapshot and complete
+bootloader capture passed; the full erased acerdata hash matched,
+with zero bad blocks, zero uncorrectable ECC errors and one corrected
+bit. No flash or environment mutation occurred. The lease was
+released. Evidence on Asus:
+`/home/jan/build/wireless-redox/quality/issue-campaign-20261205/build/wr-coldboot-coordinator-2015/stock-guard-2027`
+(sealed guard.stdout, guard.stderr and executed read-only program).
+This qualifies the actual stock admission/transport, not the yet
+unexercised reusable write or cleanup operation.
