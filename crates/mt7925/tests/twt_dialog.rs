@@ -96,13 +96,14 @@ fn install_interface(
     registry: &mut Registry,
     connection: Connection,
     state: BssState,
+    selectors: Selectors,
 ) -> TestResult<Station> {
     let station = checked(registry.reserve_interface())?;
     let ticket = checked(registry.begin(station, Operation::Install))?;
     let target = checked(registry.target(ticket))?;
     let mut dev = [0; 16];
     let mut bss = [0; 64];
-    let mut writer = checked(Bss::new(target, SELECTORS, &mut bss))?;
+    let mut writer = checked(Bss::new(target, selectors, &mut bss))?;
     checked(writer.basic(
         registry,
         BasicBss {
@@ -118,7 +119,7 @@ fn install_interface(
         },
     ))?;
     let requests = [
-        checked(control::device(target, SELECTORS, MAC, true, &mut dev))?,
+        checked(control::device(target, selectors, MAC, true, &mut dev))?,
         checked(writer.finish())?,
     ];
     let plan = checked(Plan::new(registry, ticket, &requests))?;
@@ -148,6 +149,7 @@ fn fixture() -> TestResult<(Registry, Station, Station, Authority<[Slot; 4]>)> {
         &mut registry,
         Connection::InfrastructureStation,
         BssState::Connected,
+        SELECTORS,
     )?;
     let peer = install_peer(&mut registry, interface, nz(14), 0, nz(13))?;
     let authority = checked(Authority::new(nz(100), HOST, [Slot::EMPTY; 4]))?;
@@ -493,7 +495,7 @@ fn only_connected_station_role_qualifies_and_diagnostic_flags_are_raw() -> TestR
         (Connection::InfrastructureAp, BssState::Connected),
     ] {
         let mut registry = Registry::new(EPOCH);
-        let interface = install_interface(&mut registry, role, state)?;
+        let interface = install_interface(&mut registry, role, state, SELECTORS)?;
         let peer = install_peer(&mut registry, interface, nz(14), 0, nz(13))?;
         let mut authority = checked(Authority::new(nz(100), HOST, [Slot::EMPTY; 4]))?;
         let p = setup(&mut authority, SCOPE, 1, SUPPORT)?;
@@ -949,7 +951,7 @@ mod exchange {
     #[test]
     fn tsf_matches_epoch_event_sequence_and_physical_selectors() -> TestResult {
         let (registry, interface, _, _) = fixture()?;
-        let binding = checked(TsfBinding::new(&registry, interface, 5))?;
+        let binding = checked(TsfBinding::new(&registry, interface))?;
         let body = tsf_body(0, 5);
         let old_epoch = Epoch {
             generation: nz(2),
@@ -1005,14 +1007,48 @@ mod exchange {
     }
 
     #[test]
+    fn tsf_uses_acknowledged_basic_hardware_bssid_not_own_mac() -> TestResult {
+        let mut registry = Registry::new(EPOCH);
+        // Extended own-MAC indices use hardware BSS zero in the BASIC command.
+        let interface = install_interface(
+            &mut registry,
+            Connection::InfrastructureStation,
+            BssState::Disconnected,
+            Selectors {
+                own_mac: 31,
+                ..SELECTORS
+            },
+        )?;
+        let binding = checked(TsfBinding::new(&registry, interface))?;
+        let mut wire = Wire {
+            frames: VecDeque::from([frame(EPOCH, 0x1a, 1, 0, &tsf_body(0, 0))]),
+            ..Wire::default()
+        };
+        let report = run(&mut wire, EPOCH, |transport| {
+            checked(binding.exchange(transport, |doorbell| {
+                doorbell.commit();
+                Ok(())
+            }))
+        })?;
+        assert_eq!(report.hardware_bssid, 0);
+        assert_eq!(wire.writes.len(), 1);
+        assert_eq!(
+            &wire.writes[0][mcu::UNIFIED_HEADER_LEN..],
+            &[0, 0, 0, 0, 0, 0, 8, 0, 0xff, 0, 0, 0],
+        );
+        Ok(())
+    }
+
+    #[test]
     fn tsf_refuses_replaced_interface_and_foreign_session() -> TestResult {
         let mut registry = Registry::new(EPOCH);
         let interface = install_interface(
             &mut registry,
             Connection::InfrastructureStation,
             BssState::Connected,
+            SELECTORS,
         )?;
-        let binding = checked(TsfBinding::new(&registry, interface, 5))?;
+        let binding = checked(TsfBinding::new(&registry, interface))?;
         checked(registry.close(interface))?;
         assert!(binding.validate(&registry).is_err());
         let mut wire = Wire::default();

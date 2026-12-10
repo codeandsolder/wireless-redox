@@ -778,8 +778,7 @@ impl TsfQuery {
     }
 }
 
-/// Original acknowledged station BSS and its independently resolved
-/// hardware-BSSID selector.
+/// Original acknowledged station BSS and its hardware-BSSID selector.
 ///
 /// Reading a raw TSF does not establish a shared clock epoch or prove association, wakefulness or a service window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -793,11 +792,11 @@ pub struct TsfBinding {
 
 impl TsfBinding {
     /// Bind a read-only query to an active infrastructure station interface.
-    /// The physical owner supplies the exact hardware-BSSID mapping; it
-    /// must not substitute a WLAN index or assume a BSS index is a MAC.
+    /// Reuse the hardware-BSSID selector of the acknowledged BASIC command,
+    /// not an independent caller-supplied selector or a recycled WLAN index.
     /// # Errors
     /// Stale interface, missing acknowledged BSS or unsupported role.
-    pub fn new(registry: &Registry, interface: Station, hardware_bssid: u8) -> Result<Self, Error> {
+    pub fn new(registry: &Registry, interface: Station) -> Result<Self, Error> {
         let record = registry.record(interface).map_err(|_| Error::Stale)?;
         let Kind::Interface { bss } = record.kind else {
             return Err(Error::Target);
@@ -815,7 +814,7 @@ impl TsfBinding {
             interface,
             activation: record.activation().ok_or(Error::Stale)?,
             revision: tx.revision(),
-            query: TsfQuery::new(bss, hardware_bssid)?,
+            query: TsfQuery::new(bss, tx.selectors.hardware_bss())?,
             radio: tx.selectors.radio,
         })
     }
@@ -825,7 +824,7 @@ impl TsfBinding {
     /// # Errors
     /// Closed, replaced or reconfigured interface.
     pub fn validate(self, registry: &Registry) -> Result<(), Error> {
-        if Self::new(registry, self.interface, self.query.hardware_bssid)? != self {
+        if Self::new(registry, self.interface)? != self {
             return Err(Error::Stale);
         }
         Ok(())

@@ -25,9 +25,10 @@ retry by its original owner. No peer-wide teardown or reset is implied
 by the table-entry delete result.
 
 The MAC-info query (0x1a) is bound to the exact active station interface,
-its activation and acknowledged BSS revision. The original owner must
-supply an independently established hardware-BSSID mapping; this is not
-inferred from a recycled WCID. The query requires a matching event ID,
+its activation and acknowledged BSS revision. The hardware-BSSID is
+derived from the exact acknowledged BASIC selector using the same encoder mapping, not independently supplied or
+inferred from a recycled WCID. Physical query routing still requires
+qualification. The query requires a matching event ID,
 sequence, device epoch and hardware-BSSID selector, and checks the radio
 selector when explicitly configured. The concrete Port adapter checks
 identity at entry, doorbell and response. The full raw 64-bit counter
@@ -44,6 +45,21 @@ selector or radio, closed interface, foreign session, guarded rejection,
 matching ACK, duplicate submission, nonzero status, and timeout.
 They check the actual published command bytes and preserved agreement
 ownership. No physical firmware response is inferred from these fixtures.
+
+## Concrete kernel code generation
+
+On checkpoint 0768bd1c, both adapter methods were instantiated using
+compile-only function references to the original Physical<Wyse> Port
+and 16-slot authority. Exact native 6.18.64 Wyse Kbuild/modpost passed;
+all ABI hashes remained unchanged. The actual emitted submit/read_tsf
+frames measured 1640/648 bytes; overall module maximum 1848 bytes
+(1031 frames), MT7925 888 and mac80211 1688 bytes. The compile-only
+references were removed, without enabling or invoking either operation.
+The existing nonallocatable .stack_sizes warning remains. Codegen
+artifact SHA256 2f679999d07e049230c6615e8aaf8c22afa662998662c7b9e2fea75e812be2c5.
+Evidence logs: qualification-20261205-genl/twt-342-20261210.
+Subsequent selector refinement uses the existing acknowledged BASIC
+mapping and eliminates the independent selector parameter.
 
 ## Remaining physical gates
 

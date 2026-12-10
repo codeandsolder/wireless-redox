@@ -24,8 +24,8 @@ pub(crate) enum Failure {
 }
 
 /// Read an original BSS TSF without assigning it a host clock epoch.
-/// The binding must come from an independently established hardware-BSSID
-/// mapping. Port and station-operation ownership serialize the actual
+/// The binding retains the acknowledged BASIC hardware-BSSID selector.
+/// Port and station-operation ownership serialize the actual
 /// BSS through command publication, response and the final identity check.
 pub(crate) fn read_tsf<P: Frontend>(
     port: &Port<P>,
