@@ -2540,3 +2540,51 @@ No artificial TMR for a missing report.
 Validation: all 36 focused Rust tests passed (15 engine and 21
 transaction), including sparse capture. Strict affected Clippy passed
 after two mechanical lint fixes. Format and diff checks clean.
+
+### Short-spacing loss isolated to occupied host-routed latch
+
+2026-12-10, same ch11 and exact existing diagnostic module
+4759ad5da45fee22255ef4fff0c39ac4a34299d29e9ee0e2b7c22de53d0358eb.
+Immediate-ACK control ng8BrL, requested delta25 (2.5 ms), 31
+action frames, 31 exact TMR vectors, 31 ACKs and 30 matching AX200
+MCSI feedback notifications; zero invalid/read/output errors.
+One action has retry set, with only one observed reception of
+that dialog; no inference about the unobserved earlier attempt.
+Compare previous mode-7 estimator 1gVOm9 with same route d001,
+channel and requested spacing: 32 fresh action receptions, 18
+TMRs and 18 ACKs. All 14 missing-report frames were delivered to
+the RX probe between -57.519 and +218.462 us relative to preceding
+estimator end (host time, NOT on-air time; global CPU exclusion
+can delay RX delivery). Mean frame-admission-to-engine-start
+1.600 ms, mean engine service 1.916 ms. The two independent
+observers receive the frame/feedback even when the MT7925 TMR
+never reaches the host. This implicates held-latch service time
+rather than the RX parser or sparse pairing.
+
+Native 5 ms spacing (uOxFfo, ch11, delta50), 20 fresh action
+frames, 18 delivered TMRs, 18 ACKs, 17 unambiguous feedback pairs
+and 20 exact AX200 MCSI feedback matches; all delivered reports
+and warmup pass independent RV32 search/timestamp oracles.
+Missing dialogs13/16 delivered +2.173/-209.371 us relative to
+preceding engine end. Mean frame-to-engine-start 1.600 ms,
+mean service 2.015 ms. Higher spacing improves coverage in this
+capture but is not sufficient to guarantee all measurements.
+Actual negotiated/emitted frame count differs between runs;
+no claim about requested versus delivered on-air frame count.
+
+The original lab driver executes the final engine batch and exact
+retirement in separate stop_machine calls, then clears the entire
+RX pairing array after the CPUs resume. A report arriving in the
+post-ACK/pre-rearm interval could be lost from the diagnostic
+pairing window. This race is distinct from physically absent TMRs
+in the captures above. Correct lifetime boundary is the verified
+physical ACK, not return to the sampler. Subsequent experiment
+uses inline retirement in the final bounded execution batch and
+publishes the new pair window before other CPUs resume; retained
+ownership verification and bounded work remain mandatory.
+
+Reproduction: Asus analysis/mt7925-ftm-20261207/timing-handoff/
+ax200-mcsi-20261210/analyze-delivery.py, SHA256
+f5eb73f2baa46c2ce41bd4788c9a97934938e90460175e98fac1ca02146c6776.
+Original captures under hostapd-preparation/ap-test-{ng8BrL,uOxFfo}.
+No calibrated range inferred, no production route change.
