@@ -283,17 +283,11 @@ impl Event {
             Inbound::ApRemovalCountdown {
                 stamp,
                 poll_tx_pipe,
-            } => Self::ApRemovalCountdown {
-                stamp,
-                poll_tx_pipe,
-            },
+            } => Self::ap_removal_event(stamp, poll_tx_pipe),
             Inbound::LinkQueryReport {
                 stamp,
                 poll_tx_pipe,
-            } => Self::LinkQueryReport {
-                stamp,
-                poll_tx_pipe,
-            },
+            } => Self::link_report_event(stamp, poll_tx_pipe),
             Inbound::Key {
                 receipt,
                 poll_tx_pipe,
@@ -339,6 +333,23 @@ impl Event {
             Inbound::RawHtt(payload) => Self::RawHtt(Extent::new(0, payload.len())),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
+        }
+    }
+
+    const fn ap_removal_event(
+        stamp: crate::dynamic_link::ap_removal::ApRemovalStamp,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::ApRemovalCountdown {
+            stamp,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn link_report_event(stamp: crate::dynamic_link::ReportStamp, poll_tx_pipe: u8) -> Self {
+        Self::LinkQueryReport {
+            stamp,
+            poll_tx_pipe,
         }
     }
 
@@ -389,10 +400,6 @@ impl Event {
             receipt,
             poll_tx_pipe,
         }
-    }
-
-    const fn htc_payload_extent(payload: &[u8]) -> Extent {
-        Extent::new(8, payload.len())
     }
 
     const fn from_control(control: htc::Control<'_>) -> Self {

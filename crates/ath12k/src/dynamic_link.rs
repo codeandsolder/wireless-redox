@@ -608,6 +608,7 @@ impl Completed<'_> {
 }
 
 /// A consumed report restricted to the verified current transport cohort.
+///
 /// The original transport and group authorities remain borrowed until
 /// observation finishes; no caller-supplied snapshot may replace a route.
 pub struct VerifiedReport<'t, 'a, 'p> {
