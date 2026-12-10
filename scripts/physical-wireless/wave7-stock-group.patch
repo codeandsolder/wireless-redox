@@ -17,11 +17,11 @@
 +/* Test module only; never use this path for crash recovery or partial boot. */
 +static unsigned int wave7_group_probe;
 +module_param(wave7_group_probe, uint, 0400);
-+MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request, 10=read firmware-owned geometry after OFF and host barriers, 11=compare firmware control before OFF, after OFF and after join, 12=reversible firmware TQM prefetch block before OFF, 13=paired firmware TQM prefetch block through OFF, 14=paired TQM block plus ordinary UMAC idle request, 15=reversible firmware RXDMA/REO MLO local ring disable, 16=hold RXDMA/REO local ring disable through OFF and observe REO, 17=combined RXDMA/REO and UMAC idle request, 18=hold firmware TQM MLO ring enables through OFF, 19=combined RXDMA/REO/TQM peer closure and UMAC idle request, 20=ordinary WBM parser cache-1 flush experiment");
++MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request, 10=read firmware-owned geometry after OFF and host barriers, 11=compare firmware control before OFF, after OFF and after join, 12=reversible firmware TQM prefetch block before OFF, 13=paired firmware TQM prefetch block through OFF, 14=paired TQM block plus ordinary UMAC idle request, 15=reversible firmware RXDMA/REO MLO local ring disable, 16=hold RXDMA/REO local ring disable through OFF and observe REO, 17=combined RXDMA/REO and UMAC idle request, 18=hold firmware TQM MLO ring enables through OFF, 19=combined RXDMA/REO/TQM peer closure and UMAC idle request, 20=ordinary WBM parser cache-1 flush experiment, 21=original REO entire-cache command before OFF plus parser flush");
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,1831 @@
+@@ -2199,6 +2206,2000 @@
  	}
  }
  
@@ -29,7 +29,7 @@
 +{
 +	unsigned int i, chips = 0;
 +
-+	if ((wave7_group_probe < 1 || wave7_group_probe > 20) ||
++	if ((wave7_group_probe < 1 || wave7_group_probe > 21) ||
 +	    !of_machine_is_compatible("acer,wave7") ||
 +	    ag->num_devices != 2 || ag->num_started != 2 ||
 +	    !test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags))
@@ -1510,7 +1510,7 @@
 +					for (i = 0; i < 2; i++)
 +						held &= wave7_rxmlo_reo_observe(ag->ab[i], tqmmlo_original[i], 3, true);
 +				if (held) {
-+					if (wave7_group_probe == 20)
++					if (wave7_group_probe >= 20)
 +						wave7_group_wbm_flush_trial(ag, original);
 +					else
 +						wave7_group_idle_request(ag, original);
@@ -1656,6 +1656,150 @@
 +			ath12k_hif_read32(ab, status[i]));
 +}
 +
++/* Original Wi-Fi 7 HAL command flags and 64-bit status TLV. The
++ * existing slot owner remains installed until the stock cleanup. Observe
++ * new status entries without consuming them or publishing a tail pointer.
++ * The normal IRQ path and REO retirement work have already been stopped.
++ */
++static noinline bool wave7_reo_flush_all(struct ath12k_base *ab)
++{
++	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
++	struct hal_srng *src = &ab->hal.srng_list[dp->reo_cmd_ring.ring_id];
++	struct hal_srng *dst = &ab->hal.srng_list[dp->reo_status_ring.ring_id];
++	struct ath12k_hal_reo_cmd cmd = { .flag = BIT(0) | BIT(6) };
++	u32 head, number, expected, cursor, tail, hp, hdr = 0, info = 0, stamp = 0;
++	u32 block_before, block_after, count = 0, len, status_len = 0;
++	unsigned int poll = 0, matches = 0;
++	int ret = -EINVAL;
++	bool stable = false;
++
++	if (!wave7_powered_mapping(ab) || !dp->reo_retire_stopped ||
++	    !src->initialized || !dst->initialized ||
++	    src->ring_dir != HAL_SRNG_DIR_SRC || dst->ring_dir != HAL_SRNG_DIR_DST ||
++	    src->entry_size != 12 || dst->entry_size < 27 ||
++	    !src->ring_size || !dst->ring_size ||
++	    src->ring_size % src->entry_size || dst->ring_size % dst->entry_size)
++		return false;
++	block_before = ath12k_hif_read32(ab, 0xa38d48);
++	if (block_before == U32_MAX || block_before == 0xdeadc0de || block_before & BIT(4))
++		return false;
++	spin_lock_bh(&dp->reo_cmd_lock);
++	spin_lock_bh(&src->lock);
++	ath12k_hal_srng_access_begin(ab, src);
++	head = src->u.src_ring.hp;
++	number = head / src->entry_size + 1;
++	expected = (head + src->entry_size) % src->ring_size;
++	stable = head < src->ring_size && !(head % src->entry_size) &&
++		 head == src->u.src_ring.cached_tp &&
++		 number <= ARRAY_SIZE(dp->reo_cmd_pending) &&
++		 !dp->reo_cmd_pending[number - 1].status_tag;
++	spin_unlock_bh(&src->lock);
++	spin_unlock_bh(&dp->reo_cmd_lock);
++	spin_lock_bh(&dst->lock);
++	ath12k_hal_srng_access_begin(ab, dst);
++	tail = dst->u.dst_ring.tp;
++	cursor = dst->u.dst_ring.cached_hp;
++	stable &= tail < dst->ring_size && cursor < dst->ring_size &&
++		  !(tail % dst->entry_size) && !(cursor % dst->entry_size) &&
++		  (cursor + dst->entry_size) % dst->ring_size != tail;
++	spin_unlock_bh(&dst->lock);
++	pr_info("wave7-group: reo-flush-before member=%s eligible=%d number=%u cmd-head=%u status-head=%u status-tail=%u block=%08x ns=%llu\n",
++		dev_name(ab->dev), stable, number, head, cursor, tail, block_before,
++		ktime_get_boottime_ns());
++	if (!stable)
++		goto done;
++	/* No callback: retain the command owner in the original pending table. */
++	ret = ath12k_dp_arch_reo_cmd_send(dp, HAL_REO_CMD_FLUSH_CACHE, &cmd, NULL, NULL);
++	if (ret)
++		goto done;
++	spin_lock_bh(&dp->reo_cmd_lock);
++	spin_lock_bh(&src->lock);
++	stable = src->u.src_ring.hp == expected &&
++		 dp->reo_cmd_pending[number - 1].status_tag == 287;
++	if (stable) {
++		const __le32 *entry = (const __le32 *)(src->ring_base_vaddr + head);
++		u32 j;
++
++		pr_info("wave7-group: reo-flush-command member=%s words=%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x ns=%llu\n",
++			dev_name(ab->dev), le32_to_cpu(entry[0]), le32_to_cpu(entry[1]),
++			le32_to_cpu(entry[2]), le32_to_cpu(entry[3]), le32_to_cpu(entry[4]),
++			le32_to_cpu(entry[5]), le32_to_cpu(entry[6]), le32_to_cpu(entry[7]),
++			le32_to_cpu(entry[8]), le32_to_cpu(entry[9]), le32_to_cpu(entry[10]),
++			le32_to_cpu(entry[11]), ktime_get_boottime_ns());
++		stable = le32_to_cpu(entry[0]) == ((283 << 1) | (36 << 10)) &&
++			 le32_to_cpu(entry[1]) == 0 &&
++			 le32_to_cpu(entry[2]) == (number | BIT(16)) &&
++			 le32_to_cpu(entry[3]) == 0 && le32_to_cpu(entry[4]) == BIT(14);
++		for (j = 5; j < 11; j++)
++			stable &= !le32_to_cpu(entry[j]);
++	}
++	spin_unlock_bh(&src->lock);
++	spin_unlock_bh(&dp->reo_cmd_lock);
++	for (poll = 0; stable && poll < 1000; poll++) {
++		if (!wave7_powered_mapping(ab)) {
++			stable = false;
++			break;
++		}
++		spin_lock_bh(&dst->lock);
++		ath12k_hal_srng_access_begin(ab, dst);
++		hp = dst->u.dst_ring.cached_hp;
++		stable = dst->u.dst_ring.tp == tail && hp < dst->ring_size &&
++			 !(hp % dst->entry_size);
++		while (stable && cursor != hp) {
++			const __le32 *entry = (const __le32 *)(dst->ring_base_vaddr + cursor);
++			u32 tlv = le32_to_cpu(entry[0]);
++			u32 header = le32_to_cpu(entry[2]);
++
++			count++;
++			if (count >= dst->num_entries) {
++				stable = false;
++				break;
++			}
++			len = FIELD_GET(HAL_TLV_HDR_LEN, tlv);
++			if (FIELD_GET(HAL_TLV_HDR_TAG, tlv) == 287 &&
++			    (header & 0xffff) == number) {
++				if (len < 100 || len > dst->entry_size * sizeof(u32) - 8 ||
++				    ++matches != 1) {
++					stable = false;
++					break;
++				}
++				status_len = len;
++				hdr = header;
++				stamp = le32_to_cpu(entry[3]);
++				info = le32_to_cpu(entry[4]);
++			}
++			cursor = (cursor + dst->entry_size) % dst->ring_size;
++		}
++		spin_unlock_bh(&dst->lock);
++		if (!stable || matches)
++			break;
++		udelay(50);
++	}
++done:
++	block_after = ath12k_hif_read32(ab, 0xa38d48);
++	pr_info("wave7-group: reo-flush-result member=%s ret=%d stable=%d matches=%u len=%u header=%08x info=%08x timestamp=%08x count=%u polls=%u block=%08x ns=%llu\n",
++		dev_name(ab->dev), ret, stable, matches, status_len, hdr, info, stamp, count, poll,
++		block_after, ktime_get_boottime_ns());
++	return !ret && stable && matches == 1 && !(hdr & 0x0c000000) &&
++	       !(info & 0x00030001);
++}
++
++static void wave7_reo_cache_observe(struct ath12k_base *ab, unsigned int phase)
++{
++	static const u32 regs[] = {
++		0xa38d48, 0xa38d74, 0xa38d78, 0xa3a038, 0xa3a040,
++		0xa3a04c, 0xa3a058, 0xa3a05c, 0xa3a060, 0xa3a064,
++	};
++	unsigned int i;
++
++	if (!wave7_powered_mapping(ab))
++		return;
++	for (i = 0; i < ARRAY_SIZE(regs); i++)
++		pr_info("wave7-group: reo-cache-observe member=%s phase=%u register=%08x value=%08x ns=%llu\n",
++			dev_name(ab->dev), phase, regs[i], ath12k_hif_read32(ab, regs[i]),
++			ktime_get_boottime_ns());
++}
++
 +/* Source-level lab variant of final normal group removal. Unlike the
 + * production driver, this places both actual OFF transactions and both
 + * software joins before any pdev/common/CE ring allocation retirement.
@@ -1701,6 +1845,26 @@
 +	if ((wave7_group_probe == 18 || (wave7_group_probe >= 19 && rxmlo_held)) && tqm_held)
 +		tqmmlo_held = wave7_group_rxmlo_trial(ag, tqmmlo_original, true);
 +
++	if (wave7_group_probe == 21 && tqm_held && rxmlo_held && tqmmlo_held) {
++		bool flushed = true;
++
++		/* Stop both retirement producers before submitting either command. */
++		for (i = 0; i < 2; i++) {
++			ab = ag->ab[i];
++			mutex_lock(&ab->core_lock);
++			ath12k_dp_rx_reo_stop(ath12k_ab_to_dp(ab));
++			mutex_unlock(&ab->core_lock);
++		}
++		for (i = 0; i < 2; i++) {
++			ab = ag->ab[i];
++			mutex_lock(&ab->core_lock);
++			flushed &= wave7_reo_flush_all(ab);
++			wave7_reo_cache_observe(ab, 0);
++			mutex_unlock(&ab->core_lock);
++		}
++		pr_info("wave7-group: reo-flush-pair complete=%d ns=%llu\n",
++			flushed, ktime_get_boottime_ns());
++	}
 +	for (i = 0; i < 2; i++) {
 +		ab = ag->ab[i];
 +		mutex_lock(&ab->core_lock);
@@ -1726,6 +1890,8 @@
 +			wave7_rxmlo_reo_observe(ab, rxmlo_original[i], 1, false);
 +		if (tqmmlo_held && ret >= 0)
 +			wave7_rxmlo_reo_observe(ab, tqmmlo_original[i], 1, true);
++		if (wave7_group_probe == 21 && ret >= 0)
++			wave7_reo_cache_observe(ab, 1);
 +		if (wave7_group_probe == 11 && ret >= 0)
 +			wave7_group_fw_control(ab, 1);
 +		ath12k_acpi_stop(ab);
@@ -1754,6 +1920,9 @@
 +	}
 +	pr_info("wave7-group: retained-barrier ack=%d ns=%llu\n",
 +		acknowledged, ktime_get_boottime_ns());
++	if (acknowledged && wave7_group_probe == 21)
++		for (i = 0; i < 2; i++)
++			wave7_reo_cache_observe(ag->ab[i], 2);
 +	if (acknowledged && tqm_held)
 +		for (i = 0; i < 2; i++)
 +			tqm_held &= wave7_group_tqm_sample(ag->ab[i], 2);
@@ -1853,7 +2022,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +4047,12 @@
+@@ -2215,6 +4216,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);

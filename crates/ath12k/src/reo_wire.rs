@@ -33,7 +33,7 @@ impl From<reo::Error> for Error {
     }
 }
 
-/// Typed queue operations and statistics, without the original flag union.
+/// Typed REO commands, without the original flag union.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command {
     /// Request the statistics of a queue.
@@ -45,6 +45,12 @@ pub enum Command {
     },
     /// Submit an allocation-bound queue operation.
     Queue(Operation),
+    /// Flush the entire REO cache, not an allocation-bound line.
+    ///
+    /// The group recovery owner must stop admission and retain all original
+    /// DMA owners. A successful status is not a cache-block, idle, or
+    /// interconnect isolation witness.
+    FlushEntireCache,
 }
 
 impl Command {
@@ -54,24 +60,32 @@ impl Command {
         match self {
             Self::QueueStats { .. } => Kind::QueueStats,
             Self::Queue(operation) => operation.kind(),
+            Self::FlushEntireCache => Kind::FlushCache,
         }
     }
 
     /// Encode a complete fixed-stride command ring entry.
     ///
     /// # Errors
-    /// Requires a valid 40-bit, 128-byte-aligned queue address. Queue operations
-    /// must request a status. Unused descriptor bytes are zeroed.
+    /// Queue-addressed commands require a valid 40-bit, 128-byte-aligned
+    /// address. Queue operations and entire-cache flush must request a
+    /// status. Unused descriptor bytes are zeroed.
     pub fn encode(self, header: CommandHeader) -> Result<[u8; COMMAND_BYTES], Error> {
         let (tag, body_bytes, address, flags, info1, info2) = match self {
             Self::QueueStats { address, clear } => (
                 281_u32,
                 40_u32,
-                address,
+                Some(address),
                 u32::from(clear) << 8,
                 0_u32,
                 0_u32,
             ),
+            Self::FlushEntireCache => {
+                if !header.status_required {
+                    return Err(Error::StatusRequired);
+                }
+                (283, 36, None, 1 << 14, 0, 0)
+            }
             Self::Queue(operation) => {
                 if !header.status_required {
                     return Err(Error::StatusRequired);
@@ -91,7 +105,7 @@ impl Command {
                         (
                             339,
                             36,
-                            address,
+                            Some(address),
                             (1 << 19) | (1 << 23) | (1 << 25) | (1 << 29) | (1 << 30),
                             enable << 27,
                             1 | (enable << 10),
@@ -114,7 +128,7 @@ impl Command {
                     }
                     // Preserve the driver's valid-bit update workaround
                     // and the encoder's minimum BA window field (2-1).
-                    Operation::Delete { address } => (339, 36, address, 1 << 9, 1 << 16, 1),
+                    Operation::Delete { address } => (339, 36, Some(address), 1 << 9, 1 << 16, 1),
                     Operation::Flush {
                         address,
                         forward_all,
@@ -123,7 +137,7 @@ impl Command {
                     } => (
                         283,
                         36,
-                        address,
+                        Some(address),
                         (u32::from(forward_all) << 8) | (u32::from(bitmap_1k) << 15),
                         0,
                         0,
@@ -131,13 +145,14 @@ impl Command {
                 }
             }
         };
-        if address == 0
-            || address >= (1 << 40)
-            || !address.is_multiple_of(u64::from(reo::CACHE_LINE_BYTES))
-        {
+        if address.is_some_and(|address| {
+            address == 0
+                || address >= (1 << 40)
+                || !address.is_multiple_of(u64::from(reo::CACHE_LINE_BYTES))
+        }) {
             return Err(Error::InvalidAddress);
         }
-        let address_bytes = address.to_le_bytes();
+        let address_bytes = address.unwrap_or(0).to_le_bytes();
         let mut entry = [0; COMMAND_BYTES];
         // HAL encodes tag at bits 1..9, length at 10..25, zero user/reserved.
         // Our command sizes also fit the documented 12-bit TLV64 length.

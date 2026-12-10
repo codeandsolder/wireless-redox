@@ -29,6 +29,11 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
     let address = 0xab_1234_5680;
     let cases = [
         (
+            Command::FlushEntireCache,
+            true,
+            [(283 << 1) | (36 << 10), 0, 0x10001, 0, 0x4000, 0, 0],
+        ),
+        (
             Command::QueueStats {
                 address,
                 clear: true,
@@ -94,6 +99,11 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
         Command::Queue(Operation::Delete { address }).encode(header(1, false)?),
         Err(Error::StatusRequired)
     );
+    assert_eq!(
+        Command::FlushEntireCache.encode(header(1, false)?),
+        Err(Error::StatusRequired)
+    );
+    assert_eq!(Command::FlushEntireCache.kind(), Kind::FlushCache);
     for address in [0, 127, (1 << 40), u64::MAX] {
         assert_eq!(
             Command::QueueStats {
