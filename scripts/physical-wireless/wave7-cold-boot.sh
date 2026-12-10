@@ -14,6 +14,7 @@ wave7-cold-boot.sh prepare FIT VERIFIED_RAM_ROOT LINKED_ELF FLAT_KERNEL CONFIG R
 wave7-cold-boot.sh observe unexposed|running CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT PREVIOUS_OR_none NEW_RECEIPT
 wave7-cold-boot.sh restored CAMPAIGN WORKER LEASE STOCK_RECEIPT DIAGNOSTIC_RECEIPT_OR_none NEW_RECEIPT
 wave7-cold-boot.sh measurement-pins PINS_RECEIPT RUNNING_RECEIPT
+wave7-cold-boot.sh hold-check LEASE
 wave7-cold-boot.sh self-test [SCRATCH]
 
 Prepare consumes the exact #272-verified RAM FIT, root, linked kernel
@@ -42,9 +43,25 @@ lease_check() {
     expiry=$(date -d "$(field "$lease" expiry)" +%s)
     ((expiry>$(date +%s))) || die 'lease expired'
 }
+# The coordinator atomically replaces this audit registry. Reading it
+# inside hardware-run does not acquire another operation lock.
+hold_check() {
+    local lease=$1 canonical root
+    lease_check "$(field "$lease" owner)" "$lease"
+    canonical=$(realpath -e "$lease")
+    root=$(dirname "$(dirname "$canonical")")
+    [[ $(basename "$root") == hardware-leases &&
+       $(basename "$(dirname "$canonical")") =~ ^lease\.[A-Za-z0-9]+$ &&
+       $(basename "$canonical") == lease.txt ]] || die 'canonical lease required'
+    jq -ceS --arg campaign "$(field "$lease" campaign)" '
+        [.[]|select(.cleared_at==null and .device=="Wave7" and
+            .campaign==$campaign and .issue=="404")] |
+        select(length==1) | .[0]
+    ' "$root/holds.json" || die 'persistent Wave7 recovery hold required'
+}
 config_check() {
     local cfg=$1 name
-    for name in MODULE_UNLOAD MODULE_FORCE_UNLOAD KEXEC KEXEC_FILE KEXEC_HANDOVER CRASH_DUMP OF_DYNAMIC WATCHDOG QCOM_WDT MAGIC_SYSRQ; do
+    for name in MODULE_UNLOAD MODULE_FORCE_UNLOAD KEXEC KEXEC_FILE KEXEC_HANDOVER CRASH_DUMP OF_DYNAMIC OF_OVERLAY WATCHDOG QCOM_WDT MAGIC_SYSRQ; do
         # A dependency-disabled Kconfig option may be absent entirely.
         # Reject any enabled/module value, duplicate or unrecognized assignment.
         awk -v k="CONFIG_$name" '
@@ -134,14 +151,15 @@ PINS
 )
 observation_seal() (
     cd "$1"
-    sha256sum pins.txt pins.sha256 stock.sha256 lease.txt harness-revision observation.txt observation.stderr
+    sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision observation.txt observation.stderr
 )
 observe() (
     [[ $# == 8 ]] || usage
     local phase=$1 campaign=$2 worker=$3 lease=$4 pins=$5 stock=$6 previous=$7 out=$8
-    local release module knote modhash mnote confighash payload stock_boot prior=none actual pin_values
+    local release module knote modhash mnote confighash payload stock_boot prior=none actual pin_values hold
     [[ $phase == unexposed || $phase == running ]] || usage
     lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
     pin_values=$(read_pins "$pins") || die 'invalid observation pins'
     read -r release module knote modhash mnote confighash payload <<<"$pin_values"
     [[ $(cat "$stock/status") == stock-snapshot ]] || die 'original stock snapshot required'
@@ -156,6 +174,7 @@ observe() (
             die 'artifact changed after pre-exposure observation'
         fi
         [[ $(digest "$stock/stock.txt") == "$(cat "$previous/stock.sha256")" ]] || die 'stock baseline changed'
+        [[ $hold == "$(cat "$previous/hold.json")" ]] || die 'recovery hold changed'
         prior=$(field "$previous/observation.txt" boot_id)
         boot_value "$prior" || die 'invalid original diagnostic boot'
     else
@@ -165,6 +184,7 @@ observe() (
     printf 'incomplete\n' >"$out/status"
     cp "$pins/pins.txt" "$pins/pins.sha256" "$out/"
     cp "$lease" "$out/lease.txt"
+    printf '%s\n' "$hold" >"$out/hold.json"
     digest "$stock/stock.txt" >"$out/stock.sha256"
     git -C "$here" rev-parse HEAD >"$out/harness-revision"
     safe_args coldboot-observe "$phase" "$stock_boot" "$prior" "$release" "$knote" "$module" "$modhash" "$mnote" "$confighash" "$payload"
@@ -172,6 +192,7 @@ observe() (
         "sh -s -- coldboot-observe $phase $stock_boot $prior $release $knote $module $modhash $mnote $confighash $payload" \
         <"$remote" >"$out/observation.txt" 2>"$out/observation.stderr"
     lease_check "$worker" "$lease"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
     actual=$(field "$out/observation.txt" boot_id)
     boot_value "$actual" && [[ $actual != "$stock_boot" ]] || die 'wrong observed boot'
     [[ $(field "$out/observation.txt" phase) == "$phase" &&
@@ -219,6 +240,18 @@ self_test() (
     tmp=$(mktemp -d "$1/wave7-coldboot-test.XXXXXXXX")
     trap 'rm -rf -- "$tmp"' EXIT
     reject() { if ( "$@" ) >"$tmp/rejected" 2>&1; then die "accepted invalid observation: $*"; fi; }
+    mkdir -p "$tmp/hardware-leases/lease.fixture"
+    local lease="$tmp/hardware-leases/lease.fixture/lease.txt" holds="$tmp/hardware-leases/holds.json"
+    printf 'owner=fixture\nissue=404\ncampaign=/fixture\ndevices=Wave7\nexpiry=%s\n' \
+        "$(date -u -d '+5 minutes' +%FT%TZ)" >"$lease"
+    printf '[]\n' >"$holds"
+    reject hold_check "$lease"
+    printf '[{"device":"Wave7","campaign":"/other","issue":"404"}]\n' >"$holds"
+    reject hold_check "$lease"
+    printf '[{"device":"Wave7","campaign":"/fixture","issue":"404"}]\n' >"$holds"
+    hold_check "$lease" >/dev/null
+    printf '[{"device":"Wave7","campaign":"/fixture","issue":"404","cleared_at":"now"}]\n' >"$holds"
+    reject hold_check "$lease"
     cfg="$tmp/config"
     cat >"$cfg" <<'CONFIG'
 CONFIG_MODULES=y
@@ -231,7 +264,7 @@ CONFIG_IKCONFIG_PROC=y
 CONFIG_PANIC_TIMEOUT=0
 CONFIG
     config_check "$cfg"
-    for x in MODULE_UNLOAD KEXEC_FILE CRASH_DUMP OF_DYNAMIC WATCHDOG QCOM_WDT MAGIC_SYSRQ; do
+    for x in MODULE_UNLOAD KEXEC_FILE CRASH_DUMP OF_DYNAMIC OF_OVERLAY WATCHDOG QCOM_WDT MAGIC_SYSRQ; do
         printf 'CONFIG_%s=y\n' "$x" >>"$cfg"
         reject config_check "$cfg"
         sed -i '$d' "$cfg"
@@ -268,7 +301,7 @@ PINS
     read_pins "$tmp/pins" >/dev/null
     mkdir "$tmp/running"
     cp "$tmp/pins/pins.txt" "$tmp/pins/pins.sha256" "$tmp/running/"
-    for x in stock.sha256 lease.txt harness-revision observation.stderr; do printf 'fixture\n' >"$tmp/running/$x"; done
+    for x in stock.sha256 lease.txt hold.json harness-revision observation.stderr; do printf 'fixture\n' >"$tmp/running/$x"; done
     cat >"$tmp/running/observation.txt" <<OBS
 boot_id=11111111-2222-3333-4444-555555555555
 stock_boot_id=66666666-7777-8888-9999-aaaaaaaaaaaa
@@ -401,6 +434,10 @@ case "${1:-}" in
         ;;
     prepare) shift; prepare "$@" ;;
     observe) shift; observe "$@" ;;
+    hold-check)
+        [[ $# == 2 ]] || usage
+        hold_check "$2"
+        ;;
     measurement-pins)
         [[ $# == 3 ]] || usage
         measurement_pins "$2" "$3"

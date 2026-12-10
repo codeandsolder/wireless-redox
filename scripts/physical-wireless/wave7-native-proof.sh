@@ -220,6 +220,9 @@ read -r _owner issue _devices <<<"$lease_id"
 [[ $issue != 246 || $peer != none ]] || die 'native-to-native proof requires the Wyse module'
 if [[ $proof == coldboot ]]; then
     [[ $issue == 404 ]] || die 'diagnostic traffic requires the #404 issue lease'
+    hold=$("$here/wave7-cold-boot.sh" hold-check "$lease") || die 'persistent recovery hold required'
+    [[ $hold == "$(cat "$native/hold.json")" ]] || die 'diagnostic recovery hold changed'
+
 else
     [[ $issue != 404 ]] || die 'diagnostic lease cannot produce a production proof'
 fi
@@ -243,6 +246,8 @@ if [[ $proof == coldboot ]]; then
     capture_action='coldboot-ap-identity'
     receipt_file="$native/observation.txt"
     sha256sum "$pin_tool" >>"$out/proof-sha256"
+    printf '%s\n' "$hold" >"$out/hold.json"
+
 fi
 pin_args=$("$pin_tool" measurement-pins "$pins" "$native")
 read -r -a pin_tokens <<<"$pin_args"
@@ -268,6 +273,9 @@ cmp -s "$out/before" "$out/after" || die 'native AP owner changed during measure
 [[ $(lease_identity "$lease") == "$lease_id" ]] || die 'physical lease identity changed'
 [[ $("$pin_tool" measurement-pins "$pins" "$native") == "$pin_args" ]] ||
     die 'native artifact identity changed'
+if [[ $proof == coldboot ]]; then
+    [[ $("$pin_tool" hold-check "$lease") == "$hold" ]] || die 'recovery hold changed'
+fi
 ((rc==0)) || die "shared measurement or native peer proof failed: $rc"
 receipt=$(measurement_receipt "$out/measurement" "$mode" "$peer")
 repeats=0

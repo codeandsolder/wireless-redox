@@ -27,7 +27,7 @@ manifests. The diagnostic DT bootargs append is:
 
 Do not emit/install a production NAND image for this path. Build with
 MODULE_UNLOAD, MODULE_FORCE_UNLOAD, KEXEC, KEXEC_FILE, KEXEC_HANDOVER,
-CRASH_DUMP, OF_DYNAMIC, WATCHDOG, QCOM_WDT and MAGIC_SYSRQ disabled;
+CRASH_DUMP, OF_DYNAMIC, OF_OVERLAY, WATCHDOG, QCOM_WDT and MAGIC_SYSRQ disabled;
 PANIC_TIMEOUT=0 and IKCONFIG/IKCONFIG_PROC/MODULES enabled. Disabling
 Linux's watchdog interface does not prove a preexisting secure/bootloader
 watchdog stopped. #272 owns preinit/startup no-autoprobe and failsafe
@@ -84,6 +84,19 @@ Take the original stock snapshot under lease before any boot changes:
 scripts/physical-wireless/wave7-cold-boot.sh stock \
     "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/stock"
 ```
+
+Before any boot changes or exposure, establish the durable recovery hold:
+
+```sh
+"$CAMPAIGN" hardware-hold "$WORKER" "$LEASE" 'Cold-boot diagnostic; independent power restoration required' Wave7
+```
+
+This survives expiry, release or worker replacement. The observation
+and diagnostic traffic proof both require the same active hold; the
+original hold record is sealed into their evidence. A replacement #404
+worker can acquire a recovery lease, but other issues cannot acquire
+Wave7 while held. Do not clear the hold merely because the lease expires.
+The ordinary exclusive operation lease is still required for every command.
 
 Use the separately qualified external cold-power and RAM boot procedure.
 Do not use the stock production auto-probe/watchdog or ordinary warm
@@ -163,6 +176,8 @@ stock and the diagnostic:
 ```sh
 scripts/physical-wireless/wave7-cold-boot.sh restored \
     "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/stock" "$OUT/unexposed" "$OUT/restored"
+# Only after independent power-loss evidence AND successful stock verification:
+"$CAMPAIGN" hardware-unhold "$WORKER" "$LEASE" "Cold-power witness and restored stock: $OUT/restored; $POWER_EVIDENCE" Wave7
 "$CAMPAIGN" hardware-release "$WORKER" "$LEASE"
 ```
 
