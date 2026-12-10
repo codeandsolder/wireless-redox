@@ -13,7 +13,7 @@ use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     ce_hw::Chip,
     htt::umac_recovery::{
-        self, Acknowledgement, Observation, Pair, PairFailure, PairOps, PairProgress, Setup,
+        Acknowledgement, Observation, Pair, PairFailure, PairOps, PairProgress, Setup,
         StagePermit, Start,
     },
 };
