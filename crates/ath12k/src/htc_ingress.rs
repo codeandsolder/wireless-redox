@@ -305,11 +305,7 @@ impl Event {
                 bytes,
                 header,
                 poll_tx_pipe,
-            } => Self::Ppdu {
-                payload: Extent::new(if poll_tx_pipe.is_some() { 8 } else { 0 }, bytes.len()),
-                header,
-                poll_tx_pipe,
-            },
+            } => Self::from_ppdu(bytes, header, poll_tx_pipe),
             Inbound::RawHtt(payload) => Self::RawHtt(Extent::new(0, payload.len())),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
@@ -332,6 +328,20 @@ impl Event {
             radio,
             metadata: received.metadata(),
             frame: Extent::new(8 + received.offset(), received.bytes().len()),
+            poll_tx_pipe,
+        }
+    }
+
+    // Native CE5 carries the HTT payload directly; the negotiated HTC
+    // service carries the same report behind its original 8-byte header.
+    const fn from_ppdu(
+        bytes: &[u8],
+        header: Result<crate::ppdu_telemetry::Header, crate::ppdu_telemetry::Error>,
+        poll_tx_pipe: Option<u8>,
+    ) -> Self {
+        Self::Ppdu {
+            payload: Extent::new(if poll_tx_pipe.is_some() { 8 } else { 0 }, bytes.len()),
+            header,
             poll_tx_pipe,
         }
     }

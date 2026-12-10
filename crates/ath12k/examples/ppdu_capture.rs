@@ -37,6 +37,8 @@ struct Audit {
     routes: BTreeMap<(u8, u8, u8), RouteSummary>,
     replication: ReplicationAudit,
     wbm: WbmAudit,
+    offset_records: [u64; 2],
+    register_records: [[u64; 2]; 2],
 }
 
 const fn member(chip: Chip) -> u8 {
@@ -450,6 +452,11 @@ impl Audit {
 
     fn print(&self) {
         println!("invalid_envelopes={}", self.invalid_envelopes);
+        println!("MLO offset records by member: {:?}", self.offset_records);
+        println!(
+            "register records [invalid,valid] by member: {:?}",
+            self.register_records
+        );
         for ((member, ring, source, reason), count) in &self.wbm.sources {
             println!(
                 "WBM member={member} ring={ring} source={source} reason={reason} observations={count}"
@@ -534,6 +541,19 @@ fn main() -> Result<(), String> {
         match entry {
             Entry::Ppdu(record) => audit.observe(record, profile, details),
             Entry::Wbm(record) => audit.wbm.observe(record, details),
+            Entry::Offset(record) => {
+                audit.offset_records[usize::from(member(record.chip))] += 1;
+                if details {
+                    println!("original MLO offset: {record:?}");
+                }
+            }
+            Entry::Register(record) => {
+                audit.register_records[usize::from(member(record.chip))]
+                    [usize::from(record.valid)] += 1;
+                if details {
+                    println!("original register observation: {record:?}");
+                }
+            }
         }
     }
     audit.print();

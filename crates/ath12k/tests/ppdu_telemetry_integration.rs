@@ -288,6 +288,8 @@ fn original_common_anchors_current_peer_mapping_without_attributing_replicated_a
         let local = LocalReport::new(route, report)
             .map_err(|e| format!("{e:?}"))?
             .ok_or("common")?;
+        assert_eq!(local.route(), route);
+        assert_eq!(local.header(), report.header());
         let wire = PeerTid { peer: 5, tid: 0 };
         let observation = local
             .resolve(peers, wire)
@@ -583,4 +585,149 @@ fn hardware_peer_candidate_requires_original_link_and_current_association_revisi
         );
         Ok(())
     })
+}
+
+// Exact original WRPPDU3 record payloads, capture SHA256 above in qualification record.
+// Original payload offset 124, host boottime 11033723736135 ns.
+const ORIGINAL_QCN_REGISTER: [u8; 72] = [
+    0xc7, 0xdf, 0x2e, 0xfd, 0x08, 0x0a, 0x00, 0x00, 0xc2, 0x4d, 0x01, 0x40, 0x0a, 0x00, 0x00, 0x00,
+    0xc2, 0x4d, 0x01, 0x40, 0x01, 0x00, 0x00, 0x00, 0xae, 0xf1, 0x2e, 0xfd, 0x08, 0x0a, 0x00, 0x00,
+    0x07, 0xf8, 0x2e, 0xfd, 0x08, 0x0a, 0x00, 0x00, 0x84, 0xf8, 0x2e, 0xfd, 0x08, 0x0a, 0x00, 0x00,
+    0x95, 0x0a, 0x2f, 0xfd, 0x08, 0x0a, 0x00, 0x00, 0x53, 0x41, 0x47, 0x92, 0xa4, 0xfd, 0xb7, 0x02,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+// Original payload offset 1028, host boottime 11033724509552 ns.
+const ORIGINAL_IPQ_REGISTER: [u8; 72] = [
+    0x59, 0xcc, 0x3a, 0xfd, 0x08, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x5f, 0xd2, 0x3a, 0xfd, 0x08, 0x0a, 0x00, 0x00,
+    0xa6, 0xd4, 0x3a, 0xfd, 0x08, 0x0a, 0x00, 0x00, 0xf9, 0xd4, 0x3a, 0xfd, 0x08, 0x0a, 0x00, 0x00,
+    0xa6, 0xdb, 0x3a, 0xfd, 0x08, 0x0a, 0x00, 0x00, 0x5f, 0x44, 0x47, 0x92, 0x55, 0x70, 0x8d, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+// Original payload offset 6432, host boottime 11034287113302 ns.
+const ORIGINAL_OFFSET: [u8; 32] = [
+    0x28, 0x01, 0xa0, 0x00, 0x66, 0x13, 0xf9, 0x8e, 0x02, 0x00, 0x00, 0x00, 0xb8, 0x55, 0xe0, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0x69, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+#[test]
+fn original_timing_records_keep_independent_member_and_register_brackets() -> Test {
+    use wireless_ath12k::ppdu_telemetry::capture::{Entry, ReadBracket};
+    let mut bytes = envelope(4, [0; 4]);
+    bytes[..8].copy_from_slice(b"WRPPDU3\0");
+    append(
+        &mut bytes,
+        0x4000_0001,
+        11_033_723_736_135,
+        &ORIGINAL_QCN_REGISTER,
+    )?;
+    append(&mut bytes, 0, 11_033_723_736_136, FIRST)?;
+    append(
+        &mut bytes,
+        0x4000_0000,
+        11_033_724_509_552,
+        &ORIGINAL_IPQ_REGISTER,
+    )?;
+    append(&mut bytes, 0, 11_034_287_113_302, &ORIGINAL_OFFSET)?;
+    let capture = Capture::parse(&bytes).map_err(|e| format!("{e:?}"))?;
+    let entries: Vec<_> = capture.entries().collect();
+    let [
+        Entry::Register(qcn),
+        Entry::Ppdu(ppdu),
+        Entry::Register(ipq),
+        Entry::Offset(offset),
+    ] = entries.as_slice()
+    else {
+        return Err("wrong original record classes".into());
+    };
+    assert_eq!(qcn.chip, Chip::Qcn6432);
+    assert_eq!(ipq.chip, Chip::Ipq5332);
+    assert_eq!(qcn.tqm, 2_454_143_315);
+    assert_eq!(ipq.tqm, 2_454_144_095);
+    assert_eq!(qcn.resolution, 10);
+    assert_eq!(ipq.resolution, 10);
+    assert_eq!(qcn.selector_before, 0x4001_4dc2);
+    assert_eq!(qcn.selector_after, 0x4001_4dc2);
+    assert!(qcn.valid && ipq.valid);
+    assert_eq!(
+        qcn.tqm_bracket,
+        ReadBracket {
+            before_ns: 11_033_723_728_302,
+            after_ns: 11_033_723_729_927
+        }
+    );
+    assert_eq!(
+        ipq.tqm_bracket,
+        ReadBracket {
+            before_ns: 11_033_724_506_719,
+            after_ns: 11_033_724_507_302
+        }
+    );
+    assert_eq!(qcn.mxi_words, [45_612_452, 0, 0]);
+    assert_eq!(ipq.mxi_words, [9_269_333, 0, 0]);
+    assert_eq!(offset.chip, Chip::Ipq5332);
+    assert_eq!(offset.bytes, &ORIGINAL_OFFSET);
+    assert_eq!(ppdu.bytes, FIRST);
+    assert_eq!(capture.iter().count(), 1);
+    Ok(())
+}
+
+#[test]
+fn timing_envelope_rejects_bad_geometry_but_retains_failed_aperture() -> Test {
+    use wireless_ath12k::ppdu_telemetry::capture::Entry;
+    let mut bytes = envelope(1, [0; 4]);
+    bytes[..8].copy_from_slice(b"WRPPDU3\0");
+    let time = 11_033_723_736_135;
+    append(&mut bytes, 0x4000_0001, time, &ORIGINAL_QCN_REGISTER)?;
+    for cut in 0..bytes.len() {
+        assert!(Capture::parse(&bytes[..cut]).is_err());
+    }
+    let mut invalid = bytes.clone();
+    invalid[48 + 16 + 20..48 + 16 + 24].copy_from_slice(&2_u32.to_le_bytes());
+    assert_eq!(Capture::parse(&invalid), Err(Error::Message));
+    let mut invalid = bytes.clone();
+    invalid[48 + 16 + 24..48 + 16 + 32].copy_from_slice(&(time + 1).to_le_bytes());
+    assert_eq!(Capture::parse(&invalid), Err(Error::Clock));
+    let mut invalid = bytes.clone();
+    invalid[48 + 8..48 + 12].copy_from_slice(&0xc000_0001_u32.to_le_bytes());
+    assert_eq!(Capture::parse(&invalid), Err(Error::Member));
+    let mut invalid = bytes.clone();
+    invalid[..8].copy_from_slice(b"WRPPDU2\0");
+    assert_eq!(Capture::parse(&invalid), Err(Error::Member));
+
+    let mut failed = ORIGINAL_QCN_REGISTER;
+    failed[20..].fill(0);
+    let mut bytes = envelope(1, [0; 4]);
+    bytes[..8].copy_from_slice(b"WRPPDU3\0");
+    append(&mut bytes, 0x4000_0001, time, &failed)?;
+    let capture = Capture::parse(&bytes).map_err(|e| format!("{e:?}"))?;
+    let Some(Entry::Register(failed)) = capture.entries().next() else {
+        return Err("failed register observation lost".into());
+    };
+    assert!(!failed.valid);
+    assert_eq!(failed.tqm, 0);
+    assert_eq!(failed.resolution, 10);
+    Ok(())
+}
+
+#[test]
+fn archived_htt_clock_indications_retain_exact_short_extent() -> Test {
+    use wireless_ath12k::ppdu_telemetry::capture::Entry;
+    let mut bytes = envelope(1, [0; 4]);
+    bytes[..8].copy_from_slice(b"WRPPDU2\0");
+    append(&mut bytes, 0, 123, &ORIGINAL_OFFSET)?;
+    let capture = Capture::parse(&bytes).map_err(|e| format!("{e:?}"))?;
+    let Some(Entry::Offset(record)) = capture.entries().next() else {
+        return Err("original offset absent".into());
+    };
+    assert_eq!(record.bytes, &ORIGINAL_OFFSET);
+    assert_eq!(record.boottime_ns, 123);
+    assert_eq!(capture.iter().count(), 0);
+    bytes[..8].copy_from_slice(b"WRPPDU1\0");
+    let capture = Capture::parse(&bytes).map_err(|e| format!("{e:?}"))?;
+    let Some(Entry::Offset(record)) = capture.entries().next() else {
+        return Err("original HTT-only offset absent".into());
+    };
+    assert_eq!(record.bytes, &ORIGINAL_OFFSET);
+    Ok(())
 }
