@@ -1015,3 +1015,76 @@ Evidence retained under the preceding worker's build directory:
 parser-final-clippy.log, parser-final-hosted.log, arm64-parser.log,
 arm64-parser-stack.log, parser-imports.txt, arm64-parser-probe.log,
 arm64-parser-probe-stack.log, reclaimed-paths.txt and scope.
+
+## 2026-12-10 — boot-local RF custody and cold-boot-only diagnostic
+
+### Persistent custody
+
+The module-wide factory-keyed service retains the original journal lease
+and non-copy RF history in each physical group slot. The complete sparse
+inventory and a newly admitted boot gate issue exact BootRadio handles;
+the previous gate must be drained and every checked-out authority returned.
+ActiveRf transfers the original history into the actual common RF authority,
+not a new ticket domain. Return requires closure, no outstanding grants or
+network owners, and no pending durable checkpoint. Failure restores the
+original slot and policy. Deferred missing storage preserves the conservative
+monotonic NOP and ticket serials; a late valid journal obtains a fresh
+identity before wiphy publication. Hardware publication must remain covered
+by the original group admission lease. The discovery frontend has no RF
+grants; #377 consumes this interface when composing qualified control.
+
+Isolated real kernel/daemon qualification passed all scenarios with 11
+RF-transfer markers, including original key exclusivity, late recovery,
+same-installation tickets, incomplete ownership, pending checkpoint refusal,
+and repeated boot/reload. Logs are retained under the #355 worker build
+directory: dfs-transfer-x86.log, dfs-transfer-daemon.log, dfs-transfer-kvm.log.
+
+### Separate #404 diagnostic lifetime
+
+The actual module entry is built with WIRELESS_REDOX_COLD_BOOT=1 and is named
+wireless_ath12k_coldboot_native. It uses the same native Wave7 discovery graph,
+physical binding, HIF, WLFW, pinned remoteproc and module owners as the
+production composition. It does not supply a successful physical fence.
+The common recovery cursor is irreversibly capped before powered DMA
+retirement: after any exposed startup, only original software closure, mask
+and join can execute; no DMA ownership drain, firmware stop, release or
+successor is permitted. Unexpected Linux removal cannot return and therefore
+cannot acknowledge the loss of the original device/DMA configuration.
+Ordinary sysfs bind/unbind attributes are suppressed. Before the first boot,
+autonomous remoteproc recovery is disabled on each exact original child/root.
+
+The kernel rejects non-Wave7 boards, missing /chosen
+wireless-redox,coldboot-diagnostic marker, enabled module unload, watchdog,
+magic SysRq, kexec core, crash dump, OF dynamic changes, debugfs, or nonzero
+panic timeout. The marker is image identity, NOT a reset witness. Read-only
+sysfs (including other parent/remoteproc driver controls), no warm reboot,
+and externally verified full-system cold reset/power removal are independent
+mandatory #404 image/harness/operator admission conditions. This diagnostic
+does not weaken the production fence contract, nor authorize RF or AP roles
+that the current discovery frontend has not implemented.
+
+Hosted group/lifecycle tests: 25/25, including successful startup, partial
+connection and boot failure, failure/retry of the software mask barrier,
+and refusal of subsequent advance, rollback, restart or second startup
+after the cold-boot retention boundary.
+
+Combined source b422395bd852a0e9b4f8d5a0b23038598c2d281f built and linked the
+actual ARM64 coldboot module on the retained ordinary OpenWrt target.
+The ordinary target is a codegen/link control only, deliberately rejected
+by coldboot admission (its vermagic includes mod_unload). All 2845 measured
+frames <=2032 bytes; 328 external imports uniquely resolved; complete
+module ELF ARM64, name wireless_ath12k_coldboot_native, build ID
+29dbba1608e12e5d704892cabd7345525e511ce6, SHA256
+96914442f63ebb199c9ec89a86a2d5dd4c660dd1c4e58a77ee423d1fba0b0b4f.
+The exact dedicated #404 image/module is built and admitted by #272/#404,
+not inferred from this ordinary-config control. No physical native boot
+receipt yet. #272 handoff comment 7586407440, #404 comment 7586408131,
+#377 comment 7586322470. The independent physical fence work remains #354.
+
+Production composition codegen additionally instantiated the real
+NativePolicy RF checkout/return. Its original 2608-byte checkout frame
+was split (8b699c48) into 1168-byte checkout and 976-byte authority
+construction frames. All 2907 measured frames now pass (max 2032 bytes),
+combined source d1f07064a67dd7a86c085e1372b4aaf2c2cf0440. This later
+change is not reachable in the roleless diagnostic and does not change
+the already handed-off diagnostic source pin.
