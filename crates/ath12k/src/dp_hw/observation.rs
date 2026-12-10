@@ -96,3 +96,137 @@ impl Observation {
             })
     }
 }
+
+/// Original common UMAC idle controller configuration.
+/// The normal request is distinct from its actual idle signals.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IdleControl {
+    /// Normal idle request, inter-state delays and block masks.
+    pub request: u32,
+    /// Software request override register.
+    pub request_override: u32,
+    /// FSM enable, force-idle and wait state control.
+    pub fsm: u32,
+    /// Software acknowledgement override register.
+    pub response_override: u32,
+}
+
+impl IdleControl {
+    fn read<E>(read: &mut impl FnMut(Register) -> Result<u32, E>) -> Result<Self, Error<E>> {
+        let mut word = |offset: u32| super::peer::word(read, 0x00a4_0000 + offset);
+        Ok(Self {
+            request: word(0xcc)?,
+            request_override: word(0xd0)?,
+            fsm: word(0xd4)?,
+            response_override: word(0xe0)?,
+        })
+    }
+
+    /// The observed request is asserted with no masks or software overrides.
+    /// This describes the controller settings, not acknowledgement.
+    #[must_use]
+    pub const fn normal_request(self) -> bool {
+        self.request & !0x0000_ffff == 0
+            && self.request & 1 != 0
+            && self.request_override == 0
+            && self.fsm == 1
+            && self.response_override == 0
+    }
+}
+
+/// Read-only sample of the common idle controller from one powered boot.
+///
+/// Configurations are read on both sides of the actual signal sample.
+/// A sequential MMIO sample cannot prove an uninterrupted DMA fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IdleObservation {
+    boot: BootIdentity,
+    /// RTL version of the common UMAC.
+    pub rtl: u32,
+    /// Controller configuration before reading status.
+    pub before: IdleControl,
+    /// Actual block idle signal bits: TQM, WBM, TCL, REO and MXI.
+    pub signals: u32,
+    /// Common WBM release, TQM, REO and TCL nonempty indications.
+    pub nonempty: u32,
+    /// WBM aggregate idle status.
+    pub wbm_status: u32,
+    /// WBM idle sequence state.
+    pub wbm_sequence: u32,
+    /// REO idle request cache and age-list flush configuration.
+    pub reo_flush_control: u32,
+    /// Controller configuration after reading status.
+    pub after: IdleControl,
+}
+
+impl IdleObservation {
+    /// Read the original controller without modifying hardware.
+    ///
+    /// # Errors
+    /// An unavailable register or failed access rejects the observation.
+    pub fn read<E>(
+        boot: BootIdentity,
+        mut read: impl FnMut(Register) -> Result<u32, E>,
+    ) -> Result<Self, Error<E>> {
+        use super::peer::word;
+        let rtl = word(&mut read, 0x00a4_0014)?;
+        let before = IdleControl::read(&mut read)?;
+        let signals = word(&mut read, 0x00a4_00d8)?;
+        let nonempty = word(&mut read, 0x00a4_00dc)?;
+        let wbm_status = word(&mut read, WBM_BASE + 0x5c)?;
+        let wbm_sequence = word(&mut read, WBM_BASE + 0x70)?;
+        let reo_flush_control = word(&mut read, REO_BASE + 0x4c)?;
+        let after = IdleControl::read(&mut read)?;
+        Ok(Self {
+            boot,
+            rtl,
+            before,
+            signals,
+            nonempty,
+            wbm_status,
+            wbm_sequence,
+            reo_flush_control,
+            after,
+        })
+    }
+
+    /// The original incarnation of the physical radio.
+    #[must_use]
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    /// Whether both control reads represent the same original, ordinary
+    /// request on the observed Wave7 RTL. A lost gate or override never
+    /// qualifies as a normal request.
+    #[must_use]
+    pub fn normal_request_held(&self) -> bool {
+        self.rtl == 0x5c
+            && self.before == self.after
+            && self.before.normal_request()
+            && self.reo_flush_control == 3
+    }
+
+    /// Bits for blocks not reporting idle in the qualified signal word.
+    /// Return None for an unqualified layout or reserved-bit readback.
+    #[must_use]
+    pub const fn missing_signals(&self) -> Option<u32> {
+        if self.rtl == 0x5c && self.signals & !0x1f == 0 {
+            Some(!self.signals & 0x1f)
+        } else {
+            None
+        }
+    }
+
+    /// All five actual idle signals and the WBM aggregate and sequence
+    /// indications observed with the normal request still held. This
+    /// does not include peer endpoint state or independent fabric isolation.
+    #[must_use]
+    pub fn aggregate_idle_indicated(&self) -> bool {
+        self.normal_request_held()
+            && self.missing_signals() == Some(0)
+            && self.nonempty == 0
+            && self.wbm_status & (1 << 15) != 0
+            && self.wbm_sequence & (1 << 4) != 0
+    }
+}

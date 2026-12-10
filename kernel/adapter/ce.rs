@@ -864,6 +864,17 @@ impl Mapping {
         Ok(observed)
     }
 
+    /// Observe the ordinary common idle request and actual block signals.
+    pub(super) fn observe_umac_idle(&self) -> Result<dp_hw::observation::IdleObservation> {
+        self.verify_fixed_windows()?;
+        let observed = dp_hw::observation::IdleObservation::read(self.boot, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
     /// Sample firmware-owned WBM MLO rings through the original mapping.
     pub(super) fn observe_wbm(&self) -> Result<dp_hw::wbm::Observation> {
         self.verify_fixed_windows()?;
