@@ -1556,3 +1556,55 @@ just the unrelated global regulatory file request. Evidence
 direct-coldboot-{tests,stack,loader-disassembly,modinfo} and SHA.
 Final handoffs #272 7596591959, #404 7596592622. Package from exact
 source SHA, not temporary qualification .ko; historical FIT unchanged.
+
+### 2026-12-10 20:41 Warsaw — paired retained-ring recovery
+
+Recovered expired #355 claim 600c0efd into 0a4c84a2; active claim
+wr-wave7-compose-20261210-1958, scoped checkpoint 4a395cca.
+Combined branch integration/wave7-native-20261210, tested
+4ef3323ae142eeceda2187af1a238ae9c748c272, retains current main's UL
+OFDMA transaction/revision protection and raw-command guard.
+
+63d17d2b adds final reversible-pause drain notification tied to the
+original stable admission owner; terminal close dominates. 8ef0813a
+binds the shared and local producer gates, prepared TX/TSO leases and
+both original NAPI owners. The separate group runtime cursor
+(ae387d68) pauses ordinary WLFW publication before recovery starts,
+keeps HTC/CE available, and reopens ordinary runtime only after both
+firmware final ACKs clear. 6e351062 owns the paired stage sequence and
+event/absolute-time wakes. Both pre-reset completions and drained
+producers precede ACK, both physical disables precede the common
+maximum earliest restore time, and both external completions precede
+producer readmission. No ordinary group terminal gate is reopened.
+
+Integrated #354 3229e5f8/d12075b3/fa3447ca for original ring and idle-bank
+restore, and b315f57f binds TCL, reinjection, link-return and WBM idle
+resources to the original powered HIF owners, mapping and pointer table.
+Both packet/link reconciliation completions precede reconstruction.
+Merged a41332a8 as 5c037ecf; 4ef3323a binds the original REO command/status
+disable and restoration to the same group settle barrier, then exposes
+original retained abort receipts and checks full REO reconciliation
+before stage ACK. REO namespace resumes only during post-complete.
+The external backend must actually implement the destination/packet,
+link, peer/key and producer operations, including receipt acknowledgement;
+no dummy backend or qualified production activation. A future narrow
+receipt-by-receipt interface should make the pair itself own acknowledgement
+after the real upper handler succeeds. No physical DMA/fabric fence implied.
+
+Qualification at 6e351062: 192 targeted tests, strict Clippy PASS,
+3108 ARM64 stack frames max 2032/2048 bytes. At b315f57f: 3150 frames,
+max 2032. At 4ef3323a: 204 tests across ten suites PASS; real original
+ABI ARM64 linked composition-check object PASS, 3165 measured frames
+(1488 module,903 ath12k,448 mac80211,253 cfg80211,73 ieee80211),
+max 2032/2048. SHA256
+7839a9a9e8fe4b0a582d3124a9562938771eafbe3ed422847fa1f4fb38d111bd.
+332/333 imports resolve; only generated __this_module unresolved.
+Strict Clippy on the merged REO code reports missing const, doc paragraph
+and large Err from drain_quiesced; active #354 owner notified
+(comment 7598190072), not suppressed or modified concurrently.
+Evidence host-sequence-*, source-ring-*, reo-integrated-* logs in
+build/wr-wave7-compose-20261210-1845. Related #354 handoffs
+7597745412,7597796390,7597889719,7598117551. No physical lease.
+#272 separate corrected coldboot build uses f3b470d063 (a7ec8b6f plus
+9ea47de654); policy and APK checks pass, kernel rebuild underway;
+no new admitted FIT yet and historical pin remains unchanged.
