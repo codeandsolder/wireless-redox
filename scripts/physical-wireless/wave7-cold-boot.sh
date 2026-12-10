@@ -11,6 +11,9 @@ remote="$here/wave7-smoke-remote.sh"
 usage() {
     cat >&2 <<'HELP'
 wave7-cold-boot.sh stock CAMPAIGN WORKER LEASE NEW_RECEIPT
+wave7-cold-boot.sh nand-stage CAMPAIGN WORKER LEASE PINS_RECEIPT FIT FLASH_ERASE NEW_RECEIPT
+wave7-cold-boot.sh nand-arm CAMPAIGN WORKER LEASE STAGE_RECEIPT NEW_RECEIPT
+wave7-cold-boot.sh nand-cleanup CAMPAIGN WORKER LEASE STAGE_RECEIPT RESTORATION_RECEIPT NEW_RECEIPT
 wave7-cold-boot.sh prepare FIT VERIFIED_RAM_ROOT LINKED_ELF FLAT_KERNEL CONFIG RELEASE OPENWRT_REV WIRELESS_REV NEW_RECEIPT
 wave7-cold-boot.sh observe unexposed|running CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT START_OR_none NEW_RECEIPT
 wave7-cold-boot.sh start CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT EXTERNAL_POWER_EVIDENCE OBSERVATION_SECONDS NEW_RECEIPT
@@ -30,7 +33,10 @@ supplied evidence is retained verbatim; this harness cannot attest power
 loss from software. An uncertain or failed attempt leaves the hold intact. The observation
 budget limits the host SSH session, not the physical lifetime; a timeout
 is never a cancellation or permission to retry. Diagnose collects
-read-only same-boot evidence independently of the start receipt.
+read-only same-boot evidence independently of the start receipt. NAND
+operations require an existing issue-owned hold and the exact previously
+qualified unused acerdata partition. Stage and arm are separate; neither
+reboots. Cleanup requires the exact cold stock restoration.
 HELP
     exit 2
 }
@@ -486,6 +492,512 @@ restored() (
     printf 'diagnostic-restored\n' >"$out/status"
     printf 'COLD BOOT RESTORATION OBSERVATION: %s (hold remains active)\n' "$out"
 )
+# One physical board, exact proven partition and geometry. Keep the
+# flash-writing transport here, separate from the offline bootenv planner.
+# The same guard runs immediately before each physical mutation.
+nand_remote_program() {
+    cat <<'REMOTE'
+set -eu
+set -o pipefail
+action=$1
+expected_boot=$2
+env_hash=$3
+erased_hash=$4
+stage_hash=$5
+input_hash=$6
+fit_bytes=$7
+blocks=$8
+tail_hash=$9
+root=${10}
+fail() { printf 'Wave7 NAND: %s\n' "$*" >&2; exit 1; }
+file_hash() { local result; result=$(sha256sum "$1") || return 1; printf '%s\n' "${result%% *}"; }
+guard() {
+    [ "$(cat "$root/proc/sys/kernel/random/boot_id")" = "$expected_boot" ] || fail 'stock boot changed'
+    [ "$(file_hash "$root/dev/mtd13")" = "$env_hash" ] || fail 'original boot environment changed'
+    [ "$(fw_printenv -n bootcmd)" = bootipq ] &&
+        [ "$(fw_printenv -n bootfail)" = 0 ] || fail 'stock boot command not restored'
+    [ "$(cat "$root/sys/class/mtd/mtd26/name")" = acerdata ] &&
+        [ "$(cat "$root/sys/class/mtd/mtd26/size")" = 265027584 ] &&
+        [ "$(cat "$root/sys/class/mtd/mtd26/offset")" = 271843328 ] &&
+        [ "$(cat "$root/sys/class/mtd/mtd26/erasesize")" = 131072 ] &&
+        [ "$(cat "$root/sys/class/mtd/mtd26/writesize")" = 2048 ] || fail 'different NAND geometry'
+    awk '$4 ~ /^"acerdata"$/ {n++; if($1!="mtd26:") bad=1}
+        END {exit (n!=1 || bad)}' "$root/proc/mtd" || fail 'ambiguous acerdata MTD name'
+    [ "$(cat "$root/sys/class/mtd/mtd26/bad_blocks")" = 0 ] &&
+        [ "$(cat "$root/sys/class/mtd/mtd26/ecc_failures")" = 0 ] || fail 'unhealthy NAND'
+    for f in "$root"/sys/class/ubi/ubi*/mtd_num; do
+        [ -e "$f" ] || continue
+        [ "$(cat "$f")" != 26 ] || fail 'acerdata attached to UBI'
+    done
+    awk '$0 ~ / - [^ ]+ (\/dev\/mtd(block)?26|mtd:acerdata|acerdata) / {bad=1}
+        END {exit bad}' "$root/proc/self/mountinfo" || fail 'acerdata mounted'
+}
+observe_partition() {
+    local expected=$1 actual
+    actual=$(file_hash "$root/dev/mtd26ro") || fail 'complete partition read failed'
+    [ "$actual" = "$expected" ] || fail 'complete partition hash differs'
+    printf 'partition_sha256=%s\n' "$actual"
+}
+health() {
+    local key value
+    for key in bad_blocks ecc_failures corrected_bits; do
+        value=$(cat "$root/sys/class/mtd/mtd26/$key") || return 1
+        printf '%s=%s\n' "$key" "$value"
+    done
+    [ "$(cat "$root/sys/class/mtd/mtd26/bad_blocks")" = 0 ] &&
+        [ "$(cat "$root/sys/class/mtd/mtd26/ecc_failures")" = 0 ]
+}
+guard
+[ "$fit_bytes" -gt 0 ] && [ "$((fit_bytes % 2048))" = 0 ] &&
+    [ "$((fit_bytes + 4))" -lt "$((0x48400000 - 0x44000000))" ] &&
+    [ "$blocks" = "$(((fit_bytes + 131071) / 131072))" ] || fail 'invalid staging extent'
+case "$action" in
+    stage) before=$erased_hash; after=$stage_hash ;;
+    arm) before=$stage_hash; after=$stage_hash ;;
+    cleanup) before=$stage_hash; after=$erased_hash ;;
+    *) fail 'invalid NAND operation' ;;
+esac
+printf 'operation=%s\nboot_id=%s\n' "$action" "$expected_boot"
+printf '%s\n' '--- pre-mutation complete partition ---'
+cleanup_state=none
+if [ "$action" = cleanup ]; then
+    actual=$(file_hash "$root/dev/mtd26ro") || fail 'complete partition read failed'
+    printf 'partition_sha256=%s\n' "$actual"
+    case "$actual" in
+        "$erased_hash") cleanup_state=already-erased ;;
+        "$stage_hash") cleanup_state=staged ;;
+        *)
+            # Power loss or transport expiry during a prior bounded
+            # erase may leave partially erased staging blocks. The tail
+            # must be independently identical to the original erased
+            # bytes; never broaden the erase range.
+            actual_tail=$(dd if="$root/dev/mtd26ro" bs=131072 skip="$blocks" 2>/dev/null | sha256sum) ||
+                fail 'complete staging tail read failed'
+            actual_tail=${actual_tail%% *}
+            [ "$actual_tail" = "$tail_hash" ] || fail 'outside staging extent changed'
+            printf 'erased_tail_sha256=%s\n' "$actual_tail"
+            cleanup_state=partial
+            ;;
+    esac
+    printf 'cleanup_state=%s\n' "$cleanup_state"
+else
+    observe_partition "$before"
+fi
+guard
+umask 077
+file=$(mktemp "$root/tmp/wave7-404-$action.XXXXXX")
+trap 'rm -f -- "$file"' EXIT
+cat >"$file"
+[ "$(file_hash "$file")" = "$input_hash" ] || fail 'transferred input hash differs'
+guard
+printf '%s\n' NAND_MUTATION_BEGIN
+case "$action" in
+    stage)
+        [ "$(wc -c <"$file")" = "$fit_bytes" ] || fail 'transferred FIT size differs'
+        mtd -n -q write "$file" acerdata >&2
+        ;;
+    arm)
+        fw_setenv --script "$file" >&2
+        # Bootcmd is now intentionally different. The host captures the
+        # entire raw env and verifies the exact planned variable set.
+        [ "$(cat "$root/proc/sys/kernel/random/boot_id")" = "$expected_boot" ] ||
+            fail 'boot changed during environment arm'
+        ;;
+    cleanup)
+        if [ "$cleanup_state" != already-erased ]; then
+            chmod 700 "$file"
+            "$file" "$root/dev/mtd26" 0 "$blocks" >&2
+        fi
+        ;;
+esac
+sync
+printf '%s\n' '--- post-mutation complete partition ---'
+observe_partition "$after"
+if [ "$action" != arm ]; then guard; fi
+health || fail 'NAND health no longer qualifies'
+[ "$(cat "$root/proc/sys/kernel/random/boot_id")" = "$expected_boot" ] || fail 'boot changed during operation'
+printf '%s\n' NAND_OPERATION_PASS
+REMOTE
+}
+nand_remote() {
+    local campaign=$1 worker=$2 lease=$3 program quoted
+    shift 3
+    safe_args "$@"
+    program=$(nand_remote_program)
+    # POSIX single-quote escaping; stdin is the actual binary or env
+    # script, not shell code. The only production root is the real board.
+    quoted=${program//\'/\'\\\'\'}
+    "$campaign" hardware-run "$worker" "$lease" ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt \
+        "sh -c '$quoted' sh $* /"
+}
+nand_operation_result() {
+    local receipt=$1 action=$2 boot=$3 before=$4 after=$5 tail=${6:-} observed state
+    local -a hashes
+    [[ $(cat "$receipt/operation.rc") == 0 &&
+       $(field "$receipt/operation.stdout" operation) == "$action" &&
+       $(field "$receipt/operation.stdout" boot_id) == "$boot" &&
+       $(rg -Fxc NAND_MUTATION_BEGIN "$receipt/operation.stdout") == 1 &&
+       $(rg -Fxc NAND_OPERATION_PASS "$receipt/operation.stdout") == 1 &&
+       $(field "$receipt/operation.stdout" bad_blocks) == 0 &&
+       $(field "$receipt/operation.stdout" ecc_failures) == 0 &&
+       $(field "$receipt/operation.stdout" corrected_bits) =~ ^[0-9]+$ ]] ||
+        die 'incomplete NAND operation'
+    mapfile -t hashes < <(sed -n 's/^partition_sha256=//p' "$receipt/operation.stdout")
+    [[ ${#hashes[@]} == 2 && ${hashes[1]} == "$after" ]] ||
+        die 'unexpected NAND post-operation identity'
+    observed=${hashes[0]}
+    if [[ $action == cleanup ]]; then
+        state=$(field "$receipt/operation.stdout" cleanup_state) || die 'cleanup state missing'
+        case "$state" in
+            staged) [[ $observed == "$before" ]] || die 'staged cleanup preimage differs' ;;
+            already-erased) [[ $observed == "$after" ]] || die 'erased cleanup preimage differs' ;;
+            partial)
+                hash_value "$observed" && [[ $observed != "$before" && $observed != "$after" &&
+                    $(field "$receipt/operation.stdout" erased_tail_sha256) == "$tail" ]] ||
+                    die 'partial cleanup lacks exact erased tail'
+                ;;
+            *) die 'unknown cleanup state' ;;
+        esac
+    else
+        [[ $observed == "$before" ]] || die 'unexpected NAND pre-operation identity'
+    fi
+}
+nand_admission_seal() (
+    cd "$1"
+    sha256sum pins.txt pins.sha256 stock/status stock/stock.txt stock/stock-identity.txt \
+        original-env/capture.sha256 nand-plan/plan.sha256 nand-plan/stage.sha256         flash-erase lease.txt hold.json harness-revision
+)
+nand_operation_seal() (
+    cd "$1"
+    sha256sum operation.rc operation.stdout operation.stderr
+)
+nand_admission_inputs() {
+    local stage=$1 hold=$2 plan="$1/nand-plan" metadata="$1/nand-plan/stage.txt" boot size blocks
+    receipt_sealed nand_admission_seal "$stage" admission.sha256 || die 'NAND admission seal mismatch'
+    [[ $(cat "$stage/hold.json") == "$hold" ]] || die 'recovery hold changed'
+    (cd "$stage/original-env"; sha256sum -c --status capture.sha256) || die 'original environment capture changed'
+    [[ $(cat "$stage/original-env/status") == captured &&
+       $(cat "$stage/stock/status") == stock-snapshot ]] || die 'original stock/environment required'
+    boot=$(field "$stage/stock/stock.txt" boot_id)
+    boot_value "$boot" && [[ $(cat "$stage/original-env/boot-id.before") == "$boot" &&
+       $(cat "$stage/original-env/boot-id.after") == "$boot" ]] || die 'original boot identity changed'
+    grep '^stock_' "$stage/stock/stock.txt" | cmp -s - "$stage/stock/stock-identity.txt" ||
+        die 'original stock identity mismatch'
+    "$here/wave7-bootenv.sh" verify restored "$stage/original-env/appsblenv.bin" "$stage/original-env/fw_printenv.txt" "$plan" >/dev/null
+    cmp -s "$stage/original-env/appsblenv.bin" "$plan/original.bin" || die 'original raw environment differs'
+    (cd "$plan"; sha256sum -c --status stage.sha256) || die 'staging plan seal mismatch'
+    [[ $(field "$metadata" partition) == acerdata &&
+       $(field "$metadata" size) == 265027584 &&
+       $(field "$metadata" offset) == 271843328 &&
+       $(field "$metadata" erasesize) == 131072 &&
+       $(field "$metadata" writesize) == 2048 &&
+       $(field "$metadata" original_partition_sha256) == 258d5a30be59639a2a3bf46ce538ede57d1c6b781ce62daed789ceda91384da6 &&
+       $(field "$metadata" pins_sha256) == "$(digest "$stage/pins.sha256")" &&
+       $(field "$metadata" fit_sha256) == "$(field "$stage/pins.txt" boot_image_sha256)" ]] ||
+        die 'different NAND staging domain or artifact'
+    size=$(field "$metadata" fit_bytes)
+    blocks=$(field "$metadata" erase_blocks)
+    [[ $size =~ ^[1-9][0-9]{0,8}$ && $blocks =~ ^[1-9][0-9]{0,3}$ ]] ||
+        die 'invalid NAND staging extent'
+    ((size % 2048 == 0 && size + 4 < 0x48400000 - 0x44000000 && blocks == (size + 131071) / 131072)) ||
+        die 'invalid NAND staging extent'
+    hash_value "$(field "$metadata" staged_partition_sha256)" || die 'invalid staged hash'
+    hash_value "$(field "$metadata" erased_tail_sha256)" || die 'invalid tail hash'
+    [[ -f "$stage/flash-erase" && ! -L "$stage/flash-erase" &&
+       $(digest "$stage/flash-erase") == 3960efd691a0018558874a9bd45babc8ab6bbad47374a889a010326a4e152e28 ]] ||
+        die 'qualified ARM64 flash_erase binary required'
+}
+nand_stage_inputs() {
+    local stage=$1 hold=$2 metadata="$1/nand-plan/stage.txt" boot
+    nand_admission_inputs "$stage" "$hold"
+    receipt_sealed nand_operation_seal "$stage" operation.sha256 || die 'NAND stage seal mismatch'
+    boot=$(field "$stage/stock/stock.txt" boot_id)
+    nand_operation_result "$stage" stage "$boot" "$(field "$metadata" original_partition_sha256)" "$(field "$metadata" staged_partition_sha256)"
+}
+# An interrupted initial stage has no complete stage seal, but the
+# already-sealed admission and the original full-erased preimage must
+# precede its mutation marker. Only cold-restored stock may clean that
+# bounded region, and the remote cleanup verifies the entire tail.
+nand_recovery_inputs() {
+    local stage=$1 hold=$2 metadata="$1/nand-plan/stage.txt" boot
+    case "$(cat "$stage/status")" in
+        nand-staged) nand_stage_inputs "$stage" "$hold" ;;
+        incomplete)
+            nand_admission_inputs "$stage" "$hold"
+            boot=$(field "$stage/stock/stock.txt" boot_id)
+            [[ -f "$stage/operation.stdout" && ! -L "$stage/operation.stdout" &&
+               $(field "$stage/operation.stdout" operation) == stage &&
+               $(field "$stage/operation.stdout" boot_id) == "$boot" ]] ||
+                die 'no original staging operation evidence'
+            awk -v expected="partition_sha256=$(field "$metadata" original_partition_sha256)" '
+                $0==expected {if(!began) erased++}
+                $0=="NAND_MUTATION_BEGIN" {if(erased==1) began++}
+                END {exit (began!=1)}' "$stage/operation.stdout" ||
+                die 'interrupted stage lacks original erased preimage before write'
+            if [[ -e "$stage/operation.sha256" ]]; then
+                receipt_sealed nand_operation_seal "$stage" operation.sha256 ||
+                    die 'interrupted stage seal mismatch'
+            fi
+            ;;
+        *) die 'unknown staging receipt status' ;;
+    esac
+}
+nand_execute() {
+    local action=$1 campaign=$2 worker=$3 lease=$4 stage=$5 boot=$6 input=$7 out=$8
+    local metadata="$stage/nand-plan/stage.txt" rc=0 input_hash
+    input_hash=$(digest "$input") || die 'cannot checksum NAND input'
+    case "$action" in
+        stage) [[ $input_hash == "$(field "$metadata" fit_sha256)" ]] || die 'FIT changed before write' ;;
+        arm) (cd "$stage/nand-plan"; sha256sum -c --status plan.sha256) || die 'environment plan changed before arm' ;;
+        cleanup) [[ $input_hash == 3960efd691a0018558874a9bd45babc8ab6bbad47374a889a010326a4e152e28 ]] || die 'erase tool changed' ;;
+        *) die 'invalid NAND operation' ;;
+    esac
+    nand_remote "$campaign" "$worker" "$lease" "$action" "$boot" \
+        "$(digest "$stage/original-env/appsblenv.bin")" "$(field "$metadata" original_partition_sha256)" \
+        "$(field "$metadata" staged_partition_sha256)" "$input_hash" \
+        "$(field "$metadata" fit_bytes)" "$(field "$metadata" erase_blocks)" "$(field "$metadata" erased_tail_sha256)" \
+        <"$input" >"$out/operation.stdout" 2>"$out/operation.stderr" || rc=$?
+    printf '%s\n' "$rc" >"$out/operation.rc"
+    nand_operation_seal "$out" >"$out/operation.sha256"
+    [[ $rc == 0 ]] || die 'NAND operation incomplete; retain recovery hold'
+}
+nand_stage() (
+    [[ $# == 7 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 pins=$4 fit=$5 erase=$6 out=$7 hold boot
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    read_pins "$pins" >/dev/null
+    [[ -s $fit && -f $fit && ! -L $fit && $(digest "$fit") == "$(field "$pins/pins.txt" boot_image_sha256)" ]] ||
+        die 'exact admitted FIT required'
+    [[ -s $erase && -f $erase && ! -L $erase &&
+       $(digest "$erase") == 3960efd691a0018558874a9bd45babc8ab6bbad47374a889a010326a4e152e28 ]] ||
+        die 'qualified ARM64 flash_erase binary required before staging'
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    cp -- "$erase" "$out/flash-erase"
+    cp "$pins/pins.txt" "$pins/pins.sha256" "$out/"
+    cp "$lease" "$out/lease.txt"
+    printf '%s\n' "$hold" >"$out/hold.json"
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    "$here/wave7-smoke.sh" stock-snapshot "$campaign" "$worker" "$lease" "$out/stock"
+    "$here/wave7-bootenv.sh" capture "$campaign" "$worker" "$lease" "$out/original-env"
+    boot=$(field "$out/stock/stock.txt" boot_id)
+    boot_value "$boot" && [[ $(cat "$out/original-env/boot-id.before") == "$boot" &&
+       $(cat "$out/original-env/boot-id.after") == "$boot" ]] || die 'stock boot changed'
+    "$here/wave7-bootenv.sh" nand-plan "$out/original-env/appsblenv.bin" "$out/original-env/fw_printenv.txt" "$fit" "$pins" "$out/nand-plan"
+    nand_admission_seal "$out" >"$out/admission.sha256"
+    nand_admission_inputs "$out" "$hold"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    nand_execute stage "$campaign" "$worker" "$lease" "$out" "$boot" "$fit" "$out"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    nand_operation_result "$out" stage "$boot" "$(field "$out/nand-plan/stage.txt" original_partition_sha256)" "$(field "$out/nand-plan/stage.txt" staged_partition_sha256)"
+    nand_stage_inputs "$out" "$hold"
+    printf 'nand-staged\n' >"$out/status"
+    printf 'WAVE7 EXACT NAND STAGE: %s (not armed)\n' "$out"
+)
+nand_arm() (
+    [[ $# == 5 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 stage=$4 out=$5 hold boot staged
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    [[ $(cat "$stage/status") == nand-staged ]] || die 'complete staged NAND receipt required'
+    nand_stage_inputs "$stage" "$hold"
+    boot=$(field "$stage/stock/stock.txt" boot_id)
+    staged=$(field "$stage/nand-plan/stage.txt" staged_partition_sha256)
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    digest "$stage/admission.sha256" >"$out/admission.sha256"
+    digest "$stage/operation.sha256" >"$out/stage-operation.sha256"
+    cp "$lease" "$out/lease.txt"
+    printf '%s\n' "$hold" >"$out/hold.json"
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    nand_execute arm "$campaign" "$worker" "$lease" "$stage" "$boot" "$stage/nand-plan/trial.setenv" "$out"
+    nand_operation_result "$out" arm "$boot" "$staged" "$staged"
+    "$here/wave7-bootenv.sh" capture "$campaign" "$worker" "$lease" "$out/armed-env"
+    [[ $(cat "$out/armed-env/boot-id.before") == "$boot" && $(cat "$out/armed-env/boot-id.after") == "$boot" ]] ||
+        die 'boot changed during arm'
+    "$here/wave7-bootenv.sh" verify trial "$out/armed-env/appsblenv.bin" "$out/armed-env/fw_printenv.txt" "$stage/nand-plan"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    date -u -Is >"$out/armed-at"
+    (cd "$out"; sha256sum admission.sha256 stage-operation.sha256 lease.txt hold.json harness-revision operation.sha256 armed-env/capture.sha256 armed-at) >"$out/arm.sha256"
+    printf 'nand-armed\n' >"$out/status"
+    printf 'WAVE7 EXACT NAND ARM: %s (operator cold cycle required)\n' "$out"
+)
+nand_cleanup() (
+    [[ $# == 6 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 stage=$4 restored=$5 out=$6 hold boot erase="$4/flash-erase"
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    nand_recovery_inputs "$stage" "$hold"
+    [[ $(cat "$restored/status") == diagnostic-restored ]] ||
+        die 'exact cold stock restoration required'
+    receipt_sealed restore_seal "$restored" restoration.sha256 ||
+        die 'exact cold stock restoration required'
+    [[ $(cat "$restored/hold.json") == "$hold" &&
+       $(cat "$restored/original-stock.sha256") == "$(digest "$stage/stock/stock.txt")" ]] ||
+        die 'restoration is not from original stage'
+    restore_result "$stage/stock" "$(cat "$restored/diagnostic-boot.txt")" "$restored"
+    boot=$(field "$restored/stock/stock.txt" boot_id)
+    # Exact target flash_erase binary used in physical qualification.
+    # No substitute or whole-partition mtd erase is accepted.
+    [[ -s $erase && -f $erase && ! -L $erase &&
+       $(digest "$erase") == 3960efd691a0018558874a9bd45babc8ab6bbad47374a889a010326a4e152e28 ]] ||
+        die 'qualified ARM64 flash_erase binary required'
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    digest "$stage/admission.sha256" >"$out/admission.sha256"
+    digest "$stage/operation.stdout" >"$out/stage-operation.sha256"
+    cp "$stage/status" "$out/stage-status"
+    digest "$restored/restoration.sha256" >"$out/restoration.sha256"
+    digest "$erase" >"$out/flash-erase.sha256"
+    cp "$lease" "$out/lease.txt"
+    printf '%s\n' "$hold" >"$out/hold.json"
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    "$here/wave7-bootenv.sh" capture "$campaign" "$worker" "$lease" "$out/restored-env"
+    [[ $(cat "$out/restored-env/boot-id.before") == "$boot" && $(cat "$out/restored-env/boot-id.after") == "$boot" ]] ||
+        die 'stock boot changed during cleanup admission'
+    "$here/wave7-bootenv.sh" verify restored "$out/restored-env/appsblenv.bin" "$out/restored-env/fw_printenv.txt" "$stage/nand-plan"
+    cmp -s "$stage/original-env/appsblenv.bin" "$out/restored-env/appsblenv.bin" || die 'original raw environment not restored'
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    nand_execute cleanup "$campaign" "$worker" "$lease" "$stage" "$boot" "$erase" "$out"
+    nand_operation_result "$out" cleanup "$boot" "$(field "$stage/nand-plan/stage.txt" staged_partition_sha256)" "$(field "$stage/nand-plan/stage.txt" original_partition_sha256)" "$(field "$stage/nand-plan/stage.txt" erased_tail_sha256)"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    (cd "$out"; sha256sum admission.sha256 stage-operation.sha256 stage-status restoration.sha256 flash-erase.sha256 lease.txt hold.json harness-revision restored-env/capture.sha256 operation.sha256) >"$out/cleanup.sha256"
+    printf 'nand-restored\n' >"$out/status"
+    printf 'WAVE7 EXACT NAND RESTORATION: %s (hold remains active)\n' "$out"
+)
+# Run the actual remote program against an ordinary-file NAND model.
+# Mock commands are confined to this fixture, not the physical device.
+nand_io_test() (
+    local tmp=$1 root="$1/nand-device" bin="$1/nand-mocks" program boot env_hash erased staged tail_hash fit_hash arm_hash erase_hash f before
+    mkdir -p "$root"/{proc/sys/kernel/random,proc/self,sys/class/mtd/mtd26,sys/class/ubi/ubi0,dev,tmp} "$bin"
+    boot=11111111-2222-3333-4444-555555555555
+    printf '%s\n' "$boot" >"$root/proc/sys/kernel/random/boot_id"
+    printf '1 0 0:1 / / rw - tmpfs tmpfs rw\n' >"$root/proc/self/mountinfo"
+    printf 'mtd26: 0fcc0000 00020000 "acerdata"\n' >"$root/proc/mtd"
+    printf 'bootipq\n' >"$root/bootcmd"
+    printf '0\n' >"$root/bootfail"
+    printf 'original environment\n' >"$root/dev/mtd13"
+    env_hash=$(digest "$root/dev/mtd13")
+    for f in name:acerdata size:265027584 offset:271843328 erasesize:131072 writesize:2048 bad_blocks:0 ecc_failures:0 corrected_bits:0; do
+        printf '%s\n' "${f#*:}" >"$root/sys/class/mtd/mtd26/${f%%:*}"
+    done
+    printf '21\n' >"$root/sys/class/ubi/ubi0/mtd_num"
+    head -c 262144 /dev/zero | tr '\000' '\377' >"$root/dev/mtd26"
+    ln "$root/dev/mtd26" "$root/dev/mtd26ro"
+    erased=$(digest "$root/dev/mtd26")
+    head -c 2048 /dev/zero >"$tmp/nand-fit"
+    printf 'test FIT\n' | dd of="$tmp/nand-fit" conv=notrunc status=none
+    fit_hash=$(digest "$tmp/nand-fit")
+    staged=$({ cat "$tmp/nand-fit"; head -c 260096 /dev/zero | tr '\000' '\377'; } | sha256sum)
+    staged=${staged%% *}
+    tail_hash=$(head -c 131072 /dev/zero | tr '\000' '\377' | sha256sum)
+    tail_hash=${tail_hash%% *}
+    for f in fw_printenv mtd fw_setenv; do
+        printf '#!/usr/bin/env bash\nset -eu\nroot=%q\n' "$root" >"$bin/$f"
+    done
+    cat >>"$bin/fw_printenv" <<'MOCK'
+[[ $# == 2 && $1 == -n && ( $2 == bootcmd || $2 == bootfail ) ]]
+cat "$root/$2"
+MOCK
+    cat >>"$bin/mtd" <<'MOCK'
+[[ $# == 5 && $1 == -n && $2 == -q && $3 == write && $5 == acerdata ]]
+dd if="$4" of="$root/dev/mtd26" conv=notrunc status=none
+MOCK
+    cat >>"$bin/fw_setenv" <<'MOCK'
+[[ $# == 2 && $1 == --script ]]
+cp "$2" "$root/bootcmd"
+printf 'armed environment\n' >"$root/dev/mtd13"
+MOCK
+    printf '#!/usr/bin/env bash\nset -euo pipefail\nroot=%q\n' "$root" >"$tmp/nand-erase"
+    cat >>"$tmp/nand-erase" <<'MOCK'
+[[ $# == 3 && $1 == "$root/dev/mtd26" && $2 == 0 && $3 == 1 ]]
+head -c 131072 /dev/zero | tr '\000' '\377' | dd of="$1" conv=notrunc status=none
+MOCK
+    chmod +x "$bin"/*
+    program=$(nand_remote_program)
+    # Exercise the actual SSH command quoting and stdin data path.
+    printf '#!/usr/bin/env bash\nset -eu\nroot=%q\nbin=%q\n' "$root" "$bin" >"$tmp/nand-campaign"
+    cat >>"$tmp/nand-campaign" <<'MOCK'
+[[ $# == 10 && $1 == hardware-run && $4 == ssh && $9 == wave7-openwrt ]]
+command=${10}
+[[ $command == *' /' ]]
+printf -v quoted '%q' "$root"
+PATH="$bin:$PATH" bash -c "${command% /} $quoted"
+MOCK
+    chmod +x "$tmp/nand-campaign"
+    invoke() { PATH="$bin:$PATH" sh -c "$program" sh "$@" "$root"; }
+    rejected() {
+        before=$(digest "$root/dev/mtd26")
+        if invoke "$@" <"$tmp/nand-fit" >"$tmp/nand-rejected" 2>&1; then
+            die 'invalid NAND operation accepted'
+        fi
+        [[ $(digest "$root/dev/mtd26") == "$before" && $(digest "$root/dev/mtd13") == "$env_hash" ]] ||
+            die 'rejected NAND operation mutated storage'
+    }
+    rejected stage 66666666-7777-8888-9999-aaaaaaaaaaaa "$env_hash" "$erased" "$staged" "$fit_hash" 2048 1 "$tail_hash"
+    printf '26\n' >"$root/sys/class/ubi/ubi0/mtd_num"
+    rejected stage "$boot" "$env_hash" "$erased" "$staged" "$fit_hash" 2048 1 "$tail_hash"
+    printf '21\n' >"$root/sys/class/ubi/ubi0/mtd_num"
+    printf '1 0 0:1 / /data rw - ubifs mtd:acerdata rw\n' >>"$root/proc/self/mountinfo"
+    rejected stage "$boot" "$env_hash" "$erased" "$staged" "$fit_hash" 2048 1 "$tail_hash"
+    sed -i '$d' "$root/proc/self/mountinfo"
+    printf '4096\n' >"$root/sys/class/mtd/mtd26/writesize"
+    rejected stage "$boot" "$env_hash" "$erased" "$staged" "$fit_hash" 2048 1 "$tail_hash"
+    printf '2048\n' >"$root/sys/class/mtd/mtd26/writesize"
+    printf '1\n' >"$root/sys/class/mtd/mtd26/ecc_failures"
+    rejected stage "$boot" "$env_hash" "$erased" "$staged" "$fit_hash" 2048 1 "$tail_hash"
+    printf '0\n' >"$root/sys/class/mtd/mtd26/ecc_failures"
+    rejected stage "$boot" "$env_hash" "$erased" "$staged" "$fit_hash" 2048 2 "$tail_hash"
+    rejected stage "$boot" "$env_hash" "$erased" "$staged" "$env_hash" 2048 1 "$tail_hash"
+    printf '\000' | dd of="$root/dev/mtd26" bs=1 seek=262143 conv=notrunc status=none
+    rejected stage "$boot" "$env_hash" "$erased" "$staged" "$fit_hash" 2048 1 "$tail_hash"
+    printf '\377' | dd of="$root/dev/mtd26" bs=1 seek=262143 conv=notrunc status=none
+    mkdir "$tmp/nand-stage-result"
+    nand_remote "$tmp/nand-campaign" fixture unused stage "$boot" "$env_hash" "$erased" "$staged" "$fit_hash" 2048 1 "$tail_hash" <"$tmp/nand-fit" >"$tmp/nand-stage-result/operation.stdout"
+    printf '0\n' >"$tmp/nand-stage-result/operation.rc"
+    nand_operation_result "$tmp/nand-stage-result" stage "$boot" "$erased" "$staged"
+    [[ $(digest "$root/dev/mtd26") == "$staged" ]] || die 'staging data differs'
+    rejected stage "$boot" "$env_hash" "$erased" "$staged" "$fit_hash" 2048 1 "$tail_hash"
+    printf 'bootcmd candidate\n' >"$tmp/nand-env-script"
+    arm_hash=$(digest "$tmp/nand-env-script")
+    erase_hash=$(digest "$tmp/nand-erase")
+    mkdir "$tmp/nand-arm-result"
+    invoke arm "$boot" "$env_hash" "$erased" "$staged" "$arm_hash" 2048 1 "$tail_hash" <"$tmp/nand-env-script" >"$tmp/nand-arm-result/operation.stdout"
+    printf '0\n' >"$tmp/nand-arm-result/operation.rc"
+    nand_operation_result "$tmp/nand-arm-result" arm "$boot" "$staged" "$staged"
+    cmp "$tmp/nand-env-script" "$root/bootcmd"
+    before=$(digest "$root/dev/mtd26")
+    if invoke cleanup "$boot" "$env_hash" "$erased" "$staged" "$erase_hash" 2048 1 "$tail_hash" <"$tmp/nand-erase" >/dev/null 2>&1; then
+        die 'armed diagnostic target erased'
+    fi
+    [[ $(digest "$root/dev/mtd26") == "$before" ]] || die 'rejected cleanup changed NAND'
+    printf 'bootipq\n' >"$root/bootcmd"
+    printf 'original environment\n' >"$root/dev/mtd13"
+    printf '1\n' >"$root/sys/class/mtd/mtd26/corrected_bits"
+    mkdir "$tmp/nand-cleanup-result"
+    invoke cleanup "$boot" "$env_hash" "$erased" "$staged" "$erase_hash" 2048 1 "$tail_hash" <"$tmp/nand-erase" >"$tmp/nand-cleanup-result/operation.stdout"
+    printf '0\n' >"$tmp/nand-cleanup-result/operation.rc"
+    nand_operation_result "$tmp/nand-cleanup-result" cleanup "$boot" "$staged" "$erased" "$tail_hash"
+    [[ $(digest "$root/dev/mtd26") == "$erased" ]] || die 'bounded erase failed to restore partition'
+    invoke cleanup "$boot" "$env_hash" "$erased" "$staged" "$erase_hash" 2048 1 "$tail_hash" <"$tmp/nand-erase" >"$tmp/nand-cleanup-result/operation.stdout"
+    nand_operation_result "$tmp/nand-cleanup-result" cleanup "$boot" "$staged" "$erased" "$tail_hash"
+    [[ $(field "$tmp/nand-cleanup-result/operation.stdout" cleanup_state) == already-erased ]] ||
+        die 'already erased partition was not recognized'
+    printf 'partial stage' | dd of="$root/dev/mtd26" conv=notrunc status=none
+    printf '\000' | dd of="$root/dev/mtd26" bs=1 seek=262143 conv=notrunc status=none
+    before=$(digest "$root/dev/mtd26")
+    if invoke cleanup "$boot" "$env_hash" "$erased" "$staged" "$erase_hash" 2048 1 "$tail_hash" <"$tmp/nand-erase" >/dev/null 2>&1; then
+        die 'cleanup accepted modified tail'
+    fi
+    [[ $(digest "$root/dev/mtd26") == "$before" ]] || die 'rejected cleanup changed storage'
+    printf '\377' | dd of="$root/dev/mtd26" bs=1 seek=262143 conv=notrunc status=none
+    invoke cleanup "$boot" "$env_hash" "$erased" "$staged" "$erase_hash" 2048 1 "$tail_hash" <"$tmp/nand-erase" >"$tmp/nand-cleanup-result/operation.stdout"
+    nand_operation_result "$tmp/nand-cleanup-result" cleanup "$boot" "$staged" "$erased" "$tail_hash"
+    [[ $(field "$tmp/nand-cleanup-result/operation.stdout" cleanup_state) == partial &&
+       $(digest "$root/dev/mtd26") == "$erased" ]] || die 'bounded partial cleanup failed'
+    printf '%s\n' 'WAVE7 NAND STAGE/ARM/CLEANUP FIXTURE PASS'
+)
 self_test() (
     local tmp cfg sys proc dev ipq qcn node x role
     tmp=$(mktemp -d "$1/wave7-coldboot-test.XXXXXXXX")
@@ -870,6 +1382,7 @@ MOUNTS
     printf 'qcom,ipq5332-wcss-pcie-mpd\0' >"$sys/dt/foreign/compatible"
     ln -sfn "$sys/dt/foreign" "$sys/class/remoteproc/remoteproc2/device/of_node"
     reject inventory running
+    nand_io_test "$tmp"
     echo 'WAVE7 COLD BOOT OBSERVATION SELF-TEST PASS'
 )
 case "${1:-}" in
@@ -880,6 +1393,9 @@ case "${1:-}" in
         ;;
     restored) shift; restored "$@" ;;
     prepare) shift; prepare "$@" ;;
+    nand-stage) shift; nand_stage "$@" ;;
+    nand-arm) shift; nand_arm "$@" ;;
+    nand-cleanup) shift; nand_cleanup "$@" ;;
     observe) shift; observe "$@" ;;
     start) shift; start "$@" ;;
     diagnose) shift; diagnose "$@" ;;

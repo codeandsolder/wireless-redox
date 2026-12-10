@@ -48,9 +48,10 @@ diagnostic start while that reset/rollback path is unavailable.
 
 ## Supervised diagnostic harness
 
-The preparation and observations below never invoke the one-shot startup,
+Artifact preparation and observations never invoke the one-shot startup,
 change boot selection, flash, alter firmware, write bootfail, unload,
-reboot or power-cycle. Physical actions require a canonical #404 lease.
+reboot or power-cycle. Only the explicitly named NAND stage, arm and
+cleanup commands below perform the separately authorized flash operations. Physical actions require a canonical #404 lease.
 Do not nest these commands inside hardware-run; the harness invokes
 the scheduler operation itself. Only the explicit start command invokes
 the image's original one-shot startup. Maintain the lease continuously across
@@ -644,3 +645,79 @@ The physical result is recorded in #404
 (https://github.com/codeandsolder/wireless-redox/issues/404#issuecomment-7594131013).
 The UART-free boot and stock recovery are qualified; native startup
 and physical radio traffic are not.
+
+### Reusable NAND staging, arming and cleanup
+
+The physically proven operations above are now integrated into the
+existing supervised harness. These are explicit mutations, not
+observations. The operator must first establish the canonical #404
+lease and issue-owned persistent recovery hold and authorize the
+temporary use of the original erased acerdata staging region.
+
+After #272 admits the new candidate and the diagnostic prepare
+receipt is sealed, retain the exact ARM64 flash_erase binary used in
+the successful physical recovery (SHA256
+3960efd691a0018558874a9bd45babc8ab6bbad47374a889a010326a4e152e28).
+The staging receipt keeps a small sealed copy of this essential
+recovery tool so a later build cleanup cannot remove the recovery path.
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh nand-stage \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$PINS" "$RAM_FIT" \
+    "$FLASH_ERASE" "$OUT/stage"
+scripts/physical-wireless/wave7-cold-boot.sh nand-arm \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/stage" "$OUT/arm"
+```
+
+Stage creates a fresh exact stock snapshot, complete bootloader
+capture and new sealed NAND plan before any write. The full partition
+must match its original erased hash, with the original boot and env,
+exact geometry, unique acerdata MTD name, no UBI attachment/mount,
+and no bad blocks or uncorrectable ECC errors. It writes the exact
+hash-checked FIT with stock mtd -n and independently reads the entire
+partition back. A successful stage is not armed. Arm repeats the
+same stock and staged partition admission, writes only the exact
+planned environment and independently captures and verifies the
+complete raw environment before writing the armed timestamp. Neither
+command reboots the board. Only a complete nand-armed receipt permits
+requesting the operator's physical cold cycle.
+
+Use the stage's stock snapshot for the existing observation and
+one-shot start transaction. If a separate diagnostic SSH key is
+needed, retain the original stock trust file, pin the observed
+diagnostic key only for this held physical board, and restore the
+original trust after recovery. Obtain the actual external whole-board
+cold-power witness before exposure and before restoration.
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh restored \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/stage/stock" \
+    "$OUT/unexposed" "$RESTORATION_POWER_EVIDENCE" "$OUT/restored"
+scripts/physical-wireless/wave7-cold-boot.sh nand-cleanup \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/stage" "$OUT/restored" \
+    "$OUT/cleanup"
+```
+
+Cleanup requires the exact cold-restored stock receipt, same
+persistent hold, new stock boot ID, original raw environment,
+geometry and stored erase tool. It erases only the original bounded
+staging blocks and verifies the entire erased partition. An already
+erased partition is verified without another erase; interrupted
+staging or erasure may resume only with the original sealed admission
+and observed erased preimage before mutation, plus the independently
+verified erased tail beyond the original staging region. An altered
+tail, changed environment, unqualified tool, or missing evidence
+leaves the hold intact. A corrected ECC bit is recorded rather than
+treated as a reason to repeat an erase; uncorrectable errors and bad
+blocks fail. The cleanup receipt does not itself clear the hold.
+
+All three operations have been exercised through the actual shell
+program against ordinary-file simulated NAND, including SSH command
+quoting, exact pre/post hash, wrong boot/geometry, attached or mounted
+partition, changed tail/input, repeated stage, refusal to erase an
+armed target, resumed partial erase and already-erased recovery.
+The historical actual FIT/environment independently regenerated the
+same original boot command and complete staged hash and passed the
+new receipt admission. These fixtures qualify the harness logic,
+not a second physical trial. The new reusable commands must still
+be exercised on the next admitted diagnostic image.

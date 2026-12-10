@@ -280,7 +280,7 @@ nand_command() (
         "$size" "$scratch" "$((le ^ 0xffffffff))" "$size" "$scratch" "$scratch" "$le"
 )
 nand_plan() (
-    local raw=$1 actual=$2 fit=$3 pins=$4 out=$5 size crc hash expected command scratch partition_hash
+    local raw=$1 actual=$2 fit=$3 pins=$4 out=$5 size crc hash expected command scratch partition_hash tail_hash blocks
     [[ -s $fit && -f $fit && ! -L $fit && $(cat "$pins/status") == observation-pins ]] ||
         die 'exact admitted FIT and sealed pins required'
     expected=$(cd "$pins"; sha256sum pins.txt config kernel.note module.note payload.sha256 inputs.sha256 layout.txt notes/kernel-notes.txt notes/module-notes.txt)
@@ -295,12 +295,15 @@ nand_plan() (
     command=$(nand_command "$size" "$crc") || die 'cannot generate one-shot NAND boot command'
     partition_hash=$({ cat "$fit"; head -c "$((265027584-size))" /dev/zero | tr '\000' '\377'; } | sha256sum)
     partition_hash=${partition_hash%% *}
+    blocks=$(((size+131071)/131072))
+    tail_hash=$(head -c "$((265027584-blocks*131072))" /dev/zero | tr '\000' '\377' | sha256sum)
+    tail_hash=${tail_hash%% *}
     scratch=$(mktemp)
     trap 'rm -f -- "$scratch"' EXIT
     printf 'bootcmd %s\n' "$command" >"$scratch"
     plan "$raw" "$actual" "$scratch" "$out"
-    printf 'partition=acerdata\nsize=265027584\noffset=271843328\nerasesize=131072\nwritesize=2048\nfit_sha256=%s\nfit_bytes=%s\nfit_crc32=%08x\nerase_blocks=%s\nstaged_partition_sha256=%s\noriginal_partition_sha256=258d5a30be59639a2a3bf46ce538ede57d1c6b781ce62daed789ceda91384da6\npins_sha256=%s\n' \
-        "$hash" "$size" "$crc" "$(((size+131071)/131072))" "$partition_hash" "$(sha256sum "$pins/pins.sha256" | cut -d' ' -f1)" >"$out/stage.txt"
+    printf 'partition=acerdata\nsize=265027584\noffset=271843328\nerasesize=131072\nwritesize=2048\nfit_sha256=%s\nfit_bytes=%s\nfit_crc32=%08x\nerase_blocks=%s\nstaged_partition_sha256=%s\nerased_tail_sha256=%s\noriginal_partition_sha256=258d5a30be59639a2a3bf46ce538ede57d1c6b781ce62daed789ceda91384da6\npins_sha256=%s\n' \
+        "$hash" "$size" "$crc" "$blocks" "$partition_hash" "$tail_hash" "$(sha256sum "$pins/pins.sha256" | cut -d' ' -f1)" >"$out/stage.txt"
     (cd "$out"; sha256sum plan.sha256 stage.txt) >"$out/stage.sha256"
 )
 
