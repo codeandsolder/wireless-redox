@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Original Qualcomm EDMA provider lease, DMA geometry and inactive registration.
+//! The original provider owns all EDMA arrays and register access. The WLAN
+//! group retains the lease through every shared mapping and producer fence.
+
+use core::{num::NonZeroU64, ptr::NonNull};
+use kernel::{
+    bindings::device,
+    device::{Bound, Device},
+    dma::DmaAddress,
+    prelude::*,
+    sync::aref::ARef,
+};
+use wireless_ath12k::{
+    platform_lifecycle::GroupDrained,
+    ppe_direct_switch::{InitialIndices, RefillEntry, Ring, Rings},
+    srng_hw::DmaRegion,
+    transport::BootIdentity,
+};
+
+unsafe extern "C" {
+    fn devm_qcom_ppe_ds_get(consumer: *mut c_void, supplier: *mut c_void, node: u32)
+    -> *mut c_void;
+    fn qcom_ppe_ds_dma_device(lease: *const c_void) -> *mut c_void;
+    fn qcom_ppe_ds_generation(lease: *const c_void) -> u64;
+    fn qcom_ppe_ds_group_hold(lease: *mut c_void) -> c_int;
+    fn qcom_ppe_ds_group_release(lease: *mut c_void) -> c_int;
+    fn qcom_ppe_ds_group_unprepare(lease: *mut c_void) -> c_int;
+    fn qcom_ppe_ds_prepare(
+        lease: *mut c_void,
+        counts: *const RawCounts,
+        rings: *mut RawRings,
+    ) -> c_int;
+    fn qcom_ppe_ds_register(lease: *mut c_void, indices: *mut RawIndices) -> c_int;
+    fn qcom_ppe_ds_refill_space(lease: *mut c_void, maximum: u32, space: *mut u32) -> c_int;
+    fn qcom_ppe_ds_stage_refill(lease: *mut c_void, offset: u32, words: *const u32) -> c_int;
+    fn qcom_ppe_ds_publish_refill(lease: *mut c_void, count: u32) -> c_int;
+}
+
+/// The one original EDMA DMA domain shared by qualified node leases.
+/// The provider device link must outlive the entire WLAN group, including
+/// partner-radio refill owners and teardown. No radio probe-order inference.
+#[derive(Clone)]
+pub(in super::super) struct SharedDomain {
+    device: ARef<Device>,
+    boot: BootIdentity,
+}
+
+impl SharedDomain {
+    /// Acquire the supplier from its actual exclusive provider lease.
+    /// # Safety
+    /// `lease` is a live qcom_ppe_ds_lease from the original EDMA provider.
+    /// The provider's explicit group hold retains the original device
+    /// object and backing even if the binding is lost. Mapping requires
+    /// the group's still-live binding. `device` is the unique lifecycle
+    /// device identity; the boot generation comes from the actual supplier.
+    unsafe fn from_lease(lease: NonNull<c_void>, device: NonZeroU64) -> Result<Self> {
+        // SAFETY: the live lease guarantees the supplier pointer is valid.
+        let raw = NonNull::new(unsafe { qcom_ppe_ds_dma_device(lease.as_ptr()) }).ok_or(EINVAL)?;
+        // SAFETY: the provider generation is immutable in the retained lease.
+        let generation =
+            NonZeroU64::new(unsafe { qcom_ppe_ds_generation(lease.as_ptr()) }).ok_or(EINVAL)?;
+        // SAFETY: get_device retains the original device object.
+        Ok(Self {
+            device: unsafe { Device::get_device(raw.as_ptr().cast()) },
+            boot: BootIdentity { device, generation },
+        })
+    }
+
+    pub(in super::super) fn raw(&self) -> *mut device {
+        core::ptr::from_ref(&*self.device)
+            .cast::<device>()
+            .cast_mut()
+    }
+
+    pub(in super::super) const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    pub(in super::super) fn same(&self, other: &Self) -> bool {
+        self.boot == other.boot && self.raw() == other.raw()
+    }
+}
+
+/// Exact qcom_ppe_ds_counts ABI. EDMA has 16-bit hardware cursors.
+#[repr(C)]
+struct RawCounts {
+    reo: u32,
+    tcl: u32,
+    refill: u32,
+    completion: u32,
+}
+
+/// The kernel DMA address type follows the actual target configuration.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawArray {
+    address: DmaAddress,
+    bytes: u32,
+    entries: u32,
+}
+
+impl RawArray {
+    fn region(self, expected: u32) -> Result<(DmaRegion, u16)> {
+        if self.entries != expected {
+            return Err(EINVAL);
+        }
+        let region = DmaRegion::new(u64::from(self.address), self.bytes).map_err(|_| EINVAL)?;
+        let entries = u16::try_from(self.entries).map_err(|_| EINVAL)?;
+        Ok((region, entries))
+    }
+
+    fn shared(self, expected: u32) -> Result<Ring> {
+        let (region, entries) = self.region(expected)?;
+        // The original provider maps one actual page allocation in both
+        // devices, rejecting bounce and unequal DMA addresses before
+        // returning this single common extent.
+        Ring::shared(region, region, entries).map_err(|_| EINVAL)
+    }
+
+    fn local(self, expected: u32, auxiliary: bool) -> Result<Ring> {
+        let (region, entries) = self.region(expected)?;
+        if auxiliary {
+            Ring::edma_aux(region, entries)
+        } else {
+            Ring::edma(region, entries)
+        }
+        .map_err(|_| EINVAL)
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct RawRings {
+    arrays: [RawArray; 4],
+    shared: [RawArray; 2],
+}
+
+impl RawRings {
+    fn rings(self, counts: &RawCounts, release: Ring) -> Result<Rings> {
+        let [fill, completion, rx_preheader, tx_secondary] = self.arrays;
+        let [reo, tcl] = self.shared;
+        Rings::new(
+            reo.shared(counts.reo)?,
+            tcl.shared(counts.tcl)?,
+            release,
+            fill.local(counts.refill, false)?,
+            completion.local(counts.completion, false)?,
+            rx_preheader.local(counts.tcl, true)?,
+            tx_secondary.local(counts.reo, true)?,
+        )
+        .map_err(|_| EINVAL)
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct RawIndices {
+    tcl_head: u32,
+    reo_tail: u32,
+    refill_producer: u32,
+    completion_consumer: u32,
+}
+
+/// Exclusive EDMA group hold obtained during the original WLAN probe.
+/// The provider retains the lease and both DMA devices even if Linux
+/// later detaches a quarantined consumer. There is no independent raw
+/// device/boot constructor for a group reservation.
+pub(in super::super) struct GroupLease {
+    raw: NonNull<c_void>,
+    domain: SharedDomain,
+    wlan: BootIdentity,
+    armed: bool,
+    released: bool,
+}
+
+// SAFETY: the provider serializes all lease access and retains its heap
+// owner through failed unbind. The group moves the sole Rust authority
+// between its serialized process-context workers; it does not share it.
+unsafe impl Send for GroupLease {}
+
+impl GroupLease {
+    /// Acquire exactly the qualified supplier and node, before the original
+    /// consumer probe returns. Neither device nor IRQ is enabled here.
+    /// # Safety
+    /// The caller holds the original WLAN probe lock and has qualified the
+    /// physical node assignment. `wlan` is its original boot identity;
+    /// `edma_device` is the unique lifecycle identity of the original
+    /// supplier device (shared by its nodes). The provider supplies its
+    /// actual generation. An error must unwind consumer probe.
+    pub(in super::super) unsafe fn acquire(
+        consumer: &Device<Bound>,
+        supplier: &Device,
+        node: u32,
+        wlan: BootIdentity,
+        edma_device: NonZeroU64,
+    ) -> Result<Self> {
+        if wlan.device == edma_device {
+            return Err(EINVAL);
+        }
+        // SAFETY: the caller holds the original consumer probe lock and
+        // the supplier's device is live. C validates its binding and the
+        // exclusive node, installing a managed supplier link.
+        let raw = unsafe {
+            devm_qcom_ppe_ds_get(
+                core::ptr::from_ref(consumer).cast_mut().cast(),
+                core::ptr::from_ref(supplier).cast_mut().cast(),
+                node,
+            )
+        };
+        let raw = NonNull::new(kernel::error::from_err_ptr(raw)?).ok_or(EINVAL)?;
+        // SAFETY: the provider's original probe lease is live. A successful
+        // hold outlives consumer devres even on a failed group fence.
+        kernel::error::to_result(unsafe { qcom_ppe_ds_group_hold(raw.as_ptr()) })?;
+        // SAFETY: the successful group hold retains this original lease.
+        let domain = match unsafe { SharedDomain::from_lease(raw, edma_device) } {
+            Ok(domain) => domain,
+            Err(error) => {
+                // SAFETY: no group mappings or hardware publication yet.
+                let _ = unsafe { qcom_ppe_ds_group_release(raw.as_ptr()) };
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            raw,
+            domain,
+            wlan,
+            armed: false,
+            released: false,
+        })
+    }
+
+    pub(in super::super) const fn wlan(&self) -> BootIdentity {
+        self.wlan
+    }
+
+    /// Opaque identity of this original retained C lease. Its allocation
+    /// cannot be reused until explicit group release or final reboot.
+    pub(in super::super) fn identity(&self) -> usize {
+        self.raw.as_ptr().addr()
+    }
+
+    pub(in super::super) fn domain(&self) -> &SharedDomain {
+        &self.domain
+    }
+
+    /// Must precede the first armed group mapping or publication. Once
+    /// armed, ordinary destruction cannot release this provider hold.
+    pub(in super::super) fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    fn issued(&self) -> Result<*mut c_void> {
+        if !self.armed || self.released {
+            return Err(EBUSY);
+        }
+        Ok(self.raw.as_ptr())
+    }
+
+    /// Allocate the provider's six original arrays and qualify the exact
+    /// ring geometry against the WLAN-owned WBM release allocation.
+    /// The group retains every successful allocation even if conversion
+    /// rejects a provider reply. No active register access is implied.
+    pub(in super::super) fn prepare_rings(
+        &mut self,
+        reo: u16,
+        tcl: u16,
+        refill: u16,
+        completion: u16,
+        release: Ring,
+    ) -> Result<Rings> {
+        let raw = self.issued()?;
+        let counts = RawCounts {
+            reo: u32::from(reo),
+            tcl: u32::from(tcl),
+            refill: u32::from(refill),
+            completion: u32::from(completion),
+        };
+        let mut rings = RawRings::default();
+        // SAFETY: the issued, exclusively held provider lease retains
+        // its original devices; both ABI pointers live through the call.
+        kernel::error::to_result(unsafe { qcom_ppe_ds_prepare(raw, &counts, &mut rings) })?;
+        rings.rings(&counts, release)
+    }
+
+    /// Register the actual inactive EDMA rings and return hardware
+    /// producer/consumer indices, in entries rather than SRNG words.
+    pub(in super::super) fn register(&mut self) -> Result<InitialIndices> {
+        let raw = self.issued()?;
+        let mut indices = RawIndices::default();
+        // SAFETY: original issued lease and writable ABI reply. The C
+        // provider owns and checks every leased register field.
+        kernel::error::to_result(unsafe { qcom_ppe_ds_register(raw, &mut indices) })?;
+        Ok(InitialIndices {
+            tcl_head: u16::try_from(indices.tcl_head).map_err(|_| EINVAL)?,
+            reo_tail: u16::try_from(indices.reo_tail).map_err(|_| EINVAL)?,
+        })
+    }
+
+    pub(in super::super) fn refill_space(&mut self, maximum: usize) -> Result<usize> {
+        let raw = self.issued()?;
+        let maximum = u32::try_from(maximum).map_err(|_| EOVERFLOW)?;
+        let mut space = 0;
+        // SAFETY: the live exclusive lease owns the original RXFILL
+        // indices; space is a writable u32 and remains live.
+        kernel::error::to_result(unsafe { qcom_ppe_ds_refill_space(raw, maximum, &mut space) })?;
+        if space > maximum {
+            return Err(EIO);
+        }
+        usize::try_from(space).map_err(|_| EOVERFLOW)
+    }
+
+    pub(in super::super) fn stage_refill(&mut self, offset: usize, entry: RefillEntry) -> Result {
+        let raw = self.issued()?;
+        let offset = u32::try_from(offset).map_err(|_| EOVERFLOW)?;
+        let words = entry.words();
+        // SAFETY: original issued lease and the portable owner's exact
+        // 16-byte descriptor. C validates its bounded staged prefix.
+        kernel::error::to_result(unsafe { qcom_ppe_ds_stage_refill(raw, offset, words.as_ptr()) })
+    }
+
+    pub(in super::super) fn publish_refill(&mut self, count: usize) -> Result {
+        let raw = self.issued()?;
+        let count = u32::try_from(count).map_err(|_| EOVERFLOW)?;
+        // SAFETY: original issued lease; provider orders coherent stores
+        // and verifies the exact staged prefix before returning success.
+        kernel::error::to_result(unsafe { qcom_ppe_ds_publish_refill(raw, count) })
+    }
+
+    /// Retire only the node's ring allocations after a scoped fence.
+    /// Keep the group-wide supplier hold for other shared page owners.
+    /// # Safety
+    /// The original backend has established bilateral DMA/callback
+    /// exclusion and joined all packet owners of these rings. The group
+    /// may still have other live mappings in the original EDMA domain.
+    pub(in super::super) unsafe fn retire_rings(&mut self) -> Result {
+        let raw = self.issued()?;
+        // SAFETY: the caller establishes the scoped fence and ownership
+        // join. The provider retains the group hold across this release.
+        kernel::error::to_result(unsafe { qcom_ppe_ds_group_unprepare(raw) })
+    }
+
+    /// Retire the original provider hold.
+    /// # Safety
+    /// The enclosing group has joined every PPE fence receipt, original
+    /// pool owner and shared DMA mapping, in addition to the WLAN proof.
+    pub(in super::super) unsafe fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if !proof.quiesced().contains(self.wlan) {
+            return Err(EINVAL);
+        }
+        self.release_inner()
+    }
+
+    fn release_inner(&mut self) -> Result {
+        if self.released {
+            return Ok(());
+        }
+        // SAFETY: this is the unique explicit group hold. The caller has
+        // joined the complete original group or never armed this lease.
+        kernel::error::to_result(unsafe { qcom_ppe_ds_group_release(self.raw.as_ptr()) })?;
+        self.released = true;
+        Ok(())
+    }
+}
+
+impl Drop for GroupLease {
+    fn drop(&mut self) {
+        // Private construction failure has never published anything. An
+        // armed owner is deliberately retained by the provider instead of
+        // treating Rust destruction as evidence of DMA quiescence.
+        if !self.armed && self.release_inner().is_err() {
+            pr_err!("PPE private group lease restoration failed\n");
+        }
+    }
+}

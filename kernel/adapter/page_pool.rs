@@ -10,10 +10,9 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 use kernel::{
-    bindings::{device, page_pool, sk_buff},
-    device::Device,
+    bindings::{page_pool, sk_buff},
     prelude::*,
-    sync::{Arc, aref::ARef},
+    sync::Arc,
 };
 use wireless_ath12k::{
     platform_lifecycle::GroupDrained,
@@ -40,7 +39,6 @@ unsafe extern "C" {
         address: *mut u64,
     ) -> c_int;
     fn wireless_redox_rx_page_unmap_shared(wlan: *mut c_void, edma: *mut c_void, address: u64);
-    fn qcom_ppe_ds_dma_device(lease: *const c_void) -> *mut c_void;
     fn wireless_redox_rx_skb_fragment(
         skb: *mut sk_buff,
         page: *mut c_void,
@@ -49,46 +47,11 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-/// The one original EDMA DMA domain shared by qualified node leases.
-/// The provider device link must outlive the entire WLAN group, including
-/// partner-radio refill owners and teardown. No radio probe-order inference.
-#[derive(Clone)]
-pub(super) struct SharedDomain {
-    device: ARef<Device>,
-    boot: BootIdentity,
-}
-
-impl SharedDomain {
-    /// Acquire the supplier from its actual exclusive provider lease.
-    /// # Safety
-    /// `lease` is a live qcom_ppe_ds_lease from the original EDMA provider.
-    /// The caller retains the provider binding and its managed device link
-    /// until all group mappings have retired; `boot` is the provider's
-    /// non-repeating physical DMA-domain identity, shared by its nodes.
-    pub(super) unsafe fn from_lease(lease: NonNull<c_void>, boot: BootIdentity) -> Result<Self> {
-        // SAFETY: the live lease guarantees the supplier pointer is valid.
-        let raw = NonNull::new(unsafe { qcom_ppe_ds_dma_device(lease.as_ptr()) }).ok_or(EINVAL)?;
-        // SAFETY: get_device retains the original device object.
-        Ok(Self {
-            device: unsafe { Device::get_device(raw.as_ptr().cast()) },
-            boot,
-        })
-    }
-
-    pub(super) fn raw(&self) -> *mut device {
-        core::ptr::from_ref(&*self.device)
-            .cast::<device>()
-            .cast_mut()
-    }
-
-    pub(super) const fn boot(&self) -> BootIdentity {
-        self.boot
-    }
-
-    pub(super) fn same(&self, other: &Self) -> bool {
-        self.boot == other.boot && self.raw() == other.raw()
-    }
-}
+// The production provider owns the shared DMA-domain identity and the
+// original EDMA node lease. Pool recycling only borrows that domain.
+#[path = "ath12k_production/ppe_direct_switch.rs"]
+mod ppe_provider;
+pub(super) use ppe_provider::{GroupLease, SharedDomain};
 
 struct Inner {
     pool: NonNull<page_pool>,
