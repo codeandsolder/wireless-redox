@@ -461,3 +461,61 @@ fn wave7_physical_advertisements_support_native_station_capabilities() -> Result
     }
     Ok(())
 }
+
+// Original successful stock association responses (full RXD and MAC
+// frame) paired with the corresponding AP's captured advertisements.
+#[test]
+fn wave7_physical_responses_qualify_the_original_native_offer() -> Result<(), Error> {
+    use wireless_ieee80211::frame::Frame;
+    use wireless_mac80211::mlme::wire::AssocResponse;
+    use wireless_mt7925::{
+        control::{AssociationOffer, OfferRequest},
+        mac_rx,
+    };
+
+    for (band, width, beacon, received) in [
+        (
+            Band::Ghz2,
+            Width::Mhz20,
+            include_bytes!("fixtures/wave7-2ghz-beacon.bin").as_slice(),
+            include_bytes!("fixtures/wave7-2ghz-assoc-rxd.bin").as_slice(),
+        ),
+        (
+            Band::Ghz6,
+            Width::Mhz160,
+            include_bytes!("fixtures/wave7-6ghz-beacon.bin").as_slice(),
+            include_bytes!("fixtures/wave7-6ghz-assoc-rxd.bin").as_slice(),
+        ),
+    ] {
+        let beacon = Frame::parse(beacon).map_err(|_| Error::Geometry)?;
+        let profile = local(band, Width::Mhz160, 2, Modes::ALL)?;
+        let offer = AssociationOffer::select(
+            profile,
+            OfferRequest {
+                width,
+                streams: [2, 2],
+                disabled: 0,
+                afc_client: (band == Band::Ghz6).then_some(false),
+                ht: None,
+                vht: None,
+            },
+            beacon.body().get(12..).ok_or(Error::Geometry)?,
+        )?;
+        let rx = mac_rx::parse(core::iter::once(received)).map_err(|_| Error::Geometry)?;
+        assert_eq!(rx.wlan, 1);
+        assert!(rx.unicast());
+        assert_eq!(rx.channel.band, band);
+        let frame = Frame::parse(received.get(rx.offset..).ok_or(Error::Geometry)?)
+            .map_err(|_| Error::Geometry)?;
+        assert_eq!(frame.control().subtype(), 1);
+        let response = AssocResponse::parse(frame.body()).map_err(|_| Error::Geometry)?;
+        assert_eq!(response.status, 0);
+        assert_eq!(response.aid.map(core::num::NonZeroU16::get), Some(1));
+        let phy = offer.response(response.ies)?;
+        assert!(phy.supports_width(width));
+        assert!(phy.qos());
+        assert_ne!(phy.rates(), 0);
+        assert!(records(phy)?.len() > 5);
+    }
+    Ok(())
+}

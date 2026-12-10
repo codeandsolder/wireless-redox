@@ -1542,3 +1542,44 @@ installation power/gain evidence is inferred from these captures.
 Evidence: associated-beacon-capture-20261210/rf-replay-20261210
 under the existing Wyse qualification evidence directory. Ten focused
 tests and strict Clippy passed.
+
+### Stock peer-directed authentication and association RXD (2026-12-10)
+
+Two stock associations were captured with both Wyse and Wave7 leased:
+2.4 GHz single-link (trial-tE9N7K), and the 6 GHz setup link of a
+successful two-link MLO association (trial-M9pMHf). Every relevant
+response arrived on original peer WCID 1, address class 1, qid 1/hw 0,
+payload offset 88, after the exact STA BASIC install and successful
+matching MCU ACK for the transmitting AP. The 2.4 GHz responses
+arrived 35.029/47.171/73.001 ms after ACK; 6 GHz responses
+153.182/165.502/189.593 ms after ACK. Both authentication exchanges
+were SAE algorithm 3, sequence 1/status 126 (H2E) and sequence 2/status
+0. Only the authentication fixed fields were retained. Both complete
+association responses reported status 0 and AID 1.
+
+Observer scope joins were 301/301 and 383/383 with zero nested,
+unknown, mismatch, invalid, read, and output errors; 39/71 total
+records. The original interface was disconnected and temporary
+profiles removed after both trials, with wired management unchanged.
+This independently corroborates the peer-only pre-association route:
+do not generalize the separately qualified interface-owned beacon
+route to authentication or association responses.
+
+Byte-exact RXD and MAC frame fixtures in crates/mt7925/tests/fixtures:
+
+- wave7-2ghz-assoc-rxd.bin, ns 17319501506496, 342 bytes,
+  SHA256 10419b23f7dcf965795453b3591e1986d789c52fcf139afdac0f34bf8f721279.
+- wave7-6ghz-assoc-rxd.bin, ns 17350748940986, 534 bytes,
+  SHA256 36cd386eccc5c16f5a6db982e0a9d2316613d5651f5a0b2d3900633696f6b7cd.
+
+The physical response regressions decode the original RXD, capture
+against the exact active peer/parent revisions, reject a parent-WCID
+substitution and feed the successful responses through the native
+association offer and STA encoder. The native offer is modeled from
+the captured beacon and local two-stream profile, not asserted to be
+identical to the stock supplicant's original offer. Both 20 MHz and
+160 MHz response negotiation succeed. This is not a native association
+or an old-event producer fence. Evidence (observer source, exact
+capture streams, command/ACK correlation decoder, hashes):
+qualification-20261205-genl/mt7925-control-360-20261208/
+management-rxd-capture-20261210.
