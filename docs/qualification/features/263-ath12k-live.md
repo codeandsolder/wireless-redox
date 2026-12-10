@@ -214,3 +214,15 @@ max 3152 (same three UL OFDMA violations at 2272/3152/2112).
 No new >2048-byte frames relative to exact baseline e6a2f39a.
 Absolute stack gate remains blocked by those preexisting violations.
 The final kernel-only split does not change the hosted protocol code.
+
+### Physical query disposition receipt
+
+The acknowledged transport now retains the exact ControlTicket even in
+the Awaiting state, before any response arrives. HIF emits one
+boot-bound query disposition at the calibration startup stage's exit:
+NotAdvertised, NotSent (advertised but no credit), Awaiting(ticket),
+or Reported(observation). The separate report observation continues
+to be retained on later worker passes. Thus a missing firmware response
+can be distinguished from absent service advertisement or a command
+that was never published, without waiting for an optional report.
+The original prepared/cancelled command never constitutes publication.

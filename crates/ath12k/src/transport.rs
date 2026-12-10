@@ -1291,8 +1291,8 @@ impl Transport {
         }
         Some(self.calibration_report.map_or_else(
             || {
-                if self.calibration_query.is_some() {
-                    wmi_calibration::State::Awaiting
+                if let Some(ticket) = self.calibration_query {
+                    wmi_calibration::State::Awaiting(ticket)
                 } else if self.calibration_supported() {
                     wmi_calibration::State::NotSent
                 } else {

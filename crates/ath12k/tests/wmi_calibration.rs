@@ -154,7 +154,10 @@ fn one_query_only_after_publication_and_on_original_endpoint() -> Result<(), Str
     let published = check(transport.prepare_calibration_version())?.ok_or("query")?;
     let ticket = published.ticket();
     check(transport.published(published.into_reservation(), None))?;
-    assert_eq!(transport.calibration_version(), Some(State::Awaiting));
+    assert_eq!(
+        transport.calibration_version(),
+        Some(State::Awaiting(ticket))
+    );
     assert_eq!(transport.control_phase(), ControlPhase::Running);
     assert!(check(transport.prepare_calibration_version())?.is_none());
     assert_eq!(
@@ -171,7 +174,10 @@ fn one_query_only_after_publication_and_on_original_endpoint() -> Result<(), Str
     );
     let malformed = wmi_fixture::htc_event(endpoint, &REPORT[..43])?;
     assert!(transport.receive(BOOT, 2, &malformed, None).is_err());
-    assert_eq!(transport.calibration_version(), Some(State::Awaiting));
+    assert_eq!(
+        transport.calibration_version(),
+        Some(State::Awaiting(ticket))
+    );
     // The optional response cannot own or block an unrelated publication.
     let dfs = check(transport.prepare_dfs_offload())?.ok_or("DFS command")?;
     assert_eq!(transport.control_phase(), ControlPhase::Prepared);
