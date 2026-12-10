@@ -205,7 +205,10 @@ mod wave7_coldboot;
 type ColdBootModule = wave7_native::Module<wave7_coldboot::ColdBoot>;
 
 #[cfg(wireless_redox_cold_boot)]
-kernel::module! {
+use kernel::prelude::*;
+
+#[cfg(wireless_redox_cold_boot)]
+module! {
     type: ColdBootModule,
     name: "wireless_ath12k_coldboot_native",
     authors: ["wireless-redox contributors"],

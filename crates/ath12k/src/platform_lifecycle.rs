@@ -212,6 +212,8 @@ pub enum Error {
     GenerationExhausted,
     /// Resource release has not completed for every physical producer.
     NotRetired,
+    /// A startup attempt already selected and consumed its lifetime.
+    StartupConsumed,
 }
 
 /// Ordered shutdown barriers, each completed across all physical members.
@@ -918,7 +920,7 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
     /// Startup was already attempted.
     pub fn retain_until_power_loss(&mut self) -> Result<(), Error> {
         if self.startup != Startup::PrivateReady {
-            return Err(Error::NotRetired);
+            return Err(Error::StartupConsumed);
         }
         self.recovery.retain_until_power_loss = true;
         Ok(())
