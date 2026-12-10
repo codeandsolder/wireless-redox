@@ -36,6 +36,7 @@ pub(super) const fn destination(op: &Operation<'_>) -> Destination {
         | GetReg(_)
         | DumpReg
         | DumpStations { .. }
+        | GetStation(..)
         | GetScan(_)
         | ProtocolFeatures => Core,
         NewInterface(id, _) | SetWiphy(id, _, _) | MoveWiphy(id, _) => Frontend(*id),
@@ -47,7 +48,6 @@ pub(super) const fn destination(op: &Operation<'_>) -> Destination {
         | SetBeacon(t, _, _)
         | StopAp(t, _)
         | SetChannel(t, _, _)
-        | GetStation(t, _)
         | NewStation(t, _)
         | SetStation(t, _)
         | DeleteStation(t, _)

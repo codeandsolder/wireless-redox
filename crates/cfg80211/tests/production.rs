@@ -546,6 +546,58 @@ mod diagnostic_dumps {
     }
 
     #[test]
+    fn station_get_and_filtered_dump_encode_the_same_original_peer() -> Test {
+        let (mut inv, mut router) = init()?;
+        let mut reg = inv.registry();
+        let id = add(&mut reg, &mut router, NS, nz(2)?)?;
+        let ifindex = NonZeroU32::MIN;
+        check(router.with_live(&mut reg, id, |f, reg| {
+            f.install_station(reg, id, NS, Some(ifindex))
+        }))?
+        .map_err(|e| format!("{e:?}"))?;
+        for mac in [[2, 0, 0, 0, 0, 0x21], [2, 0, 0, 0, 0, 0x22]] {
+            let bytes = request(u::NL80211_CMD_GET_STATION, |a| {
+                a.u32(u::NL80211_ATTR_IFINDEX, ifindex.get())?;
+                a.push(u::NL80211_ATTR_MAC, &mac)
+            })?;
+            let mut cursor = check(begin(&reg, &router, NS, &bytes))?;
+            let (progress, dumped) = next(&reg, &router, &mut cursor)?;
+            assert_eq!(progress, DumpProgress::Record);
+            let mut output = [0; 4096];
+            let dispatched = check(router.dispatch(
+                &mut reg,
+                Input {
+                    transport: transport(NS, NS, 0),
+                    payload: &bytes,
+                    retained: &mut Some(bytes.clone()),
+                    index: &mut [0; INDEX_LEN],
+                },
+                &fallback,
+                Encoding::new(&mut output, 0, false),
+            ))?;
+            let DispatchResult::Respond(Response::Reply(len)) = dispatched.result else {
+                return Err("direct query reserved mutable work".into());
+            };
+            assert_eq!(output[..len], dumped);
+        }
+        for (mac, expected) in [
+            ([2, 0, 0, 0, 0, 0xff], Error::NO_ENTRY),
+            ([0; 6], Error::INVALID),
+            ([0xff; 6], Error::INVALID),
+        ] {
+            let bytes = request(u::NL80211_CMD_GET_STATION, |a| {
+                a.u32(u::NL80211_ATTR_IFINDEX, ifindex.get())?;
+                a.push(u::NL80211_ATTR_MAC, &mac)
+            })?;
+            assert_eq!(
+                dispatch(&mut reg, &mut router, transport(NS, NS, 0), &bytes).err(),
+                Some(expected)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn station_dump_requires_netdev_and_single_query_requires_mac() -> Test {
         let (mut inv, mut router) = init()?;
         let mut reg = inv.registry();
