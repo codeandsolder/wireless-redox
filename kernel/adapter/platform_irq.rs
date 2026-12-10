@@ -79,40 +79,44 @@ fn direct(device: &DeviceRef) -> Result<Routing> {
     Routing::direct(ce, dp).map_err(|_| EINVAL)
 }
 
+// Keep the full allocation off the HIF startup stack. The device
+// reference becomes owned only when the kernel allocation succeeds.
 struct Domain {
-    device: DeviceRef,
-    vectors: KBox<[Vector; HYBRID_COUNT]>,
+    device: Option<DeviceRef>,
+    vectors: [Vector; HYBRID_COUNT],
 }
 
 impl Drop for Domain {
     fn drop(&mut self) {
-        // SAFETY: exclusive original allocation; release only after its
-        // physical registrations are gone and its producers are fenced.
-        unsafe { wireless_redox_msi_release(self.device.raw().cast()) };
+        if let Some(device) = &self.device {
+            // SAFETY: this is the exclusive successful allocation.
+            // Armed owners can release it only after physical retirement.
+            unsafe { wireless_redox_msi_release(device.raw().cast()) };
+        }
     }
 }
 
 #[inline(never)]
-fn hybrid(device: &DeviceRef, boot: BootIdentity) -> Result<(Domain, Routing)> {
+fn hybrid(device: &DeviceRef, boot: BootIdentity) -> Result<(KBox<Domain>, Routing)> {
     let mut raw = KBox::new([RawVector::default(); HYBRID_COUNT], GFP_KERNEL)?;
-    let vectors = KBox::new(
-        [Vector {
-            irq: NonZeroU32::MIN,
-            message: Msi {
-                address: 0,
-                data: 0,
-            },
-        }; HYBRID_COUNT],
+    let mut domain = KBox::new(
+        Domain {
+            device: None,
+            vectors: [Vector {
+                irq: NonZeroU32::MIN,
+                message: Msi {
+                    address: 0,
+                    data: 0,
+                },
+            }; HYBRID_COUNT],
+        },
         GFP_KERNEL,
     )?;
     // SAFETY: platform device is exclusively bound; output covers count.
     kernel::error::to_result(unsafe {
         wireless_redox_msi_allocate(device.raw().cast(), raw.as_mut_ptr(), HYBRID_COUNT as u32)
     })?;
-    let mut domain = Domain {
-        device: device.clone(),
-        vectors,
-    };
+    domain.device = Some(device.clone());
     for (vector, raw) in domain.vectors.iter_mut().zip(raw.iter().copied()) {
         *vector = Vector {
             irq: NonZeroU32::new(raw.irq).ok_or(EINVAL)?,
@@ -147,7 +151,7 @@ pub(crate) struct Prepared {
     boot: BootIdentity,
     device: DeviceRef,
     routing: Routing,
-    domain: Option<Domain>,
+    domain: Option<KBox<Domain>>,
 }
 
 impl Prepared {
@@ -190,7 +194,7 @@ impl Prepared {
 pub(crate) struct Armed {
     boot: BootIdentity,
     device: ManuallyDrop<DeviceRef>,
-    domain: ManuallyDrop<Option<Domain>>,
+    domain: ManuallyDrop<Option<KBox<Domain>>>,
     routing: Routing,
 }
 
@@ -207,7 +211,7 @@ impl Armed {
     /// No vector is assigned to another consumer by reading this inventory.
     /// Direct interrupt domains have no MSI descriptors.
     pub(crate) fn hybrid_vectors(&self) -> Option<&[Vector; HYBRID_COUNT]> {
-        self.domain.as_ref().map(|domain| &*domain.vectors)
+        self.domain.as_ref().map(|domain| &domain.vectors)
     }
 
     pub(crate) fn chip(&self) -> Chip {
