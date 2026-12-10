@@ -1990,3 +1990,47 @@ OPENWRT_HOST_VERIFIER_REV argument immediately before EVIDENCE_DIR;
 the input receipt includes the exact host verifier bytes and
 provenance. No change to the compiled image or its source pin is
 implied by a host-verifier revision.
+
+### Production ABI refresh and installed-source admission (2026-12-10)
+
+Recovered the diagnostic package qualification checkpoint 1814cf25.
+The production OpenWrt branch now includes merged recovery IRQ #62
+and EDMA provider #63–#68 at
+3920fd303246b0c4c89b65b12650a391ce7cc62c. Its build identity is
+r39548-3920fd3032, source epoch 1796942615. The intermediate
+26632d3496 build was stopped before kernel completion when #68 merged.
+The old 0713 kernel tree remains intact for concurrent native-driver
+workers. The isolated production build is under
+/home/jan/build/wireless-redox/quality/production-wave7-20261210/openwrt;
+normal OpenWrt target compilation uses the managed sccache wrapper.
+At checkpoint the compile has not yet linked the new kernel.
+Do not use it as an ABI provider until normal-abi.sha256 and
+the linked-provider-symbols receipt exist and verify.
+
+Both image gates now independently compare the six committed boot-policy
+entries to installed files, modes and symlink targets (ba655c5d).
+Production and diagnostic source pins are checked against observed
+remote history rather than local tracking refs (f62eb088).
+The installed base-files version and unique DISTRIB_REVISION must
+agree and resolve to the actual pinned OpenWrt object ID
+(d8fa5b3e, 4da3747a). An immutable commit suffix is required, not a
+recomputed upstream-relative numerical count.
+
+Actual signed production and diagnostic base-files APK regressions pass
+with wrong revision, duplicate revision, stale policy, wrong mode,
+changed bytes and symlink controls rejected. The remote-provenance
+subset passes 12 cases; actual prepared-source inventory passes all
+1164 original paths and mutation controls. Full corrected diagnostic
+RAM FIT admission passes with 129 authenticated APKs and all original
+artifact hashes unchanged, including the installed-source gate.
+Diagnostic FIT SHA256:
+70b9ca4b9873991ebf7fa6f0692e9de7a69e58d427a02044acded27bc6964424.
+Evidence: coordinator-20261205/admissions/wave7-production-abi-20261210,
+including diagnostic-revalidation-revision, production-policy-revision-regression.log,
+diagnostic-policy-revision-regression.log, production-remote-regression.log
+and source-inventory-regression.log.
+
+The production source pin still requires the published complete #354/#355
+driver. Actual production APK, clean rebuild comparison and linked
+NAND/RAM image admission remain mandatory before #272 publication.
+No physical router action was taken for this checkpoint.
