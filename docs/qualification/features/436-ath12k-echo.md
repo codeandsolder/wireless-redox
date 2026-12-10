@@ -28,3 +28,20 @@ This is an optional read-only diagnostic, not a new required boot stage. Target-
 Hosted behavior tests cover independently constructed wire replies, origin/cookie correlation, actual CE publication and descriptor failure, DMA completion without reply, timeout, cancellation, duplicate replies, retained receipt collection, raw command rejection, and an unrelated outstanding control response. ARM64 kernel compilation and stack accounting are part of the admission evidence. The serial validator is authoritative for publication; physical testing must use the existing hardware lease.
 
 Validated source ff753e8e: 122 hosted tests passed (103 CE owner, 10 transport, 5 calibration, 4 echo); strict affected Clippy passed. Native ARM64 stack frames: driver 734, max 1792 B; adapter 1169, max 1904 B; echo-specific driver/adapter maxima 96/624 B. All below the 2048 B frame limit.
+
+PD2 PDEV sub-dispatch additionally resolves the low command byte minus one
+through the jump table at 0xd0496fb4. The parameter command 0x4003 enters
+0xd0285184 and tail-dispatches to 0xd0281300; bitmap commands 0x403b–0x4040
+enter 0xd0285838, 0xd0285800, 0xd028580c, 0xd0285818, 0xd0285824, and
+0xd0285830 respectively. The bitmap paths converge on the paired word
+updates through 0xd010cefc (call at 0xd0285858 and tail jump at 0xd028586c).
+These are recovered software dispatch paths, not evidence that RF application
+has completed. The Acer reproduction script and checked evidence include
+the raw table entries and disassembly excerpts.
+
+Reconciled against the published TWT ownership change (main 34abd95e):
+156 hosted regressions passed, plus a focused mixed CE publication test
+(157 total). The mixed batch validates independent echo and TWT ownership,
+failed descriptor retry, successful shared publication, and receipt
+isolation. ARM64 combined build measured 745 driver and 1197 adapter frames;
+maxima remain 1792 and 1904 bytes, with echo-specific maxima 96 and 624 bytes.
