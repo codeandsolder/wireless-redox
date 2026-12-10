@@ -436,6 +436,41 @@ impl Owner {
         })
     }
 
+    /// Confirm the complete table in an original immutable beacon, without
+    /// treating the template bytes as evidence of actual transmission.
+    ///
+    /// # Errors
+    /// Missing, malformed, duplicate or different MU table.
+    pub fn check_template(
+        publication: ap::Publication,
+        template: BeaconTemplate<'_>,
+    ) -> Result<(), Error> {
+        let (_, _, actual) = mu_location(template)?;
+        if publication.advertised != Some(actual) {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    /// Check the exact retained base or replacement after the original AP
+    /// transaction has retired. This does not establish physical visibility.
+    ///
+    /// # Errors
+    /// Foreign pending publication, invalid template or inconsistent result.
+    pub fn check_outcome(
+        &self,
+        publication: ap::Publication,
+        outcome: Outcome,
+        template: BeaconTemplate<'_>,
+    ) -> Result<(), Error> {
+        let base = self.authority.pending_base(publication)?;
+        match outcome {
+            Outcome::Applied => Self::check_template(publication, template),
+            Outcome::Rejected => Self::check_template(base.ok_or(Error::Stale)?, template),
+            Outcome::Unknown => Ok(()),
+        }
+    }
+
     /// Last committed policy, not proof of current hardware application.
     #[must_use = "retain local policy separately from feedback"]
     pub const fn config(&self) -> ap::Config {

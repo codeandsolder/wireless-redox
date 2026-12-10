@@ -180,25 +180,27 @@ impl Link {
         if link.identity() != self.native || link.phase() != Phase::Running {
             return Err(feedback::Error::Stale.into());
         }
+        let (base, _) = self.owner.confirmed().ok_or(feedback::Error::Stale)?;
+        let frame = link
+            .active()
+            .ok_or(feedback::Error::Stale)?
+            .template
+            .beacon()?;
+        if let Err(error) = feedback::Owner::check_template(base, frame) {
+            self.owner.close();
+            return Err(error.into());
+        }
         let Some(publication) = self.owner.begin(observation, now, age)? else {
             return Ok(None);
         };
-        let result = (|| {
-            let frame = link
-                .active()
-                .ok_or(feedback::Error::Stale)?
-                .template
-                .beacon()?;
-            let replacement = TemplateBytes::copy_with(frame, |head, tail| {
-                self.owner.stage_beacon(publication, now, head, tail)?;
-                Ok::<(), Failure>(())
-            })?;
+        let replacement = TemplateBytes::copy_with(frame, |head, tail| {
+            self.owner.stage_beacon(publication, now, head, tail)?;
+            Ok::<(), Failure>(())
+        });
+        let result = replacement.and_then(|replacement| {
             let ticket = link.update(replacement).map_err(|(error, _)| error)?;
-            Ok::<_, Failure>(Update {
-                publication,
-                ticket,
-            })
-        })();
+            Ok(Update { publication, ticket })
+        });
         match result {
             Ok(update) => Ok(Some(update)),
             Err(error) => {
@@ -243,6 +245,18 @@ impl Link {
             || (outcome != Outcome::Unknown && link.phase() != Phase::Running)
         {
             return Err(feedback::Error::Stale.into());
+        }
+        if outcome != Outcome::Unknown {
+            let frame = link
+                .active()
+                .ok_or(feedback::Error::Stale)?
+                .template
+                .beacon()?;
+            if let Err(error) = self.owner.check_outcome(update.publication, outcome, frame) {
+                self.owner
+                    .finish(update.publication, Outcome::Unknown, at)?;
+                return Err(error.into());
+            }
         }
         self.owner.finish(update.publication, outcome, at)?;
         Ok(())

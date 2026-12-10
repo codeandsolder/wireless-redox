@@ -232,7 +232,7 @@ impl Authority {
     /// # Errors
     /// Wrong or closed owner or nonmonotonic clock.
     pub fn validate(&mut self, publication: Publication, at: Stamp) -> Result<()> {
-        self.pending_base(publication)?;
+        let _ = self.pending_base(publication)?;
         elapsed(at, self.time)?;
         self.time = at;
         Ok(())

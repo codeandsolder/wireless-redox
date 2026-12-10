@@ -454,7 +454,7 @@ fn snapshot(binding: Binding) -> Snapshot {
         },
         kind: Some(Kind::Ap),
         address: [2, 1, 2, 3, 4, 5],
-        parameters: Default::default(),
+        parameters: wireless_ath12k::vdev::Parameters::default(),
         awaiting: None,
     }
 }
@@ -466,6 +466,63 @@ fn origin(ticks: u64) -> Test<Origin> {
         service: Service::WMI,
         at: at(ticks),
     })
+}
+
+fn capture_initial_cohort(
+    source: &mut Source,
+    first: &Owner,
+    second: &Owner,
+    live_first: Snapshot,
+    live_second: Snapshot,
+    deliveries: &mut Vec<Observation>,
+) -> Test {
+    assert!(checked(source.capture(
+        origin(3)?,
+        &EVENT,
+        [
+            Candidate {
+                owner: first,
+                vif: &live_first
+            },
+            Candidate {
+                owner: second,
+                vif: &live_second
+            },
+            Candidate {
+                owner: first,
+                vif: &live_second
+            },
+            Candidate {
+                owner: second,
+                vif: &Snapshot {
+                    kind: Some(Kind::Station),
+                    ..live_second
+                }
+            },
+            Candidate {
+                owner: first,
+                vif: &Snapshot {
+                    state: State {
+                        phase: Phase::Started,
+                        busy: false
+                    },
+                    ..live_first
+                }
+            },
+            Candidate {
+                owner: second,
+                vif: &Snapshot {
+                    state: State {
+                        phase: Phase::Up,
+                        busy: true
+                    },
+                    ..live_second
+                }
+            },
+        ],
+        |report| deliveries.push(report),
+    ))?);
+    Ok(())
 }
 
 #[test]
@@ -494,52 +551,14 @@ fn original_radio_event_fanout_freezes_each_link_generation() -> Test {
     let live_first = snapshot(BINDING);
     let live_second = snapshot(second_binding);
     let mut deliveries = Vec::new();
-    assert!(checked(source.capture(
-        origin(3)?,
-        &EVENT,
-        [
-            Candidate {
-                owner: &first,
-                vif: &live_first
-            },
-            Candidate {
-                owner: &second,
-                vif: &live_second
-            },
-            Candidate {
-                owner: &first,
-                vif: &live_second
-            },
-            Candidate {
-                owner: &second,
-                vif: &Snapshot {
-                    kind: Some(Kind::Station),
-                    ..live_second
-                }
-            },
-            Candidate {
-                owner: &first,
-                vif: &Snapshot {
-                    state: State {
-                        phase: Phase::Started,
-                        busy: false
-                    },
-                    ..live_first
-                }
-            },
-            Candidate {
-                owner: &second,
-                vif: &Snapshot {
-                    state: State {
-                        phase: Phase::Up,
-                        busy: true
-                    },
-                    ..live_second
-                }
-            },
-        ],
-        |report| deliveries.push(report),
-    ))?);
+    capture_initial_cohort(
+        &mut source,
+        &first,
+        &second,
+        live_first,
+        live_second,
+        &mut deliveries,
+    )?;
     assert_eq!(deliveries.len(), 2);
     assert_eq!(deliveries[0].binding, BINDING);
     assert_eq!(deliveries[1].binding, second_binding);
@@ -655,7 +674,7 @@ fn ingress_filters_unrelated_events_and_rejects_foreign_or_retired_sources() -> 
                 .push(r))
             .is_err()
     );
-    assert!(reports.is_empty());
+    assert_eq!(reports, []);
     assert!(checked(source.capture(
         original,
         &EVENT,
