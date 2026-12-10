@@ -370,3 +370,24 @@ functions and 1178 adapter functions; unchanged four existing
 stack violations, no new violation. CompletionRing::new 16 B,
 CompletionObservation::qualify 176 B, PacketBinding::new 288 B,
 PacketBinding::qualify 368 B.
+
+Full focused regression at 592269c8: 134 passed (1 library,
+108 CE owner, 18 clock telemetry, 7 HTT). No PR open.
+A simultaneous stock observer for HTT 0x28/0x1d and WBM was
+prepared from #259 checkpoint 379ddd1: only extend the HTT filter
+and permit short 0x28 records for validation. Exact archived stock
+kernel Kbuild 6.18.64, Module.symvers SHA256
+deb03395fd135a8bc0327ab85b73c9c7886a3a33fcb9fcaed51ac5530a20814b;
+OpenWrt GCC 14.4.0 toolchain-c0e63334e4 through managed sccache,
+-Werror=frame-larger-than=2048, build passed.
+Receipt root wave7-clock-224-20261210/combined-capture:
+source SHA256 f7429e2b586575475e832d2f88073275b80e9ce5e8e8a12f9ed240a1a06b60d5,
+module SHA256 2cc7c343cd7cc35f578bc937614c969e51b9b8b07f87c761b299b186a1df493a.
+Exact #259 capture harness retained, with a distinct temporary
+Wyse connection name. Fresh live ABI and stock FIT preflight required
+under lease before any module load. Acquisition raced with #404
+explicit-port negative-control lease on Wave7; canceled queued
+request so critical cold-boot qualification proceeds. No module
+loaded and no hardware changed. Removed regenerable build outputs;
+retained one exact observer candidate and its source for the next
+qualified window.
