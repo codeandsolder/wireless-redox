@@ -127,6 +127,11 @@ enum PowerState {
     Faulted,
 }
 
+struct RetirementLayouts {
+    station: wireless_mt7925::station::retirement::Layout,
+    hif: hif::PcieGateLayout,
+}
+
 /// PCI/firmware and control owner independent of the installed ring workers.
 pub(crate) struct Context {
     pub(crate) resources: Resources,
@@ -139,8 +144,7 @@ pub(crate) struct Context {
     power: PowerState,
     images: Images,
     inventory: Option<device_config::Inventory>,
-    station_layout: Option<wireless_mt7925::station::retirement::Layout>,
-    hif_layout: Option<hif::PcieGateLayout>,
+    retirement_layouts: Option<RetirementLayouts>,
     radio: regulatory::Regulatory,
     host_gate: Arc<regulatory_gate::Gate>,
     scan_routes: Arc<mt7925_scan::Routes>,
@@ -296,7 +300,11 @@ impl Context {
         {
             return Err(Failure::Kernel(EBUSY));
         }
-        let layout = self.hif_layout.ok_or(Failure::Kernel(ENODEV))?;
+        let layout = self
+            .retirement_layouts
+            .as_ref()
+            .ok_or(Failure::Kernel(ENODEV))?
+            .hif;
         if let Err(error) = engine.suspend_hif(&mut self.hif, &mut self.sleep_policy) {
             if !engine.ordinary_admitted() {
                 self.power = PowerState::Faulted;
@@ -358,7 +366,11 @@ impl Context {
         {
             return Err(Failure::Kernel(EBUSY));
         }
-        let layout = self.hif_layout.ok_or(Failure::Kernel(ENODEV))?;
+        let layout = self
+            .retirement_layouts
+            .as_ref()
+            .ok_or(Failure::Kernel(ENODEV))?
+            .hif;
         if self.power == PowerState::Sleeping {
             self.power = PowerState::Faulted;
             let mut port = ControlPlane::port(&self.control);
@@ -403,14 +415,10 @@ impl Context {
         station: wireless_mt7925::station::retirement::Layout,
         hif: hif::PcieGateLayout,
     ) -> Result {
-        if !self.ready_for(self.resources.epoch())
-            || self.station_layout.is_some()
-            || self.hif_layout.is_some()
-        {
+        if !self.ready_for(self.resources.epoch()) || self.retirement_layouts.is_some() {
             return Err(EBUSY);
         }
-        self.station_layout = Some(station);
-        self.hif_layout = Some(hif);
+        self.retirement_layouts = Some(RetirementLayouts { station, hif });
         Ok(())
     }
 
@@ -456,7 +464,7 @@ impl Context {
         if !self.ready_for(station.epoch) {
             return Err(ENODEV);
         }
-        let layout = self.station_layout.ok_or(ENODEV)?;
+        let layout = self.retirement_layouts.as_ref().ok_or(ENODEV)?.station;
         let mut time = LinuxTime;
         let deadline = time.now_ms().saturating_add(100);
         let mut port = ControlPlane::port(&self.control);
@@ -880,8 +888,7 @@ impl Context {
                 power: PowerState::Awake,
                 images,
                 inventory: None,
-                station_layout: None,
-                hif_layout: None,
+                retirement_layouts: None,
                 radio: regulatory::Regulatory::new(epoch),
                 host_gate,
                 scan_routes,
