@@ -906,17 +906,7 @@ fn reo_recovery_preserves_original_tickets_until_both_rings_and_upper_owner_reco
                         .stage(Kind::UpdateQueue, None, 0, |_, _, _| Ok::<_, ()>(()))
                         .is_err()
                 );
-                assert!(
-                    command
-                        .begin_cache_retirement(
-                            check(wireless_ath12k::dp_hw::observation::ReoCacheBlock::read(
-                                A,
-                                |_| Ok::<_, ()>(0)
-                            ))?,
-                            permit.deadline_ns()
-                        )
-                        .is_err()
-                );
+                assert!(command.begin_cache_prepare(permit.deadline_ns()).is_err());
                 let group_ready = ready + 1_000_000;
                 clock.set(ready);
                 assert_eq!(

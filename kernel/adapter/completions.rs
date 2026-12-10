@@ -568,6 +568,22 @@ impl Command {
         }
     }
 
+    /// Join and drain old descriptor/status publication before the
+    /// paired baseline snapshot, retaining all original status owners.
+    #[inline(never)]
+    pub(crate) fn cache_prepare_step(
+        &mut self,
+        status: &mut Status,
+        deadline_ns: u64,
+    ) -> Result<bool> {
+        let boot = self.boot;
+        let ring = self.ring()?;
+        ring.begin_cache_prepare(deadline_ns).map_err(cache_error)?;
+        Self::poll_joined(boot, status, ring)?;
+        ring.cache_prepare_progress(cache_now()?)
+            .map_err(cache_error)
+    }
+
     /// Advance the joined flush using the original baseline and a fresh
     /// powered readback immediately before any command publication.
     #[inline(never)]

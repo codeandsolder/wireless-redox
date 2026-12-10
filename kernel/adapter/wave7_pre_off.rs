@@ -144,6 +144,16 @@ impl<'a, P: htc::Protocol> Pair<'a, P> {
         fence::observe_group_peer_admission(self.resources(), self.firmware(), family)
     }
 
+    /// Drain the two old command namespaces before a paired baseline.
+    fn cache_prepare_step(&self, deadline_ns: u64) -> Result<bool> {
+        let [first, second] = self.firmware();
+        first.with_powered_group(second, || {
+            let first = self.members[0].cache_prepare_step(deadline_ns)?;
+            let second = self.members[1].cache_prepare_step(deadline_ns)?;
+            Ok(first && second)
+        })
+    }
+
     /// Bounded original host-ring access under both powered locks.
     /// No waiting for DMA status while holding remoteproc transitions.
     fn cache_flush_step(
@@ -204,6 +214,7 @@ pub(crate) struct Owner {
     prefetch: Option<tqm::HeldPair>,
     rx: Option<KBox<Session>>,
     tx: Option<KBox<Session>>,
+    cache_prepare_deadline: Option<u64>,
     cache_probe: Option<KBox<wireless_ath12k::reo::CacheProbe<Error>>>,
     off_started: bool,
     off: [Option<Off>; 2],
@@ -219,6 +230,7 @@ impl Owner {
             prefetch: None,
             rx: None,
             tx: None,
+            cache_prepare_deadline: None,
             cache_probe: None,
             off_started: false,
             off: [None, None],
@@ -366,22 +378,14 @@ impl Owner {
         pair: &Pair<'_, P>,
     ) -> Result<[wireless_ath12k::reo::CacheRestore; 2]> {
         use kernel::time::{ClockSource, Delta, Monotonic, delay};
-        use wireless_ath12k::reo::{CacheProbe, ProbeProgress};
+        use wireless_ath12k::reo::ProbeProgress;
         self.matches(pair)?;
         if self.off_started {
             return Err(EBUSY);
         }
         self.hold_peers(pair)?;
         if self.cache_probe.is_none() {
-            let original = pair.cache_blocks()?;
-            let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)?;
-            // Original five-second command budget. Restore gets a fresh
-            // separate budget even if the other member consumed all of it.
-            let budget = 5_000_000_000;
-            self.cache_probe = Some(KBox::new(
-                CacheProbe::new(original, now.saturating_add(budget), budget).ok_or(EBUSY)?,
-                GFP_KERNEL,
-            )?);
+            self.prepare_cache_probe(pair)?;
         }
         loop {
             self.host_held(pair)?;
@@ -413,8 +417,38 @@ impl Owner {
     }
 
     #[inline(never)]
+    fn prepare_cache_probe<P: htc::Protocol>(&mut self, pair: &Pair<'_, P>) -> Result {
+        use kernel::time::{ClockSource, Delta, Monotonic, delay};
+        use wireless_ath12k::reo::CacheProbe;
+        const BUDGET: u64 = 5_000_000_000;
+        let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)?;
+        let deadline = *self
+            .cache_prepare_deadline
+            .get_or_insert(now.saturating_add(BUDGET));
+        loop {
+            self.host_held(pair)?;
+            let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)?;
+            if now >= deadline {
+                return Err(ETIMEDOUT);
+            }
+            if pair.cache_prepare_step(deadline)? {
+                break;
+            }
+            delay::fsleep(Delta::from_millis(1));
+        }
+        let original = pair.cache_blocks()?;
+        let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)?;
+        self.cache_probe = Some(KBox::new(
+            CacheProbe::new(original, now.saturating_add(BUDGET), BUDGET).ok_or(EBUSY)?,
+            GFP_KERNEL,
+        )?);
+        Ok(())
+    }
+
+    #[inline(never)]
     fn verify_cache_restored<P: htc::Protocol>(&self, pair: &Pair<'_, P>) -> Result {
-        if let Some(probe) = self.cache_probe.as_ref() {
+        if self.cache_prepare_deadline.is_some() {
+            let probe = self.cache_probe.as_ref().ok_or(EBUSY)?;
             if probe.restored().is_none() {
                 return Err(EBUSY);
             }

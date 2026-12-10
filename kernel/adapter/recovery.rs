@@ -148,6 +148,11 @@ impl<P: htc::Protocol> JoinedMember<'_, P> {
         Ok(hif)
     }
 
+    /// Drain the original joined cache lane before taking its baseline.
+    pub(crate) fn cache_prepare_step(&self, deadline_ns: u64) -> Result<bool> {
+        self.cache_hif()?.cache_prepare_step(deadline_ns)
+    }
+
     /// Advance the original joined flush under the caller's powered
     /// epoch lock. No normal producer is reopened.
     pub(crate) fn cache_flush_step(

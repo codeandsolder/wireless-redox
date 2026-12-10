@@ -775,6 +775,8 @@ fn physical_entire_cache_flush_failure_is_correlated_not_retirement() -> Result<
         let original =
             wireless_ath12k::dp_hw::observation::ReoCacheBlock::read(boot, |_| Ok::<_, ()>(0))
                 .map_err(|_| TestError::Stage)?;
+        ring.begin_cache_prepare(1_000)?;
+        assert!(ring.cache_prepare_progress(0)?);
         ring.begin_cache_retirement(original, 1_000)?;
         assert_eq!(
             ring.advance_cache_retirement(0, original, Backend::write)
@@ -845,6 +847,8 @@ fn reversible_whole_cache_command_sequence_preserves_address_blocks() -> Result<
     let mut pending: [Option<Pending<Command>>; 3] = core::array::from_fn(|_| None);
     let source = Source::new(Geometry::new(3, 48)?, backend.clone());
     let mut ring = CommandRing::new(boot, &mut Some((source, pending.as_mut_slice())))?;
+    ring.begin_cache_prepare(100)?;
+    assert!(ring.cache_prepare_progress(0)?);
     ring.begin_cache_retirement(original, 100)?;
     assert_eq!(
         ring.advance_cache_retirement(0, original, Backend::write)

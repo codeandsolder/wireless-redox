@@ -834,6 +834,11 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
     }
 
     #[inline(never)]
+    pub(super) fn cache_prepare_step(&self, deadline_ns: u64) -> Result<bool> {
+        self.joined_cache(|command, status| command.cache_prepare_step(status, deadline_ns))
+    }
+
+    #[inline(never)]
     pub(super) fn cache_flush_step(
         &self,
         original: ReoCacheBlock,

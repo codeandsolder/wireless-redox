@@ -523,7 +523,7 @@ fn command_status_owners_require_real_fence_for_abort() -> Result<(), Error> {
 }
 
 #[test]
-fn cache_retirement_reuses_only_correlated_slot_and_keeps_all_old_owners() -> Result<(), Error> {
+fn cache_retirement_prepares_all_old_statuses_and_keeps_all_owners() -> Result<(), Error> {
     use wireless_ath12k::reo::CacheProgress;
     let identity = boot(1, 1)?;
     let backend = Backend::default();
@@ -542,14 +542,14 @@ fn cache_retirement_reuses_only_correlated_slot_and_keeps_all_old_owners() -> Re
     assert_eq!(ring.publish(), 1);
     // The next command wraps to slot zero, whose original owner is
     // still waiting for a terminal status.
-    ring.begin_cache_retirement(cache_block(identity, 0)?, 1_000)?;
+    ring.begin_cache_prepare(1_000)?;
     let advance = |ring: &mut CommandRing<_, _, _>, now| {
         ring.advance_cache_retirement(now, cache_block(identity, 0)?, Backend::cache_write)
             .map_err(|_| Error::WrongState)
     };
-    assert_eq!(advance(&mut ring, 200)?, CacheProgress::Waiting);
+    assert!(!ring.cache_prepare_progress(200)?);
     backend.0.borrow_mut().remote = 0;
-    assert_eq!(advance(&mut ring, 201)?, CacheProgress::Waiting);
+    assert!(!ring.cache_prepare_progress(201)?);
     assert_eq!(
         backend.0.borrow().retirement_writes,
         [] as [(u32, [u8; 48]); 0]
@@ -575,10 +575,20 @@ fn cache_retirement_reuses_only_correlated_slot_and_keeps_all_old_owners() -> Re
         ring.cache_retirement_status(boot(1, 2)?, status(1, Kind::UpdateQueue, 0, 0)?, 203),
         Err(Error::WrongBoot)
     );
-    assert_eq!(advance(&mut ring, 204)?, CacheProgress::Waiting);
+    assert!(!ring.cache_prepare_progress(204)?);
     ring.cache_retirement_status(identity, status(1, Kind::UpdateQueue, 0, 0)?, 205)?;
     assert!(ring.published_owner(&10));
-    assert_eq!(advance(&mut ring, 206)?, CacheProgress::Waiting);
+    assert!(!ring.cache_prepare_progress(206)?);
+    assert!(
+        ring.begin_cache_retirement(cache_block(identity, 0)?, 1_000)
+            .is_err()
+    );
+    ring.cache_retirement_status(identity, status(2, Kind::FlushCache, 0, 0)?, 207)?;
+    assert!(!ring.cache_prepare_progress(208)?);
+    ring.cache_retirement_status(identity, status(3, Kind::FlushCache, 0, 0)?, 209)?;
+    assert!(ring.cache_prepare_progress(210)?);
+    ring.begin_cache_retirement(cache_block(identity, 0)?, 1_000)?;
+    assert_eq!(advance(&mut ring, 211)?, CacheProgress::Waiting);
     {
         let wire = backend.0.borrow();
         assert_eq!(wire.retirement_writes.len(), 1);
@@ -588,17 +598,16 @@ fn cache_retirement_reuses_only_correlated_slot_and_keeps_all_old_owners() -> Re
         assert_eq!(&entry[12..20], &[0, 0, 0, 0, 0, 0x40, 0, 0]);
         assert_eq!(wire.published, [24, 0, 12]);
     }
-    // A previous queue's successful cache status cannot complete the
-    // entire-cache operation. All old owners remain until the fence.
-    ring.cache_retirement_status(identity, status(2, Kind::FlushCache, 0, 0)?, 207)?;
-    assert_eq!(advance(&mut ring, 208)?, CacheProgress::Waiting);
-    ring.cache_retirement_status(identity, status(1, Kind::FlushCache, 0, 0)?, 209)?;
+    // No original queue owner is released, despite consuming all old
+    // statuses before taking the physical baseline and publishing.
+    assert_eq!(advance(&mut ring, 212)?, CacheProgress::Waiting);
+    ring.cache_retirement_status(identity, status(1, Kind::FlushCache, 0, 0)?, 213)?;
     let CacheProgress::Complete(receipt) = advance(&mut ring, 2_000)? else {
         return Err(Error::WrongState);
     };
     assert_eq!(receipt.boot(), identity);
     assert_eq!(receipt.status().number().get(), 1);
-    assert_eq!(receipt.attempt().submitted_ns, 206);
+    assert_eq!(receipt.attempt().submitted_ns, 211);
     assert_eq!(receipt.attempt().deadline_ns, 1_000);
 
     assert_eq!(receipt.status().outcome(), Outcome::Success);
@@ -633,6 +642,8 @@ fn cache_retirement_timeout_and_failed_status_are_terminal_without_republication
         let source = Source::new(Geometry::new(3, 48)?, backend.clone());
         let mut pending: [Option<Pending<u32>>; 3] = core::array::from_fn(|_| None);
         let mut ring = CommandRing::new(identity, &mut Some((source, pending.as_mut_slice())))?;
+        ring.begin_cache_prepare(500)?;
+        assert!(ring.cache_prepare_progress(0)?);
         ring.begin_cache_retirement(cache_block(identity, 0)?, 500)?;
         let advance = ring
             .advance_cache_retirement(100, cache_block(identity, 0)?, Backend::cache_write)
@@ -684,10 +695,7 @@ fn cache_retirement_never_publishes_private_queue_descriptors_or_wrong_status() 
     let mut ring = CommandRing::new(identity, &mut Some((source, pending.as_mut_slice())))?;
     ring.stage(Kind::UpdateQueue, Some(10), 100, Backend::encode)
         .map_err(|_| Error::WrongState)?;
-    assert_eq!(
-        ring.begin_cache_retirement(cache_block(identity, 0)?, 500),
-        Err(Error::WrongState)
-    );
+    assert_eq!(ring.begin_cache_prepare(500), Err(Error::WrongState));
     assert_eq!(ring.publish(), 0);
     assert_eq!(backend.0.borrow().published, [] as [u32; 0]);
     assert_eq!(
@@ -698,6 +706,8 @@ fn cache_retirement_never_publishes_private_queue_descriptors_or_wrong_status() 
     let source = Source::new(Geometry::new(3, 48)?, backend.clone());
     let mut pending: [Option<Pending<u32>>; 3] = core::array::from_fn(|_| None);
     let mut ring = CommandRing::new(identity, &mut Some((source, pending.as_mut_slice())))?;
+    ring.begin_cache_prepare(500)?;
+    assert!(ring.cache_prepare_progress(0)?);
     ring.begin_cache_retirement(cache_block(identity, 0)?, 500)?;
     ring.advance_cache_retirement(100, cache_block(identity, 0)?, Backend::cache_write)
         .map_err(|_| Error::WrongState)?;
@@ -722,6 +732,8 @@ fn cache_retirement_private_write_failure_preserves_slot_and_original_deadline()
     let source = Source::new(Geometry::new(3, 48)?, backend.clone());
     let mut pending: [Option<Pending<u32>>; 3] = core::array::from_fn(|_| None);
     let mut ring = CommandRing::new(identity, &mut Some((source, pending.as_mut_slice())))?;
+    ring.begin_cache_prepare(500)?;
+    assert!(ring.cache_prepare_progress(0)?);
     ring.begin_cache_retirement(cache_block(identity, 0)?, 500)?;
     backend.0.borrow_mut().fail_cache_write = true;
     assert!(matches!(
@@ -764,7 +776,9 @@ impl ProbeRadio {
         let backend = Backend::default();
         let source = Source::new(Geometry::new(3, 48)?, backend.clone());
         let pending = (0..3).map(|_| None).collect::<Vec<_>>();
-        let ring = CommandRing::new(identity, &mut Some((source, pending)))?;
+        let mut ring = CommandRing::new(identity, &mut Some((source, pending)))?;
+        ring.begin_cache_prepare(100)?;
+        assert!(ring.cache_prepare_progress(0)?);
         Ok(Self {
             identity,
             ring,
@@ -995,5 +1009,33 @@ fn successful_pair_requires_both_exact_original_restorations() -> Result<(), Err
         probe_step(&mut probe, &radios, 1000),
         ProbeProgress::Restored(receipts)
     );
+    Ok(())
+}
+
+#[test]
+fn cache_prepare_timeout_retains_original_owners_and_never_takes_a_baseline() -> Result<(), Error> {
+    let identity = boot(1, 1)?;
+    let backend = Backend::default();
+    let source = Source::new(Geometry::new(3, 48)?, backend.clone());
+    let mut pending: [Option<Pending<u32>>; 3] = core::array::from_fn(|_| None);
+    let mut ring = CommandRing::new(identity, &mut Some((source, pending.as_mut_slice())))?;
+    ring.stage(Kind::FlushCache, Some(99), 1, Backend::encode)
+        .map_err(|_| Error::WrongState)?;
+    assert_eq!(ring.publish(), 1);
+    ring.begin_cache_prepare(100)?;
+    backend.0.borrow_mut().remote = 12;
+    assert!(!ring.cache_prepare_progress(99)?);
+    ring.begin_cache_prepare(1000)?;
+    assert_eq!(
+        ring.cache_prepare_progress(100),
+        Err(Error::RetirementTimeout)
+    );
+    assert_eq!(
+        ring.begin_cache_retirement(cache_block(identity, 0)?, 1000),
+        Err(Error::RetirementTimeout)
+    );
+    assert!(ring.published_owner(&99));
+    assert!(backend.0.borrow().retirement_writes.is_empty());
+    assert_eq!(ring.publish(), 0);
     Ok(())
 }

@@ -1686,6 +1686,11 @@ impl<P: htc::Protocol> Owner<P> {
     }
 
     #[inline(never)]
+    pub(crate) fn cache_prepare_step(&self, deadline_ns: u64) -> Result<bool> {
+        self.joined_cache_radio()?.cache_prepare_step(deadline_ns)
+    }
+
+    #[inline(never)]
     pub(crate) fn cache_flush_step(
         &self,
         original: dp_hw::observation::ReoCacheBlock,
