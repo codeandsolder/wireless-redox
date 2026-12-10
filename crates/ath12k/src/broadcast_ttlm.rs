@@ -635,6 +635,32 @@ pub enum Observation {
     },
 }
 
+impl Observation {
+    /// Decode the original WMI timer event, attaching independently qualified
+    /// expiry evidence only to the status that lacks a firmware TSF.
+    ///
+    /// # Errors
+    /// Malformed event, absent expiry attribution, or an attribution on a
+    /// switch report. This does not infer a deadline from arrival time.
+    pub fn decode(message: Message<'_>, expiry: Option<BssTime>) -> Result<Self, Error> {
+        let report = Report::parse(message)?;
+        match (report.status, expiry) {
+            (Status::Expired, Some(deadline)) => Ok(Self::Expiry { report, deadline }),
+            (Status::SwitchTime | Status::Switched, None) => Ok(Self::Switch(report)),
+            _ => Err(Error::Evidence),
+        }
+    }
+}
+
+// The wire event can identify only an original VIF and raw switch token.
+// The full topology/clock proof is validated at reservation; keep its
+// authoritative shared revision and the compact immutable ingress keys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct EventRoute {
+    vif: VifTarget,
+    switch_token: Option<u32>,
+}
+
 // Observed progress on one original route.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum SwitchProgress {
@@ -778,7 +804,7 @@ pub struct Prepared {
 pub struct Slot {
     // Fixed-capacity storage avoids borrowing caller-owned topology across
     // asynchronous transport publication and timer ingress.
-    routes: [Option<Binding>; MAX_LINKS],
+    routes: [Option<EventRoute>; MAX_LINKS],
     pending: Option<Pending>,
     current: Option<Advertisement>,
     active: Option<Ticket>,
@@ -788,7 +814,8 @@ pub struct Slot {
 impl Slot {
     /// Reserve and encode before command publication, without changing TTLM.
     /// # Errors
-    /// Busy slot, invalid advertisement, ambiguous timer order or short output.
+    /// Busy slot, exhausted identity space, invalid advertisement, ambiguous
+    /// timer order or short output.
     pub fn begin(
         &mut self,
         authority: &Authority,
@@ -814,7 +841,10 @@ impl Slot {
         let size = encode_snapshot(request, &after, out)?;
         self.routes.fill(None);
         for (destination, source) in self.routes.iter_mut().zip(request.bindings) {
-            *destination = Some(*source);
+            *destination = Some(EventRoute {
+                vif: source.vif,
+                switch_token: source.switch_token,
+            });
         }
         let pending = Pending {
             beacon: request.beacon,
@@ -882,13 +912,18 @@ impl Slot {
     }
 
     /// Consume an original-route timer event. Events do not advance shared time.
+    ///
+    /// Pass the exact VIF incarnation resolved at original serialized ingress,
+    /// not a reconstructed topology binding or a deferred numeric VDEV lookup.
+    /// The switch token comes from the immutable reservation, never the caller's
+    /// current view of the topology.
     /// # Errors
     /// Stale route/revision, wrong token, unexpected phase or duplicate event.
     pub fn observe(
         &mut self,
         ticket: Ticket,
         authority: &Authority,
-        ingress: Binding,
+        ingress: VifTarget,
         observation: Observation,
     ) -> Result<(), Error> {
         self.require(ticket)?;
@@ -901,12 +936,17 @@ impl Slot {
         };
         let pending = self.pending.as_mut().ok_or(Error::State)?;
         pending.check(authority, self.current.as_ref().ok_or(Error::State)?)?;
-        let index = self
+        let (index, route) = self
             .routes
             .iter()
-            .position(|route| *route == Some(ingress))
+            .enumerate()
+            .find_map(|(index, route)| {
+                route
+                    .filter(|route| route.vif == ingress)
+                    .map(|route| (index, route))
+            })
             .ok_or(Error::Identity)?;
-        if u32::from(report.vdev) != ingress.vif.vdev {
+        if u32::from(report.vdev) != ingress.vdev {
             return Err(Error::Identity);
         }
         let old_expected = pending.current_expiry_expected()?;
@@ -914,7 +954,7 @@ impl Slot {
         let e = &mut pending.evidence[index];
         match report.status {
             Status::SwitchTime | Status::Switched => {
-                if future.is_none() || ingress.switch_token != Some(report.switch_tsf) {
+                if future.is_none() || route.switch_token != Some(report.switch_tsf) {
                     return Err(Error::Evidence);
                 }
                 if report.status == Status::SwitchTime && e.switch == SwitchProgress::Waiting {

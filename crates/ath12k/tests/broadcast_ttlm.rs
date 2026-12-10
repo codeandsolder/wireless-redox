@@ -357,7 +357,7 @@ fn timed_switch_and_expiry_require_all_original_routes_and_clock_proof() -> Test
     let ticket = check(slot.begin(&a, request(&routes, &elements), &mut out))?.ticket;
     let observed = report(routes[0], Status::SwitchTime);
     assert_eq!(
-        slot.observe(ticket, &a, routes[0], observed),
+        slot.observe(ticket, &a, routes[0].vif, observed),
         Err(Error::State)
     );
     let revision = check(slot.published(ticket, &mut a))?;
@@ -375,28 +375,48 @@ fn timed_switch_and_expiry_require_all_original_routes_and_clock_proof() -> Test
     let mut stale = routes[0];
     stale.vif.radio.boot.generation = nz(9);
     assert_eq!(
-        slot.observe(ticket, &a, stale, observed),
+        slot.observe(ticket, &a, stale.vif, observed),
         Err(Error::Identity)
     );
     assert_eq!(
-        slot.observe(ticket, &a, routes[1], observed),
+        slot.observe(ticket, &a, routes[1].vif, observed),
         Err(Error::Evidence)
     );
     assert_eq!(
-        slot.observe(ticket, &a, routes[0], report(routes[0], Status::Switched)),
+        slot.observe(
+            ticket,
+            &a,
+            routes[0].vif,
+            report(routes[0], Status::Switched)
+        ),
         Err(Error::State)
     );
-    check(slot.observe(ticket, &a, routes[0], observed))?;
+    check(slot.observe(ticket, &a, routes[0].vif, observed))?;
     assert_eq!(
-        slot.observe(ticket, &a, routes[0], observed),
+        slot.observe(ticket, &a, routes[0].vif, observed),
         Err(Error::State)
     );
-    check(slot.observe(ticket, &a, routes[0], report(routes[0], Status::Switched)))?;
+    check(slot.observe(
+        ticket,
+        &a,
+        routes[0].vif,
+        report(routes[0], Status::Switched),
+    ))?;
     let due = [TimeWindow::exact(time(routes[0], 110))];
     assert_eq!(slot.advance(ticket, &mut a, &due), Err(Error::Evidence));
     assert_eq!(a.advertisement(), before);
-    check(slot.observe(ticket, &a, routes[1], report(routes[1], Status::SwitchTime)))?;
-    check(slot.observe(ticket, &a, routes[1], report(routes[1], Status::Switched)))?;
+    check(slot.observe(
+        ticket,
+        &a,
+        routes[1].vif,
+        report(routes[1], Status::SwitchTime),
+    ))?;
+    check(slot.observe(
+        ticket,
+        &a,
+        routes[1].vif,
+        report(routes[1], Status::Switched),
+    ))?;
     // Even complete firmware reports cannot make the shared deadline occur early.
     let early = [TimeWindow::exact(time(routes[0], 109))];
     assert_eq!(check(slot.advance(ticket, &mut a, &early))?, revision);
@@ -413,11 +433,11 @@ fn timed_switch_and_expiry_require_all_original_routes_and_clock_proof() -> Test
     assert!(!slot.timers_complete(ticket, &a));
 
     let late = [TimeWindow::exact(time(routes[0], 113))];
-    check(slot.observe(ticket, &a, routes[1], expired(time(routes[0], 113))))?;
+    check(slot.observe(ticket, &a, routes[1].vif, expired(time(routes[0], 113))))?;
     let switched = a.advertisement();
     assert_eq!(slot.advance(ticket, &mut a, &late), Err(Error::Evidence));
     assert_eq!(a.advertisement(), switched);
-    check(slot.observe(ticket, &a, routes[0], expired(time(routes[0], 113))))?;
+    check(slot.observe(ticket, &a, routes[0].vif, expired(time(routes[0], 113))))?;
     check(slot.advance(ticket, &mut a, &late))?;
     assert_eq!(
         a.advertisement().current.mask(Direction::Both, 0),
@@ -425,7 +445,7 @@ fn timed_switch_and_expiry_require_all_original_routes_and_clock_proof() -> Test
     );
     assert!(slot.timers_complete(ticket, &a));
     assert_eq!(
-        slot.observe(ticket, &a, routes[0], expired(time(routes[0], 113))),
+        slot.observe(ticket, &a, routes[0].vif, expired(time(routes[0], 113))),
         Err(Error::State)
     );
     Ok(())
@@ -443,15 +463,15 @@ fn delayed_sample_crossing_two_deadlines_cannot_skip_expiry_evidence() -> Test {
     check(slot.published(ticket, &mut a))?;
     let before = a.advertisement();
     for route in routes {
-        check(slot.observe(ticket, &a, route, report(route, Status::SwitchTime)))?;
+        check(slot.observe(ticket, &a, route.vif, report(route, Status::SwitchTime)))?;
         assert_eq!(
-            slot.observe(ticket, &a, route, report(route, Status::Switched)),
+            slot.observe(ticket, &a, route.vif, report(route, Status::Switched)),
             Err(Error::State)
         );
-        check(slot.observe(ticket, &a, route, expired(time(routes[0], 105))))?;
-        check(slot.observe(ticket, &a, route, report(route, Status::Switched)))?;
+        check(slot.observe(ticket, &a, route.vif, expired(time(routes[0], 105))))?;
+        check(slot.observe(ticket, &a, route.vif, report(route, Status::Switched)))?;
         assert_eq!(
-            slot.observe(ticket, &a, route, expired(time(routes[0], 105))),
+            slot.observe(ticket, &a, route.vif, expired(time(routes[0], 105))),
             Err(Error::State)
         );
     }
@@ -459,7 +479,7 @@ fn delayed_sample_crossing_two_deadlines_cannot_skip_expiry_evidence() -> Test {
     assert_eq!(slot.advance(ticket, &mut a, &late), Err(Error::Evidence));
     assert_eq!(a.advertisement(), before);
     for route in routes {
-        check(slot.observe(ticket, &a, route, expired(time(routes[0], 113))))?;
+        check(slot.observe(ticket, &a, route.vif, expired(time(routes[0], 113))))?;
     }
     check(slot.advance(ticket, &mut a, &late))?;
     assert!(slot.timers_complete(ticket, &a));
@@ -597,7 +617,7 @@ fn current_only_duration_and_current_expiry_before_switch() -> Test {
     let due = [TimeWindow::exact(time(routes[0], 105))];
     assert_eq!(slot.advance(ticket, &mut a, &due), Err(Error::Evidence));
     for route in routes {
-        check(slot.observe(ticket, &a, route, expired(time(routes[0], 105))))?;
+        check(slot.observe(ticket, &a, route.vif, expired(time(routes[0], 105))))?;
     }
     check(slot.advance(ticket, &mut a, &due))?;
     assert!(slot.timers_complete(ticket, &a));
@@ -615,7 +635,7 @@ fn current_only_duration_and_current_expiry_before_switch() -> Test {
     let ticket = check(slot.begin(&a, request(&routes, &elements), &mut [0; MAX_BYTES]))?.ticket;
     check(slot.published(ticket, &mut a))?;
     for route in routes {
-        check(slot.observe(ticket, &a, route, expired(time(routes[0], 105))))?;
+        check(slot.observe(ticket, &a, route.vif, expired(time(routes[0], 105))))?;
     }
     check(slot.advance(ticket, &mut a, &due))?;
     assert_eq!(
@@ -624,8 +644,8 @@ fn current_only_duration_and_current_expiry_before_switch() -> Test {
     );
     assert!(a.advertisement().planned.is_some());
     for route in routes {
-        check(slot.observe(ticket, &a, route, report(route, Status::SwitchTime)))?;
-        check(slot.observe(ticket, &a, route, report(route, Status::Switched)))?;
+        check(slot.observe(ticket, &a, route.vif, report(route, Status::SwitchTime)))?;
+        check(slot.observe(ticket, &a, route.vif, report(route, Status::Switched)))?;
     }
     check(slot.advance(ticket, &mut a, &[TimeWindow::exact(time(routes[0], 110))]))?;
     assert!(slot.timers_complete(ticket, &a));
@@ -785,15 +805,20 @@ fn pending_publication_owns_original_topology_and_both_elements() -> Test {
         slot.observe(
             ticket,
             &a,
-            replacement,
+            replacement.vif,
             report(replacement, Status::SwitchTime)
         ),
         Err(Error::Identity)
     );
     for route in original_routes {
-        check(slot.observe(ticket, &a, route, report(route, Status::SwitchTime)))?;
-        check(slot.observe(ticket, &a, route, expired(time(original_routes[0], 105))))?;
-        check(slot.observe(ticket, &a, route, report(route, Status::Switched)))?;
+        check(slot.observe(ticket, &a, route.vif, report(route, Status::SwitchTime)))?;
+        check(slot.observe(
+            ticket,
+            &a,
+            route.vif,
+            expired(time(original_routes[0], 105)),
+        ))?;
+        check(slot.observe(ticket, &a, route.vif, report(route, Status::Switched)))?;
     }
     check(slot.advance(
         ticket,
@@ -805,7 +830,12 @@ fn pending_publication_owns_original_topology_and_both_elements() -> Test {
         Some(SECOND)
     );
     for route in original_routes {
-        check(slot.observe(ticket, &a, route, expired(time(original_routes[0], 113))))?;
+        check(slot.observe(
+            ticket,
+            &a,
+            route.vif,
+            expired(time(original_routes[0], 113)),
+        ))?;
     }
     check(slot.advance(
         ticket,
@@ -844,11 +874,11 @@ fn old_callbacks_cannot_publish_or_retire_a_reused_slot() -> Test {
     let due = [TimeWindow::exact(time(routes[0], 110))];
     for route in routes {
         assert_eq!(
-            slot.observe(first, &a, route, report(route, Status::SwitchTime)),
+            slot.observe(first, &a, route.vif, report(route, Status::SwitchTime)),
             Err(Error::Identity)
         );
-        check(slot.observe(second, &a, route, report(route, Status::SwitchTime)))?;
-        check(slot.observe(second, &a, route, report(route, Status::Switched)))?;
+        check(slot.observe(second, &a, route.vif, report(route, Status::SwitchTime)))?;
+        check(slot.observe(second, &a, route.vif, report(route, Status::Switched)))?;
     }
     assert_eq!(slot.advance(first, &mut a, &due), Err(Error::Identity));
     assert_eq!(a.advertisement(), published);
@@ -856,5 +886,73 @@ fn old_callbacks_cannot_publish_or_retire_a_reused_slot() -> Test {
     assert!(!slot.timers_complete(first, &a));
     assert!(slot.timers_complete(second, &a));
     check(slot.ingress_fenced(second))?;
+    Ok(())
+}
+
+#[test]
+fn raw_timer_ingress_uses_original_vif_and_explicit_expiry_attribution() -> Test {
+    let (mut a, routes) = fixture(true)?;
+    let elements = [full(Direction::Both, SECOND, Some(110), Some(3))?];
+    let mut slot = Slot::default();
+    let ticket = check(slot.begin(&a, request(&routes, &elements), &mut [0; MAX_BYTES]))?.ticket;
+    check(slot.published(ticket, &mut a))?;
+    let mut raw = [
+        5, 0x80, 4, 0, 12, 0, 0x73, 4, 7, 0, 0, 0, 0, 0, 0, 0, 0x71, 0x56, 0x34, 0x12,
+    ];
+    let expiry = time(routes[0], 113);
+    assert_eq!(
+        Observation::decode(check(Message::parse(&raw))?, Some(expiry)),
+        Err(Error::Evidence)
+    );
+    let first = check(Observation::decode(check(Message::parse(&raw))?, None))?;
+    // Both firmware instances use numeric VDEV 7. Their raw TSFs differ.
+    assert_eq!(
+        slot.observe(ticket, &a, routes[1].vif, first),
+        Err(Error::Evidence)
+    );
+    let mut stale = routes[0].vif;
+    stale.incarnation = nz(999);
+    assert_eq!(slot.observe(ticket, &a, stale, first), Err(Error::Identity));
+    check(slot.observe(ticket, &a, routes[0].vif, first))?;
+    raw[12] = 1;
+    check(slot.observe(
+        ticket,
+        &a,
+        routes[0].vif,
+        check(Observation::decode(check(Message::parse(&raw))?, None))?,
+    ))?;
+    raw[12] = 0;
+    raw[16] = 0x74;
+    check(slot.observe(
+        ticket,
+        &a,
+        routes[1].vif,
+        check(Observation::decode(check(Message::parse(&raw))?, None))?,
+    ))?;
+    raw[12] = 1;
+    check(slot.observe(
+        ticket,
+        &a,
+        routes[1].vif,
+        check(Observation::decode(check(Message::parse(&raw))?, None))?,
+    ))?;
+    check(slot.advance(ticket, &mut a, &[TimeWindow::exact(time(routes[0], 110))]))?;
+    raw[12] = 2;
+    raw[16..].fill(0);
+    assert_eq!(
+        Observation::decode(check(Message::parse(&raw))?, None),
+        Err(Error::Evidence)
+    );
+    let due = [TimeWindow::exact(expiry)];
+    assert_eq!(slot.advance(ticket, &mut a, &due), Err(Error::Evidence));
+    let observed = check(Observation::decode(
+        check(Message::parse(&raw))?,
+        Some(expiry),
+    ))?;
+    check(slot.observe(ticket, &a, routes[0].vif, observed))?;
+    assert_eq!(slot.advance(ticket, &mut a, &due), Err(Error::Evidence));
+    check(slot.observe(ticket, &a, routes[1].vif, observed))?;
+    check(slot.advance(ticket, &mut a, &due))?;
+    assert!(slot.timers_complete(ticket, &a));
     Ok(())
 }
