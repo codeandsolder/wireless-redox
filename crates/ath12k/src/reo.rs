@@ -15,7 +15,7 @@ use crate::srng::{self, Slot, Source, SourceIo};
 use crate::transport::BootIdentity;
 
 mod retirement;
-pub use retirement::{CacheFlush, CacheProgress};
+pub use retirement::{CacheAdvanceError, CacheFlush, CacheProgress};
 
 /// Command family used to correlate the expected status descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

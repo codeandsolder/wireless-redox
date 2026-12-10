@@ -49,6 +49,15 @@ pub enum CacheProgress {
     Complete(CacheFlush),
 }
 
+/// Failure before or during publication of the final cache command.
+#[derive(Debug)]
+pub enum CacheAdvanceError<E> {
+    /// Original command namespace, deadline or ring cursor failure.
+    State(Error),
+    /// Encoding or writing the original private descriptor failed.
+    Descriptor(DescriptorError<E>),
+}
+
 #[derive(Debug)]
 pub(super) enum State {
     Live,
@@ -84,7 +93,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
     ///
     /// # Errors
     /// Returns the supplied error, or the original terminal fault.
-    pub fn fault_cache_retirement(&mut self, error: Error) -> Result<(), Error> {
+    pub const fn fault_cache_retirement(&mut self, error: Error) -> Result<(), Error> {
         if let State::Faulted(original) = self.retirement {
             return Err(original);
         }
@@ -129,31 +138,30 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
         &mut self,
         now: u64,
         write: impl FnOnce(&mut B, Slot, &[u8; reo_wire::COMMAND_BYTES]) -> Result<(), E>,
-    ) -> Result<CacheProgress, DescriptorError<E>> {
+    ) -> Result<CacheProgress, CacheAdvanceError<E>> {
         self.check_cache_deadline(now)
-            .map_err(|error| DescriptorError::Wire(error.into()))?;
+            .map_err(CacheAdvanceError::State)?;
         let deadline = match self.retirement {
             State::Complete(receipt) => return Ok(CacheProgress::Complete(receipt)),
             State::Published { .. } => return Ok(CacheProgress::Waiting),
             State::Closing { deadline } => deadline,
-            _ => return Err(DescriptorError::Wire(Error::WrongState.into())),
+            _ => return Err(CacheAdvanceError::State(Error::WrongState)),
         };
-        self.refresh()
-            .map_err(|error| DescriptorError::Wire(error.into()))?;
+        self.refresh().map_err(CacheAdvanceError::State)?;
         if self.source.outstanding() != 0 {
             return Ok(CacheProgress::Waiting);
         }
         let slot = self
             .source
             .next_slot()
-            .ok_or(DescriptorError::Wire(Error::RingFull.into()))?;
+            .ok_or(CacheAdvanceError::State(Error::RingFull))?;
         let index = usize::try_from(slot.index())
-            .map_err(|_| DescriptorError::Wire(Error::InvalidTable.into()))?;
+            .map_err(|_| CacheAdvanceError::State(Error::InvalidTable))?;
         let pending = self
             .pending
             .as_ref()
             .get(index)
-            .ok_or(DescriptorError::Wire(Error::InvalidTable.into()))?;
+            .ok_or(CacheAdvanceError::State(Error::InvalidTable))?;
         if pending
             .as_ref()
             .is_some_and(|entry| !entry.retirement_observed)
@@ -163,18 +171,18 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
         let number = u16::try_from(slot.index() + 1)
             .ok()
             .and_then(NonZeroU16::new)
-            .ok_or(DescriptorError::Wire(Error::InvalidTable.into()))?;
+            .ok_or(CacheAdvanceError::State(Error::InvalidTable))?;
         let encoded = reo_wire::Command::FlushEntireCache
             .encode(CommandHeader {
                 number,
                 status_required: true,
             })
-            .map_err(DescriptorError::Wire)?;
-        if !self
-            .source
-            .stage(|io, slot| write(io, slot, &encoded).map_err(DescriptorError::Write))?
-        {
-            return Err(DescriptorError::Wire(Error::RingFull.into()));
+            .map_err(|error| CacheAdvanceError::Descriptor(DescriptorError::Wire(error)))?;
+        if !self.source.stage(|io, slot| {
+            write(io, slot, &encoded)
+                .map_err(|error| CacheAdvanceError::Descriptor(DescriptorError::Write(error)))
+        })? {
+            return Err(CacheAdvanceError::State(Error::RingFull));
         }
         // Record the exact status owner before making the descriptor visible.
         self.retirement = State::Published { number, deadline };

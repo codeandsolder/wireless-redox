@@ -438,8 +438,11 @@ impl Command {
         status.poll_cache(boot, ring)?;
         ring.advance_cache_retirement(cache_now(), |io, slot, bytes| io.write(slot, 0, bytes))
             .map_err(|reason| match reason {
-                reo::DescriptorError::Wire(reo_wire::Error::Status(error)) => cache_error(error),
-                reo::DescriptorError::Write(_) | reo::DescriptorError::Wire(_) => EIO,
+                reo::CacheAdvanceError::State(error) => cache_error(error),
+                reo::CacheAdvanceError::Descriptor(error) => {
+                    pr_warn!("Wave7 REO cache command descriptor failed: {:?}\n", error);
+                    EIO
+                }
             })
     }
 

@@ -590,10 +590,7 @@ fn cache_retirement_reuses_only_correlated_slot_and_keeps_all_old_owners() -> Re
 #[test]
 fn cache_retirement_timeout_and_failed_status_are_terminal_without_republication()
 -> Result<(), Error> {
-    use wireless_ath12k::{
-        reo::{CacheProgress, DescriptorError},
-        reo_wire,
-    };
+    use wireless_ath12k::reo::{CacheAdvanceError, CacheProgress};
     let identity = boot(1, 1)?;
     for (result, expected) in [
         (None, Error::RetirementTimeout),
@@ -620,7 +617,7 @@ fn cache_retirement_timeout_and_failed_status_are_terminal_without_republication
         assert_eq!(ring.begin_cache_retirement(100_000), Err(expected));
         assert!(
             matches!(ring.advance_cache_retirement(501, Backend::cache_write),
-            Err(DescriptorError::Wire(reo_wire::Error::Status(error))) if error == expected)
+            Err(CacheAdvanceError::State(error)) if error == expected)
         );
         assert_eq!(
             ring.cache_retirement_status(identity, status(1, Kind::FlushCache, 0, 0)?, 501),
