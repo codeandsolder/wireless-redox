@@ -2667,17 +2667,21 @@ sessions (11 dense, three explicitly sparse). 88 AX200 feedback
 matches in clean native captures, 55 joined to unambiguous native
 pairs. Immediate-ACK controls and failed warmup remain separate.
 
-Reproduce delivery comparison using the repository script and
-the existing original lab decoder (no duplicate RX parser):
+Reproduce delivery comparison using the native Rust capture analyzer
+and original RXD/FTM decoders (no duplicate RX parser):
 
 ```sh
 lab=/home/jan/analysis/mt7925-ftm-20261207
-uv run --no-project python scripts/physical-wireless/ftm-lab/analyze-delivery.py \
-  --decoder "$lab/timing-handoff/fine-correction/qualify-native-burst.py" \
+cargo run --locked --offline -p wireless-mt7925 --example ftm_delivery -- \
+  08:5b:d6:35:2e:2e 28:2e:89:bb:b9:8a \
   "$lab"/hostapd-preparation/ap-test-{1gVOm9,ng8BrL,uOxFfo,cy5stl}
 ```
 
-Script SHA256 25e543461bc740fa725b99c080436b3a0ea33ffa6aa3f86e14d65aa94a5c0677.
+Use the managed Rust compiler wrapper and pinned toolchain. Output is
+tab-separated inventory, exact ACK events, source digests and integral
+nanosecond timing statistics (median multiplied by two, mean as sum/count).
+Only captures ending in a successful `validated` marker qualify.
+Historical script SHA256 25e543461bc740fa725b99c080436b3a0ea33ffa6aa3f86e14d65aa94a5c0677.
 cy5stl capture SHA256:
  delivery-summary.json 3a7a5e550da5b1d8d0d1ec293f6cbaad6449247fba422568e1cac4eae8d4ebc1
  qualification-summary.json 754a95a11ae44830392c769c4dd7fa661df75776c8b87f0d6b764b7829f92d75
@@ -2708,7 +2712,7 @@ frame/TMR-delivery-to-snapshot-start 415.696 us and mean
 snapshot-end-to-engine-start 82.564 us. Join each receipt to
 the last prior bracketed d001 snapshot of its exact eight PHY
 words and independent three ancillary reads. The enhanced
-`analyze-delivery.py` reproduces these admission phase spans.
+`ftm_delivery` reproduces these admission phase spans.
 
 The selectable mode-7 lean path retains the state before/after,
 workspace selector, table bias/gate, both complete PHY reads,
@@ -2823,7 +2827,8 @@ Lean/replay/event/terminal patch SHA256:
  142a3c8ece8dbb74c1cbb110a42fe0d29d606341b53dc0dd77a9468b099c1e44
  570e57c66fc706b9a4f982ca87b17548c33fb2265c7d324b164a2042c5c75de0
  af46208996f36a4b4e5fb1f6ffd2c6ce2c4bce91509a6044fa33dc317acc6f04
-analyze-delivery.py SHA256
+Historical analyzer SHA256 (archived external lab copy at
+ timing-handoff/delivery-replay-20261210/historical-analyze-delivery.py)
  497cb53c3c9a736735cc36ddd88006909e4a5e42e50da69cdacc70d3fbfaaba7.
 Pge0WS original RXD/snapshot/RX JSON/retire events/receipts/trace:
  e9d09e07ad430ecec1ee68e2feb9869eb971df43e1577e7063b2b6de90691360
@@ -2934,3 +2939,36 @@ a still-owned latch to improve coverage is not an optimization.
 Future production qualification should measure the actual
 serialized MMIO backend and its bounded execution cost, with
 no diagnostic global CPU exclusion.
+
+### Repository-native delivery replay
+
+Serial validator job 000000223 merged the source cleanly but
+rejected the tracked Python analyzer under the repository
+Python policy. Replace it with the dependency-free Rust
+`crates/mt7925/examples/ftm_delivery.rs` executable, using the
+native MAC RX and FTM/TMR decoders and explicit expected
+responder/initiator addresses. It verifies exact input bytes,
+receipt and vector inventories, coherent PHY/ancillary reads,
+ACK sequence and retirement owner/window; output is exact
+integer TSV (see invocation above). Source SHA256
+ d84b53e149378194f99b41964e764681b5a1a58ef2850d096c79a5272262eef2.
+The managed pinned compiler, three analyzer tests and strict
+Clippy passed; the repository Python gate reports no tracked
+Python files. Historical original lab decoder/oracle is kept
+outside the repository for reproducible independent evidence.
+
+Replay Pge0WS, f1svtQ, yWs8F0, hofE2D, 1gVOm9, uOxFfo,
+cy5stl and immediate-ACK control ng8BrL. Compare to the
+original independent per-capture delivery-summary.json files:
+all 217 action identities, 139 native receipt timings,
+108 ACK events, 36 original input file hashes, 40 timing
+statistic groups exactly agree (all counts, extrema, medians
+and means). Both native and immediate-ACK delivery counts
+unchanged. Negative physical captures XlO5Of and TvglqQ
+reject absent final route restoration; z28K5W rejects
+receipt/TMR/ACK inventory mismatch; wrong responder rejects
+foreign receipt. No failed capture emits validated. Actual
+TSV evidence retained on Asus at
+`timing-handoff/delivery-replay-20261210/replay.tsv` SHA256
+ 58d652d032ff35cc43e8b6bba65951e26767437b09b9895fa20f860daa030772.
+No estimator or hardware semantics changed in this policy fix.
