@@ -26,6 +26,10 @@ const BOOT: BootIdentity = BootIdentity {
     device: NonZeroU64::MIN,
     generation: NonZeroU64::MIN,
 };
+const EDMA: BootIdentity = BootIdentity {
+    device: NonZeroU64::MAX,
+    generation: NonZeroU64::MIN,
+};
 const OLD: BootIdentity = BootIdentity {
     generation: NonZeroU64::MAX,
     ..BOOT
@@ -360,6 +364,7 @@ struct Trace {
     shortage: bool,
     refill_limit: usize,
     terminals: VecDeque<Terminal>,
+    rx_completions: VecDeque<[u8; 16]>,
     drained: bool,
     fenced: bool,
 }
@@ -376,6 +381,7 @@ impl Default for Trace {
             shortage: false,
             refill_limit: usize::MAX,
             terminals: VecDeque::new(),
+            rx_completions: VecDeque::new(),
             drained: false,
             fenced: false,
         }
@@ -407,6 +413,9 @@ impl Backend for Fake {
     type Error = Fault;
     fn boot(&self) -> BootIdentity {
         BOOT
+    }
+    fn edma_boot(&self) -> BootIdentity {
+        EDMA
     }
     fn rings(&self) -> Rings {
         self.rings
@@ -457,6 +466,10 @@ impl Backend for Fake {
     fn next_terminal(&mut self) -> Result<Option<Terminal>, Fault> {
         self.act(Step::Poll, Fault::Poll)?;
         Ok(self.trace.borrow_mut().terminals.pop_front())
+    }
+    fn next_rx_completion(&mut self) -> Result<Option<[u8; 16]>, Fault> {
+        self.act(Step::Poll, Fault::Poll)?;
+        Ok(self.trace.borrow_mut().rx_completions.pop_front())
     }
     fn stop(&mut self) -> Result<(), Fault> {
         self.act(Step::Stop, Fault::Stop)
@@ -827,7 +840,7 @@ fn global_prefill_precedes_start_and_publishes_one_exact_batch() -> Result<(), S
         .push_back(terminal(entries[0], false)?);
     let complete = check(owner.poll_tx())?.ok_or("completion")?;
     let mut receipt = Some(complete.finish(|packet| assert_eq!(packet.owner.owner, "first")));
-    check(owner.finish_tx(&mut receipt))?;
+    check(owner.finish_packet(&mut receipt))?;
     assert!(check(owner.poll_tx())?.is_none());
     check(owner.stop())?;
     assert_eq!(
@@ -996,7 +1009,7 @@ fn restart_drains_unused_prefill_without_recreating_cookie_epoch() -> Result<(),
         .push_back(terminal(second, false)?);
     let complete = check(next.poll_tx())?.ok_or("completion")?;
     let mut receipt = Some(complete.finish(|packet| assert_eq!(packet.owner.owner, "next")));
-    check(next.finish_tx(&mut receipt))?;
+    check(next.finish_packet(&mut receipt))?;
     check(next.stop())?;
     assert!(check(next.poll_fence())?);
     drop(check(Owner::retire(&mut Some(next)))?);
@@ -1041,9 +1054,9 @@ fn reset_drain_joins_unclaimed_packets_without_discarding_deferred_cleanup() -> 
     assert!(!trace.borrow().events.contains(&Step::ReleaseAll));
     let mut receipt = Some(complete.finish(|packet| assert_eq!(packet.owner.owner, "completed")));
     let (mut foreign, _) = fixture(NonZeroU64::MIN.saturating_add(1))?;
-    assert_eq!(foreign.finish_tx(&mut receipt), Err(Error::Identity));
+    assert_eq!(foreign.finish_packet(&mut receipt), Err(Error::Identity));
     assert!(receipt.is_some());
-    check(owner.as_mut().ok_or("owner")?.finish_tx(&mut receipt))?;
+    check(owner.as_mut().ok_or("owner")?.finish_packet(&mut receipt))?;
     assert!(receipt.is_none());
     trace.borrow_mut().fault = Some(Fault::ReleaseAll);
     assert_eq!(
@@ -1093,5 +1106,254 @@ fn stop_before_registration_requires_no_backend_fence_or_release() -> Result<(),
     check(owner.stop())?;
     drop(owner);
     assert_eq!(trace.borrow().events, [Step::Drop]);
+    Ok(())
+}
+
+#[path = "support/routing.rs"]
+mod routing_fixture;
+
+type RxPool =
+    wireless_ath12k::rx_owner::Pool<Packet, Vec<wireless_ath12k::rx_owner::OwnerSlot<Packet>>>;
+type RxGroup = wireless_ath12k::rx_route::Group<Directory<[ConversionPage; 1]>>;
+
+const PARTNER: BootIdentity = BootIdentity {
+    device: NonZeroU64::MIN.saturating_add(1),
+    generation: NonZeroU64::MIN,
+};
+
+fn rx_group(local: BootIdentity, partner_base: u64) -> Result<RxGroup, String> {
+    use wireless_ath12k::rx_route::Device;
+    let stride = NonZeroU32::new(8).ok_or("stride")?;
+    let a = check(ConversionPage::new(
+        20,
+        NonZeroU64::new(0x10000).ok_or("base")?,
+        stride,
+    ))?;
+    let b = check(ConversionPage::new(
+        21,
+        NonZeroU64::new(partner_base).ok_or("base")?,
+        stride,
+    ))?;
+    check(routing_fixture::group(
+        [
+            Device {
+                id: 0,
+                directory: check(Directory::new(local, [a]))?,
+            },
+            Device {
+                id: 1,
+                directory: check(Directory::new(PARTNER, [b]))?,
+            },
+        ],
+        [None; wireless_ath12k::rx_route::LINKS],
+    ))
+}
+
+fn rx_pool(boot: BootIdentity, page: u16) -> Result<RxPool, String> {
+    use wireless_ath12k::{
+        release_layout::WAVE7,
+        rx_owner::{OwnerSlot, Pool},
+    };
+    check(Pool::new(
+        boot,
+        page,
+        NonZeroU16::MIN,
+        WAVE7.rx(),
+        &mut Some((0..512).map(|_| OwnerSlot::vacant()).collect()),
+    ))
+}
+
+struct RxIo;
+impl wireless_ath12k::srng::RemoteIo for RxIo {
+    fn read_remote(&mut self) -> u32 {
+        0
+    }
+    fn acquire_remote(&mut self) {}
+}
+impl wireless_ath12k::srng::SourceIo for RxIo {
+    fn publish_head(&mut self, _: u32) {}
+}
+
+fn post_rx(pool: &mut RxPool, edma: Option<BootIdentity>, packet: Packet) -> Result<(), String> {
+    use wireless_ath12k::{
+        rx_owner::Buffer,
+        rx_wire::Window,
+        srng::{Geometry, Source},
+    };
+    let mut buffer = Buffer::new(check(Window::new(0x9000))?, packet);
+    if let Some(edma) = edma {
+        check(buffer.bind_ppe(edma, region(0x9000, 2048)?))?;
+    }
+    let mut ring = Source::new(check(Geometry::new(4, 8))?, RxIo);
+    let mut entries = [Some(buffer)];
+    let posted = check(pool.refill(&mut ring, &mut entries, |_, _, _| Ok::<(), ()>(())))?;
+    assert_eq!(posted.posted, 1);
+    Ok(())
+}
+
+fn rx_record(converted: u32) -> [u8; 16] {
+    let mut record = [0; 16];
+    record[..4].copy_from_slice(&converted.to_le_bytes());
+    record
+}
+
+#[test]
+fn edma_converted_identity_returns_partner_page_and_joins_cleanup() -> Result<(), String> {
+    let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+    check(activate(&mut owner))?;
+    let group = rx_group(BOOT, 0x20000)?;
+    let mut local = rx_pool(BOOT, 20)?;
+    let mut partner = rx_pool(PARTNER, 21)?;
+    post_rx(&mut local, Some(EDMA), "local")?;
+    post_rx(&mut partner, Some(EDMA), "partner")?;
+
+    trace
+        .borrow_mut()
+        .rx_completions
+        .push_back(rx_record(0x20000));
+    let returned = check(owner.poll_rx(&group, |completion| {
+        assert_eq!(completion.origin().device, 1);
+        assert_eq!(completion.origin().boot, PARTNER);
+        assert_eq!(completion.origin().link, None);
+        partner.claim_ppe(completion)
+    }))?
+    .ok_or("EDMA completion")?;
+    assert_eq!(returned.identity().boot, PARTNER);
+    assert_eq!(returned.identity().cookie.raw(), 21 << 9);
+    assert_eq!(local.free(), 511);
+    assert_eq!(partner.free(), 512);
+    check(owner.stop())?;
+    trace.borrow_mut().fenced = true;
+    assert!(check(owner.poll_fence())?);
+    let mut owner = Some(owner);
+    assert_eq!(
+        Owner::retire(&mut owner).err(),
+        Some(OperationError::Local(Error::Phase))
+    );
+    let mut receipt = Some(returned.finish(|buffer| assert_eq!(buffer.into_owner(), "partner")));
+    check(owner.as_mut().ok_or("owner")?.finish_packet(&mut receipt))?;
+    assert!(receipt.is_none());
+    drop(check(Owner::retire(&mut owner))?);
+
+    // The local page was untouched. Retire only using its original
+    // WLAN quiescence proof, not a partner's EDMA completion.
+    let recovery = check(quiescence::fenced(BOOT))?;
+    check(
+        local.drain_all(recovery.quiesced().ok_or("proof")?, |buffer| {
+            assert_eq!(buffer.into_owner(), "local");
+        }),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn edma_completion_rejects_nonshared_or_foreign_mappings() -> Result<(), String> {
+    use wireless_ath12k::rx_owner;
+    for domain in [None, Some(OLD)] {
+        let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+        check(activate(&mut owner))?;
+        let group = rx_group(BOOT, 0x20000)?;
+        let mut partner = rx_pool(PARTNER, 21)?;
+        post_rx(&mut partner, domain, "retained")?;
+        trace
+            .borrow_mut()
+            .rx_completions
+            .push_back(rx_record(0x20000));
+        let result = owner.poll_rx(&group, |completion| partner.claim_ppe(completion));
+        assert_eq!(
+            result.err(),
+            Some(OperationError::RxOwnership(rx_owner::Error::Pool(
+                cookie_pool::Error::OwnerUnavailable
+            )))
+        );
+        assert_eq!(owner.phase(), Phase::Faulted);
+        assert_eq!(partner.free(), 511);
+        check(owner.stop())?;
+        trace.borrow_mut().fenced = true;
+        assert!(check(owner.poll_fence())?);
+        drop(check(Owner::retire(&mut Some(owner)))?);
+        let recovery = check(quiescence::fenced(PARTNER))?;
+        check(
+            partner.drain_all(recovery.quiesced().ok_or("proof")?, |buffer| {
+                assert_eq!(buffer.into_owner(), "retained");
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn edma_conversion_is_not_raw_cookie_or_truncated_wide_identity() -> Result<(), String> {
+    use wireless_ath12k::{cookie, rx_route};
+    let cases = [
+        (
+            BOOT,
+            0x20000,
+            21 << 9,
+            rx_route::Error::Conversion(cookie::Error::UnknownConversion),
+        ),
+        (
+            BOOT,
+            0x20000,
+            0x20001,
+            rx_route::Error::Conversion(cookie::Error::UnknownConversion),
+        ),
+        (
+            BOOT,
+            0x1_0001_0000,
+            0x10000,
+            rx_route::Error::PpeConversionWidth,
+        ),
+        (OLD, 0x20000, 0x20000, rx_route::Error::UnknownRingBoot),
+    ];
+    for (local, base, converted, reason) in cases {
+        let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+        check(activate(&mut owner))?;
+        let group = rx_group(local, base)?;
+        trace
+            .borrow_mut()
+            .rx_completions
+            .push_back(rx_record(converted));
+        let mut called = false;
+        let result = owner.poll_rx::<_, Packet>(&group, |_| {
+            called = true;
+            Err(wireless_ath12k::rx_owner::Error::MissingBuffer)
+        });
+        assert_eq!(result.err(), Some(OperationError::RxRoute(reason)));
+        assert!(!called);
+        assert_eq!(owner.phase(), Phase::Faulted);
+        check(owner.stop())?;
+        trace.borrow_mut().fenced = true;
+        assert!(check(owner.poll_fence())?);
+        drop(check(Owner::retire(&mut Some(owner)))?);
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_rx_mapping_must_match_exact_window_and_domain() -> Result<(), String> {
+    use wireless_ath12k::{
+        rx_owner::{Buffer, Error},
+        rx_wire::Window,
+    };
+    let mut page = Buffer::new(check(Window::new(0x9000))?, "page");
+    assert_eq!(
+        page.bind_ppe(EDMA, region(0xa000, 2048)?),
+        Err(Error::WrongMapping)
+    );
+    assert_eq!(
+        page.bind_ppe(EDMA, region(0x9000, 1024)?),
+        Err(Error::WrongMapping)
+    );
+    check(page.bind_ppe(EDMA, region(0x9000, 2048)?))?;
+    assert_eq!(
+        page.bind_ppe(OLD, region(0x9000, 2048)?),
+        Err(Error::WrongMapping)
+    );
+    let mut above = Buffer::new(check(Window::new(1u64 << 32))?, "page");
+    assert_eq!(
+        above.bind_ppe(EDMA, region(1u64 << 32, 2048)?),
+        Err(Error::WrongMapping)
+    );
     Ok(())
 }

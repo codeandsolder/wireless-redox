@@ -12,8 +12,11 @@ use core::mem::ManuallyDrop;
 use core::num::{NonZeroU16, NonZeroU64};
 
 use crate::{
+    cookie::{Cookie, DirectoryHandle},
     cookie_pool::{self, Identity, Layout, Pool, Storage},
     platform_lifecycle::Quiesced,
+    rx_owner::{self, PpeReaped},
+    rx_route::{self, Group, Origin},
     srng::Geometry,
     srng_hw::DmaRegion,
     transport::{BootIdentity, VifTarget},
@@ -562,6 +565,10 @@ pub enum OperationError<E> {
     Backend(E),
     /// Invalid descriptor ownership; DMA is retained if exposed.
     Ownership(cookie_pool::Error),
+    /// Invalid terminal EDMA receive conversion.
+    RxRoute(rx_route::Error),
+    /// Original RX pool did not accept the terminal EDMA return.
+    RxOwnership(rx_owner::Error),
 }
 
 impl<E> From<Error> for OperationError<E> {
@@ -586,13 +593,17 @@ pub trait Backend {
     /// WLAN boot qualified by the platform mapping owner.
     fn boot(&self) -> BootIdentity;
 
+    /// Physical EDMA DMA-domain boot, shared by its qualified nodes.
+    fn edma_boot(&self) -> BootIdentity;
+
     /// Exact ring mappings held by this backend.
     fn rings(&self) -> Rings;
 
     /// Dedicated cookie range registered for the original PPE release ring.
     fn tx_binding(&self) -> TxBinding;
 
-    /// Register the two shared rings and return PPE's initial indices.
+    /// Register all five rings and return the shared-ring initial indices.
+    /// No producer or callback may start before explicit activation.
     /// # Errors
     /// Registration failed or could not be confirmed.
     fn register(&mut self) -> Result<InitialIndices, Self::Error>;
@@ -662,6 +673,14 @@ pub trait Backend {
     /// # Errors
     /// Release ring or cookie resolution could not be confirmed.
     fn next_terminal(&mut self) -> Result<Option<Terminal>, Self::Error>;
+
+    /// Acquire one terminal from the original EDMA TXCMPL ring. Stock
+    /// direct switching returns the converted RX identity in word zero.
+    /// The backend establishes visibility and terminal semantics before
+    /// returning the record; ordinary Ethernet completions are excluded.
+    /// # Errors
+    /// Completion acquisition or terminal status could not be established.
+    fn next_rx_completion(&mut self) -> Result<Option<[u8; 16]>, Self::Error>;
 
     /// Close both producers, including all partially registered resources.
     /// Must be safe and idempotent after a failed register/start/stop.
@@ -1045,7 +1064,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
                 let result = self.backend()?.fenced();
                 if self.operation(result)? {
                     // The hardware is fenced, but original packet cleanup
-                    // and reset-drain accounting still name these ports.
+                    // and packet cleanup and reset-drain accounting can still be active.
                     self.phase = Phase::Fenced;
                     Ok(true)
                 } else {
@@ -1223,6 +1242,54 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             })
     }
 
+    /// Acquire an EDMA TXCMPL record and transfer the original group's
+    /// shared RX page through the caller's original RX pool authority.
+    /// The claim callback is serialized with this owner; it must not
+    /// acquire this owner recursively. A failed route/claim faults the
+    /// instance, requiring group recovery of any unclaimed RX owners.
+    ///
+    /// # Errors
+    /// Inactive producer, backend, conversion, or packet ownership error.
+    pub fn poll_rx<D: DirectoryHandle, R>(
+        &mut self,
+        group: &Group<D>,
+        claim: impl FnOnce(PpeRxReturn) -> Result<PpeReaped<R>, rx_owner::Error>,
+    ) -> Result<Option<PpeReaped<R>>, OperationError<B::Error>> {
+        if !matches!(
+            self.phase,
+            Phase::Running | Phase::Stopping | Phase::Faulted
+        ) {
+            return Err(Error::Phase.into());
+        }
+        let cleaning = self
+            .cleaning
+            .checked_add(1)
+            .ok_or(OperationError::Ownership(cookie_pool::Error::Exhausted))?;
+        let edma_boot = self.backend()?.edma_boot();
+        let result = self.backend()?.next_rx_completion();
+        let Some(record) = self.operation(result)? else {
+            return Ok(None);
+        };
+        let converted = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
+        let (origin, cookie) = group.ppe_return(self.boot, converted).map_err(|error| {
+            self.phase = Phase::Faulted;
+            OperationError::RxRoute(error)
+        })?;
+        let completion = PpeRxReturn {
+            origin,
+            cookie,
+            edma_boot,
+            boot: self.boot,
+            instance: self.instance,
+        };
+        let reaped = claim(completion).map_err(|error| {
+            self.phase = Phase::Faulted;
+            OperationError::RxOwnership(error)
+        })?;
+        self.cleaning = cleaning;
+        Ok(Some(reaped))
+    }
+
     fn complete_tx(
         &mut self,
         terminal: Terminal,
@@ -1248,7 +1315,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     ///
     /// # Errors
     /// Absent or stale boot/instance receipt.
-    pub fn finish_tx(&mut self, receipt: &mut Option<TxCleaned>) -> Result<(), Error> {
+    pub fn finish_packet(&mut self, receipt: &mut Option<PacketCleaned>) -> Result<(), Error> {
         let cleaned = receipt.as_ref().ok_or(Error::Missing)?;
         if cleaned.boot != self.boot || cleaned.instance != self.instance || self.cleaning == 0 {
             return Err(Error::Identity);
@@ -1302,6 +1369,44 @@ impl<B, T, S: Storage<TxBuffer<T>>, P: PortStorage> Drop for Owner<B, T, S, P> {
     }
 }
 
+/// Terminal EDMA return resolved against the original WLAN group.
+/// Only an acquired direct-switch completion may construct this value.
+#[derive(Debug)]
+pub struct PpeRxReturn {
+    origin: Origin,
+    cookie: Cookie,
+    edma_boot: BootIdentity,
+    boot: BootIdentity,
+    instance: NonZeroU64,
+}
+
+impl PpeRxReturn {
+    /// Original RX pool origin, not the EDMA polling device.
+    #[must_use]
+    pub const fn origin(&self) -> Origin {
+        self.origin
+    }
+
+    /// The validated cookie in the original WLAN RX pool.
+    #[must_use]
+    pub const fn cookie(&self) -> Cookie {
+        self.cookie
+    }
+
+    /// Original EDMA DMA-domain boot.
+    #[must_use]
+    pub const fn edma_boot(&self) -> BootIdentity {
+        self.edma_boot
+    }
+
+    pub(crate) const fn cleaned(&self) -> PacketCleaned {
+        PacketCleaned {
+            boot: self.boot,
+            instance: self.instance,
+        }
+    }
+}
+
 /// Terminal packet owner retained until host cleanup completes.
 #[derive(Debug)]
 #[must_use = "finish original host cleanup and return its receipt"]
@@ -1316,26 +1421,26 @@ impl<T> TxCompletion<T> {
     /// The callback must finish the cleanup, not defer the original owner
     /// again. Return the resulting receipt to the original direct-switch
     /// owner, which retains the instance until that receipt is joined.
-    pub fn finish(self, cleanup: impl FnOnce(Retirement<TxBuffer<T>>)) -> TxCleaned {
+    pub fn finish(self, cleanup: impl FnOnce(Retirement<TxBuffer<T>>)) -> PacketCleaned {
         let boot = self.retirement.identity.boot;
         cleanup(self.retirement);
-        TxCleaned {
+        PacketCleaned {
             boot,
             instance: self.instance,
         }
     }
 }
 
-/// Non-cloneable receipt for the original terminal packet cleanup.
+/// Non-cloneable receipt for the original terminal RX or TX cleanup.
 #[derive(Debug)]
 #[must_use = "join cleanup in the original direct-switch owner"]
-pub struct TxCleaned {
+pub struct PacketCleaned {
     boot: BootIdentity,
     instance: NonZeroU64,
 }
 
 /// Scope of retirement of the dedicated cookie pool.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum DrainMode<'a> {
     /// Both direct-switch engines are fenced; preserve the surrounding
     /// WLAN boot and the original cookie allocation serial sequence.

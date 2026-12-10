@@ -4,7 +4,7 @@
 //! device, and never trust a returned virtual address as a Rust pointer.
 
 use crate::{
-    cookie::{self, COOKIE_PAGES, Cookie, DirectoryHandle},
+    cookie::{self, COOKIE_PAGES, Cookie, DirectoryHandle, Reference, SPT_ENTRIES},
     platform_lifecycle::{Inventory, MAX_DEVICES, Quiesced},
     qmi_host::MAX_CHIPS,
     rx_wire::{BufferType, Mpdu, Msdu, PhysicalAddress, PushReason, ReoDestination, WbmRelease},
@@ -116,6 +116,8 @@ pub enum Error {
     LinkDescriptor,
     /// Inline capture records cannot enter ordinary receive ownership.
     InlineCapture,
+    /// PPE completion cannot represent all registered RX identities.
+    PpeConversionWidth,
     /// Cookie conversion validation failed.
     Conversion(cookie::Error),
 }
@@ -240,6 +242,7 @@ pub struct Group<D> {
     links: [Option<Link>; LINKS],
     page_owner: [u8; PAGE_OWNER_BYTES],
     device_index: [u8; MAX_DEVICES],
+    ppe_32bit: bool,
 }
 
 impl<D: DirectoryHandle> Group<D> {
@@ -271,6 +274,7 @@ impl<D: DirectoryHandle> Group<D> {
             links,
             page_owner: [UNREGISTERED; PAGE_OWNER_BYTES],
             device_index: [UNREGISTERED; MAX_DEVICES],
+            ppe_32bit: true,
         };
         for (index, device) in devices.into_iter().enumerate() {
             if index >= MAX_CHIPS
@@ -311,6 +315,8 @@ impl<D: DirectoryHandle> Group<D> {
             let slot = u8::try_from(index).map_err(|_| Error::InvalidDevice)?;
             group.device_index[usize::from(device.id)] = slot;
             for page in device.directory.directory().pages() {
+                let last = Cookie::new(page.page(), SPT_ENTRIES - 1)?;
+                group.ppe_32bit &= u32::try_from(page.address(last)?).is_ok();
                 let page = usize::from(page.page());
                 let shift = (page % 4) * 2;
                 let entry = &mut group.page_owner[page / 4];
@@ -469,6 +475,40 @@ impl<D: DirectoryHandle> Group<D> {
             cookie,
             event: Event::Wbm(entry),
         })
+    }
+
+    /// Resolve the converted 32-bit identity from the original EDMA
+    /// TXCMPL ring. All group RX conversions must fit its wire width:
+    /// otherwise truncation can alias another radio's valid identity.
+    /// No raw cookie, link, or RX payload metadata exists on this path.
+    pub(crate) fn ppe_return(
+        &self,
+        ring_boot: BootIdentity,
+        converted: u32,
+    ) -> Result<(Origin, Cookie), Error> {
+        self.check_boot(ring_boot)?;
+        if !self.ppe_32bit {
+            return Err(Error::PpeConversionWidth);
+        }
+        for device in self.devices.iter().flatten() {
+            let directory = device.directory.directory();
+            match directory.resolve(Reference::Converted(u64::from(converted))) {
+                Ok(cookie) => {
+                    return Ok((
+                        Origin {
+                            device: device.id,
+                            boot: directory.boot(),
+                            link: None,
+                            pdev: None,
+                        },
+                        cookie,
+                    ));
+                }
+                Err(cookie::Error::UnknownConversion) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(cookie::Error::UnknownConversion.into())
     }
 
     /// Resolve WBM's late hardware-link metadata without changing the
