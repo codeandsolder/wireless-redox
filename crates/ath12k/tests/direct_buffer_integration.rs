@@ -49,7 +49,7 @@ fn compact_fixed_summary_stride_and_exact_bitfields() -> Result<(), Error> {
     assert_eq!(search.average_power, 63);
     assert_eq!(search.relative_power, 127);
     assert_eq!(report.bin_area, &[1, 2, 3, 4, 5, 6, 7, 8]);
-    assert!(report.search_extension.is_empty());
+    assert_eq!(report.search_extension, []);
     assert_eq!(report.remainder, &[0xef, 0xbe, 0xad, 0xde]);
     Ok(())
 }
@@ -102,7 +102,7 @@ fn all_truncated_extent_and_malformed_signatures_are_rejected() -> Result<(), Er
             );
         }
         let decoded = Report::parse(layout, &bytes[..extent])?;
-        assert!(decoded.remainder.is_empty());
+        assert_eq!(decoded.remainder, []);
         // Both signatures and both record tags matter independently.
         for index in [6, 7, summary + 6, summary + 7] {
             let mut corrupted = bytes.to_vec();

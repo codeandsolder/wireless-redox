@@ -170,6 +170,34 @@ fn config_and_spectral_wire() -> Result<(), db::Error> {
     Ok(())
 }
 
+fn invalid_releases(d0: wire::Descriptor, d1: wire::Descriptor) -> [[wire::Descriptor; 2]; 5] {
+    [
+        [d0, d0],
+        [
+            d0,
+            wire::Descriptor {
+                cookie: d1.cookie | (1 << 19),
+                ..d1
+            },
+        ],
+        [d0, wire::Descriptor { manager: 1, ..d1 }],
+        [
+            d0,
+            wire::Descriptor {
+                address: d1.address | (1 << 32),
+                ..d1
+            },
+        ],
+        [
+            d0,
+            wire::Descriptor {
+                address: 0x6000,
+                ..d1
+            },
+        ],
+    ]
+}
+
 #[test]
 fn release_is_atomic_and_tail_is_not_completion() -> Result<(), String> {
     let backend = Backend::default();
@@ -200,31 +228,7 @@ fn release_is_atomic_and_tail_is_not_completion() -> Result<(), String> {
         Err(db::PostError::Owner(db::Error::Full))
     );
     let mut delivered = Vec::new();
-    for batch in [
-        [d0, d0],
-        [
-            d0,
-            wire::Descriptor {
-                cookie: d1.cookie | (1 << 19),
-                ..d1
-            },
-        ],
-        [d0, wire::Descriptor { manager: 1, ..d1 }],
-        [
-            d0,
-            wire::Descriptor {
-                address: d1.address | (1 << 32),
-                ..d1
-            },
-        ],
-        [
-            d0,
-            wire::Descriptor {
-                address: 0x6000,
-                ..d1
-            },
-        ],
-    ] {
+    for batch in invalid_releases(d0, d1) {
         let packet = release_packet(&batch)?;
         let event = parse_release(&packet)?;
         assert_eq!(
@@ -705,7 +709,7 @@ fn wave7_dma_aperture_rejects_high_and_crossing_extents() -> Result<(), String> 
     let mut delivered = None;
     owner
         .release(RADIO, parse_release(&packet)?, |r, _| {
-            delivered = Some(r.buffer.owner)
+            delivered = Some(r.buffer.owner);
         })
         .map_err(|e| format!("{e:?}"))?;
     assert_eq!(delivered, Some(18));
@@ -757,7 +761,7 @@ fn all_oem_contexts_are_used_once_without_aliasing() -> Result<(), String> {
         owner.refresh().map_err(|e| format!("{e:?}"))?;
         owner
             .release(RADIO, parse_release(&packet)?, |r, _| {
-                input = Some(r.buffer)
+                input = Some(r.buffer);
             })
             .map_err(|e| format!("{e:?}"))?;
     }
