@@ -1,0 +1,1670 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Transaction tests: live-like latch owner, changing sample prefixes and
+//! observable abort/cleanup behavior. Arithmetic outputs use the original
+//! RV32 search oracle (documented in 219-mt7925-engine.md).
+
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU32, NonZeroU64},
+};
+use wireless_mt7925::session::Epoch;
+
+const EPOCH: Epoch = Epoch {
+    device: NonZeroU64::MIN,
+    generation: NonZeroU64::MIN,
+};
+
+use wireless_mt7925::ftm::engine::{
+    Banks, CoefficientImage, EngineFailure, EngineFault, EngineHistory, EngineInput, EngineIo,
+    EngineOwner, EngineProgress, EngineTransaction, ReportInput, ReportIo, ReportProgress,
+    ReportTransaction, RetirementError, SelectorReadback, measure,
+};
+
+const STATUS: u32 = 0x830a_5e88;
+const CONTROL: u32 = 0x830a_5e60;
+const SELECTOR: u32 = 0x830a_5e64;
+const DATA: u32 = 0x830a_5e68;
+const RESET: u32 = 0x830a_5bc4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BusFault {
+    Lost,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CoefficientPort {
+    Idle,
+    Selected(u32),
+    Set(u32),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Retention {
+    Unqualified,
+    Qualified,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Ack {
+    Clears,
+    RemainsReady,
+}
+
+struct Device {
+    registers: BTreeMap<u32, u32>,
+    uploads: usize,
+    coefficient: CoefficientPort,
+    selected_sample: Option<u32>,
+    stages: usize,
+    samples: Vec<(usize, u32)>,
+    busy: u32,
+    waits: Vec<u32>,
+    reset_pulses: usize,
+    writes: usize,
+    fail_write: Option<usize>,
+    lose_at_write: Option<usize>,
+    epoch: Epoch,
+    report: NonZeroU64,
+    owned: bool,
+    stuck: bool,
+    empty_samples: bool,
+    readback: SelectorReadback,
+    resident: Option<CoefficientImage>,
+    retention: Retention,
+    selector_reads: usize,
+    selector_fault_at: Option<usize>,
+    write_log: Vec<(u32, u32)>,
+    ack: Ack,
+    retired: Vec<EngineOwner>,
+}
+
+impl Device {
+    fn new() -> Self {
+        Self {
+            registers: BTreeMap::from([
+                (STATUS, 1 << 27),
+                (0x830a_5e6c, 1024),
+                (0x830a_5e18, 64),
+                (0x830a_5e9c, 8),
+                (0x830a_3050, 0xc0),
+                (0x830a_3054, 0xc0),
+            ]),
+            uploads: 0,
+            coefficient: CoefficientPort::Idle,
+            selected_sample: None,
+            stages: 0,
+            samples: Vec::new(),
+            busy: 0,
+            waits: Vec::new(),
+            reset_pulses: 0,
+            writes: 0,
+            fail_write: None,
+            lose_at_write: None,
+            epoch: EPOCH,
+            report: NonZeroU64::MIN,
+            owned: true,
+            stuck: false,
+            empty_samples: false,
+            readback: SelectorReadback::Live,
+            resident: None,
+            retention: Retention::Unqualified,
+            selector_reads: 0,
+            selector_fault_at: None,
+            write_log: Vec::new(),
+            ack: Ack::Clears,
+            retired: Vec::new(),
+        }
+    }
+
+    fn register(&self, address: u32) -> u32 {
+        self.registers.get(&address).copied().unwrap_or_default()
+    }
+
+    fn idle(&self) {
+        for addr in [0x8308_0004, 0x8308_0008, 0x8309_0004, 0x8309_0008] {
+            assert_eq!(self.register(addr) & 0x2000_0002, 0);
+        }
+        assert_eq!(self.register(0x830a_3050), 0xc0);
+        assert_eq!(self.register(0x830a_3054), 0xc0);
+        assert_eq!(self.register(0x8308_0ca4) & 0x1_c000, 0);
+        assert_eq!(self.register(0x8309_0ca4) & 0x1_c000, 0);
+        assert_eq!(self.register(CONTROL) & 3, 0);
+        assert_eq!(self.register(RESET) & (1 << 17), 0);
+    }
+}
+
+impl EngineIo for Device {
+    type Error = BusFault;
+
+    fn verify_owner(&mut self) -> Result<EngineOwner, Self::Error> {
+        if self.owned {
+            Ok(EngineOwner {
+                epoch: self.epoch,
+                report: self.report,
+            })
+        } else {
+            Err(BusFault::Lost)
+        }
+    }
+
+    fn selector_readback(&self) -> SelectorReadback {
+        self.readback
+    }
+
+    fn take_resident_coefficients(&mut self, banks: Banks) -> Option<CoefficientImage> {
+        let image = self.resident.take();
+        if banks.logical() == 0 && banks.physical() == 0 {
+            image
+        } else {
+            None
+        }
+    }
+
+    fn retain_coefficients(&mut self, banks: Banks, image: CoefficientImage) {
+        if self.retention == Retention::Qualified && banks.logical() == 0 && banks.physical() == 0 {
+            self.resident = Some(image);
+        }
+    }
+
+    fn read(&mut self, address: u32) -> Result<u32, Self::Error> {
+        self.verify_owner()?;
+        if address == SELECTOR {
+            self.selector_reads += 1;
+            if self.selector_fault_at == Some(self.selector_reads) {
+                return Ok(self.register(address) ^ 0x20);
+            }
+        }
+        if address == STATUS {
+            if self.busy != 0 {
+                if !self.stuck {
+                    self.busy -= 1;
+                }
+                return Ok((1 << 27) | 1);
+            }
+            return Ok(1 << 27);
+        }
+        if address == DATA {
+            let index = (self.register(SELECTOR) >> 5) & 0xfff;
+            if self.selected_sample.take() != Some(index) {
+                return Err(BusFault::Failed);
+            }
+            self.samples.push((self.stages, index));
+            if self.empty_samples {
+                return Ok(0);
+            }
+            // Four samples with mantissa eight, exponent zero give
+            // exactly 16384 power. At stage one even candidate zero
+            // changes delay, so an implementation may not reuse it.
+            return Ok(if index.is_multiple_of(5) {
+                match (self.stages, index) {
+                    (1, 0) => 100,
+                    (2, 0) => 99,
+                    (2, 5) => 90,
+                    _ => return Err(BusFault::Failed),
+                }
+            } else {
+                8
+            });
+        }
+        Ok(self.register(address))
+    }
+
+    fn write(&mut self, address: u32, value: u32) -> Result<(), Self::Error> {
+        self.verify_owner()?;
+        let previous = self.register(address);
+        self.writes += 1;
+        self.write_log.push((address, value));
+        // Stock firmware writes bit 4 for each new indexed command;
+        // sampled readback has bit 4 clear. Model that distinction,
+        // not an assumed edge-trigger on bit 0 during selection.
+        if address == SELECTOR {
+            match value & 0x1e {
+                0x14 => {
+                    self.coefficient = CoefficientPort::Selected(value & !0x11);
+                }
+                0x1a => {
+                    self.selected_sample = Some((value >> 5) & 0xfff);
+                }
+                4 if self.uploads < 1344 => {
+                    if value & 1 != 0 {
+                        if self.coefficient != CoefficientPort::Selected(value & !1) {
+                            return Err(BusFault::Failed);
+                        }
+                        self.coefficient = CoefficientPort::Set(value & !1);
+                        self.busy = 1;
+                    } else if self.busy == 0 && self.coefficient == CoefficientPort::Set(value) {
+                        self.coefficient = CoefficientPort::Idle;
+                        self.uploads += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if address == CONTROL && value & 2 != 0 && previous & 2 == 0 {
+            // The physical engine now owns the candidate bank.
+            assert_eq!(self.uploads, 1344);
+            self.stages += 1;
+            self.busy = 1;
+        }
+        if address == RESET && value & (1 << 17) != 0 {
+            self.reset_pulses += 1;
+            self.busy = 0;
+        }
+        self.registers.insert(
+            address,
+            if address == SELECTOR {
+                value & !0x10
+            } else {
+                value
+            },
+        );
+        // Model the important case where a reported write failure
+        // nevertheless changed the device.
+        if self.lose_at_write == Some(self.writes) {
+            self.owned = false;
+            return Err(BusFault::Lost);
+        }
+        if self.fail_write == Some(self.writes) {
+            return Err(BusFault::Failed);
+        }
+        Ok(())
+    }
+
+    fn delay_us(&mut self, microseconds: u32) {
+        self.waits.push(microseconds);
+    }
+}
+
+impl ReportIo for Device {
+    fn acknowledge(&mut self, owner: EngineOwner) -> Result<(), Self::Error> {
+        if self.verify_owner()? != owner {
+            return Err(BusFault::Lost);
+        }
+        self.idle();
+        self.retired.push(owner);
+        if self.ack == Ack::RemainsReady {
+            return Err(BusFault::Failed);
+        }
+        self.owned = false;
+        Ok(())
+    }
+}
+
+fn input() -> Result<EngineInput, String> {
+    Ok(EngineInput {
+        banks: Banks::new(0, 0).ok_or("banks")?,
+        request: 2,
+        mode: 0,
+        width: 0,
+        primary: 0,
+        signal_class: 0,
+        noise_signal: 6,
+        groups: 1,
+        chains: 2,
+        paths: 2,
+        gain_class: 1,
+        retained_gain: 0,
+        retained_flag: false,
+    })
+}
+
+#[test]
+fn owns_fresh_complete_stage_prefixes_and_releases_engine() -> Result<(), String> {
+    let mut device = Device::new();
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
+    let result = measure(&mut device, input()?, &mut history, 20_000)
+        .map_err(|error| format!("{error:?}"))?;
+    // The independently lifted original search returns 90 after two
+    // stages for this exact phase, power, gain and residual sequence.
+    assert_eq!(
+        (result.estimate.raw(), result.passes, result.stages),
+        (90, 1, 2)
+    );
+    assert_eq!(device.uploads, 1344);
+    assert_eq!(device.stages, 2);
+    assert_eq!(
+        device.samples,
+        (0..5)
+            .map(|i| (1, i))
+            .chain((0..10).map(|i| (2, i)))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(device.reset_pulses, 3);
+    assert_eq!(history.residual(), Some(8));
+    assert!(device.waits.contains(&1));
+    device.idle();
+    Ok(())
+}
+
+#[test]
+fn retained_high_selector_strobe_does_not_prevent_new_measurement() -> Result<(), String> {
+    let mut device = Device::new();
+    device.registers.insert(SELECTOR, 0x8b);
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
+    let result = measure(&mut device, input()?, &mut history, 20_000)
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!((result.estimate.raw(), device.uploads), (90, 1344));
+    device.idle();
+    Ok(())
+}
+
+#[test]
+fn timeout_and_partial_write_failure_release_engine_if_owner_survives() -> Result<(), String> {
+    for fail_write in [None, Some(1), Some(30), Some(3000)] {
+        let mut device = Device::new();
+        device.fail_write = fail_write;
+        device.stuck = fail_write.is_none();
+        let mut history = EngineHistory::from_residual(EPOCH, 0);
+        let result = measure(&mut device, input()?, &mut history, 10_000);
+        match fail_write {
+            None => assert_eq!(
+                result,
+                Err(EngineFailure::Interrupted {
+                    cause: EngineFault::Timeout,
+                    cleanup: Ok(())
+                })
+            ),
+            Some(_) => assert_eq!(
+                result,
+                Err(EngineFailure::Interrupted {
+                    cause: EngineFault::Io(BusFault::Failed),
+                    cleanup: Ok(())
+                })
+            ),
+        }
+        device.idle();
+        assert_eq!(history.residual(), Some(0));
+    }
+    Ok(())
+}
+
+#[test]
+fn ownership_loss_never_writes_cleanup_into_a_new_epoch() -> Result<(), String> {
+    let mut device = Device::new();
+    device.lose_at_write = Some(30);
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
+    assert_eq!(
+        measure(&mut device, input()?, &mut history, 20_000),
+        Err(EngineFailure::Interrupted {
+            cause: EngineFault::Io(BusFault::Lost),
+            cleanup: Err(EngineFault::Ownership(BusFault::Lost))
+        })
+    );
+    assert_eq!(device.writes, 30);
+    assert_eq!(history.residual(), None);
+    assert_eq!(
+        measure(&mut device, input()?, &mut history, 20_000),
+        Err(EngineFailure::Rejected(EngineFault::Input))
+    );
+    assert_eq!(device.writes, 30);
+    Ok(())
+}
+
+#[test]
+fn rejects_stale_owner_before_touching_engine_and_discards_history() -> Result<(), String> {
+    let mut device = Device::new();
+    device.owned = false;
+    let mut history = EngineHistory::from_residual(EPOCH, 123);
+    assert_eq!(
+        measure(&mut device, input()?, &mut history, 20_000),
+        Err(EngineFailure::Rejected(EngineFault::Ownership(
+            BusFault::Lost
+        )))
+    );
+    assert_eq!(device.writes, 0);
+    assert_eq!(history.residual(), None);
+    Ok(())
+}
+
+#[test]
+fn failed_final_cleanup_never_exposes_measurement_as_success() -> Result<(), String> {
+    let mut device = Device::new();
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
+    measure(&mut device, input()?, &mut history, 20_000).map_err(|error| format!("{error:?}"))?;
+    let final_write = device.writes;
+    let mut device = Device::new();
+    device.fail_write = Some(final_write);
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
+    assert_eq!(
+        measure(&mut device, input()?, &mut history, 20_000),
+        Err(EngineFailure::Cleanup(EngineFault::Io(BusFault::Failed)))
+    );
+    assert_eq!(history.residual(), None);
+    Ok(())
+}
+
+#[test]
+fn rejects_history_from_another_boot_even_with_a_valid_latch() -> Result<(), String> {
+    let mut device = Device::new();
+    device.epoch.generation = NonZeroU64::new(2).ok_or("generation")?;
+    let mut history = EngineHistory::from_residual(EPOCH, 123);
+    assert_eq!(
+        measure(&mut device, input()?, &mut history, 20_000),
+        Err(EngineFailure::Rejected(EngineFault::EpochChanged))
+    );
+    assert_eq!(device.writes, 0);
+    assert_eq!(history.residual(), None);
+    Ok(())
+}
+
+#[test]
+fn suspended_batches_keep_exact_report_and_poll_progress() -> Result<(), String> {
+    let mut device = Device::new();
+    let owner = device
+        .verify_owner()
+        .map_err(|error| format!("{error:?}"))?;
+    let history = EngineHistory::from_residual(EPOCH, 0);
+    let mut tx =
+        EngineTransaction::new(owner, input()?, history, 20_000).map_err(|_| "transaction")?;
+    let mut batches = 0;
+    let result = loop {
+        let before = device.writes;
+        let polls = device.waits.len();
+        let progress = tx
+            .advance(&mut device, NonZeroU32::MIN)
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(device.writes - before <= 20);
+        assert!(device.waits.len() - polls <= 1);
+        batches += 1;
+        if let EngineProgress::Complete(result) = progress {
+            break result;
+        }
+        assert!(batches < 15_000);
+    };
+    assert_eq!(
+        (result.estimate.raw(), result.passes, result.stages),
+        (90, 1, 2)
+    );
+    assert_eq!(device.uploads, 1344);
+    assert_eq!(tx.into_history().residual(), Some(8));
+    device.idle();
+    Ok(())
+}
+
+#[test]
+fn different_report_in_same_boot_cannot_resume_or_clean_up_old_latch() -> Result<(), String> {
+    let mut device = Device::new();
+    let owner = device
+        .verify_owner()
+        .map_err(|error| format!("{error:?}"))?;
+    let mut tx = EngineTransaction::new(
+        owner,
+        input()?,
+        EngineHistory::from_residual(EPOCH, 0),
+        20_000,
+    )
+    .map_err(|_| "transaction")?;
+    assert_eq!(
+        tx.advance(&mut device, NonZeroU32::new(32).ok_or("batch")?),
+        Ok(EngineProgress::Pending)
+    );
+    let before = device.writes;
+    device.report = NonZeroU64::new(2).ok_or("report")?;
+    assert_eq!(
+        tx.advance(&mut device, NonZeroU32::MIN),
+        Err(EngineFailure::Interrupted {
+            cause: EngineFault::ReportChanged,
+            cleanup: Err(EngineFault::ReportChanged)
+        })
+    );
+    assert_eq!(device.writes, before);
+    assert_eq!(tx.into_history().residual(), None);
+    Ok(())
+}
+
+#[test]
+fn cancel_during_pending_busy_poll_releases_same_owner() -> Result<(), String> {
+    let mut device = Device::new();
+    let owner = device
+        .verify_owner()
+        .map_err(|error| format!("{error:?}"))?;
+    let mut tx = EngineTransaction::new(
+        owner,
+        input()?,
+        EngineHistory::from_residual(EPOCH, 0),
+        20_000,
+    )
+    .map_err(|_| "transaction")?;
+    device.stuck = true;
+    for _ in 0..10 {
+        assert_eq!(
+            tx.advance(&mut device, NonZeroU32::MIN),
+            Ok(EngineProgress::Pending)
+        );
+    }
+    assert_eq!(device.uploads, 0);
+    assert!(device.busy != 0);
+    tx.cancel(&mut device)
+        .map_err(|error| format!("{error:?}"))?;
+    device.idle();
+    assert_eq!(tx.into_history().residual(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn empty_sample_bank_is_not_a_valid_zero_correction() -> Result<(), String> {
+    let mut device = Device::new();
+    device.empty_samples = true;
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
+    assert_eq!(
+        measure(&mut device, input()?, &mut history, 20_000),
+        Err(EngineFailure::Interrupted {
+            cause: EngineFault::EmptySamples,
+            cleanup: Ok(())
+        })
+    );
+    assert_eq!(device.samples, (0..5).map(|i| (1, i)).collect::<Vec<_>>());
+    device.idle();
+    Ok(())
+}
+
+#[test]
+fn verified_selector_shadow_preserves_physical_writes_and_samples() -> Result<(), String> {
+    let run = |readback| {
+        let mut device = Device::new();
+        device.readback = readback;
+        device.registers.insert(SELECTOR, 0x8b);
+        let owner = device
+            .verify_owner()
+            .map_err(|error| format!("{error:?}"))?;
+        let mut tx = EngineTransaction::new(
+            owner,
+            input()?,
+            EngineHistory::from_residual(EPOCH, 0),
+            20_000,
+        )
+        .map_err(|_| "transaction")?;
+        let result = loop {
+            match tx
+                .advance(&mut device, NonZeroU32::new(32).ok_or("batch")?)
+                .map_err(|error| format!("{error:?}"))?
+            {
+                EngineProgress::Pending => {}
+                EngineProgress::Complete(result) => break result,
+            }
+        };
+        device.idle();
+        Ok::<_, String>((device, result, tx.into_history()))
+    };
+    let (live, expected, history) = run(SelectorReadback::Live)?;
+    let (shadow, actual, actual_history) = run(SelectorReadback::CommandBitCleared)?;
+    assert_eq!(actual, expected);
+    assert_eq!(actual_history, history);
+    assert_eq!(shadow.write_log, live.write_log);
+    assert_eq!(shadow.samples, live.samples);
+    assert_eq!(shadow.waits, live.waits);
+    assert!(shadow.selector_reads * 4 < live.selector_reads);
+    Ok(())
+}
+
+#[test]
+fn divergent_selector_readback_rejects_measurement_and_discards_history() -> Result<(), String> {
+    let mut device = Device::new();
+    device.readback = SelectorReadback::CommandBitCleared;
+    device.selector_fault_at = Some(2);
+    let owner = device
+        .verify_owner()
+        .map_err(|error| format!("{error:?}"))?;
+    let mut tx = EngineTransaction::new(
+        owner,
+        input()?,
+        EngineHistory::from_residual(EPOCH, 0),
+        20_000,
+    )
+    .map_err(|_| "transaction")?;
+    assert_eq!(
+        tx.advance(&mut device, NonZeroU32::new(32).ok_or("batch")?),
+        Err(EngineFailure::Interrupted {
+            cause: EngineFault::SelectorChanged,
+            cleanup: Ok(())
+        })
+    );
+    assert_eq!(tx.into_history().residual(), None);
+    assert_eq!(device.stages, 0);
+    device.idle();
+    Ok(())
+}
+
+#[test]
+fn resident_image_only_omits_upload_when_it_matches_exact_geometry() -> Result<(), String> {
+    let mut device = Device::new();
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
+    let initial = measure(&mut device, input()?, &mut history, 20_000)
+        .map_err(|error| format!("{error:?}"))?;
+    device.idle();
+    let first_writes = device.write_log.len();
+    // Model verified RAM retention while the remaining engine registers
+    // are returned to idle and candidate data is freshly generated.
+    device.resident = Some(CoefficientImage::Normal);
+    device.stages = 0;
+    device.samples.clear();
+    let next = measure(&mut device, input()?, &mut history, 20_000)
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(next, initial);
+    assert_eq!(device.uploads, 1344);
+    assert_eq!(device.samples.len(), 15);
+    assert!(
+        device.write_log[first_writes..]
+            .iter()
+            .all(|&(addr, value)| addr != SELECTOR || value & 0x1e != 0x14)
+    );
+    device.idle();
+
+    let mut mismatch = Device::new();
+    mismatch.resident = Some(CoefficientImage::Inverted);
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
+    let next = measure(&mut mismatch, input()?, &mut history, 20_000)
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(next, initial);
+    assert_eq!(mismatch.uploads, 1344);
+    Ok(())
+}
+
+#[test]
+fn coefficient_certificate_is_consumed_on_partial_upload_and_restored_only_on_success()
+-> Result<(), String> {
+    let mut device = Device::new();
+    device.retention = Retention::Qualified;
+    device.resident = Some(CoefficientImage::Inverted);
+    let owner = device
+        .verify_owner()
+        .map_err(|error| format!("{error:?}"))?;
+    let mut tx = EngineTransaction::new(
+        owner,
+        input()?,
+        EngineHistory::from_residual(EPOCH, 0),
+        20_000,
+    )
+    .map_err(|_| "transaction")?;
+    assert_eq!(
+        tx.advance(&mut device, NonZeroU32::new(32).ok_or("batch")?)
+            .map_err(|error| format!("{error:?}"))?,
+        EngineProgress::Pending
+    );
+    assert!(device.uploads > 0 && device.uploads < 1344);
+    assert_eq!(device.resident, None);
+    tx.cancel(&mut device)
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(device.resident, None);
+    device.idle();
+
+    let mut fresh = Device::new();
+    fresh.retention = Retention::Qualified;
+    let mut history = EngineHistory::from_residual(EPOCH, 0);
+    let expected = measure(&mut fresh, input()?, &mut history, 20_000)
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(fresh.resident, Some(CoefficientImage::Normal));
+    assert_eq!(fresh.uploads, 1344);
+    fresh.stages = 0;
+    fresh.samples.clear();
+    let actual = measure(&mut fresh, input()?, &mut history, 20_000)
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(expected, actual);
+    assert_eq!(fresh.uploads, 1344);
+    assert_eq!(fresh.resident, Some(CoefficientImage::Normal));
+    fresh.stages = 0;
+    fresh.samples.clear();
+    fresh.fail_write = Some(fresh.writes + 1);
+    assert!(measure(&mut fresh, input()?, &mut history, 20_000).is_err());
+    assert_eq!(fresh.resident, None);
+    Ok(())
+}
+
+fn parse_report_input(tmr: &[u8; 48], timing: &[u8; 67]) -> Result<ReportInput, String> {
+    use wireless_mt7925::ftm::{PhyTimingInput, correction::TableAdjustment};
+
+    let report = TimingReport::parse(Span::linear(tmr))
+        .map_err(|e| format!("{e:?}"))?
+        .input();
+    let mut words = [0; 8];
+    for (dst, bytes) in words.iter_mut().zip(timing[..32].as_chunks::<4>().0) {
+        *dst = u32::from_le_bytes(*bytes);
+    }
+    let mut ancillary = [0; 3];
+    for (dst, bytes) in ancillary.iter_mut().zip(timing[55..].as_chunks::<4>().0) {
+        *dst = u32::from_le_bytes(*bytes);
+    }
+    Ok(ReportInput {
+        report,
+        phy: PhyTimingInput {
+            words: words[..7].try_into().map_err(|_| "PHY")?,
+            width_config: words[7],
+        },
+        physical: 0,
+        ancillary,
+        table: TableAdjustment::from_gate(timing[34], None).ok_or("table")?,
+        bias: i32::from_le_bytes(timing[35..39].try_into().map_err(|_| "bias")?),
+    })
+}
+
+fn captured_report_input() -> Result<ReportInput, String> {
+    // Original first NZPjJa fresh report and independent raw PHY/ancillary
+    // reads. The test device supplies a controlled two-stage power prefix
+    // (original RV32 estimator output 90 rather than the live 1028).
+    let records = &include_bytes!("ftm/native-burst.bin")[3..];
+    let (len, rest) = records.split_first_chunk::<2>().ok_or("length")?;
+    let rest = rest
+        .get(usize::from(u16::from_le_bytes(*len))..)
+        .ok_or("frame")?;
+    let (tmr, rest) = rest.split_first_chunk::<48>().ok_or("TMR")?;
+    let (timing, _) = rest.split_first_chunk::<67>().ok_or("timing")?;
+    parse_report_input(tmr, timing)
+}
+
+#[test]
+fn report_transaction_binds_correction_to_original_input_and_completed_owner() -> Result<(), String>
+{
+    let input = captured_report_input()?;
+    let mut device = Device::new();
+    let owner = device.verify_owner().map_err(|e| format!("{e:?}"))?;
+    let mut tx =
+        ReportTransaction::new(owner, input, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .map_err(|_| "report transaction")?;
+    let complete = loop {
+        match tx
+            .advance(&mut device, NonZeroU32::new(32).ok_or("batch")?)
+            .map_err(|e| format!("{e:?}"))?
+        {
+            ReportProgress::Pending => {}
+            ReportProgress::Complete(result) => break result,
+        }
+    };
+    assert_eq!(complete.owner, owner);
+    assert_eq!(complete.input, input);
+    assert_eq!(complete.measurement.estimate.raw(), 90);
+    assert_eq!(complete.correction.pair.first, 3_298_870_772);
+    assert_eq!(complete.correction.pair.second, 3_298_317_870);
+    assert_eq!(complete.correction.next_bias, 0);
+    assert_eq!(complete.image, CoefficientImage::Normal);
+    assert_eq!(complete.residual, 8);
+    assert_eq!(device.resident, None);
+    let (retired, history) = tx
+        .retire(&mut device)
+        .map_err(|e| format!("{e:?}"))?
+        .into_parts();
+    assert_eq!(retired, complete);
+    assert_eq!(history.residual(), Some(8));
+    assert_eq!(device.retired, [owner]);
+    device.idle();
+
+    // Reject a mixed independent flag observation before the engine can
+    // consume the retained coefficient certificate or touch the device.
+    let mut mixed = input;
+    mixed.ancillary[2] ^= 0x0300_0000;
+    let history =
+        ReportTransaction::new(owner, mixed, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .err()
+            .ok_or("mixed PHY capture must not start a report")?;
+    assert_eq!(history.residual(), Some(0));
+    let foreign = EngineOwner {
+        epoch: Epoch {
+            generation: NonZeroU64::new(2).ok_or("new generation")?,
+            ..EPOCH
+        },
+        ..owner
+    };
+    let history = ReportTransaction::new(foreign, mixed, history, 20_000)
+        .err()
+        .ok_or("mixed input and foreign residual must not start a report")?;
+    assert_eq!(history.residual(), None);
+
+    // Class 8 plus flag ten uses the separate preparation branch in
+    // the original firmware even with an otherwise coherent ordinary PHY.
+    // Neither that branch nor a nonzero bank may start this executor.
+    let mut special = input;
+    special.report.metadata = (special.report.metadata & !0x03c0) | (8 << 6);
+    assert!(
+        ReportTransaction::new(
+            owner,
+            special,
+            EngineHistory::from_residual(EPOCH, 0),
+            20_000
+        )
+        .is_err()
+    );
+    let mut other = input;
+    other.report.metadata |= 0x4000;
+    assert!(
+        ReportTransaction::new(owner, other, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .is_err()
+    );
+    other = input;
+    other.physical = 1;
+    assert!(
+        ReportTransaction::new(owner, other, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .is_err()
+    );
+
+    let mut wrong = input;
+    wrong.phy.words[3] |= 1 << 22;
+    assert!(
+        ReportTransaction::new(owner, wrong, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .is_err()
+    );
+    let mut tx =
+        ReportTransaction::new(owner, input, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .map_err(|_| "report transaction")?;
+    let mut device = Device::new();
+    assert_eq!(
+        tx.advance(&mut device, NonZeroU32::MIN)
+            .map_err(|e| format!("{e:?}"))?,
+        ReportProgress::Pending
+    );
+    device.report = NonZeroU64::new(2).ok_or("second report")?;
+    assert!(tx.advance(&mut device, NonZeroU32::MIN).is_err());
+    assert_eq!(tx.into_history().residual(), None);
+    Ok(())
+}
+
+#[test]
+fn report_retirement_gates_history_and_coefficient_residency() -> Result<(), String> {
+    let input = captured_report_input()?;
+    for (ack, replace_owner) in [
+        (Ack::Clears, false),
+        (Ack::RemainsReady, false),
+        (Ack::Clears, true),
+    ] {
+        let mut device = Device::new();
+        device.retention = Retention::Qualified;
+        device.ack = ack;
+        let owner = device.verify_owner().map_err(|e| format!("{e:?}"))?;
+        let mut tx =
+            ReportTransaction::new(owner, input, EngineHistory::from_residual(EPOCH, 0), 20_000)
+                .map_err(|_| "report transaction")?;
+        assert!(matches!(
+            tx.advance(&mut device, NonZeroU32::MAX)
+                .map_err(|e| format!("{e:?}"))?,
+            ReportProgress::Complete(_)
+        ));
+        assert_eq!(device.resident, None);
+        if replace_owner {
+            device.report = NonZeroU64::new(2).ok_or("report")?;
+        }
+        // A redundant advance after completion must not erase the receipt.
+        assert!(matches!(
+            tx.advance(&mut device, NonZeroU32::MIN),
+            Err(EngineFailure::Rejected(EngineFault::Terminated))
+        ));
+        // A mistaken cancellation after final cleanup must not destroy
+        // the only receipt that can acknowledge the original latch.
+        let writes = device.writes;
+        assert_eq!(tx.cancel(&mut device), Err(EngineFault::Terminated));
+        assert_eq!(device.writes, writes);
+        assert_eq!(device.retired, []);
+        let result = tx.retire(&mut device);
+        assert!(matches!(
+            tx.retire(&mut device),
+            Err(RetirementError::Incomplete)
+        ));
+        assert_eq!(tx.into_history().residual(), None);
+        match (ack, replace_owner) {
+            (Ack::Clears, false) => {
+                let (_, history) = result.map_err(|e| format!("{e:?}"))?.into_parts();
+                assert_eq!(history.residual(), Some(8));
+                assert_eq!(device.resident, Some(CoefficientImage::Normal));
+                assert_eq!(device.retired, [owner]);
+            }
+            (Ack::RemainsReady, false) => {
+                assert!(matches!(
+                    result,
+                    Err(RetirementError::Acknowledge(BusFault::Failed))
+                ));
+                assert_eq!(device.resident, None);
+                assert_eq!(device.retired, [owner]);
+            }
+            (_, true) => {
+                assert!(matches!(
+                    result,
+                    Err(RetirementError::Acknowledge(BusFault::Lost))
+                ));
+                assert_eq!(device.resident, None);
+                assert_eq!(device.retired, []);
+            }
+        }
+    }
+
+    let mut device = Device::new();
+    let owner = device.verify_owner().map_err(|e| format!("{e:?}"))?;
+    let mut tx =
+        ReportTransaction::new(owner, input, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .map_err(|_| "report transaction")?;
+    assert!(matches!(
+        tx.retire(&mut device),
+        Err(RetirementError::Incomplete)
+    ));
+    assert_eq!(device.retired, []);
+    assert_eq!(
+        tx.advance(&mut device, NonZeroU32::MIN)
+            .map_err(|e| format!("{e:?}"))?,
+        ReportProgress::Pending
+    );
+    assert!(matches!(
+        tx.retire(&mut device),
+        Err(RetirementError::Incomplete)
+    ));
+    tx.cancel(&mut device).map_err(|e| format!("{e:?}"))?;
+    device.idle();
+    assert_eq!(device.retired, []);
+    assert_eq!(tx.into_history().residual(), None);
+
+    let mut device = Device::new();
+    device.retention = Retention::Qualified;
+    let owner = device.verify_owner().map_err(|e| format!("{e:?}"))?;
+    let mut tx =
+        ReportTransaction::new(owner, input, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .map_err(|_| "report transaction")?;
+    assert!(matches!(
+        tx.advance(&mut device, NonZeroU32::MAX)
+            .map_err(|e| format!("{e:?}"))?,
+        ReportProgress::Complete(_)
+    ));
+    assert_eq!(tx.into_history().residual(), None);
+    assert_eq!(device.resident, None);
+    assert_eq!(device.retired, []);
+    Ok(())
+}
+
+use core::num::NonZeroU8;
+use wireless_ieee80211::{frame::Frame, ranging::Ftm, scatter::Span};
+use wireless_mac80211::{
+    mlme::topology::Address,
+    ranging::{
+        ExchangeId, Validity,
+        peer::{Capture, CorrelationError, Expectation, PairClock},
+    },
+    telemetry::{Clock, Scope, Stamp},
+};
+use wireless_mt7925::{
+    ftm::{
+        TimingReport,
+        admission::{BindingError, FeedbackError, FrameBinding},
+    },
+    mac_rx,
+};
+
+struct BindingFixture {
+    rx: mac_rx::Metadata,
+    frame: Ftm<'static>,
+    feedback: Ftm<'static>,
+    feedback_rx: mac_rx::Metadata,
+    input: ReportInput,
+    expected: Expectation,
+}
+
+fn binding_fixture() -> Result<BindingFixture, String> {
+    // Original first two NZPjJa receive frames and raw timing report.
+    let records = &include_bytes!("ftm/native-burst.bin")[3..];
+    let (len, rest) = records.split_first_chunk::<2>().ok_or("length")?;
+    let (raw, rest) = rest
+        .split_at_checked(usize::from(u16::from_le_bytes(*len)))
+        .ok_or("frame")?;
+    let (tmr, rest) = rest.split_first_chunk::<48>().ok_or("TMR")?;
+    let (timing, records) = rest.split_first_chunk::<67>().ok_or("timing input")?;
+    let (len, rest) = records.split_first_chunk::<2>().ok_or("next length")?;
+    let next = rest
+        .get(..usize::from(u16::from_le_bytes(*len)))
+        .ok_or("next frame")?;
+    let rx = mac_rx::parse(raw.chunks(7)).map_err(|e| format!("{e:?}"))?;
+    let next_rx = mac_rx::parse(next.chunks(7)).map_err(|e| format!("{e:?}"))?;
+    let frame = Ftm::parse(Frame::parse(&raw[rx.offset..]).map_err(|e| format!("{e:?}"))?)
+        .map_err(|e| format!("{e:?}"))?;
+    let feedback = Ftm::parse(Frame::parse(&next[next_rx.offset..]).map_err(|e| format!("{e:?}"))?)
+        .map_err(|e| format!("{e:?}"))?;
+    let input = parse_report_input(tmr, timing)?;
+
+    let one = NonZeroU64::MIN;
+    let id = ExchangeId {
+        scope: Scope {
+            device: one,
+            radio: one,
+            interface: Some(one),
+            link: Some(one),
+            peer: Some(one),
+        },
+        channel_generation: one,
+        session: one,
+        measurement: one,
+    };
+    let clock = Clock {
+        domain: one,
+        hz: NonZeroU64::new(1_000_000_000).ok_or("clock")?,
+    };
+    let expected = Expectation {
+        id,
+        dialog: NonZeroU8::new(12).ok_or("dialog")?,
+        local: Address::new(frame.header().addresses.receiver).ok_or("local")?,
+        peer: Address::new(frame.header().addresses.transmitter).ok_or("peer")?,
+        bssid: frame.header().addresses.bssid,
+        started: Stamp {
+            clock,
+            ticks: 10_000_000,
+        },
+        timeout_ns: NonZeroU64::new(100_000_000).ok_or("timeout")?,
+    };
+    Ok(BindingFixture {
+        rx,
+        frame,
+        feedback,
+        feedback_rx: next_rx,
+        input,
+        expected,
+    })
+}
+
+fn retire_fixture(
+    owner: EngineOwner,
+    input: ReportInput,
+) -> Result<wireless_mt7925::ftm::engine::RetiredReport, String> {
+    let mut device = Device::new();
+    let mut tx =
+        ReportTransaction::new(owner, input, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .map_err(|_| "report transaction")?;
+    assert!(matches!(
+        tx.advance(&mut device, NonZeroU32::MAX)
+            .map_err(|e| format!("{e:?}"))?,
+        ReportProgress::Complete(_)
+    ));
+    tx.retire(&mut device).map_err(|e| format!("{e:?}"))
+}
+
+#[test]
+fn frame_binding_rejects_bad_descriptor_or_exchange_identity() -> Result<(), String> {
+    let BindingFixture {
+        rx,
+        frame,
+        input,
+        expected,
+        ..
+    } = binding_fixture()?;
+    let owner = Device::new().verify_owner().map_err(|e| format!("{e:?}"))?;
+    let report = input.report;
+    let mut wrong_rx = rx;
+    wrong_rx.raw[3] ^= 1 << 24;
+    assert!(matches!(
+        FrameBinding::new(owner, expected, rx.channel, &wrong_rx, frame, report),
+        Err(BindingError::Receive)
+    ));
+    let mut wrong_report = report;
+    wrong_report.selector ^= 1;
+    assert!(matches!(
+        FrameBinding::new(owner, expected, rx.channel, &rx, frame, wrong_report),
+        Err(BindingError::Identity)
+    ));
+    let wrong = Expectation {
+        dialog: NonZeroU8::new(13).ok_or("dialog")?,
+        ..expected
+    };
+    assert!(matches!(
+        FrameBinding::new(owner, wrong, rx.channel, &rx, frame, report),
+        Err(BindingError::Identity)
+    ));
+    let binding = FrameBinding::new(owner, expected, rx.channel, &rx, frame, report)
+        .map_err(|e| format!("{e:?}"))?;
+    let retired = retire_fixture(owner, input)?;
+    let foreign = ExchangeId {
+        session: NonZeroU64::new(2).ok_or("session")?,
+        ..expected.id
+    };
+    assert!(matches!(
+        binding.attribute(retired, foreign),
+        Err(BindingError::Identity)
+    ));
+    // Same wrapping selector and peer do not permit substitution of raw input.
+    let mut changed = input;
+    changed.report.input_ticks += 1;
+    let binding = FrameBinding::new(owner, expected, rx.channel, &rx, frame, report)
+        .map_err(|e| format!("{e:?}"))?;
+    assert!(matches!(
+        binding.attribute(retire_fixture(owner, changed)?, expected.id),
+        Err(BindingError::Identity)
+    ));
+    Ok(())
+}
+
+#[test]
+fn retired_report_is_attributed_once_to_original_frame_and_shared_feedback_owner()
+-> Result<(), String> {
+    let BindingFixture {
+        rx,
+        frame,
+        feedback,
+        feedback_rx,
+        input,
+        expected,
+    } = binding_fixture()?;
+    let owner = Device::new().verify_owner().map_err(|e| format!("{e:?}"))?;
+    let binding = FrameBinding::new(owner, expected, rx.channel, &rx, frame, input.report)
+        .map_err(|e| format!("{e:?}"))?;
+    let retired = retire_fixture(owner, input)?;
+    let attributed = binding
+        .attribute(retired, expected.id)
+        .map_err(|e| format!("{e:?}"))?;
+    let (measurement, history, mut pending) = attributed.into_parts();
+    assert_eq!(measurement.input, input);
+    assert_eq!(history.residual(), Some(8));
+    let received = Stamp {
+        clock: expected.started.clock,
+        ticks: 35_500_000,
+    };
+    let capture = Capture {
+        id: expected.id,
+        received,
+        validity: [Validity::Unknown; 2],
+        clock: PairClock::Unknown,
+    };
+    let foreign = ExchangeId {
+        session: NonZeroU64::new(2).ok_or("session")?,
+        ..expected.id
+    };
+    assert!(matches!(
+        pending.accept(foreign, capture, received, &feedback_rx, feedback),
+        Err(FeedbackError::Correlation(CorrelationError::Identity))
+    ));
+    pending
+        .accept(expected.id, capture, received, &feedback_rx, feedback)
+        .map_err(|e| format!("{e:?}"))?;
+    let feedback = pending.report().ok_or("correlated report")?;
+    assert_eq!(feedback.provenance(), (expected, capture));
+    assert!(matches!(
+        pending.accept(
+            expected.id,
+            capture,
+            received,
+            &feedback_rx,
+            feedback.frame()
+        ),
+        Err(FeedbackError::Correlation(CorrelationError::Duplicate))
+    ));
+    Ok(())
+}
+
+fn terminal_fixture() -> Result<(BindingFixture, Stamp, Stamp), String> {
+    let mut data = &include_bytes!("ftm/native-burst.bin")[..];
+    while let Some((header, rest)) = data.split_first_chunk::<3>() {
+        data = rest;
+        let mut last = None;
+        for _ in 0..header[1] {
+            let (len, rest) = data.split_first_chunk::<2>().ok_or("length")?;
+            let (raw, rest) = rest
+                .split_at_checked(usize::from(u16::from_le_bytes(*len)))
+                .ok_or("frame")?;
+            let (tmr, rest) = rest.split_first_chunk::<48>().ok_or("TMR")?;
+            let (timing, rest) = rest.split_first_chunk::<67>().ok_or("timing")?;
+            data = rest;
+            last = Some((raw, tmr, timing));
+        }
+        if header[2] == 0 {
+            continue;
+        }
+        let (raw, tmr, timing) = last.ok_or("last measurement")?;
+        let (times, rest) = data.split_first_chunk::<16>().ok_or("terminal times")?;
+        let (len, rest) = rest.split_first_chunk::<2>().ok_or("terminal length")?;
+        let next = rest
+            .get(..usize::from(u16::from_le_bytes(*len)))
+            .ok_or("terminal frame")?;
+        let rx = mac_rx::parse(raw.chunks(7)).map_err(|e| format!("{e:?}"))?;
+        let feedback_rx = mac_rx::parse(next.chunks(7)).map_err(|e| format!("{e:?}"))?;
+        let frame = Ftm::parse(Frame::parse(&raw[rx.offset..]).map_err(|e| format!("{e:?}"))?)
+            .map_err(|e| format!("{e:?}"))?;
+        let feedback =
+            Ftm::parse(Frame::parse(&next[feedback_rx.offset..]).map_err(|e| format!("{e:?}"))?)
+                .map_err(|e| format!("{e:?}"))?;
+        let input = parse_report_input(tmr, timing)?;
+        let mut expected = binding_fixture()?.expected;
+        expected.dialog = frame.dialog().ok_or("last dialog")?;
+        expected.started.ticks = 2_721_166_145_277;
+        let received = Stamp {
+            clock: expected.started.clock,
+            ticks: u64::from_le_bytes(times[..8].try_into().map_err(|_| "arrival")?),
+        };
+        let finished = Stamp {
+            clock: expected.started.clock,
+            ticks: u64::from_le_bytes(times[8..].try_into().map_err(|_| "end")?),
+        };
+        return Ok((
+            BindingFixture {
+                rx,
+                frame,
+                feedback,
+                feedback_rx,
+                input,
+                expected,
+            },
+            received,
+            finished,
+        ));
+    }
+    Err("terminal capture absent".into())
+}
+
+#[test]
+fn feedback_without_timing_report_can_arrive_before_preceding_engine_retires() -> Result<(), String>
+{
+    let (
+        BindingFixture {
+            rx,
+            frame,
+            feedback,
+            feedback_rx,
+            input,
+            expected,
+        },
+        received,
+        finished,
+    ) = terminal_fixture()?;
+    assert_eq!(frame.dialog().map(NonZeroU8::get), Some(23));
+    assert_eq!(feedback.dialog(), None);
+    assert_eq!(finished.elapsed_ns(received), Some(2_016));
+    let mut device = Device::new();
+    let owner = device.verify_owner().map_err(|e| format!("{e:?}"))?;
+    let mut binding = FrameBinding::new(owner, expected, rx.channel, &rx, frame, input.report)
+        .map_err(|e| format!("{e:?}"))?;
+    let mut tx =
+        ReportTransaction::new(owner, input, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .map_err(|_| "report transaction")?;
+    assert_eq!(
+        tx.advance(&mut device, NonZeroU32::MIN)
+            .map_err(|e| format!("{e:?}"))?,
+        ReportProgress::Pending
+    );
+    let capture = Capture {
+        id: expected.id,
+        received,
+        validity: [Validity::Unknown; 2],
+        clock: PairClock::Unknown,
+    };
+    let mut bad = feedback_rx;
+    bad.raw[3] |= 1 << 24;
+    assert_eq!(
+        binding.accept_feedback(expected.id, capture, received, &bad, feedback),
+        Err(FeedbackError::Receive)
+    );
+    binding
+        .accept_feedback(expected.id, capture, received, &feedback_rx, feedback)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        binding.accept_feedback(expected.id, capture, received, &feedback_rx, feedback),
+        Err(FeedbackError::Correlation(CorrelationError::Duplicate))
+    );
+    assert!(matches!(
+        tx.advance(&mut device, NonZeroU32::MAX)
+            .map_err(|e| format!("{e:?}"))?,
+        ReportProgress::Complete(_)
+    ));
+    let retired = tx.retire(&mut device).map_err(|e| format!("{e:?}"))?;
+    let (measurement, _, mut retained) = binding
+        .attribute(retired, expected.id)
+        .map_err(|e| format!("{e:?}"))?
+        .into_parts();
+    assert_eq!(measurement.input, input);
+    let report = retained.report().ok_or("early feedback lost")?;
+    assert_eq!(report.provenance(), (expected, capture));
+    assert_eq!(report.frame(), feedback);
+    assert_eq!(
+        retained.accept(expected.id, capture, finished, &feedback_rx, feedback),
+        Err(FeedbackError::Correlation(CorrelationError::Duplicate))
+    );
+    Ok(())
+}
+
+struct SparseFrame {
+    stamp: u64,
+    rx: mac_rx::Metadata,
+    frame: Ftm<'static>,
+    timing: Option<(&'static [u8; 48], &'static [u8; 67])>,
+}
+
+fn sparse_frames(data: &mut &'static [u8]) -> Result<Vec<SparseFrame>, String> {
+    let (count, mut rest) = data.split_first().ok_or("count")?;
+    let mut frames = Vec::new();
+    for _ in 0..*count {
+        let (stamp, tail) = rest.split_first_chunk::<8>().ok_or("stamp")?;
+        let (len, tail) = tail.split_first_chunk::<2>().ok_or("length")?;
+        let (raw, tail) = tail
+            .split_at_checked(usize::from(u16::from_le_bytes(*len)))
+            .ok_or("frame")?;
+        let (present, tail) = tail.split_first().ok_or("receipt presence")?;
+        let timing = match present {
+            0 => {
+                rest = tail;
+                None
+            }
+            1 => {
+                let (tmr, tail) = tail.split_first_chunk::<48>().ok_or("TMR")?;
+                let (timing, tail) = tail.split_first_chunk::<67>().ok_or("timing")?;
+                rest = tail;
+                Some((tmr, timing))
+            }
+            _ => return Err("invalid receipt presence".into()),
+        };
+        let rx = mac_rx::parse(raw.chunks(7)).map_err(|e| format!("{e:?}"))?;
+        let frame = Ftm::parse(Frame::parse(&raw[rx.offset..]).map_err(|e| format!("{e:?}"))?)
+            .map_err(|e| format!("{e:?}"))?;
+        frames.push(SparseFrame {
+            stamp: u64::from_le_bytes(*stamp),
+            rx,
+            frame,
+            timing,
+        });
+    }
+    *data = rest;
+    Ok(frames)
+}
+
+fn sparse_pair(
+    tmr: &[u8; 48],
+    timing: &[u8; 67],
+) -> Result<(ReportInput, wireless_mt7925::ftm::Pair), String> {
+    use wireless_mt7925::ftm::{
+        correction::{SecondLane, TimestampCorrection},
+        fine::FineEstimate,
+    };
+
+    let input = parse_report_input(tmr, timing)?;
+    let fine = FineEstimate::new(i16::from_le_bytes(
+        timing[32..34].try_into().map_err(|_| "fine")?,
+    ))
+    .ok_or("fine domain")?;
+    let corrected = TimestampCorrection::calculate(
+        input.report,
+        SecondLane::Ordinary(input.phy),
+        fine,
+        input.table,
+        input.bias,
+    )
+    .ok_or("correction")?;
+    assert_eq!(
+        corrected.pair.first,
+        u64::from_le_bytes(timing[39..47].try_into().map_err(|_| "first")?)
+    );
+    assert_eq!(
+        corrected.pair.second,
+        u64::from_le_bytes(timing[47..55].try_into().map_err(|_| "second")?)
+    );
+    assert_eq!(corrected.next_bias, input.bias);
+    Ok((input, corrected.pair))
+}
+
+struct SparseCase {
+    name: &'static str,
+    frame_count: usize,
+    delivered: &'static [usize],
+    feedback: &'static [(usize, usize, i64)],
+    ambiguous: &'static [(usize, &'static [usize])],
+    duplicates: &'static [(usize, usize)],
+}
+
+const SPARSE_CASES: &[SparseCase] = &[
+    SparseCase {
+        name: "1gVOm9",
+        frame_count: 32,
+        delivered: &[
+            0, 2, 4, 6, 8, 10, 12, 13, 15, 17, 19, 20, 22, 24, 26, 27, 29, 31,
+        ],
+        feedback: &[
+            (0, 1, 1_763_184),
+            (2, 3, 1_762_481),
+            (4, 5, 1_765_488),
+            (6, 7, 1_765_226),
+            (8, 9, 1_765_374),
+            (10, 11, 1_875_283),
+            (13, 14, 2_273_731),
+            (15, 16, 1_765_456),
+            (17, 18, 1_764_850),
+            (19, 20, 2_189_342),
+            (20, 21, 1_764_036),
+            (22, 23, 1_818_273),
+            (24, 25, 1_765_026),
+            (26, 27, 1_765_241),
+            (27, 28, 1_846_801),
+            (29, 30, 1_763_724),
+        ],
+        ambiguous: &[(12, &[11])],
+        duplicates: &[(10, 12)],
+    },
+    SparseCase {
+        name: "uOxFfo",
+        frame_count: 20,
+        delivered: &[
+            0, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        ],
+        feedback: &[
+            (0, 1, 2_144_536),
+            (2, 3, 1_762_756),
+            (3, 4, 1_765_433),
+            (5, 6, 2_208_137),
+            (6, 7, 1_862_841),
+            (7, 8, 1_761_838),
+            (8, 9, 1_768_701),
+            (9, 10, 1_766_058),
+            (10, 11, 1_765_025),
+            (11, 12, 2_188_711),
+            (12, 13, 1_764_873),
+            (13, 14, 1_764_334),
+            (14, 15, 2_296_824),
+            (15, 16, 1_767_933),
+            (16, 17, 1_762_972),
+            (17, 18, 1_762_098),
+            (18, 19, 2_223_062),
+        ],
+        ambiguous: &[],
+        duplicates: &[],
+    },
+    SparseCase {
+        name: "cy5stl",
+        frame_count: 31,
+        delivered: &[
+            0, 2, 4, 6, 7, 9, 11, 13, 15, 16, 17, 19, 21, 23, 25, 27, 28, 30,
+        ],
+        feedback: &[
+            (0, 1, 2_187_978),
+            (2, 3, 1_762_807),
+            (4, 5, 1_763_524),
+            (6, 7, 1_763_591),
+            (7, 8, 1_856_916),
+            (9, 10, 1_764_336),
+            (11, 12, 1_764_267),
+            (13, 14, 1_760_287),
+            (15, 16, 1_761_313),
+            (16, 17, 1_762_023),
+            (17, 18, 1_764_251),
+            (19, 20, 2_192_281),
+            (21, 22, 1_762_223),
+            (23, 24, 1_763_212),
+            (25, 26, 1_763_652),
+            (27, 28, 1_763_393),
+            (28, 29, 1_762_627),
+        ],
+        ambiguous: &[],
+        duplicates: &[],
+    },
+    SparseCase {
+        name: "Pge0WS",
+        frame_count: 31,
+        delivered: &[
+            0, 1, 2, 4, 5, 6, 7, 9, 11, 12, 13, 15, 16, 17, 18, 20, 21, 23, 25, 26, 28, 30,
+        ],
+        feedback: &[
+            (0, 1, 1_764_565),
+            (1, 2, 1_825_984),
+            (2, 3, 1_763_511),
+            (4, 5, 1_762_146),
+            (5, 6, 1_762_587),
+            (6, 7, 1_842_339),
+            (7, 8, 1_763_871),
+            (9, 10, 1_764_946),
+            (11, 12, 1_763_081),
+            (12, 13, 2_201_838),
+            (13, 14, 1_848_874),
+            (15, 16, 1_762_728),
+            (16, 17, 1_761_664),
+            (17, 18, 1_766_589),
+            (18, 19, 1_760_877),
+            (20, 21, 2_254_022),
+            (21, 22, 1_764_081),
+            (23, 24, 1_764_837),
+            (25, 26, 1_765_005),
+            (26, 27, 1_763_170),
+            (28, 29, 1_764_804),
+        ],
+        ambiguous: &[],
+        duplicates: &[],
+    },
+    SparseCase {
+        name: "f1svtQ",
+        frame_count: 20,
+        delivered: &[
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        ],
+        feedback: &[
+            (0, 1, 1_871_079),
+            (1, 2, 2_188_220),
+            (2, 3, 1_817_167),
+            (3, 4, 1_762_667),
+            (4, 5, 1_764_732),
+            (5, 6, 1_761_938),
+            (6, 7, 1_764_240),
+            (7, 8, 2_320_758),
+            (8, 9, 1_709_628),
+            (9, 10, 1_762_594),
+            (10, 11, 1_761_790),
+            (11, 12, 1_763_900),
+            (12, 13, 1_761_504),
+            (13, 14, 1_761_684),
+            (14, 15, 1_762_327),
+            (15, 16, 1_764_219),
+            (16, 17, 1_764_484),
+            (17, 18, 1_763_876),
+            (18, 19, 1_868_189),
+        ],
+        ambiguous: &[],
+        duplicates: &[],
+    },
+];
+
+const fn sparse_capture(expected: Expectation, frame: &SparseFrame) -> Capture {
+    Capture {
+        id: expected.id,
+        received: Stamp {
+            clock: expected.started.clock,
+            ticks: frame.stamp,
+        },
+        validity: [Validity::Unknown; 2],
+        clock: PairClock::Unknown,
+    }
+}
+
+fn check_sparse_case(case: &SparseCase, frames: &[SparseFrame]) -> Result<(), String> {
+    assert_eq!(frames.len(), case.frame_count, "{}", case.name);
+    let mut delivered = Vec::new();
+    let mut paired = 0;
+    for (index, source) in frames.iter().enumerate() {
+        let Some((tmr, timing)) = source.timing else {
+            continue;
+        };
+        delivered.push(index);
+        let (input, pair) = sparse_pair(tmr, timing)?;
+        assert_eq!(
+            input.report.rx_vector_candidate().map(NonZeroU8::get),
+            Some(source.rx.rx_vector_sequence())
+        );
+        assert_eq!(
+            input.report.address,
+            source.frame.header().addresses.transmitter
+        );
+        let Some(dialog) = source.frame.dialog() else {
+            assert_eq!(index + 1, frames.len());
+            continue;
+        };
+        let mut expected = binding_fixture()?.expected;
+        expected.dialog = dialog;
+        expected.started.ticks = source.stamp;
+        expected.id.measurement =
+            NonZeroU64::new(u64::try_from(index).map_err(|_| "index")? + 1).ok_or("measurement")?;
+        let owner = EngineOwner {
+            epoch: EPOCH,
+            report: expected.id.measurement,
+        };
+        let mut binding = FrameBinding::new(
+            owner,
+            expected,
+            source.rx.channel,
+            &source.rx,
+            source.frame,
+            input.report,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        // A retransmission has its own RX identity. A receipt must not
+        // be attributed to a different reception of the same dialog.
+        if let Some(&(_, others)) = case.ambiguous.iter().find(|&&(i, _)| i == index) {
+            assert!(source.frame.header().control.retry());
+            for &other in others {
+                let prior = &frames[other];
+                assert_eq!(prior.frame.dialog(), Some(dialog));
+                assert!(matches!(
+                    FrameBinding::new(
+                        owner,
+                        expected,
+                        source.rx.channel,
+                        &prior.rx,
+                        prior.frame,
+                        input.report,
+                    ),
+                    Err(BindingError::Identity)
+                ));
+            }
+            // The peer token alone cannot resolve which attempt produced
+            // the turnaround. Keep the receipt unpaired.
+            continue;
+        }
+        let &(_, next_index, residual) = case
+            .feedback
+            .iter()
+            .find(|&&(i, _, _)| i == index)
+            .ok_or("feedback index")?;
+        let next = &frames[next_index];
+        let capture = sparse_capture(expected, next);
+        binding
+            .accept_feedback(expected.id, capture, capture.received, &next.rx, next.frame)
+            .map_err(|e| format!("{e:?}"))?;
+        let feedback = next.frame.feedback().ok_or("feedback")?;
+        let local = pair.reporting_ticks().map_err(|e| format!("{e:?}"))?;
+        let local = i64::try_from(local.first - local.second).map_err(|_| "local")?;
+        let remote =
+            i64::try_from(feedback.toa.ticks() - feedback.tod.ticks()).map_err(|_| "remote")?;
+        assert_eq!(remote - local, residual);
+        for &(_, duplicate_index) in case.duplicates.iter().filter(|&&(i, _)| i == index) {
+            let retry = &frames[duplicate_index];
+            let duplicate = sparse_capture(expected, retry);
+            assert_eq!(
+                binding.accept_feedback(
+                    expected.id,
+                    duplicate,
+                    duplicate.received,
+                    &retry.rx,
+                    retry.frame
+                ),
+                Err(FeedbackError::Correlation(CorrelationError::Duplicate))
+            );
+        }
+        paired += 1;
+    }
+    assert_eq!(delivered, case.delivered, "{}", case.name);
+    assert_eq!(paired, case.feedback.len(), "{}", case.name);
+    Ok(())
+}
+
+#[test]
+fn sparse_native_capture_preserves_report_identity_and_independent_feedback() -> Result<(), String>
+{
+    // All original fresh RX frames, including sparse and complete bursts,
+    // missing receipts, retransmitted measurements, and terminal feedback.
+    let mut data = &include_bytes!("ftm/native-sparse.bin")[..];
+    for case in SPARSE_CASES {
+        let frames = sparse_frames(&mut data)?;
+        check_sparse_case(case, &frames).map_err(|error| format!("{}: {error}", case.name))?;
+    }
+    assert_eq!(data, []);
+    Ok(())
+}
