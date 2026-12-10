@@ -22,6 +22,9 @@ pub const END_PID: u8 = 127;
 pub const PID_COUNT: usize = (END_PID - FIRST_PID) as usize;
 /// Reference timeout, measured after both data ownership completions.
 pub const TIMEOUT_MS: u64 = 250;
+/// Ordinary-data TXS sampling interval, matching the PCI firmware driver's
+/// quarter-second request cadence. Mandatory control status is independent.
+pub const SAMPLE_INTERVAL_MS: u64 = 250;
 
 /// Identity of one firmware station lifetime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,9 +84,10 @@ pub enum ArrivalOrder {
     RetirementFirst,
 }
 
-/// Host observations of the original report/CPU-owner join. The caller
-/// samples the same monotonic millisecond clock under the status lock.
-/// Neither timestamp is an over-the-air TX time or firmware clock mapping.
+/// Host observations of the original report/CPU-owner join.
+///
+/// The caller samples the same monotonic millisecond clock under the status
+/// lock. Neither timestamp is an over-the-air TX time or firmware clock mapping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReportTiming {
     /// First accepted report, not a later duplicate.
@@ -324,6 +328,8 @@ pub struct Pool<S> {
     cursor: u32,
     serial: u64,
     closing: bool,
+    sample: Option<u8>,
+    sample_after_ms: u64,
 }
 
 impl<S: Storage> Pool<S> {
@@ -353,6 +359,8 @@ impl<S: Storage> Pool<S> {
             cursor: 0,
             serial: 0,
             closing: false,
+            sample: None,
+            sample_after_ms: 0,
         })
     }
 
@@ -498,6 +506,29 @@ impl<S: Storage> Pool<S> {
         Ok(ticket)
     }
 
+    /// Opportunistically track an ordinary ACK-eligible data packet.
+    ///
+    /// Sample at most one live or quarantined PID per station. Leave at
+    /// least one free slot for mandatory status and limit admission to the
+    /// physical reference cadence. A missing sample cannot consume further
+    /// PID slots until the original late report or station retirement.
+    /// No sample is itself a legitimate untracked-data policy decision.
+    ///
+    /// # Errors
+    /// Closed admission or an inconsistent/exhausted original PID owner.
+    pub fn reserve_sample(&mut self, now_ms: u64) -> Result<Option<Ticket>, Error> {
+        if self.closing {
+            return Err(Error::Closed);
+        }
+        if self.sample.is_some() || now_ms < self.sample_after_ms || self.free.count_ones() < 2 {
+            return Ok(None);
+        }
+        let ticket = self.reserve()?;
+        self.sample = Some(ticket.pid());
+        self.sample_after_ms = now_ms.saturating_add(SAMPLE_INTERVAL_MS);
+        Ok(Some(ticket))
+    }
+
     fn index(&self, ticket: Ticket) -> Result<usize, Error> {
         if ticket.station != self.station {
             return Err(Error::WrongStation);
@@ -521,6 +552,12 @@ impl<S: Storage> Pool<S> {
         self.storage.slots_mut()[index].0 = State::Free;
         self.free |= 1_u128 << index;
         self.waiting &= !(1_u128 << index);
+        if self
+            .sample
+            .is_some_and(|pid| usize::from(pid - FIRST_PID) == index)
+        {
+            self.sample = None;
+        }
     }
 
     /// Check publication eligibility without changing the reservation.

@@ -254,6 +254,8 @@ impl Account {
         };
         let report = if publication.mac().status_requested() {
             ReportPolicy::Required
+        } else if !publication.route().control() && !policy.flags.has(Flags::NO_ACK) {
+            ReportPolicy::Sampled
         } else {
             ReportPolicy::Untracked
         };

@@ -27,7 +27,7 @@ use wireless_mt7925::{
     mac_tx::Flags,
     mac_txs::Status,
     session::Epoch,
-    status::{self, Observation, Pool, Station, Ticket},
+    status::{self, Observation, Pool, Station},
     token, tx,
     tx_admission::Authority,
     txfree::{Record, Release},
@@ -49,7 +49,11 @@ pub(crate) enum Evidence {
 
 /// Explicit request for a separate firmware TX status.
 pub(crate) enum ReportPolicy {
+    /// Original packet does not require separate status.
     Untracked,
+    /// Ordinary ACK-eligible data may be sampled without mandatory pressure.
+    Sampled,
+    /// Original control/management owner requires terminal status.
     Required,
 }
 
@@ -246,6 +250,10 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
         let pool = table.station(station)?;
         match policy {
             ReportPolicy::Required => pool.reserve().map(Lease::Tracked),
+            ReportPolicy::Sampled => match pool.reserve_sample(monotonic_ms())? {
+                Some(ticket) => Ok(Lease::Tracked(ticket)),
+                None => pool.admit_untracked().map(Lease::Untracked),
+            },
             ReportPolicy::Untracked => pool.admit_untracked().map(Lease::Untracked),
         }
     }
@@ -669,7 +677,8 @@ impl<T: Send + 'static, C: Delivery<T>> TxService<Mapped<T>, Arc<StatusService<T
             });
         }
         if packet.station.wlan != packet.request.wlan
-            || matches!(policy, ReportPolicy::Required) && packet.request.flags.has(Flags::NO_ACK)
+            || !matches!(policy, ReportPolicy::Untracked)
+                && packet.request.flags.has(Flags::NO_ACK)
         {
             return Err(SubmitFailure {
                 problem: SubmitProblem::Status(status::Error::State),

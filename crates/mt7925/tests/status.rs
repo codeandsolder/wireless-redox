@@ -437,3 +437,118 @@ fn quiesced_reopen_retains_pid_quarantine() -> Result<(), Error> {
     assert_ne!(pool.reserve()?, ticket);
     Ok(())
 }
+
+#[test]
+fn ordinary_samples_preserve_mandatory_capacity_and_quarantine_only_one_pid() -> Result<(), Error> {
+    let key = station(2, 1, 1)?;
+    let mut pool = pool::<3>(key)?;
+    let sample = pool.reserve_sample(0)?.ok_or(Error::State)?;
+    assert_eq!(pool.reserve_sample(1)?, None);
+    let mandatory_a = pool.reserve()?;
+    let mandatory_b = pool.reserve()?;
+    assert_eq!(pool.available(), 0);
+    pool.cancel_unpublished(mandatory_a)?;
+    pool.cancel_unpublished(mandatory_b)?;
+
+    pool.publish(sample)?;
+    assert_eq!(
+        pool.retire(sample, 17, 1).map_err(|error| error.reason)?,
+        None
+    );
+    let completion = pool.expire_one(251).ok_or(Error::State)?;
+    assert_eq!(*completion.owner(), 17);
+    assert_eq!(completion.receipt().ticket(), sample);
+    assert_eq!(*completion.receipt().outcome(), Outcome::Timeout);
+    assert_eq!(pool.pressure().quarantined, 1);
+    // Repeated optional requests cannot exhaust the remaining slots.
+    for now in [252, 1000, 100_000, u64::MAX] {
+        assert_eq!(pool.reserve_sample(now)?, None);
+        let untracked = pool.admit_untracked()?;
+        pool.release_untracked(untracked)
+            .map_err(|(error, _)| error)?;
+    }
+    let control = pool.reserve()?;
+    pool.cancel_unpublished(control)?;
+    assert_eq!(
+        pool.report(key.epoch, wire(sample, false), 300),
+        Observation::Late
+    );
+    assert_eq!(pool.pressure().quarantined, 0);
+    let next = pool.reserve_sample(300)?.ok_or(Error::State)?;
+    assert_ne!(sample, next);
+    pool.cancel_unpublished(next)?;
+    assert_eq!(pool.available(), 3);
+    Ok(())
+}
+
+#[test]
+fn sample_cadence_respects_private_cancellation_and_required_pressure() -> Result<(), Error> {
+    let key = station(3, 1, 1)?;
+    let mut one = pool::<1>(key)?;
+    assert_eq!(one.reserve_sample(0)?, None);
+    let required = one.reserve()?;
+    assert_eq!(one.reserve_sample(0)?, None);
+    one.cancel_unpublished(required)?;
+    one.close();
+    assert_eq!(one.reserve_sample(1000), Err(Error::Closed));
+
+    let mut pool = pool::<2>(key)?;
+    let required = pool.reserve()?;
+    assert_eq!(pool.reserve_sample(10)?, None);
+    pool.cancel_unpublished(required)?;
+    let sample = pool.reserve_sample(10)?.ok_or(Error::State)?;
+    pool.publish(sample)?;
+    pool.unpublish(sample)?;
+    pool.cancel_unpublished(sample)?;
+    assert_eq!(pool.reserve_sample(259)?, None);
+    let next = pool.reserve_sample(260)?.ok_or(Error::State)?;
+    pool.publish(next)?;
+    assert_eq!(
+        pool.report(key.epoch, wire(next, false), 261),
+        Observation::Stored
+    );
+    let completion = pool
+        .retire(next, 21, 262)
+        .map_err(|error| error.reason)?
+        .ok_or(Error::State)?;
+    assert_eq!(*completion.owner(), 21);
+    assert_eq!(completion.receipt().ticket(), next);
+    assert_eq!(pool.reserve_sample(509)?, None);
+    let next = pool.reserve_sample(510)?.ok_or(Error::State)?;
+    pool.cancel_unpublished(next)?;
+    Ok(())
+}
+
+#[test]
+fn sample_quarantine_survives_quiesced_station_update_and_late_report() -> Result<(), Error> {
+    let key = station(5, 1, 1)?;
+    let mut pool = pool::<2>(key)?;
+    let sample = pool.reserve_sample(100)?.ok_or(Error::State)?;
+    pool.publish(sample)?;
+    assert_eq!(
+        pool.retire(sample, 5, 101).map_err(|error| error.reason)?,
+        None
+    );
+    assert!(pool.expire_one(351).is_some());
+    pool.close();
+    pool.reopen_quiesced()?;
+    assert_eq!(pool.reserve_sample(1000)?, None);
+    assert_eq!(
+        pool.report(key.epoch, wire(sample, false), 1001),
+        Observation::Late
+    );
+    let next = pool.reserve_sample(1001)?.ok_or(Error::State)?;
+    pool.publish(next)?;
+    assert_eq!(
+        pool.retire(next, 6, 1002).map_err(|error| error.reason)?,
+        None
+    );
+    pool.close();
+    let canceled = pool.drain_one_after_fence()?.ok_or(Error::State)?;
+    assert_eq!(*canceled.owner(), 6);
+    assert_eq!(*canceled.receipt().outcome(), Outcome::Canceled);
+    pool.reopen_quiesced()?;
+    let new = pool.reserve_sample(1251)?.ok_or(Error::State)?;
+    pool.cancel_unpublished(new)?;
+    Ok(())
+}
