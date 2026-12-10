@@ -1,0 +1,577 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Offline interpretation of the captured MT7925 hybrid-MLO diagnostic ABI.
+//!
+//! The dispatcher and format strings are recovered from the Wyse firmware.
+//! The generic chip-config envelope has been captured on the exact Wyse
+//! firmware; hminfo itself still requires a live read-only exchange.
+//! This module cannot transmit a request.
+//! All values are raw firmware observations, not calibrated RF measurements.
+
+use crate::{
+    mcu::{self, Command, Operation, Sequence},
+    tlv,
+};
+
+/// Firmware chip-configuration event identifier, in the unified namespace.
+pub const EVENT: u8 = 7;
+/// Chip-configuration record tag; inclusive TLV length is 332 bytes.
+pub const CONFIG_TAG: u16 = 2;
+/// Firmware diagnostic text capacity.
+pub const DATA_CAPACITY: usize = 320;
+/// Fixed configuration body including header and data storage.
+pub const CONFIG_LEN: usize = 8 + DATA_CAPACITY;
+
+/// Diagnostic record geometry or textual-format failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Missing event prefix or incorrect known-record geometry.
+    Geometry,
+    /// Malformed TLV stream.
+    Wire(tlv::Error),
+    /// Multiple chip-configuration records in one response.
+    Duplicate,
+    /// Length exceeds the data storage.
+    Extent,
+    /// Text is empty, contains embedded NUL or is not printable ASCII.
+    Text,
+    /// A complete expected line or numeric field is absent or invalid.
+    Format,
+    /// Missing, repeated or out-of-order lines in a complete snapshot.
+    Snapshot,
+    /// Not the captured solicited diagnostic response envelope.
+    Envelope,
+    /// Response sequence is not the original request's sequence.
+    Sequence,
+}
+
+impl From<tlv::Error> for Error {
+    fn from(error: tlv::Error) -> Self {
+        Self::Wire(error)
+    }
+}
+
+/// One observed chip-configuration response. Header fields are retained
+/// verbatim; the hminfo-specific response needs a physical capture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Record<'a> {
+    /// Four bytes before the TLV stream.
+    pub prefix: [u8; 4],
+    /// Raw configuration identifier.
+    pub id: u16,
+    /// Raw type byte.
+    pub kind: u8,
+    /// Raw response type byte.
+    pub response_type: u8,
+    /// Raw reserved field.
+    pub reserved: [u8; 2],
+    /// Declared response data, not the unused fixed-capacity tail.
+    pub data: &'a [u8],
+    /// Entire original body, including unused bytes.
+    pub body: &'a [u8; CONFIG_LEN],
+}
+
+/// Decode the payload of an externally identified unified chip-config event.
+/// This does not identify which request, if any, generated the event.
+///
+/// # Errors
+/// Invalid TLV stream, known-record geometry or declared data extent.
+pub fn decode(payload: &[u8]) -> Result<Option<Record<'_>>, Error> {
+    let (&prefix, mut input) = payload.split_first_chunk::<4>().ok_or(Error::Geometry)?;
+    let mut result = None;
+    while !input.is_empty() {
+        let (record, rest) = tlv::split(input)?;
+        input = rest;
+        if record.tag != CONFIG_TAG {
+            continue;
+        }
+        let body: &[u8; CONFIG_LEN] = record.body.try_into().map_err(|_| Error::Geometry)?;
+        let len = usize::from(u16::from_le_bytes([body[4], body[5]]));
+        let data = body[8..].get(..len).ok_or(Error::Extent)?;
+        if result
+            .replace(Record {
+                prefix,
+                id: u16::from_le_bytes([body[0], body[1]]),
+                kind: body[2],
+                response_type: body[3],
+                reserved: [body[6], body[7]],
+                data,
+                body,
+            })
+            .is_some()
+        {
+            return Err(Error::Duplicate);
+        }
+    }
+    Ok(result)
+}
+
+impl Record<'_> {
+    /// Borrow printable diagnostic text, accepting a single trailing NUL.
+    /// The caller must independently verify response identity and text type.
+    ///
+    /// # Errors
+    /// Invalid or empty text.
+    pub fn text(&self) -> Result<&str, Error> {
+        let data = self.data.strip_suffix(&[0]).unwrap_or(self.data);
+        if data.is_empty()
+            || !data
+                .iter()
+                .all(|&byte| byte == b'\n' || (b' '..=b'~').contains(&byte))
+        {
+            return Err(Error::Text);
+        }
+        core::str::from_utf8(data).map_err(|_| Error::Text)
+    }
+}
+
+/// The five selectors in the captured handler's exact jump-table order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Selector {
+    /// Global policy and coexistence observation.
+    Global,
+    /// Selected station's raw metrics.
+    Station,
+    /// Raw per-band airtime values and pause parameters.
+    Airtime,
+    /// OBSS, noise and IPI diagnostics.
+    Interference,
+    /// Per-band firmware-estimated throughput-related fields.
+    Throughput,
+}
+
+/// Exact stock diagnostic command descriptor.
+///
+/// The header's SET dialect is independent of the inner type=1
+/// read-only diagnostic selector; the QUERY dialect was not used in the
+/// three successful physical control captures.
+pub const PROBE_COMMAND: Command = Command::Unified {
+    id: 0x0e,
+    operation: Operation::Set,
+};
+/// Fixed request payload size, including the reserved prefix and TLV header.
+pub const REQUEST_LEN: usize = 8 + CONFIG_LEN;
+
+/// A bounded laboratory request. There is deliberately no arbitrary-text
+/// constructor or firmware transmission method.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Probe {
+    /// Previously measured synthetic diagnostic, not RF telemetry.
+    Control,
+    /// Global policy snapshot.
+    Global,
+    /// Station selector with a raw band discriminator 0, 1 or 2.
+    Station(ProbeBand),
+    /// Airtime and pause values.
+    Airtime,
+    /// Interference diagnostics.
+    Interference,
+    /// Estimated throughput diagnostics.
+    Throughput,
+}
+
+/// The three bounded selector-1 indices; these are not host band/link IDs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProbeBand {
+    /// Raw selector zero.
+    Zero,
+    /// Raw selector one.
+    One,
+    /// Raw selector two.
+    Two,
+}
+
+impl Probe {
+    /// Exact fixed diagnostic text including its NUL terminator.
+    #[must_use]
+    pub const fn command_text(self) -> &'static [u8] {
+        match self {
+            Self::Control => b"test 0\0",
+            Self::Global => b"hminfo 0\0",
+            Self::Station(ProbeBand::Zero) => b"hminfo 1 0\0",
+            Self::Station(ProbeBand::One) => b"hminfo 1 1\0",
+            Self::Station(ProbeBand::Two) => b"hminfo 1 2\0",
+            Self::Airtime => b"hminfo 2\0",
+            Self::Interference => b"hminfo 3\0",
+            Self::Throughput => b"hminfo 4\0",
+        }
+    }
+
+    /// The expected line format, or None for the transport control.
+    #[must_use]
+    pub const fn selector(self) -> Option<Selector> {
+        match self {
+            Self::Control => None,
+            Self::Global => Some(Selector::Global),
+            Self::Station(_) => Some(Selector::Station),
+            Self::Airtime => Some(Selector::Airtime),
+            Self::Interference => Some(Selector::Interference),
+            Self::Throughput => Some(Selector::Throughput),
+        }
+    }
+
+    /// Construct the fixed chip-config payload for a laboratory exchange.
+    /// No arbitrary name, SET type or unchecked numeric argument is accepted.
+    #[must_use]
+    pub fn encode(self) -> [u8; REQUEST_LEN] {
+        let mut bytes = [0; REQUEST_LEN];
+        bytes[4..6].copy_from_slice(&CONFIG_TAG.to_le_bytes());
+        bytes[6..8].copy_from_slice(&332_u16.to_le_bytes());
+        bytes[10] = 1;
+        let text = self.command_text();
+        // Every variant has a compile-time literal shorter than 320 bytes.
+        let length = text.len().to_le_bytes();
+        bytes[12..14].copy_from_slice(&length[..2]);
+        bytes[16..16 + text.len()].copy_from_slice(text);
+        bytes
+    }
+}
+
+/// Validate the full stock MCU RX record before header stripping.
+///
+/// The caller must supply
+/// the sequence from the original serialized request, not infer it from
+/// the response. Sequence equality alone cannot authenticate a late reply.
+///
+/// # Errors
+/// Wrong envelope, sequence, TLV or captured diagnostic response type.
+pub fn captured_response(packet: &[u8], sequence: Sequence) -> Result<Record<'_>, Error> {
+    let header = packet
+        .first_chunk::<{ mcu::RX_HEADER_LEN }>()
+        .ok_or(Error::Geometry)?;
+    if packet.len() != mcu::RX_HEADER_LEN + REQUEST_LEN
+        || usize::from(u16::from_le_bytes([header[0], header[1]])) != packet.len()
+        || usize::from(u16::from_le_bytes([header[32], header[33]])) != packet.len() - 32
+        || header[36] != EVENT
+        || header[38] & 6 != 2
+    {
+        return Err(Error::Envelope);
+    }
+    if header[37] != sequence.get() {
+        return Err(Error::Sequence);
+    }
+    let record = decode(&packet[mcu::RX_HEADER_LEN..])?.ok_or(Error::Envelope)?;
+    if record.id != 0 || record.kind != 1 || record.response_type != 3 {
+        return Err(Error::Envelope);
+    }
+    Ok(record)
+}
+
+/// Complete parsed diagnostic lines. Fields retain the firmware's decimal
+/// or hexadecimal representation rather than imposing units or policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Line {
+    /// Global timer, algorithm, supported-link mask, link state.
+    Global {
+        /// Timer enable value.
+        timer: i32,
+        /// Algorithm mode.
+        algorithm: i32,
+        /// Supported-link bit pattern.
+        supported: u32,
+        /// Link state.
+        state: i32,
+    },
+    /// Forced plan, OBSS and BT settings.
+    Forced([i32; 3]),
+    /// Plan, OBSS percentage-like value, BT numerator, noise value.
+    Plan([i32; 4]),
+    /// Current plan, last plan, BT ratio.
+    Current([i32; 3]),
+    /// Beacon RSSI offsets for 2/5, 2/6 and 5/6 pairs.
+    BeaconOffsets([i32; 3]),
+    /// Timer pending value.
+    Timer(i32),
+    /// Firmware WLAN index, raw RF band, long-range flag.
+    Station([i32; 3]),
+    /// Beacon RSSI, data RSSI, RX rate, TX rate, long-range rate, and three
+    /// beacon RSSI backup observations.
+    StationMetrics([i32; 8]),
+    /// Mode, UL, threshold and timer interval.
+    AirtimeMode([i32; 4]),
+    /// Raw band selector and TX/RX airtime fields.
+    Airtime([i32; 3]),
+    /// OBSS enable, check count, three thresholds, three observed values.
+    Obss([i32; 8]),
+    /// Noise enable, check count, noise threshold, three thresholds and
+    /// three observed values.
+    Noise([i32; 9]),
+    /// Three IPI start and three result fields.
+    Ipi([i32; 6]),
+    /// Band (2/5/6), airtime ratio, RX PHY rate and computed throughput.
+    Throughput {
+        /// Band in the diagnostic label, not a radio or link identity.
+        band: u8,
+        /// Original decimal values.
+        values: [i32; 3],
+    },
+}
+
+/// A borrowed iterator over complete text lines. An unterminated last line
+/// is rejected, never interpreted as a complete observation. Blank lines
+/// from the original firmware format strings are ignored.
+#[derive(Clone, Debug)]
+pub struct Lines<'a> {
+    selector: Selector,
+    remaining: &'a str,
+}
+
+impl<'a> Lines<'a> {
+    /// Interpret text using its independently identified selector.
+    #[must_use]
+    pub const fn new(selector: Selector, text: &'a str) -> Self {
+        Self {
+            selector,
+            remaining: text,
+        }
+    }
+}
+
+/// A complete selector response matching the captured firmware's formatting
+/// control flow. This is not a claim of atomic sampling or calibrated values.
+#[derive(Clone, Debug)]
+pub enum Snapshot<'a> {
+    /// Complete original text, with every expected line in firmware order.
+    Complete(Lines<'a>),
+    /// Selector 1 returned no text. Its firmware search can return zero
+    /// length; this does not prove that the host has no associated peer.
+    EmptyStation,
+}
+
+impl Record<'_> {
+    /// Validate a complete response against the selected handler's control
+    /// flow, rather than treating a syntactically complete prefix as a
+    /// whole sample. The original request identity must be established
+    /// independently before selecting this interpretation.
+    ///
+    /// # Errors
+    /// Invalid text, missing, repeated or reordered lines, or unexpected
+    /// raw band labels.
+    pub fn snapshot(&self, selector: Selector) -> Result<Snapshot<'_>, Error> {
+        if self.data.is_empty() && selector == Selector::Station {
+            return Ok(Snapshot::EmptyStation);
+        }
+        let text = self.text()?;
+        let expected = match selector {
+            Selector::Global => 6,
+            Selector::Station => 2,
+            Selector::Airtime => 4,
+            Selector::Interference | Selector::Throughput => 3,
+        };
+        let mut count = 0;
+        for line in Lines::new(selector, text) {
+            let valid = match (selector, count, line?) {
+                (Selector::Global, 0, Line::Global { .. })
+                | (Selector::Global, 1, Line::Forced(_))
+                | (Selector::Global, 2, Line::Plan(_))
+                | (Selector::Global, 3, Line::Current(_))
+                | (Selector::Global, 4, Line::BeaconOffsets(_))
+                | (Selector::Global, 5, Line::Timer(_))
+                | (Selector::Station, 0, Line::Station(_))
+                | (Selector::Station, 1, Line::StationMetrics(_))
+                | (Selector::Airtime, 0, Line::AirtimeMode(_))
+                | (Selector::Interference, 0, Line::Obss(_))
+                | (Selector::Interference, 1, Line::Noise(_))
+                | (Selector::Interference, 2, Line::Ipi(_))
+                | (Selector::Throughput, 0, Line::Throughput { band: 2, .. })
+                | (Selector::Throughput, 1, Line::Throughput { band: 5, .. })
+                | (Selector::Throughput, 2, Line::Throughput { band: 6, .. }) => true,
+                (Selector::Airtime, 1..=3, Line::Airtime([band, _, _])) => count - 1 == band,
+                _ => false,
+            };
+            if !valid {
+                return Err(Error::Snapshot);
+            }
+            count += 1;
+        }
+        if count != expected {
+            return Err(Error::Snapshot);
+        }
+        Ok(Snapshot::Complete(Lines::new(selector, text)))
+    }
+}
+
+impl Iterator for Lines<'_> {
+    type Item = Result<Line, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.remaining.is_empty() {
+                return None;
+            }
+            let Some((line, remaining)) = self.remaining.split_once('\n') else {
+                self.remaining = "";
+                return Some(Err(Error::Format));
+            };
+            self.remaining = remaining;
+            if !line.is_empty() {
+                return Some(parse_line(self.selector, line));
+            }
+        }
+    }
+}
+
+// Split at the original literal delimiters. A number must consume the
+// entire field; prefixes, suffixes and unexpected values are not skipped.
+fn fields<const N: usize>(
+    mut input: &str,
+    labels: [&str; N],
+    suffix: &str,
+) -> Result<[i32; N], Error> {
+    let mut values = [0; N];
+    for (index, label) in labels.into_iter().enumerate() {
+        input = input.strip_prefix(label).ok_or(Error::Format)?;
+        let (value, rest) = if let Some(next) = labels.get(index + 1) {
+            let (value, _) = input.split_once(next).ok_or(Error::Format)?;
+            (value, &input[value.len()..])
+        } else {
+            (input.strip_suffix(suffix).ok_or(Error::Format)?, "")
+        };
+        values[index] = value.parse().map_err(|_| Error::Format)?;
+        input = rest;
+    }
+    Ok(values)
+}
+
+fn global(line: &str) -> Result<Line, Error> {
+    if let Some(rest) = line.strip_prefix("HmTimerEn=") {
+        let (timer, rest) = rest.split_once(", HmAlgMode=").ok_or(Error::Format)?;
+        let (algorithm, rest) = rest.split_once(", SuppLink=0x").ok_or(Error::Format)?;
+        let (supported, state) = rest.split_once(", LinkSts=").ok_or(Error::Format)?;
+        return Ok(Line::Global {
+            timer: timer.parse().map_err(|_| Error::Format)?,
+            algorithm: algorithm.parse().map_err(|_| Error::Format)?,
+            supported: u32::from_str_radix(supported, 16).map_err(|_| Error::Format)?,
+            state: state.parse().map_err(|_| Error::Format)?,
+        });
+    }
+    if line.starts_with("ForcePlan=") {
+        return fields(line, ["ForcePlan=", ", ForceObss=", ",ForceBT="], "").map(Line::Forced);
+    }
+    if line.starts_with("plan=") {
+        return fields(
+            line,
+            ["plan=", ", OBSS_Pcng=", ", BT_Pcng=", "/100, Noise_Pcng="],
+            "",
+        )
+        .map(Line::Plan);
+    }
+    if line.starts_with("CurrPlan=") {
+        return fields(line, ["CurrPlan=", ", LastPlan=", ", BtRatio="], "").map(Line::Current);
+    }
+    if line.starts_with("BcnRssiOffset") {
+        return fields(line, ["BcnRssiOffset[25/26/56]=", "/", "/"], "").map(Line::BeaconOffsets);
+    }
+    fields(line, ["Timer is Pending "], "").map(|[value]| Line::Timer(value))
+}
+
+fn station(line: &str) -> Result<Line, Error> {
+    if line.starts_with("WlanIdx") {
+        return fields(line, ["WlanIdx = ", ", RfBand = ", ", IsLongRange = "], " ")
+            .map(Line::Station);
+    }
+    fields(
+        line,
+        [
+            "Beacon Rssi = ",
+            ", Data Rssi = ",
+            ", RxPhyRate = ",
+            ", TxPhyRate = ",
+            ", LongRangePhyRate = ",
+            ", BcnRssiBk4Probe=",
+            ", BcnRssiBk4LngRange=",
+            ", BcnRssiBk4PeakRange=",
+        ],
+        "",
+    )
+    .map(Line::StationMetrics)
+}
+
+fn airtime(line: &str) -> Result<Line, Error> {
+    if line.starts_with("Mode=") {
+        return fields(
+            line,
+            ["Mode=", ", UL=", ", Threshold=", ", TimerInterval = "],
+            "",
+        )
+        .map(Line::AirtimeMode);
+    }
+    fields(
+        line,
+        ["BandIdx=", ", TxAirTimeInMs=", ", RxAirTimeInMs="],
+        "",
+    )
+    .map(Line::Airtime)
+}
+
+fn interference(line: &str) -> Result<Line, Error> {
+    if line.starts_with("ObssAlgEn=") {
+        return fields(
+            line,
+            [
+                "ObssAlgEn=",
+                ", ChkCnt=",
+                ", PcngThrd[25/26/56]=",
+                "/",
+                "/",
+                ", Obss[2/5/6]=",
+                "/",
+                "/",
+            ],
+            "",
+        )
+        .map(Line::Obss);
+    }
+    if line.starts_with("NoiseAlgEn=") {
+        return fields(
+            line,
+            [
+                "NoiseAlgEn=",
+                ", ChkCnt=",
+                ", NoiseThrd=",
+                ", PcngThrd[25/26/56]=",
+                "/",
+                "/",
+                ", Noise[2/5/6]=",
+                "/",
+                "/",
+            ],
+            "",
+        )
+        .map(Line::Noise);
+    }
+    fields(
+        line,
+        [
+            "IpiStart[2/5/6]=",
+            "/",
+            "/",
+            ", IpiResults[2/5/6]=",
+            "/",
+            "/",
+        ],
+        "",
+    )
+    .map(Line::Ipi)
+}
+
+fn parse_line(selector: Selector, line: &str) -> Result<Line, Error> {
+    match selector {
+        Selector::Global => global(line),
+        Selector::Station => station(line),
+        Selector::Airtime => airtime(line),
+        Selector::Interference => interference(line),
+        Selector::Throughput => {
+            // Validate that all three labels denote the same band.
+            let (band, labels) = match line.as_bytes().first() {
+                Some(b'2') => (2, ["2gAirTimeRatio=", ", 2gRxPhyRate=", ", 2gTput="]),
+                Some(b'5') => (5, ["5gAirTimeRatio=", ", 5gRxPhyRate=", ", 5gTput="]),
+                Some(b'6') => (6, ["6gAirTimeRatio=", ", 6gRxPhyRate=", ", 6gTput="]),
+                _ => return Err(Error::Format),
+            };
+            Ok(Line::Throughput {
+                band,
+                values: fields(line, labels, "")?,
+            })
+        }
+    }
+}

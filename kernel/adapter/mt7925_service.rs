@@ -15,8 +15,8 @@ use wireless_mt7925::{
     pci::{RingKind, RingMemory},
     plane::Disposition,
     pm,
-    session::{Ingress, Session},
-    transport::SessionTransport,
+    session::Session,
+    transport::{Routed, SessionTransport},
 };
 
 use super::{
@@ -133,15 +133,10 @@ impl<E: Events> Commands<E> {
             let Some(frame) = r.mailbox.try_receive(r.scratch.as_mut_slice())? else {
                 return Ok(false);
             };
-            let bytes = r.scratch.as_slice().get(..frame.len).ok_or(EOVERFLOW)?;
-            match r
-                .session
-                .receive(frame.epoch, frame.ring, bytes)
-                .map_err(|_| EIO)?
-            {
-                Ingress::Event(event) => r.events.event(event)?,
-                Ingress::Unmatched => {}
-                Ingress::Completed { .. } => return Err(EIO),
+            match frame.route(&mut r.session, r.scratch.as_slice()).map_err(|_| EIO)? {
+                Routed::Event(observation) => r.events.event(observation)?,
+                Routed::Unmatched => {}
+                Routed::Completed { .. } => return Err(EIO),
             }
         }
         Ok(true)

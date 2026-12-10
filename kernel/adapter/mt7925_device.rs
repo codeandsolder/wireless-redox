@@ -64,42 +64,6 @@ where
     }
 }
 
-// Keep each original command construction in a separate bounded stack
-// frame. All three are still prepared under the same registry lock and
-// submitted as one ordered batch; none is published on an encode error.
-#[inline(never)]
-fn push_client_power<'a>(
-    registry: &wireless_mt7925::station::Registry,
-    target: wireless_mt7925::station::Target,
-    selectors: wireless_mt7925::control::Selectors,
-    command: wireless_mt7925::pm::BssCommand<'_>,
-    output: &'a mut [u8],
-    requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
-) -> core::result::Result<(), wireless_mt7925::control::Error> {
-    requests
-        .push(
-            wireless_mt7925::control::bss_power(registry, target, selectors, command, output)?,
-            GFP_KERNEL,
-        )
-        .map_err(|_| wireless_mt7925::control::Error::Storage)
-}
-
-#[inline(never)]
-fn push_client_disconnect<'a>(
-    registry: &wireless_mt7925::station::Registry,
-    ticket: wireless_mt7925::station::Ticket,
-    peer: Station,
-    output: &'a mut [u8],
-    requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
-) -> core::result::Result<(), wireless_mt7925::control::Error> {
-    requests
-        .push(
-            wireless_mt7925::control::disconnect_client(registry, ticket, peer, output)?,
-            GFP_KERNEL,
-        )
-        .map_err(|_| wireless_mt7925::control::Error::Storage)
-}
-
 type Status<T, C> = Arc<StatusService<T, C>>;
 type Tx<T, C> = Arc<TxService<Mapped<T>, Status<T, C>>>;
 type Rx<T, C, D> = Receiver<Arc<Association<T, C, D>>>;
@@ -625,6 +589,21 @@ where
         Ok(link)
     }
 
+    /// Attach CNM telemetry to the original BSS/link only after its
+    /// genuine producer fence. This is separate from peer WCID activation.
+    ///
+    /// # Safety
+    /// The caller owns the original upper lifecycle, and old BSS/link
+    /// event producers and host queues have been excluded and joined.
+    pub(crate) unsafe fn bind_cnm_after_fence(
+        &self,
+        station: Station,
+        link: wireless_mt7925::cnm_residency::Link,
+    ) -> Result<wireless_mt7925::cnm_residency::Binding> {
+        // SAFETY: the caller supplies the original BSS/link fence.
+        unsafe { self.stations.bind_cnm_after_fence(&self.context.mailbox, station, link) }
+    }
+
     /// Prepare a fresh original management WCID and its closed data policy.
     /// The original association peer is already reserved; unpublished
     /// failures release only this private link, leaving the peer retryable.
@@ -829,6 +808,15 @@ where
                     .tx_bss_ref(interface)
                     .map_err(mt7925_station::Failure::Registry)?
                     .ok_or(mt7925_station::Failure::Registry(StationError::Phase))?;
+                let broadcast = registry
+                    .record(bss.broadcast)
+                    .map_err(mt7925_station::Failure::Registry)?;
+                if bss.broadcast != interface
+                    && (broadcast.kind != (Kind::Broadcast { interface })
+                        || !matches!(broadcast.phase, Phase::Active | Phase::Closing))
+                {
+                    return Err(Failure::Station(StationError::Phase.into()));
+                }
                 if !matches!(
                     record.phase,
                     Phase::Active | Phase::Closing | Phase::Retired
@@ -1044,32 +1032,84 @@ where
         interface: Station,
         peer: Station,
     ) -> core::result::Result<(), Failure> {
-        use wireless_mt7925::{control, station::Operation};
+        use wireless_mt7925::station::Operation;
         self.engine.check_data_idle()?;
         let mut output = [0; 36];
         let mut disable = [0; 8];
         let mut arp = [0; 12];
         let ticket = self.stations.begin(interface, Operation::Update)?;
         let result = self.program_advance(ticket, None, |registry, target, requests| {
-            let selectors = registry
-                .tx_bss_ref(interface)?
-                .ok_or(control::Error::Target)?
-                .selectors;
-            push_client_power(
-                registry, target, selectors, wireless_mt7925::pm::BssCommand::Disable,
-                &mut disable, requests,
-            )?;
-            push_client_power(
-                registry, target, selectors, wireless_mt7925::pm::BssCommand::Arp(&[]),
-                &mut arp, requests,
-            )?;
-            push_client_disconnect(registry, ticket, peer, &mut output, requests)?;
-            Ok(())
+            Self::encode_client_disconnect(
+                registry,
+                target,
+                peer,
+                requests,
+                &mut disable,
+                &mut arp,
+                &mut output,
+            )
         });
         if result.is_err() {
             self.finish_failed_advance(ticket)?;
         }
         result
+    }
+
+    #[inline(never)]
+    fn encode_client_disconnect<'a>(
+        registry: &wireless_mt7925::station::Registry,
+        target: wireless_mt7925::station::Target,
+        peer: Station,
+        requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+        disable: &'a mut [u8],
+        arp: &'a mut [u8],
+        output: &'a mut [u8],
+    ) -> core::result::Result<(), wireless_mt7925::control::Error> {
+        use wireless_mt7925::{control, pm::BssCommand};
+        let selectors = registry
+            .tx_bss_ref(target.interface())?
+            .ok_or(control::Error::Target)?
+            .selectors;
+        Self::push_retirement_power(
+            registry,
+            target,
+            selectors,
+            BssCommand::Disable,
+            disable,
+            requests,
+        )?;
+        Self::push_retirement_power(
+            registry,
+            target,
+            selectors,
+            BssCommand::Arp(&[]),
+            arp,
+            requests,
+        )?;
+        requests
+            .push(
+                control::disconnect_client(registry, target.ticket(), peer, output)?,
+                GFP_KERNEL,
+            )
+            .map_err(|_| control::Error::Storage)
+    }
+
+    #[inline(never)]
+    fn push_retirement_power<'a>(
+        registry: &wireless_mt7925::station::Registry,
+        target: wireless_mt7925::station::Target,
+        selectors: wireless_mt7925::control::Selectors,
+        command: wireless_mt7925::pm::BssCommand<'_>,
+        output: &'a mut [u8],
+        requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+    ) -> core::result::Result<(), wireless_mt7925::control::Error> {
+        use wireless_mt7925::control;
+        requests
+            .push(
+                control::bss_power(registry, target, selectors, command, output)?,
+                GFP_KERNEL,
+            )
+            .map_err(|_| control::Error::Storage)
     }
 
     /// Execute the exact closed peer/group removal. The original upper

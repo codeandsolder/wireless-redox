@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/mcu_rx.rs"]
+mod mcu_rx;
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ieee80211::{
     channel::{Band, Channel},
@@ -11,10 +13,10 @@ use wireless_mt7925::{
         Distribution, Error, PeerPhy, Plan, Selectors, Sta, StationState,
     },
     pci::RingKind,
-    session::{Epoch, Event, Session},
+    session::{Epoch, Session},
     station::{Operation, Outcome, Phase, Registry},
     status::Station,
-    transport::{Link, Publication, Received, SessionTransport},
+    transport::{Link, Observation, Publication, Received, SessionTransport},
 };
 const EPOCH: Epoch = Epoch {
     device: NonZeroU64::MIN,
@@ -333,48 +335,7 @@ fn firmware_mld_removal_is_one_transaction() -> Result<(), Error> {
         assert_eq!(registry.record(right)?.phase, expected);
         assert_eq!(registry.record(independent)?.phase, Phase::Active);
         if outcome == Outcome::Accepted {
-            let removed = registry.removed(removal)?;
-            assert_eq!(registry.removed_for(left)?, removed);
-            assert_eq!(registry.removed_for(right)?, removed);
-            assert_eq!(registry.record(left)?.mld_primary(), None);
-            assert_eq!(registry.record(right)?.mld_primary(), None);
-            assert_eq!(
-                registry.removed_members(removed)?.collect::<Vec<_>>(),
-                vec![left, right]
-            );
-            assert!(
-                registry
-                    .release_removed_after_fence(removed, independent)
-                    .is_err()
-            );
-            // The original command target may be released first. The
-            // remaining group must survive its numeric index being reused.
-            registry.release_removed_after_fence(removed, right)?;
-            let replacement = registry.reserve_peer(
-                registry
-                    .record(independent)?
-                    .kind
-                    .parent()
-                    .ok_or(Error::Target)?,
-                NonZeroU64::MIN.saturating_add(1000),
-                0,
-                NonZeroU64::MIN.saturating_add(1001),
-            )?;
-            assert_eq!(replacement.wlan, right.wlan);
-            assert_ne!(replacement, right);
-            assert_eq!(registry.removed_for(left)?, removed);
-            assert!(registry.removed_for(replacement).is_err());
-            assert_eq!(
-                registry.removed_members(removed)?.collect::<Vec<_>>(),
-                vec![left]
-            );
-            assert!(
-                registry
-                    .release_removed_after_fence(removed, replacement)
-                    .is_err()
-            );
-            registry.release_removed_after_fence(removed, left)?;
-            assert!(registry.removed_members(removed).is_err());
+            assert_group_receipt_survives_reuse(&mut registry, removal, left, right, independent)?;
         } else {
             assert!(registry.removed(removal).is_err());
             assert_eq!(
@@ -383,6 +344,58 @@ fn firmware_mld_removal_is_one_transaction() -> Result<(), Error> {
             );
         }
     }
+    Ok(())
+}
+
+fn assert_group_receipt_survives_reuse(
+    registry: &mut Registry,
+    removal: wireless_mt7925::station::Ticket,
+    left: Station,
+    right: Station,
+    independent: Station,
+) -> Result<(), Error> {
+    let removed = registry.removed(removal)?;
+    assert_eq!(registry.removed_for(left)?, removed);
+    assert_eq!(registry.removed_for(right)?, removed);
+    assert_eq!(registry.record(left)?.mld_primary(), None);
+    assert_eq!(registry.record(right)?.mld_primary(), None);
+    assert_eq!(
+        registry.removed_members(removed)?.collect::<Vec<_>>(),
+        vec![left, right]
+    );
+    assert!(
+        registry
+            .release_removed_after_fence(removed, independent)
+            .is_err()
+    );
+    // The original command target may be released first. The
+    // remaining group must survive its numeric index being reused.
+    registry.release_removed_after_fence(removed, right)?;
+    let replacement = registry.reserve_peer(
+        registry
+            .record(independent)?
+            .kind
+            .parent()
+            .ok_or(Error::Target)?,
+        NonZeroU64::MIN.saturating_add(1000),
+        0,
+        NonZeroU64::MIN.saturating_add(1001),
+    )?;
+    assert_eq!(replacement.wlan, right.wlan);
+    assert_ne!(replacement, right);
+    assert_eq!(registry.removed_for(left)?, removed);
+    assert!(registry.removed_for(replacement).is_err());
+    assert_eq!(
+        registry.removed_members(removed)?.collect::<Vec<_>>(),
+        vec![left]
+    );
+    assert!(
+        registry
+            .release_removed_after_fence(removed, replacement)
+            .is_err()
+    );
+    registry.release_removed_after_fence(removed, left)?;
+    assert!(registry.removed_members(removed).is_err());
     Ok(())
 }
 
@@ -542,6 +555,7 @@ enum ResultMode {
 }
 
 struct Mock {
+    ingress: mcu_rx::Fixture,
     mode: ResultMode,
     attempts: Vec<(u8, Vec<u8>)>,
     response: [u8; 52],
@@ -581,12 +595,11 @@ impl Link for Mock {
     fn receive(&mut self, scratch: &mut [u8], _: u64) -> Result<Option<Received>, u8> {
         scratch[..52].copy_from_slice(&self.response);
         Ok(Some(Received {
-            epoch: EPOCH,
-            ring: wireless_mt7925::pci::RingKind::RxMcu,
+            origin: self.ingress.stamp(RingKind::RxMcu, 0).map_err(|_| 1_u8)?,
             len: 52,
         }))
     }
-    fn event(&mut self, _: Event<'_>) -> Result<(), u8> {
+    fn event(&mut self, _: Observation<'_>) -> Result<(), u8> {
         Ok(())
     }
     fn flush_firmware(&mut self, _: u64) -> Result<(), u8> {
@@ -617,6 +630,7 @@ fn batch_failure_classification() -> Result<(), Error> {
         ];
         let plan = Plan::new(&registry, ticket, &requests)?;
         let mut mock = Mock {
+            ingress: mcu_rx::Fixture::default(),
             mode,
             attempts: Vec::new(),
             response: [0; 52],
@@ -681,6 +695,7 @@ mod bss_policy {
 
     fn execute(plan: &Plan<'_>, mode: ResultMode) -> Outcome {
         let mut mock = Mock {
+            ingress: mcu_rx::Fixture::default(),
             mode,
             attempts: Vec::new(),
             response: [0; 52],
@@ -1514,6 +1529,7 @@ mod bss_policy {
         )?;
         let mut owner = Owner::new(EPOCH);
         let mut mock = Mock {
+            ingress: mcu_rx::Fixture::default(),
             mode: ResultMode::Success,
             attempts: Vec::new(),
             response: [0; 52],
@@ -1603,6 +1619,7 @@ mod bss_policy {
         let registry = Registry::new(EPOCH);
         let mut owner = Owner::new(EPOCH);
         let mut mock = Mock {
+            ingress: mcu_rx::Fixture::default(),
             mode: ResultMode::Success,
             attempts: Vec::new(),
             response: [0; 52],
@@ -1645,6 +1662,7 @@ mod bss_policy {
         let registry = Registry::new(EPOCH);
         let mut owner = Owner::new(EPOCH);
         let mut mock = Mock {
+            ingress: mcu_rx::Fixture::default(),
             mode: ResultMode::Success,
             attempts: Vec::new(),
             response: [0; 52],
@@ -1820,6 +1838,7 @@ fn active_peer_ba_batch_requires_all_links_and_reports_partial_programming() -> 
         ] {
             let batch = control::BaBatch::new(&registry, NonZeroU64::MIN, ba, &links)?;
             let mut mock = Mock {
+                ingress: mcu_rx::Fixture::default(),
                 mode,
                 attempts: Vec::new(),
                 response: [0; 52],
@@ -2160,26 +2179,21 @@ fn first_association_updates_original_wcid_and_bss_without_reactivation() -> Res
 
 #[test]
 fn disconnect_retains_exact_client_basic_and_never_reopens_admission() -> Result<(), Error> {
-    for outcome in [Outcome::Accepted, Outcome::Unpublished, Outcome::Failed] {
+    for mode in [
+        ResultMode::Success,
+        ResultMode::Unpublished,
+        ResultMode::Partial,
+        ResultMode::Ambiguous,
+        ResultMode::Rejected,
+    ] {
+        let expected_outcome = match mode {
+            ResultMode::Success => Outcome::Accepted,
+            ResultMode::Unpublished => Outcome::Unpublished,
+            _ => Outcome::Failed,
+        };
         let mut registry = Registry::new(EPOCH);
         let (interface, peer) = unassociated_peer(&mut registry)?;
-        let auth = registry.begin_advance(peer, StationState::Authenticated)?;
-        let mut sta_bytes = [0; 256];
-        let mut sta = Sta::new(registry.target(auth)?, SELECTORS, &mut sta_bytes)?;
-        sta.state(StationState::Authenticated, None)?;
-        Plan::new(&registry, auth, &[sta.finish()?])?.complete(&mut registry, Outcome::Accepted)?;
-        let assoc = registry.begin_advance(peer, StationState::Associated)?;
-        let target = registry.target(assoc)?;
-        let response = peer_configuration(&[1, 3, 0x8c, 0x98, 0xb0])?;
-        let mut bss_bytes = [0; 128];
-        let mut edca = [0; 52];
-        let requests = [
-            response.associated_bss(&registry, target, &mut bss_bytes)?,
-            response.associated_station(&registry, target, 42, &mut sta_bytes)?,
-            response.contention(&registry, target, &mut edca)?,
-        ];
-        let original = requests[0].bytes()[..36].to_vec();
-        Plan::new(&registry, assoc, &requests)?.complete(&mut registry, Outcome::Accepted)?;
+        let original = associate_for_disconnect(&mut registry, peer)?;
         let previous = registry.tx_bss(interface)?.ok_or(Error::Target)?;
         assert!(registry.close(interface).is_err());
         registry.close(peer)?;
@@ -2191,10 +2205,31 @@ fn disconnect_retains_exact_client_basic_and_never_reopens_admission() -> Result
         let mut expected = original;
         expected[16] = 1;
         assert_eq!(request.bytes(), expected);
-        let requests = [request];
+        let mut disable = [0; 8];
+        let mut arp = [0; 12];
+        let target = registry.target(ticket)?;
+        let requests = [
+            control::bss_power(
+                &registry,
+                target,
+                previous.selectors,
+                wireless_mt7925::pm::BssCommand::Disable,
+                &mut disable,
+            )?,
+            control::bss_power(
+                &registry,
+                target,
+                previous.selectors,
+                wireless_mt7925::pm::BssCommand::Arp(&[]),
+                &mut arp,
+            )?,
+            request,
+        ];
         let plan = Plan::new(&registry, ticket, &requests)?;
         assert!(!plan.requires_rf_admission());
         assert!(plan.changes_bss());
+        let outcome = execute_disconnect(&plan, mode, &requests);
+        assert_eq!(outcome, expected_outcome);
         plan.complete(&mut registry, outcome)?;
         assert_eq!(registry.record(peer)?.phase, Phase::Closing);
         assert!(registry.active(EPOCH, interface.wlan).is_none());
@@ -2236,8 +2271,65 @@ fn disconnect_retains_exact_client_basic_and_never_reopens_admission() -> Result
     Ok(())
 }
 
+fn associate_for_disconnect(registry: &mut Registry, peer: Station) -> Result<Vec<u8>, Error> {
+    let auth = registry.begin_advance(peer, StationState::Authenticated)?;
+    let mut sta_bytes = [0; 256];
+    let mut sta = Sta::new(registry.target(auth)?, SELECTORS, &mut sta_bytes)?;
+    sta.state(StationState::Authenticated, None)?;
+    Plan::new(registry, auth, &[sta.finish()?])?.complete(registry, Outcome::Accepted)?;
+    let assoc = registry.begin_advance(peer, StationState::Associated)?;
+    let target = registry.target(assoc)?;
+    let response = peer_configuration(&[1, 3, 0x8c, 0x98, 0xb0])?;
+    let mut bss_bytes = [0; 128];
+    let mut edca = [0; 52];
+    let requests = [
+        response.associated_bss(registry, target, &mut bss_bytes)?,
+        response.associated_station(registry, target, 42, &mut sta_bytes)?,
+        response.contention(registry, target, &mut edca)?,
+    ];
+    let original = requests[0].bytes()[..36].to_vec();
+    Plan::new(registry, assoc, &requests)?.complete(registry, Outcome::Accepted)?;
+    Ok(original)
+}
+
+fn execute_disconnect(
+    plan: &Plan<'_>,
+    mode: ResultMode,
+    requests: &[control::Request<'_>],
+) -> Outcome {
+    let mut mock = Mock {
+        ingress: mcu_rx::Fixture::default(),
+        mode,
+        attempts: Vec::new(),
+        response: [0; 52],
+    };
+    let mut session = Session::new(EPOCH);
+    let mut scratch = [0; 64];
+    let mut transport = SessionTransport::new(&mut session, &mut mock, &mut scratch);
+    let outcome = plan
+        .execute(&mut transport)
+        .map_or_else(|failure| failure.outcome, |()| Outcome::Accepted);
+    let expected_ids: &[u8] = match mode {
+        ResultMode::Success => &[2, 6, 2],
+        ResultMode::Partial => &[2, 6],
+        _ => &[2],
+    };
+    assert_eq!(
+        mock.attempts
+            .iter()
+            .map(|(command, _)| *command)
+            .collect::<Vec<_>>(),
+        expected_ids
+    );
+    for ((_, payload), request) in mock.attempts.iter().zip(requests) {
+        assert_eq!(payload.as_slice(), request.bytes());
+    }
+    outcome
+}
+
 fn execute_association(plan: &Plan<'_>, mode: ResultMode) -> Outcome {
     let mut mock = Mock {
+        ingress: mcu_rx::Fixture::default(),
         mode,
         attempts: Vec::new(),
         response: [0; 52],
