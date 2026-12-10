@@ -93,7 +93,7 @@ impl Drop for Domain {
 }
 
 #[inline(never)]
-fn hybrid(device: &DeviceRef) -> Result<(Domain, Routing)> {
+fn hybrid(device: &DeviceRef, boot: BootIdentity) -> Result<(Domain, Routing)> {
     let mut raw = KBox::new([RawVector::default(); HYBRID_COUNT], GFP_KERNEL)?;
     let vectors = KBox::new(
         [Vector {
@@ -123,7 +123,22 @@ fn hybrid(device: &DeviceRef) -> Result<(Domain, Routing)> {
         };
     }
     let routing = Routing::hybrid(&domain.vectors).map_err(|_| EINVAL)?;
+    report_vectors(boot, &domain.vectors);
     Ok((domain, routing))
+}
+
+#[inline(never)]
+fn report_vectors(boot: BootIdentity, vectors: &[Vector; HYBRID_COUNT]) {
+    for (index, vector) in vectors.iter().enumerate() {
+        pr_info!(
+            "Wave7 MSI allocation: boot={:?} index={} irq={} address={:#x} data={:#x}\n",
+            boot,
+            index,
+            vector.irq,
+            vector.message.address,
+            vector.message.data,
+        );
+    }
 }
 
 /// Unpublished interrupt allocation. Automatic rollback remains possible
@@ -148,7 +163,7 @@ impl Prepared {
         let (domain, routing) = match chip {
             Chip::Ipq5332 => (None, direct(&device)?),
             Chip::Qcn6432 => {
-                let (domain, routing) = hybrid(&device)?;
+                let (domain, routing) = hybrid(&device, boot)?;
                 (Some(domain), routing)
             }
         };
@@ -162,14 +177,12 @@ impl Prepared {
 
     /// Retain the domain even on incomplete ring initialization.
     pub(crate) fn arm(self) -> Armed {
-        let armed = Armed {
+        Armed {
             boot: self.boot,
             device: ManuallyDrop::new(self.device),
             domain: ManuallyDrop::new(self.domain),
             routing: self.routing,
-        };
-        armed.report_vectors();
-        armed
+        }
     }
 }
 
@@ -195,22 +208,6 @@ impl Armed {
     /// Direct interrupt domains have no MSI descriptors.
     pub(crate) fn hybrid_vectors(&self) -> Option<&[Vector; HYBRID_COUNT]> {
         self.domain.as_ref().map(|domain| &*domain.vectors)
-    }
-
-    #[inline(never)]
-    fn report_vectors(&self) {
-        if let Some(vectors) = self.hybrid_vectors() {
-            for (index, vector) in vectors.iter().enumerate() {
-                pr_info!(
-                    "Wave7 MSI allocation: boot={:?} index={} irq={} address={:#x} data={:#x}\n",
-                    self.boot,
-                    index,
-                    vector.irq,
-                    vector.message.address,
-                    vector.message.data,
-                );
-            }
-        }
     }
 
     pub(crate) fn chip(&self) -> Chip {
