@@ -9,6 +9,8 @@
 
 use core::num::{NonZeroU32, NonZeroU64};
 
+pub mod direct;
+
 use crate::{
     ce_hw::PIPE_COUNT,
     ce_owner::Identity,

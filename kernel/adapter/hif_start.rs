@@ -321,6 +321,7 @@ impl Storage {
         *hif = Some(unsafe {
             Hif::register(
                 interrupts,
+                mapping,
                 controller.clone(),
                 self.owners.as_mut_slice().try_into().map_err(|_| EINVAL)?,
             )?

@@ -1576,11 +1576,68 @@ impl Doorbell {
         })
     }
 
+    fn read(&self) -> u32 {
+        // SAFETY: the constructor checked alignment and the entire word
+        // inside a live mapping. The Arc retains that mapping.
+        unsafe { Io::from_raw(&self.raw) }.read32(0)
+    }
+
     fn write(&self, words: u32) {
         // SAFETY: the constructor checked alignment and the entire word
         // inside a live mapping. The Arc retains that mapping.
         let io = unsafe { Io::from_raw(&self.raw) };
         io.write32(words, 0);
+    }
+}
+
+/// Original direct CE interrupt gates. Construction checks both complete
+/// register words in the retained powered boot's CE mapping. All changes
+/// are performed under the same IRQ-safe gate lock as the GIC ownership.
+pub(super) struct DirectHostInterrupts {
+    source_status: Doorbell,
+    destination: Doorbell,
+}
+
+impl DirectHostInterrupts {
+    pub(super) fn acquire(
+        mapping: &Mapping,
+        boot: BootIdentity,
+        chip: ce_hw::Chip,
+    ) -> Result<Option<Self>> {
+        use wireless_ath12k::ce_irq::direct;
+        if mapping.boot != boot || mapping.verify_fixed_windows()? != chip {
+            return Err(EINVAL);
+        }
+        match chip {
+            ce_hw::Chip::Ipq5332 => Ok(Some(Self {
+                source_status: Doorbell::new(mapping, direct::SOURCE_STATUS)?,
+                destination: Doorbell::new(mapping, direct::DESTINATION)?,
+            })),
+            ce_hw::Chip::Qcn6432 => Ok(None),
+        }
+    }
+
+    pub(super) fn read(&self) -> wireless_ath12k::ce_irq::direct::Mask {
+        wireless_ath12k::ce_irq::direct::Mask {
+            source_status: self.source_status.read(),
+            destination: self.destination.read(),
+        }
+    }
+
+    pub(super) fn set(&self, mask: wireless_ath12k::ce_irq::direct::Mask, enabled: bool) {
+        // These are host enable bits shared between all direct pipes,
+        // not W1C interrupt-status registers. Preserve every other bit.
+        let next = mask.apply(self.read(), enabled);
+        for (register, bits, value) in [
+            (&self.source_status, mask.source_status, next.source_status),
+            (&self.destination, mask.destination, next.destination),
+        ] {
+            if bits != 0 {
+                register.write(value);
+                // Complete the device-side write before unmasking the GIC.
+                let _ = register.read();
+            }
+        }
     }
 }
 
