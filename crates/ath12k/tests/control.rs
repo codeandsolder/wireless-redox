@@ -388,7 +388,7 @@ fn original_extended_bitmap_evidence_keeps_offsets_and_all_wire_records() -> Res
     assert_eq!(evidence[0].original.value, &bytes[8..28]);
     assert_eq!(evidence[1].original.value, shifted);
     assert_eq!(evidence[1].words().len(), 4);
-    assert!(evidence[3].words().is_empty());
+    assert_eq!(evidence[3].words(), &[] as &[[u8; 4]]);
     let mut services = wmi::Services::default();
     services.service_available(message)?;
     assert_eq!(services.iter().collect::<Vec<_>>(), [162, 249, 256]);
