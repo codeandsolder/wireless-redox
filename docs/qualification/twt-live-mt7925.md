@@ -360,3 +360,54 @@ receipt directory above. This compile-only bridge qualification does
 not substitute for actual station callback and associated RF testing.
 
 Final combined hosted regression: 13 shared + 41 MT7925 = 54 passed.
+
+## 2026-12-10 — reconciliation and device receipt ownership
+
+843c1269 closes two premature release paths: NoEffect cannot free a
+peer-observed flow or possibly delivered host setup; fencing cannot
+discard a private/visible original native packet before its terminal
+join. Explicit peer/firmware reconciliation remains necessary.
+a2aa0bbc adds an armed MCU command lifecycle to the same authority.
+The guarded producer checks the exact pending action, deadline and
+ownership, then arms and commits at the doorbell. The separate terminal
+join records either definite prepublication rollback or potentially
+visible uncertain outcome. No authority borrow spans the sleepable
+response wait. Unsolicited RX may close a flow while the command is in
+flight. Neither fencing nor completion discards an armed waiter.
+An ACK is still not installation evidence.
+
+44f8a1ee adds the bounded device-wide Owner with one auxiliary receipt
+slot per original shared authority slot; no independent agreement
+table, token allocator, native packet slot or serial allocator.
+Setup/teardown TX receipts route by original association, class, key
+policy, body and packet serial, including terminal events after close.
+Admitted setup RX routes by original association and live token;
+early acceptance retains the candidate until terminal TX join.
+Peer teardown closes the exact flow. Pause/resume retains the original
+setup encoding, and local termination requires its actual management
+packet before firmware deletion. Receipt reaping follows shared
+authority retirement rather than numerical slot reuse.
+
+67ba3c63 makes the original association an explicit producer
+qualification. A live setup/resume/pause requires current association
+evidence; closing termination accepts only the cleanup route and
+revalidates the retained native registry binding. Kernel submit enters
+station-operation -> association producer -> Core -> native registry,
+with no association/Core lock held across the MCU wait. The frontend
+must construct the current Associated under these existing owners;
+the compile-only instantiation is not a new production mutex or proof.
+
+Combined runtime 67ba3c63 + #360 2abcb684, merge tree
+881c306c8005e9e26d97c9d70d37bcc1c06b0cc8. All 74 focused hosted
+regressions passed (17 shared, 50 MT7925, 7 ath12k); test-only
+3d59943d passes strict focused three-crate Clippy and the changed
+association producer-gate regression again. Native command split
+and initial concrete device-owner instantiation both passed the
+exact Wyse Kbuild/modpost and ABI hashes; maxima
+2040/1256/1688/1416/520 bytes. The final gate instantiation is a
+separate build. Receipts:
+qualification-20261205-genl/twt-342-20261210/reconcile-20261210-2001/.
+Existing physical BSS observation remains valid for the previous
+disconnected diagnostic; no new RF or physical TWT test this turn.
+Actual station/Core reservation/arm/finish and admitted S1G RX
+dispatch require #360; associated physical #312 requires #360/#361.
