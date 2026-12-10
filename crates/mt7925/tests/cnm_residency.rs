@@ -745,8 +745,7 @@ fn native_install_and_removal_events_are_raw_without_a_qualified_link() -> Resul
     let trace = include_str!("fixtures/cnm-native-retirement-20261210/cnm-events.tsv");
     let rows: Vec<_> = trace.lines().skip(1).collect();
     assert_eq!(rows.len(), 6);
-    let (lifetimes, remainder) = rows.as_chunks::<3>();
-    assert!(remainder.is_empty());
+    let (lifetimes, _) = rows.as_chunks::<3>();
     for lifetime in lifetimes {
         let fields: Vec<_> = lifetime[0].split('\t').collect();
         let epoch = Epoch {
