@@ -273,3 +273,11 @@ Operational role dispatch, independently demonstrated negotiation,
 service windows, wake/teardown, recovery and power/latency remain the
 physical acceptance tranche #428, dependent on native baseline #311.
 No hardware lease was acquired for this checkpoint.
+
+Serial publication initially conflicted with concurrent calibration/HTC
+changes. Reconciled both independent routes at a3e500d8, retaining the
+common HTC payload extent helper. Combined frozen regression passed:
+114 CE, 11 TWT and 5 calibration tests, strict focused all-feature
+Clippy, and native ARM64 adapter codegen. The measured TWT/peer
+frames remain within the 2048 B gate (maximum 1632 B; guard 336 B).
+Receipts: wave7-twt-341-20261210/route-interlock-a3e500d8.
