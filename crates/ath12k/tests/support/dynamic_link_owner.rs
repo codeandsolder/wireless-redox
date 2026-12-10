@@ -459,6 +459,10 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
         assert!(pending[0].is_none());
         assert_eq!(transport.reserved(endpoint), 0);
         assert!(transport.link_query_awaiting(ticket));
+        assert_eq!(
+            transport.link_query_ingress_fenced(ticket),
+            Err(Error::DynamicLink(LinkError::State))
+        );
         backend.remote(4);
         assert_eq!(check(tx.refresh(HTC_PIPE))?, 1);
         assert_eq!(
@@ -477,6 +481,12 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
         assert_eq!(stamp.ticket(), ticket);
         assert!(!transport.link_query_awaiting(ticket));
         assert_eq!(poll_tx_pipe, HTC_PIPE.pipe);
+        // DMA completion and a stamped firmware reply do not retire the
+        // response route while the original report is still unconsumed.
+        assert_eq!(
+            transport.link_query_ingress_fenced(ticket),
+            Err(Error::DynamicLink(LinkError::State))
+        );
         assert_eq!(
             transport.receive(PIPE.boot, 2, &report, None),
             Err(Error::DynamicLink(LinkError::State))
@@ -530,6 +540,10 @@ fn verify_report_retirement(
         &mut scratch,
     ))?;
     assert_ne!(next.ticket(), ticket);
+    assert_eq!(
+        transport.link_query_ingress_fenced(ticket),
+        Err(Error::DynamicLink(LinkError::State))
+    );
     assert!(matches!(
         transport.complete_link_query(stamp, local_cohort(query, &routes)?, peers, authority),
         Err(Error::DynamicLink(LinkError::State))
