@@ -286,19 +286,12 @@ impl Group {
     ) -> Result<Self> {
         let inventory = *group.inventory();
         let admission = group.admission();
+        let radios = persistent.bind(&inventory, group.bindings(), admission.clone())?;
         let mut members = core::array::from_fn(|_| None);
-        for binding in group.bindings() {
-            let slot = usize::from(inventory.device_index(binding.boot).ok_or(EINVAL)?);
-            if members[slot].is_some() {
-                return Err(EINVAL);
+        for (radio, member) in radios.into_iter().zip(&mut members) {
+            if let Some(radio) = radio {
+                *member = Some(Member::new(radio, fault.clone())?);
             }
-            let radio = persistent.radio(&inventory, binding)?;
-            members[slot] = Some(Member::new(
-                binding.boot,
-                radio,
-                admission.clone(),
-                fault.clone(),
-            )?);
         }
         if members
             .iter()

@@ -11,7 +11,7 @@ use core::{
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     cookie, dp_service, htc_ingress, monitor_output, monitor_status,
-    platform_lifecycle::{Admission, Quiesced},
+    platform_lifecycle::Quiesced,
     reo, rx_compact, rx_fragment, rx_link, rx_msdu, rx_poll,
     transport::{BootIdentity, VifTarget},
     wbm,
@@ -19,31 +19,22 @@ use wireless_ath12k::{
 
 use super::{
     ath12k_production::FaultSignal, completions, datapath, htc, napi, packets::RxPacket,
-    streaming::CpuPacket, tx_skb,
+    streaming::CpuPacket, tx_skb, wave7_services::BootRadio,
 };
 
 /// One original boot's shared admission and final logical retirement.
 /// No boot-local reference is retained by a successor's persistent owner.
 pub(crate) struct Member {
-    boot: BootIdentity,
-    radio: NonZeroU64,
-    admission: Arc<Admission>,
+    physical: BootRadio,
     fault: Arc<dyn FaultSignal>,
     retired: AtomicBool,
 }
 
 impl Member {
-    pub(crate) fn new(
-        boot: BootIdentity,
-        radio: NonZeroU64,
-        admission: Arc<Admission>,
-        fault: Arc<dyn FaultSignal>,
-    ) -> Result<Arc<Self>> {
+    pub(crate) fn new(physical: BootRadio, fault: Arc<dyn FaultSignal>) -> Result<Arc<Self>> {
         Ok(Arc::new(
             Self {
-                boot,
-                radio,
-                admission,
+                physical,
                 fault,
                 retired: AtomicBool::new(false),
             },
@@ -52,15 +43,21 @@ impl Member {
     }
 
     pub(crate) const fn boot(&self) -> BootIdentity {
-        self.boot
+        self.physical.boot()
     }
 
     pub(crate) const fn radio(&self) -> NonZeroU64 {
-        self.radio
+        self.physical.radio()
+    }
+
+    /// The original boot-local RF history checkout route. The discovery
+    /// frontend does not open it; qualified control code uses this owner.
+    pub(crate) fn physical(&self) -> &BootRadio {
+        &self.physical
     }
 
     pub(crate) fn open(&self) -> bool {
-        self.admission.is_open()
+        self.physical.admission().is_open()
     }
 
     pub(crate) fn retired(&self) -> bool {
@@ -68,19 +65,20 @@ impl Member {
     }
 
     pub(crate) fn retire(&self, proof: &Quiesced) -> Result {
-        if self.open() || !proof.contains(self.boot) {
+        if self.open() || !proof.contains(self.boot()) {
             return Err(EINVAL);
         }
+        self.physical.returned()?;
         self.retired.store(true, Ordering::Release);
         Ok(())
     }
 
     fn fail(&self) {
-        self.fault.failed(self.boot);
+        self.fault.failed(self.boot());
     }
 
     fn halt(&self) {
-        self.fault.halt(self.boot);
+        self.fault.halt(self.boot());
     }
 }
 
