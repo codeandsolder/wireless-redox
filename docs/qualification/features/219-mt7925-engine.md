@@ -1394,3 +1394,50 @@ Decomposition evidence: timing-handoff/fine-correction/native-burst-calibration-
 All 56 focused tests (28 base, 13 engine, 15 transaction), strict
 affected Clippy and formatting passed using pinned nightly and
 managed sccache after this lifecycle change.
+
+
+### Matched stock workspace and on-air peer feedback — 2026-12-10
+
+The separate stock MCU-route capture kHNqnA contains three
+new stable ready workspace pairs, each matching one unique
+received RX-vector/selector and the following peer feedback.
+Workspace status zero and ready one, two consecutive snapshots
+agree on correction inputs and both lanes. The peer context
+itself remains zero and peer-valid clear in this capture; do
+not describe these as committed peer observations. Original
+TMR packets are not exposed on the stock route. This compares
+stock-produced workspace timestamps, not identical-input
+full-stock peer-session commits.
+
+| Dialog | RXV/selector | Stock local ps | Peer elapsed ps | Residual ps |
+|---|---|---:|---:|---:|
+| 12 | 32/31 | 138055250 | 139821773 | 1766523 |
+| 14 | 41/40 | 113970750 | 115774128 | 1803378 |
+| 16 | 55/54 | 114011750 | 115819067 | 1807317 |
+
+All three original stock second lanes equal ordinary workspace
+coarse/fraction/fine reconstruction (962/1139/928 fine raw,
+751/889/725 scaled; positive fractions 50/33/38). Coarse,
+fraction and width also agree with the separately sampled PHY
+words. For dialogs 14 and 16 the later PHY word3 bit22 is set
+although workspace format is zero. It is not permissible to
+treat the later register image as a coherent pre-ACK input or
+strip the bit to make the raw-input decoder succeed. Direct raw
+ordinary second-lane replay is valid for dialog 12 only; the
+workspace path reconstructs the other two. Preserve both
+observations. The matched stock residuals overlap the native
+channel-6 distribution; the approximately 1.8 us nominal
+offset is not unique to native arithmetic. The measurements
+still have no independently calibrated path, rate or finite
+peer error bounds.
+
+A compact stock-feedback.bin fixture retains the actual six
+RX frame records (three source and next follow-up pairs),
+workspace selector, post-workspace PHY words, raw fine,
+stored pair and all WorkspaceCorrection fields. Test checks
+frame/vector and token association, exact workspace second
+lane, raw coarse/fraction/width agreement and format
+discrepancy, and actual residual. No fabricated first TMR.
+
+- stock-peer-feedback-comparison.json: db29d3dbfbcdf668a277baab0485d943efa044d5b9b221e79668a88b3f718eb9
+- stock-feedback.bin: 3ac0004ed2e59e9652d9feb99ae16529fd99e6e3dd9eb3fb3a68dbd939a2b805
