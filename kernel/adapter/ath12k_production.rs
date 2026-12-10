@@ -14,7 +14,7 @@ use kernel::{
 };
 use wireless_ath12k::{
     platform_group::{Binding, BindingPhase, Bindings, BootProgress, Topology},
-    platform_lifecycle::{Admission, Inventory, MAX_DEVICES, Phase},
+    platform_lifecycle::{Admission, Inventory, MAX_DEVICES, Phase, StartupFailure},
     transport::BootIdentity,
 };
 
@@ -120,13 +120,16 @@ impl Gate {
             .is_some_and(BootProgress::invalidated)
     }
 
-    fn restart_allowed(&self) -> bool {
+    fn restart_requested(&self) -> bool {
         self.queue_open
-            && self.admission.drained()
             && self
                 .progress
                 .as_ref()
                 .is_some_and(BootProgress::restart_allowed)
+    }
+
+    fn restart_allowed(&self) -> bool {
+        self.restart_requested() && self.admission.drained()
     }
 
     fn halt(&mut self) {
@@ -433,15 +436,19 @@ impl<F: Frontend> Worker<F> {
             state.group = None;
             return Err(EBUSY);
         }
-        state
-            .group
-            .as_mut()
-            .ok_or(EIO)?
-            .start_once(&admission)
-            .map_err(|failure| {
+        match state.group.as_mut().ok_or(EIO)?.start_once(&admission) {
+            Ok(()) => (),
+            // Closing the original admission can interrupt the final
+            // startup handoff after every member has already published
+            // its runtime. Only a correlated fully-ready fault can
+            // request recovery in this case. A real device/backend
+            // startup failure remains terminal.
+            Err(StartupFailure::Admission(_)) if this.gate.lock().restart_requested() => (),
+            Err(failure) => {
                 pr_err!("ath12k group startup failed: {:?}\n", failure);
-                EIO
-            })?;
+                return Err(EIO);
+            }
+        }
         // The asynchronous original group may already have reached
         // runtime and reported a fault before startup returns. Record the
         // successful handoff without overwriting its correlated recovery
