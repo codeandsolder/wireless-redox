@@ -8,6 +8,7 @@
 mod association;
 pub mod clock;
 pub mod negotiation;
+pub mod teardown;
 
 pub use association::Associated;
 

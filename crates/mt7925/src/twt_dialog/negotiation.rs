@@ -7,13 +7,9 @@
 //! original pending agreement. It cannot authorize RF or complete firmware
 //! installation.
 
-use wireless_ieee80211::{
-    element::{ElementId, Elements},
-    frame::Frame,
-    management::Header,
-};
+use wireless_ieee80211::element::{ElementId, Elements};
 use wireless_mac80211::{
-    mlme, pmf,
+    pmf,
     telemetry::Stamp,
     twt::{
         self, Action, Agreement, Announcement, Authority, Completion, Flow, Owner, Recurrence,
@@ -135,7 +131,7 @@ impl Dialog {
         ticket: twt::Ticket,
         mode: Mode,
     ) -> Result<Self, Error> {
-        associated.bss().validate(registry)?;
+        associated.validate(registry)?;
         let view = binding.current(authority, registry, ticket, false)?;
         if binding.scope != associated.scope()
             || binding.peer != associated.route().source().link().station
@@ -203,14 +199,7 @@ impl Dialog {
     /// # Errors
     /// Wrong storage extent.
     pub fn write_frame(&self, output: &mut [u8]) -> Result<(), Error> {
-        if output.len() != 24 + wire::SETUP_LEN {
-            return Err(Error::Wire);
-        }
-        let link = self.route().source().link();
-        mlme::wire::write_header(output, 13, link.addresses.local, link.addresses.peer)
-            .map_err(|_| Error::Wire)?;
-        output[24..].copy_from_slice(&self.body());
-        Ok(())
+        self.associated.write_action(&self.body(), output)
     }
 
     /// Revalidate the original route, action and exact staged frame under
@@ -231,19 +220,8 @@ impl Dialog {
         if self.phase != Phase::Private || current != &self.associated {
             return Err(Error::Stale);
         }
-        let frame = Frame::parse(bytes).map_err(|_| Error::Wire)?;
-        let header = Header::parse(frame).map_err(|_| Error::Wire)?;
-        let link = self.route().source().link();
-        if header.control.subtype() != 13
-            || header.control.protected()
-            || header.control.order()
-            || header.addresses.receiver != link.addresses.peer
-            || header.addresses.transmitter != link.addresses.local
-            || header.addresses.bssid != Some(link.addresses.bssid)
-            || frame.body() != self.body()
-        {
-            return Err(Error::Wire);
-        }
+        current.validate(registry)?;
+        current.check_action_tx(bytes, &self.body())?;
         authority.expire(now).map_err(Error::Negotiation)?;
         let view = self
             .binding
@@ -302,22 +280,7 @@ impl Dialog {
     }
 
     fn parse_reply(&self, frame: &pmf::Admitted<'_>) -> Result<wire::Setup, Error> {
-        let header = Header::parse(Frame::parse(frame.wire_header).map_err(|_| Error::Wire)?)
-            .map_err(|_| Error::Wire)?;
-        let link = self.route().source().link();
-        // S1G is a non-robust action category in the original shared PMF
-        // policy. The original ingress must not reinterpret a protected
-        // bit as proof or accept a foreign unicast source.
-        if header != frame.header
-            || header.control.subtype() != 13
-            || header.control.protected()
-            || frame.proof.is_some()
-            || header.addresses.receiver != link.addresses.local
-            || header.addresses.transmitter != link.addresses.peer
-            || header.addresses.bssid != Some(link.addresses.bssid)
-        {
-            return Err(Error::Wire);
-        }
+        self.associated.check_action_rx(frame)?;
         let (reply, rest) = wire::Setup::parse(frame.body).map_err(Error::Negotiation)?;
         for element in Elements::new(rest) {
             if element.map_err(|_| Error::Wire)?.id == ElementId::Standard(wire::ELEMENT) {
@@ -360,12 +323,7 @@ impl Dialog {
         if self.phase != Phase::Visible || current != &self.associated {
             return Err(Error::Stale);
         }
-        current.bss().validate(registry)?;
-        current
-            .route()
-            .source()
-            .check(registry, current.route().source().link())
-            .map_err(|_| Error::Stale)?;
+        current.validate(registry)?;
         let response = self.parse_reply(frame)?;
         let view = authority.view(self.ticket.id()).ok_or(Error::Stale)?;
         if view.key.scope() != self.associated.scope()

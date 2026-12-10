@@ -2193,3 +2193,174 @@ mod exchange {
         Ok(())
     }
 }
+
+#[test]
+fn admitted_peer_teardown_closes_exact_flow_without_retiring_firmware_slot() -> TestResult {
+    use twt_dialog::teardown;
+    let (registry, _, peer, mut authority) = fixture()?;
+    let original = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+    let id = original.ticket.id();
+    let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
+    let (associated, mut dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &mut authority,
+        binding,
+        original.ticket,
+        Mode::Suggest,
+    ))?;
+    checked(arm_dialog(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+    ))?;
+    let mut response = response(3, 0, 0, 4, 1000, 10)?;
+    response.token = dialog.token();
+    let Some(prepared) = checked(receive_reply(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+        response,
+    ))?
+    else {
+        return Err("missing installation".into());
+    };
+    checked(authority.complete(
+        original.ticket,
+        Completion::Applied(prepared.candidate().ok_or("candidate")?),
+    ))?;
+    let sibling = setup(&mut authority, SCOPE, 2, SUPPORT)?;
+    let body = checked(wire::teardown(Flow::Individual(3)))?;
+    let mut bytes = exchange::management_frame(13, &body);
+    let unchanged = authority.view(id);
+    bytes[9] ^= 0x20;
+    assert_eq!(
+        teardown::receive(
+            &associated,
+            &mut authority,
+            &registry,
+            &checked(admit_reply(&bytes, &associated))?
+        ),
+        Err(Error::Wire)
+    );
+    bytes[9] ^= 0x20;
+    bytes[26] |= 0x80;
+    assert_eq!(
+        teardown::receive(
+            &associated,
+            &mut authority,
+            &registry,
+            &checked(admit_reply(&bytes, &associated))?
+        ),
+        Err(Error::Negotiation(twt::Error::Unsupported))
+    );
+    assert_eq!(authority.view(id), unchanged);
+    bytes[26] &= 0x7f;
+    let frame = checked(admit_reply(&bytes, &associated))?;
+    let observation = checked(teardown::receive(
+        &associated,
+        &mut authority,
+        &registry,
+        &frame,
+    ))?;
+    assert_eq!(
+        observation.key,
+        checked(Key::new(SCOPE, Flow::Individual(3)))?
+    );
+    assert_eq!(observation.closed, 1);
+    assert_eq!(
+        checked(teardown::receive(
+            &associated,
+            &mut authority,
+            &registry,
+            &frame
+        ))?
+        .closed,
+        0
+    );
+    let closed = authority.view(id).ok_or("premature retirement")?;
+    assert!(closed.closing);
+    assert_eq!(closed.state, State::Active);
+    assert!(
+        !authority
+            .view(sibling.ticket.id())
+            .ok_or("lost sibling")?
+            .closing
+    );
+    assert!(setup(&mut authority, SCOPE, 3, SUPPORT).is_err());
+    let terminate = checked(authority.begin(id, Action::Terminate, NEGOTIATION_TIME, nz(100)))?;
+    let deletion = checked(binding.prepare_delete(&authority, &registry, terminate.ticket))?;
+    assert_eq!(&deletion.record().bytes()[8..16], &[0, 2, 5, 3, 1, 0, 0, 0]);
+    checked(authority.complete(terminate.ticket, Completion::Unknown))?;
+    assert!(authority.view(id).is_some());
+    // Supply independent actual retirement evidence, not a received frame
+    // or an MCU ACK.
+    checked(authority.complete(terminate.ticket, Completion::Applied(Applied::Terminated)))?;
+    assert!(authority.view(id).is_none());
+    Ok(())
+}
+
+#[test]
+fn peer_teardown_during_accepted_setup_revokes_unpublished_installation() -> TestResult {
+    use twt_dialog::teardown;
+    let (mut registry, _, peer, mut authority) = fixture()?;
+    let original = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+    let binding = checked(Binding::new(
+        &authority,
+        original.ticket.id(),
+        &registry,
+        peer,
+        SCOPE,
+    ))?;
+    let (associated, mut dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &mut authority,
+        binding,
+        original.ticket,
+        Mode::Suggest,
+    ))?;
+    checked(arm_dialog(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+    ))?;
+    let mut response = response(4, 0, 0, 4, 1000, 10)?;
+    response.token = dialog.token();
+    let Some(prepared) = checked(receive_reply(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+        response,
+    ))?
+    else {
+        return Err("missing installation".into());
+    };
+    let bytes = exchange::management_frame(13, &checked(wire::teardown(Flow::Individual(4)))?);
+    let frame = checked(admit_reply(&bytes, &associated))?;
+    checked(prepared.validate(&authority, &registry))?;
+    checked(teardown::receive(
+        &associated,
+        &mut authority,
+        &registry,
+        &frame,
+    ))?;
+    assert_eq!(prepared.validate(&authority, &registry), Err(Error::Action));
+    let retained = authority
+        .view(original.ticket.id())
+        .ok_or("lost pending owner")?;
+    assert!(retained.closing);
+    assert_eq!(retained.state, State::Negotiating);
+    assert_eq!(retained.pending.map(|p| p.ticket), Some(original.ticket));
+    checked(registry.close(peer))?;
+    assert_eq!(
+        teardown::receive(&associated, &mut authority, &registry, &frame),
+        Err(Error::Stale)
+    );
+    assert_eq!(authority.view(original.ticket.id()), Some(retained));
+    Ok(())
+}

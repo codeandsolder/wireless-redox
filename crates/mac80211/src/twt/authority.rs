@@ -833,6 +833,22 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
         }))
     }
 
+    /// Close every retained owner of an exact flow after peer teardown.
+    ///
+    /// The caller must qualify the original admitted action under the
+    /// association and ingress producer, before recycling any flow. The
+    /// wire identifier does not carry an agreement incarnation. Include
+    /// unresolved observed acceptances that alias this key, rather than
+    /// choosing an arbitrary owner. Closing stops service, not firmware
+    /// programming or callback ownership; each original ticket and slot
+    /// remains retained until its own definitive termination or fence.
+    ///
+    /// Returns the number of newly closed owners. Repeated observation is
+    /// harmless while the original owners remain retained.
+    pub fn close_flow(&mut self, key: Key) -> usize {
+        self.close_matching(|entry| entry.holds_key(key))
+    }
+
     /// Close all agreements of an exact peer incarnation across its links.
     /// The caller still owes termination or an actual producer fence.
     pub fn close_peer(&mut self, device: NonZeroU64, peer: NonZeroU64) {
@@ -846,12 +862,15 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
         });
     }
 
-    fn close_matching(&mut self, matches: impl Fn(Entry) -> bool) {
+    fn close_matching(&mut self, matches: impl Fn(Entry) -> bool) -> usize {
+        let mut closed = 0;
         for entry in self.slots.as_mut().iter_mut().filter_map(|s| s.0.as_mut()) {
-            if matches(*entry) {
+            if !entry.closing && matches(*entry) {
                 entry.closing = true;
+                closed += 1;
             }
         }
+        closed
     }
 
     /// Invalidate a lost/reset TSF incarnation across all agreements using

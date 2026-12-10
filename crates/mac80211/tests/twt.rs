@@ -783,3 +783,65 @@ fn conflicting_observed_peer_flow_blocks_reuse_and_existing_service_until_reconc
     checked(authority.setup(key(20, 2)?, params, SUPPORT, at(HOST, 1), nz(10)))?;
     Ok(())
 }
+
+#[test]
+fn exact_flow_close_retains_pending_conflicts_and_leaves_other_scopes_available() -> TestResult {
+    let mut authority = checked(Authority::new(EPOCH, HOST, [Slot::EMPTY; 6]))?;
+    let params = agreement(1000, Owner::Host)?;
+    let active = install(&mut authority, key(20, 2)?, params, 0)?;
+    let sibling = install(&mut authority, key(20, 3)?, params, 0)?;
+    let other_peer = install(&mut authority, key(21, 2)?, params, 0)?;
+    let other_link = install(
+        &mut authority,
+        checked(Key::new(scope(Some(nz(20)), 15), Flow::Individual(2)))?,
+        params,
+        0,
+    )?;
+    let pending = checked(authority.setup(key(20, 1)?, params, SUPPORT, at(HOST, 0), nz(10)))?;
+    checked(authority.observe_setup_flow(pending.ticket, Flow::Individual(2)))?;
+    checked(authority.complete(pending.ticket, Completion::Unknown))?;
+    let time = TimeRange::point(at(TSF, 1000));
+    assert_eq!(authority.close_flow(key(20, 2)?), 2);
+    assert_eq!(authority.close_flow(key(20, 2)?), 0);
+    for id in [active, pending.ticket.id()] {
+        assert!(authority.view(id).is_some_and(|view| view.closing));
+        assert_eq!(
+            authority.availability(id, time),
+            Ok(Availability::Unavailable)
+        );
+    }
+    assert_eq!(
+        authority
+            .view(pending.ticket.id())
+            .and_then(|view| view.pending),
+        Some(twt::Pending {
+            uncertain: true,
+            peer_flow: Some(Flow::Individual(2)),
+            ..pending
+        })
+    );
+    for id in [sibling, other_peer, other_link] {
+        assert!(matches!(
+            authority.availability(id, time),
+            Ok(Availability::Inside { .. })
+        ));
+        assert!(
+            !authority
+                .view(id)
+                .ok_or("lost unrelated agreement")?
+                .closing
+        );
+    }
+    // Completing actual local removal of one owner cannot free a flow
+    // also retained by the unresolved accepted setup.
+    let terminate = checked(authority.begin(active, Action::Terminate, at(HOST, 1), nz(10)))?;
+    checked(authority.complete(terminate.ticket, Completion::Applied(Applied::Terminated)))?;
+    assert_eq!(
+        authority.setup(key(20, 2)?, params, SUPPORT, at(HOST, 1), nz(10)),
+        Err(Error::Busy)
+    );
+    // The test supplies independent producer/firmware fence evidence.
+    checked(authority.fenced(pending.ticket.id()))?;
+    checked(authority.setup(key(20, 2)?, params, SUPPORT, at(HOST, 1), nz(10)))?;
+    Ok(())
+}

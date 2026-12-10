@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Join the original management RX link, shared MLME and native BSS.
 
-use wireless_mac80211::{mlme, telemetry::Scope};
+use wireless_ieee80211::{frame::Frame, management::Header};
+use wireless_mac80211::{mlme, pmf, telemetry::Scope};
 
 use crate::{management_rx, rx_admission::Link, station::Registry};
 
@@ -65,6 +66,68 @@ impl Associated {
     #[must_use = "retain the original management source"]
     pub const fn route(self) -> management_rx::Binding {
         self.route
+    }
+
+    // Validate the retained native source and BSS before an action is
+    // consumed. The caller must still join the current producer and shared
+    // station via Associated::new; no packet may reconstruct that evidence.
+    pub(super) fn validate(self, registry: &Registry) -> Result<(), Error> {
+        self.bss.validate(registry)?;
+        let source = self.route.source();
+        source
+            .check(registry, source.link())
+            .map_err(|_| Error::Stale)
+    }
+
+    pub(super) fn write_action(self, body: &[u8], output: &mut [u8]) -> Result<(), Error> {
+        if output.len() != 24 + body.len() {
+            return Err(Error::Wire);
+        }
+        let link = self.route.source().link();
+        mlme::wire::write_header(output, 13, link.addresses.local, link.addresses.peer)
+            .map_err(|_| Error::Wire)?;
+        // The actual BSSID is independent of the peer address.
+        output[16..22].copy_from_slice(&link.addresses.bssid);
+        output[24..].copy_from_slice(body);
+        Ok(())
+    }
+
+    pub(super) fn check_action_tx(self, bytes: &[u8], body: &[u8]) -> Result<(), Error> {
+        let frame = Frame::parse(bytes).map_err(|_| Error::Wire)?;
+        let header = Header::parse(frame).map_err(|_| Error::Wire)?;
+        let link = self.route.source().link();
+        if header.control.subtype() != 13
+            || header.control.protected()
+            || header.control.order()
+            || header.addresses.receiver != link.addresses.peer
+            || header.addresses.transmitter != link.addresses.local
+            || header.addresses.bssid != Some(link.addresses.bssid)
+            || frame.body() != body
+        {
+            return Err(Error::Wire);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_action_rx(self, frame: &pmf::Admitted<'_>) -> Result<(), Error> {
+        let header = Header::parse(Frame::parse(frame.wire_header).map_err(|_| Error::Wire)?)
+            .map_err(|_| Error::Wire)?;
+        let link = self.route.source().link();
+        // S1G is non-robust; no encrypted or group admission substitutes
+        // for the original unicast link and shared PMF result.
+        if header != frame.header
+            || header.control.subtype() != 13
+            || header.control.protected()
+            || header.control.order()
+            || header.group()
+            || frame.proof.is_some()
+            || header.addresses.receiver != link.addresses.local
+            || header.addresses.transmitter != link.addresses.peer
+            || header.addresses.bssid != Some(link.addresses.bssid)
+        {
+            return Err(Error::Wire);
+        }
+        Ok(())
     }
 
     /// Original acknowledged BSS query identity.
