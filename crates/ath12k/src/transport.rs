@@ -12,8 +12,8 @@ use crate::{
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, key_program, mgmt_tx, peer,
     qmi_wlan::{Configuration, Route, RouteError},
-    regulatory, regulatory_policy, scan, spatial_reuse_control as sr_control, vdev, wmi, wmi_dfs,
-    wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory, wmi_startup, wmi_vdev,
+    regulatory, regulatory_policy, scan, spatial_reuse_control as sr_control, twt_dialog, vdev,
+    wmi, wmi_dfs, wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory, wmi_startup, wmi_vdev,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_mac80211::rx_security::Keys;
@@ -76,6 +76,8 @@ pub enum Error {
     Scan(scan::Error),
     /// Original key programming transaction failed.
     Key(key_program::Error),
+    /// The original TWT event stream could not be validated.
+    Twt(twt_dialog::Error),
     /// A firmware radar report could not be routed unambiguously.
     Radar(wmi_dfs::Error),
     /// Management RX event validation failed.
@@ -576,6 +578,17 @@ pub enum Inbound<'a> {
     ManagementTx {
         /// Exact firmware completion.
         completion: mgmt_tx::Completion,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
+    /// Original TWT event, validated on the acknowledged boot and WMI route.
+    /// The original packet is retained for complete dialog parameter decoding;
+    /// no current peer generation or agreement is inferred from its wire ID.
+    Twt {
+        /// Physical radio owning the original WMI stream.
+        radio: Radio,
+        /// Complete validated event bytes.
+        payload: &'a [u8],
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
@@ -3146,6 +3159,9 @@ impl Transport {
                     wmi::MessageId::INSTALL_KEY_COMPLETE => {
                         return self.accept_key(endpoint, binding, frame);
                     }
+                    id if twt_dialog::is_event(id) => {
+                        return self.accept_twt(endpoint, binding, frame);
+                    }
                     wmi::MessageId::BEACON_TX_STATUS => {
                         return self.accept_beacon_status(endpoint, binding, frame);
                     }
@@ -3426,6 +3442,28 @@ impl Transport {
             self.lane = Lane::Faulted;
         }
         result
+    }
+
+    fn accept_twt<'a>(
+        &mut self,
+        endpoint: Endpoint,
+        binding: Binding,
+        frame: htc::Frame<'a>,
+    ) -> Result<Inbound<'a>, Error> {
+        self.apply_credits(frame.trailer)?;
+        // WMI readiness, not unrelated HTT ring setup, establishes this
+        // physical route. Observations do not authorize any RF operation.
+        let ready = self.radio_ready.ok_or(Error::RadioNotReady)?;
+        if endpoint != ready.plan().endpoint() {
+            return Err(Error::InvalidService);
+        }
+        let radio = ready.radio();
+        twt_dialog::Record::parse(radio, frame.payload).map_err(Error::Twt)?;
+        Ok(Inbound::Twt {
+            radio,
+            payload: frame.payload,
+            poll_tx_pipe: binding.tx_pipe,
+        })
     }
 
     fn accept_beacon_status<'a>(

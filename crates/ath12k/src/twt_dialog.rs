@@ -7,7 +7,7 @@
 
 use crate::{
     peer::{Registry, Resolved},
-    transport::BootIdentity,
+    transport::{BootIdentity, Radio},
     wmi::{Message, Services, Tag, Tlv, Tlvs},
 };
 use wireless_mac80211::{
@@ -590,6 +590,51 @@ impl Notification {
             vdev: read(body, 0),
             code: read(body, 4),
         })
+    }
+}
+
+/// Whether the original WMI event ID belongs to the recovered TWT interface.
+/// The unassigned 0x3e009 event is not assumed to be a known record.
+#[must_use]
+pub const fn is_event(id: crate::wmi::MessageId) -> bool {
+    matches!(id.get(), 0x3e001..=0x3e008 | 0x3e00a..=0x3e00c)
+}
+
+/// Complete typed record from the original TWT event stream. A command ACK,
+/// a radio-wide result, a notification and a dialog result are distinct.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Record<'a> {
+    /// Radio-wide enable or disable result.
+    Radio(RadioEvent),
+    /// Dialog operation result including all returned parameter records.
+    Dialog(Event<'a>),
+    /// Command acceptance, not agreement completion.
+    Ack(Ack),
+    /// Unsequenced VDEV notification.
+    Notification(Notification),
+}
+
+impl<'a> Record<'a> {
+    /// Parse the entire event on its acknowledged physical radio.
+    /// The caller must obtain the radio from the original WMI ingress,
+    /// not from a recyclable VDEV or dialog selector.
+    /// # Errors
+    /// Malformed or unknown events and a radio-wide result with another PDEV.
+    pub fn parse(radio: Radio, payload: &'a [u8]) -> Result<Self, Error> {
+        let message = Message::parse(payload).map_err(|_| Error::Wire)?;
+        match message.header.id.get() {
+            0x3e001 | 0x3e002 => {
+                let event = RadioEvent::parse(message)?;
+                if event.pdev != radio.firmware_pdev {
+                    return Err(Error::Stale);
+                }
+                Ok(Self::Radio(event))
+            }
+            0x3e003..=0x3e008 | 0x3e00a => Event::parse(message).map(Self::Dialog),
+            0x3e00b => Notification::parse(message).map(Self::Notification),
+            0x3e00c => Ack::parse(message).map(Self::Ack),
+            _ => Err(Error::Wire),
+        }
     }
 }
 
