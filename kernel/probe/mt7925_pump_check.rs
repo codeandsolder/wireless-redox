@@ -370,6 +370,7 @@ static RECEIVE_MANAGEMENT: fn(
     >,
     &mut mlme::topology::Scratch<'_>,
     u64,
+    u64,
 ) -> core::result::Result<
     super::mt7925_runtime_control::ingress::AcceptedManagement,
     super::mt7925_runtime_control::ingress::Rejection,
@@ -388,11 +389,10 @@ static ROUTE_MANAGEMENT: fn(
     &NativeAssociation,
     super::mt7925_rx::PreparedManagementPacket,
     &mut mlme::topology::Scratch<'_>,
-    u64,
 ) -> core::result::Result<
     super::mt7925_runtime_control::ingress::Routed,
     super::mt7925_runtime_control::ingress::Rejected,
-> = |ingress, association, packet, scratch, now| ingress.route(association, packet, scratch, now);
+> = |ingress, association, packet, scratch| ingress.route(association, packet, scratch);
 #[used]
 static PMF_NOTICE_REPORT: fn(
     &MgmtIngress<'_>,
