@@ -163,6 +163,9 @@ fn responses() -> Result<(), Error> {
         id: 3,
         operation: Operation::Set,
     };
+    assert_eq!(cmd.response(seq, &packet), Err(Error::WrongCommand));
+    packet[38] = 2;
+    assert_eq!(patch.response(seq, &packet[..41]), Err(Error::WrongCommand));
     for len in 0..52 {
         assert_eq!(
             cmd.response(seq, &packet[..len]),

@@ -246,6 +246,13 @@ fn ordered_result_requires_the_original_receive_stream() -> Result<(), Error> {
     let ticket = session.prepare(CMD, Reply::UnifiedMcuResult, 4, &mut header)?;
     session.published(ticket)?;
     let seq = ticket.sequence().get();
+    let mut legacy_collision = response(seq, 3);
+    legacy_collision[38] = 0;
+    assert_eq!(
+        session.receive(EPOCH, RingKind::RxMcu, &legacy_collision)?,
+        Ingress::Unmatched
+    );
+    assert!(!session.is_idle());
     assert_eq!(
         session.receive(EPOCH, RingKind::RxData, &response(seq, 4))?,
         Ingress::Unmatched

@@ -271,6 +271,7 @@ fn unified_result_requires_event_and_command_identity() -> TestResult {
     checked(session.published(ticket))?;
     let mut frame = [0; 52];
     frame[37] = ticket.sequence().get();
+    frame[38] = 2;
     frame[36] = 2;
     frame[44] = 0x2d;
     assert_eq!(

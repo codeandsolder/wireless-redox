@@ -617,6 +617,7 @@ impl Link for ConfigLink {
         scratch[..44].fill(0);
         scratch[36] = exchange.event;
         scratch[37] = seq;
+        scratch[38] = 2;
         scratch[44..len].copy_from_slice(&exchange.response);
         Ok(Some(Received {
             epoch: EPOCH,
