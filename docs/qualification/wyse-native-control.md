@@ -953,3 +953,19 @@ passed; strict all-target/all-feature cfg80211 and MT7925 Clippy passed.
 The intermediate diagnostic at 68651700 linked against the original
 Wyse ABI and audited 1611 adapter functions (maximum 2008 B), 376 MT7925
 functions (968 B), and 449 mac80211 functions (1688 B).
+
+Combined all-feature hosted regression (ea9211e4): 1007 passed, zero
+failed, three existing external fixture ignores across 115 suites.
+The first combined diagnostic linked but failed the stack gate
+(prepare_begin 2168 B and peer_preparation 2824 B). Commit 540711a7
+borrows metadata and isolates the observation validation/parser frames
+rather than copying the complete BSS view. Subsequent 21 BSS/profile/
+evidence tests, 34 dispatch tests and strict Clippy passed.
+
+Exact kernel diagnostic source 540711a7f02da566ba7f8720c55f1d7f0bdd5966
+built and passed modpost; original Wyse ABI hashes unchanged. Module
+SHA256 2f99c909b73dbc515d5311a99cd9818e604ed34ec401fc8dffe3f258c3bc55b7. Stack gate: 1611 adapter functions, max 2008 B;
+376 MT7925 functions max 968 B; 449 mac80211 functions max 1688 B.
+The diagnostic cfg80211 and ieee80211 objects still lack stack metadata
+(production Kbuild emits it); this is not an all-object stack audit.
+Evidence: mt7925-control-360-20261208/client-channel-20261210.
