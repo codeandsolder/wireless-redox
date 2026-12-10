@@ -795,7 +795,7 @@ impl Owner {
 
     /// Join actual successful response publication using its original
     /// prepared receipt. The original destination transport must have
-    /// accepted the exact frame returned by PreparedResponse::frame.
+    /// accepted the exact frame returned by `PreparedResponse::frame`.
     ///
     /// # Errors
     /// Foreign or already consumed preparation, or wrong phase.

@@ -95,6 +95,11 @@ fixture, not a physical DMA qualification.
   PreparedResponse::frame returns the destination boot together with
   the original 12 bytes. Neither is a publication receipt from hardware.
   A new regression covers independent ingress and destination routing.
+  Final focused suite at this code revision: 13 passed, 0 failed,
+  0 ignored (147.72 s wall clock), followed by strict focused Clippy
+  with -D warnings (only a documentation markup fix required).
+  An earlier whole-crate run lost its reporting connection and was
+  stopped when the interface changed; no whole-crate pass is claimed.
 
 ## Production integration contract and remaining acceptance
 
