@@ -20,6 +20,7 @@ use kernel::{
 };
 use wireless_ath12k::{
     ce_hw::{self, DeviceSetup, Initialized, PIPE_COUNT},
+    ce_owner::Identity,
     dp_hw, dp_idle, dp_lmac, dp_resources,
     mmio::{self, FixedWindows},
     platform_lifecycle::{GroupDrained, Quiesced},
@@ -846,6 +847,34 @@ impl Mapping {
         })?;
         self.verify_fixed_windows()?;
         Ok(observed)
+    }
+
+    /// Sample only the original host CE ring's MMIO pointers and its
+    /// corresponding coherent remote-pointer word. Never refresh a
+    /// software cursor or read a descriptor owned by hardware.
+    ///
+    /// Caller holds the original powered resource and pipe owner locks.
+    pub(super) fn observe_ce_ring(
+        &self,
+        identity: Identity,
+        kind: ce_hw::Kind,
+        table: &ReadPointers,
+    ) -> Result<(srng_hw::Readback, u32)> {
+        if self.boot != identity.boot {
+            return Err(EINVAL);
+        }
+        let chip = self.verify_fixed_windows()?;
+        let location = ce_hw::RingLocation::new(chip, identity.pipe, kind).map_err(|_| EINVAL)?;
+        let registers = location
+            .registers
+            .readback(|register| self.read_register(register))
+            .map_err(|error| match error {
+                srng_hw::ReadError::Access(error) => error,
+                srng_hw::ReadError::Unavailable(_) => EIO,
+            })?;
+        let coherent = table.observe_word(identity.boot, location.ring_id)?;
+        self.verify_fixed_windows()?;
+        Ok((registers, coherent))
     }
 
     /// Read the common UMAC inventory and WBM idle link list through
@@ -2083,6 +2112,22 @@ impl ReadPointers {
 
     fn word(&self, boot: BootIdentity, region: DmaRegion) -> Result<NonNull<u32>> {
         self.table.word(boot, region)
+    }
+
+    fn observe_word(&self, boot: BootIdentity, ring_id: u8) -> Result<u32> {
+        let region = self
+            .table
+            .storage
+            .region
+            .slice(u32::from(ring_id) * 4, 4)
+            .map_err(|_| EINVAL)?;
+        let word = self.word(boot, region)?;
+        // SAFETY: the original live boot and extent were checked. The
+        // helper performs a single coherent DMA READ_ONCE, no descriptor
+        // access or ownership transition follows this observation.
+        Ok(u32::from_le(unsafe {
+            wireless_redox_dma_read_once(word.as_ptr())
+        }))
     }
 }
 

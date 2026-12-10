@@ -127,6 +127,42 @@ impl Kind {
     }
 }
 
+/// Exact register and read-pointer slot identity shared by CE setup and
+/// read-only diagnostic observations of the original host-owned rings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RingLocation {
+    /// Physical register block and head/tail pointer locations.
+    pub registers: Registers,
+    /// Index into the original coherent hardware read-pointer table.
+    pub ring_id: u8,
+}
+
+impl RingLocation {
+    /// Resolve a ring that is actually present in the original host profile.
+    /// No firmware-only or absent CE register is accessible through this API.
+    ///
+    /// # Errors
+    /// Invalid pipe, absent host ring or unrepresentable register geometry.
+    pub fn new(chip: Chip, pipe: u8, kind: Kind) -> Result<Self, Error> {
+        let profile = *ce_profile::HOST.get(usize::from(pipe)).ok_or(Error::Pipe)?;
+        if kind.entries(profile) == 0 {
+            return Err(Error::Geometry);
+        }
+        let (space, engine) = engine_base(chip, pipe);
+        let base = engine + kind.ring_base();
+        let head = engine
+            + match kind {
+                Kind::Source => 0x400,
+                Kind::Destination => 0x1400,
+                Kind::Status => 0x1408,
+            };
+        Ok(Self {
+            registers: Registers::new(space, base, head)?,
+            ring_id: kind.ring_id(pipe),
+        })
+    }
+}
+
 /// Invalid CE geometry, profile, interrupt assignment or ownership transition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -280,17 +316,10 @@ impl RingPlan {
         }
         let geometry = setup.kind.geometry(setup.profile)?;
         let (space, engine) = engine_base(setup.chip, pipe);
-        let base = engine + setup.kind.ring_base();
-        let head = engine
-            + match setup.kind {
-                Kind::Source => 0x400,
-                Kind::Destination => 0x1400,
-                Kind::Status => 0x1408,
-            };
-        let ring_id = setup.kind.ring_id(pipe);
+        let RingLocation { registers, ring_id } = RingLocation::new(setup.chip, pipe, setup.kind)?;
         let remote = setup.read_pointers.slice(u32::from(ring_id) * 4, 4)?;
         let parameters = Parameters {
-            registers: Registers::new(space, base, head)?,
+            registers,
             direction: setup.kind.direction(),
             ring_id,
             geometry,
