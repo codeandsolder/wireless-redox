@@ -727,7 +727,7 @@ fn captured_native_bursts_match_original_timestamps_and_peer_followups() -> Resu
         mac_rx,
     };
 
-    // Four actual six-frame bursts (NZPjJa, yeedP0, TXi7uu, 4PofjS).
+    // Six actual six-frame bursts (NZPjJa, yeedP0, TXi7uu, 4PofjS, G99Zfn, AUNG55).
     // Records retain original RX frame, TMR packet, coherent PHY words,
     // firmware-oracle fine result, actual table gate/bias and original
     // RV32 timestamp lanes. These are nominal diagnostic intervals.
@@ -740,6 +740,8 @@ fn captured_native_bursts_match_original_timestamps_and_peer_followups() -> Resu
         (1, [1_814_703, 1_816_123, 1_816_444, 1_815_768, 1_815_455]),
         (11, [1_801_631, 1_768_417, 2_193_191, 1_766_454, 1_763_811]),
         (6, [1_796_641, 1_799_326, 1_796_875, 1_796_751, 1_798_000]),
+        (6, [1_768_454, 1_773_413, 1_770_014, 1_765_352, 1_766_967]),
+        (6, [1_765_283, 1_760_285, 2_188_780, 1_764_397, 1_773_392]),
     ];
     for (channel, residuals) in expected {
         let (header, rest) = data.split_first_chunk::<2>().ok_or("burst header")?;
