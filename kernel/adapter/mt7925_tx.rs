@@ -302,40 +302,26 @@ impl<T, C: Completions<T>, S: ReceiveSink> ReceiveSink for TxFreeSink<T, C, S> {
         let result: Result = {
             let mut slot = self.tx.queue.lock();
             let queue = slot.as_mut().ok_or(ENODEV)?;
-            let mut group = PairGroup::new(None);
-            let result = note.records().try_for_each(|record| {
-                match record {
-                    Record::Pair { wlan } => {
-                        self.tx.completions.record_pair(epoch, &group);
-                        group = PairGroup::new(Some(wlan));
+            note.observe_pairs(
+                |release| {
+                    let mut station = None;
+                    let progress = queue
+                        .firmware_free_observed(epoch, release, |owner| {
+                            station = release.wlan.and_then(|wlan|
+                                self.tx.completions.pair_station(owner, wlan));
+                        })
+                        .map_err(|_| EIO)?;
+                    if let FirmwareProgress::Complete(owner) = progress {
+                        // Wire count <= 1023, each indication can return at
+                        // most one owner. The entire batch capacity is reserved.
+                        self.retired
+                            .push_within_capacity(owner)
+                            .map_err(|_| EOVERFLOW)?;
                     }
-                    Record::Header { attempts, status, .. } => group.header(attempts, status),
-                    Record::Tokens { .. } => {
-                        for release in record.releases() {
-                            let mut station = None;
-                            let progress = queue
-                                .firmware_free_observed(epoch, release, |owner| {
-                                    station = release.wlan.and_then(|wlan|
-                                        self.tx.completions.pair_station(owner, wlan));
-                                })
-                                .map_err(|_| EIO)?;
-                            group.token(station);
-                            if let FirmwareProgress::Complete(owner) = progress {
-                                // Wire count <= 1023, each indication can return at
-                                // most one owner. The entire batch capacity is reserved.
-                                self.retired
-                                    .push_within_capacity(owner)
-                                    .map_err(|_| EOVERFLOW)?;
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            });
-            if result.is_ok() {
-                self.tx.completions.record_pair(epoch, &group);
-            }
-            result
+                    Ok(station)
+                },
+                |group| self.tx.completions.record_pair(epoch, group),
+            )
         };
         // Even a later bad ownership transition must not discard earlier
         // terminal owners or report callbacks under the token mutex.

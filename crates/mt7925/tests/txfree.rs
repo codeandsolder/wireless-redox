@@ -257,3 +257,76 @@ fn aggregate_counter_overflow_cannot_wrap_into_a_usable_total() {
     assert_eq!(counts.reference_retry_sum(), None);
     assert_eq!(counts.reference_failure_sum(), None);
 }
+
+#[test]
+fn counted_wire_sections_are_observed_once_without_assigning_headers_to_tokens()
+-> Result<(), String> {
+    use core::num::NonZeroU64;
+    use wireless_mt7925::{session::Epoch, status::Station};
+    let station = |wlan| Station {
+        epoch: Epoch {
+            device: NonZeroU64::MIN,
+            generation: NonZeroU64::MIN,
+        },
+        wlan,
+        incarnation: NonZeroU64::MIN,
+    };
+    let bytes = frame(
+        6,
+        4,
+        &[
+            0x4100_0000,  // unpaired header
+            0x7fff << 15, // one unpaired token
+            0x8000_3000,
+            0x8000_3000, // empty section is not an observation
+            0x4200_0000,
+            0x6f00_0000, // two headers for three tokens
+            1 | (2 << 15),
+            3 | (0x7fff << 15),
+            0x8000_4000,
+            0x5000_0000,
+            4 | (5 << 15), // second token unknown
+            0x4f00_0000,   // outside counted prefix, not observable
+        ],
+    );
+    let notification = Notification::parse(bytes.chunks(1)).map_err(|e| format!("{e:?}"))?;
+    let mut groups = Vec::new();
+    let mut releases = Vec::new();
+    notification.observe_pairs(
+        |release| {
+            releases.push(release.id);
+            Ok::<_, String>(if release.id == 5 {
+                None
+            } else {
+                release.wlan.map(station)
+            })
+        },
+        |group| groups.push((group.station(), group.counters().clone())),
+    )?;
+    assert_eq!(releases, [0, 1, 2, 3, 4, 5]);
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].0, None);
+    assert_eq!(groups[0].1.tokens, 1);
+    assert_eq!(groups[1].0, Some(station(3)));
+    assert_eq!(groups[1].1.tokens, 3);
+    assert_eq!(groups[1].1.count_codes[2], 1);
+    assert_eq!(groups[1].1.count_codes[15], 1);
+    assert_eq!(groups[2].0, None);
+    assert_eq!(groups[2].1.tokens, 2);
+    assert_eq!(groups[2].1.count_codes[15], 0);
+    // If a later token is invalid, only already complete sections escape.
+    let mut completed = Vec::new();
+    let result = notification.observe_pairs(
+        |release| {
+            if release.id == 5 {
+                Err("invalid transition")
+            } else {
+                Ok(release.wlan.map(station))
+            }
+        },
+        |group| completed.push((group.station(), group.counters().clone())),
+    );
+    assert_eq!(result, Err("invalid transition"));
+    assert_eq!(completed, groups[..2]);
+    Ok(())
+}

@@ -64,7 +64,7 @@ pub enum Record {
     Header {
         /// Current station index, absent before the first pair.
         wlan: Option<u16>,
-        /// Number of transmission attempts, zero if unspecified.
+        /// Raw four-bit transmission count code; units are not calibrated.
         attempts: u8,
         /// Raw two-bit transmission status.
         status: u8,
@@ -331,6 +331,46 @@ impl<'a, I: Iterator<Item = &'a [u8]> + Clone> Notification<'a, I> {
             remaining = remaining.checked_sub(record.count())?;
             Some(record)
         })
+    }
+
+    /// Observe the counted prefix in original pair sections. The release
+    /// callback applies each token transition and returns its original
+    /// station identity only on the first accepted indication.
+    ///
+    /// The group callback sees complete nonempty sections, including
+    /// unpaired or ambiguous ones. A failing token transition does not
+    /// publish the unfinished section or replay completed ones.
+    ///
+    /// # Errors
+    /// The original error from the release callback.
+    pub fn observe_pairs<E>(
+        &self,
+        mut release: impl FnMut(Release) -> Result<Option<Station>, E>,
+        mut record: impl FnMut(&PairGroup),
+    ) -> Result<(), E> {
+        let mut group = PairGroup::new(None);
+        for word in self.records() {
+            match word {
+                Record::Pair { wlan } => {
+                    if group.counters().groups != 0 {
+                        record(&group);
+                    }
+                    group = PairGroup::new(Some(wlan));
+                }
+                Record::Header {
+                    attempts, status, ..
+                } => group.header(attempts, status),
+                Record::Tokens { .. } => {
+                    for indication in word.releases() {
+                        group.token(release(indication)?);
+                    }
+                }
+            }
+        }
+        if group.counters().groups != 0 {
+            record(&group);
+        }
+        Ok(())
     }
 
     /// Replay only the token-free indications, preserving pair context.
