@@ -21,7 +21,7 @@
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,1054 @@
+@@ -2199,6 +2206,1121 @@
  	}
  }
  
@@ -763,6 +763,16 @@
 +			pr_info("wave7-group: idle-request member=%s ctrl=%08x signal=%08x wbm=%08x seq=%08x cache=%08x\n",
 +				dev_name(ag->ab[i]->dev), held[i], signals[i],
 +				wbm[i], seq[i], cache[i]);
++	if (stable && attempted == 2)
++		for (i = 0; i < 2; i++) {
++			struct ath12k_base *ab = ag->ab[i];
++
++			pr_info("wave7-group: idle-residual member=%s nonempty=%08x tqm-sm=%08x:%08x:%08x:%08x reo-idle=%08x\n",
++				dev_name(ab->dev), ath12k_hif_read32(ab, 0xa400dc),
++				ath12k_hif_read32(ab, 0xa3c458), ath12k_hif_read32(ab, 0xa3c45c),
++				ath12k_hif_read32(ab, 0xa3c460), ath12k_hif_read32(ab, 0xa3c464),
++				ath12k_hif_read32(ab, 0xa3a058));
++		}
 +	while (attempted) {
 +		struct ath12k_base *ab = ag->ab[--attempted];
 +
@@ -870,12 +880,66 @@
 + * only via the already mapped UMAC HIF window. Do not write requests,
 + * force-idle, override acknowledgements or dereference route addresses.
 + */
++static noinline void wave7_group_residual_observe(struct ath12k_base *ab)
++{
++	/* Candidate QCN9224-v2 register layout; read only within UMAC.
++	 * Preserve raw geometry even for unconfigured rings. */
++	static const u32 rings[] = {
++		0xa3c034, 0xa3c0ac, 0xa3c124, 0xa3c19c,
++		0xa3c214, 0xa3c28c, 0xa3c304, 0xa3c37c,
++		0xa3c504, 0xa3c594, 0xa3c624, 0xa3c6b4,
++		0xa38110, 0xa381a0, 0xa38230, 0xa382a8,
++		0xa38320, 0xa38398, 0xa38410, 0xa38488,
++		0xa389b0, 0xa38a28, 0xa38aa0,
++		0xa3428c, 0xa34304, 0xa3437c, 0xa343f4,
++		0xa3446c, 0xa344e4, 0xa34994, 0xa34a0c,
++		0xa34a84, 0xa34afc, 0xa34d3c, 0xa34d90,
++	};
++	static const u32 peer[] = {
++		0xa3c504, 0xa3c594, 0xa3c624, 0xa3c6b4,
++		0xa38110, 0xa381a0,
++	};
++	static const u32 cursors[] = {
++		0xa3f040, 0xa3f048, 0xa3f050, 0xa3f058,
++		0xa3b008, 0xa3b010,
++	};
++	unsigned int i;
++	u32 base, r[7], off;
++
++	for (i = 0; i < ARRAY_SIZE(rings); i++) {
++		base = rings[i];
++		r[0] = ath12k_hif_read32(ab, base);
++		r[1] = ath12k_hif_read32(ab, base + 4);
++		r[2] = ath12k_hif_read32(ab, base + 8);
++		r[3] = ath12k_hif_read32(ab, base + 12);
++		r[4] = ath12k_hif_read32(ab, base + 16);
++		pr_info("wave7-group: residual-ring member=%s base=%08x low=%08x high=%08x id=%08x status=%08x misc=%08x\n",
++			dev_name(ab->dev), base, r[0], r[1], r[2], r[3], r[4]);
++	}
++	for (i = 0; i < ARRAY_SIZE(peer); i++) {
++		base = peer[i];
++		off = i == 2 || i == 3 ? 0x14 : 0x1c;
++		r[0] = ath12k_hif_read32(ab, base + off);
++		r[1] = ath12k_hif_read32(ab, base + off + 4);
++		r[2] = ath12k_hif_read32(ab, base + 0x7c);
++		r[3] = ath12k_hif_read32(ab, base + 0x80);
++		r[4] = ath12k_hif_read32(ab, base + 0x84);
++		r[5] = ath12k_hif_read32(ab, base + 0x88);
++		r[6] = ath12k_hif_read32(ab, cursors[i]);
++		pr_info("wave7-group: residual-peer member=%s base=%08x wb=%08x:%08x doorbell=%08x:%08x pointer=%08x:%08x hp=%08x tp=%08x\n",
++			dev_name(ab->dev), base, r[1], r[0], r[3], r[2], r[5], r[4],
++			r[6], ath12k_hif_read32(ab, cursors[i] + 4));
++	}
++}
++
 +static noinline void ath12k_wave7_group_idle_observe(struct ath12k_base *ab,
 +						    unsigned int phase)
 +{
 +	static const u32 status[] = {
 +		0xa40014, 0xa400cc, 0xa400d0, 0xa400d4,
-+		0xa400d8, 0xa400e0, 0xa400f4, 0xa40100,
++		0xa400d8, 0xa400dc, 0xa400e0, 0xa400f4, 0xa40100,
++		0xa3c000, 0xa3c004, 0xa3c458, 0xa3c45c, 0xa3c460, 0xa3c464,
++		0xa3c3f4, 0xa3c3f8, 0xa3a058, 0xa3a0a0, 0xa3a0a4,
 +		0xa3804c, 0xa38064, 0xa38d74, 0xa38d78,
 +	};
 +	unsigned int i;
@@ -1045,6 +1109,9 @@
 +	if (mlo_attempted)
 +		for (i = 0; i < 2; i++)
 +			ath12k_wave7_group_idle_observe(ag->ab[i], 1);
++	if (mlo_attempted && wave7_group_probe == 8)
++		for (i = 0; i < 2; i++)
++			wave7_group_residual_observe(ag->ab[i]);
 +	/* Capture diagnostic state even when the new MLO stage times out. */
 +	if (acknowledged || mlo_attempted)
 +		for (i = 0; i < 2; i++)
@@ -1076,7 +1143,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +3270,12 @@
+@@ -2215,6 +3337,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
