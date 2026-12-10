@@ -1225,13 +1225,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         {
             return;
         }
-        let Some(report) = observation.receipt().telemetry() else {
-            return;
-        };
-        if link.last_txs.as_ref()
-            .and_then(|last| last.receipt().telemetry())
-            .is_some_and(|last| last.timing().report_ms > report.timing().report_ms)
-        {
+        if link.last_txs.as_ref().is_some_and(|last| {
+            !observation.receipt().report_newer_than(last.receipt())
+        }) {
             return;
         }
         link.last_txs = Some(observation);

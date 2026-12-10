@@ -150,6 +150,31 @@ impl Receipt {
         self.report_sequence
     }
 
+    /// Whether this report is provably newer in the original host observation
+    /// order, using the station's sequence to disambiguate equal clock ticks.
+    ///
+    /// Reports from different stations at the same tick have no common
+    /// sequence. Clock regression, replay and foreign epochs cannot replace
+    /// retained evidence.
+    #[must_use]
+    pub fn report_newer_than(&self, previous: &Self) -> bool {
+        let (Outcome::Reported { timing: now, .. }, Outcome::Reported { timing: before, .. }) =
+            (self.outcome, previous.outcome)
+        else {
+            return false;
+        };
+        let station = self.ticket.station();
+        let other = previous.ticket.station();
+        if station.epoch != other.epoch || now.report_ms < before.report_ms {
+            return false;
+        }
+        if station == other {
+            return matches!((self.report_sequence, previous.report_sequence),
+                (Some(a), Some(b)) if a > b);
+        }
+        now.report_ms > before.report_ms
+    }
+
     /// The original terminal outcome, not a separately matched raw record.
     #[must_use = "retain the actual terminal outcome"]
     pub const fn outcome(&self) -> &Outcome {

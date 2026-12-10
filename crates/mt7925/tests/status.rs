@@ -608,3 +608,38 @@ fn report_sequence_is_original_observation_order_not_pid_or_retirement_order() -
     assert_eq!(next.receipt().report_sequence(), NonZeroU64::new(3));
     Ok(())
 }
+
+#[test]
+fn latest_report_order_rejects_replay_regression_and_incomparable_ties() -> Result<(), Error> {
+    fn observe(pool: &mut Pool<[Slot<u32>; 2]>, at: u64) -> Result<status::Receipt, Error> {
+        let ticket = pool.reserve()?;
+        pool.publish(ticket)?;
+        assert_eq!(
+            pool.report(ticket.station().epoch, wire(ticket, false), at),
+            Observation::Stored
+        );
+        let done = pool
+            .retire(ticket, 1, at)
+            .map_err(|error| error.reason)?
+            .ok_or(Error::State)?;
+        Ok(*done.receipt())
+    }
+    let mut a = pool::<2>(station(1, 1, 1)?)?;
+    let mut b = pool::<2>(station(2, 1, 2)?)?;
+    let mut foreign = pool::<2>(station(1, 2, 1)?)?;
+    let first = observe(&mut a, 10)?;
+    let next = observe(&mut a, 10)?;
+    let regression = observe(&mut a, 9)?;
+    let tie = observe(&mut b, 10)?;
+    let later = observe(&mut b, 11)?;
+    let foreign = observe(&mut foreign, 12)?;
+    assert!(next.report_newer_than(&first));
+    assert!(!first.report_newer_than(&next));
+    assert!(!next.report_newer_than(&next));
+    assert!(!regression.report_newer_than(&next));
+    assert!(!tie.report_newer_than(&next));
+    assert!(!next.report_newer_than(&tie));
+    assert!(later.report_newer_than(&next));
+    assert!(!foreign.report_newer_than(&later));
+    Ok(())
+}
