@@ -1648,3 +1648,74 @@ Evidence hashes:
 - AUNG55/warm-replay.json: f0c3125e4913e7cda6609be5dda8484a307816c7f12bf9753123fc4194927d55
 - AUNG55/warm-snapshots.bin: f307b65a5b565595cf7f3a0ab7e93347423af97696909f5f5414cc5f16ba69dd
 - AUNG55/warm-timestamp-oracle.json: c65b6869014963e0535a8c51a458af7a49c6eb70e95a8b9258d2532f554f5192
+
+
+### Original frame and session attribution — 2026-12-10
+
+FrameBinding retains the original EngineOwner, logical ExchangeId,
+decoded TimingInput, and the existing shared mac80211 peer::Pending.
+The caller supplies the expectation at original frame admission
+and independently verifies unique LatchWindow pairing, physical
+ownership, normalized native payload and correct channel incarnation.
+Reject invalid FCS, ICV/MIC, non-unicast or translated RX,
+wrong channel, mismatched RX vector/selector, original peer,
+receiver, BSSID, dialog or incomplete scope. Terminal dialog zero
+does not create a pending measurement. Attribute consumes the
+binding and RetiredReport, requiring the original live exchange,
+same physical owner and identical decoded timing input; no
+substitution with a later report sharing the wrapping selector.
+The shared Pending accepts subsequent feedback once; no new
+session allocator, token correlator, or calibrated range inferred.
+ReportMeasurement now retains its complete original ReportInput
+(physical bank, coherent PHY words, ancillary, table and bias)
+instead of only TimingInput, so quality evidence survives retirement.
+
+Test model uses the original first two NZPjJa RX frames and TMR,
+controlled power prefix, verified retirement and explicit test
+exchange/clock identities. Tests reject a foreign session, wrong
+dialog/vector, FCS error, a substituted timing input with the
+same selector/peer, and duplicate feedback. Remote validity and
+clock continuity remain Unknown. These tests are software
+qualification against real frame bytes, not a production device
+session or a calibrated observation; #312 still gates integration.
+
+### Recurring residual outlier signature
+
+Extended decomposition to all six warmed captures (30 actual
+feedback pairs). Both large excess residuals, TXi7uu ch11 dialog
+14 (2193191 ps) and AUNG55 ch6 dialog 14 (2188780 ps), have
+coherent PHY word6 0x23020c00, i.e. bits 24 and 25 asserted.
+All other 28 feedback pairs have both bits clear, range
+1760285..1832040 ps, median 1771703 ps. Flagged median 2190985.5
+ps, 419282.5 ps above unflagged median. This is a retrospective
+correlation on two events, not a qualified correction or error
+bound. No events with only one of the two bits in this dataset.
+The unflagged NZPjJa dialog 15 residual 1832040 ps also shows
+smaller variability; flag clear does not establish accuracy.
+
+AUNG55 dialog14 relative to next dialog15: peer +18383 ps,
+raw local interval +1200000 ps, first adjustment unchanged,
+second adjustment +1606000 ps (32 fraction counts at 50 ns,
+plus 6 ns fine contribution), corrected local interval
+-406000 ps, residual +424383 ps. Unlike the previous TXi7uu
+outlier, most raw interval and fraction changes cancel; both
+leave approximately +425 ns excess. The two flagged frames
+share an exact raw condition despite different fractional
+counts, fine estimates, RF channel and gain-class word.
+Firmware e00ac8ca reads bit25, e00618c8..e00618ea retains it
+twice at workspace +0x174/+0x175 and includes it in a diagnostic
+log; the recovered ordinary correction expression does not
+consume it. No physical meaning or corrective constant inferred.
+Earlier stock outlier captures with 48-word snapshots do not
+retain PHY word6; cannot establish stock flag equivalence.
+Retain original flagged samples and investigate the hardware
+condition instead of deleting the samples or subtracting a
+fitted 400 ns. Native burst regression expanded to all 36
+actual reports, 30 subsequent feedbacks, including both flags.
+
+Analysis data: timing-handoff/fine-correction/six-burst-raw-residuals.json
+SHA256 1d4413e5626676798ab9033e6e5997eadc27281d17b4a8eb517bd1a1a30fcc06.
+Expanded 12108-byte fixture SHA256
+57eedf134421c4c3c5a698ca99c551ddef0f6f56fb0f25adaab42ea32162c6a7.
+
+Final validation: 61 focused tests (28 base, 14 engine, 19 transaction), strict affected Clippy, formatting and diff checks passed.
