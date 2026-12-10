@@ -104,3 +104,17 @@ qualification. Object SHA-256s:
 The full AP/MLD frontend and physical acceptance remain separate from this
 validated native transport component. Do not enable the feature until the
 frontend retains independent RF/admission and event-stream evidence.
+
+Final source `be293bff`: all four focused CE broadcast integration tests
+and strict Clippy for the CE owner target passed after fixture-only
+refactoring; driver lint fixes retain owners in place without suppression.
+The identical-ticket cross-slot test verifies separate transport serials
+and ownership retention on wrong-slot mapping/cancellation. Recompiled
+actual ARM64 objects retain the same 833/1264 frame counts, TTLM maxima
+and sole known RX exception. Final object SHA-256s:
+
+- wireless_ath12k.o: `fda785677f2ba82f9939c09f96b5c47a5183b78571fe21e2eea30b869ee80639`
+- ath12k_adapter_check.o: `883005413080ee6da1cb833688a5cde11ed59d6d0921440fe3e0e2e190c7741c`
+
+The independently owned RX bounded-admission split is #356 commit
+`1e1122de`; it is not duplicated on this scoped TTLM branch.
