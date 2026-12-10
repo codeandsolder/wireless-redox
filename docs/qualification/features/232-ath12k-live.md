@@ -53,3 +53,12 @@ behavioral tests and strict Clippy (`-D warnings`) pass. Coverage includes
 identical-command slot reuse with stale callbacks, dropped request buffers,
 raw ingress on distinct original VIFs sharing a numeric VDEV, explicit
 expiry attribution, and rejected changed/truncated mapped payloads.
+
+Native ARM64 qualification: prepared Linux 6.18.64 Kbuild, managed sccache,
+`KRUSTFLAGS=-Zemit-stack-sizes`. Original reservation frame measured 2096 B;
+separating persistent installation from the preview frame reduced it to 1856 B
+(installation 256 B, publication preview 1760 B, advance 1264 B, observe 688 B).
+All 786 emitted ath12k object frames are at or below `CONFIG_FRAME_WARN=2048`.
+Object SHA-256: `18c676e83c2abc5f9aa8cb1c890edca5a4451376184e0515eae15e98aef73df7`
+for source revision `678bf264c79461336d8e5364a19dd2f09cfefd1f`.
+This is a compiler-frame check, not a measured runtime call-chain high-water mark.
