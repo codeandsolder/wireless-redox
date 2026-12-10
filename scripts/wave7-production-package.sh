@@ -301,6 +301,11 @@ main() (
     apk="$tree/staging_dir/host/bin/apk"
     boot="$tree/target/linux/qualcommbe/ipq53xx/base-files/lib/functions/wave7-native-radio.sh"
     audit="$tree/scripts/wave7/host/wmi-transport-lifetime/audit-kernel-module-closure.py"
+    image_base=$(dirname "$kernel")
+    normal_debug="$image_base/vmlinux.debug"
+    normal_kernel="$image_base/vmlinux"
+    ram_debug="$image_base/vmlinux-initramfs.debug"
+    ram_kernel="$image_base/vmlinux-initramfs"
     check_published_source "$repo" "$source_revision"
     [[ "$module" =~ ^wireless_[a-zA-Z0-9_]+$ && "$module" != *_test && "$module" != *_probe ]] ||
         fail 'concrete normalized production module name required'
@@ -337,6 +342,7 @@ main() (
     check_clean_tree "$tree"
     owrt_revision=$(git -C "$tree" rev-parse HEAD)
     sha256sum "$config" "$kernel/.config" "$kernel/Module.symvers" \
+        "$normal_debug" "$normal_kernel" "$ram_debug" "$ram_kernel" \
         "$kernel/.vermagic" "$recipe" "$source_pin" "$inventory" "$archive" "$package" "$dfs_apk" "$receipt/image.apk" "$receipt/first.apk" "$receipt/second.apk" \
         "$receipt/openwrt-revision" "$receipt/source-inputs.sha256" "$receipt/apk.sha256" \
         "$receipt/first.clean.log" "$receipt/first.compile.log" "$receipt/second.clean.log" "$receipt/second.compile.log" > "$work/inputs.sha256"
@@ -487,6 +493,8 @@ main() (
     # the exact kernel loader's import, namespace and GPL policy.
     uv run --offline --no-project python -B "$audit" \
         --candidate "$root/lib/modules" --kernel-symvers "$kernel/Module.symvers" \
+        --linked-image "$normal_debug" "$normal_kernel" \
+        --linked-image "$ram_debug" "$ram_kernel" \
         --nm llvm-nm --kernel "$release" --vermagic "$vermagic" \
         --require-module "$module.ko" > "$work/closure.json"
     band=$("$tree/scripts/wave7/stage-firmware.sh" selected-band "$config")

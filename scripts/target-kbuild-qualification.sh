@@ -120,11 +120,12 @@ wave7_preflight() (
         # initramfs kernel). Bind the emitted artifact to that normal build.
         band=$("$tree/scripts/wave7/stage-firmware.sh" selected-band "$config")
         normal_kernel="$(dirname "$kernel")/vmlinux"
+        normal_debug="$(dirname "$kernel")/vmlinux.debug"
         normal_dtb="$(dirname "$kernel")/image-ipq5332-acer-wave7-native-$band.dtb"
         ram_dtb="$(dirname "$kernel")/image-ipq5332-acer-wave7-native-$band-initramfs.dtb"
         uv run --offline --no-project python -B "$tree/scripts/wave7/host/verify-wave7-native-rf.py" \
             "$band" "$normal_dtb" "$ram_dtb"
-        sha256sum "$image" "$normal_kernel" "$normal_dtb" >> "$work/inputs.sha256"
+        sha256sum "$image" "$normal_kernel" "$normal_debug" "$normal_dtb" >> "$work/inputs.sha256"
         "$tree/scripts/wave7/host/extract-wave7-sysupgrade.sh" \
             "$image" "$tree/staging_dir/host/bin" "$normal_kernel" "$normal_dtb" "$work/nand"
         image_root="$work/nand/root"
