@@ -2153,3 +2153,25 @@ Receipt wave7-fence-354-20261210-fw-tqm-hold/cycle.txt SHA256
 180 subsequent coherent frees/member. Lease released. The paired
 TQM prefetch block and sampled drain predicate survive OFF and CE
 join; they do not prove all UMAC or interconnect traffic is idle.
+
+Mode 14 (fw-tqm-idle) retained that paired prefetch gate through
+OFF/join, both host CE halts, all 14 host source halts, aggregate
+TCL, RXDMA0 gates and three WBM MLO admission stages. Both TQM
+controls were independently read as 9 before and after the
+ordinary UMAC idle request, and the control remained 9 during
+the poll. The same six prefetch counts and four state words
+indicated drain at all five sampled stages. The UMAC request
+remained 0x7df, but signal 0x14, WBM 0x174fff, idle sequence 0,
+REO cache 0x8609ff on both members at 2000 polls. Nonempty mask 0,
+all four TQM state words 0, REO idle word 0. Request restored.
+Thus TQM is no longer the missing condition for the observed
+UMAC idle signal. Remaining WBM/REO/RXDMA and interconnect
+conditions still require independent qualification.
+
+Source d182cc5e, candidate
+caa632dde2d15422cf01f25a06c14fe487b4ebc1573b221f96b855c9df85b4e9.
+Receipt wave7-fence-354-20261210-fw-tqm-idle/cycle.txt SHA256
+f959fa800d1d025654ef591f52c9899111abdbf5ba119c668a503d00e5fa49e9.
+11651 complete events, no early coherent frees, 5 streaming unmaps
+and 180 subsequent coherent frees/member; stock AP, original boot
+and configuration restored. Lease released. No DMA fence.
