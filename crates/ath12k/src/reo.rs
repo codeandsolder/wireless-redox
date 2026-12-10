@@ -14,7 +14,9 @@ use wireless_mac80211::rx_ba::Agreement;
 use crate::srng::{self, Slot, Source, SourceIo};
 use crate::transport::BootIdentity;
 
+mod recovery;
 mod retirement;
+pub use recovery::RecoveryAbort;
 pub use retirement::{CacheAdvanceError, CacheAttempt, CacheFlush, CacheProgress};
 
 /// Command family used to correlate the expected status descriptor.
@@ -124,6 +126,9 @@ pub enum Outcome {
     Failed,
     /// Hardware resource blockage prevented execution.
     ResourceBlocked,
+    /// Host canceled the original ticket after same-boot UMAC reconstruction.
+    /// Never decoded from a hardware status descriptor.
+    Drained,
 }
 
 /// Read-only activity counters from the Wi-Fi 7 queue statistics status.
@@ -372,6 +377,7 @@ pub struct CommandRing<B, T, S> {
     source: Source<B>,
     pending: S,
     retirement: retirement::State,
+    recovery: recovery::State,
     owner: PhantomData<T>,
 }
 
@@ -404,6 +410,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
             source,
             pending,
             retirement: retirement::State::Live,
+            recovery: recovery::State::Live(None),
             owner: PhantomData,
         })
     }
@@ -413,6 +420,9 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
     /// # Errors
     /// Rejects a corrupt or impossible hardware pointer.
     pub fn refresh(&mut self) -> Result<u32, Error> {
+        if !self.recovery.live() {
+            return Err(Error::WrongState);
+        }
         self.source.refresh()?;
         Ok(self.source.reclaim_consumed())
     }
@@ -431,7 +441,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
         submitted_ns: u64,
         encode: impl FnOnce(&mut B, Slot, CommandHeader) -> Result<(), E>,
     ) -> Result<NonZeroU16, StageError<E, T>> {
-        if !matches!(self.retirement, retirement::State::Live) {
+        if !self.recovery.live() || !matches!(self.retirement, retirement::State::Live) {
             return Err(StageError {
                 reason: StageFailure::State(Error::WrongState),
                 owner,
@@ -497,7 +507,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
 
     /// Make all pending status owners visible before publishing descriptors.
     pub fn publish(&mut self) -> u32 {
-        if !matches!(self.retirement, retirement::State::Live) {
+        if !self.recovery.live() || !matches!(self.retirement, retirement::State::Live) {
             return 0;
         }
         let pending = self.pending.as_mut();
@@ -527,7 +537,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
         if boot != self.boot {
             return Err(Error::WrongBoot);
         }
-        if !matches!(self.retirement, retirement::State::Live) {
+        if !self.recovery.live() || !matches!(self.retirement, retirement::State::Live) {
             return Err(Error::WrongState);
         }
         let slot = self

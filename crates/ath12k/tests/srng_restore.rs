@@ -617,7 +617,15 @@ fn model(
     remote: Rc<Cell<u32>>,
     host: Rc<Cell<u32>>,
 ) -> Result<(Geometry, Option<(Words, ModelPointer)>), String> {
-    let plan = plan(direction)?;
+    model_plan(plan(direction)?, clock, remote, host)
+}
+
+fn model_plan(
+    plan: Plan,
+    clock: &Rc<Cell<u64>>,
+    remote: Rc<Cell<u32>>,
+    host: Rc<Cell<u32>>,
+) -> Result<(Geometry, Option<(Words, ModelPointer)>), String> {
     let geometry = plan.parameters().geometry;
     let mut hw = Hardware::new(A, clock);
     hw.registers.insert(0x1010, 0xc0);
@@ -768,5 +776,239 @@ fn populate_source_and_destination(
     assert_eq!(destination.release(), 1);
     assert_eq!(destination_tail.get(), 8);
     assert_eq!(destination.available(), 2);
+    Ok(())
+}
+
+type ReoCommand = wireless_ath12k::reo::CommandRing<
+    wireless_ath12k::ring_io::Source<Words, ModelPointer>,
+    wireless_ath12k::reo::Ticket,
+    Vec<Option<wireless_ath12k::reo::Pending<wireless_ath12k::reo::Ticket>>>,
+>;
+type ReoStatus =
+    wireless_ath12k::dp_poll::Worker<wireless_ath12k::ring_io::Destination<Words, ModelPointer>>;
+
+fn reo_model(
+    clock: &Rc<Cell<u64>>,
+    fault: bool,
+) -> Result<(ReoCommand, ReoStatus, Rc<Cell<u32>>), String> {
+    use wireless_ath12k::{dp_hw::Role, dp_poll, reo, reo_wire, ring_io, srng};
+    let params = plan(Direction::Source)?.parameters();
+    let command_geometry = check(Geometry::new(8, reo_wire::COMMAND_BYTES as u32))?;
+    let command_plan = check(Plan::new(Parameters {
+        geometry: command_geometry,
+        ring_id: 20,
+        ..params
+    }))?;
+    let status_geometry = check(Geometry::new(8, reo_wire::STATUS_BYTES as u32))?;
+    let status_plan = check(Plan::new(Parameters {
+        geometry: status_geometry,
+        direction: Direction::Destination,
+        ring_id: 21,
+        ring: check(DmaRegion::new(0x9000_0000, 4096))?,
+        remote: check(DmaRegion::new(0x9000_2000, 4))?,
+        ..params
+    }))?;
+    let source_remote = Rc::new(Cell::new(0));
+    let (geometry, mut input) = model_plan(
+        command_plan,
+        clock,
+        source_remote.clone(),
+        Rc::new(Cell::new(0)),
+    )?;
+    if fault {
+        input.as_mut().ok_or("command memory")?.1.hw.ignore_write = Some(0x1000);
+    }
+    let source = srng::Source::new(geometry, check(ring_io::Source::new(geometry, &mut input))?);
+    let pending = core::iter::repeat_with(|| None).take(8).collect::<Vec<_>>();
+    let command = check(reo::CommandRing::new(A, &mut Some((source, pending))))?;
+    let (geometry, mut input) = model_plan(
+        status_plan,
+        clock,
+        Rc::new(Cell::new(0)),
+        Rc::new(Cell::new(0)),
+    )?;
+    let destination = srng::Destination::new(
+        geometry,
+        check(ring_io::Destination::new(geometry, &mut input))?,
+    );
+    let status = check(dp_poll::Worker::new(
+        A,
+        Role::ReoStatus,
+        &mut Some(destination),
+    ))?;
+    Ok((command, status, source_remote))
+}
+
+fn reo_queue(serial: u64) -> Result<wireless_ath12k::reo::Queue<()>, String> {
+    use wireless_ath12k::reo::{Allocation, AllocationId, Peer, Queue, Tid};
+    let allocation = check(Allocation::new(
+        AllocationId {
+            boot: A,
+            serial: NonZeroU64::new(serial).ok_or("serial")?,
+        },
+        0x10000 + serial * 0x1000,
+        1536,
+        Peer::Link(2),
+        Tid::new(3).ok_or("tid")?,
+    ))?;
+    Ok(Queue::new(allocation, ()))
+}
+
+#[test]
+fn reo_recovery_preserves_original_tickets_until_both_rings_and_upper_owner_reconcile()
+-> Result<(), String> {
+    use wireless_ath12k::reo::{self, Kind, Replay, State};
+    let clock = Rc::new(Cell::new(0));
+    let (mut command, mut status, _) = reo_model(&clock, false)?;
+    let mut deleting = reo_queue(1)?;
+    let mut replay = reo_queue(2)?;
+    check(deleting.detach(0, |_| Ok::<_, ()>(())))?;
+    assert!(check(command.stage_queue(
+        &mut deleting,
+        0,
+        |io, slot, bytes| io.write(slot, 0, bytes)
+    ))?);
+    let deletion = deleting.pending().ok_or("delete")?.0;
+    assert_eq!(command.publish(), 1);
+    let replay_ticket = check(command.stage_replay(
+        &mut replay,
+        Replay::Enable48,
+        1_000_000,
+        |io, slot, bytes| io.write(slot, 0, bytes),
+    ))?;
+    let status_old = check(reo::Status::parse(
+        Kind::UpdateQueue.status_tag(),
+        &[1, 0, 0, 0, 0, 0, 0, 0],
+    ))?;
+    run_recoveries(&clock, 1, |permit| {
+        if permit.setup().boot() != A {
+            return Ok(true);
+        }
+        match permit.stage() {
+            Stage::PreReset => {}
+            Stage::PostResetStart => {
+                let ready = check(command.disable_for_recovery(&mut status, permit, &()))?;
+                assert_eq!(
+                    check(command.disable_for_recovery(&mut status, permit, &()))?,
+                    ready
+                );
+                assert!(command.next_recovery_abort(permit).is_err());
+                assert!(command.complete(A, status_old).is_err());
+                assert_eq!(command.publish(), 0);
+                assert!(
+                    command
+                        .stage(Kind::UpdateQueue, None, 0, |_, _, _| Ok::<_, ()>(()))
+                        .is_err()
+                );
+                assert!(
+                    command
+                        .begin_cache_retirement(permit.deadline_ns())
+                        .is_err()
+                );
+                let group_ready = ready + 1_000_000;
+                clock.set(ready);
+                assert_eq!(
+                    check(command.restore_for_recovery(&mut status, permit, group_ready, &()))?,
+                    Progress::WaitUntil(group_ready)
+                );
+                assert!(command.next_recovery_abort(permit).is_err());
+                clock.set(group_ready);
+                assert_eq!(
+                    check(command.restore_for_recovery(&mut status, permit, group_ready, &()))?,
+                    Progress::Restored
+                );
+                assert!(!check(command.recovery_reconciled(permit))?);
+                let first = check(command.next_recovery_abort(permit))?.ok_or("missing delete")?;
+                assert_eq!(first.aborted().owner, deletion);
+                assert!(first.aborted().published);
+                assert!(command.published_owner(&deletion));
+                assert!(replay.abort_for_recovery(permit, &first, 4).is_err());
+                check(deleting.abort_for_recovery(permit, &first, 4))?;
+                assert_eq!(
+                    deleting.state(),
+                    State::DeletePending { not_before_ms: 104 }
+                );
+                assert!(command.published_owner(&deletion));
+                check(command.acknowledge_recovery_abort(permit, &first))?;
+                assert!(command.acknowledge_recovery_abort(permit, &first).is_err());
+                let second = check(command.next_recovery_abort(permit))?.ok_or("missing replay")?;
+                assert_eq!(second.aborted().owner, replay_ticket);
+                assert!(!second.aborted().published);
+                check(replay.abort_for_recovery(permit, &second, 4))?;
+                assert_eq!(replay.state(), State::ReplayFaulted);
+                check(command.acknowledge_recovery_abort(permit, &second))?;
+                assert!(check(command.recovery_reconciled(permit))?);
+                assert_eq!(
+                    check(command.restore_for_recovery(&mut status, permit, group_ready, &()))?,
+                    Progress::AlreadyRestored
+                );
+                assert!(command.resume_after_recovery(permit).is_err());
+                assert!(
+                    command
+                        .stage(Kind::UpdateQueue, None, 0, |_, _, _| Ok::<_, ()>(()))
+                        .is_err()
+                );
+            }
+            Stage::PostResetComplete => {
+                check(command.resume_after_recovery(permit))?;
+                check(command.resume_after_recovery(permit))?;
+                // Only now can the original slot number be reused.
+                let number =
+                    check(
+                        command.stage(Kind::UpdateQueue, None, 5_000_000, |io, slot, _| {
+                            assert_eq!(slot.index(), 0);
+                            io.write(slot, 0, &[0; 48])
+                        }),
+                    )?;
+                assert_eq!(number.get(), 1);
+                assert_eq!(command.publish(), 1);
+            }
+        }
+        Ok(true)
+    })?;
+    assert_eq!(deleting.allocation().id().serial.get(), 1);
+    assert_eq!(replay.allocation().id().serial.get(), 2);
+    Ok(())
+}
+
+#[test]
+fn partial_reo_ring_reconstruction_never_cancels_pending_owner() -> Result<(), String> {
+    use wireless_ath12k::reo::{Kind, Replay};
+    let clock = Rc::new(Cell::new(0));
+    let (mut command, mut status, _) = reo_model(&clock, true)?;
+    let mut queue = reo_queue(1)?;
+    let ticket = check(command.stage_replay(
+        &mut queue,
+        Replay::Enable48,
+        0,
+        |io, slot, bytes| io.write(slot, 0, bytes),
+    ))?;
+    assert_eq!(command.publish(), 1);
+    let result = run_recoveries(&clock, 1, |permit| {
+        if permit.setup().boot() != A || permit.stage() != Stage::PostResetStart {
+            return Ok(true);
+        }
+        let ready = check(command.disable_for_recovery(&mut status, permit, &()))?;
+        clock.set(ready);
+        assert_eq!(
+            command.restore_for_recovery(&mut status, permit, ready, &()),
+            Err(Failure::Readback)
+        );
+        assert!(command.published_owner(&ticket));
+        assert_eq!(queue.pending().map(|(ticket, _)| ticket), Some(ticket));
+        assert!(command.next_recovery_abort(permit).is_err());
+        assert!(command.recovery_reconciled(permit).is_err());
+        assert_eq!(
+            command.restore_for_recovery(&mut status, permit, ready, &()),
+            Err(Failure::Faulted)
+        );
+        assert!(
+            command
+                .stage(Kind::UpdateQueue, None, 0, |_, _, _| Ok::<_, ()>(()))
+                .is_err()
+        );
+        Err("original ring failed".into())
+    });
+    assert!(result.is_err());
     Ok(())
 }
