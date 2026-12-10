@@ -392,7 +392,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
             {
                 Ingress::Event(event)
                     if event.ring == RingKind::RxMcu
-                        && event.options & 6 == 6
+                        && event.unified()
                         && event.id == event_id
                         && event.sequence == ticket.sequence().get() =>
                 {

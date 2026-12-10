@@ -136,6 +136,20 @@ pub struct Event<'a> {
     pub payload: &'a [u8],
 }
 
+impl Event<'_> {
+    /// Whether this event belongs to the unified unsolicited namespace.
+    #[must_use]
+    pub const fn unified(self) -> bool {
+        self.options & 6 == 6
+    }
+
+    /// Whether this event belongs to the legacy unsolicited namespace.
+    #[must_use]
+    pub const fn legacy(self) -> bool {
+        self.options & 6 == 4
+    }
+}
+
 /// Ingress disposition. Only a matching solicited result retires the owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ingress<'a> {

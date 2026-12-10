@@ -70,10 +70,12 @@ impl<E> EventRouter<E> {
 
 impl<E: Observer> Events for EventRouter<E> {
     fn event(&mut self, event: Event<'_>) -> Result {
-        if matches!(
-            event.id,
-            wireless_mt7925::scan::EVENT | wireless_mt7925::roc::EVENT
-        ) {
+        if event.unified()
+            && matches!(
+                event.id,
+                wireless_mt7925::scan::EVENT | wireless_mt7925::roc::EVENT
+            )
+        {
             let notice = self
                 .controller
                 .state

@@ -423,9 +423,7 @@ impl mt7925_inbox::Events for Callbacks {
         }
         // Connac3 unified firmware assertion, or legacy coredump event.
         // Fail the real boot/command rather than acknowledge recovery.
-        if (event.options & 4 != 0 && event.id == 0x0a)
-            || (event.options & 4 == 0 && event.id == 0xf0)
-        {
+        if (event.unified() && event.id == 0x0a) || (event.legacy() && event.id == 0xf0) {
             self.notify(true);
             return Err(EIO);
         }

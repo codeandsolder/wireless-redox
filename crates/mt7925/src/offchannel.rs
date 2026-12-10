@@ -633,6 +633,9 @@ impl Owner {
         if epoch != self.epoch {
             return Err(Error::Target);
         }
+        if !event.unified() {
+            return Ok(Notice::default());
+        }
         match event.id {
             scan::EVENT => {
                 let completion = scan::completion(event.payload)?;

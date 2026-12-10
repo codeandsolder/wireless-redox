@@ -105,7 +105,7 @@ const fn event(id: u8, payload: &[u8]) -> Event<'_> {
         id,
         extended_id: 0,
         sequence: 0,
-        options: 0,
+        options: 6,
         source_destination: 0,
         payload,
     }
@@ -378,6 +378,22 @@ fn captured_scan_done_identifies_only_its_original_wire_request() -> Result<(), 
         None
     );
     check(owner.start_result(first.ticket, Outcome::Accepted))?;
+    assert_eq!(
+        owner.progress(&f.radio, 2),
+        Progress::Scanning(first.ticket)
+    );
+    assert_eq!(
+        check(owner.event(
+            EPOCH,
+            Event {
+                options: 4,
+                ..event(scan::EVENT, &CAPTURE_FIRST)
+            },
+            2
+        ))?
+        .immediate,
+        None
+    );
     assert_eq!(
         owner.progress(&f.radio, 2),
         Progress::Scanning(first.ticket)
