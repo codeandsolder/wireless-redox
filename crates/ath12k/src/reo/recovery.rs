@@ -7,9 +7,7 @@
 
 use core::num::NonZeroU64;
 
-use super::{
-    Aborted, CommandRing, Error, Outcome, PendingStorage, Queue, Sampling, Ticket, retirement,
-};
+use super::{Aborted, CommandRing, Error, Outcome, PendingStorage, Queue, Sampling, Ticket};
 use crate::{
     dp_hw::Role,
     dp_poll,
@@ -58,7 +56,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
         if permit.setup().boot() != self.boot {
             return Err(Error::WrongBoot);
         }
-        if permit.stage() != stage || !matches!(self.retirement, retirement::State::Live) {
+        if permit.stage() != stage || !self.retirement.live() {
             return Err(Error::WrongState);
         }
         Ok(Epoch::new(permit))

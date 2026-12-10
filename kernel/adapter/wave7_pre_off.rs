@@ -8,6 +8,7 @@ use kernel::prelude::*;
 use wireless_ath12k::{
     ce_hw::Chip,
     dp_hw::{
+        observation::ReoCacheBlock,
         peer::admission::{self, Sample, Session},
         tqm,
     },
@@ -143,11 +144,12 @@ impl<'a, P: htc::Protocol> Pair<'a, P> {
         fence::observe_group_peer_admission(self.resources(), self.firmware(), family)
     }
 
-    /// Bounded host-ring access under both original powered locks.
-    /// Waiting for DMA status must occur outside those locks.
-    fn cache_retirement_step(
+    /// Bounded original host-ring access under both powered locks.
+    /// No waiting for DMA status while holding remoteproc transitions.
+    fn cache_flush_step(
         &self,
         member: usize,
+        original: ReoCacheBlock,
         deadline_ns: u64,
     ) -> Result<wireless_ath12k::reo::CacheProgress> {
         let [first, second] = self.firmware();
@@ -155,8 +157,26 @@ impl<'a, P: htc::Protocol> Pair<'a, P> {
             self.members
                 .get(member)
                 .ok_or(EINVAL)?
-                .cache_retirement_step(deadline_ns)
+                .cache_flush_step(original, deadline_ns)
         })
+    }
+
+    fn cache_unblock_step(
+        &self,
+        member: usize,
+        deadline_ns: u64,
+    ) -> Result<wireless_ath12k::reo::RestoreProgress> {
+        let [first, second] = self.firmware();
+        first.with_powered_group(second, || {
+            self.members
+                .get(member)
+                .ok_or(EINVAL)?
+                .cache_unblock_step(deadline_ns)
+        })
+    }
+
+    fn cache_blocks(&self) -> Result<[ReoCacheBlock; 2]> {
+        fence::observe_group_reo_cache_block(self.resources(), self.firmware())
     }
 
     fn off(&self, member: usize, origin: Identity) -> Result<Off> {
@@ -184,8 +204,7 @@ pub(crate) struct Owner {
     prefetch: Option<tqm::HeldPair>,
     rx: Option<KBox<Session>>,
     tx: Option<KBox<Session>>,
-    cache_deadline: Option<u64>,
-    cache_flush: [Option<wireless_ath12k::reo::CacheFlush>; 2],
+    cache_probe: Option<KBox<wireless_ath12k::reo::CacheProbe<Error>>>,
     off_started: bool,
     off: [Option<Off>; 2],
 }
@@ -200,8 +219,7 @@ impl Owner {
             prefetch: None,
             rx: None,
             tx: None,
-            cache_deadline: None,
-            cache_flush: [None, None],
+            cache_probe: None,
             off_started: false,
             off: [None, None],
         })
@@ -337,50 +355,76 @@ impl Owner {
         self.host_held(pair)
     }
 
-    /// Drive the status-bearing entire-cache operation before OFF and
-    /// before host source-ring stops. This is separate from the current
-    /// qualified local stop sequence: command success alone does not
-    /// establish an aggregate cache/idle barrier.
+    /// Exercise the exact whole-cache flush and unblock on both original
+    /// command/status lanes before OFF. Both original clear block words
+    /// are captured before either publication. If one member fails, still
+    /// restore every successfully flushed member; a failed pair may never
+    /// advance to OFF or release any DMA owner.
     #[inline(never)]
-    pub(crate) fn flush_reo<P: htc::Protocol>(
+    pub(crate) fn probe_reo<P: htc::Protocol>(
         &mut self,
         pair: &Pair<'_, P>,
-    ) -> Result<[wireless_ath12k::reo::CacheFlush; 2]> {
+    ) -> Result<[wireless_ath12k::reo::CacheRestore; 2]> {
         use kernel::time::{ClockSource, Delta, Monotonic, delay};
-        use wireless_ath12k::reo::CacheProgress;
+        use wireless_ath12k::reo::{CacheProbe, ProbeProgress};
         self.matches(pair)?;
         if self.off_started {
             return Err(EBUSY);
         }
         self.hold_peers(pair)?;
-        let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)?;
-        // Match the existing five-second REO queue command deadline.
-        // Retain one absolute group deadline across all retries.
-        let deadline = *self
-            .cache_deadline
-            .get_or_insert(now.saturating_add(5_000_000_000));
-        loop {
-            for member in 0..2 {
-                if self.cache_flush[member].is_some() {
-                    continue;
-                }
-                if let CacheProgress::Complete(receipt) =
-                    pair.cache_retirement_step(member, deadline)?
-                {
-                    if receipt.boot() != self.origins[member].boot {
-                        return Err(EINVAL);
-                    }
-                    self.cache_flush[member] = Some(receipt);
-                }
-            }
-            if let [Some(first), Some(second)] = self.cache_flush {
-                self.hold_peers(pair)?;
-                return Ok([first, second]);
-            }
-            // Normal NAPI is joined and IRQs are masked. Only this
-            // original recovery owner polls the destination ring.
-            delay::fsleep(Delta::from_millis(1));
+        if self.cache_probe.is_none() {
+            let original = pair.cache_blocks()?;
+            let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)?;
+            // Original five-second command budget. Restore gets a fresh
+            // separate budget even if the other member consumed all of it.
+            let budget = 5_000_000_000;
+            self.cache_probe = Some(KBox::new(
+                CacheProbe::new(original, now.saturating_add(budget), budget).ok_or(EBUSY)?,
+                GFP_KERNEL,
+            )?);
         }
+        loop {
+            self.host_held(pair)?;
+            let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)?;
+            let probe = self.cache_probe.as_mut().ok_or(EINVAL)?;
+            match probe.advance(
+                now,
+                |member, original, deadline| pair.cache_flush_step(member, original, deadline),
+                |member, deadline| pair.cache_unblock_step(member, deadline),
+            ) {
+                ProbeProgress::Restored(receipts) => {
+                    self.verify_cache_restored(pair)?;
+                    self.host_held(pair)?;
+                    return Ok(receipts);
+                }
+                ProbeProgress::Failed => {
+                    pr_warn!(
+                        "Wave7 retained paired REO diagnostic failed: {:?} {:?}\n",
+                        probe.result(0),
+                        probe.result(1)
+                    );
+                    return Err(EIO);
+                }
+                // Normal NAPI and callbacks are joined. Only the original
+                // joined owner polls the two destination rings.
+                ProbeProgress::Waiting => delay::fsleep(Delta::from_millis(1)),
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn verify_cache_restored<P: htc::Protocol>(&self, pair: &Pair<'_, P>) -> Result {
+        if let Some(probe) = self.cache_probe.as_ref() {
+            if probe.restored().is_none() {
+                return Err(EBUSY);
+            }
+            let original = probe.original();
+            let current = pair.cache_blocks()?;
+            if !current[0].restored_to(original[0]) || !current[1].restored_to(original[1]) {
+                return Err(EIO);
+            }
+        }
+        Ok(())
     }
 
     /// Hold both originally qualified peer families, then obtain the
@@ -390,10 +434,8 @@ impl Owner {
     pub(crate) fn stop<P: htc::Protocol>(&mut self, pair: &Pair<'_, P>) -> Result<[Off; 2]> {
         self.matches(pair)?;
         if !self.off_started {
-            // Do not bypass an attempted but incomplete cache command.
-            if self.cache_deadline.is_some() && self.cache_flush.iter().any(Option::is_none) {
-                return Err(EBUSY);
-            }
+            // Never bypass an incomplete or failed reversible diagnostic.
+            self.verify_cache_restored(pair)?;
             self.hold_peers(pair)?;
             self.off_started = true;
         }

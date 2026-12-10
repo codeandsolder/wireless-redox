@@ -772,9 +772,12 @@ fn physical_entire_cache_flush_failure_is_correlated_not_retirement() -> Result<
         let mut pending: [Option<Pending<()>>; 3] = core::array::from_fn(|_| None);
         let source = Source::new(Geometry::new(3, 48)?, backend.clone());
         let mut ring = CommandRing::new(boot, &mut Some((source, pending.as_mut_slice())))?;
-        ring.begin_cache_retirement(1_000)?;
+        let original =
+            wireless_ath12k::dp_hw::observation::ReoCacheBlock::read(boot, |_| Ok::<_, ()>(0))
+                .map_err(|_| TestError::Stage)?;
+        ring.begin_cache_retirement(original, 1_000)?;
         assert_eq!(
-            ring.advance_cache_retirement(0, Backend::write)
+            ring.advance_cache_retirement(0, original, Backend::write)
                 .map_err(|_| TestError::Stage)?,
             reo::CacheProgress::Waiting
         );
@@ -791,10 +794,13 @@ fn physical_entire_cache_flush_failure_is_correlated_not_retirement() -> Result<
             Err(reo::Error::CacheFlushFailed)
         );
         assert_eq!(
-            ring.begin_cache_retirement(50_000),
+            ring.begin_cache_retirement(original, 50_000),
             Err(reo::Error::CacheFlushFailed)
         );
-        assert!(ring.advance_cache_retirement(11, Backend::write).is_err());
+        assert!(
+            ring.advance_cache_retirement(11, original, Backend::write)
+                .is_err()
+        );
         assert_eq!(backend.0.borrow().entries.len(), 1);
         assert_eq!(ring.cache_status(), Some(status));
         assert_eq!(
@@ -839,47 +845,62 @@ fn reversible_whole_cache_command_sequence_preserves_address_blocks() -> Result<
     let mut pending: [Option<Pending<Command>>; 3] = core::array::from_fn(|_| None);
     let source = Source::new(Geometry::new(3, 48)?, backend.clone());
     let mut ring = CommandRing::new(boot, &mut Some((source, pending.as_mut_slice())))?;
-    let flush = Command::FlushEntireCache;
-    let number = ring
-        .stage(flush.kind(), Some(flush), 0, |backend, slot, header| {
-            Backend::write(backend, slot, &flush.encode(header)?).map_err(TestError::from)
-        })
-        .map_err(|_| TestError::Stage)?;
-    let success = reo_wire::decode_status(&make_status(number.get(), flush.kind(), 0, 0))?;
-    assert_eq!(ring.publish(), 1);
+    ring.begin_cache_retirement(original, 100)?;
+    assert_eq!(
+        ring.advance_cache_retirement(0, original, Backend::write)
+            .map_err(|_| TestError::Stage)?,
+        reo::CacheProgress::Waiting
+    );
+    let success = reo_wire::decode_status(&make_status(1, Kind::FlushCache, 0, 0))?;
+    assert_eq!(backend.0.borrow().entries.len(), 1);
     backend.consume_published();
-    assert_eq!(ring.refresh()?, 1);
-    assert!(matches!(
-        ring.complete(stale, success),
+    assert_eq!(
+        ring.cache_retirement_status(stale, success, 1),
         Err(reo::Error::WrongBoot)
-    ));
-    let completion = ring.complete(boot, success)?;
-    assert_eq!(completion.owner, flush);
-    assert_eq!(completion.status.outcome(), Outcome::Success);
-    assert!(blocked.held_since(original));
-
-    let unblock = Command::UnblockEntireCache;
-    let number = ring
-        .stage(unblock.kind(), Some(unblock), 1, |backend, slot, header| {
-            Backend::write(backend, slot, &unblock.encode(header)?).map_err(TestError::from)
-        })
-        .map_err(|_| TestError::Stage)?;
-    let wrong = reo_wire::decode_status(&make_status(number.get(), flush.kind(), 0, 0))?;
-    let success = reo_wire::decode_status(&make_status(number.get(), unblock.kind(), 0, 2))?;
-    assert!(matches!(
-        ring.complete(boot, success),
-        Err(reo::Error::UnpublishedStatus)
-    ));
-    assert_eq!(ring.publish(), 1);
+    );
+    ring.cache_retirement_status(boot, success, 1)?;
+    let reo::CacheProgress::Complete(flush) = ring.cache_retirement_progress(1)? else {
+        return Err(TestError::Stage);
+    };
+    assert_eq!(flush.status(), success);
+    // A successful uniform status cannot publish an unblock until the
+    // original physical block bit actually asserts.
+    assert_eq!(
+        ring.advance_cache_unblock(2, 100, original, Backend::write)
+            .map_err(|_| TestError::Stage)?,
+        reo::RestoreProgress::Waiting
+    );
+    assert_eq!(backend.0.borrow().entries.len(), 1);
+    assert_eq!(
+        ring.advance_cache_unblock(3, 100, blocked, Backend::write)
+            .map_err(|_| TestError::Stage)?,
+        reo::RestoreProgress::Waiting
+    );
+    {
+        let wire = backend.0.borrow();
+        assert_eq!(wire.entries.len(), 2);
+        let expected = Command::UnblockEntireCache.encode(header(2, true)?)?;
+        assert_eq!(wire.entries[1].1.as_slice(), expected.as_slice());
+    }
+    let success = reo_wire::decode_status(&make_status(2, Kind::UnblockEntireCache, 0, 2))?;
     backend.consume_published();
-    assert_eq!(ring.refresh()?, 1);
-    assert!(matches!(
-        ring.complete(boot, wrong),
-        Err(reo::Error::UnmatchedStatus)
-    ));
-    let completion = ring.complete(boot, success)?;
-    assert_eq!(completion.owner, unblock);
-    assert_eq!(completion.status.outcome(), Outcome::Success);
+    ring.cache_retirement_status(boot, success, 4)?;
+    assert_eq!(
+        ring.advance_cache_unblock(5, 100, blocked, Backend::write)
+            .map_err(|_| TestError::Stage)?,
+        reo::RestoreProgress::Waiting
+    );
+    let reo::RestoreProgress::Complete(receipt) = ring
+        .advance_cache_unblock(6, 100, original, Backend::write)
+        .map_err(|_| TestError::Stage)?
+    else {
+        return Err(TestError::Stage);
+    };
+    assert_eq!(receipt.flush(), flush);
+    assert_eq!(receipt.status(), success);
+    assert_eq!(receipt.original(), original);
+    assert_eq!(backend.0.borrow().entries.len(), 2);
+    assert_eq!(ring.publish(), 0);
     assert!(!sample(boot, 4)?.restored_to(original));
     assert!(!sample(stale, 5)?.restored_to(original));
     assert!(sample(boot, 5)?.restored_to(original));

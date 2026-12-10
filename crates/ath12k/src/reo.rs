@@ -17,7 +17,10 @@ use crate::transport::BootIdentity;
 mod recovery;
 mod retirement;
 pub use recovery::RecoveryAbort;
-pub use retirement::{CacheAdvanceError, CacheAttempt, CacheFlush, CacheProgress};
+pub use retirement::{
+    CacheAdvanceError, CacheAttempt, CacheFlush, CacheProbe, CacheProgress, CacheRestore,
+    MemberResult, ProbeFailure, ProbeProgress, RestoreProgress,
+};
 
 /// Command family used to correlate the expected status descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -88,6 +91,10 @@ pub enum Error {
     RetirementTimeout,
     /// Entire-cache command returned an unsuccessful terminal status.
     CacheFlushFailed,
+    /// Whole-cache unblock returned an unsuccessful terminal status.
+    CacheUnblockFailed,
+    /// Original physical cache block or address-resource state changed.
+    CacheBlockChanged,
     /// Source ring cursor or geometry failure.
     Ring(srng::Error),
 }
@@ -409,7 +416,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
             boot,
             source,
             pending,
-            retirement: retirement::State::Live,
+            retirement: retirement::State::default(),
             recovery: recovery::State::Live(None),
             owner: PhantomData,
         })
@@ -441,7 +448,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
         submitted_ns: u64,
         encode: impl FnOnce(&mut B, Slot, CommandHeader) -> Result<(), E>,
     ) -> Result<NonZeroU16, StageError<E, T>> {
-        if !self.recovery.live() || !matches!(self.retirement, retirement::State::Live) {
+        if !self.recovery.live() || !self.retirement.live() {
             return Err(StageError {
                 reason: StageFailure::State(Error::WrongState),
                 owner,
@@ -507,7 +514,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
 
     /// Make all pending status owners visible before publishing descriptors.
     pub fn publish(&mut self) -> u32 {
-        if !self.recovery.live() || !matches!(self.retirement, retirement::State::Live) {
+        if !self.recovery.live() || !self.retirement.live() {
             return 0;
         }
         let pending = self.pending.as_mut();
@@ -537,7 +544,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
         if boot != self.boot {
             return Err(Error::WrongBoot);
         }
-        if !self.recovery.live() || !matches!(self.retirement, retirement::State::Live) {
+        if !self.recovery.live() || !self.retirement.live() {
             return Err(Error::WrongState);
         }
         let slot = self

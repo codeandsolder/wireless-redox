@@ -9,7 +9,7 @@ use core::num::NonZeroU64;
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     cookie_pool,
-    dp_hw::{RINGS, Role},
+    dp_hw::{RINGS, Role, observation::ReoCacheBlock},
     dp_poll::{self, Fault, RxRecord, TxRecord},
     htt::umac_recovery::{Stage, StagePermit},
     platform_lifecycle::{GroupDrained, Quiesced},
@@ -568,35 +568,59 @@ impl Command {
         }
     }
 
-    /// Advance one bounded process-context retirement pass through the
-    /// original command and status ring. The caller has joined ordinary
-    /// producers and holds the original powered epoch. No upper callback
-    /// runs here and no old queue mapping is released.
+    /// Advance the joined flush using the original baseline and a fresh
+    /// powered readback immediately before any command publication.
     #[inline(never)]
-    pub(crate) fn cache_retirement_step(
+    pub(crate) fn cache_flush_step(
         &mut self,
         status: &mut Status,
+        original: ReoCacheBlock,
         deadline_ns: u64,
+        readback: impl FnOnce() -> Result<ReoCacheBlock>,
     ) -> Result<reo::CacheProgress> {
         let boot = self.boot;
         let ring = self.ring()?;
-        ring.begin_cache_retirement(deadline_ns)
+        ring.begin_cache_retirement(original, deadline_ns)
             .map_err(cache_error)?;
+        Self::poll_joined(boot, status, ring)?;
         let progress = ring
-            .cache_retirement_progress(cache_now())
+            .cache_retirement_progress(cache_now()?)
             .map_err(cache_error)?;
         if matches!(progress, reo::CacheProgress::Complete(_)) {
             return Ok(progress);
         }
-        status.poll_cache(boot, ring)?;
-        ring.advance_cache_retirement(cache_now(), |io, slot, bytes| io.write(slot, 0, bytes))
-            .map_err(|reason| match reason {
-                reo::CacheAdvanceError::State(error) => cache_error(error),
-                reo::CacheAdvanceError::Descriptor(error) => {
-                    pr_warn!("Wave7 REO cache command descriptor failed: {:?}\n", error);
-                    EIO
-                }
-            })
+        let observed = readback()?;
+        ring.advance_cache_retirement(cache_now()?, observed, |io, slot, bytes| {
+            io.write(slot, 0, bytes)
+        })
+        .map_err(cache_advance_error)
+    }
+
+    /// The same joined lane issues the explicit whole-cache unblock.
+    /// No normal queue operation, status owner or DMA allocation is moved.
+    #[inline(never)]
+    pub(crate) fn cache_unblock_step(
+        &mut self,
+        status: &mut Status,
+        deadline_ns: u64,
+        readback: impl FnOnce() -> Result<ReoCacheBlock>,
+    ) -> Result<reo::RestoreProgress> {
+        let boot = self.boot;
+        let ring = self.ring()?;
+        Self::poll_joined(boot, status, ring)?;
+        let observed = readback()?;
+        ring.advance_cache_unblock(cache_now()?, deadline_ns, observed, |io, slot, bytes| {
+            io.write(slot, 0, bytes)
+        })
+        .map_err(cache_advance_error)
+    }
+
+    fn poll_joined(boot: BootIdentity, status: &mut Status, ring: &mut CommandRing) -> Result {
+        if let Err(error) = status.poll_cache(boot, ring) {
+            let _ = ring.fault_cache_retirement(reo::Error::WrongState);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Join the original command and status ring namespace during
@@ -694,9 +718,19 @@ impl Command {
     }
 }
 
-fn cache_now() -> u64 {
+fn cache_now() -> Result<u64> {
     use kernel::time::{ClockSource, Monotonic};
-    u64::try_from(Monotonic::ktime_get()).unwrap_or_default()
+    u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)
+}
+
+fn cache_advance_error(reason: reo::CacheAdvanceError<ring_io::Error<Error>>) -> Error {
+    match reason {
+        reo::CacheAdvanceError::State(error) => cache_error(error),
+        reo::CacheAdvanceError::Descriptor(error) => {
+            pr_warn!("Wave7 REO cache command descriptor failed: {:?}\n", error);
+            EIO
+        }
+    }
 }
 
 fn cache_error(reason: reo::Error) -> Error {
@@ -827,7 +861,10 @@ impl Status {
                     continue;
                 }
                 let result = match status {
-                    Ok(status) => ring.cache_retirement_status(boot, status, cache_now()),
+                    Ok(status) => match cache_now() {
+                        Ok(now) => ring.cache_retirement_status(boot, status, now),
+                        Err(_) => ring.fault_cache_retirement(reo::Error::WrongState),
+                    },
                     Err(reo_wire::Error::Status(reason)) => ring.fault_cache_retirement(reason),
                     Err(_) => ring.fault_cache_retirement(reo::Error::TruncatedStatus),
                 };

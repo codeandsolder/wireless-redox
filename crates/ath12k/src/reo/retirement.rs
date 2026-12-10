@@ -8,10 +8,12 @@
 
 use core::num::NonZeroU16;
 
-use super::{
-    CommandHeader, CommandRing, DescriptorError, Error, Kind, Outcome, PendingStorage, Status,
-};
+mod pair;
+pub use pair::{CacheProbe, MemberResult, ProbeFailure, ProbeProgress};
+
+use super::{CommandHeader, CommandRing, DescriptorError, Error, Outcome, PendingStorage, Status};
 use crate::{
+    dp_hw::observation::ReoCacheBlock,
     reo_wire,
     srng::{Slot, SourceIo},
     transport::BootIdentity,
@@ -77,72 +79,161 @@ pub enum CacheAdvanceError<E> {
     Descriptor(DescriptorError<E>),
 }
 
-#[derive(Debug)]
-pub(super) enum State {
+/// Correlated whole-cache unblock followed by the original physical
+/// block-information readback. This is not a DMA fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CacheRestore {
+    flush: CacheFlush,
+    attempt: CacheAttempt,
+    status: Status,
+    original: ReoCacheBlock,
+}
+
+impl CacheRestore {
+    /// Original successful whole-cache flush command.
+    #[must_use]
+    pub const fn flush(self) -> CacheFlush {
+        self.flush
+    }
+
+    /// Original published whole-cache unblock command.
+    #[must_use]
+    pub const fn attempt(self) -> CacheAttempt {
+        self.attempt
+    }
+
+    /// Matching successful unblock status (including subtype).
+    #[must_use]
+    pub const fn status(self) -> Status {
+        self.status
+    }
+
+    /// Original block-information word, reobserved after unblock.
+    #[must_use]
+    pub const fn original(self) -> ReoCacheBlock {
+        self.original
+    }
+}
+
+/// Progress of the joined whole-cache restoration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RestoreProgress {
+    /// Awaiting block readback, publication, status or restored readback.
+    Waiting,
+    /// Exact successful unblock and original physical word restored.
+    Complete(CacheRestore),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Phase {
+    #[default]
     Live,
     Closing {
         deadline: u64,
+        command: reo_wire::Command,
     },
-    Published(CacheAttempt),
-    Complete(CacheFlush),
-    Faulted {
-        error: Error,
-        attempt: Option<CacheAttempt>,
-        status: Option<Status>,
+    Published {
+        command: reo_wire::Command,
     },
+    Flushed,
+    AwaitBlock {
+        deadline: u64,
+    },
+    AwaitRestored,
+    Restored,
+    Faulted(Error),
+}
+
+/// One original joined lane. Keep both receipts if restoration fails;
+/// never manufacture a second cache operation or reopen ordinary commands.
+#[derive(Debug, Default)]
+pub(super) struct State {
+    phase: Phase,
+    original: Option<ReoCacheBlock>,
+    attempt: Option<CacheAttempt>,
+    status: Option<Status>,
+    flush: Option<CacheFlush>,
+}
+
+impl State {
+    pub(super) const fn live(&self) -> bool {
+        matches!(self.phase, Phase::Live)
+    }
 }
 
 impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
-    /// Permanently close normal REO admission, after the original host
-    /// command and status producers have joined. Reentry preserves the
-    /// original absolute deadline and every outstanding status owner.
+    /// Permanently close normal REO admission after all producers join.
+    /// The original clear whole-cache state is captured before publishing;
+    /// reentry never substitutes a new baseline or extends the deadline.
     ///
     /// # Errors
-    /// Invalid staged source state or a previously failed retirement.
-    pub const fn begin_cache_retirement(&mut self, deadline: u64) -> Result<(), Error> {
+    /// Invalid original state, staged source, or a terminal lane failure.
+    pub fn begin_cache_retirement(
+        &mut self,
+        original: ReoCacheBlock,
+        deadline: u64,
+    ) -> Result<(), Error> {
         if !self.recovery.live() {
             return Err(Error::WrongState);
         }
-        match self.retirement {
-            State::Live => {
+        if original.boot() != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        match self.retirement.phase {
+            Phase::Live => {
                 if self.source.staged() != 0 || self.source.geometry().stride_words() != 12 {
                     return self.fault_cache_retirement(Error::WrongState);
                 }
-                self.retirement = State::Closing { deadline };
+                if original.entire_blocked() != Some(false) {
+                    return self.fault_cache_retirement(Error::CacheBlockChanged);
+                }
+                self.retirement.original = Some(original);
+                self.retirement.phase = Phase::Closing {
+                    deadline,
+                    command: reo_wire::Command::FlushEntireCache,
+                };
                 Ok(())
             }
-            State::Faulted { error, .. } => Err(error),
-            _ => Ok(()),
+            Phase::Faulted(error) => Err(error),
+            Phase::Closing {
+                command: reo_wire::Command::FlushEntireCache,
+                ..
+            }
+            | Phase::Published {
+                command: reo_wire::Command::FlushEntireCache,
+            }
+            | Phase::Flushed
+                if self.retirement.original == Some(original) =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::WrongState),
         }
     }
 
-    /// Permanently fault the original joined retirement lane. The original
-    /// ring and any published owners remain retained until a physical fence.
+    /// Permanently fault the original joined lane, retaining all original
+    /// allocations, attempts and correlated statuses.
     ///
     /// # Errors
-    /// Returns the supplied error, or the original terminal fault.
+    /// Returns the supplied error or the original terminal fault.
     pub const fn fault_cache_retirement(&mut self, error: Error) -> Result<(), Error> {
-        if let State::Faulted {
-            error: original, ..
-        } = self.retirement
-        {
+        if let Phase::Faulted(original) = self.retirement.phase {
             return Err(original);
         }
-        self.retirement = State::Faulted {
-            error,
-            attempt: self.cache_attempt(),
-            status: self.cache_status(),
-        };
+        self.retirement.phase = Phase::Faulted(error);
         Err(error)
     }
 
     const fn check_cache_deadline(&mut self, now: u64) -> Result<(), Error> {
-        let deadline = match self.retirement {
-            State::Live => return Err(Error::WrongState),
-            State::Faulted { error, .. } => return Err(error),
-            State::Closing { deadline } => deadline,
-            State::Published(attempt) => attempt.deadline_ns,
-            State::Complete(_) => return Ok(()),
+        let deadline = match self.retirement.phase {
+            Phase::Live => return Err(Error::WrongState),
+            Phase::Faulted(error) => return Err(error),
+            Phase::Closing { deadline, .. } | Phase::AwaitBlock { deadline } => deadline,
+            Phase::Published { .. } | Phase::AwaitRestored => match self.retirement.attempt {
+                Some(attempt) => attempt.deadline_ns,
+                None => return Err(Error::WrongState),
+            },
+            Phase::Flushed | Phase::Restored => return Ok(()),
         };
         if now >= deadline {
             return self.fault_cache_retirement(Error::RetirementTimeout);
@@ -150,64 +241,175 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
         Ok(())
     }
 
-    /// The original published attempt, including after failure.
+    /// Most recent command attempt, retained even on failure.
     #[must_use]
     pub const fn cache_attempt(&self) -> Option<CacheAttempt> {
-        match self.retirement {
-            State::Published(attempt) => Some(attempt),
-            State::Complete(receipt) => Some(receipt.attempt),
-            State::Faulted { attempt, .. } => attempt,
-            State::Live | State::Closing { .. } => None,
-        }
+        self.retirement.attempt
     }
 
-    /// The original correlated terminal status, including hardware
-    /// failure. A missing status after timeout is not a success.
+    /// Most recent correlated terminal status, including hardware failure.
     #[must_use]
     pub const fn cache_status(&self) -> Option<Status> {
-        match self.retirement {
-            State::Complete(receipt) => Some(receipt.status),
-            State::Faulted { status, .. } => status,
-            _ => None,
+        self.retirement.status
+    }
+
+    /// Original successful flush status retained across unblock or failure.
+    #[must_use]
+    pub const fn cache_flush_receipt(&self) -> Option<CacheFlush> {
+        self.retirement.flush
+    }
+
+    /// Inspect the joined flush phase without publishing.
+    ///
+    /// # Errors
+    /// Invalid phase, deadline or terminal lane failure.
+    pub fn cache_retirement_progress(&mut self, now: u64) -> Result<CacheProgress, Error> {
+        self.check_cache_deadline(now)?;
+        match self.retirement.phase {
+            Phase::Closing {
+                command: reo_wire::Command::FlushEntireCache,
+                ..
+            }
+            | Phase::Published {
+                command: reo_wire::Command::FlushEntireCache,
+            } => Ok(CacheProgress::Waiting),
+            Phase::Flushed => Ok(CacheProgress::Complete(
+                self.retirement.flush.ok_or(Error::WrongState)?,
+            )),
+            _ => Err(Error::WrongState),
         }
     }
 
-    /// Inspect the retained receipt or deadline without publishing.
+    /// Advance the original flush exactly once. Wait for old descriptor
+    /// consumption and any original status owning the selected physical
+    /// slot. Retain all original pending owners even after slot reuse.
     ///
     /// # Errors
-    /// The original retirement lane is not active or has faulted.
-    pub fn cache_retirement_progress(&mut self, now: u64) -> Result<CacheProgress, Error> {
-        self.check_cache_deadline(now)?;
-        Ok(match self.retirement {
-            State::Complete(receipt) => CacheProgress::Complete(receipt),
-            _ => CacheProgress::Waiting,
-        })
-    }
-
-    /// Advance the original command exactly once. Wait for old descriptor
-    /// consumption and, if the next slot has an original outstanding
-    /// owner, its correlated terminal status. That owner is retained,
-    /// including when this last command reuses the physical slot number.
-    ///
-    /// # Errors
-    /// Original deadline, corrupt ring, or failed private descriptor write.
-    /// No error permits a second publication.
+    /// Original deadline, corrupt ring, changed original block state or
+    /// failed private descriptor write.
     pub fn advance_cache_retirement<E>(
         &mut self,
         now: u64,
+        observed: ReoCacheBlock,
         write: impl FnOnce(&mut B, Slot, &[u8; reo_wire::COMMAND_BYTES]) -> Result<(), E>,
     ) -> Result<CacheProgress, CacheAdvanceError<E>> {
-        self.check_cache_deadline(now)
+        let progress = self
+            .cache_retirement_progress(now)
             .map_err(CacheAdvanceError::State)?;
-        let deadline = match self.retirement {
-            State::Complete(receipt) => return Ok(CacheProgress::Complete(receipt)),
-            State::Published(_) => return Ok(CacheProgress::Waiting),
-            State::Closing { deadline } => deadline,
-            _ => return Err(CacheAdvanceError::State(Error::WrongState)),
-        };
+        if let Phase::Closing { deadline, command } = self.retirement.phase {
+            let original = self
+                .retirement
+                .original
+                .ok_or(CacheAdvanceError::State(Error::WrongState))?;
+            if !observed.restored_to(original) {
+                return Err(CacheAdvanceError::State(
+                    self.fail_cache(Error::CacheBlockChanged),
+                ));
+            }
+            self.publish_cache_command(now, deadline, command, write)?;
+        }
+        Ok(progress)
+    }
+
+    fn fail_cache(&mut self, error: Error) -> Error {
+        self.fault_cache_retirement(error).err().unwrap_or(error)
+    }
+
+    /// Advance an explicit whole-cache unblock after the correlated flush
+    /// and a fresh held-bit readback. A different address-resource bitmap
+    /// never authorizes publication. Successful status alone is not enough:
+    /// wait for the original unblocked word, within the original deadline.
+    ///
+    /// # Errors
+    /// Invalid phase, expired deadline, changed original block state, or
+    /// failed command publication. No failed lane is reopened.
+    pub fn advance_cache_unblock<E>(
+        &mut self,
+        now: u64,
+        deadline: u64,
+        observed: ReoCacheBlock,
+        write: impl FnOnce(&mut B, Slot, &[u8; reo_wire::COMMAND_BYTES]) -> Result<(), E>,
+    ) -> Result<RestoreProgress, CacheAdvanceError<E>> {
+        use CacheAdvanceError::State as Failure;
+        let original = self.retirement.original.ok_or(Failure(Error::WrongState))?;
+        if observed.boot() != self.boot {
+            return Err(Failure(Error::WrongBoot));
+        }
+        if self.retirement.phase == Phase::Flushed {
+            self.retirement.phase = Phase::AwaitBlock { deadline };
+        }
+        self.check_cache_deadline(now).map_err(Failure)?;
+        if let Phase::AwaitBlock { deadline } = self.retirement.phase {
+            if observed.restored_to(original) {
+                return Ok(RestoreProgress::Waiting);
+            }
+            if !observed.held_since(original) {
+                return Err(Failure(self.fail_cache(Error::CacheBlockChanged)));
+            }
+            self.retirement.attempt = None;
+            self.retirement.status = None;
+            self.retirement.phase = Phase::Closing {
+                deadline,
+                command: reo_wire::Command::UnblockEntireCache,
+            };
+        }
+        match self.retirement.phase {
+            Phase::Closing {
+                deadline,
+                command: reo_wire::Command::UnblockEntireCache,
+            } => {
+                if !observed.held_since(original) {
+                    return Err(Failure(self.fail_cache(Error::CacheBlockChanged)));
+                }
+                self.publish_cache_command(
+                    now,
+                    deadline,
+                    reo_wire::Command::UnblockEntireCache,
+                    write,
+                )?;
+            }
+            Phase::Published {
+                command: reo_wire::Command::UnblockEntireCache,
+            } => {}
+            Phase::AwaitRestored => {
+                if observed.restored_to(original) {
+                    self.retirement.phase = Phase::Restored;
+                } else if !observed.held_since(original) {
+                    return Err(Failure(self.fail_cache(Error::CacheBlockChanged)));
+                }
+            }
+            Phase::Restored => {
+                if !observed.restored_to(original) {
+                    return Err(Failure(self.fail_cache(Error::CacheBlockChanged)));
+                }
+            }
+            _ => return Err(Failure(Error::WrongState)),
+        }
+        if self.retirement.phase == Phase::Restored {
+            Ok(RestoreProgress::Complete(CacheRestore {
+                flush: self.retirement.flush.ok_or(Failure(Error::WrongState))?,
+                attempt: self.retirement.attempt.ok_or(Failure(Error::WrongState))?,
+                status: self.retirement.status.ok_or(Failure(Error::WrongState))?,
+                original,
+            }))
+        } else {
+            Ok(RestoreProgress::Waiting)
+        }
+    }
+
+    // Both operations use the original command namespace and identical
+    // slot ownership checks. Only the exact recorded command may match.
+    #[inline(never)]
+    fn publish_cache_command<E>(
+        &mut self,
+        now: u64,
+        deadline: u64,
+        command: reo_wire::Command,
+        write: impl FnOnce(&mut B, Slot, &[u8; reo_wire::COMMAND_BYTES]) -> Result<(), E>,
+    ) -> Result<(), CacheAdvanceError<E>> {
         self.refresh().map_err(CacheAdvanceError::State)?;
         if self.source.outstanding() != 0 {
-            return Ok(CacheProgress::Waiting);
+            return Ok(());
         }
         let slot = self
             .source
@@ -224,13 +426,13 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
             .as_ref()
             .is_some_and(|entry| !entry.retirement_observed)
         {
-            return Ok(CacheProgress::Waiting);
+            return Ok(());
         }
         let number = u16::try_from(slot.index() + 1)
             .ok()
             .and_then(NonZeroU16::new)
             .ok_or(CacheAdvanceError::State(Error::InvalidTable))?;
-        let encoded = reo_wire::Command::FlushEntireCache
+        let encoded = command
             .encode(CommandHeader {
                 number,
                 status_required: true,
@@ -242,23 +444,23 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
         })? {
             return Err(CacheAdvanceError::State(Error::RingFull));
         }
-        // Record the exact status owner before making the descriptor visible.
-        self.retirement = State::Published(CacheAttempt {
+        self.retirement.attempt = Some(CacheAttempt {
             number,
             submitted_ns: now,
             deadline_ns: deadline,
         });
+        self.retirement.phase = Phase::Published { command };
         self.source.publish();
-        Ok(CacheProgress::Waiting)
+        Ok(())
     }
 
-    /// Consume one actual status from the original joined destination ring.
-    /// Old queue statuses are correlated but do not transfer their original
-    /// owners. The cache flush has a distinct terminal receipt.
+    /// Consume actual statuses on the original joined destination ring.
+    /// Old queue owners remain retained. Both cache operations require
+    /// the exact published slot and command family; wrong tags and failed
+    /// results are terminal. Unblock also requires its exact wire subtype.
     ///
     /// # Errors
-    /// Foreign boot, timeout, malformed correlation or failed cache flush.
-    /// A duplicate or wrong-tag status permanently faults the lane.
+    /// Foreign boot, timeout, malformed correlation or failed command.
     pub fn cache_retirement_status(
         &mut self,
         boot: BootIdentity,
@@ -269,25 +471,34 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
             return Err(Error::WrongBoot);
         }
         self.check_cache_deadline(now)?;
-        if let State::Published(attempt) = self.retirement
+        if let Phase::Published { command } = self.retirement.phase
+            && let Some(attempt) = self.retirement.attempt
             && status.number() == attempt.number
         {
-            if status.kind() != Kind::FlushCache {
+            if status.kind() != command.kind() {
                 return self.fault_cache_retirement(Error::UnmatchedStatus);
             }
+            self.retirement.status = Some(status);
             if status.outcome() != Outcome::Success {
-                self.retirement = State::Faulted {
-                    error: Error::CacheFlushFailed,
-                    attempt: Some(attempt),
-                    status: Some(status),
-                };
-                return Err(Error::CacheFlushFailed);
+                return self.fault_cache_retirement(match command {
+                    reo_wire::Command::FlushEntireCache => Error::CacheFlushFailed,
+                    _ => Error::CacheUnblockFailed,
+                });
             }
-            self.retirement = State::Complete(CacheFlush {
-                boot,
-                attempt,
-                status,
-            });
+            match command {
+                reo_wire::Command::FlushEntireCache => {
+                    self.retirement.flush = Some(CacheFlush {
+                        boot,
+                        attempt,
+                        status,
+                    });
+                    self.retirement.phase = Phase::Flushed;
+                }
+                reo_wire::Command::UnblockEntireCache => {
+                    self.retirement.phase = Phase::AwaitRestored;
+                }
+                _ => return self.fault_cache_retirement(Error::WrongState),
+            }
             return Ok(());
         }
         let Some(entry) = self

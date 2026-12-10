@@ -140,17 +140,30 @@ impl<P: htc::Protocol> JoinedMember<'_, P> {
         self.service.diagnostic(origin, command)
     }
 
-    /// Advance the original joined REO cache command under the caller's
-    /// powered epoch lock. No normal producer is reopened.
-    pub(crate) fn cache_retirement_step(
-        &self,
-        deadline_ns: u64,
-    ) -> Result<wireless_ath12k::reo::CacheProgress> {
+    fn cache_hif(&self) -> Result<&hif_start::Owner<P>> {
         let hif = self.hif.ok_or(ENODEV)?;
         if hif.boot() != self.boot() || !hif.uses_resources(self.resources) {
             return Err(EINVAL);
         }
-        hif.cache_retirement_step(deadline_ns)
+        Ok(hif)
+    }
+
+    /// Advance the original joined flush under the caller's powered
+    /// epoch lock. No normal producer is reopened.
+    pub(crate) fn cache_flush_step(
+        &self,
+        original: wireless_ath12k::dp_hw::observation::ReoCacheBlock,
+        deadline_ns: u64,
+    ) -> Result<wireless_ath12k::reo::CacheProgress> {
+        self.cache_hif()?.cache_flush_step(original, deadline_ns)
+    }
+
+    /// Advance the same retained lane's whole-cache unblock and readback.
+    pub(crate) fn cache_unblock_step(
+        &self,
+        deadline_ns: u64,
+    ) -> Result<wireless_ath12k::reo::RestoreProgress> {
+        self.cache_hif()?.cache_unblock_step(deadline_ns)
     }
 
     /// Transfer the original initialized host-ring stop plan once.

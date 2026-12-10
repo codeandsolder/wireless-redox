@@ -21,6 +21,19 @@ fn boot(device: u64, generation: u64) -> Result<BootIdentity, Error> {
         generation: nz(generation)?,
     })
 }
+fn cache_block(
+    identity: BootIdentity,
+    word: u32,
+) -> Result<wireless_ath12k::dp_hw::observation::ReoCacheBlock, Error> {
+    wireless_ath12k::dp_hw::observation::ReoCacheBlock::read(identity, |register| {
+        if register.offset == 0xa3_8d48 {
+            Ok(word)
+        } else {
+            Err(())
+        }
+    })
+    .map_err(|_| Error::WrongState)
+}
 fn allocation(serial: u64, address: u64, bytes: u32, tid: Tid) -> Result<Allocation, Error> {
     Allocation::new(
         AllocationId {
@@ -529,9 +542,9 @@ fn cache_retirement_reuses_only_correlated_slot_and_keeps_all_old_owners() -> Re
     assert_eq!(ring.publish(), 1);
     // The next command wraps to slot zero, whose original owner is
     // still waiting for a terminal status.
-    ring.begin_cache_retirement(1_000)?;
+    ring.begin_cache_retirement(cache_block(identity, 0)?, 1_000)?;
     let advance = |ring: &mut CommandRing<_, _, _>, now| {
-        ring.advance_cache_retirement(now, Backend::cache_write)
+        ring.advance_cache_retirement(now, cache_block(identity, 0)?, Backend::cache_write)
             .map_err(|_| Error::WrongState)
     };
     assert_eq!(advance(&mut ring, 200)?, CacheProgress::Waiting);
@@ -620,13 +633,13 @@ fn cache_retirement_timeout_and_failed_status_are_terminal_without_republication
         let source = Source::new(Geometry::new(3, 48)?, backend.clone());
         let mut pending: [Option<Pending<u32>>; 3] = core::array::from_fn(|_| None);
         let mut ring = CommandRing::new(identity, &mut Some((source, pending.as_mut_slice())))?;
-        ring.begin_cache_retirement(500)?;
+        ring.begin_cache_retirement(cache_block(identity, 0)?, 500)?;
         let advance = ring
-            .advance_cache_retirement(100, Backend::cache_write)
+            .advance_cache_retirement(100, cache_block(identity, 0)?, Backend::cache_write)
             .map_err(|_| Error::WrongState)?;
         assert_eq!(advance, CacheProgress::Waiting);
         // Reentry must not extend the original deadline.
-        ring.begin_cache_retirement(50_000)?;
+        ring.begin_cache_retirement(cache_block(identity, 0)?, 50_000)?;
         let terminal = match result {
             Some(flush) => {
                 ring.cache_retirement_status(identity, status(1, Kind::FlushCache, 0, flush)?, 200)
@@ -643,9 +656,12 @@ fn cache_retirement_timeout_and_failed_status_are_terminal_without_republication
             result.map(|_| Outcome::Failed)
         );
 
-        assert_eq!(ring.begin_cache_retirement(100_000), Err(expected));
+        assert_eq!(
+            ring.begin_cache_retirement(cache_block(identity, 0)?, 100_000),
+            Err(expected)
+        );
         assert!(
-            matches!(ring.advance_cache_retirement(501, Backend::cache_write),
+            matches!(ring.advance_cache_retirement(501, cache_block(identity, 0)?, Backend::cache_write),
             Err(CacheAdvanceError::State(error)) if error == expected)
         );
         assert_eq!(
@@ -668,7 +684,10 @@ fn cache_retirement_never_publishes_private_queue_descriptors_or_wrong_status() 
     let mut ring = CommandRing::new(identity, &mut Some((source, pending.as_mut_slice())))?;
     ring.stage(Kind::UpdateQueue, Some(10), 100, Backend::encode)
         .map_err(|_| Error::WrongState)?;
-    assert_eq!(ring.begin_cache_retirement(500), Err(Error::WrongState));
+    assert_eq!(
+        ring.begin_cache_retirement(cache_block(identity, 0)?, 500),
+        Err(Error::WrongState)
+    );
     assert_eq!(ring.publish(), 0);
     assert_eq!(backend.0.borrow().published, [] as [u32; 0]);
     assert_eq!(
@@ -679,8 +698,8 @@ fn cache_retirement_never_publishes_private_queue_descriptors_or_wrong_status() 
     let source = Source::new(Geometry::new(3, 48)?, backend.clone());
     let mut pending: [Option<Pending<u32>>; 3] = core::array::from_fn(|_| None);
     let mut ring = CommandRing::new(identity, &mut Some((source, pending.as_mut_slice())))?;
-    ring.begin_cache_retirement(500)?;
-    ring.advance_cache_retirement(100, Backend::cache_write)
+    ring.begin_cache_retirement(cache_block(identity, 0)?, 500)?;
+    ring.advance_cache_retirement(100, cache_block(identity, 0)?, Backend::cache_write)
         .map_err(|_| Error::WrongState)?;
     assert_eq!(
         ring.cache_retirement_status(identity, status(1, Kind::UpdateQueue, 0, 0)?, 200),
@@ -703,10 +722,10 @@ fn cache_retirement_private_write_failure_preserves_slot_and_original_deadline()
     let source = Source::new(Geometry::new(3, 48)?, backend.clone());
     let mut pending: [Option<Pending<u32>>; 3] = core::array::from_fn(|_| None);
     let mut ring = CommandRing::new(identity, &mut Some((source, pending.as_mut_slice())))?;
-    ring.begin_cache_retirement(500)?;
+    ring.begin_cache_retirement(cache_block(identity, 0)?, 500)?;
     backend.0.borrow_mut().fail_cache_write = true;
     assert!(matches!(
-        ring.advance_cache_retirement(100, Backend::cache_write),
+        ring.advance_cache_retirement(100, cache_block(identity, 0)?, Backend::cache_write),
         Err(CacheAdvanceError::Descriptor(DescriptorError::Write(
             Error::WrongState
         )))
@@ -714,9 +733,9 @@ fn cache_retirement_private_write_failure_preserves_slot_and_original_deadline()
     assert_eq!(ring.cache_attempt(), None);
     assert_eq!(backend.0.borrow().published, [] as [u32; 0]);
     backend.0.borrow_mut().fail_cache_write = false;
-    ring.begin_cache_retirement(50_000)?;
+    ring.begin_cache_retirement(cache_block(identity, 0)?, 50_000)?;
     assert_eq!(
-        ring.advance_cache_retirement(200, Backend::cache_write)
+        ring.advance_cache_retirement(200, cache_block(identity, 0)?, Backend::cache_write)
             .map_err(|_| Error::WrongState)?,
         CacheProgress::Waiting
     );
@@ -729,5 +748,252 @@ fn cache_retirement_private_write_failure_preserves_slot_and_original_deadline()
         Err(Error::RetirementTimeout)
     );
     assert_eq!(ring.cache_attempt(), Some(attempt));
+    Ok(())
+}
+
+struct ProbeRadio {
+    identity: BootIdentity,
+    ring: CommandRing<Backend, (), Vec<Option<Pending<()>>>>,
+    backend: Backend,
+    observed: wireless_ath12k::dp_hw::observation::ReoCacheBlock,
+}
+
+impl ProbeRadio {
+    fn new(device: u64, blocks: u32) -> Result<Self, Error> {
+        let identity = boot(device, 1)?;
+        let backend = Backend::default();
+        let source = Source::new(Geometry::new(3, 48)?, backend.clone());
+        let pending = (0..3).map(|_| None).collect::<Vec<_>>();
+        let ring = CommandRing::new(identity, &mut Some((source, pending)))?;
+        Ok(Self {
+            identity,
+            ring,
+            backend,
+            observed: cache_block(identity, blocks)?,
+        })
+    }
+
+    fn flush(
+        &mut self,
+        original: wireless_ath12k::dp_hw::observation::ReoCacheBlock,
+        now: u64,
+        deadline: u64,
+    ) -> Result<wireless_ath12k::reo::CacheProgress, Error> {
+        self.ring.begin_cache_retirement(original, deadline)?;
+        self.ring
+            .advance_cache_retirement(now, self.observed, Backend::cache_write)
+            .map_err(cache_advance_failure)
+    }
+
+    fn restore(
+        &mut self,
+        now: u64,
+        deadline: u64,
+    ) -> Result<wireless_ath12k::reo::RestoreProgress, Error> {
+        self.ring
+            .advance_cache_unblock(now, deadline, self.observed, Backend::cache_write)
+            .map_err(cache_advance_failure)
+    }
+
+    fn status(&mut self, kind: Kind, result: u8, detail: u32, now: u64) -> Result<(), Error> {
+        let attempt = self.ring.cache_attempt().ok_or(Error::WrongState)?;
+        let remote = *self
+            .backend
+            .0
+            .borrow()
+            .published
+            .last()
+            .ok_or(Error::WrongState)?;
+        self.backend.0.borrow_mut().remote = remote;
+        self.ring.cache_retirement_status(
+            self.identity,
+            status(attempt.number.get(), kind, result, detail)?,
+            now,
+        )
+    }
+
+    fn observe(&mut self, word: u32) -> Result<(), Error> {
+        self.observed = cache_block(self.identity, word)?;
+        Ok(())
+    }
+
+    fn writes(&self) -> usize {
+        self.backend.0.borrow().retirement_writes.len()
+    }
+}
+
+fn cache_advance_failure(error: wireless_ath12k::reo::CacheAdvanceError<Error>) -> Error {
+    match error {
+        wireless_ath12k::reo::CacheAdvanceError::State(error) => error,
+        wireless_ath12k::reo::CacheAdvanceError::Descriptor(_) => Error::WrongState,
+    }
+}
+
+fn probe_step(
+    probe: &mut wireless_ath12k::reo::CacheProbe<Error>,
+    radios: &RefCell<[ProbeRadio; 2]>,
+    now: u64,
+) -> wireless_ath12k::reo::ProbeProgress {
+    probe.advance(
+        now,
+        |member, original, deadline| radios.borrow_mut()[member].flush(original, now, deadline),
+        |member, deadline| radios.borrow_mut()[member].restore(now, deadline),
+    )
+}
+
+#[test]
+fn paired_cache_probe_restores_successful_peer_even_if_other_flush_fails_or_times_out()
+-> Result<(), Error> {
+    use wireless_ath12k::reo::{CacheProbe, MemberResult, ProbeFailure, ProbeProgress};
+    for peer_fails in [false, true] {
+        let radios = RefCell::new([ProbeRadio::new(1, 5)?, ProbeRadio::new(2, 2)?]);
+        let original = radios.borrow().each_ref().map(|radio| radio.observed);
+        let mut probe = CacheProbe::new(original, 100, 100).ok_or(Error::WrongState)?;
+        assert_eq!(probe_step(&mut probe, &radios, 1), ProbeProgress::Waiting);
+        {
+            let mut radios = radios.borrow_mut();
+            assert_eq!(radios.each_ref().map(ProbeRadio::writes), [1, 1]);
+            radios[0].status(Kind::FlushCache, 0, 0, 2)?;
+            radios[0].observe(0x15)?;
+            if peer_fails {
+                assert_eq!(
+                    radios[1].status(Kind::FlushCache, 1, 0, 2),
+                    Err(Error::CacheFlushFailed)
+                );
+            }
+        }
+        assert_eq!(probe_step(&mut probe, &radios, 3), ProbeProgress::Waiting);
+        assert_eq!(radios.borrow().each_ref().map(ProbeRadio::writes), [1, 1]);
+        if !peer_fails {
+            assert_eq!(probe_step(&mut probe, &radios, 100), ProbeProgress::Waiting);
+        }
+        // The successful original member gets a fresh rollback budget,
+        // even after the initial shared flush deadline has expired.
+        assert_eq!(probe_step(&mut probe, &radios, 101), ProbeProgress::Waiting);
+        {
+            let mut radios = radios.borrow_mut();
+            assert_eq!(radios.each_ref().map(ProbeRadio::writes), [2, 1]);
+            let command = radios[0].backend.0.borrow().retirement_writes[1].1;
+            assert_eq!(&command[..4], &0xa238_u32.to_le_bytes());
+            assert_eq!(command[12], 1);
+            radios[0].status(Kind::UnblockEntireCache, 0, 2, 102)?;
+        }
+        assert_eq!(probe_step(&mut probe, &radios, 103), ProbeProgress::Waiting);
+        radios.borrow_mut()[0].observe(5)?;
+        assert_eq!(probe_step(&mut probe, &radios, 104), ProbeProgress::Failed);
+        let Some(MemberResult::Restored(receipt)) = probe.result(0) else {
+            return Err(Error::WrongState);
+        };
+        assert_eq!(receipt.original(), original[0]);
+        assert_eq!(receipt.status().kind(), Kind::UnblockEntireCache);
+        assert_eq!(
+            probe.result(1),
+            Some(MemberResult::Failed {
+                flush: None,
+                reason: if peer_fails {
+                    ProbeFailure::Access(Error::CacheFlushFailed)
+                } else {
+                    ProbeFailure::Deadline
+                },
+            })
+        );
+        assert_eq!(probe_step(&mut probe, &radios, 1000), ProbeProgress::Failed);
+        assert_eq!(radios.borrow().each_ref().map(ProbeRadio::writes), [2, 1]);
+        assert!(probe.restored().is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn cache_probe_rejects_rebased_block_state_and_wrong_unblock_status() -> Result<(), Error> {
+    use wireless_ath12k::reo::{CacheProgress, RestoreProgress};
+    for fault in [0, 1, 2, 3, 4] {
+        let mut radio = ProbeRadio::new(1, 5)?;
+        let original = radio.observed;
+        radio.ring.begin_cache_retirement(original, 100)?;
+        if fault == 0 {
+            radio.observe(6)?;
+            assert_eq!(radio.flush(original, 1, 100), Err(Error::CacheBlockChanged));
+            assert_eq!(radio.writes(), 0);
+            continue;
+        }
+        assert_eq!(radio.flush(original, 1, 100)?, CacheProgress::Waiting);
+        radio.status(Kind::FlushCache, 0, 0, 2)?;
+        let flush = radio.ring.cache_flush_receipt().ok_or(Error::WrongState)?;
+        if fault == 1 {
+            radio.observe(0x16)?;
+            assert_eq!(radio.restore(3, 100), Err(Error::CacheBlockChanged));
+            assert_eq!(radio.writes(), 1);
+            assert_eq!(radio.ring.cache_flush_receipt(), Some(flush));
+            continue;
+        }
+        if fault == 2 {
+            assert_eq!(radio.restore(3, 10)?, RestoreProgress::Waiting);
+            assert_eq!(radio.restore(10, 100), Err(Error::RetirementTimeout));
+            assert_eq!(radio.writes(), 1);
+            continue;
+        }
+        radio.observe(0x15)?;
+        assert_eq!(radio.restore(3, 10)?, RestoreProgress::Waiting);
+        if fault == 3 {
+            // Uniform SUCCESS with resource-specific subtype is not a
+            // successful whole-cache restoration.
+            assert_eq!(
+                radio.status(Kind::UnblockEntireCache, 0, 0, 4),
+                Err(Error::CacheUnblockFailed)
+            );
+            radio.observe(5)?;
+            assert_eq!(radio.restore(5, 100), Err(Error::CacheUnblockFailed));
+        } else {
+            radio.status(Kind::UnblockEntireCache, 0, 2, 4)?;
+            radio.observe(4)?;
+            assert_eq!(radio.restore(5, 100), Err(Error::CacheBlockChanged));
+        }
+        assert_eq!(radio.writes(), 2);
+        assert_eq!(radio.ring.cache_flush_receipt(), Some(flush));
+        assert_eq!(radio.ring.publish(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn successful_pair_requires_both_exact_original_restorations() -> Result<(), Error> {
+    use wireless_ath12k::reo::{CacheProbe, ProbeProgress};
+    let radios = RefCell::new([ProbeRadio::new(1, 5)?, ProbeRadio::new(2, 2)?]);
+    let original = radios.borrow().each_ref().map(|radio| radio.observed);
+    assert!(CacheProbe::<Error>::new([original[0]; 2], 100, 100).is_none());
+    assert!(
+        CacheProbe::<Error>::new([original[0], cache_block(boot(2, 1)?, 0x12)?], 100, 100)
+            .is_none()
+    );
+    let mut probe = CacheProbe::new(original, 100, 100).ok_or(Error::WrongState)?;
+    assert_eq!(probe_step(&mut probe, &radios, 1), ProbeProgress::Waiting);
+    {
+        let mut radios = radios.borrow_mut();
+        for (radio, value) in radios.iter_mut().zip([0x15, 0x12]) {
+            radio.status(Kind::FlushCache, 0, 0, 2)?;
+            radio.observe(value)?;
+        }
+    }
+    assert_eq!(probe_step(&mut probe, &radios, 3), ProbeProgress::Waiting);
+    assert_eq!(probe_step(&mut probe, &radios, 4), ProbeProgress::Waiting);
+    {
+        let mut radios = radios.borrow_mut();
+        radios[0].status(Kind::UnblockEntireCache, 0, 2, 5)?;
+        radios[0].observe(5)?;
+        radios[1].status(Kind::UnblockEntireCache, 0, 2, 5)?;
+    }
+    assert_eq!(probe_step(&mut probe, &radios, 6), ProbeProgress::Waiting);
+    assert!(probe.restored().is_none());
+    radios.borrow_mut()[1].observe(2)?;
+    let ProbeProgress::Restored(receipts) = probe_step(&mut probe, &radios, 7) else {
+        return Err(Error::WrongState);
+    };
+    assert_eq!(receipts.map(|receipt| receipt.original()), original);
+    assert_eq!(radios.borrow().each_ref().map(ProbeRadio::writes), [2, 2]);
+    assert_eq!(
+        probe_step(&mut probe, &radios, 1000),
+        ProbeProgress::Restored(receipts)
+    );
     Ok(())
 }

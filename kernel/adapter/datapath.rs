@@ -27,7 +27,7 @@ use kernel::{
 use wireless_ath12k::{
     ce_hw::Chip,
     cookie,
-    dp_hw::Role,
+    dp_hw::{Role, observation::ReoCacheBlock},
     dp_irq,
     dp_service::{self, Group, Pending, Progress, Work, WorkError},
     platform_lifecycle::{
@@ -819,18 +819,40 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
         action(tx.as_mut().ok_or(EINVAL)?)
     }
 
-    /// Exclusive original command/status lane after every ordinary
-    /// producer has drained. The HIF recovery owner additionally proves
-    /// NAPI and callback join and holds the original powered epoch.
-    #[inline(never)]
-    pub(super) fn cache_retirement_step(&self, deadline_ns: u64) -> Result<reo::CacheProgress> {
+    /// Borrow the exclusive original joined command/status lane. The
+    /// HIF owner additionally proves the callback join and powered epoch.
+    fn joined_cache<R>(
+        &self,
+        action: impl FnOnce(&mut Command, &mut Status) -> Result<R>,
+    ) -> Result<R> {
         if !self.admission.drained() || !self.pools.admission.drained() {
             return Err(EBUSY);
         }
         with(&self.common, |common| {
-            with(&self.command, |command| {
-                command.cache_retirement_step(&mut common.status, deadline_ns)
-            })
+            with(&self.command, |command| action(command, &mut common.status))
+        })
+    }
+
+    #[inline(never)]
+    pub(super) fn cache_flush_step(
+        &self,
+        original: ReoCacheBlock,
+        deadline_ns: u64,
+        readback: impl FnOnce() -> Result<ReoCacheBlock>,
+    ) -> Result<reo::CacheProgress> {
+        self.joined_cache(|command, status| {
+            command.cache_flush_step(status, original, deadline_ns, readback)
+        })
+    }
+
+    #[inline(never)]
+    pub(super) fn cache_unblock_step(
+        &self,
+        deadline_ns: u64,
+        readback: impl FnOnce() -> Result<ReoCacheBlock>,
+    ) -> Result<reo::RestoreProgress> {
+        self.joined_cache(|command, status| {
+            command.cache_unblock_step(status, deadline_ns, readback)
         })
     }
 

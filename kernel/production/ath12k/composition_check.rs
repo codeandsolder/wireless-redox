@@ -154,7 +154,7 @@ static POWERED_HALT: fn(&mut pre_off::PoweredStops, &pre_off::Pair<'_, Protocol>
 static REO_CACHE: fn(
     &mut pre_off::Owner,
     &pre_off::Pair<'_, Protocol>,
-) -> Result<[wireless_ath12k::reo::CacheFlush; 2]> = pre_off::Owner::flush_reo;
+) -> Result<[wireless_ath12k::reo::CacheRestore; 2]> = pre_off::Owner::probe_reo;
 
 // Code-generate the original paired parser flush and bracketed idle
 // observation, without manufacturing an aggregate or fabric witness.

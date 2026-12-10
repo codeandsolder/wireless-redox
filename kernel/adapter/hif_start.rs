@@ -1657,14 +1657,9 @@ impl<P: htc::Protocol> Owner<P> {
         Ok(())
     }
 
-    /// Take one bounded retirement pass on the original initialized
-    /// REO command/status rings after all normal HIF producers join.
-    /// No normal runtime handle or upper callback is returned.
-    #[inline(never)]
-    pub(crate) fn cache_retirement_step(
-        &self,
-        deadline_ns: u64,
-    ) -> Result<wireless_ath12k::reo::CacheProgress> {
+    /// Borrow the original installed radio only after all normal HIF
+    /// producers join. No runtime or upper callback authority is returned.
+    fn joined_cache_radio(&self) -> Result<Arc<datapath::RadioOf<P>>> {
         let radio = {
             let state = self.0.state.lock();
             if !state.closed || !state.joined || state.drained || state.released {
@@ -1681,7 +1676,32 @@ impl<P: htc::Protocol> Owner<P> {
         if radio.boot() != self.boot() {
             return Err(EINVAL);
         }
-        radio.cache_retirement_step(deadline_ns)
+        Ok(radio)
+    }
+
+    fn cache_readback(&self) -> Result<dp_hw::observation::ReoCacheBlock> {
+        self.0
+            .resources
+            .with(|armed| armed.fixed_mapping()?.observe_reo_cache_block())
+    }
+
+    #[inline(never)]
+    pub(crate) fn cache_flush_step(
+        &self,
+        original: dp_hw::observation::ReoCacheBlock,
+        deadline_ns: u64,
+    ) -> Result<wireless_ath12k::reo::CacheProgress> {
+        self.joined_cache_radio()?
+            .cache_flush_step(original, deadline_ns, || self.cache_readback())
+    }
+
+    #[inline(never)]
+    pub(crate) fn cache_unblock_step(
+        &self,
+        deadline_ns: u64,
+    ) -> Result<wireless_ath12k::reo::RestoreProgress> {
+        self.joined_cache_radio()?
+            .cache_unblock_step(deadline_ns, || self.cache_readback())
     }
 
     /// Transfer the single retained stop plan derived from the exact

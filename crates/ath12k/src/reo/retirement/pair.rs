@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Paired reversible cache diagnostic. A failure on one original member
+//! must not strand the other member's successfully blocked cache.
+
+use super::{CacheFlush, CacheProgress, CacheRestore, RestoreProgress};
+use crate::dp_hw::observation::ReoCacheBlock;
+
+/// Failure of one original member. Retained until physical retirement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProbeFailure<E> {
+    /// Original command, status, mapping or readback failure.
+    Access(E),
+    /// Backend did not finish within the original monotonic deadline.
+    Deadline,
+    /// Receipt did not identify this member or original cache state.
+    Foreign,
+}
+
+/// Terminal outcome of an individual original member.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemberResult<E> {
+    /// Exact flush and unblock succeeded; original block state restored.
+    Restored(CacheRestore),
+    /// Original owners are still retained after this failure.
+    Failed {
+        /// Successful flush, if obtained before the failure.
+        flush: Option<CacheFlush>,
+        /// Why the original diagnostic failed.
+        reason: ProbeFailure<E>,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Member<E> {
+    Flushing,
+    Flushed(CacheFlush),
+    Terminal(MemberResult<E>),
+}
+
+/// Pair-wide progress. No outcome grants a terminal DMA fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProbeProgress {
+    /// One or more original flush/unblock operations remain pending.
+    Waiting,
+    /// Both original members restored their own cache state.
+    Restored([CacheRestore; 2]),
+    /// Both members reached terminal outcomes, at least one failed.
+    /// Successful peer restoration is retained and inspectable.
+    Failed,
+}
+
+/// Exact original pair and bounded flush/restore transaction. Once one
+/// member returns a successful flush, the restoration phase will still
+/// run for that member even when its peer fails or times out.
+#[derive(Debug)]
+pub struct CacheProbe<E> {
+    original: [ReoCacheBlock; 2],
+    members: [Member<E>; 2],
+    flush_deadline: u64,
+    restore_budget: u64,
+    restore_deadline: Option<u64>,
+}
+
+impl<E: Copy> CacheProbe<E> {
+    /// Capture both original unblocked words before either command.
+    /// A separate restore budget allows rollback after a peer timeout.
+    ///
+    /// # Errors
+    /// Returns None for an invalid/duplicate member or empty budget.
+    #[must_use]
+    pub fn new(
+        original: [ReoCacheBlock; 2],
+        flush_deadline: u64,
+        restore_budget: u64,
+    ) -> Option<Self> {
+        if original[0].boot().device == original[1].boot().device
+            || original
+                .iter()
+                .any(|sample| sample.entire_blocked() != Some(false))
+            || restore_budget == 0
+        {
+            return None;
+        }
+        Some(Self {
+            original,
+            members: [Member::Flushing; 2],
+            flush_deadline,
+            restore_budget,
+            restore_deadline: None,
+        })
+    }
+
+    /// Original pre-publication physical samples.
+    #[must_use]
+    pub const fn original(&self) -> [ReoCacheBlock; 2] {
+        self.original
+    }
+
+    /// Original member's terminal outcome, including partial-pair success.
+    #[must_use]
+    pub fn result(&self, member: usize) -> Option<MemberResult<E>> {
+        match self.members.get(member)? {
+            Member::Terminal(result) => Some(*result),
+            _ => None,
+        }
+    }
+
+    /// Current terminal pair receipt, if both were restored.
+    #[must_use]
+    pub fn restored(&self) -> Option<[CacheRestore; 2]> {
+        match [self.result(0)?, self.result(1)?] {
+            [MemberResult::Restored(a), MemberResult::Restored(b)] => Some([a, b]),
+            _ => None,
+        }
+    }
+
+    fn failure(flush: Option<CacheFlush>, reason: ProbeFailure<E>) -> Member<E> {
+        Member::Terminal(MemberResult::Failed { flush, reason })
+    }
+
+    /// Advance each still-pending original member at most once.
+    /// Flushes finish (success or failure) before any unblocks start.
+    /// Unblocks each receive a fresh, shared, bounded deadline. Never
+    /// restart a terminal member or extend an existing deadline.
+    #[inline(never)]
+    pub fn advance(
+        &mut self,
+        now: u64,
+        mut flush: impl FnMut(usize, ReoCacheBlock, u64) -> Result<CacheProgress, E>,
+        mut restore: impl FnMut(usize, u64) -> Result<RestoreProgress, E>,
+    ) -> ProbeProgress {
+        if self.members.iter().any(|m| matches!(m, Member::Flushing)) {
+            for (index, member) in self.members.iter_mut().enumerate() {
+                if !matches!(member, Member::Flushing) {
+                    continue;
+                }
+                let original = self.original[index];
+                *member = if now >= self.flush_deadline {
+                    Self::failure(None, ProbeFailure::Deadline)
+                } else {
+                    match flush(index, original, self.flush_deadline) {
+                        Ok(CacheProgress::Waiting) => Member::Flushing,
+                        Ok(CacheProgress::Complete(receipt))
+                            if receipt.boot() == original.boot() =>
+                        {
+                            Member::Flushed(receipt)
+                        }
+                        Ok(CacheProgress::Complete(_)) => {
+                            Self::failure(None, ProbeFailure::Foreign)
+                        }
+                        Err(error) => Self::failure(None, ProbeFailure::Access(error)),
+                    }
+                };
+            }
+            // Start the restore budget from the next actual monotonic
+            // pass, not from before a potentially slow flush pass.
+            return ProbeProgress::Waiting;
+        }
+        if self.members.iter().any(|m| matches!(m, Member::Flushed(_))) {
+            let deadline = *self
+                .restore_deadline
+                .get_or_insert(now.saturating_add(self.restore_budget));
+            for (index, member) in self.members.iter_mut().enumerate() {
+                let Member::Flushed(flush) = *member else {
+                    continue;
+                };
+                *member = if now >= deadline {
+                    Self::failure(Some(flush), ProbeFailure::Deadline)
+                } else {
+                    match restore(index, deadline) {
+                        Ok(RestoreProgress::Waiting) => Member::Flushed(flush),
+                        Ok(RestoreProgress::Complete(receipt))
+                            if receipt.flush() == flush
+                                && receipt.original() == self.original[index] =>
+                        {
+                            Member::Terminal(MemberResult::Restored(receipt))
+                        }
+                        Ok(RestoreProgress::Complete(_)) => {
+                            Self::failure(Some(flush), ProbeFailure::Foreign)
+                        }
+                        Err(error) => Self::failure(Some(flush), ProbeFailure::Access(error)),
+                    }
+                };
+            }
+        }
+        if let Some(receipts) = self.restored() {
+            ProbeProgress::Restored(receipts)
+        } else if self
+            .members
+            .iter()
+            .all(|member| matches!(member, Member::Terminal(_)))
+        {
+            ProbeProgress::Failed
+        } else {
+            ProbeProgress::Waiting
+        }
+    }
+}
