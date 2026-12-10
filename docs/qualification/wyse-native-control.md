@@ -1096,3 +1096,8 @@ and removal of the temporary installation record verified. Lease released.
 This regression does not exercise RF TX or the new association EDCA
 command on physical hardware. Evidence:
 mt7925-control-360-20261208/edca-association-20261210.
+
+Diagnostic Kbuild/modpost passed: 2457 audited Rust frames across adapter,
+MT7925 and mac80211, maxima 2008/1064/1688 B. Original ABI hashes
+verified unchanged. Diagnostic module SHA256
+bfef8dd65c31c26168691f80f2eb24cac110a1b5b7ce5ad5c1b19d74824b43d1.
