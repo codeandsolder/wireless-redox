@@ -386,28 +386,28 @@ static RECOVERY_PAIR_INVALIDATE: fn(&mut RecoveryPair) = RecoveryPair::invalidat
 type RecoveryMembers<'a> = umac_pair::Members<'a, Protocol>;
 
 #[used]
-static RECOVERY_DP_PAUSE: fn(
+static RECOVERY_PAIR_DP_PAUSE: fn(
     &RecoveryMembers<'_>,
     &wireless_ath12k::htt::umac_recovery::StagePermit,
-) -> Result<KBox<umac_pair::DatapathPause>> = RecoveryMembers::pause_datapath;
+) -> Result<KBox<umac_pair::DatapathPause>> = |members, permit| members.pause_datapath(permit);
 
 #[used]
-static RECOVERY_DP_JOIN: fn(
+static RECOVERY_PAIR_DP_JOIN: fn(
     &mut umac_pair::DatapathPause,
     &RecoveryMembers<'_>,
     &wireless_ath12k::htt::umac_recovery::StagePermit,
 ) -> Result<bool> = umac_pair::DatapathPause::join::<Protocol>;
 
 #[used]
-static RECOVERY_DP_JOINED: fn(
+static RECOVERY_PAIR_DP_JOINED: fn(
     &umac_pair::DatapathPause,
     &RecoveryMembers<'_>,
     &wireless_ath12k::htt::umac_recovery::StagePermit,
 ) -> Result<bool> = umac_pair::DatapathPause::joined::<Protocol>;
 
 #[used]
-static RECOVERY_DP_RESUME: unsafe fn(
+static RECOVERY_PAIR_DP_RESUME: unsafe fn(
     &mut umac_pair::DatapathPause,
-    &RecoveryMembers<'_>,
+    &mut RecoveryMembers<'_>,
     &wireless_ath12k::htt::umac_recovery::StagePermit,
 ) -> Result = umac_pair::DatapathPause::resume::<Protocol>;

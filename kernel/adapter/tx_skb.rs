@@ -646,6 +646,42 @@ impl Tcl {
         (self.boot, self.index)
     }
 
+    /// Disable the original source ring without altering packet ownership.
+    pub(super) fn disable_for_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        mapping: &ce::Mapping,
+    ) -> Result<u64> {
+        if permit.setup().boot() != self.boot {
+            return Err(EINVAL);
+        }
+        self.ring
+            .as_mut()
+            .ok_or(EINVAL)?
+            .disable_for_recovery(permit, mapping)
+            .map_err(super::datapath::recovery_access_error)
+    }
+
+    /// Rebuild the original ring after both members' descriptor owners
+    /// have reconciled and every original UMAC ring has settled.
+    pub(super) fn restore_for_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+    ) -> Result {
+        if permit.setup().boot() != self.boot {
+            return Err(EINVAL);
+        }
+        let progress = self
+            .ring
+            .as_mut()
+            .ok_or(EINVAL)?
+            .restore_for_recovery(permit, group_ready_ns, mapping)
+            .map_err(super::datapath::recovery_access_error)?;
+        super::datapath::recovery_restored(progress)
+    }
+
     /// The caller holds only this ring lease and the original TX cookie
     /// lock. Account is nonfallible, nonblocking and must not reenter them.
     pub(crate) fn submit<M: Copy>(

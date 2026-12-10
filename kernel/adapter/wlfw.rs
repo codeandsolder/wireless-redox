@@ -372,7 +372,10 @@ impl<C: Control> Engine<C> {
                     hif_start::Progress::Advanced => Ok(true),
                     hif_start::Progress::Runtime => self
                         .group
-                        .runtime(boot.identity().boot, || self.control.runtime(&self.hif, boot))?
+                        .runtime(boot.identity().boot, || {
+                            self.control.runtime(&self.hif, boot)
+                        })?
+                        .map(|progress| progress.unwrap_or(false))
                         .map_err(Failure::Kernel),
                 };
             }

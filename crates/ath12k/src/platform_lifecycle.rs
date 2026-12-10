@@ -201,7 +201,9 @@ impl<T: DrainWake + ?Sized> DrainWake for &T {
 }
 
 /// A producer activity that wakes exactly on the last return during
-/// a reversible pause. The owner must retain the original stable barrier.
+/// a reversible pause.
+///
+/// The owner must retain the original stable barrier.
 /// The pause consumer must install its notification before pausing and
 /// check its token for already-drained admission.
 #[derive(Debug)]
@@ -278,6 +280,66 @@ impl<A: Deref<Target = Admission>> OwnedPause<A> {
                 Err((reason, self))
             }
         }
+    }
+}
+
+/// Ordinary upper runtime publication is deferred during the original
+/// paired UMAC handshake.
+///
+/// This cursor is serialized by the group runtime
+/// lock, independently of the still-live terminal CE/WLFW admission.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RuntimeRecovery {
+    /// Ordinary upper runtime passes may run.
+    #[default]
+    Open,
+    /// Firmware recovery has started; only original recovery traffic runs.
+    Paused,
+    /// Host resources are restored; final firmware ACK clearance is pending.
+    Restored,
+}
+
+impl RuntimeRecovery {
+    /// Close ordinary runtime before consuming the original initiation.
+    ///
+    /// # Errors
+    /// Rejects overlapping recovery.
+    pub fn pause(&mut self) -> Result<(), PauseError> {
+        if *self != Self::Open {
+            return Err(PauseError::AlreadyPaused);
+        }
+        *self = Self::Paused;
+        Ok(())
+    }
+
+    /// The original paired post-reset-complete host operation succeeded.
+    ///
+    /// # Errors
+    /// Rejects missing or duplicate pause.
+    pub fn restored(&mut self) -> Result<(), PauseError> {
+        if *self != Self::Paused {
+            return Err(PauseError::ForeignOwner);
+        }
+        *self = Self::Restored;
+        Ok(())
+    }
+
+    /// Reopen only after both firmware members consumed the final ACKs.
+    ///
+    /// # Errors
+    /// Rejects incomplete host restoration.
+    pub fn complete(&mut self) -> Result<(), PauseError> {
+        if *self != Self::Restored {
+            return Err(PauseError::Busy);
+        }
+        *self = Self::Open;
+        Ok(())
+    }
+
+    /// Ordinary runtime work is eligible only in the open phase.
+    #[must_use]
+    pub const fn open(self) -> bool {
+        matches!(self, Self::Open)
     }
 }
 
