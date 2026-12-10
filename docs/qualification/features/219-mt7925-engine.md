@@ -1441,3 +1441,36 @@ discrepancy, and actual residual. No fabricated first TMR.
 
 - stock-peer-feedback-comparison.json: db29d3dbfbcdf668a277baab0485d943efa044d5b9b221e79668a88b3f718eb9
 - stock-feedback.bin: 3ac0004ed2e59e9652d9feb99ae16529fd99e6e3dd9eb3fb3a68dbd939a2b805
+
+
+### Shared owned-report transaction — 2026-12-10
+
+Recovered all 21 prior worker commits from 56dc6583 onto the
+new coordinator base 7460beb70d92f41d66d0cf1b2eaf9a70001a2556
+without conflicts. Combined ReportTransaction now owns the
+original TimingInput, coherent PHY words, physical bank,
+front-end register words, selected table and retained bias.
+It decodes EngineInput before writes, drives EngineTransaction
+with its original EngineOwner and only computes the timestamp
+pair from its retained input after successful estimator cleanup.
+ReportMeasurement carries the same owner, report selector/peer,
+fine measurement, prospective pair/next bias and exact coefficient
+image. No caller-supplied replacement PHY or estimate is needed
+after completion. The platform still must prove report/frame
+association, physical ownership, ACK and publication; this receipt
+alone is not calibrated or a committed peer observation. Alternate
+PHY input is rejected before modification by the existing ordinary
+engine decoder. No new claim of alternate hardware support.
+
+The stock-kernel lab Rust adapter now calls ReportTransaction
+instead of independently composing the engine and correction,
+and propagates consumption of the coefficient certificate from
+each temporary Io into retained State. This is the intended
+common path for later production driver integration after #312.
+Regression combines original NZPjJa report and coherent ancillary
+words with the independent controlled two-stage power prefix,
+checks original report identity and prospective lanes, and
+exercises replacement of the physical report owner mid-flight.
+All 58 focused tests (28 base, 14 engine, 16 transaction) passed
+on the new base. Diagnostic adapter source SHA256 ce10369d13362a15223beffd08648b8526c0088f2ca205f0ee06930ae07c3588.
+Strict affected Clippy, formatting and diff checks also passed.
