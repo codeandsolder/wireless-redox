@@ -1100,6 +1100,22 @@ impl<P: htc::Protocol> Owner<P> {
         Ok(())
     }
 
+    // Emit one boot-bound query disposition, even if firmware never replies.
+    // Keep diagnostic formatting separate from command preparation.
+    #[inline(never)]
+    fn log_calibration_query(
+        state: &State<P>,
+        boot: BootIdentity,
+    ) -> core::result::Result<(), Failure> {
+        let query = state
+            .controller
+            .calibration_version()
+            .map_err(Failure::Ingress)?
+            .ok_or(EINVAL)?;
+        kernel::pr_info!("Wave7 calibration-version boot={:?} query={:?}\n", boot, query);
+        Ok(())
+    }
+
     #[inline(never)]
     fn progress_calibration_version(
         &self,
@@ -1115,6 +1131,7 @@ impl<P: htc::Protocol> Owner<P> {
             // Optional telemetry: do not wait for an unsequenced reply.
             return Self::stage_command(state, pending, None, now);
         }
+        Self::log_calibration_query(state, self.boot())?;
         group.observe_runtime(self.boot(), GroupStage::Published)?;
         state.stage = Stage::WaitPublished;
         Ok(Progress::Advanced)

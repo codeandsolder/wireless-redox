@@ -178,7 +178,7 @@ pub enum State {
     /// Service available, but no command has been published.
     NotSent,
     /// Published once; no attributable reply yet. Does not gate radio use.
-    Awaiting,
+    Awaiting(ControlTicket),
     /// Exactly one response was accepted from the original WMI endpoint.
     Reported(Observation),
 }
