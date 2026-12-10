@@ -1079,3 +1079,6 @@ fn physical_reset_retirement_requires_every_original_boot() -> Test {
 
 #[path = "support/quiescence.rs"]
 mod quiescence;
+
+#[path = "support/broadcast_ttlm_beacons.rs"]
+mod beacon_cohort;

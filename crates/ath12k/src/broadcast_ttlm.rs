@@ -5,6 +5,8 @@
 //! The shared TTLM authority validates and resolves every advertised map and
 //! clock transition. This module does not own TX, BA, beacon or RF admission.
 
+pub mod beacon;
+
 use core::num::{NonZeroU16, NonZeroU64};
 
 use crate::{
@@ -737,6 +739,7 @@ impl Observation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct EventRoute {
     vif: VifTarget,
+    ieee: u8,
     hardware: u8,
     switch_token: Option<u32>,
     // Original transport sequence floor and acknowledged VDEV revision.
@@ -800,6 +803,7 @@ impl Elements {
 struct Pending {
     beacon: BssTime,
     elements: Elements,
+    disabled: u16,
     route_count: usize,
     before: Revision,
     published: bool,
@@ -933,6 +937,15 @@ impl Publication<'_> {
     }
 }
 
+/// Exact staged immutable template for an original armed VIF.
+#[derive(Clone, Copy, Debug)]
+pub struct BeaconView<'a> {
+    /// Original VIF incarnation.
+    pub target: VifTarget,
+    /// Template retained by the AP lifecycle owner.
+    pub template: wireless_mac80211::ap::BeaconTemplate<'a>,
+}
+
 /// One serialized AP broadcast mapping transaction.
 ///
 /// The AP owner holds publication gates and the fixed route inventory until
@@ -952,6 +965,7 @@ pub struct Slot {
     command: CommandBytes,
     transport_reserved: Option<ControlTicket>,
     mld: Option<[u8; 6]>,
+    beacons_qualified: bool,
 }
 
 impl Slot {
@@ -1000,6 +1014,7 @@ impl Slot {
         for (destination, source) in self.routes.iter_mut().zip(request.bindings) {
             *destination = Some(EventRoute {
                 vif: source.vif,
+                ieee: source.ieee,
                 hardware: source.hardware,
                 switch_token: source.switch_token,
                 ingress: None,
@@ -1008,6 +1023,7 @@ impl Slot {
         let pending = Pending {
             beacon: request.beacon,
             elements,
+            disabled: request.disables.current,
             route_count: request.bindings.len(),
             before: ticket.before,
             published: false,
@@ -1077,6 +1093,56 @@ impl Slot {
         Ok(())
     }
 
+    /// Qualify the entire original cohort's staged immutable beacon templates.
+    /// The caller must retain the actual AP template owners and serialize
+    /// changes through publication. This does not acknowledge firmware or RF.
+    /// Rejected or incomplete staging invalidates previous qualification.
+    ///
+    /// # Errors
+    /// Wrong ticket, unarmed/missing/duplicate member or inconsistent template.
+    pub fn qualify_beacons(
+        &mut self,
+        ticket: Ticket,
+        views: &[BeaconView<'_>],
+    ) -> Result<(), Error> {
+        self.require(ticket)?;
+        self.beacons_qualified = false;
+        let pending = self.pending.as_ref().ok_or(Error::State)?;
+        if pending.published || views.len() != pending.route_count {
+            return Err(Error::State);
+        }
+        let mut members = [None; MAX_LINKS];
+        for view in views {
+            let (index, route) = self
+                .routes
+                .iter()
+                .enumerate()
+                .find_map(|(index, route)| {
+                    route
+                        .as_ref()
+                        .filter(|route| route.vif == view.target)
+                        .map(|route| (index, route))
+                })
+                .ok_or(Error::Identity)?;
+            let arm = route.ingress.ok_or(Error::Identity)?;
+            if members[index].is_some() {
+                return Err(Error::Identity);
+            }
+            members[index] = Some(beacon::Member {
+                ieee: route.ieee,
+                bssid: arm.bssid,
+                template: view.template,
+            });
+        }
+        beacon::verify(
+            members.iter().flatten().copied(),
+            pending.elements.as_slice(),
+            pending.disabled,
+        )?;
+        self.beacons_qualified = true;
+        Ok(())
+    }
+
     pub(crate) fn validate_transport_reservation(
         &self,
         ticket: Ticket,
@@ -1105,6 +1171,9 @@ impl Slot {
         }
         if payload != &self.command.bytes[..self.command.len] {
             return Err(Error::Wire);
+        }
+        if !self.beacons_qualified {
+            return Err(Error::Evidence);
         }
         Ok(())
     }
@@ -1173,6 +1242,9 @@ impl Slot {
         floor: ControlTicket,
     ) -> Result<Publication<'a>, Error> {
         self.transport_payload(ticket)?;
+        if !self.beacons_qualified {
+            return Err(Error::Evidence);
+        }
         let target = self.active.ok_or(Error::Identity)?.target;
         let arm = self
             .routes
@@ -1443,6 +1515,7 @@ impl Slot {
         self.current = None;
         self.pending = None;
         self.command.len = 0;
+        self.beacons_qualified = false;
         // The exact active ticket survives until retirement.
     }
 
