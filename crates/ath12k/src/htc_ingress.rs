@@ -611,6 +611,24 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
         }
     }
 
+    /// Cancel both original unpublished WSI reservations, even after closure.
+    ///
+    /// # Errors
+    /// Returns the original reservation if either owner cannot retire it.
+    pub fn cancel_wsi_load(
+        &mut self,
+        owner: &mut crate::wsi_load::Owner,
+        reservation: Reservation,
+    ) -> Result<(), RetirementError> {
+        match self.transport.get_mut() {
+            Some(transport) => transport.cancel_wsi_load(owner, reservation),
+            None => Err(RetirementError {
+                reason: transport::Error::ControlState,
+                reservation,
+            }),
+        }
+    }
+
     /// Permanently close the epoch. Retain the existing transport state
     /// until the platform has joined all users and fenced DMA.
     pub const fn close(&mut self) {
