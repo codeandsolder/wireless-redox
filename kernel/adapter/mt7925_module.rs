@@ -38,8 +38,9 @@ use wireless_mt7925::{
     rx_normalize,
     scan::retirement::Layout,
     session::Epoch,
-    status, txfree,
+    status,
     transport::Observation,
+    txfree,
 };
 
 use crate::{
@@ -153,7 +154,13 @@ impl Control<Published, RequestBuffer> for Composite {
         match request.command().operation {
             dispatch::Operation::NewInterface(..)
             | dispatch::Operation::TriggerScan(..)
-            | dispatch::Operation::AbortScan(..) => self.0.reserve(registry, request),
+            | dispatch::Operation::AbortScan(..)
+            | dispatch::Operation::Disconnect(..)
+            | dispatch::Operation::Deauthenticate(..)
+            | dispatch::Operation::Disassociate(..)
+            | dispatch::Operation::Key(..)
+            | dispatch::Operation::SetStation(..)
+            | dispatch::Operation::ControlPort(..) => self.0.reserve(registry, request),
             dispatch::Operation::Authenticate(..)
             | dispatch::Operation::Associate(..)
             | dispatch::Operation::Connect(..) => {

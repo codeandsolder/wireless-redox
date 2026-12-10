@@ -1268,30 +1268,43 @@ fn terminal_management_joins_exact_original_packet_without_reopening_data() -> T
     assert_eq!(native.admission(binding.rx()), mlme::Admission::Closed);
     assert!(Receipt::termination(binding, &native, prep, Some(epoch)).is_err());
     let receipt = check(Receipt::termination(binding, &native, ticket, Some(epoch)))?;
-    let mut frame = [0; 26];
-    check(receipt.write_termination(&mut frame))?;
-    let mut expected = tx_frame(10, &[0x34, 0x12])?;
+    let ies = [221, 4, 0x12, 0x34, 0x56, 0x78];
+    let mut frame = [0; 32];
+    assert_eq!(check(Receipt::termination_extent(&ies))?, 32);
+    assert_eq!(Receipt::termination_extent(&ies[..5]), Err(TxError::Frame));
+    assert_eq!(
+        receipt.write_termination(&ies[..5], &mut frame),
+        Err(TxError::Frame)
+    );
+    check(receipt.write_termination(&ies, &mut frame))?;
+    let mut expected = tx_frame(10, &[0x34, 0x12, 221, 4, 0x12, 0x34, 0x56, 0x78])?;
     expected[1] |= 0x40;
     assert_eq!(frame.as_slice(), expected);
     assert_eq!(
-        slot.reserve_termination(receipt, binding, &native, &frame),
+        slot.reserve_termination(receipt, binding, &native, &frame, &ies),
         Err(TxError::Busy)
     );
     check(slot.finish(previous, false))?;
     assert_eq!(slot.terminal_result(ticket), None);
     frame[24] ^= 1;
     assert_eq!(
-        slot.reserve_termination(receipt, binding, &native, &frame),
+        slot.reserve_termination(receipt, binding, &native, &frame, &ies),
         Err(TxError::Frame)
     );
     frame[24] ^= 1;
     frame[1] &= !0x40;
     assert_eq!(
-        slot.reserve_termination(receipt, binding, &native, &frame),
+        slot.reserve_termination(receipt, binding, &native, &frame, &ies),
         Err(TxError::Frame)
     );
     frame[1] |= 0x40;
-    check(slot.reserve_termination(receipt, binding, &native, &frame))?;
+    frame[31] ^= 1;
+    assert_eq!(
+        slot.reserve_termination(receipt, binding, &native, &frame, &ies),
+        Err(TxError::Frame)
+    );
+    frame[31] ^= 1;
+    check(slot.reserve_termination(receipt, binding, &native, &frame, &ies))?;
     assert_eq!(slot.finish(receipt, true), Err(TxError::Phase));
     check(slot.arm(receipt, binding, &mut native))?;
     check(slot.rollback(receipt, &mut native))?;
@@ -1305,7 +1318,7 @@ fn terminal_management_joins_exact_original_packet_without_reopening_data() -> T
     check(slot.finish(receipt, false))?;
     assert_eq!(slot.terminal_result(ticket), Some(false));
     assert_eq!(
-        slot.reserve_termination(receipt, binding, &native, &frame),
+        slot.reserve_termination(receipt, binding, &native, &frame, &ies),
         Err(TxError::Stale)
     );
     assert_eq!(native.current(), Some(id));
