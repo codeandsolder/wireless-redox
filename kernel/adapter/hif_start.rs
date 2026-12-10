@@ -1439,7 +1439,7 @@ impl<P: htc::Protocol> Owner<P> {
                 Ok(Progress::Advanced)
             }
             Stage::CalibrationVersion => {
-                self.progress_calibration_version(&mut state, group, boot, now())
+                self.progress_calibration_version(state, group, boot, now())
             }
             Stage::WaitPublished => {
                 if group.runtime_stage() < GroupStage::Published {

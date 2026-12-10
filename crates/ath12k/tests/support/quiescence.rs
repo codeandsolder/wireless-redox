@@ -5,8 +5,7 @@ use wireless_ath12k::{
     transport::BootIdentity,
 };
 #[path = "quiescence_inventory.rs"]
-mod quiescence_inventory;
-pub use quiescence_inventory::Mock;
+pub mod quiescence_inventory;
 
 pub fn fenced(boot: BootIdentity) -> Result<Recovery, Error> {
     fenced_group(&[boot])
