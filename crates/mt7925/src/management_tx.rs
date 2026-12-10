@@ -72,7 +72,7 @@ impl ActionClass {
         matches!(self, Self::BlockAck) && pmf
     }
 
-    fn check_key(self, key: Option<KeyEpoch>) -> Result<(), Error> {
+    const fn check_key(self, key: Option<KeyEpoch>) -> Result<(), Error> {
         if key.is_some() && !self.requires_pairwise(true) {
             return Err(Error::Protection);
         }
