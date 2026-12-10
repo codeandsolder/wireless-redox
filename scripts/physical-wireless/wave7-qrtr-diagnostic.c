@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Lab-only, read-only WLFW diagnostic transport qualification.
  * No general-purpose register access or firmware mutation. One fresh
- * local QRTR socket, one exact service and one bounded request.
+ * local QRTR socket, one exact service and bounded correlated reads.
  */
 #define _GNU_SOURCE
 #include <endian.h>
@@ -210,6 +210,34 @@ static void diagnostic(int fd, const struct sockaddr_qrtr *endpoint,
         fail("diagnostic access not qualified");
 }
 
+/* Both producer and ingress descriptor geometry, route words and local
+ * cursor candidates. Every address is a register, not a dereferenced
+ * DMA/doorbell target. RXDMA cursor positions remain to be established
+ * from the firmware's local and peer programming.
+ */
+static void peer_inventory(int fd, const struct sockaddr_qrtr *endpoint)
+{
+    static const uint32_t bases[] = {0x9427f8, 0x942888, 0xa38110, 0xa381a0};
+    static const uint32_t fields[] = {0, 4, 8, 0xc, 0x10,
+                                      0x74, 0x7c, 0x80, 0x84, 0x88};
+    static const uint32_t cursors[] = {
+        0x943080, 0x943084, 0x943088, 0x94308c,
+        0x943090, 0x943094,
+        0xa3b008, 0xa3b00c, 0xa3b010, 0xa3b014,
+    };
+    uint16_t txn = 1;
+
+    for (size_t i = 0; i < sizeof(bases) / sizeof(*bases); i++) {
+        for (size_t j = 0; j < sizeof(fields) / sizeof(*fields); j++)
+            diagnostic(fd, endpoint, bases[i] + fields[j], txn++);
+        uint32_t wb = bases[i] + (i < 2 ? 0x14 : 0x1c);
+        diagnostic(fd, endpoint, wb, txn++);
+        diagnostic(fd, endpoint, wb + 4, txn++);
+    }
+    for (size_t i = 0; i < sizeof(cursors) / sizeof(*cursors); i++)
+        diagnostic(fd, endpoint, cursors[i], txn++);
+}
+
 int main(int argc, char **argv)
 {
     struct sockaddr_qrtr local, ns, endpoint;
@@ -218,8 +246,8 @@ int main(int argc, char **argv)
     int fd;
 
     if (argc != 3 || (strcmp(argv[2], "lookup") && strcmp(argv[2], "tqm-read") &&
-                      strcmp(argv[2], "rxdma-base")))
-        fail("usage: wave7-qrtr-diagnostic ipq5332|qcn6432 lookup|tqm-read|rxdma-base");
+                      strcmp(argv[2], "rxdma-base") && strcmp(argv[2], "peer-inventory")))
+        fail("usage: wave7-qrtr-diagnostic ipq5332|qcn6432 lookup|tqm-read|rxdma-base|peer-inventory");
     if (!strcmp(argv[1], "ipq5332"))
         instance = 0x201;
     else if (!strcmp(argv[1], "qcn6432"))
@@ -243,6 +271,8 @@ int main(int argc, char **argv)
         diagnostic(fd, &endpoint, 0xa3c000, 1);
     else if (!strcmp(argv[2], "rxdma-base"))
         diagnostic(fd, &endpoint, 0x9427f8, 1);
+    else if (!strcmp(argv[2], "peer-inventory"))
+        peer_inventory(fd, &endpoint);
     if (close(fd))
         sysfail("close");
     return EXIT_SUCCESS;
