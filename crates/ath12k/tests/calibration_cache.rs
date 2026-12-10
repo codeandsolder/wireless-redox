@@ -1344,7 +1344,7 @@ mod exchange {
                 collector.accept(ctx, &frame(COOKIE, 52, 0, true, &tlv())),
                 Err(Error::Terminal)
             );
-            assert_eq!(collector.report().err(), Some(Error::Incomplete));
+            assert_eq!(collector.report().err(), Some(expected));
         }
         let mut invalid = frame(COOKIE, 52, 0, true, &[1]);
         invalid.pop();
@@ -1379,7 +1379,7 @@ mod exchange {
                 collector.accept(observed, &frame(COOKIE, 52, 0, true, &bytes)),
                 Err(expected)
             );
-            assert_eq!(collector.report().err(), Some(Error::Incomplete));
+            assert_eq!(collector.report().err(), Some(expected));
         }
         let mut collector = Request::new(profile, ctx, nz(COOKIE))?.collect(&mut storage);
         assert_eq!(
@@ -1387,6 +1387,7 @@ mod exchange {
             Progress::Pending
         );
         collector.invalidate();
+        assert_eq!(collector.report().err(), Some(Error::Invalidated));
         assert_eq!(
             collector.accept(ctx, &frame(COOKIE, 52, 0, true, &[])),
             Err(Error::Terminal)
@@ -1419,6 +1420,154 @@ mod exchange {
             );
             assert_eq!(collector.report().err(), Some(expected));
         }
+        Ok(())
+    }
+    #[test]
+    fn boot_owner_gates_early_response_on_real_publication_and_reuses_allocation()
+    -> Result<(), wireless_ath12k::calibration_cache::exchange::owner::Error> {
+        use wireless_ath12k::calibration_cache::exchange::owner::{Error as OwnerError, Owner};
+        let (profile, ctx) = binding()?;
+        let mut owner = Owner::new(ctx.radio.boot, vec![0xa5; 1820].into_boxed_slice());
+        let first = owner.prepare(profile, ctx)?;
+        assert_eq!(owner.pending_radio(), Some(ctx.radio));
+        assert_eq!(first.ticket.cookie().get(), 1);
+        assert_eq!(first.bytes[24..], 1_u64.to_le_bytes());
+        assert_eq!(owner.prepare(profile, ctx).err(), Some(OwnerError::Busy));
+        assert_eq!(owner.retire(first.ticket), Err(OwnerError::Unpublished));
+        let bytes = tlv();
+        // Device response can beat the host-side doorbell receipt.
+        assert_eq!(
+            owner.observe(ctx, &frame(1, 52, 0, true, &bytes))?,
+            Progress::Complete
+        );
+        assert_eq!(
+            owner.report(first.ticket).err(),
+            Some(OwnerError::Unpublished)
+        );
+        owner.published(first.ticket)?;
+        assert_eq!(owner.report(first.ticket)?.raw(), bytes);
+        assert_eq!(owner.published(first.ticket), Err(OwnerError::Published));
+        assert_eq!(
+            owner.cancel_unpublished(first.ticket),
+            Err(OwnerError::Published)
+        );
+        owner.retire(first.ticket)?;
+        assert_eq!(owner.pending_radio(), None);
+        // Same boot, different acknowledged radio and a distinct cookie.
+        let mut second_ctx = ctx;
+        second_ctx.radio.firmware_pdev = 7;
+        let second = owner.prepare(profile, second_ctx)?;
+        assert_eq!(second.ticket.cookie().get(), 2);
+        assert_eq!(second.ticket.radio(), second_ctx.radio);
+        assert_eq!(second.bytes[1], 128);
+        assert_eq!(owner.published(first.ticket), Err(OwnerError::WrongTicket));
+        assert_eq!(owner.abandon(first.ticket), Err(OwnerError::WrongTicket));
+        assert_eq!(
+            owner.observe(second_ctx, &frame(1, 52, 0, true, &bytes))?,
+            Progress::Unrelated
+        );
+        owner.published(second.ticket)?;
+        assert_eq!(
+            owner.report(second.ticket).err(),
+            Some(OwnerError::Exchange(Error::Incomplete))
+        );
+        assert_eq!(owner.retire(second.ticket), Err(OwnerError::Pending));
+        assert_eq!(
+            owner.observe(second_ctx, &frame(2, 52, 0, true, &bytes))?,
+            Progress::Complete
+        );
+        assert_eq!(owner.report(second.ticket)?.context, second_ctx);
+        owner.retire(second.ticket)?;
+        Ok(())
+    }
+
+    #[test]
+    fn boot_owner_never_reuses_cancelled_or_abandoned_cookies()
+    -> Result<(), wireless_ath12k::calibration_cache::exchange::owner::Error> {
+        use wireless_ath12k::calibration_cache::exchange::owner::{Error as OwnerError, Owner};
+        let (profile, ctx) = binding()?;
+        let mut next_boot = ctx;
+        next_boot.radio.boot.generation = nz(912);
+        let mut owner = Owner::new(ctx.radio.boot, vec![0; 1820]);
+        assert_eq!(
+            owner.prepare(profile, next_boot).err(),
+            Some(OwnerError::WrongBoot)
+        );
+        let cancelled = owner.prepare(profile, ctx)?;
+        // Unrelated original HTT traffic is not evidence of publication.
+        assert_eq!(
+            owner.observe(ctx, &frame(999, 52, 0, true, &[]))?,
+            Progress::Unrelated
+        );
+        owner.cancel_unpublished(cancelled.ticket)?;
+        let timed_out = owner.prepare(profile, ctx)?;
+        owner.published(timed_out.ticket)?;
+        assert_eq!(
+            owner.observe(
+                ctx,
+                &frame(timed_out.ticket.cookie().get(), 52, 0, false, &[0; 4])
+            )?,
+            Progress::Pending
+        );
+        owner.abandon(timed_out.ticket)?;
+        let next = owner.prepare(profile, ctx)?;
+        assert_eq!(next.ticket.cookie().get(), 3);
+        assert_eq!(
+            owner.observe(ctx, &frame(1, 52, 0, true, &tlv()))?,
+            Progress::Unrelated
+        );
+        assert_eq!(
+            owner.observe(ctx, &frame(2, 52, 0, true, &tlv()))?,
+            Progress::Unrelated
+        );
+        assert_eq!(
+            owner.observe(next_boot, &frame(3, 52, 0, true, &tlv()))?,
+            Progress::Unrelated
+        );
+        owner.published(next.ticket)?;
+        assert_eq!(
+            owner.observe(ctx, &frame(3, 52, 0, true, &tlv()))?,
+            Progress::Complete
+        );
+        assert_eq!(owner.report(next.ticket)?.raw(), tlv());
+        owner.retire(next.ticket)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_conflict_and_terminal_firmware_failure_cannot_publish_report()
+    -> Result<(), wireless_ath12k::calibration_cache::exchange::owner::Error> {
+        use wireless_ath12k::calibration_cache::exchange::owner::{Error as OwnerError, Owner};
+        let (profile, ctx) = binding()?;
+        let mut owner = Owner::new(ctx.radio.boot, vec![0; 1820]);
+        let request = owner.prepare(profile, ctx)?;
+        assert_eq!(
+            owner.observe(ctx, &frame(1, 52, 0, true, &tlv()))?,
+            Progress::Complete
+        );
+        assert_eq!(
+            owner.cancel_unpublished(request.ticket),
+            Err(OwnerError::PublicationConflict)
+        );
+        assert_eq!(owner.prepare(profile, ctx).err(), Some(OwnerError::Busy));
+        owner.published(request.ticket)?;
+        assert_eq!(
+            owner.report(request.ticket).err(),
+            Some(OwnerError::Exchange(Error::Invalidated))
+        );
+        owner.retire(request.ticket)?;
+        let unsupported = owner.prepare(profile, ctx)?;
+        owner.published(unsupported.ticket)?;
+        assert_eq!(
+            owner.observe(ctx, &frame(2, 52, 3, true, &[])),
+            Err(OwnerError::Exchange(Error::Unsupported))
+        );
+        assert_eq!(
+            owner.report(unsupported.ticket).err(),
+            Some(OwnerError::Exchange(Error::Unsupported))
+        );
+        owner.retire(unsupported.ticket)?;
+        assert_eq!(owner.pending_radio(), None);
         Ok(())
     }
 }

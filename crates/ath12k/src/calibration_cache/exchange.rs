@@ -6,6 +6,8 @@
 //! This module does not publish a command, return transport credit, or
 //! establish physical support for a producer format.
 
+pub mod owner;
+
 use core::num::NonZeroU64;
 
 use super::{Context, latency, word};
@@ -49,8 +51,10 @@ pub enum Error {
     Status(u8),
     /// Terminal exchange cannot admit another matching response.
     Terminal,
-    /// Response has not successfully reached its terminal segment.
+    /// Response has not yet reached its terminal segment.
     Incomplete,
+    /// Original capture or request ownership was lost.
+    Invalidated,
     /// Malformed TLV stream.
     TlvLength,
     /// Complete response did not contain the requested calibration TLV.
@@ -151,7 +155,7 @@ impl Request {
 
     /// Begin observing the published request with caller-owned storage.
     /// No kernel-stack-sized buffer is allocated by this exchange.
-    pub const fn collect(self, storage: &mut [u8]) -> Collector<'_> {
+    pub const fn collect<S: AsRef<[u8]> + AsMut<[u8]>>(self, storage: S) -> Collector<S> {
         let context = self.context;
         Collector {
             request: self,
@@ -178,21 +182,21 @@ pub enum Progress {
 enum State {
     Pending,
     Complete,
-    Failed,
+    Failed(Error),
 }
 
 /// A single bounded response exchange. Serialized by the original owner.
 /// A failed or complete exchange cannot be reused for another publication.
 #[derive(Debug)]
-pub struct Collector<'a> {
+pub struct Collector<S> {
     request: Request,
-    storage: &'a mut [u8],
+    storage: S,
     used: usize,
     context: Context,
     state: State,
 }
 
-impl Collector<'_> {
+impl<S: AsRef<[u8]> + AsMut<[u8]>> Collector<S> {
     /// Admit an original HTC frame with its observed context.
     ///
     /// An unrelated message, radio or cookie cannot corrupt this request.
@@ -210,7 +214,10 @@ impl Collector<'_> {
             return Ok(Progress::Unrelated);
         }
         let Some(header) = bytes.first_chunk::<12>() else {
-            self.invalidate();
+            if self.state != State::Pending {
+                return Err(Error::Terminal);
+            }
+            self.state = State::Failed(Error::Length);
             return Err(Error::Length);
         };
         let cookie = u64::from(word(header, 4)) | (u64::from(word(header, 8)) << 32);
@@ -222,8 +229,8 @@ impl Collector<'_> {
         }
         let result =
             Fragment::parse(bytes).and_then(|fragment| self.accept_matching(context, fragment));
-        if result.is_err() {
-            self.invalidate();
+        if let Err(error) = result {
+            self.state = State::Failed(error);
         }
         result
     }
@@ -232,7 +239,7 @@ impl Collector<'_> {
     /// or any loss of original request/response ownership. No partial data
     /// can subsequently be promoted into a report.
     pub const fn invalidate(&mut self) {
-        self.state = State::Failed;
+        self.state = State::Failed(Error::Invalidated);
     }
 
     fn accept_matching(
@@ -267,6 +274,7 @@ impl Collector<'_> {
             .checked_add(fragment.payload.len())
             .ok_or(Error::Capacity)?;
         self.storage
+            .as_mut()
             .get_mut(self.used..end)
             .ok_or(Error::Capacity)?
             .copy_from_slice(fragment.payload);
@@ -280,16 +288,27 @@ impl Collector<'_> {
         }
     }
 
+    /// Recover the caller's original allocation, ending this exchange.
+    #[must_use = "retain the original reusable response storage"]
+    pub fn into_storage(self) -> S {
+        self.storage
+    }
+
     /// Original concatenated payload of a successfully terminated exchange.
     /// Unknown TLVs remain accessible; this is not a raw transport capture.
     ///
     /// # Errors
     /// No payload is exposed as complete before successful termination.
     pub fn payload(&self) -> Result<&[u8], Error> {
-        if self.state != State::Complete {
-            return Err(Error::Incomplete);
+        match self.state {
+            State::Pending => Err(Error::Incomplete),
+            State::Failed(error) => Err(error),
+            State::Complete => self
+                .storage
+                .as_ref()
+                .get(..self.used)
+                .ok_or(Error::Capacity),
         }
-        Ok(&self.storage[..self.used])
     }
 
     /// Validate the complete TLV stream and return its unique latency report.
