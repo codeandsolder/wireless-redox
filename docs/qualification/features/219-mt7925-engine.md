@@ -1719,3 +1719,147 @@ Expanded 12108-byte fixture SHA256
 57eedf134421c4c3c5a698ca99c551ddef0f6f56fb0f25adaab42ea32162c6a7.
 
 Final validation: 61 focused tests (28 base, 14 engine, 19 transaction), strict affected Clippy, formatting and diff checks passed.
+
+
+### Extended burst and feedback/retirement ordering — 2026-12-10
+
+Rebuilt e91c7453 on exact Wyse stock kernel 7.4.0-rc1-2-cachyos-rc.
+Module SHA256
+f7c40208a504485731efb472b0802c15dcdf4b574895f2763a03cd3fca7e4947;
+link/modpost/BTF and vermagic passed. Maximum stack frames
+native/MT7925/mac80211 1432/872/1688 bytes (2048-byte gate).
+Existing long-symbol objtool/nonallocatable .stack_sizes warnings.
+The diagnostic runs the new full-ReportInput estimator/retirement
+path, not the production MAC session integration.
+
+Two separate atomic Wyse/Asus-leased ordinary 20 MHz ch6 captures.
+Both warm-up exchanges and all fresh reports completed verified
+physical ACK, cleanup, remap and route restoration. Responder
+success counts 49->50 and 50->51 include warm-up only. Original
+connections restored and both leases released after each run.
+
+| Capture | Requested frames / minimum spacing | Delivered measured reports | Complete follow-ups | Mean service ms | Max service ms |
+|---|---:|---:|---:|---:|---:|
+| ldXzAI | 31 / 25.5 ms | 6 | 5 | 1.868574 | 2.174168 |
+| TudPMh | 31 / 10 ms | 12 | 12 | 2.098197 | 3.224724 |
+
+The first response retains FTM Parameters IE payload
+01b0ffb62bfe240000 and 01b064fb2efe240000 respectively. Lower
+spacing doubled delivered reports despite identical requested
+frame count; don't infer an independent peer frame-count cap.
+All 18 fresh reports reused the existing coefficient image;
+two TudPMh reports required two stages/two batches. All 20
+transactions including warm-ups reproduced both fine estimator
+and timestamp lanes exactly in original RV32 oracles. No BPF
+invalid/read/output errors. The new reusable qualification script
+reads complete captures, correlates exact raw timing records and
+frame identities, verifies post-ACK state and independently
+replays both oracles. It permits a single unmatched terminal
+action only when its peer, original follow-up token and position
+match the final measured exchange. It does not silently drop any
+nonterminal frame/report or treat requested count as delivered.
+
+TudPMh final nonzero dialog23 was captured at 2721166145277 ns.
+Its estimator began 2721167826164 ns and ended 2721169556340 ns.
+The final zero-dialog, follow-up23 action arrived in the
+independent BPF capture at 2721169554324 ns, 2016 ns before the
+engine ended. No corresponding TMR was delivered. All 12 fresh
+timing records were retired, but 13 FTM actions were captured.
+The terminal action carries the previous exchange's validly
+formatted feedback and does not require its own estimator.
+Retain RX feedback independently of physical latch admission;
+do not clear it when resetting the next latch's TMR pair table.
+
+FrameBinding now holds a lifetime-bound Feedback owner with
+either existing mac80211 peer::Pending or its accepted borrowed
+Report. Feedback may arrive before or after physical retirement.
+Checks original valid native RX descriptor and channel in either
+case; shared correlator owns token/identity/age/duplicate checks.
+The early Report stays private until successful attribute of the
+exact original RetiredReport and current ExchangeId. Caller must
+retain original DMA/normalized frame ownership for this lifetime;
+no heap or second session/token allocator is introduced. Session
+revocation still invalidates attribution; unknown peer validity
+and rate/calibration remain unknown. Tests model the real
+TudPMh last measurement and unmeasured early terminal frame.
+
+Eight warmed bursts, 54 measured native reports, 47 complete
+peer follow-ups. Five significant residuals all share coherent
+PHY word6 bits 24 and 25 asserted: 2182735..2193191 ps,
+median 2185675 ps. All other 42 have both bits clear,
+1756963..1832040 ps, median 1767678.5 ps. Difference of medians
+417996.5 ps. Three independent bursts now contain the condition,
+on ch6 and ch11; no isolated bit24/25 combinations observed.
+Do not infer a 418 ns correction or a finite error bound;
+unflagged residuals also vary and stock capture provenance is
+insufficient to establish the same condition.
+
+Evidence and hashes:
+- ldXzAI/burst-receipts.bin: 2a44a4aa2426ce86d9cda3b67315d61c4b9e9b14fa42ee29ac59f62cc392e285
+- ldXzAI/burst-trace.bin: ec5ce797aecaa0d39e202d53f46c87e1e80e89e30d0a58da195c2ed433c71fd9
+- ldXzAI/host-rxd.bin: 9e70f95ed16317f1f890bb2c7fbc3e628142847beb026f2d2e6054fc6d4d10a1
+- ldXzAI/module-sha256.txt: b8208095efb30d2035c10c040dc1aef258cf1c1a2e43556310194f36226ed789
+- ldXzAI/qualification-summary.json: d0bc5620e751defc20441d52356732725a97d53cc85a23fe5b38ca8022c9cb4f
+- ldXzAI/repeat-first-capture.bin: 34ba7ce220e243710bef2b84842c804e676352daafdb47488b16da454d270518
+- ldXzAI/repeat-first-result.bin: dc6809c53b20e4a834f49135f1040bc6488e32d8626825144f0376f7d975692d
+- ldXzAI/repeat-first-trace.bin: e74c434b987a47aeade34b0abec0265da940b4508498833f9af0772638066c16
+- ldXzAI/repeat-mode.txt: 10159baf262b43a92d95db59dae1f72c645127301661e0a3ce4e38b295a97c58
+- ldXzAI/report-1-replay.json: a135dc64548f597fc3df4a257adceed0e69e2e283d62cd3f7b40aba741a4f07e
+- ldXzAI/report-1-timestamp-oracle.json: 0afe7411b2c2549d55f296f0a0439f17cb36d63635bf93b31e9af57c9fabd221
+- ldXzAI/report-2-replay.json: 72337dde02bb07e561541800d6e8f07f140ffe6d1eebae3a8ec97238b4c7e997
+- ldXzAI/report-2-timestamp-oracle.json: bcb06dc560896696646854a94357a13008b9c635611392f68760bcf9a323dd64
+- ldXzAI/report-3-replay.json: 08da5c0cfae27cb7588ed0f997e1fe6029fc1bf753c9d2c599ab16fca2c91c93
+- ldXzAI/report-3-timestamp-oracle.json: 5a3a71c607dde6f19a098dec32c678a0b9acaabf04f12fb6690af5479c08b725
+- ldXzAI/report-4-replay.json: b7b44772bd754265f4bd29625257ef3299942142279e389562a29d6ada51646f
+- ldXzAI/report-4-timestamp-oracle.json: 76f84f689e043532f7d8f3dd3745437ef07629c2b01aa802d377c2e1db7a5ece
+- ldXzAI/report-5-replay.json: 1df360fa6f1889ea3e11d0541da840fac6cc1813a3be4f60c20a3f650bcf56da
+- ldXzAI/report-5-timestamp-oracle.json: 47e4592f2b2cd8e9c5d2d9be1bf3552044333d885401fc48410f5035b9f6df52
+- ldXzAI/report-6-replay.json: 332bf693e757f3a45e15832103778023aaa3ad23265b9f3a5864c9162e3a6c39
+- ldXzAI/report-6-timestamp-oracle.json: 5cfbd68a5dbf45b9efc5f57cb8022ae075ae7e5ac3df86dce727ff43413d0441
+- ldXzAI/snapshots.bin: 401e727474c0f35a198ecb9b4039422e711c75c705e7977d8d637dc20b82287d
+- ldXzAI/warm-baseline.bin: e348812a9164105cbf4286fb6301240f84523c456e0848cfdae2bbcc2e327764
+- ldXzAI/warm-replay.json: c0a8e3bfeee3a23ba6ad4f99401c095c8e775e634fc5d2f82ebd6bdf6a0bdd0e
+- ldXzAI/warm-snapshots.bin: ac5710525ea92e817ad5cf891950efef49446e83bbdf032c4fe718be1fa9af08
+- ldXzAI/warm-timestamp-oracle.json: 6a7660993ef4101e0f02585ca1cf501d1ee776c7a72c362f6cf0ccd2c96964df
+- TudPMh/burst-receipts.bin: 9249bd75484f40f1501a94a12e4e771d5f685090dca80a9af91aee9c8ad99d19
+- TudPMh/burst-trace.bin: f120890f373f8e0f838e6a6e880d04cc32ad93acd1420110b19efbac6328c333
+- TudPMh/host-rxd.bin: d0d9ea62a4980b9406b5ac98458252ca855a45e4659625dc42689784e97e94cf
+- TudPMh/module-sha256.txt: b8208095efb30d2035c10c040dc1aef258cf1c1a2e43556310194f36226ed789
+- TudPMh/qualification-summary.json: 5f0026ce55a8e8851e117844430f14e89f5b22750ed4348c3c6b11a95ca53528
+- TudPMh/repeat-first-capture.bin: 7cdbb9610c0fd8e2d39f6a8c8980808811a64c76af5a9103a2d72547c5b972e4
+- TudPMh/repeat-first-result.bin: 20008144a5f6d74bf0e0cf7ed45778a10357ed74413b3d98ec1fbd8d5af9c218
+- TudPMh/repeat-first-trace.bin: 5bcd2ceef1f4d779b7122ded451531f19882f2c317b39b45b5e70160911d0076
+- TudPMh/repeat-mode.txt: 10159baf262b43a92d95db59dae1f72c645127301661e0a3ce4e38b295a97c58
+- TudPMh/report-1-replay.json: 3fa474e637ea03c0f461a5a310ea55cb7ea4ce570987f18d201967efcd4de34f
+- TudPMh/report-1-timestamp-oracle.json: 6d074da97ab4bdaa7ef335b278fbcf0fd6596045578ed22a1c3f9ee4d5a0f7a3
+- TudPMh/report-10-replay.json: 75e10d5cb44284ce2619d985820c25e26ff86439c489f44d86660c43ef17be30
+- TudPMh/report-10-timestamp-oracle.json: a6e88b25595c848ef2b988f2cdbeda5e7abe35e1cb2507e8b2c259edd70d6c6c
+- TudPMh/report-11-replay.json: 293328cf9cb058c6915c38c817fed036182a990803a286fbe1598df8d2e601c7
+- TudPMh/report-11-timestamp-oracle.json: 2676f78163350f9a21ef92d885185190783ac71e17307f52865a5580c9b4fea2
+- TudPMh/report-12-replay.json: a0064a34aa0bf8144648d81ddfd19afc01bacf76a8b72891b8ab637cf14ee417
+- TudPMh/report-12-timestamp-oracle.json: b2f8cb69032bfa7ac71979acb7b28d3a0483bf2830a1e388cf8d4d84f817fc50
+- TudPMh/report-2-replay.json: 11f11b2632c67fbc708cb49298903afa2625c2372da9ebeb75176ed96e7a38d4
+- TudPMh/report-2-timestamp-oracle.json: 572f4e94100a2aecbcabeb6d0a23c142f3d932ab158c3ea3961564df5ad1f60e
+- TudPMh/report-3-replay.json: 42ab3ddd8a0f76164c18468ee5bab1a787d1eb7977ed6f5340a86c59777c649a
+- TudPMh/report-3-timestamp-oracle.json: 71b3b0cef8cffb2b2bb0fd0140555a9a792de15f4d833d2e91e06bd4e950a7d4
+- TudPMh/report-4-replay.json: 8a91330308e4542aa76df9b44dd34ddb99e648a044f649ddcaa55dc5523d6adc
+- TudPMh/report-4-timestamp-oracle.json: 7bf42fe51fa3600d440e4392ac0ec4a06b959dfe9015866f774c0f2bbe07bd69
+- TudPMh/report-5-replay.json: f5ab9e04bac09c270daa8325a04ef99be52b9347b201c4c99337f797697dad5c
+- TudPMh/report-5-timestamp-oracle.json: 3127e9b38080029d88a2fa171416cd97ea1ff1d738e859492238e6e9654044fe
+- TudPMh/report-6-replay.json: ce309bc6bb3f19b6cc0ee5503ceab7acb53b6e49f9cfee64bc908ea5091d5fd0
+- TudPMh/report-6-timestamp-oracle.json: 2b7bcc4fe735bf322fc4c9f768c543f6d6aa0405274c35b1c8fb9b0a39d31dfa
+- TudPMh/report-7-replay.json: bebda17072071181cad1df63aea2e53f2334413b98d2cd72bf4147e92ceaee0b
+- TudPMh/report-7-timestamp-oracle.json: 2641efd6b8be733141fca7e4a9aa9eda9f9f79ca51ca20f0cd35a92c1123c560
+- TudPMh/report-8-replay.json: b4295024080c06c20a5a1c12cfd522a3e0f11119bef86cc91aa853712049acc9
+- TudPMh/report-8-timestamp-oracle.json: f1f8dab5aa4a039f81dd8774a35b25971ff211190d20a48841f201dbe8efb0ea
+- TudPMh/report-9-replay.json: db4cca0d0a95ae003e084c537e477b2bce59da151c6fbd8f71ae74ae4388ab2d
+- TudPMh/report-9-timestamp-oracle.json: f36356047bef35594d700d868d718f8d94fdd7c971032d433f302133d34ae939
+- TudPMh/snapshots.bin: 25717cd73a0df1bd26604cff94dc523123d94abaf30635be5ef271b65d3ee974
+- TudPMh/warm-baseline.bin: e45d8e7d2885c8d73955b8d72bb70e9aab5d3b9136574c64b714246cb8e3f057
+- TudPMh/warm-replay.json: a5f713cd2d798ba36ba1a0e96b8cba8f93c854dc79b26274ff815bb04ed54eac
+- TudPMh/warm-snapshots.bin: 4b9216ed3b2fed1eee9fe8d434dd716bd6091c19a0bf00e77cc71d9fb2f05f18
+- TudPMh/warm-timestamp-oracle.json: 33de066200564de948c3234530d34ad9b56ac4976453a4238807ed733fddc202
+- qualify-native-burst.py: 078e2ed0cc74bc02c04ebbc17de6cb5123400a3c6535430bc7dddc57d148e890
+- Expanded capture fixture (18396 B): e8001f531a88e9585cd3c787864a9fe201f255fd1ac54bb3f853737b7bbee71f
+
+Validation: 62 focused tests (28 base, 14 engine, 20 transaction), strict affected Clippy, formatting and diff checks passed; refactored capture replay test rerun 14/14.

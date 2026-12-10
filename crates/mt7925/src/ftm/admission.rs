@@ -15,8 +15,9 @@ use crate::mac_rx::{Metadata, Payload};
 use wireless_ieee80211::{channel::Channel, ranging::Ftm};
 use wireless_mac80211::ranging::{
     ExchangeId,
-    peer::{Expectation, Pending},
+    peer::{Capture, CorrelationError, Expectation, Pending, Report},
 };
+use wireless_mac80211::telemetry::Stamp;
 
 /// The observed hardware report selector precedes its RX-vector sequence.
 pub(crate) const fn vector_for_selector(selector: u8) -> Option<NonZeroU8> {
@@ -143,19 +144,97 @@ pub enum BindingError {
     Scope,
 }
 
+fn valid_receive(rx: &Metadata, channel: Channel) -> bool {
+    !rx.fcs_error()
+        && !rx.security.icv_error
+        && !rx.security.tkip_mic_error
+        && rx.unicast()
+        && matches!(rx.payload, Payload::Native { .. })
+        && rx.channel == channel
+}
+
+/// Feedback could not be accepted by the original exchange owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FeedbackError {
+    /// Invalid or monitor-only receive descriptor, or wrong channel.
+    Receive,
+    /// Shared MAC feedback correlation rejected the original frame.
+    Correlation(CorrelationError),
+}
+
+#[derive(Debug)]
+enum FeedbackState<'a> {
+    Awaiting(Pending),
+    Correlated(Report<'a>),
+}
+
+/// Single original feedback owner, independent of physical latch timing.
+///
+/// Retains the shared MAC correlation result without duplicating token,
+/// age or session checks. The caller retains the original frame bytes
+/// for the lifetime of a correlated report. No timing report of the
+/// feedback frame itself is required.
+#[derive(Debug)]
+pub struct Feedback<'a> {
+    channel: Channel,
+    state: FeedbackState<'a>,
+}
+
+impl<'a> Feedback<'a> {
+    /// Accept a native FTM feedback frame for the original exchange.
+    ///
+    /// The frame is the normalized payload of this original descriptor.
+    /// The caller must retain its capture identity and frame ownership.
+    ///
+    /// # Errors
+    /// Invalid RX, foreign/stale/duplicate feedback or absent follow-up.
+    pub fn accept(
+        &mut self,
+        live: ExchangeId,
+        capture: Capture,
+        now: Stamp,
+        rx: &Metadata,
+        frame: Ftm<'a>,
+    ) -> Result<(), FeedbackError> {
+        let FeedbackState::Awaiting(pending) = &mut self.state else {
+            return Err(FeedbackError::Correlation(CorrelationError::Duplicate));
+        };
+        if !valid_receive(rx, self.channel) {
+            return Err(FeedbackError::Receive);
+        }
+        let report = pending
+            .accept(live, capture, now, frame)
+            .map_err(FeedbackError::Correlation)?;
+        self.state = FeedbackState::Correlated(report);
+        Ok(())
+    }
+
+    /// The shared correlated report, if accepted.
+    ///
+    /// Available through the attributed measurement only after physical
+    /// retirement. Still not calibrated or independently validated.
+    #[must_use]
+    pub const fn report(&self) -> Option<Report<'a>> {
+        match self.state {
+            FeedbackState::Awaiting(_) => None,
+            FeedbackState::Correlated(report) => Some(report),
+        }
+    }
+}
+
 /// Original session binding retained from admission until physical retirement.
 ///
 /// The MAC owner supplies the exact expectation at capture time and fences
 /// token reuse. `LatchWindow` admission must already establish a unique pair.
 #[derive(Debug)]
-pub struct FrameBinding {
+pub struct FrameBinding<'a> {
     owner: EngineOwner,
     exchange: ExchangeId,
     report: TimingInput,
-    pending: Pending,
+    feedback: Feedback<'a>,
 }
 
-impl FrameBinding {
+impl<'a> FrameBinding<'a> {
     /// Bind the independently identified original receive frame and TMR.
     ///
     /// Frame must be the normalized native payload of this descriptor.
@@ -172,13 +251,7 @@ impl FrameBinding {
         frame: Ftm<'_>,
         report: TimingInput,
     ) -> Result<Self, BindingError> {
-        if rx.fcs_error()
-            || rx.security.icv_error
-            || rx.security.tkip_mic_error
-            || !rx.unicast()
-            || !matches!(rx.payload, Payload::Native { .. })
-            || rx.channel != channel
-        {
+        if !valid_receive(rx, channel) {
             return Err(BindingError::Receive);
         }
         let addresses = frame.header().addresses;
@@ -198,13 +271,36 @@ impl FrameBinding {
             owner,
             exchange: expected.id,
             report,
-            pending,
+            feedback: Feedback {
+                channel,
+                state: FeedbackState::Awaiting(pending),
+            },
         })
+    }
+
+    /// Retain independently captured feedback even before engine retirement.
+    ///
+    /// A terminal zero-dialog frame can supply feedback without a TMR of
+    /// its own, including while the preceding report still owns the PHY.
+    /// The correlated report cannot be retrieved before attribution.
+    ///
+    /// # Errors
+    /// Invalid RX or shared feedback correlation failure.
+    pub fn accept_feedback(
+        &mut self,
+        live: ExchangeId,
+        capture: Capture,
+        now: Stamp,
+        rx: &Metadata,
+        frame: Ftm<'a>,
+    ) -> Result<(), FeedbackError> {
+        self.feedback.accept(live, capture, now, rx, frame)
     }
 
     /// Consume both receipts for the exact original live session.
     ///
-    /// The returned Pending is the existing shared feedback correlator.
+    /// The returned feedback owner either holds the existing shared MAC
+    /// correlation result or is still awaiting the subsequent frame.
     /// Physical calibration and timestamp-role qualification still belong
     /// to the shared ranging path.
     ///
@@ -215,7 +311,7 @@ impl FrameBinding {
         self,
         retired: RetiredReport,
         live: ExchangeId,
-    ) -> Result<AttributedReport, BindingError> {
+    ) -> Result<AttributedReport<'a>, BindingError> {
         let (measurement, history) = retired.into_parts();
         if live != self.exchange
             || measurement.owner != self.owner
@@ -226,26 +322,26 @@ impl FrameBinding {
         Ok(AttributedReport {
             measurement,
             history,
-            pending: self.pending,
+            feedback: self.feedback,
         })
     }
 }
 
 /// Physically retired report attributed to one original logical exchange.
 ///
-/// This is still uncalibrated. Use shared Pending to consume feedback
-/// exactly once; no validity or finite error bounds are inferred.
+/// This is still uncalibrated. The shared feedback owner retains an early
+/// correlation or accepts it later; no finite error bounds are inferred.
 #[derive(Debug)]
-pub struct AttributedReport {
+pub struct AttributedReport<'a> {
     measurement: ReportMeasurement,
     history: EngineHistory,
-    pending: Pending,
+    feedback: Feedback<'a>,
 }
 
-impl AttributedReport {
-    /// Transfer the raw result, residual and one outstanding feedback owner.
+impl<'a> AttributedReport<'a> {
+    /// Transfer the raw result, residual and original feedback owner.
     #[must_use]
-    pub const fn into_parts(self) -> (ReportMeasurement, EngineHistory, Pending) {
-        (self.measurement, self.history, self.pending)
+    pub const fn into_parts(self) -> (ReportMeasurement, EngineHistory, Feedback<'a>) {
+        (self.measurement, self.history, self.feedback)
     }
 }
