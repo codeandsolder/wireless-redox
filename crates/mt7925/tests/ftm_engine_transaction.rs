@@ -34,6 +34,7 @@ enum BusFault {
 struct Device {
     registers: BTreeMap<u32, u32>,
     uploads: usize,
+    selected_coefficient: Option<u32>,
     stages: usize,
     samples: Vec<(usize, u32)>,
     busy: u32,
@@ -61,6 +62,7 @@ impl Device {
                 (0x830a_3054, 0xc0),
             ]),
             uploads: 0,
+            selected_coefficient: None,
             stages: 0,
             samples: Vec::new(),
             busy: 0,
@@ -146,11 +148,26 @@ impl EngineIo for Device {
         self.verify_owner()?;
         let previous = self.register(address);
         self.writes += 1;
-        if address == SELECTOR && value & 0x1f == 4 && previous & 1 != 0 {
-            self.uploads += 1;
+        // An indexed coefficient is selected while the strobe is low,
+        // committed by raising the strobe with the same payload, and
+        // released by lowering it. A write that simultaneously replaces
+        // the command and raises the strobe is not an admitted upload.
+        if address == SELECTOR && value & 0x1f == 4 {
+            if previous & 1 != 0 {
+                if self.selected_coefficient.take() == Some(value) && self.busy == 0 {
+                    self.uploads += 1;
+                }
+            } else {
+                self.selected_coefficient = Some(value);
+            }
         }
         if address == SELECTOR && value & 0x1f == 5 {
-            self.busy = 1;
+            if self.uploads < 1344 && self.selected_coefficient != Some(value & !1) {
+                return Err(BusFault::Failed);
+            }
+            if previous & 1 == 0 {
+                self.busy = 1;
+            }
         }
         if address == CONTROL && value & 2 != 0 && previous & 2 == 0 {
             // The physical engine now owns the candidate bank.
