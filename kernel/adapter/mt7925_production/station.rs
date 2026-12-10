@@ -1159,25 +1159,40 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         } else {
             // The newer effect is retained in the original owner, not
             // reconstructed from a stale deadline or numeric peer ID.
-            let effect = [owner.management_effect, owner.admin_effect]
-                .into_iter()
-                .flatten()
-                .find(|effect| match effect.work {
-                    mlme::Work::Drain(current, _) | mlme::Work::Recover(current) => {
-                        current.connection() == ticket.connection()
-                            && owner.native.driver_work(current) == Ok(effect.work)
-                    }
-                    _ => false,
-                })
-                .ok_or(dispatch::Error::STALE)?;
-            if owner.management_effect == Some(effect) {
-                owner.management_effect = None;
-            }
-            effect
+            Self::take_private_retirement(owner, ticket)?
         };
         owner.observe_effect(effect);
         self.wake_deadline();
         Ok(effect)
+    }
+
+    #[inline(never)]
+    fn take_private_retirement(
+        owner: &mut StationOwner,
+        ticket: mlme::Ticket,
+    ) -> dispatch::Result<mlme::Effect> {
+        fn current(owner: &StationOwner, ticket: mlme::Ticket, effect: &mlme::Effect) -> bool {
+            match &effect.work {
+                mlme::Work::Drain(current, _) | mlme::Work::Recover(current) => {
+                    current.connection() == ticket.connection()
+                        && owner.native.driver_work(*current) == Ok(effect.work)
+                }
+                _ => false,
+            }
+        }
+        if owner
+            .management_effect
+            .as_ref()
+            .is_some_and(|effect| current(owner, ticket, effect))
+        {
+            return owner.management_effect.take().ok_or(dispatch::Error::STALE);
+        }
+        owner
+            .admin_effect
+            .as_ref()
+            .filter(|effect| current(owner, ticket, effect))
+            .copied()
+            .ok_or(dispatch::Error::STALE)
     }
 
     /// Return the exact private peer for physical CPU-only retirement.
