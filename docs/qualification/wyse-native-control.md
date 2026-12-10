@@ -631,3 +631,62 @@ Production stack maxima 1896 and 936 bytes, pinned kernel ABI
 unchanged. Evidence: mt7925-control-360-20261208/native-scan-frequency-20261209.
 This qualifies passive scanning, not active TX, MLME association,
 keys, or general per-WCID event fencing.
+
+### Physical station group retirement and PLE observation (2026-12-10)
+
+The captured STA_REC command table at 0x0221bf4c/50 resolves command 3
+to e002a836. Tag dispatch entries 0x02219938 and 0x022199c0 resolve to
+e0099612 (MLD_OFF) and e0099764 (STA_REC_REMOVE). The dispatch order
+executes MLD_OFF before REMOVE even when the host encodes the TLVs in
+the opposite order. The MLD_OFF handler walks up to three member WCIDs,
+detaches their station-specific state, clears the member MLD index,
+and calls e002a570 to clear the active byte and assign WCID 0x00ff.
+The registry tracks the actual primary incarnation and retires the
+affected group in one transaction; unrelated independently programmed
+links are not part of that transaction. Uncertain group programming
+faults affected routing owners rather than exposing partial membership.
+
+The ROM function at 0x00831892 checks the selected WCID bit at
+0x820c0600/0700/0800/0900 (all four PLE access categories). The
+native observation brackets the station active and MLD words with
+readable command/tag identity guards, and requires all four empty
+bits before clearing station counters. The station operation gate
+excludes reuse; no sleepable MMIO polling is done under the registry
+lock. This is autonomous cleanup evidence, not an RX/TXS publication
+fence.
+
+A new physical stock-driver test executed five ordinary MLO association
+and disconnect cycles using a temporary copy of the existing Wave7 lab
+profile with IP configuration disabled. Synthetic experimental EtherType
+traffic used a baseline x86-64 statically linked test generator, not the
+Asus host's x86-64-v3 glibc startup. The test captured:
+
+- 140 station commands and 140 successful, exactly sequence-matched
+  responses, including ten full station-removal requests;
+- 479 early TX-free packets containing 990 token returns and 29 full
+  TX-status packets for WCID 1;
+- 1161 additional queue-RX packets, including 14 on the data RX ring;
+- 490 guarded register samples, 14 showing the WCID 1 bit cleared in
+  the second access-category empty register (0xfffffffd), and the
+  retired state with all four registers 0xffffffff;
+- zero invalid captures, read failures, ring-buffer output failures
+  or lost captured records. No TX-free/TXS record for the affected
+  WCID was observed between its removal submission and the next
+  installation.
+
+Both peer slots returned to active-word 0x00ff0000 and MLD-word
+0xffff0000 on every cycle. Sampling was intentionally serialized with
+the stock driver, so first clean observation times (58.423–148.605 ms
+after removal submission) are not firmware latency estimates or a
+delay-based fence. Matched ACK intervals were 6.502–52.506 ms. The
+first member may already have been retired by the group operation on
+the second member. The raw early hook is necessary: stock
+mt7925_rx_check consumes TX status and token returns before they reach
+mt7925_queue_rx_skb.
+
+Evidence: mt7925-control-360-20261208/wcid-traffic-20261210, with raw
+captures, diagnostic sources, sequence correlation, and SHA256SUMS.
+Stock kernel, disconnected radio and wired management were preserved;
+the temporary profile and diagnostic module were removed. The test
+qualifies the observed cleanup predicate, not a complete cross-stream
+event fence or native transmit capability.
