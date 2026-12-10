@@ -1547,3 +1547,37 @@ Evidence hashes:
 - G99Zfn/warm-replay.json: bf97fc4f39b26b4fe531f1eaaa24186b5a51eefa176f2b68d45ffa8662b8a78c
 - G99Zfn/warm-snapshots.bin: b167269b3136e8fee88156338c57992349cf19ec7ee4ccbbc310a78bdb776ada
 - G99Zfn/warm-timestamp-oracle.json: d7bc099caccd2a16acbd686d7a7d72c349bc31ae9954567a1eef3fb548909873
+
+
+### Exact-latch retirement gate — 2026-12-10
+
+ReportTransaction now distinguishes prospective measurement from
+a single-use RetiredReport. Lower-level EngineTransaction remains
+available for diagnostics; the combined report path does not reissue
+its coefficient certificate on engine cleanup alone. Retire consumes
+the completed transaction and requires ReportIo::acknowledge for
+the original EngineOwner. Only successful verified physical retirement
+returns usable residual history and allows coefficient retention.
+No receipt or reusable history on uncertain acknowledgement.
+Discarding a completed but unretired report invalidates history;
+the platform must recover the latch. A prospective copy is diagnostic
+data, not a way to construct RetiredReport.
+
+The diagnostic adapter retains Rust State until retirement. Its
+ReportIo callback validates the exact serial/device, existing physical
+coarse/selector/route/epoch guard, acknowledges RMAC bit 28 and
+reads the register back (asserted f0d34d34 to idle e0d34d34 in
+prior captures). Requires upper status nibble e and unchanged host
+route d001 before advancing ACK count. Never retry an uncertain
+write against a possibly different latch. The lab-only same-latch
+repeat explicitly discards its unretired transaction; it does not
+grant a production certificate from that repeat. Failed retirement
+clears prospective output fields and marks failure. This does not
+establish peer calibration or the final shared session commit.
+
+59 focused tests (28 base, 14 engine, 17 transaction) passed.
+New test covers success, ACK remaining asserted, replacement owner,
+incomplete transaction, and discard without acknowledgement.
+- native.rs: 0017090b004b3963f4201d76c173856079345e03154c1fba5f47b48d3e9812d8
+- native_probe.h: 908b95f570c9b0a734f19105c5fbf1408f2aa1cccc8533b9bf20e82142c4bdc3
+Strict affected Clippy, formatting and diff checks passed.
