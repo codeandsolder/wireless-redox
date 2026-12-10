@@ -444,6 +444,7 @@ enum ResultMode {
     Partial,
     Ambiguous,
     Rejected,
+    ContentionRejected,
 }
 
 struct Mock {
@@ -474,7 +475,10 @@ impl Link for Mock {
         self.response[37] = header[39];
         self.response[38] = 2;
         self.response[44] = header[34];
-        self.response[48] = u8::from(matches!(self.mode, ResultMode::Rejected));
+        self.response[48] = u8::from(
+            matches!(self.mode, ResultMode::Rejected)
+                || matches!(self.mode, ResultMode::ContentionRejected) && header[34] == 4,
+        );
         Ok(())
     }
     fn now_ms(&self) -> u64 {
@@ -2181,5 +2185,38 @@ fn live_association_rejects_rebinding_and_retains_failed_firmware_prefix() -> Re
             .begin_advance(peer, StationState::Associated)
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn rejected_contention_after_association_records_fences_bss_and_peer() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let (interface, peer) = unassociated_peer(&mut registry)?;
+    let ticket = registry.begin_advance(peer, StationState::Authenticated)?;
+    let mut sta_bytes = [0; 256];
+    let mut auth = Sta::new(registry.target(ticket)?, SELECTORS, &mut sta_bytes)?;
+    auth.state(StationState::Authenticated, None)?;
+    Plan::new(&registry, ticket, &[auth.finish()?])?.complete(&mut registry, Outcome::Accepted)?;
+    let ticket = registry.begin_advance(peer, StationState::Associated)?;
+    let target = registry.target(ticket)?;
+    let mut bss_bytes = [0; 128];
+    let mut contention = [0; 52];
+    let mut config = initial_peer()?;
+    // Change the actual negotiated queue table relative to preparation.
+    config.edca = wireless_mt7925::edca::Negotiated::defaults(true, false);
+    let requests = [
+        config.associated_bss(&registry, target, &mut bss_bytes)?,
+        config.associated_station(&registry, target, 42, &mut sta_bytes)?,
+        config.contention(&registry, target, &mut contention)?,
+    ];
+    assert!(Plan::new(&registry, ticket, &[requests[0], requests[2], requests[1]]).is_err());
+    let plan = Plan::new(&registry, ticket, &requests)?;
+    let outcome = execute_association(&plan, ResultMode::ContentionRejected);
+    assert_eq!(outcome, Outcome::Failed);
+    plan.complete(&mut registry, outcome)?;
+    assert_eq!(registry.record(peer)?.phase, Phase::Faulted);
+    assert_eq!(registry.record(interface)?.bss_profile(), None);
+    assert!(registry.tx_bss(interface)?.is_none());
+    assert!(registry.active(EPOCH, peer.wlan).is_none());
     Ok(())
 }
