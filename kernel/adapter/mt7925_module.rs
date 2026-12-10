@@ -414,62 +414,73 @@ impl Destination {
                     },
                 ));
             }
-            let transport = self
-                .core
-                .live(self.id, |frontend, _| frontend.0.management_transport(id))??;
-            let next = match effect.work {
-                mlme::Work::None => mlme::Effect::NONE,
-                mlme::Work::Prepare(ticket) => transport.prepare_peer(ticket, &self.board)?,
-                mlme::Work::MarkAuthenticated(ticket) => transport.mark_authenticated(ticket)?,
-                mlme::Work::SplitAuthentication(ticket, _) => {
-                    self.core.live(self.id, |frontend, registry| {
-                        let owner = frontend.0.data.station_mut(id)?;
-                        if owner.native.deadline().map(|(current, _)| current) != Some(ticket) {
-                            return Err(dispatch::Error::STALE);
-                        }
-                        frontend.0.initial_authentication(
-                            registry,
-                            id,
-                            crate::mt7925::monotonic_ms(),
-                        )
-                    })??
-                }
-                mlme::Work::SendAuthentication(ticket)
-                | mlme::Work::SendExternalAuthentication(_, ticket)
-                | mlme::Work::RetrySplitAuthentication(_, _, ticket) => {
-                    pending.frame = Some(transport.prepare_authentication(ticket)?);
-                    transport.submit(&mut pending.frame)?;
-                    mlme::Effect::NONE
-                }
-                mlme::Work::PrepareAssociation(ticket) => {
-                    transport.prepare_association_transition(ticket)?
-                }
-                mlme::Work::SendAssociation(ticket, _) => {
-                    pending.frame = Some(transport.prepare_association(ticket)?);
-                    transport.submit(&mut pending.frame)?;
-                    mlme::Effect::NONE
-                }
-                mlme::Work::ExternalFrame(ticket) => {
-                    self.send_notice(
-                        pending,
-                        notices::Receipt {
-                            interface: id,
-                            kind: notices::Kind::External(ticket),
-                        },
-                    )?;
-                    mlme::Effect::NONE
-                }
-                mlme::Work::SetPort(ticket, _) => transport.join_data_policy(ticket)?,
-                // The association/data owner, userspace notifications and
-                // per-WCID physical fence are independent publication gates.
-                // Keep the accepted response and exact transition, not a
-                // fabricated Installed or Drained acknowledgement.
-                _ => return Err(dispatch::Error::UNSUPPORTED),
-            };
+            let next = self.execute_work(id, effect.work, pending)?;
             pending.effect = (next != mlme::Effect::NONE).then_some((id, next));
         }
         pending.routed = None;
         Ok(())
+    }
+
+    #[inline(never)]
+    fn execute_work(
+        &self,
+        id: InterfaceId,
+        work: mlme::Work,
+        pending: &mut PendingControl,
+    ) -> DResult<mlme::Effect> {
+        if work == mlme::Work::None {
+            return Ok(mlme::Effect::NONE);
+        }
+        let transport = self
+            .core
+            .live(self.id, |frontend, _| frontend.0.management_transport(id))??;
+        Ok(match work {
+            mlme::Work::None => mlme::Effect::NONE,
+            mlme::Work::Prepare(ticket) => transport.prepare_peer(ticket, &self.board)?,
+            mlme::Work::MarkAuthenticated(ticket) => transport.mark_authenticated(ticket)?,
+            mlme::Work::SplitAuthentication(ticket, _) => {
+                self.core.live(self.id, |frontend, registry| {
+                    let owner = frontend.0.data.station_mut(id)?;
+                    if owner.native.deadline().map(|(current, _)| current) != Some(ticket) {
+                        return Err(dispatch::Error::STALE);
+                    }
+                    frontend
+                        .0
+                        .initial_authentication(registry, id, crate::mt7925::monotonic_ms())
+                })??
+            }
+            mlme::Work::SendAuthentication(ticket)
+            | mlme::Work::SendExternalAuthentication(_, ticket)
+            | mlme::Work::RetrySplitAuthentication(_, _, ticket) => {
+                pending.frame = Some(transport.prepare_authentication(ticket)?);
+                transport.submit(&mut pending.frame)?;
+                mlme::Effect::NONE
+            }
+            mlme::Work::PrepareAssociation(ticket) => {
+                transport.prepare_association_transition(ticket)?
+            }
+            mlme::Work::SendAssociation(ticket, _) => {
+                pending.frame = Some(transport.prepare_association(ticket)?);
+                transport.submit(&mut pending.frame)?;
+                mlme::Effect::NONE
+            }
+            mlme::Work::ExternalFrame(ticket) => {
+                self.send_notice(
+                    pending,
+                    notices::Receipt {
+                        interface: id,
+                        kind: notices::Kind::External(ticket),
+                    },
+                )?;
+                mlme::Effect::NONE
+            }
+            mlme::Work::SetPort(ticket, _) => transport.join_data_policy(ticket)?,
+            // The association/data owner, userspace notifications and
+            // per-WCID physical fence are independent publication gates.
+            // Keep the accepted response and exact transition, not a
+            // fabricated Installed or Drained acknowledgement.
+            _ => return Err(dispatch::Error::UNSUPPORTED),
+        })
     }
 
     #[inline(never)]
