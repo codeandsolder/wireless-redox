@@ -46,13 +46,14 @@ Before exposing any DMA, ensure the operator can complete full cold
 restoration within the lease, including on loss of SSH. No unattended
 diagnostic start while that reset/rollback path is unavailable.
 
-## Read-only harness
+## Supervised diagnostic harness
 
 The preparation and observations below never invoke the one-shot startup,
 change boot selection, flash, alter firmware, write bootfail, unload,
 reboot or power-cycle. Physical actions require a canonical #404 lease.
-Do not nest these commands inside hardware-run; the observer invokes
-the scheduler operation itself. Maintain the lease continuously across
+Do not nest these commands inside hardware-run; the harness invokes
+the scheduler operation itself. Only the explicit start command invokes
+the image's original one-shot startup. Maintain the lease continuously across
 the diagnostic transition and recovery. No other worker may exercise
 the device while retained DMA owners are exposed.
 
@@ -134,14 +135,29 @@ firmware guard, including the original DT phandle links and no
 autoload/competing-module policy. Both original platform devices and
 three original root/UserPD remoteprocs must be unbound/offline.
 
-After independent power/reset admission, #272/#355's real one-shot
-startup may be invoked by the physical owner. Do not retry if exposure
-fails; retained resources may already be visible to hardware. If it
-succeeds, collect the same original boot and artifact identity:
+After independent power/reset admission, the supervising physical
+operator invokes #272/#355's original one-shot startup through the
+scheduler. Supply the actual external cold-power evidence file, including
+the verified restoration path. The file is preserved verbatim; its
+presence is not itself proof of a physical reset. The harness rechecks
+the sealed unexposed receipt and same live boot immediately before
+calling the shared startup helper, records the raw output, return code
+and external evidence, and seals the result. Do not retry if exposure
+fails; retained resources may already be visible to hardware. Failure
+leaves the receipt incomplete and the original recovery hold active.
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh start \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/pins" "$OUT/stock" \
+    "$OUT/unexposed" "$INITIAL_POWER_EVIDENCE" "$OUT/start"
+```
+
+Only a sealed successful start receipt authorizes a running observation.
+Collect the same original boot and artifact identity:
 
 ```sh
 scripts/physical-wireless/wave7-cold-boot.sh observe running \
-    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/pins" "$OUT/stock" "$OUT/unexposed" "$OUT/running"
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/pins" "$OUT/stock" "$OUT/start" "$OUT/running"
 ```
 
 Requires the exact one-shot attempt directory, same boot and sealed pins,
@@ -151,7 +167,8 @@ three running original remoteprocs, actual iw observations and exact
 loaded module GNU note. The payload and RF guards use the original
 shared implementation. Neither observation can write a production
 `native-verified` or cycle/retirement status. Failed receipts remain
-incomplete. Observation seals bind exact captured outputs and inputs.
+incomplete. Observation seals bind exact captured outputs and inputs, including
+the successful start receipt's seal for the running phase.
 
 The diagnostic AP proof uses #402's existing original AP/traffic
 identity logic and the shared negotiated-security, peer, route and
@@ -203,7 +220,7 @@ by itself prove supply loss.
 
 ## Implementation and evidence, 2026-12-10
 
-The observer is implemented; candidate-specific positive observations,
+The observer and explicit one-shot start transaction are implemented; candidate-specific positive observations,
 actual diagnostic image/startup and independently witnessed cold power
 transition remain outstanding. #355 and #272 are implementing those
 candidate pieces. No native driver was loaded and no radio configuration,

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Read-only diagnostic evidence. Never start, unbind, reboot or reset a radio.
+# Artifact-bound diagnostic evidence and explicit supervised one-shot start.
+# Never unbind, reboot, reset or automatically retry an exposed radio.
 set -euo pipefail
 umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
@@ -11,7 +12,8 @@ usage() {
     cat >&2 <<'HELP'
 wave7-cold-boot.sh stock CAMPAIGN WORKER LEASE NEW_RECEIPT
 wave7-cold-boot.sh prepare FIT VERIFIED_RAM_ROOT LINKED_ELF FLAT_KERNEL CONFIG RELEASE OPENWRT_REV WIRELESS_REV NEW_RECEIPT
-wave7-cold-boot.sh observe unexposed|running CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT PREVIOUS_OR_none NEW_RECEIPT
+wave7-cold-boot.sh observe unexposed|running CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT START_OR_none NEW_RECEIPT
+wave7-cold-boot.sh start CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT EXTERNAL_POWER_EVIDENCE NEW_RECEIPT
 wave7-cold-boot.sh restored CAMPAIGN WORKER LEASE STOCK_RECEIPT DIAGNOSTIC_RECEIPT_OR_none NEW_RECEIPT
 wave7-cold-boot.sh measurement-pins PINS_RECEIPT RUNNING_RECEIPT
 wave7-cold-boot.sh hold-check LEASE
@@ -21,6 +23,10 @@ Prepare consumes the exact #272-verified RAM FIT, root, linked kernel
 and config. It extracts observation pins; it does not independently
 admit an image. Observe reuses those sealed pins and only reads the target.
 Neither operation is a cold-reset witness or permission to start.
+Only the supervised physical operator may invoke start after independently
+qualifying complete board power loss and a cold restoration path. The
+supplied evidence is retained verbatim; this harness cannot attest power
+loss from software. An uncertain or failed attempt leaves the hold intact.
 HELP
     exit 2
 }
@@ -77,6 +83,12 @@ config_check() {
     awk 'index($0,"CONFIG_PANIC_TIMEOUT=")==1 {n++; if($0!="CONFIG_PANIC_TIMEOUT=0") bad=1}
          END {exit (n!=1 || bad)}' "$cfg" || die 'kernel panic timeout is not zero'
 }
+receipt_sealed() {
+    local generator=$1 root=$2 filename=$3 expected actual
+    expected=$(cat "$root/$filename") || return 1
+    actual=$("$generator" "$root") || return 1
+    [[ -n $expected && $actual == "$expected" ]]
+}
 pin_seal() (
     cd "$1"
     sha256sum pins.txt config kernel.note module.note payload.sha256 inputs.sha256 \
@@ -86,7 +98,7 @@ read_pins() {
     local root=$1 pins="$1/pins.txt" cfg="$1/config" value
     local release module knote modhash mnote confighash payload
     [[ $(cat "$root/status") == observation-pins ]] || die 'observation pins not sealed'
-    [[ $(pin_seal "$root") == "$(cat "$root/pins.sha256")" ]] || die 'observation pin seal mismatch'
+    receipt_sealed pin_seal "$root" pins.sha256 || die 'observation pin seal mismatch'
     [[ $(field "$pins" mode) == diagnostic-ram ]] || die 'not a diagnostic RAM artifact'
     release=$(field "$pins" release)
     module=$(field "$pins" module)
@@ -151,13 +163,124 @@ PINS
 )
 observation_seal() (
     cd "$1"
-    sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision observation.txt observation.stderr
+    sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision start-evidence.sha256 observation.txt observation.stderr
 )
 observation_policy() {
     [[ $(rg -Fxc 'sysfs_policy=observed-read-only' "$1") == 1 &&
        $(rg -Fxc 'dt_policy=observed-coldboot' "$1") == 1 &&
        $(rg -Fxc 'linux_reboot_policy=observed-disabled' "$1") == 1 ]]
 }
+observation_artifact() {
+    local obs=$1 pins=$2 phase=$3 key expected actual
+    for key in kernel_note_sha256 module_sha256 config_sha256 payload_sha256; do
+        expected=$(field "$pins" "$key") || return 1
+        actual=$(field "$obs" "$key") || return 1
+        [[ $expected == "$actual" ]] || return 1
+    done
+    if [[ $phase == running ]]; then
+        expected=$(field "$pins" module_note_sha256) || return 1
+        actual=$(field "$obs" loaded_module_note_sha256) || return 1
+        [[ $expected == "$actual" ]] || return 1
+    fi
+}
+bound_inputs() {
+    local pins=$1 stock=$2 hold=$3 previous=$4
+    if ! cmp -s "$pins/pins.txt" "$previous/pins.txt" ||
+       ! cmp -s "$pins/pins.sha256" "$previous/pins.sha256"; then
+        die 'diagnostic artifact changed'
+    fi
+    [[ $(digest "$stock/stock.txt") == "$(cat "$previous/stock.sha256")" ]] ||
+        die 'stock baseline changed'
+    [[ $hold == "$(cat "$previous/hold.json")" ]] || die 'recovery hold changed'
+}
+verify_unexposed() {
+    local pins=$1 stock=$2 hold=$3 previous=$4 id
+    [[ $(cat "$previous/status") == observed-unexposed ]] || die 'original unexposed observation required'
+    receipt_sealed observation_seal "$previous" observation.sha256 ||
+        die 'original observation seal mismatch'
+    bound_inputs "$pins" "$stock" "$hold" "$previous"
+    observation_policy "$previous/observation.txt" || die 'original admission policy missing'
+    observation_artifact "$previous/observation.txt" "$pins/pins.txt" unexposed ||
+        die 'original unexposed artifact differs'
+    [[ $(cat "$previous/start-evidence.sha256") == none &&
+       $(field "$previous/observation.txt" phase) == unexposed &&
+       $(field "$previous/observation.txt" stock_boot_id) == "$(field "$stock/stock.txt" boot_id)" &&
+       $(rg -Fxc COLD_BOOT_OBSERVATION_PASS "$previous/observation.txt") == 1 ]] ||
+        die 'original unexposed receipt is incomplete'
+    id=$(field "$previous/observation.txt" boot_id)
+    boot_value "$id" && [[ $id != "$(field "$stock/stock.txt" boot_id)" ]] ||
+        die 'invalid original diagnostic boot'
+    printf '%s\n' "$id"
+}
+start_seal() (
+    cd "$1"
+    sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision \
+        unexposed.sha256 power-evidence start.rc start.stdout start.stderr
+)
+start_result() {
+    local out=$1 stock_boot=$2 id
+    [[ -s "$out/power-evidence" && -f "$out/power-evidence" && ! -L "$out/power-evidence" ]] ||
+        die 'external cold-power evidence missing'
+    hash_value "$(cat "$out/unexposed.sha256")" || die 'original unexposed seal missing'
+    [[ $(cat "$out/start.rc") == 0 ]] || die 'original one-shot start did not succeed'
+    observation_policy "$out/start.stdout" || die 'one-shot admission policy missing'
+    observation_artifact "$out/start.stdout" "$out/pins.txt" unexposed ||
+        die 'one-shot artifact differs'
+    [[ $(field "$out/start.stdout" stock_boot_id) == "$stock_boot" &&
+       $(field "$out/start.stdout" phase) == unexposed &&
+       $(rg -Fxc COLD_BOOT_OBSERVATION_PASS "$out/start.stdout") == 1 &&
+       $(rg -Fxc "ABOUT_TO_MODPROBE $(field "$out/pins.txt" module)" "$out/start.stdout") == 1 &&
+       $(rg -Fxc COLD_BOOT_START_PASS "$out/start.stdout") == 1 ]] ||
+        die 'one-shot start evidence incomplete'
+    id=$(field "$out/start.stdout" start_boot_id)
+    boot_value "$id" && [[ $id != "$stock_boot" && $id == "$(field "$out/start.stdout" boot_id)" ]] ||
+        die 'one-shot boot identity changed'
+    printf '%s\n' "$id"
+}
+verify_started() {
+    local pins=$1 stock=$2 hold=$3 previous=$4
+    [[ $(cat "$previous/status") == started-diagnostic ]] || die 'successful one-shot receipt required'
+    receipt_sealed start_seal "$previous" start.sha256 ||
+        die 'one-shot start seal mismatch'
+    bound_inputs "$pins" "$stock" "$hold" "$previous"
+    start_result "$previous" "$(field "$stock/stock.txt" boot_id)"
+}
+start() (
+    [[ $# == 8 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 pins=$4 stock=$5 previous=$6 evidence=$7 out=$8
+    local release module knote modhash mnote confighash payload pin_values hold stock_boot prior rc=0
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    pin_values=$(read_pins "$pins") || die 'invalid observation pins'
+    read -r release module knote modhash mnote confighash payload <<<"$pin_values"
+    [[ $(cat "$stock/status") == stock-snapshot ]] || die 'original stock snapshot required'
+    stock_boot=$(field "$stock/stock.txt" boot_id)
+    boot_value "$stock_boot" || die 'invalid original stock boot'
+    prior=$(verify_unexposed "$pins" "$stock" "$hold" "$previous") || die 'invalid pre-exposure observation'
+    [[ -f $evidence && ! -L $evidence && -s $evidence ]] || die 'external cold-power evidence file required'
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    cp "$pins/pins.txt" "$pins/pins.sha256" "$out/"
+    cp "$lease" "$out/lease.txt"
+    cp -- "$evidence" "$out/power-evidence"
+    [[ -s "$out/power-evidence" ]] || die 'empty external cold-power evidence'
+    printf '%s\n' "$hold" >"$out/hold.json"
+    digest "$stock/stock.txt" >"$out/stock.sha256"
+    digest "$previous/observation.sha256" >"$out/unexposed.sha256"
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    safe_args coldboot-start "$stock_boot" "$prior" "$release" "$knote" "$module" "$modhash" "$mnote" "$confighash" "$payload"
+    "$campaign" hardware-run "$worker" "$lease" ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt \
+        "sh -s -- coldboot-start $stock_boot $prior $release $knote $module $modhash $mnote $confighash $payload" \
+        <"$remote" >"$out/start.stdout" 2>"$out/start.stderr" || rc=$?
+    printf '%s\n' "$rc" >"$out/start.rc"
+    start_seal "$out" >"$out/start.sha256"
+    lease_check "$worker" "$lease"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    [[ $(start_result "$out" "$stock_boot") == "$prior" ]] ||
+        die 'one-shot start incomplete; retain hold until cold restoration'
+    printf 'started-diagnostic\n' >"$out/status"
+    printf 'COLD BOOT ONE-SHOT START: %s\n' "$out"
+)
 observe() (
     [[ $# == 8 ]] || usage
     local phase=$1 campaign=$2 worker=$3 lease=$4 pins=$5 stock=$6 previous=$7 out=$8
@@ -170,19 +293,10 @@ observe() (
     [[ $(cat "$stock/status") == stock-snapshot ]] || die 'original stock snapshot required'
     stock_boot=$(field "$stock/stock.txt" boot_id)
     boot_value "$stock_boot" || die 'invalid original stock boot'
+    local start_evidence=none
     if [[ $phase == running ]]; then
-        [[ $(cat "$previous/status") == observed-unexposed ]] || die 'original unexposed observation required'
-        [[ $(observation_seal "$previous") == "$(cat "$previous/observation.sha256")" ]] ||
-            die 'original observation seal mismatch'
-        if ! cmp -s "$pins/pins.txt" "$previous/pins.txt" ||
-           ! cmp -s "$pins/pins.sha256" "$previous/pins.sha256"; then
-            die 'artifact changed after pre-exposure observation'
-        fi
-        [[ $(digest "$stock/stock.txt") == "$(cat "$previous/stock.sha256")" ]] || die 'stock baseline changed'
-        [[ $hold == "$(cat "$previous/hold.json")" ]] || die 'recovery hold changed'
-        observation_policy "$previous/observation.txt" || die 'original admission policy missing'
-        prior=$(field "$previous/observation.txt" boot_id)
-        boot_value "$prior" || die 'invalid original diagnostic boot'
+        prior=$(verify_started "$pins" "$stock" "$hold" "$previous") || die 'invalid one-shot start receipt'
+        start_evidence=$(digest "$previous/start.sha256")
     else
         [[ $previous == none ]] || usage
     fi
@@ -193,6 +307,7 @@ observe() (
     printf '%s\n' "$hold" >"$out/hold.json"
     digest "$stock/stock.txt" >"$out/stock.sha256"
     git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    printf '%s\n' "$start_evidence" >"$out/start-evidence.sha256"
     safe_args coldboot-observe "$phase" "$stock_boot" "$prior" "$release" "$knote" "$module" "$modhash" "$mnote" "$confighash" "$payload"
     "$campaign" hardware-run "$worker" "$lease" ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt \
         "sh -s -- coldboot-observe $phase $stock_boot $prior $release $knote $module $modhash $mnote $confighash $payload" \
@@ -204,14 +319,11 @@ observe() (
     boot_value "$actual" && [[ $actual != "$stock_boot" ]] || die 'wrong observed boot'
     [[ $(field "$out/observation.txt" phase) == "$phase" &&
        $(field "$out/observation.txt" stock_boot_id) == "$stock_boot" &&
-       $(field "$out/observation.txt" kernel_note_sha256) == "$knote" &&
-       $(field "$out/observation.txt" module_sha256) == "$modhash" &&
-       $(field "$out/observation.txt" config_sha256) == "$confighash" &&
-       $(field "$out/observation.txt" payload_sha256) == "$payload" &&
        $(rg -Fxc COLD_BOOT_OBSERVATION_PASS "$out/observation.txt") == 1 ]] || die 'incomplete diagnostic observation'
+    observation_artifact "$out/observation.txt" "$pins/pins.txt" "$phase" ||
+        die 'diagnostic observation artifact differs'
     if [[ $phase == running ]]; then
-        [[ $actual == "$prior" && $(field "$out/observation.txt" loaded_module_note_sha256) == "$mnote" ]] ||
-            die 'running diagnostic owner differs'
+        [[ $actual == "$prior" ]] || die 'running diagnostic owner differs'
     fi
     # Deliberately never write native-verified, retirement, or cold-reset
     # completion. Those require the separate physical and artifact gates.
@@ -224,22 +336,20 @@ measurement_pins() (
     pin_values=$(read_pins "$pins") || die 'invalid diagnostic pins'
     read -r release module knote modhash mnote confighash payload <<<"$pin_values"
     [[ $(cat "$running/status") == observed-running ]] || die 'completed diagnostic running observation required'
-    [[ $(observation_seal "$running") == "$(cat "$running/observation.sha256")" ]] ||
+    receipt_sealed observation_seal "$running" observation.sha256 ||
         die 'diagnostic observation seal mismatch'
     if ! cmp -s "$pins/pins.txt" "$running/pins.txt" || ! cmp -s "$pins/pins.sha256" "$running/pins.sha256"; then
         die 'diagnostic artifact differs from running observation'
     fi
     observation_policy "$running/observation.txt" || die 'running diagnostic admission policy missing'
+    hash_value "$(cat "$running/start-evidence.sha256")" || die 'original one-shot start evidence missing'
     id=$(field "$running/observation.txt" boot_id)
     stock=$(field "$running/observation.txt" stock_boot_id)
     boot_value "$id" && boot_value "$stock" && [[ $id != "$stock" ]] || die 'invalid original diagnostic boot'
     [[ $(field "$running/observation.txt" phase) == running &&
-       $(field "$running/observation.txt" kernel_note_sha256) == "$knote" &&
-       $(field "$running/observation.txt" module_sha256) == "$modhash" &&
-       $(field "$running/observation.txt" loaded_module_note_sha256) == "$mnote" &&
-       $(field "$running/observation.txt" config_sha256) == "$confighash" &&
-       $(field "$running/observation.txt" payload_sha256) == "$payload" &&
        $(rg -Fxc COLD_BOOT_OBSERVATION_PASS "$running/observation.txt") == 1 ]] ||
+        die 'incomplete diagnostic running observation'
+    observation_artifact "$running/observation.txt" "$pins/pins.txt" running ||
         die 'diagnostic observation does not bind actual artifact'
     printf '%s\n' "$stock $id $release $knote $module $modhash $mnote $confighash $payload"
 )
@@ -310,6 +420,7 @@ PINS
     mkdir "$tmp/running"
     cp "$tmp/pins/pins.txt" "$tmp/pins/pins.sha256" "$tmp/running/"
     for x in stock.sha256 lease.txt hold.json harness-revision observation.stderr; do printf 'fixture\n' >"$tmp/running/$x"; done
+    printf '%s\n' "$(digest "$tmp/pins/pins.sha256")" >"$tmp/running/start-evidence.sha256"
     cat >"$tmp/running/observation.txt" <<OBS
 boot_id=11111111-2222-3333-4444-555555555555
 stock_boot_id=66666666-7777-8888-9999-aaaaaaaaaaaa
@@ -327,6 +438,83 @@ OBS
     observation_seal "$tmp/running" >"$tmp/running/observation.sha256"
     printf 'observed-running\n' >"$tmp/running/status"
     measurement_pins "$tmp/pins" "$tmp/running" >/dev/null
+    # Exercise the supervised start transaction's host receipts without
+    # touching hardware. The synthetic witness and transport are fixtures.
+    local fixture_hold fixture_boot
+    printf '[{"device":"Wave7","campaign":"/fixture","issue":"404"}]\n' >"$holds"
+    fixture_hold=$(hold_check "$lease")
+    fixture_boot=$(field "$tmp/running/observation.txt" boot_id)
+    mkdir "$tmp/stock"
+    printf 'boot_id=%s\n' "$(field "$tmp/running/observation.txt" stock_boot_id)" >"$tmp/stock/stock.txt"
+    printf 'stock-snapshot\n' >"$tmp/stock/status"
+    cp -a "$tmp/running" "$tmp/unexposed-receipt"
+    sed -i 's/^phase=running$/phase=unexposed/; /^loaded_module_note_sha256=/d' "$tmp/unexposed-receipt/observation.txt"
+    printf 'observed-unexposed\n' >"$tmp/unexposed-receipt/status"
+    printf 'none\n' >"$tmp/unexposed-receipt/start-evidence.sha256"
+    digest "$tmp/stock/stock.txt" >"$tmp/unexposed-receipt/stock.sha256"
+    printf '%s\n' "$fixture_hold" >"$tmp/unexposed-receipt/hold.json"
+    cp "$lease" "$tmp/unexposed-receipt/lease.txt"
+    observation_seal "$tmp/unexposed-receipt" >"$tmp/unexposed-receipt/observation.sha256"
+    [[ $(verify_unexposed "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/unexposed-receipt") == "$fixture_boot" ]] ||
+        die 'fixture unexposed receipt rejected'
+    reject verify_unexposed "$tmp/pins" "$tmp/stock" changed-hold "$tmp/unexposed-receipt"
+
+    cat >"$tmp/failing-campaign" <<'FIXTURE'
+#!/bin/sh
+[ "$1" = hardware-run ] || exit 99
+cat >/dev/null
+printf 'fixture transport failed\n' >&2
+exit 9
+FIXTURE
+    chmod +x "$tmp/failing-campaign"
+    reject start "$tmp/failing-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" "$tmp/missing-witness" "$tmp/not-started"
+    [[ ! -e "$tmp/not-started" ]] || die 'missing witness attempted exposure'
+    printf 'fixture external power evidence (not physical)\n' >"$tmp/witness"
+    reject start "$tmp/failing-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/unexposed-receipt" "$tmp/witness" "$tmp/failed-start"
+    [[ $(cat "$tmp/failed-start/status") == incomplete && $(cat "$tmp/failed-start/start.rc") == 9 &&
+       $(hold_check "$lease") == "$fixture_hold" ]] || die 'failed start did not retain incomplete evidence and hold'
+    receipt_sealed start_seal "$tmp/failed-start" start.sha256 || die 'failed receipt was not sealed'
+    cmp -s "$tmp/witness" "$tmp/failed-start/power-evidence" || die 'external evidence lost'
+    reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/failed-start"
+
+    cp -a "$tmp/failed-start" "$tmp/start-fixture"
+    cp "$tmp/unexposed-receipt/observation.txt" "$tmp/start-fixture/start.stdout"
+    printf 'ABOUT_TO_MODPROBE wireless_ath12k_coldboot_native\nstart_boot_id=%s\nCOLD_BOOT_START_PASS\n' "$fixture_boot" >>"$tmp/start-fixture/start.stdout"
+    printf '0\n' >"$tmp/start-fixture/start.rc"
+    printf 'started-diagnostic\n' >"$tmp/start-fixture/status"
+    start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+    [[ $(verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture") == "$fixture_boot" ]] ||
+        die 'valid start fixture rejected'
+    reject verify_started "$tmp/pins" "$tmp/stock" changed-hold "$tmp/start-fixture"
+
+    cp "$tmp/start-fixture/start.stdout" "$tmp/start.good"
+    for x in start_boot_id module_sha256; do
+        sed "s/^$x=.*/$x=wrong/" "$tmp/start.good" >"$tmp/start-fixture/start.stdout"
+        start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+        reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
+    done
+    cp "$tmp/start.good" "$tmp/start-fixture/start.stdout"
+    printf '9\n' >"$tmp/start-fixture/start.rc"
+    start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+    reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
+    printf '0\n' >"$tmp/start-fixture/start.rc"
+    : >"$tmp/start-fixture/power-evidence"
+    start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+    reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
+    cp "$tmp/witness" "$tmp/start-fixture/power-evidence"
+    start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+    printf 'tampered\n' >>"$tmp/start-fixture/power-evidence"
+    reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/start-fixture"
+    cp "$tmp/witness" "$tmp/start-fixture/power-evidence"
+    start_seal "$tmp/start-fixture" >"$tmp/start-fixture/start.sha256"
+    digest "$tmp/start-fixture/start.sha256" >"$tmp/running/start-evidence.sha256"
+    observation_seal "$tmp/running" >"$tmp/running/observation.sha256"
+    measurement_pins "$tmp/pins" "$tmp/running" >/dev/null
+    printf 'none\n' >"$tmp/running/start-evidence.sha256"
+    observation_seal "$tmp/running" >"$tmp/running/observation.sha256"
+    reject measurement_pins "$tmp/pins" "$tmp/running"
+    digest "$tmp/start-fixture/start.sha256" >"$tmp/running/start-evidence.sha256"
+    observation_seal "$tmp/running" >"$tmp/running/observation.sha256"
     cp "$tmp/running/observation.txt" "$tmp/observation.good"
     for x in sysfs_policy dt_policy linux_reboot_policy; do
         sed "/^$x=/d" "$tmp/observation.good" >"$tmp/running/observation.txt"
@@ -466,7 +654,7 @@ case "${1:-}" in
         if [[ $6 != none ]]; then
             [[ $(cat "$6/status") == observed-unexposed || $(cat "$6/status") == observed-running ]] ||
                 die 'original diagnostic observation required'
-            [[ $(observation_seal "$6") == "$(cat "$6/observation.sha256")" ]] ||
+            receipt_sealed observation_seal "$6" observation.sha256 ||
                 die 'original diagnostic observation seal mismatch'
             [[ $(digest "$5/stock.txt") == "$(cat "$6/stock.sha256")" ]] ||
                 die 'original stock baseline differs'
@@ -482,6 +670,7 @@ case "${1:-}" in
         ;;
     prepare) shift; prepare "$@" ;;
     observe) shift; observe "$@" ;;
+    start) shift; start "$@" ;;
     hold-check)
         [[ $# == 2 ]] || usage
         hold_check "$2"

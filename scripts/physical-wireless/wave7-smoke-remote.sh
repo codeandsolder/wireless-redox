@@ -697,11 +697,11 @@ coldboot_snapshot() (
     case "$module" in wireless_ath12k_coldboot_native) ;; *) die 'not the separately named cold-boot module' ;; esac
     id=$(boot_id) || return 1
     [ "$id" != "$stock" ] || die 'still running the original stock boot'
-    if [ "$phase" = running ]; then
-        [ "$expected" = "$id" ] || die 'diagnostic boot changed after pre-exposure observation'
-    else
-        [ "$expected" = none ] || die 'unexpected previous diagnostic boot'
-    fi
+    case "$phase" in
+        running) [ "$expected" = "$id" ] || die 'diagnostic boot changed after pre-exposure observation' ;;
+        unexposed) [ "$expected" = none ] || [ "$expected" = "$id" ] || die 'diagnostic boot changed before exposure' ;;
+        *) die 'invalid diagnostic observation phase' ;;
+    esac
     board_identity || return 1
     ram_root || return 1
     coldboot_cmdline /proc/cmdline || die 'not the exact diagnostic RAM boot policy'
@@ -773,6 +773,24 @@ coldboot_snapshot() (
     printf 'COLD_BOOT_OBSERVATION_PASS\n'
 )
 
+# The host operator has admitted the external whole-board power witness
+# and holds the device. Verify the exact unexposed boot again, immediately
+# before the shared image's only permitted insertion. Never retry.
+coldboot_start() (
+    local expected="$2" marker attempt=/tmp/wave7-coldboot-attempt rc=0
+    [ "$expected" != none ] || die 'sealed pre-exposure boot required'
+    coldboot_snapshot unexposed "$@" || return 1
+    [ "$(boot_id)" = "$expected" ] || die 'diagnostic boot changed before start'
+    # shellcheck source=/dev/null
+    . /lib/functions/wave7-native-radio.sh
+    marker=$(image_helper wave7_native_radio_marker) || return 1
+    image_helper wave7_native_radio_start "$marker" /sys /etc "$attempt/modprobe.log" "$attempt/started" || rc=$?
+    if [ -f "$attempt/modprobe.log" ]; then cat "$attempt/modprobe.log" >&2; fi
+    [ "$rc" = 0 ] || die 'diagnostic start failed; retain hold until cold restoration'
+    [ "$(boot_id)" = "$expected" ] || die 'diagnostic boot changed during start'
+    printf 'start_boot_id=%s\nCOLD_BOOT_START_PASS\n' "$expected"
+)
+
 # Reuse the complete diagnostic observation before attesting the original
 # AP owner. Only stable artifact and interface identities enter the
 # before/after comparison; iw traffic counters are not identity fields.
@@ -822,6 +840,11 @@ case "${1:-}" in
         [ "$#" -eq 11 ] || die 'coldboot-observe PHASE STOCK_BOOT EXPECTED_BOOT RELEASE KERNEL_NOTE MODULE MODULE_HASH MODULE_NOTE CONFIG_HASH PAYLOAD_HASH'
         shift
         coldboot_snapshot "$@"
+        ;;
+    coldboot-start)
+        [ "$#" -eq 10 ] || die 'coldboot-start STOCK_BOOT EXPECTED_BOOT RELEASE KERNEL_NOTE MODULE MODULE_HASH MODULE_NOTE CONFIG_HASH PAYLOAD_HASH'
+        shift
+        coldboot_start "$@"
         ;;
     coldboot-ap-identity)
         [ "$#" -eq 11 ] || die 'coldboot-ap-identity requires diagnostic artifact and original AP'
