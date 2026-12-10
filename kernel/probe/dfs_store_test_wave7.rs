@@ -6,7 +6,7 @@ use core::num::NonZeroU64;
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     platform_group::{Binding, NodeId},
-    platform_lifecycle::{Inventory, MAX_DEVICES},
+    platform_lifecycle::{Admission, Inventory, MAX_DEVICES},
     radio_profile::Wave7Rf,
     transport::BootIdentity,
 };
@@ -24,6 +24,9 @@ use super::{
     wave7_services::{DfsHistory, PhysicalRadios, Services},
     wireless_core::Arena,
 };
+
+#[path = "dfs_store_test_wave7_transfer.rs"]
+mod transfer;
 
 struct Fixture {
     services: Arc<Services>,
@@ -66,14 +69,16 @@ fn inventory(bindings: [Option<Binding>; MAX_DEVICES]) -> Result<Inventory> {
 }
 
 #[inline(never)]
-fn persistent_group(services: &Services) -> Result {
+fn persistent_group(services: &Arc<Services>) -> Result {
     let integrated = binding(Wave7Rf::Integrated, NonZeroU64::MIN);
     let external = external(Wave7Rf::External6);
     let original = [Some(integrated), None, Some(external)];
     let inv = inventory(original)?;
     let group = PhysicalRadios::new(services, &inv, original.into_iter().flatten())?;
-    let first = group.radio(&inv, integrated)?;
-    let second = group.radio(&inv, external)?;
+    let admission = Arc::new(Admission::new(), GFP_KERNEL)?;
+    let initial = group.bind(&inv, original.into_iter().flatten(), admission.clone())?;
+    let first = initial[0].as_ref().ok_or(EINVAL)?.radio();
+    let second = initial[2].as_ref().ok_or(EINVAL)?.radio();
     if first == second {
         return Err(EINVAL);
     }
@@ -82,13 +87,23 @@ fn persistent_group(services: &Services) -> Result {
         member.boot.generation = member.boot.generation.saturating_add(1);
     }
     let next_inv = inventory(next)?;
-    if group.radio(&next_inv, next[0].ok_or(EINVAL)?)? != first
-        || group.radio(&next_inv, next[2].ok_or(EINVAL)?)? != second
+    let next_gate = Arc::new(Admission::new(), GFP_KERNEL)?;
+    if group
+        .bind(&next_inv, next.into_iter().flatten(), next_gate.clone())
+        .is_ok()
     {
         return Err(EINVAL);
     }
-    let incomplete = inventory([next[0], None, None])?;
-    if group.radio(&incomplete, next[0].ok_or(EINVAL)?).is_ok() {
+    admission.close();
+    let incomplete = [next[0], None, None];
+    if group
+        .bind(
+            &inventory(incomplete)?,
+            incomplete.into_iter().flatten(),
+            next_gate.clone(),
+        )
+        .is_ok()
+    {
         return Err(EINVAL);
     }
     let mut foreign = next;
@@ -97,19 +112,36 @@ fn persistent_group(services: &Services) -> Result {
         NonZeroU64::MIN.saturating_add(2),
     ));
     if group
-        .radio(&inventory(foreign)?, next[0].ok_or(EINVAL)?)
+        .bind(
+            &inventory(foreign)?,
+            foreign.into_iter().flatten(),
+            next_gate.clone(),
+        )
         .is_ok()
     {
         return Err(EINVAL);
     }
-    let mut wrong = next[2].ok_or(EINVAL)?;
-    wrong.rf = Wave7Rf::External5;
-    if group.radio(&next_inv, wrong).is_ok() {
+    let mut wrong = next;
+    wrong[2].as_mut().ok_or(EINVAL)?.rf = Wave7Rf::External5;
+    if group
+        .bind(&next_inv, wrong.into_iter().flatten(), next_gate.clone())
+        .is_ok()
+    {
         return Err(EINVAL);
     }
-    wrong.rf = Wave7Rf::External6;
-    wrong.node = NodeId(NonZeroU64::MIN);
-    if group.radio(&next_inv, wrong).is_ok() {
+    wrong = next;
+    wrong[2].as_mut().ok_or(EINVAL)?.node = NodeId(NonZeroU64::MIN);
+    if group
+        .bind(&next_inv, wrong.into_iter().flatten(), next_gate.clone())
+        .is_ok()
+    {
+        return Err(EINVAL);
+    }
+    let successor = group.bind(&next_inv, next.into_iter().flatten(), next_gate.clone())?;
+    if successor[0].as_ref().ok_or(EINVAL)?.radio() != first
+        || successor[2].as_ref().ok_or(EINVAL)?.radio() != second
+        || initial[0].as_ref().ok_or(EINVAL)?.returned().is_ok()
+    {
         return Err(EINVAL);
     }
     // Both physical keys are already reserved, even though neither
@@ -119,8 +151,8 @@ fn persistent_group(services: &Services) -> Result {
     {
         return Err(EINVAL);
     }
-    // Dropping the private group releases both exact leases.
-    drop(group);
+    next_gate.close();
+    drop((initial, successor, group));
     Ok(())
 }
 
@@ -130,6 +162,7 @@ pub(super) fn prepare(broker: &Arc<Broker>) -> Result {
     unsafe { FIXTURE.init() };
     let services = Services::new(broker.clone(), factory()?)?;
     persistent_group(&services)?;
+    transfer::prepare(broker)?;
     let preboot = services.preboot(external(Wave7Rf::External6))?;
     let radio = preboot.radio();
     let Preboot::Unqualified(pending) = preboot else {
@@ -278,6 +311,7 @@ pub(super) fn recover(broker: &Arc<Broker>) -> Result {
     if after.status != Status::Ok || after.journal() != saved.journal() {
         return Err(EIO);
     }
+    transfer::recover(broker)?;
     pr_info!("DFS STORE WAVE7 PHYSICAL SWITCH PASS\n");
     pr_info!("DFS STORE WAVE7 PERSISTENT PREBOOT PASS\n");
     pr_info!("DFS STORE WAVE7 LATE JOURNAL RECOVERY PASS\n");
@@ -321,5 +355,6 @@ fn verify_missing(pending: UnqualifiedJournal, radio: NonZeroU64, observed: (u64
 }
 
 pub(super) fn clear() {
+    transfer::clear();
     *FIXTURE.lock() = None;
 }
