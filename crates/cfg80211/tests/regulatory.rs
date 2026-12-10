@@ -1659,7 +1659,7 @@ mod associated_rf {
     struct NoCrypto;
     impl Crypto<()> for NoCrypto {
         type Error = ();
-        fn tag(&mut self, _: BipAlgorithm, _: &(), _: Input<'_>) -> Result<[u8; 16], ()> {
+        fn tag(&mut self, _: BipAlgorithm, (): &(), _: Input<'_>) -> Result<[u8; 16], ()> {
             Err(())
         }
     }
@@ -1789,12 +1789,22 @@ mod associated_rf {
             Some(31_000)
         );
 
+        verify_changed_beacon_retirement(&mut owner, &mut lifetime, network, grants, channel)
+    }
+
+    fn verify_changed_beacon_retirement<P: PolicyProvider>(
+        owner: &mut wireless_cfg80211::regulatory::Owner<'_, P>,
+        lifetime: &mut ClientLifetime,
+        mut network: wireless_cfg80211::regulatory::NetworkGrant,
+        mut grants: [Option<wireless_cfg80211::regulatory::Grant>; 2],
+        channel: Channel,
+    ) -> TestResult {
         let changed_bytes = beacon(BSSID, 10);
         let changed = admit(&changed_bytes)?;
         // An older queued observation cannot replace or retire newer authority.
         let previous = grants;
         check(lifetime.renew(
-            &mut owner,
+            owner,
             &mut network,
             &mut grants,
             Beacon {
@@ -1807,7 +1817,7 @@ mod associated_rf {
         assert_eq!(grants, previous);
         assert_eq!(
             lifetime.renew(
-                &mut owner,
+                owner,
                 &mut network,
                 &mut grants,
                 Beacon {
