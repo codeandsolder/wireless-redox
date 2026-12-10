@@ -39,6 +39,11 @@ use wireless_ath12k::{
 };
 use wireless_mac80211::telemetry::{Clock, Stamp};
 
+#[path = "support/board_raw.rs"]
+mod board_raw;
+
+static IPQ_BOARD: [u8; 0xf800] = board_raw::raw(1, 0x26);
+
 #[path = "support/ce_fixture.rs"]
 mod ce_fixture;
 #[path = "support/cookie_hw.rs"]
@@ -190,14 +195,19 @@ fn firmware() -> Result<Boot<&'static [u8]>, String> {
     check(boot.ready_indication(ORIGIN, indication(MessageId::MEMORY_READY, &[])))?;
     let (ticket, _) = check(boot.prepare_target(&mut scratch))?;
     accept(&mut boot, ticket, GOOD)?;
-    for kind in [BoardKind::Regdb, BoardKind::Binary] {
+    for (kind, bytes) in [
+        (BoardKind::Regdb, &[1, 2, 3][..]),
+        (BoardKind::Binary, &IPQ_BOARD[..]),
+    ] {
         check(boot.start_file(File::Board {
             board_id: 0xff,
             kind,
-            bytes: &[1, 2, 3],
+            bytes,
         }))?;
-        let (ticket, _) = check(boot.prepare_file(&mut scratch))?;
-        accept(&mut boot, ticket, GOOD)?;
+        while boot.file_active() {
+            let (ticket, _) = check(boot.prepare_file(&mut scratch))?;
+            accept(&mut boot, ticket, GOOD)?;
+        }
     }
     let (ticket, _) = check(boot.prepare_image(Image::RemoteprocM3, &mut scratch))?;
     accept(&mut boot, ticket, GOOD)?;
