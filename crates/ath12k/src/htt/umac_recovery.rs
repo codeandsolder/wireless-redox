@@ -254,6 +254,12 @@ const fn stage(mask: u32) -> Option<Stage> {
 }
 
 impl Observation {
+    /// Original coherent allocation and firmware boot that were sampled.
+    #[must_use]
+    pub const fn setup(self) -> Setup {
+        self.setup
+    }
+
     /// Raw target-to-host request mask.
     #[must_use = "preserve all firmware notification bits"]
     pub const fn request(self) -> u32 {
