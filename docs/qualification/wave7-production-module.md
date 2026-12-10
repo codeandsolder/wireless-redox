@@ -372,3 +372,96 @@ The instantiated adapter also compiles. Splitting controller construction
 out of HIF preparation resolved the new 2176-byte frame; the known
 unrelated RX admission frame remains 2208 bytes (#357). This is
 host-regression and instantiated object qualification, not a live RF test.
+
+## 2026-12-10: paired recovery and common module registration
+
+The group recovery cursor now makes both powered DMA halt and final DMA
+fence mandatory **group** operations. Neither can be implemented as a
+sequence of independently acknowledged device shutdowns. The backend
+borrows the original sparse inventory of physical members (including
+their platform, remoteproc, resources and retained HIF) on each attempt.
+Only successful completion of the final whole-group fence permits the
+quiesced witness and subsequent owner drain. A failed operation retains
+the original owners. This supersedes the earlier per-device DMA barrier
+description.
+
+The joined WLFW retirement service provides a typed, original boot/chip
+qualified WLAN OFF acknowledgement through PoweredMember::stop_wlan.
+Unstarted mode is explicitly not evidence that firmware never accessed
+memory. A backend can use an independently qualified physical reset path
+for crashed or partially started firmware, but cannot fabricate OFF.
+The physical #354 backend still needs to implement the paired barriers.
+
+Wave7 and MT7925 use the common kernel/adapter/family.rs Handles,
+Registration and Module owners. Family/notifier registration precedes
+slot publication and physical bus registration; teardown and rollback
+reverse that order. The real MT7925 module and native netdev fixture use
+this implementation, rather than a second registration path.
+
+### Evidence
+
+- d72bac33573598ab0bf040e06d02926ec66d02a1: paired recovery and typed OFF;
+  f26b6bb6c55fea92a275716f1b6e30ebfee6c96f: common family lifecycle.
+- 320 focused host tests passed; ath12k strict all-target/all-feature
+  Clippy passed. ARM64 production objects pass the 2048-byte stack limit
+  (Wave7 1968, MT7925 1920 maximum module frames). The standalone Wave7
+  adapter probe still has the known 2208-byte RX frame; combined below
+  includes the submitted correction.
+- Native Linux 6.18.64 guest: real iw/ip registration, administrative
+  state, rename, delete, event delivery and clean unload passed
+  (NATIVE NETDEV CLIENT PASS). No physical RF test claimed.
+- Separate candidate integration/wave7-native-20261210 at
+  47cb0712aa7c8a13daa22af0823e691b802b33fe combines this checkpoint
+  with exact pending submissions #356 (9532178), #357 (6939366)
+  and #361 (dc17a9b). It reconciles six merge conflicts, the borrowed
+  command interface, AP port/group-key authority, role-neutral terminal
+  receipts, station-role validation and the shared family-handle clone.
+  AP TX rejects a disassociating peer and cannot fall back to cleartext
+  with a live unselected GTK. A regression retains the original packet
+  across preparation, key installation, rejection and keyed completion.
+  107 combined focused tests plus the new GTK regression passed.
+  Both ARM64 adapter probes maximum 2016 bytes; shared ath12k 1952,
+  mac80211 1744 and mt7925 1072 bytes. 4655 measured functions.
+  Candidate preserved for the serial validator, not independently
+  merged to main or submitted as another campaign job.
+
+The qualified #354 paired CE, common UMAC host-source, TCL and RXDMA
+gates are important physical evidence but not a full fence. WBM
+aggregate and MLO ring ownership plus interconnect drain remain open.
+Do not publish a physical module or claim physical quiescence from the
+partial barriers.
+
+## Original boot publication and private rollback (2026-12-10)
+
+The WLFW `BootControl` is now the sole per-member publication owner.
+After HIF runtime becomes available it captures the original acknowledged
+physical profile, clones the original controller without retaining the HIF
+mutex, allocates the real private frontend, reserves its exact Core ID,
+binds its original producers, attaches the Linux projection, and publishes.
+`RuntimeUpper` supplies actual host capabilities and original callback routes;
+it must not allocate another registration. Failure before reservation retains
+private input; failure after reservation retains the original group slot.
+One group `Publications`/`GroupRecovery` pair owns recovery, including partial
+bindings. A successful upper drain is never repeated if a later owner
+retirement fails and is retried.
+
+Shared Core now closes the original frontend even if initialization failed
+before publication. `PrivateClosing` remains invisible, rejects late
+preparation, publication, attachment and terminal userspace admission, and
+requires complete original frontend drainage before cancellation. Use
+`Phase::is_private()` for both private phases. Actual Linux projection
+removal is gated on the same readiness check as logical cancellation.
+
+Checkpoint `2934e915b9ca94082625ee7d134d89f4fe68aeb0`:
+21 hosted production-runtime tests and strict cfg80211 all-target/all-feature
+Clippy passed. Exact native 6.18.64 Wyse-kernel KVM production-core module
+passed actual iw lifecycle, private failure before and after projection,
+retained worker rejection and retirement, and clean unload. x86 core and
+mac80211 frame maxima 1688/1688 B. ARM64 core/Wave7 module/ath12k objects
+1744/1968/1952 B, respectively; MT7925 production module 1920 B. Probe
+modpost reports existing non-allocatable
+.stack_sizes metadata warnings, not unresolved imports or objtool failures.
+The generic Wave7 publication path is compiled but not yet instantiated by
+a concrete production upper; no physical RF acceptance follows from this.
+#354 remains the real physical DMA-fence prerequisite. No competing
+implementation of pending #356/#357/#361 was introduced.

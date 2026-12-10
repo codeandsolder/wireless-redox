@@ -225,6 +225,10 @@ impl PreparedMember {
         self.graph.topology()
     }
 
+    pub(super) fn device(&self) -> &super::streaming::DeviceRef {
+        self.resources.device()
+    }
+
     pub(crate) fn binding(&self) -> Binding {
         Binding {
             node: self.graph.origin(),
@@ -239,13 +243,18 @@ impl PreparedMember {
 /// a second independent inventory. All fallible preparation is before boot.
 pub(crate) struct PendingGroup {
     assembly: Assembly<KBox<PreparedMember>>,
+    peers: Option<peer_group::Group>,
 }
 
 impl PendingGroup {
-    pub(crate) fn new(first: &mut Option<KBox<PreparedMember>>) -> Result<Self> {
+    pub(crate) fn new(
+        first: &mut Option<KBox<PreparedMember>>,
+        peers: Option<peer_group::Group>,
+    ) -> Result<Self> {
         let topology = *first.as_ref().ok_or(EINVAL)?.graph.topology();
         let mut group = Self {
             assembly: Assembly::new(topology),
+            peers,
         };
         group.admit(first)?;
         Ok(group)
@@ -285,7 +294,11 @@ impl PendingGroup {
         for member in plan.members() {
             ordered.push(member, GFP_KERNEL)?;
         }
-        let peers = peer_group::Group::new(&inventory)?;
+        let peers = match pending.peers.as_ref() {
+            Some(peers) if peers.inventory() == inventory => peers.clone(),
+            Some(_) => return Err(EINVAL),
+            None => peer_group::Group::new(&inventory)?,
+        };
         let memory = firmware_memory::Group::new(&inventory)?;
         let wlfw = wlfw_group::Group::new(group_id, &inventory, &ordered, false, &peers)?;
         let (_, members) = pending.assembly.seal().map_err(|_| EINVAL)?;

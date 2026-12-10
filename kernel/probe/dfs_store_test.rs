@@ -3,6 +3,8 @@
 use kernel::prelude::*;
 #[path = "dfs_store_test_clock.rs"]
 mod clock;
+#[path = "dfs_store_test_deferred.rs"]
+mod deferred;
 #[path = "../adapter/dfs_store.rs"]
 mod dfs_store;
 #[path = "dfs_store_test_inventory.rs"]
@@ -21,6 +23,11 @@ module! {
 struct DfsStoreTest {
     _registration: dfs_store::Registration,
 }
+impl Drop for DfsStoreTest {
+    fn drop(&mut self) {
+        deferred::clear();
+    }
+}
 impl kernel::Module for DfsStoreTest {
     fn init(_: &'static ThisModule) -> Result<Self> {
         let registration = dfs_store::Registration::register()?;
@@ -35,6 +42,7 @@ impl kernel::Module for DfsStoreTest {
             );
             return Err(EINVAL);
         }
+        deferred::prepare(&broker)?;
         Ok(Self {
             _registration: registration,
         })
@@ -78,6 +86,7 @@ fn run() -> Result {
     if clock.status != Status::Ok {
         return Err(EIO);
     }
+    deferred::recover(&broker)?;
     recovery_roundtrip(&broker)?;
     reboot::exercise(&broker)?;
     inventory::exercise(&broker)?;
@@ -92,7 +101,7 @@ fn recovery_roundtrip(broker: &kernel::sync::Arc<dfs_store::Broker>) -> Result {
     use wireless_ieee80211::channel::{Band, Channel};
     let key = RadioKey([3; 16]);
     let channel = Channel::from_frequency_khz(Band::Ghz5, 5_260_000).ok_or(EINVAL)?;
-    let (journal, history) = dfs_store::Journal::recover(
+    let dfs_store::Recovery::Ready(journal, history) = dfs_store::Journal::prepare(
         broker.clone(),
         key,
         NonZeroU64::MIN,
@@ -100,7 +109,10 @@ fn recovery_roundtrip(broker: &kernel::sync::Arc<dfs_store::Broker>) -> Result {
         &[channel],
         1_800_000,
         |_| Ok([DfsSlot::empty(); 1]),
-    )?;
+    )?
+    else {
+        return Err(EINVAL);
+    };
     if !matches!(history.dfs()[0].state(), Some((c, DfsState::NonOccupancy { .. })) if c == channel)
     {
         return Err(EINVAL);

@@ -324,6 +324,34 @@ impl Lease {
     }
 }
 
+impl Lease {
+    // Replace the runtime incarnation without releasing the physical key.
+    // The old lease has no journal/snapshots (it is a DeferredJournal).
+    fn reincarnate(&self, radio: NonZeroU64) -> Result<Arc<Self>> {
+        if radio == self.radio {
+            return Err(EINVAL);
+        }
+        let replacement = Arc::new(
+            Self {
+                broker: self.broker.clone(),
+                key: self.key,
+                radio,
+            },
+            GFP_KERNEL,
+        )?;
+        let mut keys = self.broker.keys.lock();
+        if keys.iter().any(|&(_, existing)| existing == radio) {
+            return Err(EBUSY);
+        }
+        let original = keys
+            .iter_mut()
+            .find(|entry| **entry == (self.key, self.radio))
+            .ok_or(EINVAL)?;
+        *original = (self.key, radio);
+        Ok(replacement)
+    }
+}
+
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut keys = self.broker.keys.lock();
@@ -342,15 +370,157 @@ pub(crate) struct Journal {
     installation: InstallationId,
 }
 
+/// Startup outcome: only a recovered journal can acknowledge detector
+/// exposure. A deferred radio holds the same exclusive physical key, but
+/// has no snapshot-writing capability and must not manufacture CAC credit.
+pub(crate) enum Recovery<D> {
+    Ready(Journal, History<D>),
+    Deferred(DeferredJournal, History<D>),
+}
+
+pub(crate) struct DeferredJournal {
+    lease: Arc<Lease>,
+    installation: InstallationId,
+    physical: KVVec<Channel>,
+}
+
+fn validate_inventory(physical: &[Channel], possible_dfs: &[Channel], nop_ms: u64) -> Result {
+    History::<[DfsSlot; 0]>::recovery_capacity(physical, None).map_err(|_| EINVAL)?;
+    if nop_ms < 1_800_000
+        || possible_dfs
+            .iter()
+            .enumerate()
+            .any(|(i, channel)| !physical.contains(channel) || possible_dfs[..i].contains(channel))
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+fn load(lease: &Lease) -> Result<Reply> {
+    let reply = lease.broker.transact(Operation::Load, lease.key, &[])?;
+    if reply.status == Status::Io {
+        return Err(EIO);
+    }
+    Ok(reply)
+}
+
+fn unknown_history<D: AsRef<[DfsSlot]> + AsMut<[DfsSlot]>>(
+    radio: NonZeroU64,
+    now: u64,
+    nop_ms: u64,
+    dfs: D,
+    possible_dfs: &[Channel],
+) -> Result<(InstallationId, History<D>)> {
+    let mut id = [0; 16];
+    // SAFETY: the C RNG API initializes exactly the provided byte array.
+    // An installation identifier is not a cryptographic credential.
+    unsafe { bindings::get_random_bytes(id.as_mut_ptr().cast(), id.len()) };
+    let installation = InstallationId::new(id).ok_or(EIO)?;
+    let history = History::recover_unknown(radio, installation, now, nop_ms, dfs, possible_dfs)
+        .map_err(|_| EINVAL)?;
+    Ok((installation, history))
+}
+
+fn allocate_history<D: AsRef<[DfsSlot]>>(
+    physical: &[Channel],
+    records: Option<&[u8]>,
+    allocate: impl FnOnce(usize) -> Result<D>,
+) -> Result<D> {
+    let capacity = History::<D>::recovery_capacity(physical, records).map_err(|_| EINVAL)?;
+    let dfs = allocate(capacity)?;
+    if dfs.as_ref().len() < capacity {
+        return Err(ENOMEM);
+    }
+    Ok(dfs)
+}
+
+fn restore_known<D: AsRef<[DfsSlot]> + AsMut<[DfsSlot]>>(
+    reply: Reply,
+    radio: NonZeroU64,
+    physical: &[Channel],
+    allocate: impl FnOnce(usize) -> Result<D>,
+) -> Result<(InstallationId, History<D>)> {
+    let dfs = allocate_history(physical, Some(reply.journal()), allocate)?;
+    let now = monotonic_ms();
+    let clock = reply.clock.and_then(|sample| sample.at(now));
+    let installation = journal_installation(reply.journal()).map_err(|_| EIO)?;
+    let history = History::restore(radio, installation, now, clock, dfs, reply.journal())
+        .map_err(|_| EINVAL)?;
+    Ok((installation, history))
+}
+
+fn restore<D: AsRef<[DfsSlot]> + AsMut<[DfsSlot]>>(
+    reply: Reply,
+    radio: NonZeroU64,
+    physical: &[Channel],
+    possible_dfs: &[Channel],
+    nop_ms: u64,
+    allocate: impl FnOnce(usize) -> Result<D>,
+) -> Result<(InstallationId, History<D>)> {
+    match reply.status {
+        Status::Ok => restore_known(reply, radio, physical, allocate),
+        Status::Missing | Status::Invalid => {
+            let dfs = allocate_history(physical, None, allocate)?;
+            unknown_history(radio, monotonic_ms(), nop_ms, dfs, possible_dfs)
+        }
+        Status::Io => Err(EIO),
+    }
+}
+
+impl DeferredJournal {
+    /// Retry after the original authority is closed and drained. A retained
+    /// valid journal replaces the provisional history, requiring a fresh
+    /// never-reused runtime identity. If the store confirms missing/damaged
+    /// history, preserve the original conservative monotonic NOP and ticket
+    /// serial domain instead of restarting them.
+    /// A failed retry returns the original token and history unchanged.
+    /// No deferred checkpoint is written over the retained disk history.
+    pub(crate) fn retry<D>(
+        self,
+        drained: History<D>,
+        radio: NonZeroU64,
+        allocate: impl FnOnce(usize) -> Result<D>,
+    ) -> core::result::Result<(Journal, History<D>), (Error, Self, History<D>)>
+    where
+        D: AsRef<[DfsSlot]> + AsMut<[DfsSlot]>,
+    {
+        if drained.radio() != self.lease.radio || radio == drained.radio() {
+            return Err((EINVAL, self, drained));
+        }
+        let reply = match load(&self.lease) {
+            Ok(reply) => reply,
+            Err(error) => return Err((error, self, drained)),
+        };
+        if matches!(reply.status, Status::Missing | Status::Invalid) {
+            return Ok((
+                Journal {
+                    lease: self.lease,
+                    installation: self.installation,
+                },
+                drained,
+            ));
+        }
+        let result = (|| {
+            let (installation, history) = restore_known(reply, radio, &self.physical, allocate)?;
+            let lease = self.lease.reincarnate(radio)?;
+            Ok((
+                Journal {
+                    lease,
+                    installation,
+                },
+                history,
+            ))
+        })();
+        result.map_err(|error| (error, self, drained))
+    }
+}
+
 impl Journal {
-    /// Restore the journal after the daemon connects. Missing/corrupt state
-    /// conservatively retains possible NOP on every supplied physical DFS
-    /// primary; it is not equivalent to explicit first installation.
-    /// Allocate the union of complete physical inventory and retained
-    /// historical channels after loading, never from the active band alone.
-    /// The caller supplies board-qualified unknown-exposure candidates,
-    /// not arbitrary country hints. Call in process context before RF
-    /// publication, and use the original allocated History in the owner.
+    /// Strict recovery when the durable store is required. Missing/corrupt
+    /// state retains possible NOP, not explicit first-installation credit.
+    /// Allocate the union of complete physical inventory and saved records
+    /// after loading, never from the currently selected band alone.
     pub(crate) fn recover<D: AsRef<[DfsSlot]> + AsMut<[DfsSlot]>>(
         broker: Arc<Broker>,
         key: RadioKey,
@@ -360,48 +530,11 @@ impl Journal {
         nop_ms: u64,
         allocate: impl FnOnce(usize) -> Result<D>,
     ) -> Result<(Self, History<D>)> {
-        if possible_dfs
-            .iter()
-            .enumerate()
-            .any(|(i, channel)| !physical.contains(channel) || possible_dfs[..i].contains(channel))
-        {
-            return Err(EINVAL);
-        }
+        validate_inventory(physical, possible_dfs, nop_ms)?;
         let lease = Lease::reserve(broker, key, radio)?;
-        let reply = lease.broker.transact(Operation::Load, key, &[])?;
-        let records = match reply.status {
-            Status::Ok => Some(reply.journal()),
-            Status::Missing | Status::Invalid => None,
-            Status::Io => return Err(EIO),
-        };
-        let capacity = History::<D>::recovery_capacity(physical, records).map_err(|_| EINVAL)?;
-        let dfs = allocate(capacity)?;
-        if dfs.as_ref().len() < capacity {
-            return Err(ENOMEM);
-        }
-        let now = monotonic_ms();
-        let clock = reply.clock.and_then(|sample| sample.at(now));
-        let (installation, history) = match reply.status {
-            Status::Ok => {
-                let installation = journal_installation(reply.journal()).map_err(|_| EIO)?;
-                let history =
-                    History::restore(radio, installation, now, clock, dfs, reply.journal())
-                        .map_err(|_| EINVAL)?;
-                (installation, history)
-            }
-            Status::Missing | Status::Invalid => {
-                let mut id = [0; 16];
-                // SAFETY: the C RNG API initializes exactly the provided byte
-                // array. An identifier is not a cryptographic credential.
-                unsafe { bindings::get_random_bytes(id.as_mut_ptr().cast(), id.len()) };
-                let installation = InstallationId::new(id).ok_or(EIO)?;
-                let history =
-                    History::recover_unknown(radio, installation, now, nop_ms, dfs, possible_dfs)
-                        .map_err(|_| EINVAL)?;
-                (installation, history)
-            }
-            Status::Io => return Err(EIO),
-        };
+        let reply = load(&lease)?;
+        let (installation, history) =
+            restore(reply, radio, physical, possible_dfs, nop_ms, allocate)?;
         Ok((
             Self {
                 lease,
@@ -409,6 +542,54 @@ impl Journal {
             },
             history,
         ))
+    }
+
+    /// Initial RF publication when the daemon may not yet be connected or
+    /// durable storage is unavailable. Only actual storage unavailability
+    /// admits deferred recovery; malformed caller input or allocation failure
+    /// still fails. Use the returned history in the sole physical RF owner.
+    /// The deferred owner may operate on unaffected channels, but cannot
+    /// acknowledge durable exposure or write a journal until real recovery.
+    pub(crate) fn prepare<D: AsRef<[DfsSlot]> + AsMut<[DfsSlot]>>(
+        broker: Arc<Broker>,
+        key: RadioKey,
+        radio: NonZeroU64,
+        physical: &[Channel],
+        possible_dfs: &[Channel],
+        nop_ms: u64,
+        allocate: impl FnOnce(usize) -> Result<D>,
+    ) -> Result<Recovery<D>> {
+        validate_inventory(physical, possible_dfs, nop_ms)?;
+        let lease = Lease::reserve(broker, key, radio)?;
+        match load(&lease) {
+            Ok(reply) => {
+                let (installation, history) =
+                    restore(reply, radio, physical, possible_dfs, nop_ms, allocate)?;
+                Ok(Recovery::Ready(
+                    Self {
+                        lease,
+                        installation,
+                    },
+                    history,
+                ))
+            }
+            Err(ENODEV | ETIMEDOUT | EIO) => {
+                let dfs = allocate_history(physical, None, allocate)?;
+                let (installation, history) =
+                    unknown_history(radio, monotonic_ms(), nop_ms, dfs, possible_dfs)?;
+                let mut inventory = KVVec::with_capacity(physical.len(), GFP_KERNEL)?;
+                inventory.extend_from_slice(physical, GFP_KERNEL)?;
+                Ok(Recovery::Deferred(
+                    DeferredJournal {
+                        lease,
+                        installation,
+                        physical: inventory,
+                    },
+                    history,
+                ))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Obtain optional clock evidence outside the RF owner lock.

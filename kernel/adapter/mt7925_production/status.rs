@@ -14,7 +14,7 @@ use wireless_cfg80211::{
     dispatch,
     inventory::{ProfileSource, WiphyId},
     regulatory::PolicyProvider,
-    runtime::production::{EventPhase, EventWork, Phase},
+    runtime::production::{EventPhase, EventWork},
 };
 use wireless_mt7925::{session::Epoch, status, txfree};
 
@@ -162,7 +162,7 @@ impl StatusPublisher {
             .core
             .inspect_retained(target.id, |frontend, phase| {
                 let data = target.owner(frontend)?;
-                if phase == Phase::Reserved {
+                if phase.is_private() {
                     return if data.status_empty() {
                         Ok(None)
                     } else {

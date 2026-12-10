@@ -379,9 +379,9 @@ mod bound {
             for (slot, boot) in devices.iter().zip(inventory.boots()) {
                 assert_eq!(slot.as_ref().map(|member| member.boot), *boot);
             }
-            let first = devices[0].as_ref().ok_or("lost first owner")?;
-            let second = devices[2].as_ref().ok_or("lost second owner")?;
-            assert!(Rc::ptr_eq(&first.log, &second.log));
+            let mut members = devices.iter().flatten();
+            let first = members.next().ok_or("lost first owner")?;
+            assert!(members.all(|member| Rc::ptr_eq(&first.log, &member.log)));
             record(&first.log, Event::Physical(action))
         }
 
@@ -637,8 +637,7 @@ mod bound {
             assert_eq!(log.borrow().events, ROLLBACK);
             assert!(check(owner.cancel_unbooted())?);
             assert_eq!(log.borrow().events, ROLLBACK);
-            let mut owner = Some(owner);
-            assert_eq!(Group::restart(&mut owner).err(), Some(Error::NotRetired));
+            assert_eq!(owner.restart().err(), Some(Error::NotRetired));
         }
         Ok(())
     }
@@ -682,12 +681,151 @@ mod bound {
         assert!(devices.is_some());
         assert!(shared.is_some());
         devices.as_mut().ok_or("lost devices")?.swap(0, 2);
-        let mut group = Some(check(Group::new(&inventory, &mut devices, &mut shared))?);
+        let mut group = check(Group::new(&inventory, &mut devices, &mut shared))?;
         assert!(devices.is_none());
         assert!(shared.is_none());
-        assert_eq!(Group::restart(&mut group).err(), Some(Error::NotRetired));
-        assert!(group.is_some());
+        assert_eq!(group.restart().err(), Some(Error::NotRetired));
+        assert!(group.is_private());
         assert_eq!(log.borrow().events.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn readiness_requires_each_original_member_even_with_sparse_slots() -> Result<(), String> {
+        use wireless_ath12k::platform_group::BootProgress;
+        let inventory = check(inventory(A, B))?;
+        let mut progress = BootProgress::new(inventory);
+        check(progress.ready(A))?;
+        check(progress.ready(A))?;
+        assert!(!progress.complete());
+        assert!(progress.ready(OLD).is_err());
+        assert!(!progress.complete());
+        check(progress.ready(B))?;
+        assert!(progress.complete());
+        Ok(())
+    }
+
+    fn wave7_binding_fixture() -> Result<
+        (
+            wireless_ath12k::platform_group::Topology,
+            [wireless_ath12k::platform_group::Binding; 2],
+        ),
+        String,
+    > {
+        use wireless_ath12k::{
+            ce_hw::Chip,
+            platform_group::{Binding, Node, NodeId, Topology},
+            radio_profile::Wave7Rf,
+        };
+        let node_a = NodeId(A.device);
+        let node_b = NodeId(B.device);
+        let topology = check(Topology::new(&[
+            Node {
+                id: node_a,
+                chip: Chip::Ipq5332,
+                next: Some(node_b),
+                previous: Some(node_b),
+                controller: true,
+            },
+            Node {
+                id: node_b,
+                chip: Chip::Qcn6432,
+                next: Some(node_a),
+                previous: Some(node_a),
+                controller: false,
+            },
+        ]))?;
+        let first = Binding {
+            node: node_a,
+            rf: Wave7Rf::Integrated,
+            boot: A,
+            firmware_mlo: None,
+        };
+        let second = Binding {
+            node: node_b,
+            rf: Wave7Rf::External5,
+            boot: B,
+            firmware_mlo: Some(true),
+        };
+        Ok((topology, [first, second]))
+    }
+
+    #[test]
+    fn firmware_restart_preserves_linux_leases_and_rejects_stale_boots() -> Result<(), String> {
+        use wireless_ath12k::{
+            platform_group::{Binding, BindingPhase, Bindings, BootProgress},
+            radio_profile::Wave7Rf,
+        };
+        let (topology, [first, second]) = wave7_binding_fixture()?;
+        let mut leases = Bindings::new(topology);
+        assert!(check(leases.admit(second))?.is_none());
+        let inventory = check(leases.admit(first))?.ok_or("incomplete topology")?;
+        check(leases.running())?;
+
+        let log = Log::default();
+        let mut original = group(inventory, &log)?;
+        check(original.start_once(&Admission::new()))?;
+        leases.close();
+        // Fail the real final physical barrier. No successor exists yet.
+        log.borrow_mut().fail = Some(Event::Physical(GroupShutdown::StopDma));
+        while original.advance().is_ok_and(|step| step.is_some()) {}
+        assert_eq!(
+            original.phase(),
+            Phase::GroupShutdown(GroupShutdown::StopDma)
+        );
+        assert!(original.restart().is_err());
+        assert_eq!(
+            leases.detach(first),
+            Err(wireless_ath12k::platform_group::Error::Closed)
+        );
+        while check(original.advance())?.is_some() {}
+        check(leases.finish(false))?;
+        let (proof, shared) = check(original.restart())?;
+        assert!(Rc::ptr_eq(&shared.log, &log));
+        let mut replacements = [None; MAX_DEVICES];
+        let first_new = Binding {
+            boot: proof.next().boots()[0].ok_or("missing first successor")?,
+            ..first
+        };
+        let second_new = Binding {
+            boot: proof.next().boots()[1].ok_or("missing second successor")?,
+            ..second
+        };
+        replacements[0] = Some(first_new);
+        replacements[1] = Some(second_new);
+        let mut detached = leases.clone();
+        check(detached.detach(second))?;
+        assert!(detached.restart(&proof, &replacements).is_err());
+        let mut wrong = replacements;
+        wrong[1] = Some(Binding {
+            rf: Wave7Rf::External6,
+            ..second_new
+        });
+        assert!(leases.restart(&proof, &wrong).is_err());
+        check(leases.restart(&proof, &replacements))?;
+        assert_eq!(leases.phase(), BindingPhase::Starting);
+        assert!(leases.contains(first) && leases.contains(second));
+        assert!(!leases.contains(first_new) && !leases.contains(second_new));
+        let mut next = BootProgress::new(*proof.next());
+        assert!(!next.contains(A) && !next.contains(B));
+        assert!(next.ready(A).is_err());
+        assert!(next.ready(B).is_err());
+        check(next.ready(first_new.boot))?;
+        assert!(!next.complete());
+        check(next.ready(second_new.boot))?;
+        assert!(next.complete());
+
+        // A previous proof cannot reopen a later retired epoch.
+        check(leases.running())?;
+        leases.close();
+        let mut successor = group(*proof.next(), &Log::default())?;
+        check(successor.start_once(&Admission::new()))?;
+        while check(successor.advance())?.is_some() {}
+        check(leases.finish(false))?;
+        assert!(leases.restart(&proof, &replacements).is_err());
+        check(leases.detach(first))?;
+        check(leases.detach(second))?;
+        assert!(leases.reapable());
         Ok(())
     }
 
@@ -739,7 +877,7 @@ mod bound {
         // Each successful barrier is executed exactly once, even when a
         // later group-wide barrier fails.
         assert_eq!(log.borrow().events, expected);
-        let (restart, shared) = check(Group::restart(&mut Some(group)))?;
+        let (restart, shared) = check(group.restart())?;
         assert_eq!(restart.old(), &inventory);
         assert_eq!(shared.inventory(), &inventory);
         assert!(Rc::ptr_eq(&shared.log, &log));

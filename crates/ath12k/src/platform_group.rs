@@ -6,7 +6,7 @@ use core::num::{NonZeroU8, NonZeroU64};
 
 use crate::{
     ce_hw::Chip,
-    platform_lifecycle::{Inventory, MAX_DEVICES},
+    platform_lifecycle::{Inventory, MAX_DEVICES, Restart},
     qmi_group::Member,
     radio_profile::Wave7Rf,
     transport::BootIdentity,
@@ -322,6 +322,54 @@ impl Plan {
     }
 }
 
+/// Runtime readiness of the exact current physical boot inventory.
+///
+/// A firmware fault during initial startup must not spin through repeated
+/// boots. Only a group whose every original member reached runtime can
+/// automatically restart after a successful physical retirement.
+#[derive(Clone, Debug)]
+pub struct BootProgress {
+    inventory: Inventory,
+    ready: u32,
+}
+
+impl BootProgress {
+    /// Start with no member ready, including on an automatic restart.
+    #[must_use]
+    pub const fn new(inventory: Inventory) -> Self {
+        Self {
+            inventory,
+            ready: 0,
+        }
+    }
+
+    /// Whether this notification belongs to the current epoch.
+    #[must_use]
+    pub fn contains(&self, boot: BootIdentity) -> bool {
+        self.inventory.contains(boot)
+    }
+
+    /// Record actual native runtime publication of one original member.
+    /// Duplicate notifications cannot complete a different member.
+    /// # Errors
+    /// The callback is from another physical group or boot.
+    pub fn ready(&mut self, boot: BootIdentity) -> Result<(), Error> {
+        let index = self.inventory.device_index(boot).ok_or(Error::Foreign)?;
+        self.ready |= 1 << index;
+        Ok(())
+    }
+
+    /// Every populated physical slot actually reached runtime.
+    #[must_use]
+    pub fn complete(&self) -> bool {
+        self.inventory
+            .boots()
+            .iter()
+            .enumerate()
+            .all(|(index, boot)| boot.is_none() || self.ready & (1 << index) != 0)
+    }
+}
+
 /// Linux binding lifetime, independent of the hardware recovery cursor.
 /// The original callback leases survive resource retirement and prevent
 /// replacement of a partly removed group.
@@ -335,7 +383,7 @@ pub enum BindingPhase {
     Running,
     /// Admission closed; original hardware owners still retained.
     Closing,
-    /// Hardware retired; wait for every Linux binding to disappear.
+    /// Hardware retired; exact successor proof or original Linux detach.
     Retired,
     /// A non-fallible removal failed. Never retry using a lost DMA domain.
     Quarantined,
@@ -346,6 +394,7 @@ pub enum BindingPhase {
 pub struct Bindings {
     topology: Topology,
     slots: [Option<Binding>; MAX_DEVICES],
+    current: Option<Inventory>,
     phase: BindingPhase,
 }
 
@@ -356,6 +405,7 @@ impl Bindings {
         Self {
             topology,
             slots: [None; MAX_DEVICES],
+            current: None,
             phase: BindingPhase::Collecting,
         }
     }
@@ -402,6 +452,7 @@ impl Bindings {
         };
         self.slots = next;
         if complete {
+            self.current = inventory;
             self.phase = BindingPhase::Starting;
         }
         Ok(inventory)
@@ -451,6 +502,53 @@ impl Bindings {
             BindingPhase::Retired
         };
         Ok(())
+    }
+
+    /// Reopen the same fully bound Linux topology only after the actual
+    /// complete physical retirement issued this exact successor proof.
+    /// Keep the original callback tokens unchanged; new firmware epochs
+    /// are not new Linux probe leases.
+    ///
+    /// # Errors
+    /// Group not retired, stale/foreign proof or a detached member.
+    pub fn restart(
+        &mut self,
+        proof: &Restart,
+        replacement: &[Option<Binding>; MAX_DEVICES],
+    ) -> Result<(), Error> {
+        if self.phase != BindingPhase::Retired {
+            return Err(Error::Closed);
+        }
+        if self.current.as_ref() != Some(proof.old())
+            || self
+                .slots
+                .iter()
+                .zip(proof.next().boots())
+                .zip(replacement)
+                .any(
+                    |((original, boot), candidate)| match (original, boot, candidate) {
+                        (None, None, None) => false,
+                        (Some(original), Some(boot), Some(candidate)) => {
+                            original.node != candidate.node
+                                || original.rf != candidate.rf
+                                || candidate.boot != *boot
+                                || original.boot.device != boot.device
+                        }
+                        _ => true,
+                    },
+                )
+        {
+            return Err(Error::Foreign);
+        }
+        self.current = Some(*proof.next());
+        self.phase = BindingPhase::Starting;
+        Ok(())
+    }
+
+    /// The original Linux topology remains immutable across firmware boots.
+    #[must_use]
+    pub const fn topology(&self) -> &Topology {
+        &self.topology
     }
 
     /// Consume one exact Linux callback after retirement or terminal quarantine.

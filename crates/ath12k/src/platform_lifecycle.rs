@@ -912,23 +912,16 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
         self.recovery.advance(&mut self.ops)
     }
 
-    /// Consume the retired group and return its shared owner for restart.
-    ///
-    /// The physical device owners have completed resource release and may
-    /// now be dropped. The caller retains the shared owner to preserve
-    /// station and link incarnation numbering across firmware boots.
+    /// Issue the exact successor and borrow the original retired shared
+    /// owner. A caller can retain its peer generation authority without
+    /// moving the entire old recovery graph onto a kernel stack.
     ///
     /// # Errors
     /// Requires complete retirement and a representable successor epoch.
-    /// On failure the original group remains in the input slot.
-    pub fn restart(input: &mut Option<Self>) -> Result<(Restart, G), Error> {
-        let restart = input
-            .as_mut()
-            .ok_or(Error::NotRetired)?
-            .recovery
-            .restart()?;
-        let owner = input.take().ok_or(Error::NotRetired)?;
-        Ok((restart, owner.ops.shared))
+    /// On failure the original group remains unchanged.
+    pub fn restart(&mut self) -> Result<(Restart, &G), Error> {
+        let restart = self.recovery.restart()?;
+        Ok((restart, &self.ops.shared))
     }
 }
 

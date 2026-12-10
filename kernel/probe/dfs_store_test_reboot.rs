@@ -44,7 +44,7 @@ pub(super) const CHANNELS: [Channel; 4] = [
     },
 ];
 
-const fn entry(channel: Channel) -> RadioChannel {
+pub(super) const fn entry(channel: Channel) -> RadioChannel {
     RadioChannel {
         channel,
         max_bw_khz: 20_000,
@@ -63,7 +63,7 @@ static INVENTORY: [RadioChannel; 4] = [
     entry(CHANNELS[2]),
     entry(CHANNELS[3]),
 ];
-static RULES: [Rule; 1] = [Rule {
+pub(super) static RULES: [Rule; 1] = [Rule {
     start_khz: 5_250_000,
     end_khz: 5_330_000,
     max_bw_khz: 80_000,
@@ -80,7 +80,7 @@ static RULES: [Rule; 1] = [Rule {
     wmm: None,
 }];
 
-fn policy() -> Policy<'static> {
+pub(super) fn policy() -> Policy<'static> {
     Policy {
         channels: &INVENTORY,
         kernel: Source::constraints(&RULES),
@@ -95,7 +95,7 @@ fn policy() -> Policy<'static> {
     }
 }
 
-fn request(channel: Channel) -> Result<Request> {
+pub(super) fn request(channel: Channel) -> Result<Request> {
     Ok(Request {
         channel: ChannelDef::new(
             channel,
@@ -296,7 +296,7 @@ pub(super) fn exercise(broker: &Arc<Broker>) -> Result {
 // modeled radar event, deliberately omit any further storage transaction.
 const EXPOSED: u64 = START + 2 * CAC + 30_000;
 
-fn ap_request(channel: Channel) -> Result<Request> {
+pub(super) fn ap_request(channel: Channel) -> Result<Request> {
     Ok(Request {
         operation: Operation::Initiate(PowerClass::Legacy),
         power: Some(PowerEvidence {
