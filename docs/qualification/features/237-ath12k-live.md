@@ -170,3 +170,35 @@ outstanding. The dedicated behavioral regression rejects all three
 foreign origins, then accepts the matching original response and drains
 the original ticket. All eight integration tests and strict Clippy pass.
 The preceding target stack measurement applies to 15fc6a33.
+
+### 2026-12-10: Native HTC/CE query integration
+
+The query slot is preallocated in the original HTC transport and bound at
+WMI READY. RouteInput resolves the original shared link, peer generation and
+VDEV snapshot. The existing peer and ingress locks serialize preparation,
+revalidation, CE publication, and report ingress; no second transport lock
+or independent CE publication path is introduced. Query reservations carry
+the slot serial and are committed before the actual descriptor doorbell.
+Cancellation and credit exhaustion roll back the original reservation.
+The generic raw command and direct published paths cannot bypass ownership.
+
+A report is parsed and stamped on the original ready endpoint before
+deferred dispatch; only the retained report belonging to the stamp can
+be completed. A stamped report wins over the timeout path. Duplicate,
+foreign and stale receipts cannot consume subsequent queries. Report
+consumption does not itself permit reuse: the original response route
+must independently be fenced. The adapter exposes prepare, publish,
+complete, timeout-if-pending and abandon through the existing controller.
+AP removal remains blocked from generic WMI submission pending typed
+AP removal admission and actual qualified firmware timing. Production
+MAC wiring and physical response-route fencing remain integration work.
+
+Validation on Asus, 2026-12-10: 35 distinct focused behavioral tests passed
+(7 wire, 9 integration, 11 peer, 6 VDEV, 2 real CE ownership tests).
+Strict Clippy passed across five test targets. Actual prepared ARM64 kernel
+6.18.64 compiled wireless_ath12k.o and ath12k_adapter_check.o with explicit
+controller codegen probes and stack-size emission. 35 affected driver
+functions max 880 B; 11 affected adapter functions max 1056 B, both below
+2048 B. Aggregate stack gate failed only on known UL OFDMA frames
+(Request::prepare 2272 B, Transaction::arm 3152 B, reserve 2112 B), tracked
+by #405. No physical RF or firmware availability claim.

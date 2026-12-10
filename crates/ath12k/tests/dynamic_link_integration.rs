@@ -5,7 +5,8 @@
 use core::num::NonZeroU64;
 use wireless_ath12k::{
     dynamic_link::{
-        AssociationLink, Countdown, Error, MgmtCountdowns, MldAddress, Query, QuerySlot, Report,
+        AssociationLink, Completed, Countdown, Error, MgmtCountdowns, MldAddress, Query, QuerySlot,
+        Report,
     },
     htt::PeerMap,
     peer::{
@@ -332,6 +333,25 @@ const fn query(route: AssociationLink<'_>) -> Query {
 fn parse_report(bytes: &[u8]) -> Test<Report> {
     check(Report::parse(check(Message::parse(bytes))?))
 }
+fn cohort<'a, 'b>(
+    routes: &'b [AssociationLink<'a>],
+) -> impl Iterator<Item = Result<AssociationLink<'a>, Error>> + 'b
+where
+    'a: 'b,
+{
+    routes.iter().copied().map(Ok)
+}
+
+fn complete_report<'a>(
+    slot: &'a mut QuerySlot,
+    source: Radio,
+    route: AssociationLink<'_>,
+    authority: &Authority,
+    report: Report,
+) -> Result<Completed<'a>, Error> {
+    let stamp = slot.receive_report(source, report)?;
+    slot.complete(stamp, route, authority)
+}
 const REPORT: [u8; 56] = [
     6, 0x80, 4, 0, 20, 0, 0x8a, 4, 0, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 9, 0, 0, 0, 24,
     0, 0x12, 0, 8, 0, 0x8b, 4, 7, 0, 1, 0, 0x3c, 0x14, 0, 0, 8, 0, 0x8b, 4, 7, 1, 0, 0, 0x64, 0x14,
@@ -398,75 +418,68 @@ fn exact_publication_and_drain_lifecycle() -> Test {
         let snapshot = snapshots(lanes);
         let routes = resolve_routes(registry, a, &snapshot, ids)?;
         let q = query(routes[0]);
-        let mut slot = QuerySlot::new(q.binding.vif.radio);
+        let source = q.binding.vif.radio;
+        let mut slot = QuerySlot::new(source);
         let mut out = [0xaa; 20];
         assert_eq!(
-            slot.begin(query(routes[1]), &routes, a, &mut out),
+            slot.begin(query(routes[1]), cohort(&routes), a, &mut out),
             Err(Error::Identity)
         );
-        assert_eq!(slot.begin(q, &[], a, &mut out), Err(Error::Identity));
         assert_eq!(
-            slot.begin(q, &[routes[0], routes[0]], a, &mut out),
+            slot.begin(q, core::iter::empty(), a, &mut out),
+            Err(Error::Identity)
+        );
+        assert_eq!(
+            slot.begin(q, [routes[0], routes[0]].into_iter().map(Ok), a, &mut out),
             Err(Error::Identity)
         );
         assert_eq!(out, [0xaa; 20]);
-        let first = check(slot.begin(q, &routes, a, &mut out))?;
+        let first = check(slot.begin(q, cohort(&routes), a, &mut out))?;
         assert_eq!(first.bytes, 20);
         assert_eq!(first.ticket.query(), q);
         let report = parse_report(&REPORT)?;
         assert!(matches!(
-            slot.complete(lanes[0].target().radio, routes[0], a, report),
+            complete_report(&mut slot, source, routes[0], a, report),
             Err(Error::State)
         ));
         assert_eq!(slot.ingress_fenced(first.ticket), Err(Error::State));
         check(slot.cancel_unpublished(first.ticket))?;
-        let second = check(slot.begin(q, &routes, a, &mut out))?.ticket;
+        let second = check(slot.begin(q, cohort(&routes), a, &mut out))?.ticket;
         assert_ne!(first.ticket, second);
         assert!(matches!(
-            slot.publication(first.ticket, &routes, a),
+            slot.publication(first.ticket, cohort(&routes), a),
             Err(Error::State)
         ));
         assert_eq!(slot.cancel_unpublished(first.ticket), Err(Error::State));
         assert_eq!(slot.abandon(first.ticket), Err(Error::State));
         assert!(matches!(
-            slot.publication(second, &routes[..1], a),
+            slot.publication(second, cohort(&routes[..1]), a),
             Err(Error::Identity)
         ));
         assert!(matches!(
-            slot.publication(second, &[routes[0], routes[0]], a),
+            slot.publication(second, [routes[0], routes[0]].into_iter().map(Ok), a),
             Err(Error::Identity)
         ));
         // A preflight whose staging fails leaves the query prepared.
         {
-            let _uncommitted = check(slot.publication(second, &routes, a))?;
+            let _uncommitted = check(slot.publication(second, cohort(&routes), a))?;
         }
         assert!(matches!(
-            slot.complete(lanes[0].target().radio, routes[0], a, report),
+            complete_report(&mut slot, source, routes[0], a, report),
             Err(Error::State)
         ));
         // Reordering a valid inventory does not change identities.
-        check(slot.publication(second, &[routes[1], routes[0]], a))?.commit();
+        check(slot.publication(second, [routes[1], routes[0]].into_iter().map(Ok), a))?.commit();
         assert_eq!(slot.cancel_unpublished(second), Err(Error::State));
         assert!(matches!(
-            slot.publication(second, &routes, a),
+            slot.publication(second, cohort(&routes), a),
             Err(Error::State)
         ));
         assert!(matches!(
-            slot.complete(lanes[1].target().radio, routes[1], a, report),
+            complete_report(&mut slot, lanes[1].target().radio, routes[1], a, report),
             Err(Error::Identity)
         ));
-        let mut wrong_mld = REPORT;
-        wrong_mld[21] = 99;
-        assert!(matches!(
-            slot.complete(
-                lanes[0].target().radio,
-                routes[0],
-                a,
-                parse_report(&wrong_mld)?
-            ),
-            Err(Error::Identity)
-        ));
-        let completed = check(slot.complete(lanes[0].target().radio, routes[0], a, report))?;
+        let completed = check(complete_report(&mut slot, source, routes[0], a, report))?;
         assert_eq!(completed.ticket(), second);
         assert_eq!(completed.report(), &report);
         assert_eq!(check(completed.observe(routes[0], a))?, report.link(0));
@@ -474,21 +487,24 @@ fn exact_publication_and_drain_lifecycle() -> Test {
         assert_eq!(a.live_mask(), 3);
         assert_eq!(slot.ingress_fenced(first.ticket), Err(Error::State));
         assert!(matches!(
-            slot.complete(lanes[0].target().radio, routes[0], a, report),
+            complete_report(&mut slot, source, routes[0], a, report),
             Err(Error::State)
         ));
-        assert_eq!(slot.begin(q, &routes, a, &mut out), Err(Error::Busy));
+        assert_eq!(
+            slot.begin(q, cohort(&routes), a, &mut out),
+            Err(Error::Busy)
+        );
         check(slot.ingress_fenced(second))?;
-        let third = check(slot.begin(q, &routes, a, &mut out))?.ticket;
+        let third = check(slot.begin(q, cohort(&routes), a, &mut out))?.ticket;
         check(slot.abandon(third))?;
         assert_eq!(slot.cancel_unpublished(third), Err(Error::State));
         assert!(matches!(
-            slot.complete(lanes[0].target().radio, routes[0], a, report),
+            complete_report(&mut slot, source, routes[0], a, report),
             Err(Error::State)
         ));
         assert_eq!(slot.ingress_fenced(second), Err(Error::State));
         check(slot.ingress_fenced(third))?;
-        let fourth = check(slot.begin(q, &routes, a, &mut out))?.ticket;
+        let fourth = check(slot.begin(q, cohort(&routes), a, &mut out))?.ticket;
         check(slot.cancel_unpublished(fourth))?;
         Ok(())
     })
@@ -503,8 +519,8 @@ fn report_requires_original_ingress_radio() -> Test {
         let source = lanes[0].target().radio;
         let mut slot = QuerySlot::new(source);
         let mut out = [0; 20];
-        let ticket = check(slot.begin(q, &routes, a, &mut out))?.ticket;
-        check(slot.publication(ticket, &routes, a))?.commit();
+        let ticket = check(slot.begin(q, cohort(&routes), a, &mut out))?.ticket;
+        check(slot.publication(ticket, cohort(&routes), a))?.commit();
         let report = parse_report(&REPORT)?;
         // Perfectly matching wire report and resolved VDEV, but ingress
         // belongs to another device, PDEV, or a stale boot generation.
@@ -521,11 +537,17 @@ fn report_requires_original_ingress_radio() -> Test {
         };
         for foreign in [lanes[1].target().radio, wrong_pdev, stale_boot] {
             assert!(matches!(
-                slot.complete(foreign, routes[0], a, report),
+                complete_report(&mut slot, foreign, routes[0], a, report),
                 Err(Error::Identity)
             ));
         }
-        let completed = check(slot.complete(source, routes[0], a, report))?;
+        let mut wrong_mld = REPORT;
+        wrong_mld[21] = 99;
+        assert!(matches!(
+            complete_report(&mut slot, source, routes[0], a, parse_report(&wrong_mld)?),
+            Err(Error::Identity)
+        ));
+        let completed = check(complete_report(&mut slot, source, routes[0], a, report))?;
         assert_eq!(completed.ticket(), ticket);
         check(slot.ingress_fenced(ticket))?;
         Ok(())
@@ -559,7 +581,7 @@ fn peer_replacement_rejects_stale_query_and_observation_even_with_same_vdev_and_
         let ticket = {
             let snapshot = snapshots(lanes);
             let routes = resolve_routes(registry, a, &snapshot, ids)?;
-            check(slot.begin(query(routes[0]), &routes, a, &mut out))?.ticket
+            check(slot.begin(query(routes[0]), cohort(&routes), a, &mut out))?.ticket
         };
         let old = ids[1];
         ids[1] = replace_peer(registry, old)?;
@@ -568,12 +590,12 @@ fn peer_replacement_rejects_stale_query_and_observation_even_with_same_vdev_and_
             let snapshot = snapshots(lanes);
             let routes = resolve_routes(registry, a, &snapshot, ids)?;
             assert!(matches!(
-                slot.publication(ticket, &routes, a),
+                slot.publication(ticket, cohort(&routes), a),
                 Err(Error::Identity)
             ));
             check(slot.cancel_unpublished(ticket))?;
-            let next = check(slot.begin(query(routes[0]), &routes, a, &mut out))?.ticket;
-            check(slot.publication(next, &routes, a))?.commit();
+            let next = check(slot.begin(query(routes[0]), cohort(&routes), a, &mut out))?.ticket;
+            check(slot.publication(next, cohort(&routes), a))?.commit();
             next
         };
         // Reuse inventory scratch and change the actual partner after publication.
@@ -581,7 +603,13 @@ fn peer_replacement_rejects_stale_query_and_observation_even_with_same_vdev_and_
         let snapshot = snapshots(lanes);
         let routes = resolve_routes(registry, a, &snapshot, ids)?;
         let report = parse_report(&REPORT)?;
-        let completed = check(slot.complete(lanes[0].target().radio, routes[0], a, report))?;
+        let completed = check(complete_report(
+            &mut slot,
+            lanes[0].target().radio,
+            routes[0],
+            a,
+            report,
+        ))?;
         assert_eq!(check(completed.observe(routes[0], a))?, report.link(0));
         assert_eq!(completed.observe(routes[1], a), Err(Error::Identity));
         check(slot.ingress_fenced(ticket))?;
@@ -598,7 +626,10 @@ fn closed_target_cannot_publish_but_retained_route_can_receive_original_report()
             let snapshot = snapshots(lanes);
             let routes = resolve_routes(registry, a, &snapshot, ids)?;
             let q = query(routes[0]);
-            (q, check(slot.begin(q, &routes, a, &mut out))?.ticket)
+            (
+                q,
+                check(slot.begin(q, cohort(&routes), a, &mut out))?.ticket,
+            )
         };
         let target = lanes[0].target();
         let down = check(lanes[0].prepare(Command::Down(target), &mut [0; 12]))?;
@@ -607,16 +638,19 @@ fn closed_target_cannot_publish_but_retained_route_can_receive_original_report()
             let routes = resolve_routes(registry, a, &snapshot, ids)?;
             assert!(!routes[0].is_live());
             assert!(matches!(
-                slot.publication(ticket, &routes, a),
+                slot.publication(ticket, cohort(&routes), a),
                 Err(Error::Identity)
             ));
             check(slot.cancel_unpublished(ticket))?;
-            assert_eq!(slot.begin(q, &routes, a, &mut out), Err(Error::Identity));
+            assert_eq!(
+                slot.begin(q, cohort(&routes), a, &mut out),
+                Err(Error::Identity)
+            );
             check(lanes[0].cancel(down.ticket))?;
             let snapshot = snapshots(lanes);
             let routes = resolve_routes(registry, a, &snapshot, ids)?;
-            let ticket = check(slot.begin(q, &routes, a, &mut out))?.ticket;
-            check(slot.publication(ticket, &routes, a))?.commit();
+            let ticket = check(slot.begin(q, cohort(&routes), a, &mut out))?.ticket;
+            check(slot.publication(ticket, cohort(&routes), a))?.commit();
             ticket
         };
         publish(&mut lanes[0], Command::Down(target))?;
@@ -627,7 +661,13 @@ fn closed_target_cannot_publish_but_retained_route_can_receive_original_report()
         let mut failure = REPORT;
         failure[8] = 2; // firmware reports VDEV not up
         let r = parse_report(&failure[..28])?;
-        let completed = check(slot.complete(lanes[0].target().radio, routes[0], a, r))?;
+        let completed = check(complete_report(
+            &mut slot,
+            lanes[0].target().radio,
+            routes[0],
+            a,
+            r,
+        ))?;
         assert_eq!(completed.report().status, 2);
         assert_eq!(check(completed.observe(routes[0], a))?, None);
         check(slot.ingress_fenced(ticket))?;
@@ -644,12 +684,17 @@ fn empty_report_is_observation_not_hardware_absence() -> Test {
         let q = query(routes[0]);
         let mut slot = QuerySlot::new(q.binding.vif.radio);
         let mut out = [0; 20];
-        let ticket = check(slot.begin(q, &routes, a, &mut out))?.ticket;
-        check(slot.publication(ticket, &routes, a))?.commit();
+        let ticket = check(slot.begin(q, cohort(&routes), a, &mut out))?.ticket;
+        check(slot.publication(ticket, cohort(&routes), a))?.commit();
         let mut empty = REPORT[..32].to_vec();
         empty[28..32].fill(0);
-        let completed =
-            check(slot.complete(lanes[0].target().radio, routes[0], a, parse_report(&empty)?))?;
+        let completed = check(complete_report(
+            &mut slot,
+            lanes[0].target().radio,
+            routes[0],
+            a,
+            parse_report(&empty)?,
+        ))?;
         assert_eq!(completed.report().status, 0);
         for route in routes {
             assert_eq!(check(completed.observe(route, a))?, None);
@@ -792,6 +837,44 @@ fn zero_countdown_does_not_authorize_resource_retirement() -> Test {
             AssociationLink::resolve(a, notice.id, registry, ids[1], &snapshots[1]),
             Err(Error::Identity)
         ));
+        Ok(())
+    })
+}
+
+#[test]
+fn queued_report_stamp_cannot_consume_a_replacement_query() -> Test {
+    with_fixture(Kind::Station, |registry, a, lanes, ids| {
+        let snapshot = snapshots(lanes);
+        let routes = resolve_routes(registry, a, &snapshot, ids)?;
+        let q = query(routes[0]);
+        let source = lanes[0].target().radio;
+        let mut slot = QuerySlot::new(source);
+        let mut out = [0; 20];
+        let first = check(slot.begin(q, cohort(&routes), a, &mut out))?.ticket;
+        check(slot.publication(first, cohort(&routes), a))?.commit();
+        let report = parse_report(&REPORT)?;
+        let queued = check(slot.receive_report(source, report))?;
+        assert_eq!(queued.ticket(), first);
+        assert_eq!(slot.receive_report(source, report), Err(Error::State));
+        assert!(matches!(
+            slot.complete(queued, routes[1], a),
+            Err(Error::Identity)
+        ));
+        check(slot.abandon(first))?;
+        assert_eq!(
+            slot.begin(q, cohort(&routes), a, &mut out),
+            Err(Error::Busy)
+        );
+        check(slot.ingress_fenced(first))?;
+        let next = check(slot.begin(q, cohort(&routes), a, &mut out))?.ticket;
+        check(slot.publication(next, cohort(&routes), a))?.commit();
+        let current = check(slot.receive_report(source, report))?;
+        assert!(matches!(
+            slot.complete(queued, routes[0], a),
+            Err(Error::State)
+        ));
+        assert_eq!(check(slot.complete(current, routes[0], a))?.ticket(), next);
+        check(slot.ingress_fenced(next))?;
         Ok(())
     })
 }

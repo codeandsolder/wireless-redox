@@ -35,6 +35,9 @@ use super::{
 #[path = "management.rs"]
 pub(crate) mod management;
 
+#[path = "htc/link_query.rs"]
+mod link_query;
+
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a
 /// callback. Callbacks must not acquire the HIF owner, WLFW group mutex,
@@ -84,6 +87,7 @@ pub(crate) enum Fault {
     VdevFailed(vdev::Receipt),
     MonitorControl,
     PeerTimeout(peer::Ticket),
+    LinkQueryAbandoned(wireless_ath12k::dynamic_link::Ticket),
     PeerLost(peer::Unmap),
 }
 
@@ -129,6 +133,7 @@ pub(crate) enum Ticket {
     Key(wmi_key::Ticket),
     Vdev(vdev::Ticket),
     Peer(peer::Ticket),
+    LinkQuery(wireless_ath12k::dynamic_link::Ticket),
 }
 
 /// A unique mapped but unpublished HTC packet, with the original credit
@@ -1623,6 +1628,7 @@ impl<P: Protocol> service::Handler for Controller<P> {
                 let poll = match event {
                     Event::Service { poll_tx_pipe, .. }
                     | Event::Key { poll_tx_pipe, .. }
+                    | Event::LinkQueryReport { poll_tx_pipe, .. }
                     | Event::ManagementRx { poll_tx_pipe, .. }
                     | Event::ManagementTx { poll_tx_pipe, .. }
                     | Event::BeaconStatus { poll_tx_pipe, .. }

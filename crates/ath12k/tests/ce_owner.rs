@@ -3126,6 +3126,9 @@ mod beacon_owner;
 #[path = "support/mgmt_owner.rs"]
 mod mgmt_owner;
 
+#[path = "support/dynamic_link_owner.rs"]
+mod dynamic_link_owner;
+
 #[path = "support/key_owner.rs"]
 mod key_owner;
 

@@ -74,6 +74,35 @@ impl Binding {
     }
 }
 
+/// Original route input resolved under group peer/association serialization.
+///
+/// The snapshot is checked against the local
+/// transport by the publication owner; remote VDEV snapshots remain
+/// serialized by their original transport owners.
+#[derive(Clone, Copy, Debug)]
+pub struct RouteInput<'a> {
+    /// Original shared link incarnation.
+    pub link: Id,
+    /// Original peer registry generation.
+    pub peer: peer::LinkId,
+    /// Exact committed VDEV snapshot.
+    pub vif: &'a vdev::Snapshot,
+}
+
+impl RouteInput<'_> {
+    /// Resolve the route against the current retained owners.
+    ///
+    /// # Errors
+    /// Stale or contradictory link, peer or VDEV identity.
+    pub fn resolve<'a>(
+        &'a self,
+        authority: &'a Authority,
+        peers: &'a peer::Registry<'_>,
+    ) -> Result<AssociationLink<'a>, Error> {
+        AssociationLink::resolve(authority, self.link, peers, self.peer, self.vif)
+    }
+}
+
 /// Checked join of the shared association, committed firmware VDEV and
 /// original peer registry.
 ///
@@ -597,6 +626,25 @@ impl Ticket {
     pub const fn query(self) -> Query {
         self.query
     }
+
+    pub(crate) const fn serial(self) -> NonZeroU64 {
+        self.serial
+    }
+}
+
+/// Original stamped ingress receipt, issued only for a published query.
+/// A queued receipt cannot consume a later operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReportStamp {
+    ticket: Ticket,
+}
+
+impl ReportStamp {
+    /// Exact published query whose result was retained at ingress.
+    #[must_use]
+    pub const fn ticket(self) -> Ticket {
+        self.ticket
+    }
 }
 
 /// Encoded command extent and exact prepublication reservation.
@@ -614,6 +662,7 @@ enum Phase {
     Idle,
     Prepared(Ticket),
     Published(Ticket),
+    Observed(Ticket),
     Draining(Ticket),
 }
 
@@ -648,10 +697,11 @@ impl Publication<'_> {
 /// A host serial is not a firmware correlation field or a physical fence.
 #[derive(Debug)]
 pub struct QuerySlot {
-    radio: Radio,
+    radio: Option<Radio>,
     phase: Phase,
     serial: u64,
     routes: [Option<Route>; LINK_COUNT],
+    report: Option<Report>,
 }
 
 impl QuerySlot {
@@ -659,11 +709,55 @@ impl QuerySlot {
     #[must_use]
     pub const fn new(radio: Radio) -> Self {
         Self {
-            radio,
-            phase: Phase::Idle,
-            serial: 0,
-            routes: [None; LINK_COUNT],
+            radio: Some(radio),
+            ..Self::EMPTY
         }
+    }
+
+    // Virgin in-place transport storage; bind once at WMI READY.
+    pub(crate) const EMPTY: Self = Self {
+        radio: None,
+        phase: Phase::Idle,
+        serial: 0,
+        routes: [None; LINK_COUNT],
+        report: None,
+    };
+
+    pub(crate) const fn bind_radio(&mut self, radio: Radio) {
+        self.radio = Some(radio);
+    }
+
+    pub(crate) fn prepared(&self, ticket: Ticket) -> Result<(), Error> {
+        if self.phase != Phase::Prepared(ticket) {
+            return Err(Error::State);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reserved(&self, serial: NonZeroU64) -> Result<Ticket, Error> {
+        match self.phase {
+            Phase::Prepared(ticket) if ticket.serial == serial => Ok(ticket),
+            _ => Err(Error::State),
+        }
+    }
+
+    // Only the transport's prevalidated CE transaction invokes this.
+    pub(crate) const fn commit_prevalidated(&mut self) {
+        if let Phase::Prepared(ticket) = self.phase {
+            self.phase = Phase::Published(ticket);
+        }
+    }
+
+    pub(crate) fn cancel_prevalidated(&mut self) {
+        self.clear();
+    }
+
+    pub(crate) fn awaiting(&self, ticket: Ticket) -> bool {
+        self.phase == Phase::Published(ticket)
+    }
+
+    pub(crate) fn unresolved(&self, ticket: Ticket) -> bool {
+        self.phase == Phase::Published(ticket) || self.phase == Phase::Observed(ticket)
     }
 
     /// Encode and reserve a new query before publishing it. The owner
@@ -672,56 +766,74 @@ impl QuerySlot {
     ///
     /// # Errors
     /// Busy slot, duplicate or invalid binding, output or serial exhaustion.
-    pub fn begin(
+    pub fn begin<'a>(
         &mut self,
         query: Query,
-        routes: &[AssociationLink<'_>],
+        routes: impl Iterator<Item = Result<AssociationLink<'a>, Error>>,
         authority: &Authority,
         out: &mut [u8],
     ) -> Result<Prepared, Error> {
         if self.phase != Phase::Idle {
             return Err(Error::Busy);
         }
-        let target = routes
-            .iter()
-            .find(|route| route.binding == query.binding)
-            .ok_or(Error::Identity)?;
-        if query.binding.vif.radio != self.radio || !target.live || routes.len() > LINK_COUNT {
+        if Some(query.binding.vif.radio) != self.radio {
             return Err(Error::Identity);
-        }
-        let mut seen = 0u16;
-        for (index, route) in routes.iter().enumerate() {
-            let binding = route.binding;
-            binding.retained(authority)?;
-            let bit = 1u16 << binding.link.number;
-            if binding.link.mld != query.binding.link.mld
-                || route.station != target.station
-                || route.kind != target.kind
-                || seen & bit != 0
-                || routes[..index].iter().any(|other| {
-                    let other_vif = other.binding.vif;
-                    other_vif.radio.boot == binding.vif.radio.boot
-                        && other_vif.vdev == binding.vif.vdev
-                })
-            {
-                return Err(Error::Identity);
-            }
-            seen |= bit;
         }
         let serial = self
             .serial
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or(Error::Exhausted)?;
-        let bytes = query.encode(authority, out)?;
-        self.routes.fill(None);
-        for route in routes {
-            self.routes[usize::from(route.binding.link.number)] = Some(Route::from(*route));
-        }
+        // Idle storage is private scratch until the complete cohort and
+        // encoded command have been validated. Roll back every partial fill.
+        let result = self
+            .capture_routes(query, routes, authority)
+            .and_then(|()| query.encode(authority, out));
+        let bytes = match result {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.clear();
+                return Err(error);
+            }
+        };
         let ticket = Ticket { query, serial };
         self.serial = serial.get();
         self.phase = Phase::Prepared(ticket);
         Ok(Prepared { bytes, ticket })
+    }
+
+    fn capture_routes<'a>(
+        &mut self,
+        query: Query,
+        routes: impl Iterator<Item = Result<AssociationLink<'a>, Error>>,
+        authority: &Authority,
+    ) -> Result<(), Error> {
+        let mut association = None;
+        let mut target_live = false;
+        for route in routes {
+            let route = route?;
+            let binding = route.binding;
+            binding.retained(authority)?;
+            let index = usize::from(binding.link.number);
+            let owner = (route.station, route.kind);
+            if binding.link.mld != query.binding.link.mld
+                || association.is_some_and(|expected| expected != owner)
+                || self.routes[index].is_some()
+                || self.routes.iter().flatten().any(|other| {
+                    other.vif.radio.boot == binding.vif.radio.boot
+                        && other.vif.vdev == binding.vif.vdev
+                })
+            {
+                return Err(Error::Identity);
+            }
+            association = Some(owner);
+            target_live |= binding == query.binding && route.live;
+            self.routes[index] = Some(Route::from(route));
+        }
+        if !target_live {
+            return Err(Error::Identity);
+        }
+        Ok(())
     }
 
     /// Revalidate the original live route at the actual publication boundary.
@@ -733,38 +845,46 @@ impl QuerySlot {
     pub fn publication<'a>(
         &'a mut self,
         ticket: Ticket,
-        routes: &[AssociationLink<'a>],
+        routes: impl Iterator<Item = Result<AssociationLink<'a>, Error>>,
         authority: &'a Authority,
     ) -> Result<Publication<'a>, Error> {
-        if self.phase != Phase::Prepared(ticket) {
-            return Err(Error::State);
-        }
-        if routes.len() != self.routes.iter().flatten().count() {
-            return Err(Error::Identity);
-        }
-        let mut seen = 0u16;
-        let mut target_live = false;
-        for route in routes {
-            let binding = route.binding;
-            binding.retained(authority)?;
-            let bit = 1u16 << binding.link.number;
-            if binding.link.mld != ticket.query.binding.link.mld
-                || seen & bit != 0
-                || self.routes[usize::from(binding.link.number)] != Some(Route::from(*route))
-            {
-                return Err(Error::Identity);
-            }
-            seen |= bit;
-            target_live |= binding == ticket.query.binding && route.live;
-        }
-        if !target_live {
-            return Err(Error::Identity);
-        }
+        self.check_publication(ticket, routes, authority)?;
         Ok(Publication {
             phase: &mut self.phase,
             ticket,
             _owners: PhantomData,
         })
+    }
+
+    pub(crate) fn check_publication<'a>(
+        &self,
+        ticket: Ticket,
+        routes: impl Iterator<Item = Result<AssociationLink<'a>, Error>>,
+        authority: &Authority,
+    ) -> Result<(), Error> {
+        self.prepared(ticket)?;
+        let mut seen = 0u16;
+        let mut count = 0;
+        let mut target_live = false;
+        for route in routes {
+            let route = route?;
+            let binding = route.binding;
+            binding.retained(authority)?;
+            let bit = 1u16 << binding.link.number;
+            if binding.link.mld != ticket.query.binding.link.mld
+                || seen & bit != 0
+                || self.routes[usize::from(binding.link.number)] != Some(Route::from(route))
+            {
+                return Err(Error::Identity);
+            }
+            seen |= bit;
+            count += 1;
+            target_live |= binding == ticket.query.binding && route.live;
+        }
+        if !target_live || count != self.routes.iter().flatten().count() {
+            return Err(Error::Identity);
+        }
+        Ok(())
     }
 
     /// Cancel only a command proved never published to firmware.
@@ -779,33 +899,51 @@ impl QuerySlot {
         Ok(())
     }
 
-    /// Accept only a response from the actual original radio's serialized
-    /// WMI ingress, correlated to the *published* binding, VDEV and MLD.
-    /// The caller obtains the source from ingress, not from the query target.
-    /// Both success and failure require drain before reuse.
+    /// Stamp the report at original serialized WMI ingress, before any
+    /// deferred dispatch can race a later query or a new peer incarnation.
+    /// Both success and failure consume the single published response lane.
     ///
     /// # Errors
-    /// No published request or stale/mismatched response.
-    pub fn complete(
-        &mut self,
-        source: Radio,
-        ingress: AssociationLink<'_>,
-        authority: &Authority,
-        report: Report,
-    ) -> Result<Completed<'_>, Error> {
+    /// Unpublished, duplicate, foreign-radio or mismatched wire response.
+    pub fn receive_report(&mut self, source: Radio, report: Report) -> Result<ReportStamp, Error> {
         let Phase::Published(ticket) = self.phase else {
             return Err(Error::State);
         };
         let query = ticket.query;
-        query.binding.retained(authority)?;
-        if source != self.radio
-            || ingress.binding != query.binding
-            || self.routes[usize::from(query.binding.link.number)] != Some(Route::from(ingress))
+        if Some(source) != self.radio
             || report.vdev != query.binding.vif.vdev
             || report.mld != query.address()
         {
             return Err(Error::Identity);
         }
+        self.report = Some(report);
+        self.phase = Phase::Observed(ticket);
+        Ok(ReportStamp { ticket })
+    }
+
+    /// Join the original ingress receipt to the retained association owner.
+    /// The report bytes remain in this slot, not in deferred packet scratch.
+    ///
+    /// # Errors
+    /// Stale receipt, replaced original peer/VDEV or shared association.
+    pub fn complete(
+        &mut self,
+        stamp: ReportStamp,
+        ingress: AssociationLink<'_>,
+        authority: &Authority,
+    ) -> Result<Completed<'_>, Error> {
+        let ticket = stamp.ticket;
+        if self.phase != Phase::Observed(ticket) {
+            return Err(Error::State);
+        }
+        let query = ticket.query;
+        query.binding.retained(authority)?;
+        if ingress.binding != query.binding
+            || self.routes[usize::from(query.binding.link.number)] != Some(Route::from(ingress))
+        {
+            return Err(Error::Identity);
+        }
+        let report = self.report.take().ok_or(Error::State)?;
         self.phase = Phase::Draining(ticket);
         Ok(Completed {
             ticket,
@@ -820,9 +958,10 @@ impl QuerySlot {
     /// # Errors
     /// Ticket does not identify the original outstanding command.
     pub fn abandon(&mut self, ticket: Ticket) -> Result<(), Error> {
-        if self.phase != Phase::Prepared(ticket) && self.phase != Phase::Published(ticket) {
+        if self.phase != Phase::Prepared(ticket) && !self.unresolved(ticket) {
             return Err(Error::State);
         }
+        self.report = None;
         self.phase = Phase::Draining(ticket);
         Ok(())
     }
@@ -842,6 +981,7 @@ impl QuerySlot {
 
     fn clear(&mut self) {
         self.routes.fill(None);
+        self.report = None;
         self.phase = Phase::Idle;
     }
 }

@@ -750,6 +750,46 @@ mod startup_codegen {
     > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
+    use wireless_ath12k::dynamic_link::{LinkInfo, Query, ReportStamp, RouteInput, Ticket};
+    use wireless_mac80211::link_reconfiguration::Authority;
+
+    #[used]
+    static LINK_QUERY_PREPARE: fn(
+        &Controller,
+        Query,
+        &[RouteInput<'_>],
+        &Authority,
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_link_query;
+    #[used]
+    static LINK_QUERY_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        &[RouteInput<'_>],
+        &Authority,
+    ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_link_query;
+    #[used]
+    static LINK_QUERY_COMPLETE: fn(
+        &Controller,
+        ReportStamp,
+        RouteInput<'_>,
+        &Authority,
+    )
+        -> core::result::Result<Option<LinkInfo>, htc::PrepareError> =
+        |controller, stamp, route, authority| {
+            controller
+                .complete_link_query(stamp, route, authority, |report, _| report.report().link(0))
+        };
+    #[used]
+    static LINK_QUERY_TIMEOUT: fn(
+        &Controller,
+        Ticket,
+    ) -> core::result::Result<bool, htc_ingress::Error> = Controller::link_query_timeout_if_pending;
+    #[used]
+    static LINK_QUERY_ABANDON: fn(
+        &Controller,
+        Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> = Controller::abandon_link_query;
     #[used]
     static BEACON_PREPARE: fn(
         &Controller,

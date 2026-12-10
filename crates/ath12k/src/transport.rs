@@ -8,7 +8,7 @@
 //! returns HTC credits. A new boot identity requires actual device quiescence.
 
 use crate::{
-    dp_lmac,
+    dp_lmac, dynamic_link,
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, key_program, mgmt_tx, peer,
     qmi_wlan::{Configuration, Route, RouteError},
@@ -17,6 +17,8 @@ use crate::{
 };
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_mac80211::rx_security::Keys;
+
+mod link_query;
 
 /// Identity supplied by the owning device lifecycle. Each device identifier
 /// must be unique among live devices; generations must never be reused
@@ -58,6 +60,8 @@ pub enum Error {
     Vdev(vdev::Error),
     /// Peer lifecycle validation failed.
     Peer(peer::Error),
+    /// Dynamic link query ownership or wire validation failed.
+    LinkQuery(dynamic_link::Error),
     /// Spatial-reuse publication or authorization was rejected.
     SpatialReuse(sr_control::Error),
     /// The operation requires the shared group peer registry.
@@ -414,6 +418,8 @@ pub(crate) struct Publication {
     key: Option<wmi_key::Ticket>,
     vdevs: vdev::Publications,
     capture_invalidated: bool,
+    link_query: bool,
+    has_frames: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -423,6 +429,7 @@ enum Purpose {
     Monitor(ControlTicket),
     Scan(ControlTicket),
     Key(NonZeroU64),
+    LinkQuery(NonZeroU64),
     Management(mgmt_tx::Identity),
     Vdev {
         ticket: vdev::Ticket,
@@ -554,6 +561,13 @@ pub enum Inbound<'a> {
         /// Original scan operation and correlated update.
         receipt: scan::Receipt,
         /// Transmit pipe to poll for completion progress.
+        poll_tx_pipe: u8,
+    },
+    /// Stamped query report from the original serialized WMI ingress.
+    LinkQueryReport {
+        /// Exact query whose original report is retained by the transport.
+        stamp: dynamic_link::ReportStamp,
+        /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
     /// Exact firmware key programming response.
@@ -787,6 +801,8 @@ pub struct Transport {
     scan: Option<scan::Lane>,
     key_lane: Option<wmi_key::Lane>,
     key_peer: Option<peer::Resolved>,
+    link_query: dynamic_link::QuerySlot,
+    link_query_armed: Option<(NonZeroU64, u64)>,
 }
 
 /// Preallocated, one-shot storage for one device boot's HTC transport.
@@ -837,6 +853,8 @@ impl TransportSlot {
             scan: None,
             key_lane: None,
             key_peer: None,
+            link_query: dynamic_link::QuerySlot::EMPTY,
+            link_query_armed: None,
             regulatory: regulatory::Owner::new(BootIdentity {
                 device: NonZeroU64::MIN,
                 generation: NonZeroU64::MIN,
@@ -2366,6 +2384,7 @@ impl Transport {
                 }
             }
             Purpose::Key(serial) => self.validate_key(serial, peers, publish).map(Some),
+            Purpose::LinkQuery(serial) => self.validate_link_query(serial, publish).map(|()| None),
             Purpose::Management(identity) if publish => {
                 self.check_management_vif(identity.target).map(|()| None)
             }
@@ -2613,6 +2632,7 @@ impl Transport {
                     || wmi_peer::is_command(id)
                     || wmi_regulatory::is_command(id)
                     || wmi_dfs::is_command(id)
+                    || matches!(id.get(), dynamic_link::QUERY_CMD | dynamic_link::REMOVE_CMD)
                     || sr_control::owns_command(payload)
                     || matches!(
                         id,
@@ -2720,6 +2740,7 @@ impl Transport {
                 Lane::Running,
                 Purpose::Service
                 | Purpose::Key(_)
+                | Purpose::LinkQuery(_)
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
@@ -2812,6 +2833,7 @@ impl Transport {
                 _,
                 Purpose::Service
                 | Purpose::Key(_)
+                | Purpose::LinkQuery(_)
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
@@ -2874,6 +2896,7 @@ impl Transport {
             | Purpose::Monitor(_)
             | Purpose::Scan(_)
             | Purpose::Key(_)
+            | Purpose::LinkQuery(_)
             | Purpose::Management(_)
             | Purpose::Peer(_)
             | Purpose::SpatialReuse { .. } => None,
@@ -2903,6 +2926,9 @@ impl Transport {
             {
                 self.invalidate_capture();
             }
+        }
+        if matches!(reservation.purpose, Purpose::LinkQuery(_)) {
+            self.link_query.cancel_prevalidated();
         }
         self.retire_command(command, retirement);
         let receipt = key.and_then(|ticket| self.retire_key(ticket, retirement));
@@ -2990,6 +3016,18 @@ impl Transport {
             }
             publication.key = Some(ticket);
         }
+        // The authorized query is one CE transaction. A concurrent VDEV
+        // change in the same batch could invalidate its checked route.
+        if publication.link_query {
+            return Err(Error::InvalidReservation);
+        }
+        if matches!(reservation.purpose, Purpose::LinkQuery(_)) {
+            if publication.has_frames {
+                return Err(Error::InvalidReservation);
+            }
+            publication.link_query = true;
+        }
+        publication.has_frames = true;
         if let Purpose::Vdev { ticket, .. } = reservation.purpose {
             self.vdevs
                 .validate_publication(ticket, &mut publication.vdevs)?;
@@ -3010,6 +3048,9 @@ impl Transport {
             state.reserved -= credits;
         }
         self.vdevs.commit_publications(publication.vdevs);
+        if publication.link_query {
+            self.link_query.commit_prevalidated();
+        }
         if publication.capture_invalidated {
             self.invalidate_capture();
         }
@@ -3031,7 +3072,9 @@ impl Transport {
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
-        if reservation.management_identity().is_some() {
+        if reservation.management_identity().is_some()
+            || matches!(reservation.purpose, Purpose::LinkQuery(_))
+        {
             return Err(RetirementError {
                 reason: Error::InvalidReservation,
                 reservation,
@@ -3145,6 +3188,9 @@ impl Transport {
                     wmi::MessageId::SCAN => return self.accept_scan(endpoint, binding, frame),
                     wmi::MessageId::INSTALL_KEY_COMPLETE => {
                         return self.accept_key(endpoint, binding, frame);
+                    }
+                    id if id.get() == dynamic_link::REPORT_EVENT => {
+                        return self.accept_link_query_report(endpoint, binding, frame);
                     }
                     wmi::MessageId::BEACON_TX_STATUS => {
                         return self.accept_beacon_status(endpoint, binding, frame);
@@ -3567,6 +3613,7 @@ impl Transport {
                 self.radio_ready = Some(ready);
                 self.scan = Some(scan::Lane::new(ready.radio()));
                 self.key_lane = Some(wmi_key::Lane::new(ready.radio()));
+                self.link_query.bind_radio(ready.radio());
                 self.lane = Lane::Running;
                 Ok(())
             }

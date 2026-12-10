@@ -126,6 +126,13 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Exact query report stamped at original WMI ingress.
+    LinkQueryReport {
+        /// Original result retained by the transport.
+        stamp: crate::dynamic_link::ReportStamp,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Exact key programming completion.
     Key {
         /// Original key operation and terminal firmware status.
@@ -223,6 +230,13 @@ impl Event {
                 poll_tx_pipe,
             } => Self::Scan {
                 receipt,
+                poll_tx_pipe,
+            },
+            Inbound::LinkQueryReport {
+                stamp,
+                poll_tx_pipe,
+            } => Self::LinkQueryReport {
+                stamp,
                 poll_tx_pipe,
             },
             Inbound::Key {
