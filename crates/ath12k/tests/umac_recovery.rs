@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-use core::num::NonZeroU64;
+use core::num::{NonZeroU32, NonZeroU64};
 use wireless_ath12k::{
     ce_hw::Chip,
     htt::umac_recovery::{
@@ -182,6 +182,10 @@ mod recovery_fixture;
 use recovery::{Pair, PairFailure, PairProgress};
 use recovery_fixture::{Event, Firmware};
 
+fn budget() -> Result<NonZeroU32, String> {
+    NonZeroU32::new(100).ok_or_else(|| "budget".into())
+}
+
 fn pair() -> Result<(Pair, Firmware), String> {
     let hybrid = setup()?;
     let integrated = Setup::new(
@@ -194,13 +198,13 @@ fn pair() -> Result<(Pair, Firmware), String> {
     )
     .map_err(|e| format!("{e:?}"))?;
     Ok((
-        Pair::new(integrated, hybrid).map_err(|e| format!("{e:?}"))?,
+        Pair::new(integrated, hybrid, budget()?).map_err(|e| format!("{e:?}"))?,
         Firmware::new([integrated, hybrid]),
     ))
 }
 
 fn advance(pair: &mut Pair, fw: &mut Firmware) -> Result<PairProgress, String> {
-    pair.advance(fw).map_err(|e| format!("{e:?}"))
+    pair.advance(fw, 0).map_err(|e| format!("{e:?}"))
 }
 
 #[test]
@@ -296,11 +300,11 @@ fn unsolicited_out_of_order_or_mixed_notifications_fault_without_writes() -> Res
         fw.request(0, requests[0]);
         fw.request(1, requests[1]);
         let before = fw.words;
-        assert_eq!(pair.advance(&mut fw), Err(PairFailure::Protocol));
+        assert_eq!(pair.advance(&mut fw, 0), Err(PairFailure::Protocol));
         assert_eq!(fw.events, []);
         assert_eq!(fw.words, before);
         fw.words = [recovery::initial_mailbox(); 2];
-        assert_eq!(pair.advance(&mut fw), Err(PairFailure::Faulted));
+        assert_eq!(pair.advance(&mut fw, 0), Err(PairFailure::Faulted));
         assert_eq!(fw.events, []);
     }
 
@@ -310,7 +314,7 @@ fn unsolicited_out_of_order_or_mixed_notifications_fault_without_writes() -> Res
     fw.events.clear();
     fw.request(0, 1);
     fw.request(1, 2);
-    assert_eq!(pair.advance(&mut fw), Err(PairFailure::Protocol));
+    assert_eq!(pair.advance(&mut fw, 0), Err(PairFailure::Protocol));
     assert_eq!(fw.events, []);
     Ok(())
 }
@@ -336,7 +340,7 @@ fn failed_host_stage_or_uncertain_ack_cannot_restart_or_acknowledge_other_member
             Event::Host(b, Stage::PreReset)
         });
         assert_eq!(
-            pair.advance(&mut fw),
+            pair.advance(&mut fw, 0),
             Err(PairFailure::Backend("injected failure"))
         );
         assert!(!fw.events.contains(&Event::Ack(b, Stage::PreReset)));
@@ -347,7 +351,7 @@ fn failed_host_stage_or_uncertain_ack_cannot_restart_or_acknowledge_other_member
         }
         let count = fw.events.len();
         fw.fail = None;
-        assert_eq!(pair.advance(&mut fw), Err(PairFailure::Faulted));
+        assert_eq!(pair.advance(&mut fw, 0), Err(PairFailure::Faulted));
         assert_eq!(fw.events.len(), count);
     }
     Ok(())
@@ -358,9 +362,154 @@ fn terminal_invalidation_never_publishes_pending_recovery_work() -> Result<(), S
     let (mut pair, mut fw) = pair()?;
     fw.request(0, 16);
     pair.invalidate();
-    assert_eq!(pair.advance(&mut fw), Err(PairFailure::Faulted));
+    assert_eq!(pair.advance(&mut fw, 0), Err(PairFailure::Faulted));
     assert_eq!(fw.words[0][4..8], [16, 0, 0, 0]);
     assert_eq!(fw.events, []);
-    assert!(Pair::new(fw.members[1], fw.members[0]).is_err());
+    assert!(Pair::new(fw.members[1], fw.members[0], budget()?).is_err());
+    Ok(())
+}
+
+#[test]
+fn asynchronous_publication_retains_original_start_and_deadline() -> Result<(), String> {
+    let (mut pair, mut fw) = pair()?;
+    fw.publish_ready = [false, true];
+    fw.request(1, 8);
+    assert_eq!(pair.advance(&mut fw, 10), Ok(PairProgress::Pending));
+    let first = fw.attempts[0];
+    let second = fw.attempts[1];
+    assert_eq!(
+        fw.events,
+        [Event::Consume(fw.members[1]), Event::Start(second)]
+    );
+    let deadline = recovery::Deadline {
+        waiting: recovery::Waiting::Publication,
+        at_ms: 110,
+    };
+    assert_eq!(pair.deadline(), Some(deadline));
+    assert_eq!(pair.advance(&mut fw, 109), Ok(PairProgress::Pending));
+    assert_eq!(fw.attempts, [first, second, first]);
+    assert_eq!(pair.deadline(), Some(deadline));
+    fw.publish_ready[0] = true;
+    assert_eq!(
+        pair.advance(&mut fw, 110),
+        Err(PairFailure::Timeout(deadline))
+    );
+    assert_eq!(fw.attempts, [first, second, first]);
+    assert_eq!(pair.advance(&mut fw, 111), Err(PairFailure::Faulted));
+
+    let (mut pair, mut fw) = self::pair()?;
+    fw.publish_ready = [true, false];
+    fw.request(0, 16);
+    assert_eq!(pair.advance(&mut fw, 10), Ok(PairProgress::Pending));
+    let first = fw.attempts[0];
+    let second = fw.attempts[1];
+    fw.request(0, 1); // First firmware reaches pre-reset before its peer.
+    fw.publish_ready[1] = true;
+    assert_eq!(pair.advance(&mut fw, 20), Ok(PairProgress::Started));
+    assert_eq!(fw.attempts, [first, second, second]);
+    assert_eq!(
+        fw.events,
+        [
+            Event::Consume(fw.members[0]),
+            Event::Start(first),
+            Event::Start(second)
+        ]
+    );
+    assert_eq!(
+        pair.deadline(),
+        Some(recovery::Deadline {
+            waiting: recovery::Waiting::Stage(Stage::PreReset),
+            at_ms: 120
+        })
+    );
+    assert_eq!(pair.advance(&mut fw, 21), Ok(PairProgress::Pending));
+    Ok(())
+}
+
+#[test]
+fn unstable_sample_after_host_completion_never_replays_host_stage() -> Result<(), String> {
+    let (mut pair, mut fw) = pair()?;
+    fw.unstable[1] = true;
+    fw.request(0, 8);
+    assert_eq!(pair.advance(&mut fw, 10), Ok(PairProgress::Pending));
+    assert_eq!(fw.events, []);
+    fw.unstable[1] = false;
+    assert_eq!(pair.advance(&mut fw, 20), Ok(PairProgress::Started));
+    fw.request(0, 1);
+    fw.request(1, 1);
+    fw.unstable_after_host = true;
+    assert_eq!(
+        pair.advance(&mut fw, 30),
+        Ok(PairProgress::StageReady(Stage::PreReset))
+    );
+    let deadline = pair.deadline();
+    assert_eq!(pair.advance(&mut fw, 40), Ok(PairProgress::Pending));
+    assert_eq!(fw.permits.len(), 2);
+    assert_eq!(fw.permits[0].serial(), fw.attempts[0].serial());
+    assert_eq!(fw.permits[1].serial(), fw.attempts[1].serial());
+    assert_eq!(pair.deadline(), deadline);
+    assert_eq!(pair.advance(&mut fw, 50), Ok(PairProgress::Pending));
+    fw.unstable[1] = false;
+    assert_eq!(
+        pair.advance(&mut fw, 60),
+        Ok(PairProgress::Acknowledged(Stage::PreReset))
+    );
+    assert_eq!(fw.permits.len(), 2);
+    assert_eq!(
+        pair.deadline(),
+        Some(recovery::Deadline {
+            waiting: recovery::Waiting::Stage(Stage::PostResetStart),
+            at_ms: 160
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn host_and_firmware_share_original_stage_budget() -> Result<(), String> {
+    let (mut pair, mut fw) = pair()?;
+    fw.request(0, 8);
+    assert_eq!(pair.advance(&mut fw, 10), Ok(PairProgress::Started));
+    fw.request(0, 1);
+    fw.request(1, 1);
+    assert_eq!(
+        pair.advance(&mut fw, 109),
+        Ok(PairProgress::StageReady(Stage::PreReset))
+    );
+    let deadline = recovery::Deadline {
+        waiting: recovery::Waiting::Stage(Stage::PreReset),
+        at_ms: 110,
+    };
+    assert_eq!(pair.deadline(), Some(deadline));
+    assert_eq!(
+        pair.advance(&mut fw, 110),
+        Err(PairFailure::Timeout(deadline))
+    );
+    assert!(fw.permits.is_empty());
+    assert!(fw.events.iter().all(|e| !matches!(e, Event::Ack(..))));
+    Ok(())
+}
+
+#[test]
+fn unstable_idle_observation_is_bounded_and_clock_cannot_regress() -> Result<(), String> {
+    let (mut pair, mut fw) = pair()?;
+    fw.unstable[0] = true;
+    assert_eq!(pair.advance(&mut fw, 50), Ok(PairProgress::Pending));
+    let deadline = recovery::Deadline {
+        waiting: recovery::Waiting::Observation,
+        at_ms: 150,
+    };
+    assert_eq!(pair.deadline(), Some(deadline));
+    assert_eq!(pair.advance(&mut fw, 149), Ok(PairProgress::Pending));
+    assert_eq!(
+        pair.advance(&mut fw, 150),
+        Err(PairFailure::Timeout(deadline))
+    );
+    assert!(fw.events.is_empty());
+    let (mut pair, mut fw) = self::pair()?;
+    assert_eq!(pair.advance(&mut fw, 5), Ok(PairProgress::Pending));
+    fw.request(0, 16);
+    assert_eq!(pair.advance(&mut fw, 4), Err(PairFailure::ClockRegression));
+    assert!(fw.events.is_empty());
     Ok(())
 }

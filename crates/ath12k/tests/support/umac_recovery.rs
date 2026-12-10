@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use wireless_ath12k::htt::umac_recovery::{
-    Acknowledgement, Observation, PairOps, Setup, Stage, Start, State, initial_mailbox,
+    Acknowledgement, Observation, PairOps, Setup, Stage, StagePermit, Start, State, initial_mailbox,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -16,6 +16,11 @@ pub struct Firmware {
     pub members: [Setup; 2],
     pub words: [[u8; 12]; 2],
     pub host_done: [bool; 2],
+    pub publish_ready: [bool; 2],
+    pub unstable: [bool; 2],
+    pub unstable_after_host: bool,
+    pub permits: Vec<StagePermit>,
+    pub attempts: Vec<Start>,
     pub events: Vec<Event>,
     pub fail: Option<Event>,
 }
@@ -26,6 +31,11 @@ impl Firmware {
             members,
             words: [initial_mailbox(); 2],
             host_done: [true; 2],
+            publish_ready: [true; 2],
+            unstable: [false; 2],
+            unstable_after_host: false,
+            permits: Vec::new(),
+            attempts: Vec::new(),
             events: Vec::new(),
             fail: None,
         }
@@ -54,19 +64,23 @@ impl Firmware {
 impl PairOps for Firmware {
     type Error = &'static str;
 
-    fn observe(&mut self, setup: Setup) -> Result<Observation, Self::Error> {
+    fn observe(&mut self, setup: Setup) -> Result<Option<Observation>, Self::Error> {
+        if self.unstable[self.index(setup)?] {
+            return Ok(None);
+        }
         setup
             .observe(
                 setup.boot(),
                 setup.region(),
                 &self.words[self.index(setup)?],
             )
+            .map(Some)
             .map_err(|_| "invalid sample")
     }
 
     fn consume_initiation(&mut self, observation: Observation) -> Result<(), Self::Error> {
         for setup in self.members {
-            if self.observe(setup)? == observation {
+            if self.observe(setup)? == Some(observation) {
                 if !matches!(observation.state(), State::Initiate(_)) {
                     return Err("not an initiation");
                 }
@@ -79,22 +93,36 @@ impl PairOps for Firmware {
         Err("changed initiation")
     }
 
-    fn publish_start(&mut self, start: Start) -> Result<(), Self::Error> {
-        self.index(start.setup())?;
-        self.record(Event::Start(start))
+    fn publish_start(&mut self, start: Start) -> Result<bool, Self::Error> {
+        self.attempts.push(start);
+        if !self.publish_ready[self.index(start.setup())?] {
+            return Ok(false);
+        }
+        self.record(Event::Start(start))?;
+        Ok(true)
     }
 
-    fn host_stage(&mut self, setup: Setup, stage: Stage) -> Result<bool, Self::Error> {
-        self.record(Event::Host(setup, stage))?;
-        Ok(self.host_done[self.index(setup)?])
+    fn host_stage(&mut self, permit: StagePermit) -> Result<bool, Self::Error> {
+        let setup = permit.setup();
+        let index = self.index(setup)?;
+        assert_eq!(permit.peer(), self.members[1 - index]);
+        self.permits.push(permit);
+        self.record(Event::Host(setup, permit.stage()))?;
+        if self.unstable_after_host && index == 1 {
+            self.unstable[1] = true;
+        }
+        Ok(self.host_done[index])
     }
 
     fn acknowledge(&mut self, ack: Acknowledgement) -> Result<(), Self::Error> {
         let setup = ack.setup();
-        let State::Pending(stage) = self.observe(setup)?.state() else {
+        let Some(observation) = self.observe(setup)? else {
+            return Err("unstable ack");
+        };
+        let State::Pending(stage) = observation.state() else {
             return Err("changed stage");
         };
-        if self.observe(setup)?.acknowledgement(setup, stage) != Ok(ack) {
+        if observation.acknowledgement(setup, stage) != Ok(ack) {
             return Err("wrong acknowledgement");
         }
         self.record(Event::Ack(setup, stage))?;

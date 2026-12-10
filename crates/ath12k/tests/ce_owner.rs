@@ -5323,10 +5323,10 @@ fn paired_umac_start_reaches_original_ce_only_once_after_setup() -> Result<(), S
         check(DmaRegion::new(0x1234_9000, 12))?,
         Chip::Ipq5332,
     ))?;
-    let mut pair = check(Pair::new(integrated, hybrid))?;
+    let mut pair = check(Pair::new(integrated, hybrid, core::num::NonZeroU32::MIN))?;
     let mut fw = Firmware::new([integrated, hybrid]);
     fw.request(0, 16);
-    assert_eq!(check(pair.advance(&mut fw))?, PairProgress::Started);
+    assert_eq!(check(pair.advance(&mut fw, 0))?, PairProgress::Started);
     let [RecoveryEvent::Start(foreign), RecoveryEvent::Start(start)] = fw.events[1..3] else {
         return Err("missing paired starts".into());
     };
