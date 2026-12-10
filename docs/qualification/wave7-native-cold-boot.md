@@ -272,3 +272,155 @@ payload), both directions of lease-class rejection, the existing
 Wave7/Wyse owner fixtures and shared actual bidirectional loopback
 lifecycle/security/counter tests. The same shared measurement is used;
 no separate throughput engine or synthetic production boot receipt.
+
+## UART-free network boot and stock fallback investigation
+
+The operator can provide independently witnessed physical cold power
+cycling. UART is not inherently required if the original U-Boot network
+boot and NAND fallback are qualified. No persistent environment change
+or power transition has yet been performed. The exact negative
+missing-file trial must precede any positive diagnostic boot.
+
+### Exact live bootloader and environment
+
+Read-only capture under scheduler lease.5ieoTIoD, stock boot
+b916552d-0815-4b7b-b39b-0a49020f2117:
+
+- Both APPSBL copies (mtd14 and mtd15) SHA256
+  dd53893371e7641296a2dc4868ac32074687d4be614835f08691b8be076cc937.
+- Both bootconfig copies SHA256
+  021ebe92d0e77855b14f11952f3a15e587e66da5e3ba7e41c4b75ba2f1b0024e.
+- mtd13 is 512 KiB, erase size 128 KiB, exact fw_env.config
+  `/dev/mtd13 0x0 0x40000 0x20000 0x2`.
+- Complete raw environment SHA256
+  72d3b3741cfc1b6fa9615f2806840a196acf108046cb202187b68ff862ec9641.
+  First 256 KiB stores little-endian IEEE CRC32 0x9bf91ecd over
+  bytes [4,0x40000); remaining 256 KiB all FF. Zero bad blocks and ECC
+  failures, seven corrected bits. All 22 decoded variables match
+  fw_printenv. This is a **single-copy** environment, not an atomic
+  redundant update.
+- Original bootcmd=bootipq, bootfail=0, ipaddr=192.168.10.10,
+  serverip=192.168.10.1, netmask=255.255.255.0,
+  fdt_high=0x48500000. Preserve all unrelated variables exactly.
+- The coordinator matched live APPSBL to the archived exact image:
+  default env at 0x4a497280 contains bootcmd=bootipq, and the warning
+  path FUN_4a4614ac imports defaults. Recovered command descriptors:
+  setenv 0x4a4a8b00, tftpboot 0x4a4a8ba0, bootm 0x4a4a8678,
+  bootipq 0x4a4a8664. Hush reserved-word table at 0x4a4a3790.
+  FUN_4a4911cc implements netretry=no -> no restart;
+  FUN_4a49115c uses tftptimeout and tftptimeoutcountmax (minimum
+  timeout 1000 ms); FUN_4a457b68 only automatically boots for
+  autostart=yes. Exact-image evidence on Acer:
+  /home/jan/analysis/wave7-uboot-network-20261210.
+  The default recovery path is static evidence, not proof of an
+  atomic write or a successful physical boot following CRC failure.
+
+### Offline and read-only harness
+
+`wave7-bootenv.sh capture` takes the exact current bootloader/env
+identity, checks the live partition layout and NAND health, binds raw
+bytes to the device hash and the complete printed variable set, and
+requires a stable boot and unchanged partition hashes throughout.
+Use a fresh capture under #404 lease before arming:
+
+```sh
+scripts/physical-wireless/wave7-bootenv.sh capture \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/original-env"
+scripts/physical-wireless/wave7-bootenv.sh network-plan \
+    "$OUT/original-env/appsblenv.bin" "$OUT/original-env/fw_printenv.txt" \
+    "$OUT/network-plan"
+```
+
+The plan seals the original raw bytes, exact original and candidate
+variable sets, trial and inverse fw_setenv batch scripts. The network
+plan changes only bootcmd persistently. It conditionally applies
+volatile network settings and a single bounded TFTP attempt, calls
+bootm only on TFTP success, restores the original volatile values
+(including transfer bookkeeping), and reaches bootipq if the setup,
+TFTP, or bootm returns. Direct host link: Asus enp4s0f4u2u4 at
+192.168.76.2/24, Wave7 192.168.76.1. Dedicated TFTP root:
+ /home/jan/firmware/wave7/tftp/coldboot-404; exact requested file
+wave7-native-coldboot-404.itb. No diagnostic file has been staged.
+Do not persist global network settings or save volatile changes.
+Keep explicit Linux-side restoration of bootcmd; do not assume that
+U-Boot modifying its currently executing command or its normal
+bootfail-save path is a verified one-shot mechanism.
+
+Hosted behavior tests cover setup failure, missing file, returning
+bootm, successful transfer, original variable restoration and invalid
+environment CRC/geometry/duplicates, unexpected variables and modified
+plan receipts. The actual Wave7 fw_setenv/printenv binaries were
+tested under lease.RdabPShk using a regular-file copy and explicit
+alternate config and lock (not /dev/mtd13). Both trial and inverse
+scripts matched complete CRC-qualified variable sets. The regular-file
+backend truncates to 256 KiB; the known erased half was appended
+**only to simulated partition fixtures** for the offline parser.
+The actual NAND environment before and after the fixture was byte-
+identical to the original capture. The fixture proves userspace batch
+semantics, not actual NAND write atomicity or U-Boot execution.
+Both leases were released. Detailed binary evidence is in the
+worker build directory bootloader-readonly.
+
+### Physical negative control (pending)
+
+Coordinate exact command-list short-circuit semantics and explicit
+operator handoff with the coordinator. Do not interrupt #354's current
+hardware lease. Once the device is available, take a fresh stock and
+environment snapshot, establish the persistent #404 recovery hold and
+verify the complete trial plan. A root TFTP-only server on the dedicated
+wired address must serve the **empty** root, with no DNS or DHCP
+service and no diagnostic file. Capture actual U-Boot ARP/RRQ and
+missing-file error on the direct interface. Confirm root and packet
+capture readiness before any environment write.
+
+Only under the supervised handoff, apply the exact sealed
+trial.setenv using the actual stock fw_setenv batch tool, capture and
+verify all resulting variables and CRC against the trial plan before
+requesting physical power. No writes by the offline harness. Do not
+power-cycle mid-write. If the readback fails, restore while original
+stock SSH is still available; do not proceed. The original bootcmd
+must be the only persistent delta.
+
+After the independent cold power cycle, require the missing-file
+packet trace, a changed stock boot ID, original stock identity and
+bootfail=0. Capture the full environment again and verify the planned
+trial variable set. Apply the sealed inverse batch script while stock
+is running, capture and verify the original complete variable set:
+
+```sh
+scripts/physical-wireless/wave7-bootenv.sh verify trial \
+    "$AFTER_TRIAL/appsblenv.bin" "$AFTER_TRIAL/fw_printenv.txt" "$OUT/network-plan"
+scripts/physical-wireless/wave7-bootenv.sh verify restored \
+    "$AFTER_RESTORE/appsblenv.bin" "$AFTER_RESTORE/fw_printenv.txt" "$OUT/network-plan"
+```
+
+Stop the temporary server/capture; clear the recovery hold only with
+the actual external power and stock restoration evidence. A boot
+without the observed TFTP request/error does not establish this
+network fallback. If any unexpected env side effects occur, preserve
+the capture and determine their source before proceeding. No native
+DMA is exposed during the negative control.
+
+### Positive diagnostic FIT memory gate
+
+Before serving any exact emitted #272 artifact, independently verify
+the actual FIT, linked flat ARM64 Image, root, DT and config through
+#272's complete verifier; then run:
+
+```sh
+scripts/physical-wireless/wave7-bootenv.sh fit-layout "$RAM_FIT" "$FLAT_RAM_KERNEL"
+```
+
+The layout gate checks exact default FIT kernel/DT references, ARM64
+kernel type and load/entry 0x41000000, ARM64 Image magic and header
+image_size. Both actual flat byte extent and declared in-memory extent
+must end at or below 0x44000000 (48 MiB from load); the complete FIT
+at 0x44000000 must end below 0x48400000 (strictly less than 68 MiB).
+This leaves margin below fdt_high and the observed reserved range.
+Do not move addresses or bypass the gate if the actual diagnostic
+image exceeds the window: qualify a new staging range against exact
+bootloader and physical memory evidence. A missing-file negative
+control has no payload extent and does not qualify positive loading.
+After any native exposure, disable the diagnostic TFTP path before
+independently witnessed whole-board cold restoration. Never warm boot
+from retained DMA ownership.
