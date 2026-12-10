@@ -339,3 +339,22 @@ callback integration and admitted S1G ingress remain #360/#312
 gated; handoff #360 comment 7596568358. The bridge and original
 MCU receive-origin fixture require the #360 associated-action
 and ingress APIs; validate against the exact combined tree.
+
+Final combined runtime c51b732c07feb09fede921b7773cd640d6063267,
+test-only split 99b4993b489e3404f96a79686710aef547d3383e, #360
+5249af059abf0ead5ee9d8ac02749b3759798f75; merge tree
+f48b3fb7727ea6586ce8e42ca93ea7cd2cae4c69. Native compile-only
+HostPacket closure instantiation against the qualified Wyse ABI
+passed Kbuild/modpost; all ABI digests unchanged. Stack maxima
+2040/1256/1688/1416/520 bytes, across 2685 measured functions
+(module/MT7925/mac80211/cfg80211/ieee80211). Final compile-only
+module SHA256 8ee432dea9c6f77949dee811891db105c08c079d1e7f518f022c338df25569fa.
+Existing nonallocatable stack metadata warning only. Strict focused
+two-crate Clippy passed with no lint exceptions. The new tests exercise
+foreign native action receipts and real slot rollback, terminal discard,
+replacement and original-serial retirement. The unified MCU exchange
+fixtures now preserve the actual #360 receive namespace and sequencer;
+legacy responses cannot satisfy unified transactions. Exact source,
+patch, ABI, stack, module digest and hosted logs retained in the
+receipt directory above. This compile-only bridge qualification does
+not substitute for actual station callback and associated RF testing.
