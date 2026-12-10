@@ -19,7 +19,8 @@ use wireless_ath12k::{
     ce_hw::Chip,
     platform_lifecycle::GroupDrained,
     ppe_direct_switch::{
-        self, InitialIndices, Ring, Rings, WlanInitError, WlanPlan, WlanRing, wlan_control,
+        self, InitialIndices, Port, Ring, Rings, WlanInitError, WlanPlan, WlanRing, local_port,
+        wlan_control,
     },
     srng,
     srng_hw::{self, Direction, DmaRegion, Register},
@@ -73,6 +74,14 @@ fn control_error(error: wlan_control::Error<Error>) -> Error {
     }
 }
 
+fn port_error(error: local_port::Error<Error>) -> Error {
+    match error {
+        local_port::Error::Io(error) => error,
+        local_port::Error::State => EBUSY,
+        local_port::Error::Readback => EIO,
+    }
+}
+
 fn rdp(table: &ReadPointers, role: WlanRing) -> Result<DmaRegion> {
     table
         .table
@@ -95,6 +104,7 @@ pub(in super::super) struct Wlan {
     release: Option<Armed>,
     completion: Option<srng::Destination<Destination>>,
     control: Option<wlan_control::Control>,
+    ports: KVVec<local_port::Slot>,
     published: Option<(u32, u32)>,
     completion_fault: bool,
 }
@@ -140,6 +150,10 @@ impl UmacBindings<'_> {
             let _ = read.word(boot, rdp(read, role)?)?;
             let _ = self.mapping.resolve(registers(role)?.control())?;
         }
+        let mut ports = KVVec::with_capacity(ppe_direct_switch::VP_COUNT, GFP_KERNEL)?;
+        for _ in 0..ppe_direct_switch::VP_COUNT {
+            ports.push(local_port::Slot::vacant(), GFP_KERNEL)?;
+        }
         if read.ppe_claimed.swap(true, Ordering::AcqRel) {
             return Err(EBUSY);
         }
@@ -150,6 +164,7 @@ impl UmacBindings<'_> {
             release: Some(release.arm()),
             completion: None,
             control: None,
+            ports,
             published: None,
             completion_fault: false,
         }))
@@ -250,7 +265,11 @@ impl Wlan {
         initial: InitialIndices,
     ) -> Result {
         self.check(mapping)?;
-        if self.control.is_some() || rings.wbm() != self.release_ring || self.completion.is_some() {
+        if self.control.is_some()
+            || rings.wbm() != self.release_ring
+            || self.completion.is_some()
+            || !local_port::empty(&self.ports)
+        {
             return Err(EBUSY);
         }
         let plan = WlanPlan::new(
@@ -398,6 +417,56 @@ impl Wlan {
             .map_err(control_error)
     }
 
+    /// # Safety
+    /// The original external VP has been exclusively allocated, both
+    /// ingress directions are closed and the original table is owned by
+    /// this boot. The caller holds the route serialization boundary.
+    pub(in super::super) unsafe fn install_port(
+        &mut self,
+        mapping: &Mapping,
+        port: Port,
+        word: u32,
+    ) -> Result {
+        self.check(mapping)?;
+        if port.vif().radio.boot != self.boot || self.published.is_none() {
+            return Err(EBUSY);
+        }
+        local_port::install(&mut self.ports, &mut ControlIo(mapping), port, word)
+            .map_err(port_error)
+    }
+
+    /// # Safety
+    /// The route is closed and the value derives from the revalidated
+    /// original live peer/AST mapping under route serialization.
+    pub(in super::super) unsafe fn set_ast(
+        &mut self,
+        mapping: &Mapping,
+        port: Port,
+        value: Option<local_port::AstOverride>,
+    ) -> Result {
+        self.check(mapping)?;
+        if port.vif().radio.boot != self.boot || self.published.is_none() {
+            return Err(EBUSY);
+        }
+        local_port::set_ast(&mut self.ports, &mut ControlIo(mapping), port, value)
+            .map_err(port_error)
+    }
+
+    /// # Safety
+    /// The actual port-specific ingress, DMA and callback fence has
+    /// completed; the external allocation remains retained.
+    pub(in super::super) unsafe fn restore_port(
+        &mut self,
+        mapping: &Mapping,
+        port: Port,
+    ) -> Result {
+        self.check(mapping)?;
+        if port.vif().radio.boot != self.boot {
+            return Err(EINVAL);
+        }
+        local_port::restore(&mut self.ports, &mut ControlIo(mapping), port).map_err(port_error)
+    }
+
     /// Copy and consume the original WBM2SW6 completion, then resolve only
     /// the terminal's identity in this node's dedicated conversion range.
     /// A finite head snapshot bounds nonterminal scanning.
@@ -466,6 +535,8 @@ impl Wlan {
                 let value = read_register(mapping, control)?;
                 write_checked(mapping, control, value & !ENABLE, ENABLE)?;
             }
+            local_port::restore_all(&mut self.ports, &mut ControlIo(mapping))
+                .map_err(port_error)?;
             self.control
                 .as_mut()
                 .ok_or(EINVAL)?

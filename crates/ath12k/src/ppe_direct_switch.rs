@@ -25,10 +25,13 @@ use crate::{
     wmi_peer::Target,
 };
 
+pub mod local_port;
 pub mod wlan_control;
 
 /// QCN6432 local TCL virtual-port table extent.
 pub const VP_COUNT: usize = 32;
+/// External PPE virtual port numbers exclude the physical port namespace.
+pub const FIRST_EXTERNAL_VP: u8 = 64;
 /// QCN6432 AST override search-index register extent.
 pub const SEARCH_COUNT: usize = 8;
 /// Peer PPE direct-switch route command including its WMI header.
@@ -641,7 +644,9 @@ impl Profile {
     /// A selector, flag, VDEV or assigned search index is invalid.
     pub fn word(self, vif: VifTarget, ppe_vp: u8, search: Option<u8>) -> Result<u32, Error> {
         self.validate(vif)?;
-        if self.search != search.is_some() || search.is_some_and(|s| usize::from(s) >= SEARCH_COUNT)
+        if ppe_vp < FIRST_EXTERNAL_VP
+            || self.search != search.is_some()
+            || search.is_some_and(|s| usize::from(s) >= SEARCH_COUNT)
         {
             return Err(Error::Wire);
         }
@@ -1253,6 +1258,17 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             return Err(Error::Identity.into());
         }
         profile.validate(vif)?;
+        // The TCL profile encodes only the firmware-local VDEV number.
+        // Never allow two incarnations (including a draining one) to
+        // share that numeric hardware identity.
+        if self
+            .ports()
+            .iter()
+            .filter_map(|slot| slot.0.as_ref())
+            .any(|entry| entry.port.vif.vdev == vif.vdev)
+        {
+            return Err(Error::Identity.into());
+        }
         let index = self
             .ports()
             .iter()
@@ -1280,11 +1296,12 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         let index = u8::try_from(index).map_err(|_| Error::Full)?;
         let result = self.backend()?.allocate_port(vif);
         let ppe_vp = self.operation(result)?.ok_or(Error::Full)?;
-        if self
-            .ports()
-            .iter()
-            .filter_map(|slot| slot.0.as_ref())
-            .any(|entry| entry.port.ppe_vp == ppe_vp)
+        if ppe_vp < FIRST_EXTERNAL_VP
+            || self
+                .ports()
+                .iter()
+                .filter_map(|slot| slot.0.as_ref())
+                .any(|entry| entry.port.ppe_vp == ppe_vp)
         {
             self.phase = Phase::Faulted;
             return Err(Error::Identity.into());

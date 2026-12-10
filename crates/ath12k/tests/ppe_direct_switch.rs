@@ -812,6 +812,13 @@ fn activate(owner: &mut TestOwner) -> Result<(), OperationError<Fault>> {
     owner.start()
 }
 
+fn vif(index: u8) -> VifTarget {
+    VifTarget {
+        vdev: u32::from(index),
+        ..VIF
+    }
+}
+
 #[test]
 fn allocation_exhaustion_detach_and_stale_vp_reuse() -> Result<(), String> {
     let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
@@ -819,14 +826,14 @@ fn allocation_exhaustion_detach_and_stale_vp_reuse() -> Result<(), String> {
     assert_eq!(trace.borrow().events, [Step::Register, Step::Start(16, 32)]);
     let mut search_ports = Vec::new();
     for index in 0..8 {
-        let port = check(owner.attach(VIF, PROFILE))?;
+        let port = check(owner.attach(vif(index), PROFILE))?;
         assert_eq!(port.index(), index);
         assert_eq!(port.search(), Some(index));
         search_ports.push(port);
     }
     let count = trace.borrow().events.len();
     assert_eq!(
-        owner.attach(VIF, PROFILE),
+        owner.attach(vif(8), PROFILE),
         Err(OperationError::Local(Error::Full))
     );
     assert_eq!(trace.borrow().events.len(), count);
@@ -837,16 +844,16 @@ fn allocation_exhaustion_detach_and_stale_vp_reuse() -> Result<(), String> {
     };
     trace.borrow_mut().shortage = true;
     assert_eq!(
-        owner.attach(VIF, no_search),
+        owner.attach(vif(8), no_search),
         Err(OperationError::Local(Error::Full))
     );
     assert_eq!(owner.phase(), Phase::Running);
     trace.borrow_mut().shortage = false;
     for index in 8..32 {
-        assert_eq!(check(owner.attach(VIF, no_search))?.index(), index);
+        assert_eq!(check(owner.attach(vif(index), no_search))?.index(), index);
     }
     assert_eq!(
-        owner.attach(VIF, no_search),
+        owner.attach(vif(32), no_search),
         Err(OperationError::Local(Error::Full))
     );
     let old = search_ports[3];
@@ -854,14 +861,14 @@ fn allocation_exhaustion_detach_and_stale_vp_reuse() -> Result<(), String> {
     assert!(!owner.available(old));
     assert!(!check(owner.poll_detach(old))?);
     assert_eq!(
-        owner.attach(VIF, PROFILE),
+        owner.attach(vif(32), PROFILE),
         Err(OperationError::Local(Error::Full))
     );
     trace.borrow_mut().drained = true;
     assert!(check(owner.poll_detach(old))?);
     assert_eq!(trace.borrow().events.last(), Some(&Step::Release(old)));
     trace.borrow_mut().next = old.ppe_vp(); // hardware reuses both identities
-    let fresh = check(owner.attach(VIF, PROFILE))?;
+    let fresh = check(owner.attach(old.vif(), PROFILE))?;
     assert_eq!(
         (fresh.index(), fresh.search(), fresh.ppe_vp()),
         (old.index(), old.search(), old.ppe_vp())
@@ -1890,4 +1897,250 @@ fn shared_rx_mapping_must_match_exact_window_and_domain() -> Result<(), String> 
         Err(Error::WrongMapping)
     );
     Ok(())
+}
+
+#[test]
+fn rejects_duplicate_vdev_until_fenced_and_physical_port_reply() -> Result<(), String> {
+    let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+    check(activate(&mut owner))?;
+    let port = check(owner.attach(VIF, PROFILE))?;
+    let replacement = VifTarget {
+        incarnation: NonZeroU64::MAX,
+        ..VIF
+    };
+    let count = trace.borrow().events.len();
+    assert_eq!(
+        owner.attach(replacement, PROFILE),
+        Err(OperationError::Local(Error::Identity))
+    );
+    assert_eq!(trace.borrow().events.len(), count);
+    check(owner.detach(port))?;
+    let count = trace.borrow().events.len();
+    assert_eq!(
+        owner.attach(replacement, PROFILE),
+        Err(OperationError::Local(Error::Identity))
+    );
+    assert_eq!(trace.borrow().events.len(), count);
+    trace.borrow_mut().drained = true;
+    assert!(check(owner.poll_detach(port))?);
+    check(owner.attach(replacement, PROFILE))?;
+    trace.borrow_mut().next = 63;
+    assert_eq!(
+        owner.attach(vif(33), PROFILE),
+        Err(OperationError::Local(Error::Identity))
+    );
+    assert_eq!(owner.phase(), Phase::Faulted);
+    assert_eq!(trace.borrow().events.last(), Some(&Step::Allocate(vif(33))));
+    Ok(())
+}
+
+mod local_registers {
+    use super::*;
+    use std::collections::BTreeMap;
+    use wireless_ath12k::{
+        ppe_direct_switch::{local_port as local, wlan_control::Io},
+        srng_hw::{Register, Space},
+    };
+
+    const VP: u32 = 0xa4_4194;
+    const AST: u32 = 0xa4_4214;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Failure {
+        Before,
+        After,
+        Lost,
+    }
+
+    #[derive(Default)]
+    struct IoFixture {
+        registers: BTreeMap<u32, u32>,
+        accesses: usize,
+        failure: Option<(usize, Failure)>,
+    }
+
+    impl IoFixture {
+        fn seed() -> Self {
+            Self {
+                registers: (0..32)
+                    .map(|i| (VP + 4 * i, 0x8000_0080 + i))
+                    .chain((0..8).map(|i| (AST + 4 * i, 0xa000_0100 + i)))
+                    .collect(),
+                ..Self::default()
+            }
+        }
+
+        const fn fail(&mut self, step: usize, failure: Failure) {
+            self.accesses = 0;
+            self.failure = Some((step, failure));
+        }
+
+        fn next(&mut self) -> Option<Failure> {
+            let at = self.accesses;
+            self.accesses += 1;
+            if self.failure.is_some_and(|(step, _)| step == at) {
+                self.failure.take().map(|(_, failure)| failure)
+            } else {
+                None
+            }
+        }
+    }
+
+    impl Io for IoFixture {
+        type Error = Failure;
+
+        fn read(&mut self, register: Register) -> Result<u32, Failure> {
+            assert_eq!(register.space, Space::Device);
+            if let Some(failure) = self.next() {
+                return Err(failure);
+            }
+            self.registers
+                .get(&register.offset)
+                .copied()
+                .ok_or(Failure::Before)
+        }
+
+        fn write(&mut self, register: Register, value: u32) -> Result<(), Failure> {
+            assert_eq!(register.space, Space::Device);
+            let failure = self.next();
+            if failure == Some(Failure::Before) {
+                return Err(Failure::Before);
+            }
+            if failure != Some(Failure::Lost) {
+                *self
+                    .registers
+                    .get_mut(&register.offset)
+                    .ok_or(Failure::Before)? = value;
+            }
+            if failure == Some(Failure::After) {
+                Err(Failure::After)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn slots() -> Vec<local::Slot> {
+        (0..VP_COUNT).map(|_| local::Slot::vacant()).collect()
+    }
+
+    #[test]
+    fn exact_slot_fields_ast_and_fenced_restore() -> Result<(), String> {
+        let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+        check(activate(&mut owner))?;
+        let first = check(owner.attach(VIF, PROFILE))?;
+        let second = check(owner.attach(vif(22), PROFILE))?;
+        let mut io = IoFixture::seed();
+        let original = io.registers.clone();
+        let mut slots = slots();
+        let first_word = check(PROFILE.word(first.vif(), first.ppe_vp(), first.search()))?;
+        let second_word = check(PROFILE.word(second.vif(), second.ppe_vp(), second.search()))?;
+        let invalid = first_word ^ 1;
+        assert_eq!(
+            local::install(&mut slots, &mut io, first, invalid),
+            Err(local::Error::State)
+        );
+        assert_eq!(io.accesses, 0);
+        check(local::install(&mut slots, &mut io, first, first_word))?;
+        check(local::install(&mut slots, &mut io, second, second_word))?;
+        assert_eq!(io.registers[&VP], 0x8000_0000 | first_word);
+        assert_eq!(io.registers[&(VP + 4)], 0x8000_0000 | second_word);
+        assert_eq!(io.registers[&AST], 0xa000_0000);
+        let ast = check(local::AstOverride::new(0xabcd, 13))?;
+        assert_eq!(local::AstOverride::new(0, 16), Err(Error::Wire));
+        check(local::set_ast(&mut slots, &mut io, first, Some(ast)))?;
+        assert_eq!(io.registers[&AST], 0xa0d0_abcd);
+        assert_eq!(io.registers[&(AST + 4)], 0xa000_0000);
+        check(local::set_ast(&mut slots, &mut io, first, None))?;
+        assert_eq!(io.registers[&AST], 0xa000_0000);
+
+        // Only the exact original fenced incarnation can restore its slot.
+        check(local::restore(&mut slots, &mut io, first))?;
+        check(owner.detach(first))?;
+        trace.borrow_mut().drained = true;
+        assert!(check(owner.poll_detach(first))?);
+        trace.borrow_mut().next = first.ppe_vp();
+        let fresh = check(owner.attach(first.vif(), PROFILE))?;
+        check(local::install(&mut slots, &mut io, fresh, first_word))?;
+        let accesses = io.accesses;
+        assert_eq!(
+            local::restore(&mut slots, &mut io, first),
+            Err(local::Error::State)
+        );
+        assert_eq!(
+            local::set_ast(&mut slots, &mut io, first, Some(ast)),
+            Err(local::Error::State)
+        );
+        assert_eq!(io.accesses, accesses);
+        check(local::restore_all(&mut slots, &mut io))?;
+        assert!(local::empty(&slots));
+        assert_eq!(io.registers, original);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_register_programming_retains_exact_restore_obligation() -> Result<(), String> {
+        let (mut owner, _) = fixture(NonZeroU64::MIN)?;
+        check(activate(&mut owner))?;
+        let port = check(owner.attach(VIF, PROFILE))?;
+        let word = check(PROFILE.word(port.vif(), port.ppe_vp(), port.search()))?;
+        for step in 0..8 {
+            for failure in [Failure::Before, Failure::After, Failure::Lost] {
+                let mut io = IoFixture::seed();
+                let original = io.registers.clone();
+                let mut slots = slots();
+                io.fail(step, failure);
+                assert!(local::install(&mut slots, &mut io, port, word).is_err());
+                check(local::restore_all(&mut slots, &mut io))?;
+                assert!(local::empty(&slots));
+                assert_eq!(io.registers, original);
+            }
+        }
+        for step in 0..6 {
+            for failure in [Failure::Before, Failure::After, Failure::Lost] {
+                let mut io = IoFixture::seed();
+                let original = io.registers.clone();
+                let mut slots = slots();
+                check(local::install(&mut slots, &mut io, port, word))?;
+                io.fail(step, failure);
+                assert!(local::restore(&mut slots, &mut io, port).is_err());
+                assert!(!local::empty(&slots));
+                // No other owner is permitted to reuse this slot.
+                assert_eq!(
+                    local::install(&mut slots, &mut io, port, word),
+                    Err(local::Error::State)
+                );
+                check(local::restore_all(&mut slots, &mut io))?;
+                assert!(local::empty(&slots));
+                assert_eq!(io.registers, original);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_ast_update_blocks_further_programming_until_restore() -> Result<(), String> {
+        let (mut owner, _) = fixture(NonZeroU64::MIN)?;
+        check(activate(&mut owner))?;
+        let port = check(owner.attach(VIF, PROFILE))?;
+        let word = check(PROFILE.word(port.vif(), port.ppe_vp(), port.search()))?;
+        let ast = check(local::AstOverride::new(0x4567, 12))?;
+        for step in 0..4 {
+            for failure in [Failure::Before, Failure::After, Failure::Lost] {
+                let mut io = IoFixture::seed();
+                let original = io.registers.clone();
+                let mut slots = slots();
+                check(local::install(&mut slots, &mut io, port, word))?;
+                io.fail(step, failure);
+                assert!(local::set_ast(&mut slots, &mut io, port, Some(ast)).is_err());
+                assert_eq!(
+                    local::set_ast(&mut slots, &mut io, port, None),
+                    Err(local::Error::State)
+                );
+                check(local::restore_all(&mut slots, &mut io))?;
+                assert_eq!(io.registers, original);
+            }
+        }
+        Ok(())
+    }
 }

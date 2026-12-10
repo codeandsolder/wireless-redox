@@ -18,7 +18,10 @@ use kernel::{
 };
 use wireless_ath12k::{
     platform_lifecycle::GroupDrained,
-    ppe_direct_switch::{InitialIndices, RefillEntry, Ring, Rings, TxBinding, wlan_control::Halt},
+    ppe_direct_switch::{
+        InitialIndices, Port, RefillEntry, Ring, Rings, TxBinding, local_port::AstOverride,
+        wlan_control::Halt,
+    },
     srng_hw::DmaRegion,
     transport::BootIdentity,
     wbm,
@@ -598,6 +601,54 @@ impl GroupLease {
             }
             _ => Err(EIO),
         }
+    }
+
+    /// # Safety
+    /// The caller exclusively owns the original external VP, with both
+    /// ingress directions closed and the original route lock held.
+    pub(in super::super) unsafe fn install_port(
+        &mut self,
+        mapping: &ce::Mapping,
+        port: Port,
+        word: u32,
+    ) -> Result {
+        if !self.running || self.faulted {
+            return Err(EBUSY);
+        }
+        let wlan = self.wlan_rings.as_deref_mut().ok_or(EINVAL)?;
+        // SAFETY: the caller retains both original ownership boundaries.
+        unsafe { wlan.install_port(mapping, port, word) }.inspect_err(|_| self.faulted = true)
+    }
+
+    /// # Safety
+    /// Route admission is closed and the exact live peer's AST metadata
+    /// is revalidated under the original route lock.
+    pub(in super::super) unsafe fn set_ast(
+        &mut self,
+        mapping: &ce::Mapping,
+        port: Port,
+        value: Option<AstOverride>,
+    ) -> Result {
+        if !self.running || self.faulted {
+            return Err(EBUSY);
+        }
+        let wlan = self.wlan_rings.as_deref_mut().ok_or(EINVAL)?;
+        // SAFETY: the caller holds the original route exclusion.
+        unsafe { wlan.set_ast(mapping, port, value) }.inspect_err(|_| self.faulted = true)
+    }
+
+    /// # Safety
+    /// The exact route's real hardware/callback fence has completed.
+    /// The external VP cannot be returned until this restore succeeds.
+    pub(in super::super) unsafe fn restore_port(
+        &mut self,
+        mapping: &ce::Mapping,
+        port: Port,
+    ) -> Result {
+        self.issued()?;
+        let wlan = self.wlan_rings.as_deref_mut().ok_or(EINVAL)?;
+        // SAFETY: the caller retains the original fenced VP allocation.
+        unsafe { wlan.restore_port(mapping, port) }.inspect_err(|_| self.faulted = true)
     }
 
     /// Close host admission and attempt both independent local producer
