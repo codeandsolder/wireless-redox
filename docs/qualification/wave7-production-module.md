@@ -835,3 +835,61 @@ overlaps. Worker checkpoint succeeded. This supersedes the earlier
 scope blocker. The remaining substantive dependency is #354's actual
 physical quiescence proof; do not instantiate a pretend backend or
 claim that the composite is a loadable module. No physical lease used.
+
+## Retained powered-stop composition and restart intent (2026-12-10, 11:32 CET)
+
+Worker commits 3ae979a6 and 9bb5fbd9 consolidate restart permission
+in the exact BootProgress epoch. A terminal original fault revokes
+permission even while private successor resources are acquired; stale
+faults cannot change it, and late readiness cannot upgrade a startup
+failure. The final successor commit rechecks original intent, queue
+and drained admission together. A completed runtime fault that closes
+admission during the final startup handoff keeps its recovery intent;
+actual device/backend startup errors remain terminal. Two new behavior
+tests cover revocation and incomplete-startup/late-readiness rejection.
+
+Combined bc1498eded75f6a16314d1f65dbd59e00451c72b merges #354's
+unified per-chip peer admission and parser observer through 46b10856,
+retaining the compact borrowed validation from the preceding turn.
+Combined-only 5eb2e8a0 and ce86747e introduce the actual native
+wave7_pre_off adapter:
+
+* PoweredMember::split borrows the original joined service/HIF/resources
+  independently of the mutable platform backend. Pair validates the
+  exact two-member inventory and common root, in physical chip order.
+* PoweredStops is retained before any physical write. It transfers both
+  original HIF source plans once, retaining a transferred first plan on
+  second-member failure. The original paired service identities persist
+  across every retry. Remoteproc epoch checks bracket blocking QMI
+  exchanges without holding the transition locks while awaiting firmware.
+* Both TQM prefetch gates are sampled before either write; attempted
+  writes are retained and require actual readback rather than blind
+  repetition. RXDMA/REO then TQM use the unified source-first peer session.
+  Exact OFF receipts are retained separately. Host-accessible gates are
+  independently observed before/after each OFF; RXDMA is not inferred.
+* The same cursor drives the existing paired CE, host-source, TCL,
+  RXDMA0 and WBM MLO admission stages, rechecking original held peer
+  gates between stages. No restore path or fabricated DMA fence.
+* WLFW OFF requires drained group admission, not merely a closed gate.
+
+Final focused hosted qualification 66/66 tests in seven suites;
+strict ath12k all-target/all-feature Clippy passed. Production OpenWrt
+ARM64 composite passed 2855 measured frames, maximum 2032 bytes.
+PoweredStops::halt 304 bytes, largest new prepare_family 1824 bytes.
+323 target kernel imports resolve uniquely, with only __this_module
+remaining. Four pinned target inputs unchanged. First platform-worker
+adapter check 1719 frames max 2016 bytes; final adapter rebuild logs
+are retained separately. All build output from this worker uses the
+existing sccache and pinned toolchain.
+
+Evidence: powered-stops-hosted.log, powered-stops-clippy.log,
+arm64-powered-final.log, arm64-powered-final-stack.log,
+arm64-restart-final-probe.log, arm64-restart-final-probe-stack.log,
+pre-off-imports.txt. New adapter scope registered to #355.
+Handoff to #354: issue comment 7582966513. #354's mode 19 and mode 20
+stock hardware receipts qualify peer closure and separate parser flush,
+but aggregate UMAC idle still reads 0x14 and fabric isolation remains
+unproven. The actual native powered-stop path is code-generated,
+not yet exercised on physical hardware. Final concrete Platform/module
+entry still requires #354's independent physical fence. No hardware
+lease used by #355 this turn.
