@@ -1383,11 +1383,18 @@ fn edma_registration_and_poll_reject_foreign_or_wide_group_before_hardware_acces
 }
 
 fn confirm_group(owner: &mut TestOwner, boots: &[BootIdentity]) -> Result<(), Error> {
+    group_release(boots, |proof| owner.confirm_group_drained(proof))
+}
+
+fn group_release(
+    boots: &[BootIdentity],
+    release: impl FnMut(&wireless_ath12k::platform_lifecycle::GroupDrained<'_>) -> Result<(), Error>,
+) -> Result<(), Error> {
     use wireless_ath12k::platform_lifecycle::{
         DevicesDrained, GroupDrained, Ops, Quiesced, Recovery, Shutdown,
     };
-    struct Ack<'a>(&'a mut TestOwner);
-    impl Ops for Ack<'_> {
+    struct Ack<F>(F);
+    impl<F: FnMut(&GroupDrained<'_>) -> Result<(), Error>> Ops for Ack<F> {
         type Error = Error;
         fn shutdown(&mut self, _: BootIdentity, _: Shutdown) -> Result<(), Error> {
             Ok(())
@@ -1400,18 +1407,53 @@ fn confirm_group(owner: &mut TestOwner, boots: &[BootIdentity]) -> Result<(), Er
         }
         fn release(&mut self, boot: BootIdentity, proof: &GroupDrained<'_>) -> Result<(), Error> {
             if boot == BOOT {
-                self.0.confirm_group_drained(proof)?;
+                (self.0)(proof)?;
             }
             Ok(())
         }
     }
     let inventory = quiescence::inventory(boots).map_err(|_| Error::Identity)?;
     let mut recovery = Recovery::new(&inventory);
+    let mut ack = Ack(release);
     while recovery
-        .advance(&mut Ack(owner))
+        .advance(&mut ack)
         .map_err(|failure| failure.reason)?
         .is_some()
     {}
+    Ok(())
+}
+
+#[test]
+fn returned_pool_cannot_reenter_a_retired_group() -> Result<(), String> {
+    // Includes a pool which was allocated but never exposed to hardware.
+    let (owner, _) = fixture(NonZeroU64::MIN)?;
+    let retired = check(Owner::retire(&mut Some(owner)))?;
+    let mut tx = Some(retired.tx);
+    let mut backend = Some(retired.backend);
+    let mut ports = Some(retired.ports);
+    let expected = binding()?;
+    let wrong = TxBinding {
+        layout: check(Layout::new(8, NonZeroU16::MIN, NonZeroU16::MIN))?,
+        index: 0,
+    };
+    check(group_release(&[BOOT, PARTNER], |proof| {
+        let tx = tx.as_mut().ok_or(Error::Missing)?;
+        assert_eq!(
+            tx.retire_returned(OLD, expected, proof),
+            Err(cookie_pool::Error::WrongBoot)
+        );
+        assert_eq!(
+            tx.retire_returned(BOOT, wrong, proof),
+            Err(cookie_pool::Error::WrongPool)
+        );
+        tx.retire_returned(BOOT, expected, proof)
+            .map_err(|_| Error::Identity)
+    }))?;
+    assert_eq!(
+        Owner::new(BOOT, NonZeroU64::MIN, &mut backend, &mut tx, &mut ports).err(),
+        Some(Error::Storage)
+    );
+    assert!(backend.is_some() && tx.is_some() && ports.is_some());
     Ok(())
 }
 

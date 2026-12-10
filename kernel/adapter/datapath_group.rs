@@ -8,6 +8,7 @@
 
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
+    cookie_hw::PpeReservation,
     peer,
     platform_lifecycle::{Admission, DevicesDrained, GroupDrained, Inventory, MAX_DEVICES},
     runtime_start, rx_route,
@@ -17,7 +18,7 @@ use wireless_ath12k::{
 use super::{
     completions::Routing,
     datapath::{OriginOwners, Pools},
-    peer_group, spt,
+    packets, peer_group, spt,
 };
 
 pub(super) struct Group {
@@ -25,6 +26,7 @@ pub(super) struct Group {
     admission: Arc<Admission>,
     peers: peer_group::Group,
     inputs: [Option<spt::Input>; MAX_DEVICES],
+    ppe: [Option<PpeReservation>; MAX_DEVICES],
     cookies: Option<KBox<spt::ArmedGroup>>,
     ready: [Option<peer::Member>; MAX_DEVICES],
     installed: bool,
@@ -55,6 +57,7 @@ impl Group {
                 admission,
                 peers: peers.clone(),
                 inputs: core::array::from_fn(|_| None),
+                ppe: [None; MAX_DEVICES],
                 cookies: None,
                 ready: [None; MAX_DEVICES],
                 installed: false,
@@ -87,6 +90,46 @@ impl Group {
         self.inventory.device_index(boot).ok_or(EINVAL)
     }
 
+    /// Admit a qualified EDMA node's dedicated TX range before any
+    /// member starts cookie initialization. Never renumber a live group.
+    pub(super) fn reserve_ppe(&mut self, reservation: PpeReservation) -> Result {
+        let index = usize::from(self.index(reservation.boot)?);
+        if !self.admission.is_open()
+            || self.inputs.iter().any(Option::is_some)
+            || self.cookies.is_some()
+            || self.ppe[index].is_some()
+        {
+            return Err(EBUSY);
+        }
+        self.ppe[index] = Some(reservation);
+        Ok(())
+    }
+
+    /// Move the single original PPE pool to its direct-switch owner.
+    /// The owner must participate in group recovery before SPT release.
+    pub(super) fn take_ppe_tx<T>(&mut self, boot: BootIdentity) -> Result<packets::PpeTx<T>> {
+        if !self.installed || !self.admission.is_open() {
+            return Err(EBUSY);
+        }
+        self.cookies.as_deref_mut().ok_or(EINVAL)?.take_ppe_tx(boot)
+    }
+
+    /// Join a retired direct-switch pool before releasing the group's SPT.
+    pub(super) fn return_ppe_tx<T>(
+        &mut self,
+        boot: BootIdentity,
+        returned: &mut Option<packets::PpeTx<T>>,
+        proof: &GroupDrained<'_>,
+    ) -> Result {
+        if self.admission.is_open() {
+            return Err(EBUSY);
+        }
+        self.cookies
+            .as_deref_mut()
+            .ok_or(EINVAL)?
+            .return_ppe_tx(boot, returned, proof)
+    }
+
     /// The last initialized radio publishes the complete group. All earlier
     /// members return to their worker without blocking on its completion.
     #[inline(never)]
@@ -109,10 +152,17 @@ impl Group {
         for input in self.inputs.iter().flatten() {
             ordered.push(input, GFP_KERNEL)?;
         }
+        let mut ppe = KVec::with_capacity(MAX_DEVICES, GFP_KERNEL)?;
+        for reservation in self.ppe.iter().flatten() {
+            ppe.push(*reservation, GFP_KERNEL)?;
+        }
         // All mappings are retained before any PPT word can become visible.
         let output = KBox::new_uninit(GFP_KERNEL)?;
         self.cookies = Some(
-            output.write(spt::PreparedGroup::allocate(&self.inventory, ordered.as_slice())?.arm()),
+            output.write(
+                spt::PreparedGroup::allocate(&self.inventory, ordered.as_slice(), ppe.as_slice())?
+                    .arm(),
+            ),
         );
         self.cookies.as_mut().ok_or(EINVAL)?.program()
     }
@@ -266,6 +316,15 @@ impl Group {
         if proof.quiesced().inventory() != &self.inventory {
             return Err(EINVAL);
         }
+        // A missing PPE handback must block release of every shared DMA
+        // allocation, not only the cookie tables at the end of release.
+        if self
+            .cookies
+            .as_ref()
+            .is_some_and(|cookies| !cookies.ppe_joined())
+        {
+            return Err(EBUSY);
+        }
         if let Some(pools) = &self.pools {
             pools.release(proof)?;
         }
@@ -280,6 +339,7 @@ impl Group {
         }
         self.cookies = None;
         self.inputs = core::array::from_fn(|_| None);
+        self.ppe = [None; MAX_DEVICES];
         self.installed = false;
         Ok(())
     }

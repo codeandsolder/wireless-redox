@@ -753,6 +753,32 @@ impl<T, S: Storage<TxBuffer<T>>> TxPool<T, S> {
     const fn empty(&self) -> bool {
         self.free() == self.capacity
     }
+
+    /// Retire an empty, returned pool at whole-group release, including a
+    /// reserved pool which never started. This cannot take a pool from a
+    /// running owner, whose backend must first be explicitly retired.
+    ///
+    /// # Errors
+    /// Rejects a different boot/range or outstanding packet owners.
+    pub fn retire_returned(
+        &mut self,
+        boot: BootIdentity,
+        binding: TxBinding,
+        proof: &GroupDrained<'_>,
+    ) -> Result<(), cookie_pool::Error> {
+        if self.pool.boot_identity() != boot || !proof.quiesced().contains(boot) {
+            return Err(cookie_pool::Error::WrongBoot);
+        }
+        if self.binding != binding {
+            return Err(cookie_pool::Error::WrongPool);
+        }
+        if !self.empty() {
+            return Err(cookie_pool::Error::OwnerUnavailable);
+        }
+        self.pool.drain_all(proof.quiesced(), drop)?;
+        self.reset_retired = true;
+        Ok(())
+    }
 }
 
 /// Original retained backend, pool and VP inventory, returned together
@@ -1076,7 +1102,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
                 let result = self.backend()?.fenced();
                 if self.operation(result)? {
                     // The hardware is fenced, but original packet cleanup
-                    // and packet cleanup and reset-drain accounting can still be active.
+                    // and reset-drain accounting can still be active.
                     self.phase = Phase::Fenced;
                     Ok(true)
                 } else {
