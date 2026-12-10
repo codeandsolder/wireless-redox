@@ -246,7 +246,7 @@ impl<B: AsRef<[u8]>> Request<B> {
 }
 
 /// Actual algorithm selected from the qualified capabilities and BSS security.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Authentication {
     /// Selected nl80211 authentication selector, including for automatic mode.
     pub algorithm: u32,

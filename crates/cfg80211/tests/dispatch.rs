@@ -533,7 +533,7 @@ fn bss_owner_expiry_and_exact_association() -> TestResult {
         link: None,
         links: None,
     };
-    let hold = checked(cache.select(selection, 3, |_| true))?;
+    let (hold, ()) = checked(cache.select(selection, 3, |_| Some(())))?;
     assert_eq!(hold.id(), visible.id);
     let view = cache.view(hold.id(), 3).ok_or("record")?;
     assert!(view.has_probe && view.beacon.is_some() && view.held);
@@ -743,7 +743,7 @@ fn station_and_endpoint_reservations() -> TestResult {
     let mut slots = [bss::Slot::empty()];
     let mut cache = checked(bss::Cache::new(target.id().wiphy(), &mut slots))?;
     checked(cache.inform(advertisement(PEER, b"test", false)?, meta(0, -5000)))?;
-    let hold = checked(cache.select(request.bss, 0, |_| true))?;
+    let (hold, ()) = checked(cache.select(request.bss, 0, |_| Some(())))?;
     let (binding, _effect) = checked(owners::connect(
         &registry,
         ctx.socket,
@@ -1210,7 +1210,7 @@ fn split_sae_dispatch_socket_and_bss_binding() -> TestResult {
         advertisement([2, 0, 0, 0, 0, 3], b"test", false)?,
         meta(0, -5000),
     ))?;
-    let hold = checked(cache.select(req.bss, 0, |_| true))?;
+    let (hold, ()) = checked(cache.select(req.bss, 0, |_| Some(())))?;
     let wrong = checked(cache.hold(other.id, 0))?;
     let selected = owners::Selected {
         bss: &hold,
@@ -2387,6 +2387,38 @@ fn native_candidate_rejects_stronger_incompatible_security_before_selection() ->
     );
     assert!(checked(ManagementProtection::candidate(&request, limits, 0x11, &ap))?.pmf);
     assert!(Authentication::native_candidate(&request, limits, 1, &[]).is_err());
+    // Actual cache ranking: the highest-signal and hinted candidates
+    // are both incompatible. Carry the winning authentication result
+    // with the exact weaker BSS hold rather than re-running selection.
+    let mut slots = [bss::Slot::empty(), bss::Slot::empty(), bss::Slot::empty()];
+    let mut cache = checked(bss::Cache::new(target.id().wiphy(), &mut slots))?;
+    let mut weak = advertisement(PEER, b"test", false)?;
+    weak[34] = 0x11;
+    weak.extend(ap);
+    let winner = checked(cache.inform(weak, meta(1, -6500)))?.id;
+    let mut wrong = advertisement([2, 0, 0, 0, 0, 3], b"test", false)?;
+    wrong[34] = 0x11;
+    let mut sae = ap;
+    sae[19] = 8;
+    wrong.extend(sae);
+    checked(cache.inform(wrong, meta(1, -2000)))?;
+    checked(cache.inform(
+        advertisement([2, 0, 0, 0, 0, 4], b"test", false)?,
+        meta(1, -1000),
+    ))?;
+    let (hold, authentication) = checked(cache.select(request.bss, 2, |view| {
+        let advertisement = view.latest();
+        Authentication::native_candidate(
+            &request,
+            limits,
+            advertisement.capability,
+            advertisement.ies,
+        )
+        .ok()
+    }))?;
+    assert_eq!(hold.id(), winner);
+    assert_eq!(authentication.owner, AuthOwner::Open);
+    checked(cache.release(hold))?;
     ap[19] = 8; // strongest BSS offers SAE only, not the original PSK.
     assert!(Authentication::native_candidate(&request, limits, 0x11, &ap).is_err());
     ap[19] = 2;

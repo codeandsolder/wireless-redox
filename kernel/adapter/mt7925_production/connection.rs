@@ -45,7 +45,7 @@ pub(crate) type ReleasedConnection = Released<RequestBuffer>;
 
 /// Candidate qualification carried with the cache's exact winning hold.
 struct Candidate {
-    topology: Target,
+    link: Link,
     authentication: Authentication,
     channel: ChannelContext,
 }
@@ -90,12 +90,13 @@ where
         wireless_cfg80211::regulatory::NetworkEvidence,
     )> {
         let route = self.data.preparation(registry, id, ticket)?;
-        let selected = self
-            .data
-            .station_mut(id)?
-            .selected_channel
-            .ok_or(dispatch::Error::STALE)?;
-        let (cache, _) = self
+        let owner = self.data.station_mut(id)?;
+        let selected = owner.selected_channel.ok_or(dispatch::Error::STALE)?;
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        let (cache, index) = self
             .scan
             .as_mut()
             .ok_or(dispatch::Error::NO_DEVICE)?
@@ -107,6 +108,20 @@ where
             || advertisement.bssid != route.link.peer.bytes()
             || Some(advertisement.metadata.frequency_khz) != route.link.channel.frequency_khz()
         {
+            return Err(dispatch::Error::STALE);
+        }
+        let mut decode = Decode {
+            limits: self.configuration.limits,
+            index,
+        };
+        let request = connection.primary().view(&mut decode)?;
+        let authentication = Authentication::native_candidate(
+            &request,
+            self.configuration.limits,
+            advertisement.capability,
+            advertisement.ies,
+        )?;
+        if authentication != connection.authentication() {
             return Err(dispatch::Error::STALE);
         }
         let (channel, evidence) = Self::qualify_network(
@@ -270,24 +285,37 @@ where
                 .map_err(|_| dispatch::Error::PROTOCOL)?
                 .ok_or(dispatch::Error::PERMISSION)?;
             if !rsn.required()
-                || request.mode == Mode::Connect && request.crypto.mfp == 0
-                || request.mode == Mode::Connect
-                    && request
-                        .crypto
-                        .akms
-                        .iter()
-                        .any(|suite| matches!(suite, 0x000f_ac02 | 0x000f_ac06))
+                || !rsn.akms.iter().any(|suite| {
+                    !matches!(suite, 0x000f_ac02 | 0x000f_ac06) && limits.akms.contains(&suite)
+                })
             {
                 return Err(dispatch::Error::PERMISSION);
             }
+            if request.mode == Mode::Connect {
+                let sta = wireless_ieee80211::security::rsn::Rsn::from_ies(request.ies)
+                    .map_err(|_| dispatch::Error::PROTOCOL)?
+                    .ok_or(dispatch::Error::PERMISSION)?;
+                if !sta.capable()
+                    || request.crypto.mfp == 0
+                    || sta
+                        .akms
+                        .iter()
+                        .any(|suite| matches!(suite, 0x000f_ac02 | 0x000f_ac06))
+                {
+                    return Err(dispatch::Error::PERMISSION);
+                }
+            }
         }
-        let topology = Target::single(Link {
+        let peer = Address::new(advertisement.bssid).ok_or(dispatch::Error::PROTOCOL)?;
+        if local == peer {
+            return Err(dispatch::Error::INVALID);
+        }
+        let link = Link {
             lifetime,
             local,
-            peer: Address::new(advertisement.bssid).ok_or(dispatch::Error::PROTOCOL)?,
+            peer,
             channel: primary,
-        })
-        .map_err(|_| dispatch::Error::INVALID)?;
+        };
         let mut previous = None;
         for ceiling in [Width::Mhz160, Width::Mhz80, Width::Mhz40, Width::Mhz20] {
             let Ok((channel, evidence)) =
@@ -312,7 +340,7 @@ where
             .is_ok()
             {
                 return Ok(Candidate {
-                    topology,
+                    link,
                     authentication,
                     channel,
                 });
@@ -803,9 +831,17 @@ where
                 },
             )?
         };
+        let topology = match Target::single(candidate.link) {
+            Ok(topology) => topology,
+            Err(_) => {
+                self.data.station_mut(id)?.private_bss = Some(hold);
+                self.release_private_bss(id)?;
+                return Err(dispatch::Error::INVALID);
+            }
+        };
         let mut selected = storage.write(Selection {
             bss: Some(hold),
-            topology: candidate.topology,
+            topology,
             peer,
             authentication: candidate.authentication,
         });
@@ -888,6 +924,13 @@ where
         if owner.connection.is_some() || owner.has_client_rf() || owner.management_effect.is_some()
         {
             return Err(dispatch::Error::BUSY);
+        }
+        if selected
+            .topology
+            .link(selected.topology.primary())
+            .is_none_or(|link| link.channel != channel.control)
+        {
+            return Err(dispatch::Error::STALE);
         }
         let (cache, index) = self
             .scan
