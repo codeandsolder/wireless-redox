@@ -230,6 +230,45 @@ fn terminal_routing_retains_original_owner_on_missing_or_private_device() -> Tes
 }
 
 #[test]
+fn failed_private_preparation_closes_and_joins_original_frontend() -> Test {
+    let (mut inv, mut router) = init()?;
+    let mut reg = inv.registry();
+    let radio = nz(2)?;
+    let id = check(router.reserve(&mut reg, NS, Profile(radio, None), Device::new(radio)))?;
+    let worker = nz(19)?;
+    check(router.preparing(id))?.prepare_worker(worker);
+    assert_eq!(reg.visible_wiphys(NS).count(), 0);
+    assert!(matches!(
+        router.cancel::<Profile, Vec<u8>>(&mut reg, id),
+        Err(Error::BUSY)
+    ));
+    assert!(matches!(router.commands_pending(id), Err(Error::BUSY)));
+
+    check(router.close::<Profile, Vec<u8>>(&mut reg, id))?;
+    check(router.close::<Profile, Vec<u8>>(&mut reg, id))?;
+    assert!(matches!(router.preparing(id), Err(Error::BUSY)));
+    assert_eq!(router.publish(&mut reg, id), Err(Error::BUSY));
+    assert!(!check(router.commands_pending(id))?);
+    assert!(matches!(
+        router.cancel::<Profile, Vec<u8>>(&mut reg, id),
+        Err(Error::BUSY)
+    ));
+    assert_eq!(reg.visible_wiphys(NS).count(), 0);
+    assert_eq!(
+        router.with_terminal_owned(&mut reg, id, worker, |_, _, _| ()),
+        Err((Error::NO_DEVICE, worker))
+    );
+    assert_eq!(
+        check(router.inspect_retained(id, |frontend, _| frontend.join_worker()))?,
+        Some(worker)
+    );
+    let _ = check(router.cancel::<Profile, Vec<u8>>(&mut reg, id))?;
+    assert!(router.empty());
+    assert_eq!(reg.visible_wiphys(NS).count(), 0);
+    Ok(())
+}
+
+#[test]
 fn failed_creation_and_retirement_join_original_work() -> Test {
     let (mut inv, mut router) = init()?;
     let mut reg = inv.registry();

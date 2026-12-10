@@ -167,6 +167,7 @@ pub(super) struct Device {
     channel: replies::Frequency,
     records: [Option<Record>; 4],
     closing: bool,
+    private_worker: Option<NonZeroU64>,
     fail_next: bool,
     regulatory: Option<Domain>,
     policy_revision: u64,
@@ -249,6 +250,18 @@ impl RadioPolicy<Profile, Domain> for Device {
 }
 
 impl Device {
+    pub(super) fn prepare_worker(&mut self, worker: NonZeroU64) {
+        self.private_worker = Some(worker);
+    }
+
+    pub(super) fn join_worker(&mut self) -> Option<NonZeroU64> {
+        if self.closing {
+            self.private_worker.take()
+        } else {
+            None
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn policy(&self) -> (u64, [u8; 2], Environment, bool) {
         (
@@ -274,6 +287,7 @@ impl Device {
             channel: CHANNEL,
             records: [const { None }; 4],
             closing: false,
+            private_worker: None,
             fail_next: false,
             regulatory: None,
             policy_revision: 0,
@@ -752,6 +766,9 @@ impl<B> Frontend<Profile, B> for Device {
         self.close_matching(registry, |_| true);
     }
     fn drained(&self) -> bool {
+        if self.private_worker.is_some() {
+            return false;
+        }
         self.records.iter().all(Option::is_none)
     }
 }

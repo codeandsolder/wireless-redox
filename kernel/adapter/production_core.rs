@@ -205,6 +205,7 @@ impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> DeviceRegistratio
                 self.phase = DevicePhase::Closing;
             }
             DevicePhase::Reserved | DevicePhase::Projected => {
+                self.core.close(self.id)?;
                 self.phase = DevicePhase::PrivateClosing;
             }
             DevicePhase::PrivateClosing | DevicePhase::Closing | DevicePhase::Retired => {}
@@ -378,17 +379,6 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         Ok(())
     }
 
-    pub(crate) fn cancel(&self, id: WiphyId) -> dispatch::Result<(P, F)> {
-        self.detach_wiphy(id, Phase::Reserved)?;
-        let mut state = self.state.lock();
-        let State {
-            inventory, router, ..
-        } = &mut *state;
-        let result = router.cancel(&mut inventory.registry(), id)?;
-        Self::clear_detached(&mut state.projections, id);
-        Ok(result)
-    }
-
     /// Existing hardware ingress, netdev and control owners use this
     /// original frontend. The closure must not make a hardware callback or
     /// deliver netlink while holding the common serialization lock.
@@ -534,6 +524,24 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
 }
 
 impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> Core<P, F, G> {
+    pub(crate) fn cancel(&self, id: WiphyId) -> dispatch::Result<(P, F)> {
+        {
+            let mut state = self.state.lock();
+            let State {
+                inventory, router, ..
+            } = &mut *state;
+            router.cancellation_ready::<P, genl::RequestBuffer>(&inventory.registry(), id)?;
+        }
+        self.detach_wiphy(id, Phase::Reserved)?;
+        let mut state = self.state.lock();
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        let result = router.cancel::<P, genl::RequestBuffer>(&mut inventory.registry(), id)?;
+        Self::clear_detached(&mut state.projections, id);
+        Ok(result)
+    }
+
     pub(crate) fn close(&self, id: WiphyId) -> dispatch::Result<()> {
         let mut state = self.state.lock();
         let State {
@@ -928,9 +936,13 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
             let mut state = self.state.lock();
             let State {
                 inventory,
+                router,
                 projections,
                 ..
             } = &mut *state;
+            // Private rollback closes the actual frontend before the
+            // inventory reservation is released. Do not start a late attach.
+            router.preparing(id)?;
             let mut registry = inventory.registry();
             registry.reserved_wiphy_name(net.id(), id)?;
             if projections.iter().flatten().any(|p| p.id() == id) {

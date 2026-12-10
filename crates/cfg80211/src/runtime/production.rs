@@ -440,10 +440,21 @@ pub struct StationRecord<'a> {
 pub enum Phase {
     /// Private preparation; no dispatch or terminal event admission.
     Reserved,
+    /// Failed private preparation is closing; no publication is possible.
+    PrivateClosing,
     /// The original frontend is published and accepting live work.
     Live,
     /// New admission is closed; original terminal work remains.
     Closing,
+}
+
+impl Phase {
+    /// Neither the initial preparation nor its rollback may publish an
+    /// event or accept a userspace request.
+    #[must_use]
+    pub const fn is_private(self) -> bool {
+        matches!(self, Self::Reserved | Self::PrivateClosing)
+    }
 }
 
 #[derive(Debug)]
@@ -729,22 +740,48 @@ where
         Ok(())
     }
 
-    /// Cancel private preparation only after external rollback.
+    /// Check that a closed private frontend has actually joined its
+    /// preparation owners before removing the external projection.
+    ///
     /// # Errors
-    /// Foreign or already published frontend.
-    pub fn cancel<P: ProfileSource>(
-        &mut self,
-        registry: &mut Registry<'_, P>,
+    /// Foreign, still preparing, or undrained frontend.
+    pub fn cancellation_ready<P: ProfileSource, B>(
+        &self,
+        registry: &Registry<'_, P>,
         id: WiphyId,
-    ) -> Result<(P, F)> {
+    ) -> Result<()>
+    where
+        F: Frontend<P, B>,
+    {
         let index = self.find(id)?;
         if self.devices[index]
             .0
             .as_ref()
-            .is_none_or(|d| d.phase != Phase::Reserved)
+            .is_none_or(|d| d.phase != Phase::PrivateClosing || !d.frontend.drained())
+            || self
+                .flights
+                .iter()
+                .any(|w| w.0.is_some_and(|t| t.wiphy() == Some(id)))
         {
             return Err(Error::BUSY);
         }
+        registry.wiphy_detachable(id, crate::inventory::Phase::Reserved)?;
+        Ok(())
+    }
+
+    /// Cancel private preparation only after external rollback and join.
+    /// # Errors
+    /// Foreign, still preparing, or undrained frontend.
+    pub fn cancel<P: ProfileSource, B>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        id: WiphyId,
+    ) -> Result<(P, F)>
+    where
+        F: Frontend<P, B>,
+    {
+        self.cancellation_ready::<P, B>(registry, id)?;
+        let index = self.find(id)?;
         let profile = registry.cancel_wiphy(id)?;
         let device = self.devices[index].0.take().ok_or(Error::STALE)?;
         Ok((profile, device.frontend))
@@ -762,9 +799,10 @@ where
         !self.closed
     }
 
-    /// Close a published frontend and native inventory simultaneously.
+    /// Close the original frontend, including partially prepared owners.
+    /// A private rollback never publishes the reserved native inventory.
     /// # Errors
-    /// Foreign or not live, or a conflicting inventory transition.
+    /// Foreign frontend or a conflicting inventory transition.
     pub fn close<P: ProfileSource, B>(
         &mut self,
         registry: &mut Registry<'_, P>,
@@ -774,16 +812,16 @@ where
         F: Frontend<P, B>,
     {
         let device = self.device_mut(id)?;
-        if device.phase == Phase::Closing {
-            return Ok(());
-        }
-        if device.phase != Phase::Live {
-            return Err(Error::BUSY);
-        }
-        if !registry.wiphy_closing(id) {
-            registry.close_wiphy(id)?;
-        }
-        device.phase = Phase::Closing;
+        device.phase = match device.phase {
+            Phase::Closing | Phase::PrivateClosing => return Ok(()),
+            Phase::Reserved => Phase::PrivateClosing,
+            Phase::Live => {
+                if !registry.wiphy_closing(id) {
+                    registry.close_wiphy(id)?;
+                }
+                Phase::Closing
+            }
+        };
         device.frontend.close(registry, id);
         Ok(())
     }
@@ -793,13 +831,13 @@ where
     /// drain may itself produce the terminal events that retire them.
     ///
     /// # Errors
-    /// Foreign or still-live frontend (new command admission is possible).
+    /// Foreign frontend or one whose preparation/admission is still open.
     pub fn commands_pending(&self, id: WiphyId) -> Result<bool> {
         let device = self.devices[self.find(id)?]
             .0
             .as_ref()
             .ok_or(Error::STALE)?;
-        if device.phase == Phase::Live {
+        if matches!(device.phase, Phase::Live | Phase::Reserved) {
             return Err(Error::BUSY);
         }
         Ok(self.flights.iter().any(|slot| {
@@ -935,7 +973,7 @@ where
             Ok(device) => device,
             Err(error) => return Err((error, owner)),
         };
-        if device.phase == Phase::Reserved {
+        if device.phase.is_private() {
             return Err((Error::NO_DEVICE, owner));
         }
         Ok(operation(&mut device.frontend, registry, owner))
@@ -1341,7 +1379,7 @@ where
             .devices
             .iter_mut()
             .filter_map(|s| s.0.as_mut())
-            .filter(|d| d.phase != Phase::Reserved)
+            .filter(|d| !d.phase.is_private())
         {
             device.frontend.socket_closed(registry, socket);
         }

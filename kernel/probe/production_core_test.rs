@@ -239,8 +239,9 @@ fn private_transaction(
         if device.publish() != Err(Dispatch::BUSY) {
             return Err(EIO);
         }
+        let worker = NonZeroU64::MIN.saturating_add(19);
         device
-            .preparing(|_| ())
+            .preparing(|frontend| frontend.prepare_worker(worker))
             .map_err(|e| Error::from_errno(e.linux()))?;
         if project {
             // SAFETY: test parent remains held through original removal.
@@ -263,6 +264,42 @@ fn private_transaction(
         }
         device.close().map_err(|e| Error::from_errno(e.linux()))?;
         if device.publish() != Err(Dispatch::BUSY) {
+            return Err(EIO);
+        }
+        // A failed private preparation must retain its exact original
+        // worker (and any projection) until the close/join completes.
+        // SAFETY: this fixture has no physical DMA; its worker owner is
+        // deliberately retained to verify that premature finish fails.
+        if !matches!(unsafe { device.finish() }, Err(Dispatch::BUSY)) {
+            return Err(EIO);
+        }
+        if device.preparing(|_| ()).is_ok() {
+            return Err(EIO);
+        }
+        // Direct Core attachment must also reject the closed reservation.
+        // SAFETY: the fixture retains the actual parent.
+        if unsafe {
+            core.attach_wiphy(
+                device.id(),
+                net,
+                parent.raw(),
+                None,
+                production_core::native_wiphy::Addresses {
+                    permanent: [2, 0, 0, 0, 0, 2],
+                    mask: [0; 6],
+                    list: &[],
+                },
+            )
+        }
+        .is_ok()
+        {
+            return Err(EIO);
+        }
+        if core
+            .inspect_retained(device.id(), |frontend, _| frontend.join_worker())
+            .map_err(|e| Error::from_errno(e.linux()))?
+            != Some(worker)
+        {
             return Err(EIO);
         }
         // SAFETY: this test owner never had any physical producer.

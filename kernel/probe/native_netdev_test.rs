@@ -114,7 +114,7 @@ impl kernel::Module for NativeNetdevTest {
             )
             .map_err(|(e, _, _)| Error::from_errno(e.linux()))?;
         if let Err(e) = core.preparing(id, |frontend| frontend.set_core(core.clone())) {
-            let _ = core.cancel(id);
+            let _ = core.close(id).and_then(|()| core.cancel(id));
             return Err(Error::from_errno(e.linux()));
         }
         // SAFETY: test parent is retained by the module through child retirement.
@@ -131,11 +131,11 @@ impl kernel::Module for NativeNetdevTest {
                 },
             )
         } {
-            let _ = core.cancel(id);
+            let _ = core.close(id).and_then(|()| core.cancel(id));
             return Err(Error::from_errno(e.linux()));
         }
         if let Err(e) = core.publish(id) {
-            let _ = core.cancel(id);
+            let _ = core.close(id).and_then(|()| core.cancel(id));
             return Err(Error::from_errno(e.linux()));
         }
         let mut test = Self {
@@ -181,7 +181,7 @@ impl kernel::Module for NativeNetdevTest {
             core.publish(sibling)
         })();
         if let Err(e) = prepared {
-            let _ = core.cancel(sibling);
+            let _ = core.close(sibling).and_then(|()| core.cancel(sibling));
             return Err(Error::from_errno(e.linux()));
         }
         test.sibling = Some(sibling);
