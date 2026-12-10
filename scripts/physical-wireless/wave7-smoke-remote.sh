@@ -520,6 +520,386 @@ native_action() (
     printf 'NATIVE_GROUP_REBIND_PASS\n'
 )
 
+# Cold-boot diagnostics deliberately do not consume the production
+# startup/retirement receipts. These are read-only runtime observations,
+# not a physical reset witness or permission to expose the device.
+coldboot_platform() (
+    local sys="$1" compatible="$2" dev found=''
+    for dev in "$sys/bus/platform/devices/"*; do
+        [ -r "$dev/of_node/compatible" ] || continue
+        tr '\000' '\n' < "$dev/of_node/compatible" | grep -Fxq "$compatible" || continue
+        [ -z "$found" ] || die 'ambiguous cold-boot physical platform'
+        found=$(readlink -f "$dev") || return 1
+    done
+    [ -n "$found" ] || die 'missing cold-boot physical platform'
+    printf '%s\n' "$found"
+)
+
+coldboot_radio_inventory() (
+    local sys="$1" phase="$2" module="$3" ipq qcn dev owner phy parent
+    local proc name firmware node count=0 root='' pd1='' pd2='' root_count=0
+    local ipq_phys=0 qcn_phys=0 expected
+    case "$phase" in unexposed) expected=offline ;; running) expected=running ;; *) die 'unknown cold-boot phase' ;; esac
+    ipq=$(coldboot_platform "$sys" qcom,ipq5332-wifi) || return 1
+    qcn=$(coldboot_platform "$sys" qcom,qcn6432-wifi) || return 1
+    [ "$ipq" != "$qcn" ] || die 'duplicate physical platform'
+    for dev in "$ipq" "$qcn"; do
+        if [ "$phase" = unexposed ]; then
+            [ ! -e "$dev/driver" ] && [ ! -L "$dev/driver" ] ||
+                die 'cold-boot radio already bound before manual exposure'
+        else
+            [ -L "$dev/driver/module" ] || die 'cold-boot platform has no module owner'
+            owner=$(readlink -f "$dev/driver/module") || return 1
+            [ "$owner" = "$(readlink -f "$sys/module/$module")" ] ||
+                die 'cold-boot platform bound to another module'
+            [ "$(readlink -f "$dev/driver")" = "$(readlink -f "$sys/bus/platform/drivers/$module")" ] ||
+                die 'unexpected cold-boot platform driver'
+            for node in "$dev/driver/bind" "$dev/driver/unbind"; do
+                [ ! -e "$node" ] && [ ! -L "$node" ] || die 'cold-boot bind/unbind is exposed'
+            done
+        fi
+    done
+    if [ "$phase" = unexposed ]; then
+        [ ! -e "$sys/module/$module" ] || die 'diagnostic module already loaded'
+    else
+        [ -d "$sys/module/$module" ] || die 'diagnostic module absent'
+    fi
+    for phy in "$sys/class/ieee80211/"*; do
+        [ -e "$phy" ] || [ -L "$phy" ] || continue
+        [ "$phase" = running ] || die 'wireless device exposed before manual start'
+        [ -L "$phy/device" ] || die 'wiphy lacks original physical owner'
+        parent=$(readlink -f "$phy/device") || return 1
+        case "$parent" in
+            "$ipq") ipq_phys=$((ipq_phys+1)) ;;
+            "$qcn") qcn_phys=$((qcn_phys+1)) ;;
+            *) die 'foreign wiphy in cold-boot candidate' ;;
+        esac
+        printf 'wiphy=%s %s\n' "${phy##*/}" "$parent"
+    done
+    if [ "$phase" = running ]; then
+        [ "$ipq_phys" -eq 1 ] && [ "$qcn_phys" -eq 1 ] ||
+            die 'both physical radios must expose exactly one wiphy'
+    fi
+    # Match the exact DT root and its integrated and hybrid UserPD
+    # children, not an arbitrary set of three remoteproc names.
+    for proc in "$sys/class/remoteproc/"*; do
+        [ -d "$proc" ] || continue
+        [ -L "$proc/device/of_node" ] || die 'remoteproc lacks original DT owner'
+        node=$(readlink -f "$proc/device/of_node") || return 1
+        [ -r "$node/compatible" ] || die 'remoteproc compatible absent'
+        name=$(cat "$proc/name") || return 1
+        firmware=$(cat "$proc/firmware") || return 1
+        [ "$(cat "$proc/state")" = "$expected" ] || die 'unexpected cold-boot remoteproc state'
+        if tr '\000' '\n' < "$node/compatible" | grep -Fxq qcom,ipq5332-q6-mpd; then
+            [ -z "$root" ] || die 'duplicate cold-boot root'
+            root=$node
+            root_count=$((root_count+1))
+        elif tr '\000' '\n' < "$node/compatible" | grep -Fxq qcom,ipq5332-wcss-ahb-mpd; then
+            [ -z "$pd1" ] || die 'duplicate integrated UserPD'
+            pd1=$node
+        elif tr '\000' '\n' < "$node/compatible" | grep -Fxq qcom,ipq5332-wcss-pcie-mpd; then
+            [ -z "$pd2" ] || die 'duplicate hybrid UserPD'
+            pd2=$node
+        else
+            die 'unrecognized remoteproc in cold-boot candidate'
+        fi
+        count=$((count+1))
+        printf 'remoteproc=%s %s %s %s\n' "$name" "$expected" "$firmware" "$node"
+    done
+    [ "$count" -eq 3 ] && [ "$root_count" -eq 1 ] &&
+        [ -n "$pd1" ] && [ -n "$pd2" ] &&
+        [ "${pd1%/*}" = "$root" ] && [ "${pd2%/*}" = "$root" ] ||
+        die 'incomplete original remoteproc group'
+    printf 'ipq5332=%s\nqcn6432=%s\n' "$ipq" "$qcn"
+)
+
+coldboot_reboot_policy() (
+    local sys="$1" proc="$2" dev="$3" file
+    [ "$(cat "$proc/sys/kernel/panic")" = 0 ] || die 'automatic panic reboot enabled'
+    if [ -e "$proc/sys/kernel/sysrq" ]; then
+        [ "$(cat "$proc/sys/kernel/sysrq")" = 0 ] || die 'SysRq enabled'
+    fi
+    for file in "$sys/kernel/kexec_loaded" "$sys/kernel/kexec_crash_loaded"; do
+        if [ -e "$file" ]; then [ "$(cat "$file")" = 0 ] || die 'kexec image loaded'; fi
+    done
+    for file in "$sys/class/watchdog/"* "$dev/watchdog"*; do
+        [ ! -e "$file" ] && [ ! -L "$file" ] || die 'watchdog interface present'
+    done
+    # Absence of Linux watchdog interfaces does not establish that the
+    # bootloader/secure watchdog is disarmed. That is a separate board
+    # qualification, not an inference made by this observation.
+    printf 'linux_reboot_policy=observed-disabled\n'
+)
+
+# Verify immutable diagnostic intent independently of command line.
+coldboot_dt_policy() {
+    local property="$1/chosen/wireless-redox,coldboot-diagnostic"
+    [ -f "$property" ] && [ ! -L "$property" ] && [ ! -s "$property" ]
+}
+
+# Require all sysfs VFS mounts and superblocks to be read-only.
+coldboot_mount_policy() {
+    awk '
+      function readonly(options) {return ("," options ",") ~ /,ro,/}
+      {
+        separator=0
+        for(i=7;i<=NF;i++) if($i=="-") {separator=i; break}
+        if(!separator || separator+3!=NF) {bad=1; next}
+        type=$(separator+1)
+        if(type=="debugfs" || type=="tracefs") bad=1
+        if(type=="sysfs" && (!readonly($6) || !readonly($(separator+3)))) bad=1
+        if($5=="/sys") {
+          root++
+          if(type!="sysfs" || $4!="/") bad=1
+        }
+      }
+      END {exit (bad || root!=1)}
+    ' "$1"
+}
+
+# Match the RAM-only boot policy without accepting a later conflicting key.
+coldboot_cmdline() {
+    awk '
+      {
+        for(i=1;i<=NF;i++) {
+          split($i,kv,"="); key=kv[1]
+          if(key=="root" || key=="rdinit" || key=="panic" ||
+             key=="wave7.coldboot" || key=="ubi.no_autoattach" ||
+             key=="clk_ignore_unused") {
+            count[key]++; value[key]=$i
+          } else if (key ~ /^wave7\./) bad=1
+        }
+      }
+      END {
+        if(bad || count["root"]!=1 || value["root"]!="root=/dev/ram0" ||
+           count["rdinit"]!=1 || value["rdinit"]!="rdinit=/init" ||
+           count["panic"]!=1 || value["panic"]!="panic=0" ||
+           count["wave7.coldboot"]!=1 || value["wave7.coldboot"]!="wave7.coldboot=1" ||
+           count["ubi.no_autoattach"]!=1 || value["ubi.no_autoattach"]!="ubi.no_autoattach=1" ||
+           count["clk_ignore_unused"]!=1 || value["clk_ignore_unused"]!="clk_ignore_unused") exit 1
+      }' "$1"
+}
+
+# The complete emitted FIT is verified separately by the packaging owner.
+# This runtime subset binds shared boot policy, modules, all preinit
+# hooks, original firmware bytes and the automatic late-boot policy.
+# Record the literal relative symlink target rather than following it;
+# the script bytes are already covered by payload_manifest.
+coldboot_policy_manifest() (
+    local root="$1" policy=etc/sysctl.d/99-wave7-coldboot.conf
+    local service=etc/rc.d/S99wave7-firstboot-failsafe target
+    cd "$root" || return 1
+    [ -f "$policy" ] && [ ! -L "$policy" ] || return 1
+    printf '%s\n' 'kernel.panic=0' | cmp -s - "$policy" || return 1
+    [ -L "$service" ] || return 1
+    target=$(readlink "$service") || return 1
+    [ "$target" = ../init.d/wave7-firstboot-failsafe ] &&
+        [ -f "$service" ] || return 1
+    sha256sum "$policy" || return 1
+    printf 'symlink %s -> %s\n' "$service" "$target"
+)
+coldboot_payload_manifest() (
+    local root="$1" release="$2"
+    payload_manifest "$root" "$release" || return 1
+    coldboot_policy_manifest "$root" || return 1
+    cd "$root" || return 1
+    tree_manifest lib/preinit || return 1
+    tree_manifest lib/firmware/ath12k || return 1
+)
+
+coldboot_snapshot() (
+    local phase="$1" stock="$2" expected="$3" release="$4" knote="$5"
+    local module="$6" modhash="$7" mnote="$8" config="$9" payload="${10}" id path first last marker state
+    case "$module" in wireless_ath12k_coldboot_native) ;; *) die 'not the separately named cold-boot module' ;; esac
+    id=$(boot_id) || return 1
+    [ "$id" != "$stock" ] || die 'still running the original stock boot'
+    case "$phase" in
+        running) [ "$expected" = "$id" ] || die 'diagnostic boot changed after pre-exposure observation' ;;
+        unexposed) [ "$expected" = none ] || [ "$expected" = "$id" ] || die 'diagnostic boot changed before exposure' ;;
+        *) die 'invalid diagnostic observation phase' ;;
+    esac
+    board_identity || return 1
+    ram_root || return 1
+    coldboot_cmdline /proc/cmdline || die 'not the exact diagnostic RAM boot policy'
+    coldboot_dt_policy /sys/firmware/devicetree/base ||
+        die 'missing exact diagnostic DT boolean'
+    printf 'dt_policy=observed-coldboot\n'
+    printf '%s separate\n' "$module" | cmp -s - /etc/wave7/native-radio-policy ||
+        die 'wrong diagnostic image marker'
+    [ "$(uname -r)" = "$release" ] || die 'cold-boot kernel release mismatch'
+    [ "$(digest /sys/kernel/notes)" = "$knote" ] || die 'cold-boot kernel note mismatch'
+    [ -r /proc/config.gz ] || die 'running kernel configuration unavailable'
+    [ "$(gzip -dc /proc/config.gz | stream_digest)" = "$config" ] ||
+        die 'running kernel configuration differs from admitted build'
+    path="/lib/modules/$release/$module.ko"
+    [ -f "$path" ] && [ ! -L "$path" ] || die 'cold-boot module file missing'
+    [ "$(digest "$path")" = "$modhash" ] || die 'cold-boot module bytes differ'
+    for path in /sys/module/ath12k /sys/module/ath12k_wifi7 /sys/module/wireless_ath12k_native; do
+        [ ! -e "$path" ] || die 'production or stock driver loaded in diagnostic boot'
+    done
+    [ "$(coldboot_payload_manifest / "$release" | stream_digest)" = "$payload" ] ||
+        die 'live diagnostic payload differs'
+    [ -f /tmp/wave7-native-preflight-ready ] && [ ! -L /tmp/wave7-native-preflight-ready ] ||
+        die 'diagnostic preflight did not finish'
+    if [ "$phase" = unexposed ]; then
+        [ ! -e /tmp/wave7-coldboot-attempt ] && [ ! -L /tmp/wave7-coldboot-attempt ] ||
+            die 'one-shot cold-boot exposure already attempted'
+    else
+        [ -d /tmp/wave7-coldboot-attempt ] && [ ! -L /tmp/wave7-coldboot-attempt ] ||
+            die 'original one-shot exposure marker absent'
+    fi
+    coldboot_reboot_policy /sys /proc /dev || return 1
+    coldboot_mount_policy /proc/self/mountinfo ||
+        die 'diagnostic sysfs is not exclusively read-only or debug/tracefs is mounted'
+    # The exact verified image owns the original DT phandle, exclusive
+    # module, no-autoload, wiphy and RF-pin checks. Do not substitute
+    # the diagnostic observer's inventory for that shared guard.
+    # shellcheck source=/dev/null
+    . /lib/functions/wave7-native-radio.sh
+    marker=$(image_helper wave7_native_radio_marker) || return 1
+    image_helper wave7_native_coldboot_sysfs_readonly /proc/self/mountinfo ||
+        die 'shared image diagnostic mount policy rejected state'
+    state=offline
+    [ "$phase" != running ] || state=running
+    image_helper wave7_native_radio_guard "$marker" /sys /etc "$state" ||
+        die 'shared original radio guard rejected diagnostic state'
+    image_helper wave7_native_radio_firmware_guard "$marker" /sys /lib/firmware "$release" ||
+        die 'original live RF firmware guard rejected diagnostic state'
+    first=$(coldboot_radio_inventory /sys "$phase" "$module") || return 1
+    if [ "$phase" = running ]; then
+        [ "$(digest "/sys/module/$module/notes/.note.gnu.build-id")" = "$mnote" ] ||
+            die 'loaded cold-boot module note mismatch'
+        iw phy || return 1
+        iw dev || return 1
+    fi
+    image_helper wave7_native_radio_guard "$marker" /sys /etc "$state" ||
+        die 'shared original radio guard changed during observation'
+    last=$(coldboot_radio_inventory /sys "$phase" "$module") || return 1
+    [ "$first" = "$last" ] || die 'physical identity changed during observation'
+    coldboot_mount_policy /proc/self/mountinfo ||
+        die 'diagnostic mount policy changed during observation'
+    printf 'sysfs_policy=observed-read-only\n'
+    [ "$(boot_id)" = "$id" ] || die 'boot changed during observation'
+    [ "$(digest /sys/kernel/notes)" = "$knote" ] || die 'kernel note changed'
+    printf '%s\n' "$first"
+    printf 'boot_id=%s\nstock_boot_id=%s\nphase=%s\nkernel_note_sha256=%s\nmodule_sha256=%s\nconfig_sha256=%s\npayload_sha256=%s\n' \
+        "$id" "$stock" "$phase" "$knote" "$modhash" "$config" "$payload"
+    if [ "$phase" = running ]; then printf 'loaded_module_note_sha256=%s\n' "$mnote"; fi
+    wired_path || return 1
+    printf 'COLD_BOOT_OBSERVATION_PASS\n'
+)
+
+# The host operator has admitted the external whole-board power witness
+# and holds the device. Verify the exact unexposed boot again, immediately
+# before the shared image's only permitted insertion. Never retry.
+coldboot_start() (
+    local expected="$2" marker attempt=/tmp/wave7-coldboot-attempt rc=0
+    [ "$expected" != none ] || die 'sealed pre-exposure boot required'
+    coldboot_snapshot unexposed "$@" || return 1
+    [ "$(boot_id)" = "$expected" ] || die 'diagnostic boot changed before start'
+    # shellcheck source=/dev/null
+    . /lib/functions/wave7-native-radio.sh
+    marker=$(image_helper wave7_native_radio_marker) || return 1
+    image_helper wave7_native_radio_start "$marker" /sys /etc "$attempt/modprobe.log" "$attempt/started" || rc=$?
+    if [ -f "$attempt/modprobe.log" ]; then cat "$attempt/modprobe.log" >&2; fi
+    [ "$rc" = 0 ] || die 'diagnostic start failed; retain hold until cold restoration'
+    [ "$(boot_id)" = "$expected" ] || die 'diagnostic boot changed during start'
+    printf 'start_boot_id=%s\nCOLD_BOOT_START_PASS\n' "$expected"
+)
+
+# Read-only evidence from the original boot, including partial/failed
+# insertion. Do not require a bound driver or a successful startup, and
+# never invoke any image helper that mutates hardware state.
+coldboot_diagnose() (
+    local expected="$1" release="$2" knote="$3" module="$4" modhash="$5"
+    local config="$6" payload="$7" r d f task comm
+    [ "$module" = wireless_ath12k_coldboot_native ] || die 'wrong diagnostic module'
+    [ "$(boot_id)" = "$expected" ] || die 'diagnostic boot changed'
+    [ "$(uname -r)" = "$release" ] &&
+        [ "$(digest /sys/kernel/notes)" = "$knote" ] &&
+        [ "$(gzip -dc /proc/config.gz | stream_digest)" = "$config" ] &&
+        [ "$(digest "/lib/modules/$release/$module.ko")" = "$modhash" ] &&
+        [ "$(coldboot_payload_manifest / "$release" | stream_digest)" = "$payload" ] ||
+        die 'diagnostic identity differs'
+    coldboot_cmdline /proc/cmdline || die 'wrong diagnostic cmdline'
+    coldboot_dt_policy /sys/firmware/devicetree/base || die 'wrong diagnostic DT'
+    printf 'diagnostic_boot_id=%s\n' "$expected"
+    printf '%s\n' '--- uptime ---'
+    cat /proc/uptime
+    printf '%s\n' '--- panic and mounts ---'
+    cat /proc/sys/kernel/panic /proc/self/mountinfo
+    printf '%s\n' '--- loaded modules ---'
+    cat /proc/modules
+    printf '%s\n' '--- remoteproc ---'
+    for r in /sys/class/remoteproc/remoteproc*; do
+        [ -d "$r" ] || continue
+        printf '%s\n' "$r"
+        for f in name state firmware; do
+            printf '%s=' "$f"; cat "$r/$f"
+        done
+    done
+    printf '%s\n' '--- original platform drivers and wiphys ---'
+    for d in "$(coldboot_platform /sys qcom,ipq5332-wifi)" "$(coldboot_platform /sys qcom,qcn6432-wifi)"; do
+        [ -d "$d" ] || die 'original platform absent'
+        printf 'platform=%s\n' "$d"
+        if [ -L "$d/driver" ]; then readlink -f "$d/driver"; else printf '%s\n' unbound; fi
+    done
+    ls -l /sys/class/ieee80211/ /sys/bus/platform/drivers/"$module"/ 2>&1 || :
+    printf '%s\n' '--- one-shot marker and module log ---'
+    if [ -d /tmp/wave7-coldboot-attempt ] && [ ! -L /tmp/wave7-coldboot-attempt ]; then
+        printf '%s\n' 'attempt=present'
+        ls -l /tmp/wave7-coldboot-attempt/
+        f=/tmp/wave7-coldboot-attempt/modprobe.log
+        if [ -f "$f" ] && [ ! -L "$f" ]; then cat "$f"; fi
+    else
+        printf '%s\n' 'attempt=absent'
+    fi
+    printf '%s\n' '--- process list and module insertion waiters ---'
+    ps w
+    for task in /proc/[0-9]*; do
+        [ -r "$task/comm" ] || continue
+        comm=$(cat "$task/comm" 2>/dev/null) || continue
+        case "$comm" in modprobe|insmod|kmodloader)
+            printf 'task=%s %s\n' "$task" "$comm"
+            cat "$task/status" "$task/wchan" "$task/stack" 2>&1 || :
+            ;;
+        esac
+    done
+    printf '%s\n' '--- full kernel log ---'
+    dmesg || die 'kernel log unavailable'
+    [ "$(boot_id)" = "$expected" ] &&
+        [ "$(digest /sys/kernel/notes)" = "$knote" ] || die 'diagnostic boot changed during capture'
+    printf 'COLD_BOOT_DIAGNOSTIC_CAPTURE_PASS\n'
+)
+
+# Reuse the complete diagnostic observation before attesting the original
+# AP owner. Only stable artifact and interface identities enter the
+# before/after comparison; iw traffic counters are not identity fields.
+coldboot_ap_identity() (
+    local stock="$1" id="$2" release="$3" knote="$4" module="$5"
+    local modhash="$6" mnote="$7" config="$8" payload="$9" ap="${10}"
+    local ipq qcn info identity again
+    native_iface_valid "$ap" || die 'invalid diagnostic AP'
+    coldboot_snapshot running "$stock" "$id" "$release" "$knote" "$module" "$modhash" "$mnote" "$config" "$payload" >/dev/null ||
+        die 'diagnostic running observation rejected'
+    ipq=$(coldboot_platform /sys qcom,ipq5332-wifi) || return 1
+    qcn=$(coldboot_platform /sys qcom,qcn6432-wifi) || return 1
+    info=$(iw dev "$ap" info) || return 1
+    identity=$(native_interface_snapshot /sys "$ap" AP "$info" "$ipq" "$qcn") ||
+        die 'diagnostic AP physical owner rejected'
+    again=$(iw dev "$ap" info) || return 1
+    [ "$identity" = "$(native_interface_snapshot /sys "$ap" AP "$again" "$ipq" "$qcn")" ] ||
+        die 'diagnostic AP changed during observation'
+    [ "$(boot_id)" = "$id" ] &&
+        [ "$(digest /sys/kernel/notes)" = "$knote" ] &&
+        [ "$(digest "/sys/module/$module/notes/.note.gnu.build-id")" = "$mnote" ] ||
+        die 'diagnostic artifact identity changed'
+    printf 'boot_id=%s\nkernel_release=%s\nkernel_note_sha256=%s\nmodule_note_sha256=%s\npayload_sha256=%s\n' \
+        "$id" "$release" "$knote" "$mnote" "$payload"
+    printf 'mode=diagnostic-ram\nmodule=%s\nipq5332=%s\nqcn6432=%s\n%s\n' "$module" "$ipq" "$qcn" "$identity"
+    wired_path
+)
+
 case "${1:-}" in
     payload)
         [ "$#" -eq 3 ] || die 'payload ROOT RELEASE'
@@ -536,6 +916,54 @@ case "${1:-}" in
     stock)
         [ "$#" -eq 1 ] || die 'stock takes no arguments'
         stock_snapshot
+        ;;
+    coldboot-observe)
+        [ "$#" -eq 11 ] || die 'coldboot-observe PHASE STOCK_BOOT EXPECTED_BOOT RELEASE KERNEL_NOTE MODULE MODULE_HASH MODULE_NOTE CONFIG_HASH PAYLOAD_HASH'
+        shift
+        coldboot_snapshot "$@"
+        ;;
+    coldboot-start)
+        [ "$#" -eq 10 ] || die 'coldboot-start STOCK_BOOT EXPECTED_BOOT RELEASE KERNEL_NOTE MODULE MODULE_HASH MODULE_NOTE CONFIG_HASH PAYLOAD_HASH'
+        shift
+        coldboot_start "$@"
+        ;;
+    coldboot-diagnose)
+        [ "$#" -eq 8 ] || die 'coldboot-diagnose BOOT RELEASE KERNEL_NOTE MODULE MODULE_HASH CONFIG_HASH PAYLOAD_HASH'
+        shift
+        coldboot_diagnose "$@"
+        ;;
+    coldboot-ap-identity)
+        [ "$#" -eq 11 ] || die 'coldboot-ap-identity requires diagnostic artifact and original AP'
+        shift
+        coldboot_ap_identity "$@"
+        ;;
+    coldboot-payload)
+        [ "$#" -eq 3 ] || die 'coldboot-payload ROOT RELEASE'
+        coldboot_payload_manifest "$2" "$3"
+        ;;
+    coldboot-policy-manifest)
+        [ "$#" -eq 2 ] || die 'coldboot-policy-manifest ROOT'
+        coldboot_policy_manifest "$2"
+        ;;
+    coldboot-cmdline-test)
+        [ "$#" -eq 2 ] || die 'coldboot-cmdline-test CMDLINE'
+        coldboot_cmdline "$2"
+        ;;
+    coldboot-inventory-test)
+        [ "$#" -eq 4 ] || die 'coldboot-inventory-test SYS PHASE MODULE'
+        coldboot_radio_inventory "$2" "$3" "$4"
+        ;;
+    coldboot-dt-test)
+        [ "$#" -eq 2 ] || die 'coldboot-dt-test DT_ROOT'
+        coldboot_dt_policy "$2"
+        ;;
+    coldboot-mount-test)
+        [ "$#" -eq 2 ] || die 'coldboot-mount-test MOUNTINFO'
+        coldboot_mount_policy "$2"
+        ;;
+    coldboot-policy-test)
+        [ "$#" -eq 4 ] || die 'coldboot-policy-test SYS PROC DEV'
+        coldboot_reboot_policy "$2" "$3" "$4"
         ;;
     ap-identity)
         [ "$#" -eq 13 ] || die 'AP identity requires verified boot, artifact and interface'
