@@ -2060,7 +2060,7 @@ fn completion_projection_requires_semantic_domain_and_mapping_horizon() -> TestR
         checked(estimator.fit(&mut [Workspace::EMPTY; 2]))
     };
     let mapping = fit(domain, anchor - 1_000_000)?;
-    let result = checked(observation.project(mapping))?;
+    let result = checked(observation.project(&mapping))?;
     assert_eq!(result.anchor().clock, host.clock);
     assert_eq!(
         checked(result.relative_to(Stamp {
@@ -2074,11 +2074,11 @@ fn completion_projection_requires_semantic_domain_and_mapping_horizon() -> TestR
         ..domain
     };
     assert_eq!(
-        observation.project(fit(alien, anchor - 1_000_000)?),
+        observation.project(&fit(alien, anchor - 1_000_000)?),
         Err(Error::Clock)
     );
     assert_eq!(
-        observation.project(fit(domain, anchor + 100)?),
+        observation.project(&fit(domain, anchor + 100)?),
         Err(Error::Correlation(SharedError::OutsideValidity))
     );
     Ok(())
@@ -2134,7 +2134,7 @@ fn snapshot_windows_resolve_both_independent_wrap_histories() -> TestResult {
     let (binding, received, tsf, timer) = snapshot_window_case()?;
     let tsf_count = SNAPSHOT_TSF_EXT;
     let timer_count = SNAPSHOT_TIMER_EXT;
-    let observation = checked(binding.from_references(received, &tsf, &timer))?;
+    let observation = checked(binding.resolve_references(received, &tsf, &timer))?;
     assert_eq!(observation.measurement.tsf, coordinate(tsf_count, 1));
     assert_eq!(observation.measurement.qtimer, coordinate(timer_count, 8));
     assert_eq!(
@@ -2179,7 +2179,7 @@ fn snapshot_windows_reject_ambiguous_foreign_and_unavailable_counts() -> TestRes
         ),
     ] {
         assert_eq!(
-            binding.from_references(
+            binding.resolve_references(
                 received,
                 &CounterReference {
                     counts: tsf_window,
@@ -2198,7 +2198,7 @@ fn snapshot_windows_reject_ambiguous_foreign_and_unavailable_counts() -> TestRes
         ..timer.clone()
     };
     assert_eq!(
-        binding.from_references(received, &tsf, &wrong),
+        binding.resolve_references(received, &tsf, &wrong),
         Err(Error::Counter)
     );
     let wrong = CounterReference {
@@ -2209,7 +2209,7 @@ fn snapshot_windows_reject_ambiguous_foreign_and_unavailable_counts() -> TestRes
         ..timer.clone()
     };
     assert_eq!(
-        binding.from_references(received, &tsf, &wrong),
+        binding.resolve_references(received, &tsf, &wrong),
         Err(Error::Clock)
     );
     let stale = ReceivedSnapshot::new(
@@ -2218,7 +2218,7 @@ fn snapshot_windows_reject_ambiguous_foreign_and_unavailable_counts() -> TestRes
         received.snapshot(),
     );
     assert_eq!(
-        binding.from_references(stale, &tsf, &timer),
+        binding.resolve_references(stale, &tsf, &timer),
         Err(Error::Identity)
     );
     Ok(())
@@ -2244,7 +2244,7 @@ fn explicit_snapshot_window_never_substitutes_a_matching_low_word() -> TestResul
         residual_ns: measurement.sample.target.ns(),
     };
     assert_eq!(
-        checked(binding.from_references(received, &tsf, &timer))?.measurement,
+        checked(binding.resolve_references(received, &tsf, &timer))?.measurement,
         measurement
     );
     let shifted = measurement.qtimer.count ^ (1 << 32);
@@ -2253,7 +2253,7 @@ fn explicit_snapshot_window_never_substitutes_a_matching_low_word() -> TestResul
         ..timer
     };
     assert_eq!(
-        binding.from_references(received, &tsf, &wrong),
+        binding.resolve_references(received, &tsf, &wrong),
         Err(Error::Correlation(SharedError::OutsideValidity))
     );
     Ok(())
@@ -2300,7 +2300,7 @@ fn raw_rxframe_assert_timer_has_its_own_width_scale_and_provenance() -> TestResu
         ticks_per_count: nz(4),
         residual_ns: checked(Interval::new(-2, 3))?,
     };
-    let observation = checked(binding.from_reference(evidence, Boundary::Unknown, &reference))?;
+    let observation = checked(binding.resolve_reference(evidence, Boundary::Unknown, &reference))?;
     assert_eq!(observation.coordinate, coordinate(count, 4));
     assert_eq!(
         observation.timestamp.time().anchor().ticks,
@@ -2312,7 +2312,7 @@ fn raw_rxframe_assert_timer_has_its_own_width_scale_and_provenance() -> TestResu
         ..reference
     };
     assert_eq!(
-        binding.from_reference(evidence, Boundary::Unknown, &ambiguous),
+        binding.resolve_reference(evidence, Boundary::Unknown, &ambiguous),
         Err(Error::Correlation(SharedError::Ambiguous))
     );
     assert_eq!(
