@@ -6,7 +6,7 @@
 //! an HTT response proves a physical producer fence. The old primary remains
 //! the committed logical route until all independent evidence is joined.
 use crate::{
-    peer::{self, Registry, Resolved, StationId},
+    peer::{self, HARDWARE_LINKS, MigrationMembers, Registry, Resolved, StationId},
     platform_lifecycle::Quiesced,
     transport::{BootIdentity, VifTarget},
     wmi::{Message, Tag, Tlv, Tlvs},
@@ -35,8 +35,6 @@ pub enum Error {
     Timeout,
     /// Clock domain or elapsed time is ambiguous.
     Clock,
-    /// Nonreused serial exhausted.
-    Exhausted,
     /// Actual live peer lookup failed.
     Peer(peer::Error),
 }
@@ -273,15 +271,6 @@ pub struct Ticket {
     generation: NonZeroU64,
 }
 
-/// Original producer identity within the selected migration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Side {
-    /// Previously committed primary.
-    Old,
-    /// Proposed primary.
-    New,
-}
-
 /// Independently held producer barriers. The adapter must keep each
 /// recorded producer fenced until commit, rollback or reset retirement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -314,9 +303,7 @@ const ALL_FENCES: u8 = 0xff;
 pub struct FenceReceipt {
     /// Exact original transaction.
     pub ticket: Ticket,
-    /// Original producer side.
-    pub side: Side,
-    /// Original live link snapshot, including physical boot.
+    /// Original participating link snapshot, including physical boot.
     pub route: Resolved,
     /// Independently drained producer.
     pub producer: Producer,
@@ -374,12 +361,15 @@ struct Pending {
     indication: Option<Indication>,
     status: Option<Status>,
     response: ResponseState,
-    fences: [u8; 2],
+    members: MigrationMembers,
+    fences: [u8; HARDWARE_LINKS],
+    event_devices: u8,
     reset_required: bool,
 }
 
 impl Pending {
     fn live(&self, registry: &Registry<'_>) -> Result<(), Error> {
+        registry.migration_live(self.ticket.station, self.ticket.generation)?;
         for route in [self.old, self.new] {
             if registry.migration_route(self.ticket.station, self.ticket.generation, route.link)? != route {
                 return Err(Error::Identity);
@@ -403,21 +393,24 @@ impl Pending {
         result
     }
 
-    const fn data_fenced(&self) -> bool {
-        self.fences[0] & DATA_FENCES == DATA_FENCES && self.fences[1] & DATA_FENCES == DATA_FENCES
+    fn all_fenced(&self, required: u8) -> bool {
+        self.fences.iter().enumerate().all(|(index, fence)| {
+            self.members.links & (1u16 << index) == 0 || fence & required == required
+        })
     }
 
-    const fn fenced(&self) -> bool {
-        self.fences[0] == ALL_FENCES && self.fences[1] == ALL_FENCES
+    fn data_fenced(&self) -> bool {
+        self.all_fenced(DATA_FENCES)
+    }
+
+    fn fenced(&self) -> bool {
+        self.all_fenced(ALL_FENCES)
     }
 
     fn check_event_barrier(&mut self, boot: BootIdentity) -> Result<(), Error> {
-        let bit = 1u8 << (Producer::Events as u8);
-        if [self.old, self.new]
-            .iter()
-            .zip(self.fences)
-            .any(|(route, fence)| route.boot == boot && fence & bit != 0)
-        {
+        if self.members.boots.iter().enumerate().any(|(index, original)| {
+            *original == Some(boot) && self.event_devices & (1u8 << index) != 0
+        }) {
             // A supposedly held ingress barrier did not exclude an original
             // event. None of the recorded barriers can justify reopening.
             self.phase = Phase::Recovery;
@@ -497,8 +490,14 @@ impl Owner {
         {
             return Err(Error::Identity);
         }
-        if ![old.spec.vif, new.spec.vif].contains(&binding.completion)
-            || ![old.boot, new.boot].contains(&binding.htt_boot)
+        let mut completion_bound = false;
+        let mut htt_bound = false;
+        registry.visit_live_links(old.station, |route| {
+            completion_bound |= route.spec.vif == binding.completion;
+            htt_bound |= route.boot == binding.htt_boot;
+        })?;
+        if !completion_bound
+            || !htt_bound
             || binding.indication.peer != new.peer.peer
             || binding.indication.mld != mld
             || binding.indication.destination_chip >= 16
@@ -508,9 +507,10 @@ impl Owner {
         {
             return Err(Error::Unsupported);
         }
+        let (generation, members) = registry.reserve_migration(old, new)?;
         let ticket = Ticket {
             station: old.station,
-            generation: registry.reserve_migration(old, new)?,
+            generation,
         };
         let pending = Pending {
             ticket,
@@ -523,7 +523,9 @@ impl Owner {
             indication: None,
             status: None,
             response: ResponseState::Idle,
-            fences: [0; 2],
+            members,
+            fences: [0; HARDWARE_LINKS],
+            event_devices: 0,
             reset_required: false,
         };
         self.pending = Some(pending);
@@ -710,16 +712,22 @@ impl Owner {
     ///
     /// # Errors
     /// Stale ticket/route, duplicate domain or unpublished transaction.
-    pub fn fenced(&mut self, receipt: FenceReceipt) -> Result<(), Error> {
+    pub fn fenced(
+        &mut self,
+        registry: &Registry<'_>,
+        receipt: FenceReceipt,
+    ) -> Result<(), Error> {
         let p = self.pending(receipt.ticket)?;
         if p.phase == Phase::Prepared {
             return Err(Error::State);
         }
-        let (index, route) = match receipt.side {
-            Side::Old => (0, p.old),
-            Side::New => (1, p.new),
-        };
-        if receipt.route != route {
+        let route = registry.migration_identity(
+            receipt.ticket.station,
+            receipt.ticket.generation,
+            receipt.route.link,
+        )?;
+        let index = usize::from(route.spec.hardware_link);
+        if receipt.route != route || p.members.links & (1u16 << index) == 0 {
             return Err(Error::Identity);
         }
         // Final event drain cannot precede original response publication and
@@ -735,6 +743,9 @@ impl Owner {
             return Err(Error::Duplicate);
         }
         p.fences[index] |= bit;
+        if receipt.producer == Producer::Events {
+            p.event_devices |= 1u8 << route.spec.device;
+        }
         Ok(())
     }
 
@@ -864,6 +875,7 @@ impl Owner {
         if p.phase != Phase::Recovery || !p.fenced() || p.reset_required {
             return Err(Error::State);
         }
+        p.live(registry)?;
         let publication = registry.finish_migration(ticket.station, ticket.generation, p.old)?;
         restore(p.old)?;
         publication.commit();
@@ -872,7 +884,7 @@ impl Owner {
     }
 
     /// Retire the migration and its logical route after a real physical
-    /// fence covering both original boots. Actual packet owners are still
+    /// fence covering every original participating boot. Actual packet owners are still
     /// retired by their respective producers, not by this state machine.
     ///
     /// # Errors
@@ -884,10 +896,10 @@ impl Owner {
         proof: &Quiesced,
     ) -> Result<(), Error> {
         let p = self.pending(ticket)?;
-        if !proof.contains(p.old.boot) || !proof.contains(p.new.boot) {
+        if p.members.boots.iter().flatten().any(|boot| !proof.contains(*boot)) {
             return Err(Error::Identity);
         }
-        registry.retire_migration(ticket.station, ticket.generation)?;
+        registry.retire_migration(ticket.station, ticket.generation, proof)?;
         self.station = None;
         self.pending = None;
         Ok(())

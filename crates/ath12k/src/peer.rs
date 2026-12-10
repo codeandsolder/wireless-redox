@@ -23,7 +23,7 @@ use crate::{
 pub const MLD_BIT: u16 = 1 << 13;
 /// Number of group-wide multi-link peer identifiers supported by the lookup table.
 pub const MLD_COUNT: usize = 256;
-const HARDWARE_LINKS: usize = 16;
+pub(crate) const HARDWARE_LINKS: usize = 16;
 
 /// Failure to validate peer identity, resources, state, or firmware ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -232,6 +232,13 @@ struct Station {
 struct Migration {
     generation: NonZeroU64,
     destination: LinkId,
+}
+
+/// Exact participating hardware links and physical boot identities.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MigrationMembers {
+    pub(crate) links: u16,
+    pub(crate) boots: [Option<BootIdentity>; MAX_DEVICES],
 }
 
 /// Exclusive, prevalidated publication of the committed primary and gate.
@@ -1853,7 +1860,7 @@ impl<'a> Registry<'a> {
         &mut self,
         old: Resolved,
         new: Resolved,
-    ) -> Result<NonZeroU64, Error> {
+    ) -> Result<(NonZeroU64, MigrationMembers), Error> {
         if self.primary_route(old.station)? != old
             || self.live_link(new.link)? != new
             || old.station != new.station
@@ -1863,19 +1870,36 @@ impl<'a> Registry<'a> {
         }
         // A station-wide migration cannot overlap any topology or control
         // change, including one on a third participating link.
-        let station = self.station(old.station)?;
-        for slot in station.links.iter().flatten() {
+        let slots = self.station(old.station)?.links;
+        let mut members = MigrationMembers {
+            links: 0,
+            boots: [None; MAX_DEVICES],
+        };
+        for slot in slots.iter().flatten() {
             let link = self.links[index(*slot)].0.ok_or(Error::UnknownLink)?;
             if link.phase != Phase::Live || !self.associated(link.id)? {
                 return Err(Error::Busy);
             }
+            if link.serial == u64::MAX {
+                return Err(Error::Exhausted);
+            }
+            members.links |= 1u16 << link.spec.hardware_link;
+            members.boots[usize::from(link.spec.device)] = Some(link.spec.vif.radio.boot);
         }
         let generation = self.generations.next()?;
         self.station_mut(old.station)?.migration = Some(Migration {
             generation,
             destination: new.link,
         });
-        Ok(generation)
+        // Previously captured TX route evidence must not become valid again
+        // after commit, withdrawal or rollback, even if a link is unchanged.
+        // All links and serial increments were checked before closing the gate.
+        for slot in slots.iter().flatten() {
+            if let Some(link) = self.links[index(*slot)].0.as_mut() {
+                link.serial += 1;
+            }
+        }
+        Ok((generation, members))
     }
 
     fn migration(&self, station: StationId, generation: NonZeroU64) -> Result<&Station, Error> {
@@ -1886,21 +1910,61 @@ impl<'a> Registry<'a> {
         Ok(station)
     }
 
+    // Original identity remains inspectable for fence evidence even if an
+    // unexpected unmap or deletion closed this link. Slot and mapping reuse
+    // are prohibited while the station's migration gate remains held.
+    pub(crate) fn migration_identity(
+        &self,
+        station: StationId,
+        generation: NonZeroU64,
+        id: LinkId,
+    ) -> Result<Resolved, Error> {
+        let owner = self.migration(station, generation)?;
+        let link = self.link(id)?;
+        if link.station != station
+            || owner.links[usize::from(link.spec.hardware_link)] != Some(id.slot)
+        {
+            return Err(Error::WrongOperation);
+        }
+        let map = link.map.ok_or(Error::MissingMap)?;
+        if self.by_link[self.link_index(link.spec.device, map.peer)?] != Some(id.slot) {
+            return Err(Error::MetadataMismatch);
+        }
+        Ok(Resolved {
+            station,
+            link: id,
+            spec: link.spec,
+            boot: link.spec.vif.radio.boot,
+            peer: map,
+            mld: owner.mld,
+        })
+    }
+
     pub(crate) fn migration_route(
         &self,
         station: StationId,
         generation: NonZeroU64,
         link: LinkId,
     ) -> Result<Resolved, Error> {
-        let owner = self.migration(station, generation)?;
-        if owner.primary != Some(link) && !owner.migration.is_some_and(|m| m.destination == link) {
-            return Err(Error::WrongOperation);
-        }
+        let original = self.migration_identity(station, generation, link)?;
         let route = self.live_identity(link)?;
-        if route.station != station || !self.associated(link)? {
+        if route != original || !self.associated(link)? {
             return Err(Error::WrongPhase);
         }
         Ok(route)
+    }
+
+    pub(crate) fn migration_live(
+        &self,
+        station: StationId,
+        generation: NonZeroU64,
+    ) -> Result<(), Error> {
+        let owner = self.migration(station, generation)?;
+        for slot in owner.links.iter().flatten() {
+            let link = self.links[index(*slot)].0.ok_or(Error::UnknownLink)?;
+            self.migration_route(station, generation, link.id)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn finish_migration(
@@ -1909,6 +1973,12 @@ impl<'a> Registry<'a> {
         generation: NonZeroU64,
         route: Resolved,
     ) -> Result<MigrationFinish<'_>, Error> {
+        let owner = self.migration(station, generation)?;
+        if owner.primary != Some(route.link)
+            && !owner.migration.is_some_and(|m| m.destination == route.link)
+        {
+            return Err(Error::WrongOperation);
+        }
         if self.migration_route(station, generation, route.link)? != route {
             return Err(Error::WrongOperation);
         }
@@ -1922,8 +1992,15 @@ impl<'a> Registry<'a> {
         &mut self,
         station: StationId,
         generation: NonZeroU64,
+        proof: &Quiesced,
     ) -> Result<(), Error> {
-        self.migration(station, generation)?;
+        let owner = self.migration(station, generation)?;
+        for slot in owner.links.iter().flatten() {
+            let link = self.links[index(*slot)].0.ok_or(Error::UnknownLink)?;
+            if !proof.contains(link.spec.vif.radio.boot) {
+                return Err(Error::WrongBoot);
+            }
+        }
         let owner = self.station_mut(station)?;
         // Reset retirement is terminal for this station. Do not reopen
         // packet lookup while the individual peer owners are still present.

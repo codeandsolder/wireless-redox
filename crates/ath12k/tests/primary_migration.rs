@@ -9,7 +9,7 @@ use wireless_ath12k::{
     platform_lifecycle::{self as platform, Inventory, Recovery},
     primary_migration::{
         self as migration, Binding, Completion, Entry, Error, FenceReceipt, Indication, Owner,
-        Phase, Producer, Side, Status, Ticket,
+        Phase, Producer, Status, Ticket,
     },
     transport::{BootIdentity, Radio, VifTarget},
     wmi::Message,
@@ -233,14 +233,24 @@ fn htt_response_echoes_exact_selectors_and_optional_ppe_source() {
 fn with_links(
     test: impl FnOnce(&mut Registry<'_>, Resolved, Resolved) -> Result<(), String>,
 ) -> Result<(), String> {
+    with_members(false, |registry, old, new, _| test(registry, old, new))
+}
+
+fn with_members(
+    three: bool,
+    test: impl FnOnce(&mut Registry<'_>, Resolved, Resolved, Option<Resolved>) -> Result<(), String>,
+) -> Result<(), String> {
     let mut generations = Generations::default();
     let mut stations = [StationSlot::default(); 2];
     let mut links = [LinkSlot::default(); 4];
-    let mut by_link = vec![None; 512];
+    let mut by_link = vec![None; if three { 768 } else { 512 }];
     let mut by_mld = [None; MLD_COUNT];
     let mut boots = [None; platform::MAX_DEVICES];
     boots[0] = Some(boot(0));
     boots[2] = Some(boot(2));
+    if three {
+        boots[1] = Some(boot(1));
+    }
     let mut registry = checked(Registry::new(
         &mut generations,
         boots,
@@ -251,7 +261,11 @@ fn with_links(
         &mut by_mld,
     ))?;
     let station = checked(registry.create_station(M, Mode::FirmwareMld))?;
-    for (spec, peer, association) in [(OLD, 81, true), (NEW, 154, false)] {
+    let third = spec(1, 4, 11, [2, 0, 0, 0, 0, 4]);
+    let members = [(OLD, 81, true), (NEW, 154, false)]
+        .into_iter()
+        .chain(three.then_some((third, 103, false)));
+    for (spec, peer, association) in members {
         let link = checked(registry.create_link(station, spec))?;
         let prepared = checked(registry.prepare_create(link, Kind::Default, &mut [0; 36]))?;
         checked(registry.publication(prepared.ticket()))?.commit();
@@ -320,41 +334,51 @@ fn with_links(
         },
         154,
     ))?;
-    test(&mut registry, old, new)
+    let other = if three {
+        Some(checked(registry.resolve(
+            wireless_ath12k::rx_route::Origin {
+                device: third.device,
+                boot: third.vif.radio.boot,
+                link: Some(third.hardware_link),
+                pdev: Some(third.pdev),
+            },
+            103,
+        ))?)
+    } else {
+        None
+    };
+    test(&mut registry, old, new, other)
 }
 
 fn begin(owner: &mut Owner, registry: &mut Registry<'_>, new: Resolved) -> Result<Ticket, String> {
     checked(owner.begin(registry, new, BINDING, stamp(100), ONE.saturating_add(999)))
 }
-const fn receipt(ticket: Ticket, side: Side, route: Resolved, producer: Producer) -> FenceReceipt {
-    FenceReceipt {
-        ticket,
-        side,
-        route,
-        producer,
-    }
+const fn receipt(ticket: Ticket, route: Resolved, producer: Producer) -> FenceReceipt {
+    FenceReceipt { ticket, route, producer }
 }
 fn data_fences(
     owner: &mut Owner,
+    registry: &Registry<'_>,
     ticket: Ticket,
     old: Resolved,
     new: Resolved,
 ) -> Result<(), String> {
-    for (side, route) in [(Side::Old, old), (Side::New, new)] {
+    for route in [old, new] {
         for producer in DATA {
-            checked(owner.fenced(receipt(ticket, side, route, producer)))?;
+            checked(owner.fenced(registry, receipt(ticket, route, producer)))?;
         }
     }
     Ok(())
 }
 fn event_fences(
     owner: &mut Owner,
+    registry: &Registry<'_>,
     ticket: Ticket,
     old: Resolved,
     new: Resolved,
 ) -> Result<(), String> {
-    for (side, route) in [(Side::Old, old), (Side::New, new)] {
-        checked(owner.fenced(receipt(ticket, side, route, Producer::Events)))?;
+    for route in [old, new] {
+        checked(owner.fenced(registry, receipt(ticket, route, Producer::Events)))?;
     }
     Ok(())
 }
@@ -411,15 +435,13 @@ fn each_data_and_event_barrier_is_independently_required() -> Result<(), String>
             checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(103)))?;
             // No event barrier may be recorded before response publication.
             assert_eq!(
-                owner.fenced(receipt(ticket, Side::Old, old, Producer::Events)),
+                owner.fenced(registry, receipt(ticket, old, Producer::Events)),
                 Err(Error::State)
             );
-            for (index, (side, route)) in
-                [(Side::Old, old), (Side::New, new)].into_iter().enumerate()
-            {
+            for (index, route) in [old, new].into_iter().enumerate() {
                 for (offset, producer) in DATA.into_iter().enumerate() {
                     if index * 8 + offset != omitted {
-                        checked(owner.fenced(receipt(ticket, side, route, producer)))?;
+                        checked(owner.fenced(registry, receipt(ticket, route, producer)))?;
                     }
                 }
             }
@@ -427,12 +449,8 @@ fn each_data_and_event_barrier_is_independently_required() -> Result<(), String>
                 let mut prepared =
                     Some(checked(owner.response(ticket, registry, None, stamp(104)))?);
                 checked(owner.response_published(&mut prepared))?;
-                let (side, route) = if omitted == 7 {
-                    (Side::New, new)
-                } else {
-                    (Side::Old, old)
-                };
-                checked(owner.fenced(receipt(ticket, side, route, Producer::Events)))?;
+                let route = if omitted == 7 { new } else { old };
+                checked(owner.fenced(registry, receipt(ticket, route, Producer::Events)))?;
             } else {
                 assert!(matches!(
                     owner.response(ticket, registry, None, stamp(104)),
@@ -487,11 +505,11 @@ fn success_requires_exact_ingress_response_publication_and_real_route_install() 
                 owner.indicate(ticket, boot(2), IND, stamp(103)),
                 Err(Error::Duplicate)
             );
-            let wrong = receipt(ticket, Side::New, old, Producer::Tx);
-            assert_eq!(owner.fenced(wrong), Err(Error::Identity));
-            data_fences(&mut owner, ticket, old, new)?;
+            let wrong = receipt(ticket, Resolved { boot: new.boot, ..old }, Producer::Tx);
+            assert_eq!(owner.fenced(registry, wrong), Err(Error::Identity));
+            data_fences(&mut owner, registry, ticket, old, new)?;
             assert_eq!(
-                owner.fenced(receipt(ticket, Side::New, new, Producer::Tx)),
+                owner.fenced(registry, receipt(ticket, new, Producer::Tx)),
                 Err(Error::Duplicate)
             );
             let mut prepared = Some(checked(owner.response(ticket, registry, None, stamp(104)))?);
@@ -532,7 +550,7 @@ fn success_requires_exact_ingress_response_publication_and_real_route_install() 
                     extension: 0x37
                 }))
             );
-            event_fences(&mut owner, ticket, old, new)?;
+            event_fences(&mut owner, registry, ticket, old, new)?;
             let mut actual = None;
             assert_eq!(
                 owner.commit(ticket, registry, stamp(108), |route| {
@@ -582,8 +600,8 @@ fn abort_timeout_and_failed_status_never_reopen_admission_without_restore() -> R
                 owner.restored(ticket, registry, |_| Ok(())),
                 Err(Error::State)
             );
-            data_fences(&mut owner, ticket, old, new)?;
-            event_fences(&mut owner, ticket, old, new)?;
+            data_fences(&mut owner, registry, ticket, old, new)?;
+            event_fences(&mut owner, registry, ticket, old, new)?;
             assert_eq!(
                 owner.restored(ticket, registry, |_| Err(Error::State)),
                 Err(Error::State)
@@ -610,11 +628,11 @@ fn ready(
 ) -> Result<(), String> {
     checked(owner.published(ticket, stamp(101)))?;
     checked(owner.indicate(ticket, boot(2), IND, stamp(102)))?;
-    data_fences(owner, ticket, old, new)?;
+    data_fences(owner, registry, ticket, old, new)?;
     let mut prepared = Some(checked(owner.response(ticket, registry, None, stamp(103)))?);
     checked(owner.response_published(&mut prepared))?;
     checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(104)))?;
-    event_fences(owner, ticket, old, new)
+    event_fences(owner, registry, ticket, old, new)
 }
 
 #[test]
@@ -755,7 +773,7 @@ fn contradictory_firmware_result_invalidates_original_success() -> Result<(), St
         let ticket = begin(&mut owner, registry, new)?;
         checked(owner.published(ticket, stamp(101)))?;
         checked(owner.indicate(ticket, boot(2), IND, stamp(102)))?;
-        data_fences(&mut owner, ticket, old, new)?;
+        data_fences(&mut owner, registry, ticket, old, new)?;
         let mut response = Some(checked(owner.response(ticket, registry, None, stamp(103)))?);
         checked(owner.response_published(&mut response))?;
         checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(104)))?;
@@ -767,7 +785,7 @@ fn contradictory_firmware_result_invalidates_original_success() -> Result<(), St
             Err(Error::Duplicate)
         );
         assert_eq!(owner.phase(), Phase::Recovery);
-        event_fences(&mut owner, ticket, old, new)?;
+        event_fences(&mut owner, registry, ticket, old, new)?;
         let mut installed = false;
         assert_eq!(
             owner.commit(ticket, registry, stamp(106), |_| {
@@ -794,8 +812,8 @@ fn original_event_after_held_ingress_barrier_requires_physical_retirement() -> R
                 if recovering {
                     checked(owner.published(ticket, stamp(101)))?;
                     checked(owner.abort(ticket))?;
-                    data_fences(&mut owner, ticket, old, new)?;
-                    event_fences(&mut owner, ticket, old, new)?;
+                    data_fences(&mut owner, registry, ticket, old, new)?;
+                    event_fences(&mut owner, registry, ticket, old, new)?;
                 } else {
                     ready(&mut owner, registry, ticket, old, new)?;
                 }
@@ -859,7 +877,7 @@ fn command_and_response_routes_are_independent_of_indication_ingress() -> Result
         assert_eq!(len, bytes.len());
         checked(owner.published(ticket, stamp(101)))?;
         checked(owner.indicate(ticket, old.boot, IND, stamp(102)))?;
-        data_fences(&mut owner, ticket, old, new)?;
+        data_fences(&mut owner, registry, ticket, old, new)?;
         let mut response = Some(checked(owner.response(ticket, registry, None, stamp(103)))?);
         let (response_boot, frame) = response.as_ref().ok_or("response")?.frame();
         assert_eq!(response_boot, new.boot);
@@ -867,7 +885,7 @@ fn command_and_response_routes_are_independent_of_indication_ingress() -> Result
         assert_eq!(frame, &[0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 0, 0, 0, 0]);
         checked(owner.response_published(&mut response))?;
         checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(104)))?;
-        event_fences(&mut owner, ticket, old, new)?;
+        event_fences(&mut owner, registry, ticket, old, new)?;
         assert_eq!(owner.commit(ticket, registry, stamp(105), |_| Ok(())), Ok(new));
         Ok(())
     })
@@ -976,6 +994,73 @@ fn migration_gate_prevents_peer_retirement_until_group_reset_is_joined() -> Resu
         assert!(registry.live_link(new.link).is_err());
         checked(registry.retire_link_after_reset(old.link, proof))?;
         checked(registry.retire_link_after_reset(new.link, proof))?;
+        checked(registry.retire_station_quiesced(old.station))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn three_link_migration_requires_every_original_producer_and_invalidates_old_routes() -> Result<(), String> {
+    use wireless_ath12k::peer;
+    with_members(true, |registry, old, new, other| {
+        let third = other.ok_or("third route")?;
+        let original_revisions = [
+            checked(registry.tx_revision(old.link))?,
+            checked(registry.tx_revision(new.link))?,
+            checked(registry.tx_revision(third.link))?,
+        ];
+        let mut owner = checked(Owner::new(registry, old))?;
+        let ticket = checked(owner.begin(
+            registry, new, Binding {
+                htt_boot: third.boot,
+                ..BINDING
+            },
+            stamp(100), ONE.saturating_add(999),
+        ))?;
+        checked(owner.published(ticket, stamp(101)))?;
+        checked(owner.indicate(ticket, third.boot, IND, stamp(102)))?;
+        data_fences(&mut owner, registry, ticket, old, new)?;
+        assert_eq!(registry.live_link(third.link), Err(peer::Error::Busy));
+        assert!(matches!(owner.response(ticket, registry, None, stamp(103)), Err(Error::State)));
+        for producer in DATA {
+            checked(owner.fenced(registry, receipt(ticket, third, producer)))?;
+        }
+        let mut response = Some(checked(owner.response(ticket, registry, None, stamp(103)))?);
+        checked(owner.response_published(&mut response))?;
+        checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(104)))?;
+        event_fences(&mut owner, registry, ticket, old, new)?;
+        assert_eq!(owner.commit(ticket, registry, stamp(105), |_| Ok(())), Err(Error::State));
+        checked(owner.fenced(registry, receipt(ticket, third, Producer::Events)))?;
+        checked(owner.commit(ticket, registry, stamp(105), |_| Ok(())))?;
+        for (route, revision) in [old, new, third].into_iter().zip(original_revisions) {
+            assert_ne!(checked(registry.tx_revision(route.link))?, revision);
+            assert_eq!(registry.live_link(route.link), Ok(route));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn three_link_reset_requires_all_original_boots_and_never_reopens_admission() -> Result<(), String> {
+    with_members(true, |registry, old, new, other| {
+        let third = other.ok_or("third route")?;
+        let mut owner = checked(Owner::new(registry, old))?;
+        let ticket = begin(&mut owner, registry, new)?;
+        checked(owner.published(ticket, stamp(101)))?;
+        checked(owner.abort(ticket))?;
+        let mut boots = [None; platform::MAX_DEVICES];
+        boots[0] = Some(old.boot);
+        boots[2] = Some(new.boot);
+        let partial = physical_fence(&boots)?;
+        assert_eq!(owner.retire(ticket, registry, partial.quiesced().ok_or("partial fence")?), Err(Error::Identity));
+        boots[1] = Some(third.boot);
+        let complete = physical_fence(&boots)?;
+        let proof = complete.quiesced().ok_or("complete fence")?;
+        checked(owner.retire(ticket, registry, proof))?;
+        for route in [old, new, third] {
+            assert!(registry.live_link(route.link).is_err());
+            checked(registry.retire_link_after_reset(route.link, proof))?;
+        }
         checked(registry.retire_station_quiesced(old.station))?;
         Ok(())
     })
