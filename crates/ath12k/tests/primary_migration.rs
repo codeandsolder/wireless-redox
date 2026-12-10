@@ -236,6 +236,65 @@ fn with_links(
     with_members(false, |registry, old, new, _| test(registry, old, new))
 }
 
+fn activate_member(
+    registry: &mut Registry<'_>,
+    station: wireless_ath12k::peer::StationId,
+    spec: LinkSpec,
+    peer: u16,
+    association: bool,
+) -> Result<(), String> {
+    let link = checked(registry.create_link(station, spec))?;
+    let prepared = checked(registry.prepare_create(link, Kind::Default, &mut [0; 36]))?;
+    checked(registry.publication(prepared.ticket()))?.commit();
+    checked(registry.map_link(
+        spec.device,
+        spec.vif.radio.boot,
+        PeerMap {
+            vdev: spec.vif.vdev.to_le_bytes()[0],
+            peer,
+            address: spec.address,
+            hardware: None,
+        },
+    ))?;
+    let params = Association {
+        nss: 1,
+        new_assoc: true,
+        mlo: Some(Mlo {
+            address: M,
+            flags: LinkFlags {
+                association,
+                ..LinkFlags::default()
+            },
+            peer_id: None,
+            ieee_link: u32::from(spec.ieee_link),
+            eml_cap: 0,
+            partners: &[],
+        }),
+        ..Association::default()
+    };
+    let prepared = checked(registry.prepare_associate(link, &params, &mut [0; MAX_BYTES]))?;
+    checked(registry.publication(prepared.ticket()))?.commit();
+    checked(registry.receive(
+        spec.vif.radio.boot,
+        WireEvent::Wmi(Event::Associated(Address {
+            vdev: spec.vif.vdev,
+            peer: spec.address,
+        })),
+    ))?;
+    if association {
+        checked(registry.map_mld(
+            spec.device,
+            spec.vif.radio.boot,
+            MloPeerMap {
+                firmware_id: 17,
+                address: M,
+            },
+        ))?;
+    }
+    checked(registry.activate(link))?;
+    Ok(())
+}
+
 fn with_members(
     three: bool,
     test: impl FnOnce(&mut Registry<'_>, Resolved, Resolved, Option<Resolved>) -> Result<(), String>,
@@ -266,55 +325,7 @@ fn with_members(
         .into_iter()
         .chain(three.then_some((third, 103, false)));
     for (spec, peer, association) in members {
-        let link = checked(registry.create_link(station, spec))?;
-        let prepared = checked(registry.prepare_create(link, Kind::Default, &mut [0; 36]))?;
-        checked(registry.publication(prepared.ticket()))?.commit();
-        checked(registry.map_link(
-            spec.device,
-            spec.vif.radio.boot,
-            PeerMap {
-                vdev: spec.vif.vdev.to_le_bytes()[0],
-                peer,
-                address: spec.address,
-                hardware: None,
-            },
-        ))?;
-        let params = Association {
-            nss: 1,
-            new_assoc: true,
-            mlo: Some(Mlo {
-                address: M,
-                flags: LinkFlags {
-                    association,
-                    ..LinkFlags::default()
-                },
-                peer_id: None,
-                ieee_link: u32::from(spec.ieee_link),
-                eml_cap: 0,
-                partners: &[],
-            }),
-            ..Association::default()
-        };
-        let prepared = checked(registry.prepare_associate(link, &params, &mut [0; MAX_BYTES]))?;
-        checked(registry.publication(prepared.ticket()))?.commit();
-        checked(registry.receive(
-            spec.vif.radio.boot,
-            WireEvent::Wmi(Event::Associated(Address {
-                vdev: spec.vif.vdev,
-                peer: spec.address,
-            })),
-        ))?;
-        if association {
-            checked(registry.map_mld(
-                spec.device,
-                spec.vif.radio.boot,
-                MloPeerMap {
-                    firmware_id: 17,
-                    address: M,
-                },
-            ))?;
-        }
-        checked(registry.activate(link))?;
+        activate_member(&mut registry, station, spec, peer, association)?;
     }
     let old = checked(registry.resolve(
         wireless_ath12k::rx_route::Origin {
@@ -930,7 +941,7 @@ fn shared_registry_fences_packet_admission_and_serializes_primary_owners() -> Re
                 pdev: Some(route.spec.pdev),
             };
             assert_eq!(registry.resolve(origin, route.peer.peer), Err(peer::Error::Busy));
-            assert_eq!(registry.resolve(origin, peer::MLD_BIT | 17), Err(peer::Error::Busy));
+            assert_eq!(registry.resolve(origin, peer::MLD_BIT | 0x11), Err(peer::Error::Busy));
             assert_eq!(registry.live_link(route.link), Err(peer::Error::Busy));
             assert_eq!(registry.mapped_link(route.link), Err(peer::Error::Busy));
             let snapshot = checked(registry.snapshot(route.link))?;

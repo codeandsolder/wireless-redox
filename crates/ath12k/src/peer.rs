@@ -227,7 +227,7 @@ struct Station {
 }
 
 /// The station owns a single migration admission gate. Only its original
-/// generation can inspect the two fenced routes or release the gate.
+/// generation can inspect the original fenced routes or release the gate.
 #[derive(Clone, Copy, Debug)]
 struct Migration {
     generation: NonZeroU64,
@@ -248,7 +248,7 @@ pub(crate) struct MigrationFinish<'a> {
 }
 
 impl MigrationFinish<'_> {
-    pub(crate) fn commit(self) {
+    pub(crate) const fn commit(self) {
         self.station.primary = Some(self.primary);
         self.station.migration = None;
     }
@@ -1908,7 +1908,7 @@ impl<'a> Registry<'a> {
 
     fn migration(&self, station: StationId, generation: NonZeroU64) -> Result<&Station, Error> {
         let station = self.station(station)?;
-        if !station.migration.is_some_and(|migration| migration.generation == generation) {
+        if station.migration.is_none_or(|migration| migration.generation != generation) {
             return Err(Error::WrongOperation);
         }
         Ok(station)

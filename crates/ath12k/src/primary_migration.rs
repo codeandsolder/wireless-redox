@@ -492,6 +492,7 @@ impl Owner {
         {
             return Err(Error::Identity);
         }
+        let destination_peer = new.peer.peer;
         let mut completion_bound = false;
         let mut htt_bound = false;
         registry.visit_live_links(old.station, |route| {
@@ -500,7 +501,7 @@ impl Owner {
         })?;
         if !completion_bound
             || !htt_bound
-            || binding.indication.peer != new.peer.peer
+            || binding.indication.peer != destination_peer
             || binding.indication.mld != mld
             || binding.indication.destination_chip >= 16
             || binding.indication.selector >= 16
