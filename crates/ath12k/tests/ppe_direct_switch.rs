@@ -138,11 +138,7 @@ impl wireless_ath12k::srng_hw::ExternalIo for WlanIo {
 
 #[test]
 fn original_wlan_ring_plan_preserves_external_backing_and_nonzero_indices() -> Result<(), String> {
-    use wireless_ath12k::{
-        ce_hw::Chip,
-        ppe_direct_switch::{WlanPlan, WlanRing},
-        srng_hw::Direction,
-    };
+    use wireless_ath12k::{ce_hw::Chip, ppe_direct_switch::WlanPlan};
     let rings = rings()?;
     let table = region(0x7000, 828)?;
     let initial = InitialIndices {
@@ -153,6 +149,19 @@ fn original_wlan_ring_plan_preserves_external_backing_and_nonzero_indices() -> R
     let mut io = WlanIo::default();
     check(plan.initialize(&mut io))?;
 
+    assert_ring_programming(&rings, table, &plan, &io)?;
+    assert_zeroed_regions(&io, rings.wbm().region())?;
+    assert_initialization_faults(&plan, &io);
+    Ok(())
+}
+
+fn assert_ring_programming(
+    rings: &Rings,
+    table: DmaRegion,
+    plan: &wireless_ath12k::ppe_direct_switch::WlanPlan<'_>,
+    io: &WlanIo,
+) -> Result<(), String> {
+    use wireless_ath12k::{ppe_direct_switch::WlanRing, srng_hw::Direction};
     // Stock physical ring identities and the device-wide pointer table
     // are independent of the order in which the software allocates rings.
     let expected = [
@@ -187,10 +196,11 @@ fn original_wlan_ring_plan_preserves_external_backing_and_nonzero_indices() -> R
     for (role, id, direction, base, head, offset, ring) in expected {
         let parameters = check(plan.parameters(role))?;
         let remote = region(table.address() + 4 * u64::from(id), 4)?;
-        assert_eq!(parameters.ring_id, id);
-        assert_eq!(parameters.direction, direction);
-        assert_eq!(parameters.remote, remote);
-        assert_eq!(parameters.ring, ring.region());
+        assert_eq!((parameters.ring_id, parameters.direction), (id, direction));
+        assert_eq!(
+            (parameters.remote, parameters.ring),
+            (remote, ring.region())
+        );
         assert_eq!(
             io.register(base),
             Some(u32::try_from(ring.region().address()).map_err(|e| e.to_string())?)
@@ -241,8 +251,7 @@ fn original_wlan_ring_plan_preserves_external_backing_and_nonzero_indices() -> R
         };
         assert_eq!(io.operations[enable_at - 2], seed);
     }
-    assert_zeroed_regions(&io, rings.wbm().region())?;
-    assert_initialization_faults(&plan, &io)
+    Ok(())
 }
 
 fn assert_zeroed_regions(io: &WlanIo, completion: DmaRegion) -> Result<(), String> {
@@ -264,7 +273,7 @@ fn assert_zeroed_regions(io: &WlanIo, completion: DmaRegion) -> Result<(), Strin
 fn assert_initialization_faults(
     plan: &wireless_ath12k::ppe_direct_switch::WlanPlan<'_>,
     io: &WlanIo,
-) -> Result<(), String> {
+) {
     // A failed operation may have reached hardware. Stop at that exact
     // prefix; no compensating pointer reset or backing reuse is inferred.
     for index in 0..io.operations.len() {
@@ -278,7 +287,6 @@ fn assert_initialization_faults(
         );
         assert_eq!(failing.operations, io.operations[..=index]);
     }
-    Ok(())
 }
 
 #[test]
