@@ -25,7 +25,7 @@ and establish a fresh one. An old binding cannot be reused to prepare
 a new command after reassociation.
 
 Tests on the campaign pinned nightly-2026-12-03 with managed sccache:
-105 CE ownership tests and 8 TWT dialog tests pass. New cases exercise
+105 CE ownership tests and 10 TWT dialog tests pass. New cases exercise
 the original endpoint, wrong boot/CE pipe/PDEV/secondary endpoint,
 malformed records, nested 64-bit TSF and an association update retaining
 the identical numeric firmware mapping. These are software results.
@@ -51,3 +51,79 @@ working nudge from an encoded request alone. Physical service windows,
 wake/teardown, reset behavior and power/latency measurements remain
 unqualified. No Wave7 hardware lease was acquired for this checkpoint;
 the native baseline and critical-path owners retain precedence.
+
+## Recovered radio-enable policy
+
+Static source evidence: Acer Predator T7c rootfs-067, original
+`lib/modules/5.4.213/umac.ko`, SHA-256
+`733d48b80b05f28bbedbb0639a8d25b79b682641c7150f0b72ca34d00f09292e`.
+`wlan_twt_cfg_init` (0x2cbd70–0x2cbf18) reads the configuration
+fields into the component; `wlan_twt_send_enable_cmd`
+(0x2cc258–0x2cc404) copies the sixteen fields in order into its
+zero-initialized host command structure. In the corresponding
+`wifi_3_0.ko`, `send_twt_enable_cmd_tlv` (0x33694–0x33878)
+copies those words after the translated PDEV.
+
+The stock `cfg_meta_lookup_table` in umac.ko .rodata begins at
+0x20e1c, with 493 entries of 28 bytes. The TWT entries occupy
+0x21618 through 0x21810. Each configuration value offset, type and
+range can be resolved through the string pointer and the numeric
+handler at 0x1ff4f8 (loads offset at entry+4, min/max at +16/+20).
+These are host configuration limits, not independently established
+firmware limits.
+
+| Word | Config offset | Original configuration name | Host domain |
+| --- | --- | --- | --- |
+| 0 | 0x134 | twt_sta_config_timer_ms | u32 |
+| 1 | 0x138 | twt_mbss_support | bool |
+| 2 | 0x13c | twt_default_slot_size | u32 |
+| 3 | 0x140 | twt_congestion_thresh_setup | 0–100 |
+| 4 | 0x144 | twt_congestion_thresh_teardown | 0–100 |
+| 5 | 0x148 | twt_congestion_thresh_critical | 0–100 |
+| 6 | 0x14c | twt_interference_thresh_teardown | 0–100 |
+| 7 | 0x150 | twt_interference_thresh_setup | 0–100 |
+| 8 | 0x154 | twt_min_no_sta_setup | 0–4096 |
+| 9 | 0x158 | twt_min_no_sta_teardown | 0–4096 |
+| 10 | 0x15c | twt_no_of_bcast_mcast_slots | 0–100 |
+| 11 | 0x160 | twt_min_no_twt_slots | 0–1000 |
+| 12 | 0x164 | twt_max_no_sta_twt | 0–1000 |
+| 13 | 0x168 | twt_mode_check_interval | u32 |
+| 14 | 0x16c | twt_add_sta_slot_interval | u32 |
+| 15 | 0x170 | twt_remove_sta_slot_interval | u32 |
+
+The named RadioPolicy type replaces the positional word array and
+enforces these recovered configuration ranges before encoding. The
+test verifies independent field positions and rejects out-of-domain
+values without modifying the destination. It deliberately does not
+choose policy defaults or infer timer units beyond the original names.
+
+The enable TLV flag construction at 0x33788–0x33820 maps host
+byte +0x4d bits 0/1/2 to wire bits 0/1/2, host byte +0x4e
+to bit 6, and conditionally, when byte +0x4c is nonzero,
+sets bit 3 and copies low bits of words +0x44/+0x48 to
+bits 4/5. In umac.ko, wlan_twt_send_enable_cmd sets byte
++0x4c to one, bit 1 of byte +0x4d to one and its bit 2
+from MBSS support. The responder enable path at 0x2cd018
+checks its configuration, sets word +0x44 to one and sets
+word +0x48 and byte +0x4d bit 0 from broadcast responder
+configuration. Preserve independently qualified flags; this static
+mapping is not yet a physical role or service enable receipt.
+The extended event/tx/rx registration entry points at
+0x2cc420–0x2cc438 are stubs in this stock host build, another
+reason not to infer live dialog service availability from their
+presence.
+
+The actual shipped file `ini/internal/global_i.ini` in rootfs-067
+(SHA-256 `e45f22d3e71b2db176213e81bb6c75da0ad4914488b4a42641af85d420282192`,
+lines 11–26) supplies the following reference policy in the above
+wire order:
+
+    5000 0 10 50 20 100 80 50 10 2 2 2 500 10000 1000 5000
+
+This is a stock shipped configuration, not a measured runtime
+command. The shipped `ini/global.ini` (SHA-256
+`e0c0475b835ae86c759157fe31452b379fe52b8811fde18f1f0ae8f8c1849b8c`,
+lines 124–126) selects `twt_enable=1`, `b_twt_enable=0`,
+`r_twt_enable=0`. These settings do not establish that the current
+physical radio advertises the relevant role or negotiated a service
+window. Never treat this reference policy as automatic admission.

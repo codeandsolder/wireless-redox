@@ -51,6 +51,10 @@ pub struct Extent {
 }
 
 impl Extent {
+    const fn new(start: usize, len: usize) -> Self {
+        Self { start, len }
+    }
+
     /// Borrow this validated extent from the exact returned packet.
     #[must_use = "bound the protocol payload to the validated CE completion"]
     pub fn bytes(self, packet: &[u8]) -> Option<&[u8]> {
@@ -200,10 +204,7 @@ impl Event {
             } => Self::Service {
                 endpoint,
                 service,
-                payload: Extent {
-                    start: 8,
-                    len: payload.len(),
-                },
+                payload: Extent::new(8, payload.len()),
                 poll_tx_pipe,
             },
             Inbound::Regulatory {
@@ -212,10 +213,7 @@ impl Event {
                 poll_tx_pipe,
             } => Self::Regulatory {
                 notice,
-                payload: Extent {
-                    start: 8,
-                    len: payload.len(),
-                },
+                payload: Extent::new(8, payload.len()),
                 poll_tx_pipe,
             },
             Inbound::Radar {
@@ -246,10 +244,7 @@ impl Event {
             } => Self::ManagementRx {
                 radio,
                 metadata: received.metadata(),
-                frame: Extent {
-                    start: 8 + received.offset(),
-                    len: received.bytes().len(),
-                },
+                frame: Extent::new(8 + received.offset(), received.bytes().len()),
                 poll_tx_pipe,
             },
             Inbound::ManagementTx {
@@ -265,10 +260,7 @@ impl Event {
                 poll_tx_pipe,
             } => Self::Twt {
                 radio,
-                payload: Extent {
-                    start: 8,
-                    len: payload.len(),
-                },
+                payload: Extent::new(8, payload.len()),
                 poll_tx_pipe,
             },
             Inbound::BeaconStatus {
@@ -292,10 +284,7 @@ impl Event {
                 receipt,
                 poll_tx_pipe,
             },
-            Inbound::RawHtt(payload) => Self::RawHtt(Extent {
-                start: 0,
-                len: payload.len(),
-            }),
+            Inbound::RawHtt(payload) => Self::RawHtt(Extent::new(0, payload.len())),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
         }
