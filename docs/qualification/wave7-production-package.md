@@ -1821,3 +1821,46 @@ package-input-seal-test.log, root-input-seal-test.log,
 coldboot-input-seal.log, coldboot-input-seal/).
 Private DTB, APK and root scratch trees removed. Actual production
 driver build and final images remain #355-dependent.
+
+### Exact selected DTB and prepared source reproduction (17:39 Warsaw)
+
+The package gates now independently invoke the actual OpenWrt
+Device/Build/dtb target in a private KDIR, with the selected
+TARGET_PATH, normal image flags and exact LINUX_DIR. No reconstructed
+compiler command, staged DTB substitution, config change or image
+rebuild. The result must equal the supplied FIT-bound DTB byte-for-byte.
+Both future 5G production NAND/RAM DTBs reproduced the previous
+02fa8c3e / 040da132 hashes from the actual selected image rules.
+The retained pre-recovery-IRQ DTB, a private changed model property
+and a foreign kernel build path are rejected. The pinned coldboot
+diagnostic DTB reproduces e407bb7046c1da564537e1fac08d3c19ea4c8f619f77c29b5b2b51962f1323ff
+exactly using its own selected rule.
+
+The downloaded archive is independently compared against the pinned
+Git archive as before. Both gates additionally compare every original
+path in the actual prepared package tree (before validation and again
+at final admission): regular file content and Git executable bit,
+directory type and symlink target. New files are rejected outside
+the actual generated Kbuild output locations, recognized OpenWrt
+stamps and package staging roots. Only the selected module's generated
+modpost C file is allowed; injected Rust sources and unrelated modpost
+sources are rejected. Real diagnostic prepared tree: 1164 original
+paths including 1032 files. Private copy tests reject changed content,
+changed executable bit, missing source, substituted symlink, extra
+Rust source and extra modpost source. This checks prepared source
+integrity, not a new independent full module compile.
+
+Full original diagnostic qualification PASS with both checks, 129
+authenticated APKs, 1011 root entries, unchanged root inventory digest
+2ecc993c947c33597e6f0afc43558e943a32c298e5cb90554426461154e737e6,
+and all four original coldboot FIT/kernel/config hashes unchanged.
+ShellCheck error gate and focused real DTB/source tests pass. No
+hardware access, no changes to the diagnostic source pin or artifacts.
+All private scratch outputs removed. Evidence in
+admissions/wave7-recovery-irqs-20261210/:
+diagnostic-exact-dtb-test.log, production-selected-dtb-build.log,
+prepared-source-test.log, coldboot-exact-source.log,
+coldboot-exact-source/. Final production module remains #355-gated.
+The coldboot kernel build directory itself now contains the RAM link
+configuration (expected after initramfs build); did not attempt a
+clean module rebuild against that changed normal build state.

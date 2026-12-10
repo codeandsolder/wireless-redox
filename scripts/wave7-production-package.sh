@@ -285,6 +285,41 @@ check_image_package_authenticity() (
     sha256sum -c "$scratch/installed-archives.sha256" > /dev/null || return 1
 )
 
+# Independently reproduce the actual selected image DTBs through the
+# OpenWrt Device/Build/dtb rules. A FIT containing the same altered DTB
+# as a staged file must not qualify as a build of the pinned board.
+check_image_dtb_replay() (
+    local tree=$1 kernel=$2 scratch=$3
+    shift 3
+    local replay input name
+    local -a targets=()
+    (( $# > 0 )) || fail 'at least one selected DTB required'
+    replay=$(mktemp -d "$scratch/dtb-replay.XXXXXXXX")
+    trap 'rm -rf -- "$replay"' EXIT
+    cat > "$replay/replay.mk" <<'MAKE'
+.PHONY: replay-dtb
+replay-dtb: export PATH := $(TARGET_PATH)
+replay-dtb: $(REPLAY_TARGETS)
+	test "$$(realpath -e "$(LINUX_DIR)")" = "$(EXPECTED_KERNEL)"
+MAKE
+    for input in "$@"; do
+        name=${input##*/}
+        [[ "$name" =~ ^image-ipq5332-acer-wave7-native-(5g|6g)(-coldboot)?(-initramfs)?\.dtb$ ]] ||
+            fail "invalid selected DTB name: $name"
+        test -f "$input" && test ! -L "$input" || fail "missing regular DTB: $input"
+        targets+=("$replay/$name")
+    done
+    make -C "$tree/target/linux/qualcommbe/image" "TOPDIR=$tree" "KDIR=$replay" \
+        "EXPECTED_KERNEL=$kernel" "REPLAY_TARGETS=${targets[*]}" \
+        -f Makefile -f "$replay/replay.mk" V=s -j1 replay-dtb > "$scratch/dtb-replay.log" 2>&1 ||
+        fail 'independent selected OpenWrt DTB build failed'
+    for input in "$@"; do
+        cmp -s "$input" "$replay/${input##*/}" ||
+            fail "DTB differs from original selected OpenWrt image rule: $input"
+        printf 'Exact independently rebuilt DTB: %s\n' "${input##*/}"
+    done
+)
+
 # Install the actual selected packages again under a fresh private root
 # and run OpenWrt's own root preparation, including postinstall scripts,
 # alternatives, service links and the selected board firmware overlay.
@@ -455,7 +490,7 @@ check_policy() {
 }
 
 check_source_archive() (
-    local repo=$1 tree=$2 archive=$3 source_revision=$4 work=$5 prefix
+    local repo=$1 tree=$2 archive=$3 source_revision=$4 work=$5 prepared=$6 module=$7 prefix
     # Verify the exact extracted source against the pinned Git tree,
     # including file names, contents, symlink destinations and executable bits.
     mkdir "$work/pinned" "$work/download"
@@ -470,7 +505,16 @@ check_source_archive() (
     cmp -s "$work/pinned.modes" "$work/download.modes" || fail 'source archive file modes differ'
     cmp "$work/download/$prefix/kernel/probe/patches/0002-genl-native-dispatch.patch" \
         "$tree/target/linux/qualcommbe/patches-6.18/0508-netlink-native-family-dispatch-and-socket-cookie.patch"
+    check_prepared_source "$tree" "$work/pinned/$prefix" "$prepared" "$module"
 )
+
+check_prepared_source() {
+    local tree=$1 pinned=$2 prepared=$3 module=$4 arch scripts
+    scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+    arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$tree/.config")
+    uv run --offline --no-project python -B "$scripts/wave7-source-inventory.py" \
+        "$pinned" "$prepared" "$module" "$arch"
+}
 
 # Use the actual Kbuild result, not a grep of Makefile syntax: a composite
 # can be selected by a conditional variable or other ordinary Kbuild rule.
@@ -592,9 +636,11 @@ main() (
         "$kernel/.vermagic" "$recipe" "$source_pin" "$inventory" "$archive" "$package" "$dfs_apk" "$receipt/image.apk" "$receipt/first.apk" "$receipt/second.apk" \
         "$receipt/openwrt-revision" "$receipt/source-inputs.sha256" "$receipt/apk.sha256" \
         "$receipt/first.clean.log" "$receipt/first.compile.log" "$receipt/second.clean.log" "$receipt/second.compile.log" > "$work/inputs.sha256"
+    check_image_dtb_replay "$tree" "$kernel" "$work" "$normal_dtb" "$ram_dtb"
     uv run --offline --no-project python -B "$tree/scripts/wave7/host/verify-wave7-native-rf.py" \
         "$band" "$normal_dtb" "$ram_dtb"
-    check_source_archive "$repo" "$tree" "$archive" "$source_revision" "$work"
+    check_source_archive "$repo" "$tree" "$archive" "$source_revision" "$work" \
+        "$image_base/wireless-redox-$source_revision" "$module"
     check_image_package_authenticity "$tree" "$root" "$work" "$release" "$abi" "$package" "$dfs_apk"
     check_image_root_replay "$tree" "$root" "$work" "$work/root-replay.json"
     "$tree/scripts/wave7/host/verify-wave7-apk-signatures.sh" "$tree" "$root" "$work" \
@@ -749,6 +795,8 @@ main() (
     sha256sum "$binary" "$installed" "$root/etc/wave7/native-radio-policy"
     uv run --offline --no-project python -B "$(dirname "$(realpath "$0")")/wave7-root-inventory.py" \
         --verify-report "$root" "$work/root-replay.json"
+    check_prepared_source "$tree" "$work/pinned/wireless-redox-$source_revision" \
+        "$image_base/wireless-redox-$source_revision" "$module"
     sha256sum -c "$work/inputs.sha256"
     sha256sum -c "$work/installed-archives.sha256"
     test "$(git -C "$tree" rev-parse HEAD)" = "$owrt_revision"

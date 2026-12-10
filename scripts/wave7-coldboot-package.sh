@@ -64,7 +64,10 @@ sha256sum "$fit" "$base/vmlinux-initramfs" "$base/vmlinux-initramfs.debug" "$dtb
     "$kernel/include/config/kernel.release" "$pin" "$archive" "$vendor" \
     "$inventory" "$tree/public-key.pem" "$package_repo/packages.adb" \
     "$native_apk" "$dfs_apk" "$regdb_apk" "$installed" > "$evidence/inputs.sha256"
-check_source_archive "$repo" "$tree" "$archive" "$revision" "$work"
+check_image_dtb_replay "$tree" "$kernel" "$work" "$dtb"
+cp "$work/dtb-replay.log" "$evidence/"
+check_source_archive "$repo" "$tree" "$archive" "$revision" "$work" \
+    "$base/wireless-redox-$revision" "$module"
 "$tree/scripts/wave7/host/check-native-coldboot-kernel.sh" "$kernel/.config"
 check_kernel_frame_gate "$kernel/.config"
 check_kernel_crypto "$kernel/.config"
@@ -134,6 +137,8 @@ check_clean_tree "$tree"
 test "$(git -C "$tree" rev-parse HEAD)" = "$owrt_revision"
 uv run --offline --no-project python -B "$here/wave7-root-inventory.py" \
     --verify-report "$root" "$evidence/root-replay.json"
+check_prepared_source "$tree" "$work/pinned/wireless-redox-$revision" \
+    "$base/wireless-redox-$revision" "$module"
 sha256sum -c "$evidence/inputs.sha256"
 sha256sum -c "$evidence/installed-archives.sha256"
 printf '%s\n' verified-diagnostic-ram > "$evidence/status"
