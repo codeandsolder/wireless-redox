@@ -206,3 +206,166 @@ fn one_active_mld_link_preserves_raw_noise_and_rate_evidence() -> Result<(), Str
     assert_eq!(txop_errors, 2);
     Ok(())
 }
+
+/// Replay the original captured RXD0 and report words; the other three
+/// header words are intentionally opaque test bytes, not captured data.
+fn replay_dma(header: u32, length: usize, offset: usize, raw: [u32; 12]) -> Result<Status, String> {
+    use wireless_mt7925::mac_txs::Reports;
+    assert_eq!(offset, 16);
+    let mut wire = vec![0xa5; offset];
+    wire[..4].copy_from_slice(&header.to_le_bytes());
+    wire.extend(raw.into_iter().flat_map(u32::to_le_bytes));
+    assert_eq!(wire.len(), length);
+    let mut reports = Reports::parse(wire.chunks(7)).map_err(|error| format!("{error:?}"))?;
+    let status = reports.next().ok_or("missing physical report")?;
+    assert_eq!(status.raw, raw);
+    assert_eq!(reports.next(), None);
+    Ok(status)
+}
+
+fn replay_format_one_owner(status: Status) -> Result<(), String> {
+    use core::num::NonZeroU64;
+    use wireless_mac80211::rate_quality::{Counts, Traffic};
+    use wireless_mt7925::{
+        mac_txs::ReportFormat,
+        session::Epoch,
+        status::{Observation, Pool, Slot, Station},
+        tx_status_telemetry::AckPolicy,
+    };
+    // These are hosted replay owners, not a claim about a native live
+    // station epoch. The actual original request is verified separately.
+    let epoch = Epoch {
+        device: NonZeroU64::MIN,
+        generation: NonZeroU64::MIN,
+    };
+    let station = Station {
+        epoch,
+        wlan: status.wlan,
+        incarnation: NonZeroU64::MIN,
+    };
+    let mut pool =
+        Pool::new(station, [Slot::vacant()]).map_err(|(error, _)| format!("{error:?}"))?;
+    let ticket = pool
+        .reserve(ReportFormat::FormatOne)
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(ticket.pid(), status.pid);
+    pool.publish(ticket).map_err(|error| format!("{error:?}"))?;
+    assert_eq!(pool.report(epoch, status, 100), Observation::Stored);
+    let completion = pool
+        .retire(ticket, (), 101)
+        .map_err(|error| format!("{:?}", error.reason))?
+        .ok_or("missing joined owner")?;
+    let matched = completion
+        .receipt()
+        .telemetry()
+        .ok_or("missing matched report")?;
+    assert_eq!(matched.report().status().raw, status.raw);
+    assert_eq!(matched.report().traffic(), Traffic::Unknown);
+    assert_eq!(matched.packet_ack(AckPolicy::Required), None);
+    assert_eq!(
+        matched.packet_counts(AckPolicy::Required, 1442),
+        Counts::default()
+    );
+    Ok(())
+}
+
+#[test]
+fn physical_format_selector_is_not_an_aggregate_counter_contract() -> Result<(), String> {
+    const CAPTURE: &str = include_str!("fixtures/wyse-txs-format-aba-20261210.txt");
+    let mut formats = [[0; 2]; 3];
+    let mut joined = [0; 3];
+    let mut inconsistent_counts = 0;
+    let mut packet_like_counts = [0; 3];
+    let mut large_format_one = 0;
+    let mut last_time = [0; 3];
+    for line in CAPTURE.lines().filter(|line| !line.starts_with('#')) {
+        let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+        let [
+            case,
+            phase,
+            host,
+            header,
+            length,
+            offset,
+            request,
+            payload,
+            words @ ..,
+        ] = fields.as_slice()
+        else {
+            return Err("invalid physical row".into());
+        };
+        let index = match *case {
+            "A0" => 0,
+            "B1" => 1,
+            "A1" => 2,
+            _ => return Err("unknown trial case".into()),
+        };
+        let time = host.parse::<u64>().map_err(|error| error.to_string())?;
+        assert!(time >= last_time[index]);
+        last_time[index] = time;
+        let raw = words
+            .iter()
+            .map(|word| u32::from_str_radix(word, 16))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+            .try_into()
+            .map_err(|_| "not a complete original record")?;
+        let status = replay_dma(
+            u32::from_str_radix(header, 16).map_err(|error| error.to_string())?,
+            length
+                .parse()
+                .map_err(|error: core::num::ParseIntError| error.to_string())?,
+            offset
+                .parse()
+                .map_err(|error: core::num::ParseIntError| error.to_string())?,
+            raw,
+        )?;
+        assert!(status.host_report());
+        assert_eq!((status.wlan, status.pid, status.band), (2, 3, 0));
+        *formats[index]
+            .get_mut(usize::from(status.format))
+            .ok_or("format")? += 1;
+        if *request == "-" {
+            assert_eq!(*payload, "-");
+        } else {
+            let txd5 = u32::from_str_radix(request, 16).map_err(|error| error.to_string())?;
+            assert_eq!(txd5 & 0xff, u32::from(status.pid));
+            assert_ne!(txd5 & 0x400, 0);
+            assert_eq!((txd5 >> 8) & 1, u32::from(status.format));
+            let size = payload.parse::<u32>().map_err(|error| error.to_string())?;
+            if status.format == 1 && *phase == "large" {
+                assert_eq!(size, 1442);
+                large_format_one += 1;
+            }
+            joined[index] += 1;
+        }
+        let report = status.telemetry().ok_or("unsupported physical format")?;
+        if status.format == 1 {
+            assert_eq!(index, 1);
+            let [_, _, _, _, _, five, six, seven, ..] = status.raw;
+            assert_eq!(report.body(), Body::FormatOne([five, six, seven]));
+            assert_eq!(status.acknowledged(), None);
+            // The putative aggregate counts would have more failures
+            // than TXs; this is not a measured failure or byte count.
+            if six >> 24 > five >> 24 {
+                inconsistent_counts += 1;
+            }
+            // Packet-like layout is a diagnostic observation only.
+            assert_eq!(five >> 30, 3);
+            *packet_like_counts
+                .get_mut(((five >> 25) & 31) as usize)
+                .ok_or("count")? += 1;
+            assert_eq!(seven >> 16, 0xffff);
+            replay_format_one_owner(status)?;
+        } else {
+            assert!(matches!(report.body(), Body::Packet(_)));
+        }
+        assert_eq!(status.raw[8..], [0xdead_beef; 4]);
+    }
+    assert_eq!(formats, [[38, 0], [3, 34], [37, 0]]);
+    assert_eq!(joined, [34, 33, 33]);
+    assert_eq!(inconsistent_counts, 32);
+    assert_eq!(packet_like_counts, [0, 33, 1]);
+    assert_eq!(large_format_one, 15);
+    Ok(())
+}

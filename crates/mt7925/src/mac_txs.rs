@@ -74,15 +74,15 @@ impl Prefix {
     }
 }
 
-/// Host-requestable TX status body format. Formats 2 and 3 have no
+/// Host-requestable TX status format code. Formats 2 and 3 have no
 /// qualified MT7925 request/ownership contract.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum ReportFormat {
     /// Per-packet terminal report.
     Packet = 0,
-    /// Format-one raw aggregate report.
-    Aggregate = 1,
+    /// Alternate format tag; body semantics are not qualified on MT7925.
+    FormatOne = 1,
 }
 
 impl ReportFormat {
@@ -91,7 +91,7 @@ impl ReportFormat {
     pub const fn decode(code: u8) -> Option<Self> {
         match code {
             0 => Some(Self::Packet),
-            1 => Some(Self::Aggregate),
+            1 => Some(Self::FormatOne),
             _ => None,
         }
     }
@@ -157,7 +157,7 @@ impl Status {
 
     /// Packet ACK evidence for a matched, ACK-eligible host report.
     ///
-    /// Format one carries aggregate counts, not a terminal packet ACK.
+    /// Format one has an unqualified body, not terminal packet ACK evidence.
     /// The ACK/RTS/queue timeout bits identify a failed packet; BIP,
     /// TXOP or Block Ack error alone cannot establish a positive ACK.
     /// Power-save and aggregation indicators are not errors.

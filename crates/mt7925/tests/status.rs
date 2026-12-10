@@ -672,8 +672,8 @@ fn latest_report_order_rejects_replay_regression_and_incomparable_ties() -> Resu
 fn report_format_qualifies_live_and_quarantined_pid_in_both_arrival_orders() -> Result<(), Error> {
     let key = station(2, 1, 1)?;
     for (expected, foreign) in [
-        (ReportFormat::Packet, ReportFormat::Aggregate),
-        (ReportFormat::Aggregate, ReportFormat::Packet),
+        (ReportFormat::Packet, ReportFormat::FormatOne),
+        (ReportFormat::FormatOne, ReportFormat::Packet),
     ] {
         for retirement_first in [false, true] {
             let mut pool = pool::<1>(key)?;

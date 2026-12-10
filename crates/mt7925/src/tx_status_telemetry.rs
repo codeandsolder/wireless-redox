@@ -140,34 +140,20 @@ impl Packet {
     }
 }
 
-/// Format-one MPDU count and byte fields, with the original wire extent.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Mpdu {
-    /// Eight-bit count.
-    pub count: u8,
-    /// Twenty-four-bit byte field; coverage/retry inclusion is unqualified.
-    pub bytes: u32,
-}
-
-/// Format-one counters. No inferred success, per-packet ACK, delivered
-/// payload, or retry denominator may be derived from these fields alone.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Aggregate {
-    /// MPDU TX fields.
-    pub tx: Mpdu,
-    /// MPDU fail fields.
-    pub fail: Mpdu,
-    /// MPDU retry fields.
-    pub retry: Mpdu,
-}
-
-/// Mutually exclusive interpretation of words five through seven.
+/// Format-qualified interpretation of words five through seven.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Body {
-    /// Format zero.
+    /// Physically observed format-zero packet layout.
     Packet(Packet),
-    /// Format one; not the distinct MT7928/PPDU scaled counter format.
-    Aggregate(Aggregate),
+    /// Original format-one words, with no claimed MPDU counter semantics.
+    ///
+    /// The reference masks suggest eight-bit counts and 24-bit byte
+    /// fields. Actual MT7925 format-one reports contradict that
+    /// interpretation (e.g. failure code 255 exceeds TX code 194 in
+    /// successful traffic). Keep these words opaque until their producer
+    /// contract is established, rather than relabelling them as packet
+    /// or aggregate measurements.
+    FormatOne([u32; 3]),
 }
 
 /// Borrowed wire telemetry, including reports that have no live PID owner.
@@ -178,13 +164,6 @@ pub struct Report<'a> {
 
 const fn bits(word: u32, shift: u32, mask: u32) -> u8 {
     ((word >> shift) & mask).to_le_bytes()[0]
-}
-
-const fn mpdu(word: u32) -> Mpdu {
-    Mpdu {
-        count: word.to_le_bytes()[3],
-        bytes: word & 0x00ff_ffff,
-    }
 }
 
 impl Status {
@@ -269,8 +248,8 @@ impl Prefix {
 }
 
 impl Report<'_> {
-    /// Interpret the overlapping format-specific fields exactly once.
-    #[must_use = "keep packet and aggregate fields in separate namespaces"]
+    /// Interpret only the physically qualified format-specific fields.
+    #[must_use = "do not promote alternate format codes to qualified counters"]
     pub const fn body(self) -> Body {
         let [_, _, _, _, _, five, six, seven, ..] = self.status.raw;
         if self.status.format == 0 {
@@ -283,16 +262,12 @@ impl Report<'_> {
                 rcpi_codes: seven.to_le_bytes(),
             })
         } else {
-            Body::Aggregate(Aggregate {
-                tx: mpdu(five),
-                fail: mpdu(six),
-                retry: mpdu(seven),
-            })
+            Body::FormatOne([five, six, seven])
         }
     }
 
     /// A known traffic class is only available from format zero's `QoS` bit.
-    #[must_use = "do not assign traffic from an aggregate-only field"]
+    #[must_use = "do not assign traffic from an unqualified body"]
     pub const fn traffic(self) -> rate_quality::Traffic {
         match self.body() {
             Body::Packet(packet) if packet.qos => match Tid::new(bits(self.status.raw[0], 26, 7)) {
@@ -300,7 +275,7 @@ impl Report<'_> {
                 None => rate_quality::Traffic::Unknown,
             },
             Body::Packet(_) => rate_quality::Traffic::NonQos,
-            Body::Aggregate(_) => rate_quality::Traffic::Unknown,
+            Body::FormatOne(_) => rate_quality::Traffic::Unknown,
         }
     }
 }
@@ -360,7 +335,7 @@ impl<'a> Matched<'a> {
     }
 
     /// Qualified terminal packet ACK, only for format zero with explicit
-    /// original ACK eligibility. Aggregate counters and ambiguous error
+    /// original ACK eligibility. Format one and ambiguous error
     /// combinations cannot establish an ACK.
     #[must_use = "unknown acknowledgement is not a successful transmission"]
     pub const fn packet_ack(self, policy: AckPolicy) -> Option<bool> {

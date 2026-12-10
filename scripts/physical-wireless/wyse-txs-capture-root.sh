@@ -27,7 +27,8 @@ echo BEFORE
 uname -r
 iw dev "$iface" link
 printf '%s\n' "$before_route"
-modinfo -F srcversion mt7925_common
+printf "runtime_srcversion=%s\n" "$(cat /sys/module/mt7925_common/srcversion)"
+printf "installed_srcversion=%s\n" "$(modinfo -F srcversion mt7925_common)"
 for symbol in mt7925_mac_add_txs mt7925_rx_check; do
     rg -q "^$symbol " "$tracefs/available_filter_functions"
 done

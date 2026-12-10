@@ -156,7 +156,7 @@ fn txd_status_policy_and_ethernet_type_length_are_independent() -> Result<(), ma
             span,
             Request {
                 pid,
-                report_format: ReportFormat::Aggregate,
+                report_format: ReportFormat::FormatOne,
                 ..REQUEST
             },
         );
