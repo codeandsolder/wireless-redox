@@ -1074,6 +1074,32 @@ impl<P: htc::Protocol> Owner<P> {
         Ok(Progress::Advanced)
     }
 
+    // Keep diagnostic formatting and its borrowed firmware report out of
+    // the already large startup state-machine frame.
+    #[inline(never)]
+    fn retain_calibration_version(
+        state: &State<P>,
+        boot: &mut Boot<impl AsRef<[u8]>>,
+    ) -> core::result::Result<(), Failure> {
+        if let Some(wireless_ath12k::wmi_calibration::State::Reported(observation)) = state
+            .controller
+            .calibration_version()
+            .map_err(Failure::Ingress)?
+        {
+            if boot
+                .observe_calibration_version(observation)
+                .map_err(Failure::Firmware)?
+            {
+                kernel::pr_info!(
+                    "Wave7 calibration-version boot={:?} report={:?}\n",
+                    observation.boot(),
+                    observation.report(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Drive all mandatory pre-runtime control messages under the same
     /// publication gate. No peer worker is synchronously joined or waited on.
     #[inline(never)]
@@ -1110,22 +1136,7 @@ impl<P: htc::Protocol> Owner<P> {
                 _ => Err(EINVAL.into()),
             };
         }
-        if let Some(wireless_ath12k::wmi_calibration::State::Reported(observation)) = state
-            .controller
-            .calibration_version()
-            .map_err(Failure::Ingress)?
-        {
-            if boot
-                .observe_calibration_version(observation)
-                .map_err(Failure::Firmware)?
-            {
-                kernel::pr_info!(
-                    "Wave7 calibration-version boot={:?} report={:?}\n",
-                    observation.boot(),
-                    observation.report(),
-                );
-            }
-        }
+        Self::retain_calibration_version(&state, boot)?;
         if state.stage == Stage::Runtime {
             state.controller.startup_state().map_err(Failure::Ingress)?;
             return Ok(Progress::Runtime);
