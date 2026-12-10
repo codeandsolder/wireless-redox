@@ -260,7 +260,9 @@ fn wave7_names_use_real_hardware_profile_and_child_number() -> Result<(), Error>
 
 use std::collections::BTreeMap;
 use wireless_ath12k::{
-    firmware_files::{BOARD_BYTES, LoadError, Loader, Name, PATH_BYTES, Request, Selector},
+    firmware_files::{
+        ArtifactSource, BOARD_BYTES, LoadError, Loader, Name, PATH_BYTES, Request, Selector,
+    },
     qmi_download::File,
 };
 
@@ -328,7 +330,7 @@ fn real_loader_selection_preserves_container_extent_and_transfer_kind() -> Resul
         b"regdb",
     )
     .map_err(check)?;
-    let mut bdf = vec![0x42; BOARD_BYTES + 37];
+    let mut bdf = vec![0x42; BOARD_BYTES];
     bdf[..4].copy_from_slice(b"\x7fELF");
     record(&mut board, Namespace::Board, &[exact.bytes()], &bdf).map_err(check)?;
     files
@@ -345,7 +347,14 @@ fn real_loader_selection_preserves_container_extent_and_transfer_kind() -> Resul
         return Err("wrong board file".into());
     };
     assert_eq!(board_id, 0x53);
-    assert_eq!(bytes.as_ref(), &bdf[..BOARD_BYTES]);
+    assert_eq!(bytes.as_ref(), &bdf);
+    assert_eq!(
+        bytes.source(),
+        ArtifactSource::Container {
+            namespace: Namespace::Board,
+            matched: Match::Exact,
+        }
+    );
     assert_eq!(
         files.requests,
         [b"ath12k/QCN6432/hw1.0/board-2.bin".to_vec()]
@@ -364,6 +373,13 @@ fn real_loader_selection_preserves_container_extent_and_transfer_kind() -> Resul
         return Err("wrong regulatory file".into());
     };
     assert_eq!(bytes.as_ref(), b"regdb");
+    assert_eq!(
+        bytes.source(),
+        ArtifactSource::Container {
+            namespace: Namespace::Regulatory,
+            matched: Match::Default,
+        }
+    );
     Ok(())
 }
 
@@ -415,6 +431,15 @@ fn standalone_stock_files_and_calibration_have_one_native_download_path() -> Res
         assert_eq!(board_id, 0x53);
         assert_eq!(actual, kind);
         assert_eq!(bytes.as_ref().len(), length);
+        assert_eq!(
+            bytes.source(),
+            match kind {
+                BoardKind::Binary => ArtifactSource::Standalone(Namespace::Board),
+                BoardKind::Regdb => ArtifactSource::Standalone(Namespace::Regulatory),
+                BoardKind::Calibration => ArtifactSource::DefaultCalibration,
+                BoardKind::Elf => return Err("unexpected ELF".into()),
+            }
+        );
     }
     let Some(File::Ini(bytes)) = selector
         .select(&mut files, Request::Ini)
@@ -490,5 +515,68 @@ fn corrupt_or_failed_preferred_file_is_not_treated_as_missing() -> Result<(), Er
         selector.manifest(&mut files),
         Err(LoadError::Format(Error::Magic))
     ));
+    Ok(())
+}
+
+#[test]
+fn oversized_selected_artifact_is_not_silently_truncated_or_replaced() -> Result<(), Error> {
+    let selector = hybrid()?;
+    let mut files = Files::default();
+    let mut board = container(BOARD);
+    let exact = ID.exact(selector.variant)?;
+    record(
+        &mut board,
+        Namespace::Board,
+        &[exact.bytes()],
+        &vec![0x42; BOARD_BYTES + 1],
+    )?;
+    files.insert(selector, "board-2.bin", Ok(board))?;
+    files.insert(selector, "board.bin", Ok(vec![0x42; 100_352]))?;
+    assert!(matches!(
+        selector.select(&mut files, Request::Board(ID)),
+        Err(LoadError::Format(Error::Extent))
+    ));
+    assert_eq!(files.requests.len(), 1);
+    files.insert(
+        selector,
+        "cal-ahb-wifi.bin",
+        Ok(vec![0x42; BOARD_BYTES + 1]),
+    )?;
+    files.insert(selector, "caldata_1.bin", Ok(vec![0x42; 100_352]))?;
+    assert!(matches!(
+        selector.select(
+            &mut files,
+            Request::Calibration {
+                identity: ID,
+                eeprom: false
+            }
+        ),
+        Err(LoadError::Format(Error::Extent))
+    ));
+    assert_eq!(files.requests.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn device_calibration_source_is_not_mislabeled_as_default() -> Result<(), String> {
+    let selector = hybrid().map_err(|e| format!("{e:?}"))?;
+    let mut files = Files::default();
+    files
+        .insert(selector, "cal-ahb-wifi.bin", Ok(vec![0x42; 100_352]))
+        .map_err(|e| format!("{e:?}"))?;
+    let Some(File::Board { bytes, .. }) = selector
+        .select(
+            &mut files,
+            Request::Calibration {
+                identity: ID,
+                eeprom: false,
+            },
+        )
+        .map_err(|e| format!("{e:?}"))?
+    else {
+        return Err("missing original device calibration".into());
+    };
+    assert_eq!(bytes.source(), ArtifactSource::DeviceCalibration);
+    assert_eq!(files.requests.len(), 1);
     Ok(())
 }
