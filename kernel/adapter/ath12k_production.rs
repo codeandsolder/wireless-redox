@@ -37,6 +37,12 @@ pub(super) const OF_IDS: IdArray<of::DeviceId, (), 2> = IdArray::new([
     (of::DeviceId::new(kernel::c_str!("qcom,qcn6432-wifi")), ()),
 ]);
 
+// The loadable production module exports the very same table used by the
+// platform driver's probe. The explicitly loaded cold-boot diagnostic
+// must never acquire automatic module aliases.
+#[cfg(not(wireless_redox_cold_boot))]
+kernel::module_device_table!("of", NATIVE_WAVE7, OF_IDS);
+
 struct ModulePin;
 
 impl ModulePin {
