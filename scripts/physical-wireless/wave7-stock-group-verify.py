@@ -16,6 +16,7 @@ def require(condition, message):
 
 def verify(receipt, mode):
     control_restored = True
+    requested_mode = mode
     def one(pattern, source):
         matches = re.findall(pattern, source, re.MULTILINE)
         require(len(matches) == 1, f"expected one {pattern}, found {len(matches)}")
@@ -53,6 +54,43 @@ def verify(receipt, mode):
     retire = int(one(r"wave7-group: retire ns=(\d+)$", logs))
     require(max(off.values()) < min(joined.values()) <= max(joined.values()) < retained < retire,
             "OFF/join/retire ordering")
+    if mode == "fw-teardown":
+        eligible, started = one(r"wave7-group: teardown-begin eligible=([01]) ns=(\d+)$", logs)
+        started = int(started)
+        require(started < min(off.values()), "WMI teardown began after OFF")
+        if eligible == "1":
+            done, invalid, count, poll, finished = one(
+                r"wave7-group: teardown-end done=([01]) invalid=([01]) count=(\d+) poll=(\d+) ns=(\d+)$", logs)
+            count,poll,finished = map(int,(count,poll,finished))
+            require(started < finished < min(off.values()) and poll <= 300, "WMI teardown wait order")
+            rows = re.findall(r"wave7-group: teardown-slot member=(\S+) pdev=(\d+) begin=(\d+) sent=(\d+) result=(-?\d+) events=(\d+) event=(\d+) status=([0-9a-f]{8})$", logs, re.MULTILINE)
+            require(count == len(rows) == len({(r[0],r[1]) for r in rows})
+                    and {r[0] for r in rows} == MEMBERS, "incomplete original WMI teardown inventory")
+            all_matched = True
+            for m,pdev,submitted,sent,result,events,event,status in rows:
+                submitted,sent,result,events,event,status = map(int,(submitted,sent,result,events,event,int(status,16)))
+                require((not submitted or started < submitted < finished)
+                        and (not sent or submitted and submitted <= sent < finished)
+                        and (not event or started < event < finished)
+                        and bool(events) == bool(event), "invalid WMI teardown event timing")
+                matched = bool(submitted and sent and result == 0 and events == 1
+                               and submitted <= event and status == 0)
+                all_matched &= matched
+                print(f"{m} pdev={pdev}: WMI teardown sent={bool(sent)} result={result} events={events} status={status:#x} matched={matched}; not fenced")
+            require((done == "1") == (invalid == "0" and all_matched), "teardown completion flag contradicts history")
+        else:
+            require("wave7-group: teardown-end " not in logs and "wave7-group: teardown-slot " not in logs,
+                    "ineligible teardown tracker unexpectedly used")
+            done,finished = "0",started
+        if done == "1":
+            mode = "fw-peer-idle"
+            require(all(finished < int(ns) for ns in re.findall(r"wave7-group: fw-tqm-hold .* ns=(\d+)$", logs,re.MULTILINE)),
+                    "gate operation preceded WMI teardown completion")
+        else:
+            mode = "observe"
+            require(not re.search(r"wave7-group: (?:fw-tqm-hold|fw-tqm-pair|rxmlo-trial|tqmmlo-trial|idle-request|idle-experiment) ", logs),
+                    "gate or idle operation after failed WMI teardown barrier")
+        print(f"Original WMI MLO teardown complete={done}, eligible={eligible}; not fenced")
     barrier = retained
     if mode in ("halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-tqm-idle", "fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache"):
         _, elapsed = one(r"wave7-group: ce-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
@@ -450,7 +488,7 @@ def verify(receipt, mode):
             require((int(ns) < int(pair_ns) if p == "0" else off[m] < int(ns) < min(joined.values()) if p == "1"
                      else retained < int(ns) < retire), "REO cache sample ordering")
         print("Original REO command/status ring observed, no status consumed; not fenced")
-    if mode == "fw-sequencer" or (mode in ("fw-block-request", "fw-tqm-cache") and "wave7-group: idle-experiment " in logs):
+    if mode == "fw-sequencer" or (mode in ("fw-block-request", "fw-tqm-cache") and "wave7-group: idle-experiment " in logs) or (requested_mode == "fw-teardown" and mode == "fw-peer-idle"):
         steps = re.findall(r"wave7-group: idle-step member=(\S+) phase=(before|held|final|restored) poll=(\d+) fsm=([0-9a-f]{8}) intf=([0-9a-f]{8}) err=([0-9a-f]{8}) signal=([0-9a-f]{8}) nonempty=([0-9a-f]{8}) wbm=([0-9a-f]{8}) sequence=([0-9a-f]{8}) reo=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
         histories = re.findall(r"wave7-group: idle-history member=(\S+) stored=(\d+) changes=(\d+) ns=(\d+)$", logs, re.MULTILINE)
         require(len(histories) == 2 and {r[0] for r in histories} == MEMBERS, "missing sequencer history")
@@ -653,7 +691,7 @@ def verify(receipt, mode):
             elif Decimal(timestamp) * ns < retire:
                 completions[parts[1]] += 1
     require(set(frees) == MEMBERS, "missing coherent retirement for a member")
-    print(f"{mode}: {entries} complete events; both OFF/join acknowledgements; "
+    print(f"{requested_mode}: {entries} complete events; both OFF/join acknowledgements; "
           f"no early coherent frees; early streaming unmaps {dict(completions)}; "
           f"coherent frees {dict(frees)}; restored AP; not fenced")
     return control_restored
@@ -662,7 +700,7 @@ def verify(receipt, mode):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt", type=Path)
-    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-early", "fw-tqm", "fw-tqm-hold", "fw-tqm-idle", "fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle", "fw-tqmmlo-hold", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache", "fw-cache-lane", "fw-cache-trace"))
+    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-early", "fw-tqm", "fw-tqm-hold", "fw-tqm-idle", "fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle", "fw-tqmmlo-hold", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache", "fw-cache-lane", "fw-cache-trace", "fw-teardown"))
     args = parser.parse_args()
     try:
         if not verify(args.receipt.read_text(), args.mode):

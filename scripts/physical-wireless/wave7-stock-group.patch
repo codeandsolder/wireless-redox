@@ -17,19 +17,191 @@
 +/* Test module only; never use this path for crash recovery or partial boot. */
 +static unsigned int wave7_group_probe;
 +module_param(wave7_group_probe, uint, 0400);
-+MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request, 10=read firmware-owned geometry after OFF and host barriers, 11=compare firmware control before OFF, after OFF and after join, 12=reversible firmware TQM prefetch block before OFF, 13=paired firmware TQM prefetch block through OFF, 14=paired TQM block plus ordinary UMAC idle request, 15=reversible firmware RXDMA/REO MLO local ring disable, 16=hold RXDMA/REO local ring disable through OFF and observe REO, 17=combined RXDMA/REO and UMAC idle request, 18=hold firmware TQM MLO ring enables through OFF, 19=combined RXDMA/REO/TQM peer closure and UMAC idle request, 20=ordinary WBM parser cache-1 flush experiment, 21=original REO entire-cache command before OFF plus parser flush, 22=read-only common idle sequencer transition capture, 23=paired REO/TQM request mux diagnostic, 24=firmware-exact TQM entire-cache flush, 25=pre-OFF WLFW TQM cache diagnostic, 26=concurrent host cache transition capture");
++MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request, 10=read firmware-owned geometry after OFF and host barriers, 11=compare firmware control before OFF, after OFF and after join, 12=reversible firmware TQM prefetch block before OFF, 13=paired firmware TQM prefetch block through OFF, 14=paired TQM block plus ordinary UMAC idle request, 15=reversible firmware RXDMA/REO MLO local ring disable, 16=hold RXDMA/REO local ring disable through OFF and observe REO, 17=combined RXDMA/REO and UMAC idle request, 18=hold firmware TQM MLO ring enables through OFF, 19=combined RXDMA/REO/TQM peer closure and UMAC idle request, 20=ordinary WBM parser cache-1 flush experiment, 21=original REO entire-cache command before OFF plus parser flush, 22=read-only common idle sequencer transition capture, 23=paired REO/TQM request mux diagnostic, 24=firmware-exact TQM entire-cache flush, 25=pre-OFF WLFW TQM cache diagnostic, 26=concurrent host cache transition capture, 27=wait for original paired MLO teardown events before OFF");
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,2579 @@
+@@ -2199,6 +2206,2758 @@
  	}
  }
  
++/* Lab-only tracker for the original WMI teardown commands/events.
++ * The wire event has pdev/status but no transaction cookie. Retain the
++ * original group and accept exactly one event per submitted original pdev.
++ * This is a firmware lifecycle barrier, not a DMA fence.
++ */
++struct wave7_teardown_slot {
++	struct ath12k_base *ab;
++	u32 pdev, status, events;
++	int result;
++	u64 begin, sent, event;
++};
++
++static DEFINE_SPINLOCK(wave7_teardown_lock);
++static struct {
++	struct wave7_teardown_slot slots[ATH12K_GROUP_MAX_RADIO];
++	unsigned int count;
++	bool active, invalid;
++} wave7_teardown;
++
++static struct wave7_teardown_slot *wave7_teardown_find(struct ath12k_base *ab,
++						      u32 pdev)
++{
++	unsigned int i;
++	bool member = false;
++
++	if (!wave7_teardown.active)
++		return NULL;
++	for (i = 0; i < wave7_teardown.count; i++) {
++		struct wave7_teardown_slot *s = &wave7_teardown.slots[i];
++
++		if (s->ab != ab)
++			continue;
++		member = true;
++		if (s->pdev == pdev)
++			return s;
++	}
++	if (member)
++		wave7_teardown.invalid = true;
++	return NULL;
++}
++
++void ath12k_wave7_teardown_submit(struct ath12k_base *ab, u32 pdev,
++				 bool before, int result)
++{
++	struct wave7_teardown_slot *s;
++	unsigned long flags;
++
++	spin_lock_irqsave(&wave7_teardown_lock, flags);
++	s = wave7_teardown_find(ab, pdev);
++	if (s) {
++		if (before && !s->begin) {
++			s->begin = ktime_get_boottime_ns();
++		} else if (!before && s->begin && !s->sent) {
++			s->sent = ktime_get_boottime_ns();
++			s->result = result;
++			if (result)
++				wave7_teardown.invalid = true;
++		} else {
++			wave7_teardown.invalid = true;
++		}
++	}
++	spin_unlock_irqrestore(&wave7_teardown_lock, flags);
++}
++
++void ath12k_wave7_teardown_event(struct ath12k_base *ab, u32 pdev, u32 status)
++{
++	struct wave7_teardown_slot *s;
++	unsigned long flags;
++
++	spin_lock_irqsave(&wave7_teardown_lock, flags);
++	s = wave7_teardown_find(ab, pdev);
++	if (s) {
++		s->events++;
++		if (s->events == 1) {
++			s->event = ktime_get_boottime_ns();
++			s->status = status;
++		}
++		if (!s->begin || s->events != 1 || status)
++			wave7_teardown.invalid = true;
++	}
++	spin_unlock_irqrestore(&wave7_teardown_lock, flags);
++}
++
++static bool wave7_teardown_begin(struct ath12k_hw_group *ag)
++{
++	unsigned long flags;
++	unsigned int i, j;
++	bool valid = true;
++
++	lockdep_assert_held(&ag->mutex);
++	spin_lock_irqsave(&wave7_teardown_lock, flags);
++	if (wave7_teardown.active) {
++		spin_unlock_irqrestore(&wave7_teardown_lock, flags);
++		return false;
++	}
++	memset(&wave7_teardown, 0, sizeof(wave7_teardown));
++	for (i = 0; i < 2; i++) {
++		struct ath12k_base *ab = ag->ab[i];
++		unsigned int original = wave7_teardown.count;
++
++		for (j = 0; j < ab->num_radios; j++) {
++			struct ath12k_pdev *p = &ab->pdevs[j];
++			struct wave7_teardown_slot *s;
++			unsigned int k;
++
++			if (!p->ar || !ath12k_get_num_partner_link(p->ar))
++				continue;
++			if (wave7_teardown.count == ARRAY_SIZE(wave7_teardown.slots)) {
++				valid = false;
++				break;
++			}
++			for (k = original; k < wave7_teardown.count; k++)
++				if (wave7_teardown.slots[k].pdev == p->pdev_id)
++					valid = false;
++			s = &wave7_teardown.slots[wave7_teardown.count++];
++			s->ab = ab;
++			s->pdev = p->pdev_id;
++			s->result = -EINPROGRESS;
++			s->status = U32_MAX;
++		}
++		valid &= wave7_teardown.count > original;
++	}
++	wave7_teardown.active = valid;
++	spin_unlock_irqrestore(&wave7_teardown_lock, flags);
++	pr_info("wave7-group: teardown-begin eligible=%d ns=%llu\n",
++		valid, ktime_get_boottime_ns());
++	return valid;
++}
++
++static noinline bool wave7_teardown_wait(void)
++{
++	struct wave7_teardown_slot snapshot[ATH12K_GROUP_MAX_RADIO];
++	unsigned long flags;
++	unsigned int i, poll, count;
++	bool done = false, invalid;
++
++	for (poll = 0; poll < 300; poll++) {
++		spin_lock_irqsave(&wave7_teardown_lock, flags);
++		done = wave7_teardown.active && !wave7_teardown.invalid;
++		for (i = 0; done && i < wave7_teardown.count; i++) {
++			struct wave7_teardown_slot *s = &wave7_teardown.slots[i];
++
++			done &= s->begin && s->sent && !s->result &&
++				s->events == 1 && s->event && !s->status;
++		}
++		invalid = wave7_teardown.invalid || !wave7_teardown.active;
++		spin_unlock_irqrestore(&wave7_teardown_lock, flags);
++		if (done || invalid)
++			break;
++		usleep_range(10000, 11000);
++	}
++	spin_lock_irqsave(&wave7_teardown_lock, flags);
++	count = wave7_teardown.count;
++	invalid = wave7_teardown.invalid || !wave7_teardown.active;
++	memcpy(snapshot, wave7_teardown.slots, count * sizeof(*snapshot));
++	wave7_teardown.active = false;
++	spin_unlock_irqrestore(&wave7_teardown_lock, flags);
++	done = !invalid && count > 0;
++	for (i = 0; i < count; i++) {
++		struct wave7_teardown_slot *s = &snapshot[i];
++
++		done &= s->begin && s->sent && !s->result && s->events == 1 &&
++			s->event && !s->status;
++		pr_info("wave7-group: teardown-slot member=%s pdev=%u begin=%llu sent=%llu result=%d events=%u event=%llu status=%08x\n",
++			dev_name(s->ab->dev), s->pdev, s->begin, s->sent,
++			s->result, s->events, s->event, s->status);
++	}
++	pr_info("wave7-group: teardown-end done=%d invalid=%d count=%u poll=%u ns=%llu\n",
++		done, invalid, count, poll, ktime_get_boottime_ns());
++	return done;
++}
++
 +static bool wave7_group_eligible(struct ath12k_hw_group *ag)
 +{
 +	unsigned int i, chips = 0;
 +
-+	if ((wave7_group_probe < 1 || wave7_group_probe > 26) ||
++	if ((wave7_group_probe < 1 || wave7_group_probe > 27) ||
 +	    !of_machine_is_compatible("acer,wave7") ||
 +	    ag->num_devices != 2 || ag->num_started != 2 ||
 +	    !test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags))
@@ -1400,6 +1572,7 @@
 +
 +	do {
 +		struct wave7_cache_run *r;
++		bool stop = smp_load_acquire(&t->stop);
 +		u64 first, last;
 +		u32 config, status;
 +
@@ -1436,9 +1609,11 @@
 +		}
 +		if (t->samples == 1)
 +			smp_store_release(&t->started, true);
++		if (stop)
++			break;
 +		if (!(t->samples & 255))
 +			cond_resched();
-+	} while (!READ_ONCE(t->stop) && previous < deadline);
++	} while (previous < deadline);
 +}
 +
 +static noinline int wave7_fw_cache_traced_write(struct ath12k_base *ab)
@@ -1469,7 +1644,7 @@
 +		ret = ath12k_wave7_fw_cache_write(ab, 3);
 +		end = ktime_get_boottime_ns();
 +	}
-+	WRITE_ONCE(t->stop, true);
++	smp_store_release(&t->stop, true);
 +	cancel_work_sync(&t->work);
 +report:
 +	for (i = 0; i < t->used; i++) {
@@ -2078,7 +2253,7 @@
 +					} else if (wave7_group_probe == 24) {
 +						if (wave7_group_tqm_cache_trial(ag, original))
 +							wave7_group_idle_request(ag, original);
-+					} else if (wave7_group_probe >= 20)
++					} else if (wave7_group_probe >= 20 && wave7_group_probe <= 22)
 +						wave7_group_wbm_flush_trial(ag, original);
 +					else
 +						wave7_group_idle_request(ag, original);
@@ -2379,7 +2554,7 @@
 +	unsigned int i;
 +	struct wave7_rxmlo_sample rxmlo_original[2][4], tqmmlo_original[2][4];
 +	bool acknowledged = true, mlo_attempted = false, tqm_held = false;
-+	bool rxmlo_held = false, tqmmlo_held = false;
++	bool rxmlo_held = false, tqmmlo_held = false, teardown_held = true;
 +	int ret;
 +
 +	lockdep_assert_held(&ag->mutex);
@@ -2405,8 +2580,12 @@
 +	}
 +
 +	ath12k_mac_unregister(ag);
++	if (wave7_group_probe == 27)
++		teardown_held = wave7_teardown_begin(ag);
 +	ath12k_mac_mlo_teardown(ag);
-+	if (wave7_group_probe >= 13)
++	if (wave7_group_probe == 27 && teardown_held)
++		teardown_held = wave7_teardown_wait();
++	if (wave7_group_probe >= 13 && teardown_held)
 +		tqm_held = wave7_group_fw_tqm_hold(ag);
 +	if (wave7_group_probe >= 15 && wave7_group_probe != 18 && tqm_held)
 +		rxmlo_held = wave7_group_rxmlo_trial(ag, rxmlo_original, false);
@@ -2532,12 +2711,12 @@
 +	if (acknowledged && wave7_group_probe == 11)
 +		for (i = 0; i < 2; i++)
 +			wave7_group_fw_control(ag->ab[i], 2);
-+	if (acknowledged && wave7_group_probe < 25 && wave7_group_probe >= 2 && (wave7_group_probe < 11 || (wave7_group_probe == 14 || wave7_group_probe == 17 || wave7_group_probe >= 19))) {
++	if (acknowledged && (wave7_group_probe < 25 || wave7_group_probe == 27) && wave7_group_probe >= 2 && (wave7_group_probe < 11 || (wave7_group_probe == 14 || wave7_group_probe == 17 || wave7_group_probe >= 19))) {
 +		acknowledged = ath12k_wave7_group_ce_halt(ag);
 +		pr_info("wave7-group: ce-barrier ack=%d ns=%llu\n",
 +			acknowledged, ktime_get_boottime_ns());
 +	}
-+	if (acknowledged && wave7_group_probe < 25 && wave7_group_probe >= 3 && (wave7_group_probe < 11 || (wave7_group_probe == 14 || wave7_group_probe == 17 || wave7_group_probe >= 19))) {
++	if (acknowledged && (wave7_group_probe < 25 || wave7_group_probe == 27) && wave7_group_probe >= 3 && (wave7_group_probe < 11 || (wave7_group_probe == 14 || wave7_group_probe == 17 || wave7_group_probe >= 19))) {
 +		unsigned int count = wave7_group_probe == 3 ? 4 :
 +			ARRAY_SIZE(wave7_host_sources);
 +
@@ -2546,17 +2725,17 @@
 +			count == 4 ? "tcl" : "source", acknowledged,
 +			ktime_get_boottime_ns());
 +	}
-+	if (acknowledged && wave7_group_probe < 25 && wave7_group_probe >= 5 && (wave7_group_probe < 11 || (wave7_group_probe == 14 || wave7_group_probe == 17 || wave7_group_probe >= 19))) {
++	if (acknowledged && (wave7_group_probe < 25 || wave7_group_probe == 27) && wave7_group_probe >= 5 && (wave7_group_probe < 11 || (wave7_group_probe == 14 || wave7_group_probe == 17 || wave7_group_probe >= 19))) {
 +		acknowledged = ath12k_wave7_group_tcl_block_halt(ag);
 +		pr_info("wave7-group: tcl-block-barrier ack=%d ns=%llu\n",
 +			acknowledged, ktime_get_boottime_ns());
 +	}
-+	if (acknowledged && wave7_group_probe < 25 && wave7_group_probe >= 6 && (wave7_group_probe < 11 || (wave7_group_probe == 14 || wave7_group_probe == 17 || wave7_group_probe >= 19))) {
++	if (acknowledged && (wave7_group_probe < 25 || wave7_group_probe == 27) && wave7_group_probe >= 6 && (wave7_group_probe < 11 || (wave7_group_probe == 14 || wave7_group_probe == 17 || wave7_group_probe >= 19))) {
 +		acknowledged = ath12k_wave7_group_rx_gate_halt(ag);
 +		pr_info("wave7-group: rx-gate-barrier ack=%d ns=%llu\n",
 +			acknowledged, ktime_get_boottime_ns());
 +	}
-+	if (acknowledged && wave7_group_probe < 25 && wave7_group_probe >= 7 && (wave7_group_probe < 11 || (wave7_group_probe == 14 || wave7_group_probe == 17 || wave7_group_probe >= 19))) {
++	if (acknowledged && (wave7_group_probe < 25 || wave7_group_probe == 27) && wave7_group_probe >= 7 && (wave7_group_probe < 11 || (wave7_group_probe == 14 || wave7_group_probe == 17 || wave7_group_probe >= 19))) {
 +		mlo_attempted = true;
 +		for (i = 0; i < 2; i++)
 +			ath12k_wave7_group_idle_observe(ag->ab[i], 0);
@@ -2601,7 +2780,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +4795,12 @@
+@@ -2215,6 +4974,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
@@ -2871,3 +3050,66 @@
  void ath12k_qmi_deinit_service(struct ath12k_base *ab);
  int ath12k_qmi_init_service(struct ath12k_base *ab);
  void ath12k_qmi_free_resource(struct ath12k_base *ab);
+--- a/drivers/net/wireless/ath/ath12k/wmi.c
++++ b/drivers/net/wireless/ath/ath12k/wmi.c
+@@ -9757,19 +9757,31 @@
++static int wave7_teardown_event_parse(struct ath12k_base *ab, u16 tag, u16 len,
++				       const void *ptr, void *data)
++{
++	const struct wmi_mlo_teardown_complete_event **event = data;
++
++	if (tag != WMI_TAG_MLO_TEARDOWN_COMPLETE)
++		return 0;
++	if (*event || len != sizeof(**event))
++		return -EINVAL;
++	*event = ptr;
++	return 0;
++}
++
+ static void ath12k_wmi_event_teardown_complete(struct ath12k_base *ab,
+ 					       struct sk_buff *skb)
+ {
+-	const struct wmi_mlo_teardown_complete_event *ev;
+-	const void **tb;
++	const struct wmi_mlo_teardown_complete_event *ev = NULL;
+ 	int ret;
+ 
+-	tb = ath12k_wmi_tlv_parse(ab, skb);
+-	if (IS_ERR(tb)) {
+-		ret = PTR_ERR(tb);
++	ret = ath12k_wmi_tlv_iter(ab, skb->data, skb->len,
++				  wave7_teardown_event_parse, &ev);
++	if (ret || !ev) {
+ 		ath12k_warn(ab, "failed to parse teardown complete event tlv: %d\n", ret);
++		ath12k_wave7_teardown_event(ab, U32_MAX, U32_MAX);
+ 		return;
+ 	}
+ 
+-	ev = tb[WMI_TAG_MLO_TEARDOWN_COMPLETE];
+-	if (!ev)
+-		ath12k_warn(ab, "failed to fetch teardown complete event\n");
++	ath12k_wave7_teardown_event(ab, le32_to_cpu(ev->pdev_id),
++				    le32_to_cpu(ev->status));
+ }
+ 
+@@ -11620,6 +11632,8 @@
+ 	cmd->pdev_id = cpu_to_le32(ar->pdev->pdev_id);
+ 	cmd->reason_code = WMI_MLO_TEARDOWN_SSR_REASON;
+ 
++	ath12k_wave7_teardown_submit(ar->ab, ar->pdev->pdev_id, true, 0);
+ 	ret = ath12k_wmi_cmd_send(wmi, skb, WMI_MLO_TEARDOWN_CMDID);
++	ath12k_wave7_teardown_submit(ar->ab, ar->pdev->pdev_id, false, ret);
+ 	if (ret) {
+ 		ath12k_warn(ar->ab, "failed to submit WMI MLO teardown command: %d\n",
+--- a/drivers/net/wireless/ath/ath12k/wmi.h
++++ b/drivers/net/wireless/ath/ath12k/wmi.h
+@@ -6715,6 +6715,9 @@
+ int ath12k_wmi_mlo_setup(struct ath12k *ar, struct wmi_mlo_setup_arg *mlo_params);
+ int ath12k_wmi_mlo_ready(struct ath12k *ar);
+ int ath12k_wmi_mlo_teardown(struct ath12k *ar);
++void ath12k_wave7_teardown_submit(struct ath12k_base *ab, u32 pdev,
++				 bool before, int result);
++void ath12k_wave7_teardown_event(struct ath12k_base *ab, u32 pdev, u32 status);
+ void ath12k_wmi_fw_stats_dump(struct ath12k *ar,
+ 			      struct ath12k_fw_stats *fw_stats, u32 stats_id,
+ 			      char *buf);
