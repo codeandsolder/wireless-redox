@@ -116,3 +116,7 @@ UL OFDMA frames (2272/3152/2112 bytes, independent repair #405) and the
 existing RX admission frame (2208 bytes); this is not a full stack-gate
 pass or physical acceptance. The production integration must use the
 coordinator-qualified baseline including those repairs.
+
+ARM64 follow-up at f52ad10e: ath12k object rebuilt successfully, 765 measured
+functions; dynamic-link maximum 464 bytes (publication preflight).
+The same three unrelated UL OFDMA violations remain on this baseline.
