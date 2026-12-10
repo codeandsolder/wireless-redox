@@ -2643,3 +2643,91 @@ restored stock AP and exact module on the original boot, lease
 released. Do not repeat the same cache command or teardown wait as
 a proposed fix; identify the actual recovery handshake or independent
 fabric isolation path next.
+
+### Exact WBE1.4 UMAC recovery mailbox and notification routes (2026-12-10)
+
+Mode 27 establishes that the original paired WMI MLO teardown
+completions are not a sufficient reset/idle barrier. Both installed user
+PDs also contain a separate firmware-owned UMAC recovery protocol.
+The firmware images are the exact previously qualified SHA256s, not the
+stock067 substitutes. PD2 addresses below refer to the installed QCN6432
+image; matching code exists in the installed PD1 IPQ5332 image.
+
+* HTT setup message 0x21 is 20 bytes (five little-endian words):
+  message type, target-to-host notification MSI data, shared-memory size
+  12, DMA address low, DMA address high. At d016b220..d016b30c the
+  setup handler checks low16 of word zero and exact size, copies the
+  whole 20-byte structure into context +0x96c, extracts the 64-bit
+  address into +0x988, allocates a local 12-byte buffer at +0x990 and
+  sets +0x964 (setup completed). It refuses a second setup. The PD1
+  equivalent ends at b0150594. The MSI interpretation is corroborated by
+  wal_tx_dbg.c:9454 (d01ad0c0/d01ad0f0) and PD1 b0192000/b0192030,
+  explicitly naming t2h_msi_data at context +0x970.
+* Mailbox layout is three little-endian words: 0xdeadbeef, T2H request,
+  H2T acknowledgement. d0167970 and d01679bc download/upload the
+  entire 12-byte mailbox via firmware DMA; PD1 counterparts
+  b014cc00/b014cc48. d0167b68..d0167c08 checks magic and no outstanding
+  low-three-bit recovery request or acknowledgement before setting a
+  request and publishing it. d0167a14..d0167aec waits for the matching
+  H2T mask and cleared T2H, clears that ACK itself, checks the remaining
+  stage bits, and uploads. The host must finish its actual operation,
+  publish H2T before clearing T2H, and preserve the original allocation.
+  The polling path is not a fence or an atomic coherent-memory snapshot.
+* d0167cb0 distinguishes the explicit timeout assertions DO_PRE_RESET
+  (1), DO_POST_RESET_START (2), DO_POST_RESET_COMPLETE (4). Additional
+  notifications 8 and 16 are emitted by d0168d60/d0168d98 through
+  d0168e9c; their semantics remain unqualified. Do not silently clear
+  or acknowledge combined/unknown requests. H2T 0x22 requires setup
+  and takes debug-hang and initiator bits in byte 1 (d016b33c..d016b444,
+  PD1 b01505c0 onward). Do not invoke it before the complete host
+  recovery contract is available.
+* QCN6432 notification d0168d54 loads setup MSI data and jumps to
+  d001308c. That helper writes 1 << (data+1) to bus-base + 0x828 +
+  12*data, data << 5 to +0x100058 and data+1 to +0x3e08188. The
+  32-bit mask requires data <=30; this is only a necessary geometric
+  bound, not proof of a physical IRQ route. The stock IPCI allocation
+  has 32 vectors; QDSS owns index 0, CE indices 1..5, DP indices
+  6..20. Indices 21..31 are allocated but not assigned to those
+  consumers. A spare descriptor must be qualified from the actual
+  allocated domain, not inferred from a Linux IRQ number.
+* IPQ5332 b014dfb8 calls b0017bb4 with literal 12 rather than reading
+  setup MSI data. Its exact assertion string at b04341f0 names
+  smp2p_send_ipc_spare_int(SMEM_SPARE_IPC1) == SMP2P_STATUS_SUCCESS
+  (wal_umac_recovery_htt_hal.c at b0434248). The wrapper invokes QDI
+  method 0x109 on the handle opened by b0017938..b001797c with
+  /dev/smp2p (b040cfa2), also used by method 0x105. In the exact
+  reconstructed root, c0024398..c00243ac registers /dev/smp2p
+  (c0091020); table c009103c has slot 9 c0025dc8, tail-jumping
+  c00565d0, which reads byte c00e2751 and returns either zero or word
+  c00e2720. No interrupt write occurs in that handler. The observed
+  dispatch is consistent with a root/user-PD ABI mismatch, not a
+  physical IRQ trace. Polling alone would not resolve a nonzero return
+  that trips the user-PD assertion. Qualify the actual SMP2P route
+  and return value before enabling recovery. Targeted disassembly
+  receipts on Acer:
+  /home/jan/analysis/wave7-dma-fence-354-20261210-umac/
+  (dispatcher.txt, root-109.txt, notification-routes.txt, registration.txt).
+* Actual QCN6432 pre-reset dispatcher d0167e90 uses table d0494fa0,
+  called in order 0..9 at d016823c. Stage 5 sets TCL mask 0x778 at
+  0xa44020 and calls d0087dc8; stage 6 sets TQM bit 3 at 0xa3c000
+  and calls d00880c4. Both have explicit success assertions. Stage 9
+  calls d0167cb0(1). The post-reset dispatcher d0168474 uses table
+  d04950d8: stage 15 requests mask 2, stages 16..27 reinitialize
+  hardware including REO and TCL, stage 28 requests mask 4. Thus a
+  completed recovery restarts device producers; it is not a terminal
+  group-wide DMA fence. The three callbacks must have real host
+  quiesce/reinitialization semantics rather than unconditional ACK.
+
+Native implementation in htt::umac_recovery encodes the setup and
+initialized mailbox, binds observations to the original boot and
+coherent extent, and describes only an exact pending stage's ordered
+ACK/clear writes. Native HTC Transport reserves the setup through the
+existing CE publication lane, records the original setup only at
+publication, retains that identity after fault, refuses duplicates
+and blocks unrestricted raw 0x21/0x22. It does not claim firmware
+acceptance from successful CE publication. No trigger or runtime
+activation is performed until the actual notification route, owner
+lifetime and all three host operations are qualified.
+
+Wave7 was actively held by #404's UART-free coldboot negative trial
+during this work; no conflicting physical access attempted.

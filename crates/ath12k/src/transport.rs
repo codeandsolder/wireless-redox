@@ -106,6 +106,8 @@ pub enum Error {
     WrongReoLookup,
     /// HTT version negotiation has already completed.
     HttAlreadyReady,
+    /// A recovery mailbox has already been published for this firmware boot.
+    UmacRecoveryAlreadyPublished,
     /// HTT version request or response validation failed.
     HttVersion(htt::Error),
     /// An HTT firmware event could not be decoded.
@@ -281,6 +283,7 @@ enum Operation {
         endpoint: Endpoint,
         metadata: htt::MetadataVersion,
     },
+    UmacRecoverySetup(htt::umac_recovery::Setup),
     LmacSetup(dp_lmac::Step),
     DfsOffload,
     MonitorFilter(dp_lmac::MonitorMode),
@@ -334,6 +337,8 @@ pub type ControlFrame = CommandFrame<20>;
 pub type InitFrame = CommandFrame<{ wmi_init::INIT_BYTES + 8 }>;
 /// Encoded HTT version negotiation request.
 pub type HttVersionFrame = CommandFrame<16>;
+/// Encoded one-time UMAC recovery mailbox setup, including the HTC header.
+pub type UmacRecoveryFrame = CommandFrame<{ htt::umac_recovery::SETUP_BYTES + 8 }>;
 /// Encoded firmware ring setup command.
 pub type LmacFrame = CommandFrame<{ dp_lmac::MAX_COMMAND_BYTES + 8 }>;
 /// Original PDEV DFS offload enable command.
@@ -777,6 +782,7 @@ pub struct Transport {
     discovered_plan: Option<wmi_init::Plan>,
     radio_ready: Option<RadioReady>,
     htt_version: Option<HttVersion>,
+    recovery_setup: Option<htt::umac_recovery::Setup>,
     dfs_offload: Option<ControlTicket>,
     lmac: Option<dp_lmac::Program>,
     monitor_pending: Option<Command>,
@@ -828,6 +834,7 @@ impl TransportSlot {
             discovered_plan: None,
             radio_ready: None,
             htt_version: None,
+            recovery_setup: None,
             dfs_offload: None,
             lmac: None,
             monitor_pending: None,
@@ -1162,6 +1169,44 @@ impl Transport {
             Lane::Running => self.htt_version,
             _ => None,
         }
+    }
+
+    /// Reserve the original firmware boot's one-time recovery mailbox setup.
+    ///
+    /// The caller must retain the initialized coherent mailbox and its
+    /// notification resources before preparation, through any uncertain
+    /// publication and until an independent physical DMA fence. This method
+    /// does not arm a reset or establish firmware acceptance.
+    ///
+    /// # Errors
+    /// Rejects wrong boot, incomplete HTT startup, duplicate publication,
+    /// or an occupied control lane.
+    pub fn prepare_umac_recovery_setup(
+        &mut self,
+        setup: htt::umac_recovery::Setup,
+    ) -> Result<UmacRecoveryFrame, Error> {
+        if setup.boot() != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        if self.recovery_setup.is_some() {
+            return Err(Error::UmacRecoveryAlreadyPublished);
+        }
+        self.htt_version().ok_or(Error::HttNotReady)?;
+        let endpoint = self
+            .service_endpoint(Service::HTT)
+            .ok_or(Error::MissingService)?;
+        self.prepare_command(
+            Operation::UmacRecoverySetup(setup),
+            endpoint,
+            &setup.encode(),
+        )
+    }
+
+    /// The setup whose frame reached CE publication, even after a fault.
+    /// No response establishing firmware acceptance has been identified.
+    #[must_use = "retain the original mailbox even after a transport fault"]
+    pub const fn published_umac_recovery_setup(&self) -> Option<htt::umac_recovery::Setup> {
+        self.recovery_setup
     }
 
     /// Bind the prepared coherent ring inventory to the acknowledged WMI
@@ -2465,6 +2510,7 @@ impl Transport {
         let expected = match operation {
             Operation::WmiInit(_)
             | Operation::HttVersion { .. }
+            | Operation::UmacRecoverySetup(_)
             | Operation::LmacSetup(_)
             | Operation::DfsOffload
             | Operation::MonitorFilter(_)
@@ -2762,6 +2808,10 @@ impl Transport {
                 Lane::Running
             }
             Operation::Setup => Lane::Running,
+            Operation::UmacRecoverySetup(setup) => {
+                self.recovery_setup = Some(setup);
+                Lane::Running
+            }
             Operation::DfsOffload => {
                 self.dfs_offload = Some(command.ticket);
                 Lane::Running
@@ -2942,6 +2992,7 @@ impl Transport {
                     Operation::ScanStop(_) => self.scan_pending = None,
                     Operation::WmiInit(_)
                     | Operation::HttVersion { .. }
+                    | Operation::UmacRecoverySetup(_)
                     | Operation::LmacSetup(_)
                     | Operation::DfsOffload
                     | Operation::Country { .. }
