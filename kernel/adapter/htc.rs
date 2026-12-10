@@ -647,6 +647,32 @@ impl<P: Protocol> Controller<P> {
         ingress.transport_mut().ok()?.ppdu_subscription()
     }
 
+    /// Copy the original WBE PPDU-start evidence through the live physical
+    /// ingress owner, independent of user association and TX accounting.
+    /// The caller selects the qualified original WBE firmware profile and
+    /// performs clock qualification after releasing the ingress lock.
+    pub(crate) fn inspect_wbe_ppdu_start(
+        &self,
+        boot: BootIdentity,
+        payload: &[u8],
+    ) -> core::result::Result<
+        Option<wireless_ath12k::clock_telemetry::PacketEvidence>,
+        wireless_ath12k::ppdu_telemetry::local::Error,
+    > {
+        use wireless_ath12k::{
+            clock_telemetry::PacketEvidence,
+            ppdu_telemetry::{Profile, Report, local::Error},
+        };
+        let report = Report::parse(Profile::Wave7Wbe, payload)?;
+        let mut ingress = self.shared.ingress.lock();
+        self.admission().map_err(|_| Error::Unavailable)?;
+        Ok(ingress
+            .transport_mut()
+            .map_err(|_| Error::Unavailable)?
+            .inspect_wbe_ppdu(boot, report)?
+            .and_then(PacketEvidence::ppdu_start))
+    }
+
     /// Inspect one WBE report user through the actual group and transport
     /// owners. Parse the wire outside IRQ-save locks, then copy current
     /// mapping evidence under the existing group-before-ingress order.

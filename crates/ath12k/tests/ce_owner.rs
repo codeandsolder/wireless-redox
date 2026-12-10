@@ -5766,8 +5766,16 @@ fn ppdu_inspection_requires_committed_subscription_and_current_boot() -> Result<
         Profile::Wave7Wbe,
         include_bytes!("fixtures/wbe-ppdu-ipq5332-mlo-ack.bin"),
     ))?;
+    let data = check(Report::parse(
+        Profile::Wave7Wbe,
+        include_bytes!("fixtures/wbe-ppdu-ipq5332-mlo-data.bin"),
+    ))?;
     let wire = PeerTid { peer: 5, tid: 0 };
     with_peer_registry(|peers| {
+        assert_eq!(
+            transport.inspect_wbe_ppdu(PIPE.boot, data),
+            Err(Error::Unavailable)
+        );
         assert_eq!(
             transport.inspect_wbe_ppdu_user(PIPE.boot, report, wire, peers),
             Err(Error::Unavailable)
@@ -5778,7 +5786,24 @@ fn ppdu_inspection_requires_committed_subscription_and_current_boot() -> Result<
             transport.inspect_wbe_ppdu_user(PIPE.boot, report, wire, peers),
             Err(Error::Unavailable)
         );
+        assert_eq!(
+            transport.inspect_wbe_ppdu(PIPE.boot, data),
+            Err(Error::Unavailable)
+        );
         check(transport.published(enable.into_reservation(), None))?;
+        assert_eq!(
+            transport.inspect_wbe_ppdu(STALE.boot, data),
+            Err(Error::Route)
+        );
+        let local = check(transport.inspect_wbe_ppdu(PIPE.boot, data))?.ok_or("original common")?;
+        let evidence = wireless_ath12k::clock_telemetry::PacketEvidence::ppdu_start(local)
+            .ok_or("full start")?;
+        assert_eq!(
+            evidence.source(),
+            wireless_ath12k::clock_telemetry::PacketSource::Radio(radio)
+        );
+        assert_eq!(evidence.raw(), 1_383_238_498);
+        assert_eq!(transport.inspect_wbe_ppdu(PIPE.boot, report), Ok(None));
         assert_eq!(
             transport.inspect_wbe_ppdu_user(STALE.boot, report, wire, peers),
             Err(Error::Route)
@@ -5793,7 +5818,12 @@ fn ppdu_inspection_requires_committed_subscription_and_current_boot() -> Result<
             transport.inspect_wbe_ppdu_user(PIPE.boot, report, wire, peers),
             Ok(None)
         );
+        assert!(check(transport.inspect_wbe_ppdu(PIPE.boot, data))?.is_some());
         check(transport.published(disable.into_reservation(), None))?;
+        assert_eq!(
+            transport.inspect_wbe_ppdu(PIPE.boot, data),
+            Err(Error::Unavailable)
+        );
         assert_eq!(
             transport.inspect_wbe_ppdu_user(PIPE.boot, report, wire, peers),
             Err(Error::Unavailable)

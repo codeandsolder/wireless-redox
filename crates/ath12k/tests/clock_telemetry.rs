@@ -2387,3 +2387,126 @@ fn original_sync_reports_above_low_word_wrap_keep_full_coordinates() -> TestResu
     }
     Ok(())
 }
+
+#[test]
+fn original_ppdu_start_evidence_keeps_member_and_counter_domain_independent() -> TestResult {
+    use wireless_ath12k::ppdu_telemetry::{
+        Profile, Report as PpduReport,
+        local::{LocalReport, Route},
+    };
+    let qcn_ingress = Ingress {
+        boot: BootIdentity {
+            device: nz(3),
+            generation: nz(4),
+        },
+        firmware_pdev: 17,
+    };
+    let qcn_radio = Radio {
+        device: nz(12),
+        radio: nz(13),
+    };
+    let qcn_tsf = Domain {
+        clock: Clock {
+            domain: nz(22),
+            hz: nz(1_000_000),
+        },
+        class: Class::Tsf {
+            radio: qcn_radio,
+            link: None,
+        },
+    };
+    // Two original WBE reports from the mixed observer. Clock-domain
+    // selections are explicit here; prior independent beacon witnesses
+    // establish the producer interpretation, not the radio selector alone.
+    for (bytes, physical, shared, domain, id, start, header) in [
+        (
+            include_bytes!("fixtures/wbe-ppdu-ipq5332-mlo-data.bin").as_slice(),
+            ingress(),
+            radio(),
+            domains().0,
+            10128,
+            1_383_238_498_u64,
+            3_999_142_536,
+        ),
+        (
+            include_bytes!("fixtures/wbe-ppdu-qcn6432-eht160.bin").as_slice(),
+            qcn_ingress,
+            qcn_radio,
+            qcn_tsf,
+            2_107_231,
+            1_472_872_111_188_u64,
+            3_993_296_571,
+        ),
+    ] {
+        let route = Route {
+            radio: physical,
+            wire_pdev: 1,
+            mac: 0,
+            local_pdev: 0,
+            hardware_link: 0,
+        };
+        let report = checked(PpduReport::parse(Profile::Wave7Wbe, bytes))?;
+        let local = checked(LocalReport::new(route, report))?.ok_or("common")?;
+        assert_eq!(local.header().timestamp_us, header);
+        let evidence = PacketEvidence::ppdu_start(local).ok_or("full start")?;
+        assert_eq!(evidence.source(), PacketSource::Radio(physical));
+        assert_eq!(evidence.field(), PacketField::PpduStart);
+        assert_eq!(evidence.ppdu(), id);
+        assert_eq!(evidence.raw(), start);
+        assert_eq!(evidence.field().bits(), 64);
+        assert_eq!(evidence.field().direction(), Direction::Tx);
+        let binding = checked(PacketBinding::new(
+            physical,
+            shared,
+            PacketField::PpduStart,
+            domain,
+            nz(1),
+        ))?;
+        let reference = CounterReference {
+            domain,
+            counts: start..=start,
+            ticks_per_count: nz(1),
+            residual_ns: checked(Interval::new(-1000, 1000))?,
+        };
+        let observation = checked(binding.from_reference(evidence, Boundary::Unknown, &reference))?;
+        assert_eq!(observation.timestamp.domain(), domain);
+        assert_eq!(observation.timestamp.boundary(), Boundary::Unknown);
+        assert_eq!(observation.timestamp.time().anchor().ticks, start);
+        assert_eq!(observation.timestamp.time().ns(), reference.residual_ns);
+        let stale = Ingress {
+            boot: BootIdentity {
+                generation: nz(99),
+                ..physical.boot
+            },
+            ..physical
+        };
+        let stale_binding = checked(PacketBinding::new(
+            stale,
+            shared,
+            PacketField::PpduStart,
+            domain,
+            nz(1),
+        ))?;
+        assert_eq!(
+            stale_binding.from_reference(evidence, Boundary::Unknown, &reference),
+            Err(Error::Identity)
+        );
+        assert_eq!(
+            PacketBinding::new(physical, shared, PacketField::PpduStart, domain, nz(2)),
+            Err(Error::Clock)
+        );
+    }
+    let report = checked(PpduReport::parse(
+        Profile::Wave7Wbe,
+        include_bytes!("fixtures/wbe-ppdu-ipq5332-mlo-ack.bin"),
+    ))?;
+    let route = Route {
+        radio: ingress(),
+        wire_pdev: 1,
+        mac: 0,
+        local_pdev: 0,
+        hardware_link: 0,
+    };
+    assert_eq!(checked(LocalReport::new(route, report))?, None);
+    Ok(())
+}

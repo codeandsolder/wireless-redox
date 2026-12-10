@@ -39,8 +39,8 @@ impl Timing {
     }
 
     /// The producer's full 64-bit PPDU start timestamp; its clock domain is
-    /// still local to the physical member, not the host capture clock.
-    #[must_use = "the reconstructed timestamp identifies the original local clock observation"]
+    /// not established by the physical member or the host capture clock.
+    #[must_use = "the reconstructed timestamp retains the original clock observation"]
     pub const fn start(self, low: u32) -> u64 {
         (self.start_high as u64) << 32 | low as u64
     }

@@ -871,6 +871,15 @@ mod startup_codegen {
     ) -> core::result::Result<Option<htc::Pending>, htc::PrepareError> =
         Controller::prepare_ppdu_stats;
     #[used]
+    static PPDU_INSPECT_START: fn(
+        &Controller,
+        BootIdentity,
+        &[u8],
+    ) -> core::result::Result<
+        Option<wireless_ath12k::clock_telemetry::PacketEvidence>,
+        wireless_ath12k::ppdu_telemetry::local::Error,
+    > = Controller::inspect_wbe_ppdu_start;
+    #[used]
     static PPDU_INSPECT_USER: fn(
         &Controller,
         BootIdentity,

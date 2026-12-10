@@ -1509,25 +1509,21 @@ impl Transport {
         }
     }
 
-    /// Inspect original WBE telemetry under the current transport and group
-    /// peer registry serialization. The caller selects the qualified WBE
-    /// profile from firmware identity; this does not select a profile.
+    /// Inspect a common-bearing WBE report on the current original
+    /// transport, without depending on the peer registry. The caller must
+    /// select the qualified WBE profile from the running firmware identity.
     ///
-    /// The physical report selector is 1, MAC 0, on both observed Wave7
-    /// members; peer routing uses host-local PDEV 0 independently of WMI.
-    /// The result is a current mapping, not a historical ownership receipt.
+    /// The observed physical wire PDEV is 1, MAC 0, on both Wave7 members;
+    /// host-local PDEV 0 and the WMI PDEV are independent coordinates.
     ///
     /// # Errors
-    /// Closed/stale transport, inactive subscription, mismatched route,
-    /// conflicting observations, or inconsistent current peer/VDEV mapping.
-    pub fn inspect_wbe_ppdu_user(
+    /// Stale boot, inactive subscription, wrong route or conflicting common.
+    pub fn inspect_wbe_ppdu<'a>(
         &self,
         boot: BootIdentity,
-        report: crate::ppdu_telemetry::Report<'_>,
-        wire: crate::ppdu_telemetry::PeerTid,
-        peers: &peer::Registry<'_>,
+        report: crate::ppdu_telemetry::Report<'a>,
     ) -> Result<
-        Option<crate::ppdu_telemetry::local::CurrentUser>,
+        Option<crate::ppdu_telemetry::local::LocalReport<'a>>,
         crate::ppdu_telemetry::local::Error,
     > {
         use crate::ppdu_telemetry::local::{Error, LocalReport, Route};
@@ -1551,7 +1547,28 @@ impl Transport {
             hardware_link: u8::try_from(ready.plan().radio().hw_link())
                 .map_err(|_| Error::Route)?,
         };
-        let Some(local) = LocalReport::new(route, report)? else {
+        LocalReport::new(route, report)
+    }
+
+    /// Inspect original WBE telemetry under the current transport and group
+    /// peer registry serialization. The result is a current mapping, not
+    /// a historical ownership receipt.
+    ///
+    /// # Errors
+    /// Closed/stale transport, inactive subscription, mismatched route,
+    /// conflicting observations, or inconsistent current peer/VDEV mapping.
+    pub fn inspect_wbe_ppdu_user(
+        &self,
+        boot: BootIdentity,
+        report: crate::ppdu_telemetry::Report<'_>,
+        wire: crate::ppdu_telemetry::PeerTid,
+        peers: &peer::Registry<'_>,
+    ) -> Result<
+        Option<crate::ppdu_telemetry::local::CurrentUser>,
+        crate::ppdu_telemetry::local::Error,
+    > {
+        use crate::ppdu_telemetry::local::Error;
+        let Some(local) = self.inspect_wbe_ppdu(boot, report)? else {
             return Ok(None);
         };
         let Some(user) = local.resolve(peers, wire)? else {

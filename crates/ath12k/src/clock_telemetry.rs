@@ -1054,6 +1054,9 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> OffsetTracker<S> {
 /// Exact hardware field, rather than an inferred common TSF clock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PacketField {
+    /// WBE TX common PPDU-start timestamp (64 bits).
+    /// The physical route does not establish its TSF/global clock domain.
+    PpduStart,
     /// RX monitor PPDU-start timestamp (64 bits).
     MonitorStart,
     /// WLAN/BT timestamp from `RXPCU_PPDU_END_INFO` (64 bits), not TSF.
@@ -1071,7 +1074,7 @@ impl PacketField {
     #[must_use = "retain the original timestamp width"]
     pub const fn bits(self) -> u8 {
         match self {
-            Self::MonitorStart | Self::MonitorWbTimestamp => 64,
+            Self::PpduStart | Self::MonitorStart | Self::MonitorWbTimestamp => 64,
             Self::TqmBufferTimestamp => 19,
             Self::TqmRateTsf | Self::MonitorRxFrameAssert => 32,
         }
@@ -1084,7 +1087,7 @@ impl PacketField {
             Self::MonitorStart | Self::MonitorWbTimestamp | Self::MonitorRxFrameAssert => {
                 Direction::Rx
             }
-            Self::TqmBufferTimestamp | Self::TqmRateTsf => Direction::Tx,
+            Self::PpduStart | Self::TqmBufferTimestamp | Self::TqmRateTsf => Direction::Tx,
         }
     }
 
@@ -1152,6 +1155,27 @@ pub struct PacketEvidence {
 }
 
 impl PacketEvidence {
+    /// Extract the original full WBE PPDU-start word from a common-bearing
+    /// report on its validated physical ingress. The separate report-header
+    /// timestamp and any peer mapping are not used to reconstruct the count.
+    ///
+    /// The start counter may be firmware-global or radio-local; only
+    /// independent qualification can establish its semantic clock and
+    /// physical RF boundary.
+    #[must_use = "preserve the original physical report and timing evidence"]
+    pub const fn ppdu_start(local: crate::ppdu_telemetry::local::LocalReport<'_>) -> Option<Self> {
+        let common = local.common();
+        let Some(timing) = common.timing else {
+            return None;
+        };
+        Some(Self {
+            source: PacketSource::Radio(local.route().radio),
+            field: PacketField::PpduStart,
+            ppdu: common.ppdu,
+            raw: timing.start(common.start_us),
+        })
+    }
+
     /// Extract the requested field from a completed monitor report. Missing
     /// fields remain absent; the PHY's truncated ID is not the descriptor ID.
     #[must_use = "preserve raw packet timestamp evidence and absence"]
@@ -2041,8 +2065,8 @@ impl PacketBinding {
     /// Associate an exact hardware field with its qualified clock domain.
     ///
     /// # Errors
-    /// Completion field, host/foreign clock, or WB labeled as TSF or
-    /// not using its original one-microsecond count resolution.
+    /// Completion field, host/foreign clock, WB labeled as TSF, or
+    /// a PPDU start/WB field not using its original microsecond resolution.
     pub fn new(
         ingress: transport::Radio,
         radio: Radio,
@@ -2053,9 +2077,13 @@ impl PacketBinding {
         if field.is_completion() {
             return Err(Error::Packet);
         }
-        if field == PacketField::MonitorWbTimestamp
-            && (matches!(domain.class, Class::Tsf { .. })
-                || ticks_per_count.get().checked_mul(1_000_000) != Some(domain.clock.hz.get()))
+        if field == PacketField::MonitorWbTimestamp && matches!(domain.class, Class::Tsf { .. }) {
+            return Err(Error::Clock);
+        }
+        if matches!(
+            field,
+            PacketField::PpduStart | PacketField::MonitorWbTimestamp
+        ) && ticks_per_count.get().checked_mul(1_000_000) != Some(domain.clock.hz.get())
         {
             return Err(Error::Clock);
         }
