@@ -196,6 +196,9 @@ const EMPTY: Rule = Rule {
     flags: 0,
 };
 
+// Constant initializer for the caller-owned heap workspace.
+static EMPTY_SKU: [[i8; power::SKU_LEN]; SKU_COUNT] = [[-127; power::SKU_LEN]; SKU_COUNT];
+
 /// Persistent caller-owned policy workspace. Allocate separately from
 /// the kernel stack. Entries and verified rules are private and cannot
 /// be edited while a published generation is in use.
@@ -228,7 +231,7 @@ impl Table {
         Self {
             entries: [None; MAX_CHANNELS],
             sku_ceiling: [-127; SKU_COUNT],
-            base_sku: [[-127; power::SKU_LEN]; SKU_COUNT],
+            base_sku: EMPTY_SKU,
             country: None,
             bands: [false; BANDS.len()],
             rules: [EMPTY; clc::MAX_REG_RULES],
@@ -835,7 +838,9 @@ impl Permit {
 }
 
 /// Additional power constraints for the selected original client
-/// connection. Firmware SKU records are indexed by band and center, not
+/// connection.
+///
+/// Firmware SKU records are indexed by band and center, not
 /// by the host's fallback width or PHY; intersect all their constraints.
 /// This private plan does not itself authorize any RF publication.
 #[derive(Debug)]

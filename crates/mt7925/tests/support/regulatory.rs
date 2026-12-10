@@ -998,8 +998,13 @@ mod client_power {
             .filter(|(id, body)| {
                 *id == 0x2c && body.len() >= power::HEADER_LEN && body[4] == 1 && body[13] == 2
             })
-            .flat_map(|(_, body)| body[power::HEADER_LEN..].chunks_exact(power::RECORD_LEN))
-            .map(<[u8]>::to_vec)
+            .flat_map(|(_, body)| {
+                let (records, remainder) =
+                    body[power::HEADER_LEN..].as_chunks::<{ power::RECORD_LEN }>();
+                assert!(remainder.is_empty());
+                records
+            })
+            .map(|record| record.to_vec())
             .collect()
     }
 
