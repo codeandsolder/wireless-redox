@@ -104,7 +104,7 @@ impl ManagementProtection {
 /// advertised suite. An explicit split-authentication request need not
 /// contain association security IEs yet, but it cannot select an AP that
 /// offers no usable suite for that exchange.
-fn native_akm(algorithm: Algorithm, suite: u32) -> bool {
+const fn native_akm(algorithm: Algorithm, suite: u32) -> bool {
     match algorithm {
         // IEEE 802.1X, PSK, SHA256 variants, Suite-B, OWE and DPP.
         Algorithm::OPEN => matches!(
