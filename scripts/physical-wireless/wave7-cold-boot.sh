@@ -20,8 +20,8 @@ wave7-cold-boot.sh hold-check LEASE
 wave7-cold-boot.sh self-test [SCRATCH]
 
 Prepare consumes the exact #272-verified RAM FIT, root, linked kernel
-and config. It extracts observation pins; it does not independently
-admit an image. Observe reuses those sealed pins and only reads the target.
+and config. It enforces the recovered UART-free memory layout and
+extracts observation pins; it does not independently admit an image. Observe reuses those sealed pins and only reads the target.
 Neither operation is a cold-reset witness or permission to start.
 Only the supervised physical operator may invoke start after independently
 qualifying complete board power loss and a cold restoration path. The
@@ -91,7 +91,7 @@ receipt_sealed() {
 }
 pin_seal() (
     cd "$1"
-    sha256sum pins.txt config kernel.note module.note payload.sha256 inputs.sha256 \
+    sha256sum pins.txt config kernel.note module.note payload.sha256 inputs.sha256 layout.txt \
         notes/kernel-notes.txt notes/module-notes.txt
 )
 read_pins() {
@@ -117,6 +117,11 @@ read_pins() {
     [[ $(digest "$cfg") == "$confighash" && $(digest "$root/kernel.note") == "$knote" &&
        $(digest "$root/module.note") == "$mnote" && $(digest "$root/payload.sha256") == "$payload" ]] ||
         die 'diagnostic observation pin digest mismatch'
+    [[ $(rg -Fxc "WAVE7 FIT LAYOUT PASS (not image admission)" "$root/layout.txt") == 1 &&
+       $(field "$root/layout.txt" fit_sha256) == "$(field "$pins" boot_image_sha256)" &&
+       $(field "$root/layout.txt" flat_sha256) == "$(field "$pins" flat_kernel_sha256)" ]] ||
+        die 'layout receipt does not identify the pinned FIT and flat kernel'
+    hash_value "$(field "$pins" flat_kernel_sha256)" || die 'invalid flat kernel hash'
     config_check "$cfg"
     printf '%s\n' "$release $module $knote $modhash $mnote $confighash $payload"
 }
@@ -137,6 +142,7 @@ prepare() (
     printf 'incomplete\n' >"$out/status"
     cp "$cfg" "$out/config"
     sha256sum "$fit" "$elf" "$flat" "$cfg" "$ko" >"$out/inputs.sha256"
+    "$here/wave7-bootenv.sh" fit-layout "$fit" "$flat" >"$out/layout.txt"
     "$here/wave7-smoke.sh" artifact-notes "$elf" "$flat" "$ko" "$out/notes"
     cp "$out/notes/kernel.note" "$out/notes/module.note" "$out/"
     bash "$remote" coldboot-payload "$root" "$release" >"$out/payload.sha256"
@@ -150,6 +156,7 @@ module_note_sha256=$(digest "$out/module.note")
 config_sha256=$(digest "$out/config")
 payload_sha256=$(digest "$out/payload.sha256")
 boot_image_sha256=$(digest "$fit")
+flat_kernel_sha256=$(digest "$flat")
 openwrt_revision=$owrt
 wireless_revision=$source
 PINS
@@ -469,6 +476,11 @@ CONFIG
     printf 'input fixture\n' >"$tmp/pins/inputs.sha256"
     printf 'kernel note report\n' >"$tmp/pins/notes/kernel-notes.txt"
     printf 'module note report\n' >"$tmp/pins/notes/module-notes.txt"
+    cat >"$tmp/pins/layout.txt" <<LAYOUT
+fit_sha256=$(digest "$tmp/pins/inputs.sha256")
+flat_sha256=$(digest "$tmp/pins/kernel.note")
+WAVE7 FIT LAYOUT PASS (not image admission)
+LAYOUT
     cat >"$tmp/pins/pins.txt" <<PINS
 mode=diagnostic-ram
 release=6.18.64
@@ -479,10 +491,18 @@ module_note_sha256=$(digest "$tmp/pins/module.note")
 config_sha256=$(digest "$tmp/pins/config")
 payload_sha256=$(digest "$tmp/pins/payload.sha256")
 boot_image_sha256=$(digest "$tmp/pins/inputs.sha256")
+flat_kernel_sha256=$(digest "$tmp/pins/kernel.note")
 openwrt_revision=1111111111111111111111111111111111111111
 wireless_revision=2222222222222222222222222222222222222222
 PINS
     printf 'observation-pins\n' >"$tmp/pins/status"
+    pin_seal "$tmp/pins" >"$tmp/pins/pins.sha256"
+    read_pins "$tmp/pins" >/dev/null
+    cp "$tmp/pins/layout.txt" "$tmp/layout.good"
+    sed -i "s/^fit_sha256=.*/fit_sha256=$(digest "$tmp/pins/config")/" "$tmp/pins/layout.txt"
+    pin_seal "$tmp/pins" >"$tmp/pins/pins.sha256"
+    reject read_pins "$tmp/pins"
+    cp "$tmp/layout.good" "$tmp/pins/layout.txt"
     pin_seal "$tmp/pins" >"$tmp/pins/pins.sha256"
     read_pins "$tmp/pins" >/dev/null
     mkdir "$tmp/running"
