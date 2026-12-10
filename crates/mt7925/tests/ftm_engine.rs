@@ -822,7 +822,7 @@ fn native_capture_pair(
         fine::FineEstimate,
     };
     let (tmr, rest) = data.split_first_chunk::<48>().ok_or("timing report")?;
-    let (timing, rest) = rest.split_first_chunk::<55>().ok_or("timing inputs")?;
+    let (timing, rest) = rest.split_first_chunk::<67>().ok_or("timing inputs")?;
     *data = rest;
     let input = TimingReport::parse(Span::linear(tmr))
         .map_err(|e| format!("{e:?}"))?
@@ -842,6 +842,17 @@ fn native_capture_pair(
         words: words[..7].try_into().map_err(|_| "PHY words")?,
         width_config: words[7],
     };
+    // Independent ancillary values from the original capture receipt,
+    // not reconstructed from the coherent PHY words.
+    let mut ancillary = [0; 3];
+    for (dst, bytes) in ancillary.iter_mut().zip(timing[55..].as_chunks::<4>().0) {
+        *dst = u32::from_le_bytes(*bytes);
+    }
+    let [gain, retained, flag] = ancillary;
+    let decoded = EngineInput::decode(input, phy, 0, gain, retained, flag)
+        .ok_or("coherent original engine input")?;
+    assert_eq!(decoded.retained_flag, phy.words[6] & (1 << 25) != 0);
+    assert!(EngineInput::decode(input, phy, 0, gain, retained, flag ^ (1 << 25)).is_none());
     let fine = FineEstimate::new(i16::from_le_bytes(
         timing[32..34].try_into().map_err(|_| "fine")?,
     ))
@@ -882,8 +893,9 @@ fn check_native_feedback(
 fn captured_native_bursts_match_original_timestamps_and_peer_followups() -> Result<(), String> {
     use core::num::NonZeroU8;
     // Nine actual bursts, including a terminal feedback without its own TMR.
-    // Original RX frame, TMR, coherent PHY words, oracle fine/lanes and
-    // table/bias. Nominal diagnostic intervals, not calibrated range.
+    // Original RX frame, TMR, coherent PHY words, independently read
+    // ancillary words, oracle fine/lanes and table/bias. Nominal
+    // diagnostic intervals, not calibrated range.
     let mut data = &include_bytes!("ftm/native-burst.bin")[..];
     for &(channel, count, terminal, residuals) in NATIVE_BURSTS {
         let (header, rest) = data.split_first_chunk::<3>().ok_or("burst header")?;
