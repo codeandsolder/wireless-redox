@@ -1,6 +1,6 @@
 # Qualcomm timing ingress and physical qualification (#224)
 
-## Current software checkpoint
+## Initial software checkpoint (historical)
 
 Campaign main 7460beb70d92f41d66d0cf1b2eaf9a70001a2556; tested
 candidate 3510e97e1322541e6603c65a086969b33733e41e. This integrates the
@@ -17,8 +17,9 @@ a second transport or estimator.
   Radio identity survives unrelated outstanding commands. Binding rejects
   boot-only, stale, foreign or mismatched radio/chip/frequency evidence.
 * PacketEvidence retains the exact originating descriptor format and raw
-  timestamp: monitor start/TSFT (64 bits), TQM completion (19 bits), and TQM
-  rate TSF (32 bits). Qualification requires valid original fields,
+  timestamp: monitor PHY start and WLAN/BT timer (64 bits), TQM buffer
+  timestamp (19 bits), and TQM rate TSF (32 bits). Names corrected in
+  the later exact descriptor contract below. Qualification requires valid original fields,
   matching counter bits, boot/radio/domain and explicit reference point.
   Truncated counters need an independently qualified extension. No host
   clock substitution or invented packet boundary.
@@ -555,13 +556,13 @@ QCN no 0x28 in either window; do not infer missing support.
 After IPQ integer-domain correction, nine unique IPQ PPDU candidates'
 WBM rateTSF minus start =178 us (5) or207 us (4), versus QCN169 us
 (41). Relative to PHY duration, IPQ residual 48..52 us; QCN71/75
-us. Earlier QCN169 us repeats across reset. Coarse completion
+us. Earlier QCN169 us repeats across reset. Coarse buffer
 counter minus floor(rateTSF/1024) modulo19 clustered 57668..57670
 in 41 QCN candidates, versus 140349/140350 in old capture; IPQ
 7/9 clustered 57667..57670, two earlier by 95 and 564 counts.
 No fixed phase or single transmitter identity follows from the
-ring. Need independent register/reference and actual completion
-boundary evidence. Host arrival minus global report 46625559..
+ring. Need independent register/reference and buffer
+timestamp provenance, plus the rate-TSF capture boundary. Host arrival minus global report 46625559..
 46625583 us in traffic, 46625558..46625572 us in beacons; this is
 an uncalibrated arrival relationship, not a simultaneous host
 cross-timestamp. QCN PPDU start is consistent with the IPQ local
@@ -637,3 +638,93 @@ baseline stack violations only. Instantiated OffsetWindow::allocate
 fit_slope 336 B, fit_offset 240 B; Correction::bounds 16 B,
 Binding::observe 432 B. Temporary shared codegen pointers reverted.
 #404 has Wave7 under a recovery hold; no physical mutation this turn.
+
+## 2026-12-10 — exact descriptor timestamp meanings and bounded extension
+
+b32f57cd corrects the interpretation of previously captured raw values.
+Reused the exact QSDK13 firmware API tree pinned at
+d6cea55b254ce1d500d7c44b569825b5af2ec6fe from #254. Retrieved
+and verified all selected original Git blob IDs against its tree,
+retained under Acer /home/jan/firmware/wave7/research/20261210-clock-224.
+Source:
+https://github.com/CodeLinaro-mirror/qsdk_platform_vendor_qcom-opensource_wlan_fw-api/tree/d6cea55b254ce1d500d7c44b569825b5af2ec6fe/hw
+
+Both chips' exact descriptor definitions:
+* QCA5332 wbm_release_ring_tx.h blob
+  0e2a8211a401d575680bace646ae3eb885078925, lines 675..694,889..908;
+  QCN6432 blob 493349ea00c746743bd530cb6400880443e6fe85,
+  lines 659..678,886..905. Word4 bits31:13 are BUFFER_TIMESTAMP
+  copied from TX_MSDU_DETAILS for this frame, only valid with
+  SW_release_details_valid. UMCMN TX_TIMESTAMP_RESOLUTION_SELECT
+  chooses resolution; header mentions 1024 us on older chips.
+  Exact QCA/QCN generated UMCMN register offset +0x168, mask0xf,
+  POR0xa (wcss_seq_hwioreg_umac.h lines36783..36799 / 37335..37351
+  in prior #254 acquisition). Prior observed 1024-us slope remains
+  consistent, not measured current register configuration. The field
+  does NOT imply completion time; variable earlier count values
+  are compatible with retained buffer metadata, not necessarily
+  event-time or clock error. Rename TqmStatus.buffer_timestamp and
+  PacketField::TqmBufferTimestamp, no compatibility aliases.
+* WBM word6 is low32 PPDU_TRANSMISSION_TSF; exact tx_rate_stats_info.h
+  blobs 4a8549b1d9516ad01fa44cbdaede3b750f9a3e81 and
+  b46492f421051791ce27669ba1f3594ca99c6d05. HWSCH configuration
+  selects start or finish. The observed 169/178/207 us relative
+  timing differences cannot establish the configuration or an exact
+  RF boundary by themselves. tx_fes_status_start_ppdu.h (QCA
+  5a37bda3187b22107f9a3a7ecd7b7e4ac11a930c, QCN
+  edbf9095aaaff1f6aa91331c1a14302da9186747) calls its own timestamp
+  a global timer at start of protection transmission; do not
+  conflate this with HTT common PPDU start without producer evidence.
+* Both tlv_tag_def.h assign RX_PPDU_START=192 and
+  RXPCU_PPDU_END_INFO=313. rx_ppdu_start.h QCA blob
+  5e4b161d60f5a98dd3092c3fff34a0d8b5a119f3 lines116..154,
+  QCN beef101ceebda3aa97e27cbd3da6dc180bfb3d79 lines107..145:
+  words2/3 are PHY-captured PPDU start on the medium; word4 is
+  independent MAC timer at PHY rx_frame assertion. Decode and
+  retain the previously discarded word4 as rxframe_assert_timestamp,
+  with PacketField::MonitorRxFrameAssert (32 bits).
+* rxpcu_ppdu_end_info.h QCA blob
+  362fe5de470be0c122475c20fc157fd50cef1250 lines194..215,
+  QCN 00b1430707d21b4f8ad7f1f495f49dc32c07f309 lines185..206:
+  words0/1 are the 64-bit one-us WLAN/BT timer, not the
+  beacon-adjusted TSF. Timing.wb_timestamp and
+  PacketField::MonitorWbTimestamp replace the incorrect TSFT
+  label. Binding refuses TSF semantics and a scale inconsistent
+  with one-us counts. Radiotap TSFT is MAC TSF at start of MPDU;
+  neither this WB value nor PPDU-start alone meets that contract.
+  Removed the incorrect export; raw values remain in telemetry.
+  Behavior test feeds the actual original tag formats through
+  the monitor accumulator and verifies no radiotap TSFT bit,
+  unchanged other metadata, and both original timestamp fields.
+  No fallback timestamp invented.
+
+Shared mac80211 Counter::resolve(raw,width,inclusive count window)
+uniquely solves modular congruence without advancing counter state
+or relying on arrival ordering/nearest wrap. Works for every width
+1..64, arbitrary non-wrapping window, rejects empty/malformed windows,
+no matching count, multiple candidates, and unrepresentable wraps.
+Exhaustive enumeration oracle for every small-width raw value and
+many windows, plus full-width/u64 boundaries, exhausted range,
+overflow, and original 19-/32-bit WBM replay with explicitly test-only
+reference windows. CounterCoordinate::resolve uses the shared
+resolver and checked exact scale. CounterReference separately
+retains qualified domain, original count bounds, exact scale and
+residual interval. CompletionObservation::from_reference does not
+infer a transmitter, clock or boundary from ring or PPDU ID;
+project() requires matching semantic mapping domain and validity.
+PacketBinding fixes the original radio field, domain and scale,
+qualify retains the exact CounterCoordinate, and from_reference
+handles narrow and full fields with the same shared resolver.
+SnapshotBinding::from_references checks each independently qualified
+domain/scale and resolves both full-width or both automatic low-word
+coordinates using their own windows; either ambiguous counter blocks
+admission, no cross-counter extension or guessed high word. The
+existing freshness, VDEV/selector, boot and publication checks remain.
+
+Full host regression b32f57cd: 197 checks passed (1 ath12k library,
+108 CE, 40 clock telemetry, 7 HTT, 16 monitor MPDU, 6 monitor
+telemetry, 6 WBM, 5 mac80211 library, 8 shared clock correlation).
+Strict Clippy passed for the same selected targets. No hardware
+mutation: #404's recovery hold cleared, but #360 now owns both
+Wave7 and Wyse for physical beacon RX descriptor qualification.
+Original raw physical evidence remains valid; interpretation corrected.
