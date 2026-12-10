@@ -805,3 +805,66 @@ response or native RF switch acceptance. Do not mix this candidate
 into the already qualified historical coldboot image. Shared handoff:
 [#355](https://github.com/codeandsolder/wireless-redox/issues/355#issuecomment-7596834135),
 [#272](https://github.com/codeandsolder/wireless-redox/issues/272#issuecomment-7596835114).
+
+### Native read-only calibration exchange candidate
+
+The next composition is independent of the historical coldboot image:
+[integration/wave7-calcache-native-20261210](https://github.com/codeandsolder/wireless-redox/tree/integration/wave7-calcache-native-20261210),
+production code at [12867616](https://github.com/codeandsolder/wireless-redox/commit/1286761604bc6693ea18fc0e0307dd3a4ee28156),
+board-fixture follow-up at [e54a6a06](https://github.com/codeandsolder/wireless-redox/commit/e54a6a06727aad430837343b14c993f05d6bf836).
+It incorporates original CE/HTC calibration ownership, measured-loader
+receipt delivery, exact MDT digest selection, and the shared native paired
+runtime admission and UMAC corrections through a550d415. Header identity is
+now required in addition to the measured payload digest and file extent;
+all single-bit mutations of the four original MDT digests are rejected.
+
+An explicit WIRELESS_REDOX_CALIBRATION_QUALIFICATION=1 Kbuild flag enables
+one diagnostic exchange per physical boot, only with the coldboot or
+composition-check build mode. Normal discovery never submits it. The
+original runtime starts only with an acknowledged radio and complete
+startup; the boot/pdev/chip and measured image are matched. The existing
+ordered receive callback delivers original validated HTT extents. A
+three-second host monotonic deadline begins after actual CE publication;
+expiry uses the existing WLFW worker even during paired runtime pauses.
+Unpublished mapped or unmapped reservations retain their original exchange
+and controller until cancellation is confirmed. Group producer join cancels
+remaining reservations before device callback teardown. No additional
+transport, worker, RF role, switch, or guessed clock/counter incarnation.
+Future operational multi-feature extended-statistics requests must share
+cookie ownership; this is a one-shot discovery diagnostic.
+
+The WR_CAL1 receipt emits the original request key, boot, pdev, chip,
+measured MDT/payload hashes, extent, preparation/expiry and completion
+monotonic timestamps, followed by bounded ordered raw TLV chunks and end.
+Run `cargo run -p wireless-ath12k --example calibration_native_capture -- LOG`
+using the managed pinned toolchain to replay a captured boot log. Replay
+requires both distinct members, strict key attribution, ordered offsets,
+exact lengths, and an in-deadline report. Its two tests replay the existing
+physical reference-driver TLVs with explicitly synthetic native receipt
+records. Native transport validates the HTT envelope in the kernel; this
+log/replay independently verifies the report TLV, not the original HTT
+packet header. No physical native echo has yet been obtained.
+
+ARM64 native object generation using existing kernel ABI and managed
+sccache passed. The first combined build caught a separate shared UMAC
+idle initializer frame (2176 bytes); owner fix fa3447ca subsequently
+merged. Final gate: 3163 Rust frames across module, ath12k, mac80211,
+cfg80211 and ieee80211; maxima 2032/1952/1744/1456/544 bytes, respectively,
+all <=2048. Calibration advance 1568, cancel 1040, observe 720 bytes.
+Module SHA-256 46659db904112178d0c8ff993454aea44d05d540acdd1ba1a22c48121aa9b67c.
+Receipts and individual object hashes under
+/home/jan/build/wireless-redox/quality/calcache-20261210-1956/.
+Host owner/catalog/PMLO and replay suites passed 43 tests on the campaign
+base; combined validation exposed the newer shared BDF validator rejecting
+the old three-byte test placeholder. Reused the shared complete valid raw
+board fixture and exercised all QMI file chunks; the last two integration
+commits change tests only, not the qualified production object.
+
+The separate corrected baseline remains #272/#404's first physical
+priority. For a subsequent diagnostic candidate, package the exact
+combined ref with OpenWrt provider 699d279635b95ca13bc2832350057f12358a8a11;
+require the real qcom_mpd_userpd_measurement_locked kernel export after
+rebuild, use the normal exact archive/vendor pin process, and pass the
+calibration flag alongside the coldboot flag only for this candidate.
+No claim of linked kernel, native hardware response, channel-switch/cache
+acceptance, or publication gate satisfaction is made yet.
