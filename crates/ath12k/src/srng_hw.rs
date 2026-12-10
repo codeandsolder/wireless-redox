@@ -129,6 +129,48 @@ pub enum Direction {
     Destination,
 }
 
+const BASE_MSB: u32 = 4;
+const MISC: u32 = 0x10;
+const ENABLE: u32 = 1 << 6;
+
+/// A sequential readback of one powered SRNG's geometry and pointers.
+/// Equal cursor words or a cleared enable request alone do not prove
+/// that the hardware has drained its internal or interconnect queues.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Readback {
+    /// Raw base-address MSB and ring-size fields.
+    pub base_msb: u32,
+    /// Raw ring MISC control and status.
+    pub misc: u32,
+    /// Current head pointer word.
+    pub head: u32,
+    /// Current tail pointer word.
+    pub tail: u32,
+}
+
+impl Readback {
+    /// Observed SRNG enable request.
+    #[must_use = "observe the hardware enable request, not completion"]
+    pub const fn enabled(self) -> bool {
+        self.misc & ENABLE != 0
+    }
+
+    /// The two sampled pointer words are equal.
+    #[must_use = "cursor equality alone is not a hardware retirement fence"]
+    pub const fn cursors_equal(self) -> bool {
+        self.head == self.tail
+    }
+}
+
+/// A powered register read could not establish the requested word.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadError<E> {
+    /// Platform MMIO access failed.
+    Access(E),
+    /// An all-ones value cannot qualify the hardware state.
+    Unavailable(Register),
+}
+
 /// Register offsets shared by IPQ5332 and QCN6432's Wi-Fi 7 UMAC HAL.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Registers {
@@ -156,6 +198,30 @@ impl Registers {
             space: self.space,
             offset: self.base + offset,
         }
+    }
+
+    /// Read the original powered ring registers, with no writes.
+    /// The caller serializes access with reset and power transitions.
+    ///
+    /// # Errors
+    /// A failed or unavailable register invalidates the observation.
+    pub fn readback<E>(
+        self,
+        mut read: impl FnMut(Register) -> Result<u32, E>,
+    ) -> Result<Readback, ReadError<E>> {
+        let mut word = |register| {
+            let value = read(register).map_err(ReadError::Access)?;
+            if value == u32::MAX {
+                return Err(ReadError::Unavailable(register));
+            }
+            Ok(value)
+        };
+        Ok(Readback {
+            base_msb: word(self.register(BASE_MSB))?,
+            misc: word(self.register(MISC))?,
+            head: word(self.doorbell(Direction::Source))?,
+            tail: word(self.doorbell(Direction::Destination))?,
+        })
     }
 
     /// Register to which the host publishes its head or tail pointer.
