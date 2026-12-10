@@ -12,8 +12,8 @@ mod transaction;
 
 pub use transaction::{
     EngineFailure, EngineFault, EngineHistory, EngineIo, EngineMeasurement, EngineOwner,
-    EngineProgress, EngineTransaction, ReportInput, ReportMeasurement, ReportProgress,
-    ReportTransaction, SelectorReadback, measure,
+    EngineProgress, EngineTransaction, ReportInput, ReportIo, ReportMeasurement, ReportProgress,
+    ReportTransaction, RetiredReport, RetirementError, SelectorReadback, measure,
 };
 
 pub use preparation::{PassConfig, Preparation};
