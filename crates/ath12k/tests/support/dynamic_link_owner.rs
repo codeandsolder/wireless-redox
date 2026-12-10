@@ -481,47 +481,61 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
             transport.receive(PIPE.boot, 2, &report, None),
             Err(Error::DynamicLink(LinkError::State))
         );
-        let completed = check(transport.complete_link_query(
-            stamp,
-            local_cohort(query, &routes)?,
-            peers,
-            authority,
-        ))?;
-        assert_eq!(completed.ticket(), ticket);
-        assert_eq!(
-            check(completed.observe(routes[0].link))?
-                .ok_or("link info")?
-                .frequency_mhz,
-            5180
-        );
-        assert_eq!(
-            transport
-                .prepare_link_query(
-                    query,
-                    &local_cohort(query, &routes)?,
-                    peers,
-                    authority,
-                    &mut scratch
-                )
-                .err(),
-            Some(Error::DynamicLink(LinkError::Busy))
-        );
-        check(transport.link_query_ingress_fenced(ticket))?;
-        let next = check(transport.prepare_link_query(
-            query,
-            &local_cohort(query, &routes)?,
-            peers,
-            authority,
-            &mut scratch,
-        ))?;
-        assert_ne!(next.ticket(), ticket);
-        assert!(matches!(
-            transport.complete_link_query(stamp, local_cohort(query, &routes)?, peers, authority),
-            Err(Error::DynamicLink(LinkError::State))
-        ));
-        check(transport.cancel(next.into_reservation(), None))?;
-        Ok(())
+        verify_report_retirement(transport, peers, authority, route, query, stamp)
     })
+}
+
+fn verify_report_retirement(
+    transport: &mut Transport,
+    peers: &Registry<'_>,
+    authority: &Authority,
+    route: RouteInput<'_>,
+    query: Query,
+    stamp: wireless_ath12k::dynamic_link::ReportStamp,
+) -> Test {
+    let routes = [route];
+    let ticket = stamp.ticket();
+    let mut scratch = [0; 20];
+    let completed = check(transport.complete_link_query(
+        stamp,
+        local_cohort(query, &routes)?,
+        peers,
+        authority,
+    ))?;
+    assert_eq!(completed.ticket(), ticket);
+    assert_eq!(
+        check(completed.observe(route.link))?
+            .ok_or("link info")?
+            .frequency_mhz,
+        5180
+    );
+    assert_eq!(
+        transport
+            .prepare_link_query(
+                query,
+                &local_cohort(query, &routes)?,
+                peers,
+                authority,
+                &mut scratch
+            )
+            .err(),
+        Some(Error::DynamicLink(LinkError::Busy))
+    );
+    check(transport.link_query_ingress_fenced(ticket))?;
+    let next = check(transport.prepare_link_query(
+        query,
+        &local_cohort(query, &routes)?,
+        peers,
+        authority,
+        &mut scratch,
+    ))?;
+    assert_ne!(next.ticket(), ticket);
+    assert!(matches!(
+        transport.complete_link_query(stamp, local_cohort(query, &routes)?, peers, authority),
+        Err(Error::DynamicLink(LinkError::State))
+    ));
+    check(transport.cancel(next.into_reservation(), None))?;
+    Ok(())
 }
 
 fn partner_cohort<'a>(

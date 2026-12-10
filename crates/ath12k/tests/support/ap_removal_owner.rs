@@ -683,32 +683,7 @@ fn probe_request_countdowns_are_stamped_at_ingress_without_client_peers() -> Tes
                 captured.count(transport, group, second_ticket, other_route)?,
                 Some(4)
             );
-            assert_eq!(
-                probe_removals(group, transport, endpoint, first.target, 13, &entries)?,
-                Ok(None)
-            );
-            assert_eq!(
-                probe_removals(
-                    group,
-                    transport,
-                    endpoint,
-                    first.target,
-                    4,
-                    &[(first.target.vdev, foreign, 9)]
-                )?,
-                Ok(None)
-            );
-            assert_eq!(
-                probe_removals(
-                    group,
-                    transport,
-                    endpoint,
-                    first.target,
-                    4,
-                    &[entries[0], entries[0]]
-                )?,
-                Err(LinkError::Wire)
-            );
+            verify_probe_rejections(group, transport, endpoint, first.target, &entries)?;
             verify_probe_replacement(
                 transport,
                 endpoint,
@@ -721,6 +696,43 @@ fn probe_request_countdowns_are_stamped_at_ingress_without_client_peers() -> Tes
             Ok(())
         },
     )
+}
+
+fn verify_probe_rejections(
+    group: &mut GroupProbe,
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    target: VifTarget,
+    entries: &[(u32, u8, u16); 3],
+) -> Test {
+    let foreign = entries[2].1;
+    assert_eq!(
+        probe_removals(group, transport, endpoint, target, 13, entries)?,
+        Ok(None)
+    );
+    assert_eq!(
+        probe_removals(
+            group,
+            transport,
+            endpoint,
+            target,
+            4,
+            &[(target.vdev, foreign, 9)]
+        )?,
+        Ok(None)
+    );
+    assert_eq!(
+        probe_removals(
+            group,
+            transport,
+            endpoint,
+            target,
+            4,
+            &[entries[0], entries[0]]
+        )?,
+        Err(LinkError::Wire)
+    );
+    Ok(())
 }
 
 fn verify_probe_replacement(
@@ -888,34 +900,49 @@ fn group_probe_counts_follow_original_partner_publication_not_numeric_vdev() -> 
                 reverse.count(&second, &group, partner_ticket, partner_route)?,
                 Some(9)
             );
-            assert_eq!(
-                probe_removals(
-                    &mut group,
-                    &mut first,
-                    first_endpoint,
-                    first_target,
-                    4,
-                    &[entries[1], entries[1]]
-                )?,
-                Err(LinkError::Wire)
-            );
-            let mut unrelated = [None; MAX_DEVICES];
-            unrelated[0] = Some(PIPE.boot);
-            let mut foreign_group = GroupProbe::new(&check(Inventory::new(&unrelated))?);
-            assert_eq!(
-                probe_removals(
-                    &mut foreign_group,
-                    &mut second,
-                    second_endpoint,
-                    second_target,
-                    4,
-                    &entries
-                )?,
-                Err(LinkError::Identity)
-            );
+            verify_group_rejections(
+                &mut group,
+                (&mut first, first_endpoint, first_target),
+                (&mut second, second_endpoint, second_target),
+                &entries,
+            )?;
             Ok(())
         },
     )
+}
+
+fn verify_group_rejections(
+    group: &mut GroupProbe,
+    (first, first_endpoint, first_target): (&mut Transport, Endpoint, VifTarget),
+    (second, second_endpoint, second_target): (&mut Transport, Endpoint, VifTarget),
+    entries: &[(u32, u8, u16); 2],
+) -> Test {
+    assert_eq!(
+        probe_removals(
+            group,
+            first,
+            first_endpoint,
+            first_target,
+            4,
+            &[entries[1], entries[1]]
+        )?,
+        Err(LinkError::Wire)
+    );
+    let mut unrelated = [None; MAX_DEVICES];
+    unrelated[0] = Some(PIPE.boot);
+    let mut foreign_group = GroupProbe::new(&check(Inventory::new(&unrelated))?);
+    assert_eq!(
+        probe_removals(
+            &mut foreign_group,
+            second,
+            second_endpoint,
+            second_target,
+            4,
+            entries
+        )?,
+        Err(LinkError::Identity)
+    );
+    Ok(())
 }
 
 fn countdown_stamp(
