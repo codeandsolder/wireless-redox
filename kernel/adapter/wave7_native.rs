@@ -384,6 +384,9 @@ pub(crate) fn prepare_boot(
 /// and establish independently qualified real physical quiescence in
 /// every successful group fence. Firmware OFF alone is not that proof.
 pub(crate) unsafe trait Backend: Platform + Send + 'static {
+    const COLD_BOOT_ONLY: bool;
+    fn validate_module() -> Result;
+
     fn acquire(boot: BootIdentity, resources: &super::platform_resources::Owner) -> Result<Self>
     where
         Self: Sized;
@@ -448,6 +451,7 @@ unsafe impl<B: Backend> ath12k_production::Frontend for Native<B> {
     type Platform = B;
     type Upper = NativeUpper;
     type Persistent = Persistent;
+    const COLD_BOOT_ONLY: bool = B::COLD_BOOT_ONLY;
 
     fn qualify_topology(topology: &wireless_ath12k::platform_group::Topology) -> Result {
         if topology.wave7_pair() {
@@ -472,13 +476,14 @@ unsafe impl<B: Backend> ath12k_production::Frontend for Native<B> {
 }
 
 /// Actual module entry owner, parameterized only by the original physical
-/// backend. No alternative registration path or diagnostic host exists.
+/// backend and its lifetime contract. Both builds use the original native graph.
 pub(crate) struct Module<B: Backend> {
     _owner: wave7_module::ModuleRegistration<Native<B>, Device, FamilySlot>,
 }
 
 impl<B: Backend> kernel::Module for Module<B> {
     fn init(module: &'static ThisModule) -> Result<Self> {
+        B::validate_module()?;
         // SAFETY: once per module lifetime, before any platform callback.
         unsafe { FAMILY.init() };
         // SAFETY: this is the original module lifetime, with the real

@@ -122,7 +122,7 @@ fn first_dfs(radio: &BootRadio) -> Result<NonZeroU64> {
         return Err(EINVAL);
     }
     radio.returned()?;
-    let mut active = start(radio, reboot::policy(), &CHANNELS)?;
+    let active = start(radio, reboot::policy(), &CHANNELS)?;
     if active.authority()?.radio() != radio.radio()
         || radio.returned().is_ok()
         || !matches!(

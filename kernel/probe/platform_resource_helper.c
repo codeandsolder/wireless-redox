@@ -361,3 +361,32 @@ void wireless_redox_platform_module_release(void)
 {
 	module_put(THIS_MODULE);
 }
+
+#ifdef WIRELESS_REDOX_COLD_BOOT
+#include <linux/panic.h>
+
+int wireless_redox_coldboot_validate(void);
+
+int wireless_redox_coldboot_validate(void)
+{
+	struct device_node *chosen;
+	bool diagnostic;
+
+	if (IS_ENABLED(CONFIG_MODULE_UNLOAD) || IS_ENABLED(CONFIG_WATCHDOG) ||
+	    IS_ENABLED(CONFIG_MAGIC_SYSRQ) || IS_ENABLED(CONFIG_KEXEC_CORE) ||
+	    IS_ENABLED(CONFIG_CRASH_DUMP) || IS_ENABLED(CONFIG_OF_DYNAMIC) ||
+	    IS_ENABLED(CONFIG_DEBUG_FS) || READ_ONCE(panic_timeout) != 0 ||
+	    !of_machine_is_compatible("acer,wave7"))
+		return -EPERM;
+
+	chosen = of_find_node_by_path("/chosen");
+	if (!chosen)
+		return -ENODEV;
+	diagnostic = of_property_read_bool(chosen,
+					  "wireless-redox,coldboot-diagnostic");
+	of_node_put(chosen);
+
+	/* This marker is image identity, never a physical reset witness. */
+	return diagnostic ? 0 : -EPERM;
+}
+#endif

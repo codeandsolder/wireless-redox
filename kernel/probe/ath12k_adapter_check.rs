@@ -727,6 +727,7 @@ mod startup_codegen {
         type Platform = ProbePlatform;
         type Upper = ProbeUpper;
         type Persistent = ();
+        const COLD_BOOT_ONLY: bool = false;
 
         fn qualify_topology(_: &wireless_ath12k::platform_group::Topology) -> Result {
             Ok(())
@@ -755,11 +756,7 @@ mod startup_codegen {
         &'static ThisModule,
     ) -> Result<
         core::pin::Pin<
-            KBox<
-                kernel::driver::Registration<
-                    kernel::platform::Adapter<super::ath12k_production::Driver<ProbeFrontend>>,
-                >,
-            >,
+            KBox<kernel::driver::Registration<super::ath12k_production::Adapter<ProbeFrontend>>>,
         >,
     > = super::ath12k_production::register::<ProbeFrontend>;
 

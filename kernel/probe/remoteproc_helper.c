@@ -46,6 +46,28 @@ static struct device *wireless_redox_root(struct rproc *child)
 	return root;
 }
 
+#ifdef WIRELESS_REDOX_COLD_BOOT
+/* The diagnostic image has read-only sysfs and no debugfs or module
+ * removal. Disable Linux autonomous recovery before the first boot.
+ * Do not change any original power reference or firmware state.
+ */
+static int wireless_redox_coldboot_lock_rproc(struct rproc *processor)
+{
+	int ret = -EBUSY;
+
+	mutex_lock(&processor->lock);
+	if (processor->state == RPROC_OFFLINE &&
+	    atomic_read(&processor->power) == 0) {
+		processor->recovery_disabled = true;
+		processor->sysfs_read_only = true;
+		ret = 0;
+	}
+	mutex_unlock(&processor->lock);
+	return ret;
+}
+
+#endif
+
 int wireless_redox_userpd_get(struct device *device, void **handle,
 			     u32 *pd, bool *hybrid)
 {
@@ -122,7 +144,18 @@ int wireless_redox_userpd_get(struct device *device, void **handle,
 	get_device(&root->dev);
 	pair->root = root;
 	pair->child = processor;
+#ifdef WIRELESS_REDOX_COLD_BOOT
+	ret = wireless_redox_coldboot_lock_rproc(root);
 	device_unlock(root_dev);
+	if (!ret)
+		ret = wireless_redox_coldboot_lock_rproc(processor);
+	if (ret) {
+		wireless_redox_userpd_put(pair);
+		goto put_node;
+	}
+#else
+	device_unlock(root_dev);
+#endif
 	*handle = pair;
 	ret = 0;
 	goto put_node;

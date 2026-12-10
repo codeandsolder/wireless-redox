@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Native Wave7 adapter graph. Concrete module entry follows physical-fence integration.
 
+#[cfg(not(wireless_redox_cold_boot))]
 const __LOG_PREFIX: &[u8] = b"wireless_ath12k_native\0";
 
 #[allow(dead_code, reason = "production integration in progress")]
@@ -208,3 +209,19 @@ mod wlfw_group;
 
 #[cfg(wireless_redox_composition_check)]
 mod composition_check;
+
+#[cfg(wireless_redox_cold_boot)]
+#[path = "../../adapter/wave7_coldboot.rs"]
+mod wave7_coldboot;
+
+#[cfg(wireless_redox_cold_boot)]
+type ColdBootModule = wave7_native::Module<wave7_coldboot::ColdBoot>;
+
+#[cfg(wireless_redox_cold_boot)]
+kernel::module! {
+    type: ColdBootModule,
+    name: "wireless_ath12k_coldboot_native",
+    authors: ["wireless-redox contributors"],
+    description: "Wave7 native cold-boot diagnostic; no live removal or recovery",
+    license: "GPL",
+}

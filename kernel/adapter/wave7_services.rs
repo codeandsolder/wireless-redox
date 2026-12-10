@@ -303,19 +303,19 @@ fn current_detector_candidates(policy: rf::Policy<'_>, possible: &[Channel]) -> 
         let Some(center) = row.channel.frequency_khz() else {
             return false;
         };
+        let rules = Iterator::chain(
+            policy.kernel.source().into_iter(),
+            [policy.firmware, policy.board],
+        )
+        .flat_map(|source| source.rules);
         let dfs = row.restrictions.intersects(rf::Restrictions::DFS)
-            || policy
-                .kernel
-                .source()
-                .into_iter()
-                .chain([policy.firmware, policy.board])
-                .flat_map(|source| source.rules)
-                .chain(policy.afc.into_iter().flat_map(|afc| afc.rules))
-                .any(|rule| {
+            || Iterator::chain(rules, policy.afc.into_iter().flat_map(|afc| afc.rules)).any(
+                |rule| {
                     rule.restrictions.intersects(rf::Restrictions::DFS)
                         && rule.start_khz < center.saturating_add(10_000)
                         && rule.end_khz > center.saturating_sub(10_000)
-                });
+                },
+            );
         !dfs
     })
 }
@@ -471,7 +471,7 @@ impl<P: PolicyProvider> ActiveRf<P> {
     pub(crate) fn owner(&mut self) -> Result<(Option<&Journal>, rf::Owner<'_, P>)> {
         let (store, authority) = self.active.as_mut().ok_or(EINVAL)?;
         let journal = match store {
-            Store::Ready(journal) => Some(journal),
+            Store::Ready(journal) => Some(&*journal),
             Store::Deferred(_) => None,
         };
         Ok((journal, authority.owner()))
