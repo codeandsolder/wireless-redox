@@ -1365,15 +1365,26 @@ fn wmi_init_timeout_faults_exact_published_ticket() -> Result<(), String> {
 }
 
 fn radio_initialized() -> Result<(Transport, Endpoint), String> {
-    radio_initialized_with_wsi(false)
+    let (transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    radio_initialized_from(transport, wmi)
 }
 
-fn radio_initialized_with_wsi(wsi: bool) -> Result<(Transport, Endpoint), String> {
+fn radio_initialized_from(
+    transport: Transport,
+    wmi: Endpoint,
+) -> Result<(Transport, Endpoint), String> {
+    radio_initialized_with_wsi(transport, wmi, false)
+}
+
+fn radio_initialized_with_wsi(
+    mut transport: Transport,
+    wmi: Endpoint,
+    wsi: bool,
+) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::{
         ce_hw::Chip,
         wmi_init::{Decap, MemoryProfile},
     };
-    let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
     let plan = if wsi {
         for event in wmi_fixture::discovery_events_with_pdev(1, 0)? {
             check(transport.receive(PIPE.boot, 2, &wmi_fixture::htc_event(wmi, &event)?, None))?;
@@ -3089,12 +3100,18 @@ fn reo_lookup_rejects_bad_extents_and_unexpected_hardware_disable() -> Result<()
 }
 
 fn vdev_runtime_unprogrammed() -> Result<(Transport, Endpoint), String> {
-    runtime_with_wsi(false)
+    let (transport, _) = radio_initialized()?;
+    vdev_runtime_from(transport)
 }
 
-fn runtime_with_wsi(wsi: bool) -> Result<(Transport, Endpoint), String> {
+fn runtime_with_wsi() -> Result<(Transport, Endpoint), String> {
+    let (transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let (transport, _) = radio_initialized_with_wsi(transport, wmi, true)?;
+    vdev_runtime_from(transport)
+}
+
+fn vdev_runtime_from(mut transport: Transport) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::dp_lmac::Plan;
-    let (mut transport, _) = radio_initialized_with_wsi(wsi)?;
     assert_eq!(
         transport.allocate_vdev(),
         Err(transport::Error::HttNotReady)
@@ -3115,8 +3132,15 @@ fn runtime_with_wsi(wsi: bool) -> Result<(Transport, Endpoint), String> {
 }
 
 fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
+    let (transport, endpoint) = vdev_runtime_unprogrammed()?;
+    program_vdev_runtime(transport, endpoint)
+}
+
+fn program_vdev_runtime(
+    mut transport: Transport,
+    endpoint: Endpoint,
+) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::wmi_regulatory::ChannelList;
-    let (mut transport, endpoint) = vdev_runtime_unprogrammed()?;
     let event = regulatory_fixture::event(endpoint, 0, *b"PL", 0)?;
     check(transport.receive(PIPE.boot, 2, &event, None))?;
     let revision = transport.regulatory_rules().ok_or("rules")?.revision;
@@ -3138,6 +3162,9 @@ fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
     assert!(transport.regulatory_programmed());
     Ok((transport, endpoint))
 }
+
+#[path = "support/twt_ingress.rs"]
+mod twt_ingress;
 
 #[path = "support/beacon_owner.rs"]
 mod beacon_owner;
@@ -5169,7 +5196,7 @@ fn wsi_load_is_committed_only_by_the_original_ce_publication() -> Result<(), Str
         wsi_load::{self, Load, Member, Owner, Profile},
     };
     with_peer_registry(|peers| {
-        let (mut transport, endpoint) = runtime_with_wsi(true)?;
+        let (mut transport, endpoint) = runtime_with_wsi()?;
         let radio = transport.radio_ready().ok_or("radio")?.radio();
         let caps = transport.phy_capabilities().ok_or("capabilities")?;
         let mut boots = [None; MAX_DEVICES];
