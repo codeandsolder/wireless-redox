@@ -783,6 +783,16 @@ mod startup_codegen {
     > = Controller::ap_probe_removal_count;
 
     #[used]
+    static AP_COUNTDOWN_CONSUME: fn(
+        &Controller,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalStamp,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalRoute<'_>,
+    ) -> core::result::Result<
+        wireless_ath12k::dynamic_link::Countdown,
+        wireless_ath12k::htc_ingress::Error,
+    > = Controller::consume_ap_removal_countdown;
+
+    #[used]
     static AP_REMOVAL_FENCE: unsafe fn(
         &Controller,
         wireless_ath12k::dynamic_link::ap_removal::ApRemovalTicket,

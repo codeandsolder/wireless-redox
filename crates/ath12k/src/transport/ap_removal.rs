@@ -6,7 +6,7 @@ use crate::{
     dynamic_link::group_probe::{GroupProbe, ProbeObservation},
     dynamic_link::{
         self, Countdown,
-        ap_removal::{ApRemovalRoute, ApRemovalTicket},
+        ap_removal::{ApRemovalRoute, ApRemovalStamp, ApRemovalTicket},
     },
     htc::{self, Endpoint},
     wmi,
@@ -32,6 +32,25 @@ impl Transport {
         let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
         group
             .count(captured, &ready, ticket, epoch)
+            .map_err(Error::DynamicLink)
+    }
+
+    /// Consume the newest unconsumed raw countdown for the exact still
+    /// active AP and beacon incarnation. A delayed or repeated callback
+    /// cannot revive an earlier count or a replaced owner.
+    ///
+    /// The observation is not a calibrated deadline or physical fence.
+    ///
+    /// # Errors
+    /// Stale, consumed or superseded observation, or changed AP/VDEV.
+    pub fn consume_ap_removal_countdown(
+        &mut self,
+        stamp: ApRemovalStamp,
+        route: ApRemovalRoute<'_>,
+    ) -> Result<Countdown, Error> {
+        self.check_ap_removal_route(route)?;
+        self.ap_removals
+            .consume(stamp, route)
             .map_err(Error::DynamicLink)
     }
 

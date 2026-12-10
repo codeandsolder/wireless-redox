@@ -4,8 +4,8 @@
 use super::{Controller, Hif, Pending, PrepareError, Protocol, PublishError, Ticket};
 use wireless_ath12k::{
     dynamic_link::{
-        MAX_REMOVAL_BYTES,
-        ap_removal::{ApRemovalRoute, ApRemovalTicket},
+        Countdown, MAX_REMOVAL_BYTES,
+        ap_removal::{ApRemovalRoute, ApRemovalStamp, ApRemovalTicket},
     },
     htc_ingress, transport,
 };
@@ -61,6 +61,24 @@ impl<P: Protocol> Controller<P> {
             ingress
                 .transport_mut()?
                 .ap_probe_removal_count(group, captured, ticket)
+                .map_err(htc_ingress::Error::Transport)
+        })
+    }
+
+    /// Consume an original countdown under the same AP and transport
+    /// serialization used for publication. The caller retains the original
+    /// frontend owner and separately qualifies clock and retirement policy.
+    pub(crate) fn consume_ap_removal_countdown(
+        &self,
+        stamp: ApRemovalStamp,
+        route: ApRemovalRoute<'_>,
+    ) -> core::result::Result<Countdown, htc_ingress::Error> {
+        self.shared.peers.with_peers(|_| {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            ingress
+                .transport_mut()?
+                .consume_ap_removal_countdown(stamp, route)
                 .map_err(htc_ingress::Error::Transport)
         })
     }

@@ -9,7 +9,7 @@ use wireless_ath12k::{
     ce_owner::{self, IoError, OwnerSlot, Tx},
     dynamic_link::{
         Error as LinkError, MAX_REMOVAL_BYTES, REMOVE_CMD,
-        ap_removal::{ApRemovalRoute, ApRemovalTicket},
+        ap_removal::{ApRemovalRoute, ApRemovalStamp, ApRemovalTicket},
         group_probe::GroupProbe,
     },
     htc::Endpoint,
@@ -442,8 +442,13 @@ fn verify_countdown_retirement(
         return Err("missing stamped countdown".into());
     };
     assert_eq!(stamp.ticket(), ticket);
-    assert_eq!(stamp.countdown().count, 0);
-    assert_eq!(stamp.countdown().qtimer, 0x90ab_cdef_1234_5678);
+    let raw = check(transport.consume_ap_removal_countdown(stamp, route))?;
+    assert_eq!(raw.count, 0);
+    assert_eq!(raw.qtimer, 0x90ab_cdef_1234_5678);
+    assert_eq!(
+        transport.consume_ap_removal_countdown(stamp, route),
+        Err(Error::DynamicLink(LinkError::State))
+    );
     assert_eq!(poll_tx_pipe, HTC_PIPE.pipe);
     assert_eq!(
         transport.receive(PIPE.boot, 2, &unrelated, None),
@@ -863,6 +868,71 @@ fn group_probe_counts_follow_original_partner_publication_not_numeric_vdev() -> 
                     &entries
                 )?,
                 Err(LinkError::Identity)
+            );
+            Ok(())
+        },
+    )
+}
+
+fn countdown_stamp(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    target: VifTarget,
+    count: u16,
+) -> Test<ApRemovalStamp> {
+    let Inbound::ApRemovalCountdown { stamp, .. } = check(transport.receive(
+        target.radio.boot,
+        2,
+        &countdown(endpoint, target, count)?,
+        None,
+    ))?
+    else {
+        return Err("missing countdown".into());
+    };
+    Ok(stamp)
+}
+
+#[test]
+fn countdown_consumption_rejects_superseded_repeated_and_wrong_ap_owner() -> Test {
+    with_ap(
+        |transport, endpoint, registry, ap, [first, second], group| {
+            let snapshot = check(transport.vdev_snapshot(first.target))?;
+            let other_snapshot = check(transport.vdev_snapshot(second.target))?;
+            let first_route = route(registry, ap, first, &snapshot)?;
+            let second_route = route(registry, ap, second, &other_snapshot)?;
+            let ticket = publish_removal(group, transport, first_route, 0)?;
+            let early = countdown_stamp(transport, endpoint, first.target, 8)?;
+            let late = countdown_stamp(transport, endpoint, first.target, 0)?;
+            assert_eq!(early.ticket(), ticket);
+            assert_eq!(late.ticket(), ticket);
+            assert_eq!(
+                transport.consume_ap_removal_countdown(early, first_route),
+                Err(Error::DynamicLink(LinkError::State))
+            );
+            assert_eq!(
+                transport.consume_ap_removal_countdown(late, second_route),
+                Err(Error::DynamicLink(LinkError::Identity))
+            );
+            assert_eq!(
+                check(transport.consume_ap_removal_countdown(late, first_route))?.count,
+                0
+            );
+            assert_eq!(
+                transport.consume_ap_removal_countdown(late, first_route),
+                Err(Error::DynamicLink(LinkError::State))
+            );
+            // A raw zero never retires the VDEV, and a later queued callback
+            // cannot survive actual VDEV deletion and a new incarnation.
+            assert_eq!(check(transport.vdev_state(first.target))?.phase, Phase::Up);
+            let pending = countdown_stamp(transport, endpoint, first.target, 0)?;
+            retire(transport, endpoint, ticket)?;
+            let next = check(transport.allocate_vdev())?;
+            assert_eq!(next.vdev, first.target.vdev);
+            assert_ne!(next, first.target);
+            assert!(
+                transport
+                    .consume_ap_removal_countdown(pending, first_route)
+                    .is_err()
             );
             Ok(())
         },

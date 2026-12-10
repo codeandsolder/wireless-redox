@@ -145,6 +145,7 @@ impl ApRemovalTicket {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ApRemovalStamp {
     ticket: ApRemovalTicket,
+    serial: NonZeroU64,
     countdown: Countdown,
 }
 
@@ -154,12 +155,6 @@ impl ApRemovalStamp {
     pub const fn ticket(self) -> ApRemovalTicket {
         self.ticket
     }
-
-    /// Raw count and timestamp samples, without inferred clock semantics.
-    #[must_use]
-    pub const fn countdown(self) -> Countdown {
-        self.countdown
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -167,6 +162,7 @@ struct Record {
     ticket: ApRemovalTicket,
     identity: Identity,
     published: u64,
+    latest_observation: Option<NonZeroU64>,
     fenced: bool,
 }
 
@@ -215,6 +211,7 @@ impl ApRemovals {
             ticket,
             identity: route.identity,
             published: 0,
+            latest_observation: None,
             fenced: false,
         });
         self.serial = serial.get();
@@ -259,9 +256,13 @@ impl ApRemovals {
         self.slots[ticket.target.vdev as usize] = None;
     }
 
-    pub(crate) fn observe(&self, source: Radio, count: Countdown) -> Result<ApRemovalStamp, Error> {
+    pub(crate) fn observe(
+        &mut self,
+        source: Radio,
+        count: Countdown,
+    ) -> Result<ApRemovalStamp, Error> {
         let record = self.slots[Self::index(count.vdev)?]
-            .as_ref()
+            .as_mut()
             .ok_or(Error::State)?;
         if source != record.ticket.target.radio {
             return Err(Error::Identity);
@@ -269,10 +270,37 @@ impl ApRemovals {
         if record.published == 0 || record.fenced {
             return Err(Error::State);
         }
+        let serial = self
+            .serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Exhausted)?;
+        self.serial = serial.get();
+        record.latest_observation = Some(serial);
         Ok(ApRemovalStamp {
             ticket: record.ticket,
+            serial,
             countdown: count,
         })
+    }
+
+    pub(crate) fn consume(
+        &mut self,
+        stamp: ApRemovalStamp,
+        route: ApRemovalRoute<'_>,
+    ) -> Result<Countdown, Error> {
+        let record = self.slots[Self::index(stamp.ticket.target.vdev)?]
+            .as_mut()
+            .ok_or(Error::State)?;
+        if record.ticket != stamp.ticket || record.identity != route.identity {
+            return Err(Error::Identity);
+        }
+        if record.published == 0 || record.fenced || record.latest_observation != Some(stamp.serial)
+        {
+            return Err(Error::State);
+        }
+        record.latest_observation = None;
+        Ok(stamp.countdown)
     }
 
     pub(crate) fn published(&self, target: VifTarget) -> bool {
@@ -291,6 +319,7 @@ impl ApRemovals {
         if record.published == 0 || record.fenced {
             return Err(Error::State);
         }
+        record.latest_observation = None;
         record.fenced = true;
         Ok(())
     }
