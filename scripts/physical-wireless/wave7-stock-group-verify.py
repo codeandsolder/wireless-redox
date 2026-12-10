@@ -259,7 +259,7 @@ def verify(receipt, mode):
             if set_ret == set_read == "0":
                 require(held in ("00000001", "00000009") and host == held, "unexpected TQM readback")
             print(f"{member}: same={same}/{same_read}, set={set_ret}/{set_read}, held={held}, host={host}, restored={restored}")
-    if mode in ("fw-tqm-hold", "fw-tqm-idle"):
+    if mode in ("fw-tqm-hold", "fw-tqm-idle", "fw-rxmlo"):
         held, timestamp = one(r"wave7-group: fw-tqm-pair held=([01]) ns=(\d+)$", logs)
         timestamp = int(timestamp)
         require(timestamp < min(off.values()), "pair admission after OFF")
@@ -296,6 +296,46 @@ def verify(receipt, mode):
                     and all(r[1:4] == ("0","0","00000001") and int(r[4]) < timestamp for r in rollback), "TQM rollback unconfirmed")
             require(all(r[1] == "0" for r in rows), "unexpected post-OFF sample after rollback")
         print(f"TQM pair held={held}; samples={[(r[0],r[1],r[2],r[3],r[4],r[5:9]) for r in rows]}; not fenced")
+    if mode == "fw-rxmlo":
+        eligible, held, restored, attempted, stamp = one(
+            r"wave7-group: rxmlo-trial eligible=([01]) held=([01]) restored=([01]) attempted=([0-9a-f]{2}) ns=(\d+)$", logs)
+        require(int(stamp) < min(off.values()), "RXDMA trial after OFF")
+        require(eligible == held == restored == "1", "RXDMA trial did not hold and restore")
+        samples = {}
+        for member, phase, ring, words, ns in re.findall(
+            r"wave7-group: rxmlo-sample member=(\S+) phase=([012]) ring=([0-3]) words=([0-9a-f:]+) ns=(\d+)$", logs, re.MULTILINE):
+            key = member, int(phase), int(ring)
+            require(member in MEMBERS and key not in samples and int(ns) < int(stamp), "invalid RXDMA sample")
+            values = tuple(int(w,16) for w in words.split(":"))
+            require(len(values) == 12 and not any(w in (0xffffffff,0xdeadc0de) for w in values), "invalid RXDMA words")
+            samples[key] = values
+        require(set(samples) == {(m,p,r) for m in MEMBERS for p in range(3) for r in range(4)}, "missing RXDMA samples")
+        configured = {(m,r) for m in MEMBERS for r in range(4) if samples[m,0,r][1]}
+        require(len(configured) == 4, "unexpected RXDMA ring topology")
+        for m,r in configured:
+            initial = samples[m,0,r]
+            peers = [samples[p,0,k] for p,k in configured if p != m and (r < 2) != (k < 2)]
+            require(sum(initial[:3] == peer[:3] and initial[5:7] == peer[10:12]
+                        and initial[10:12] == peer[5:7] for peer in peers) == 1, "RXDMA peer mismatch")
+        for (m,phase,r), values in samples.items():
+            original = samples[m,0,r]
+            require(values[:4] == original[:4] and values[5:] == original[5:]
+                    and values[4] & ~0xc0 == original[4] & ~0xc0, "RXDMA geometry changed")
+            require(not (values[4] & 0x3f00 or values[7] & 0x180), "RXDMA state machines busy")
+            if (m,r) in configured:
+                require(values[3] == 0x3ff80000 and bool(values[4] & 0x40) == (phase != 1), "RXDMA ring enable/occupancy mismatch")
+            else:
+                require(not values[3] and not values[4] & 0x40, "inactive RXDMA ring changed")
+        writes = re.findall(r"wave7-group: rxmlo-write member=(\S+) ring=([0-3]) enable=([01]) before=([0-9a-f]{8}) after=([0-9a-f]{8}) read=(-?\d+) write=(-?\d+) verify=(-?\d+) ns=(\d+)$", logs, re.MULTILINE)
+        require(len(writes) == 8 and int(attempted,16).bit_count() == 4, "RXDMA write count")
+        for enabled, group in [(False,writes[:4]),(True,writes[4:])]:
+            require({(w[0],int(w[1])) for w in group} == configured, "wrong RXDMA write targets")
+            rings = [int(w[1]) for w in group]
+            require(rings == sorted(rings, reverse=enabled), "RXDMA gate order")
+            for m,r,e,b,a,rr,wr,vr,ns in group:
+                require(rr == wr == vr == "0" and bool(int(e)) == enabled
+                        and bool(int(a,16)&0x40) == enabled and int(ns) < int(stamp), "RXDMA write not acknowledged")
+        print("RXDMA/REO paired firmware local gates: both producer and consumer rings disabled and restored; not fenced")
     events = re.findall(r"^.*?\s(\d+\.\d+): (.+)$", trace, re.MULTILINE)
     require(len(events) == entries, "missing trace lines")
     start = Decimal(one(r"\s(\d+\.\d+): tracing_mark_write: group-unbind-start$", trace))
@@ -322,7 +362,7 @@ def verify(receipt, mode):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt", type=Path)
-    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-early", "fw-tqm", "fw-tqm-hold", "fw-tqm-idle"))
+    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-early", "fw-tqm", "fw-tqm-hold", "fw-tqm-idle", "fw-rxmlo"))
     args = parser.parse_args()
     try:
         verify(args.receipt.read_text(), args.mode)

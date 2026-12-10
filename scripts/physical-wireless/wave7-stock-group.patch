@@ -17,11 +17,11 @@
 +/* Test module only; never use this path for crash recovery or partial boot. */
 +static unsigned int wave7_group_probe;
 +module_param(wave7_group_probe, uint, 0400);
-+MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request, 10=read firmware-owned geometry after OFF and host barriers, 11=compare firmware control before OFF, after OFF and after join, 12=reversible firmware TQM prefetch block before OFF, 13=paired firmware TQM prefetch block through OFF, 14=paired TQM block plus ordinary UMAC idle request");
++MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request, 10=read firmware-owned geometry after OFF and host barriers, 11=compare firmware control before OFF, after OFF and after join, 12=reversible firmware TQM prefetch block before OFF, 13=paired firmware TQM prefetch block through OFF, 14=paired TQM block plus ordinary UMAC idle request, 15=reversible firmware RXDMA/REO MLO local ring disable");
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,1433 @@
+@@ -2199,6 +2206,1614 @@
  	}
  }
  
@@ -29,7 +29,7 @@
 +{
 +	unsigned int i, chips = 0;
 +
-+	if ((wave7_group_probe < 1 || wave7_group_probe > 14) ||
++	if ((wave7_group_probe < 1 || wave7_group_probe > 15) ||
 +	    !of_machine_is_compatible("acer,wave7") ||
 +	    ag->num_devices != 2 || ag->num_started != 2 ||
 +	    !test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags))
@@ -914,6 +914,185 @@
 +	return held;
 +}
 +
++/* Exact WBE1.4 PD1 b00619cc/b0061b30 and PD2 d0067a74/d0067ba8
++ * poll the MISC SM1/SM2 and MLO SM3 fields, then change enable bit 6.
++ * The host cannot address RXDMA directly. Pair the original physical
++ * descriptor extents and reciprocal writebacks before changing either
++ * member, and restore the consumers before the producers.
++ */
++enum wave7_rxmlo_word {
++	W7_RXMLO_LOW, W7_RXMLO_HIGH, W7_RXMLO_ID, W7_RXMLO_STATUS,
++	W7_RXMLO_MISC, W7_RXMLO_WB_LO, W7_RXMLO_WB_HI, W7_RXMLO_ENGINE,
++	W7_RXMLO_DB_LO, W7_RXMLO_DB_HI, W7_RXMLO_FETCH_LO, W7_RXMLO_FETCH_HI,
++	W7_RXMLO_WORDS
++};
++static const u32 wave7_rxmlo_bases[] = {
++	0x9427f8, 0x942888, 0xa38110, 0xa381a0,
++};
++struct wave7_rxmlo_sample {
++	u32 word[W7_RXMLO_WORDS];
++};
++
++static bool wave7_rxmlo_read(struct ath12k_base *ab, unsigned int ring,
++			    struct wave7_rxmlo_sample *sample)
++{
++	static const u32 offsets[] = {
++		0, 4, 8, 0xc, 0x10, 0x14, 0x18, 0x74,
++		0x7c, 0x80, 0x84, 0x88
++	};
++	unsigned int j;
++
++	if (!wave7_powered_mapping(ab))
++		return false;
++	for (j = 0; j < W7_RXMLO_WORDS; j++) {
++		u32 addr = wave7_rxmlo_bases[ring] + offsets[j];
++		u32 *word = &sample->word[j];
++		int ret;
++
++		if (ring >= 2 && (j == W7_RXMLO_WB_LO || j == W7_RXMLO_WB_HI))
++			addr += 8;
++		ret = ath12k_wave7_fw_read(ab, addr, word);
++		if (ret || *word == U32_MAX || *word == 0xdeadc0de)
++			return false;
++	}
++	return true;
++}
++
++static bool wave7_rxmlo_idle(const struct wave7_rxmlo_sample *sample)
++{
++	const u32 *w = sample->word;
++
++	/* Firmware's SM1, SM2 and SM3 checks, plus reserved-slot geometry.
++	 * The available count is in words, not descriptors. */
++	if (w[W7_RXMLO_MISC] & 0x3f00 || w[W7_RXMLO_ENGINE] & 0x180)
++		return false;
++	if (!w[W7_RXMLO_HIGH] && !w[W7_RXMLO_LOW])
++		return !w[W7_RXMLO_STATUS] && !(w[W7_RXMLO_MISC] & BIT(6));
++	return w[W7_RXMLO_HIGH] == 0x00400000 &&
++	       w[W7_RXMLO_ID] == 8 && w[W7_RXMLO_STATUS] == 0x3ff80000 &&
++	       (w[W7_RXMLO_WB_LO] || w[W7_RXMLO_WB_HI]) &&
++	       (w[W7_RXMLO_FETCH_LO] || w[W7_RXMLO_FETCH_HI]) &&
++	       (w[W7_RXMLO_MISC] & ~0xc0U) == 3;
++}
++
++static bool wave7_rxmlo_pair(const struct wave7_rxmlo_sample *a,
++			    const struct wave7_rxmlo_sample *b)
++{
++	const u32 *x = a->word, *y = b->word;
++
++	return x[W7_RXMLO_HIGH] && x[W7_RXMLO_LOW] == y[W7_RXMLO_LOW] &&
++	       x[W7_RXMLO_HIGH] == y[W7_RXMLO_HIGH] &&
++	       x[W7_RXMLO_ID] == y[W7_RXMLO_ID] &&
++	       x[W7_RXMLO_WB_LO] == y[W7_RXMLO_FETCH_LO] &&
++	       x[W7_RXMLO_WB_HI] == y[W7_RXMLO_FETCH_HI] &&
++	       x[W7_RXMLO_FETCH_LO] == y[W7_RXMLO_WB_LO] &&
++	       x[W7_RXMLO_FETCH_HI] == y[W7_RXMLO_WB_HI];
++}
++
++static bool wave7_rxmlo_check(struct ath12k_hw_group *ag,
++			     struct wave7_rxmlo_sample original[2][4],
++			     unsigned int phase)
++{
++	unsigned int i, j, k, matches, configured = 0;
++	bool valid = true;
++
++	for (i = 0; i < 2; i++)
++		for (j = 0; j < 4; j++) {
++			struct wave7_rxmlo_sample sample;
++			u32 *w = sample.word;
++			bool read = wave7_rxmlo_read(ag->ab[i], j, &sample);
++
++			if (!read) {
++				valid = false;
++				continue;
++			}
++			pr_info("wave7-group: rxmlo-sample member=%s phase=%u ring=%u words=%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x ns=%llu\n",
++				dev_name(ag->ab[i]->dev), phase, j,
++				w[0], w[1], w[2], w[3], w[4], w[5],
++				w[6], w[7], w[8], w[9], w[10], w[11],
++				ktime_get_boottime_ns());
++			valid &= wave7_rxmlo_idle(&sample);
++			if (w[W7_RXMLO_HIGH]) {
++				configured++;
++				valid &= !!(w[W7_RXMLO_MISC] & BIT(6)) == (phase != 1);
++			}
++			if (!phase)
++				original[i][j] = sample;
++			else
++				for (k = 0; k < W7_RXMLO_WORDS; k++)
++					if (k == W7_RXMLO_MISC)
++						valid &= (w[k] & ~0xc0U) ==
++							(original[i][j].word[k] & ~0xc0U);
++					else
++						valid &= w[k] == original[i][j].word[k];
++		}
++	if (!valid || configured != 4)
++		return false;
++	for (i = 0; i < 2; i++)
++		for (j = 0; j < 4; j++) {
++			if (!original[i][j].word[W7_RXMLO_HIGH])
++				continue;
++			matches = 0;
++			for (k = j < 2 ? 2 : 0; k < (j < 2 ? 4 : 2); k++)
++				matches += wave7_rxmlo_pair(&original[i][j], &original[1-i][k]);
++			if (matches != 1)
++				return false;
++		}
++	return true;
++}
++
++/* RMW enable only; no direct LMAC HIF access, no address/route writes. */
++static bool wave7_rxmlo_set(struct ath12k_base *ab, unsigned int ring,
++			   bool enable)
++{
++	u32 addr = wave7_rxmlo_bases[ring] + 0x10;
++	u32 before = U32_MAX, after = U32_MAX;
++	int read, write = -ENODEV, verify = -ENODEV;
++
++	read = ath12k_wave7_fw_read(ab, addr, &before);
++	if (!read && (before & ~0xc0U) == 3) {
++		write = ath12k_wave7_fw_ring_write(ab, addr,
++			(before & ~BIT(6)) | (enable ? BIT(6) : 0));
++		verify = ath12k_wave7_fw_read(ab, addr, &after);
++	}
++	pr_info("wave7-group: rxmlo-write member=%s ring=%u enable=%d before=%08x after=%08x read=%d write=%d verify=%d ns=%llu\n",
++		dev_name(ab->dev), ring, enable, before, after, read, write,
++		verify, ktime_get_boottime_ns());
++	return !read && !write && !verify && (after & ~0xc0U) == 3 &&
++		!!(after & BIT(6)) == enable;
++}
++
++static noinline void wave7_group_rxmlo_trial(struct ath12k_hw_group *ag)
++{
++	struct wave7_rxmlo_sample original[2][4];
++	unsigned int i, j, attempted = 0;
++	bool eligible, held = false, restored = true;
++
++	eligible = wave7_rxmlo_check(ag, original, 0);
++	if (!eligible)
++		goto done;
++	/* Source first across the entire pair, then consumer. */
++	for (j = 0; j < 4; j++)
++		for (i = 0; i < 2; i++) {
++			if (!original[i][j].word[W7_RXMLO_HIGH])
++				continue;
++			attempted |= BIT(j*2+i);
++			if (!wave7_rxmlo_set(ag->ab[i], j, false))
++				goto restore;
++		}
++	held = wave7_rxmlo_check(ag, original, 1);
++restore:
++	/* Restore every attempted gate even if an intermediate write failed. */
++	for (j = 4; j-- > 0;)
++		for (i = 2; i-- > 0;)
++			if (attempted & BIT(j*2+i))
++				restored &= wave7_rxmlo_set(ag->ab[i], j, true);
++	restored &= wave7_rxmlo_check(ag, original, 2);
++done:
++	pr_info("wave7-group: rxmlo-trial eligible=%d held=%d restored=%d attempted=%02x ns=%llu\n",
++		eligible, held, restored, attempted, ktime_get_boottime_ns());
++}
++
 +/* Only the already-qualified diagnostic addresses; never write via QMI. */
 +static noinline void wave7_group_fw_observe(struct ath12k_hw_group *ag,
 +                                            struct wave7_mlo_sample original[2][4])
@@ -1328,6 +1507,8 @@
 +	ath12k_mac_mlo_teardown(ag);
 +	if (wave7_group_probe >= 13)
 +		tqm_held = wave7_group_fw_tqm_hold(ag);
++	if (wave7_group_probe == 15 && tqm_held)
++		wave7_group_rxmlo_trial(ag);
 +
 +	for (i = 0; i < 2; i++) {
 +		ab = ag->ab[i];
@@ -1455,7 +1636,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +3649,12 @@
+@@ -2215,6 +3830,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
@@ -1523,7 +1704,7 @@
  		ath12k_warn(ab, "Mode request failed, mode: %d, result: %d err: %d\n",
  			    mode, resp.resp.result, resp.resp.error);
  		ret = -EINVAL;
-@@ -4084,17 +4080,154 @@
+@@ -4084,17 +4080,170 @@
  	return ret;
  }
  
@@ -1637,17 +1818,17 @@
 +	}, {}
 +};
 +
-+/* Deliberately only TQM CONTROL, original 1 or the firmware's block bit. */
-+int ath12k_wave7_fw_tqm_write(struct ath12k_base *ab, u32 word)
++static int wave7_fw_write_word(struct ath12k_base *ab, u32 offset, u32 word)
 +{
-+	struct wave7_diag_write_req req = { .offset = 0xa3c000, .data_len = 4 };
++	struct wave7_diag_write_req req = { .offset = offset, .data_len = 4 };
 +	struct wave7_diag_write_resp resp = {};
 +	struct qmi_txn txn;
 +	int ret;
 +
-+	if (word != 1 && word != 9)
-+		return -EINVAL;
 +	req.data[0] = word;
++	req.data[1] = word >> 8;
++	req.data[2] = word >> 16;
++	req.data[3] = word >> 24;
 +	ret = qmi_txn_init(&ab->qmi.handle, &txn, wave7_diag_write_resp_ei, &resp);
 +	if (ret < 0)
 +		return ret;
@@ -1663,6 +1844,22 @@
 +	if (resp.resp.result || resp.resp.error)
 +		return -EIO;
 +	return 0;
++}
++
++int ath12k_wave7_fw_tqm_write(struct ath12k_base *ab, u32 word)
++{
++	if (word != 1 && word != 9)
++		return -EINVAL;
++	return wave7_fw_write_word(ab, 0xa3c000, word);
++}
++
++int ath12k_wave7_fw_ring_write(struct ath12k_base *ab, u32 offset, u32 word)
++{
++	if ((offset != 0x942808 && offset != 0x942898 &&
++	     offset != 0xa38120 && offset != 0xa381b0) ||
++	    (word & ~0xc0U) != 3)
++		return -EINVAL;
++	return wave7_fw_write_word(ab, offset, word);
 +}
 +
 -void ath12k_qmi_firmware_stop(struct ath12k_base *ab)
@@ -1685,13 +1882,14 @@
  int ath12k_qmi_firmware_start(struct ath12k_base *ab,
 --- a/drivers/net/wireless/ath/ath12k/qmi.h
 +++ b/drivers/net/wireless/ath/ath12k/qmi.h
-@@ -717,7 +717,9 @@
+@@ -717,7 +717,10 @@
  
  int ath12k_qmi_firmware_start(struct ath12k_base *ab,
  			      u32 mode);
 -void ath12k_qmi_firmware_stop(struct ath12k_base *ab);
 +int ath12k_wave7_fw_read(struct ath12k_base *ab, u32 offset, u32 *word);
 +int ath12k_wave7_fw_tqm_write(struct ath12k_base *ab, u32 word);
++int ath12k_wave7_fw_ring_write(struct ath12k_base *ab, u32 offset, u32 word);
 +int ath12k_qmi_firmware_stop(struct ath12k_base *ab);
  void ath12k_qmi_deinit_service(struct ath12k_base *ab);
  int ath12k_qmi_init_service(struct ath12k_base *ab);
