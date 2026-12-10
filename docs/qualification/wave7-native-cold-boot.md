@@ -125,13 +125,35 @@ shared implementation. Neither observation can write a production
 `native-verified` or cycle/retirement status. Failed receipts remain
 incomplete. Observation seals bind exact captured outputs and inputs.
 
-The next integration step will join the diagnostic boot/loaded-module
-proof to #402's existing original AP/traffic identity logic without
-fabricating production markers. Configure and exercise the real AP and
-stock peer only with actual RF authorization and qualified AP/data
-owners. Native encrypted association and sustained bidirectional traffic
-are still required. The diagnostic does not establish full production
-recovery.
+The diagnostic AP proof uses #402's existing original AP/traffic
+identity logic and the shared negotiated-security, peer, route and
+counter measurements. The original boot and sealed pins must match the
+completed running observation; the diagnostic runtime observation is
+repeated before and after the traffic. Acquire Wave7 and Wyse together
+and invoke the entire measurement inside one hardware-run (unlike the
+stock/boot observer commands above):
+
+```sh
+"$CAMPAIGN" hardware-run "$WORKER" "$LEASE" \
+    scripts/physical-wireless/wave7-native-proof.sh coldboot-run \
+    "$OUT/traffic" "$LEASE" "$OUT/pins" "$OUT/running" none \
+    "$AP_IF" "$STA_IF" "$BSSID" "$FREQ_MHZ" "$WIDTH_MHZ" SAE CCMP CCMP yes \
+    "$STA_IP" "$SERVER_IF" "$SERVER_IP" 30 1 3 "$PORT"
+```
+
+The mode requires issue #404 and both devices. A production lease cannot
+emit a diagnostic proof, and a diagnostic lease cannot emit a production
+proof. Use actual expected security and authorized channel/width, not
+example values as RF permission. The stock peer argument `none` makes
+no claim about the station driver. Every direction's actual iw AP sample
+must match the original physical parent, ifindex, WDEV and wiphy.
+Outer receipt directory starts with wave7-coldboot-run and status is
+`diagnostic-measured` (or `diagnostic-checked` for coldboot-check).
+No production `measured` or `native-verified` receipt is created by
+this outer path. The ordinary inner measurement remains reusable evidence
+but cannot by itself authorize #311/#246. Native encrypted association
+and sustained bidirectional traffic are still required; no physical
+positive run yet. The diagnostic does not establish production recovery.
 
 Restore by the independently witnessed whole-board cold power procedure,
 not ordinary software reboot. Verify the original stock contents and
@@ -190,3 +212,10 @@ incorrect remoteproc state and unrelated UserPD topology are rejected.
 Existing Wave7 smoke, Wave7 native identity and Wyse native identity
 self-tests pass; full ShellCheck passes. These are harness fixtures,
 not positive diagnostic hardware acceptance.
+
+The diagnostic traffic join subsequently passed its sealed running
+receipt negative cases (production status, unexposed phase, modified
+payload), both directions of lease-class rejection, the existing
+Wave7/Wyse owner fixtures and shared actual bidirectional loopback
+lifecycle/security/counter tests. The same shared measurement is used;
+no separate throughput engine or synthetic production boot receipt.
