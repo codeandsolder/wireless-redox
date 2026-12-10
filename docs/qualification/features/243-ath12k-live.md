@@ -604,3 +604,52 @@ actual joined bilateral DMA/callback fence, dedicated TX refill
 runtime, original PPE external VP allocator and bridge admission,
 and live forwarding under #311/#354/#355. No capability
 advertisement or hardware activation.
+
+## Original external VP reservation and local register lifetime
+
+Implementation d5e15f91 and a4af353c, provider OpenWrt PR #68
+(418cdb8b3f). Stock qca-nss-ppe-vp.ko SHA256
+1a56f4400aba52b86158fb844c6fe95b319de069a4c6ae3898dd0e6eae8a8e78:
+base_alloc_vp compares against 63 at 0x260 and subtracts 64 at
+0x28c. External VP namespace is 64..255. Stock allocation is more
+than a number: iface_alloc 0xb08, vp_init 0xb94, port_num_from_dev
+0xbe4, MAC 0xc3c, MTU 0xc9c, unicast queue 0xcf8, clear counters
+0xd48, base allocation 0xdd0. qca-nss-ppe-ds.ko passes the original
+node's queue (0x578..0x584, 0x5c4) to ppe_vp_alloc at 0x5c8.
+
+Stock qca-nss-ppe.ko vp_init uses port_alloc at 0x1cfb8, optional
+physical-port mapping 0x1d028, L3 interface allocation 0x1d084,
+TTL handling 0x1d0d8, attachment 0x1d10c, iface binding 0x1d1bc/0x1d1c8.
+port_alloc sets invalid VSI behavior (0x15a68), promiscuity (0x15ab4),
+learning (0x15afc), station move (0x15b44), VP state (0x15bb4),
+counters (0x15c18), QoS (0x15c80). Stock qca-ssdk.ko
+adpt_appe_vport_state_check_set 0x2cb68..0x2cb9c maps four booleans
+to L2 VP table word 1 bits 28..31, but their semantics are not yet
+qualified. The physical-port mapping at 0x2c9ac is accompanied by
+queue profile copying at 0x2ca04/0x2ca28. Current native ppe_bridge_init
+has CPU-only VSI membership and explicitly lacks switchdev support.
+Do not treat an inactive external VP reservation as a forwarding port.
+
+The original provider now reserves external numbers across both nodes,
+with per-node 32-slot limits, exact VDEV incarnation and non-repeating
+serial. It rejects duplicate VDEVs and stale/foreign releases; group
+retirement refuses outstanding reservations. No external forwarding
+register is written. Native GroupLease retains the exact token and
+binds the portable Port before any WLAN write. Local register journal
+preserves original VP low 30 bits and AST low 24 bits, retains ambiguous
+writes, verifies readback, restores only owned bits after the real fence,
+and retries without releasing the provider token prematurely. Whole-group
+retirement restores local tables before returning provider reservations.
+The AST override value is a 16-bit index plus 4-bit hash at bit 20;
+actual peer-derived values still require qualification.
+
+Validation: 29 direct-switch + 4 WLAN control tests passed; strict
+Clippy passed after the documentation correction. Actual-source provider
+fixture passed 64 simultaneous cross-node reservations, quota, exhaustion,
+stale/foreign release, untouched output, stop and retirement checks,
+plus existing register and DMA fault cases. ARM64 composite qcom-ppe.o
+linked and exported both reservation symbols. This is inactive resource
+ownership, not bridge admission or physical forwarding. Remaining:
+actual external queue/VSI/FDB configuration and admission, frontend
+Backend scheduling/refill, live node and conversion qualification, joined
+bilateral fence and physical baseline #311. No device activation.
