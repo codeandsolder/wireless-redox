@@ -3,13 +3,20 @@
 # Run under a campaign hardware lease for Wyse and its stock AP peer.
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
-[[ $# == 6 ]] || die "Usage: $0 OUTPUT_ROOT LEASE_RECEIPT PROFILE INTERFACE UNUSED_IPV4 PEER_IPV4"
+[[ $# == 6 || $# == 8 ]] || die "Usage: $0 OUTPUT_ROOT LEASE_RECEIPT PROFILE INTERFACE UNUSED_IPV4 PEER_IPV4 [2.4_GHZ_BSSID EXPECTED_MHZ]"
 root=$1
 receipt=$2
 profile=$3
 iface=$4
 address=$5
 peer=$6
+bssid=${7:-none}
+freq=${8:-none}
+if [[ $# == 8 ]]; then
+    [[ $bssid =~ ^([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}$ ]] || die "Invalid BSSID"
+    [[ $freq =~ ^[0-9]{4}$ ]] && ((freq >= 2400 && freq <= 2500)) || die "Expected 2.4 GHz frequency in MHz"
+    bssid=${bssid,,}
+fi
 safe_args "$profile" "$iface" "$address" "$peer"
 ipv4 "$address" && ipv4 "$peer" || die "Invalid IPv4 address"
 [[ "$address" != "$peer" && "${address%.*}" == "${peer%.*}" ]] || die "Expected distinct addresses on the lab /24"
@@ -18,7 +25,7 @@ mkdir -p "$root"
 out=$(mktemp -d "$root/txs-XXXXXXXX")
 cp "$receipt" "$out/lease.txt"
 printf 'incomplete\n' > "$out/status"
-wyse "$profile" "$iface" "$address" "$peer" <<'REMOTE' | tee "$out/capture.txt"
+wyse "$profile" "$iface" "$address" "$peer" "$bssid" "$freq" <<'REMOTE' | tee "$out/capture.txt"
 set -euo pipefail
 sudo -n bash -s -- "$@" <<'ROOT'
 set -euo pipefail
@@ -26,6 +33,8 @@ profile=$1
 iface=$2
 address=$3
 peer=$4
+bssid=$5
+freq=$6
 tracefs=/sys/kernel/tracing
 group=wr_txs_${BASHPID}
 instance="$tracefs/instances/$group"
@@ -109,9 +118,29 @@ echo 1 > "$instance/tracing_on"
 nmcli connection clone "$profile" "$temp"
 cloned=1
 nmcli connection modify "$temp" connection.autoconnect no ipv4.method disabled ipv6.method disabled
+if [[ $bssid != none ]]; then
+    nmcli connection modify "$temp" 802-11-wireless.band bg 802-11-wireless.bssid "$bssid"
+fi
 nmcli -w 30 connection up id "$temp" ifname "$iface"
 echo CONNECTED
-iw dev "$iface" link
+observe_link() {
+    local link
+    link=$(iw dev "$iface" link)
+    printf '%s\n' "$link"
+    iw dev "$iface" info
+    if [[ $bssid != none ]]; then
+        # A single active link can belong to an MLD. Reject any additional
+        # active link or different link BSSID rather than rejecting MLO
+        # identity itself. Require exactly one observed frequency.
+        awk -v bssid="$bssid" -v freq="$freq" '
+          $1=="Connected" && $2=="to" { connected++; peer=tolower($3) }
+          $1=="Link" && $3=="BSSID" { links++; if (tolower($4)!=bssid) bad=1 }
+          $1=="freq:" { frequencies++; if ($2+0!=freq) bad=1 }
+          END { exit (bad || connected!=1 || links>1 || frequencies!=1 || (links==0 && peer!=bssid)) }
+        ' <<< "$link"
+    fi
+}
+observe_link
 iw dev "$iface" station dump
 arping -D -I "$iface" -c 3 -w 4 "$address"
 ip address add "$address/24" dev "$iface"
@@ -124,7 +153,7 @@ ping -I "$iface" -c 30 -i 0.15 -W 1 "$peer"
 echo BEGIN_LARGE_PINGS > "$instance/trace_marker"
 ping -I "$iface" -c 30 -i 0.15 -W 1 -s 1400 "$peer"
 echo END_PINGS > "$instance/trace_marker"
-iw dev "$iface" link
+observe_link
 iw dev "$iface" station dump
 echo 0 > "$instance/tracing_on"
 ROOT
