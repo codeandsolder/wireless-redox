@@ -224,7 +224,9 @@ impl TableEntry {
 }
 
 /// Exact original joined publication, issued only by the device agreement
-/// owner. Retaining a request is harmless after the operation is retired:
+/// owner.
+///
+/// Retaining a request is harmless after the operation is retired:
 /// the returned observation must rejoin this same ticket at the owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Publication {
@@ -254,7 +256,9 @@ impl Publication {
 }
 
 /// A guarded observation produced by reading for an original joined
-/// publication. A raw idle-table sample cannot be relabeled as this receipt.
+/// publication.
+///
+/// A raw idle-table sample cannot be relabeled as this receipt.
 /// The autonomous firmware can still mutate between reads; neither a match
 /// nor a vacant row qualifies an effect/fence by itself.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
