@@ -1198,3 +1198,60 @@ Public connection admission stays passive-only pending endpoint activation,
 terminal management TX for exposed peers, cross-stream physical WCID-event
 fence, installation-specific positive RF evidence and runtime RF renewal.
 No new physical association, transmission or WCID-fence evidence is claimed.
+
+### Administrative retirement and physical ring attribution (2026-12-10)
+
+abf9dcefe8737610bda43de91056dbc0fcf54957 routes administrative drain
+selection through the original station and retained MLME receipt, including
+expired Recover. Superseded, unexecuted connection work is discarded without
+losing queued notices. Private retirement must match the exact retained
+cause and flags; an exposed or terminal-TX-required peer cannot take the
+private path even after expiry. Endpoint-down completion joins the original
+activation after host/scan drainage, with returned request destruction outside
+Core. 66 focused tests passed (36 dispatch, 7 reply, 23 MLME).
+
+Exact production/diagnostic Kbuild and modpost passed, ABI hashes unchanged.
+53691d74 production and diagnostic maxima were 2040/2008 B. At abf9dcef,
+production audited 2555 frames (2040/1064/1416/1688/520 B); diagnostic
+2500 (2008/1064/1688 B). Module SHA256 respectively:
+cd0a772a63b5351914a84c537d7f350a34ceaaf1d01c5f3670694862b52430e1
+and 92f2cfde58fcadce0f3013305fe70afee3f05349d5ab3c6d6547d3b503431fd2.
+
+Physical stock Wyse (7.4.0-rc1-2-cachyos-rc, firmware 20260813113118),
+Wave7 lab AP, exclusive leases for both: instrument actual NAPI poll scope
+at entry/return, derive qid from mt76_dev.napi and q_rx using exact verified
+BTF layout, independently compare qid at mt7925_queue_rx_skb. Observe early
+mt7925_rx_check descriptors (status/token records and MAC header metadata),
+queued RX descriptors and original station command/response receipts. No
+firmware or MMIO changes; temporary no-default-route lab profile, synthetic
+TX and bounded inbound UDP; management remained on eno1.
+
+| Capture | Records | Joined poll scopes | STA ACKs | Token returns | TXS | MCU MAC | Data MAC |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| TX-only | 3014 | 1566 | 140 | 995 | 30 | 238 | 14 |
+| Bidirectional, corrected observer | 26307 | 7611 | 190 | 3985 | 48 | 234 | 10453 |
+
+Five association/disconnection cycles per run, ten WCID 1/2 removal intervals
+per run, zero post-removal-submission records for the removed identity before
+next install. All measured token returns and TXS arrived on MCU qid 1/hw 0
+(512 descriptors); MAC descriptors arrived on both that ring and data qid
+0/hw 2 (1536 descriptors). Corrected bidirectional run: 10439 WCID-1 data
+MACs, 35 WCID-1 MCU MACs, zero nested/unknown/mismatch/invalid/read/output
+errors. Preliminary bidirectional capture (22776 records) had one unmatched
+poll at observer detach; corrected detach closes entry and data hooks first,
+waits for tracked scopes to return, then removes return hook. No unmatched
+scopes in corrected run. This wait only qualifies the observer, not hardware.
+Initial observer executables linked on Asus required x86-64-v3; corrected by
+managed baseline object compilation and linking against Wyse's own runtime.
+Stock kernel, disconnected profile, original profiles and eno1 route verified;
+both leases released.
+
+Evidence: qualification-20261205-genl/mt7925-control-360-20261208/
+wcid-ring-capture-20261210 (source, BTF hash/layout, raw captures, decoded
+analysis and SHA256SUMS). The full physical producer exclusion contract is
+still unresolved: empirical zero late records is not a proof of future
+exclusion. A firmware MCU acknowledgement alone cannot fence both host
+receive streams. Require actual cross-stream producer exclusion plus both
+host prefix joins before reusing an exposed WCID. Public connect remains
+closed pending this, terminal management TX, original endpoint activation
+and positive installation RF evidence/renewal.
