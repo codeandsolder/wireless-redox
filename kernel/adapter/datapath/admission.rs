@@ -102,6 +102,11 @@ impl Pause {
         self.gate.same(gate)
     }
 
+    pub(super) fn close(&mut self) {
+        self.gate.close();
+        self.token = None;
+    }
+
     pub(super) fn drained(&self) -> bool {
         self.token.as_ref().is_some_and(OwnedPause::drained)
     }

@@ -27,8 +27,7 @@ static RUNTIME: fn(
     &mut BootControl<Upper>,
     &hif_start::Owner<Protocol>,
     &wireless_ath12k::firmware_boot::Boot<super::wlfw_files::File>,
-) -> Result<bool> =
-    <BootControl<Upper> as wlfw::Control>::runtime;
+) -> Result<bool> = <BootControl<Upper> as wlfw::Control>::runtime;
 
 #[used]
 static FAMILY: fn(
@@ -381,3 +380,34 @@ static RECOVERY_PAIR_CANCEL: fn(&mut RecoveryPair) -> Result = RecoveryPair::dis
 
 #[used]
 static RECOVERY_PAIR_INVALIDATE: fn(&mut RecoveryPair) = RecoveryPair::invalidate;
+
+// Retain the actual paired producer/NAPI pause and resume graph without
+// pretending that the physical ring/packet restore is complete.
+type RecoveryMembers<'a> = umac_pair::Members<'a, Protocol>;
+
+#[used]
+static RECOVERY_DP_PAUSE: fn(
+    &RecoveryMembers<'_>,
+    &wireless_ath12k::htt::umac_recovery::StagePermit,
+) -> Result<KBox<umac_pair::DatapathPause>> = RecoveryMembers::pause_datapath;
+
+#[used]
+static RECOVERY_DP_JOIN: fn(
+    &mut umac_pair::DatapathPause,
+    &RecoveryMembers<'_>,
+    &wireless_ath12k::htt::umac_recovery::StagePermit,
+) -> Result<bool> = umac_pair::DatapathPause::join::<Protocol>;
+
+#[used]
+static RECOVERY_DP_JOINED: fn(
+    &umac_pair::DatapathPause,
+    &RecoveryMembers<'_>,
+    &wireless_ath12k::htt::umac_recovery::StagePermit,
+) -> Result<bool> = umac_pair::DatapathPause::joined::<Protocol>;
+
+#[used]
+static RECOVERY_DP_RESUME: unsafe fn(
+    &mut umac_pair::DatapathPause,
+    &RecoveryMembers<'_>,
+    &wireless_ath12k::htt::umac_recovery::StagePermit,
+) -> Result = umac_pair::DatapathPause::resume::<Protocol>;
