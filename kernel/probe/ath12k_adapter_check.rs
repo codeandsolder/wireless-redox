@@ -935,6 +935,15 @@ mod startup_codegen {
     > = super::ath12k_production::dynamic_link::update_probe_response::<ProbeProtocol>;
 
     #[used]
+    static AP_PROBE_FAILURE: fn(super::ath12k_production::dynamic_link::Failure) = |failure| {
+        use super::ath12k_production::dynamic_link::Failure;
+        match failure {
+            Failure::Ingress(error) => kernel::pr_err!("AP probe ingress: {:?}\n", error),
+            Failure::Advertisement(error) => kernel::pr_err!("AP removal advertisement: {:?}\n", error),
+        }
+    };
+
+    #[used]
     static AP_COUNTDOWN_CONSUME: fn(
         &Controller,
         wireless_ath12k::dynamic_link::ap_removal::ApRemovalStamp,
