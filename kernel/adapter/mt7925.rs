@@ -522,6 +522,7 @@ pub(crate) struct PollReport {
 pub(super) enum DrainOwner {
     Scan(NativeTicket),
     Station(wireless_mt7925::station::Removed),
+    Peer(wireless_mt7925::station::RemovedPeer),
 }
 
 impl DrainOwner {
@@ -529,6 +530,7 @@ impl DrainOwner {
         match self {
             Self::Scan(ticket) => ticket.epoch(),
             Self::Station(receipt) => receipt.epoch(),
+            Self::Peer(receipt) => receipt.epoch(),
         }
     }
 }
