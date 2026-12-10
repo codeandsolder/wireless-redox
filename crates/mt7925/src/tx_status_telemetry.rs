@@ -12,7 +12,7 @@ use core::num::{NonZeroU32, NonZeroU64};
 use wireless_cfg80211::regulatory::{Context, ContextId};
 use wireless_ieee80211::{channel::Band, qos::Tid, sequence::Sequence};
 use wireless_mac80211::{
-    rate_quality::{self, Counts, Format, Index, Phy, Traffic},
+    rate_quality::{self, Counts, Format, Fraction, Index, Phy, Traffic},
     telemetry::{Clock, Scope, Stamp, Unit},
 };
 
@@ -370,16 +370,19 @@ impl<'a> Matched<'a> {
         self.report.status.acknowledged()
     }
 
-    /// Only the original acknowledged payload-byte evidence is eligible
-    /// for the shared packet estimator. The caller supplies its original
-    /// payload length, not a wire MPDU length. No attempt denominator,
-    /// retry count or airtime can yet be derived from the status layout.
+    /// Original terminal packet ACK fraction and acknowledged payload
+    /// bytes, not an MPDU attempt-success fraction. The caller supplies
+    /// original payload length, not wire MPDU length. No RF attempt
+    /// denominator, retry count or airtime is inferred.
     #[must_use = "do not mix unqualified counters into packet measurements"]
     pub fn packet_counts(self, policy: AckPolicy, payload_bytes: u64) -> Counts {
+        let ack = self.packet_ack(policy);
         Counts {
-            delivered_bytes: self
-                .packet_ack(policy)
-                .map(|ack| if ack { payload_bytes } else { 0 }),
+            packet_ack: ack.map(|ack| Fraction {
+                count: u64::from(ack),
+                total: NonZeroU64::MIN,
+            }),
+            delivered_bytes: ack.map(|ack| if ack { payload_bytes } else { 0 }),
             ..Counts::default()
         }
     }
@@ -444,7 +447,19 @@ impl PacketObservation {
         {
             return None;
         }
-        matched.quality_rate(egress.primary.band).ok()?;
+        let rate = matched.quality_rate(egress.primary.band).ok()?;
+        let phy = match rate.phy {
+            Phy::Dsss => crate::regulatory::Phy::Cck,
+            Phy::Ofdm | Phy::Ht | Phy::Vht => crate::regulatory::Phy::Ofdm,
+            Phy::He => crate::regulatory::Phy::He,
+            Phy::Eht => crate::regulatory::Phy::Eht,
+        };
+        let width = rate.width_mhz?.get();
+        if !egress.waveforms.contains(phy, width)
+            || width > binding.context.channel.width().segment_khz() / 1000
+        {
+            return None;
+        }
         Some(Self {
             receipt,
             egress,

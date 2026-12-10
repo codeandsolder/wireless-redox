@@ -655,7 +655,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Series<S> {
 }
 
 fn validate(window: &Window, now: Stamp, horizon: NonZeroU64) -> Result<NonZeroU64, Error> {
-    if !window.key.valid() || !window.counts.valid() {
+    if !window.key.valid() || !window.counts.valid(window.unit) {
         return Err(Error::Invalid);
     }
     let duration = window
@@ -674,7 +674,13 @@ fn validate(window: &Window, now: Stamp, horizon: NonZeroU64) -> Result<NonZeroU
 }
 
 fn validate_point(point: &Point, now: Stamp, horizon: NonZeroU64) -> Result<(), Error> {
-    if !point.key.valid() || !point.counts.valid() {
+    if !point.key.valid()
+        || !point.counts.valid(point.unit)
+        || point
+            .counts
+            .packet_ack
+            .is_some_and(|ack| ack.total.get() != 1)
+    {
         return Err(Error::Invalid);
     }
     if now

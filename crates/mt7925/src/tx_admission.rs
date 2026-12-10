@@ -187,6 +187,52 @@ pub enum Error {
     OffChannel,
 }
 
+/// Exact original RF-permitted modulation/contiguous-width combinations.
+/// Constructed only from successful qualification, not a reported rate.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Waveforms(u16);
+
+impl Waveforms {
+    const fn bit(phy: Phy, width_mhz: u32) -> Option<u16> {
+        let modulation = match phy {
+            Phy::Cck => 0,
+            Phy::Ofdm => 1,
+            Phy::He => 2,
+            Phy::Eht => 3,
+        };
+        let width = match width_mhz {
+            20 => 0,
+            40 => 1,
+            80 => 2,
+            160 => 3,
+            _ => return None,
+        };
+        Some(1 << (modulation * 4 + width))
+    }
+
+    fn insert(&mut self, phy: Phy, width: Bandwidth) -> Result<(), Error> {
+        let mhz = match width {
+            Bandwidth::Mhz20 => 20,
+            Bandwidth::Mhz40 => 40,
+            Bandwidth::Mhz80 => 80,
+            Bandwidth::Mhz160 => 160,
+            _ => return Err(Error::Radio),
+        };
+        self.0 |= Self::bit(phy, mhz).ok_or(Error::Radio)?;
+        Ok(())
+    }
+
+    /// Whether this reported PHY class and width were covered by the
+    /// original packet's exact egress authorization.
+    #[must_use]
+    pub const fn contains(self, phy: Phy, width_mhz: u32) -> bool {
+        match Self::bit(phy, width_mhz) {
+            Some(bit) => self.0 & bit != 0,
+            None => false,
+        }
+    }
+}
+
 /// Actual egress link resolved from the original authorized inventory.
 ///
 /// The report's hardware band index is not an IEEE frequency band. The
@@ -205,6 +251,8 @@ pub struct PacketEgress {
     pub primary: Channel,
     /// Acknowledged RLM TX and RX stream envelope, not physical chains.
     pub streams: [u8; 2],
+    /// Exactly qualified original RF waveform combinations for this BSS.
+    pub waveforms: Waveforms,
     /// Actual programmed BSS revision, not an antenna-chain generation.
     pub bss_revision: NonZeroU64,
 }
@@ -239,6 +287,7 @@ pub struct Authority {
     generation: Generation,
     peer: Option<NonZeroU64>,
     revisions: Revisions,
+    waveforms: [Waveforms; BSS_COUNT as usize],
 }
 
 impl Authority {
@@ -255,15 +304,18 @@ impl Authority {
         }
         let radio = report.report().status().band;
         let mut matched = None;
-        for revision in self.revisions.iter().flatten() {
+        for (revision, waveforms) in self.revisions.iter().zip(self.waveforms) {
+            let Some(revision) = revision else {
+                continue;
+            };
             if revision.egress.radio? == radio {
                 if matched.is_some() {
                     return None;
                 }
-                matched = Some(revision);
+                matched = Some((revision, waveforms));
             }
         }
-        let revision = matched?;
+        let (revision, waveforms) = matched?;
         Some(PacketEgress {
             interface: revision.egress.interface,
             link: revision.egress.link?,
@@ -271,6 +323,7 @@ impl Authority {
             association_revision: revision.association?,
             primary: revision.egress.primary,
             streams: revision.egress.streams,
+            waveforms,
             bss_revision: revision.bss,
         })
     }
@@ -719,7 +772,7 @@ fn qualify_rf(
     grant: Grant,
     radio: &Regulatory,
     permit: &mut impl FnMut(Waveform) -> Result<Permit, regulatory::Error>,
-) -> Result<(), Error> {
+) -> Result<Waveforms, Error> {
     if grant.interface != candidate.interface.station
         || matches!(grant.usage, Usage::Listen)
         || !client(candidate.profile) && grant.usage != Usage::Initiate
@@ -746,6 +799,7 @@ fn qualify_rf(
     if !required.iter().any(|mode| *mode) {
         return Err(Error::Radio);
     }
+    let mut waveforms = Waveforms::default();
     for (index, phy) in [Phy::Cck, Phy::Ofdm, Phy::He, Phy::Eht]
         .into_iter()
         .enumerate()
@@ -784,13 +838,14 @@ fn qualify_rf(
             {
                 return Err(Error::Radio);
             }
+            waveforms.insert(phy, geometry.width)?;
             if geometry.width == Bandwidth::Mhz20 {
                 break;
             }
             geometry = narrower(geometry).ok_or(Error::Radio)?;
         }
     }
-    Ok(())
+    Ok(waveforms)
 }
 
 /// Admit the original logical frame against the actual acknowledged BSS
@@ -830,6 +885,7 @@ pub fn authorize(
     }
     let frame = frame(packet, request)?;
     let mut original_peer = None;
+    let mut waveforms = [Waveforms::default(); BSS_COUNT as usize];
     let revisions = inventory(
         registry,
         intent.station,
@@ -848,7 +904,11 @@ pub fn authorize(
             if grants.next().is_some() {
                 return Err(Error::Radio);
             }
-            qualify_rf(candidate, frame, grant, radio, &mut permit)
+            let admitted = qualify_rf(candidate, frame, grant, radio, &mut permit)?;
+            *waveforms
+                .get_mut(usize::from(candidate.index))
+                .ok_or(Error::Topology)? = admitted;
+            Ok(())
         },
     )?;
     if revisions.iter().flatten().count() != intent.grants.len() {
@@ -860,5 +920,6 @@ pub fn authorize(
         generation,
         peer: original_peer,
         revisions,
+        waveforms,
     })
 }

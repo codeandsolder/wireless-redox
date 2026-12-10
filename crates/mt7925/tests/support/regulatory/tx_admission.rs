@@ -801,7 +801,7 @@ fn autonomous_rate_fallback_requires_every_primary_aligned_waveform() -> Result<
         grants: &grants,
     };
     let mut seen = Vec::new();
-    check(tx_admission::authorize(
+    let authority = check(tx_admission::authorize(
         &registry,
         &rf.0,
         intent,
@@ -827,6 +827,18 @@ fn autonomous_rate_fallback_requires_every_primary_aligned_waveform() -> Result<
         })
         .collect::<Vec<_>>();
     assert_eq!(seen, expected);
+    let receipt = txs_receipt(peer.link.station, 0, 0, 0)?;
+    let egress = authority
+        .packet_egress(receipt.telemetry().ok_or("report")?)
+        .ok_or("egress")?;
+    for phy in [Phy::Cck, Phy::Ofdm, Phy::He, Phy::Eht] {
+        for width in [5, 10, 20, 40, 80, 160, 320] {
+            assert_eq!(
+                egress.waveforms.contains(phy, width),
+                phy != Phy::Cck && matches!(width, 20 | 40 | 80)
+            );
+        }
+    }
     for missing in expected {
         assert_eq!(
             tx_admission::authorize(
@@ -854,6 +866,16 @@ fn txs_receipt(
     format: u8,
     tid: u8,
 ) -> Result<wireless_mt7925::status::Receipt, String> {
+    txs_receipt_rate(station, radio, format, tid, (8 << 6) | 3)
+}
+
+fn txs_receipt_rate(
+    station: Station,
+    radio: u8,
+    format: u8,
+    tid: u8,
+    rate: u32,
+) -> Result<wireless_mt7925::status::Receipt, String> {
     use wireless_mt7925::{
         mac_txs::Status,
         status::{Observation, Pool, Slot},
@@ -862,7 +884,7 @@ fn txs_receipt(
     let ticket = check(pool.reserve())?;
     check(pool.publish(ticket))?;
     let mut raw = [0; 12];
-    raw[0] = (u32::from(format) << 23) | (u32::from(tid) << 26) | (8 << 6) | 3;
+    raw[0] = (u32::from(format) << 23) | (u32::from(tid) << 26) | rate;
     raw[2] = (u32::from(station.wlan) << 16) | (u32::from(radio) << 28);
     raw[3] = u32::from(ticket.pid()) << 24;
     raw[5] = 0xc200_0000; // final QoS packet, raw count 1
@@ -1097,6 +1119,8 @@ fn original_txs_packet_projects_to_shared_discrete_estimator() -> Result<(), Str
     ] {
         assert_eq!(PacketObservation::new(receipt, &authority, &wrong), None);
     }
+    let too_wide = txs_receipt_rate(peer.link.station, 0, 0, 0, (1 << 29) | (8 << 6) | 3)?;
+    assert_eq!(PacketObservation::new(too_wide, &authority, &binding), None);
     for (band, format, tid) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
         let receipt = txs_receipt(peer.link.station, band, format, tid)?;
         assert_eq!(PacketObservation::new(receipt, &authority, &binding), None);
@@ -1141,6 +1165,10 @@ fn assert_discrete_projection(
     assert_eq!(
         point.counts,
         rq::Counts {
+            packet_ack: Some(rq::Fraction {
+                count: 1,
+                total: NonZeroU64::MIN
+            }),
             delivered_bytes: Some(4),
             ..rq::Counts::default()
         }
@@ -1159,6 +1187,10 @@ fn assert_discrete_projection(
     assert_eq!((snap.points, snap.intervals), (1, 0));
     assert_eq!(snap.metrics.delivered_bytes.ok_or("bytes")?.value, 4);
     assert!(snap.metrics.success.is_none());
+    assert_eq!(
+        snap.metrics.packet_ack.ok_or("ACK")?.value.permille(),
+        Some(1000)
+    );
     assert!(snap.metrics.airtime_ns.is_none());
     Ok(())
 }

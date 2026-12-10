@@ -990,6 +990,14 @@ fn verify_rate_evidence_identity(
             ..key
         },
         rq::Key {
+            chains: rq::ChainDomain::FirmwareManaged {
+                revision: nz(6),
+                tx_streams: 8,
+                rx_streams: 8,
+            },
+            ..key
+        },
+        rq::Key {
             scope: Scope {
                 peer: Some(nz(999)),
                 ..key.scope

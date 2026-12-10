@@ -1398,3 +1398,50 @@ fn point_history_capacity_watermark_expiry_and_clock_wrap() -> Test {
     assert!(wrapping.points(stamp(u64::MAX)).is_err());
     Ok(())
 }
+
+#[test]
+fn packet_ack_fraction_is_independent_of_attempt_success_and_unknown_outcomes() -> Test {
+    let count = |ack, bytes| Counts {
+        packet_ack: Some(fraction(ack, 1)),
+        delivered_bytes: Some(bytes),
+        ..Counts::default()
+    };
+    let mut history = check(PointHistory::new(
+        [PointSlot::default(); 4],
+        stamp(0),
+        nz(100),
+    ))?;
+    let acked = point(1, 10, count(1, 100));
+    let failed = point(2, 20, count(0, 0));
+    let unknown = point(3, 30, Counts::default());
+    for sample in [&acked, &failed, &unknown] {
+        assert!(check(history.observe(sample, stamp(30)))?);
+    }
+    let snap =
+        check(history.snapshot(&KEY, acked.source, acked.unit, stamp(30)))?.ok_or("snapshot")?;
+    assert_eq!(snap.points, 3);
+    assert_eq!(snap.metrics.packet_ack.ok_or("ACK")?.value, fraction(1, 2));
+    assert_eq!(snap.metrics.delivered_bytes.ok_or("bytes")?.value, 100);
+    assert!(snap.metrics.success.is_none());
+    assert!(snap.metrics.attempted_bytes.is_none());
+    assert!(snap.metrics.retry.is_none());
+    assert!(snap.metrics.measured_efficiency.is_none());
+
+    let aggregate = Point {
+        unit: Unit::Aggregate,
+        ..point(4, 40, count(1, 100))
+    };
+    assert_eq!(history.observe(&aggregate, stamp(40)), Err(Error::Invalid));
+    let bad = point(4, 40, count(0, 100));
+    assert_eq!(history.observe(&bad, stamp(40)), Err(Error::Invalid));
+    let many = point(
+        4,
+        40,
+        Counts {
+            packet_ack: Some(fraction(1, 2)),
+            ..Counts::default()
+        },
+    );
+    assert_eq!(history.observe(&many, stamp(40)), Err(Error::Invalid));
+    Ok(())
+}

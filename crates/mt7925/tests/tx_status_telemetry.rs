@@ -6,7 +6,7 @@ use core::{
     num::{NonZeroU32, NonZeroU64},
 };
 use wireless_ieee80211::{channel::Band, qos::Tid, sequence::Sequence};
-use wireless_mac80211::rate_quality::{Counts, Format, Index, Mode, Phy, Traffic};
+use wireless_mac80211::rate_quality::{Counts, Format, Fraction, Index, Mode, Phy, Traffic};
 use wireless_mt7925::{
     mac_rx::Error,
     mac_txs::{Prefix, Reports, Status},
@@ -230,6 +230,10 @@ fn matched_packet_and_aggregate_counts_do_not_invent_denominators() -> Result<()
         assert_eq!(
             matched.packet_counts(AckPolicy::Required, 1472),
             Counts {
+                packet_ack: Some(Fraction {
+                    count: 1,
+                    total: NonZeroU64::MIN
+                }),
                 delivered_bytes: Some(1472),
                 ..Counts::default()
             }
@@ -251,6 +255,10 @@ fn matched_packet_and_aggregate_counts_do_not_invent_denominators() -> Result<()
             assert_eq!(
                 matched.packet_counts(AckPolicy::Required, 1472),
                 Counts {
+                    packet_ack: expected.map(|ack| Fraction {
+                        count: u64::from(ack),
+                        total: NonZeroU64::MIN,
+                    }),
                     delivered_bytes: expected.map(|_| 0),
                     ..Counts::default()
                 }

@@ -48,7 +48,7 @@ impl<S: AsRef<[PointSlot]> + AsMut<[PointSlot]>> PointHistory<S> {
 
     /// Retire the history after the original producer has drained or the
     /// link configuration owner has changed. Reuse its allocation.
-    pub fn clear(&mut self) {
+    pub const fn clear(&mut self) {
         self.len = 0;
         self.discarded_through = None;
     }

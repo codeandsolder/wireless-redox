@@ -2,7 +2,7 @@
 //! Independent measured and inferred rate statistics with exact denominators.
 
 use super::{Error, Sample};
-use crate::wide_math;
+use crate::{telemetry::Unit, wide_math};
 use core::num::{NonZeroU64, NonZeroU128};
 
 /// Exact count with its own denominator; unknown is not a zero count.
@@ -73,6 +73,9 @@ impl ByteAirtime {
 /// original eligible MPDUs, not the number of transmissions.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Counts {
+    /// ACKed original packets / original packets with known terminal ACK
+    /// outcomes. A sampled population, not MPDU attempts or total traffic.
+    pub packet_ack: Option<Fraction>,
     /// Acknowledged MPDU attempts / actual MPDU attempts.
     pub success: Option<Fraction>,
     /// Estimated rate-chain attempts; never pooled into measured success.
@@ -104,8 +107,9 @@ pub struct Counts {
 }
 
 impl Counts {
-    pub(super) fn valid(self) -> bool {
+    pub(super) fn valid(&self, unit: Unit) -> bool {
         [
+            self.packet_ack,
             self.success,
             self.inferred_success,
             self.retry,
@@ -116,12 +120,14 @@ impl Counts {
         .into_iter()
         .flatten()
         .all(Fraction::valid)
+            && (self.packet_ack.is_none() || unit == Unit::Packet)
+            && !matches!((self.packet_ack, self.delivered_bytes), (Some(a), Some(d)) if a.count == 0 && d != 0)
             && !matches!((self.attempted_bytes, self.delivered_bytes), (Some(a), Some(d)) if d > a)
             && !matches!((self.attempted_bytes, self.retry_bytes), (Some(a), Some(r)) if r > a)
             && !matches!((self.success, self.retry_attempts), (Some(a), Some(r)) if r > a.total.get())
     }
 
-    fn paired(self, airtime_ns: Option<u64>) -> Option<ByteAirtime> {
+    fn paired(&self, airtime_ns: Option<u64>) -> Option<ByteAirtime> {
         Some(ByteAirtime {
             delivered_bytes: self.delivered_bytes?,
             airtime_ns: airtime_ns?,
@@ -185,6 +191,9 @@ impl<T: Copy> Metric<T> {
 /// simultaneous numerator and denominator evidence, not independent sums.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Metrics {
+    /// Original terminal packet ACK fraction over known sampled outcomes.
+    /// This is not an over-air attempt success ratio.
+    pub packet_ack: Option<Metric<Fraction>>,
     /// Actual MPDU success ratio.
     pub success: Option<Metric<Fraction>>,
     /// Inferred MPDU success ratio.
@@ -221,13 +230,14 @@ pub struct Metrics {
 
 impl Metrics {
     pub(super) fn observe(&mut self, sample: &Sample) -> Result<(), Error> {
-        let counts = sample.counts;
+        let counts = &sample.counts;
         macro_rules! field {
             ($name:ident, $add:path) => {
                 Metric::update(self.$name, counts.$name, sample, $add)?
             };
         }
         *self = Self {
+            packet_ack: field!(packet_ack, Fraction::add),
             success: field!(success, Fraction::add),
             inferred_success: field!(inferred_success, Fraction::add),
             retry: field!(retry, Fraction::add),
