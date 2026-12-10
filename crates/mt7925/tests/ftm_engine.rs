@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Compare TOAE register geometry and coefficient upload against original firmware.
+
+use wireless_mt7925::ftm::{
+    PhyTimingInput, TimingInput,
+    engine::{Banks, CoefficientUpload, EngineInput, StageConfig, candidate_selector},
+};
+
+#[test]
+fn coefficient_upload_matches_original_instruction_execution() -> Result<(), String> {
+    let fixture = include_bytes!("ftm/engine-coefficients.bin");
+    assert_eq!(fixture.len(), (1_344 + 224) * 4);
+    for width in 0..=4 {
+        for primary in 0..=15 {
+            let upload = CoefficientUpload::new(width, primary).ok_or("valid table input")?;
+            assert_eq!(upload.len(), 1_344);
+            // The original mapping assigns subchannels across the FFT halves.
+            // Independent oracle fixture holds the full positive sequence and
+            // the negative final filter; masks obtained by executing all 80
+            // width/primary combinations in the original oracle.
+            let inverted = [0, 2, 14, 252, 65280][usize::from(width)] & (1 << primary) != 0;
+            for (i, item) in upload.enumerate() {
+                let index = if inverted && i >= 1_120 { i + 224 } else { i };
+                let bytes = fixture.get(index * 4..index * 4 + 4).ok_or("fixture")?;
+                let expected = [
+                    u16::from_le_bytes([bytes[0], bytes[1]]),
+                    u16::from_le_bytes([bytes[2], bytes[3]]),
+                ];
+                assert_eq!(
+                    [item.value, item.index],
+                    expected,
+                    "width {width}, primary {primary}, item {i}"
+                );
+            }
+        }
+    }
+    assert!(CoefficientUpload::new(5, 0).is_none());
+    assert!(CoefficientUpload::new(0, 16).is_none());
+    Ok(())
+}
+
+#[test]
+fn bank_geometry_matches_stock_enable_and_host_only_idle_capture() -> Result<(), String> {
+    let banks = Banks::new(0, 0).ok_or("band zero")?;
+    let changes = banks.enable(true);
+    assert_eq!(
+        changes.map(wireless_mt7925::ftm::engine::RegisterChange::address),
+        [0x8308_0004, 0x8308_0008, 0x830a_3050, 0x830a_3054]
+    );
+    assert_eq!(
+        changes.map(|change| change.apply(0)),
+        [0x2000_0002, 0x2000_0002, 0xc, 0xc]
+    );
+    assert_eq!(changes[2].apply(0xc0), 0xcc);
+    let mode = banks.receive_mode(3).ok_or("fine mode")?;
+    assert_eq!(mode.apply(0x4000_0000), 0x4000_c000);
+    let idle = banks.receive_mode(0).ok_or("idle mode")?;
+    assert_eq!(idle.apply(0x4000_c000), 0x4000_0000);
+    let disable = banks.enable(false);
+    assert_eq!(disable[2].apply(0xcc), 0xc0);
+    let other = Banks::new(1, 0).ok_or("logical bank one")?;
+    assert_eq!(other.indexed_ports(), banks.indexed_ports());
+    assert_eq!(other.enable(true)[0].address(), 0x8309_0004);
+    let second_phy = Banks::new(0, 1).ok_or("physical bank one")?;
+    assert_eq!(second_phy.enable(true)[0].address(), 0x8308_0004);
+    assert_eq!(second_phy.indexed_ports(), [0x831a_5e64, 0x831a_5e68]);
+    assert_eq!(second_phy.availability(), 0x831a_5e88);
+    assert_eq!(Banks::BUSY_STATUS, 0x830a_5e88);
+    assert_eq!(candidate_selector(0, 4), Some(0x8b));
+    assert_eq!(candidate_selector(1, 4), Some(0x12b));
+    assert_eq!(candidate_selector(3, 4), Some(0x26b));
+    assert_eq!(candidate_selector(15, 4), Some(0x9eb));
+    assert_eq!(candidate_selector(16, 0), None);
+    assert_eq!(candidate_selector(0, 5), None);
+    Ok(())
+}
+
+#[test]
+fn decode_captured_phy_input_before_stock_correction() -> Result<(), String> {
+    // First latched record of 2z2UN7; exact firmware fields were retained
+    // in the workspace before loading the coefficients.
+    let report = TimingInput {
+        flags: 0,
+        selector: 96,
+        code: 0,
+        metadata: 0x0340,
+        header: 0x0102,
+        address: [0; 6],
+        optional: None,
+        input_ticks: 0,
+        timing_metadata: 0,
+        trailing_metadata: [0; 4],
+    };
+    let phy = PhyTimingInput {
+        words: [
+            0x100a,
+            0x001c_0006,
+            0x5000_3408,
+            0x0003_8000,
+            0xaa098,
+            0x0604_0000,
+            0x2002_0c00,
+        ],
+        width_config: 0x8000_0000,
+    };
+    let input = EngineInput::decode(report, phy, 0, 0x0101_0000, 0x801f_945a, 0x2002_0c00)
+        .ok_or("normal report")?;
+    assert_eq!(
+        (input.width, input.mode, input.request, input.primary),
+        (0, 0, 2, 0)
+    );
+    assert_eq!((input.groups, input.chains, input.paths), (1, 2, 2));
+    assert_eq!(input.noise_signal, 6);
+    assert_eq!(input.retained_gain, 0x001f_945a);
+    assert_eq!(input.filter_index(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn stage_configuration_matches_original_execution() -> Result<(), String> {
+    let fixture = include_bytes!("ftm/engine-stage.bin");
+    assert_eq!(fixture.len(), 128 * 23 * 4);
+    for record in fixture.as_chunks::<{ 23 * 4 }>().0 {
+        let mut words = [0_u32; 23];
+        for (word, bytes) in words.iter_mut().zip(record.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*bytes);
+        }
+        let prior: [u32; 16] = words[3..19].try_into().map_err(|_| "bank")?;
+        let algorithm = u8::try_from(words[1]).map_err(|_| "algorithm")?;
+        let stage = u8::try_from(words[2]).map_err(|_| "stage")?;
+        let actual = StageConfig::new(algorithm, stage, words[0], prior).ok_or("stage")?;
+        assert_eq!(
+            [
+                u32::from(actual.state),
+                u32::from(actual.stage),
+                actual.fft[0],
+                actual.fft[1]
+            ],
+            words[19..],
+            "algorithm {algorithm}, stage {stage}, initial {}",
+            words[0]
+        );
+    }
+    assert!(StageConfig::new(2, 0, 0, [0; 16]).is_none());
+    assert!(StageConfig::new(0, 16, 0, [0; 16]).is_none());
+    // The stock live stage transitions preserve the path map.
+    // e00ac634 is C.LUI with signed immediate -1, not unsigned 63.
+    let first = StageConfig::new(0, 0, 0, [0; 16]).ok_or("first stage")?;
+    assert_eq!(first.state_word(0x0808_4000), 0x0808_4080);
+    let next = StageConfig::new(0, 1, 0, [0; 16]).ok_or("next stage")?;
+    assert_eq!(next.state_word(0x0808_4080), 0x0808_4088);
+    Ok(())
+}
+
+#[test]
+fn preparation_matches_original_pass_arguments() -> Result<(), String> {
+    use wireless_mt7925::ftm::engine::Preparation;
+    let fixture = include_bytes!("ftm/engine-pass.bin");
+    let mut records = fixture.as_chunks::<12>().0.iter();
+    let mut input = EngineInput {
+        banks: Banks::new(0, 0).ok_or("banks")?,
+        request: 2,
+        mode: 0,
+        width: 0,
+        primary: 0,
+        signal_class: 0,
+        noise_signal: 6,
+        groups: 1,
+        chains: 2,
+        paths: 2,
+        gain_class: 0,
+        retained_gain: 0,
+        retained_flag: false,
+    };
+    let mut compare = |input, index| -> Result<(), String> {
+        let plan = Preparation::new(input).ok_or("preparation")?;
+        let pass = plan.pass(index).ok_or("pass")?;
+        let expected = records.next().ok_or("fixture")?.as_chunks::<2>().0;
+        assert_eq!(
+            [
+                pass.gain,
+                pass.paths,
+                pass.csd[0][0],
+                pass.csd[0][1],
+                pass.csd[1][0],
+                pass.csd[1][1]
+            ],
+            core::array::from_fn(|i| u16::from_le_bytes(expected[i])),
+            "{input:?} pass {index}"
+        );
+        assert!(plan.pass(plan.pass_count()).is_none());
+        Ok(())
+    };
+    for width in 0..5 {
+        for mode in 0..5 {
+            for primary in 0..16 {
+                for gain_class in [0, 1, 2, 4, 5] {
+                    input.width = width;
+                    input.mode = mode;
+                    input.primary = primary;
+                    input.gain_class = gain_class;
+                    compare(input, 0)?;
+                }
+            }
+        }
+    }
+    input.width = 0;
+    input.mode = 0;
+    input.primary = 0;
+    input.gain_class = 1;
+    for chains in 1..=4 {
+        for groups in 1..=8 {
+            input.chains = chains;
+            input.groups = groups;
+            input.paths = chains * groups;
+            for index in 0..=(input.paths >> 2) {
+                compare(input, index)?;
+            }
+        }
+    }
+    assert!(records.next().is_none());
+    input.chains = 0;
+    assert!(Preparation::new(input).is_none());
+    Ok(())
+}
+
+#[test]
+fn preparation_register_images_match_original_mmio_execution() -> Result<(), String> {
+    use wireless_mt7925::ftm::engine::Preparation;
+    let fixture = include_bytes!("ftm/engine-mmio.bin");
+    assert_eq!(fixture.len(), 128 * 34 * 4);
+    for record in fixture.as_chunks::<{ 34 * 4 }>().0 {
+        let words: [u32; 34] =
+            core::array::from_fn(|i| u32::from_le_bytes(record.as_chunks::<4>().0[i]));
+        let byte = |index: usize| words[index].to_le_bytes()[0];
+        let chains = byte(8);
+        let input = EngineInput {
+            banks: Banks::new(byte(1), byte(11)).ok_or("banks")?,
+            request: byte(3),
+            mode: byte(6),
+            width: byte(5),
+            primary: byte(4),
+            signal_class: byte(2),
+            noise_signal: words[7],
+            groups: byte(9) / chains,
+            chains,
+            paths: byte(9),
+            gain_class: [0, 1, 2, 4, 5][usize::from(byte(10))],
+            retained_gain: 0,
+            retained_flag: false,
+        };
+        let plan = Preparation::new(input).ok_or("plan")?;
+        let registers = [
+            0x830a_5bc4,
+            0x830a_5e10,
+            0x830a_5e50,
+            0x830a_5e54,
+            0x830a_5e58,
+            0x830a_5e5c,
+            0x830a_5e60,
+        ]
+        .map(|addr| input.banks.phy_register(addr));
+        let mut image: [u32; 7] = words[13..20].try_into().map_err(|_| "image")?;
+        let apply = |image: &mut [u32; 7],
+                     writes: &[wireless_mt7925::ftm::engine::RegisterChange]|
+         -> Result<(), String> {
+            for change in writes {
+                let position = registers
+                    .iter()
+                    .position(|&addr| addr == change.address())
+                    .ok_or("unexpected register")?;
+                image[position] = change.apply(image[position]);
+            }
+            Ok(())
+        };
+        apply(&mut image, &plan.initial_writes())?;
+        assert_eq!(image, words[20..27], "{input:?} initial");
+        apply(&mut image, &plan.pass_writes(byte(0)).ok_or("pass")?)?;
+        assert_eq!(image, words[27..34], "{input:?} pass {}", byte(0));
+    }
+    Ok(())
+}
+
+fn next_raw<T: core::str::FromStr>(
+    fields: &mut core::str::SplitAsciiWhitespace<'_>,
+) -> Result<T, String> {
+    fields
+        .next()
+        .ok_or_else(|| "truncated raw firmware oracle fixture".to_owned())?
+        .parse()
+        .map_err(|_| "invalid raw firmware oracle fixture value".to_owned())
+}
+
+#[test]
+fn raw_indexed_samples_match_original_firmware_search() -> Result<(), String> {
+    use wireless_mt7925::ftm::fine::{
+        FineDelayCandidate, FineEstimate, FineSearch, FineStageEnergy, FineStageResult,
+    };
+
+    // The oracle executes e0061d58, e0061722 and e0061446 as well as
+    // the original search; only the physical indexed reads are supplied.
+    let mut fields = include_str!("ftm/raw-search-vectors.txt").split_ascii_whitespace();
+    let searches: usize = next_raw(&mut fields)?;
+    assert_eq!(searches, 64);
+    let mut stage_total = 0;
+    for case in 0..searches {
+        let mode = next_raw(&mut fields)?;
+        let initial = next_raw(&mut fields)?;
+        let gain = next_raw(&mut fields)?;
+        let count: usize = next_raw(&mut fields)?;
+        let estimate: i16 = next_raw(&mut fields)?;
+        let mut search = FineSearch::from_registers(mode, initial, gain).ok_or("oracle mode")?;
+        assert!((1..=16).contains(&count));
+        stage_total += count;
+        for stage in 0..count {
+            let residual = next_raw(&mut fields)?;
+            let expected = FineStageResult {
+                selected: next_raw(&mut fields)?,
+                distribution: next_raw(&mut fields)?,
+                spread: next_raw(&mut fields)?,
+                strength: next_raw(&mut fields)?,
+                energy: FineStageEnergy {
+                    threshold: next_raw(&mut fields)?,
+                    remaining: next_raw(&mut fields)?,
+                    previous: next_raw(&mut fields)?,
+                },
+                earliest_only: next_raw::<u8>(&mut fields)? == 1,
+                continue_search: next_raw::<u8>(&mut fields)? == 1,
+            };
+            let mut candidates = Vec::new();
+            for _ in 0..=stage {
+                let mut words = [0; 5];
+                for word in &mut words {
+                    *word = next_raw(&mut fields)?;
+                }
+                candidates.push(FineDelayCandidate::from_engine_words(words));
+            }
+            assert_eq!(search.estimate(), None);
+            assert_eq!(
+                search.advance(&candidates, residual),
+                Some(expected),
+                "raw search {case}, stage {stage}"
+            );
+            assert_eq!(expected.continue_search, stage + 1 < count);
+        }
+        assert_eq!(search.estimate(), FineEstimate::new(estimate));
+    }
+    assert_eq!(stage_total, 287);
+    assert_eq!(fields.next(), None);
+    Ok(())
+}
