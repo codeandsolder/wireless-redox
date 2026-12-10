@@ -24,7 +24,7 @@ fn vectors() -> [Vector; HYBRID_COUNT] {
 #[test]
 fn hybrid_routes_share_actual_ce_vector_and_preserve_every_message() -> Result<(), Error> {
     let actual = vectors();
-    let routing = Routing::hybrid(&actual)?;
+    let routing = Routing::hybrid(&actual, None)?;
     let active = [0, 1, 2, 3, 5, 9];
     for (index, pipe) in active.into_iter().enumerate() {
         let vector = actual[1 + index % 5];
@@ -34,6 +34,7 @@ fn hybrid_routes_share_actual_ce_vector_and_preserve_every_message() -> Result<(
             Some(vector.message)
         );
     }
+    assert_eq!(routing.umac_reset_irq(), None);
     assert_eq!(routing.ce().iter().count(), 5);
     assert_eq!(routing.ce_messages()[4], None);
     assert_eq!(routing.dp().lines().count(), 12);
@@ -51,13 +52,13 @@ fn hybrid_routes_share_actual_ce_vector_and_preserve_every_message() -> Result<(
 fn rejects_aliases_even_in_reserved_vectors() {
     let mut actual = vectors();
     actual[31].irq = actual[1].irq;
-    assert_eq!(Routing::hybrid(&actual), Err(Error::Alias));
+    assert_eq!(Routing::hybrid(&actual, None), Err(Error::Alias));
     let mut actual = vectors();
     actual[31].message = actual[6].message;
-    assert_eq!(Routing::hybrid(&actual), Err(Error::Alias));
+    assert_eq!(Routing::hybrid(&actual, None), Err(Error::Alias));
     let mut actual = vectors();
     actual[31].message.address = 0;
-    assert_eq!(Routing::hybrid(&actual), Err(Error::Message));
+    assert_eq!(Routing::hybrid(&actual, None), Err(Error::Message));
 }
 
 #[test]
@@ -85,10 +86,37 @@ fn direct_ce_and_dp_share_no_lines_or_messages() -> Result<(), Error> {
         status: actual[16].irq,
         monitor: actual[17].irq,
     };
-    let routing = Routing::direct(ce, dp)?;
+    let reset = NonZeroU32::new(109).ok_or(Error::Alias)?;
+    let routing = Routing::direct(ce, dp, Some(reset))?;
+    assert_eq!(routing.umac_reset_irq(), Some(reset));
+    for active in ce.into_iter().flatten().chain(dp.tx).chain(dp.reo).chain([
+        dp.exception,
+        dp.rx_release,
+        dp.status,
+        dp.monitor,
+    ]) {
+        assert_eq!(Routing::direct(ce, dp, Some(active)), Err(Error::Alias));
+    }
     assert_eq!(routing.ce_messages(), &[None; 12]);
     assert!(routing.dp_messages().is_none());
     dp.monitor = actual[0].irq;
-    assert_eq!(Routing::direct(ce, dp), Err(Error::Alias));
+    assert_eq!(Routing::direct(ce, dp, None), Err(Error::Alias));
+    Ok(())
+}
+
+#[test]
+fn separate_recovery_line_may_not_alias_even_unassigned_msi_vectors() -> Result<(), Error> {
+    let actual = vectors();
+    let reset = NonZeroU32::new(109).ok_or(Error::Alias)?;
+    let routing = Routing::hybrid(&actual, Some(reset))?;
+    assert_eq!(routing.umac_reset_irq(), Some(reset));
+    assert!(!routing.ce().iter().any(|irq| irq == reset));
+    assert!(!routing.dp().lines().any(|irq| irq == reset));
+    for vector in actual {
+        assert_eq!(
+            Routing::hybrid(&actual, Some(vector.irq)),
+            Err(Error::Alias)
+        );
+    }
     Ok(())
 }

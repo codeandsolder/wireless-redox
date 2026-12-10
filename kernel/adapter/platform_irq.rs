@@ -25,6 +25,7 @@ struct RawVector {
 
 unsafe extern "C" {
     fn wireless_redox_direct_irq(device: *mut c_void, name: *const c_char) -> c_int;
+    fn wireless_redox_umac_reset_irq(device: *mut c_void) -> c_int;
     fn wireless_redox_msi_allocate(
         device: *mut c_void,
         vectors: *mut RawVector,
@@ -42,8 +43,18 @@ fn direct_irq(device: &DeviceRef, name: &kernel::str::CStr) -> Result<NonZeroU32
     NonZeroU32::new(u32::try_from(irq).map_err(|_| EINVAL)?).ok_or(EINVAL)
 }
 
+fn umac_reset_irq(device: &DeviceRef) -> Result<Option<NonZeroU32>> {
+    // SAFETY: retained original device. The helper resolves only the
+    // declared named line and never installs a handler.
+    let irq = unsafe { wireless_redox_umac_reset_irq(device.raw().cast()) };
+    if irq < 0 {
+        return Err(Error::from_errno(irq));
+    }
+    Ok(NonZeroU32::new(u32::try_from(irq).map_err(|_| EINVAL)?))
+}
+
 #[inline(never)]
-fn direct(device: &DeviceRef) -> Result<Routing> {
+fn direct(device: &DeviceRef, boot: BootIdentity) -> Result<Routing> {
     let mut ce = [None; PIPE_COUNT];
     for (index, name) in [
         (0, kernel::c_str!("ce0")),
@@ -76,7 +87,9 @@ fn direct(device: &DeviceRef) -> Result<Routing> {
             kernel::c_str!("rxdma2host-monitor-destination-mac1"),
         )?,
     };
-    Routing::direct(ce, dp).map_err(|_| EINVAL)
+    let routing = Routing::direct(ce, dp, umac_reset_irq(device)?).map_err(|_| EINVAL)?;
+    report_reset(boot, &routing);
+    Ok(routing)
 }
 
 // Keep the full allocation off the HIF startup stack. The device
@@ -126,8 +139,9 @@ fn hybrid(device: &DeviceRef, boot: BootIdentity) -> Result<(KBox<Domain>, Routi
             },
         };
     }
-    let routing = Routing::hybrid(&domain.vectors).map_err(|_| EINVAL)?;
+    let routing = Routing::hybrid(&domain.vectors, umac_reset_irq(device)?).map_err(|_| EINVAL)?;
     report_vectors(boot, &domain.vectors);
+    report_reset(boot, &routing);
     Ok((domain, routing))
 }
 
@@ -141,6 +155,17 @@ fn report_vectors(boot: BootIdentity, vectors: &[Vector; HYBRID_COUNT]) {
             vector.irq,
             vector.message.address,
             vector.message.data,
+        );
+    }
+}
+
+#[inline(never)]
+fn report_reset(boot: BootIdentity, routing: &Routing) {
+    if let Some(irq) = routing.umac_reset_irq() {
+        pr_info!(
+            "Wave7 named UMAC reset candidate: boot={:?} irq={}\n",
+            boot,
+            irq,
         );
     }
 }
@@ -165,7 +190,7 @@ impl Prepared {
         chip: Chip,
     ) -> Result<Self> {
         let (domain, routing) = match chip {
-            Chip::Ipq5332 => (None, direct(&device)?),
+            Chip::Ipq5332 => (None, direct(&device, boot)?),
             Chip::Qcn6432 => {
                 let (domain, routing) = hybrid(&device, boot)?;
                 (Some(domain), routing)
