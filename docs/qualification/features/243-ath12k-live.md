@@ -3,7 +3,7 @@
 ## Ownership implemented
 
 The PPE instance owns one original dedicated TX cookie pool, VP inventory,
-five ring resources, and hardware backend. The dedicated pool is reserved
+seven ring resources, and hardware backend. The dedicated pool is reserved
 before immutable WLAN PPT/SPT publication and excluded from ordinary TCL
 directories. Its capacity is derived from the admitted EDMA node; the four
 ordinary TCL ranges remain unchanged, and shared RX ranges follow the
@@ -16,8 +16,10 @@ prefill the globally owned EDMA RXFILL ring, then activate. Each refill
 batch validates all inputs and installs packet owners before staging and
 publishing a prefix once. Ambiguous publication retains consumed inputs.
 EDMA buffers belong to the instance, not a VP. The two shared data rings
-have 8-byte descriptors, dedicated WLAN WBM release 32-byte descriptors,
-and EDMA RXFILL/TXCMPL 16-byte descriptors. Exact DMA domain ranges and
+have 32-byte descriptors, dedicated WLAN WBM release 32-byte descriptors,
+and EDMA RXFILL/TXCMPL 16-byte descriptors. EDMA RXDESC preheader and
+TXDESC secondary arrays each have 32-byte entries and must match their
+corresponding primary ring counts. Exact DMA domain ranges and
 same-domain overlaps are checked before exposure.
 
 WLAN WBM returns TX owners from the dedicated pool. EDMA TXCMPL returns
@@ -25,7 +27,8 @@ original WLAN RX owners through the group's conversion directory, including
 partner radios. The native implementation resolves a numeric converted
 identity, not a kernel pointer or raw cookie. It requires the original
 refill owner's qualified shared EDMA mapping and rejects a conversion
-directory that cannot be represented in 32 bits. No host receive event
+directory that cannot be represented in 32 bits, including a nonzero
+upper completion opaque word. No host receive event
 is invented for hardware-forwarded traffic. The adapter returns refill
 debt to the original radio and joins the cleanup receipt outside its
 cookie lock.
@@ -69,7 +72,12 @@ table at 0x708. Its slot offsets and function addresses are:
 | 0x34 | enable_rx_reap_intr | 0xc05c |
 | 0x38 | service_status_update | 0xdb24 |
 
-Registration allocates two additional DMA rings (calls 0xcccc/0xcd28),
+Registration initializes both shared primary arrays at 32 bytes per entry
+(0xccdc..0xcd04), allocates RXFILL/TXCMPL with 16-byte entries
+(0xccbc..0xcccc, 0xcd08..0xcd28), and allocates 32-byte secondary
+and preheader arrays rounded up to 64-byte alignment
+(0xcfac..0xcfcc, 0xd040..0xd060). Secondary/preheader base registers
+are programmed at 0xd26c..0xd288 and 0xd42c..0xd44c. It
 requests three IRQs (0xce04/0xce9c/0xcf30), installs NAPI paths
 (0xce40/0xcedc/0xcf6c), and maps PPE queues (0xd544).
 The DS wrapper cancels its polling timer before invoking EDMA stop
@@ -139,15 +147,21 @@ DTS describes two `qcom,ppeds-map` nodes:
 TXDESC, first queue, count). Native EDMA validates disjoint rings,
 queues and named level-high IRQs (rxfill, txcmpl, rxdesc). TXDESC has
 no dedicated IRQ. Resources are intentionally inactive; the native
-owner does not export a consumer registration/start/stop interface.
+owner now has a consumer resource-acquisition API in OpenWrt PR #63,
+but not a hardware registration/start/stop interface.
 These tuples do not qualify assignment of a specific node to either
 physical WLAN device, or WLAN direct-switch MSI routing.
 
 The next cross-repository implementation must extend the existing
 native EDMA owner, not create a second register or DMA owner:
 
-1. Provide exclusive node leases and original EDMA DMA device access;
-   validate physical WLAN identity, firmware and interrupt routing.
+1. Exclusive node leases and original EDMA DMA device access are
+   implemented in OpenWrt PR #63 (patch 0510). The consumer selects
+   an admitted node explicitly; managed device links and devres preserve
+   supplier lifetime. Four local descriptor arrays are allocated
+   transactionally with 32-bit DMA extent and alignment validation.
+   Physical WLAN identity, firmware and interrupt routing remain to be
+   qualified.
 2. Register and retain both shared DMA mappings plus EDMA-owned refill
    and completion resources; report original initial indices. Implement
    ordered producer/consumer exchange, refill and completion callbacks.
@@ -167,3 +181,28 @@ the whole-group release barrier. It must also arrange real dual mappings
 for shared RX refill pages before steering can start; the existing
 ordinary page-pool path does not automatically provide these mappings.
 No physical forwarding was enabled or hardware state changed here.
+
+## Validation and remaining shared DMA boundary
+
+The existing OpenWrt HAL qualification independently establishes both
+32-byte primary strides. The PPE-to-TCL overlay is decoded from the
+pinned HAL definition; an ordinary REO destination overlay is not
+assumed for REO-to-PPE. Rust checkpoints eeb17ca9 and a20a195f: 56
+regression tests passed, strict Clippy for seven affected suites passed,
+20 final PPE tests passed, ARM64 Linux 6.18.64 production-toolchain
+Kbuild succeeded for wireless_ath12k.o and ath12k_adapter_check.o.
+
+OpenWrt PR #63: https://github.com/codeandsolder/openwrt-acer-wave-7/pull/63
+Provider fault injection and 285834 resource admission cases passed;
+ARM64 qcom-ppe.o compiled and linked with all five exported APIs.
+
+Both engines must access the same physical backing, not merely equal
+numeric DMA addresses. Linux 6.18.64 direct DMA can select SWIOTLB bounce
+buffers even without an IOMMU. dma_need_sync() cannot distinguish a
+legitimate noncoherent direct mapping from a bounce mapping; extracting
+coherent pages via dma_get_sgtable() for a streaming alias is not a
+valid solution. The actual shared-ring and packet mapping acquisition
+must prove non-bounced backing on both devices, maintain DMA-domain
+ownership, and qualify inter-engine ordering. The existing provider
+only allocates local arrays and exposes neither engine to them.
+
