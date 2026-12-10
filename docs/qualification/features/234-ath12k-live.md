@@ -868,3 +868,9 @@ rebuild, use the normal exact archive/vendor pin process, and pass the
 calibration flag alongside the coldboot flag only for this candidate.
 No claim of linked kernel, native hardware response, channel-switch/cache
 acceptance, or publication gate satisfaction is made yet.
+
+Combined focused revalidation after the fixture correction: 43/43 passed
+(29 calibration, 4 integration, 3 catalog, 5 PMLO, 2 replay). Combined
+strict Clippy and the final extracted board-download helper Clippy passed.
+Logs: final-combined-test.log, final-combined.status,
+final-fixture-clippy.log and final-fixture-clippy.status.
