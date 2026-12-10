@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Retained relative uplink latency operations. The shared policy authority
+//! Retained relative uplink latency operations.
+//!
+//! The shared policy authority
 //! owns admission and the full contract; this table owns only the qualified
 //! firmware contribution, not queue mapping or measured performance.
 
@@ -46,7 +48,6 @@ pub struct Ticket {
     owner: NonZeroU64,
     boot: BootIdentity,
     serial: NonZeroU64,
-    operation: Operation,
     slot: usize,
 }
 
@@ -55,12 +56,6 @@ impl Ticket {
     #[must_use = "preserve the original producer"]
     pub const fn boot(self) -> BootIdentity {
         self.boot
-    }
-
-    /// Original shared request and attempt.
-    #[must_use = "correlate only with the original policy operation"]
-    pub const fn operation(self) -> Operation {
-        self.operation
     }
 }
 
@@ -96,8 +91,8 @@ pub enum State {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Stage {
     Idle,
-    Prepared(Ticket, PeerLatency),
-    Awaiting(Ticket),
+    Prepared(Ticket, Operation, PeerLatency),
+    Awaiting(Ticket, Operation),
     Uncertain,
 }
 
@@ -112,7 +107,7 @@ struct Retained {
 }
 
 impl Retained {
-    fn same_peer(self, binding: Binding) -> bool {
+    fn same_peer(&self, binding: Binding) -> bool {
         let a = self.binding.route;
         let b = binding.route;
         a.boot == b.boot
@@ -122,7 +117,7 @@ impl Retained {
     }
 
     fn project(
-        self,
+        &self,
         qualification: Qualification,
         registry: &Registry<'_>,
         mut entry: service_policy::EntryView,
@@ -152,22 +147,19 @@ impl Retained {
 pub struct LatencySlot(Option<Retained>);
 
 pub(crate) struct Publication<'a> {
-    slot: &'a mut LatencySlot,
-    retained: Retained,
+    retained: &'a mut Retained,
     ticket: Ticket,
+    operation: Operation,
 }
 
 impl Publication<'_> {
     pub(crate) const fn commit(self) {
-        self.slot.0 = Some(Retained {
-            stage: Stage::Awaiting(self.ticket),
-            ..self.retained
-        });
+        self.retained.stage = Stage::Awaiting(self.ticket, self.operation);
     }
 }
 
 pub(crate) struct Cancellation<'a> {
-    publication: Publication<'a>,
+    slot: &'a mut LatencySlot,
     release: Option<LatencyRelease<'a>>,
 }
 
@@ -175,12 +167,10 @@ impl Cancellation<'_> {
     pub(crate) fn cancel(self) {
         if let Some(release) = self.release {
             release.commit();
+            self.slot.0 = None;
+        } else if let Some(retained) = self.slot.0.as_mut() {
+            retained.stage = Stage::Idle;
         }
-        let publication = self.publication;
-        publication.slot.0 = publication.retained.installed.map(|_| Retained {
-            stage: Stage::Idle,
-            ..publication.retained
-        });
     }
 }
 
@@ -229,15 +219,15 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
         self.qualification.boot
     }
 
-    fn exact(&self, ticket: Ticket) -> Result<Retained, Error> {
+    fn exact(&self, ticket: Ticket) -> Result<&Retained, Error> {
         if ticket.owner != self.identity || ticket.boot != self.qualification.boot {
             return Err(Error::Identity);
         }
         self.slots
             .get(ticket.slot)
-            .and_then(|slot| slot.0)
+            .and_then(|slot| slot.0.as_ref())
             .filter(|retained| match retained.stage {
-                Stage::Prepared(current, _) | Stage::Awaiting(current) => current == ticket,
+                Stage::Prepared(current, ..) | Stage::Awaiting(current, _) => current == ticket,
                 Stage::Idle | Stage::Uncertain => false,
             })
             .ok_or(Error::Identity)
@@ -251,7 +241,7 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
         }
     }
 
-    fn current(&self, registry: &Registry<'_>, retained: Retained) -> Result<(), Error> {
+    fn current(registry: &Registry<'_>, retained: &Retained) -> Result<(), Error> {
         if registry
             .live_link(retained.binding.route.link)
             .map_err(super::Error::from)?
@@ -280,7 +270,7 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
             .map_or(State::Absent, |r| match r.stage {
                 Stage::Idle => r.installed.map_or(State::Absent, State::Installed),
                 Stage::Prepared(..) => State::Prepared,
-                Stage::Awaiting(_) => State::Awaiting,
+                Stage::Awaiting(..) => State::Awaiting,
                 Stage::Uncertain => State::Uncertain,
             })
     }
@@ -347,15 +337,15 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
             }
             OperationKind::Remove => {
                 let index = existing.ok_or(Error::Identity)?;
-                let retained = self.slots[index].0.ok_or(Error::Identity)?;
-                self.current(registry, retained)?;
+                let retained = self.slots[index].0.as_ref().ok_or(Error::Identity)?;
+                Self::current(registry, retained)?;
                 if retained.binding != binding
                     || retained.flow != entry.flow
                     || retained.installed.is_none()
                 {
                     return Err(Error::Uncertain);
                 }
-                (index, retained, Delta::Subtract)
+                (index, *retained, Delta::Subtract)
             }
         };
         let projected = retained.project(self.qualification, registry, entry, delta)?;
@@ -376,11 +366,10 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
             owner: self.identity,
             boot: self.qualification.boot,
             serial,
-            operation,
             slot: index,
         };
         self.slots[index].0 = Some(Retained {
-            stage: Stage::Prepared(ticket, projected),
+            stage: Stage::Prepared(ticket, operation, projected),
             ..retained
         });
         self.serial = serial.get();
@@ -400,14 +389,12 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
     ) -> Result<(), Error> {
         self.active()?;
         let retained = self.exact(ticket)?;
-        let Stage::Prepared(_, expected) = retained.stage else {
+        let Stage::Prepared(_, operation, expected) = retained.stage else {
             return Err(Error::Busy);
         };
-        self.current(registry, retained)?;
-        let entry = authority
-            .operation_view(ticket.operation)
-            .map_err(Error::Policy)?;
-        let delta = match ticket.operation.kind() {
+        Self::current(registry, retained)?;
+        let entry = authority.operation_view(operation).map_err(Error::Policy)?;
+        let delta = match operation.kind() {
             OperationKind::Install => Delta::Add,
             OperationKind::Remove => Delta::Subtract,
         };
@@ -417,8 +404,12 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
         Ok(())
     }
 
-    pub(crate) fn target(&self, ticket: Ticket) -> Result<VifTarget, Error> {
-        Ok(self.exact(ticket)?.binding.route.spec.vif)
+    pub(crate) fn target(&self, ticket: Ticket) -> Result<(VifTarget, Operation), Error> {
+        let retained = self.exact(ticket)?;
+        let Stage::Prepared(_, operation, _) = retained.stage else {
+            return Err(Error::Busy);
+        };
+        Ok((retained.binding.route.spec.vif, operation))
     }
 
     pub(crate) fn authorize<A: DerefMut<Target = [Slot]>>(
@@ -428,11 +419,12 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
         ticket: Ticket,
     ) -> Result<Publication<'_>, Error> {
         self.validate(authority, registry, ticket)?;
-        let retained = self.exact(ticket)?;
+        let (_, operation) = self.target(ticket)?;
+        let retained = self.slots[ticket.slot].0.as_mut().ok_or(Error::Identity)?;
         Ok(Publication {
-            slot: &mut self.slots[ticket.slot],
             retained,
             ticket,
+            operation,
         })
     }
 
@@ -459,11 +451,7 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
             None
         };
         Ok(Cancellation {
-            publication: Publication {
-                slot: &mut self.slots[ticket.slot],
-                retained,
-                ticket,
-            },
+            slot: &mut self.slots[ticket.slot],
             release,
         })
     }
@@ -512,17 +500,13 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
     ) -> Result<(), Error> {
         self.active()?;
         let retained = self.exact(ticket)?;
-        if retained.stage != Stage::Awaiting(ticket) {
+        let Stage::Awaiting(_, operation) = retained.stage else {
             return Err(Error::Busy);
-        }
-        self.current(registry, retained)?;
-        let entry = authority
-            .operation_view(ticket.operation)
-            .map_err(Error::Policy)?;
-        let next = match (ticket.operation.kind(), effect) {
+        };
+        Self::current(registry, retained)?;
+        let entry = authority.operation_view(operation).map_err(Error::Policy)?;
+        let installed = match (operation.kind(), effect) {
             (OperationKind::Install, Effect::Added(actual)) => {
-                // Check that the actual reported contribution can later be
-                // represented exactly. The desired envelope may differ.
                 let actual_entry = service_policy::EntryView {
                     desired: actual,
                     ..entry
@@ -534,24 +518,25 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
                     actual_entry,
                     Delta::Add,
                 )?;
-                Some(Retained {
-                    installed: Some(actual),
-                    stage: Stage::Idle,
-                    ..retained
-                })
+                Some(actual)
             }
             (OperationKind::Remove, Effect::Removed) => None,
-            (_, Effect::Unchanged) => retained.installed.map(|_| Retained {
-                stage: Stage::Idle,
-                ..retained
-            }),
-            (_, Effect::Unknown) => Some(Retained {
-                stage: Stage::Uncertain,
-                ..retained
-            }),
+            (_, Effect::Unchanged) => retained.installed,
+            (_, Effect::Unknown) => {
+                self.slots[ticket.slot]
+                    .0
+                    .as_mut()
+                    .ok_or(Error::Identity)?
+                    .stage = Stage::Uncertain;
+                return Ok(());
+            }
             _ => return Err(Error::Identity),
         };
-        if next.is_none() {
+        if let Some(installed) = installed {
+            let retained = self.slots[ticket.slot].0.as_mut().ok_or(Error::Identity)?;
+            retained.installed = Some(installed);
+            retained.stage = Stage::Idle;
+        } else {
             registry
                 .release_sawf_latency(
                     retained.binding.route.link,
@@ -560,8 +545,8 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
                 )
                 .map_err(super::Error::from)?
                 .commit();
+            self.slots[ticket.slot].0 = None;
         }
-        self.slots[ticket.slot].0 = next;
         Ok(())
     }
 
@@ -571,11 +556,12 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
     /// # Errors
     /// Foreign or already retired operation.
     pub fn uncertain(&mut self, ticket: Ticket) -> Result<(), Error> {
-        let retained = self.exact(ticket)?;
-        self.slots[ticket.slot].0 = Some(Retained {
-            stage: Stage::Uncertain,
-            ..retained
-        });
+        self.exact(ticket)?;
+        self.slots[ticket.slot]
+            .0
+            .as_mut()
+            .ok_or(Error::Identity)?
+            .stage = Stage::Uncertain;
         Ok(())
     }
 

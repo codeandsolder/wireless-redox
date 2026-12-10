@@ -2862,10 +2862,8 @@ impl Transport {
             return Err(Error::InvalidReservation);
         }
         self.runtime_radio()?;
-        self.check_sawf_latency_vif(
-            owner.target(ticket).map_err(Error::SawfLatency)?,
-            ticket.operation(),
-        )?;
+        let (target, operation) = owner.target(ticket).map_err(Error::SawfLatency)?;
+        self.check_sawf_latency_vif(target, operation)?;
         let commit = owner
             .authorize(authority, peers, ticket)
             .map_err(Error::SawfLatency)?;
