@@ -119,7 +119,7 @@ impl StatusPublisher {
         let drained = target
             .core
             .inspect_retained(target.id, |frontend, phase| {
-                if phase == Phase::Reserved {
+                if phase.is_private() {
                     return Ok(DrainPass::Idle);
                 }
                 target.owner(frontend)?.drain_next()
