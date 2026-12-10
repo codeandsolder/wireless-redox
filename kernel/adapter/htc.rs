@@ -1802,6 +1802,17 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     Event::Peer { poll_tx_pipe, .. } => poll_tx_pipe,
                     _ => None,
                 };
+                if let Event::UlOfdmaRejected {
+                    reason,
+                    poll_tx_pipe,
+                } = event
+                {
+                    drop(received.owner);
+                    self.shared
+                        .protocol
+                        .rejected(self.shared.boot, htc_ingress::Error::Transport(reason));
+                    return Some(poll_tx_pipe);
+                }
                 if let Event::CalibrationVersion { poll_tx_pipe } = event {
                     drop(received.owner);
                     self.kick();

@@ -183,6 +183,15 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Optional manual trigger event rejected after valid HTC receive.
+    /// The original credit trailers still count and the CE TX pipe must
+    /// be serviced. No stale or uncorrelated telemetry reaches consumers.
+    UlOfdmaRejected {
+        /// Original protocol/admission rejection.
+        reason: transport::Error,
+        /// Transmit pipe with possibly newly returned credits.
+        poll_tx_pipe: u8,
+    },
     /// Peer lifecycle notification.
     Peer {
         /// Validated peer operation receipt.
@@ -387,25 +396,37 @@ fn correlate_ul_ofdma(
     if !ul_ofdma::is_command(wmi::Header::from_wire(*header).id) {
         return Ok(event);
     }
-    let ticket = transport
-        .ul_ofdma_ticket()
-        .ok_or(Error::Transport(transport::Error::UlOfdma(
-            ul_ofdma::Error::Identity,
-        )))?;
-    let peers = peers.ok_or(Error::Transport(transport::Error::PeerRegistryRequired))?;
-    let original = transport
-        .observe_ul_ofdma(
-            ticket,
-            clock(),
-            Inbound::Service {
-                endpoint,
-                service,
-                payload: bytes,
+    let Some(ticket) = transport.ul_ofdma_ticket() else {
+        return Ok(Event::UlOfdmaRejected {
+            reason: transport::Error::UlOfdma(ul_ofdma::Error::Identity),
+            poll_tx_pipe,
+        });
+    };
+    let Some(peers) = peers else {
+        return Ok(Event::UlOfdmaRejected {
+            reason: transport::Error::PeerRegistryRequired,
+            poll_tx_pipe,
+        });
+    };
+    let original = match transport.observe_ul_ofdma(
+        ticket,
+        clock(),
+        Inbound::Service {
+            endpoint,
+            service,
+            payload: bytes,
+            poll_tx_pipe,
+        },
+        peers,
+    ) {
+        Ok(original) => original,
+        Err(reason) => {
+            return Ok(Event::UlOfdmaRejected {
+                reason,
                 poll_tx_pipe,
-            },
-            peers,
-        )
-        .map_err(Error::Transport)?;
+            });
+        }
+    };
     let latency_ns = match original {
         ul_ofdma::Event::Feedback(observation) => observation.latency_ns,
         ul_ofdma::Event::Rx(observation) => observation.latency_ns,

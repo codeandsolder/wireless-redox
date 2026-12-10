@@ -553,3 +553,111 @@ fn manual_ul_pending_publication_rejects_reassociation_and_regulatory_revocation
         Ok(())
     })
 }
+
+#[test]
+fn rejected_manual_ul_report_still_returns_htc_credits_and_poll_pipe() -> Result<(), String> {
+    use wireless_ath12k::{htc, htc_ingress::Event};
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint, vif, _) = runtime(peers, true)?;
+        // Spend a real credit first; the stale optional report carries
+        // the firmware's returned credit for that independent service.
+        let command = check(transport.prepare(endpoint, &[0; 4]))?;
+        let credits = command.credits();
+        check(transport.published(command, Some(peers)))?;
+        let available = transport.available(endpoint);
+        let mut report = feedback(endpoint, vif)?;
+        let mut header = check(htc::Header::tx(endpoint, report.len(), 0, false))?;
+        header.flags = 2;
+        header.control[0] = 8;
+        report[..8].copy_from_slice(&header.to_wire());
+        let credit = u8::try_from(credits).map_err(|error| error.to_string())?;
+        report.extend_from_slice(&[1, 4, 0, 0, endpoint.get(), credit, 0, 0]);
+        assert_eq!(
+            receive_notice(&mut transport, peers, 100, report)?,
+            Event::UlOfdmaRejected {
+                reason: transport::Error::UlOfdma(Error::Identity),
+                poll_tx_pipe: 3,
+            }
+        );
+        assert_eq!(transport.available(endpoint), available + credits);
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Retired);
+        Ok(())
+    })
+}
+
+fn start_monitor(transport: &mut Transport, endpoint: Endpoint) -> Result<VifTarget, String> {
+    let credits = transport.available(endpoint);
+    let monitor = check(transport.allocate_monitor())?;
+    let create = check(transport.prepare_vdev(super::monitor_create(monitor)?, None))?;
+    check(transport.published(create.into_reservation(), None))?;
+    publish_vdev_start(transport, monitor, endpoint)?;
+    publish_vdev_up(transport, monitor)?;
+    regulatory_fixture::credits(transport, endpoint, credits - transport.available(endpoint))?;
+    Ok(monitor)
+}
+
+#[test]
+fn revoked_published_manual_ul_retains_original_fence_obligation() -> Result<(), String> {
+    use wireless_ath12k::{dp_lmac, htc_ingress::Event};
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint, vif, peer) = runtime(peers, true)?;
+        let monitor = start_monitor(&mut transport, endpoint)?;
+        let capture = dp_lmac::MonitorMode::Capture(monitor);
+        // Establish that this is a genuinely admissible monitor capture
+        // before any manual trigger reservation exists.
+        let control = check(transport.prepare_monitor(capture))?.ok_or("monitor capture")?;
+        check(transport.cancel(control.into_reservation(), None))?;
+        let users = [user(peer)];
+        let req = request(vif, &users, ONE);
+        let frame = check(transport.prepare_ul_ofdma(req, peers))?;
+        let ticket = frame.ticket();
+        let mut pending = vdev_packet(frame, 99)?;
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut ring = check(ce_owner::Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend.clone(),
+            &mut slots,
+        ))))?;
+        assert_eq!(
+            transport.prepare_monitor(capture).err(),
+            Some(transport::Error::UlOfdma(Error::Admission))
+        );
+        check(ring.submit_ul_ofdma(
+            HTC_PIPE,
+            &mut transport,
+            &mut pending,
+            peers,
+            req,
+            &mut || stamp(100),
+        ))?;
+        backend.remote(4);
+        check(ring.refresh(HTC_PIPE))?;
+        assert_eq!(
+            check(ring.complete(HTC_PIPE))?
+                .ok_or("command owner")?
+                .into_owner(),
+            99
+        );
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Active);
+        assert_eq!(
+            transport.prepare_monitor(capture).err(),
+            Some(transport::Error::UlOfdma(Error::Admission))
+        );
+        let _host = check(transport.revoke_regulatory(None))?;
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Drain);
+        assert!(transport.ul_ofdma_ticket().is_none());
+        assert_eq!(
+            receive_notice(&mut transport, peers, 101, rx(endpoint, vif)?)?,
+            Event::UlOfdmaRejected {
+                reason: transport::Error::UlOfdma(Error::Identity),
+                poll_tx_pipe: 3,
+            }
+        );
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Drain);
+        // Model the original physical producer and ingress fence.
+        check(transport.retire_ul_ofdma_fenced(ticket))?;
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Retired);
+        Ok(())
+    })
+}

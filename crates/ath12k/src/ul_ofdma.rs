@@ -770,6 +770,21 @@ impl Transaction {
         self.phase
     }
 
+    /// Revoke a published manual trigger while preserving its producer
+    /// ownership. An unpublished DMA reservation remains Armed so its
+    /// original CE owner can cancel it and return its credits.
+    pub(crate) const fn revoke_published(&mut self) {
+        if matches!(self.phase, Phase::Active | Phase::FeedbackEnded) {
+            self.phase = Phase::Drain;
+        }
+    }
+
+    /// The original firmware producer or unpublished reservation is still
+    /// owned. Other radio-wide producers cannot replace it before retirement.
+    pub(crate) const fn owns_radio(&self) -> bool {
+        !matches!(self.phase, Phase::Retired)
+    }
+
     fn ingress(
         &mut self,
         ingress: Ingress,
@@ -784,7 +799,8 @@ impl Transaction {
             return Err(Error::Identity);
         }
         for member in self.members.iter().flatten() {
-            if live(registry, member.peer)? != member.revision {
+            if live(registry, member.peer) != Ok(member.revision) {
+                self.revoke_published();
                 return Err(Error::Identity);
             }
         }

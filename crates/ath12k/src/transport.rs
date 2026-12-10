@@ -1476,6 +1476,9 @@ impl Transport {
             return Err(regulatory::Error::NotProgrammed.into());
         }
         if let dp_lmac::MonitorMode::Capture(target) = mode {
+            if self.ul_ofdma.owns_radio() {
+                return Err(Error::UlOfdma(ul_ofdma::Error::Admission));
+            }
             let ready = self.runtime_radio()?;
             if target.radio != ready.radio() {
                 return Err(Error::WrongRadioPlan);
@@ -1543,6 +1546,7 @@ impl Transport {
     fn regulatory_idle(&self) -> Result<RadioReady, Error> {
         let ready = self.runtime_radio()?;
         if !self.vdevs.regulatory_idle()
+            || self.ul_ofdma.owns_radio()
             || self.scan_pending.is_some()
             || self.scan_state().is_some()
             || self.key_peer.is_some()
@@ -1574,6 +1578,7 @@ impl Transport {
         };
         self.regulatory.revoke_host(host);
         self.invalidate_capture();
+        self.ul_ofdma.revoke_published();
         Ok(host)
     }
 
@@ -1774,6 +1779,9 @@ impl Transport {
     }
 
     fn check_scan_vif(&self, target: VifTarget) -> Result<(), Error> {
+        if self.ul_ofdma.owns_radio() {
+            return Err(Error::UlOfdma(ul_ofdma::Error::Admission));
+        }
         let ready = self.runtime_radio()?;
         if target.radio != ready.radio() {
             return Err(scan::Error::WrongRadio.into());
@@ -2085,6 +2093,7 @@ impl Transport {
             .ok_or(Error::SerialExhausted)?;
         let prepared = self.vdevs.prepare(command, &mut scratch[..length])?;
         self.vdev_revision = revision;
+        self.ul_ofdma.revoke_published();
         let mut reservation = match self.reserve(endpoint, prepared.bytes) {
             Ok(reservation) => reservation,
             Err(error) => {
@@ -2306,13 +2315,22 @@ impl Transport {
             return Err(Error::UlOfdma(ul_ofdma::Error::Wire));
         };
         let route = self.ul_ofdma.route_for(ticket).map_err(Error::UlOfdma)?;
+        // A foreign endpoint is just a rejected report, not evidence that
+        // the original radio's authorization was revoked.
+        if self
+            .binding(endpoint)
+            .is_none_or(|binding| binding.service != service)
+            || self
+                .radio_ready()
+                .is_none_or(|ready| ready.plan().endpoint() != endpoint)
+        {
+            return Err(Error::UlOfdma(ul_ofdma::Error::Identity));
+        }
         if self.ul_ofdma_route(route) != Ok(endpoint)
             || self.ul_vdev_revision != self.vdev_revision
             || self.ul_program != self.regulatory.programmed_ticket()
-            || self
-                .binding(endpoint)
-                .is_none_or(|binding| binding.service != service)
         {
+            self.ul_ofdma.revoke_published();
             return Err(Error::UlOfdma(ul_ofdma::Error::Identity));
         }
         let message =
