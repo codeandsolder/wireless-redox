@@ -1,0 +1,89 @@
+--- a/kernel/adapter/mt7925_interface.rs
++++ b/kernel/adapter/mt7925_interface.rs
+@@ -530,6 +530,9 @@
+         if let Err(error) = original.firmware.attach(request.id) {
+             return Err(InstallFailure::Retained(error, Some(original)));
+         }
++        if let Err(error) = twt_scheduler_probe(&original) {
++            return Err(InstallFailure::Retained(error, Some(original)));
++        }
+         Ok(original)
+     }
+ 
+@@ -598,3 +601,76 @@
+         self.firmware.release_device(retired)
+     }
+ }
++
++// Diagnostic-only disconnected-BSS probe. The actual firmware images
++// remain held by the native boot owner; no agreement or RF is programmed.
++#[inline(never)]
++fn twt_scheduler_probe<P: Frontend>(interface: &NativeInterface<P>) -> Result {
++    use wireless_mt7925::{
++        board_policy::Digests,
++        station::Kind,
++        twt_dialog::{TsfBinding, diagnostic::{Layout, Observation, scheduler::TimerPresence}},
++    };
++
++    // Same exact exported SHA-256 ABI as the original board qualification.
++    unsafe extern "C" {
++        fn sha256(data: *const u8, len: usize, out: *mut u8);
++    }
++    fn digest(bytes: &[u8]) -> [u8; 32] {
++        let mut result = [0; 32];
++        // SAFETY: both slices remain live for the synchronous call.
++        unsafe { sha256(bytes.as_ptr(), bytes.len(), result.as_mut_ptr()) };
++        result
++    }
++
++    let port = &interface.firmware.port;
++    let station = interface.firmware.station().ok_or(ENODEV)?;
++    let (binding, layout, bss) = port.with_live(|live| {
++        let (_, images) = live.context.firmware_inputs()?;
++        let (patch, ram) = images.bytes();
++        let layout = Layout::qualify(station.epoch, Digests {
++            ram: digest(ram),
++            patch: digest(patch),
++        }).ok_or(ENODEV)?;
++        let (binding, bss) = live.stations.encode(|registry| {
++            let binding = TsfBinding::new(registry, station).map_err(|_| EINVAL)?;
++            let record = registry.record(station).map_err(|_| EINVAL)?;
++            let Kind::Interface { bss } = record.kind else { return Err(EINVAL); };
++            Ok::<_, Error>((binding, bss))
++        })?;
++        Ok::<_, Error>((binding, layout, bss))
++    })??;
++    for index in 0..wireless_mt7925::twt_dialog::TABLE_COUNT {
++        let observation = crate::mt7925_production::twt_dialog::read_scheduler(
++            port, binding, layout, index,
++        ).map_err(|error| {
++            pr_err!("wireless-redox TWT_SCHEDULER_PROBE_ERROR index={} {:?}\n", index, error);
++            EIO
++        })?;
++        let Observation::Sample(sample) = observation else {
++            pr_err!("wireless-redox TWT_SCHEDULER_PROBE_INVALID index={} {:?}\n", index, observation);
++            return Err(EIO);
++        };
++        for (pass, snapshot) in sample.snapshots().iter().enumerate() {
++            let row = snapshot.row();
++            let context = snapshot.context().ok_or(EIO)?;
++            let (context_id, allocated, references) = context.allocated();
++            let heaps = snapshot.heaps();
++            pr_info!(
++                "wireless-redox TWT_SCHEDULER_PROBE index={} pass={} wcid={} generation={} bss={} row={:?} context={}/{}/{} pointer={:#x} heap_counts={:?} timer={:?}\n",
++                index, pass, station.wlan, station.epoch.generation.get(), bss,
++                row.bytes(), context_id, allocated, references, context.row_pointer(),
++                [heaps[0].before, heaps[0].after, heaps[1].before, heaps[1].after],
++                snapshot.timer(),
++            );
++            if row.valid() != 0 || row.index() != index || allocated != 0
++                || references != 0 || context.row_pointer() != 0
++                || heaps.iter().any(|heap| heap.before != 0 || heap.after != 0)
++                || snapshot.timer() != TimerPresence::Absent
++            {
++                return Err(EIO);
++            }
++        }
++    }
++    Ok(())
++}
