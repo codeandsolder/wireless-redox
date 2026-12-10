@@ -2147,3 +2147,9 @@ not provide the required pre/post coherence. Current two bracketed
 stock captures still provide six coherent unflagged latches and
 no flagged stock condition. A new privileged stock run is required
 to extend that comparison; no fitted correction or calibrated range.
+
+Prepared x86 6.18.64 core object recompiled after d26f3a01:
+696 measured functions, largest frame 1640 bytes; largest FTM
+frame 792 bytes, ReportTransaction::new 456 bytes. All below the
+2048-byte gate. No new physical module or generic-backend stack
+qualification implied. Managed sccache and pinned toolchain used.
