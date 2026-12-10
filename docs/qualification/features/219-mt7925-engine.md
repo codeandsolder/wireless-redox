@@ -2196,3 +2196,42 @@ monitor and diagnostic module removed. Both radio leases released.
 
 Expanded stock freshness regression passed; strict engine-test Clippy,
 formatting and diff checks passed using managed sccache.
+
+### Channel-1 and maximum-spacing channel-6 stock controls — 2026-12-10
+
+Recovered all 35 prior checkpoints after claim expiry into
+wr-ftm-20261210-1744 (same base 45e2c335; restored tree f8b652a6).
+Two independent stock MCU controls used the existing exact diagnostic,
+atomic Wyse/Asus lease and authorized cold-storage root SSH.
+
+- ap-test-8sgSuF, channel 1, 31 requested, delta 50: 640 snapshots,
+  two bracketed PHY latches (coarse 667704 and 15409398), both bits
+  24/25 clear. BPF emitted 22 records with four invalid records;
+  the entire run is excluded from timestamp-pair qualification.
+  Snapshot SHA256 e901bf85d5d551f47c952ee24e33b9dfa21c92025edb9f2b38c70bf7cab30616;
+  condition SHA256 d47b4508bf7c6075b4518e4974e440d81d18a0e511bcc179e4b8fbf1121ce06c;
+  RXD SHA256 1415f92826537825e11335360f8c38de24a4da66e4bf55fd9fb5521773043982.
+- ap-test-R1kEL2, channel 6, 31 requested, delta 255: six frames
+  captured without BPF errors, three coherent unflagged PHY latches,
+  three exactly reconstructible bracketed workspace pairs. Rows
+  28/54/82, selectors 12/19/30, dialogs 11/13/15, residuals
+  1760367/1760740/1760535 ps respectively. Span 373 ps, observed
+  frame-to-ready 40.018615/40.512467/41.276154 ms. Row 82's later
+  PHY coarse no longer matches the original workspace; do not infer
+  its condition from that later read. Retained condition is zero.
+  Snapshot SHA256 28c2903f66a76251cd40691911381c31cec3b678643b661bee14e95360990064;
+  condition SHA256 597e2ce0e25cebf4020e7a2d331eb1040bc2cf4613300d8e3d10854b08c16ad8;
+  RXD SHA256 3c111d8e88031a40b65fd0d3a24f3d7ec0b2f3c8a5be67eb0090975ecc220c5b;
+  qualification JSON SHA256 a0681b0396cf2388e410acc2d677847f0ed20e79c99536078c46ae0cd3e59dcb.
+
+Four clean bracketed stock runs now have 12 coherent unflagged
+latches and nine reconstructible workspace/feedback pairs. The
+invalid-RXD run adds two coherent unflagged PHY-only latches, not
+qualified pairs. No flagged stock event; sample count and collection
+bias do not establish that flag assertion is exclusive to host routing.
+Independent residual-class analysis in Notion 432f74be902081899ed5dd73764e2d96
+finds median within-burst flagged excess 425830 ps (seven samples).
+Do not treat this as calibrated correction. Stock regression fixture
+now 8777 bytes, SHA256 1ce7bab546165f6ee24cf539b52880d6e22c260a8a2890dd2dcdc3fd3bc973bb.
+Expanded focused test and strict Clippy passed, format/diff clean.
+Both radios and original connections restored; both leases released.
