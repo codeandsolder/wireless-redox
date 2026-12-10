@@ -146,7 +146,7 @@ impl Counters {
 
     /// The reference driver's retry-code sum, not a calibrated retry count.
     /// Returns None on overflow rather than inventing a usable total.
-    #[must_use]
+    #[must_use = "Preserve unknown overflow rather than treating it as a valid retry sum"]
     pub fn reference_retry_sum(&self) -> Option<u64> {
         if self.saturated {
             return None;
@@ -161,7 +161,7 @@ impl Counters {
 
     /// The reference driver's count of nonzero aggregate status headers.
     /// Not a count of individual failed packets.
-    #[must_use]
+    #[must_use = "Preserve unknown overflow rather than treating it as a valid failure sum"]
     pub fn reference_failure_sum(&self) -> Option<u64> {
         if self.saturated {
             return None;
@@ -189,7 +189,7 @@ pub struct PairGroup {
 
 impl PairGroup {
     /// Start a new wire pair section (None for the unpaired prefix).
-    #[must_use]
+    #[must_use = "Retain the original pair section while observing token releases"]
     pub fn new(wlan: Option<u16>) -> Self {
         Self {
             wlan,
@@ -231,7 +231,7 @@ impl PairGroup {
     }
 
     /// Original station identity, only for an unambiguous complete section.
-    #[must_use]
+    #[must_use = "Only attribute complete unambiguous sections to their original station"]
     pub const fn station(&self) -> Option<Station> {
         if self.ambiguous || self.counts.tokens == 0 || self.counts.saturated {
             None
@@ -241,7 +241,7 @@ impl PairGroup {
     }
 
     /// Raw statistics even if attribution was not possible.
-    #[must_use]
+    #[must_use = "Retain raw aggregate evidence independently of attribution"]
     pub const fn counters(&self) -> &Counters {
         &self.counts
     }

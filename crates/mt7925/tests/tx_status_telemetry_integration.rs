@@ -394,22 +394,9 @@ fn physical_format_selector_is_not_an_aggregate_counter_contract() -> Result<(),
         let report = status.telemetry().ok_or("unsupported physical format")?;
         if status.format == 1 {
             assert_eq!(index, 1);
-            let [_, _, _, _, _, five, six, seven, ..] = status.raw;
-            assert_eq!(report.body(), Body::FormatOne([five, six, seven]));
-            assert_eq!(status.acknowledged(), None);
-            assert_eq!(report.packet_clock_relation(), None);
-            // The putative aggregate counts would have more failures
-            // than TXs; this is not a measured failure or byte count.
-            if six >> 24 > five >> 24 {
-                inconsistent_counts += 1;
-            }
-            // Packet-like layout is a diagnostic observation only.
-            assert_eq!(five >> 30, 3);
-            *packet_like_counts
-                .get_mut(((five >> 25) & 31) as usize)
-                .ok_or("count")? += 1;
-            assert_eq!(seven >> 16, 0xffff);
-            replay_format_one_owner(status)?;
+            let (inconsistent, count) = verify_format_one_record(status)?;
+            inconsistent_counts += usize::from(inconsistent);
+            *packet_like_counts.get_mut(count).ok_or("count")? += 1;
         } else {
             assert!(matches!(report.body(), Body::Packet(_)));
             if matches!(*phase, "small" | "large") {
@@ -429,6 +416,22 @@ fn physical_format_selector_is_not_an_aggregate_counter_contract() -> Result<(),
         large_format_one,
     );
     verify_aba_clock_offsets(&clock_offsets)
+}
+
+fn verify_format_one_record(status: Status) -> Result<(bool, usize), String> {
+    let report = status.telemetry().ok_or("unsupported physical format")?;
+    let [_, _, _, _, _, five, six, seven, ..] = status.raw;
+    assert_eq!(report.body(), Body::FormatOne([five, six, seven]));
+    assert_eq!(status.acknowledged(), None);
+    assert_eq!(report.packet_clock_relation(), None);
+    // The putative aggregate counts would have more failures than TXs;
+    // this is not a measured failure or byte count.
+    let inconsistent = six >> 24 > five >> 24;
+    // Packet-like layout is a diagnostic observation only.
+    assert_eq!(five >> 30, 3);
+    assert_eq!(seven >> 16, 0xffff);
+    replay_format_one_owner(status)?;
+    Ok((inconsistent, ((five >> 25) & 31) as usize))
 }
 
 fn verify_aba_formats(

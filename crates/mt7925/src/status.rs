@@ -58,7 +58,7 @@ impl Ticket {
     }
 
     /// Body format requested by the original descriptor.
-    #[must_use]
+    #[must_use = "Qualify the received status against the original requested format"]
     pub const fn format(self) -> ReportFormat {
         self.format
     }
@@ -167,7 +167,7 @@ impl Receipt {
     /// Reports from different stations at the same tick have no common
     /// sequence. Clock regression, replay and foreign epochs cannot replace
     /// retained evidence.
-    #[must_use]
+    #[must_use = "Reject stale or replayed telemetry before replacing retained evidence"]
     pub fn report_newer_than(&self, previous: &Self) -> bool {
         let (Outcome::Reported { timing: now, .. }, Outcome::Reported { timing: before, .. }) =
             (self.outcome, previous.outcome)
@@ -421,7 +421,7 @@ impl<S: Storage> Pool<S> {
 
     /// Raw aggregate evidence attached to this exact station lifetime.
     /// These counters cover only qualified TX-free sections, not all TX.
-    #[must_use]
+    #[must_use = "Keep aggregate TX-free evidence separate from complete traffic counters"]
     pub const fn txfree_counters(&self) -> &Counters {
         &self.txfree
     }

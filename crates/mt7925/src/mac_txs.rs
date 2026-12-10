@@ -87,7 +87,7 @@ pub enum ReportFormat {
 
 impl ReportFormat {
     /// Decode the two supported wire format codes.
-    #[must_use]
+    #[must_use = "Reject unknown wire formats rather than interpreting their fields"]
     pub const fn decode(code: u8) -> Option<Self> {
         match code {
             0 => Some(Self::Packet),
@@ -97,7 +97,7 @@ impl ReportFormat {
     }
 
     /// The original Connac3 TXD5 format-selector bit.
-    #[must_use]
+    #[must_use = "Encode the original requested TX status format in TXD5"]
     pub const fn descriptor_bit(self) -> u32 {
         (self as u32) << 8
     }
