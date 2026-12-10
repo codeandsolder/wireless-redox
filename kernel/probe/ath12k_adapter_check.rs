@@ -1155,3 +1155,49 @@ mod recovery_mailbox_check {
     #[used]
     static ACK: fn(&mut Armed, Acknowledgement) -> Result = Armed::acknowledge;
 }
+
+// Retain the actual REO recovery pair and upper owner code in the ARM64
+// qualification object. The diagnostic module does not execute these paths.
+mod reo_recovery_check {
+    use super::{
+        ce,
+        completions::{Command, Status},
+        data_peer,
+    };
+    use kernel::prelude::*;
+    use wireless_ath12k::{htt::umac_recovery::StagePermit, srng_hw::restore};
+
+    #[used]
+    static DISABLE: fn(
+        &mut Command,
+        &mut Status,
+        &StagePermit,
+        &ce::Mapping,
+    ) -> core::result::Result<u64, restore::Error<Error>> = Command::disable_for_recovery;
+    #[used]
+    static RESTORE: fn(
+        &mut Command,
+        &mut Status,
+        &StagePermit,
+        u64,
+        &ce::Mapping,
+    ) -> core::result::Result<restore::Progress, restore::Error<Error>> =
+        Command::restore_for_recovery;
+    #[used]
+    static RECONCILE: fn(&mut Command, &mut data_peer::Owner, &StagePermit) -> Result<bool> =
+        reconcile;
+    #[used]
+    static RESUME: fn(&mut Command, &StagePermit) -> Result = Command::resume_after_recovery;
+
+    fn reconcile(
+        command: &mut Command,
+        peer: &mut data_peer::Owner,
+        permit: &StagePermit,
+    ) -> Result<bool> {
+        if let Some(receipt) = command.next_recovery_abort(permit)? {
+            peer.reo_recovery_abort(permit, &receipt)?;
+            command.acknowledge_recovery_abort(permit, &receipt)?;
+        }
+        command.recovery_reconciled(permit)
+    }
+}

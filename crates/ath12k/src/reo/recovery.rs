@@ -26,7 +26,7 @@ pub(super) struct Epoch {
 }
 
 impl Epoch {
-    fn new(permit: &StagePermit) -> Self {
+    const fn new(permit: &StagePermit) -> Self {
         Self {
             setup: permit.setup(),
             peer: permit.peer(),
@@ -223,6 +223,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
 }
 
 /// Exact retained original ticket from a reconstructed command/status pair.
+///
 /// Its private identity prevents a fabricated drain receipt from changing
 /// the state of a queue while an old status can still arrive.
 #[derive(Debug)]

@@ -793,13 +793,19 @@ fn reo_model(
 ) -> Result<(ReoCommand, ReoStatus, Rc<Cell<u32>>), String> {
     use wireless_ath12k::{dp_hw::Role, dp_poll, reo, reo_wire, ring_io, srng};
     let params = plan(Direction::Source)?.parameters();
-    let command_geometry = check(Geometry::new(8, reo_wire::COMMAND_BYTES as u32))?;
+    let command_geometry = check(Geometry::new(
+        8,
+        u32::try_from(reo_wire::COMMAND_BYTES).map_err(|e| e.to_string())?,
+    ))?;
     let command_plan = check(Plan::new(Parameters {
         geometry: command_geometry,
         ring_id: 20,
         ..params
     }))?;
-    let status_geometry = check(Geometry::new(8, reo_wire::STATUS_BYTES as u32))?;
+    let status_geometry = check(Geometry::new(
+        8,
+        u32::try_from(reo_wire::STATUS_BYTES).map_err(|e| e.to_string())?,
+    ))?;
     let status_plan = check(Plan::new(Parameters {
         geometry: status_geometry,
         direction: Direction::Destination,
@@ -857,7 +863,7 @@ fn reo_queue(serial: u64) -> Result<wireless_ath12k::reo::Queue<()>, String> {
 #[test]
 fn reo_recovery_preserves_original_tickets_until_both_rings_and_upper_owner_reconcile()
 -> Result<(), String> {
-    use wireless_ath12k::reo::{self, Kind, Replay, State};
+    use wireless_ath12k::reo::{self, Kind, Replay};
     let clock = Rc::new(Cell::new(0));
     let (mut command, mut status, _) = reo_model(&clock, false)?;
     let mut deleting = reo_queue(1)?;
@@ -918,25 +924,14 @@ fn reo_recovery_preserves_original_tickets_until_both_rings_and_upper_owner_reco
                     Progress::Restored
                 );
                 assert!(!check(command.recovery_reconciled(permit))?);
-                let first = check(command.next_recovery_abort(permit))?.ok_or("missing delete")?;
-                assert_eq!(first.aborted().owner, deletion);
-                assert!(first.aborted().published);
-                assert!(command.published_owner(&deletion));
-                assert!(replay.abort_for_recovery(permit, &first, 4).is_err());
-                check(deleting.abort_for_recovery(permit, &first, 4))?;
-                assert_eq!(
-                    deleting.state(),
-                    State::DeletePending { not_before_ms: 104 }
-                );
-                assert!(command.published_owner(&deletion));
-                check(command.acknowledge_recovery_abort(permit, &first))?;
-                assert!(command.acknowledge_recovery_abort(permit, &first).is_err());
-                let second = check(command.next_recovery_abort(permit))?.ok_or("missing replay")?;
-                assert_eq!(second.aborted().owner, replay_ticket);
-                assert!(!second.aborted().published);
-                check(replay.abort_for_recovery(permit, &second, 4))?;
-                assert_eq!(replay.state(), State::ReplayFaulted);
-                check(command.acknowledge_recovery_abort(permit, &second))?;
+                reconcile_original_tickets(
+                    &mut command,
+                    permit,
+                    &mut deleting,
+                    &mut replay,
+                    deletion,
+                    replay_ticket,
+                )?;
                 assert!(check(command.recovery_reconciled(permit))?);
                 assert_eq!(
                     check(command.restore_for_recovery(&mut status, permit, group_ready, &()))?,
@@ -1011,4 +1006,126 @@ fn partial_reo_ring_reconstruction_never_cancels_pending_owner() -> Result<(), S
     });
     assert!(result.is_err());
     Ok(())
+}
+
+fn reconcile_original_tickets(
+    command: &mut ReoCommand,
+    permit: &StagePermit,
+    deleting: &mut wireless_ath12k::reo::Queue<()>,
+    replay: &mut wireless_ath12k::reo::Queue<()>,
+    deletion: wireless_ath12k::reo::Ticket,
+    replay_ticket: wireless_ath12k::reo::Ticket,
+) -> Result<(), String> {
+    let first = check(command.next_recovery_abort(permit))?.ok_or("missing delete")?;
+    assert_eq!(first.aborted().owner, deletion);
+    assert!(first.aborted().published);
+    assert!(command.published_owner(&deletion));
+    assert!(replay.abort_for_recovery(permit, &first, 4).is_err());
+    check(deleting.abort_for_recovery(permit, &first, 4))?;
+    assert_eq!(
+        deleting.state(),
+        wireless_ath12k::reo::State::DeletePending { not_before_ms: 104 }
+    );
+    assert!(command.published_owner(&deletion));
+    check(command.acknowledge_recovery_abort(permit, &first))?;
+    assert!(command.acknowledge_recovery_abort(permit, &first).is_err());
+    let second = check(command.next_recovery_abort(permit))?.ok_or("missing replay")?;
+    assert_eq!(second.aborted().owner, replay_ticket);
+    assert!(!second.aborted().published);
+    check(replay.abort_for_recovery(permit, &second, 4))?;
+    assert_eq!(replay.state(), wireless_ath12k::reo::State::ReplayFaulted);
+    check(command.acknowledge_recovery_abort(permit, &second))?;
+    Ok(())
+}
+
+fn test_ba_agreement() -> Result<wireless_mac80211::rx_ba::Agreement, String> {
+    use wireless_ieee80211::{
+        block_ack::{AddRequest, Encoding, Parameters},
+        sequence::SequenceControl,
+    };
+    use wireless_mac80211::rx_ba::{self, AggregationMode, Capabilities, Decision};
+    let request = AddRequest {
+        encoding: Encoding::Normal,
+        dialog_token: 7,
+        parameters: Parameters::from_wire((256u16 << 6 | 3 << 2 | 3).to_le_bytes()),
+        timeout_tu: 200,
+        start: SequenceControl::from_wire((0xabc_u16 << 4).to_le_bytes()),
+        elements: &[],
+    };
+    let Decision::Install(agreement) = rx_ba::negotiate(
+        request,
+        Capabilities {
+            mode: Some(AggregationMode::He),
+            max_window: NonZeroU16::new(256).ok_or("window")?,
+            admit: true,
+            delayed_policy: false,
+            encoding: Encoding::Normal,
+            receive_amsdu: true,
+        },
+        None,
+    )
+    .map_err(|_| "negotiation")?
+    else {
+        return Err("agreement not installed".into());
+    };
+    Ok(agreement)
+}
+
+#[test]
+fn drained_ba_statistics_is_not_a_successful_sample() -> Result<(), String> {
+    use wireless_ath12k::reo::{self, Kind, Outcome};
+    let clock = Rc::new(Cell::new(0));
+    let (mut command, mut status, remote) = reo_model(&clock, false)?;
+    let mut queue = reo_queue(1)?;
+    let agreement = test_ba_agreement()?;
+    check(
+        command.stage_block_ack(&mut queue, Some(agreement), 0, |io, slot, bytes| {
+            io.write(slot, 0, bytes)
+        }),
+    )?;
+    assert_eq!(command.publish(), 1);
+    remote.set(12);
+    assert_eq!(check(command.refresh())?, 1);
+    let status_update = check(reo::Status::parse(
+        Kind::UpdateQueue.status_tag(),
+        &[1, 0, 0, 0, 0, 0, 0, 0],
+    ))?;
+    check(queue.apply_completion(&check(command.complete(A, status_update))?, 1))?;
+    let old_agreement = queue.acknowledged_agreement();
+    assert!(old_agreement.is_some());
+    let ticket = check(
+        command.stage_statistics(&mut queue, 2_000_000, |io, slot, bytes| {
+            io.write(slot, 0, bytes)
+        }),
+    )?;
+    assert_eq!(command.publish(), 1);
+    run_recoveries(&clock, 1, |permit| {
+        if permit.setup().boot() != A {
+            return Ok(true);
+        }
+        match permit.stage() {
+            Stage::PreReset => {}
+            Stage::PostResetStart => {
+                let ready = check(command.disable_for_recovery(&mut status, permit, &()))?;
+                clock.set(ready);
+                assert_eq!(
+                    check(command.restore_for_recovery(&mut status, permit, ready, &()))?,
+                    Progress::Restored
+                );
+                let receipt =
+                    check(command.next_recovery_abort(permit))?.ok_or("missing sample")?;
+                assert_eq!(receipt.aborted().owner, ticket);
+                check(queue.abort_for_recovery(permit, &receipt, 4))?;
+                assert_eq!(
+                    check(queue.finish_statistics(ticket))?,
+                    Some(Err(Outcome::Drained))
+                );
+                assert_eq!(queue.acknowledged_agreement(), old_agreement);
+                check(command.acknowledge_recovery_abort(permit, &receipt))?;
+                assert!(check(command.recovery_reconciled(permit))?);
+            }
+            Stage::PostResetComplete => check(command.resume_after_recovery(permit))?,
+        }
+        Ok(true)
+    })
 }

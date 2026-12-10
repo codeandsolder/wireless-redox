@@ -168,6 +168,22 @@ impl Owner {
             .map_err(|_| EINVAL)
     }
 
+    pub(super) fn ba_recovery_abort(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        receipt: &reo::RecoveryAbort<Ticket>,
+    ) -> Result {
+        let pending = self.ba.as_ref().ok_or(ENODEV)?;
+        if pending.ticket != receipt.aborted().owner {
+            return Err(EINVAL);
+        }
+        self.queues
+            .as_deref_mut()
+            .ok_or(ENODEV)?
+            .abort_for_recovery(permit, receipt, now_ms())
+            .map_err(|_| EINVAL)
+    }
+
     /// Observe actual MPDU/BAR counters without closing receive admission.
     /// The original pending slot prevents key changes and retirement until
     /// the exact status is joined, just like BA configuration.

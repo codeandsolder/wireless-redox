@@ -526,16 +526,10 @@ impl Command {
         if !proof.contains(self.boot) {
             return Err(EINVAL);
         }
-        let Some(ring) = self.ring.take() else {
+        if self.ring.is_none() {
             return Ok(());
-        };
-        let io = match ring.drain_quiesced(proof, retire) {
-            Ok(io) => io,
-            Err(ring) => {
-                self.ring = Some(ring);
-                return Err(EINVAL);
-            }
-        };
+        }
+        let io = CommandRing::drain_quiesced(&mut self.ring, proof, retire).map_err(cache_error)?;
         let (words, _) = io.into_parts();
         self.retired = Some(words.into_storage());
         Ok(())

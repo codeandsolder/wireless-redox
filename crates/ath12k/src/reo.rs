@@ -577,17 +577,18 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
     /// completion; the owning operation must recover as unknown.
     ///
     /// # Errors
-    /// Returns the original ring if the proof does not cover this boot.
-    /// On success the actual DMA backend is returned for resource release.
+    /// A foreign fence leaves the original owner in its slot. Success
+    /// returns the actual DMA backend for resource release.
     pub fn drain_quiesced(
-        mut self,
+        input: &mut Option<Self>,
         proof: &crate::platform_lifecycle::Quiesced,
         mut retire: impl FnMut(Aborted<T>),
-    ) -> Result<B, Self> {
-        if !proof.contains(self.boot) {
-            return Err(self);
+    ) -> Result<B, Error> {
+        let ring = input.as_mut().ok_or(Error::WrongState)?;
+        if !proof.contains(ring.boot) {
+            return Err(Error::WrongBoot);
         }
-        for entry in self.pending.as_mut().iter_mut().filter_map(Option::take) {
+        for entry in ring.pending.as_mut().iter_mut().filter_map(Option::take) {
             let published = entry.owner.published();
             retire(Aborted {
                 kind: entry.kind,
@@ -596,7 +597,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
                 owner: entry.owner.into_owner(),
             });
         }
-        Ok(self.source.into_io())
+        Ok(input.take().ok_or(Error::WrongState)?.source.into_io())
     }
 
     /// Inspect pending ages without disturbing ownership. The caller
