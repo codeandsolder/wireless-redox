@@ -141,20 +141,77 @@ fn raw_framing_preserves_unknown_and_undersized_records_for_qualification() -> T
     Ok(())
 }
 
-#[test]
-fn original_common_anchors_current_peer_mapping_without_attributing_replicated_ack() -> Test {
+fn install_peer(
+    peers: &mut wireless_ath12k::peer::Registry<'_>,
+    device: u8,
+    route: wireless_ath12k::ppdu_telemetry::local::Route,
+) -> Result<wireless_ath12k::peer::LinkId, Box<dyn std::error::Error>> {
     use core::num::NonZeroU64;
     use wireless_ath12k::{
         htt::PeerMap,
-        peer::{self, Generations, LinkSlot, LinkSpec, Mode, Registry, StationSlot},
-        ppdu_telemetry::{
-            PeerTid, Report,
-            local::{Error, LocalReport, Route},
-        },
-        transport::{BootIdentity, Radio, VifTarget},
+        peer::{LinkSpec, Mode},
+        transport::VifTarget,
         wmi_peer::Kind,
     };
+    let address = [2, 0, 0, 0, 0, device + 1];
+    let station = peers
+        .create_station(address, Mode::Single)
+        .map_err(|e| format!("{e:?}"))?;
+    let spec = LinkSpec {
+        device,
+        pdev: route.local_pdev,
+        hardware_link: route.hardware_link,
+        logical_link: 0,
+        ieee_link: 0,
+        vif: VifTarget {
+            radio: route.radio,
+            vdev: 0,
+            incarnation: NonZeroU64::MIN,
+        },
+        address,
+    };
+    let link = peers
+        .create_link(station, spec)
+        .map_err(|e| format!("{e:?}"))?;
+    let ticket = peers
+        .prepare_create(link, Kind::Default, &mut [0; 36])
+        .map_err(|e| format!("{e:?}"))?
+        .ticket();
+    peers
+        .publication(ticket)
+        .map_err(|e| format!("{e:?}"))?
+        .commit();
+    peers
+        .map_link(
+            device,
+            route.radio.boot,
+            PeerMap {
+                vdev: 0,
+                address,
+                peer: 5,
+                hardware: None,
+            },
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    peers.activate(link).map_err(|e| format!("{e:?}"))?;
+    Ok(link)
+}
 
+fn with_live_members(
+    test: impl FnOnce(
+        &mut wireless_ath12k::peer::Registry<'_>,
+        [(
+            wireless_ath12k::ppdu_telemetry::local::Route,
+            wireless_ath12k::peer::LinkId,
+        ); 2],
+    ) -> Test,
+) -> Test {
+    use core::num::NonZeroU64;
+    use wireless_ath12k::{
+        peer::{self, Generations, LinkSlot, Registry, StationSlot},
+        ppdu_telemetry::local::Route,
+        transport::{BootIdentity, Radio},
+    };
     let first = BootIdentity {
         device: NonZeroU64::MIN,
         generation: NonZeroU64::MIN,
@@ -199,118 +256,87 @@ fn original_common_anchors_current_peer_mapping_without_attributing_replicated_a
         hardware_link: 1,
         ..route
     };
-    let mut identities = Vec::new();
-    for (device, route) in [(0, route), (1, other)] {
-        let address = [2, 0, 0, 0, 0, device + 1];
-        let station = peers
-            .create_station(address, Mode::Single)
-            .map_err(|e| format!("{e:?}"))?;
-        let spec = LinkSpec {
-            device,
-            pdev: route.local_pdev,
-            hardware_link: route.hardware_link,
-            logical_link: 0,
-            ieee_link: 0,
-            vif: VifTarget {
-                radio: route.radio,
-                vdev: 0,
-                incarnation: NonZeroU64::MIN,
-            },
-            address,
-        };
-        let link = peers
-            .create_link(station, spec)
-            .map_err(|e| format!("{e:?}"))?;
-        let ticket = peers
-            .prepare_create(link, Kind::Default, &mut [0; 36])
+    let a = install_peer(&mut peers, 0, route)?;
+    let b = install_peer(&mut peers, 1, other)?;
+    test(&mut peers, [(route, a), (other, b)])
+}
+
+#[test]
+fn original_common_anchors_current_peer_mapping_without_attributing_replicated_ack() -> Test {
+    use wireless_ath12k::{
+        peer,
+        ppdu_telemetry::{
+            PeerTid, Report,
+            local::{Error, LocalReport, Route},
+        },
+    };
+    with_live_members(|peers, [(route, first), (other, _)]| {
+        let raw = include_bytes!("fixtures/wbe-ppdu-ipq5332-mlo-data.bin");
+        let report = Report::parse(Profile::Wave7Wbe, raw).map_err(|e| format!("{e:?}"))?;
+        let local = LocalReport::new(route, report)
             .map_err(|e| format!("{e:?}"))?
-            .ticket();
-        peers
-            .publication(ticket)
+            .ok_or("common")?;
+        let wire = PeerTid { peer: 5, tid: 0 };
+        let observation = local
+            .resolve(peers, wire)
             .map_err(|e| format!("{e:?}"))?
-            .commit();
-        peers
-            .map_link(
-                device,
-                route.radio.boot,
-                PeerMap {
-                    vdev: 0,
-                    address,
-                    peer: 5,
-                    hardware: None,
-                },
-            )
-            .map_err(|e| format!("{e:?}"))?;
-        peers.activate(link).map_err(|e| format!("{e:?}"))?;
-        identities.push(link);
-    }
-    let raw = include_bytes!("fixtures/wbe-ppdu-ipq5332-mlo-data.bin");
-    let report = Report::parse(Profile::Wave7Wbe, raw).map_err(|e| format!("{e:?}"))?;
-    let local = LocalReport::new(route, report)
-        .map_err(|e| format!("{e:?}"))?
-        .ok_or("common")?;
-    let wire = PeerTid { peer: 5, tid: 0 };
-    let observation = local
-        .resolve(&peers, wire)
-        .map_err(|e| format!("{e:?}"))?
-        .ok_or("user")?;
-    assert_eq!(observation.mapping.link, identities[0]);
-    assert_eq!(observation.mapping.boot, first);
-    assert_eq!(observation.mapping.spec.pdev, 0);
-    assert_eq!(observation.header.pdev(), 1);
-    assert_eq!(observation.common.ppdu, 0x2790);
-    assert_eq!(observation.completion.map(|value| value.succeeded), Some(1));
-    assert!(observation.rate.is_some());
-    assert_eq!(observation.inline_ack, None);
-    assert!(
-        local
-            .resolve(&peers, PeerTid { tid: 1, ..wire })
-            .map_err(|e| format!("{e:?}"))?
-            .is_none()
-    );
-    assert_eq!(
-        LocalReport::new(
-            Route {
-                wire_pdev: 0,
-                ..route
-            },
-            report
-        ),
-        Err(Error::Route)
-    );
-    // Both physical members really emit the same ACK. Neither report has
-    // a common anchor, even though peer 5 is live on both members.
-    for (route, bytes) in [
-        (
-            route,
-            include_bytes!("fixtures/wbe-ppdu-ipq5332-mlo-ack.bin").as_slice(),
-        ),
-        (
-            other,
-            include_bytes!("fixtures/wbe-ppdu-qcn6432-mlo-ack.bin").as_slice(),
-        ),
-    ] {
-        let report = Report::parse(Profile::Wave7Wbe, bytes).map_err(|e| format!("{e:?}"))?;
+            .ok_or("user")?;
+        assert_eq!(observation.mapping.link, first);
+        assert_eq!(observation.mapping.boot, route.radio.boot);
+        assert_eq!(observation.mapping.spec.pdev, 0);
+        assert_eq!(observation.header.pdev(), 1);
+        assert_eq!(observation.common.ppdu, 0x2790);
+        assert_eq!(observation.completion.map(|value| value.succeeded), Some(1));
+        assert!(observation.rate.is_some());
+        assert_eq!(observation.inline_ack, None);
         assert!(
-            LocalReport::new(route, report)
+            local
+                .resolve(peers, PeerTid { tid: 1, ..wire })
                 .map_err(|e| format!("{e:?}"))?
                 .is_none()
         );
-    }
-    // A changed VDEV word must not be attributed to the currently live peer.
-    let mut wrong_vdev = *raw;
-    wrong_vdev[21] = 1;
-    let report = Report::parse(Profile::Wave7Wbe, &wrong_vdev).map_err(|e| format!("{e:?}"))?;
-    let wrong = LocalReport::new(route, report)
-        .map_err(|e| format!("{e:?}"))?
-        .ok_or("common")?;
-    assert_eq!(wrong.resolve(&peers, wire), Err(Error::Identity));
-    peers
-        .begin_delete(identities[0])
-        .map_err(|e| format!("{e:?}"))?;
-    assert_eq!(
-        local.resolve(&peers, wire),
-        Err(Error::Peer(peer::Error::WrongPhase))
-    );
-    Ok(())
+        assert_eq!(
+            LocalReport::new(
+                Route {
+                    wire_pdev: 0,
+                    ..route
+                },
+                report
+            ),
+            Err(Error::Route)
+        );
+        // Both physical members really emit the same ACK. Neither report has
+        // a common anchor, even though peer 5 is live on both members.
+        for (route, bytes) in [
+            (
+                route,
+                include_bytes!("fixtures/wbe-ppdu-ipq5332-mlo-ack.bin").as_slice(),
+            ),
+            (
+                other,
+                include_bytes!("fixtures/wbe-ppdu-qcn6432-mlo-ack.bin").as_slice(),
+            ),
+        ] {
+            let report = Report::parse(Profile::Wave7Wbe, bytes).map_err(|e| format!("{e:?}"))?;
+            assert!(
+                LocalReport::new(route, report)
+                    .map_err(|e| format!("{e:?}"))?
+                    .is_none()
+            );
+        }
+        // A changed VDEV word must not be attributed to the currently live peer.
+        let mut wrong_vdev = *raw;
+        wrong_vdev[21] = 1;
+        let report = Report::parse(Profile::Wave7Wbe, &wrong_vdev).map_err(|e| format!("{e:?}"))?;
+        let wrong = LocalReport::new(route, report)
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or("common")?;
+        assert_eq!(wrong.resolve(peers, wire), Err(Error::Identity));
+        peers.begin_delete(first).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(
+            local.resolve(peers, wire),
+            Err(Error::Peer(peer::Error::WrongPhase))
+        );
+        Ok(())
+    })
 }

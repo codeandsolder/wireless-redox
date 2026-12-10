@@ -179,6 +179,45 @@ impl ReplicationAudit {
     }
 }
 
+impl RouteSummary {
+    fn observe_raw(&mut self, framing: Framing<'_>, profile: Profile, chip: Chip, details: bool) {
+        // Raw inventory must survive any typed decode failure. Never scan
+        // past an untrustworthy TLV extent to find a plausible next header.
+        let mut tail = framing.payload;
+        while !tail.is_empty() {
+            match Tlv::parse_prefix(tail) {
+                Ok((tlv, remaining)) => {
+                    *self.shapes.entry((tlv.tag(), tlv.value.len())).or_default() += 1;
+                    if details {
+                        println!(
+                            "  raw_tag={} bytes={} header={:#010x}",
+                            tlv.tag(),
+                            tlv.value.len(),
+                            tlv.header
+                        );
+                    }
+                    tail = remaining;
+                    // Explicit Acer profile has a zero-length stream marker.
+                    // It says nothing about PPDU lifetime or completion.
+                    if profile == Profile::AcerStock && tlv.value.is_empty() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    self.raw_errors += 1;
+                    println!(
+                        "  raw_error chip={:?} ppdu={:#010x} remaining={} error={error:?}",
+                        chip,
+                        framing.header.ppdu,
+                        tail.len()
+                    );
+                    break;
+                }
+            }
+        }
+    }
+}
+
 impl Audit {
     fn observe(&mut self, record: Record<'_>, profile: Profile, details: bool) {
         let framing = match Framing::parse(record.bytes) {
@@ -210,43 +249,7 @@ impl Audit {
             );
         }
 
-        // Raw inventory must survive any typed decode failure. Never scan
-        // past an untrustworthy TLV extent to find a plausible next header.
-        let mut tail = framing.payload;
-        while !tail.is_empty() {
-            match Tlv::parse_prefix(tail) {
-                Ok((tlv, remaining)) => {
-                    *route
-                        .shapes
-                        .entry((tlv.tag(), tlv.value.len()))
-                        .or_default() += 1;
-                    if details {
-                        println!(
-                            "  raw_tag={} bytes={} header={:#010x}",
-                            tlv.tag(),
-                            tlv.value.len(),
-                            tlv.header
-                        );
-                    }
-                    tail = remaining;
-                    // Explicit Acer profile has a zero-length stream marker.
-                    // It says nothing about PPDU lifetime or completion.
-                    if profile == Profile::AcerStock && tlv.value.is_empty() {
-                        break;
-                    }
-                }
-                Err(error) => {
-                    route.raw_errors += 1;
-                    println!(
-                        "  raw_error chip={:?} ppdu={:#010x} remaining={} error={error:?}",
-                        record.chip,
-                        header.ppdu,
-                        tail.len()
-                    );
-                    break;
-                }
-            }
-        }
+        route.observe_raw(framing, profile, record.chip, details);
         match record.report(profile) {
             Ok(report) => {
                 route.marker_bytes += report.marker_tail().len() as u64;

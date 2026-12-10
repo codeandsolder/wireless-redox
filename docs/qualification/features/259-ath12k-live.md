@@ -458,3 +458,5 @@ transport inspect 1152 B, controller inspect 464 B, transport prepare
 416 B, controller prepare 880 B. Each new measured frame is below
 2048 B. Receipts native-ppdu-peer-rate-arm64.log and
 native-ppdu-peer-rate-stack.txt; this is not physical native acceptance.
+
+Final focused verification: all 24 focused tests pass (3 CE, 13 decoder, 5 integration, 3 capture example); the last eight integration/example tests were rerun after extracting framing and registry setup helpers. Strict Clippy passed for all four targets with the pinned nightly and managed compiler cache.
