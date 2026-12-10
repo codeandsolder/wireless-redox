@@ -39,7 +39,7 @@ pub struct Header {
     /// Number of non-sentinel MSDU IDs in the counted prefix.
     pub count: u16,
     /// Firmware's byte-length field, checked against the original
-    /// synchronized raw PCIe receive extent.
+    /// synchronized raw `PCIe` receive extent.
     pub rx_bytes: u16,
     /// Wire version (four through fifteen).
     pub version: u8,
