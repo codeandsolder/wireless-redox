@@ -2436,3 +2436,77 @@ execution status 2/3 as failures with invalid remaining status
 fields. Thus mode 21's zero flush info and duration should not be
 interpreted as meaningful cache-controller results; the matching
 failure status is the finding.
+
+### Independent REO/TQM request (mode 23) and TQM cache (mode 24)
+
+Candidate source 7d08ce89, SHA256
+24cb1940805462a60a7cd7b33270cc8e49fd5280e5835ee18c843cf638b967c0.
+The exact stock object reproduction/ABI checks passed. Both experiments
+ran on original boot b916552d-0815-4b7b-b39b-0a49020f2117; stock AP and
+configuration restored, lease s7WTNsLb released.
+
+Mode 23: actual request mux 0xa400d0 held 0x199 on both radios, ordinary
+request 0x7de, original FSM control 1 and response override 0. While
+the common FSM remained zero, raw interface 0x00030000 -> 0x00030608
+-> 0x00030000; TQM/REO idle bits stayed absent (signal 0x14) through
+2000 polls. WBM retained 0x174fff and sequence 0; REO aggregate sample
+zero. TQM idle sequence log changed on both radios (IPQ5332 0xa3e0a0,
+QCN6432 0xa3e0a8; the 8-byte layout shift is corroborated by the
+0x71d1e1a1 reset pattern and exact firmware cache-buffer accesses).
+The normal sequencer after mux restoration again stalled at 0x11.
+Thus independent downstream requests reach the interface, but do
+not establish downstream idle; do not infer an exact missing
+handshake bit from the raw interface word.
+Receipt wave7-fence-354-20261210-fw-block-request/cycle.txt SHA256
+76a7d5db2b4f5e096b29538fa0bfb38c8ea7f7f9d9bbbd3a30f7308992eb3fae:
+11674 complete events, 16/17 early streaming unmaps and 180 later
+coherent frees/member; no early coherent frees.
+
+Mode 24: both exact installed firmware images contain an entire-cache
+command writing value 3 to TQM 0xa3e038 (PD1 b0080638 and PD2
+d0088008). Candidate completion layout from public QCN9224-v2:
+0xa3e044 DONE bit 0, error bits 9:10, busy bit 11 and count bits
+12:21; the command address is corroborated, completion layout is not.
+The two firmware cache buffer selectors/data differ by 8 bytes
+(PD1 0xa3e04c/50; PD2 0xa3e054/58); do not assume alternate
+0xa3e04c is a completion register on either chip.
+
+| Member | Original cfg/status/alternate/empty | Immediate cfg/status | After attempted restore cfg/status/alternate |
+|---|---|---|---|
+| IPQ5332 | 0/1/0/0x985a | 3/1 | 0/1/1 |
+| QCN6432 | 0/1/0/0x120e8 | 0/1 | 2/1/0 |
+
+No fresh completion observed. The QCN6432 immediate command readback
+did not show bit 1, so mode 24 stopped before polling; later restore
+readback changed to 2. A delayed or self-clearing request cannot be
+excluded; do not repeat this host-side trial as if synchronous.
+Control restoration failed, unlike subsequent stock AP reprobe.
+Receipt wave7-fence-354-20261210-fw-tqm-cache/cycle.txt SHA256
+befbb6bde444b7c18297edff6f282e90658108533bdb2290fa5d6d6c0bd4ea52.
+Updated verifier independently checks all trace/stock restoration
+conditions, reports 11675 events, 16/17 early streaming unmaps and
+180 later coherent frees/member, and returns failure for the
+experimental restoration mismatch. Original status remains incomplete;
+do not relabel as a successful experiment.
+
+Native IdleSequencer observation 046ca092 (mode 22 fixture),
+4 focused tests and strict Clippy passed; ARM64 adapter built,
+largest new frame 608 B (group callback), mapping 208 B. Recovered
+expired worker cache observer in bcf4ed99 on current main;
+8 focused tests passed, strict Clippy passed after doc formatting.
+Cache observer brackets candidate configuration/status reads and
+binds comparisons to the original chip/boot. It is not a cache
+or fabric drain witness.
+
+Mode 25 (20063c44) takes a distinct approach: before either OFF,
+use the original WLFW transaction lane after both TQM/RXDMA/REO
+peer gates have closed. Compare both firmware and independent
+host views of the four cache words; issue exact value 3 only
+after both baseline views agree and candidate status is ready.
+Sample immediately and through bounded polling even if command
+selection reads zero, restore configuration via original WLFW
+lane, independently compare restoration and post-join host
+state. No post-OFF cache writes, host halt sequence or aggregate
+request. The mode is diagnostic only; completion layout remains
+a candidate. This isolates firmware ownership/asynchrony rather
+than repeating a failed post-OFF host write.
