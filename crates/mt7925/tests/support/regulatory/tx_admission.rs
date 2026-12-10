@@ -995,11 +995,20 @@ fn txs_receipt_rate(
     tid: u8,
     rate: u32,
 ) -> Result<wireless_mt7925::status::Receipt, String> {
-    use wireless_mt7925::{
-        mac_txs::Status,
-        status::{Observation, Pool, Slot},
-    };
+    use wireless_mt7925::status::{Pool, Slot};
     let mut pool = check(Pool::new(station, [Slot::vacant()]))?;
+    txs_receipt_from_pool(&mut pool, radio, format, tid, rate)
+}
+
+fn txs_receipt_from_pool(
+    pool: &mut wireless_mt7925::status::Pool<[wireless_mt7925::status::Slot<()>; 1]>,
+    radio: u8,
+    format: u8,
+    tid: u8,
+    rate: u32,
+) -> Result<wireless_mt7925::status::Receipt, String> {
+    use wireless_mt7925::{mac_txs::Status, status::Observation};
+    let station = pool.station();
     let ticket = check(pool.reserve())?;
     check(pool.publish(ticket))?;
     let mut raw = [0; 12];
@@ -1211,7 +1220,9 @@ fn original_txs_packet_projects_to_shared_discrete_estimator() -> Result<(), Str
         &DATA,
         &[peer],
     ))?;
+    let receipt = txs_receipt(peer.link.station, 0, 0, 0)?;
     let binding = PacketBinding {
+        ticket: receipt.ticket(),
         interface: NonZeroU64::MIN.saturating_add(10),
         peer: peer.link.peer,
         traffic: rq::Traffic::Qos(wireless_ieee80211::qos::Tid::new(0).ok_or("TID")?),
@@ -1219,7 +1230,6 @@ fn original_txs_packet_projects_to_shared_discrete_estimator() -> Result<(), Str
         context: shared_context(HOME.control)?,
         ack: AckPolicy::Required,
     };
-    let receipt = txs_receipt(peer.link.station, 0, 0, 0)?;
     let observation = PacketObservation::new(receipt, &authority, &binding).ok_or("observation")?;
     assert_eq!(observation.egress().link, peer.link.lifetime);
     assert_eq!(observation.context(), binding.context.id);
@@ -1253,6 +1263,9 @@ fn original_txs_packet_projects_to_shared_discrete_estimator() -> Result<(), Str
     ] {
         assert_eq!(PacketObservation::new(receipt, &authority, &wrong), None);
     }
+    // Distinct allocations may reuse the same wire PID but cannot reuse
+    // the original host reservation sequence within the same pool.
+    assert_reused_pid_rejected(&authority, &binding, peer.link.station)?;
     let too_wide = txs_receipt_rate(peer.link.station, 0, 0, 0, (1 << 29) | (8 << 6) | 3)?;
     assert_eq!(PacketObservation::new(too_wide, &authority, &binding), None);
     for (band, format, tid) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
@@ -1370,5 +1383,35 @@ fn single_automatic_radio_has_one_original_egress() -> Result<(), String> {
             assert_eq!(actual, None);
         }
     }
+    Ok(())
+}
+
+fn assert_reused_pid_rejected(
+    authority: &tx_admission::Authority,
+    binding: &wireless_mt7925::tx_status_telemetry::PacketBinding,
+    station: Station,
+) -> Result<(), String> {
+    use wireless_mt7925::{
+        status::{Pool, Slot},
+        tx_status_telemetry::{PacketBinding, PacketObservation},
+    };
+    let mut pool = check(Pool::new(station, [Slot::vacant()]))?;
+    let first = txs_receipt_from_pool(&mut pool, 0, 0, 0, (8 << 6) | 3)?;
+    let second = txs_receipt_from_pool(&mut pool, 0, 0, 0, (8 << 6) | 3)?;
+    assert_eq!(first.ticket().pid(), second.ticket().pid());
+    assert_eq!(first.ticket().station(), second.ticket().station());
+    assert_ne!(first.ticket(), second.ticket());
+    let original = PacketBinding {
+        ticket: first.ticket(),
+        ..*binding
+    };
+    assert!(PacketObservation::new(first, authority, &original).is_some());
+    assert!(PacketObservation::new(second, authority, &original).is_none());
+    let next = PacketBinding {
+        ticket: second.ticket(),
+        ..*binding
+    };
+    assert!(PacketObservation::new(second, authority, &next).is_some());
+    assert!(PacketObservation::new(first, authority, &next).is_none());
     Ok(())
 }

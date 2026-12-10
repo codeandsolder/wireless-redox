@@ -872,6 +872,7 @@ impl Pending {
         };
         if token.epoch() != packet.station.epoch
             || token.id() != firmware.id
+            || Some(receipt.ticket()) != packet.original_ticket()
             || receipt.ticket().station() != packet.station
         {
             return None;
@@ -893,6 +894,7 @@ impl Pending {
             u32::try_from(frame.payload.len()).ok()
         }).ok().flatten()?;
         PacketObservation::new(receipt, authority, &PacketBinding {
+            ticket: packet.original_ticket()?,
             interface: route.source().connection.interface(),
             peer: publication.peer_lifetime(),
             traffic,
@@ -922,6 +924,7 @@ impl Pending {
                 status: Evidence::Tracked(status),
             } if token.epoch() == packet.station.epoch
                 && token.id() == firmware.id
+                && Some(status.ticket()) == packet.original_ticket()
                 && status.ticket().station() == packet.station =>
             {
                 Ok(status.telemetry().and_then(|report| report.packet_ack(AckPolicy::Required))
@@ -949,9 +952,17 @@ impl Pending {
         }
         let evidence = packet.account.retirement;
         if let Retirement::Physical {
-            token, firmware, ..
+            token, firmware, status,
         } = evidence
-            && (token.epoch() != packet.station.epoch || token.id() != firmware.id)
+            && (token.epoch() != packet.station.epoch
+                || token.id() != firmware.id
+                || match status {
+                    Evidence::Tracked(receipt) => {
+                        Some(receipt.ticket()) != packet.original_ticket()
+                            || receipt.ticket().station() != packet.station
+                    }
+                    Evidence::Untracked => packet.original_ticket().is_some(),
+                })
         {
             return Err(RetirementFailure {
                 pending: Self(packet),
@@ -975,8 +986,7 @@ impl Pending {
             Retirement::Physical {
                 status: Evidence::Tracked(status),
                 ..
-            } if status.ticket().station() == packet.station =>
-            {
+            } => {
                 status.telemetry().and_then(|report| report.packet_ack(AckPolicy::Required))
                     == Some(true)
             }
