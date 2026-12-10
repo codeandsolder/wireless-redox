@@ -2235,3 +2235,39 @@ Do not treat this as calibrated correction. Stock regression fixture
 now 8777 bytes, SHA256 1ce7bab546165f6ee24cf539b52880d6e22c260a8a2890dd2dcdc3fd3bc973bb.
 Expanded focused test and strict Clippy passed, format/diff clean.
 Both radios and original connections restored; both leases released.
+
+### Unlatched stock PHY flags are not exclusive to host routing — 2026-12-10
+
+Read-only comparison of all five bracketed stock runs, including
+8sgSuF (RX capture invalid, retained for register-only analysis).
+After the final coherent held latch (RMAC high nibble 15), require
+state 6, RMAC nibble 14 on both sides, route d803 on all four reads,
+exact agreement of independent word-six/ancillary reads and repeated
+low coarse word. These are explicitly unlatched samples, not complete
+coherent FTM inputs. The stock MCU workspace selector remains at its
+last processed report while later PHY words continue changing.
+
+| Capture | Last held row | Both clear | Bit 25 only | Both set |
+| --- | ---: | ---: | ---: | ---: |
+| haLTsx | 77 | 294 | 10 | 17 |
+| qTjqJA | 86 | 153 | 1 | 15 |
+| 56zvNL | 81 | 149 | 1 | 32 |
+| R1kEL2 | 80 | 319 | 2 | 1 |
+| 8sgSuF | 73 | 329 | 6 | 3 |
+
+Totals: 1244 clear, 20 bit-25-only, 68 both set, no bit-24-only
+observations. Rows are not independent events and do not establish
+which RF frame produced the unlatched state. All 14 distinct held
+latches were clear, including the two from the invalid-RXD run.
+Thus bits 24/25 themselves are not exclusive to host routing, but
+no flagged stock timestamp pair has been established. Median full
+snapshot read 964–1073 us, sample period 1973–2042 us; stock holds
+three latches for tens of milliseconds each, then remains unlatched
+until session retirement even as raw PHY counters keep changing.
+Repeatedly sampling unlatched words cannot improve paired coverage.
+
+Reproduce on Asus in
+/home/jan/analysis/mt7925-ftm-20261207/timing-handoff/fine-correction/stock-unlatched-conditions-20261210
+with `uv run --no-project python analyze.py`.
+Script SHA256 348e447e23684ef077559d65af484272283ce5a0bed192dbd475ada51592db96;
+result SHA256 548544bab7582f59a92c0547816e12f369dbd9fd8cd9d4eceb6da2caf7daeabe.
