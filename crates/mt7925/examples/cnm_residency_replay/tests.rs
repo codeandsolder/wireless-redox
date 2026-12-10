@@ -137,3 +137,28 @@ fn reconstructed_cnm_requires_original_unsolicited_header() {
         assert!(replay(invalid.as_bytes()).is_err());
     }
 }
+
+#[test]
+fn next_request_may_start_while_previous_worker_finishes_suffix() -> Result<(), String> {
+    let input = VALID
+        .replace("entries: 3", "entries: 4")
+        .replace("8/8", "9/9")
+        .replace(
+            "worker-2 [001] ..... 1.000061: mt7925_lab_scan_tlv:",
+            "user-7 [000] ..... 1.000061: mt7925_lab_scan_req: seq=130 bss=0\nworker-2 [001] ..... 1.000061: mt7925_lab_scan_tlv:",
+        );
+    let report = replay(input.as_bytes())?;
+    assert_eq!((report.paired, report.unfinished_scans), (1, 1));
+    Ok(())
+}
+
+#[test]
+fn conflicting_duplicate_logged_fields_are_rejected() {
+    for invalid in [
+        VALID.replace("eid=41 seq=0", "eid=41 seq=0 seq=1"),
+        VALID.replace("tag=2 length=304", "tag=2 length=304 length=296"),
+        VALID.replace("aborted:0", "aborted:0 aborted:1"),
+    ] {
+        assert!(replay(invalid.as_bytes()).is_err());
+    }
+}

@@ -19,10 +19,16 @@ fn check<T, E: core::fmt::Debug>(result: Result<T, E>) -> Result<T, String> {
 }
 
 fn field<T: core::str::FromStr>(input: &str, name: &str) -> Result<T, String> {
-    input
+    let mut fields = input
         .split_whitespace()
-        .find_map(|part| part.strip_prefix(name))
-        .ok_or_else(|| format!("missing {name}: {input}"))?
+        .filter_map(|part| part.strip_prefix(name));
+    let value = fields
+        .next()
+        .ok_or_else(|| format!("missing {name}: {input}"))?;
+    if fields.next().is_some() {
+        return Err(format!("duplicate {name}: {input}"));
+    }
+    value
         .parse()
         .map_err(|_| format!("invalid {name}: {input}"))
 }
@@ -62,7 +68,7 @@ impl Header {
             length: field(input, "length=")?,
         })
     }
-    fn unsolicited(&self) -> bool {
+    const fn unsolicited(&self) -> bool {
         self.seq == 0 && self.option == 6 && self.extended == 0
     }
 }
@@ -85,7 +91,7 @@ struct ScanPair {
 struct ScanTail {
     pair: ScanPair,
     context: Context,
-    remaining: u16,
+    remaining: usize,
     next_tag: u16,
 }
 
@@ -116,9 +122,9 @@ impl Trial {
             14 => {
                 let header = Header::parse(event, input)?;
                 if !header.unsolicited()
-                    || header.length < 44 + 4 + 12 + 8 + 4
+                    || usize::from(header.length)
+                        < wireless_mt7925::mcu::RX_HEADER_LEN + 4 + 12 + 8 + 8
                     || self.request.is_none_or(|request| request >= event.time)
-                    || self.scan_tail.is_some()
                     || self.pending_scan.replace(header).is_some()
                 {
                     return Err("unmatched or unexpected raw scan receipt".into());
@@ -180,7 +186,6 @@ impl Trial {
         if let Some(tail) = self.scan_tail.as_mut() {
             if !event.matches(&tail.context)
                 || event.time < tail.pair.api
-                || event.time - tail.pair.api >= 1000
                 || scanning != 0
                 || tag != tail.next_tag
                 || (tag == 1 && length != 8)
@@ -190,7 +195,7 @@ impl Trial {
             }
             tail.remaining = tail
                 .remaining
-                .checked_sub(length)
+                .checked_sub(usize::from(length))
                 .ok_or("scan TLV exceeds raw extent")?;
             if tag == 2 {
                 if tail.remaining != 0 {
@@ -248,19 +253,15 @@ impl Trial {
                         tlv,
                     },
                     context,
-                    remaining: raw
-                        .length
-                        .checked_sub(44 + 4 + 12)
+                    remaining: usize::from(raw.length)
+                        .checked_sub(wireless_mt7925::mcu::RX_HEADER_LEN + 4 + 12)
                         .ok_or("short scan extent")?,
                     next_tag: 1,
                 });
             }
             1 => {
                 self.aborted += 1;
-                if self.pending_scan.is_some()
-                    || self.pending_scan_tlv.is_some()
-                    || self.scan_tail.is_some()
-                {
+                if self.pending_scan.is_some() || self.pending_scan_tlv.is_some() {
                     return Err("aborted scan has unmatched raw receipt".into());
                 }
             }
@@ -276,7 +277,7 @@ impl Trial {
         } else if let Some(input) = message.strip_prefix("mt7925_lab_absence: ") {
             self.absence(event, input)?;
         } else if message.starts_with("mt7925_lab_scan_req: ") {
-            if self.scan_tail.is_some() || self.request.replace(event.time).is_some() {
+            if self.request.replace(event.time).is_some() {
                 return Err("overlapping scan requests".into());
             }
         } else if let Some(input) = message.strip_prefix("mt7925_lab_scan_tlv: ") {
