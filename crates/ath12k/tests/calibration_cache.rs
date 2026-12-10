@@ -1642,12 +1642,12 @@ mod exchange {
     -> Result<(), wireless_ath12k::calibration_cache::exchange::owner::Error> {
         use wireless_ath12k::calibration_cache::exchange::owner::{Error as OwnerError, Owner};
         let (profile, ctx) = binding()?;
-        let mut owner = Owner::new(ctx.radio.boot, vec![0xa5; 1820].into_boxed_slice());
-        let first = owner.prepare(profile, ctx)?;
+        let mut owner = Owner::new(ctx.radio.boot, profile, vec![0xa5; 1820].into_boxed_slice());
+        let first = owner.prepare(ctx)?;
         assert_eq!(owner.pending_radio(), Some(ctx.radio));
         assert_eq!(first.ticket.cookie().get(), 1);
         assert_eq!(first.bytes[24..], 1_u64.to_le_bytes());
-        assert_eq!(owner.prepare(profile, ctx).err(), Some(OwnerError::Busy));
+        assert_eq!(owner.prepare(ctx).err(), Some(OwnerError::Busy));
         assert_eq!(owner.retire(first.ticket), Err(OwnerError::Unpublished));
         let bytes = tlv();
         // Device response can beat the host-side doorbell receipt.
@@ -1671,7 +1671,7 @@ mod exchange {
         // Same boot, different acknowledged radio and a distinct cookie.
         let mut second_ctx = ctx;
         second_ctx.radio.firmware_pdev = 7;
-        let second = owner.prepare(profile, second_ctx)?;
+        let second = owner.prepare(second_ctx)?;
         assert_eq!(second.ticket.cookie().get(), 2);
         assert_eq!(second.ticket.radio(), second_ctx.radio);
         assert_eq!(second.bytes[1], 128);
@@ -1703,19 +1703,16 @@ mod exchange {
         let (profile, ctx) = binding()?;
         let mut next_boot = ctx;
         next_boot.radio.boot.generation = nz(912);
-        let mut owner = Owner::new(ctx.radio.boot, vec![0; 1820]);
-        assert_eq!(
-            owner.prepare(profile, next_boot).err(),
-            Some(OwnerError::WrongBoot)
-        );
-        let cancelled = owner.prepare(profile, ctx)?;
+        let mut owner = Owner::new(ctx.radio.boot, profile, vec![0; 1820]);
+        assert_eq!(owner.prepare(next_boot).err(), Some(OwnerError::WrongBoot));
+        let cancelled = owner.prepare(ctx)?;
         // Unrelated original HTT traffic is not evidence of publication.
         assert_eq!(
             owner.observe(ctx, &frame(999, 52, 0, true, &[]))?,
             Progress::Unrelated
         );
         owner.cancel_unpublished(cancelled.ticket)?;
-        let timed_out = owner.prepare(profile, ctx)?;
+        let timed_out = owner.prepare(ctx)?;
         owner.published(timed_out.ticket)?;
         assert_eq!(
             owner.observe(
@@ -1725,7 +1722,7 @@ mod exchange {
             Progress::Pending
         );
         owner.abandon(timed_out.ticket)?;
-        let next = owner.prepare(profile, ctx)?;
+        let next = owner.prepare(ctx)?;
         assert_eq!(next.ticket.cookie().get(), 3);
         assert_eq!(
             owner.observe(ctx, &frame(1, 52, 0, true, &tlv()))?,
@@ -1754,8 +1751,8 @@ mod exchange {
     -> Result<(), wireless_ath12k::calibration_cache::exchange::owner::Error> {
         use wireless_ath12k::calibration_cache::exchange::owner::{Error as OwnerError, Owner};
         let (profile, ctx) = binding()?;
-        let mut owner = Owner::new(ctx.radio.boot, vec![0; 1820]);
-        let request = owner.prepare(profile, ctx)?;
+        let mut owner = Owner::new(ctx.radio.boot, profile, vec![0; 1820]);
+        let request = owner.prepare(ctx)?;
         assert_eq!(
             owner.observe(ctx, &frame(1, 52, 0, true, &tlv()))?,
             Progress::Complete
@@ -1764,14 +1761,14 @@ mod exchange {
             owner.cancel_unpublished(request.ticket),
             Err(OwnerError::PublicationConflict)
         );
-        assert_eq!(owner.prepare(profile, ctx).err(), Some(OwnerError::Busy));
+        assert_eq!(owner.prepare(ctx).err(), Some(OwnerError::Busy));
         owner.published(request.ticket)?;
         assert_eq!(
             owner.report(request.ticket).err(),
             Some(OwnerError::Exchange(Error::Invalidated))
         );
         owner.retire(request.ticket)?;
-        let unsupported = owner.prepare(profile, ctx)?;
+        let unsupported = owner.prepare(ctx)?;
         owner.published(unsupported.ticket)?;
         assert_eq!(
             owner.observe(ctx, &frame(2, 52, 3, true, &[])),

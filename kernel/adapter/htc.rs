@@ -35,6 +35,9 @@ use super::{
 #[path = "management.rs"]
 pub(crate) mod management;
 
+#[path = "ath12k_production/calibration_cache.rs"]
+pub(crate) mod calibration_cache;
+
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a
 /// callback. Callbacks must not acquire the HIF owner, WLFW group mutex,

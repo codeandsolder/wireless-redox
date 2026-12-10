@@ -149,16 +149,19 @@ struct Active<S> {
 #[derive(Debug)]
 pub struct Owner<S> {
     boot: BootIdentity,
+    profile: Profile,
     last_cookie: u64,
     idle: Option<S>,
     active: Option<Active<S>>,
 }
 
 impl<S: AsRef<[u8]> + AsMut<[u8]>> Owner<S> {
-    /// Construct the unique original boot-local owner.
-    pub const fn new(boot: BootIdentity, storage: S) -> Self {
+    /// Construct the unique original boot-local owner with the exact
+    /// independently identified firmware image, immutable for this boot.
+    pub const fn new(boot: BootIdentity, profile: Profile, storage: S) -> Self {
         Self {
             boot,
+            profile,
             last_cookie: 0,
             idle: Some(storage),
             active: None,
@@ -170,7 +173,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Owner<S> {
     ///
     /// # Errors
     /// Rejects wrong boot, busy owner, cookie exhaustion or invalid request.
-    pub fn prepare(&mut self, profile: Profile, context: Context) -> Result<Prepared, Error> {
+    pub fn prepare(&mut self, context: Context) -> Result<Prepared, Error> {
         if context.radio.boot != self.boot {
             return Err(Error::WrongBoot);
         }
@@ -182,7 +185,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Owner<S> {
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or(Error::Exhausted)?;
-        let request = Request::new(profile, context, cookie)?;
+        let request = Request::new(self.profile, context, cookie)?;
         let bytes = request.encode();
         let storage = self.idle.take().ok_or(Error::Busy)?;
         let ticket = Ticket {
@@ -215,7 +218,6 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Owner<S> {
     pub fn prepare_transport(
         &mut self,
         transport: &mut Transport,
-        profile: Profile,
         context: Context,
     ) -> Result<Reserved, Error> {
         if context.radio.boot != self.boot {
@@ -243,7 +245,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Owner<S> {
             .binding(endpoint)
             .ok_or(transport::Error::UnboundEndpoint)?
             .tx_pipe;
-        let request = self.prepare(profile, context)?;
+        let request = self.prepare(context)?;
         let reservation = match transport.prepare(endpoint, &request.bytes) {
             Ok(reservation) => reservation,
             Err(error) => {
@@ -282,6 +284,26 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Owner<S> {
     #[must_use = "use the acknowledged radio to sample current context"]
     pub fn pending_radio(&self) -> Option<Radio> {
         self.active.as_ref().map(|active| active.ticket.radio)
+    }
+
+    /// Validate the still-mapped request immediately before its original
+    /// CE publication. The caller must serialize this check and the
+    /// doorbell with ordered response delivery. A correlated response
+    /// observed while the mapping is still unpublished is contradictory,
+    /// unlike a response racing an already successful publication receipt.
+    ///
+    /// # Errors
+    /// Rejects stale tickets, duplicate publication or evidence of ingress
+    /// before the original descriptor was actually published.
+    pub fn validate_publication(&self, ticket: Ticket) -> Result<(), Error> {
+        let active = self.active(ticket)?;
+        if active.published {
+            return Err(Error::Published);
+        }
+        if active.observed {
+            return Err(Error::PublicationConflict);
+        }
+        Ok(())
     }
 
     /// Confirm publication after the real CE doorbell consumed the original

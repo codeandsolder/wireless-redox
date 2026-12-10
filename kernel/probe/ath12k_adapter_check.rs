@@ -750,6 +750,55 @@ mod startup_codegen {
     > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
+    mod calibration_codegen {
+        use super::htc::calibration_cache as cal;
+        use super::{BootIdentity, Controller, Result, streaming};
+        use core::result::Result as Outcome;
+        use wireless_ath12k::{
+            calibration_cache::{
+                Context,
+                exchange::{Progress, owner},
+            },
+            diagnostic_catalog::Profile,
+            htc_ingress::Event,
+        };
+        #[used]
+        static ALLOCATE: fn(BootIdentity, Profile) -> Result<cal::Exchange> = cal::allocate;
+        #[used]
+        static PREPARE: fn(
+            &Controller,
+            &mut cal::Exchange,
+            Context,
+        ) -> Outcome<cal::Mapped, cal::PrepareFailure> = cal::prepare;
+        #[used]
+        static PUBLISH: fn(
+            &Controller,
+            &super::super::service::Hif<Controller>,
+            &mut cal::Exchange,
+            &mut cal::Mapped,
+        ) -> Outcome<bool, cal::OperationFailure> = cal::publish;
+        #[used]
+        static CANCEL: fn(
+            &Controller,
+            &mut cal::Exchange,
+            &mut cal::Mapped,
+        ) -> Outcome<(), cal::OperationFailure> = cal::cancel;
+        #[used]
+        static CANCEL_UNMAPPED: fn(
+            &Controller,
+            &mut cal::Exchange,
+            cal::Unmapped,
+        ) -> Outcome<(), cal::UnmappedFailure> = cal::cancel_unmapped;
+        #[used]
+        static OBSERVE: fn(
+            &mut cal::Exchange,
+            BootIdentity,
+            Context,
+            Event,
+            &streaming::CpuPacket,
+        ) -> Outcome<Progress, owner::Error> = cal::observe;
+    }
+
     #[used]
     static BEACON_PREPARE: fn(
         &Controller,
