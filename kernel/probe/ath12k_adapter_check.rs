@@ -1084,6 +1084,23 @@ mod startup_codegen {
         wireless_ath12k::ul_ofdma::Ticket,
     ) -> core::result::Result<(), htc_ingress::Error> = Controller::retire_ul_ofdma_fenced;
     #[used]
+    static PPDU_PREPARE: fn(
+        &Controller,
+        wireless_ath12k::transport::Radio,
+        u16,
+    ) -> core::result::Result<Option<htc::Pending>, htc::PrepareError> =
+        Controller::prepare_ppdu_stats;
+    #[used]
+    static PPDU_INSPECT_USER: fn(
+        &Controller,
+        BootIdentity,
+        &[u8],
+        wireless_ath12k::ppdu_telemetry::PeerTid,
+    ) -> core::result::Result<
+        Option<wireless_ath12k::ppdu_telemetry::local::CurrentUser>,
+        wireless_ath12k::ppdu_telemetry::local::Error,
+    > = Controller::inspect_wbe_ppdu_user;
+    #[used]
     static ECHO_PREPARE: fn(&Controller) -> core::result::Result<htc::Pending, htc::PrepareError> =
         Controller::prepare_echo;
     #[used]
