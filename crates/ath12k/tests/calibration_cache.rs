@@ -413,7 +413,7 @@ struct SwitchCatalog {
 }
 
 impl SwitchCatalog {
-    fn id(&self, index: usize) -> Identifier {
+    const fn id(&self, index: usize) -> Identifier {
         if self.embedded {
             Identifier::EmbeddedOrdinal(self.ids[index])
         } else {
