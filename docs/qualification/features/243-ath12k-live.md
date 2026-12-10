@@ -702,3 +702,49 @@ no implementation that substitutes local halt or firmware enqueue
 for a physical fence. External queue/VSI/bridge admission and peer AST
 qualification remain required, as does physical baseline #311. No
 hardware activation or advertised capability follows from this work.
+
+## RX refill and external VP queue ownership
+
+PPE-only RX traffic must not depend on ordinary WLAN NAPI interrupts to
+replenish its originating RXDMA pool. ac4eb826 services the original
+group's RX refill debt under the admitted process-context pass, using
+the same origin worker lease as ordinary refill, with separately reported
+WLAN refill progress. Completion backlog remains immediate when allocation
+reports a clean shortage.
+
+OpenWrt PR #69 (a4d90bf5a5) extends the original provider's reservation
+with queue ownership. Stock qca-ssdk.ko SHA256
+5829156f0bfd9cb2021d267e73fa91950a23234e209720195fa639d0eaf4484b,
+adpt_hppe_ucast_queue_base_profile_set at 0x15cb4, uses destination
+index (source_profile << 8) + port at 0x15d30..0x15d3c, queue bits
+4..11 and profile bits 0..3 at 0x15d44/0x15d50. The table writer at
+0x7a3c8..0x7a3d4 addresses 0x810000 + 16 * index. CPU and service-code
+families begin at indices 1024 and 2048 respectively.
+Stock qca-nss-ppe.ko SHA256
+da3391defcc3f0c677bec9235d41cf27fa256c9ea4585de3fc11db6920c861a3,
+ppe_drv_port_ucast_queue_set at 0x14bdc, chooses an output profile
+according to port type and flags; 0x14ca0 uses the exact VP and queue.
+Stock ppe_ds_wlan_vp_alloc obtains the original node queue from ops[0x18]
+at 0x578..0x584 and passes it to ppe_vp_alloc at 0x5c4..0x5c8.
+
+The native provider deliberately allocates profiles 12..15 (one per
+possible node), not an assumed stock profile number. Native physical
+port profiles equal their port indices and ordinary EDMA RSS uses
+profile zero. Registration rejects an overlapping physical-port
+namespace or an unrepresentable queue span. Each node journals all 16
+priority and 256 hash offsets, clamps priority to its leased queue
+count, sets hash offsets to zero, and restores original masked fields.
+VP preparation snapshots and programs the exact reserved destination
+in all four source profiles, without touching CPU/service-code rows.
+Release restores the original fields before discarding the token;
+ambiguous writes and failed restoration retain ownership for retry.
+The Rust adapter performs provider preparation while the original
+route lock holds both ingress directions closed, before installing
+the local WLAN destination. Retirement still requires the real fence.
+
+Actual-source fixture: 616 registration reads and 296 writes fault
+injected, all VP-row snapshot/write/readback failures, failed rollback,
+failed release retry and simultaneous two-node queue isolation/scoped
+retirement passed. No forwarding activation, physical bridge/FDB/VSI
+or peer AST qualification is implied. Physical #311, #354 and #355
+remain required.

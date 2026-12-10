@@ -59,6 +59,7 @@ unsafe extern "C" {
         incarnation: u64,
         vp: *mut RawVp,
     ) -> c_int;
+    fn qcom_ppe_ds_vp_prepare(lease: *mut c_void, vp: *const RawVp) -> c_int;
     fn qcom_ppe_ds_vp_release(lease: *mut c_void, vp: *const RawVp) -> c_int;
 }
 
@@ -730,6 +731,7 @@ impl GroupLease {
         if !self.running || self.faulted {
             return Err(EBUSY);
         }
+        let raw = self.issued()?;
         let entry = self
             .external_vps
             .iter_mut()
@@ -741,6 +743,11 @@ impl GroupLease {
         }
         // Bind the incarnation before any potentially posted register write.
         entry.port = Some(port);
+        // SAFETY: both ingress directions remain closed under the original
+        // route lock. The provider journals the exact reserved VP's queue
+        // rows before touching the local WLAN destination.
+        kernel::error::to_result(unsafe { qcom_ppe_ds_vp_prepare(raw, &entry.raw) })
+            .inspect_err(|_| self.faulted = true)?;
         let wlan = self.wlan_rings.as_deref_mut().ok_or(EINVAL)?;
         // SAFETY: the caller retains both original ownership boundaries.
         unsafe { wlan.install_port(mapping, port, word) }.inspect_err(|_| self.faulted = true)
