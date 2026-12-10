@@ -557,7 +557,7 @@ impl Station {
 
     /// Borrow the currently installed negotiated association, including
     /// accepted dormant links. Preparation and terminal drain are excluded.
-    #[must_use]
+    #[must_use = "Use only the negotiated association for the exact live connection"]
     pub fn association(&self, id: ConnectionId) -> Option<&topology::Association> {
         let live = self.live.as_ref().filter(|live| live.id == id)?;
         match &live.phase {

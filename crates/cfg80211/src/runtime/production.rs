@@ -318,7 +318,7 @@ pub enum StationSelection {
 
 impl StationSelection {
     /// Whether an original peer matches the requested address or cursor.
-    #[must_use]
+    #[must_use = "Filter the exact original peer before encoding its station report"]
     pub fn matches(self, incarnation: NonZeroU64, address: [u8; 6]) -> bool {
         match self {
             Self::Address(peer) => address == peer,

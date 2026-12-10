@@ -224,7 +224,7 @@ impl Waveforms {
 
     /// Whether this reported PHY class and width were covered by the
     /// original packet's exact egress authorization.
-    #[must_use]
+    #[must_use = "Qualify the reported waveform against the original egress authorization"]
     pub const fn contains(self, phy: Phy, width_mhz: u32) -> bool {
         match Self::bit(phy, width_mhz) {
             Some(bit) => self.0 & bit != 0,
@@ -296,7 +296,7 @@ impl Authority {
     /// Original authorized WCID incarnation named by a TX-free pair.
     /// Includes firmware-permitted MLD fallback siblings, but never a
     /// later station registry lookup or inference from a physical band.
-    #[must_use]
+    #[must_use = "Attribute a paired report only to an original qualified station lifetime"]
     pub fn pair_station(&self, wlan: u16) -> Option<Station> {
         let mut candidates = self
             .revisions
