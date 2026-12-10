@@ -4,9 +4,12 @@ use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ath12k::{
     clock_telemetry::{
         Binding, Error, Interpretation, MloOffset, OffsetEncoding, OffsetSense, PacketBinding,
-        Selector,
+        PacketEvidence, PacketField, ReceivedOffset, Selector,
     },
+    htt,
+    monitor_telemetry::{Common, Report, Start, Timing, USERS, User},
     transport::{BootIdentity, Radio as Ingress},
+    wbm::Completion,
 };
 use wireless_mac80211::{
     clock_correlation::{Boundary, Class, CrossTime, Direction, Domain, Radio},
@@ -143,7 +146,7 @@ fn malformed_messages_and_unqualified_identity() -> TestResult {
         bytes[index] ^= bit;
         let report = checked(MloOffset::parse(&bytes))?;
         assert_eq!(
-            b.observe(ingress(), report, interpretation()),
+            b.observe(ReceivedOffset::new(ingress(), report), interpretation()),
             Err(Error::Identity)
         );
     }
@@ -154,7 +157,7 @@ fn malformed_messages_and_unqualified_identity() -> TestResult {
     let report = checked(MloOffset::parse(&zero_frequency))?;
     assert_eq!(report.mac_frequency_mhz(), 0);
     assert_eq!(
-        b.observe(ingress(), report, interpretation()),
+        b.observe(ReceivedOffset::new(ingress(), report), interpretation()),
         Err(Error::Identity)
     );
     let stale = Ingress {
@@ -165,7 +168,10 @@ fn malformed_messages_and_unqualified_identity() -> TestResult {
         ..ingress()
     };
     assert_eq!(
-        b.observe(stale, checked(MloOffset::parse(&REPORT))?, interpretation()),
+        b.observe(
+            ReceivedOffset::new(stale, checked(MloOffset::parse(&REPORT))?),
+            interpretation()
+        ),
         Err(Error::Identity)
     );
     Ok(())
@@ -174,7 +180,8 @@ fn malformed_messages_and_unqualified_identity() -> TestResult {
 #[test]
 fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
     let report = checked(MloOffset::parse(&REPORT))?;
-    let observation = checked(binding()?.observe(ingress(), report, interpretation()))?;
+    let observation =
+        checked(binding()?.observe(ReceivedOffset::new(ingress(), report), interpretation()))?;
     assert_eq!(observation.report, report);
     assert_eq!(observation.ingress, ingress());
     assert_eq!(observation.pair.source(), domains().0);
@@ -190,14 +197,14 @@ fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
         sense: OffsetSense::GlobalMinusLocal,
         ..interpretation()
     };
-    let observation = checked(binding()?.observe(ingress(), report, inverse))?;
+    let observation = checked(binding()?.observe(ReceivedOffset::new(ingress(), report), inverse))?;
     assert_eq!(observation.sample.target.anchor().ticks, 8);
     let unsigned = Interpretation {
         encoding: OffsetEncoding::Unsigned,
         ..interpretation()
     };
     assert_eq!(
-        binding()?.observe(ingress(), report, unsigned),
+        binding()?.observe(ReceivedOffset::new(ingress(), report), unsigned),
         Err(Error::Offset)
     );
 
@@ -205,7 +212,7 @@ fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
     positive[12..20].copy_from_slice(&[0, 0, 0, 0, 7, 0, 0, 0]);
     let positive = checked(MloOffset::parse(&positive))?;
     assert_eq!(
-        checked(binding()?.observe(ingress(), positive, unsigned))?
+        checked(binding()?.observe(ReceivedOffset::new(ingress(), positive), unsigned))?
             .sample
             .target
             .anchor()
@@ -219,8 +226,7 @@ fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
     for encoding in [OffsetEncoding::Unsigned, OffsetEncoding::TwosComplement] {
         assert_eq!(
             binding()?.observe(
-                ingress(),
-                half,
+                ReceivedOffset::new(ingress(), half),
                 Interpretation {
                     encoding,
                     ..interpretation()
@@ -307,8 +313,29 @@ fn binding_rejects_foreign_clocks_and_invalid_routing() {
 }
 
 #[test]
-fn packet_timestamp_retains_hardware_clock_boundary_and_boot() -> TestResult {
-    let domain = Domain {
+fn typed_htt_event_rejects_nonexact_clock_reports() -> TestResult {
+    let report = checked(MloOffset::parse(&REPORT))?;
+    assert_eq!(
+        checked(htt::Event::parse(&REPORT))?,
+        htt::Event::MloOffset(report)
+    );
+    for len in 4..REPORT.len() {
+        assert_eq!(
+            htt::Event::parse(&REPORT[..len]),
+            Err(htt::Error::ClockOffset(Error::Length))
+        );
+    }
+    let mut oversized = REPORT.to_vec();
+    oversized.push(0);
+    assert_eq!(
+        htt::Event::parse(&oversized),
+        Err(htt::Error::ClockOffset(Error::Length))
+    );
+    Ok(())
+}
+
+const fn packet_domain() -> Domain {
+    Domain {
         clock: Clock {
             domain: nz(32),
             hz: nz(320_000_000),
@@ -317,24 +344,109 @@ fn packet_timestamp_retains_hardware_clock_boundary_and_boot() -> TestResult {
             radio: radio(),
             counter: nz(33),
         },
-    };
-    let b = checked(PacketBinding::new(ingress(), radio(), domain))?;
-    let time = CrossTime::around(
-        Stamp {
-            clock: domain.clock,
-            ticks: 42,
-        },
-        -3,
-        5,
-    );
-    for direction in [Direction::Tx, Direction::Rx] {
-        let timestamp = checked(b.qualify(ingress(), direction, Boundary::Unknown, time))?;
-        assert_eq!(timestamp.direction(), direction);
-        assert_eq!(timestamp.boundary(), Boundary::Unknown);
-        assert_eq!(timestamp.radio(), radio());
-        assert_eq!(timestamp.domain(), domain);
-        assert_eq!(timestamp.time(), time);
     }
+}
+
+#[test]
+fn monitor_fields_preserve_presence_identity_and_exact_full_width() -> TestResult {
+    let common = Common {
+        start: Some(Start {
+            phy_id: 0x1234,
+            channel: 1,
+            frequency: 2412,
+            timestamp: 0xffff_ffff_0123_4567,
+        }),
+        timing: Some(Timing {
+            tsft: 0x1234_5678_89ab_cdef,
+            duration: 123,
+        }),
+        ..Common::default()
+    };
+    let users = [User::default(); USERS];
+    let report = Report {
+        ppdu: 0xfeed_1234,
+        common: &common,
+        users: &users,
+    };
+    let domain = packet_domain();
+    for (field, raw) in [
+        (PacketField::MonitorStart, 0xffff_ffff_0123_4567),
+        (PacketField::MonitorTsft, 0x1234_5678_89ab_cdef),
+    ] {
+        let evidence =
+            PacketEvidence::monitor(ingress(), report, field).ok_or("missing RX evidence")?;
+        assert_eq!(evidence.ppdu(), 0xfeed_1234);
+        assert_eq!(evidence.raw(), raw);
+        assert_eq!(evidence.field(), field);
+        assert_eq!(evidence.field().bits(), 64);
+        assert_eq!(evidence.ingress(), ingress());
+        let b = checked(PacketBinding::new(ingress(), radio(), field, domain))?;
+        let time = CrossTime::around(
+            Stamp {
+                clock: domain.clock,
+                ticks: raw,
+            },
+            -3,
+            5,
+        );
+        let observation = checked(b.qualify(evidence, Boundary::Unknown, time))?;
+        assert_eq!(observation.evidence, evidence);
+        assert_eq!(observation.timestamp.direction(), Direction::Rx);
+        assert_eq!(observation.timestamp.boundary(), Boundary::Unknown);
+        assert_eq!(observation.timestamp.radio(), radio());
+        assert_eq!(observation.timestamp.domain(), domain);
+        assert_eq!(observation.timestamp.time(), time);
+        let wrong_ticks = CrossTime::point(Stamp {
+            clock: domain.clock,
+            ticks: raw ^ (1 << 32),
+        });
+        assert_eq!(
+            b.qualify(evidence, Boundary::Unknown, wrong_ticks),
+            Err(Error::Packet)
+        );
+        let other_clock = CrossTime::point(Stamp {
+            clock: domains().0.clock,
+            ticks: raw,
+        });
+        assert!(b.qualify(evidence, Boundary::Unknown, other_clock).is_err());
+    }
+    let absent = Common::default();
+    let empty = Report {
+        common: &absent,
+        ..report
+    };
+    for field in [PacketField::MonitorStart, PacketField::MonitorTsft] {
+        assert_eq!(PacketEvidence::monitor(ingress(), empty, field), None);
+    }
+    assert_eq!(
+        PacketEvidence::monitor(ingress(), report, PacketField::TqmRateTsf),
+        None
+    );
+    Ok(())
+}
+
+fn completion(words: [u32; 8]) -> TestResult<Completion> {
+    let mut bytes = [0; 32];
+    for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *chunk = word.to_le_bytes();
+    }
+    checked(Completion::parse(&bytes))
+}
+
+#[test]
+fn completion_fields_require_original_format_and_qualified_counter_extension() -> TestResult {
+    let words = [
+        0,
+        0,
+        0,
+        0x8012_3456,
+        (0x4abcd << 13) | 0x17,
+        1,
+        0x89ab_cdef,
+        0,
+    ];
+    let entry = completion(words)?;
+    let domain = packet_domain();
     let stale = Ingress {
         boot: BootIdentity {
             generation: nz(3),
@@ -342,22 +454,68 @@ fn packet_timestamp_retains_hardware_clock_boundary_and_boot() -> TestResult {
         },
         ..ingress()
     };
+    for (field, raw, bits) in [
+        (PacketField::TqmCompletion, 0x4abcd, 19),
+        (PacketField::TqmRateTsf, 0x89ab_cdef, 32),
+    ] {
+        let evidence = PacketEvidence::tqm(ingress(), entry, field).ok_or("missing TX evidence")?;
+        assert_eq!(evidence.ppdu(), 0x12_3456);
+        assert_eq!(evidence.raw(), raw);
+        assert_eq!(evidence.field().bits(), bits);
+        let b = checked(PacketBinding::new(ingress(), radio(), field, domain))?;
+        let ticks = 0x1000_0000_0000 | raw;
+        let time = CrossTime::point(Stamp {
+            clock: domain.clock,
+            ticks,
+        });
+        let result = checked(b.qualify(evidence, Boundary::Unknown, time))?;
+        assert_eq!(result.evidence, evidence);
+        assert_eq!(result.timestamp.direction(), Direction::Tx);
+        assert_eq!(result.timestamp.time(), time);
+        let wrong = CrossTime::point(Stamp {
+            clock: domain.clock,
+            ticks: ticks + 1,
+        });
+        assert_eq!(
+            b.qualify(evidence, Boundary::Unknown, wrong),
+            Err(Error::Packet)
+        );
+        let stale_evidence = PacketEvidence::tqm(stale, entry, field).ok_or("stale evidence")?;
+        assert_eq!(
+            b.qualify(stale_evidence, Boundary::Unknown, time),
+            Err(Error::Identity)
+        );
+        let other_field = if field == PacketField::TqmCompletion {
+            PacketField::TqmRateTsf
+        } else {
+            PacketField::TqmCompletion
+        };
+        let other = PacketEvidence::tqm(ingress(), entry, other_field).ok_or("other field")?;
+        assert_eq!(
+            b.qualify(other, Boundary::Unknown, time),
+            Err(Error::Packet)
+        );
+    }
+    for (word, value) in [(2, 3), (2, 1 << 31), (3, 0x12_3456)] {
+        let mut invalid = words;
+        invalid[word] = value;
+        let entry = completion(invalid)?;
+        for field in [PacketField::TqmCompletion, PacketField::TqmRateTsf] {
+            assert_eq!(PacketEvidence::tqm(ingress(), entry, field), None);
+        }
+    }
+    let mut no_rate = words;
+    no_rate[5] = 0;
+    let entry = completion(no_rate)?;
     assert_eq!(
-        b.qualify(stale, Direction::Rx, Boundary::PhyStart, time),
-        Err(Error::Identity)
+        PacketEvidence::tqm(ingress(), entry, PacketField::TqmRateTsf),
+        None
     );
-    let other_time = CrossTime::point(Stamp {
-        clock: domains().0.clock,
-        ticks: 42,
-    });
-    assert!(
-        b.qualify(ingress(), Direction::Rx, Boundary::PhyStart, other_time)
-            .is_err()
-    );
+    assert!(PacketEvidence::tqm(ingress(), entry, PacketField::TqmCompletion).is_some());
     let host = Domain {
         class: Class::HostMonotonic(nz(10)),
         ..domain
     };
-    assert!(PacketBinding::new(ingress(), radio(), host).is_err());
+    assert!(PacketBinding::new(ingress(), radio(), PacketField::TqmCompletion, host).is_err());
     Ok(())
 }

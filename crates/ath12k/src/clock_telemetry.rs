@@ -5,7 +5,7 @@
 //! signedness, direction, correction and measurement uncertainty must be
 //! established for the running firmware before any sample is admitted.
 
-use crate::transport;
+use crate::{htc, htc_ingress, monitor_telemetry, transport, wbm};
 use core::num::NonZeroU16;
 use wireless_mac80211::{
     clock_correlation::{
@@ -24,6 +24,10 @@ pub enum Error {
     Length,
     /// The payload is not an MLO timing indication.
     Message,
+    /// A validated ingress extent is absent from the returned packet.
+    Extent,
+    /// Packet timestamp evidence does not match the qualified source or ticks.
+    Packet,
     /// Firmware boot, radio selector or frequency does not match.
     Identity,
     /// Clock type, incarnation or nominal rate does not match.
@@ -134,6 +138,61 @@ impl MloOffset {
     }
 }
 
+/// Original timing indication qualified only by the actual transport ingress.
+/// The firmware selector is not a trusted radio identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReceivedOffset {
+    ingress: transport::Radio,
+    report: MloOffset,
+}
+
+impl ReceivedOffset {
+    /// Associate a decoded capture with its independently known ingress.
+    #[must_use = "retain the original report with its transport radio"]
+    pub const fn new(ingress: transport::Radio, report: MloOffset) -> Self {
+        Self { ingress, report }
+    }
+
+    /// Extract timing evidence from either of the original HTT receive paths.
+    /// Call with the validated event and its exact returned CPU packet owner.
+    /// Neither WMI payloads nor non-timing HTT events are timing reports.
+    ///
+    /// # Errors
+    /// Invalid returned extent or malformed recognized HTT timing report.
+    pub fn from_ingress(
+        ingress: transport::Radio,
+        event: htc_ingress::Event,
+        packet: &[u8],
+    ) -> Result<Option<Self>, Error> {
+        let (htc_ingress::Event::Service {
+            service: htc::Service::HTT,
+            payload: extent,
+            ..
+        }
+        | htc_ingress::Event::RawHtt(extent)) = event
+        else {
+            return Ok(None);
+        };
+        let bytes = extent.bytes(packet).ok_or(Error::Extent)?;
+        if bytes.first() != Some(&MLO_OFFSET_ID) {
+            return Ok(None);
+        }
+        Ok(Some(Self::new(ingress, MloOffset::parse(bytes)?)))
+    }
+
+    /// Host-owned original transport identity, not decoded from the report.
+    #[must_use = "retain the original transport radio"]
+    pub const fn ingress(self) -> transport::Radio {
+        self.ingress
+    }
+
+    /// Exact firmware report, including unqualified fields.
+    #[must_use = "retain the original timing evidence"]
+    pub const fn report(self) -> MloOffset {
+        self.report
+    }
+}
+
 /// Firmware-qualified representation of the whole-microsecond offset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OffsetEncoding {
@@ -222,10 +281,10 @@ impl Binding {
     /// Wrong boot, selector, frequency, ambiguous offset or invalid interval.
     pub fn observe(
         self,
-        ingress: transport::Radio,
-        report: MloOffset,
+        received: ReceivedOffset,
         interpretation: Interpretation,
     ) -> Result<Observation, Error> {
+        let ReceivedOffset { ingress, report } = received;
         let selector = report.selector();
         if self.ingress != ingress
             || u32::from(selector.pdev) != ingress.firmware_pdev
@@ -284,26 +343,168 @@ pub struct Observation {
     pub sample: Sample,
 }
 
-/// Boot-bound qualification of a raw packet hardware counter.
+/// Exact hardware field, rather than an inferred common TSF clock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PacketField {
+    /// RX monitor PPDU-start timestamp (64 bits).
+    MonitorStart,
+    /// RX monitor end timing TSFT field (64 bits).
+    MonitorTsft,
+    /// TQM completion timestamp (19 bits).
+    TqmCompletion,
+    /// TQM rate-status TSF field (32 bits).
+    TqmRateTsf,
+}
+
+impl PacketField {
+    /// Width of the original wire value, not of its underlying counter.
+    #[must_use = "retain the original timestamp width"]
+    pub const fn bits(self) -> u8 {
+        match self {
+            Self::MonitorStart | Self::MonitorTsft => 64,
+            Self::TqmCompletion => 19,
+            Self::TqmRateTsf => 32,
+        }
+    }
+
+    /// Direction from the original producer, not the clock interpretation.
+    #[must_use = "retain the original packet direction"]
+    pub const fn direction(self) -> Direction {
+        match self {
+            Self::MonitorStart | Self::MonitorTsft => Direction::Rx,
+            Self::TqmCompletion | Self::TqmRateTsf => Direction::Tx,
+        }
+    }
+
+    const fn mask(self) -> u64 {
+        u64::MAX >> (64 - self.bits())
+    }
+}
+
+/// Raw packet timing evidence retained with the original descriptor PPDU
+/// identity. RX and TX PPDU identifiers are independent producer domains.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketEvidence {
+    ingress: transport::Radio,
+    field: PacketField,
+    ppdu: u32,
+    raw: u64,
+}
+
+impl PacketEvidence {
+    /// Extract the requested field from a completed monitor report. Missing
+    /// fields remain absent; the PHY's truncated ID is not the descriptor ID.
+    #[must_use = "preserve raw packet timestamp evidence and absence"]
+    pub const fn monitor(
+        ingress: transport::Radio,
+        report: monitor_telemetry::Report<'_>,
+        field: PacketField,
+    ) -> Option<Self> {
+        let raw = match field {
+            PacketField::MonitorStart => match report.common.start {
+                Some(start) => start.timestamp,
+                None => return None,
+            },
+            PacketField::MonitorTsft => match report.common.timing {
+                Some(timing) => timing.tsft,
+                None => return None,
+            },
+            _ => return None,
+        };
+        Some(Self {
+            ingress,
+            field,
+            ppdu: report.ppdu,
+            raw,
+        })
+    }
+
+    /// Extract the requested field from an original TQM completion with
+    /// valid status. Firmware overlays, internal errors and absent rate
+    /// data are not interpreted as timestamps.
+    #[must_use = "preserve raw completion timing evidence and absence"]
+    pub const fn tqm(
+        ingress: transport::Radio,
+        completion: wbm::Completion,
+        field: PacketField,
+    ) -> Option<Self> {
+        if completion.internal_error() {
+            return None;
+        }
+        let Some(status) = completion.tqm() else {
+            return None;
+        };
+        if !status.details_valid {
+            return None;
+        }
+        let raw = match field {
+            PacketField::TqmCompletion => status.timestamp as u64,
+            PacketField::TqmRateTsf => match status.rate {
+                Some(rate) => rate.tsf as u64,
+                None => return None,
+            },
+            _ => return None,
+        };
+        Some(Self {
+            ingress,
+            field,
+            ppdu: status.ppdu,
+            raw,
+        })
+    }
+
+    /// Actual original radio and firmware boot.
+    #[must_use = "retain packet provenance"]
+    pub const fn ingress(self) -> transport::Radio {
+        self.ingress
+    }
+
+    /// Original field, including its direction and width.
+    #[must_use = "retain packet provenance"]
+    pub const fn field(self) -> PacketField {
+        self.field
+    }
+
+    /// Original producer-local PPDU identity.
+    #[must_use = "retain the original descriptor identity"]
+    pub const fn ppdu(self) -> u32 {
+        self.ppdu
+    }
+
+    /// Unextended hardware wire value.
+    #[must_use = "retain raw timestamp evidence"]
+    pub const fn raw(self) -> u64 {
+        self.raw
+    }
+}
+
+/// Boot-bound qualification of one exact packet timestamp field.
 ///
-/// Low-word-only observations must first be extended by a qualified
-/// shared counter owner; no absent high word is synthesized here.
+/// A shared, qualified counter owner must extend narrow observations before
+/// admission; the binding checks that the supplied extended anchor actually
+/// contains the original low bits. It does not manufacture high bits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PacketBinding {
     ingress: transport::Radio,
     radio: Radio,
+    field: PacketField,
     domain: Domain,
 }
 
 impl PacketBinding {
-    /// Associate a qualified packet clock with its actual owning radio.
+    /// Associate an exact hardware field with its qualified clock domain.
     ///
     /// # Errors
     /// Host clock or a clock belonging to another radio/device.
-    pub fn new(ingress: transport::Radio, radio: Radio, domain: Domain) -> Result<Self, Error> {
+    pub fn new(
+        ingress: transport::Radio,
+        radio: Radio,
+        field: PacketField,
+        domain: Domain,
+    ) -> Result<Self, Error> {
         PacketTimestamp::new(
             radio,
-            Direction::Rx,
+            field.direction(),
             Boundary::Unknown,
             domain,
             CrossTime::point(Stamp {
@@ -314,30 +515,48 @@ impl PacketBinding {
         Ok(Self {
             ingress,
             radio,
+            field,
             domain,
         })
     }
 
-    /// Attach original packet direction, boundary and measurement uncertainty.
+    /// Attach explicit physical boundary and measurement uncertainty to
+    /// the original source field. The anchor must be the same raw counter
+    /// observation, not a convenient nearby counter or software timestamp.
     ///
     /// # Errors
-    /// Stale ingress, foreign clock or an ambiguous timestamp interval.
+    /// Stale ingress, wrong field or ticks, foreign clock or ambiguous interval.
     pub fn qualify(
         self,
-        ingress: transport::Radio,
-        direction: Direction,
+        evidence: PacketEvidence,
         boundary: Boundary,
         time: CrossTime,
-    ) -> Result<PacketTimestamp, Error> {
-        if ingress != self.ingress {
+    ) -> Result<PacketObservation, Error> {
+        if evidence.ingress != self.ingress {
             return Err(Error::Identity);
         }
-        Ok(PacketTimestamp::new(
+        if evidence.field != self.field || time.anchor().ticks & self.field.mask() != evidence.raw {
+            return Err(Error::Packet);
+        }
+        let timestamp = PacketTimestamp::new(
             self.radio,
-            direction,
+            self.field.direction(),
             boundary,
             self.domain,
             time,
-        )?)
+        )?;
+        Ok(PacketObservation {
+            evidence,
+            timestamp,
+        })
     }
+}
+
+/// Qualified packet clock observation with the original source evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketObservation {
+    /// Actual original hardware timestamp and producer identity.
+    pub evidence: PacketEvidence,
+    /// Shared qualified timestamp.
+    pub timestamp: PacketTimestamp,
 }
