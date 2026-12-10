@@ -2234,7 +2234,7 @@ impl Transport {
         else {
             return Err(Error::UlOfdma(ul_ofdma::Error::Wire));
         };
-        let route = ticket.route();
+        let route = self.ul_ofdma.route_for(ticket).map_err(Error::UlOfdma)?;
         if self.ul_ofdma_route(route) != Ok(endpoint)
             || self.ul_vdev_revision != self.vdev_revision
             || self.ul_program != self.regulatory.programmed_ticket()
@@ -2315,8 +2315,9 @@ impl Transport {
     /// # Errors
     /// Wrong original ticket or phase.
     pub fn retire_ul_ofdma_fenced(&mut self, ticket: ul_ofdma::Ticket) -> Result<(), Error> {
+        let route = self.ul_ofdma.route_for(ticket).map_err(Error::UlOfdma)?;
         self.ul_ofdma
-            .fenced(ticket.route(), ticket.generation())
+            .fenced(route, ticket.generation())
             .map_err(Error::UlOfdma)
     }
 

@@ -519,15 +519,15 @@ impl Rx {
 /// Original retained command identity. Only the transaction mints it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ticket {
-    route: Route,
+    vif: VifTarget,
     generation: NonZeroU64,
 }
 
 impl Ticket {
-    /// Original AP route.
+    /// Original AP incarnation; the full route remains in retained storage.
     #[must_use]
-    pub const fn route(self) -> Route {
-        self.route
+    pub const fn vif(self) -> VifTarget {
+        self.vif
     }
 
     /// Nonreused command incarnation.
@@ -705,9 +705,16 @@ impl Transaction {
     #[must_use]
     pub fn ticket(&self) -> Option<Ticket> {
         self.prepared.as_ref().map(|prepared| Ticket {
-            route: prepared.route,
+            vif: prepared.route.vif,
             generation: prepared.generation,
         })
+    }
+
+    pub(crate) fn route_for(&self, ticket: Ticket) -> Result<Route, Error> {
+        if self.ticket() != Some(ticket) {
+            return Err(Error::Identity);
+        }
+        Ok(self.header()?.route)
     }
 
     pub(crate) fn check_armed(&self, generation: NonZeroU64) -> Result<(), Error> {

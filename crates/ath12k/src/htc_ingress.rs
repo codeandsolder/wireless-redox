@@ -443,7 +443,7 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
             ul_ofdma::Event::Rx(observation) => observation.latency_ns,
         };
         Ok(Event::UlOfdma {
-            vif: ticket.route().vif,
+            vif: ticket.vif(),
             generation: ticket.generation(),
             latency_ns,
             payload,

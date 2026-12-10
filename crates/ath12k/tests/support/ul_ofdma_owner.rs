@@ -247,7 +247,7 @@ fn manual_ul_requires_advertised_service_and_exact_geometry() -> Result<(), Stri
         let frame = check(transport.prepare_ul_ofdma(req, peers))?;
         let ticket = frame.ticket();
         assert_eq!(ticket.generation(), ONE);
-        assert_eq!(ticket.route(), req.route);
+        assert_eq!(ticket.vif(), req.route.vif);
         assert_eq!(&frame.bytes()[8..12], &0x4d001_u32.to_le_bytes());
         assert_eq!(transport.ul_ofdma_phase(), Phase::Armed);
         assert!(transport.ul_ofdma_ticket().is_none());
