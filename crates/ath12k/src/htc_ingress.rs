@@ -234,21 +234,12 @@ impl Event {
                 service,
                 payload,
                 poll_tx_pipe,
-            } => Self::Service {
-                endpoint,
-                service,
-                payload: Extent::from_payload(8, payload),
-                poll_tx_pipe,
-            },
+            } => Self::from_service(endpoint, service, payload, poll_tx_pipe),
             Inbound::Regulatory {
                 notice,
                 payload,
                 poll_tx_pipe,
-            } => Self::Regulatory {
-                notice,
-                payload: Extent::from_payload(8, payload),
-                poll_tx_pipe,
-            },
+            } => Self::from_regulatory(notice, payload, poll_tx_pipe),
             Inbound::Echo {
                 receipt,
                 poll_tx_pipe,
@@ -294,12 +285,7 @@ impl Event {
                 payload,
                 observation,
                 poll_tx_pipe,
-            } => Self::Twt {
-                radio,
-                payload: Extent::from_payload(8, payload),
-                observation,
-                poll_tx_pipe,
-            },
+            } => Self::from_twt(radio, payload, observation, poll_tx_pipe),
             Inbound::BeaconStatus {
                 observation,
                 poll_tx_pipe,
@@ -324,20 +310,74 @@ impl Event {
             Inbound::MloOffset {
                 report,
                 poll_tx_pipe,
-            } => Self::MloOffset {
-                report,
-                poll_tx_pipe,
-            },
+            } => Self::from_offset(report, poll_tx_pipe),
             Inbound::ClockSnapshot {
                 report,
                 poll_tx_pipe,
-            } => Self::ClockSnapshot {
-                report,
-                poll_tx_pipe,
-            },
+            } => Self::from_snapshot(report, poll_tx_pipe),
             Inbound::RawHtt(payload) => Self::RawHtt(Extent::from_payload(0, payload)),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
+        }
+    }
+
+    const fn from_service(
+        endpoint: Endpoint,
+        service: Service,
+        payload: &[u8],
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Service {
+            endpoint,
+            service,
+            payload: Extent::from_payload(8, payload),
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_regulatory(
+        notice: wmi_regulatory::Notice,
+        payload: &[u8],
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Regulatory {
+            notice,
+            payload: Extent::from_payload(8, payload),
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_twt(
+        radio: transport::Radio,
+        payload: &[u8],
+        observation: Option<crate::twt_dialog::owner::Observation>,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Twt {
+            radio,
+            payload: Extent::from_payload(8, payload),
+            observation,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_offset(
+        report: Result<ReceivedOffset, clock_telemetry::Error>,
+        poll_tx_pipe: Option<u8>,
+    ) -> Self {
+        Self::MloOffset {
+            report,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_snapshot(
+        report: Result<ReceivedSnapshot, clock_telemetry::Error>,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::ClockSnapshot {
+            report,
+            poll_tx_pipe,
         }
     }
 
