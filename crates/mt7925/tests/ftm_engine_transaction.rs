@@ -16,7 +16,8 @@ const EPOCH: Epoch = Epoch {
 
 use wireless_mt7925::ftm::engine::{
     Banks, CoefficientImage, EngineFailure, EngineFault, EngineHistory, EngineInput, EngineIo,
-    EngineOwner, EngineProgress, EngineTransaction, SelectorReadback, measure,
+    EngineOwner, EngineProgress, EngineTransaction, ReportInput, ReportProgress, ReportTransaction,
+    SelectorReadback, measure,
 };
 
 const STATUS: u32 = 0x830a_5e88;
@@ -682,5 +683,87 @@ fn coefficient_certificate_is_consumed_on_partial_upload_and_restored_only_on_su
     fresh.fail_write = Some(fresh.writes + 1);
     assert!(measure(&mut fresh, input()?, &mut history, 20_000).is_err());
     assert_eq!(fresh.resident, None);
+    Ok(())
+}
+
+#[test]
+fn report_transaction_binds_correction_to_original_input_and_completed_owner() -> Result<(), String>
+{
+    use wireless_ieee80211::scatter::Span;
+    use wireless_mt7925::ftm::{PhyTimingInput, TimingReport, correction::TableAdjustment};
+
+    // Original first NZPjJa fresh report and coherent PHY/ancillary words.
+    // The test device supplies a controlled two-stage power prefix, whose
+    // independent RV32 estimator output is 90, rather than the live 1028.
+    let bytes = [
+        0x30, 0x00, 0x00, 0x27, 0xd4, 0x06, 0x40, 0x03, 0x02, 0x01, 0x4c, 0x04, 0x08, 0x5b, 0x70,
+        0x07, 0xd6, 0x35, 0x2e, 0x2e, 0x10, 0xc6, 0xa0, 0xc4, 0x00, 0x00, 0x1a, 0x10, 0x01, 0x07,
+        0x13, 0x41, 0x7e, 0x9a, 0xff, 0xff, 0xd1, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00,
+    ];
+    let report = TimingReport::parse(Span::linear(&bytes))
+        .map_err(|e| format!("{e:?}"))?
+        .input();
+    let input = ReportInput {
+        report,
+        phy: PhyTimingInput {
+            words: [
+                1380,
+                2_097_154,
+                1_325_412_104,
+                1_602_452_480,
+                131_933_872,
+                67_371_008,
+                537_005_056,
+            ],
+            width_config: 2_147_483_648,
+        },
+        physical: 0,
+        ancillary: [16_842_752, 2_149_553_972, 537_005_056],
+        table: TableAdjustment::Disabled,
+        bias: -32,
+    };
+    let mut device = Device::new();
+    let owner = device.verify_owner().map_err(|e| format!("{e:?}"))?;
+    let mut tx =
+        ReportTransaction::new(owner, input, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .map_err(|_| "report transaction")?;
+    let complete = loop {
+        match tx
+            .advance(&mut device, NonZeroU32::new(32).ok_or("batch")?)
+            .map_err(|e| format!("{e:?}"))?
+        {
+            ReportProgress::Pending => {}
+            ReportProgress::Complete(result) => break result,
+        }
+    };
+    assert_eq!(complete.owner, owner);
+    assert_eq!(complete.report, report);
+    assert_eq!(complete.measurement.estimate.raw(), 90);
+    assert_eq!(complete.correction.pair.first, 3_298_870_772);
+    assert_eq!(complete.correction.pair.second, 3_298_317_870);
+    assert_eq!(complete.correction.next_bias, -32);
+    assert_eq!(complete.image, CoefficientImage::Normal);
+    assert_eq!(tx.into_history().residual(), Some(8));
+    device.idle();
+
+    let mut wrong = input;
+    wrong.phy.words[3] |= 1 << 22;
+    assert!(
+        ReportTransaction::new(owner, wrong, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .is_err()
+    );
+    let mut tx =
+        ReportTransaction::new(owner, input, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .map_err(|_| "report transaction")?;
+    let mut device = Device::new();
+    assert_eq!(
+        tx.advance(&mut device, NonZeroU32::MIN)
+            .map_err(|e| format!("{e:?}"))?,
+        ReportProgress::Pending
+    );
+    device.report = NonZeroU64::new(2).ok_or("second report")?;
+    assert!(tx.advance(&mut device, NonZeroU32::MIN).is_err());
+    assert_eq!(tx.into_history().residual(), None);
     Ok(())
 }
