@@ -6,6 +6,7 @@
 //! an independently identified firmware image and validated capture decoder.
 //! Neither source is an authorization to skip calibration or transmit.
 
+pub mod exchange;
 pub mod latency;
 pub mod retention;
 
