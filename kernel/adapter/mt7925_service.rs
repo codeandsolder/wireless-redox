@@ -403,6 +403,7 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
         owner: &mut hif::Owner,
         policy: &mut pm::Owner,
         filter: &mut filter::Owner,
+        validate_gate: impl FnOnce() -> Result,
     ) -> core::result::Result<(), PowerFailure>
     where
         T: DataTx,
@@ -416,6 +417,8 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
             .with_transport(|transport| policy.resume(transport, owner))
             .map_err(PowerFailure::Kernel)?
             .map_err(PowerFailure::Protocol)?;
+        // Do not reopen publication merely because the MCU event returned.
+        validate_gate().map_err(PowerFailure::Kernel)?;
         // HIF ring retention does not qualify RFCR retention. Rebuild the
         // previous receive classes with the global drop bit cleared.
         filter.invalidate();

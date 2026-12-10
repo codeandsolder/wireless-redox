@@ -377,6 +377,7 @@ pub struct Board<'a> {
     installation: Installation<'a>,
     scan_layout: crate::scan::retirement::Layout,
     station_layout: crate::station::retirement::Layout,
+    hif_layout: crate::hif::PcieGateLayout,
     unii: u8,
     eht: bool,
 }
@@ -407,6 +408,7 @@ impl<'a> Board<'a> {
             crate::scan::retirement::Layout::qualify(digests).ok_or(Error::Firmware)?;
         let station_layout =
             crate::station::retirement::Layout::qualify(digests).ok_or(Error::Firmware)?;
+        let hif_layout = crate::hif::PcieGateLayout::qualify(digests).ok_or(Error::Firmware)?;
         let clc = clc.ok_or(Error::Firmware)?;
         if !caps.firmware_regulatory()
             || clc
@@ -433,6 +435,7 @@ impl<'a> Board<'a> {
             installation,
             scan_layout,
             station_layout,
+            hif_layout,
             unii,
             eht: caps.phy.supports_eht()
                 && clc
@@ -457,6 +460,12 @@ impl<'a> Board<'a> {
     #[must_use = "retain the qualified station layout for retirement"]
     pub const fn station_layout(self) -> crate::station::retirement::Layout {
         self.station_layout
+    }
+
+    /// Exact firmware `PCIe` HIF hardware gate layout.
+    #[must_use = "retain the qualified HIF gate layout"]
+    pub const fn hif_layout(self) -> crate::hif::PcieGateLayout {
+        self.hif_layout
     }
 
     /// Original native country control input.

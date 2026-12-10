@@ -140,6 +140,7 @@ pub(crate) struct Context {
     images: Images,
     inventory: Option<device_config::Inventory>,
     station_layout: Option<wireless_mt7925::station::retirement::Layout>,
+    hif_layout: Option<hif::PcieGateLayout>,
     radio: regulatory::Regulatory,
     host_gate: Arc<regulatory_gate::Gate>,
     scan_routes: Arc<mt7925_scan::Routes>,
@@ -295,6 +296,7 @@ impl Context {
         {
             return Err(Failure::Kernel(EBUSY));
         }
+        let layout = self.hif_layout.ok_or(Failure::Kernel(ENODEV))?;
         if let Err(error) = engine.suspend_hif(&mut self.hif, &mut self.sleep_policy) {
             if !engine.ordinary_admitted() {
                 self.power = PowerState::Faulted;
@@ -304,6 +306,7 @@ impl Context {
         // Every subsequent failure retains closed submission and requires
         // recovery; don't pretend a partial suspend is an awake device.
         self.power = PowerState::Faulted;
+        Self::observe_hif_gate(&self.control, layout, true).map_err(Failure::Kernel)?;
         let pause = registered.pause_and_join();
         if !pause.succeeded() {
             return Err(Failure::Pause(pause));
@@ -355,6 +358,7 @@ impl Context {
         {
             return Err(Failure::Kernel(EBUSY));
         }
+        let layout = self.hif_layout.ok_or(Failure::Kernel(ENODEV))?;
         if self.power == PowerState::Sleeping {
             self.power = PowerState::Faulted;
             let mut port = ControlPlane::port(&self.control);
@@ -371,6 +375,7 @@ impl Context {
             &mut self.hif,
             &mut self.sleep_policy,
             &mut self.receive_filter.lock(),
+            || Self::observe_hif_gate(&self.control, layout, false),
         );
         match result {
             Ok(()) => {
@@ -393,15 +398,54 @@ impl Context {
 
     /// Bind the independently verified board firmware layout to this
     /// boot epoch. The caller derived it from the retained image bytes.
-    pub(crate) fn qualify_station_layout(
+    pub(crate) fn qualify_retirement_layouts(
         &mut self,
-        layout: wireless_mt7925::station::retirement::Layout,
+        station: wireless_mt7925::station::retirement::Layout,
+        hif: hif::PcieGateLayout,
     ) -> Result {
-        if !self.ready_for(self.resources.epoch()) || self.station_layout.is_some() {
+        if !self.ready_for(self.resources.epoch())
+            || self.station_layout.is_some()
+            || self.hif_layout.is_some()
+        {
             return Err(EBUSY);
         }
-        self.station_layout = Some(layout);
+        self.station_layout = Some(station);
+        self.hif_layout = Some(hif);
         Ok(())
+    }
+
+    /// Check the firmware-owned PCIe HIF gate while publication is closed.
+    /// The suspend flag is stored after event publication; a transient
+    /// incomplete observation must not qualify the hardware transition.
+    fn observe_hif_gate(
+        control: &Arc<ControlPlane>,
+        layout: hif::PcieGateLayout,
+        suspended: bool,
+    ) -> Result {
+        use wireless_mt7925::{boot::Control, mmio::Address};
+        let mut time = LinuxTime;
+        let deadline = time.now_ms().saturating_add(100);
+        let mut port = ControlPlane::port(control);
+        loop {
+            let observation = port
+                .transaction(|regs, _| {
+                    layout.observe(suspended, |address| {
+                        regs.read(Address::Physical(address))
+                            .map_err(boot::Error::Register)
+                    })
+                })
+                .map_err(|_| EIO)?;
+            match observation {
+                hif::GateObservation::Confirmed => return Ok(()),
+                hif::GateObservation::Pending => {}
+                hif::GateObservation::LayoutMismatch => return Err(ENODEV),
+                hif::GateObservation::Unavailable => return Err(EIO),
+            }
+            if time.now_ms() >= deadline {
+                return Err(ETIMEDOUT);
+            }
+            time.sleep_ms(1);
+        }
     }
 
     /// Require actual firmware and PLE retirement before completing the
@@ -837,6 +881,7 @@ impl Context {
                 images,
                 inventory: None,
                 station_layout: None,
+                hif_layout: None,
                 radio: regulatory::Regulatory::new(epoch),
                 host_gate,
                 scan_routes,

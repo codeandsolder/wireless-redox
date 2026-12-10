@@ -690,3 +690,46 @@ Stock kernel, disconnected radio and wired management were preserved;
 the temporary profile and diagnostic module were removed. The test
 qualifies the observed cleanup predicate, not a complete cross-stream
 event fence or native transmit capability.
+
+### HIF gate and sequence qualification (2026-12-10)
+
+The PCIe HIF command dispatch entry at 0x0221bf74/78 is
+7/e00308c4. The suspend handler e00307a6 flushes the four BSS
+contexts through e0087df2 and invokes e0082162(1). The latter
+writes logical fields 0x170140, 141, 143 and 144, through ROM
+82a142, 829e1e and 8306b4. The field table resolves these to bits
+8, 9, 11 and 12 of physical PSE register 0x820c80b4, provided
+the alternate gate-owner selector byte 0x0223009c is zero.
+The suspend flag byte 0x022301a6 is stored after event enqueue
+(e00309c6/e00309e4), so response receipt alone is not confirmation.
+Resume clears the gate and flag.
+
+Two stock-driver experiments with the disconnected radio exercised
+15 suspend/resume cycles and captured 30 successful HIF results
+with status zero and TX/RX idle values of 2. All 45 guarded state
+samples agreed with the 0 -> 0x1b00 -> 0 gate transition and
+0 -> 1 -> 0 firmware flag. The second experiment captured all 15
+nonzero sequence values including wrap from 15 to 1, with exact
+command/event sequence matching. Its 20 HIF results and 10
+additional MCU events arrived on the MCU RX queue; no early TXS
+or token return was observed. Capture losses were zero.
+Suspend response intervals were 16.544--17.323 ms and resume
+7.985--9.806 ms in that experiment, not correctness deadlines.
+No system suspend, DMA shutdown, or bus-ownership change was
+performed. Stock radio management and wired access were restored.
+
+Native transport now matches the dedicated event on the MCU ring
+and its actual command sequence. The exact board firmware digests
+qualify the HIF layout; guarded register observations verify the
+gate and firmware flag before DMA suspension or reopening ordinary
+submissions. Wrong layout, inaccessible registers, or failure to
+observe the transition retain the faulted/closed state. Independent
+tests replay the captured sequence wrap and exercise unrelated
+events, wrong physical ring, stale sequence, and gate transitions.
+
+Evidence: mt7925-control-360-20261208/hif-gate-20261210 and
+hif-wrap-20261210, including raw captures, diagnostic source,
+register samples and SHA256SUMS. HIF is a global operation, not
+a qualified per-WCID event fence. The firmware's RX-ring capacity
+predicate is not proof of ring emptiness or exclusion of deferred
+publication; no WCID reuse authority is granted by this evidence.

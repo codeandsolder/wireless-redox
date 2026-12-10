@@ -84,7 +84,7 @@ pub(crate) fn prepare<'installation, H: Host>(
         .map_err(|_| EINVAL)?
     };
     live.context
-        .qualify_station_layout(board.station_layout())?;
+        .qualify_retirement_layouts(board.station_layout(), board.hif_layout())?;
     boot.profile = board.profile_limits(boot.profile);
     let profile = Profile::new(live.inventory.capabilities, boot.profile).map_err(|_| EINVAL)?;
     let count = profile.bands().map(|band| band.channels().count()).sum();
