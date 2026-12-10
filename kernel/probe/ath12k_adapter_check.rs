@@ -804,7 +804,6 @@ mod startup_codegen {
     > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
-
     #[used]
     static BEACON_PREPARE: fn(
         &Controller,
