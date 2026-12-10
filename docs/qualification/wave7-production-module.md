@@ -1483,3 +1483,64 @@ Shared adapter final ARM64 Kbuild PASS: 1801 functions, maximum
 2016/2048 bytes, exact code 7d67a36e. Object SHA256 b52b618b8e807563f3506d1995079ce5dca4f2fbf9b8eca5bd47f447cae89779.
 Evidence recovery-adapter-{check,stack}-witnesses.log; all three
 target audits now pass.
+
+### 2026-12-10 — Paired recovery binding and packaged firmware direct request
+
+Recovered expired #355 checkpoint 2536686d and integrated #354
+ef832a6b. Corrected REO combined command geometry (b2c6d18d)
+and kept old captured failure status separate from corrected
+40/104-byte command/status lengths (abb99248).
+
+The scheduler permitted overlapping PairOps claims; 82742181
+reconciles #354 48d72a47 with the independent #355 implementation,
+retaining intra-operation monotonic nanosecond deadlines,
+non-cloneable borrowed host permits with both exact setup identities,
+bounded unstable idle sampling and selective resampling. Deadline
+starts before the first start publication and next phase before
+the first ACK, never after both. Known CE/host backpressure waits
+for actual wake sources. Uncertain writes permanently invalidate.
+See #354 849b340e for exact deployed firmware static 200 ms threshold
+and physical ring restoration requirements.
+
+41d14812/1f5a18d4 instantiate the original paired HIF/UserPd binding:
+preflight both private members; retain original setup receipts and
+pending command identity; check both live firmware device identities;
+serialize via the existing group runtime gate; perform mailbox and
+CE operations under both original powered locks. HostStages receives
+borrowed permit and actual retained Members outside powered/HIF locks,
+must reconcile real packet/idle-link/REO/SRNG owners, and cannot
+pretend completion or fence. No physical activation or new worker
+installation yet. 474ede23 instantiates the same binding in the
+shared adapter codegen check.
+
+154 targeted tests across seven suites (16 UMAC), strict Clippy PASS
+on 0510dd47. Final production/adapter code b20032de includes direct
+firmware request and the new adapter witnesses; actual original ABI
+ARM64 production composite PASS 3061 measured functions,
+max 2032/2048 bytes; shared adapter 1847 functions, max 2016/2048.
+331 kernel imports resolved, only generated __this_module unresolved.
+Production SHA256 5092f30104f0d94c691f3fe263c353ac6d08d3e039c7a6b0e7b3945940e09503.
+Adapter SHA256 27a2cb23bcfe1cf9808232da657ade5288f7002c34a7a8c2d44450436d360251.
+Evidence final-{production,adapter}*.log, final-objects.sha256,
+reconciled-{tests,clippy}.log.
+
+Independent historical coldboot branch
+integration/wave7-coldboot-direct-20261210 at a7ec8b6f61dbee0da8c16b689d65226b1e496a07
+is based on exact previously booted b422395b. The old immutable
+Wave7 per-device loader used firmware_request_nowarn, which lacks
+FW_OPT_NOFALLBACK_SYSFS in actual target Linux 6.18.64. Target config
+enables CONFIG_FW_LOADER_USER_HELPER_FALLBACK and fallback_table.c
+defaults to 60 seconds. Missing optional firmware-2.bin is therefore
+a strong explanation for the two observed approximately 61-second
+-110 preboot failures. Use request_firmware_direct for the original
+packaged per-device objects. ENOENT alone means absence; other
+errors and corrupt present files remain fatal. Early acquisition
+failure diagnostics added; no change to MT7925 or other owners.
+95ec6e23 applies the two-file loader fix to production, retaining
+its more complete existing probe_stage logging. Eight historical
+firmware-file tests pass. Actual ARM64 DeviceRef Loader request
+passes w2=1 to wireless_redox_request_firmware, as shown by relocation
+at 0x6a9fc; actual C helper selects direct firmware request.
+Physical confirmation still requires a new qualified coldboot image,
+not modifying historical FIT. Handoffs #354 7596238795,
+#355 7596239555, #272 7596430292, #404 7596431237.
