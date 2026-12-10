@@ -162,11 +162,11 @@ static int irq_receive(struct fixture *fixture, void *handle, bool attached)
 
 	memcpy(delivery.packet.data, irq_data, sizeof(irq_data));
 	init_completion(&delivery.done);
-	hrtimer_setup(&delivery.timer, deliver_irq, CLOCK_MONOTONIC,
-		      HRTIMER_MODE_REL_HARD);
 	ret = qrtr_endpoint_register(&delivery.endpoint, irq_node);
 	if (ret)
 		return ret;
+	hrtimer_setup_on_stack(&delivery.timer, deliver_irq, CLOCK_MONOTONIC,
+			       HRTIMER_MODE_REL_HARD);
 	start = jiffies;
 	hrtimer_start(&delivery.timer, ms_to_ktime(50), HRTIMER_MODE_REL_HARD);
 	if (!attached) {
@@ -191,6 +191,7 @@ static int irq_receive(struct fixture *fixture, void *handle, bool attached)
 	ret = original_receive(handle, &remote, irq_data);
 out:
 	hrtimer_cancel(&delivery.timer);
+	destroy_hrtimer_on_stack(&delivery.timer);
 	qrtr_endpoint_unregister(&delivery.endpoint);
 	if (!ret)
 		pr_info("QRTR RETIREMENT HARDIRQ %s PASS\n",
