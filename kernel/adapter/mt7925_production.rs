@@ -224,6 +224,7 @@ where
     }
 
     pub(crate) fn down(&mut self, registry: &mut Registry<'_, I>, id: InterfaceId) -> DResult<()> {
+        self.release_private_bss(id)?;
         if let Some(scan) = &mut self.scan {
             scan.abort_interface(id);
         }
@@ -232,6 +233,40 @@ where
             .down(registry, &mut self.data, id, Clock::now().ms);
         self.wake();
         result
+    }
+
+    /// Accept the checked command's actual original request allocation
+    /// into a native execution receipt. Only the concrete host may
+    /// supply its acknowledged physical board.
+    #[inline(never)]
+    pub(crate) fn reserve_connection(
+        &mut self,
+        registry: &Registry<'_, I>,
+        mut request: Reservation<'_, '_, RequestBuffer>,
+        board: Arc<wireless_mt7925::board_policy::Board<board_policy::Ranges>>,
+    ) -> DResult<Accepted<Work<P, I, F, G, S>>> {
+        let (Operation::Authenticate(connection)
+        | Operation::Associate(connection)
+        | Operation::Connect(connection)) = request.command().operation
+        else {
+            return Err(dispatch::Error::UNSUPPORTED);
+        };
+        let id = connection.target.id();
+        if connection.target.activation != Some(registry.running(id)?) {
+            return Err(dispatch::Error::STALE);
+        }
+        self.data.connection_command_ready(id)?;
+        let transport = self.management_transport(id)?;
+        let work = KBox::new_uninit(GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
+        // Last fallible operation before transferring the actual request.
+        let original = request.connection_request()?;
+        Ok(Accepted::Execute(Work::Connection(work.write(
+            connection::CommandWork {
+                transport,
+                request: Some(original),
+                board,
+            },
+        ))))
     }
 
     /// Keep the original activation retained until its scan has joined.
@@ -467,6 +502,7 @@ where
     ControlPort(ControlWork<P, I, F, G, S>),
     Key(station_keys::Work<P, I, F, G, S>),
     Port(connection::ManagementTransport<P, I, F, G, S>, PortRequest),
+    Connection(KBox<connection::CommandWork<P, I, F, G, S>>),
 }
 
 pub(crate) enum Completion {
@@ -474,6 +510,7 @@ pub(crate) enum Completion {
     ControlPort(DResult<Response>),
     Key(station_keys::Completion),
     Port(DResult<()>),
+    Connection(DResult<()>),
 }
 
 impl<P, I, F, G, S> Execute for Work<P, I, F, G, S>
@@ -491,6 +528,7 @@ where
             Self::ControlPort(work) => Completion::ControlPort(work.execute()),
             Self::Key(work) => Completion::Key(work.execute()),
             Self::Port(transport, request) => Completion::Port(transport.request_port(request)),
+            Self::Connection(mut work) => Completion::Connection(work.execute()),
         }
     }
 }
@@ -717,7 +755,9 @@ where
                 ))
             }
             Completion::ControlPort(result) => result,
-            Completion::Port(result) => result.map(|()| Response::Ack),
+            Completion::Port(result) | Completion::Connection(result) => {
+                result.map(|()| Response::Ack)
+            }
             Completion::Key(completed) => {
                 let view = self.data.finish_key(registry, completed.route)?;
                 completed.response(view, output)
@@ -779,6 +819,12 @@ where
     }
 
     fn close(&mut self, registry: &mut Registry<'_, I>, _: WiphyId) {
+        while let Some(id) = self.data.next_private_bss() {
+            if let Err(error) = self.release_private_bss(id) {
+                pr_err!("MT7925 private BSS receipt retained: {:?}\n", error);
+                break;
+            }
+        }
         if let Some(scan) = &mut self.scan {
             scan.close();
         }

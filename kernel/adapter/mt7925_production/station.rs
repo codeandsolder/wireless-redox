@@ -224,6 +224,8 @@ pub(crate) struct StationOwner {
     net: Net,
     pub(crate) native: KBox<mlme::Station>,
     pub(crate) connection: Option<Connection<RequestBuffer>>,
+    pub(crate) selected_channel: Option<wireless_mt7925::control::ChannelContext>,
+    pub(crate) private_bss: Option<dispatch::bss::Hold>,
     pub(crate) prepared: Option<ManagementContext>,
     client_rf: Option<ClientRf>,
     pub(crate) association_offer: Option<wireless_mt7925::control::AssociationOffer>,
@@ -233,7 +235,7 @@ pub(crate) struct StationOwner {
     links: Arena<Option<LinkOwner>>,
     management: Arena<Option<management_rx::Binding>>,
     management_tx: management_tx::Slot,
-    management_effect: Option<mlme::Effect>,
+    pub(crate) management_effect: Option<mlme::Effect>,
     pmf_notices: pmf::NoticeGate,
     pmf_inflight: Option<NoticeRoute>,
     key_pending: Option<KeyRoute>,
@@ -258,6 +260,8 @@ impl StationOwner {
             net,
             native,
             connection: None,
+            selected_channel: None,
+            private_bss: None,
             prepared: None,
             client_rf: None,
             association_offer: None,
@@ -1326,6 +1330,28 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     }
 
     /// Locate the original retained effect without a separate interface list.
+    pub(crate) fn next_private_bss(&self) -> Option<InterfaceId> {
+        self.stations
+            .iter()
+            .flatten()
+            .find(|owner| owner.private_bss.is_some())
+            .map(|owner| owner.id)
+    }
+
+    /// New SME commands cannot overwrite outstanding native effects,
+    /// prior management transmissions or an administrative drain.
+    pub(crate) fn connection_command_ready(&mut self, id: InterfaceId) -> dispatch::Result<()> {
+        let owner = self.station_mut(id)?;
+        if owner.management_effect.is_some()
+            || owner.management_tx.occupied()
+            || owner.admin_effect.is_some()
+            || owner.mlme_inflight.is_some()
+        {
+            return Err(dispatch::Error::BUSY);
+        }
+        Ok(())
+    }
+
     pub(crate) fn next_management_effect(&self) -> Option<InterfaceId> {
         self.stations
             .iter()
@@ -2006,6 +2032,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         }
         let result = Connection::drained(&mut owner.connection, &mut owner.native, ticket, now);
         if let Ok(retired) = &result {
+            owner.selected_channel = None;
             owner.prepared = None;
             owner.association_offer = None;
             owner.association_ies = None;
@@ -3016,6 +3043,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || self.faulted.is_some()
             || owner.peer.is_some()
             || owner.connection.is_some()
+            || owner.selected_channel.is_some()
+            || owner.private_bss.is_some()
             || owner.client_rf.is_some()
             || owner.native.current().is_some()
             || owner.activation.is_some()

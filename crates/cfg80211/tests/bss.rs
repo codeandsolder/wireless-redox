@@ -52,7 +52,8 @@ fn shared_hidden_beacon_both_arrival_orders() -> TestResult {
             assert_eq!(view.hidden_beacon, Some(root));
             assert_eq!(view.beacon.ok_or("hidden beacon")?.ies.as_ptr(), ie_ptr);
         }
-        let hold = checked(cache.select(selection(b"second"), 23, |v| v.id == second))?;
+        let (hold, ()) =
+            checked(cache.select(selection(b"second"), 23, |v| (v.id == second).then_some(())))?;
         let root_update = frame(PEER, Some(b""), false, 40)?;
         let replacement_ptr = root_update.as_ptr().wrapping_add(36);
         let replaced = checked(cache.inform(root_update, meta(40, FREQ)))?;
@@ -264,7 +265,7 @@ fn preferred_probe_and_latest_fixed_fields_are_independent() -> TestResult {
     assert_eq!(view.preferred.metadata.seen_ms, 10);
     assert_eq!(view.latest().metadata.seen_ms, 20);
     assert_eq!(view.latest().timestamp, 2);
-    assert!(cache.select(selection(b"name"), 20, |_| true).is_err());
+    assert!(cache.select(selection(b"name"), 20, |_| Some(())).is_err());
     let delayed = frame(PEER, Some(b"name"), true, 3)?;
     assert_eq!(checked(cache.inform(delayed, meta(15, FREQ)))?.id, first);
     let view = cache.view(first, 20).ok_or("view")?;

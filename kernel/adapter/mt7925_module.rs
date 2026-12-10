@@ -88,7 +88,7 @@ fn control_data(frontend: &mut Composite) -> DResult<&mut prod::Data> {
 type PciRegistration = Pin<KBox<driver::Registration<pci::Adapter<mt7925_driver::Driver<Native>>>>>;
 type FamilyRegistration = production_core::Registration<Published, Composite, Global>;
 
-struct Composite(KBox<Device>);
+struct Composite(KBox<Device>, Option<BoardOwner>);
 // SAFETY: the recursive reference is through the original serialized
 // Core and Port handles, not another unsynchronized mutable Device.
 unsafe impl Send for Composite {}
@@ -149,6 +149,12 @@ impl Control<Published, RequestBuffer> for Composite {
             dispatch::Operation::NewInterface(..)
             | dispatch::Operation::TriggerScan(..)
             | dispatch::Operation::AbortScan(..) => self.0.reserve(registry, request),
+            dispatch::Operation::Authenticate(..)
+            | dispatch::Operation::Associate(..)
+            | dispatch::Operation::Connect(..) => {
+                let board = self.1.as_ref().ok_or(dispatch::Error::NO_DEVICE)?.clone();
+                self.0.reserve_connection(registry, request, board)
+            }
             _ => Err(dispatch::Error::UNSUPPORTED),
         }
     }
@@ -1195,7 +1201,7 @@ unsafe impl Host for Wyse {
         }))
     }
     fn wrap(device: KBox<Device>) -> Composite {
-        Composite(device)
+        Composite(device, None)
     }
     fn project(frontend: &mut Composite) -> DResult<&mut Device> {
         Ok(&mut frontend.0)
@@ -1204,6 +1210,17 @@ unsafe impl Host for Wyse {
         Ok(&frontend.0)
     }
     fn bind(&mut self, family: &Family<Self>, id: WiphyId, port: &Arc<Port<Native>>) -> Result {
+        let board = self.board.as_ref().ok_or(ENODEV)?.clone();
+        family
+            .core
+            .preparing(id, |frontend| {
+                if frontend.1.is_some() {
+                    return Err(EBUSY);
+                }
+                frontend.1 = Some(board.clone());
+                Ok(())
+            })
+            .map_err(|error| Error::from_errno(error.linux()))??;
         self.management
             .bind(
                 port.clone(),
@@ -1219,7 +1236,7 @@ unsafe impl Host for Wyse {
             id,
             port: port.clone(),
             control: self.management_wake()?,
-            board: self.board.as_ref().ok_or(ENODEV)?.clone(),
+            board,
             publisher: family.publisher,
         })
     }

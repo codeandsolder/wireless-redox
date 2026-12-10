@@ -16,17 +16,23 @@ use crate::{
     production_station::{ManagementContext, PortRequest},
     streaming::CpuPacket,
 };
-use core::num::NonZeroU16;
+use core::num::{NonZeroU16, NonZeroU64};
 use kernel::{prelude::*, sync::Arc};
+use wireless_cfg80211::{dispatch::station::Mode, regulatory as rf};
 use wireless_cfg80211::{
     dispatch::{self, bss},
     inventory::{InterfaceId, ProfileSource, Registry, WiphyId},
     runtime::connection::{
-        AuthenticationTx, Connection, Decode, DriverCompletion, ManagementProtection, Released,
-        Request, Retired, Selection, Superseded,
+        Authentication, AuthenticationTx, Connection, Decode, DriverCompletion,
+        ManagementProtection, Released, Request, Retired, Selection, Superseded,
     },
 };
-use wireless_mac80211::mlme::{Effect, Ticket, topology::Target, wire};
+use wireless_ieee80211::channel::{Band, Channel};
+use wireless_mac80211::mlme::{
+    Effect, Ticket,
+    topology::{Address, Link, Target},
+    wire,
+};
 use wireless_mt7925::{
     control::{AssociationOffer, Bandwidth, ChannelContext, InitialPhy, OfferRequest},
     mac_tx,
@@ -36,6 +42,17 @@ use wireless_mt7925::{
 pub(crate) type Original = Request<RequestBuffer>;
 pub(crate) type RetiredConnection = Retired<RequestBuffer>;
 pub(crate) type ReleasedConnection = Released<RequestBuffer>;
+
+/// Candidate qualification carried with the cache's exact winning hold.
+struct Candidate {
+    topology: Target,
+    authentication: Authentication,
+    channel: ChannelContext,
+}
+
+fn platform(error: Error) -> dispatch::Error {
+    dispatch::Error::platform(error.to_errno())
+}
 
 fn advance_error(error: crate::mt7925_device::Failure) -> dispatch::Error {
     match error {
@@ -73,6 +90,11 @@ where
         wireless_cfg80211::regulatory::NetworkEvidence,
     )> {
         let route = self.data.preparation(registry, id, ticket)?;
+        let selected = self
+            .data
+            .station_mut(id)?
+            .selected_channel
+            .ok_or(dispatch::Error::STALE)?;
         let (cache, _) = self
             .scan
             .as_mut()
@@ -91,8 +113,12 @@ where
             self.profile.hardware(),
             advertisement,
             route.link.channel,
+            Self::width(selected.width)?,
             now,
         )?;
+        if channel != selected {
+            return Err(dispatch::Error::STALE);
+        }
         let initial =
             Self::peer_configuration(self.profile.hardware(), &view, channel, advertisement.ies)?;
         Ok((
@@ -115,7 +141,8 @@ where
     fn qualify_network(
         hardware: wireless_mt7925::profile::Profile,
         advertisement: &bss::Advertisement<'_>,
-        primary: wireless_ieee80211::channel::Channel,
+        primary: Channel,
+        ceiling: Width,
         now: u64,
     ) -> DResult<(
         ChannelContext,
@@ -126,7 +153,8 @@ where
             primary,
         )
         .map_err(|_| dispatch::Error::PROTOCOL)?;
-        let (channel, used) = Self::select_channel(hardware, ap.channel(), advertisement.ies)?;
+        let (channel, used) =
+            Self::select_channel(hardware, ap.channel(), advertisement.ies, ceiling)?;
         let evidence = ap
             .evidence(used, now)
             .map_err(|_| dispatch::Error::PROTOCOL)?;
@@ -142,9 +170,9 @@ where
         hardware: wireless_mt7925::profile::Profile,
         ap: wireless_cfg80211::regulatory::ChannelDef,
         ies: &[u8],
+        maximum: Width,
     ) -> DResult<(ChannelContext, wireless_cfg80211::regulatory::ChannelDef)> {
         use wireless_cfg80211::regulatory::Width as RfWidth;
-        use wireless_ieee80211::channel::Channel;
         let primary = ap.primary();
         let band = hardware
             .bands()
@@ -153,7 +181,7 @@ where
         let phy = InitialPhy::from_bss(band, ies).map_err(|_| dispatch::Error::PROTOCOL)?;
         let ceiling = [Width::Mhz160, Width::Mhz80, Width::Mhz40, Width::Mhz20]
             .into_iter()
-            .find(|&width| width <= band.width() && phy.supports_width(width))
+            .find(|&width| width <= maximum && width <= band.width() && phy.supports_width(width))
             .ok_or(dispatch::Error::UNSUPPORTED)?;
         let maximum = match ceiling {
             Width::Mhz20 => RfWidth::Mhz20,
@@ -183,6 +211,114 @@ where
             },
             selected,
         ))
+    }
+
+    fn width(width: Bandwidth) -> DResult<Width> {
+        Ok(match width {
+            Bandwidth::Mhz20 => Width::Mhz20,
+            Bandwidth::Mhz40 => Width::Mhz40,
+            Bandwidth::Mhz80 => Width::Mhz80,
+            Bandwidth::Mhz160 => Width::Mhz160,
+            _ => return Err(dispatch::Error::UNSUPPORTED),
+        })
+    }
+
+    /// The strongest AP is not necessarily a usable candidate. First
+    /// check its actual security and newest advertisement; then choose
+    /// the widest mutually supported primary-containing context that all
+    /// actual firmware fallback waveforms can use.
+    #[inline(never)]
+    fn candidate<B: AsRef<[wireless_mt7925::board_policy::PowerRange]>>(
+        hardware: wireless_mt7925::profile::Profile,
+        limits: dispatch::Limits<'_>,
+        context: &crate::mt7925_setup::Context,
+        board: &wireless_mt7925::board_policy::Board<B>,
+        rf: &mut rf::Owner<'_, crate::wireless_core::RfPolicy>,
+        local: Address,
+        lifetime: NonZeroU64,
+        request: &dispatch::station::Connect<'_>,
+        view: &bss::View<'_>,
+        now: u64,
+    ) -> DResult<Candidate> {
+        let advertisement = view.latest();
+        if advertisement.capability & 3 != 1
+            || advertisement.bssid != view.preferred.bssid
+            || advertisement.metadata.frequency_khz != view.metadata.frequency_khz
+            || !bss::recent(now, advertisement.metadata.seen_ms)
+            || request.bss.mld.is_some()
+            || request.bss.links.is_some()
+            || request.bss.link.is_some()
+        {
+            return Err(dispatch::Error::UNSUPPORTED);
+        }
+        let primary = hardware
+            .bands()
+            .flat_map(|band| band.channels())
+            .find(|channel| channel.frequency_khz() == Some(advertisement.metadata.frequency_khz))
+            .ok_or(dispatch::Error::NO_LINK)?;
+        let authentication = Authentication::native_candidate(
+            request,
+            limits,
+            advertisement.capability,
+            advertisement.ies,
+        )?;
+        // 6 GHz does not permit legacy unprotected association or a
+        // legacy PSK AKM. Split auth may precede the STA RSNE; the AP must
+        // already advertise required PMF and usable RSN evidence.
+        if primary.band == Band::Ghz6 {
+            let rsn = wireless_ieee80211::security::rsn::Rsn::from_ies(advertisement.ies)
+                .map_err(|_| dispatch::Error::PROTOCOL)?
+                .ok_or(dispatch::Error::PERMISSION)?;
+            if !rsn.required()
+                || request.mode == Mode::Connect && request.crypto.mfp == 0
+                || request.mode == Mode::Connect
+                    && request
+                        .crypto
+                        .akms
+                        .iter()
+                        .any(|suite| matches!(suite, 0x000f_ac02 | 0x000f_ac06))
+            {
+                return Err(dispatch::Error::PERMISSION);
+            }
+        }
+        let topology = Target::single(Link {
+            lifetime,
+            local,
+            peer: Address::new(advertisement.bssid).ok_or(dispatch::Error::PROTOCOL)?,
+            channel: primary,
+        })
+        .map_err(|_| dispatch::Error::INVALID)?;
+        let mut previous = None;
+        for ceiling in [Width::Mhz160, Width::Mhz80, Width::Mhz40, Width::Mhz20] {
+            let Ok((channel, evidence)) =
+                Self::qualify_network(hardware, advertisement, primary, ceiling, now)
+            else {
+                continue;
+            };
+            if previous == Some(channel) {
+                continue;
+            }
+            previous = Some(channel);
+            let initial = Self::peer_configuration(hardware, view, channel, advertisement.ies)?;
+            if Proofs::preview_client(
+                rf,
+                context,
+                board,
+                evidence,
+                channel,
+                initial.phy.modes(),
+                now,
+            )
+            .is_ok()
+            {
+                return Ok(Candidate {
+                    topology,
+                    authentication,
+                    channel,
+                });
+            }
+        }
+        Err(dispatch::Error::PERMISSION)
     }
 
     #[inline(never)]
@@ -603,26 +739,102 @@ where
         Ok(length)
     }
 
-    /// Select only from this device's actual scan cache, using the
-    /// retained original request and the physical qualification predicate.
-    /// The caller retains the hold until begin succeeds or releases it.
-    pub(crate) fn select_bss(
+    /// Select the exact eligible cache entry and carry the same qualified
+    /// channel, topology and authentication into the original connection.
+    /// No grant, WCID or MLME effect is published by candidate ranking.
+    #[inline(never)]
+    fn select_initial<B: AsRef<[wireless_mt7925::board_policy::PowerRange]>>(
         &mut self,
-        request: &Original,
+        registry: &Registry<'_, I>,
+        request: &mut Option<Original>,
+        peer: NonZeroU64,
+        context: &crate::mt7925_setup::Context,
+        board: &wireless_mt7925::board_policy::Board<B>,
         now: u64,
-        eligible: impl FnMut(&dispatch::station::Connect<'_>, &bss::View<'_>) -> bool,
-    ) -> DResult<bss::Hold> {
-        let scan = self.scan.as_mut().ok_or(dispatch::Error::NO_DEVICE)?;
-        let (cache, index) = scan.connection_resources();
-        request.select_bss(
-            cache,
-            &mut Decode {
-                limits: self.configuration.limits,
-                index,
-            },
-            now,
-            eligible,
-        )
+    ) -> DResult<()> {
+        use wireless_cfg80211::inventory::LinkNumber;
+        let original = request.as_ref().ok_or(dispatch::Error::INVALID)?;
+        let target = original.target();
+        let id = target.id();
+        self.data.station_idle(id)?;
+        if registry.running(id)? != target.activation.ok_or(dispatch::Error::STALE)? {
+            return Err(dispatch::Error::STALE);
+        }
+        let link = registry.resolve_link(id, LinkNumber::Legacy)?;
+        let spec = registry.live_link(link)?;
+        if spec.channel.is_some()
+            || spec.beacon_interval.is_some()
+            || spec.radio != self.data.rf.radio()
+            || spec.address != target.interface.spec.address
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let local = Address::new(spec.address).ok_or(dispatch::Error::PROTOCOL)?;
+        // Allocate before taking the cache hold. The winning qualification
+        // never borrows a cache frame or the original request allocation.
+        let storage = KBox::new_uninit(GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
+        let (hold, candidate) = {
+            let (cache, index) = self
+                .scan
+                .as_mut()
+                .ok_or(dispatch::Error::NO_DEVICE)?
+                .connection_resources();
+            let hardware = self.profile.hardware();
+            let limits = self.configuration.limits;
+            let mut rf = self.data.rf.owner();
+            original.select_bss(
+                cache,
+                &mut Decode { limits, index },
+                now,
+                |request, view| {
+                    Self::candidate(
+                        hardware,
+                        limits,
+                        context,
+                        board,
+                        &mut rf,
+                        local,
+                        link.lifetime(),
+                        request,
+                        view,
+                        now,
+                    )
+                    .ok()
+                },
+            )?
+        };
+        let mut selected = storage.write(Selection {
+            bss: Some(hold),
+            topology: candidate.topology,
+            peer,
+            authentication: candidate.authentication,
+        });
+        let result =
+            self.begin_connection(registry, request, &mut selected, candidate.channel, now);
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if let Err(cleanup) = self.release_bss(&mut selected.bss) {
+                    // The exact cache hold was not consumed. Retain it
+                    // in the original station for terminal release.
+                    self.data.station_mut(id)?.private_bss = selected.bss.take();
+                    return Err(cleanup);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Join any private BSS receipt left by failed selection before
+    /// closing the scan cache or retiring the interface.
+    pub(crate) fn release_private_bss(&mut self, id: InterfaceId) -> DResult<()> {
+        let mut hold = self.data.station_mut(id)?.private_bss.take();
+        if hold.is_none() {
+            return Ok(());
+        }
+        let result = self.release_bss(&mut hold);
+        self.data.station_mut(id)?.private_bss = hold;
+        result
     }
 
     /// Inspect the exact held advertisement for physical qualification.
@@ -668,11 +880,13 @@ where
         registry: &Registry<'_, I>,
         request: &mut Option<Original>,
         selected: &mut Selection,
+        channel: ChannelContext,
         now: u64,
-    ) -> DResult<Effect> {
+    ) -> DResult<()> {
         let target = request.as_ref().ok_or(dispatch::Error::INVALID)?.target();
         let owner = self.data.station_mut(target.id())?;
-        if owner.connection.is_some() || owner.has_client_rf() {
+        if owner.connection.is_some() || owner.has_client_rf() || owner.management_effect.is_some()
+        {
             return Err(dispatch::Error::BUSY);
         }
         let (cache, index) = self
@@ -692,12 +906,14 @@ where
             },
             now,
         )?;
+        owner.selected_channel = Some(channel);
         owner.prepared = None;
         owner.association_offer = None;
         owner.association_ies = None;
         owner.connection = Some(connection);
+        owner.management_effect = (effect != Effect::NONE).then_some(effect);
         self.data.wake_deadline();
-        Ok(effect)
+        Ok(())
     }
 
     /// Join actual physical completion and arm any returned retry against
@@ -814,8 +1030,9 @@ where
         registry: &Registry<'_, I>,
         request: &mut Option<Original>,
         now: u64,
-    ) -> DResult<(Effect, Superseded<RequestBuffer>)> {
+    ) -> DResult<Superseded<RequestBuffer>> {
         let target = request.as_ref().ok_or(dispatch::Error::INVALID)?.target();
+        self.data.connection_command_ready(target.id())?;
         let owner = self.data.station_mut(target.id())?;
         let (_, index) = self
             .scan
@@ -836,8 +1053,10 @@ where
                 },
                 now,
             );
+        let (effect, superseded) = result?;
+        owner.management_effect = (effect != Effect::NONE).then_some(effect);
         self.data.wake_deadline();
-        result
+        Ok(superseded)
     }
 
     /// The association uses the original authenticated BSS and connection.
@@ -847,33 +1066,76 @@ where
         &mut self,
         registry: &Registry<'_, I>,
         request: &mut Option<Original>,
-        topology: &Target,
         now: u64,
-    ) -> DResult<Effect> {
-        let target = request.as_ref().ok_or(dispatch::Error::INVALID)?.target();
+    ) -> DResult<()> {
+        let incoming = request.as_ref().ok_or(dispatch::Error::INVALID)?;
+        let target = incoming.target();
+        self.data.connection_command_ready(target.id())?;
         let owner = self.data.station_mut(target.id())?;
-        let (_, index) = self
+        let connection = owner
+            .connection
+            .as_mut()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        let original = owner
+            .native
+            .request(connection.binding().id())
+            .ok_or(dispatch::Error::STALE)?;
+        let (cache, index) = self
             .scan
             .as_mut()
             .ok_or(dispatch::Error::NO_DEVICE)?
             .connection_resources();
-        let result = owner
-            .connection
-            .as_mut()
-            .ok_or(dispatch::Error::NOT_CONNECTED)?
-            .associate(
-                registry,
-                &mut owner.native,
-                request,
-                topology,
-                &mut Decode {
-                    limits: self.configuration.limits,
-                    index,
-                },
-                now,
-            );
+        let view = cache
+            .view(connection.binding().bss(), now)
+            .ok_or(dispatch::Error::STALE)?;
+        let advertisement = view.latest();
+        let primary = original
+            .target
+            .link(original.target.primary())
+            .ok_or(dispatch::Error::STALE)?;
+        if !view.held
+            || !bss::recent(now, advertisement.metadata.seen_ms)
+            || advertisement.bssid != primary.peer.bytes()
+            || primary.channel.frequency_khz() != Some(advertisement.metadata.frequency_khz)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let mut decode = Decode {
+            limits: self.configuration.limits,
+            index,
+        };
+        let checked = incoming.view(&mut decode)?;
+        let management = connection.authentication().association_candidate(
+            &checked,
+            self.configuration.limits,
+            advertisement.capability,
+            advertisement.ies,
+        )?;
+        if primary.channel.band == Band::Ghz6 {
+            let rsn = wireless_ieee80211::security::rsn::Rsn::from_ies(checked.ies)
+                .map_err(|_| dispatch::Error::PROTOCOL)?
+                .ok_or(dispatch::Error::PERMISSION)?;
+            if !management.pmf
+                || rsn
+                    .akms
+                    .iter()
+                    .any(|suite| matches!(suite, 0x000f_ac02 | 0x000f_ac06))
+            {
+                return Err(dispatch::Error::PERMISSION);
+            }
+        }
+        let topology = original.target;
+        let effect = connection.associate(
+            registry,
+            &mut owner.native,
+            request,
+            &topology,
+            &mut decode,
+            now,
+        )?;
+        owner.management_effect = (effect != Effect::NONE).then_some(effect);
         self.data.wake_deadline();
-        result
+        Ok(())
     }
 
     /// # Safety
@@ -943,6 +1205,35 @@ where
     interface: InterfaceId,
 }
 
+/// Original command storage and physical board, carried through the
+/// router's actual asynchronous execution receipt.
+pub(crate) struct CommandWork<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    pub(crate) transport: ManagementTransport<P, I, F, G, S>,
+    pub(crate) request: Option<Original>,
+    pub(crate) board: Arc<wireless_mt7925::board_policy::Board<super::board_policy::Ranges>>,
+}
+
+impl<P, I, F, G, S> CommandWork<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    pub(crate) fn execute(mut self) -> DResult<()> {
+        self.transport
+            .accept_command(&mut self.request, &self.board)
+    }
+}
+
 impl<P, I, F, G, S> ManagementTransport<P, I, F, G, S>
 where
     P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
@@ -951,49 +1242,101 @@ where
     G: Send + 'static,
     S: terminal::Sink,
 {
-    /// Mint the original native peer owner before accepting a topology.
-    /// The caller retains the identity through selection or returns it
-    /// with retire_unstarted_peer if selection fails.
-    pub(crate) fn reserve_peer_identity(&self) -> DResult<core::num::NonZeroU64> {
-        self.port
-            .with_live(|live| {
-                let origin = self.core.live(self.wiphy, |frontend, registry| {
-                    registry.running(self.interface)?;
-                    let owner = (self.project)(frontend)?.data.station_mut(self.interface)?;
-                    if owner.native.current().is_some() {
-                        return Err(dispatch::Error::BUSY);
-                    }
-                    Ok(owner.physical())
-                })??;
-                live.association
-                    .reserve_peer(origin)
-                    .map_err(|error| advance_error(error.into()))
-            })
-            .map_err(|error| dispatch::Error::platform(error.to_errno()))?
-    }
-
-    /// Retire the unused original identity; the physical owner itself
-    /// checks that no WCID, group table or outstanding key lease exists.
-    pub(crate) fn retire_unstarted_peer(&self, peer: core::num::NonZeroU64) -> DResult<()> {
-        self.port
-            .with_live(|live| {
-                let origin = self.core.live(self.wiphy, |frontend, _| {
-                    let owner = (self.project)(frontend)?.data.station_mut(self.interface)?;
-                    if owner
-                        .native
-                        .current()
-                        .and_then(|id| owner.native.request(id))
-                        .is_some_and(|request| request.peer_lifetime == peer)
+    /// Execute original command admission under Port serialization. The
+    /// new peer identity is minted by the real physical association owner,
+    /// never a separate counter or an inventory link number. No hardware
+    /// command or RF grant is published by this step.
+    #[inline(never)]
+    pub(crate) fn accept_command<B: AsRef<[wireless_mt7925::board_policy::PowerRange]>>(
+        &self,
+        request: &mut Option<Original>,
+        board: &wireless_mt7925::board_policy::Board<B>,
+    ) -> DResult<()> {
+        let mode = request.as_ref().ok_or(dispatch::Error::INVALID)?.mode();
+        let result = self
+            .port
+            .with_live(|mut live| {
+                let (origin, current) = self.core.live(self.wiphy, |frontend, registry| {
+                    let device = (self.project)(frontend)?;
+                    let target = request.as_ref().ok_or(dispatch::Error::INVALID)?.target();
+                    if target.id() != self.interface
+                        || target.activation != Some(registry.running(self.interface)?)
                     {
-                        return Err(dispatch::Error::BUSY);
+                        return Err(dispatch::Error::STALE);
                     }
-                    Ok(owner.physical())
+                    device.data.connection_command_ready(self.interface)?;
+                    let owner = device.data.station_mut(self.interface)?;
+                    if owner.connection.is_some() != owner.native.current().is_some() {
+                        return Err(dispatch::Error::PROTOCOL);
+                    }
+                    Ok((owner.physical(), owner.native.current()))
                 })??;
-                live.association
-                    .retire_peer(origin, peer)
-                    .map_err(|error| advance_error(error.into()))
+                if current.is_some() {
+                    let (proofs, permit) = self.core.live(self.wiphy, |frontend, _| {
+                        let owner = (self.project)(frontend)?.data.station_mut(self.interface)?;
+                        let prepared = owner.prepared.as_ref().ok_or(dispatch::Error::BUSY)?;
+                        Ok::<_, dispatch::Error>((prepared.proofs.clone(), prepared.permit))
+                    })??;
+                    if !live.context.regulatory().current(permit) {
+                        return Err(dispatch::Error::PERMISSION);
+                    }
+                    return self.core.live(self.wiphy, |frontend, registry| {
+                        let device = (self.project)(frontend)?;
+                        let now = crate::mt7925::monotonic_ms();
+                        proofs
+                            .validate(&mut device.data.rf.owner(), now)
+                            .map_err(|_| dispatch::Error::PERMISSION)?;
+                        match mode {
+                            Mode::Authenticate => device
+                                .continue_authentication(registry, request, now)
+                                .map(Some),
+                            Mode::Associate => {
+                                device.associate(registry, request, now).map(|()| None)
+                            }
+                            Mode::Connect => Err(dispatch::Error::BUSY),
+                        }
+                    })?;
+                }
+                if mode == Mode::Associate {
+                    return Err(dispatch::Error::NOT_CONNECTED);
+                }
+                if !live.context.offchannel_idle() {
+                    return Err(dispatch::Error::BUSY);
+                }
+                live.engine.check_data_idle().map_err(platform)?;
+                let peer = live
+                    .association
+                    .reserve_peer(origin)
+                    .map_err(|error| advance_error(error.into()))?;
+                let result = self
+                    .core
+                    .live(self.wiphy, |frontend, registry| {
+                        (self.project)(frontend)?.select_initial(
+                            registry,
+                            request,
+                            peer,
+                            live.context,
+                            board,
+                            crate::mt7925::monotonic_ms(),
+                        )
+                    })
+                    .and_then(|result| result);
+                if let Err(error) = result {
+                    // Initial selection never publishes a WCID or a grant.
+                    // Return the exact private peer to its original owner.
+                    if let Err(cleanup) = live.association.retire_peer(origin, peer) {
+                        live.interface_fault(EIO);
+                        return Err(advance_error(cleanup.into()));
+                    }
+                    return Err(error);
+                }
+                Ok(None)
             })
-            .map_err(|error| dispatch::Error::platform(error.to_errno()))?
+            .map_err(platform)??;
+        // The original prior secure request is retired only after the
+        // old management slot joined; destruction stays outside Core/Port.
+        drop(result);
+        Ok(())
     }
 
     /// Execute the exact original MLME Prepare. The actual held BSS,

@@ -929,19 +929,20 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
     }
 
     /// Choose an eligible matching ESS BSS and retain it. Exact selectors
-    /// override hints. The caller qualifies the actual MLD/security evidence.
+    /// override hints. The caller qualifies the actual MLD/security evidence. Return the
+    /// selected qualification with the exact hold, not a second selection.
     /// # Errors
     /// Closed cache, no eligible BSS or reference count exhausted.
-    pub fn select(
+    pub fn select<Q>(
         &mut self,
         selection: BssSelection<'_>,
         now: u64,
-        mut eligible: impl FnMut(&View<'_>) -> bool,
-    ) -> Result<Hold> {
+        mut eligible: impl FnMut(&View<'_>) -> Option<Q>,
+    ) -> Result<(Hold, Q)> {
         if self.closed {
             return Err(Error::NO_DEVICE);
         }
-        let id = self
+        let (id, _, qualified) = self
             .slots
             .as_ref()
             .iter()
@@ -952,19 +953,21 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
                     && (e.holds != 0 || recent(now, e.last.seen_ms))
                     && selection.bssid.is_none_or(|b| b == e.bssid)
                     && selection.frequency_khz.is_none_or(|f| f == e.frequency)
-                    && self.view_entry(e, now).is_some_and(|view| eligible(&view))
             })
-            .max_by_key(|e| {
-                (
+            .filter_map(|e| {
+                let view = self.view_entry(e, now)?;
+                let qualified = eligible(&view)?;
+                let score = (
                     u8::from(selection.bssid_hint == Some(e.bssid))
                         + u8::from(selection.frequency_hint_khz == Some(e.frequency)),
                     e.last.signal_mbm.unwrap_or(i32::MIN),
                     core::cmp::Reverse(age(now, e.last.seen_ms)),
-                )
+                );
+                Some((e.id, score, qualified))
             })
-            .map(|e| e.id)
+            .max_by_key(|(_, score, _)| *score)
             .ok_or(Error::NO_ENTRY)?;
-        self.hold(id, now)
+        Ok((self.hold(id, now)?, qualified))
     }
 
     /// Retain the exact already selected cache record.

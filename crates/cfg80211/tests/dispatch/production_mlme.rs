@@ -171,10 +171,10 @@ impl Control<Profile<'static>, Vec<u8>> for Device {
                 index: reservation.index,
             };
             assert!(matches!(
-                original.select_bss(cache, &mut decode, 0, |_, _| false),
+                original.select_bss(cache, &mut decode, 0, |_, _| None::<()>),
                 Err(Error::NO_ENTRY)
             ));
-            let hold = original.select_bss(cache, &mut decode, 0, |_, _| true)?;
+            let (hold, ()) = original.select_bss(cache, &mut decode, 0, |_, _| Some(()))?;
             assert_eq!(Some(hold.id()), self.bss);
             selection.bss = Some(hold);
             Connection::begin(

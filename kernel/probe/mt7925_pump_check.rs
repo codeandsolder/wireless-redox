@@ -1028,13 +1028,6 @@ use wireless_cfg80211::{
 };
 
 #[used]
-static SELECT_CONNECTION_BSS: fn(
-    &mut MtDevice,
-    &Original,
-    u64,
-    fn(&bss::View<'_>) -> bool,
-) -> DResult<bss::Hold> = MtDevice::select_bss;
-#[used]
 static INSPECT_CONNECTION_BSS: fn(
     &mut MtDevice,
     &bss::Hold,
@@ -1050,23 +1043,23 @@ static BEGIN_CONNECTION: fn(
     &Inv<'_>,
     &mut Option<Original>,
     &mut Selection,
+    wireless_mt7925::control::ChannelContext,
     u64,
-) -> DResult<mlme::Effect> = MtDevice::begin_connection;
+) -> DResult<()> = MtDevice::begin_connection;
 #[used]
 static CONTINUE_AUTH: fn(
     &mut MtDevice,
     &Inv<'_>,
     &mut Option<Original>,
     u64,
-) -> DResult<(mlme::Effect, Superseded<RequestBuffer>)> = MtDevice::continue_authentication;
+) -> DResult<Superseded<RequestBuffer>> = MtDevice::continue_authentication;
 #[used]
 static ASSOCIATE_CONNECTION: fn(
     &mut MtDevice,
     &Inv<'_>,
     &mut Option<Original>,
-    &mlme::topology::Target,
     u64,
-) -> DResult<mlme::Effect> = MtDevice::associate;
+) -> DResult<()> = MtDevice::associate;
 #[used]
 static DRAIN_CONNECTION: unsafe fn(
     &mut MtDevice,
@@ -1138,11 +1131,11 @@ static TAKE_MANAGEMENT_EFFECT: fn(&mut MtDevice, InterfaceId) -> DResult<Option<
     MtDevice::take_management_effect;
 
 #[used]
-static RESERVE_NATIVE_PEER: fn(&ManagementTransport) -> DResult<core::num::NonZeroU64> =
-    ManagementTransport::reserve_peer_identity;
-#[used]
-static RETIRE_UNSTARTED_PEER: fn(&ManagementTransport, core::num::NonZeroU64) -> DResult<()> =
-    ManagementTransport::retire_unstarted_peer;
+static ACCEPT_CONNECTION_COMMAND: fn(
+    &ManagementTransport,
+    &mut Option<Original>,
+    &wireless_mt7925::board_policy::Board<&'static [wireless_mt7925::board_policy::PowerRange]>,
+) -> DResult<()> = ManagementTransport::accept_command;
 #[used]
 static PREPARE_NATIVE_PEER: fn(
     &ManagementTransport,

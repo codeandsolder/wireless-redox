@@ -182,19 +182,22 @@ impl<B: AsRef<[u8]>> Request<B> {
     ///
     /// # Errors
     /// Invalid retained request, closed cache or no eligible matching BSS.
-    pub fn select_bss<T: AsRef<[u8]>, S: AsRef<[bss::Slot<T>]> + AsMut<[bss::Slot<T>]>>(
+    pub fn select_bss<T: AsRef<[u8]>, S: AsRef<[bss::Slot<T>]> + AsMut<[bss::Slot<T>]>, Q>(
         &self,
         cache: &mut bss::Cache<T, S>,
         decode: &mut Decode<'_>,
         now: u64,
-        mut eligible: impl FnMut(&Connect<'_>, &bss::View<'_>) -> bool,
-    ) -> Result<bss::Hold> {
+        mut eligible: impl FnMut(&Connect<'_>, &bss::View<'_>) -> Option<Q>,
+    ) -> Result<(bss::Hold, Q)> {
         let request = self.view(decode)?;
         if request.mode == Mode::Associate {
             return Err(Error::INVALID);
         }
         cache.select(request.bss, now, |view| {
-            view.id.wiphy() == self.target.id().wiphy() && eligible(&request, view)
+            if view.id.wiphy() != self.target.id().wiphy() {
+                return None;
+            }
+            eligible(&request, view)
         })
     }
 
