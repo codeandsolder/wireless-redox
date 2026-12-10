@@ -169,3 +169,82 @@ configuration. Decode both original streams, qualify producer profile
 and terminal/deferred response semantics, and connect only qualified
 evidence to original shared peer/transport/airtime owners. Do not publish
 #259 until its physical baseline gate and actual live requirements pass.
+
+## Physical WBE producer capture (13:05 Warsaw)
+
+The corrected module passed a fresh generic exact-stock FIT, module
+shape, export and live-symbol preflight. The exclusive Wave7 lease
+`lease.l4iA1ujq` admitted a ten-second original-stock capture. The
+capture harness verifies the original configuration and AP identity
+without comparing dynamic TX queue counters; all three remoteprocs
+remained running. The observer unloaded successfully and the lease was
+released. No firmware configuration change or stock driver restart.
+
+Original receipt: `wave7-ppdu-259-20261210/passive-10s` under the
+physical qualification root. Capture SHA256
+a6e23f7b001f3e58dbf4b8bf5567cb0a7c35e2de00fb4b90c403b3b5727f8e46.
+334 reports, zero unknown source, rejected, capacity-dropped or changed
+bindings. Both physical devices use wire pdev 1, MAC 0; therefore neither
+wire selector alone identifies the original physical radio.
+
+| Physical source | Original reports | Full records | Standalone tag 20 |
+| --- | ---: | ---: | ---: |
+| IPQ5332 | 118 | 118 | 0 |
+| QCN6432 | 216 | 98 | 118 |
+
+All full records contain six TLVs in order 1, 2, 9, 6, 0, 5.
+Actual lengths: 64, 32, 20, 88, 76, 72 bytes respectively. Tag 20
+is 24 bytes. All 334 declared streams have no outside suffix.
+This disproves interpreting the WBE producer as exact short Backports
+structs even though its host consumer copies short prefixes. The
+new explicit Wave7Wbe profile uses the observed extended lengths
+and preserves unknown variants as raw bytes. Header and embedded
+common and ACK/BA PPDU IDs agree in all 216 full records; full
+32-bit identity is retained. The upper half of the common PHY word
+is the observed RF frequency (2412 on IPQ5332, 5975 on QCN6432),
+not bandwidth. The low half is retained as a raw PHY code. RU and
+response interpretation are not qualified by these passive samples.
+Unknown user-common/scheduler/tag 20 layouts are retained opaque.
+
+All common records have raw frame code 15 and one user. Rate,
+completion and ACK/BA peer and TID selectors agree in all 216
+full records: peer 2, traffic code 18 (196 reports) or 20 (20).
+Both radios report the same raw rate word 0xc0030201. QCN6432
+has 98 completion OK with tried/succeeded = 1/1; IPQ5332 has 99
+OK 1/1 and 19 timeout 1/0. Yet all 216 ACK/BA reports carry MPDU
+and MSDU counts 1/1. This explicitly rules out treating ACK/BA
+count as acknowledged original TX ownership. WBE aggregate
+estimator accounting remains disabled until direct/deferred
+semantics and non-overlap are physically qualified.
+
+QCN6432 has 98 distinct full 32-bit wire IDs across 216 messages;
+93 IDs recur, including a standalone tag 20 after a six-record
+message with the same ID but a different report timestamp. Neither
+the scheduler TLV nor a single message's end can be used as a
+terminal occurrence boundary.
+
+Three verbatim original packet fixtures (no capture host metadata
+or packet payload) extracted from the original capture at byte offsets:
+- IPQ5332 timeout 0x494, 392 bytes at offset 7192, SHA256
+  5148eb4f1bd16101d45d55c3fa1397a6ef77639ded73c3a92a1b91504ed07eae.
+- QCN6432 complete 0x20000d, 392 bytes at offset 64, SHA256
+  19ef1d1ffa905a0a269a60e29d7a40732eba8e8e78a0400ca021c56d79f04e26.
+- QCN6432 tag20 0x20000d, 44 bytes at offset 472, SHA256
+  c1af691f5db6ee72254f3c3b7ade344480d2c50cdda19fab03c0657479a472e6.
+
+Profile-independent Framing retains a declared payload even when
+typed TLV decoding fails. The offline replay audit prints per-physical
+member/PDEV/MAC TLV shape histograms, original wire ID repetition,
+framing and typed errors separately, embedded ID mismatches and
+inconsistent completion counts. It never interprets repeated wire
+IDs as unique occurrences. Use `wave7-wbe` explicitly with the full
+capture; `--details` additionally prints individual records.
+
+Native CE5 and HTC service paths now distinguish PPDU indications
+from generic HTT, retaining the exact original extent, checked
+header or diagnostic framing error, and optional HTC transmit
+poll pipe. The original upper protocol owner receives the CPU
+packet and the original boot identity, not a borrowed DMA buffer.
+Malformed optional telemetry does not bypass HTC trailer credit
+processing or manufacture a completion/fault. The profile and
+peer occurrence are deliberately not inferred in the transport.

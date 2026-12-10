@@ -3,8 +3,8 @@
 use core::{fmt::Debug, num::NonZeroU64};
 use wireless_ath12k::{
     ppdu_telemetry::{
-        Assembly, DirectAccounting, End, Error, Key, PeerTid, Profile, Report, Ru, Slot, Status,
-        UserKey, Value,
+        Assembly, DirectAccounting, End, Error, Key, PeerTid, PhyChannel, Profile, Report, Ru,
+        Slot, Status, UserKey, Value,
     },
     transport::{BootIdentity, Radio},
 };
@@ -176,7 +176,10 @@ fn exact_common_rate_completion_and_ack_fields() -> Test {
         ),
         (0xa5, 291, 0xffff_fff0, 16, 32)
     );
-    assert_eq!((value.phy_mode, value.bandwidth_mhz), (0x1234, 320));
+    assert_eq!(
+        (value.phy_mode, value.channel),
+        (0x1234, PhyChannel::BandwidthMhz(320))
+    );
     check_rate(rate.value)?;
     check_completion_and_ack(completion.value, ack.value)
 }
@@ -712,5 +715,109 @@ fn stock_correlation_keeps_peer_only_ack_and_deferred_metadata_separate() -> Tes
     assert!(traffic.rate.is_some() && traffic.completion.is_some());
     assert!(traffic.ack_ba.is_none() && traffic.stock_ack.is_none());
     assert_eq!(checked(snapshot.counts(FIRST, POLICY))?, Counts::default());
+    Ok(())
+}
+
+// Verbatim original lab firmware messages, not manufactured by an encoder.
+// The source capture and exact extraction offsets are documented in #259.
+const WBE_IPQ_TIMEOUT: &[u8] = include_bytes!("fixtures/wbe-ppdu-ipq5332-timeout.bin");
+const WBE_QCN_COMPLETE: &[u8] = include_bytes!("fixtures/wbe-ppdu-qcn6432-complete.bin");
+const WBE_QCN_EXTRA: &[u8] = include_bytes!("fixtures/wbe-ppdu-qcn6432-tag20.bin");
+
+#[test]
+fn actual_wave7_wbe_reports_distinguish_frequency_and_preserve_extended_records() -> Test {
+    for (bytes, ppdu, frequency, tid, status) in [
+        (WBE_IPQ_TIMEOUT, 0x494, 2412, 20, Status::Timeout),
+        (WBE_QCN_COMPLETE, 0x20_000d, 5975, 18, Status::Ok),
+    ] {
+        let report = checked(Report::parse(Profile::Wave7Wbe, bytes))?;
+        assert_eq!(report.header().ppdu, ppdu);
+        assert_eq!(Profile::Wave7Wbe.ppdu(0xf120_000d), 0xf120_000d);
+        assert_eq!(report.header().pdev(), 1);
+        assert_eq!(report.header().mac(), 0);
+        assert_eq!(report.trailing(), []);
+        let records = report.iter().collect::<Vec<_>>();
+        let [user, rate, ack, completion, common, scheduler] = records.as_slice() else {
+            return Err("wrong original record sequence".into());
+        };
+        assert_eq!(user.value, Value::Opaque);
+        assert_eq!(scheduler.value, Value::Opaque);
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| (record.tlv.tag(), record.tlv.value.len()))
+                .collect::<Vec<_>>(),
+            [(1, 64), (2, 32), (9, 20), (6, 88), (0, 76), (5, 72)]
+        );
+        let Value::Rate(rate) = rate.value else {
+            return Err("original rate absent".into());
+        };
+        let Value::AckBa(ack) = ack.value else {
+            return Err("original ACK absent".into());
+        };
+        let Value::Completion(completion) = completion.value else {
+            return Err("original completion absent".into());
+        };
+        let Value::Common(common) = common.value else {
+            return Err("original common absent".into());
+        };
+        assert_eq!(common.ppdu, ppdu);
+        assert_eq!(common.channel, PhyChannel::FrequencyMhz(frequency));
+        assert_eq!(common.users, 1);
+        assert_eq!(common.frame_type(), 15);
+        assert_eq!(rate.profile, Profile::Wave7Wbe);
+        assert_eq!(rate.user, PeerTid { peer: 2, tid });
+        assert_eq!(rate.rate.0, 0xc003_0201);
+        assert_eq!(rate.response_type_valid(), None);
+        assert_eq!(rate.ru_range(), None);
+        assert_eq!(completion.user, rate.user);
+        assert_eq!(completion.status, status);
+        assert_eq!(completion.tried, 1);
+        assert_eq!(completion.succeeded, u16::from(status == Status::Ok));
+        assert_eq!(ack.user, rate.user);
+        assert_eq!(ack.ppdu, ppdu);
+        assert_eq!((ack.mpdus, ack.msdus), (1, 1));
+        assert_eq!(
+            ack.success_bytes,
+            if status == Status::Ok { 357 } else { 0 }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn actual_wbe_timeout_and_followup_are_observations_not_accounting_or_seals() -> Test {
+    let report = checked(Report::parse(Profile::Wave7Wbe, WBE_IPQ_TIMEOUT))?;
+    let key = Key {
+        profile: Profile::Wave7Wbe,
+        ingress: Radio {
+            firmware_pdev: 1,
+            ..KEY.ingress
+        },
+        mac: 0,
+        ppdu: report.header().ppdu,
+        ..KEY
+    };
+    let mut users = [Slot::default(); 8];
+    let mut scratch = [Slot::default(); 8];
+    let mut assembly = checked(Assembly::new(key, SCOPE, &mut users, &mut scratch))?;
+    checked(assembly.ingest(key, report, |_| resolve(FIRST.into())))?;
+    let snapshot = checked(assembly.seal(End::Complete))?;
+    assert_eq!(
+        checked(snapshot.counts(PeerTid { peer: 2, tid: 20 }, POLICY))?,
+        Counts::default()
+    );
+
+    let full = checked(Report::parse(Profile::Wave7Wbe, WBE_QCN_COMPLETE))?;
+    let followup = checked(Report::parse(Profile::Wave7Wbe, WBE_QCN_EXTRA))?;
+    assert_eq!(full.header().ppdu, followup.header().ppdu);
+    assert_ne!(full.header().timestamp_us, followup.header().timestamp_us);
+    let extra = followup.iter().collect::<Vec<_>>();
+    let [extra] = extra.as_slice() else {
+        return Err("expected original standalone tag 20".into());
+    };
+    assert_eq!(extra.tlv.tag(), 20);
+    assert_eq!(extra.tlv.value.len(), 24);
+    assert_eq!(extra.value, Value::Opaque);
     Ok(())
 }

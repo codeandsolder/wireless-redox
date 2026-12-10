@@ -19,7 +19,19 @@ snapshot() {
     done
     printf '%s  %s\n' "$stock" "/lib/modules/$(uname -r)/ath12k.ko" |
         sha256sum -c || return 1
-    iw dev ap-mld0 info
+    # Dynamic multicast TXQ counters can legitimately change during
+    # capture. Compare the original AP/link identity and RF configuration,
+    # rather than treating traffic as a reconfiguration.
+    info=$(iw dev ap-mld0 info) || return 1
+    printf '%s\n' "$info" | awk '
+        /^[[:space:]]*(Interface |ifindex |wdev |addr |ssid |type |MLD with links:| - link ID|channel |txpower |Radios:)/ { print }
+    ' || return 1
+    for remoteproc in /sys/class/remoteproc/remoteproc*/state; do
+        test -f "$remoteproc" || return 1
+        state=$(cat "$remoteproc") || return 1
+        test "$state" = running || return 1
+        printf '%s %s\n' "$remoteproc" "$state"
+    done
 }
 test ! -e "/sys/module/$name"
 printf '%s  %s\n' "$sha" "$module" | sha256sum -c >&2

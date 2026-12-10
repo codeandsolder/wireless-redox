@@ -5142,3 +5142,78 @@ mod tx_bank_cases;
 
 #[path = "support/data_vdev.rs"]
 mod data_vdev_cases;
+
+#[test]
+fn original_ppdu_ingress_preserves_packet_and_independent_htc_credit_progress() -> Result<(), String>
+{
+    use transport::{ControlPhase, Inbound};
+    use wireless_ath12k::ppdu_telemetry::{Error, Header};
+    let (mut transport, endpoint) = radio_initialized()?;
+    let payload = [
+        0x1d, 0x09, 8, 0, 0x78, 0x56, 0x34, 0x12, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0x40, 0, 0, 1, 2, 3,
+        4, 0xbb,
+    ];
+    let header = Header {
+        info: 0x0008_091d,
+        ppdu: 0x1234_5678,
+        timestamp_us: 1,
+        reserved: 0,
+    };
+    let wmi = transport
+        .service_endpoint(Service::WMI)
+        .ok_or("missing WMI")?;
+    let initial_credit = transport.available(wmi);
+    let initial_phase = transport.control_phase();
+    assert_ne!(initial_phase, ControlPhase::Faulted);
+
+    for (bytes, expected) in [
+        (payload.as_slice(), Ok(header)),
+        (&payload[..12], Err(Error::Truncated)),
+    ] {
+        let direct = check(transport.receive(PIPE.boot, 5, bytes, None))?;
+        assert_eq!(
+            direct,
+            Inbound::Ppdu {
+                bytes,
+                header: expected,
+                poll_tx_pipe: None
+            }
+        );
+        assert_eq!(transport.control_phase(), initial_phase);
+        // Both valid and malformed optional telemetry carry a real credit
+        // report for the WMI endpoint. Its progress must not be discarded.
+        let len = check(u16::try_from(bytes.len() + 8))?;
+        let [lo, hi] = len.to_le_bytes();
+        let mut htc = vec![endpoint.get(), 2, lo, hi, 8, 0, 0, 0];
+        htc.extend_from_slice(bytes);
+        htc.extend_from_slice(&[1, 4, 0, 0, wmi.get(), 1, 0, 0]);
+        let cpu = check(
+            receive_frame(
+                Identity { pipe: 1, ..PIPE },
+                htc.clone(),
+                check(u16::try_from(htc.len()))?,
+            )?
+            .sync(|owner, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(owner)),
+        )?;
+        let delivered = cpu.dispatch(
+            &mut transport,
+            Vec::as_slice,
+            |event| {
+                assert_eq!(
+                    event,
+                    Inbound::Ppdu {
+                        bytes,
+                        header: expected,
+                        poll_tx_pipe: Some(4)
+                    }
+                );
+            },
+            None,
+        );
+        check(delivered.result)?;
+        assert_eq!(delivered.owner.get(..htc.len()), Some(htc.as_slice()));
+        assert_eq!(transport.control_phase(), initial_phase);
+    }
+    assert_eq!(transport.available(wmi), initial_credit + 2);
+    Ok(())
+}

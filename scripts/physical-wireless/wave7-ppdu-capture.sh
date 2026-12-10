@@ -13,7 +13,7 @@ abi=$(realpath -e "$3")
 candidate=$(realpath -e "$4")
 iface=$5 router=$6 seconds=$7
 if ! token "$iface" || ! ipv4 "$router" || ! uint "$seconds"; then die "invalid lab target"; fi
-((seconds <= 10)) || die "bounded capture interval is at most ten seconds"
+[[ $seconds =~ ^([1-9]|10)$ ]] || die "capture interval must be one through ten seconds"
 [[ -s $lease && -f $lease ]] || die "lease receipt required"
 rg -q '^devices=(.*,)?Wave7(,.*)?$' "$lease" || die "Wave7 lease required"
 [[ $(cat "$abi/status") == abi-shape-and-export-preflight-not-loaded ]] ||

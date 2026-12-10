@@ -600,6 +600,17 @@ pub enum Inbound<'a> {
         /// Transmit pipe to poll, if the event used an HTC endpoint.
         poll_tx_pipe: Option<u8>,
     },
+    /// Original PPDU indication on either HTT ingress path. Even malformed
+    /// optional telemetry retains its original packet and independent
+    /// transport credit disposition; it never completes a TX owner.
+    Ppdu {
+        /// Exact original message, including any transport suffix.
+        bytes: &'a [u8],
+        /// Checked report header or diagnostic framing failure.
+        header: Result<crate::ppdu_telemetry::Header, crate::ppdu_telemetry::Error>,
+        /// Transmit pipe to poll when delivered through HTC.
+        poll_tx_pipe: Option<u8>,
+    },
     /// Raw HTT payload on the data receive path.
     RawHtt(&'a [u8]),
     /// Frame consumed without further protocol dispatch.
@@ -3084,6 +3095,9 @@ impl Transport {
                 if let Some(event) = Self::htt_peer_event(bytes)? {
                     return self.accept_peer(peers, event, None);
                 }
+                if let Some(report) = Self::ppdu_event(bytes, None) {
+                    return Ok(report);
+                }
                 Ok(Inbound::RawHtt(bytes))
             }
             crate::ce_profile::Receive::None => Ok(Inbound::Discard),
@@ -3123,6 +3137,10 @@ impl Transport {
             if let Some(event) = Self::htt_peer_event(frame.payload)? {
                 self.apply_credits(frame.trailer)?;
                 return self.accept_peer(peers, event, Some(binding.tx_pipe));
+            }
+            if let Some(report) = Self::ppdu_event(frame.payload, Some(binding.tx_pipe)) {
+                self.apply_credits(frame.trailer)?;
+                return Ok(report);
             }
         } else if let Some(header) = frame.payload.first_chunk::<4>() {
             let id = wmi::Header::from_wire(*header).id;
@@ -3326,6 +3344,14 @@ impl Transport {
             self.lane = Lane::Faulted;
         }
         result
+    }
+
+    fn ppdu_event(bytes: &[u8], poll_tx_pipe: Option<u8>) -> Option<Inbound<'_>> {
+        htt::ppdu_indication(bytes).map(|report| Inbound::Ppdu {
+            bytes,
+            header: report.map(|framing| framing.header),
+            poll_tx_pipe,
+        })
     }
 
     fn htt_peer_event(bytes: &[u8]) -> Result<Option<peer::WireEvent>, Error> {

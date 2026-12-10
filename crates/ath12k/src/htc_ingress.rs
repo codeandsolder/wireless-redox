@@ -172,6 +172,16 @@ pub enum Event {
         /// Transmit pipe to poll when the notification used HTC.
         poll_tx_pipe: Option<u8>,
     },
+    /// Original optional PPDU telemetry; the profile and peer occurrence
+    /// must still be resolved by the original protocol owner.
+    Ppdu {
+        /// Exact original message extent within the returned packet.
+        payload: Extent,
+        /// Checked report header or diagnostic framing failure.
+        header: Result<crate::ppdu_telemetry::Header, crate::ppdu_telemetry::Error>,
+        /// Transmit pipe to poll when delivered through HTC.
+        poll_tx_pipe: Option<u8>,
+    },
     /// Raw HTT payload extent within the returned packet.
     RawHtt(Extent),
     /// Frame consumed without further protocol dispatch.
@@ -269,6 +279,18 @@ impl Event {
                 poll_tx_pipe,
             } => Self::Peer {
                 receipt,
+                poll_tx_pipe,
+            },
+            Inbound::Ppdu {
+                bytes,
+                header,
+                poll_tx_pipe,
+            } => Self::Ppdu {
+                payload: Extent {
+                    start: if poll_tx_pipe.is_some() { 8 } else { 0 },
+                    len: bytes.len(),
+                },
+                header,
                 poll_tx_pipe,
             },
             Inbound::RawHtt(payload) => Self::RawHtt(Extent {

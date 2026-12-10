@@ -110,3 +110,33 @@ fn losses_and_firmware_decode_failure_remain_independent() -> Test {
     assert!(record.report(Profile::Backports).is_err());
     Ok(())
 }
+
+#[test]
+fn raw_framing_preserves_unknown_and_undersized_records_for_qualification() -> Test {
+    use wireless_ath12k::ppdu_telemetry::{Framing, Report, Tlv};
+
+    // The known rate tag is too short. Its extent is nevertheless valid,
+    // and the subsequent unknown record must still be observable.
+    let bytes = [
+        0x1d, 0x05, 0x0d, 0x00, 0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0x40, 0, 0, 1,
+        2, 3, 4, 0x77, 0x10, 0, 0, 0xaa, 0xbb, 0xcc,
+    ];
+    let framing = Framing::parse(&bytes).map_err(|error| format!("{error:?}"))?;
+    assert_eq!(framing.header.ppdu, 0x1234_5678);
+    assert_eq!(framing.trailing, &[0xbb, 0xcc]);
+    assert!(Report::parse(Profile::Backports, &bytes).is_err());
+    let (rate, rest) = Tlv::parse_prefix(framing.payload).map_err(|error| format!("{error:?}"))?;
+    assert_eq!((rate.tag(), rate.value), (2, &[1, 2, 3, 4][..]));
+    let (unknown, rest) = Tlv::parse_prefix(rest).map_err(|error| format!("{error:?}"))?;
+    assert_eq!((unknown.tag(), unknown.value), (0x77, &[0xaa][..]));
+    assert_eq!(rest, []);
+    assert!(Tlv::parse_prefix(&[2, 0x40, 0, 0, 1]).is_err());
+    // A raw zero-length record is not an implicit lifetime boundary.
+    let (zero, rest) =
+        Tlv::parse_prefix(&[0x77, 0, 0, 0, 0xff]).map_err(|error| format!("{error:?}"))?;
+    assert_eq!(zero.tag(), 0x77);
+    assert_eq!(zero.value, []);
+    assert_eq!(rest, &[0xff]);
+    assert!(Framing::parse(&bytes[..28]).is_err());
+    Ok(())
+}
