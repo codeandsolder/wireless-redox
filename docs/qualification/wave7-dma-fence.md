@@ -3058,3 +3058,35 @@ No physical session was performed. Original hardware LUT register
 retention, integrated stage completion on actual firmware, and independent
 terminal DMA isolation still require physical evidence; coherent lookup
 verification is not terminal isolation authority.
+
+### Paired retained global UMAC configuration (2026-12-10)
+
+QSDK host-cmn 4bc763707049adeb4d0161900b86e88cc48af033,
+`dp_main.c:12947-13142`, reconstructs rings and peer/TID descriptors but
+contains no host global lookup or REO programming in this recovery
+sequence. The native paired owner therefore verifies rather than
+speculatively rewrites the original global configuration. Both
+QCA5332/QCN6432 generated `wcss_seq_hwioreg_umac.h` definitions agree:
+REO lookup base registers +0x74/+0x78 contain the original DMA address
+shifted right eight; control +0x7c masks enable/clear/GXI swap (0x1c0),
+max peer +0x88 masks 0x1fff (2047). Bracket base/limit reads with control.
+Cookie base/config REO +0x6c/0x70 and WBM +0x40/0x44 retain the original
+CMEM base and defined masks 0x1fffff/0x7ffff. WBM indication +0x90
+requires 0xb and conversion +0x94 requires 0x15e (global enable and
+native release rings 0,1,2,3,5). REO aging enable 0xc, fragment/BAR
+fields 0xff<<17 at +0xb9c, four aging timers +0xb28..0xb34 and
+hash routes +0xc/+0x10 are checked against the same settings used at
+boot. Unrelated firmware-controlled bits are not configuration.
+
+Commits 76949a98 and 133b20f4, branch
+`integration/wave7-lut-recovery-20261210`, introduce mandatory
+`Operations::verify_retained` once per paired serial, after both
+peer restorations and both firmware PostResetComplete requests, before
+either completion operation. Both original UMAC and lookup owners must
+validate within the original powered group and drained producer pause;
+foreign setup/stage/boot, unavailable MMIO, mismatches and timeouts fault
+the entire sequence before either service reopens or either final ACK.
+No register write or replacement DMA allocation is performed by the
+verification operation. The original cookie directory contents and
+packet reconstruction remain #243's responsibility. The new check
+is not an independent terminal DMA isolation receipt.
