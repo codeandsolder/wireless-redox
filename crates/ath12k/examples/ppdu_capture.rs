@@ -340,8 +340,7 @@ impl RouteSummary {
                 Err(error) => {
                     self.raw_errors += 1;
                     println!(
-                        "  raw_error chip={:?} ppdu={:#010x} remaining={} error={error:?}",
-                        chip,
+                        "  raw_error chip={chip:?} ppdu={:#010x} remaining={} error={error:?}",
                         framing.header.ppdu,
                         tail.len()
                     );
@@ -423,8 +422,8 @@ impl Audit {
                                 Err(error) => {
                                     route.unprojectable_rates += 1;
                                     println!(
-                                        "  rate_projection_error chip={:?} ppdu={:#010x} error={error:?}",
-                                        source_chip, header.ppdu
+                                        "  rate_projection_error chip={source_chip:?} ppdu={:#010x} error={error:?}",
+                                        header.ppdu
                                     );
                                 }
                             }
