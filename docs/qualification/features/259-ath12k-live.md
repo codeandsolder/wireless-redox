@@ -638,3 +638,14 @@ shared files (HTC ingress, HTT, transport, CE tests, kernel HTC);
 the adapter probe now merges. Preserve both typed event paths
 when the serial queue orders publication. No additional hardware
 lease or physical acceptance claimed.
+
+Serial publication recovery 2026-12-10: corrected the two capture
+example formatting lints from job 235, then reconciled current main.
+At exact source 010aee2a7a0cb75f146b3507d174f11639944656, strict
+all-target/all-feature policy and 197 focused tests passed. Real
+AArch64 Kbuild passed: wireless_ath12k 848 functions/max1952 B;
+adapter 1290 functions/max2032 B, both within 2048 B. The formerly
+oversized RX admission frame is resolved by the published main
+split, not by weakening the stack gate. Object SHA256 and complete
+receipts retained in Asus quality/ppdu-recovery-20261210-2331.
+No new physical traffic or acceptance claimed.
