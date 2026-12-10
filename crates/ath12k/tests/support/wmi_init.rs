@@ -17,7 +17,7 @@ fn tlv(tag: Tag, value: &[u8]) -> Result<Vec<u8>, String> {
     Ok(buffer)
 }
 
-fn record(tag: Tag, words: &[u32]) -> Result<Vec<u8>, String> {
+pub fn record(tag: Tag, words: &[u32]) -> Result<Vec<u8>, String> {
     tlv(
         tag,
         &words
@@ -27,7 +27,7 @@ fn record(tag: Tag, words: &[u32]) -> Result<Vec<u8>, String> {
     )
 }
 
-fn event(id: MessageId, records: &[Vec<u8>]) -> Vec<u8> {
+pub fn event(id: MessageId, records: &[Vec<u8>]) -> Vec<u8> {
     let mut out = wmi::Header { id, upper: 0 }.to_wire().to_vec();
     for record in records {
         out.extend_from_slice(record);
