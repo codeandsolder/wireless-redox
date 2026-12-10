@@ -514,3 +514,63 @@ violations only. Explicit instantiated Controller::prepare_clock_snapshot
 672 B, SnapshotBinding::observe 432 B, validate_snapshot_counter 80 B.
 Temporary probe pointer reverted. Old checkpoint 6e926177 verified
 reachable from remote archive/campaign-checkpoints; no lost work.
+
+## Cold-boot physical sign and simultaneous mixed timing capture
+
+2026-12-10 17:28–17:34 Warsaw, lease.k1GIuYRp held Wave7 and Wyse.
+#404 restored the full stock environment and released its recovery
+hold; new stock boot 87e02a38-c145-4658-9f71-588a8d781dff,
+kernel 6.18.64. No bootloader or RF configuration modification.
+Exact fresh FIT/ABI preflight passed. Candidate SHA256
+2cc7c343cd7cc35f578bc937614c969e51b9b8b07f87c761b299b186a1df493a.
+All receipts under physical-qualification-20261206/
+wave7-clock-224-20261210/combined-capture/run-1728 on Asus.
+
+Traffic capture traffic/capture/reports.bin SHA256
+f3f46cfb10b9091cc4eb451af04ecc3c782146305eaf5cbfffbd8ab01f17f832:
+823 records, four loss counters zero. 746 PPDU (IPQ174/QCN572),
+10 IPQ 0x28 and 67 WBM (IPQ ring128 8, QCN ring128 58/ring131 1).
+120/120 source-bound ICMP, original stock AP and Wyse management/
+network state restored. 50 valid TQM entries, all QCN ring128,
+each with one 24-bit PPDU-ID candidate (41 QCN, 9 IPQ). Candidate
+attribution remains diagnostic, not terminal ownership.
+
+All 10 IPQ offsets identical words 3..7
+[0xffe062a2,0xffffffff,59,0,0]; signed low/high offset -2071902 us,
+MAC160MHz, PDEV mask1, chip0. Independent beacon-monitor capture
+beacons/htt/reports.bin SHA256
+2674cead983e58f1a9143410bcc967919c4ab5e1a3e612b4834979d82657d5f0:
+306 records, four loss counters zero, 296 PPDU and 10 identical
+offset reports. Exact 30/30 IPQ beacon timestamp = original global
+PPDU start -2071902 us; 30/30 QCN beacon timestamp = original local
+PPDU start. First IPQ TSF611942405 and PPDU614014307; first QCN
+TSF and PPDU615014404. Original first timing payload at 6256,
+PPDU records at 4912 and 30928. Exact raw 36-byte beacon prefixes,
+SHA256s and matches in beacons/verify-beacon-clock.txt. Combined
+with earlier positive epoch, establishes two's-complement
+low-first local-minus-global integer displacement for both
+observed WBE boots. No fractional correction or precision claim.
+QCN no 0x28 in either window; do not infer missing support.
+
+After IPQ integer-domain correction, nine unique IPQ PPDU candidates'
+WBM rateTSF minus start =178 us (5) or207 us (4), versus QCN169 us
+(41). Relative to PHY duration, IPQ residual 48..52 us; QCN71/75
+us. Earlier QCN169 us repeats across reset. Coarse completion
+counter minus floor(rateTSF/1024) modulo19 clustered 57668..57670
+in 41 QCN candidates, versus 140349/140350 in old capture; IPQ
+7/9 clustered 57667..57670, two earlier by 95 and 564 counts.
+No fixed phase or single transmitter identity follows from the
+ring. Need independent register/reference and actual completion
+boundary evidence. Host arrival minus global report 46625559..
+46625583 us in traffic, 46625558..46625572 us in beacons; this is
+an uncalibrated arrival relationship, not a simultaneous host
+cross-timestamp. QCN PPDU start is consistent with the IPQ local
+TSF timescale but separate domain identity remains mandatory.
+
+50f0677d regression replays original raw offset and independent
+beacon bytes; both physical sign fixtures use the same signed
+format, different boot and clock incarnations, rejects both
+cross-boot directions. 27 clock tests and strict Clippy passed.
+Wave7 and Wyse restored and lease released. Native #311 and
+explicit snapshot exchange, fractional offset, RX/data timestamp
+boundary, calibrated host correlation remain required.
