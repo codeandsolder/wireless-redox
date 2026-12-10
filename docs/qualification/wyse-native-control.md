@@ -1654,3 +1654,65 @@ mt7925-control-360-20261208/bss-deactivation-8562d88e.
 The recovery merge ccef22d845adbb8c52cf03447ee347b54f7edb46
 changes only ath12k sources and ath12k qualification documents relative
 to the tested revision; the MT7925 production build inputs are unchanged.
+
+### Disconnected BASIC restoration and complete peer-scope join (2026-12-10)
+
+Disconnected BASIC restoration checkpoint c0847234 passed native
+production/diagnostic Kbuild, ABI and stack qualification (2668/2640
+functions, maxima 2040/2008 bytes). The subsequent association-scope
+implementation e88cd72c retains all acknowledged removal groups under
+one exact original peer receipt. The receipt binds interface, peer,
+boot epoch, removal serial and retained member count. The engine joins
+both receive prefixes and the original mailbox only after physical
+producer exclusion. Release preflights every original owner before
+mutation, rejects foreign/reused identities and partially retired
+groups, retires the CPU peer, and returns the original inactive
+parents for restoration. Mutation failure faults the device.
+
+The 52 focused control/inbox/RX/station-retirement tests and strict
+Clippy passed. Exact native revision f5616670 (probe-only lifetime
+correction after e88cd72c) passed both production and diagnostic
+Kbuild/modpost, pinned ABI verification, and all 2671/2653 audited
+stack frames (maxima 2040/2008 bytes). Module hashes:
+production e1ee1bae5f53f9e37abdc6621decf9c6aabbf180a389b851b18d3a8a6690783d;
+diagnostic 9348e22b4aa781c9c524d3fb17fa3d62fe792011c4721cfa1a7e903181847d82.
+All eight compact receipt entries verified:
+qualification-20261205-genl/mt7925-control-360-20261208/peer-scope-f5616670.
+The diagnostic probe instantiates the new join/release path. Live
+terminal MLME completion remains gated by physical exclusion and
+event-publication proof; this is not yet a live disconnect result.
+
+### Physical ARB gating during HIF suspend (2026-12-10)
+
+ROM resolver 0x82e6ea maps logical fields 0/1 to bits 8/9 of
+0x820e3000/0x820f3000; fields 0x622/0x623/0x624 map to bits
+4/2/0 of each ARB base + 0x14. ROM 0x82e852 clears fields
+0x622/0x624, requests bit 2 and polls its clearing, returning 4
+on timeout. ROM 0x82ed08 masks bit 2 when saving that register,
+and 0x82ed1c restores it. Firmware e007a7aa controls per-band
+mode state. The stock HIF suspend handler calls mode 1 for both
+bands before e0082162(1); resume calls mode 0 before e0082162(0).
+Some mode-state reset branches ignore the reset result; these
+cannot substitute for a verified producer fence.
+
+Five guarded stock-driver HIF suspend/resume cycles on disconnected
+Wyse confirmed both ARB registers read 0xf0007700 while suspended
+and 0xf0007400 after resume, establishing the bits 8/9 gate
+transition. Both offset-0x14 registers read 0 while suspended and
+1 after resume. PSE 0x820c80b4 changed 0 -> 0x1b00 -> 0 and
+firmware word 0x022301a4 changed 0 -> 0x10000 -> 0. Pre-suspend
+zero ARB readings are not evidence of register contents because
+clock/power/accessibility may differ. All command statuses were
+zero. Observed suspend/resume durations were 17.103–17.346 ms
+and 8.283–9.700 ms, not timing guarantees.
+
+No packet capture was performed in this experiment. The MAC gate
+transition does not prove that earlier deferred RX/TXS/CNM/BSS
+events have reached the host rings, or that old per-WCID producers
+cannot resume. Keep the live retirement gate closed pending that
+proof. Stock driver, disconnected state and Ethernet management
+were restored and verified, and the hardware lease released.
+Evidence: qualification-20261205-genl/mt7925-control-360-20261208/
+hif-arb-20261210 (11 verified SHA256 entries). ROM disassembly and
+cross-references: /home/jan/analysis/mt7925-station-fence-20261210/
+arb-pse-register-xrefs.
