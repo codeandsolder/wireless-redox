@@ -634,6 +634,7 @@ impl<U: RuntimeUpper> BootControl<U> {
         }
         .map_err(|error| Error::from_errno(error.linux()))?;
         self.publication = MemberPublication::Live(id);
+        self.fault.ready(self.binding.boot);
         Ok(())
     }
 }
@@ -929,8 +930,8 @@ impl<F: Frontend<Published, RequestBuffer>, G, U: super::recovery::GroupUpper>
     }
 
     fn join_producers(&mut self) -> Result {
-        self.upper.join_producers()?;
-        self.publications.for_each(|owner| owner.join_commands())
+        self.publications.for_each(|owner| owner.join_commands())?;
+        self.upper.join_producers()
     }
 
     fn join(&mut self) -> Result {

@@ -713,7 +713,10 @@ mod startup_codegen {
     type Group = super::recovery::Group<ProbePlatform, ProbeProtocol, ProbeUpper>;
     #[used]
     static PLATFORM_FAULT: fn(&dyn super::ath12k_production::FaultSignal, BootIdentity) =
-        |signal, boot| signal.failed(boot);
+        |signal, boot| {
+            signal.ready(boot);
+            signal.failed(boot);
+        };
     struct ProbeFrontend;
     // SAFETY: compile-only frontend, never registered on a physical device.
     // The test platform deliberately rejects every physical operation.
@@ -721,10 +724,16 @@ mod startup_codegen {
         type Control = ProbeControl;
         type Platform = ProbePlatform;
         type Upper = ProbeUpper;
+        type Persistent = ();
+
+        fn persistent(_: &super::ath12k_platform::ReadyGroup) -> Result<()> {
+            Ok(())
+        }
 
         fn prepare(
             group: super::ath12k_platform::ReadyGroup,
             fault: Arc<dyn super::ath12k_production::FaultSignal>,
+            _: &mut (),
         ) -> Result<Group> {
             group.prepare(|_| Ok((ProbeProtocol, ProbeControl)))?.bind(
                 |boot, _| Ok(ProbePlatform(boot)),
