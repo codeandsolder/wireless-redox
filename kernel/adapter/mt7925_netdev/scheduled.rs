@@ -180,7 +180,7 @@ pub(crate) fn qualify_client_grant(grant: &rf::Grant, bssid: [u8; 6], permit: Pe
     Ok(())
 }
 
-fn definition(
+pub(crate) fn definition(
     channel: wireless_mt7925::control::ChannelContext,
     evidence: rf::ChannelDef,
 ) -> Result<rf::ChannelDef> {

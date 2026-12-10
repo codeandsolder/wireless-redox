@@ -69,7 +69,10 @@ where
         ticket: Ticket,
         channel: ChannelContext,
         now: u64,
-    ) -> DResult<PeerPreparation> {
+    ) -> DResult<(
+        PeerPreparation,
+        wireless_cfg80211::regulatory::NetworkEvidence,
+    )> {
         let route = self.data.preparation(registry, id, ticket)?;
         let (cache, _) = self
             .scan
@@ -77,25 +80,39 @@ where
             .ok_or(dispatch::Error::NO_DEVICE)?
             .connection_resources();
         let view = cache.view(route.bss, now).ok_or(dispatch::Error::STALE)?;
+        let advertisement = view.latest();
         if !view.held
-            || !bss::recent(now, view.metadata.seen_ms)
+            || !bss::recent(now, advertisement.metadata.seen_ms)
             || channel.control != route.link.channel
-            || view.preferred.bssid != route.link.peer.bytes()
-            || Some(view.metadata.frequency_khz) != route.link.channel.frequency_khz()
+            || advertisement.bssid != route.link.peer.bytes()
+            || Some(advertisement.metadata.frequency_khz) != route.link.channel.frequency_khz()
         {
             return Err(dispatch::Error::STALE);
         }
+        let ap = wireless_cfg80211::regulatory::network::NetworkAdvertisement::parse(
+            advertisement,
+            route.link.channel,
+        )
+        .map_err(|_| dispatch::Error::PROTOCOL)?;
+        let used = scheduled::definition(channel, ap.channel())
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        let evidence = ap
+            .evidence(used, now)
+            .map_err(|_| dispatch::Error::PROTOCOL)?;
         let initial =
-            Self::peer_configuration(self.profile.hardware(), &view, channel, view.preferred.ies)?;
-        Ok(PeerPreparation {
-            interface: route.interface,
-            peer: route.peer,
-            number: route.number,
-            lifetime: route.link.lifetime,
-            local: route.link.local.bytes(),
-            protocol: route.protocol,
-            initial,
-        })
+            Self::peer_configuration(self.profile.hardware(), &view, channel, advertisement.ies)?;
+        Ok((
+            PeerPreparation {
+                interface: route.interface,
+                peer: route.peer,
+                number: route.number,
+                lifetime: route.link.lifetime,
+                local: route.link.local.bytes(),
+                protocol: route.protocol,
+                initial,
+            },
+            evidence,
+        ))
     }
 
     #[inline(never)]
@@ -905,7 +922,6 @@ where
         &self,
         ticket: Ticket,
         board: &wireless_mt7925::board_policy::Board<B>,
-        evidence: wireless_cfg80211::regulatory::NetworkEvidence,
         channel: ChannelContext,
     ) -> DResult<Effect> {
         self.port
@@ -914,7 +930,7 @@ where
                     self.core.live(self.wiphy, |frontend, registry| {
                         let device = (self.project)(frontend)?;
                         let now = crate::mt7925::monotonic_ms();
-                        let config = device.peer_preparation(
+                        let (config, evidence) = device.peer_preparation(
                             registry,
                             self.interface,
                             ticket,

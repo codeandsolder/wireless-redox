@@ -1145,7 +1145,6 @@ static PREPARE_NATIVE_PEER: fn(
     &ManagementTransport,
     mlme::Ticket,
     &wireless_mt7925::board_policy::Board<&'static [wireless_mt7925::board_policy::PowerRange]>,
-    wireless_cfg80211::regulatory::NetworkEvidence,
     wireless_mt7925::control::ChannelContext,
 ) -> DResult<mlme::Effect> = ManagementTransport::prepare_peer;
 #[used]

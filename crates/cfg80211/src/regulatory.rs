@@ -5,6 +5,7 @@
 
 pub mod dfs_io;
 mod geometry;
+pub mod network;
 mod owner;
 mod policy;
 
