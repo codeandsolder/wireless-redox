@@ -785,3 +785,92 @@ scoped root Git trust removed. Evidence hashes:
 - native.rs: f35b37bdb27d42e0c11b89b74fc52c8e804fb4eb7ee375f96362664e331fb2c0
 - native_probe.h: ef67a6eed4cbc2f4216fd96b7ce34f0027aab698df1ebd66c3dde40394bd4289
 - capture.c: 94a9f8e8304869485f138b6b9bb226366626a0bfe43b60b7495ecb7b4e45d45c
+
+
+### Verified batch-local selector shadow — 2026-12-10
+
+EngineIo explicitly advertises SelectorReadback::Live or
+CommandBitCleared for the actual owned silicon. The latter is a
+capability, not an unconditional assumption. Transaction reads
+the selector physically initially; after successful indexed writes,
+it predicts only that selector's readback (value with bit 4 cleared).
+Every shadow interval ends with a real comparison before another
+register write or batch/transaction completion. No prediction
+survives a batch, failed selector write or cleanup after failure.
+Actual writes, other register reads, delays and per-access platform
+guards remain unchanged. A mismatch raises SelectorChanged, forces
+physical reads for cleanup and invalidates residual history.
+Tests compare complete write logs, sample reads, waits, results,
+and history with ordinary live execution and inject a divergent
+physical readback. 53 focused tests and strict Clippy passed.
+
+Diagnostic native_selector_shadow parameter defaults off; opt-in is
+run-native-engine-stock.sh 32 0 1 (units, profiling, shadow).
+Trace replay distinguishes physically observed selector reads from
+inferred predecessor values only when the capture explicitly records
+shadow enabled. Every physical selector read is compared to the prior
+write except the initial read. Rebuilt exact stock-kernel module
+SHA256 c29037771018107b486dfa264b80839d803bcf0dca88b0d93e578b1d13b0099e.
+Modpost/BTF and 2048-byte stack gate passed; native/MT7925/mac80211
+max frames 856/872/1688 bytes.
+
+Three leased runs of this same module:
+| Metric | fynnj9 (live) | bpGhyz (shadow) | 0YbbZU (shadow/profiled) |
+|---|---:|---:|---:|
+| Fine estimate | 876 | 1076 | 1048 |
+| Stages | 3 | 2 | 2 |
+| Service ms | 197.858 | 150.528 | 229.330 |
+| Batches | 212 | 212 | 212 |
+| Max batch ms | 1.681 | 1.181 | 1.617 |
+| Physical selector reads | 4065 | 428 | 428 |
+| Inferred selector reads | 0 | 3835 | 3835 |
+| Actual traced accesses | 11013 | 7318 | 7318 |
+| Local interval ticks | 552288 | 552132 | 552154 |
+
+All three results and both timestamp lanes match the original RV32
+oracle on actual captured inputs, with latch ACK, cleanup, remap
+and route restoration successful. The two shadow runs have no
+observed readback mismatch. 1344 coefficient selections unchanged.
+Different search depths make the timing comparison approximate;
+the unprofiled same-module run pair shows 23.9% lower service
+time and 89.5% fewer physical selector reads. The test model
+confirms identical physical writes under identical input.
+
+Profiled shadow run 0YbbZU: 3212 actual reads / 4106 writes,
+7745 guard calls costing 164.923 ms inclusive (~72%), 427 full
+verifications costing 19.557 ms, 2709 delays costing 5.666 ms,
+220.399 ms inside batches and 8.901 ms stop-machine overhead.
+The guard remains dominant. The 150.5 ms normal service time
+is still much longer than the observed 25.5 ms burst interval.
+Investigate production exclusive lifecycle/PHY ownership and
+coefficient upload amortization with direct hardware evidence
+rather than remove ownership checks on stock driver. No complete
+native ranging exchange; eleven successful physical estimator
+captures now verified. All leases released, original connection
+and route restored, scoped root Git trust removed.
+
+Evidence:
+- fynnj9/snapshots.bin: 38e395abe6557177f2c03254d1293999625eb9f2e4ebacb05f307d0b282dddbd
+- fynnj9/native-trace.bin: 1b34829d965f18510254fc4549e76fd0e49a51d806d4a1c317886d0a8aca2d4d
+- fynnj9/native-result.bin: cfee3a04ed08aae69ee88e5856583f7ddc8d74ec99645caed601dce9fa66aa09
+- fynnj9/selector-shadow.txt: 9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa
+- fynnj9/native-replay.json: badaf6960a9bd7ce2d74b77ee60a65a9472b0278a4dc594467a09f846f3e9456
+- fynnj9/timestamp-oracle.json: a11483350866bd35edeae40546c8b0a652d0fcba194a408482f2a42bdb0cdc1f
+- bpGhyz/snapshots.bin: 8797ae53837f1c30cf33fc2e48525c479e55071f8fa7820610841bca27d6a1ca
+- bpGhyz/native-trace.bin: 6ddf69d323cdfc59ea93afccad44ef628572a56600c069de360bb9c23160c1d5
+- bpGhyz/native-result.bin: 4af5aae3ac877a2dd20fe5e405649a29a00444ae11c7f7f2bff28c6a3c45945f
+- bpGhyz/selector-shadow.txt: 4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865
+- bpGhyz/native-replay.json: 88761a3b9405370b1652c2040a5350fcc1d2d9be9eb85a5690b993640ebcc4f8
+- bpGhyz/timestamp-oracle.json: ff96c816fc1750fc93349bcd03bb16aafe4737209e91143d0bee09654d68647e
+- 0YbbZU/snapshots.bin: b6919a1b6ed7492011bcce386615db9aec4495416183c8ce426b1ae74644a77b
+- 0YbbZU/native-trace.bin: b00b0defc5873f55c3a7148f7ae36b3d77df42a848ac8390987e4f6a23cf9a81
+- 0YbbZU/native-result.bin: 89eda19f4104770bbef3b5df1f066b8bf93fb676c0bd943e20ebcf55df6a6e92
+- 0YbbZU/native-profile.bin: 95e017e941065995f4d71ac6e224b6c8248255ed91c2073031fd189818d27693
+- 0YbbZU/profile.json: ee05cddeed8bea03f5f09d684ba4d46d5596bc16c6c62636f1fdd6bbfd8ca51e
+- 0YbbZU/selector-shadow.txt: 4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865
+- 0YbbZU/native-replay.json: 8e3c1d9ad80d2d8a76d54cb5538009d60e3c831b0399fd77c3e7f4bcf6a4f49a
+- 0YbbZU/timestamp-oracle.json: 20271ff26dd519a2fdb9d2c3f44f37218648ebb58d2d80688949dae4ed52c382
+- native.rs: eb43d4e11e1f1a7bbd7c00a761285ccef408098f2271749b28ec87ed689e0c68
+- native_probe.h: 21ca19b7592f6647159cb4aafc39c7fe0f6bf3986cf45490fde9f4bea6de7172
+- capture.c: 94a9f8e8304869485f138b6b9bb226366626a0bfe43b60b7495ecb7b4e45d45c
+- replay-native-trace.py: db8e210f5a0f7b42d6ab2f6b344200962a2250848e372e4084237c6796070fcc
