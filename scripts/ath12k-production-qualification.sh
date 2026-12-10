@@ -21,7 +21,9 @@ test -z "$(git -C "$repo" status --porcelain=v1 --untracked-files=all)" ||
     { echo "production qualification requires a clean source tree" >&2; exit 1; }
 revision=$(git -C "$repo" rev-parse HEAD)
 test -f "$config"
-for required in CONFIG_ARM64 CONFIG_RUST CONFIG_MODULES CONFIG_MODULE_UNLOAD CONFIG_SYSTEM_DATA_VERIFICATION CONFIG_OF CONFIG_REMOTEPROC CONFIG_MTD; do
+for required in CONFIG_ARM64 CONFIG_RUST CONFIG_MODULES CONFIG_MODULE_UNLOAD \
+    CONFIG_WIRELESS_REDOX_REGDB_VERIFY CONFIG_SYSTEM_DATA_VERIFICATION \
+    CONFIG_OF CONFIG_REMOTEPROC CONFIG_MTD CONFIG_FILE_LOCKING CONFIG_WERROR; do
     rg -qx "$required=y" "$config" || { echo "missing $required=y" >&2; exit 1; }
 done
 rg -qx 'CONFIG_QRTR=[ym]' "$config"
@@ -34,14 +36,16 @@ for symbol in netlink_unicast_cookie genl_sender_cookie genl_register_family gen
     awk -v sym="$symbol" '$2==sym {found=1} END {exit !found}' "$output/Module.symvers" ||
         { echo "missing original kernel symbol: $symbol" >&2; exit 1; }
 done
-limit=$(sed -n 's/^CONFIG_FRAME_WARN=//p' "$config")
-case "$limit" in ''|*[!0-9]*) echo "invalid target frame threshold" >&2; exit 1;; esac
-test "$limit" -gt 0
+# The actual Wave7 package requires fatal C frame warnings at 2 KiB.
+# A more permissive target threshold must not silently weaken this gate.
+limit=2048
+rg -qx "CONFIG_FRAME_WARN=$limit" "$config" ||
+    { echo "expected CONFIG_FRAME_WARN=$limit" >&2; exit 1; }
 work=$(mktemp -d "$scratch/native-ath12k-production.XXXXXXXX")
 stage=
 trap 'rm -rf -- "$work"; if [ -n "$stage" ]; then rm -rf -- "$stage"; fi' EXIT
 trap 'exit 1' HUP INT TERM
-sha256sum "$config" "$output/Module.symvers" > "$work/inputs.sha256"
+sha256sum "$config" "$output/Module.symvers" "$output/rust/libkernel.rmeta" "$output/include/config/kernel.release" > "$work/inputs.sha256"
 "$@" O="$output" M="$repo/kernel/production/ath12k" MO="$work" wireless_ath12k_native.ko
 module="$work/wireless_ath12k_native.ko"
 object="$work/wireless_ath12k_native.o"

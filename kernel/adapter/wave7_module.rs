@@ -676,7 +676,7 @@ impl<U: RuntimeUpper> BootControl<U> {
             return Err(EINVAL);
         };
         // SAFETY: this method is called only from the original serialized
-        // WLFW runtime startup gate. The original upper producer routes
+        // WLFW upper runtime gate. The original upper producer routes
         // are bound before attachment and recovery retains failed slots.
         let id = unsafe {
             self.publications
@@ -906,9 +906,9 @@ impl<F, G> Publications<F, G> {
     /// independent userspace registration.
     ///
     /// # Safety
-    /// Called only inside the original WLFW group's startup gate, which
-    /// serializes all member publications with group invalidation and
-    /// recovery close. No RTNL, Port or Core lock may be held. Frontend
+    /// Called only inside the original WLFW group's upper runtime gate,
+    /// which serializes member publications with recovery close. Faults
+    /// can close admission independently of this gate. No RTNL, Port or Core lock may be held. Frontend
     /// and profile must belong to this original member and be private.
     pub(crate) unsafe fn publish(
         &self,
@@ -958,13 +958,13 @@ impl<F, G> Publications<F, G> {
             owner.publish()?;
             Ok(id)
         })();
-        // Recovery cannot take the slots while this startup gate is held.
+        // Recovery cannot take the slots while this upper runtime gate is held.
         self.0.state.lock().slots[index] = Some(owner);
         result
     }
 
     /// Transfer the exact slot owner temporarily, outside the storage
-    /// lock. Only GroupRecovery uses this after the startup gate closes.
+    /// lock. Only GroupRecovery uses this after the upper runtime gate closes.
     fn for_each(
         &self,
         mut operation: impl FnMut(&mut RadioRegistration<F, G>) -> dispatch::Result<()>,
@@ -988,7 +988,7 @@ impl<F, G> Publications<F, G> {
 
 /// Recovery composition for the actual upper producers and all original
 /// logical wiphy owners. The shared recovery cursor runs this only after
-/// closing WLFW admission and synchronizing against the startup gate.
+/// closing WLFW admission and synchronizing against the upper runtime gate.
 pub(crate) struct GroupRecovery<F, G, U> {
     publications: Publications<F, G>,
     upper: U,

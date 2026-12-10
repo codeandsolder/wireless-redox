@@ -394,7 +394,6 @@ pub(crate) struct UnqualifiedJournal {
     lease: Arc<Lease>,
     physical: KVVec<Channel>,
     observed_ms: u64,
-    deferred: bool,
 }
 
 impl<D: AsRef<[DfsSlot]>> Preboot<D> {
@@ -406,19 +405,105 @@ impl<D: AsRef<[DfsSlot]>> Preboot<D> {
     }
 }
 
+/// A current storage observation, not permission to assume that a previous
+/// missing/failed load still describes the journal.
+enum Observation {
+    Known(Reply),
+    Unknown { available: bool },
+}
+
 impl UnqualifiedJournal {
-    /// Initialize only the qualified potential exposure, using the original
-    /// preboot monotonic instant. Allocation/validation failures retain
-    /// the exact physical lease. Deferred recovery still requires retry
-    /// before admitting any detector; it never overwrites disk history.
+    fn new(
+        broker: Arc<Broker>,
+        key: RadioKey,
+        radio: NonZeroU64,
+        physical: &[Channel],
+    ) -> Result<Self> {
+        let lease = Lease::reserve(broker, key, radio)?;
+        let observed_ms = monotonic_ms();
+        let mut inventory = KVVec::with_capacity(physical.len(), GFP_KERNEL)?;
+        inventory.extend_from_slice(physical, GFP_KERNEL)?;
+        Ok(Self {
+            lease,
+            physical: inventory,
+            observed_ms,
+        })
+    }
+
+    fn observe(&self) -> Result<Observation> {
+        match load(&self.lease) {
+            Ok(reply) if reply.status == Status::Ok => Ok(Observation::Known(reply)),
+            Ok(reply) if matches!(reply.status, Status::Missing | Status::Invalid) => {
+                Ok(Observation::Unknown { available: true })
+            }
+            Err(ENODEV | ETIMEDOUT | EIO) => Ok(Observation::Unknown { available: false }),
+            Ok(_) => Err(EIO),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn restore<D: AsRef<[DfsSlot]> + AsMut<[DfsSlot]>>(
+        self,
+        reply: Reply,
+        allocate: impl FnOnce(usize) -> Result<D>,
+    ) -> core::result::Result<(Journal, History<D>), (Error, Self)> {
+        let (installation, history) =
+            match restore_known(reply, self.lease.radio, &self.physical, allocate) {
+                Ok(value) => value,
+                Err(error) => return Err((error, self)),
+            };
+        // No RF authority or ticket has ever existed for this preboot
+        // identity. Unlike DeferredJournal::retry, no reincarnation is needed.
+        Ok((
+            Journal {
+                lease: self.lease,
+                installation,
+            },
+            history,
+        ))
+    }
+
+    /// Qualify unresolved preboot history against a *current* journal load.
+    /// The daemon may have started, stopped or recovered its storage since
+    /// the preboot observation. Restore valid history before constructing
+    /// any RF owner. Only a fresh missing/damaged reply permits creating a
+    /// writable unknown history; unavailability retains a deferred owner.
+    /// All failures preserve the exact physical lease and monotonic origin.
+    /// Run outside the RF owner and HIF/WLFW locks.
     pub(crate) fn qualify<D: AsRef<[DfsSlot]> + AsMut<[DfsSlot]>>(
         self,
         possible_dfs: &[Channel],
         nop_ms: u64,
         allocate: impl FnOnce(usize) -> Result<D>,
     ) -> core::result::Result<Recovery<D>, (Error, Self)> {
+        if let Err(error) = validate_inventory(&self.physical, possible_dfs, nop_ms) {
+            return Err((error, self));
+        }
+        let observation = match self.observe() {
+            Ok(value) => value,
+            Err(error) => return Err((error, self)),
+        };
+        self.qualify_observed(observation, possible_dfs, nop_ms, allocate)
+    }
+
+    // Only the immediate prepare transaction can reuse its own fresh
+    // observation. Never retain this value in a boot-spanning owner.
+    fn qualify_observed<D: AsRef<[DfsSlot]> + AsMut<[DfsSlot]>>(
+        self,
+        observation: Observation,
+        possible_dfs: &[Channel],
+        nop_ms: u64,
+        allocate: impl FnOnce(usize) -> Result<D>,
+    ) -> core::result::Result<Recovery<D>, (Error, Self)> {
+        let available = match observation {
+            Observation::Known(reply) => {
+                return self
+                    .restore(reply, allocate)
+                    .map(|(journal, history)| Recovery::Ready(journal, history));
+            }
+            Observation::Unknown { available } => available,
+        };
         let result = (|| {
-            validate_inventory(&self.physical, possible_dfs, nop_ms)?;
             let dfs = allocate_history(&self.physical, None, allocate)?;
             unknown_history(
                 self.lease.radio,
@@ -432,20 +517,20 @@ impl UnqualifiedJournal {
             Ok(value) => value,
             Err(error) => return Err((error, self)),
         };
-        Ok(if self.deferred {
+        Ok(if available {
+            Recovery::Ready(
+                Journal {
+                    lease: self.lease,
+                    installation,
+                },
+                history,
+            )
+        } else {
             Recovery::Deferred(
                 DeferredJournal {
                     lease: self.lease,
                     installation,
                     physical: self.physical,
-                },
-                history,
-            )
-        } else {
-            Recovery::Ready(
-                Journal {
-                    lease: self.lease,
-                    installation,
                 },
                 history,
             )
@@ -632,32 +717,14 @@ impl Journal {
         allocate: impl FnOnce(usize) -> Result<D>,
     ) -> Result<Preboot<D>> {
         History::<D>::recovery_capacity(physical, None).map_err(|_| EINVAL)?;
-        let lease = Lease::reserve(broker, key, radio)?;
-        let observed_ms = monotonic_ms();
-        let deferred = match load(&lease) {
-            Ok(reply) if reply.status == Status::Ok => {
-                let (installation, history) = restore_known(reply, radio, physical, allocate)?;
-                return Ok(Preboot::Recovered(
-                    Journal {
-                        lease,
-                        installation,
-                    },
-                    history,
-                ));
-            }
-            Ok(reply) if matches!(reply.status, Status::Missing | Status::Invalid) => false,
-            Err(ENODEV | ETIMEDOUT | EIO) => true,
-            Ok(_) => return Err(EIO),
-            Err(error) => return Err(error),
-        };
-        let mut inventory = KVVec::with_capacity(physical.len(), GFP_KERNEL)?;
-        inventory.extend_from_slice(physical, GFP_KERNEL)?;
-        Ok(Preboot::Unqualified(UnqualifiedJournal {
-            lease,
-            physical: inventory,
-            observed_ms,
-            deferred,
-        }))
+        let pending = UnqualifiedJournal::new(broker, key, radio, physical)?;
+        match pending.observe()? {
+            Observation::Known(reply) => pending
+                .restore(reply, allocate)
+                .map(|(journal, history)| Preboot::Recovered(journal, history))
+                .map_err(|(error, _)| error),
+            Observation::Unknown { .. } => Ok(Preboot::Unqualified(pending)),
+        }
     }
 
     /// Initial RF publication with already-qualified detector candidates.
@@ -671,15 +738,14 @@ impl Journal {
         physical: &[Channel],
         possible_dfs: &[Channel],
         nop_ms: u64,
-        mut allocate: impl FnMut(usize) -> Result<D>,
+        allocate: impl FnOnce(usize) -> Result<D>,
     ) -> Result<Recovery<D>> {
         validate_inventory(physical, possible_dfs, nop_ms)?;
-        match Self::preboot(broker, key, radio, physical, &mut allocate)? {
-            Preboot::Recovered(journal, history) => Ok(Recovery::Ready(journal, history)),
-            Preboot::Unqualified(pending) => pending
-                .qualify(possible_dfs, nop_ms, allocate)
-                .map_err(|(error, _)| error),
-        }
+        let pending = UnqualifiedJournal::new(broker, key, radio, physical)?;
+        let observation = pending.observe()?;
+        pending
+            .qualify_observed(observation, possible_dfs, nop_ms, allocate)
+            .map_err(|(error, _)| error)
     }
 
     /// Obtain optional clock evidence outside the RF owner lock.

@@ -649,3 +649,47 @@ configuration. Logs: native-discovery-final-tests.log,
 native-discovery-final-clippy.log, native-discovery-production-final.log,
 discovery-guest-final.log, native-discovery-stack.log,
 combined-native-discovery.log, combined-discovery-stack.log.
+
+## Persistent preboot history and publication admission (2026-12-10)
+
+The persistent physical-group owner now actually reserves each original
+factory journal key and retains recovered history across firmware epochs.
+The original radio identity is independent of the firmware boot ID and is
+used by the published inventory. Sparse slot membership, complete group
+identity, device, node and RF selection must match on every successor.
+The external physical inventory includes both RF switch positions.
+
+Journal preboot recovery loads known history immediately. Missing,
+invalid or unavailable storage retains an exclusive unresolved owner,
+not an empty history or a guessed detector inventory. Qualification
+requires the real detector candidates and NOP, preserves the original
+monotonic observation time, and returns the owner on failure. Deferred
+recovery still cannot overwrite a valid journal without resolving it.
+The persistent owner is constructed before firmware boot outside Core,
+WLFW and HIF locks. #377 must attach it to the actual RF policy and
+radar owner before granting RF authority.
+
+After attaching the private wiphy projection, publication acquires a
+new lease from the original shared epoch admission. A fault during the
+sleepable preparation can therefore refuse the commit; the private
+projection remains with the same recovery owner. WLFW invalidation
+closes the shared admission before the recovery notification.
+
+Commits bed72f88, d496eddb, 9d9086c5, e635c565. Hosted platform
+lifecycle/group, radio profile and WLFW tests: 40/40. Actual x86 guest
+DFS journal qualification: six boots including abrupt loss, qualified
+clock and eleven Wave7 persistent preboot checks. Sparse successor and
+wrong RF, node, incomplete/foreign group, duplicate physical keys,
+original NOP origin, unavailable-to-known recovery and unchanged
+retained journal tested. The script now requires the new marker for
+every guest boot. Synthetic factory record, not physical RF evidence.
+The combined candidate c51e91218eeef485b33f329eb37f8de69aaaf001 has
+6103 frames across eight objects, max 2032 bytes; both adapters max
+2016 bytes. No physical qualification or final module linkage claimed.
+
+The resumed claim lost its expanded historical scope: scheduler
+checkpoint rejected 113 inherited paths from the old branch. The old
+125-file scope intersects current #354 and #360 claims; do not extend
+it blindly. Direct GitHub push preserves the complete implementation,
+combined integration is pushed, and coordinator must reconcile scope
+before queue publication. No PRs open and no hardware lease acquired.

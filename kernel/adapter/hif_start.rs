@@ -560,7 +560,6 @@ enum Stage {
     Register,
     WaitBound,
     Lmac,
-    DfsOffload,
     WaitPublished,
     WaitEnabled,
     Runtime,
@@ -1290,19 +1289,9 @@ impl<P: htc::Protocol> Owner<P> {
                 {
                     return Err(EINVAL.into());
                 }
-                state.stage = Stage::DfsOffload;
-                Ok(Progress::Advanced)
-            }
-            Stage::DfsOffload => {
-                if let Some(pending) = state
-                    .controller
-                    .prepare_dfs_offload()
-                    .map_err(Failure::Prepare)?
-                {
-                    // Pinned stock ath12k enables offload at PDEV startup.
-                    // No firmware ACK is defined for this command.
-                    return Self::stage_command(&mut state, pending, None, now());
-                }
+                // PDEV DFS offload belongs to the qualified RF owner,
+                // not generic transport bring-up. Discovery has no detector
+                // authority, and CE publication is not a detector ACK.
                 group.observe_runtime(self.boot(), GroupStage::Published)?;
                 state.stage = Stage::WaitPublished;
                 Ok(Progress::Advanced)
