@@ -659,7 +659,7 @@
 +			return false;
 +		for (ring = 0; ring < 4; ring++) {
 +			bool configured = original[i][ring].r.high != 0;
-+			bool stopped = ring >= 2 ? stage >= 2 : stage >= 4;
++			bool stopped = ring >= 2 ? stage >= 3 : stage >= 4;
 +
 +			if (!wave7_mlo_read(ab, ring, &s) ||
 +			    !wave7_mlo_same(&original[i][ring], &s))
@@ -672,11 +672,11 @@
 +			}
 +			if (configured && ring >= 2 && stage < 1)
 +				expected_out |= BIT(ring + 7);
-+			if (configured && ring < 2 && stage < 3)
++			if (configured && ring < 2 && stage < 2)
 +				expected_in |= BIT(ring + 1);
 +		}
 +		if ((out & 0x600) != expected_out || (in & 6) != expected_in ||
-+		    (stage >= 3 && (busy & 6)))
++		    (stage >= 2 && (busy & 6)))
 +			return false;
 +	}
 +	return true;
@@ -722,13 +722,13 @@
 +
 +			if (!wave7_powered_mapping(ab))
 +				return false;
-+			if (stage == 1 || stage == 3) {
++			if (stage == 1 || stage == 2) {
 +				word = ath12k_hif_read32(ab, reg);
 +				if (word == U32_MAX)
 +					return false;
 +				ath12k_hif_write32(ab, reg, word & ~mask);
 +			} else {
-+				unsigned int start = stage == 2 ? 2 : 0;
++				unsigned int start = stage == 3 ? 2 : 0;
 +				struct wave7_mlo_sample sample;
 +
 +				for (ring = start; ring < start + 2; ring++) {

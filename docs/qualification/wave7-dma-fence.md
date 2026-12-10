@@ -1610,3 +1610,20 @@ reads zero, parser control +0x74 is 4, parser status +0x78 is
 0x420. Cache current-link address registers +0x60..+0x6c all
 return 0xdeadc0de; these are not valid cache addresses and are not
 evidence of cache writeback. No new DMA-control writes were made.
+
+### MLO output-local-first stop: negative physical result (2026-12-10)
+
+Exact source 6d59ee37, candidate SHA256
+3441cc9d3b346c26093d06de01d46dcda34bc308d5987974215551204e714234.
+Receipt wave7-fence-354-20261210-mlo-halt/cycle.txt SHA256
+ab214b28440fe3d0b4e385bedeecd514e9cb2043f9d22654a8f0296b0b20df49.
+Both output gates at WBM+0x30 cleared in first poll with peer inputs
+held enabled, zero FIFO occupancy, unchanged ring geometry and cursors.
+Clearing both local output SRNG enable bits did not assert idle: MISC
+0x43 -> 0x03 on both configured outputs, including after 80 polls.
+Inputs remained 0x43; input busy stayed 2/4, aggregate idle 0x174fff,
+idle sequence zero. The verifier correctly rejected the full MLO
+barrier. The original boot, original stock module parameters, all
+three running remoteprocs and original two-link AP were independently
+rechecked; lease released. This disproves output-local-idle before
+peer input closure as a valid unconditional dependency.
