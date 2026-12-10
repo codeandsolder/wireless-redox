@@ -716,6 +716,7 @@ mod startup_codegen {
         |signal, boot| {
             signal.ready(boot);
             signal.failed(boot);
+            signal.halt(boot);
         };
     struct ProbeFrontend;
     // SAFETY: compile-only frontend, never registered on a physical device.
