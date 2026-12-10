@@ -1420,6 +1420,39 @@ const QCN_BEACON: [u8; 36] = [
     0x64, 0x00, 0x31, 0x00,
 ];
 
+// Full original PPDU records, independently matched to captured beacon
+// prefixes in the same recorded firmware epoch. No reconstructed TLVs.
+fn beacon_ppdu_start(bytes: &[u8], physical: Ingress) -> TestResult<PacketEvidence> {
+    use wireless_ath12k::ppdu_telemetry::{
+        Profile, Report as PpduReport,
+        local::{LocalReport, Route},
+    };
+    let report = checked(PpduReport::parse(Profile::Wave7Wbe, bytes))?;
+    let local = checked(LocalReport::new(
+        Route {
+            radio: physical,
+            wire_pdev: 1,
+            mac: 0,
+            local_pdev: 0,
+            hardware_link: 0,
+        },
+        report,
+    ))?
+    .ok_or("beacon common")?;
+    assert!(local.user_records().any(|user| user.frame_control == 0x80));
+    PacketEvidence::ppdu_start(local).ok_or("full beacon start".into())
+}
+
+const fn qcn_ingress(physical: Ingress) -> Ingress {
+    Ingress {
+        boot: BootIdentity {
+            device: nz(99),
+            ..physical.boot
+        },
+        firmware_pdev: physical.firmware_pdev,
+    }
+}
+
 #[test]
 fn observed_producer_layout_reconciles_original_beacon_timestamps() -> TestResult {
     use wireless_ieee80211::discovery::{Kind, Observation as Beacon};
@@ -1433,8 +1466,20 @@ fn observed_producer_layout_reconciles_original_beacon_timestamps() -> TestResul
     // The independently decoded original WBE common records: byte 6712,
     // PPDU 192 (IPQ), byte 40444, PPDU 2097374 (QCN). They are not a
     // common clock: the latter already equals the transmitted TSF.
-    let ipq_ppdu_start = 2_119_908_167_u64;
-    let qcn_ppdu_start = 1_477_432_729_604_u64;
+    let ipq_start = beacon_ppdu_start(
+        include_bytes!("fixtures/wbe-ppdu-beacon-ipq-positive.bin"),
+        ingress(),
+    )?;
+    let qcn_start = beacon_ppdu_start(
+        include_bytes!("fixtures/wbe-ppdu-beacon-qcn-positive.bin"),
+        qcn_ingress(ingress()),
+    )?;
+    assert_eq!(ipq_start.ppdu(), 192);
+    assert_eq!(qcn_start.ppdu(), 2097374);
+    let ipq_ppdu_start = ipq_start.raw();
+    let qcn_ppdu_start = qcn_start.raw();
+    assert_eq!(ipq_ppdu_start, 2_119_908_167);
+    assert_eq!(qcn_ppdu_start, 1_477_432_729_604);
     assert_eq!(qcn.timestamp, qcn_ppdu_start);
     let ingress = ingress();
     let (global, local) = domains();
@@ -1574,10 +1619,22 @@ fn original_negative_offset_reconciles_beacons_after_cold_boot() -> TestResult {
         .anchor()
         .ticks
         .wrapping_sub(observation.sample.source.anchor().ticks);
-    assert_eq!(614_014_307_u64.wrapping_add(displacement), ipq.timestamp);
+    let ipq_start = beacon_ppdu_start(
+        include_bytes!("fixtures/wbe-ppdu-beacon-ipq-negative.bin"),
+        new,
+    )?;
+    let qcn_start = beacon_ppdu_start(
+        include_bytes!("fixtures/wbe-ppdu-beacon-qcn-negative.bin"),
+        qcn_ingress(new),
+    )?;
+    assert_eq!(ipq_start.ppdu(), 47);
+    assert_eq!(qcn_start.ppdu(), 2097239);
+    assert_eq!(ipq_start.raw(), 614_014_307);
+    assert_eq!(qcn_start.raw(), 615_014_404);
+    assert_eq!(ipq_start.raw().wrapping_add(displacement), ipq.timestamp);
     assert_eq!(ipq.timestamp, 611_942_405);
-    assert_eq!(qcn.timestamp, 615_014_404);
-    assert_ne!(615_014_404_u64.wrapping_add(displacement), qcn.timestamp);
+    assert_eq!(qcn.timestamp, qcn_start.raw());
+    assert_ne!(qcn_start.raw().wrapping_add(displacement), qcn.timestamp);
     assert_eq!(report.offset_clocks_bits(), 59);
     Ok(())
 }
