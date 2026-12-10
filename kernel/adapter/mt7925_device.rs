@@ -1131,6 +1131,7 @@ where
         {
             return Err(EBUSY.into());
         }
+        self.observe_inactive_bss(interface)?;
         let ticket = self.stations.begin_restore_client(interface)?;
         let mut output = [0; 36];
         let result = self.program_advance(ticket, None, |registry, target, requests| {
@@ -1257,6 +1258,22 @@ where
         Ok(unsafe { self.engine.drain_station_events(removed)? })
     }
 
+    #[inline(never)]
+    fn observe_inactive_bss(&self, interface: Station) -> core::result::Result<(), Failure> {
+        let bss = self
+            .stations
+            .encode(|registry| {
+                let (owner, bss) = registry.interface(interface)?;
+                if owner != interface {
+                    return Err(wireless_mt7925::station::Error::Stale);
+                }
+                Ok(bss)
+            })
+            .map_err(mt7925_station::Failure::Registry)?;
+        self.context.observe_bss_removal(interface, bss)?;
+        Ok(())
+    }
+
     /// Recover the complete original acknowledged peer scope, including
     /// independent firmware groups. Each parent BSS and its broadcast
     /// owner must remain closed with the inactive BASIC acknowledged.
@@ -1291,6 +1308,9 @@ where
                 registry.removed_peer(origin, peer)
             })
             .map_err(mt7925_station::Failure::Registry)?;
+        for link in &inventory {
+            self.observe_inactive_bss(link.interface)?;
+        }
         Ok((receipt, inventory))
     }
 

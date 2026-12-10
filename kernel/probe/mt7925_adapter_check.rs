@@ -742,7 +742,7 @@ mod lifecycle_check {
     ) -> core::result::Result<
         KVVec<status::Station>,
         mt7925_device::Failure,
-    > = Live::release_joined_peer;
+    > = |live, joined| live.release_joined_peer(joined);
 
     #[used]
     static RELEASE_REMOVED: fn(

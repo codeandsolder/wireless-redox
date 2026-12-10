@@ -167,14 +167,67 @@ pub struct PcieGateLayout(());
 /// Observed hardware and firmware HIF transition state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GateObservation {
-    /// All four selected PSE gate bits and the firmware flag agree.
+    /// PSE, both MAC arbitration gates and firmware flag agree.
     Confirmed,
-    /// The transition is incomplete or changed during the sample.
+    /// The transition is incomplete, changing, or MAC registers are asleep.
     Pending,
     /// The live HIF dispatch or gate-owner selector is unqualified.
     LayoutMismatch,
     /// A register access returned the unavailable sentinel.
     Unavailable,
+}
+
+const HIF_HANDLER: [u32; 2] = [7, 0xe003_08c4];
+const PSE_GATE: u32 = 0x1b00;
+const ARB_DISABLE: u32 = (1 << 8) | (1 << 9);
+const ARB_RESET_REQUEST: u32 = 1 << 2;
+const GATE_REGISTERS: [u32; 9] = [
+    0x0221_bf74,
+    0x0221_bf78,
+    0x0223_009c,
+    0x820c_80b4,
+    0x820e_3000,
+    0x820e_3014,
+    0x820f_3000,
+    0x820f_3014,
+    0x0223_01a4,
+];
+
+#[derive(Clone, Copy)]
+struct GateSample([u32; GATE_REGISTERS.len()]);
+
+impl GateSample {
+    fn observe(self, suspended: bool) -> GateObservation {
+        let [
+            command,
+            handler,
+            selector,
+            pse,
+            arb0,
+            reset0,
+            arb1,
+            reset1,
+            flag,
+        ] = self.0;
+        if self.0.contains(&u32::MAX) {
+            return GateObservation::Unavailable;
+        }
+        if [command, handler] != HIF_HANDLER || selector.to_le_bytes()[0] != 0 {
+            return GateObservation::LayoutMismatch;
+        }
+        let expected_pse = if suspended { PSE_GATE } else { 0 };
+        let expected_arb = if suspended { ARB_DISABLE } else { 0 };
+        if pse & PSE_GATE != expected_pse
+            || flag.to_le_bytes()[2] != u8::from(suspended)
+            // Zero ARB base reads were observed before firmware woke the
+            // MACs. They must not be interpreted as a resumed gate.
+            || [arb0, arb1].into_iter().any(|arb| arb == 0 || arb & ARB_DISABLE != expected_arb)
+            || (reset0 | reset1) & ARB_RESET_REQUEST != 0
+        {
+            return GateObservation::Pending;
+        }
+        GateObservation::Confirmed
+    }
 }
 
 impl PcieGateLayout {
@@ -184,11 +237,16 @@ impl PcieGateLayout {
         (digests == Digests::WYSE).then_some(Self(()))
     }
 
-    /// Check the live HIF handler and PSE gate before and after the firmware
-    /// HIF flag. The `PCIe` handler sets bits 8, 9, 11 and 12 in 0x820c80b4
-    /// when its alternate gate-owner selector is zero, and sets the flag
-    /// at 0x022301a6 after publishing the suspend event. Resume clears
-    /// both. The caller must retain exclusive HIF command ownership.
+    /// Check the live HIF handler, PSE gate and both MAC arbitration
+    /// gates on either side of the firmware HIF flag. The `PCIe` handler
+    /// gates PSE bits 8, 9, 11 and 12 and per-band ARB bits 8/9.
+    /// The flag at 0x022301a6 changes after result publication.
+    /// The ARB reset request bit must be clear. A zero ARB base
+    /// read may mean an inaccessible MAC, not successful resume.
+    /// The caller retains exclusive HIF command ownership.
+    ///
+    /// This observes a hardware transition, not exclusion of all old
+    /// WCID/BSS producers or their downstream event publication.
     ///
     /// # Errors
     /// A checked physical register read failed.
@@ -197,50 +255,28 @@ impl PcieGateLayout {
         suspended: bool,
         mut read: impl FnMut(u32) -> Result<u32, E>,
     ) -> Result<GateObservation, E> {
-        let before = [read(0x0221_bf74)?, read(0x0221_bf78)?];
-        let selector = read(0x0223_009c)?;
-        let gate = read(0x820c_80b4)?;
-        let flag = read(0x0223_01a4)?;
-        let flag_after = read(0x0223_01a4)?;
-        let gate_after = read(0x820c_80b4)?;
-        let selector_after = read(0x0223_009c)?;
-        let after = [read(0x0221_bf74)?, read(0x0221_bf78)?];
-        if [
-            before[0],
-            before[1],
-            selector,
-            gate,
-            flag,
-            flag_after,
-            gate_after,
-            selector_after,
-            after[0],
-            after[1],
-        ]
-        .contains(&u32::MAX)
-        {
-            return Ok(GateObservation::Unavailable);
+        let mut before = [0; GATE_REGISTERS.len()];
+        let mut after = [0; GATE_REGISTERS.len()];
+        for (slot, address) in before.iter_mut().zip(GATE_REGISTERS) {
+            *slot = read(address)?;
         }
-        if before != [7, 0xe003_08c4]
-            || after != before
-            || selector.to_le_bytes()[0] != 0
-            || selector_after.to_le_bytes()[0] != 0
-        {
-            return Ok(GateObservation::LayoutMismatch);
+        for (slot, address) in after.iter_mut().zip(GATE_REGISTERS).rev() {
+            *slot = read(address)?;
         }
-        let expected_gate = if suspended { 0x1b00 } else { 0 };
-        let expected_flag = u8::from(suspended);
-        Ok(
-            if gate & 0x1b00 == expected_gate
-                && gate_after & 0x1b00 == expected_gate
-                && flag.to_le_bytes()[2] == expected_flag
-                && flag_after.to_le_bytes()[2] == expected_flag
-            {
-                GateObservation::Confirmed
-            } else {
-                GateObservation::Pending
-            },
-        )
+        let observations = [
+            GateSample(before).observe(suspended),
+            GateSample(after).observe(suspended),
+        ];
+        for result in [
+            GateObservation::Unavailable,
+            GateObservation::LayoutMismatch,
+            GateObservation::Pending,
+        ] {
+            if observations.contains(&result) {
+                return Ok(result);
+            }
+        }
+        Ok(GateObservation::Confirmed)
     }
 }
 
