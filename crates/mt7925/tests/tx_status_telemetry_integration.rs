@@ -421,13 +421,33 @@ fn physical_format_selector_is_not_an_aggregate_counter_contract() -> Result<(),
         }
         assert_eq!(status.raw[8..], [0xdead_beef; 4]);
     }
+    verify_aba_formats(
+        formats,
+        joined,
+        inconsistent_counts,
+        packet_like_counts,
+        large_format_one,
+    );
+    verify_aba_clock_offsets(&clock_offsets)
+}
+
+fn verify_aba_formats(
+    formats: [[usize; 2]; 3],
+    joined: [usize; 3],
+    inconsistent_counts: usize,
+    packet_like_counts: [usize; 3],
+    large_format_one: usize,
+) {
     assert_eq!(formats, [[38, 0], [3, 34], [37, 0]]);
     assert_eq!(joined, [34, 33, 33]);
     assert_eq!(inconsistent_counts, 32);
     assert_eq!(packet_like_counts, [0, 33, 1]);
     assert_eq!(large_format_one, 15);
+}
+
+fn verify_aba_clock_offsets(clock_offsets: &[Vec<u32>; 3]) -> Result<(), String> {
     assert_eq!(clock_offsets[0].len(), 29);
-    assert!(clock_offsets[1].is_empty());
+    assert_eq!(clock_offsets[1], [] as [u32; 0]);
     assert_eq!(clock_offsets[2].len(), 29);
     assert_eq!(clock_spread(&clock_offsets[0])?, 98);
     assert_eq!(clock_spread(&clock_offsets[2])?, 107);
