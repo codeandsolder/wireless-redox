@@ -17,6 +17,7 @@ use kernel::{
 };
 use wireless_ath12k::{
     ce_hw::Chip,
+    htt::umac_host::{self, Operations, Sequence},
     htt::umac_recovery::{
         Acknowledgement, Observation, Pair, PairFailure, PairOps, PairProgress, Setup, Stage,
         StagePermit, Start,
@@ -349,12 +350,7 @@ impl DatapathPause {
     }
 }
 
-/// Result of an actual asynchronous physical owner operation.
-pub(crate) enum HostProgress<T> {
-    Complete(T),
-    AwaitEvent,
-    WakeAt(u64),
-}
+pub(crate) use wireless_ath12k::htt::umac_host::Progress as HostProgress;
 
 /// The retained physical and external producer owners, not a notification
 /// handler. The pair itself owns software exclusion, NAPI join, the shared
@@ -429,35 +425,20 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
 }
 
 #[derive(Default)]
-struct HostState {
+struct PhysicalState {
     pause: Option<KBox<DatapathPause>>,
-    pre: [bool; 2],
     source_disabled: [Option<u64>; 2],
-    disabled: [Option<u64>; 2],
-    reconciled: [bool; 2],
     sources_restored: [bool; 2],
-    restored: [bool; 2],
-    reo_reconciled: [bool; 2],
     reo_resumed: [bool; 2],
-    complete: [bool; 2],
+}
+
+#[derive(Default)]
+struct HostState {
+    sequence: Sequence,
+    physical: PhysicalState,
 }
 
 impl HostState {
-    fn record<T>(progress: HostProgress<T>, wake: &mut Option<u64>) -> Result<Option<T>> {
-        let next = match progress {
-            HostProgress::Complete(value) => {
-                // A previously visited peer can now cross the barrier.
-                let now = now_ns()?;
-                *wake = Some(wake.map_or(now, |old| old.min(now)));
-                return Ok(Some(value));
-            }
-            HostProgress::AwaitEvent => return Ok(None),
-            HostProgress::WakeAt(next) => next,
-        };
-        *wake = Some(wake.map_or(next, |old| old.min(next)));
-        Ok(None)
-    }
-
     #[inline(never)]
     fn advance<P: htc::Protocol>(
         &mut self,
@@ -466,136 +447,162 @@ impl HostState {
         members: &mut Members<'_, P>,
         wake: &mut Option<u64>,
     ) -> Result<bool> {
-        let index = members.index(permit.setup())?;
         members.stage(permit)?;
-        let stage = permit.stage();
-        if stage == Stage::PreReset && self.pause.is_none() {
-            self.pause = Some(members.pause_datapath(permit)?);
+        if let Some(pause) = &self.physical.pause {
+            pause.check(members, permit, permit.stage())?;
         }
-        let pause = self.pause.as_mut().ok_or(EINVAL)?;
-        pause.check(members, permit, stage)?;
-        match stage {
-            Stage::PreReset => {
-                // Join local callbacks before handing staged work back to
-                // the external owners. A returned lease wakes this worker.
-                pause.join(members, permit)?;
-                if !self.pre[index] {
-                    self.pre[index] =
-                        Self::record(host.pre_reset(permit, members)?, wake)?.is_some();
-                }
-                Ok(self.pre == [true; 2] && pause.join(members, permit)?)
-            }
-            Stage::PostResetStart => {
-                if self.pre != [true; 2] || !pause.joined(members, permit)? {
-                    return Err(EBUSY);
-                }
-                let source_ready = match self.source_disabled[index] {
-                    Some(ready) => ready,
-                    None => {
-                        let ready = pause.disable_sources(members, permit)?;
-                        self.source_disabled[index] = Some(ready);
-                        ready
-                    }
-                };
-                if self.disabled[index].is_none() {
-                    self.disabled[index] = Self::record(host.disable(permit, members)?, wake)?
-                        .map(|ready| ready.max(source_ready));
-                }
-                let [Some(a), Some(b)] = self.disabled else {
-                    return Ok(false);
-                };
-                let group_ready_ns = a.max(b);
-                if group_ready_ns >= permit.deadline_ns() {
-                    return Err(ETIMEDOUT);
-                }
-                if now_ns()? < group_ready_ns {
-                    *wake = Some(wake.map_or(group_ready_ns, |old| old.min(group_ready_ns)));
-                    return Ok(false);
-                }
-                if !self.reconciled[index] {
-                    self.reconciled[index] =
-                        Self::record(host.reconcile(permit, members, group_ready_ns)?, wake)?
-                            .is_some();
-                }
-                if self.reconciled != [true; 2] {
-                    return Ok(false);
-                }
-                if !self.sources_restored[index] {
-                    // SAFETY: both original disable receipts have settled,
-                    // and both retained descriptor owners reconciled.
-                    unsafe { pause.restore_sources(members, permit, group_ready_ns)? };
-                    self.sources_restored[index] = true;
-                }
-                if !self.restored[index] {
-                    self.restored[index] =
-                        Self::record(host.restore(permit, members, group_ready_ns)?, wake)?
-                            .is_some();
-                }
-                if self.restored != [true; 2] {
-                    return Ok(false);
-                }
-                if !self.reo_reconciled[index] {
-                    let radios = pause.check(members, permit, Stage::PostResetStart)?;
-                    let mut command = pause.pause.reo_recovery([&radios[0], &radios[1]], permit)?;
-                    // Bound one worker pass without polling for already
-                    // available tickets. The original slot remains occupied
-                    // until the synchronous upper callback succeeds.
-                    for _ in 0..16 {
-                        if now_ns()? >= permit.deadline_ns() {
-                            return Err(ETIMEDOUT);
-                        }
-                        let Some(receipt) = command.next()? else {
-                            break;
-                        };
-                        host.reconcile_reo(permit, members, &receipt)?;
-                        // On any failure no second upper operation can be
-                        // attempted against this now-uncertain group.
-                        command.acknowledge(&receipt)?;
-                    }
-                    self.reo_reconciled[index] = command.reconciled()?;
-                    if !self.reo_reconciled[index] {
-                        let now = now_ns()?;
-                        *wake = Some(wake.map_or(now, |old| old.min(now)));
-                    }
-                }
-                Ok(self.reo_reconciled[index])
-            }
-            Stage::PostResetComplete => {
-                if self.reo_reconciled != [true; 2] {
-                    return Err(EBUSY);
-                }
-                if !self.reo_resumed[index] {
-                    let radios = pause.check(members, permit, Stage::PostResetComplete)?;
-                    pause.pause.resume_reo([&radios[0], &radios[1]], permit)?;
-                    self.reo_resumed[index] = true;
-                }
-                if !self.complete[index] {
-                    self.complete[index] =
-                        Self::record(host.complete(permit, members)?, wake)?.is_some();
-                }
-                if self.complete != [true; 2] {
-                    return Ok(false);
-                }
-                // SAFETY: both original physical and external owner
-                // completions, plus both original NAPI joins, are held.
-                unsafe { pause.resume(members, permit)? };
-                Ok(true)
-            }
+        let mut ops = HostBackend {
+            physical: &mut self.physical,
+            host,
+            members,
+        };
+        let progress = self
+            .sequence
+            .advance(permit, &mut ops)
+            .map_err(|error| match error {
+                umac_host::Error::Backend(error) => error,
+                umac_host::Error::Deadline => ETIMEDOUT,
+                umac_host::Error::Authority => EINVAL,
+                umac_host::Error::Clock | umac_host::Error::Faulted => EIO,
+            })?;
+        if let Some(next) = progress.wake_ns {
+            *wake = Some(wake.map_or(next, |old| old.min(next)));
         }
+        Ok(progress.complete)
     }
 
     fn recovered(&mut self) -> Result {
-        if self.complete != [true; 2] || !self.pause.as_ref().is_some_and(|p| p.resumed) {
+        if !self.physical.pause.as_ref().is_some_and(|p| p.resumed) {
             return Err(EINVAL);
         }
-        *self = Self::default();
+        self.sequence.recovered().map_err(|_| EINVAL)?;
+        self.physical = PhysicalState::default();
         Ok(())
     }
 
     fn invalidate(&mut self) {
-        if let Some(pause) = self.pause.as_mut() {
+        self.sequence.invalidate();
+        if let Some(pause) = self.physical.pause.as_mut() {
             pause.pause.close();
         }
+    }
+}
+
+struct HostBackend<'a, 'b, P: htc::Protocol> {
+    physical: &'a mut PhysicalState,
+    host: &'a mut dyn HostStages<P>,
+    members: &'a mut Members<'b, P>,
+}
+
+impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
+    type Error = Error;
+
+    fn now_ns(&mut self) -> Result<u64> {
+        now_ns()
+    }
+
+    fn join(&mut self, permit: &StagePermit) -> Result {
+        if self.physical.pause.is_some() {
+            return Err(EBUSY);
+        }
+        self.physical.pause = Some(self.members.pause_datapath(permit)?);
+        self.physical
+            .pause
+            .as_mut()
+            .ok_or(EINVAL)?
+            .join(self.members, permit)?;
+        Ok(())
+    }
+
+    fn pre_reset(&mut self, permit: &StagePermit) -> Result<HostProgress<()>> {
+        self.host.pre_reset(permit, self.members)
+    }
+
+    fn drained(&mut self, permit: &StagePermit) -> Result<bool> {
+        self.physical
+            .pause
+            .as_mut()
+            .ok_or(EINVAL)?
+            .join(self.members, permit)
+    }
+
+    fn disable(&mut self, permit: &StagePermit) -> Result<HostProgress<u64>> {
+        let index = self.members.index(permit.setup())?;
+        let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
+        if !pause.joined(self.members, permit)? {
+            return Err(EBUSY);
+        }
+        let source_ready = match self.physical.source_disabled[index] {
+            Some(ready) => ready,
+            None => {
+                let ready = pause.disable_sources(self.members, permit)?;
+                self.physical.source_disabled[index] = Some(ready);
+                ready
+            }
+        };
+        Ok(match self.host.disable(permit, self.members)? {
+            HostProgress::Complete(ready) => HostProgress::Complete(ready.max(source_ready)),
+            HostProgress::AwaitEvent => HostProgress::AwaitEvent,
+            HostProgress::WakeAt(next) => HostProgress::WakeAt(next),
+        })
+    }
+
+    fn reconcile(&mut self, permit: &StagePermit, ready: u64) -> Result<HostProgress<()>> {
+        self.host.reconcile(permit, self.members, ready)
+    }
+
+    fn restore(&mut self, permit: &StagePermit, ready: u64) -> Result<HostProgress<()>> {
+        let index = self.members.index(permit.setup())?;
+        if !self.physical.sources_restored[index] {
+            let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
+            // SAFETY: the sequence holds both exact disable receipts,
+            // the common settled time and both reconciliations.
+            unsafe { pause.restore_sources(self.members, permit, ready)? };
+            self.physical.sources_restored[index] = true;
+        }
+        self.host.restore(permit, self.members, ready)
+    }
+
+    #[inline(never)]
+    fn reconcile_reo(&mut self, permit: &StagePermit) -> Result<HostProgress<()>> {
+        let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
+        let radios = pause.check(self.members, permit, Stage::PostResetStart)?;
+        let mut command = pause.pause.reo_recovery([&radios[0], &radios[1]], permit)?;
+        // Bound one worker pass without polling for already available
+        // tickets. Retain the original slot until upper handling succeeds.
+        for _ in 0..16 {
+            if now_ns()? >= permit.deadline_ns() {
+                return Err(ETIMEDOUT);
+            }
+            let Some(receipt) = command.next()? else {
+                break;
+            };
+            self.host.reconcile_reo(permit, self.members, &receipt)?;
+            command.acknowledge(&receipt)?;
+        }
+        if command.reconciled()? {
+            Ok(HostProgress::Complete(()))
+        } else {
+            Ok(HostProgress::WakeAt(now_ns()?))
+        }
+    }
+
+    fn complete(&mut self, permit: &StagePermit) -> Result<HostProgress<()>> {
+        let index = self.members.index(permit.setup())?;
+        if !self.physical.reo_resumed[index] {
+            let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
+            let radios = pause.check(self.members, permit, Stage::PostResetComplete)?;
+            pause.pause.resume_reo([&radios[0], &radios[1]], permit)?;
+            self.physical.reo_resumed[index] = true;
+        }
+        self.host.complete(permit, self.members)
+    }
+
+    fn resume(&mut self, permit: &StagePermit) -> Result {
+        let pause = self.physical.pause.as_mut().ok_or(EINVAL)?;
+        // SAFETY: the sequence checked both original physical and
+        // external completions, with both NAPI owners joined.
+        unsafe { pause.resume(self.members, permit) }
     }
 }
 

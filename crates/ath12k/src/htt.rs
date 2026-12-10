@@ -8,6 +8,7 @@
 //! not establish its validity or transfer its ownership to the firmware.
 
 use core::num::NonZeroU16;
+pub mod umac_host;
 pub mod umac_recovery;
 
 /// HTT major protocol version supported by this implementation.
