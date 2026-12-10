@@ -146,15 +146,16 @@ static struct sockaddr_qrtr discover(int fd, uint32_t instance,
     }
 }
 
-static void diagnostic(int fd, const struct sockaddr_qrtr *endpoint)
+static void diagnostic(int fd, const struct sockaddr_qrtr *endpoint,
+                       uint32_t offset, uint16_t transaction)
 {
-    /* Standard ATHDIAG_READ, transaction 1, offset 0xa3c000 (TQM control),
-     * mem_type=0 (experimental normal diagnostic type), four bytes.
-     * This is the only diagnostic request this helper can send.
+    /* Standard four-byte ATHDIAG_READ, mem_type=0. Only fixed,
+     * firmware-confirmed register selections are admitted by main.
      */
     const uint8_t request[] = {
-        0, 1, 0, WLFW_DIAG_READ, 0, 21, 0,
-        1, 4, 0, 0x00, 0xc0, 0xa3, 0x00,
+        0, (uint8_t)transaction, (uint8_t)(transaction >> 8), WLFW_DIAG_READ, 0, 21, 0,
+        1, 4, 0, (uint8_t)offset, (uint8_t)(offset >> 8),
+        (uint8_t)(offset >> 16), (uint8_t)(offset >> 24),
         2, 4, 0, 0, 0, 0, 0,
         3, 4, 0, 4, 0, 0, 0
     };
@@ -168,7 +169,7 @@ static void diagnostic(int fd, const struct sockaddr_qrtr *endpoint)
     send_exact(fd, endpoint, request, sizeof(request));
     n = receive(fd, &from, buf, sizeof(buf), millis() + 3000);
     if (!same(&from, endpoint) || n < 7 || buf[0] != 2 ||
-        le16(buf + 1) != 1 || le16(buf + 3) != WLFW_DIAG_READ ||
+        le16(buf + 1) != transaction || le16(buf + 3) != WLFW_DIAG_READ ||
         le16(buf + 5) != n - 7)
         fail("uncorrelated or malformed diagnostic response");
     for (pos = 7; pos < n;) {
@@ -200,8 +201,8 @@ static void diagnostic(int fd, const struct sockaddr_qrtr *endpoint)
     }
     if (!result_seen)
         fail("missing firmware result");
-    printf("diag offset=00a3c000 type=0 result=%u error=%u data=%s",
-           result, error, data_seen ? "present" : "absent");
+    printf("diag offset=%08x type=0 result=%u error=%u data=%s",
+           offset, result, error, data_seen ? "present" : "absent");
     if (data_seen)
         printf(" value=%08x", data);
     puts("");
@@ -216,8 +217,9 @@ int main(int argc, char **argv)
     uint32_t instance;
     int fd;
 
-    if (argc != 3 || (strcmp(argv[2], "lookup") && strcmp(argv[2], "tqm-read")))
-        fail("usage: wave7-qrtr-diagnostic ipq5332|qcn6432 lookup|tqm-read");
+    if (argc != 3 || (strcmp(argv[2], "lookup") && strcmp(argv[2], "tqm-read") &&
+                      strcmp(argv[2], "rxdma-base")))
+        fail("usage: wave7-qrtr-diagnostic ipq5332|qcn6432 lookup|tqm-read|rxdma-base");
     if (!strcmp(argv[1], "ipq5332"))
         instance = 0x201;
     else if (!strcmp(argv[1], "qcn6432"))
@@ -238,7 +240,9 @@ int main(int argc, char **argv)
            endpoint.sq_node, endpoint.sq_port);
     fflush(stdout);
     if (!strcmp(argv[2], "tqm-read"))
-        diagnostic(fd, &endpoint);
+        diagnostic(fd, &endpoint, 0xa3c000, 1);
+    else if (!strcmp(argv[2], "rxdma-base"))
+        diagnostic(fd, &endpoint, 0x9427f8, 1);
     if (close(fd))
         sysfail("close");
     return EXIT_SUCCESS;
