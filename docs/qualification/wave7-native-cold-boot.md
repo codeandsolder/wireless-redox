@@ -693,7 +693,26 @@ same stock and staged partition admission, writes only the exact
 planned environment and independently captures and verifies the
 complete raw environment before writing the armed timestamp. Neither
 command reboots the board. Only a complete nand-armed receipt permits
-requesting the operator's physical cold cycle.
+requesting the operator's physical cold cycle. If a transport or outer
+supervisor interruption occurred after the arm mutation marker, do not
+write the same environment again. Use the independent read-only path:
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh nand-arm-verify \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/stage" "$OUT/arm" "$OUT/arm-verified"
+```
+
+This requires the complete sealed original stage and the exact prewrite
+staged partition hash preceding one mutation marker in the interrupted
+arm. It verifies the original stock boot, captures and fully decodes the
+actual trial environment, hashes the complete staged partition, and
+rechecks that the raw environment and boot are unchanged. Neither the
+environment nor NAND is written. Its distinct nand-arm-verified status
+and arm-verification.sha256 receipt qualify the same next cold-cycle
+decision without reconstructing a successful mutation receipt. Tests
+exercise the actual remote program, wrong raw environment, wrong staged
+image, ambiguous/early/duplicate mutation markers, and the original
+historical second-trial interrupted arm receipt offline.
 
 Use the stage's stock snapshot for the existing observation and
 one-shot start transaction. If a separate diagnostic SSH key is
@@ -827,3 +846,16 @@ descriptor consumption, firmware response or physical DMA fencing;
 #355's original mapped CE owner observations remain required.
 The real shell self-test covers complete/missing/foreign snapshots
 and retains the original NAND and supervised start rejection tests.
+
+The second physical restoration also qualified the shorter operator
+procedure (remove DC power, wait until the LEDs extinguish, then five
+additional seconds; reconnect with original direct Ethernet). The
+operator's physical witness and independently observed new stock boot
+remain required; this is not a measured discharge guarantee for every
+rail. On the second trial the original stock MLO links, original raw
+boot environment and complete original erased acerdata hash all
+returned. The reusable bounded 133-block cleanup passed on actual
+NAND, zero bad blocks and uncorrectable ECC, five corrected bits.
+Original SSH trust was restored and the hold and lease cleared.
+Use separate adequately bounded stage/arm/cleanup calls, rather than a
+combined transport budget that can expire during full readback.
