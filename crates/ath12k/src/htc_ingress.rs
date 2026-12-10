@@ -303,12 +303,7 @@ impl Event {
                 payload,
                 observation,
                 poll_tx_pipe,
-            } => Self::Twt {
-                radio,
-                payload: Extent::htc(payload),
-                observation,
-                poll_tx_pipe,
-            },
+            } => Self::from_twt(radio, payload, observation, poll_tx_pipe),
             Inbound::BeaconStatus {
                 observation,
                 poll_tx_pipe,
@@ -333,6 +328,20 @@ impl Event {
             Inbound::RawHtt(payload) => Self::RawHtt(Extent::new(0, payload.len())),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
+        }
+    }
+
+    const fn from_twt(
+        radio: transport::Radio,
+        payload: &[u8],
+        observation: Option<crate::twt_dialog::owner::Observation>,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Twt {
+            radio,
+            payload: Extent::htc(payload),
+            observation,
+            poll_tx_pipe,
         }
     }
 
