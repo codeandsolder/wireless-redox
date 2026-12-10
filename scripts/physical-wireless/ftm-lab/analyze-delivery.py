@@ -36,7 +36,8 @@ def analyze(path, read_records):
             receipts.append(dict(device=d,serial=serial,start=start,end=end,frame_ns=frame_ns,
                                  report_ns=report_ns,raw=b[136:184],dialog=b[184],followup=b[185],
                                  sequence=struct.unpack_from("<H",b,186)[0],
-                                 vector=b[140]%255+1))
+                                 vector=b[140]%255+1,phy=struct.unpack_from("<8I",b,48),
+                                 ancillary=struct.unpack_from("<3I",b,80)))
         assert counts[-1] == len(receipts)
         epoch = receipts[0]["device"]
         records = [r for r in records if r[0]>=epoch]
@@ -69,6 +70,22 @@ def analyze(path, read_records):
             r.update(serial=hit["serial"],native_frame_ns=hit["frame_ns"],
                      frame_to_engine_start_ns=hit["start"]-hit["frame_ns"],
                      host_service_ns=hit["end"]-hit["start"])
+            # Join the last complete pre-execution snapshot of this exact
+            # PHY capture, not a later observation or an unrelated latch.
+            selected = [(a,e,w) for a,e,*w in rows
+                        if e <= hit["start"] and
+                        w[112]>>28 == w[113]>>28 == 15 and
+                        w[114] == w[123] == w[48] == w[53] == 0xd001 and
+                        tuple(w[54:62]) == hit["phy"] == tuple(w[115:123]) and
+                        tuple(w[95:98]) == hit["ancillary"]]
+            assert selected, (path, hit["serial"])
+            a,e,w = selected[-1]
+            latest_rx = max(hit["frame_ns"],hit["report_ns"])
+            # Frame and TMR delivery must precede admission completion,
+            # but a callback can arrive between bounded capture batches.
+            assert latest_rx <= e <= hit["start"]
+            r.update(snapshot_ns=e-a,delivery_to_snapshot_start_ns=a-latest_rx,
+                     snapshot_to_engine_start_ns=hit["start"]-e)
             prev=hit
         data.append(r)
     missing=[r for r in data if not r["delivered"]]
@@ -83,6 +100,10 @@ def analyze(path, read_records):
         result["source_sha256"]["burst-receipts.bin"]=hashlib.sha256((path/"burst-receipts.bin").read_bytes()).hexdigest()
         result["mean_start_lag_ns"]=statistics.mean(r["frame_to_engine_start_ns"] for r in data if r["delivered"])
         result["mean_service_ns"]=statistics.mean(r["host_service_ns"] for r in data if r["delivered"])
+        result["admission_timing"] = {}
+        for key in ("snapshot_ns","delivery_to_snapshot_start_ns","snapshot_to_engine_start_ns"):
+            v=[r[key] for r in data if r["delivered"]]
+            result["admission_timing"][key]=dict(count=len(v),minimum=min(v),median=statistics.median(v),maximum=max(v),mean=statistics.mean(v))
     if (path/"retire-events.bin").exists():
         events=list(struct.iter_unpack("<4Q",(path/"retire-events.bin").read_bytes()))
         assert len(events)==len(receipts)+1
