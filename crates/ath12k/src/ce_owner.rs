@@ -606,8 +606,11 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
             .reservation
             .broadcast_ttlm_ticket()
             .ok_or(Error::Transport(transport::Error::InvalidReservation))?;
+        let floor = transport
+            .broadcast_ttlm_ingress_floor()
+            .map_err(Error::Transport)?;
         let publication = slot
-            .publication_transport(ticket, authority)
+            .publication_transport(ticket, authority, floor)
             .map_err(Error::BroadcastTtlm)?;
         let mut raw = pending.take().map(|send| send.send);
         let result = self.submit_htc_inner(

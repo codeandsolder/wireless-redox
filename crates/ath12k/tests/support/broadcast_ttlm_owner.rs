@@ -256,6 +256,13 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
     assert_eq!(authority.advertisement(), before);
     assert_eq!(transport.reserved(endpoint), credits);
     backend.fail(false);
+    let Inbound::BroadcastTtlm {
+        report: pre_doorbell,
+        ..
+    } = check(transport.receive(PIPE.boot, 2, &old_wire, None))?
+    else {
+        return Err("untyped pre-publication report".into());
+    };
     assert_eq!(
         check(ring.submit_broadcast_ttlm(
             HTC_PIPE,
@@ -273,6 +280,10 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
     assert!(authority.advertisement().planned.is_some());
     assert_eq!(
         slot.observe_routed(prepared.ticket, &authority, old_report, None),
+        Err(broadcast_ttlm::Error::Identity)
+    );
+    assert_eq!(
+        slot.observe_routed(prepared.ticket, &authority, pre_doorbell, None),
         Err(broadcast_ttlm::Error::Identity)
     );
     // Wrong boot and receive pipe cannot produce an AP report.

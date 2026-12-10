@@ -1037,3 +1037,46 @@ fn publication_requires_exact_mapped_bytes_and_original_command_route() -> Test 
     );
     Ok(())
 }
+
+#[test]
+fn physical_reset_retirement_requires_every_original_boot() -> Test {
+    use wireless_ath12k::platform_lifecycle::Recovery;
+    fn drained(boots: &[BootIdentity]) -> Test<Recovery> {
+        let mut recovery = check(quiescence::fenced_group(boots))?;
+        while recovery.devices_drained().is_none() {
+            check(recovery.advance(&mut quiescence::Mock))?;
+        }
+        Ok(recovery)
+    }
+    let (mut a, routes) = fixture(true)?;
+    let elements = [full(Direction::Both, SECOND, Some(110), None)?];
+    let mut slot = Slot::default();
+    let mut bytes = [0; MAX_BYTES];
+    let prepared = check(slot.begin(&a, request(&routes, &elements), &mut bytes))?;
+    check(publish(&mut slot, &mut a, prepared, &bytes))?;
+    check(slot.abandon(prepared.ticket))?;
+    let boots = routes.map(|route| route.vif.radio.boot);
+    let partial = drained(&boots[..1])?;
+    assert_eq!(
+        slot.retire_after_reset(
+            prepared.ticket,
+            &partial.devices_drained().ok_or("partial proof")?
+        ),
+        Err(Error::Identity)
+    );
+    assert_eq!(
+        slot.begin(&a, request(&routes, &elements), &mut bytes),
+        Err(Error::Busy)
+    );
+    let full = drained(&boots)?;
+    let proof = full.devices_drained().ok_or("complete proof")?;
+    check(slot.retire_after_reset(prepared.ticket, &proof))?;
+    assert_eq!(
+        slot.retire_after_reset(prepared.ticket, &proof),
+        Err(Error::Identity)
+    );
+    Ok(())
+}
+
+#[path = "support/quiescence.rs"]
+mod quiescence;

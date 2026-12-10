@@ -3012,6 +3012,14 @@ impl Transport {
             .map_err(Error::BroadcastTtlm)
     }
 
+    // Snapshot while the original transport lock is held through CE publication.
+    pub(crate) fn broadcast_ttlm_ingress_floor(&self) -> Result<ControlTicket, Error> {
+        Ok(ControlTicket {
+            boot: self.boot,
+            serial: NonZeroU64::new(self.serial).ok_or(Error::ControlState)?,
+        })
+    }
+
     /// Reserve the original AP mapping command on the acknowledged WMI route.
     /// The caller retains independent firmware-schema, clock, topology and
     /// RF admission evidence. The reservation cannot use generic publication.

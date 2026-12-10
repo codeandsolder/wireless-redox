@@ -8,6 +8,7 @@
 use core::num::{NonZeroU16, NonZeroU64};
 
 use crate::{
+    platform_lifecycle::DevicesDrained,
     transport::{ControlTicket, VifTarget},
     wmi::{Message, Tag},
 };
@@ -1112,8 +1113,25 @@ impl Slot {
         &'a mut self,
         ticket: Ticket,
         authority: &'a mut Authority,
+        floor: ControlTicket,
     ) -> Result<Publication<'a>, Error> {
         self.transport_payload(ticket)?;
+        let arm = self
+            .routes
+            .iter_mut()
+            .flatten()
+            .find(|route| route.vif == ticket.target)
+            .and_then(|route| route.ingress.as_mut())
+            .ok_or(Error::Identity)?;
+        if floor.boot() != arm.stamp.boot() || floor.sequence() < arm.last {
+            return Err(Error::Identity);
+        }
+        // The source transport stays exclusively borrowed through its doorbell.
+        // An event captured before this floor cannot belong to that command,
+        // even if its callback runs only after publication. Retrying safely
+        // advances the floor again. Partner routes still require group ingress
+        // serialization and independent physical-stream attribution.
+        arm.last = floor.sequence();
         self.publication_inner(authority)
     }
 
@@ -1368,6 +1386,31 @@ impl Slot {
         self.pending = None;
         self.command.len = 0;
         // The exact active ticket survives until retirement.
+    }
+
+    /// Retire the original transaction after every participating physical boot
+    /// is fenced and its packet, descriptor and command owners have drained.
+    /// This is terminal for the old AP incarnation, not a logical rollback;
+    /// the upper owner must discard its old authority before restarting it.
+    ///
+    /// # Errors
+    /// Wrong ticket or a proof missing any original participating boot.
+    pub fn retire_after_reset(
+        &mut self,
+        ticket: Ticket,
+        proof: &DevicesDrained<'_>,
+    ) -> Result<(), Error> {
+        self.require(ticket)?;
+        if self
+            .routes
+            .iter()
+            .flatten()
+            .any(|route| !proof.quiesced().contains(route.vif.radio.boot))
+        {
+            return Err(Error::Identity);
+        }
+        self.transport_reserved = false;
+        self.ingress_fenced(ticket)
     }
 
     /// Allow another transaction only after the actual command/event route
