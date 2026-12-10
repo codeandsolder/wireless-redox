@@ -85,7 +85,7 @@ impl<K: KeyAuthority, C, T> Link<'_, K, C, T> {
         let policy = PortPolicy {
             ethertype: self.group.control_protocol,
             protected_data: self.group.protected,
-            ..PortPolicy::OPEN
+            clear_control: false,
         };
         let epoch = crate::ap::port::group_epoch(
             policy, self.keys, self.selected.map(|epoch| epoch.identity().index),
