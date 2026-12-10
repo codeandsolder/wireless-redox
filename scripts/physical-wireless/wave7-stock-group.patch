@@ -3092,7 +3092,7 @@
 +				    le32_to_cpu(ev->status));
  }
  
-@@ -11620,6 +11632,8 @@
+@@ -11620,7 +11632,9 @@
  	cmd->pdev_id = cpu_to_le32(ar->pdev->pdev_id);
  	cmd->reason_code = WMI_MLO_TEARDOWN_SSR_REASON;
  
@@ -3101,6 +3101,7 @@
 +	ath12k_wave7_teardown_submit(ar->ab, ar->pdev->pdev_id, false, ret);
  	if (ret) {
  		ath12k_warn(ar->ab, "failed to submit WMI MLO teardown command: %d\n",
+ 			    ret);
 --- a/drivers/net/wireless/ath/ath12k/wmi.h
 +++ b/drivers/net/wireless/ath/ath12k/wmi.h
 @@ -6715,6 +6715,9 @@
