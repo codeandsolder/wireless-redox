@@ -1695,3 +1695,63 @@ host-side artifact admission only: the independent TFTP negative
 trial restored stock exactly but observed no TFTP traffic. Do not
 expose this native image until the boot transport/rollback gate passes.
 Ordinary production qualification and its original ABI are unchanged.
+
+### Independent root and exact native module reproduction (16:20 Warsaw)
+
+The existing qualified diagnostic FIT and its four retained artifact
+hashes remain unchanged. Both production and coldboot admission now
+independently authenticate the complete signed installed package set,
+exact kernel ABI and kernel payloads, and bind explicitly supplied
+APKs to the actual installed repository bytes. The standalone
+production gate additionally checks all three clean-build receipt
+signatures and the actual signed regdb. All authenticated archive
+hashes are rechecked before admission completes.
+
+The linked Kbuild original is copied into private scratch and the
+actual selected OpenWrt package's RSTRIP recipe is replayed with
+the real cross toolchain and Kconfig. Exact packaged module bytes,
+not only the build-ID note, must match. The real diagnostic
+module SHA256 c5796b175a84b9e506b62ec60f262acf1bf315136d709dadbf51249b04291e0f
+is reproduced byte-for-byte; the actual ELF test retains the original
+note while changing one text byte, correctly rejects the modified
+module after RSTRIP. Previous relative/absolute selection and note
+regressions also pass.
+
+Independent root replay uses the real signed APK index, selected
+APK_INSTALL_ARGS and OpenWrt prepare_rootfs recipe, with a fresh
+private root, actual postinstall/alternative/service processing and
+board firmware overlay. The comparator checks every regular file
+digest, size, mode, symlink target, directory and internal hardlink
+group. It deliberately does not compare host UID/GID or timestamps:
+staged and extracted roots are not equivalent host ownership
+namespaces. Exact diagnostic result: 1011/1011 entries, no differences,
+canonical inventory SHA256
+2ecc993c947c33597e6f0afc43558e943a32c298e5cb90554426461154e737e6.
+This includes the generated account databases and all service links;
+not a selective allowlist. Negative tests against private copies
+reject modified accounts, executable, symlink, mode, missing file
+and injected service. All scratch trees removed.
+
+APK read-only queries previously created tmp/cache/apk despite
+network disabled. All wireless acceptance queries now use --no-cache;
+root replay reproduces the actual optional APK query only in private
+scratch if those directories are present in the image. Real 1009-entry
+root without cache directories and original 1011-entry root both
+replay exactly; no query mutation. OpenWrt PR #61 fixes the same
+regdb query side effect and uses the staged mkimage explicitly in
+Build/fit-image; actual target tool and signed regdb regressions pass.
+Production branch reconciled with current main and contains the
+metadata source-pin invalidation fix and both PR changes at e3b65533bc;
+normal six ABI hashes remain unchanged. Production source pin remains
+published original, not the diagnostic integration. The live
+diagnostic checkout stays at ae5aaf09f2 for #404. No physical changes.
+
+Evidence in the same admission directory: qualification-exact-strip/,
+qualification-root-replay-v2/, root-replay-original-v3.json,
+read-only-root-replay.json, kbuild-exact-strip-regression.log,
+root-replay-regression.log, production-staged-fit-tool.log,
+regdb-readonly-test.log, production-harness-reconciled.log.
+The initial private root replay exposed the verifier umask's 0700 tmp
+directory; corrected to the normal image build umask 022 in private
+scratch. Complete diagnostic acceptance passed after the correction.
+Git checkpoints a58daae6, 1e48eedd, 7fa19af7.
