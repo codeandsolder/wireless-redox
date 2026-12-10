@@ -653,3 +653,8 @@ ownership, not bridge admission or physical forwarding. Remaining:
 actual external queue/VSI/FDB configuration and admission, frontend
 Backend scheduling/refill, live node and conversion qualification, joined
 bilateral fence and physical baseline #311. No device activation.
+
+Final ARM64 adapter object rebuild after provider-token integration
+passed against the same production Linux 6.18.64 toolchain and private
+DMA declaration overlay. This checks compilation, not a fully activated
+backend. Temporary object trees and provider fixture outputs removed.
