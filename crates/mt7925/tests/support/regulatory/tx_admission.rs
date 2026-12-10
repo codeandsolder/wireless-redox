@@ -1077,16 +1077,62 @@ fn original_txs_packet_projects_to_shared_discrete_estimator() -> Result<(), Str
         chains: NonZeroU64::MIN.saturating_add(6),
         size_class: rq::SizeClass::Range { min: 0, max: 64 },
     };
-    let point = observation.point(&source).ok_or("point")?;
+    assert_discrete_projection(
+        &observation,
+        &source,
+        &binding,
+        peer.link.lifetime,
+        peer.link.station.incarnation,
+    )?;
+    for wrong in [
+        PacketBinding {
+            peer: binding.peer.saturating_add(1),
+            ..binding
+        },
+        PacketBinding {
+            traffic: rq::Traffic::NonQos,
+            ..binding
+        },
+        PacketBinding {
+            context: shared_context(Channel {
+                band: Band::Ghz2,
+                number: 1,
+            })?,
+            ..binding
+        },
+        PacketBinding {
+            context: shared_context(OTHER.control)?,
+            ..binding
+        },
+    ] {
+        assert_eq!(PacketObservation::new(receipt, &authority, &wrong), None);
+    }
+    for (band, format, tid) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+        let receipt = txs_receipt(peer.link.station, band, format, tid)?;
+        assert_eq!(PacketObservation::new(receipt, &authority, &binding), None);
+    }
+    Ok(())
+}
+
+fn assert_discrete_projection(
+    observation: &wireless_mt7925::tx_status_telemetry::PacketObservation,
+    source: &wireless_mt7925::tx_status_telemetry::PointSource,
+    binding: &wireless_mt7925::tx_status_telemetry::PacketBinding,
+    lifetime: NonZeroU64,
+    incarnation: NonZeroU64,
+) -> Result<(), String> {
+    use wireless_mac80211::rate_quality as rq;
+    use wireless_mt7925::tx_status_telemetry::PointSource;
+    let point = observation.point(source).ok_or("point")?;
     assert_eq!(point.at.ticks, 100); // first report, not CPU join at 105
     assert_eq!(point.at.clock.hz.get(), 1000);
     assert_eq!(point.key.scope.interface, Some(binding.interface));
-    assert_eq!(point.key.scope.link, Some(peer.link.lifetime));
-    assert_eq!(point.key.scope.peer, Some(peer.link.peer));
+    assert_eq!(point.key.scope.link, Some(lifetime));
+    assert_eq!(point.key.scope.peer, Some(binding.peer));
     assert_eq!(point.key.scope.radio, binding.context.id.radio());
     assert_eq!(point.key.channel, binding.context.id.serial());
     assert_eq!(point.key.chains, source.chains);
-    assert_eq!(point.source, peer.link.station.incarnation);
+    assert_eq!(point.source, incarnation);
     assert_eq!(point.sequence, NonZeroU64::MIN);
     assert_eq!(point.key.rate.index, rq::Index::Mcs(3));
     assert_eq!(point.key.rate.gi_ns, None);
@@ -1119,7 +1165,7 @@ fn original_txs_packet_projects_to_shared_discrete_estimator() -> Result<(), Str
                     generation: EPOCH.generation.saturating_add(1),
                     ..EPOCH
                 },
-                ..source
+                ..*source
             })
             .is_none()
     );
@@ -1127,36 +1173,9 @@ fn original_txs_packet_projects_to_shared_discrete_estimator() -> Result<(), Str
         observation
             .point(&PointSource {
                 size_class: rq::SizeClass::Range { min: 5, max: 64 },
-                ..source
+                ..*source
             })
             .is_none()
     );
-    for wrong in [
-        PacketBinding {
-            peer: binding.peer.saturating_add(1),
-            ..binding
-        },
-        PacketBinding {
-            traffic: rq::Traffic::NonQos,
-            ..binding
-        },
-        PacketBinding {
-            context: shared_context(Channel {
-                band: Band::Ghz2,
-                number: 1,
-            })?,
-            ..binding
-        },
-        PacketBinding {
-            context: shared_context(OTHER.control)?,
-            ..binding
-        },
-    ] {
-        assert_eq!(PacketObservation::new(receipt, &authority, &wrong), None);
-    }
-    for (band, format, tid) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
-        let receipt = txs_receipt(peer.link.station, band, format, tid)?;
-        assert_eq!(PacketObservation::new(receipt, &authority, &binding), None);
-    }
     Ok(())
 }

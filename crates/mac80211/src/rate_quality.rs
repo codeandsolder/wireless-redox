@@ -427,7 +427,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Series<S> {
             (window.source, window.unit),
             (window.end, None),
             horizon_ns,
-            Sample::new(window, duration),
+            &Sample::new(window, duration),
         )
     }
 
@@ -448,7 +448,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Series<S> {
             (point.source, point.unit),
             (point.at, Some(point.sequence)),
             horizon_ns,
-            Sample::point(point),
+            &Sample::point(point),
         )
     }
 
@@ -458,10 +458,10 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Series<S> {
         (source, unit): (NonZeroU64, Unit),
         (last_end, last_sequence): (Stamp, Option<NonZeroU64>),
         horizon_ns: NonZeroU64,
-        sample: Sample,
+        sample: &Sample,
     ) -> Result<Self, Error> {
         let slot = storage.as_mut().first_mut().ok_or(Error::Capacity)?;
-        slot.0 = Some(sample);
+        slot.0 = Some(*sample);
         Ok(Self {
             storage,
             key,
@@ -507,7 +507,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Series<S> {
         if next.start.elapsed_ns(self.last_end).is_none() {
             return Err(Error::Stale);
         }
-        self.append(Sample::new(next, duration), next.end, now)
+        self.append(&Sample::new(next, duration), next.end, now)
     }
 
     /// Retain a discrete original observation in source order.
@@ -525,7 +525,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Series<S> {
         if next.sequence <= previous || next.at.elapsed_ns(self.last_end).is_none() {
             return Err(Error::Stale);
         }
-        self.append(Sample::point(next), next.at, now)?;
+        self.append(&Sample::point(next), next.at, now)?;
         self.last_sequence = Some(next.sequence);
         Ok(())
     }
@@ -537,7 +537,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Series<S> {
         Ok(())
     }
 
-    fn append(&mut self, sample: Sample, end: Stamp, now: Stamp) -> Result<(), Error> {
+    fn append(&mut self, sample: &Sample, end: Stamp, now: Stamp) -> Result<(), Error> {
         let capacity = self.storage.as_ref().len();
         let expired = self.expired(now)?;
         let mut head = advance(self.head, expired, capacity);
@@ -555,7 +555,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Series<S> {
             .as_mut()
             .get_mut(advance(head, len, capacity))
             .ok_or(Error::Invalid)?;
-        slot.0 = Some(sample);
+        slot.0 = Some(*sample);
         self.head = head;
         self.len = len + 1;
         self.capacity_loss = capacity_loss;
