@@ -627,7 +627,7 @@ impl Pair {
         {
             return Err(PairFailure::Protocol);
         }
-        Ok(a_sample.zip(b_sample).map(|(a, b)| [a, b]))
+        Ok(a_sample.zip(b_sample).map(Into::into))
     }
 
     fn step<O: PairOps>(&mut self, ops: &mut O) -> Result<PairProgress, PairFailure<O::Error>> {
