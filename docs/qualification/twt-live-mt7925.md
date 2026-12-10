@@ -640,3 +640,30 @@ and both heaps; final native and hosted qualification tracked in
 the same receipt directory. #360 claims the overlapping Device
 and station callback files; integration handoff:
 https://github.com/codeandsolder/wireless-redox/issues/360#issuecomment-7600653950.
+
+### Scheduler receipt storage and final native gate (2026-12-10 22:41 CET)
+
+The initial live scheduler probe exceeded the native stack gate:
+observe_scheduler 2680 B, probe 2088 B. The correction at 91517d67
+makes the row/heap capture caller-owned Scratch; samples borrow
+that storage, and the kernel allocates it once on the heap.
+No stack limit relaxation or loss of observation fields. Exact
+published scheduler observation carries original operation receipt;
+role, active row and index must match before linking a context.
+48c87a3e adds role and stale-operation regressions, 84792f36
+checks the original active row and exercises the linked-timer path
+in the real probe; e3b25356 splits the independent fixture tests.
+Final 59 MT7925 TWT dialog tests and strict targeted Clippy across
+MT7925, mac80211 and ath12k pass. Shared/ath12k 17/11 tests were
+unchanged since the preceding combined run.
+Native qualification tree 630ff6bdf595e633f2a087292c260b5bd2b602eb
+(84792f36 + #360 8af02052 plus scheduler probe and retained
+compile-only references); module SHA256
+1d504fc6de5093634a2e8bc518e208f2a82f08cf3da5abea6ede12d7f2f29904.
+All 2785 measured frames <=2048 B, maxima 2040/1256/1688/1416/520.
+Scratch-path preceding measured frames were 696 B for observe_scheduler,
+1016 B for probe, 680 B for read_published_scheduler. Before/after native
+ABI hash lists identical. Receipts under operation-proof-20261210-2145,
+final-native-* and final-split-*.
+Integration handoff updated:
+https://github.com/codeandsolder/wireless-redox/issues/360#issuecomment-7601462609.
