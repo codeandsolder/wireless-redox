@@ -1137,8 +1137,8 @@ mod exchange {
         };
 
     fn fitted_clock(
-        associated: twt_dialog::Associated,
-        qualified: twt_dialog::clock::Qualified,
+        associated: &twt_dialog::Associated,
+        qualified: &twt_dialog::clock::Qualified,
     ) -> TestResult<wireless_mac80211::clock_correlation::Mapping> {
         use wireless_mac80211::clock_correlation::{
             Estimator, Limits, Slot as SampleSlot, Workspace,
@@ -1165,7 +1165,7 @@ mod exchange {
         ))?;
         for (tsf, host) in [(10_000, 100_000_000), (20_000, 110_000_000)] {
             let observation = observed(binding, HOST_DOMAIN, 0, tsf, host - 2_000, host + 3_000)?;
-            let sample = checked(qualified.sample(associated, observation, 0, 200))?;
+            let sample = checked(qualified.sample(*associated, observation, 0, 200))?;
             assert_eq!(sample.source.ns().lower(), -1000);
             assert_eq!(sample.source.ns().upper(), 1000);
             assert_eq!(sample.target.ns().lower(), -200);
@@ -1188,7 +1188,7 @@ mod exchange {
             checked(Pair::new(TSF_DOMAIN, HOST_DOMAIN))?,
             0,
         ))?;
-        let mapping = fitted_clock(associated, qualified)?;
+        let mapping = fitted_clock(&associated, &qualified)?;
         let range = checked(qualified.range(
             associated,
             mapping,
@@ -1231,7 +1231,7 @@ mod exchange {
         let domain = TSF_DOMAIN;
         let pair = checked(Pair::new(domain, HOST_DOMAIN))?;
         let qualified = checked(Qualified::new(associated, pair, 0))?;
-        let mapping = fitted_clock(associated, qualified)?;
+        let mapping = fitted_clock(&associated, &qualified)?;
         let foreign = Domain {
             class: Class::HostMonotonic(nz(31)),
             ..HOST_DOMAIN
