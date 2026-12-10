@@ -4,12 +4,16 @@
 //! The dispatcher and format strings are recovered from the Wyse firmware.
 //! The generic chip-config envelope has been captured on the exact Wyse
 //! firmware; hminfo itself still requires a live read-only exchange.
-//! This module cannot transmit a request.
+//! Explicit laboratory exchanges require an original serialized session and
+//! mailbox boundary; they are not enabled in the production interface.
 //! All values are raw firmware observations, not calibrated RF measurements.
 
 use crate::{
     mcu::{self, Command, Operation, Sequence},
+    mcu_rx::{Boundary, Origin},
+    session::{Reply, Ticket},
     tlv,
+    transport::{CheckedFailure, Link, SessionTransport},
 };
 
 /// Firmware chip-configuration event identifier, in the unified namespace.
@@ -150,9 +154,11 @@ pub const PROBE_COMMAND: Command = Command::Unified {
 };
 /// Fixed request payload size, including the reserved prefix and TLV header.
 pub const REQUEST_LEN: usize = 8 + CONFIG_LEN;
+/// Entire original diagnostic reply including the hardware RX descriptor.
+pub const RESPONSE_LEN: usize = mcu::RX_HEADER_LEN + REQUEST_LEN;
 
 /// A bounded laboratory request. There is deliberately no arbitrary-text
-/// constructor or firmware transmission method.
+/// constructor or unchecked command selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Probe {
     /// Previously measured synthetic diagnostic, not RF telemetry.
@@ -226,6 +232,94 @@ impl Probe {
     }
 }
 
+/// A validated laboratory exchange, retaining the exact original ticket,
+/// receive admission and raw packet in caller-owned storage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Exchange<'a> {
+    probe: Probe,
+    ticket: Ticket,
+    origin: Origin,
+    packet: &'a [u8; RESPONSE_LEN],
+}
+
+impl<'a> Exchange<'a> {
+    /// Original fixed probe, independent of the returned text.
+    #[must_use]
+    pub const fn probe(self) -> Probe {
+        self.probe
+    }
+
+    /// Original serialized host transaction.
+    #[must_use]
+    pub const fn ticket(self) -> Ticket {
+        self.ticket
+    }
+
+    /// Original physical receive admission.
+    #[must_use]
+    pub const fn origin(self) -> Origin {
+        self.origin
+    }
+
+    /// Retained exact original RX packet.
+    #[must_use]
+    pub const fn packet(self) -> &'a [u8; RESPONSE_LEN] {
+        self.packet
+    }
+
+    /// Interpret the validated raw capture.
+    ///
+    /// # Errors
+    /// The original diagnostic record cannot be decoded.
+    pub fn record(self) -> Result<Record<'a>, Error> {
+        captured_response(self.packet, self.ticket.sequence())
+    }
+}
+
+impl Probe {
+    /// Execute a single explicitly selected laboratory diagnostic exchange.
+    ///
+    /// The caller must own the original serialized command session, sample
+    /// its mailbox boundary and qualify the exact firmware/producer fence.
+    /// No automatic retries or normal-operation polling are provided.
+    /// The response storage is changed only for a complete validated result.
+    ///
+    /// # Errors
+    /// Publication, original response ownership, protocol or format failed.
+    /// A rejected matching response invalidates the command session.
+    pub fn exchange<'a, L: Link>(
+        self,
+        transport: &mut SessionTransport<'_, L>,
+        boundary: Boundary,
+        output: &'a mut [u8; RESPONSE_LEN],
+    ) -> Result<Exchange<'a>, CheckedFailure<L::Error, Error>> {
+        transport.transact_checked(
+            PROBE_COMMAND,
+            Reply::Event(EVENT),
+            &self.encode(),
+            boundary,
+            |response| {
+                let ticket = response.ticket();
+                let record = captured_response(response.packet(), ticket.sequence())?;
+                if let Some(selector) = self.selector() {
+                    record.snapshot(selector)?;
+                } else if record.data != b"string\0" {
+                    return Err(Error::Snapshot);
+                }
+                let packet: &[u8; RESPONSE_LEN] =
+                    response.packet().try_into().map_err(|_| Error::Envelope)?;
+                output.copy_from_slice(packet);
+                Ok(Exchange {
+                    probe: self,
+                    ticket,
+                    origin: *response.origin(),
+                    packet: output,
+                })
+            },
+        )
+    }
+}
+
 /// Validate the full stock MCU RX record before header stripping.
 ///
 /// The caller must supply
@@ -238,7 +332,7 @@ pub fn captured_response(packet: &[u8], sequence: Sequence) -> Result<Record<'_>
     let header = packet
         .first_chunk::<{ mcu::RX_HEADER_LEN }>()
         .ok_or(Error::Geometry)?;
-    if packet.len() != mcu::RX_HEADER_LEN + REQUEST_LEN
+    if packet.len() != RESPONSE_LEN
         || usize::from(u16::from_le_bytes([header[0], header[1]])) != packet.len()
         || usize::from(u16::from_le_bytes([header[32], header[33]])) != packet.len() - 32
         || header[36] != EVENT
