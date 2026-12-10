@@ -8,9 +8,9 @@ use std::{
     io::{BufRead, BufReader},
     num::NonZeroU64,
 };
-use wireless_mac80211::telemetry::{Clock, Stamp};
+use wireless_mac80211::telemetry::Clock;
 use wireless_mt7925::{
-    cnm_residency::{self, Link, Owner, Received, Report, Update},
+    cnm_residency::{self, Ingress, Link, Owner, Received, Report, Update},
     session::{Epoch, Event},
     station::{Operation, Outcome, Registry},
 };
@@ -91,8 +91,8 @@ struct ScanPair {
 struct Trial {
     registry: Registry,
     owner: Owner,
-    epoch: Epoch,
-    pending_absence: Option<Header>,
+    ingress: Ingress,
+    pending_absence: Option<(Header, Received)>,
     pending_scan: Option<u64>,
     request: Option<u64>,
     observations: Vec<Observation>,
@@ -108,6 +108,7 @@ impl Trial {
         };
         let mut registry = Registry::new(epoch);
         let mut owner = Owner::new(epoch, clock()?);
+        let ingress = Ingress::new(epoch, clock()?);
         // Replay-only identities. The traces establish BSS indices, not
         // actual negotiated link IDs or station lifetimes.
         for bss in 0..2 {
@@ -122,12 +123,13 @@ impl Trial {
                     id: None,
                     incarnation: number(bss + 1)?,
                 },
+                ingress.boundary(),
             ))?;
         }
         Ok(Self {
             registry,
             owner,
-            epoch,
+            ingress,
             pending_absence: None,
             pending_scan: None,
             request: None,
@@ -138,10 +140,12 @@ impl Trial {
     }
 
     fn header(&mut self, time: u64, input: &str) -> Result<(), String> {
+        let received = check(self.ingress.stamp(time))?;
         match field::<u8>(input, "eid=")? {
             41 => {
                 let header = Header::parse(time, input)?;
-                if header.length != 56 || self.pending_absence.replace(header).is_some() {
+                if header.length != 56 || self.pending_absence.replace((header, received)).is_some()
+                {
                     return Err("unmatched or unexpected CNM header".into());
                 }
             }
@@ -156,7 +160,7 @@ impl Trial {
     }
 
     fn absence(&mut self, time: u64, input: &str) -> Result<(), String> {
-        let header = self
+        let (header, received) = self
             .pending_absence
             .take()
             .ok_or("no original CNM header")?;
@@ -184,21 +188,8 @@ impl Trial {
             source_destination: 0,
             payload: &payload,
         };
-        let serial =
-            number(u64::try_from(self.observations.len()).map_err(|e| e.to_string())? + 1)?;
-        let receipt = check(self.owner.capture(
-            &self.registry,
-            self.epoch,
-            event,
-            Received {
-                serial,
-                stamp: Stamp {
-                    clock: clock()?,
-                    ticks: header.time,
-                },
-            },
-        ))?
-        .ok_or("unattributed trace record")?;
+        let receipt = check(self.owner.capture(&self.registry, event, received))?
+            .ok_or("unattributed trace record")?;
         if check(self.owner.observe(&self.registry, receipt))? != Update::Observed {
             return Err("unexpected duplicate trace receipt".into());
         }
