@@ -203,6 +203,81 @@ pub(crate) fn definition(
 }
 
 impl Proofs {
+    /// One actual prospective waveform, used identically for candidate
+    /// ranking and subsequent reservation.
+    fn client_waveform<B: AsRef<[wireless_mt7925::board_policy::PowerRange]>>(
+        context: &super::super::mt7925_setup::Context,
+        board: &wireless_mt7925::board_policy::Board<B>,
+        evidence: rf::NetworkEvidence,
+        geometry: wireless_mt7925::control::ChannelContext,
+        phy_class: regulatory::Phy,
+    ) -> Result<(rf::ClientWaveform, Permit)> {
+        let def = definition(geometry, evidence.channel)?;
+        let power = board.power(def).ok_or(EACCES)?;
+        let permit = context
+            .permit(geometry, Usage::Client(client(evidence.class)), phy_class)
+            .map_err(|_| EACCES)?;
+        if !context.regulatory().current(permit) || permit.limit().is_none() {
+            return Err(EACCES);
+        }
+        Ok((
+            rf::ClientWaveform {
+                channel: def,
+                phy: phy(phy_class),
+                power,
+                expires_ms: evidence.expires_ms.min(board.expires_ms()),
+            },
+            permit,
+        ))
+    }
+
+    /// Preview every actual fallback waveform through the same board,
+    /// native and shared authority used at Prepare. No grants are minted.
+    #[inline(never)]
+    pub(crate) fn preview_client<
+        R: rf::PolicyProvider,
+        B: AsRef<[wireless_mt7925::board_policy::PowerRange]>,
+    >(
+        owner: &mut rf::Owner<'_, R>,
+        context: &super::super::mt7925_setup::Context,
+        board: &wireless_mt7925::board_policy::Board<B>,
+        evidence: rf::NetworkEvidence,
+        channel: wireless_mt7925::control::ChannelContext,
+        modes: [u8; 2],
+        now: u64,
+    ) -> Result {
+        if channel.second.is_some() || definition(channel, evidence.channel)? != evidence.channel {
+            return Err(EINVAL);
+        }
+        let evidence = rf::NetworkEvidence {
+            expires_ms: evidence.expires_ms.min(board.expires_ms()),
+            ..evidence
+        };
+        let mut primary = false;
+        for (geometry, phy_class) in
+            wireless_mt7925::tx_admission::required_waveforms(channel, modes, None)
+                .map_err(|_| EACCES)?
+        {
+            let (waveform, permit) =
+                Self::client_waveform(context, board, evidence, geometry, phy_class)?;
+            let admission = owner
+                .preview_client(evidence, waveform, now)
+                .map_err(rf_errno)?;
+            if admission.conducted_mbm.is_none_or(|ceiling| {
+                permit
+                    .limit()
+                    .is_none_or(|limit| i32::from(limit) * 50 > ceiling)
+            }) {
+                return Err(EACCES);
+            }
+            primary |= geometry == channel;
+        }
+        if !primary {
+            return Err(EACCES);
+        }
+        Ok(())
+    }
+
     /// Qualify the entire autonomous firmware fallback envelope using the
     /// live device's native SKU and the retained installation evidence.
     /// No arbitrary subset or caller-supplied power snapshot is accepted.
@@ -223,7 +298,6 @@ impl Proofs {
         if channel.second.is_some() || definition(channel, evidence.channel)? != evidence.channel {
             return Err(EINVAL);
         }
-        let usage = Usage::Client(client(evidence.class));
         let expires_ms = evidence.expires_ms.min(board.expires_ms());
         let evidence = rf::NetworkEvidence {
             expires_ms,
@@ -236,26 +310,12 @@ impl Proofs {
             wireless_mt7925::tx_admission::required_waveforms(channel, modes, None)
                 .map_err(|_| EACCES)?
         {
-            let def = definition(geometry, evidence.channel)?;
-            let power = board.power(def).ok_or(EACCES)?;
-            let permit = context
-                .permit(geometry, usage, phy_class)
-                .map_err(|_| EACCES)?;
-            if !context.regulatory().current(permit) {
-                return Err(EACCES);
-            }
+            let (waveform, permit) =
+                Self::client_waveform(context, board, evidence, geometry, phy_class)?;
             if geometry == channel && primary.is_none() {
                 primary = Some(requests.len());
             }
-            requests.push(
-                rf::ClientWaveform {
-                    channel: def,
-                    phy: phy(phy_class),
-                    power,
-                    expires_ms,
-                },
-                GFP_KERNEL,
-            )?;
+            requests.push(waveform, GFP_KERNEL)?;
             permits.push(permit, GFP_KERNEL)?;
         }
         // The shared owner fixes tuning geometry with the first grant,
