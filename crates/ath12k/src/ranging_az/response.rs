@@ -174,7 +174,7 @@ impl<'a> Response<'a> {
     ///
     /// # Errors
     /// Not a measurement, length mismatch, or impossible continuation.
-    pub fn fragment(self) -> Result<Fragment<'a>, Error> {
+    pub const fn fragment(self) -> Result<Fragment<'a>, Error> {
         let Body::Measurement(payload) = self.body else {
             return Err(Error::Message);
         };
@@ -248,6 +248,7 @@ impl<'a> Fragment<'a> {
 }
 
 /// Exact original request/report capture stream, allocated by the owner.
+///
 /// One request can contain multiple peers/reports; a wire request ID and
 /// five-bit token alone cannot identify a live report incarnation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -350,7 +351,7 @@ impl<'a> Assembly<'a> {
     ///
     /// # Errors
     /// Token is outside its original five-bit wire representation.
-    pub fn new(scope: Scope, storage: &'a mut [u8]) -> Result<Self, Error> {
+    pub const fn new(scope: Scope, storage: &'a mut [u8]) -> Result<Self, Error> {
         if scope.token > 31 {
             return Err(Error::Identity);
         }
