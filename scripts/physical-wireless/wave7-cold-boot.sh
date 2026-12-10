@@ -153,6 +153,11 @@ observation_seal() (
     cd "$1"
     sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision observation.txt observation.stderr
 )
+observation_policy() {
+    [[ $(rg -Fxc 'sysfs_policy=observed-read-only' "$1") == 1 &&
+       $(rg -Fxc 'dt_policy=observed-coldboot' "$1") == 1 &&
+       $(rg -Fxc 'linux_reboot_policy=observed-disabled' "$1") == 1 ]]
+}
 observe() (
     [[ $# == 8 ]] || usage
     local phase=$1 campaign=$2 worker=$3 lease=$4 pins=$5 stock=$6 previous=$7 out=$8
@@ -175,6 +180,7 @@ observe() (
         fi
         [[ $(digest "$stock/stock.txt") == "$(cat "$previous/stock.sha256")" ]] || die 'stock baseline changed'
         [[ $hold == "$(cat "$previous/hold.json")" ]] || die 'recovery hold changed'
+        observation_policy "$previous/observation.txt" || die 'original admission policy missing'
         prior=$(field "$previous/observation.txt" boot_id)
         boot_value "$prior" || die 'invalid original diagnostic boot'
     else
@@ -193,6 +199,7 @@ observe() (
         <"$remote" >"$out/observation.txt" 2>"$out/observation.stderr"
     lease_check "$worker" "$lease"
     [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    observation_policy "$out/observation.txt" || die 'incomplete diagnostic admission policy'
     actual=$(field "$out/observation.txt" boot_id)
     boot_value "$actual" && [[ $actual != "$stock_boot" ]] || die 'wrong observed boot'
     [[ $(field "$out/observation.txt" phase) == "$phase" &&
@@ -222,6 +229,7 @@ measurement_pins() (
     if ! cmp -s "$pins/pins.txt" "$running/pins.txt" || ! cmp -s "$pins/pins.sha256" "$running/pins.sha256"; then
         die 'diagnostic artifact differs from running observation'
     fi
+    observation_policy "$running/observation.txt" || die 'running diagnostic admission policy missing'
     id=$(field "$running/observation.txt" boot_id)
     stock=$(field "$running/observation.txt" stock_boot_id)
     boot_value "$id" && boot_value "$stock" && [[ $id != "$stock" ]] || die 'invalid original diagnostic boot'
@@ -306,6 +314,9 @@ PINS
 boot_id=11111111-2222-3333-4444-555555555555
 stock_boot_id=66666666-7777-8888-9999-aaaaaaaaaaaa
 phase=running
+sysfs_policy=observed-read-only
+dt_policy=observed-coldboot
+linux_reboot_policy=observed-disabled
 kernel_note_sha256=$(field "$tmp/pins/pins.txt" kernel_note_sha256)
 module_sha256=$(field "$tmp/pins/pins.txt" module_sha256)
 loaded_module_note_sha256=$(field "$tmp/pins/pins.txt" module_note_sha256)
@@ -316,6 +327,14 @@ OBS
     observation_seal "$tmp/running" >"$tmp/running/observation.sha256"
     printf 'observed-running\n' >"$tmp/running/status"
     measurement_pins "$tmp/pins" "$tmp/running" >/dev/null
+    cp "$tmp/running/observation.txt" "$tmp/observation.good"
+    for x in sysfs_policy dt_policy linux_reboot_policy; do
+        sed "/^$x=/d" "$tmp/observation.good" >"$tmp/running/observation.txt"
+        observation_seal "$tmp/running" >"$tmp/running/observation.sha256"
+        reject measurement_pins "$tmp/pins" "$tmp/running"
+    done
+    cp "$tmp/observation.good" "$tmp/running/observation.txt"
+    observation_seal "$tmp/running" >"$tmp/running/observation.sha256"
     printf 'native-verified\n' >"$tmp/running/status"
     reject measurement_pins "$tmp/pins" "$tmp/running"
     printf 'observed-running\n' >"$tmp/running/status"
@@ -353,6 +372,13 @@ OBS
     printf '1\n' >"$sys/kernel/kexec_loaded"
     reject bash "$remote" coldboot-policy-test "$sys" "$proc" "$dev"
     printf '0\n' >"$sys/kernel/kexec_loaded"
+
+    mkdir -p "$tmp/dt/chosen"
+    reject bash "$remote" coldboot-dt-test "$tmp/dt"
+    touch "$tmp/dt/chosen/wireless-redox,coldboot-diagnostic"
+    bash "$remote" coldboot-dt-test "$tmp/dt"
+    printf 'not-a-boolean' >"$tmp/dt/chosen/wireless-redox,coldboot-diagnostic"
+    reject bash "$remote" coldboot-dt-test "$tmp/dt"
 
     cat >"$tmp/mountinfo" <<'MOUNTS'
 10 1 0:4 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs rw

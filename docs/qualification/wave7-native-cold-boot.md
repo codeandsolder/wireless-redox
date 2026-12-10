@@ -110,7 +110,11 @@ one complete sysfs at /sys and no debugfs mount anywhere. The observer
 checks this before and after each observation, including traffic identity.
 The shared image admission must enforce the same policy immediately
 before the single exposure; observation does not authorize later
-remounts. The observer itself makes no mount changes.
+remounts. The observer itself makes no mount changes. The exact live DT must also
+carry the zero-length /chosen/wireless-redox,coldboot-diagnostic boolean.
+Both sealed observations must bind the DT, read-only sysfs and disabled
+Linux reboot policy; older receipts lacking those observations cannot
+authorize diagnostic traffic.
 
 ```sh
 scripts/physical-wireless/wave7-cold-boot.sh observe unexposed \
