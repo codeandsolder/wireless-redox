@@ -365,7 +365,11 @@ fn begin(owner: &mut Owner, registry: &mut Registry<'_>, new: Resolved) -> Resul
     checked(owner.begin(registry, new, BINDING, stamp(100), ONE.saturating_add(999)))
 }
 const fn receipt(ticket: Ticket, route: Resolved, producer: Producer) -> FenceReceipt {
-    FenceReceipt { ticket, route, producer }
+    FenceReceipt {
+        ticket,
+        route,
+        producer,
+    }
 }
 fn data_fences(
     owner: &mut Owner,
@@ -426,12 +430,12 @@ fn prepared_cancel_keeps_old_primary_and_ticket_never_aliases() -> Result<(), St
             owner.encode(ticket, registry, stamp(1100), 24, &mut bytes),
             Err(Error::Timeout)
         );
-        checked(owner.withdraw(ticket, registry))?;
+        checked(owner.withdraw(ticket, registry, |_| Ok(())))?;
         assert_eq!(owner.admitted(registry), Some(old));
         let next = begin(&mut owner, registry, new)?;
         assert_ne!(ticket, next);
         assert_eq!(owner.published(ticket, stamp(101)), Err(Error::Identity));
-        checked(owner.withdraw(next, registry))
+        checked(owner.withdraw(next, registry, |_| Ok(())))
     })
 }
 
@@ -516,7 +520,14 @@ fn success_requires_exact_ingress_response_publication_and_real_route_install() 
                 owner.indicate(ticket, boot(2), IND, stamp(103)),
                 Err(Error::Duplicate)
             );
-            let wrong = receipt(ticket, Resolved { boot: new.boot, ..old }, Producer::Tx);
+            let wrong = receipt(
+                ticket,
+                Resolved {
+                    boot: new.boot,
+                    ..old
+                },
+                Producer::Tx,
+            );
             assert_eq!(owner.fenced(registry, wrong), Err(Error::Identity));
             data_fences(&mut owner, registry, ticket, old, new)?;
             assert_eq!(
@@ -526,7 +537,10 @@ fn success_requires_exact_ingress_response_publication_and_real_route_install() 
             let mut prepared = Some(checked(owner.response(ticket, registry, None, stamp(104)))?);
             assert_eq!(
                 prepared.as_ref().ok_or("response")?.frame(),
-                (NEW.vif.radio.boot, &[0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 0, 0, 0, 0])
+                (
+                    NEW.vif.radio.boot,
+                    &[0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 0, 0, 0, 0]
+                )
             );
             checked(owner.response_cancel(&mut prepared))?;
             assert!(prepared.is_none());
@@ -542,7 +556,10 @@ fn success_requires_exact_ingress_response_publication_and_real_route_install() 
             ));
             assert_eq!(
                 prepared.as_ref().ok_or("response")?.frame(),
-                (NEW.vif.radio.boot, &[0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 0, 0x34, 0x12, 1])
+                (
+                    NEW.vif.radio.boot,
+                    &[0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 0, 0x34, 0x12, 1]
+                )
             );
             checked(owner.response_published(&mut prepared))?;
             assert!(prepared.is_none());
@@ -606,7 +623,10 @@ fn abort_timeout_and_failed_status_never_reopen_admission_without_restore() -> R
             }
             assert_eq!(owner.phase(), Phase::Recovery);
             assert_eq!(owner.admitted(registry), None);
-            assert_eq!(owner.withdraw(ticket, registry), Err(Error::State));
+            assert_eq!(
+                owner.withdraw(ticket, registry, |_| Ok(())),
+                Err(Error::State)
+            );
             assert_eq!(
                 owner.restored(ticket, registry, |_| Ok(())),
                 Err(Error::State)
@@ -661,7 +681,12 @@ fn failed_route_install_or_peer_deletion_retains_recovery() -> Result<(), String
         checked(owner.restored(ticket, registry, |_| Ok(())))?;
         let ticket = begin(&mut owner, registry, new)?;
         ready(&mut owner, registry, ticket, old, new)?;
-        checked(registry.begin_delete(new.link))?;
+        assert_eq!(
+            registry.begin_delete(new.link),
+            Err(wireless_ath12k::peer::Error::Busy)
+        );
+        let unmap = checked(registry.unmap_link(new.spec.device, new.boot, new.peer.peer))?;
+        assert!(unmap.recovery_required);
         let mut installed = false;
         assert!(
             owner
@@ -881,9 +906,8 @@ fn command_and_response_routes_are_independent_of_indication_ingress() -> Result
             ONE.saturating_add(999),
         ))?;
         let mut bytes = [0; 24];
-        let (command_vif, len) = checked(owner.encode(
-            ticket, registry, stamp(101), bytes.len(), &mut bytes,
-        ))?;
+        let (command_vif, len) =
+            checked(owner.encode(ticket, registry, stamp(101), bytes.len(), &mut bytes))?;
         assert_eq!(command_vif, old.spec.vif);
         assert_eq!(len, bytes.len());
         checked(owner.published(ticket, stamp(101)))?;
@@ -897,7 +921,10 @@ fn command_and_response_routes_are_independent_of_indication_ingress() -> Result
         checked(owner.response_published(&mut response))?;
         checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(104)))?;
         event_fences(&mut owner, registry, ticket, old, new)?;
-        assert_eq!(owner.commit(ticket, registry, stamp(105), |_| Ok(())), Ok(new));
+        assert_eq!(
+            owner.commit(ticket, registry, stamp(105), |_| Ok(())),
+            Ok(new)
+        );
         Ok(())
     })
 }
@@ -914,7 +941,8 @@ fn shared_registry_fences_packet_admission_and_serializes_primary_owners() -> Re
 
         let unrelated = spec(0, 3, 11, [2, 0, 0, 0, 0, 4]);
         let single = checked(registry.reserve_single(unrelated))?;
-        let prepared = checked(registry.prepare_create(single.link(), Kind::Default, &mut [0; 36]))?;
+        let prepared =
+            checked(registry.prepare_create(single.link(), Kind::Default, &mut [0; 36]))?;
         checked(registry.publication(prepared.ticket()))?.commit();
         checked(registry.map_link(
             unrelated.device,
@@ -940,19 +968,32 @@ fn shared_registry_fences_packet_admission_and_serializes_primary_owners() -> Re
                 link: Some(route.spec.hardware_link),
                 pdev: Some(route.spec.pdev),
             };
-            assert_eq!(registry.resolve(origin, route.peer.peer), Err(peer::Error::Busy));
-            assert_eq!(registry.resolve(origin, peer::MLD_BIT | 0x11), Err(peer::Error::Busy));
+            assert_eq!(
+                registry.resolve(origin, route.peer.peer),
+                Err(peer::Error::Busy)
+            );
+            assert_eq!(
+                registry.resolve(origin, peer::MLD_BIT | 0x11),
+                Err(peer::Error::Busy)
+            );
             assert_eq!(registry.live_link(route.link), Err(peer::Error::Busy));
             assert_eq!(registry.mapped_link(route.link), Err(peer::Error::Busy));
             let snapshot = checked(registry.snapshot(route.link))?;
             assert!(snapshot.busy);
             assert!(!snapshot.retirable);
             assert_eq!(registry.tx_revision(route.link), Err(peer::Error::Busy));
+            assert_eq!(registry.begin_delete(route.link), Err(peer::Error::Busy));
             assert_eq!(
-                registry.prepare_associate(route.link, &Association::default(), &mut [0; MAX_BYTES]).err(),
+                registry
+                    .prepare_associate(route.link, &Association::default(), &mut [0; MAX_BYTES])
+                    .err(),
                 Some(peer::Error::Busy)
             );
         }
+        assert_eq!(
+            registry.begin_station_delete(old.station),
+            Err(peer::Error::Busy)
+        );
         let mut enumerated = 0;
         assert_eq!(
             registry.visit_live_links(old.station, |_| enumerated += 1),
@@ -960,13 +1001,19 @@ fn shared_registry_fences_packet_admission_and_serializes_primary_owners() -> Re
         );
         assert_eq!(enumerated, 0);
         let third = spec(0, 4, 13, [2, 0, 0, 0, 0, 5]);
-        assert_eq!(registry.create_link(old.station, third), Err(peer::Error::Busy));
+        assert_eq!(
+            registry.create_link(old.station, third),
+            Err(peer::Error::Busy)
+        );
         assert_eq!(registry.live_link(single.link()), Ok(unaffected));
         assert_eq!(registry.mapped_link(single.link()), Ok(unaffected));
         assert!(!checked(registry.snapshot(single.link()))?.busy);
 
         ready(&mut owner, registry, ticket, old, new)?;
-        assert_eq!(owner.commit(ticket, registry, stamp(105), |_| Err(Error::State)), Err(Error::State));
+        assert_eq!(
+            owner.commit(ticket, registry, stamp(105), |_| Err(Error::State)),
+            Err(Error::State)
+        );
         assert_eq!(registry.live_link(old.link), Err(peer::Error::Busy));
         assert_eq!(observer.admitted(registry), None);
         checked(owner.restored(ticket, registry, |_| Ok(())))?;
@@ -1019,7 +1066,8 @@ fn migration_gate_prevents_peer_retirement_until_group_reset_is_joined() -> Resu
 }
 
 #[test]
-fn three_link_migration_requires_every_original_producer_and_invalidates_old_routes() -> Result<(), String> {
+fn three_link_migration_requires_every_original_producer_and_invalidates_old_routes()
+-> Result<(), String> {
     use wireless_ath12k::peer;
     with_members(true, |registry, old, new, other| {
         let third = other.ok_or("third route")?;
@@ -1030,17 +1078,23 @@ fn three_link_migration_requires_every_original_producer_and_invalidates_old_rou
         ];
         let mut owner = checked(Owner::new(registry, old))?;
         let ticket = checked(owner.begin(
-            registry, new, Binding {
+            registry,
+            new,
+            Binding {
                 htt_boot: third.boot,
                 ..BINDING
             },
-            stamp(100), ONE.saturating_add(999),
+            stamp(100),
+            ONE.saturating_add(999),
         ))?;
         checked(owner.published(ticket, stamp(101)))?;
         checked(owner.indicate(ticket, third.boot, IND, stamp(102)))?;
         data_fences(&mut owner, registry, ticket, old, new)?;
         assert_eq!(registry.live_link(third.link), Err(peer::Error::Busy));
-        assert!(matches!(owner.response(ticket, registry, None, stamp(103)), Err(Error::State)));
+        assert!(matches!(
+            owner.response(ticket, registry, None, stamp(103)),
+            Err(Error::State)
+        ));
         for producer in DATA {
             checked(owner.fenced(registry, receipt(ticket, third, producer)))?;
         }
@@ -1048,7 +1102,10 @@ fn three_link_migration_requires_every_original_producer_and_invalidates_old_rou
         checked(owner.response_published(&mut response))?;
         checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(104)))?;
         event_fences(&mut owner, registry, ticket, old, new)?;
-        assert_eq!(owner.commit(ticket, registry, stamp(105), |_| Ok(())), Err(Error::State));
+        assert_eq!(
+            owner.commit(ticket, registry, stamp(105), |_| Ok(())),
+            Err(Error::State)
+        );
         checked(owner.fenced(registry, receipt(ticket, third, Producer::Events)))?;
         checked(owner.commit(ticket, registry, stamp(105), |_| Ok(())))?;
         for (route, revision) in [old, new, third].into_iter().zip(original_revisions) {
@@ -1060,7 +1117,8 @@ fn three_link_migration_requires_every_original_producer_and_invalidates_old_rou
 }
 
 #[test]
-fn three_link_reset_requires_all_original_boots_and_never_reopens_admission() -> Result<(), String> {
+fn three_link_reset_requires_all_original_boots_and_never_reopens_admission() -> Result<(), String>
+{
     with_members(true, |registry, old, new, other| {
         let third = other.ok_or("third route")?;
         let mut owner = checked(Owner::new(registry, old))?;
@@ -1071,7 +1129,10 @@ fn three_link_reset_requires_all_original_boots_and_never_reopens_admission() ->
         boots[0] = Some(old.boot);
         boots[2] = Some(new.boot);
         let partial = physical_fence(&boots)?;
-        assert_eq!(owner.retire(ticket, registry, partial.quiesced().ok_or("partial fence")?), Err(Error::Identity));
+        assert_eq!(
+            owner.retire(ticket, registry, partial.quiesced().ok_or("partial fence")?),
+            Err(Error::Identity)
+        );
         boots[1] = Some(third.boot);
         let complete = physical_fence(&boots)?;
         let proof = complete.quiesced().ok_or("complete fence")?;
@@ -1081,6 +1142,69 @@ fn three_link_reset_requires_all_original_boots_and_never_reopens_admission() ->
             checked(registry.retire_link_after_reset(route.link, proof))?;
         }
         checked(registry.retire_station_quiesced(old.station))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn withdrawal_cannot_reopen_after_an_unsolicited_third_link_unmap() -> Result<(), String> {
+    with_members(true, |registry, old, new, other| {
+        let third = other.ok_or("third route")?;
+        let mut owner = checked(Owner::new(registry, old))?;
+        let ticket = begin(&mut owner, registry, new)?;
+        let unmapped =
+            checked(registry.unmap_link(third.spec.device, third.boot, third.peer.peer))?;
+        assert!(unmapped.recovery_required);
+        let mut restored = false;
+        assert!(
+            owner
+                .withdraw(ticket, registry, |_| {
+                    restored = true;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(!restored);
+        assert_eq!(owner.phase(), Phase::Recovery);
+        assert_eq!(owner.admitted(registry), None);
+        for route in [old, new, third] {
+            assert!(registry.live_link(route.link).is_err());
+        }
+        let mut boots = [None; platform::MAX_DEVICES];
+        for route in [old, new, third] {
+            boots[usize::from(route.spec.device)] = Some(route.boot);
+        }
+        let recovery = physical_fence(&boots)?;
+        let proof = recovery.quiesced().ok_or("physical fence")?;
+        checked(owner.retire(ticket, registry, proof))?;
+        for route in [old, new, third] {
+            checked(registry.retire_link_after_reset(route.link, proof))?;
+        }
+        checked(registry.retire_station_quiesced(old.station))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn withdrawal_keeps_admission_closed_if_adapter_restore_fails() -> Result<(), String> {
+    with_links(|registry, old, new| {
+        let mut owner = checked(Owner::new(registry, old))?;
+        let ticket = begin(&mut owner, registry, new)?;
+        assert_eq!(
+            owner.withdraw(ticket, registry, |route| {
+                assert_eq!(route, old);
+                Err(Error::State)
+            }),
+            Err(Error::State)
+        );
+        assert_eq!(owner.phase(), Phase::Recovery);
+        assert_eq!(owner.admitted(registry), None);
+        assert!(registry.live_link(new.link).is_err());
+        // Recovery uses the same generation and original retained owners.
+        data_fences(&mut owner, registry, ticket, old, new)?;
+        event_fences(&mut owner, registry, ticket, old, new)?;
+        checked(owner.restored(ticket, registry, |_| Ok(())))?;
+        assert_eq!(owner.admitted(registry), Some(old));
         Ok(())
     })
 }
