@@ -560,9 +560,9 @@ impl Destination {
                 )?;
                 Ok((event, receipt))
             },
-            |frontend, _, original, delivered| {
-                let retired = frontend.0.data.finish_mlme_notice(original)?;
-                Ok::<_, dispatch::Error>((retired, delivered))
+            |frontend, registry, original, delivered| {
+                let (retired, lifecycle) = frontend.0.finish_mlme_notice(registry, original)?;
+                Ok::<_, dispatch::Error>((retired, lifecycle.and(delivered)))
             },
         );
         match result {
@@ -589,10 +589,12 @@ impl Destination {
             let joined = self.core.finish_notification(
                 &mut notification.work,
                 notification.delivered,
-                |frontend, _, receipt, _| frontend.0.data.finish_mlme_notice(receipt),
+                |frontend, registry, receipt, _| frontend.0.finish_mlme_notice(registry, receipt),
             )?;
             pending.notification = None;
-            drop(joined?);
+            let (retired, lifecycle) = joined?;
+            drop(retired);
+            lifecycle?;
         }
         Ok(())
     }

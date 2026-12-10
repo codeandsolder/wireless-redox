@@ -273,6 +273,31 @@ pub enum Work {
     Recover(Ticket),
 }
 
+impl Work {
+    /// Original connection whose work has yet to execute.
+    #[must_use]
+    pub const fn connection(&self) -> Option<ConnectionId> {
+        match self {
+            Self::None => None,
+            Self::Prepare(ticket)
+            | Self::SendAuthentication(ticket)
+            | Self::ExternalAuthentication(ticket, _)
+            | Self::SplitAuthentication(ticket, _)
+            | Self::ExternalFrame(ticket)
+            | Self::SendExternalAuthentication(ticket, _)
+            | Self::RetrySplitAuthentication(ticket, _, _)
+            | Self::MarkAuthenticated(ticket)
+            | Self::PrepareAssociation(ticket)
+            | Self::SendAssociation(ticket, _)
+            | Self::FirmwareConnect(ticket)
+            | Self::InstallAssociation(ticket, _)
+            | Self::SetPort(ticket, _)
+            | Self::Drain(ticket, _)
+            | Self::Recover(ticket) => Some(ticket.connection()),
+        }
+    }
+}
+
 /// Userspace-facing lifecycle notifications; original received frames and
 /// IEs accompany their own dispatch, not a copied buffer in the state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -710,6 +735,63 @@ impl Station {
             Phase::Draining(expected, None, _) if expected == ticket => Ok(Work::Recover(ticket)),
             _ => Err(Error::Stale),
         }
+    }
+
+    /// Inspect the exact retained retirement, including an expired drain
+    /// that now requires recovery. Expiry never changes the original
+    /// reason, notification policy or physical ownership.
+    ///
+    /// # Errors
+    /// Foreign or superseded ticket, or no current drain.
+    pub fn retirement(&self, ticket: Ticket) -> Result<Retirement, Error> {
+        match self.phase(ticket.connection())? {
+            Phase::Draining(expected, _, retirement) if expected == ticket => Ok(retirement),
+            _ => Err(Error::Stale),
+        }
+    }
+
+    /// Select the next work from the original unexecuted effect slot
+    /// and retained administrative drain. An administrative close
+    /// supersedes work-only effects for the same connection, but never
+    /// a userspace notice or another connection's effect.
+    ///
+    /// The caller owns the actual in-flight work separately and must
+    /// join every producer during retirement. The administrative receipt
+    /// remains with the caller until that exact drain has joined.
+    ///
+    /// # Errors
+    /// Malformed, stale or foreign administrative receipt or pending work.
+    #[inline(never)]
+    pub fn take_effect(
+        &self,
+        pending: &mut Option<Effect>,
+        administrative: Option<&Effect>,
+    ) -> Result<Option<Effect>, Error> {
+        let Some(admin) = administrative else {
+            return Ok(pending.take());
+        };
+        let ticket = match &admin.work {
+            Work::Drain(ticket, _) | Work::Recover(ticket) if admin.notice.is_none() => *ticket,
+            _ => return Err(Error::Phase),
+        };
+        self.retirement(ticket)?;
+        if let Some(effect) = pending.as_ref() {
+            if effect.notice.is_some() {
+                return Ok(pending.take());
+            }
+            if effect
+                .work
+                .connection()
+                .is_some_and(|id| id != ticket.connection())
+            {
+                return Err(Error::Stale);
+            }
+        }
+        // Recompute only the phase of the original retained ticket.
+        // Expiration can turn Drain into Recover, never a new receipt.
+        let work = self.driver_work(ticket)?;
+        *pending = None;
+        Ok(Some(Effect::work(work)))
     }
 
     /// Current operation's deadline. A timer must retain this ticket and

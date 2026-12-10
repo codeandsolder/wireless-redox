@@ -700,6 +700,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 pass.effects = true;
                 continue;
             }
+            pass.effects |= owner.admin_effect.is_some();
             let owner = &mut **owner;
             let Some(connection) = &mut owner.connection else {
                 continue;
@@ -1205,17 +1206,11 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     ) -> dispatch::Result<PrivatePeer> {
         let private = self.private_peer(id, ticket.connection())?;
         let owner = Self::find(&self.stations, id.wire())?;
-        if !matches!(
-            owner.native.driver_work(ticket),
-            Ok(mlme::Work::Drain(
-                _,
-                mlme::Retirement {
-                    connected: false,
-                    transmit: false,
-                    ..
-                }
-            ) | mlme::Work::Recover(_))
-        ) {
+        let retirement = owner
+            .native
+            .retirement(ticket)
+            .map_err(dispatch::owners::mlme_error)?;
+        if retirement.connected || retirement.transmit {
             return Err(dispatch::Error::STALE);
         }
         Ok(private)
@@ -1562,7 +1557,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         self.stations
             .iter()
             .flatten()
-            .find(|owner| owner.management_effect.is_some())
+            .find(|owner| owner.management_effect.is_some() || owner.admin_effect.is_some())
             .map(|owner| owner.id)
     }
 
@@ -1572,9 +1567,18 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         &mut self,
         id: InterfaceId,
     ) -> dispatch::Result<Option<mlme::Effect>> {
-        let effect = self.station_mut(id)?.management_effect.take();
+        let owner = self.station_mut(id)?;
+        let effect = Self::take_station_effect(owner)?;
         self.wake_deadline();
         Ok(effect)
+    }
+
+    #[inline(never)]
+    fn take_station_effect(owner: &mut StationOwner) -> dispatch::Result<Option<mlme::Effect>> {
+        owner
+            .native
+            .take_effect(&mut owner.management_effect, owner.admin_effect.as_ref())
+            .map_err(dispatch::owners::mlme_error)
     }
 
     /// Record the actual BSS/association negotiation for the original

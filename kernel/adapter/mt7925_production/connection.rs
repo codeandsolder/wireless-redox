@@ -1276,6 +1276,33 @@ where
         Ok(effect)
     }
 
+    /// Join the terminal notification before completing the original
+    /// administrative down. If host/scan work is still outstanding its
+    /// own callback will complete the same activation. Always return
+    /// the request allocation to be destroyed outside Core, including
+    /// a failed inventory join.
+    #[inline(never)]
+    pub(crate) fn finish_mlme_notice(
+        &mut self,
+        registry: &mut Registry<'_, I>,
+        receipt: notices::Receipt,
+    ) -> DResult<(Option<KBox<TerminalConnection>>, DResult<()>)> {
+        let retired = self.data.finish_mlme_notice(receipt)?;
+        let result = if retired.is_some() {
+            let id = receipt.interface;
+            let scan_drained = self.scan_drained(id);
+            let result = self
+                .interfaces
+                .finish_down(registry, &self.data, id, scan_drained)
+                .map(|_| ());
+            self.wake();
+            result
+        } else {
+            Ok(())
+        };
+        Ok((retired, result))
+    }
+
     /// Return the exact cache reference while retaining the terminal
     /// request allocations for their original userspace notification.
     #[inline(never)]

@@ -37,6 +37,7 @@ pub struct PrivateTerminal {
     connection: mlme::ConnectionId,
     kind: mlme::RequestKind,
     peer: [u8; 6],
+    retirement: mlme::Retirement,
 }
 
 impl PrivateTerminal {
@@ -45,17 +46,8 @@ impl PrivateTerminal {
     /// # Errors
     /// The ticket does not own an unconnected, nontransmitting drain.
     pub fn capture(native: &mlme::Station, ticket: Ticket) -> Result<Self> {
-        if !matches!(
-            native.driver_work(ticket),
-            Ok(Work::Drain(
-                _,
-                mlme::Retirement {
-                    connected: false,
-                    transmit: false,
-                    ..
-                }
-            ) | Work::Recover(_))
-        ) {
+        let retirement = native.retirement(ticket).map_err(owners::mlme_error)?;
+        if retirement.connected || retirement.transmit {
             return Err(Error::STALE);
         }
         let request = native.request(ticket.connection()).ok_or(Error::STALE)?;
@@ -63,6 +55,7 @@ impl PrivateTerminal {
             connection: ticket.connection(),
             kind: request.kind,
             peer: request.target.peer().bytes(),
+            retirement,
         })
     }
 
@@ -86,7 +79,7 @@ impl PrivateTerminal {
         let mlme::Notice::Disconnected(id, retirement) = notice else {
             return Err(dispatch::Error::STALE);
         };
-        if id != self.connection || retirement.connected || retirement.transmit {
+        if id != self.connection || retirement != self.retirement {
             return Err(dispatch::Error::STALE);
         }
         // No frame was received during private preparation. The split

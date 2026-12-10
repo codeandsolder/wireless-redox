@@ -506,7 +506,7 @@ fn private_prepare_failure_reports_original_attempt_without_transmitting() -> Te
             kind,
             security: Security::Open,
         };
-        let (_, prepare) = check(native.start(request, 0))?;
+        let (_, prepare) = check(native.start(request.clone(), 0))?;
         let Work::Prepare(ticket) = prepare.work else {
             return Err("prepare".into());
         };
@@ -530,6 +530,17 @@ fn private_prepare_failure_reports_original_attempt_without_transmitting() -> Te
         assert_eq!(done.work, Work::None);
         assert!(native.current().is_none());
         let notice = done.notice.ok_or("terminal notice")?;
+        let wrong = mlme::Notice::Disconnected(
+            ticket.connection(),
+            mlme::Retirement {
+                cause: mlme::Cause::Lost,
+                ..retirement
+            },
+        );
+        assert_eq!(
+            terminal.encode(wrong, mlme, Encoding::new(&mut [0; 256], 0, false)),
+            Err(Error::STALE)
+        );
         assert!(native.drained(drain, 3002).is_err());
         let mut output = [0xaa; 256];
         let event = check(terminal.encode(notice, mlme, Encoding::new(&mut output, 0, false)))?;
@@ -561,6 +572,31 @@ fn private_prepare_failure_reports_original_attempt_without_transmitting() -> Te
             attr(&mut expected, u::NL80211_ATTR_TIMED_OUT, &[])?;
         }
         assert_message(&output[..event.length], &expected)?;
+        // Once the peer was prepared and a terminal management TX is
+        // required, even an expired drain cannot use the private encoder.
+        let (id, started) = check(native.start(request, 4000))?;
+        let Work::Prepare(ticket) = started.work else {
+            return Err("prepare".into());
+        };
+        check(native.prepared(ticket, true, 4001))?;
+        let exposed = check(native.disconnect(
+            id,
+            mlme::wire::DisconnectKind::Deauthentication,
+            3,
+            true,
+            4002,
+        ))?;
+        let Work::Drain(drain, retirement) = exposed.work else {
+            return Err("exposed drain".into());
+        };
+        assert!(retirement.transmit);
+        assert_eq!(PrivateTerminal::capture(&native, drain), Err(Error::STALE));
+        assert_eq!(
+            check(native.expire(drain, 5002))?.work,
+            Work::Recover(drain)
+        );
+        assert_eq!(PrivateTerminal::capture(&native, drain), Err(Error::STALE));
+        check(native.drained(drain, 5003))?;
     }
     Ok(())
 }

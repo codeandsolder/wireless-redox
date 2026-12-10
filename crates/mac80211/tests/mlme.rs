@@ -1596,3 +1596,77 @@ fn live_notice_admission_tracks_original_phase_and_peer() -> Test {
     assert!(!sta.accepts_notice(associated));
     Ok(())
 }
+
+#[test]
+fn administrative_drain_supersedes_unexecuted_work_without_losing_notices() -> Test {
+    let mut sta = station(true, false)?;
+    let (first, initial) = check(sta.start(
+        request(1, 2, AuthOwner::Open, RequestKind::Connect, Security::Open)?,
+        0,
+    ))?;
+    let prepare = ticket(initial, Work::Prepare)?;
+    let mut pending = Some(initial);
+    let admin = check(sta.down(1))?;
+    let (draining, original) = drain(admin, Cause::Down)?;
+    assert!(!original.transmit && !original.connected);
+    assert_eq!(
+        check(sta.take_effect(&mut pending, Some(&admin)))?,
+        Some(admin)
+    );
+    assert!(pending.is_none());
+    assert!(sta.prepared(prepare, true, 2).is_err());
+    let recovery = check(sta.expire(draining, 1001))?;
+    assert_eq!(check(sta.retirement(draining))?, original);
+    assert_eq!(
+        check(sta.take_effect(&mut pending, Some(&admin)))?,
+        Some(recovery)
+    );
+    let completed = check(sta.drained(draining, 1002))?;
+    assert_eq!(
+        completed.notice,
+        Some(Notice::Disconnected(first, original))
+    );
+    check(sta.up())?;
+
+    let (second, initial2) = check(sta.start(
+        request(3, 4, AuthOwner::Open, RequestKind::Connect, Security::Open)?,
+        1003,
+    ))?;
+    assert_ne!(first, second);
+    let auth = check(sta.prepared(ticket(initial2, Work::Prepare)?, true, 1004))?;
+    assert!(matches!(auth.work, Work::SendAuthentication(_)));
+    let admin2 = check(sta.down(1005))?;
+    let (draining2, original2) = drain(admin2, Cause::Down)?;
+    pending = Some(auth);
+    // The old administrative ticket cannot consume the new work.
+    assert!(sta.take_effect(&mut pending, Some(&admin)).is_err());
+    assert_eq!(pending, Some(auth));
+    // A real retained notice from the old attempt still has precedence.
+    pending = Some(completed);
+    assert_eq!(
+        check(sta.take_effect(&mut pending, Some(&admin2)))?,
+        Some(completed)
+    );
+    // A foreign, work-only receipt is not silently discarded.
+    pending = Some(initial);
+    assert_eq!(
+        sta.take_effect(&mut pending, Some(&admin2)),
+        Err(Error::Stale)
+    );
+    assert_eq!(pending, Some(initial));
+    // The unexecuted authentication TX is superseded, but the actual
+    // exposed peer still requires the exact physical drain.
+    pending = Some(auth);
+    assert_eq!(
+        check(sta.take_effect(&mut pending, Some(&admin2)))?,
+        Some(admin2)
+    );
+    assert!(pending.is_none());
+    assert_eq!(sta.up(), Err(Error::Busy));
+    assert_eq!(
+        check(sta.drained(draining2, 1006))?.notice,
+        Some(Notice::Disconnected(second, original2))
+    );
+    check(sta.up())?;
+    Ok(())
+}
