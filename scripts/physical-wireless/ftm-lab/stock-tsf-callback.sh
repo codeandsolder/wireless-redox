@@ -17,6 +17,7 @@ pid=
 remote=
 station_changed=0
 ap_changed=0
+monitor_added=0
 cleanup(){
  local rc=$?
  trap - EXIT INT TERM
@@ -24,6 +25,9 @@ cleanup(){
  if [[ -n "$remote" ]]; then
    wyse "sudo -n rmmod stock_tsf_callback 2>/dev/null || ! lsmod | rg -q '^stock_tsf_callback '" || rc=1
    wyse "rm -rf -- $remote" || rc=1
+ fi
+ if ((monitor_added)); then
+   wyse 'sudo -n iw dev ftmhost del' || rc=1
  fi
  if ((station_changed)); then
    wyse 'sudo -n iw dev wlp2s0 disconnect; sudo -n nmcli dev set wlp2s0 managed yes' || rc=1
@@ -74,13 +78,27 @@ expected=$(sha256sum "$module" | cut -d' ' -f1)
 actual=$(wyse "sha256sum $remote/stock_tsf_callback.ko" | cut -d' ' -f1)
 [[ $expected == "$actual" ]]
 echo "$expected" >"$out/module-sha256.txt"
-# Two disjoint captures, one immediately following the other, with
-# association intact; no private FTM module or direct register access.
-for n in 1 2; do
+phy=$(wyse 'basename "$(readlink -f /sys/class/net/wlp2s0/phy80211)"')
+[[ "$phy" =~ ^phy[0-9]+$ ]]
+# Same association, with and without the monitor VIF used by the
+# prior direct LPON experiment. Do not mix samples across these
+# configurations. No private FTM module or direct register access.
+observe(){
+ local label=$1
+ wyse 'iw dev; iw dev wlp2s0 link' >"$out/interfaces-$label.txt"
+ rg -q 'Connected to 08:5b:d6:35:2e:2e' "$out/interfaces-$label.txt"
  wyse "sudo -n insmod $remote/stock_tsf_callback.ko ifname=wlp2s0 peer=08:5b:d6:35:2e:2e"
- wyse 'sudo -n cat /sys/kernel/debug/stock_tsf_callback/observations' >"$out/observations-$n.bin"
- [[ $(stat -c %s "$out/observations-$n.bin") == 768 ]]
+ wyse 'sudo -n cat /sys/kernel/debug/stock_tsf_callback/observations' >"$out/observations-$label.bin"
+ [[ $(stat -c %s "$out/observations-$label.bin") == 768 ]]
  wyse 'sudo -n rmmod stock_tsf_callback'
-done
+}
+observe normal
+wyse "sudo -n iw phy $phy interface add ftmhost type monitor"
+monitor_added=1
+wyse 'sudo -n ip link set ftmhost up'
+observe monitor
+wyse 'sudo -n iw dev ftmhost del'
+monitor_added=0
+observe restored
 wyse 'iw dev wlp2s0 link; sudo -n dmesg | tail -40' >"$out/after.txt"
 rg -q 'Connected to 08:5b:d6:35:2e:2e' "$out/after.txt"
