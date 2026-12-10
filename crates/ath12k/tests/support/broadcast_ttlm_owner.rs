@@ -11,7 +11,7 @@ use wireless_ath12k::{
         self, Binding, Disables, DurationClock, MAX_BYTES, Prepared, Request, Schema, Slot, Status,
         Timing,
     },
-    ce_owner::{self, BroadcastSend, HtcSend, OwnerSlot, Tx},
+    ce_owner::{BroadcastSend, HtcSend, OwnerSlot, Tx},
     htc::Endpoint,
     transport::{self, Inbound, Transport, VifTarget},
     vdev::Command,
@@ -142,7 +142,8 @@ fn map(
     check(BroadcastSend::map(slot, reservation, |prefix, payload| {
         assert_eq!(prefix, header);
         assert_eq!(payload, expected);
-        buffer(19, check(u16::try_from(prefix.len() + payload.len()))?)?.ok_or("buffer".into())
+        buffer(19, check(u16::try_from(prefix.len() + payload.len()))?)?
+            .ok_or_else(|| String::from("buffer"))
     }))
 }
 
