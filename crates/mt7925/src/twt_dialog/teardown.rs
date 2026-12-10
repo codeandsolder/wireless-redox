@@ -4,6 +4,7 @@
 //! The action identifies a wire flow, not a local firmware slot. Closing
 //! stops service but cannot free the original table/packet/command owners.
 
+use core::num::NonZeroU64;
 use wireless_mac80211::{
     pmf,
     telemetry::Stamp,
@@ -134,6 +135,7 @@ impl Local {
         authority: &mut Authority<S>,
         registry: &Registry,
         now: Stamp,
+        serial: NonZeroU64,
         bytes: &[u8],
     ) -> Result<(), Error> {
         if current != &self.associated {
@@ -149,7 +151,7 @@ impl Local {
             return Err(Error::Stale);
         }
         authority
-            .management_packet(self.ticket, PacketEvent::Arm)
+            .management_packet(self.ticket, PacketEvent::Arm(serial))
             .map_err(Error::Negotiation)
     }
 
@@ -159,9 +161,10 @@ impl Local {
     pub fn rollback<S: AsRef<[Slot]> + AsMut<[Slot]>>(
         &self,
         authority: &mut Authority<S>,
+        serial: NonZeroU64,
     ) -> Result<(), Error> {
         authority
-            .management_packet(self.ticket, PacketEvent::Rollback)
+            .management_packet(self.ticket, PacketEvent::Rollback(serial))
             .map_err(Error::Negotiation)
     }
 
@@ -198,9 +201,10 @@ impl Local {
     pub fn retired<S: AsRef<[Slot]> + AsMut<[Slot]>>(
         &self,
         authority: &mut Authority<S>,
+        serial: NonZeroU64,
     ) -> Result<(), Error> {
         authority
-            .management_packet(self.ticket, PacketEvent::Retired)
+            .management_packet(self.ticket, PacketEvent::Retired(serial))
             .map_err(Error::Negotiation)
     }
 }

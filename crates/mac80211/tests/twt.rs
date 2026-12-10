@@ -651,8 +651,8 @@ fn peer_acceptance_atomically_reserves_assigned_flow_without_installing() -> Tes
     let accepted = agreement(2000, Owner::Host)?;
     let original = checked(authority.setup(key(20, 1)?, proposal, SUPPORT, at(HOST, 0), nz(10)))?;
     let token = checked(authority.setup_dialog(original.ticket))?;
-    checked(authority.management_packet(original.ticket, PacketEvent::Arm))?;
-    checked(authority.management_packet(original.ticket, PacketEvent::Retired))?;
+    checked(authority.management_packet(original.ticket, PacketEvent::Arm(nz(1))))?;
+    checked(authority.management_packet(original.ticket, PacketEvent::Retired(nz(1))))?;
     let flow = Flow::Individual(2);
     let id = original.ticket.id();
     checked(authority.accept_setup(original.ticket, flow, accepted))?;
@@ -719,7 +719,7 @@ fn dialog_tokens_wrap_without_reusing_a_retained_uncertain_dialogue() -> TestRes
     let proposal = agreement(1000, Owner::Host)?;
     let first = checked(authority.setup(key(20, 0)?, proposal, SUPPORT, at(HOST, 0), nz(1)))?;
     let first_token = checked(authority.setup_dialog(first.ticket))?;
-    checked(authority.management_packet(first.ticket, PacketEvent::Arm))?;
+    checked(authority.management_packet(first.ticket, PacketEvent::Arm(nz(1))))?;
     assert_eq!(authority.setup_dialog(first.ticket), Err(Error::Busy));
     checked(authority.expire(at(HOST, 1)))?;
     for _ in 0..512 {
@@ -865,12 +865,38 @@ fn original_teardown_packet_stage_survives_timeout_and_blocks_premature_completi
         authority.complete(first.ticket, Completion::Applied(Applied::Terminated)),
         Err(Error::State)
     );
-    checked(authority.management_packet(first.ticket, PacketEvent::Arm))?;
+    checked(authority.management_packet(first.ticket, PacketEvent::Arm(nz(1))))?;
     assert_eq!(
         authority.complete(first.ticket, Completion::NoEffect),
         Err(Error::State)
     );
-    checked(authority.management_packet(first.ticket, PacketEvent::Rollback))?;
+    assert_eq!(
+        authority.management_packet(first.ticket, PacketEvent::Rollback(nz(2))),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.management_packet(first.ticket, PacketEvent::Retired(nz(2))),
+        Err(Error::State)
+    );
+    checked(authority.management_packet(first.ticket, PacketEvent::Rollback(nz(1))))?;
+    // The original private rollback permits a newly reserved physical packet.
+    checked(authority.management_packet(first.ticket, PacketEvent::Arm(nz(2))))?;
+    assert_eq!(
+        authority.management_packet(first.ticket, PacketEvent::Retired(nz(1))),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.management_packet(first.ticket, PacketEvent::Rollback(nz(1))),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority
+            .view(id)
+            .and_then(|view| view.pending)
+            .and_then(|pending| pending.packet),
+        Some(PacketStage::Visible(nz(2)))
+    );
+    checked(authority.management_packet(first.ticket, PacketEvent::Rollback(nz(2))))?;
     checked(authority.complete(first.ticket, Completion::NoEffect))?;
     assert!(matches!(
         authority.availability(id, time),
@@ -878,24 +904,24 @@ fn original_teardown_packet_stage_survives_timeout_and_blocks_premature_completi
     ));
     let second = checked(authority.begin(id, Action::Terminate, at(HOST, 1), nz(10)))?;
     assert_eq!(
-        authority.management_packet(first.ticket, PacketEvent::Retired),
+        authority.management_packet(first.ticket, PacketEvent::Retired(nz(1))),
         Err(Error::Stale)
     );
     checked(authority.management_packet(second.ticket, PacketEvent::Reserve))?;
-    checked(authority.management_packet(second.ticket, PacketEvent::Arm))?;
+    checked(authority.management_packet(second.ticket, PacketEvent::Arm(nz(1))))?;
     checked(authority.expire(at(HOST, 11)))?;
-    checked(authority.management_packet(second.ticket, PacketEvent::Retired))?;
+    checked(authority.management_packet(second.ticket, PacketEvent::Retired(nz(1))))?;
     let view = authority.view(id).ok_or("lost original")?;
     assert!(view.closing);
     let pending = view.pending.ok_or("lost command")?;
     assert!(pending.uncertain);
-    assert_eq!(pending.packet, Some(PacketStage::Retired));
+    assert_eq!(pending.packet, Some(PacketStage::Retired(nz(1))));
     assert_eq!(
-        authority.management_packet(second.ticket, PacketEvent::Rollback),
+        authority.management_packet(second.ticket, PacketEvent::Rollback(nz(1))),
         Err(Error::State)
     );
     assert_eq!(
-        authority.management_packet(second.ticket, PacketEvent::Retired),
+        authority.management_packet(second.ticket, PacketEvent::Retired(nz(1))),
         Err(Error::State)
     );
     assert_eq!(

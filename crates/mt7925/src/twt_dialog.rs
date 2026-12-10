@@ -577,7 +577,7 @@ fn delete_ready(view: twt::View) -> bool {
             matches!(pending.action, Action::Pause | Action::Terminate)
                 && pending
                     .packet
-                    .is_none_or(|stage| stage == twt::PacketStage::Retired)
+                    .is_none_or(|stage| matches!(stage, twt::PacketStage::Retired(_)))
         })
 }
 
@@ -663,7 +663,7 @@ impl Prepared {
             if matches!(candidate, Applied::Setup { .. })
                 && view.pending.is_some_and(|pending| {
                     pending.dialog_token.is_some()
-                        && pending.packet != Some(twt::PacketStage::Retired)
+                        && !matches!(pending.packet, Some(twt::PacketStage::Retired(_)))
                 })
             {
                 return Err(Error::Action);
@@ -703,7 +703,7 @@ impl Prepared {
                         && !pending.uncertain
                         && pending
                             .packet
-                            .is_none_or(|stage| stage == twt::PacketStage::Retired)
+                            .is_none_or(|stage| matches!(stage, twt::PacketStage::Retired(_)))
                 })
         {
             return Err(ExchangeFailure::Admission);

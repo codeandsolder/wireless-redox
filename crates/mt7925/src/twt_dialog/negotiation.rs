@@ -7,6 +7,7 @@
 //! original pending agreement. It cannot authorize RF or complete firmware
 //! installation.
 
+use core::num::NonZeroU64;
 use wireless_ieee80211::element::{ElementId, Elements};
 use wireless_mac80211::{
     pmf,
@@ -205,6 +206,7 @@ impl Dialog {
         authority: &mut Authority<S>,
         registry: &Registry,
         now: Stamp,
+        serial: NonZeroU64,
         bytes: &[u8],
     ) -> Result<(), Error> {
         if self.answer.is_some() || current != &self.associated {
@@ -223,7 +225,7 @@ impl Dialog {
             return Err(Error::Stale);
         }
         authority
-            .management_packet(self.ticket, twt::PacketEvent::Arm)
+            .management_packet(self.ticket, twt::PacketEvent::Arm(serial))
             .map_err(Error::Negotiation)
     }
 
@@ -233,9 +235,10 @@ impl Dialog {
     pub fn rollback<S: AsRef<[Slot]> + AsMut<[Slot]>>(
         &self,
         authority: &mut Authority<S>,
+        serial: NonZeroU64,
     ) -> Result<(), Error> {
         authority
-            .management_packet(self.ticket, twt::PacketEvent::Rollback)
+            .management_packet(self.ticket, twt::PacketEvent::Rollback(serial))
             .map_err(Error::Negotiation)
     }
 
@@ -247,9 +250,10 @@ impl Dialog {
     pub fn retired<S: AsRef<[Slot]> + AsMut<[Slot]>>(
         &self,
         authority: &mut Authority<S>,
+        serial: NonZeroU64,
     ) -> Result<(), Error> {
         authority
-            .management_packet(self.ticket, twt::PacketEvent::Retired)
+            .management_packet(self.ticket, twt::PacketEvent::Retired(serial))
             .map_err(Error::Negotiation)
     }
 
@@ -338,7 +342,7 @@ impl Dialog {
                 self.matches_dialog(pending)
                     && matches!(
                         pending.packet,
-                        Some(twt::PacketStage::Visible | twt::PacketStage::Retired)
+                        Some(twt::PacketStage::Visible(_) | twt::PacketStage::Retired(_))
                     )
             })
         {

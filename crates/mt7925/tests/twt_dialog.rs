@@ -211,7 +211,14 @@ fn arm_visible_dialog(
 ) -> Result<(), Error> {
     let mut bytes = [0; 24 + wire::SETUP_LEN];
     dialog.write_frame(&mut bytes)?;
-    dialog.arm(associated, authority, registry, NEGOTIATION_TIME, &bytes)
+    dialog.arm(
+        associated,
+        authority,
+        registry,
+        NEGOTIATION_TIME,
+        nz(1),
+        &bytes,
+    )
 }
 
 // Ordinary fixture supplies definitive physical retirement separately
@@ -223,7 +230,7 @@ fn arm_dialog(
     registry: &Registry,
 ) -> Result<(), Error> {
     arm_visible_dialog(dialog, associated, authority, registry)?;
-    dialog.retired(authority)
+    dialog.retired(authority, nz(1))
 }
 
 struct NoBip;
@@ -601,6 +608,7 @@ fn private_dialogue_cannot_receive_and_visible_request_cannot_be_cancelled() -> 
             &mut authority,
             &registry,
             NEGOTIATION_TIME,
+            nz(1),
             &frame
         ),
         Err(Error::Wire)
@@ -612,7 +620,7 @@ fn private_dialogue_cannot_receive_and_visible_request_cannot_be_cancelled() -> 
         &registry,
     ))?;
     assert_eq!(dialog.cancel(&mut authority), Err(Error::Action));
-    checked(dialog.rollback(&mut authority))?;
+    checked(dialog.rollback(&mut authority, nz(1)))?;
     assert_eq!(
         receive_reply(&mut dialog, &associated, &mut authority, &registry, reply),
         Err(Error::Stale)
@@ -2425,6 +2433,7 @@ fn private_local_teardown_rollback_restores_service() -> TestResult {
             &mut authority,
             &registry,
             NEGOTIATION_TIME,
+            nz(1),
             &bytes
         ),
         Err(Error::Wire)
@@ -2435,11 +2444,12 @@ fn private_local_teardown_rollback_restores_service() -> TestResult {
         &mut authority,
         &registry,
         NEGOTIATION_TIME,
+        nz(1),
         &bytes,
     ))?;
     assert_eq!(local.cancel(&mut authority), Err(Error::Action));
     assert_eq!(early.validate(&authority, &registry), Err(Error::Action));
-    checked(local.rollback(&mut authority))?;
+    checked(local.rollback(&mut authority, nz(1)))?;
     checked(local.cancel(&mut authority))?;
     assert!(
         authority
@@ -2470,15 +2480,16 @@ fn local_teardown_joins_original_packet_before_table_delete() -> TestResult {
         &mut authority,
         &registry,
         NEGOTIATION_TIME,
+        nz(1),
         &bytes,
     ))?;
     assert_eq!(
         binding.prepare_delete(&authority, &registry, second.ticket),
         Err(Error::Action)
     );
-    checked(local.retired(&mut authority))?;
+    checked(local.retired(&mut authority, nz(1)))?;
     assert_eq!(
-        local.rollback(&mut authority),
+        local.rollback(&mut authority, nz(1)),
         Err(Error::Negotiation(twt::Error::State))
     );
     assert_eq!(local.cancel(&mut authority), Err(Error::Action));
@@ -2527,9 +2538,10 @@ fn paused_agreement_terminates_without_a_second_table_delete() -> TestResult {
         &mut authority,
         &registry,
         NEGOTIATION_TIME,
+        nz(1),
         &bytes,
     ))?;
-    checked(local.retired(&mut authority))?;
+    checked(local.retired(&mut authority, nz(1)))?;
     assert_eq!(
         binding.prepare_delete(&authority, &registry, termination.ticket),
         Err(Error::Action)
@@ -2579,7 +2591,7 @@ fn setup_nonacceptance_before_tx_retirement_retains_original_slot_and_token() ->
         .and_then(|view| view.pending)
         .ok_or("lost original")?;
     assert_eq!(retained.ticket, pending.ticket);
-    assert_eq!(retained.packet, Some(twt::PacketStage::Visible));
+    assert_eq!(retained.packet, Some(twt::PacketStage::Visible(nz(1))));
     assert!(retained.setup_rejected);
     assert_eq!(
         retained.dialog_token.map(core::num::NonZeroU8::get),
@@ -2590,17 +2602,17 @@ fn setup_nonacceptance_before_tx_retirement_retains_original_slot_and_token() ->
         Err(twt::Error::State)
     );
     assert_eq!(
-        dialog.rollback(&mut authority),
+        dialog.rollback(&mut authority, nz(1)),
         Err(Error::Negotiation(twt::Error::State))
     );
     assert!(setup(&mut authority, SCOPE, 1, SUPPORT).is_err());
-    checked(dialog.retired(&mut authority))?;
+    checked(dialog.retired(&mut authority, nz(1)))?;
     assert!(authority.view(id).is_none());
     let replacement = setup(&mut authority, SCOPE, 1, SUPPORT)?;
     assert_eq!(replacement.ticket.id().storage_index(), id.storage_index());
     assert_ne!(replacement.ticket.id(), id);
     assert_eq!(
-        dialog.retired(&mut authority),
+        dialog.retired(&mut authority, nz(1)),
         Err(Error::Negotiation(twt::Error::Stale))
     );
     assert!(authority.view(replacement.ticket.id()).is_some());
@@ -2651,10 +2663,19 @@ fn early_setup_acceptance_reserves_peer_flow_but_not_firmware_installation() -> 
         Err(twt::Error::State)
     );
     assert_eq!(
-        dialog.rollback(&mut authority),
+        dialog.rollback(&mut authority, nz(1)),
         Err(Error::Negotiation(twt::Error::State))
     );
-    checked(dialog.retired(&mut authority))?;
+    assert_eq!(
+        dialog.retired(&mut authority, nz(2)),
+        Err(Error::Negotiation(twt::Error::State))
+    );
+    assert_eq!(prepared.validate(&authority, &registry), Err(Error::Action));
+    assert_eq!(
+        authority.complete(pending.ticket, Completion::Applied(applied)),
+        Err(twt::Error::State)
+    );
+    checked(dialog.retired(&mut authority, nz(1)))?;
     checked(prepared.validate(&authority, &registry))?;
     // The test supplies independent installation evidence after packet join.
     checked(authority.complete(pending.ticket, Completion::Applied(applied)))?;

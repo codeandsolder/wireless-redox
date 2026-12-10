@@ -125,10 +125,10 @@ pub enum PacketStage {
     /// Original packet reserved but definitely not device-visible.
     Private,
     /// Original packet armed; it may be visible to the device.
-    Visible,
+    Visible(NonZeroU64),
     /// Original visible packet definitively retired. Not evidence of peer
     /// delivery, acceptance, remote removal or firmware-table changes.
-    Retired,
+    Retired(NonZeroU64),
 }
 
 /// Events supplied by the original management packet owner.
@@ -136,12 +136,13 @@ pub enum PacketStage {
 pub enum PacketEvent {
     /// Reserve exactly one host termination packet for the original action.
     Reserve,
-    /// Arm at the actual publication gate.
-    Arm,
-    /// Definitive pre-doorbell rollback.
-    Rollback,
-    /// Join the original visible packet's terminal ownership.
-    Retired,
+    /// Arm at the actual publication gate with the original physical
+    /// management slot's non-reusable serial.
+    Arm(NonZeroU64),
+    /// Definitive pre-doorbell rollback of that exact physical packet.
+    Rollback(NonZeroU64),
+    /// Join that exact visible packet's terminal ownership.
+    Retired(NonZeroU64),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -619,7 +620,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
         if matches!(result, Applied::Terminated)
             && flight
                 .packet
-                .is_some_and(|stage| stage != PacketStage::Retired)
+                .is_some_and(|stage| !matches!(stage, PacketStage::Retired(_)))
         {
             return Err(Error::State);
         }
@@ -708,7 +709,8 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
     /// Advance the original host-managed action packet under its existing
     /// physical publication and retirement owner.
     ///
-    /// The original shared ticket is retained throughout. A visible
+    /// The original shared ticket and native management-slot serial must
+    /// both match. A visible
     /// packet is never private unless the physical gate proves rollback.
     /// Setup reservation is made by `setup_dialog`; termination uses
     /// Reserve here. Retirement can join before or after a setup reply.
@@ -734,25 +736,29 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
         }
         flight.packet = Some(match (flight.packet, event) {
             (None, PacketEvent::Reserve) if terminate && !flight.uncertain => PacketStage::Private,
-            (Some(PacketStage::Private), PacketEvent::Arm)
+            (Some(PacketStage::Private), PacketEvent::Arm(serial))
                 if !flight.uncertain && (!setup || !entry.closing && !entry.clock_lost) =>
             {
-                PacketStage::Visible
+                PacketStage::Visible(serial)
             }
-            (Some(PacketStage::Visible), PacketEvent::Rollback)
-                if !flight.setup_rejected && flight.peer_flow.is_none() =>
+            (Some(PacketStage::Visible(original)), PacketEvent::Rollback(serial))
+                if original == serial && !flight.setup_rejected && flight.peer_flow.is_none() =>
             {
                 PacketStage::Private
             }
-            (Some(PacketStage::Visible), PacketEvent::Retired) => PacketStage::Retired,
+            (Some(PacketStage::Visible(original)), PacketEvent::Retired(serial))
+                if original == serial =>
+            {
+                PacketStage::Retired(serial)
+            }
             _ => return Err(Error::State),
         });
-        if setup && flight.setup_rejected && event == PacketEvent::Retired {
+        if setup && flight.setup_rejected && matches!(event, PacketEvent::Retired(_)) {
             self.slots.as_mut()[ticket.id.slot].0 = None;
             return Ok(());
         }
         self.slots.as_mut()[ticket.id.slot].0 = Some(entry);
-        if terminate && event == PacketEvent::Retired {
+        if terminate && matches!(event, PacketEvent::Retired(_)) {
             self.close_flow(entry.key);
         }
         Ok(())
@@ -776,17 +782,18 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
             || flight.setup_rejected
             || !matches!(
                 flight.packet,
-                Some(PacketStage::Visible | PacketStage::Retired)
+                Some(PacketStage::Visible(_) | PacketStage::Retired(_))
             )
         {
             return Err(Error::State);
         }
         flight.setup_rejected = true;
-        self.slots.as_mut()[ticket.id.slot].0 = if flight.packet == Some(PacketStage::Retired) {
-            None
-        } else {
-            Some(entry)
-        };
+        self.slots.as_mut()[ticket.id.slot].0 =
+            if matches!(flight.packet, Some(PacketStage::Retired(_))) {
+                None
+            } else {
+                Some(entry)
+            };
         Ok(())
     }
 
@@ -815,7 +822,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
             || (flight.dialog_token.is_some()
                 && !matches!(
                     flight.packet,
-                    Some(PacketStage::Visible | PacketStage::Retired)
+                    Some(PacketStage::Visible(_) | PacketStage::Retired(_))
                 ))
         {
             return Err(Error::Completion);
@@ -849,7 +856,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
             || (flight.dialog_token.is_some()
                 && !matches!(
                     flight.packet,
-                    Some(PacketStage::Visible | PacketStage::Retired)
+                    Some(PacketStage::Visible(_) | PacketStage::Retired(_))
                 ))
         {
             return Err(Error::State);
@@ -889,9 +896,9 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
                 });
             }
             Completion::NoEffect => {
-                if flight.packet == Some(PacketStage::Visible)
+                if matches!(flight.packet, Some(PacketStage::Visible(_)))
                     || (flight.action == Action::Terminate
-                        && flight.packet == Some(PacketStage::Retired))
+                        && matches!(flight.packet, Some(PacketStage::Retired(_))))
                 {
                     // The original visible packet has not joined, or a
                     // possibly delivered teardown cannot restore service.
@@ -906,7 +913,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
             Completion::Applied(result) => {
                 if matches!(flight.action, Action::Setup(_))
                     && flight.dialog_token.is_some()
-                    && (flight.packet != Some(PacketStage::Retired)
+                    && (!matches!(flight.packet, Some(PacketStage::Retired(_)))
                         || !flight.setup_accepted
                         || flight.setup_rejected)
                 {
