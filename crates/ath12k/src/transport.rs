@@ -106,6 +106,10 @@ pub enum Error {
     WrongReoLookup,
     /// HTT version negotiation has already completed.
     HttAlreadyReady,
+    /// The original firmware did not advertise UMAC recovery.
+    UmacRecoveryUnsupported,
+    /// Recovery setup belongs to a different physical member.
+    UmacRecoveryWrongChip,
     /// A recovery mailbox has already been published for this firmware boot.
     UmacRecoveryAlreadyPublished,
     /// HTT version request or response validation failed.
@@ -1179,8 +1183,8 @@ impl Transport {
     /// does not arm a reset or establish firmware acceptance.
     ///
     /// # Errors
-    /// Rejects wrong boot, incomplete HTT startup, duplicate publication,
-    /// or an occupied control lane.
+    /// Rejects wrong boot or chip, absent firmware service, incomplete HTT
+    /// startup, duplicate publication, or an occupied control lane.
     pub fn prepare_umac_recovery_setup(
         &mut self,
         setup: htt::umac_recovery::Setup,
@@ -1192,6 +1196,16 @@ impl Transport {
             return Err(Error::UmacRecoveryAlreadyPublished);
         }
         self.htt_version().ok_or(Error::HttNotReady)?;
+        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+        if setup.route().chip() != ready.plan().chip() {
+            return Err(Error::UmacRecoveryWrongChip);
+        }
+        if !self
+            .phy_capabilities()
+            .is_some_and(|caps| caps.services.contains(htt::umac_recovery::SERVICE))
+        {
+            return Err(Error::UmacRecoveryUnsupported);
+        }
         let endpoint = self
             .service_endpoint(Service::HTT)
             .ok_or(Error::MissingService)?;

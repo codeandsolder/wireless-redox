@@ -5,7 +5,10 @@
 //! Recovery completion is not an interconnect drain. The platform must
 //! retain the original coherent allocation for the firmware incarnation.
 
-use crate::{srng_hw::DmaRegion, transport::BootIdentity};
+use crate::{ce_hw::Chip, srng_hw::DmaRegion, transport::BootIdentity};
+
+/// Firmware advertisement required before recovery setup.
+pub const SERVICE: u16 = 340;
 
 /// Exact length of the HTT host-to-target setup message.
 pub const SETUP_BYTES: usize = 20;
@@ -22,10 +25,8 @@ pub const ACK_OFFSET: u32 = 8;
 /// Invalid setup geometry, sample, or acknowledgement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
-    /// Mailbox must be an aligned, nonzero 12-byte device-visible extent.
+    /// Mailbox must be an eight-byte-aligned, nonzero 12-byte device-visible extent.
     Geometry,
-    /// Notification data would index outside the representable interrupt mask.
-    MsiData,
     /// Mailbox does not have the exact wire extent.
     Extent,
     /// Firmware magic assertion would fail.
@@ -36,40 +37,112 @@ pub enum Error {
     NotPending,
 }
 
+/// Dedicated Wave7 IPC interrupt routing, separate from ordinary CE/DP MSI.
+///
+/// The exact stock device tree and matching QSDK host select these routes.
+/// Physical activation and the IPQ5332 root QDI path still require live
+/// qualification. Linux IRQ numbers are resolved from platform resources.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NotificationRoute {
+    chip: Chip,
+}
+
+impl NotificationRoute {
+    /// Select the physical member's dedicated IPC route on Wave7.
+    #[must_use = "use the actual physical member"]
+    pub const fn new(chip: Chip) -> Self {
+        Self { chip }
+    }
+
+    /// Physical member associated with this route.
+    #[must_use = "bind the route to the original chip"]
+    pub const fn chip(self) -> Chip {
+        self.chip
+    }
+
+    /// Original device-tree GIC SPI (not a Linux IRQ number).
+    #[must_use = "resolve the named platform interrupt"]
+    pub const fn spi(self) -> u32 {
+        match self.chip {
+            Chip::Ipq5332 => 419,
+            Chip::Qcn6432 => 410,
+        }
+    }
+
+    /// Exact HTT setup word, not the ordinary MSI data or Linux IRQ.
+    #[must_use = "encode only the dedicated IPC notification selector"]
+    pub const fn setup_data(self) -> u32 {
+        match self.chip {
+            Chip::Ipq5332 => 451,
+            Chip::Qcn6432 => 7,
+        }
+    }
+
+    /// QCN6432's root PCIe1 MSI status W1C bit, absent on IPQ5332.
+    /// The caller must own the original platform mapping and verify the
+    /// status bit has cleared; do not clear unrelated MSI bits.
+    #[must_use = "clear only the dedicated IPC notification"]
+    pub const fn pcie_clear(self) -> Option<PcieClear> {
+        match self.chip {
+            Chip::Ipq5332 => None,
+            Chip::Qcn6432 => Some(PcieClear {
+                address: 0x1800_0884,
+                mask: 1 << 8,
+            }),
+        }
+    }
+}
+
+/// Host-side dedicated notification W1C register on the original root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PcieClear {
+    /// Physical address, not a radio-window offset.
+    pub address: u64,
+    /// Exact single bit written to the W1C register.
+    pub mask: u32,
+}
+
+impl PcieClear {
+    /// Check only the dedicated notification bit after its ordered clear.
+    #[must_use = "do not infer clearing unrelated interrupt sources"]
+    pub const fn cleared(self, status: u32) -> bool {
+        status & self.mask == 0
+    }
+}
+
 /// Recovery setup bound to the original firmware boot and mailbox region.
 ///
-/// MSI data must be resolved from the actual interrupt route, not a Linux
-/// IRQ number. QCN6432 shifts a 32-bit mask by data + 1 and indexes a
-/// register array with the same data. The bound is necessary but does not
-/// qualify that physical route. IPQ5332 does not consume this word.
+/// Use the physical Wave7 member's dedicated notification route. No
+/// arbitrary MSI data or spare descriptor may be substituted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Setup {
     boot: BootIdentity,
     region: DmaRegion,
-    msi_data: u32,
+    route: NotificationRoute,
 }
 
 impl Setup {
     /// Prepare a setup description for the original coherent allocation.
-    ///
     /// # Errors
-    /// The mailbox must be nonzero, word-aligned, and exactly 12 bytes.
-    /// The notification data must be representable by the QCN6432 mask.
-    pub const fn new(boot: BootIdentity, region: DmaRegion, msi_data: u32) -> Result<Self, Error> {
+    /// The mailbox must be nonzero, eight-byte aligned, and exactly 12 bytes.
+    pub const fn new(boot: BootIdentity, region: DmaRegion, chip: Chip) -> Result<Self, Error> {
         if region.address() == 0
-            || !region.address().is_multiple_of(4)
+            || !region.address().is_multiple_of(8)
             || region.bytes() != MAILBOX_WIRE_BYTES
         {
             return Err(Error::Geometry);
         }
-        if msi_data > 30 {
-            return Err(Error::MsiData);
-        }
         Ok(Self {
             boot,
             region,
-            msi_data,
+            route: NotificationRoute::new(chip),
         })
+    }
+
+    /// Dedicated route that must be owned before publication.
+    #[must_use = "retain the original IPC notification resource"]
+    pub const fn route(self) -> NotificationRoute {
+        self.route
     }
 
     /// Original coherent storage that must remain owned after setup.
@@ -90,7 +163,7 @@ impl Setup {
         let address = self.region.address().to_le_bytes();
         let mut bytes = [0; SETUP_BYTES];
         bytes[..4].copy_from_slice(&0x21_u32.to_le_bytes());
-        bytes[4..8].copy_from_slice(&self.msi_data.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.route.setup_data().to_le_bytes());
         bytes[8..12].copy_from_slice(&(MAILBOX_WIRE_BYTES).to_le_bytes());
         bytes[12..].copy_from_slice(&address);
         bytes
@@ -136,11 +209,23 @@ pub enum Stage {
     PostResetComplete = 4,
 }
 
+/// Firmware-initiated group recovery indication, distinct from a stage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Initiation {
+    /// UMAC hang recovery requested by the initiating member.
+    UmacHang = 8,
+    /// Mode-1 target recovery synchronized through UMAC recovery.
+    TargetRecovery = 16,
+}
+
 /// Interpretation of one sample; other notification bits are preserved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
     /// No request or acknowledgement remains visible.
     Idle,
+    /// An original firmware request to start a coordinated recovery.
+    Initiate(Initiation),
     /// Exactly one named firmware request is pending.
     Pending(Stage),
     /// Host acknowledgement remains visible and the request is clear.
@@ -184,6 +269,8 @@ impl Observation {
     pub const fn state(self) -> State {
         match (self.request, self.ack) {
             (0, 0) => State::Idle,
+            (8, 0) => State::Initiate(Initiation::UmacHang),
+            (16, 0) => State::Initiate(Initiation::TargetRecovery),
             (request, 0) => match stage(request) {
                 Some(stage) => State::Pending(stage),
                 None => State::Other,
