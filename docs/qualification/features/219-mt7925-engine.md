@@ -339,8 +339,9 @@ wireless_mac80211.o 1688 B (all below 2048 B).
 Module SHA256:
 b93de769fad6083ad982ca04907a693214cf04eacbfb17774c0f739e1c146aad.
 
-This corrects an observed native/stock sequencing discrepancy.
-Whether it resolves the empty-bank failure is not established.
+The strobe correction alone was incomplete; see the subsequent
+indexed selection-command correction below. Whether either resolves
+the empty-bank failure is not established.
 No sixth physical run: root-access preflight could not execute
 through the available execution interface. No hardware was leased
 or changed in this attempt. Rebuild the diagnostic using
@@ -351,3 +352,44 @@ host-only route test under an atomic Wyse/Asus lease. Compare
 coefficient selector transitions, busy response, and all indexed
 samples, then qualify actual corrected timestamps. Do not mark
 the issue complete on compilation alone.
+
+### Indexed selection-command bit 4 — corrected 2026-12-10
+
+The original selector helper e00ac346 has a second significant field.
+BFOZ a1,a1,5,16 inserts the low 12 index bits at bits 16:5;
+BFOZ a2,a2,0,4 is the special zero-MSB form inserting source bit zero
+at bit 4 (not a five-bit extract or a strobe operation); BFOZ
+a3,a3,1,3 inserts the three command bits at bits 3:1. ANDI -31
+preserves the live bit zero while clearing bits 4:1. Both coefficient
+callers pass a2=1,a3=2; the indexed candidate caller passes a2=1,a3=5.
+Thus the bus write low fields are 0x14/0x15 and 0x1a/0x1b respectively.
+The separate e00ac588 set/clear operations read the register anew.
+
+The Andes GCC XAndesperf implementation independently confirms the
+special BFOZ form (https://gcc.gnu.org/pipermail/gcc-patches/2025-August/692407.html).
+The local Ghidra public instruction definitions agree. Stock captures
+nxgow9, DeHZRl, cvYV6l (640 snapshots each) have only low fields
+1,4,5,11; bit 4 never appears in those sampled readbacks. Do not equate
+that observed readback with the original bus write. Whether bit 4
+self-clears or is write-only is not determined by the snapshots.
+
+An RV32 QEMU oracle executes the original standard instructions
+e00ac352..e00ac371 directly from e0000000.bin, replacing only the
+three BFOZ opcodes with equivalent documented RV32 operations and
+relocating MMIO to a local word. All 3296 cases (1568 coefficient
+fixture entries and 80 candidate indices, each with a retained low
+and high strobe) match corrected write words. Oracle source on Asus:
+timing-handoff/engine-ownership/indexed-selector-write.S;
+source SHA256 d1207e812ddc92da7258e84ffbac2facba947eaf30e51dfaba8524347550a734;
+output SHA256 d51585be33dc3cf77fa536c0992a3e240afa688da2266c1f4b0736c825508c15.
+The test model now distinguishes selection writes from sampled
+readback, and tests both initial strobe states. Its bit-4-cleared
+readback is a model of the observed stock behavior, not independent
+proof of the physical trigger mechanism.
+
+18 focused tests and strict affected Clippy passed on the pinned
+nightly-2026-12-03 with managed sccache. Physical requalification
+requires rebuilding the corrected diagnostic and capturing both bus
+writes and readback under the Wyse/Asus lease. At this checkpoint
+Wyse is leased to #360 for native association work; no new physical
+measurement has been attempted. #378 remains open.
