@@ -167,8 +167,9 @@ under a fresh Wave7 lease with original bindings and wired management,
 unload the observer immediately, preserve capture hashes and original
 configuration. Decode both original streams, qualify producer profile
 and terminal/deferred response semantics, and connect only qualified
-evidence to original shared peer/transport/airtime owners. Do not publish
-#259 until its physical baseline gate and actual live requirements pass.
+evidence to original shared peer/transport/airtime owners. The issue requires live target validation and trace replay, not a
+performance baseline gate. Native producer accounting and integration
+with the actual upper owner remain required before completion.
 
 ## Physical WBE producer capture (13:05 Warsaw)
 
@@ -248,3 +249,56 @@ packet and the original boot identity, not a borrowed DMA buffer.
 Malformed optional telemetry does not bypass HTC trailer credit
 processing or manufacture a completion/fault. The profile and
 peer occurrence are deliberately not inferred in the transport.
+
+## Controlled traffic capture (13:24 Warsaw)
+
+The exclusive combined Wave7/Wyse lease admitted a temporary Wyse
+association to the existing lab AP, using a clone of its existing
+profile. The initial DHCP attempt timed out and restored the station;
+the successful retry used duplicate-address detection and temporary
+192.168.76.240/24 with source-bound ICMP, preserving wired management.
+A redundant cache-backed preflight timed out; the prior passing
+exact-stock preflight matched the unchanged boot and artifact, and
+the capture harness freshly verified the stock ELF and live symbols.
+All 120 pings succeeded. Observer unload and original AP/binding
+restoration passed, temporary address/profile were removed, station
+was disconnected, and the combined lease was released.
+
+Receipt: traffic/capture/reports.bin, SHA256
+931c8d81ac819821d2d9617cf3663c9311754e3f79656516b2aa3baba949baec.
+146060 bytes, 587 reports (223 IPQ5332, 364 QCN6432).
+Zero observer losses, binding changes, raw framing errors, typed
+decode errors, outside suffixes, or foreign embedded common/ACK IDs.
+The replay audit also reported no completion with succeeded > tried.
+Together with the passive capture this is 921 original reports.
+
+Unlike passive traffic, both members emitted 50 standalone tag-9
+ACK/BA messages. IPQ5332 also emitted 45 messages with tag 19
+(24 bytes) and no tag 9; QCN6432 emitted 42 full messages without
+tag 9. One IPQ5332 message lacked tag 2. Thus neither presence of
+a completion nor any fixed TLV set is a valid lifetime seal.
+
+Cross-member candidate evidence (diagnostic only): in the passive
+capture all 118 standalone QCN tag-20 header IDs occurred among
+QCN common IDs. Its fourth LE32 payload word matched an IPQ common
+ID exactly in 98/118 records, or after masking with 0x3ffff in
+118/118. The traffic capture yielded 164/165 local header matches,
+98/165 exact opposite-member word matches and 116/165 masked
+matches. The mask is an observation, not a qualified wire contract:
+it loses information and does not establish peer/occurrence ownership.
+Tag 19 and 20 remain opaque, and no inferred terminal boundary,
+cross-member deduplication, or estimator credit is enabled.
+
+## Validation and remaining work
+
+Final focused validation: 24 tests across HTT, PPDU decoder,
+integration and capture example passed; the dedicated CE5/HTC
+credit-preservation ingress test also passed. Strict Clippy passed.
+The native AArch64 wireless_ath12k and ath12k_adapter_check objects
+compiled through managed sccache; native-ingress-arm64.log retained.
+Both full original capture files replayed using the explicit WBE
+profile. Raw captures and replay receipts remain in the scoped
+qualification directory, rather than copying whole captures into git.
+The original native upper owner still needs a qualified producer and
+terminal/deferred accounting policy; decoding and ingress routing
+alone are not a completed native implementation.
