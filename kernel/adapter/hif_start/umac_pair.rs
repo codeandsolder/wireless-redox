@@ -188,12 +188,16 @@ impl DatapathPause {
         stage: Stage,
     ) -> Result<[Arc<RadioOf<P>>; 2]> {
         let index = members.index(permit.setup())?;
-        if *members.gate != RuntimeRecovery::Paused
+        let gate = if self.resumed && stage == Stage::PostResetComplete {
+            RuntimeRecovery::Restored
+        } else {
+            RuntimeRecovery::Paused
+        };
+        if *members.gate != gate
             || permit.stage() != stage
             || permit.serial() != self.serial
             || self.setups[index] != permit.setup()
             || self.setups[1 - index] != permit.peer()
-            || self.resumed
         {
             return Err(EINVAL);
         }
@@ -255,6 +259,9 @@ impl DatapathPause {
         permit: &StagePermit,
     ) -> Result {
         let radios = self.check(members, permit, Stage::PostResetComplete)?;
+        if self.resumed {
+            return Ok(());
+        }
         if !self.joined.into_iter().all(core::convert::identity) || !self.pause.drained() {
             return Err(EBUSY);
         }
@@ -280,22 +287,177 @@ impl DatapathPause {
     }
 }
 
-/// The actual retained host-stage owner, not a notification handler.
+/// Result of an actual asynchronous physical owner operation.
+pub(crate) enum HostProgress<T> {
+    Complete(T),
+    AwaitEvent,
+    WakeAt(u64),
+}
+
+/// The retained physical and external producer owners, not a notification
+/// handler. The pair itself owns software exclusion, NAPI join, the shared
+/// ring-disable barrier and service readmission.
 ///
 /// # Safety
-/// Completion must establish the exact permit's operation on both original
-/// group resources as required by the firmware stage. False must retain
-/// partial progress and arrange a wake from the actual asynchronous
-/// owner. Never acknowledge or free a DMA owner here; terminal recovery
-/// is separate. The callback runs under the upper group runtime gate:
-/// no group runtime reentry or wait for a worker requiring that gate.
+/// Every completion must describe the exact permit's operation on the
+/// original member. Pending operations retain partial progress and arrange
+/// the actual notification or absolute monotonic wake. No allocation may
+/// be freed on the strength of a same-boot stage. Callbacks run under the
+/// group runtime gate; no reentry or synchronous wait for that gate.
 pub(crate) unsafe trait HostStages<P: htc::Protocol> {
-    fn advance(&mut self, permit: &StagePermit, members: &mut Members<'_, P>) -> Result<bool>;
+    /// Stop/join external producers and reconcile host-owned staged work.
+    /// Both local NAPI services are already joined; producer admission is
+    /// closed but leases may still need returning by this operation.
+    fn pre_reset(
+        &mut self,
+        permit: &StagePermit,
+        members: &Members<'_, P>,
+    ) -> Result<HostProgress<()>>;
+
+    /// Disable every original host-managed ring on this member. Completion
+    /// returns the maximum of their hardware-qualified earliest restore
+    /// times. Do not clear descriptor owners or reinitialize any ring yet.
+    fn disable(
+        &mut self,
+        permit: &StagePermit,
+        members: &Members<'_, P>,
+    ) -> Result<HostProgress<u64>>;
+
+    /// Reconcile packet/link/REO owners, then restore the original physical
+    /// rings, using the pair's maximum settle time (never a local time).
+    fn restore(
+        &mut self,
+        permit: &StagePermit,
+        members: &Members<'_, P>,
+        group_ready_ns: u64,
+    ) -> Result<HostProgress<()>>;
+
+    /// Finish restoring the external host services. Both members' rings
+    /// have been restored; ordinary runtime and packet admission remain
+    /// closed until both operations finish.
+    fn complete(
+        &mut self,
+        permit: &StagePermit,
+        members: &Members<'_, P>,
+    ) -> Result<HostProgress<()>>;
+}
+
+#[derive(Default)]
+struct HostState {
+    pause: Option<KBox<DatapathPause>>,
+    pre: [bool; 2],
+    disabled: [Option<u64>; 2],
+    restored: [bool; 2],
+    complete: [bool; 2],
+}
+
+impl HostState {
+    fn record<T>(progress: HostProgress<T>, wake: &mut Option<u64>) -> Result<Option<T>> {
+        let next = match progress {
+            HostProgress::Complete(value) => {
+                // A previously visited peer can now cross the barrier.
+                let now = now_ns()?;
+                *wake = Some(wake.map_or(now, |old| old.min(now)));
+                return Ok(Some(value));
+            }
+            HostProgress::AwaitEvent => return Ok(None),
+            HostProgress::WakeAt(next) => next,
+        };
+        *wake = Some(wake.map_or(next, |old| old.min(next)));
+        Ok(None)
+    }
+
+    #[inline(never)]
+    fn advance<P: htc::Protocol>(
+        &mut self,
+        host: &mut dyn HostStages<P>,
+        permit: &StagePermit,
+        members: &mut Members<'_, P>,
+        wake: &mut Option<u64>,
+    ) -> Result<bool> {
+        let index = members.index(permit.setup())?;
+        members.stage(permit)?;
+        let stage = permit.stage();
+        if stage == Stage::PreReset && self.pause.is_none() {
+            self.pause = Some(members.pause_datapath(permit)?);
+        }
+        let pause = self.pause.as_mut().ok_or(EINVAL)?;
+        pause.check(members, permit, stage)?;
+        match stage {
+            Stage::PreReset => {
+                // Join local callbacks before handing staged work back to
+                // the external owners. A returned lease wakes this worker.
+                pause.join(members, permit)?;
+                if !self.pre[index] {
+                    self.pre[index] =
+                        Self::record(host.pre_reset(permit, members)?, wake)?.is_some();
+                }
+                Ok(self.pre == [true; 2] && pause.join(members, permit)?)
+            }
+            Stage::PostResetStart => {
+                if self.pre != [true; 2] || !pause.joined(members, permit)? {
+                    return Err(EBUSY);
+                }
+                if self.disabled[index].is_none() {
+                    self.disabled[index] = Self::record(host.disable(permit, members)?, wake)?;
+                }
+                let [Some(a), Some(b)] = self.disabled else {
+                    return Ok(false);
+                };
+                let group_ready_ns = a.max(b);
+                if group_ready_ns >= permit.deadline_ns() {
+                    return Err(ETIMEDOUT);
+                }
+                if now_ns()? < group_ready_ns {
+                    *wake = Some(wake.map_or(group_ready_ns, |old| old.min(group_ready_ns)));
+                    return Ok(false);
+                }
+                if !self.restored[index] {
+                    self.restored[index] =
+                        Self::record(host.restore(permit, members, group_ready_ns)?, wake)?
+                            .is_some();
+                }
+                Ok(self.restored[index])
+            }
+            Stage::PostResetComplete => {
+                if self.restored != [true; 2] {
+                    return Err(EBUSY);
+                }
+                if !self.complete[index] {
+                    self.complete[index] =
+                        Self::record(host.complete(permit, members)?, wake)?.is_some();
+                }
+                if self.complete != [true; 2] {
+                    return Ok(false);
+                }
+                // SAFETY: both original physical and external owner
+                // completions, plus both original NAPI joins, are held.
+                unsafe { pause.resume(members, permit)? };
+                Ok(true)
+            }
+        }
+    }
+
+    fn recovered(&mut self) -> Result {
+        if self.complete != [true; 2] || !self.pause.as_ref().is_some_and(|p| p.resumed) {
+            return Err(EINVAL);
+        }
+        *self = Self::default();
+        Ok(())
+    }
+
+    fn invalidate(&mut self) {
+        if let Some(pause) = self.pause.as_mut() {
+            pause.pause.close();
+        }
+    }
 }
 
 struct Ops<'a, P: htc::Protocol> {
     members: Members<'a, P>,
     host: &'a mut dyn HostStages<P>,
+    state: &'a mut HostState,
+    host_wake: Option<u64>,
 }
 
 impl<P: htc::Protocol> PairOps for Ops<'_, P> {
@@ -349,7 +511,9 @@ impl<P: htc::Protocol> PairOps for Ops<'_, P> {
         self.members.stage(permit)?;
         // Host joins may sleep. Do not retain either powered or HIF
         // mutex across them; physical substeps borrow powered() explicitly.
-        Ok(self.host.advance(permit, &mut self.members)?)
+        Ok(self
+            .state
+            .advance(self.host, permit, &mut self.members, &mut self.host_wake)?)
     }
 
     fn acknowledge(&mut self, ack: Acknowledgement) -> core::result::Result<(), OperationError> {
@@ -392,6 +556,7 @@ pub(crate) struct Owner<P: htc::Protocol> {
     group: Group,
     wake: Arc<dyn Kick>,
     phase: Phase,
+    host_state: HostState,
     budget_ns: NonZeroU64,
     resample_ns: NonZeroU64,
     last_ns: Option<u64>,
@@ -452,6 +617,7 @@ impl<P: htc::Protocol> Owner<P> {
             group: group.clone(),
             wake,
             phase: Phase::Private,
+            host_state: HostState::default(),
             budget_ns,
             resample_ns,
             last_ns: None,
@@ -527,6 +693,7 @@ impl<P: htc::Protocol> Owner<P> {
     /// still owns callback synchronization and fenced allocation release.
     pub(crate) fn invalidate(&mut self) {
         self.phase = Phase::Faulted;
+        self.host_state.invalidate();
     }
 
     /// Advance the exact original members from the group worker. Pending
@@ -605,21 +772,25 @@ impl<P: htc::Protocol> Owner<P> {
                         gate,
                     },
                     host,
+                    state: &mut self.host_state,
+                    host_wake: None,
                 };
                 let event = pair.advance(&mut ops).map_err(Failure::Protocol)?;
+                let host_wake = ops.host_wake;
                 if event == PairProgress::Recovered {
+                    self.host_state.recovered()?;
                     gate.complete().map_err(|_| Failure::State)?;
                 }
                 let deadline = pair.deadline_ns();
                 let now = now_ns()?;
                 let next_ns = if event == PairProgress::Pending {
-                    if pair.needs_observation_retry() {
-                        deadline.map(|deadline| {
-                            deadline.min(now.saturating_add(self.resample_ns.get()))
-                        })
-                    } else {
-                        deadline
-                    }
+                    let observation = pair
+                        .needs_observation_retry()
+                        .then(|| now.saturating_add(self.resample_ns.get()));
+                    [deadline, observation, host_wake]
+                        .into_iter()
+                        .flatten()
+                        .min()
                 } else {
                     // Advance after transitions without relying on a
                     // fresh interrupt that may already have arrived.
