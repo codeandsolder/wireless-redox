@@ -669,6 +669,10 @@ impl Startup {
         Ok(())
     }
 
+    pub(crate) fn supports_service(&self, service: u16) -> bool {
+        self.phase() == wmi_startup::Phase::Complete && self.discovery.services().contains(service)
+    }
+
     pub(crate) fn selected_phy(&self) -> Option<u32> {
         self.radio.map(Radio::phy)
     }

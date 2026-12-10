@@ -58,6 +58,19 @@ impl<B: AsRef<[u8]>> File<B> {
         }
     }
 
+    const fn download_kind(&self) -> DownloadKind {
+        match self {
+            Self::Board { board_id, kind, .. } => DownloadKind::Board {
+                board_id: *board_id,
+                kind: *kind,
+            },
+            Self::Eeprom { board_id } => DownloadKind::Eeprom {
+                board_id: *board_id,
+            },
+            Self::Ini(_) => DownloadKind::Ini,
+        }
+    }
+
     fn length(&self) -> Result<u32, Error> {
         let length = match self {
             Self::Board { bytes, .. } | Self::Ini(bytes) => {
@@ -70,6 +83,25 @@ impl<B: AsRef<[u8]>> File<B> {
         }
         Ok(length)
     }
+}
+
+/// Wire-level identity of the original immutable download source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DownloadKind {
+    /// Host board, calibration or regulatory data.
+    Board {
+        /// Accepted target board identifier.
+        board_id: i32,
+        /// Original protocol discriminator.
+        kind: BoardKind,
+    },
+    /// Firmware-side EEPROM calibration request.
+    Eeprom {
+        /// Accepted target board identifier.
+        board_id: i32,
+    },
+    /// Pre-memory INI transfer.
+    Ini,
 }
 
 /// File transfer validation or command lifecycle failure.
@@ -110,6 +142,61 @@ pub enum Status {
     Complete,
     /// Transfer cannot safely continue after a command failure.
     Faulted,
+}
+
+/// A terminal correlated response for the original immutable transfer.
+///
+/// A prepared, stale, malformed or uncertain response cannot produce this
+/// receipt. An explicit rejection retains only the preceding successfully
+/// acknowledged progress.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Receipt {
+    ticket: Ticket,
+    result: FirmwareResult,
+    kind: DownloadKind,
+    total: u32,
+    bytes: u32,
+    segments: u32,
+}
+
+impl Receipt {
+    /// Original terminal request, including its service incarnation.
+    #[must_use = "retain the original terminal transaction"]
+    pub const fn ticket(self) -> Ticket {
+        self.ticket
+    }
+
+    /// The firmware's correlated terminal result.
+    #[must_use = "distinguish explicit rejection from acknowledged completion"]
+    pub const fn result(self) -> FirmwareResult {
+        self.result
+    }
+
+    /// Original protocol source and target identity, not a guessed
+    /// classification from the shared `BOARD_DOWNLOAD` message ID.
+    #[must_use = "retain the original download kind"]
+    pub const fn kind(self) -> DownloadKind {
+        self.kind
+    }
+
+    /// Total wire extent of the original request.
+    #[must_use = "distinguish the attempted extent from acknowledged progress"]
+    pub const fn total_bytes(self) -> u32 {
+        self.total
+    }
+
+    /// Acknowledged wire extent. For EEPROM this is the protocol's nominal
+    /// request extent, not host-provided calibration bytes.
+    #[must_use = "retain only successfully acknowledged extent"]
+    pub const fn acknowledged_bytes(self) -> u32 {
+        self.bytes
+    }
+
+    /// Number of successfully acknowledged segments.
+    #[must_use = "retain the original acknowledged segment count"]
+    pub const fn acknowledged_segments(self) -> u32 {
+        self.segments
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -176,6 +263,7 @@ pub struct Transfer<B> {
     index: u32,
     pending: Option<Ticket>,
     status: Status,
+    receipt: Option<Receipt>,
 }
 
 impl<B: AsRef<[u8]>> Transfer<B> {
@@ -192,7 +280,21 @@ impl<B: AsRef<[u8]>> Transfer<B> {
             index: 0,
             pending: None,
             status: Status::Active,
+            receipt: None,
         })
+    }
+
+    /// Return the original allocation to the boot owner after it has
+    /// classified the terminal correlated response.
+    pub(crate) fn into_terminal(self) -> Option<(File<B>, Receipt)> {
+        self.receipt.map(|receipt| (self.file, receipt))
+    }
+
+    /// Only a complete or explicitly rejected correlated response seals a
+    /// terminal receipt. Faulted and uncertain transfers have no receipt.
+    #[must_use = "do not infer acknowledgment from a fault"]
+    pub const fn receipt(&self) -> Option<Receipt> {
+        self.receipt
     }
 
     /// Current lifecycle state of the transfer.
@@ -343,14 +445,27 @@ impl<B: AsRef<[u8]>> Transfer<B> {
         }
         let result = result?;
         self.pending = None;
-        if result.result != 0 {
+        if result.result == 0 {
+            self.offset += self.chunk_len();
+            self.index += 1;
+            if self.offset == self.length {
+                self.status = Status::Complete;
+            }
+        } else {
             self.status = Status::Faulted;
-            return Err(Error::Rejected(result));
         }
-        self.offset += self.chunk_len();
-        self.index += 1;
-        if self.offset == self.length {
-            self.status = Status::Complete;
+        if self.status != Status::Active {
+            self.receipt = Some(Receipt {
+                ticket,
+                result,
+                kind: self.file.download_kind(),
+                total: self.length,
+                bytes: self.offset,
+                segments: self.index,
+            });
+        }
+        if result.result != 0 {
+            return Err(Error::Rejected(result));
         }
         Ok(())
     }
