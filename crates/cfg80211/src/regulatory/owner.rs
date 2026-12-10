@@ -269,14 +269,29 @@ pub struct Grant {
 
 impl Grant {
     /// Whether this live grant is an expiry-only extension of the original
-    /// configuration. Hardware constraints, operation, identity and tuning
-    /// must remain identical. This comparison alone is not live admission.
+    /// configuration. Hardware constraints, operation identity and tuning
+    /// must remain identical. A client may extend only its original
+    /// network observation expiry. This comparison alone is not admission.
     #[must_use = "do not reuse hardware configuration across changed RF authority"]
     pub fn extends(&self, original: &Self) -> bool {
+        let operation = match (self.request.operation, original.request.operation) {
+            (Operation::Client(current), Operation::Client(previous)) => {
+                current.identity == previous.identity
+                    && current.evidence.expires_ms >= previous.evidence.expires_ms
+                    && current.evidence
+                        == NetworkEvidence {
+                            expires_ms: current.evidence.expires_ms,
+                            ..previous.evidence
+                        }
+            }
+            (current, previous) => current == previous,
+        };
         self.ticket == original.ticket
             && self.context == original.context
+            && operation
             && self.request
                 == Request {
+                    operation: self.request.operation,
                     expires_ms: self.request.expires_ms,
                     ..original.request
                 }
@@ -623,6 +638,43 @@ impl<P: PolicyProvider> Owner<'_, P> {
             return Err(Error::Busy);
         }
         Ok(())
+    }
+
+    /// Earliest expiry of the exact complete client waveform set.
+    ///
+    /// `None` means that at least one original producer or its network
+    /// authorization has ceased to be admissible. It remains owned until
+    /// physical drain. No packet traffic is needed to detect expiry.
+    /// # Errors
+    /// Time rollback, foreign, stale or incomplete set.
+    pub fn client_set_deadline(
+        &mut self,
+        network: NetworkGrant,
+        grants: &[Option<Grant>],
+        now: u64,
+    ) -> Result<Option<u64>, Error> {
+        self.advance(now)?;
+        self.check_client_set(network, grants)?;
+        let mut expiry = network.evidence.expires_ms;
+        if !self
+            .networks
+            .get(network.identity.index)
+            .is_some_and(|slot| slot.0 == Some(network))
+            || expiry <= now
+        {
+            return Ok(None);
+        }
+        for grant in grants.iter().flatten() {
+            let record = self.record(grant.ticket)?;
+            if record.grant != *grant {
+                return Err(Error::Stale);
+            }
+            if !self.admissible(record, now) {
+                return Ok(None);
+            }
+            expiry = expiry.min(record.grant.admission.expires_ms);
+        }
+        Ok(Some(expiry))
     }
 
     /// Renew the complete original live client waveform set from fresh,

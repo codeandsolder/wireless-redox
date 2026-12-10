@@ -136,6 +136,7 @@ pub(crate) struct ManagementPacket(KBox<ManagementData>);
 struct ManagementData {
     original: Original,
     capture: ManagementCapture,
+    seen_ms: u64,
 }
 
 impl ManagementPacket {
@@ -144,12 +145,17 @@ impl ManagementPacket {
         frame: rx_normalize::Frame<'_, '_, CpuPacket>,
         capture: ManagementCapture,
     ) -> Result<Self> {
+        let seen_ms = super::mt7925::monotonic_ms();
         let slots = Ranges::allocate(frame.owner_count())?;
         let storage = KBox::new_uninit(GFP_KERNEL)?;
         let original = frame
             .detach(slots)
             .map_err(|_| Error::from_errno(-(kernel::bindings::EPROTO as i32)))?;
-        Ok(Self(storage.write(ManagementData { original, capture })))
+        Ok(Self(storage.write(ManagementData {
+            original,
+            capture,
+            seen_ms,
+        })))
     }
 
     pub(crate) fn capture(&self) -> ManagementCapture {
@@ -196,6 +202,10 @@ pub(crate) struct PreparedManagementPacket {
 }
 
 impl PreparedManagementPacket {
+    pub(crate) fn seen_ms(&self) -> u64 {
+        self.packet.0.seen_ms
+    }
+
     pub(crate) fn capture(&self) -> ManagementCapture {
         self.packet.capture()
     }

@@ -11,7 +11,10 @@ use wireless_ieee80211::{
     element::{ElementId, Elements},
 };
 
-use super::{ChannelDef, Error, Limits, NetworkEvidence, PowerClass, Width};
+use super::{
+    ChannelDef, Error, Grant, Limits, NetworkEvidence, NetworkGrant, Owner, PolicyProvider,
+    PowerClass, Width,
+};
 
 const fn singleton<'a>(slot: &mut Option<&'a [u8]>, bytes: &'a [u8]) -> Result<(), Error> {
     if slot.replace(bytes).is_some() {
@@ -471,12 +474,55 @@ impl<'a> NetworkAdvertisement<'a> {
         if Some(advertisement.metadata.frequency_khz) != primary.frequency_khz() {
             return Err(Error::Evidence);
         }
-        let op = Operation::parse(advertisement.ies)?;
+        Self::from_fields(
+            advertisement.bssid,
+            primary,
+            advertisement.metadata.seen_ms,
+            advertisement.ies,
+        )
+    }
+
+    /// Parse an original admitted, directly transmitted associated beacon.
+    ///
+    /// The caller has already joined the actual native RX route and PMF
+    /// policy. Retain the receive timestamp, never the deferred work time.
+    /// # Errors
+    /// Wrong management subtype, foreign BSSID or malformed advertisement.
+    #[inline(never)]
+    pub fn from_beacon(
+        frame: &wireless_mac80211::pmf::Admitted<'a>,
+        primary: Channel,
+        seen_ms: u64,
+    ) -> Result<Self, Error> {
+        use wireless_ieee80211::management::Kind;
+        let addresses = frame.header.addresses;
+        if frame.header.kind(frame.body).ok() != Some(Kind::Beacon)
+            || addresses.receiver != [255; 6]
+            || addresses.bssid != Some(addresses.transmitter)
+        {
+            return Err(Error::Evidence);
+        }
+        Self::from_fields(
+            addresses.transmitter,
+            primary,
+            seen_ms,
+            frame.body.get(12..).ok_or(Error::Evidence)?,
+        )
+    }
+
+    #[inline(never)]
+    fn from_fields(
+        bssid: [u8; 6],
+        primary: Channel,
+        seen_ms: u64,
+        ies: &'a [u8],
+    ) -> Result<Self, Error> {
+        let op = Operation::parse(ies)?;
         let (channel, class) = operation(primary, &op)?;
         Ok(Self {
-            bssid: advertisement.bssid,
-            seen_ms: advertisement.metadata.seen_ms,
-            ies: advertisement.ies,
+            bssid,
+            seen_ms,
+            ies,
             channel,
             class,
             op,
@@ -525,5 +571,94 @@ impl<'a> NetworkAdvertisement<'a> {
             limits,
             expires_ms,
         })
+    }
+}
+
+/// Original associated-beacon observation, with its native arrival time.
+#[derive(Debug)]
+pub struct Beacon<'a, 'frame> {
+    /// Actual PMF-admitted frame, already joined to the original connection.
+    pub frame: &'a wireless_mac80211::pmf::Admitted<'frame>,
+    /// Actual receive channel from the native descriptor.
+    pub primary: Channel,
+    /// Host monotonic receive timestamp, captured before deferred delivery.
+    pub seen_ms: u64,
+}
+
+/// Freshness of one original client set and its independent installation cap.
+/// This is not a second RF grant owner; the shared authority owns all expiry.
+#[derive(Debug)]
+pub struct ClientLifetime {
+    installation_expiry: u64,
+    last_observed_ms: u64,
+}
+
+impl ClientLifetime {
+    /// Retain the original observed time before applying the board cap.
+    /// # Errors
+    /// Invalid original BSS evidence expiry.
+    pub fn new(
+        evidence: NetworkEvidence,
+        installation_expiry: u64,
+    ) -> Result<(Self, NetworkEvidence), Error> {
+        let last_observed_ms = evidence
+            .expires_ms
+            .checked_sub(bss::MAX_AGE_MS)
+            .ok_or(Error::Evidence)?;
+        Ok((
+            Self {
+                installation_expiry,
+                last_observed_ms,
+            },
+            NetworkEvidence {
+                expires_ms: evidence.expires_ms.min(installation_expiry),
+                ..evidence
+            },
+        ))
+    }
+
+    /// Requalify the complete original client set from its actual beacon.
+    ///
+    /// Older deferred observations cannot renew or revoke the set. Changed
+    /// channel, power or class requires retirement, not an expiry-only
+    /// update. A caller must close the original producers on any error.
+    /// Successful renewal keeps every physical configuration identical.
+    /// # Errors
+    /// Invalid observation, changed constraints or lost authorization.
+    #[inline(never)]
+    pub fn renew<R: PolicyProvider>(
+        &mut self,
+        owner: &mut Owner<'_, R>,
+        network: &mut NetworkGrant,
+        grants: &mut [Option<Grant>],
+        beacon: Beacon<'_, '_>,
+        now: u64,
+    ) -> Result<(), Error> {
+        if beacon.seen_ms < self.last_observed_ms {
+            return Ok(());
+        }
+        let original = network.evidence();
+        let ap = NetworkAdvertisement::from_beacon(beacon.frame, beacon.primary, beacon.seen_ms)?;
+        let fresh = ap.evidence(original.channel, now)?;
+        let evidence = NetworkEvidence {
+            expires_ms: fresh.expires_ms.min(self.installation_expiry),
+            ..fresh
+        };
+        if evidence
+            != (NetworkEvidence {
+                expires_ms: evidence.expires_ms,
+                ..original
+            })
+        {
+            return Err(Error::Evidence);
+        }
+        if owner.client_set_deadline(*network, grants, now)?.is_none() {
+            return Err(Error::Stale);
+        }
+        if evidence.expires_ms > original.expires_ms {
+            owner.renew_client_set(network, grants, evidence, evidence.expires_ms, now)?;
+        }
+        self.last_observed_ms = beacon.seen_ms;
+        Ok(())
     }
 }
