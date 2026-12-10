@@ -1213,3 +1213,55 @@ image at b422395b are not repinned. Evidence in worker build:
 fair-pass-tests.log, fair-pass-clippy.log, group-memory-tests.log,
 group-memory-clippy.log, group-memory-actual-dtb.log,
 arm64-fair-pass-final.log, arm64-fair-pass-final-stack.log.
+
+## 2026-12-10 — production OF identity and original MSI inventory
+
+Recovered predecessor 678b801fa7d3ba5c846132287ce66631ecc7bbc6
+from its expired claim into wr-wave7-compose-20261210-1540. The
+production module exports the exact probe OF_IDS table at its module
+entry, not in the reusable platform adapter (ac8e0763). Actual ARM64
+production object contains both qcom,ipq5332-wifi and qcom,qcn6432-wifi
+and a 600-byte modpost device table. Coldboot object contains no
+OF alias table. This is object qualification, not a loaded module.
+
+The complete original QCN6432 MSI allocation now lives in one
+heap-owned Domain alongside its retained device reference. The
+reference is acquired only after successful kernel MSI allocation;
+a validation failure releases that exact allocation. The armed
+owner still cannot release until the matching GroupDrained proof.
+Its hybrid_vectors() borrows all 32 actual tuples in descriptor-index
+order; direct IPQ5332 has no MSI descriptors. Successful allocation
+logs exact boot, descriptor index, Linux IRQ, doorbell address and
+MSI data, once per tuple. This does not assign a reserved vector
+or equate any of these distinct identifiers. No recovery notification
+or HTT UMAC mailbox is activated by this change.
+
+Combined #354 63e8063e with the recovered #355 composition. The single
+observer-export conflict retained all actual exports. 153 focused
+host tests passed (CE owner, firmware boot, platform group,
+QMI diagnostic, TQM prefetch, UMAC recovery, WLFW); strict Clippy
+passed. Three additional platform IRQ tests passed (156 total).
+The initial MSI retention layout introduced 3008/2064-byte HIF
+interrupts/prepare frames. Moving reporting outside arm and boxing
+the complete domain together corrected both. Final worker source
+fcd94c2f33cb8525d4fe52c640b9a691b5a69203, combined source
+860e1ad85a95a6ca543230d2b3a5d859e222c4dc. Full target composite
+linked with the composition-check entry; strict stack gate:
+2935 measured frames, max 2048 B. HIF interrupts 1504 B,
+HIF prepare 2048 B, hybrid allocation 1568 B, reporting 208 B.
+All 328 other undefined symbols resolve against original
+Module.symvers; __this_module awaits the actual module entry.
+No legacy wireless or wide arithmetic imports. Object SHA256:
+module.o fda8096e4f5699178e10559ca4a714e60bda350a3abdd8403575f16e507413ee
+composite d1d194a8632f1a00c24e78ee5dbe627f3c21ccf785c98e7a19d2650e4c5b43ee.
+
+Evidence in worker build: production-alias-final.log,
+coldboot-alias-final.log, combined-host-tests.log,
+combined-host-clippy.log, platform-irq-tests.log,
+combined-msi-final-arm64.log, combined-msi-final-stack.log,
+combined-msi-final-undefined.txt, combined-msi-final-unresolved.txt,
+combined-msi-final-aliases.txt, combined-msi-final-object.sha256.
+#354 notification routing and independent aggregate/fabric exclusion
+remain physical gates; no production .ko, physical bind, or
+retirement authority was claimed. No hardware leased and the
+active #404 coldboot image remains at its existing source pin.
