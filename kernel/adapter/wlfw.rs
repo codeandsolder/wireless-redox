@@ -110,6 +110,7 @@ struct Engine<C: Control> {
     files: Files,
     epoch: Instant<Monotonic>,
     lane: Option<Lane<File>>,
+    reported_phase: Option<Phase>,
     backlog: Backlog<Retained>,
     output: KVVec<u8>,
 }
@@ -121,6 +122,11 @@ impl<C: Control> Engine<C> {
         }
         self.group.connect(identity).map_err(Failure::Group)?;
         self.lane = Some(Lane::new(identity, self.files.policy()));
+        pr_info!(
+            "Wave7 WLFW connected: origin={:?} elapsed_ms={}\n",
+            identity,
+            elapsed_ms(self.epoch)
+        );
         Ok(())
     }
 
@@ -227,6 +233,16 @@ impl<C: Control> Engine<C> {
         let Some(lane) = &mut self.lane else {
             return Ok(false);
         };
+        let phase = lane.boot().phase();
+        if self.reported_phase != Some(phase) {
+            self.reported_phase = Some(phase);
+            pr_info!(
+                "Wave7 WLFW phase: origin={:?} phase={:?} elapsed_ms={}\n",
+                lane.boot().identity(),
+                phase,
+                now
+            );
+        }
         lane.check_deadline(now)?;
         if let Some(front) = self.backlog.front() {
             let (origin, datagram) = front.datagram();
@@ -722,6 +738,7 @@ impl<C: Control> Registration<C> {
                 files,
                 epoch,
                 lane: None,
+                reported_phase: None,
                 backlog: Backlog::new(),
                 output,
             },
@@ -783,6 +800,12 @@ impl<C: Control> Registration<C> {
             return Err(error);
         }
         state.socket = Some(socket);
+        pr_info!(
+            "Wave7 WLFW lookup: boot={:?} instance={:?} elapsed_ms={}\n",
+            self.worker.boot,
+            instance,
+            self.worker.now()
+        );
         Ok(())
     }
 

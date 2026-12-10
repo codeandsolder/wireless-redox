@@ -631,7 +631,10 @@ impl<B: Platform, P: htc::Protocol> DeviceState<B, P> {
     }
 
     fn boot_firmware(&mut self) -> Result {
-        self.firmware.start().map_err(power_error)
+        pr_info!("Wave7 remoteproc boot: boot={:?}\n", self.boot());
+        self.firmware.start().map_err(power_error)?;
+        pr_info!("Wave7 remoteproc running: boot={:?}\n", self.boot());
+        Ok(())
     }
 
     fn cancel_unbooted(&mut self) -> Result {
