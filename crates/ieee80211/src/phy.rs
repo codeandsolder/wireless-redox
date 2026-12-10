@@ -198,7 +198,7 @@ pub struct Symbols {
 }
 
 impl Symbols {
-    /// Exact nominal data bits per OFDM symbol (not rounded firmware N_DBPS).
+    /// Exact nominal data bits per OFDM symbol (not rounded firmware `N_DBPS`).
     #[must_use = "use exact data symbol capacity"]
     pub const fn bits(self) -> Ratio {
         self.bits
@@ -376,7 +376,7 @@ impl Rate {
                     Bandwidth::M40 => 108,
                     Bandwidth::M80 => 234,
                     Bandwidth::M160 | Bandwidth::M80Plus80 => 468,
-                    _ => return Err(Error::Invalid),
+                    Bandwidth::M320 => return Err(Error::Invalid),
                 };
                 if (bandwidth == Bandwidth::M20 && mcs == 9 && !nss.is_multiple_of(3))
                     || (bandwidth == Bandwidth::M80 && mcs == 6 && matches!(nss, 3 | 7))
@@ -418,6 +418,7 @@ impl Rate {
                         && matches!(
                             allocation,
                             Allocation::Full(Bandwidth::M80 | Bandwidth::M160 | Bandwidth::M320)
+                                | Allocation::Ru(Ru::R996 | Ru::Two996 | Ru::Four996)
                         ))
                 {
                     return Err(Error::Invalid);
@@ -429,6 +430,71 @@ impl Rate {
                 symbols(tones, mcs, nss, false, long_ns(gi))
             }
         }
+    }
+
+    /// HE/EHT effective coded bits in one short pre-FEC segment.
+    ///
+    /// Unlike dividing the full symbol by four, this accounts for the
+    /// standard RU/MRU short-tone table, including DCM and DUP. Actual
+    /// padding-bit and common-user signaling constraints are separate.
+    ///
+    /// # Errors
+    /// Invalid rate or unsupported (legacy) format.
+    pub fn short_coded_bits(self) -> Result<u32, Error> {
+        let _ = self.symbols()?;
+        let (mcs, nss, tones, dcm) = match self {
+            Self::He {
+                mcs,
+                nss,
+                allocation,
+                dcm,
+                ..
+            } => (mcs, nss, allocation.tones(false)?, dcm),
+            Self::Eht {
+                mcs,
+                nss,
+                allocation,
+                ..
+            } => (mcs, nss, allocation.tones(true)?, mcs == 15),
+            _ => return Err(Error::Unsupported),
+        };
+        let short = if mcs == 14 {
+            match tones {
+                980 => 60,
+                1960 => 120,
+                3920 => 246,
+                _ => return Err(Error::Invalid),
+            }
+        } else {
+            // DCM columns already account for duplicate subcarriers.
+            match (tones, dcm) {
+                (24, false) | (48, true) => 6,
+                (24, true) => 2,
+                (48, false) | (102, true) => 12,
+                (72, false) => 18,
+                (72, true) => 8,
+                (102, false) => 24,
+                (126, false) | (234, true) => 30,
+                (126, true) => 14,
+                (234, false) | (468, true) => 60,
+                (468, false) | (980, true) => 120,
+                (702, false) | (1448, true) => 180,
+                (702, true) => 90,
+                (980, false) => 240,
+                (1448, false) => 360,
+                (1682, false) => 420,
+                (1682, true) => 210,
+                (1960, false) | (3920, true) => 492,
+                (1960, true) => 246,
+                (2428, false) => 612,
+                (2940, false) => 732,
+                (2940, true) => 366,
+                (3408, false) => 852,
+                (3920, false) => 984,
+                _ => return Err(Error::Invalid),
+            }
+        };
+        Ok(short * modulation(mcs).0 * u32::from(nss))
     }
 
     /// Exact nominal rate in kbps (not goodput).

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! PPDU time composition and exact aggregate byte accounting.
-use super::{Allocation, Bandwidth, Cck, Error, Guard, Rate};
+use super::{Allocation, Bandwidth, Cck, Error, Guard, LdpcPlan, Rate};
 
 /// DSSS/CCK PHY header form.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -20,6 +20,8 @@ pub enum Format {
     Legacy,
     /// HT mixed format.
     HtMixed,
+    /// HT greenfield format.
+    HtGreenfield,
     /// VHT single or multi-user format (same field timing).
     Vht,
     /// HE single-user.
@@ -85,8 +87,15 @@ impl LtfMode {
 pub enum Ltf {
     /// Legacy formats without additional training.
     None,
-    /// HT/VHT 4 us training symbols.
+    /// VHT 4 us training symbols.
     Legacy(u8),
+    /// HT data and extension training fields.
+    Ht {
+        /// Number of data LTFs (1, 2 or 4).
+        data: u8,
+        /// Number of separately qualified extension LTFs (0, 1, 2 or 4).
+        extension: u8,
+    },
     /// HE/EHT training symbols.
     Modern {
         /// Number of training symbols.
@@ -142,20 +151,21 @@ pub struct Preamble {
 }
 
 impl Preamble {
-    fn fields(self, rate: Rate) -> Result<(u32, u32, u32), Error> {
-        let nss = streams(rate);
-        let (base, modern, trigger) = match (rate, self.format) {
+    fn base(self, rate: Rate) -> Result<(u32, bool, bool), Error> {
+        Ok(match (rate, self.format) {
             (Rate::Cck(Cck::M1), Format::Cck(CckPreamble::Short)) => return Err(Error::Invalid),
             (Rate::Cck(_), Format::Cck(p)) => (
                 if p == CckPreamble::Long {
-                    192000
+                    192_000
                 } else {
                     96000
                 },
                 false,
                 false,
             ),
-            (Rate::Ofdm(_), Format::Legacy) => (20000, false, false),
+            (Rate::Ofdm(_), Format::Legacy) | (Rate::Ht { .. }, Format::HtGreenfield) => {
+                (20000, false, false)
+            }
             (Rate::Ht { .. }, Format::HtMixed) => (32000, false, false),
             (Rate::Vht { .. }, Format::Vht) => (36000, false, false),
             (
@@ -177,7 +187,7 @@ impl Preamble {
             (Rate::He { .. }, Format::HeMu(sig)) if sig != 0 => {
                 (36000 + u32::from(sig) * 4000, true, false)
             }
-            (Rate::He { .. }, Format::HeTb) => (40000, true, true),
+
             (
                 Rate::Eht {
                     mcs, allocation, ..
@@ -189,23 +199,43 @@ impl Preamble {
             {
                 (36000 + u32::from(sig) * 4000, true, false)
             }
-            (
+            (Rate::He { .. }, Format::HeTb)
+            | (
                 Rate::Eht {
                     mcs: 0..=13 | 15, ..
                 },
                 Format::EhtTb,
             ) => (40000, true, true),
             _ => return Err(Error::Invalid),
+        })
+    }
+
+    fn fields(self, rate: Rate, stbc: bool) -> Result<(u32, u32, u32), Error> {
+        let nss = streams(rate);
+        // HT permits a partially space-time-coded set; the actual extension
+        // stream count is qualified by the caller. VHT/HE double the NSS.
+        let min_sts = if stbc {
+            if matches!(rate, Rate::Ht { .. }) {
+                nss + 1
+            } else {
+                nss * 2
+            }
+        } else {
+            nss
         };
+        let (base, modern, trigger) = self.base(rate)?;
         let (training, midambles) = match (self.ltf, rate) {
             (Ltf::None, Rate::Cck(_) | Rate::Ofdm(_)) => (0, 0),
-            (Ltf::Legacy(count), Rate::Ht { .. })
-                if (nss..=4).contains(&count) && matches!(count, 1 | 2 | 4) =>
+            (Ltf::Ht { data, extension }, Rate::Ht { .. })
+                if (min_sts..=4).contains(&data)
+                    && matches!(data, 1 | 2 | 4)
+                    && matches!(extension, 0 | 1 | 2 | 4)
+                    && min_sts + if extension == 4 { 3 } else { extension } <= 4 =>
             {
-                (u32::from(count) * 4000, 0)
+                ((u32::from(data) + u32::from(extension)) * 4000, 0)
             }
             (Ltf::Legacy(count), Rate::Vht { .. })
-                if (nss..=8).contains(&count) && matches!(count, 1 | 2 | 4 | 6 | 8) =>
+                if (min_sts..=8).contains(&count) && matches!(count, 1 | 2 | 4 | 6 | 8) =>
             {
                 (u32::from(count) * 4000, 0)
             }
@@ -217,7 +247,7 @@ impl Preamble {
                 },
                 Rate::He { gi, .. } | Rate::Eht { gi, .. },
             ) if modern
-                && (nss..=8).contains(&count)
+                && (min_sts..=8).contains(&count)
                 && matches!(count, 1 | 2 | 4 | 6 | 8)
                 && mode.guard() == gi =>
             {
@@ -293,7 +323,8 @@ pub struct DataField {
     /// STBC uses two-symbol groups.
     pub stbc: bool,
     /// Actual final symbol count when supplied by the qualified PHY encoder.
-    /// Without it, only non-HT/HT/VHT BCC lengths can be derived.
+    /// Without it, non-HT/HT/VHT lengths can be derived. Modern formats
+    /// require the qualified final symbol count (see pre-FEC boundaries).
     pub qualified_symbols: Option<u32>,
 }
 
@@ -301,9 +332,8 @@ fn min_symbols(rate: Rate, bytes: u32, field: DataField) -> Result<u64, Error> {
     let symbols = rate.symbols()?;
     let nss = streams(rate);
     let tails = match field.coding {
-        Coding::Uncoded => return Err(Error::Invalid),
         Coding::Ldpc if !matches!(rate, Rate::Ofdm(_)) => 0,
-        Coding::Ldpc => return Err(Error::Invalid),
+        Coding::Uncoded | Coding::Ldpc => return Err(Error::Invalid),
         Coding::Bcc(n) => {
             if n == 0
                 || (matches!(rate, Rate::Ht { .. }) && n > 2)
@@ -317,21 +347,23 @@ fn min_symbols(rate: Rate, bytes: u32, field: DataField) -> Result<u64, Error> {
                 }
                 | Rate::Eht {
                     mcs, allocation, ..
-                } => {
-                    if n != 1
-                        || (mcs > 9 && !(matches!(rate, Rate::Eht { .. }) && mcs == 15))
-                        || nss > 4
-                        || allocation.tones(matches!(rate, Rate::Eht { .. }))? > 234
-                    {
-                        return Err(Error::Invalid);
-                    }
+                } if n != 1
+                    || (mcs > 9 && !(matches!(rate, Rate::Eht { .. }) && mcs == 15))
+                    || nss > 4
+                    || allocation.tones(matches!(rate, Rate::Eht { .. }))? > 234 =>
+                {
+                    return Err(Error::Invalid);
                 }
                 _ => (),
             }
             u32::from(n) * 6
         }
     };
-    if field.stbc && (matches!(rate, Rate::Ofdm(_) | Rate::Eht { .. }) || nss > 4) {
+    if field.stbc
+        && (matches!(rate, Rate::Ofdm(_) | Rate::Eht { .. })
+            || nss > 4
+            || (matches!(rate, Rate::Ht { .. }) && nss == 4))
+    {
         return Err(Error::Invalid);
     }
     let bits = bytes
@@ -376,6 +408,44 @@ impl Rate {
         u32::try_from(min_symbols(self, bytes, field)?).map_err(|_| Error::Length)
     }
 
+    /// Compute the HT/VHT LDPC allocation from the PSDU length.
+    ///
+    /// The initial information budget is SERVICE plus PSDU bits. The
+    /// codeword geometry stays fixed if the extra-symbol test fires.
+    ///
+    /// # Errors
+    /// Unsupported family, invalid rate/STBC or overflowing bit budget.
+    pub fn ldpc(self, bytes: u32, stbc: bool) -> Result<(u32, LdpcPlan), Error> {
+        if !matches!(self, Self::Ht { .. } | Self::Vht { .. }) {
+            return Err(Error::Unsupported);
+        }
+        let symbols = self.symbols()?;
+        let info = bytes
+            .checked_mul(8)
+            .and_then(|b| b.checked_add(16))
+            .ok_or(Error::Length)?;
+        let field = DataField {
+            coding: Coding::Ldpc,
+            stbc,
+            qualified_symbols: None,
+        };
+        let initial = self.minimum_symbols(bytes, field)?;
+        let available = initial
+            .checked_mul(symbols.coded_bits())
+            .ok_or(Error::Length)?;
+        let plan = LdpcPlan::new(info, available, symbols.code_rate())?;
+        if plan.needs_extra() {
+            let count = initial
+                .checked_add(if stbc { 2 } else { 1 })
+                .ok_or(Error::Length)?;
+            let available = count
+                .checked_mul(symbols.coded_bits())
+                .ok_or(Error::Length)?;
+            return Ok((count, plan.extend(available)?));
+        }
+        Ok((initial, plan))
+    }
+
     /// Calculate the complete PPDU duration from a PSDU length (including
     /// FCS, delimiters and actual aggregate padding) and qualified timing.
     /// This does not include medium contention, retries or ACK airtime.
@@ -391,7 +461,7 @@ impl Rate {
         if bytes == 0 {
             return Err(Error::Length);
         }
-        let (preamble_ns, midamble_ns, extension_ns) = preamble.fields(self)?;
+        let (preamble_ns, midamble_ns, extension_ns) = preamble.fields(self, field.stbc)?;
         let (symbols, data_ns) = if let Self::Cck(cck) = self {
             if field.coding != Coding::Uncoded || field.stbc || field.qualified_symbols.is_some() {
                 return Err(Error::Invalid);
@@ -408,12 +478,29 @@ impl Rate {
             if matches!(self, Self::Ht { .. }) && bytes > 65535 {
                 return Err(Error::Length);
             }
-            let minimum = self.minimum_symbols(bytes, field)?;
+            let minimum = if field.coding == Coding::Ldpc
+                && matches!(self, Self::Ht { .. } | Self::Vht { .. })
+            {
+                self.ldpc(bytes, field.stbc)?.0
+            } else {
+                self.minimum_symbols(bytes, field)?
+            };
             let symbols = match field.qualified_symbols {
-                Some(n) if n >= minimum && (!field.stbc || n.is_multiple_of(2)) => n,
+                Some(n)
+                    if n >= minimum
+                        && (!field.stbc || n.is_multiple_of(2))
+                        && (!matches!(self, Self::Ofdm(_)) || n == minimum) =>
+                {
+                    n
+                }
                 Some(_) => return Err(Error::Invalid),
                 None if matches!(field.coding, Coding::Bcc(_))
                     && !matches!(self, Self::He { .. } | Self::Eht { .. }) =>
+                {
+                    minimum
+                }
+                None if field.coding == Coding::Ldpc
+                    && matches!(self, Self::Ht { .. } | Self::Vht { .. }) =>
                 {
                     minimum
                 }
