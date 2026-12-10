@@ -358,3 +358,5 @@ legacy responses cannot satisfy unified transactions. Exact source,
 patch, ABI, stack, module digest and hosted logs retained in the
 receipt directory above. This compile-only bridge qualification does
 not substitute for actual station callback and associated RF testing.
+
+Final combined hosted regression: 13 shared + 41 MT7925 = 54 passed.
