@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use super::{
+    Backend, HTC_PIPE, PIPE, beacon_owner, check, initialize, mapped_association_peer,
+    publish_vdev_start, publish_vdev_up, regulatory_fixture, vdev_create, vdev_packet,
+    vdev_response, vdev_runtime_with_ul, with_peer_registry, wmi_fixture,
+};
+use core::num::{NonZeroU8, NonZeroU16, NonZeroU64};
+use wireless_ath12k::{
+    ce_owner::{self, IoError, OwnerSlot},
+    htc::Endpoint,
+    peer::{self, Registry, Resolved},
+    transport::{self, Transport, VifTarget},
+    ul_ofdma::{
+        self, Admission, Error, Phase, RateCodes, Request, Route, Su, Ticket, Trigger, User,
+    },
+    wmi::MessageId,
+    wmi_assoc::Association,
+    wmi_vdev::Kind,
+};
+use wireless_ieee80211::phy::{Bandwidth, Ru};
+use wireless_mac80211::{
+    telemetry::{Clock, Scope, Stamp},
+    tx_mode::{BasicRu, Channel, Identity, Part, Placement},
+    tx_scheduler::Ac,
+};
+
+const ONE: NonZeroU64 = NonZeroU64::MIN;
+const CLOCK: Clock = Clock {
+    domain: ONE,
+    hz: ONE.saturating_add(999_999_999),
+};
+const PARTS: [Part; 1] = [Part {
+    size: BasicRu::R242,
+    ordinal: 0,
+}];
+const SU: Su = Su {
+    count: NonZeroU8::MIN,
+    length: NonZeroU16::MIN.saturating_add(1022),
+    mcs: 9,
+    nss_code: 2,
+    target_rssi: -65,
+};
+
+const fn stamp(ticks: u64) -> Stamp {
+    Stamp {
+        clock: CLOCK,
+        ticks,
+    }
+}
+
+fn runtime(
+    peers: &mut Registry<'_>,
+    manual_ul: bool,
+) -> Result<(Transport, Endpoint, VifTarget, Resolved), String> {
+    let (mut transport, endpoint) = vdev_runtime_with_ul(manual_ul)?;
+    let vif = check(transport.allocate_vdev())?;
+    let credits = transport.available(endpoint);
+    let create = check(transport.prepare_vdev(vdev_create(vif), Some(peers)))?;
+    check(transport.published(create.into_reservation(), Some(peers)))?;
+    publish_vdev_start(&mut transport, vif, endpoint)?;
+    beacon_owner::publish_fixture(&mut transport, vif)?;
+    publish_vdev_up(&mut transport, vif)?;
+    let returned = credits - transport.available(endpoint);
+    regulatory_fixture::credits(&mut transport, endpoint, returned)?;
+    let link = mapped_association_peer(&mut transport, peers, vif)?;
+    let returned = credits - transport.available(endpoint);
+    regulatory_fixture::credits(&mut transport, endpoint, returned)?;
+    associate(&mut transport, endpoint, peers, vif, link, true)?;
+    check(peers.activate(link))?;
+    let resolved = check(peers.live_link(link))?;
+    Ok((transport, endpoint, vif, resolved))
+}
+
+fn associate(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    peers: &mut Registry<'_>,
+    vif: VifTarget,
+    link: peer::LinkId,
+    new_assoc: bool,
+) -> Result<(), String> {
+    let parameters = Association {
+        nss: 2,
+        new_assoc,
+        ..Association::default()
+    };
+    let frame = check(transport.prepare_peer(
+        peers,
+        peer::Command::Associate {
+            link,
+            parameters: &parameters,
+        },
+        &mut [0; wireless_ath12k::wmi_assoc::MAX_BYTES],
+    ))?;
+    let reservation = frame.into_reservation();
+    let credits = reservation.credits();
+    check(transport.published(reservation, Some(peers)))?;
+    let event = vdev_response(
+        endpoint,
+        MessageId::PEER_ASSOCIATED,
+        434,
+        &[vif.vdev, 2, 0x0100],
+    )?;
+    check(transport.receive(PIPE.boot, 2, &event, Some(peers)))?;
+    regulatory_fixture::credits(transport, endpoint, credits)?;
+    Ok(())
+}
+
+const fn user(peer: Resolved) -> User<'static> {
+    User {
+        peer,
+        scope: Scope {
+            device: ONE,
+            radio: ONE,
+            interface: Some(ONE),
+            link: Some(ONE),
+            peer: Some(ONE),
+        },
+        placement: Placement::Ru {
+            shape: Ru::R242,
+            parts: &PARTS,
+        },
+        admission: Admission::Qualified,
+        rates: RateCodes {
+            mcs: 1 << 9,
+            nss: 1 << 2,
+        },
+    }
+}
+
+const fn request<'a>(vif: VifTarget, users: &'a [User<'a>], generation: NonZeroU64) -> Request<'a> {
+    Request {
+        route: Route {
+            vif,
+            identity: Identity {
+                device: ONE,
+                radio: ONE,
+                interface: ONE,
+                channel: ONE,
+                chains: ONE,
+                geometry: ONE,
+                policy: ONE,
+            },
+            channel: Channel {
+                width: Bandwidth::M80,
+                primary: 0,
+                punctured: 0,
+            },
+        },
+        generation,
+        role: Kind::Ap,
+        admission: Admission::Qualified,
+        ac: Ac::Voice,
+        trigger: Trigger::Su(SU),
+        users,
+        timeout_ns: ONE.saturating_add(99),
+    }
+}
+
+fn feedback(endpoint: Endpoint, vif: VifTarget) -> Result<Vec<u8>, String> {
+    let mut payload = Vec::new();
+    for word in [
+        0x4d001_u32,
+        0x048e_0018,
+        vif.vdev,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0x0013_0008,
+        2,
+        0x0100,
+    ] {
+        payload.extend_from_slice(&word.to_le_bytes());
+    }
+    wmi_fixture::htc_event(endpoint, &payload)
+}
+
+fn rx(endpoint: Endpoint, vif: VifTarget) -> Result<Vec<u8>, String> {
+    let mut payload = Vec::new();
+    for word in [
+        0x4d002_u32,
+        0x0496_0010,
+        vif.vdev,
+        (-57_i32).cast_unsigned(),
+        0,
+        2,
+        0x0012_0030,
+        0x0495_002c,
+        2,
+        0x0100,
+        1 | (9 << 1) | (2 << 6),
+        (-56_i32).cast_unsigned(),
+        (-59_i32).cast_unsigned(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ] {
+        payload.extend_from_slice(&word.to_le_bytes());
+    }
+    wmi_fixture::htc_event(endpoint, &payload)
+}
+
+fn observe(
+    transport: &mut Transport,
+    peers: &mut Registry<'_>,
+    ticket: Ticket,
+    time: u64,
+    packet: &[u8],
+) -> Result<ul_ofdma::Event, transport::Error> {
+    let received = transport.receive(PIPE.boot, 2, packet, Some(peers))?;
+    transport.observe_ul_ofdma(ticket, stamp(time), received, peers)
+}
+
+#[test]
+fn manual_ul_requires_advertised_service_and_exact_geometry() -> Result<(), String> {
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint, vif, peer) = runtime(peers, false)?;
+        let users = [user(peer)];
+        let req = request(vif, &users, ONE);
+        let credits = transport.available(endpoint);
+        assert_eq!(
+            transport.prepare_ul_ofdma(req, peers).err(),
+            Some(transport::Error::UlOfdma(Error::Unsupported))
+        );
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Retired);
+        assert_eq!(transport.available(endpoint), credits);
+        Ok(())
+    })?;
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint, vif, peer) = runtime(peers, true)?;
+        let users = [user(peer)];
+        let req = request(vif, &users, ONE);
+        let mut wrong = req;
+        wrong.route.channel.primary = 1;
+        let credits = transport.available(endpoint);
+        assert_eq!(
+            transport.prepare_ul_ofdma(wrong, peers).err(),
+            Some(transport::Error::UlOfdma(Error::Geometry))
+        );
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Retired);
+        assert_eq!(transport.available(endpoint), credits);
+        let frame = check(transport.prepare_ul_ofdma(req, peers))?;
+        let ticket = frame.ticket();
+        assert_eq!(ticket.generation(), ONE);
+        assert_eq!(ticket.route(), req.route);
+        assert_eq!(&frame.bytes()[8..12], &0x4d001_u32.to_le_bytes());
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Armed);
+        assert!(transport.ul_ofdma_ticket().is_none());
+        let error = transport
+            .published(frame.into_reservation(), Some(peers))
+            .err()
+            .ok_or("generic publication")?;
+        assert_eq!(error.reason, transport::Error::InvalidReservation);
+        check(transport.cancel(error.reservation, Some(peers)))?;
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Retired);
+        assert_eq!(transport.available(endpoint), credits);
+        assert_eq!(
+            transport.prepare_ul_ofdma(req, peers).err(),
+            Some(transport::Error::UlOfdma(Error::Identity))
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn manual_ul_ce_doorbell_joins_current_authorization_and_original_events() -> Result<(), String> {
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint, vif, peer) = runtime(peers, true)?;
+        let users = [user(peer)];
+        let req = request(vif, &users, ONE);
+        let frame = check(transport.prepare_ul_ofdma(req, peers))?;
+        let ticket = frame.ticket();
+        let mut pending = vdev_packet(frame, 99)?;
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut ring = check(ce_owner::Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend.clone(),
+            &mut slots,
+        ))))?;
+        let mut samples = 0;
+        let mut clock = || {
+            samples += 1;
+            stamp(100)
+        };
+        let report = feedback(endpoint, vif)?;
+        assert_eq!(
+            observe(&mut transport, peers, ticket, 99, &report),
+            Err(transport::Error::UlOfdma(Error::Identity))
+        );
+        assert_eq!(
+            ring.submit_htc(
+                HTC_PIPE,
+                &mut transport,
+                core::slice::from_mut(&mut pending),
+                Some(peers)
+            ),
+            Err(IoError::Owner(ce_owner::Error::Transport(
+                transport::Error::InvalidReservation
+            )))
+        );
+        let blocked = Request {
+            admission: Admission::Blocked,
+            ..req
+        };
+        assert_eq!(
+            ring.submit_ul_ofdma(
+                HTC_PIPE,
+                &mut transport,
+                &mut pending,
+                peers,
+                blocked,
+                &mut clock
+            ),
+            Err(IoError::Owner(ce_owner::Error::Transport(
+                transport::Error::UlOfdma(Error::Admission)
+            )))
+        );
+        backend.fail(true);
+        assert_eq!(
+            ring.submit_ul_ofdma(
+                HTC_PIPE,
+                &mut transport,
+                &mut pending,
+                peers,
+                req,
+                &mut clock
+            ),
+            Err(IoError::Io("write"))
+        );
+        assert!(pending.is_some());
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Armed);
+        assert!(transport.ul_ofdma_ticket().is_none());
+        assert_eq!(samples, 0);
+        backend.fail(false);
+        let mut clock = || {
+            samples += 1;
+            stamp(100)
+        };
+        assert_eq!(
+            check(ring.submit_ul_ofdma(
+                HTC_PIPE,
+                &mut transport,
+                &mut pending,
+                peers,
+                req,
+                &mut clock
+            ))?,
+            1
+        );
+        assert_eq!(samples, 1);
+        assert!(pending.is_none());
+        assert_eq!(transport.ul_ofdma_ticket(), Some(ticket));
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Active);
+        backend.remote(4);
+        check(ring.refresh(HTC_PIPE))?;
+        assert_eq!(
+            check(ring.complete(HTC_PIPE))?
+                .ok_or("command owner")?
+                .into_owner(),
+            99
+        );
+        regulatory_fixture::credits(&mut transport, endpoint, 1)?;
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Active);
+        let event = check(observe(&mut transport, peers, ticket, 110, &report))?;
+        assert!(
+            matches!(event, ul_ofdma::Event::Feedback(observation) if observation.latency_ns == 10)
+        );
+        assert_eq!(transport.ul_ofdma_phase(), Phase::FeedbackEnded);
+        let next = Request {
+            generation: ONE.saturating_add(1),
+            ..req
+        };
+        assert_eq!(
+            transport.prepare_ul_ofdma(next, peers).err(),
+            Some(transport::Error::UlOfdma(Error::Phase))
+        );
+        let rx_report = rx(endpoint, vif)?;
+        let event = check(observe(&mut transport, peers, ticket, 111, &rx_report))?;
+        assert!(matches!(event, ul_ofdma::Event::Rx(observation) if observation.latency_ns == 11));
+        assert!(check(transport.expire_ul_ofdma(ticket, stamp(201)))?);
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Drain);
+        // Model the original producer fence, not descriptor completion.
+        check(transport.retire_ul_ofdma_fenced(ticket))?;
+        let frame = check(transport.prepare_ul_ofdma(next, peers))?;
+        let newer = frame.ticket();
+        assert_ne!(newer, ticket);
+        let mut pending = vdev_packet(frame, 100)?;
+        assert_eq!(
+            check(ring.submit_ul_ofdma(
+                HTC_PIPE,
+                &mut transport,
+                &mut pending,
+                peers,
+                next,
+                &mut || stamp(300)
+            ))?,
+            1
+        );
+        assert_eq!(
+            observe(&mut transport, peers, ticket, 301, &rx_report),
+            Err(transport::Error::UlOfdma(Error::Identity))
+        );
+        assert!(
+            matches!(check(observe(&mut transport, peers, newer, 301, &rx_report))?,
+            ul_ofdma::Event::Rx(observation) if observation.latency_ns == 1)
+        );
+        check(transport.drain_ul_ofdma(newer))?;
+        check(transport.retire_ul_ofdma_fenced(newer))?;
+        backend.remote(8);
+        check(ring.refresh(HTC_PIPE))?;
+        assert_eq!(
+            check(ring.complete(HTC_PIPE))?
+                .ok_or("second command owner")?
+                .into_owner(),
+            100
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn manual_ul_pending_publication_rejects_reassociation_and_regulatory_revocation()
+-> Result<(), String> {
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint, vif, peer) = runtime(peers, true)?;
+        let users = [user(peer)];
+        let req = request(vif, &users, ONE);
+        let frame = check(transport.prepare_ul_ofdma(req, peers))?;
+        let mut pending = vdev_packet(frame, 1)?;
+        associate(&mut transport, endpoint, peers, vif, peer.link, false)?;
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut ring = check(ce_owner::Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend,
+            &mut slots,
+        ))))?;
+        assert_eq!(
+            ring.submit_ul_ofdma(
+                HTC_PIPE,
+                &mut transport,
+                &mut pending,
+                peers,
+                req,
+                &mut || stamp(10)
+            ),
+            Err(IoError::Owner(ce_owner::Error::Transport(
+                transport::Error::UlOfdma(Error::Identity)
+            )))
+        );
+        check(transport.cancel(pending.take().ok_or("pending")?.reservation, Some(peers)))?;
+        let next = Request {
+            generation: ONE.saturating_add(1),
+            ..req
+        };
+        let frame = check(transport.prepare_ul_ofdma(next, peers))?;
+        let mut pending = vdev_packet(frame, 2)?;
+        check(transport.revoke_regulatory(None))?;
+        assert!(
+            ring.submit_ul_ofdma(
+                HTC_PIPE,
+                &mut transport,
+                &mut pending,
+                peers,
+                next,
+                &mut || stamp(20)
+            )
+            .is_err()
+        );
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Armed);
+        check(transport.cancel(pending.take().ok_or("pending")?.reservation, Some(peers)))?;
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Retired);
+        Ok(())
+    })
+}

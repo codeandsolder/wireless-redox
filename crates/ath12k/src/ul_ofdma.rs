@@ -516,6 +516,27 @@ impl Rx {
     }
 }
 
+/// Original retained command identity. Only the transaction mints it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ticket {
+    route: Route,
+    generation: NonZeroU64,
+}
+
+impl Ticket {
+    /// Original AP route.
+    #[must_use]
+    pub const fn route(self) -> Route {
+        self.route
+    }
+
+    /// Nonreused command incarnation.
+    #[must_use]
+    pub const fn generation(self) -> NonZeroU64 {
+        self.generation
+    }
+}
+
 /// Original command lifecycle; terminal feedback is not an ingress fence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
@@ -564,6 +585,15 @@ pub struct Observation<T> {
     pub latency_ns: u64,
     /// Reported event.
     pub event: T,
+}
+
+/// Independently correlated observations from the original firmware command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event {
+    /// Trigger transmission progress, not successful reception.
+    Feedback(Observation<Feedback>),
+    /// Original RX user information, not authenticated delivery.
+    Rx(Observation<Rx>),
 }
 
 /// One exclusive original command.
@@ -649,6 +679,18 @@ impl Transaction {
         if self.phase != Phase::Reserved {
             return Err(Error::Phase);
         }
+        self.revalidate(request, services, registry)?;
+        self.phase = Phase::Armed;
+        let prepared = self.header()?;
+        Ok(&prepared.bytes[..prepared.len])
+    }
+
+    fn revalidate(
+        &self,
+        request: Request<'_>,
+        services: &Services,
+        registry: &Registry<'_>,
+    ) -> Result<(), Error> {
         let mut same = true;
         let prepared = request.validate(services, registry, |index, member| {
             same &= self.members[index] == Some(member);
@@ -656,9 +698,48 @@ impl Transaction {
         if !same || prepared != *self.header()? {
             return Err(Error::Identity);
         }
-        self.phase = Phase::Armed;
-        let prepared = self.header()?;
-        Ok(&prepared.bytes[..prepared.len])
+        Ok(())
+    }
+
+    /// Exact command currently retained by the original owner.
+    #[must_use]
+    pub fn ticket(&self) -> Option<Ticket> {
+        self.prepared.as_ref().map(|prepared| Ticket {
+            route: prepared.route,
+            generation: prepared.generation,
+        })
+    }
+
+    pub(crate) fn check_armed(&self, generation: NonZeroU64) -> Result<(), Error> {
+        if self.phase != Phase::Armed {
+            return Err(Error::Phase);
+        }
+        if self.header()?.generation != generation {
+            return Err(Error::Identity);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn revalidate_armed(
+        &self,
+        generation: NonZeroU64,
+        request: Request<'_>,
+        services: &Services,
+        registry: &Registry<'_>,
+    ) -> Result<(), Error> {
+        self.check_armed(generation)?;
+        self.revalidate(request, services, registry)
+    }
+
+    // Only the serialized original CE owner may call these after validation.
+    pub(crate) const fn commit_sent(&mut self, stamp: Stamp) {
+        self.phase = Phase::Active;
+        self.published = Some(stamp);
+        self.last = Some(stamp);
+    }
+
+    pub(crate) const fn commit_not_sent(&mut self) {
+        self.phase = Phase::Retired;
     }
 
     /// Record actual transport publication; uncertain submission requires draining.
@@ -668,14 +749,10 @@ impl Transaction {
         if self.phase != Phase::Armed {
             return Err(Error::Phase);
         }
-        self.phase = match outcome {
-            Publication::Sent => Phase::Active,
-            Publication::NotSent => Phase::Retired,
-            Publication::Unknown => Phase::Drain,
-        };
-        if outcome == Publication::Sent {
-            self.published = Some(stamp);
-            self.last = Some(stamp);
+        match outcome {
+            Publication::Sent => self.commit_sent(stamp),
+            Publication::NotSent => self.commit_not_sent(),
+            Publication::Unknown => self.phase = Phase::Drain,
         }
         Ok(())
     }
