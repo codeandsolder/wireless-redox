@@ -23,6 +23,8 @@ use wireless_mac80211::{
     twt::{Authority as TwtAuthority, Completion as TwtCompletion, Slot as TwtSlot},
 };
 
+mod peer_link_priority;
+
 /// Identity supplied by the owning device lifecycle. Each device identifier
 /// must be unique among live devices; generations must never be reused
 /// while tokens from an older generation still exist.
@@ -63,6 +65,8 @@ pub enum Error {
     Vdev(vdev::Error),
     /// Peer lifecycle validation failed.
     Peer(peer::Error),
+    /// Per-peer link policy admission or publication failed.
+    PeerLinkPriority(crate::peer_link_priority::Error),
     /// Spatial-reuse publication or authorization was rejected.
     SpatialReuse(sr_control::Error),
     /// The operation requires the shared group peer registry.
@@ -568,6 +572,7 @@ pub(crate) struct Publication {
     capture_invalidated: bool,
     twt_radio: Option<ControlTicket>,
     twt_dialog: Option<TwtCommit>,
+    peer_priority: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -585,6 +590,7 @@ enum Purpose {
         management_drain: bool,
     },
     Peer(peer::Ticket),
+    PeerLinkPriority(ControlTicket),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
     SpatialReuse {
@@ -955,6 +961,8 @@ pub struct Transport {
     dfs_offload: Option<ControlTicket>,
     twt_radio: TwtRadioPhase,
     twt_prepared: Option<TwtPrepared>,
+    peer_priority: Option<peer_link_priority::Pending>,
+    peer_priority_armed: Option<ControlTicket>,
     twt_armed: Option<ControlTicket>,
     twt_published: Option<twt_owner::Published>,
     twt_epoch: Option<NonZeroU64>,
@@ -1014,6 +1022,8 @@ impl TransportSlot {
             dfs_offload: None,
             twt_radio: TwtRadioPhase::Inactive,
             twt_prepared: None,
+            peer_priority: None,
+            peer_priority_armed: None,
             twt_armed: None,
             twt_published: None,
             twt_epoch: None,
@@ -2917,6 +2927,10 @@ impl Transport {
             }
         }
         match reservation.purpose {
+            Purpose::PeerLinkPriority(ticket) => {
+                self.validate_peer_priority(ticket, peers, publish)?;
+                Ok(None)
+            }
             Purpose::TwtDialog(ticket) => {
                 let pending = self
                     .twt_prepared
@@ -3320,6 +3334,7 @@ impl Transport {
                 | Purpose::Peer(_)
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
+                | Purpose::PeerLinkPriority(_)
                 | Purpose::SpatialReuse { .. },
             ) => Ok(None),
             _ => Err(Error::ControlState),
@@ -3418,6 +3433,7 @@ impl Transport {
                 | Purpose::Peer(_)
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
+                | Purpose::PeerLinkPriority(_)
                 | Purpose::SpatialReuse { .. },
             ) => Ok(None),
             _ => Err(Error::ControlState),
@@ -3481,6 +3497,7 @@ impl Transport {
             | Purpose::Peer(_)
             | Purpose::TwtRadio(_)
             | Purpose::TwtDialog(_)
+            | Purpose::PeerLinkPriority(_)
             | Purpose::SpatialReuse { .. } => None,
         };
         let state = self.state_mut(reservation.header.endpoint);
@@ -3508,6 +3525,9 @@ impl Transport {
             {
                 self.invalidate_capture();
             }
+        }
+        if matches!(reservation.purpose, Purpose::PeerLinkPriority(_)) {
+            self.peer_priority = None;
         }
         if matches!(reservation.purpose, Purpose::TwtDialog(_)) {
             self.twt_prepared = None;
@@ -3575,6 +3595,13 @@ impl Transport {
     ) -> Result<(), Error> {
         if self.boot != boot || reservation.boot != boot {
             return Err(Error::WrongBoot);
+        }
+        if let Some(ticket) = self.peer_priority_armed {
+            if reservation.purpose != Purpose::PeerLinkPriority(ticket) || publication.peer_priority
+            {
+                return Err(Error::InvalidReservation);
+            }
+            publication.peer_priority = true;
         }
         let command = self.check_publication(reservation)?;
         if command.is_some() && publication.command.is_some() {
@@ -3644,6 +3671,9 @@ impl Transport {
             state.reserved -= credits;
         }
         self.vdevs.commit_publications(publication.vdevs);
+        if publication.peer_priority {
+            self.peer_priority = None;
+        }
         if let Some(dialog) = publication.twt_dialog {
             self.twt_prepared = None;
             let entry = &mut self.twt_used[usize::from(dialog.handle)];
@@ -3680,7 +3710,10 @@ impl Transport {
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
         if reservation.management_identity().is_some()
-            || matches!(reservation.purpose, Purpose::TwtDialog(_))
+            || matches!(
+                reservation.purpose,
+                Purpose::TwtDialog(_) | Purpose::PeerLinkPriority(_)
+            )
         {
             return Err(RetirementError {
                 reason: Error::InvalidReservation,

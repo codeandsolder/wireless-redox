@@ -4,14 +4,21 @@
 //! The peer registry and shared TTLM authority retain ownership. This
 //! fixed-topology projection does not migrate packets or certify a route.
 
-use crate::peer::{self, LinkId, Registry, Resolved};
+use crate::{
+    peer::{self, LinkId, Registry, Resolved},
+    vdev::TxConfig,
+    wmi_vdev::Kind,
+};
+use core::num::NonZeroU64;
 use wireless_mac80211::{
-    link_reconfiguration::Id,
+    link_reconfiguration::{self, Id, LinkState, Mld},
     tid_link::{self, Authority, Direction, Eligibility, Revision, TIDS, TimeWindow},
 };
 
 /// Qualified peer mapping/link-control WMI command, not the equal-ID event.
 pub const COMMAND: u32 = 0x48005;
+/// Advertised TID-to-link mapping support (not optional link control).
+pub const MAPPING_SERVICE: u16 = 379;
 /// Actual target tuple-processing limit, despite five wire positions.
 pub const MAX_LINKS: usize = 4;
 /// Maximum complete command including the WMI header.
@@ -28,6 +35,10 @@ pub enum Error {
     Policy,
     /// Static programming cannot replace a scheduled timed map.
     Timed,
+    /// Firmware programming cannot replace an outstanding negotiation.
+    Negotiating,
+    /// Requested operation lacks the necessary firmware capability.
+    Unsupported,
     /// Output or negotiated command limit is too small.
     Length,
     /// Existing peer registry rejected the live lookup.
@@ -70,6 +81,39 @@ pub enum Maps {
     StaticCurrent,
 }
 
+/// Whether to write the optional link-control record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Control {
+    /// Preserve existing firmware tuple and preferred-link policy.
+    Keep,
+    /// Explicitly replace both optional controls, including disable.
+    Configure {
+        /// Nonempty tuple in IEEE link-number space; None disables it.
+        tuple: Option<u16>,
+        /// Preferred-link timeouts in firmware AC order; None disables it.
+        preferred_timeout_ms: Option<[u16; 4]>,
+    },
+}
+
+impl Control {
+    const fn tuple(self) -> Option<u16> {
+        match self {
+            Self::Configure { tuple, .. } => tuple,
+            Self::Keep => None,
+        }
+    }
+
+    const fn timeouts(self) -> Option<[u16; 4]> {
+        match self {
+            Self::Configure {
+                preferred_timeout_ms,
+                ..
+            } => preferred_timeout_ms,
+            Self::Keep => None,
+        }
+    }
+}
+
 /// Complete fixed-topology scheduling request, not a publication permit.
 #[derive(Clone, Copy, Debug)]
 pub struct Request<'a> {
@@ -79,20 +123,30 @@ pub struct Request<'a> {
     pub order: &'a [Binding],
     /// Local TX direction relative to the AP MLD (not Both).
     pub direction: Direction,
-    /// Optional nonempty tuple in IEEE link-number space.
-    /// The wire bitmap uses priority-list positions instead.
-    pub tuple: Option<u16>,
-    /// Preferred-link scheduling timeouts in firmware AC order, milliseconds.
-    /// Zero asks firmware to estimate; None disables preference.
-    pub preferred_timeout_ms: Option<[u16; 4]>,
+    /// Preserve or explicitly configure the optional scheduling controls.
+    pub control: Control,
     /// Whether to project static current TID maps.
     pub maps: Maps,
+}
+
+/// Original shared topology, mapping authority and requested wire projection.
+pub struct Projection<'a> {
+    /// Original association owner.
+    pub association: &'a link_reconfiguration::Authority,
+    /// Original per-peer mapping owner.
+    pub mapping: &'a mut tid_link::Authority,
+    /// Exact requested peer command.
+    pub request: Request<'a>,
+    /// Current link clock windows.
+    pub times: &'a [tid_link::TimeWindow],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LinkStamp {
     link: LinkId,
     serial: u64,
+    shared_number: u8,
+    shared_lifetime: NonZeroU64,
 }
 
 /// Requested wire projection with the original routing and mapping identity.
@@ -102,6 +156,8 @@ pub struct Encoded {
     target: Resolved,
     revision: Revision,
     bytes: usize,
+    control: Control,
+    mld: Mld,
     links: [Option<LinkStamp>; MAX_LINKS],
 }
 
@@ -124,6 +180,12 @@ impl Encoded {
         self.bytes
     }
 
+    /// Whether the command writes the separately qualified optional control.
+    #[must_use = "mapping support alone does not qualify link-control writes"]
+    pub const fn control(&self) -> Control {
+        self.control
+    }
+
     /// Revalidate the original projection at the actual publication boundary.
     ///
     /// The caller must retain serialization of both owners through publication.
@@ -131,9 +193,14 @@ impl Encoded {
     /// # Errors
     /// A mapping, link incarnation, peer lifecycle or topology has changed.
     pub fn revalidate(&self, registry: &Registry<'_>, authority: &Authority) -> Result<(), Error> {
-        if authority.revision() != self.revision
-            || registry.live_link(self.target.link)? != self.target
-        {
+        if authority.revision() != self.revision {
+            return Err(Error::Identity);
+        }
+        self.revalidate_peers(registry)
+    }
+
+    pub(crate) fn revalidate_peers(&self, registry: &Registry<'_>) -> Result<(), Error> {
+        if registry.live_link(self.target.link)? != self.target {
             return Err(Error::Identity);
         }
         let mut count = 0;
@@ -158,6 +225,7 @@ struct Topology {
     priority: [u32; 5],
     tuple: u32,
     links: [Option<LinkStamp>; MAX_LINKS],
+    mld: Mld,
 }
 
 impl Topology {
@@ -207,8 +275,10 @@ impl Topology {
             links[index] = Some(LinkStamp {
                 link: route.link,
                 serial: registry.tx_revision(route.link)?,
+                shared_number: binding.shared.number,
+                shared_lifetime: binding.shared.lifetime,
             });
-            if request.tuple.is_some_and(|mask| mask & ieee != 0) {
+            if request.control.tuple().is_some_and(|mask| mask & ieee != 0) {
                 tuple |= 1u32 << index;
             }
             target_found |= route == target;
@@ -227,7 +297,8 @@ impl Topology {
             return Err(Error::Identity);
         }
         if request
-            .tuple
+            .control
+            .tuple()
             .is_some_and(|mask| mask == 0 || mask & !ieee_mask != 0)
         {
             return Err(Error::Policy);
@@ -238,11 +309,12 @@ impl Topology {
             priority,
             tuple,
             links,
+            mld: first.shared.mld,
         })
     }
 
     fn map(
-        self,
+        &self,
         request: Request<'_>,
         eligible: &Eligibility,
         revision: Revision,
@@ -265,7 +337,7 @@ impl Topology {
             return Err(Error::Identity);
         }
         if eligible.direction() == request.direction
-            && let Some(tuple) = request.tuple
+            && let Some(tuple) = request.control.tuple()
             && (tuple & live == 0 || (resident != 0 && tuple & resident == 0))
         {
             return Err(Error::Policy);
@@ -284,16 +356,19 @@ impl Topology {
 }
 
 fn current_maps(
-    topology: Topology,
+    topology: &Topology,
     request: Request<'_>,
     authority: &mut Authority,
     times: &[TimeWindow],
     revision: Revision,
 ) -> Result<[[u8; TIDS]; 2], Error> {
-    if (request.maps == Maps::StaticCurrent || request.tuple.is_some())
-        && authority.deadlines().iter().any(Option::is_some)
-    {
-        return Err(Error::Timed);
+    if request.maps == Maps::StaticCurrent || request.control.tuple().is_some() {
+        if authority.pending().is_some() {
+            return Err(Error::Negotiating);
+        }
+        if authority.deadlines().iter().any(Option::is_some) {
+            return Err(Error::Timed);
+        }
     }
     let mut maps = [[0; TIDS]; 2];
     for (direction, masks) in [Direction::Downlink, Direction::Uplink]
@@ -355,17 +430,25 @@ pub fn encode(
     max_message: usize,
     out: &mut [u8],
 ) -> Result<Encoded, Error> {
+    if request.maps == Maps::Keep && request.control == Control::Keep {
+        return Err(Error::Policy);
+    }
     let revision = authority.revision();
     let topology = Topology::check(request, registry, revision)?;
-    let maps = current_maps(topology, request, authority, times, revision)?;
+    let maps = current_maps(&topology, request, authority, times, revision)?;
     let (records, record_words) = mapping_words(maps, request.maps);
-    let bytes = 92 + record_words * 4;
+    let control_bytes = if request.control == Control::Keep {
+        0u8
+    } else {
+        52
+    };
+    let bytes = 40 + usize::from(control_bytes) + record_words * 4;
     if bytes > max_message || bytes > out.len() {
         return Err(Error::Length);
     }
     let [first, second, third, fourth, fifth, sixth] = topology.target.spec.address;
-    let flags = u32::from(request.tuple.is_some())
-        | (u32::from(request.preferred_timeout_ms.is_some()) << 1);
+    let flags = u32::from(request.control.tuple().is_some())
+        | (u32::from(request.control.timeouts().is_some()) << 1);
     let count = u32::try_from(request.order.len()).map_err(|_| Error::Topology)?;
     let array_bytes = u32::try_from(record_words * 4).map_err(|_| Error::Length)?;
     let header = [
@@ -378,26 +461,116 @@ pub fn encode(
         0, // untimed expected duration
         0x0012_0000 | array_bytes,
     ];
-    let control = [0x0012_0000, 0x0012_0034, 0x048f_0030, flags, count];
+    let control_header = [0x0012_0000, 0x0012_0000 | u32::from(control_bytes)];
+    let control_words = [0x048f_0030, flags, count]
+        .into_iter()
+        .chain(topology.priority)
+        .chain([topology.tuple])
+        .chain(request.control.timeouts().unwrap_or([0; 4]).map(u32::from));
     write_words(
         &mut out[..bytes],
         header
             .into_iter()
             .chain(records[..record_words].iter().copied())
-            .chain(control)
-            .chain(topology.priority)
-            .chain([topology.tuple])
-            .chain(
-                request
-                    .preferred_timeout_ms
-                    .unwrap_or([0; 4])
-                    .map(u32::from),
-            ),
+            .chain(control_header)
+            .chain(control_words.take(usize::from(control_bytes) / 4)),
     );
     Ok(Encoded {
         target: topology.target,
         revision,
         bytes,
+        control: request.control,
+        mld: topology.mld,
         links: topology.links,
     })
+}
+
+/// Original committed VDEV observed under its transport serialization.
+/// The group adapter must retain the shared peer lock from cohort capture
+/// through the actual command publication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VifEvidence {
+    link: LinkId,
+    config: TxConfig,
+}
+
+impl VifEvidence {
+    pub(crate) const fn new(link: LinkId, config: TxConfig) -> Self {
+        Self { link, config }
+    }
+
+    pub(crate) const fn revision(self) -> u64 {
+        self.config.revision()
+    }
+}
+
+impl Encoded {
+    /// Resolve every original live link against the shared association and
+    /// committed VDEV owners, independently of numeric firmware IDs.
+    /// # Errors
+    /// A topology transition, wrong association, incomplete VDEV cohort or
+    /// missing original association completion.
+    pub(crate) fn vif_revisions(
+        &self,
+        association: &link_reconfiguration::Authority,
+        registry: &Registry<'_>,
+        vifs: &[Option<VifEvidence>],
+    ) -> Result<[Option<u64>; MAX_LINKS], Error> {
+        if association.mld() != self.mld || association.closed() || association.pending().is_some()
+        {
+            return Err(Error::Identity);
+        }
+        self.revalidate_peers(registry)?;
+        let mut revisions = [None; MAX_LINKS];
+        let mut mask = 0u16;
+        for (index, stamp) in self.links.iter().enumerate() {
+            let Some(stamp) = stamp else { continue };
+            let id = Id {
+                mld: self.mld,
+                number: stamp.shared_number,
+                lifetime: stamp.shared_lifetime,
+            };
+            let (shared, state, deadline) = association.view(id).ok_or(Error::Identity)?;
+            let route = registry.live_link(stamp.link)?;
+            let mut candidates = vifs.iter().flatten().filter(|vif| vif.link == stamp.link);
+            let config = candidates.next().ok_or(Error::Identity)?.config;
+            if candidates.next().is_some()
+                || state != LinkState::Live
+                || deadline.is_some()
+                || !registry.associated(stamp.link)?
+                || config.target() != route.spec.vif
+                || config.mld() != Some(self.mld.local.bytes())
+                || config.address() != shared.local.bytes()
+                || route.spec.address != shared.peer.bytes()
+                || config.bssid()
+                    != match config.kind() {
+                        Kind::Ap => shared.local.bytes(),
+                        Kind::Station => shared.peer.bytes(),
+                        _ => return Err(Error::Identity),
+                    }
+            {
+                return Err(Error::Identity);
+            }
+            mask |= 1u16 << stamp.shared_number;
+            revisions[index] = Some(config.revision());
+        }
+        if association.setup_mask() != mask
+            || association.live_mask() != mask
+            || vifs.iter().flatten().count() != self.links.iter().flatten().count()
+        {
+            return Err(Error::Identity);
+        }
+        Ok(revisions)
+    }
+
+    pub(crate) fn target_revision(&self, revisions: &[Option<u64>; MAX_LINKS]) -> Option<u64> {
+        self.links
+            .iter()
+            .zip(revisions)
+            .find_map(|(stamp, revision)| {
+                (stamp.as_ref()?.link == self.target.link)
+                    .then_some(*revision)
+                    .flatten()
+            })
+    }
 }

@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Exercise typed peer policy through the acknowledged WMI/CE path.
+
+use super::{
+    Backend, PIPE, TX_PIPE, buffer, check, htc_transport, program_vdev_runtime, programmed_cookies,
+    publish_vdev_start, regulatory_fixture, tx_ring, vdev_create, vdev_response, vdev_runtime_from,
+    with_peer_registry, wmi_fixture,
+};
+use core::num::{NonZeroU16, NonZeroU64};
+use wireless_ath12k::{
+    ce_hw::Chip,
+    ce_owner::{HtcSend, IoError, OwnerSlot},
+    htc::Endpoint,
+    htt::PeerMap,
+    peer::{self, Registry},
+    peer_link_priority::{
+        Binding, Control, Error as PriorityError, MAX_BYTES, Maps, Request, VifEvidence,
+    },
+    transport::{self, Transport, VifTarget},
+    vdev,
+    wmi::MessageId,
+    wmi_assoc::{Association, LinkFlags, Mlo},
+    wmi_init::{Decap, MemoryProfile},
+    wmi_peer::Kind as PeerKind,
+    wmi_vdev::{self, DataFormat, Kind, Parameter},
+};
+use wireless_ieee80211::channel::{Band, Channel};
+use wireless_mac80211::{
+    link_reconfiguration::{self, Id, Mld, Support},
+    mlme::topology::{Address, Link},
+    telemetry::Clock,
+    tid_link::{self, Direction, Element, Mapping, TIDS, Width},
+};
+
+type Test<T = ()> = Result<T, String>;
+const ONE: NonZeroU64 = NonZeroU64::MIN;
+const LOCAL: [u8; 6] = [2, 1, 2, 3, 4, 5];
+const LOCAL_MLD: [u8; 6] = [2, 1, 2, 3, 4, 6];
+const REMOTE: [u8; 6] = [2, 0, 0, 0, 0, 7];
+const REMOTE_MLD: [u8; 6] = [2, 0, 0, 0, 0, 8];
+
+fn runtime(advertised: bool) -> Test<(Transport, Endpoint)> {
+    let (mut transport, wmi) = htc_transport(PIPE.boot, TX_PIPE.pipe)?;
+    if advertised {
+        // Service 379 is bit 123 of the original 256-based segment.
+        let words = [3u32, 0x022f_0014, 256, 0, 0, 0, 1 << 27];
+        let payload = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        check(transport.receive(PIPE.boot, 2, &wmi_fixture::htc_event(wmi, &payload)?, None))?;
+    }
+    for payload in wmi_fixture::discovery_events_with_pdev(1, 1)? {
+        check(transport.receive(PIPE.boot, 2, &wmi_fixture::htc_event(wmi, &payload)?, None))?;
+    }
+    let plan = check(transport.wmi_plan(Chip::Qcn6432, MemoryProfile::Low256, Decap::NativeWifi))?
+        .ok_or("complete discovery")?;
+    let hardware = wmi_fixture::hardware(plan)?;
+    let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
+    let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;
+    let lookup = wmi_fixture::lookup(&hardware)?;
+    let cookies = programmed_cookies(&hardware)?;
+    let frame = check(transport.prepare_init(&hardware, &idle, &lookup, &cookies))?;
+    check(transport.published(frame.into_reservation(), None))?;
+    check(transport.receive(PIPE.boot, 2, &wmi_fixture::ready(wmi, 0)?, None))?;
+    let (transport, endpoint) = vdev_runtime_from(transport)?;
+    program_vdev_runtime(transport, endpoint)
+}
+
+fn publish_vdev(
+    transport: &mut Transport,
+    peers: &mut Registry<'_>,
+    endpoint: Endpoint,
+    command: vdev::Command<'_>,
+) -> Test {
+    let frame = check(transport.prepare_vdev(command, Some(peers)))?;
+    let reservation = frame.into_reservation();
+    let credits = reservation.credits();
+    check(transport.published(reservation, Some(peers)))?;
+    regulatory_fixture::credits(transport, endpoint, credits)
+}
+
+fn vif(transport: &mut Transport, peers: &mut Registry<'_>, endpoint: Endpoint) -> Test<VifTarget> {
+    let target = check(transport.allocate_vdev())?;
+    let vdev::Command::Create(mut create) = vdev_create(target) else {
+        return Err("create fixture".into());
+    };
+    create.kind = Kind::Station;
+    create.address = LOCAL;
+    create.mld = Some(LOCAL_MLD);
+    publish_vdev(transport, peers, endpoint, vdev::Command::Create(create))?;
+    publish_vdev(
+        transport,
+        peers,
+        endpoint,
+        vdev::Command::SetParam(wmi_vdev::SetParam {
+            target,
+            parameter: Parameter::TxEncap(DataFormat::NativeWifi),
+        }),
+    )?;
+    publish_vdev_start(transport, target, endpoint)?;
+    regulatory_fixture::credits(transport, endpoint, 1)?;
+    Ok(target)
+}
+
+fn up(
+    transport: &mut Transport,
+    peers: &mut Registry<'_>,
+    endpoint: Endpoint,
+    target: VifTarget,
+) -> Test {
+    publish_vdev(
+        transport,
+        peers,
+        endpoint,
+        vdev::Command::Up(wmi_vdev::Up {
+            target,
+            aid: 1,
+            bssid: REMOTE,
+            non_transmitting: None,
+        }),
+    )
+}
+
+fn peer(
+    transport: &mut Transport,
+    peers: &mut Registry<'_>,
+    endpoint: Endpoint,
+    target: VifTarget,
+) -> Test<peer::Resolved> {
+    let station = check(peers.create_station(REMOTE_MLD, peer::Mode::HostMld(17)))?;
+    let link = check(peers.create_link(
+        station,
+        peer::LinkSpec {
+            device: 0,
+            pdev: 0,
+            hardware_link: 1,
+            logical_link: 0,
+            ieee_link: 9,
+            vif: target,
+            address: REMOTE,
+        },
+    ))?;
+    let mut scratch = vec![0; wireless_ath12k::wmi_assoc::MAX_BYTES];
+    let frame = check(transport.prepare_peer(
+        peers,
+        peer::Command::Create {
+            link,
+            kind: PeerKind::Default,
+        },
+        &mut scratch,
+    ))?;
+    let reservation = frame.into_reservation();
+    let credits = reservation.credits();
+    check(transport.published(reservation, Some(peers)))?;
+    regulatory_fixture::credits(transport, endpoint, credits)?;
+    check(peers.map_link(
+        0,
+        PIPE.boot,
+        PeerMap {
+            vdev: check(u8::try_from(target.vdev))?,
+            peer: 5,
+            address: REMOTE,
+            hardware: None,
+        },
+    ))?;
+    let parameters = Association {
+        nss: 1,
+        new_assoc: true,
+        mlo: Some(Mlo {
+            address: REMOTE_MLD,
+            flags: LinkFlags {
+                association: true,
+                ..LinkFlags::default()
+            },
+            peer_id: Some(17),
+            ieee_link: 9,
+            eml_cap: 0,
+            partners: &[],
+        }),
+        ..Association::default()
+    };
+    let frame = check(transport.prepare_peer(
+        peers,
+        peer::Command::Associate {
+            link,
+            parameters: &parameters,
+        },
+        &mut scratch,
+    ))?;
+    let reservation = frame.into_reservation();
+    let credits = reservation.credits();
+    check(transport.published(reservation, Some(peers)))?;
+    regulatory_fixture::credits(transport, endpoint, credits)?;
+    let confirmation = vdev_response(
+        endpoint,
+        MessageId::PEER_ASSOCIATED,
+        434,
+        &[target.vdev, 2, 0x0700],
+    )?;
+    check(transport.receive(PIPE.boot, 2, &confirmation, Some(peers)))?;
+    check(peers.activate(link))?;
+    check(peers.live_link(link))
+}
+
+struct Fixture {
+    transport: Transport,
+    endpoint: Endpoint,
+    order: [Binding; 1],
+    association: link_reconfiguration::Authority,
+    mapping: tid_link::Authority,
+}
+
+impl Fixture {
+    fn new(peers: &mut Registry<'_>, advertised: bool) -> Test<Self> {
+        let (mut transport, endpoint) = runtime(advertised)?;
+        let target = vif(&mut transport, peers, endpoint)?;
+        let route = peer(&mut transport, peers, endpoint, target)?;
+        up(&mut transport, peers, endpoint, target)?;
+        let mld = Mld {
+            device: ONE,
+            interface: target.incarnation,
+            peer: route.station.generation(),
+            local: Address::new(LOCAL_MLD).ok_or("local MLD")?,
+            remote: Address::new(REMOTE_MLD).ok_or("remote MLD")?,
+        };
+        let clock = Clock {
+            domain: ONE,
+            hz: ONE.saturating_add(999_999),
+        };
+        let shared = Id {
+            mld,
+            number: 9,
+            lifetime: route.link.generation(),
+        };
+        let mut topology = [None; 15];
+        topology[9] = Some(Link {
+            lifetime: shared.lifetime,
+            local: Address::new(LOCAL).ok_or("local link")?,
+            peer: Address::new(REMOTE).ok_or("remote link")?,
+            channel: Channel {
+                band: Band::Ghz5,
+                number: 36,
+            },
+        });
+        let association = check(link_reconfiguration::Authority::new(
+            mld,
+            Support {
+                add: true,
+                delete: true,
+                timed: true,
+            },
+            clock,
+            &topology,
+        ))?;
+        let mut links = [None; 15];
+        links[9] = Some(tid_link::Link {
+            incarnation: shared.lifetime,
+            clock,
+        });
+        let mapping = check(tid_link::Authority::new(mld.peer, &links))?;
+        Ok(Self {
+            transport,
+            endpoint,
+            order: [Binding { route, shared }],
+            association,
+            mapping,
+        })
+    }
+
+    fn vifs(&self, peers: &Registry<'_>) -> Test<[Option<VifEvidence>; 1]> {
+        Ok([Some(check(
+            self.transport
+                .peer_priority_vif(peers, self.order[0].route.link),
+        )?)])
+    }
+
+    fn prepare(
+        &mut self,
+        peers: &Registry<'_>,
+        control: Control,
+        scratch: &mut [u8],
+    ) -> Test<transport::ScratchFrame<transport::ControlTicket>> {
+        let vifs = self.vifs(peers)?;
+        let request = Request {
+            target: self.order[0].route.link,
+            order: &self.order,
+            direction: Direction::Uplink,
+            control,
+            maps: Maps::StaticCurrent,
+        };
+        check(self.transport.prepare_peer_link_priority(
+            peers,
+            wireless_ath12k::peer_link_priority::Projection {
+                association: &self.association,
+                mapping: &mut self.mapping,
+                request,
+                times: &[],
+            },
+            &vifs,
+            scratch,
+        ))
+    }
+}
+
+#[test]
+fn peer_priority_requires_real_boot_service_and_optional_control_is_not_implied() -> Test {
+    with_peer_registry(|peers| {
+        let f = Fixture::new(peers, false)?;
+        assert_eq!(
+            f.transport.peer_priority_vif(peers, f.order[0].route.link),
+            Err(transport::Error::PeerLinkPriority(
+                PriorityError::Unsupported
+            ))
+        );
+        Ok(())
+    })?;
+    with_peer_registry(|peers| {
+        let mut f = Fixture::new(peers, true)?;
+        let before = f.transport.available(f.endpoint);
+        let mut scratch = [0; MAX_BYTES];
+        assert!(
+            f.prepare(
+                peers,
+                Control::Configure {
+                    tuple: Some(1 << 9),
+                    preferred_timeout_ms: None
+                },
+                &mut scratch
+            )
+            .is_err()
+        );
+        assert_eq!(f.transport.available(f.endpoint), before);
+        assert_eq!(f.transport.reserved(f.endpoint), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn peer_priority_ce_scope_retains_original_credits_and_packet_on_failure() -> Test {
+    with_peer_registry(|peers| {
+        let mut f = Fixture::new(peers, true)?;
+        let before = f.transport.available(f.endpoint);
+        let mut scratch = [0; MAX_BYTES];
+        let frame = f.prepare(peers, Control::Keep, &mut scratch)?;
+        let ticket = frame.ticket();
+        let size = check(u16::try_from(frame.bytes() + 8))?;
+        assert_eq!(&scratch[..4], &0x48005u32.to_le_bytes());
+        assert_eq!(frame.bytes(), 104);
+        let reservation = frame.into_reservation();
+        let credits = reservation.credits();
+        let failure = f
+            .transport
+            .published(reservation, Some(peers))
+            .err()
+            .ok_or("direct publication")?;
+        assert_eq!(failure.reason, transport::Error::InvalidReservation);
+        let mut pending = [Some(HtcSend {
+            buffer: buffer(99, size)?.ok_or("buffer")?,
+            reservation: failure.reservation,
+        })];
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut tx = tx_ring(backend.clone(), &mut slots)?;
+        assert!(
+            tx.submit_htc(TX_PIPE, &mut f.transport, &mut pending, Some(peers))
+                .is_err()
+        );
+        assert!(pending[0].is_some());
+        assert_eq!(f.transport.reserved(f.endpoint), credits);
+        let vifs = f.vifs(peers)?;
+        backend.fail(true);
+        assert_eq!(
+            check(f.transport.publish_peer_link_priority(
+                peers,
+                &f.association,
+                &f.mapping,
+                &vifs,
+                ticket,
+                |transport, peers| { tx.submit_htc(TX_PIPE, transport, &mut pending, Some(peers)) }
+            ))?,
+            Err(IoError::Io("write"))
+        );
+        assert!(pending[0].is_some());
+        assert_eq!(f.transport.available(f.endpoint), before - credits);
+        assert_eq!(f.transport.reserved(f.endpoint), credits);
+        backend.fail(false);
+        assert_eq!(
+            check(check(f.transport.publish_peer_link_priority(
+                peers,
+                &f.association,
+                &f.mapping,
+                &vifs,
+                ticket,
+                |transport, peers| { tx.submit_htc(TX_PIPE, transport, &mut pending, Some(peers)) }
+            ))?)?,
+            1
+        );
+        assert!(pending[0].is_none());
+        assert_eq!(f.transport.reserved(f.endpoint), 0);
+        assert_eq!(f.transport.available(f.endpoint), before - credits);
+        assert!(
+            f.transport
+                .publish_peer_link_priority(
+                    peers,
+                    &f.association,
+                    &f.mapping,
+                    &vifs,
+                    ticket,
+                    |_, _| ()
+                )
+                .is_err()
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn peer_priority_stale_mapping_or_vdev_revision_cannot_reach_the_doorbell() -> Test {
+    with_peer_registry(|peers| {
+        let mut f = Fixture::new(peers, true)?;
+        let before = f.transport.available(f.endpoint);
+        let mut scratch = [0; MAX_BYTES];
+        let frame = f.prepare(peers, Control::Keep, &mut scratch)?;
+        let ticket = frame.ticket();
+        let element = check(Element::new(
+            Direction::Both,
+            Mapping::Explicit([NonZeroU16::new(1 << 9); TIDS]),
+            Width::Two,
+            None,
+            None,
+        ))?;
+        let negotiation = check(f.mapping.negotiate(1, &[element]))?;
+        let vifs = f.vifs(peers)?;
+        let mut invoked = false;
+        assert!(
+            f.transport
+                .publish_peer_link_priority(
+                    peers,
+                    &f.association,
+                    &f.mapping,
+                    &vifs,
+                    ticket,
+                    |_, _| invoked = true
+                )
+                .is_err()
+        );
+        assert!(!invoked);
+        check(f.transport.cancel(frame.into_reservation(), None))?;
+        check(f.mapping.finish(negotiation, tid_link::Outcome::Rejected))?;
+        let frame = f.prepare(peers, Control::Keep, &mut scratch)?;
+        let ticket = frame.ticket();
+        let target = f.order[0].route.spec.vif;
+        publish_vdev(
+            &mut f.transport,
+            peers,
+            f.endpoint,
+            vdev::Command::Down(target),
+        )?;
+        up(&mut f.transport, peers, f.endpoint, target)?;
+        let vifs = f.vifs(peers)?;
+        assert!(
+            f.transport
+                .publish_peer_link_priority(
+                    peers,
+                    &f.association,
+                    &f.mapping,
+                    &vifs,
+                    ticket,
+                    |_, _| invoked = true
+                )
+                .is_err()
+        );
+        assert!(!invoked);
+        check(f.transport.cancel(frame.into_reservation(), None))?;
+        assert_eq!(f.transport.available(f.endpoint), before);
+        assert_eq!(f.transport.reserved(f.endpoint), 0);
+        Ok(())
+    })
+}

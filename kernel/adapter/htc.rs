@@ -37,6 +37,9 @@ use super::{
 #[path = "management.rs"]
 pub(crate) mod management;
 
+#[path = "htc/peer_link_priority.rs"]
+mod peer_link_priority;
+
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a
 /// callback. Callbacks must not acquire the HIF owner, WLFW group mutex,
@@ -133,6 +136,7 @@ pub(crate) enum Ticket {
     Peer(peer::Ticket),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
+    PeerLinkPriority(ControlTicket),
 }
 
 /// A unique mapped but unpublished HTC packet, with the original credit
