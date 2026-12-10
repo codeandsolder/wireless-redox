@@ -74,6 +74,35 @@ impl Prefix {
     }
 }
 
+/// Host-requestable TX status format code. Formats 2 and 3 have no
+/// qualified MT7925 request/ownership contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ReportFormat {
+    /// Per-packet terminal report.
+    Packet = 0,
+    /// Alternate format tag; body semantics are not qualified on MT7925.
+    FormatOne = 1,
+}
+
+impl ReportFormat {
+    /// Decode the two supported wire format codes.
+    #[must_use = "Reject unknown wire formats rather than interpreting their fields"]
+    pub const fn decode(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Packet),
+            1 => Some(Self::FormatOne),
+            _ => None,
+        }
+    }
+
+    /// The original Connac3 TXD5 format-selector bit.
+    #[must_use = "Encode the original requested TX status format in TXD5"]
+    pub const fn descriptor_bit(self) -> u32 {
+        (self as u32) << 8
+    }
+}
+
 /// Raw record and the matching firmware station/PID identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Status {
@@ -111,19 +140,37 @@ impl Status {
         Prefix::decode([zero, one, two, three, four])
     }
 
-    /// The reference accepts formats zero and one and host PIDs >= 3.
-    #[must_use = "do not match firmware-only or unsupported status records"]
-    pub const fn host_report(&self) -> bool {
-        self.format <= 1 && self.pid >= 3
+    /// The cached identity must describe the original wire record.
+    pub(crate) const fn coherent(&self) -> bool {
+        let prefix = self.prefix();
+        self.wlan == prefix.wlan()
+            && self.pid == prefix.pid()
+            && self.band == prefix.band()
+            && self.format == prefix.format()
     }
 
-    /// ACK evidence for a matched host report, not a token-free notification.
-    #[must_use = "report ACK only after matching the station/PID owner"]
+    /// Formats zero and one with a host PID and explicit host-report routing.
+    #[must_use = "do not match firmware-only or unsupported status records"]
+    pub const fn host_report(&self) -> bool {
+        self.coherent() && self.format <= 1 && self.pid >= 3 && self.raw[0] & (1 << 15) != 0
+    }
+
+    /// Packet ACK evidence for a matched, ACK-eligible host report.
+    ///
+    /// Format one has an unqualified body, not terminal packet ACK evidence.
+    /// The ACK/RTS/queue timeout bits identify a failed packet; BIP,
+    /// TXOP or Block Ack error alone cannot establish a positive ACK.
+    /// Power-save and aggregation indicators are not errors.
+    #[must_use = "report ACK only after matching the original ACK-eligible station/PID owner"]
     pub const fn acknowledged(&self) -> Option<bool> {
-        if self.host_report() {
-            Some(self.raw[0] & (7 << 16) == 0)
-        } else {
+        if self.format != 0 || !self.host_report() {
             None
+        } else if self.raw[0] & (7 << 16) != 0 {
+            Some(false)
+        } else if self.raw[0] & ((1 << 19) | (1 << 20) | (1 << 22)) != 0 {
+            None
+        } else {
+            Some(true)
         }
     }
 
@@ -204,18 +251,25 @@ pub struct Reports<'a, I> {
 }
 
 impl<'a, I: Iterator<Item = &'a [u8]> + Clone> Reports<'a, I> {
-    /// Validate the complete status extent.
+    /// Validate the complete raw `PCIe` RX DMA status extent.
     ///
+    /// The stock raw RX path uses four header words and twelve-word
+    /// records. The eight-word skb framing is not this DMA contract.
     /// # Errors
-    /// Invalid packet type, truncated header or incomplete record.
+    /// Invalid packet type, truncated header or inconsistent declared
+    /// byte count/record extent.
     pub fn parse(fragments: I) -> Result<Self, Error> {
         let mut cursor = Cursor::new(fragments);
-        if rx::classify(cursor.word()?) != PacketKind::TxStatus {
+        let header = cursor.word()?;
+        if rx::classify(header) != PacketKind::TxStatus {
             return Err(Error::PacketType);
         }
+        let [lo, hi, ..] = header.to_le_bytes();
+        let declared = usize::from(u16::from_le_bytes([lo, hi]));
         cursor.skip(HEADER_BYTES - 4)?;
         let bytes = cursor.clone().remaining()?;
-        if !bytes.is_multiple_of(RECORD_BYTES) {
+        if declared.checked_sub(HEADER_BYTES) != Some(bytes) || !bytes.is_multiple_of(RECORD_BYTES)
+        {
             return Err(Error::Truncated);
         }
         Ok(Self {
