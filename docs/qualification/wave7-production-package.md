@@ -1381,3 +1381,36 @@ files into active worker build firmware-6g-donor; complete alternate
 46-file 6g firmware closure passes. Removed temporary donor squashfs
 and test root; actual 5g staging remains unchanged. This provides the
 actual donor needed for a later explicitly selected 6g lab image.
+
+### Runtime build identity retention (2026-12-10)
+
+OpenWrt [PR #59](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/59)
+preserves the IPQ53xx linked allocatable .notes section through the NAND
+and RAM CopyImage recipes. The copy cache now records the actual strip
+policy and checks all emitted outputs; changing policy regenerates even
+an unchanged linked ELF. Failed conversion invalidates the policy receipt.
+The wireless-redox package opts into preserving the existing Kbuild
+module build ID, independently of the explicit linker override PKG_BUILD_ID.
+The independent RAM verifier uses the same note-preserving flatten policy.
+
+The patch is already integrated and pushed to the retained native
+production branch at e8a7399098; the main PR has auto-merge enabled.
+The source pin and actual kernel ABI inputs are unchanged.
+
+Evidence: /home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-runtime-build-id-20261210.
+Actual retained 6.18.64 ARM64 vmlinux: 84-byte allocatable note at flat
+offset 0xe6e934, SHA256
+e66505c2140bdba23f6225bd89cd8e9c2670ef43fbc92fac6c08ef93170f4ce4.
+The old policy yields 84 zero bytes at that offset; the corrected actual
+CopyImage output matches the complete ELF note byte-for-byte. The
+actual ARM64 cmac.ko note also survives the real RSTRIP path with the
+package opt-in, retaining its original Kbuild build ID. The native
+driver module is not substituted with cmac: final driver APK verification
+still needs the concrete physical backend.
+
+Linked ELF regression covers NAND and RAM copy, policy changes, output
+regeneration, failure invalidation, original module note preservation
+and independent RAM flatten verification. Full local hardware-independent
+Wave7 harness passes. No physical deployment was attempted.
+The smoke-harness worker received the evidence and exact note hash
+in issue #400.
