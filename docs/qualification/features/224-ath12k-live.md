@@ -311,3 +311,57 @@ test-only): 764 crate and 1178 adapter functions, exactly the four
 existing stack violations, no new violation. Binding::observe 256 B,
 Transport::check_snapshot_target 528 B,
 Transport::prepare_clock_snapshot 128 B.
+
+## 2026-12-10 — independent completion ring and coarse counter qualification
+
+Reuse #259 simultaneous original HTT and WBM receipt:
+wave7-ppdu-259-20261210/wbm-traffic/traffic/capture/reports.bin,
+SHA256 47dc5a40e90d5e4d5e7c47f06ce02fd2a6ef22e3f7d6cb6cf1bb98ae47f90d85.
+621 records; 50 valid TQM status observations, each with a unique
+low24 PPDU common candidate in this bounded capture. All 50
+came from QCN6432 physical ring128; 37 candidates are QCN and
+13 IPQ. Ring and transmitting radio cannot be conflated. No
+historical packet ownership or full-ID wrap witness is inferred.
+
+Offline independent replay in the existing #224 receipt directory:
+completion-replay/replay.py SHA256
+99679650730331c660390c778d90df5bc26ee4b4742b0f309509ab3d46b05254;
+completion-replay/replay.txt SHA256
+8c14981d2633f35441d87bce57a59109c8dc5a7948a990d2f15f74145b49a439.
+Original status field 19-bit coarse counter advances 9525 counts
+over 9753484 us of WBM rate TSF and 9753487797 ns of host arrival.
+Apparent rate 1023.98782 us/count; consistent with nominal 1024 us
+per count (976.5625 Hz), not 1 us or 1000 us. Nominal wrap period
+536870912 us. The 19-bit counter minus floor(rate TSF/1024),
+modulo 2^19, is 140349 or 140350 for 42/50; the remaining eight
+are earlier by 2..29 counts relative to 140350. Therefore do not
+assume the two fields sample the same event or same epoch. Maximum
+adjacent rate-TSF delta versus host arrival delta discrepancy 83708 ns.
+
+QCN rate TSF minus common start = 169 us in all 37 candidates;
+PHY durations 94/98 us and FES 288/292 us. The rate field is not
+the common start or FES end. IPQ difference modulo32 is
+1669808258 for 12/13 and 1669808190 once; previous physical
+offset cannot be reused across stock driver rebind/firmware epochs.
+Need contemporaneous 0x28 and WBM/PPDU capture to distinguish
+member clock versus ring clock and qualify reference instant.
+
+API now retains CompletionRing (validated TX destination from
+the original hardware inventory, physical ID and boot), distinct
+from PacketSource::Radio. CompletionObservation::qualify applies
+to a single original ring observation with independently qualified
+domain, field, extended raw count and exact coordinate scale.
+No ring-wide assumption or promotion to a PacketTimestamp. A
+radio-local PacketBinding rejects TQM fields. CounterCoordinate
+represents non-integer hardware frequencies exactly in an integer-Hz
+shared coordinate: 1024 ticks/count in a 1 MHz domain for the
+observed nominal coarse rate, without rounding 976.5625 Hz.
+The scale is independently qualified, not a physical rate default;
+changing it requires a new qualified counter/clock incarnation.
+Checked multiplication rejects overflow, original raw low bits
+checked before scaling, scaled anchor and clock checked separately.
+Synthetic 19-bit rollover checks exact 1024000 ns increments,
+both original status fixtures retain raw fields/ring, and foreign
+boot/ring/field/clock, invalid detail/rate, overflow are rejected.
+18 focused clock tests and strict Clippy passed at 7fd92973.
+No new physical capture or hardware mutation in this pass.
