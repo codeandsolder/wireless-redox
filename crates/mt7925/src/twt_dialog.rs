@@ -81,10 +81,14 @@ pub enum Control {
     Add,
     /// Delete one table entry.
     Delete,
-    /// Separate peer teardown operation.
+    /// Separate peer teardown, with device-wide power-state side effects.
     PeerTeardown,
-    /// Reset operation; scope must be established before use.
-    Reset,
+    /// Global firmware scheduler reset, not a per-peer operation.
+    GlobalReset,
+    /// Suspend handler that can drain the entire selected radio timer heap.
+    RadioSuspend,
+    /// Resume handler that can drain the entire selected radio timer heap.
+    RadioResume,
     /// Not independently qualified on this target.
     Other(u8),
 }
@@ -119,7 +123,9 @@ impl Record {
             0 => Control::Add,
             2 => Control::Delete,
             3 => Control::PeerTeardown,
-            4 => Control::Reset,
+            4 => Control::GlobalReset,
+            5 => Control::RadioSuspend,
+            6 => Control::RadioResume,
             other => Control::Other(other),
         }
     }
@@ -184,7 +190,7 @@ impl Target {
     pub const fn new(table: u8, bss: u8, own_mac: u8, flow: u8, wcid: u16) -> Result<Self, Error> {
         if table >= TABLE_COUNT
             || bss >= station::BSS_COUNT
-            || own_mac >= 64
+            || own_mac >= 32
             || flow >= 8
             || wcid == station::GLOBAL
             || wcid >= station::PEER_END
@@ -221,9 +227,9 @@ impl Target {
 
 /// Original BSS and individual peer selectors for a peer-control record.
 ///
-/// These commands do not identify a flow/table entry. They are codecs only:
-/// the device owner must qualify the exact affected agreement set and recovery
-/// semantics before performing either operation.
+/// This command does not identify a flow/table entry. It can change
+/// device-wide power-state flags and is a codec only; the device owner
+/// must qualify the affected agreement set and recovery semantics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerTarget {
     bss: u8,
@@ -241,7 +247,7 @@ impl PeerTarget {
         Ok(Self { bss, wcid })
     }
 
-    fn encode(self, control: u8) -> Record {
+    fn encode(self) -> Record {
         Record::base(
             Target {
                 table: 0,
@@ -250,20 +256,14 @@ impl PeerTarget {
                 flow: 0,
                 wcid: self.wcid,
             },
-            control,
+            3,
         )
     }
 
     /// Encode the separate observed peer teardown record (control 3).
     #[must_use = "qualify the affected agreement scope before publication"]
     pub fn encode_teardown(self) -> Record {
-        self.encode(3)
-    }
-
-    /// Encode the observed reset record (control 4).
-    #[must_use = "qualify reset scope and recovery before publication"]
-    pub fn encode_reset(self) -> Record {
-        self.encode(4)
+        self.encode()
     }
 }
 

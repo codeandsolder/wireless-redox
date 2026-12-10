@@ -118,6 +118,7 @@ pub enum TimerPresence {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Snapshot {
     index: u8,
+    radio: Option<u8>,
     row: TableEntry,
     context: Option<Context>,
     heaps: [HeapScan; 2],
@@ -196,6 +197,8 @@ impl Snapshot {
     /// The heap's copied deadline and embedded timer agree, with the
     /// original active context, row owner pointer and observed event kind.
     ///
+    /// The observed heap must agree with the acknowledged BSS radio.
+    /// An unresolved radio still exposes raw membership through timer().
     /// Neither this nor repeated agreement establishes actual wakefulness.
     #[must_use]
     pub fn linked_timer(&self) -> Option<HeapMatch> {
@@ -204,6 +207,7 @@ impl Snapshot {
         };
         let (deadline, kind, owner) = self.embedded_timer();
         (self.context_matches()
+            && self.radio == Some(found.radio)
             && found.deadline == deadline
             && matches!(kind, 0 | 1 | 6)
             && owner == TABLE_BASE + u32::from(self.index) * TABLE_STRIDE)
@@ -236,6 +240,7 @@ impl Scratch {
         Self {
             snapshots: [Snapshot {
                 index: 0,
+                radio: None,
                 row: TableEntry([0; 80]),
                 context: None,
                 heaps: [EMPTY_HEAP; 2],
@@ -388,6 +393,7 @@ fn snapshot<E>(read: &mut impl FnMut(u32) -> Result<u32, E>, index: u8) -> Resul
     let pointer = TABLE_BASE + u32::from(index) * TABLE_STRIDE + TIMER_OFFSET;
     Ok(Snapshot {
         index,
+        radio,
         row,
         context,
         heaps: [heap(read, 0, pointer)?, heap(read, 1, pointer)?],
@@ -419,7 +425,7 @@ impl Layout {
             return Ok(failure);
         }
         for entry in &mut scratch.snapshots {
-            *entry = snapshot(&mut read, index)?;
+            *entry = snapshot(&mut read, index, binding.radio)?;
         }
         let snapshots = &scratch.snapshots;
         if let Some(failure) = guard(&mut read)? {
