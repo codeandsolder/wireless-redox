@@ -359,3 +359,67 @@ fn raw_indexed_samples_match_original_firmware_search() -> Result<(), String> {
     assert_eq!(fields.next(), None);
     Ok(())
 }
+
+#[test]
+fn physical_wyse_candidate_prefixes_match_original_search() -> Result<(), String> {
+    use wireless_mt7925::ftm::fine::{FineDelayCandidate, FineEstimate, FineSearch};
+
+    type PhysicalStage<'a> = (&'a [[u32; 5]], u32, i16, u32, bool);
+
+    // ap-test-pGISBc, 2026-12-10, after restoring indexed selection
+    // bit 4. Original RV32 replay of these exact live words independently
+    // selected 1044, 903, 903 and terminated after the third stage.
+    let mut search = FineSearch::from_registers(0, 893_954, 56).ok_or("physical input")?;
+    let stages: [PhysicalStage<'_>; 3] = [
+        (
+            &[[1044, 1_052_573_052, 988_939_005, 1_052_573_052, 988_939_005]],
+            0,
+            1044,
+            498_307,
+            true,
+        ),
+        (
+            &[
+                [1044, 8_519_940, 920_025_813, 8_519_940, 920_025_813],
+                [
+                    903,
+                    1_025_571_398,
+                    1_016_201_953,
+                    1_025_571_398,
+                    1_016_201_953,
+                ],
+            ],
+            11_444,
+            903,
+            728_448,
+            true,
+        ),
+        (
+            &[
+                [1044, 1_049_558_330, 886_503_031, 1_049_558_330, 886_503_031],
+                [903, 819_687_082, 1_017_053_896, 819_687_082, 1_017_053_896],
+                [1268, 1_052_015_933, 916_715_205, 1_052_015_933, 916_715_205],
+            ],
+            12_100,
+            903,
+            875_392,
+            false,
+        ),
+    ];
+    for (words, residual, selected, strength, more) in stages {
+        let candidates: Vec<_> = words
+            .iter()
+            .copied()
+            .map(FineDelayCandidate::from_engine_words)
+            .collect();
+        let result = search
+            .advance(&candidates, residual)
+            .ok_or("physical stage")?;
+        assert_eq!(
+            (result.selected, result.strength, result.continue_search),
+            (selected, strength, more)
+        );
+    }
+    assert_eq!(search.estimate(), FineEstimate::new(903));
+    Ok(())
+}
