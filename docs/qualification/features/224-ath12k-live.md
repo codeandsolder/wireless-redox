@@ -1170,3 +1170,17 @@ maximum age. 416 distinct focused tests (414 earlier combined,
 one new WBM evidence regression, one new corpus regression).
 Latest main cfd26211 changes only CI workflow pins since prior
 main939f209a. Preview remains separate from serial publication.
+## 2026-12-11 00:35 Warsaw — strict-lint publication recovery
+
+Recovered failed serial validator job 237 on main ba42384f, exact
+implementation candidate dddb5ee28038d7c084b62884ea0e0216dc18c43a.
+Instance reference-resolution APIs now use resolve_reference(s), with
+explicit must-use reasons and borrowed Mapping parameters. All-target,
+all-feature strict Clippy for ath12k/mac80211/mt7925 passed. 220 focused
+host tests passed (9 binaries), including CE ownership, clock telemetry,
+clock correlation, WBM, monitor MPDU/telemetry, echo and calibration.
+Actual 6.18.64 AArch64 Kbuild passed: ath12k 861 functions max 1952 B,
+adapter 1299 max 2032 B, mac80211 454 max 1744 B, limit 2048 B.
+Exact receipts: quality/clock-recovery-20261211-0009 on Asus.
+No hardware changes. This is implementation publication, not #410
+physical acceptance.
