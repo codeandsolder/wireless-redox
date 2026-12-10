@@ -913,3 +913,46 @@ Evidence:
 Preserved configuration, commands, symbol inventory, stack results,
 C compiler flags, logs and artifact hashes; removed private build
 source, candidate extraction and kernel/object outputs.
+
+### 2026-12-10: actual native OpenWrt Kconfig regression
+
+Worker `wr-package-20261210-0713` recovered the archived intermediate
+qualification at `a42ae1b0` into `d0726ea3` on main `4cebac2b`.
+The preceding #360 checkpoint was independently recovered by the new
+#360 owner. No competing driver edits or hardware lease were taken.
+
+Built a private OpenWrt tree from production branch `5e99ede94e7a`
+with the actual `acer-wave7.config` and `native-wireless-production.config`,
+managed external sccache, existing ARM64 musl GCC 14.4.0 SDK and pinned
+Rust 1.99.1. OpenWrt target preparation applied the real patches,
+including 0508 native netlink and 0509 signature verification. The
+actual target `make -C target/linux/qualcommbe TOPDIR=... TARGET_BUILD=1
+-j16 V=s compile` failed noninteractively during syncconfig on the newly
+visible `PKCS8_PRIVATE_KEY_PARSER` question. Diagnostic olddefconfig
+identified five missing default-off settings (FIPS_SIGNATURE_SELFTEST,
+PKCS7_TEST_KEY, PKCS8_PRIVATE_KEY_PARSER, SECONDARY_TRUSTED_KEYRING,
+SYSTEM_EXTRA_CERTIFICATE). Fixed generic Linux 6.18 defaults on
+OpenWrt production branch `e8fd32fc638d4aa666201e291f279dbdd92f9e75`;
+independent main PR https://github.com/codeandsolder/openwrt-acer-wave-7/pull/55
+contains identical changes and has automatic merge enabled.
+
+A copied staging tree lacked the private LLVM directory. The kernel
+rustavailable target diagnosed missing libclang; changed the private
+OpenWrt build configuration to supported host LLVM selection
+(BPF_TOOLCHAIN_HOST, /usr, LLVM 23.1.4) rather than modifying kernel
+sources. Regenerated the target kernel configuration from the fixed
+OpenWrt source and resolved target profile, not the diagnostic config.
+Noninteractive syncconfig passes; RUST_IS_AVAILABLE and RUST are both y.
+All twelve signature prerequisites are built in; legacy CFG80211 and
+MAC80211 remain disabled. Actual profile, crypto and frame gates pass
+(WERROR=y, FRAME_WARN=2048). OpenWrt .vermagic is
+`99023198c9b18a01a96efe13a5b7d7e7`; resolved kernel config SHA-256
+`fb1e740057f8b0e2bba66b4f37312c7f387d3866c9c14d67459fae177a57942c`.
+The actual production Kbuild entered Rust binding and kernel compilation.
+
+Evidence: `/home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-native-kconfig-20261210-e8fd32fc`.
+Contains resolved configurations, failure log, diagnostic diff, fix,
+config gate receipt and hashes. The .vermagic is not yet a full symbol
+closure receipt; final kernel link, production module, APK, and images
+are still separately gated. Release source pin remains unchanged until
+#355 and its prerequisites are published.
