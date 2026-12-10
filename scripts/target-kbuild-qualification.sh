@@ -238,7 +238,8 @@ wave7_preflight() (
     done
     if [ "$phase" = production ]; then
         bash -c 'source "$1"; check_installed_package_identities "$2" "$3" "$4" "$5" "$6" &&
-            check_installed_kernel_abi "$6/installed-identities" "$6/installed-identities-index.json" "$7" "$8"' \
+            check_installed_kernel_abi "$6/installed-identities" "$6/installed-identities-index.json" "$7" "$8" &&
+            check_installed_kernel_payload "$2" "$3" "$4" "$6" "$7"' \
             sh "$scripts/wave7-production-package.sh" "$apk" "$image_root" "$work/repo" "$work/keys" "$work" \
             "$(cat "$kernel/include/config/kernel.release")" "$(cat "$kernel/.vermagic")"
         uv run --offline --no-project python -B "$scripts/wave7-userspace-closure.py" \

@@ -1507,3 +1507,52 @@ Evidence: /home/jan/build/wireless-redox/quality/coordinator-20261205/admissions
 Contract documentation: scripts/wave7/native-wireless-coldboot.md on
 the diagnostic OpenWrt branch. See #404 comment 7586027668 and #355
 comment 7586028607 for the exact shared handoff.
+
+### Diagnostic build recovery and exact installed kernel APK provenance
+
+Recovered the complete remotely checkpointed #272 branch at 21609014
+and the actual isolated OpenWrt diagnostic tree at ae5aaf09f2. The exact
+coordinated source remains b422395bd852a0e9b4f8d5a0b23038598c2d281f;
+#355 explicitly requests retaining this pin for the current image.
+Prior job job_529017d7debf timed out after starting target Kbuild.
+Resumed the original OpenWrt compile rule without removing its prepared
+kernel tree or compiled objects:
+
+    make -C target/linux/qualcommbe TOPDIR="$PWD" TARGET_BUILD=1 -j16 compile
+
+SentinelX job job_c0ab5038f540, explicit 3600s timeout, log
+diagnostic-kernel-resume-1455.log in the existing diagnostic admission
+directory. The original managed sccache wrapper remains selected.
+The .prepared hash remained 601f501bc67ec0be8f847ca36eade2da;
+the real diagnostic kernel configuration gate passes. Ordinary ABI
+99023198c9b18a01a96efe13a5b7d7e7 is distinct from diagnostic ABI
+4b259bfa0f6cca236dfb2f9fce39e341. Do not copy production kmod APKs.
+The previous diagnostic staging tree still contains ordinary APKs; after
+Kbuild, regenerate all in-tree kmods and kernel provider via the actual
+package/kernel/linux subdirectory recipe, plus the selected external
+gpio-button-hotplug and wireless-redox packages. Reassemble with real
+make package/install, then the native coldboot FIT image recipe.
+
+Both final admission paths now check the exact installed kernel APK
+against the linked kernel release/ABI and every installed kmod APK's
+dependency against that exact installed kernel version (including an
+empty built-in provider package). They also independently bind all
+installed module-tree files and built-in tables to their signed APK
+payload SHA-256s, rejecting any extra, missing, duplicated, linked, or
+modified module payload. The actual retained ordinary root passes all
+128 installed APK identities/signatures and 62 module-tree file digests
+(60 modules and two built-in tables), and is correctly rejected against
+the actual diagnostic ABI. Real signed-subset regression exercises the
+built-in crypto-hash provider, CMAC module, mismatched kernel ABI,
+missing/non-exact provider dependencies, same-length modified module,
+extra module, symlink and missing built-in table; all pass. Diagnostic
+admission also runs the exact pinned signed regulatory release/CMS
+verification against the actual kernel anchors. Independent positive
+regdb check on the retained pre-driver root against the diagnostic
+kernel source anchors passes; the final diagnostic image must repeat it.
+
+Evidence: full-abi-audit.log, full-payload-audit.log,
+ordinary-kernel-payload.tsv, inventory-payload-regression.log and
+regdb-diagnostic-anchors.log in the diagnostic admission directory.
+This is package/provenance qualification, not an emitted diagnostic FIT
+or physical radio result.

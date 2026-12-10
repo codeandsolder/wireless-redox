@@ -125,6 +125,67 @@ check_installed_kernel_abi() (
     ' "$metadata" || fail 'installed kmod APK ABI differs from linked kernel'
 )
 
+# Authenticate the actual image module bytes, not just its APK database
+# and loader compatibility. The signed ADB payload describes each regular
+# file with a SHA-256 digest; no extraction or trusting an installed list.
+# All original kernel module tree files have exactly one package owner.
+check_installed_kernel_payload() (
+    local apk=$1 root=$2 repo=$3 scratch=$4 release=$5
+    local expected="$scratch/kernel-payload.expected"
+    local actual="$scratch/kernel-payload.actual"
+    local module_root="$root/lib/modules"
+    local name version path hash bytes actual_hash
+    [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'invalid module release'
+    test -d "$root/lib" && test ! -L "$root/lib" &&
+        test -d "$module_root" && test ! -L "$module_root" ||
+        fail 'non-directory or linked module tree'
+    test -d "$module_root/$release" && test ! -L "$module_root/$release" ||
+        fail 'missing linked release module tree'
+    # No special nodes, symlinks or secondary release directories.
+    if find "$module_root" -mindepth 1 ! -type d ! -type f -print -quit | rg -q .; then
+        fail 'non-regular module tree object'
+    fi
+    : > "$expected"
+    while IFS=$'\t' read -r name version _; do
+        case "$name" in kernel|kmod-*) ;; *) continue ;; esac
+        "$apk" adbdump --format json "$repo/$name-$version.apk" |
+            jq -er --arg release "$release" --arg owner "$name" '
+                [ .paths[] |
+                    select((.name // "") == "lib/modules" or
+                           ((.name // "") | startswith("lib/modules/"))) |
+                    .name as $dir | (.files // [])[] |
+                    if ($dir == ("lib/modules/"+$release) or
+                        ($dir | startswith("lib/modules/"+$release+"/"))) and
+                       ($dir | split("/") | all(test("^[a-zA-Z0-9_.+-]+$") and .!="." and .!="..")) and
+                       (.name | test("^[a-zA-Z0-9_.+-]+$") and .!="." and .!="..") and
+                       ((.hash // "") | test("^[0-9a-f]{64}$")) and
+                       (.size | type=="number" and .>=0 and .==floor)
+                    then [$dir+"/"+.name, .hash, (.size|tostring), $owner] | @tsv
+                    else error("invalid module payload record in "+$owner) end
+                ] | join("\n")
+            ' | sed '/^$/d' >> "$expected" ||
+            fail "unable to authenticate kernel payload of $name"
+    done < "$scratch/installed-identities"
+    test -s "$expected" || fail 'empty signed module payload inventory'
+    LC_ALL=C sort -t $'\t' -k1,1 "$expected" -o "$expected"
+    awk -F '\t' 'seen[$1]++ {print "duplicate module payload owner: "$1 > "/dev/stderr"; exit 1}' "$expected" ||
+        fail 'ambiguous module payload ownership'
+    # A sorted exact path inventory catches both injected modules and
+    # missing built-in module tables. The bytes are checked separately.
+    (cd "$root" && find lib/modules -type f -print | LC_ALL=C sort) > "$actual"
+    cut -f1 "$expected" | cmp -s - "$actual" ||
+        fail 'installed module payload paths differ from authenticated APKs'
+    while IFS=$'\t' read -r path hash bytes name; do
+        test -f "$root/$path" && test ! -L "$root/$path" &&
+            test "$(stat -c %s "$root/$path")" = "$bytes" ||
+            fail "module payload size/type mismatch: $path ($name)"
+        actual_hash=$(sha256sum "$root/$path")
+        test "${actual_hash%% *}" = "$hash" ||
+            fail "module payload digest mismatch: $path ($name)"
+    done < "$expected"
+    printf 'All %s kernel module payload files match signed APKs\n' "$(wc -l < "$expected")"
+)
+
 # OpenWrt installs from an APK index. apk-tools 3.0.5 stores the first
 # 20 bytes of the index's 32-byte package identity as C:Q1 (base64).
 # Direct APK installs use a different digest; they are not the image

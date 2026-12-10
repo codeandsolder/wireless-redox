@@ -21,12 +21,12 @@ mkdir "$work/keys" "$work/root"
 cp "$test_tree/public-key.pem" "$work/keys/"
 # Real independent package subset, with ABI-suffixed libraries, and an
 # enabled package configuration option that is not itself a package.
-rg '^CONFIG_PACKAGE_(iw|libc|libgcc|libnl-tiny|libjson-c|TAR_GZIP|kmod-crypto-hash)=y$' "$config" > "$work/subset.config"
-for name in iw libc libgcc libnl-tiny libjson-c TAR_GZIP kmod-crypto-hash; do
+rg '^CONFIG_PACKAGE_(iw|libc|libgcc|libnl-tiny|libjson-c|TAR_GZIP|kmod-crypto-hash|kmod-crypto-cmac)=y$' "$config" > "$work/subset.config"
+for name in iw libc libgcc libnl-tiny libjson-c TAR_GZIP kmod-crypto-hash kmod-crypto-cmac; do
     rg -Fxq "CONFIG_PACKAGE_$name=y" "$work/subset.config"
 done
 packages=()
-for name in kernel libc libgcc1 iw libnl-tiny1 libjson-c5 kmod-crypto-hash; do
+for name in kernel libc libgcc1 iw libnl-tiny1 libjson-c5 kmod-crypto-hash kmod-crypto-cmac; do
     mapfile -t matches < <(find "$test_tree/bin" -type f -name "$name-[0-9]*.apk")
     test "${#matches[@]}" -eq 1
     packages+=("${matches[0]}")
@@ -45,7 +45,7 @@ apk_root() {
     "$apk" --root "$work/root" --arch "$arch" --keys-dir "$work/keys" --network=no \
         --logfile=no --repositories-file /dev/null --repository "file://$work/repo/packages.adb" "$@"
 }
-apk_root add --initdb --usermode --no-scripts kernel libc libgcc1 iw libnl-tiny1 libjson-c5 kmod-crypto-hash
+apk_root add --initdb --usermode --no-scripts kernel libc libgcc1 iw libnl-tiny1 libjson-c5 kmod-crypto-hash kmod-crypto-cmac
 check_selected_packages "$work/subset.config" "$inventory" "$apk" "$work/root" "$work"
 if check_selected_packages "$config" "$inventory" "$apk" "$work/root" "$work" > "$work/rejected" 2>&1; then
     echo 'Incomplete real production package set was accepted' >&2
@@ -129,6 +129,45 @@ for deps in '[]' '["kernel"]' '["kernel>=0"]' '["kernel=wrong"]' '["kernel=wrong
     fi
     rg -q 'wrong installed kmod kernel dependency: kmod-crypto-hash' "$work/rejected"
 done
+# Independently verify the installed module and built-in tables against
+# the signed original payload hashes. Mutations touch only this test root.
+check_installed_kernel_payload "$apk" "$work/root" "$work/repo" "$work" "$release"
+moddir="$work/root/lib/modules/$release"
+cmac="$moddir/cmac.ko"
+cp "$cmac" "$work/original-cmac"
+printf '\0' | dd of="$cmac" bs=1 count=1 conv=notrunc status=none
+# Installed database identities still agree with the signed APKs.
+check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/keys" "$work"
+if check_installed_kernel_payload "$apk" "$work/root" "$work/repo" "$work" "$release" > "$work/rejected" 2>&1; then
+    echo 'Modified same-size module accepted' >&2
+    exit 1
+fi
+rg -q 'module payload digest mismatch: .*cmac.ko' "$work/rejected"
+cp "$work/original-cmac" "$cmac"
+cp "$cmac" "$moddir/unowned.ko"
+if check_installed_kernel_payload "$apk" "$work/root" "$work/repo" "$work" "$release" > "$work/rejected" 2>&1; then
+    echo 'Unowned module accepted' >&2
+    exit 1
+fi
+rg -q 'installed module payload paths differ' "$work/rejected"
+rm "$moddir/unowned.ko"
+mv "$cmac" "$work/saved-cmac"
+ln -s "$work/saved-cmac" "$cmac"
+if check_installed_kernel_payload "$apk" "$work/root" "$work/repo" "$work" "$release" > "$work/rejected" 2>&1; then
+    echo 'Linked module accepted' >&2
+    exit 1
+fi
+rg -q 'non-regular module tree object' "$work/rejected"
+rm "$cmac"
+mv "$work/saved-cmac" "$cmac"
+mv "$moddir/modules.builtin" "$work/saved-builtin"
+if check_installed_kernel_payload "$apk" "$work/root" "$work/repo" "$work" "$release" > "$work/rejected" 2>&1; then
+    echo 'Missing built-in module table accepted' >&2
+    exit 1
+fi
+rg -q 'installed module payload paths differ' "$work/rejected"
+mv "$work/saved-builtin" "$moddir/modules.builtin"
+check_installed_kernel_payload "$apk" "$work/root" "$work/repo" "$work" "$release"
 # The actual target loader must resolve every dynamic executable using
 # only the installed target runtime, not a same-name host library.
 closure="$(dirname "$(realpath "$0")")/../wave7-userspace-closure.py"
@@ -143,4 +182,4 @@ fi
 jq -e '.failures | any(.file == "usr/sbin/iw")' "$work/elf-missing.json" >/dev/null
 mv "$work/saved-library" "$library"
 uv run --offline --no-project python -B "$closure" "$work/root" "$work/elf-closure.json"
-echo 'WAVE7 REAL APK PACKAGE INVENTORY, IDENTITY AND ELF CLOSURE PASS'
+echo 'WAVE7 REAL APK PACKAGE INVENTORY, IDENTITY, KERNEL PAYLOAD AND ELF CLOSURE PASS'
