@@ -2070,3 +2070,30 @@ rejection. Real captured inputs and the existing device model cover
 both conditions, valid flagged input, late cancellation, successful
 ACK, uncertain ACK and replaced owner. 63 focused tests, strict Clippy,
 formatting and diff checks pass on the recovered baseline.
+
+The native burst fixture now retains all three independently sampled
+ancillary words. The 65 existing measured records were joined one-to-one
+to the original nine mode-7 receipt files on the exact 48-byte TMR and
+32-byte PHY block (receipt capture offsets 136 and 48 respectively).
+Every key matched exactly once and all 65 receipts were consumed. The
+12 bytes from capture offset 80 are appended to each original 55-byte
+timing record; frame and terminal-feedback framing are unchanged.
+The resulting native-burst.bin is 22860 bytes, SHA256
+200c03b383322bcd03b49ded34bb5ffd54ebdb3751c6a7c99161a279fa223c7c.
+All recorded inputs decode with their independent flag read; toggling
+bit 25 in only that read is rejected. Transaction/binding tests also
+use the recorded PHY, ancillary, table and bias rather than copied
+constants. The first NZPjJa actual retained bias is zero, independently
+confirmed by report-1-timestamp-oracle.json; the previous modeled -32
+bias was not a property of that capture. The model still yields the
+original 90-tick estimator result and same expected timestamp pair.
+
+Prepared 6.18.64 x86 kernel build of wireless_mt7925.o passed with
+managed sccache and pinned toolchain: 694 functions, maximum frame
+1640 bytes against the 2048-byte limit; maximum emitted FTM frame
+792 bytes (Snapshot::observations), ReportTransaction::new 456 bytes,
+EngineTransaction::new 232 bytes. This is a core object check, not a
+fresh physical module/production backend qualification of generic methods.
+
+Final fixture regression: 28 base, 15 engine and 20 transaction tests
+passed, strict affected Clippy, formatting and diff checks passed.

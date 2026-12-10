@@ -711,41 +711,45 @@ fn coefficient_certificate_is_consumed_on_partial_upload_and_restored_only_on_su
     Ok(())
 }
 
-fn captured_report_input() -> Result<ReportInput, String> {
-    use wireless_ieee80211::scatter::Span;
-    use wireless_mt7925::ftm::{PhyTimingInput, TimingReport, correction::TableAdjustment};
+fn parse_report_input(tmr: &[u8; 48], timing: &[u8; 67]) -> Result<ReportInput, String> {
+    use wireless_mt7925::ftm::{PhyTimingInput, correction::TableAdjustment};
 
-    // Original first NZPjJa fresh report and coherent PHY/ancillary words.
-    // The test device supplies a controlled two-stage power prefix, whose
-    // independent RV32 estimator output is 90, rather than the live 1028.
-    let bytes = [
-        0x30, 0x00, 0x00, 0x27, 0xd4, 0x06, 0x40, 0x03, 0x02, 0x01, 0x4c, 0x04, 0x08, 0x5b, 0x70,
-        0x07, 0xd6, 0x35, 0x2e, 0x2e, 0x10, 0xc6, 0xa0, 0xc4, 0x00, 0x00, 0x1a, 0x10, 0x01, 0x07,
-        0x13, 0x41, 0x7e, 0x9a, 0xff, 0xff, 0xd1, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00,
-    ];
-    let report = TimingReport::parse(Span::linear(&bytes))
+    let report = TimingReport::parse(Span::linear(tmr))
         .map_err(|e| format!("{e:?}"))?
         .input();
+    let mut words = [0; 8];
+    for (dst, bytes) in words.iter_mut().zip(timing[..32].as_chunks::<4>().0) {
+        *dst = u32::from_le_bytes(*bytes);
+    }
+    let mut ancillary = [0; 3];
+    for (dst, bytes) in ancillary.iter_mut().zip(timing[55..].as_chunks::<4>().0) {
+        *dst = u32::from_le_bytes(*bytes);
+    }
     Ok(ReportInput {
         report,
         phy: PhyTimingInput {
-            words: [
-                1380,
-                2_097_154,
-                1_325_412_104,
-                1_602_452_480,
-                131_933_872,
-                67_371_008,
-                537_005_056,
-            ],
-            width_config: 2_147_483_648,
+            words: words[..7].try_into().map_err(|_| "PHY")?,
+            width_config: words[7],
         },
         physical: 0,
-        ancillary: [16_842_752, 2_149_553_972, 537_005_056],
-        table: TableAdjustment::Disabled,
-        bias: -32,
+        ancillary,
+        table: TableAdjustment::from_gate(timing[34], None).ok_or("table")?,
+        bias: i32::from_le_bytes(timing[35..39].try_into().map_err(|_| "bias")?),
     })
+}
+
+fn captured_report_input() -> Result<ReportInput, String> {
+    // Original first NZPjJa fresh report and independent raw PHY/ancillary
+    // reads. The test device supplies a controlled two-stage power prefix
+    // (original RV32 estimator output 90 rather than the live 1028).
+    let records = &include_bytes!("ftm/native-burst.bin")[3..];
+    let (len, rest) = records.split_first_chunk::<2>().ok_or("length")?;
+    let rest = rest
+        .get(usize::from(u16::from_le_bytes(*len))..)
+        .ok_or("frame")?;
+    let (tmr, rest) = rest.split_first_chunk::<48>().ok_or("TMR")?;
+    let (timing, _) = rest.split_first_chunk::<67>().ok_or("timing")?;
+    parse_report_input(tmr, timing)
 }
 
 #[test]
@@ -771,7 +775,7 @@ fn report_transaction_binds_correction_to_original_input_and_completed_owner() -
     assert_eq!(complete.measurement.estimate.raw(), 90);
     assert_eq!(complete.correction.pair.first, 3_298_870_772);
     assert_eq!(complete.correction.pair.second, 3_298_317_870);
-    assert_eq!(complete.correction.next_bias, -32);
+    assert_eq!(complete.correction.next_bias, 0);
     assert_eq!(complete.image, CoefficientImage::Normal);
     assert_eq!(complete.residual, 8);
     assert_eq!(device.resident, None);
@@ -969,7 +973,7 @@ fn binding_fixture() -> Result<BindingFixture, String> {
         .split_at_checked(usize::from(u16::from_le_bytes(*len)))
         .ok_or("frame")?;
     let (tmr, rest) = rest.split_first_chunk::<48>().ok_or("TMR")?;
-    let records = rest.get(55..).ok_or("timing input")?;
+    let (timing, records) = rest.split_first_chunk::<67>().ok_or("timing input")?;
     let (len, rest) = records.split_first_chunk::<2>().ok_or("next length")?;
     let next = rest
         .get(..usize::from(u16::from_le_bytes(*len)))
@@ -980,11 +984,7 @@ fn binding_fixture() -> Result<BindingFixture, String> {
         .map_err(|e| format!("{e:?}"))?;
     let feedback = Ftm::parse(Frame::parse(&next[next_rx.offset..]).map_err(|e| format!("{e:?}"))?)
         .map_err(|e| format!("{e:?}"))?;
-    let report = TimingReport::parse(Span::linear(tmr))
-        .map_err(|e| format!("{e:?}"))?
-        .input();
-    let input = captured_report_input()?;
-    assert_eq!(report, input.report);
+    let input = parse_report_input(tmr, timing)?;
 
     let one = NonZeroU64::MIN;
     let id = ExchangeId {
@@ -1153,8 +1153,6 @@ fn retired_report_is_attributed_once_to_original_frame_and_shared_feedback_owner
 }
 
 fn terminal_fixture() -> Result<(BindingFixture, Stamp, Stamp), String> {
-    use wireless_mt7925::ftm::{PhyTimingInput, correction::TableAdjustment};
-
     let mut data = &include_bytes!("ftm/native-burst.bin")[..];
     while let Some((header, rest)) = data.split_first_chunk::<3>() {
         data = rest;
@@ -1165,7 +1163,7 @@ fn terminal_fixture() -> Result<(BindingFixture, Stamp, Stamp), String> {
                 .split_at_checked(usize::from(u16::from_le_bytes(*len)))
                 .ok_or("frame")?;
             let (tmr, rest) = rest.split_first_chunk::<48>().ok_or("TMR")?;
-            let (timing, rest) = rest.split_first_chunk::<55>().ok_or("timing")?;
+            let (timing, rest) = rest.split_first_chunk::<67>().ok_or("timing")?;
             data = rest;
             last = Some((raw, tmr, timing));
         }
@@ -1185,24 +1183,7 @@ fn terminal_fixture() -> Result<(BindingFixture, Stamp, Stamp), String> {
         let feedback =
             Ftm::parse(Frame::parse(&next[feedback_rx.offset..]).map_err(|e| format!("{e:?}"))?)
                 .map_err(|e| format!("{e:?}"))?;
-        let report = TimingReport::parse(Span::linear(tmr))
-            .map_err(|e| format!("{e:?}"))?
-            .input();
-        let mut words = [0; 8];
-        for (dst, bytes) in words.iter_mut().zip(timing[..32].as_chunks::<4>().0) {
-            *dst = u32::from_le_bytes(*bytes);
-        }
-        let input = ReportInput {
-            report,
-            phy: PhyTimingInput {
-                words: words[..7].try_into().map_err(|_| "PHY")?,
-                width_config: words[7],
-            },
-            physical: 0,
-            ancillary: [16_842_752, 2_149_549_928, 537_005_056],
-            table: TableAdjustment::from_gate(timing[34], None).ok_or("table")?,
-            bias: i32::from_le_bytes(timing[35..39].try_into().map_err(|_| "bias")?),
-        };
+        let input = parse_report_input(tmr, timing)?;
         let mut expected = binding_fixture()?.expected;
         expected.dialog = frame.dialog().ok_or("last dialog")?;
         expected.started.ticks = 2_721_166_145_277;
