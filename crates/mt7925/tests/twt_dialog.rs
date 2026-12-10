@@ -888,6 +888,16 @@ mod exchange {
     type TestTransport<'a, 'b, 'c> =
         SessionTransport<'a, DmaLink<'b, Backend, Wire, &'c mut [DmaSlot<Owners<usize>>]>>;
 
+    fn ring(
+        kind: RingKind,
+        base: u64,
+        slots: &mut [DmaSlot<Owners<usize>>],
+        backend: Backend,
+    ) -> TestResult<TestRing<'_>> {
+        let memory = checked(RingMemory::new(kind, base, kind.spec().count * 16))?;
+        checked(Ring::new_after_reset(memory, slots, 0, backend))
+    }
+
     fn run<R>(
         wire: &mut Wire,
         epoch: Epoch,
@@ -899,15 +909,6 @@ mod exchange {
         let mut fw_slots = (0..RingKind::TxFirmware.spec().count)
             .map(|_| DmaSlot::empty())
             .collect::<Vec<_>>();
-        fn ring(
-            kind: RingKind,
-            base: u64,
-            slots: &mut [DmaSlot<Owners<usize>>],
-            backend: Backend,
-        ) -> TestResult<TestRing<'_>> {
-            let memory = checked(RingMemory::new(kind, base, kind.spec().count * 16))?;
-            checked(Ring::new_after_reset(memory, slots, 0, backend))
-        }
         let mut mcu = ring(RingKind::TxMcu, 0x10000, &mut mcu_slots, wire.mcu.clone())?;
         let mut firmware = ring(
             RingKind::TxFirmware,
@@ -1148,7 +1149,7 @@ mod exchange {
                 });
                 match status {
                     Some(status) => {
-                        assert_eq!(result, Err(ExchangeFailure::Status(u32::from(status))))
+                        assert_eq!(result, Err(ExchangeFailure::Status(u32::from(status))));
                     }
                     None => assert_eq!(
                         result,

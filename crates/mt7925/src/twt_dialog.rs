@@ -582,6 +582,7 @@ impl<E> ExchangeFailure<E> {
 }
 
 /// A matching unified result acknowledged a particular prepared command.
+///
 /// This is deliberately not an Applied value: the firmware table, peer
 /// negotiation and exact cleanup scope still require independent evidence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -778,8 +779,9 @@ impl TsfQuery {
 }
 
 /// Original acknowledged station BSS and its independently resolved
-/// hardware-BSSID selector. Reading a raw TSF does not establish a shared
-/// clock epoch or prove association, wakefulness or a service window.
+/// hardware-BSSID selector.
+///
+/// Reading a raw TSF does not establish a shared clock epoch or prove association, wakefulness or a service window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TsfBinding {
     interface: Station,
