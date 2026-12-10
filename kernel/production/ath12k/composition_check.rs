@@ -152,3 +152,18 @@ static REO_CACHE: fn(
     &mut pre_off::Owner,
     &pre_off::Pair<'_, Protocol>,
 ) -> Result<[wireless_ath12k::reo::CacheFlush; 2]> = pre_off::Owner::flush_reo;
+
+// Code-generate the original paired parser flush and bracketed idle
+// observation, without manufacturing an aggregate or fabric witness.
+#[used]
+static PARSER_CACHE: fn(
+    &mut pre_off::PoweredStops,
+    &pre_off::Pair<'_, Protocol>,
+) -> Result<[dp_hw::wbm::ParserCache; 2]> = pre_off::PoweredStops::flush_parser;
+
+#[used]
+static IDLE_OBSERVATION: fn(
+    &mut pre_off::PoweredStops,
+    &pre_off::Pair<'_, Protocol>,
+) -> Result<[dp_hw::observation::IdleObservation; 2]> =
+    pre_off::PoweredStops::observe_idle_after_parser;

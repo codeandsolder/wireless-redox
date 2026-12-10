@@ -889,6 +889,41 @@ impl Mapping {
         Ok(observed)
     }
 
+    /// Read the original powered parser cache controls through the same
+    /// verified fixed windows as the retained WBM rings.
+    pub(super) fn observe_parser_cache(&self) -> Result<dp_hw::wbm::ParserCache> {
+        self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::wbm::ParserCache::read(self.boot, |register| self.read_register(register))
+                .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// The mode-20 ordinary cache-1 flush only. Require the exact
+    /// original baseline, preserve cache-2 disable, never force a
+    /// response. The retained paired session records the attempt
+    /// before entering this method.
+    pub(super) fn request_parser_cache(&self) -> Result {
+        if !self.observe_parser_cache()?.baseline() {
+            return Err(EBUSY);
+        }
+        let register = Register {
+            space: wireless_ath12k::srng_hw::Space::Device,
+            offset: 0x00a3_4074,
+        };
+        if self.read_register(register)? != 4 {
+            return Err(EBUSY);
+        }
+        self.write_register(register, 5)?;
+        let observed = self.read_register(register)?;
+        self.verify_fixed_windows()?;
+        if !matches!(observed, 4 | 5) {
+            return Err(EIO);
+        }
+        Ok(())
+    }
+
     /// Sample MLO endpoint occupancy and gate state in the original mapping.
     pub(super) fn observe_wbm_progress(&self) -> Result<dp_hw::wbm::Progress> {
         self.verify_fixed_windows()?;
@@ -917,10 +952,9 @@ impl Mapping {
     /// Observe the firmware-established TQM prefetch gate through host MMIO.
     pub(super) fn observe_tqm_prefetch(&self) -> Result<dp_hw::tqm::Observation> {
         let chip = self.verify_fixed_windows()?;
-        let observed = dp_hw::tqm::Observation::read(self.boot, chip, |register| {
-            self.read_register(register)
-        })
-        .map_err(peer_observation_error)?;
+        let observed =
+            dp_hw::tqm::Observation::read(self.boot, chip, |register| self.read_register(register))
+                .map_err(peer_observation_error)?;
         self.verify_fixed_windows()?;
         Ok(observed)
     }
@@ -931,9 +965,11 @@ impl Mapping {
         family: wireless_ath12k::qmi::diagnostic::PeerMlo,
     ) -> Result<dp_hw::peer::admission::HostSample> {
         let chip = self.verify_fixed_windows()?;
-        let observed = dp_hw::peer::admission::HostSample::read(self.boot, chip, family, |register| {
-            self.read_register(register)
-        }).map_err(peer_observation_error)?;
+        let observed =
+            dp_hw::peer::admission::HostSample::read(self.boot, chip, family, |register| {
+                self.read_register(register)
+            })
+            .map_err(peer_observation_error)?;
         self.verify_fixed_windows()?;
         Ok(observed)
     }
@@ -941,10 +977,9 @@ impl Mapping {
     /// Read the original firmware-owned REO MLO inputs.
     pub(super) fn observe_reo_inputs(&self) -> Result<dp_hw::peer::Inventory<2>> {
         self.verify_fixed_windows()?;
-        let observed = dp_hw::peer::Inventory::read_reo(self.boot, |register| {
-            self.read_register(register)
-        })
-        .map_err(peer_observation_error)?;
+        let observed =
+            dp_hw::peer::Inventory::read_reo(self.boot, |register| self.read_register(register))
+                .map_err(peer_observation_error)?;
         self.verify_fixed_windows()?;
         Ok(observed)
     }

@@ -444,6 +444,8 @@ pub(crate) struct PoweredStops {
     ce: [fence::PoweredCe; 2],
     sources: [Option<KBox<wireless_ath12k::dp_hw::HostSourceStop>>; 2],
     wbm: KBox<wireless_ath12k::dp_hw::wbm::admission::Session>,
+    parser: wireless_ath12k::dp_hw::wbm::parser::Session,
+    parser_deadline: Option<u64>,
 }
 
 impl PoweredStops {
@@ -457,6 +459,10 @@ impl PoweredStops {
             GFP_KERNEL,
         )?;
         Ok(Self {
+            parser: wireless_ath12k::dp_hw::wbm::parser::Session::new(
+                pre_off.origins.map(|origin| origin.boot),
+            ),
+            parser_deadline: None,
             pre_off,
             ce: pair.resources().map(fence::PoweredCe::new),
             sources: [None, None],
@@ -507,5 +513,81 @@ impl PoweredStops {
         )?;
         self.pre_off.verify_after_off(pair)?;
         Ok(())
+    }
+
+    /// Hold the actual mode-20 parser cache-1 completion after the
+    /// original powered local and peer gates. This is separate from
+    /// the mandatory stop: no aggregate idle or fabric proof follows.
+    /// No remoteproc transition lock is held during the bounded wait.
+    #[inline(never)]
+    pub(crate) fn flush_parser<P: htc::Protocol>(
+        &mut self,
+        pair: &Pair<'_, P>,
+    ) -> Result<[wireless_ath12k::dp_hw::wbm::ParserCache; 2]> {
+        use kernel::time::{ClockSource, Delta, Monotonic, delay};
+        use wireless_ath12k::dp_hw::wbm::parser::Progress;
+        self.halt(pair)?;
+        let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)?;
+        // Physical trial: 1000 polls separated by 50 microseconds.
+        // One absolute deadline is retained across every retry.
+        let deadline = *self
+            .parser_deadline
+            .get_or_insert(now.saturating_add(50_000_000));
+        loop {
+            match self.parser_step(pair, deadline)? {
+                Progress::Held(samples) => return Ok(samples),
+                Progress::Waiting => delay::fsleep(Delta::from_micros(50)),
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn parser_step<P: htc::Protocol>(
+        &mut self,
+        pair: &Pair<'_, P>,
+        deadline: u64,
+    ) -> Result<wireless_ath12k::dp_hw::wbm::parser::Progress> {
+        self.pre_off.verify_after_off(pair)?;
+        let [first, second] = &mut self.ce;
+        let [first_stop, second_stop] = &self.sources;
+        let stops = [
+            first_stop.as_deref().ok_or(EINVAL)?,
+            second_stop.as_deref().ok_or(EINVAL)?,
+        ];
+        let progress = first.parser_step_group(
+            second,
+            pair.firmware(),
+            stops,
+            &mut self.wbm,
+            &mut self.parser,
+            deadline,
+        )?;
+        self.pre_off.verify_after_off(pair)?;
+        Ok(progress)
+    }
+
+    /// Read the actual paired common idle controller only after
+    /// reobserving the original parser and local/peer closure. This
+    /// does not write an idle request or authorize physical retirement.
+    #[inline(never)]
+    pub(crate) fn observe_idle_after_parser<P: htc::Protocol>(
+        &mut self,
+        pair: &Pair<'_, P>,
+    ) -> Result<[wireless_ath12k::dp_hw::observation::IdleObservation; 2]> {
+        use wireless_ath12k::dp_hw::wbm::parser::Progress;
+        let deadline = self.parser_deadline.ok_or(EINVAL)?;
+        // A read-only observation after a previously completed parser
+        // request; never initiate a new parser request here.
+        if !self.parser.held() {
+            return Err(EBUSY);
+        }
+        if !matches!(self.parser_step(pair, deadline)?, Progress::Held(_)) {
+            return Err(EBUSY);
+        }
+        let observed = fence::observe_group_umac_idle(pair.resources(), pair.firmware())?;
+        if !matches!(self.parser_step(pair, deadline)?, Progress::Held(_)) {
+            return Err(EBUSY);
+        }
+        Ok(observed)
     }
 }

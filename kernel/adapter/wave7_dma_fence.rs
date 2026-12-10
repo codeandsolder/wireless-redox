@@ -305,8 +305,9 @@ mod linux {
         second: &dp_hw::wbm::Progress,
         out: &mut Option<dp_hw::wbm::GroupProgress>,
     ) -> Result {
-        *out = Some(dp_hw::wbm::GroupProgress::correlate(boots, [*first, *second])
-            .map_err(|_| EINVAL)?);
+        *out = Some(
+            dp_hw::wbm::GroupProgress::correlate(boots, [*first, *second]).map_err(|_| EINVAL)?,
+        );
         Ok(())
     }
 
@@ -326,8 +327,7 @@ mod linux {
         firmware[0].with_powered_group(firmware[1], || {
             let first = owners[0].with(|armed| armed.fixed_mapping()?.observe_tqm())?;
             let second = owners[1].with(|armed| armed.fixed_mapping()?.observe_tqm())?;
-            dp_hw::peer::Inventory::<4>::correlate(boots, [&first, &second])
-                .map_err(|_| EINVAL)?;
+            dp_hw::peer::Inventory::<4>::correlate(boots, [&first, &second]).map_err(|_| EINVAL)?;
             *out = Some([first, second]);
             Ok(())
         })
@@ -363,8 +363,10 @@ mod linux {
             validate_powered_member(owner, member)?;
         }
         firmware[0].with_powered_group(firmware[1], || {
-            let first = owners[0].with(|armed| armed.fixed_mapping()?.observe_peer_mlo_admission(family))?;
-            let second = owners[1].with(|armed| armed.fixed_mapping()?.observe_peer_mlo_admission(family))?;
+            let first = owners[0]
+                .with(|armed| armed.fixed_mapping()?.observe_peer_mlo_admission(family))?;
+            let second = owners[1]
+                .with(|armed| armed.fixed_mapping()?.observe_peer_mlo_admission(family))?;
             Ok([first, second])
         })
     }
@@ -376,9 +378,8 @@ mod linux {
         firmware: &UserPd,
     ) -> Result<dp_hw::peer::Inventory<2>> {
         validate_powered_member(owner, firmware)?;
-        let observed = firmware.with_powered(|| {
-            owner.with(|armed| armed.fixed_mapping()?.observe_reo_inputs())
-        })?;
+        let observed = firmware
+            .with_powered(|| owner.with(|armed| armed.fixed_mapping()?.observe_reo_inputs()))?;
         if observed.boot != owner.boot() {
             return Err(EINVAL);
         }
@@ -406,7 +407,9 @@ mod linux {
         type Error = Error;
 
         fn sample(&mut self, member: usize) -> Result<dp_hw::wbm::Progress> {
-            self.0.get(member).ok_or(EINVAL)?
+            self.0
+                .get(member)
+                .ok_or(EINVAL)?
                 .with(|armed| armed.fixed_mapping()?.observe_wbm_progress())
         }
 
@@ -418,8 +421,38 @@ mod linux {
             expected: u32,
         ) -> Result<u32> {
             self.0.get(member).ok_or(EINVAL)?.with(|armed| {
-                armed.fixed_mapping()?.clear_mlo_bits(register, mask, expected)
+                armed
+                    .fixed_mapping()?
+                    .clear_mlo_bits(register, mask, expected)
             })
+        }
+    }
+
+    impl dp_hw::wbm::parser::Io for MloIo<'_> {
+        type Error = Error;
+
+        fn sample(&mut self, member: usize) -> Result<dp_hw::wbm::ParserCache> {
+            self.0
+                .get(member)
+                .ok_or(EINVAL)?
+                .with(|armed| armed.fixed_mapping()?.observe_parser_cache())
+        }
+
+        fn request(&mut self, member: usize) -> Result {
+            self.0
+                .get(member)
+                .ok_or(EINVAL)?
+                .with(|armed| armed.fixed_mapping()?.request_parser_cache())
+        }
+    }
+
+    fn parser_error(error: dp_hw::wbm::parser::Error<Error>) -> Error {
+        use dp_hw::wbm::parser::Error as ParserError;
+        match error {
+            ParserError::Access(error) => error,
+            ParserError::Foreign => EINVAL,
+            ParserError::Changed | ParserError::Lost => EBUSY,
+            ParserError::Timeout => ETIMEDOUT,
         }
     }
 
@@ -696,12 +729,65 @@ mod linux {
             firmware[0].with_powered_group(firmware[1], || {
                 self.verify_receive_held(stops[0])?;
                 peer.verify_receive_held(stops[1])?;
-                admission.close(&mut MloIo([&self.owner, &peer.owner]))
+                admission
+                    .close(&mut MloIo([&self.owner, &peer.owner]))
                     .map_err(admission_error)?;
                 self.verify_receive_held(stops[0])?;
                 peer.verify_receive_held(stops[1])?;
-                admission.verify_closed(&mut MloIo([&self.owner, &peer.owner]))
+                admission
+                    .verify_closed(&mut MloIo([&self.owner, &peer.owner]))
                     .map_err(admission_error)
+            })
+        }
+
+        /// Advance only one ordinary parser-cache request under the
+        /// original powered pair. Verify every earlier local gate on
+        /// both chips, before and after the operation.
+        #[inline(never)]
+        pub(crate) fn parser_step_group(
+            &mut self,
+            peer: &mut Self,
+            firmware: [&UserPd; 2],
+            stops: [&dp_hw::HostSourceStop; 2],
+            admission: &mut dp_hw::wbm::admission::Session,
+            parser: &mut dp_hw::wbm::parser::Session,
+            deadline_ns: u64,
+        ) -> Result<dp_hw::wbm::parser::Progress> {
+            use kernel::time::{ClockSource, Monotonic};
+            validate_group(firmware[0], firmware[1])?;
+            let boots = [self.owner.boot(), peer.owner.boot()];
+            if admission.boots() != boots || parser.boots() != boots {
+                return Err(EINVAL);
+            }
+            for ((session, member), stop) in [&*self, &*peer].into_iter().zip(firmware).zip(stops) {
+                validate_powered_member(&session.owner, member)?;
+                if stop.boot() != session.owner.boot() {
+                    return Err(EINVAL);
+                }
+            }
+            firmware[0].with_powered_group(firmware[1], || {
+                self.verify_receive_held(stops[0])?;
+                peer.verify_receive_held(stops[1])?;
+                admission
+                    .verify_closed(&mut MloIo([&self.owner, &peer.owner]))
+                    .map_err(admission_error)?;
+                let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)?;
+                let progress = parser
+                    .advance(&mut MloIo([&self.owner, &peer.owner]), now, deadline_ns)
+                    .map_err(parser_error)?;
+                self.verify_receive_held(stops[0])?;
+                peer.verify_receive_held(stops[1])?;
+                admission
+                    .verify_closed(&mut MloIo([&self.owner, &peer.owner]))
+                    .map_err(admission_error)?;
+                if matches!(progress, dp_hw::wbm::parser::Progress::Held(_)) {
+                    return Ok(dp_hw::wbm::parser::Progress::Held(
+                        parser
+                            .verify(&mut MloIo([&self.owner, &peer.owner]))
+                            .map_err(parser_error)?,
+                    ));
+                }
+                Ok(progress)
             })
         }
 
@@ -736,9 +822,8 @@ mod linux {
 #[cfg(not(test))]
 pub(crate) use linux::{
     Observation, PoweredCe, observe, observe_group_peer_admission, observe_group_tqm,
-    observe_group_tqm_prefetch, observe_group_umac_idle, observe_group_wbm, observe_powered_ce, observe_powered_reo_inputs,
-    observe_powered_umac,
-    observe_powered_wbm,
+    observe_group_tqm_prefetch, observe_group_umac_idle, observe_group_wbm, observe_powered_ce,
+    observe_powered_reo_inputs, observe_powered_umac, observe_powered_wbm,
 };
 
 #[cfg(test)]
