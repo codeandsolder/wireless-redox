@@ -81,7 +81,7 @@ fn discovery_events_with_link(link: u16) -> Result<[Vec<u8>; 2], String> {
     discovery_events_with_pdev(link, 42)
 }
 
-fn discovery_events_with_pdev(link: u16, pdev: u16) -> Result<[Vec<u8>; 2], String> {
+pub fn discovery_events_with_pdev(link: u16, pdev: u16) -> Result<[Vec<u8>; 2], String> {
     let mut fields = [0; 32];
     fields[9] = 4;
     let base = event(

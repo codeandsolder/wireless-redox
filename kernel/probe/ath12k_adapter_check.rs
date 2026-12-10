@@ -942,6 +942,25 @@ mod startup_codegen {
     ) -> core::result::Result<(), wireless_ath12k::twt_dialog::Error> =
         TwtDialogs::retire_fenced;
     #[used]
+    static PEER_PRIORITY_PREPARE: fn(
+        &Controller,
+        &[&Controller],
+        wireless_ath12k::peer_link_priority::Projection<'_>,
+        &mut [u8],
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> =
+        Controller::prepare_peer_link_priority;
+    #[used]
+    static PEER_PRIORITY_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut htc::Pending,
+        &[&Controller],
+        &[wireless_ath12k::peer::LinkId],
+        &wireless_mac80211::link_reconfiguration::Authority,
+        &wireless_mac80211::tid_link::Authority,
+    ) -> core::result::Result<bool, htc::PublishError> =
+        Controller::publish_peer_link_priority;
+    #[used]
     static TWT_DIALOG_PREPARE: fn(
         &Controller,
         &TwtDialogs,
