@@ -175,3 +175,192 @@ fn original_initiation_events_are_not_stage_acknowledgements() -> Result<(), Str
     }
     Ok(())
 }
+
+#[path = "support/umac_recovery.rs"]
+mod recovery_fixture;
+
+use recovery::{Pair, PairFailure, PairProgress};
+use recovery_fixture::{Event, Firmware};
+
+fn pair() -> Result<(Pair, Firmware), String> {
+    let hybrid = setup()?;
+    let integrated = Setup::new(
+        BootIdentity {
+            device: BOOT.device.saturating_add(1),
+            ..BOOT
+        },
+        DmaRegion::new(0x12_3456_8800, 12).map_err(|e| format!("{e:?}"))?,
+        Chip::Ipq5332,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    Ok((
+        Pair::new(integrated, hybrid).map_err(|e| format!("{e:?}"))?,
+        Firmware::new([integrated, hybrid]),
+    ))
+}
+
+fn advance(pair: &mut Pair, fw: &mut Firmware) -> Result<PairProgress, String> {
+    pair.advance(fw).map_err(|e| format!("{e:?}"))
+}
+
+#[test]
+fn paired_recovery_waits_for_both_real_host_operations_before_acknowledgement() -> Result<(), String>
+{
+    let (mut pair, mut fw) = pair()?;
+    let [a, b] = fw.members;
+    assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+    assert_eq!(fw.events, []);
+    fw.request(1, 8);
+    assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Started);
+    assert_eq!(fw.events[0], Event::Consume(b));
+    let [Event::Start(start_a), Event::Start(start_b)] = fw.events[1..3] else {
+        return Err("missing paired starts".into());
+    };
+    assert_eq!(start_a.setup(), a);
+    assert_eq!(start_b.setup(), b);
+    assert_eq!(start_a.encode(), [0x22, 2, 0, 0]);
+    assert_eq!(start_b.encode(), [0x22, 3, 0, 0]);
+    assert_eq!(start_a.serial(), start_b.serial());
+    assert_eq!(fw.words, [recovery::initial_mailbox(); 2]);
+
+    for stage in [
+        Stage::PreReset,
+        Stage::PostResetStart,
+        Stage::PostResetComplete,
+    ] {
+        fw.events.clear();
+        // One target can reach the next stage before its peer consumes the
+        // previous ACK. No host reset action is allowed yet.
+        fw.words[0][8..12].fill(0);
+        fw.request(0, stage as u32);
+        assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+        assert_eq!(fw.events, []);
+        fw.words[1][8..12].fill(0);
+        fw.request(1, stage as u32);
+        assert_eq!(
+            advance(&mut pair, &mut fw)?,
+            PairProgress::StageReady(stage)
+        );
+        assert_eq!(fw.events, []);
+        fw.host_done = [true, false];
+        assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+        assert_eq!(fw.events, [Event::Host(a, stage), Event::Host(b, stage)]);
+        assert_eq!(fw.words[0][8..12], [0; 4]);
+        assert_eq!(fw.words[1][8..12], [0; 4]);
+        fw.host_done[1] = true;
+        assert_eq!(
+            advance(&mut pair, &mut fw)?,
+            PairProgress::Acknowledged(stage)
+        );
+        assert_eq!(
+            fw.events,
+            [
+                Event::Host(a, stage),
+                Event::Host(b, stage),
+                Event::Host(b, stage),
+                Event::Ack(a, stage),
+                Event::Ack(b, stage),
+            ]
+        );
+        for words in fw.words {
+            assert_eq!(words[4..8], [0; 4]);
+            assert_eq!(words[8..12], (stage as u32).to_le_bytes());
+        }
+    }
+    assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+    fw.words[0][8..12].fill(0);
+    assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+    fw.words[1][8..12].fill(0);
+    assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Recovered);
+
+    // Repeated recovery must come from another firmware initiation. It
+    // uses a new serial and the actual new initiating member and reason.
+    fw.events.clear();
+    fw.request(0, 16);
+    assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Started);
+    assert_eq!(fw.events[0], Event::Consume(a));
+    let [Event::Start(next_a), Event::Start(next_b)] = fw.events[1..3] else {
+        return Err("missing second paired starts".into());
+    };
+    assert_eq!(next_a.encode(), [0x22, 1, 0, 0]);
+    assert_eq!(next_b.encode(), [0x22, 0, 0, 0]);
+    assert!(next_a.serial() > start_a.serial());
+    assert_eq!(next_a.serial(), next_b.serial());
+    Ok(())
+}
+
+#[test]
+fn unsolicited_out_of_order_or_mixed_notifications_fault_without_writes() -> Result<(), String> {
+    for requests in [[1, 0], [8, 8], [16, 8], [9, 0], [0, 0x8000_0000]] {
+        let (mut pair, mut fw) = pair()?;
+        fw.request(0, requests[0]);
+        fw.request(1, requests[1]);
+        let before = fw.words;
+        assert_eq!(pair.advance(&mut fw), Err(PairFailure::Protocol));
+        assert_eq!(fw.events, []);
+        assert_eq!(fw.words, before);
+        fw.words = [recovery::initial_mailbox(); 2];
+        assert_eq!(pair.advance(&mut fw), Err(PairFailure::Faulted));
+        assert_eq!(fw.events, []);
+    }
+
+    let (mut pair, mut fw) = pair()?;
+    fw.request(0, 8);
+    assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Started);
+    fw.events.clear();
+    fw.request(0, 1);
+    fw.request(1, 2);
+    assert_eq!(pair.advance(&mut fw), Err(PairFailure::Protocol));
+    assert_eq!(fw.events, []);
+    Ok(())
+}
+
+#[test]
+fn failed_host_stage_or_uncertain_ack_cannot_restart_or_acknowledge_other_member()
+-> Result<(), String> {
+    for fail_ack in [false, true] {
+        let (mut pair, mut fw) = pair()?;
+        let [a, b] = fw.members;
+        fw.request(0, 8);
+        assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Started);
+        fw.request(0, 1);
+        fw.request(1, 1);
+        assert_eq!(
+            advance(&mut pair, &mut fw)?,
+            PairProgress::StageReady(Stage::PreReset)
+        );
+        fw.events.clear();
+        fw.fail = Some(if fail_ack {
+            Event::Ack(a, Stage::PreReset)
+        } else {
+            Event::Host(b, Stage::PreReset)
+        });
+        assert_eq!(
+            pair.advance(&mut fw),
+            Err(PairFailure::Backend("injected failure"))
+        );
+        assert!(!fw.events.contains(&Event::Ack(b, Stage::PreReset)));
+        assert_eq!(fw.words[1][4..8], [1, 0, 0, 0]);
+        assert_eq!(fw.words[1][8..12], [0; 4]);
+        if !fail_ack {
+            assert!(!fw.events.contains(&Event::Ack(a, Stage::PreReset)));
+        }
+        let count = fw.events.len();
+        fw.fail = None;
+        assert_eq!(pair.advance(&mut fw), Err(PairFailure::Faulted));
+        assert_eq!(fw.events.len(), count);
+    }
+    Ok(())
+}
+
+#[test]
+fn terminal_invalidation_never_publishes_pending_recovery_work() -> Result<(), String> {
+    let (mut pair, mut fw) = pair()?;
+    fw.request(0, 16);
+    pair.invalidate();
+    assert_eq!(pair.advance(&mut fw), Err(PairFailure::Faulted));
+    assert_eq!(fw.words[0][4..8], [16, 0, 0, 0]);
+    assert_eq!(fw.events, []);
+    assert!(Pair::new(fw.members[1], fw.members[0]).is_err());
+    Ok(())
+}
