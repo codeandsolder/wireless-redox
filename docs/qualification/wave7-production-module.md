@@ -577,3 +577,13 @@ journal after switch. No live RF, real ART reading, or physical fence is
 claimed by this guest. ARM64 original adapter and production module
 objects compile; full native module registration still requires #354
 and concrete upper composition. No diagnostic frontend was substituted.
+
+Combined integration candidate 50567969d7669aa6baf9d7b78f96b83d31009a5f
+incorporates the exact pending #356/#357/#361 implementations and the
+new service/HTC changes. The #357 status path now also checks
+Phase::is_private(), including PrivateClosing. All seven ARM64 objects
+emit compiler stack metadata: 4996 frames, maximum adapter frame 2016 B;
+ath12k/mac80211/cfg80211/ieee80211/mt7925 maxima 1952/1744/1456/544/1072 B.
+Candidate pushed, scratch worktree removed, 88 MiB regenerable outputs
+removed; original evidence logs retained. This is separate integration
+qualification, not publication or a live hardware test.
