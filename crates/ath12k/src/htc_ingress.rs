@@ -119,6 +119,11 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Calibration-version response consumed by the original transport.
+    CalibrationVersion {
+        /// Transmit pipe to poll after consumption.
+        poll_tx_pipe: u8,
+    },
     /// Radar observed by the original firmware physical radio.
     Radar {
         /// Original boot/PDEV observation, retained without a packet borrow.
@@ -232,6 +237,9 @@ impl Event {
                 payload: Extent::htc(payload),
                 poll_tx_pipe,
             },
+            Inbound::CalibrationVersion { poll_tx_pipe } => {
+                Self::CalibrationVersion { poll_tx_pipe }
+            }
             Inbound::Radar {
                 observation,
                 poll_tx_pipe,

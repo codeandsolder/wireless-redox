@@ -463,32 +463,66 @@ pub trait Loader {
     fn request(&mut self, path: &Name<PATH_BYTES>) -> Result<Option<Self::Blob>, Self::Error>;
 }
 
+/// The actual source selected by the native loader, not a reconstruction
+/// from the target ID or the contents of a subsequently reopened file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArtifactSource {
+    /// Platform INI file.
+    Ini,
+    /// Selected record inside the board container.
+    Container {
+        /// Board or regulatory namespace.
+        namespace: Namespace,
+        /// Actual matched name priority.
+        matched: Match,
+    },
+    /// Selected standalone board or regulatory file.
+    Standalone(Namespace),
+    /// Per-device calibration filename.
+    DeviceCalibration,
+    /// Hardware profile's default calibration filename.
+    DefaultCalibration,
+}
+
 /// Retain an original firmware allocation and its validated selected extent.
 #[derive(Debug)]
 pub struct Selected<B> {
     blob: B,
     range: Range<usize>,
+    source: ArtifactSource,
 }
 
 impl<B: AsRef<[u8]>> Selected<B> {
-    fn new(blob: B, range: Range<usize>) -> Result<Self, Error> {
+    fn new(blob: B, range: Range<usize>, source: ArtifactSource) -> Result<Self, Error> {
         if range.is_empty() {
             return Err(Error::Empty);
         }
         if blob.as_ref().get(range.clone()).is_none() {
             return Err(Error::Extent);
         }
-        Ok(Self { blob, range })
+        Ok(Self {
+            blob,
+            range,
+            source,
+        })
     }
 
-    fn whole(blob: B) -> Result<Self, Error> {
+    fn whole(blob: B, source: ArtifactSource) -> Result<Self, Error> {
         let length = blob.as_ref().len();
-        Self::new(blob, 0..length)
+        Self::new(blob, 0..length, source)
     }
 
-    fn limited(mut self) -> Self {
-        self.range.end = self.range.start + self.range.len().min(BOARD_BYTES);
-        self
+    /// Source provenance from the original immutable selection.
+    #[must_use = "do not infer the selected source from the requested name"]
+    pub const fn source(&self) -> ArtifactSource {
+        self.source
+    }
+
+    fn bounded(self) -> Result<Self, Error> {
+        if self.range.len() > BOARD_BYTES {
+            return Err(Error::Extent);
+        }
+        Ok(self)
     }
 }
 
@@ -602,7 +636,17 @@ impl Selector<'_> {
             if let Some(selection) =
                 select_board(blob.as_ref(), namespace, exact.bytes(), default.bytes())?
             {
-                return Ok(Some(Selected::new(blob, selection.range)?.limited()));
+                return Ok(Some(
+                    Selected::new(
+                        blob,
+                        selection.range,
+                        ArtifactSource::Container {
+                            namespace,
+                            matched: selection.matched,
+                        },
+                    )?
+                    .bounded()?,
+                ));
             }
         }
         // The vendor's standalone file is a supported native format,
@@ -613,8 +657,8 @@ impl Selector<'_> {
         };
         self.request(loader, name)?
             .map(|blob| {
-                Selected::whole(blob)
-                    .map(Selected::limited)
+                Selected::whole(blob, ArtifactSource::Standalone(namespace))
+                    .and_then(Selected::bounded)
                     .map_err(LoadError::Format)
             })
             .transpose()
@@ -626,19 +670,21 @@ impl Selector<'_> {
     ) -> Result<Option<Selected<L::Blob>>, LoadError<L::Error>> {
         let device = Profile::device_calibration(self.device)?;
         let name = core::str::from_utf8(device.bytes()).map_err(|_| Error::Name)?;
-        let blob = if let Some(blob) = self.request(loader, name)? {
-            Some(blob)
+        let selected = if let Some(blob) = self.request(loader, name)? {
+            Some((blob, ArtifactSource::DeviceCalibration))
         } else {
             let default = self.profile.default_calibration()?;
             let name = core::str::from_utf8(default.bytes()).map_err(|_| Error::Name)?;
             self.request(loader, name)?
+                .map(|blob| (blob, ArtifactSource::DefaultCalibration))
         };
-        blob.map(|blob| {
-            Selected::whole(blob)
-                .map(Selected::limited)
-                .map_err(LoadError::Format)
-        })
-        .transpose()
+        selected
+            .map(|(blob, source)| {
+                Selected::whole(blob, source)
+                    .and_then(Selected::bounded)
+                    .map_err(LoadError::Format)
+            })
+            .transpose()
     }
 
     /// Load the exact immutable file, or return None for absent optional calibration.
@@ -658,7 +704,7 @@ impl Selector<'_> {
                 let blob = self
                     .request(loader, "fw_ini_cfg.bin")?
                     .ok_or(LoadError::Missing(request))?;
-                File::Ini(Selected::whole(blob)?)
+                File::Ini(Selected::whole(blob, ArtifactSource::Ini)?)
             }
             Request::Regulatory(identity) => File::Board {
                 board_id: board_id(identity),
