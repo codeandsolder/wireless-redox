@@ -9,8 +9,8 @@ use wireless_ath12k::{
     platform_lifecycle::MAX_DEVICES,
     transport::{BootIdentity, Radio, VifTarget},
     twt_dialog::{
-        Ack, Add, Binding, Command, Dialog, Error, Event, NextTwt, Notification, Operation,
-        Parameters, Prepared, Protection, RadioCommand, RadioEvent, Role,
+        AcerRadioCommand, Ack, Add, Binding, Command, Dialog, Error, Event, NextTwt, Notification,
+        Operation, Parameters, Prepared, Protection, RadioCommand, RadioEvent, RadioPolicy, Role,
     },
     wmi::{Message, Services},
     wmi_assoc::{Association, MAX_BYTES},
@@ -158,20 +158,49 @@ fn other_stock_commands_preserve_extension_words() -> TestResult {
         expected.extend(tail);
         assert_eq!(words(&dst[..len]), expected);
     }
-    let policy = core::array::from_fn(|i| u32::try_from(i).unwrap_or_default() + 100);
+    Ok(())
+}
+
+const fn radio_policy() -> RadioPolicy {
+    RadioPolicy {
+        sta_config_timer_ms: 100,
+        mbss_support: true,
+        default_slot_size: 102,
+        congestion_setup: 3,
+        congestion_teardown: 4,
+        congestion_critical: 5,
+        interference_teardown: 6,
+        interference_setup: 7,
+        min_stations_setup: 108,
+        min_stations_teardown: 109,
+        broadcast_multicast_slots: 10,
+        min_twt_slots: 111,
+        max_twt_stations: 112,
+        mode_check_interval: 113,
+        add_station_slot_interval: 114,
+        remove_station_slot_interval: 115,
+    }
+}
+
+#[test]
+fn radio_commands_encode_named_policy_fields() -> TestResult {
+    let mut dst = [0x55; 96];
+    let policy = radio_policy();
     let len = checked(
-        RadioCommand::Enable {
+        AcerRadioCommand::Enable {
             policy,
             flags: 0x69,
         }
         .encode(3, &mut dst),
     )?;
     let mut expected = vec![0x3e001, 0x02d5_0048, 3];
-    expected.extend(100..116);
+    expected.extend([
+        100, 1, 102, 3, 4, 5, 6, 7, 108, 109, 10, 111, 112, 113, 114, 115,
+    ]);
     expected.push(0x69);
     assert_eq!(words(&dst[..len]), expected);
     let len = checked(
-        RadioCommand::Disable {
+        AcerRadioCommand::Disable {
             flags: 0x18,
             reason: 4,
         }
@@ -179,6 +208,65 @@ fn other_stock_commands_preserve_extension_words() -> TestResult {
     )?;
     assert_eq!(words(&dst[..len]), [0x3e002, 0x02d6_000c, 3, 0x18, 4]);
     Ok(())
+}
+
+#[test]
+fn invalid_radio_policy_leaves_destination_unchanged() {
+    let policy = radio_policy();
+    let mut dst = [0x55; 96];
+    for invalid in [
+        RadioPolicy {
+            congestion_setup: 101,
+            ..policy
+        },
+        RadioPolicy {
+            congestion_teardown: 101,
+            ..policy
+        },
+        RadioPolicy {
+            congestion_critical: 101,
+            ..policy
+        },
+        RadioPolicy {
+            interference_setup: 101,
+            ..policy
+        },
+        RadioPolicy {
+            interference_teardown: 101,
+            ..policy
+        },
+        RadioPolicy {
+            min_stations_setup: 4097,
+            ..policy
+        },
+        RadioPolicy {
+            min_stations_teardown: 4097,
+            ..policy
+        },
+        RadioPolicy {
+            broadcast_multicast_slots: 101,
+            ..policy
+        },
+        RadioPolicy {
+            min_twt_slots: 1001,
+            ..policy
+        },
+        RadioPolicy {
+            max_twt_stations: 1001,
+            ..policy
+        },
+    ] {
+        let before = dst;
+        assert_eq!(
+            AcerRadioCommand::Enable {
+                policy: invalid,
+                flags: 0
+            }
+            .encode(3, &mut dst),
+            Err(Error::Parameter)
+        );
+        assert_eq!(dst, before);
+    }
 }
 
 const FIXED: [u8; 28] = [
@@ -390,15 +478,16 @@ fn with_peer(test: impl FnOnce(&mut Registry<'_>, Binding, Services) -> TestResu
     ))?;
     checked(registry.activate(link))?;
     let route: Resolved = checked(registry.live_link(link))?;
-    let binding = Binding {
+    let binding = checked(Binding::new(
+        &registry,
         route,
-        scope: SCOPE,
-        role: Role::Requester,
-        protection: Protection {
+        SCOPE,
+        Role::Requester,
+        Protection {
             command_set: true,
             event_set: true,
         },
-    };
+    ))?;
     // Service-available offset 128, bit 24 is service 152.
     let service = [
         3, 0, 0, 0, 20, 0, 0x2f, 2, 128, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -432,6 +521,7 @@ fn pause_resume(
         services,
         binding,
         pause.ticket,
+        0,
         Command::Pause,
     ))?;
     let failure = completion(5, 0xdf, 11);
@@ -470,6 +560,7 @@ fn pause_resume(
         services,
         binding,
         resume.ticket,
+        0,
         Command::Resume {
             offset_us: 8192,
             size: NextTwt::Bits64,
@@ -503,6 +594,7 @@ fn terminate(
         services,
         binding,
         term.ticket,
+        0,
         Command::Delete {
             persistence: 0,
             broadcast: false,
@@ -576,6 +668,7 @@ fn shared_owner_counteroffer_uncertainty_and_exact_lifetimes() -> TestResult {
                 &Services::default(),
                 binding,
                 pending.ticket,
+                0,
                 Command::Add(ADD)
             ),
             Err(Error::Unsupported)
@@ -586,6 +679,7 @@ fn shared_owner_counteroffer_uncertainty_and_exact_lifetimes() -> TestResult {
             &services,
             binding,
             pending.ticket,
+            0,
             Command::Add(ADD),
         ))?;
         assert_eq!(prepared.dialog(), DIALOG); // IEEE flow 5 is not firmware dialog 0.
@@ -671,9 +765,10 @@ fn deleted_peer_cannot_publish_or_complete_old_dialog() -> TestResult {
             &services,
             binding,
             pending.ticket,
+            0,
             Command::Add(ADD),
         ))?;
-        checked(registry.begin_delete(binding.route.link))?;
+        checked(registry.begin_delete(binding.route().link))?;
         assert_eq!(p.validate(&owner, registry), Err(Error::Stale));
         assert_eq!(
             p.complete(
@@ -697,19 +792,98 @@ fn deleted_peer_cannot_publish_or_complete_old_dialog() -> TestResult {
 }
 
 #[test]
+fn reassociation_cannot_revalidate_old_dialog_on_same_firmware_mapping() -> TestResult {
+    with_peer(|registry, binding, services| {
+        let mut owner = checked(Authority::new(nz(20), HOST, [Slot::EMPTY; 1]))?;
+        let agreement = agreement()?;
+        let pending = checked(owner.setup(
+            checked(Key::new(SCOPE, Flow::Individual(0)))?,
+            agreement,
+            SUPPORT,
+            host(1),
+            nz(100),
+        ))?;
+        let original = checked(Prepared::new(
+            &owner,
+            registry,
+            &services,
+            binding,
+            pending.ticket,
+            0,
+            Command::Add(ADD),
+        ))?;
+        let link = binding.route().link;
+        let association = checked(registry.prepare_associate(
+            link,
+            &Association {
+                nss: 1,
+                new_assoc: false,
+                ..Association::default()
+            },
+            &mut [0; MAX_BYTES],
+        ))?;
+        checked(registry.publication(association.ticket()))?.commit();
+        assert_eq!(original.validate(&owner, registry), Err(Error::Stale));
+        checked(registry.receive(
+            BOOT,
+            WireEvent::Wmi(PeerEvent::Associated(Address {
+                vdev: 10,
+                peer: PEER,
+            })),
+        ))?;
+        assert_eq!(checked(registry.live_link(link))?, binding.route());
+        assert!(checked(registry.associated(link))?);
+        assert_eq!(original.validate(&owner, registry), Err(Error::Stale));
+        assert_eq!(
+            Prepared::new(
+                &owner,
+                registry,
+                &services,
+                binding,
+                pending.ticket,
+                0,
+                Command::Add(ADD)
+            ),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            original.complete(
+                &mut owner,
+                registry,
+                BOOT,
+                checked(parse(&accepted()))?,
+                Completion::Applied(Applied::Setup {
+                    flow: Flow::Individual(0),
+                    agreement
+                }),
+            ),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            owner.view(pending.ticket.id()).ok_or("missing")?.state,
+            State::Negotiating
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn fixed_only_success_needs_independent_evidence_and_rejection_is_explicit() -> TestResult {
     with_peer(|registry, binding, services| {
         let mut owner = checked(Authority::new(nz(20), HOST, [Slot::EMPTY; 2]))?;
         let a = agreement()?;
         let key = checked(Key::new(SCOPE, Flow::Individual(5)))?;
         let p = checked(owner.setup(key, a, SUPPORT, host(1), nz(100)))?;
-        let bad_protection = Binding {
-            protection: Protection {
+        let bad_protection = checked(Binding::new(
+            registry,
+            binding.route(),
+            SCOPE,
+            Role::Requester,
+            Protection {
                 command_set: false,
                 event_set: false,
             },
-            ..binding
-        };
+        ))?;
         assert_eq!(
             Prepared::new(
                 &owner,
@@ -717,6 +891,7 @@ fn fixed_only_success_needs_independent_evidence_and_rejection_is_explicit() -> 
                 &services,
                 bad_protection,
                 p.ticket,
+                0,
                 Command::Add(ADD)
             ),
             Err(Error::Parameter)
@@ -727,6 +902,7 @@ fn fixed_only_success_needs_independent_evidence_and_rejection_is_explicit() -> 
             &services,
             binding,
             p.ticket,
+            0,
             Command::Add(ADD),
         ))?;
         let failure = completion(3, 0xdd, 7);
@@ -759,6 +935,7 @@ fn fixed_only_success_needs_independent_evidence_and_rejection_is_explicit() -> 
             &services,
             binding,
             next.ticket,
+            0,
             Command::Add(ADD),
         ))?;
         checked(prepared.complete(
@@ -774,4 +951,73 @@ fn fixed_only_success_needs_independent_evidence_and_rejection_is_explicit() -> 
         );
         Ok(())
     })
+}
+
+#[test]
+fn wave7_radio_commands_match_deployed_stock_binary_extent_and_words() -> TestResult {
+    // Deployed ath12k.ko e748..e844 and e850..e904: the stock
+    // allocations are 72 and 8 bytes including the TLV header.
+    let policy = RadioPolicy {
+        sta_config_timer_ms: 5000,
+        mbss_support: false,
+        default_slot_size: 10,
+        congestion_setup: 50,
+        congestion_teardown: 20,
+        congestion_critical: 100,
+        interference_teardown: 80,
+        interference_setup: 50,
+        min_stations_setup: 10,
+        min_stations_teardown: 2,
+        broadcast_multicast_slots: 2,
+        min_twt_slots: 2,
+        max_twt_stations: 500,
+        mode_check_interval: 10000,
+        add_station_slot_interval: 1000,
+        remove_station_slot_interval: 5000,
+    };
+    let mut dst = [0x55; 92];
+    let enable = RadioCommand::Enable(policy);
+    for extent in 0..76 {
+        assert_eq!(enable.encode(42, &mut dst[..extent]), Err(Error::Length));
+        assert_eq!(dst, [0x55; 92]);
+    }
+    let bytes = checked(enable.encode(42, &mut dst))?;
+    assert_eq!(bytes, 76);
+    assert_eq!(
+        words(&dst[..bytes]),
+        [
+            0x3e001,
+            0x02d5_0044,
+            42,
+            5000,
+            0,
+            10,
+            50,
+            20,
+            100,
+            80,
+            50,
+            10,
+            2,
+            2,
+            2,
+            500,
+            10000,
+            1000,
+            5000,
+        ]
+    );
+    assert_eq!(&dst[bytes..], &[0x55; 16]);
+    dst.fill(0x55);
+    for extent in 0..12 {
+        assert_eq!(
+            RadioCommand::Disable.encode(42, &mut dst[..extent]),
+            Err(Error::Length)
+        );
+        assert_eq!(dst, [0x55; 92]);
+    }
+    let bytes = checked(RadioCommand::Disable.encode(42, &mut dst))?;
+    assert_eq!(words(&dst[..bytes]), [0x3e002, 0x02d6_0004, 42]);
+    assert_eq!(&dst[bytes..], &[0x55; 80]);
+    Ok(())
 }

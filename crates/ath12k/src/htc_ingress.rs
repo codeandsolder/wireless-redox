@@ -164,6 +164,17 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Original TWT event on the acknowledged physical radio.
+    Twt {
+        /// Boot/PDEV identity from the negotiated WMI route.
+        radio: transport::Radio,
+        /// Validated complete WMI record within the original CPU packet.
+        payload: Extent,
+        /// Original result/ACK observation stamped at ingress, not dispatch.
+        observation: Option<crate::twt_dialog::owner::Observation>,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Unsequenced AP beacon transmission observation.
     BeaconStatus {
         /// Original AP incarnation and raw status.
@@ -265,6 +276,17 @@ impl Event {
                 poll_tx_pipe,
             } => Self::ManagementTx {
                 completion,
+                poll_tx_pipe,
+            },
+            Inbound::Twt {
+                radio,
+                payload,
+                observation,
+                poll_tx_pipe,
+            } => Self::Twt {
+                radio,
+                payload: Self::htc_payload_extent(payload),
+                observation,
                 poll_tx_pipe,
             },
             Inbound::BeaconStatus {

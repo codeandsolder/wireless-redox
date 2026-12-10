@@ -1383,6 +1383,13 @@ fn radio_initialized_with_snapshot_service(
         )?;
         check(transport.receive(PIPE.boot, 2, &services, None))?;
     }
+    radio_initialized_from(transport, wmi)
+}
+
+fn radio_initialized_from(
+    mut transport: Transport,
+    wmi: Endpoint,
+) -> Result<(Transport, Endpoint), String> {
     let plan = wmi_fixture::live_plan(
         &mut transport,
         PIPE.boot,
@@ -3097,8 +3104,12 @@ fn vdev_runtime_unprogrammed() -> Result<(Transport, Endpoint), String> {
 fn vdev_runtime_unprogrammed_with_snapshot_service(
     advertised: bool,
 ) -> Result<(Transport, Endpoint), String> {
+    let (transport, _) = radio_initialized_with_snapshot_service(advertised)?;
+    vdev_runtime_from(transport)
+}
+
+fn vdev_runtime_from(mut transport: Transport) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::dp_lmac::Plan;
-    let (mut transport, _) = radio_initialized_with_snapshot_service(advertised)?;
     assert_eq!(
         transport.allocate_vdev(),
         Err(transport::Error::HttNotReady)
@@ -3123,8 +3134,15 @@ fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
 }
 
 fn vdev_runtime_with_snapshot_service(advertised: bool) -> Result<(Transport, Endpoint), String> {
+    let (transport, endpoint) = vdev_runtime_unprogrammed_with_snapshot_service(advertised)?;
+    program_vdev_runtime(transport, endpoint)
+}
+
+fn program_vdev_runtime(
+    mut transport: Transport,
+    endpoint: Endpoint,
+) -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::wmi_regulatory::ChannelList;
-    let (mut transport, endpoint) = vdev_runtime_unprogrammed_with_snapshot_service(advertised)?;
     let event = regulatory_fixture::event(endpoint, 0, *b"PL", 0)?;
     check(transport.receive(PIPE.boot, 2, &event, None))?;
     let revision = transport.regulatory_rules().ok_or("rules")?.revision;
@@ -3146,6 +3164,9 @@ fn vdev_runtime_with_snapshot_service(advertised: bool) -> Result<(Transport, En
     assert!(transport.regulatory_programmed());
     Ok((transport, endpoint))
 }
+
+#[path = "support/twt_ingress.rs"]
+mod twt_ingress;
 
 #[path = "support/beacon_owner.rs"]
 mod beacon_owner;
