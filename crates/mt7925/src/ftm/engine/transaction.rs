@@ -202,9 +202,10 @@ impl<I: EngineIo> Transaction<'_, I> {
         let [selector, data] = self.banks.indexed_ports();
         let mut words = [0; 5];
         for (word, entry) in (0..5).zip(&mut words) {
+            let previous = self.read(selector)?;
             self.write(
                 selector,
-                candidate_selector(index, word).ok_or(EngineFault::Input)?,
+                candidate_selector(index, word, previous).ok_or(EngineFault::Input)?,
             )?;
             *entry = self.read(data)? & 0x3fff_ffff;
         }
@@ -419,7 +420,8 @@ impl EngineTransaction {
             }
             Phase::Coefficient => {
                 if let Some(coefficient) = self.coefficients.next() {
-                    tx.write(selector, coefficient.selector_word())?;
+                    let previous = tx.read(selector)?;
+                    tx.write(selector, coefficient.selector_word(previous))?;
                     self.phase = Phase::CoefficientSet;
                 } else {
                     self.phase = Phase::Pass;
