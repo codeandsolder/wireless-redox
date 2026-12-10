@@ -305,13 +305,28 @@ impl PendingGroup {
     /// Retain the exact candidate in the input slot on failed admission.
     pub(crate) fn admit(&mut self, input: &mut Option<KBox<PreparedMember>>) -> Result {
         let member = input.as_ref().ok_or(EINVAL)?;
-        if member.graph.topology() != self.assembly.topology()
-            || self
-                .assembly
-                .owners()
-                .any(|other| !other.firmware.same_root(&member.firmware))
-        {
+        if member.graph.topology() != self.assembly.topology() {
             return Err(EINVAL);
+        }
+        for other in self.assembly.owners() {
+            if !other.firmware.same_root(&member.firmware) {
+                return Err(EINVAL);
+            }
+            // Validate the actual complete private reservations before
+            // either member can open firmware or publish a DMA grant.
+            member
+                .resources
+                .fixed()
+                .check_peer(other.resources.fixed())
+                .map_err(|reason| {
+                    pr_err!(
+                        "Wave7 conflicting group reservations: {:?} {:?} {:?}\n",
+                        member.binding().boot,
+                        other.binding().boot,
+                        reason
+                    );
+                    EINVAL
+                })?;
         }
         let binding = member.binding();
         self.assembly.admit(binding, input).map_err(|_| EINVAL)
