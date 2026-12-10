@@ -13,6 +13,9 @@ use wireless_ath12k::{
 #[path = "support/htc.rs"]
 mod htc_fixture;
 
+#[path = "support/peer_link_priority_owner.rs"]
+mod peer_link_priority_owner;
+
 const PIPE: Identity = Identity {
     boot: BootIdentity {
         device: NonZeroU64::MIN,
@@ -3140,9 +3143,6 @@ fn program_vdev_runtime(
 
 #[path = "support/twt_ingress.rs"]
 mod twt_ingress;
-
-#[path = "support/peer_link_priority_owner.rs"]
-mod peer_link_priority_owner;
 
 #[path = "support/beacon_owner.rs"]
 mod beacon_owner;

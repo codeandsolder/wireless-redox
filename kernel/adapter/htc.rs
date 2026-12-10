@@ -138,9 +138,9 @@ pub(crate) enum Ticket {
     Key(wmi_key::Ticket),
     Vdev(vdev::Ticket),
     Peer(peer::Ticket),
+    PeerLinkPriority(ControlTicket),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
-    PeerLinkPriority(ControlTicket),
 }
 
 /// A unique mapped but unpublished HTC packet, with the original credit
