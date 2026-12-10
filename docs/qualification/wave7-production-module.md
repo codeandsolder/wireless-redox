@@ -1465,3 +1465,16 @@ pending observations/publications and actual ring restore permits,
 and #243 separate reversible datapath producer admission. No
 hardware access, runtime activation, independent terminal isolation,
 or production module load claimed.
+
+Independent coldboot qualification of a6bb3d11: isolated actual
+wireless_ath12k_coldboot_native.ko Kbuild/link/modpost PASS, 2931
+measured frames maximum 2032/2048 bytes. No automatic device alias;
+vermagic 6.18.64 SMP mod_unload aarch64; no dependencies.
+SHA256 7035a18504586859e5ab00b5dc16216250f540dbaa716634a66f95cdcf73f5e3.
+Modpost warns only on the non-allocatable stack-measurement section.
+Evidence recovery-coldboot-{stack,modinfo}.log, recovery-coldboot.log,
+recovery-coldboot.sha256. This is diagnostic build qualification,
+not installation or hardware boot; the active #404 pin is unchanged.
+Shared adapter qualification caught stale bounded-wait constructor
+signatures (94b3c9ba) and missing explicit mailbox codegen witnesses
+(bed5c75f); those changes are confined to the separate probe.
