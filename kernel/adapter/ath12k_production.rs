@@ -24,6 +24,8 @@ use super::{
     recovery, wlfw,
 };
 
+#[path = "ath12k_production/wsi_load.rs"]
+pub(crate) mod wsi_load;
 #[path = "ath12k_production/mu_edca_feedback.rs"]
 pub(crate) mod mu_edca_feedback;
 
