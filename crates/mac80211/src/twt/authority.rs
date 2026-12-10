@@ -101,6 +101,8 @@ pub enum Completion {
     /// Definitive actual result.
     Applied(Applied),
     /// Qualified evidence that the action made no change to the agreement.
+    /// A possibly delivered host setup or observed peer acceptance requires
+    /// definitive nonacceptance or explicit closed-flow reconciliation.
     NoEffect,
     /// Timeout/transport failure without proof of its effect. Preserve the
     /// outstanding ticket until definitive completion or actual teardown fence.
@@ -897,9 +899,10 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
     /// Unknown outcomes retain the outstanding command and block service.
     /// A definitive rejection restores the last confirmed state. A setup
     /// rejection or confirmed termination returns the slot to the authority.
-    /// After peer acceptance, `NoEffect` requires actual reconciliation of
-    /// that accepted flow on both sides; a failed firmware command alone
-    /// does not justify releasing it.
+    /// A possibly delivered host setup retains its flow and dialogue even
+    /// after TX retirement. Only an admitted nonacceptance or an explicit
+    /// closed-flow fence can release an unanswered or accepted setup.
+    /// A failed firmware command alone cannot release an accepted flow.
     /// # Errors
     /// Stale ticket, mismatched action, invalid negotiated parameters.
     pub fn complete(&mut self, ticket: Ticket, outcome: Completion) -> Result<()> {
@@ -927,6 +930,14 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
                     return Err(Error::State);
                 }
                 if matches!(flight.action, Action::Setup(_)) {
+                    if flight.peer_flow.is_some()
+                        || matches!(flight.packet, Some(PacketStage::Retired(_)))
+                    {
+                        // A retired host packet may still receive a late
+                        // acceptance; an observed peer flow remains owned
+                        // even if the local installation was never sent.
+                        return Err(Error::State);
+                    }
                     self.slots.as_mut()[ticket.id.slot].0 = None;
                     return Ok(());
                 }
@@ -1080,12 +1091,22 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
     }
 
     /// Retire a closed agreement after the adapter proves that its actual
-    /// producer/firmware and all callbacks are fenced. A timeout alone does
-    /// not justify this operation.
+    /// producer/firmware and all callbacks are fenced, including peer-side
+    /// reconciliation of a possibly delivered setup. The original native
+    /// management slot must already have joined, even on device reset.
+    /// A timeout alone does not justify this operation.
     /// # Errors
-    /// Stale ID or admission still open.
+    /// Stale ID, admission still open, or physical packet still retained.
     pub fn fenced(&mut self, id: Id) -> Result<()> {
-        if !self.entry(id)?.closing {
+        let entry = self.entry(id)?;
+        if !entry.closing
+            || entry.flight.is_some_and(|flight| {
+                matches!(
+                    flight.packet,
+                    Some(PacketStage::Private(_) | PacketStage::Visible(_))
+                )
+            })
+        {
             return Err(Error::State);
         }
         self.slots.as_mut()[id.slot].0 = None;

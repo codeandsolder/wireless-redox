@@ -1324,8 +1324,15 @@ fn firmware_slot_is_owned_once_and_reused_only_after_definitive_retirement() -> 
         response(2, 0, 0, 4, 1000, 10)?,
     ))?;
     assert_eq!(second_record.record().bytes()[8], 1);
-    // A definitive late no-effect response, not the timeout, releases slot zero.
-    checked(authority.complete(first.ticket, Completion::NoEffect))?;
+    // A firmware no-effect response cannot release an accepted peer flow.
+    assert_eq!(
+        authority.complete(first.ticket, Completion::NoEffect),
+        Err(twt::Error::State)
+    );
+    let key = checked(Key::new(SCOPE, Flow::Individual(1)))?;
+    assert_eq!(authority.close_flow(key), 1);
+    // Independent peer reconciliation and local firmware/producer fence.
+    checked(authority.fenced(first.ticket.id()))?;
     let third = setup(&mut authority, SCOPE, 3, SUPPORT)?;
     let third_binding = checked(Binding::new(
         &authority,

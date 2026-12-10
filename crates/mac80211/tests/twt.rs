@@ -690,6 +690,10 @@ fn peer_acceptance_atomically_reserves_assigned_flow_without_installing() -> Tes
         Err(Error::Completion)
     );
     checked(authority.expire(at(HOST, 10)))?;
+    assert_eq!(
+        authority.complete(original.ticket, Completion::NoEffect),
+        Err(Error::State)
+    );
     assert!(
         authority
             .view(id)
@@ -784,7 +788,14 @@ fn conflicting_observed_peer_flow_blocks_reuse_and_existing_service_until_reconc
         authority.setup(key(20, 1)?, params, SUPPORT, at(HOST, 1), nz(10)),
         Err(Error::Busy)
     );
-    checked(authority.complete(proposal.ticket, Completion::NoEffect))?;
+    assert_eq!(
+        authority.complete(proposal.ticket, Completion::NoEffect),
+        Err(Error::State)
+    );
+    // The test supplies independent peer and local firmware cleanup and
+    // producer fence evidence, not merely a failed installation.
+    assert_eq!(authority.close_flow(key(20, 2)?), 1);
+    checked(authority.fenced(proposal.ticket.id()))?;
     checked(authority.setup(key(20, 2)?, params, SUPPORT, at(HOST, 1), nz(10)))?;
     Ok(())
 }
@@ -956,5 +967,76 @@ fn original_teardown_packet_stage_survives_timeout_and_blocks_premature_completi
     // Independent full termination evidence can resolve the timed-out action.
     checked(authority.complete(second.ticket, Completion::Applied(Applied::Terminated)))?;
     assert!(authority.view(id).is_none());
+    Ok(())
+}
+
+#[test]
+fn physically_retired_setup_without_reply_retains_token_and_flow_until_fence() -> TestResult {
+    let mut authority = checked(Authority::new(EPOCH, HOST, [Slot::EMPTY; 2]))?;
+    let params = agreement(1000, Owner::Host)?;
+    let key = key(20, 2)?;
+    let pending = checked(authority.setup(key, params, SUPPORT, at(HOST, 0), nz(10)))?;
+    let id = pending.ticket.id();
+    let token = checked(authority.setup_dialog(pending.ticket))?;
+    checked(authority.management_packet(pending.ticket, PacketEvent::Bind(nz(1))))?;
+    checked(authority.management_packet(pending.ticket, PacketEvent::Arm(nz(1))))?;
+    // Neither a deadline nor physical packet retirement establishes peer nonacceptance.
+    checked(authority.expire(at(HOST, 10)))?;
+    checked(authority.management_packet(pending.ticket, PacketEvent::Retired(nz(1))))?;
+    assert_eq!(
+        authority.complete(pending.ticket, Completion::NoEffect),
+        Err(Error::State)
+    );
+    let retained = authority
+        .view(id)
+        .and_then(|view| view.pending)
+        .ok_or("lost dialogue")?;
+    assert_eq!(retained.dialog_token, Some(token));
+    assert_eq!(retained.packet, Some(PacketStage::Retired(nz(1))));
+    assert!(retained.uncertain);
+    assert_eq!(
+        authority.setup(key, params, SUPPORT, at(HOST, 10), nz(10)),
+        Err(Error::Busy)
+    );
+    // The actual producer/peer/firmware fence must be independently established.
+    assert_eq!(authority.fenced(id), Err(Error::State));
+    assert_eq!(authority.close_flow(key), 1);
+    checked(authority.fenced(id))?;
+    let replacement = checked(authority.setup(key, params, SUPPORT, at(HOST, 10), nz(10)))?;
+    assert_ne!(replacement.ticket.id(), id);
+    assert_eq!(
+        authority.complete(pending.ticket, Completion::NoEffect),
+        Err(Error::Stale)
+    );
+    Ok(())
+}
+
+#[test]
+fn closed_flow_fence_cannot_discard_original_native_packet() -> TestResult {
+    let params = agreement(1000, Owner::Host)?;
+    for visible in [false, true] {
+        let mut authority = checked(Authority::new(EPOCH, HOST, [Slot::EMPTY; 1]))?;
+        let key = key(20, 2)?;
+        let pending = checked(authority.setup(key, params, SUPPORT, at(HOST, 0), nz(10)))?;
+        let id = pending.ticket.id();
+        checked(authority.setup_dialog(pending.ticket))?;
+        checked(authority.management_packet(pending.ticket, PacketEvent::Bind(nz(1))))?;
+        if visible {
+            checked(authority.management_packet(pending.ticket, PacketEvent::Arm(nz(1))))?;
+        }
+        authority.close();
+        assert_eq!(authority.fenced(id), Err(Error::State));
+        assert!(!authority.drained());
+        // The native producer explicitly returns the original physical receipt.
+        let terminal = if visible {
+            PacketEvent::Retired(nz(1))
+        } else {
+            PacketEvent::Discard(nz(1))
+        };
+        checked(authority.management_packet(pending.ticket, terminal))?;
+        checked(authority.fenced(id))?;
+        assert!(authority.drained());
+        checked(authority.into_empty())?;
+    }
     Ok(())
 }
