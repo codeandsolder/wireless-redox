@@ -1478,3 +1478,8 @@ not installation or hardware boot; the active #404 pin is unchanged.
 Shared adapter qualification caught stale bounded-wait constructor
 signatures (94b3c9ba) and missing explicit mailbox codegen witnesses
 (bed5c75f); those changes are confined to the separate probe.
+
+Shared adapter final ARM64 Kbuild PASS: 1801 functions, maximum
+2016/2048 bytes, exact code 7d67a36e. Object SHA256 b52b618b8e807563f3506d1995079ce5dca4f2fbf9b8eca5bd47f447cae89779.
+Evidence recovery-adapter-{check,stack}-witnesses.log; all three
+target audits now pass.
