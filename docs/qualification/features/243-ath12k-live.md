@@ -514,15 +514,35 @@ shared mappings still requires an externally established bilateral
 fence; scoped retirement disables WLAN SRNGs after exclusion and keeps
 the local allocation and RDP claim until the whole-group drain.
 
-Initial focused validation: 25 PPE tests and eight CE tests passed;
-managed production ARM64 kernel object build passed. Tests check the
+Final focused validation (508d5216): 25 PPE tests and eight CE tests
+passed, strict affected Clippy passed without suppressions, and managed
+production ARM64 kernel objects passed with the private DMA declaration
+overlay. The adapter object emits the five new InitIo methods with
+16–80 byte stack frames; inactive higher-level methods are not fully
+code-generated. Tests check the
 physical register blocks and RDP slots, nonzero cursors, exact zeroed
 regions, MSI disable, barrier order, rejected foreign geometry and
 failure at every attempted initialization operation. This is not a
 live forwarding test or evidence of active frontend code generation.
 
+Additional cookie conversion evidence: QCN6432 stock qca_ol.ko
+hal_cookie_conversion_reg_cfg_generic_be at 0xef06c..0xef0c4 packs
+config bytes +6 bits 4..7 into register bits 7..4, and byte +7 bits
+0..3 into register bits 3..0; global enable comes from +4 bit 0
+and is written at bit 8. The direct write at 0xef0d0..0xef0e0
+addresses 0xa34094; the fixed-window variants write the same value.
+Stock wifi_3_0.ko dp_soc_init_be at 0xcab4c..0xcabb0 forces byte
++6 high nibble 0xf, byte +7 low bits 0..2 set and bit 3 clear,
+and global enable. Thus stock programs 0x1fe at 0xa34094,
+including bit 7, regardless of PPE being enabled. Pinned upstream
+wifi7/hal.h directly identifies SW0..4 bits 1..5 and global bit 8;
+patch 733 extends SW5 to bit 6. Bit 7 for SW6 is strongly supported
+by this sequence but the stock aggregate write does not independently
+name that field or demonstrate active converted PPE traffic. Do not
+modify ordinary cookie policy or claim live qualification from it.
+
 Remaining: concrete frontend Backend/scheduling, qualified physical
-radio/node and interrupt routing, SW6 cookie-conversion enable field,
+radio/node and interrupt routing, SW6 cookie-conversion qualification,
 local WLAN halt and actual joined bilateral DMA/callback fence,
 dedicated packet runtime and VP bridge admission, and live forwarding
 under #311/#354/#355. No capability advertisement or hardware activation.
