@@ -3231,6 +3231,27 @@ mod owner_integration {
     }
 
     #[test]
+    fn device_owner_cannot_exceed_recovered_firmware_capacity() -> TestResult {
+        let owner = checked(DeviceOwner::new(
+            nz(100),
+            HOST,
+            [Slot::EMPTY; 8],
+            core::array::from_fn::<_, 8, _>(|_| ReceiptSlot::EMPTY),
+        ))?;
+        drop(owner);
+        assert!(matches!(
+            DeviceOwner::new(
+                nz(100),
+                HOST,
+                [Slot::EMPTY; 9],
+                core::array::from_fn::<_, 9, _>(|_| ReceiptSlot::EMPTY),
+            ),
+            Err(Error::Target)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn exact_slot_routes_two_dialogues_and_early_reply_without_second_tx_owner() -> TestResult {
         let mut f = Fixture::new()?;
         let first = f.start(1)?;
@@ -3262,7 +3283,28 @@ mod owner_integration {
         let prepared =
             checked(f.owner.setup_command(first.id(), &f.registry))?.ok_or("missing candidate")?;
         assert_eq!(prepared.record().bytes()[11], 3);
+        assert_eq!(f.owner.published_table(first), Err(Error::Action));
         f.publish(&prepared)?;
+        assert_eq!(
+            checked(f.owner.published_table(first))?,
+            (f.associated.bss(), prepared.record())
+        );
+        let mut idle = [0; 80];
+        idle[0x2b] = prepared.record().bytes()[8];
+        let sample =
+            diagnostic_observation::table_sample(f.associated.bss(), idle[0x2b], &idle, &idle)?;
+        assert_eq!(
+            checked(f.owner.compare_table(first, &sample))?,
+            twt_dialog::diagnostic::TableComparison::Vacant
+        );
+        assert_eq!(
+            f.owner
+                .authority()
+                .view(first.id())
+                .ok_or("agreement")?
+                .state,
+            State::Negotiating
+        );
         checked(f.owner.complete(
             first,
             Completion::Applied(prepared.candidate().ok_or("candidate")?),
@@ -3664,6 +3706,142 @@ mod diagnostic_observation {
             }
             _ => Err(format!("unexpected physical address {address:#x}")),
         }
+    }
+
+    pub(super) fn table_sample(
+        binding: TsfBinding,
+        index: u8,
+        before: &[u8; 80],
+        after: &[u8; 80],
+    ) -> TestResult<twt_dialog::diagnostic::TableSample> {
+        let layout = Layout::qualify(EPOCH, Digests::WYSE).ok_or("layout")?;
+        let base = 0x0226_4300 + u32::from(index) * 80;
+        let mut reads = 0;
+        let Observation::Sample(sample) = layout.observe_table(binding, index, |address| {
+            if (base..base + 80).contains(&address) && address.is_multiple_of(4) {
+                let row = if reads < 20 { before } else { after };
+                reads += 1;
+                let offset = usize::try_from(address - base).map_err(|e| e.to_string())?;
+                Ok(u32::from_le_bytes(
+                    row[offset..offset + 4].try_into().map_err(|_| "word")?,
+                ))
+            } else {
+                word(address)
+            }
+        })?
+        else {
+            return Err("missing table sample".into());
+        };
+        assert_eq!(reads, 40);
+        assert_eq!(sample.index(), index);
+        assert_eq!(sample.binding(), binding);
+        Ok(sample)
+    }
+
+    #[test]
+    fn scheduler_configuration_matches_exact_command_not_dynamic_windows() -> TestResult {
+        use twt_dialog::diagnostic::TableComparison as C;
+        let binding = second_bss()?;
+        let target = checked(Target::new(7, 1, 17, 7, 13))?;
+        let record =
+            checked(target.encode_add(response(7, 0x8010, 0, 0x34, 0x4567, 19)?.individual, TSF))?;
+        let mut active = [0; 80];
+        // Field offsets and values come from the firmware stores, not the
+        // decoder or encoder under test. Interval exceeds 32 bits.
+        active[0x10..0x18].copy_from_slice(&0xfedc_ba98_7654_3210_u64.to_le_bytes());
+        active[0x18..0x20].copy_from_slice(&0x22b380000_u64.to_le_bytes());
+        active[0x20..0x2e].copy_from_slice(&[1, 17, 13, 0, 0, 0x34, 0, 0, 7, 3, 1, 7, 0, 7]);
+        let mut later = active;
+        later[0..16].fill(0x55);
+        let sample = table_sample(binding, 7, &active, &later)?;
+        assert_eq!(sample.entries()[1].bytes(), &later);
+        assert_eq!(sample.compare(record), C::MatchesAdd);
+        assert_eq!(
+            sample.compare(target.encode_delete()),
+            C::DeleteTargetPresent
+        );
+        let foreign = checked(Target::new(6, 1, 17, 7, 13))?.encode_delete();
+        assert_eq!(sample.compare(foreign), C::Foreign);
+        for offset in [0x10, 0x18, 0x21, 0x22, 0x24, 0x28, 0x2a, 0x2c, 0x2d] {
+            let mut changed = active;
+            changed[offset] ^= 1;
+            assert_eq!(
+                table_sample(binding, 7, &active, &changed)?.compare(record),
+                C::Changing
+            );
+            assert_eq!(
+                table_sample(binding, 7, &changed, &changed)?.compare(record),
+                C::Different
+            );
+        }
+        let mut vacant = active;
+        vacant[0x20] = 0;
+        assert_eq!(
+            table_sample(binding, 7, &active, &vacant)?.compare(record),
+            C::Changing
+        );
+        assert_eq!(
+            table_sample(binding, 7, &vacant, &vacant)?.compare(record),
+            C::Vacant
+        );
+        let mut wrong = active;
+        wrong[0x2b] = 6;
+        assert_eq!(
+            table_sample(binding, 7, &wrong, &wrong)?.compare(record),
+            C::Unsupported
+        );
+        wrong = active;
+        wrong[0x20] = 2;
+        assert_eq!(
+            table_sample(binding, 7, &wrong, &wrong)?.compare(record),
+            C::Unsupported
+        );
+        let mut unsupported = *record.bytes();
+        unsupported[28] |= 0x80;
+        assert_eq!(
+            sample.compare(checked(Record::decode(&unsupported))?),
+            C::Unsupported
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scheduler_reader_rejects_outside_table_and_guard_changes() -> TestResult {
+        let binding = second_bss()?;
+        let layout = Layout::qualify(EPOCH, Digests::WYSE).ok_or("layout")?;
+        assert_eq!(
+            layout.observe_table(binding, 8, |_| Err::<u32, _>("unexpected read")),
+            Ok(Observation::InvalidIndex)
+        );
+        let base = 0x0226_4300 + 7 * 80;
+        let mut guards = 0;
+        assert_eq!(
+            layout.observe_table(binding, 7, |address| {
+                if address == 0x0221_bfc8 {
+                    guards += 1;
+                    if guards == 2 {
+                        return Ok(0);
+                    }
+                }
+                if (base..base + 80).contains(&address) {
+                    Ok(0)
+                } else {
+                    word(address)
+                }
+            })?,
+            Observation::LayoutMismatch
+        );
+        assert_eq!(
+            layout.observe_table(binding, 7, |address| {
+                if (base..base + 80).contains(&address) {
+                    Ok(u32::MAX)
+                } else {
+                    word(address)
+                }
+            })?,
+            Observation::Unavailable
+        );
+        Ok(())
     }
 
     #[test]
