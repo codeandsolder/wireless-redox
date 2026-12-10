@@ -278,22 +278,7 @@ impl Event {
                 receipt,
                 poll_tx_pipe,
             },
-            Inbound::ManagementRx {
-                radio,
-                received,
-                removals,
-                poll_tx_pipe,
-            } => Self::from_management_rx(
-                radio,
-                received,
-                removals.and_then(|records| {
-                    records
-                        .map(|records| group.capture(records))
-                        .transpose()
-                        .map(Option::flatten)
-                }),
-                poll_tx_pipe,
-            ),
+            Inbound::ManagementRx(event) => Self::from_management_rx(event, group),
             Inbound::ManagementTx {
                 completion,
                 poll_tx_pipe,
@@ -331,15 +316,18 @@ impl Event {
         }
     }
 
-    const fn from_management_rx(
-        radio: transport::Radio,
-        received: wmi_mgmt::Received<'_>,
-        removals: Result<
-            Option<crate::dynamic_link::group_probe::ProbeStamp>,
-            crate::dynamic_link::Error,
-        >,
-        poll_tx_pipe: u8,
+    fn from_management_rx(
+        event: transport::ManagementRx<'_>,
+        group: &mut crate::dynamic_link::group_probe::GroupProbe,
     ) -> Self {
+        let transport::ManagementRx {
+            radio,
+            received,
+            removals,
+            poll_tx_pipe,
+        } = event;
+        let removals =
+            removals.and_then(|records| records.map_or(Ok(None), |records| group.capture(records)));
         Self::ManagementRx {
             radio,
             metadata: received.metadata(),

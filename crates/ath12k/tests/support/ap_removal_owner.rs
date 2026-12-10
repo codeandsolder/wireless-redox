@@ -542,17 +542,15 @@ fn probe_removals(
         }
     }
     let bytes = super::mgmt_owner::rx(endpoint, target.radio.firmware_pdev, 0, &frame, &ancillary)?;
-    let Inbound::ManagementRx {
+    let Inbound::ManagementRx(wireless_ath12k::transport::ManagementRx {
         received, removals, ..
-    } = check(transport.receive(target.radio.boot, 2, &bytes, None))?
+    }) = check(transport.receive(target.radio.boot, 2, &bytes, None))?
     else {
         return Err("missing management event".into());
     };
     assert_eq!(received.bytes(), &frame);
-    let capture = removals.and_then(|records| match records {
-        Some(records) => group.capture(records),
-        None => Ok(None),
-    });
+    let capture =
+        removals.and_then(|records| records.map_or(Ok(None), |records| group.capture(records)));
     let payload = check(wireless_ath12k::htc::Frame::parse(&bytes))?.payload;
     Ok(capture.map(|stamp| {
         stamp.map(|stamp| Captured {

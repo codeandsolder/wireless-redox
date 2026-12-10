@@ -347,12 +347,12 @@ fn management_rx_routes_exact_unadmitted_frame_and_status() -> Result<(), String
         &ancillary,
     )?;
     let event = check(transport.receive(PIPE.boot, 2, &bytes, None))?;
-    let Inbound::ManagementRx {
+    let Inbound::ManagementRx(wireless_ath12k::transport::ManagementRx {
         radio,
         received,
         removals,
         ..
-    } = event
+    }) = event
     else {
         return Err("wrong event".into());
     };

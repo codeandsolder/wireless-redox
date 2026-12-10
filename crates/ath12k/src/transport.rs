@@ -528,6 +528,20 @@ enum Retirement {
     Cancelled,
 }
 
+/// Original management RX data and ancillary records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ManagementRx<'a> {
+    /// Exact firmware radio owning the original frame.
+    pub radio: Radio,
+    /// Metadata and borrowed MPDU extent.
+    pub received: wmi_mgmt::Received<'a>,
+    /// Validated AP countdown records at probe-request ingress. Invalid
+    /// ancillary metadata is reported independently of MPDU delivery.
+    pub removals: Result<Option<dynamic_link::group_probe::ProbeRecords<'a>>, dynamic_link::Error>,
+    /// Transmit pipe to poll after dispatch.
+    pub poll_tx_pipe: u8,
+}
+
 /// A validated receive event borrowed from the synchronized CE buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Inbound<'a> {
@@ -603,17 +617,7 @@ pub enum Inbound<'a> {
         poll_tx_pipe: u8,
     },
     /// Validated management receive event. Still requires native MAC admission.
-    ManagementRx {
-        /// Exact firmware radio owning the original frame.
-        radio: Radio,
-        /// Metadata and borrowed MPDU extent.
-        received: wmi_mgmt::Received<'a>,
-        /// Qualified local AP countdowns at probe-request ingress. Invalid
-        /// ancillary metadata is reported independently of MPDU delivery.
-        removals: Result<Option<dynamic_link::group_probe::ProbeRecords<'a>>, dynamic_link::Error>,
-        /// Transmit pipe to poll after dispatch.
-        poll_tx_pipe: u8,
-    },
+    ManagementRx(ManagementRx<'a>),
     /// Validated management TX completion, not yet retired from the MPDU table.
     ManagementTx {
         /// Exact firmware completion.
@@ -3665,12 +3669,12 @@ impl Transport {
             }
             let removals =
                 dynamic_link::group_probe::ProbeRecords::parse(&ready, &received, frame.payload);
-            return Ok(Inbound::ManagementRx {
+            return Ok(Inbound::ManagementRx(ManagementRx {
                 radio,
                 received,
                 removals,
                 poll_tx_pipe: binding.tx_pipe,
-            });
+            }));
         }
         let completion = mgmt_tx::Completion::parse(frame.payload)?;
         if completion.firmware_pdev != radio.firmware_pdev {

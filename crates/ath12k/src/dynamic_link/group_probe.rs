@@ -54,8 +54,9 @@ impl<'a> ProbeRecords<'a> {
     }
 }
 
-/// Ordered observation of the original WMI packet. The packet owner must
-/// retain the exact validated WMI payload until all probe consumers finish.
+/// Ordered observation of the original WMI packet.
+///
+/// The packet owner must retain the exact validated WMI payload until all probe consumers finish.
 /// The stamp is not an authenticated station announcement or producer fence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProbeStamp {
