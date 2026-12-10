@@ -294,8 +294,10 @@ impl Authority {
     /// Resolve a matched packet report against the original egress inventory.
     ///
     /// The firmware may translate a selected MLD WCID to another link.
-    /// Automatic selectors, duplicate radio selectors and unknown band
-    /// indices cannot establish one actual egress link. An old receipt
+    /// Automatic selectors are possible on every valid hardware band.
+    /// Attribute only a unique compatible candidate, including the
+    /// single-link automatic case. Duplicate/ambiguous candidates and
+    /// unsupported band indices cannot establish a link. An old receipt
     /// cannot be interpreted with a different station's authorization.
     #[must_use = "do not infer the selected link from WCID or IEEE band"]
     pub fn packet_egress(&self, report: Matched<'_>) -> Option<PacketEgress> {
@@ -303,12 +305,19 @@ impl Authority {
             return None;
         }
         let radio = report.report().status().band;
+        if radio >= 3 {
+            return None;
+        }
         let mut matched = None;
         for (revision, waveforms) in self.revisions.iter().zip(self.waveforms) {
             let Some(revision) = revision else {
                 continue;
             };
-            if revision.egress.radio? == radio {
+            if revision
+                .egress
+                .radio
+                .is_none_or(|selected| selected == radio)
+            {
                 if matched.is_some() {
                     return None;
                 }
