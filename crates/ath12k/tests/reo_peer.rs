@@ -1193,3 +1193,155 @@ fn initial_lookup_unavailable_control_does_not_publish_any_mapping() -> Result<(
     }
     Ok(())
 }
+
+fn retained_umac(
+    boot: BootIdentity,
+    chip: Chip,
+    base: u32,
+) -> Result<(wireless_ath12k::dp_hw::Initialized, LookupIo), String> {
+    use wireless_ath12k::{
+        dp_hw, htc::Endpoint, qmi_target::DeviceMemory, wmi_init::MemoryProfile,
+    };
+    let plan = wmi_fixture::profile_plan(
+        boot,
+        Endpoint::new(1).ok_or("endpoint")?,
+        chip,
+        MemoryProfile::Low256,
+    )?;
+    let cmem = check(dp_hw::Cmem::new(
+        boot,
+        DeviceMemory {
+            start: u64::from(base),
+            size: 8192,
+        },
+    ))?;
+    let mut io = LookupIo::default();
+    // Independent firmware-owned bits must survive masked configuration.
+    io.registers.insert(0x00a3_8000, 0x8000_0001);
+    io.registers.insert(0x00a3_8b9c, 0x01fe_0001);
+    io.registers.insert(0x00a3_4090, 0x40);
+    io.registers.insert(0x00a3_4094, 0x80);
+    let hardware = wmi_fixture::publish(
+        check(dp_hw::Plan::new(plan, cmem, &wmi_fixture::dp_memory(chip)?))?,
+        &mut io,
+    )?;
+    for (offset, value) in [
+        (0x00a3_806c, base),
+        (0x00a3_8070, 0x001d_1310),
+        (0x00a3_4040, base),
+        (0x00a3_4044, 0x0005_1310),
+        (0x00a3_4090, 0x4b),
+        (0x00a3_4094, 0x1de),
+        (0x00a3_8000, 0x8000_000d),
+        (0x00a3_8b9c, 1),
+        (0x00a3_8b28, 100_000),
+        (0x00a3_8b2c, 100_000),
+        (0x00a3_8b30, 100_000),
+        (0x00a3_8b34, 40_000),
+        (0x00a3_800c, 0x4321_4321),
+        (0x00a3_8010, 0x4321_4321),
+    ] {
+        assert_eq!(io.registers.get(&offset), Some(&value), "offset={offset:x}");
+    }
+    Ok((hardware, io))
+}
+
+fn check_recovered_umac(
+    hardware: &wireless_ath12k::dp_hw::Initialized,
+    io: &LookupIo,
+    permit: &StagePermit,
+    setup: Setup,
+) -> Result<(), String> {
+    use wireless_ath12k::dp_hw::retained::Error;
+    let read = |reg: wireless_ath12k::srng_hw::Register| {
+        io.registers
+            .get(&reg.offset)
+            .copied()
+            .ok_or("missing register")
+    };
+    check(hardware.verify_recovered(permit, setup, read))?;
+    // Any independently meaningful setting changed by firmware loses the
+    // proof. The separate coherent ring geometry and cookie inventory can
+    // still be intact, and must not hide such a global mismatch.
+    for (offset, xor) in [
+        (0x00a3_806c, 4),
+        (0x00a3_8070, 1 << 20),
+        (0x00a3_4040, 4),
+        (0x00a3_4044, 1 << 13),
+        (0x00a3_4090, 1),
+        (0x00a3_4094, 1 << 8),
+        (0x00a3_8000, 4),
+        (0x00a3_8b9c, 1 << 17),
+        (0x00a3_8b28, 1),
+        (0x00a3_8b2c, 1),
+        (0x00a3_8b30, 1),
+        (0x00a3_8b34, 1),
+        (0x00a3_800c, 1),
+        (0x00a3_8010, 1),
+    ] {
+        assert!(matches!(
+            hardware.verify_recovered(permit, setup, |reg| {
+                read(reg).map(|word| if reg.offset == offset { word ^ xor } else { word })
+            }),
+            Err(Error::Mismatch { register, .. }) if register.offset == offset
+        ));
+    }
+    // Firmware controls other producer bits, other release lanes and the
+    // debug selector. Do not equate unrelated changes to host mismatch.
+    check(hardware.verify_recovered(permit, setup, |reg| {
+        read(reg).map(|word| match reg.offset {
+            0x00a3_8000 => word ^ 0x8000_0001,
+            0x00a3_4090 => word ^ 0x40,
+            0x00a3_4094 => word ^ 0x80,
+            0x00a3_8070 => word | 0x8000_0000,
+            _ => word,
+        })
+    }))?;
+    assert!(matches!(
+        hardware.verify_recovered(permit, setup, |_| Err::<u32, _>("access")),
+        Err(Error::Access("access"))
+    ));
+    assert!(matches!(
+        hardware.verify_recovered(permit, setup, |_| Ok::<_, ()>(u32::MAX)),
+        Err(Error::Unavailable(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn paired_recovery_uses_the_same_original_cookie_and_routing_configuration_as_boot()
+-> Result<(), String> {
+    use wireless_ath12k::dp_hw::retained::Error;
+    let b = BootIdentity {
+        device: NonZeroU64::new(2).ok_or("device")?,
+        ..BOOT
+    };
+    let (a_hw, a_io) = retained_umac(BOOT, Chip::Ipq5332, 0x0010_0000)?;
+    let (b_hw, b_io) = retained_umac(b, Chip::Qcn6432, 0x0011_0000)?;
+    let mut verified = 0;
+    run_recoveries(&Rc::new(Cell::new(0)), 1, |permit| {
+        let (a, b) = if permit.setup().boot() == BOOT {
+            (permit.setup(), permit.peer())
+        } else {
+            (permit.peer(), permit.setup())
+        };
+        let no_read = |_| Err::<u32, _>("unexpected MMIO");
+        if permit.stage() != Stage::PostResetComplete {
+            assert_eq!(
+                a_hw.verify_recovered(permit, a, no_read),
+                Err(Error::Authority)
+            );
+            return Ok(true);
+        }
+        check_recovered_umac(&a_hw, &a_io, permit, a)?;
+        check_recovered_umac(&b_hw, &b_io, permit, b)?;
+        assert_eq!(
+            a_hw.verify_recovered(permit, b, no_read),
+            Err(Error::Authority)
+        );
+        verified += 1;
+        Ok(true)
+    })?;
+    assert_eq!(verified, 2);
+    Ok(())
+}

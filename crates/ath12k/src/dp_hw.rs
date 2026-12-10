@@ -9,6 +9,7 @@ use core::num::NonZeroU32;
 
 pub mod observation;
 pub mod peer;
+pub mod retained;
 pub mod rx_gate;
 pub mod tcl_halt;
 pub mod tqm;
@@ -100,23 +101,32 @@ impl Cmem {
         self.base
     }
 
-    fn configure<I: Io>(self, io: &mut I) -> Result<(), I::Error> {
+    const fn settings(self) -> [retained::Setting; 6] {
+        use retained::Setting;
         // CMEM upper address field = 0x10; cookie bits 0..8 SPT, 9..19 PPT.
         const COMMON: u32 = 0x10 | (19 << 8) | (8 << 13) | (1 << 18);
-        io.write32(device(REO_BASE + 0x6c), self.base)?;
-        io.write32(device(REO_BASE + 0x70), COMMON | (1 << 19) | (1 << 20))?;
-        io.write32(device(WBM_BASE + 0x40), self.base)?;
-        io.write32(device(WBM_BASE + 0x44), COMMON)?;
-        let indication = device(WBM_BASE + 0x90);
-        let old = io.read32(indication)?;
-        io.write32(indication, old | 0xb)?;
-        let conversion = device(WBM_BASE + 0x94);
-        let old = io.read32(conversion)?;
-        // Patch 733: rings 0,1,2,3,5. Preserve unrelated register bits.
-        io.write32(
-            conversion,
-            old | crate::release_layout::WAVE7.conversion_mask() | 0x100,
-        )
+        const CONVERSION: u32 = crate::release_layout::WAVE7.conversion_mask() | 0x100;
+        [
+            Setting::direct(device(REO_BASE + 0x6c), self.base, u32::MAX),
+            Setting::direct(
+                device(REO_BASE + 0x70),
+                COMMON | (1 << 19) | (1 << 20),
+                0x1f_ffff,
+            ),
+            Setting::direct(device(WBM_BASE + 0x40), self.base, u32::MAX),
+            Setting::direct(device(WBM_BASE + 0x44), COMMON, 0x7_ffff),
+            Setting::masked(device(WBM_BASE + 0x90), 0xb, 0xb),
+            // Patch 733: rings 0,1,2,3,5. Preserve unrelated register bits.
+            Setting::masked(device(WBM_BASE + 0x94), CONVERSION, CONVERSION),
+        ]
+    }
+
+    #[inline(never)]
+    fn configure<I: Io>(self, io: &mut I) -> Result<(), I::Error> {
+        for setting in self.settings() {
+            setting.program(io)?;
+        }
+        Ok(())
     }
 }
 
@@ -326,25 +336,26 @@ pub const RINGS: [RingSpec; RING_COUNT] = [
     },
 ];
 
+const fn reo_settings() -> [retained::Setting; 8] {
+    use retained::Setting;
+    [
+        Setting::masked(device(REO_BASE), 0xc, 0xc),
+        // Fragments and BARs both go to REO2SW0 (exception ring).
+        Setting::masked(device(REO_BASE + 0xb9c), 0, 0xff << 17),
+        Setting::direct(device(REO_BASE + 0xb28), 100_000, u32::MAX),
+        Setting::direct(device(REO_BASE + 0xb2c), 100_000, u32::MAX),
+        Setting::direct(device(REO_BASE + 0xb30), 100_000, u32::MAX),
+        Setting::direct(device(REO_BASE + 0xb34), 40_000, u32::MAX),
+        // Hash routes repeat SW1, SW2, SW3, SW4.
+        Setting::direct(device(REO_BASE + 0xc), 0x4321_4321, u32::MAX),
+        Setting::direct(device(REO_BASE + 0x10), 0x4321_4321, u32::MAX),
+    ]
+}
+
+#[inline(never)]
 fn configure_reo<I: Io>(io: &mut I) -> Result<(), I::Error> {
-    let enable = device(REO_BASE);
-    let old = io.read32(enable)?;
-    io.write32(enable, old | 0xc)?;
-    let misc = device(REO_BASE + 0xb9c);
-    let old = io.read32(misc)?;
-    // Fragments and BARs both go to REO2SW0 (exception ring).
-    io.write32(misc, old & !(0xff << 17))?;
-    for (offset, timeout) in [
-        (0xb28, 100_000),
-        (0xb2c, 100_000),
-        (0xb30, 100_000),
-        (0xb34, 40_000),
-    ] {
-        io.write32(device(REO_BASE + offset), timeout)?;
-    }
-    // Hash routes repeat SW1, SW2, SW3, SW4.
-    for offset in [0xc, 0x10] {
-        io.write32(device(REO_BASE + offset), 0x4321_4321)?;
+    for setting in reo_settings() {
+        setting.program(io)?;
     }
     Ok(())
 }

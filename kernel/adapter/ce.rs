@@ -2668,6 +2668,40 @@ impl UmacInventory {
         self.workers.initialized()
     }
 
+    /// Verify the original common cookie translation and REO routing
+    /// settings after firmware reconstruction, under powered exclusion.
+    #[inline(never)]
+    pub(crate) fn verify_recovered(
+        &self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        setup: wireless_ath12k::htt::umac_recovery::Setup,
+        mapping: &Mapping,
+    ) -> Result {
+        use dp_hw::retained::Error as Failure;
+        if mapping.boot != setup.boot() || mapping.verify_fixed_windows()? != setup.route().chip() {
+            return Err(EINVAL);
+        }
+        let result = self
+            .initialized()
+            .verify_recovered(permit, setup, |register| mapping.read_register(register));
+        if let Err(error) = result {
+            pr_err!(
+                "Wave7 retained UMAC recovery boot={:?} error={:?}\n",
+                setup.boot(),
+                error
+            );
+            return Err(match error {
+                Failure::Authority => EINVAL,
+                Failure::Access(error) => error,
+                _ => EIO,
+            });
+        }
+        if mapping.verify_fixed_windows()? != setup.route().chip() {
+            return Err(EINVAL);
+        }
+        Ok(())
+    }
+
     pub(crate) fn complete(&self) -> bool {
         self.workers.complete()
     }

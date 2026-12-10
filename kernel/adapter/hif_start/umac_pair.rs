@@ -307,11 +307,11 @@ impl DatapathPause {
         })
     }
 
-    /// Verify both original global lookup configurations while all host
+    /// Verify both original global datapath configurations while all host
     /// admission remains paused. Do not repair a missing firmware restore
     /// by overwriting active mappings or reinitializing the lookup tables.
     #[inline(never)]
-    fn verify_lookup_pair<P: htc::Protocol>(
+    fn verify_retained_pair<P: htc::Protocol>(
         &self,
         members: &Members<'_, P>,
         permit: &StagePermit,
@@ -333,15 +333,18 @@ impl DatapathPause {
                 {
                     return Err(ENODEV);
                 }
-                let lookup = state
-                    .datapath
+                let dp = state.datapath.as_ref().ok_or(ENODEV)?;
+                let lookup = dp
+                    .hardware
                     .as_ref()
-                    .and_then(|dp| dp.hardware.as_ref())
                     .and_then(|hardware| hardware.lookup.as_deref())
                     .ok_or(ENODEV)?;
-                hif.0
-                    .resources
-                    .with(|armed| lookup.verify_recovered(permit, setup, armed.fixed_mapping()?))?;
+                let umac = dp.umac.as_ref().ok_or(ENODEV)?;
+                hif.0.resources.with(|armed| {
+                    let mapping = armed.fixed_mapping()?;
+                    umac.verify_recovered(permit, setup, mapping)?;
+                    lookup.verify_recovered(permit, setup, mapping)
+                })?;
             }
             if now_ns()? >= permit.deadline_ns() {
                 return Err(ETIMEDOUT);
@@ -654,7 +657,7 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
             .pause
             .as_ref()
             .ok_or(EINVAL)?
-            .verify_lookup_pair(self.members, permit)
+            .verify_retained_pair(self.members, permit)
     }
 
     fn complete(&mut self, permit: &StagePermit) -> Result<HostProgress<()>> {

@@ -350,10 +350,14 @@ fn paired_host_sequence_never_crosses_a_partial_barrier() -> Result<(), String> 
     f.acknowledge_stage(&mut pair, Stage::PostResetStart)?;
     assert_eq!(f.host.count(Step::Peers(0)), 1);
 
-    f.request(&mut pair, Stage::PostResetComplete)?;
+    finish_recovery(&mut pair, &mut f)
+}
+
+fn finish_recovery(pair: &mut Pair, f: &mut Fixture) -> Result<(), String> {
+    f.request(pair, Stage::PostResetComplete)?;
     assert_eq!(f.host.count(Step::VerifyRetained), 0);
     f.host.blocked = Some((Step::Complete(1), None));
-    f.assert_pending(&mut pair)?;
+    f.assert_pending(pair)?;
     assert_eq!(f.host.count(Step::Resume), 0);
     assert_eq!(f.host.count(Step::VerifyRetained), 1);
     let verification = f
@@ -368,21 +372,21 @@ fn paired_host_sequence_never_crosses_a_partial_barrier() -> Result<(), String> 
             .all(|step| !matches!(step, Step::Complete(_) | Step::Resume))
     );
     f.host.blocked = None;
-    f.acknowledge_stage(&mut pair, Stage::PostResetComplete)?;
+    f.acknowledge_stage(pair, Stage::PostResetComplete)?;
     assert_eq!(f.host.count(Step::Complete(0)), 1);
     assert_eq!(f.host.count(Step::VerifyRetained), 1);
     assert_eq!(f.host.count(Step::Resume), 1);
     f.fw.words[0][8..12].fill(0);
-    assert_eq!(f.advance(&mut pair)?, PairProgress::Pending);
+    assert_eq!(f.advance(pair)?, PairProgress::Pending);
     f.fw.words[1][8..12].fill(0);
-    assert_eq!(f.advance(&mut pair)?, PairProgress::Recovered);
+    assert_eq!(f.advance(pair)?, PairProgress::Recovered);
     check(f.sequence.recovered())?;
 
     // A genuinely new firmware initiation can re-use these same owners.
     f.fw.request(1, 16);
-    assert_eq!(f.advance(&mut pair)?, PairProgress::Started);
-    f.request(&mut pair, Stage::PreReset)?;
-    f.acknowledge_stage(&mut pair, Stage::PreReset)?;
+    assert_eq!(f.advance(pair)?, PairProgress::Started);
+    f.request(pair, Stage::PreReset)?;
+    f.acknowledge_stage(pair, Stage::PreReset)?;
     assert_eq!(f.host.count(Step::Join), 2);
     Ok(())
 }
