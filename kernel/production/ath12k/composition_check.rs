@@ -27,8 +27,8 @@ static RUNTIME: fn(
     &mut BootControl<Upper>,
     &hif_start::Owner<Protocol>,
     &wireless_ath12k::firmware_boot::Boot<super::wlfw_files::File>,
-) -> Result<bool> =
-    <BootControl<Upper> as wlfw::Control>::runtime;
+    Option<&wireless_ath12k::diagnostic_catalog::LoadedImage>,
+) -> Result<bool> = <BootControl<Upper> as wlfw::Control>::runtime;
 
 #[used]
 static FAMILY: fn(

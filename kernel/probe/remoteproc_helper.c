@@ -3,6 +3,7 @@
 #include <linux/of.h>
 #include <linux/remoteproc.h>
 #include <linux/remoteproc/qcom_rproc.h>
+#include <linux/soc/qcom/mdt_loader.h>
 #include <linux/notifier.h>
 #include <linux/module.h>
 #include <linux/workqueue.h>
@@ -19,6 +20,17 @@ struct redox_rproc_pair {
 	u32 child_references, child_state, child_crashes;
 	u32 root_references, root_state, root_crashes;
 };
+
+/* Stable output ABI for the Rust boot owner, not the kernel-private receipt. */
+struct redox_loaded_image {
+	u64 file_bytes;
+	u32 loadable_segments;
+	u8 metadata_digest[SHA256_DIGEST_SIZE];
+	u8 payload_digest[SHA256_DIGEST_SIZE];
+};
+
+int wireless_redox_userpd_measurement_locked(void *handle,
+					     struct redox_loaded_image *image);
 
 int wireless_redox_userpd_with_pair(void *handle, void *owner,
 		int (*callback)(void *, const struct redox_rproc_pair *));
@@ -342,6 +354,30 @@ int wireless_redox_userpd_with_group(void *first, void *second, void *owner,
 		return -EINVAL;
 
 	return with_members(first, second, owner, callback);
+}
+
+/* Only called inside the original with_members callback, which pins the
+ * root binding, owns both transition locks and checks queued crashes.
+ */
+int wireless_redox_userpd_measurement_locked(void *handle,
+					     struct redox_loaded_image *image)
+{
+	struct redox_userpd *pair = handle;
+	struct qcom_mdt_measurement measurement;
+	int ret;
+
+	ret = qcom_mpd_userpd_measurement_locked(pair->child, pair->root,
+						 &measurement);
+	if (ret)
+		return ret;
+
+	image->file_bytes = measurement.file_bytes;
+	image->loadable_segments = measurement.loadable_segments;
+	memcpy(image->metadata_digest, measurement.metadata_digest,
+	       sizeof(image->metadata_digest));
+	memcpy(image->payload_digest, measurement.payload_digest,
+	       sizeof(image->payload_digest));
+	return 0;
 }
 
 bool wireless_redox_userpd_same_root(void *first, void *second)

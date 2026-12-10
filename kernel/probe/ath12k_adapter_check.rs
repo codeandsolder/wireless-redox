@@ -428,8 +428,16 @@ mod startup_codegen {
             &mut self,
             _: &hif_start::Owner<ProbeProtocol>,
             boot: &wireless_ath12k::firmware_boot::Boot<super::wlfw_files::File>,
+            image: Option<&wireless_ath12k::diagnostic_catalog::LoadedImage>,
         ) -> Result<bool> {
             let _ = boot.board_provenance().map_err(|_| EINVAL)?;
+            let _ = image.map(|receipt| {
+                wireless_ath12k::diagnostic_catalog::Profile::from_loaded_image(
+                    boot.identity().boot,
+                    boot.policy().chip,
+                    receipt,
+                )
+            });
             Err(ENOTSUPP)
         }
         fn logging(&self) -> bool {

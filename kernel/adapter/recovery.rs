@@ -700,6 +700,22 @@ impl<B: Platform, P: htc::Protocol> DeviceState<B, P> {
         pr_info!("Wave7 remoteproc boot: boot={:?}\n", self.boot());
         self.firmware.start().map_err(power_error)?;
         pr_info!("Wave7 remoteproc running: boot={:?}\n", self.boot());
+        let qmi = self.parts.qmi.as_ref().ok_or(EINVAL)?;
+        // The socket exists before remoteproc boots. Deliver the original
+        // image receipt after the synchronous successful start and after
+        // releasing the paired transition locks. An unavailable receipt
+        // disables exact-image diagnostics, not baseline bring-up.
+        if let Err(error) = self
+            .firmware
+            .loaded_image()
+            .and_then(|image| qmi.record_loaded_image(image))
+        {
+            pr_warn!(
+                "Wave7 loaded firmware receipt unavailable: boot={:?} error={:?}\n",
+                self.boot(),
+                error
+            );
+        }
         Ok(())
     }
 

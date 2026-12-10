@@ -5,6 +5,7 @@ use core::{mem::ManuallyDrop, ptr::NonNull};
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     ce_hw::Chip,
+    diagnostic_catalog::LoadedImage,
     firmware_files::Profile,
     qrtr::Instance,
     remoteproc_power::{self, Epoch, Io, PairSnapshot, Phase, Power, Snapshot, State},
@@ -12,6 +13,15 @@ use wireless_ath12k::{
 };
 
 use super::{ath12k_production::FaultSignal, streaming::DeviceRef};
+
+#[derive(Default)]
+#[repr(C)]
+struct RawLoadedImage {
+    file_bytes: u64,
+    loadable_segments: u32,
+    metadata_digest: [u8; 32],
+    payload_digest: [u8; 32],
+}
 
 #[repr(C)]
 struct RawPair {
@@ -81,6 +91,10 @@ where
 }
 
 unsafe extern "C" {
+    fn wireless_redox_userpd_measurement_locked(
+        handle: *mut c_void,
+        image: *mut RawLoadedImage,
+    ) -> c_int;
     fn wireless_redox_userpd_get(
         device: *mut c_void,
         handle: *mut *mut c_void,
@@ -463,6 +477,27 @@ impl UserPd {
                 return Err(EBUSY);
             }
             callback()
+        })
+    }
+
+    /// Read the actual loader receipt under the original powered epoch.
+    /// No filesystem read and no second remoteproc lock acquisition.
+    pub(super) fn loaded_image(&self) -> Result<LoadedImage> {
+        self.with_powered(|| {
+            let mut raw = RawLoadedImage::default();
+            // SAFETY: with_powered pins the original pair and holds both
+            // transition locks for this synchronous accessor.
+            status(unsafe {
+                wireless_redox_userpd_measurement_locked(self.handle.raw.as_ptr(), &mut raw)
+            })?;
+            Ok(LoadedImage {
+                boot: self.boot,
+                chip: self.profile.policy().chip,
+                loadable_segments: raw.loadable_segments,
+                file_bytes: raw.file_bytes,
+                metadata_digest: raw.metadata_digest,
+                payload_digest: raw.payload_digest,
+            })
         })
     }
 
