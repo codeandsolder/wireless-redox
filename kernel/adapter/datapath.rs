@@ -50,6 +50,27 @@ pub(crate) use admission::Gate as ProducerGate;
 pub(crate) type ProducerActivity =
     wireless_ath12k::platform_lifecycle::NotifiedActivity<ProducerGate>;
 
+pub(super) fn recovery_access_error(
+    error: wireless_ath12k::srng_hw::restore::Error<Error>,
+) -> Error {
+    pr_err!("Wave7 retained SRNG recovery: {:?}\n", error);
+    match error {
+        wireless_ath12k::srng_hw::restore::Error::Access(error) => error,
+        wireless_ath12k::srng_hw::restore::Error::Deadline => ETIMEDOUT,
+        _ => EIO,
+    }
+}
+
+pub(super) fn recovery_restored(progress: wireless_ath12k::srng_hw::restore::Progress) -> Result {
+    if progress.complete() {
+        Ok(())
+    } else {
+        // The serialized pair already waited for the maximum disable
+        // receipt. A further wait would indicate inconsistent ownership.
+        Err(EIO)
+    }
+}
+
 /// An exclusive, movable worker, not a spinlock held over its work.
 /// A competing worker observes EBUSY and schedules a bounded retry.
 /// Installation occurs once, after all fallible setup has succeeded.
@@ -434,6 +455,41 @@ impl Reinject {
             boot,
             ring: Some(srng::Source::new(geometry, io)),
         })
+    }
+
+    fn disable_for_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        mapping: &ce::Mapping,
+    ) -> Result<u64> {
+        if permit.setup().boot() != self.boot {
+            return Err(EINVAL);
+        }
+        self.ring
+            .as_mut()
+            .ok_or(EINVAL)?
+            .disable_for_recovery(permit, mapping)
+            .map_err(recovery_access_error)
+    }
+
+    /// Rebuild the original ring after both members' descriptor owners
+    /// have reconciled and every original UMAC ring has settled.
+    fn restore_for_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+    ) -> Result {
+        if permit.setup().boot() != self.boot {
+            return Err(EINVAL);
+        }
+        let progress = self
+            .ring
+            .as_mut()
+            .ok_or(EINVAL)?
+            .restore_for_recovery(permit, group_ready_ns, mapping)
+            .map_err(recovery_access_error)?;
+        recovery_restored(progress)
     }
 
     fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
@@ -951,6 +1007,104 @@ impl ProducerPause {
         Ok(Self {
             group,
             radios: [first, second],
+        })
+    }
+
+    /// Original non-command UMAC source-ring and idle-list disable.
+    /// The supplied permit selects the radio; the other producer gate must
+    /// remain paused as well. CE/LMAC rings are deliberately excluded.
+    /// This does not reconcile or retire any packet or link allocation.
+    #[inline(never)]
+    pub(crate) fn disable_sources<T: Send + 'static, S: Sink<T>>(
+        &self,
+        radios: [&Radio<T, S>; 2],
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        mapping: &ce::Mapping,
+        pointers: &ce::ReadPointers,
+    ) -> Result<u64> {
+        use wireless_ath12k::htt::umac_recovery::Stage;
+        if !self.matches(radios) || !self.drained() || permit.stage() != Stage::PostResetStart {
+            return Err(EBUSY);
+        }
+        let radio = radios
+            .into_iter()
+            .find(|r| r.boot == permit.setup().boot())
+            .ok_or(EINVAL)?;
+        let device = radio
+            .pools
+            .devices
+            .iter()
+            .flatten()
+            .find(|device| device.boot == radio.boot)
+            .ok_or(EINVAL)?;
+        let mut ready = 0;
+        for ring in &radio.tcl {
+            ready = ready.max(with(ring, |ring| {
+                ring.disable_for_recovery(permit, mapping)
+            })?);
+        }
+        ready = ready.max(with(&radio.reinject, |ring| {
+            ring.disable_for_recovery(permit, mapping)
+        })?);
+        ready = ready.max(with(&device.links, |links| {
+            let returned = links.returns.disable_for_recovery(permit, mapping)?;
+            let idle = links
+                .idle
+                .disable_for_recovery(permit, mapping, pointers)
+                .map_err(recovery_access_error)?;
+            Ok(returned.max(idle))
+        })?);
+        Ok(ready)
+    }
+
+    /// Reconstruct the original idle-list and non-command UMAC sources.
+    ///
+    /// # Safety
+    /// Both members' physical disable/idle and descriptor reconciliation
+    /// are complete; the shared settle deadline has elapsed. No external
+    /// producer may access any original ring until paired readmission.
+    #[inline(never)]
+    pub(crate) unsafe fn restore_sources<T: Send + 'static, S: Sink<T>>(
+        &self,
+        radios: [&Radio<T, S>; 2],
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+        pointers: &ce::ReadPointers,
+    ) -> Result {
+        use wireless_ath12k::htt::umac_recovery::Stage;
+        if !self.matches(radios) || !self.drained() || permit.stage() != Stage::PostResetStart {
+            return Err(EBUSY);
+        }
+        let radio = radios
+            .into_iter()
+            .find(|r| r.boot == permit.setup().boot())
+            .ok_or(EINVAL)?;
+        let device = radio
+            .pools
+            .devices
+            .iter()
+            .flatten()
+            .find(|device| device.boot == radio.boot)
+            .ok_or(EINVAL)?;
+        with(&device.links, |links| {
+            recovery_restored(
+                links
+                    .idle
+                    .restore_for_recovery(permit, group_ready_ns, mapping, pointers)
+                    .map_err(recovery_access_error)?,
+            )?;
+            links
+                .returns
+                .restore_for_recovery(permit, group_ready_ns, mapping)
+        })?;
+        for ring in &radio.tcl {
+            with(ring, |ring| {
+                ring.restore_for_recovery(permit, group_ready_ns, mapping)
+            })?;
+        }
+        with(&radio.reinject, |ring| {
+            ring.restore_for_recovery(permit, group_ready_ns, mapping)
         })
     }
 

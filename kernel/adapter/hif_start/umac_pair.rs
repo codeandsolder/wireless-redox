@@ -244,6 +244,68 @@ impl DatapathPause {
         Ok(self.joined.into_iter().all(core::convert::identity) && self.pause.drained())
     }
 
+    /// Disable the original non-command source rings under both retained
+    /// powered locks, with the original coherent writeback table.
+    #[inline(never)]
+    fn disable_sources<P: htc::Protocol>(
+        &self,
+        members: &Members<'_, P>,
+        permit: &StagePermit,
+    ) -> Result<u64> {
+        let radios = self.check(members, permit, Stage::PostResetStart)?;
+        if self.joined != [true; 2] || !self.pause.drained() {
+            return Err(EBUSY);
+        }
+        let hif = members.stage(permit)?[0];
+        members.powered(|| {
+            let state = hif.0.state.lock();
+            let pointers = state.storage.read.as_deref().ok_or(ENODEV)?;
+            hif.0.resources.with(|armed| {
+                self.pause.disable_sources(
+                    [&radios[0], &radios[1]],
+                    permit,
+                    armed.fixed_mapping()?,
+                    pointers,
+                )
+            })
+        })
+    }
+
+    /// Rebuild original non-command source rings after paired reconciliation.
+    ///
+    /// # Safety
+    /// Both physical members' descriptor reconciliation and idle barrier
+    /// have completed for this permit's serial.
+    #[inline(never)]
+    unsafe fn restore_sources<P: htc::Protocol>(
+        &self,
+        members: &Members<'_, P>,
+        permit: &StagePermit,
+        group_ready_ns: u64,
+    ) -> Result {
+        let radios = self.check(members, permit, Stage::PostResetStart)?;
+        if self.joined != [true; 2] || !self.pause.drained() {
+            return Err(EBUSY);
+        }
+        let hif = members.stage(permit)?[0];
+        members.powered(|| {
+            let state = hif.0.state.lock();
+            let pointers = state.storage.read.as_deref().ok_or(ENODEV)?;
+            hif.0.resources.with(|armed| {
+                // SAFETY: caller holds paired idle and reconciliation evidence.
+                unsafe {
+                    self.pause.restore_sources(
+                        [&radios[0], &radios[1]],
+                        permit,
+                        group_ready_ns,
+                        armed.fixed_mapping()?,
+                        pointers,
+                    )
+                }
+            })
+        })
+    }
+
     /// Reopen original admission and rearm both NAPI owners after the
     /// real group-wide restore. This is not a terminal isolation receipt.
     ///
@@ -314,17 +376,30 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         members: &Members<'_, P>,
     ) -> Result<HostProgress<()>>;
 
-    /// Disable every original host-managed ring on this member. Completion
-    /// returns the maximum of their hardware-qualified earliest restore
-    /// times. Do not clear descriptor owners or reinitialize any ring yet.
+    /// Disable the remaining original destination and REO command rings.
+    /// The pair has already disabled the non-command source and idle-list
+    /// rings. Return the maximum hardware-qualified earliest restore time. Do not clear descriptor owners or reinitialize any ring yet.
     fn disable(
         &mut self,
         permit: &StagePermit,
         members: &Members<'_, P>,
     ) -> Result<HostProgress<u64>>;
 
-    /// Reconcile packet/link/REO owners, then restore the original physical
-    /// rings, using the pair's maximum settle time (never a local time).
+    /// Verify the original hardware producer exclusion and reconcile all
+    /// packet, cookie, link and REO owners for this member. All original
+    /// rings on both members are disabled and the common settle time
+    /// has elapsed. Neither member's rings are reconstructed until both
+    /// reconciliations finish.
+    fn reconcile(
+        &mut self,
+        permit: &StagePermit,
+        members: &Members<'_, P>,
+        group_ready_ns: u64,
+    ) -> Result<HostProgress<()>>;
+
+    /// Restore the remaining destination and REO command rings, using the
+    /// pair's maximum settle time (never a local time). The pair restores
+    /// the original source rings and idle list itself.
     fn restore(
         &mut self,
         permit: &StagePermit,
@@ -346,7 +421,10 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
 struct HostState {
     pause: Option<KBox<DatapathPause>>,
     pre: [bool; 2],
+    source_disabled: [Option<u64>; 2],
     disabled: [Option<u64>; 2],
+    reconciled: [bool; 2],
+    sources_restored: [bool; 2],
     restored: [bool; 2],
     complete: [bool; 2],
 }
@@ -361,7 +439,12 @@ impl HostState {
                 return Ok(Some(value));
             }
             HostProgress::AwaitEvent => return Ok(None),
-            HostProgress::WakeAt(next) => next,
+            HostProgress::WakeAt(next) => {
+                if next <= now_ns()? {
+                    return Err(EINVAL);
+                }
+                next
+            }
         };
         *wake = Some(wake.map_or(next, |old| old.min(next)));
         Ok(None)
@@ -398,8 +481,17 @@ impl HostState {
                 if self.pre != [true; 2] || !pause.joined(members, permit)? {
                     return Err(EBUSY);
                 }
+                let source_ready = match self.source_disabled[index] {
+                    Some(ready) => ready,
+                    None => {
+                        let ready = pause.disable_sources(members, permit)?;
+                        self.source_disabled[index] = Some(ready);
+                        ready
+                    }
+                };
                 if self.disabled[index].is_none() {
-                    self.disabled[index] = Self::record(host.disable(permit, members)?, wake)?;
+                    self.disabled[index] = Self::record(host.disable(permit, members)?, wake)?
+                        .map(|ready| ready.max(source_ready));
                 }
                 let [Some(a), Some(b)] = self.disabled else {
                     return Ok(false);
@@ -411,6 +503,20 @@ impl HostState {
                 if now_ns()? < group_ready_ns {
                     *wake = Some(wake.map_or(group_ready_ns, |old| old.min(group_ready_ns)));
                     return Ok(false);
+                }
+                if !self.reconciled[index] {
+                    self.reconciled[index] =
+                        Self::record(host.reconcile(permit, members, group_ready_ns)?, wake)?
+                            .is_some();
+                }
+                if self.reconciled != [true; 2] {
+                    return Ok(false);
+                }
+                if !self.sources_restored[index] {
+                    // SAFETY: both original disable receipts have settled,
+                    // and both retained descriptor owners reconciled.
+                    unsafe { pause.restore_sources(members, permit, group_ready_ns)? };
+                    self.sources_restored[index] = true;
                 }
                 if !self.restored[index] {
                     self.restored[index] =
