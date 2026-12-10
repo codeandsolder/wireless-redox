@@ -1,0 +1,1576 @@
+# Wave7 DMA fence evidence (#354)
+**2026-12-08 superseding result:** direct AP TCSR bridge access caused a
+fatal external abort and reboot. The router recovered. Direct bridge and
+PCIe MMIO transports and the raw opt-in have been removed; only the
+existing GCC provider is used. Earlier raw-access design notes below
+are historical, not instructions. See the latest physical receipt.
+
+This is the investigation checkpoint, not a physical DMA-fence receipt.
+Recovery must retain every DMA allocation and the associated device
+epoch until both radio producers have been stopped and outstanding
+transactions have drained. A remoteproc OFFLINE state, zero power
+references, or an interrupt mask alone cannot authorize reclamation.
+
+## Live topology, 2026-12-07
+
+Run from Asus:
+
+```sh
+scripts/physical-wireless/wave7-fence-check.sh "$new_receipt_directory"
+```
+
+The read-only harness resolves each Wi-Fi device's actual DT phandle
+against the corresponding remoteproc child and checks that every root
+and child DT node has exactly one remoteproc instance. It records
+controller ranges and register names, driver bindings, firmware boot
+arguments, PCI/IOMMU inventories and reported clock state. It rejects
+a reboot during collection and never reports a successful fence.
+
+Receipt:
+`/home/jan/build/wireless-redox/quality/physical-qualification-20261206/wave7-fence-354-20261207`.
+Kernel 6.18.64, boot df1b10e3-c878-426e-9ead-e89e23f8ebaf.
+
+- IPQ5332: c000000.wifi, phandle 0x36, remoteproc-pd1.
+- QCN6432: soc@0:wifi, phandle 0x3a, remoteproc-pd2.
+- Both use ath12k_wifi7_ahb; root and both children running.
+- Root boot-args cells: 1, 4, 3, 1, 47, 2. Stock board configuration
+  selects PCIe1 x2, GPIO47 PERST (active low).
+- PCIe controller 0x18000000 is disabled in Linux DT; PARF named
+  range 0x88000+0x3000, config 0x18100000, MHI 0x8b000.
+  No Linux PCI device was enumerated. No active IOMMU group was observed.
+- Linux clock consumer counts for the PCIe3x2 path are zero while
+  hardware enable reports Y. This is a firmware-owned controller;
+  the observed enable state is not a host-owned clock reference.
+
+## Exact firmware evidence
+
+Acer analysis directory:
+`/home/jan/analysis/wave7-dma-fence-354-20261207/`.
+
+The original NAND backup supplies QSEE AArch64 ELF (SHA256
+`2d67ed3873ad692b6f0c51aefbc5bca2cca6c4bed0bd34b4e8351874e14968f8`)
+and TME RISC-V ELF (SHA256
+`f4cfbf232988d8f13656f02c667b875b106fab16fefbb18278a823773c2a9a71`).
+Source archive:
+`/home/jan/projects/acer-wave7-firmware/device-backup-2026-10-28/wave7-full-nand-2026-10-28.tar.zst`.
+Paths raw-physical/mtd5_0:QSEE.bin and mtd9_0:TME.bin.
+
+QSEE dispatch table file offset 0xc29ac maps SMCCC 0x02000206 to
+0x4a65f1d0, then 0x4a65d5bc. PAS ID table 0x4a6c9f60 includes
+root 0xd and children 0x112/0x212. The teardown result really is
+propagated: 0x4a65d678 calls 0x4a65d6c8; 0x4a65d67c copies w0
+to w20; 0x4a65d688 branches on nonzero; 0x4a65d6b4 returns w20
+in w0. The earlier Ghidra-inferred void signature was incorrect.
+The state-5 root teardown calls 0x4a65d088, including service 10
+command 3 through the TME mailbox and a checked response. TME patch
+references ROM code absent from the ELF; the response cannot yet
+be equated with a complete DMA drain. See pas-shutdown-asm.txt and
+pas-teardown-leaves.txt.
+
+Root stock 067 Hexagon ELF:
+`/home/jan/firmware/wave7/research/20261202-full-firmware-ghidra/root/q6-root-stock067.elf`,
+SHA256 `151e420837a81d5edb6d60fe04ae8931c4c8e644f89cbdc51a15da64db2f29f9`.
+See adjacent llvm-disassembly.txt.
+
+Function 0xc0025b40 performs WCSS deinitialization:
+master bridge request 0xa1945018 and acknowledgement 0xa194501c;
+slave request 0xa1945020 and acknowledgement 0xa1945024. It writes
+zero to the requests and checks zero acknowledgements, with bounded
+loops and fatal timeout. MPM2 configuration/status at 0xa04ab008/
+0xa04ab00c is sequenced with clock/reset operations. Requests are
+subsequently written back to one. Function 0xc0025dd0 supplies
+a separate initialization sequence including 0xa193d21c/220
+and 0xa182509c (consistent with Linux GCC WCSSAON_ARES offset
+0x2509c). Strings at file offsets 0xe5170, 0xe51a0 and 0xe51d0
+identify the master/slave and MPM2 timeout checks.
+
+The root ELF contains physical/virtual/length triples (three little-endian
+u64 values), including 0x01900000 -> 0xa1900000, length 0x100000,
+at file offsets 0xe9490, 0xe9840 and 0xe9bb8. The x2 PCIe PARF
+tuple at 0xe9820 is 0x00088000 -> 0xa0088000, length 0x8000.
+The other ports have PARF bases 0x80000 and 0xf0000 (offsets
+0xe9470 and 0xe9b98). Thus AP physical WCSS master request/ack
+are 0x01945018/1c, slave request/ack 0x01945020/24.
+
+These same tuples were recovered in the actual November 23 crash
+dump on Asus, `/home/jan/firmware/wave7/captures/q6-devcore/e9bc22fbb89929d0d471339365ed059a973bd8bd6d26338c304ef74040551c33.elf`.
+The PT_LOAD starts at physical 0x4a900000, file offset 0x54.
+The captured triples occupy 0x4aaa7470/7490, 0x4aaa7820/7840 and
+0x4aaa7b98/7bb8. The crash dump corroborates the static mapping,
+not the current bus state.
+
+Callsite 0xc0025968 dispatches 0xc0025c80, which calls 0xc0025b40
+and then 0xc0025dd0: this is a full WCSS reset/reinitialization
+cycle, not established evidence of the PAS shutdown path. Neither
+bridge-reset acknowledgement nor reset requests establish a held
+interconnect halt or completion of all CE/DP DMA writes.
+
+## PCIe drain mechanism
+
+Upstream Linux commit
+[4d88cb82a6d9fcd3815511fbf6df0fb77d9211da](https://github.com/torvalds/linux/commit/4d88cb82a6d9fcd3815511fbf6df0fb77d9211da)
+implements Qualcomm root-port link-down recovery: poll PARF_STATUS
+(+0x230) FLUSH_COMPLETED bit 8, then clear flush mode using
+PARF_LTSSM (+0x1b0) bit 10 and wait for bit 11 to clear before
+reset/reinitialization. This is substantially stronger evidence
+than a PCI command register read or clock gate. It is not yet a
+qualified contract for the Wave7 firmware-managed root port.
+
+QSDK source c2ca06284375ae9af06de73ea309065cc1be6e7b configures
+AXI_MSTR_WR_ADDR_HALT_V2 (+0x1a8) with an axi-halt-val threshold;
+it is not a transaction-drained flag. The stock system_noc resource
+is a rate-adapter setting, not a complete isolation proof.
+
+## GCC reset observation
+
+The read-only inventory additionally samples 17 named register words
+through the existing GCC regmap debugfs provider; no direct MMIO mapping
+or write. The target range is 0-3f024, stride four; the pinned kernel
+regmap debugfs output has fixed 16-byte lines. Every returned label
+and eight-digit hexadecimal value is checked before accepting it.
+GPIO47 pinmux and level are recorded separately.
+
+Receipt: `/home/jan/build/wireless-redox/quality/physical-qualification-20261206/wave7-fence-354-20261207-gcc-v2`.
+Same boot df1b10e3-c878-426e-9ead-e89e23f8ebaf. Live values:
+
+| GCC offset | Value |
+|---|---|
+| 18000 / 18004 / 18008 | 00000000 |
+| 2505c / 25060 | 00000001 |
+| 25068 / 25074 | 00004221 / 00000001 |
+| 25098 / 2509c | 00000000 |
+| 2e0b0 / 2e0b4 | 00000001 |
+| 28000 / 28054 / 28058 | 00000000 |
+| 28038 / 28040 / 28048 | 00000001 / 00004221 / 00000001 |
+
+The pinned target's `drivers/clk/qcom/reset.c` function
+`qcom_reset_set_assert()` ignores the return values of
+`regmap_update_bits()` and `regmap_read()` and returns zero.
+It does not compare the readback with the request. The controller
+ops have no status method. Consequently a successful reset API
+call is not sufficient even to establish the corresponding request
+bit. The C observation helper reads the existing GCC provider's
+regmap, propagates errors, and only publishes complete observations.
+The Rust adapter qualifies observations with the original two
+UserPD boot identities and verifies the exact Wave7 shared root.
+The reset decoder distinguishes branch enable bits from reset bits.
+The CE register names alone do not prove which hardware initiators
+they control. Neither the helper nor the decoder issues a fence.
+
+## Integration and physical acceptance
+
+Keep the existing group recovery order: stop software submissions,
+mask/synchronize interrupt and work ownership, stop the remoteproc
+children and root, establish the actual physical fence for each
+member, then release the original DMA owners. No independent
+second remoteproc shutdown or success-valued stand-in.
+
+Under an explicit physical lease, use a firmware-mediated or otherwise
+independently qualified controller owner; do not directly access the
+AP-inaccessible bridge registers. Observe the stock
+shutdown and restart sequence with wired management and restoration
+receipts. Qualify a held endpoint/link isolation plus transaction
+drain for the hybrid member, and a complete initiator/drain contract
+for the integrated WCSS member. Prove fresh acknowledgement for
+the actual device epoch; do not infer completion from a stale bit,
+a timeout or the absence of observed traffic. A failed operation
+must leave the buffers and resource ownership intact.
+
+No firmware, controller, clock, GPIO or driver state was changed by
+this investigation. No raw live MMIO access was attempted.
+
+## 17:58 CET implementation checkpoint
+
+The register observation component was compiled in the actual ARM64
+6.18.64 Kbuild (prepared kernel in
+`quality/qualification-20261205-genl/arm64`, ABI-matched compiler,
+managed sccache). Both the Rust adapter and C helper emit AArch64
+objects; the helper's GCC/provider references are exported in the
+prepared kernel's genuine Module.symvers. The temporary Kbuild
+and compile-only probe registrations are preserved as
+`build/wr-native-20261207-b7e4/arm64-qualification/qualification.patch`;
+they are not competing changes to the shared probe owned by #266.
+The new reset decoder and observe function have stack frames of
+16 and 144 bytes. The entire old-foundation adapter stack check
+reports a pre-existing 2208-byte RX admission frame (2048-byte
+limit); #357 owns that correction. Three host behavioral tests
+pass, including actual captured running-board reset words.
+Disposable object and source outputs removed.
+
+The pinned OpenWrt kernel also has a shutdown retry defect:
+`drivers/remoteproc/qcom_q6v5_mpd.c:wcss_pd_stop()` calls the
+parent `rproc_shutdown()` even when child PAS shutdown fails.
+`drivers/remoteproc/remoteproc_core.c:__rproc_shutdown()` restores
+the child power count on that error. A retry can thus release the
+parent reference a second time; with another child live, the root
+could stop prematurely. Child shutdown and parent reference
+retirement must be separately recorded across retries. The
+packaging owner was notified on #272; no out-of-scope kernel
+patch is included here.
+
+## 18:02 CET TCSR provider
+
+The live DT node `soc@0/syscon@1937000` is compatible with
+`qcom,tcsr-ipq5332`, `syscon`; its actual reg is 0x01937000,
+length 0x21000. The four WCSS bridge words are inside this range
+at offsets 0xe018/1c/20/24. The exact DT-backed syscon read helper
+uses the kernel provider and checks its resource extent. Rust exposes
+this as a separate observation requiring the caller to establish
+safe AP access in the current power state, not as an automatic
+read during recovery. No TCSR MMIO read was executed on live hardware.
+
+The extended inventory passed on the same live boot
+(`wave7-fence-354-20261207-gcc-tcsr` under the physical qualification
+directory). Both actual ARM64 objects recompiled; observe_bridge
+has a 48-byte frame, with GCC observer and decoder still 144/16.
+Both syscon/address-resource API references are exported in exact
+Module.symvers. Compile-only registration patch and log retained,
+scratch sources/objects removed.
+
+## 20:52 CET PCIe evidence and independent capture module
+
+Recovered the six archived commits on main 56d36bb. The stock root
+ELF's controller array at 0xc00a7c68 references the port-1 descriptor
+at 0xc00a78a0. Its region table at 0xc00a7800 maps DBI 0x18000000 and
+PARF physical 0x88000 / virtual 0xa0088000. The initialization array
+at 0xc008cd20 begins with the five words (1, 4, 0x1a8, 0x3f, 0x1e).
+The interpreter at 0xc0011cb4–0xc0011cd8 implements opcode 4 as a
+masked register write. Thus the low six bits of PARF+0x1a8 are an
+address threshold initialized to 30, not a drain counter.
+At 0xc0011d70 the firmware enables LTSSM (bit 8 of PARF+0x1b0);
+0xc0011dc0–0xc0011dfc polls PARF+0x24 bit 30 during link training.
+
+The archived Q6 crash dump on Asus,
+`/home/jan/firmware/wave7/captures/q6-devcore/e9bc22fbb89929d0d471339365ed059a973bd8bd6d26338c304ef74040551c33.elf`,
+contains the runtime controller table at VA 0xc0151558 (four
+records, stride 0x7c). Only index 1 is populated: descriptor
+0xc00a78a0, cached DBI+0x80 at +0x60/+0x64 = 0x30130008 and cached
+PARF+0x1b0 at +0x74 = 0x111. The high half of the DBI word is the
+PCIe Link Status (Gen3 x1, DLL active); this is a cached observation
+from the actual boot, not a current shutdown sample. Firmware
+0xc0011ac0 copies these register values into the fatal snapshot.
+No actual flush-completion observation was recovered from the dump.
+
+The Rust PCIe decoder treats link activity, transition, flush pending
+and flush complete separately. The low-to-high completion edge must
+be bracketed by matching original boot identities; stale high and
+all-ones samples do not qualify. It does not establish uninterrupted
+isolation or a WCSS drain. The C observer reserves the exact disabled
+DT root-port resources, checks AHB/AUX/AXI branch state and reset state
+before and after, validates the PCIe capability and rejects inconsistent
+or absent reads. The firmware remains the controller owner; those
+checks do not guarantee safe AP MMIO access across its transitions.
+
+Live receipt `wave7-fence-354-20261207-pcie-clocks` adds GCC offsets
+0x28030=1 and 0x28070=0x4221 on the unchanged live boot. Six host
+behavioral tests pass. Actual ARM64 compilation succeeded, with stack
+frames 16 bytes (reset decoder), 16 (epoch edge), 96 (PCIe observer),
+80 (bridge observer), 144 (GCC observer). The previously documented
+2208-byte unrelated RX admission frame remains outside this scope.
+
+### Read-only capture preparation
+
+The separate C qualification module shares the production observation
+helper and header. It never binds or unbinds a radio, writes an MMIO
+register, changes a clock, or invokes remoteproc/reset. Its debugfs
+files are mode 0400. Only GCC is exposed; the historical raw opt-in
+and its bridge/PCIe debugfs files have been removed.
+Each read records a boottime-ns interval and complete raw register
+snapshot. This is diagnostic C glue, not a replacement driver or a
+DMA fence. Do not access AP-inaccessible raw register blocks.
+
+Build using the actual target's prepared kernel wrapper:
+
+```sh
+scripts/physical-wireless/wave7-fence-capture.sh build gcc \
+    "$new_build_dir" "$exact_kernel_make_wrapper" -j4
+```
+
+The dedicated recipe passed actual 6.18.64 AArch64 modpost using managed
+sccache and the prepared native kernel. Its module vermagic is
+`6.18.64 SMP mod_unload aarch64`; no external module dependencies.
+The existing CONFIG_MODULE_STRIPPED=y removes MODULE_DESCRIPTION
+and causes a modpost warning despite the source declaration.
+This does not certify the currently running stock image ABI. The
+Nov27 archive retains matching original Module.symvers checksum
+deb03395fd135a8bc0327ab85b73c9c7886a3a33fcb9fcaed51ac5530a20814b
+in several copied build trees, but the live /sys/kernel/notes returns
+zeros and the exact running image has not been matched.
+
+Only the exclusive physical lease holder may deploy a capture module
+after checking the running ABI, and should hold the common physical
+test lock for the entire experiment. With the module already loaded,
+the individual sample command copies the lease and records the same
+boot at both ends; it does not acquire a second lock or change the
+hardware configuration:
+
+```sh
+scripts/physical-wireless/wave7-fence-capture.sh sample \
+    "$new_receipt_dir" "$lease_receipt" before-stop
+```
+
+Only GCC samples are supported. A sample is labelled
+observation-not-fenced, never qualified. See the latest physical
+receipt for actual capture and restoration results.
+
+## 21:48 CET deployed-stock capture-module ABI preflight
+
+The active stock kernel volume is static UBI ubi0_1, name kernel,
+4,948,456 bytes. ubi0 attaches mtd21 (rootfs), and the boot command
+line identifies /dev/ubiblock0_2 (ubi_rootfs). Its SHA256 is
+59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e,
+exactly the archived restore manifest at Acer
+`/home/jan/build/wave7/stock-benchmark-20261201/restore-fd9d5b09c1/manifest.txt`.
+The selected FIT configuration is config@mi04.1-c2, kernel-1,
+LZMA; decompressed ARM64 Image is 17,639,432 bytes, SHA256
+678c03c027840d166b0d902ceb950fc4a377830ae4d9d33b745fc3df934e72a7.
+The running kernel remains 6.18.64, boot
+df1b10e3-c878-426e-9ead-e89e23f8ebaf.
+
+The surviving archived kernel build at Acer
+`/home/jan/build/wave7/rebase-20261127/edma-tx-ownership-20261130/linked`
+has the original Module.symvers digest
+deb03395fd135a8bc0327ab85b73c9c7886a3a33fcb9fcaed51ac5530a20814b.
+Of 39,170 common live/archived core symbol names, 39,140 address sets
+are exactly equal; 39,142 have at least one matching address.
+The remaining differences are concentrated in init/data; the surviving
+vmlinux is NOT byte-identical to the deployed Image.
+Do not use its data addresses as live register or symbol addresses.
+
+The separate capture module built and passed modpost against this
+archived stock tree, using the original real GCC 14.4 toolchain
+`/home/jan/toolchains/wave7-openwrt-gcc-14.4.0-musl-1.2.6/bin/aarch64-openwrt-linux-musl-`
+through /usr/local/libexec/sccache-client. The package staging wrapper
+adds userspace headers and is unsuitable for this Kbuild. Use the actual
+compiler with managed sccache, not a bypass. Module digest
+d02f7575edf9e8661b9f4c7625816b8e67ad3251da97908ad4762e2969e13781.
+The module has no external module dependencies. The stock ath12k_wifi7
+file digest is 8d1ba9898861aa194c10f86e9f798effa846c5160ac216c1d0ab22431b3a9bf3.
+
+Read-only preflight (run from Asus, with the candidate accessible locally):
+
+```sh
+scripts/physical-wireless/wave7-fence-capture.sh preflight \
+    "$new_receipt_dir" "$candidate_ko" \
+    59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e \
+    enp4s0f4u2u4 192.168.76.1
+```
+
+This checks active volume identity, expected FIT hash and byte count,
+boot identity across all remote reads, AArch64 ET_REL, unversioned
+module ABI, vermagic, struct module size/alignment (0x480/64),
+init and exit absolute relocation offsets (0x138/0x460), and absence
+of external module dependencies. A pinned-toolchain Rust verifier
+extracts the selected inline FIT kernel and checks every strong
+undefined module symbol for a unique in-image PREL32 export record
+with empty namespace. Live kallsyms matches establish the runtime
+base, not the archived vmlinux. All 31 imports passed at
+0xffffffc080000000. The receipt is
+`wave7-fence-354-20261207-stock-abi` in the physical qualification
+directory. Temporary images and verifier binaries are not retained
+by the preflight command.
+
+This is strong module-shape/export qualification, not an actual
+module load or a complete proof of every inlined kernel data layout.
+No module was loaded, no raw MMIO read was issued, no radio changed.
+
+### Integrated WCSS research boundary
+
+PD1/PD2 stock firmware contains whal_wbm_control.c diagnostics
+at lines 961, 973 and 988 including "wbm drain: %d, %d" and
+five idle/status state values. PD1 descriptors are 0xb053ac10/20/30,
+PD2 0xd05b9c30/40/50. The existing instruction-reference importer
+did not recover their callsites, so these strings do not establish
+a register address, a drain sequence or all DMA producer coverage.
+
+IPQ6018 upstream qcom,halt-regs uses TCSR offsets 0x18000,
+0x1b000 for Q6/WCSS halt req/ack/idle; the third offset 0xe000 is
+the global configuration block, NOT another halt request/status.
+IPQ5332 does not declare this property. Stock root firmware
+0xc0003364..0xc0003384 performs a masked configuration write at
+0xa1945008, further ruling out interpreting e008 as an idle counter.
+No cross-SoC extrapolation is accepted as a fence. PCIe GPIO47 is
+unclaimed by Linux pinmux and the disabled x2 controller does not
+declare reset-gpios. Firmware ownership must be respected.
+
+The live linker symbols also expose exact export table bounds:
+normal 0xffffffc080dbe0a0..0xffffffc080dca1fc,
+GPL 0xffffffc080dca1fc..0xffffffc080dd9fe8 (exclusive ends).
+The verifier requires each discovered record to lie on a 12-byte
+entry boundary within one of these actual tables and the candidate
+to declare GPL. The strengthened preflight passed all 31 imports
+again; three host tests cover missing/duplicate/namespaced records,
+inconsistent runtime base and records outside the actual tables.
+
+### Recovered checkpoint and invalid readback handling (2026-12-07)
+
+Worker wr-native-20261207-6b8f29 recovered the previous a209154
+checkpoint onto e62d06ac. The GCC and TCSR regmap observers now
+reject all-ones control words with EIO while preserving underlying
+provider errors. The Rust reset decoder represents absent words as
+unknown, not asserted. A PCIe flush completion edge requires an
+observed down/flush-pending sample followed by down/flush-complete;
+a linked or no-flush sample does not establish that pending phase.
+The observation is still not authorization to release DMA owners.
+
+Seven reset/PCIe behavior tests passed with the pinned Rust compiler
+through managed sccache. The read-only capture module rebuilt and
+passed modpost against the prepared AArch64 native kernel on Asus.
+The updated module has not been loaded or requalified against the
+deployed stock ABI; the archived stock receipt applies to a209154.
+Temporary test and module build files were removed.
+
+The PD2 instruction extensions at d00803e4 and d00804c8 initially
+looked like references near the WBM log descriptors. Resolving the
+complete signed extended immediates identifies d05b9c70 and
+d05b9c60 instead: adjacent DMAC PMAC0 flush failure/ack logs.
+These do not establish WBM drain, and no WBM idle register is
+inferred from them.
+
+Composition with #355 requires a shared physical group fence owner
+binding both original boot identities and holding isolation until
+both members retire. The existing recovery::DeviceState StopDma
+verifies the root offline before invoking Platform::fence_dma.
+Per-member observations do not suffice to implement that method.
+The exclusive Wave7 lease has been requested again on #354; the
+physical fence remains outstanding.
+
+The compile-only Rust integration probe was rebuilt from the recovered
+branch in a temporary source copy with the prior qualification patch
+(updated for the Option<bool> reset decode signature). Both the
+ath12k_adapter_check.o and wave7_dma_fence_helper.o ARM64 Kbuild
+targets compiled successfully via the existing managed compiler.
+
+The sample harness now rejects missing, ambiguous, expired, future,
+released or non-Wave7 lease receipts before SSH. It copies and
+revalidates the lease before observation and checks that the original
+receipt remains active and byte-identical afterwards. This validates
+the recorded receipt, not the scope granted by the coordinator;
+the operator must still hold the exclusive physical lease. The
+focused capture test exercises admission,
+transport failure and a lease revoked during observation without
+touching the router. Run with an existing worker scratch directory:
+
+```sh
+scripts/physical-wireless/wave7-fence-capture-test.sh "$scratch"
+```
+
+## 2026-12-08 leased stock shutdown and negative AP-access qualification
+
+Worker wr-native-20261207-6b8f29, recovered onto c7803ec. The
+original stock ABI preflight (candidate SHA256
+d02f7575edf9e8661b9f4c7625816b8e67ad3251da97908ad4762e2969e13781)
+matched the running boot and archived kernel FIT again. Fresh verifier
+compilation failed in managed sccache with a scratch-directory conflict;
+the unchanged boot, module and FIT were compared against the previous
+complete receipt instead. No compiler bypass was used.
+
+With the original diagnostic module loaded in GCC-only mode under an
+exclusive lease, three complete 19-word observations matched; each took
+114–119 microseconds. The module unloaded without a reboot or taint
+change (receipt wave7-fence-354-20261208-live-gcc).
+
+A separately leased controlled idle lab AP cycle recorded 14,047 trace
+events with zero overruns/drops, using a private trace instance. The
+root and both UserPDs reached offline and both driver bindings and the
+original MLO AP were restored. All five GCC samples, including the
+offline group, were identical. Before the first child PAS shutdown:
+
+| Device | DMA frees | Bytes freed | Streaming unmaps | Bytes unmapped |
+| --- | ---: | ---: | ---: | ---: |
+| c000000.wifi | 167 | 8568856 | 5627 | 19943192 |
+| soc@0:wifi | 167 | 8568856 | 6654 | 24141796 |
+
+A further 13 frees (65360 bytes) per member followed root PAS.
+First child PAS timestamp 534570.347531; second 534570.612511;
+root 534570.613419; q6 unprepare 534570.616328. The pinned stock
+core cleanup path releases datapath allocations before hif power-down.
+This proves ordering, not outstanding DMA or actual corruption.
+The stock sequence cannot serve as evidence of a native held fence.
+Receipt wave7-fence-354-20261208-stock-cycle/cycle.txt SHA256
+89fbb5e65e2afcb8685ca3a039dcc93865c0244c5eaa32b11ef7414cde9c6eda.
+
+A subsequent separate exclusive lease attempted one TCSR bridge read.
+The assumption that the DT syscon range and existing regmap provider
+implied AP access permission was wrong. The first read at physical
+0x01945018 (syscon offset 0xe018) generated synchronous external abort
+ESR 0x96000210 in regmap_mmio_read32le, from
+wireless_redox_wave7_bridge_snapshot. Kernel panic triggered an
+automatic reboot. No PCIe read, register write, or flash change occurred.
+Original boot df1b10e3-c878-426e-9ead-e89e23f8ebaf changed to
+7b734d66-6595-45fe-b7b6-aef8d9f2bcf1. Radio startup completed 49.148 s
+after boot; both UserPDs, the root and original MLO AP recovered.
+Wireless config SHA256 remained
+aa28aa73291f2f7156f67e31b4afd3a545c22f3cd88c08974a16628d307eb183.
+The panic evidence is in
+wave7-fence-354-20261208-live-tcsr/reboot-evidence.txt under the
+physical qualification directory. All physical leases were released.
+
+Remove the raw AP transport, including the debugfs opt-in, FFI and
+C implementation. Preserve the pure PARF decoder for externally
+supplied observations only. Reject the obsolete module before deployment
+and retire its ABI receipt. The cycle harness selects the actual wired
+interface and binds SSH to its source address; automatic route selection
+can pick the wrong Asus NIC on this subnet.
+
+The physical fence remains unqualified. Firmware-side ownership and
+a complete held isolation/drain contract are required for both members.
+Do not infer success from PAS shutdown or GCC readback. No more direct
+AP bridge or firmware-owned PCIe reads.
+
+## 2026-12-08 firmware-owned shutdown contract investigation
+
+The archived WBE 1.4-01734 images under
+`/home/jan/firmware/wave7/vendor-radio/wbe1.4-01734/ath12k/` on Acer
+are PD1 q6_fw1.b02 SHA256
+e6393d201ab084f11bb891efe558e6431d50bdc259b9e8c1b22e54323c0f1f3c
+and PD2 q6_fw2.b02 SHA256
+5048f644f4c8a7aae0ff24ab362ceb86ede2cd9fd12a813cb6ebbbb4540d0fd1.
+Instruction evidence is in the existing
+`research/20261202-full-firmware-ghidra/metadata/wbe14-pd{1,2}-llvm-disassembly.txt`
+and embedded descriptor/xref indexes. The addresses below identify
+these archived binaries; they are not a live firmware hash receipt.
+
+### WLAN OFF is not a checked DMA-drain acknowledgement
+
+WLFW WLAN_MODE (0x22), Off=4, reaches handlers b03384a0/d035d758.
+The log sites b033850c/d035d7c4 identify the request handler.
+Off calls platform_deinit at b0338654 -> b03350c4 and
+d035d90c -> d035a2b8, respectively. The response is initialized
+before deinit, and the handlers subsequently set mode and send
+the QMI response at b033860c/d035d8c4 without checking a separate
+deinit result. Deinit emits the platform_deinit.c line 40 and 73
+logs, calls cmnos_threads_delete (b03339b4/d0358bbc), then an
+indirect cleanup callback through b053b8dc/d05a7e1c with argument
+zero. The callback slots are zero in the file-backed images and
+initialized at runtime. Other cleanup calls follow.
+
+The archived Nov 16–23 q6-devcore dumps on Asus are WBE 1.3, not
+1.4. They must not be interpreted using 1.4 data addresses. The
+WBE 1.3 counterpart callsites b0321d58/d03479d0 load slots
+b052621c/d0593604. The ELF physical mappings and captured
+instruction bytes match the 1.3 disassembly. All eight archived
+dumps resolve those slots to b030a1b0/d032d9ac. These routines
+walk twelve CE context slots at stride 0xb0, invoke
+b000fbbc/d000feb0, and clear the corresponding handles.
+The string referenced from the PD1 deinit routine is explicitly
+"ce_deinit:CE deinit sucess, CEid:%d". The equivalent WBE 1.4
+walks are b031e590/d034121c, with the same CE deinit callees.
+The 1.4 runtime callback registration has not been independently
+observed; the equivalent functions are identified by their code.
+
+Both WBE versions contain the same CE cleanup wrapper at
+b000fb6c/d000fe60. For ring types requiring a halt, the wrapper
+calls b00107e0/d0010b30, then proceeds without testing the return
+value. PD1 halt polls return zero on acknowledgement or four on
+timeout after a bounded retry; the wrapper proceeds with
+interrupt/control cleanup and ring reset irrespective of that
+return. The existence of a halt routine is not a contract that
+WLAN OFF propagates a successful halt for all engines. CE alone
+also cannot establish REO/WBM/PPE and PCIe posted-write drainage.
+Do not infer safety from a successful generic QMI reply.
+
+The pinned stock kernel ath12k_qmi_firmware_stop at qmi.c:4087
+returns void and logs a warning on mode-send failure; its callers
+cannot use that return as a DMA-fence gate. Earlier stock-cycle
+trace proved frees before PAS, but did not prove that outstanding
+DMA remained after WLAN OFF.
+
+### Root firmware interfaces
+
+In the archived stock067 root image, pcie_host dispatch c0012370
+explicitly handles method 0x100 (init), 0x101 (read cached context),
+0x102 (store context metadata at +8), and 0x103 (selector).
+None is a held isolation/drain operation. Other calls fall back
+to the generic QDI handler, so this is not an exhaustive exclusion
+of all root services.
+
+The WCSS dispatcher c0025748 uses table c008feb4 for class 1
+methods 0..8. Method 0x105 calls c0025c80, which performs WCSS
+deinit (c0025b40) then init (c0025dd0); it is a reset cycle, not
+a held isolation barrier. Do not invoke unknown services to
+infer a hardware fence.
+
+The firmware also contains WLFW ATHDIAG read handling
+(platform_athdiag.c; standard WLFW request 0x30 in QSDK headers),
+including an explicit limited-security-area whitelist. This is
+not evidence that the required WCSS bridge or PCIe state is
+available to the host. No request was sent and no whitelist or
+ownership boundary is to be bypassed.
+
+The WBM drain / IDLE_STATUS descriptors remain present in both
+1.4 images, but lack verified instruction xrefs; the nearby DMAC
+flush diagnostics are distinct. A positively checked, held,
+group-wide completion contract is still required. No live hardware
+mutation or additional direct AP register access was performed
+during this investigation.
+
+### CE halt register and secure-stop boundary follow-up (2026-12-08)
+
+Both archived WBE 1.3 and 1.4 firmware pairs contain the same CE halt
+handshake. PD1 helper b00107e0 selects the source path at b0010844
+through b0010888 (source base + engine*0x2000 + 0x58, writes
+(old & 0x1b) | 4, polls bit 3) or destination path at b0010800
+through b0010840 (destination base + engine*0x2000 + 0xb8,
+writes (old & 0xe) | 1, polls bit 1). PD2 helper d0010b30 has
+the matching destination path d0010b50..d0010b90 and source path
+d0010b94..d0010bd8. Each returns zero on acknowledgement or four
+after the ten-iteration bounded poll. The enclosing CE teardown
+still discards that failure result.
+
+The archived November 23 WBE 1.3 runtime core corroborates separate
+bases: physical 0x4b433a74/78 contain 0xa0060000/0xa0061000, and
+0x4baa1a8c/90 contain 0x1bb80000/0x1bb81000. Adjacent words at
+0x4b433a7c and 0x4baa1a94 contain 0x00740000 and 0x1bb80000.
+Relative to the common CE engine base the halt registers are
++0x58 and +0x10b8. This agrees with the existing native ring
+geometry (integrated CopyEngine aperture, hybrid Device CE_BASE
+0x01b80000, 0x2000 engine stride, destination +0x1000).
+Firmware virtual addresses are not AP access permissions. This
+is a candidate per-engine quiescence handshake while the radio
+is powered, not a qualified AP write sequence or an interconnect
+drain receipt. The host-configured rings do not cover every
+firmware/partner-owned CE engine.
+
+QSDK IPQ5332 reference checkout cebcb559b8e9f8bc92c1e442615ea039715fff9c:
+ipq5332.dtsi declares tcsr_q6_block at 0x01945000, length 0xe000;
+ipq5332-mi01.7.dts uses qcom,halt-regs with offsets 0xa000, 0x18,
+0x0 for the MPD nodes. Offset 0x18 is exactly the AP address
+0x01945018 that aborted on the previous leased Wave7 attempt.
+The MPD driver qcom_q6v5_mpd.c does not consume these properties.
+The separate qcom_q6v5_wcss.c generic halt helpers use req/ack/idle
+offsets 0/4/8, return void, log failures, and clear the request.
+The root firmware's bridge reset uses different polarity (write
+zero/check zero). Neither the generic driver nor the DT property
+establishes a checked held halt on this platform.
+
+Archived QSEE SVC IO access is not a suitable alternative:
+SMC dispatch records at file offsets 0xc2c34/0xc2c4c map
+0x02000501/0x02000502 to 0x4a62dc84/0x4a62dc18. Both compare
+the address to the six-entry table at 0x4a6b1640 (file 0xb6640):
+0x0193d100, 0x0193d014, 0x0b188030, 0x0b198030, 0x0b1a8030,
+0x0b1b8030. Neither bridge nor PCIe flush registers are admitted.
+Read-only Ghidra export and independent AArch64 instruction checks:
+Acer /home/jan/analysis/wave7-dma-fence-354-20261207/scm-io-handlers.txt.
+
+Root WCSS QDI 0x106 is also not a fence: the dispatch table at
+0xc008feb4 selects 0xc0025974, which calls 0xc0025e4c (single
+return instruction) and returns zero. The root SMP2P path at
+0xc000c444 instead calls 0xc0024934 and checks its result before
+subsequent SMP2P operations. On its conditional request path,
+0xc0024934 calls 0xc0024e1c with service/command 10/3, type 1,
+timeout 3000000, and a 12-byte payload; if the transport succeeds
+it propagates the response word at stack+0x10. The service and
+command match the previously traced QSEE root PAS request. This
+corroborates a checked TME-mediated stop path, but the relevant
+TME ROM implementation and its actual DMA completion semantics
+remain unestablished.
+
+Integration boundary: a powered CE quiescence stage cannot simply
+be added to the existing post-root-offline fence_dma callback.
+Group recovery needs a separately sequenced powered stage if a
+legitimate owner can establish and hold the necessary barriers,
+followed by verified stop/drain completion. Do not treat either
+individual CE acknowledgement or generic root-stop success as
+a complete group receipt.
+
+Two leased read-only wired identity probes were attempted at
+192.168.76.1 (enp4s0f4u2u4, source 192.168.76.2). First SSH
+negotiation offered only ssh-rsa; second used the existing pinned
+RSA host-key entry, per-command algorithm selection, strict host
+key checking and no host-key updates, and the server closed the
+connection before execution. Both leases released; no target
+mutation. No fresh boot identity or firmware hash was obtained.
+Receipts in physical-qualification-20261206:
+wave7-fence-354-20261208-firmware-identity and
+wave7-fence-354-20261208-firmware-identity-pinned-rsa.
+
+### Live-matched TME root shutdown implementation (2026-12-08)
+
+The actual signed TMEL.WNS.1.1-00087-IPQ53xx patch image contains
+a root shutdown replacement, not just mailbox forwarding into ROM.
+The previous uncertainty about presence of a physical stop routine
+in the patch is resolved. Its ROM dispatch slot numbering, coverage
+of every producer and post-stop fabric completion are not.
+
+Physical identity: exclusive leased wired vendor SSH alias `wave7`,
+strict pinned host key, source 192.168.76.2 on enp4s0f4u2u4.
+Boot 73fe4ba5-bd95-4df7-b3b0-a47070b1dc89, kernel 5.4.213,
+Acer T7c vendor release 1.01.000067 (r6-43ef078dc), not the
+6.18.64 test image. Both QSEE NAND slots (mtd5/mtd6) match the
+archived QSEE SHA256 above; both TME slots (mtd9/mtd10) match
+the archived TME SHA256 above. Boot identity bracketed reads.
+This confirms installed secure firmware identity independently of
+which redundant slot was selected; it is not a trace of a live
+TME callback. No changes to router or boot selection. Receipts:
+`wave7-fence-354-20261208-vendor-tme-identity` and
+`wave7-fence-354-20261208-vendor-secure-slots` in physical-qualification-20261206.
+
+RISC-V ELF load section at 0x30412230 (file 0x4230) contains
+patch entry pointer 0x30413866 at VA 0x304129c4 (file 0x49c4);
+adjacent 0x304129c0 points to matching start/authentication patch
+0x304137a8. Ghidra export and independent LLVM instruction listing:
+Acer /home/jan/analysis/wave7-dma-fence-354-20261207/
+tme-pas-patch.txt and tme-disassembly.txt.
+
+The root branch of 0x30413866 takes subsystem ID 0xd and
+requires word 0x3208000c equal to 2 after ROM context checks.
+At 0x30413916 it calls 0x30413272 and stores its result in the
+response word at 0x3041391c. Root shutdown sequence:
+
+1. Write 1 to 0x0194f000, poll 0x0194f004 bit0, at most 2000
+   iterations with ROM delay(1000). Result 0 on ack, 5 on timeout.
+2. Assert Q6 BCR 0x01818000 (GCC_WCSS_Q6_BCR, not WCSS_BCR).
+3. Write zero to GCC offsets 0x25020, 0x250a0, 0x25018,
+   0x25014, 0x2501c, 0x2500c and 0x25024. These are Q6 clock
+   controls (TSCTR, TRIG, AHB_S, AHB, ATBM, AXIM, PCLKDBG).
+4. Clear halt request, ROM delay(2000), clear Q6 BCR, return the
+   original poll result. This reset/clock sequence occurs even
+   on timeout. No AXI_IDLE_REG read or explicit hardware
+   readback of the clock gates follows the writes.
+
+The caller then invokes 0x30413346 (cleanup of tracked memory
+region control records), and returns success status only if
+the shutdown result was zero and final ROM context operation
+succeeds. The patch function's own return value 1 is separate
+from the actual output status. Child 0x12/0x63 branches clear
+their tracked region control words, not this root halt sequence.
+The matching root start path 0x304137a8 calls 0x30413158,
+which pulses Q6 BCR, sets the same seven clock words plus
+WCSS_ECAHB (0x25058), and then starts the Q6 through 0x304131ac.
+
+QSDK IPQ5332 tcsr_q6_block base 0x01945000 + first halt-regs
+offset 0xa000 is exactly the TME halt request, confirming that
+this is the Q6 bus interface halt distinct from the WCSS
+master/slave bridge reset pair at 0x01945018/20. The pinned
+kernel GCC reset declarations identify the specific clock
+controls. TME does not demonstrate a held WCSS/CE/PCIe fence:
+it clears the Q6 halt and BCR, leaves WCSS_ECAHB untouched
+at shutdown, does not explicitly stop the independent radio
+engines or poll the endpoint/fabric flush. A successful root
+PAS stop is stronger than previously understood, but it does
+not by itself qualify safe reclamation of all DMA allocations.
+The ROM dispatcher mapping service 10 command 3 to the patch
+slot remains unavailable in the NAND ELF; do not claim that
+we have a live trace of this specific callback.
+
+The prior Linux 6.18.64 stock-cycle receipt sampled Q6 BCR
+but not the seven Q6 clock controls. Its unchanged GCC samples
+cannot contradict the newly decoded Q6 clock shutdown. Extend
+the existing provider-backed capture with those seven words
+and neighboring Q6_AXIS and WCSS_ECAHB, keeping raw values and
+the diagnostic-only contract. No direct MMIO access added.
+Seven focused Rust tests pass; ShellCheck -x passes; the updated
+read-only module builds and modpost passes on the prepared ARM64
+6.18.64 kernel via managed sccache. Existing toolchain STAGING_DIR
+and stripped MODULE_DESCRIPTION warnings persist. Build scratch
+removed; build log in worker build/tme-q6-observe/build.log.
+Next physical observation requires the coordinator's restored
+Linux 6.18.64 test image and renewed exact module ABI preflight.
+
+### 2026-12-08 03:40 CET — restored image and live TME Q6 clock correlation
+
+Under exclusive Wave7 lease, restored archived fd9d5b09c1 OTA
+(SHA256 cd3d2ccd7dcde3a1a0b35003aaafefa53ffdb1bdff340a6b4e9421ddee2ffa88).
+First two boots successfully initialized NAND, wired management and both
+MLO links but the firstboot watchdog deliberately panicked because the
+generic flash supervisor omitted the secondary-AP management attestation.
+Vendor fallback returned normally. The second boot independently
+confirmed the NAND overlay and radio predicates passed. Third attempt
+used the actual immutable role gate, board MAC and live FIT verification,
+key-authenticated wired SSH, reverse ping, DHCP-client/key-only/no-server
+policy checks and boot-specific external management token. The original
+watchdog committed bootfail=0 at 95.169727s. No keep marker or boot counter
+was manually fabricated. Current boot 40cde256-8813-4fc2-b2ec-7eab2a17d11f
+remained up after the 120s deadline. Restore evidence and exact scripts:
+Asus physical-qualification-20261206/wave7-fence-354-20261208-restore-fd9d5b09c1.
+The volatile token is boot-specific; a subsequent reboot needs fresh
+attestation unless independently qualified persistent approval is present.
+
+Fresh wired-bound stock ABI preflight passed against the actual 6.18.64
+FIT, module b8d573002b3b0c42e1c7e20bc28523a0e7b3c57792a500caba12633edb8c5870,
+20 strong imports and live export base ffffffc080000000. Receipt
+wave7-fence-354-20261208-restored-abi. No archived vmlinux address assumption.
+
+Exclusive stock unbind/rebind cycle receipt
+wave7-fence-354-20261208-tme-q6-cycle/cycle.txt, SHA256
+02563e5780ba752fcaaf7def4fb90c1cfee1a12426203eb0dfe24dd1dae54a2c.
+Five samples, 28 GCC words each, same boot. Exactly the seven Q6
+controls predicted by TME transitioned from 00000001 to disabled on
+the first hybrid unbind (all three remoteprocs OFFLINE), remained
+disabled after both bindings removed, then returned to 00000001 on
+restore. Q6_AXIM, AHB, ATBM, TSCTR, PCLKDBG and TRIG read 80000000
+(clock-off status); Q6_AHB_S read 00000000. Q6_AXIS and WCSS_ECAHB
+stayed 00000001. All 19 previous GCC words unchanged, including CE,
+WCSS bridge, PCIe and reset controls. This confirms live Q6 clock
+shutdown matches the decoded TME sequence; no direct ROM callback,
+held AXI halt or independent DMA drain is established.
+
+12,995 trace events, zero drops/overruns. First child PAS call 137.165940s,
+root PAS call 137.433416s, root unprepare 137.436320s. Before first child
+PAS stop each radio freed 167 coherent allocations (8,568,856 bytes
+each); IPQ5332 unmapped 5,686 streaming mappings (20,041,100 bytes)
+and QCN6432 unmapped 5,694 (20,042,740 bytes). The stock freeing order
+does not prove safe physical drain. Both bindings, all remoteprocs and
+both original AP links restored with identical wireless config digest
+aa28aa73291f2f7156f67e31b4afd3a545c22f3cd88c08974a16628d307eb183.
+Capture module unloaded; bootfail remained zero, reverse ping passed.
+No raw MMIO or speculative reset writes. Duplicate OTA and temporary
+build objects removed. The physical group fence remains unqualified.
+
+### 2026-12-08 04:09 CET — persistent approval and autonomous reboot
+
+Supersedes the previous boot-attestation limitation. Under exclusive
+Wave7 lease, verified the exact restored FIT and the first 10,895,360
+bytes of the live root UBI volume (original SquashFS extent SHA256
+7f1f7d0a3afe66024f9efba237b90935c87b20847853c1518d298015544996c6).
+Prior exact-image qualification includes November 30 300s health soak
+and successful 6 GHz bidirectional client load:
+Asus firmware/wave7/trials/20261130-6g160-completion-tso-owner-ppe-rss/
+harness-verification/reo-all-chained-f9c1a493b7/wrapper.log and the
+restored client test in 20261130-6g160-ppe-rss/runs/native-20261130-213434.
+December 1 stock-local-perf/session.log independently records restored
+soak pass with the same revision and FIT. Current boot uptime 1717s,
+original current-boot management token, immutable role/overlay, radio
+health, no associated stations and wired reverse ping verified.
+Invoked the existing wave7_secondary_ap_approve function; no override
+of boot counter, watchdog or role policy. Exact revision
+r0+39019-fd9d5b09c1-ap-dhcp-guard8 is now persistently approved against
+manifest digest a121ed49d18a99b74493a304611bd853e7dfba512ea9ed9f2c493314f86bfeb6.
+Approval file root:root 0600 digest
+92b83c260469184dac134e87efc0ce72906a5d7a4ee21af7d1ba655ea5bf045c.
+
+Explicit leased reboot without an attestor passed. New boot
+a0a58c7e-3367-47f1-b2ce-6817babc4ff1, token absent throughout.
+At 95.158616s original watchdog committed bootfail=0; observed past
+130s with keep marker, valid persistent approval, both MLO links, three
+running remoteprocs, original FIT/config digests and wired return ping.
+No fresh external token required. Wave7 lease released.
+Receipt wave7-fence-354-20261208-persistent-approval/{approval.txt,reboot.log}
+in the usual Asus physical-qualification directory. This is a restored
+lab-platform qualification, not evidence of physical DMA drain.
+
+### 2026-12-08 04:35 CET — physical CE ownership boundary
+
+The exact loaded stock ath12k core (SHA256
+0305f554c045bdb7df6caf0fd8e978744bc719617d4966b7caeb6c0bf9313d30)
+has ftrace arguments. The qualification observer retains the original
+two platform devices and core module, verifies their driver data, HIF
+read callbacks and fixed CE mapping geometry, and observes only the
+exact core_stop callsites for QMI OFF and HIF stop. No independent MMIO
+mapping. Actual live kernel FIT/export-table preflight is required.
+The PREL32 verifier now resolves actual kernel export tables jointly
+with visible live addresses; out-of-table byte lookalikes cannot cause
+a false duplicate, and an exported data symbol absent from kallsyms is
+checked through the real table rather than invented live evidence.
+
+Two completed exclusive stock cycles: receipts
+wave7-fence-354-20261208-stock-ce-cycle (cycle SHA256
+24596735f0136e24ea51b951c0e8ac5454f17c8d2eee577205bdc56cc58601c7)
+and wave7-fence-354-20261208-stock-ce-ring-cycle (SHA256
+544afa3fba113151a2b84740bdaf9ba306d0ac7722f94153426fa1f2d712a778).
+Both use boot a0a58c7e-3367-47f1-b2ce-6817babc4ff1, with all original
+bindings, remoteprocs and AP configuration restored. The first cycle
+has 12,942 trace events, zero drops/overruns.
+
+Every source/destination halt control on both chips is zero before
+WLAN OFF. After the void stock QMI OFF function returns, source
+controls on CE1/2/5/6/8/9 read 0x0c; destination controls on
+CE0/3/4/6/8 read 0x03. Both samples have all 12 engines. This is
+direct physical corroboration of the firmware halt request/ack bits.
+The additional capture measures three SRNG MISC words (enable bit 6)
+and base-MSB/geometry words per engine. CE7/10/11 have zero geometry
+and disabled rings throughout. CE6/8 have all three rings disabled
+after OFF, with both halt acknowledgements. CE0/3/4 retain enabled
+host source rings and CE1/2/5/9 retain enabled host destination and
+status rings, with their own halt controls still zero. Firmware OFF
+has halted/disabled its own sides only, not the whole CE engine.
+There is no proof of posted-write drainage from this observation.
+
+Checkpoint 24e2ec28c730f0e69de21afb51367a1c82b297f4 includes the
+expanded read-only observer. The #355 powered stage checkpoint
+d09c1adbf7168fe50786a1d21c52cccb32a33fb1 adds a mandatory pre-stop
+halt_powered_dma operation after all callback joins. A native powered
+CE operation must retain the original mapping/epoch, explicitly halt
+host-owned sides, reject any still-running target-owned side, and
+must not construct the final group Quiesced proof. The actual native
+WLFW worker does not yet invoke firmware_boot::prepare_stop; merely
+closing/joining its callback worker is not WLAN OFF.
+
+The subsequent optional reversible host-halt qualification module
+compiled, but its hardware execution request was blocked before any
+router operation. The unqualified changes and build objects were
+discarded, the separate lease released, and the stock read-only
+observer retained. No AP-side halt write has been physically qualified.
+
+### Native powered CE stage (2026-12-08)
+
+The 26 prior worker commits were recovered onto campaign base
+acaec889eb65732a12aab7450361dfacabad9f8d. Native initialization and
+observation now share CE register geometry, including all 12 engines.
+The test fixture preserves the 48 engine samples from the two-chip
+stock ring-cycle receipt above.
+
+The firmware boot state machine issues a typed Off acknowledgement
+only for the correlated successful WLAN OFF response. Recovery must
+capture this before closing the QMI lane (which invalidates the boot
+phase). PoweredCe::new(&Owner) retains the original resource owner;
+PoweredCe::halt(&UserPd, Off) checks chip, instance, boot identity,
+live remoteproc power and the original hybrid mapping. The caller must
+serialize against firmware shutdown and join the existing producers.
+
+The Rust halt session derives host-owned directions from the CE
+profile and retains every required direction across retries. Nonhost
+directions must be disabled and acknowledged or unconfigured. Requests
+are bounded by ten polls with 1 ms polling waits. Readbacks require
+both request and acknowledgement; stale acknowledgements, inaccessible
+registers, resumed firmware and missing original directions are
+rejected. Failed attempts retain all original ownership and requests.
+The final inventory is checked again; this powered stage is not a
+group DMA fence and does not construct a reclamation proof.
+
+Qualification: 23 focused CE observation, CE hardware and firmware boot
+tests pass; strict Clippy passes. The actual ARM64 adapter compile
+probe with the original kernel configuration succeeds. The original
+2336-byte inlined owner frame was replaced by a unit-result boundary;
+the halt session frame is 1520 bytes, resource-owner wrapper 112 bytes,
+PoweredCe::halt 32 bytes, observation reader 592 bytes and standalone
+observation wrapper 1392 bytes. All are below the 2048-byte per-frame
+budget (not a cumulative call-chain measurement).
+
+Implementation checkpoint 67a8aa6c48bbb5b0120c4fa530652036e11b7777.
+The host halt writes have not been physically qualified. No new
+router mutation was attempted in this implementation pass. The
+#355 owner must integrate the actual WLFW OFF acknowledgement and
+powered halt stage; independent WBM/REO/TCL/interconnect drain and
+held group isolation remain outstanding.
+
+### Physical common UMAC shutdown observation
+
+Extended the original exact-stock HIF observer with the 18 common
+host datapath SRNGs plus the WBM idle link ring. Addresses derive from
+the IPQ5332/QCN6432 stock HAL tables. The observer checks the original
+AHB mapping extent and hybrid fixed windows before reading. Both
+observer binaries passed live FIT/export ABI preflight; the exclusive
+stock unbind/rebind cycle completed on boot
+a0a58c7e-3367-47f1-b2ce-6817babc4ff1.
+
+Receipt: wave7-fence-354-20261208-stock-umac-cycle; cycle SHA256
+41feb41f15d0ce16275c05769506f2ff4dc22fefd37b878a1bc8bb29514321c5.
+13,053 trace entries, zero drops/overruns. Original AP/config restored.
+
+All 19 common UMAC rings on each chip retain SRNG_ENABLE across
+firmware OFF, with all captured geometry/MISC/head/tail words
+unchanged. The 18 ordinary ring cursor pairs are zero on this idle
+AP cycle. Idle-link HP=fffe, TP=1d0 (integrated) / 2d0 (hybrid);
+REO GEN_ENABLE=007bff0d, WBM idle-list control=00000010,
+idle-list size=00020002 both unchanged. Firmware OFF does not
+disable common UMAC rings. Equal HP/TP is not an interconnect drain
+or an empty WBM internal list; the idle-link ring intentionally
+contains published descriptors. No new register writes were used.
+
+Native observation shares SRNG register geometry with initialization
+and reads all 19 rings through the original powered mapping. The
+physical capture fixture has 76 ring samples and associated controls.
+23 focused tests and strict Clippy passed. Combined ARM64 adapter
+compile passed with the UMAC observer wrapper at 1088 bytes and its
+reader at 464 bytes (2048-byte per-frame limit). Checkpoint 62a919a.
+
+The optional reversible host-CE write experiment compiled, but the
+hardware preflight tool invocation was explicitly blocked before
+execution. Its changes were reverted (5d00f52), and the lease released.
+No physical write acknowledgement was obtained.
+
+### Archived secondary deinit dispatch
+
+In WBE1.4 PD1, platform_deinit's post-CE call at b033512c enters
+b02567c0, which dispatches request 0x52e via object b04a1378.
+The static constructor b0239034 installs vtable b044318c, whose
+slot +8 contains b0259a64. Its 0x500-class dispatch selects the
+subobject at +0x24 and b025ac18. The switch entry for 0x2e at
+b044615c selects b025ad9c, then b025ae00 calls slot 0xb4 of
+vtable b04439ac. That slot contains b023cd00, a single jumpr r31.
+PD2 has the same route: d035a320 -> d027424c, object d0509778,
+constructor d0256884, vtable d04a5ff4 +8 -> d02774c8,
+subobject +0x24 -> d027867c, table d04a902c index 0x2e ->
+d0278800, vtable d04a6814 +0xb4 -> d025a590 (jumpr r31).
+Both conclusions use the actual archived binary table words and
+instruction disassembly, not live dynamic object traces. Neither
+static route supplies evidence of a WBM drain. Other deinit calls
+and runtime vtable replacement remain to be resolved.
+
+### Original remoteproc epoch and powered-operation serialization
+
+Recovered 34 retained commits onto d957515e179536f3d682f6b20c74531c1649c53a
+(checkpoint f86143243edbeb58ac6117866a15cf0727fd7c4f).
+The existing before/after state snapshots were not a transition lock:
+a Linux-recovered root or child could appear running on both reads.
+The C handle now retains the original child and the exact root
+remoteproc, root platform device and root implementation module.
+Same-root checks compare the retained processor objects. Root binding
+replacement is rejected, rather than following new driver data.
+
+The synchronous paired operation holds the root binding lock and
+child then root remoteproc mutexes, following the MPD child-to-root
+power call order. It reads both power counts, states and crash counts
+under those locks, rejects observed pending/running crash work before
+and after the operation, and does not permit callbacks to reenter
+remoteproc or wait for firmware/SSR work. Resource-owner access is
+nested inside this operation, never the reverse. Rust captures the
+crash-count baseline while both processors are offline, checks it
+after startup and for every powered CE/UMAC operation, and rejects
+even a running recovered processor. Closing root notification
+scheduling no longer clears epoch invalidation, and shutdown events
+received before notifier unregister completes still invalidate it.
+The existing exclusive power-owner contract remains necessary.
+Sudden physical failure and a crash-work race after the final check
+are not excluded; this is not a hardware fence.
+
+Validation: 25 focused tests passed (7 remoteproc power, 8 CE
+observation/halt, 3 DP observation, 7 firmware boot); strict Clippy
+passed; combined real ARM64 kernel adapter and C helper compile
+passed. New CE/UMAC paired callback frames 1360/1104 bytes,
+paired wrapper frames 496/400, outer wrappers 912/768; halt
+session remains 1520 bytes. Per-frame budget 2048 bytes, not a
+cumulative stack measurement. New work_busy, get_device, put_device,
+try_module_get and module_put imports are in target Module.symvers.
+No live native module qualification or new router mutation.
+
+### WBM drain descriptor cross-version check
+
+WBE1.4 PD1 WBM descriptors b0550df0/e00/e10 have aligned
+pointer references b03fd058/5c/60 in the contiguous global dictionary
+b03fc4dc..b0407a20 (11602 entries, indices 735..737).
+PD2 d05cee20/30/40 similarly reference d0426f54/58/5c in
+d04263cc..d0431dc4 (11903 entries, indices 738..740).
+No exact executable references were resolved by scanning literal
+addresses, packet-relative addresses or GP-relative offsets (GP
+b0549000/d05b6000). These are dictionary entries, not a proven
+executable drain path; indirect references remain possible.
+
+The offline WBE1.6-01270 archive on Acer contains test-signed
+IPQ5332/QCN6432 ELF32 images, not a qualified production update.
+PD1 SHA256 9141d8648c4e550bae1ba6fb946a82af8cfb264e6d19649fe5e403875f0b46a8;
+PD2 14bfca2732357aafe37d89cf9e059d34128c315be43f933582df490b49bea67e.
+The generated descriptor inventories contain 8900/9501 entries.
+WBM drain descriptors b04d5f30/40/50 and d0563f60/70/80
+(lines 936/948/963) again have aligned dictionary-only references
+b041991c/20/24 and d048f688/8c/90; no exact direct executable
+absolute or PC-relative reference resolved. Unlike WBE1.4, platform
+deinit b03289a0/d0357618 has direct post-thread-deletion calls:
+PD1 b0312760, b01ded70, b0335330 (arg 0x100012),
+b031ac04, b0100758, b0017c50; PD2 d033ec00, d01fd8f0,
+d034b488 (arg 0x100012), d0363750, d0347744, d011f120,
+d001bbe0. These are comparison candidates, not proven DMA drains.
+The archived WBM descriptors do not establish that an executable
+drain is called during firmware OFF.
+
+### Live PAS response qualification (2026-12-08)
+
+Separate direct coordinator/SSH/build/preflight calls succeeded, with
+no sudo or nested argument-forwarding shell. The original boot remains
+a0a58c7e-3367-47f1-b2ce-6817babc4ff1. Rebuilt stock observer SHA256
+6655ffc859eba3c2e709952fa928f863c228e69f572a088bee410af2311049b7;
+fresh GCC module SHA256 b8d573002b3b0c42e1c7e20bc28523a0e7b3c57792a500caba12633edb8c5870.
+Both exact live FIT/export ABI preflights passed. The new private trace
+filter captures original standard SIP PAS shutdown and auth/reset calls
+and their responses, without initiating any extra secure calls.
+
+Physical receipt wave7-fence-354-20261208-pas-cycle, cycle.txt SHA256
+74d87f88eb458b80db2873343ab0fe39480f736f157210c1931b06d2f6c14d70.
+12,998 trace events with zero drops/overruns. All six SMC calls
+completed with ret=0, res_to_callee=0 and res0/res1/res2=0.
+
+| Operation | PAS ID | Request boottime (s) | Completion boottime (s) |
+| --- | --- | --- | --- |
+| shutdown | 0x112 | 16207.516490 | 16207.516814 |
+| shutdown | 0x212 | 16207.782570 | 16207.782886 |
+| shutdown | 0xd | 16207.783496 | 16207.786403 |
+| auth/reset | 0xd | 16208.940474 | 16209.011200 |
+| auth/reset | 0x112 | 16209.024755 | 16209.025094 |
+| auth/reset | 0x212 | 16209.355459 | 16209.355792 |
+
+Original AP and all three remoteprocs restored in the same boot,
+observer modules removed, lease released. This confirms actual
+successful secure-monitor responses and group ordering; the previously
+identified TME Q6-only stop does not establish a held peripheral fence.
+
+The stock integrated-radio umacnoc_qdss/status endpoint was also read:
+configured=1, active=0, start_requested=0, etr_ready=0,
+etr_base=0x4cd00000, etr_size=1048576, etr_alloc_size=0,
+proactive_mem_info=0, mem_req_seen=1, mem_req_before_config=0,
+mem_req_invalid=0. The installed driver's qdss.c requires an accepted
+ETR allocation for raw_etr. Current status therefore does not qualify
+NoC tracing; no QDSS start/reload/clear was performed. No host CE
+halt write was attempted in this pass.
+
+### WBM state and inter-radio ownership (2026-12-08)
+
+Reference: Qualcomm QCN9224 v2 public register layout, Android Google
+modules wlan/qcom/wcn6740/wlan, android-gs-akita-android16,
+[fw-api/hw/qcn9224/v2/wcss_seq_hwioreg_umac.h](https://android.googlesource.com/kernel/google-modules/wlan/qcom/wcn6740/wlan/+/refs/heads/android-gs-akita-android16/fw-api/hw/qcn9224/v2/wcss_seq_hwioreg_umac.h)
+(SHA256 ca0077943d36278105e4b8e01a5ccc36fa07932f7abb91ce1d2af00a1e841ea4).
+WBM base/ring geometry agrees with Wave7; v1 differs, and v2 TCL
+geometry is not identical. WBE1.4 PD1 b007a248 and PD2 d00816fc
+enable WBM with 0x7d; b007a7e8..b007a808 / d0081e20..d0081e44
+toggle 0x1d. b007a498..b007a4f4 / d0081990..d00819e4
+control link distribution at +0x20 bit4 and poll +0x50 bit4
+clear. PD2 d00824b8/24c4 sets secondary release enable 2 or 4.
+PD2 d0081f90/d00821f0 configure MLO output +0x28/+0x2c;
+d008203c..2050 / d0082274..2284 select corresponding MLO ring
+bases. PD1 b007a9d4..a9d8 / b007abe8..abec agree. These identify
+specific controls, not a complete group drain sequence.
+
+Both stock cycles used the original powered HIF mappings and existing
+WLAN OFF instrumentation, without WBM writes. Both live ABI checks
+passed and both original AP configurations were restored in the same
+boot. Receipts:
+- wave7-fence-354-20261208-wbm-status-cycle/cycle.txt:
+  SHA256 0b08ee6bf3b8cf498c2de7eec0db29ade9e0a881c050ec83f6cd789c9abaab69,
+  13033 trace events, zero drops/overruns.
+- wave7-fence-354-20261208-wbm-mlo-cycle/cycle.txt:
+  SHA256 8fc0d5ffb40fbf718768720faca41a836a970aad0a4d1f77181e2472539e056b,
+  12925 trace events, zero drops/overruns.
+  Fixture wave7-wbm-mlo-capture.txt preserves all 200 WBM words.
+
+All observed WBM words were unchanged before/after OFF. Aggregate
+idle status 0x174fff, idle sequence 0, parser 0x420, state machines
+0/0/0. Under v2 definitions ALL_IN_IDLE (status bit15) and
+WBM_IN_IDLE (sequence bit4) are clear; aggregate semantics remain
+cross-chip candidates. General enable 0x7d, release enable 0x3e,
+link enable 0x13. Secondary release enable/status 2 on IPQ5332,
+4 on QCN6432; misc enable 0x2df/0x4df respectively.
+
+| Producer | Consumer | Numeric descriptor address | Words | Producer pointer writeback | Consumer pointer writeback |
+| --- | --- | --- | --- | --- | --- |
+| IPQ5332 OUT1 | QCN6432 IN2 | 0x4e0bdf40 | 32768 | 0x4e0ddf80 | 0x4e0ddfc0 |
+| QCN6432 OUT2 | IPQ5332 IN1 | 0x4e23df40 | 32768 | 0x4e25df80 | 0x4e25dfc0 |
+
+All four configured rings had MISC=0x43 and head=tail=0; the
+remaining four had zero geometry, MISC=0x80. The numeric shared
+extents and separate writebacks persist across OFF. Address equality
+does not independently establish translation or physical aliasing.
+Both members must be retained for group recovery; zero cursors and
+disabled enable bits cannot authorize reclamation. Native WBM
+observation/correlation uses the original powered boot and retains
+disabled-but-configured geometry; no drain witness is issued.
+
+Validation: 19 focused CE/DP/SRNG/WBM tests (including four
+new captured WBM tests), strict Clippy and ARM64 C/Rust probe
+compile passed. New WBM readback stack frames: observation 496 B,
+powered callback 784 B, lock wrapper 304 B, entry 560 B, scalar
+reader 32 B. The temporary probe used a typed function reference to
+the new entry; no production driver was loaded. Both Wave7 leases
+released and original AP preserved.
+
+### Physically qualified integrated host CE halt (2026-12-08)
+
+Exact deployed ath12k.ko digest
+0305f554c045bdb7df6caf0fd8e978744bc719617d4966b7caeb6c0bf9313d30.
+Stock WLAN_MODE helper .text+0x2ec48 sends OFF at +0x2ecc0,
+waits at +0x2ecd8, checks decoded QMI result at +0x2ece8.
+The -ENETRESET branch +0x2ed40..0x2ed64 deliberately returns zero
+without a response. The public stop wrapper at +0x32168 returns void.
+Do not use wrapper return or the after-OFF callback as acknowledgement.
+
+The live kernel lacks kprobes/fprobe/function-graph support.
+Exact qmi_helpers.ko SHA256
+4670105958f65fbe4fed38348dcf259cc66b04caa2d26a0608ddd190b8a57be8.
+Use existing ftrace entry hooks to correlate the original stock OFF
+send (+0x2ecc4 return into ath12k), qmi_helpers decode
+(+0x1828 return), and complete (+0x183c return) for the same
+QMI transaction, handle, destination, response ID 0x22 and success
+TLV. Actual qmi_txn_init confirms size 0x68, id+8,
+completion+0x30, decode result+0x50, response destination+0x60.
+No arbitrary addresses or probe patching. The QMI module is pinned
+through symbol_get while the observer is registered. Both stock
+module digests, exact symbols and live ABI shape are checked.
+Original group/driver lifetime serialization remains in force.
+
+AHB HIF stop calls timer_delete_sync before CE cleanup
+(.text+0x4c3e4 call, return +0x4c3e8). Hybrid HIF calls
+ath12k_pcic_ce_irq_disable_sync and CE cleanup
+(+0x45454 call, return +0x45458) but does NOT join its replenish
+timer; core destruction deletes that timer later. Do not equate
+hybrid cleanup entry with complete producer join. Only the AHB
+lab experiment is enabled for writes. Require original successful
+OFF, same shutdown task, original mapping, unchanged geometry,
+disabled/acknowledged or unconfigured firmware CE directions.
+Assert seven host requests via original HIF write32 and poll
+concurrently (up to ten passes, 100 us spacing). No request is
+cleared. Explicit observe/ahb-halt harness mode, active test requires
+lease scope naming AHB host CE halt. No WBM/bridge/PCIe writes.
+This is a stock physical qualification, not a production replacement.
+
+Both trials used boot a0a58c7e-3367-47f1-b2ce-6817babc4ff1;
+observer SHA256 f6e5138bf5a648a089fb7ce5971d60e2a66522379d54bec008cef3c8aa358216.
+Live ABI preflight wave7-fence-354-20261208-ce-ack-abi.
+- Read-only wave7-fence-354-20261208-ce-ack-observe/cycle.txt:
+  SHA256 eb5de2d3f39d79e5a6004d2393c5330fa61a67c4ae0896591380ce9779cc4bab;
+  12940 trace events, zero drops/overruns. Both actual OFF responses
+  accepted; host directions remain unhalted at cleanup.
+- Active wave7-fence-354-20261208-ce-ack-ahb-halt/cycle.txt:
+  SHA256 769bb3298b9ce6040c674e12748b28c69f2afab6cb6d0065c0740181d1cfc5a0;
+  12938 trace events, zero drops/overruns. AHB txn 38, wire success
+  after 3000333 ns, cleanup sample begins 236333 ns after ACK.
+  42292 ns total inventory/write/first-poll readback. CE0/3/4
+  source 0->0xc; CE1/2/5/9 destination 0->3; all original
+  firmware ACKs retained; CE7/10/11 remain zero.
+  Hybrid txn 52 successful; read-only geometry/controls unchanged.
+Both normal stock unbind/rebind cycles restored original AP and
+wireless configuration within 15 s, same boot, all remoteprocs running.
+Lease released. This qualifies AHB host CE request/ack, not the
+hybrid writes, WBM/REO/TCL drain, or held group interconnect fence.
+
+### Combined physical host CE halt (2026-12-08)
+
+The hybrid stock HIF omits synchronous RX replenish timer retirement.
+The exact stock timer is at ab+0x2098, with original callback
+.text+0x415a8 (verified against timer initialization and core-free
+callsites). The explicit both-halt experiment closes this original
+timer with timer_shutdown_sync in process context after AP shutdown,
+under the original device lock; verifies null callback and no pending
+timer, and requires complete original unbind/reprobe during recovery.
+No timer or halt write is performed in observe mode.
+
+Observer SHA256 85bd9cc798daaaf3f074eaea56762a58b5659f338191b20513e7b403ab9fc7b9;
+ABI receipt wave7-fence-354-20261208-ce-both-abi.
+Physical receipt wave7-fence-354-20261208-ce-both-halt/cycle.txt,
+SHA256 e442e74d224123673c758a6728fd24125eca31193ce230d835b90b824875d9a7.
+Both original OFF transactions verified from actual successful wire
+responses and decoded completion. AHB txn 38, ack after 2967958 ns;
+host inventory/write/ack elapsed 42291 ns. Hybrid txn 52, ack after
+2884625 ns; original replenish timer closed, host elapsed 149166 ns.
+Both chips CE0/3/4 source 0->0xc and CE1/2/5/9 destination 0->3;
+all complementary firmware acknowledgements preserved, CE7/10/11
+remain unconfigured. All fourteen host directions acknowledged.
+12901 trace entries, no drops/overruns. Original AP/config restored
+in 14.2 s, same boot; config SHA256 unchanged. Lease released.
+This qualifies both powered CE halt handshakes, not a held group DMA
+fence: stock teardown still frees one member before OFF on its peer,
+and WBM/REO/TCL/interconnect drain is not established by CE ACKs.
+
+### Retained coherent group CE barrier (2026-12-08)
+
+The source-level stock experiment replays the original compiler commands
+and verifies stripped-debug core.o, qmi.o and ahb.o hashes against the
+archived driver. The replacement preserves module ABI and 132 export
+names. The opt-in group path retains coherent allocations on both chips
+through both successful OFF responses and producer joins, including the
+original hybrid replenish timer. A first attempt missed the experimental
+path because QCN6432 uses ATH12K_BUS_HYBRID; that receipt is not a
+qualification. The guard was corrected and the original AP restored.
+
+Read-only retained-group receipt wave7-fence-354-20261208-group-retention-v2/cycle.txt:
+SHA256 7099e1c10db1389f38b5e68080ade2be8cd28cf8dd44964204733f71acb8c87b.
+11646 trace events; no drops; zero coherent frees before retirement.
+Five streaming completion unmaps per radio precede the barrier.
+Both original OFF replies decode successfully (result length 7).
+
+Active retained-group receipt wave7-fence-354-20261208-group-halt/cycle.txt:
+SHA256 1d5fed6dce542af9e0f87fa1b7022b94e63c9cb04893a4b0d8e79203b792e007.
+Candidate SHA256 f3f923819d9a9dcdd3d6c015d090632c717b2689a9eceab5bba9b5afb50b0db1.
+Boot a0a58c7e-3367-47f1-b2ce-6817babc4ff1. OFF replies at
+32482093371779/32482097075571 ns, producer joins at
+32482099211696/32482106260446 ns, retained barrier at 32482112551821 ns.
+All fourteen host CE directions acknowledged on the first poll in
+306125 ns. CE barrier at 32482124870071 ns, coherent retirement begins
+at 32482663582571 ns. 11645 events, no drops or overruns; zero coherent
+frees before retirement, four streaming completion unmaps per radio
+before retirement. After retirement, 180 coherent frees and 5624
+streaming unmaps per radio. This does not claim that streaming
+completions were all retained. Same boot and original two-link AP
+configuration restored (config hash aa28aa73291f2f7156f67e31b4afd3a545c22f3cd88c08974a16628d307eb183).
+
+Both WBM MLO pairs remained enabled (MISC 0x43), zero cursors, same
+32768-word extents at 0x4e0bdf40 and 0x4e23df40. General enable 0x7d,
+idle status 0x174fff and idle-sequence 0 remained unchanged after CE
+halt. Therefore neither the retained coherent barrier nor all CE
+acknowledgements establish WBM/REO/TCL or interconnect drain.
+
+Native powered group operation now serializes both original child
+remoteprocs and their shared root, checks both original epochs and OFF
+witnesses, halts both sets and rechecks both acknowledgements after peer
+operations. The platform recovery owner must call this group operation
+after both producer joins. It is not a whole-group DMA fence.
+
+### Firmware RXDMA/REO gating evidence (2026-12-09)
+
+Archived WBE1.4 PD2 d008197c..d00819e8 and PD1 b007a498..b007a4f8
+check RXDMA0 link ring geometry (WBM+0xb78 bits 8..23), toggle
+WBM+0x20 bit4 and on disable poll WBM+0x50 bit4 clear. PD2
+d008186c..d0081930 and PD1 b007a394..b007a44c check RXDMA0
+release ring geometry (+0x560), toggle WBM+0x14 bit5 and poll
++0x34 bit5 clear; additional firmware context/semaphore handling is
+present. These are individual RXDMA gates, not aggregate WBM idle.
+PD2 d007bb08..d007bb98 and PD1 b0074b88..b0074c08 conditionally
+clear REO+0x0 bits 9..11 based on RXDMA2REO0 geometry (+0x9c),
+then invoke SRNG control. The underlying routines d00872a0 and
+b007fa00 clear MISC bit6 and poll bit7 SET (up to 200 2-us waits).
+The subsequent REO status poll waits for bit2 CLEAR; importantly
+its offset differs, 0xa3a0ac on PD2 (d007bb70), 0xa3a0a4 on PD1
+(b0074be0). The generic QCN9224-v2 name for +0x20ac is not a
+sufficient basis for transplanting this control. The WBM general
+enable helper clears only mask 0x1d. No complete WBM/REO/TCL drain
+or interconnect completion is established by these routines.
+
+### Retained local host TCL source stop (2026-12-09)
+
+Stock source-level group probe mode 3 first establishes both OFF responses,
+producer joins and the fourteen-direction CE barrier, then preflights the
+four host TCL source rings of each radio using original HIF mappings.
+It preserves base low/high, ID, writeback low/high and both cursors;
+clears only MISC bit6 and waits for bit7 set on all eight rings.
+No firmware-owned rings, bridge or raw PCIe registers are written.
+
+Receipt wave7-fence-354-20261209-group-tcl/cycle.txt, SHA256
+88511f72efb522752473c0fd88f909d7395399718435e75e7919e2243708d1d2.
+Candidate SHA256 51afda3ab74e3a07ed33c09a8dd3acd141979607d034bbedebfac729cf8cb830.
+All eight TCL MISC values 0xc2 -> 0x82, first poll successful, zero
+cursors and unchanged geometry/writeback. CE first-poll elapsed
+305417 ns. The recorded TCL elapsed includes serial printk output and
+is not hardware acknowledgement latency. 11648 trace events, zero drops
+or overruns; no early coherent frees, five streaming completion unmaps
+per radio before retirement, 180 coherent frees per radio after.
+Original AP, configuration and boot restored. Lease released.
+WBM idle status remains 0x174fff and idle-sequence remains zero on both
+radios. This is local host source stop, not an entire TCL block drain.
+
+The native local stop derives immutable geometry and writeback from the
+original initialized ring plans, retains the pre-join cursor baseline
+across retries, preflights both sets before the first write, and rechecks
+both CE and TCL sets after peer operations while holding the powered
+group serialization. A failed preflight cannot authorize a partial
+write through TclStop. Unavailable reads, changed geometry/epoch/cursor,
+lost enable write, non-idle or timeout retain owners. No stop API
+produces a DMA-release witness. CE and SRNG share powered register I/O.
+Integration: derive and retain TclStop from the existing Initialized
+inventory (hardware.umac before bind_origin or UmacInventory::initialized
+after it), call PoweredCe::halt_group then halt_tcl_group with both
+original UserPds, after both producer joins. Incomplete initialization
+must not fabricate a witness.
+
+Receipt validation now checks both original successful OFF replies,
+independent producer joins, mode-specific halt acknowledgement ordering,
+trace completeness and coherent free ordering, original AP and config
+restoration. It accepts both prior successful receipts and rejects
+missing acknowledgement, early free, trace loss, wrong mode, original
+failed experiment path, duplicate member and changed configuration.
+
+Native validation: 36 focused tests (CE observation 10, DP observation 3,
+firmware boot 7, remoteproc power 8, TCL stop 4, WBM observation 4)
+and strict Clippy passed. ARM64 kernel adapter compile passed after
+managed sccache generation-change retry; no cache bypass. Stack frames:
+TCL group entry 176 bytes, group callback 160, remoteproc with_group
+112, mapping prepare 96 and mapping verify 80. Build log and stack
+receipt retained beside physical group-tcl cycle. Temporary build
+trees removed.
+
+### Exact installed WBE1.4 root and user-PD identity (2026-12-09)
+
+Under a separate read-only Wave7 lease, boot
+a0a58c7e-3367-47f1-b2ce-6817babc4ff1 was bracketed around hashes of
+the firmware files named by the three running remoteprocs. All twelve
+root split files (b00..b09, b11, mdt) and the two user-PD full b02
+ELFs match Acer's vendor-radio/wbe1.4-01734 archive exactly.
+Root mdt SHA256 368b3a1bd7b4a9977dd8b82e8d26a3885688afa535d6d31650ad077f5da5c3f1;
+PD1 e6393d201ab084f11bb891efe558e6431d50bdc259b9e8c1b22e54323c0f1f3c;
+PD2 5048f644f4c8a7aae0ff24ab362ceb86ede2cd9fd12a813cb6ebbbb4540d0fd1.
+The root is not the earlier stock067 root. Receipt
+wave7-fence-354-20261209-installed-firmware/live.txt SHA256
+11c8d2b4859a85e6b0f5cbfd12392b829ff17749f6668c99d63709f433eb2b0a;
+archive.txt and root-disassembly.txt accompany it. No configuration
+or register writes, lease released.
+
+Reassembled PT_LOAD file ranges from the exact split files (each
+size checked against original MDT, entry translated to virtual).
+Analysis-only ELF SHA256
+f37fd67532cd5fa9af942bbe237d234815502b6d4d85a8b5f2d1569a8d548a22.
+The WCSS dispatcher c0025b38 uses the actual ten-entry table at
+c009103c: methods 0x105 -> c0025d58 -> c0026080 -> c0025f40
+and 0x106 -> c0025d64 -> c002624c. The latter is a single
+jumpr r31; dispatcher returns zero. The former asserts bridge
+request zero, polls both acknowledgements zero, performs the
+MPM/reset sequence, then sets both requests to one at c002606c
+and reinitializes clocks and WCSS. It is not held isolation.
+The deployed root also has the checked SMP2P shutdown path:
+c000c448 -> c0024d24, with service 10 command 3 at c0024d98,
+12-byte payload and 3000000 timeout, calls c002520c and returns
+transport or response status. No independent interconnect drain
+found in this path. These exact-root findings supersede the
+address-specific stock067 analysis above; its conclusions about
+reset/re-enable and the no-op method remain corroborated.
+
+### All common UMAC host sources (2026-12-09)
+
+Supersedes the narrower native TCL-only API: retain
+Initialized::host_source_stop() -> HostSourceStop, then call
+PoweredCe::halt_host_sources_group after both actual OFF replies,
+producer joins and the paired CE halt. All seven common host source
+rings per member are included: TCL0..3, REO reinject, REO command,
+WBM link release. The other ring types are not eligible. Both original
+inventories are checked before writes, and both CE and source groups
+are rechecked after the peer operations.
+
+Physical stock group mode sources, candidate SHA256
+0bdd9b8ed6726b48b99fd30a234ccd3fa765db154ff1fae4c9e9a5b41cc356fb.
+Receipt wave7-fence-354-20261209-group-host-sources/cycle.txt SHA256
+7d6581af47b8d5bc9143a70292045be29e4c8600c4e8a68a396a809117fc2548.
+All fourteen source rings reported MISC 0xc2 -> 0x82 on first poll,
+with zero cursors and unchanged original address, size, ID and
+writeback geometry. CE elapsed 304250 ns. Source elapsed includes
+serial logging, not hardware latency. 11646 trace events complete,
+zero dropped or overwritten; four streaming completion unmaps per
+member before retirement, zero coherent frees before retirement,
+180 coherent frees per member after retirement. Original boot, AP
+and configuration restored. Lease released. WBM aggregate idle
+status remains 0x174fff and idle-sequence remains zero.
+
+Native 36 focused tests and strict Clippy passed. ARM64 compile-only
+adapter check passed using the managed compiler wrapper. Stack:
+group entry 176 bytes, callback 160, remoteproc with_group 112,
+mapping halt 128, prepare/verify 96 each. Integration probe initially
+needed explicit typed references for the reexported interfaces to
+satisfy unused-import denial; the retry passed.
+
+### TCL aggregate halt evidence (exact WBE1.4 PD2)
+
+Separate from the physically qualified local ring MISC stop,
+d0087d04..d0087d30 performs a read/modify/write at 0xa44020,
+toggling mask 0x778 according to its argument. Individual request
+bits 3, 4, 5 and corresponding acknowledgements 11, 12, 13
+are corroborated by d008795c..d0087a08. The aggregate routine
+d0087dc8..d0087e74 checks additional source geometries, polls
+bit19 and checks acknowledgement mask 0x77800. Its alternate
+heuristic fallback is not sufficient for a strict fence.
+The public QCN9224 v2 CONS_RING_CMN_CTRL_REG fields agree with
+this PD2 interpretation (request bits 3..10, ACK shift 8,
+TCL_IDLE bit19). Mask 0x778 excludes bit7 (SW2TCL5).
+Do not assume the same mask or layout for PD1 without evidence.
+No new TCL block-control write was performed. Full fence still
+requires firmware-owned producers, WBM/REO/RXDMA and interconnect
+retirement rather than just local host source stops.
+
+### Paired aggregate TCL halt (2026-12-09)
+
+The IPQ5332 WBE1.4 routine b00803d0..b00803f8 accesses virtual
+0xe5a44020 (the device TCL+0x20 control) and toggles mask 0x378.
+The corresponding strict idle path b008048c..b0080520 polls
+bit19 and checks 0x37800. QCN6432 uses 0x778 and 0x77800 as above.
+The exact signed firmware tables at b04578e0 and d04bad88 contain
+the same six request values 8,10,20,40,100,200 (hex), corresponding
+ACKs shifted eight, and per-ring fallback heuristics. The hybrid
+aggregate also includes bit10. The alternate firmware fallback is
+not used: require the actual full request and ACK masks and idle.
+
+Native dp_hw::tcl_halt::Session retains boot, chip and prior verified
+request state across retries. Both local source and CE stages must
+remain held. PoweredCe::halt_tcl_group preflights both original
+members, issues both requests, waits and verifies both original
+local stages and aggregate stops under group power serialization.
+No request is released by this API and no DMA release witness is
+created. Eight focused tests (four new and four local-source
+regressions), strict Clippy and ARM64 compile-only passed.
+
+Physical stock group mode tcl-block, candidate SHA256
+203473b41fd1806f2f2b3ba4b985902ec543bc6f9633a0286bb94bd993fb5ae2.
+Receipt wave7-fence-354-20261209-group-tcl-block/cycle.txt SHA256
+d23312872c4619a84bbfa73aae985b112b09f3305182e25340d8244a5956e35e.
+After both actual OFF replies, joins, CE and all fourteen local
+host source stops, the IPQ5332 control 03780004 -> 037b7b7c,
+QCN6432 0b780004 -> 0b7f7f7c. Both first-poll full requests,
+ACKs and bit19 set; original local source geometry and readbacks
+unchanged, both CE sets rechecked. All 11649 trace events complete,
+zero drops/overruns, no early coherent frees, five early streaming
+completion unmaps per member and 180 coherent frees per member
+after retirement. Original boot, AP, configuration restored; lease
+released. The measured elapsed includes printk and is not hardware
+acknowledgement latency. WBM still reports 0x174fff, idle-sequence
+zero and enabled inter-radio rings. No whole-group fence claimed.
+
+### Exact RXDMA gating order and WBM MLO enable evidence
+
+In both WBE1.4 user-PDs, the same receive gating wrapper branches
+on enable/disable. On disable PD1 b006f078 -> b006f0b4 calls
+b007a498 (WBM+0x20 bit4, geometry +0xb78, poll +0x50 bit4 clear),
+then b006f1d0 -> b007a394 (WBM+0x14 bit5, geometry +0x560,
+poll +0x34 bit5 clear), then b0074b88 (REO+0x0 mask 0xe00,
+conditional local SRNG stop, poll chip-specific status bit2 clear).
+PD2 d0075be8 -> d0075c24 calls d008197c, d0075d40 ->
+d008186c, d007bb08 in exactly the same order. Enable follows the
+reverse order. Firmware's REO local SRNG helper uses a retained
+runtime ring object (object+0x38, requires object+0x30 zero) rather
+than all REO rings. The observed gate order is stronger evidence
+than standalone register writes; does not yet establish all
+RXDMA/REO source retirement or REO cache writeback.
+
+Exact WBE1.4 PD2 setup d0081fbc..d0081fc4 and d008221c..d0082224
+sets WBM+0x30 bits9/10 for the two MLO outputs; d00824b8..d00824c4
+sets WBM+0x18 bit1/2 for inputs. PD1 corresponding setup
+b007a960..b007a968 and b007ab94..b007ab9c has same output gates.
+Physical readbacks show the original paired numeric descriptor
+extents still enabled after the aggregate TCL stage. This proves
+MLO enable mapping, not a drain order or safe retirement of peer
+storage. Next qualify the actual RXDMA gate sequence and remaining
+WBM/REO paths; do not treat inactive cursor equality as full drain.
+
+### Physical RXDMA0 receive gate qualification (2026-12-09)
+
+The original runtime REO ring object is resolved: PD1
+b0062328..b0062338 loads b051627c (second allocation from
+b00612c0..b00612cc), calls b00745a0, which initializes the
+local consumer's pointer to 0xe5a38098 if present. Its local
+MISC register is +0x10. The PD2 equivalent b00745a0 is
+d007b478 (exact instruction listing at d007b4a8..
+d007b4c0, which chooses device+0xa38098). Firmware's local
+stop b007fa8c..b007fab4 clears enable bit6 and waits bit7.
+The exact group gate order is as documented above.
+
+Physical post-TCL original inventory capture
+wave7-fence-354-20261209-group-rx-observe/cycle.txt SHA256
+fdb911f3fa5f6b5e2dfad2de7f63fa57a16d9b020674ed2e46982429f6f59e59.
+Both members have all three firmware-owned rings configured:
+WBM2RXDMA0_LINK at 0xa34b74, destination-style HP writeback
+at 0xa34b88 (not +0x1c), 128 words, stride 2, HP 0x70
+TP 0: 56 of 64 descriptors queued; MISC 0x004000c3.
+RXDMA0_RELEASE at 0xa3455c, TP writeback 0xa34578,
+512 words, stride 8, empty, MISC 0xc3. RXDMA2REO0 at
+0xa38098, TP writeback 0xa380b4, 8192 words, stride 8,
+empty, MISC 0xc3. Firmware-owned numeric DMA addresses
+are not host allocations and are not independently freed.
+Capture had 11647 complete trace events and original AP restored.
+
+Native dp_hw::rx_gate::Session retains all three geometries,
+validates both cursors even for nonempty rings, retains verified
+cleared control bits and original REO local disable across retries.
+PoweredCe::halt_receive_group requires original CE, local-source and
+aggregate TCL barriers; preflights both members, advances one
+gate at a time across both members, rechecks previous and current
+stages. This gate stop is not a full receive subsystem or DMA fence.
+
+Physical mode rx-gates candidate SHA256
+b455e00e4852529993e9ebf617e23e2ab64ab68049c42b4f3fde1819533bcdf4.
+Receipt wave7-fence-354-20261209-group-rx-gates/cycle.txt SHA256
+bb87480198fa080b2565063c23da3e5b64e7d34de1de8528f22a26bb05fccbfb.
+After both actual OFF replies, callback joins, CE, local source and
+aggregate TCL barriers, both chips reached:
+
+- Link gate 0x13 -> 0x03, status zero, retained HP 0x70 TP 0.
+- Release gate 0x3e -> 0x1e, status zero, retained empty ring.
+- REO receive gate 0x007bff0d -> 0x007bf10d, MISC 0xc3 -> 0x83,
+  PD1 status zero and PD2 status 0x10 (bit2 clear on both).
+  All six per-member polls returned on first sample; each stage
+  rechecked both earlier held gates, and final CE/source/TCL states
+  were rechecked. All original geometry retained. No ring pointers reset.
+- 11649 complete trace events, zero drops/overruns and zero early
+  coherent frees; early streaming unmaps 4 integrated, 5 hybrid,
+  180 coherent frees per member after the normal stock retirement.
+  Original boot, AP and config restored; lease released.
+
+WBM aggregate still 0x174fff, idle-sequence 0, inter-radio rings
+remain enabled. Public QCN9224-v2 WBM MISC_RING_STATUS does not
+map MLO output status bits9/10 to output enable bits9/10: those
+status bits describe SW4/error release rings. Do not equate masks.
+14 focused tests including captured original inventory, per-stage peer
+recheck regression, and strict
+Clippy passed.

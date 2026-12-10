@@ -6,6 +6,8 @@
 
 use crate::srng::Geometry;
 
+pub mod stop;
+
 const ADDRESS_LIMIT: u64 = 1 << 40;
 
 /// WBM idle link list is a source ring without DMA tail writeback.
@@ -129,6 +131,48 @@ pub enum Direction {
     Destination,
 }
 
+const BASE_MSB: u32 = 4;
+const MISC: u32 = 0x10;
+const ENABLE: u32 = 1 << 6;
+
+/// A sequential readback of one powered SRNG's geometry and pointers.
+/// Equal cursor words or a cleared enable request alone do not prove
+/// that the hardware has drained its internal or interconnect queues.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Readback {
+    /// Raw base-address MSB and ring-size fields.
+    pub base_msb: u32,
+    /// Raw ring MISC control and status.
+    pub misc: u32,
+    /// Current head pointer word.
+    pub head: u32,
+    /// Current tail pointer word.
+    pub tail: u32,
+}
+
+impl Readback {
+    /// Observed SRNG enable request.
+    #[must_use]
+    pub const fn enabled(self) -> bool {
+        self.misc & ENABLE != 0
+    }
+
+    /// The two sampled pointer words are equal.
+    #[must_use]
+    pub const fn cursors_equal(self) -> bool {
+        self.head == self.tail
+    }
+}
+
+/// A powered register read could not establish the requested word.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadError<E> {
+    /// Platform MMIO access failed.
+    Access(E),
+    /// An all-ones value cannot qualify the hardware state.
+    Unavailable(Register),
+}
+
 /// Register offsets shared by IPQ5332 and QCN6432's Wi-Fi 7 UMAC HAL.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Registers {
@@ -156,6 +200,30 @@ impl Registers {
             space: self.space,
             offset: self.base + offset,
         }
+    }
+
+    /// Read the original powered ring registers, with no writes.
+    /// The caller serializes access with reset and power transitions.
+    ///
+    /// # Errors
+    /// A failed or unavailable register invalidates the observation.
+    pub fn readback<E>(
+        self,
+        mut read: impl FnMut(Register) -> Result<u32, E>,
+    ) -> Result<Readback, ReadError<E>> {
+        let mut word = |register| {
+            let value = read(register).map_err(ReadError::Access)?;
+            if value == u32::MAX {
+                return Err(ReadError::Unavailable(register));
+            }
+            Ok(value)
+        };
+        Ok(Readback {
+            base_msb: word(self.register(BASE_MSB))?,
+            misc: word(self.register(MISC))?,
+            head: word(self.doorbell(Direction::Source))?,
+            tail: word(self.doorbell(Direction::Destination))?,
+        })
     }
 
     /// Register to which the host publishes its head or tail pointer.
@@ -342,7 +410,7 @@ impl Plan {
         }
         let (low, high) = self.ring.words();
         io.write32(registers.register(0), low)?;
-        io.write32(registers.register(4), high | (geometry.words() << 8))?;
+        io.write32(registers.register(BASE_MSB), high | (geometry.words() << 8))?;
         let id = match direction {
             Direction::Source => 0,
             Direction::Destination => u32::from(ring_id) << 8,
@@ -366,6 +434,6 @@ impl Plan {
         io.write32(registers.doorbell(Direction::Destination), 0)?;
         io.zero_dma(self.remote)?;
         io.publish_dma()?;
-        io.write32(registers.register(0x10), misc | u32::from(idle))
+        io.write32(registers.register(MISC), misc | u32::from(idle))
     }
 }

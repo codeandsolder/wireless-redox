@@ -1,0 +1,86 @@
+# Wave7 stock physical receipt, boot a0a58c7e-3367-47f1-b2ce-6817babc4ff1
+# cycle.txt SHA256 41feb41f15d0ce16275c05769506f2ff4dc22fefd37b878a1bc8bb29514321c5
+member=c000000.wifi phase=before-off state=2
+umac=reo-destination-0 base_msb=00400000 misc=000000c0 head=00000000 tail=00000000
+umac=reo-destination-1 base_msb=00400000 misc=000000c0 head=00000000 tail=00000000
+umac=reo-destination-2 base_msb=00400000 misc=000000c0 head=00000000 tail=00000000
+umac=reo-destination-3 base_msb=00400000 misc=000000c0 head=00000000 tail=00000000
+umac=link-release base_msb=00020000 misc=000000c2 head=00000000 tail=00000000
+umac=tcl-0 base_msb=00100000 misc=000000c2 head=00000000 tail=00000000
+umac=tx-completion-0 base_msb=02000000 misc=000000c0 head=00000000 tail=00000000
+umac=tcl-1 base_msb=00100000 misc=000000c2 head=00000000 tail=00000000
+umac=tx-completion-1 base_msb=02000000 misc=000000c0 head=00000000 tail=00000000
+umac=tcl-2 base_msb=00100000 misc=000000c2 head=00000000 tail=00000000
+umac=tx-completion-2 base_msb=02000000 misc=000000c0 head=00000000 tail=00000000
+umac=tcl-3 base_msb=00100000 misc=000000c2 head=00000000 tail=00000000
+umac=tx-completion-3 base_msb=02000000 misc=000000c0 head=00000000 tail=00000000
+umac=reinject base_msb=00010000 misc=000000c2 head=00000000 tail=00000000
+umac=rx-release base_msb=01000000 misc=000000c0 head=00000000 tail=00000000
+umac=exception base_msb=00040000 misc=000000c0 head=00000000 tail=00000000
+umac=reo-command base_msb=000c0000 misc=000000c2 head=00000000 tail=00000000
+umac=reo-status base_msb=00e00000 misc=000000c0 head=00000000 tail=00000000
+umac=idle-link base_msb=01000000 misc=000000c3 head=0000fffe tail=000001d0
+reo_enable=007bff0d idle_control=00000010 idle_size=00020002
+member=c000000.wifi phase=after-off state=2
+umac=reo-destination-0 base_msb=00400000 misc=000000c0 head=00000000 tail=00000000
+umac=reo-destination-1 base_msb=00400000 misc=000000c0 head=00000000 tail=00000000
+umac=reo-destination-2 base_msb=00400000 misc=000000c0 head=00000000 tail=00000000
+umac=reo-destination-3 base_msb=00400000 misc=000000c0 head=00000000 tail=00000000
+umac=link-release base_msb=00020000 misc=000000c2 head=00000000 tail=00000000
+umac=tcl-0 base_msb=00100000 misc=000000c2 head=00000000 tail=00000000
+umac=tx-completion-0 base_msb=02000000 misc=000000c0 head=00000000 tail=00000000
+umac=tcl-1 base_msb=00100000 misc=000000c2 head=00000000 tail=00000000
+umac=tx-completion-1 base_msb=02000000 misc=000000c0 head=00000000 tail=00000000
+umac=tcl-2 base_msb=00100000 misc=000000c2 head=00000000 tail=00000000
+umac=tx-completion-2 base_msb=02000000 misc=000000c0 head=00000000 tail=00000000
+umac=tcl-3 base_msb=00100000 misc=000000c2 head=00000000 tail=00000000
+umac=tx-completion-3 base_msb=02000000 misc=000000c0 head=00000000 tail=00000000
+umac=reinject base_msb=00010000 misc=000000c2 head=00000000 tail=00000000
+umac=rx-release base_msb=01000000 misc=000000c0 head=00000000 tail=00000000
+umac=exception base_msb=00040000 misc=000000c0 head=00000000 tail=00000000
+umac=reo-command base_msb=000c0000 misc=000000c2 head=00000000 tail=00000000
+umac=reo-status base_msb=00e00000 misc=000000c0 head=00000000 tail=00000000
+umac=idle-link base_msb=01000000 misc=000000c3 head=0000fffe tail=000001d0
+reo_enable=007bff0d idle_control=00000010 idle_size=00020002
+member=soc@0:wifi phase=before-off state=2
+umac=reo-destination-0 base_msb=00400000 misc=000000c0 head=00000000 tail=00000000
+umac=reo-destination-1 base_msb=00400000 misc=000000c0 head=00000000 tail=00000000
+umac=reo-destination-2 base_msb=00400000 misc=000000c0 head=00000000 tail=00000000
+umac=reo-destination-3 base_msb=00400000 misc=000000c0 head=00000000 tail=00000000
+umac=link-release base_msb=00020000 misc=000000c2 head=00000000 tail=00000000
+umac=tcl-0 base_msb=00100000 misc=000000c2 head=00000000 tail=00000000
+umac=tx-completion-0 base_msb=02000000 misc=000000c0 head=00000000 tail=00000000
+umac=tcl-1 base_msb=00100000 misc=000000c2 head=00000000 tail=00000000
+umac=tx-completion-1 base_msb=02000000 misc=000000c0 head=00000000 tail=00000000
+umac=tcl-2 base_msb=00100000 misc=000000c2 head=00000000 tail=00000000
+umac=tx-completion-2 base_msb=02000000 misc=000000c0 head=00000000 tail=00000000
+umac=tcl-3 base_msb=00100000 misc=000000c2 head=00000000 tail=00000000
+umac=tx-completion-3 base_msb=02000000 misc=000000c0 head=00000000 tail=00000000
+umac=reinject base_msb=00010000 misc=000000c2 head=00000000 tail=00000000
+umac=rx-release base_msb=01000000 misc=000000c0 head=00000000 tail=00000000
+umac=exception base_msb=00040000 misc=000000c0 head=00000000 tail=00000000
+umac=reo-command base_msb=000c0000 misc=000000c2 head=00000000 tail=00000000
+umac=reo-status base_msb=00e00000 misc=000000c0 head=00000000 tail=00000000
+umac=idle-link base_msb=01000000 misc=000000c3 head=0000fffe tail=000002d0
+reo_enable=007bff0d idle_control=00000010 idle_size=00020002
+member=soc@0:wifi phase=after-off state=2
+umac=reo-destination-0 base_msb=00400000 misc=000000c0 head=00000000 tail=00000000
+umac=reo-destination-1 base_msb=00400000 misc=000000c0 head=00000000 tail=00000000
+umac=reo-destination-2 base_msb=00400000 misc=000000c0 head=00000000 tail=00000000
+umac=reo-destination-3 base_msb=00400000 misc=000000c0 head=00000000 tail=00000000
+umac=link-release base_msb=00020000 misc=000000c2 head=00000000 tail=00000000
+umac=tcl-0 base_msb=00100000 misc=000000c2 head=00000000 tail=00000000
+umac=tx-completion-0 base_msb=02000000 misc=000000c0 head=00000000 tail=00000000
+umac=tcl-1 base_msb=00100000 misc=000000c2 head=00000000 tail=00000000
+umac=tx-completion-1 base_msb=02000000 misc=000000c0 head=00000000 tail=00000000
+umac=tcl-2 base_msb=00100000 misc=000000c2 head=00000000 tail=00000000
+umac=tx-completion-2 base_msb=02000000 misc=000000c0 head=00000000 tail=00000000
+umac=tcl-3 base_msb=00100000 misc=000000c2 head=00000000 tail=00000000
+umac=tx-completion-3 base_msb=02000000 misc=000000c0 head=00000000 tail=00000000
+umac=reinject base_msb=00010000 misc=000000c2 head=00000000 tail=00000000
+umac=rx-release base_msb=01000000 misc=000000c0 head=00000000 tail=00000000
+umac=exception base_msb=00040000 misc=000000c0 head=00000000 tail=00000000
+umac=reo-command base_msb=000c0000 misc=000000c2 head=00000000 tail=00000000
+umac=reo-status base_msb=00e00000 misc=000000c0 head=00000000 tail=00000000
+umac=idle-link base_msb=01000000 misc=000000c3 head=0000fffe tail=000002d0
+reo_enable=007bff0d idle_control=00000010 idle_size=00020002

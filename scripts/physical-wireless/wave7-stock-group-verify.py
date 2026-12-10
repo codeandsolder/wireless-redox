@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Verify the retained-coherent stock group experiment, not a DMA fence."""
+import argparse
+from collections import Counter
+from decimal import Decimal
+from pathlib import Path
+import re
+
+MEMBERS = {"c000000.wifi", "soc@0:wifi"}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def verify(receipt, mode):
+    def one(pattern, source):
+        matches = re.findall(pattern, source, re.MULTILINE)
+        require(len(matches) == 1, f"expected one {pattern}, found {len(matches)}")
+        return matches[0]
+
+    before, remainder = receipt.split("=== trace ===\n", 1)
+    trace, remainder = remainder.split("=== trace stats ===\n", 1)
+    stats, remainder = remainder.split("=== group logs ===\n", 1)
+    logs, restored = remainder.split("restored AP:\n", 1)
+    require(restored.rstrip().endswith("\nstock-group-cycle-restored-not-fenced"),
+            "missing restoration receipt")
+    require(one(r"^config hash=([0-9a-f]{64})$", before)
+            == one(r"^config hash=([0-9a-f]{64})$", restored), "configuration changed")
+    original_shape = before.split("original AP:\n", 1)[1].split("stock parameters:", 1)[0]
+    require(original_shape == restored.split("config hash=", 1)[0], "AP shape changed")
+
+    entries, written, cpus = map(int, one(
+        r"^# entries-in-buffer/entries-written: (\d+)/(\d+)\s+#P:(\d+)$", trace))
+    require(entries == written and entries > 0, "trace truncated")
+    for field in ("overrun", "commit overrun", "dropped events"):
+        values = list(map(int, re.findall(rf"^{field}: (\d+)$", stats, re.MULTILINE)))
+        require(len(values) == cpus and not any(values), f"trace {field}")
+    require(sum(map(int, re.findall(r"^entries: (\d+)$", stats, re.MULTILINE))) == entries,
+            "trace entries mismatch")
+
+    def member_times(pattern):
+        rows = re.findall(pattern, logs, re.MULTILINE)
+        require(len(rows) == 2 and {row[0] for row in rows} == MEMBERS,
+                "missing or duplicate member")
+        return {member: int(ns) for member, ns in rows}
+
+    off = member_times(r"wave7-group: off member=(\S+) result=7 ns=(\d+)$")
+    joined = member_times(r"wave7-group: joined member=(\S+) ns=(\d+)$")
+    retained = int(one(r"wave7-group: retained-barrier ack=1 ns=(\d+)$", logs))
+    retire = int(one(r"wave7-group: retire ns=(\d+)$", logs))
+    require(max(off.values()) < min(joined.values()) <= max(joined.values()) < retained < retire,
+            "OFF/join/retire ordering")
+    barrier = retained
+    if mode in ("halt", "tcl", "sources", "tcl-block", "rx-gates"):
+        _, elapsed = one(r"wave7-group: ce-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
+        barrier = int(one(r"wave7-group: ce-barrier ack=1 ns=(\d+)$", logs))
+        require(retained < barrier < retire and 0 < int(elapsed) <= barrier - retained,
+                "CE halt ordering")
+    else:
+        require("wave7-group: ce-halt " not in logs and "wave7-group: ce-barrier " not in logs,
+                "unexpected CE halt in observe mode")
+
+    if mode in ("tcl", "sources", "tcl-block", "rx-gates"):
+        stage, count = ("tcl", 4) if mode == "tcl" else ("source", 7)
+        _, elapsed = one(rf"wave7-group: {stage}-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
+        tcl_barrier = int(one(rf"wave7-group: {stage}-barrier ack=1 ns=(\d+)$", logs))
+        require(barrier < tcl_barrier < retire and 0 < int(elapsed) <= tcl_barrier - barrier,
+                "source halt ordering")
+        rows = re.findall(rf"wave7-group: {stage} " r"member=(\S+) ring=(\d+) before=([0-9a-f]{8}) "
+                          r"after=([0-9a-f]{8}) head=([0-9a-f]{8}) tail=([0-9a-f]{8})$", logs,
+                          re.MULTILINE)
+        require(len(rows) == 2 * count and {(m, int(r)) for m, r, *_ in rows}
+                == {(m, r) for m in MEMBERS for r in range(count)}, "missing host source rings")
+        for _, _, old, new, head, tail in rows:
+            require(int(old, 16) & 0xc0 == 0xc0 and int(new, 16) & 0xc0 == 0x80
+                    and head == tail, "source ring not disabled and idle")
+    else:
+        require(not re.search(r"wave7-group: (?:tcl|source)-(?:halt|barrier) ", logs),
+                "unexpected host source halt")
+    if mode in ("tcl-block", "rx-gates"):
+        poll, elapsed = one(r"wave7-group: tcl-block-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
+        aggregate = int(one(r"wave7-group: tcl-block-barrier ack=1 ns=(\d+)$", logs))
+        require(tcl_barrier < aggregate < retire and 0 < int(elapsed) <= aggregate - tcl_barrier
+                and int(poll) < 1000, "aggregate halt ordering")
+        rows = re.findall(r"wave7-group: tcl-block member=(\S+) mask=([0-9a-f]{8}) "
+                          r"before=([0-9a-f]{8}) after=([0-9a-f]{8})$", logs, re.MULTILINE)
+        require(len(rows) == 2 and {row[0] for row in rows} == MEMBERS, "missing aggregate member")
+        for member, mask, old, new in rows:
+            mask, old, new = (int(value, 16) for value in (mask, old, new))
+            require(mask == (0x378 if member == "c000000.wifi" else 0x778),
+                    "wrong chip-specific aggregate mask")
+            required = mask | (mask << 8) | (1 << 19)
+            require(old != 0xffffffff and new != 0xffffffff and new & required == required
+                    and not ((old >> 8) & mask & ~old), "aggregate halt or original control invalid")
+    else:
+        require("wave7-group: tcl-block-" not in logs, "unexpected aggregate halt")
+    if mode == "rx-gates":
+        stage_ends = re.findall(r"wave7-group: rx-gate-stage stage=(\d+) ack=1 ns=(\d+)$",
+                                logs, re.MULTILINE)
+        require([int(stage) for stage, _ in stage_ends] == [0, 1, 2], "missing receive stage")
+        rows = re.findall(r"wave7-group: rx-gate member=(\S+) stage=(\d+) "
+                          r"before=([0-9a-f]{8}) after=([0-9a-f]{8}) status=([0-9a-f]{8}) "
+                          r"misc=([0-9a-f]{8}) head=([0-9a-f]{8}) tail=([0-9a-f]{8}) "
+                          r"poll=(\d+) ns=(\d+)$", logs, re.MULTILINE)
+        require(len(rows) == 6 and {(r[0], int(r[1])) for r in rows}
+                == {(m, i) for m in MEMBERS for i in range(3)}, "missing receive member")
+        begin = aggregate
+        for stage, end in stage_ends:
+            i, end = int(stage), int(end)
+            mask, active, polls = ((0x10, 0x10, 1000), (0x20, 0x20, 80), (0xe00, 4, 80))[i]
+            require(begin < end < retire, "receive stage out of order")
+            for member, stage, old, new, status, misc, head, tail, poll, timestamp in rows:
+                if int(stage) != i:
+                    continue
+                old, new, status, misc, head, tail = (
+                    int(value, 16) for value in (old, new, status, misc, head, tail))
+                require(new == old & ~mask and not status & active and
+                        (i != 2 or misc & 0xc0 == 0x80) and int(poll) < polls
+                        and begin < int(timestamp) < end, f"{member} receive gate not held")
+            begin = end
+        rx = int(one(r"wave7-group: rx-gate-barrier ack=1 ns=(\d+)$", logs))
+        require(begin < rx < retire, "missing final receive barrier")
+    else:
+        require("wave7-group: rx-gate-" not in logs, "unexpected receive barrier")
+    events = re.findall(r"^.*?\s(\d+\.\d+): (.+)$", trace, re.MULTILINE)
+    require(len(events) == entries, "missing trace lines")
+    start = Decimal(one(r"\s(\d+\.\d+): tracing_mark_write: group-unbind-start$", trace))
+    end = Decimal(one(r"\s(\d+\.\d+): tracing_mark_write: group-unbind-end$", trace))
+    ns = Decimal(1_000_000_000)
+    require(start * ns < min(off.values()) and retire < end * ns, "barrier outside trace")
+    frees, completions = Counter(), Counter()
+    for timestamp, event in events:
+        parts = event.split()
+        kind = parts[0]
+        if kind.startswith(("dma_free", "dma_unmap")):
+            require(len(parts) >= 2 and parts[1] in MEMBERS, "unexpected DMA device")
+            if kind.startswith("dma_free"):
+                require(Decimal(timestamp) * ns >= retire, "coherent free before retirement")
+                frees[parts[1]] += 1
+            elif Decimal(timestamp) * ns < retire:
+                completions[parts[1]] += 1
+    require(set(frees) == MEMBERS, "missing coherent retirement for a member")
+    print(f"{mode}: {entries} complete events; both OFF/join acknowledgements; "
+          f"no early coherent frees; early streaming unmaps {dict(completions)}; "
+          f"coherent frees {dict(frees)}; restored AP; not fenced")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("receipt", type=Path)
+    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates"))
+    args = parser.parse_args()
+    try:
+        verify(args.receipt.read_text(), args.mode)
+    except ValueError as exc:
+        parser.exit(1, f"invalid group receipt: {exc}\n")
