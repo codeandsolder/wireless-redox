@@ -66,12 +66,13 @@ fn bank_geometry_matches_stock_enable_and_host_only_idle_capture() -> Result<(),
     assert_eq!(second_phy.indexed_ports(), [0x831a_5e64, 0x831a_5e68]);
     assert_eq!(second_phy.availability(), 0x831a_5e88);
     assert_eq!(Banks::BUSY_STATUS, 0x830a_5e88);
-    assert_eq!(candidate_selector(0, 4), Some(0x8b));
-    assert_eq!(candidate_selector(1, 4), Some(0x12b));
-    assert_eq!(candidate_selector(3, 4), Some(0x26b));
-    assert_eq!(candidate_selector(15, 4), Some(0x9eb));
-    assert_eq!(candidate_selector(16, 0), None);
-    assert_eq!(candidate_selector(0, 5), None);
+    assert_eq!(candidate_selector(0, 4, 1), Some(0x8b));
+    assert_eq!(candidate_selector(0, 4, 0), Some(0x8a));
+    assert_eq!(candidate_selector(1, 4, 1), Some(0x12b));
+    assert_eq!(candidate_selector(3, 4, 1), Some(0x26b));
+    assert_eq!(candidate_selector(15, 4, 1), Some(0x9eb));
+    assert_eq!(candidate_selector(16, 0, 1), None);
+    assert_eq!(candidate_selector(0, 5, 1), None);
     Ok(())
 }
 
