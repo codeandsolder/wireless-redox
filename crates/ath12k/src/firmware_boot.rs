@@ -11,7 +11,7 @@ use crate::{
     ce_hw, ce_profile,
     firmware_memory::{self, FixedLayout, Span},
     htc,
-    qmi::{self, Datagram, FirmwareResult, MemoryGrant, MemoryRequest, MessageId},
+    qmi::{self, Datagram, FirmwareResult, MemoryGrant, MemoryRequest, MessageId, diagnostic},
     qmi_boot::{self, PhyResponse, Ready, RegistrationResponse},
     qmi_download::{self, BoardKind, File, Transfer},
     qmi_group::{self, Group, Observation},
@@ -367,6 +367,7 @@ pub struct Boot<B> {
     bar: Option<Span>,
     memory_serial: u32,
     pending: Option<Pending>,
+    diagnostic_reply: Option<(Ticket, diagnostic::Reply)>,
     transfer: Option<Transfer<B>>,
     calibration_rejection: Option<FirmwareResult>,
     hif: Option<ce_hw::Ready>,
@@ -387,6 +388,7 @@ impl<B: AsRef<[u8]>> Boot<B> {
             bar: None,
             memory_serial: 0,
             pending: None,
+            diagnostic_reply: None,
             transfer: None,
             calibration_rejection: None,
             hif: None,
@@ -484,7 +486,7 @@ impl<B: AsRef<[u8]>> Boot<B> {
         encode: impl FnOnce(u16) -> Result<usize, qmi::Error>,
     ) -> Result<(Ticket, usize), Error> {
         self.require(phase)?;
-        if self.pending.is_some() || self.transfer.is_some() {
+        if self.pending.is_some() || self.transfer.is_some() || self.diagnostic_reply.is_some() {
             return Err(Error::Busy);
         }
         let ticket = self.session.prepare(message)?;
@@ -951,6 +953,33 @@ impl<B: AsRef<[u8]>> Boot<B> {
         Ok(())
     }
 
+    /// Reserve a diagnostic request while the original firmware is running.
+    ///
+    /// Wave7 diagnostics stop responding after WLAN OFF. Admission
+    /// control is a separate hardware operation, not a phase transition.
+    /// # Errors
+    /// Requires the running original service, an idle lane and no unconsumed
+    /// diagnostic response.
+    pub fn prepare_diagnostic(
+        &mut self,
+        command: diagnostic::Command,
+        out: &mut [u8],
+    ) -> Result<(Ticket, usize), Error> {
+        self.reserve(Phase::Running, command.message(), false, |id| {
+            command.encode(id, out)
+        })
+    }
+
+    /// Consume the response of exactly the supplied diagnostic ticket.
+    /// A stale ticket cannot consume a newer response.
+    #[must_use]
+    pub fn take_diagnostic_reply(&mut self, ticket: Ticket) -> Option<diagnostic::Reply> {
+        if self.phase != Phase::Running || self.diagnostic_reply.as_ref()?.0 != ticket {
+            return None;
+        }
+        self.diagnostic_reply.take().map(|(_, reply)| reply)
+    }
+
     /// Request firmware shutdown without resetting the session identity.
     ///
     /// # Errors
@@ -1073,6 +1102,18 @@ impl<B: AsRef<[u8]>> Boot<B> {
         let pending = self
             .pending
             .ok_or(Error::Session(qmi_session::Error::NoPending))?;
+        if matches!(
+            pending.ticket.header().message,
+            MessageId::ATHDIAG_READ | MessageId::ATHDIAG_WRITE
+        ) {
+            self.require(Phase::Running)?;
+            let reply = self
+                .session
+                .response(origin, datagram, diagnostic::Reply::response)?;
+            self.pending = None;
+            self.diagnostic_reply = Some((pending.ticket, reply));
+            return Ok(None);
+        }
         match self.phase {
             Phase::Phy => {
                 self.phy = Some(
@@ -1170,6 +1211,7 @@ impl<B: AsRef<[u8]>> Boot<B> {
     pub fn service_lost(&mut self, origin: Identity) -> Result<(), Error> {
         self.session.service_lost(origin)?;
         self.phase = Phase::Lost;
+        self.diagnostic_reply = None;
         Ok(())
     }
 }

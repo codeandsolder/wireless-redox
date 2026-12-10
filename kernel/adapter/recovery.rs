@@ -72,6 +72,22 @@ pub(crate) struct PoweredMember<'a, B, P: htc::Protocol> {
 }
 
 impl<B: Platform, P: htc::Protocol> PoweredMember<'_, B, P> {
+    /// Exchange one typed pre-OFF firmware diagnostic on the original
+    /// joined service. No new socket or firmware session is acquired.
+    /// The backend must close host admission, verify each actual gate
+    /// readback and obtain separate physical quiescence evidence.
+    pub(crate) fn diagnostic(
+        &self,
+        command: wireless_ath12k::qmi::diagnostic::Command,
+    ) -> Result<wireless_ath12k::qmi::diagnostic::Reply> {
+        if self.service.boot() != self.physical.platform.boot()
+            || self.physical.resources.boot() != self.service.boot()
+        {
+            return Err(EINVAL);
+        }
+        self.service.diagnostic(command)
+    }
+
     /// Advance the original WLAN retirement lane, retaining its exact
     /// service and OFF witness across retries. An unstarted WLAN mode
     /// does not prove that earlier firmware memory activity was absent.
