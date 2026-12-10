@@ -6,7 +6,7 @@
 //! an HTT response proves a physical producer fence. The old primary remains
 //! the committed logical route until all independent evidence is joined.
 use crate::{
-    peer::{self, Registry, Resolved},
+    peer::{self, Registry, Resolved, StationId},
     platform_lifecycle::Quiesced,
     transport::{BootIdentity, VifTarget},
     wmi::{Message, Tag, Tlv, Tlvs},
@@ -269,8 +269,8 @@ pub struct Binding {
 /// Original migration operation lifetime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ticket {
-    owner: NonZeroU64,
-    serial: NonZeroU64,
+    station: StationId,
+    generation: NonZeroU64,
 }
 
 /// Original producer identity within the selected migration.
@@ -381,7 +381,7 @@ struct Pending {
 impl Pending {
     fn live(&self, registry: &Registry<'_>) -> Result<(), Error> {
         for route in [self.old, self.new] {
-            if registry.live_link(route.link)? != route || !registry.associated(route.link)? {
+            if registry.migration_route(self.ticket.station, self.ticket.generation, route.link)? != route {
                 return Err(Error::Identity);
             }
         }
@@ -432,32 +432,22 @@ impl Pending {
 /// registry and routing/publication gates. This is not a second peer table.
 #[derive(Debug)]
 pub struct Owner {
-    incarnation: NonZeroU64,
-    serial: u64,
-    primary: Option<Resolved>,
+    station: Option<StationId>,
     pending: Option<Pending>,
 }
 
 impl Owner {
-    /// Bind the independently established primary to a unique owner lifetime.
+    /// Bind an independently established primary in the original peer
+    /// registry. The registry retains the committed route and serializes
+    /// migration even if several callers refer to the same station.
     ///
     /// # Errors
-    /// The original link is no longer live, associated or multi-link.
-    pub fn new(
-        incarnation: NonZeroU64,
-        registry: &Registry<'_>,
-        primary: Resolved,
-    ) -> Result<Self, Error> {
-        if primary.mld.is_none()
-            || registry.live_link(primary.link)? != primary
-            || !registry.associated(primary.link)?
-        {
-            return Err(Error::Identity);
-        }
+    /// The original link is no longer live, associated or multi-link,
+    /// or the registry already owns a different primary or migration.
+    pub fn new(registry: &mut Registry<'_>, primary: Resolved) -> Result<Self, Error> {
+        registry.bind_primary(primary)?;
         Ok(Self {
-            incarnation,
-            serial: 0,
-            primary: Some(primary),
+            station: Some(primary.station),
             pending: None,
         })
     }
@@ -467,7 +457,7 @@ impl Owner {
     pub const fn phase(&self) -> Phase {
         match &self.pending {
             Some(p) => p.phase,
-            None if self.primary.is_some() => Phase::Idle,
+            None if self.station.is_some() => Phase::Idle,
             None => Phase::Retired,
         }
     }
@@ -476,13 +466,7 @@ impl Owner {
     /// The actual routing owner must use this gate under its serialization.
     #[must_use = "do not admit packets during migration or recovery"]
     pub fn admitted(&self, registry: &Registry<'_>) -> Option<Resolved> {
-        if self.pending.is_some() {
-            return None;
-        }
-        let primary = self.primary?;
-        (registry.live_link(primary.link).ok() == Some(primary)
-            && registry.associated(primary.link).ok() == Some(true))
-        .then_some(primary)
+        registry.primary_route(self.station?).ok()
     }
 
     /// Close logical admission and reserve one exact destination.
@@ -495,7 +479,7 @@ impl Owner {
     /// Busy, stale or incompatible links, missing binding or exhausted serial.
     pub fn begin(
         &mut self,
-        registry: &Registry<'_>,
+        registry: &mut Registry<'_>,
         new: Resolved,
         binding: Binding,
         started: Stamp,
@@ -504,7 +488,7 @@ impl Owner {
         if self.pending.is_some() {
             return Err(Error::State);
         }
-        let old = self.primary.ok_or(Error::State)?;
+        let old = registry.primary_route(self.station.ok_or(Error::State)?)?;
         let mld = old.mld.ok_or(Error::Identity)?;
         if new.station != old.station
             || new.mld != Some(mld)
@@ -524,14 +508,9 @@ impl Owner {
         {
             return Err(Error::Unsupported);
         }
-        let serial = self
-            .serial
-            .checked_add(1)
-            .and_then(NonZeroU64::new)
-            .ok_or(Error::Exhausted)?;
         let ticket = Ticket {
-            owner: self.incarnation,
-            serial,
+            station: old.station,
+            generation: registry.reserve_migration(old, new)?,
         };
         let pending = Pending {
             ticket,
@@ -547,8 +526,6 @@ impl Owner {
             fences: [0; 2],
             reset_required: false,
         };
-        pending.live(registry)?;
-        self.serial = serial.get();
         self.pending = Some(pending);
         Ok(ticket)
     }
@@ -617,14 +594,12 @@ impl Owner {
     ///
     /// # Errors
     /// Stale ticket, already published, or stale original peer.
-    pub fn withdraw(&mut self, ticket: Ticket, registry: &Registry<'_>) -> Result<(), Error> {
+    pub fn withdraw(&mut self, ticket: Ticket, registry: &mut Registry<'_>) -> Result<(), Error> {
         let p = self.pending(ticket)?;
         if p.phase != Phase::Prepared {
             return Err(Error::State);
         }
-        if registry.live_link(p.old.link)? != p.old || !registry.associated(p.old.link)? {
-            return Err(Error::Identity);
-        }
+        registry.finish_migration(ticket.station, ticket.generation, p.old)?.commit();
         self.pending = None;
         Ok(())
     }
@@ -838,7 +813,7 @@ impl Owner {
     pub fn commit(
         &mut self,
         ticket: Ticket,
-        registry: &Registry<'_>,
+        registry: &mut Registry<'_>,
         now: Stamp,
         install: impl FnOnce(Resolved) -> Result<(), Error>,
     ) -> Result<Resolved, Error> {
@@ -856,11 +831,18 @@ impl Owner {
             return Err(e);
         }
         let new = p.new;
+        let publication = match registry.finish_migration(ticket.station, ticket.generation, new) {
+            Ok(publication) => publication,
+            Err(error) => {
+                p.phase = Phase::Recovery;
+                return Err(error.into());
+            }
+        };
         if let Err(error) = install(new) {
             p.phase = Phase::Recovery;
             return Err(error);
         }
-        self.primary = Some(new);
+        publication.commit();
         self.pending = None;
         Ok(new)
     }
@@ -875,17 +857,16 @@ impl Owner {
     pub fn restored(
         &mut self,
         ticket: Ticket,
-        registry: &Registry<'_>,
+        registry: &mut Registry<'_>,
         restore: impl FnOnce(Resolved) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let p = self.pending(ticket)?;
         if p.phase != Phase::Recovery || !p.fenced() || p.reset_required {
             return Err(Error::State);
         }
-        if registry.live_link(p.old.link)? != p.old || !registry.associated(p.old.link)? {
-            return Err(Error::Identity);
-        }
+        let publication = registry.finish_migration(ticket.station, ticket.generation, p.old)?;
         restore(p.old)?;
+        publication.commit();
         self.pending = None;
         Ok(())
     }
@@ -896,12 +877,18 @@ impl Owner {
     ///
     /// # Errors
     /// Stale ticket or incomplete physical producer fence.
-    pub fn retire(&mut self, ticket: Ticket, proof: &Quiesced) -> Result<(), Error> {
+    pub fn retire(
+        &mut self,
+        ticket: Ticket,
+        registry: &mut Registry<'_>,
+        proof: &Quiesced,
+    ) -> Result<(), Error> {
         let p = self.pending(ticket)?;
         if !proof.contains(p.old.boot) || !proof.contains(p.new.boot) {
             return Err(Error::Identity);
         }
-        self.primary = None;
+        registry.retire_migration(ticket.station, ticket.generation)?;
+        self.station = None;
         self.pending = None;
         Ok(())
     }
