@@ -17,9 +17,13 @@ use wireless_cfg80211::{
         capability::{Combination, Common, Role},
     },
     nl80211::uapi as u,
-    runtime::production::{
-        Accepted, Control, Frontend, Reservation, Response, StationRecord, StationSelection,
-        WiphyReport,
+    regulatory::{DfsRegion, Environment},
+    runtime::{
+        production::{
+            Accepted, Control, Frontend, Phase, Reservation, Response, StationRecord,
+            StationSelection, WiphyReport,
+        },
+        regulatory::{self, Change, CountryCompletion, CountryDomain, CountryWork, RadioPolicy},
     },
 };
 
@@ -46,11 +50,24 @@ const CHANNELS6: [replies::Frequency; 1] = [replies::Frequency {
 }];
 
 #[derive(Debug)]
-pub(super) struct Profile(pub(super) NonZeroU64, pub(super) Option<NonZeroU64>);
+pub(super) struct Profile(NonZeroU64, Option<NonZeroU64>, u16);
+impl Profile {
+    pub(super) const fn new(radio: NonZeroU64, secondary: Option<NonZeroU64>) -> Self {
+        Self(
+            radio,
+            secondary,
+            Role::P2pDevice.bit() | Role::Station.bit() | Role::Nan.bit(),
+        )
+    }
+
+    pub(super) const fn discovery(radio: NonZeroU64) -> Self {
+        Self(radio, None, 0)
+    }
+}
 impl ProfileSource for Profile {
     fn radios(&self) -> impl Iterator<Item = Radio<'_>> {
         let common = Common {
-            roles: Role::P2pDevice.bit() | Role::Station.bit() | Role::Nan.bit(),
+            roles: self.2,
             features: 0,
             extended: [0; 4],
             mlo_roles: if self.1.is_some() {
@@ -78,7 +95,7 @@ impl ProfileSource for Profile {
         &[]
     }
     fn software_roles(&self) -> u16 {
-        Role::P2pDevice.bit()
+        self.2 & Role::P2pDevice.bit()
     }
 }
 
@@ -112,10 +129,42 @@ const RULES: [replies::RegRule; 1] = [replies::RegRule {
 }];
 
 #[derive(Clone, Copy, Debug)]
-struct Domain {
+pub(super) struct Domain {
     alpha2: [u8; 2],
     scope: replies::RegScope,
 }
+impl CountryDomain for Domain {
+    fn alpha2(&self) -> [u8; 2] {
+        self.alpha2
+    }
+    fn report(&self, scope: replies::RegScope) -> replies::RegDomain<'_> {
+        replies::RegDomain {
+            alpha2: self.alpha2,
+            scope,
+            rules: &RULES,
+            dfs_region: DfsRegion::Unset,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Loader;
+
+impl regulatory::Loader for Loader {
+    type Domain = Domain;
+
+    fn country(&self, alpha2: [u8; 2]) -> dispatch::Result<Domain> {
+        if !matches!(&alpha2, b"00" | b"PL" | b"US" | b"JP") {
+            return Err(Error::NO_ENTRY);
+        }
+        Ok(Domain {
+            alpha2,
+            scope: replies::RegScope::Global { cell_hint: false },
+        })
+    }
+}
+
+pub(super) type Global = regulatory::Controller<Loader>;
 #[derive(Clone, Copy, Debug)]
 struct Peer {
     id: NonZeroU64,
@@ -141,6 +190,18 @@ impl replies::StationLinks for Peer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellularHints {
+    Unsupported,
+    Supported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrontendKind {
+    Station,
+    Discovery,
+}
+
 #[derive(Debug)]
 pub(super) struct Device {
     radio: NonZeroU64,
@@ -148,10 +209,15 @@ pub(super) struct Device {
     channel: replies::Frequency,
     records: [Option<Record>; 4],
     closing: bool,
+    private_worker: Option<NonZeroU64>,
     fail_next: bool,
     regulatory: Option<Domain>,
-    regulatory_revision: u64,
+    policy_revision: u64,
+    policy_country: [u8; 2],
+    environment: Environment,
+    cellular: CellularHints,
     self_managed_unavailable: bool,
+    kind: FrontendKind,
     station: Option<InterfaceId>,
     station_revision: u64,
     peers: [Option<Peer>; 2],
@@ -161,16 +227,18 @@ pub(super) struct Device {
 pub(super) enum Work {
     Create { id: InterfaceId, fail: bool },
     Delete(Endpoint),
+    Country(CountryWork<Loader>),
 }
 
 #[derive(Debug)]
 pub(super) enum Completion {
     Created(InterfaceId, dispatch::Result<Endpoint>),
     Deleted(InterfaceId),
+    Country(CountryCompletion<Domain>),
 }
 
 impl Work {
-    pub(super) const fn run(self) -> Completion {
+    pub(super) fn run(self) -> Completion {
         match self {
             Self::Create { id, fail } => Completion::Created(
                 id,
@@ -181,11 +249,80 @@ impl Work {
                 },
             ),
             Self::Delete(endpoint) => Completion::Deleted(endpoint.0),
+            Self::Country(work) => Completion::Country(work.run()),
         }
     }
 }
 
+impl From<CountryWork<Loader>> for Work {
+    fn from(work: CountryWork<Loader>) -> Self {
+        Self::Country(work)
+    }
+}
+
+impl TryFrom<Completion> for CountryCompletion<Domain> {
+    type Error = Completion;
+
+    fn try_from(completion: Completion) -> Result<Self, Self::Error> {
+        match completion {
+            Completion::Country(country) => Ok(country),
+            other => Err(other),
+        }
+    }
+}
+
+impl RadioPolicy<Profile, Domain> for Device {
+    fn cellular_hints(&self) -> bool {
+        self.cellular == CellularHints::Supported
+    }
+
+    fn regulatory_changed(
+        &mut self,
+        _: &mut Registry<'_, Profile>,
+        _: WiphyId,
+        _: Phase,
+        change: &Change<'_, Domain>,
+    ) {
+        // This fixture has no RF permission. Model the original software
+        // admission being invalidated and preserve its private report.
+        self.channel.flags = self.channel.flags.union(replies::FrequencyFlags::DISABLED);
+        self.policy_revision = change.next.revision;
+        self.policy_country = change.next.domain.alpha2();
+        self.environment = change.next.environment;
+    }
+}
+
 impl Device {
+    pub(super) const fn prepare_worker(&mut self, worker: NonZeroU64) {
+        self.private_worker = Some(worker);
+    }
+
+    pub(super) const fn join_worker(&mut self) -> Option<NonZeroU64> {
+        if self.closing {
+            self.private_worker.take()
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn policy(&self) -> (u64, [u8; 2], Environment, bool) {
+        (
+            self.policy_revision,
+            self.policy_country,
+            self.environment,
+            self.channel
+                .flags
+                .attributes()
+                .any(|flag| flag == u::NL80211_FREQUENCY_ATTR_DISABLED),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) const fn enable_cellular(&mut self) {
+        self.cellular = CellularHints::Supported;
+    }
+
     pub(super) const fn new(radio: NonZeroU64) -> Self {
         Self {
             radio,
@@ -193,15 +330,27 @@ impl Device {
             channel: CHANNEL,
             records: [const { None }; 4],
             closing: false,
+            private_worker: None,
             fail_next: false,
             regulatory: None,
-            regulatory_revision: 0,
+            policy_revision: 0,
+            policy_country: *b"00",
+            environment: Environment::Unknown,
+            cellular: CellularHints::Unsupported,
             self_managed_unavailable: false,
+            kind: FrontendKind::Station,
             station: None,
             station_revision: 0,
             peers: [None; 2],
         }
     }
+    pub(super) const fn discovery(radio: NonZeroU64) -> Self {
+        let mut device = Self::new(radio);
+        device.kind = FrontendKind::Discovery;
+        device.self_managed_unavailable = true;
+        device
+    }
+
     #[cfg(not(test))]
     pub(super) const fn with_secondary(mut self, secondary: NonZeroU64) -> Self {
         self.secondary = Some(secondary);
@@ -215,7 +364,6 @@ impl Device {
     pub(super) const fn set_domain(&mut self, alpha2: [u8; 2], scope: replies::RegScope) {
         self.regulatory = Some(Domain { alpha2, scope });
         self.self_managed_unavailable = false;
-        self.regulatory_revision = self.regulatory_revision.saturating_add(1);
     }
 
     fn domain(&self) -> Option<replies::RegDomain<'_>> {
@@ -392,6 +540,12 @@ impl Policy for Device {
         DiscoveryNetdev::Missing
     }
     fn supports(&self, _: Option<WiphyId>, command: u8) -> bool {
+        if self.kind == FrontendKind::Discovery {
+            return matches!(
+                command,
+                u::NL80211_CMD_GET_WIPHY | u::NL80211_CMD_GET_INTERFACE
+            );
+        }
         matches!(
             command,
             u::NL80211_CMD_GET_WIPHY
@@ -449,6 +603,9 @@ impl<B> Control<Profile, B> for Device {
     ) -> dispatch::Result<Accepted<Work>> {
         if self.closing {
             return Err(Error::NO_DEVICE);
+        }
+        if self.kind == FrontendKind::Discovery {
+            return Err(Error::UNSUPPORTED);
         }
         match request.command().operation {
             Operation::NewInterface(wiphy, cfg) if cfg.role == Role::P2pDevice => {
@@ -550,17 +707,8 @@ impl<B> Control<Profile, B> for Device {
                 self.records[i] = None;
                 Ok(Response::Ack)
             }
+            Completion::Country(_) => Err(Error::STALE),
         }
-    }
-    fn regulatory_revision(&self) -> Option<u64> {
-        self.regulatory
-            .filter(|d| matches!(d.scope, replies::RegScope::Global { .. }))
-            .map(|_| self.regulatory_revision)
-    }
-    fn regulatory_domain(&self) -> dispatch::Result<Option<replies::RegDomain<'_>>> {
-        Ok(self
-            .domain()
-            .filter(|d| matches!(d.scope, replies::RegScope::Global { .. })))
     }
     fn socket_closed(&mut self, registry: &mut Registry<'_, Profile>, socket: Socket) {
         self.close_matching(registry, |r| r.socket == Some(socket));
@@ -663,6 +811,9 @@ impl<B> Frontend<Profile, B> for Device {
         self.close_matching(registry, |_| true);
     }
     fn drained(&self) -> bool {
+        if self.private_worker.is_some() {
+            return false;
+        }
         self.records.iter().all(Option::is_none)
     }
 }

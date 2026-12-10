@@ -1365,7 +1365,24 @@ fn wmi_init_timeout_faults_exact_published_ticket() -> Result<(), String> {
 }
 
 fn radio_initialized() -> Result<(Transport, Endpoint), String> {
-    let (transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    radio_initialized_with_recovery(false)
+}
+
+fn radio_initialized_with_recovery(recovery: bool) -> Result<(Transport, Endpoint), String> {
+    let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    if recovery {
+        // Original WMI service-available event: extension bitmap begins
+        // at 256, service 340 is bit 84 (word 2, bit 20).
+        let available = [
+            3, 0, 0, 0, 16, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0,
+        ];
+        check(transport.receive(
+            PIPE.boot,
+            2,
+            &wmi_fixture::htc_event(wmi, &available)?,
+            None,
+        ))?;
+    }
     radio_initialized_from(transport, wmi)
 }
 
@@ -4168,10 +4185,23 @@ mod group_registry {
     struct Fences;
     impl Ops for Fences {
         type Error = String;
+        fn shutdown_group(
+            &mut self,
+            _: &wireless_ath12k::platform_lifecycle::Inventory,
+            _: wireless_ath12k::platform_lifecycle::GroupShutdown,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
         fn shutdown(&mut self, _: BootIdentity, _: Shutdown) -> Result<(), String> {
             Ok(())
         }
         fn drain(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), String> {
+            Ok(())
+        }
+        fn join_producers(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn join_group_callbacks(&mut self) -> Result<(), Self::Error> {
             Ok(())
         }
         fn drain_group(&mut self, _: &DevicesDrained<'_>) -> Result<(), String> {
@@ -4188,10 +4218,23 @@ mod group_registry {
 
     impl Ops for GroupOps<'_> {
         type Error = peer::Error;
+        fn shutdown_group(
+            &mut self,
+            _: &wireless_ath12k::platform_lifecycle::Inventory,
+            _: wireless_ath12k::platform_lifecycle::GroupShutdown,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
         fn shutdown(&mut self, _: BootIdentity, _: Shutdown) -> Result<(), Self::Error> {
             Ok(())
         }
         fn drain(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn join_producers(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn join_group_callbacks(&mut self) -> Result<(), Self::Error> {
             Ok(())
         }
         fn drain_group(&mut self, proof: &DevicesDrained<'_>) -> Result<(), Self::Error> {
@@ -4230,7 +4273,12 @@ mod group_registry {
             .advance(&mut ops)
             .err()
             .ok_or("premature retirement")?;
-        assert_eq!(failure.step, platform_lifecycle::Progress::Group);
+        assert_eq!(
+            failure.step,
+            platform_lifecycle::Progress::Group {
+                phase: Phase::DrainGroup
+            }
+        );
         assert_eq!(failure.reason, peer::Error::Busy);
         assert_eq!(recovery.phase(), Phase::DrainGroup);
         assert_eq!(ops.released, 0);
@@ -4239,7 +4287,9 @@ mod group_registry {
         retire(ops.owner, proof.quiesced(), &[(station, link)])?;
         assert_eq!(
             check(recovery.advance(&mut ops))?,
-            Some(platform_lifecycle::Progress::Group)
+            Some(platform_lifecycle::Progress::Group {
+                phase: Phase::DrainGroup
+            })
         );
         assert_eq!(ops.released, 0);
         while recovery.phase() != Phase::Retired {
@@ -5163,6 +5213,190 @@ mod tx_bank_cases;
 
 #[path = "support/data_vdev.rs"]
 mod data_vdev_cases;
+
+#[test]
+fn umac_recovery_setup_follows_original_ce_publication_and_survives_fault() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        htt::{MetadataVersion, umac_recovery::Setup},
+        srng_hw::DmaRegion,
+    };
+    let (mut transport, endpoint) = radio_initialized_with_recovery(true)?;
+    let region = check(DmaRegion::new(0x1234_8000, 12))?;
+    let setup = check(Setup::new(PIPE.boot, region, Chip::Qcn6432))?;
+    let other = check(Setup::new(STALE.boot, region, Chip::Qcn6432))?;
+    assert_eq!(
+        transport.prepare_umac_recovery_setup(setup).err(),
+        Some(transport::Error::HttNotReady)
+    );
+    let version = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    check(transport.published(version.into_reservation(), None))?;
+    check(transport.receive(PIPE.boot, 5, &[0, 7, 3, 0], None))?;
+    assert_eq!(
+        transport.prepare_umac_recovery_setup(other).err(),
+        Some(transport::Error::WrongBoot)
+    );
+    let wrong_chip = check(Setup::new(PIPE.boot, region, Chip::Ipq5332))?;
+    assert_eq!(
+        transport.prepare_umac_recovery_setup(wrong_chip).err(),
+        Some(transport::Error::UmacRecoveryWrongChip)
+    );
+    for command in [0x21, 0x22] {
+        assert_eq!(
+            transport.prepare(endpoint, &[command, 0, 0, 0]).err(),
+            Some(transport::Error::ControlState)
+        );
+    }
+    let frame = check(transport.prepare_umac_recovery_setup(setup))?;
+    assert_eq!(transport.published_umac_recovery_setup(), None);
+    check(transport.cancel(frame.into_reservation(), None))?;
+
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = tx_ring(backend.clone(), &mut slots)?;
+    let frame = check(transport.prepare_umac_recovery_setup(setup))?;
+    assert_eq!(&frame.bytes()[8..], &setup.encode());
+    let mut pending = [Some(ce_owner::HtcSend {
+        buffer: buffer(1, 28)?.ok_or("recovery setup buffer")?,
+        reservation: frame.into_reservation(),
+    })];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(transport.published_umac_recovery_setup(), None);
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None))?,
+        1
+    );
+    assert_eq!(transport.published_umac_recovery_setup(), Some(setup));
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Running);
+    assert_eq!(
+        transport.prepare_umac_recovery_setup(setup).err(),
+        Some(transport::Error::UmacRecoveryAlreadyPublished)
+    );
+    // An unsolicited duplicate version response faults the boot, but the
+    // original DMA extent is still exposed to the retirement owner.
+    assert_eq!(
+        transport.receive(PIPE.boot, 5, &[0, 7, 3, 0], None),
+        Err(transport::Error::ControlState)
+    );
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Faulted);
+    assert_eq!(transport.published_umac_recovery_setup(), Some(setup));
+    Ok(())
+}
+
+#[test]
+fn umac_recovery_setup_requires_original_firmware_service() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        htt::{MetadataVersion, umac_recovery::Setup},
+        srng_hw::DmaRegion,
+    };
+    let (mut transport, _) = radio_initialized()?;
+    let version = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    check(transport.published(version.into_reservation(), None))?;
+    check(transport.receive(PIPE.boot, 5, &[0, 7, 3, 0], None))?;
+    let setup = check(Setup::new(
+        PIPE.boot,
+        check(DmaRegion::new(0x1234_8000, 12))?,
+        Chip::Qcn6432,
+    ))?;
+    assert_eq!(
+        transport.prepare_umac_recovery_setup(setup).err(),
+        Some(transport::Error::UmacRecoveryUnsupported)
+    );
+    assert_eq!(transport.published_umac_recovery_setup(), None);
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Running);
+    Ok(())
+}
+
+#[path = "support/umac_recovery.rs"]
+mod recovery_fixture;
+
+#[test]
+fn paired_umac_start_reaches_original_ce_only_once_after_setup() -> Result<(), String> {
+    use recovery_fixture::{Event as RecoveryEvent, Firmware};
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        htt::{
+            MetadataVersion,
+            umac_recovery::{Pair, PairProgress, Setup},
+        },
+        srng_hw::DmaRegion,
+    };
+    let (mut transport, endpoint) = radio_initialized_with_recovery(true)?;
+    let version = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    check(transport.published(version.into_reservation(), None))?;
+    check(transport.receive(PIPE.boot, 5, &[0, 7, 3, 0], None))?;
+    let hybrid = check(Setup::new(
+        PIPE.boot,
+        check(DmaRegion::new(0x1234_8000, 12))?,
+        Chip::Qcn6432,
+    ))?;
+    let integrated = check(Setup::new(
+        BootIdentity {
+            device: PIPE.boot.device.saturating_add(1),
+            ..PIPE.boot
+        },
+        check(DmaRegion::new(0x1234_9000, 12))?,
+        Chip::Ipq5332,
+    ))?;
+    let mut pair = check(Pair::new(integrated, hybrid, core::num::NonZeroU64::MIN))?;
+    let mut fw = Firmware::new([integrated, hybrid]);
+    fw.request(0, 16);
+    assert_eq!(check(pair.advance(&mut fw))?, PairProgress::Started);
+    let [RecoveryEvent::Start(foreign), RecoveryEvent::Start(start)] = fw.events[1..3] else {
+        return Err("missing paired starts".into());
+    };
+    assert_eq!(start.encode(), [0x22, 0, 0, 0]);
+    assert_eq!(
+        transport.prepare_umac_recovery_start(start).err(),
+        Some(transport::Error::UmacRecoverySetupMismatch)
+    );
+    let setup = check(transport.prepare_umac_recovery_setup(hybrid))?;
+    check(transport.published(setup.into_reservation(), None))?;
+    assert_eq!(
+        transport.prepare_umac_recovery_start(foreign).err(),
+        Some(transport::Error::UmacRecoverySetupMismatch)
+    );
+    assert_eq!(
+        transport.prepare(endpoint, &start.encode()).err(),
+        Some(transport::Error::ControlState)
+    );
+
+    let frame = check(transport.prepare_umac_recovery_start(start))?;
+    assert_eq!(&frame.bytes()[8..], &[0x22, 0, 0, 0]);
+    assert_eq!(transport.published_umac_recovery_start(), None);
+    check(transport.cancel(frame.into_reservation(), None))?;
+    let frame = check(transport.prepare_umac_recovery_start(start))?;
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = tx_ring(backend.clone(), &mut slots)?;
+    let mut pending = [Some(ce_owner::HtcSend {
+        buffer: buffer(1, 12)?.ok_or("recovery start buffer")?,
+        reservation: frame.into_reservation(),
+    })];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(transport.published_umac_recovery_start(), None);
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None))?,
+        1
+    );
+    assert_eq!(transport.published_umac_recovery_start(), Some(start));
+    assert_eq!(
+        transport.prepare_umac_recovery_start(start).err(),
+        Some(transport::Error::UmacRecoveryStartReplay)
+    );
+    Ok(())
+}
 
 #[test]
 fn wmi_echo_receipt_requires_real_ce_publication_and_firmware_reply() -> Result<(), String> {

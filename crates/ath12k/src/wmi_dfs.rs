@@ -46,6 +46,10 @@ pub enum Error {
     Message,
     /// PDEV does not belong to the receiving physical radio.
     Radio,
+    /// Host delivery sequence exhausted; the epoch must recover.
+    Exhausted,
+    /// Foreign, duplicate or out-of-order host delivery receipt.
+    Receipt,
 }
 
 impl From<wmi::Error> for Error {
@@ -147,4 +151,74 @@ pub struct Observation {
     pub radio: Radio,
     /// Original detector observation, not an authorization receipt.
     pub radar: Radar,
+}
+
+/// Exact host delivery of one original radar report.
+///
+/// The firmware does not supply a sequence; the ingress owner allocates this receipt before
+/// releasing its serialization. It is not a CAC or physical stop proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Receipt {
+    radio: Radio,
+    serial: u32,
+}
+
+impl Receipt {
+    /// Radio whose RF admission was closed by this report.
+    #[must_use = "bind the value to its original physical radio"]
+    pub const fn radio(self) -> Radio {
+        self.radio
+    }
+
+    /// Monotonic host ordering within this exact radio boot. This lets
+    /// concurrent ingress callbacks enqueue in original observation order.
+    #[must_use = "preserve the original host observation order"]
+    pub const fn serial(self) -> u32 {
+        self.serial
+    }
+}
+
+/// Bounded, allocation-free handoff from IRQ ingress to the original
+/// regulatory owner. Distinct reports cannot collapse into one bit, and
+/// an acknowledgment cannot skip over an earlier undelivered report.
+#[derive(Debug)]
+pub(crate) struct Delivery {
+    observed: u32,
+    completed: u32,
+}
+
+impl Delivery {
+    pub(crate) const fn new() -> Self {
+        Self {
+            observed: 0,
+            completed: 0,
+        }
+    }
+
+    pub(crate) const fn revision(&self) -> u32 {
+        self.observed
+    }
+
+    pub(crate) const fn pending(&self) -> bool {
+        self.observed != self.completed
+    }
+
+    pub(crate) fn observe(&mut self, radio: Radio) -> Result<Receipt, Error> {
+        self.observed = self.observed.checked_add(1).ok_or(Error::Exhausted)?;
+        Ok(Receipt {
+            radio,
+            serial: self.observed,
+        })
+    }
+
+    pub(crate) fn complete(&mut self, radio: Radio, receipt: Receipt) -> Result<(), Error> {
+        if receipt.radio != radio
+            || !self.pending()
+            || self.completed.checked_add(1) != Some(receipt.serial)
+        {
+            return Err(Error::Receipt);
+        }
+        self.completed = receipt.serial;
+        Ok(())
+    }
 }
