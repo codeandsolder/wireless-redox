@@ -1462,3 +1462,163 @@ fn candidate_preview_does_not_allocate_or_extend_network_authority() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn live_client_renewal_updates_every_waveform_without_reallocating_producers() -> Result<(), Error>
+{
+    use wireless_cfg80211::regulatory::ClientWaveform;
+    let channels = [entry(ch(Band::Ghz5, 36))];
+    let rules = [rule(5_150_000, 5_250_000, 80_000)];
+    let mut authority = authority(
+        Policy {
+            expires_ms: 150,
+            ..policy(&channels, &rules)
+        },
+        [DfsSlot::empty(); 1],
+        [GrantSlot::empty(); 2],
+        [NetworkSlot::empty(); 1],
+    )?;
+    let mut owner = authority.owner();
+    let channel = def(Band::Ghz5, 36)?;
+    let evidence = NetworkEvidence {
+        bssid: [2, 0, 0, 0, 0, 1],
+        channel,
+        class: PowerClass::Legacy,
+        limits: Limits::default(),
+        expires_ms: 50,
+    };
+    let ofdm = ClientWaveform {
+        channel,
+        phy: Phy::Ofdm,
+        power: POWER,
+        expires_ms: 40,
+    };
+    let he = ClientWaveform {
+        phy: Phy::He,
+        ..ofdm
+    };
+    let mut grants = [None; 2];
+    let mut network = owner.reserve_client_set(evidence, &[ofdm, he], &mut grants, 1)?;
+    let original = grants;
+    let old_network = network;
+    let fresh = NetworkEvidence {
+        expires_ms: 200,
+        ..evidence
+    };
+    owner.renew_client_set(&mut network, &mut grants, fresh, 190, 20)?;
+    assert_eq!(network.evidence(), fresh);
+    assert_ne!(network, old_network);
+    for (old, new) in original.into_iter().zip(grants) {
+        let old = old.ok_or(Error::Stale)?;
+        let new = new.ok_or(Error::Stale)?;
+        assert_eq!(new.ticket, old.ticket);
+        assert_eq!(new.context, old.context);
+        assert_eq!(new.request.operation, Operation::Client(network));
+        assert_eq!(new.admission.conducted_mbm, old.admission.conducted_mbm);
+        assert_eq!(new.admission.expires_ms, 150);
+        assert_eq!(owner.validate(new.ticket, true, 100)?, &new);
+    }
+    assert_eq!(owner.withdraw_network(old_network, 100), Err(Error::Stale));
+    assert_eq!(
+        owner.revoke_client_set(old_network, &original, 100),
+        Err(Error::Stale)
+    );
+    owner.revoke_client_set(network, &grants, 101)?;
+    for grant in grants.iter().flatten() {
+        assert_eq!(owner.validate(grant.ticket, true, 101), Err(Error::Stale));
+    }
+    owner.release_client_set_after_drain(network, &mut grants, 101)?;
+    assert_eq!(grants, [None; 2]);
+    assert!(owner.drained());
+    Ok(())
+}
+
+#[test]
+fn client_renewal_is_atomic_and_cannot_resurrect_a_partially_expired_set() -> Result<(), Error> {
+    use wireless_cfg80211::regulatory::ClientWaveform;
+    let channels = [entry(ch(Band::Ghz5, 36))];
+    let rules = [rule(5_150_000, 5_250_000, 80_000)];
+    let mut authority = authority(
+        policy(&channels, &rules),
+        [DfsSlot::empty(); 1],
+        [GrantSlot::empty(); 2],
+        [NetworkSlot::empty(); 1],
+    )?;
+    let mut owner = authority.owner();
+    let channel = def(Band::Ghz5, 36)?;
+    let evidence = NetworkEvidence {
+        bssid: [2, 0, 0, 0, 0, 1],
+        channel,
+        class: PowerClass::Legacy,
+        limits: Limits::default(),
+        expires_ms: 100,
+    };
+    let ofdm = ClientWaveform {
+        channel,
+        phy: Phy::Ofdm,
+        power: POWER,
+        expires_ms: 30,
+    };
+    let he = ClientWaveform {
+        phy: Phy::He,
+        expires_ms: 80,
+        ..ofdm
+    };
+    let mut grants = [None; 2];
+    let mut network = owner.reserve_client_set(evidence, &[ofdm, he], &mut grants, 1)?;
+    let original = grants;
+    let old_network = network;
+    let fresh = NetworkEvidence {
+        expires_ms: 200,
+        ..evidence
+    };
+    let mut partial = [grants[0]];
+    assert_eq!(
+        owner.renew_client_set(&mut network, &mut partial, fresh, 150, 2),
+        Err(Error::Busy)
+    );
+    assert_eq!(partial, [original[0]]);
+    let mut duplicate = [grants[0], grants[0]];
+    assert_eq!(
+        owner.renew_client_set(&mut network, &mut duplicate, fresh, 150, 2),
+        Err(Error::Stale)
+    );
+    assert_eq!(duplicate, [original[0], original[0]]);
+    let changed = NetworkEvidence {
+        limits: Limits {
+            conducted_mbm: Some(1000),
+            ..fresh.limits
+        },
+        ..fresh
+    };
+    assert_eq!(
+        owner.renew_client_set(&mut network, &mut grants, changed, 150, 3),
+        Err(Error::Evidence)
+    );
+    // First waveform could renew, second cannot. No partial update.
+    assert_eq!(
+        owner.renew_client_set(&mut network, &mut grants, fresh, 50, 4),
+        Err(Error::Evidence)
+    );
+    assert_eq!(network, old_network);
+    assert_eq!(grants, original);
+    for grant in original.iter().flatten() {
+        assert_eq!(owner.validate(grant.ticket, true, 4)?, grant);
+    }
+    assert_eq!(
+        owner.renew_client_set(&mut network, &mut grants, fresh, 150, 31),
+        Err(Error::Stale)
+    );
+    assert_eq!(network, old_network);
+    assert_eq!(grants, original);
+    assert_eq!(
+        owner.validate(original[0].ok_or(Error::Stale)?.ticket, true, 31),
+        Err(Error::Stale)
+    );
+    let second = original[1].ok_or(Error::Stale)?;
+    assert_eq!(owner.validate(second.ticket, true, 31)?, &second);
+    owner.revoke_client_set(network, &grants, 31)?;
+    owner.release_client_set_after_drain(network, &mut grants, 31)?;
+    assert!(owner.drained());
+    Ok(())
+}

@@ -625,6 +625,97 @@ impl<P: PolicyProvider> Owner<'_, P> {
         Ok(())
     }
 
+    /// Renew the complete original live client waveform set from fresh,
+    /// independently qualified evidence of the same network. Only expiry
+    /// may change; a changed channel, class, advertised limit or resolved
+    /// hardware constraint requires a new admission transaction.
+    ///
+    /// The caller serializes replacement of all copied proof projections
+    /// with hardware publication. No new producer, tuning context or
+    /// network lifetime is allocated. All old snapshots become stale as
+    /// one transaction; the returned network and grants are the current
+    /// receipt. Failure preserves the original network and producer set.
+    ///
+    /// # Errors
+    /// Incomplete, stale, expired or revoked set, changed network or
+    /// waveform constraints, shortened deadline, DFS or policy denial.
+    #[inline(never)]
+    pub fn renew_client_set(
+        &mut self,
+        network: &mut NetworkGrant,
+        grants: &mut [Option<Grant>],
+        evidence: NetworkEvidence,
+        expires_ms: u64,
+        now: u64,
+    ) -> Result<(), Error> {
+        self.advance(now)?;
+        self.check_client_set(*network, grants)?;
+        if !self
+            .networks
+            .get(network.identity.index)
+            .is_some_and(|slot| slot.0 == Some(*network))
+            || network.evidence.expires_ms <= now
+        {
+            return Err(Error::Stale);
+        }
+        if evidence
+            != (NetworkEvidence {
+                expires_ms: evidence.expires_ms,
+                ..network.evidence
+            })
+            || evidence.expires_ms <= network.evidence.expires_ms
+        {
+            return Err(Error::Evidence);
+        }
+        let replacement = NetworkGrant {
+            evidence,
+            ..*network
+        };
+        let policy = self.state.policy.policy();
+        let expiry = policy.expires_ms.min(evidence.expires_ms).min(expires_ms);
+        for grant in grants.iter().flatten() {
+            let record = self.record(grant.ticket)?;
+            if record.grant != *grant || !self.admissible(record, now) {
+                return Err(Error::Stale);
+            }
+            if expires_ms < grant.request.expires_ms || expiry < grant.admission.expires_ms {
+                return Err(Error::Evidence);
+            }
+            let evaluation = Request {
+                operation: Operation::Client(replacement),
+                expires_ms,
+                ..grant.request
+            }
+            .into();
+            let resolved = policy.resolve(evaluation, now)?;
+            self.check_dfs(evaluation, resolved)?;
+            if resolved.admission
+                != (Admission {
+                    expires_ms: expiry,
+                    ..grant.admission
+                })
+                || resolved.dfs_mask != record.dfs_mask
+            {
+                return Err(Error::Evidence);
+            }
+        }
+
+        // Every slot and its exact original receipt was validated under
+        // this exclusive owner. No policy lookup or allocation is needed
+        // during commit. The entire set changes before the lock is released.
+        for grant in grants.iter_mut().flatten() {
+            grant.request.operation = Operation::Client(replacement);
+            grant.request.expires_ms = expires_ms;
+            grant.admission.expires_ms = expiry;
+            if let Some(record) = self.grants[grant.ticket.index].0.as_mut() {
+                record.grant = *grant;
+            }
+        }
+        self.networks[network.identity.index].0 = Some(replacement);
+        *network = replacement;
+        Ok(())
+    }
+
     /// Withdraw this exact client set atomically, retaining its original
     /// producer reservations until physical drain. A replaced network
     /// slot is left intact. Repeated revocation of the same retained
