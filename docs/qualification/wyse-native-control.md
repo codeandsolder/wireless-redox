@@ -1262,3 +1262,41 @@ through 0eb2a796 preserve original assertions and pass strict three-crate
 all-target/all-feature Clippy. Exact kernel production code remains abf9dcef.
 Build and regression receipts: qualification-20261205-genl/
 mt7925-control-360-20261208/administrative-retirement-20261210.
+
+### Terminal management and concurrent receive-prefix ownership
+
+Commits d0a78e0c/b93f51cb/8e3e9622 retain the actual original drain
+identity, primary management link, frame subtype/reason, CPU packet and
+key epoch in the existing native management TX slot. Ordinary data queues
+close before terminal TX; management/RF remain until physical completion.
+The original wait is armed under Core before Port capacity is checked;
+actual completion wakes it. The terminal result does not release the WCID
+or acknowledge MLME Drained. No new terminal TX on Recover or replay.
+Explicit local reason is preserved; internal failure/roam without an
+explicit reason uses deauthentication reason 3. PMF selects a unique stable
+hardware pairwise epoch, permitting clear only when no PTK has ever been
+installed; removed, unstable or ambiguous keys cannot downgrade PMF.
+The exposed drain currently contains after terminal join and RF revocation:
+actual firmware removal and producer exclusion still require integration.
+
+Commit d8de31be introduces independent finite receive-prefix ownership
+(2 preallocated slots per ring/mailbox). The original scan still joins
+only the qualified MCU stream; the station entry point requires genuine
+external producer exclusion, then joins both physical receive prefixes and
+the mailbox under the command lock. Unrelated later traffic cannot extend
+the snapshot. Exact tickets prevent another drain clearing a retained
+owner. No claim that ACK, HIF idle, PLE empty or host TX completion alone
+proves station exclusion. Station entry is not yet invoked by a qualified
+physical fence provider.
+
+Focused regression: 53 passed, 0 failed (4 inbox, 13 management RX/TX,
+19 ring, 9 RX, 5 scan retirement, 3 station retirement). Targeted strict
+library and changed-test Clippy passed. Full all-target MT7925 lint attempt
+hit managed native result publication failure in unrelated ftm test.
+Previous administrative reply suite rerun passed all 7. Exact d8de31be
+production Kbuild/modpost linked; stack audit detected 2136 B execute_work.
+0962a3e2 isolates terminal transport acquisition for the 2048 B budget;
+corrected production/diagnostic audits pending. No new hardware run or
+positive RF authority in this interval. Both repositories had no open PRs
+at inspection. Evidence: qualification-20261205-genl/
+mt7925-control-360-20261208/terminal-management-and-prefix-20261210.
