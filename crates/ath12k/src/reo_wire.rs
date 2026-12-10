@@ -51,6 +51,10 @@ pub enum Command {
     /// DMA owners. A successful status is not a cache-block, idle, or
     /// interconnect isolation witness.
     FlushEntireCache,
+    /// Explicitly unblock the whole cache after a whole-cache flush.
+    /// The original cache owner must be retained until matching success
+    /// and physical block-bit readback; per-resource unblocks are different.
+    UnblockEntireCache,
 }
 
 impl Command {
@@ -61,6 +65,7 @@ impl Command {
             Self::QueueStats { .. } => Kind::QueueStats,
             Self::Queue(operation) => operation.kind(),
             Self::FlushEntireCache => Kind::FlushCache,
+            Self::UnblockEntireCache => Kind::UnblockEntireCache,
         }
     }
 
@@ -80,6 +85,12 @@ impl Command {
                     return Err(Error::StatusRequired);
                 }
                 (283, None, 1 << 14, 0, 0)
+            }
+            Self::UnblockEntireCache => {
+                if !header.status_required {
+                    return Err(Error::StatusRequired);
+                }
+                (284, None, 0, 0, 0)
             }
             Self::Queue(operation) => {
                 if !header.status_required {
@@ -130,6 +141,9 @@ impl Command {
         entry[..8].copy_from_slice(&u64::from((tag << 1) | (40 << 10)).to_le_bytes());
         entry[8..12].copy_from_slice(&header.encode());
         entry[12..16].copy_from_slice(&address_bytes[..4]);
+        if self == Self::UnblockEntireCache {
+            entry[12] = 1; // unblock_type = entire cache
+        }
         entry[16..20].copy_from_slice(&(u32::from(address_bytes[4]) | flags).to_le_bytes());
         entry[20..24].copy_from_slice(&info1.to_le_bytes());
         entry[24..28].copy_from_slice(&info2.to_le_bytes());
@@ -153,7 +167,7 @@ pub fn decode_status(entry: &[u8]) -> Result<Status, Error> {
     // Validate the complete known layout, even though retirement only
     // consumes the uniform header and flush error bits.
     match tag {
-        285 | 287 | 172 => {}
+        285 | 287 | 172 | 288 => {}
         _ => return Err(Error::Status(reo::Error::InvalidStatusTag(tag))),
     }
     if payload.len() != STATUS_BYTES - 8 {

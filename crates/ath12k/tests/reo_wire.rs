@@ -31,7 +31,12 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
         (
             Command::FlushEntireCache,
             true,
-            [(283 << 1) | (40 << 10), 0, 0x10001, 0, 0x4000, 0, 0],
+            [0xa236, 0, 0x10001, 0, 0x4000, 0, 0],
+        ),
+        (
+            Command::UnblockEntireCache,
+            true,
+            [0xa238, 0, 0x10001, 1, 0, 0, 0],
         ),
         (
             Command::QueueStats {
@@ -104,6 +109,10 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
         Err(Error::StatusRequired)
     );
     assert_eq!(Command::FlushEntireCache.kind(), Kind::FlushCache);
+    assert_eq!(
+        Command::UnblockEntireCache.encode(header(1, false)?),
+        Err(Error::StatusRequired)
+    );
     for address in [0, 127, (1 << 40), u64::MAX] {
         assert_eq!(
             Command::QueueStats {
@@ -129,8 +138,22 @@ fn make_status(number: u16, kind: Kind, raw: u32, flush: u32) -> [u8; reo_wire::
 
 #[test]
 fn status_tlv_geometry_and_error_indicators() -> Result<(), Error> {
-    for kind in [Kind::QueueStats, Kind::FlushCache, Kind::UpdateQueue] {
-        let mut bytes = make_status(1, kind, 0, 0);
+    for kind in [
+        Kind::QueueStats,
+        Kind::FlushCache,
+        Kind::UpdateQueue,
+        Kind::UnblockEntireCache,
+    ] {
+        let mut bytes = make_status(
+            1,
+            kind,
+            0,
+            if kind == Kind::UnblockEntireCache {
+                2
+            } else {
+                0
+            },
+        );
         let status = reo_wire::decode_status(&bytes)?;
         assert_eq!(status.kind(), kind);
         assert_eq!(status.outcome(), Outcome::Success);
@@ -147,6 +170,10 @@ fn status_tlv_geometry_and_error_indicators() -> Result<(), Error> {
     }
     let bytes = make_status(7, Kind::FlushCache, 0, 1 << 16);
     assert_eq!(reo_wire::decode_status(&bytes)?.outcome(), Outcome::Failed);
+    for info in [0, 1, 3] {
+        let bytes = make_status(7, Kind::UnblockEntireCache, 0, info);
+        assert_eq!(reo_wire::decode_status(&bytes)?.outcome(), Outcome::Failed);
+    }
     Ok(())
 }
 
