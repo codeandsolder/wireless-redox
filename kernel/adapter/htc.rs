@@ -14,6 +14,7 @@ use core::{
 use kernel::{
     prelude::*,
     sync::{Arc, lock::Lock},
+    workqueue::{DelayedWork, WorkItem},
 };
 use wireless_ath12k::{
     ce_owner::{self, CpuReceived, HtcSend, Identity},
@@ -40,9 +41,11 @@ mod deferred;
 
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a
-/// callback. Callbacks must not acquire the HIF owner, WLFW group mutex,
-/// RTNL, wiphy or monitor endpoint locks; enqueue work to progress startup
-/// or recovery. Fault notification may occur
+/// callback. Ordered ingress delivery and management retirement run in
+/// process context outside HIF and may join shared upper-layer receipts.
+/// They must not acquire HIF, WLFW group, RTNL, wiphy or monitor endpoint
+/// locks or wait for another event on the same queue; enqueue work for
+/// those operations. Fault notification may occur
 /// in hard IRQ context and must be
 /// nonblocking, including if publication still holds the transport lock.
 pub(crate) trait Protocol: Send + Sync + 'static {
@@ -54,7 +57,7 @@ pub(crate) trait Protocol: Send + Sync + 'static {
     /// It must not acquire HIF, WLFW group, RTNL, wiphy or monitor locks,
     /// including in any callback or synchronous shutdown method.
     fn datapath_sink(&self, boot: BootIdentity) -> Result<Self::Sink>;
-    /// Dispatch original ingress synchronously. For Radar the transport
+    /// Dispatch original ingress on the ordered process worker. For Radar the transport
     /// has already gated new RF publication. Retain the exact receipt and
     /// enqueue the original RF owner's exclusion, producer-stop and journal
     /// work. Complete the receipt only after those operations succeed.
@@ -176,9 +179,23 @@ struct Shared<P: Protocol> {
     #[pin]
     delivery: Lock<deferred::Queue, IrqSave>,
     #[pin]
+    delivery_work: DelayedWork<Self>,
+    #[pin]
     wake: Lock<Option<Arc<dyn super::wlfw_group::Kick>>, IrqSave>,
     #[pin]
     monitor_wake: Lock<MonitorWake, IrqSave>,
+}
+
+kernel::impl_has_delayed_work! {
+    impl{P: Protocol} HasDelayedWork<Shared<P>> for Shared<P> { self.delivery_work }
+}
+
+impl<P: Protocol> WorkItem for Shared<P> {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        Controller { shared: this }.drain_delivery();
+    }
 }
 
 /// One shared ingress controller per physical device boot. Clones refer
@@ -231,6 +248,7 @@ impl<P: Protocol> Controller<P> {
                     kernel::c_str!("ath12k-htc-monitor-wake"), kernel::static_lock_class!()),
                 management <- Lock::new(management, kernel::c_str!("wireless-redox-mgmt-tx"), kernel::static_lock_class!()),
                 delivery <- Lock::new(delivery, kernel::c_str!("wireless-redox-htc-delivery"), kernel::static_lock_class!()),
+                delivery_work <- kernel::new_delayed_work!("ath12k-htc-delivery"),
                 ingress <- Lock::new(
                     ingress,
                     kernel::c_str!("wireless-redox-htc-ingress"),

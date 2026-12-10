@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Retain validated HTC events in their original ingress order. Exactly one
-//! admitted CE callback drains outside all peer, transport and delivery
-//! locks. A second callback can enqueue and return without overtaking it.
+//! process worker drains outside all peer, transport and delivery locks.
+//! CE callbacks never execute upper protocol callbacks inline.
 
 use super::{Controller, Event, Fault, Protocol, htc_ingress, management, streaming::CpuPacket};
-use kernel::prelude::*;
+use kernel::{prelude::*, sync::Arc, workqueue};
 use wireless_ath12k::{ce_owner::CpuReceived, ce_profile, mgmt_tx, peer, vdev};
 use wireless_ieee80211::fifo::Serial;
 
@@ -128,7 +128,13 @@ impl<P: Protocol> Controller<P> {
             self.report_fault(Fault::DeliveryOverflow);
         }
         match start {
-            Ok(true) => self.drain_delivery(),
+            Ok(true) => {
+                // The queue transferred the unique drain obligation. Linux
+                // serializes invocations of this same work item, including
+                // a new enqueue after the previous invocation saw empty.
+                let _ = workqueue::system()
+                    .enqueue_delayed::<Arc<super::Shared<P>>, 0>(self.shared.clone(), 0);
+            }
             Ok(false) => (),
             Err(packet) => drop(packet),
         }
@@ -136,7 +142,7 @@ impl<P: Protocol> Controller<P> {
     }
 
     #[inline(never)]
-    fn drain_delivery(&self) {
+    pub(super) fn drain_delivery(&self) {
         loop {
             let next = self.shared.delivery.lock().take_next();
             let Some(delivery) = next else {
@@ -191,7 +197,9 @@ impl<P: Protocol> Controller<P> {
 
     /// Called only after original CE handlers have joined. The queue
     /// cannot carry a callback or terminal owner across that barrier.
+    /// No HIF/upper lock may be held while joining the process worker.
     pub(crate) fn join_delivery(&self) -> Result {
+        super::super::irq_lock::flush(&self.shared.delivery_work);
         if self.shared.delivery.lock().joined() {
             Ok(())
         } else {
