@@ -57,3 +57,57 @@ a69847e7 and actual ARM64 portable stack gate passed. No trigger enabled.
 Evidence: coordinator-20261205/admissions/wave7-ulofdma-20261210-1855.
 Composition handoffs #355 issuecomment-7595510162 and 7595968901.
 Physical #252 qualification remains #311-gated.
+
+## Typed HTC/CE publication and original ingress ownership (2026-12-10)
+
+#405 independently published at e16236cf; current implementation recovered
+the expired worker's 38c9fd3b, ab1b5830 and 2bb68b12, reconciled with
+published calibration/main in e78cb281, and retained its two uncommitted
+ingress/test changes at b12e8c26. Exact original patch and prior logs
+are preserved in the admission receipt. The expired checkout and its
+regenerable artifacts were removed after checkpoint verification.
+
+The boot-owned Transport retains one manual UL trigger slot. It validates
+the original acknowledged AP, primary WMI service, RF channel geometry,
+service advertisement, regulatory program and VDEV revision. A dedicated
+CE submission revalidates the original request and peer TX revisions
+under the shared peer/transport serialization at the actual doorbell.
+Generic WMI prepare and generic CE/published paths reject these commands.
+Mapping failure or descriptor write failure retains or cancels the exact
+reservation; CE completion returns DMA ownership, not firmware ingress
+ownership. The clock callback samples host monotonic nanoseconds only
+at successful descriptor publication. Synchronized CE ingress correlates
+feedback and RX independently before delivery with original VIF and
+generation; stale reports cannot acquire a new generation.
+
+At c4f52866, a rejected optional UL OFDMA report retains the original
+HTC TX pipe to service returned credits. Regulatory or VDEV admission
+revocation stops published observations and retains Drain until a true
+producer/ingress fence; unpublished mapped commands can still cancel.
+Reassociation detected during original ingress also transitions to
+Drain. New scan and monitor capture cannot replace a live trigger owner.
+Ordinary firmware scheduling is unchanged; no experimental caller has
+been enabled.
+
+144 hosted regressions (108 CE/owner, 15 firmware boot, 11 transport,
+10 trigger) and strict targeted all-feature Clippy passed. Actual ARM64
+Kbuild for both portable and adapter objects passed; 790 portable frames,
+max1952 B (2048 B PASS), 1229 adapter frames, max2208 B (only pre-existing
+rx_skb::admit_packets). Transport prepare 1168 B, validate 1104 B,
+observe 1552 B; ingress correlation 576 B; CE submission 832 B.
+Verified receipts and original expired-worker patch:
+coordinator-20261205/admissions/wave7-ulofdma-20261210-2049.
+Read-only merge-tree with composition 1ff07780 shows overlap conflicts
+in ul_ofdma.rs, tests/ce_owner.rs and kernel/adapter/htc.rs; retain
+typed publication, revocation and original ingress dispatch while
+preserving composition recovery/calibration changes. Current main
+b13ad4cf merges without conflicts.
+
+The implementation gate is independent of physical #425. An actual
+upper experimental scheduler must retain current RF/queue/BA/TWT and
+peer authorization through submission, and establish genuine producer
+exclusion and ordered ingress join before retirement; do not activate
+manual triggers from ordinary firmware scheduling or treat a receipt
+as a hardware fence. #425 retains the physical acceptance criteria
+and depends on #311 and this implementation. No physical transmission
+or hardware mode enable in this interval.
