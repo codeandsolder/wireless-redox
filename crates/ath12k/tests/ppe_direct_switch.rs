@@ -715,10 +715,10 @@ impl Backend for Fake {
     fn publish_refill(&mut self, count: usize) -> Result<(), Fault> {
         self.act(Step::Publish(count), Fault::Publish)
     }
-    fn start(&mut self, _: &mut (), tcl_head: u32, reo_tail: u32) -> Result<(), Fault> {
+    fn start(&mut self, (): &mut (), tcl_head: u32, reo_tail: u32) -> Result<(), Fault> {
         self.act(Step::Start(tcl_head, reo_tail), Fault::Start)
     }
-    fn allocate_port(&mut self, _: &mut (), vif: VifTarget) -> Result<Option<u8>, Fault> {
+    fn allocate_port(&mut self, (): &mut (), vif: VifTarget) -> Result<Option<u8>, Fault> {
         self.act(Step::Allocate(vif), Fault::Allocate)?;
         let mut trace = self.trace.borrow_mut();
         if trace.shortage {
@@ -728,23 +728,23 @@ impl Backend for Fake {
         trace.next = next.wrapping_add(1);
         Ok(Some(next))
     }
-    fn install_port(&mut self, _: &mut (), port: Port, word: u32) -> Result<(), Fault> {
+    fn install_port(&mut self, (): &mut (), port: Port, word: u32) -> Result<(), Fault> {
         self.act(Step::Install(port, word), Fault::Install)
     }
-    fn disable_port(&mut self, _: &mut (), port: Port) -> Result<(), Fault> {
+    fn disable_port(&mut self, (): &mut (), port: Port) -> Result<(), Fault> {
         self.act(Step::Disable(port), Fault::Disable)
     }
-    fn port_drained(&mut self, _: &mut (), port: Port) -> Result<bool, Fault> {
+    fn port_drained(&mut self, (): &mut (), port: Port) -> Result<bool, Fault> {
         self.act(Step::Drain(port), Fault::Drain)?;
         Ok(self.trace.borrow().drained)
     }
-    fn release_port(&mut self, _: &mut (), port: Port) -> Result<(), Fault> {
+    fn release_port(&mut self, (): &mut (), port: Port) -> Result<(), Fault> {
         self.act(Step::Release(port), Fault::Release)
     }
-    fn exchange(&mut self, _: &mut ()) -> Result<(), Fault> {
+    fn exchange(&mut self, (): &mut ()) -> Result<(), Fault> {
         self.act(Step::Exchange, Fault::Exchange)
     }
-    fn next_tx_record(&mut self, _: &mut ()) -> Result<TxRecord, Fault> {
+    fn next_tx_record(&mut self, (): &mut ()) -> Result<TxRecord, Fault> {
         self.act(Step::Poll, Fault::Poll)?;
         let mut trace = self.trace.borrow_mut();
         if trace.nonterminals != 0 {
@@ -760,14 +760,14 @@ impl Backend for Fake {
         self.act(Step::Poll, Fault::Poll)?;
         Ok(self.trace.borrow_mut().rx_completions.pop_front())
     }
-    fn stop(&mut self, _: &mut ()) -> Result<(), Fault> {
+    fn stop(&mut self, (): &mut ()) -> Result<(), Fault> {
         self.act(Step::Stop, Fault::Stop)
     }
-    fn fenced(&mut self, _: &mut ()) -> Result<bool, Fault> {
+    fn fenced(&mut self, (): &mut ()) -> Result<bool, Fault> {
         self.act(Step::Fence, Fault::Fence)?;
         Ok(self.trace.borrow().fenced)
     }
-    fn release_all(&mut self, _: &mut ()) -> Result<(), Fault> {
+    fn release_all(&mut self, (): &mut ()) -> Result<(), Fault> {
         assert!(self.trace.borrow().fenced);
         self.act(Step::ReleaseAll, Fault::ReleaseAll)
     }
@@ -2278,7 +2278,7 @@ fn allocated_refill_error_preserves_private_scratch_and_published_owners() -> Re
     );
     assert!(scratch[0].is_some() && scratch[1].is_none());
     assert_eq!(owner.tx_free(), capacity);
-    assert!(staged(&trace).is_empty());
+    assert_eq!(staged(&trace), [] as [RefillEntry; 0]);
     assert_eq!(owner.phase(), Phase::Faulted);
     check(owner.stop(&mut ()))?;
     trace.borrow_mut().fenced = true;

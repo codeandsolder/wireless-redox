@@ -658,3 +658,47 @@ Final ARM64 adapter object rebuild after provider-token integration
 passed against the same production Linux 6.18.64 toolchain and private
 DMA declaration overlay. This checks compilation, not a fully activated
 backend. Temporary object trees and provider fixture outputs removed.
+
+## Concrete process-context PPE runtime and retained HIF handback
+
+OpenWrt PR #68 merged at 37a79458ab9572e1f187f05b070db2f20b04d313.
+The original provider, not a second Linux DMA owner, supplies all node
+and external VP reservations. Wireless implementation 9559f31d connects
+it to the portable Owner through NodeBackend. Each live service pass
+borrows the original powered Mapping and exact NodeIdentity route
+controller; neither a dynamic selector nor an independent MMIO mapping
+is retained. Reset service is a separate irreversible path requiring
+physical invalidation of the old WLAN boot and Quiesced evidence. It
+never accesses the old WLAN MMIO and still requires independent EDMA
+stop and route/fabric/callback fencing.
+
+The runtime first allocates its private bookkeeping, checks exact
+shared directory identity, original TX binding and group inventory,
+and only then transfers the existing lease and pool. It registers
+inactive rings and populates the entire usable RXFILL ring in bounded
+prefixes before start. Refill allocates after obtaining ring space,
+tracks clean shortage independently of errors, and publishes only the
+allocated prefix. Ambiguous publication retains original packet
+owners. A process-context pass holds the original group admission
+through shared cursor exchange, both terminal streams, packet cleanup,
+RX debt and refill. Every WBM record, including nonterminal records,
+uses one unit of the TX record budget; it cannot conceal unbounded work.
+An idle poll is not permission to stop servicing a poll-only node.
+
+The HIF retains a Node before any fallible PPE preparation, including
+partial WLAN ring allocation or provider preparation. Whole-group
+retirement requires every issued node's permanent fence receipt;
+never-registered nodes seal their original empty TX pool. The node
+retains that receipt on failed group acceptance. After shared RX drain,
+the exact original lease and pool are returned together; failed return
+retains the pair for retry. Ordinary radio resource release refuses an
+outstanding PPE node. No new lock or packet registry is introduced.
+
+Integration boundary: #355 must supply the actual HIF callsites and
+periodic process-context scheduling, a physically qualified node/radio
+configuration and route controller. #354 must supply real bilateral
+fabric/producer and callback exclusion. RouteControl intentionally has
+no implementation that substitutes local halt or firmware enqueue
+for a physical fence. External queue/VSI/bridge admission and peer AST
+qualification remain required, as does physical baseline #311. No
+hardware activation or advertised capability follows from this work.
