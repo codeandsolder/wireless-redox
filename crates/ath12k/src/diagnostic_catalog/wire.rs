@@ -217,6 +217,7 @@ impl StockStream {
     }
 
     /// Receive the original service event and its returned CPU packet.
+    ///
     /// The caller constructs this owner using the independently established
     /// PDEV and its negotiated WMI service, not a diagnostic VDEV index.
     /// Other traffic is ignored without parsing its payload as diagnostics.
