@@ -1865,3 +1865,98 @@ Evidence and hashes:
 Validation: 62 focused tests (28 base, 14 engine, 20 transaction), strict affected Clippy, formatting and diff checks passed; refactored capture replay test rerun 14/14.
 
 Final early-feedback revision exact-kernel link, modpost, BTF, vermagic and 2048-byte stack gate passed; maxima 1432/872/1688 B. Module SHA256 61bcb7dba8433fe7788c849f6749cbd543a00d2b333935be5f4abae3389f7cce. The actual physical captures use preceding e91c7453; early-feedback owner is qualified by captured-input tests, not yet exercised in production.
+
+
+### Stock MCU bracketed workspace control and retirement misordering
+
+Stock diagnostic module deeec68aaf41ad84c716bc303bf5adf525b05d58b867774ce5f30818d1479e12
+built against the exact running 7.4.0-rc1-2-cachyos-rc kernel;
+link/modpost/BTF and stack maxima 1432/872/1688 B passed.
+Added a separate read-only stock-conditions blob, leaving the
+124-word native trace ABI unchanged. Each record reads the
+workspace selector, two timestamp lanes, alternate source and
+retained +0x174/+0x175 condition bytes on both sides of the
+normal snapshot. MCU route remains unchanged (DMA0 d803 in
+state 6); no host estimator or latch ACK. Reject changing
+brackets, non-repeated records, old pair, ambiguous RX vector
+or wrong subsequent peer/token. Do not equate ready with fresh.
+
+Two leased stock runs: haLTsx ch6 31 requested/10 ms, 12
+actions; qTjqJA ch11 31 requested/25.5 ms, six actions.
+Stock handled three coherent physical latches in each,
+all six had PHY word6 bits24/25 clear through their held
+lifetime and retained workspace bit25 copies clear. Five
+stable pairs with original peer feedback and independently
+reconstructible second lane:
+
+| Capture | Dialog | Selector | Frame to observed stable pair ms | Nominal residual ps |
+|---|---:|---:|---:|---:|
+| haLTsx | 15 | 98 | 38.729671 | 1799072 |
+| haLTsx | 19 | 117 | 38.385910 | 1798934 |
+| qTjqJA | 11 | 239 | 40.972051 | 1756194 |
+| qTjqJA | 13 | 40 | 39.887288 | 1758719 |
+| qTjqJA | 15 | 95 | 49.929463 | 1755403 |
+
+All peer-valid flags clear and responder success count unchanged.
+These are workspace results, not committed calibrated ranges.
+Frame-to-observed-ready includes sampling latency, not exact
+firmware runtime. Compare native ldXzAI frame-to-retirement
+3.158..4.130 ms (mean 3.516), TudPMh 3.219..5.216 ms (mean
+3.811). At 10 ms spacing stock saw 12 actions but held only
+three latches; native retired all 12 delivered TMRs in its
+independent test. Do not claim identical paired RF measurements.
+
+haLTsx rows 29..46 demonstrate a stable ready bit and unchanged
+brackets for the NEW selector98/coarse7594089 while lanes remain
+first17755480/second17203384 from selector82/coarse689236.
+Second lane cannot be reconstructed from current coarse/fine/
+fraction, even allowing both signs. Row49 instead has fresh lanes
+190283805/189827675 and reconstructs. Stock can finish AFTER the
+following feedback frame, so it must not be required to publish
+before that frame. Filter stale ready pairs by independent original
+input identity/arithmetic, not just repeated equality. Actual 5207 B
+stock fixture now contains three earlier pairs, five new positive
+pairs and this real mixed-generation negative case. No flagged
+stock observation yet, so the five native flagged residuals remain
+a correlation, not an MCU/native divergence or calibration fix.
+Single-bit exhaustive comparison across all 47 native feedback
+pairs found only word6 bits24/25 (and its duplicate ancillary
+register) perfectly separating the five large outliers; no base
+RXD or TMR bit independently separates them.
+
+ReportTransaction::retire now takes a mutable borrow and consumes
+only a completed receipt. Early retirement returns Incomplete
+without losing the active engine, which remains advanceable or
+cancellable. Completed receipt and residual are removed BEFORE
+physical ACK, so an uncertain ACK remains non-retryable, and a
+second retire cannot touch hardware. An extra advance after
+completion returns Terminated without discarding the receipt.
+The lab Rust adapter retains its consuming FFI boundary and
+calls the new mutable method. Regression actually starts a
+pending transaction, attempts premature retirement, cancels and
+checks physical cleanup; also tests extra advance and repeated
+retirement for successful, failed and changed-owner ACK cases.
+
+63 focused tests (28 base, 15 engine, 20 transaction), strict
+affected Clippy, formatting and diff checks passed using managed
+sccache/pinned nightly. Hardware leases released and connections
+restored after both stock controls. No host PHY modifications in
+these controls beyond restored read-only MMIO remap selection.
+
+Evidence:
+- haLTsx/snapshots.bin: 3f24d432d43c222ecfb2dc92bfed00b64f798e8e481f34da9c24711fead10649
+- haLTsx/stock-conditions.bin: 13ccc2286d297afc1dbc28cc50caa8738a548b52d1d02d56c39d2c6278d6bf38
+- haLTsx/host-rxd.bin: 710316124b763f42cf852b6a8aa37f8b667a24e96dd8c95b381ec6889b908cfd
+- haLTsx/stock-condition-summary.json: 903ae58efba23ecb20c43fc8ab93ec5b383302701f91dd6604cde8e9f2a7d19c
+- haLTsx/module-sha256.txt: 779fc5f1c63ce2bde06dadf1502a3bd8e89ea7ddaa41444c8234d8bd1f18da62
+- qTjqJA/snapshots.bin: b91f8a7beeb77f84399740fadce451a24ba0f69414029c1623be59ebf91570e3
+- qTjqJA/stock-conditions.bin: 02ab4f3be44815713a3ce2dfee6f3de4e4e565e4c9238f5b47f969f8123d58b0
+- qTjqJA/host-rxd.bin: e97dd22d7003963abf2ef564408090e6b07480637cca1876c7d98df9d8667ed6
+- qTjqJA/stock-condition-summary.json: bc6a94910f97faa330ce087fd862c45f04353ab8f923dbc180393b543e567b2f
+- qTjqJA/module-sha256.txt: 779fc5f1c63ce2bde06dadf1502a3bd8e89ea7ddaa41444c8234d8bd1f18da62
+- timing-handoff/fine-correction/qualify-stock-condition.py: e74189fc47a20f9e5def81600ff86c615c1114982485fb6df12f9889f4021dbb
+- timing-handoff/engine-ownership/native-module/capture.c: 4827d65a50738bc8fd949d22bc82351ff969d5a3af47f6a47f3778ab89942f28
+- timing-handoff/engine-ownership/native-module/native.rs: 4f75c651730de5d5a19d8a26033a93e9a115dcaafc843d64f06e5d59febced28
+- hostapd-preparation/run-stock-condition.sh: ae9c7245b3f7710c94192d35957cdf2aaecb8dbff70346e2ad1b2d9317d0013b
+- hostapd-preparation/test-leased-engine-stock-control.sh: 176c831765a423eda8aac9c3f323f815c1ef3a3c11bffb02d1813ebbb66adf6a
+- Expanded stock fixture: 51cf3f2d36f0a84452ba5b7dd1a2dc9dae9d3fc3bda0f231da4b56a2502aeee6

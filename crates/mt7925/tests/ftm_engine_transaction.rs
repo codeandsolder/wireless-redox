@@ -829,7 +829,17 @@ fn report_retirement_gates_history_and_coefficient_residency() -> Result<(), Str
         if replace_owner {
             device.report = NonZeroU64::new(2).ok_or("report")?;
         }
+        // A redundant advance after completion must not erase the receipt.
+        assert!(matches!(
+            tx.advance(&mut device, NonZeroU32::MIN),
+            Err(EngineFailure::Rejected(EngineFault::Terminated))
+        ));
         let result = tx.retire(&mut device);
+        assert!(matches!(
+            tx.retire(&mut device),
+            Err(RetirementError::Incomplete)
+        ));
+        assert_eq!(tx.into_history().residual(), None);
         match (ack, replace_owner) {
             (Ack::Clears, false) => {
                 let (_, history) = result.map_err(|e| format!("{e:?}"))?.into_parts();
@@ -858,13 +868,27 @@ fn report_retirement_gates_history_and_coefficient_residency() -> Result<(), Str
 
     let mut device = Device::new();
     let owner = device.verify_owner().map_err(|e| format!("{e:?}"))?;
-    let tx = ReportTransaction::new(owner, input, EngineHistory::from_residual(EPOCH, 0), 20_000)
-        .map_err(|_| "report transaction")?;
+    let mut tx =
+        ReportTransaction::new(owner, input, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .map_err(|_| "report transaction")?;
     assert!(matches!(
         tx.retire(&mut device),
         Err(RetirementError::Incomplete)
     ));
     assert_eq!(device.retired, []);
+    assert_eq!(
+        tx.advance(&mut device, NonZeroU32::MIN)
+            .map_err(|e| format!("{e:?}"))?,
+        ReportProgress::Pending
+    );
+    assert!(matches!(
+        tx.retire(&mut device),
+        Err(RetirementError::Incomplete)
+    ));
+    tx.cancel(&mut device).map_err(|e| format!("{e:?}"))?;
+    device.idle();
+    assert_eq!(device.retired, []);
+    assert_eq!(tx.into_history().residual(), None);
 
     let mut device = Device::new();
     device.retention = Retention::Qualified;
