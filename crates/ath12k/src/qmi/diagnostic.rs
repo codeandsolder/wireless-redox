@@ -197,6 +197,7 @@ impl MloRing {
 }
 
 /// A change to one qualified, configured MLO local ring enable.
+///
 /// The caller must independently verify paired geometry, empty occupancy,
 /// state-machine fields and the original service before issuing the write.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
