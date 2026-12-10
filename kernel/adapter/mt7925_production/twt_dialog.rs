@@ -167,14 +167,14 @@ fn read_guarded<P: Frontend, T>(
             live.stations
                 .encode(|registry| binding.validate(registry))
                 .map_err(Failure::Ownership)?;
-            let sample = ControlPlane::port(&live.context.control)
-                .transaction(|regs, _| {
-                    observe(&mut |address| {
-                        regs.read(Address::Physical(address))
-                            .map_err(boot::Error::Register)
-                    })
+            // Each register read holds the remap/IRQ-save lock only for
+            // that access, not an entire autonomous firmware heap scan.
+            let mut control = ControlPlane::port(&live.context.control);
+            let sample = observe(&mut |address| {
+                control.transaction(|regs, _| {
+                    regs.read(Address::Physical(address)).map_err(boot::Error::Register)
                 })
-                .map_err(|_| Failure::Kernel(EIO))?;
+            }).map_err(|_| Failure::Kernel(EIO))?;
             live.stations
                 .encode(|registry| binding.validate(registry))
                 .map_err(Failure::Ownership)?;
@@ -217,4 +217,25 @@ pub(crate) fn read_published_table<P: Frontend>(
     publication: &wireless_mt7925::twt_dialog::diagnostic::Publication,
 ) -> core::result::Result<wireless_mt7925::twt_dialog::diagnostic::Observation<wireless_mt7925::twt_dialog::diagnostic::PublishedSample>, Failure> {
     read_guarded(port, publication.binding(), layout, |read| layout.observe_publication(publication, read))
+}
+
+/// Read scheduler context and both heaps for the exact joined operation.
+#[inline(never)]
+pub(crate) fn read_published_scheduler<P: Frontend>(
+    port: &Port<P>,
+    layout: wireless_mt7925::twt_dialog::diagnostic::Layout,
+    publication: &wireless_mt7925::twt_dialog::diagnostic::Publication,
+) -> core::result::Result<wireless_mt7925::twt_dialog::diagnostic::Observation<wireless_mt7925::twt_dialog::diagnostic::scheduler::PublishedSample>, Failure> {
+    read_guarded(port, publication.binding(), layout, |read| layout.observe_published_scheduler(publication, read))
+}
+
+/// Standalone physical qualification of row/context/heap layout.
+#[inline(never)]
+pub(crate) fn read_scheduler<P: Frontend>(
+    port: &Port<P>,
+    binding: TsfBinding,
+    layout: wireless_mt7925::twt_dialog::diagnostic::Layout,
+    index: u8,
+) -> core::result::Result<wireless_mt7925::twt_dialog::diagnostic::Observation<wireless_mt7925::twt_dialog::diagnostic::scheduler::Sample>, Failure> {
+    read_guarded(port, binding, layout, |read| layout.observe_scheduler(binding, index, read))
 }

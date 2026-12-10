@@ -3935,6 +3935,146 @@ mod diagnostic_observation {
     }
 
     #[test]
+    fn scheduler_context_and_timer_membership_rejoin_original_row() -> TestResult {
+        use twt_dialog::diagnostic::scheduler::{HeapMatch, TimerPresence};
+        let layout = Layout::qualify(EPOCH, Digests::WYSE).ok_or("layout")?;
+        let binding = second_bss()?;
+        // Independent recovered absolute addresses: slot 7, context 3,
+        // heap 1 position 1. The timer is embedded at row offset 0x38.
+        let row_base = 0x0226_4530;
+        let timer = 0x0226_4568;
+        let context_base = 0x0226_47a0;
+        let deadline = 0xfedc_ba98_7654_3210_u64;
+        let mut row = [0; 80];
+        row[0x20..0x2e].copy_from_slice(&[1, 17, 13, 0, 0, 0x34, 0, 0, 7, 3, 1, 7, 0, 7]);
+        row[0x38..0x40].copy_from_slice(&deadline.to_le_bytes());
+        row[0x40..0x44].copy_from_slice(&1_u32.to_le_bytes());
+        row[0x44..0x48].copy_from_slice(&0x0226_4530_u32.to_le_bytes());
+        let read = |address: u32| -> TestResult<u32> {
+            if (row_base..row_base + 80).contains(&address) {
+                let offset = usize::try_from(address - row_base).map_err(|e| e.to_string())?;
+                return Ok(u32::from_le_bytes(
+                    row[offset..offset + 4].try_into().map_err(|_| "row")?,
+                ));
+            }
+            match address {
+                a if a == context_base + 0x10 => Ok(1),
+                a if a == context_base + 0x14 => Ok(0x0101_1100),
+                a if a == context_base + 0x68 => Ok(row_base),
+                a if a == context_base + 0x74 => Ok(13),
+                a if a == context_base + 0x78 => Ok(0x0300_0000),
+                a if a == context_base + 0x7c => Ok(7),
+                0x0226_4c20 => Ok(1),
+                0x0226_4a28 => Ok(0xdead_beef),
+                0x0226_4e28 => Ok(2),
+                0x0226_4c30 => Ok(0x0226_4620),
+                0x0226_4c40 => Ok(timer),
+                0x0226_4c38 => Ok(0x7654_3210),
+                0x0226_4c3c => Ok(0xfedc_ba98),
+                _ => word(address),
+            }
+        };
+        let Observation::Sample(sample) = layout.observe_scheduler(binding, 7, read)? else {
+            return Err("missing scheduler observation".into());
+        };
+        let expected = HeapMatch {
+            radio: 1,
+            position: 1,
+            deadline,
+        };
+        for snapshot in sample.snapshots() {
+            assert!(snapshot.context_matches());
+            assert_eq!(snapshot.context().ok_or("context")?.allocated(), (3, 1, 1));
+            assert_eq!(snapshot.timer(), TimerPresence::Present(expected));
+            assert_eq!(snapshot.linked_timer(), Some(expected));
+            assert_eq!(snapshot.embedded_timer(), (deadline, 1, row_base));
+        }
+        let Observation::Sample(foreign) = layout.observe_scheduler(binding, 7, |address| {
+            if address == context_base + 0x68 {
+                Ok(0x0226_4300)
+            } else {
+                read(address)
+            }
+        })?
+        else {
+            return Err("missing foreign sample".into());
+        };
+        assert_eq!(
+            foreign.snapshots()[0].timer(),
+            TimerPresence::Present(expected)
+        );
+        assert_eq!(foreign.snapshots()[0].linked_timer(), None);
+        let Observation::Sample(duplicate) =
+            layout.observe_scheduler(binding, 7, |address| match address {
+                0x0226_4a28 => Ok(timer),
+                0x0226_4a20 => Ok(0x7654_3210),
+                0x0226_4a24 => Ok(0xfedc_ba98),
+                _ => read(address),
+            })?
+        else {
+            return Err("missing duplicate sample".into());
+        };
+        assert_eq!(duplicate.snapshots()[0].timer(), TimerPresence::Multiple);
+        assert_eq!(duplicate.snapshots()[0].linked_timer(), None);
+        let mut heap_header_reads = 0;
+        let Observation::Sample(changing) = layout.observe_scheduler(binding, 7, |address| {
+            if address == 0x0226_4e28 {
+                heap_header_reads += 1;
+                return Ok(if heap_header_reads % 2 == 0 { 1 } else { 2 });
+            }
+            read(address)
+        })?
+        else {
+            return Err("missing changed sample".into());
+        };
+        assert_eq!(changing.snapshots()[0].timer(), TimerPresence::Changing);
+        let Observation::Sample(absent) = layout.observe_scheduler(binding, 7, |address| {
+            if matches!(address, 0x0226_4c20 | 0x0226_4e28) {
+                Ok(0)
+            } else {
+                read(address)
+            }
+        })?
+        else {
+            return Err("missing absent sample".into());
+        };
+        assert_eq!(absent.snapshots()[0].timer(), TimerPresence::Absent);
+        assert!(absent.snapshots()[0].context_matches());
+        assert_eq!(absent.snapshots()[0].linked_timer(), None);
+        for (count, expected) in [
+            (33, TimerPresence::Unsupported),
+            (u32::MAX, TimerPresence::Unavailable),
+        ] {
+            let Observation::Sample(bad) = layout.observe_scheduler(binding, 7, |address| {
+                if address == 0x0226_4c20 {
+                    Ok(count)
+                } else {
+                    read(address)
+                }
+            })?
+            else {
+                return Err("missing invalid count sample".into());
+            };
+            assert_eq!(bad.snapshots()[0].timer(), expected);
+        }
+        let Observation::Sample(unavailable) = layout.observe_scheduler(binding, 7, |address| {
+            if address == 0x0226_4a28 {
+                Ok(u32::MAX)
+            } else {
+                read(address)
+            }
+        })?
+        else {
+            return Err("missing unavailable pointer sample".into());
+        };
+        assert_eq!(
+            unavailable.snapshots()[0].timer(),
+            TimerPresence::Unavailable
+        );
+        Ok(())
+    }
+
+    #[test]
     fn exact_original_bss_row_is_read_not_its_hardware_bssid() -> TestResult {
         let binding = second_bss()?;
         let layout = Layout::qualify(EPOCH, Digests::WYSE).ok_or("layout")?;

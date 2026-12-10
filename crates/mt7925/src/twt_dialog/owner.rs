@@ -724,6 +724,21 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
         Ok(sample.sample().compare(sample.publication().record()))
     }
 
+    /// Rejoin scheduler observations to the exact original publication.
+    /// No context or timer state alone completes or fences the operation.
+    /// # Errors
+    /// Foreign or retired publication.
+    pub fn compare_scheduler(
+        &self,
+        ticket: Ticket,
+        sample: &super::diagnostic::scheduler::PublishedSample,
+    ) -> Result<super::diagnostic::TableComparison, Error> {
+        if self.published_table(ticket)? != *sample.publication() {
+            return Err(Error::Stale);
+        }
+        Ok(sample.compare_table())
+    }
+
     /// Consume independently established original operation evidence.
     ///
     /// Applied evidence must match the exact joined, possibly visible MCU

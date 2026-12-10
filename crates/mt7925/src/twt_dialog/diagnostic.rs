@@ -11,6 +11,8 @@ use crate::{board_policy::Digests, session::Epoch};
 
 use super::{Control, Diagnostic, Record, TABLE_COUNT, Target, TsfBinding};
 
+pub mod scheduler;
+
 const GUARDS: [(u32, u32); 5] = [
     (0x0221_bfc4, 0x14),
     (0x0221_bfc8, 0xe002_e834),
