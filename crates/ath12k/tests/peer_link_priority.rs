@@ -170,9 +170,9 @@ fn priority_wire_uses_list_positions_not_hardware_or_ieee_bitmap() -> Result<(),
             65_535,
             25,
         ]);
-        assert_eq!(encoded.bytes, 92);
-        assert_eq!(encoded.target, order[1].route);
-        assert_eq!(encoded.revision, authority.revision());
+        assert_eq!(encoded.bytes(), 92);
+        assert_eq!(encoded.target(), order[1].route);
+        assert_eq!(encoded.revision(), authority.revision());
         assert_eq!(&out[..92], expected);
         assert!(out[92..].iter().all(|byte| *byte == 0xaa));
         let disabled = Request {
@@ -204,7 +204,7 @@ fn shared_directional_maps_translate_ieee_to_hardware_and_preserve_residency() -
             ..request(&order)
         };
         let encoded = check(encode(req, registry, authority, &[], MAX_BYTES, &mut out))?;
-        assert_eq!(encoded.bytes, 156);
+        assert_eq!(encoded.bytes(), 156);
         assert_eq!(&out[28..32], &bytes(&[0x0012_0040]));
         let expected: Vec<u32> = (0..8).flat_map(|tid| [0x043b_0004, 0x2440 + tid]).collect();
         assert_eq!(&out[32..96], bytes(&expected));
@@ -221,7 +221,7 @@ fn shared_directional_maps_translate_ieee_to_hardware_and_preserve_residency() -
         ))?;
         check(authority.advertise(beacon, &[element]))?;
         let encoded = check(encode(req, registry, authority, &[], MAX_BYTES, &mut out))?;
-        assert_eq!(encoded.bytes, MAX_BYTES);
+        assert_eq!(encoded.bytes(), MAX_BYTES);
         assert_eq!(&out[28..32], &bytes(&[0x0012_0080]));
         let expected: Vec<u32> = (0..8)
             .flat_map(|tid| [0x043b_0004, 0x2000 + tid])

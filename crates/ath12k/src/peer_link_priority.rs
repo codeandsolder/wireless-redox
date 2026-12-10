@@ -99,16 +99,31 @@ struct LinkStamp {
 /// It does not report firmware completion or actual multicast selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Encoded {
-    /// Exact original peer route.
-    pub target: Resolved,
-    /// Shared TTLM revision used to construct the request.
-    pub revision: Revision,
-    /// Number of initialized bytes, including WMI header.
-    pub bytes: usize,
+    target: Resolved,
+    revision: Revision,
+    bytes: usize,
     links: [Option<LinkStamp>; MAX_LINKS],
 }
 
 impl Encoded {
+    /// Exact original peer route.
+    #[must_use = "the destination identifies the original firmware owner"]
+    pub const fn target(&self) -> Resolved {
+        self.target
+    }
+
+    /// Shared TTLM revision used to construct the request.
+    #[must_use = "the revision identifies the projected mapping"]
+    pub const fn revision(&self) -> Revision {
+        self.revision
+    }
+
+    /// Number of initialized bytes, including the WMI header.
+    #[must_use = "only the initialized extent is valid for publication"]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// Revalidate the original projection at the actual publication boundary.
     ///
     /// The caller must retain serialization of both owners through publication.
