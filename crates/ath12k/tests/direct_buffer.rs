@@ -170,7 +170,10 @@ fn config_and_spectral_wire() -> Result<(), db::Error> {
     Ok(())
 }
 
-fn invalid_releases(d0: wire::Descriptor, d1: wire::Descriptor) -> [[wire::Descriptor; 2]; 5] {
+const fn invalid_releases(
+    d0: wire::Descriptor,
+    d1: wire::Descriptor,
+) -> [[wire::Descriptor; 2]; 5] {
     [
         [d0, d0],
         [
