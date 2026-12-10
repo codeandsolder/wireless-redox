@@ -63,8 +63,8 @@ scripts/physical-wireless/measure.sh inventory "$evidence_root"
 scripts/physical-wireless/self-test.sh "$existing_worker_scratch"
 # Only after exclusive access and exact single-link setup:
 scripts/physical-wireless/measure.sh run "$evidence_root" "$lease_receipt" \
-    "$ap_if" wlp2s0 "$sta_ipv4" enp4s0f4u2u4 192.168.76.2 \
-    "$bssid" 5975 160 30 1 3 55275
+    "$ap_if" wlp2s0 "$bssid" 5975 160 SAE CCMP CCMP yes \
+    "$sta_ipv4" enp4s0f4u2u4 192.168.76.2 30 1 3 55275
 ```
 
 The example frequency and width describe a proposed 6 GHz run, not a
@@ -89,6 +89,22 @@ interrupts at both ends and AP, and iperf CPU and retransmissions.
 Raw before/after system counters span the observation overhead as
 well as the transfer. Store both iperf JSON outputs and preserve each
 repetition in summary.json rather than selecting the best run.
+The run also requires explicit expected AKM, pairwise/group AES ciphers,
+and negotiated PMF yes/no. Before and after every transfer, it checks
+both peers for authentication, association and authorization and the
+station supplicant for COMPLETED with the exact peer, address, frequency
+and negotiated cipher suite. The station must expose its existing
+privileged wpa_cli status interface. Only whitelisted non-secret fields
+are retained. If the peer owner reports a boot-relative association
+timestamp, it must remain unchanged across the transfer; missing
+timestamps are recorded as null. These state observations corroborate, but are not an
+over-the-air cryptographic attestation of every packet. See
+[encrypted-measurement.md](encrypted-measurement.md) for the evidence contract.
+
+The check subcommand takes the common arguments through PMF and writes
+status=checked after the same link, peer and security snapshot. It needs
+no IP configuration and does not start iperf. It is not a throughput or RF traffic acceptance.
+
 Only a fully validated run writes status=measured; otherwise status
 remains incomplete. The inventory stores on-disk firmware/module hashes
 and available boot messages, which do not by themselves prove the
@@ -108,6 +124,10 @@ baseline. Native acceptance remains #246.
 ### Measured 2026-12-06 C reference
 
 The Wave7 preset is `scripts/physical-wireless/wave7-baseline.sh`.
+Invoke it with OUTPUT_ROOT LEASE_RECEIPT check or OUTPUT_ROOT
+LEASE_RECEIPT run UNUSED_STA_IPV4. The check mode configures and restores
+the same single-link association with both IP families disabled; no
+station IPv4 address or throughput firewall rule is required.
 Use the recorded exclusive lease and an unused IPv4 address. A root
 operator adds and removes only the scoped TCP/55275 input rule for
 the test station and designated wired interface. No persistent firewall

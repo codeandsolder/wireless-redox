@@ -3,6 +3,7 @@
 set -euo pipefail
 source "$(dirname -- "$0")/lib.sh"
 source "$(dirname -- "$0")/module-inventory.sh"
+source "$(dirname -- "$0")/security.sh"
 [[ $# == 1 ]] || die "Usage: self-test.sh EXISTING_SCRATCH"
 scratch=$(mktemp -d "$1/physical-harness-selftest.XXXXXXXX")
 trap 'stop_server; rm -rf -- "$scratch"' EXIT
@@ -40,6 +41,58 @@ cat before >>after
 must_fail counter_proof before after "$peer" 1 1
 printf '{"error":"failed"}\n' >bad.json
 must_fail iperf_result bad.json 5
+# Security evidence must come from the negotiated connection and both peers,
+# not advertised AP capabilities or configured profile security.
+security_expectation SAE CCMP CCMP yes
+security_expectation WPA2-EAP GCMP-256 CCMP no
+must_fail security_expectation NONE CCMP CCMP yes
+must_fail security_expectation SAE TKIP CCMP yes
+must_fail security_expectation SAE CCMP NONE yes
+must_fail security_expectation SAE CCMP CCMP unknown
+printf "Station %s (on wlp2s0)\n\tauthorized:\tyes\n\tauthenticated:\tyes\n\tassociated:\tyes\n\tMFP:\tyes\n" "$peer" >secure-peer
+station_security_matches secure-peer "$peer" wlp2s0 yes
+must_fail station_security_matches secure-peer bb:bb:cc:dd:ee:ff wlp2s0 yes
+must_fail station_security_matches secure-peer "$peer" eno1 yes
+must_fail station_security_matches secure-peer "$peer" wlp2s0 no
+for flag in authorized authenticated associated MFP; do
+    sed "/^[[:space:]]*$flag:/d" secure-peer >bad-peer
+    must_fail station_security_matches bad-peer "$peer" wlp2s0 yes
+    sed "/^[[:space:]]*$flag:/s/yes/no/" secure-peer >bad-peer
+    must_fail station_security_matches bad-peer "$peer" wlp2s0 yes
+    { cat secure-peer; printf "\t%s:\tyes\n" "$flag"; } >bad-peer
+    must_fail station_security_matches bad-peer "$peer" wlp2s0 yes
+done
+cat secure-peer secure-peer >bad-peer
+must_fail station_security_matches bad-peer "$peer" wlp2s0 yes
+sed "/^[[:space:]]*MFP:/s/yes/no/" secure-peer >no-pmf-peer
+station_security_matches no-pmf-peer "$peer" wlp2s0 no
+[[ -z $(station_association_timestamp secure-peer) ]]
+{ cat secure-peer; printf '\tassociated at [boottime]:\t421.301s\n'; } >timestamp-peer
+[[ $(station_association_timestamp timestamp-peer) == 421.301s ]]
+{ cat timestamp-peer; printf '\tassociated at [boottime]:\t421.301s\n'; } >bad-timestamp-peer
+must_fail station_association_timestamp bad-timestamp-peer
+sed 's/421.301s/invalid/' timestamp-peer >bad-timestamp-peer
+must_fail station_association_timestamp bad-timestamp-peer
+printf "bssid=%s\naddress=11:22:33:44:55:66\nfreq=5975\nwpa_state=COMPLETED\nkey_mgmt=SAE\npairwise_cipher=CCMP\ngroup_cipher=CCMP\n" "$peer" >secure-status
+status_matches() { supplicant_security_matches "$1" "$peer" 11:22:33:44:55:66 5975 SAE CCMP CCMP; }
+status_matches secure-status
+must_fail supplicant_security_matches secure-status "$peer" 11:22:33:44:55:77 5975 SAE CCMP CCMP
+must_fail supplicant_security_matches secure-status "$peer" 11:22:33:44:55:66 2412 SAE CCMP CCMP
+for field in bssid address freq wpa_state key_mgmt pairwise_cipher group_cipher; do
+    sed "/^$field=/d" secure-status >bad-status
+    must_fail status_matches bad-status
+    sed "/^$field=/s/=.*/=wrong/" secure-status >bad-status
+    must_fail status_matches bad-status
+    { cat secure-status; sed -n "/^$field=/p" secure-status; } >bad-status
+    must_fail status_matches bad-status
+done
+printf "wpa_state=4WAY_HANDSHAKE\n" >bad-status
+must_fail status_matches bad-status
+sed "s/^wpa_state=COMPLETED$/wpa_state=4WAY_HANDSHAKE/" secure-status >bad-status
+must_fail status_matches bad-status
+sed "s/^key_mgmt=SAE$/key_mgmt=NONE/; s/^pairwise_cipher=CCMP$/pairwise_cipher=NONE/" secure-status >bad-status
+must_fail status_matches bad-status
+
 # Module inventory must work on a kernel that does not contain stock drivers.
 mkdir -p fixture/sys/wireless_mt7925_native/notes fixture/sys/cfg80211 fixture/installed/kernel
 printf "wireless_mt7925_native 123 0 - Live 0x0\n" >fixture/modules
@@ -117,4 +170,4 @@ for direction in upload download; do
     must_fail connection_matches 127.0.0.3 127.0.0.1 "$port" "$direction-client.json"
     iperf_result "$direction-client.json" 5 | jq -e '.received_bytes>0' >/dev/null
 done
-printf 'PASS: input, route, single-link, counter, module inventory and real bidirectional loopback lifecycle tests\n'
+printf 'PASS: input, route, single-link, counter, negotiated security, module inventory and real bidirectional loopback lifecycle tests\n'
