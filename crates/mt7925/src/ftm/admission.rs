@@ -133,6 +133,47 @@ pub fn coherent_phy_snapshot(
     (before & LATCH == LATCH && after & LATCH == LATCH && first == second).then_some(first)
 }
 
+/// Admission of a coherent ordinary PHY snapshot failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OrdinarySnapshotError {
+    /// Latch not held throughout the reads, or changing register words.
+    Incoherent,
+    /// This input uses a different, unqualified timing-counter format.
+    AlternateFormat,
+    /// A newly held latch retained the previous retired coarse counter.
+    StaleCoarse,
+}
+
+/// Check the ordinary snapshot against the previous exactly retired report.
+///
+/// Supply the previous PHY observation only for consecutive latches in
+/// the same verified counter domain and a bounded exchange (shorter than
+/// one full coarse-counter period). The physical owner must have observed
+/// the previous ready bit clear before admitting the next assertion.
+/// A different coarse counter is not by itself proof of fresh identity.
+/// Compare all 43 counter bits, not the low register or unrelated high
+/// flags. A zero value and a genuine counter wrap are valid.
+///
+/// # Errors
+/// Torn/unheld snapshot, alternate counter format, or repeated coarse.
+pub fn checked_ordinary_snapshot(
+    before: u32,
+    first: super::PhyTimingInput,
+    second: super::PhyTimingInput,
+    after: u32,
+    previous: Option<super::PhyTimingInput>,
+) -> Result<super::PhyTimingInput, OrdinarySnapshotError> {
+    let phy = coherent_phy_snapshot(before, first, second, after)
+        .ok_or(OrdinarySnapshotError::Incoherent)?;
+    if phy.alternate_format() || previous.is_some_and(super::PhyTimingInput::alternate_format) {
+        return Err(OrdinarySnapshotError::AlternateFormat);
+    }
+    if previous.is_some_and(|prior| prior.coarse() == phy.coarse()) {
+        return Err(OrdinarySnapshotError::StaleCoarse);
+    }
+    Ok(phy)
+}
+
 /// Failure to attribute an original report to a logical FTM exchange.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BindingError {

@@ -1220,3 +1220,80 @@ fn stable_stock_ready_pair_can_belong_to_previous_selector() -> Result<(), Strin
     assert_eq!(data, []);
     Ok(())
 }
+
+#[test]
+fn newly_held_phy_latch_must_not_reuse_retired_coarse_timestamp() {
+    use wireless_mt7925::ftm::admission::{
+        OrdinarySnapshotError, checked_ordinary_snapshot, coherent_phy_snapshot,
+    };
+
+    // z28K5W rows 34/35: the previous latch was exactly ACKed
+    // (15->14); a new TMR and FTM frame arrived and ready reasserted.
+    // The full PHY words changed, but the complete coarse counter did
+    // not. This input cannot identify a fresh physical timestamp.
+    let retired = PhyTimingInput {
+        words: [
+            0x1071,
+            0x001c_0008,
+            0x4c00_3d16,
+            0x4683_8400,
+            0x0822_cf2b,
+            0x0a04_0000,
+            0x2002_0c00,
+        ],
+        width_config: 0x8000_0000,
+    };
+    let stale = PhyTimingInput {
+        words: [
+            0x0552,
+            0x0020_0002,
+            0x5100_3208,
+            0x4683_7c00,
+            0x0822_cf2b,
+            0x0404_0000,
+            0x2002_0c00,
+        ],
+        width_config: 0x8000_0000,
+    };
+    let held = 0xf0d3_4d34;
+    assert_ne!(retired, stale);
+    assert_eq!(coherent_phy_snapshot(held, stale, stale, held), Some(stale));
+    assert_eq!(
+        checked_ordinary_snapshot(held, stale, stale, held, Some(retired)),
+        Err(OrdinarySnapshotError::StaleCoarse)
+    );
+    // Same low word, different counter high bit is not a repeat.
+    let mut next = stale;
+    next.words[5] |= 1;
+    assert_eq!(
+        checked_ordinary_snapshot(held, next, next, held, Some(retired)),
+        Ok(next)
+    );
+    // A real wrap to zero is not inherently invalid.
+    let mut last = retired;
+    last.words[4] = u32::MAX;
+    last.words[5] |= 0x7ff;
+    next.words[4] = 0;
+    next.words[5] &= !0x7ff;
+    assert_eq!(
+        checked_ordinary_snapshot(held, next, next, held, Some(last)),
+        Ok(next)
+    );
+    assert_eq!(
+        checked_ordinary_snapshot(held, next, next, held, Some(next)),
+        Err(OrdinarySnapshotError::StaleCoarse)
+    );
+    assert_eq!(
+        checked_ordinary_snapshot(held, next, stale, held, Some(last)),
+        Err(OrdinarySnapshotError::Incoherent)
+    );
+    assert_eq!(
+        checked_ordinary_snapshot(0xe0d3_4d34, next, next, held, Some(last)),
+        Err(OrdinarySnapshotError::Incoherent)
+    );
+    next.words[3] |= 1 << 22;
+    assert_eq!(
+        checked_ordinary_snapshot(held, next, next, held, Some(last)),
+        Err(OrdinarySnapshotError::AlternateFormat)
+    );
+}

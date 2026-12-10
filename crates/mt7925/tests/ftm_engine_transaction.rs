@@ -1315,10 +1315,8 @@ struct SparseFrame {
     timing: Option<(&'static [u8; 48], &'static [u8; 67])>,
 }
 
-fn sparse_frames() -> Result<Vec<SparseFrame>, String> {
-    let (count, mut rest) = include_bytes!("ftm/native-sparse.bin")
-        .split_first()
-        .ok_or("count")?;
+fn sparse_frames(data: &mut &'static [u8]) -> Result<Vec<SparseFrame>, String> {
+    let (count, mut rest) = data.split_first().ok_or("count")?;
     let mut frames = Vec::new();
     for _ in 0..*count {
         let (stamp, tail) = rest.split_first_chunk::<8>().ok_or("stamp")?;
@@ -1350,7 +1348,7 @@ fn sparse_frames() -> Result<Vec<SparseFrame>, String> {
             timing,
         });
     }
-    assert_eq!(rest, []);
+    *data = rest;
     Ok(frames)
 }
 
@@ -1388,23 +1386,161 @@ fn sparse_pair(
     Ok((input, corrected.pair))
 }
 
-const SPARSE_FEEDBACK: [(usize, usize, i64); 16] = [
-    (0, 1, 1_763_184),
-    (2, 3, 1_762_481),
-    (4, 5, 1_765_488),
-    (6, 7, 1_765_226),
-    (8, 9, 1_765_374),
-    (10, 11, 1_875_283),
-    (13, 14, 2_273_731),
-    (15, 16, 1_765_456),
-    (17, 18, 1_764_850),
-    (19, 20, 2_189_342),
-    (20, 21, 1_764_036),
-    (22, 23, 1_818_273),
-    (24, 25, 1_765_026),
-    (26, 27, 1_765_241),
-    (27, 28, 1_846_801),
-    (29, 30, 1_763_724),
+struct SparseCase {
+    name: &'static str,
+    frame_count: usize,
+    delivered: &'static [usize],
+    feedback: &'static [(usize, usize, i64)],
+    ambiguous: &'static [(usize, &'static [usize])],
+    duplicates: &'static [(usize, usize)],
+}
+
+const SPARSE_CASES: &[SparseCase] = &[
+    SparseCase {
+        name: "1gVOm9",
+        frame_count: 32,
+        delivered: &[
+            0, 2, 4, 6, 8, 10, 12, 13, 15, 17, 19, 20, 22, 24, 26, 27, 29, 31,
+        ],
+        feedback: &[
+            (0, 1, 1_763_184),
+            (2, 3, 1_762_481),
+            (4, 5, 1_765_488),
+            (6, 7, 1_765_226),
+            (8, 9, 1_765_374),
+            (10, 11, 1_875_283),
+            (13, 14, 2_273_731),
+            (15, 16, 1_765_456),
+            (17, 18, 1_764_850),
+            (19, 20, 2_189_342),
+            (20, 21, 1_764_036),
+            (22, 23, 1_818_273),
+            (24, 25, 1_765_026),
+            (26, 27, 1_765_241),
+            (27, 28, 1_846_801),
+            (29, 30, 1_763_724),
+        ],
+        ambiguous: &[(12, &[11])],
+        duplicates: &[(10, 12)],
+    },
+    SparseCase {
+        name: "uOxFfo",
+        frame_count: 20,
+        delivered: &[
+            0, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        ],
+        feedback: &[
+            (0, 1, 2_144_536),
+            (2, 3, 1_762_756),
+            (3, 4, 1_765_433),
+            (5, 6, 2_208_137),
+            (6, 7, 1_862_841),
+            (7, 8, 1_761_838),
+            (8, 9, 1_768_701),
+            (9, 10, 1_766_058),
+            (10, 11, 1_765_025),
+            (11, 12, 2_188_711),
+            (12, 13, 1_764_873),
+            (13, 14, 1_764_334),
+            (14, 15, 2_296_824),
+            (15, 16, 1_767_933),
+            (16, 17, 1_762_972),
+            (17, 18, 1_762_098),
+            (18, 19, 2_223_062),
+        ],
+        ambiguous: &[],
+        duplicates: &[],
+    },
+    SparseCase {
+        name: "cy5stl",
+        frame_count: 31,
+        delivered: &[
+            0, 2, 4, 6, 7, 9, 11, 13, 15, 16, 17, 19, 21, 23, 25, 27, 28, 30,
+        ],
+        feedback: &[
+            (0, 1, 2_187_978),
+            (2, 3, 1_762_807),
+            (4, 5, 1_763_524),
+            (6, 7, 1_763_591),
+            (7, 8, 1_856_916),
+            (9, 10, 1_764_336),
+            (11, 12, 1_764_267),
+            (13, 14, 1_760_287),
+            (15, 16, 1_761_313),
+            (16, 17, 1_762_023),
+            (17, 18, 1_764_251),
+            (19, 20, 2_192_281),
+            (21, 22, 1_762_223),
+            (23, 24, 1_763_212),
+            (25, 26, 1_763_652),
+            (27, 28, 1_763_393),
+            (28, 29, 1_762_627),
+        ],
+        ambiguous: &[],
+        duplicates: &[],
+    },
+    SparseCase {
+        name: "Pge0WS",
+        frame_count: 31,
+        delivered: &[
+            0, 1, 2, 4, 5, 6, 7, 9, 11, 12, 13, 15, 16, 17, 18, 20, 21, 23, 25, 26, 28, 30,
+        ],
+        feedback: &[
+            (0, 1, 1_764_565),
+            (1, 2, 1_825_984),
+            (2, 3, 1_763_511),
+            (4, 5, 1_762_146),
+            (5, 6, 1_762_587),
+            (6, 7, 1_842_339),
+            (7, 8, 1_763_871),
+            (9, 10, 1_764_946),
+            (11, 12, 1_763_081),
+            (12, 13, 2_201_838),
+            (13, 14, 1_848_874),
+            (15, 16, 1_762_728),
+            (16, 17, 1_761_664),
+            (17, 18, 1_766_589),
+            (18, 19, 1_760_877),
+            (20, 21, 2_254_022),
+            (21, 22, 1_764_081),
+            (23, 24, 1_764_837),
+            (25, 26, 1_765_005),
+            (26, 27, 1_763_170),
+            (28, 29, 1_764_804),
+        ],
+        ambiguous: &[],
+        duplicates: &[],
+    },
+    SparseCase {
+        name: "f1svtQ",
+        frame_count: 20,
+        delivered: &[
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        ],
+        feedback: &[
+            (0, 1, 1_871_079),
+            (1, 2, 2_188_220),
+            (2, 3, 1_817_167),
+            (3, 4, 1_762_667),
+            (4, 5, 1_764_732),
+            (5, 6, 1_761_938),
+            (6, 7, 1_764_240),
+            (7, 8, 2_320_758),
+            (8, 9, 1_709_628),
+            (9, 10, 1_762_594),
+            (10, 11, 1_761_790),
+            (11, 12, 1_763_900),
+            (12, 13, 1_761_504),
+            (13, 14, 1_761_684),
+            (14, 15, 1_762_327),
+            (15, 16, 1_764_219),
+            (16, 17, 1_764_484),
+            (17, 18, 1_763_876),
+            (18, 19, 1_868_189),
+        ],
+        ambiguous: &[],
+        duplicates: &[],
+    },
 ];
 
 const fn sparse_capture(expected: Expectation, frame: &SparseFrame) -> Capture {
@@ -1419,13 +1555,8 @@ const fn sparse_capture(expected: Expectation, frame: &SparseFrame) -> Capture {
     }
 }
 
-#[test]
-fn sparse_native_capture_preserves_report_identity_and_independent_feedback() -> Result<(), String>
-{
-    // All fresh RX frames from 1gVOm9, including frames without a TMR,
-    // a retransmitted measurement and a terminal measurement.
-    let frames = sparse_frames()?;
-    assert_eq!(frames.len(), 32);
+fn check_sparse_case(case: &SparseCase, frames: &[SparseFrame]) -> Result<(), String> {
+    assert_eq!(frames.len(), case.frame_count, "{}", case.name);
     let mut delivered = Vec::new();
     let mut paired = 0;
     for (index, source) in frames.iter().enumerate() {
@@ -1443,7 +1574,7 @@ fn sparse_native_capture_preserves_report_identity_and_independent_feedback() ->
             source.frame.header().addresses.transmitter
         );
         let Some(dialog) = source.frame.dialog() else {
-            assert_eq!(index, 31);
+            assert_eq!(index + 1, frames.len());
             continue;
         };
         let mut expected = binding_fixture()?.expected;
@@ -1464,30 +1595,31 @@ fn sparse_native_capture_preserves_report_identity_and_independent_feedback() ->
             input.report,
         )
         .map_err(|e| format!("{e:?}"))?;
-        // A retransmission has its own RX identity. A receipt for it must
-        // not be attributed to the original reception of the same dialog.
-        if index == 12 {
-            let original = &frames[11];
-            assert_eq!(original.frame.dialog(), Some(dialog));
-            assert!(!original.frame.header().control.retry());
+        // A retransmission has its own RX identity. A receipt must not
+        // be attributed to a different reception of the same dialog.
+        if let Some(&(_, others)) = case.ambiguous.iter().find(|&&(i, _)| i == index) {
             assert!(source.frame.header().control.retry());
-            assert!(original.timing.is_none());
-            assert!(matches!(
-                FrameBinding::new(
-                    owner,
-                    expected,
-                    source.rx.channel,
-                    &original.rx,
-                    original.frame,
-                    input.report,
-                ),
-                Err(BindingError::Identity)
-            ));
-            // Neither the receipt nor the peer token alone resolves which
-            // attempt produced the peer's turnaround; leave unpaired.
+            for &other in others {
+                let prior = &frames[other];
+                assert_eq!(prior.frame.dialog(), Some(dialog));
+                assert!(matches!(
+                    FrameBinding::new(
+                        owner,
+                        expected,
+                        source.rx.channel,
+                        &prior.rx,
+                        prior.frame,
+                        input.report,
+                    ),
+                    Err(BindingError::Identity)
+                ));
+            }
+            // The peer token alone cannot resolve which attempt produced
+            // the turnaround. Keep the receipt unpaired.
             continue;
         }
-        let &(_, next_index, residual) = SPARSE_FEEDBACK
+        let &(_, next_index, residual) = case
+            .feedback
             .iter()
             .find(|&&(i, _, _)| i == index)
             .ok_or("feedback index")?;
@@ -1502,8 +1634,8 @@ fn sparse_native_capture_preserves_report_identity_and_independent_feedback() ->
         let remote =
             i64::try_from(feedback.toa.ticks() - feedback.tod.ticks()).map_err(|_| "remote")?;
         assert_eq!(remote - local, residual);
-        if index == 10 {
-            let retry = &frames[12];
+        for &(_, duplicate_index) in case.duplicates.iter().filter(|&&(i, _)| i == index) {
+            let retry = &frames[duplicate_index];
             let duplicate = sparse_capture(expected, retry);
             assert_eq!(
                 binding.accept_feedback(
@@ -1518,12 +1650,21 @@ fn sparse_native_capture_preserves_report_identity_and_independent_feedback() ->
         }
         paired += 1;
     }
-    assert_eq!(
-        delivered,
-        [
-            0, 2, 4, 6, 8, 10, 12, 13, 15, 17, 19, 20, 22, 24, 26, 27, 29, 31
-        ]
-    );
-    assert_eq!(paired, SPARSE_FEEDBACK.len());
+    assert_eq!(delivered, case.delivered, "{}", case.name);
+    assert_eq!(paired, case.feedback.len(), "{}", case.name);
+    Ok(())
+}
+
+#[test]
+fn sparse_native_capture_preserves_report_identity_and_independent_feedback() -> Result<(), String>
+{
+    // All original fresh RX frames, including sparse and complete bursts,
+    // missing receipts, retransmitted measurements, and terminal feedback.
+    let mut data = &include_bytes!("ftm/native-sparse.bin")[..];
+    for case in SPARSE_CASES {
+        let frames = sparse_frames(&mut data)?;
+        check_sparse_case(case, &frames).map_err(|error| format!("{}: {error}", case.name))?;
+    }
+    assert_eq!(data, []);
     Ok(())
 }
