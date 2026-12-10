@@ -521,14 +521,14 @@ pub(crate) struct PollReport {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DrainOwner {
     Scan(NativeTicket),
-    Station(wireless_mt7925::station::Ticket),
+    Station(wireless_mt7925::station::Removed),
 }
 
 impl DrainOwner {
     pub(super) const fn epoch(self) -> Epoch {
         match self {
             Self::Scan(ticket) => ticket.epoch(),
-            Self::Station(ticket) => ticket.station().epoch,
+            Self::Station(receipt) => receipt.epoch(),
         }
     }
 }

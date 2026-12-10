@@ -208,7 +208,7 @@ fn remove_group_link(
     registry: &mut Registry,
     station: Station,
     outcome: Outcome,
-) -> Result<(), Error> {
+) -> Result<wireless_mt7925::station::Ticket, Error> {
     let ticket = registry.begin(station, Operation::Remove)?;
     let mut bytes = [0; 64];
     let mut writer = Sta::new(registry.target(ticket)?, SELECTORS, &mut bytes)?;
@@ -221,7 +221,8 @@ fn remove_group_link(
         &requests[0].bytes()[8..],
         &[0x25, 0, 8, 0, 0, 0, 0, 0, 0x23, 0, 4, 0]
     );
-    plan.complete(registry, outcome)
+    plan.complete(registry, outcome)?;
+    Ok(ticket)
 }
 
 #[test]
@@ -270,7 +271,9 @@ fn firmware_mld_removal_is_one_transaction() -> Result<(), Error> {
         );
         assert_eq!(registry.record(independent)?.phase, Phase::Active);
         registry.complete(ticket, Outcome::Unpublished)?;
-        remove_group_link(&mut registry, right, outcome)?;
+        let abandoned = ticket;
+        let removal = remove_group_link(&mut registry, right, outcome)?;
+        assert!(registry.removed(abandoned).is_err());
         let expected = match outcome {
             Outcome::Accepted => Phase::Retired,
             Outcome::Unpublished => Phase::Closing,
@@ -280,9 +283,46 @@ fn firmware_mld_removal_is_one_transaction() -> Result<(), Error> {
         assert_eq!(registry.record(right)?.phase, expected);
         assert_eq!(registry.record(independent)?.phase, Phase::Active);
         if outcome == Outcome::Accepted {
-            registry.release_after_fence(left)?;
-            registry.release_after_fence(right)?;
+            let removed = registry.removed(removal)?;
+            assert_eq!(registry.record(left)?.mld_primary(), None);
+            assert_eq!(registry.record(right)?.mld_primary(), None);
+            assert_eq!(
+                registry.removed_members(removed)?.collect::<Vec<_>>(),
+                vec![left, right]
+            );
+            assert!(
+                registry
+                    .release_removed_after_fence(removed, independent)
+                    .is_err()
+            );
+            // The original command target may be released first. The
+            // remaining group must survive its numeric index being reused.
+            registry.release_removed_after_fence(removed, right)?;
+            let replacement = registry.reserve_peer(
+                registry
+                    .record(independent)?
+                    .kind
+                    .parent()
+                    .ok_or(Error::Target)?,
+                NonZeroU64::MIN.saturating_add(1000),
+                0,
+                NonZeroU64::MIN.saturating_add(1001),
+            )?;
+            assert_eq!(replacement.wlan, right.wlan);
+            assert_ne!(replacement, right);
+            assert_eq!(
+                registry.removed_members(removed)?.collect::<Vec<_>>(),
+                vec![left]
+            );
+            assert!(
+                registry
+                    .release_removed_after_fence(removed, replacement)
+                    .is_err()
+            );
+            registry.release_removed_after_fence(removed, left)?;
+            assert!(registry.removed_members(removed).is_err());
         } else {
+            assert!(registry.removed(removal).is_err());
             assert_eq!(
                 registry.release_after_fence(left),
                 Err(wireless_mt7925::station::Error::Phase)

@@ -491,9 +491,9 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
     /// host TX alone are not sufficient. No reuse until this join succeeds.
     pub(super) unsafe fn drain_station_events(
         &self,
-        ticket: wireless_mt7925::station::Ticket,
+        receipt: wireless_mt7925::station::Removed,
     ) -> Result<bool> {
-        self.drain_event_prefixes(DrainOwner::Station(ticket))
+        self.drain_event_prefixes(DrainOwner::Station(receipt))
     }
 
     #[inline(never)]

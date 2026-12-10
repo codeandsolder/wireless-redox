@@ -142,6 +142,28 @@ impl Ticket {
     }
 }
 
+/// Acknowledged firmware removal transaction, not a physical event fence.
+///
+/// The firmware can retire several WCIDs through one MLD or interface
+/// transaction. Retain the original serial after the group membership is
+/// cleared; old host events must still join before any member is reused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Removed(Ticket);
+
+impl Removed {
+    /// Original acknowledged removal transaction.
+    #[must_use = "retain the same removal through physical fencing"]
+    pub const fn ticket(self) -> Ticket {
+        self.0
+    }
+
+    /// Original device boot epoch.
+    #[must_use]
+    pub const fn epoch(self) -> Epoch {
+        self.0.station.epoch
+    }
+}
+
 /// A live command reservation resolved to its exact firmware BSS.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Target {
@@ -193,6 +215,7 @@ pub struct Record {
     /// Current admission phase.
     pub phase: Phase,
     transaction: Option<Ticket>,
+    removed_by: Option<NonZeroU64>,
     activation: Option<NonZeroU64>,
     data_key: Option<Identity>,
     bss_profile: Option<crate::control::BssProfile>,
@@ -321,6 +344,7 @@ impl Registry {
             kind,
             phase: Phase::Reserved,
             transaction: None,
+            removed_by: None,
             activation: None,
             data_key: None,
             bss_profile: None,
@@ -974,6 +998,9 @@ impl Registry {
             (Operation::Update, Outcome::Accepted) => Phase::Reconfigured,
         };
         record.transaction = None;
+        let removed_by = (ticket.operation == Operation::Remove && outcome == Outcome::Accepted)
+            .then_some(ticket.serial);
+        record.removed_by = removed_by;
         let phase = record.phase;
         if outcome == Outcome::Failed
             || (outcome == Outcome::Accepted && ticket.operation == Operation::Remove)
@@ -998,6 +1025,7 @@ impl Registry {
             let record = self.exact_mut(alias)?;
             record.phase = phase;
             record.transaction = None;
+            record.removed_by = removed_by;
         }
         if ticket.operation == Operation::Remove && group.is_some() {
             for member in self
@@ -1007,6 +1035,7 @@ impl Registry {
                 .filter(|r| r.station != ticket.station && r.mld_primary == group)
             {
                 member.transaction = None;
+                member.removed_by = removed_by;
                 member.phase = phase;
                 if outcome != Outcome::Unpublished {
                     member.peer_program = None;
@@ -1155,6 +1184,75 @@ impl Registry {
         }
         record.phase = Phase::Faulted;
         Ok(())
+    }
+
+    /// Join the exact acknowledged removal ticket to its retained record.
+    /// No unpublished, failed or superseded command can create this receipt.
+    ///
+    /// # Errors
+    /// The original target has not acknowledged removal or was released.
+    pub fn removed(&self, ticket: Ticket) -> Result<Removed, Error> {
+        let record = self.record(ticket.station)?;
+        if ticket.operation != Operation::Remove
+            || record.phase != Phase::Retired
+            || record.removed_by != Some(ticket.serial)
+        {
+            return Err(Error::Phase);
+        }
+        Ok(Removed(ticket))
+    }
+
+    /// Remaining original members of this exact acknowledged removal,
+    /// even after firmware MLD membership is cleared or the command
+    /// target has already been released. No newly allocated WCID joins it.
+    ///
+    /// # Errors
+    /// Wrong device epoch or no remaining members of the original removal.
+    pub fn removed_members(
+        &self,
+        receipt: Removed,
+    ) -> Result<impl Iterator<Item = Station> + '_, Error> {
+        let ticket = receipt.ticket();
+        let matches = move |record: &&Record| {
+            record.phase == Phase::Retired && record.removed_by == Some(ticket.serial)
+        };
+        if receipt.epoch() != self.epoch || !self.records_ref().any(|record| matches(&record)) {
+            return Err(Error::Stale);
+        }
+        Ok(self
+            .records_ref()
+            .filter(matches)
+            .map(|record| record.station))
+    }
+
+    /// Check membership without resolving the numeric WCID again.
+    ///
+    /// # Errors
+    /// A foreign or already released member, or wrong removal receipt.
+    pub fn check_removed(&self, receipt: Removed, station: Station) -> Result<(), Error> {
+        let record = self.record_ref(station)?;
+        if receipt.epoch() != self.epoch
+            || record.phase != Phase::Retired
+            || record.removed_by != Some(receipt.ticket().serial)
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    /// Release only the member belonging to the exact acknowledged
+    /// removal after the independent physical fence. Other groups and
+    /// newly allocated WCIDs cannot be released by a stale receipt.
+    ///
+    /// # Errors
+    /// Foreign or stale removal, or remaining dependent records.
+    pub fn release_removed_after_fence(
+        &mut self,
+        receipt: Removed,
+        station: Station,
+    ) -> Result<(), Error> {
+        self.check_removed(receipt, station)?;
+        self.release_after_fence(station)
     }
 
     /// Remove the retired record only after the external station fence:
