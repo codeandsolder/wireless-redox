@@ -45,6 +45,9 @@ type Scratch<T> = KVec<Option<T>>;
 /// enqueue recovery, never synchronously join or acquire sleeping locks.
 pub(crate) trait Handler: Send + Sync + 'static {
     fn receive(&self, packet: CpuReceived<streaming::CpuPacket>) -> Option<u8>;
+    /// Actual original TX descriptors were reclaimed. Only queue a
+    /// process consumer; no synchronous reentry into a HIF or pipe lock.
+    fn tx_available(&self, identity: Identity);
     fn fault(&self, pipe: Option<Identity>, reason: Fault);
 }
 
@@ -236,7 +239,11 @@ impl<H: Handler> Core<H> {
             drop(packet.into_owner());
         }
         pipe.state.lock().tx_done = Some(batch);
-        let disposition = Disposition::from(progress?);
+        let progress = progress?;
+        if progress.completed != 0 && self.active() {
+            self.handler.tx_available(pipe.identity);
+        }
+        let disposition = Disposition::from(progress);
         if disposition == Disposition::Rearm
             && outstanding != 0
             && HOST[usize::from(pipe.identity.pipe)].flags & ce_profile::DISABLE_INTERRUPT != 0

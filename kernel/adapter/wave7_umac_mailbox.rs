@@ -20,6 +20,7 @@ use wireless_ath12k::{
 };
 
 use super::{
+    ath12k_production::ModulePin,
     irq::{IrqSave, LinuxIo},
     platform_irq,
     wlfw_group::Kick,
@@ -73,10 +74,12 @@ impl Notification {
 /// No CE/DP line or MSI message is reused for this registration.
 struct Registration {
     cookie: KBox<Arc<Notification>>,
+    _module: ModulePin,
 }
 
 impl Registration {
     fn new(boot: BootIdentity, line: NonZeroU32, wake: Arc<dyn Kick>) -> Result<Self> {
+        let module = ModulePin::acquire()?;
         let cookie = KBox::new(Notification::new(boot, line, wake)?, GFP_KERNEL)?;
         // SAFETY: the exact retained exclusive direct IRQ was validated
         // against the complete original CE/DP/MSI inventory. NO_AUTOEN
@@ -91,7 +94,10 @@ impl Registration {
                 Self::pointer(&cookie),
             )
         })?;
-        Ok(Self { cookie })
+        Ok(Self {
+            cookie,
+            _module: module,
+        })
     }
 
     fn pointer(cookie: &Arc<Notification>) -> *mut c_void {
@@ -198,17 +204,40 @@ impl Prepared {
         self.irq
     }
 
-    /// Register the actual original callback, initially masked, then
-    /// retain memory and notification ownership together before setup.
-    /// The wake route must queue the original pair's process owner, never
-    /// synchronously acquire its mutex or perform a recovery operation.
-    pub(crate) fn arm(self, wake: Arc<dyn Kick>) -> Result<Armed> {
+    /// Register the actual original callback, initially masked.
+    /// No setup can be obtained until this private owner is armed.
+    /// A failed group preflight can drop it without leaking DMA memory.
+    pub(crate) fn register(self, wake: Arc<dyn Kick>) -> Result<Registered> {
         let notification = Registration::new(self.setup.boot(), self.irq, wake)?;
-        Ok(Armed {
+        Ok(Registered {
+            notification,
+            setup: self.setup,
+            allocation: self.allocation,
+        })
+    }
+}
+
+/// Private, initially masked registration and coherent allocation.
+/// Drop synchronously destroys the IRQ before freeing unexposed memory.
+pub(crate) struct Registered {
+    notification: Registration,
+    setup: Setup,
+    allocation: CoherentAllocation<u32>,
+}
+
+impl Registered {
+    pub(super) fn wake(&self) -> Arc<dyn Kick> {
+        self.notification.cookie.wake.clone()
+    }
+
+    /// Retain the original resources across notification activation,
+    /// setup publication and any subsequent uncertain device state.
+    pub(crate) fn arm(self) -> Armed {
+        Armed {
             setup: self.setup,
             allocation: ManuallyDrop::new(self.allocation),
-            notification: ManuallyDrop::new(notification),
-        })
+            notification: ManuallyDrop::new(self.notification),
+        }
     }
 }
 

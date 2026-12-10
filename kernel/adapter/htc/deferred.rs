@@ -161,6 +161,9 @@ impl<P: Protocol> Controller<P> {
         } = delivery;
         match received.result {
             Ok(event) => {
+                // Ingress has already committed credit/control state.
+                // Wake the paired process owner outside all ingress locks.
+                self.kick_recovery();
                 if let Some(retired) = management {
                     drop(received.owner);
                     self.deliver_management(retired);

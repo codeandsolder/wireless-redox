@@ -36,6 +36,9 @@ use super::{
     spt, streaming,
 };
 
+#[path = "hif_start/umac.rs"]
+mod umac;
+
 const RINGS: [Kind; 3] = [Kind::Source, Kind::Destination, Kind::Status];
 const SLOTS: usize = 1 + PIPE_COUNT * RINGS.len();
 
@@ -595,6 +598,7 @@ struct State<P: htc::Protocol> {
     clock: Clock,
     group_wait: Wait,
     pending: Option<htc::Pending>,
+    recovery: Option<KBox<umac::Member>>,
     closed: bool,
     joined: bool,
     drained: bool,
@@ -828,6 +832,7 @@ impl<P: htc::Protocol> Owner<P> {
             clock: Clock::new(),
             group_wait: Wait::new(wait_ms),
             pending: None,
+            recovery: None,
             closed: false,
             joined: false,
             drained: false,
@@ -1514,6 +1519,9 @@ impl<P: htc::Protocol> Owner<P> {
     pub(super) fn close(&self) -> Result {
         let mut state = self.0.state.lock();
         state.closed = true;
+        if let Some(recovery) = &mut state.recovery {
+            recovery.close();
+        }
         state.controller.close();
         if let Some(runtime) = state.datapath.as_ref().and_then(|dp| dp.runtime.as_ref()) {
             runtime.close();
@@ -1543,6 +1551,9 @@ impl<P: htc::Protocol> Owner<P> {
             let mut state = self.0.state.lock();
             if !state.closed {
                 return Err(EBUSY);
+            }
+            if let Some(recovery) = &mut state.recovery {
+                recovery.join()?;
             }
             if let Some(hif) = &mut state.hif {
                 hif.join()?;
@@ -1584,12 +1595,16 @@ impl<P: htc::Protocol> Owner<P> {
         let State {
             controller,
             pending,
+            recovery,
             ..
         } = &mut *state;
         if let Some(frame) = pending {
             let _ = controller.cancel(frame);
         }
         drop(pending.take());
+        if let Some(recovery) = recovery {
+            recovery.drain(controller);
+        }
         state.drained = true;
         Ok(Drained { owner: self, proof })
     }
@@ -1615,6 +1630,10 @@ impl<P: htc::Protocol> Owner<P> {
         }
         state.datapath = None;
         state.storage.release(proof)?;
+        if let Some(recovery) = &mut state.recovery {
+            recovery.release(proof)?;
+        }
+        drop(state.recovery.take());
         if let Some(interrupts) = state.interrupts.take() {
             // SAFETY: original CE registration destroyed above; recovery
             // destroyed all NAPI registrations before this operation.
