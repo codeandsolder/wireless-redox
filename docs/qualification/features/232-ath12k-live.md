@@ -167,3 +167,8 @@ unrelated RX admission exception is resolved on this base.
 
 This independently qualified transport/AP evidence boundary is not a
 claim of group frontend attachment or physical firmware acceptance.
+
+Final fixture-only refactor `45f25c76` passed strict all-target ath12k
+Clippy (including mandatory must-use/allow reasons) and the combined
+focused suite: 20/20 broadcast TTLM and 122/122 CE owner tests.
+Production ARM64 inputs are unchanged from 1552be43.
