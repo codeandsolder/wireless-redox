@@ -21,7 +21,7 @@
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,1121 @@
+@@ -2199,6 +2206,1126 @@
  	}
  }
  
@@ -908,6 +908,9 @@
 +
 +	for (i = 0; i < ARRAY_SIZE(rings); i++) {
 +		base = rings[i];
++		if (ab->hw_rev == ATH12K_HW_QCN6432_HW10 &&
++		    base >= 0xa3c504 && base <= 0xa3c6b4)
++			base += 4;
 +		r[0] = ath12k_hif_read32(ab, base);
 +		r[1] = ath12k_hif_read32(ab, base + 4);
 +		r[2] = ath12k_hif_read32(ab, base + 8);
@@ -918,6 +921,8 @@
 +	}
 +	for (i = 0; i < ARRAY_SIZE(peer); i++) {
 +		base = peer[i];
++		if (ab->hw_rev == ATH12K_HW_QCN6432_HW10 && i < 4)
++			base += 4;
 +		off = i == 2 || i == 3 ? 0x14 : 0x1c;
 +		r[0] = ath12k_hif_read32(ab, base + off);
 +		r[1] = ath12k_hif_read32(ab, base + off + 4);
@@ -1143,7 +1148,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +3337,12 @@
+@@ -2215,6 +3342,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
