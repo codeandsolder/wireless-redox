@@ -12,9 +12,9 @@ use crate::{
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, key_program, mgmt_tx, peer,
     qmi_wlan::{Configuration, Route, RouteError},
-    regulatory, regulatory_policy, scan, spatial_reuse_control as sr_control, twt_dialog, vdev,
-    wmi, wmi_calibration, wmi_dfs, wmi_echo, wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory,
-    wmi_startup, wmi_vdev,
+    regulatory, regulatory_policy, scan, smps_control as smps, spatial_reuse_control as sr_control,
+    twt_dialog, vdev, wmi, wmi_calibration, wmi_dfs, wmi_echo, wmi_init, wmi_key, wmi_mgmt, wmi_peer,
+    wmi_regulatory, wmi_startup, wmi_vdev,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 use twt_dialog::owner as twt_owner;
@@ -65,6 +65,8 @@ pub enum Error {
     Peer(peer::Error),
     /// Spatial-reuse publication or authorization was rejected.
     SpatialReuse(sr_control::Error),
+    /// Original SMPS control authorization or ownership was rejected.
+    Smps(smps::Error),
     /// The operation requires the shared group peer registry.
     PeerRegistryRequired,
     /// Dependent peer ownership prevents the requested interface operation.
@@ -525,6 +527,10 @@ impl<T: Copy> ScratchFrame<T> {
 pub type SpatialReuseFrame = CommandFrame<36, Option<sr_control::StageTicket>>;
 /// Encoded WMI echo and its original boot-bound wire cookie.
 pub type EchoFrame = CommandFrame<{ wmi_echo::COMMAND_BYTES + 8 }, wmi_echo::Ticket>;
+/// Original firmware SMPS parameter command and controller ticket.
+pub type SmpsPolicyFrame = CommandFrame<28, smps::Ticket>;
+/// Original peer MIMO-PS projection and mapped HTC reservation.
+pub type SmpsPeerFrame = CommandFrame<36, peer::LinkId>;
 /// Encoded regulatory scan-list or hardware scan-start command.
 pub type ScanFrame<T = ControlTicket> = ScratchFrame<T>;
 /// Encoded key command; the caller must erase its original sensitive scratch.
@@ -596,6 +602,11 @@ enum Purpose {
     SpatialReuse {
         vdev_revision: u64,
         rf: bool,
+    },
+    Smps {
+        target: VifTarget,
+        vdev_revision: u64,
+        peer: Option<(peer::LinkId, u64)>,
     },
 }
 
@@ -2658,6 +2669,99 @@ impl Transport {
         })
     }
 
+    fn check_smps_target(&self, target: VifTarget) -> Result<vdev::Snapshot, Error> {
+        self.check_management_vif(target)?;
+        let snapshot = self.vdevs.snapshot(target)?;
+        if snapshot.state.phase != vdev::Phase::Up
+            || self.monitor_pending.is_some()
+            || matches!(self.monitor_mode(), Some(dp_lmac::MonitorMode::Capture(_)))
+        {
+            return Err(Error::Smps(smps::Error::Blocked));
+        }
+        Ok(snapshot)
+    }
+
+    /// Consume the original armed STA policy command and reserve its exact
+    /// acknowledged WMI service. The original controller must retain its
+    /// scope and ticket until actual publication or cancellation.
+    /// # Errors
+    /// Closed RF admission, wrong VDEV/boot, unsupported service or credits.
+    pub fn prepare_smps_policy(
+        &mut self,
+        command: smps::Command,
+    ) -> Result<SmpsPolicyFrame, Error> {
+        let ticket = command.ticket();
+        let target = ticket.target();
+        if self.check_smps_target(target)?.kind != Some(wmi_vdev::Kind::Station) {
+            return Err(Error::Smps(smps::Error::Blocked));
+        }
+        let ready = self.runtime_radio()?;
+        let caps = self.phy_capabilities().ok_or(Error::RadioNotReady)?;
+        if !caps.services.contains(smps::SERVICE) {
+            return Err(Error::Smps(smps::Error::Unsupported));
+        }
+        let payload = command.bytes();
+        let mut frame = [0; 28];
+        frame[8..].copy_from_slice(payload);
+        let mut reservation = self.reserve(ready.plan().endpoint(), payload.len())?;
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        reservation.purpose = Purpose::Smps {
+            target,
+            vdev_revision: self.vdev_revision,
+            peer: None,
+        };
+        Ok(CommandFrame {
+            frame,
+            reservation,
+            ticket,
+        })
+    }
+
+    /// Reserve the original live peer's MIMO-PS projection. The caller
+    /// retains shared MAC/RF serialization and revalidates the projection
+    /// immediately before CE publication. CE independently checks the
+    /// firmware peer and VDEV revisions, including reassociation.
+    /// # Errors
+    /// Stale projection, wrong VDEV role/address, closed RF or credits.
+    pub fn prepare_smps_peer(
+        &mut self,
+        projection: &smps::PeerProjection,
+        peers: &peer::Registry<'_>,
+        authority: &wireless_mac80211::smps::Authority,
+        ctx: wireless_mac80211::smps::Context,
+        local_tx_nss: wireless_mac80211::smps::Streams,
+    ) -> Result<SmpsPeerFrame, Error> {
+        projection
+            .validate(peers, authority, ctx, local_tx_nss)
+            .map_err(Error::Smps)?;
+        let peer = projection.peer();
+        let target = peer.spec.vif;
+        let snapshot = self.check_smps_target(target)?;
+        let role = match authority.role() {
+            wireless_mac80211::smps::Role::Station => wmi_vdev::Kind::Station,
+            wireless_mac80211::smps::Role::Ap => wmi_vdev::Kind::Ap,
+        };
+        if snapshot.kind != Some(role) || snapshot.address != authority.addresses().local {
+            return Err(Error::Smps(smps::Error::Identity));
+        }
+        let endpoint = self.runtime_radio()?.plan().endpoint();
+        let payload = projection.bytes();
+        let mut frame = [0; 36];
+        frame[8..].copy_from_slice(payload);
+        let mut reservation = self.reserve(endpoint, payload.len())?;
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        reservation.purpose = Purpose::Smps {
+            target,
+            vdev_revision: self.vdev_revision,
+            peer: Some((peer.link, projection.peer_revision())),
+        };
+        Ok(CommandFrame {
+            frame,
+            reservation,
+            ticket: peer.link,
+        })
+    }
+
     fn check_peer_drain(
         peers: Option<&peer::Registry<'_>>,
         target: VifTarget,
@@ -3019,6 +3123,25 @@ impl Transport {
                     Ok(None)
                 }
             }
+            Purpose::Smps {
+                target,
+                vdev_revision,
+                peer,
+            } if publish => {
+                if vdev_revision != self.vdev_revision {
+                    return Err(Error::Smps(smps::Error::Identity));
+                }
+                self.check_smps_target(target)?;
+                if let Some((link, revision)) = peer {
+                    let peers = peers.ok_or(Error::PeerRegistryRequired)?;
+                    if peers.live_link(link)?.spec.vif != target
+                        || peers.tx_revision(link)? != revision
+                    {
+                        return Err(Error::Smps(smps::Error::Identity));
+                    }
+                }
+                Ok(None)
+            }
             Purpose::Key(serial) => self.validate_key(serial, peers, publish).map(Some),
             Purpose::Management(identity) if publish => {
                 self.check_management_vif(identity.target).map(|()| None)
@@ -3271,6 +3394,9 @@ impl Transport {
                     || matches!(id.get(), 0x3e001..=0x3e009)
                     || sr_control::owns_command(payload)
                     || wmi_echo::owns(id)
+                    // Peer parameter selectors must be individually typed;
+                    // the target's nominal force-mode command is a stub.
+                    || matches!(id.get(), 0x22001 | smps::PARAM | smps::PEER_PARAM)
                     || matches!(
                         id,
                         wmi::MessageId::CAL_VERSION_QUERY
@@ -3384,7 +3510,8 @@ impl Transport {
                 | Purpose::Peer(_)
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
-                | Purpose::SpatialReuse { .. },
+                | Purpose::SpatialReuse { .. }
+                | Purpose::Smps { .. },
             ) => Ok(None),
             _ => Err(Error::ControlState),
         }
@@ -3483,7 +3610,8 @@ impl Transport {
                 | Purpose::Peer(_)
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
-                | Purpose::SpatialReuse { .. },
+                | Purpose::SpatialReuse { .. }
+                | Purpose::Smps { .. },
             ) => Ok(None),
             _ => Err(Error::ControlState),
         }
@@ -3547,7 +3675,8 @@ impl Transport {
             | Purpose::Peer(_)
             | Purpose::TwtRadio(_)
             | Purpose::TwtDialog(_)
-            | Purpose::SpatialReuse { .. } => None,
+            | Purpose::SpatialReuse { .. }
+            | Purpose::Smps { .. } => None,
         };
         let state = self.state_mut(reservation.header.endpoint);
         if state.binding.is_none() || reservation.credits > state.reserved {
