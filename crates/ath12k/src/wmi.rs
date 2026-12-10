@@ -84,6 +84,11 @@ impl MessageId {
     /// Peer deletion confirmation event.
     pub const PEER_DELETED: Self = Self(0x6007);
 
+    /// Manual single-user UL trigger command / trigger feedback event.
+    pub const UL_OFDMA_SU: Self = Self(0x4d001);
+    /// Manual multi-user UL trigger command / RX user information event.
+    pub const UL_OFDMA_MU: Self = Self(0x4d002);
+
     /// Validate that an identifier fits the 24-bit WMI header field.
     #[must_use = "the identifier must fit the wire field"]
     pub const fn new(value: u32) -> Option<Self> {

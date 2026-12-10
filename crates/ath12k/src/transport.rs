@@ -2613,6 +2613,7 @@ impl Transport {
                     || wmi_peer::is_command(id)
                     || wmi_regulatory::is_command(id)
                     || wmi_dfs::is_command(id)
+                    || crate::ul_ofdma::is_command(id)
                     || sr_control::owns_command(payload)
                     || matches!(
                         id,
