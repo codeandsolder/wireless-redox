@@ -1891,7 +1891,7 @@ fn fitted_cold_boot_mapping_covers_held_out_original_beacon() -> TestResult {
     };
     // Full raw64 count, independent semantic clock qualification and
     // test-only zero integer anchor residual. No inferred RF boundary.
-    let packet = checked(binding.from_reference(evidence, Boundary::Unknown, &reference))?;
+    let packet = checked(binding.resolve_reference(evidence, Boundary::Unknown, &reference))?;
     let projected = checked(mapping.project_packet(packet.timestamp))?;
     assert!(
         checked(projected.relative_to(Stamp {
@@ -2484,7 +2484,7 @@ fn assert_ppdu_clock_binding(
         ticks_per_count: nz(1),
         residual_ns: checked(Interval::new(-1000, 1000))?,
     };
-    let observation = checked(binding.from_reference(evidence, Boundary::Unknown, &reference))?;
+    let observation = checked(binding.resolve_reference(evidence, Boundary::Unknown, &reference))?;
     assert_eq!(observation.timestamp.domain(), domain);
     assert_eq!(observation.timestamp.boundary(), Boundary::Unknown);
     assert_eq!(observation.timestamp.time().anchor().ticks, start);
@@ -2504,7 +2504,7 @@ fn assert_ppdu_clock_binding(
         nz(1),
     ))?;
     assert_eq!(
-        stale_binding.from_reference(evidence, Boundary::Unknown, &reference),
+        stale_binding.resolve_reference(evidence, Boundary::Unknown, &reference),
         Err(Error::Identity)
     );
     assert_eq!(
