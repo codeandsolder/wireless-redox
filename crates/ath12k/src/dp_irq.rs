@@ -702,7 +702,7 @@ impl Gate {
 
     /// A reversible scheduling pause has retired all original tickets.
     /// It does not imply host-producer join or physical DMA isolation.
-    #[must_use]
+    #[must_use = "do not advance until every original scheduling ticket retires"]
     pub fn paused_drained(&self) -> bool {
         self.phase == Phase::Paused && self.lanes.iter().all(|lane| lane.state == State::Idle)
     }

@@ -695,6 +695,75 @@ mod dialog_publication {
     }
 
     #[test]
+    fn radar_handoff_invalidates_prepared_twt_dialog_before_ce_publication() -> Test {
+        with_peer_registry(|peers| {
+            let mut f = Fixture::new(peers)?;
+            let submission = f.setup(peers, 0, 1)?;
+            let initial = f.transport.available(f.endpoint);
+            let (ticket, mut pending) = f.prepare(peers, &submission)?;
+            let reserved = f.transport.available(f.endpoint);
+            let backend = Backend::default();
+            let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+            let mut tx = check(Tx::new(&mut Some((
+                initialize(HTC_PIPE)?.tx.ok_or("source")?,
+                backend.clone(),
+                &mut slots,
+            ))))?;
+            let receipt = regulatory_fixture::radar(&mut f.transport, f.endpoint)?;
+            // No CE publication while radar handling owns the RF gate.
+            assert!(
+                f.transport
+                    .publish_twt_dialog(
+                        &mut f.dialogs,
+                        &f.authority,
+                        peers,
+                        ticket,
+                        |transport, peers| tx.submit_htc(
+                            HTC_PIPE,
+                            transport,
+                            &mut pending,
+                            Some(peers)
+                        ),
+                    )
+                    .is_err()
+            );
+            check(f.transport.complete_radar(receipt))?;
+            assert!(f.transport.rf_programmed());
+            // Completing radar delivery cannot resurrect the old CE reservation.
+            let result = check(f.transport.publish_twt_dialog(
+                &mut f.dialogs,
+                &f.authority,
+                peers,
+                ticket,
+                |transport, peers| tx.submit_htc(HTC_PIPE, transport, &mut pending, Some(peers)),
+            ))?;
+            assert_eq!(
+                result,
+                Err(IoError::Owner(wireless_ath12k::ce_owner::Error::Transport(
+                    Error::RegulatoryState(wireless_ath12k::regulatory::Error::Stale)
+                )))
+            );
+            assert!(pending[0].is_some());
+            assert_eq!(f.transport.available(f.endpoint), reserved);
+            assert!(
+                !backend
+                    .0
+                    .borrow()
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, super::super::Event::Head(_)))
+            );
+            let send = pending[0].take().ok_or("retained reservation")?;
+            check(f.transport.cancel(send.reservation, Some(peers)))?;
+            check(f.dialogs.cancel(&mut f.authority, &submission))?;
+            assert_eq!(f.transport.available(f.endpoint), initial);
+            let next = f.setup(peers, 0, 2)?;
+            f.publish(peers, &next)?;
+            Ok(())
+        })
+    }
+
+    #[test]
     fn twt_dialog_publication_stamps_prepublication_events_and_separates_ack() -> Test {
         with_peer_registry(|peers| {
             let mut f = Fixture::new(peers)?;

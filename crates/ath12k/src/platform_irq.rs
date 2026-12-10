@@ -140,7 +140,7 @@ impl Routing {
     /// This is a separate candidate on both Wave7 chips, not an MSI
     /// descriptor, firmware selector, registered handler or proof of
     /// physical delivery.
-    #[must_use]
+    #[must_use = "use the exact original dedicated interrupt line"]
     pub const fn umac_reset_irq(&self) -> Option<NonZeroU32> {
         self.umac_reset
     }
@@ -216,7 +216,7 @@ pub struct RecoveryGate {
 
 impl RecoveryGate {
     /// Start with the exact original line registered with `NO_AUTOEN`.
-    #[must_use]
+    #[must_use = "retain the returned owner or validated protocol value"]
     pub const fn new(boot: crate::transport::BootIdentity, line: NonZeroU32) -> Self {
         Self {
             boot,
@@ -308,31 +308,31 @@ impl RecoveryGate {
     }
 
     /// The original registration has never been enabled.
-    #[must_use]
+    #[must_use = "distinguish initial registration from a pending interrupt"]
     pub fn initially_masked(&self) -> bool {
         self.phase == RecoveryPhase::Masked
     }
 
     /// Delivery is enabled; no notification is outstanding.
-    #[must_use]
+    #[must_use = "check actual interrupt gate state"]
     pub fn enabled(&self) -> bool {
         self.phase == RecoveryPhase::Enabled
     }
 
     /// One actual interrupt is owned by the process consumer.
-    #[must_use]
+    #[must_use = "retain the original outstanding notification"]
     pub fn pending(&self) -> bool {
         self.phase == RecoveryPhase::Pending
     }
 
     /// This boot's gate is permanently closed.
-    #[must_use]
+    #[must_use = "respect permanent closure of the original gate"]
     pub const fn closed(&self) -> bool {
         matches!(self.phase, RecoveryPhase::Closed | RecoveryPhase::Joined)
     }
 
     /// The actual original hard callback has synchronized.
-    #[must_use]
+    #[must_use = "establish actual callback or queue retirement"]
     pub fn joined(&self) -> bool {
         self.phase == RecoveryPhase::Joined
     }

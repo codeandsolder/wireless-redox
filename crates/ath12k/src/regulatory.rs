@@ -36,7 +36,7 @@ pub struct ProgramIdentity {
 
 impl ProgramIdentity {
     /// Original acknowledged physical radio.
-    #[must_use]
+    #[must_use = "bind the value to its original physical radio"]
     pub const fn radio(self) -> Radio {
         self.radio
     }
@@ -65,19 +65,19 @@ pub struct Program<S> {
 
 impl<S: AsRef<[ScanChannel]>> Program<S> {
     /// Identity of this exact replace/append program, including host revision.
-    #[must_use]
+    #[must_use = "correlate the original immutable program publication"]
     pub const fn ticket(&self) -> ControlTicket {
         self.ticket
     }
 
     /// The physical radio for which the immutable scan list was built.
-    #[must_use]
+    #[must_use = "bind the value to its original physical radio"]
     pub const fn radio(&self) -> Radio {
         self.list.radio()
     }
 
     /// Identity of the exact immutable list, including its original rules.
-    #[must_use]
+    #[must_use = "retain the original correlated service or program identity"]
     pub const fn identity(&self) -> ProgramIdentity {
         ProgramIdentity {
             radio: self.radio(),

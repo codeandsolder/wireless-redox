@@ -199,7 +199,7 @@ impl<B: AsRef<[u8]>> Lane<B> {
 
     /// The original lane is waiting for an unsolicited indication or
     /// peer capabilities, rather than a correlated command response.
-    #[must_use]
+    #[must_use = "retain the original asynchronous startup wait"]
     pub const fn startup_wait(&self) -> Option<Waiting> {
         if self.closed || self.retiring || self.flight.is_some() {
             return None;
@@ -293,7 +293,7 @@ impl<B: AsRef<[u8]>> Lane<B> {
     /// Identity of the original running service when its diagnostic lane
     /// is idle. No new service lookup or boot is permitted in retirement.
     /// The caller still owes the external producer-join barrier.
-    #[must_use]
+    #[must_use = "bind the diagnostic to the original live service"]
     pub const fn diagnostic_origin(&self) -> Option<Identity> {
         if self.closed || self.flight.is_some() || self.diagnostic.is_some() {
             return None;

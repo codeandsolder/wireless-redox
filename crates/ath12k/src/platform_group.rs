@@ -121,7 +121,7 @@ impl Topology {
     /// topology is not sufficient to authorize this board's powered
     /// recovery sequence (standalone or larger groups need their own
     /// physical backend).
-    #[must_use]
+    #[must_use = "qualify the actual paired physical topology"]
     pub const fn wave7_pair(&self) -> bool {
         matches!(
             self.ordered,
@@ -175,7 +175,7 @@ impl Binding {
     /// QDSS configuration-missing for IPQ5332, and the actual root DT
     /// model for QCN6432. Neither uses the internal sleep clock.
     /// Memory mode and completed calibration remain platform-owned.
-    #[must_use]
+    #[must_use = "use the settings for the original physical radio"]
     pub fn host_settings(
         self,
         memory_mode: u8,
@@ -368,7 +368,7 @@ enum RecoveryIntent {
 
 impl BootProgress {
     /// Start with no member ready, including on an automatic restart.
-    #[must_use]
+    #[must_use = "retain the returned owner or validated protocol value"]
     pub const fn new(inventory: Inventory) -> Self {
         Self {
             inventory,
@@ -378,7 +378,7 @@ impl BootProgress {
     }
 
     /// Whether this notification belongs to the current epoch.
-    #[must_use]
+    #[must_use = "reject notifications outside the original boot inventory"]
     pub fn contains(&self, boot: BootIdentity) -> bool {
         self.inventory.contains(boot)
     }
@@ -428,7 +428,7 @@ impl BootProgress {
     }
 
     /// Whether ordinary admission is permanently invalidated.
-    #[must_use]
+    #[must_use = "do not reopen a terminally invalidated owner"]
     pub const fn invalidated(&self) -> bool {
         !matches!(self.intent, RecoveryIntent::Live)
     }
@@ -436,13 +436,13 @@ impl BootProgress {
     /// Whether this exact original epoch still permits a successor.
     /// Recheck at commit, not just before private preparation. The caller
     /// also owes the complete physical retirement proof and producer join.
-    #[must_use]
+    #[must_use = "recheck restart admission at the commit boundary"]
     pub const fn restart_allowed(&self) -> bool {
         matches!(self.intent, RecoveryIntent::Restart)
     }
 
     /// Every populated physical slot actually reached runtime.
-    #[must_use]
+    #[must_use = "require actual runtime readiness of every member"]
     pub fn complete(&self) -> bool {
         self.inventory
             .boots()
@@ -628,7 +628,7 @@ impl Bindings {
     }
 
     /// The original Linux topology remains immutable across firmware boots.
-    #[must_use]
+    #[must_use = "retain the immutable original Linux topology"]
     pub const fn topology(&self) -> &Topology {
         &self.topology
     }

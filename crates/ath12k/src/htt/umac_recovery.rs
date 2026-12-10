@@ -255,7 +255,7 @@ const fn stage(mask: u32) -> Option<Stage> {
 
 impl Observation {
     /// Original retained mailbox identity.
-    #[must_use]
+    #[must_use = "bind work to the original recovery mailbox"]
     pub const fn setup(self) -> Setup {
         self.setup
     }
@@ -397,31 +397,31 @@ pub struct StagePermit {
 
 impl StagePermit {
     /// Original published mailbox and physical boot.
-    #[must_use]
+    #[must_use = "bind work to the original recovery mailbox"]
     pub const fn setup(&self) -> Setup {
         self.setup
     }
 
     /// Original paired member whose matching request authorizes this stage.
-    #[must_use]
+    #[must_use = "retain the original paired member identity"]
     pub const fn peer(&self) -> Setup {
         self.peer
     }
 
     /// Exact group recovery serial.
-    #[must_use]
+    #[must_use = "preserve the original host observation order"]
     pub const fn serial(&self) -> NonZeroU64 {
         self.serial
     }
 
     /// Only this host operation is authorized.
-    #[must_use]
+    #[must_use = "perform only the authorized original recovery stage"]
     pub const fn stage(&self) -> Stage {
         self.stage
     }
 
     /// Absolute monotonic limit; backend work must be bounded by it.
-    #[must_use]
+    #[must_use = "honor the original absolute recovery deadline"]
     pub const fn deadline_ns(&self) -> u64 {
         self.deadline_ns
     }
@@ -585,14 +585,14 @@ impl Pair {
 
     /// Absolute deadline of the current in-flight recovery phase. The
     /// original worker must schedule a wake at this time even without IRQs.
-    #[must_use]
+    #[must_use = "honor the original absolute recovery deadline"]
     pub const fn deadline_ns(&self) -> Option<u64> {
         self.deadline_ns
     }
 
     /// True only when a changing sample or final ACK clearance needs
     /// another observation without an assured producer notification.
-    #[must_use]
+    #[must_use = "resample only when coherent mailbox observation was unstable"]
     pub const fn needs_observation_retry(&self) -> bool {
         self.retry_observation
     }

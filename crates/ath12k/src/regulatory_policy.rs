@@ -77,7 +77,7 @@ impl Policy {
     }
 
     /// Selected normalized RF power category for this physical band.
-    #[must_use]
+    #[must_use = "retain the normalized physical RF power category"]
     pub const fn power_class(self, band: Band) -> Option<rf::PowerClass> {
         match self.set(band) {
             Some(set) => Some(rule_class(set)),
