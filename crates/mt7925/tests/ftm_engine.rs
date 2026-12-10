@@ -715,104 +715,197 @@ fn captured_status_transition_does_not_admit_preceding_phy_registers() {
     );
 }
 
+const NATIVE_BURSTS: &[(u8, u8, bool, &[i64])] = &[
+    (
+        6,
+        6,
+        false,
+        &[1_766_355, 1_766_662, 1_769_127, 1_832_040, 1_761_967],
+    ),
+    (
+        1,
+        6,
+        false,
+        &[1_814_703, 1_816_123, 1_816_444, 1_815_768, 1_815_455],
+    ),
+    (
+        11,
+        6,
+        false,
+        &[1_801_631, 1_768_417, 2_193_191, 1_766_454, 1_763_811],
+    ),
+    (
+        6,
+        6,
+        false,
+        &[1_796_641, 1_799_326, 1_796_875, 1_796_751, 1_798_000],
+    ),
+    (
+        6,
+        6,
+        false,
+        &[1_768_454, 1_773_413, 1_770_014, 1_765_352, 1_766_967],
+    ),
+    (
+        6,
+        6,
+        false,
+        &[1_765_283, 1_760_285, 2_188_780, 1_764_397, 1_773_392],
+    ),
+    (
+        6,
+        6,
+        false,
+        &[1_768_087, 1_766_960, 1_767_249, 1_767_270, 1_764_860],
+    ),
+    (
+        6,
+        12,
+        true,
+        &[
+            1_762_483, 1_757_030, 1_828_823, 1_757_058, 2_185_675, 1_758_367, 1_756_963, 1_760_800,
+            1_759_066, 2_182_735, 2_184_655, 1_823_748,
+        ],
+    ),
+];
+
+fn native_capture_frame<'a>(
+    data: &mut &'a [u8],
+) -> Result<
+    (
+        wireless_mt7925::mac_rx::Metadata,
+        wireless_ieee80211::ranging::Ftm<'a>,
+    ),
+    String,
+> {
+    use wireless_ieee80211::{frame::Frame, ranging::Ftm};
+    use wireless_mt7925::mac_rx;
+    let (len, rest) = data.split_first_chunk::<2>().ok_or("frame length")?;
+    let (raw, rest) = rest
+        .split_at_checked(usize::from(u16::from_le_bytes(*len)))
+        .ok_or("frame")?;
+    *data = rest;
+    let rx = mac_rx::parse(raw.chunks(7)).map_err(|e| format!("{e:?}"))?;
+    let frame = Ftm::parse(Frame::parse(&raw[rx.offset..]).map_err(|e| format!("{e:?}"))?)
+        .map_err(|e| format!("{e:?}"))?;
+    Ok((rx, frame))
+}
+
+fn native_capture_pair(
+    data: &mut &[u8],
+    rx: &wireless_mt7925::mac_rx::Metadata,
+    frame: wireless_ieee80211::ranging::Ftm<'_>,
+) -> Result<wireless_mt7925::ftm::Pair, String> {
+    use wireless_ieee80211::scatter::Span;
+    use wireless_mt7925::ftm::{
+        Pair, TimingReport,
+        correction::{SecondLane, TableAdjustment, TimestampCorrection},
+        fine::FineEstimate,
+    };
+    let (tmr, rest) = data.split_first_chunk::<48>().ok_or("timing report")?;
+    let (timing, rest) = rest.split_first_chunk::<55>().ok_or("timing inputs")?;
+    *data = rest;
+    let input = TimingReport::parse(Span::linear(tmr))
+        .map_err(|e| format!("{e:?}"))?
+        .input();
+    assert_eq!(
+        input.rx_vector_candidate().map(core::num::NonZeroU8::get),
+        Some(rx.rx_vector_sequence())
+    );
+    assert_eq!(input.address, frame.header().addresses.transmitter);
+    let mut words = [0; 8];
+    let (phy_words, trailing) = timing[..32].as_chunks::<4>();
+    assert_eq!(trailing, []);
+    for (dst, bytes) in words.iter_mut().zip(phy_words) {
+        *dst = u32::from_le_bytes(*bytes);
+    }
+    let phy = PhyTimingInput {
+        words: words[..7].try_into().map_err(|_| "PHY words")?,
+        width_config: words[7],
+    };
+    let fine = FineEstimate::new(i16::from_le_bytes(
+        timing[32..34].try_into().map_err(|_| "fine")?,
+    ))
+    .ok_or("fine domain")?;
+    let table = TableAdjustment::from_gate(timing[34], None).ok_or("table gate")?;
+    let bias = i32::from_le_bytes(timing[35..39].try_into().map_err(|_| "bias")?);
+    let expected_pair = Pair {
+        first: u64::from_le_bytes(timing[39..47].try_into().map_err(|_| "first")?),
+        second: u64::from_le_bytes(timing[47..55].try_into().map_err(|_| "second")?),
+    };
+    let correction =
+        TimestampCorrection::calculate(input, SecondLane::Ordinary(phy), fine, table, bias)
+            .ok_or("correction")?;
+    assert_eq!(correction.pair, expected_pair);
+    assert_eq!(correction.next_bias, bias);
+    Ok(correction.pair)
+}
+
+fn check_native_feedback(
+    frame: wireless_ieee80211::ranging::Ftm<'_>,
+    token: u8,
+    prior: wireless_mt7925::ftm::Pair,
+    expected: i64,
+) -> Result<(), String> {
+    let feedback = frame.feedback().ok_or("missing feedback")?;
+    assert_eq!(feedback.token.get(), token);
+    let local = prior.reporting_ticks().map_err(|e| format!("{e:?}"))?;
+    let local = i64::try_from(local.first - local.second).map_err(|_| "local")?;
+    let remote =
+        i64::try_from(feedback.toa.ticks() - feedback.tod.ticks()).map_err(|_| "remote")?;
+    assert_eq!(remote - local, expected);
+    assert_eq!(feedback.tod.error().to_wire(), [0; 2]);
+    assert_eq!(feedback.toa.error().to_wire(), [0; 2]);
+    Ok(())
+}
+
 #[test]
 fn captured_native_bursts_match_original_timestamps_and_peer_followups() -> Result<(), String> {
-    use wireless_ieee80211::{frame::Frame, ranging::Ftm, scatter::Span};
-    use wireless_mt7925::{
-        ftm::{
-            Pair, TimingReport,
-            correction::{SecondLane, TableAdjustment, TimestampCorrection},
-            fine::FineEstimate,
-        },
-        mac_rx,
-    };
-
-    // Six actual six-frame bursts (NZPjJa, yeedP0, TXi7uu, 4PofjS, G99Zfn, AUNG55).
-    // Records retain original RX frame, TMR packet, coherent PHY words,
-    // firmware-oracle fine result, actual table gate/bias and original
-    // RV32 timestamp lanes. These are nominal diagnostic intervals.
+    use core::num::NonZeroU8;
+    // Eight actual bursts, including a terminal feedback without its own TMR.
+    // Original RX frame, TMR, coherent PHY words, oracle fine/lanes and
+    // table/bias. Nominal diagnostic intervals, not calibrated range.
     let mut data = &include_bytes!("ftm/native-burst.bin")[..];
-    let expected = [
-        (
-            6,
-            [1_766_355_i64, 1_766_662, 1_769_127, 1_832_040, 1_761_967],
-        ),
-        (1, [1_814_703, 1_816_123, 1_816_444, 1_815_768, 1_815_455]),
-        (11, [1_801_631, 1_768_417, 2_193_191, 1_766_454, 1_763_811]),
-        (6, [1_796_641, 1_799_326, 1_796_875, 1_796_751, 1_798_000]),
-        (6, [1_768_454, 1_773_413, 1_770_014, 1_765_352, 1_766_967]),
-        (6, [1_765_283, 1_760_285, 2_188_780, 1_764_397, 1_773_392]),
-    ];
-    for (channel, residuals) in expected {
-        let (header, rest) = data.split_first_chunk::<2>().ok_or("burst header")?;
-        assert_eq!(*header, [channel, 6]);
+    for &(channel, count, terminal, residuals) in NATIVE_BURSTS {
+        let (header, rest) = data.split_first_chunk::<3>().ok_or("burst header")?;
+        assert_eq!(*header, [channel, count, u8::from(terminal)]);
         data = rest;
-        let mut previous: Option<(u8, Pair)> = None;
+        let mut previous = None;
         let mut matched = 0;
-        for dialog in [Some(12), Some(13), Some(14), Some(15), Some(16), None] {
-            let (len, rest) = data.split_first_chunk::<2>().ok_or("frame length")?;
-            let (raw, rest) = rest
-                .split_at_checked(usize::from(u16::from_le_bytes(*len)))
-                .ok_or("frame")?;
-            let (tmr, rest) = rest.split_first_chunk::<48>().ok_or("timing report")?;
-            let (timing, rest) = rest.split_first_chunk::<55>().ok_or("timing inputs")?;
+        for index in 0..count {
+            let dialog = if !terminal && index + 1 == count {
+                None
+            } else {
+                Some(12 + index)
+            };
+            let (rx, frame) = native_capture_frame(&mut data)?;
+            let pair = native_capture_pair(&mut data, &rx, frame)?;
+            if let Some((token, prior)) = previous.take() {
+                check_native_feedback(frame, token, prior, residuals[matched])?;
+                matched += 1;
+            } else {
+                assert_eq!(dialog, Some(12));
+                assert_eq!(frame.feedback(), None);
+            }
+            assert_eq!(frame.dialog().map(NonZeroU8::get), dialog);
+            previous = dialog.map(|token| (token, pair));
+        }
+        if terminal {
+            let (times, rest) = data
+                .split_first_chunk::<16>()
+                .ok_or("terminal timestamps")?;
+            let arrival = u64::from_le_bytes(times[..8].try_into().map_err(|_| "arrival")?);
+            let end = u64::from_le_bytes(times[8..].try_into().map_err(|_| "end")?);
+            assert_eq!(end - arrival, 2_016);
             data = rest;
-            let rx = mac_rx::parse(raw.chunks(7)).map_err(|e| format!("{e:?}"))?;
-            let frame = Ftm::parse(Frame::parse(&raw[rx.offset..]).map_err(|e| format!("{e:?}"))?)
-                .map_err(|e| format!("{e:?}"))?;
-            let input = TimingReport::parse(Span::linear(tmr))
-                .map_err(|e| format!("{e:?}"))?
-                .input();
-            assert_eq!(
-                input.rx_vector_candidate().map(core::num::NonZeroU8::get),
-                Some(rx.rx_vector_sequence())
-            );
-            assert_eq!(input.address, frame.header().addresses.transmitter);
-            let mut words = [0; 8];
-            let (phy_words, trailing) = timing[..32].as_chunks::<4>();
-            assert_eq!(trailing, []);
-            for (dst, bytes) in words.iter_mut().zip(phy_words) {
-                *dst = u32::from_le_bytes(*bytes);
-            }
-            let phy = PhyTimingInput {
-                words: words[..7].try_into().map_err(|_| "PHY words")?,
-                width_config: words[7],
-            };
-            let fine = FineEstimate::new(i16::from_le_bytes(
-                timing[32..34].try_into().map_err(|_| "fine")?,
-            ))
-            .ok_or("fine domain")?;
-            let table = TableAdjustment::from_gate(timing[34], None).ok_or("table gate")?;
-            let bias = i32::from_le_bytes(timing[35..39].try_into().map_err(|_| "bias")?);
-            let expected_pair = Pair {
-                first: u64::from_le_bytes(timing[39..47].try_into().map_err(|_| "first")?),
-                second: u64::from_le_bytes(timing[47..55].try_into().map_err(|_| "second")?),
-            };
-            let correction =
-                TimestampCorrection::calculate(input, SecondLane::Ordinary(phy), fine, table, bias)
-                    .ok_or("correction")?;
-            assert_eq!(correction.pair, expected_pair);
-            assert_eq!(correction.next_bias, bias);
-            match (previous.take(), frame.feedback()) {
-                (None, None) => assert_eq!(dialog, Some(12)),
-                (Some((token, prior)), Some(feedback)) => {
-                    assert_eq!(feedback.token.get(), token);
-                    let local = prior.reporting_ticks().map_err(|e| format!("{e:?}"))?;
-                    let local = i64::try_from(local.first - local.second).map_err(|_| "local")?;
-                    let remote = i64::try_from(feedback.toa.ticks() - feedback.tod.ticks())
-                        .map_err(|_| "remote")?;
-                    assert_eq!(remote - local, residuals[matched]);
-                    assert_eq!(feedback.tod.error().to_wire(), [0; 2]);
-                    assert_eq!(feedback.toa.error().to_wire(), [0; 2]);
-                    matched += 1;
-                }
-                _ => return Err("unmatched prior dialog".into()),
-            }
-            assert_eq!(frame.dialog().map(core::num::NonZeroU8::get), dialog);
-            previous = dialog.map(|token| (token, correction.pair));
+            let (_, frame) = native_capture_frame(&mut data)?;
+            assert_eq!(frame.dialog(), None);
+            let (token, prior) = previous.take().ok_or("prior terminal exchange")?;
+            check_native_feedback(frame, token, prior, residuals[matched])?;
+            matched += 1;
         }
         assert!(previous.is_none());
-        assert_eq!(matched, 5);
+        assert_eq!(matched, residuals.len());
     }
     assert_eq!(data, []);
     Ok(())
