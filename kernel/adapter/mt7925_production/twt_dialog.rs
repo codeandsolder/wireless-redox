@@ -236,21 +236,23 @@ pub(crate) fn read_published_table<P: Frontend>(
 
 /// Read scheduler context and both heaps for the exact joined operation.
 #[inline(never)]
-pub(crate) fn read_published_scheduler<P: Frontend>(
+pub(crate) fn read_published_scheduler<'a, P: Frontend>(
     port: &Port<P>,
     layout: wireless_mt7925::twt_dialog::diagnostic::Layout,
     publication: &wireless_mt7925::twt_dialog::diagnostic::Publication,
-) -> core::result::Result<wireless_mt7925::twt_dialog::diagnostic::Observation<wireless_mt7925::twt_dialog::diagnostic::scheduler::PublishedSample>, Failure> {
-    read_guarded(port, publication.binding(), layout, |read| layout.observe_published_scheduler(publication, read))
+    scratch: &'a mut wireless_mt7925::twt_dialog::diagnostic::scheduler::Scratch,
+) -> core::result::Result<wireless_mt7925::twt_dialog::diagnostic::Observation<wireless_mt7925::twt_dialog::diagnostic::scheduler::PublishedSample<'a>>, Failure> {
+    read_guarded(port, publication.binding(), layout, |read| layout.observe_published_scheduler(publication, scratch, read))
 }
 
 /// Standalone physical qualification of row/context/heap layout.
 #[inline(never)]
-pub(crate) fn read_scheduler<P: Frontend>(
+pub(crate) fn read_scheduler<'a, P: Frontend>(
     port: &Port<P>,
     binding: TsfBinding,
     layout: wireless_mt7925::twt_dialog::diagnostic::Layout,
     index: u8,
-) -> core::result::Result<wireless_mt7925::twt_dialog::diagnostic::Observation<wireless_mt7925::twt_dialog::diagnostic::scheduler::Sample>, Failure> {
-    read_guarded(port, binding, layout, |read| layout.observe_scheduler(binding, index, read))
+    scratch: &'a mut wireless_mt7925::twt_dialog::diagnostic::scheduler::Scratch,
+) -> core::result::Result<wireless_mt7925::twt_dialog::diagnostic::Observation<wireless_mt7925::twt_dialog::diagnostic::scheduler::Sample<'a>>, Failure> {
+    read_guarded(port, binding, layout, |read| layout.observe_scheduler(binding, index, scratch, read))
 }

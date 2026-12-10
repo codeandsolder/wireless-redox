@@ -210,15 +210,54 @@ impl Snapshot {
     }
 }
 
-/// Two bounded scheduler observations of an original global row.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Sample {
-    binding: TsfBinding,
-    index: u8,
+/// Caller-owned storage for two complete firmware snapshots.
+///
+/// Allocate this outside the kernel stack before entering a sleepable
+/// Port transaction. A returned sample borrows the storage, preventing
+/// another read from replacing its evidence while it is still in use.
+#[derive(Debug)]
+pub struct Scratch {
     snapshots: [Snapshot; 2],
 }
 
-impl Sample {
+impl Scratch {
+    /// Empty storage, not a qualified observation.
+    #[must_use]
+    pub const fn new() -> Self {
+        const EMPTY_HEAP: HeapScan = HeapScan {
+            before: 0,
+            after: 0,
+            matches: 0,
+            first: None,
+            pointer_changed: false,
+            unavailable: false,
+        };
+        Self {
+            snapshots: [Snapshot {
+                index: 0,
+                row: TableEntry([0; 80]),
+                context: None,
+                heaps: [EMPTY_HEAP; 2],
+            }; 2],
+        }
+    }
+}
+
+impl Default for Scratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Two bounded scheduler observations of an original global row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Sample<'a> {
+    binding: TsfBinding,
+    index: u8,
+    snapshots: &'a [Snapshot; 2],
+}
+
+impl Sample<'_> {
     /// Original acknowledged BSS incarnation.
     #[must_use]
     pub const fn binding(&self) -> TsfBinding {
@@ -234,7 +273,7 @@ impl Sample {
     /// Both complete observations. No autonomous firmware lock is held.
     #[must_use]
     pub const fn snapshots(&self) -> &[Snapshot; 2] {
-        &self.snapshots
+        self.snapshots
     }
 
     /// Compare just the copied configuration, using the same table reader.
@@ -251,12 +290,12 @@ impl Sample {
 
 /// A scheduler observation requested for an original joined publication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PublishedSample {
+pub struct PublishedSample<'a> {
     publication: Publication,
-    sample: Sample,
+    sample: Sample<'a>,
 }
 
-impl PublishedSample {
+impl PublishedSample<'_> {
     /// Original joined command; rejoin it at the owner after physical reads.
     #[must_use]
     pub const fn publication(&self) -> &Publication {
@@ -265,7 +304,7 @@ impl PublishedSample {
 
     /// Raw paired scheduler observations.
     #[must_use]
-    pub const fn sample(&self) -> &Sample {
+    pub const fn sample(&self) -> &Sample<'_> {
         &self.sample
     }
 
@@ -341,6 +380,7 @@ fn heap<E>(
     Ok(scan)
 }
 
+#[inline(never)]
 fn snapshot<E>(read: &mut impl FnMut(u32) -> Result<u32, E>, index: u8) -> Result<Snapshot, E> {
     let row = table_entry(read, index)?;
     let context = context(read, row.bytes()[0x29])?;
@@ -361,12 +401,13 @@ impl Layout {
     /// No autonomous firmware lock or callback fence is acquired.
     /// # Errors
     /// A physical register read failed.
-    pub fn observe_scheduler<E>(
+    pub fn observe_scheduler<'a, E>(
         self,
         binding: TsfBinding,
         index: u8,
+        scratch: &'a mut Scratch,
         mut read: impl FnMut(u32) -> Result<u32, E>,
-    ) -> Result<Observation<Sample>, E> {
+    ) -> Result<Observation<Sample<'a>>, E> {
         if binding.interface.epoch != self.0 {
             return Ok(Observation::ForeignEpoch);
         }
@@ -376,7 +417,10 @@ impl Layout {
         if let Some(failure) = guard(&mut read)? {
             return Ok(failure);
         }
-        let snapshots = [snapshot(&mut read, index)?, snapshot(&mut read, index)?];
+        for entry in &mut scratch.snapshots {
+            *entry = snapshot(&mut read, index)?;
+        }
+        let snapshots = &scratch.snapshots;
         if let Some(failure) = guard(&mut read)? {
             return Ok(failure);
         }
@@ -396,11 +440,12 @@ impl Layout {
     /// Observe scheduler state for the original joined publication.
     /// # Errors
     /// A physical register read failed.
-    pub fn observe_published_scheduler<E>(
+    pub fn observe_published_scheduler<'a, E>(
         self,
         publication: &Publication,
+        scratch: &'a mut Scratch,
         read: impl FnMut(u32) -> Result<u32, E>,
-    ) -> Result<Observation<PublishedSample>, E> {
+    ) -> Result<Observation<PublishedSample<'a>>, E> {
         self.observe_scheduler(publication.binding(), publication.record().bytes()[8], read)
             .map(|result| {
                 result.map(|sample| PublishedSample {

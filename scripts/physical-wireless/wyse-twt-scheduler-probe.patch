@@ -10,7 +10,7 @@
          Ok(original)
      }
  
-@@ -598,3 +601,76 @@
+@@ -598,3 +601,77 @@
          self.firmware.release_device(retired)
      }
  }
@@ -22,7 +22,7 @@
 +    use wireless_mt7925::{
 +        board_policy::Digests,
 +        station::Kind,
-+        twt_dialog::{TsfBinding, diagnostic::{Layout, Observation, scheduler::TimerPresence}},
++        twt_dialog::{TsfBinding, diagnostic::{Layout, Observation, scheduler::{Scratch, TimerPresence}}},
 +    };
 +
 +    // Same exact exported SHA-256 ABI as the original board qualification.
@@ -53,9 +53,10 @@
 +        })?;
 +        Ok::<_, Error>((binding, layout, bss))
 +    })??;
++    let mut scratch = KBox::new(Scratch::new(), GFP_KERNEL)?;
 +    for index in 0..wireless_mt7925::twt_dialog::TABLE_COUNT {
 +        let observation = crate::mt7925_production::twt_dialog::read_scheduler(
-+            port, binding, layout, index,
++            port, binding, layout, index, &mut scratch,
 +        ).map_err(|error| {
 +            pr_err!("wireless-redox TWT_SCHEDULER_PROBE_ERROR index={} {:?}\n", index, error);
 +            EIO

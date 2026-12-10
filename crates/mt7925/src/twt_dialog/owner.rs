@@ -765,7 +765,7 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
     pub fn compare_scheduler(
         &self,
         ticket: Ticket,
-        sample: &super::diagnostic::scheduler::PublishedSample,
+        sample: &super::diagnostic::scheduler::PublishedSample<'_>,
     ) -> Result<super::diagnostic::TableComparison, Error> {
         if self.published_table(ticket)? != *sample.publication() {
             return Err(Error::Stale);

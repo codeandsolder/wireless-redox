@@ -4003,9 +4003,10 @@ mod diagnostic_observation {
 
     #[test]
     fn scheduler_context_and_timer_membership_rejoin_original_row() -> TestResult {
-        use twt_dialog::diagnostic::scheduler::{HeapMatch, TimerPresence};
+        use twt_dialog::diagnostic::scheduler::{HeapMatch, Scratch, TimerPresence};
         let layout = Layout::qualify(EPOCH, Digests::WYSE).ok_or("layout")?;
         let binding = second_bss()?;
+        let mut scratch = Scratch::new();
         // Independent recovered absolute addresses: slot 7, context 3,
         // heap 1 position 1. The timer is embedded at row offset 0x38.
         let row_base = 0x0226_4530;
@@ -4041,7 +4042,9 @@ mod diagnostic_observation {
                 _ => word(address),
             }
         };
-        let Observation::Sample(sample) = layout.observe_scheduler(binding, 7, read)? else {
+        let Observation::Sample(sample) =
+            layout.observe_scheduler(binding, 7, &mut scratch, read)?
+        else {
             return Err("missing scheduler observation".into());
         };
         let expected = HeapMatch {
@@ -4056,13 +4059,14 @@ mod diagnostic_observation {
             assert_eq!(snapshot.linked_timer(), Some(expected));
             assert_eq!(snapshot.embedded_timer(), (deadline, 1, row_base));
         }
-        let Observation::Sample(foreign) = layout.observe_scheduler(binding, 7, |address| {
-            if address == context_base + 0x68 {
-                Ok(0x0226_4300)
-            } else {
-                read(address)
-            }
-        })?
+        let Observation::Sample(foreign) =
+            layout.observe_scheduler(binding, 7, &mut scratch, |address| {
+                if address == context_base + 0x68 {
+                    Ok(0x0226_4300)
+                } else {
+                    read(address)
+                }
+            })?
         else {
             return Err("missing foreign sample".into());
         };
@@ -4072,7 +4076,7 @@ mod diagnostic_observation {
         );
         assert_eq!(foreign.snapshots()[0].linked_timer(), None);
         let Observation::Sample(duplicate) =
-            layout.observe_scheduler(binding, 7, |address| match address {
+            layout.observe_scheduler(binding, 7, &mut scratch, |address| match address {
                 0x0226_4a28 => Ok(timer),
                 0x0226_4a20 => Ok(0x7654_3210),
                 0x0226_4a24 => Ok(0xfedc_ba98),
@@ -4084,24 +4088,26 @@ mod diagnostic_observation {
         assert_eq!(duplicate.snapshots()[0].timer(), TimerPresence::Multiple);
         assert_eq!(duplicate.snapshots()[0].linked_timer(), None);
         let mut heap_header_reads = 0;
-        let Observation::Sample(changing) = layout.observe_scheduler(binding, 7, |address| {
-            if address == 0x0226_4e28 {
-                heap_header_reads += 1;
-                return Ok(if heap_header_reads % 2 == 0 { 1 } else { 2 });
-            }
-            read(address)
-        })?
+        let Observation::Sample(changing) =
+            layout.observe_scheduler(binding, 7, &mut scratch, |address| {
+                if address == 0x0226_4e28 {
+                    heap_header_reads += 1;
+                    return Ok(if heap_header_reads % 2 == 0 { 1 } else { 2 });
+                }
+                read(address)
+            })?
         else {
             return Err("missing changed sample".into());
         };
         assert_eq!(changing.snapshots()[0].timer(), TimerPresence::Changing);
-        let Observation::Sample(absent) = layout.observe_scheduler(binding, 7, |address| {
-            if matches!(address, 0x0226_4c20 | 0x0226_4e28) {
-                Ok(0)
-            } else {
-                read(address)
-            }
-        })?
+        let Observation::Sample(absent) =
+            layout.observe_scheduler(binding, 7, &mut scratch, |address| {
+                if matches!(address, 0x0226_4c20 | 0x0226_4e28) {
+                    Ok(0)
+                } else {
+                    read(address)
+                }
+            })?
         else {
             return Err("missing absent sample".into());
         };
@@ -4112,25 +4118,27 @@ mod diagnostic_observation {
             (33, TimerPresence::Unsupported),
             (u32::MAX, TimerPresence::Unavailable),
         ] {
-            let Observation::Sample(bad) = layout.observe_scheduler(binding, 7, |address| {
-                if address == 0x0226_4c20 {
-                    Ok(count)
-                } else {
-                    read(address)
-                }
-            })?
+            let Observation::Sample(bad) =
+                layout.observe_scheduler(binding, 7, &mut scratch, |address| {
+                    if address == 0x0226_4c20 {
+                        Ok(count)
+                    } else {
+                        read(address)
+                    }
+                })?
             else {
                 return Err("missing invalid count sample".into());
             };
             assert_eq!(bad.snapshots()[0].timer(), expected);
         }
-        let Observation::Sample(unavailable) = layout.observe_scheduler(binding, 7, |address| {
-            if address == 0x0226_4a28 {
-                Ok(u32::MAX)
-            } else {
-                read(address)
-            }
-        })?
+        let Observation::Sample(unavailable) =
+            layout.observe_scheduler(binding, 7, &mut scratch, |address| {
+                if address == 0x0226_4a28 {
+                    Ok(u32::MAX)
+                } else {
+                    read(address)
+                }
+            })?
         else {
             return Err("missing unavailable pointer sample".into());
         };
