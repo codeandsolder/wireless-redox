@@ -10,7 +10,7 @@ use wireless_cfg80211::{
 };
 use wireless_ieee80211::channel::{Band, Channel};
 
-fn channel(band: Band, number: u16) -> Channel {
+const fn channel(band: Band, number: u16) -> Channel {
     Channel { band, number }
 }
 
@@ -77,14 +77,14 @@ fn six_ghz_power_class_and_default_category() -> TestResult {
     ] {
         let mut ies = he6(5, control | 2, 7, 0);
         assert!(evidence(primary, &ies, Width::Mhz80, 5_985_000, 101).is_err());
-        ies.extend([195, 2, 64 | 24, 1]);
+        ies.extend([195, 2, 0x40 | 0x18, 1]);
         assert!(evidence(primary, &ies, Width::Mhz80, 5_985_000, 101).is_err());
         ies.extend([195, 2, 24, 250]); // -3 dBm/MHz for default clients
         let actual = evidence(primary, &ies, Width::Mhz80, 5_985_000, 101)?;
         assert_eq!(actual.class, class);
         assert_eq!(actual.limits.psd_mbm_mhz, Some(-300));
     }
-    let mut invalid = he6(5, 40 | 2, 7, 0);
+    let mut invalid = he6(5, 0x28 | 2, 7, 0);
     invalid.extend([195, 2, 24, 0]);
     assert!(evidence(primary, &invalid, Width::Mhz80, 5_985_000, 101).is_err());
     Ok(())
@@ -98,7 +98,7 @@ fn eht_psd_extension_reorders_he_group_and_ignores_outside_selected_segment() ->
     ies.extend([255, 9, 106, 1, 0, 0, 0, 0, 4, 47, 31]);
     // HE group has four entries; extension lists the other twelve in
     // increasing frequency order. The first eight lie outside used 160.
-    ies.extend([195, 18, 24 | 3, 8, 10, 12, 14, 12]);
+    ies.extend([195, 18, 0x18 | 3, 8, 10, 12, 14, 12]);
     ies.extend([246; 8]);
     ies.extend([6, 8, 10, 12]);
     let selected = evidence(primary, &ies, Width::Mhz160, 6_185_000, 101)?;
