@@ -959,6 +959,17 @@ impl Mapping {
         Ok(observed)
     }
 
+    /// Read the cache-flush experiment registers without issuing any request.
+    pub(super) fn observe_tqm_cache(&self) -> Result<dp_hw::tqm::CacheObservation> {
+        let chip = self.verify_fixed_windows()?;
+        let observed = dp_hw::tqm::CacheObservation::read(self.boot, chip, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
     /// Observe independently accessible original peer gates, without RXDMA host access.
     pub(super) fn observe_peer_mlo_admission(
         &self,

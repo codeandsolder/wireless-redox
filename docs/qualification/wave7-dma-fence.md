@@ -2436,3 +2436,298 @@ execution status 2/3 as failures with invalid remaining status
 fields. Thus mode 21's zero flush info and duration should not be
 interpreted as meaningful cache-controller results; the matching
 failure status is the finding.
+
+### Independent REO/TQM request (mode 23) and TQM cache (mode 24)
+
+Candidate source 7d08ce89, SHA256
+24cb1940805462a60a7cd7b33270cc8e49fd5280e5835ee18c843cf638b967c0.
+The exact stock object reproduction/ABI checks passed. Both experiments
+ran on original boot b916552d-0815-4b7b-b39b-0a49020f2117; stock AP and
+configuration restored, lease s7WTNsLb released.
+
+Mode 23: actual request mux 0xa400d0 held 0x199 on both radios, ordinary
+request 0x7de, original FSM control 1 and response override 0. While
+the common FSM remained zero, raw interface 0x00030000 -> 0x00030608
+-> 0x00030000; TQM/REO idle bits stayed absent (signal 0x14) through
+2000 polls. WBM retained 0x174fff and sequence 0; REO aggregate sample
+zero. TQM idle sequence log changed on both radios (IPQ5332 0xa3e0a0,
+QCN6432 0xa3e0a8; the 8-byte layout shift is corroborated by the
+0x71d1e1a1 reset pattern and exact firmware cache-buffer accesses).
+The normal sequencer after mux restoration again stalled at 0x11.
+Thus independent downstream requests reach the interface, but do
+not establish downstream idle; do not infer an exact missing
+handshake bit from the raw interface word.
+Receipt wave7-fence-354-20261210-fw-block-request/cycle.txt SHA256
+76a7d5db2b4f5e096b29538fa0bfb38c8ea7f7f9d9bbbd3a30f7308992eb3fae:
+11674 complete events, 16/17 early streaming unmaps and 180 later
+coherent frees/member; no early coherent frees.
+
+Mode 24: both exact installed firmware images contain an entire-cache
+command writing value 3 to TQM 0xa3e038 (PD1 b0080638 and PD2
+d0088008). Candidate completion layout from public QCN9224-v2:
+0xa3e044 DONE bit 0, error bits 9:10, busy bit 11 and count bits
+12:21; the command address is corroborated, completion layout is not.
+The two firmware cache buffer selectors/data differ by 8 bytes
+(PD1 0xa3e04c/50; PD2 0xa3e054/58); do not assume alternate
+0xa3e04c is a completion register on either chip.
+
+| Member | Original cfg/status/alternate/empty | Immediate cfg/status | After attempted restore cfg/status/alternate |
+|---|---|---|---|
+| IPQ5332 | 0/1/0/0x985a | 3/1 | 0/1/1 |
+| QCN6432 | 0/1/0/0x120e8 | 0/1 | 2/1/0 |
+
+No fresh completion observed. The QCN6432 immediate command readback
+did not show bit 1, so mode 24 stopped before polling; later restore
+readback changed to 2. A delayed or self-clearing request cannot be
+excluded; do not repeat this host-side trial as if synchronous.
+Control restoration failed, unlike subsequent stock AP reprobe.
+Receipt wave7-fence-354-20261210-fw-tqm-cache/cycle.txt SHA256
+befbb6bde444b7c18297edff6f282e90658108533bdb2290fa5d6d6c0bd4ea52.
+Updated verifier independently checks all trace/stock restoration
+conditions, reports 11675 events, 16/17 early streaming unmaps and
+180 later coherent frees/member, and returns failure for the
+experimental restoration mismatch. Original status remains incomplete;
+do not relabel as a successful experiment.
+
+Native IdleSequencer observation 046ca092 (mode 22 fixture),
+4 focused tests and strict Clippy passed; ARM64 adapter built,
+largest new frame 608 B (group callback), mapping 208 B. Recovered
+expired worker cache observer in bcf4ed99 on current main;
+8 focused tests passed, strict Clippy passed after doc formatting.
+Cache observer brackets candidate configuration/status reads and
+binds comparisons to the original chip/boot. It is not a cache
+or fabric drain witness.
+
+Mode 25 (20063c44) takes a distinct approach: before either OFF,
+use the original WLFW transaction lane after both TQM/RXDMA/REO
+peer gates have closed. Compare both firmware and independent
+host views of the four cache words; issue exact value 3 only
+after both baseline views agree and candidate status is ready.
+Sample immediately and through bounded polling even if command
+selection reads zero, restore configuration via original WLFW
+lane, independently compare restoration and post-join host
+state. No post-OFF cache writes, host halt sequence or aggregate
+request. The mode is diagnostic only; completion layout remains
+a candidate. This isolates firmware ownership/asynchrony rather
+than repeating a failed post-OFF host write.
+
+Mode 25 physical result, original boot b916552d-0815-4b7b-b39b-0a49020f2117,
+lease zZbnm1aa. Candidate source 20063c44, SHA256
+50ba0ffe3b89f16c7d27e272ec12a0773bf134b38ec0aba9e3a3604186f095e9.
+Original firmware/host reads agreed exactly on both members. Both
+original WLFW ATHDIAG_WRITE(0xa3e038, 3) transactions returned success;
+both independent immediate and final host samples read configuration
+2, candidate status 1, alternate 0, unchanged empty count. No new
+candidate completion seen through 2000 polls. The request bit clears
+before the first host sample; the selection remains visible. This
+could reflect fast completion before the QMI response or another
+unqualified status behavior; no fresh completion is established.
+Both zero restores returned success, both firmware and independent
+host reads matched the complete original four-word sample, and
+post-OFF/join host observations were identical. The firmware-owned
+write/restore path is qualified, unlike post-OFF host MMIO mode 24.
+Receipt wave7-fence-354-20261210-fw-cache-lane/cycle.txt SHA256
+1ce2d373f69a5243242ec30da60fb01bb7e81e8e7c12adc3b12dc3a5d940bf47:
+11677 complete events, no early coherent frees, 20/21 early streaming
+unmaps, 180 later coherent frees/member; stock AP/config/boot restored.
+No aggregate request followed this diagnostic. Wave7 lease released.
+Next capture host MMIO concurrently with the original WLFW transaction
+to resolve the short-lived command/status transition, or identify
+the exact completion semantics from the firmware; do not treat
+selected config or a stale DONE bit as a drain witness.
+
+Native paired cache observer ARM64 Kbuild passed: largest new frame
+384 bytes (group callback), mapping and group entry 128 B each.
+
+### In-flight cache observation and original MLO teardown event
+
+Mode 26 (9068d6e5, cb995052, 88c2e2d9) retains mode 25's original
+WLFW lane and independent restoration checks. An online-CPU worker
+samples the host cache config/status pair before, during and after
+the write, with 100 ms bounded execution, 64 run-length encoded
+states, sample counts, timestamps and maximum observed read/gap
+durations. Join the worker before restoration or retirement.
+Sequential register reads are not atomic; coverage and an in-window
+candidate status change are diagnostic only. Failure to see a change
+does not exclude a shorter transient. Synthetic histories based on
+the actual mode 25 receipt exercised positive/negative status
+observations and rejection of incorrect sample counts. The first
+mode 26 candidate reproduced the archived stock objects and passed
+the exact import/export/metadata checks after explicitly qualifying
+__cond_resched and nr_cpu_ids against archived Module.symvers.
+Candidate SHA256
+1abd50e4fd1be5c75fd6f260388fe4ff8cb851e5019128e5983f69fe28c1ec2d.
+
+Offline exact WBE1.4-01734 firmware analysis: the WAL unit-test
+dispatcher (wal_soc_debug_prot.c line 642) selector 0x30 reaches
+PD1 b010877c..b0108788 via table b0431b5c slot b0431c1c, and
+PD2 d0123c18..d0123c28 via table d0492a94 slot d0492b54.
+Both paths write 3 to TQM 0xa3e038 and return without polling.
+This is corroboration of the debug command, not of a shutdown
+completion contract. Separate UMAC recovery code exists (PD2
+d016b33c, HTT message 0x22 with setup prerequisite), but its
+host/firmware recovery handshake is not yet qualified.
+
+The exact stock ath12k_mac_mlo_teardown path submits an asynchronous
+WMI MLO teardown (reason 0, SSR); the stock completion event handler
+parses the TLV but ignores pdev/status and the caller does not wait.
+PD2 d02b43fc dispatches the reason, with reason 0 calling d0125bc0
+and d0125c80; the separate conditional reset trigger at d02b432c
+must not be inferred from the three-word stock command.
+PD2 d02b4394 emits event 0x48003 with TLV 0x03cd0008,
+pdev and status. Firmware logs refer to teardown completion after
+UMAC reset. This does not establish isolation of any DMA fabric.
+
+Mode 27 (9303642e, 7e48d8cf) instruments the original per-pdev WMI
+submit/event handlers and retains the original group mutex. It
+requires successful submissions and one successful, well-formed
+completion for each original pdev before experimental TQM/peer
+gates and the normal UMAC idle request; otherwise skips those
+experimental writes and proceeds only with the original stock
+retirement/reprobe. It has a bounded 300 x 10 ms observation wait.
+The event has no transaction cookie; original group ownership and
+the single submission window are necessary, not proof of firmware
+incarnation or of DMA drain. The verifier accepts a synthetic
+complete history on the mode 22 receipt, rejects a claimed success
+with a missing event, and accepts diagnostic negative histories
+with missing or duplicate events on the original retention receipt.
+No synthetic trace is physical evidence. The archived WMI object
+reproduced SHA256
+949cdccc78976adfe8cc3e8a39e010efab012d57ce8cf438167ee5bd9c0892d5;
+initial zero-fuzz patch application needed an additional trailing
+context line, now corrected.
+
+Combined modes 26/27 candidate at 7e48d8cf reproduced all four
+stock objects and passed zero-fuzz patching, compile/link, exact
+import/export and metadata checks. SHA256
+9847ea8ac2c4616b070cc9a72347c1aaf70d59a33f6a0a4d325c4f5e8e67e29e.
+Staged on Asus at issue-campaign-20261205/build/
+wr-fence-20261210-1344/candidate-teardown.ko. Removed superseded
+candidate and disposable build tree; retained replay logs/digests.
+Wave7 was leased to other workers during this qualification window;
+neither new mode has a physical receipt yet.
+
+Mode 27 physical result: original boot b916552d-0815-4b7b-b39b-0a49020f2117,
+lease BnvVmySu, combined candidate SHA above. Both original WMI
+pdev 1 submissions returned 0, each observed exactly one status 0
+completion, with event-minus-submission times 196375 ns (IPQ5332)
+and 229750 ns (QCN6432); both matched before OFF. Wait poll 1,
+no invalid events. Both original TQM and peer gates remained held;
+both normal UMAC sequencers again reached 0x11/0x0063000f without
+further transition through 2000 polls. The request restored, but
+aggregate idle did not assert. Lack of WMI teardown completion is
+therefore not the sole cause of the observed stall.
+Receipt wave7-fence-354-20261210-fw-teardown/cycle.txt SHA256
+0dd2bc75f854b0c275240dc15fff4120fb25ef50cbf0bb36846cb0e17da3e078:
+11674 complete events, no early coherent frees, 17 streaming
+unmaps and 180 later coherent frees per member. AP and original
+stock module restored on the same boot.
+
+Mode 26 physical result: same original boot and lease BnvVmySu,
+same combined candidate. Concurrent full-interval histories on
+both chips captured 0/1 -> 3/1 -> 2/1 (configuration/status).
+IPQ5332 2442 samples, 3 runs, max gap 9958 ns, max read 29459 ns;
+QCN6432 521 samples, 3 runs, max gap 1792 ns, max read 21542 ns.
+Exactly one sampled pair with request asserted per chip; no
+overflow or invalid samples. Status stayed 1 across all sampled
+pairs, including asserted request. No fresh candidate completion
+in the concurrent or subsequent 2000-poll history. Self-clearing
+request is established; shorter unobserved status transients or
+wrong candidate status layout are not excluded. Both original
+configurations restored, firmware and host views agreed.
+Receipt wave7-fence-354-20261210-fw-cache-trace/cycle.txt SHA256
+5519bb5dc9e4ff27c7b31238abee2f78bc674c78e8923adc68f09be1eb8a6ece:
+11679 complete events, no early coherent frees, 21/22 streaming
+unmaps, 180 later coherent frees per member. Both physical cycles
+restored stock AP and exact module on the original boot, lease
+released. Do not repeat the same cache command or teardown wait as
+a proposed fix; identify the actual recovery handshake or independent
+fabric isolation path next.
+
+### Exact WBE1.4 UMAC recovery mailbox and notification routes (2026-12-10)
+
+Mode 27 establishes that the original paired WMI MLO teardown
+completions are not a sufficient reset/idle barrier. Both installed user
+PDs also contain a separate firmware-owned UMAC recovery protocol.
+The firmware images are the exact previously qualified SHA256s, not the
+stock067 substitutes. PD2 addresses below refer to the installed QCN6432
+image; matching code exists in the installed PD1 IPQ5332 image.
+
+* HTT setup message 0x21 is 20 bytes (five little-endian words):
+  message type, target-to-host notification MSI data, shared-memory size
+  12, DMA address low, DMA address high. At d016b220..d016b30c the
+  setup handler checks low16 of word zero and exact size, copies the
+  whole 20-byte structure into context +0x96c, extracts the 64-bit
+  address into +0x988, allocates a local 12-byte buffer at +0x990 and
+  sets +0x964 (setup completed). It refuses a second setup. The PD1
+  equivalent ends at b0150594. The MSI interpretation is corroborated by
+  wal_tx_dbg.c:9454 (d01ad0c0/d01ad0f0) and PD1 b0192000/b0192030,
+  explicitly naming t2h_msi_data at context +0x970.
+* Mailbox layout is three little-endian words: 0xdeadbeef, T2H request,
+  H2T acknowledgement. d0167970 and d01679bc download/upload the
+  entire 12-byte mailbox via firmware DMA; PD1 counterparts
+  b014cc00/b014cc48. d0167b68..d0167c08 checks magic and no outstanding
+  low-three-bit recovery request or acknowledgement before setting a
+  request and publishing it. d0167a14..d0167aec waits for the matching
+  H2T mask and cleared T2H, clears that ACK itself, checks the remaining
+  stage bits, and uploads. The host must finish its actual operation,
+  publish H2T before clearing T2H, and preserve the original allocation.
+  The polling path is not a fence or an atomic coherent-memory snapshot.
+* d0167cb0 distinguishes the explicit timeout assertions DO_PRE_RESET
+  (1), DO_POST_RESET_START (2), DO_POST_RESET_COMPLETE (4). Additional
+  notifications 8 and 16 are emitted by d0168d60/d0168d98 through
+  d0168e9c; their semantics remain unqualified. Do not silently clear
+  or acknowledge combined/unknown requests. H2T 0x22 requires setup
+  and takes debug-hang and initiator bits in byte 1 (d016b33c..d016b444,
+  PD1 b01505c0 onward). Do not invoke it before the complete host
+  recovery contract is available.
+* QCN6432 notification d0168d54 loads setup MSI data and jumps to
+  d001308c. That helper writes 1 << (data+1) to bus-base + 0x828 +
+  12*data, data << 5 to +0x100058 and data+1 to +0x3e08188. The
+  32-bit mask requires data <=30; this is only a necessary geometric
+  bound, not proof of a physical IRQ route. The stock IPCI allocation
+  has 32 vectors; QDSS owns index 0, CE indices 1..5, DP indices
+  6..20. Indices 21..31 are allocated but not assigned to those
+  consumers. A spare descriptor must be qualified from the actual
+  allocated domain, not inferred from a Linux IRQ number.
+* IPQ5332 b014dfb8 calls b0017bb4 with literal 12 rather than reading
+  setup MSI data. Its exact assertion string at b04341f0 names
+  smp2p_send_ipc_spare_int(SMEM_SPARE_IPC1) == SMP2P_STATUS_SUCCESS
+  (wal_umac_recovery_htt_hal.c at b0434248). The wrapper invokes QDI
+  method 0x109 on the handle opened by b0017938..b001797c with
+  /dev/smp2p (b040cfa2), also used by method 0x105. In the exact
+  reconstructed root, c0024398..c00243ac registers /dev/smp2p
+  (c0091020); table c009103c has slot 9 c0025dc8, tail-jumping
+  c00565d0, which reads byte c00e2751 and returns either zero or word
+  c00e2720. No interrupt write occurs in that handler. The observed
+  dispatch is consistent with a root/user-PD ABI mismatch, not a
+  physical IRQ trace. Polling alone would not resolve a nonzero return
+  that trips the user-PD assertion. Qualify the actual SMP2P route
+  and return value before enabling recovery. Targeted disassembly
+  receipts on Acer:
+  /home/jan/analysis/wave7-dma-fence-354-20261210-umac/
+  (dispatcher.txt, root-109.txt, notification-routes.txt, registration.txt).
+* Actual QCN6432 pre-reset dispatcher d0167e90 uses table d0494fa0,
+  called in order 0..9 at d016823c. Stage 5 sets TCL mask 0x778 at
+  0xa44020 and calls d0087dc8; stage 6 sets TQM bit 3 at 0xa3c000
+  and calls d00880c4. Both have explicit success assertions. Stage 9
+  calls d0167cb0(1). The post-reset dispatcher d0168474 uses table
+  d04950d8: stage 15 requests mask 2, stages 16..27 reinitialize
+  hardware including REO and TCL, stage 28 requests mask 4. Thus a
+  completed recovery restarts device producers; it is not a terminal
+  group-wide DMA fence. The three callbacks must have real host
+  quiesce/reinitialization semantics rather than unconditional ACK.
+
+Native implementation in htt::umac_recovery encodes the setup and
+initialized mailbox, binds observations to the original boot and
+coherent extent, and describes only an exact pending stage's ordered
+ACK/clear writes. Native HTC Transport reserves the setup through the
+existing CE publication lane, records the original setup only at
+publication, retains that identity after fault, refuses duplicates
+and blocks unrestricted raw 0x21/0x22. It does not claim firmware
+acceptance from successful CE publication. No trigger or runtime
+activation is performed until the actual notification route, owner
+lifetime and all three host operations are qualified.
+
+Wave7 was actively held by #404's UART-free coldboot negative trial
+during this work; no conflicting physical access attempted.

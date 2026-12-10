@@ -2,7 +2,9 @@
 use wireless_ath12k::ce_hw::Chip;
 use wireless_ath12k::qmi::{
     Datagram, Error, FirmwareResult, Header, Kind, MessageId,
-    diagnostic::{Command, MloEnable, PeerMlo, ReadResult, RegisterWord, Reply, TqmPrefetch},
+    diagnostic::{
+        Command, MloEnable, PeerMlo, ReadResult, RegisterWord, Reply, TqmCache, TqmPrefetch,
+    },
 };
 
 const fn response(payload: &[u8]) -> Datagram<'_> {
@@ -130,6 +132,22 @@ fn firmware_tqm_control_uses_counted_four_byte_write() -> Result<(), Error> {
             error: 23
         })
     );
+    Ok(())
+}
+
+#[test]
+fn firmware_cache_control_encodes_exact_observed_command() -> Result<(), Error> {
+    for (command, value) in [(TqmCache::FlushEntire, 3), (TqmCache::Restore, 0)] {
+        let mut out = [0; 30];
+        assert_eq!(Command::TqmCache(command).encode(0xabcd, &mut out)?, 30);
+        assert_eq!(
+            out,
+            [
+                0, 0xcd, 0xab, 0x31, 0, 23, 0, 1, 4, 0, 0x38, 0xe0, 0xa3, 0, 2, 4, 0, 0, 0, 0, 0,
+                3, 6, 0, 4, 0, value, 0, 0, 0,
+            ]
+        );
+    }
     Ok(())
 }
 

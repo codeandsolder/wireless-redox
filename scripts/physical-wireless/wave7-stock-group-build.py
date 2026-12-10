@@ -12,7 +12,7 @@ import shlex
 import subprocess
 
 MODULE = Path("drivers/net/wireless/ath/ath12k")
-OBJECTS = ("core.o", "qmi.o", "ahb.o")
+OBJECTS = ("core.o", "qmi.o", "ahb.o", "wmi.o")
 OLD_TOOL = "/home/jan/projects/wave7-rebase-20261127-wbm/staging_dir/toolchain-aarch64_cortex-a53_gcc-14.4.0_musl/bin"
 OLD_KERNEL = "/home/jan/build/wave7/rebase-20261127/build_dir/target-aarch64_cortex-a53_musl/linux-qualcommbe_ipq53xx/linux-6.18.64"
 OLD_BACKPORTS = "/home/jan/build/wave7/rebase-20261127/tso-preflight-20261128/source"
@@ -22,8 +22,13 @@ OBJECT_SHA = {
     "core.o": "60215947c3908f9791f0aab961acf49c829ecc9af5ed4673df066681f006180c",
     "qmi.o": "ecbd37d9ce36ab29da3dbc93fdd30e06b33a1d8e0891851b6c9f4143226b4252",
     "ahb.o": "46adc98b58c61776228180601cc2440f2786c8641c2e183ba902f3c99728ddea",
+    "wmi.o": "949cdccc78976adfe8cc3e8a39e010efab012d57ce8cf438167ee5bd9c0892d5",
 }
-NEW_IMPORTS = {"ktime_get_with_offset", "of_machine_compatible_match", "timer_shutdown_sync"}
+NEW_IMPORTS = {
+    "ktime_get_with_offset", "of_machine_compatible_match", "timer_shutdown_sync",
+    # Concurrent diagnostic sampler: rescheduling and online CPU selection.
+    "__cond_resched", "nr_cpu_ids",
+}
 
 
 def sha(path):
@@ -106,6 +111,12 @@ def main():
     # Keep local function names for the private qualification trace.
     run([objcopy, "--strip-debug", str(tree / MODULE / "ath12k.ko"), str(candidate)])
 
+    verify_candidate(stock, candidate, kernel)
+
+
+def verify_candidate(stock, candidate, kernel):
+    require(sha(stock) == STOCK_SHA, "wrong stock module")
+    require(sha(kernel / "Module.symvers") == SYMVERS_SHA, "wrong stock kernel")
     added = symbols(candidate, "-u") - symbols(stock, "-u")
     require(added == NEW_IMPORTS, f"unexpected added imports: {sorted(added)}")
     require(
@@ -119,6 +130,8 @@ def main():
             == output(["modinfo", "-F", field, str(stock)]),
             f"module {field} changed",
         )
+    exports = {line.split()[1] for line in (kernel / "Module.symvers").read_text().splitlines() if line}
+    require(added <= exports, f"missing kernel exports: {sorted(added - exports)}")
     print("CANDIDATE", sha(candidate), str(candidate), flush=True)
 
 

@@ -4,7 +4,7 @@
 set -eu
 [ "$#" = 5 ]
 candidate=$1 boot=$2 sha=$3 ssid=$4 mode=$5
-case "$mode" in observe) probe=1 ;; halt) probe=2 ;; tcl) probe=3 ;; sources) probe=4 ;; tcl-block) probe=5 ;; rx-gates) probe=6 ;; mlo) probe=7 ;; mlo-idle) probe=8 ;; tqm-idle) probe=9 ;; fw-observe) probe=10 ;; fw-early) probe=11 ;; fw-tqm) probe=12 ;; fw-tqm-hold) probe=13 ;; fw-tqm-idle) probe=14 ;; fw-rxmlo) probe=15 ;; fw-rxmlo-hold) probe=16 ;; fw-rxmlo-idle) probe=17 ;; fw-tqmmlo-hold) probe=18 ;; fw-peer-idle) probe=19 ;; fw-parser-flush) probe=20 ;; fw-reo-flush) probe=21 ;; fw-sequencer) probe=22 ;; fw-block-request) probe=23 ;; fw-tqm-cache) probe=24 ;; *) exit 1 ;; esac
+case "$mode" in observe) probe=1 ;; halt) probe=2 ;; tcl) probe=3 ;; sources) probe=4 ;; tcl-block) probe=5 ;; rx-gates) probe=6 ;; mlo) probe=7 ;; mlo-idle) probe=8 ;; tqm-idle) probe=9 ;; fw-observe) probe=10 ;; fw-early) probe=11 ;; fw-tqm) probe=12 ;; fw-tqm-hold) probe=13 ;; fw-tqm-idle) probe=14 ;; fw-rxmlo) probe=15 ;; fw-rxmlo-hold) probe=16 ;; fw-rxmlo-idle) probe=17 ;; fw-tqmmlo-hold) probe=18 ;; fw-peer-idle) probe=19 ;; fw-parser-flush) probe=20 ;; fw-reo-flush) probe=21 ;; fw-sequencer) probe=22 ;; fw-block-request) probe=23 ;; fw-tqm-cache) probe=24 ;; fw-cache-lane) probe=25 ;; fw-cache-trace) probe=26 ;; fw-teardown) probe=27 ;; *) exit 1 ;; esac
 modules=/lib/modules/6.18.64
 driver=/sys/bus/platform/drivers/ath12k_wifi7_ahb
 trace_root=/sys/kernel/tracing

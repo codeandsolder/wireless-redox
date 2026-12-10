@@ -5175,3 +5175,71 @@ mod tx_bank_cases;
 
 #[path = "support/data_vdev.rs"]
 mod data_vdev_cases;
+
+#[test]
+fn umac_recovery_setup_follows_original_ce_publication_and_survives_fault() -> Result<(), String> {
+    use wireless_ath12k::{
+        htt::{MetadataVersion, umac_recovery::Setup},
+        srng_hw::DmaRegion,
+    };
+    let (mut transport, endpoint) = radio_initialized()?;
+    let region = check(DmaRegion::new(0x1234_8000, 12))?;
+    let setup = check(Setup::new(PIPE.boot, region, 21))?;
+    let other = check(Setup::new(STALE.boot, region, 21))?;
+    assert_eq!(
+        transport.prepare_umac_recovery_setup(setup).err(),
+        Some(transport::Error::HttNotReady)
+    );
+    let version = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    check(transport.published(version.into_reservation(), None))?;
+    check(transport.receive(PIPE.boot, 5, &[0, 7, 3, 0], None))?;
+    assert_eq!(
+        transport.prepare_umac_recovery_setup(other).err(),
+        Some(transport::Error::WrongBoot)
+    );
+    for command in [0x21, 0x22] {
+        assert_eq!(
+            transport.prepare(endpoint, &[command, 0, 0, 0]).err(),
+            Some(transport::Error::ControlState)
+        );
+    }
+    let frame = check(transport.prepare_umac_recovery_setup(setup))?;
+    assert_eq!(transport.published_umac_recovery_setup(), None);
+    check(transport.cancel(frame.into_reservation(), None))?;
+
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = tx_ring(backend.clone(), &mut slots)?;
+    let frame = check(transport.prepare_umac_recovery_setup(setup))?;
+    assert_eq!(&frame.bytes()[8..], &setup.encode());
+    let mut pending = [Some(ce_owner::HtcSend {
+        buffer: buffer(1, 28)?.ok_or("recovery setup buffer")?,
+        reservation: frame.into_reservation(),
+    })];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(transport.published_umac_recovery_setup(), None);
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None))?,
+        1
+    );
+    assert_eq!(transport.published_umac_recovery_setup(), Some(setup));
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Running);
+    assert_eq!(
+        transport.prepare_umac_recovery_setup(setup).err(),
+        Some(transport::Error::UmacRecoveryAlreadyPublished)
+    );
+    // An unsolicited duplicate version response faults the boot, but the
+    // original DMA extent is still exposed to the retirement owner.
+    assert_eq!(
+        transport.receive(PIPE.boot, 5, &[0, 7, 3, 0], None),
+        Err(transport::Error::ControlState)
+    );
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Faulted);
+    assert_eq!(transport.published_umac_recovery_setup(), Some(setup));
+    Ok(())
+}

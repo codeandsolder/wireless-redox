@@ -15,6 +15,8 @@ def require(condition, message):
 
 
 def verify(receipt, mode):
+    control_restored = True
+    requested_mode = mode
     def one(pattern, source):
         matches = re.findall(pattern, source, re.MULTILINE)
         require(len(matches) == 1, f"expected one {pattern}, found {len(matches)}")
@@ -52,6 +54,43 @@ def verify(receipt, mode):
     retire = int(one(r"wave7-group: retire ns=(\d+)$", logs))
     require(max(off.values()) < min(joined.values()) <= max(joined.values()) < retained < retire,
             "OFF/join/retire ordering")
+    if mode == "fw-teardown":
+        eligible, started = one(r"wave7-group: teardown-begin eligible=([01]) ns=(\d+)$", logs)
+        started = int(started)
+        require(started < min(off.values()), "WMI teardown began after OFF")
+        if eligible == "1":
+            done, invalid, count, poll, finished = one(
+                r"wave7-group: teardown-end done=([01]) invalid=([01]) count=(\d+) poll=(\d+) ns=(\d+)$", logs)
+            count,poll,finished = map(int,(count,poll,finished))
+            require(started < finished < min(off.values()) and poll <= 300, "WMI teardown wait order")
+            rows = re.findall(r"wave7-group: teardown-slot member=(\S+) pdev=(\d+) begin=(\d+) sent=(\d+) result=(-?\d+) events=(\d+) event=(\d+) status=([0-9a-f]{8})$", logs, re.MULTILINE)
+            require(count == len(rows) == len({(r[0],r[1]) for r in rows})
+                    and {r[0] for r in rows} == MEMBERS, "incomplete original WMI teardown inventory")
+            all_matched = True
+            for m,pdev,submitted,sent,result,events,event,status in rows:
+                submitted,sent,result,events,event,status = map(int,(submitted,sent,result,events,event,int(status,16)))
+                require((not submitted or started < submitted < finished)
+                        and (not sent or submitted and submitted <= sent < finished)
+                        and (not event or started < event < finished)
+                        and bool(events) == bool(event), "invalid WMI teardown event timing")
+                matched = bool(submitted and sent and result == 0 and events == 1
+                               and submitted <= event and status == 0)
+                all_matched &= matched
+                print(f"{m} pdev={pdev}: WMI teardown sent={bool(sent)} result={result} events={events} status={status:#x} matched={matched}; not fenced")
+            require((done == "1") == (invalid == "0" and all_matched), "teardown completion flag contradicts history")
+        else:
+            require("wave7-group: teardown-end " not in logs and "wave7-group: teardown-slot " not in logs,
+                    "ineligible teardown tracker unexpectedly used")
+            done,finished = "0",started
+        if done == "1":
+            mode = "fw-peer-idle"
+            require(all(finished < int(ns) for ns in re.findall(r"wave7-group: fw-tqm-hold .* ns=(\d+)$", logs,re.MULTILINE)),
+                    "gate operation preceded WMI teardown completion")
+        else:
+            mode = "observe"
+            require(not re.search(r"wave7-group: (?:fw-tqm-hold|fw-tqm-pair|rxmlo-trial|tqmmlo-trial|idle-request|idle-experiment) ", logs),
+                    "gate or idle operation after failed WMI teardown barrier")
+        print(f"Original WMI MLO teardown complete={done}, eligible={eligible}; not fenced")
     barrier = retained
     if mode in ("halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-tqm-idle", "fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache"):
         _, elapsed = one(r"wave7-group: ce-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
@@ -198,7 +237,7 @@ def verify(receipt, mode):
             require(begin < experiment_ns < mlo and "wave7-group: idle-request " not in logs,
                     "refused request mux trial ordering")
         elif mode == "fw-tqm-cache" and "wave7-group: idle-experiment " not in logs:
-            experiment_ns = int(one(r"wave7-group: tqm-cache-restored restored=1 ready=[01] ns=(\d+)$", logs))
+            experiment_ns = int(one(r"wave7-group: tqm-cache-restored restored=[01] ready=[01] ns=(\d+)$", logs))
             require(begin < experiment_ns < mlo and "wave7-group: idle-request " not in logs,
                     "cache-only trial ordering")
         else:
@@ -268,7 +307,7 @@ def verify(receipt, mode):
             if set_ret == set_read == "0":
                 require(held in ("00000001", "00000009") and host == held, "unexpected TQM readback")
             print(f"{member}: same={same}/{same_read}, set={set_ret}/{set_read}, held={held}, host={host}, restored={restored}")
-    if mode in ("fw-tqm-hold", "fw-tqm-idle", "fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle", "fw-tqmmlo-hold", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache"):
+    if mode in ("fw-tqm-hold", "fw-tqm-idle", "fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle", "fw-tqmmlo-hold", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache", "fw-cache-lane", "fw-cache-trace"):
         held, timestamp = one(r"wave7-group: fw-tqm-pair held=([01]) ns=(\d+)$", logs)
         timestamp = int(timestamp)
         require(timestamp < min(off.values()), "pair admission after OFF")
@@ -295,7 +334,7 @@ def verify(receipt, mode):
                     require(begin < ns < experiment_ns, "TQM pre-idle sample order")
                 else:
                     require(experiment_ns < ns < mlo, "TQM post-idle sample order")
-                if mode in ("fw-tqm-idle", "fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache"):
+                if mode in ("fw-tqm-idle", "fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache", "fw-cache-lane", "fw-cache-trace"):
                     require(valid == "1" and control == "00000009" and not int(prefetch,16) & 0xff0000
                             and all(int(v,16) == 0 for v in states), "TQM gate not retained")
             require("wave7-group: fw-tqm-rollback " not in logs, "unexpected rollback of held gate")
@@ -305,8 +344,8 @@ def verify(receipt, mode):
                     and all(r[1:4] == ("0","0","00000001") and int(r[4]) < timestamp for r in rollback), "TQM rollback unconfirmed")
             require(all(r[1] == "0" for r in rows), "unexpected post-OFF sample after rollback")
         print(f"TQM pair held={held}; samples={[(r[0],r[1],r[2],r[3],r[4],r[5:9]) for r in rows]}; not fenced")
-    if mode in ("fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle", "fw-tqmmlo-hold", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache"):
-        families = (False, True) if mode in ("fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache") else (mode == "fw-tqmmlo-hold",)
+    if mode in ("fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle", "fw-tqmmlo-hold", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache", "fw-cache-lane", "fw-cache-trace"):
+        families = (False, True) if mode in ("fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache", "fw-cache-lane", "fw-cache-trace") else (mode == "fw-tqmmlo-hold",)
         for tqm in families:
             prefix = "tqmmlo" if tqm else "rxmlo"
             host_prefix = "tqmmlo-host" if tqm else "rxmlo-reo"
@@ -376,7 +415,7 @@ def verify(receipt, mode):
                     reo[key] = expected
                 phases = (1,2,3,4) if mode in ("fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache") else (1,2)
                 require(set(reo) == {(m,p,r) for m in MEMBERS for p in phases for r in host_rings}, "missing independent peer samples")
-                if mode in ("fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache"):
+                if mode in ("fw-rxmlo-idle", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache", "fw-cache-lane", "fw-cache-trace"):
                     require(all(reo.values()), "REO admission not retained through idle request")
                 held_flag, stamp_ns = one(rf"wave7-group: {host_prefix}-pair held=([01]) ns=(\d+)$", logs)
                 require((held_flag == "1") == all(reo[m,2,r] for m in MEMBERS for r in host_rings)
@@ -449,7 +488,7 @@ def verify(receipt, mode):
             require((int(ns) < int(pair_ns) if p == "0" else off[m] < int(ns) < min(joined.values()) if p == "1"
                      else retained < int(ns) < retire), "REO cache sample ordering")
         print("Original REO command/status ring observed, no status consumed; not fenced")
-    if mode == "fw-sequencer" or (mode in ("fw-block-request", "fw-tqm-cache") and "wave7-group: idle-experiment " in logs):
+    if mode == "fw-sequencer" or (mode in ("fw-block-request", "fw-tqm-cache") and "wave7-group: idle-experiment " in logs) or (requested_mode == "fw-teardown" and mode == "fw-peer-idle"):
         steps = re.findall(r"wave7-group: idle-step member=(\S+) phase=(before|held|final|restored) poll=(\d+) fsm=([0-9a-f]{8}) intf=([0-9a-f]{8}) err=([0-9a-f]{8}) signal=([0-9a-f]{8}) nonempty=([0-9a-f]{8}) wbm=([0-9a-f]{8}) sequence=([0-9a-f]{8}) reo=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
         histories = re.findall(r"wave7-group: idle-history member=(\S+) stored=(\d+) changes=(\d+) ns=(\d+)$", logs, re.MULTILINE)
         require(len(histories) == 2 and {r[0] for r in histories} == MEMBERS, "missing sequencer history")
@@ -508,7 +547,7 @@ def verify(receipt, mode):
     if mode == "fw-tqm-cache":
         eligible, stable, done, attempted, f0, f1, e0, e1, polls, stamp = one(
             r"wave7-group: tqm-cache-trial eligible=([01]) stable=([01]) done=([01]) attempted=([012]) fresh=([01]):([01]) evidence=([0-9a-f]{8}):([0-9a-f]{8}) poll=(\d+) ns=(\d+)$", logs)
-        ready, restore_ns = one(r"wave7-group: tqm-cache-restored restored=1 ready=([01]) ns=(\d+)$", logs)
+        restored_flag, ready, restore_ns = one(r"wave7-group: tqm-cache-restored restored=([01]) ready=([01]) ns=(\d+)$", logs)
         restore_ns = int(restore_ns)
         require(begin < int(stamp) < restore_ns < mlo and int(polls) <= 2000, "cache trial order")
         rows = re.findall(r"wave7-group: tqm-cache member=(\S+) phase=([0123]) config=([0-9a-f]{8}) status=([0-9a-f]{8}) alternate=([0-9a-f]{8}) empty=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
@@ -520,8 +559,12 @@ def verify(receipt, mode):
                 "cache attempt/restore samples incomplete")
         for m,p,c,s,a,e,ns in rows:
             require(begin < int(ns) < int(stamp) if p != "3" else int(stamp) < int(ns) < restore_ns, "cache sample order")
-        for m in writes:
-            require(samples[m,3][0] == samples[m,0][0], "flush configuration not restored")
+        mismatches = {m: (samples[m,0][0], samples[m,3][0]) for m in writes
+                      if samples[m,3][0] != samples[m,0][0]}
+        require((restored_flag == "1") == (not mismatches), "flush restoration flag contradicts readback")
+        control_restored = not mismatches
+        if mismatches:
+            print(f"TQM flush control restoration failed: {mismatches}; later stock AP restoration is separate")
         if eligible == "0":
             require(stable == done == attempted == "0", "ineligible cache write")
         if done == "1":
@@ -532,11 +575,104 @@ def verify(receipt, mode):
                         final & 0x801 == 1 and not final & 0x600 and
                         witness != 0xffffffff and (witness & 0x801 != 1 or (witness ^ initial) & 0x3ff000),
                         "stale or failed cache completion")
-        if done == ready == "1":
+        if done == ready == restored_flag == "1":
             require("wave7-group: idle-experiment " in logs and restore_ns < experiment_ns, "missing post-flush comparison")
         else:
             require("wave7-group: idle-experiment " not in logs, "unexpected idle request without fresh restored flush")
-        print(f"TQM entire-cache trial eligible={eligible} stable={stable} fresh={f0}:{f1} done={done} polls={polls}; restored; not fenced")
+        print(f"TQM entire-cache trial eligible={eligible} stable={stable} fresh={f0}:{f1} done={done} polls={polls}; control_restored={restored_flag}; not fenced")
+    if mode in ("fw-cache-lane", "fw-cache-trace"):
+        eligible, stable, done, restored_flag, attempted, e0, e1, polls, stamp = one(
+            r"wave7-group: fw-cache-trial eligible=([01]) stable=([01]) done=([01]) restored=([01]) attempted=([012]) evidence=([0-9a-f]{8}):([0-9a-f]{8}) poll=(\d+) ns=(\d+)$", logs)
+        stamp = int(stamp)
+        require(stamp < min(off.values()) and int(polls) <= 2000, "pre-OFF firmware cache trial order")
+        require("wave7-group: idle-request " not in logs and "wave7-group: idle-experiment " not in logs, "unexpected post-OFF cache idle experiment")
+        rows = re.findall(r"wave7-group: fw-cache-sample member=(\S+) phase=([01]) result=(-?\d+:-?\d+:-?\d+:-?\d+) before=([0-9a-f:]+) fw=([0-9a-f:]+) host=([0-9a-f:]+) ns=(\d+)$", logs, re.MULTILINE)
+        samples = {}
+        def valid_cache(values):
+            c, st, alt, empty = values
+            return not (c & ~3 or st & ~0x3fffffff or st & 0x600 or empty & ~0xfffff)
+        for m,p,result,before,fw,host,ns in rows:
+            require(m in MEMBERS and (m,p) not in samples and int(ns) < stamp, "invalid firmware cache sample")
+            values = [tuple(int(v,16) for v in group.split(":")) for group in (before,fw,host)]
+            require(all(len(group) == 4 for group in values), "bad firmware cache sample extent")
+            samples[m,p] = (result == "0:0:0:0" and values[0] == values[1] == values[2] and valid_cache(values[2]), values[2], int(ns))
+        require({m for m,p in samples if p == "0"} == MEMBERS, "missing original firmware cache views")
+        writes = re.findall(r"wave7-group: fw-cache-write member=(\S+) result=(-?\d+) ns=(\d+)$", logs, re.MULTILINE)
+        restores = re.findall(r"wave7-group: fw-cache-restore member=(\S+) result=(-?\d+) ns=(\d+)$", logs, re.MULTILINE)
+        targets = {m for m,_,_ in writes}
+        require(len(writes) == len(targets) == int(attempted) and targets <= MEMBERS
+                and len(restores) == len(targets) and {m for m,_,_ in restores} == targets
+                and set(samples) == ({(m,"0") for m in MEMBERS} | {(m,"1") for m in targets}),
+                "incomplete firmware cache command history")
+        baseline = all(samples[m,"0"][0] and samples[m,"0"][1][0] == 0
+                       and samples[m,"0"][1][1] & 0x801 == 1 for m in MEMBERS)
+        require((eligible == "1") == baseline, "firmware cache eligibility contradicts views")
+        require(eligible == "1" or not targets, "write after rejected original views")
+        after_rows = re.findall(r"wave7-group: tqm-cache member=(\S+) phase=([456]) config=([0-9a-f]{8}) status=([0-9a-f]{8}) alternate=([0-9a-f]{8}) empty=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
+        after = {(m,p): (tuple(int(v,16) for v in (c,s,a,e)), int(ns)) for m,p,c,s,a,e,ns in after_rows}
+        require(len(after) == len(after_rows) and set(after) == ({(m,p) for m in targets for p in ("4","5")} | {(m,"6") for m in MEMBERS}), "missing immediate, final or post-join observations")
+        for m,result,ns in writes:
+            restore = next(row for row in restores if row[0] == m)
+            require(max(samples[x,"0"][2] for x in MEMBERS) < int(ns) < after[m,"4"][1] <= after[m,"5"][1]
+                    < int(restore[2]) < samples[m,"1"][2] < stamp, "firmware cache write/restore ordering")
+        require(all(retained < after[m,"6"][1] < retire for m in MEMBERS), "post-join cache sample order")
+        restored_actual = all(result == "0" and samples[m,"1"][0] and samples[m,"1"][1][0] == samples[m,"0"][1][0] for m,result,_ in restores)
+        require((restored_flag == "1") == restored_actual, "firmware cache restoration flag contradicts views")
+        control_restored = restored_actual
+        if done == "1":
+            require(stable == eligible == "1" and int(attempted) == 2 and all(r[1] == "0" for r in writes), "unqualified fresh firmware cache completion")
+            for (m,_,_),raw in zip(writes,(e0,e1)):
+                initial, final, witness = samples[m,"0"][1][1], after[m,"5"][0][1], int(raw,16)
+                require(witness != 0xffffffff and not witness & ~0x3fffffff and not witness & 0x600 and
+                        (witness & 0x801 != 1 or (witness ^ initial) & 0x3ff000) and
+                        valid_cache(after[m,"5"][0]) and final & 0x801 == 1, "stale or failed firmware cache completion")
+        for m in sorted(MEMBERS):
+            print(f"{m}: original={samples[m,'0'][1]}; immediate/final={[(p, after[m,p][0]) for p in ('4','5') if (m,p) in after]}; post-join={after[m,'6'][0]}; not fenced")
+        print(f"Pre-OFF firmware TQM cache: eligible={eligible} stable={stable} done={done} attempts={attempted} polls={polls} control_restored={restored_flag}; not fenced")
+        if mode == "fw-cache-trace":
+            traces = re.findall(
+                r"wave7-group: cache-trace member=(\S+) result=(-?\d+) samples=(\d+) runs=(\d+) overflow=([01]) invalid=([01]) max-gap=(\d+) max-read=(\d+) begin=(\d+) end=(\d+) ns=(\d+)$", logs, re.MULTILINE)
+            runs = re.findall(
+                r"wave7-group: cache-run member=(\S+) index=(\d+) config=([0-9a-f]{8}) status=([0-9a-f]{8}) count=(\d+) first=(\d+) last=(\d+)$", logs, re.MULTILINE)
+            require(len(traces) == len(targets) and {r[0] for r in traces} == targets
+                    and {r[0] for r in runs} <= targets, "incomplete concurrent cache traces")
+            for m,result,count,nruns,overflow,invalid,gap,read,begin,end,ns in traces:
+                count,nruns,gap,read,begin,end,ns = map(int,(count,nruns,gap,read,begin,end,ns))
+                write = next(row for row in writes if row[0] == m)
+                part = [(int(i),int(c,16),int(st,16),int(n),int(first),int(last))
+                        for member,i,c,st,n,first,last in runs if member == m]
+                require(result == write[1] and ns <= int(write[2])
+                        and nruns == len(part) <= 64
+                        and [r[0] for r in part] == list(range(nruns)),
+                        "concurrent trace extent or result mismatch")
+                require(sum(r[3] for r in part) + int(overflow) == count,
+                        "concurrent trace sample count mismatch")
+                for i,c,st,n,first,last in part:
+                    require(n > 0 and samples[m,"0"][2] < first <= last <= ns
+                            and (i == 0 or part[i-1][5] <= first)
+                            and (i == 0 or part[i-1][1:3] != (c,st)),
+                            "invalid concurrent trace run")
+                    if i:
+                        require(first - part[i-1][5] <= gap, "underreported sampling gap")
+                    if n == 1:
+                        require(last - first <= read, "underreported read interval")
+                baseline = samples[m,"0"][1][:2]
+                coverage = bool(part and 0 < begin <= end <= ns
+                                and part[0][4] < begin and end <= part[-1][5]
+                                and part[0][1:3] == baseline
+                                and overflow == invalid == "0")
+                if result == "0":
+                    require(0 < begin <= end <= ns and part, "missing submitted command interval")
+                # Each run's first pair finishes no later than first+max_read.
+                # A run spanning the return may still contain an interior pair.
+                # Sequential reads are not atomic; this is temporal activity only.
+                inside = [r for r in part if begin <= r[4] and r[4] + read <= end]
+                observed = [(hex(c),hex(st),n) for _,c,st,n,_,_ in inside]
+                fresh = [hex(st) for _,c,st,_,_,_ in inside
+                         if not c & ~3 and not st & ~0x3fffffff
+                         and not st & 0x600
+                         and (st & 0x801 != 1 or (st ^ baseline[1]) & 0x3ff000)]
+                print(f"{m}: concurrent cache samples={count}, runs={nruns}, max-gap={gap} ns, max-read={read} ns, full-interval={coverage}, interior={observed}, fresh-candidate-status={fresh if coverage else 'unqualified'}; diagnostic only")
     events = re.findall(r"^.*?\s(\d+\.\d+): (.+)$", trace, re.MULTILINE)
     require(len(events) == entries, "missing trace lines")
     start = Decimal(one(r"\s(\d+\.\d+): tracing_mark_write: group-unbind-start$", trace))
@@ -555,17 +691,19 @@ def verify(receipt, mode):
             elif Decimal(timestamp) * ns < retire:
                 completions[parts[1]] += 1
     require(set(frees) == MEMBERS, "missing coherent retirement for a member")
-    print(f"{mode}: {entries} complete events; both OFF/join acknowledgements; "
+    print(f"{requested_mode}: {entries} complete events; both OFF/join acknowledgements; "
           f"no early coherent frees; early streaming unmaps {dict(completions)}; "
           f"coherent frees {dict(frees)}; restored AP; not fenced")
+    return control_restored
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt", type=Path)
-    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-early", "fw-tqm", "fw-tqm-hold", "fw-tqm-idle", "fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle", "fw-tqmmlo-hold", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache"))
+    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-early", "fw-tqm", "fw-tqm-hold", "fw-tqm-idle", "fw-rxmlo", "fw-rxmlo-hold", "fw-rxmlo-idle", "fw-tqmmlo-hold", "fw-peer-idle", "fw-parser-flush", "fw-reo-flush", "fw-sequencer", "fw-block-request", "fw-tqm-cache", "fw-cache-lane", "fw-cache-trace", "fw-teardown"))
     args = parser.parse_args()
     try:
-        verify(args.receipt.read_text(), args.mode)
+        if not verify(args.receipt.read_text(), args.mode):
+            parser.exit(1, "verified negative receipt: experiment control restoration failed; stock AP restored; not fenced\n")
     except ValueError as exc:
         parser.exit(1, f"invalid group receipt: {exc}\n")
