@@ -296,3 +296,64 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Exact 146 original register/WBM record headers and payloads from
+    // the four hash-verified third-boot receipts, in original order.
+    // Only the envelope count is regenerated; PPDU/offset records are
+    // intentionally omitted. See the qualification record for hashes.
+    const ORIGINAL: &[u8] =
+        include_bytes!("../tests/fixtures/wbe-clock-register-wbm-long-baseline.bin");
+
+    fn policy(gap: u64) -> Result<TqmReferencePolicy> {
+        Ok(TqmReferencePolicy {
+            rate_error_ppb: 1000,
+            max_gap_ns: nz(gap),
+            residual_ns: checked(Interval::new(-1000, 1000))?,
+        })
+    }
+
+    #[test]
+    fn original_registers_and_status_only_wbm_replay_without_inferred_transmitter() -> Result<()> {
+        let capture = checked(Capture::parse(ORIGINAL))?;
+        assert_eq!(capture.stats().records, 146);
+        assert!(capture.stats().lossless());
+        let captures = [capture];
+        // An expired continuity horizon rejects the original gap.
+        assert!(fit(&captures, Chip::Ipq5332, policy(150_000_000_000)?).is_err());
+        let mappings = [
+            fit(&captures, Chip::Ipq5332, policy(6_000_000_000_000)?)?,
+            fit(&captures, Chip::Qcn6432, policy(6_000_000_000_000)?)?,
+        ];
+        for (index, mapping) in mappings.iter().enumerate() {
+            assert_eq!(mapping.sample_count(), 40);
+            let original_interior = [6_753_309_805, 6_753_206_571][index];
+            let projected = checked(mapping.project(CrossTime::point(Stamp {
+                clock: mapping.pair().source().clock,
+                ticks: original_interior,
+            })))?;
+            assert_eq!(projected.anchor().clock, HOST.clock);
+        }
+        let mut audit = [Audit::default(), Audit::default()];
+        for entry in capture.entries() {
+            if let Entry::Wbm(record) = entry {
+                let index = checked(usize::try_from(member(record.chip)))?;
+                audit[index].observe(
+                    record,
+                    &mappings[index],
+                    checked(Interval::new(0, 100_000_000))?,
+                )?;
+            }
+        }
+        assert_eq!((audit[0].records, audit[0].absent), (7, 7));
+        assert_eq!((audit[1].records, audit[1].absent), (59, 9));
+        assert_eq!(audit[1].unresolved, 0);
+        assert_eq!(audit[1].projected + audit[1].outside, 50);
+        assert!(audit[1].projected >= 46);
+        assert!(audit[1].age_bounds.is_some());
+        Ok(())
+    }
+}
