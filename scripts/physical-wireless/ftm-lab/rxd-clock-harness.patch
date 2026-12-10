@@ -46,3 +46,8 @@
 @@ -131 +135 @@
 -wyse 'iw dev wlp2s0 link; ethtool -i wlp2s0; sudo -n cat /sys/kernel/debug/ieee80211/phy0/mt76/runtime-pm; sudo -n cat /sys/kernel/debug/ieee80211/phy0/mt76/deep-sleep' | tee "$out/driver-after.txt"
 +wyse "iw dev wlp2s0 link; ethtool -i wlp2s0; sudo -n cat /sys/kernel/debug/ieee80211/$phy/mt76/runtime-pm; sudo -n cat /sys/kernel/debug/ieee80211/$phy/mt76/deep-sleep" | tee "$out/driver-after.txt"
+--- a/run-stock-condition.sh
++++ b/run-stock-condition.sh
+@@ -44 +44 @@
+-bash test-leased-engine-stock-control.sh monitor "${1:-6}" "${2:-31}" "${3:-100}" 0 0
++bash test-leased-engine-stock-control.sh monitor "${1:-6}" "${2:-31}" "${3:-100}" "${4:-0}" "${5:-0}" 0
