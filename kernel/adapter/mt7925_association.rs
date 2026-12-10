@@ -1314,6 +1314,72 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         tx.refresh_hardware_keys(table).map_err(|_| EACCES.into())
     }
 
+    /// Enumerate the actual retained association links after the upper
+    /// owner has stopped management and ordinary data publication. The
+    /// inventory is independent of the now-revoked capture routes.
+    pub(crate) fn retirement_links(
+        &self,
+        origin: Station,
+        peer: NonZeroU64,
+    ) -> core::result::Result<KVVec<Link>, Failure> {
+        let _gate = self.gate.lock();
+        let mut state = self.state.lock();
+        let entry = state.peer(peer).ok_or(ENOENT)?;
+        if entry.origin != origin || !entry.owner.keys_returned() {
+            return Err(EBUSY.into());
+        }
+        let count = entry.owner.stations().count();
+        if count == 0 {
+            return Err(ENOENT.into());
+        }
+        let mut links = KVVec::with_capacity(count, GFP_KERNEL)?;
+        for link in entry.owner.retained_links() {
+            let record = self
+                .stations
+                .encode(|registry| registry.record(link.station))
+                .map_err(|_| ENOENT)?;
+            if !record_matches(record, link) {
+                return Err(EINVAL.into());
+            }
+            links.push(link, GFP_KERNEL)?;
+        }
+        Ok(links)
+    }
+
+    /// Close all original receive lanes and discard buffered frames.
+    /// The firmware station retirement still has to acknowledge teardown
+    /// of the hardware BA state; no lane is reopened by this operation.
+    pub(crate) fn close_retirement_ba(
+        &self,
+        origin: Station,
+        peer: NonZeroU64,
+    ) -> core::result::Result<(), Failure> {
+        let _gate = self.gate.lock();
+        let mut state = self.state.lock();
+        let entry = state.peer(peer).ok_or(ENOENT)?;
+        if entry.origin != origin {
+            return Err(EINVAL.into());
+        }
+        for number in 0..peer::LANES {
+            let tid = Tid::new(u8::try_from(number).map_err(|_| EINVAL)?).ok_or(EINVAL)?;
+            if entry.owner.active_agreement(tid).is_some() {
+                entry.owner.close_lane(tid, drop)?;
+            }
+        }
+        state.inactivity.retain(|(owner, _, _)| *owner != peer);
+        Ok(())
+    }
+
+    /// Checkout the pairwise table after the upper shared TX scheduler
+    /// has retired its original peer and all affected native links closed.
+    /// The exclusive Port operation serializes the original authority.
+    pub(crate) fn take_retirement_pairwise(
+        &self,
+        peer: NonZeroU64,
+    ) -> core::result::Result<Lease, Failure> {
+        self.with_producer(|_| self.take_key_locked(Scope::Pairwise { peer }))
+    }
+
     /// Transfer the exact closed remote group replay table. Pairwise
     /// checkout must also revoke the original shared scheduler owner.
     pub(crate) fn take_group_key(&self, scope: Scope) -> core::result::Result<Lease, Failure> {

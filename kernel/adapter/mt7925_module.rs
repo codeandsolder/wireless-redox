@@ -428,7 +428,7 @@ impl Destination {
     }
 
     #[inline(never)]
-    fn execute_private_drain(
+    fn execute_connection_drain(
         &self,
         id: InterfaceId,
         ticket: mlme::Ticket,
@@ -436,7 +436,7 @@ impl Destination {
         let transport = self
             .core
             .terminal(self.id, |frontend, _| frontend.0.management_transport(id))??;
-        transport.drain_private(ticket)
+        transport.drain(ticket)
     }
 
     #[inline(never)]
@@ -467,7 +467,7 @@ impl Destination {
             return self.execute_terminal_drain(id, ticket);
         }
         if let mlme::Work::Drain(ticket, _) | mlme::Work::Recover(ticket) = work {
-            return self.execute_private_drain(id, ticket);
+            return self.execute_connection_drain(id, ticket);
         }
         let transport = self
             .core

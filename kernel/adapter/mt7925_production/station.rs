@@ -273,6 +273,7 @@ pub(crate) struct StationOwner {
     qos_map: Option<KVVec<u8>>,
     admin_effect: Option<mlme::Effect>,
     terminal_wait_capacity: bool,
+    retirement_wait: bool,
 }
 
 impl StationOwner {
@@ -312,6 +313,7 @@ impl StationOwner {
             qos_map: None,
             admin_effect: None,
             terminal_wait_capacity: false,
+            retirement_wait: false,
         } ? Error))
     }
 
@@ -1317,31 +1319,134 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(retired)
     }
 
-    /// Close RF admission for the exact retiring connection. A local
-    /// deauthentication, if required, must already have been submitted
-    /// and joined by the physical effect owner.
-    pub(crate) fn revoke_client(
+    /// Select the original private vs exposed ownership path, not an
+    /// error-based fallback from a failed private drain.
+    pub(crate) fn retirement_is_private(
+        &self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+    ) -> dispatch::Result<bool> {
+        let owner = Self::find(&self.stations, id.wire())?;
+        owner
+            .native
+            .retirement(ticket)
+            .map_err(dispatch::owners::mlme_error)?;
+        if owner
+            .connection
+            .as_ref()
+            .is_none_or(|connection| connection.binding().id() != ticket.connection())
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(owner.private_peer.is_some())
+    }
+
+    /// Retain the exact exposed drain and close upper admission. Arm
+    /// the wait before checking physical/terminal ownership so a racing
+    /// completion cannot be lost. Recover may not send another frame.
+    #[inline(never)]
+    pub(crate) fn begin_exposed_drain(
         &mut self,
         id: InterfaceId,
         ticket: mlme::Ticket,
         now: u64,
-    ) -> dispatch::Result<()> {
-        let owner = Self::find_mut(&mut self.stations, id.wire())?;
-        if !matches!(
-            owner
-                .native
-                .driver_work(ticket)
-                .map_err(dispatch::owners::mlme_error)?,
-            mlme::Work::Drain(..) | mlme::Work::Recover(..)
-        ) {
+    ) -> dispatch::Result<(PhysicalStation, NonZeroU64, bool)> {
+        let owner = self.station_mut(id)?;
+        let work = owner
+            .native
+            .driver_work(ticket)
+            .map_err(dispatch::owners::mlme_error)?;
+        let recovery = match work {
+            mlme::Work::Drain(_, retirement) => {
+                if retirement.transmit && owner.management_tx.terminal_result(ticket).is_none() {
+                    return Err(dispatch::Error::STALE);
+                }
+                false
+            }
+            mlme::Work::Recover(_) => true,
+            _ => return Err(dispatch::Error::STALE),
+        };
+        if owner.private_peer.is_some()
+            || owner.prepared.is_none()
+            || owner
+                .connection
+                .as_ref()
+                .is_none_or(|connection| connection.binding().id() != ticket.connection())
+            || owner
+                .client_rf
+                .as_ref()
+                .is_none_or(|rf| rf.connection != ticket.connection())
+            || owner.admin_effect.is_some_and(|effect| {
+                !matches!(effect.work,
+                mlme::Work::Drain(current, _) | mlme::Work::Recover(current) if current == ticket)
+            })
+        {
             return Err(dispatch::Error::STALE);
         }
-        if let Some(receipt) = owner.client_rf.as_ref() {
-            if receipt.connection != ticket.connection() {
+        let peer = owner
+            .native
+            .request(ticket.connection())
+            .ok_or(dispatch::Error::STALE)?
+            .peer_lifetime;
+        let origin = owner.physical;
+        owner.admin_effect = Some(mlme::Effect { notice: None, work });
+        owner.retirement_wait = true;
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        Self::close_station(owner, &mut self.radio, &mut self.rf.owner(), now, true)?;
+        Ok((origin, peer, recovery))
+    }
+
+    /// Once every original software queue, selection, published packet,
+    /// status and management command has joined, retire the shared TX
+    /// peer and its hardware key view. Native key material remains with
+    /// the original association, and no MLME Drained is emitted here.
+    #[inline(never)]
+    pub(crate) fn retire_shared_for_drain(
+        &mut self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        peer: NonZeroU64,
+    ) -> dispatch::Result<bool> {
+        let owner = Self::find(&self.stations, id.wire())?;
+        if owner
+            .native
+            .request(ticket.connection())
+            .is_none_or(|request| request.peer_lifetime != peer)
+            || owner.admin_effect.is_none_or(|effect| {
+                !matches!(effect.work,
+                mlme::Work::Drain(current, _) | mlme::Work::Recover(current) if current == ticket)
+            })
+            || owner.activation.is_some()
+            || owner.management.iter().any(Option::is_some)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        if self.faulted.is_some() {
+            return Err(dispatch::Error::PROTOCOL);
+        }
+        if owner.management_tx.occupied()
+            || owner.key_pending.is_some()
+            || owner.pmf_inflight.is_some()
+            || owner.mlme_inflight.is_some()
+            || self.statuses.owns_interface(id)
+        {
+            return Ok(false);
+        }
+        if let Some(tx) = owner.peer.as_ref() {
+            if tx.lifetime() != peer {
                 return Err(dispatch::Error::STALE);
             }
+            match self.retire_peer(id) {
+                Ok(()) => {}
+                Err(dispatch::Error::BUSY) => return Ok(false),
+                Err(error) => return Err(error),
+            }
         }
-        Self::close_station(owner, &mut self.radio, &mut self.rf.owner(), now, true)
+        let owner = Self::find(&self.stations, id.wire())?;
+        if owner.links.iter().any(Option::is_some) {
+            return Err(dispatch::Error::PROTOCOL);
+        }
+        Ok(true)
     }
 
     /// Install the actual native management source before accepting its
@@ -1679,6 +1784,15 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         let Some(effect) = owner.admin_effect else {
             return false;
         };
+        if owner.retirement_wait {
+            let ticket = match effect.work {
+                mlme::Work::Drain(ticket, _) | mlme::Work::Recover(ticket) => ticket,
+                _ => return false,
+            };
+            // A real completion wakes this wait. The original MLME
+            // deadline may independently advance it to Recover.
+            return owner.native.driver_work(ticket) != Ok(effect.work);
+        }
         if let mlme::Work::Drain(ticket, retirement) = effect.work
             && retirement.transmit
             && (owner.management_tx.occupied() || owner.terminal_wait_capacity)
@@ -2056,7 +2170,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return Err(dispatch::Error::STALE);
         }
         owner.key_pending = None;
-        Ok(registry.terminal_interface(owner.net.id(), owner.id)?)
+        let view = registry.terminal_interface(owner.net.id(), owner.id)?;
+        self.wake_terminal_capacity();
+        Ok(view)
     }
 
     fn pmf_notice_owner(
@@ -2220,6 +2336,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             None
         };
         owner.mlme_inflight = None;
+        self.wake_terminal_capacity();
         Ok(retired)
     }
 
@@ -2377,6 +2494,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return Err(dispatch::Error::STALE);
         }
         owner.pmf_inflight = None;
+        self.wake_terminal_capacity();
         Ok(())
     }
 
@@ -2434,6 +2552,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         let result = Connection::drained(&mut owner.connection, &mut owner.native, ticket, now);
         if let Ok(retired) = &result {
             owner.private_peer = None;
+            owner.retirement_wait = false;
             owner.selected_channel = None;
             owner.prepared = None;
             owner.association_offer = None;
@@ -3125,6 +3244,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         let mut wake = false;
         for owner in self.stations.iter_mut().flatten() {
             wake |= core::mem::take(&mut owner.terminal_wait_capacity);
+            wake |= core::mem::take(&mut owner.retirement_wait);
         }
         if wake {
             self.wake_deadline();
@@ -3214,7 +3334,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         registry: &Registry<'_, impl ProfileSource>,
         cookie: NonZeroU64,
     ) -> dispatch::Result<(Completed, Net)> {
-        self.statuses.discard_lost(registry, cookie)
+        let result = self.statuses.discard_lost(registry, cookie)?;
+        self.wake_terminal_capacity();
+        Ok(result)
     }
 
     pub(crate) fn prepare_status(
@@ -3235,7 +3357,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         &mut self,
         cookie: NonZeroU64,
     ) -> dispatch::Result<(Completed, Net)> {
-        self.statuses.finish(cookie)
+        let result = self.statuses.finish(cookie)?;
+        self.wake_terminal_capacity();
+        Ok(result)
     }
 
     pub(crate) fn interface_state(&self, id: InterfaceId) -> dispatch::InterfaceState {

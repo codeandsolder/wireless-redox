@@ -132,6 +132,17 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         Ok(())
     }
 
+    /// All original TX status owners of this closed WCID have returned.
+    /// This does not qualify late physical RX/TXS producer exclusion.
+    pub(crate) fn check_retirement_idle(
+        &self,
+        station: Station,
+    ) -> core::result::Result<(), Failure> {
+        let _operation = self.operation.lock();
+        self.status.quiesced(station)?;
+        Ok(())
+    }
+
     /// Reserve a firmware operation; the returned ticket does not borrow
     /// the registry. Never hold this lock while waiting for firmware.
     pub(crate) fn begin(

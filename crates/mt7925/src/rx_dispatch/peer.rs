@@ -266,6 +266,12 @@ where
             .map(|slot| slot.link.station)
     }
 
+    /// Original physical link inventory, including closed links. Used
+    /// only for ownership retirement, never as receive admission.
+    pub fn retained_links(&self) -> impl Iterator<Item = Link> + '_ {
+        self.links.as_ref().iter().flatten().map(|slot| slot.link)
+    }
+
     /// Borrow the original pairwise table without transferring ownership.
     /// The caller serializes this observation with lease checkout and
     /// restoration. No replay floor or key material is duplicated.

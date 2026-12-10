@@ -14,8 +14,8 @@ use crate::{
     mt7925_runtime_control::{ba, ingress::Routed, notices},
     production_core::Core,
     production_station::{
-        ManagementContext, PortRequest, PrivatePeer, TerminalConnection, TerminationProgress,
-        management_tx_error,
+        Joined, ManagementContext, PortRequest, PrivatePeer, TerminalConnection,
+        TerminationProgress, management_tx_error,
     },
     streaming::CpuPacket,
 };
@@ -59,6 +59,9 @@ fn platform(error: Error) -> dispatch::Error {
 
 fn advance_error(error: crate::mt7925_device::Failure) -> dispatch::Error {
     match error {
+        crate::mt7925_device::Failure::Station(crate::mt7925_station::Failure::Status(
+            wireless_mt7925::status::Error::Busy,
+        )) => dispatch::Error::BUSY,
         crate::mt7925_device::Failure::Kernel(error)
         | crate::mt7925_device::Failure::Station(crate::mt7925_station::Failure::Kernel(error))
         | crate::mt7925_device::Failure::Association(crate::mt7925_association::Failure::Kernel(
@@ -1573,6 +1576,75 @@ where
         result
     }
 
+    /// Both local and remotely initiated drains use the same original
+    /// ownership classification. No exposed connection can accidentally
+    /// take the CPU-only retirement path.
+    #[inline(never)]
+    pub(crate) fn drain(&self, ticket: Ticket) -> DResult<Effect> {
+        let private = self.core.terminal(self.wiphy, |frontend, _| {
+            (self.project)(frontend)?
+                .data
+                .retirement_is_private(self.interface, ticket)
+        })??;
+        if private {
+            self.drain_private(ticket)
+        } else {
+            self.drain_exposed(ticket)
+        }
+    }
+
+    /// Close the upper scheduler, drain its original FIFO owners, then
+    /// perform actual native firmware key/BSS/STA retirement under Port.
+    /// No Core lock spans the firmware wait. The original event-fence
+    /// requirement is deliberately separate from acknowledged removal.
+    #[inline(never)]
+    fn drain_exposed(&self, ticket: Ticket) -> DResult<Effect> {
+        let (origin, peer, recovery) = self.core.terminal(self.wiphy, |frontend, _| {
+            (self.project)(frontend)?.data.begin_exposed_drain(
+                self.interface,
+                ticket,
+                crate::mt7925::monotonic_ms(),
+            )
+        })??;
+        loop {
+            let joined = self.core.terminal(self.wiphy, |frontend, _| {
+                (self.project)(frontend)?.data.drain(self.interface)
+            })??;
+            match joined {
+                None => break,
+                Some(Joined::Release(packet)) => drop(packet),
+                Some(Joined::Status) => terminal::Deferred::request_status(&self.terminal),
+                Some(Joined::Management(..) | Joined::Fault) => {
+                    return Err(dispatch::Error::PROTOCOL);
+                }
+            }
+        }
+        let result = self.port.with_live(|mut live| {
+            let shared = self.core.terminal(self.wiphy, |frontend, _| {
+                (self.project)(frontend)?.data.retire_shared_for_drain(self.interface, ticket, peer)
+            })??;
+            if !shared {
+                return Err(dispatch::Error::BUSY);
+            }
+            let receipts = live.remove_closed_association(origin, peer).map_err(advance_error)?;
+            if receipts.is_empty() {
+                return Err(dispatch::Error::PROTOCOL);
+            }
+            // Every acknowledged receipt is retained in the native
+            // registry. Without producer exclusion we cannot join the
+            // host prefixes, release WCIDs, restore BSS admission or
+            // complete the original MLME drain. Request real recovery.
+            pr_warn!("mt7925: acknowledged peer removal still requires physical RX/TXS producer exclusion
+");
+            Err(dispatch::Error::UNSUPPORTED)
+        }).map_err(platform)?;
+        match result {
+            Err(dispatch::Error::BUSY) if !recovery => Ok(Effect::NONE),
+            Err(error) => Err(error),
+            Ok(effect) => Ok(effect),
+        }
+    }
+
     /// Retire the exact CPU-only peer and retained RF/MLME resources.
     /// No active peer can enter this path; the separate hardware drain
     /// must supply its real WCID-event fence.
@@ -2457,18 +2529,7 @@ where
                 Err(dispatch::Error::BUSY) => Ok(Effect::NONE),
                 Err(error) => Err(error),
             },
-            TerminationProgress::Joined => {
-                self.core.terminal(self.wiphy, |frontend, _| {
-                    (self.project)(frontend)?.data.revoke_client(
-                        self.interface,
-                        ticket,
-                        crate::mt7925::monotonic_ms(),
-                    )
-                })??;
-                // The still-unqualified physical producer fence is a
-                // distinct owner. Do not synthesize Drained from a TX ACK.
-                Err(dispatch::Error::UNSUPPORTED)
-            }
+            TerminationProgress::Joined => self.drain_exposed(ticket),
         }
     }
 

@@ -450,6 +450,12 @@ impl TxBss {
         self.revision
     }
 
+    /// Exact peer or interface WCID named by the acknowledged BASIC.
+    #[must_use]
+    pub const fn basic_station(&self) -> Station {
+        self.basic_station
+    }
+
     fn apply(previous: Option<Self>, request: &Request<'_>) -> Option<Self> {
         let mut state = if let Some(phy_mode) = request.phy_mode {
             Self {
@@ -528,7 +534,7 @@ pub fn disconnect_client<'a>(
         || member.data_key().is_some()
         || registry.records_ref().any(|r| {
             r.kind.parent() == Some(target.interface())
-                && !matches!(r.phase, Phase::Closing | Phase::Retired)
+                && (!matches!(r.phase, Phase::Closing | Phase::Retired) || r.data_key().is_some())
         })
     {
         return Err(Error::Target);

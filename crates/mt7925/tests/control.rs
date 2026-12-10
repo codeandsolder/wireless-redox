@@ -334,6 +334,8 @@ fn firmware_mld_removal_is_one_transaction() -> Result<(), Error> {
         assert_eq!(registry.record(independent)?.phase, Phase::Active);
         if outcome == Outcome::Accepted {
             let removed = registry.removed(removal)?;
+            assert_eq!(registry.removed_for(left)?, removed);
+            assert_eq!(registry.removed_for(right)?, removed);
             assert_eq!(registry.record(left)?.mld_primary(), None);
             assert_eq!(registry.record(right)?.mld_primary(), None);
             assert_eq!(
@@ -360,6 +362,8 @@ fn firmware_mld_removal_is_one_transaction() -> Result<(), Error> {
             )?;
             assert_eq!(replacement.wlan, right.wlan);
             assert_ne!(replacement, right);
+            assert_eq!(registry.removed_for(left)?, removed);
+            assert!(registry.removed_for(replacement).is_err());
             assert_eq!(
                 registry.removed_members(removed)?.collect::<Vec<_>>(),
                 vec![left]

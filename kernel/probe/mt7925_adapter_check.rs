@@ -628,6 +628,16 @@ mod lifecycle_check {
         )
     };
     #[used]
+    static REMOVE_CLOSED_ASSOCIATION: fn(
+        &mut Live<'_>,
+        status::Station,
+        core::num::NonZeroU64,
+    ) -> core::result::Result<
+        KVVec<station::Removed>,
+        mt7925_device::Failure,
+    > = |live, origin, peer| live.remove_closed_association(origin, peer);
+
+    #[used]
     static REMOVE_CLOSED_PEER: fn(
         &mut Live<'_>,
         status::Station,

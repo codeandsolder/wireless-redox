@@ -148,19 +148,22 @@ impl Ticket {
 /// transaction. Retain the original serial after the group membership is
 /// cleared; old host events must still join before any member is reused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Removed(Ticket);
+pub struct Removed {
+    epoch: Epoch,
+    serial: NonZeroU64,
+}
 
 impl Removed {
-    /// Original acknowledged removal transaction.
+    /// Original nonreusable removal transaction serial.
     #[must_use = "retain the same removal through physical fencing"]
-    pub const fn ticket(self) -> Ticket {
-        self.0
+    pub const fn serial(self) -> NonZeroU64 {
+        self.serial
     }
 
     /// Original device boot epoch.
     #[must_use]
     pub const fn epoch(self) -> Epoch {
-        self.0.station.epoch
+        self.epoch
     }
 }
 
@@ -811,6 +814,23 @@ impl Registry {
         self.begin_group(station, operation, alias)
     }
 
+    /// Check whether this exact closed peer can be removed now. A
+    /// firmware MLD anchor must wait for members which are not covered
+    /// by its own removal transaction.
+    ///
+    /// # Errors
+    /// Wrong phase, outstanding keys or dependent firmware members.
+    pub fn check_peer_removal(&self, station: Station) -> Result<(), Error> {
+        let record = self.record_ref(station)?;
+        if record.phase != Phase::Closing
+            || record.programming()
+            || !matches!(record.kind, Kind::Peer { .. })
+        {
+            return Err(Error::Phase);
+        }
+        self.validate_removal(record)
+    }
+
     fn validate_removal(&self, record: &Record) -> Result<(), Error> {
         let affected = |r: &Record| Self::removal_member(record, r);
         // MLD_OFF executes before STA_REC_REMOVE and tears down the
@@ -1199,7 +1219,23 @@ impl Registry {
         {
             return Err(Error::Phase);
         }
-        Ok(Removed(ticket))
+        self.removed_for(ticket.station)
+    }
+
+    /// Recover the same acknowledged removal from any retained member,
+    /// including when its command target is no longer present.
+    ///
+    /// # Errors
+    /// The exact station has not acknowledged removal or was released.
+    pub fn removed_for(&self, station: Station) -> Result<Removed, Error> {
+        let record = self.record_ref(station)?;
+        if record.phase != Phase::Retired {
+            return Err(Error::Phase);
+        }
+        Ok(Removed {
+            epoch: self.epoch,
+            serial: record.removed_by.ok_or(Error::Phase)?,
+        })
     }
 
     /// Remaining original members of this exact acknowledged removal,
@@ -1212,9 +1248,8 @@ impl Registry {
         &self,
         receipt: Removed,
     ) -> Result<impl Iterator<Item = Station> + '_, Error> {
-        let ticket = receipt.ticket();
         let matches = move |record: &&Record| {
-            record.phase == Phase::Retired && record.removed_by == Some(ticket.serial)
+            record.phase == Phase::Retired && record.removed_by == Some(receipt.serial())
         };
         if receipt.epoch() != self.epoch || !self.records_ref().any(|record| matches(&record)) {
             return Err(Error::Stale);
@@ -1233,7 +1268,7 @@ impl Registry {
         let record = self.record_ref(station)?;
         if receipt.epoch() != self.epoch
             || record.phase != Phase::Retired
-            || record.removed_by != Some(receipt.ticket().serial)
+            || record.removed_by != Some(receipt.serial())
         {
             return Err(Error::Stale);
         }
