@@ -111,19 +111,37 @@ impl Status {
         Prefix::decode([zero, one, two, three, four])
     }
 
-    /// The reference accepts formats zero and one and host PIDs >= 3.
-    #[must_use = "do not match firmware-only or unsupported status records"]
-    pub const fn host_report(&self) -> bool {
-        self.format <= 1 && self.pid >= 3
+    /// The cached identity must describe the original wire record.
+    pub(crate) const fn coherent(&self) -> bool {
+        let prefix = self.prefix();
+        self.wlan == prefix.wlan()
+            && self.pid == prefix.pid()
+            && self.band == prefix.band()
+            && self.format == prefix.format()
     }
 
-    /// ACK evidence for a matched host report, not a token-free notification.
-    #[must_use = "report ACK only after matching the station/PID owner"]
+    /// Formats zero and one with a host PID and explicit host-report routing.
+    #[must_use = "do not match firmware-only or unsupported status records"]
+    pub const fn host_report(&self) -> bool {
+        self.coherent() && self.format <= 1 && self.pid >= 3 && self.raw[0] & (1 << 15) != 0
+    }
+
+    /// Packet ACK evidence for a matched, ACK-eligible host report.
+    ///
+    /// Format one carries aggregate counts, not a terminal packet ACK.
+    /// The ACK/RTS/queue timeout bits identify a failed packet; BIP,
+    /// TXOP or Block Ack error alone cannot establish a positive ACK.
+    /// Power-save and aggregation indicators are not errors.
+    #[must_use = "report ACK only after matching the original ACK-eligible station/PID owner"]
     pub const fn acknowledged(&self) -> Option<bool> {
-        if self.host_report() {
-            Some(self.raw[0] & (7 << 16) == 0)
-        } else {
+        if self.format != 0 || !self.host_report() {
             None
+        } else if self.raw[0] & (7 << 16) != 0 {
+            Some(false)
+        } else if self.raw[0] & ((1 << 19) | (1 << 20) | (1 << 22)) != 0 {
+            None
+        } else {
+            Some(true)
         }
     }
 

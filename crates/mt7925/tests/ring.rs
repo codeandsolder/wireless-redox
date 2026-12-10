@@ -654,7 +654,7 @@ mod data_tx {
     fn native_status_publication_follows_real_doorbell_transaction() -> Result<(), String> {
         use wireless_mt7925::{
             mac_txs::Status,
-            status::{self, Observation, Outcome},
+            status::{self, ArrivalOrder, Observation, Outcome, ReportTiming},
         };
 
         let key = status::Station {
@@ -683,6 +683,7 @@ mod data_tx {
         check(tracker.check_prepared(a))?;
         check(tracker.check_prepared(b))?;
         let mut raw = [0; 12];
+        raw[0] = 1 << 15;
         raw[2] = u32::from(key.wlan) << 16;
         raw[3] = u32::from(a.pid()) << 24;
         let report = Status::decode(raw);
@@ -701,8 +702,18 @@ mod data_tx {
             return Err("missing terminal token".into());
         };
         let reported = check(tracker.retire(completion.owner, 20, 12))?.ok_or("missing status")?;
-        assert_eq!(reported.outcome, Outcome::Reported(report));
-        assert_eq!(reported.owner, 20);
+        assert_eq!(
+            *reported.receipt().outcome(),
+            Outcome::Reported {
+                status: report,
+                timing: ReportTiming {
+                    report_ms: 11,
+                    retirement_ms: 12,
+                    order: ArrivalOrder::StatusFirst
+                },
+            }
+        );
+        assert_eq!(*reported.owner(), 20);
         assert_eq!(check(queue.reap())?, Reap::Pending);
         let FirmwareProgress::Complete(completion) = check(queue.firmware_free(EPOCH, release(1)))?
         else {
@@ -714,8 +725,18 @@ mod data_tx {
         let Observation::Complete(completion) = tracker.report(EPOCH, report, 14) else {
             return Err("missing status".into());
         };
-        assert_eq!(completion.owner, 21);
-        assert_eq!(completion.outcome, Outcome::Reported(report));
+        assert_eq!(*completion.owner(), 21);
+        assert_eq!(
+            *completion.receipt().outcome(),
+            Outcome::Reported {
+                status: report,
+                timing: ReportTiming {
+                    report_ms: 14,
+                    retirement_ms: 13,
+                    order: ArrivalOrder::RetirementFirst
+                },
+            }
+        );
         assert_eq!(tracker.available(), 2);
         assert_eq!(queue.occupied(), 0);
         Ok(())
@@ -940,6 +961,58 @@ mod data_tx {
         }
         assert_eq!(count, 8192);
         assert_eq!(pool.occupied(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn txfree_projection_only_observes_first_accepted_original_token() -> Result<(), String> {
+        let mut slots = [token::Slot::vacant(), token::Slot::vacant()];
+        let mut pool = check(Pool::new(EPOCH, slots.as_mut_slice()))?;
+        for dma_first in [false, true] {
+            let (ticket, ()) = check(pool.reserve_with(|_| Ok::<_, ()>((17_u32, ()))))?;
+            let release = release(ticket.id());
+            let mut observed = Vec::new();
+            assert_eq!(
+                pool.firmware_free_observed(EPOCH, release, |owner| observed.push(*owner)),
+                Err(token::Error::NotPublished)
+            );
+            check(pool.publish(ticket))?;
+            assert_eq!(
+                pool.firmware_free_observed(OLD, release, |owner| observed.push(*owner)),
+                Err(token::Error::WrongEpoch)
+            );
+            if dma_first {
+                assert_eq!(check(pool.dma_done(ticket))?, None);
+                let result = check(
+                    pool.firmware_free_observed(EPOCH, release, |owner| observed.push(*owner)),
+                )?;
+                assert!(matches!(result, FirmwareProgress::Complete(done) if done.owner == 17));
+            } else {
+                assert_eq!(
+                    check(
+                        pool.firmware_free_observed(EPOCH, release, |owner| observed.push(*owner))
+                    )?,
+                    FirmwareProgress::Pending
+                );
+                assert_eq!(
+                    check(
+                        pool.firmware_free_observed(EPOCH, release, |owner| observed.push(*owner))
+                    )?,
+                    FirmwareProgress::Duplicate
+                );
+                assert_eq!(
+                    check(pool.dma_done(ticket))?
+                        .ok_or("missing original owner")?
+                        .owner,
+                    17
+                );
+            }
+            assert_eq!(
+                check(pool.firmware_free_observed(EPOCH, release, |owner| observed.push(*owner)))?,
+                FirmwareProgress::Unknown
+            );
+            assert_eq!(observed, [17]);
+        }
         Ok(())
     }
 

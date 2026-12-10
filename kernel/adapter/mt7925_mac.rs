@@ -57,15 +57,12 @@ impl Fragment {
     }
 }
 
-struct Physical {
-    metadata: Tx,
-    authority: Authority,
-}
-
 struct Storage<T> {
     header: Header<T>,
     fragments: [Fragment; TX_POINTER_SEGMENTS],
-    physical: Option<Physical>,
+    physical: Option<Tx>,
+    authority: Option<Authority>,
+    original_ticket: Option<status::Ticket>,
     retained_next: Option<Packet<T>>,
 }
 
@@ -129,6 +126,8 @@ impl<T> PacketStorage<T> {
             },
             fragments: fragments.map(|packet| packet.map_or(Fragment::Empty, Fragment::Cpu)),
             physical: None,
+            authority: None,
+            original_ticket: None,
             retained_next: None,
         }))
     }
@@ -177,6 +176,18 @@ pub(crate) struct Mapped<T>(KBox<Storage<T>>);
 type Preparation<T> = core::result::Result<(Mapped<T>, Buffer), (PrepareError, Packet<T>)>;
 
 impl<T> Packet<T> {
+    /// Original authorization retained after DMA unmapping. Only a
+    /// physical terminal receipt can turn this into measurement evidence.
+    pub(crate) fn authority(&self) -> Option<&Authority> {
+        self.0.authority.as_ref()
+    }
+
+    /// The full original PID reservation survives status-service retirement
+    /// and request PID reset. It is not a second live PID lease.
+    pub(crate) fn original_ticket(&self) -> Option<status::Ticket> {
+        self.0.original_ticket
+    }
+
     /// Recover exactly one original CPU packet for the Ethernet scheduler.
     /// No payload geometry is changed; failure leaves the owner intact.
     pub(crate) fn take_single_cpu(&mut self) -> Option<CpuPacket> {
@@ -301,10 +312,12 @@ impl<T> Packet<T> {
         })();
         match result {
             Ok(metadata) => {
-                self.0.physical = Some(Physical {
-                    metadata: metadata.owner,
-                    authority: *authority,
-                });
+                self.0.physical = Some(metadata.owner);
+                self.0.authority = Some(*authority);
+                self.0.original_ticket = match self.lease.as_ref() {
+                    Some(Lease::Tracked(ticket)) => Some(*ticket),
+                    _ => None,
+                };
                 Ok((Mapped(self.0), metadata.buffer))
             }
             Err(error) => {
@@ -323,7 +336,7 @@ impl<T> Mapped<T> {
     }
 
     pub(super) fn authority(&self) -> Option<&Authority> {
-        self.0.physical.as_ref().map(|physical| &physical.authority)
+        self.0.authority.as_ref()
     }
 
     pub(super) fn lease(&self) -> Option<&Lease> {
@@ -338,9 +351,7 @@ impl<T> Mapped<T> {
     /// The original metadata allocation also returns, without copying or
     /// allocating a new accounting owner.
     pub(crate) fn into_packet(mut self) -> Packet<T> {
-        if let Some(physical) = self.0.physical.take() {
-            drop(physical.metadata);
-        }
+        drop(self.0.physical.take());
         for slot in &mut self.0.fragments {
             slot.restore();
         }

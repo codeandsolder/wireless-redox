@@ -27,10 +27,10 @@ use wireless_mt7925::{
     mac_tx::Flags,
     mac_txs::Status,
     session::Epoch,
-    status::{self, Observation, Outcome, Pool, Station, Ticket},
+    status::{self, Observation, Pool, Station},
     token, tx,
     tx_admission::Authority,
-    txfree::{Record, Release},
+    txfree::{Counters, PairGroup, Record, Release},
 };
 
 /// CPU-owned original packet and independent terminal DMA evidence.
@@ -44,12 +44,16 @@ pub(crate) struct Retired<T> {
 #[derive(Clone, Copy)]
 pub(crate) enum Evidence {
     Untracked,
-    Tracked { ticket: Ticket, outcome: Outcome },
+    Tracked(status::Receipt),
 }
 
 /// Explicit request for a separate firmware TX status.
 pub(crate) enum ReportPolicy {
+    /// Original packet does not require separate status.
     Untracked,
+    /// Ordinary ACK-eligible data may be sampled without mandatory pressure.
+    Sampled,
+    /// Original control/management owner requires terminal status.
     Required,
 }
 
@@ -93,6 +97,7 @@ struct Table<T> {
     closed: bool,
     armed: bool,
     retained: Retained<T>,
+    unattributed_txfree: Counters,
 }
 
 impl<T> Table<T> {
@@ -107,6 +112,7 @@ impl<T> Table<T> {
             closed: false,
             armed: false,
             retained: Retained::new(),
+            unattributed_txfree: Counters::default(),
         })
     }
 
@@ -175,6 +181,7 @@ kernel::impl_has_delayed_work! {
 }
 
 impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
+    #[inline(never)]
     pub(crate) fn allocate(epoch: Epoch, delivery: C) -> Result<Arc<Self>> {
         let table = Table::allocate()?;
         Arc::pin_init(
@@ -246,6 +253,10 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
         let pool = table.station(station)?;
         match policy {
             ReportPolicy::Required => pool.reserve().map(Lease::Tracked),
+            ReportPolicy::Sampled => match pool.reserve_sample(monotonic_ms())? {
+                Some(ticket) => Ok(Lease::Tracked(ticket)),
+                None => pool.admit_untracked().map(Lease::Untracked),
+            },
             ReportPolicy::Untracked => pool.admit_untracked().map(Lease::Untracked),
         }
     }
@@ -314,6 +325,18 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
         Ok(self.table.lock().station(station)?.pressure())
     }
 
+    /// Snapshot aggregate evidence for the original station incarnation.
+    /// The caller can distinguish device-wide unattributed sections from
+    /// the station's qualified sections; neither is a lifetime packet count.
+    pub(crate) fn txfree_counters(
+        &self,
+        station: Station,
+    ) -> core::result::Result<(Counters, Counters), status::Error> {
+        let mut table = self.table.lock();
+        let qualified = table.station(station)?.txfree_counters().clone();
+        Ok((qualified, table.unattributed_txfree.clone()))
+    }
+
     /// Stop new admission. Resolve staged descriptors before station fence.
     pub(crate) fn close_station(
         &self,
@@ -341,15 +364,9 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
     }
 
     fn deliver(&self, completion: Terminal<T>) {
-        let mut packet = completion.owner;
+        let (mut packet, receipt) = completion.into_parts();
         packet.packet.request.pid = 1;
-        self.delivery.complete(
-            packet,
-            Evidence::Tracked {
-                ticket: completion.ticket,
-                outcome: completion.outcome,
-            },
-        );
+        self.delivery.complete(packet, Evidence::Tracked(receipt));
     }
 
     /// Remove one station only after fencing old wire events and retiring
@@ -640,6 +657,24 @@ impl<T: Send + 'static, C: Delivery<T>> Completions<Mapped<T>> for Arc<StatusSer
         );
     }
 
+    fn pair_station(&self, owner: &Mapped<T>, wlan: u16) -> Option<Station> {
+        owner.authority()?.pair_station(wlan)
+    }
+
+    fn record_pair(&self, epoch: Epoch, group: &PairGroup) {
+        if epoch != self.epoch || group.counters().groups == 0 {
+            return;
+        }
+        let mut table = self.table.lock();
+        if let Some(station) = group.station()
+            && let Ok(pool) = table.station(station)
+            && pool.record_txfree(group).is_ok()
+        {
+            return;
+        }
+        table.unattributed_txfree.merge(group.counters());
+    }
+
     fn record(&self, epoch: Epoch, record: Record) {
         self.delivery.record(epoch, record);
     }
@@ -675,7 +710,8 @@ impl<T: Send + 'static, C: Delivery<T>> TxService<Mapped<T>, Arc<StatusService<T
             });
         }
         if packet.station.wlan != packet.request.wlan
-            || matches!(policy, ReportPolicy::Required) && packet.request.flags.has(Flags::NO_ACK)
+            || !matches!(policy, ReportPolicy::Untracked)
+                && packet.request.flags.has(Flags::NO_ACK)
         {
             return Err(SubmitFailure {
                 problem: SubmitProblem::Status(status::Error::State),
