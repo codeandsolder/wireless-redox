@@ -116,7 +116,7 @@ struct Engine<C: Control> {
     group: wlfw_group::Group,
     files: Files,
     epoch: Instant<Monotonic>,
-    lane: Option<Lane<File>>,
+    lane: Option<KBox<Lane<File>>>,
     reported_phase: Option<Phase>,
     backlog: Backlog<Retained>,
     output: KVVec<u8>,
@@ -128,7 +128,12 @@ impl<C: Control> Engine<C> {
             return Err(EINVAL.into());
         }
         self.group.connect(identity).map_err(Failure::Group)?;
-        self.lane = Some(Lane::new(identity, self.files.policy()));
+        // The boot retains original firmware provenance throughout its
+        // lifetime. Keep that growing owner out of the Worker constructor
+        // stack; this is the same lane and socket, not a second transaction.
+        self.lane = Some(
+            KBox::new(Lane::new(identity, self.files.policy()), GFP_KERNEL).map_err(Error::from)?,
+        );
         pr_info!(
             "Wave7 WLFW connected: origin={:?} elapsed_ms={}\n",
             identity,
@@ -469,7 +474,7 @@ impl<C: Control> State<C> {
         let origin = self
             .engine
             .lane
-            .as_ref()
+            .as_deref()
             .and_then(Lane::diagnostic_origin)
             .ok_or(ENODEV)?;
         if self.socket.as_ref().map(Socket::phase) != Some(SocketPhase::Connected(origin)) {
@@ -546,7 +551,7 @@ impl<C: Control> State<C> {
 
     fn deadline(&self) -> Option<u64> {
         [
-            self.engine.lane.as_ref().and_then(Lane::deadline),
+            self.engine.lane.as_deref().and_then(Lane::deadline),
             self.engine.hif.deadline(),
             self.wait.deadline(),
         ]

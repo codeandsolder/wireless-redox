@@ -1022,3 +1022,62 @@ fn owned_activity_survives_original_runtime_borrow_and_close() -> Result<(), Str
     assert!(observed.drained());
     Ok(())
 }
+
+#[test]
+fn same_boot_pause_drains_original_leases_and_terminal_close_wins() -> Result<(), String> {
+    use std::sync::Arc;
+    use wireless_ath12k::platform_lifecycle::PauseError;
+
+    let owner = Arc::new(Admission::new());
+    let tx = check(Admission::enter_owned(owner.clone()))?;
+    let rx = check(owner.enter())?;
+    let pause = check(Admission::pause_owned(owner.clone()))?;
+    assert!(!owner.is_open());
+    assert_eq!(owner.enter().err(), Some(AdmissionError::Closed));
+    assert_eq!(
+        Admission::pause_owned(owner.clone()).err(),
+        Some(PauseError::AlreadyPaused)
+    );
+    assert!(!owner.drained());
+    assert!(!pause.drained());
+    let Err((error, pause)) = pause.resume() else {
+        return Err("live owners must prevent resume".into());
+    };
+    assert_eq!(error, PauseError::Busy);
+    drop(tx);
+    assert!(!pause.drained());
+    drop(rx);
+    assert!(pause.drained());
+    assert!(!owner.drained(), "software pause is not terminal close");
+    check(pause.resume())?;
+    assert!(owner.enter().is_ok());
+
+    let tx = check(owner.enter())?;
+    let pause = check(Admission::pause_owned(owner.clone()))?;
+    owner.close();
+    drop(tx);
+    assert!(owner.drained());
+    assert!(!pause.drained());
+    assert_eq!(
+        pause.resume().err().map(|(reason, _)| reason),
+        Some(PauseError::Closed)
+    );
+    assert_eq!(
+        Admission::pause_owned(owner.clone()).err(),
+        Some(PauseError::Closed)
+    );
+    assert!(!owner.is_open());
+    Ok(())
+}
+
+#[test]
+fn abandoned_pause_never_reopens_admission() -> Result<(), String> {
+    use std::sync::Arc;
+    let owner = Arc::new(Admission::new());
+    drop(check(Admission::pause_owned(owner.clone()))?);
+    assert!(!owner.is_open());
+    assert!(!owner.drained());
+    owner.close();
+    assert!(owner.drained());
+    Ok(())
+}

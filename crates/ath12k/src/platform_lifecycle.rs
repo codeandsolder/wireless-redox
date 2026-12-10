@@ -14,21 +14,24 @@ use core::{
 use crate::{qmi_host::MAX_CHIPS, transport::BootIdentity};
 
 const CLOSED: usize = 1 << (usize::BITS - 1);
+const PAUSED: usize = 1 << (usize::BITS - 2);
+const NON_ADMITTING: usize = CLOSED | PAUSED;
 
 /// Failure to acquire a software activity lease.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdmissionError {
-    /// Admission was permanently closed.
+    /// Admission is paused or permanently closed.
     Closed,
     /// The concurrent activity counter cannot represent another lease.
     Exhausted,
 }
 
-/// One-way software admission barrier for a single boot.
+/// Software admission barrier for a single boot.
 ///
 /// An admitted operation retains its lease until all resource access is over.
-/// Closing is nonblocking, including from interrupt context; the platform
-/// must wait for drainage before claiming that host producers are joined.
+/// Terminal close is permanent; only an explicit owned pause can resume.
+/// Both are nonblocking, including from interrupt context. Neither
+/// establishes callback synchronization or a hardware fence.
 #[derive(Debug, Default)]
 pub struct Admission {
     state: AtomicUsize,
@@ -44,7 +47,7 @@ impl Admission {
     }
 
     /// # Errors
-    /// Rejects a permanently closed barrier or exhausted activity count.
+    /// Rejects a paused or permanently closed barrier or exhausted activity count.
     pub fn enter(&self) -> Result<Activity<'_>, AdmissionError> {
         self.acquire()?;
         Ok(Activity(self))
@@ -56,7 +59,7 @@ impl Admission {
     /// barrier (the original barrier would remain closed and undrained).
     ///
     /// # Errors
-    /// Rejects a permanently closed barrier or exhausted activity count.
+    /// Rejects a paused or permanently closed barrier or exhausted activity count.
     pub fn enter_owned<A: Deref<Target = Self>>(
         owner: A,
     ) -> Result<OwnedActivity<A>, AdmissionError> {
@@ -69,10 +72,10 @@ impl Admission {
     fn acquire(&self) -> Result<(), AdmissionError> {
         let mut state = self.state.load(Ordering::Acquire);
         loop {
-            if state & CLOSED != 0 {
+            if state & NON_ADMITTING != 0 {
                 return Err(AdmissionError::Closed);
             }
-            if state == CLOSED - 1 {
+            if state == PAUSED - 1 {
                 return Err(AdmissionError::Exhausted);
             }
             match self.state.compare_exchange_weak(
@@ -87,6 +90,37 @@ impl Admission {
         }
     }
 
+    /// Pause the original admission owner without closing its boot.
+    /// Existing leases may complete. The unique token never implicitly
+    /// resumes on drop; terminal close always defeats a later resume.
+    ///
+    /// # Errors
+    /// Rejects a prior pause or permanent close.
+    pub fn pause_owned<A: Deref<Target = Self>>(owner: A) -> Result<OwnedPause<A>, PauseError> {
+        let admission = &*owner;
+        let mut state = admission.state.load(Ordering::Acquire);
+        loop {
+            if state & CLOSED != 0 {
+                return Err(PauseError::Closed);
+            }
+            if state & PAUSED != 0 {
+                return Err(PauseError::AlreadyPaused);
+            }
+            match admission.state.compare_exchange_weak(
+                state,
+                state | PAUSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let identity = core::ptr::from_ref(admission).addr();
+                    return Ok(OwnedPause { owner, identity });
+                }
+                Err(current) => state = current,
+            }
+        }
+    }
+
     /// Permanently refuse new operations. Existing leases can finish.
     pub fn close(&self) {
         self.state.fetch_or(CLOSED, Ordering::AcqRel);
@@ -96,14 +130,14 @@ impl Admission {
     /// does not reserve a lease or replace producer serialization.
     #[must_use = "reject new operations after closure"]
     pub fn is_open(&self) -> bool {
-        self.state.load(Ordering::Acquire) & CLOSED == 0
+        self.state.load(Ordering::Acquire) & NON_ADMITTING == 0
     }
 
     /// Software admission is closed and all admitted operations returned.
     /// This does not replace callback synchronization or a hardware fence.
     #[must_use = "verify closure and drainage before resource retirement"]
     pub fn drained(&self) -> bool {
-        self.state.load(Ordering::Acquire) == CLOSED
+        self.state.load(Ordering::Acquire) & !PAUSED == CLOSED
     }
 }
 
@@ -133,6 +167,65 @@ impl<A: Deref<Target = Admission>> Drop for OwnedActivity<A> {
         let admission = &*self.owner;
         if core::ptr::from_ref(admission).addr() == self.identity {
             admission.state.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+/// A reversible pause is distinct from terminal boot retirement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PauseError {
+    /// Terminal close has won; this boot cannot resume.
+    Closed,
+    /// Another unique pause already owns the barrier.
+    AlreadyPaused,
+    /// Original admitted activity has not yet returned.
+    Busy,
+    /// The retained owner no longer dereferences to the original barrier.
+    ForeignOwner,
+}
+
+/// Unique pause of the original admission allocation. Dropping the token
+/// does not reopen it; a terminal close still permits permanent drainage.
+#[derive(Debug)]
+#[must_use = "retain through quiescence and explicit same-boot resume"]
+pub struct OwnedPause<A: Deref<Target = Admission>> {
+    owner: A,
+    identity: usize,
+}
+
+impl<A: Deref<Target = Admission>> OwnedPause<A> {
+    /// Whether this exact original software pause has drained.
+    /// This does not establish a DMA fence or callback join.
+    #[must_use]
+    pub fn drained(&self) -> bool {
+        let admission = &*self.owner;
+        core::ptr::from_ref(admission).addr() == self.identity
+            && admission.state.load(Ordering::Acquire) == PAUSED
+    }
+
+    /// Resume the original same-boot owner only after its activity drains.
+    /// Call after the real recovery operation has restored its resources.
+    ///
+    /// # Errors
+    /// A busy or terminally closed barrier retains the original pause.
+    pub fn resume(self) -> Result<(), (PauseError, Self)> {
+        let admission = &*self.owner;
+        if core::ptr::from_ref(admission).addr() != self.identity {
+            return Err((PauseError::ForeignOwner, self));
+        }
+        match admission
+            .state
+            .compare_exchange(PAUSED, 0, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => Ok(()),
+            Err(state) => {
+                let reason = if state & CLOSED != 0 {
+                    PauseError::Closed
+                } else {
+                    PauseError::Busy
+                };
+                Err((reason, self))
+            }
         }
     }
 }
