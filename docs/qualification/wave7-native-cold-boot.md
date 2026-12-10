@@ -405,8 +405,26 @@ scripts/physical-wireless/wave7-bootenv.sh verify restored \
     "$AFTER_RESTORE/appsblenv.bin" "$AFTER_RESTORE/fw_printenv.txt" "$OUT/network-plan"
 ```
 
-Stop the temporary server/capture; clear the recovery hold only with
-the actual external power and stock restoration evidence. A boot
+Stop the temporary server/capture. Record the arm and restored
+observation timestamps as absolute ISO-8601 values. Verify the closed
+capture independently:
+
+```sh
+scripts/physical-wireless/wave7-bootenv.sh negative-trace \
+    "$OUT/network.pcapng" "$OUT/armed-at" "$OUT/restored-at" \
+    "$OUT/network-plan" >"$OUT/negative-trace.txt"
+```
+
+The packet check requires an RRQ for the exact missing filename from
+an original board Ethernet identity to the dedicated host's UDP/69,
+and a subsequent file-not-found response to the same client MAC and
+UDP port. It rejects unrelated requests/replies, data transfers,
+truncated frames and incomplete exchanges. It seals capture and plan
+hashes and the time interval. No packet proof implies stock restoration:
+the independently witnessed cold cycle, changed boot ID, original stock
+identity, and restored environment are all still required. Clear the
+recovery hold only with the actual external power and stock restoration
+evidence. A boot
 without the observed TFTP request/error does not establish this
 network fallback. If any unexpected env side effects occur, preserve
 the capture and determine their source before proceeding. No native
@@ -428,6 +446,10 @@ image_size. Both actual flat byte extent and declared in-memory extent
 must end at or below 0x44000000 (48 MiB from load); the complete FIT
 at 0x44000000 must end below 0x48400000 (strictly less than 68 MiB).
 This leaves margin below fdt_high and the observed reserved range.
+The same layout gate runs automatically during diagnostic `prepare`;
+its output is sealed with the observation pins, with exact FIT and
+flat kernel hashes correlated. A prepared receipt cannot omit or
+substitute that layout result.
 Do not move addresses or bypass the gate if the actual diagnostic
 image exceeds the window: qualify a new staging range against exact
 bootloader and physical memory evidence. A missing-file negative

@@ -16,6 +16,7 @@ wave7-bootenv.sh inspect RAW_ENV PRINTENV
 wave7-bootenv.sh plan RAW_ENV PRINTENV REVIEWED_FW_SETENV_SCRIPT NEW_RECEIPT
 wave7-bootenv.sh network-plan RAW_ENV PRINTENV NEW_RECEIPT
 wave7-bootenv.sh fit-layout VERIFIED_FIT VERIFIED_FLAT_ARM64_IMAGE
+wave7-bootenv.sh negative-trace CLOSED_PCAP ARMED_AT RESTORED_AT RECEIPT
 wave7-bootenv.sh verify trial|restored RAW_ENV PRINTENV RECEIPT
 wave7-bootenv.sh self-test [SCRATCH]
 
@@ -261,7 +262,7 @@ network_plan() (
 # 0x44000000..0x48400000 is the conservative exact-board stage window;
 # leave margin below fdt_high=0x48500000 and the observed reserved range.
 fit_layout() (
-    local fit=$1 flat=$2 config kernel fdt load entry image_size file_size fit_size
+    local fit=$1 flat=$2 config kernel fdt load entry image_size file_size fit_size fit_hash flat_hash
     [[ -s $fit && -f $fit && ! -L $fit && -s $flat && -f $flat && ! -L $flat ]] ||
         die 'exact verified FIT and flat ARM64 Image required'
     config=$(fdtget -t s "$fit" /configurations default) || die 'missing default FIT config'
@@ -292,8 +293,91 @@ fit_layout() (
     printf 'default_config=%s\nkernel=%s\nfdt=%s\nload=0x%s\nentry=0x%s\nimage_size=%s\nflat_bytes=%s\nfit_bytes=%s\n' \
         "$config" "$kernel" "$fdt" "$load" "$entry" "$image_size" "$file_size" "$fit_size"
     printf 'kernel_end=0x%x\nfit_end=0x%x\n' "$((0x41000000 + (image_size > file_size ? image_size : file_size)))" "$((0x44000000 + fit_size))"
-    sha256sum "$fit" "$flat"
+    fit_hash=$(sha256sum "$fit")
+    flat_hash=$(sha256sum "$flat")
+    printf 'fit_sha256=%s\nflat_sha256=%s\n' "${fit_hash%% *}" "${flat_hash%% *}"
     printf 'WAVE7 FIT LAYOUT PASS (not image admission)\n'
+)
+
+# Require the actual requested FIT, the same client Ethernet identity
+# and UDP port, and a subsequent TFTP file-not-found response. Reject
+# all other TFTP exchanges between the endpoints in the trial window.
+# Packet evidence is independent of the changed boot ID, original stock
+# identity, and restored environment; those checks are still required.
+negative_frames() {
+    local start=$1 end=$2 mac0=$3 mac1=$4
+    awk -F '\t' -v start="$start" -v end="$end" -v mac0="$mac0" -v mac1="$mac1" '
+        function fail(reason) {
+            print "negative trace rejected: " reason " at frame " $1 > "/dev/stderr"
+            failed=1
+            exit 1
+        }
+        $2+0 < start || $2+0 > end {next}
+        NF != 14 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+(\.[0-9]+)?$/ {fail("ambiguous frame")}
+        $3 != $4 {fail("truncated packet")}
+        $9 !~ /^[0-9]+$/ || $10 !~ /^[0-9]+$/ {fail("invalid UDP ports")}
+        $7=="192.168.76.1" && $8=="192.168.76.2" {
+            if ($5!=mac0 && $5!=mac1) fail("unexpected client MAC")
+            if ($10!=69 || $11!=1 || $12!="wave7-native-coldboot-404.itb") fail("unexpected TFTP request")
+            key=$5 SUBSEP $9
+            outstanding[key]=1
+            request_key[$1]=key
+            requests++
+            print "rrq_frame=" $1 " epoch=" $2 " mac=" $5 " udp_port=" $9
+            next
+        }
+        $7=="192.168.76.2" && $8=="192.168.76.1" {
+            key=$6 SUBSEP $10
+            if ($11!=5 || $13!=1 || !(key in outstanding)) fail("not a correlated file-not-found reply")
+            if ($14!="" && (!($14 in request_key) || request_key[$14]!=key)) fail("different request frame")
+            delete outstanding[key]
+            errors++
+            print "error_frame=" $1 " epoch=" $2 " mac=" $6 " udp_port=" $10 " code=1"
+            next
+        }
+        {fail("unexpected endpoint")}
+        END {
+            if (failed) exit 1
+            if (!requests || !errors || length(outstanding)) {
+                print "negative trace rejected: missing complete RRQ/error exchange" > "/dev/stderr"
+                exit 1
+            }
+            print "rrqs=" requests
+            print "file_not_found_replies=" errors
+        }
+    '
+}
+
+negative_trace() (
+    local pcap=$1 armed_at=$2 restored_at=$3 receipt=$4 start end mac0 mac1 observed before after
+    [[ -s $pcap && -f $pcap && ! -L $pcap ]] || die 'closed packet capture required'
+    if [[ $(cat "$receipt/status") != planned ]] || ! verify_seal "$receipt"; then
+        die 'complete sealed environment plan required'
+    fi
+    [[ -s $armed_at && -s $restored_at ]] || die 'armed/restored timestamp witnesses required'
+    start=$(date -d "$(<"$armed_at")" +%s.%N) || die 'invalid armed timestamp'
+    end=$(date -d "$(<"$restored_at")" +%s.%N) || die 'invalid restored timestamp'
+    [[ $start =~ ^[0-9]+\.[0-9]+$ && $end =~ ^[0-9]+\.[0-9]+$ && $start < $end ]] ||
+        die 'invalid trial interval'
+    mac0=$(sed -n 's/^ethaddr=//p' "$receipt/original.env")
+    mac1=$(sed -n 's/^eth1addr=//p' "$receipt/original.env")
+    [[ $mac0 =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ && $mac1 =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] ||
+        die 'missing exact original Ethernet identities'
+    before=$(sha256sum "$pcap")
+    observed=$(tshark -n -r "$pcap" \
+        -Y 'tftp && ip.addr==192.168.76.1 && ip.addr==192.168.76.2' \
+        -T fields -E occurrence=a -e frame.number -e frame.time_epoch \
+        -e frame.cap_len -e frame.len -e eth.src -e eth.dst -e ip.src -e ip.dst \
+        -e udp.srcport -e udp.dstport -e tftp.opcode -e tftp.source_file \
+        -e tftp.error.code -e tftp.request_frame |
+        negative_frames "$start" "$end" "$mac0" "$mac1") ||
+        die 'missing-file TFTP exchange not proved'
+    after=$(sha256sum "$pcap")
+    [[ $before == "$after" ]] || die 'capture changed during verification'
+    printf 'armed_epoch=%s\nrestored_epoch=%s\n%s\n' "$start" "$end" "$observed"
+    printf 'capture_sha256=%s\n' "${before%% *}"
+    sha256sum "$receipt/plan.sha256" "$armed_at" "$restored_at"
+    printf 'WAVE7 NEGATIVE TFTP TRACE PASS (not stock restoration)\n'
 )
 
 # Build fixtures with independently known U-Boot CRC32 layout. Tests
@@ -340,16 +424,16 @@ HASHES
     reject bootloader_check "$temp/env.config" "$temp/mtd" "$temp/bad-hashes" "$temp/health"
     printf '/dev/mtd13 0x40000 0x40000 0x20000 0x2\n' >>"$temp/env.config"
     reject bootloader_check "$temp/env.config" "$temp/mtd" "$temp/hashes" "$temp/health"
-    printf '%s\0' bootcmd=bootipq bootfail=0 ipaddr=192.168.10.10 'other=keep spaces' '' >"$temp/entries"
+    printf '%s\0' bootcmd=bootipq bootfail=0 ipaddr=192.168.10.10 ethaddr=70:5a:6f:5a:bb:14 eth1addr=70:5a:6f:5a:bb:15 'other=keep spaces' '' >"$temp/entries"
     fixture "$temp/entries"
-    printf '%s\n' bootcmd=bootipq bootfail=0 ipaddr=192.168.10.10 'other=keep spaces' >"$temp/printenv"
+    printf '%s\n' bootcmd=bootipq bootfail=0 ipaddr=192.168.10.10 ethaddr=70:5a:6f:5a:bb:14 eth1addr=70:5a:6f:5a:bb:15 'other=keep spaces' >"$temp/printenv"
     decoded_env "$raw" "$temp/printenv" >"$temp/original"
     cp "$raw" "$temp/original.bin"
     printf '%s\n' 'bootcmd reviewed trial command' 'ipaddr 192.168.76.1' 'serverip 192.168.76.2' >"$temp/updates"
     plan "$raw" "$temp/printenv" "$temp/updates" "$temp/plan"
     printf '%s\n' 'bootcmd bootipq' 'ipaddr 192.168.10.10' 'serverip' >"$temp/inverse"
     cmp -s "$temp/inverse" "$temp/plan/restore.setenv" || die 'incorrect inverse update'
-    printf '%s\0' 'bootcmd=reviewed trial command' bootfail=0 ipaddr=192.168.76.1 serverip=192.168.76.2 'other=keep spaces' '' >"$temp/entries"
+    printf '%s\0' 'bootcmd=reviewed trial command' bootfail=0 ipaddr=192.168.76.1 serverip=192.168.76.2 ethaddr=70:5a:6f:5a:bb:14 eth1addr=70:5a:6f:5a:bb:15 'other=keep spaces' '' >"$temp/entries"
     fixture "$temp/entries"
     tr '\0' '\n' <"$temp/entries" | sed '/^$/d' >"$temp/printenv"
     verify trial "$raw" "$temp/printenv" "$temp/plan"
@@ -473,6 +557,46 @@ DTS
     dtc -I dts -O dtb -o "$temp/layout.itb" "$temp/layout.dts"
     fdtput -t x "$temp/layout.itb" /images/kernel-1 entry 41000004
     reject fit_layout "$temp/layout.itb" "$temp/image"
+    # Independent negative-control packet records: preserve empty TSV
+    # fields, reject unrelated sessions, payload transfers and incomplete
+    # or truncated captures. The same parser consumes tshark output.
+    local mac0=70:5a:6f:5a:bb:14 mac1=70:5a:6f:5a:bb:15 server=9e:a3:a7:e5:c4:96
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        3 102.1 90 90 "$mac0" "$server" 192.168.76.1 192.168.76.2 1234 69 1 wave7-native-coldboot-404.itb '' '' \
+        4 102.2 64 64 "$server" "$mac0" 192.168.76.2 192.168.76.1 9876 1234 5 '' 1 3 >"$temp/frames"
+    negative_frames 101 103 "$mac0" "$mac1" <"$temp/frames" >"$temp/trace"
+    rg -Fx 'rrqs=1' "$temp/trace"
+    rg -Fx 'file_not_found_replies=1' "$temp/trace"
+    reject negative_frames 103 104 "$mac0" "$mac1" <"$temp/frames"
+    head -n1 "$temp/frames" >"$temp/incomplete"
+    reject negative_frames 101 103 "$mac0" "$mac1" <"$temp/incomplete"
+    sed 's/404.itb/405.itb/' "$temp/frames" >"$temp/wrong"
+    reject negative_frames 101 103 "$mac0" "$mac1" <"$temp/wrong"
+    sed 's/9876\t1234/9876\t1235/' "$temp/frames" >"$temp/wrong"
+    reject negative_frames 101 103 "$mac0" "$mac1" <"$temp/wrong"
+    sed 's/\t64\t64\t/\t60\t64\t/' "$temp/frames" >"$temp/wrong"
+    reject negative_frames 101 103 "$mac0" "$mac1" <"$temp/wrong"
+    sed 's/\t5\t\t1\t3/\t3\t\t\t3/' "$temp/frames" >"$temp/wrong"
+    reject negative_frames 101 103 "$mac0" "$mac1" <"$temp/wrong"
+    # Exercise the actual pcap decoder, not only the normalized rows.
+    # These are generated test packets, not physical measurements.
+    cat >"$temp/tftp.hex" <<'PACKETS'
+0000 9e a3 a7 e5 c4 96 70 5a 6f 5a bb 14 08 00 45 00
+0010 00 42 00 00 00 00 40 11 00 00 c0 a8 4c 01 c0 a8
+0020 4c 02 04 d2 00 45 00 2e 00 00 00 01 77 61 76 65
+0030 37 2d 6e 61 74 69 76 65 2d 63 6f 6c 64 62 6f 6f
+0040 74 2d 34 30 34 2e 69 74 62 00 6f 63 74 65 74 00
+
+0000 70 5a 6f 5a bb 14 9e a3 a7 e5 c4 96 08 00 45 00
+0010 00 2f 00 00 00 00 40 11 00 00 c0 a8 4c 02 c0 a8
+0020 4c 01 26 94 04 d2 00 1b 00 00 00 05 00 01 46 69
+0030 6c 65 20 6e 6f 74 20 66 6f 75 6e 64 00
+PACKETS
+    date -u -d '1 minute ago' --iso-8601=seconds >"$temp/armed-at"
+    text2pcap -q -l 1 "$temp/tftp.hex" "$temp/tftp.pcapng"
+    date -u -d '1 minute' --iso-8601=seconds >"$temp/restored-at"
+    negative_trace "$temp/tftp.pcapng" "$temp/armed-at" "$temp/restored-at" "$temp/network-plan" >"$temp/pcap-result"
+    rg -Fx 'WAVE7 NEGATIVE TFTP TRACE PASS (not stock restoration)' "$temp/pcap-result"
     printf 'changed\n' >>"$temp/plan/restore.setenv"
     reject verify restored "$raw" "$temp/printenv" "$temp/plan"
     printf 'WAVE7 BOOT ENVIRONMENT SELF-TEST PASS\n'
@@ -483,6 +607,7 @@ case "${1:-}" in
     inspect) [[ $# == 3 ]] || usage; decoded_env "$2" "$3" ;;
     plan) [[ $# == 5 ]] || usage; plan "$2" "$3" "$4" "$5" ;;
     network-plan) [[ $# == 4 ]] || usage; network_plan "$2" "$3" "$4" ;;
+    negative-trace) [[ $# == 5 ]] || usage; negative_trace "$2" "$3" "$4" "$5" ;;
     fit-layout) [[ $# == 3 ]] || usage; fit_layout "$2" "$3" ;;
     verify) [[ $# == 5 ]] || usage; verify "$2" "$3" "$4" "$5" ;;
     self-test) [[ $# -le 2 ]] || usage; self_test "${2:-${TMPDIR:-/tmp}}" ;;
