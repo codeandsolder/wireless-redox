@@ -1389,3 +1389,9 @@ which overlap the ROM 0x00830dbc idle predicate; that mapping alone
 does not qualify the MT7925 layout, the remaining queues, or downstream
 DMA visibility. Do not promote this lead into a station fence without
 the actual hardware/firmware producer contract.
+
+The final diagnostic source 5569e48d also passed Kbuild/modpost with
+2587 audited functions, maximum 2008/1256/1688-byte frames.
+Diagnostic SHA256: d377fe246958e3a136805dddb73d33c6f61f1e05b235c9b9ae9d8291b7b6bd88.
+All pinned ABI input hashes matched before/after. Verified receipts:
+qualification-20261205-genl/mt7925-control-360-20261208/exposed-retirement-20261210.
