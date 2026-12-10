@@ -477,6 +477,14 @@ impl<D: DirectoryHandle> Group<D> {
         })
     }
 
+    pub(crate) fn validate_ppe(&self, boot: BootIdentity) -> Result<(), Error> {
+        self.check_boot(boot)?;
+        if !self.ppe_32bit {
+            return Err(Error::PpeConversionWidth);
+        }
+        Ok(())
+    }
+
     /// Resolve the converted 32-bit identity from the original EDMA
     /// TXCMPL ring. All group RX conversions must fit its wire width:
     /// otherwise truncation can alias another radio's valid identity.
@@ -486,10 +494,7 @@ impl<D: DirectoryHandle> Group<D> {
         ring_boot: BootIdentity,
         converted: u32,
     ) -> Result<(Origin, Cookie), Error> {
-        self.check_boot(ring_boot)?;
-        if !self.ppe_32bit {
-            return Err(Error::PpeConversionWidth);
-        }
+        self.validate_ppe(ring_boot)?;
         for device in self.devices.iter().flatten() {
             let directory = device.directory.directory();
             match directory.resolve(Reference::Converted(u64::from(converted))) {

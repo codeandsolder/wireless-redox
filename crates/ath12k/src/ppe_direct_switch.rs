@@ -14,7 +14,7 @@ use core::num::{NonZeroU16, NonZeroU64};
 use crate::{
     cookie::{Cookie, DirectoryHandle},
     cookie_pool::{self, Identity, Layout, Pool, Storage},
-    platform_lifecycle::Quiesced,
+    platform_lifecycle::{GroupDrained, Inventory, Quiesced},
     rx_owner::{self, PpeReaped},
     rx_route::{self, Group, Origin},
     srng::Geometry,
@@ -781,6 +781,8 @@ pub struct Owner<B, T, S: Storage<TxBuffer<T>>, P: PortStorage> {
     ports: Option<P>,
     serial: u64,
     cleaning: usize,
+    group: Option<Inventory>,
+    rx_uncertain: bool,
     initial: Option<(u32, u32)>,
     phase: Phase,
 }
@@ -825,6 +827,8 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             ports: ports.take(),
             serial: 0,
             cleaning: 0,
+            group: None,
+            rx_uncertain: false,
             initial: None,
             phase: Phase::Private,
         })
@@ -839,7 +843,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     }
 
     fn packets_joined(&self) -> bool {
-        self.tx.as_deref().is_some_and(TxPool::empty) && self.cleaning == 0
+        self.tx.as_deref().is_some_and(TxPool::empty) && self.cleaning == 0 && !self.rx_uncertain
     }
 
     /// Remaining capacity in the retained original TX pool.
@@ -874,11 +878,19 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     /// Register and validate the original rings before prefill.
     /// Invalid replies retain partial hardware ownership for fencing.
     /// # Errors
-    /// Wrong phase, failed registration or impossible initial indices.
-    pub fn register(&mut self) -> Result<(), OperationError<B::Error>> {
+    /// Wrong phase, invalid RX conversion inventory, failed registration
+    /// or impossible initial indices.
+    pub fn register<D: DirectoryHandle>(
+        &mut self,
+        group: &Group<D>,
+    ) -> Result<(), OperationError<B::Error>> {
         if self.phase != Phase::Private {
             return Err(Error::Phase.into());
         }
+        group
+            .validate_ppe(self.boot)
+            .map_err(OperationError::RxRoute)?;
+        self.group = Some(*group.inventory());
         self.phase = Phase::Faulted;
         let reply = self.backend()?.register();
         let reply = self.operation(reply)?;
@@ -1265,14 +1277,29 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             .cleaning
             .checked_add(1)
             .ok_or(OperationError::Ownership(cookie_pool::Error::Exhausted))?;
+        // Reject foreign or unrepresentable directories before advancing
+        // the original completion consumer.
+        group
+            .validate_ppe(self.boot)
+            .map_err(OperationError::RxRoute)?;
+        if self.group.as_ref() != Some(group.inventory()) {
+            return Err(OperationError::RxRoute(rx_route::Error::InventoryMismatch));
+        }
         let edma_boot = self.backend()?.edma_boot();
         let result = self.backend()?.next_rx_completion();
-        let Some(record) = self.operation(result)? else {
-            return Ok(None);
+        let record = match result {
+            Ok(Some(record)) => record,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                self.phase = Phase::Faulted;
+                self.rx_uncertain = true;
+                return Err(OperationError::Backend(error));
+            }
         };
         let converted = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
         let (origin, cookie) = group.ppe_return(self.boot, converted).map_err(|error| {
             self.phase = Phase::Faulted;
+            self.rx_uncertain = true;
             OperationError::RxRoute(error)
         })?;
         let completion = PpeRxReturn {
@@ -1284,6 +1311,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         };
         let reaped = claim(completion).map_err(|error| {
             self.phase = Phase::Faulted;
+            self.rx_uncertain = true;
             OperationError::RxOwnership(error)
         })?;
         self.cleaning = cleaning;
@@ -1325,6 +1353,33 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         Ok(())
     }
 
+    /// Join the whole WLAN group's owner-drain barrier after an uncertain
+    /// RX return. Its original pool may still own a consumed descriptor,
+    /// so a direct-switch-only fence cannot establish a clean restart.
+    /// The group must have joined both EDMA and WLAN DMA before issuing
+    /// its proof. Retire the now-empty PPE cookie epoch as well.
+    ///
+    /// # Errors
+    /// Rejects a foreign group, active DMA or outstanding local cleanup.
+    pub fn confirm_group_drained(&mut self, proof: &GroupDrained<'_>) -> Result<(), Error> {
+        if self.phase != Phase::Fenced || self.cleaning != 0 {
+            return Err(Error::Phase);
+        }
+        if self.group.as_ref() != Some(proof.quiesced().inventory()) {
+            return Err(Error::Identity);
+        }
+        let tx = self.tx.as_deref_mut().ok_or(Error::Missing)?;
+        if !tx.empty() {
+            return Err(Error::Phase);
+        }
+        tx.pool
+            .drain_all(proof.quiesced(), drop)
+            .map_err(|_| Error::Identity)?;
+        tx.reset_retired = true;
+        self.rx_uncertain = false;
+        Ok(())
+    }
+
     /// Drain the original dedicated TX pool after the complete scoped
     /// hardware and producer callback fence. A clean restart can reuse the
     /// original pool, retaining allocation serials. Whole-WLAN reset
@@ -1342,9 +1397,14 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         }
         let tx = self.tx.as_deref_mut().ok_or(cookie_pool::Error::Inactive)?;
         match mode {
-            DrainMode::Restart => tx.pool.drain_after_exclusive_fence(deliver),
+            DrainMode::Restart => {
+                if self.rx_uncertain {
+                    return Err(cookie_pool::Error::Inactive);
+                }
+                tx.pool.drain_after_exclusive_fence(deliver)
+            }
             DrainMode::Reset(proof) => {
-                if !proof.contains(self.boot) {
+                if self.group.as_ref() != Some(proof.inventory()) {
                     return Err(cookie_pool::Error::WrongBoot);
                 }
                 tx.reset_retired = true;
