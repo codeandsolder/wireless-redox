@@ -16,16 +16,15 @@ use kernel::{
 };
 use wireless_mt7925::{
     inbox::{self, Fifo, Message, Progress},
-    offchannel::Ticket as NativeTicket,
     pci::RingKind,
-    rx::{Frame, PacketKind},
+    rx::{DrainPrefix, DrainSet, Frame, PacketKind},
     session::{Epoch, Event},
     transport::Received,
 };
 
 use super::{
     irq_lock::IrqSave,
-    mt7925::{FragmentSlots, Queues, ReceiveSink, monotonic_ms},
+    mt7925::{DrainOwner, FragmentSlots, Queues, ReceiveSink, drain_error, monotonic_ms},
     streaming::CpuPacket,
 };
 
@@ -61,7 +60,7 @@ struct State {
     free: RecordQueue,
     ready: RecordQueue,
     progress: Progress,
-    scan_drain: Option<(NativeTicket, usize)>,
+    drains: DrainSet<DrainOwner, 2>,
 }
 
 /// One mailbox per device epoch, shared by the IRQ-side producers and the
@@ -92,7 +91,7 @@ impl Mailbox {
             pin_init!(Self {
                 epoch,
                 state <- Lock::new(
-                    State { closed: false, free, ready, progress: Progress::default(), scan_drain: None },
+                    State { closed: false, free, ready, progress: Progress::default(), drains: DrainSet::new() },
                     kernel::c_str!("mt7925-inbox"),
                     kernel::static_lock_class!(),
                 ),
@@ -191,52 +190,39 @@ impl Mailbox {
         }
     }
 
-    /// The caller holds the command consumer lock and has joined the
-    /// qualified scan RX prefix. Only records already queued can contain
-    /// old scan output; unrelated events may continue to arrive.
-    pub(super) fn begin_scan_drain(&self, ticket: NativeTicket) -> Result {
+    /// The command consumer lock excludes a dequeued, not-yet-dispatched
+    /// original record. Snapshot only after all required RX prefixes joined.
+    pub(super) fn begin_drain(&self, owner: DrainOwner) -> Result {
         let mut state = self.state.lock();
         if state.closed {
             return Err(EPIPE);
         }
-        match state.scan_drain {
-            Some((current, _)) if current != ticket => Err(EINVAL),
-            Some(_) => Ok(()),
-            None => {
-                state.scan_drain = Some((ticket, state.ready.len()));
-                Ok(())
-            }
+        if owner.epoch() != self.epoch {
+            return Err(EINVAL);
         }
+        let prefix = DrainPrefix::new(state.ready.len(), true);
+        state.drains.begin(owner, prefix).map_err(drain_error)
     }
 
-    pub(super) fn scan_drained(&self, ticket: NativeTicket) -> Result<bool> {
+    pub(super) fn drained(&self, owner: DrainOwner) -> Result<bool> {
         let state = self.state.lock();
         if state.closed {
             return Err(EPIPE);
         }
-        match state.scan_drain {
-            Some((current, remaining)) if current == ticket => Ok(remaining == 0),
-            _ => Err(EINVAL),
-        }
+        state.drains.done(owner).map_err(drain_error)
     }
 
-    pub(super) fn finish_scan_drain(&self, ticket: NativeTicket) -> Result {
+    pub(super) fn finish_drain(&self, owner: DrainOwner) -> Result {
         let mut state = self.state.lock();
         if state.closed {
             return Err(EPIPE);
         }
-        if state.scan_drain != Some((ticket, 0)) {
-            return Err(EINVAL);
-        }
-        state.scan_drain = None;
-        Ok(())
+        state.drains.finish(owner).map_err(drain_error)
     }
 
     fn pop(state: &mut State) -> Option<Record> {
         let record = state.ready.pop()?;
-        if let Some((_, remaining)) = &mut state.scan_drain {
-            *remaining = remaining.saturating_sub(1);
-        }
+        state.drains.retired(true);
         Some(record)
     }
 

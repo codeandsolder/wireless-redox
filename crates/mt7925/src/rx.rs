@@ -48,6 +48,104 @@ impl DrainPrefix {
     }
 }
 
+/// Failure to retain or join a particular ordered prefix.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DrainError {
+    /// All preallocated retirement slots are occupied.
+    Busy,
+    /// The original drain identity is not retained.
+    Stale,
+    /// Its finite original prefix has not yet retired.
+    Pending,
+}
+
+/// Concurrent, independently bounded receive-prefix joins. A scan and
+/// a station retirement can share a physical receive stream without
+/// replacing or extending either original snapshot.
+#[derive(Debug)]
+pub struct DrainSet<T, const N: usize> {
+    slots: [Option<(T, DrainPrefix)>; N],
+}
+
+impl<T: Copy + Eq, const N: usize> DrainSet<T, N> {
+    /// Empty preallocated set of original prefix owners.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { slots: [None; N] }
+    }
+
+    /// Whether this exact original identity already has a snapshot.
+    #[must_use]
+    pub fn contains(&self, owner: T) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|(current, _)| *current == owner)
+    }
+
+    /// Retain the original snapshot, never replace it on retry.
+    ///
+    /// # Errors
+    /// All slots are occupied by other identities.
+    pub fn begin(&mut self, owner: T, prefix: DrainPrefix) -> Result<(), DrainError> {
+        if self.contains(owner) {
+            return Ok(());
+        }
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(DrainError::Busy)?;
+        *slot = Some((owner, prefix));
+        Ok(())
+    }
+
+    /// Retire one actual ordered descriptor or mailbox record against
+    /// every retained snapshot. Later unrelated traffic cannot reopen
+    /// a completed prefix.
+    pub fn retired(&mut self, boundary: bool) {
+        for (_, prefix) in self.slots.iter_mut().flatten() {
+            prefix.retired(boundary);
+        }
+    }
+
+    /// Whether this exact owner's original prefix is complete.
+    ///
+    /// # Errors
+    /// No snapshot for this identity.
+    pub fn done(&self, owner: T) -> Result<bool, DrainError> {
+        self.slots
+            .iter()
+            .flatten()
+            .find(|(current, _)| *current == owner)
+            .map(|(_, prefix)| prefix.done())
+            .ok_or(DrainError::Stale)
+    }
+
+    /// Join exactly one completed prefix.
+    ///
+    /// # Errors
+    /// Unknown identity or its original prefix remains outstanding.
+    pub fn finish(&mut self, owner: T) -> Result<(), DrainError> {
+        if !self.done(owner)? {
+            return Err(DrainError::Pending);
+        }
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|(current, _)| *current == owner))
+            .ok_or(DrainError::Stale)?;
+        *slot = None;
+        Ok(())
+    }
+}
+
+impl<T: Copy + Eq, const N: usize> Default for DrainSet<T, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// One CPU-owned receive fragment and its validated descriptor metadata.
 #[derive(Debug)]
 pub struct Fragment<T> {

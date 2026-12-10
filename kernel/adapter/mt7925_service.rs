@@ -20,7 +20,7 @@ use wireless_mt7925::{
 };
 
 use super::{
-    mt7925::{CommandRing, HardwareRing, Platform, ReceiveQueue, ReceiveSink, Slots},
+    mt7925::{CommandRing, DrainOwner, HardwareRing, Platform, ReceiveQueue, ReceiveSink, Slots},
     mt7925_inbox::{Events, Mailbox, MailboxLink, Router},
     mt7925_irq::{Fault, Pass, Service},
     mt7925_setup::Failure as SetupFailure,
@@ -474,54 +474,81 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
         })
     }
 
-    /// Capture and retire the ordered MCU receive and mailbox prefixes
-    /// after the qualified scan marker. Scan reports and terminal events
-    /// are restricted to this stream, so ordinary data RX need not stop.
-    /// Normal IRQ workers also advance the prefixes.
-    /// No RX lock nests with the command lock.
+    /// Join only the MCU stream and mailbox after the qualified scan
+    /// marker. Scan output is restricted to that ordered stream.
     pub(super) fn drain_scan_events(&self, ticket: NativeTicket) -> Result<bool> {
-        let mcu = self.drain_rx_prefix(&self.mcu, ticket)?;
+        self.drain_event_prefixes(DrainOwner::Scan(ticket))
+    }
+
+    /// Join both physical receive streams and the original MCU mailbox
+    /// after a genuine station-event producer exclusion proof.
+    ///
+    /// # Safety
+    /// The original station operation remains exclusively retained.
+    /// The platform proved that every old WCID/key event is already
+    /// visible in its physical receive stream and none can arrive later.
+    /// Firmware removal ACK, empty PLE queues, HIF idle, and completed
+    /// host TX alone are not sufficient. No reuse until this join succeeds.
+    pub(super) unsafe fn drain_station_events(
+        &self,
+        ticket: wireless_mt7925::station::Ticket,
+    ) -> Result<bool> {
+        self.drain_event_prefixes(DrainOwner::Station(ticket))
+    }
+
+    #[inline(never)]
+    fn drain_event_prefixes(&self, owner: DrainOwner) -> Result<bool> {
+        let mcu = self.drain_rx_prefix(&self.mcu, owner)?;
+        let data = match owner {
+            DrainOwner::Scan(_) => true,
+            DrainOwner::Station(_) => self.drain_rx_prefix(&self.data, owner)?,
+        };
+        // No RX lock nests with the command lock. The latter excludes
+        // a record taken from the mailbox but not yet handled.
         let mut slot = self.commands.lock();
         let commands = slot.as_mut().ok_or(ENODEV)?;
         if !commands.ordinary {
             return Err(EBUSY);
         }
-        if !mcu {
+        if !mcu || !data {
             commands.idle_events(self.budget.get())?;
             return Ok(false);
         }
-        self.mailbox.begin_scan_drain(ticket)?;
+        self.mailbox.begin_drain(owner)?;
         commands.idle_events(self.budget.get())?;
-        if !self.mailbox.scan_drained(ticket)? {
+        if !self.mailbox.drained(owner)? {
             return Ok(false);
         }
-        self.mailbox.finish_scan_drain(ticket)?;
+        self.mailbox.finish_drain(owner)?;
         drop(slot);
-        self.finish_rx_prefix(&self.mcu, ticket)?;
+        self.finish_rx_prefix(&self.mcu, owner)?;
+        if matches!(owner, DrainOwner::Station(_)) {
+            self.finish_rx_prefix(&self.data, owner)?;
+        }
         Ok(true)
     }
 
     fn drain_rx_prefix(
         &self,
         state: &Mutex<Option<Receive<S>>>,
-        ticket: NativeTicket,
+        owner: DrainOwner,
     ) -> Result<bool> {
         let mut state = state.lock();
         let receive = state.as_mut().ok_or(ENODEV)?;
-        receive.queue.begin_scan_drain(ticket)?;
-        if !receive.queue.scan_drained(ticket)? {
+        receive.queue.begin_drain(owner)?;
+        if !receive.queue.drained(owner)? {
             self.receive_locked(receive)?;
         }
-        receive.queue.scan_drained(ticket)
+        receive.queue.drained(owner)
     }
 
-    fn finish_rx_prefix(&self, state: &Mutex<Option<Receive<S>>>, ticket: NativeTicket) -> Result {
+    fn finish_rx_prefix(&self, state: &Mutex<Option<Receive<S>>>, owner: DrainOwner) -> Result {
         state
             .lock()
             .as_mut()
             .ok_or(ENODEV)?
             .queue
-            .finish_scan_drain(ticket)
+            .finish_drain(owner)
     }
 
     /// Take the original command pair after closing and joining every
