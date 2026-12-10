@@ -4,8 +4,8 @@
 use core::num::{NonZeroU32, NonZeroU64};
 
 use super::{
-    Banks, CoefficientUpload, EngineInput, Preparation, RegisterChange, StageConfig,
-    candidate_selector,
+    Banks, CoefficientImage, CoefficientUpload, EngineInput, Preparation, RegisterChange,
+    StageConfig, candidate_selector,
 };
 use crate::{
     ftm::fine::{FineDelayCandidate, FineEstimate, FineSearch},
@@ -59,6 +59,14 @@ pub trait EngineIo {
 
     /// Report the verified selector semantics for this owned engine.
     fn selector_readback(&self) -> SelectorReadback;
+
+    /// Return the known resident coefficient image after preparation.
+    ///
+    /// The backend must own the physical RAM and establish retention across
+    /// all relevant enable, reset, preparation and power transitions. A
+    /// successful previous upload alone is not proof of residency. Return
+    /// None when residency is not established, including after revocation.
+    fn resident_coefficients(&self, banks: Banks) -> Option<CoefficientImage>;
 
     /// Read one device physical register.
     ///
@@ -466,7 +474,12 @@ impl EngineTransaction {
                 // Even a failed first write may have reached hardware.
                 self.modified = true;
                 tx.prepare(self.preparation)?;
-                self.phase = Phase::Coefficient;
+                self.phase =
+                    if tx.io.resident_coefficients(tx.banks) == Some(self.coefficients.image()) {
+                        Phase::Pass
+                    } else {
+                        Phase::Coefficient
+                    };
             }
             Phase::Coefficient => {
                 if let Some(coefficient) = self.coefficients.next() {
