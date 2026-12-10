@@ -756,3 +756,31 @@ released. Evidence on Asus:
 (sealed guard.stdout, guard.stderr and executed read-only program).
 This qualifies the actual stock admission/transport, not the yet
 unexercised reusable write or cleanup operation.
+
+### Second corrected diagnostic artifact (2026-12-10)
+
+The direct-loader correction a7ec8b6f and OpenWrt automatic policy
+f3b470d063 are linked into a separately admitted FIT (17367040 bytes,
+SHA256 70b9ca4b9873991ebf7fa6f0692e9de7a69e58d427a02044acded27bc6964424).
+The signed package, complete independent root replay and embedded
+initramfs/DT/ABI verification passed with the published read-only
+host regulatory verifier 96743e13a10f605c44cd55fd268c939a763976a0.
+The image source remains unchanged. Exact observation pins and
+physical handoff are under the coordinator admission
+wave7-coldboot-direct-20261210. Original artifact hashes are intact.
+
+The reusable NAND stage was physically exercised on the original
+stock boot 8f9239ba-03c9-42f5-bebc-9d798beebadd. Exact erased
+preimage, original environment and partition geometry passed;
+full staged partition hash
+c539d5faced4b77346d73c37fd797c6f0093684c22e586b982ee12842e549425
+matched the new plan. Zero bad blocks and uncorrectable ECC,
+one corrected bit. The combined 240-second external command
+budget expired during the subsequent arm's final partition
+readback, after the mutation marker. Do not retry the arm:
+the independent complete environment capture verified the
+exact planned trial and the original boot identity. Complete
+the separate read-only partition check and seal its recovery
+receipt before permitting the operator cold cycle. Use
+separate adequately bounded stage and arm executions next
+time; the whole partition reads dominate their wall time.
