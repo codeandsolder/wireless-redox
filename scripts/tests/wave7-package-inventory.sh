@@ -31,8 +31,11 @@ for name in kernel libc libgcc1 iw libnl-tiny1 libjson-c5; do
     test "${#matches[@]}" -eq 1
     packages+=("${matches[0]}")
 done
+# Extra signed archive: available to the solver, but not selected.
+mapfile -t extras < <(find "$test_tree/bin" -type f -name 'wireless-regdb-[0-9]*.apk')
+test "${#extras[@]}" -eq 1
 mkdir "$work/repo"
-for package in "${packages[@]}"; do
+for package in "${packages[@]}" "${extras[@]}"; do
     ln -s "$package" "$work/repo/${package##*/}"
 done
 "$apk" --keys-dir "$work/keys" --network=no --logfile=no verify "${packages[@]}"
@@ -59,6 +62,17 @@ printf 'iw\n' | cmp -s - "$work/missing-packages"
 # Reinstall the actual package and prove acceptance is restored.
 apk_root add --no-scripts iw
 check_selected_packages "$work/subset.config" "$inventory" "$apk" "$work/root" "$work"
+# A genuine, authenticated but unselected package is not part of this
+# resolved image. This is a real solver install, not a forged database.
+apk_root add --no-scripts wireless-regdb
+if check_selected_packages "$work/subset.config" "$inventory" "$apk" "$work/root" "$work" > "$work/rejected" 2>&1; then
+    echo 'Extra unselected package was accepted' >&2
+    exit 1
+fi
+rg -Fxq 'wireless-regdb' "$work/unselected-packages"
+rg -q 'image includes unselected packages' "$work/rejected"
+apk_root del --no-scripts wireless-regdb
+check_selected_packages "$work/subset.config" "$inventory" "$apk" "$work/root" "$work"
 # Authenticate identities in the installed database against the same
 # actual build archives. A correct name/version alone is insufficient.
 check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/keys" "$work"
@@ -66,8 +80,6 @@ database="$work/root/lib/apk/db/installed"
 cp "$database" "$work/original-installed"
 # Substitute a genuine digest from a package not installed in this root.
 # This changes neither the installed names nor their versions/payloads.
-mapfile -t extras < <(find "$test_tree/bin" -type f -name 'wireless-regdb-[0-9]*.apk')
-test "${#extras[@]}" -eq 1
 hash=$("$apk" adbdump --format json "${extras[0]}" | jq -er '.info.hashes')
 other="Q1$(printf '%s' "$hash" | xxd -r -p | base64 -w0)"
 awk -v identity="$other" '

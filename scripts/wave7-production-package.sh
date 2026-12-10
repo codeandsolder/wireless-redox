@@ -85,10 +85,14 @@ check_selected_packages() (
         query --installed --fields name --format json '*' |
         jq -er '.[].name' | LC_ALL=C sort -u > "$installed" || return 1
     LC_ALL=C comm -23 "$expected" "$installed" > "$scratch/missing-packages" || return 1
+    LC_ALL=C comm -13 "$expected" "$installed" > "$scratch/unselected-packages" || return 1
     if test -s "$scratch/missing-packages"; then
         fail "image lacks selected packages: $(tr '\n' ' ' < "$scratch/missing-packages")"
     fi
-    printf 'All %s selected concrete image packages installed\n' "$(wc -l < "$expected")"
+    if test -s "$scratch/unselected-packages"; then
+        fail "image includes unselected packages: $(tr '\n' ' ' < "$scratch/unselected-packages")"
+    fi
+    printf 'Exact set of %s selected concrete image packages installed\n' "$(wc -l < "$expected")"
 )
 
 # OpenWrt installs from an APK index. apk-tools 3.0.5 stores the first
