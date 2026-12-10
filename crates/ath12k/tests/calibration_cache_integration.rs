@@ -111,6 +111,24 @@ fn accept(
     Ok(())
 }
 
+fn download_board(boot: &mut Boot<&'static [u8]>, scratch: &mut [u8]) -> Result<(), String> {
+    for (kind, bytes) in [
+        (BoardKind::Regdb, &[1, 2, 3][..]),
+        (BoardKind::Binary, &IPQ_BOARD[..]),
+    ] {
+        check(boot.start_file(File::Board {
+            board_id: 0xff,
+            kind,
+            bytes,
+        }))?;
+        while boot.file_active() {
+            let (ticket, _) = check(boot.prepare_file(scratch))?;
+            accept(boot, ticket, GOOD)?;
+        }
+    }
+    Ok(())
+}
+
 fn firmware() -> Result<Boot<&'static [u8]>, String> {
     // The control peer acknowledges real typed boot requests. The same
     // process owns the memory grants and all original CE init witnesses.
@@ -195,20 +213,7 @@ fn firmware() -> Result<Boot<&'static [u8]>, String> {
     check(boot.ready_indication(ORIGIN, indication(MessageId::MEMORY_READY, &[])))?;
     let (ticket, _) = check(boot.prepare_target(&mut scratch))?;
     accept(&mut boot, ticket, GOOD)?;
-    for (kind, bytes) in [
-        (BoardKind::Regdb, &[1, 2, 3][..]),
-        (BoardKind::Binary, &IPQ_BOARD[..]),
-    ] {
-        check(boot.start_file(File::Board {
-            board_id: 0xff,
-            kind,
-            bytes,
-        }))?;
-        while boot.file_active() {
-            let (ticket, _) = check(boot.prepare_file(&mut scratch))?;
-            accept(&mut boot, ticket, GOOD)?;
-        }
-    }
+    download_board(&mut boot, &mut scratch)?;
     let (ticket, _) = check(boot.prepare_image(Image::RemoteprocM3, &mut scratch))?;
     accept(&mut boot, ticket, GOOD)?;
     check(boot.ready_indication(ORIGIN, indication(MessageId::FIRMWARE_READY, &[])))?;
