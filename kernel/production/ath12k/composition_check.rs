@@ -153,3 +153,33 @@ static RECOVERY_PUBLISHED_START: fn(
     Option<Start>,
     wireless_ath12k::htc_ingress::Error,
 > = super::htc::Controller::published_umac_recovery_start;
+
+// Instantiate reversible scheduling on the original concrete NAPI owner.
+// This is neither a ring-reset implementation nor a firmware ACK.
+use super::{datapath, napi};
+use wireless_ath12k::platform_lifecycle::{Admission, OwnedPause, PauseError};
+
+type RecoveryNapi = napi::Irqs<Arc<datapath::RadioOf<Protocol>>>;
+type RecoveryPause = OwnedPause<Arc<Admission>>;
+
+#[used]
+static RECOVERY_DP_PAUSE: fn(&mut RecoveryNapi) -> Result = RecoveryNapi::pause;
+
+#[used]
+static RECOVERY_DP_JOIN: fn(&mut RecoveryNapi) -> Result = RecoveryNapi::join_pause;
+
+#[used]
+static RECOVERY_DP_RESUME: unsafe fn(&mut RecoveryNapi) -> Result = RecoveryNapi::resume_pause;
+
+#[used]
+static RECOVERY_ADMISSION_PAUSE: fn(
+    Arc<Admission>,
+) -> core::result::Result<RecoveryPause, PauseError> = Admission::pause_owned;
+
+#[used]
+static RECOVERY_ADMISSION_DRAINED: fn(&RecoveryPause) -> bool = RecoveryPause::drained;
+
+#[used]
+static RECOVERY_ADMISSION_RESUME: fn(
+    RecoveryPause,
+) -> core::result::Result<(), (PauseError, RecoveryPause)> = RecoveryPause::resume;
