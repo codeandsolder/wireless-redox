@@ -150,7 +150,7 @@ fn encode_write(
     )
 }
 
-/// Firmware-owned RXDMA/REO MLO endpoints on each Wave7 radio.
+/// Firmware-owned peer MLO endpoints on each Wave7 radio.
 /// These are diagnostic addresses, not host MMIO routing permission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MloRing {
@@ -162,12 +162,17 @@ pub enum MloRing {
     ReoIn1,
     /// REO consumer IN2.
     ReoIn2,
+    /// TQM producer OUT1, with its original chip layout.
+    TqmOut1(crate::ce_hw::Chip),
+    /// TQM producer OUT2, with its original chip layout.
+    TqmOut2(crate::ce_hw::Chip),
+    /// TQM consumer IN1, with its original chip layout.
+    TqmIn1(crate::ce_hw::Chip),
+    /// TQM consumer IN2, with its original chip layout.
+    TqmIn2(crate::ce_hw::Chip),
 }
 
 impl MloRing {
-    /// Source-first order for stopping admission.
-    pub const ALL: [Self; 4] = [Self::RxDmaOut1, Self::RxDmaOut2, Self::ReoIn1, Self::ReoIn2];
-
     /// Original register block base.
     #[must_use]
     pub const fn base(self) -> u32 {
@@ -176,6 +181,10 @@ impl MloRing {
             Self::RxDmaOut2 => 0x0094_2888,
             Self::ReoIn1 => 0x00a3_8110,
             Self::ReoIn2 => 0x00a3_81a0,
+            Self::TqmOut1(chip) => tqm_base(chip, 0x00a3_c624),
+            Self::TqmOut2(chip) => tqm_base(chip, 0x00a3_c6b4),
+            Self::TqmIn1(chip) => tqm_base(chip, 0x00a3_c504),
+            Self::TqmIn2(chip) => tqm_base(chip, 0x00a3_c594),
         }
     }
 
@@ -184,8 +193,8 @@ impl MloRing {
     pub const fn writeback(self) -> u32 {
         self.base()
             + match self {
-                Self::RxDmaOut1 | Self::RxDmaOut2 => 0x14,
-                Self::ReoIn1 | Self::ReoIn2 => 0x1c,
+                Self::RxDmaOut1 | Self::RxDmaOut2 | Self::TqmOut1(_) | Self::TqmOut2(_) => 0x14,
+                Self::ReoIn1 | Self::ReoIn2 | Self::TqmIn1(_) | Self::TqmIn2(_) => 0x1c,
             }
     }
 
@@ -193,6 +202,43 @@ impl MloRing {
     #[must_use]
     pub const fn control(self) -> RegisterWord {
         RegisterWord(self.base() + 0x10)
+    }
+}
+
+/// One family of firmware-owned MLO peer links.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerMlo {
+    /// RXDMA outputs paired with REO inputs.
+    RxDmaReo,
+    /// TQM outputs paired with TQM inputs.
+    Tqm,
+}
+
+impl PeerMlo {
+    /// Original chip-specific layout, in source-first admission order.
+    #[must_use]
+    pub const fn rings(self, chip: crate::ce_hw::Chip) -> [MloRing; 4] {
+        match self {
+            Self::RxDmaReo => [
+                MloRing::RxDmaOut1,
+                MloRing::RxDmaOut2,
+                MloRing::ReoIn1,
+                MloRing::ReoIn2,
+            ],
+            Self::Tqm => [
+                MloRing::TqmOut1(chip),
+                MloRing::TqmOut2(chip),
+                MloRing::TqmIn1(chip),
+                MloRing::TqmIn2(chip),
+            ],
+        }
+    }
+}
+
+const fn tqm_base(chip: crate::ce_hw::Chip, base: u32) -> u32 {
+    base + match chip {
+        crate::ce_hw::Chip::Ipq5332 => 0,
+        crate::ce_hw::Chip::Qcn6432 => 4,
     }
 }
 
@@ -256,7 +302,7 @@ pub enum Command {
     Read(RegisterWord),
     /// Change the qualified TQM prefetch admission bit.
     Tqm(TqmPrefetch),
-    /// Change one qualified RXDMA/REO MLO local enable.
+    /// Change one qualified peer MLO local enable.
     Mlo(MloEnable),
 }
 

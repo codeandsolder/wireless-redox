@@ -103,10 +103,11 @@ static TQM_PREFETCH: fn([&Resources; 2], [&UserPd; 2]) -> Result<[dp_hw::tqm::Ob
     fence::observe_group_tqm_prefetch;
 
 #[used]
-static REO_ADMISSION: fn(
+static PEER_ADMISSION: fn(
     [&Resources; 2],
     [&UserPd; 2],
-) -> Result<[dp_hw::peer::rxdma::admission::ReoSample; 2]> = fence::observe_group_reo_admission;
+    wireless_ath12k::qmi::diagnostic::PeerMlo,
+) -> Result<[dp_hw::peer::admission::HostSample; 2]> = fence::observe_group_peer_admission;
 
 #[used]
 static GCC_OBSERVATION: fn(&UserPd, &UserPd) -> Result<fence::Observation<fence::GccRegisters>> =

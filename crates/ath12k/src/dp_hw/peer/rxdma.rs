@@ -18,7 +18,6 @@ use crate::{
 /// RXDMA MLO producer ring bases, corroborated by WBE1.4 PD1 and PD2
 /// firmware and standard WLFW diagnostic readback on both physical radios.
 const OUTPUTS: [MloRing; 2] = [MloRing::RxDmaOut1, MloRing::RxDmaOut2];
-pub mod admission;
 
 /// Failure to read one firmware-owned register.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,7 +30,7 @@ pub enum ReadError<E> {
     Address(u32),
 }
 
-fn word<E>(
+pub(super) fn word<E>(
     read: &mut impl FnMut(RegisterWord) -> Result<u32, E>,
     offset: u32,
 ) -> Result<u32, ReadError<E>> {

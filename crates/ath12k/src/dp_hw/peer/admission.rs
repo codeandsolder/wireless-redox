@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Source-first local MLO admission control across the original Wave7 pair.
+//! Source-first local peer MLO admission control across the original Wave7 pair.
 //!
 //! Every pre-OFF operation uses the original WLFW lane. After OFF only the
-//! REO side can be independently reobserved through host UMAC. This is not
+//! REO side of RXDMA/REO and both TQM endpoints can be reobserved through host UMAC. This is not
 //! a proof of RXDMA post-OFF persistence, engine idle, or fabric isolation.
 
-use super::{ReadError, word};
+use super::rxdma::{ReadError, word};
 use crate::{
     ce_hw::Chip,
     dp_hw::{observation, peer},
     firmware_boot::Off,
-    qmi::diagnostic::{MloEnable, MloRing, RegisterWord},
+    qmi::diagnostic::{MloEnable, MloRing, PeerMlo, RegisterWord},
     qmi_session::Identity,
     srng_hw::Register,
     transport::BootIdentity,
@@ -71,7 +71,11 @@ impl Endpoint {
 pub struct Sample {
     /// Original physical incarnation.
     pub boot: BootIdentity,
-    /// RXDMA OUT1/OUT2 then REO IN1/IN2.
+    /// Original chip layout.
+    pub chip: Chip,
+    /// The peer link family.
+    pub family: PeerMlo,
+    /// Producers OUT1/OUT2 then consumers IN1/IN2.
     pub endpoints: [Endpoint; 4],
 }
 
@@ -82,42 +86,73 @@ impl Sample {
     /// Invalid or inaccessible diagnostic address or failed read transaction.
     pub fn read<E>(
         boot: BootIdentity,
+        chip: Chip,
+        family: PeerMlo,
         mut read: impl FnMut(RegisterWord) -> Result<u32, E>,
     ) -> Result<Self, ReadError<E>> {
         let mut endpoints = [Endpoint::default(); 4];
-        for (ring, endpoint) in MloRing::ALL.into_iter().zip(&mut endpoints) {
+        for (ring, endpoint) in family.rings(chip).into_iter().zip(&mut endpoints) {
             *endpoint = Endpoint::read(ring, &mut |offset| word(&mut read, offset))?;
         }
-        Ok(Self { boot, endpoints })
+        Ok(Self {
+            boot,
+            chip,
+            family,
+            endpoints,
+        })
     }
 }
 
-/// The independently host-accessible REO half of the same original inventory.
+/// The original endpoints that are accessible through host UMAC.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ReoSample {
-    /// Original powered physical incarnation.
-    pub boot: BootIdentity,
-    /// REO IN1/IN2 only; no RXDMA post-OFF read is implied.
-    pub endpoints: [Endpoint; 2],
+pub enum HostEndpoints {
+    /// REO IN1/IN2 only; no RXDMA post-OFF access is implied.
+    Reo([Endpoint; 2]),
+    /// Both TQM outputs and both inputs, in source-first order.
+    Tqm([Endpoint; 4]),
 }
 
-impl ReoSample {
-    /// Read REO through the original qualified UMAC mapping.
+/// Independent post-OFF readback on the original powered member.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostSample {
+    /// Original powered physical incarnation.
+    pub boot: BootIdentity,
+    /// Original chip layout.
+    pub chip: Chip,
+    /// The independently accessible endpoints.
+    pub endpoints: HostEndpoints,
+}
+
+impl HostSample {
+    /// Read the host-accessible endpoints through original qualified UMAC.
     ///
     /// # Errors
     /// Missing or unavailable original powered MMIO.
     pub fn read<E>(
         boot: BootIdentity,
+        chip: Chip,
+        family: PeerMlo,
         mut read: impl FnMut(Register) -> Result<u32, E>,
     ) -> Result<Self, observation::Error<E>> {
-        let mut endpoints = [Endpoint::default(); 2];
-        for (ring, endpoint) in [MloRing::ReoIn1, MloRing::ReoIn2]
-            .into_iter()
-            .zip(&mut endpoints)
-        {
-            *endpoint = Endpoint::read(ring, &mut |offset| peer::word(&mut read, offset))?;
-        }
-        Ok(Self { boot, endpoints })
+        let rings = family.rings(chip);
+        let mut read = |offset| peer::word(&mut read, offset);
+        let endpoints = match family {
+            PeerMlo::RxDmaReo => HostEndpoints::Reo([
+                Endpoint::read(rings[2], &mut read)?,
+                Endpoint::read(rings[3], &mut read)?,
+            ]),
+            PeerMlo::Tqm => HostEndpoints::Tqm([
+                Endpoint::read(rings[0], &mut read)?,
+                Endpoint::read(rings[1], &mut read)?,
+                Endpoint::read(rings[2], &mut read)?,
+                Endpoint::read(rings[3], &mut read)?,
+            ]),
+        };
+        Ok(Self {
+            boot,
+            chip,
+            endpoints,
+        })
     }
 }
 
@@ -165,6 +200,12 @@ pub struct Session {
 // complete original endpoint inventory into a reordered temporary.
 #[inline(never)]
 fn validate_original(origins: [Identity; 2], original: &[Sample; 2]) -> Result<(), Error> {
+    let family = original[0].family;
+    if original[1].family != family
+        || original.each_ref().map(|sample| sample.chip) != [Chip::Ipq5332, Chip::Qcn6432]
+    {
+        return Err(Error::Topology(peer::TopologyError::Foreign));
+    }
     let boots = origins.map(|origin| origin.boot);
     let sampled = [original[0].boot, original[1].boot];
     // Topology expects inputs followed by outputs.
@@ -181,7 +222,7 @@ fn validate_original(origins: [Identity; 2], original: &[Sample; 2]) -> Result<(
         .validate_routes([&geometry[0], &geometry[1]], [&progress[0], &progress[1]])
         .map_err(Error::Topology)?;
     for sample in original {
-        for (ring, endpoint) in MloRing::ALL.into_iter().zip(sample.endpoints) {
+        for (ring, endpoint) in family.rings(sample.chip).into_iter().zip(sample.endpoints) {
             if !endpoint.eligible(ring) {
                 return Err(Error::Busy);
             }
@@ -241,18 +282,28 @@ impl Session {
     pub fn next(&mut self, current: &[Sample; 2]) -> Result<Option<Operation>, Error> {
         let mut closed = self.closed;
         if let Some(operation) = self.pending {
-            let index = MloRing::ALL
+            let original = &self.original[operation.member];
+            let index = original
+                .family
+                .rings(original.chip)
                 .iter()
                 .position(|&ring| ring == operation.control.ring())
                 .ok_or(Error::Changed)?;
             closed[operation.member] |= 1 << index;
         }
         for (member, sample) in current.iter().enumerate() {
-            if sample.boot != self.origins[member].boot {
+            if sample.boot != self.origins[member].boot
+                || sample.chip != self.original[member].chip
+                || sample.family != self.original[member].family
+            {
                 return Err(Error::Topology(peer::TopologyError::Foreign));
             }
-            for (index, (ring, endpoint)) in
-                MloRing::ALL.into_iter().zip(sample.endpoints).enumerate()
+            for (index, (ring, endpoint)) in sample
+                .family
+                .rings(sample.chip)
+                .into_iter()
+                .zip(sample.endpoints)
+                .enumerate()
             {
                 if !endpoint.eligible(ring) {
                     return Err(Error::Busy);
@@ -268,8 +319,9 @@ impl Session {
         }
         self.closed = closed;
         self.pending = None;
-        for (index, ring) in MloRing::ALL.into_iter().enumerate() {
+        for index in 0..4 {
             for (member, sample) in current.iter().enumerate() {
+                let ring = sample.family.rings(sample.chip)[index];
                 let endpoint = sample.endpoints[index];
                 if endpoint.enabled() {
                     let control = MloEnable::new(ring, endpoint.geometry.misc, false)
@@ -287,17 +339,17 @@ impl Session {
         Ok(None)
     }
 
-    /// Recheck the independent REO half after both original OFF replies.
+    /// Recheck the independently accessible endpoints after original OFF replies.
     ///
-    /// Success proves only the REO local enable and sampled drain predicate;
+    /// Success proves only the local enable and sampled drain predicate;
     /// RXDMA is no longer observable through WLFW.
     ///
     /// # Errors
     /// Incomplete pre-OFF admission, foreign OFF or changed REO geometry.
-    pub fn verify_reo_after_off(
+    pub fn verify_host_after_off(
         &self,
         off: [Off; 2],
-        current: &[ReoSample; 2],
+        current: &[HostSample; 2],
     ) -> Result<(), Error> {
         if !self.complete() {
             return Err(Error::NotHeld);
@@ -311,30 +363,35 @@ impl Session {
                 return Err(Error::Off);
             }
         }
-        self.verify_reo(current)
+        self.verify_host(current)
     }
 
-    /// Recheck just REO using the original geometry after pre-OFF closure.
+    /// Recheck host-accessible endpoints against the original geometry.
     ///
     /// # Errors
     /// Missing pre-OFF closure or foreign/changed/reopened REO endpoints.
-    pub fn verify_reo(&self, current: &[ReoSample; 2]) -> Result<(), Error> {
+    pub fn verify_host(&self, current: &[HostSample; 2]) -> Result<(), Error> {
         if !self.complete() {
             return Err(Error::NotHeld);
         }
         for (member, sample) in current.iter().enumerate() {
-            if sample.boot != self.origins[member].boot {
+            let original = &self.original[member];
+            if sample.boot != self.origins[member].boot || sample.chip != original.chip {
                 return Err(Error::Topology(peer::TopologyError::Foreign));
             }
-            for (index, (ring, endpoint)) in [MloRing::ReoIn1, MloRing::ReoIn2]
-                .into_iter()
-                .zip(sample.endpoints)
-                .enumerate()
-            {
-                if !endpoint.eligible(ring) {
+            let (start, endpoints): (usize, &[Endpoint]) =
+                match (&sample.endpoints, original.family) {
+                    (HostEndpoints::Reo(rings), PeerMlo::RxDmaReo) => (2, rings),
+                    (HostEndpoints::Tqm(rings), PeerMlo::Tqm) => (0, rings),
+                    _ => return Err(Error::Topology(peer::TopologyError::Foreign)),
+                };
+            let rings = original.family.rings(original.chip);
+            for (index, endpoint) in endpoints.iter().copied().enumerate() {
+                let index = index + start;
+                if !endpoint.eligible(rings[index]) {
                     return Err(Error::Busy);
                 }
-                if !endpoint.same_original(self.original[member].endpoints[index + 2]) {
+                if !endpoint.same_original(original.endpoints[index]) {
                     return Err(Error::Changed);
                 }
                 if endpoint.enabled() {

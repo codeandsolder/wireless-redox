@@ -914,10 +914,13 @@ impl Mapping {
         Ok(observed)
     }
 
-    /// Observe the original REO local MLO gates, without RXDMA host access.
-    pub(super) fn observe_reo_mlo_admission(&self) -> Result<dp_hw::peer::rxdma::admission::ReoSample> {
-        self.verify_fixed_windows()?;
-        let observed = dp_hw::peer::rxdma::admission::ReoSample::read(self.boot, |register| {
+    /// Observe independently accessible original peer gates, without RXDMA host access.
+    pub(super) fn observe_peer_mlo_admission(
+        &self,
+        family: wireless_ath12k::qmi::diagnostic::PeerMlo,
+    ) -> Result<dp_hw::peer::admission::HostSample> {
+        let chip = self.verify_fixed_windows()?;
+        let observed = dp_hw::peer::admission::HostSample::read(self.boot, chip, family, |register| {
             self.read_register(register)
         }).map_err(peer_observation_error)?;
         self.verify_fixed_windows()?;

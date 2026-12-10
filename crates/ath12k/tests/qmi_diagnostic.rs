@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
+use wireless_ath12k::ce_hw::Chip;
 use wireless_ath12k::qmi::{
     Datagram, Error, FirmwareResult, Header, Kind, MessageId,
-    diagnostic::{Command, MloEnable, MloRing, ReadResult, RegisterWord, Reply, TqmPrefetch},
+    diagnostic::{Command, MloEnable, PeerMlo, ReadResult, RegisterWord, Reply, TqmPrefetch},
 };
 
 const fn response(payload: &[u8]) -> Datagram<'_> {
@@ -134,10 +135,23 @@ fn firmware_tqm_control_uses_counted_four_byte_write() -> Result<(), Error> {
 
 #[test]
 fn firmware_mlo_write_changes_only_qualified_local_enable_bit() -> Result<(), Error> {
-    for (ring, address) in
-        MloRing::ALL
-            .into_iter()
-            .zip([0x0094_2808_u32, 0x0094_2898, 0x00a3_8120, 0x00a3_81b0])
+    let layouts = [
+        (
+            PeerMlo::RxDmaReo.rings(Chip::Ipq5332),
+            [0x0094_2808_u32, 0x0094_2898, 0x00a3_8120, 0x00a3_81b0],
+        ),
+        (
+            PeerMlo::Tqm.rings(Chip::Ipq5332),
+            [0x00a3_c634, 0x00a3_c6c4, 0x00a3_c514, 0x00a3_c5a4],
+        ),
+        (
+            PeerMlo::Tqm.rings(Chip::Qcn6432),
+            [0x00a3_c638, 0x00a3_c6c8, 0x00a3_c518, 0x00a3_c5a8],
+        ),
+    ];
+    for (ring, address) in layouts
+        .into_iter()
+        .flat_map(|(rings, addresses)| rings.into_iter().zip(addresses))
     {
         let disable = MloEnable::new(ring, 0x43, false).ok_or(Error::LengthMismatch)?;
         assert_eq!(disable.word(), 3);
