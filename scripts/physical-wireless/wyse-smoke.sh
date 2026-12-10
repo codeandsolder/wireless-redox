@@ -12,7 +12,7 @@ patch_hash=8eb46014d2a6b4124472eee7476d995008a6f40b1daffef87eb42f30d98699e1
 ram_hash=23ff53b4bb639b30481e2e06bb1688569ad1ba971b897936db539882abfbd120
 
 usage() {
-    echo "usage: $0 verify-stock|boot|verify-native|exercise|restore BASIS SCRATCH [MODULE]" >&2
+    echo "usage: $0 verify-stock|boot|verify-native|exercise|scan|installation|restore BASIS SCRATCH [MODULE]" >&2
     exit 2
 }
 boot_selection() {
@@ -165,7 +165,7 @@ REMOTE
         firmware
         echo "WYSE NATIVE READY FOR PCI SMOKE"
         ;;
-    exercise)
+    exercise|scan|installation)
         [[ $# == 4 ]] || usage
         verify "$release" wireless-redox-wyse.conf
         firmware
@@ -213,14 +213,14 @@ REMOTE
         cleanup_transfer() {
             wyse "$remote" <<'REMOTE'
 set -eu
-rm -f -- "/tmp/$1/driver.ko" "/tmp/$1/dependencies.txt"
+rm -f -- "/tmp/$1/driver.ko" "/tmp/$1/dependencies.txt" "/tmp/$1/scan-events.log"
 rmdir -- "/tmp/$1"
 REMOTE
         }
         trap cleanup_transfer EXIT
         ssh -o BatchMode=yes acer "ssh -o BatchMode=yes wyse-eth 'cat > /tmp/$remote/driver.ko'" < "$module"
         ssh -o BatchMode=yes acer "ssh -o BatchMode=yes wyse-eth 'cat > /tmp/$remote/dependencies.txt'" < "$root/dependency-payloads.txt"
-        wyse "$remote" "$hash" "$driver" "$bdf" "$release" "$deps_hash" 2>&1 <<'REMOTE' | tee "$root/physical-bind.log"
+        wyse "$remote" "$hash" "$driver" "$bdf" "$release" "$deps_hash" "$action" 2>&1 <<'REMOTE' | tee "$root/physical-bind.log"
 set -euo pipefail
 export LC_ALL=C
 module="/tmp/$1/driver.ko"
@@ -249,9 +249,18 @@ no_wiphy() {
 cursor=$(sudo -n journalctl -k -b -n 1 --show-cursor --no-pager -o cat | sed -n 's/^-- cursor: //p')
 test -n "$cursor"
 loaded=()
+monitor=
+record_dir=/lib/firmware/wireless-redox
+record="$record_dir/wyse-mt7925-installation-v1"
+record_owned=no
+record_dir_owned=no
 cleanup() {
     local rc=$? i
     trap - EXIT
+    if [[ -n $monitor ]]; then
+        kill "$monitor" 2>/dev/null || true
+        wait "$monitor" || true
+    fi
     # Never force an unload, or suppress a retained/quarantined owner.
     if test -d "/sys/module/$driver"; then
         if test -L "$pci/driver" &&
@@ -263,6 +272,12 @@ cleanup() {
     for ((i=${#loaded[@]}-1;i>=0;i--)); do
         sudo -n rmmod "${loaded[i]}" || rc=1
     done
+    if [[ $record_owned == yes ]]; then
+        sudo -n rm -f -- "$record" || rc=1
+    fi
+    if [[ $record_dir_owned == yes ]]; then
+        sudo -n rmdir -- "$record_dir" || rc=1
+    fi
     sudo -n journalctl -k -b --after-cursor="$cursor" --no-pager -o cat || rc=1
     exit "$rc"
 }
@@ -303,9 +318,155 @@ while read -r hash name relative; do
     fi
     printf 'QUALIFIED_DEPENDENCY %s %s\n' "$name" "$hash"
 done < "$plan"
+if [[ $7 == installation ]]; then
+    # Never overwrite administrator evidence or an effective override.
+    test -z "$(cat /sys/module/firmware_class/parameters/path)"
+    for dir in /lib/firmware/updates/"$release" /lib/firmware/updates \
+        /lib/firmware/"$release" /lib/firmware; do
+        for suffix in '' .zst .xz; do
+            candidate="$dir/wireless-redox/wyse-mt7925-installation-v1$suffix"
+            test ! -e "$candidate" && test ! -L "$candidate"
+        done
+    done
+    test ! -L "$record_dir"
+    if [[ ! -d $record_dir ]]; then
+        sudo -n mkdir -- "$record_dir"
+        record_dir_owned=yes
+    fi
+    write_record() {
+        # The entire test uses only empty (receive-only) records. A malformed
+        # input must fail before any device-owned resources are acquired.
+        record_owned=yes
+        printf '%s\n' "$@" | sudo -n tee "$record" >/dev/null
+        sudo -n chmod 0644 "$record"
+    }
+    rejected_record() {
+        local expected=$1 before log
+        before=$(sudo -n journalctl -k -b -n 1 --show-cursor --no-pager -o cat |
+            sed -n 's/^-- cursor: //p')
+        test -n "$before"
+        # Registration may succeed even when a particular PCI probe fails.
+        sudo -n insmod "$module"
+        test ! -e "$pci/driver"
+        no_wiphy
+        sudo -n rmmod "$driver"
+        no_family
+        log=$(sudo -n journalctl -k -b --after-cursor="$before" --no-pager -o cat)
+        rg -Fq "$expected" <<< "$log"
+        if rg -q 'firmware boot and receive-only regulatory transaction acknowledged|probe retained|retirement failed|BUG:|WARNING: CPU:|Oops:|Kernel panic' <<< "$log"; then
+            return 1
+        fi
+    }
+    write_record 'wireless-redox-wyse-installation-v1' 'PL invalid 1000 2000'
+    rejected_record 'MT7925 installation record malformed or foreign'
+    echo MALFORMED_INSTALLATION_REJECTED
+    now=$(date +%s%3N)
+    write_record 'wireless-redox-wyse-installation-v1' "PL unknown $((now-2000)) $((now-1000))"
+    rejected_record 'MT7925 installation record outside validity or invalid'
+    echo EXPIRED_INSTALLATION_REJECTED
+    write_record 'wireless-redox-wyse-installation-v1' "PL unknown $((now-60000)) $((now+900000))"
+    sudo -n cat "$record"
+fi
 sudo -n insmod "$module"
 check_bound
 printf 'FIRST_BIND_PASS\n'
+if [[ $7 == scan || $7 == installation ]]; then
+    phy=$(basename /sys/class/ieee80211/*)
+    sudo -n iw phy "$phy" interface add wrscan0 type managed
+    sudo -n udevadm settle --timeout=10
+    # Use the actual PCI-owned netdev after predictable-name udev rules.
+    local_names=("$pci"/net/*)
+    test "${#local_names[@]}" = 1
+    netdev=$(basename "${local_names[0]}")
+    test -d "$pci/net/$netdev"
+    test "$netdev" != eno1
+    printf 'NATIVE_NETDEV %s\n' "$netdev"
+    if sudo -n nmcli -g GENERAL.STATE device show "$netdev"; then
+        sudo -n nmcli device set "$netdev" managed no
+    fi
+    sudo -n ip link set "$netdev" up
+    sudo -n iw dev "$netdev" info
+    echo NATIVE_INTERFACE_PASS
+    if sudo -n iw dev "$netdev" scan freq 2412 ssid TEST_ACTIVE_SCAN_NOT_ADMITTED; then
+        echo UNEXPECTED_ACTIVE_SCAN_ACCEPTED >&2
+        exit 1
+    fi
+    echo ACTIVE_SCAN_REJECTED
+    eventlog="/tmp/$1/scan-events.log"
+    timeout 240s sudo -n stdbuf -oL iw event -t > "$eventlog" 2>&1 &
+    monitor=$!
+    sleep 0.3
+    kill -0 "$monitor"
+    # iw scan returns success even for an asynchronous scan abort.
+    # Require exactly the expected terminal event for every request.
+    terminal_count() {
+        rg -c 'scan (finished|aborted):' "$eventlog" || true
+    }
+    await_terminal() {
+        local before=$1 expected=$2 after i
+        for ((i=0;i<100;i++)); do
+            after=$(terminal_count)
+            if (( after > before )); then
+                if (( after == before + 1 )) &&
+                    rg 'scan (finished|aborted):' "$eventlog" | tail -1 | rg -q "scan $expected:"; then
+                    return 0
+                fi
+                break
+            fi
+            sleep .05
+        done
+        cat "$eventlog"
+        return 1
+    }
+    finish_scan() {
+        local before
+        before=$(terminal_count)
+        before=${before:-0}
+        timeout 15s sudo -n iw dev "$netdev" scan freq "$@" passive
+        await_terminal "$before" finished
+    }
+    abort_scan() {
+        local before
+        before=$(terminal_count)
+        before=${before:-0}
+        sudo -n iw dev "$netdev" scan trigger freq 2412 2437 2462 5500 5520 5745 5765 passive
+        sudo -n iw dev "$netdev" scan abort
+        await_terminal "$before" aborted
+    }
+    finish_scan 2412 2437 2462
+    echo NATIVE_SCAN_24_PASS
+    finish_scan 5500 5520 5745 5765
+    echo NATIVE_SCAN_5_PASS
+    finish_scan 5180 5200 5220 5240
+    echo NATIVE_SCAN_LOW5_PASS
+    finish_scan 5955 5975 5995 6015
+    echo NATIVE_SCAN_6_PASS
+    sudo -n iw dev "$netdev" scan dump
+    abort_scan
+    finish_scan 2412
+    echo NATIVE_SCAN_CANCEL_RESTART_PASS
+    # Exercise more than one seven-bit native sequence space. An abort
+    # event must be observed before the next request can be admitted.
+    for ((i=1;i<=140;i++)); do
+        if (( i % 4 == 0 )); then
+            abort_scan
+        else
+            frequency=2412
+            case $((i % 3)) in
+                1) frequency=5180;;
+                2) frequency=5995;;
+            esac
+            finish_scan "$frequency"
+        fi
+        printf 'NATIVE_SCAN_CYCLE %03d PASS\n' "$i"
+    done
+    cat "$eventlog"
+    kill "$monitor" 2>/dev/null || true
+    wait "$monitor" || true
+    monitor=
+    sudo -n ip link set "$netdev" down
+    echo NATIVE_SCAN_WRAP_PASS
+fi
 printf '%s\n' "$bdf" | sudo -n tee "/sys/bus/pci/drivers/$driver/unbind" >/dev/null
 test ! -e "$pci/driver"
 no_wiphy
@@ -325,6 +486,24 @@ no_family
 test "$(cat /sys/class/net/eno1/carrier)" = 1
 printf 'FINAL_UNLOAD_PASS\n'
 REMOTE
+        if [[ $action == scan || $action == installation ]]; then
+            for marker in NATIVE_INTERFACE_PASS ACTIVE_SCAN_REJECTED NATIVE_SCAN_24_PASS NATIVE_SCAN_5_PASS NATIVE_SCAN_LOW5_PASS NATIVE_SCAN_6_PASS NATIVE_SCAN_CANCEL_RESTART_PASS NATIVE_SCAN_WRAP_PASS; do
+                rg -Fxq "$marker" "$root/physical-bind.log" || die "Missing $marker"
+            done
+            [[ $(rg -c '^NATIVE_SCAN_CYCLE [0-9]{3} PASS$' "$root/physical-bind.log") == 140 ]] ||
+                die "Incomplete scan sequence exercise"
+            [[ $(rg -ic 'scan aborted:' "$root/physical-bind.log") == 36 ]] ||
+                die "Incorrect terminal abort count"
+            [[ $(rg -ic 'scan finished:' "$root/physical-bind.log") == 110 ]] ||
+                die "Incorrect terminal completion count"
+        fi
+        if [[ $action == installation ]]; then
+            for marker in MALFORMED_INSTALLATION_REJECTED EXPIRED_INSTALLATION_REJECTED; do
+                rg -Fxq "$marker" "$root/physical-bind.log" || die "Missing $marker"
+            done
+            [[ $(rg -c 'MT7925 installation record accepted: 0 spectral ranges' "$root/physical-bind.log") == 2 ]] ||
+                die "Explicit record was not consumed by both physical probes"
+        fi
         for marker in FIRST_BIND_PASS FIRST_UNBIND_PASS REBIND_PASS SECOND_UNBIND_PASS FINAL_UNLOAD_PASS; do
             rg -Fxq "$marker" "$root/physical-bind.log" || die "Missing $marker"
         done

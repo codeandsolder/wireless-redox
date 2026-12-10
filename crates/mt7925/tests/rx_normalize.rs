@@ -407,3 +407,89 @@ fn malformed_owner_geometry_does_not_transfer_any_fragment() -> Result<(), Strin
     assert_eq!(drops.get(), 1);
     Ok(())
 }
+
+#[test]
+fn detached_management_linear_view_survives_ring_reuse() -> Result<(), String> {
+    let mut expected = native(0x0080);
+    expected.extend(0x30..0x60);
+    let mut raw = descriptor(0, 3 << 13, 0);
+    raw.extend([0xcc; 6]);
+    raw.extend(&expected);
+    let error = |error: Error| format!("{error:?}");
+
+    for extent in 1..=raw.len() {
+        let drops = Cell::new(0);
+        let count = raw.len().div_ceil(extent);
+        let mut slots = (0..count).map(|_| None).collect::<Vec<_>>();
+        let mut assembler = Assembler::new(
+            slots.as_mut_slice(),
+            NonZeroUsize::new(raw.len()).ok_or("length")?,
+        )
+        .map_err(|(error, _)| format!("{error:?}"))?;
+        for (index, bytes) in raw.chunks(extent).enumerate() {
+            assembler
+                .push(Fragment {
+                    owner: Owner {
+                        bytes,
+                        drops: &drops,
+                    },
+                    completion: RxCompletion {
+                        len: u16::try_from(bytes.len()).map_err(|e| e.to_string())?,
+                        last: index + 1 == count,
+                        drop: false,
+                        info: 0,
+                    },
+                })
+                .map_err(|_| "push")?;
+        }
+        let mut frame = assembler.take_ready().ok_or("frame")?;
+        let normalized = Frame::parse(&mut frame, |_| None).map_err(error)?;
+        let storage = (0..count).map(|_| None).collect::<Vec<_>>();
+        let detached = normalized.detach(storage).map_err(error)?;
+        drop(frame);
+        let contiguous = detached.contiguous().map_err(error)?;
+        // The known 38-byte descriptor/padding is removed. If all the
+        // surviving wire bytes occupy one original fragment, borrow them.
+        if 38 / extent == (raw.len() - 1) / extent {
+            let bytes = contiguous.ok_or("original contiguous frame")?;
+            assert_eq!(bytes, expected);
+            assert_eq!(bytes.as_ptr(), raw[38..].as_ptr());
+        } else {
+            assert!(contiguous.is_none());
+        }
+        let mut linearized = vec![0; expected.len()];
+        detached.copy_into(&mut linearized).map_err(error)?;
+        assert_eq!(linearized, expected);
+        assert_eq!(
+            detached.copy_into(&mut linearized[..expected.len() - 1]),
+            Err(Error::Truncated)
+        );
+        let mut oversized = vec![0; expected.len() + 1];
+        assert_eq!(detached.copy_into(&mut oversized), Err(Error::Truncated));
+        // Repeated later reads (e.g. effect construction after admission)
+        // use the same prepared bytes; no original owner was consumed.
+        assert_eq!(linearized, expected);
+        assert_eq!(drops.get(), 38 / extent);
+        drop(detached);
+        assert_eq!(drops.get(), count);
+    }
+    Ok(())
+}
+
+#[test]
+fn firmware_forwarded_mac_frames_share_normalization_but_events_do_not() -> Result<(), Error> {
+    let mut frame = native(0x0080);
+    frame.extend(0x30..0x60);
+    let mut bytes = descriptor(0, 0, 0);
+    bytes.extend(&frame);
+    // Connac3 normal (2), normal MCU (8), and the observed scan
+    // software-frame override (type 7, flag 1).
+    for header in [0x1000_0000_u32, 0x4000_0000, 0x3801_0000] {
+        bytes[..4].copy_from_slice(&header.to_le_bytes());
+        all_splits(&bytes, &frame, None)?;
+    }
+    // A type-7 ordinary command/event record must never enter MAC parsing.
+    bytes[..4].copy_from_slice(&0x3800_0000_u32.to_le_bytes());
+    assert_eq!(mac_rx::parse(bytes.chunks(1)), Err(Error::PacketType));
+    Ok(())
+}

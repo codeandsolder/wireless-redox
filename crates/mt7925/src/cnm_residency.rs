@@ -102,7 +102,7 @@ pub struct Decoded<'a> {
 /// # Errors
 /// Truncated prefix, malformed TLV or invalid/duplicate tag zero.
 pub fn decode(event: Event<'_>) -> Result<Option<Decoded<'_>>, Error> {
-    if event.id != EVENT || event.options & 4 == 0 {
+    if event.id != EVENT || !event.unified() {
         return Ok(None);
     }
     let (prefix, mut input) = event

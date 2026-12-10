@@ -2,6 +2,7 @@
 //! Host interface suspend/resume handshake, separate from DMA and bus ownership.
 
 use crate::{
+    board_policy::Digests,
     mcu::{Command, Operation},
     session::Epoch,
     tlv,
@@ -157,6 +158,92 @@ impl Basic {
     }
 }
 
+/// Live `PCIe` HIF gate layout for the exact downloaded Wyse images.
+///
+/// This is a hardware-state observation, not a receive publication fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PcieGateLayout(());
+
+/// Observed hardware and firmware HIF transition state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GateObservation {
+    /// All four selected PSE gate bits and the firmware flag agree.
+    Confirmed,
+    /// The transition is incomplete or changed during the sample.
+    Pending,
+    /// The live HIF dispatch or gate-owner selector is unqualified.
+    LayoutMismatch,
+    /// A register access returned the unavailable sentinel.
+    Unavailable,
+}
+
+impl PcieGateLayout {
+    /// Select the known layout from the actual uncompressed image digests.
+    #[must_use = "do not observe an unqualified HIF layout"]
+    pub fn qualify(digests: Digests) -> Option<Self> {
+        (digests == Digests::WYSE).then_some(Self(()))
+    }
+
+    /// Check the live HIF handler and PSE gate before and after the firmware
+    /// HIF flag. The `PCIe` handler sets bits 8, 9, 11 and 12 in 0x820c80b4
+    /// when its alternate gate-owner selector is zero, and sets the flag
+    /// at 0x022301a6 after publishing the suspend event. Resume clears
+    /// both. The caller must retain exclusive HIF command ownership.
+    ///
+    /// # Errors
+    /// A checked physical register read failed.
+    pub fn observe<E>(
+        self,
+        suspended: bool,
+        mut read: impl FnMut(u32) -> Result<u32, E>,
+    ) -> Result<GateObservation, E> {
+        let before = [read(0x0221_bf74)?, read(0x0221_bf78)?];
+        let selector = read(0x0223_009c)?;
+        let gate = read(0x820c_80b4)?;
+        let flag = read(0x0223_01a4)?;
+        let flag_after = read(0x0223_01a4)?;
+        let gate_after = read(0x820c_80b4)?;
+        let selector_after = read(0x0223_009c)?;
+        let after = [read(0x0221_bf74)?, read(0x0221_bf78)?];
+        if [
+            before[0],
+            before[1],
+            selector,
+            gate,
+            flag,
+            flag_after,
+            gate_after,
+            selector_after,
+            after[0],
+            after[1],
+        ]
+        .contains(&u32::MAX)
+        {
+            return Ok(GateObservation::Unavailable);
+        }
+        if before != [7, 0xe003_08c4]
+            || after != before
+            || selector.to_le_bytes()[0] != 0
+            || selector_after.to_le_bytes()[0] != 0
+        {
+            return Ok(GateObservation::LayoutMismatch);
+        }
+        let expected_gate = if suspended { 0x1b00 } else { 0 };
+        let expected_flag = u8::from(suspended);
+        Ok(
+            if gate & 0x1b00 == expected_gate
+                && gate_after & 0x1b00 == expected_gate
+                && flag.to_le_bytes()[2] == expected_flag
+                && flag_after.to_le_bytes()[2] == expected_flag
+            {
+                GateObservation::Confirmed
+            } else {
+                GateObservation::Pending
+            },
+        )
+    }
+}
+
 /// Last confirmed firmware HIF state, independent of DMA or PCI ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
@@ -210,7 +297,9 @@ impl Owner {
 
     /// Execute a HIF transition while exclusively owning the command path.
     /// The platform must close ordinary submissions and fence old HIF
-    /// events before entry. HIF idle is not a host DMA or token fence.
+    /// events before sequence reuse. The qualified firmware echoes the
+    /// command sequence even though the result is marked unsolicited.
+    /// HIF idle is not a host DMA or token fence.
     ///
     /// # Errors
     /// Invalid state or epoch, failed publication or unqualified event.
@@ -233,11 +322,11 @@ impl Owner {
         {
             return Err(Failure::Admission(Error::State));
         }
-        let result = transport.send_and_wait_event(
+        let result = transport.send_and_wait_unified_mcu_event(
             COMMAND,
             &request(self.interface, suspend),
             EVENT,
-            |event| decode(event.payload)?.confirm(self.interface, suspend),
+            |event| decode(event.event().payload)?.confirm(self.interface, suspend),
         );
         match result {
             Ok(()) => {

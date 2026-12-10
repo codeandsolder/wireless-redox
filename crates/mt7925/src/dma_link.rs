@@ -5,8 +5,7 @@ use crate::{
     descriptor::{Buffer, DMA_LEN_MAX, TxDescriptor},
     pci::RingKind,
     ring::{self, Ring, Storage},
-    session::Event,
-    transport::{Doorbell, GuardedLink, Link, MCU_TIMEOUT_MS, Publication, Received},
+    transport::{Doorbell, GuardedLink, Link, MCU_TIMEOUT_MS, Observation, Publication, Received},
 };
 
 const SEGMENT_BYTES: usize = DMA_LEN_MAX as usize;
@@ -87,7 +86,7 @@ pub trait Platform {
     ///
     /// # Errors
     /// Event dispatch failure.
-    fn event(&mut self, event: Event<'_>) -> Result<(), Self::Error>;
+    fn event(&mut self, event: Observation<'_>) -> Result<(), Self::Error>;
 }
 
 /// Failure to bind the dedicated command and firmware queues.
@@ -193,7 +192,7 @@ impl<B: ring::Io, P: Platform, S: Storage<Owner = Owners<P::Mapping>>> Link
             .map_err(Error::Platform)
     }
 
-    fn event(&mut self, event: Event<'_>) -> Result<(), Self::Error> {
+    fn event(&mut self, event: Observation<'_>) -> Result<(), Self::Error> {
         self.platform.event(event).map_err(Error::Platform)
     }
 

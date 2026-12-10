@@ -9,12 +9,14 @@
 use core::num::{NonZeroU64, NonZeroUsize};
 use kernel::{prelude::*, sync::Arc};
 use wireless_cfg80211::{
-    dispatch::{self, Socket, Target, operations::ControlFrame, replies},
+    dispatch::{self, LinkTarget, Socket, Target, keys, operations::ControlFrame, replies},
     endpoint::Activation,
-    inventory::{InterfaceId, LinkId, LinkNumber, ProfileSource, Registry},
+    inventory::{
+        ChangeTicket, ChannelConfig, InterfaceId, LinkId, LinkNumber, ProfileSource, Registry,
+    },
     regulatory as rf,
     runtime::{
-        connection::{Connection, DriverCompletion, Retired},
+        connection::{Connection, DriverCompletion, ManagementProtection, Retired},
         control_port::{self as control, status},
         station::{self, LinkBinding, TxLink},
     },
@@ -22,11 +24,13 @@ use wireless_cfg80211::{
 use wireless_ieee80211::{msdu::EthernetHeader, scatter::Span};
 use wireless_mac80211::{
     mlme::{self, Admission, topology::LINK_COUNT},
+    pmf,
     runtime::tx::{
         Peer, Reserved, Route, SequenceSource,
-        key::HardwareKeys,
+        key::{HardwareKeys, KeyAuthority},
         queues::{LINK_QUEUES, LinkQueues},
     },
+    rx_security::{Algorithm, KeyEpoch},
     tx_scheduler::{Ac, Cancel, Policy as SchedulerPolicy, PriorityInput, QosMap, Wmm},
 };
 use wireless_mt7925::{
@@ -36,13 +40,20 @@ use wireless_mt7925::{
 
 use super::{
     genl::{Net, RequestBuffer},
-    mt7925_driver::{Frontend, Live},
+    mt7925_driver::Frontend,
     mt7925_mac::{Packet, PacketStorage},
     mt7925_netdev::scheduled::{
-        self as scheduled, Account, Pending, Policy, Proofs, Retirement, TerminalPacket,
-        pump::{self, Clock, Doorbell, Link, Pick, Slot},
+        self as scheduled, Account, ClientReservation, Pending, Policy, Proofs, Retirement,
+        TerminalPacket,
+        pump::{self, Clock, Doorbell, Link, NativePublication, Pick, Slot},
     },
     mt7925_production::Wake,
+    mt7925_runtime_control::{
+        ba,
+        ingress::{AcceptedManagement, NoticeRoute, Rejection},
+        keys::KeyRoute,
+        notices::Receipt as MlmeNotice,
+    },
     netdev::Transmit,
     production_interface::Child,
     streaming::CpuPacket,
@@ -53,12 +64,14 @@ fn management_error(error: management_rx::Error) -> dispatch::Error {
     match error {
         management_rx::Error::Stale | management_rx::Error::Channel => dispatch::Error::STALE,
         management_rx::Error::Header | management_rx::Error::Hardware => dispatch::Error::PROTOCOL,
-        management_rx::Error::Protection => dispatch::Error::PERMISSION,
+        management_rx::Error::Protection | management_rx::Error::Pmf(_) => {
+            dispatch::Error::PERMISSION
+        }
         management_rx::Error::Mlme(error) => dispatch::owners::mlme_error(error),
     }
 }
 
-fn management_tx_error(error: management_tx::Error) -> dispatch::Error {
+pub(super) fn management_tx_error(error: management_tx::Error) -> dispatch::Error {
     match error {
         management_tx::Error::Stale => dispatch::Error::STALE,
         management_tx::Error::Busy | management_tx::Error::Phase => dispatch::Error::BUSY,
@@ -66,6 +79,22 @@ fn management_tx_error(error: management_tx::Error) -> dispatch::Error {
         management_tx::Error::Protection => dispatch::Error::UNSUPPORTED,
         management_tx::Error::Mlme(error) => dispatch::owners::mlme_error(error),
     }
+}
+
+/// Progress of the exact host-owned terminal TX, distinct from the
+/// physical station-event fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TerminationProgress {
+    Pending,
+    Submit,
+    Joined,
+}
+
+/// Accepted command identity, not a mutable station or a reused MAC address.
+#[derive(Clone, Copy)]
+pub(crate) struct PortRequest {
+    pub(crate) connection: mlme::ConnectionId,
+    pub(crate) open: bool,
 }
 
 type TxPeer = Peer<HardwareKeys>;
@@ -113,6 +142,113 @@ impl LinkOwner {
     }
 }
 
+/// Original selected primary link and retained BSS identity, before
+/// the physical peer has been installed. No duplicate connection owner.
+#[derive(Clone, Copy)]
+pub(crate) struct Preparation {
+    pub(crate) inventory: LinkId,
+    pub(crate) interface: PhysicalStation,
+    pub(crate) peer: NonZeroU64,
+    pub(crate) number: u8,
+    pub(crate) link: mlme::topology::Link,
+    pub(crate) bss: dispatch::bss::Id,
+    pub(crate) protocol: u16,
+}
+
+/// Acknowledged firmware configuration and original RF evidence retained
+/// by the connection, not supplied independently on every frame.
+pub(crate) struct ManagementContext {
+    pub(crate) channel: wireless_mt7925::control::ChannelContext,
+    pub(crate) permit: wireless_mt7925::regulatory::Permit,
+    pub(crate) descriptor: mac_tx::Link,
+    pub(crate) proofs: Arc<Proofs>,
+    pub(crate) phy: wireless_mt7925::control::InitialPhy,
+    pub(crate) edca: wireless_mt7925::edca::Negotiated,
+}
+
+/// The exact inventory transition remains owned even if the interface or
+/// wiphy closes while firmware is acknowledging Prepare.
+enum ClientChannel {
+    Private,
+    Staged(ChangeTicket),
+    Armed(ChangeTicket),
+    Published,
+    Joined,
+}
+
+struct ClientRf {
+    connection: mlme::ConnectionId,
+    link: LinkId,
+    config: ChannelConfig,
+    reservation: ClientReservation,
+    channel: ClientChannel,
+    revoked: bool,
+}
+
+impl ClientRf {
+    fn revoke<R: rf::PolicyProvider>(
+        &mut self,
+        rf: &mut rf::Owner<'_, R>,
+        now: u64,
+    ) -> dispatch::Result<()> {
+        if !self.revoked {
+            self.reservation.revoke(rf, now).map_err(rf_error)?;
+            self.revoked = true;
+        }
+        Ok(())
+    }
+
+    /// The caller has either never published a producer, or joined every
+    /// producer using the original receipt. Keep partial joins retryable.
+    unsafe fn release<R: rf::PolicyProvider, P: ProfileSource>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        rf: &mut rf::Owner<'_, R>,
+        now: u64,
+    ) -> dispatch::Result<()> {
+        match self.channel {
+            ClientChannel::Private | ClientChannel::Joined => {}
+            ClientChannel::Staged(change) | ClientChannel::Armed(change) => {
+                registry.rollback_change_restored(change)?
+            }
+            ClientChannel::Published => registry.release_channel_drained(self.link, self.config)?,
+        }
+        self.channel = ClientChannel::Joined;
+        // SAFETY: the caller supplies the original physical drain or
+        // proves this set was never exposed.
+        unsafe { self.reservation.release(rf, now) }.map_err(rf_error)
+    }
+}
+
+fn rf_error(error: rf::Error) -> dispatch::Error {
+    match error {
+        rf::Error::Stale => dispatch::Error::STALE,
+        rf::Error::Capacity => dispatch::Error::NO_SPACE,
+        rf::Error::Busy | rf::Error::Dfs => dispatch::Error::BUSY,
+        rf::Error::Evidence | rf::Error::Prohibited => dispatch::Error::PERMISSION,
+        _ => dispatch::Error::INVALID,
+    }
+}
+
+/// The original CPU-only peer reservation. This receipt is created by
+/// the accepted initial command, not inferred from missing WCID records.
+/// An armed RF transaction cannot use this private retirement path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PrivatePeer {
+    pub(crate) connection: mlme::ConnectionId,
+    pub(crate) peer: NonZeroU64,
+    pub(crate) origin: PhysicalStation,
+    pub(crate) returned: bool,
+}
+
+/// Terminal resources remain with the exact interface until the original
+/// cache hold and netlink delivery have joined.
+pub(crate) struct TerminalConnection {
+    pub(crate) notice: super::mt7925_runtime_control::notices::Terminal,
+    pub(crate) retired: Option<Retired<RequestBuffer>>,
+    pub(crate) released: Option<wireless_cfg80211::runtime::connection::Released<RequestBuffer>>,
+}
+
 /// One original Linux interface and its MLME. The association request
 /// owns its secure buffer and BSS hold until the real drainage completion.
 pub(crate) struct StationOwner {
@@ -121,14 +257,29 @@ pub(crate) struct StationOwner {
     net: Net,
     pub(crate) native: KBox<mlme::Station>,
     pub(crate) connection: Option<Connection<RequestBuffer>>,
+    pub(crate) selected_channel: Option<wireless_mt7925::control::ChannelContext>,
+    pub(crate) private_bss: Option<dispatch::bss::Hold>,
+    pub(crate) private_peer: Option<PrivatePeer>,
+    pub(crate) terminal_connection: Option<KBox<TerminalConnection>>,
+    pub(crate) prepared: Option<ManagementContext>,
+    client_rf: Option<ClientRf>,
+    pub(crate) association_offer: Option<wireless_mt7925::control::AssociationOffer>,
+    pub(crate) association_ies: Option<KVVec<u8>>,
+    mlme_inflight: Option<MlmeNotice>,
     peer: Option<TxPeer>,
     links: Arena<Option<LinkOwner>>,
     management: Arena<Option<management_rx::Binding>>,
     management_tx: management_tx::Slot,
-    management_effect: Option<mlme::Effect>,
+    pub(crate) management_effect: Option<mlme::Effect>,
+    pmf_notices: pmf::NoticeGate,
+    pmf_inflight: Option<NoticeRoute>,
+    key_pending: Option<KeyRoute>,
     activation: Option<Activation<InterfaceRoute>>,
     qos_map: Option<KVVec<u8>>,
     admin_effect: Option<mlme::Effect>,
+    termination_ies: Option<(mlme::Ticket, KVVec<u8>)>,
+    terminal_wait_capacity: bool,
+    retirement_wait: bool,
 }
 
 impl StationOwner {
@@ -147,15 +298,46 @@ impl StationOwner {
             net,
             native,
             connection: None,
+            selected_channel: None,
+            private_bss: None,
+            private_peer: None,
+            terminal_connection: None,
+            prepared: None,
+            client_rf: None,
+            association_offer: None,
+            association_ies: None,
+            mlme_inflight: None,
             peer: None,
             links: Arena::allocate(LINK_COUNT, || None)?,
             management: Arena::allocate(LINK_COUNT, || None)?,
             management_tx: management_tx::Slot::default(),
             management_effect: None,
+            pmf_notices: pmf::NoticeGate::new(),
+            pmf_inflight: None,
+            key_pending: None,
             activation: None,
             qos_map: None,
             admin_effect: None,
+            termination_ies: None,
+            terminal_wait_capacity: false,
+            retirement_wait: false,
         } ? Error))
+    }
+
+    pub(crate) fn termination_ies(&self, ticket: mlme::Ticket) -> dispatch::Result<&[u8]> {
+        match &self.termination_ies {
+            Some((original, ies)) if *original == ticket => Ok(ies.as_slice()),
+            Some(_) => Err(dispatch::Error::STALE),
+            None => Ok(&[]),
+        }
+    }
+
+    pub(crate) const fn has_client_rf(&self) -> bool {
+        self.client_rf.is_some()
+    }
+
+    pub(crate) const fn physical(&self) -> PhysicalStation {
+        self.physical
     }
 
     fn management_binding(
@@ -168,7 +350,7 @@ impl StationOwner {
             .as_ref()
             .ok_or(dispatch::Error::NOT_CONNECTED)?;
         if registry.running(self.id)? != connection.binding().activation()
-            || connection.binding().id() != receipt.ticket().connection()
+            || connection.binding().id() != receipt.binding().rx().connection
         {
             return Err(dispatch::Error::STALE);
         }
@@ -194,7 +376,52 @@ impl StationOwner {
         if binding != receipt.binding() {
             return Err(dispatch::Error::STALE);
         }
+        if let management_tx::Purpose::Action { class, key, .. } = receipt.purpose()
+            && self.action_key(binding, class)? != key
+        {
+            return Err(dispatch::Error::STALE);
+        }
         Ok(binding)
+    }
+
+    /// Use the original native hardware key projection; no key bytes or
+    /// PN allocation in the upper management producer.
+    fn action_key(
+        &self,
+        binding: management_rx::Binding,
+        class: management_tx::ActionClass,
+    ) -> dispatch::Result<Option<KeyEpoch>> {
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        let pmf::Peer::Known {
+            associated: true,
+            pmf,
+            ..
+        } = connection.management_peer(&self.native)?
+        else {
+            return Err(dispatch::Error::NOT_CONNECTED);
+        };
+        if !class.requires_pairwise(pmf) {
+            return Ok(None);
+        }
+        let peer = self.peer()?;
+        if peer.connection() != binding.rx().connection
+            || peer.lifetime() != binding.source().link().peer
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let keys = peer.keys();
+        if !keys.available() {
+            return Err(dispatch::Error::BUSY);
+        }
+        let mut epochs = (0..4).filter_map(|index| keys.epoch(index));
+        let epoch = epochs.next().ok_or(dispatch::Error::PERMISSION)?;
+        if epochs.next().is_some() || epoch.algorithm() == Algorithm::Tkip {
+            return Err(dispatch::Error::UNSUPPORTED);
+        }
+        Ok(Some(epoch))
     }
 
     pub(crate) const fn id(&self) -> InterfaceId {
@@ -207,6 +434,21 @@ impl StationOwner {
 
     pub(crate) fn net(&self) -> &Net {
         &self.net
+    }
+
+    /// Reset only on the actual lifecycle transition, not on RX activity
+    /// or link reprogramming. A retained in-flight event is still joined.
+    pub(crate) fn observe_effect(&mut self, effect: mlme::Effect) {
+        if matches!(
+            effect.notice,
+            Some(
+                mlme::Notice::Associated(..)
+                    | mlme::Notice::Roamed(..)
+                    | mlme::Notice::Disconnected(..)
+            )
+        ) {
+            self.pmf_notices.reset();
+        }
     }
 
     pub(crate) fn peer_mut(&mut self) -> dispatch::Result<&mut TxPeer> {
@@ -233,6 +475,30 @@ impl StationOwner {
         self.native
             .request(peer.connection())
             .ok_or(dispatch::Error::STALE)
+    }
+
+    fn data_link(
+        &self,
+        registry: &Registry<'_, impl ProfileSource>,
+        ticket: mlme::Ticket,
+        link: &LinkOwner,
+    ) -> dispatch::Result<management_rx::Binding> {
+        let binding = self
+            .management
+            .get(usize::from(link.number()))
+            .and_then(|binding| *binding)
+            .ok_or(dispatch::Error::NO_LINK)?;
+        if binding.rx().connection != ticket.connection()
+            || binding.rx().lifetime != link.inventory.lifetime()
+            || registry.live_link(link.inventory)?.address != link.native.addresses.local
+            || binding.source().link() != link.native
+            || management_rx::Binding::new(binding.source(), self.physical, &self.native)
+                .map_err(management_error)?
+                != binding
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(binding)
     }
 
     /// Retain the current association's negotiated QoS map. Validation
@@ -462,9 +728,23 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     pub(crate) fn deadline_pass(&mut self, now: u64) -> DeadlinePass {
         let mut pass = DeadlinePass::default();
         for owner in self.stations.iter_mut().flatten() {
+            // RF authorization is independent of MLME progress and must
+            // be examined even while an original effect awaits execution.
+            match Self::client_rf_deadline(owner, &mut self.radio, &mut self.rf.owner(), now) {
+                Ok(Some(deadline)) => {
+                    let delay = deadline.saturating_sub(now);
+                    pass.next_ms = Some(pass.next_ms.map_or(delay, |old| old.min(delay)));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    pass.failure.get_or_insert(error);
+                }
+            }
             if owner.management_effect.is_some() {
+                pass.effects = true;
                 continue;
             }
+            pass.effects |= Self::retained_effect_ready(owner);
             let owner = &mut **owner;
             let Some(connection) = &mut owner.connection else {
                 continue;
@@ -483,6 +763,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             }
             match connection.expire(&mut owner.native, ticket, now) {
                 Ok(effect) if effect != mlme::Effect::NONE => {
+                    owner.observe_effect(effect);
                     owner.management_effect = Some(effect);
                     pass.effects = true;
                 }
@@ -504,6 +785,70 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             }
         }
         pass
+    }
+
+    /// Drive loss of the complete original RF set through the same
+    /// retained MLME drain used by administrative shutdown. No second
+    /// connection owner or timer receipt is introduced.
+    #[inline(never)]
+    fn client_rf_deadline(
+        owner: &mut StationOwner,
+        radio: &mut Radio<CpuPacket>,
+        rf: &mut rf::Owner<'_, R>,
+        now: u64,
+    ) -> dispatch::Result<Option<u64>> {
+        let Some(receipt) = owner.client_rf.as_ref() else {
+            return Ok(None);
+        };
+        if receipt.revoked {
+            return Ok(None);
+        }
+        let id = receipt.connection;
+        if owner
+            .connection
+            .as_ref()
+            .is_none_or(|connection| connection.binding().id() != id)
+            || owner.native.current() != Some(id)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        if let Some(deadline) = receipt.reservation.deadline(rf, now).map_err(rf_error)? {
+            return Ok(Some(deadline));
+        }
+
+        Self::retire_client_rf(owner, radio, rf, id, now)?;
+        Ok(None)
+    }
+
+    #[inline(never)]
+    fn retire_client_rf(
+        owner: &mut StationOwner,
+        radio: &mut Radio<CpuPacket>,
+        rf: &mut rf::Owner<'_, R>,
+        id: mlme::ConnectionId,
+        now: u64,
+    ) -> dispatch::Result<()> {
+        // Close publication even if the MLME transition or a later
+        // physical queue join fails; retain that original failure.
+        let closed = Self::close_station(owner, radio, rf, now, true);
+        let effect = owner
+            .native
+            .rf_lost(id, now)
+            .map_err(dispatch::owners::mlme_error)?;
+        if effect != mlme::Effect::NONE {
+            let ticket = match effect.work {
+                mlme::Work::Drain(ticket, _) | mlme::Work::Recover(ticket) => ticket,
+                _ => return Err(dispatch::Error::PROTOCOL),
+            };
+            if owner.admin_effect.is_some_and(|old| !matches!(
+                old.work, mlme::Work::Drain(current, _) | mlme::Work::Recover(current) if current == ticket
+            )) {
+                return Err(dispatch::Error::PROTOCOL);
+            }
+            owner.admin_effect = Some(effect);
+            owner.terminal_wait_capacity = false;
+        }
+        closed
     }
 
     /// Publish the actual Linux registration and original MLME together.
@@ -592,6 +937,615 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .ok_or(dispatch::Error::STALE)
     }
 
+    /// Resolve the original pending Prepare against a live inventory link,
+    /// its held BSS and the original running link lifetime.
+    #[inline(never)]
+    pub(crate) fn preparation(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+    ) -> dispatch::Result<Preparation> {
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        if connection.binding().id() != ticket.connection()
+            || registry.running(id)? != connection.binding().activation()
+            || owner
+                .native
+                .driver_work(ticket)
+                .map_err(dispatch::owners::mlme_error)?
+                != mlme::Work::Prepare(ticket)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let original = owner
+            .native
+            .request(ticket.connection())
+            .ok_or(dispatch::Error::STALE)?;
+        let number = original.target.primary();
+        let link = original
+            .target
+            .link(number)
+            .ok_or(dispatch::Error::NO_LINK)?;
+        if owner
+            .management
+            .get(usize::from(number))
+            .is_none_or(Option::is_some)
+        {
+            return Err(dispatch::Error::BUSY);
+        }
+        let inventory = registry.resolve_link(
+            id,
+            if original.target.mld() {
+                LinkNumber::Mld(number)
+            } else {
+                LinkNumber::Legacy
+            },
+        )?;
+        let spec = registry.live_link(inventory)?;
+        if inventory.lifetime() != link.lifetime
+            || spec.address != link.local.bytes()
+            || spec.radio != owner.physical.epoch.device
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(Preparation {
+            inventory,
+            interface: owner.physical,
+            peer: original.peer_lifetime,
+            number,
+            link,
+            bss: connection.binding().bss(),
+            protocol: connection.primary().port_policy().ethertype,
+        })
+    }
+
+    /// Reserve the original RF authority and stage the corresponding
+    /// inventory change before any physical Prepare is attempted.
+    #[inline(never)]
+    pub(crate) fn reserve_client<B: AsRef<[wireless_mt7925::board_policy::PowerRange]>>(
+        &mut self,
+        registry: &mut Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        context: &super::mt7925_setup::Context,
+        board: &wireless_mt7925::board_policy::Board<B>,
+        evidence: rf::NetworkEvidence,
+        initial: &wireless_mt7925::control::InitialPeer,
+        now: u64,
+    ) -> dispatch::Result<(Arc<Proofs>, wireless_mt7925::regulatory::ClientPowerPlan)> {
+        let route = self.preparation(registry, id, ticket)?;
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        let spec = registry.live_link(route.inventory)?;
+        if owner.private_peer.is_none_or(|private| {
+            private.connection != ticket.connection()
+                || private.peer != route.peer
+                || private.origin != route.interface
+                || private.returned
+        }) || owner.client_rf.is_some()
+            || owner.prepared.is_some()
+            || spec.channel.is_some()
+            || spec.beacon_interval.is_some()
+            || evidence.bssid != route.link.peer.bytes()
+            || initial.address != evidence.bssid
+            || initial.channel.control != route.link.channel
+        {
+            return Err(dispatch::Error::BUSY);
+        }
+        let mut rf = self.rf.owner();
+        let (reservation, proofs, plan) = Proofs::reserve_client(
+            &mut rf,
+            context,
+            board,
+            route.interface,
+            evidence,
+            initial.channel,
+            initial.phy.modes(),
+            now,
+        )
+        .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        // Own the receipt before any later fallible registry operation.
+        owner.client_rf = Some(ClientRf {
+            connection: ticket.connection(),
+            link: route.inventory,
+            config: ChannelConfig {
+                channel: None,
+                beacon_interval: None,
+            },
+            reservation,
+            channel: ClientChannel::Private,
+            revoked: false,
+        });
+        let receipt = owner.client_rf.as_mut().ok_or(dispatch::Error::STALE)?;
+        let staged = (|| {
+            let grant = receipt
+                .reservation
+                .primary()
+                .map_err(|e| dispatch::Error::platform(e.to_errno()))?;
+            receipt.config = ChannelConfig {
+                channel: Some(station::channel_use(&grant)),
+                beacon_interval: Some(initial.interval),
+            };
+            let change = registry.begin_change(id.wiphy())?;
+            receipt.channel = ClientChannel::Staged(change);
+            registry.stage_change(change, receipt.link, receipt.config)?;
+            registry.prepare_change(change)?;
+            Ok(())
+        })();
+        if let Err(error) = staged {
+            // SAFETY: no physical operation was attempted. On a
+            // contradictory cleanup failure the receipt stays retained.
+            unsafe { receipt.release(registry, &mut rf, now) }?;
+            owner.client_rf = None;
+            return Err(error);
+        }
+        self.wake_deadline();
+        Ok((proofs, plan))
+    }
+
+    /// Serialize RF validation with the exact staged inventory transition.
+    #[inline(never)]
+    fn validate_client(
+        &mut self,
+        registry: &mut Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        proofs: &Proofs,
+        permit: wireless_mt7925::regulatory::Permit,
+        now: u64,
+        armed: bool,
+    ) -> dispatch::Result<(Preparation, ChangeTicket)> {
+        let route = self.preparation(registry, id, ticket)?;
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        let receipt = owner.client_rf.as_mut().ok_or(dispatch::Error::STALE)?;
+        let change = match receipt.channel {
+            ClientChannel::Staged(change) if !armed => change,
+            ClientChannel::Armed(change) if armed => change,
+            _ => return Err(dispatch::Error::STALE),
+        };
+        let mut rf = self.rf.owner();
+        let grant = receipt
+            .reservation
+            .primary()
+            .map_err(|e| dispatch::Error::platform(e.to_errno()))?;
+        if receipt.connection != ticket.connection()
+            || receipt.link != route.inventory
+            || registry.prepared_change(change, route.inventory)? != receipt.config
+            || rf.validate(grant.ticket, true, now).map_err(rf_error)? != &grant
+            || !proofs.contains(grant.ticket)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        proofs
+            .validate(&mut rf, now)
+            .map_err(|_| dispatch::Error::PERMISSION)?;
+        scheduled::qualify_client_grant(&grant, route.link.peer.bytes(), permit)
+            .map_err(|_| dispatch::Error::PERMISSION)?;
+        Ok((route, change))
+    }
+
+    /// Arm the original private receipt immediately before the first
+    /// firmware operation. Once armed, ordinary cancellation cannot
+    /// recycle its owners even when firmware never returns an ACK.
+    pub(crate) fn arm_client(
+        &mut self,
+        registry: &mut Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        proofs: &Proofs,
+        permit: wireless_mt7925::regulatory::Permit,
+        now: u64,
+    ) -> dispatch::Result<()> {
+        let (_, change) = self.validate_client(registry, id, ticket, proofs, permit, now, false)?;
+        self.station_mut(id)?
+            .client_rf
+            .as_mut()
+            .ok_or(dispatch::Error::STALE)?
+            .channel = ClientChannel::Armed(change);
+        Ok(())
+    }
+
+    /// Revalidate the armed channel and all RF grants after the real
+    /// firmware acknowledgement, then publish the inventory transition.
+    pub(crate) fn commit_client(
+        &mut self,
+        registry: &mut Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        proofs: &Proofs,
+        permit: wireless_mt7925::regulatory::Permit,
+        now: u64,
+    ) -> dispatch::Result<Preparation> {
+        let (route, change) =
+            self.validate_client(registry, id, ticket, proofs, permit, now, true)?;
+        let receipt = self
+            .station_mut(id)?
+            .client_rf
+            .as_mut()
+            .ok_or(dispatch::Error::STALE)?;
+        registry.commit_change(change)?;
+        receipt.channel = ClientChannel::Published;
+        Ok(route)
+    }
+
+    /// A physical Prepare failure may restore the staged receipt only
+    /// after the original registry returned the unpublished WCID.
+    #[inline(never)]
+    pub(crate) fn restore_private_client(
+        &mut self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+    ) -> dispatch::Result<()> {
+        let owner = self.station_mut(id)?;
+        let private = owner.private_peer.ok_or(dispatch::Error::STALE)?;
+        let receipt = owner.client_rf.as_mut().ok_or(dispatch::Error::STALE)?;
+        if private.connection != ticket.connection()
+            || private.returned
+            || receipt.connection != private.connection
+            || owner.prepared.is_some()
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let ClientChannel::Armed(change) = receipt.channel else {
+            return Err(dispatch::Error::STALE);
+        };
+        receipt.channel = ClientChannel::Staged(change);
+        Ok(())
+    }
+
+    /// Check the exact original peer is still private, including all
+    /// shared producers and the RF transaction's exposure boundary.
+    fn private_peer(
+        &self,
+        id: InterfaceId,
+        connection: mlme::ConnectionId,
+    ) -> dispatch::Result<PrivatePeer> {
+        let owner = Self::find(&self.stations, id.wire())?;
+        let private = owner.private_peer.ok_or(dispatch::Error::UNSUPPORTED)?;
+        if private.connection != connection
+            || private.origin != owner.physical
+            || owner.native.current() != Some(connection)
+            || owner
+                .connection
+                .as_ref()
+                .is_none_or(|owner| owner.binding().id() != connection)
+            || owner
+                .native
+                .request(connection)
+                .is_none_or(|request| request.peer_lifetime != private.peer)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        if self.faulted.is_some()
+            || self.statuses.owns_interface(id)
+            || owner.peer.is_some()
+            || owner.activation.is_some()
+            || owner.links.iter().any(Option::is_some)
+            || owner.management.iter().any(Option::is_some)
+            || owner.management_tx.occupied()
+            || owner.key_pending.is_some()
+            || owner.pmf_inflight.is_some()
+            || owner.mlme_inflight.is_some()
+            || owner.prepared.is_some()
+            || owner.terminal_connection.is_some()
+            || owner.client_rf.as_ref().is_some_and(|receipt| {
+                receipt.connection != connection
+                    || !matches!(
+                        receipt.channel,
+                        ClientChannel::Private | ClientChannel::Staged(_) | ClientChannel::Joined
+                    )
+            })
+        {
+            return Err(dispatch::Error::BUSY);
+        }
+        Ok(private)
+    }
+
+    /// Convert a private Prepare failure into the original MLME drain,
+    /// or take the exact newer drain already emitted by a concurrent
+    /// timeout or administrative close. No firmware operation is retried.
+    #[inline(never)]
+    pub(crate) fn fail_private_prepare(
+        &mut self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        now: u64,
+    ) -> dispatch::Result<mlme::Effect> {
+        self.private_peer(id, ticket.connection())?;
+        let owner = self.station_mut(id)?;
+        let effect = if owner.native.driver_work(ticket) == Ok(mlme::Work::Prepare(ticket)) {
+            owner
+                .connection
+                .as_mut()
+                .ok_or(dispatch::Error::STALE)?
+                .complete_driver(
+                    &mut owner.native,
+                    ticket,
+                    DriverCompletion::Prepared(false),
+                    now,
+                )?
+        } else {
+            // The newer effect is retained in the original owner, not
+            // reconstructed from a stale deadline or numeric peer ID.
+            Self::take_private_retirement(owner, ticket)?
+        };
+        owner.observe_effect(effect);
+        self.wake_deadline();
+        Ok(effect)
+    }
+
+    #[inline(never)]
+    fn take_private_retirement(
+        owner: &mut StationOwner,
+        ticket: mlme::Ticket,
+    ) -> dispatch::Result<mlme::Effect> {
+        fn current(owner: &StationOwner, ticket: mlme::Ticket, effect: &mlme::Effect) -> bool {
+            match &effect.work {
+                mlme::Work::Drain(current, _) | mlme::Work::Recover(current) => {
+                    current.connection() == ticket.connection()
+                        && owner.native.driver_work(*current) == Ok(effect.work)
+                }
+                _ => false,
+            }
+        }
+        if owner
+            .management_effect
+            .as_ref()
+            .is_some_and(|effect| current(owner, ticket, effect))
+        {
+            return owner.management_effect.take().ok_or(dispatch::Error::STALE);
+        }
+        owner
+            .admin_effect
+            .as_ref()
+            .filter(|effect| current(owner, ticket, effect))
+            .copied()
+            .ok_or(dispatch::Error::STALE)
+    }
+
+    /// Keep a live terminal drain in the original effect owner while its
+    /// preceding or terminal management packet joins. A later wake
+    /// recomputes the original ticket's current phase.
+    #[inline(never)]
+    pub(crate) fn begin_termination(
+        &mut self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        now: u64,
+    ) -> dispatch::Result<TerminationProgress> {
+        let owner = self.station_mut(id)?;
+        let work = owner
+            .native
+            .driver_work(ticket)
+            .map_err(dispatch::owners::mlme_error)?;
+        let mlme::Work::Drain(_, retirement) = work else {
+            return Err(dispatch::Error::BUSY);
+        };
+        if !retirement.transmit {
+            return Err(dispatch::Error::STALE);
+        }
+        let retained = mlme::Effect { notice: None, work };
+        if owner.admin_effect.is_some_and(|effect| effect != retained) {
+            return Err(dispatch::Error::BUSY);
+        }
+        let newly_retained = owner.admin_effect.is_none();
+        owner.admin_effect = Some(retained);
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        // Closing the shared scheduler is idempotent and preserves the
+        // physical management binding, key owner and RF proof set.
+        Self::close_station(owner, &mut self.radio, &mut self.rf.owner(), now, false)?;
+        let progress = if owner.management_tx.occupied() || owner.terminal_wait_capacity {
+            TerminationProgress::Pending
+        } else if owner.management_tx.terminal_result(ticket).is_some() {
+            TerminationProgress::Joined
+        } else {
+            // Arm the wait before releasing Core for the Port capacity
+            // check. A completion during submission clears this flag;
+            // it cannot be lost between a BUSY result and parking.
+            owner.terminal_wait_capacity = true;
+            TerminationProgress::Submit
+        };
+        if newly_retained {
+            self.wake_deadline();
+        }
+        Ok(progress)
+    }
+
+    /// Return the exact private peer for physical CPU-only retirement.
+    /// No missing receipt, armed transaction or active WCID is accepted.
+    #[inline(never)]
+    pub(crate) fn private_drain(
+        &self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+    ) -> dispatch::Result<PrivatePeer> {
+        let private = self.private_peer(id, ticket.connection())?;
+        let owner = Self::find(&self.stations, id.wire())?;
+        let retirement = owner
+            .native
+            .retirement(ticket)
+            .map_err(dispatch::owners::mlme_error)?;
+        if retirement.connected || retirement.transmit {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(private)
+    }
+
+    /// Complete only the exact private peer return under the original
+    /// Core. Deadline/admin effects for this same drain may have arrived
+    /// while the association owner was being retired.
+    #[inline(never)]
+    pub(crate) fn join_private_drain(
+        &mut self,
+        registry: &mut Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        private: PrivatePeer,
+        now: u64,
+    ) -> dispatch::Result<Retired<RequestBuffer>> {
+        let owner = self.station_mut(id)?;
+        if owner.private_peer != Some(private) {
+            return Err(dispatch::Error::STALE);
+        }
+        owner
+            .private_peer
+            .as_mut()
+            .ok_or(dispatch::Error::STALE)?
+            .returned = true;
+        self.private_drain(id, ticket)?;
+        let owner = self.station_mut(id)?;
+        if let Some(effect) = owner.management_effect {
+            if !matches!(effect.work, mlme::Work::Drain(current, _) | mlme::Work::Recover(current) if current == ticket)
+            {
+                return Err(dispatch::Error::BUSY);
+            }
+            owner.management_effect = None;
+        }
+        let admin = owner.admin_effect;
+        if admin.is_some_and(|effect| !matches!(effect.work, mlme::Work::Drain(current, _) | mlme::Work::Recover(current) if current == ticket)) {
+            return Err(dispatch::Error::BUSY);
+        }
+        // SAFETY: the caller returned the exact CPU-only peer, and
+        // private_drain proves that no physical/shared producer was armed.
+        let retired = unsafe { self.connection_drained(registry, id, ticket, now) }?;
+        let owner = self.station_mut(id)?;
+        owner.admin_effect = None;
+        Ok(retired)
+    }
+
+    /// Select the original private vs exposed ownership path, not an
+    /// error-based fallback from a failed private drain.
+    pub(crate) fn retirement_is_private(
+        &self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+    ) -> dispatch::Result<bool> {
+        let owner = Self::find(&self.stations, id.wire())?;
+        owner
+            .native
+            .retirement(ticket)
+            .map_err(dispatch::owners::mlme_error)?;
+        if owner
+            .connection
+            .as_ref()
+            .is_none_or(|connection| connection.binding().id() != ticket.connection())
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(owner.private_peer.is_some())
+    }
+
+    /// Retain the exact exposed drain and close upper admission. Arm
+    /// the wait before checking physical/terminal ownership so a racing
+    /// completion cannot be lost. Recover may not send another frame.
+    #[inline(never)]
+    pub(crate) fn begin_exposed_drain(
+        &mut self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        now: u64,
+    ) -> dispatch::Result<(PhysicalStation, NonZeroU64, bool)> {
+        let owner = self.station_mut(id)?;
+        let work = owner
+            .native
+            .driver_work(ticket)
+            .map_err(dispatch::owners::mlme_error)?;
+        let recovery = match work {
+            mlme::Work::Drain(_, retirement) => {
+                if retirement.transmit && owner.management_tx.terminal_result(ticket).is_none() {
+                    return Err(dispatch::Error::STALE);
+                }
+                false
+            }
+            mlme::Work::Recover(_) => true,
+            _ => return Err(dispatch::Error::STALE),
+        };
+        if owner.private_peer.is_some()
+            || owner.prepared.is_none()
+            || owner
+                .connection
+                .as_ref()
+                .is_none_or(|connection| connection.binding().id() != ticket.connection())
+            || owner
+                .client_rf
+                .as_ref()
+                .is_none_or(|rf| rf.connection != ticket.connection())
+            || owner.admin_effect.is_some_and(|effect| {
+                !matches!(effect.work,
+                mlme::Work::Drain(current, _) | mlme::Work::Recover(current) if current == ticket)
+            })
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let peer = owner
+            .native
+            .request(ticket.connection())
+            .ok_or(dispatch::Error::STALE)?
+            .peer_lifetime;
+        let origin = owner.physical;
+        owner.admin_effect = Some(mlme::Effect { notice: None, work });
+        owner.retirement_wait = true;
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        Self::close_station(owner, &mut self.radio, &mut self.rf.owner(), now, true)?;
+        Ok((origin, peer, recovery))
+    }
+
+    /// Once every original software queue, selection, published packet,
+    /// status and management command has joined, retire the shared TX
+    /// peer and its hardware key view. Native key material remains with
+    /// the original association, and no MLME Drained is emitted here.
+    #[inline(never)]
+    pub(crate) fn retire_shared_for_drain(
+        &mut self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        peer: NonZeroU64,
+    ) -> dispatch::Result<bool> {
+        let owner = Self::find(&self.stations, id.wire())?;
+        if owner
+            .native
+            .request(ticket.connection())
+            .is_none_or(|request| request.peer_lifetime != peer)
+            || owner.admin_effect.is_none_or(|effect| {
+                !matches!(effect.work,
+                mlme::Work::Drain(current, _) | mlme::Work::Recover(current) if current == ticket)
+            })
+            || owner.activation.is_some()
+            || owner.management.iter().any(Option::is_some)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        if self.faulted.is_some() {
+            return Err(dispatch::Error::PROTOCOL);
+        }
+        if owner.management_tx.occupied()
+            || owner.key_pending.is_some()
+            || owner.pmf_inflight.is_some()
+            || owner.mlme_inflight.is_some()
+            || self.statuses.owns_interface(id)
+        {
+            return Ok(false);
+        }
+        if let Some(tx) = owner.peer.as_ref() {
+            if tx.lifetime() != peer {
+                return Err(dispatch::Error::STALE);
+            }
+            match self.retire_peer(id) {
+                Ok(()) => {}
+                Err(dispatch::Error::BUSY) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+        let owner = Self::find(&self.stations, id.wire())?;
+        if owner.links.iter().any(Option::is_some) {
+            return Err(dispatch::Error::PROTOCOL);
+        }
+        Ok(true)
+    }
+
     /// Install the actual native management source before accepting its
     /// frames. Authentication does not require the data-plane peer or
     /// queues to exist yet. The physical caller holds its control gate.
@@ -639,6 +1593,129 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(())
     }
 
+    /// Resolve an exact pending physical transition to the original
+    /// current management link, before leaving Core for firmware I/O.
+    pub(crate) fn driver_binding(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        number: Option<u8>,
+    ) -> dispatch::Result<(mlme::Work, management_rx::Binding)> {
+        let owner = self.station_mut(id)?;
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        if connection.binding().id() != ticket.connection()
+            || registry.running(id)? != connection.binding().activation()
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let work = owner
+            .native
+            .driver_work(ticket)
+            .map_err(dispatch::owners::mlme_error)?;
+        let original = owner
+            .native
+            .request(ticket.connection())
+            .ok_or(dispatch::Error::STALE)?;
+        let number = number.unwrap_or_else(|| original.target.primary());
+        let inventory = registry.resolve_link(
+            id,
+            if original.target.mld() {
+                LinkNumber::Mld(number)
+            } else if number == 0 {
+                LinkNumber::Legacy
+            } else {
+                return Err(dispatch::Error::NO_LINK);
+            },
+        )?;
+        let binding = owner
+            .management
+            .get(usize::from(number))
+            .copied()
+            .flatten()
+            .ok_or(dispatch::Error::NO_LINK)?;
+        if binding.rx().connection != ticket.connection()
+            || binding.rx().lifetime != inventory.lifetime()
+            || management_rx::Binding::new(binding.source(), owner.physical, &owner.native)
+                .map_err(management_error)?
+                != binding
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok((work, binding))
+    }
+
+    /// Resolve the original draining primary link and negotiated security.
+    /// No ordinary data admission is needed for this terminal operation.
+    #[inline(never)]
+    pub(crate) fn termination_plan(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+    ) -> dispatch::Result<(management_rx::Binding, bool)> {
+        let (work, binding) = self.driver_binding(registry, id, ticket, None)?;
+        if !matches!(work, mlme::Work::Drain(_, retirement) if retirement.transmit) {
+            return Err(dispatch::Error::STALE);
+        }
+        let owner = self.station_mut(id)?;
+        let connection = owner.connection.as_ref().ok_or(dispatch::Error::STALE)?;
+        let pmf::Peer::Known { pmf, .. } = connection.management_peer(&owner.native)? else {
+            return Err(dispatch::Error::STALE);
+        };
+        Ok((binding, pmf))
+    }
+
+    /// The physical Port selected protection from the exact native
+    /// key table. Recheck the retained policy and reserve the same slot
+    /// and RF proof set used by other management transmissions.
+    #[inline(never)]
+    pub(crate) fn reserve_termination(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        selected: bool,
+        receipt: management_tx::Receipt,
+        frame: &mut Option<CpuPacket>,
+        storage: &mut Option<PacketStorage<Account>>,
+    ) -> dispatch::Result<Packet<Account>> {
+        if self.faulted.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        let (binding, pmf) = self.termination_plan(registry, id, ticket)?;
+        if pmf != selected || binding != receipt.binding() {
+            return Err(dispatch::Error::STALE);
+        }
+        let owner = self.station_mut(id)?;
+        owner.management_binding(registry, receipt)?;
+        let prepared = owner.prepared.as_ref().ok_or(dispatch::Error::STALE)?;
+        let descriptor = prepared.descriptor;
+        let proofs = prepared.proofs.clone();
+        let bytes = frame.as_ref().ok_or(dispatch::Error::INVALID)?.bytes();
+        if storage.is_none() {
+            return Err(dispatch::Error::INVALID);
+        }
+        let ies = match &owner.termination_ies {
+            Some((original, ies)) if *original == ticket => ies.as_slice(),
+            Some(_) => return Err(dispatch::Error::STALE),
+            None => &[],
+        };
+        owner
+            .management_tx
+            .reserve_termination(receipt, binding, &owner.native, bytes, ies)
+            .map_err(management_tx_error)?;
+        let (Some(frame), Some(storage)) = (frame.take(), storage.take()) else {
+            return Err(dispatch::Error::PROTOCOL);
+        };
+        Ok(scheduled::management_packet(
+            storage, receipt, frame, descriptor, proofs,
+        ))
+    }
+
     /// Reserve an original CPU-owned management frame for the native ring.
     /// The caller preallocates its storage outside Core and retains both
     /// owners if admission rejects before physical staging.
@@ -648,8 +1725,6 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         registry: &Registry<'_, impl ProfileSource>,
         id: InterfaceId,
         ticket: mlme::Ticket,
-        link: mac_tx::Link,
-        proofs: Arc<Proofs>,
         frame: &mut Option<CpuPacket>,
         storage: &mut Option<PacketStorage<Account>>,
     ) -> dispatch::Result<Packet<Account>> {
@@ -659,6 +1734,16 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
         if owner.management_effect.is_some() {
             return Err(dispatch::Error::BUSY);
+        }
+        if matches!(
+            owner.native.transmission(ticket),
+            Ok(mlme::Transmission::Association { .. })
+        ) {
+            owner
+                .connection
+                .as_ref()
+                .ok_or(dispatch::Error::STALE)?
+                .management_peer(&owner.native)?;
         }
         let original = owner
             .native
@@ -673,6 +1758,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         let receipt = management_tx::Receipt::new(binding, &owner.native, ticket)
             .map_err(management_tx_error)?;
         owner.management_binding(registry, receipt)?;
+        let prepared = owner.prepared.as_ref().ok_or(dispatch::Error::STALE)?;
+        let link = prepared.descriptor;
+        let proofs = prepared.proofs.clone();
         let bytes = frame.as_ref().ok_or(dispatch::Error::INVALID)?.bytes();
         if storage.is_none() {
             return Err(dispatch::Error::INVALID);
@@ -690,14 +1778,91 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         ))
     }
 
+    /// Reserve the original associated BA response on the same station
+    /// management slot and native packet path, using its current link
+    /// policy and RF proof set rather than a caller-supplied descriptor.
+    #[inline(never)]
+    pub(crate) fn reserve_ba(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        reply: &ba::ActionTx,
+        frame: &mut Option<CpuPacket>,
+        storage: &mut Option<PacketStorage<Account>>,
+    ) -> dispatch::Result<Packet<Account>> {
+        if management_tx::ActionClass::parse(reply.bytes()).map_err(management_tx_error)?
+            != management_tx::ActionClass::BlockAck
+        {
+            return Err(dispatch::Error::PROTOCOL);
+        }
+        self.reserve_associated_action(
+            registry,
+            reply.route,
+            reply.protected,
+            reply.bytes(),
+            frame,
+            storage,
+        )
+    }
+
+    /// Reserve the original associated action in the same station slot,
+    /// native packet storage, descriptor and RF proof set. The protocol
+    /// owner retains its own exact publication gate and terminal join.
+    #[inline(never)]
+    pub(crate) fn reserve_associated_action(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        route: NoticeRoute,
+        protected: bool,
+        body: &[u8],
+        frame: &mut Option<CpuPacket>,
+        storage: &mut Option<PacketStorage<Account>>,
+    ) -> dispatch::Result<Packet<Account>> {
+        if self.faulted.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        let (owner, _) = self.pmf_notice_owner(registry, route)?;
+        if owner.management_effect.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        let binding = route.binding;
+        let class = management_tx::ActionClass::parse(body).map_err(management_tx_error)?;
+        let key = owner.action_key(binding, class)?;
+        if key.is_some() != protected {
+            return Err(dispatch::Error::STALE);
+        }
+        let link = owner.link(binding.rx().id)?;
+        if link.native != binding.source().link()
+            || link.policy.station != link.native.station
+            || registry.resolve_link(owner.id, link.inventory.number())? != link.inventory
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let policy = link.policy.link;
+        let proofs = link.proofs.clone();
+        let bytes = frame.as_ref().ok_or(dispatch::Error::INVALID)?.bytes();
+        if storage.is_none() {
+            return Err(dispatch::Error::INVALID);
+        }
+        let receipt = owner
+            .management_tx
+            .reserve_action(binding, &owner.native, key, body, bytes)
+            .map_err(management_tx_error)?;
+        let (Some(frame), Some(storage)) = (frame.take(), storage.take()) else {
+            return Err(dispatch::Error::PROTOCOL);
+        };
+        Ok(scheduled::management_packet(
+            storage, receipt, frame, policy, proofs,
+        ))
+    }
+
     /// The same native TX ring is shared with the data pump, but management
-    /// publishes one isolated original account under Port -> Core. The
+    /// publishes one isolated original account under the ordered producer gates. The
     /// physical queue validates DMA, PID and native RF alongside this guard.
     #[inline(never)]
     pub(crate) fn publish_management<P: Frontend<Account = Account>>(
         &mut self,
         registry: &Registry<'_, impl ProfileSource>,
-        live: &Live<'_, P>,
+        producer: NativePublication<'_, P>,
         receipt: management_tx::Receipt,
         now: u64,
     ) -> core::result::Result<usize, tx::Error<Error>> {
@@ -706,13 +1871,13 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         }
         let owner = Self::find_mut(
             &mut self.stations,
-            receipt.ticket().connection().interface(),
+            receipt.binding().rx().connection.interface(),
         )
         .map_err(|error| tx::Error::Publication(Error::from_errno(error.linux())))?;
         let binding = owner
             .management_binding(registry, receipt)
             .map_err(|error| tx::Error::Publication(Error::from_errno(error.linux())))?;
-        live.publish_tx(&mut ManagementBatch {
+        producer.publish(&mut ManagementBatch {
             owner,
             binding,
             receipt,
@@ -723,11 +1888,58 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     }
 
     /// Locate the original retained effect without a separate interface list.
+    pub(crate) fn next_private_bss(&self) -> Option<InterfaceId> {
+        self.stations
+            .iter()
+            .flatten()
+            .find(|owner| owner.private_bss.is_some())
+            .map(|owner| owner.id)
+    }
+
+    /// New SME commands cannot overwrite outstanding native effects,
+    /// prior management transmissions or an administrative drain.
+    pub(crate) fn connection_command_ready(&mut self, id: InterfaceId) -> dispatch::Result<()> {
+        let owner = self.station_mut(id)?;
+        if owner.management_effect.is_some()
+            || owner.management_tx.occupied()
+            || owner.admin_effect.is_some()
+            || owner.mlme_inflight.is_some()
+            || owner.terminal_connection.is_some()
+        {
+            return Err(dispatch::Error::BUSY);
+        }
+        Ok(())
+    }
+
+    fn retained_effect_ready(owner: &StationOwner) -> bool {
+        let Some(effect) = owner.admin_effect else {
+            return false;
+        };
+        if owner.retirement_wait {
+            let ticket = match effect.work {
+                mlme::Work::Drain(ticket, _) | mlme::Work::Recover(ticket) => ticket,
+                _ => return false,
+            };
+            // A real completion wakes this wait. The original MLME
+            // deadline may independently advance it to Recover.
+            return owner.native.driver_work(ticket) != Ok(effect.work);
+        }
+        if let mlme::Work::Drain(ticket, retirement) = effect.work
+            && retirement.transmit
+            && (owner.management_tx.occupied() || owner.terminal_wait_capacity)
+        {
+            // Recover must remain runnable even if the original packet
+            // has not returned. Never start another TX after expiry.
+            return !matches!(owner.native.driver_work(ticket), Ok(mlme::Work::Drain(..)));
+        }
+        true
+    }
+
     pub(crate) fn next_management_effect(&self) -> Option<InterfaceId> {
         self.stations
             .iter()
             .flatten()
-            .find(|owner| owner.management_effect.is_some())
+            .find(|owner| owner.management_effect.is_some() || Self::retained_effect_ready(owner))
             .map(|owner| owner.id)
     }
 
@@ -737,9 +1949,38 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         &mut self,
         id: InterfaceId,
     ) -> dispatch::Result<Option<mlme::Effect>> {
-        let effect = self.station_mut(id)?.management_effect.take();
+        let owner = self.station_mut(id)?;
+        let effect = Self::take_station_effect(owner)?;
         self.wake_deadline();
         Ok(effect)
+    }
+
+    #[inline(never)]
+    fn take_station_effect(owner: &mut StationOwner) -> dispatch::Result<Option<mlme::Effect>> {
+        owner
+            .native
+            .take_effect(&mut owner.management_effect, owner.admin_effect.as_ref())
+            .map_err(dispatch::owners::mlme_error)
+    }
+
+    /// Record the actual BSS/association negotiation for the original
+    /// connection before any protected association exchange is sent.
+    pub(crate) fn qualify_management(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        connection: mlme::ConnectionId,
+        selected: ManagementProtection,
+    ) -> dispatch::Result<()> {
+        let owner = self.station_mut(id)?;
+        let original = owner
+            .connection
+            .as_mut()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        if registry.running(id)? != original.binding().activation() {
+            return Err(dispatch::Error::STALE);
+        }
+        original.qualify_management(&owner.native, connection, selected)
     }
 
     /// Revoke the original admission revision before native reprogramming.
@@ -761,21 +2002,28 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(())
     }
 
-    /// Route an admitted frame from the native association's delivery
-    /// gate. The original captured header, station/link revisions and
-    /// shared inventory must still agree. The returned effect belongs to
-    /// the actual frame owner and is executed after leaving Core.
+    /// Authenticate and transition the original shared station under
+    /// the original native delivery gate. Check the exact connection,
+    /// inventory and selected policy before the replay owner can commit.
+    /// The returned effect is executed only after both gates are released.
     #[inline(never)]
-    pub(crate) fn receive_management(
+    pub(crate) fn receive_management<'a>(
         &mut self,
         registry: &Registry<'_, impl ProfileSource>,
         capture: management_rx::Capture,
-        frame: &wireless_mac80211::pmf::Admitted<'_>,
+        admit: impl FnOnce(
+            wireless_mac80211::pmf::Peer,
+            wireless_ieee80211::channel::Channel,
+        ) -> core::result::Result<
+            wireless_mac80211::pmf::Admitted<'a>,
+            management_rx::Error,
+        >,
         scratch: &mut mlme::topology::Scratch<'_>,
+        seen_ms: u64,
         now: u64,
-    ) -> dispatch::Result<mlme::Effect> {
+    ) -> core::result::Result<AcceptedManagement, Rejection> {
         if self.faulted.is_some() {
-            return Err(dispatch::Error::BUSY);
+            return Err(dispatch::Error::BUSY.into());
         }
         let source = capture.source();
         let mut owners = self
@@ -785,14 +2033,14 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .filter(|owner| owner.physical == source.interface());
         let owner = owners.next().ok_or(dispatch::Error::STALE)?;
         if owners.next().is_some() {
-            return Err(dispatch::Error::PROTOCOL);
+            return Err(dispatch::Error::PROTOCOL.into());
         }
         let connection = owner
             .connection
             .as_ref()
             .ok_or(dispatch::Error::NOT_CONNECTED)?;
         if registry.running(owner.id)? != connection.binding().activation() {
-            return Err(dispatch::Error::STALE);
+            return Err(dispatch::Error::STALE.into());
         }
         let binding = owner
             .management
@@ -811,13 +2059,620 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             LinkNumber::Legacy
         };
         if registry.resolve_link(owner.id, number)?.lifetime() != rx.lifetime {
+            return Err(dispatch::Error::STALE.into());
+        }
+        if binding.source() != source
+            || management_rx::Binding::new(source, owner.physical, &owner.native)
+                .map_err(management_error)?
+                != binding
+        {
+            return Err(dispatch::Error::STALE.into());
+        }
+        let link = original.target.link(rx.id).ok_or(dispatch::Error::STALE)?;
+        if capture.channel() != link.channel {
+            return Err(dispatch::Error::STALE.into());
+        }
+        let policy = if capture.authentication() {
+            connection.authentication_peer(&owner.native)?
+        } else {
+            connection.management_peer(&owner.native)?
+        };
+        let frame = admit(policy, link.channel).map_err(|error| Rejection::Admission {
+            route: NoticeRoute {
+                interface: owner.id,
+                binding,
+            },
+            error,
+        })?;
+        let effect = binding
+            .receive(capture, &mut owner.native, &frame, scratch, now)
+            .map_err(management_error)?;
+        owner.observe_effect(effect);
+        // Only a beacon admitted against the actual installed association
+        // may renew its exact original RF set. A changed or expired AP
+        // authorization closes all producers without a terminal RF packet.
+        let renewed = if frame.header.control.subtype() == 8 && owner.native.connected() {
+            Self::renew_client_beacon(
+                owner,
+                &mut self.radio,
+                &mut self.rf.owner(),
+                &frame,
+                capture.channel(),
+                seen_ms,
+                now,
+            )
+        } else {
+            Ok(())
+        };
+        let accepted = AcceptedManagement {
+            route: NoticeRoute {
+                interface: owner.id,
+                binding,
+            },
+            effect,
+            header: frame.header,
+            header_len: frame.wire_header.len(),
+            body_len: frame.body.len(),
+            proof: frame.proof,
+        };
+        self.wake_deadline();
+        renewed?;
+        Ok(accepted)
+    }
+
+    #[inline(never)]
+    fn renew_client_beacon(
+        owner: &mut StationOwner,
+        radio: &mut Radio<CpuPacket>,
+        rf: &mut rf::Owner<'_, R>,
+        frame: &wireless_mac80211::pmf::Admitted<'_>,
+        primary: wireless_ieee80211::channel::Channel,
+        seen_ms: u64,
+        now: u64,
+    ) -> dispatch::Result<()> {
+        let receipt = owner.client_rf.as_mut().ok_or(dispatch::Error::STALE)?;
+        if receipt.revoked
+            || !matches!(receipt.channel, ClientChannel::Published)
+            || owner.native.current() != Some(receipt.connection)
+        {
             return Err(dispatch::Error::STALE);
         }
-        let effect = binding
-            .receive(capture, &mut owner.native, frame, scratch, now)
-            .map_err(management_error);
-        self.wake_deadline();
-        effect
+        let id = receipt.connection;
+        if receipt
+            .reservation
+            .renew_beacon(rf, frame, primary, seen_ms, now)
+            .is_err()
+        {
+            Self::retire_client_rf(owner, radio, rf, id, now)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve a checked station key request to its exact original
+    /// active physical link, without resolving a WCID later by address.
+    fn key_route(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        target: Target,
+        scope: keys::Scope,
+        index: u8,
+    ) -> dispatch::Result<KeyRoute> {
+        let owner = self.station_mut(target.id())?;
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        let activation = connection.binding().activation();
+        if target.activation != Some(activation)
+            || registry.running(owner.id)? != activation
+            || owner.native.current() != Some(connection.binding().id())
+            || connection.primary().namespace() != owner.net.id()
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let original = owner
+            .native
+            .request(connection.binding().id())
+            .ok_or(dispatch::Error::STALE)?;
+        let (number, inventory) = match scope {
+            keys::Scope::Pairwise(peer) if index < 4 && peer == original.target.peer().bytes() => {
+                let number = original.target.primary();
+                let link = if original.target.mld() {
+                    LinkNumber::Mld(number)
+                } else {
+                    LinkNumber::Legacy
+                };
+                (number, registry.resolve_link(owner.id, link)?)
+            }
+            keys::Scope::Group {
+                link: LinkTarget::Legacy,
+                peer: None,
+            } if !original.target.mld() => {
+                (0, registry.resolve_link(owner.id, LinkNumber::Legacy)?)
+            }
+            keys::Scope::Group {
+                link: LinkTarget::Mld(id),
+                peer: None,
+            } if original.target.mld() && id.interface() == owner.id => {
+                let LinkNumber::Mld(number) = id.number() else {
+                    return Err(dispatch::Error::INVALID);
+                };
+                if registry.resolve_link(owner.id, LinkNumber::Mld(number))? != id {
+                    return Err(dispatch::Error::STALE);
+                }
+                (number, id)
+            }
+            _ => return Err(dispatch::Error::INVALID),
+        };
+        let binding = owner
+            .management
+            .get(usize::from(number))
+            .copied()
+            .flatten()
+            .ok_or(dispatch::Error::NO_LINK)?;
+        if binding.rx().connection != connection.binding().id()
+            || binding.rx().lifetime != inventory.lifetime()
+            || management_rx::Binding::new(binding.source(), owner.physical, &owner.native)
+                .map_err(management_error)?
+                != binding
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let pmf::Peer::Known {
+            associated: true,
+            pmf,
+            ..
+        } = connection.management_peer(&owner.native)?
+        else {
+            return Err(dispatch::Error::PERMISSION);
+        };
+        if index >= 4 && !pmf {
+            return Err(dispatch::Error::PERMISSION);
+        }
+        Ok(KeyRoute {
+            interface: owner.id,
+            activation,
+            scope,
+            binding,
+            index,
+        })
+    }
+
+    /// Keep a single ordered key command on the original station until
+    /// the transport completion joins, including a failed Port entry.
+    pub(crate) fn reserve_key(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        key: keys::Key<'_>,
+    ) -> dispatch::Result<KeyRoute> {
+        if key.index > 7 || matches!(key.scope, keys::Scope::Group { peer: Some(_), .. }) {
+            return Err(dispatch::Error::UNSUPPORTED);
+        }
+        let route = self.key_route(registry, key.target, key.scope, key.index)?;
+        let owner = self.station_mut(route.interface)?;
+        if owner.key_pending.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        owner.key_pending = Some(route);
+        Ok(route)
+    }
+
+    /// Recheck the accepted route while the native association gate and
+    /// Core are both held. A closed/replaced connection cannot get a key.
+    pub(crate) fn check_key(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        route: KeyRoute,
+    ) -> dispatch::Result<()> {
+        let owner = self.station_mut(route.interface)?;
+        if owner.key_pending != Some(route) {
+            return Err(dispatch::Error::STALE);
+        }
+        let view = registry.terminal_interface(owner.net.id(), owner.id)?;
+        let target = Target {
+            interface: view,
+            activation: Some(route.activation),
+        };
+        if self.key_route(registry, target, route.scope, route.index)? != route {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(())
+    }
+
+    /// Snapshot the original physical key targets, from the same
+    /// admitted link inventory used by the TX producer.
+    pub(crate) fn data_key_bindings(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        route: KeyRoute,
+        bindings: &mut KVVec<wireless_mt7925::key::Binding>,
+    ) -> dispatch::Result<()> {
+        self.check_key(registry, route)?;
+        let owner = self.station_mut(route.interface)?;
+        let peer = owner.peer()?.lifetime();
+        let original = route.binding.source().link();
+        if peer != original.peer {
+            return Err(dispatch::Error::STALE);
+        }
+        bindings.clear();
+        for link in owner.links.iter().flatten() {
+            if matches!(route.scope, keys::Scope::Group { .. }) && link.native != original {
+                continue;
+            }
+            if link.native.peer != peer
+                || link.native.station != link.policy.station
+                || link.inventory.lifetime() != link.native.lifetime
+            {
+                return Err(dispatch::Error::STALE);
+            }
+            let binding = owner
+                .management
+                .get(usize::from(link.native.id))
+                .copied()
+                .flatten()
+                .ok_or(dispatch::Error::STALE)?;
+            if binding.source().link() != link.native
+                || binding.rx().connection != route.binding.rx().connection
+            {
+                return Err(dispatch::Error::STALE);
+            }
+            bindings
+                .push(
+                    wireless_mt7925::key::Binding {
+                        station: link.native.station,
+                        address: link.native.addresses.peer,
+                        bssid: link.native.addresses.bssid,
+                        own_mac: link.policy.link.own_mac,
+                    },
+                    GFP_KERNEL,
+                )
+                .map_err(|_| dispatch::Error::NO_MEMORY)?;
+        }
+        if !bindings
+            .iter()
+            .any(|binding| binding.station == original.station)
+        {
+            return Err(dispatch::Error::NO_LINK);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_key(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        route: KeyRoute,
+    ) -> dispatch::Result<wireless_cfg80211::inventory::InterfaceView> {
+        let owner = self.station_mut(route.interface)?;
+        if owner.key_pending != Some(route) {
+            return Err(dispatch::Error::STALE);
+        }
+        owner.key_pending = None;
+        let view = registry.terminal_interface(owner.net.id(), owner.id)?;
+        self.wake_terminal_capacity();
+        Ok(view)
+    }
+
+    fn pmf_notice_owner(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        route: NoticeRoute,
+    ) -> dispatch::Result<(&mut StationOwner, replies::Mlme)> {
+        let owner = self.station_mut(route.interface)?;
+        let rx = route.binding.rx();
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        if connection.binding().id() != rx.connection
+            || owner.native.current() != Some(rx.connection)
+            || registry.running(owner.id)? != connection.binding().activation()
+            || owner.management.get(usize::from(rx.id)).copied().flatten() != Some(route.binding)
+            || connection.primary().namespace() != owner.net.id()
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let view = registry.terminal_interface(owner.net.id(), owner.id)?;
+        let mlme = replies::Mlme {
+            wiphy: owner.id.wiphy(),
+            ifindex: view.spec.ifindex.ok_or(dispatch::Error::STALE)?,
+            namespace: owner.net.id(),
+        };
+        Ok((owner, mlme))
+    }
+
+    /// Reserve live MLME delivery against the original connection,
+    /// not a socket number, BSSID lookup or replacement endpoint.
+    pub(crate) fn mlme_notice_owner(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        receipt: MlmeNotice,
+    ) -> dispatch::Result<(&mut StationOwner, replies::Mlme)> {
+        let owner = self.station_mut(receipt.interface)?;
+        if let Some(notice) = receipt.terminal() {
+            let terminal = owner
+                .terminal_connection
+                .as_ref()
+                .ok_or(dispatch::Error::STALE)?;
+            let released = terminal.released.as_ref().ok_or(dispatch::Error::STALE)?;
+            if terminal.notice.connection() != receipt.connection()
+                || released.effect.notice != Some(notice)
+                || released.primary.target().id() != owner.id
+                || released.primary.namespace() != owner.net.id()
+                || terminal.retired.is_some()
+            {
+                return Err(dispatch::Error::STALE);
+            }
+            let view = registry.terminal_interface(owner.net.id(), owner.id)?;
+            let mlme = replies::Mlme {
+                wiphy: owner.id.wiphy(),
+                ifindex: view.spec.ifindex.ok_or(dispatch::Error::STALE)?,
+                namespace: owner.net.id(),
+            };
+            return Ok((owner, mlme));
+        }
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        if connection.binding().id() != receipt.connection()
+            || owner.native.current() != Some(receipt.connection())
+            || registry.running(owner.id)? != connection.binding().activation()
+            || connection.primary().namespace() != owner.net.id()
+            || !receipt.current(&owner.native)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        if matches!(
+            receipt.kind,
+            super::mt7925_runtime_control::notices::Kind::Live(
+                mlme::Notice::Associated(..) | mlme::Notice::Roamed(..) | mlme::Notice::Port(..)
+            )
+        ) && owner.activation.is_none()
+        {
+            return Err(dispatch::Error::NOT_CONNECTED);
+        }
+        let view = registry.terminal_interface(owner.net.id(), owner.id)?;
+        let mlme = replies::Mlme {
+            wiphy: owner.id.wiphy(),
+            ifindex: view.spec.ifindex.ok_or(dispatch::Error::STALE)?,
+            namespace: owner.net.id(),
+        };
+        Ok((owner, mlme))
+    }
+
+    pub(crate) fn reserve_mlme_notice(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        receipt: MlmeNotice,
+        net: &Net,
+        routed: Option<&super::mt7925_runtime_control::ingress::Routed>,
+        output: replies::Encoding<'_>,
+    ) -> dispatch::Result<replies::Event> {
+        let (owner, mlme) = self.mlme_notice_owner(registry, receipt)?;
+        if owner.net.id() != net.id() || owner.mlme_inflight.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        if let Some(notice) = receipt.terminal() {
+            if routed.is_some() {
+                return Err(dispatch::Error::STALE);
+            }
+            let terminal = owner
+                .terminal_connection
+                .as_ref()
+                .ok_or(dispatch::Error::STALE)?;
+            let event = terminal.notice.encode(notice, mlme, output)?;
+            owner.mlme_inflight = Some(receipt);
+            return Ok(event);
+        }
+        if let Some(frame) = routed {
+            let route = frame.route();
+            let rx = route.binding.rx();
+            if route.interface != receipt.interface
+                || rx.connection != receipt.connection()
+                || owner.management.get(usize::from(rx.id)).copied().flatten()
+                    != Some(route.binding)
+            {
+                return Err(dispatch::Error::STALE);
+            }
+        }
+        let event = receipt.encode(
+            mlme,
+            &owner.native,
+            routed,
+            owner.association_ies.as_deref(),
+            output,
+        )?;
+        owner.mlme_inflight = Some(receipt);
+        Ok(event)
+    }
+
+    /// Join the same transport attempt even when the wiphy is closing.
+    pub(crate) fn finish_mlme_notice(
+        &mut self,
+        receipt: MlmeNotice,
+    ) -> dispatch::Result<Option<KBox<TerminalConnection>>> {
+        let owner = self.station_mut(receipt.interface)?;
+        if owner.mlme_inflight != Some(receipt) {
+            return Err(dispatch::Error::STALE);
+        }
+        let retired = if let Some(notice) = receipt.terminal() {
+            let terminal = owner
+                .terminal_connection
+                .as_ref()
+                .ok_or(dispatch::Error::STALE)?;
+            if terminal
+                .released
+                .as_ref()
+                .is_none_or(|released| released.effect.notice != Some(notice))
+                || terminal.retired.is_some()
+            {
+                return Err(dispatch::Error::STALE);
+            }
+            owner.terminal_connection.take()
+        } else {
+            None
+        };
+        owner.mlme_inflight = None;
+        self.wake_terminal_capacity();
+        Ok(retired)
+    }
+
+    /// Resolve a timer event by the original peer lifetime, selecting a
+    /// still-admitted management link, preferring the association link.
+    pub(crate) fn ba_route(&self, peer: NonZeroU64) -> dispatch::Result<NoticeRoute> {
+        let owner = self
+            .stations
+            .iter()
+            .flatten()
+            .find(|owner| {
+                owner
+                    .peer
+                    .as_ref()
+                    .is_some_and(|original| original.lifetime() == peer)
+            })
+            .ok_or(dispatch::Error::STALE)?;
+        let request = owner.original()?;
+        let valid = |binding: management_rx::Binding| {
+            binding.source().link().peer == peer
+                && owner.native.admission(binding.rx()) != Admission::Closed
+        };
+        let binding = owner
+            .management
+            .get(usize::from(request.target.primary()))
+            .copied()
+            .flatten()
+            .filter(|binding| valid(*binding))
+            .or_else(|| {
+                owner
+                    .management
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .find(|binding| valid(*binding))
+            })
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        Ok(NoticeRoute {
+            interface: owner.id,
+            binding,
+        })
+    }
+
+    /// Actual associated link inventory for a station BA operation.
+    /// The caller holds Port and the native delivery gate. No inferred
+    /// MAC selector or duplicate station owner is introduced.
+    pub(crate) fn ba_target(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        route: NoticeRoute,
+        links: &mut KVVec<wireless_mt7925::control::BaLink>,
+    ) -> dispatch::Result<(NonZeroU64, bool, wireless_mac80211::rx_ba::Capabilities)> {
+        let (owner, _) = self.pmf_notice_owner(registry, route)?;
+        let rx = route.binding.rx();
+        if owner.native.admission(rx) == Admission::Closed {
+            return Err(dispatch::Error::NOT_CONNECTED);
+        }
+        let peer = owner.peer()?.lifetime();
+        if peer != route.binding.source().link().peer {
+            return Err(dispatch::Error::STALE);
+        }
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        let pmf::Peer::Known {
+            associated: true,
+            pmf,
+            ..
+        } = connection.management_peer(&owner.native)?
+        else {
+            return Err(dispatch::Error::NOT_CONNECTED);
+        };
+        links.clear();
+        for link in owner.links.iter().flatten() {
+            if link.native.peer != peer
+                || link.native.station != link.policy.station
+                || link.inventory.lifetime() != link.native.lifetime
+            {
+                return Err(dispatch::Error::STALE);
+            }
+            let binding = owner
+                .management
+                .get(usize::from(link.native.id))
+                .copied()
+                .flatten()
+                .ok_or(dispatch::Error::STALE)?;
+            if binding.source().link() != link.native || binding.rx().connection != rx.connection {
+                return Err(dispatch::Error::STALE);
+            }
+            links
+                .push(
+                    wireless_mt7925::control::BaLink {
+                        station: link.native.station,
+                        own_mac: link.policy.link.own_mac,
+                    },
+                    GFP_KERNEL,
+                )
+                .map_err(|_| dispatch::Error::NO_MEMORY)?;
+        }
+        if links.is_empty()
+            || !links
+                .iter()
+                .any(|link| link.station == route.binding.source().link().station)
+        {
+            return Err(dispatch::Error::NO_LINK);
+        }
+        let caps = owner
+            .prepared
+            .as_ref()
+            .ok_or(dispatch::Error::STALE)?
+            .phy
+            .receive_ba(true);
+        Ok((peer, pmf, caps))
+    }
+
+    pub(crate) fn pmf_notice_net(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        route: NoticeRoute,
+    ) -> dispatch::Result<Net> {
+        Ok(self.pmf_notice_owner(registry, route)?.0.net.clone())
+    }
+
+    /// Reserve the original interface's event and apply its rate gate
+    /// exactly once, under Core. The endpoint stays owned until finish.
+    pub(crate) fn prepare_pmf_notice(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        route: NoticeRoute,
+        net: &Net,
+        notice: pmf::Notice<'_>,
+        now: u64,
+        output: replies::Encoding<'_>,
+    ) -> dispatch::Result<Option<replies::Event>> {
+        let (owner, mlme) = self.pmf_notice_owner(registry, route)?;
+        if owner.net.id() != net.id() {
+            return Err(dispatch::Error::STALE);
+        }
+        if owner.pmf_inflight.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        let event = mlme.unprotected(&mut owner.pmf_notices, notice, now, output)?;
+        if event.is_some() {
+            owner.pmf_inflight = Some(route);
+        }
+        Ok(event)
+    }
+
+    /// Terminal join must work after the interface closes its live
+    /// management binding; compare the retained event, not live policy.
+    pub(crate) fn finish_pmf_notice(&mut self, route: NoticeRoute) -> dispatch::Result<()> {
+        let owner = self.station_mut(route.interface)?;
+        if owner.pmf_inflight != Some(route) {
+            return Err(dispatch::Error::STALE);
+        }
+        owner.pmf_inflight = None;
+        self.wake_terminal_capacity();
+        Ok(())
     }
 
     /// Join the original connection only after shared packet, status,
@@ -829,6 +2684,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     /// callback may use its BSS or secure request allocations.
     pub(crate) unsafe fn connection_drained(
         &mut self,
+        registry: &mut Registry<'_, impl ProfileSource>,
         id: InterfaceId,
         ticket: mlme::Ticket,
         now: u64,
@@ -841,11 +2697,46 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || owner.links.iter().any(Option::is_some)
             || owner.management.iter().any(Option::is_some)
             || owner.management_tx.occupied()
+            || owner.key_pending.is_some()
+            || owner.pmf_inflight.is_some()
+            || owner.mlme_inflight.is_some()
             || owner.management_effect.is_some()
         {
             return Err(dispatch::Error::BUSY);
         }
+        if owner
+            .connection
+            .as_ref()
+            .is_none_or(|connection| connection.binding().id() != ticket.connection())
+            || !matches!(
+                owner
+                    .native
+                    .driver_work(ticket)
+                    .map_err(dispatch::owners::mlme_error)?,
+                mlme::Work::Drain(..) | mlme::Work::Recover(..)
+            )
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        if let Some(receipt) = owner.client_rf.as_mut() {
+            if receipt.connection != ticket.connection() {
+                return Err(dispatch::Error::STALE);
+            }
+            // SAFETY: this method requires the original physical fence.
+            unsafe { receipt.release(registry, &mut self.rf.owner(), now) }?;
+            owner.client_rf = None;
+        }
         let result = Connection::drained(&mut owner.connection, &mut owner.native, ticket, now);
+        if let Ok(retired) = &result {
+            owner.private_peer = None;
+            owner.retirement_wait = false;
+            owner.selected_channel = None;
+            owner.prepared = None;
+            owner.association_offer = None;
+            owner.association_ies = None;
+            owner.termination_ies = None;
+            owner.observe_effect(retired.effect);
+        }
         self.wake_deadline();
         result
     }
@@ -893,6 +2784,102 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(())
     }
 
+    /// Join the acknowledged client association to the sole shared peer
+    /// and queue owner while the host endpoint is still private. Every
+    /// field comes from the original management binding, RF reservation
+    /// and negotiated firmware records. Partial allocation retains the
+    /// exact peer/link receipts for terminal retirement or retry.
+    #[inline(never)]
+    pub(crate) fn install_client_queues(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        source: management_rx::Source,
+        now: u64,
+    ) -> dispatch::Result<()> {
+        let (config, grant, register, attach) = {
+            let (work, binding) =
+                self.driver_binding(registry, id, ticket, Some(source.link().id))?;
+            let mlme::Work::InstallAssociation(_, association) = work else {
+                return Err(dispatch::Error::STALE);
+            };
+            let owner = self.station_mut(id)?;
+            let link = source.link();
+            let receipt = owner.client_rf.as_ref().ok_or(dispatch::Error::STALE)?;
+            let prepared = owner.prepared.as_ref().ok_or(dispatch::Error::STALE)?;
+            if binding.source() != source
+                || source.interface() != owner.physical
+                || owner.activation.is_some()
+                || association.links != 1
+                || association.dormant != 0
+                || link.id != 0
+                || receipt.connection != ticket.connection()
+                || !matches!(receipt.channel, ClientChannel::Published)
+                || receipt.link.number() != LinkNumber::Legacy
+                || receipt.link.lifetime() != link.lifetime
+                || registry.live_link(receipt.link)?.channel != receipt.config.channel
+            {
+                return Err(dispatch::Error::STALE);
+            }
+            let grant = receipt
+                .reservation
+                .primary()
+                .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+            if !prepared.proofs.contains(grant.ticket) {
+                return Err(dispatch::Error::STALE);
+            }
+            let config = LinkConfig {
+                inventory: receipt.link,
+                native: link,
+                policy: Policy {
+                    station: link.station,
+                    link: prepared.descriptor,
+                    flags: mac_tx::Flags::NONE,
+                },
+                proofs: prepared.proofs.clone(),
+                qos: prepared.phy.qos(),
+                wmm: prepared.edca.scheduler(),
+            };
+            if owner.peer.as_ref().is_some_and(|peer| {
+                peer.connection() != ticket.connection() || peer.lifetime() != link.peer
+            }) {
+                return Err(dispatch::Error::STALE);
+            }
+            let existing = owner.links.first().and_then(Option::as_ref);
+            if let Some(existing) = existing {
+                if existing.inventory != config.inventory
+                    || existing.native != config.native
+                    || existing.policy.station != config.policy.station
+                    || existing.policy.link != config.policy.link
+                    || existing.policy.flags != config.policy.flags
+                    || !core::ptr::eq(&*existing.proofs, &*config.proofs)
+                    || existing.queues.qos() != config.qos
+                    || existing.wmm != config.wmm
+                {
+                    return Err(dispatch::Error::STALE);
+                }
+            }
+            (
+                config,
+                grant.ticket,
+                owner.peer.is_none(),
+                existing.is_none(),
+            )
+        };
+        config
+            .proofs
+            .validate(&mut self.rf.owner(), now)
+            .map_err(|_| dispatch::Error::PERMISSION)?;
+        if register {
+            self.register_peer(registry, id)?;
+        }
+        if attach {
+            self.attach_link(id, config)?;
+        }
+        self.qualify_link(registry, id, 0, grant, now)
+    }
+
     fn check_link(owner: &StationOwner, config: &LinkConfig) -> dispatch::Result<u8> {
         let original = owner.original()?;
         let number = match config.inventory.number() {
@@ -919,6 +2906,208 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return Err(dispatch::Error::STALE);
         }
         Ok(number)
+    }
+
+    /// Revalidate the exact shared installation/authorization work and
+    /// return the original native links whose data policy must be joined.
+    /// No data transition can acknowledge unqualified scheduler queues.
+    #[inline(never)]
+    pub(crate) fn data_transition(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        updates: &mut KVVec<(rx_admission::Link, rx_admission::Policy)>,
+        now: u64,
+    ) -> dispatch::Result<DriverCompletion> {
+        use wireless_mac80211::rx_data::{Cleartext, Role};
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        let activation = connection.binding().activation();
+        let peer = owner.peer()?;
+        if connection.binding().id() != ticket.connection()
+            || peer.connection() != ticket.connection()
+            || registry.running(id)? != activation
+            || owner.key_pending.is_some()
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let work = owner
+            .native
+            .driver_work(ticket)
+            .map_err(dispatch::owners::mlme_error)?;
+        let (completion, admission, required) = match work {
+            mlme::Work::InstallAssociation(_, association) => (
+                DriverCompletion::Installed(true),
+                Admission::ControlPort,
+                Some(association),
+            ),
+            mlme::Work::SetPort(..) => (
+                DriverCompletion::Port(true),
+                owner
+                    .native
+                    .pending_port_admission(ticket)
+                    .map_err(dispatch::owners::mlme_error)?,
+                None,
+            ),
+            _ => return Err(dispatch::Error::STALE),
+        };
+        // Association install is private until the exact native RX
+        // policy and shared Installed completion join. The endpoint
+        // activation transaction (#361) requires that Connected state;
+        // requiring it here would create a circular prerequisite.
+        // Subsequent controlled-port transitions require the already
+        // committed activation. Both TX resolve and RX delivery reject
+        // absent activation, including the interval before host commit.
+        if owner.activation.is_some() != required.is_none() {
+            return Err(dispatch::Error::STALE);
+        }
+        let original = owner.original()?;
+        let mut mask = 0u16;
+        let port = peer.policy();
+        updates.clear();
+        for link in owner.links.iter().flatten() {
+            let number = link.number();
+            let bit = 1u16
+                .checked_shl(u32::from(number))
+                .ok_or(dispatch::Error::NO_LINK)?;
+            let management = owner.data_link(registry, ticket, link)?;
+            let source = management.rx();
+            if required.is_none() && owner.native.admission(source) == Admission::Closed {
+                continue;
+            }
+            if mask & bit != 0 || link.native != management.source().link() {
+                return Err(dispatch::Error::STALE);
+            }
+            let route = link
+                .queues
+                .select(true, PriorityInput::Default, link.wmm, None)
+                .map_err(station::mac_error)?;
+            let binding = link.binding.ok_or(dispatch::Error::STALE)?;
+            // Revocation must remain possible when RF has already expired.
+            if admission == Admission::Data || required.is_some() {
+                link.proofs
+                    .validate(&mut self.rf.owner(), now)
+                    .map_err(|_| dispatch::Error::PERMISSION)?;
+                binding.validate(registry, &mut self.rf.owner(), &owner.native, route, now)?;
+            }
+            let selected = if required.is_some_and(|association| association.dormant & bit != 0) {
+                Admission::Closed
+            } else {
+                admission
+            };
+            updates
+                .push(
+                    (
+                        link.native,
+                        rx_admission::Policy {
+                            role: Role::Station,
+                            four_address: false,
+                            direct_link_peer: false,
+                            admission: selected,
+                            protocol: port.ethertype,
+                            cleartext: if port.protected_data {
+                                Cleartext::ControlPortOnly
+                            } else {
+                                Cleartext::Allowed
+                            },
+                            offload: rx_admission::Offload {
+                                translation: true,
+                                tkip: rx_admission::TkipMic::Unverified,
+                            },
+                        },
+                    ),
+                    GFP_KERNEL,
+                )
+                .map_err(|_| dispatch::Error::NO_MEMORY)?;
+            mask |= bit;
+        }
+        if mask == 0
+            || required.is_some_and(|required| mask != required.links)
+            || (required.is_some() && mask & (1 << original.target.primary()) == 0)
+        {
+            return Err(dispatch::Error::NO_LINK);
+        }
+        Ok(completion)
+    }
+
+    /// Reserve the exact association, not just its peer address.
+    pub(crate) fn port_request(
+        &self,
+        registry: &Registry<'_, impl ProfileSource>,
+        target: Target,
+        peer: dispatch::operations::Peer<'_>,
+    ) -> dispatch::Result<PortRequest> {
+        if target.interface.spec.role != wireless_cfg80211::inventory::capability::Role::Station {
+            return Err(dispatch::Error::UNSUPPORTED);
+        }
+        let (address, open) = peer.authorization()?;
+        let owner = Self::find(&self.stations, target.id().wire())?;
+        if target.activation != Some(registry.running(target.id())?)
+            || owner.original()?.target.peer().bytes() != address
+            || !owner.native.connected()
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(PortRequest {
+            connection: owner.peer()?.connection(),
+            open,
+        })
+    }
+
+    /// The actual original peer and its current keys decide whether a
+    /// userspace authorization request can enter MLME. Called under the
+    /// native producer gate, together with the policy commit.
+    pub(crate) fn request_port(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        request: PortRequest,
+        now: u64,
+    ) -> dispatch::Result<mlme::Effect> {
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        if registry.running(id)? != connection.binding().activation()
+            || connection.binding().id() != request.connection
+            || owner.native.current() != Some(request.connection)
+            || !owner.native.connected()
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        if owner.management_effect.is_some()
+            || owner.admin_effect.is_some()
+            || owner.key_pending.is_some()
+            || owner.native.deadline().is_some()
+        {
+            return Err(dispatch::Error::BUSY);
+        }
+        let peer = owner.peer.as_ref().ok_or(dispatch::Error::STALE)?;
+        peer.port(&mut owner.native, request.open, now)
+            .map_err(station::mac_error)
+    }
+
+    /// The management worker consumes the original notification or drain
+    /// effect from the existing retained slot.
+    pub(crate) fn retain_management_effect(
+        &mut self,
+        id: InterfaceId,
+        effect: mlme::Effect,
+    ) -> dispatch::Result<()> {
+        let owner = self.station_mut(id)?;
+        if owner.management_effect.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        if effect != mlme::Effect::NONE {
+            owner.management_effect = Some(effect);
+        }
+        self.wake_deadline();
+        Ok(())
     }
 
     /// Retain the original acknowledged native link and private queue index.
@@ -1221,11 +3410,23 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         } = pending
             .retire(&mut self.radio, clock.us)
             .map_err(|error| error.pending)?;
+        self.wake_terminal_capacity();
         Ok(self.join_completed(Completed {
             packet: Frame { packet, evidence },
             terminal,
             acked,
         }))
+    }
+
+    fn wake_terminal_capacity(&mut self) {
+        let mut wake = false;
+        for owner in self.stations.iter_mut().flatten() {
+            wake |= core::mem::take(&mut owner.terminal_wait_capacity);
+            wake |= core::mem::take(&mut owner.retirement_wait);
+        }
+        if wake {
+            self.wake_deadline();
+        }
     }
 
     #[inline(never)]
@@ -1243,7 +3444,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         };
         let Ok(owner) = Self::find_mut(
             &mut self.stations,
-            receipt.ticket().connection().interface(),
+            receipt.binding().rx().connection.interface(),
         ) else {
             return Err(pending);
         };
@@ -1251,10 +3452,11 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return Err(pending);
         }
         let rx = receipt.binding().rx();
-        let current = owner.management.get(usize::from(rx.id)).copied().flatten()
-            == Some(receipt.binding())
-            && owner.native.transmission(receipt.ticket()) == Ok(receipt.kind());
-        if current {
+        if let management_tx::Purpose::Mlme(ticket, kind) = receipt.purpose()
+            && owner.management.get(usize::from(rx.id)).copied().flatten()
+                == Some(receipt.binding())
+            && owner.native.transmission(ticket) == Ok(kind)
+        {
             if owner.management_effect.is_some() {
                 return Err(pending);
             }
@@ -1263,13 +3465,14 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             };
             let Ok(effect) = connection.complete_driver(
                 &mut owner.native,
-                receipt.ticket(),
+                ticket,
                 DriverCompletion::Transmitted(acked),
                 now,
             ) else {
                 return Err(pending);
             };
             if effect != mlme::Effect::NONE {
+                owner.observe_effect(effect);
                 owner.management_effect = Some(effect);
             }
         }
@@ -1279,6 +3482,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return Err(pending);
         }
         let id = owner.id;
+        self.wake_terminal_capacity();
         self.wake_deadline();
         Ok(Joined::Management(id, pending))
     }
@@ -1308,7 +3512,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         registry: &Registry<'_, impl ProfileSource>,
         cookie: NonZeroU64,
     ) -> dispatch::Result<(Completed, Net)> {
-        self.statuses.discard_lost(registry, cookie)
+        let result = self.statuses.discard_lost(registry, cookie)?;
+        self.wake_terminal_capacity();
+        Ok(result)
     }
 
     pub(crate) fn prepare_status(
@@ -1329,7 +3535,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         &mut self,
         cookie: NonZeroU64,
     ) -> dispatch::Result<(Completed, Net)> {
-        self.statuses.finish(cookie)
+        let result = self.statuses.finish(cookie)?;
+        self.wake_terminal_capacity();
+        Ok(result)
     }
 
     pub(crate) fn interface_state(&self, id: InterfaceId) -> dispatch::InterfaceState {
@@ -1355,6 +3563,62 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Some(request.ssid.bytes())
     }
 
+    /// Accept an explicit original netlink disconnect on the same
+    /// administrative drain owner used for socket closure. Retain the
+    /// caller's terminal IE stream before changing the MLME phase.
+    #[inline(never)]
+    pub(crate) fn disconnect(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        socket: Socket,
+        request: dispatch::station::Disconnect<'_>,
+        kind: mlme::wire::DisconnectKind,
+        now: u64,
+    ) -> dispatch::Result<()> {
+        management_tx::Receipt::termination_extent(request.ies).map_err(management_tx_error)?;
+        let mut ies = KVVec::with_capacity(request.ies.len(), GFP_KERNEL)
+            .map_err(|_| dispatch::Error::NO_MEMORY)?;
+        ies.extend_from_slice(request.ies, GFP_KERNEL)
+            .map_err(|_| dispatch::Error::NO_MEMORY)?;
+        let owner = Self::find_mut(&mut self.stations, request.target.id().wire())?;
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        let effect = dispatch::owners::disconnect(
+            registry,
+            socket,
+            &mut owner.native,
+            connection.binding(),
+            request,
+            kind,
+            now,
+        )?;
+        let result = if effect == mlme::Effect::NONE {
+            Ok(())
+        } else {
+            let mlme::Work::Drain(ticket, retirement) = effect.work else {
+                return Err(dispatch::Error::PROTOCOL);
+            };
+            if owner.admin_effect.is_some() || owner.termination_ies.is_some() {
+                return Err(dispatch::Error::PROTOCOL);
+            }
+            owner.admin_effect = Some(effect);
+            if retirement.transmit && !ies.is_empty() {
+                owner.termination_ies = Some((ticket, ies));
+            }
+            Self::close_station(
+                owner,
+                &mut self.radio,
+                &mut self.rf.owner(),
+                now,
+                !retirement.transmit,
+            )
+        };
+        self.wake_deadline();
+        result
+    }
+
     /// Retire the exact connection socket even when the interface itself
     /// was not socket-owned. Keep the actual native drain effect and
     /// close the scheduler gates under the same Core serialization.
@@ -1372,7 +3636,13 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                         return Err(dispatch::Error::PROTOCOL);
                     }
                     owner.admin_effect = Some(effect);
-                    Self::close_station(owner, &mut self.radio)?;
+                    Self::close_station(
+                        owner,
+                        &mut self.radio,
+                        &mut self.rf.owner(),
+                        now,
+                        !matches!(effect.work, mlme::Work::Drain(_, retirement) if retirement.transmit),
+                    )?;
                 }
                 Ok(())
             })();
@@ -1403,7 +3673,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         removing: bool,
         now: u64,
     ) -> dispatch::Result<()> {
-        self.close(id)?;
+        self.close(id, now)?;
         let owner = self.station_mut(id)?;
         let effect = if removing {
             owner.native.remove(now)
@@ -1444,27 +3714,42 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     }
 
     /// Close original queue admission and activation before physical fence.
-    pub(crate) fn close(&mut self, id: InterfaceId) -> dispatch::Result<()> {
+    pub(crate) fn close(&mut self, id: InterfaceId, now: u64) -> dispatch::Result<()> {
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
-        Self::close_station(owner, &mut self.radio)
+        Self::close_station(owner, &mut self.radio, &mut self.rf.owner(), now, true)
     }
 
     fn close_station(
         owner: &mut StationOwner,
         radio: &mut Radio<CpuPacket>,
+        rf: &mut rf::Owner<'_, R>,
+        now: u64,
+        management: bool,
     ) -> dispatch::Result<()> {
         owner.activation = None;
-        for binding in owner.management.iter_mut() {
-            *binding = None;
+        let mut failure = None;
+        if management {
+            for binding in owner.management.iter_mut() {
+                *binding = None;
+            }
+            if let Some(receipt) = &mut owner.client_rf
+                && let Err(error) = receipt.revoke(rf, now)
+            {
+                failure = Some(error);
+            }
         }
-        if let Some(peer) = owner.peer.as_ref() {
-            radio.close(peer).map_err(station::mac_error)?;
+        if let Some(peer) = owner.peer.as_ref()
+            && let Err(error) = radio.close(peer).map_err(station::mac_error)
+        {
+            failure.get_or_insert(error);
         }
         for link in owner.links.iter_mut().flatten() {
             link.binding = None;
-            link.queues.close(radio).map_err(station::mac_error)?;
+            if let Err(error) = link.queues.close(radio).map_err(station::mac_error) {
+                failure.get_or_insert(error);
+            }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     /// Drain one original software FIFO owner; caller disposes untracked
@@ -1530,13 +3815,22 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || self.faulted.is_some()
             || owner.peer.is_some()
             || owner.connection.is_some()
+            || owner.selected_channel.is_some()
+            || owner.private_bss.is_some()
+            || owner.private_peer.is_some()
+            || owner.terminal_connection.is_some()
+            || owner.client_rf.is_some()
             || owner.native.current().is_some()
             || owner.activation.is_some()
             || owner.links.iter().any(Option::is_some)
             || owner.management.iter().any(Option::is_some)
             || owner.management_tx.occupied()
+            || owner.key_pending.is_some()
+            || owner.pmf_inflight.is_some()
+            || owner.mlme_inflight.is_some()
             || owner.management_effect.is_some()
             || owner.admin_effect.is_some()
+            || owner.termination_ies.is_some()
         {
             return Err(dispatch::Error::BUSY);
         }

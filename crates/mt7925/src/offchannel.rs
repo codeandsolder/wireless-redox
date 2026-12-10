@@ -90,7 +90,7 @@ enum Stage {
 struct Scan {
     station: Station,
     bss: u8,
-    sequence: u8,
+    wire_sequence: u8,
     permit: Permit,
     done: bool,
 }
@@ -419,7 +419,7 @@ impl Owner {
             &Operation::Scan(Scan {
                 station,
                 bss,
-                sequence,
+                wire_sequence: sequence | target.radio << 7,
                 permit,
                 done: false,
             }),
@@ -633,13 +633,26 @@ impl Owner {
         if epoch != self.epoch {
             return Err(Error::Target);
         }
+        if !event.unified() {
+            return Ok(Notice::default());
+        }
         match event.id {
             scan::EVENT => {
                 let completion = scan::completion(event.payload)?;
+                if completion.immediate.is_some()
+                    && matches!(
+                        self.active.as_ref().map(|active| &active.operation),
+                        Some(Operation::Scan(_))
+                    )
+                    && event.ring != crate::pci::RingKind::RxMcu
+                {
+                    return Err(Error::Target);
+                }
                 let mut immediate = None;
-                if completion.done
+                if let Some(done) = completion.immediate
                     && let Some(active) = &mut self.active
                     && let Operation::Scan(scan) = &mut active.operation
+                    && done.sequence == scan.wire_sequence
                     && matches!(
                         active.stage,
                         Stage::Starting | Stage::Running | Stage::Stopping
@@ -851,7 +864,7 @@ impl Owner {
         }
         let (command, len) = match &active.operation {
             Operation::Scan(scan) => {
-                let bytes = scan::cancel(scan.bss, scan.sequence)?;
+                let bytes = scan::cancel(scan.bss, scan.wire_sequence & 127)?;
                 output
                     .get_mut(..bytes.len())
                     .ok_or(Error::Output)?
@@ -906,6 +919,27 @@ impl Owner {
             Outcome::Failed => Stage::Faulted,
         };
         Ok(())
+    }
+
+    /// Resolve the exact wire identity only after the scan reaches its
+    /// terminal-evidence stage. Never use a stale or non-scan ticket
+    /// to qualify firmware cleanup.
+    ///
+    /// # Errors
+    /// Wrong ticket, operation or phase.
+    pub fn scan_retirement_sequence(&self, ticket: Ticket) -> Result<u8, Error> {
+        let active = self
+            .active
+            .as_ref()
+            .filter(|active| active.ticket == ticket)
+            .ok_or(Error::Stale)?;
+        if active.stage != Stage::Draining {
+            return Err(Error::State);
+        }
+        let Operation::Scan(scan) = &active.operation else {
+            return Err(Error::State);
+        };
+        Ok(scan.wire_sequence)
     }
 
     /// Retire the original operation after the platform has established

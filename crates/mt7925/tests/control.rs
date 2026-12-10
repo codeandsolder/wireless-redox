@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/mcu_rx.rs"]
+mod mcu_rx;
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ieee80211::{
     channel::{Band, Channel},
@@ -11,10 +13,10 @@ use wireless_mt7925::{
         Distribution, Error, PeerPhy, Plan, Selectors, Sta, StationState,
     },
     pci::RingKind,
-    session::{Epoch, Event, Session},
+    session::{Epoch, Session},
     station::{Operation, Outcome, Phase, Registry},
     status::Station,
-    transport::{Link, Publication, Received, SessionTransport},
+    transport::{Link, Observation, Publication, Received, SessionTransport},
 };
 const EPOCH: Epoch = Epoch {
     device: NonZeroU64::MIN,
@@ -101,6 +103,56 @@ fn interface_layout_and_order() -> Result<(), Error> {
 }
 
 #[test]
+fn peer_removal_uses_acknowledged_bss_selectors_and_exact_ticket() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let interface = registry.reserve_interface()?;
+    let ticket = registry.begin(interface, Operation::Install)?;
+    let target = registry.target(ticket)?;
+    let selectors = Selectors {
+        own_mac: 17,
+        radio: Some(1),
+        wmm: 2,
+        firmware_link: 0,
+    };
+    let mut dev = [0; 16];
+    let mut bss = [0; 64];
+    let device = control::device(target, selectors, MAC, true, &mut dev)?;
+    let mut writer = Bss::new(target, selectors, &mut bss)?;
+    writer.basic(&registry, basic(interface, BssState::Disconnected))?;
+    let requests = [device, writer.finish()?];
+    Plan::new(&registry, ticket, &requests)?.complete(&mut registry, Outcome::Accepted)?;
+    registry.activate(interface)?;
+    let peer = registry.reserve_peer(interface, NonZeroU64::MIN, 0, NonZeroU64::MIN)?;
+    activate(&mut registry, peer)?;
+    registry.close(peer)?;
+    let removal = registry.begin(peer, Operation::Remove)?;
+    let mut output = [0; 20];
+    assert!(Sta::peer_removal(&registry, ticket, &mut output).is_err());
+    let request = Sta::peer_removal(&registry, removal, &mut output)?;
+    assert_eq!(request.ticket(), removal);
+    assert_eq!(
+        request.bytes(),
+        &[
+            0, 1, 2, 0, 1, 17, 0, 0, 0x25, 0, 8, 0, 0, 0, 0, 0, 0x23, 0, 4, 0
+        ]
+    );
+    let requests = [request];
+    Plan::new(&registry, removal, &requests)?.complete(&mut registry, Outcome::Accepted)?;
+    let receipt = registry.removed(removal)?;
+    assert_eq!(
+        registry.removed_members(receipt)?.collect::<Vec<_>>(),
+        vec![peer]
+    );
+    assert!(Sta::peer_removal(&registry, removal, &mut output).is_err());
+    assert_eq!(
+        registry.tx_bss(interface)?.ok_or(Error::Target)?.selectors,
+        selectors
+    );
+    registry.release_removed_after_fence(receipt, peer)?;
+    Ok(())
+}
+
+#[test]
 fn station_records_and_membership() -> Result<(), Error> {
     let mut registry = Registry::new(EPOCH);
     let first = registry.reserve_interface()?;
@@ -133,6 +185,7 @@ fn station_records_and_membership() -> Result<(), Error> {
     })?;
     writer.phy(PeerPhy {
         band: Band::Ghz5,
+        basic_rates: 0x15,
         modes: 7,
         ampdu_exponent: 5,
         ampdu_density: 3,
@@ -162,6 +215,292 @@ fn station_records_and_membership() -> Result<(), Error> {
     registry.complete(remove, Outcome::Accepted)?;
     registry.release_after_fence(left)?;
     assert!(plan.validate(&registry).is_err());
+    Ok(())
+}
+
+// Exercise the real typed STA_REC_MLD and REMOVE plans, not a separately
+// simulated group registry. Firmware groups are keyed by primary WCID.
+fn install_group_link(
+    registry: &mut Registry,
+    station: Station,
+    primary: Station,
+    links: &[Station],
+    outcome: Outcome,
+) -> Result<(), Error> {
+    let ticket = registry.begin(station, Operation::Install)?;
+    let mut bytes = [0; 256];
+    let mut writer = Sta::new(registry.target(ticket)?, SELECTORS, &mut bytes)?;
+    writer.basic(BasicStation {
+        connection: Connection::InfrastructureAp,
+        address: MAC,
+        aid: 42,
+        qos: true,
+        newly: true,
+    })?;
+    writer.phy(PeerPhy {
+        band: Band::Ghz5,
+        basic_rates: 0x15,
+        modes: 7,
+        ampdu_exponent: 5,
+        ampdu_density: 3,
+    })?;
+    writer.rates(Band::Ghz5, 0xff, None)?;
+    writer.state(StationState::Associated, None)?;
+    writer.translation(Distribution::ToDs, true)?;
+    writer.mld(registry, MAC, primary, links)?;
+    let requests = [writer.finish()?];
+    Plan::new(registry, ticket, &requests)?.complete(registry, outcome)?;
+    if outcome == Outcome::Accepted {
+        registry.activate(station)?;
+    }
+    Ok(())
+}
+
+fn remove_group_link(
+    registry: &mut Registry,
+    station: Station,
+    outcome: Outcome,
+) -> Result<wireless_mt7925::station::Ticket, Error> {
+    let ticket = registry.begin(station, Operation::Remove)?;
+    let mut bytes = [0; 64];
+    let mut writer = Sta::new(registry.target(ticket)?, SELECTORS, &mut bytes)?;
+    writer.remove()?;
+    let requests = [writer.finish()?];
+    let plan = Plan::new(registry, ticket, &requests)?;
+    // The captured wire command executes MLD_OFF before REMOVE even
+    // though its encoded TLVs appear in the opposite order.
+    assert_eq!(
+        &requests[0].bytes()[8..],
+        &[0x25, 0, 8, 0, 0, 0, 0, 0, 0x23, 0, 4, 0]
+    );
+    plan.complete(registry, outcome)?;
+    Ok(ticket)
+}
+
+#[test]
+fn firmware_mld_removal_is_one_transaction() -> Result<(), Error> {
+    for outcome in [Outcome::Accepted, Outcome::Unpublished, Outcome::Failed] {
+        let mut registry = Registry::new(EPOCH);
+        let mut peers = Vec::new();
+        for link in 0..3 {
+            let interface = registry.reserve_interface()?;
+            activate(&mut registry, interface)?;
+            peers.push(registry.reserve_peer(
+                interface,
+                NonZeroU64::MIN,
+                link,
+                NonZeroU64::MIN.saturating_add(u64::from(link) + 100),
+            )?);
+        }
+        let left = peers[0];
+        let right = peers[1];
+        let independent = peers[2];
+        install_group_link(&mut registry, left, left, &[left], Outcome::Accepted)?;
+        install_group_link(
+            &mut registry,
+            right,
+            left,
+            &[left, right],
+            Outcome::Accepted,
+        )?;
+        // This is the same host peer but a different, non-MLD firmware
+        // record. The group operation must not affect its admission.
+        activate(&mut registry, independent)?;
+        registry.close(right)?;
+        assert_eq!(
+            registry.begin(right, Operation::Remove),
+            Err(wireless_mt7925::station::Error::Phase)
+        );
+        assert_eq!(registry.record(left)?.phase, Phase::Active);
+        assert_eq!(registry.record(right)?.phase, Phase::Closing);
+        registry.close(left)?;
+        let ticket = registry.begin(right, Operation::Remove)?;
+        assert_eq!(registry.record(left)?.phase, Phase::Removing);
+        assert_eq!(registry.record(right)?.phase, Phase::Removing);
+        assert_eq!(
+            registry.release_after_fence(left),
+            Err(wireless_mt7925::station::Error::Phase)
+        );
+        assert_eq!(registry.record(independent)?.phase, Phase::Active);
+        registry.complete(ticket, Outcome::Unpublished)?;
+        let abandoned = ticket;
+        let removal = remove_group_link(&mut registry, right, outcome)?;
+        assert!(registry.removed(abandoned).is_err());
+        let expected = match outcome {
+            Outcome::Accepted => Phase::Retired,
+            Outcome::Unpublished => Phase::Closing,
+            Outcome::Failed => Phase::Faulted,
+        };
+        assert_eq!(registry.record(left)?.phase, expected);
+        assert_eq!(registry.record(right)?.phase, expected);
+        assert_eq!(registry.record(independent)?.phase, Phase::Active);
+        if outcome == Outcome::Accepted {
+            assert_group_receipt_survives_reuse(&mut registry, removal, left, right, independent)?;
+        } else {
+            assert!(registry.removed(removal).is_err());
+            assert_eq!(
+                registry.release_after_fence(left),
+                Err(wireless_mt7925::station::Error::Phase)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn assert_group_receipt_survives_reuse(
+    registry: &mut Registry,
+    removal: wireless_mt7925::station::Ticket,
+    left: Station,
+    right: Station,
+    independent: Station,
+) -> Result<(), Error> {
+    let removed = registry.removed(removal)?;
+    assert_eq!(registry.removed_for(left)?, removed);
+    assert_eq!(registry.removed_for(right)?, removed);
+    assert_eq!(registry.record(left)?.mld_primary(), None);
+    assert_eq!(registry.record(right)?.mld_primary(), None);
+    assert_eq!(
+        registry.removed_members(removed)?.collect::<Vec<_>>(),
+        vec![left, right]
+    );
+    assert!(
+        registry
+            .release_removed_after_fence(removed, independent)
+            .is_err()
+    );
+    // The original command target may be released first. The
+    // remaining group must survive its numeric index being reused.
+    registry.release_removed_after_fence(removed, right)?;
+    let replacement = registry.reserve_peer(
+        registry
+            .record(independent)?
+            .kind
+            .parent()
+            .ok_or(Error::Target)?,
+        NonZeroU64::MIN.saturating_add(1000),
+        0,
+        NonZeroU64::MIN.saturating_add(1001),
+    )?;
+    assert_eq!(replacement.wlan, right.wlan);
+    assert_ne!(replacement, right);
+    assert_eq!(registry.removed_for(left)?, removed);
+    assert!(registry.removed_for(replacement).is_err());
+    assert_eq!(
+        registry.removed_members(removed)?.collect::<Vec<_>>(),
+        vec![left]
+    );
+    assert!(
+        registry
+            .release_removed_after_fence(removed, replacement)
+            .is_err()
+    );
+    registry.release_removed_after_fence(removed, left)?;
+    assert!(registry.removed_members(removed).is_err());
+    Ok(())
+}
+
+#[test]
+fn firmware_mld_primary_reference_blocks_independent_reuse() -> Result<(), Error> {
+    for outcome in [Outcome::Accepted, Outcome::Failed] {
+        let mut registry = Registry::new(EPOCH);
+        let first = registry.reserve_interface()?;
+        let second = registry.reserve_interface()?;
+        activate(&mut registry, first)?;
+        activate(&mut registry, second)?;
+        let primary = registry.reserve_peer(
+            first,
+            NonZeroU64::MIN,
+            0,
+            NonZeroU64::MIN.saturating_add(100),
+        )?;
+        let member = registry.reserve_peer(
+            second,
+            NonZeroU64::MIN,
+            1,
+            NonZeroU64::MIN.saturating_add(101),
+        )?;
+        activate(&mut registry, primary)?;
+        install_group_link(&mut registry, member, primary, &[primary, member], outcome)?;
+        if outcome == Outcome::Failed {
+            assert_eq!(registry.record(primary)?.phase, Phase::Faulted);
+            assert!(registry.active(EPOCH, primary.wlan).is_none());
+            assert!(registry.release_after_fence(primary).is_err());
+            continue;
+        }
+        registry.close(primary)?;
+        // The primary itself has not joined the firmware group; issuing
+        // MLD_OFF against it cannot retire a different member's group.
+        assert_eq!(
+            registry.begin(primary, Operation::Remove),
+            Err(wireless_mt7925::station::Error::Dependents)
+        );
+        if outcome == Outcome::Accepted {
+            registry.close(member)?;
+            remove_group_link(&mut registry, member, Outcome::Accepted)?;
+            registry.release_after_fence(member)?;
+            remove_group_link(&mut registry, primary, Outcome::Accepted)?;
+            registry.release_after_fence(primary)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn uncertain_mld_install_faults_existing_routing_owners_only() -> Result<(), Error> {
+    for outcome in [Outcome::Accepted, Outcome::Unpublished, Outcome::Failed] {
+        let mut registry = Registry::new(EPOCH);
+        let mut peers = Vec::new();
+        for link in 0..4 {
+            let interface = registry.reserve_interface()?;
+            activate(&mut registry, interface)?;
+            peers.push(registry.reserve_peer(
+                interface,
+                NonZeroU64::MIN,
+                link,
+                NonZeroU64::MIN.saturating_add(u64::from(link) + 100),
+            )?);
+        }
+        let primary = peers[0];
+        let existing = peers[1];
+        let added = peers[2];
+        let independent = peers[3];
+        install_group_link(
+            &mut registry,
+            primary,
+            primary,
+            &[primary],
+            Outcome::Accepted,
+        )?;
+        install_group_link(
+            &mut registry,
+            existing,
+            primary,
+            &[primary, existing],
+            Outcome::Accepted,
+        )?;
+        activate(&mut registry, independent)?;
+        install_group_link(
+            &mut registry,
+            added,
+            primary,
+            &[primary, existing, added],
+            outcome,
+        )?;
+        let phase = if outcome == Outcome::Failed {
+            Phase::Faulted
+        } else {
+            Phase::Active
+        };
+        assert_eq!(registry.record(primary)?.phase, phase);
+        assert_eq!(registry.record(existing)?.phase, phase);
+        assert_eq!(registry.record(independent)?.phase, Phase::Active);
+        assert!(registry.active(EPOCH, independent.wlan).is_some());
+        if outcome == Outcome::Failed {
+            assert!(registry.active(EPOCH, primary.wlan).is_none());
+            assert!(registry.active(EPOCH, existing.wlan).is_none());
+            assert!(registry.release_after_fence(existing).is_err());
+        }
+    }
     Ok(())
 }
 
@@ -212,9 +551,11 @@ enum ResultMode {
     Partial,
     Ambiguous,
     Rejected,
+    ContentionRejected,
 }
 
 struct Mock {
+    ingress: mcu_rx::Fixture,
     mode: ResultMode,
     attempts: Vec<(u8, Vec<u8>)>,
     response: [u8; 52],
@@ -242,7 +583,10 @@ impl Link for Mock {
         self.response[37] = header[39];
         self.response[38] = 2;
         self.response[44] = header[34];
-        self.response[48] = u8::from(matches!(self.mode, ResultMode::Rejected));
+        self.response[48] = u8::from(
+            matches!(self.mode, ResultMode::Rejected)
+                || matches!(self.mode, ResultMode::ContentionRejected) && header[34] == 4,
+        );
         Ok(())
     }
     fn now_ms(&self) -> u64 {
@@ -251,11 +595,11 @@ impl Link for Mock {
     fn receive(&mut self, scratch: &mut [u8], _: u64) -> Result<Option<Received>, u8> {
         scratch[..52].copy_from_slice(&self.response);
         Ok(Some(Received {
-            epoch: EPOCH,
+            origin: self.ingress.stamp(RingKind::RxMcu, 0).map_err(|_| 1_u8)?,
             len: 52,
         }))
     }
-    fn event(&mut self, _: Event<'_>) -> Result<(), u8> {
+    fn event(&mut self, _: Observation<'_>) -> Result<(), u8> {
         Ok(())
     }
     fn flush_firmware(&mut self, _: u64) -> Result<(), u8> {
@@ -286,6 +630,7 @@ fn batch_failure_classification() -> Result<(), Error> {
         ];
         let plan = Plan::new(&registry, ticket, &requests)?;
         let mut mock = Mock {
+            ingress: mcu_rx::Fixture::default(),
             mode,
             attempts: Vec::new(),
             response: [0; 52],
@@ -350,6 +695,7 @@ mod bss_policy {
 
     fn execute(plan: &Plan<'_>, mode: ResultMode) -> Outcome {
         let mut mock = Mock {
+            ingress: mcu_rx::Fixture::default(),
             mode,
             attempts: Vec::new(),
             response: [0; 52],
@@ -366,6 +712,58 @@ mod bss_policy {
             beacon_interval: NonZeroU16::MIN,
             dtim_period: core::num::NonZeroU8::MIN,
         }
+    }
+
+    #[test]
+    fn client_power_replacement_requires_original_disconnected_bss_and_no_retained_peer()
+    -> Result<(), Error> {
+        let mut registry = Registry::new(EPOCH);
+        let global = registry.reserve_global()?;
+        activate(&mut registry, global)?;
+        let interface = install(
+            &mut registry,
+            Connection::InfrastructureStation,
+            BssState::Disconnected,
+        )?;
+        registry.check_client_power_idle(global, interface)?;
+        assert!(registry.check_client_power_idle(interface, global).is_err());
+        let peer = registry.reserve_peer(interface, NonZeroU64::MIN, 0, NonZeroU64::MIN)?;
+        assert!(registry.check_client_power_idle(global, interface).is_err());
+        activate(&mut registry, peer)?;
+        assert!(registry.check_client_power_idle(global, interface).is_err());
+        registry.close(peer)?;
+        let removing = registry.begin(peer, Operation::Remove)?;
+        let mut storage = [0; 20];
+        let request = Sta::peer_removal(&registry, removing, &mut storage)?;
+        Plan::new(&registry, removing, &[request])?.complete(&mut registry, Outcome::Accepted)?;
+        let receipt = registry.removed(removing)?;
+        // A firmware ACK alone cannot make restoring a previous cap safe.
+        assert!(registry.check_client_power_idle(global, interface).is_err());
+        registry.release_removed_after_fence(receipt, peer)?;
+        registry.check_client_power_idle(global, interface)?;
+        let other = install(
+            &mut registry,
+            Connection::InfrastructureStation,
+            BssState::Disconnected,
+        )?;
+        assert!(registry.check_client_power_idle(global, interface).is_err());
+        assert!(registry.check_client_power_idle(global, other).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn connected_or_nonclient_bss_cannot_replace_client_power() -> Result<(), Error> {
+        for (role, state) in [
+            (Connection::InfrastructureStation, BssState::Connected),
+            (Connection::InfrastructureAp, BssState::Disconnected),
+        ] {
+            let mut registry = Registry::new(EPOCH);
+            let global = registry.reserve_global()?;
+            activate(&mut registry, global)?;
+            let interface = install(&mut registry, role, state)?;
+            assert!(registry.check_client_power_idle(global, interface).is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -765,7 +1163,7 @@ mod bss_policy {
         };
         let bytes = queues.encode(3).map_err(|_| Error::Geometry)?;
         assert_eq!(&bytes[..4], &[3, 0, 0, 0]);
-        assert_eq!(&bytes[4..16], &[0, 0, 12, 0, 0, 15, 5, 10, 0, 0, 3, 0]);
+        assert_eq!(&bytes[4..16], &[0, 0, 12, 0, 0, 15, 0, 0, 0, 0, 3, 0]);
         assert_eq!(&bytes[16..28], &[0, 0, 12, 0, 1, 15, 4, 10, 1, 0, 7, 0]);
         assert_eq!(
             &bytes[28..40],
@@ -773,7 +1171,7 @@ mod bss_policy {
         );
         assert_eq!(&bytes[40..], &[0, 0, 12, 0, 3, 15, 2, 16, 47, 0, 1, 0]);
         assert_eq!(queues.encode(4), Err(edca::Error::Target));
-        for (min, max) in [(0, 3), (16, 7), (65535, 0)] {
+        for (min, max) in [(7, 3), (16, 7), (65535, 0)] {
             let reversed = Queues {
                 voice: Params {
                     cw_min: min,
@@ -1183,6 +1581,7 @@ mod bss_policy {
         )?;
         let mut owner = Owner::new(EPOCH);
         let mut mock = Mock {
+            ingress: mcu_rx::Fixture::default(),
             mode: ResultMode::Success,
             attempts: Vec::new(),
             response: [0; 52],
@@ -1272,6 +1671,7 @@ mod bss_policy {
         let registry = Registry::new(EPOCH);
         let mut owner = Owner::new(EPOCH);
         let mut mock = Mock {
+            ingress: mcu_rx::Fixture::default(),
             mode: ResultMode::Success,
             attempts: Vec::new(),
             response: [0; 52],
@@ -1314,6 +1714,7 @@ mod bss_policy {
         let registry = Registry::new(EPOCH);
         let mut owner = Owner::new(EPOCH);
         let mut mock = Mock {
+            ingress: mcu_rx::Fixture::default(),
             mode: ResultMode::Success,
             attempts: Vec::new(),
             response: [0; 52],
@@ -1489,6 +1890,7 @@ fn active_peer_ba_batch_requires_all_links_and_reports_partial_programming() -> 
         ] {
             let batch = control::BaBatch::new(&registry, NonZeroU64::MIN, ba, &links)?;
             let mut mock = Mock {
+                ingress: mcu_rx::Fixture::default(),
                 mode,
                 attempts: Vec::new(),
                 response: [0; 52],
@@ -1516,5 +1918,670 @@ fn active_peer_ba_batch_requires_all_links_and_reports_partial_programming() -> 
     }
     registry.close(right)?;
     assert!(control::BaBatch::new(&registry, NonZeroU64::MIN, ba, &links).is_err());
+    Ok(())
+}
+
+const fn association_channel() -> ChannelContext {
+    let channel = Channel {
+        band: Band::Ghz5,
+        number: 36,
+    };
+    ChannelContext {
+        control: channel,
+        center: channel,
+        second: None,
+        width: Bandwidth::Mhz20,
+        streams: [2, 2],
+    }
+}
+
+fn initial_peer() -> Result<control::InitialPeer, Error> {
+    peer_configuration(&[1, 8, 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108])
+}
+
+fn peer_configuration(ies: &[u8]) -> Result<control::InitialPeer, Error> {
+    use wireless_mt7925::{
+        capability::Capabilities,
+        profile::{BandLimit, Limits, Modes, Profile, Role, Roles, Width},
+    };
+    let mut bytes = vec![3, 0, 0, 0, 7, 0, 10, 0];
+    bytes.extend(MAC);
+    bytes.extend([
+        8, 0, 17, 0, 1, 1, 1, 3, 2, 1, 1, 1, 1, 1, 3, 1, 1, 24, 0, 5, 0, 1,
+    ]);
+    let caps = Capabilities::parse(&bytes).map_err(|_| Error::Geometry)?;
+    let local = Profile::new(
+        caps,
+        Limits {
+            roles: Roles::one(Role::Station),
+            bands: [Some(BandLimit {
+                width: Width::Mhz160,
+                modes: Modes::ALL,
+                power_dbm: 23,
+            }); 3],
+            streams: 2,
+            random_scan: true,
+        },
+    )
+    .map_err(|_| Error::Geometry)?
+    .bands()
+    .find(|band| band.band() == Band::Ghz5)
+    .ok_or(Error::Geometry)?;
+    Ok(control::InitialPeer {
+        address: MAC,
+        interval: 100,
+        dtim: 2,
+        channel: association_channel(),
+        phy: control::InitialPhy::from_bss(local, ies)?,
+        edca: wireless_mt7925::edca::Negotiated::from_ies(ies, false, false)
+            .map_err(|_| Error::Geometry)?,
+    })
+}
+
+/// Start with actual acknowledged BSS and `STA_REC` commands, rather than
+/// manufacturing a registry state which never went through the encoder.
+fn unassociated_interface(registry: &mut Registry) -> Result<Station, Error> {
+    let interface = registry.reserve_interface()?;
+    let ticket = registry.begin(interface, Operation::Install)?;
+    let target = registry.target(ticket)?;
+    let mut device = [0; 16];
+    let mut bss = [0; 128];
+    let dev = control::device(target, SELECTORS, [2, 0, 0, 0, 0, 9], true, &mut device)?;
+    let mut record = Bss::new(target, SELECTORS, &mut bss)?;
+    record.basic(registry, basic(interface, BssState::Disconnected))?;
+    Plan::new(registry, ticket, &[dev, record.finish()?])?.complete(registry, Outcome::Accepted)?;
+    registry.activate(interface)?;
+    Ok(interface)
+}
+
+fn unassociated_peer(registry: &mut Registry) -> Result<(Station, Station), Error> {
+    let interface = unassociated_interface(registry)?;
+    let peer = registry.reserve_peer(
+        interface,
+        NonZeroU64::MIN,
+        0,
+        NonZeroU64::MIN.saturating_add(100),
+    )?;
+    let ticket = registry.begin(peer, Operation::Install)?;
+    let initial = initial_peer()?;
+    let target = registry.target(ticket)?;
+    let mut bss_bytes = [0; 128];
+    let mut sta_bytes = [0; 128];
+    let mut edca = [0; 52];
+    let requests = [
+        initial.bss(registry, target, &mut bss_bytes)?,
+        initial.station(registry, target, &mut sta_bytes)?,
+        initial.contention(registry, target, &mut edca)?,
+    ];
+    let plan = Plan::new(registry, ticket, &requests)?;
+    assert_eq!(
+        execute_association(&plan, ResultMode::Success),
+        Outcome::Accepted
+    );
+    plan.complete(registry, Outcome::Accepted)?;
+    assert_eq!(
+        registry.tx_bss(interface)?.ok_or(Error::Target)?.channel,
+        Some(initial.channel)
+    );
+    let program = registry.record(peer)?.peer_program().ok_or(Error::Target)?;
+    assert_eq!(program.address, initial.address);
+    assert_eq!(program.state, StationState::None);
+    assert_eq!(program.aid, 0);
+    registry.activate(peer)?;
+    Ok((interface, peer))
+}
+
+#[test]
+fn preparation_failure_retains_the_original_firmware_prefix() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let interface = unassociated_interface(&mut registry)?;
+    let peer = registry.reserve_peer(
+        interface,
+        NonZeroU64::MIN,
+        0,
+        NonZeroU64::MIN.saturating_add(100),
+    )?;
+    let ticket = registry.begin(peer, Operation::Install)?;
+    let target = registry.target(ticket)?;
+    let mut bss_bytes = [0; 128];
+    let mut sta_bytes = [0; 128];
+    let initial = initial_peer()?;
+    assert!(
+        control::InitialPeer {
+            address: [0; 6],
+            ..initial
+        }
+        .bss(&registry, target, &mut bss_bytes)
+        .is_err()
+    );
+    assert!(
+        control::InitialPeer {
+            interval: 0,
+            ..initial
+        }
+        .station(&registry, target, &mut sta_bytes)
+        .is_err()
+    );
+    let mut edca = [0; 52];
+    let requests = [
+        initial.bss(&registry, target, &mut bss_bytes)?,
+        initial.station(&registry, target, &mut sta_bytes)?,
+        initial.contention(&registry, target, &mut edca)?,
+    ];
+    let plan = Plan::new(&registry, ticket, &requests)?;
+    let outcome = execute_association(&plan, ResultMode::Partial);
+    assert_eq!(outcome, Outcome::Failed);
+    plan.complete(&mut registry, outcome)?;
+    assert_eq!(registry.record(peer)?.phase, Phase::Faulted);
+    assert!(registry.tx_bss(interface)?.is_none());
+    assert!(registry.cancel(peer).is_err());
+    assert!(registry.activate(peer).is_err());
+    assert!(
+        registry
+            .reserve_peer(
+                interface,
+                NonZeroU64::MIN,
+                0,
+                NonZeroU64::MIN.saturating_add(100)
+            )
+            .is_err()
+    );
+    Ok(())
+}
+
+fn reject_key_during_advance(registry: &Registry, peer: Station) -> Result<(), Error> {
+    use wireless_mac80211::rx_security::{Algorithm, Install, Keys, Scope};
+    use wireless_mt7925::key::{Batch, Binding, Inventory};
+    let mut keys = Keys::new(
+        Scope::Pairwise {
+            peer: NonZeroU64::MIN,
+        },
+        false,
+    );
+    let mut material = Some([42u8; 16]);
+    let Install::Program(operation) = keys
+        .stage(0, Algorithm::Ccmp128, None, &mut material, &mut None)
+        .map_err(|_| Error::Geometry)?
+    else {
+        return Err(Error::Target);
+    };
+    let mut inventory = Inventory::new();
+    assert!(
+        Batch::initial(
+            registry,
+            &keys,
+            operation,
+            &[Binding {
+                station: peer,
+                address: MAC,
+                bssid: MAC,
+                own_mac: 0
+            }],
+            &mut inventory
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn first_association_updates_original_wcid_and_bss_without_reactivation() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let (interface, peer) = unassociated_peer(&mut registry)?;
+    let peer_activation = registry.record(peer)?.activation();
+    let interface_activation = registry.record(interface)?.activation();
+    let old_bss = registry.record(interface)?.bss_profile();
+    let auth = registry.begin_advance(peer, StationState::Authenticated)?;
+    assert_eq!(
+        registry
+            .active(EPOCH, peer.wlan)
+            .map(wireless_mt7925::station::Record::activation),
+        Some(peer_activation)
+    );
+    assert!(registry.close(peer).is_err());
+    assert!(
+        registry
+            .begin_advance(peer, StationState::Associated)
+            .is_err()
+    );
+    reject_key_during_advance(&registry, peer)?;
+    let mut bytes = [0; 256];
+    let mut sta = Sta::new(registry.target(auth)?, SELECTORS, &mut bytes)?;
+    sta.state(StationState::Authenticated, None)?;
+    Plan::new(&registry, auth, &[sta.finish()?])?.complete(&mut registry, Outcome::Accepted)?;
+    assert_eq!(
+        registry
+            .record(peer)?
+            .peer_program()
+            .map(|program| program.state),
+        Some(StationState::Authenticated)
+    );
+    assert_eq!(registry.record(interface)?.bss_profile(), old_bss);
+    assert!(
+        registry
+            .begin_advance(peer, StationState::Authenticated)
+            .is_err()
+    );
+
+    let assoc = registry.begin_advance(peer, StationState::Associated)?;
+    let target = registry.target(assoc)?;
+    // An associated state alone cannot stand in for the actual BSS update.
+    let mut sta = Sta::new(target, SELECTORS, &mut bytes)?;
+    sta.state(StationState::Associated, None)?;
+    let request = sta.finish()?;
+    assert!(Plan::new(&registry, assoc, &[request]).is_err());
+    let mut bss_bytes = [0; 128];
+    // The AP negotiates a smaller legacy rate set in its association
+    // response than in its original beacon. Firmware must receive that
+    // exact result, on the same station and BSS.
+    let response = peer_configuration(&[1, 3, 0x8c, 0x98, 0xb0])?;
+    assert!(
+        control::InitialPeer {
+            address: [2, 0, 0, 0, 0, 8],
+            ..response
+        }
+        .associated_station(&registry, target, 42, &mut bytes)
+        .is_err()
+    );
+    assert!(response.station(&registry, target, &mut bytes).is_err());
+    let mut edca = [0; 52];
+    let requests = [
+        response.associated_bss(&registry, target, &mut bss_bytes)?,
+        response.associated_station(&registry, target, 42, &mut bytes)?,
+        response.contention(&registry, target, &mut edca)?,
+    ];
+    assert!(Plan::new(&registry, assoc, &requests[..2]).is_err());
+    assert_eq!(requests[1].association_id(), Some(42));
+    // Legacy STAREC rate bits use the Connac OFDM offset (six).
+    assert_eq!(&requests[1].bytes()[44..46], &(0x15u16 << 6).to_le_bytes());
+    let plan = Plan::new(&registry, assoc, &requests)?;
+    assert_eq!(
+        execute_association(&plan, ResultMode::Success),
+        Outcome::Accepted
+    );
+    plan.complete(&mut registry, Outcome::Accepted)?;
+    let record = registry.active(EPOCH, peer.wlan).ok_or(Error::Target)?;
+    assert_eq!(record.activation(), peer_activation);
+    assert_eq!(record.peer_program().map(|program| program.aid), Some(42));
+    assert_eq!(
+        record.peer_program().map(|program| program.state),
+        Some(StationState::Associated)
+    );
+    assert_eq!(
+        registry.record(interface)?.activation(),
+        interface_activation
+    );
+    let profile = registry
+        .record(interface)?
+        .bss_profile()
+        .ok_or(Error::Target)?;
+    assert_eq!(profile.state, BssState::Connected);
+    assert_eq!(profile.revision(), assoc);
+    assert_eq!(
+        registry.tx_bss(interface)?.ok_or(Error::Target)?.edca,
+        Some(response.edca.queues)
+    );
+    assert!(
+        registry
+            .begin_advance(peer, StationState::Associated)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn deactivation_retains_exact_client_basic_and_never_reopens_admission() -> Result<(), Error> {
+    for mode in [
+        ResultMode::Success,
+        ResultMode::Unpublished,
+        ResultMode::Partial,
+        ResultMode::Ambiguous,
+        ResultMode::Rejected,
+    ] {
+        let expected_outcome = match mode {
+            ResultMode::Success => Outcome::Accepted,
+            ResultMode::Unpublished => Outcome::Unpublished,
+            _ => Outcome::Failed,
+        };
+        let mut registry = Registry::new(EPOCH);
+        let (interface, peer) = unassociated_peer(&mut registry)?;
+        let original = associate_for_disconnect(&mut registry, peer)?;
+        let previous = registry.tx_bss(interface)?.ok_or(Error::Target)?;
+        assert!(registry.close(interface).is_err());
+        registry.close(peer)?;
+        registry.close(interface)?;
+        let ticket = registry.begin(interface, Operation::Update)?;
+        let mut output = [0; 36];
+        assert!(control::deactivate_client(&registry, ticket, interface, &mut output).is_err());
+        let request = control::deactivate_client(&registry, ticket, peer, &mut output)?;
+        let mut expected = original;
+        expected[8] = 0;
+        expected[16] = 1;
+        assert_eq!(request.bytes(), expected);
+        let mut disable = [0; 8];
+        let mut arp = [0; 12];
+        let target = registry.target(ticket)?;
+        let requests = [
+            control::bss_power(
+                &registry,
+                target,
+                previous.selectors,
+                wireless_mt7925::pm::BssCommand::Disable,
+                &mut disable,
+            )?,
+            control::bss_power(
+                &registry,
+                target,
+                previous.selectors,
+                wireless_mt7925::pm::BssCommand::Arp(&[]),
+                &mut arp,
+            )?,
+            request,
+        ];
+        let plan = Plan::new(&registry, ticket, &requests)?;
+        assert!(!plan.requires_rf_admission());
+        assert!(plan.changes_bss());
+        let outcome = execute_deactivation(&plan, mode, &requests);
+        assert_eq!(outcome, expected_outcome);
+        plan.complete(&mut registry, outcome)?;
+        assert_eq!(registry.record(peer)?.phase, Phase::Closing);
+        assert!(registry.active(EPOCH, interface.wlan).is_none());
+        assert!(control::deactivate_client(&registry, ticket, peer, &mut output).is_err());
+        match outcome {
+            Outcome::Accepted => {
+                let profile = registry
+                    .record(interface)?
+                    .bss_profile()
+                    .ok_or(Error::Target)?;
+                assert_eq!(profile.state, BssState::Inactive);
+                assert_eq!(profile.revision(), ticket);
+                assert_eq!(registry.record(interface)?.phase, Phase::Reconfigured);
+                let current = registry.tx_bss(interface)?.ok_or(Error::Target)?;
+                assert_eq!(current.channel, previous.channel);
+                assert_eq!(current.selectors, previous.selectors);
+                assert_eq!(current.broadcast, previous.broadcast);
+                assert_eq!(current.edca, previous.edca);
+                assert_eq!(current.basic_station(), peer);
+                assert!(registry.activate(interface).is_err());
+                // Now the original STA removal can run with the parent
+                // still closed; the receipt does not reactivate it.
+                let removal = registry.begin(peer, Operation::Remove)?;
+                let mut sta_remove = [0; 20];
+                let request = Sta::peer_removal(&registry, removal, &mut sta_remove)?;
+                Plan::new(&registry, removal, &[request])?
+                    .complete(&mut registry, Outcome::Accepted)?;
+                assert!(registry.removed(removal).is_ok());
+                assert!(registry.activate(interface).is_err());
+                assert_eq!(registry.record(interface)?.phase, Phase::Reconfigured);
+            }
+            Outcome::Unpublished => {
+                assert_eq!(registry.tx_bss(interface)?, Some(previous));
+                assert_eq!(registry.record(interface)?.phase, Phase::Closing);
+            }
+            Outcome::Failed => {
+                assert!(registry.tx_bss(interface)?.is_none());
+                assert_eq!(registry.record(interface)?.phase, Phase::Faulted);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn deactivation_retires_a_preassociation_bss_without_reopening_it() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let (interface, peer) = unassociated_peer(&mut registry)?;
+    let previous = registry.tx_bss(interface)?.ok_or(Error::Target)?;
+    assert_eq!(
+        registry
+            .record(interface)?
+            .bss_profile()
+            .ok_or(Error::Target)?
+            .state,
+        BssState::Disconnected,
+    );
+    registry.close(peer)?;
+    registry.close(interface)?;
+    let ticket = registry.begin(interface, Operation::Update)?;
+    let mut output = [0; 36];
+    let request = control::deactivate_client(&registry, ticket, peer, &mut output)?;
+    assert_eq!(request.bytes()[8], 0);
+    assert_eq!(request.bytes()[16], 1);
+    let requests = [request];
+    let plan = Plan::new(&registry, ticket, &requests)?;
+    assert!(!plan.requires_rf_admission());
+    plan.complete(&mut registry, Outcome::Accepted)?;
+    let current = registry.tx_bss(interface)?.ok_or(Error::Target)?;
+    assert_eq!(current.basic_station(), peer);
+    assert_eq!(current.channel, previous.channel);
+    assert_eq!(
+        registry
+            .record(interface)?
+            .bss_profile()
+            .ok_or(Error::Target)?
+            .state,
+        BssState::Inactive,
+    );
+    assert!(registry.activate(interface).is_err());
+    let removal = registry.begin(peer, Operation::Remove)?;
+    let mut bytes = [0; 20];
+    let request = Sta::peer_removal(&registry, removal, &mut bytes)?;
+    Plan::new(&registry, removal, &[request])?.complete(&mut registry, Outcome::Accepted)?;
+    assert!(registry.removed(removal).is_ok());
+    assert!(registry.activate(interface).is_err());
+    Ok(())
+}
+
+fn associate_for_disconnect(registry: &mut Registry, peer: Station) -> Result<Vec<u8>, Error> {
+    let auth = registry.begin_advance(peer, StationState::Authenticated)?;
+    let mut sta_bytes = [0; 256];
+    let mut sta = Sta::new(registry.target(auth)?, SELECTORS, &mut sta_bytes)?;
+    sta.state(StationState::Authenticated, None)?;
+    Plan::new(registry, auth, &[sta.finish()?])?.complete(registry, Outcome::Accepted)?;
+    let assoc = registry.begin_advance(peer, StationState::Associated)?;
+    let target = registry.target(assoc)?;
+    let response = peer_configuration(&[1, 3, 0x8c, 0x98, 0xb0])?;
+    let mut bss_bytes = [0; 128];
+    let mut edca = [0; 52];
+    let requests = [
+        response.associated_bss(registry, target, &mut bss_bytes)?,
+        response.associated_station(registry, target, 42, &mut sta_bytes)?,
+        response.contention(registry, target, &mut edca)?,
+    ];
+    let original = requests[0].bytes()[..36].to_vec();
+    Plan::new(registry, assoc, &requests)?.complete(registry, Outcome::Accepted)?;
+    Ok(original)
+}
+
+fn execute_deactivation(
+    plan: &Plan<'_>,
+    mode: ResultMode,
+    requests: &[control::Request<'_>],
+) -> Outcome {
+    let mut mock = Mock {
+        ingress: mcu_rx::Fixture::default(),
+        mode,
+        attempts: Vec::new(),
+        response: [0; 52],
+    };
+    let mut session = Session::new(EPOCH);
+    let mut scratch = [0; 64];
+    let mut transport = SessionTransport::new(&mut session, &mut mock, &mut scratch);
+    let outcome = plan
+        .execute(&mut transport)
+        .map_or_else(|failure| failure.outcome, |()| Outcome::Accepted);
+    let expected_ids: &[u8] = match mode {
+        ResultMode::Success => &[2, 6, 2],
+        ResultMode::Partial => &[2, 6],
+        _ => &[2],
+    };
+    assert_eq!(
+        mock.attempts
+            .iter()
+            .map(|(command, _)| *command)
+            .collect::<Vec<_>>(),
+        expected_ids
+    );
+    for ((_, payload), request) in mock.attempts.iter().zip(requests) {
+        assert_eq!(payload.as_slice(), request.bytes());
+    }
+    outcome
+}
+
+fn execute_association(plan: &Plan<'_>, mode: ResultMode) -> Outcome {
+    let mut mock = Mock {
+        ingress: mcu_rx::Fixture::default(),
+        mode,
+        attempts: Vec::new(),
+        response: [0; 52],
+    };
+    let mut session = Session::new(EPOCH);
+    let mut scratch = [0; 64];
+    let mut transport = SessionTransport::new(&mut session, &mut mock, &mut scratch);
+    let outcome = plan
+        .execute(&mut transport)
+        .map_or_else(|failure| failure.outcome, |()| Outcome::Accepted);
+    assert_eq!(
+        mock.attempts
+            .iter()
+            .map(|(command, _)| *command)
+            .collect::<Vec<_>>(),
+        if matches!(mode, ResultMode::Partial) {
+            &[2, 3][..]
+        } else {
+            &[2, 3, 4][..]
+        }
+    );
+    outcome
+}
+
+#[test]
+fn live_association_rejects_rebinding_and_retains_failed_firmware_prefix() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let (interface, peer) = unassociated_peer(&mut registry)?;
+    let original = registry.record(peer)?;
+    let first = registry.begin_advance(peer, StationState::Associated)?;
+    let target = registry.target(first)?;
+    let mut sta_bytes = [0; 256];
+    let mut bss_bytes = [0; 128];
+    let mut sta = Sta::new(target, SELECTORS, &mut sta_bytes)?;
+    sta.basic(BasicStation {
+        connection: Connection::InfrastructureAp,
+        address: [2, 1, 2, 3, 4, 6],
+        aid: 42,
+        qos: true,
+        newly: false,
+    })?;
+    sta.state(StationState::Associated, None)?;
+    let mut bss = Bss::new(target, SELECTORS, &mut bss_bytes)?;
+    bss.basic(
+        &registry,
+        BasicBss {
+            station: peer,
+            ..basic(interface, BssState::Connected)
+        },
+    )?;
+    bss.channel(association_channel())?;
+    let bss = bss.finish()?;
+    assert!(Plan::new(&registry, first, &[bss, sta.finish()?]).is_err());
+    registry.complete(first, Outcome::Unpublished)?;
+    assert_eq!(registry.record(peer)?, original);
+
+    let second = registry.begin_advance(peer, StationState::Associated)?;
+    assert_ne!(first, second);
+    let target = registry.target(second)?;
+    let mut sta = Sta::new(target, SELECTORS, &mut sta_bytes)?;
+    sta.basic(BasicStation {
+        connection: Connection::InfrastructureAp,
+        address: MAC,
+        aid: 42,
+        qos: true,
+        newly: false,
+    })?;
+    sta.phy(PeerPhy {
+        band: Band::Ghz5,
+        basic_rates: 0x15,
+        modes: 2,
+        ampdu_exponent: 0,
+        ampdu_density: 0,
+    })?;
+    sta.rates(Band::Ghz5, 0xff, None)?;
+    sta.state(StationState::Associated, None)?;
+    let sta = sta.finish()?;
+    let mut bss = Bss::new(target, SELECTORS, &mut bss_bytes)?;
+    bss.basic(
+        &registry,
+        BasicBss {
+            station: peer,
+            bssid: [2, 1, 2, 3, 4, 6],
+            ..basic(interface, BssState::Connected)
+        },
+    )?;
+    bss.channel(association_channel())?;
+    assert!(Plan::new(&registry, second, &[bss.finish()?, sta]).is_err());
+    let mut bss = Bss::new(target, SELECTORS, &mut bss_bytes)?;
+    bss.basic(
+        &registry,
+        BasicBss {
+            station: peer,
+            ..basic(interface, BssState::Connected)
+        },
+    )?;
+    // The BSS acknowledgement followed by a failed STA_REC is ambiguous:
+    // neither the old profile nor the WCID may be reused.
+    bss.channel(association_channel())?;
+    let mut edca_bytes = [0; 52];
+    let edca = control::edca(
+        target,
+        SELECTORS,
+        wireless_mt7925::edca::Queues::default(),
+        &mut edca_bytes,
+    )?;
+    let requests = [bss.finish()?, sta, edca];
+    let plan = Plan::new(&registry, second, &requests)?;
+    let outcome = execute_association(&plan, ResultMode::Partial);
+    assert_eq!(outcome, Outcome::Failed);
+    plan.complete(&mut registry, outcome)?;
+    assert_eq!(registry.record(peer)?.phase, Phase::Faulted);
+    assert_eq!(registry.record(interface)?.bss_profile(), None);
+    assert!(registry.active(EPOCH, peer.wlan).is_none());
+    assert!(
+        registry
+            .begin_advance(peer, StationState::Associated)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn rejected_contention_after_association_records_fences_bss_and_peer() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let (interface, peer) = unassociated_peer(&mut registry)?;
+    let ticket = registry.begin_advance(peer, StationState::Authenticated)?;
+    let mut sta_bytes = [0; 256];
+    let mut auth = Sta::new(registry.target(ticket)?, SELECTORS, &mut sta_bytes)?;
+    auth.state(StationState::Authenticated, None)?;
+    Plan::new(&registry, ticket, &[auth.finish()?])?.complete(&mut registry, Outcome::Accepted)?;
+    let ticket = registry.begin_advance(peer, StationState::Associated)?;
+    let target = registry.target(ticket)?;
+    let mut bss_bytes = [0; 128];
+    let mut contention = [0; 52];
+    let mut config = initial_peer()?;
+    // Change the actual negotiated queue table relative to preparation.
+    config.edca = wireless_mt7925::edca::Negotiated::defaults(true, false);
+    let requests = [
+        config.associated_bss(&registry, target, &mut bss_bytes)?,
+        config.associated_station(&registry, target, 42, &mut sta_bytes)?,
+        config.contention(&registry, target, &mut contention)?,
+    ];
+    assert!(Plan::new(&registry, ticket, &[requests[0], requests[2], requests[1]]).is_err());
+    let plan = Plan::new(&registry, ticket, &requests)?;
+    let outcome = execute_association(&plan, ResultMode::ContentionRejected);
+    assert_eq!(outcome, Outcome::Failed);
+    plan.complete(&mut registry, outcome)?;
+    assert_eq!(registry.record(peer)?.phase, Phase::Faulted);
+    assert_eq!(registry.record(interface)?.bss_profile(), None);
+    assert!(registry.tx_bss(interface)?.is_none());
+    assert!(registry.active(EPOCH, peer.wlan).is_none());
     Ok(())
 }
