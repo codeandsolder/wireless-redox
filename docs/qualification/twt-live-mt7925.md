@@ -411,3 +411,13 @@ Existing physical BSS observation remains valid for the previous
 disconnected diagnostic; no new RF or physical TWT test this turn.
 Actual station/Core reservation/arm/finish and admitted S1G RX
 dispatch require #360; associated physical #312 requires #360/#361.
+
+Final producer-gated owner native codegen passed exact Wyse
+Kbuild/modpost, with unchanged ABI receipt before and after the
+build. All 2712 measured functions passed 2048 B stack cap;
+maxima 2040/1256/1688/1416/520 B. Module SHA256
+7c58ef5ec01643e93aac7ea12a64eb56417287011d050ebd13e9aec34bc82ea8.
+Compile-only patch force-final-owner-codegen.patch and final-native-*
+receipts preserved in the same qualification directory. Removed
+all disposable source and module output directories. #360 handoff:
+https://github.com/codeandsolder/wireless-redox/issues/360#issuecomment-7598255710.
