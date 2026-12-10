@@ -517,3 +517,13 @@ The retained diagnostic target lacks the signed-regdb verifier Kconfig,
 so full production composite linkage is not qualified here.
 Physical backend #354 and concrete production upper remain required;
 no native physical restart or RF success is claimed.
+
+The separate combined candidate 4d5d7c6b85f0f83400293b91b10a7fe61131566b
+incorporates the exact pending #356/#357/#361 implementations and the
+latest published measurement/DFS changes. The #361 terminal-drain
+phase check must also use is_private(), not just Reserved; corrected
+in aa30d697. The candidate passed 92 hosted regression tests.
+Both actual ARM64 adapter fixtures compile with maximum 2016 B;
+ath12k/mac80211/mt7925 objects peak at 1952/1744/1072 B. All 4667
+measured frames pass 2048 B. This is separate integration evidence,
+not publication of the pending submissions or a physical boot.
