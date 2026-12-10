@@ -421,3 +421,88 @@ Compile-only patch force-final-owner-codegen.patch and final-native-*
 receipts preserved in the same qualification directory. Removed
 all disposable source and module output directories. #360 handoff:
 https://github.com/codeandsolder/wireless-redox/issues/360#issuecomment-7598255710.
+
+## Exact asynchronous publication and eight-entry firmware scheduler — 2026-12-10 21:30 Warsaw
+
+301be3f2 retains the exact application across the original guarded
+MCU publication and joined waiter. An unissued or definitely
+unpublished command cannot complete setup/pause/resume/delete;
+a different resume target cannot substitute for the original
+confirmed schedule. Paused termination without a new table delete
+requires confirmed absence and the original peer-close/packet
+retirement evidence. Combined #360 984d5c2a, tree
+58a35937e7e79f2679d5c757f42e58594d28fcad: 75 hosted regressions,
+strict three-crate focused Clippy, exact Wyse Kbuild/modpost/ABI and
+all stack frames under 2048 B (maxima 2040/1256/1688/1416/520 B).
+Module SHA256 da510956d711340c229e95eeb1ed0f82f79e4bd921524a3af2aecbe2f7ef0a5f.
+
+Recovered the original August 2026 decrypted CRAM/DLM/patch
+using the existing PP16 Ghidra project and exact startup dictionary.
+The prior unconfigured Ghidra failure is superseded by successful
+read-only instruction exports. Source CRAM SHA256
+57ededf01a7695f8dd43184387b46e63b98b8026760c65ded267a51769543c03,
+DLM SHA256 83879f4f7ecc02ba1ffe3747f64126a56b51acfa9c3af25d966208db485d85b5.
+Asus analysis evidence:
+analysis/mt7925-twt-342-20261210/firmware-publication-20261210-2050/
+(command-and-state-decoded.txt, command-dispatch-decoded.txt,
+interval-shift-decoded.txt, input.sha256, evidence.sha256).
+The original read-only project is in analysis/mt7925-ftm-20261207.
+
+- Unified command 0x14 dispatch at 0x0221bfc4/0x0221bfc8 leads
+  to 0xe002e834. Tag-zero handler 0xe002e822 calls
+  0xe0099ee4 -> 0xe009abc2 then returns zero unconditionally
+  at 0xe002e82a. 0xe009abc4 loads TLV+4 (table index) and
+  0xe009abc8..abca rejects values greater than 7 before allocation.
+  0xe009abe2..ac38 allocates 0x30 bytes, sets internal message kind
+  0x16 at +8, copies 0x20-byte TLV to +0xc, stores original
+  origin byte at +0x2c, and passes to queue thunk 0xe009be56.
+  A result ACK is not evidence that the worker installed the
+  agreement; even the out-of-range ingress path returns zero.
+- Asynchronous message consumer 0xe009b878 handles kind 0x16
+  at 0xe009b972, loads global base 0x02264300 and calls
+  0xe009ae56. Initialization at 0xe009a1e4..a282 clears
+  8*0x50 bytes and seeds the row identities +0x2b = 0..7.
+  Subsequent scheduler arrays at +0x280/+0x320 are distinct.
+  Actual add at 0xe009af40..af5e rejects index >7 and uses
+  stride 0x50; 0xe009afb6 copies configuration, and
+  0xe009b068 writes valid=1 at +0x20 before the subsequent
+  scheduling calls. Actual delete code 2 at 0xe009af08..b2da
+  checks the same row and clears valid at 0xe009b280; stale
+  copied bytes may remain. The Windows host planner's 16
+  entries are not the firmware scheduler's eight-row capacity.
+- Copy helper 0xe009ade8..ae54: row +0x10/+0x14 original 64-bit
+  TSF, +0x18/+0x1c interval, +0x20 valid, +0x21 own-MAC,
+  +0x22 peer/group u16, +0x24 duration us u32, +0x28 flow,
+  +0x29 allocated scheduler-context selector, +0x2a BSS,
+  +0x2b table identity, +0x2c role, +0x2d parameter bitmap.
+  Duration is TLV+0xa shifted by 8 normally, by 10 when
+  bitmap bit 7 is set (not emitted by the supported native
+  individual codec). 0xe009ae3e calls patch helper 0x0090d2d8,
+  confirmed 64-bit left shift of mantissa by exponent; ingress
+  validation 0xe009a108 checks shift width and reversibility.
+  Dynamic next-window fields at row +0..15 are initialized
+  by 0xe009a6aa and advanced by 0xe009a75e. Do not equate
+  them with the original negotiated TSF or observed RF wake.
+- Archived idle DLM 0x02264300..0x02264580 contains exactly
+  640 bytes, all zero except the seeded eight row identities.
+  SHA256 02f5ca3eb88f7138ba4475769f277109c5d8cb95525821bcecd219a0462e68e3.
+  The independent 4*40-byte BSS summary is not the scheduler
+  agreement table and cannot prove an installed configuration.
+
+2e1b6a05 corrects the native device-wide capacity to eight, adds
+the paired guarded read of an original global row via the Port,
+retains the exact published Record and BSS incarnation and joins
+observations only against that publication. Raw copied fields are
+compared independently of moving next-window timestamps. Invalid
+index, mismatched digest/dispatch, wrong row identity, unavailable
+read, foreign BSS/slot, changed valid/configuration and unknown
+record encoding cannot produce a positive match. Two identical
+reads are not an atomic snapshot or an ABA/producer fence.
+Vacancy is not peer teardown; matching configuration is not RF
+service. Caller still establishes ordered evidence and physical
+completion. 6a50e227: all 54 MT7925 TWT hosted tests passed,
+including independent wide interval vector and eight-slot bounds.
+2d8fcd25 adds a reproducible disconnected native probe patch,
+reading all eight rows without issuing an agreement command.
+Exact native build and final lint qualification tracked in
+qualification-20261205-genl/twt-342-20261210/publication-20261210-2050.
