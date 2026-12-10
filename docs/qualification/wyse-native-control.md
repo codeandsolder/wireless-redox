@@ -1255,3 +1255,10 @@ receive streams. Require actual cross-stream producer exclusion plus both
 host prefix joins before reusing an exposed WCID. Public connect remains
 closed pending this, terminal management TX, original endpoint activation
 and positive installation RF evidence/renewal.
+
+Full mac80211/cfg80211/MT7925 all-feature hosted regression: 949 passed,
+0 failed, 3 existing ignored fixtures (103 suites). Test-only refactors
+through 0eb2a796 preserve original assertions and pass strict three-crate
+all-target/all-feature Clippy. Exact kernel production code remains abf9dcef.
+Build and regression receipts: qualification-20261205-genl/
+mt7925-control-360-20261208/administrative-retirement-20261210.
