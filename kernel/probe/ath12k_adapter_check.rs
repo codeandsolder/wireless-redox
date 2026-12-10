@@ -10,6 +10,29 @@ const __LOG_PREFIX: &[u8] = b"wireless_redox_probe\0";
 #[path = "../adapter/ce.rs"]
 mod ce;
 
+// Instantiate the borrowed original AP TTLM template boundary.
+mod broadcast_ttlm_codegen {
+    use super::{ap_control::TemplateBytes, ath12k_production::broadcast_ttlm as native, data_vdev};
+    use wireless_ath12k::broadcast_ttlm::{BeaconView, Error, QualifiedBeacons, Slot, Ticket};
+    use wireless_cfg80211::runtime::ap::Binding;
+    use wireless_mac80211::ap::lifecycle::{ApLink, Ticket as ApTicket};
+
+    #[used]
+    static STAGED: for<'a> fn(
+        Binding,
+        data_vdev::Binding,
+        &'a ApLink<(), TemplateBytes>,
+        ApTicket,
+    ) -> Result<BeaconView<'a>, Error> = native::staged_beacon::<()>;
+
+    #[used]
+    static QUALIFY: for<'a> fn(
+        &Slot,
+        Ticket,
+        &'a [BeaconView<'a>],
+    ) -> Result<QualifiedBeacons<'a>, Error> = Slot::qualify_beacons;
+}
+
 // Instantiate the optional MU-EDCA adapter against the original CE, AP
 // lifecycle and private template storage. Never execute in the probe.
 mod mu_edca_codegen {

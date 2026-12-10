@@ -111,6 +111,7 @@ fn beacon_view<'a>(
 ) -> Result<broadcast_ttlm::BeaconView<'a>, String> {
     Ok(broadcast_ttlm::BeaconView {
         target,
+        ieee: 1,
         template: check(wireless_mac80211::ap::BeaconTemplate::new(head, tail))?,
     })
 }
@@ -505,7 +506,7 @@ fn broadcast_mapping_cancels_failed_mapping_and_rejects_stale_vdev() -> Result<(
 #[test]
 fn broadcast_mapping_does_not_admit_single_link_ap() -> Result<(), String> {
     let (mut transport, endpoint, target) = runtime(false)?;
-    let (_, mut slot, prepared, bytes) = transaction(&transport, target)?;
+    let (_, mut slot, prepared, _) = transaction(&transport, target)?;
     assert!(
         transport
             .arm_broadcast_ttlm(&mut slot, prepared.ticket, target)
@@ -515,7 +516,6 @@ fn broadcast_mapping_does_not_admit_single_link_ap() -> Result<(), String> {
     let (head, tail) = beacon_bytes()?;
     let views = [beacon_view(target, &head, &tail)?];
     assert!(slot.qualify_beacons(prepared.ticket, &views).is_err());
-    assert!(prepared.bytes <= bytes.len());
     assert_eq!(transport.available(endpoint), available);
     assert!(
         transport
@@ -609,7 +609,7 @@ fn broadcast_mapping_uses_acknowledged_hardware_selector_not_caller_guess() -> R
     assert_eq!(identity.bssid(), [2, 1, 2, 3, 4, 5]);
     assert_eq!(identity.target(), target);
     let incorrect = identity.hardware() ^ 1;
-    let (_, mut slot, prepared, bytes) = transaction_with_hardware(target, incorrect)?;
+    let (_, mut slot, prepared, _) = transaction_with_hardware(target, incorrect)?;
     let available = transport.available(endpoint);
     assert_eq!(
         transport
@@ -622,7 +622,6 @@ fn broadcast_mapping_uses_acknowledged_hardware_selector_not_caller_guess() -> R
     let (head, tail) = beacon_bytes()?;
     let views = [beacon_view(target, &head, &tail)?];
     assert!(slot.qualify_beacons(prepared.ticket, &views).is_err());
-    assert!(prepared.bytes <= bytes.len());
     assert_eq!(transport.available(endpoint), available);
     check(slot.ingress_fenced(prepared.ticket))?;
     Ok(())

@@ -70,25 +70,25 @@ pub struct RouteIdentity {
 
 impl RouteIdentity {
     /// Original acknowledged VIF incarnation.
-    #[must_use]
+    #[must_use = "retain the original route lifetime"]
     pub const fn target(self) -> VifTarget {
         self.vif
     }
 
     /// Committed local MLD address.
-    #[must_use]
+    #[must_use = "retain the committed local MLD identity"]
     pub const fn mld(self) -> [u8; 6] {
         self.mld
     }
 
     /// Committed original BSSID, not a radio MAC.
-    #[must_use]
+    #[must_use = "retain the acknowledged BSSID"]
     pub const fn bssid(self) -> [u8; 6] {
         self.bssid
     }
 
     /// Hardware selector from the acknowledged radio resource plan.
-    #[must_use]
+    #[must_use = "use the acknowledged physical link selector"]
     pub const fn hardware(self) -> u8 {
         self.hardware
     }
@@ -681,13 +681,13 @@ impl RoutedReport {
     }
 
     /// Exact AP incarnation at original ingress.
-    #[must_use]
+    #[must_use = "route the original event incarnation"]
     pub const fn target(self) -> VifTarget {
         self.target
     }
 
     /// Validated firmware timer status and raw TSF.
-    #[must_use]
+    #[must_use = "consume only the checked timer report"]
     pub const fn report(self) -> Report {
         self.report
     }
@@ -873,7 +873,7 @@ pub struct Ticket {
 
 impl Ticket {
     /// Original command route, including the boot and VIF incarnation.
-    #[must_use]
+    #[must_use = "retain the original command route"]
     pub const fn target(self) -> VifTarget {
         self.target
     }
@@ -942,6 +942,8 @@ impl Publication<'_> {
 pub struct BeaconView<'a> {
     /// Original VIF incarnation.
     pub target: VifTarget,
+    /// Explicit IEEE link of the original AP lifecycle owner.
+    pub ieee: u8,
     /// Template retained by the AP lifecycle owner.
     pub template: wireless_mac80211::ap::BeaconTemplate<'a>,
 }
@@ -1138,7 +1140,7 @@ impl Slot {
                 })
                 .ok_or(Error::Identity)?;
             let arm = route.ingress.ok_or(Error::Identity)?;
-            if members[index].is_some() {
+            if members[index].is_some() || route.ieee != view.ieee {
                 return Err(Error::Identity);
             }
             members[index] = Some(beacon::Member {
