@@ -279,9 +279,10 @@ cmp -s "$out/before" "$out/after" || die 'native AP owner changed during measure
     die 'native artifact identity changed'
 if [[ $proof == coldboot ]]; then
     [[ $("$pin_tool" hold-check "$lease") == "$hold" ]] || die 'recovery hold changed'
-    cmp -s "$native/observation.sha256" "$out/observation.sha256" &&
-        cmp -s "$native/start-evidence.sha256" "$out/start-evidence.sha256" ||
+    if ! cmp -s "$native/observation.sha256" "$out/observation.sha256" ||
+       ! cmp -s "$native/start-evidence.sha256" "$out/start-evidence.sha256"; then
         die 'diagnostic observation or start evidence changed during measurement'
+    fi
 fi
 ((rc==0)) || die "shared measurement or native peer proof failed: $rc"
 receipt=$(measurement_receipt "$out/measurement" "$mode" "$peer")
