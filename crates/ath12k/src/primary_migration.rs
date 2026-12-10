@@ -201,7 +201,7 @@ impl<'a> Completion<'a> {
                 if vif != binding.completion {
                     return Err(Error::Identity);
                 }
-                registry.observe_migration_event(station, generation, vif.radio.boot)?;
+                registry.retain_migration_event(station, generation, vif.radio.boot)?;
                 Ok(CapturedEvent {
                     ticket: Ticket {
                         station,
@@ -270,7 +270,7 @@ impl Indication {
         if boot != binding.htt_boot || self != binding.indication {
             return Err(Error::Identity);
         }
-        registry.observe_migration_event(station, generation, boot)?;
+        registry.retain_migration_event(station, generation, boot)?;
         Ok(CapturedEvent {
             ticket: Ticket {
                 station,
@@ -352,9 +352,13 @@ enum EventPayload {
 }
 
 /// Original ordered ingress evidence, owned independently of the receive
-/// DMA buffer. Fields are private so deferred work cannot retag an event
-/// with a later station or migration generation.
+/// DMA buffer.
+///
+/// Fields are private so deferred work cannot retag an event
+/// with a later station or migration generation. The registry retains one
+/// outstanding ingress count until delivery or complete physical reset.
 #[derive(Debug)]
+#[must_use = "retain the original event until delivery or physical reset"]
 pub struct CapturedEvent {
     ticket: Ticket,
     boot: BootIdentity,
@@ -757,6 +761,9 @@ impl Owner {
     /// Deliver an owned event captured by the original ordered ingress.
     /// The caller holds the shared registry lock through capture and/or
     /// dispatch; queued evidence retains the original generation and time.
+    /// A foreign or stale owner leaves the original event in the input slot.
+    /// Once the registry consumes its ownership, the slot becomes empty
+    /// even if the event proves a protocol or fence failure.
     ///
     /// # Errors
     /// Stale transaction, premature or post-fence event, duplicate evidence,
@@ -764,14 +771,17 @@ impl Owner {
     pub fn deliver(
         &mut self,
         registry: &mut Registry<'_>,
-        event: CapturedEvent,
+        event: &mut Option<CapturedEvent>,
     ) -> Result<(), Error> {
-        let p = self.pending(event.ticket)?;
-        if registry.observe_migration_event(
-            event.ticket.station,
-            event.ticket.generation,
-            event.boot,
-        )? {
+        let original = event.as_ref().ok_or(Error::State)?;
+        let p = self.pending(original.ticket)?;
+        let fault = registry.consume_migration_event(
+            original.ticket.station,
+            original.ticket.generation,
+            original.boot,
+        )?;
+        let event = event.take().ok_or(Error::State)?;
+        if fault {
             // A correlated event before publication or after a held ingress
             // barrier disproves ordered event retirement, even if dispatch
             // was deferred. The registry already retains the fault.
