@@ -14,7 +14,10 @@ use wireless_mt7925::{
     session::Epoch,
     station::{Operation, Outcome, Registry},
     status::Station,
-    twt_dialog::{self, Binding, Control, Diagnostic, Error, Record, Target},
+    twt_dialog::{
+        self, Associated, Binding, Control, Diagnostic, Error, Prepared, Record, Target,
+        negotiation::{Dialog, Mode, Reply},
+    },
 };
 
 type TestResult<T = ()> = Result<T, String>;
@@ -179,6 +182,131 @@ fn setup(
     ))
 }
 
+const NEGOTIATION_TIME: Stamp = Stamp {
+    clock: HOST,
+    ticks: 10,
+};
+
+fn dialogue(
+    registry: &Registry,
+    peer: Station,
+    authority: &Authority<[Slot; 4]>,
+    binding: Binding,
+    ticket: twt::Ticket,
+    token: NonZeroU8,
+    mode: Mode,
+) -> Result<(Associated, Dialog), Error> {
+    let (interface, _) = registry.interface(peer).map_err(|_| Error::Stale)?;
+    let (station, route) =
+        exchange::connected(registry, interface, peer).map_err(|_| Error::Stale)?;
+    let associated = Associated::new(registry, route, route.source().link(), &station, SCOPE)?;
+    let dialog = Dialog::new(
+        &associated,
+        binding,
+        authority,
+        registry,
+        ticket,
+        token,
+        mode,
+    )?;
+    Ok((associated, dialog))
+}
+
+fn arm_dialog(
+    dialog: &mut Dialog,
+    associated: &Associated,
+    authority: &mut Authority<[Slot; 4]>,
+    registry: &Registry,
+) -> Result<(), Error> {
+    let mut bytes = [0; 24 + wire::SETUP_LEN];
+    dialog.write_frame(&mut bytes)?;
+    dialog.arm(associated, authority, registry, NEGOTIATION_TIME, &bytes)
+}
+
+struct NoBip;
+impl wireless_mac80211::bip::Crypto<()> for NoBip {
+    type Error = ();
+    fn tag(
+        &mut self,
+        _: wireless_mac80211::rx_security::BipAlgorithm,
+        _: &(),
+        _: wireless_mac80211::bip::Input<'_>,
+    ) -> Result<[u8; 16], ()> {
+        Err(())
+    }
+}
+
+fn admit_reply<'a>(
+    bytes: &'a [u8],
+    associated: &Associated,
+) -> Result<wireless_mac80211::pmf::Admitted<'a>, Error> {
+    use wireless_mac80211::{bip, pmf, rx_security};
+    let link = associated.route().source().link();
+    pmf::clear_or_bip(
+        bytes,
+        pmf::Peer::Known {
+            associated: true,
+            pmf: true,
+            pairwise_required: true,
+            beacon_required: false,
+            encrypted_association: false,
+        },
+        bip::Binding {
+            scope: rx_security::Scope::Group {
+                peer: link.peer,
+                link: link.lifetime,
+            },
+            transmitter: link.addresses.peer,
+            bssid: link.addresses.bssid,
+        },
+        None,
+        &mut NoBip,
+    )
+    .map_err(|_| Error::Wire)
+}
+
+fn receive_reply(
+    dialog: &mut Dialog,
+    associated: &Associated,
+    authority: &mut Authority<[Slot; 4]>,
+    registry: &Registry,
+    response: wire::Setup,
+) -> Result<Reply, Error> {
+    let bytes = exchange::management_frame(13, &response.encode());
+    dialog.receive(
+        associated,
+        authority,
+        registry,
+        NEGOTIATION_TIME,
+        &admit_reply(&bytes, associated)?,
+    )
+}
+
+fn prepare_setup(
+    binding: Binding,
+    authority: &mut Authority<[Slot; 4]>,
+    registry: &Registry,
+    peer: Station,
+    ticket: twt::Ticket,
+    token: NonZeroU8,
+    response: wire::Setup,
+) -> Result<Prepared, Error> {
+    let (associated, mut dialog) = dialogue(
+        registry,
+        peer,
+        authority,
+        binding,
+        ticket,
+        token,
+        Mode::Suggest,
+    )?;
+    arm_dialog(&mut dialog, &associated, authority, registry)?;
+    match receive_reply(&mut dialog, &associated, authority, registry, response)? {
+        Reply::Install(prepared) => Ok(prepared),
+        Reply::Declined(_) => Err(Error::Action),
+    }
+}
+
 #[test]
 fn actual_unified_layout_golden_vector() -> TestResult {
     // Independent field placement from the Windows unified encoder;
@@ -339,15 +467,48 @@ fn setup_counteroffer_and_delete_preserve_original_authority() -> TestResult {
     let id = pending.ticket.id();
     let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
     let accepted = response(3, 0x8010, 0x20, 3, 0x4567, 4)?;
+    let (associated, mut dialog) = checked(dialogue(
+        &registry,
+        peer,
+        &authority,
+        binding,
+        pending.ticket,
+        TOKEN,
+        Mode::Suggest,
+    ))?;
+    checked(arm_dialog(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+    ))?;
     let mut wrong = accepted;
     wrong.token = 2;
     assert_eq!(
-        binding.prepare_setup(&authority, &registry, pending.ticket, TOKEN, wrong),
+        receive_reply(&mut dialog, &associated, &mut authority, &registry, wrong),
         Err(Error::Action)
     );
     let before = authority.view(id);
-    let prepared =
-        checked(binding.prepare_setup(&authority, &registry, pending.ticket, TOKEN, accepted))?;
+    let Reply::Install(prepared) = checked(receive_reply(
+        &mut dialog,
+        &associated,
+        &mut authority,
+        &registry,
+        accepted,
+    ))?
+    else {
+        return Err("accepted response not prepared".into());
+    };
+    assert_eq!(
+        receive_reply(
+            &mut dialog,
+            &associated,
+            &mut authority,
+            &registry,
+            accepted
+        ),
+        Err(Error::Stale)
+    );
     assert_eq!(authority.view(id), before);
     assert_eq!(prepared.ticket(), pending.ticket);
     assert_eq!(
@@ -389,53 +550,96 @@ fn setup_counteroffer_and_delete_preserve_original_authority() -> TestResult {
 }
 
 #[test]
-fn unsupported_or_conflicting_peer_counteroffer_never_prepares_command() -> TestResult {
+fn unsupported_peer_acceptance_retains_uncertain_ownership() -> TestResult {
+    for flags in [0x10, 0x40, 0x8000] {
+        let (registry, _, peer, mut authority) = fixture()?;
+        let pending = setup(&mut authority, SCOPE, 1, BASE)?;
+        let id = pending.ticket.id();
+        let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
+        let (associated, mut dialog) = checked(dialogue(
+            &registry,
+            peer,
+            &authority,
+            binding,
+            pending.ticket,
+            TOKEN,
+            Mode::Suggest,
+        ))?;
+        checked(arm_dialog(
+            &mut dialog,
+            &associated,
+            &mut authority,
+            &registry,
+        ))?;
+        let answer = response(1, flags, 0, 4, 1000, 10)?;
+        assert_eq!(
+            receive_reply(&mut dialog, &associated, &mut authority, &registry, answer),
+            Err(Error::Negotiation(twt::Error::Unsupported))
+        );
+        assert_eq!(dialog.answer(), Some(answer));
+        let view = authority.view(id).ok_or("lost accepted ownership")?;
+        assert_eq!(view.state, State::Negotiating);
+        assert!(view.pending.is_some_and(|pending| pending.uncertain));
+    }
+    Ok(())
+}
+
+#[test]
+fn conflicting_peer_acceptance_retains_uncertain_ownership() -> TestResult {
     let (registry, _, peer, mut authority) = fixture()?;
     let pending = setup(&mut authority, SCOPE, 1, BASE)?;
     let id = pending.ticket.id();
     let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
-    let before = authority.view(id);
-    for flags in [0x10, 0x40, 0x8000] {
-        assert_eq!(
-            binding.prepare_setup(
-                &authority,
-                &registry,
-                pending.ticket,
-                TOKEN,
-                response(1, flags, 0, 4, 1000, 10)?
-            ),
-            Err(Error::Negotiation(twt::Error::Unsupported))
-        );
-    }
-    assert_eq!(authority.view(id), before);
     let other = setup(&mut authority, SCOPE, 3, SUPPORT)?;
     assert_eq!(
-        binding.prepare_setup(
-            &authority,
+        prepare_setup(
+            binding,
+            &mut authority,
             &registry,
+            peer,
             pending.ticket,
             TOKEN,
             response(3, 0, 0, 4, 1000, 10)?
         ),
         Err(Error::Conflict)
     );
-    assert_eq!(authority.view(id), before);
-    let p = checked(binding.prepare_setup(
+    assert!(
+        authority
+            .view(id)
+            .and_then(|view| view.pending)
+            .is_some_and(|pending| pending.uncertain)
+    );
+    assert!(authority.view(other.ticket.id()).is_some());
+    Ok(())
+}
+
+#[test]
+fn flow_conflict_after_acceptance_is_revalidated_at_firmware_publication() -> TestResult {
+    let (registry, _, peer, mut authority) = fixture()?;
+    let pending = setup(&mut authority, SCOPE, 1, BASE)?;
+    let binding = checked(Binding::new(
         &authority,
+        pending.ticket.id(),
         &registry,
+        peer,
+        SCOPE,
+    ))?;
+    let prepared = checked(prepare_setup(
+        binding,
+        &mut authority,
+        &registry,
+        peer,
         pending.ticket,
         TOKEN,
         response(2, 0, 0, 4, 1000, 10)?,
     ))?;
-    // A competing negotiation reserves the flow after the first preparation.
     let later = setup(&mut authority, SCOPE, 2, SUPPORT)?;
     assert_eq!(
-        p.validate(&authority, &registry),
+        prepared.validate(&authority, &registry),
         Err(Error::Negotiation(twt::Error::Busy))
     );
-    checked(authority.complete(other.ticket, Completion::NoEffect))?;
     checked(authority.complete(later.ticket, Completion::NoEffect))?;
-    checked(p.validate(&authority, &registry))?;
+    checked(prepared.validate(&authority, &registry))?;
     Ok(())
 }
 
@@ -474,15 +678,30 @@ fn stale_peer_activation_and_wrong_scope_are_rejected() -> TestResult {
     );
     let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
     let accepted = response(1, 0, 0, 4, 1000, 10)?;
-    let prepared =
-        checked(binding.prepare_setup(&authority, &registry, pending.ticket, TOKEN, accepted))?;
+    let prepared = checked(prepare_setup(
+        binding,
+        &mut authority,
+        &registry,
+        peer,
+        pending.ticket,
+        TOKEN,
+        accepted,
+    ))?;
     checked(registry.close(peer))?;
     assert_eq!(prepared.validate(&authority, &registry), Err(Error::Stale));
     checked(registry.cancel_close(peer))?;
     checked(registry.activate(peer))?;
     assert_eq!(prepared.validate(&authority, &registry), Err(Error::Stale));
     assert_eq!(
-        binding.prepare_setup(&authority, &registry, pending.ticket, TOKEN, accepted),
+        prepare_setup(
+            binding,
+            &mut authority,
+            &registry,
+            peer,
+            pending.ticket,
+            TOKEN,
+            accepted
+        ),
         Err(Error::Stale)
     );
     Ok(())
@@ -530,9 +749,11 @@ fn resume_readds_original_encoding_at_full_confirmed_target() -> TestResult {
     let pending = setup(&mut authority, SCOPE, 1, SUPPORT.union(Features::RESUME))?;
     let id = pending.ticket.id();
     let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
-    let initial = checked(binding.prepare_setup(
-        &authority,
+    let initial = checked(prepare_setup(
+        binding,
+        &mut authority,
         &registry,
+        peer,
         pending.ticket,
         TOKEN,
         response(5, 0x8010, 0x20, 3, 0x4567, 4)?,
@@ -707,9 +928,11 @@ fn firmware_slot_is_owned_once_and_reused_only_after_definitive_retirement() -> 
         peer,
         SCOPE,
     ))?;
-    let first_record = checked(first_binding.prepare_setup(
-        &authority,
+    let first_record = checked(prepare_setup(
+        first_binding,
+        &mut authority,
         &registry,
+        peer,
         first.ticket,
         TOKEN,
         response(1, 0, 0, 4, 1000, 10)?,
@@ -725,9 +948,11 @@ fn firmware_slot_is_owned_once_and_reused_only_after_definitive_retirement() -> 
         peer,
         SCOPE,
     ))?;
-    let second_record = checked(second_binding.prepare_setup(
-        &authority,
+    let second_record = checked(prepare_setup(
+        second_binding,
+        &mut authority,
         &registry,
+        peer,
         second.ticket,
         TOKEN,
         response(2, 0, 0, 4, 1000, 10)?,
@@ -743,9 +968,11 @@ fn firmware_slot_is_owned_once_and_reused_only_after_definitive_retirement() -> 
         peer,
         SCOPE,
     ))?;
-    let third_record = checked(third_binding.prepare_setup(
-        &authority,
+    let third_record = checked(prepare_setup(
+        third_binding,
+        &mut authority,
         &registry,
+        peer,
         third.ticket,
         TOKEN,
         response(3, 0, 0, 4, 1000, 10)?,
@@ -757,15 +984,16 @@ fn firmware_slot_is_owned_once_and_reused_only_after_definitive_retirement() -> 
         Err(Error::Stale)
     );
     assert!(
-        first_binding
-            .prepare_setup(
-                &authority,
-                &registry,
-                third.ticket,
-                TOKEN,
-                response(3, 0, 0, 4, 1000, 10)?
-            )
-            .is_err()
+        prepare_setup(
+            first_binding,
+            &mut authority,
+            &registry,
+            peer,
+            third.ticket,
+            TOKEN,
+            response(3, 0, 0, 4, 1000, 10)?
+        )
+        .is_err()
     );
     checked(second_record.validate(&authority, &registry))?;
     checked(third_record.validate(&authority, &registry))?;
@@ -954,7 +1182,7 @@ mod exchange {
         number: 36,
     };
 
-    fn connected(
+    pub(super) fn connected(
         registry: &Registry,
         interface: Station,
         peer: Station,
@@ -1047,7 +1275,7 @@ mod exchange {
         Ok((station, binding))
     }
 
-    fn management_frame(subtype: u8, body: &[u8]) -> Vec<u8> {
+    pub(super) fn management_frame(subtype: u8, body: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0; 24];
         bytes[0] = subtype << 4;
         bytes[4..10].copy_from_slice(&MAC);
@@ -1499,9 +1727,11 @@ mod exchange {
             peer,
             SCOPE,
         ))?;
-        let prepared = checked(binding.prepare_setup(
-            &authority,
+        let prepared = checked(prepare_setup(
+            binding,
+            &mut authority,
             &registry,
+            peer,
             pending.ticket,
             TOKEN,
             response(1, 0, 0, 4, 1000, 10)?,
@@ -1584,9 +1814,11 @@ mod exchange {
                 peer,
                 SCOPE,
             ))?;
-            let prepared = checked(binding.prepare_setup(
-                &authority,
+            let prepared = checked(prepare_setup(
+                binding,
+                &mut authority,
                 &registry,
+                peer,
                 pending.ticket,
                 TOKEN,
                 response(1, 0, 0, 4, 1000, 10)?,

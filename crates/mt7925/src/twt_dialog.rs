@@ -7,10 +7,11 @@
 
 mod association;
 pub mod clock;
+pub mod negotiation;
 
 pub use association::Associated;
 
-use core::num::{NonZeroU8, NonZeroU64};
+use core::num::NonZeroU64;
 use wireless_mac80211::{
     clock_correlation::{self, Class, Domain},
     telemetry::{Clock, Scope, Stamp},
@@ -416,23 +417,21 @@ impl Binding {
     }
 
     /// Prepare an add from an actual peer acceptance matched to the outstanding
-    /// setup dialog. The caller owns RX peer/PMF validation and dialog routing.
+    /// setup dialog. Only the original negotiation receipt may call this.
     /// No state transition occurs until independently qualified installation.
     /// # Errors
-    /// Stale ownership, wrong pending ticket/token, unsupported negotiation,
+    /// Stale ownership, wrong pending ticket, unsupported negotiation,
     /// or a conflicting accepted flow.
-    pub fn prepare_setup<S: AsRef<[Slot]> + AsMut<[Slot]>>(
+    fn prepare_setup<S: AsRef<[Slot]> + AsMut<[Slot]>>(
         self,
         authority: &Authority<S>,
         registry: &Registry,
         ticket: twt::Ticket,
-        expected_token: NonZeroU8,
         response: wire::Setup,
     ) -> Result<Prepared, Error> {
         let view = self.current(authority, registry, ticket, false)?;
         if view.state != twt::State::Negotiating
             || !matches!(view.pending.map(|p| p.action), Some(Action::Setup(_)))
-            || response.token != expected_token.get()
         {
             return Err(Error::Action);
         }
