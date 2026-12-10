@@ -178,6 +178,43 @@ impl<'a> Completion<'a> {
     pub fn entries(self) -> impl Iterator<Item = Status> + 'a {
         self.entries.iter().filter_map(|tlv| status(tlv).ok())
     }
+
+    /// Capture each entry against the original peer registry at ordered
+    /// firmware reception. A foreign entry does not suppress valid entries
+    /// in the same WMI batch. The caller retains the resulting owned event,
+    /// not the raw MLD ID, across deferred dispatch.
+    pub fn capture(
+        self,
+        registry: &mut Registry<'_>,
+        vif: VifTarget,
+        at: Stamp,
+        mut visit: impl FnMut(Result<CapturedEvent, Error>),
+    ) {
+        for status in self.entries() {
+            let result = (|| {
+                if u32::from(self.vdev) != vif.vdev {
+                    return Err(Error::Identity);
+                }
+                let (station, generation, binding) = registry
+                    .migration_ingress(status.mld)
+                    .map_err(|_| Error::Identity)?;
+                if vif != binding.completion {
+                    return Err(Error::Identity);
+                }
+                registry.observe_migration_event(station, generation, vif.radio.boot)?;
+                Ok(CapturedEvent {
+                    ticket: Ticket {
+                        station,
+                        generation,
+                    },
+                    boot: vif.radio.boot,
+                    at,
+                    payload: EventPayload::Completion(status),
+                })
+            })();
+            visit(result);
+        }
+    }
 }
 
 /// HTT T2H primary peer migration indication (type 0x37).
@@ -213,6 +250,35 @@ impl Indication {
             vdev: u16::from_le_bytes([v0, v1]),
             peer: u16::from_le_bytes([p0, p1]),
             mld,
+        })
+    }
+
+    /// Capture this indication before releasing original ordered ingress
+    /// serialization. The supplied boot is the actual receiving transport.
+    ///
+    /// # Errors
+    /// No matching active migration or incorrect original ingress binding.
+    pub fn capture(
+        self,
+        registry: &mut Registry<'_>,
+        boot: BootIdentity,
+        at: Stamp,
+    ) -> Result<CapturedEvent, Error> {
+        let (station, generation, binding) = registry
+            .migration_ingress(self.mld)
+            .map_err(|_| Error::Identity)?;
+        if boot != binding.htt_boot || self != binding.indication {
+            return Err(Error::Identity);
+        }
+        registry.observe_migration_event(station, generation, boot)?;
+        Ok(CapturedEvent {
+            ticket: Ticket {
+                station,
+                generation,
+            },
+            boot,
+            at,
+            payload: EventPayload::Indication(self),
         })
     }
 
@@ -269,6 +335,39 @@ pub struct Binding {
 pub struct Ticket {
     station: StationId,
     generation: NonZeroU64,
+}
+
+impl Ticket {
+    /// Exact station incarnation to which an owned ingress event belongs.
+    #[must_use]
+    pub const fn station(self) -> StationId {
+        self.station
+    }
+}
+
+#[derive(Debug)]
+enum EventPayload {
+    Completion(Status),
+    Indication(Indication),
+}
+
+/// Original ordered ingress evidence, owned independently of the receive
+/// DMA buffer. Fields are private so deferred work cannot retag an event
+/// with a later station or migration generation.
+#[derive(Debug)]
+pub struct CapturedEvent {
+    ticket: Ticket,
+    boot: BootIdentity,
+    at: Stamp,
+    payload: EventPayload,
+}
+
+impl CapturedEvent {
+    /// Exact transaction captured at ingress, including station incarnation.
+    #[must_use]
+    pub const fn ticket(&self) -> Ticket {
+        self.ticket
+    }
 }
 
 /// Independently held producer barriers. The adapter must keep each
@@ -355,7 +454,6 @@ struct Pending {
     ticket: Ticket,
     old: Resolved,
     new: Resolved,
-    binding: Binding,
     started: Stamp,
     timeout_ns: NonZeroU64,
     phase: Phase,
@@ -364,7 +462,6 @@ struct Pending {
     response: ResponseState,
     members: MigrationMembers,
     fences: [u8; HARDWARE_LINKS],
-    event_devices: u8,
     reset_required: bool,
 }
 
@@ -408,25 +505,6 @@ impl Pending {
 
     fn fenced(&self) -> bool {
         self.all_fenced(ALL_FENCES)
-    }
-
-    fn check_event_barrier(&mut self, boot: BootIdentity) -> Result<(), Error> {
-        if self
-            .members
-            .boots
-            .iter()
-            .enumerate()
-            .any(|(index, original)| {
-                *original == Some(boot) && self.event_devices & (1u8 << index) != 0
-            })
-        {
-            // A supposedly held ingress barrier did not exclude an original
-            // event. None of the recorded barriers can justify reopening.
-            self.phase = Phase::Recovery;
-            self.reset_required = true;
-            return Err(Error::FenceViolation);
-        }
-        Ok(())
     }
 }
 
@@ -518,7 +596,7 @@ impl Owner {
         {
             return Err(Error::Unsupported);
         }
-        let (generation, members) = registry.reserve_migration(old, new)?;
+        let (generation, members) = registry.reserve_migration(old, new, binding)?;
         let ticket = Ticket {
             station: old.station,
             generation,
@@ -527,7 +605,6 @@ impl Owner {
             ticket,
             old,
             new,
-            binding,
             started,
             timeout_ns,
             phase: Phase::Prepared,
@@ -536,7 +613,6 @@ impl Owner {
             response: ResponseState::Idle,
             members,
             fences: [0; HARDWARE_LINKS],
-            event_devices: 0,
             reset_required: false,
         };
         self.pending = Some(pending);
@@ -590,14 +666,24 @@ impl Owner {
     ///
     /// # Errors
     /// Wrong ticket/phase or elapsed deadline.
-    pub fn published(&mut self, ticket: Ticket, now: Stamp) -> Result<(), Error> {
+    pub fn published(
+        &mut self,
+        ticket: Ticket,
+        registry: &mut Registry<'_>,
+        now: Stamp,
+    ) -> Result<(), Error> {
         let p = self.pending(ticket)?;
         if p.phase != Phase::Prepared {
             return Err(Error::State);
         }
-        // Publication already happened; an ambiguous clock must not permit
-        // a prepublication withdrawal.
+        // Publication already happened. Arm ingress under the same registry
+        // serialization as the doorbell; a deferred event captured earlier
+        // must never become valid merely because delivery was delayed.
         p.phase = Phase::Published;
+        if let Err(error) = registry.arm_migration_ingress(ticket.station, ticket.generation) {
+            p.phase = Phase::Recovery;
+            return Err(error.into());
+        }
         if let Err(e) = p.expired(now) {
             p.phase = Phase::Recovery;
             return Err(e);
@@ -643,8 +729,11 @@ impl Owner {
     ///
     /// # Errors
     /// Stale ticket.
-    pub fn abort(&mut self, ticket: Ticket) -> Result<(), Error> {
+    pub fn abort(&mut self, ticket: Ticket, registry: &mut Registry<'_>) -> Result<(), Error> {
         self.pending(ticket)?.phase = Phase::Recovery;
+        // Publication may have occurred. Retain the original ingress
+        // binding so a later event can disprove a recorded recovery fence.
+        registry.arm_migration_ingress(ticket.station, ticket.generation)?;
         Ok(())
     }
 
@@ -665,76 +754,56 @@ impl Owner {
         Ok(self.pending(ticket)?.status)
     }
 
-    /// Accept an HTT indication from its original captured boot.
+    /// Deliver an owned event captured by the original ordered ingress.
+    /// The caller holds the shared registry lock through capture and/or
+    /// dispatch; queued evidence retains the original generation and time.
     ///
     /// # Errors
-    /// Stale ticket/boot, wrong identity, duplicate or invalid phase/time.
-    pub fn indicate(
+    /// Stale transaction, premature or post-fence event, duplicate evidence,
+    /// invalid phase or elapsed/ambiguous deadline.
+    pub fn deliver(
         &mut self,
-        ticket: Ticket,
-        boot: BootIdentity,
-        event: Indication,
-        now: Stamp,
+        registry: &mut Registry<'_>,
+        event: CapturedEvent,
     ) -> Result<(), Error> {
-        let p = self.pending(ticket)?;
-        if p.phase == Phase::Prepared {
-            return Err(Error::State);
-        }
-        if boot != p.binding.htt_boot || event != p.binding.indication {
-            return Err(Error::Identity);
-        }
-        p.check_event_barrier(boot)?;
-        if p.phase != Phase::Published {
-            return Err(Error::State);
-        }
-        p.expired(now)?;
-        if p.indication.is_some() {
-            return Err(Error::Duplicate);
-        }
-        p.indication = Some(event);
-        Ok(())
-    }
-
-    /// Join exactly one original WMI status. A failed result retains all
-    /// ownership until an independent recovery/restore.
-    ///
-    /// # Errors
-    /// Stale ticket/target, missing peer entry, duplicate or wrong phase/time.
-    pub fn complete(
-        &mut self,
-        ticket: Ticket,
-        vif: VifTarget,
-        event: Completion<'_>,
-        now: Stamp,
-    ) -> Result<(), Error> {
-        let p = self.pending(ticket)?;
-        if p.phase == Phase::Prepared {
-            return Err(Error::State);
-        }
-        if vif != p.binding.completion || u32::from(event.vdev) != vif.vdev {
-            return Err(Error::Identity);
-        }
-        let s = event
-            .entries()
-            .find(|s| Some(s.mld) == p.old.mld)
-            .ok_or(Error::Identity)?;
-        p.check_event_barrier(vif.radio.boot)?;
-        if p.phase != Phase::Published {
-            return Err(Error::State);
-        }
-        p.expired(now)?;
-        if let Some(original) = p.status {
-            // Duplicate identical observations cannot advance ownership.
-            // Conflicting terminal results make the actual firmware state
-            // uncertain, even if the first result reported success.
-            if original.code != s.code {
-                p.phase = Phase::Recovery;
-            }
-            return Err(Error::Duplicate);
-        }
-        p.status = Some(s);
-        if s.code != 0 {
+        let p = self.pending(event.ticket)?;
+        if registry.observe_migration_event(
+            event.ticket.station,
+            event.ticket.generation,
+            event.boot,
+        )? {
+            // A correlated event before publication or after a held ingress
+            // barrier disproves ordered event retirement, even if dispatch
+            // was deferred. The registry already retains the fault.
             p.phase = Phase::Recovery;
+            p.reset_required = true;
+            return Err(Error::FenceViolation);
+        }
+        if p.phase != Phase::Published {
+            return Err(Error::State);
+        }
+        p.expired(event.at)?;
+        match event.payload {
+            EventPayload::Indication(indication) => {
+                if p.indication.is_some() {
+                    return Err(Error::Duplicate);
+                }
+                p.indication = Some(indication);
+            }
+            EventPayload::Completion(status) => {
+                if let Some(original) = p.status {
+                    // Conflicting terminal results make actual firmware
+                    // ownership uncertain, even after an initial success.
+                    if original.code != status.code {
+                        p.phase = Phase::Recovery;
+                    }
+                    return Err(Error::Duplicate);
+                }
+                p.status = Some(status);
+                if status.code != 0 {
+                    p.phase = Phase::Recovery;
+                }
+            }
         }
         Ok(())
     }
@@ -744,7 +813,11 @@ impl Owner {
     ///
     /// # Errors
     /// Stale ticket/route, duplicate domain or unpublished transaction.
-    pub fn fenced(&mut self, registry: &Registry<'_>, receipt: FenceReceipt) -> Result<(), Error> {
+    pub fn fenced(
+        &mut self,
+        registry: &mut Registry<'_>,
+        receipt: FenceReceipt,
+    ) -> Result<(), Error> {
         let p = self.pending(receipt.ticket)?;
         if p.phase == Phase::Prepared {
             return Err(Error::State);
@@ -770,10 +843,14 @@ impl Owner {
         if p.fences[index] & bit != 0 {
             return Err(Error::Duplicate);
         }
-        p.fences[index] |= bit;
         if receipt.producer == Producer::Events {
-            p.event_devices |= 1u8 << route.spec.device;
+            registry.hold_migration_events(
+                receipt.ticket.station,
+                receipt.ticket.generation,
+                route.spec.device,
+            )?;
         }
+        p.fences[index] |= bit;
         Ok(())
     }
 
