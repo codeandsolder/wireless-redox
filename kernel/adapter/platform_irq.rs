@@ -87,9 +87,9 @@ fn direct(device: &DeviceRef, boot: BootIdentity) -> Result<Routing> {
             kernel::c_str!("rxdma2host-monitor-destination-mac1"),
         )?,
     };
-    let routing = Routing::direct(ce, dp, umac_reset_irq(device)?).map_err(|_| EINVAL)?;
-    report_reset(boot, &routing);
-    Ok(routing)
+    let reset = umac_reset_irq(device)?;
+    report_reset(boot, reset);
+    Routing::direct(ce, dp, reset).map_err(|_| EINVAL)
 }
 
 // Keep the full allocation off the HIF startup stack. The device
@@ -139,9 +139,10 @@ fn hybrid(device: &DeviceRef, boot: BootIdentity) -> Result<(KBox<Domain>, Routi
             },
         };
     }
-    let routing = Routing::hybrid(&domain.vectors, umac_reset_irq(device)?).map_err(|_| EINVAL)?;
+    let reset = umac_reset_irq(device)?;
+    report_reset(boot, reset);
+    let routing = Routing::hybrid(&domain.vectors, reset).map_err(|_| EINVAL)?;
     report_vectors(boot, &domain.vectors);
-    report_reset(boot, &routing);
     Ok((domain, routing))
 }
 
@@ -160,8 +161,8 @@ fn report_vectors(boot: BootIdentity, vectors: &[Vector; HYBRID_COUNT]) {
 }
 
 #[inline(never)]
-fn report_reset(boot: BootIdentity, routing: &Routing) {
-    if let Some(irq) = routing.umac_reset_irq() {
+fn report_reset(boot: BootIdentity, reset: Option<NonZeroU32>) {
+    if let Some(irq) = reset {
         pr_info!(
             "Wave7 named UMAC reset candidate: boot={:?} irq={}\n",
             boot,
