@@ -434,10 +434,7 @@ mod production {
         let mut registry = authority.registry();
         let mut router = checked(Router::new(
             NS,
-            Device {
-                radio: NS.saturating_add(5),
-                supported: false,
-            },
+            wireless_cfg80211::runtime::production::NoGlobal,
             Vec::from([const { DeviceSlot::EMPTY }; 2]),
             vec![WorkSlot::EMPTY],
         ))?;

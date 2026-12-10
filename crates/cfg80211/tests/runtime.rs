@@ -117,7 +117,7 @@ fn rf_authority() -> Test<Rf> {
         rf::History::fresh(NS, 0, [rf::DfsSlot::empty(); 2]).map_err(|(e, _)| format!("{e:?}"))?;
     let policy = rf::Policy {
         channels: &CHANNELS,
-        kernel: rf::Source::constraints(&RULES),
+        kernel: wireless_cfg80211::regulatory::HostDomain::Managed(rf::Source::constraints(&RULES)),
         firmware: rf::Source::constraints(&RULES),
         board: rf::Source::constraints(&RULES),
         environment: rf::Environment::Indoor,

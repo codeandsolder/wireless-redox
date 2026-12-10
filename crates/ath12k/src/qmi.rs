@@ -7,6 +7,8 @@
 //! QRTR endpoints and transaction lifetime belong to the transport. This module
 //! validates wire data without allocating or interpreting DMA addresses.
 
+pub mod diagnostic;
+
 /// QRTR service number for the WLAN firmware service.
 pub const WLFW_SERVICE: u32 = 0x45;
 /// WLAN firmware service protocol version.
@@ -39,6 +41,10 @@ impl MessageId {
     pub const WLAN_CONFIG: Self = Self(0x23);
     /// Configure firmware logging.
     pub const WLAN_INI: Self = Self(0x2f);
+    /// Read one or more firmware-diagnostic bytes.
+    pub const ATHDIAG_READ: Self = Self(0x30);
+    /// Write diagnostic bytes through firmware.
+    pub const ATHDIAG_WRITE: Self = Self(0x31);
     /// Query the hybrid device BAR.
     pub const DEVICE_INFO: Self = Self(0x4c);
     /// Query target capabilities and hardware identity.
