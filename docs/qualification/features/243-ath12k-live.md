@@ -148,8 +148,10 @@ TXDESC, first queue, count). Native EDMA validates disjoint rings,
 queues and named level-high IRQs (rxfill, txcmpl, rxdesc). TXDESC has
 no dedicated IRQ. Resources are intentionally inactive; the native
 owner now has a consumer resource-acquisition API in OpenWrt PR #63,
-with inactive registration and RXFILL staging in OpenWrt PR #65;
-active start/stop and a qualified fabric fence remain open.
+with inactive registration and RXFILL staging in merged PR #65,
+group-held lifetime in #66, and local start/stop, runtime refill,
+completion and peer-cursor exchange in #67. The actual WLAN-side
+activation and a qualified bilateral fabric fence remain open.
 These tuples do not qualify assignment of a specific node to either
 physical WLAN device, or WLAN direct-switch MSI routing.
 
@@ -164,9 +166,11 @@ native EDMA owner, not create a second register or DMA owner:
    (merged PR #64, patches 0511/0512, main a1a29f1d93).
    Physical WLAN identity, firmware and interrupt routing remain to be
    qualified.
-2. Inactive ring registration, original initial indices and ordered
-   RXFILL publication are implemented in PR #65 (patch 0513). Active
-   producer/consumer exchange and completion callbacks remain to integrate.
+2. Inactive registration and initial RXFILL (#65, 0513), group-held
+   provider lifetime (#66, 0514), and local runtime ring operations
+   (#67, 0515) are merged. The native WLAN adapter binds these APIs
+   to the original lease and geometry; the WLAN SRNG and packet-owner
+   runtime, and production callback scheduling, remain to integrate.
 3. Close ingress and steering, stop both engines, join interrupts,
    deferred callbacks and packet cleanup; retain partial initialization
    on uncertainty. Qualify actual fabric exclusion and reset behavior.
@@ -300,7 +304,7 @@ this probe. No actual provider-backed frontend has been activated.
 
 PR #64 merged at a1a29f1d93ff839c3b7a68d6e2f46f5af2197b76.
 [PR #65](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/65),
-commit 03068daadb36e3f5050e42c8bfd96e9a70c2942d, adds patch 0513 to
+merged at 0035e6677f, adds patch 0513 to
 that original EDMA driver. No separate MMIO owner is introduced.
 
 Registration accepts only leased, prepared, disabled, empty rings with
@@ -349,3 +353,130 @@ exclude both actual producer domains, join callbacks and retire packet
 ownership. Do not globally reset EDMA beneath ordinary Ethernet users.
 Physical radio/node assignment and MSI remain unqualified; #311 remains
 the baseline prerequisite.
+
+
+## Provider lifetime and runtime ring operations (2026-12-10)
+
+* OpenWrt [#66](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/66)
+  merged at 5c3d23904a8971ce9de21125028ee25e752c0896 (0514).
+  A group hold pins the original provider module, both device identities
+  and the heap-backed node lease. Unexpected unbind with a group-held
+  lease closes operations and quarantines the DS domain across reprobe,
+  retaining DMA backing. Scoped ring retirement does not release the
+  group hold. The original provider stamps a binding generation.
+* Native commit 5ab12c6a binds the group-owned lease to the exact
+  dedicated cookie-pool inventory: transactional issue, exact handback,
+  and release after group drain. The previous ARM64 exact adapter
+  build passed.
+* OpenWrt [#67](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/67)
+  merged at fd850442bedaaaf8f7a5c90ad9e9f9891cf2ed77 (0515).
+  Group-held registration and prefill are prerequisites to local
+  poll-only EDMA start. Exposure is latched before the first enable
+  write, including ambiguous errors. Stop closes runtime operations
+  and attempts each independent leased control, retaining on failure.
+  RXDESC/RXFILL disable acknowledgement and TXDESC enable-clear
+  observations are expressly local observations, not fabric fences.
+  Scoped retirement additionally requires externally established
+  bilateral exclusion, callback join and packet-owner retirement.
+  It aligns writable cursors to final hardware-owned indices, retaining
+  snapshots across partial restore rather than rewinding hardware.
+* Runtime refill admits space only after the hardware consumer has
+  advanced within the previous published prefix. TXCMPL copies all
+  four words after producer observation and a DMA read barrier,
+  rejects nonzero opaque-high or MORE bit 30, and only returns the
+  completion after a checked consumer write. Status words remain
+  available to the caller. An uncertain advance retains the packet.
+  Stock qca-nss-dp.ko c208 reads producer, c2cc copies opaque word
+  zero, c324 advances consumer, c338 calls release callback; stock
+  release is terminal even for a reported transmit error.
+* The shared ring exchange validates both host advances against
+  the last returned peer observation and both actual hardware
+  advances against the prior published host cursors, including wrap
+  and one-empty-slot capacity. A partial write closes both directions;
+  no returned observation is published on failure. Stock EDMA
+  c0a4/c0d4 read RXDESC producer/TXDESC consumer and c348/c43c
+  write TXDESC producer/RXDESC consumer. No CPU access to the shared
+  descriptor pages is required.
+* Native commit fa970bbe binds start, stop, stop observation, peer
+  exchange and completion to the same retained provider lease. It
+  converts entry indices to WLAN DWORD offsets and validates all
+  registration indices against retained ring geometry. Scoped retire
+  clears geometry only after successful provider retirement.
+  The local stop operation cannot implement Backend::fenced.
+
+Validation: #66 and #67 passed all required hosted checks. #67
+actual-source fixture passed 72 read and 24 write registration faults,
+15 ambiguous start cases, five stop faults, eight completion faults,
+six invalid cursor advances and ten exchange I/O faults, in addition
+to normal wrap, refill, restart and lifetime cases. ARM64 composite
+qcom-ppe.o compiled/linked; all five new symbols exported. Native
+wireless_ath12k.o, ath12k_adapter_check.o, probe_helper.o built using
+the managed production toolchain and private DMA declaration overlay.
+37 focused Rust tests passed (12 cookie_hw, 23 ppe_direct_switch,
+2 rx_owner). This validates implementation and ABI compilation,
+not live forwarding or full active frontend code generation.
+
+## WLAN-side physical SRNG identity and halt evidence
+
+Pinned backports-7.2.tar.zst SHA-256
+6ec76a4cb0988b5382b2fc5053610a56ada90b8ef6a5a4f2807cd433badb9454.
+The archive is available in Acer's acer-wave7-openwrt-current/dl.
+OpenWrt patch 780 and stock qca_ol.ko (0.6.7)
+hw_srng_table_6432 (.data 0x9818, 0x3f0 bytes, 36-byte entries)
+agree on the two actual shared-ring register blocks:
+
+| Ring | Physical ID | Base register | HP register | WLAN direction |
+| --- | ---: | --- | --- | --- |
+| REO2PPE | 10 | 0xa38938 | 0xa3b090 | Destination |
+| PPE2TCL | 30 | 0xa44c58 | 0xa46038 | Source |
+| WBM2SW6 | 134 | 0xa350d8 | 0xa370f8 | Destination |
+
+The first two are stock table entries 21/22 (0x9b0c/0x9b30),
+eight DWORDs, one ring each. WBM2SW6 is index 6 of stock table
+entry 13 (0x99e8: start ID 128, eight rings, eight DWORDs, base
+0xa34e08, HP 0xa370c8, strides 0x78/8). It is **not**
+WBM_PPE_RELEASE ID 123: stock table entry 23 has no local
+register block; upstream HAL identifies it as a different source
+ring. The physical ID and direction distinction must survive
+native ring planning. Stock wifi_3_0.ko dp_soc_srng_init_be
+0xca2c0 registers the provider, 0xca308 initializes type 21 using
+the second returned index, 0xca390 initializes type 22 using the
+first, and 0xca410 initializes type 13 with ring index 6. The stock
+release ring therefore does not collide with ordinary WBM2SW0..3,5.
+Do not infer the SW6 cookie-conversion enable field or MSI from
+ordinary-ring arithmetic alone.
+
+The shared primaries are already mapped streaming DMA pages when
+WLAN initialization begins. The ordinary srng_hw::Plan::initialize
+CPU-zeroes ring and remote words and assumes initial zero cursors;
+it must not be used unchanged for the external shared primaries.
+Use the original provider's initialized backing and agreed initial
+index (converted to DWORDs); initialize only the WLAN-owned
+writeback words and registers before enabling the matching ring.
+Retain all mappings on partial programming. Next, implement this
+common external-ring initialization path and wire the actual
+WLAN pointer owners without introducing a second MMIO owner.
+
+Stock qca_ol.ko QCN6432 halt functions:
+0xf0164 get, 0xf0aec set, 0xf0d00 reset, 0xf0f14 done.
+All access device-relative 0xa44020; get masks bit 10 (0x400),
+set RMW sets bit 10, reset clears it, done extracts bit 18
+(0x40000). The stock accesses use its established window routing
+and barriers; native must serialize the RMW through its original
+MMIO owner and distinguish request from acknowledged halt.
+hal_reo_config_reo2ppe_dest_info_6432 0xf0040 writes 0x2000 to
+0xa38cf0; do not treat that write as a halt/fence. Stock
+wifi_3_0.ko dp_ppeds_stop_soc_be 0xd6684 sets stop admission at
+0xd66c8, conditionally disables NAPI at 0xd66f8, calls
+ppe_ds_wlan_instance_stop at 0xd6710, then resets descriptors
+outside UMAC reset. qca-nss-ppe-ds.ko b6c..cf8 closes polling,
+c98 cancels its timer, cac calls original EDMA stop.
+This is evidence of local control and callback sequence, not a
+complete hardware fabric fence. The WLAN halt bit does not prove
+REO producer exclusion, completion of all posted DMA or EDMA
+fabric exclusion. No physical hardware was modified.
+
+Remaining: original WLAN SRNG initial programming and pointer
+owners, qualified physical radio/node mapping and interrupt
+routing, dedicated packet runtime/VP bridge admission, and actual
+bilateral fence/physical forwarding under #311/#354/#355.
