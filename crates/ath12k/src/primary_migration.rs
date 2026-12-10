@@ -29,6 +29,8 @@ pub enum Error {
     State,
     /// Repeated or contradictory evidence.
     Duplicate,
+    /// An original event arrived after its producer barrier was recorded.
+    FenceViolation,
     /// Deadline elapsed.
     Timeout,
     /// Clock domain or elapsed time is ambiguous.
@@ -371,6 +373,7 @@ struct Pending {
     status: Option<Status>,
     response: ResponseState,
     fences: [u8; 2],
+    reset_required: bool,
 }
 
 impl Pending {
@@ -404,6 +407,22 @@ impl Pending {
 
     const fn fenced(&self) -> bool {
         self.fences[0] == ALL_FENCES && self.fences[1] == ALL_FENCES
+    }
+
+    fn check_event_barrier(&mut self, boot: BootIdentity) -> Result<(), Error> {
+        let bit = 1u8 << (Producer::Events as u8);
+        if [self.old, self.new]
+            .iter()
+            .zip(self.fences)
+            .any(|(route, fence)| route.boot == boot && fence & bit != 0)
+        {
+            // A supposedly held ingress barrier did not exclude an original
+            // event. None of the recorded barriers can justify reopening.
+            self.phase = Phase::Recovery;
+            self.reset_required = true;
+            return Err(Error::FenceViolation);
+        }
+        Ok(())
     }
 }
 
@@ -524,6 +543,7 @@ impl Owner {
             status: None,
             response: ResponseState::Idle,
             fences: [0; 2],
+            reset_required: false,
         };
         pending.live(registry)?;
         self.serial = serial.get();
@@ -642,11 +662,15 @@ impl Owner {
         now: Stamp,
     ) -> Result<(), Error> {
         let p = self.pending(ticket)?;
-        if p.phase != Phase::Published {
+        if p.phase == Phase::Prepared {
             return Err(Error::State);
         }
         if boot != p.binding.htt_boot || event != p.binding.indication {
             return Err(Error::Identity);
+        }
+        p.check_event_barrier(boot)?;
+        if p.phase != Phase::Published {
+            return Err(Error::State);
         }
         p.expired(now)?;
         if p.indication.is_some() {
@@ -669,7 +693,7 @@ impl Owner {
         now: Stamp,
     ) -> Result<(), Error> {
         let p = self.pending(ticket)?;
-        if p.phase != Phase::Published {
+        if p.phase == Phase::Prepared {
             return Err(Error::State);
         }
         if vif != p.binding.completion || u32::from(event.vdev) != vif.vdev {
@@ -679,6 +703,10 @@ impl Owner {
             .entries()
             .find(|s| Some(s.mld) == p.old.mld)
             .ok_or(Error::Identity)?;
+        p.check_event_barrier(vif.radio.boot)?;
+        if p.phase != Phase::Published {
+            return Err(Error::State);
+        }
         p.expired(now)?;
         if let Some(original) = p.status {
             // Duplicate identical observations cannot advance ownership.
@@ -840,7 +868,7 @@ impl Owner {
         restore: impl FnOnce(Resolved) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let p = self.pending(ticket)?;
-        if p.phase != Phase::Recovery || !p.fenced() {
+        if p.phase != Phase::Recovery || !p.fenced() || p.reset_required {
             return Err(Error::State);
         }
         if registry.live_link(p.old.link)? != p.old || !registry.associated(p.old.link)? {

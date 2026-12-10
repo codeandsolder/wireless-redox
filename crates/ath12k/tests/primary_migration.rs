@@ -781,3 +781,55 @@ fn contradictory_firmware_result_invalidates_original_success() -> Result<(), St
         Ok(())
     })
 }
+
+#[test]
+fn original_event_after_held_ingress_barrier_requires_physical_retirement() -> Result<(), String> {
+    with_links(|registry, old, new| {
+        for recovering in [false, true] {
+            for htt in [false, true] {
+                let mut owner = checked(Owner::new(ONE, registry, old))?;
+                let ticket = begin(&mut owner, registry, new)?;
+                if recovering {
+                    checked(owner.published(ticket, stamp(101)))?;
+                    checked(owner.abort(ticket))?;
+                    data_fences(&mut owner, ticket, old, new)?;
+                    event_fences(&mut owner, ticket, old, new)?;
+                } else {
+                    ready(&mut owner, registry, ticket, old, new)?;
+                }
+                let result = if htt {
+                    owner.indicate(ticket, boot(2), IND, stamp(105))
+                } else {
+                    owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(105))
+                };
+                assert_eq!(result, Err(Error::FenceViolation));
+                assert_eq!(owner.phase(), Phase::Recovery);
+                let mut reopened = false;
+                assert_eq!(
+                    owner.restored(ticket, registry, |_| {
+                        reopened = true;
+                        Ok(())
+                    }),
+                    Err(Error::State)
+                );
+                assert_eq!(
+                    owner.commit(ticket, registry, stamp(106), |_| {
+                        reopened = true;
+                        Ok(())
+                    }),
+                    Err(Error::State)
+                );
+                assert!(!reopened);
+                assert_eq!(owner.admitted(registry), None);
+                let mut boots = [None; platform::MAX_DEVICES];
+                boots[0] = Some(boot(0));
+                boots[2] = Some(boot(2));
+                let proof = physical_fence(&boots)?;
+                checked(owner.retire(ticket, proof.quiesced().ok_or("complete fence")?))?;
+                assert_eq!(owner.phase(), Phase::Retired);
+                assert_eq!(owner.admitted(registry), None);
+            }
+        }
+        Ok(())
+    })
+}
