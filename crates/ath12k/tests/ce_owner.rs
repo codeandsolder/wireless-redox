@@ -1393,13 +1393,45 @@ fn radio_initialized_from(
     radio_initialized_from_with_ul(transport, wmi, false)
 }
 
+// A separate fixture, so the ordinary startup does not silently gain
+// an experimental firmware service.
+fn discover_manual_ul(
+    transport: &mut wireless_ath12k::transport::Transport,
+    boot: BootIdentity,
+    endpoint: Endpoint,
+) -> Result<(), String> {
+    use wireless_ath12k::wmi::{MessageId, Tag};
+    use wmi_fixture::{discovery_events, event, htc_event, record};
+
+    let mut fixed = [0; 32];
+    fixed[9] = 4;
+    let mut base = [0; 32];
+    base[24] = 4; // HE service 98
+    let base = event(
+        MessageId::SERVICE_READY,
+        &[
+            record(Tag::SERVICE_READY, &fixed)?,
+            record(Tag::ARRAY_U32, &base)?,
+        ],
+    );
+    let extended = event(
+        MessageId::SERVICE_AVAILABLE,
+        &[record(Tag(0x10), &[0, 0, 0, 0x1_0000])?],
+    );
+    let [_, phy] = discovery_events()?;
+    for payload in [base, extended, phy] {
+        check(transport.receive(boot, 2, &htc_event(endpoint, &payload)?, None))?;
+    }
+    Ok(())
+}
+
 fn radio_initialized_from_with_ul(
     mut transport: Transport,
     wmi: Endpoint,
     manual_ul: bool,
 ) -> Result<(Transport, Endpoint), String> {
     let plan = if manual_ul {
-        wmi_fixture::discover_manual_ul(&mut transport, PIPE.boot, wmi)?;
+        discover_manual_ul(&mut transport, PIPE.boot, wmi)?;
         check(transport.wmi_plan(
             wireless_ath12k::ce_hw::Chip::Qcn6432,
             wireless_ath12k::wmi_init::MemoryProfile::Low256,

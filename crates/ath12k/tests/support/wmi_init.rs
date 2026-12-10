@@ -17,7 +17,7 @@ fn tlv(tag: Tag, value: &[u8]) -> Result<Vec<u8>, String> {
     Ok(buffer)
 }
 
-fn record(tag: Tag, words: &[u32]) -> Result<Vec<u8>, String> {
+pub fn record(tag: Tag, words: &[u32]) -> Result<Vec<u8>, String> {
     tlv(
         tag,
         &words
@@ -27,7 +27,7 @@ fn record(tag: Tag, words: &[u32]) -> Result<Vec<u8>, String> {
     )
 }
 
-fn event(id: MessageId, records: &[Vec<u8>]) -> Vec<u8> {
+pub fn event(id: MessageId, records: &[Vec<u8>]) -> Vec<u8> {
     let mut out = wmi::Header { id, upper: 0 }.to_wire().to_vec();
     for record in records {
         out.extend_from_slice(record);
@@ -153,36 +153,6 @@ pub fn live_plan(
     discover(transport, boot, endpoint)?;
     check(transport.wmi_plan(Chip::Qcn6432, profile, Decap::NativeWifi))?
         .ok_or_else(|| "complete discovery".into())
-}
-
-// A separate fixture, so the ordinary startup does not silently gain
-// an experimental firmware service.
-#[allow(dead_code)]
-pub fn discover_manual_ul(
-    transport: &mut wireless_ath12k::transport::Transport,
-    boot: BootIdentity,
-    endpoint: Endpoint,
-) -> Result<(), String> {
-    let mut fixed = [0; 32];
-    fixed[9] = 4;
-    let mut base = [0; 32];
-    base[24] = 4; // HE service 98
-    let base = event(
-        MessageId::SERVICE_READY,
-        &[
-            record(Tag::SERVICE_READY, &fixed)?,
-            record(Tag::ARRAY_U32, &base)?,
-        ],
-    );
-    let extended = event(
-        MessageId::SERVICE_AVAILABLE,
-        &[record(Tag(0x10), &[0, 0, 0, 0x1_0000])?],
-    );
-    let [_, phy] = discovery_events()?;
-    for payload in [base, extended, phy] {
-        check(transport.receive(boot, 2, &htc_event(endpoint, &payload)?, None))?;
-    }
-    Ok(())
 }
 
 pub fn ready(endpoint: Endpoint, status: u32) -> Result<Vec<u8>, String> {
