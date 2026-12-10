@@ -515,6 +515,54 @@ check_policy() {
     ' sh "$boot" "$root" "$module" "$layout" || fail "invalid boot policy or competing autoload: $root"
 }
 
+# The diagnostic's physical admission is owned by the actual installed
+# preinit/init scripts, not just the marker and configuration. Verify
+# their original committed bytes, executable modes and service links
+# independently of the signed APK/root replay. A stale but signed
+# base-files package must not satisfy a corrected OpenWrt source pin.
+check_coldboot_policy_source() (
+    local tree=$1 revision=$2 root=$3 scratch=$4
+    local prefix=target/linux/qualcommbe/ipq53xx/base-files
+    local entry meta mode kind object path target actual
+    local count=0
+    git -C "$tree" ls-tree -rz "$revision" -- \
+        "$prefix/etc/init.d" "$prefix/etc/rc.d" \
+        "$prefix/lib/functions" "$prefix/lib/preinit" > "$scratch/boot-policy-source.tree" ||
+        fail 'cannot enumerate original diagnostic boot policy'
+    while IFS= read -r -d '' entry; do
+        meta=${entry%%$'\t'*}
+        path=${entry#*$'\t'}
+        read -r mode kind object <<< "$meta"
+        [[ "$kind" == blob && "$path" == "$prefix/"* ]] ||
+            fail 'invalid original diagnostic boot-policy entry'
+        path=${path#"$prefix/"}
+        target="$root/$path"
+        git -C "$tree" cat-file blob "$object" > "$scratch/boot-policy-source.blob" ||
+            fail "cannot read original diagnostic boot policy: $path"
+        case "$mode" in
+            100644|100755)
+                test -f "$target" && test ! -L "$target" ||
+                    fail "missing regular installed boot policy: $path"
+                actual=$(stat -c '%a' "$target") || return 1
+                [[ "$actual" == "${mode#100}" ]] ||
+                    fail "installed boot policy mode differs: $path"
+                cmp -s "$scratch/boot-policy-source.blob" "$target" ||
+                    fail "installed boot policy bytes differ: $path"
+                ;;
+            120000)
+                test -L "$target" ||
+                    fail "missing installed boot-policy link: $path"
+                readlink -n "$target" | cmp -s "$scratch/boot-policy-source.blob" - ||
+                    fail "installed boot-policy link differs: $path"
+                ;;
+            *) fail "unsupported original boot-policy mode: $path ($mode)" ;;
+        esac
+        count=$((count + 1))
+    done < "$scratch/boot-policy-source.tree"
+    (( count > 0 )) || fail 'missing original diagnostic boot policy'
+    printf 'Exact committed diagnostic boot policy: %s entries\n' "$count"
+)
+
 check_source_archive() (
     local repo=$1 tree=$2 archive=$3 source_revision=$4 work=$5 prepared=$6 module=$7 prefix
     # Verify the exact extracted source against the pinned Git tree,

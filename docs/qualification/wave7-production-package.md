@@ -1934,3 +1934,32 @@ Complete new kernel, kernel package refresh, actual native Kbuild/APK,
 root installation, linked RAM FIT and full admission remain required
 before handing the new image to #404. No physical deployment and no
 changes to the historical image or production build tree.
+
+### Corrected runtime-policy source and target userspace admission
+
+The new diagnostic gate now reads all six original tracked lifecycle
+entries from the exact OpenWrt commit (init/rc.d and lib/functions/preinit)
+and compares installed regular-file bytes, executable modes and the
+service symlink target independently of signed package/root replay.
+The current actual signed base-files APK passes; the original signed
+base-files APK is rejected against f3b470d063. The same test rejects
+modified bytes, wrong mode, replaced regular file by symlink, redirected
+service and disabled service. Both original archive signatures pass.
+
+The new native package's actual Prepare rule extracted a7ec8b6f;
+independent Git/archive/prepared source inventory and real mutation
+regressions pass again for all 1164 paths. Target ARM64 BusyBox 1.38.0
+under qemu-user executes the new late-seal policy from the actual
+signed base-files APK in a temporary copy of the historical root.
+All external identity parser utilities use installed target BusyBox;
+only IP-address and mount effects are mocked, with actual ip option
+syntax separately executed read-only. Missing wired readiness/address,
+running UserPD, active watchdog, failed and ineffective remount and
+consumed attempt are rejected. Successful seal clears panic to zero,
+verifies read-only mount and does not reserve the attempt; one-shot
+admission and actual iw/hostapd/supplicant feature tests also pass.
+Initial test harness variable shadowing under ash was corrected by
+using a distinct emulator image-root variable; no production change.
+Temporary copies removed. Logs: boot-policy-source-test.log,
+new-source-inventory-test.log, target-busybox-seal-test-retry.log.
+Repeat on the complete new installed root before full FIT admission.
