@@ -970,3 +970,88 @@ PHC. Typed PPDU #259 and concrete group composition #355 retain
 separate ownership. Actual native WMI exchange, fractional phase,
 calibrated TX/RX boundaries, device continuity and userspace PHC
 semantics remain physical/upper integration requirements.
+
+## 2026-12-10 — independent combined clock/PPDU integration preview
+
+Branch integration/clock-ppdu-20261210 is a separate preview, not
+an alternative publication gate. Both original serial candidates
+remain under the coordinator: #224 job 228 source 4b0f5b90,
+#259 job 230 source 99a25b8d. e43adb68 merges those exact sources,
+preserving both distinct original typed events, native CE5 versus
+negotiated HTC framing/credit handling, and all independent CE tests.
+a29d04fa removes duplicate payload conversion helpers.
+9d785153 updates the PPDU regression to the corrected original WBM
+buffer_timestamp name. No duplicate clock or PPDU parser or accounting.
+05539279 reconciles published WMI echo main 96fcc41a, preserving
+its original receipt ownership, tests and native codegen probe;
+d71ce625 factors the enlarged ingress conversion.
+
+c8f8ad1e adds PacketField::PpduStart and PacketEvidence::ppdu_start
+from LocalReport's validated common/physical ingress. The full64
+start is extracted only when the original high word exists, distinct
+from the 32-bit report-header timestamp. Exact one-microsecond raw
+count scale is checked at PacketBinding construction. No automatic
+clock-domain selection or RF boundary from a physical radio selector.
+Transport::inspect_wbe_ppdu checks original boot, active published
+subscription and independent wire/physical route before returning
+LocalReport; existing peer-specific lookup reuses it. Controller::
+inspect_wbe_ppdu_start parses the explicitly selected WBE profile,
+then copies value-only evidence under original ingress admission;
+no peer lock, raw MMIO owner, hardware mutation or allocation in
+the new path. Original protocol.receive receives the exact controller
+boot separately from Event and CpuPacket. Qualification and mapping
+fit happen outside ingress ownership. The original boot remains
+mandatory; a later generation cannot reuse the evidence.
+
+Original full PPDU regression fixtures (all 392 bytes, extracted
+from verified capture envelopes, not regenerated from expected values):
+- Positive receipt beacon-monitor/htt/reports.bin SHA256
+  d9ee8e56b36ab90666049b77591e1eabae6f61bd23d7719a85c1847e6045433e:
+  IPQ payload6712 PPDU192 SHA256
+  56af99ca4e1c00b2f1dbe7bbce8047d3f77c919e8d2461c93cb2b32039874fac;
+  QCN payload40444 PPDU2097374 SHA256
+  8ced08e4249507bbc66fec227dba266f9d298bcb16d2d920b83f281a0d0b2d2f.
+- Negative receipt combined-capture/run-1728/beacons/htt/reports.bin
+  SHA256 2674cead983e58f1a9143410bcc967919c4ab5e1a3e612b4834979d82657d5f0:
+  IPQ payload4912 PPDU47 SHA256
+  4c4894be98562b20816f4f1ebd1dd00a7caf49cf1746d90bafffc0dbd25c3d6f;
+  QCN payload30928 PPDU2097239 SHA256
+  57ad12295964fbc36cad6fec2afcbcc982a19a90cacfbc2dd8936d645d337ba3;
+  held-out IPQ payload15520 PPDU59 SHA256
+  71355044739ab78d0fee31a3ebe601fdc456e383db3b09d26a3e73a386a12dae.
+  a4f7c949 and 49c1264f replace previously manually decoded start
+  integers with actual typed PPDU evidence; fitted mapping projects
+  original held-out packet via Mapping::project_packet under explicit
+  test-only clock uncertainty bounds and Boundary::Unknown.
+
+3085cafe/26ed8756 adds bounded clock_beacon_replay diagnostic,
+explicitly scoped to the independently observed WBE integer-offset
+profile and one associated capture/witness receipt. Uses the single
+Capture/LocalReport/PacketEvidence/Beacon decoder chain, independently
+supplied BSSIDs and frequencies, actual raw low-first offset field,
+explicit IPQ/QCN distinction, unique match and duplicate rejection.
+Offline source IDs are only receipt-local placeholders, not actual
+hardware incarnations. No host arrival proximity, fitted correction,
+fractional compensation or RF boundary inferred. Original replay:
+positive 388 records/10 offsets, +1475309339838 us, 195 candidate
+beacons, 30 IPQ +29 QCN unique matches; negative 306 records/10
+offsets, -2071902 us, 194 candidate beacons, 30+30 unique matches.
+All 119 previously independently observed air matches reproduce
+through the Rust path, no new physical capture. Output receipts:
+stock-1915/ppdu-decoder-replay/beacon-monitor-typed-beacons.txt
+SHA256 36c7da79ddd119624de1c1e2d21527c410dd6db296493fe78edd3890d902a6c5,
+combined-capture-run-1728-beacons-typed-beacons.txt SHA256
+676a66509ad5be9d2bbc4422793387a034aef99212f72af8aec6cb3fedd824e4.
+Invocation:
+cargo run -p wireless-ath12k --example clock_beacon_replay -- CAPTURE WITNESS 2412 705a6f5abb16 5975 4e5a6f5abb16
+
+Pre-echo integration at 9d785153: 324 focused tests passed.
+42 latest clock tests + one replay example test and strict Clippy
+passed before held-out and echo reconciliation. Exact AArch64 at
+c8f8ad1e: shared MAC 451 frames max1744 B, ath12k 848 frames
+max1952 B, adapter1269 frames max2208 B (unchanged existing
+rx_skb::admit_packets issue #357). New transport inspect48 B,
+user inspect1120 B, native controller start/user inspect464 B.
+No new violation. Final combined echo regression/ARM64 checks
+recorded separately below. Native #311/#410 remain actual hardware
+gates; no PHC advertisement or calibrated fractional-phase claim.
