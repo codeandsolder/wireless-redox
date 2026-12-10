@@ -107,3 +107,30 @@ schedule prediction only; no wake or RF authorization follows.
 query sampling order, reversed host interval, estimator coverage,
 different host/radio identity and replaced association admission.
 The actual firmware sampling contract remains physically unqualified.
+
+## Disconnected-BSS diagnostic, 2026-12-10
+
+Source `c81f2871` plus `scripts/physical-wireless/wyse-twt-tsf-probe.patch`
+(SHA256 `66ebc3f0f827df9f30c7ca582cc5316831acd671f50a85a3431aceb499373e38`)
+was built against the exact qualified Wyse ABI using the managed compiler.
+Kbuild/modpost passed; maximum frames 1848/888/1688 bytes (1033/324/447
+functions), and the instantiated diagnostic frame was 1000 bytes.
+Module SHA256 `451eeb31904173b6a24935301bd67c0dafa7e996f31954b30ce1234b0d603696`.
+ABI manifests before and after were identical.
+
+The first leased run stopped because the newer baseline harness expected
+an installation subcommand absent from this older worktree. Stock and
+firmware verification passed after restoration. The retry used the
+matching smoke harness in isolated scratch with one disconnected managed
+interface add/delete inserted (no link-up, scan, or association).
+The module bound PCI, booted real MT7925 firmware and acknowledged its
+receive-only regulatory transaction, but this base publishes only
+GET_WIPHY and GET_INTERFACE. NEW_INTERFACE returned EOPNOTSUPP before
+BSS creation, so the TSF probe never ran. Native retirement reported
+faulted false; stock restoration and firmware verification passed again.
+The lease was released; generated module/build scratch removed. Exact
+logs and harness copies remain in
+`qualification-20261205-genl/twt-342-20261210/physical-tsf` on Asus.
+Do not treat this as firmware rejection of MAC-info or TSF qualification.
+Repeat on the integrated #360 native client interface baseline when
+available. No TWT service windows or associated clock contract proved.
