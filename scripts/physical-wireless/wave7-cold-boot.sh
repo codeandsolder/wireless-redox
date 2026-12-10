@@ -14,7 +14,7 @@ wave7-cold-boot.sh stock CAMPAIGN WORKER LEASE NEW_RECEIPT
 wave7-cold-boot.sh prepare FIT VERIFIED_RAM_ROOT LINKED_ELF FLAT_KERNEL CONFIG RELEASE OPENWRT_REV WIRELESS_REV NEW_RECEIPT
 wave7-cold-boot.sh observe unexposed|running CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT START_OR_none NEW_RECEIPT
 wave7-cold-boot.sh start CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT EXTERNAL_POWER_EVIDENCE NEW_RECEIPT
-wave7-cold-boot.sh restored CAMPAIGN WORKER LEASE STOCK_RECEIPT DIAGNOSTIC_RECEIPT_OR_none NEW_RECEIPT
+wave7-cold-boot.sh restored CAMPAIGN WORKER LEASE STOCK_RECEIPT DIAGNOSTIC_RECEIPT_OR_none EXTERNAL_POWER_EVIDENCE NEW_RECEIPT
 wave7-cold-boot.sh measurement-pins PINS_RECEIPT RUNNING_RECEIPT
 wave7-cold-boot.sh hold-check LEASE
 wave7-cold-boot.sh self-test [SCRATCH]
@@ -353,6 +353,74 @@ measurement_pins() (
         die 'diagnostic observation does not bind actual artifact'
     printf '%s\n' "$stock $id $release $knote $module $modhash $mnote $confighash $payload"
 )
+# Restoration reuses the exact stock identity comparison. The operator's
+# external evidence is preserved, not inferred from a changed boot ID.
+# Only the supervising operator may subsequently clear the hardware hold.
+restore_inputs() {
+    local stock=$1 diagnostic=$2 hold=$3 diagnostic_boot=none
+    [[ $(cat "$stock/status") == stock-snapshot ]] || die 'original stock snapshot required'
+    boot_value "$(field "$stock/stock.txt" boot_id)" || die 'invalid original stock boot'
+    grep '^stock_' "$stock/stock.txt" | cmp -s - "$stock/stock-identity.txt" ||
+        die 'stock identity does not match original observation'
+    if [[ $diagnostic != none ]]; then
+        [[ $(cat "$diagnostic/status") == observed-unexposed || $(cat "$diagnostic/status") == observed-running ]] ||
+            die 'original diagnostic observation required'
+        receipt_sealed observation_seal "$diagnostic" observation.sha256 ||
+            die 'original diagnostic observation seal mismatch'
+        [[ $(digest "$stock/stock.txt") == "$(cat "$diagnostic/stock.sha256")" ]] ||
+            die 'original stock baseline differs'
+        [[ $hold == "$(cat "$diagnostic/hold.json")" ]] || die 'recovery hold changed'
+        diagnostic_boot=$(field "$diagnostic/observation.txt" boot_id)
+        boot_value "$diagnostic_boot" || die 'invalid original diagnostic boot'
+    fi
+    printf '%s\n' "$diagnostic_boot"
+}
+restore_result() {
+    local stock=$1 diagnostic_boot=$2 out=$3 id
+    [[ $(cat "$out/stock/status") == stock-restored ]] || die 'exact stock restoration required'
+    id=$(field "$out/stock/stock.txt" boot_id)
+    boot_value "$id" && [[ $id != "$(field "$stock/stock.txt" boot_id)" && $id != "$diagnostic_boot" ]] ||
+        die 'restored stock boot did not change'
+    cmp -s "$stock/stock-identity.txt" "$out/stock/stock-identity.txt" ||
+        die 'restored stock identity differs'
+    grep '^stock_' "$out/stock/stock.txt" | cmp -s - "$out/stock/stock-identity.txt" ||
+        die 'restored stock identity does not match observation'
+    [[ -f "$out/power-evidence" && ! -L "$out/power-evidence" && -s "$out/power-evidence" ]] ||
+        die 'external restoration power evidence missing'
+}
+restore_seal() (
+    cd "$1"
+    sha256sum original-stock.sha256 diagnostic.sha256 diagnostic-boot.txt lease.txt hold.json \
+        harness-revision power-evidence stock/status stock/stock.txt stock/stock-identity.txt stock/stock.stderr
+)
+restored() (
+    [[ $# == 7 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 stock=$4 diagnostic=$5 evidence=$6 out=$7 hold diagnostic_boot
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    diagnostic_boot=$(restore_inputs "$stock" "$diagnostic" "$hold") || die 'invalid restoration baseline'
+    [[ -f $evidence && ! -L $evidence && -s $evidence ]] || die 'external restoration power evidence file required'
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    cp "$lease" "$out/lease.txt"
+    cp -- "$evidence" "$out/power-evidence"
+    printf '%s\n' "$hold" >"$out/hold.json"
+    digest "$stock/stock.txt" >"$out/original-stock.sha256"
+    printf '%s\n' "$diagnostic_boot" >"$out/diagnostic-boot.txt"
+    if [[ $diagnostic == none ]]; then
+        printf 'none\n' >"$out/diagnostic.sha256"
+    else
+        digest "$diagnostic/observation.sha256" >"$out/diagnostic.sha256"
+    fi
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    "$here/wave7-smoke.sh" verify-restored "$campaign" "$worker" "$lease" "$stock" "$out/stock"
+    lease_check "$worker" "$lease"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    restore_result "$stock" "$diagnostic_boot" "$out" || die 'restoration receipt incomplete'
+    restore_seal "$out" >"$out/restoration.sha256"
+    printf 'diagnostic-restored\n' >"$out/status"
+    printf 'COLD BOOT RESTORATION OBSERVATION: %s (hold remains active)\n' "$out"
+)
 self_test() (
     local tmp cfg sys proc dev ipq qcn node x role
     tmp=$(mktemp -d "$1/wave7-coldboot-test.XXXXXXXX")
@@ -515,6 +583,47 @@ FIXTURE
     reject measurement_pins "$tmp/pins" "$tmp/running"
     digest "$tmp/start-fixture/start.sha256" >"$tmp/running/start-evidence.sha256"
     observation_seal "$tmp/running" >"$tmp/running/observation.sha256"
+    # Restoration must retain the original hold and independent witness,
+    # and compare the actual stock identity, not merely a changed boot ID.
+    printf 'stock_kernel_slot_sha256=fixture\n' >>"$tmp/stock/stock.txt"
+    grep '^stock_' "$tmp/stock/stock.txt" >"$tmp/stock/stock-identity.txt"
+    digest "$tmp/stock/stock.txt" >"$tmp/unexposed-receipt/stock.sha256"
+    observation_seal "$tmp/unexposed-receipt" >"$tmp/unexposed-receipt/observation.sha256"
+    [[ $(restore_inputs "$tmp/stock" "$tmp/unexposed-receipt" "$fixture_hold") == "$fixture_boot" ]] ||
+        die 'valid restoration baseline rejected'
+    reject restore_inputs "$tmp/stock" "$tmp/unexposed-receipt" changed-hold
+    [[ $(restore_inputs "$tmp/stock" none "$fixture_hold") == none ]] ||
+        die 'unknown diagnostic boot recovery rejected'
+    reject restored "$tmp/failing-campaign" fixture "$lease" "$tmp/stock" "$tmp/unexposed-receipt" "$tmp/missing-witness" "$tmp/no-restoration"
+    [[ ! -e "$tmp/no-restoration" ]] || die 'restoration without witness started'
+    mkdir -p "$tmp/restored-fixture/stock"
+    local recovery="$tmp/restored-fixture"
+    cp "$tmp/stock/stock-identity.txt" "$recovery/stock/"
+    printf 'stock-restored\n' >"$recovery/stock/status"
+    cp "$tmp/witness" "$recovery/power-evidence"
+    cp "$tmp/stock/stock.txt" "$recovery/stock/stock.txt"
+    reject restore_result "$tmp/stock" "$fixture_boot" "$recovery"
+    sed -i "s/^boot_id=.*/boot_id=$fixture_boot/" "$recovery/stock/stock.txt"
+    reject restore_result "$tmp/stock" "$fixture_boot" "$recovery"
+    sed -i 's/^boot_id=.*/boot_id=33333333-4444-5555-6666-777777777777/' "$recovery/stock/stock.txt"
+    restore_result "$tmp/stock" "$fixture_boot" "$recovery"
+    printf 'stock_extra=modified\n' >>"$recovery/stock/stock.txt"
+    reject restore_result "$tmp/stock" "$fixture_boot" "$recovery"
+    sed -i '$d' "$recovery/stock/stock.txt"
+    : >"$recovery/power-evidence"
+    reject restore_result "$tmp/stock" "$fixture_boot" "$recovery"
+    cp "$tmp/witness" "$recovery/power-evidence"
+    printf 'foreign\n' >"$recovery/stock/stock-identity.txt"
+    reject restore_result "$tmp/stock" "$fixture_boot" "$recovery"
+    cp "$tmp/stock/stock-identity.txt" "$recovery/stock/"
+    restore_result "$tmp/stock" "$fixture_boot" "$recovery"
+    for x in original-stock.sha256 diagnostic.sha256 diagnostic-boot.txt lease.txt hold.json harness-revision stock/stock.stderr; do
+        printf 'fixture\n' >"$recovery/$x"
+    done
+    restore_seal "$recovery" >"$recovery/restoration.sha256"
+    receipt_sealed restore_seal "$recovery" restoration.sha256 || die 'restoration seal rejected'
+    printf 'changed\n' >>"$recovery/power-evidence"
+    reject receipt_sealed restore_seal "$recovery" restoration.sha256
     cp "$tmp/running/observation.txt" "$tmp/observation.good"
     for x in sysfs_policy dt_policy linux_reboot_policy; do
         sed "/^$x=/d" "$tmp/observation.good" >"$tmp/running/observation.txt"
@@ -647,27 +756,7 @@ case "${1:-}" in
         lease_check "$3" "$4"
         exec "$here/wave7-smoke.sh" stock-snapshot "$2" "$3" "$4" "$5"
         ;;
-    restored)
-        [[ $# == 7 ]] || usage
-        lease_check "$3" "$4"
-        diagnostic_boot=none
-        if [[ $6 != none ]]; then
-            [[ $(cat "$6/status") == observed-unexposed || $(cat "$6/status") == observed-running ]] ||
-                die 'original diagnostic observation required'
-            receipt_sealed observation_seal "$6" observation.sha256 ||
-                die 'original diagnostic observation seal mismatch'
-            [[ $(digest "$5/stock.txt") == "$(cat "$6/stock.sha256")" ]] ||
-                die 'original stock baseline differs'
-            diagnostic_boot=$(field "$6/observation.txt" boot_id)
-            boot_value "$diagnostic_boot" || die 'invalid original diagnostic boot'
-        fi
-        "$here/wave7-smoke.sh" verify-restored "$2" "$3" "$4" "$5" "$7"
-        if [[ $(field "$7/stock.txt" boot_id) == "$diagnostic_boot" ]]; then
-            printf 'incomplete\n' >"$7/status"
-            die 'restored stock still has the diagnostic boot ID'
-        fi
-        # The shared receipt attests stock identity, not power removal.
-        ;;
+    restored) shift; restored "$@" ;;
     prepare) shift; prepare "$@" ;;
     observe) shift; observe "$@" ;;
     start) shift; start "$@" ;;

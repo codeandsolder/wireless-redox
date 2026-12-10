@@ -207,16 +207,22 @@ stock and the diagnostic:
 
 ```sh
 scripts/physical-wireless/wave7-cold-boot.sh restored \
-    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/stock" "$OUT/unexposed" "$OUT/restored"
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/stock" "$OUT/unexposed" \
+    "$RESTORE_POWER_EVIDENCE" "$OUT/restored"
 # Only after independent power-loss evidence AND successful stock verification:
-"$CAMPAIGN" hardware-unhold "$WORKER" "$LEASE" "Cold-power witness and restored stock: $OUT/restored; $POWER_EVIDENCE" Wave7
+"$CAMPAIGN" hardware-unhold "$WORKER" "$LEASE" "Cold-power witness and restored stock: $OUT/restored/restoration.sha256" Wave7
 "$CAMPAIGN" hardware-release "$WORKER" "$LEASE"
 ```
 
-This reuses the exact #400 stock restoration comparison. If no diagnostic
-boot was observed, use `none` only for that missing observation; it is
-not evidence that no DMA was exposed. Stock identity equality does not
-by itself prove supply loss.
+This reuses the exact #400 stock restoration comparison inside the
+`stock/` subreceipt. The outer `diagnostic-restored` receipt seals the
+external restoration power evidence, both boot identities, original
+stock and diagnostic receipt hashes and original active recovery hold.
+It does not itself clear that hold. If no diagnostic boot was observed,
+use `none` only for that missing observation; it is not evidence that
+no DMA was exposed. Stock identity equality does not by itself prove
+supply loss. The physical operator must independently verify the
+external evidence before clearing the hold.
 
 ## Implementation and evidence, 2026-12-10
 
