@@ -3,8 +3,9 @@
 //! Only the group worker may advance this cursor. The physical stage
 //! implementation must restore the retained datapath, not fake completion.
 
-use super::{Owner as Hif, htc};
+use super::{Owner as Hif, Stage as HifStage, htc};
 use crate::{
+    datapath::{self, RadioOf},
     remoteproc::UserPd,
     wlfw_group::{Group, Kick},
 };
@@ -17,9 +18,10 @@ use kernel::{
 use wireless_ath12k::{
     ce_hw::Chip,
     htt::umac_recovery::{
-        Acknowledgement, Observation, Pair, PairFailure, PairOps, PairProgress, Setup, StagePermit,
-        Start,
+        Acknowledgement, Observation, Pair, PairFailure, PairOps, PairProgress, Setup, Stage,
+        StagePermit, Start,
     },
+    platform_lifecycle::RuntimeRecovery,
 };
 
 #[derive(Debug)]
@@ -58,6 +60,8 @@ impl From<Error> for Failure {
 pub(crate) struct Members<'a, P: htc::Protocol> {
     hifs: &'a [Hif<P>; 2],
     firmware: [&'a UserPd; 2],
+    wake: &'a Arc<dyn Kick>,
+    gate: &'a mut RuntimeRecovery,
 }
 
 impl<P: htc::Protocol> Members<'_, P> {
@@ -85,6 +89,75 @@ impl<P: htc::Protocol> Members<'_, P> {
         self.firmware[0].with_powered_group(self.firmware[1], action)
     }
 
+    fn radios(&self) -> Result<[Arc<RadioOf<P>>; 2]> {
+        fn radio<P: htc::Protocol>(hif: &Hif<P>) -> Result<Arc<RadioOf<P>>> {
+            let state = hif.0.state.lock();
+            if state.stage != HifStage::Runtime || state.closed || !state.controller.group_open() {
+                return Err(ENODEV);
+            }
+            state
+                .datapath
+                .as_ref()
+                .and_then(|dp| dp.runtime.as_ref())
+                .and_then(|runtime| runtime.radio())
+                .cloned()
+                .ok_or(ENODEV)
+        }
+        Ok([radio(&self.hifs[0])?, radio(&self.hifs[1])?])
+    }
+
+    fn runtime<T>(
+        &self,
+        index: usize,
+        action: impl FnOnce(&mut datapath::Runtime<P>) -> Result<T>,
+    ) -> Result<T> {
+        let mut state = self.hifs.get(index).ok_or(EINVAL)?.0.state.lock();
+        if state.stage != HifStage::Runtime || state.closed || !state.controller.group_open() {
+            return Err(ENODEV);
+        }
+        action(state.datapath.as_mut().ok_or(ENODEV)?.runtime_mut()?)
+    }
+
+    /// Pause the original shared packet producers and both local producers
+    /// before masking either NAPI service. Retain the returned owner across
+    /// asynchronous pre-reset and post-reset stages. CE/HTT and WLFW remain
+    /// available to the original recovery worker.
+    #[inline(never)]
+    pub(crate) fn pause_datapath(&self, permit: &StagePermit) -> Result<KBox<DatapathPause>> {
+        let member = self.index(permit.setup())?;
+        if self.index(permit.peer())? != 1 - member
+            || permit.stage() != Stage::PreReset
+            || *self.gate != RuntimeRecovery::Paused
+        {
+            return Err(EINVAL);
+        }
+        if now_ns()? >= permit.deadline_ns() {
+            return Err(ETIMEDOUT);
+        }
+        let storage = KBox::new_uninit(GFP_KERNEL)?;
+        let radios = self.radios()?;
+        let setups = if member == 0 {
+            [permit.setup(), permit.peer()]
+        } else {
+            [permit.peer(), permit.setup()]
+        };
+        let pause = datapath::ProducerPause::new([&radios[0], &radios[1]], self.wake.clone())?;
+        let owner = storage.write(DatapathPause {
+            setups,
+            serial: permit.serial(),
+            pause,
+            joined: [false; 2],
+            resumed: false,
+        });
+        // Both admission gates are already closed before masking either
+        // service. Failure abandons the pause and retains all DMA owners.
+        for index in 0..2 {
+            owner.check(self, permit, Stage::PreReset)?;
+            self.runtime(index, datapath::Runtime::pause_napi)?;
+        }
+        Ok(owner)
+    }
+
     fn mailbox<T>(
         &self,
         setup: Setup,
@@ -92,6 +165,118 @@ impl<P: htc::Protocol> Members<'_, P> {
     ) -> Result<T> {
         let member = self.index(setup)?;
         self.powered(|| self.hifs[member].with_recovery_mailbox(setup, action))
+    }
+}
+
+/// Same-boot software exclusion for the original two radios. This owner
+/// does not retire packet/cookie/link/REO owners or authorize ring reset by
+/// itself. The retained physical and external producer owners remain
+/// independently required before the host may ACK a firmware stage.
+pub(crate) struct DatapathPause {
+    setups: [Setup; 2],
+    serial: NonZeroU64,
+    pause: datapath::ProducerPause,
+    joined: [bool; 2],
+    resumed: bool,
+}
+
+impl DatapathPause {
+    fn check<P: htc::Protocol>(
+        &self,
+        members: &Members<'_, P>,
+        permit: &StagePermit,
+        stage: Stage,
+    ) -> Result<[Arc<RadioOf<P>>; 2]> {
+        let index = members.index(permit.setup())?;
+        if *members.gate != RuntimeRecovery::Paused
+            || permit.stage() != stage
+            || permit.serial() != self.serial
+            || self.setups[index] != permit.setup()
+            || self.setups[1 - index] != permit.peer()
+            || self.resumed
+        {
+            return Err(EINVAL);
+        }
+        if now_ns()? >= permit.deadline_ns() {
+            return Err(ETIMEDOUT);
+        }
+        let radios = members.radios()?;
+        if !self.pause.matches([&radios[0], &radios[1]]) {
+            return Err(EINVAL);
+        }
+        Ok(radios)
+    }
+
+    /// Join the original IRQ/NAPI/delayed-process callbacks once. Pending
+    /// software leases (including prepared TX) wake the original pair
+    /// worker on their final return. No polling of producer counters.
+    #[inline(never)]
+    pub(crate) fn join<P: htc::Protocol>(
+        &mut self,
+        members: &Members<'_, P>,
+        permit: &StagePermit,
+    ) -> Result<bool> {
+        self.check(members, permit, Stage::PreReset)?;
+        for index in 0..2 {
+            if !self.joined[index] {
+                members.runtime(index, datapath::Runtime::join_pause_napi)?;
+                self.joined[index] = true;
+                if now_ns()? >= permit.deadline_ns() {
+                    return Err(ETIMEDOUT);
+                }
+            }
+        }
+        Ok(self.pause.drained())
+    }
+
+    /// Same original software producer exclusion remains held across the
+    /// physical post-reset-start restore. No terminal DMA proof implied.
+    pub(crate) fn joined<P: htc::Protocol>(
+        &self,
+        members: &Members<'_, P>,
+        permit: &StagePermit,
+    ) -> Result<bool> {
+        self.check(members, permit, Stage::PostResetStart)?;
+        Ok(self.joined.into_iter().all(core::convert::identity) && self.pause.drained())
+    }
+
+    /// Reopen original admission and rearm both NAPI owners after the
+    /// real group-wide restore. This is not a terminal isolation receipt.
+    ///
+    /// # Safety
+    /// Both original members and every external producer have completed
+    /// physical reconstruction and packet/peer reconciliation, and both
+    /// post-reset-complete requests are pending. No producer may still
+    /// require the upper runtime gate for a synchronous join.
+    #[inline(never)]
+    pub(crate) unsafe fn resume<P: htc::Protocol>(
+        &mut self,
+        members: &mut Members<'_, P>,
+        permit: &StagePermit,
+    ) -> Result {
+        let radios = self.check(members, permit, Stage::PostResetComplete)?;
+        if !self.joined.into_iter().all(core::convert::identity) || !self.pause.drained() {
+            return Err(EBUSY);
+        }
+        // SAFETY: inherited original group-wide restore contract.
+        unsafe { self.pause.resume([&radios[0], &radios[1]])? };
+        let result = (|| {
+            for index in 0..2 {
+                if now_ns()? >= permit.deadline_ns() {
+                    return Err(ETIMEDOUT);
+                }
+                // SAFETY: both original packet admissions and all retained
+                // physical resources were restored before this rearm.
+                members.runtime(index, |runtime| unsafe { runtime.resume_pause_napi() })?;
+            }
+            members.gate.restored().map_err(|_| EBUSY)
+        })();
+        if result.is_err() {
+            self.pause.close();
+        } else {
+            self.resumed = true;
+        }
+        result
     }
 }
 
@@ -105,7 +290,7 @@ impl<P: htc::Protocol> Members<'_, P> {
 /// is separate. The callback runs under the upper group runtime gate:
 /// no group runtime reentry or wait for a worker requiring that gate.
 pub(crate) unsafe trait HostStages<P: htc::Protocol> {
-    fn advance(&mut self, permit: &StagePermit, members: &Members<'_, P>) -> Result<bool>;
+    fn advance(&mut self, permit: &StagePermit, members: &mut Members<'_, P>) -> Result<bool>;
 }
 
 struct Ops<'a, P: htc::Protocol> {
@@ -145,6 +330,9 @@ impl<P: htc::Protocol> PairOps for Ops<'_, P> {
         &mut self,
         observation: Observation,
     ) -> core::result::Result<(), OperationError> {
+        // A matched original initiation starts upper exclusion before
+        // either start command reaches CE, even under CE backpressure.
+        self.members.gate.pause().map_err(|_| EBUSY)?;
         Ok(self.members.mailbox(observation.setup(), |mailbox| {
             mailbox.consume_initiation(observation)
         })?)
@@ -161,7 +349,7 @@ impl<P: htc::Protocol> PairOps for Ops<'_, P> {
         self.members.stage(permit)?;
         // Host joins may sleep. Do not retain either powered or HIF
         // mutex across them; physical substeps borrow powered() explicitly.
-        Ok(self.host.advance(permit, &self.members)?)
+        Ok(self.host.advance(permit, &mut self.members)?)
     }
 
     fn acknowledge(&mut self, ack: Acknowledgement) -> core::result::Result<(), OperationError> {
@@ -202,6 +390,7 @@ pub(crate) enum Event {
 pub(crate) struct Owner<P: htc::Protocol> {
     hifs: [Hif<P>; 2],
     group: Group,
+    wake: Arc<dyn Kick>,
     phase: Phase,
     budget_ns: NonZeroU64,
     resample_ns: NonZeroU64,
@@ -233,16 +422,19 @@ impl<P: htc::Protocol> Owner<P> {
         // Allocation must precede any registration, even private ones.
         let storage = KBox::new_uninit(GFP_KERNEL).map_err(Error::from)?;
         let supported = group
-            .runtime(
+            .recovery_runtime(
                 hifs[0].boot(),
-                || -> core::result::Result<bool, OperationError> {
+                |_| -> core::result::Result<bool, OperationError> {
                     if !hifs[0]
                         .prepare_recovery(wake.clone())
                         .map_err(OperationError::Hif)?
                     {
                         return Ok(false);
                     }
-                    match hifs[1].prepare_recovery(wake).map_err(OperationError::Hif) {
+                    match hifs[1]
+                        .prepare_recovery(wake.clone())
+                        .map_err(OperationError::Hif)
+                    {
                         Ok(true) => Ok(true),
                         result => {
                             hifs[0].discard_private_recovery()?;
@@ -258,6 +450,7 @@ impl<P: htc::Protocol> Owner<P> {
         Ok(Some(storage.write(Self {
             hifs,
             group: group.clone(),
+            wake,
             phase: Phase::Private,
             budget_ns,
             resample_ns,
@@ -285,7 +478,7 @@ impl<P: htc::Protocol> Owner<P> {
             return Err(EBUSY);
         }
         self.phase = Phase::Faulted;
-        self.group.runtime(self.hifs[0].boot(), || {
+        self.group.recovery_runtime(self.hifs[0].boot(), |_| {
             self.hifs[0].discard_private_recovery()?;
             self.hifs[1].discard_private_recovery()
         })?
@@ -312,7 +505,7 @@ impl<P: htc::Protocol> Owner<P> {
             .ok_or(Failure::Clock)?;
         self.phase = Phase::Faulted;
         let group = self.group.clone();
-        group.runtime(self.hifs[0].boot(), || {
+        group.recovery_runtime(self.hifs[0].boot(), |_| {
             firmware[0].with_powered_group(firmware[1], || {
                 // SAFETY: inherited original qualified-route and joined
                 // process consumer contract, under both powered locks.
@@ -346,14 +539,14 @@ impl<P: htc::Protocol> Owner<P> {
     ) -> core::result::Result<Progress, Failure> {
         let group = self.group.clone();
         let result = group
-            .runtime(self.hifs[0].boot(), || {
+            .recovery_runtime(self.hifs[0].boot(), |gate| {
                 let now = now_ns()?;
                 if self.last_ns.is_some_and(|last| now < last) {
                     return Err(Failure::Clock);
                 }
                 self.check_firmware(firmware)?;
                 self.last_ns = Some(now);
-                self.step(firmware, host)
+                self.step(firmware, host, gate)
             })
             .map_err(Failure::from)
             .and_then(core::convert::identity);
@@ -367,6 +560,7 @@ impl<P: htc::Protocol> Owner<P> {
         &mut self,
         firmware: [&UserPd; 2],
         host: &mut dyn HostStages<P>,
+        gate: &mut RuntimeRecovery,
     ) -> core::result::Result<Progress, Failure> {
         match &mut self.phase {
             Phase::Publishing {
@@ -407,10 +601,15 @@ impl<P: htc::Protocol> Owner<P> {
                     members: Members {
                         hifs: &self.hifs,
                         firmware,
+                        wake: &self.wake,
+                        gate,
                     },
                     host,
                 };
                 let event = pair.advance(&mut ops).map_err(Failure::Protocol)?;
+                if event == PairProgress::Recovered {
+                    gate.complete().map_err(|_| Failure::State)?;
+                }
                 let deadline = pair.deadline_ns();
                 let now = now_ns()?;
                 let next_ns = if event == PairProgress::Pending {

@@ -1081,3 +1081,76 @@ fn abandoned_pause_never_reopens_admission() -> Result<(), String> {
     assert!(owner.drained());
     Ok(())
 }
+
+#[test]
+fn notified_producer_leases_wake_only_on_last_paused_return() -> Result<(), String> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use wireless_ath12k::platform_lifecycle::DrainWake;
+
+    #[derive(Debug, Clone)]
+    struct Gate(Arc<(Admission, AtomicUsize)>);
+    impl AsRef<Admission> for Gate {
+        fn as_ref(&self) -> &Admission {
+            &self.0.0
+        }
+    }
+    impl core::ops::Deref for Gate {
+        type Target = Admission;
+        fn deref(&self) -> &Admission {
+            self.as_ref()
+        }
+    }
+    impl DrainWake for Gate {
+        fn wake_drained(&self) {
+            self.0.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let owner = Gate(Arc::new((Admission::new(), AtomicUsize::new(0))));
+    let count = || owner.0.1.load(Ordering::Relaxed);
+    drop(check(Admission::enter_notified(&owner))?);
+    assert_eq!(count(), 0);
+    let queued = check(Admission::enter_notified(owner.clone()))?;
+    let callback = check(Admission::enter_notified(&owner))?;
+    let pause = check(Admission::pause_owned(owner.clone()))?;
+    assert!(!pause.drained());
+    drop(callback);
+    assert_eq!(count(), 0);
+    drop(queued);
+    assert_eq!(count(), 1);
+    assert!(pause.drained());
+    check(pause.resume())?;
+    let queued = check(Admission::enter_notified(owner.clone()))?;
+    let pause = check(Admission::pause_owned(owner.clone()))?;
+    owner.close();
+    drop(queued);
+    assert_eq!(count(), 1);
+    assert!(owner.drained());
+    assert!(!pause.drained());
+    assert!(pause.resume().is_err());
+    Ok(())
+}
+
+#[test]
+fn ordinary_runtime_remains_paused_until_original_firmware_finishes() -> Result<(), String> {
+    use wireless_ath12k::platform_lifecycle::RuntimeRecovery;
+    let mut runtime = RuntimeRecovery::default();
+    assert!(runtime.open());
+    assert!(runtime.complete().is_err());
+    assert!(runtime.restored().is_err());
+    for _ in 0..2 {
+        check(runtime.pause())?;
+        assert!(!runtime.open());
+        assert!(runtime.pause().is_err());
+        assert!(runtime.complete().is_err());
+        check(runtime.restored())?;
+        assert!(!runtime.open());
+        assert!(runtime.restored().is_err());
+        check(runtime.complete())?;
+        assert!(runtime.open());
+    }
+    Ok(())
+}

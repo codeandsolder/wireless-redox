@@ -31,7 +31,7 @@ use wireless_ath12k::{
     dp_irq,
     dp_service::{self, Group, Pending, Progress, Work, WorkError},
     platform_lifecycle::{
-        Admission, AdmissionError, DevicesDrained, GroupDrained, MAX_DEVICES, Quiesced,
+        Activity, Admission, AdmissionError, DevicesDrained, GroupDrained, MAX_DEVICES, Quiesced,
     },
     reo, ring_io, rx_compact, rx_exception, rx_fragment,
     rx_link::{self, ReturnRequest},
@@ -43,6 +43,12 @@ use wireless_ath12k::{
     transport::BootIdentity,
     wbm,
 };
+
+#[path = "datapath/admission.rs"]
+mod admission;
+pub(crate) use admission::Gate as ProducerGate;
+pub(crate) type ProducerActivity =
+    wireless_ath12k::platform_lifecycle::NotifiedActivity<ProducerGate>;
 
 /// An exclusive, movable worker, not a spinlock held over its work.
 /// A competing worker observes EBUSY and schedules a bounded retry.
@@ -136,6 +142,7 @@ struct Device {
 #[pin_data]
 pub struct Pools {
     admission: Arc<Admission>,
+    producer: ProducerGate,
     routing: Arc<Routing>,
     devices: KVec<Option<Device>>,
     #[pin]
@@ -182,9 +189,10 @@ impl Pools {
                 _ => return Err(EINVAL),
             }
         }
+        let producer = ProducerGate::new()?;
         let pools = Arc::pin_init(
             pin_init!(Self{
-                admission, routing,devices,
+                admission, producer, routing,devices,
                 debt <- Lock::new(debt,kernel::c_str!("wireless-redox-dp-refill-debt"),kernel::static_lock_class!()),
             }),
             GFP_KERNEL,
@@ -202,6 +210,20 @@ impl Pools {
             }
         }
         Ok(pools)
+    }
+
+    fn enter(
+        &self,
+    ) -> core::result::Result<
+        (
+            wireless_ath12k::platform_lifecycle::NotifiedActivity<&ProducerGate>,
+            Activity<'_>,
+        ),
+        AdmissionError,
+    > {
+        let terminal = self.admission.enter()?;
+        let producer = self.producer.enter()?;
+        Ok((producer, terminal))
     }
 
     pub(super) fn routing(&self) -> &Arc<Routing> {
@@ -237,7 +259,7 @@ impl Pools {
     /// cannot repay the same debt concurrently, while newly completed
     /// packets can increase debt throughout allocation and publication.
     pub(crate) fn refill(&self, limit: u32) -> Result<Pending> {
-        let _activity = match self.admission.enter() {
+        let _activity = match self.enter() {
             Ok(activity) => activity,
             Err(AdmissionError::Closed) => return Ok(Pending::Idle),
             Err(_) => return Err(EOVERFLOW),
@@ -660,7 +682,7 @@ impl<T> RadioOwners<T> {
 /// per-origin packet access. The caller retains an Arc for retirement
 /// after the Linux IRQ/NAPI set has been closed and joined.
 pub(crate) struct Radio<T, S> {
-    admission: Arc<Admission>,
+    admission: ProducerGate,
     boot: BootIdentity,
     chip: Chip,
     pools: Arc<Pools>,
@@ -694,7 +716,7 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
         let common = KBox::<Common>::new_uninit(GFP_KERNEL)?;
         let radio = Arc::new(
             Self {
-                admission: Arc::new(Admission::new(), GFP_KERNEL)?,
+                admission: ProducerGate::new()?,
                 boot,
                 chip,
                 pools,
@@ -758,7 +780,7 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
 
     /// Run control publication against the original REO command owner.
     pub(crate) fn command<R>(&self, action: impl FnOnce(&mut Command) -> Result<R>) -> Result<R> {
-        let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
+        let _group = self.pools.enter().map_err(|_| EBUSY)?;
         let _activity = self.admission.enter().map_err(|_| EBUSY)?;
         with(&self.command, action)
     }
@@ -816,7 +838,7 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
         route: wireless_ath12k::transport::CaptureRoute,
         device: core::ptr::NonNull<kernel::bindings::net_device>,
     ) -> Result<monitor_skb::Binding> {
-        let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
+        let _group = self.pools.enter().map_err(|_| EBUSY)?;
         let _radio = self.admission.enter().map_err(|_| EBUSY)?;
         // SAFETY: inherited registration and lifetime contract.
         unsafe { self.monitor_router.bind(route, device) }
@@ -903,6 +925,73 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
         with(&self.command, |command| command.release(proof))?;
         with(&self.monitor, |monitor| monitor.release(proof))?;
         with(&self.reinject, |reinject| reinject.release(proof))
+    }
+}
+
+/// Original shared and per-radio producer gates. Keep both local gates
+/// paused while the shared gate remains paused, so no peer can publish
+/// during partial admission restoration. This is software ownership only.
+pub(crate) struct ProducerPause {
+    group: admission::Pause,
+    radios: [admission::Pause; 2],
+}
+
+impl ProducerPause {
+    pub(crate) fn new<T: Send + 'static, S: Sink<T>>(
+        radios: [&Radio<T, S>; 2],
+        wake: Arc<dyn super::wlfw_group::Kick>,
+    ) -> Result<Self> {
+        let [a, b] = radios;
+        if a.boot == b.boot || !Arc::ptr_eq(&a.pools, &b.pools) || !a.pools.admission.is_open() {
+            return Err(EINVAL);
+        }
+        let group = a.pools.producer.pause(wake.clone())?;
+        let first = a.admission.pause(wake.clone())?;
+        let second = b.admission.pause(wake)?;
+        Ok(Self {
+            group,
+            radios: [first, second],
+        })
+    }
+
+    pub(crate) fn matches<T: Send + 'static, S: Sink<T>>(&self, radios: [&Radio<T, S>; 2]) -> bool {
+        let [a, b] = radios;
+        Arc::ptr_eq(&a.pools, &b.pools)
+            && self.group.matches(&a.pools.producer)
+            && self.radios[0].matches(&a.admission)
+            && self.radios[1].matches(&b.admission)
+    }
+
+    pub(crate) fn drained(&self) -> bool {
+        self.group.drained() && self.radios.iter().all(admission::Pause::drained)
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.group.close();
+        for radio in &mut self.radios {
+            radio.close();
+        }
+    }
+
+    /// # Safety
+    /// The caller has joined and restored both original physical members
+    /// and all external producers. Failure never reopens a partial group.
+    pub(crate) unsafe fn resume<T: Send + 'static, S: Sink<T>>(
+        &mut self,
+        radios: [&Radio<T, S>; 2],
+    ) -> Result {
+        if !self.matches(radios) || !self.drained() || !radios[0].pools.admission.is_open() {
+            return Err(EBUSY);
+        }
+        let result = (|| {
+            self.radios[0].resume()?;
+            self.radios[1].resume()?;
+            self.group.resume()
+        })();
+        if result.is_err() {
+            self.close();
+        }
+        result
     }
 }
 
@@ -1005,6 +1094,26 @@ impl<P: super::htc::Protocol> Runtime<P> {
         self.radio.as_ref().filter(|_| self.started)
     }
 
+    /// Reversibly mask the original registered NAPI service. The pair
+    /// owns all producer admission tokens before either member is masked.
+    pub(super) fn pause_napi(&mut self) -> Result {
+        if !self.started {
+            return Err(EBUSY);
+        }
+        self.interrupts.as_mut().ok_or(EINVAL)?.pause()
+    }
+
+    pub(super) fn join_pause_napi(&mut self) -> Result {
+        self.interrupts.as_mut().ok_or(EINVAL)?.join_pause()
+    }
+
+    /// # Safety
+    /// Original pair restored; producer admission reopened only after
+    /// every retained resource and external producer is ready.
+    pub(super) unsafe fn resume_pause_napi(&mut self) -> Result {
+        unsafe { self.interrupts.as_mut().ok_or(EINVAL)?.resume_pause() }
+    }
+
     pub(super) fn close(&self) {
         if let Some(radio) = &self.radio {
             radio.close_admission();
@@ -1058,8 +1167,8 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
         route: wireless_ath12k::tx_bank::Route,
         metadata: wireless_ath12k::tx_bank::Packet,
     ) -> Result<tx_skb::Prepared<M>> {
-        let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
-        let activity = Admission::enter_owned(self.admission.clone()).map_err(|_| EBUSY)?;
+        let _group = self.pools.enter().map_err(|_| EBUSY)?;
+        let activity = Admission::enter_notified(self.admission.clone()).map_err(|_| EBUSY)?;
         self.device
             .prepare(activity, input, context, route, metadata)
     }
@@ -1074,8 +1183,8 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
         tid: Option<wireless_ieee80211::qos::Tid>,
         sequence: wireless_ieee80211::sequence::SequenceControl,
     ) -> Result<tx_skb::Prepared<M>> {
-        let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
-        let activity = Admission::enter_owned(self.admission.clone()).map_err(|_| EBUSY)?;
+        let _group = self.pools.enter().map_err(|_| EBUSY)?;
+        let activity = Admission::enter_notified(self.admission.clone()).map_err(|_| EBUSY)?;
         self.device
             .prepare_clear_control(activity, input, context, route, tid, sequence)
     }
@@ -1087,8 +1196,8 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
         route: wireless_ath12k::tx_bank::Route,
         metadata: wireless_ath12k::tx_bank::Packet,
     ) -> Result<tx_skb::PreparedTso<M>> {
-        let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
-        let activity = Admission::enter_owned(self.admission.clone()).map_err(|_| EBUSY)?;
+        let _group = self.pools.enter().map_err(|_| EBUSY)?;
+        let activity = Admission::enter_notified(self.admission.clone()).map_err(|_| EBUSY)?;
         self.device
             .prepare_tso(activity, input, context, route, metadata)
     }
@@ -1102,7 +1211,7 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
         packet: &mut tx_skb::Prepared<M>,
         account: impl FnOnce(tx_skb::Charge<M>, wireless_ath12k::cookie_pool::Identity),
     ) -> Result<wireless_ath12k::cookie_pool::Identity> {
-        let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
+        let _group = self.pools.enter().map_err(|_| EBUSY)?;
         let _activity = self.admission.enter().map_err(|_| EBUSY)?;
         let ring = self.tcl.get(usize::from(index)).ok_or(EINVAL)?;
         with(ring, |ring| {
@@ -1119,7 +1228,7 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
             &[wireless_ath12k::tx_owner::Submission<tx_skb::Owner<M>>],
         ),
     ) -> Result<u32> {
-        let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
+        let _group = self.pools.enter().map_err(|_| EBUSY)?;
         let _activity = self.admission.enter().map_err(|_| EBUSY)?;
         let ring = self.tcl.get(usize::from(index)).ok_or(EINVAL)?;
         with(ring, |ring| {
@@ -1392,7 +1501,7 @@ impl<T: Send + 'static, S: Sink<T>> napi::Service for Arc<Radio<T, S>> {
     }
 
     fn poll(&self, group: Group, budget: u32) -> napi::Poll {
-        let _group = match self.pools.admission.enter() {
+        let _group = match self.pools.enter() {
             Ok(activity) => activity,
             Err(error) => {
                 return napi::Poll {
@@ -1432,7 +1541,7 @@ impl<T: Send + 'static, S: Sink<T>> napi::Service for Arc<Radio<T, S>> {
     }
 
     fn process(&self, group: Group) -> napi::Process {
-        let _group = match self.pools.admission.enter() {
+        let _group = match self.pools.enter() {
             Ok(activity) => activity,
             Err(AdmissionError::Closed) => return napi::Process::Ready,
             Err(AdmissionError::Exhausted) => return napi::Process::Fault,

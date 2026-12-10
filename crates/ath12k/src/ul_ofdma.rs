@@ -29,7 +29,9 @@ pub const MAX_FEEDBACK_PEERS: usize = 8;
 pub const MAX_BYTES: usize = 52;
 
 /// Manual UL trigger commands must never pass the generic WMI publication
-/// path. They require the original experimental owner, including current
+/// path.
+///
+/// They require the original experimental owner, including current
 /// admission and a retained ingress fence; no production owner is qualified.
 #[must_use = "prevent bypass of manual trigger admission"]
 pub const fn is_command(id: MessageId) -> bool {

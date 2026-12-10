@@ -380,6 +380,7 @@ impl<C: Control> Engine<C> {
                             self.control
                                 .runtime(&self.hif, boot, self.loaded_image.as_deref())
                         })?
+                        .map(|progress| progress.unwrap_or(false))
                         .map_err(Failure::Kernel),
                 };
             }

@@ -19,7 +19,7 @@ use kernel::{
 use wireless_ath12k::{
     cookie_pool::{self, Identity},
     dp_hw::{self, Role},
-    platform_lifecycle::{Admission as Barrier, GroupDrained, OwnedActivity, Quiesced},
+    platform_lifecycle::{GroupDrained, Quiesced},
     srng,
     tcl::{self, Checksums, CommandBuffer, Mapping},
     transport::BootIdentity,
@@ -427,7 +427,7 @@ impl Device {
     /// encoding have succeeded. On failure input remains the original skb.
     pub(super) fn prepare<M: Copy>(
         &self,
-        activity: OwnedActivity<Arc<Barrier>>,
+        activity: super::datapath::ProducerActivity,
         input: &mut Option<Skb>,
         context: M,
         route: tx_bank::Route,
@@ -525,7 +525,7 @@ impl Device {
     #[inline(never)]
     pub(super) fn prepare_clear_control<M: Copy>(
         &self,
-        activity: OwnedActivity<Arc<Barrier>>,
+        activity: super::datapath::ProducerActivity,
         input: &mut Option<Skb>,
         context: M,
         route: tx_bank::Route,
@@ -598,7 +598,7 @@ pub(crate) struct Prepared<M> {
     buffer: CommandBuffer,
     qualified: tx_bank::Qualified,
     owner: Option<Mapped<M>>,
-    activity: Option<OwnedActivity<Arc<Barrier>>>,
+    activity: Option<super::datapath::ProducerActivity>,
 }
 
 impl<M> Prepared<M> {
@@ -981,7 +981,7 @@ pub(crate) struct PreparedTso<M> {
     aggregate: AggregateCell<M>,
     boot: BootIdentity,
     qualified: tx_bank::Qualified,
-    activity: Option<OwnedActivity<Arc<Barrier>>>,
+    activity: Option<super::datapath::ProducerActivity>,
 }
 
 impl<M: Copy> PreparedTso<M> {
@@ -1054,7 +1054,7 @@ impl Device {
     /// Copy only a header whose DMA end cannot meet the hardware alignment.
     pub(super) fn prepare_tso<M: Copy>(
         &self,
-        activity: OwnedActivity<Arc<Barrier>>,
+        activity: super::datapath::ProducerActivity,
         input: &mut Option<Skb>,
         context: M,
         route: tx_bank::Route,
