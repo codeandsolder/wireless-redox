@@ -1310,3 +1310,53 @@ still has the exact 0508 kernel patch digest
 a4cbc5842eecdeba6f8ebdfc73a7bf2f6c1042dd07143a35fa9cc3fe66c804d7;
 the existing production kernel ABI remains applicable to that patch.
 Concrete physical fence registration still required; source pin unchanged.
+
+### Ordinary production root filesystem complete (2026-12-10)
+
+All remaining ordinary package builds finished, including e2fsprogs,
+PPP, procd, U-Boot environment tools and base-files. Initial direct
+base-files recipe invocation omitted top-level REVISION, producing an
+invalid 1~ APK version. Unshallowed the retained OpenWrt checkout so
+scripts/getver.sh derives the real upstream-relative revision and
+commit count, then supplied the actual top-level metadata to the
+package recipe (first r39518-8b019a85d3, final
+r39519-e0be75a1fb; epoch 1796898111). The actual package version is
+1730~e0be75a1fb. No fabricated version or source change to base-files
+versioning. The normal OpenWrt make package/install recipe initially
+installed 127 selected packages: ethtool existed but the direct
+subdirectory invocation had generated default rather than tiny
+variant install receipt. The inventory gate correctly rejected the
+missing ethtool in addition to the intentionally absent driver.
+Rebuilt ethtool with the selected tiny variant, not a forged receipt.
+
+Actual offline root installation also revealed two firstboot service
+warnings from absolute target library imports in the host rc.common
+enable path. Production OpenWrt commit e0be75a1fb moves runtime
+imports to start(), propagates missing runtime helpers and uses
+STOP=01 so real disable removes the stop symlink. Actual rc.common
+behavioral regression fails before and passes after, included in
+the hardware-independent CI harness. Main PR #58 auto-merge enabled.
+Rebuilt base-files and removed obsolete prior base-files APK;
+repeated the normal rootfs installation recipe with no missing-file
+errors. Actual S99/K01 watchdog links present, K1 absent.
+
+Final ordinary root: 128/129 selected packages installed by real
+OpenWrt make package/install, all 128 archive identities and
+signatures pass, no additional package missing except
+kmod-wireless-redox-ath12k. Production inventory gate and original
+native image guard reject the incomplete root; no marker fabricated.
+All 46 pinned firmware files pass and actual installed 60-module
+closure passes (2936 imports, 417 module exports, 10635 built-in
+exports). Checkpoint b13cd9fa adds actual target loader closure for
+every dynamic executable, with real APK regression (remove and
+restore libnl-tiny, reject missing library). All 155 Linux ELF
+objects are ARM64; 56 dynamic executable interpreter/dependency
+lists pass, no host library fallback. 21 firmware ELF fragments
+are not Linux CPU executables and are separately manifest-verified.
+This is loader dependency evidence, not execution of every service.
+
+Evidence: /home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-ordinary-root-20261210.
+Retained actual build root/cache for final production installation.
+No NAND or RAM FIT emitted with the missing driver; no physical
+deployment. Wait for published concrete #354/#355 source before
+repinning the release archive and building both wireless packages.
