@@ -373,7 +373,7 @@ impl Owner {
     /// restore every successfully flushed member; a failed pair may never
     /// advance to OFF or release any DMA owner.
     #[inline(never)]
-    pub(crate) fn probe_reo<P: htc::Protocol>(
+    fn probe_reo<P: htc::Protocol>(
         &mut self,
         pair: &Pair<'_, P>,
     ) -> Result<[wireless_ath12k::reo::CacheRestore; 2]> {
@@ -396,7 +396,8 @@ impl Owner {
                 |member, original, deadline| pair.cache_flush_step(member, original, deadline),
                 |member, deadline| pair.cache_unblock_step(member, deadline),
             ) {
-                ProbeProgress::Restored(receipts) => {
+                ProbeProgress::Restored => {
+                    let receipts = probe.restored().ok_or(EINVAL)?.map(|receipt| *receipt);
                     self.verify_cache_restored(pair)?;
                     self.host_held(pair)?;
                     return Ok(receipts);
@@ -556,6 +557,20 @@ impl PoweredStops {
             }
         }
         Ok(())
+    }
+
+    /// Reversible cache diagnostic on the same retained powered-stop
+    /// cursor. Preserve both original host-source plans before issuing
+    /// any diagnostic gate writes, and never permit a failed probe to
+    /// be bypassed by a newly constructed pre-OFF owner.
+    #[inline(never)]
+    pub(crate) fn probe_reo<P: htc::Protocol>(
+        &mut self,
+        pair: &Pair<'_, P>,
+    ) -> Result<[wireless_ath12k::reo::CacheRestore; 2]> {
+        self.pre_off.matches(pair)?;
+        self.prepare_sources(pair)?;
+        self.pre_off.probe_reo(pair)
     }
 
     /// Hold the actual qualified local stages in the observed order.

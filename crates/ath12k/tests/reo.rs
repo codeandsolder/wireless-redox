@@ -902,7 +902,7 @@ fn paired_cache_probe_restores_successful_peer_even_if_other_flush_fails_or_time
         assert_eq!(receipt.status().kind(), Kind::UnblockEntireCache);
         assert_eq!(
             probe.result(1),
-            Some(MemberResult::Failed {
+            Some(&MemberResult::Failed {
                 flush: None,
                 reason: if peer_fails {
                     ProbeFailure::Access(Error::CacheFlushFailed)
@@ -1000,14 +1000,13 @@ fn successful_pair_requires_both_exact_original_restorations() -> Result<(), Err
     assert_eq!(probe_step(&mut probe, &radios, 6), ProbeProgress::Waiting);
     assert!(probe.restored().is_none());
     radios.borrow_mut()[1].observe(2)?;
-    let ProbeProgress::Restored(receipts) = probe_step(&mut probe, &radios, 7) else {
-        return Err(Error::WrongState);
-    };
+    assert_eq!(probe_step(&mut probe, &radios, 7), ProbeProgress::Restored);
+    let receipts = probe.restored().ok_or(Error::WrongState)?;
     assert_eq!(receipts.map(|receipt| receipt.original()), original);
     assert_eq!(radios.borrow().each_ref().map(ProbeRadio::writes), [2, 2]);
     assert_eq!(
         probe_step(&mut probe, &radios, 1000),
-        ProbeProgress::Restored(receipts)
+        ProbeProgress::Restored
     );
     Ok(())
 }

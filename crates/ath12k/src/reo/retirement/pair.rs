@@ -43,7 +43,7 @@ pub enum ProbeProgress {
     /// One or more original flush/unblock operations remain pending.
     Waiting,
     /// Both original members restored their own cache state.
-    Restored([CacheRestore; 2]),
+    Restored,
     /// Both members reached terminal outcomes, at least one failed.
     /// Successful peer restoration is retained and inspectable.
     Failed,
@@ -65,7 +65,6 @@ impl<E: Copy> CacheProbe<E> {
     /// Capture both original unblocked words before either command.
     /// A separate restore budget allows rollback after a peer timeout.
     ///
-    /// # Errors
     /// Returns None for an invalid/duplicate member or empty budget.
     #[must_use]
     pub fn new(
@@ -98,16 +97,16 @@ impl<E: Copy> CacheProbe<E> {
 
     /// Original member's terminal outcome, including partial-pair success.
     #[must_use]
-    pub fn result(&self, member: usize) -> Option<MemberResult<E>> {
+    pub fn result(&self, member: usize) -> Option<&MemberResult<E>> {
         match self.members.get(member)? {
-            Member::Terminal(result) => Some(*result),
+            Member::Terminal(result) => Some(result),
             _ => None,
         }
     }
 
     /// Current terminal pair receipt, if both were restored.
     #[must_use]
-    pub fn restored(&self) -> Option<[CacheRestore; 2]> {
+    pub fn restored(&self) -> Option<[&CacheRestore; 2]> {
         match [self.result(0)?, self.result(1)?] {
             [MemberResult::Restored(a), MemberResult::Restored(b)] => Some([a, b]),
             _ => None,
@@ -183,8 +182,8 @@ impl<E: Copy> CacheProbe<E> {
                 };
             }
         }
-        if let Some(receipts) = self.restored() {
-            ProbeProgress::Restored(receipts)
+        if self.restored().is_some() {
+            ProbeProgress::Restored
         } else if self
             .members
             .iter()
