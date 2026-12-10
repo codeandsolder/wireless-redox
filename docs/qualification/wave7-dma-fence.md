@@ -2386,10 +2386,35 @@ common request sequencer from a downstream missing idle response.
 Candidate source 545397a2, SHA256
 5f46ce33408993cccf0c011fa39eb074fb5ff4dbe32a31ac66ae906c6958302b.
 Stock core/qmi/ahb stripped object reproduction and module ABI checks
-passed with the managed sccache. The single candidate is staged on
-Asus in the worker build directory as candidate-sequencer.ko.
-The physical lease was unavailable (concurrent #259, #224, then
-#260); no mode 22 hardware result is asserted.
+passed with the managed sccache. The candidate was exercised under
+lease SgHNYOH8 after the concurrent workers released Wave7. Receipt:
+wave7-fence-354-20261210-fw-sequencer/cycle.txt, SHA256
+fb1d7f615ef0c7abcbaea48da8bd925de5102b887131209eb2ff94599771a339.
+
+Both members produced identical samples:
+
+| Phase | FSM | Interface | Error | Idle signal |
+|---|---|---|---|---|
+| Before | 0x00 | 0x00030000 | 0 | 0x14 |
+| Held, first and last polls | 0x11 | 0x0063000f | 0 | 0x14 |
+| Immediately restored | 0x11 | 0x0003000f | 0 | 0x14 |
+
+Each member had exactly one distinct sampled held state through 2000
+polls; nonempty, WBM sequence, REO state and error stayed zero,
+WBM status remained 0x174fff. The normal request reaches and changes
+the common FSM; no later transition was sampled. The raw interface
+changes with the request, but the per-bit handshake meanings and
+first-stage exit predicate are not established. The immediately
+restored sample is not evidence that the FSM eventually resets.
+Parser cache-1 flush completed and was restored on both members.
+The verified receipt has 11675 complete events, no early coherent
+frees, early streaming unmaps 16/18 (c000000.wifi/soc@0:wifi),
+and 180 later coherent frees per member. Original AP/config and boot
+restored; lease released. A missing multiline flag in the receipt
+verifier caused its initial rejection; correcting the flag verified
+the unchanged capture. This is a negative idle result, not a fence.
+Next investigate the state-1 exit predicate and interface handshake,
+rather than repeating the same request or cache-flush sequence.
 
 Native IdleObservation brackets the observed status words with
 the original controller configuration; distinguishes held normal
@@ -2400,6 +2425,11 @@ restored and held states separately, so the held replay is a
 reconstruction using the existing poll's invariant checks.
 It rejects unavailable registers, changed request or overrides;
 positive aggregate observations are not DMA retirement authority.
+Native datapath observation tests 4/4, strict Clippy and ARM64
+Kbuild passed. Largest new reported stack frame: 512 bytes
+(group callback); mapping observation 176 bytes, group entry
+128 bytes. Temporary build tree and stock candidate removed;
+build and stack logs retained.
 
 Prior-art QCN9000 generated reo_flush_cache_status.h identifies
 execution status 2/3 as failures with invalid remaining status
