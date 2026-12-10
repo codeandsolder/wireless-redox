@@ -68,7 +68,7 @@ impl Header {
             length: field(input, "length=")?,
         })
     }
-    fn unsolicited(&self) -> bool {
+    const fn unsolicited(&self) -> bool {
         self.seq == 0 && self.option == 6 && self.extended == 0
     }
 }
