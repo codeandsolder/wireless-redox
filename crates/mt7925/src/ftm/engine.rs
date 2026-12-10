@@ -289,11 +289,12 @@ pub struct Coefficient {
 
 impl Coefficient {
     /// Exact indexed-port write: data bits 31:17, index bits 16:5,
-    /// command bits 4:1 = 2. Preserve the live bit-zero strobe;
-    /// the following set/clear pulse is a separate operation.
+    /// Bit 4 requests indexed selection, bits 3:1 select coefficient
+    /// access. Preserve bit 0 as in e00ac346; the following set/clear
+    /// operations read the port again rather than replaying this word.
     #[must_use = "retain the original index/command geometry and strobe"]
     pub const fn selector_word(self, previous: u32) -> u32 {
-        ((self.value as u32) << 17) | ((self.index as u32) << 5) | 4 | (previous & 1)
+        ((self.value as u32) << 17) | ((self.index as u32) << 5) | 0x14 | (previous & 1)
     }
 }
 
@@ -392,7 +393,7 @@ pub const fn candidate_selector(candidate: u8, word: u8, previous: u32) -> Optio
     if candidate >= 16 || word >= 5 {
         return None;
     }
-    Some(((candidate as u32 * 5 + word as u32) << 5) | 0xa | (previous & 1))
+    Some(((candidate as u32 * 5 + word as u32) << 5) | 0x1a | (previous & 1))
 }
 
 /// State and FFT input shift programming for one refinement stage.
