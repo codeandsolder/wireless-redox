@@ -1026,39 +1026,7 @@ where
                         )?;
                         Ok::<_, dispatch::Error>((config, proofs, permit))
                     })??;
-                let preflight = (|| {
-                    proofs.constrain_edca(&mut config.initial.edca);
-                    config.initial.edca.queues = config
-                        .initial
-                        .edca
-                        .queues
-                        .normalized()
-                        .map_err(|_| dispatch::Error::PERMISSION)?;
-                    let basic = wireless_mt7925::legacy::management_slot(
-                        config.initial.phy.peer().band,
-                        config.initial.phy.peer().basic_rates,
-                    )
-                    .ok_or(dispatch::Error::PROTOCOL)?;
-                    Self::validate_management_waveforms(
-                        &live,
-                        config.interface,
-                        config.initial.address,
-                        basic,
-                        &proofs,
-                        permit,
-                    )?;
-                    self.core.live(self.wiphy, |frontend, registry| {
-                        (self.project)(frontend)?.data.arm_client(
-                            registry,
-                            self.interface,
-                            ticket,
-                            &proofs,
-                            permit,
-                            crate::mt7925::monotonic_ms(),
-                        )
-                    })??;
-                    Ok(basic)
-                })();
+                let preflight = self.prepare_preflight(&live, ticket, &mut config, &proofs, permit);
                 let basic = match preflight {
                     Ok(basic) => basic,
                     Err(error) => {
@@ -1147,6 +1115,48 @@ where
                 joined
             })
             .map_err(|error| dispatch::Error::platform(error.to_errno()))?
+    }
+
+    #[inline(never)]
+    fn prepare_preflight(
+        &self,
+        live: &crate::mt7925_driver::Live<'_, P>,
+        ticket: Ticket,
+        config: &mut PeerPreparation,
+        proofs: &Proofs,
+        permit: wireless_mt7925::regulatory::Permit,
+    ) -> DResult<u8> {
+        proofs.constrain_edca(&mut config.initial.edca);
+        config.initial.edca.queues = config
+            .initial
+            .edca
+            .queues
+            .normalized()
+            .map_err(|_| dispatch::Error::PERMISSION)?;
+        let basic = wireless_mt7925::legacy::management_slot(
+            config.initial.phy.peer().band,
+            config.initial.phy.peer().basic_rates,
+        )
+        .ok_or(dispatch::Error::PROTOCOL)?;
+        Self::validate_management_waveforms(
+            live,
+            config.interface,
+            config.initial.address,
+            basic,
+            proofs,
+            permit,
+        )?;
+        self.core.live(self.wiphy, |frontend, registry| {
+            (self.project)(frontend)?.data.arm_client(
+                registry,
+                self.interface,
+                ticket,
+                proofs,
+                permit,
+                crate::mt7925::monotonic_ms(),
+            )
+        })??;
+        Ok(basic)
     }
 
     #[inline(never)]

@@ -659,10 +659,10 @@ where
         permit: wireless_mt7925::regulatory::Permit,
     ) -> core::result::Result<(), Failure> {
         use wireless_mt7925::station::Operation;
-        let ticket = self.stations.begin(station, Operation::Install)?;
         let mut bytes = KBox::new([[0u8; 256]; 3], GFP_KERNEL)
             .map_err(|error| Failure::Kernel(error.into()))?;
         let [bss, sta, edca] = &mut *bytes;
+        let ticket = self.stations.begin(station, Operation::Install)?;
         let result = self.program_advance(ticket, Some(permit), |registry, target, requests| {
             Self::encode_initial_bss(initial, registry, target, bss, requests)?;
             Self::encode_initial_sta(initial, registry, target, sta, requests)?;
