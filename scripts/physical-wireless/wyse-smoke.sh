@@ -12,7 +12,7 @@ patch_hash=8eb46014d2a6b4124472eee7476d995008a6f40b1daffef87eb42f30d98699e1
 ram_hash=23ff53b4bb639b30481e2e06bb1688569ad1ba971b897936db539882abfbd120
 
 usage() {
-    echo "usage: $0 verify-stock|boot|verify-native|exercise|scan|restore BASIS SCRATCH [MODULE]" >&2
+    echo "usage: $0 verify-stock|boot|verify-native|exercise|scan|installation|restore BASIS SCRATCH [MODULE]" >&2
     exit 2
 }
 boot_selection() {
@@ -165,7 +165,7 @@ REMOTE
         firmware
         echo "WYSE NATIVE READY FOR PCI SMOKE"
         ;;
-    exercise|scan)
+    exercise|scan|installation)
         [[ $# == 4 ]] || usage
         verify "$release" wireless-redox-wyse.conf
         firmware
@@ -250,6 +250,10 @@ cursor=$(sudo -n journalctl -k -b -n 1 --show-cursor --no-pager -o cat | sed -n 
 test -n "$cursor"
 loaded=()
 monitor=
+record_dir=/lib/firmware/wireless-redox
+record="$record_dir/wyse-mt7925-installation-v1"
+record_owned=no
+record_dir_owned=no
 cleanup() {
     local rc=$? i
     trap - EXIT
@@ -268,6 +272,12 @@ cleanup() {
     for ((i=${#loaded[@]}-1;i>=0;i--)); do
         sudo -n rmmod "${loaded[i]}" || rc=1
     done
+    if [[ $record_owned == yes ]]; then
+        sudo -n rm -f -- "$record" || rc=1
+    fi
+    if [[ $record_dir_owned == yes ]]; then
+        sudo -n rmdir -- "$record_dir" || rc=1
+    fi
     sudo -n journalctl -k -b --after-cursor="$cursor" --no-pager -o cat || rc=1
     exit "$rc"
 }
@@ -308,10 +318,59 @@ while read -r hash name relative; do
     fi
     printf 'QUALIFIED_DEPENDENCY %s %s\n' "$name" "$hash"
 done < "$plan"
+if [[ $7 == installation ]]; then
+    # Never overwrite administrator evidence or an effective override.
+    test -z "$(cat /sys/module/firmware_class/parameters/path)"
+    for dir in /lib/firmware/updates/"$release" /lib/firmware/updates \
+        /lib/firmware/"$release" /lib/firmware; do
+        for suffix in '' .zst .xz; do
+            candidate="$dir/wireless-redox/wyse-mt7925-installation-v1$suffix"
+            test ! -e "$candidate" && test ! -L "$candidate"
+        done
+    done
+    test ! -L "$record_dir"
+    if [[ ! -d $record_dir ]]; then
+        sudo -n mkdir -- "$record_dir"
+        record_dir_owned=yes
+    fi
+    write_record() {
+        # The entire test uses only empty (receive-only) records. A malformed
+        # input must fail before any device-owned resources are acquired.
+        record_owned=yes
+        printf '%s\n' "$@" | sudo -n tee "$record" >/dev/null
+        sudo -n chmod 0644 "$record"
+    }
+    rejected_record() {
+        local expected=$1 before log
+        before=$(sudo -n journalctl -k -b -n 1 --show-cursor --no-pager -o cat |
+            sed -n 's/^-- cursor: //p')
+        test -n "$before"
+        # Registration may succeed even when a particular PCI probe fails.
+        sudo -n insmod "$module"
+        test ! -e "$pci/driver"
+        no_wiphy
+        sudo -n rmmod "$driver"
+        no_family
+        log=$(sudo -n journalctl -k -b --after-cursor="$before" --no-pager -o cat)
+        rg -Fq "$expected" <<< "$log"
+        if rg -q 'firmware boot and receive-only regulatory transaction acknowledged|probe retained|retirement failed|BUG:|WARNING: CPU:|Oops:|Kernel panic' <<< "$log"; then
+            return 1
+        fi
+    }
+    write_record 'wireless-redox-wyse-installation-v1' 'PL invalid 1000 2000'
+    rejected_record 'MT7925 installation record malformed or foreign'
+    echo MALFORMED_INSTALLATION_REJECTED
+    now=$(date +%s%3N)
+    write_record 'wireless-redox-wyse-installation-v1' "PL unknown $((now-2000)) $((now-1000))"
+    rejected_record 'MT7925 installation record outside validity or invalid'
+    echo EXPIRED_INSTALLATION_REJECTED
+    write_record 'wireless-redox-wyse-installation-v1' "PL unknown $((now-60000)) $((now+900000))"
+    sudo -n cat "$record"
+fi
 sudo -n insmod "$module"
 check_bound
 printf 'FIRST_BIND_PASS\n'
-if [[ $7 == scan ]]; then
+if [[ $7 == scan || $7 == installation ]]; then
     phy=$(basename /sys/class/ieee80211/*)
     sudo -n iw phy "$phy" interface add wrscan0 type managed
     sudo -n udevadm settle --timeout=10
@@ -427,7 +486,7 @@ no_family
 test "$(cat /sys/class/net/eno1/carrier)" = 1
 printf 'FINAL_UNLOAD_PASS\n'
 REMOTE
-        if [[ $action == scan ]]; then
+        if [[ $action == scan || $action == installation ]]; then
             for marker in NATIVE_INTERFACE_PASS ACTIVE_SCAN_REJECTED NATIVE_SCAN_24_PASS NATIVE_SCAN_5_PASS NATIVE_SCAN_LOW5_PASS NATIVE_SCAN_6_PASS NATIVE_SCAN_CANCEL_RESTART_PASS NATIVE_SCAN_WRAP_PASS; do
                 rg -Fxq "$marker" "$root/physical-bind.log" || die "Missing $marker"
             done
@@ -437,6 +496,13 @@ REMOTE
                 die "Incorrect terminal abort count"
             [[ $(rg -ic 'scan finished:' "$root/physical-bind.log") == 110 ]] ||
                 die "Incorrect terminal completion count"
+        fi
+        if [[ $action == installation ]]; then
+            for marker in MALFORMED_INSTALLATION_REJECTED EXPIRED_INSTALLATION_REJECTED; do
+                rg -Fxq "$marker" "$root/physical-bind.log" || die "Missing $marker"
+            done
+            [[ $(rg -c 'MT7925 installation record accepted: 0 spectral ranges' "$root/physical-bind.log") == 2 ]] ||
+                die "Explicit record was not consumed by both physical probes"
         fi
         for marker in FIRST_BIND_PASS FIRST_UNBIND_PASS REBIND_PASS SECOND_UNBIND_PASS FINAL_UNLOAD_PASS; do
             rg -Fxq "$marker" "$root/physical-bind.log" || die "Missing $marker"
