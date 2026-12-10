@@ -43,12 +43,16 @@ the physical qualification owner.
 
 **Publication gate:** the shared source pin currently identifies the published
 DFS persistence core (#376), `78c26792cda21d457e99de43376c86d727066c6f`.
-The production module is still pending. Repin both packages together to
-the actual published #355 composite, raw archive and vendor archive hashes,
-including any required #354 kernel DMA fence/remoteproc patch. The
-#355 checkpoint graph and helpers compile, but there is no loadable
-physical composite at this checkpoint. No production APK, image or
-physical boot has been qualified.
+The actual native OpenWrt production kernel now links successfully
+with the signed-regdb verifier and exact target Rust metadata.
+Combined #355/#356/#357/#361 candidate c51e9121 resolves all 315
+kernel imports against the real production Module.symvers, with
+only the expected final module-generated __this_module unresolved.
+The production module still requires the #354 concrete physical
+backend and real module entry. Repin both packages together only to
+the published complete driver, raw archive and vendor archive hashes,
+including required physical DMA fence/remoteproc patches. No physical
+production APK, image or boot has yet been qualified.
 
 ## Exact artifact acceptance
 
@@ -996,3 +1000,64 @@ The candidate still lacks concrete module entry; final publication
 remains gated on #354/#355. No release source pin changed.
 
 Evidence: `/home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-native-composite-20261210-339a9bdf`.
+
+### 2026-12-10: real production kernel ABI and latest integrated candidate
+
+Recovered archived package checkpoint 1b927815 into the new #272
+claim wr-package-20261210-0856. The retained OpenWrt native build
+in wr-package-20261210-0713 finished actual kernel compilation and
+linked vmlinux, Image and all selected in-tree modules at 07:55 CET.
+OpenWrt source cb3b8c0, kernel 6.18.64, Rust 1.99.1, original managed
+external GCC 14.4.0 SDK. OpenWrt .vermagic:
+99023198c9b18a01a96efe13a5b7d7e7.
+Actual kernel module vermagic: 6.18.64 SMP mod_unload aarch64.
+Kernel config includes WIRELESS_REDOX_REGDB_VERIFY, FILE_LOCKING,
+MTD, RUST, WERROR and FRAME_WARN=2048; legacy CFG80211/MAC80211
+remain absent. The native-regdb kernel gate passes against real
+Module.symvers, including built-in verify_pkcs7_signature.
+
+Exact combined candidate c51e91218eeef485b33f329eb37f8de69aaaf001
+was extracted from Git and compiled by the original OpenWrt KERNEL_MAKE
+with WIRELESS_REDOX_COMPOSITION_CHECK=1. All 14 real C helpers
+used managed sccache, -nostdinc, -Werror and -Wframe-larger-than=2048.
+All five Rust objects pass: module 1105/2032, IEEE 73/544, MAC
+448/1744, cfg 253/1456 and ath12k 822/1952 (functions/max bytes);
+2701 frames total. Relocatable composite SHA-256:
+88836af8f709a164c3666ee6ea72d19a8d8d82244a4e91e4983351a9d1ba9aed.
+315 distinct undefined symbols uniquely match the exact built-in
+kernel export inventory, no namespace imports or unresolved private
+wireless_redox symbols. Only __this_module remains unresolved,
+as expected before module metadata generation. Actual config,
+Module.symvers and libkernel.rmeta unchanged across the build.
+No module metadata or physical fence was fabricated.
+
+Kernel SHA-256:
+755cd8180fac94b79219ff416719e455fb9bd8ff67e1dea2a94b91cbae7a0b9b
+(vmlinux); 8321ed7a21f3242da4b34a7f09bb3e1faa8a52918e706f24fcc99c5b36239d32
+(Image); 6909ebab39f1b1164cc11d5678fa1a17640285d237115b1c2d9068e23b2884f5
+(Module.symvers). The actual in-tree QRTR, QRTR-SMD, QRTR-MHI,
+MHI bus and CMAC modules pass the existing full ELF closure auditor,
+including 10635 built-in exports, exact vermagic, namespace policy,
+declared dependencies and loader order. All actual dynamic aliases
+match the production gate. This is the selected provider subset,
+not an extracted production image inventory.
+
+Three real isolated diagnostic modules (Core, signed-regdb and DFS
+transport) from the same exact combined source passed actual target
+modpost and linked .ko files with GPL metadata and exact kernel
+vermagic. They import 110, 54 and 81 symbols respectively; no
+module dependencies. Compiler emits expected nonallocatable
+.stack_sizes modpost warnings. No diagnostic module was installed
+or loaded on Wave7.
+
+The previous diagnostic kernel signature-config gap is resolved.
+Remaining physical module linkage gate is #354 and the original
+real platform entry. #355 final static acceptance now requires
+the production verifier, file locking, fatal frame warnings at
+2048 bytes and hashes target Rust metadata (f591c171).
+
+Evidence: original worker build wr-package-20261210-0856
+(composite.log, stack.log, import-providers.tsv, inputs.sha256,
+artifacts.sha256, c-frame-flags.tsv, provider-closure.json,
+probes.log, probes.modinfo). Retain the fully linked original
+OpenWrt build for the forthcoming actual physical module.
