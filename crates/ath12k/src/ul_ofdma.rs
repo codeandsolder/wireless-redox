@@ -525,13 +525,13 @@ pub struct Ticket {
 
 impl Ticket {
     /// Original AP incarnation; the full route remains in retained storage.
-    #[must_use]
+    #[must_use = "the VIF identity binds feedback to the original owner"]
     pub const fn vif(self) -> VifTarget {
         self.vif
     }
 
     /// Nonreused command incarnation.
-    #[must_use]
+    #[must_use = "the generation identifies the original trigger transaction"]
     pub const fn generation(self) -> NonZeroU64 {
         self.generation
     }
@@ -702,7 +702,7 @@ impl Transaction {
     }
 
     /// Exact command currently retained by the original owner.
-    #[must_use]
+    #[must_use = "the ticket identifies the exact prepared trigger owner"]
     pub fn ticket(&self) -> Option<Ticket> {
         self.prepared.as_ref().map(|prepared| Ticket {
             vif: prepared.route.vif,

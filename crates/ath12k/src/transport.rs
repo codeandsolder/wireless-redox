@@ -2360,7 +2360,7 @@ impl Transport {
 
     /// One radio-scoped original manual trigger owner. This is observation
     /// only; a Retired slot does not confer experimental scheduling rights.
-    #[must_use]
+    #[must_use = "the phase determines whether submission or retirement is allowed"]
     pub const fn ul_ofdma_phase(&self) -> ul_ofdma::Phase {
         self.ul_ofdma.phase()
     }
@@ -2598,7 +2598,7 @@ impl Transport {
     /// Current original ingress ticket, not permission to send another
     /// command. Capture it under the original receive serialization, before
     /// queueing any packet for a later consumer.
-    #[must_use]
+    #[must_use = "only the current published generation can be observed"]
     pub fn ul_ofdma_ticket(&self) -> Option<ul_ofdma::Ticket> {
         if matches!(
             self.ul_ofdma.phase(),
