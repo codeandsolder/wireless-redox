@@ -222,6 +222,7 @@ fn receive_notice(
     time: u64,
     packet: Vec<u8>,
 ) -> Result<wireless_ath12k::htc_ingress::Event, String> {
+    use wireless_ath12k::htc_ingress::Event;
     let length = u16::try_from(packet.len()).map_err(|error| error.to_string())?;
     let payload = packet[8..].to_vec();
     let received = receive_frame(ce_owner::Identity { pipe: 2, ..PIPE }, packet, length)?;
@@ -238,7 +239,6 @@ fn receive_notice(
         },
     );
     let event = check(delivered.result)?;
-    use wireless_ath12k::htc_ingress::Event;
     match event {
         Event::UlOfdma {
             payload: extent, ..
