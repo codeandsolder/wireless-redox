@@ -1593,8 +1593,21 @@ impl IdleBanks {
         mapping: &Mapping,
         pointers: &ReadPointers,
     ) -> core::result::Result<u64, srng_hw::restore::Error<Error>> {
+        if mapping
+            .verify_fixed_windows()
+            .map_err(srng_hw::restore::Error::Access)?
+            != permit.setup().route().chip()
+        {
+            return Err(srng_hw::restore::Error::Authority);
+        }
         let remote = self.initialized.parameters().remote;
-        let mut io = Self::recovery_io(&self.allocations, mapping, pointers, &remote, self.initialized.boot())?;
+        let mut io = Self::recovery_io(
+            &self.allocations,
+            mapping,
+            pointers,
+            &remote,
+            self.initialized.boot(),
+        )?;
         self.initialized.disable_for_recovery(permit, &mut io)
     }
 
@@ -1608,9 +1621,27 @@ impl IdleBanks {
         mapping: &Mapping,
         pointers: &ReadPointers,
     ) -> core::result::Result<srng_hw::restore::Progress, srng_hw::restore::Error<Error>> {
+        if mapping
+            .verify_fixed_windows()
+            .map_err(srng_hw::restore::Error::Access)?
+            != permit.setup().route().chip()
+        {
+            return Err(srng_hw::restore::Error::Authority);
+        }
         let remote = self.initialized.parameters().remote;
-        let mut io = Self::recovery_io(&self.allocations, mapping, pointers, &remote, self.initialized.boot())?;
-        self.initialized.restore_for_recovery(permit, group_ready_ns, &mut io)
+        let mut io = Self::recovery_io(
+            &self.allocations,
+            mapping,
+            pointers,
+            &remote,
+            self.initialized.boot(),
+        )?;
+        let progress = self.initialized
+            .restore_for_recovery(permit, group_ready_ns, &mut io)?;
+        if mapping.verify_fixed_windows().map_err(srng_hw::restore::Error::Access)? != permit.setup().route().chip() {
+            return Err(srng_hw::restore::Error::Authority);
+        }
+        Ok(progress)
     }
 
     fn recovery_io<'a>(
@@ -1625,12 +1656,18 @@ impl IdleBanks {
             || pointers.table.storage.region.word_range(*remote).is_err()
             || pointers.table.retired.load(Ordering::Acquire)
             || !pointers.idle_claimed.load(Ordering::Acquire)
-            || allocations.iter().any(|slot| slot.as_ref().is_none_or(|allocation| allocation.boot != boot))
+            || allocations.iter().any(|slot| {
+                slot.as_ref()
+                    .is_none_or(|allocation| allocation.boot != boot)
+            })
         {
             return Err(srng_hw::restore::Error::Authority);
         }
         Ok(DatapathInitializer {
-            base: Initializer { mapping, allocations },
+            base: Initializer {
+                mapping,
+                allocations,
+            },
             pointers,
             pointer_words: core::slice::from_ref(remote),
             write_pointers: None,
@@ -2098,6 +2135,7 @@ pub(crate) struct Pointer<const DESTINATION: bool> {
     remote: NonNull<u32>,
     _table: Arc<ReadPointers>,
     doorbell: Doorbell,
+    recovery: Option<KBox<srng_hw::restore::Ring>>,
 }
 
 // SAFETY: remote points into the retained shared read-only pointer table.
@@ -2127,7 +2165,167 @@ impl<const DESTINATION: bool> Pointer<DESTINATION> {
             remote,
             _table: table.clone(),
             doorbell,
+            recovery: None,
         })
+    }
+}
+
+// The exclusive ring backend already owns the original descriptor
+// allocation and its unique RDP slot. No new mapping or owner is made.
+struct RetainedRingIo<'a> {
+    mapping: &'a Mapping,
+    memory: &'a DescriptorWords,
+    table: &'a ReadPointers,
+    parameters: srng_hw::Parameters,
+    remote: NonNull<u32>,
+}
+
+impl srng_hw::Io for RetainedRingIo<'_> {
+    type Error = Error;
+
+    fn write32(&mut self, register: Register, value: u32) -> Result {
+        self.mapping.write_register(register, value)
+    }
+
+    fn read32(&mut self, register: Register) -> Result<u32> {
+        self.mapping.read_register(register)
+    }
+
+    fn zero_dma(&mut self, region: DmaRegion) -> Result {
+        if region == self.parameters.remote {
+            return self.table.table.storage.zero(region);
+        }
+        let ring = self
+            .parameters
+            .ring
+            .slice(0, self.parameters.geometry.words() * 4)
+            .map_err(|_| EINVAL)?;
+        ring.word_range(region).map_err(|_| EINVAL)?;
+        self.memory.storage.zero(region)
+    }
+
+    fn publish_dma(&mut self) -> Result {
+        // SAFETY: architecture DMA write barrier.
+        unsafe { wireless_redox_dma_wmb() };
+        Ok(())
+    }
+}
+
+impl srng_hw::restore::RecoveryIo for RetainedRingIo<'_> {
+    fn boot(&self) -> BootIdentity {
+        self.mapping.boot
+    }
+
+    fn now_ns(&mut self) -> Result<u64> {
+        use kernel::time::{ClockSource, Monotonic};
+        u64::try_from(Monotonic::ktime_get()).map_err(|_| EOVERFLOW)
+    }
+}
+
+impl<const DESTINATION: bool> Pointer<DESTINATION> {
+    fn retained_io<'a>(
+        &'a mut self,
+        memory: &'a DescriptorWords,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        mapping: &'a Mapping,
+    ) -> core::result::Result<
+        (&'a mut srng_hw::restore::Ring, RetainedRingIo<'a>),
+        srng_hw::restore::Error<Error>,
+    > {
+        use srng_hw::restore::Error as Failure;
+        let boot = permit.setup().boot();
+        let chip = mapping.verify_fixed_windows().map_err(Failure::Access)?;
+        if chip != permit.setup().route().chip()
+            || mapping.boot != boot
+            || memory.storage.boot != boot
+            || self._table.table.storage.boot != boot
+            || self._table.table.retired.load(Ordering::Acquire)
+        {
+            return Err(Failure::Authority);
+        }
+        let reset = self.recovery.as_deref_mut().ok_or(Failure::Authority)?;
+        let parameters = *reset.parameters();
+        let ring = parameters
+            .ring
+            .slice(0, parameters.geometry.words() * 4)
+            .map_err(|_| Failure::Ownership)?;
+        let range = memory
+            .storage
+            .region
+            .word_range(ring)
+            .map_err(|_| Failure::Ownership)?;
+        let (region, _) = mapping
+            .resolve(parameters.registers.doorbell(parameters.direction))
+            .map_err(Failure::Access)?;
+        if memory.words != parameters.geometry.words()
+            || memory.base != range.start
+            || !Arc::ptr_eq(region, &self.doorbell._region)
+            || self
+                ._table
+                .word(boot, parameters.remote)
+                .map_err(Failure::Access)?
+                != self.remote
+        {
+            return Err(Failure::Authority);
+        }
+        Ok((
+            reset,
+            RetainedRingIo {
+                mapping,
+                memory,
+                table: &self._table,
+                parameters,
+                remote: self.remote,
+            },
+        ))
+    }
+}
+
+impl<const DESTINATION: bool> wireless_ath12k::ring_io::Reset<DescriptorWords, Mapping>
+    for Pointer<DESTINATION>
+{
+    type Error = Error;
+
+    #[inline(never)]
+    fn disable_for_recovery(
+        &mut self,
+        memory: &mut DescriptorWords,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        mapping: &Mapping,
+    ) -> core::result::Result<u64, srng_hw::restore::Error<Error>> {
+        let (reset, mut io) = self.retained_io(memory, permit, mapping)?;
+        reset.disable(permit, &mut io)
+    }
+
+    #[inline(never)]
+    fn restore_for_recovery(
+        &mut self,
+        memory: &mut DescriptorWords,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        group_ready_ns: u64,
+        mapping: &Mapping,
+    ) -> core::result::Result<srng_hw::restore::Progress, srng_hw::restore::Error<Error>> {
+        use srng_hw::restore::Error as Failure;
+        let (reset, mut io) = self.retained_io(memory, permit, mapping)?;
+        reset.restore(
+            permit,
+            group_ready_ns,
+            &mut io,
+            |_| Ok(()),
+            |io| {
+                if io.mapping.verify_fixed_windows().map_err(Failure::Access)?
+                    != permit.setup().route().chip()
+                {
+                    return Err(Failure::Authority);
+                }
+                // SAFETY: this is the exact retained RDP slot and DMA read barrier.
+                unsafe { wireless_redox_dma_rmb() };
+                if unsafe { wireless_redox_dma_read_once(io.remote.as_ptr()) } != 0 {
+                    return Err(Failure::Readback);
+                }
+                Ok(())
+            },
+        )
     }
 }
 
@@ -2377,8 +2575,14 @@ impl UmacBindings<'_> {
             .workers
             .candidate(boot, role, region)
             .map_err(|_| EINVAL)?;
-        let (memory, pointer) =
+        let plan = srng_hw::Plan::new(parameters).map_err(|_| EINVAL)?;
+        let reset = KBox::new(
+            srng_hw::restore::Ring::new(boot, plan).map_err(|_| EINVAL)?,
+            GFP_KERNEL,
+        )?;
+        let (memory, mut pointer) =
             parts(boot, &parameters, input, &self.inventory.read, self.mapping)?;
+        pointer.recovery = Some(reset);
         if self.inventory.workers.claim(boot, role, region).is_err() {
             *input = Some(memory.into_storage());
             return Err(EINVAL);

@@ -15,7 +15,7 @@ use crate::{
 
 const IDLE: u32 = 1 << 7;
 const PREFETCH: u32 = 0x40;
-/// Original dp_reinit_rings settling interval after all ring disables.
+/// Original `dp_reinit_rings` settling interval after all ring disables.
 pub const SETTLE_NS: u64 = 2_000_000;
 
 /// Physical access on the original powered epoch and its monotonic clock.
@@ -57,6 +57,16 @@ pub enum Progress {
     WaitUntil(u64),
     /// Original ring was rebuilt and verified.
     Restored,
+    /// This serial already restored the ring; do not reset cursors again.
+    AlreadyRestored,
+}
+
+impl Progress {
+    /// Whether this ring has finished reconstruction for this serial.
+    #[must_use]
+    pub const fn complete(self) -> bool {
+        matches!(self, Self::Restored | Self::AlreadyRestored)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -123,7 +133,7 @@ impl Ring {
 
     fn read<I: RecoveryIo>(io: &mut I, register: Register) -> Result<u32, Error<I::Error>> {
         let value = io.read32(register).map_err(Error::Access)?;
-        if matches!(value, u32::MAX | 0xdeadc0de) {
+        if matches!(value, u32::MAX | 0xdead_c0de) {
             return Err(Error::Unavailable(register));
         }
         Ok(value)
@@ -154,6 +164,9 @@ impl Ring {
         permit: &StagePermit,
         io: &mut I,
     ) -> Result<u64, Error<I::Error>> {
+        if self.state == State::Faulted {
+            return Err(Error::Faulted);
+        }
         let now = self.clock(permit, io)?;
         let serial = permit.serial();
         match self.state {
@@ -181,9 +194,11 @@ impl Ring {
         };
         // Require enough remaining time for the mandated settling period
         // before any destructive operation.
-        if now
-            .checked_add(SETTLE_NS)
-            .is_none_or(|end| end >= permit.deadline_ns())
+        let write_time = self.clock(permit, io)?;
+        if write_time < now
+            || write_time
+                .checked_add(SETTLE_NS)
+                .is_none_or(|end| end >= permit.deadline_ns())
         {
             return Err(Error::Deadline);
         }
@@ -191,6 +206,7 @@ impl Ring {
         io.write32(registers.register(MISC), misc & !ENABLE)
             .map_err(Error::Access)?;
         if prefetch.is_some() {
+            self.clock(permit, io)?;
             io.write32(registers.register(PREFETCH), 0)
                 .map_err(Error::Access)?;
         }
@@ -245,6 +261,9 @@ impl Ring {
         before: impl FnOnce(&mut I) -> Result<(), Error<I::Error>>,
         after: impl FnOnce(&mut I) -> Result<(), Error<I::Error>>,
     ) -> Result<Progress, Error<I::Error>> {
+        if self.state == State::Faulted {
+            return Err(Error::Faulted);
+        }
         let now = self.clock(permit, io)?;
         let serial = permit.serial();
         let (prefetch, since) = match self.state {
@@ -253,7 +272,7 @@ impl Ring {
                 prefetch,
                 since,
             } if current == serial => (prefetch, since),
-            State::Restored(current) if current == serial => return Ok(Progress::Restored),
+            State::Restored(current) if current == serial => return Ok(Progress::AlreadyRestored),
             State::Faulted => return Err(Error::Faulted),
             _ => return Err(Error::Authority),
         };
@@ -283,6 +302,7 @@ impl Ring {
         }
         // Vendor HAL restores this timer before enabling the source ring.
         if let Some(value) = prefetch {
+            self.clock(permit, io)?;
             io.write32(registers.register(PREFETCH), value)
                 .map_err(Error::Access)?;
         }

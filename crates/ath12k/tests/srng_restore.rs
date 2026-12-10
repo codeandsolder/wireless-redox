@@ -300,7 +300,7 @@ fn same_boot_source_and_destination_rebuild_original_config_once_per_serial() ->
                     |_| Err(Failure::Ownership),
                     |_| Err(Failure::Ownership)
                 ))?,
-                Progress::Restored
+                Progress::AlreadyRestored
             );
             assert_eq!(io.events.len(), count);
             Ok(true)
@@ -317,80 +317,76 @@ fn failed_disable_busy_ring_and_uncertain_restore_never_replay() -> Result<(), S
         let mut io = Hardware::new(A, &clock);
         io.registers.insert(0x1010, 0xc0);
         io.registers.insert(0x1040, 7);
-        run_recoveries(&clock, 1, |permit| {
-            if permit.setup().boot() != A || permit.stage() != Stage::PostResetStart {
-                return Ok(true);
-            }
-            match fault {
-                0 => {
-                    io.boot = boot_b()?;
-                    assert_eq!(ring.disable(permit, &mut io), Err(Failure::Authority));
-                    assert_eq!(io.events, []);
+        let result =
+            run_recoveries(&clock, 1, |permit| {
+                if permit.setup().boot() != A || permit.stage() != Stage::PostResetStart {
+                    return Ok(true);
                 }
-                1 => {
-                    io.registers.insert(0x1010, u32::MAX);
-                    assert!(matches!(
-                        ring.disable(permit, &mut io),
-                        Err(Failure::Unavailable(_))
-                    ));
-                    assert_eq!(io.events, []);
-                }
-                2 => {
-                    io.fail = Some(1);
-                    assert_eq!(
-                        ring.disable(permit, &mut io),
-                        Err(Failure::Access("injected I/O"))
-                    );
-                }
-                3..=6 => {
-                    let ready = check(ring.disable(permit, &mut io))?;
-                    clock.set(ready);
-                    let count = io.events.len();
-                    if fault == 3 {
-                        io.registers.insert(0x1010, 0);
+                match fault {
+                    0 => {
+                        io.boot = boot_b()?;
+                        assert_eq!(ring.disable(permit, &mut io), Err(Failure::Authority));
+                        assert_eq!(io.events, []);
                     }
-                    if fault == 4 {
-                        io.ignore_write = Some(0x1000);
+                    1 => {
+                        io.registers.insert(0x1010, u32::MAX);
+                        assert!(matches!(
+                            ring.disable(permit, &mut io),
+                            Err(Failure::Unavailable(_))
+                        ));
+                        assert_eq!(io.events, []);
                     }
-                    if fault == 5 {
-                        io.fail = Some(count + 2);
+                    2 => {
+                        io.fail = Some(1);
+                        assert_eq!(
+                            ring.disable(permit, &mut io),
+                            Err(Failure::Access("injected I/O"))
+                        );
                     }
-                    if fault == 6 {
-                        io.zero_delay = 100_000_000;
-                    }
-                    let result = ring.restore(permit, ready, &mut io, |_| Ok(()), |_| Ok(()));
-                    match fault {
-                        3 => {
-                            assert_eq!(result, Err(Failure::NotIdle));
-                            assert_eq!(io.events.len(), count);
-                        }
-                        4 => assert_eq!(result, Err(Failure::Readback)),
-                        5 => assert_eq!(result, Err(Failure::Access("injected I/O"))),
-                        6 => {
-                            assert_eq!(result, Err(Failure::Deadline));
-                            assert!(
-                                !io.events.iter().any(
-                                    |e| matches!(e,Event::Register(0x1010,v) if v & 0x40 != 0)
-                                )
-                            );
-                        }
-                        _ => return Err("fault".into()),
-                    }
-                    // Restore fixture clock before Pair consumes the test
-                    // callback; the actual ring remains permanently faulted.
-                    if fault == 6 {
+                    3..=6 => {
+                        let ready = check(ring.disable(permit, &mut io))?;
                         clock.set(ready);
+                        let count = io.events.len();
+                        if fault == 3 {
+                            io.registers.insert(0x1010, 0);
+                        }
+                        if fault == 4 {
+                            io.ignore_write = Some(0x1000);
+                        }
+                        if fault == 5 {
+                            io.fail = Some(count + 2);
+                        }
+                        if fault == 6 {
+                            io.zero_delay = 100_000_000;
+                        }
+                        let result = ring.restore(permit, ready, &mut io, |_| Ok(()), |_| Ok(()));
+                        match fault {
+                            3 => {
+                                assert_eq!(result, Err(Failure::NotIdle));
+                                assert_eq!(io.events.len(), count);
+                            }
+                            4 => assert_eq!(result, Err(Failure::Readback)),
+                            5 => assert_eq!(result, Err(Failure::Access("injected I/O"))),
+                            6 => {
+                                assert_eq!(result, Err(Failure::Deadline));
+                                assert!(!io.events.iter().any(
+                                    |e| matches!(e,Event::Register(0x1010,v) if v & 0x40 != 0)
+                                ));
+                            }
+                            _ => return Err("fault".into()),
+                        }
                     }
+                    _ => return Err("fault".into()),
                 }
-                _ => return Err("fault".into()),
-            }
-            io.boot = A;
-            io.fail = None;
-            let count = io.events.len();
-            assert_eq!(ring.disable(permit, &mut io), Err(Failure::Faulted));
-            assert_eq!(io.events.len(), count);
-            Ok(true)
-        })?;
+                io.boot = A;
+                io.fail = None;
+                let count = io.events.len();
+                assert_eq!(ring.disable(permit, &mut io), Err(Failure::Faulted));
+                assert_eq!(io.events.len(), count);
+                // A physical failure must fail the pair, not ACK a stage.
+                Err("ring fault".into())
+            });
+        assert!(result.is_err());
     }
     Ok(())
 }
@@ -439,8 +435,8 @@ fn idle_reconstruction_preserves_host_claims_and_original_cookie_namespace() -> 
             return Ok(true);
         }
         io.events.clear();
-        io.registers.insert(0xa34d4c, 0xc3);
-        io.registers.insert(0xa34d7c, 3);
+        io.registers.insert(0x00a3_4d4c, 0xc3);
+        io.registers.insert(0x00a3_4d7c, 3);
         let ready = check(idle.disable_for_recovery(permit, &mut io))?;
         clock.set(ready);
         assert_eq!(
@@ -471,7 +467,7 @@ fn idle_reconstruction_preserves_host_claims_and_original_cookie_namespace() -> 
         assert_eq!(list, [Event::Entry(check(params.ring.slice(0, 8))?, entry)]);
         assert_eq!(
             io.events[io.events.len() - 2..],
-            [Event::Barrier, Event::Register(0xa370b8, 2)]
+            [Event::Barrier, Event::Register(0x00a3_70b8, 2)]
         );
         Ok(true)
     })?;
@@ -481,5 +477,296 @@ fn idle_reconstruction_preserves_host_claims_and_original_cookie_namespace() -> 
     let next = host_claim(&mut idle, 1)?;
     assert_eq!(next.address().address, 0x7000_0080);
     assert_ne!(idle.pool_mut(0).ok_or("pool")?.states()[1], retained);
+    Ok(())
+}
+
+struct Words(Vec<u32>);
+impl wireless_ath12k::ring_io::Words for Words {
+    type Error = &'static str;
+    fn words(&self) -> u32 {
+        u32::try_from(self.0.len()).unwrap_or_default()
+    }
+    fn read_word(&mut self, index: u32) -> Result<u32, Self::Error> {
+        self.0.get(index as usize).copied().ok_or("word")
+    }
+    fn write_word(&mut self, index: u32, value: u32) -> Result<(), Self::Error> {
+        *self.0.get_mut(index as usize).ok_or("word")? = value;
+        Ok(())
+    }
+}
+
+struct ModelPointer {
+    reset: Ring,
+    hw: Hardware,
+    remote: Rc<Cell<u32>>,
+    host: Rc<Cell<u32>>,
+}
+
+struct ModelIo<'a> {
+    hw: &'a mut Hardware,
+    memory: &'a mut Words,
+    remote: &'a Cell<u32>,
+    host: &'a Cell<u32>,
+    parameters: Parameters,
+}
+impl srng_hw::Io for ModelIo<'_> {
+    type Error = &'static str;
+    fn write32(&mut self, register: Register, value: u32) -> Result<(), Self::Error> {
+        self.hw.write32(register, value)?;
+        if register
+            == self
+                .parameters
+                .registers
+                .doorbell(self.parameters.direction)
+        {
+            self.host.set(value);
+        }
+        Ok(())
+    }
+    fn read32(&mut self, register: Register) -> Result<u32, Self::Error> {
+        self.hw.read32(register)
+    }
+    fn zero_dma(&mut self, region: DmaRegion) -> Result<(), Self::Error> {
+        self.hw.zero_dma(region)?;
+        if region == self.parameters.remote {
+            self.remote.set(0);
+        } else {
+            let range = self
+                .parameters
+                .ring
+                .word_range(region)
+                .map_err(|_| "region")?;
+            self.memory.0.get_mut(range).ok_or("word range")?.fill(0);
+        }
+        Ok(())
+    }
+    fn publish_dma(&mut self) -> Result<(), Self::Error> {
+        self.hw.publish_dma()
+    }
+}
+impl RecoveryIo for ModelIo<'_> {
+    fn boot(&self) -> BootIdentity {
+        self.hw.boot()
+    }
+    fn now_ns(&mut self) -> Result<u64, Self::Error> {
+        self.hw.now_ns()
+    }
+}
+impl wireless_ath12k::srng::RemoteIo for ModelPointer {
+    fn read_remote(&mut self) -> u32 {
+        self.remote.get()
+    }
+    fn acquire_remote(&mut self) {}
+}
+impl wireless_ath12k::srng::SourceIo for ModelPointer {
+    fn publish_head(&mut self, value: u32) {
+        self.host.set(value);
+    }
+}
+impl wireless_ath12k::srng::DestinationIo for ModelPointer {
+    fn publish_tail(&mut self, value: u32) {
+        self.host.set(value);
+    }
+}
+impl wireless_ath12k::ring_io::Reset<Words, ()> for ModelPointer {
+    type Error = &'static str;
+    fn disable_for_recovery(
+        &mut self,
+        memory: &mut Words,
+        permit: &StagePermit,
+        (): &(),
+    ) -> Result<u64, Failure> {
+        let parameters = *self.reset.parameters();
+        self.reset.disable(
+            permit,
+            &mut ModelIo {
+                hw: &mut self.hw,
+                memory,
+                remote: &self.remote,
+                host: &self.host,
+                parameters,
+            },
+        )
+    }
+    fn restore_for_recovery(
+        &mut self,
+        memory: &mut Words,
+        permit: &StagePermit,
+        ready: u64,
+        (): &(),
+    ) -> Result<Progress, Failure> {
+        let parameters = *self.reset.parameters();
+        self.reset.restore(
+            permit,
+            ready,
+            &mut ModelIo {
+                hw: &mut self.hw,
+                memory,
+                remote: &self.remote,
+                host: &self.host,
+                parameters,
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+        )
+    }
+}
+fn model(
+    direction: Direction,
+    clock: &Rc<Cell<u64>>,
+    remote: Rc<Cell<u32>>,
+    host: Rc<Cell<u32>>,
+) -> Result<(Geometry, Option<(Words, ModelPointer)>), String> {
+    let plan = plan(direction)?;
+    let geometry = plan.parameters().geometry;
+    let mut hw = Hardware::new(A, clock);
+    hw.registers.insert(0x1010, 0xc0);
+    hw.registers.insert(0x1040, 5);
+    Ok((
+        geometry,
+        Some((
+            Words(vec![0xfeed_beef; geometry.words() as usize]),
+            ModelPointer {
+                reset: check(Ring::new(A, plan))?,
+                hw,
+                remote,
+                host,
+            },
+        )),
+    ))
+}
+
+#[test]
+fn original_source_and_destination_cursors_rebase_after_physical_restore_only_once()
+-> Result<(), String> {
+    use wireless_ath12k::{ring_io, srng};
+    let clock = Rc::new(Cell::new(0));
+    let source_remote = Rc::new(Cell::new(0));
+    let source_head = Rc::new(Cell::new(0));
+    let destination_remote = Rc::new(Cell::new(0));
+    let destination_tail = Rc::new(Cell::new(0));
+    let (geometry, mut input) = model(
+        Direction::Source,
+        &clock,
+        source_remote.clone(),
+        source_head.clone(),
+    )?;
+    let mut source =
+        srng::Source::new(geometry, check(ring_io::Source::new(geometry, &mut input))?);
+    let (geometry, mut input) = model(
+        Direction::Destination,
+        &clock,
+        destination_remote.clone(),
+        destination_tail.clone(),
+    )?;
+    let mut destination = srng::Destination::new(
+        geometry,
+        check(ring_io::Destination::new(geometry, &mut input))?,
+    );
+    populate_source_and_destination(
+        &mut source,
+        &mut destination,
+        &source_remote,
+        &source_head,
+        &destination_remote,
+        &destination_tail,
+    )?;
+    run_recoveries(&clock, 1, |permit| {
+        if permit.setup().boot() != A || permit.stage() != Stage::PostResetStart {
+            return Ok(true);
+        }
+        let source_ready = check(source.disable_for_recovery(permit, &()))?;
+        let destination_ready = check(destination.disable_for_recovery(permit, &()))?;
+        let ready = source_ready.max(destination_ready);
+        assert_eq!(
+            check(source.restore_for_recovery(permit, ready, &()))?,
+            Progress::WaitUntil(ready)
+        );
+        assert_eq!(source.outstanding(), 2);
+        assert_eq!(source.staged(), 1);
+        assert_eq!(destination.available(), 2);
+        clock.set(ready);
+        assert_eq!(
+            check(source.restore_for_recovery(permit, ready, &()))?,
+            Progress::Restored
+        );
+        assert_eq!(
+            check(destination.restore_for_recovery(permit, ready, &()))?,
+            Progress::Restored
+        );
+        assert_eq!(source.free(), source.geometry().capacity());
+        assert_eq!(source.staged(), 0);
+        assert_eq!(source.outstanding(), 0);
+        assert_eq!(source_head.get(), 0);
+        assert_eq!(source_remote.get(), 0);
+        assert_eq!(destination.available(), 0);
+        assert_eq!(destination.processed(), 0);
+        assert_eq!(destination_tail.get(), 0);
+        assert_eq!(destination_remote.get(), 0);
+        assert!(check(source.stage(|io, slot| {
+            assert_eq!(slot.index(), 0);
+            io.write(slot, 0, &[3; 32])
+        }))?);
+        assert_eq!(source.publish(), 1);
+        destination_remote.set(16);
+        assert_eq!(check(destination.refresh())?, 2);
+        assert!(check(destination.consume(|io, slot| {
+            assert_eq!(slot.index(), 0);
+            let mut record = [0; 32];
+            io.read(slot, 0, &mut record)?;
+            assert_eq!(record, [0; 32]);
+            Ok::<_, ring_io::Error<&'static str>>(())
+        }))?);
+        assert_eq!(destination.release(), 1);
+        assert_eq!(
+            check(source.restore_for_recovery(permit, ready, &()))?,
+            Progress::AlreadyRestored
+        );
+        assert_eq!(
+            check(destination.restore_for_recovery(permit, ready, &()))?,
+            Progress::AlreadyRestored
+        );
+        assert_eq!(source.outstanding(), 1);
+        assert_eq!(destination.available(), 1);
+        assert_eq!(source_head.get(), 8);
+        assert_eq!(destination_tail.get(), 8);
+        Ok(true)
+    })?;
+    Ok(())
+}
+
+fn populate_source_and_destination(
+    source: &mut wireless_ath12k::srng::Source<
+        wireless_ath12k::ring_io::Source<Words, ModelPointer>,
+    >,
+    destination: &mut wireless_ath12k::srng::Destination<
+        wireless_ath12k::ring_io::Destination<Words, ModelPointer>,
+    >,
+    source_remote: &Cell<u32>,
+    source_head: &Cell<u32>,
+    destination_remote: &Cell<u32>,
+    destination_tail: &Cell<u32>,
+) -> Result<(), String> {
+    for _ in 0..3 {
+        assert!(check(source.stage(|io, slot| io.write(slot, 0, &[1; 32])))?);
+    }
+    assert_eq!(source.publish(), 3);
+    assert_eq!(source_head.get(), 24);
+    source_remote.set(8);
+    assert_eq!(check(source.refresh())?, 1);
+    assert_eq!(source.reclaim_consumed(), 1);
+    assert!(check(source.stage(|io, slot| io.write(slot, 0, &[2; 32])))?);
+    assert_eq!(source.staged(), 1);
+    assert_eq!(source.outstanding(), 2);
+    destination_remote.set(24);
+    assert_eq!(check(destination.refresh())?, 3);
+    assert!(check(destination.consume(|io, slot| io.read(
+        slot,
+        0,
+        &mut [0; 32]
+    )))?);
+    assert_eq!(destination.release(), 1);
+    assert_eq!(destination_tail.get(), 8);
+    assert_eq!(destination.available(), 2);
     Ok(())
 }
