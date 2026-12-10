@@ -135,3 +135,35 @@ and sole known RX exception. Final object SHA-256s:
 
 The independently owned RX bounded-admission split is #356 commit
 `1e1122de`; it is not duplicated on this scoped TTLM branch.
+
+### Complete staged-cohort and partner ingress checkpoint
+
+Implementation revision `1552be43b26b1f93d57b71ccfc55459b69b6dcf6`,
+fixture revision `8820a2080b5f10029661b66a7fae2d790549910e`: 20 TTLM
+tests and 121 unchanged CE-owner tests pass. The distinct-link-incarnation
+two-radio CE regression passes after fixture correction. It constructs two
+actual software HTC/WMI transports on different physical boot identities
+and the same numeric VDEV, validates both staged RNR/TTLM templates,
+rejects missing and wrong partner floors before CE publication, retains
+the original reserved credits and DMA mapping, and rejects a partner
+timer stamped before the source doorbell while accepting a later report.
+The three-member cohort test rejects contradictory partner channels.
+
+Exact implementation ARM64 Linux 6.18.64 Kbuild emitted:
+
+| Object | Frames | Maximum bytes |
+|---|---:|---:|
+| ath12k_adapter_check.o | 1297 | 2032 |
+| wireless_ath12k.o | 862 | 1856 |
+| wireless_mac80211.o | 449 | 1744 |
+| wireless_cfg80211.o | 232 | 1456 |
+| wireless_ieee80211.o | 69 | 544 |
+
+All 2909 frames satisfy the 2048-byte compiler frame limit. The earlier
+unrelated RX admission exception is resolved on this base.
+
+- wireless_ath12k.o: `84eb564b1f042a1869d533c482562d9f0c5994cf1a22591741b7c37d0ed5d27a`
+- ath12k_adapter_check.o: `a317fe3e81978246c9d2272d42ce1b93d0b88cfc252ae502a2158d3db63131f8`
+
+This independently qualified transport/AP evidence boundary is not a
+claim of group frontend attachment or physical firmware acceptance.
