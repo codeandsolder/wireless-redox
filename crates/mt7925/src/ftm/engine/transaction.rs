@@ -773,9 +773,10 @@ pub struct ReportInput {
     pub phy: PhyTimingInput,
     /// Physical PHY bank, independently supplied by the device owner.
     pub physical: u8,
-    /// Raw front-end register words (83080c40, 83080ce8, 83080cc8).
-    /// The third is a second observation of PHY word six; it must agree
-    /// with the original coherent capture before any engine access.
+    /// Raw front-end register words at the physical-bank-relative
+    /// addresses from `Banks::front_end_ports`. On the admitted bank-zero
+    /// path, the third is a second observation of PHY word six and must
+    /// agree with the original coherent capture before any engine access.
     pub ancillary: [u32; 3],
     /// Correction table selected from the current device state.
     pub table: TableAdjustment,

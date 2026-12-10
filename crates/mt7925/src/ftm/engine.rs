@@ -64,6 +64,34 @@ impl Banks {
         band_zero + (self.physical as u32) * 0x10_0000
     }
 
+    /// Original seven latched words and width configuration, e00ac9a0,
+    /// e00ac97c and e00ac98e. These use the logical receive bank.
+    #[must_use = "capture both complete observations before latch retirement"]
+    pub const fn timing_ports(self) -> [u32; 8] {
+        [
+            self.logical_register(0x8308_0cb0),
+            self.logical_register(0x8308_0cb4),
+            self.logical_register(0x8308_0cb8),
+            self.logical_register(0x8308_0cbc),
+            self.logical_register(0x8308_0cc0),
+            self.logical_register(0x8308_0cc4),
+            self.logical_register(0x8308_0cc8),
+            self.logical_register(0x8308_1000),
+        ]
+    }
+
+    /// Original front-end gain, retained gain and flag words, e00ac736,
+    /// e00ac8b8 and e00ac8ca. Unlike the latched words, these helpers
+    /// use the physical-bank argument even for addresses in 8308xxxx.
+    #[must_use = "retain independent front-end and latch provenance"]
+    pub const fn front_end_ports(self) -> [u32; 3] {
+        [
+            self.phy_register(0x8308_0c40),
+            self.phy_register(0x8308_0ce8),
+            self.phy_register(0x8308_0cc8),
+        ]
+    }
+
     /// Indexed coefficient/sample selector and data port, e00ac346/e00ac748.
     #[must_use = "retain selector and data registers in the same physical bank"]
     pub const fn indexed_ports(self) -> [u32; 2] {
@@ -216,9 +244,11 @@ impl EngineInput {
     /// is handled separately. No mode or bank is inferred from frequency.
     ///
     /// The physical bank is supplied by the device owner; the August
-    /// CPU-report entry calls the parser with zero. The independently
-    /// sampled retained flag word is the same register as PHY word six;
-    /// differing reads cannot describe one coherent latched input.
+    /// CPU-report entry calls the parser with zero. The retained flag
+    /// and PHY word six must agree when their original register addresses
+    /// alias. Ordinary fine preparation excludes the special report
+    /// dispatch and the alternate timestamp format. This decoder does not
+    /// establish the physical ready/ownership gates or admit another bank.
     #[must_use = "keep raw decoder output separate from engine ownership"]
     pub const fn decode(
         report: TimingInput,
@@ -228,12 +258,27 @@ impl EngineInput {
         retained_gain_word: u32,
         retained_flag_word: u32,
     ) -> Option<Self> {
-        if phy.alternate_format() || phy.words[6] != retained_flag_word {
+        // e0060c8c first checks the report class. Class five uses the
+        // separate e00607a4 readiness path; class eight is exempt from
+        // flag nine, while all other ordinary classes require it.
+        let class = (report.metadata >> 6) & 0xf;
+        if class == 5 || (class != 8 && report.flags & (1 << 9) == 0) {
+            return None;
+        }
+        // e0061302 takes special preparation on flag ten unless the
+        // class is thirteen. e0061404 bypasses the fine engine for that
+        // preparation; ordinary PHY format alone is not sufficient.
+        if (class != 13 && report.flags & (1 << 10) != 0) || phy.alternate_format() {
             return None;
         }
         let Some(banks) = Banks::new((report.metadata >> 14) as u8, physical) else {
             return None;
         };
+        if banks.timing_ports()[6] == banks.front_end_ports()[2]
+            && phy.words[6] != retained_flag_word
+        {
+            return None;
+        }
         let groups = ((phy.words[6] >> 6) & 7) as u8 + 1;
         let chains = ((phy.words[6] >> 10) & 0xf).count_ones().to_le_bytes()[0];
         let product = groups * chains;
