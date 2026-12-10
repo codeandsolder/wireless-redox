@@ -127,13 +127,12 @@ impl<C: Control> Engine<C> {
         if identity.boot != self.resources.boot() || self.lane.is_some() {
             return Err(EINVAL.into());
         }
+        // Allocate the original lane before committing the group binding.
+        // The growing boot provenance stays off the Worker constructor stack.
+        let lane =
+            KBox::new(Lane::new(identity, self.files.policy()), GFP_KERNEL).map_err(Error::from)?;
         self.group.connect(identity).map_err(Failure::Group)?;
-        // The boot retains original firmware provenance throughout its
-        // lifetime. Keep that growing owner out of the Worker constructor
-        // stack; this is the same lane and socket, not a second transaction.
-        self.lane = Some(
-            KBox::new(Lane::new(identity, self.files.policy()), GFP_KERNEL).map_err(Error::from)?,
-        );
+        self.lane = Some(lane);
         pr_info!(
             "Wave7 WLFW connected: origin={:?} elapsed_ms={}\n",
             identity,

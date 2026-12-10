@@ -273,6 +273,8 @@ mod wlfw_files;
 #[allow(dead_code, reason = "compile-only concrete HIF startup qualification")]
 #[path = "../adapter/hif_start.rs"]
 mod hif_start;
+#[path = "../adapter/wave7_umac_mailbox.rs"]
+mod wave7_umac_mailbox;
 
 #[allow(
     dead_code,

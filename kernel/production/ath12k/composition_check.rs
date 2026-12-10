@@ -210,10 +210,13 @@ static RECOVERY_MAILBOX_ALLOCATE: fn(
 ) -> Result<mailbox::Prepared> = mailbox::Prepared::allocate;
 
 #[used]
-static RECOVERY_MAILBOX_ARM: fn(
+static RECOVERY_MAILBOX_REGISTER: fn(
     mailbox::Prepared,
     Arc<dyn super::wlfw_group::Kick>,
-) -> Result<mailbox::Armed> = mailbox::Prepared::arm;
+) -> Result<mailbox::Registered> = mailbox::Prepared::register;
+
+#[used]
+static RECOVERY_MAILBOX_ARM: fn(mailbox::Registered) -> mailbox::Armed = mailbox::Registered::arm;
 
 #[used]
 static RECOVERY_MAILBOX_OBSERVE: fn(&mut mailbox::Armed, Setup) -> Result<Observation> =
@@ -255,7 +258,7 @@ static RECOVERY_PREPARE_SETUP: fn(
     &super::htc::Controller<Protocol>,
     Setup,
 ) -> core::result::Result<
-    super::htc::Pending,
+    Option<super::htc::Pending>,
     super::htc::PrepareError,
 > = super::htc::Controller::prepare_umac_recovery_setup;
 
@@ -264,7 +267,7 @@ static RECOVERY_PREPARE_START: fn(
     &super::htc::Controller<Protocol>,
     Start,
 ) -> core::result::Result<
-    super::htc::Pending,
+    Option<super::htc::Pending>,
     super::htc::PrepareError,
 > = super::htc::Controller::prepare_umac_recovery_start;
 
@@ -313,3 +316,33 @@ static RECOVERY_ADMISSION_DRAINED: fn(&RecoveryPause) -> bool = RecoveryPause::d
 static RECOVERY_ADMISSION_RESUME: fn(
     RecoveryPause,
 ) -> core::result::Result<(), (PauseError, RecoveryPause)> = RecoveryPause::resume;
+
+#[used]
+static RECOVERY_HIF_PREPARE: fn(
+    &hif_start::Owner<Protocol>,
+    Arc<dyn super::wlfw_group::Kick>,
+) -> core::result::Result<bool, hif_start::Failure> = hif_start::Owner::prepare_recovery;
+
+#[used]
+static RECOVERY_HIF_DISCARD: fn(&hif_start::Owner<Protocol>) -> Result =
+    hif_start::Owner::discard_private_recovery;
+
+#[used]
+static RECOVERY_HIF_ACTIVATE: unsafe fn(&hif_start::Owner<Protocol>) -> Result =
+    hif_start::Owner::activate_recovery;
+
+#[used]
+static RECOVERY_HIF_SETUP: fn(
+    &hif_start::Owner<Protocol>,
+) -> core::result::Result<Option<Setup>, hif_start::Failure> =
+    hif_start::Owner::publish_recovery_setup;
+
+#[used]
+static RECOVERY_HIF_START: fn(
+    &hif_start::Owner<Protocol>,
+    Start,
+) -> core::result::Result<bool, hif_start::Failure> = hif_start::Owner::publish_recovery_start;
+
+#[used]
+static RECOVERY_HIF_OBSERVE: fn(&hif_start::Owner<Protocol>, Setup) -> Result<Observation> =
+    |hif, setup| hif.with_recovery_mailbox(setup, |mailbox| mailbox.observe(setup));

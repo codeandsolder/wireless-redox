@@ -37,11 +37,10 @@ pub(super) const OF_IDS: IdArray<of::DeviceId, (), 2> = IdArray::new([
     (of::DeviceId::new(kernel::c_str!("qcom,qcn6432-wifi")), ()),
 ]);
 
-
-struct ModulePin;
+pub(super) struct ModulePin;
 
 impl ModulePin {
-    fn acquire() -> Result<Self> {
+    pub(super) fn acquire() -> Result<Self> {
         // SAFETY: the C helper pins its own current module, never a caller
         // supplied pointer.
         if unsafe { wireless_redox_platform_module_hold() } {
