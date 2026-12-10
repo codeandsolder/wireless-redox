@@ -995,6 +995,7 @@ mod startup_codegen {
         &platform_resources::Owner,
         &peer_group::Group,
         Arc<wireless_ath12k::platform_lifecycle::Admission>,
+        core::num::NonZeroU32,
         ProbeProtocol,
     ) -> Result<Owner> = Owner::prepare;
     #[used]
@@ -1004,6 +1005,7 @@ mod startup_codegen {
         wlfw_group::Group,
         wlfw_files::Files,
         Owner,
+        core::num::NonZeroU32,
         ProbeControl,
     ) -> Result<Registration> = Registration::new;
     #[used]
