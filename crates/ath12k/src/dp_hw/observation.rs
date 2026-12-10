@@ -134,6 +134,53 @@ impl IdleControl {
     }
 }
 
+/// Raw common idle sequencer readback, qualified on Wave7 RTL 0x5c.
+///
+/// The state number and busy bit follow the public register layout.
+/// The state transition predicates and interface bit meanings are not
+/// established; this observation does not authorize DMA reclamation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IdleSequencer {
+    /// Main state and generator busy flag.
+    pub state: u32,
+    /// Raw request/response interface word.
+    pub interface: u32,
+    /// Raw generator error status and software error-data field.
+    pub error: u32,
+}
+
+impl IdleSequencer {
+    /// Decode the state number when the register layout is valid.
+    #[must_use]
+    pub const fn main_state(self) -> Option<u8> {
+        if self.state & !0x1f == 0 {
+            Some((self.state & 0xf) as u8)
+        } else {
+            None
+        }
+    }
+
+    /// The generator is busy, distinct from downstream idle indications.
+    #[must_use]
+    pub const fn busy(self) -> Option<bool> {
+        if self.state & !0x1f == 0 {
+            Some(self.state & 0x10 != 0)
+        } else {
+            None
+        }
+    }
+
+    /// Actual error status, excluding software error-data bits.
+    #[must_use]
+    pub const fn error_flags(self) -> Option<u8> {
+        if self.error & !0x7df == 0 {
+            Some((self.error & 0x1f) as u8)
+        } else {
+            None
+        }
+    }
+}
+
 /// Read-only sample of the common idle controller from one powered boot.
 ///
 /// Configurations are read on both sides of the actual signal sample.
@@ -155,6 +202,8 @@ pub struct IdleObservation {
     pub wbm_sequence: u32,
     /// REO idle request cache and age-list flush configuration.
     pub reo_flush_control: u32,
+    /// Raw common sequencer debug state and interface.
+    pub sequencer: IdleSequencer,
     /// Controller configuration after reading status.
     pub after: IdleControl,
 }
@@ -176,6 +225,11 @@ impl IdleObservation {
         let wbm_status = word(&mut read, WBM_BASE + 0x5c)?;
         let wbm_sequence = word(&mut read, WBM_BASE + 0x70)?;
         let reo_flush_control = word(&mut read, REO_BASE + 0x4c)?;
+        let sequencer = IdleSequencer {
+            state: word(&mut read, 0x00a4_2004)?,
+            interface: word(&mut read, 0x00a4_2008)?,
+            error: word(&mut read, 0x00a4_200c)?,
+        };
         let after = IdleControl::read(&mut read)?;
         Ok(Self {
             boot,
@@ -186,6 +240,7 @@ impl IdleObservation {
             wbm_status,
             wbm_sequence,
             reo_flush_control,
+            sequencer,
             after,
         })
     }
@@ -225,6 +280,9 @@ impl IdleObservation {
     pub fn aggregate_idle_indicated(&self) -> bool {
         self.normal_request_held()
             && self.missing_signals() == Some(0)
+            && self.sequencer.main_state().is_some()
+            && self.sequencer.interface & !0x00ff_ffff == 0
+            && self.sequencer.error_flags() == Some(0)
             && self.nonempty == 0
             && self.wbm_status & (1 << 15) != 0
             && self.wbm_sequence & (1 << 4) != 0
