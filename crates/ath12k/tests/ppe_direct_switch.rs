@@ -636,13 +636,17 @@ fn tx_mapping_completion_and_dual_fence_use_existing_cookie_pool() -> Result<(),
     let terminal = check(directory.terminal(BOOT, check(Completion::parse(&wire))?))?
         .ok_or("missing terminal")?;
     trace.borrow_mut().terminals.push_back(terminal);
-    assert_eq!(
-        check(owner.poll_tx())?
-            .ok_or("missing completion")?
-            .owner
-            .owner,
-        "completed"
-    );
+    let completion = check(owner.poll_tx())?.ok_or("missing completion")?;
+    // The WBM entry has been consumed and the slot returned, but the
+    // original host cleanup is still in flight.
+    assert_eq!(owner.tx_free(), capacity);
+    assert!(!check(owner.poll_detach(port))?);
+    let mut cleaned = Some(completion.finish(|packet| {
+        assert_eq!(packet.owner.owner, "completed");
+    }));
+    assert!(!check(owner.poll_detach(port))?);
+    check(owner.finish_tx(&mut cleaned))?;
+    assert!(cleaned.is_none());
     assert!(check(owner.poll_tx())?.is_none());
     let stale = rejection(owner.lend_tx(port, buffer("ordinary")))?;
     assert_eq!(stale.owner.owner, "ordinary");
@@ -845,10 +849,11 @@ fn clean_stop_reuses_original_pool_without_resetting_allocation_serials() -> Res
         check(directory.terminal(BOOT, check(Completion::parse(&wire))?))?
             .ok_or("missing terminal")?,
     );
-    assert_eq!(
-        check(owner.poll_tx())?.ok_or("missing first")?.owner.owner,
-        "first"
-    );
+    let completion = check(owner.poll_tx())?.ok_or("missing first")?;
+    let mut cleaned = Some(completion.finish(|packet| {
+        assert_eq!(packet.owner.owner, "first");
+    }));
+    check(owner.finish_tx(&mut cleaned))?;
     check(owner.stop())?;
     trace.borrow_mut().fenced = true;
     assert!(check(owner.poll_fence())?);
@@ -882,12 +887,73 @@ fn clean_stop_reuses_original_pool_without_resetting_allocation_serials() -> Res
         check(directory.terminal(BOOT, check(Completion::parse(&wire))?))?
             .ok_or("missing second terminal")?,
     );
-    assert_eq!(
-        check(next.poll_tx())?.ok_or("missing second")?.owner.owner,
-        "second"
-    );
+    let completion = check(next.poll_tx())?.ok_or("missing second")?;
+    let mut cleaned = Some(completion.finish(|packet| {
+        assert_eq!(packet.owner.owner, "second");
+    }));
+    check(next.finish_tx(&mut cleaned))?;
     check(next.stop())?;
     assert!(check(next.poll_fence())?);
     drop(check(Owner::retire(&mut Some(next)))?);
+    Ok(())
+}
+
+#[test]
+fn reset_drain_joins_unclaimed_packets_without_discarding_deferred_cleanup() -> Result<(), String> {
+    let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+    check(owner.start())?;
+    let port = check(owner.attach(VIF, PROFILE))?;
+    let mapped = region(0x7000, 512)?;
+    let first = check(owner.lend_tx(
+        port,
+        TxBuffer {
+            port,
+            region: mapped,
+            ppe_region: mapped,
+            owner: "completed",
+        },
+    ))?;
+    let other = region(0x8000, 512)?;
+    check(owner.lend_tx(
+        port,
+        TxBuffer {
+            port,
+            region: other,
+            ppe_region: other,
+            owner: "reset",
+        },
+    ))?;
+    let page = check(ConversionPage::new(7, NonZeroU64::MIN, NonZeroU32::MIN))?;
+    let directory = check(Directory::new(BOOT, [page]))?;
+    let mut wire = [0; 32];
+    wire[4..8].copy_from_slice(&(first.identity.cookie.raw() << 12).to_le_bytes());
+    trace.borrow_mut().terminals.push_back(
+        check(directory.terminal(BOOT, check(Completion::parse(&wire))?))?
+            .ok_or("missing terminal")?,
+    );
+    let completion = check(owner.poll_tx())?.ok_or("missing completion")?;
+    check(owner.stop())?;
+    trace.borrow_mut().fenced = true;
+    assert!(check(owner.poll_fence())?);
+    let reset = check(quiescence::fenced(BOOT))?;
+    let mut drained = Vec::new();
+    check(
+        owner.drain_tx(reset.quiesced().ok_or("missing proof")?, |packet| {
+            drained.push(packet.owner);
+        }),
+    )?;
+    assert_eq!(drained, ["reset"]);
+    let mut owner = Some(owner);
+    assert_eq!(Owner::retire(&mut owner).err(), Some(Error::Phase));
+    let mut cleaned = Some(completion.finish(|packet| {
+        assert_eq!(packet.owner.owner, "completed");
+    }));
+    let (mut foreign, _) = fixture(NonZeroU64::MIN.saturating_add(1))?;
+    assert_eq!(foreign.finish_tx(&mut cleaned), Err(Error::Identity));
+    assert!(cleaned.is_some());
+    check(owner.as_mut().ok_or("lost owner")?.finish_tx(&mut cleaned))?;
+    assert!(cleaned.is_none());
+    drop(check(Owner::retire(&mut owner))?);
+    assert_eq!(trace.borrow().events.last(), Some(&Step::Drop));
     Ok(())
 }

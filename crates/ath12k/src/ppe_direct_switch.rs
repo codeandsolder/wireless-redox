@@ -452,6 +452,7 @@ struct PortState {
     port: Port,
     draining: bool,
     outstanding: u32,
+    cleaning: u32,
 }
 
 /// One caller-allocated local VP table slot. Allocation belongs to the
@@ -467,7 +468,7 @@ impl PortSlot {
     }
 }
 
-/// Retained VP table storage. The extent must be exactly VP_COUNT.
+/// Retained VP table storage. The extent must be exactly `VP_COUNT`.
 pub trait PortStorage: AsRef<[PortSlot]> + AsMut<[PortSlot]> {}
 
 impl<P: AsRef<[PortSlot]> + AsMut<[PortSlot]>> PortStorage for P {}
@@ -635,7 +636,7 @@ impl<T, S: Storage<TxBuffer<T>>> TxPool<T, S> {
         self.pool.free()
     }
 
-    fn empty(&self) -> bool {
+    const fn empty(&self) -> bool {
         self.free() == self.capacity
     }
 }
@@ -717,6 +718,14 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
 
     fn ports_mut(&mut self) -> &mut [PortSlot] {
         self.ports.as_mut().map_or(&mut [], AsMut::as_mut)
+    }
+
+    fn packets_joined(&self) -> bool {
+        self.tx.as_deref().is_some_and(TxPool::empty)
+            && self
+                .ports()
+                .iter()
+                .all(|slot| slot.0.is_none_or(|state| state.outstanding == 0))
     }
 
     /// Remaining capacity in the retained original TX pool.
@@ -832,6 +841,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             port,
             draining: true,
             outstanding: 0,
+            cleaning: 0,
         });
         let word = profile.word(vif, ppe_vp, search)?;
         let result = self.backend()?.install_port(port, word);
@@ -840,6 +850,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             port,
             draining: false,
             outstanding: 0,
+            cleaning: 0,
         });
         Ok(port)
     }
@@ -927,9 +938,8 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             Phase::Stopping => {
                 let result = self.backend()?.fenced();
                 if self.operation(result)? {
-                    for slot in self.ports_mut() {
-                        slot.0 = None;
-                    }
+                    // The hardware is fenced, but original packet cleanup
+                    // and reset-drain accounting still name these ports.
                     self.phase = Phase::Fenced;
                     Ok(true)
                 } else {
@@ -947,12 +957,13 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     /// Missing owner, active hardware or outstanding packet ownership.
     pub fn retire(owner: &mut Option<Self>) -> Result<Retired<B, T, S, P>, Error> {
         let current = owner.as_ref().ok_or(Error::Missing)?;
-        if !matches!(current.phase, Phase::Fenced | Phase::Private)
-            || !current.tx.as_deref().is_some_and(TxPool::empty)
-        {
+        if !matches!(current.phase, Phase::Fenced | Phase::Private) || !current.packets_joined() {
             return Err(Error::Phase);
         }
         let mut current = owner.take().ok_or(Error::Missing)?;
+        for slot in current.ports_mut() {
+            slot.0 = None;
+        }
         Ok(Retired {
             backend: current
                 .backend
@@ -1023,6 +1034,9 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             }));
         };
         let reservation = tx.pool.reserve(buffer).map_err(LendError::Rejected)?;
+        // A reservation whose subsequent transition is uncertain is still
+        // an original owner and must participate in reset drainage.
+        state.outstanding = outstanding;
         let identity = match tx.pool.publish(reservation) {
             Ok(identity) => identity,
             Err(error) => {
@@ -1030,7 +1044,6 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
                 return Err(LendError::Uncertain(error));
             }
         };
-        state.outstanding = outstanding;
         Ok(Lent { identity, address })
     }
 
@@ -1040,7 +1053,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     ///
     /// # Errors
     /// Inactive ring, backend failure or invalid terminal ownership.
-    pub fn poll_tx(&mut self) -> Result<Option<Retirement<TxBuffer<T>>>, OperationError<B::Error>> {
+    pub fn poll_tx(&mut self) -> Result<Option<TxCompletion<T>>, OperationError<B::Error>> {
         if matches!(self.phase, Phase::Private | Phase::Fenced) {
             return Err(Error::Phase.into());
         }
@@ -1049,10 +1062,12 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             return Ok(None);
         };
         let result = self.complete_tx(terminal);
-        result.map(Some).map_err(|error| {
-            self.phase = Phase::Faulted;
-            OperationError::Completion(error)
-        })
+        result
+            .map(|retirement| Some(TxCompletion { retirement }))
+            .map_err(|error| {
+                self.phase = Phase::Faulted;
+                OperationError::Completion(error)
+            })
     }
 
     fn complete_tx(
@@ -1076,14 +1091,37 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             ports
                 .get(usize::from(port.index))
                 .and_then(|slot| slot.0.as_ref())
-                .is_some_and(|entry| entry.port == port && entry.outstanding != 0)
+                .is_some_and(|entry| entry.port == port && entry.outstanding > entry.cleaning)
         })?;
         let port = retired.owner.port;
-        // The serialized claim checked the exact entry and positive count.
+        // The serialized claim checked that the original count exceeds
+        // the number already transferred to host cleanup.
         if let Some(state) = ports[usize::from(port.index)].0.as_mut() {
-            state.outstanding -= 1;
+            state.cleaning += 1;
         }
         Ok(retired)
+    }
+
+    /// Join cleanup after the original packet owner has been released
+    /// outside the pool lock. Foreign receipts remain with their caller.
+    ///
+    /// # Errors
+    /// Absent or stale port/instance receipt.
+    pub fn finish_tx(&mut self, receipt: &mut Option<TxCleaned>) -> Result<(), Error> {
+        let cleaned = receipt.as_ref().ok_or(Error::Missing)?;
+        let port = cleaned.port;
+        let state = self
+            .ports_mut()
+            .get_mut(usize::from(port.index))
+            .and_then(|slot| slot.0.as_mut())
+            .filter(|state| {
+                state.port == port && state.cleaning != 0 && state.outstanding >= state.cleaning
+            })
+            .ok_or(Error::Identity)?;
+        state.cleaning -= 1;
+        state.outstanding -= 1;
+        *receipt = None;
+        Ok(())
     }
 
     /// Drain the original dedicated TX pool only after the WLAN lifecycle
@@ -1099,12 +1137,35 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         if self.phase != Phase::Fenced {
             return Err(cookie_pool::Error::Inactive);
         }
-        let tx = self.tx.as_deref_mut().ok_or(cookie_pool::Error::Inactive)?;
         if !proof.contains(self.boot) {
             return Err(cookie_pool::Error::WrongBoot);
         }
+        let tx = self.tx.as_deref_mut().ok_or(cookie_pool::Error::Inactive)?;
+        let ports = self
+            .ports
+            .as_mut()
+            .ok_or(cookie_pool::Error::Inactive)?
+            .as_mut();
+        let mut deliver = deliver;
+        let mut mismatch = false;
         tx.reset_retired = true;
-        tx.pool.drain_all(proof, deliver)
+        tx.pool.drain_all(proof, |buffer| {
+            let port = buffer.port;
+            let state = ports
+                .get_mut(usize::from(port.index))
+                .and_then(|slot| slot.0.as_mut())
+                .filter(|state| state.port == port && state.outstanding > state.cleaning);
+            deliver(buffer);
+            if let Some(state) = state {
+                state.outstanding -= 1;
+            } else {
+                mismatch = true;
+            }
+        })?;
+        if mismatch {
+            return Err(cookie_pool::Error::OwnerUnavailable);
+        }
+        Ok(())
     }
 }
 
@@ -1112,6 +1173,12 @@ impl<B, T, S: Storage<TxBuffer<T>>, P: PortStorage> Drop for Owner<B, T, S, P> {
     fn drop(&mut self) {
         if matches!(self.phase, Phase::Private | Phase::Fenced)
             && self.tx.as_deref().is_some_and(TxPool::empty)
+            && self.ports.as_ref().is_some_and(|ports| {
+                ports
+                    .as_ref()
+                    .iter()
+                    .all(|slot| slot.0.is_none_or(|state| state.outstanding == 0))
+            })
         {
             if let Some(backend) = self.backend.take() {
                 drop(ManuallyDrop::into_inner(backend));
@@ -1121,6 +1188,33 @@ impl<B, T, S: Storage<TxBuffer<T>>, P: PortStorage> Drop for Owner<B, T, S, P> {
             }
         }
     }
+}
+
+/// Terminal packet owner retained until host cleanup completes.
+#[derive(Debug)]
+#[must_use = "finish original host cleanup and return its receipt"]
+pub struct TxCompletion<T> {
+    retirement: Retirement<TxBuffer<T>>,
+}
+
+impl<T> TxCompletion<T> {
+    /// Complete original packet/DMA/accounting cleanup outside the pool lock.
+    ///
+    /// The callback must finish the cleanup, not defer the original owner
+    /// again. Return the resulting receipt to the original direct-switch
+    /// owner, which retains the port until that receipt is joined.
+    pub fn finish(self, cleanup: impl FnOnce(Retirement<TxBuffer<T>>)) -> TxCleaned {
+        let port = self.retirement.owner.port;
+        cleanup(self.retirement);
+        TxCleaned { port }
+    }
+}
+
+/// Non-cloneable receipt for the original terminal packet cleanup.
+#[derive(Debug)]
+#[must_use = "join cleanup in the original direct-switch owner"]
+pub struct TxCleaned {
+    port: Port,
 }
 
 /// Published DMA identity handed to the external PPE descriptor producer.
