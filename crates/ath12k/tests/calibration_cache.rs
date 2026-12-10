@@ -1158,3 +1158,267 @@ mod retention {
         })
     }
 }
+
+mod exchange {
+    use super::{CATALOGS, context, nz};
+    use wireless_ath12k::{
+        calibration_cache::{
+            Context,
+            exchange::{Error, Fragment, Progress, Request},
+            latency::{self, GroupKind},
+        },
+        diagnostic_catalog::Profile,
+    };
+
+    const COOKIE: u64 = 0x1234_5678_fedc_ba98;
+
+    fn binding() -> Result<(Profile, Context), Error> {
+        let (chip, digest, _, _) = CATALOGS[2];
+        let profile = Profile::from_digest(chip, digest).map_err(|_| Error::WrongChip)?;
+        let mut ctx = context(chip);
+        ctx.radio.firmware_pdev = 1;
+        Ok((profile, ctx))
+    }
+
+    fn tlv() -> Vec<u8> {
+        let mut bytes = vec![0; 1820];
+        bytes[..4].copy_from_slice(&0x0071_80c1_u32.to_le_bytes());
+        // One active scan group; other slots are deliberately unqualified.
+        bytes[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        bytes[92..109].copy_from_slice(b"SCAN_CHAN_SWITCH\0");
+        bytes[988..992].copy_from_slice(&19_u32.to_le_bytes());
+        bytes[1036..1040].copy_from_slice(&25_u32.to_le_bytes());
+        bytes
+    }
+
+    fn frame(cookie: u64, selector: u8, status: u8, done: bool, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0x1c, 0x22, 0x33, 0x44];
+        bytes.extend_from_slice(&cookie.to_le_bytes());
+        let length = u16::try_from(payload.len()).unwrap_or_default();
+        let info = u32::from(length) << 16
+            | 0x5000
+            | (u32::from(done) << 11)
+            | u32::from(status) << 8
+            | u32::from(selector);
+        bytes.extend_from_slice(&info.to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    #[test]
+    fn exact_wire_request_and_confirmation() -> Result<(), Error> {
+        let (profile, mut ctx) = binding()?;
+        for (pdev, mask) in [(1, 2), (2, 4), (7, 128)] {
+            ctx.radio.firmware_pdev = pdev;
+            let bytes = Request::new(profile, ctx, nz(COOKIE))?.encode();
+            assert_eq!(
+                bytes,
+                [
+                    0x10, mask, 52, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0x98, 0xba, 0xdc, 0xfe, 0x78, 0x56, 0x34, 0x12,
+                ]
+            );
+        }
+        for pdev in [0, 8, 255, u32::MAX] {
+            ctx.radio.firmware_pdev = pdev;
+            assert_eq!(
+                Request::new(profile, ctx, nz(COOKIE)).err(),
+                Some(Error::Pdev)
+            );
+        }
+        ctx.chip = CATALOGS[3].0;
+        assert_eq!(
+            Request::new(profile, ctx, nz(COOKIE)).err(),
+            Some(Error::WrongChip)
+        );
+        let bytes = frame(COOKIE, 52, 1, true, &[1, 2, 3]);
+        let fragment = Fragment::parse(&bytes)?;
+        assert_eq!(fragment.cookie, COOKIE);
+        assert_eq!(fragment.selector, 52);
+        assert_eq!(fragment.status, 1);
+        assert!(fragment.done);
+        assert_eq!(fragment.payload, &[1, 2, 3]);
+        assert_eq!(fragment.info0, 0x4433_221c);
+        assert_eq!(fragment.info1, 0x0003_5934);
+        for n in 0..bytes.len() {
+            assert_eq!(Fragment::parse(&bytes[..n]), Err(Error::Length));
+        }
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(Fragment::parse(&longer), Err(Error::Length));
+        longer[0] = 0x1d;
+        assert_eq!(Fragment::parse(&longer), Err(Error::Message));
+        Ok(())
+    }
+
+    #[test]
+    fn arbitrary_fragment_boundaries_preserve_the_exact_report() -> Result<(), Error> {
+        let (profile, ctx) = binding()?;
+        let report = tlv();
+        // Include an unknown non-aligned-length TLV and a trailing zero-body
+        // TLV; neither is allowed to hide a malformed or duplicate report.
+        let mut payload = vec![0x17, 0x30, 0, 0, 1, 2, 3];
+        payload.extend_from_slice(&report);
+        payload.extend_from_slice(&[0x42, 0, 0, 0]);
+        let mut final_ctx = ctx;
+        final_ctx.stamp.ticks += 100;
+        let mut storage = vec![0xa5; payload.len()];
+        for offset in 0..=payload.len() {
+            let mut collector = Request::new(profile, ctx, nz(COOKIE))?.collect(&mut storage);
+            assert_eq!(collector.report().err(), Some(Error::Incomplete));
+            assert_eq!(
+                collector.accept(ctx, &frame(COOKIE, 52, 1, false, &payload[..offset]))?,
+                Progress::Pending
+            );
+            assert_eq!(collector.payload(), Err(Error::Incomplete));
+            assert_eq!(
+                collector.accept(final_ctx, &frame(COOKIE, 52, 0, true, &payload[offset..]))?,
+                Progress::Complete
+            );
+            assert_eq!(collector.payload()?, payload);
+            let result = collector.report()?;
+            assert_eq!(result.profile, profile);
+            assert_eq!(result.context, final_ctx);
+            assert_eq!(result.raw(), report);
+            let group = result
+                .groups()
+                .find(|g| g.kind == GroupKind::ScanChannelSwitch)
+                .ok_or(Error::MissingReport)?;
+            let row = group.rows().next().ok_or(Error::MissingReport)?;
+            assert_eq!((row.calibration_type, row.count), (25, 19));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_responses_do_not_modify_the_original_exchange() -> Result<(), Error> {
+        let (profile, ctx) = binding()?;
+        let mut other = ctx;
+        other.radio.boot.generation = nz(99);
+        let mut other_pdev = ctx;
+        other_pdev.radio.firmware_pdev = 2;
+        let bytes = tlv();
+        let mut storage = vec![0; bytes.len()];
+        let mut collector = Request::new(profile, ctx, nz(COOKIE))?.collect(&mut storage);
+        for foreign in [other, other_pdev] {
+            assert_eq!(
+                collector.accept(foreign, &frame(COOKIE, 52, 2, true, &[]))?,
+                Progress::Unrelated
+            );
+        }
+        assert_eq!(
+            collector.accept(ctx, &frame(COOKIE + 1, 99, 2, true, &[]))?,
+            Progress::Unrelated
+        );
+        assert_eq!(collector.accept(ctx, &[0x1d])?, Progress::Unrelated);
+        assert_eq!(
+            collector.accept(ctx, &frame(COOKIE, 52, 0, true, &bytes))?,
+            Progress::Complete
+        );
+        assert_eq!(
+            collector.accept(ctx, &frame(COOKIE, 52, 0, true, &bytes)),
+            Err(Error::Terminal)
+        );
+        assert_eq!(collector.report()?.raw(), bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn matching_protocol_failures_are_terminal() -> Result<(), Error> {
+        let (profile, ctx) = binding()?;
+        let mut storage = vec![0; 1820];
+        for (selector, status, done, expected) in [
+            (76, 0, true, Error::Selector),
+            (52, 1, true, Error::Partial),
+            (52, 2, false, Error::FirmwareFailure),
+            (52, 3, true, Error::Unsupported),
+            (52, 4, true, Error::Status(4)),
+            (52, 7, false, Error::Status(7)),
+        ] {
+            let mut collector = Request::new(profile, ctx, nz(COOKIE))?.collect(&mut storage);
+            assert_eq!(
+                collector.accept(ctx, &frame(COOKIE, selector, status, done, &[])),
+                Err(expected)
+            );
+            assert_eq!(
+                collector.accept(ctx, &frame(COOKIE, 52, 0, true, &tlv())),
+                Err(Error::Terminal)
+            );
+            assert_eq!(collector.report().err(), Some(Error::Incomplete));
+        }
+        let mut invalid = frame(COOKIE, 52, 0, true, &[1]);
+        invalid.pop();
+        let mut collector = Request::new(profile, ctx, nz(COOKIE))?.collect(&mut storage);
+        assert_eq!(collector.accept(ctx, &invalid), Err(Error::Length));
+        assert_eq!(
+            collector.accept(ctx, &frame(COOKIE, 52, 0, true, &tlv())),
+            Err(Error::Terminal)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn provenance_and_capacity_failures_never_publish() -> Result<(), Error> {
+        let (profile, ctx) = binding()?;
+        let mut changed = ctx;
+        changed.configuration = Some(nz(987));
+        let mut reversed = ctx;
+        reversed.stamp.ticks -= 1;
+        let mut clock = ctx;
+        clock.stamp.clock.domain = nz(123);
+        let bytes = tlv();
+        let mut storage = vec![0; 1819];
+        for (observed, expected) in [
+            (changed, Error::Context),
+            (reversed, Error::Clock),
+            (clock, Error::Clock),
+            (ctx, Error::Capacity),
+        ] {
+            let mut collector = Request::new(profile, ctx, nz(COOKIE))?.collect(&mut storage);
+            assert_eq!(
+                collector.accept(observed, &frame(COOKIE, 52, 0, true, &bytes)),
+                Err(expected)
+            );
+            assert_eq!(collector.report().err(), Some(Error::Incomplete));
+        }
+        let mut collector = Request::new(profile, ctx, nz(COOKIE))?.collect(&mut storage);
+        assert_eq!(
+            collector.accept(ctx, &frame(COOKIE, 52, 0, false, &[0; 4]))?,
+            Progress::Pending
+        );
+        collector.invalidate();
+        assert_eq!(
+            collector.accept(ctx, &frame(COOKIE, 52, 0, true, &[])),
+            Err(Error::Terminal)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn complete_response_requires_one_valid_report_and_entire_tlv_stream() -> Result<(), Error> {
+        let (profile, ctx) = binding()?;
+        let bytes = tlv();
+        let mut duplicate = bytes.clone();
+        duplicate.extend_from_slice(&bytes);
+        let mut bad = bytes.clone();
+        bad[12..16].copy_from_slice(&9_u32.to_le_bytes());
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        let mut storage = vec![0; duplicate.len()];
+        for (payload, expected) in [
+            (vec![], Error::MissingReport),
+            (vec![0x17, 0x30, 0, 0, 1, 2], Error::TlvLength),
+            (duplicate, Error::DuplicateReport),
+            (bad, Error::Report(latency::Error::Count)),
+            (trailing, Error::TlvLength),
+        ] {
+            let mut collector = Request::new(profile, ctx, nz(COOKIE))?.collect(&mut storage);
+            assert_eq!(
+                collector.accept(ctx, &frame(COOKIE, 52, 0, true, &payload))?,
+                Progress::Complete
+            );
+            assert_eq!(collector.report().err(), Some(expected));
+        }
+        Ok(())
+    }
+}
