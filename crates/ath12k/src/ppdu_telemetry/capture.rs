@@ -48,7 +48,7 @@ pub struct Stats {
 impl Stats {
     /// No observer-reported losses or physical binding changes. This does
     /// not prove that the firmware emitted all expected reports.
-    #[must_use]
+    #[must_use = "capture loss must be accounted for before accepting diagnostic evidence"]
     pub const fn lossless(self) -> bool {
         self.unknown_source == 0
             && self.rejected == 0
@@ -96,13 +96,13 @@ pub struct WbmRecord<'a> {
 impl WbmRecord<'_> {
     /// Decode diagnostic status without exposing a synthetic completion
     /// cookie or granting any ownership/credit.
-    #[must_use]
+    #[must_use = "the decoded status is the only result of this query"]
     pub fn tqm(self) -> Option<wbm::TqmStatus> {
         self.decode()?.tqm()
     }
 
     /// Original releasing block and raw reason, not a terminal receipt.
-    #[must_use]
+    #[must_use = "the original source and reason must be retained for diagnostic attribution"]
     pub fn source(self) -> Option<(wbm::Source, u8)> {
         let entry = self.decode()?;
         Some((entry.source(), entry.reason()))
@@ -246,7 +246,7 @@ impl<'a> Capture<'a> {
     }
 
     /// Original frozen observer accounting.
-    #[must_use]
+    #[must_use = "observer accounting must be consumed to assess capture quality"]
     pub const fn stats(self) -> Stats {
         self.stats
     }

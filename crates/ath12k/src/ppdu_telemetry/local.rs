@@ -118,7 +118,7 @@ impl<'a> LocalReport<'a> {
     }
 
     /// Original common timing; independent of any peer registry entry.
-    #[must_use]
+    #[must_use = "the original timing is returned without changing peer state"]
     pub const fn common(self) -> Common {
         self.common
     }

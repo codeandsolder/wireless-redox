@@ -40,7 +40,7 @@ impl Timing {
 
     /// The producer's full 64-bit PPDU start timestamp; its clock domain is
     /// still local to the physical member, not the host capture clock.
-    #[must_use]
+    #[must_use = "the reconstructed timestamp identifies the original local clock observation"]
     pub const fn start(self, low: u32) -> u64 {
         (self.start_high as u64) << 32 | low as u64
     }
@@ -83,26 +83,26 @@ impl UserCommon {
     }
 
     /// Firmware marks delayed block acknowledgement, not completion.
-    #[must_use]
+    #[must_use = "delayed acknowledgement is a reported flag, not an ownership transition"]
     pub const fn delayed_ba(self) -> bool {
         self.flags & (1 << 14) != 0
     }
 
     /// Firmware reports a multicast transmission.
-    #[must_use]
+    #[must_use = "the multicast flag must be consumed to classify the transmission"]
     pub const fn multicast(self) -> bool {
         self.flags & 1 != 0
     }
 
     /// Original scheduler-attempted MPDUs, not necessarily actual OTA attempts.
-    #[must_use]
+    #[must_use = "the scheduler count must be consumed separately from actual transmission attempts"]
     pub const fn scheduled_mpdus(self) -> u16 {
         ((self.flags >> 1) & 0x1ff) as u16
     }
 
     /// Data-frame reference only for a delayed-BA BAR (control subtype 8).
     /// The returned identifier still needs physical/peer/occurrence validation.
-    #[must_use]
+    #[must_use = "the optional data reference requires independent identity validation"]
     pub const fn delayed_data_ppdu(self) -> Option<u32> {
         if self.delayed_ba() && self.frame_control & 0x00fc == 0x0084 {
             Some(self.data_ppdu_raw)
@@ -152,7 +152,7 @@ impl MloResponse {
     }
 
     /// Optional partner-link selector and scheduler coordinates.
-    #[must_use]
+    #[must_use = "the optional partner coordinates must be consumed to correlate the report"]
     pub const fn partner(self) -> Option<(u8, Schedule)> {
         if self.flags & (1 << 19) == 0 {
             return None;
@@ -167,19 +167,19 @@ impl MloResponse {
     }
 
     /// Raw self-link schedule ID.
-    #[must_use]
+    #[must_use = "the scheduler-local identifier is returned without changing state"]
     pub const fn self_schedule(self) -> u16 {
         (self.self_schedule_debug & 0xffff) as u16
     }
 
     /// PHY PPDU duration, separate from CTS-to-self.
-    #[must_use]
+    #[must_use = "the reported PPDU duration is needed for timing analysis"]
     pub const fn ppdu_us(self) -> u16 {
         (self.tx_durations >> 16) as u16
     }
 
     /// Reported response duration.
-    #[must_use]
+    #[must_use = "the reported response duration is needed for timing analysis"]
     pub const fn response_us(self) -> u16 {
         (self.response_durations & 0xffff) as u16
     }
@@ -216,7 +216,7 @@ impl MloNotification {
     }
 
     /// Scheduler-local coordinates; do not interpret as a masked PPDU ID.
-    #[must_use]
+    #[must_use = "the original scheduler coordinates must be retained for correlation"]
     pub const fn schedule(self) -> Schedule {
         Schedule {
             id: (self.schedule_word & 0xffff) as u16,
@@ -225,7 +225,7 @@ impl MloNotification {
     }
 
     /// Optional original NSTR station selector, not a peer incarnation.
-    #[must_use]
+    #[must_use = "the optional selector is not a validated peer identity"]
     pub const fn nstr_station(self) -> Option<u16> {
         if self.flags & (1 << 27) == 0 {
             None
@@ -235,13 +235,13 @@ impl MloNotification {
     }
 
     /// Reported PHY PPDU duration in microseconds.
-    #[must_use]
+    #[must_use = "the reported PPDU duration is needed for timing analysis"]
     pub const fn ppdu_us(self) -> u16 {
         (self.tx_durations >> 16) as u16
     }
 
     /// Original response duration.
-    #[must_use]
+    #[must_use = "the reported response duration is needed for timing analysis"]
     pub const fn response_us(self) -> u16 {
         (self.response_durations & 0xffff) as u16
     }

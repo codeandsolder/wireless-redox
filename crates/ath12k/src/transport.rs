@@ -1286,7 +1286,7 @@ impl Transport {
 
     /// Last CE-published PPDU report intent. An unpublished replacement
     /// does not affect the previous receipt, and a fault closes it.
-    #[must_use]
+    #[must_use = "the receipt represents the last published subscription intent"]
     pub const fn ppdu_subscription(&self) -> Option<PpduSubscription> {
         if matches!(self.lane, Lane::Faulted) {
             None
