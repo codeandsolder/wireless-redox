@@ -14,7 +14,7 @@ struct wireless_redox_msi_vector {
 };
 
 int wireless_redox_direct_irq(struct device *device, const char *name);
-int wireless_redox_umac_reset_irq(struct device *device);
+int wireless_redox_umac_reset_irq(struct device *device, u32 spi);
 int wireless_redox_msi_allocate(struct device *device,
 			       struct wireless_redox_msi_vector *vectors,
 			       unsigned int count);
@@ -34,10 +34,11 @@ int wireless_redox_direct_irq(struct device *device, const char *name)
  * an explicitly declared but invalid interrupt must not be hidden.
  * Mapping the named interrupt does not register or enable its handler.
  */
-int wireless_redox_umac_reset_irq(struct device *device)
+int wireless_redox_umac_reset_irq(struct device *device, u32 spi)
 {
 	struct device_node *node = device->of_node;
-	int index, irq;
+	struct of_phandle_args route;
+	int index, irq, ret;
 
 	if (!dev_is_platform(device) ||
 	    (!of_device_is_compatible(node, "qcom,ipq5332-wifi") &&
@@ -49,6 +50,20 @@ int wireless_redox_umac_reset_irq(struct device *device)
 		return 0;
 	if (index < 0)
 		return index;
+
+	/* The Wave7 ABI identifies an original direct GIC SPI, not an
+	 * arbitrary interrupt carrying a matching label.
+	 */
+	ret = of_irq_parse_one(node, index, &route);
+	if (ret)
+		return ret;
+	ret = !of_device_is_compatible(route.np, "qcom,msm-qgic2") ||
+	      route.args_count != 3 || route.args[0] != 0 ||
+	      route.args[1] != spi || route.args[2] != IRQ_TYPE_EDGE_RISING
+	      ? -EINVAL : 0;
+	of_node_put(route.np);
+	if (ret)
+		return ret;
 
 	irq = of_irq_get(node, index);
 	return irq == 0 ? -EINVAL : irq;

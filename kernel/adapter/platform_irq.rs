@@ -7,6 +7,7 @@ use wireless_ath12k::{
     ce_hw::{Chip, PIPE_COUNT},
     dp_irq::Direct,
     firmware_boot::{self, Boot},
+    htt::umac_recovery::NotificationRoute,
     platform_irq::{HYBRID_COUNT, Routing, Vector},
     platform_lifecycle::GroupDrained,
     srng_hw::Msi,
@@ -25,7 +26,7 @@ struct RawVector {
 
 unsafe extern "C" {
     fn wireless_redox_direct_irq(device: *mut c_void, name: *const c_char) -> c_int;
-    fn wireless_redox_umac_reset_irq(device: *mut c_void) -> c_int;
+    fn wireless_redox_umac_reset_irq(device: *mut c_void, spi: u32) -> c_int;
     fn wireless_redox_msi_allocate(
         device: *mut c_void,
         vectors: *mut RawVector,
@@ -43,10 +44,11 @@ fn direct_irq(device: &DeviceRef, name: &kernel::str::CStr) -> Result<NonZeroU32
     NonZeroU32::new(u32::try_from(irq).map_err(|_| EINVAL)?).ok_or(EINVAL)
 }
 
-fn umac_reset_irq(device: &DeviceRef) -> Result<Option<NonZeroU32>> {
+fn umac_reset_irq(device: &DeviceRef, chip: Chip) -> Result<Option<NonZeroU32>> {
     // SAFETY: retained original device. The helper resolves only the
     // declared named line and never installs a handler.
-    let irq = unsafe { wireless_redox_umac_reset_irq(device.raw().cast()) };
+    let route = NotificationRoute::new(chip);
+    let irq = unsafe { wireless_redox_umac_reset_irq(device.raw().cast(), route.spi()) };
     if irq < 0 {
         return Err(Error::from_errno(irq));
     }
@@ -87,7 +89,7 @@ fn direct(device: &DeviceRef, boot: BootIdentity) -> Result<Routing> {
             kernel::c_str!("rxdma2host-monitor-destination-mac1"),
         )?,
     };
-    let reset = umac_reset_irq(device)?;
+    let reset = umac_reset_irq(device, Chip::Ipq5332)?;
     report_reset(boot, reset);
     Routing::direct(ce, dp, reset).map_err(|_| EINVAL)
 }
@@ -139,7 +141,7 @@ fn hybrid(device: &DeviceRef, boot: BootIdentity) -> Result<(KBox<Domain>, Routi
             },
         };
     }
-    let reset = umac_reset_irq(device)?;
+    let reset = umac_reset_irq(device, Chip::Qcn6432)?;
     report_reset(boot, reset);
     let routing = Routing::hybrid(&domain.vectors, reset).map_err(|_| EINVAL)?;
     report_vectors(boot, &domain.vectors);

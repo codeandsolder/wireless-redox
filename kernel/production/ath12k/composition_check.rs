@@ -188,3 +188,32 @@ static RF_CHECKOUT: fn(
 static RF_RETURN: fn(
     ActiveRf<NativePolicy>,
 ) -> core::result::Result<NativePolicy, (Error, ActiveRf<NativePolicy>)> = ActiveRf::finish;
+
+// Code-generate the actual coherent allocation, ordered mailbox
+// operations and proof-gated release. No firmware command or IRQ is
+// activated by this composition-only witness.
+use super::{platform_irq, wave7_umac_mailbox as mailbox};
+use kernel::device::{Bound, Device as LinuxDevice};
+use wireless_ath12k::{
+    htt::umac_recovery::{Acknowledgement, Observation},
+    platform_lifecycle::GroupDrained,
+};
+
+#[used]
+static RECOVERY_MAILBOX_ALLOCATE: fn(&LinuxDevice<Bound>, &platform_irq::Armed) -> Result<mailbox::Prepared> =
+    mailbox::Prepared::allocate;
+
+#[used]
+static RECOVERY_MAILBOX_ARM: fn(mailbox::Prepared) -> mailbox::Armed = mailbox::Prepared::arm;
+
+#[used]
+static RECOVERY_MAILBOX_OBSERVE: fn(&mut mailbox::Armed) -> Result<Observation> =
+    mailbox::Armed::observe;
+
+#[used]
+static RECOVERY_MAILBOX_ACK: fn(&mut mailbox::Armed, Acknowledgement) -> Result =
+    mailbox::Armed::acknowledge;
+
+#[used]
+static RECOVERY_MAILBOX_RELEASE: fn(mailbox::Armed, &GroupDrained<'_>) -> core::result::Result<(), mailbox::Armed> =
+    mailbox::Armed::release;

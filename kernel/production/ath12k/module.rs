@@ -195,6 +195,9 @@ mod wave7_pre_off;
 #[allow(dead_code, reason = "concrete boot callback routes")]
 #[path = "../../adapter/wave7_protocol.rs"]
 mod wave7_protocol;
+#[allow(dead_code, reason = "original recovery mailbox pending physical notification qualification")]
+#[path = "../../adapter/wave7_umac_mailbox.rs"]
+mod wave7_umac_mailbox;
 #[allow(dead_code, reason = "production physical journal services")]
 #[path = "../../adapter/wave7_services.rs"]
 mod wave7_services;
