@@ -1,0 +1,169 @@
+# PPE direct switching: native integration checkpoint
+
+## Ownership implemented
+
+The PPE instance owns one original dedicated TX cookie pool, VP inventory,
+five ring resources, and hardware backend. The dedicated pool is reserved
+before immutable WLAN PPT/SPT publication and excluded from ordinary TCL
+directories. Its capacity is derived from the admitted EDMA node; the four
+ordinary TCL ranges remain unchanged, and shared RX ranges follow the
+maximum combined TX prefix. A Linux group can issue each PPE pool once;
+SPT release refuses an outstanding issued pool until it is handed back
+under the full group drain witness.
+
+Registration and activation are separate: acquire original ring cursors,
+prefill the globally owned EDMA RXFILL ring, then activate. Each refill
+batch validates all inputs and installs packet owners before staging and
+publishing a prefix once. Ambiguous publication retains consumed inputs.
+EDMA buffers belong to the instance, not a VP. The two shared data rings
+have 8-byte descriptors, dedicated WLAN WBM release 32-byte descriptors,
+and EDMA RXFILL/TXCMPL 16-byte descriptors. Exact DMA domain ranges and
+same-domain overlaps are checked before exposure.
+
+WLAN WBM returns TX owners from the dedicated pool. EDMA TXCMPL returns
+original WLAN RX owners through the group's conversion directory, including
+partner radios. The native implementation resolves a numeric converted
+identity, not a kernel pointer or raw cookie. It requires the original
+refill owner's qualified shared EDMA mapping and rejects a conversion
+directory that cannot be represented in 32 bits. No host receive event
+is invented for hardware-forwarded traffic. The adapter returns refill
+debt to the original radio and joins the cleanup receipt outside its
+cookie lock.
+
+Scoped EDMA restart preserves the original TX pool and allocation serials.
+Whole-group reset permanently retires it. An ambiguous EDMA RX completion
+requires the exact full WLAN group drain witness, not a local fence alone.
+Physical producer fences and host cleanup must both complete before
+resource release. Ordinary RX results do not carry the added EDMA mapping
+provenance; it remains in the published slot. See commits 64e48139,
+86e1ea0a, ac958b8f, 475d599b, e03ad99b and 7ea69372.
+
+## Original EDMA owner
+
+Read-only disassembly of Wave 7 stock 0.6.7 modules (Acer stock rootfs
+`Acer_Predator_T7c/rootfs-067/lib/modules/5.4.213/`):
+
+* qca-nss-dp.ko SHA-256 84208acd9cd39710cc0797bd1713b1f58ed02514652093f53616412b6c1ecb3e.
+* qca-nss-ppe-ds.ko SHA-256 a5af50a69bed780568cb37f19dbc8274da81e3a38a09301c3de9b933024c30b0.
+* qca-nss-ppe-vp.ko SHA-256 1a56f4400aba52b86158fb844c6fe95b319de069a4c6ae3898dd0e6eae8a8e78.
+
+The DS wrapper obtains `nss_dp_ppeds_get_ops` from qca-nss-dp.
+The wrapper at 0x1070 calls 0x1f60, returning the relocated .data ops
+table at 0x708. Its slot offsets and function addresses are:
+
+| Slot | Function | Address |
+| --- | --- | --- |
+| 0x00 | alloc | 0xc8e0 |
+| 0x04 | register | 0xcbfc |
+| 0x08 | start | 0xc60c |
+| 0x0c | refill | 0xdda0 |
+| 0x10 | stop | 0xd770 |
+| 0x14 | free | 0xcac0 |
+| 0x18 | get_ppe_queues | 0xc15c |
+| 0x1c | set_rx_cons | 0xc43c |
+| 0x20 | set_tx_prod | 0xc348 |
+| 0x24 | get_tx_cons | 0xc0d4 |
+| 0x28 | get_rx_prod | 0xc0a4 |
+| 0x2c | get_rxfill_cons | 0xc100 |
+| 0x30 | set_rxfill_prod | 0xc130 |
+| 0x34 | enable_rx_reap_intr | 0xc05c |
+| 0x38 | service_status_update | 0xdb24 |
+
+Registration allocates two additional DMA rings (calls 0xcccc/0xcd28),
+requests three IRQs (0xce04/0xce9c/0xcf30), installs NAPI paths
+(0xce40/0xcedc/0xcf6c), and maps PPE queues (0xd544).
+The DS wrapper cancels its polling timer before invoking EDMA stop
+(0xc98/0xde0 before 0xcac/0xe2c).
+
+Stock EDMA stop 0xd770..0xda80 closes TXDESC enable at relative
+0x1010 + id*0x1000 and reads back; clears RXDESC enable at 0x39018,
+sets disable request bit 0 at 0x39020, polls 0x39024 nonzero;
+clears RXFILL enable at 0x2901c, sets disable request bit 0 at
+0x29020, polls 0x29024 nonzero. RX and refill interrupt masks at
+0x99004 and 0x31004 respectively are cleared, with conditional
+synchronize_irq/napi_disable calls. All listed registers are relative
+to the EDMA register base and ring index stride; native ppe_regs.h
+places EDMA at 0xb00000 relative to qcom_ppe regmap. Stock's polling
+and delay sequence is evidence of its shutdown procedure, not proof
+of a complete fabric fence. Native implementation must use bounded,
+configurable waits and join all relevant callback/IRQ/NAPI paths.
+A WLAN-only shutdown or one register acknowledgement cannot authorize
+release of shared allocations.
+
+## Additional stock datapath evidence
+
+Stock wifi_3_0.ko SHA-256
+0e91547a5b42bfc54f9a822c33345a95e6a48e71a6dcefc0b68f1713fa29a18a.
+
+* PPE cookie allocation: dp_ppeds_attach_soc_be at 0xd6d98 reads the
+  configured descriptor count (wlan_cfg_get_dp_soc_ppeds_num_tx_desc,
+  0x886d8, configuration +0x2c4). 0xd6da0/0xd6da8 selects pool 15,
+  type 2; 0xd6dc0 calls dp_hw_cookie_conversion_attach. At
+  0xca4cc..0xca4e0 SPT count is ceil(descriptors/512), with 4096-byte
+  pages. Type 2 uses PPT byte base zero in stock. Native placement after
+  ordinary pools is a software ownership choice, not a verified
+  requirement of the hardware; qualify table programming on target.
+* Global TX fill: dp_ppeds_get_batched_tx_desc 0xd4d14 obtains the SoC
+  from the instance handle, with no VP argument. 0xd5034..0xd50b4
+  allocates and maps buffers; 0xd5070/0xd5074 applies headroom.
+  0xd50b8..0xd50d4 returns 12-byte records containing cookie/identity,
+  zero and mapped data address. 0xd50f4 orders the stores. Single
+  release callback 0xd3fd4 is a stock no-op, not an ownership policy.
+* RXFILL: EDMA 0xdda0 fills before start; wrapper refill at 0xfc4
+  precedes start at 0x104c. Runtime NAPI 0xdc20..0xdda0 uses masked
+  power-of-two indices and helper 0xdb74..0xdc18. The latter writes
+  four little-endian words: data DMA address, usable length shifted
+  left 16, low opaque cookie, high opaque word zero, then a barrier
+  and producer publication at 0xdc08/0xdc10. Native edma_rx.h and
+  edma_tx.h also define 16-byte fill/completion descriptors.
+* EDMA TXCMPL: edma_ppeds_txcomp_napi_poll at 0xc530 calls helper
+  0xc1e0..0xc348, which passes word zero of the completion to the
+  wrapper's ppe_ds_reo2ppe_tx_cmpl callback (0x3c). WLAN
+  dp_ppeds_release_rx_desc at 0xd43c8..0xd45b4 loads the 32-bit
+  value (0xd4448) and calls dp_rx_desc_ppeds_cookie_2_va (0xcfb80)
+  at 0xd4450. That stock 32-bit helper treats the converted value
+  as a descriptor pointer. The original chip/pool is recovered at
+  0xd4474/0xd4478 and the originating SoC replenished at
+  0xd451c/0xd4550. Native uses the original group numeric conversion
+  directory instead of pointer identities. The remaining EDMA
+  completion words have not been qualified; the backend must prove
+  terminal status before returning a record.
+
+## Native integration boundary
+
+OpenWrt commit b19209b5b216a538c148bc3f1275dd8ae27f6334 adds
+`edma_ds.c/.h` and resource admission, via patches 0503 and 0504.
+Verified in the package worker's pinned tree 229c913dd9. The Wave 7
+DTS describes two `qcom,ppeds-map` nodes:
+`<1 1 1 1 32 8>, <2 2 2 2 40 8>` (RXFILL, TXCMPL, RXDESC,
+TXDESC, first queue, count). Native EDMA validates disjoint rings,
+queues and named level-high IRQs (rxfill, txcmpl, rxdesc). TXDESC has
+no dedicated IRQ. Resources are intentionally inactive; the native
+owner does not export a consumer registration/start/stop interface.
+These tuples do not qualify assignment of a specific node to either
+physical WLAN device, or WLAN direct-switch MSI routing.
+
+The next cross-repository implementation must extend the existing
+native EDMA owner, not create a second register or DMA owner:
+
+1. Provide exclusive node leases and original EDMA DMA device access;
+   validate physical WLAN identity, firmware and interrupt routing.
+2. Register and retain both shared DMA mappings plus EDMA-owned refill
+   and completion resources; report original initial indices. Implement
+   ordered producer/consumer exchange, refill and completion callbacks.
+3. Close ingress and steering, stop both engines, join interrupts,
+   deferred callbacks and packet cleanup; retain partial initialization
+   on uncertainty. Qualify actual fabric exclusion and reset behavior.
+4. Allocate/release VP and search resources with Linux bridge, VLAN,
+   firewall, controlled-port and crypto admission. Route transitions
+   must coordinate peer migration and ordinary-path recovery.
+
+The group reservation, dedicated Linux SPT directory, one-time TX
+pool issuance and handback, and original RX claim/debt integration are
+implemented as inactive adapter paths. The actual provider must call
+the reservation interface before the first WLAN cookie initialization,
+retain the issued pool across scoped restarts, and hand it back during
+the whole-group release barrier. It must also arrange real dual mappings
+for shared RX refill pages before steering can start; the existing
+ordinary page-pool path does not automatically provide these mappings.
+No physical forwarding was enabled or hardware state changed here.
