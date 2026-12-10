@@ -541,8 +541,54 @@ by this sequence but the stock aggregate write does not independently
 name that field or demonstrate active converted PPE traffic. Do not
 modify ordinary cookie policy or claim live qualification from it.
 
+## Native local controls and original TX page ownership
+
+Commits fb29fe5c and 27915c9f implement local TCL halt and scoped
+WBM2SW6 conversion control using the existing fixed UMAC Mapping.
+Claim requires both halt bits clear and global conversion already
+active. The control preserves the original SW6 bit, latches each
+potential write before publication, checks readback and restores only
+its owned fields after the complete scoped fence and disabled rings.
+A lost request with stale DONE cannot be immediately reissued. A
+local observation distinguishes never requested, pending and both
+request/acknowledgment observed. EDMA and WLAN stop requests are both
+attempted even if either returns an error. Refill and completion
+publication failures also fault the original producer admission.
+These observations are not a replacement for fabric exclusion.
+
+The native dedicated TX cookie pool now has a concrete Page owner.
+GroupLease retains the exact original prepublished cookie binding,
+directory and a separate shared page pool sized by that binding.
+Each unpublished TX buffer comes from the same transactional,
+non-bouncing dual-device mapping helper as shared RX; both views
+must identify the same original 32-bit DMA window. The caller must
+qualify the payload extent/headroom. The original shared allocator
+is retired before releasing the EDMA provider hold; outstanding
+page owners keep the hold alive. Scoped restarts preserve the pool
+and original WLAN completion ring. No independent TX descriptor
+allocation or external DMA address is accepted.
+
+## Local VP register and search mapping evidence
+
+Stock QCN6432 qca_ol.ko hal_tx_set_ppe_vp_entry_6432 at
+0xeb284..0xeb2c4 computes (0x291065 + index) * 4, i.e. the 32-entry
+VP table at 0xa44194 + 4 * index. The adjacent eight-entry AST
+search override table is at 0xa44214 + 4 * index, independently
+established by hal_ppeds_cfg_ast_override_map_reg_6432 at
+0xeb3b8..0xeb3e8. Both use the same fixed UMAC window.
+Stock wifi_3_0.ko dp_tx_ppeds_cfg_astidx_cache_mapping at
+0xd4a54..0xd4a70 packs the 16-bit VDEV field at +58 into bits 0..19
+and the low four bits of the VDEV field at +56 into bits 20..23;
+disabling supplies zero. It obtains the search slot from the
+allocated VP profile (0xd4a74..0xd4a98). Profile word packing at
+0xd3f38..0xd3fb4 confirms the existing portable Profile encoding.
+The VDEV fields must be traced to the live peer mapping before
+using them as qualified AST index/hash evidence. Do not infer the
+external VP allocator or bridge policy from these local registers.
+
 Remaining: concrete frontend Backend/scheduling, qualified physical
-radio/node and interrupt routing, SW6 cookie-conversion qualification,
-local WLAN halt and actual joined bilateral DMA/callback fence,
-dedicated packet runtime and VP bridge admission, and live forwarding
-under #311/#354/#355. No capability advertisement or hardware activation.
+radio/node and interrupt routing, live SW6 cookie conversion,
+actual joined bilateral DMA/callback fence, dedicated TX refill
+runtime, original PPE external VP allocator and bridge admission,
+and live forwarding under #311/#354/#355. No capability
+advertisement or hardware activation.
