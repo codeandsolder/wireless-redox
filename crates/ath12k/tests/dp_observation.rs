@@ -247,7 +247,7 @@ fn actual_idle_control_receipt_distinguishes_request_from_idle() -> Result<(), S
         assert!(!lost.normal_request_held());
         assert!(!lost.aggregate_idle_indicated());
 
-        regs.insert(0xa4_00d8, 0xdeadc0de);
+        regs.insert(0xa4_00d8, 0xdead_c0de);
         assert!(sample(&regs).is_err());
     }
     Ok(())
