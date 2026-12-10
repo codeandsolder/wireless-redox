@@ -393,7 +393,10 @@ impl Binding {
         allow_closing: bool,
     ) -> Result<twt::View, Error> {
         let view = self.matching(authority, registry, ticket, allow_closing)?;
-        if view.pending.is_some_and(|pending| pending.uncertain) {
+        if view
+            .pending
+            .is_some_and(|pending| pending.uncertain || pending.command.is_some())
+        {
             return Err(Error::Action);
         }
         Ok(view)
@@ -676,58 +679,57 @@ impl Prepared {
         Ok(())
     }
 
-    /// Submit the original record through the device's existing MCU session,
-    /// matching the unified-result event and original command ID. The
-    /// caller's gate must revalidate this preparation with its original
-    /// shared authority and station registry at the physical doorbell.
-    /// No lock needed by RX may be retained while awaiting firmware.
+    /// Submit the original record through the existing guarded MCU session.
     ///
-    /// Retain the action as uncertain for every possibly published outcome,
-    /// including a matching ACK. Only independent actual installation or
-    /// cleanup evidence can finish it. A known-unpublished failure leaves
-    /// the original action eligible for retry.
+    /// The gate only commits under the original authority and native
+    /// registry; the join reenters the same owner after the exchange.
+    /// Neither callback retains an authority borrow during mapping,
+    /// ring-space waits, or unsolicited RX/response dispatch.
+    ///
     /// # Errors
-    /// Foreign/nonidle session, stale action, guarded publication or result error.
-    pub fn exchange<L: GuardedLink, S: AsRef<[Slot]> + AsMut<[Slot]>>(
+    /// Foreign/nonidle session, guarded publication, result or ownership error.
+    pub fn exchange<L: GuardedLink>(
         self,
-        authority: &mut Authority<S>,
         transport: &mut SessionTransport<'_, L>,
-        publish: impl FnOnce(&Authority<S>, &mut Doorbell<'_>) -> Result<(), L::Error>,
+        publish: impl FnOnce(&mut CommandGate<'_, '_>) -> Result<(), L::Error>,
+        join: impl FnOnce(CommandJoin) -> Result<(), twt::Error>,
     ) -> Result<Acknowledged, ExchangeFailure<L::Error>> {
-        if transport.epoch() != self.binding.peer.epoch
-            || !transport.is_idle()
-            || !authority
-                .view(self.ticket.id())
-                .and_then(|view| view.pending)
-                .is_some_and(|pending| {
-                    pending.ticket == self.ticket
-                        && !pending.uncertain
-                        && pending
-                            .packet
-                            .is_none_or(|stage| matches!(stage, twt::PacketStage::Retired(_)))
-                })
-        {
+        if transport.epoch() != self.binding.peer.epoch || !transport.is_idle() {
             return Err(ExchangeFailure::Admission);
         }
+        let mut armed = false;
         let result = match transport.transact_guarded(
             COMMAND,
             Reply::UnifiedResult,
             self.record.bytes(),
-            |doorbell| publish(authority, doorbell),
+            |doorbell| {
+                publish(&mut CommandGate {
+                    prepared: self,
+                    doorbell,
+                    armed: &mut armed,
+                })
+            },
         ) {
-            Ok(Response::Status(0)) => Ok(Acknowledged(self)),
-            Ok(Response::Status(status)) => Err(ExchangeFailure::Status(status)),
+            Ok(Response::Status(0)) if armed => Ok(Acknowledged(self)),
+            Ok(Response::Status(status)) if status != 0 => Err(ExchangeFailure::Status(status)),
             Ok(_) => Err(ExchangeFailure::Response),
             Err(error) => Err(ExchangeFailure::Transport(error)),
         };
-        if result
+        let unpublished = result
             .as_ref()
             .err()
-            .is_none_or(|error| !error.definitely_unpublished())
-        {
-            authority
-                .complete(self.ticket, Completion::Unknown)
-                .map_err(ExchangeFailure::Authority)?;
+            .is_some_and(ExchangeFailure::definitely_unpublished);
+        if armed || !unpublished {
+            join(CommandJoin {
+                ticket: self.ticket,
+                armed,
+                outcome: if unpublished {
+                    twt::CommandOutcome::Unpublished
+                } else {
+                    twt::CommandOutcome::PossiblyVisible
+                },
+            })
+            .map_err(ExchangeFailure::Authority)?;
         }
         result
     }
@@ -749,6 +751,77 @@ impl Prepared {
     #[must_use = "do not treat a candidate as actual completion"]
     pub const fn candidate(self) -> Option<Applied> {
         self.candidate
+    }
+}
+
+/// One actual staged MCU producer gate, bound to the exact original action.
+///
+/// The caller joins the existing authority and native registry under their
+/// original serialization. Only this gate can expose the descriptor.
+#[derive(Debug)]
+pub struct CommandGate<'a, 'b> {
+    prepared: Prepared,
+    doorbell: &'a mut Doorbell<'b>,
+    armed: &'a mut bool,
+}
+
+impl CommandGate<'_, '_> {
+    /// Revalidate the exact action and arm it at the hardware doorbell.
+    /// # Errors
+    /// Stale, expired, changed, or already armed action.
+    pub fn commit<S: AsRef<[Slot]> + AsMut<[Slot]>>(
+        &mut self,
+        authority: &mut Authority<S>,
+        registry: &Registry,
+        now: Stamp,
+    ) -> Result<(), Error> {
+        if *self.armed {
+            return Err(Error::Action);
+        }
+        self.prepared.validate(authority, registry)?;
+        authority
+            .arm_command(self.prepared.ticket, now)
+            .map_err(Error::Negotiation)?;
+        *self.armed = true;
+        self.doorbell.commit();
+        Ok(())
+    }
+}
+
+/// Original guarded exchange disposition, returned to the same authority.
+///
+/// Consume only after the actual command waiter returns. It cannot
+/// establish actual firmware installation, deletion or peer acceptance.
+#[derive(Debug)]
+#[must_use = "join the original command disposition to its authority"]
+pub struct CommandJoin {
+    ticket: twt::Ticket,
+    armed: bool,
+    outcome: twt::CommandOutcome,
+}
+
+impl CommandJoin {
+    /// Exact original action; useful for routing to the original owner.
+    #[must_use]
+    pub const fn ticket(&self) -> twt::Ticket {
+        self.ticket
+    }
+
+    /// Apply the original guarded disposition under the shared authority.
+    /// # Errors
+    /// Foreign ticket or missing original command ownership.
+    pub fn apply<S: AsRef<[Slot]> + AsMut<[Slot]>>(
+        self,
+        authority: &mut Authority<S>,
+    ) -> Result<(), twt::Error> {
+        if self.armed {
+            authority.join_command(self.ticket, self.outcome)
+        } else {
+            // The transport can fail ambiguously before invoking the gate
+            // (e.g. a previous ring ownership fault). Retain uncertainty;
+            // this is not proof that this descriptor was actually exposed.
+            authority.complete(self.ticket, Completion::Unknown)
+        }
     }
 }
 

@@ -1373,7 +1373,11 @@ fn firmware_slot_is_owned_once_and_reused_only_after_definitive_retirement() -> 
 
 mod exchange {
     use super::*;
-    use std::{cell::Cell, collections::VecDeque, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+        rc::Rc,
+    };
     use wireless_mt7925::{
         descriptor::{Buffer, RawDescriptor},
         dma_link::{DmaLink, Mapping, Owners, Platform},
@@ -1382,7 +1386,7 @@ mod exchange {
         ring::{Io, Ring, Slot as DmaSlot},
         session::Session,
         transport::{self, Observation, SessionTransport},
-        twt_dialog::{ExchangeFailure, TsfBinding},
+        twt_dialog::{CommandGate, ExchangeFailure, TsfBinding},
     };
 
     #[derive(Debug, Default)]
@@ -1390,6 +1394,7 @@ mod exchange {
         producer: Cell<u32>,
         consumer: Cell<u32>,
         doorbells: Cell<usize>,
+        fail_barrier: Cell<bool>,
     }
 
     #[derive(Clone, Debug, Default)]
@@ -1403,6 +1408,9 @@ mod exchange {
         }
 
         fn publish_barrier(&mut self) -> Result<(), Self::Error> {
+            if self.0.fail_barrier.replace(false) {
+                return Err("pre-doorbell barrier");
+            }
             Ok(())
         }
 
@@ -1427,6 +1435,13 @@ mod exchange {
         }
     }
 
+    #[derive(Debug)]
+    struct CloseDuringWait {
+        authority: Rc<RefCell<Authority<[Slot; 4]>>>,
+        ticket: twt::Ticket,
+        key: Key,
+    }
+
     #[derive(Debug, Default)]
     struct Wire {
         mcu: Backend,
@@ -1435,6 +1450,7 @@ mod exchange {
         events: Vec<u8>,
         clock: u64,
         ingress: Option<Sequencer>,
+        close_during_wait: Option<CloseDuringWait>,
     }
 
     impl Platform for Wire {
@@ -1497,6 +1513,24 @@ mod exchange {
 
         fn event(&mut self, event: Observation<'_>) -> Result<(), Self::Error> {
             self.events.push(event.event().id);
+            if let Some(close) = self.close_during_wait.take() {
+                let mut authority = close
+                    .authority
+                    .try_borrow_mut()
+                    .map_err(|_| "authority locked")?;
+                let pending = authority
+                    .view(close.ticket.id())
+                    .and_then(|view| view.pending)
+                    .ok_or("lost original")?;
+                if pending.command != Some(twt::CommandStage::Armed) {
+                    return Err("firmware command not armed");
+                }
+                if authority.close_flow(close.key) != 1
+                    || authority.fenced(close.ticket.id()) != Err(twt::Error::State)
+                {
+                    return Err("premature retirement");
+                }
+            }
             Ok(())
         }
     }
@@ -2111,8 +2145,7 @@ mod exchange {
         Ok(())
     }
 
-    #[test]
-    fn agreement_ack_is_not_installation_and_never_republishes_unknown_action() -> TestResult {
+    fn prepared_fixture() -> TestResult<(Registry, Authority<[Slot; 4]>, Prepared)> {
         let (registry, _, peer, mut authority) = fixture()?;
         let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
         let binding = checked(Binding::new(
@@ -2130,6 +2163,24 @@ mod exchange {
             pending.ticket,
             response(1, 0, 0, 4, 1000, 10)?,
         ))?;
+        Ok((registry, authority, prepared))
+    }
+
+    fn commit_gate(
+        gate: &mut CommandGate<'_, '_>,
+        authority: &RefCell<Authority<[Slot; 4]>>,
+        registry: &Registry,
+        now: Stamp,
+    ) -> Result<(), wireless_mt7925::dma_link::Error<&'static str, &'static str>> {
+        gate.commit(&mut authority.borrow_mut(), registry, now)
+            .map_err(|_| wireless_mt7925::dma_link::Error::Platform("stale"))
+    }
+
+    #[test]
+    fn agreement_ack_is_not_installation_and_never_republishes_unknown_action() -> TestResult {
+        let (registry, authority, prepared) = prepared_fixture()?;
+        let ticket = prepared.ticket();
+        let authority = RefCell::new(authority);
         let mut wire = Wire {
             frames: VecDeque::from([
                 frame(EPOCH, 1, 2, 2, &[0x15, 0, 0, 0, 0, 0, 0, 0]),
@@ -2139,46 +2190,46 @@ mod exchange {
             ..Wire::default()
         };
         run(&mut wire, EPOCH, |transport| {
-            let failure = prepared.exchange(&mut authority, transport, |_, _| {
-                Err(wireless_mt7925::dma_link::Error::Platform("revoked"))
-            });
+            let failure = prepared.exchange(
+                transport,
+                |_| Err(wireless_mt7925::dma_link::Error::Platform("revoked")),
+                |join| join.apply(&mut authority.borrow_mut()),
+            );
             assert!(failure.is_err_and(|error| error.definitely_unpublished()));
             assert!(transport.is_idle());
+            let view = authority.borrow().view(ticket.id()).ok_or("lost owner")?;
             assert!(
-                !authority
-                    .view(pending.ticket.id())
-                    .and_then(|view| view.pending)
-                    .ok_or("lost pending owner")?
-                    .uncertain
+                view.pending
+                    .is_some_and(|pending| !pending.uncertain && pending.command.is_none())
             );
-            let ack =
-                checked(
-                    prepared.exchange(&mut authority, transport, |authority, doorbell| {
-                        prepared
-                            .validate(authority, &registry)
-                            .map_err(|_| wireless_mt7925::dma_link::Error::Platform("stale"))?;
-                        doorbell.commit();
-                        Ok(())
-                    }),
-                )?;
+            let ack = checked(prepared.exchange(
+                transport,
+                |gate| commit_gate(gate, &authority, &registry, NEGOTIATION_TIME),
+                |join| join.apply(&mut authority.borrow_mut()),
+            ))?;
             assert_eq!(ack.prepared(), prepared);
             let view = authority
-                .view(pending.ticket.id())
+                .borrow()
+                .view(ticket.id())
                 .ok_or("lost agreement")?;
             assert_eq!(view.state, State::Negotiating);
-            assert!(view.pending.ok_or("lost ticket")?.uncertain);
-            assert_eq!(
-                prepared.exchange(&mut authority, transport, |_, _| Ok(())),
-                Err(ExchangeFailure::Admission)
+            assert!(view.pending.is_some_and(|pending| pending.uncertain
+                && pending.command == Some(twt::CommandStage::AwaitingProof)));
+            let duplicate = prepared.exchange(
+                transport,
+                |gate| commit_gate(gate, &authority, &registry, NEGOTIATION_TIME),
+                |join| join.apply(&mut authority.borrow_mut()),
             );
+            assert!(duplicate.is_err_and(|error| error.definitely_unpublished()));
             // The late independently established result uses the original ticket.
-            checked(authority.complete(
-                pending.ticket,
+            checked(authority.borrow_mut().complete(
+                ticket,
                 Completion::Applied(prepared.candidate().ok_or("no candidate")?),
             ))?;
             assert_eq!(
                 authority
-                    .view(pending.ticket.id())
+                    .borrow()
+                    .view(ticket.id())
                     .ok_or("lost agreement")?
                     .state,
                 State::Active
@@ -2186,7 +2237,8 @@ mod exchange {
             Ok(())
         })?;
         assert_eq!(wire.mcu.0.doorbells.get(), 1);
-        let command = wire.writes.last().ok_or("no command")?;
+        // The rejected duplicate may stage a descriptor, but no second doorbell.
+        let command = wire.writes.get(1).ok_or("no command")?;
         assert_eq!(command[34], 0x14);
         assert_eq!(command[43], 7);
         assert_eq!(
@@ -2199,36 +2251,23 @@ mod exchange {
     #[test]
     fn timeout_or_nonzero_status_keeps_original_agreement_uncertain() -> TestResult {
         for status in [None, Some(7_u8)] {
-            let (registry, _, peer, mut authority) = fixture()?;
-            let pending = setup(&mut authority, SCOPE, 1, SUPPORT)?;
-            let binding = checked(Binding::new(
-                &authority,
-                pending.ticket.id(),
-                &registry,
-                peer,
-                SCOPE,
-            ))?;
-            let prepared = checked(prepare_setup(
-                binding,
-                &mut authority,
-                &registry,
-                peer,
-                pending.ticket,
-                response(1, 0, 0, 4, 1000, 10)?,
-            ))?;
+            let (registry, authority, prepared) = prepared_fixture()?;
+            let ticket = prepared.ticket();
+            let authority = RefCell::new(authority);
             let mut wire = Wire::default();
             if let Some(status) = status {
                 wire.frames
                     .push_back(frame(EPOCH, 1, 1, 2, &[0x14, 0, 0, 0, status, 0, 0, 0]));
             }
             run(&mut wire, EPOCH, |transport| {
-                let result = prepared.exchange(&mut authority, transport, |_, doorbell| {
-                    doorbell.commit();
-                    Ok(())
-                });
+                let result = prepared.exchange(
+                    transport,
+                    |gate| commit_gate(gate, &authority, &registry, NEGOTIATION_TIME),
+                    |join| join.apply(&mut authority.borrow_mut()),
+                );
                 match status {
                     Some(status) => {
-                        assert_eq!(result, Err(ExchangeFailure::Status(u32::from(status))));
+                        assert_eq!(result, Err(ExchangeFailure::Status(u32::from(status))))
                     }
                     None => assert_eq!(
                         result,
@@ -2236,14 +2275,132 @@ mod exchange {
                     ),
                 }
                 let view = authority
-                    .view(pending.ticket.id())
+                    .borrow()
+                    .view(ticket.id())
                     .ok_or("lost uncertain agreement")?;
                 assert_eq!(view.state, State::Negotiating);
-                assert!(view.pending.ok_or("lost ticket")?.uncertain);
+                assert!(view.pending.is_some_and(|pending| pending.uncertain
+                    && pending.command == Some(twt::CommandStage::AwaitingProof)));
                 Ok(())
             })?;
             assert_eq!(wire.mcu.0.doorbells.get(), 1);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn actual_unpublished_barrier_rollback_releases_only_original_command_arm() -> TestResult {
+        let (registry, authority, prepared) = prepared_fixture()?;
+        let ticket = prepared.ticket();
+        let authority = RefCell::new(authority);
+        let mut wire = Wire {
+            frames: VecDeque::from([frame(EPOCH, 1, 2, 2, &[0x14, 0, 0, 0, 0, 0, 0, 0])]),
+            ..Wire::default()
+        };
+        wire.mcu.0.fail_barrier.set(true);
+        run(&mut wire, EPOCH, |transport| {
+            let result = prepared.exchange(
+                transport,
+                |gate| commit_gate(gate, &authority, &registry, NEGOTIATION_TIME),
+                |join| join.apply(&mut authority.borrow_mut()),
+            );
+            assert!(result.is_err_and(|error| error.definitely_unpublished()));
+            let retained = authority
+                .borrow()
+                .view(ticket.id())
+                .and_then(|view| view.pending)
+                .ok_or("lost action")?;
+            assert_eq!(retained.command, None);
+            assert!(!retained.uncertain);
+            assert!(retained.setup_accepted);
+            checked(prepared.exchange(
+                transport,
+                |gate| commit_gate(gate, &authority, &registry, NEGOTIATION_TIME),
+                |join| join.apply(&mut authority.borrow_mut()),
+            ))?;
+            Ok(())
+        })?;
+        assert_eq!(wire.mcu.0.doorbells.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn original_rx_can_close_flow_while_guarded_command_waits() -> TestResult {
+        let (registry, authority, prepared) = prepared_fixture()?;
+        let ticket = prepared.ticket();
+        let key = authority.view(ticket.id()).ok_or("lost agreement")?.key;
+        let authority = Rc::new(RefCell::new(authority));
+        let mut wire = Wire {
+            frames: VecDeque::from([
+                frame(EPOCH, 0x14, 0, 6, &[]),
+                frame(EPOCH, 1, 1, 2, &[0x14, 0, 0, 0, 0, 0, 0, 0]),
+            ]),
+            close_during_wait: Some(CloseDuringWait {
+                authority: authority.clone(),
+                ticket,
+                key,
+            }),
+            ..Wire::default()
+        };
+        run(&mut wire, EPOCH, |transport| {
+            checked(prepared.exchange(
+                transport,
+                |gate| commit_gate(gate, &authority, &registry, NEGOTIATION_TIME),
+                |join| join.apply(&mut authority.borrow_mut()),
+            ))?;
+            let view = authority
+                .borrow()
+                .view(ticket.id())
+                .ok_or("lost original")?;
+            assert!(view.closing);
+            assert_eq!(view.state, State::Negotiating);
+            assert!(view.pending.is_some_and(|pending| pending.uncertain
+                && pending.command == Some(twt::CommandStage::AwaitingProof)));
+            // Only independent reconciliation may release this closed flow.
+            assert_eq!(
+                authority
+                    .borrow_mut()
+                    .complete(ticket, Completion::NoEffect),
+                Err(twt::Error::State)
+            );
+            checked(authority.borrow_mut().fenced(ticket.id()))?;
+            Ok(())
+        })?;
+        assert_eq!(wire.events, [0x14]);
+        assert_eq!(wire.mcu.0.doorbells.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn command_deadline_is_rechecked_at_actual_producer_gate() -> TestResult {
+        let (registry, authority, prepared) = prepared_fixture()?;
+        let ticket = prepared.ticket();
+        let authority = RefCell::new(authority);
+        let deadline = authority
+            .borrow()
+            .view(ticket.id())
+            .and_then(|view| view.pending)
+            .ok_or("lost deadline")?
+            .deadline;
+        let mut wire = Wire::default();
+        run(&mut wire, EPOCH, |transport| {
+            let result = prepared.exchange(
+                transport,
+                |gate| commit_gate(gate, &authority, &registry, deadline),
+                |join| join.apply(&mut authority.borrow_mut()),
+            );
+            assert!(result.is_err_and(|error| error.definitely_unpublished()));
+            let pending = authority
+                .borrow()
+                .view(ticket.id())
+                .and_then(|view| view.pending)
+                .ok_or("lost action")?;
+            assert!(pending.uncertain);
+            assert!(pending.command.is_none());
+            assert!(pending.setup_accepted);
+            Ok(())
+        })?;
+        assert_eq!(wire.mcu.0.doorbells.get(), 0);
         Ok(())
     }
 }

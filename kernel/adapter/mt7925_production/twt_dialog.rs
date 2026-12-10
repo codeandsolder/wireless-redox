@@ -9,13 +9,14 @@ use kernel::{
     prelude::*,
     time::{ClockSource, Monotonic},
 };
-use wireless_mac80211::{
-    clock_correlation::Domain,
-    twt::{Authority, Slot},
-};
+use wireless_mac80211::{clock_correlation::Domain, twt};
 use wireless_mt7925::{
     dma_link,
-    twt_dialog::{Acknowledged, ExchangeFailure, Prepared, TsfBinding, clock::Observation},
+    station::Registry,
+    twt_dialog::{
+        Acknowledged, CommandGate, CommandJoin, ExchangeFailure, Prepared, TsfBinding,
+        clock::Observation,
+    },
 };
 
 use crate::mt7925_driver::{Frontend, Port};
@@ -75,40 +76,34 @@ pub(crate) fn read_tsf<P: Frontend>(
     .map_err(Failure::Kernel)?
 }
 
-/// Execute a previously prepared shared TWT action under its exclusive
-/// authority owner, outside Core and RTNL. The borrowed authority must
-/// not be needed by firmware RX callbacks. Never submit the same action
-/// concurrently using a second owner. The original shared ticket is marked
-/// uncertain for every possibly published outcome (including a result ACK);
-/// a known-unpublished failure leaves the ticket available for the same
-/// owner's retry. Definitive installation/cleanup remains a separate join.
-pub(crate) fn submit<P: Frontend, S: AsRef<[Slot]> + AsMut<[Slot]>>(
+/// Execute the original guarded TWT action without borrowing the authority
+/// across the sleepable MCU wait. The station/Core owner supplies short
+/// publication and terminal-join callbacks, not a second agreement lock.
+/// The native registry is held only during the actual producer gate.
+/// Every possibly published outcome remains uncertain until independent
+/// physical installation or cleanup evidence resolves the exact ticket.
+pub(crate) fn submit<P: Frontend>(
     port: &Port<P>,
-    authority: &mut Authority<S>,
     prepared: Prepared,
+    publish: impl FnOnce(&Registry, &mut CommandGate<'_, '_>) -> Result,
+    join: impl FnOnce(CommandJoin) -> core::result::Result<(), twt::Error>,
 ) -> core::result::Result<Acknowledged, Failure> {
     port.with_live(|live| {
         live.stations.serialize_tx(|| {
-            live.stations
-                .encode(|registry| prepared.validate(authority, registry))
-                .map_err(Failure::Ownership)?;
-            let result = live
-                .engine
+            live.engine
                 .command(|transport| {
-                    prepared
-                        .exchange(authority, transport, |authority, doorbell| {
+                    prepared.exchange(
+                        transport,
+                        |gate| {
                             live.stations.encode(|registry| {
-                                prepared
-                                    .validate(authority, registry)
-                                    .map_err(|_| dma_link::Error::Platform(EINVAL))?;
-                                doorbell.commit();
-                                Ok(())
+                                publish(registry, gate).map_err(dma_link::Error::Platform)
                             })
-                        })
-                        .map_err(Failure::Firmware)
+                        },
+                        join,
+                    )
                 })
-                .map_err(Failure::Kernel)?;
-            result
+                .map_err(Failure::Kernel)?
+                .map_err(Failure::Firmware)
         })
     })
     .map_err(Failure::Kernel)?

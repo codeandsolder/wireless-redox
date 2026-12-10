@@ -153,6 +153,25 @@ pub enum PacketEvent {
     Retired(NonZeroU64),
 }
 
+/// Original firmware command lifecycle under the serialized transport.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommandStage {
+    /// Physical publication was armed; the original exchange has not joined.
+    Armed,
+    /// The original possibly visible exchange returned; independent effect
+    /// evidence or a qualified producer fence is still required.
+    AwaitingProof,
+}
+
+/// Terminal outcome of the original serialized firmware exchange.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommandOutcome {
+    /// The actual producer proved no visibility, including descriptor rollback.
+    Unpublished,
+    /// The command may have reached firmware, regardless of ACK or error.
+    PossiblyVisible,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Flight {
     ticket: Ticket,
@@ -163,6 +182,7 @@ struct Flight {
     dialog_token: Option<NonZeroU8>,
     peer_flow: Option<Flow>,
     packet: Option<PacketStage>,
+    command: Option<CommandStage>,
     setup_rejected: bool,
 }
 
@@ -188,6 +208,8 @@ pub struct Pending {
     pub peer_flow: Option<Flow>,
     /// Original host-managed management packet stage, if reserved.
     pub packet: Option<PacketStage>,
+    /// Original guarded firmware command, if publication has been armed.
+    pub command: Option<CommandStage>,
     /// A definitive nonacceptance, awaiting original packet retirement.
     pub setup_rejected: bool,
 }
@@ -203,6 +225,7 @@ impl From<Flight> for Pending {
             dialog_token: value.dialog_token,
             peer_flow: value.peer_flow,
             packet: value.packet,
+            command: value.command,
             setup_rejected: value.setup_rejected,
         }
     }
@@ -509,6 +532,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
                 dialog_token: None,
                 peer_flow: None,
                 packet: None,
+                command: None,
                 setup_rejected: false,
             },
             elapsed,
@@ -681,6 +705,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
         if entry.state != State::Negotiating
             || !matches!(flight.action, Action::Setup(_))
             || flight.peer_flow.is_some()
+            || flight.command.is_some()
             || entry.closing
             || entry.clock_lost
             || flight.uncertain
@@ -745,7 +770,11 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
             return Err(Error::State);
         }
         flight.packet = Some(match (flight.packet, event) {
-            (None, PacketEvent::Reserve) if terminate && !flight.uncertain => PacketStage::Reserved,
+            (None, PacketEvent::Reserve)
+                if terminate && !flight.uncertain && flight.command.is_none() =>
+            {
+                PacketStage::Reserved
+            }
             (Some(PacketStage::Reserved), PacketEvent::Bind(serial))
                 if !flight.uncertain && (!setup || !entry.closing && !entry.clock_lost) =>
             {
@@ -783,6 +812,66 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
         if terminate && matches!(event, PacketEvent::Retired(_)) {
             self.close_flow(entry.key);
         }
+        Ok(())
+    }
+
+    /// Arm the exact original firmware command at its physical producer gate.
+    ///
+    /// No authority borrow is held during the subsequent transport wait.
+    /// The original exchange must join before completion or fencing can
+    /// return the agreement slot. An unpublished rollback does not erase
+    /// independent timeout or peer/clock closure.
+    /// # Errors
+    /// Foreign or uncertain action, invalid time, closed nontermination,
+    /// retained host packet or already armed/possibly visible command.
+    pub fn arm_command(&mut self, ticket: Ticket, now: Stamp) -> Result<()> {
+        self.expire(now)?;
+        let mut entry = self.entry(ticket.id)?;
+        let flight = entry
+            .flight
+            .as_mut()
+            .filter(|flight| flight.ticket == ticket)
+            .ok_or(Error::Stale)?;
+        if flight.uncertain
+            || flight.command.is_some()
+            || flight
+                .packet
+                .is_some_and(|stage| !matches!(stage, PacketStage::Retired(_)))
+            || (flight.action != Action::Terminate && (entry.closing || entry.clock_lost))
+            || (flight.dialog_token.is_some() && (!flight.setup_accepted || flight.setup_rejected))
+        {
+            return Err(Error::State);
+        }
+        flight.command = Some(CommandStage::Armed);
+        self.slots.as_mut()[ticket.id.slot].0 = Some(entry);
+        Ok(())
+    }
+
+    /// Join the actual original guarded exchange's terminal disposition.
+    ///
+    /// Only a definite unpublished rollback permits another attempt. A
+    /// matching ACK is still only a possibly applied command, not actual
+    /// agreement installation or deletion.
+    /// # Errors
+    /// Foreign ticket or no original armed command.
+    pub fn join_command(&mut self, ticket: Ticket, outcome: CommandOutcome) -> Result<()> {
+        let mut entry = self.entry(ticket.id)?;
+        let flight = entry
+            .flight
+            .as_mut()
+            .filter(|flight| flight.ticket == ticket)
+            .ok_or(Error::Stale)?;
+        if flight.command != Some(CommandStage::Armed) {
+            return Err(Error::State);
+        }
+        match outcome {
+            CommandOutcome::Unpublished => flight.command = None,
+            CommandOutcome::PossiblyVisible => {
+                flight.command = Some(CommandStage::AwaitingProof);
+                flight.uncertain = true;
+            }
+        }
+        self.slots.as_mut()[ticket.id.slot].0 = Some(entry);
         Ok(())
     }
 
@@ -911,6 +1000,9 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
             .flight
             .filter(|f| f.ticket == ticket)
             .ok_or(Error::Stale)?;
+        if flight.command == Some(CommandStage::Armed) && outcome != Completion::Unknown {
+            return Err(Error::State);
+        }
         match outcome {
             Completion::Unknown => {
                 entry.flight = Some(Flight {
@@ -1093,10 +1185,11 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
     /// Retire a closed agreement after the adapter proves that its actual
     /// producer/firmware and all callbacks are fenced, including peer-side
     /// reconciliation of a possibly delivered setup. The original native
-    /// management slot must already have joined, even on device reset.
+    /// management slot and an armed firmware exchange must already have
+    /// joined, even on device reset.
     /// A timeout alone does not justify this operation.
     /// # Errors
-    /// Stale ID, admission still open, or physical packet still retained.
+    /// Stale ID, admission still open, or original transport still retained.
     pub fn fenced(&mut self, id: Id) -> Result<()> {
         let entry = self.entry(id)?;
         if !entry.closing
@@ -1104,7 +1197,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
                 matches!(
                     flight.packet,
                     Some(PacketStage::Private(_) | PacketStage::Visible(_))
-                )
+                ) || flight.command == Some(CommandStage::Armed)
             })
         {
             return Err(Error::State);

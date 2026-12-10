@@ -1040,3 +1040,82 @@ fn closed_flow_fence_cannot_discard_original_native_packet() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn guarded_firmware_exchange_retains_original_action_until_join() -> TestResult {
+    use twt::{CommandOutcome, CommandStage};
+    let mut authority = checked(Authority::new(EPOCH, HOST, [Slot::EMPTY; 1]))?;
+    let params = agreement(1000, Owner::Firmware)?;
+    let key = key(20, 2)?;
+    let pending = checked(authority.setup(key, params, SUPPORT, at(HOST, 0), nz(10)))?;
+    let ticket = pending.ticket;
+    let id = ticket.id();
+    let applied = Applied::Setup {
+        flow: key.flow(),
+        agreement: params,
+    };
+    checked(authority.arm_command(ticket, at(HOST, 0)))?;
+    assert_eq!(
+        authority.arm_command(ticket, at(HOST, 0)),
+        Err(Error::State)
+    );
+    assert_eq!(authority.setup_dialog(ticket), Err(Error::State));
+    assert_eq!(
+        authority.complete(ticket, Completion::NoEffect),
+        Err(Error::State)
+    );
+    assert_eq!(
+        authority.complete(ticket, Completion::Applied(applied)),
+        Err(Error::State)
+    );
+    assert_eq!(authority.close_flow(key), 1);
+    assert_eq!(authority.fenced(id), Err(Error::State));
+    checked(authority.join_command(ticket, CommandOutcome::PossiblyVisible))?;
+    let view = authority.view(id).ok_or("lost original")?;
+    assert!(view.closing);
+    assert!(
+        view.pending
+            .is_some_and(|p| p.uncertain && p.command == Some(CommandStage::AwaitingProof))
+    );
+    assert_eq!(
+        authority.join_command(ticket, CommandOutcome::Unpublished),
+        Err(Error::State)
+    );
+    // Independent installation can still arrive late, without reopening service.
+    checked(authority.complete(ticket, Completion::Applied(applied)))?;
+    assert_eq!(
+        authority.availability(id, TimeRange::point(at(TSF, 1000))),
+        Ok(Availability::Unavailable)
+    );
+    checked(authority.fenced(id))?;
+    assert!(authority.drained());
+    Ok(())
+}
+
+#[test]
+fn unpublished_firmware_rollback_never_erases_an_independent_deadline() -> TestResult {
+    use twt::CommandOutcome;
+    let mut authority = checked(Authority::new(EPOCH, HOST, [Slot::EMPTY; 1]))?;
+    let params = agreement(1000, Owner::Firmware)?;
+    let pending = checked(authority.setup(key(20, 2)?, params, SUPPORT, at(HOST, 0), nz(10)))?;
+    let ticket = pending.ticket;
+    checked(authority.arm_command(ticket, at(HOST, 0)))?;
+    checked(authority.join_command(ticket, CommandOutcome::Unpublished))?;
+    checked(authority.arm_command(ticket, at(HOST, 1)))?;
+    checked(authority.expire(at(HOST, 10)))?;
+    checked(authority.join_command(ticket, CommandOutcome::Unpublished))?;
+    let retained = authority
+        .view(ticket.id())
+        .and_then(|view| view.pending)
+        .ok_or("lost action")?;
+    assert!(retained.uncertain);
+    assert_eq!(retained.command, None);
+    assert_eq!(
+        authority.arm_command(ticket, at(HOST, 10)),
+        Err(Error::State)
+    );
+    // No peer acceptance was observed and the actual producer proved no effect.
+    checked(authority.complete(ticket, Completion::NoEffect))?;
+    assert!(authority.drained());
+    Ok(())
+}
