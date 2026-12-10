@@ -1119,3 +1119,129 @@ fn management_protection_history_survives_removal_and_failed_rekey() -> TestResu
     assert!(!fresh.has_programmed());
     Ok(())
 }
+
+#[test]
+fn terminal_management_joins_exact_original_packet_without_reopening_data() -> TestResult {
+    use wireless_mac80211::{
+        mlme::wire::DisconnectKind,
+        rx_security::{Algorithm, Keys},
+    };
+    use wireless_mt7925::management_tx::{Error as TxError, Receipt, Slot};
+    let (registry, interface, link, mut native, prep) = fixture()?;
+    let source = check(Source::new(&registry, link))?;
+    let binding = check(Binding::new(source, interface, &native))?;
+    establish(binding, source, link, &mut native, prep)?;
+    let id = native.current().ok_or("connection")?;
+    let mut keys = Keys::new(Scope::Pairwise { peer: PEER }, false);
+    let Install::Program(op) =
+        check(keys.stage(0, Algorithm::Ccmp128, None, &mut Some([1; 16]), &mut None))?
+    else {
+        return Err("install".into());
+    };
+    check(keys.finish_install(op, KeyOutcome::Accepted))?;
+    let epoch = keys.epoch(0).ok_or("epoch")?;
+    // A prior associated action retains its physical slot even after
+    // disconnection closes all ordinary data admission.
+    let mut slot = Slot::default();
+    let body = [3, 1, 7, 0, 0, 2, 4, 0, 0];
+    let mut action = tx_frame(13, &body)?;
+    action[1] |= 0x40;
+    let previous = check(slot.reserve_action(binding, &native, Some(epoch), &body, &action))?;
+    check(slot.arm(previous, binding, &mut native))?;
+    let Effect {
+        work: Work::Drain(ticket, retirement),
+        ..
+    } = check(native.disconnect(id, DisconnectKind::Disassociation, 0x1234, true, 6))?
+    else {
+        return Err("drain".into());
+    };
+    assert!(retirement.connected && retirement.transmit);
+    assert_eq!(native.admission(binding.rx()), mlme::Admission::Closed);
+    assert!(Receipt::termination(binding, &native, prep, Some(epoch)).is_err());
+    let receipt = check(Receipt::termination(binding, &native, ticket, Some(epoch)))?;
+    let mut frame = [0; 26];
+    check(receipt.write_termination(&mut frame))?;
+    let mut expected = tx_frame(10, &[0x34, 0x12])?;
+    expected[1] |= 0x40;
+    assert_eq!(frame.as_slice(), expected);
+    assert_eq!(
+        slot.reserve_termination(receipt, binding, &native, &frame),
+        Err(TxError::Busy)
+    );
+    check(slot.finish(previous, false))?;
+    assert_eq!(slot.terminal_result(ticket), None);
+    frame[24] ^= 1;
+    assert_eq!(
+        slot.reserve_termination(receipt, binding, &native, &frame),
+        Err(TxError::Frame)
+    );
+    frame[24] ^= 1;
+    frame[1] &= !0x40;
+    assert_eq!(
+        slot.reserve_termination(receipt, binding, &native, &frame),
+        Err(TxError::Frame)
+    );
+    frame[1] |= 0x40;
+    check(slot.reserve_termination(receipt, binding, &native, &frame))?;
+    assert_eq!(slot.finish(receipt, true), Err(TxError::Phase));
+    check(slot.arm(receipt, binding, &mut native))?;
+    check(slot.rollback(receipt, &mut native))?;
+    check(slot.arm(receipt, binding, &mut native))?;
+    assert_eq!(
+        check(native.expire(ticket, 1006))?.work,
+        Work::Recover(ticket)
+    );
+    assert_eq!(slot.terminal_result(ticket), None);
+    assert!(Receipt::termination(binding, &native, ticket, Some(epoch)).is_err());
+    check(slot.finish(receipt, false))?;
+    assert_eq!(slot.terminal_result(ticket), Some(false));
+    assert_eq!(
+        slot.reserve_termination(receipt, binding, &native, &frame),
+        Err(TxError::Stale)
+    );
+    assert_eq!(native.current(), Some(id));
+    assert_eq!(native.admission(binding.rx()), mlme::Admission::Closed);
+    // Only the independent physical peer fence can complete MLME.
+    assert_eq!(
+        check(native.drained(ticket, 1007))?.notice,
+        Some(mlme::Notice::Disconnected(id, retirement))
+    );
+    Ok(())
+}
+
+#[test]
+fn terminal_protection_uses_actual_pairwise_programming_history() -> TestResult {
+    use wireless_mac80211::rx_security::{Algorithm, Keys};
+    use wireless_mt7925::management_tx::{Error as TxError, Termination};
+
+    let mut keys = Keys::new(Scope::Pairwise { peer: PEER }, false);
+    assert_eq!(check(Termination::pairwise(true, PEER, &keys))?, None);
+    assert_eq!(
+        Termination::pairwise(true, PEER.saturating_add(1), &keys),
+        Err(TxError::Protection)
+    );
+    let Install::Program(first) =
+        check(keys.stage(0, Algorithm::Ccmp128, None, &mut Some([1; 16]), &mut None))?
+    else {
+        return Err("first install".into());
+    };
+    assert_eq!(Termination::pairwise(true, PEER, &keys), Err(TxError::Protection));
+    check(keys.finish_install(first, KeyOutcome::Accepted))?;
+    assert_eq!(check(Termination::pairwise(true, PEER, &keys))?, keys.epoch(0));
+    assert_eq!(check(Termination::pairwise(false, PEER, &keys))?, None);
+    let Install::Program(second) =
+        check(keys.stage(1, Algorithm::Ccmp128, None, &mut Some([2; 16]), &mut None))?
+    else {
+        return Err("second install".into());
+    };
+    check(keys.finish_install(second, KeyOutcome::Accepted))?;
+    assert_eq!(Termination::pairwise(true, PEER, &keys), Err(TxError::Protection));
+    let removal = check(keys.begin_remove(second.identity()))?;
+    check(keys.finish_remove(removal, KeyOutcome::Accepted))?;
+    assert_eq!(check(Termination::pairwise(true, PEER, &keys))?, keys.epoch(0));
+    let removal = check(keys.begin_remove(first.identity()))?;
+    assert_eq!(Termination::pairwise(true, PEER, &keys), Err(TxError::Protection));
+    check(keys.finish_remove(removal, KeyOutcome::Accepted))?;
+    assert_eq!(Termination::pairwise(true, PEER, &keys), Err(TxError::Protection));
+    Ok(())
+}

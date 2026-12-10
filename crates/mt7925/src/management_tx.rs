@@ -40,6 +40,16 @@ pub struct Receipt {
 pub enum Purpose {
     /// Original MLME transmission.
     Mlme(mlme::Ticket, Transmission),
+    /// Original terminal management transmission. Unlike ordinary MLME
+    /// TX, completion joins physical ownership without advancing MLME.
+    Termination {
+        /// Exact retained drain ticket, unchanged during recovery.
+        ticket: mlme::Ticket,
+        /// Original termination subtype and reason.
+        frame: Termination,
+        /// Exact installed hardware pairwise protection, when required.
+        key: Option<KeyEpoch>,
+    },
     /// Original associated action, with exact hardware pairwise key epoch.
     Action {
         /// Non-reusable serial of the station's management slot.
@@ -49,7 +59,147 @@ pub enum Purpose {
     },
 }
 
+/// Wire identity of an original host-owned terminal management frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Termination {
+    /// Actual on-air subtype (never inferred from an incoming frame).
+    pub kind: wire::DisconnectKind,
+    /// Original local reason code.
+    pub reason: u16,
+}
+
+impl Termination {
+    /// Resolve terminal TX from the exact retained retirement. A firmware
+    /// SME has a different command owner and cannot send a host frame here.
+    ///
+    /// # Errors
+    /// Foreign or nontransmitting retirement, or firmware-owned SME.
+    pub fn from_drain(station: &mlme::Station, ticket: mlme::Ticket) -> Result<Self, Error> {
+        let mlme::Work::Drain(_, retirement) = station.driver_work(ticket).map_err(Error::Mlme)?
+        else {
+            // Recover only joins existing physical owners; an expired
+            // drain must not start another transmission.
+            return Err(Error::Phase);
+        };
+        let request = station.request(ticket.connection()).ok_or(Error::Stale)?;
+        if !retirement.transmit || request.authentication == mlme::AuthOwner::Firmware {
+            return Err(Error::Phase);
+        }
+        let (kind, reason) = match retirement.cause {
+            mlme::Cause::Local(kind, reason) => (kind, reason),
+            // Internal local failure/roam has no externally supplied IEEE
+            // reason code. Announce departure from the current peer.
+            _ => (wire::DisconnectKind::Deauthentication, 3),
+        };
+        Ok(Self { kind, reason })
+    }
+
+    /// Select the real programmed pairwise epoch for robust termination.
+    /// Before any PTK publication, clear deauthentication is permitted.
+    /// A removed, uncertain or leased table must never downgrade a
+    /// previously established PMF connection to plaintext.
+    ///
+    /// # Errors
+    /// Foreign or unstable key owner, missing required epoch, or an
+    /// ambiguous hardware selection (no qualified default key index).
+    pub fn pairwise<K>(
+        pmf: bool,
+        peer: NonZeroU64,
+        keys: &rx_security::Keys<K>,
+    ) -> Result<Option<KeyEpoch>, Error> {
+        if keys.scope() != (Scope::Pairwise { peer })
+            || keys.receive_only()
+            || keys.software_tx()
+            || !keys.stable()
+        {
+            return Err(Error::Protection);
+        }
+        if !pmf {
+            return Ok(None);
+        }
+        let mut epochs = (0..4).filter_map(|index| keys.epoch(index));
+        let epoch = epochs.next();
+        if epochs.next().is_some()
+            || epoch.is_some_and(|epoch| epoch.algorithm() == rx_security::Algorithm::Tkip)
+            || (epoch.is_none() && keys.has_programmed())
+        {
+            return Err(Error::Protection);
+        }
+        Ok(epoch)
+    }
+}
+
 impl Receipt {
+    /// Bind an original terminal TX to the actual retained primary link.
+    /// The caller qualifies negotiated PMF and the current hardware key
+    /// epoch from its original security owner.
+    ///
+    /// # Errors
+    /// Stale drain/link or a foreign/invalid pairwise key epoch.
+    pub fn termination(
+        binding: Binding,
+        station: &mlme::Station,
+        ticket: mlme::Ticket,
+        key: Option<KeyEpoch>,
+    ) -> Result<Self, Error> {
+        let original = station.request(ticket.connection()).ok_or(Error::Stale)?;
+        if binding.rx().connection != ticket.connection()
+            || binding.rx().id != original.target.primary()
+            || Binding::new(binding.source(), binding.source().interface(), station).ok()
+                != Some(binding)
+        {
+            return Err(Error::Stale);
+        }
+        Self::check_key(binding, key)?;
+        Ok(Self {
+            binding,
+            purpose: Purpose::Termination {
+                ticket,
+                frame: Termination::from_drain(station, ticket)?,
+                key,
+            },
+        })
+    }
+
+    /// Encode the exact link-local terminal frame. The hardware supplies
+    /// sequence, IV and authentication tag for the retained pairwise key.
+    ///
+    /// # Errors
+    /// Not a terminal receipt or wrong frame storage extent.
+    pub fn write_termination(self, output: &mut [u8]) -> Result<(), Error> {
+        let Purpose::Termination { frame, key, .. } = self.purpose else {
+            return Err(Error::Phase);
+        };
+        if output.len() != 26 {
+            return Err(Error::Frame);
+        }
+        let link = self.binding.source().link();
+        wire::write_header(
+            output,
+            frame.kind.subtype(),
+            link.addresses.local,
+            link.addresses.peer,
+        )
+        .map_err(|_| Error::Frame)?;
+        output[1] |= u8::from(key.is_some()) << 6;
+        output[24..26].copy_from_slice(&frame.reason.to_le_bytes());
+        Ok(())
+    }
+
+    fn check_key(binding: Binding, key: Option<KeyEpoch>) -> Result<(), Error> {
+        if key.is_some_and(|epoch| {
+            epoch.identity().scope
+                != (Scope::Pairwise {
+                    peer: binding.source().link().peer,
+                })
+                || epoch.algorithm() == rx_security::Algorithm::Tkip
+                || epoch.identity().index >= 4
+        }) {
+            return Err(Error::Protection);
+        }
+        Ok(())
+    }
+
     /// Bind an original management transmission to the actual primary link.
     /// # Errors
     /// The connection, source, or transmission is not current.
@@ -92,7 +242,7 @@ impl Receipt {
     pub const fn key(self) -> Option<KeyEpoch> {
         match self.purpose {
             Purpose::Mlme(..) => None,
-            Purpose::Action { key, .. } => key,
+            Purpose::Action { key, .. } | Purpose::Termination { key, .. } => key,
         }
     }
 
@@ -134,11 +284,22 @@ impl Receipt {
             }
             Ok(())
         };
-        let Purpose::Mlme(_, kind) = self.purpose else {
-            if header.control.subtype() != 13 || block_ack::Action::parse_body(body).is_err() {
-                return Err(Error::Frame);
+        let kind = match self.purpose {
+            Purpose::Mlme(_, kind) => kind,
+            Purpose::Termination { frame, .. } => {
+                if header.control.subtype() != frame.kind.subtype()
+                    || body != frame.reason.to_le_bytes()
+                {
+                    return Err(Error::Frame);
+                }
+                return Ok(());
             }
-            return Ok(());
+            Purpose::Action { .. } => {
+                if header.control.subtype() != 13 || block_ack::Action::parse_body(body).is_err() {
+                    return Err(Error::Frame);
+                }
+                return Ok(());
+            }
         };
         match kind {
             Transmission::OpenAuthentication => {
@@ -193,15 +354,11 @@ impl Receipt {
                 {
                     return Err(Error::Stale);
                 }
-                if key.is_some_and(|epoch| {
-                    epoch.identity().scope
-                        != (Scope::Pairwise {
-                            peer: binding.source().link().peer,
-                        })
-                        || epoch.algorithm() == rx_security::Algorithm::Tkip
-                        || epoch.identity().index >= 4
-                }) {
-                    return Err(Error::Protection);
+                Self::check_key(binding, key)?;
+            }
+            Purpose::Termination { ticket, key, .. } => {
+                if Self::termination(binding, station, ticket, key)? != self {
+                    return Err(Error::Stale);
                 }
             }
         }
@@ -224,6 +381,7 @@ enum Phase {
 pub struct Slot {
     pending: Option<(Receipt, Phase)>,
     serial: u64,
+    terminal: Option<(mlme::Ticket, bool)>,
 }
 
 impl Slot {
@@ -247,6 +405,37 @@ impl Slot {
             return Err(Error::Stale);
         }
         self.reserve_checked(receipt, binding, station, bytes)
+    }
+
+    /// Reserve the original terminal frame exactly once per drain.
+    /// A completed or never-visible-canceled attempt cannot be replayed.
+    ///
+    /// # Errors
+    /// Stale or already joined terminal ticket, occupied slot or bad frame.
+    pub fn reserve_termination(
+        &mut self,
+        receipt: Receipt,
+        binding: Binding,
+        station: &mlme::Station,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        let Purpose::Termination { ticket, .. } = receipt.purpose else {
+            return Err(Error::Phase);
+        };
+        if self.terminal_result(ticket).is_some() {
+            return Err(Error::Stale);
+        }
+        self.reserve_checked(receipt, binding, station, bytes)
+    }
+
+    /// Return the original terminal TX result, not a physical WCID fence.
+    /// False means the original packet returned without a positive ACK,
+    /// including definitive private cancellation.
+    #[must_use = "join terminal TX before physical peer retirement"]
+    pub fn terminal_result(&self, ticket: mlme::Ticket) -> Option<bool> {
+        self.terminal
+            .filter(|(original, _)| *original == ticket)
+            .map(|(_, acked)| acked)
     }
 
     fn reserve_checked(
@@ -367,6 +556,9 @@ impl Slot {
     /// Foreign receipt or inconsistent positive terminal evidence.
     pub fn finish(&mut self, receipt: Receipt, acked: bool) -> Result<(), Error> {
         self.check_finish(receipt, acked)?;
+        if let Purpose::Termination { ticket, .. } = receipt.purpose {
+            self.terminal = Some((ticket, acked));
+        }
         self.pending = None;
         Ok(())
     }
