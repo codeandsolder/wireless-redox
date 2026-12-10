@@ -2606,3 +2606,19 @@ wr-fence-20261210-1344/candidate-teardown.ko. Removed superseded
 candidate and disposable build tree; retained replay logs/digests.
 Wave7 was leased to other workers during this qualification window;
 neither new mode has a physical receipt yet.
+
+Mode 27 physical result: original boot b916552d-0815-4b7b-b39b-0a49020f2117,
+lease BnvVmySu, combined candidate SHA above. Both original WMI
+pdev 1 submissions returned 0, each observed exactly one status 0
+completion, with event-minus-submission times 196375 ns (IPQ5332)
+and 229750 ns (QCN6432); both matched before OFF. Wait poll 1,
+no invalid events. Both original TQM and peer gates remained held;
+both normal UMAC sequencers again reached 0x11/0x0063000f without
+further transition through 2000 polls. The request restored, but
+aggregate idle did not assert. Lack of WMI teardown completion is
+therefore not the sole cause of the observed stall.
+Receipt wave7-fence-354-20261210-fw-teardown/cycle.txt SHA256
+0dd2bc75f854b0c275240dc15fff4120fb25ef50cbf0bb36846cb0e17da3e078:
+11674 complete events, no early coherent frees, 17 streaming
+unmaps and 180 later coherent frees per member. AP and original
+stock module restored on the same boot.
