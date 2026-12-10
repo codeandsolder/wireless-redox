@@ -853,3 +853,5 @@ the installation owner; no synthetic power authorization was installed.
 Live MLME association, encrypted traffic and cross-stream per-WCID
 event fencing remain qualification gates. Clock correctness and suspend
 revocation must be qualified before transmit admission.
+
+Final broad affected all-feature regression: 997 passed, 0 failed, 3 ignored (114 suites).
