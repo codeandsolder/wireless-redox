@@ -2892,3 +2892,26 @@ No physical replay attempted while #404 owns the Wave7 staging
 and restoration lease. The native command/status and readback
 primitives are ready for a retained-owner integration; the
 physical retest and terminal group isolation remain unqualified.
+
+Final scoped qualification: 36 REO/datapath/TQM/idle tests and
+two peer-admission physical-capture regressions pass; strict
+all-target Clippy passes. ARM64 wireless_ath12k.o and
+ath12k_adapter_check.o compile. Peer-admission constructor
+previously 2416 B now 48 B, validation 1632 B; no other stack
+exception added on campaign base. Explicit temporary codegen
+witnesses include wave7_dma_fence and the three powered group
+observers: largest new frame 656 B (block-idle group callback),
+mapping 208 B, REO block mapping 64 B, TQM cache mapping 112 B,
+all three group entry frames 128 B. Four unrelated pre-existing
+RX/UL OFDMA frames remain over 2048 B on the scoped base.
+The combined #355 branch independently splits the same peer
+constructor and has its own complete stack qualification.
+Merge-tree against a6bb3d11 identified three integration
+conflicts (peer/admission.rs redundant stack split, reo.rs
+statistics/retirement versus unblock status, group observer
+exports). Exact resolution guidance handed off in
+https://github.com/codeandsolder/wireless-redox/issues/355#issuecomment-7594105571.
+The original-ring cache-retirement owner on that branch is
+permanently closing; the reversible diagnostic requires an
+explicit retained-owner unblock transition, not reopening the
+terminal retirement lane.
