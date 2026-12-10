@@ -115,6 +115,16 @@ pub enum Error {
     WrongReoLookup,
     /// HTT version negotiation has already completed.
     HttAlreadyReady,
+    /// The original firmware did not advertise UMAC recovery.
+    UmacRecoveryUnsupported,
+    /// Recovery setup belongs to a different physical member.
+    UmacRecoveryWrongChip,
+    /// A recovery mailbox has already been published for this firmware boot.
+    UmacRecoveryAlreadyPublished,
+    /// A start does not name this boot's published recovery mailbox.
+    UmacRecoverySetupMismatch,
+    /// A recovery start serial was already published or is stale.
+    UmacRecoveryStartReplay,
     /// HTT version request or response validation failed.
     HttVersion(htt::Error),
     /// An HTT firmware event could not be decoded.
@@ -379,6 +389,8 @@ enum Operation {
         endpoint: Endpoint,
         metadata: htt::MetadataVersion,
     },
+    UmacRecoverySetup(htt::umac_recovery::Setup),
+    UmacRecoveryStart(htt::umac_recovery::Start),
     LmacSetup(dp_lmac::Step),
     DfsOffload,
     CalibrationVersion,
@@ -433,6 +445,10 @@ pub type ControlFrame = CommandFrame<20>;
 pub type InitFrame = CommandFrame<{ wmi_init::INIT_BYTES + 8 }>;
 /// Encoded HTT version negotiation request.
 pub type HttVersionFrame = CommandFrame<16>;
+/// Encoded one-time UMAC recovery mailbox setup, including the HTC header.
+pub type UmacRecoveryFrame = CommandFrame<{ htt::umac_recovery::SETUP_BYTES + 8 }>;
+/// Encoded firmware-initiated paired recovery start.
+pub type UmacRecoveryStartFrame = CommandFrame<12>;
 /// Encoded firmware ring setup command.
 pub type LmacFrame = CommandFrame<{ dp_lmac::MAX_COMMAND_BYTES + 8 }>;
 /// Original PDEV DFS offload enable command.
@@ -956,6 +972,8 @@ pub struct Transport {
     discovered_plan: Option<wmi_init::Plan>,
     radio_ready: Option<RadioReady>,
     htt_version: Option<HttVersion>,
+    recovery_setup: Option<htt::umac_recovery::Setup>,
+    recovery_start: Option<htt::umac_recovery::Start>,
     dfs_offload: Option<ControlTicket>,
     twt_radio: TwtRadioPhase,
     twt_prepared: Option<TwtPrepared>,
@@ -963,9 +981,9 @@ pub struct Transport {
     twt_published: Option<twt_owner::Published>,
     twt_epoch: Option<NonZeroU64>,
     twt_used: [TwtUse; twt_owner::HANDLES],
+    radar_delivery: wmi_dfs::Delivery,
     calibration_query: Option<ControlTicket>,
     calibration_report: Option<wmi_calibration::Observation>,
-    radar_delivery: wmi_dfs::Delivery,
     lmac: Option<dp_lmac::Program>,
     monitor_pending: Option<Command>,
     scan_pending: Option<Command>,
@@ -1016,6 +1034,8 @@ impl TransportSlot {
             discovered_plan: None,
             radio_ready: None,
             htt_version: None,
+            recovery_setup: None,
+            recovery_start: None,
             dfs_offload: None,
             twt_radio: TwtRadioPhase::Inactive,
             twt_prepared: None,
@@ -1023,9 +1043,9 @@ impl TransportSlot {
             twt_published: None,
             twt_epoch: None,
             twt_used: [TwtUse::EMPTY; twt_owner::HANDLES],
+            radar_delivery: wmi_dfs::Delivery::new(),
             calibration_query: None,
             calibration_report: None,
-            radar_delivery: wmi_dfs::Delivery::new(),
             lmac: None,
             monitor_pending: None,
             scan_pending: None,
@@ -1359,6 +1379,91 @@ impl Transport {
             Lane::Running => self.htt_version,
             _ => None,
         }
+    }
+
+    /// Reserve the original firmware boot's one-time recovery mailbox setup.
+    ///
+    /// The caller must retain the initialized coherent mailbox and its
+    /// notification resources before preparation, through any uncertain
+    /// publication and until an independent physical DMA fence. This method
+    /// does not arm a reset or establish firmware acceptance.
+    ///
+    /// # Errors
+    /// Rejects wrong boot or chip, absent firmware service, incomplete HTT
+    /// startup, duplicate publication, or an occupied control lane.
+    pub fn prepare_umac_recovery_setup(
+        &mut self,
+        setup: htt::umac_recovery::Setup,
+    ) -> Result<UmacRecoveryFrame, Error> {
+        if setup.boot() != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        if self.recovery_setup.is_some() {
+            return Err(Error::UmacRecoveryAlreadyPublished);
+        }
+        self.htt_version().ok_or(Error::HttNotReady)?;
+        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+        if setup.route().chip() != ready.plan().chip() {
+            return Err(Error::UmacRecoveryWrongChip);
+        }
+        if !self
+            .phy_capabilities()
+            .is_some_and(|caps| caps.services.contains(htt::umac_recovery::SERVICE))
+        {
+            return Err(Error::UmacRecoveryUnsupported);
+        }
+        let endpoint = self
+            .service_endpoint(Service::HTT)
+            .ok_or(Error::MissingService)?;
+        self.prepare_command(
+            Operation::UmacRecoverySetup(setup),
+            endpoint,
+            &setup.encode(),
+        )
+    }
+
+    /// The setup whose frame reached CE publication, even after a fault.
+    /// No response establishing firmware acceptance has been identified.
+    #[must_use = "retain the original mailbox even after a transport fault"]
+    pub const fn published_umac_recovery_setup(&self) -> Option<htt::umac_recovery::Setup> {
+        self.recovery_setup
+    }
+
+    /// Reserve a start generated by the paired recovery owner from an
+    /// original firmware initiation. It must name this exact published setup
+    /// and a newer recovery serial. Raw HTT 0x22 remains forbidden.
+    ///
+    /// # Errors
+    /// Rejects foreign or absent setup, duplicate/stale serial, or an
+    /// unavailable HTT publication lane.
+    pub fn prepare_umac_recovery_start(
+        &mut self,
+        start: htt::umac_recovery::Start,
+    ) -> Result<UmacRecoveryStartFrame, Error> {
+        if self.recovery_setup != Some(start.setup()) {
+            return Err(Error::UmacRecoverySetupMismatch);
+        }
+        if self
+            .recovery_start
+            .is_some_and(|previous| previous.serial() >= start.serial())
+        {
+            return Err(Error::UmacRecoveryStartReplay);
+        }
+        self.htt_version().ok_or(Error::HttNotReady)?;
+        let endpoint = self
+            .service_endpoint(Service::HTT)
+            .ok_or(Error::MissingService)?;
+        self.prepare_command(
+            Operation::UmacRecoveryStart(start),
+            endpoint,
+            &start.encode(),
+        )
+    }
+
+    /// Last start whose original frame reached CE publication.
+    #[must_use = "observe actual publication rather than a queued host request"]
+    pub const fn published_umac_recovery_start(&self) -> Option<htt::umac_recovery::Start> {
+        self.recovery_start
     }
 
     /// Bind the prepared coherent ring inventory to the acknowledged WMI
@@ -3123,6 +3228,8 @@ impl Transport {
         let expected = match operation {
             Operation::WmiInit(_)
             | Operation::HttVersion { .. }
+            | Operation::UmacRecoverySetup(_)
+            | Operation::UmacRecoveryStart(_)
             | Operation::LmacSetup(_)
             | Operation::DfsOffload
             | Operation::CalibrationVersion
@@ -3435,6 +3542,14 @@ impl Transport {
                 Lane::Running
             }
             Operation::Setup => Lane::Running,
+            Operation::UmacRecoverySetup(setup) => {
+                self.recovery_setup = Some(setup);
+                Lane::Running
+            }
+            Operation::UmacRecoveryStart(start) => {
+                self.recovery_start = Some(start);
+                Lane::Running
+            }
             Operation::CalibrationVersion => {
                 self.calibration_query = Some(command.ticket);
                 Lane::Running
@@ -3629,6 +3744,8 @@ impl Transport {
                     Operation::ScanStop(_) => self.scan_pending = None,
                     Operation::WmiInit(_)
                     | Operation::HttVersion { .. }
+                    | Operation::UmacRecoverySetup(_)
+                    | Operation::UmacRecoveryStart(_)
                     | Operation::LmacSetup(_)
                     | Operation::DfsOffload
                     | Operation::CalibrationVersion
