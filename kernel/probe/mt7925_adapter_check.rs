@@ -212,8 +212,9 @@ mod lifecycle_check {
         rx::{Frame, PacketKind},
         rx_normalize,
         session::Epoch,
+        station, status, token,
         transport::Observation,
-        station, status, token, tx,
+        tx,
         txfree::Record,
     };
 
@@ -642,8 +643,10 @@ mod lifecycle_check {
     static RESTORE_DISCONNECTED_CLIENT: unsafe fn(
         &mut Live<'_>,
         status::Station,
-    ) -> core::result::Result<station::Ticket, mt7925_device::Failure> =
-        restore_disconnected_client;
+    ) -> core::result::Result<
+        station::Ticket,
+        mt7925_device::Failure,
+    > = restore_disconnected_client;
     unsafe fn restore_disconnected_client(
         live: &mut Live<'_>,
         interface: status::Station,
@@ -691,6 +694,34 @@ mod lifecycle_check {
         // path; a physical caller must prove producer exclusion.
         unsafe { live.join_removed_events(removed) }
     }
+    #[used]
+    static JOIN_CLOSED_PEER_EVENTS: unsafe fn(
+        &Live<'_>,
+        status::Station,
+        core::num::NonZeroU64,
+    ) -> core::result::Result<
+        Option<mt7925_service::PeerEventsJoined>,
+        mt7925_device::Failure,
+    > = join_closed_peer_events;
+    unsafe fn join_closed_peer_events(
+        live: &Live<'_>,
+        origin: status::Station,
+        peer: core::num::NonZeroU64,
+    ) -> core::result::Result<Option<mt7925_service::PeerEventsJoined>, mt7925_device::Failure>
+    {
+        // SAFETY: compile-only instantiation; actual producer exclusion
+        // is supplied by the physical caller, never by this probe.
+        unsafe { live.join_closed_peer_events(origin, peer) }
+    }
+    #[used]
+    static RELEASE_JOINED_PEER: fn(
+        &mut Live<'_>,
+        mt7925_service::PeerEventsJoined,
+    ) -> core::result::Result<
+        KVVec<status::Station>,
+        mt7925_device::Failure,
+    > = Live::release_joined_peer;
+
     #[used]
     static RELEASE_REMOVED: fn(
         &Live<'_>,

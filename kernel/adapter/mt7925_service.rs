@@ -133,7 +133,10 @@ impl<E: Events> Commands<E> {
             let Some(frame) = r.mailbox.try_receive(r.scratch.as_mut_slice())? else {
                 return Ok(false);
             };
-            match frame.route(&mut r.session, r.scratch.as_slice()).map_err(|_| EIO)? {
+            match frame
+                .route(&mut r.session, r.scratch.as_slice())
+                .map_err(|_| EIO)?
+            {
                 Routed::Event(observation) => r.events.event(observation)?,
                 Routed::Unmatched => {}
                 Routed::Completed { .. } => return Err(EIO),
@@ -199,6 +202,17 @@ pub(crate) struct StationEventsJoined(wireless_mt7925::station::Removed);
 
 impl StationEventsJoined {
     pub(super) const fn removal(self) -> wireless_mt7925::station::Removed {
+        self.0
+    }
+}
+
+/// One complete original peer scope whose two ordered physical receive
+/// streams and mailbox have joined. Only the engine can mint this receipt.
+#[derive(Clone, Copy)]
+pub(crate) struct PeerEventsJoined(wireless_mt7925::station::RemovedPeer);
+
+impl PeerEventsJoined {
+    pub(super) const fn removal(self) -> wireless_mt7925::station::RemovedPeer {
         self.0
     }
 }
@@ -504,12 +518,29 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
             .map(|done| done.then_some(StationEventsJoined(receipt)))
     }
 
+    /// Join the complete peer retirement in one finite snapshot of each
+    /// stream, rather than separately draining every firmware group.
+    ///
+    /// # Safety
+    /// All original peer/key and BSS/link/BMC producers are excluded and
+    /// all old events are already visible. The exact association is
+    /// exclusively retained until the join and release are complete.
+    pub(super) unsafe fn drain_peer_events(
+        &self,
+        receipt: wireless_mt7925::station::RemovedPeer,
+    ) -> Result<Option<PeerEventsJoined>> {
+        self.drain_event_prefixes(DrainOwner::Peer(receipt))
+            .map(|done| done.then_some(PeerEventsJoined(receipt)))
+    }
+
     #[inline(never)]
     fn drain_event_prefixes(&self, owner: DrainOwner) -> Result<bool> {
         let mcu = self.drain_rx_prefix(&self.mcu, owner)?;
         let data = match owner {
             DrainOwner::Scan(_) => true,
-            DrainOwner::Station(_) => self.drain_rx_prefix(&self.data, owner)?,
+            DrainOwner::Station(_) | DrainOwner::Peer(_) => {
+                self.drain_rx_prefix(&self.data, owner)?
+            }
         };
         // No RX lock nests with the command lock. The latter excludes
         // a record taken from the mailbox but not yet handled.
@@ -530,7 +561,7 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
         self.mailbox.finish_drain(owner)?;
         drop(slot);
         self.finish_rx_prefix(&self.mcu, owner)?;
-        if matches!(owner, DrainOwner::Station(_)) {
+        if !matches!(owner, DrainOwner::Scan(_)) {
             self.finish_rx_prefix(&self.data, owner)?;
         }
         Ok(true)

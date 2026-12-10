@@ -172,7 +172,10 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
     ) -> core::result::Result<Ticket, Failure> {
         let _operation = self.operation.lock();
         let mut registry = self.registry.lock();
-        let broadcast = registry.tx_bss_ref(interface)?.ok_or(station::Error::Phase)?.broadcast;
+        let broadcast = registry
+            .tx_bss_ref(interface)?
+            .ok_or(station::Error::Phase)?
+            .broadcast;
         self.status.quiesced(interface)?;
         if broadcast != interface {
             self.status.quiesced(broadcast)?;
@@ -623,13 +626,37 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         joined: super::mt7925_service::StationEventsJoined,
         station: Station,
     ) -> core::result::Result<(), Failure> {
-        let _operation = self.operation.lock();
-        let removed = joined.removal();
-        {
-            let registry = self.registry.lock();
+        self.release_after_event_join(station, |registry| {
+            let removed = joined.removal();
             registry.check_removed(removed, station)?;
+            Ok(removed)
+        })
+    }
+
+    /// Release one original member of a joined complete association.
+    /// Port validates the entire retained scope before the first release.
+    pub(crate) fn release_peer_member(
+        &self,
+        joined: super::mt7925_service::PeerEventsJoined,
+        station: Station,
+    ) -> core::result::Result<(), Failure> {
+        self.release_after_event_join(station, |registry| {
+            registry.check_removed_peer_member(joined.removal(), station)
+        })
+    }
+
+    fn release_after_event_join(
+        &self,
+        station: Station,
+        check: impl FnOnce(&station::Registry) -> core::result::Result<station::Removed, station::Error>,
+    ) -> core::result::Result<(), Failure> {
+        let _operation = self.operation.lock();
+        let removed = {
+            let registry = self.registry.lock();
+            let removed = check(&registry)?;
             registry.check_release(station)?;
-        }
+            removed
+        };
         // SAFETY: the joined receipt is minted only after original
         // physical producer exclusion and both host RX/mailbox joins.
         // Removal programming required every physical TX owner quiesced.

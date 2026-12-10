@@ -1072,11 +1072,15 @@ where
         interface: Station,
     ) -> core::result::Result<wireless_mt7925::station::Ticket, Failure> {
         self.engine.check_data_idle()?;
-        let broadcast = self.stations.encode(|registry| {
-            registry.tx_bss_ref(interface)?
-                .map(|bss| bss.broadcast)
-                .ok_or(wireless_mt7925::station::Error::Phase)
-        }).map_err(mt7925_station::Failure::Registry)?;
+        let broadcast = self
+            .stations
+            .encode(|registry| {
+                registry
+                    .tx_bss_ref(interface)?
+                    .map(|bss| bss.broadcast)
+                    .ok_or(wireless_mt7925::station::Error::Phase)
+            })
+            .map_err(mt7925_station::Failure::Registry)?;
         if !self.context.offchannel_idle()
             || self.context.cqm.references(interface)
             || self.context.cqm.references(broadcast)
@@ -1087,7 +1091,11 @@ where
         let mut output = [0; 36];
         let result = self.program_advance(ticket, None, |registry, target, requests| {
             use wireless_mt7925::control;
-            requests.push(control::restore_client(registry, target.ticket(), &mut output)?, GFP_KERNEL)
+            requests
+                .push(
+                    control::restore_client(registry, target.ticket(), &mut output)?,
+                    GFP_KERNEL,
+                )
                 .map_err(|_| control::Error::Storage)
         });
         if let Err(error) = result {
@@ -1202,6 +1210,113 @@ where
         // SAFETY: this method requires the original producer-exclusion
         // proof and verifies the retained acknowledged removal identity.
         Ok(unsafe { self.engine.drain_station_events(removed)? })
+    }
+
+    /// Recover the complete original acknowledged peer scope, including
+    /// independent firmware groups. Each parent BSS and its broadcast
+    /// owner must remain closed with the inactive BASIC acknowledged.
+    #[inline(never)]
+    fn closed_peer_scope(
+        &self,
+        origin: Station,
+        peer: core::num::NonZeroU64,
+    ) -> core::result::Result<(wireless_mt7925::station::RemovedPeer, KVVec<RetiringLink>), Failure>
+    {
+        use wireless_mt7925::{
+            control::BssState,
+            station::{Error as StationError, Phase},
+        };
+        let inventory = self.retirement_inventory(origin, peer)?;
+        let receipt = self
+            .stations
+            .encode(|registry| {
+                for link in &inventory {
+                    let parent = registry.record(link.interface)?;
+                    if parent.phase != Phase::Reconfigured
+                        || parent
+                            .bss_profile()
+                            .is_none_or(|profile| profile.state != BssState::Inactive)
+                        || (link.broadcast != link.interface
+                            && registry.record(link.broadcast)?.phase != Phase::Closing)
+                    {
+                        return Err(StationError::Phase);
+                    }
+                    registry.check_release(link.binding.station)?;
+                }
+                registry.removed_peer(origin, peer)
+            })
+            .map_err(mt7925_station::Failure::Registry)?;
+        Ok((receipt, inventory))
+    }
+
+    /// Join both hardware RX prefixes and the command mailbox for the
+    /// complete original peer retirement, preserving finite progress
+    /// across repeated calls for that exact scope.
+    ///
+    /// # Safety
+    /// All original peer/key and BSS/link/BMC producers have actually
+    /// been excluded, and all their old events are visible in their
+    /// physical streams. Port retains all original owners exclusively.
+    #[inline(never)]
+    pub(crate) unsafe fn join_closed_peer_events(
+        &self,
+        origin: Station,
+        peer: core::num::NonZeroU64,
+    ) -> core::result::Result<Option<super::mt7925_service::PeerEventsJoined>, Failure> {
+        let (receipt, _) = self.closed_peer_scope(origin, peer)?;
+        // SAFETY: the caller proved exclusion for the entire exact scope.
+        Ok(unsafe { self.engine.drain_peer_events(receipt)? })
+    }
+
+    /// Release the entire peer only after its complete event join.
+    /// Return the original inactive BSS owners for subsequent restoration.
+    /// The Port caller retains the upper connection and all BSS owners.
+    #[inline(never)]
+    pub(crate) fn release_joined_peer(
+        &mut self,
+        joined: super::mt7925_service::PeerEventsJoined,
+    ) -> core::result::Result<KVVec<Station>, Failure> {
+        let receipt = joined.removal();
+        let (current, inventory) = self.closed_peer_scope(receipt.origin(), receipt.peer())?;
+        if current != receipt {
+            return Err(Failure::Station(
+                wireless_mt7925::station::Error::Stale.into(),
+            ));
+        }
+        self.engine.check_data_idle()?;
+        let mut parents = KVVec::with_capacity(inventory.len(), GFP_KERNEL)
+            .map_err(|error| Failure::Kernel(error.into()))?;
+        for link in &inventory {
+            for station in [link.binding.station, link.broadcast, link.interface] {
+                self.stations.check_retirement_idle(station)?;
+                if self.context.offchannel.references(station)
+                    || self.context.cqm.references(station)
+                {
+                    return Err(Failure::Station(
+                        wireless_mt7925::station::Error::Dependents.into(),
+                    ));
+                }
+            }
+            parents
+                .push(link.interface, GFP_KERNEL)
+                .map_err(|error| Failure::Kernel(error.into()))?;
+        }
+        // Every fallible owner mutation follows complete preflight.
+        // A partial release is a device fault, never another scope join.
+        let result = (|| {
+            for link in &inventory {
+                self.association.detach(link.binding.station)?;
+                self.stations
+                    .release_peer_member(joined, link.binding.station)?;
+            }
+            self.association
+                .retire_peer(receipt.origin(), receipt.peer())?;
+            Ok(parents)
+        })();
+        if result.is_err() {
+            self.interface_fault(EIO);
+        }
+        result
     }
 
     /// Execute an original pre-key authentication/association transition

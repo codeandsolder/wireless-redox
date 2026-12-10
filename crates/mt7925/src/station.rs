@@ -174,6 +174,39 @@ impl Removed {
     }
 }
 
+/// The complete acknowledged removal of one original station-wide peer.
+///
+/// Its latest removal serial and member count identify the exact retained
+/// set: no new member can receive an older removal serial. This is not a
+/// physical event fence, and does not authorize recycling any WCID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RemovedPeer {
+    origin: Station,
+    peer: NonZeroU64,
+    latest: NonZeroU64,
+    members: u16,
+}
+
+impl RemovedPeer {
+    /// Original device boot epoch.
+    #[must_use = "do not join another device boot's receive streams"]
+    pub const fn epoch(self) -> Epoch {
+        self.origin.epoch
+    }
+
+    /// Original association's anchor interface.
+    #[must_use = "retain the original BSS owner"]
+    pub const fn origin(self) -> Station {
+        self.origin
+    }
+
+    /// Original nonreusable station-wide peer lifetime.
+    #[must_use = "retain the original association owner"]
+    pub const fn peer(self) -> NonZeroU64 {
+        self.peer
+    }
+}
+
 /// A live command reservation resolved to its exact firmware BSS.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Target {
@@ -1491,6 +1524,82 @@ impl Registry {
             .records_ref()
             .filter(matches)
             .map(|record| record.station))
+    }
+
+    /// Recover one retirement scope covering every original peer WCID,
+    /// even when the firmware retired several independent MLD groups.
+    ///
+    /// # Errors
+    /// Missing origin, unacknowledged member, or a foreign removal group.
+    pub fn removed_peer(&self, origin: Station, peer: NonZeroU64) -> Result<RemovedPeer, Error> {
+        if !matches!(self.record_ref(origin)?.kind, Kind::Interface { .. }) {
+            return Err(Error::Geometry);
+        }
+        let mut latest = None;
+        let mut members = 0_u16;
+        let mut anchored = false;
+        for record in self.records_ref() {
+            let Kind::Peer {
+                interface,
+                peer: member,
+                ..
+            } = record.kind
+            else {
+                continue;
+            };
+            if member != peer {
+                continue;
+            }
+            if record.phase != Phase::Retired
+                || record.data_key.is_some()
+                || record.mld_primary.is_some()
+            {
+                return Err(Error::Phase);
+            }
+            let serial = record.removed_by.ok_or(Error::Phase)?;
+            if self.records_ref().any(|other| {
+                other.removed_by == Some(serial)
+                    && !matches!(other.kind, Kind::Peer { peer: p, .. } if p == peer)
+            }) {
+                return Err(Error::Dependents);
+            }
+            self.record_ref(interface)?;
+            anchored |= interface == origin;
+            members += 1;
+            latest = Some(latest.map_or(serial, |old: NonZeroU64| old.max(serial)));
+        }
+        if !anchored {
+            return Err(Error::Stale);
+        }
+        Ok(RemovedPeer {
+            origin,
+            peer,
+            latest: latest.ok_or(Error::Stale)?,
+            members,
+        })
+    }
+
+    /// Check a member of the original complete peer scope during release.
+    /// The caller validates the whole receipt before releasing any member.
+    ///
+    /// # Errors
+    /// Foreign or replacement incarnation, or newer removal transaction.
+    pub fn check_removed_peer_member(
+        &self,
+        receipt: RemovedPeer,
+        station: Station,
+    ) -> Result<Removed, Error> {
+        let record = self.record_ref(station)?;
+        if receipt.epoch() != self.epoch
+            || !matches!(record.kind, Kind::Peer { peer, .. } if peer == receipt.peer)
+        {
+            return Err(Error::Stale);
+        }
+        let removed = self.removed_for(station)?;
+        if removed.serial() > receipt.latest {
+            return Err(Error::Stale);
+        }
+        Ok(removed)
     }
 
     /// Check membership without resolving the numeric WCID again.
