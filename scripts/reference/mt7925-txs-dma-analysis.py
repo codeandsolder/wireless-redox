@@ -69,6 +69,7 @@ def analyze(path):
     records, joins, unqualified_joins = [], [], 0
     requested_formats = Counter()
     lengths = Counter()
+    txfree_envelopes = []
     phase = "association"
     for actor, cpu, sec, usec, name, payload in (m.groups() for m in events):
         timestamp = int(sec) * 1_000_000 + int(usec)
@@ -114,6 +115,16 @@ def analyze(path):
                 lengths[length] += 1
             elif owner["rows"]:
                 raise ValueError("non-TXS invocation carried a TXS handler")
+            elif owner["header"] >> 27 == 6 and ((owner["header"] >> 16) & 0x380f) != 0x3801:
+                # The original receive extent, not the unobserved body.
+                # Preserve contradictions as observations rather than
+                # dropping them from the physical evidence.
+                txfree_envelopes.append(dict(
+                    header=owner["header"], length=owner["length"],
+                    declared=owner["header"] & 0xffff,
+                    token_count=(owner["header"] >> 16) & 0x3ff,
+                    accepted=v["accepted"],
+                ))
         elif name == "mt7925_lab_txs_request":
             if v["pid"] < 3 or v["txd5"] & 0xff != v["pid"] or not v["txd5"] & 0x400:
                 raise ValueError("invalid original tracked descriptor request")
@@ -152,6 +163,11 @@ def analyze(path):
         sha256=hashlib.sha256(raw).hexdigest(),
         trace_entries=len(events),
         dma_extents=dict(lengths),
+        txfree_envelopes=txfree_envelopes,
+        txfree_geometry={f"{length}/{declared}/{count}/{accepted}": n
+            for (length, declared, count, accepted), n in Counter(
+                (r["length"], r["declared"], r["token_count"], r["accepted"])
+                for r in txfree_envelopes).items()},
         records=records,
         report_formats=dict(Counter((r["words"][0] >> 23) & 3 for r in records)),
         requested_formats=dict(requested_formats),
