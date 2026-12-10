@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Separate diagnostic admission: actual signed package set and linked RAM FIT.
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=wave7-production-package.sh
+source "$here/wave7-production-package.sh"
+fail() { printf 'Wave7 cold-boot package: %s\n' "$*" >&2; exit 1; }
+[[ $# == 8 ]] || fail 'usage: OPENWRT KERNEL ROOT RAM_FIT RAM_DTB BUILT_RAM_CONFIG SOURCE_REV EVIDENCE_DIR'
+tree=$(realpath -e "$1")
+kernel=$(realpath -e "$2")
+root=$(realpath -e "$3")
+fit=$(realpath -e "$4")
+dtb=$(realpath -e "$5")
+ram_config=$(realpath -e "$6")
+revision=$7
+evidence=$(realpath -m "$8")
+repo=$(git -C "$here" rev-parse --show-toplevel)
+[[ "$revision" =~ ^[0-9a-f]{40}$ && "$root" != / ]] || fail 'invalid source/root'
+# An unpublished diagnostic is permitted only from the actual coordinated
+# integration branch, not from an arbitrary local checkpoint.
+git -C "$repo" fetch origin refs/heads/integration/wave7-native-20261210
+git -C "$repo" merge-base --is-ancestor "$revision" FETCH_HEAD ||
+    fail 'source is not the remote integration history'
+check_clean_tree "$tree"
+owrt_revision=$(git -C "$tree" rev-parse HEAD)
+module=wireless_ath12k_coldboot_native
+package=kmod-wireless-redox-ath12k-coldboot
+base=$(dirname "$kernel")
+pin="$tree/package/kernel/wireless-redox/source.mk"
+archive="$tree/dl/wireless-redox-$revision.tar.gz"
+vendor="$tree/dl/wireless-dfs-store-$(sed -n 's/^WIRELESS_REDOX_VERSION:=//p' "$pin")-vendor.tar.zst"
+apk="$tree/staging_dir/host/bin/apk"
+inventory="$tree/tmp/.packageinfo"
+config="$tree/.config"
+package_repo="$tree/staging_dir/packages/qualcommbe"
+release=$(cat "$kernel/include/config/kernel.release")
+abi=$(cat "$kernel/.vermagic")
+[[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$abi" =~ ^[0-9a-f]{32}$ ]] || fail 'invalid kernel ABI'
+rg -Fxq "WIRELESS_REDOX_SOURCE_VERSION:=$revision" "$pin"
+for pair in "SOURCE_HASH:$archive" "DFS_VENDOR_HASH:$vendor"; do
+    hash=$(sha256sum "${pair#*:}")
+    rg -Fxq "WIRELESS_REDOX_${pair%%:*}:=${hash%% *}" "$pin"
+done
+test ! -e "$evidence" && test ! -L "$evidence" || fail 'new evidence directory required'
+mkdir "$evidence"
+work=$(mktemp -d "$evidence/work.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+printf '%s\n' incomplete > "$evidence/status"
+check_source_archive "$repo" "$tree" "$archive" "$revision" "$work"
+"$tree/scripts/wave7/host/check-native-coldboot-kernel.sh" "$kernel/.config"
+check_kernel_frame_gate "$kernel/.config"
+check_kernel_crypto "$kernel/.config"
+check_dynamic_providers "$kernel/.config" "$root" "$release"
+"$tree/scripts/wave7/host/check-native-regdb-kernel.sh" "$kernel"
+"$tree/scripts/wave7/host/verify-wave7-coldboot-fit.sh" "$fit" "$base/vmlinux-initramfs" \
+    "$base/vmlinux-initramfs.debug" "$dtb" "$config" "$ram_config" "$root" "$kernel"
+
+check_selected_packages "$config" "$inventory" "$apk" "$root" "$work"
+mkdir "$work/keys"
+cmp "$tree/public-key.pem" "$root/etc/apk/keys/public-key.pem"
+cp "$tree/public-key.pem" "$work/keys/"
+check_installed_package_identities "$apk" "$root" "$package_repo" "$work/keys" "$work"
+cp "$work/installed-identities" "$work/selected-packages" "$evidence/"
+version=$(inventory_field "$package" Version "$inventory")
+version=${version//<LINUX_VERSION>/$release}
+native_apk="$package_repo/$package-$version.apk"
+dfs_version=$(inventory_field wireless-dfs-store Version "$inventory")
+dfs_apk="$package_repo/wireless-dfs-store-$dfs_version.apk"
+[[ "${version%-r*}" == "$release.${dfs_version%-r*}" ]] || fail 'driver and DFS source versions differ'
+test "$(inventory_field "$package" Source "$inventory")" = "${archive##*/}"
+"$apk" adbdump "$native_apk" > "$evidence/driver-apk.metadata"
+metadata="$evidence/driver-apk.metadata"
+test "$(apk_field name "$metadata")" = "$package"
+test "$(apk_field arch "$metadata")" = "$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$config")"
+test "$(apk_field version "$metadata")" = "$version"
+test "$(apk_field license "$metadata")" = GPL-2.0-only
+apk_list depends "$metadata" > "$work/depends"
+rg -q "^kernel=$release~$abi-r[0-9]+$" "$work/depends" || fail 'wrong diagnostic APK kernel ABI'
+for conflict in cfg80211 mac80211 wireless-redox-qualification; do
+    rg -Fxq "!kmod-$conflict" "$work/depends" || fail "missing conflict $conflict"
+done
+for dependency in kmod-qrtr-smd kmod-qrtr-mhi kmod-crypto-cmac wireless-regdb wireless-dfs-store; do
+    rg -q "^${dependency}([-=~<>]|$)" "$work/depends" || fail "missing dependency $dependency"
+done
+mkdir "$work/driver" "$work/dfs"
+"$apk" --allow-untrusted extract --destination "$work/driver" --no-chown "$native_apk"
+"$apk" --allow-untrusted extract --destination "$work/dfs" --no-chown "$dfs_apk"
+binary="$work/driver/lib/modules/$release/$module.ko"
+installed="$root/lib/modules/$release/$module.ko"
+mapfile -t modules < <(find "$work/driver" -name '*.ko*' -print)
+[[ "${#modules[@]}" == 1 && "${modules[0]}" == "$binary" ]] || fail 'wrong module inventory'
+cmp "$binary" "$installed"
+test "$(modinfo -F name "$binary")" = "$module"
+llvm-readelf -h "$binary" > "$evidence/module.elf"
+rg -q 'Machine:[[:space:]]+AArch64' "$evidence/module.elf"
+check_kbuild_module "$base/wireless-redox-$revision/kernel/production/ath12k" "$module" "$binary" "$work"
+IFS= read -r witness < "$kernel/modules.order"
+[[ "$witness" == *.o && "$witness" != /* && "$witness" != *..* ]] || fail 'invalid kernel module witness'
+vermagic=$(modinfo -F vermagic "$kernel/${witness%.o}.ko")
+test "$(modinfo -F vermagic "$binary")" = "$vermagic"
+[[ " $vermagic " != *" mod_unload "* ]] || fail 'unloadable diagnostic module'
+for path in etc/wave7/native-radio-policy etc/wave7/native-radio-firmware-5g.sha256 etc/wave7/native-radio-firmware-6g.sha256; do
+    cmp "$work/driver/$path" "$root/$path"
+done
+for path in usr/sbin/wireless-dfs-store etc/init.d/wireless-dfs-store etc/hotplug.d/misc/90-wireless-dfs-store; do
+    cmp "$work/dfs/$path" "$root/$path"
+done
+for path in etc/wireless-redox-dfs overlay/persistent; do
+    test ! -e "$work/dfs/$path" && test ! -L "$work/dfs/$path"
+    test ! -e "$root/$path" && test ! -L "$root/$path"
+done
+uv run --offline --no-project python -B "$tree/scripts/wave7/host/wmi-transport-lifetime/audit-kernel-module-closure.py" \
+    --candidate "$root/lib/modules" --kernel-symvers "$kernel/Module.symvers" \
+    --linked-image "$base/vmlinux-initramfs.debug" "$base/vmlinux-initramfs" \
+    --nm llvm-nm --kernel "$release" --vermagic "$vermagic" --require-module "$module.ko" > "$evidence/module-closure.json"
+uv run --offline --no-project python -B "$here/wave7-userspace-closure.py" "$root" "$evidence/userspace-closure.json"
+sha256sum "$fit" "$base/vmlinux-initramfs" "$base/vmlinux-initramfs.debug" "$dtb" "$ram_config" \
+    "$config" "$kernel/Module.symvers" "$pin" "$archive" "$vendor" "$native_apk" "$dfs_apk" "$installed" > "$evidence/inputs.sha256"
+printf '%s\n' "$owrt_revision" > "$evidence/openwrt-revision"
+printf '%s\n' "$revision" > "$evidence/wireless-revision"
+printf '%s\n' "$release" > "$evidence/kernel-release"
+check_clean_tree "$tree"
+test "$(git -C "$tree" rev-parse HEAD)" = "$owrt_revision"
+sha256sum -c "$evidence/inputs.sha256"
+printf '%s\n' verified-diagnostic-ram > "$evidence/status"
+echo 'WAVE7 COLD-BOOT APK AND RAM FIT PASS (no physical radio test)'
