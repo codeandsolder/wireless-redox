@@ -423,3 +423,109 @@ fn physical_wyse_candidate_prefixes_match_original_search() -> Result<(), String
     assert_eq!(search.estimate(), FineEstimate::new(903));
     Ok(())
 }
+
+#[test]
+fn timestamp_lanes_and_bias_match_original_instruction_execution() -> Result<(), String> {
+    use wireless_mt7925::ftm::{
+        Pair,
+        correction::{SecondLane, TableAdjustment, TableCoefficients, TimestampCorrection},
+        fine::FineEstimate,
+    };
+    // These are captured DLM table contents used by the independent RV32
+    // oracle, not default coefficients in the production implementation.
+    let second = [940, 240, 112];
+    let first = [
+        [2454, 2338, 2367],
+        [0, 1254, 1283],
+        [0, 0, 750],
+        [0; 3],
+        [0; 3],
+    ];
+    let bias = [2454, 1254, 750];
+    let mut count = 0;
+    for (case, line) in include_str!("ftm/timestamp-correction.txt")
+        .lines()
+        .enumerate()
+    {
+        let mut fields = line.split_ascii_whitespace();
+        let gate = next_raw(&mut fields)?;
+        let format: u8 = next_raw(&mut fields)?;
+        let width: u8 = next_raw(&mut fields)?;
+        let mode = next_raw(&mut fields)?;
+        let role = next_raw(&mut fields)?;
+        let fraction: u32 = next_raw(&mut fields)?;
+        let fine = FineEstimate::new(next_raw(&mut fields)?).ok_or("fine")?;
+        let retained_bias = next_raw(&mut fields)?;
+        let input_ticks = next_raw(&mut fields)?;
+        let coarse: u64 = next_raw(&mut fields)?;
+        let alternate = next_raw(&mut fields)?;
+        let code = next_raw(&mut fields)?;
+        let timing_metadata = next_raw(&mut fields)?;
+        let selected =
+            TableCoefficients::select(width, mode, &second, &first, &bias).ok_or("table")?;
+        assert_eq!(
+            selected,
+            TableCoefficients {
+                second: next_raw(&mut fields)?,
+                first: next_raw(&mut fields)?,
+                bias: next_raw(&mut fields)?,
+            }
+        );
+        let expected = TimestampCorrection {
+            pair: Pair {
+                first: next_raw(&mut fields)?,
+                second: next_raw(&mut fields)?,
+            },
+            next_bias: next_raw(&mut fields)?,
+        };
+        assert_eq!(fields.next(), None);
+        let input = TimingInput {
+            flags: 0,
+            selector: 1,
+            code,
+            metadata: 0,
+            header: 0,
+            address: [0; 6],
+            optional: None,
+            input_ticks,
+            timing_metadata,
+            trailing_metadata: [0; 4],
+        };
+        let source = if format == 1 {
+            SecondLane::Alternate {
+                counter: alternate,
+                role,
+            }
+        } else {
+            let bytes = coarse.to_le_bytes();
+            let low = u32::from_le_bytes(bytes[..4].try_into().map_err(|_| "coarse")?);
+            let high = u32::from_le_bytes(bytes[4..].try_into().map_err(|_| "coarse")?);
+            SecondLane::Ordinary(PhyTimingInput {
+                words: [0, 0, fraction << 8, 0, low, high, 0],
+                width_config: u32::from(width) << 24,
+            })
+        };
+        let table = TableAdjustment::from_gate(gate, Some(selected)).ok_or("gate")?;
+        assert_eq!(
+            TimestampCorrection::calculate(input, source, fine, table, retained_bias),
+            Some(expected),
+            "original timestamp case {case}"
+        );
+        count += 1;
+    }
+    assert_eq!(count, 600);
+    assert_eq!(TableAdjustment::from_gate(1, None), None);
+    assert_eq!(
+        TableAdjustment::from_gate(2, None),
+        Some(TableAdjustment::Disabled)
+    );
+    assert_eq!(
+        TableCoefficients::select(3, 0, &second, &first, &bias),
+        None
+    );
+    assert_eq!(
+        TableCoefficients::select(0, 5, &second, &first, &bias),
+        None
+    );
+    Ok(())
+}
