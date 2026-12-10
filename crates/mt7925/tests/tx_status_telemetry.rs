@@ -11,7 +11,7 @@ use wireless_mt7925::{
     mac_rx::Error,
     mac_txs::{Prefix, Reports, Status},
     session::Epoch,
-    status::{Completion, Observation, Outcome, Pool, Slot, Station},
+    status::{ArrivalOrder, Completion, Observation, Outcome, Pool, ReportTiming, Slot, Station},
     tx_status_telemetry::{AckPolicy, Aggregate, Body, Common, Indicator, Mpdu, Packet},
 };
 
@@ -218,9 +218,12 @@ fn matched_packet_and_aggregate_counts_do_not_invent_denominators() -> Result<()
         raw[0] = 0x0400_0203; // HE SU MCS 3, TID 1, no error.
         raw[3] = 0;
         let completion = complete(raw, report_first)?;
-        assert_eq!(completion.owner, 123);
-        let matched = completion.telemetry().ok_or("missing matched packet")?;
-        assert_eq!(matched.ticket(), completion.ticket);
+        assert_eq!(*completion.owner(), 123);
+        let matched = completion
+            .receipt()
+            .telemetry()
+            .ok_or("missing matched packet")?;
+        assert_eq!(matched.ticket(), completion.receipt().ticket());
         assert_eq!(matched.ticket().station(), STATION);
         assert_eq!(matched.packet_ack(AckPolicy::Required), Some(true));
         assert_eq!(matched.packet_ack(AckPolicy::Unqualified), None);
@@ -239,7 +242,10 @@ fn matched_packet_and_aggregate_counts_do_not_invent_denominators() -> Result<()
         for bit in [16, 17, 18, 19, 20, 22] {
             raw[0] = 0x0400_0203 | (1 << bit);
             let completion = complete(raw, report_first)?;
-            let matched = completion.telemetry().ok_or("missing error report")?;
+            let matched = completion
+                .receipt()
+                .telemetry()
+                .ok_or("missing error report")?;
             let expected = if bit <= 18 { Some(false) } else { None };
             assert_eq!(matched.packet_ack(AckPolicy::Required), expected);
             assert_eq!(
@@ -251,7 +257,10 @@ fn matched_packet_and_aggregate_counts_do_not_invent_denominators() -> Result<()
             );
         }
         let completion = complete(AGGREGATE, report_first)?;
-        let matched = completion.telemetry().ok_or("missing aggregate report")?;
+        let matched = completion
+            .receipt()
+            .telemetry()
+            .ok_or("missing aggregate report")?;
         assert_eq!(matched.packet_ack(AckPolicy::Required), None);
         assert_eq!(
             matched.packet_counts(AckPolicy::Required, u64::MAX),
@@ -287,8 +296,8 @@ fn late_stale_and_fenced_reports_never_create_measurement_receipts() -> Result<(
     assert_eq!(check(pool.retire(ticket, 7, 10))?, None);
     assert_eq!(pool.expire_one(259), None);
     let timeout = pool.expire_one(260).ok_or("timeout")?;
-    assert_eq!(timeout.owner, 7);
-    assert_eq!(timeout.telemetry(), None);
+    assert_eq!(*timeout.owner(), 7);
+    assert_eq!(timeout.receipt().telemetry(), None);
     assert_eq!(pool.report(EPOCH, status, 261), Observation::Late);
     assert_eq!(pool.report(EPOCH, status, 262), Observation::Unknown);
     let next = check(pool.reserve())?;
@@ -298,17 +307,13 @@ fn late_stale_and_fenced_reports_never_create_measurement_receipts() -> Result<(
     assert_eq!(check(pool.retire(next, 9, 263))?, None);
     pool.close();
     let canceled = check(pool.drain_one_after_fence())?.ok_or("canceled")?;
-    assert_eq!(canceled.owner, 9);
-    assert_eq!(canceled.telemetry(), None);
+    assert_eq!(*canceled.owner(), 9);
+    assert_eq!(canceled.receipt().telemetry(), None);
     check(pool.finish_after_fence())?;
-    // The existing public completion struct can be constructed by tests;
-    // a mismatched report cannot masquerade as an attributed measurement.
-    let forged = Completion {
-        ticket: next,
-        outcome: Outcome::Reported(Status::decode(wrong)),
-        owner: 9,
-    };
-    assert_eq!(forged.telemetry(), None);
+    // A canceled receipt cannot acquire a report even after the same
+    // wire PID has been released and reused.
+    assert_eq!(canceled.receipt().ticket(), next);
+    assert_eq!(canceled.receipt().telemetry(), None);
     Ok(())
 }
 
@@ -337,6 +342,7 @@ fn normalized_rates_do_not_borrow_gi_ru_or_mu_geometry() -> Result<(), String> {
         let completion = complete(rate_record(wire, index, 2, 1, false), false)?;
         let rate = check(
             completion
+                .receipt()
                 .telemetry()
                 .ok_or("report")?
                 .quality_rate(Band::Ghz5),
@@ -358,6 +364,7 @@ fn normalized_rates_do_not_borrow_gi_ru_or_mu_geometry() -> Result<(), String> {
     let completion = complete(rate_record(8, 0x13, 4, 2, true), true)?;
     let rate = check(
         completion
+            .receipt()
             .telemetry()
             .ok_or("report")?
             .quality_rate(Band::Ghz6),
@@ -374,7 +381,7 @@ fn normalized_rates_do_not_borrow_gi_ru_or_mu_geometry() -> Result<(), String> {
         rate_record(13, 13, 1, 7, false), // reserved bandwidth
     ] {
         let completion = complete(raw, true)?;
-        let matched = completion.telemetry().ok_or("report")?;
+        let matched = completion.receipt().telemetry().ok_or("report")?;
         assert_eq!(matched.quality_rate(Band::Ghz5), Err(Error::Rate));
         assert_eq!(matched.packet_ack(AckPolicy::Required), Some(true));
     }
@@ -415,7 +422,7 @@ fn legacy_hardware_codes_are_exact_not_defaulted() -> Result<(), String> {
     ] {
         for code in 0..64 {
             let completion = complete(rate_record(wire, code, 1, 0, false), false)?;
-            let matched = completion.telemetry().ok_or("report")?;
+            let matched = completion.receipt().telemetry().ok_or("report")?;
             let expected = known
                 .iter()
                 .find(|(raw, _)| *raw == code)
@@ -705,7 +712,7 @@ fn packet_ack_never_promotes_aggregate_or_ambiguous_status() -> Result<(), Strin
                 }
             }
             let completion = complete(raw, mask & 1 == 0)?;
-            let Outcome::Reported(status) = completion.outcome else {
+            let Outcome::Reported { status, .. } = *completion.receipt().outcome() else {
                 return Err("missing original report".into());
             };
             let expected = if format != 0 {
@@ -718,7 +725,10 @@ fn packet_ack_never_promotes_aggregate_or_ambiguous_status() -> Result<(), Strin
                 Some(true)
             };
             assert_eq!(status.acknowledged(), expected);
-            let matched = completion.telemetry().ok_or("missing matched report")?;
+            let matched = completion
+                .receipt()
+                .telemetry()
+                .ok_or("missing matched report")?;
             assert_eq!(matched.packet_ack(AckPolicy::Required), expected);
             assert_eq!(matched.packet_ack(AckPolicy::Unqualified), None);
         }
@@ -758,9 +768,13 @@ fn raw_identity_conflicts_cannot_retire_a_live_pid() -> Result<(), String> {
     }
     assert_eq!(pool.report(EPOCH, valid, 2), Observation::Stored);
     let completion = check(pool.retire(ticket, 123, 3))?.ok_or("missing owner")?;
-    assert_eq!(completion.owner, 123);
+    assert_eq!(*completion.owner(), 123);
     assert_eq!(
-        completion.telemetry().ok_or("missing telemetry")?.ticket(),
+        completion
+            .receipt()
+            .telemetry()
+            .ok_or("missing telemetry")?
+            .ticket(),
         ticket
     );
     Ok(())
@@ -779,4 +793,78 @@ fn rcpi_reserved_and_unavailable_codes_are_not_power() {
         assert_eq!(Rcpi::decode(reserved), Rcpi::Reserved(reserved));
     }
     assert_eq!(Rcpi::decode(255), Rcpi::Unavailable);
+}
+
+#[test]
+fn host_join_timing_retains_first_observation_and_actual_arrival_order() -> Result<(), String> {
+    for report_first in [true, false] {
+        let completion = complete(PACKET, report_first)?;
+        let (owner, receipt) = completion.into_parts();
+        assert_eq!(owner, 123);
+        let matched = receipt.telemetry().ok_or("missing original report")?;
+        let expected = if report_first {
+            ReportTiming {
+                report_ms: 3,
+                retirement_ms: 5,
+                order: ArrivalOrder::StatusFirst,
+            }
+        } else {
+            ReportTiming {
+                report_ms: 4,
+                retirement_ms: 3,
+                order: ArrivalOrder::RetirementFirst,
+            }
+        };
+        assert_eq!(matched.timing(), expected);
+        assert_eq!(
+            matched.timing().separation_ms(),
+            Some(if report_first { 2 } else { 1 })
+        );
+        assert_eq!(matched.ticket(), receipt.ticket());
+        // The raw device timestamp is unrelated to the host join timing.
+        assert_eq!(matched.report().common().timestamp_code, PACKET[4]);
+    }
+    Ok(())
+}
+
+#[test]
+fn host_clock_regression_does_not_discard_owner_or_invent_latency() -> Result<(), String> {
+    for report_first in [true, false] {
+        for later in [99, 100, 101] {
+            let mut pool = pool()?;
+            let ticket = check(pool.reserve())?;
+            check(pool.publish(ticket))?;
+            let mut raw = PACKET;
+            raw[2] = u32::from(ticket.station().wlan) << 16;
+            raw[3] = u32::from(ticket.pid()) << 24;
+            let report = Status::decode(raw);
+            let completion = if report_first {
+                assert_eq!(pool.report(EPOCH, report, 100), Observation::Stored);
+                // A duplicate with a later time and different contents
+                // cannot replace the original accepted report.
+                let mut duplicate = raw;
+                duplicate[4] ^= u32::MAX;
+                assert_eq!(
+                    pool.report(EPOCH, Status::decode(duplicate), 999),
+                    Observation::Duplicate
+                );
+                check(pool.retire(ticket, 17, later))?.ok_or("missing owner")?
+            } else {
+                assert_eq!(check(pool.retire(ticket, 17, 100))?, None);
+                let Observation::Complete(completion) = pool.report(EPOCH, report, later) else {
+                    return Err("missing owner".into());
+                };
+                completion
+            };
+            let (owner, receipt) = completion.into_parts();
+            assert_eq!(owner, 17);
+            assert_eq!(receipt.ticket(), ticket);
+            let matched = receipt.telemetry().ok_or("missing report")?;
+            assert_eq!(matched.report().status().raw, raw);
+            assert_eq!(matched.timing().separation_ms(), later.checked_sub(100));
+            assert_eq!(pool.available(), 1);
+            assert_eq!(pool.report(EPOCH, report, 1000), Observation::Unknown);
+        }
+    }
+    Ok(())
 }

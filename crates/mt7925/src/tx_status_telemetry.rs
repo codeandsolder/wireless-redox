@@ -16,7 +16,7 @@ use crate::{
     legacy::{self, Modulation},
     mac_rx::{Error, Mode, Width},
     mac_txs::{Prefix, Status},
-    status::{Completion, Outcome, Ticket},
+    status::{Outcome, Receipt, ReportTiming, Ticket},
 };
 
 /// Independent status indicators in word zero, not exclusive outcomes.
@@ -306,25 +306,21 @@ impl Report<'_> {
 pub struct Matched<'a> {
     ticket: Ticket,
     report: Report<'a>,
+    timing: ReportTiming,
 }
 
-impl<T> Completion<T> {
-    /// Obtain telemetry only from a successfully matched report, never a
-    /// timeout, fenced cancellation, unknown PID, or conflicting identity.
+impl Receipt {
+    /// Obtain telemetry only from a successfully matched report issued by
+    /// the original PID owner, never a timeout or fenced cancellation.
     #[must_use = "retain the original station incarnation and allocation"]
     pub fn telemetry(&self) -> Option<Matched<'_>> {
-        let Outcome::Reported(ref status) = self.outcome else {
+        let Outcome::Reported { status, timing } = self.outcome() else {
             return None;
         };
-        if !status.host_report()
-            || status.wlan != self.ticket.station().wlan
-            || status.pid != self.ticket.pid()
-        {
-            return None;
-        }
         Some(Matched {
-            ticket: self.ticket,
+            ticket: self.ticket(),
             report: status.telemetry()?,
+            timing: *timing,
         })
     }
 }
@@ -349,6 +345,13 @@ impl<'a> Matched<'a> {
     #[must_use = "retain the exact firmware observation"]
     pub const fn report(self) -> Report<'a> {
         self.report
+    }
+
+    /// Original host-side join timing, independent of the raw device
+    /// timestamp and unqualified per-packet RF airtime.
+    #[must_use = "preserve the original host clock observations"]
+    pub const fn timing(self) -> ReportTiming {
+        self.timing
     }
 
     /// Qualified terminal packet ACK, only for format zero with explicit

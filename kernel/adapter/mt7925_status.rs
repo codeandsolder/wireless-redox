@@ -27,7 +27,7 @@ use wireless_mt7925::{
     mac_tx::Flags,
     mac_txs::Status,
     session::Epoch,
-    status::{self, Observation, Outcome, Pool, Station, Ticket},
+    status::{self, Observation, Pool, Station, Ticket},
     token, tx,
     tx_admission::Authority,
     txfree::{Record, Release},
@@ -44,7 +44,7 @@ pub(crate) struct Retired<T> {
 #[derive(Clone, Copy)]
 pub(crate) enum Evidence {
     Untracked,
-    Tracked { ticket: Ticket, outcome: Outcome },
+    Tracked(status::Receipt),
 }
 
 /// Explicit request for a separate firmware TX status.
@@ -341,15 +341,9 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
     }
 
     fn deliver(&self, completion: Terminal<T>) {
-        let mut packet = completion.owner;
+        let (mut packet, receipt) = completion.into_parts();
         packet.packet.request.pid = 1;
-        self.delivery.complete(
-            packet,
-            Evidence::Tracked {
-                ticket: completion.ticket,
-                outcome: completion.outcome,
-            },
-        );
+        self.delivery.complete(packet, Evidence::Tracked(receipt));
     }
 
     /// Remove one station only after fencing old wire events and retiring

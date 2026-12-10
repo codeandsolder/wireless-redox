@@ -3,7 +3,9 @@ use core::num::NonZeroU64;
 use wireless_mt7925::{
     mac_txs::Status,
     session::Epoch,
-    status::{self, Error, Observation, Outcome, Pool, Slot, Station, Ticket},
+    status::{
+        self, ArrivalOrder, Error, Observation, Outcome, Pool, ReportTiming, Slot, Station, Ticket,
+    },
 };
 
 fn epoch(generation: u64) -> Result<Epoch, Error> {
@@ -84,9 +86,19 @@ fn both_completion_orders_preserve_original_owner_and_ack_evidence() -> Result<(
             .retire(ticket, 17, 1000)
             .map_err(|failure| failure.reason)?
             .ok_or(Error::State)?;
-        assert_eq!(completion.ticket, ticket);
-        assert_eq!(completion.owner, 17);
-        assert_eq!(completion.outcome, Outcome::Reported(status));
+        assert_eq!(completion.receipt().ticket(), ticket);
+        assert_eq!(*completion.owner(), 17);
+        assert_eq!(
+            *completion.receipt().outcome(),
+            Outcome::Reported {
+                status,
+                timing: ReportTiming {
+                    report_ms: 2,
+                    retirement_ms: 1000,
+                    order: ArrivalOrder::StatusFirst
+                },
+            }
+        );
         assert_eq!(status.acknowledged(), Some(!failed));
         assert_eq!(pool.report(key.epoch, status, 1001), Observation::Unknown);
 
@@ -102,8 +114,18 @@ fn both_completion_orders_preserve_original_owner_and_ack_evidence() -> Result<(
         let Observation::Complete(completion) = pool.report(key.epoch, status, 1251) else {
             return Err(Error::State);
         };
-        assert_eq!(completion.owner, 29);
-        assert_eq!(completion.outcome, Outcome::Reported(status));
+        assert_eq!(*completion.owner(), 29);
+        assert_eq!(
+            *completion.receipt().outcome(),
+            Outcome::Reported {
+                status,
+                timing: ReportTiming {
+                    report_ms: 1251,
+                    retirement_ms: 1002,
+                    order: ArrivalOrder::RetirementFirst
+                },
+            }
+        );
         assert_eq!(pool.next_deadline(), None);
     }
     assert_eq!(pool.available(), 2);
@@ -125,9 +147,9 @@ fn timeout_is_not_ack_and_quarantine_prevents_misattribution() -> Result<(), Err
     assert_eq!(pool.next_deadline(), Some(1050));
     assert!(pool.expire_one(1049).is_none());
     let completion = pool.expire_one(1050).ok_or(Error::State)?;
-    assert_eq!(completion.owner, 19);
-    assert_eq!(completion.ticket, ticket);
-    assert_eq!(completion.outcome, Outcome::Timeout);
+    assert_eq!(*completion.owner(), 19);
+    assert_eq!(completion.receipt().ticket(), ticket);
+    assert_eq!(*completion.receipt().outcome(), Outcome::Timeout);
     assert!(pool.expire_one(u64::MAX).is_none());
     assert_eq!(pool.next_deadline(), None);
     assert_eq!(pool.reserve(), Err(Error::Full));
@@ -186,11 +208,18 @@ fn late_report_before_timer_obeys_same_deadline() -> Result<(), Error> {
         let Observation::Complete(completion) = pool.report(key.epoch, wire, 100 + elapsed) else {
             return Err(Error::State);
         };
-        assert_eq!(completion.owner, 9);
+        assert_eq!(*completion.owner(), 9);
         assert_eq!(
-            completion.outcome,
+            *completion.receipt().outcome(),
             if elapsed < 250 {
-                Outcome::Reported(wire)
+                Outcome::Reported {
+                    status: wire,
+                    timing: ReportTiming {
+                        report_ms: 100 + elapsed,
+                        retirement_ms: 100,
+                        order: ArrivalOrder::RetirementFirst,
+                    },
+                }
             } else {
                 Outcome::Timeout
             }
@@ -270,8 +299,8 @@ fn rejected_cleanup_keeps_exact_owner_until_fenced_retry() -> Result<(), Error> 
     assert_eq!(pool.cancel_after_fence(ticket), Err(Error::Stale));
     assert_eq!(pool.pressure().live, 1);
     let canceled = pool.drain_one_after_fence()?.ok_or(Error::State)?;
-    assert_eq!(canceled.owner, 21);
-    assert_eq!(canceled.outcome, Outcome::Canceled);
+    assert_eq!(*canceled.owner(), 21);
+    assert_eq!(*canceled.receipt().outcome(), Outcome::Canceled);
     pool.finish_after_fence()?;
     Ok(())
 }
@@ -297,7 +326,7 @@ fn fence_closes_admission_and_drains_only_cpu_owners() -> Result<(), Error> {
         None
     );
     assert_eq!(pool.next_deadline(), Some(350));
-    assert_eq!(pool.expire_one(350).ok_or(Error::State)?.owner, 6);
+    assert_eq!(*pool.expire_one(350).ok_or(Error::State)?.owner(), 6);
     assert_eq!(pool.next_deadline(), Some(850));
     assert_eq!(pool.cancel_after_fence(dma), Err(Error::State));
     assert_eq!(pool.drain_one_after_fence(), Err(Error::State));
@@ -308,8 +337,8 @@ fn fence_closes_admission_and_drains_only_cpu_owners() -> Result<(), Error> {
     pool.cancel_unpublished(staged)?;
     pool.cancel_after_fence(dma)?;
     let completion = pool.drain_one_after_fence()?.ok_or(Error::State)?;
-    assert_eq!(completion.owner, 5);
-    assert_eq!(completion.outcome, Outcome::Canceled);
+    assert_eq!(*completion.owner(), 5);
+    assert_eq!(*completion.receipt().outcome(), Outcome::Canceled);
     assert_eq!(pool.drain_one_after_fence()?, None);
     assert_eq!(pool.next_deadline(), None);
     pool.finish_after_fence()?;
@@ -345,12 +374,12 @@ fn all_pid_slots_and_deadlines_under_mixed_completion_orders() -> Result<(), Err
         let completion = pool
             .expire_one(u64::from(value) + status::TIMEOUT_MS)
             .ok_or(Error::State)?;
-        assert_eq!(completion.owner, value);
-        assert_eq!(completion.outcome, Outcome::Timeout);
+        assert_eq!(*completion.owner(), value);
+        assert_eq!(*completion.receipt().outcome(), Outcome::Timeout);
         assert_eq!(
             pool.report(
                 key.epoch,
-                wire(completion.ticket, false),
+                wire(completion.receipt().ticket(), false),
                 u64::from(value) + status::TIMEOUT_MS
             ),
             Observation::Late

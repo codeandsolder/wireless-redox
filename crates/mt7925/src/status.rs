@@ -72,39 +72,130 @@ impl Untracked {
     }
 }
 
+/// Order in which the serialized host status owner observed the two events.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArrivalOrder {
+    /// Status arrived before both independent DMA/token owners returned.
+    StatusFirst,
+    /// Both DMA/token owners returned before status arrived.
+    RetirementFirst,
+}
+
+/// Host observations of the original report/CPU-owner join. The caller
+/// samples the same monotonic millisecond clock under the status lock.
+/// Neither timestamp is an over-the-air TX time or firmware clock mapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReportTiming {
+    /// First accepted report, not a later duplicate.
+    pub report_ms: u64,
+    /// Host observed CPU ownership after both DMA/token owners returned.
+    pub retirement_ms: u64,
+    /// Actual serialized arrival order, even at equal clock ticks.
+    pub order: ArrivalOrder,
+}
+
+impl ReportTiming {
+    /// Delay between the two host observations; a reversed clock sample
+    /// provides no timing evidence, but does not invalidate packet ownership.
+    #[must_use = "do not infer RF airtime or latency from host service delay"]
+    pub const fn separation_ms(self) -> Option<u64> {
+        match self.order {
+            ArrivalOrder::StatusFirst => self.retirement_ms.checked_sub(self.report_ms),
+            ArrivalOrder::RetirementFirst => self.report_ms.checked_sub(self.retirement_ms),
+        }
+    }
+}
+
 /// Terminal status evidence. Timeout or cancellation is never an ACK.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
-    /// Matched firmware report, including independent rate/ACK evidence.
-    Reported(Status),
+    /// Matched firmware report and the original host observation times.
+    Reported {
+        /// Original complete wire record.
+        status: Status,
+        /// Host-side observation order and timing, not RF airtime.
+        timing: ReportTiming,
+    },
     /// No report arrived before the post-retirement deadline.
     Timeout,
     /// Transmission retired during recovery, after the platform fence.
     Canceled,
 }
 
-/// Original CPU owner plus terminal status evidence.
+/// Immutable evidence issued only by the original PID owner when the
+/// original CPU packet returns. Copying metadata does not retire ownership
+/// or authorize a second accounting observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Receipt {
+    ticket: Ticket,
+    outcome: Outcome,
+}
+
+impl Receipt {
+    /// Exact host reservation, including station incarnation and allocation.
+    #[must_use = "retain the original reservation identity"]
+    pub const fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+
+    /// The original terminal outcome, not a separately matched raw record.
+    #[must_use = "retain the actual terminal outcome"]
+    pub const fn outcome(&self) -> &Outcome {
+        &self.outcome
+    }
+}
+
+/// Original CPU owner plus the unforgeable terminal evidence.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Completion<T> {
-    /// Original station/PID reservation.
-    pub ticket: Ticket,
-    /// Actual status evidence or explicit absence.
-    pub outcome: Outcome,
-    /// CPU-only packet and accounting owner.
-    pub owner: T,
+    receipt: Receipt,
+    owner: T,
+}
+
+impl<T> Completion<T> {
+    /// Inspect evidence without moving the original CPU packet.
+    #[must_use = "retain original completion provenance"]
+    pub const fn receipt(&self) -> &Receipt {
+        &self.receipt
+    }
+
+    /// Inspect the original returned owner.
+    #[must_use = "retain the actual returned owner"]
+    pub const fn owner(&self) -> &T {
+        &self.owner
+    }
+
+    /// Transfer the original owner and its receipt together to the next
+    /// serialized terminal consumer.
+    #[must_use = "retain both the packet and its completion evidence"]
+    pub fn into_parts(self) -> (T, Receipt) {
+        (self.owner, self.receipt)
+    }
 }
 
 #[derive(Debug)]
 struct Retired<T> {
     owner: T,
-    deadline: u64,
+    at_ms: u64,
+}
+
+impl<T> Retired<T> {
+    const fn deadline(&self) -> u64 {
+        self.at_ms.saturating_add(TIMEOUT_MS)
+    }
+}
+
+#[derive(Debug)]
+struct Observed {
+    status: Status,
+    at_ms: u64,
 }
 
 #[derive(Debug)]
 struct Pending<T> {
     ticket: Ticket,
     published: bool,
-    report: Option<Status>,
+    report: Option<Observed>,
     retired: Option<Retired<T>>,
 }
 
@@ -507,18 +598,24 @@ impl<S: Storage> Pool<S> {
             }
             Err(reason) => return Err(RetireError { reason, owner }),
         };
-        if let Some(report) = pending.report {
+        if let Some(report) = pending.report.take() {
             self.free(usize::from(ticket.pid - FIRST_PID));
             Ok(Some(Completion {
-                ticket,
-                outcome: Outcome::Reported(report),
+                receipt: Receipt {
+                    ticket,
+                    outcome: Outcome::Reported {
+                        status: report.status,
+                        timing: ReportTiming {
+                            report_ms: report.at_ms,
+                            retirement_ms: now,
+                            order: ArrivalOrder::StatusFirst,
+                        },
+                    },
+                },
                 owner,
             }))
         } else {
-            pending.retired = Some(Retired {
-                owner,
-                deadline: now.saturating_add(TIMEOUT_MS),
-            });
+            pending.retired = Some(Retired { owner, at_ms: now });
             self.waiting |= 1_u128 << (ticket.pid - FIRST_PID);
             Ok(None)
         }
@@ -550,19 +647,25 @@ impl<S: Storage> Pool<S> {
             State::Live(pending) => {
                 if let Some(retired) = pending.retired.take() {
                     let ticket = pending.ticket;
-                    let outcome = if now >= retired.deadline {
+                    let outcome = if now >= retired.deadline() {
                         Outcome::Timeout
                     } else {
-                        Outcome::Reported(status)
+                        Outcome::Reported {
+                            status,
+                            timing: ReportTiming {
+                                report_ms: now,
+                                retirement_ms: retired.at_ms,
+                                order: ArrivalOrder::RetirementFirst,
+                            },
+                        }
                     };
                     self.free(index);
                     Observation::Complete(Completion {
-                        ticket,
-                        outcome,
+                        receipt: Receipt { ticket, outcome },
                         owner: retired.owner,
                     })
                 } else {
-                    pending.report = Some(status);
+                    pending.report = Some(Observed { status, at_ms: now });
                     Observation::Stored
                 }
             }
@@ -578,7 +681,7 @@ impl<S: Storage> Pool<S> {
                 if let State::Live(pending) = &self.storage.slots()[index].0
                     && let Some(retired) = &pending.retired
                 {
-                    return Some((index, retired.deadline));
+                    return Some((index, retired.deadline()));
                 }
             }
             None
@@ -607,8 +710,10 @@ impl<S: Storage> Pool<S> {
         };
         self.waiting &= !(1_u128 << index);
         Some(Completion {
-            ticket,
-            outcome: Outcome::Timeout,
+            receipt: Receipt {
+                ticket,
+                outcome: Outcome::Timeout,
+            },
             owner: retired.owner,
         })
     }
@@ -653,8 +758,10 @@ impl<S: Storage> Pool<S> {
         };
         self.free(index);
         Ok(Some(Completion {
-            ticket,
-            outcome: Outcome::Canceled,
+            receipt: Receipt {
+                ticket,
+                outcome: Outcome::Canceled,
+            },
             owner: retired.owner,
         }))
     }

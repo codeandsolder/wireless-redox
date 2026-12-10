@@ -654,7 +654,7 @@ mod data_tx {
     fn native_status_publication_follows_real_doorbell_transaction() -> Result<(), String> {
         use wireless_mt7925::{
             mac_txs::Status,
-            status::{self, Observation, Outcome},
+            status::{self, ArrivalOrder, Observation, Outcome, ReportTiming},
         };
 
         let key = status::Station {
@@ -701,8 +701,18 @@ mod data_tx {
             return Err("missing terminal token".into());
         };
         let reported = check(tracker.retire(completion.owner, 20, 12))?.ok_or("missing status")?;
-        assert_eq!(reported.outcome, Outcome::Reported(report));
-        assert_eq!(reported.owner, 20);
+        assert_eq!(
+            *reported.receipt().outcome(),
+            Outcome::Reported {
+                status: report,
+                timing: ReportTiming {
+                    report_ms: 11,
+                    retirement_ms: 12,
+                    order: ArrivalOrder::StatusFirst
+                },
+            }
+        );
+        assert_eq!(*reported.owner(), 20);
         assert_eq!(check(queue.reap())?, Reap::Pending);
         let FirmwareProgress::Complete(completion) = check(queue.firmware_free(EPOCH, release(1)))?
         else {
@@ -714,8 +724,18 @@ mod data_tx {
         let Observation::Complete(completion) = tracker.report(EPOCH, report, 14) else {
             return Err("missing status".into());
         };
-        assert_eq!(completion.owner, 21);
-        assert_eq!(completion.outcome, Outcome::Reported(report));
+        assert_eq!(*completion.owner(), 21);
+        assert_eq!(
+            *completion.receipt().outcome(),
+            Outcome::Reported {
+                status: report,
+                timing: ReportTiming {
+                    report_ms: 14,
+                    retirement_ms: 13,
+                    order: ArrivalOrder::RetirementFirst
+                },
+            }
+        );
         assert_eq!(tracker.available(), 2);
         assert_eq!(queue.occupied(), 0);
         Ok(())

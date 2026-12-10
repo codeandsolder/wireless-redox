@@ -25,7 +25,8 @@ use wireless_mt7925::{
     management_tx::Receipt as ManagementReceipt,
     regulatory::{self, Client, Permit, Usage},
     station::Kind,
-    status::{self, Station},
+    status::Station,
+    tx_status_telemetry::AckPolicy,
     token, tx,
     tx_admission::{Grant, InterfaceRoute, Waveform},
     txfree,
@@ -572,20 +573,13 @@ impl Pending {
             Retirement::Physical {
                 token,
                 firmware,
-                status: Evidence::Tracked { ticket, outcome },
+                status: Evidence::Tracked(status),
             } if token.epoch() == packet.station.epoch
                 && token.id() == firmware.id
-                && ticket.station() == packet.station =>
+                && status.ticket().station() == packet.station =>
             {
-                match outcome {
-                    status::Outcome::Reported(report)
-                        if report.wlan == packet.station.wlan && report.pid == ticket.pid() =>
-                    {
-                        Ok(report.acknowledged() == Some(true))
-                    }
-                    status::Outcome::Timeout | status::Outcome::Canceled => Ok(false),
-                    _ => Err(EINVAL),
-                }
+                Ok(status.telemetry().and_then(|report| report.packet_ack(AckPolicy::Required))
+                    == Some(true))
             }
             Retirement::Physical { .. } => Err(EINVAL),
         }
@@ -633,17 +627,12 @@ impl Pending {
         let publication = publication.mac();
         let acked = match evidence {
             Retirement::Physical {
-                status:
-                    Evidence::Tracked {
-                        ticket,
-                        outcome: status::Outcome::Reported(report),
-                    },
+                status: Evidence::Tracked(status),
                 ..
-            } if ticket.station() == packet.station
-                && report.wlan == packet.station.wlan
-                && report.pid == ticket.pid() =>
+            } if status.ticket().station() == packet.station =>
             {
-                report.acknowledged() == Some(true)
+                status.telemetry().and_then(|report| report.packet_ack(AckPolicy::Required))
+                    == Some(true)
             }
             _ => false,
         };
