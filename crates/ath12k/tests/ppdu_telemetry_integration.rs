@@ -183,7 +183,10 @@ fn install_peer(
                 vdev: 0,
                 address,
                 peer: peer_id,
-                hardware: None,
+                hardware: Some(wireless_ath12k::htt::PeerHardware {
+                    ast_hash: 7,
+                    hardware_peer: 44,
+                }),
             },
         )
         .map_err(|e| format!("{e:?}"))?;
@@ -498,6 +501,86 @@ fn original_wbm_mld_id_matches_link_on_an_independent_transmitting_radio() -> Te
                 );
             }
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn hardware_peer_candidate_requires_original_link_and_current_association_revision() -> Test {
+    use wireless_ath12k::{
+        ppdu_telemetry::{
+            PeerTid, Report,
+            capture::WbmRecord,
+            local::{Error, LocalReport, SelectedLink, TqmPeer},
+        },
+        wmi_assoc::{Association, MAX_BYTES},
+    };
+    with_live_members(false, |peers, [(route, link), (other, other_link)]| {
+        let data = include_bytes!("fixtures/wbe-ppdu-ipq5332-mlo-data.bin");
+        let report = Report::parse(Profile::Wave7Wbe, data).map_err(|e| format!("{e:?}"))?;
+        let local = LocalReport::new(route, report)
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or("common")?;
+        let observation = local
+            .resolve(peers, PeerTid { peer: 5, tid: 0 })
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or("user")?;
+        let status = WbmRecord {
+            boottime_ns: 0,
+            chip: Chip::Qcn6432,
+            ring: 128,
+            status: include_bytes!("fixtures/wbe-wbm-ipq-status.bin")[4..].try_into()?,
+        }
+        .tqm()
+        .ok_or("TQM")?;
+        // Synthetic hardware-ID variant, distinct from the original MLD
+        // fixture and the software peer selector of this test registry.
+        let status = wireless_ath12k::wbm::TqmStatus {
+            ppdu: observation.common.ppdu,
+            peer: 44,
+            ..status
+        };
+        let candidate = observation
+            .compare_tqm(peers, other.radio.boot, link, status)
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or("hardware candidate")?;
+        assert_eq!(candidate.peer, TqmPeer::Hardware(44));
+        assert_eq!(candidate.selected, SelectedLink::Exact);
+        assert!(
+            observation
+                .compare_tqm(peers, other.radio.boot, other_link, status)
+                .map_err(|e| format!("{e:?}"))?
+                .is_none()
+        );
+        assert!(
+            observation
+                .compare_tqm(
+                    peers,
+                    other.radio.boot,
+                    link,
+                    wireless_ath12k::wbm::TqmStatus { peer: 5, ..status }
+                )
+                .map_err(|e| format!("{e:?}"))?
+                .is_none()
+        );
+        let ticket = peers
+            .prepare_associate(
+                link,
+                &Association {
+                    nss: 1,
+                    ..Association::default()
+                },
+                &mut [0; MAX_BYTES],
+            )
+            .map_err(|e| format!("{e:?}"))?
+            .ticket();
+        peers.cancel(ticket).map_err(|e| format!("{e:?}"))?;
+        // No firmware map changed, but the original inspected revision
+        // cannot be reused after a control operation reservation.
+        assert_eq!(
+            observation.compare_tqm(peers, other.radio.boot, link, status),
+            Err(Error::Identity)
+        );
         Ok(())
     })
 }

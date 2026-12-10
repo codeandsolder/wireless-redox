@@ -556,3 +556,15 @@ and original per-TX association revision storage remain separate
 work; live peer-map/0x28 capture across association and the same
 firmware epoch is the next qualification step. No accounting
 authorization based on raw ID equality.
+
+Independent mixed replay reproduced all 621 records, 50 unique
+same-ID TQM candidates (13 cross-radio), 300/300 projected rates,
+and no decoding failures. Focused decoder/integration/example
+tests: 25 passed (13+8+4), with strict Clippy. The additional
+regression requires an explicit hardware-peer mapping rather than
+a software peer ID, and invalidates a candidate after cancellation
+changes the association revision. AArch64 native objects and
+production adapter compile successfully: compare_tqm 400 bytes,
+LocalReport::resolve 592 bytes, Transport::inspect_wbe_ppdu_user
+1168 bytes, adapter controller inspection 464 bytes (stack-size
+metadata; all listed below 2048 bytes).
