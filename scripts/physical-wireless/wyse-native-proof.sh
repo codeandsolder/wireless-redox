@@ -10,22 +10,6 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 # Do not assume the native netdev has a legacy phy80211 symlink.
 driver=wireless_mt7925_native
 bdf=0000:02:00.0
-valid_iface() { [[ $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$ ]]; }
-
-iw_identity() {
-    awk -v iface="$1" '
-        $1=="Interface" { if ($2!=iface || NF!=2) exit 1; ni++ }
-        $1=="ifindex" { if ($2 !~ /^[1-9][0-9]*$/ || NF!=2) exit 1; i=$2; nx++ }
-        $1=="wiphy" { if ($2 !~ /^(0|[1-9][0-9]*)$/ || NF!=2) exit 1; p=$2; np++ }
-        $1=="addr" { if (NF!=2) exit 1; a=tolower($2); na++ }
-        $1=="wdev" { if ($2 !~ /^0x[0-9a-fA-F]+$/ || NF!=2) exit 1; w=tolower($2); nw++ }
-        $1=="type" { if ($2!="managed" || NF!=2) exit 1; nt++ }
-        END {
-            if (ni!=1 || nx!=1 || np!=1 || na!=1 || nw!=1 || nt!=1) exit 1;
-            print i, p, a, w
-        }'
-}
-
 note_digest() {
     local note=$1 reader=$2 result
     case "$reader" in
@@ -42,8 +26,8 @@ note_digest() {
 snapshot() {
     local sys=$1 boot=$2 running_release=$3 expected_release=$4 sta=$5
     local expected_note=$6 iw_info=$7 reader=$8
-    local pci module bound net phy candidate candidate_index parsed ifindex index mac wdev digest count=0 legacy
-    valid_iface "$sta" || die "Invalid station interface"
+    local pci module bound digest legacy interface
+    native_iface_valid "$sta" || die "Invalid station interface"
     [[ $boot =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
         die "Missing boot identity"
     [[ -n $expected_release && $running_release == "$expected_release" ]] ||
@@ -67,37 +51,17 @@ snapshot() {
         die "Live module build-ID note unavailable"
     [[ $digest == "$expected_note" ]] || die "Live module build-ID does not match candidate artifact"
 
-    parsed=$(iw_identity "$sta" <<<"$iw_info") || die "Ambiguous or invalid iw station identity"
-    read -r ifindex index mac wdev <<<"$parsed" || die "Missing iw station identity"
-    [[ $mac =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || die "Invalid station MAC"
-    net="$sys/class/net/$sta"
-    [[ -d $net && -L $net/device && $(realpath -e "$net/device") == "$pci" ]] ||
-        die "Station netdev not parented to physical PCI function"
-    [[ $(cat "$net/ifindex") == "$ifindex" && $(cat "$net/address") == "$mac" ]] ||
-        die "iw and sysfs station identity disagree"
-
-    phy=
-    for candidate in "$sys/class/ieee80211/"*; do
-        [[ -d $candidate ]] || continue
-        candidate_index=$(cat "$candidate/index") || die "Unreadable wiphy index"
-        [[ $candidate_index =~ ^(0|[1-9][0-9]*)$ ]] || die "Invalid wiphy index"
-        [[ $candidate_index == "$index" ]] || continue
-        phy=$candidate
-        count=$((count+1))
-    done
-    [[ $count == 1 && -L $phy/device && $(realpath -e "$phy/device") == "$pci" ]] ||
-        die "iw wiphy not uniquely parented to physical PCI function"
-    [[ $(cat "$phy/name") == "${phy##*/}" ]] || die "Invalid wiphy class identity"
+    interface=$(native_interface_snapshot "$sys" "$sta" managed "$iw_info" "$pci") ||
+        die "Station physical interface identity rejected"
     printf 'boot_id=%s\nkernel_release=%s\npci=%s\nmodule=%s\nmodule_note_sha256=%s\n' \
         "$boot" "$running_release" "$bdf" "$driver" "$digest"
-    printf 'station=%s\nifindex=%s\nwiphy_index=%s\nwiphy_name=%s\nwdev=%s\nmac=%s\n' \
-        "$sta" "$ifindex" "$index" "${phy##*/}" "$wdev" "$mac"
+    printf '%s\n' "$interface"
 }
 
 observe() {
     [[ $# == 3 ]] || die "Invalid observation arguments"
     local sta=$1 expected_release=$2 expected_note=$3 peer port local_ip local_port route info
-    valid_iface "$sta" || die "Invalid station interface"
+    native_iface_valid "$sta" || die "Invalid station interface"
     [[ $(cat /sys/class/net/eno1/carrier) == 1 ]] || die "Wired carrier unavailable"
     read -r peer port local_ip local_port <<<"${SSH_CONNECTION:-}"
     [[ -n $peer && -n $port && -n $local_ip && -n $local_port ]] || die "Missing SSH management endpoints"
@@ -127,48 +91,6 @@ artifact_identity() {
     sha256sum "$module" >"$out/module.sha256"
     printf '%s\n' "$release" >"$out/module-release"
     note_digest "$out/module-build-id.note" direct >"$out/module-note-sha256"
-}
-
-# Join the shared harness's actual before/after iw observations to the
-# native identity envelope. A same-name interface with a different
-# wdev, wiphy, ifindex or address must not count as this station.
-measurement_identity() {
-    local receipt=$1 mode=$2 sta=$3 snapshot_file=$4 repeats=$5
-    local expected actual rep direction phase file expected_status
-    expected=$(awk -F= '
-        $1=="ifindex" {i=$2; ni++}
-        $1=="wiphy_index" {p=$2; np++}
-        $1=="mac" {a=$2; na++}
-        $1=="wdev" {w=$2; nw++}
-        END {
-            if (ni!=1 || np!=1 || na!=1 || nw!=1) exit 1;
-            print i, p, a, w
-        }' "$snapshot_file") || die "Missing identity envelope"
-    local -a observations=()
-    case "$mode" in
-        check)
-            expected_status=checked
-            observations+=("$receipt/observation/sta-info")
-            ;;
-        run)
-            expected_status=measured
-            [[ $repeats =~ ^([1-9]|1[0-9]|20)$ ]] || die "Invalid measurement repeat count"
-            for ((rep=1;rep<=repeats;rep++)); do
-                for direction in upload download; do
-                    for phase in before after; do
-                        observations+=("$receipt/$rep-$direction/$phase/sta-info")
-                    done
-                done
-            done
-            ;;
-        *) die "Invalid measurement mode" ;;
-    esac
-    [[ $(cat "$receipt/status") == "$expected_status" ]] || die "Incomplete measurement receipt"
-    for file in "${observations[@]}"; do
-        [[ -s $file ]] || die "Missing measured station observation: $file"
-        actual=$(iw_identity "$sta" <"$file") || die "Invalid measured station identity: $file"
-        [[ $actual == "$expected" ]] || die "Measured station identity differs from native owner: $file"
-    done
 }
 
 self_test() {
@@ -267,9 +189,9 @@ self_test() {
     mkdir -p "$receipt/observation"
     printf 'checked\n' >"$receipt/status"
     printf '%s\n' "$info" >"$receipt/observation/sta-info"
-    measurement_identity "$receipt" check wlan0 "$tmp/positive" 0
+    native_measurement_identity "$receipt" check wlan0 managed "$tmp/positive" 0
     printf '%s\n' "${info/0x700000001/0x700000002}" >"$receipt/observation/sta-info"
-    if (measurement_identity "$receipt" check wlan0 "$tmp/positive" 0) >/dev/null 2>&1; then
+    if (native_measurement_identity "$receipt" check wlan0 managed "$tmp/positive" 0) >/dev/null 2>&1; then
         die "Accepted check for a replaced WDEV"
     fi
     printf 'measured\n' >"$receipt/status"
@@ -281,18 +203,18 @@ self_test() {
             done
         done
     done
-    measurement_identity "$receipt" run wlan0 "$tmp/positive" 2
+    native_measurement_identity "$receipt" run wlan0 managed "$tmp/positive" 2
     printf '%s\n' "${info/ifindex 23/ifindex 24}" >"$receipt/2-download/after/sta-info"
-    if (measurement_identity "$receipt" run wlan0 "$tmp/positive" 2) >/dev/null 2>&1; then
+    if (native_measurement_identity "$receipt" run wlan0 managed "$tmp/positive" 2) >/dev/null 2>&1; then
         die "Accepted a changed station in the final transfer"
     fi
     rm "$receipt/2-download/after/sta-info"
-    if (measurement_identity "$receipt" run wlan0 "$tmp/positive" 2) >/dev/null 2>&1; then
+    if (native_measurement_identity "$receipt" run wlan0 managed "$tmp/positive" 2) >/dev/null 2>&1; then
         die "Accepted missing after-observation"
     fi
     printf '%s\n' "$info" >"$receipt/2-download/after/sta-info"
     printf 'incomplete\n' >"$receipt/status"
-    if (measurement_identity "$receipt" run wlan0 "$tmp/positive" 2) >/dev/null 2>&1; then
+    if (native_measurement_identity "$receipt" run wlan0 managed "$tmp/positive" 2) >/dev/null 2>&1; then
         die "Accepted incomplete measurement"
     fi
 
@@ -310,6 +232,9 @@ if [[ ${1:-} == observe ]]; then
     observe "$@"
     exit
 fi
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=./native-proof-common.sh
+source "$here/native-proof-common.sh"
 if [[ ${1:-} == self-test ]]; then
     shift
     [[ $# -le 1 ]] || die "Usage: $0 self-test [MODULE]"
@@ -317,7 +242,6 @@ if [[ ${1:-} == self-test ]]; then
     exit
 fi
 
-here=$(cd -- "$(dirname -- "$0")" && pwd)
 # shellcheck source=./lib.sh
 source "$here/lib.sh"
 usage() {
@@ -331,7 +255,7 @@ shift 4
 sta=$2
 [[ -s $lease && -f $lease ]] || die "Exclusive Wave7 and Wyse lease receipt required"
 lease=$(realpath -e "$lease")
-valid_iface "$sta" || die "Invalid station interface"
+native_iface_valid "$sta" || die "Invalid station interface"
 mkdir -p "$root"
 root=$(realpath -e "$root")
 out=$(mktemp -d "$root/wyse-native-$mode-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")
@@ -339,13 +263,13 @@ printf 'Evidence: %s\n' "$out"
 printf 'incomplete\n' >"$out/status"
 cp "$lease" "$out/lease-receipt.txt"
 git -C "$here" rev-parse HEAD >"$out/harness-revision"
-sha256sum "$here/wyse-native-proof.sh" >"$out/proof-sha256"
+sha256sum "$here/wyse-native-proof.sh" "$here/native-proof-common.sh" >"$out/proof-sha256"
 artifact_identity "$module" "$out"
 expected_release=$(cat "$out/module-release")
 expected_note=$(cat "$out/module-note-sha256")
 capture() {
-    wyse observe "$sta" "$expected_release" "$expected_note" \
-        <"$here/wyse-native-proof.sh" >"$1"
+    cat "$here/native-proof-common.sh" "$here/wyse-native-proof.sh" |
+        wyse observe "$sta" "$expected_release" "$expected_note" >"$1"
 }
 capture "$out/before"
 # Preserve the post-observation even on a measurement failure; never report
@@ -356,13 +280,11 @@ rc=0
 capture "$out/after"
 cmp -s "$out/before" "$out/after" || die "Native station owner changed during measurement"
 ((rc==0)) || die "Shared measurement failed: $rc"
-shopt -s nullglob
-receipts=("$out/measurement/$mode-"*)
-[[ ${#receipts[@]} == 1 && -d ${receipts[0]} ]] || die "Missing or ambiguous measurement receipt"
-repeats=0
-[[ $mode != run ]] || repeats=${15}
-measurement_identity "${receipts[0]}" "$mode" "$sta" "$out/before" "$repeats"
 expected_status=checked
 [[ $mode != run ]] || expected_status=measured
+receipt=$(native_find_receipt "$out/measurement" "$mode" "$expected_status")
+repeats=0
+[[ $mode != run ]] || repeats=${15}
+native_measurement_identity "$receipt" "$mode" "$sta" managed "$out/before" "$repeats"
 printf '%s\n' "$expected_status" >"$out/status"
 printf 'Native MT7925 identity and %s proof passed: %s\n' "$expected_status" "$out"

@@ -21,6 +21,7 @@ usage:
   wave7-smoke.sh verify-restored CAMPAIGN WORKER LEASE STOCK_RECEIPT NEW_RECEIPT
   wave7-smoke.sh self-test [SCRATCH]
   wave7-smoke.sh note-test KBUILD_ELF KBUILD_MODULE SCRATCH
+  wave7-smoke.sh measurement-pins PINS_RECEIPT NATIVE_RECEIPT
 EOF
     exit 2
 }
@@ -245,6 +246,36 @@ read_pins() {
     printf '%s\n' "$evidence" | cmp -s - "$root/pins.sha256" || die 'artifact receipt seal mismatch'
 }
 
+# Consume the sealed artifact and completed native boot receipt, rather
+# than allowing traffic tests to assert arbitrary note digests or boot IDs.
+measurement_pins() (
+    local pins=$1 native=$2 status id count file="$2/native.txt"
+    [[ $(cat "$pins/status") == prepared ]] || die 'unprepared artifact identity'
+    read_pins "$pins"
+    cmp -s "$pins/pins.txt" "$native/pins.txt" || die 'native receipt used different artifact pins'
+    status=$(cat "$native/status")
+    case "$status" in
+        native-verified) count=1 ;;
+        native-cycle-verified)
+            count=2
+            [[ $(grep -Fxc NATIVE_PAIRED_RETIREMENT_PASS "$file") == 1 &&
+               $(grep -Fxc NATIVE_GROUP_OFFLINE_PASS "$file") == 1 &&
+               $(grep -Fxc NATIVE_GROUP_REBIND_PASS "$file") == 1 ]] || die 'incomplete native cycle'
+            ;;
+        *) die 'completed native boot verification required' ;;
+    esac
+    id=$(field "$file" boot_id)
+    boot_value "$id" || die 'invalid native boot ID'
+    [[ $(field "$file" kernel_note_sha256) == "$knote" &&
+       $(field "$file" payload_sha256) == "$payload" &&
+       $(grep -Fxc NATIVE_INITIAL_RUNNING_PASS "$file") == 1 ]] ||
+        die 'native receipt does not attest original artifact'
+    awk -F= -v note="$mnote" -v count="$count" '
+        $1=="loaded_module_note_sha256" {n++; if (NF!=2 || $2!=note) bad=1}
+        END {exit (n!=count || bad)}' "$file" || die 'native receipt does not attest loaded module'
+    printf '%s\n' "$id $mode $release $band $knote $mnote $payload $ksize $khash $rsize $rhash"
+)
+
 lease_remote() {
     local campaign=$1 worker=$2 lease=$3 action=$4
     shift 4
@@ -334,6 +365,91 @@ native_observation() {
     printf 'WAVE7 NATIVE SMOKE %s PASS: %s\n' "$action" "$receipt"
 }
 
+measurement_pin_self_test() (
+    local work=$1 pins="$1/pins-fixture" native="$1/native-fixture" note_hash module_hash payload_hash
+    local kernel_hash root_hash image_hash id expected
+    mkdir "$pins" "$native"
+    printf 'fixture kernel note\n' >"$pins/kernel.note"
+    printf 'fixture module note\n' >"$pins/module.note"
+    printf 'fixture payload manifest\n' >"$pins/payload.sha256"
+    printf 'Build ID: %040d\n' 1 >"$pins/kernel-notes.txt"
+    printf 'Build ID: %040d\n' 2 >"$pins/module-notes.txt"
+    printf 'fixture inputs\n' >"$pins/inputs.sha256"
+    printf 'fixture attestation\n' >"$pins/nand-attestation.log"
+    printf 'fixture root policy\n' >"$pins/root-policy.log"
+    note_hash=$(digest "$pins/kernel.note")
+    module_hash=$(digest "$pins/module.note")
+    payload_hash=$(digest "$pins/payload.sha256")
+    kernel_hash=$(printf 'fixture kernel' | stream_digest)
+    root_hash=$(printf 'fixture root' | stream_digest)
+    image_hash=$(printf 'fixture image' | stream_digest)
+    id=8b9bfe5f-9f06-4b54-b66c-9b410d5986c1
+    cat >"$pins/pins.txt" <<EOF
+mode=nand
+release=6.18.64
+band=6g
+kernel_note_sha256=$note_hash
+module_note_sha256=$module_hash
+payload_sha256=$payload_hash
+nand_kernel_size=4096
+nand_kernel_sha256=$kernel_hash
+nand_root_size=8192
+nand_root_sha256=$root_hash
+nand_image_sha256=$image_hash
+boot_image_sha256=$image_hash
+openwrt_revision=1111111111111111111111111111111111111111
+wireless_revision=2222222222222222222222222222222222222222
+EOF
+    pin_evidence "$pins" nand >"$pins/pins.sha256"
+    printf 'prepared\n' >"$pins/status"
+    cp "$pins/pins.txt" "$native/pins.txt"
+    printf 'native-verified\n' >"$native/status"
+    cat >"$native/native.txt" <<EOF
+boot_id=$id
+kernel_note_sha256=$note_hash
+payload_sha256=$payload_hash
+loaded_module_note_sha256=$module_hash
+NATIVE_INITIAL_RUNNING_PASS
+EOF
+    cp "$native/native.txt" "$work/native-positive"
+    expected="$id nand 6.18.64 6g $note_hash $module_hash $payload_hash 4096 $kernel_hash 8192 $root_hash"
+    [[ $(measurement_pins "$pins" "$native") == "$expected" ]] || die 'valid measurement pins rejected'
+    reject_pins() {
+        if (measurement_pins "$pins" "$native") >"$work/rejected-pins" 2>&1; then
+            die "accepted invalid measurement pins: $1"
+        fi
+    }
+    printf 'incomplete\n' >"$native/status"
+    reject_pins 'incomplete native receipt'
+    printf 'native-verified\n' >"$native/status"
+    sed -i "s/loaded_module_note_sha256=.*/loaded_module_note_sha256=$note_hash/" "$native/native.txt"
+    reject_pins 'wrong loaded module'
+    cp "$work/native-positive" "$native/native.txt"
+    printf 'boot_id=%s\n' "$id" >>"$native/native.txt"
+    reject_pins 'duplicate boot ID'
+    cp "$work/native-positive" "$native/native.txt"
+    sed -i "s/kernel_note_sha256=.*/kernel_note_sha256=$module_hash/" "$native/native.txt"
+    reject_pins 'wrong kernel note'
+    cp "$work/native-positive" "$native/native.txt"
+    sed -i "s/payload_sha256=.*/payload_sha256=$module_hash/" "$native/native.txt"
+    reject_pins 'wrong payload'
+    cp "$work/native-positive" "$native/native.txt"
+    sed -i 's/band=6g/band=5g/' "$native/pins.txt"
+    reject_pins 'different pinned artifacts'
+    cp "$pins/pins.txt" "$native/pins.txt"
+    printf 'tampered\n' >>"$pins/module.note"
+    reject_pins 'changed module note file'
+    printf 'fixture module note\n' >"$pins/module.note"
+    printf 'native-cycle-verified\n' >"$native/status"
+    reject_pins 'cycle without paired retirement'
+    printf 'NATIVE_PAIRED_RETIREMENT_PASS\nNATIVE_GROUP_OFFLINE_PASS\nNATIVE_GROUP_REBIND_PASS\n' >>"$native/native.txt"
+    reject_pins 'cycle without second loaded module identity'
+    printf 'loaded_module_note_sha256=%s\n' "$module_hash" >>"$native/native.txt"
+    [[ $(measurement_pins "$pins" "$native") == "$expected" ]] || die 'completed cycle rejected'
+    printf 'loaded_module_note_sha256=%s\n' "$module_hash" >>"$native/native.txt"
+    reject_pins 'ambiguous loaded module identity'
+)
+
 self_test() (
     local scratch=$1 work root path
     work=$(mktemp -d "$scratch/wave7-smoke-test.XXXXXXXX")
@@ -401,6 +517,7 @@ self_test() (
     printf 'bad!' | dd of="$work/squashfs" bs=1 conv=notrunc status=none
     if bash "$remote" squashfs-bytes "$work/squashfs" >/dev/null; then die 'wrong root magic accepted'; fi
 
+    measurement_pin_self_test "$work"
     printf 'WAVE7 SMOKE HARNESS SELF-TEST PASS\n'
 )
 
@@ -452,6 +569,10 @@ case "${1:-}" in
         action=verify
         [[ $1 == cycle ]] && action=cycle
         native_observation "$action" "$2" "$3" "$4" "$5" "$6"
+        ;;
+    measurement-pins)
+        [[ $# == 3 ]] || usage
+        measurement_pins "$2" "$3"
         ;;
     self-test)
         [[ $# -le 2 ]] || usage
