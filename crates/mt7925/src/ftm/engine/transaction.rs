@@ -60,13 +60,23 @@ pub trait EngineIo {
     /// Report the verified selector semantics for this owned engine.
     fn selector_readback(&self) -> SelectorReadback;
 
-    /// Return the known resident coefficient image after preparation.
+    /// Consume the previously certified coefficient image before preparation.
     ///
-    /// The backend must own the physical RAM and establish retention across
-    /// all relevant enable, reset, preparation and power transitions. A
-    /// successful previous upload alone is not proof of residency. Return
-    /// None when residency is not established, including after revocation.
-    fn resident_coefficients(&self, banks: Banks) -> Option<CoefficientImage>;
+    /// Invalidate the stored certificate even when returning an image:
+    /// interrupted preparation, partial upload, cancellation, or destruction
+    /// of a pending transaction must not leave an old image reusable.
+    /// Return an image only if the backend independently establishes
+    /// retention across the forthcoming preparation and current ownership,
+    /// RF, reset and power epochs. Otherwise return None.
+    fn take_resident_coefficients(&mut self, banks: Banks) -> Option<CoefficientImage>;
+
+    /// A complete transaction and verified cleanup left this exact image
+    /// programmed in the engine. A backend may retain a certificate only
+    /// while independently guaranteeing physical RAM retention. The report
+    /// owner still has to acknowledge the latch; invalidation on later
+    /// ownership, reset, configuration or power changes is the backend's
+    /// responsibility. No certificate is returned on abort or failure.
+    fn retain_coefficients(&mut self, banks: Banks, image: CoefficientImage);
 
     /// Read one device physical register.
     ///
@@ -470,16 +480,16 @@ impl EngineTransaction {
         let control = tx.banks.stage_control();
         match self.phase {
             Phase::Prepare => {
+                let resident = tx.io.take_resident_coefficients(tx.banks);
                 tx.preflight()?;
                 // Even a failed first write may have reached hardware.
                 self.modified = true;
                 tx.prepare(self.preparation)?;
-                self.phase =
-                    if tx.io.resident_coefficients(tx.banks) == Some(self.coefficients.image()) {
-                        Phase::Pass
-                    } else {
-                        Phase::Coefficient
-                    };
+                self.phase = if resident == Some(self.coefficients.image()) {
+                    Phase::Pass
+                } else {
+                    Phase::Coefficient
+                };
             }
             Phase::Coefficient => {
                 if let Some(coefficient) = self.coefficients.next() {
@@ -664,6 +674,8 @@ impl EngineTransaction {
                     self.history.residual = None;
                     return Err(EngineFailure::Cleanup(error));
                 }
+                tx.io
+                    .retain_coefficients(tx.banks, self.coefficients.image());
                 return Ok(EngineProgress::Complete(EngineMeasurement {
                     estimate,
                     passes: self.pass,
