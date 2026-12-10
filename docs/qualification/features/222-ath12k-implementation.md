@@ -5,8 +5,8 @@
 One direct-buffer owner per radio boot and module uses the existing SRNG
 source cursor and eight-byte descriptor backend. Remote tail consumption
 only returns ring descriptor space. A release must match the captured boot
-identity, firmware radio, module, exact original 40-bit address, 20-bit
-cookie and return-manager field. Validate the complete batch before any
+identity, firmware radio, module, exact original admitted DMA address,
+context and return-manager field. Validate the complete batch before any
 mapping leaves the inventory. Duplicate and stale releases are errors,
 not second completions. Caller retains failed submissions; stage writes
 do not publish on failure. Reject DMA extents overlapping a live mapping,
@@ -16,17 +16,21 @@ is required before recovering a still-owned mapping and the ring backend.
 The adapter performs DMA synchronization before sample access. No automatic
 free of live DMA mappings or coherent rings on owner drop.
 
-The observed baseline cookie format has an 18-bit buffer context plus
-two software PDEV bits (distinct from the firmware PDEV ID). Each slot
-uses its index modulo owner inventory size and a nonrepeating generation.
-This prevents late duplicates from aliasing a new posting at the same
-DMA address. At 2^18 postings per namespace the owner stops reusing
-context, rather than wrapping. Continuous capture needs a separately
-qualified ring-local producer/event-drain fence before context recycling;
-until that exists, physical boot recovery is the only supported reset.
-The active cookie prefix and exact address representation need actual
-target validation. In particular, do not infer that the host's address
-space supports all 40 bits solely from descriptor width.
+The Wave7 OEM post/release routines supersede the earlier upstream
+18-bit-context/two-PDEV-prefix assumption: the original host posts bits
+12..30 of the upper word and extracts exactly 19 bits. No PDEV prefix
+is added. The host's demonstrated DMA aperture is 32 bits; constrain
+ring, pointer and buffer extents to it. This is not a hardware maximum
+claim. All four firmware images clear upper-word bit 5 during the
+descriptor return path, so treating the raw 40-bit address field as an
+unqualified address aperture is incorrect. Retain all raw descriptor
+bits when decoding, but reject unposted or mismatched fields at ownership
+admission. Each slot uses a nonrepeating context in the 19-bit namespace.
+At 2^19 posts per namespace, fail closed instead of wrapping.
+Live generation echo and a ring-local producer/event-drain fence require
+separate physical qualification. Until then only a physical boot fence
+can permit reuse. Exact physical retirement clears the original slot
+storage for a new boot. See [Wave7 target recovery](222-ath12k-live.md).
 
 ## Qualified wire records
 
@@ -35,7 +39,8 @@ under /home/jan/projects/acer-wave7-firmware/Acer_Predator_T7c/rootfs-067/
 lib/modules/5.4.213/, plus original four firmware disassemblies under
 /home/jan/firmware/wave7/research/20261202-full-firmware-ghidra/metadata.
 Pinned backports hal.h, dp.h, dbring.c and wmi.h supply the baseline
-descriptor fields and cookie layout. No legacy executable comparison.
+raw descriptor fields; the original OEM host and firmware take precedence
+for Wave7 ownership admission. No legacy executable comparison.
 
 - Ring config command 0x4034, fixed TLV 0x02c00030, host 30ad8..30c80.
   Capability record 0x2bf/20 bytes, PDEV/module/minimum elements/size/
@@ -82,7 +87,7 @@ mapping, sentinel correction, capture extent and out-of-order correlation.
 These are independent hand-built fixtures, not a copied implementation.
 
 Parent #222 retains physical ring provisioning, real service-ready
-advertisements, exact CV/CQI tags and spectral FFT sample framing,
+advertisements, exact CV/CQI tags and physical spectral sample validation,
 qualified long-running cookie reuse, live firmware event capture,
 RF/channel legality, clock correlation and phase calibration. Unknown
 spectral/CFR controls remain explicitly raw. This candidate does not
