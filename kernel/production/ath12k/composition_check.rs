@@ -226,8 +226,8 @@ static RECOVERY_PAIR_PREPARE: fn(
     [hif_start::Owner<Protocol>; 2],
     &super::wlfw_group::Group,
     Arc<dyn super::wlfw_group::Kick>,
-    core::num::NonZeroU32,
-    core::num::NonZeroU32,
+    core::num::NonZeroU64,
+    core::num::NonZeroU64,
 ) -> core::result::Result<
     Option<KBox<RecoveryPair>>,
     umac_pair::Failure,
@@ -237,7 +237,6 @@ static RECOVERY_PAIR_PREPARE: fn(
 static RECOVERY_PAIR_ACTIVATE: unsafe fn(
     &mut RecoveryPair,
     [&super::remoteproc::UserPd; 2],
-    u64,
 ) -> core::result::Result<(), umac_pair::Failure> = RecoveryPair::activate;
 
 #[used]
@@ -245,7 +244,6 @@ static RECOVERY_PAIR_ADVANCE: fn(
     &mut RecoveryPair,
     [&super::remoteproc::UserPd; 2],
     &mut dyn umac_pair::HostStages<Protocol>,
-    u64,
 ) -> core::result::Result<umac_pair::Progress, umac_pair::Failure> = RecoveryPair::advance;
 
 #[used]

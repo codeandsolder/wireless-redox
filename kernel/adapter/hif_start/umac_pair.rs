@@ -8,13 +8,17 @@ use crate::{
     remoteproc::UserPd,
     wlfw_group::{Group, Kick},
 };
-use core::num::NonZeroU32;
-use kernel::{prelude::*, sync::Arc};
+use core::num::NonZeroU64;
+use kernel::{
+    prelude::*,
+    sync::Arc,
+    time::{ClockSource, Monotonic},
+};
 use wireless_ath12k::{
     ce_hw::Chip,
     htt::umac_recovery::{
-        Acknowledgement, Observation, Pair, PairFailure, PairOps, PairProgress, Setup,
-        StagePermit, Start,
+        Acknowledgement, Observation, Pair, PairFailure, PairOps, PairProgress, Setup, StagePermit,
+        Start,
     },
 };
 
@@ -35,8 +39,12 @@ pub(crate) enum Failure {
     Operation(OperationError),
     Protocol(PairFailure<OperationError>),
     SetupTimeout(u64),
-    ClockRegression,
+    Clock,
     State,
+}
+
+fn now_ns() -> Result<u64> {
+    u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)
 }
 
 impl From<Error> for Failure {
@@ -63,7 +71,7 @@ impl<P: htc::Protocol> Members<'_, P> {
     }
 
     /// Original HIF and peer, selected only by the issued stage permit.
-    pub(crate) fn stage(&self, permit: StagePermit) -> Result<[&Hif<P>; 2]> {
+    pub(crate) fn stage(&self, permit: &StagePermit) -> Result<[&Hif<P>; 2]> {
         let index = self.index(permit.setup())?;
         if self.index(permit.peer())? != 1 - index {
             return Err(EINVAL);
@@ -97,7 +105,7 @@ impl<P: htc::Protocol> Members<'_, P> {
 /// is separate. The callback runs under the upper group runtime gate:
 /// no group runtime reentry or wait for a worker requiring that gate.
 pub(crate) unsafe trait HostStages<P: htc::Protocol> {
-    fn advance(&mut self, permit: StagePermit, members: &Members<'_, P>) -> Result<bool>;
+    fn advance(&mut self, permit: &StagePermit, members: &Members<'_, P>) -> Result<bool>;
 }
 
 struct Ops<'a, P: htc::Protocol> {
@@ -107,6 +115,10 @@ struct Ops<'a, P: htc::Protocol> {
 
 impl<P: htc::Protocol> PairOps for Ops<'_, P> {
     type Error = OperationError;
+
+    fn now_ns(&mut self) -> core::result::Result<u64, OperationError> {
+        Ok(now_ns()?)
+    }
 
     fn observe(
         &mut self,
@@ -145,7 +157,7 @@ impl<P: htc::Protocol> PairOps for Ops<'_, P> {
             .map_err(OperationError::Hif)
     }
 
-    fn host_stage(&mut self, permit: StagePermit) -> core::result::Result<bool, OperationError> {
+    fn host_stage(&mut self, permit: &StagePermit) -> core::result::Result<bool, OperationError> {
         self.members.stage(permit)?;
         // Host joins may sleep. Do not retain either powered or HIF
         // mutex across them; physical substeps borrow powered() explicitly.
@@ -163,7 +175,7 @@ impl<P: htc::Protocol> PairOps for Ops<'_, P> {
 enum Phase {
     Private,
     Publishing {
-        deadline_ms: u64,
+        deadline_ns: u64,
         setups: [Option<Setup>; 2],
     },
     Live(Pair),
@@ -175,7 +187,7 @@ enum Phase {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Progress {
     pub(crate) event: Event,
-    pub(crate) next_ms: Option<u64>,
+    pub(crate) next_ns: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -191,9 +203,9 @@ pub(crate) struct Owner<P: htc::Protocol> {
     hifs: [Hif<P>; 2],
     group: Group,
     phase: Phase,
-    budget_ms: NonZeroU32,
-    resample_ms: NonZeroU32,
-    last_ms: Option<u64>,
+    budget_ns: NonZeroU64,
+    resample_ns: NonZeroU64,
+    last_ns: Option<u64>,
 }
 
 impl<P: htc::Protocol> Owner<P> {
@@ -205,8 +217,8 @@ impl<P: htc::Protocol> Owner<P> {
         hifs: [Hif<P>; 2],
         group: &Group,
         wake: Arc<dyn Kick>,
-        budget_ms: NonZeroU32,
-        resample_ms: NonZeroU32,
+        budget_ns: NonZeroU64,
+        resample_ns: NonZeroU64,
     ) -> core::result::Result<Option<KBox<Self>>, Failure> {
         if hifs[0].boot() == hifs[1].boot()
             || hifs[0].0.resources.chip() != Chip::Ipq5332
@@ -247,9 +259,9 @@ impl<P: htc::Protocol> Owner<P> {
             hifs,
             group: group.clone(),
             phase: Phase::Private,
-            budget_ms,
-            resample_ms,
-            last_ms: None,
+            budget_ns,
+            resample_ns,
+            last_ns: None,
         })))
     }
 
@@ -289,12 +301,15 @@ impl<P: htc::Protocol> Owner<P> {
     pub(crate) unsafe fn activate(
         &mut self,
         firmware: [&UserPd; 2],
-        now_ms: u64,
     ) -> core::result::Result<(), Failure> {
         if !matches!(self.phase, Phase::Private) {
             return Err(Failure::State);
         }
         self.check_firmware(firmware)?;
+        let now = now_ns()?;
+        let deadline_ns = now
+            .checked_add(self.budget_ns.get())
+            .ok_or(Failure::Clock)?;
         self.phase = Phase::Faulted;
         let group = self.group.clone();
         group.runtime(self.hifs[0].boot(), || {
@@ -307,9 +322,9 @@ impl<P: htc::Protocol> Owner<P> {
                 }
             })
         })??;
-        self.last_ms = Some(now_ms);
+        self.last_ns = Some(now);
         self.phase = Phase::Publishing {
-            deadline_ms: now_ms.saturating_add(u64::from(self.budget_ms.get())),
+            deadline_ns,
             setups: [None; 2],
         };
         Ok(())
@@ -328,17 +343,17 @@ impl<P: htc::Protocol> Owner<P> {
         &mut self,
         firmware: [&UserPd; 2],
         host: &mut dyn HostStages<P>,
-        now_ms: u64,
     ) -> core::result::Result<Progress, Failure> {
         let group = self.group.clone();
         let result = group
             .runtime(self.hifs[0].boot(), || {
-                if self.last_ms.is_some_and(|last| now_ms < last) {
-                    return Err(Failure::ClockRegression);
+                let now = now_ns()?;
+                if self.last_ns.is_some_and(|last| now < last) {
+                    return Err(Failure::Clock);
                 }
                 self.check_firmware(firmware)?;
-                self.last_ms = Some(now_ms);
-                self.step(firmware, host, now_ms)
+                self.last_ns = Some(now);
+                self.step(firmware, host)
             })
             .map_err(Failure::from)
             .and_then(core::convert::identity);
@@ -352,33 +367,39 @@ impl<P: htc::Protocol> Owner<P> {
         &mut self,
         firmware: [&UserPd; 2],
         host: &mut dyn HostStages<P>,
-        now_ms: u64,
     ) -> core::result::Result<Progress, Failure> {
         match &mut self.phase {
             Phase::Publishing {
-                deadline_ms,
+                deadline_ns,
                 setups,
             } => {
-                if now_ms >= *deadline_ms {
-                    return Err(Failure::SetupTimeout(*deadline_ms));
+                if now_ns()? >= *deadline_ns {
+                    return Err(Failure::SetupTimeout(*deadline_ns));
                 }
                 for (hif, setup) in self.hifs.iter().zip(setups.iter_mut()) {
                     if setup.is_none() {
+                        if now_ns()? >= *deadline_ns {
+                            return Err(Failure::SetupTimeout(*deadline_ns));
+                        }
                         *setup = firmware[0]
                             .with_powered_group(firmware[1], || Ok(hif.publish_recovery_setup()))?
                             .map_err(|error| Failure::Operation(OperationError::Hif(error)))?;
                     }
                 }
+                let now = now_ns()?;
+                if now >= *deadline_ns {
+                    return Err(Failure::SetupTimeout(*deadline_ns));
+                }
                 let [Some(a), Some(b)] = *setups else {
                     return Ok(Progress {
                         event: Event::SetupPending,
-                        next_ms: Some(*deadline_ms),
+                        next_ns: Some(*deadline_ns),
                     });
                 };
-                self.phase = Phase::Live(Pair::new(a, b, self.budget_ms).map_err(|_| EINVAL)?);
+                self.phase = Phase::Live(Pair::new(a, b, self.budget_ns).map_err(|_| EINVAL)?);
                 Ok(Progress {
                     event: Event::PairReady,
-                    next_ms: Some(now_ms),
+                    next_ns: Some(now),
                 })
             }
             Phase::Live(pair) => {
@@ -389,12 +410,13 @@ impl<P: htc::Protocol> Owner<P> {
                     },
                     host,
                 };
-                let event = pair.advance(&mut ops, now_ms).map_err(Failure::Protocol)?;
-                let deadline = pair.deadline().map(|deadline| deadline.at_ms);
-                let next_ms = if event == PairProgress::Pending {
+                let event = pair.advance(&mut ops).map_err(Failure::Protocol)?;
+                let deadline = pair.deadline_ns();
+                let now = now_ns()?;
+                let next_ns = if event == PairProgress::Pending {
                     if pair.needs_observation_retry() {
                         deadline.map(|deadline| {
-                            deadline.min(now_ms.saturating_add(u64::from(self.resample_ms.get())))
+                            deadline.min(now.saturating_add(self.resample_ns.get()))
                         })
                     } else {
                         deadline
@@ -402,11 +424,11 @@ impl<P: htc::Protocol> Owner<P> {
                 } else {
                     // Advance after transitions without relying on a
                     // fresh interrupt that may already have arrived.
-                    Some(now_ms)
+                    Some(now)
                 };
                 Ok(Progress {
                     event: Event::Recovery(event),
-                    next_ms,
+                    next_ns,
                 })
             }
             Phase::Private | Phase::Faulted => Err(Failure::State),
