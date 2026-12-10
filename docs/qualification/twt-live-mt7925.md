@@ -529,3 +529,34 @@ that the unified command is not synchronous scheduler completion.
 No software poll of a copied row or mere queue count qualifies
 as an actual completion/fence. The ROM and thunk exports and
 script are included in the analysis evidence digest.
+
+## Physical scheduler table observation — 2026-12-10 21:40 Warsaw
+
+Native read-only probe on Wyse under exclusive lease q4kCmkQG,
+source 2d8fcd25 combined with #360 984d5c2a, tree
+c5f81dac720877c947f3dfe1bd8f354221727e4e, module SHA256
+06d3a5c3c914f8e6f6fbf24507a1646bf8b7845ac65252bb345f97a80300be63.
+Actual native receive-only firmware/regulatory boot passed.
+Both live image/dispatch guards and original BSS binding passed
+for every one of eight rows. WCID 19, BSS 0, boot generation 1.
+Sixteen 80-byte reads: each pair byte-identical, valid zero,
+row identities 0..7 at +0x2b; complete first/second 640-byte
+table exactly equals the archived decrypted DLM capture,
+SHA256 02f5ca3eb88f7138ba4475769f277109c5d8cb95525821bcecd219a0462e68e3.
+This physically confirms the disconnected scheduler table geometry
+and read mechanism, not active-row semantics or on-air negotiation.
+The harness reached FIRST_BIND_PASS; its later generic interface
+operation remains EOPNOTSUPP on this baseline. Native retirement
+MCU 1, other RX/rejected/terminal 0, faulted false. Both stock and
+firmware verification passes recorded, original stock kernel
+7.4.0-rc1-2-cachyos-rc restored, wired route through eno1, lease
+released, no installation record or agreement command issued.
+First harness invocation was denied because the saved script is not
+executable; corrected by explicit bash, no device action on that
+first attempt. Full physical log SHA256
+e404cd62e7e191e60b3447a3f85390cd7326ba213ffae3fe30edce602cf5f91d.
+Receipts table-physical.log, table-physical/live-scheduler-table.bin,
+row-validation.txt, native/hosted build receipts in
+qualification-20261205-genl/twt-342-20261210/publication-20261210-2050.
+Removed disposable source/module trees (~106 MiB) and copied Ghidra
+project; retained exact raw and disassembly evidence.
