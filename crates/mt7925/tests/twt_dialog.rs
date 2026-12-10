@@ -3244,7 +3244,7 @@ mod owner_integration {
                 ..EPOCH
             },
         ] {
-            let mut owner = checked(DeviceOwner::new(
+            let mut owner: Agreements = checked(DeviceOwner::new(
                 boot,
                 nz(101),
                 HOST,
