@@ -91,4 +91,18 @@ fi
 rg -q 'installed package has no build archive' "$work/rejected"
 ln -s "${packages[3]}" "$archive"
 check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/keys" "$work"
-echo 'WAVE7 REAL APK PACKAGE INVENTORY AND IDENTITY PASS'
+# The actual target loader must resolve every dynamic executable using
+# only the installed target runtime, not a same-name host library.
+closure="$(dirname "$(realpath "$0")")/../wave7-userspace-closure.py"
+uv run --offline --no-project python -B "$closure" "$work/root" "$work/elf-closure.json"
+library="$work/root/usr/lib/libnl-tiny.so.1"
+test -f "$library" && test ! -L "$library"
+mv "$library" "$work/saved-library"
+if uv run --offline --no-project python -B "$closure" "$work/root" "$work/elf-missing.json" > "$work/rejected" 2>&1; then
+    echo 'Missing actual target library accepted' >&2
+    exit 1
+fi
+jq -e '.failures | any(.file == "usr/sbin/iw")' "$work/elf-missing.json" >/dev/null
+mv "$work/saved-library" "$library"
+uv run --offline --no-project python -B "$closure" "$work/root" "$work/elf-closure.json"
+echo 'WAVE7 REAL APK PACKAGE INVENTORY, IDENTITY AND ELF CLOSURE PASS'
