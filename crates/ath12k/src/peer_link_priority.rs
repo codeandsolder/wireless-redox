@@ -158,6 +158,7 @@ pub struct Encoded {
     revision: Revision,
     bytes: usize,
     control: Control,
+    direction: Direction,
     mld: Mld,
     links: [Option<LinkStamp>; MAX_LINKS],
 }
@@ -481,6 +482,7 @@ pub fn encode(
         revision,
         bytes,
         control: request.control,
+        direction: request.direction,
         mld: topology.mld,
         links: topology.links,
     })
@@ -493,11 +495,16 @@ pub fn encode(
 pub struct VifEvidence {
     link: LinkId,
     config: TxConfig,
+    primary_mhz: u32,
 }
 
 impl VifEvidence {
-    pub(crate) const fn new(link: LinkId, config: TxConfig) -> Self {
-        Self { link, config }
+    pub(crate) const fn new(link: LinkId, config: TxConfig, primary_mhz: u32) -> Self {
+        Self {
+            link,
+            config,
+            primary_mhz,
+        }
     }
 
     pub(crate) const fn revision(self) -> u64 {
@@ -534,7 +541,13 @@ impl Encoded {
             let (shared, state, deadline) = association.view(id).ok_or(Error::Identity)?;
             let route = registry.live_link(stamp.link)?;
             let mut candidates = vifs.iter().flatten().filter(|vif| vif.link == stamp.link);
-            let config = candidates.next().ok_or(Error::Identity)?.config;
+            let evidence = candidates.next().ok_or(Error::Identity)?;
+            let config = evidence.config;
+            let (direction, bssid) = match config.kind() {
+                Kind::Ap => (Direction::Downlink, shared.local.bytes()),
+                Kind::Station => (Direction::Uplink, shared.peer.bytes()),
+                _ => return Err(Error::Identity),
+            };
             if candidates.next().is_some()
                 || state != LinkState::Live
                 || deadline.is_some()
@@ -543,12 +556,9 @@ impl Encoded {
                 || config.mld() != Some(self.mld.local.bytes())
                 || config.address() != shared.local.bytes()
                 || route.spec.address != shared.peer.bytes()
-                || config.bssid()
-                    != match config.kind() {
-                        Kind::Ap => shared.local.bytes(),
-                        Kind::Station => shared.peer.bytes(),
-                        _ => return Err(Error::Identity),
-                    }
+                || config.bssid() != bssid
+                || self.direction != direction
+                || shared.channel.frequency_khz() != evidence.primary_mhz.checked_mul(1000)
             {
                 return Err(Error::Identity);
             }

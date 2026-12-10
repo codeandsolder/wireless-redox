@@ -34,6 +34,9 @@ impl Transport {
             return Err(Error::PeerLinkPriority(priority::Error::Identity));
         }
         let caps = self.phy_capabilities().ok_or(Error::RadioNotReady)?;
+        if caps.radio.hw_link() != u16::from(route.spec.hardware_link) {
+            return Err(Error::PeerLinkPriority(priority::Error::Identity));
+        }
         if !caps.services.contains(priority::MAPPING_SERVICE)
             || self.monitor_pending.is_some()
             || matches!(self.monitor_mode(), Some(dp_lmac::MonitorMode::Capture(_)))
@@ -46,7 +49,16 @@ impl Transport {
         {
             return Err(crate::wmi_key::Error::Busy.into());
         }
-        Ok(VifEvidence::new(link, self.tx_config(route.spec.vif)?))
+        let primary_mhz = self
+            .vdev_started(route.spec.vif)?
+            .ok_or(Error::PeerLinkPriority(priority::Error::Identity))?
+            .channel
+            .primary_mhz;
+        Ok(VifEvidence::new(
+            link,
+            self.tx_config(route.spec.vif)?,
+            primary_mhz,
+        ))
     }
 
     fn check_priority_local(

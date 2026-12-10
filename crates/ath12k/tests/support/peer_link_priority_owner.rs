@@ -127,6 +127,7 @@ fn peer(
     peers: &mut Registry<'_>,
     endpoint: Endpoint,
     target: VifTarget,
+    hardware_link: u8,
 ) -> Test<peer::Resolved> {
     let station = check(peers.create_station(REMOTE_MLD, peer::Mode::HostMld(17)))?;
     let link = check(peers.create_link(
@@ -134,7 +135,7 @@ fn peer(
         peer::LinkSpec {
             device: 0,
             pdev: 0,
-            hardware_link: 1,
+            hardware_link,
             logical_link: 0,
             ieee_link: 9,
             vif: target,
@@ -213,9 +214,13 @@ struct Fixture {
 
 impl Fixture {
     fn new(peers: &mut Registry<'_>, advertised: bool) -> Test<Self> {
+        Self::with_selector(peers, advertised, 1)
+    }
+
+    fn with_selector(peers: &mut Registry<'_>, advertised: bool, hardware_link: u8) -> Test<Self> {
         let (mut transport, endpoint) = runtime(advertised)?;
         let target = vif(&mut transport, peers, endpoint)?;
-        let route = peer(&mut transport, peers, endpoint, target)?;
+        let route = peer(&mut transport, peers, endpoint, target, hardware_link)?;
         up(&mut transport, peers, endpoint, target)?;
         let mld = Mld {
             device: ONE,
@@ -281,11 +286,21 @@ impl Fixture {
         control: Control,
         scratch: &mut [u8],
     ) -> Test<transport::ScratchFrame<transport::ControlTicket>> {
+        self.prepare_direction(peers, control, Direction::Uplink, scratch)
+    }
+
+    fn prepare_direction(
+        &mut self,
+        peers: &Registry<'_>,
+        control: Control,
+        direction: Direction,
+        scratch: &mut [u8],
+    ) -> Test<transport::ScratchFrame<transport::ControlTicket>> {
         let vifs = self.vifs(peers)?;
         let request = Request {
             target: self.order[0].route.link,
             order: &self.order,
-            direction: Direction::Uplink,
+            direction,
             control,
             maps: Maps::StaticCurrent,
         };
@@ -484,6 +499,53 @@ fn peer_priority_stale_mapping_or_vdev_revision_cannot_reach_the_doorbell() -> T
         check(f.transport.cancel(frame.into_reservation(), None))?;
         assert_eq!(f.transport.available(f.endpoint), before);
         assert_eq!(f.transport.reserved(f.endpoint), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn peer_priority_requires_original_physical_selector() -> Test {
+    with_peer_registry(|peers| {
+        let f = Fixture::with_selector(peers, true, 2)?;
+        assert_eq!(
+            f.transport.peer_priority_vif(peers, f.order[0].route.link),
+            Err(transport::Error::PeerLinkPriority(PriorityError::Identity))
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn peer_priority_rejects_foreign_channel_and_reversed_local_direction() -> Test {
+    with_peer_registry(|peers| {
+        let mut f = Fixture::new(peers, true)?;
+        let before = f.transport.available(f.endpoint);
+        let mut scratch = [0; MAX_BYTES];
+        assert!(
+            f.prepare_direction(peers, Control::Keep, Direction::Downlink, &mut scratch)
+                .is_err()
+        );
+        let id = f.order[0].shared;
+        let (mut link, _, _) = f.association.view(id).ok_or("link")?;
+        link.channel.number = 40;
+        let mut topology = [None; 15];
+        topology[usize::from(id.number)] = Some(link);
+        f.association = check(link_reconfiguration::Authority::new(
+            id.mld,
+            Support {
+                add: true,
+                delete: true,
+                timed: true,
+            },
+            Clock {
+                domain: ONE,
+                hz: ONE.saturating_add(999_999),
+            },
+            &topology,
+        ))?;
+        assert!(f.prepare(peers, Control::Keep, &mut scratch).is_err());
+        assert_eq!(f.transport.reserved(f.endpoint), 0);
+        assert_eq!(f.transport.available(f.endpoint), before);
         Ok(())
     })
 }
