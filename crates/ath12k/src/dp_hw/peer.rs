@@ -6,6 +6,7 @@
 
 use super::{device, observation::Error};
 
+pub mod admission;
 pub mod rxdma;
 use crate::{
     srng_hw::{DmaRegion, ReadError, Readback, Register},
