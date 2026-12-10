@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Exercise the actual QRTR helper against Linux local QRTR transport.
+/* Exercise the actual QRTR helper against Linux local and hard-IRQ QRTR transport.
  * No firmware, RF hardware, fake socket or physical DMA witness.
  */
 #include <linux/atomic.h>
+#include <linux/completion.h>
+#include <linux/hrtimer.h>
+#include <linux/preempt.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/net.h>
@@ -11,6 +14,7 @@
 #include <net/net_namespace.h>
 #include <net/sock.h>
 
+#include "qrtr.h"
 #include "qrtr_helper.h"
 
 struct fixture {
@@ -18,8 +22,47 @@ struct fixture {
 	struct sockaddr_qrtr original;
 	struct delayed_work send;
 	atomic_t wakes;
+	atomic_t irq_wakes;
 	int result;
 };
+
+/* Exact QRTR v1 DATA header followed by four payload bytes. The
+ * registered endpoint exercises qrtr_endpoint_post() as GLINK does.
+ */
+struct irq_packet {
+	__le32 header[8];
+	u8 data[4];
+};
+
+struct irq_delivery {
+	struct qrtr_endpoint endpoint;
+	struct hrtimer timer;
+	struct completion done;
+	struct irq_packet packet;
+	int result;
+};
+
+static const u32 irq_node = 0x7f01;
+static const u32 irq_port = 0x4021;
+static const u8 irq_data[] = { 9, 10, 11, 12 };
+
+static int discard_xmit(struct qrtr_endpoint *endpoint, struct sk_buff *skb)
+{
+	consume_skb(skb);
+	return 0;
+}
+
+static enum hrtimer_restart deliver_irq(struct hrtimer *timer)
+{
+	struct irq_delivery *delivery = container_of(timer, struct irq_delivery,
+						     timer);
+
+	delivery->result = in_hardirq() ?
+		qrtr_endpoint_post(&delivery->endpoint, &delivery->packet,
+				   sizeof(delivery->packet)) : -EIO;
+	complete(&delivery->done);
+	return HRTIMER_NORESTART;
+}
 
 static const u8 first[] = { 1, 2, 3, 4 };
 static const u8 second[] = { 5, 6, 7, 8 };
@@ -29,6 +72,8 @@ static void record_wake(void *cookie)
 	struct fixture *fixture = cookie;
 
 	atomic_inc(&fixture->wakes);
+	if (in_hardirq())
+		atomic_inc(&fixture->irq_wakes);
 }
 
 static int peer_send(struct fixture *fixture, const u8 *bytes, size_t length)
@@ -94,6 +139,66 @@ static int original_receive(void *handle, const struct sockaddr_qrtr *peer,
 	return 0;
 }
 
+static int irq_receive(struct fixture *fixture, void *handle, bool attached)
+{
+	struct irq_delivery delivery = {
+		.endpoint = { .xmit = discard_xmit },
+		.packet.header = {
+			cpu_to_le32(1), cpu_to_le32(QRTR_TYPE_DATA),
+			cpu_to_le32(irq_node), cpu_to_le32(irq_port),
+			0, cpu_to_le32(sizeof(irq_data)),
+			cpu_to_le32(fixture->original.sq_node),
+			cpu_to_le32(fixture->original.sq_port),
+		},
+		.result = -EINPROGRESS,
+	};
+	const struct sockaddr_qrtr remote = {
+		.sq_family = AF_QIPCRTR, .sq_node = irq_node, .sq_port = irq_port,
+	};
+	int wakes = atomic_read(&fixture->wakes);
+	int irq_wakes = atomic_read(&fixture->irq_wakes);
+	unsigned long start;
+	int ret;
+
+	memcpy(delivery.packet.data, irq_data, sizeof(irq_data));
+	init_completion(&delivery.done);
+	ret = qrtr_endpoint_register(&delivery.endpoint, irq_node);
+	if (ret)
+		return ret;
+	hrtimer_setup_on_stack(&delivery.timer, deliver_irq, CLOCK_MONOTONIC,
+			       HRTIMER_MODE_REL_HARD);
+	start = jiffies;
+	hrtimer_start(&delivery.timer, ms_to_ktime(50), HRTIMER_MODE_REL_HARD);
+	if (!attached) {
+		ret = wireless_redox_qrtr_wait(handle, 5000);
+		if (ret || time_after_eq(jiffies, start + msecs_to_jiffies(5000))) {
+			ret = ret ?: -ETIMEDOUT;
+			goto out;
+		}
+	}
+	if (!wait_for_completion_timeout(&delivery.done, msecs_to_jiffies(5000))) {
+		ret = -ETIMEDOUT;
+		goto out;
+	}
+	ret = delivery.result;
+	if (ret)
+		goto out;
+	if (atomic_read(&fixture->wakes) != wakes + attached ||
+	    atomic_read(&fixture->irq_wakes) != irq_wakes + attached) {
+		ret = -EIO;
+		goto out;
+	}
+	ret = original_receive(handle, &remote, irq_data);
+out:
+	hrtimer_cancel(&delivery.timer);
+	destroy_hrtimer_on_stack(&delivery.timer);
+	qrtr_endpoint_unregister(&delivery.endpoint);
+	if (!ret)
+		pr_info("QRTR RETIREMENT HARDIRQ %s PASS\n",
+			attached ? "ATTACHED" : "DETACHED");
+	return ret;
+}
+
 static int exercise(struct fixture *fixture, void *handle,
 		    struct sockaddr_qrtr *peer)
 {
@@ -110,6 +215,9 @@ static int exercise(struct fixture *fixture, void *handle,
 	if (ret)
 		return ret;
 	ret = peer_receive(fixture, true);
+	if (ret)
+		return ret;
+	ret = irq_receive(fixture, handle, true);
 	if (ret)
 		return ret;
 	ret = peer_send(fixture, first, sizeof(first));
@@ -151,6 +259,9 @@ static int exercise(struct fixture *fixture, void *handle,
 	if (ret)
 		return ret;
 	pr_info("QRTR RETIREMENT WAKE PASS\n");
+	ret = irq_receive(fixture, handle, false);
+	if (ret)
+		return ret;
 
 	/* Empty receive waits to the supplied deadline rather than a fixed
 	 * retry tick. The production Rust lane owns the absolute deadline.
@@ -173,7 +284,8 @@ int wireless_redox_test_reschedule(void);
 
 static int __init test_init(void)
 {
-	struct fixture fixture = { .wakes = ATOMIC_INIT(0) };
+	struct fixture fixture = { .wakes = ATOMIC_INIT(0),
+				   .irq_wakes = ATOMIC_INIT(0) };
 	struct sockaddr_qrtr peer = { .sq_family = AF_QIPCRTR };
 	void *handle = NULL;
 	int ret;

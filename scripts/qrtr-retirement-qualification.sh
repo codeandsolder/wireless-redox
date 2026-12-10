@@ -32,6 +32,11 @@ if ! timeout 60 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 38
     exit 1
 fi
 cat "$work/guest.log"
-for marker in RESCHEDULE QUEUED WAKE DEADLINE 'ORIGINAL SOCKET' UNLOAD GUEST; do
+for marker in RESCHEDULE 'HARDIRQ ATTACHED' 'HARDIRQ DETACHED' QUEUED WAKE DEADLINE 'ORIGINAL SOCKET' UNLOAD GUEST; do
     rg -qF "QRTR RETIREMENT $marker PASS" "$work/guest.log"
 done
+
+# The original physical failure was a hard IRQ callback invoking BH unlock.
+if rg -q '__local_bh_enable_ip|BUG:|WARNING:.*wireless_redox_qrtr_wake' "$work/guest.log"; then
+    exit 1
+fi

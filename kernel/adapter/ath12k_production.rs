@@ -27,6 +27,9 @@ use super::{
     wlfw,
 };
 
+#[path = "ath12k_production/mu_edca_feedback.rs"]
+pub(crate) mod mu_edca_feedback;
+
 unsafe extern "C" {
     fn wireless_redox_platform_module_hold() -> bool;
     fn wireless_redox_platform_module_release();
