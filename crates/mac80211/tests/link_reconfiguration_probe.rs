@@ -180,7 +180,7 @@ fn invalid_or_missing_observations_are_atomic() -> Test {
     let mut actual = ies(&duplicated)?;
     assert_eq!(patch(&mut actual, &[timer(0, 1)?]), Err(Error::Wire));
     assert_eq!(actual, ies(&duplicated)?);
-    let mut malformed = original.clone();
+    let mut malformed = original;
     malformed.pop();
     let unchanged = malformed.clone();
     assert_eq!(patch(&mut malformed, &[timer(0, 1)?]), Err(Error::Wire));
