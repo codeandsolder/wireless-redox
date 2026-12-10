@@ -187,14 +187,14 @@ impl<B: AsRef<[u8]>> Request<B> {
         cache: &mut bss::Cache<T, S>,
         decode: &mut Decode<'_>,
         now: u64,
-        eligible: impl Fn(&bss::View<'_>) -> bool,
+        mut eligible: impl FnMut(&Connect<'_>, &bss::View<'_>) -> bool,
     ) -> Result<bss::Hold> {
         let request = self.view(decode)?;
         if request.mode == Mode::Associate {
             return Err(Error::INVALID);
         }
         cache.select(request.bss, now, |view| {
-            view.id.wiphy() == self.target.id().wiphy() && eligible(view)
+            view.id.wiphy() == self.target.id().wiphy() && eligible(&request, view)
         })
     }
 

@@ -936,7 +936,7 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
         &mut self,
         selection: BssSelection<'_>,
         now: u64,
-        eligible: impl Fn(&View<'_>) -> bool,
+        mut eligible: impl FnMut(&View<'_>) -> bool,
     ) -> Result<Hold> {
         if self.closed {
             return Err(Error::NO_DEVICE);

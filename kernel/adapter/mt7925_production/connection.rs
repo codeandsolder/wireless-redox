@@ -610,7 +610,7 @@ where
         &mut self,
         request: &Original,
         now: u64,
-        eligible: impl Fn(&bss::View<'_>) -> bool,
+        eligible: impl FnMut(&dispatch::station::Connect<'_>, &bss::View<'_>) -> bool,
     ) -> DResult<bss::Hold> {
         let scan = self.scan.as_mut().ok_or(dispatch::Error::NO_DEVICE)?;
         let (cache, index) = scan.connection_resources();

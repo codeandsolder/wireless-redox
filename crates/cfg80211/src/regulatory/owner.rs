@@ -444,6 +444,16 @@ impl<P: PolicyProvider> Owner<'_, P> {
         now: u64,
     ) -> Result<NetworkGrant, Error> {
         self.advance(now)?;
+        let index = self.network_slot(evidence, now)?;
+        let grant = NetworkGrant {
+            identity: self.next_ticket(index)?,
+            evidence,
+        };
+        self.networks.get_mut(index).ok_or(Error::Capacity)?.0 = Some(grant);
+        Ok(grant)
+    }
+
+    fn network_slot(&self, evidence: NetworkEvidence, now: u64) -> Result<usize, Error> {
         if self.state.closed
             || !self.state.policy_open
             || now >= self.state.policy.policy().expires_ms
@@ -463,12 +473,66 @@ impl<P: PolicyProvider> Owner<'_, P> {
             .iter()
             .position(|slot| slot.0.is_none_or(|old| old.evidence.expires_ms <= now))
             .ok_or(Error::Capacity)?;
-        let grant = NetworkGrant {
-            identity: self.next_ticket(index)?,
+        Ok(index)
+    }
+
+    /// Qualify a prospective client waveform for candidate ranking without
+    /// installing a network or allocating any producer identity. The result
+    /// is a policy observation only; the actual reservation must repeat the
+    /// checks before publication under the same authoritative owner.
+    ///
+    /// # Errors
+    /// Same RF, DFS, power and channel conflicts as actual client admission.
+    pub fn preview_client(
+        &mut self,
+        evidence: NetworkEvidence,
+        waveform: ClientWaveform,
+        now: u64,
+    ) -> Result<Admission, Error> {
+        self.advance(now)?;
+        let index = self.network_slot(evidence, now)?;
+        // This token exists only within the pure policy evaluator. It is
+        // never installed, returned or accepted by resolve_request.
+        let network = NetworkGrant {
+            identity: Ticket {
+                radio: self.radio(),
+                serial: self
+                    .state
+                    .identity
+                    .serial
+                    .checked_add(1)
+                    .and_then(NonZeroU64::new)
+                    .ok_or(Error::Time)?,
+                index,
+            },
             evidence,
         };
-        self.networks.get_mut(index).ok_or(Error::Capacity)?.0 = Some(grant);
-        Ok(grant)
+        if self.state.retune.is_some()
+            || self
+                .grants
+                .iter()
+                .filter_map(|slot| slot.0.as_ref())
+                .any(|active| {
+                    !active.live(now)
+                        || active.grant.context.channel != evidence.channel
+                        || matches!(active.cac, CacState::Reserved | CacState::Started(_))
+                })
+        {
+            return Err(Error::Busy);
+        }
+        if !self.grants.iter().any(|slot| slot.0.is_none()) {
+            return Err(Error::Capacity);
+        }
+        let request = Request {
+            channel: waveform.channel,
+            operation: Operation::Client(network),
+            phy: waveform.phy,
+            power: Some(waveform.power),
+            expires_ms: waveform.expires_ms,
+        };
+        let resolved = self.state.policy.policy().resolve(request, now)?;
+        self.check_dfs(request, resolved)?;
+        Ok(resolved.admission)
     }
 
     /// Reserve a fresh network and its complete set of client waveforms
