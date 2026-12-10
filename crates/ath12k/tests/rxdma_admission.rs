@@ -95,7 +95,7 @@ fn samples(phase: u8) -> Result<[Sample; 2], String> {
     let values = registers("rxmlo-sample", phase)?;
     let read = |member: usize| {
         Sample::read(BOOTS[member], |r| {
-            values[member].get(&r.offset()).copied().ok_or(r.offset())
+            values[member].get(&r.offset()).copied().ok_or_else(|| r.offset())
         })
         .map_err(|e| format!("{e:?}"))
     };
@@ -106,7 +106,7 @@ fn reo(phase: u8) -> Result<[ReoSample; 2], String> {
     let values = registers("rxmlo-reo", phase)?;
     let read = |member: usize| {
         ReoSample::read(BOOTS[member], |r| {
-            assert!(r.offset >= 0xa38110 && r.offset <= 0xa38228);
+            assert!(r.offset >= 0x00a3_8110 && r.offset <= 0x00a3_8228);
             values[member].get(&r.offset).copied().ok_or(r.offset)
         })
         .map_err(|e| format!("{e:?}"))
