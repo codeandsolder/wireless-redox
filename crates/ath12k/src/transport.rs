@@ -453,7 +453,7 @@ struct TwtRoute {
 }
 
 impl TwtRoute {
-    const fn from_submission(submission: twt_owner::Submission) -> Self {
+    const fn from_submission(submission: &twt_owner::Submission) -> Self {
         let route = submission.binding().route();
         Self {
             vif: route.spec.vif,
@@ -2204,7 +2204,8 @@ impl Transport {
     fn twt_routes(&self) -> impl Iterator<Item = TwtRoute> + '_ {
         self.twt_used.iter().filter_map(|entry| entry.live).chain(
             self.twt_prepared
-                .map(|pending| TwtRoute::from_submission(pending.submission)),
+                .as_ref()
+                .map(|pending| TwtRoute::from_submission(&pending.submission)),
         )
     }
 
@@ -2333,7 +2334,7 @@ impl Transport {
             return Err(Error::Twt(twt_dialog::Error::Stale));
         }
         let entry = self.twt_used[usize::from(submission.dialog().id)];
-        let route = TwtRoute::from_submission(*submission);
+        let route = TwtRoute::from_submission(submission);
         if entry.used & submission.operation().mask() != 0
             || if submission.operation() == twt_dialog::Operation::Add {
                 entry.live.is_some()
@@ -3531,7 +3532,7 @@ impl Transport {
                 handle: pending.submission.dialog().id,
                 mask: pending.submission.operation().mask(),
                 epoch: pending.submission.ticket().id().epoch(),
-                route: TwtRoute::from_submission(pending.submission),
+                route: TwtRoute::from_submission(&pending.submission),
             });
         }
         if let Purpose::TwtRadio(ticket) = reservation.purpose {

@@ -156,7 +156,7 @@ impl Submission {
         self.0.command.operation()
     }
 
-    pub(crate) const fn binding(self) -> Binding {
+    pub(crate) const fn binding(&self) -> Binding {
         self.0.binding
     }
 
