@@ -1143,8 +1143,8 @@ static PREPARE_NATIVE_PEER: fn(
     &wireless_mt7925::board_policy::Board<&'static [wireless_mt7925::board_policy::PowerRange]>,
 ) -> DResult<mlme::Effect> = ManagementTransport::prepare_peer;
 #[used]
-static REVOKE_CLIENT: fn(&mut Shared, InterfaceId, mlme::Ticket, u64) -> DResult<()> =
-    Shared::revoke_client;
+static DRAIN_CONNECTION: fn(&ManagementTransport, mlme::Ticket) -> DResult<mlme::Effect> =
+    ManagementTransport::drain;
 #[used]
 static JOIN_DATA_POLICY: fn(&ManagementTransport, mlme::Ticket) -> DResult<mlme::Effect> =
     ManagementTransport::join_data_policy;
