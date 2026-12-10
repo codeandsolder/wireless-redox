@@ -611,6 +611,7 @@ pub(crate) trait RuntimeUpper: Send + 'static {
         &mut self,
         hif: &hif_start::Owner<Self::Protocol>,
         boot: &wireless_ath12k::firmware_boot::Boot<super::wlfw_files::File>,
+        image: Option<&wireless_ath12k::diagnostic_catalog::LoadedImage>,
         id: WiphyId,
     ) -> Result<bool>;
 
@@ -726,8 +727,14 @@ impl<U: RuntimeUpper> super::wlfw::Control for BootControl<U> {
         &mut self,
         hif: &hif_start::Owner<Self::Protocol>,
         boot: &wireless_ath12k::firmware_boot::Boot<super::wlfw_files::File>,
+        image: Option<&wireless_ath12k::diagnostic_catalog::LoadedImage>,
     ) -> Result<bool> {
-        if self.binding.boot != hif.boot() || self.binding.boot != boot.identity().boot {
+        if self.binding.boot != hif.boot()
+            || self.binding.boot != boot.identity().boot
+            || image.is_some_and(|image| {
+                image.boot != self.binding.boot || image.chip != self.binding.rf.chip()
+            })
+        {
             return Err(EINVAL);
         }
         match self.publication {
@@ -736,7 +743,7 @@ impl<U: RuntimeUpper> super::wlfw::Control for BootControl<U> {
                 Ok(true)
             }
             MemberPublication::Publishing(_) => Err(EBUSY),
-            MemberPublication::Live(id) => self.upper.runtime(hif, boot, id),
+            MemberPublication::Live(id) => self.upper.runtime(hif, boot, image, id),
         }
     }
 

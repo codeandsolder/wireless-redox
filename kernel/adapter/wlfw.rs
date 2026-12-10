@@ -91,6 +91,7 @@ pub(crate) trait Control: Send + 'static {
         &mut self,
         hif: &hif_start::Owner<Self::Protocol>,
         boot: &Boot<File>,
+        image: Option<&wireless_ath12k::diagnostic_catalog::LoadedImage>,
     ) -> Result<bool>;
     /// Explicit RX decapsulation policy; independent of factory-test metadata.
     fn decap(&self) -> wireless_ath12k::wmi_init::Decap;
@@ -109,6 +110,7 @@ impl AsRef<[u8]> for Retained {
 }
 
 struct Engine<C: Control> {
+    loaded_image: Option<KBox<wireless_ath12k::diagnostic_catalog::LoadedImage>>,
     control: C,
     hif: hif_start::Owner<C::Protocol>,
     resources: platform_resources::Owner,
@@ -372,7 +374,10 @@ impl<C: Control> Engine<C> {
                     hif_start::Progress::Advanced => Ok(true),
                     hif_start::Progress::Runtime => self
                         .group
-                        .runtime(boot.identity().boot, || self.control.runtime(&self.hif, boot))?
+                        .runtime(boot.identity().boot, || {
+                            self.control
+                                .runtime(&self.hif, boot, self.loaded_image.as_deref())
+                        })?
                         .map_err(Failure::Kernel),
                 };
             }
@@ -749,6 +754,12 @@ pub(crate) trait Retirement: Send + Sync {
 /// before stopping firmware or releasing the original platform mappings.
 pub(crate) trait Callbacks<P: htc::Protocol>: Retirement {
     fn start(&self, firmware: &remoteproc::UserPd, incarnation: NonZeroU64) -> Result;
+    /// Deliver the original load receipt after remoteproc start, never
+    /// during the earlier QRTR socket registration.
+    fn record_loaded_image(
+        &self,
+        image: wireless_ath12k::diagnostic_catalog::LoadedImage,
+    ) -> Result;
     fn uses(
         &self,
         resources: &platform_resources::Owner,
@@ -809,6 +820,7 @@ impl<C: Control> Registration<C> {
         let epoch = Instant::now();
         let state = State {
             engine: Engine {
+                loaded_image: None,
                 control,
                 hif: hif.clone(),
                 resources: resources.clone(),
@@ -889,6 +901,47 @@ impl<C: Control> Registration<C> {
         Ok(())
     }
 
+    fn record_loaded_image(
+        &self,
+        image: wireless_ath12k::diagnostic_catalog::LoadedImage,
+    ) -> Result {
+        if image.boot != self.worker.boot || image.chip != self.resources.chip() {
+            return Err(EINVAL);
+        }
+        let image = KBox::new(image, GFP_KERNEL)?;
+        let mut state = self.worker.state.lock();
+        if *self.worker.closed.lock() || !self.group.active() {
+            return Err(ENODEV);
+        }
+        if let Some(previous) = state.engine.loaded_image.as_deref() {
+            return if previous == &*image {
+                Ok(())
+            } else {
+                Err(EINVAL)
+            };
+        }
+        pr_info!(
+            "Wave7 loaded firmware: boot={:?} chip={:?} segments={} file_bytes={} metadata_sha256={:02x?} payload_sha256={:02x?} diagnostic_profile={:?}\n",
+            image.boot,
+            image.chip,
+            image.loadable_segments,
+            image.file_bytes,
+            image.metadata_digest,
+            image.payload_digest,
+            wireless_ath12k::diagnostic_catalog::Profile::from_loaded_image(
+                self.worker.boot,
+                self.resources.chip(),
+                &image
+            )
+        );
+        state.engine.loaded_image = Some(image);
+        drop(state);
+        // Discovery may already have reached its runtime gate before the
+        // physical boot call returned. Requeue the original worker only.
+        self.kick();
+        Ok(())
+    }
+
     /// Reevaluate a platform-dependent wait after group or HIF progress.
     pub(crate) fn kick(&self) {
         Worker::queue(self.worker.as_arc_borrow());
@@ -899,6 +952,13 @@ impl<C: Control> Callbacks<C::Protocol> for Registration<C> {
     fn start(&self, firmware: &remoteproc::UserPd, incarnation: NonZeroU64) -> Result {
         Registration::start(self, firmware, incarnation)
     }
+    fn record_loaded_image(
+        &self,
+        image: wireless_ath12k::diagnostic_catalog::LoadedImage,
+    ) -> Result {
+        Registration::record_loaded_image(self, image)
+    }
+
     fn uses(
         &self,
         resources: &platform_resources::Owner,
