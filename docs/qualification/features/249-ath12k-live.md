@@ -45,3 +45,15 @@ join #355/#356's original AP and WMI lifetimes, qualify firmware-exclusive
 controller enablement and provide real physical-application/visibility
 evidence. Do not mark the feature operational based on the probe.
 Physical acceptance is separately tracked by #424.
+
+## 2026-12-10 final independent target validation
+
+Final hosted rerun passed all 23 tests and focused strict Clippy. Actual
+OpenWrt ARM64 kernel adapter codegen passed. The first aggregate stack
+audit exposed the pre-existing RX admission 2208-byte frame; brought
+forward the already-qualified exact bounded split from queued #356
+(1e1122dee2c5ea8130500473d956ccae3a68c72a, cherry-pick 1ac19063).
+The final full adapter stack audit passed: 2781 measured frames
+(1240 adapter, 800 ath12k, 447 mac80211, 225 cfg80211, 69 ieee80211),
+maximum 2032/2048 bytes. Largest new MU-EDCA adapter frame 1680 bytes.
+This is the independent software adapter, not live physical acceptance.
