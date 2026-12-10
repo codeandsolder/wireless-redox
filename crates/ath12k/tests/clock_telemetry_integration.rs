@@ -631,6 +631,23 @@ fn tracker_extends_multiple_wraps_and_rejects_repeated_count_slack() -> TestResu
         tracker.push(reading(0, 100, start + 3000, start + 3000)),
         Err(Error::Correlation(SharedError::OutsideValidity))
     );
+    // A repeat has updated chronological ordering, but not the
+    // independent timing anchor. The oldest bracket alone permits
+    // count104 at t+2001ns; the latest same-count bracket excludes it.
+    assert_eq!(
+        tracker.push(reading(0, 100, start + 1500, start + 1500)),
+        Err(Error::Correlation(SharedError::OutOfOrder))
+    );
+    assert_eq!(
+        tracker.push(reading(0, 104, start + 2001, start + 2001)),
+        Err(Error::Correlation(SharedError::OutsideValidity))
+    );
+    assert_eq!(tracker.len(), 1);
+    assert_eq!(tracker.last_count(), 100);
+    assert_eq!(
+        checked(tracker.push(reading(0, 100, start + 2000, start + 2000)))?,
+        None
+    );
     let advance = 2 * (1_u64 << 32) + 7;
     let timestamp = start + advance * 1000;
     let read = reading(0, 107, timestamp, timestamp);
@@ -761,5 +778,78 @@ fn buffer_binding_rejects_foreign_epoch_scale_and_unbounded_lifetime() -> TestRe
         ),
         Err(Error::Correlation(SharedError::Ambiguous))
     );
+    Ok(())
+}
+
+// Same recorded stock boot 8f9239ba, original direct register payloads
+// from register-first and long-baseline-2112 (37a45667...). The latter
+// contains an actual later raw coordinate after a 32-bit wrap under
+// the stated continuity hypothesis. No synthetic high word in input.
+const LONG_BASELINE: [[(u32, u64, u64); 4]; 2] = [
+    [
+        (873_194_610, 5_157_807_722_958, 5_157_807_723_583),
+        (2_454_144_095, 11_033_724_506_719, 11_033_724_507_302),
+        (2_458_342_509, 11_037_922_920_387, 11_037_922_921_012),
+        (2_463_462_504, 11_043_042_915_556, 11_043_042_916_181),
+    ],
+    [
+        (873_193_774, 5_157_806_888_000, 5_157_806_889_625),
+        (2_454_143_315, 11_033_723_728_302, 11_033_723_729_927),
+        (2_458_239_275, 11_037_819_687_929, 11_037_819_689_554),
+        (2_463_359_278, 11_042_939_690_431, 11_042_939_692_681),
+    ],
+];
+
+#[test]
+fn original_long_baseline_reference_resolves_elapsed_wrap_without_nearest_guess() -> TestResult {
+    use wireless_ath12k::clock_telemetry::{TqmReferencePolicy, TqmReferenceTracker};
+    // Same physical boot, separated stock captures. These continuity,
+    // quantization and oscillator limits are replay assumptions, not
+    // calibrated limits or proof of uninterrupted hardware operation.
+    let policy = TqmReferencePolicy {
+        max_gap_ns: nz(6_000_000_000_000),
+        ..tracker_policy()?
+    };
+    let limits = Limits {
+        drift_ppb: 1000,
+        wander_ppb: 0,
+        outliers: 0,
+        min_span_ns: 5_000_000_000_000,
+        extrapolation_ns: 0,
+    };
+    for (member, records) in (0..2).zip(LONG_BASELINE) {
+        let (raw, before, after) = records[0];
+        let first = reading(member, raw, before, after);
+        let mut tracker = checked(TqmReferenceTracker::new(
+            binding(member)?,
+            first,
+            policy,
+            limits,
+            [Slot::EMPTY; 4],
+        ))?;
+        let (raw, before, after) = records[1];
+        let next = reading(member, raw, before, after);
+        // The identical physical pair must fail if continuity expired.
+        let mut short = checked(TqmReferenceTracker::new(
+            binding(member)?,
+            first,
+            tracker_policy()?,
+            limits,
+            [Slot::EMPTY; 2],
+        ))?;
+        assert_eq!(
+            short.push(next),
+            Err(Error::Correlation(SharedError::OutsideValidity))
+        );
+        assert_eq!(short.last_count(), u64::from(first.raw));
+        for (raw, before, after) in records.into_iter().skip(1) {
+            let admitted = checked(tracker.push(reading(member, raw, before, after)))?
+                .ok_or("missing independent physical reading")?;
+            assert_eq!(admitted.coordinate.count, u64::from(raw) + (1 << 32));
+        }
+        assert_eq!(tracker.len(), 4);
+        let mapping = checked(tracker.fit(&mut [Workspace::EMPTY; 6]))?;
+        assert!(mapping.drift_ppb().contains(0));
+    }
     Ok(())
 }

@@ -1603,6 +1603,9 @@ pub struct TqmReferenceTracker<S> {
     binding: TqmReferenceBinding,
     policy: TqmReferencePolicy,
     last: ReferenceAnchor,
+    // Preserve ordering and the most recent constraint without moving
+    // the independent anchor forward through repeated quantization.
+    latest: TqmReferenceRead,
     estimator: Estimator<S>,
 }
 
@@ -1644,6 +1647,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> TqmReferenceTracker<S> {
             binding,
             policy,
             last: ReferenceAnchor { reading, count },
+            latest: reading,
             estimator,
         })
     }
@@ -1672,33 +1676,57 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> TqmReferenceTracker<S> {
         self.last.count
     }
 
-    fn next_reference(&self, reading: TqmReferenceRead) -> Result<CounterReference, Error> {
-        let earliest = CrossTime::point(reading.before)
-            .relative_to(self.last.reading.after)?
-            .lower();
-        let latest = CrossTime::point(reading.after)
-            .relative_to(self.last.reading.before)?
-            .upper();
-        if earliest < 0 {
+    fn elapsed_window(
+        reading: TqmReferenceRead,
+        previous: TqmReferenceRead,
+    ) -> Result<Interval, Error> {
+        // Compare original host coordinates before outward conversion;
+        // a sub-nanosecond overlap must not disappear during rounding.
+        if reading.before.ticks < previous.after.ticks {
             return Err(clock_correlation::Error::OutOfOrder.into());
         }
-        if latest > i128::from(self.policy.max_gap_ns.get()) {
-            return Err(clock_correlation::Error::OutsideValidity.into());
-        }
-        let elapsed = Interval::new(earliest, latest)?;
-        let domain = self.binding.pair().source();
-        let counts = clock_correlation::Counter::forward_window(
+        let earliest = CrossTime::point(reading.before)
+            .relative_to(previous.after)?
+            .lower();
+        let latest = CrossTime::point(reading.after)
+            .relative_to(previous.before)?
+            .upper();
+        Ok(Interval::new(earliest, latest)?)
+    }
+
+    fn forward_counts(&self, elapsed: Interval) -> Result<core::ops::RangeInclusive<u64>, Error> {
+        Ok(clock_correlation::Counter::forward_window(
             Stamp {
-                clock: domain.clock,
+                clock: self.binding.pair().source().clock,
                 ticks: self.last.count,
             },
             elapsed,
             self.policy.rate_error_ppb,
             self.policy.residual_ns,
             self.policy.residual_ns,
-        )?;
+        )?)
+    }
+
+    fn next_reference(&self, reading: TqmReferenceRead) -> Result<CounterReference, Error> {
+        let recent = Self::elapsed_window(reading, self.latest)?;
+        let independent = Self::elapsed_window(reading, self.last.reading)?;
+        if independent.upper() > i128::from(self.policy.max_gap_ns.get()) {
+            return Err(clock_correlation::Error::OutsideValidity.into());
+        }
+        let mut counts = self.forward_counts(independent)?;
+        // The latest observation has the same extended count as the
+        // independent anchor, but can rule out a conflicting later count.
+        if self.latest != self.last.reading {
+            let recent_counts = self.forward_counts(recent)?;
+            let lower = (*counts.start()).max(*recent_counts.start());
+            let upper = (*counts.end()).min(*recent_counts.end());
+            if lower > upper {
+                return Err(clock_correlation::Error::OutsideValidity.into());
+            }
+            counts = lower..=upper;
+        }
         Ok(CounterReference {
-            domain,
+            domain: self.binding.pair().source(),
             counts,
             ticks_per_count: NonZeroU64::MIN,
             residual_ns: self.policy.residual_ns,
@@ -1711,7 +1739,9 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> TqmReferenceTracker<S> {
     ///
     /// A valid later read of the same count does not advance the continuity
     /// anchor: repeated quantization intervals must not accumulate unbounded
-    /// slack. No read is silently re-anchored after lost continuity.
+    /// slack. Retain the latest chronological constraint separately;
+    /// new reads must satisfy both brackets. No read is silently
+    /// re-anchored after lost continuity.
     ///
     /// # Errors
     /// Wrong boot, changed resolution, invalid or overlapping host bracket,
@@ -1720,7 +1750,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> TqmReferenceTracker<S> {
         &mut self,
         reading: TqmReferenceRead,
     ) -> Result<Option<TqmReferenceObservation>, Error> {
-        if reading == self.last.reading {
+        if reading == self.latest {
             return Ok(None);
         }
         self.binding.validate_read(reading)?;
@@ -1732,6 +1762,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> TqmReferenceTracker<S> {
             self.estimator.push(observation.sample)?;
             self.last = ReferenceAnchor { reading, count };
         }
+        self.latest = reading;
         Ok(new_count.then_some(observation))
     }
 
