@@ -83,6 +83,7 @@ const fn report(interface: InterfaceView, info: StationInfo<'_>) -> Station<'_> 
         interface,
         peer: PEER,
         generation: 0xabc0_1234,
+        mlo: None,
         info,
     }
 }
@@ -144,10 +145,11 @@ fn station_identity_and_empty_measurements() -> Test {
             for offset in [0, 4, 8, 12, 124] {
                 for align in [false, true] {
                     let mut wire = [0xa5; 512];
-                    let len = check(
-                        report(interface, StationInfo::default())
-                            .encode(deleted, Encoding::new(&mut wire, offset, align)),
-                    )?;
+                    let len = check(report(interface, StationInfo::default()).encode(
+                        deleted,
+                        false,
+                        Encoding::new(&mut wire, offset, align),
+                    ))?;
                     assert!(
                         station_attrs(&wire[..len], interface, offset, align, deleted)?.is_empty()
                     );
@@ -327,9 +329,11 @@ fn verify_scalar_cases(
         for offset in [0, 4] {
             for align in [false, true] {
                 let mut wire = [0xa5; 512];
-                let len = check(
-                    report(interface, info).encode(false, Encoding::new(&mut wire, offset, align)),
-                )?;
+                let len = check(report(interface, info).encode(
+                    false,
+                    false,
+                    Encoding::new(&mut wire, offset, align),
+                ))?;
                 let attrs = station_attrs(&wire[..len], interface, offset, align, false)?;
                 exact(&attrs, kind, &expected)?;
                 assert_eq!(attrs.iter().filter(|a| a.kind() != 33).count(), 1);
@@ -366,10 +370,11 @@ fn byte_counters_independent_validity_and_truncation() -> Test {
             for offset in [0, 4] {
                 for align in [false, true] {
                     let mut wire = [0xa5; 512];
-                    let len = check(
-                        report(interface, info)
-                            .encode(false, Encoding::new(&mut wire, offset, align)),
-                    )?;
+                    let len = check(report(interface, info).encode(
+                        false,
+                        false,
+                        Encoding::new(&mut wire, offset, align),
+                    ))?;
                     let attrs = station_attrs(&wire[..len], interface, offset, align, false)?;
                     for (kind, value) in [(2, rx_low), (3, tx_low)] {
                         if let Some(value) = value {
@@ -437,9 +442,11 @@ fn rates_preserve_phy_fields_and_bitrate_boundaries() -> Test {
                     }
                 };
                 let mut wire = [0xa5; 512];
-                let len = check(
-                    report(interface, info).encode(false, Encoding::new(&mut wire, 0, true)),
-                )?;
+                let len = check(report(interface, info).encode(
+                    false,
+                    false,
+                    Encoding::new(&mut wire, 0, true),
+                ))?;
                 let attrs = station_attrs(&wire[..len], interface, 0, true, false)?;
                 assert_eq!(attrs.len(), 1);
                 let kind = if is_tx { 8 } else { 14 };
@@ -510,11 +517,13 @@ fn short_and_invalid_output_never_publish_header_and_can_retry() -> Test {
     for offset in [0, 4] {
         for align in [false, true] {
             let mut reference = [0xa5; 512];
-            let n = check(station.encode(false, Encoding::new(&mut reference, offset, align)))?;
+            let n =
+                check(station.encode(false, false, Encoding::new(&mut reference, offset, align)))?;
             for capacity in 0..n {
                 let mut scratch = [0xa5; 512];
                 assert_eq!(
                     station.encode(
+                        false,
                         false,
                         Encoding::new(&mut scratch[..capacity], offset, align)
                     ),
@@ -523,7 +532,11 @@ fn short_and_invalid_output_never_publish_header_and_can_retry() -> Test {
                 assert_eq!(&scratch[..4], &[0xa5; 4]);
                 assert!(scratch[capacity..].iter().all(|&b| b == 0xa5));
                 assert_eq!(
-                    check(station.encode(false, Encoding::new(&mut scratch[..n], offset, align)))?,
+                    check(station.encode(
+                        false,
+                        false,
+                        Encoding::new(&mut scratch[..n], offset, align)
+                    ))?,
                     n
                 );
                 assert_eq!(&scratch[..n], &reference[..n]);
@@ -532,11 +545,15 @@ fn short_and_invalid_output_never_publish_header_and_can_retry() -> Test {
     }
     let mut scratch = [0xa5; 512];
     assert_eq!(
-        station.encode(false, Encoding::new(&mut scratch, 1, true)),
+        station.encode(false, false, Encoding::new(&mut scratch, 1, true)),
         Err(Error::INVALID)
     );
     assert_eq!(
-        station.encode(false, Encoding::new(&mut scratch, usize::MAX - 3, true)),
+        station.encode(
+            false,
+            false,
+            Encoding::new(&mut scratch, usize::MAX - 3, true)
+        ),
         Err(Error::MESSAGE_SIZE)
     );
     let invalid = InterfaceView {
@@ -547,7 +564,7 @@ fn short_and_invalid_output_never_publish_header_and_can_retry() -> Test {
         ..interface
     };
     assert_eq!(
-        report(invalid, info).encode(false, Encoding::new(&mut scratch, 0, true)),
+        report(invalid, info).encode(false, false, Encoding::new(&mut scratch, 0, true)),
         Err(Error::INVALID)
     );
     assert_eq!(scratch, [0xa5; 512]);
@@ -593,9 +610,11 @@ fn mixed_report_retains_distinct_transmit_receive_and_peer_measurements() -> Tes
         for deleted in [false, true] {
             for offset in [0, 4] {
                 let mut wire = [0xa5; 512];
-                let n = check(
-                    report(interface, info).encode(deleted, Encoding::new(&mut wire, offset, true)),
-                )?;
+                let n = check(report(interface, info).encode(
+                    deleted,
+                    false,
+                    Encoding::new(&mut wire, offset, true),
+                ))?;
                 let attrs = station_attrs(&wire[..n], interface, offset, true, deleted)?;
                 verify_mixed_scalars(&attrs)?;
                 let tx = children(one(&attrs, 8)?)?;
@@ -686,8 +705,11 @@ fn check_observed_cases(cases: &[RateCase]) -> Test {
                 ..StationInfo::default()
             };
             let mut wire = [0; 512];
-            let len =
-                check(report(interface, info).encode(false, Encoding::new(&mut wire, 0, true)))?;
+            let len = check(report(interface, info).encode(
+                false,
+                false,
+                Encoding::new(&mut wire, 0, true),
+            ))?;
             let attrs = station_attrs(&wire[..len], interface, 0, true, false)?;
             if expected.is_empty() {
                 assert!(attrs.is_empty());
@@ -849,7 +871,7 @@ fn observed_legacy_rate_reports_exact_bitrate() -> Test {
                     ..StationInfo::default()
                 },
             )
-            .encode(false, Encoding::new(&mut wire, 0, true)),
+            .encode(false, false, Encoding::new(&mut wire, 0, true)),
         )?;
         let attrs = station_attrs(&wire[..len], interface, 0, true, false)?;
         let fields = children(one(&attrs, 8)?)?;
@@ -858,4 +880,139 @@ fn observed_legacy_rate_reports_exact_bitrate() -> Test {
         assert_eq!(fields.len(), 2);
         Ok(())
     })
+}
+
+struct SparseMld;
+
+impl wireless_cfg80211::dispatch::replies::StationLinks for SparseMld {
+    fn link(&self, id: u8) -> Option<wireless_cfg80211::dispatch::replies::StationLink> {
+        use wireless_cfg80211::dispatch::replies::{LinkStationInfo, StationLink};
+        use wireless_mac80211::{
+            mlme::topology::Address,
+            rate_quality::{Index, Rate},
+        };
+        let (last, rate, count) = match id {
+            2 => (0x42, Some(observed_he_rate()), 0),
+            14 => (
+                0x4e,
+                Some(Rate {
+                    index: Index::Mcs(3),
+                    ..observed_he_rate()
+                }),
+                u64::MAX,
+            ),
+            _ => return None,
+        };
+        Some(StationLink {
+            address: Address::new([2, 0, 0, 0, 0, last])?,
+            info: LinkStationInfo {
+                tx_rate: rate,
+                counters: Counters {
+                    tx_bytes: Some(ByteCount::Wide(count)),
+                    ..Counters::default()
+                },
+                ..LinkStationInfo::default()
+            },
+        })
+    }
+}
+
+#[test]
+fn mld_station_dump_keeps_sparse_link_identity_and_independent_measurements() -> Test {
+    use wireless_cfg80211::{dispatch::replies::StationMlo, nl80211::uapi as u};
+    let [interface, _] = interfaces()?;
+    let station = Station {
+        interface: InterfaceView {
+            valid_links: (1 << 2) | (1 << 14),
+            ..interface
+        },
+        mlo: Some(StationMlo {
+            // The original association link may already have been removed.
+            association_link: 1,
+            valid_links: (1 << 2) | (1 << 14),
+            links: &SparseMld,
+        }),
+        ..report(interface, StationInfo::default())
+    };
+    for start in [0, 4] {
+        let mut wire = [0; 1024];
+        let len = check(station.encode(false, true, Encoding::new(&mut wire, start, true)))?;
+        let attrs = parse(&wire[4..len], start + 20)?;
+        exact(&attrs, u::NL80211_ATTR_MAC, &PEER)?;
+        exact(&attrs, u::NL80211_ATTR_MLD_ADDR, &PEER)?;
+        exact(&attrs, u::NL80211_ATTR_MLO_LINK_ID, &[1])?;
+        assert!(children(one(&attrs, u::NL80211_ATTR_STA_INFO)?)?.is_empty());
+        let list = one(&attrs, u::NL80211_ATTR_MLO_LINKS)?;
+        assert_eq!(list.raw, u::NL80211_ATTR_MLO_LINKS | 0x8000);
+        let entries = children(list)?;
+        assert_eq!(entries.len(), 2);
+        for (number, mac, mcs, count) in [(2_u8, 0x42, 5, 0_u64), (14, 0x4e, 3, u64::MAX)] {
+            let entry = one(&entries, u16::from(number) + 1)?;
+            assert_eq!(entry.raw, (u16::from(number) + 1) | 0x8000);
+            let fields = children(entry)?;
+            exact(&fields, u::NL80211_ATTR_MLO_LINK_ID, &[number])?;
+            exact(&fields, u::NL80211_ATTR_MAC, &[2, 0, 0, 0, 0, mac])?;
+            let info = one(&fields, u::NL80211_ATTR_STA_INFO)?;
+            assert_eq!(info.raw, u::NL80211_ATTR_STA_INFO);
+            let info = children(info)?;
+            exact(&info, u::NL80211_STA_INFO_TX_BYTES64, &count.to_ne_bytes())?;
+            verify_padding(
+                &info,
+                u::NL80211_STA_INFO_PAD,
+                &[u::NL80211_STA_INFO_TX_BYTES64],
+                true,
+            )?;
+            let rate = children(one(&info, u::NL80211_STA_INFO_TX_BITRATE)?)?;
+            exact(&rate, u::NL80211_RATE_INFO_HE_MCS, &[mcs])?;
+            absent(&rate, u::NL80211_RATE_INFO_HE_GI);
+            absent(&rate, u::NL80211_RATE_INFO_BITRATE32);
+            absent(&info, u::NL80211_STA_INFO_TX_RETRIES);
+            absent(&info, u::NL80211_STA_INFO_RX_BITRATE);
+        }
+        let mut scalar = [0; 1024];
+        let n = check(station.encode(false, false, Encoding::new(&mut scalar, start, true)))?;
+        let attrs = parse(&scalar[4..n], start + 20)?;
+        exact(&attrs, u::NL80211_ATTR_MLD_ADDR, &PEER)?;
+        absent(&attrs, u::NL80211_ATTR_MLO_LINKS);
+        for size in 0..len {
+            let mut short = [0xa5; 1024];
+            assert_eq!(
+                station.encode(false, true, Encoding::new(&mut short[..size], start, true)),
+                Err(Error::MESSAGE_SIZE)
+            );
+            assert_eq!(&short[..4], &[0xa5; 4]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mld_station_rejects_foreign_or_missing_link_source() -> Test {
+    use wireless_cfg80211::dispatch::replies::StationMlo;
+    let [interface, _] = interfaces()?;
+    let mut station = report(
+        InterfaceView {
+            valid_links: (1 << 2) | (1 << 3),
+            ..interface
+        },
+        StationInfo::default(),
+    );
+    for (association_link, valid_links, expected) in [
+        (15, 1 << 2, Error::INVALID),
+        (2, 1 << 14, Error::INVALID),
+        (2, 1 << 3, Error::PROTOCOL),
+    ] {
+        station.mlo = Some(StationMlo {
+            association_link,
+            valid_links,
+            links: &SparseMld,
+        });
+        let mut wire = [0xa5; 1024];
+        assert_eq!(
+            station.encode(false, true, Encoding::new(&mut wire, 0, true)),
+            Err(expected)
+        );
+        assert_eq!(&wire[..4], &[0xa5; 4]);
+    }
+    Ok(())
 }

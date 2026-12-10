@@ -26,7 +26,7 @@ use wireless_cfg80211::{
 };
 type Test<T = ()> = Result<T, String>;
 type Inventory =
-    Authority<Profile, [Option<Wiphy<Profile>>; 4], [Option<Interface>; 8], [Option<Link>; 0]>;
+    Authority<Profile, [Option<Wiphy<Profile>>; 4], [Option<Interface>; 8], [Option<Link>; 15]>;
 type Routing = Router<Device, Device, Vec<DeviceSlot<Device>>, Vec<WorkSlot>>;
 const NS: Namespace = NonZeroU64::MIN;
 fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Test<T> {
@@ -40,7 +40,7 @@ fn init() -> Test<(Inventory, Routing)> {
         Generations::default(),
         [const { None }; 4],
         [const { None }; 8],
-        [],
+        [const { None }; 15],
     ))?;
     let mut global = Device::new(NS);
     global.set_domain(
@@ -542,6 +542,87 @@ mod diagnostic_dumps {
             })?;
             assert_eq!(begin(&reg, &router, NS, &bytes), Err(Error::INVALID));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mld_dump_link_stats_and_removal() -> Test {
+        use wireless_cfg80211::inventory::{LinkNumber, LinkSpec};
+        let (mut inv, mut router) = init()?;
+        let mut reg = inv.registry();
+        let radio = nz(2)?;
+        let other = nz(3)?;
+        let id = check(router.reserve(
+            &mut reg,
+            NS,
+            Profile(radio, Some(other)),
+            Device::new(radio),
+        ))?;
+        check(router.publish(&mut reg, id))?;
+        let station = check(router.with_live(&mut reg, id, |f, reg| {
+            f.install_station(reg, id, NS, Some(NonZeroU32::MIN))
+        }))?
+        .map_err(|e| format!("{e:?}"))?;
+        let act = check(reg.start(station))?;
+        check(reg.publish_start(act))?;
+        let mut add_link = |number, radio| -> Test<_> {
+            let link = check(reg.reserve_link(
+                act,
+                LinkSpec {
+                    number: LinkNumber::Mld(number),
+                    radio,
+                    address: [2, 0, 0, 0, 1, number],
+                    channel: None,
+                    beacon_interval: None,
+                },
+            ))?;
+            check(reg.publish_link(link))?;
+            Ok(link)
+        };
+        let _first = add_link(2, radio)?;
+        let second = add_link(14, other)?;
+        let peer = [2, 0, 0, 0, 0, 0x21];
+        let query = |with_links: bool| {
+            request(u::NL80211_CMD_GET_STATION, |a| {
+                a.u32(u::NL80211_ATTR_IFINDEX, 1)?;
+                a.push(u::NL80211_ATTR_MAC, &peer)?;
+                if with_links {
+                    a.flag(u::NL80211_ATTR_STA_DUMP_LINK_STATS)?;
+                }
+                Ok(())
+            })
+        };
+        for with_links in [false, true] {
+            let mut cursor = check(begin(&reg, &router, NS, &query(with_links)?))?;
+            failed_append(&reg, &router, &mut cursor);
+            let (progress, payload) = next(&reg, &router, &mut cursor)?;
+            assert_eq!(progress, DumpProgress::Record);
+            assert_eq!(
+                field(&payload, u::NL80211_ATTR_MLD_ADDR)?,
+                Some(peer.as_slice())
+            );
+            assert_eq!(
+                field(&payload, u::NL80211_ATTR_MLO_LINKS)?.is_some(),
+                with_links
+            );
+            assert_eq!(next(&reg, &router, &mut cursor)?.0, DumpProgress::Complete);
+        }
+        let mut cursor = check(begin(&reg, &router, NS, &query(true)?))?;
+        check(reg.close_link(second))?;
+        assert_eq!(
+            next(&reg, &router, &mut cursor)?.0,
+            DumpProgress::Interrupted
+        );
+        let mut cursor = check(begin(&reg, &router, NS, &query(true)?))?;
+        let (progress, payload) = next(&reg, &router, &mut cursor)?;
+        assert_eq!(progress, DumpProgress::Record);
+        let raw = field(&payload, u::NL80211_ATTR_MLO_LINKS)?.ok_or("links")?;
+        let [a, b, c, d] = *raw.first_chunk::<4>().ok_or("header")?;
+        assert_eq!(
+            (usize::from(u16::from_ne_bytes([a, b])) + 3) & !3,
+            raw.len()
+        );
+        assert_eq!(u16::from_ne_bytes([c, d]), 0x8003);
         Ok(())
     }
 

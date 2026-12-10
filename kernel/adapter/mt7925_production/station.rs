@@ -330,6 +330,51 @@ pub(crate) struct StationOwner {
     retirement_wait: bool,
 }
 
+/// Borrow original association and installed link state for one station
+/// reply under Core. Rate measurements are read only for the requested link.
+struct StationLinkReport<'a> {
+    owner: &'a StationOwner,
+    original: &'a mlme::Request,
+    connection: mlme::ConnectionId,
+    now: Clock,
+}
+
+impl replies::StationLinks for StationLinkReport<'_> {
+    #[inline(never)]
+    fn link(&self, id: u8) -> Option<replies::StationLink> {
+        let expected = self.original.target.link(id)?;
+        let link = self.owner.link(id).ok()?;
+        if link.inventory.number() != LinkNumber::Mld(id)
+            || link.inventory.interface() != self.owner.id
+            || link.inventory.lifetime() != expected.lifetime
+            || link.native.lifetime != expected.lifetime
+            || link.native.peer != self.original.peer_lifetime
+            || link.native.station.epoch != self.owner.physical.epoch
+            || link.native.addresses.peer != expected.peer.bytes()
+            || link.native.addresses.local != expected.local.bytes()
+        {
+            return None;
+        }
+        let source = mlme::RxLink {
+            connection: self.connection,
+            id,
+            lifetime: expected.lifetime,
+        };
+        let tx_rate = if self.owner.native.admission(source) != Admission::Closed {
+            link.last_rate(self.now)
+        } else {
+            None
+        };
+        Some(replies::StationLink {
+            address: expected.peer,
+            info: replies::LinkStationInfo {
+                tx_rate,
+                ..replies::LinkStationInfo::default()
+            },
+        })
+    }
+}
+
 impl StationOwner {
     /// Allocate original station and all link slots before publication.
     #[inline(never)]
@@ -3554,9 +3599,24 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if !selection.matches(peer.lifetime(), address) {
             return consume(None);
         }
-        let connected = owner.native.connected();
+        let association = owner.native.association(peer.connection());
+        let connected = association.is_some();
+        let now = Clock::now();
+        let links = StationLinkReport {
+            owner,
+            original,
+            connection: peer.connection(),
+            now,
+        };
+        let mlo = association.filter(|_| original.target.mld()).map(|association| {
+            replies::StationMlo {
+                association_link: original.target.primary(),
+                valid_links: association.links & view.valid_links,
+                links: &links,
+            }
+        });
         let rate = if connected && !original.target.mld() {
-            owner.link(0).ok().and_then(|link| link.last_rate(Clock::now()))
+            owner.link(0).ok().and_then(|link| link.last_rate(now))
         } else {
             None
         };
@@ -3570,6 +3630,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                     interface: view,
                     peer: address,
                     generation,
+                    mlo,
                     info: replies::StationInfo {
                         flags: Some((associated, if connected { associated } else { 0 })),
                         tx_rate,

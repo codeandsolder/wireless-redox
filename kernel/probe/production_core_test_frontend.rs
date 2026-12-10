@@ -53,8 +53,12 @@ impl ProfileSource for Profile {
             roles: Role::P2pDevice.bit() | Role::Station.bit() | Role::Nan.bit(),
             features: 0,
             extended: [0; 4],
-            mlo_roles: 0,
-            max_links: 1,
+            mlo_roles: if self.1.is_some() {
+                Role::Station.bit()
+            } else {
+                0
+            },
+            max_links: if self.1.is_some() { 15 } else { 1 },
             netns: false,
         };
         core::iter::once(Radio {
@@ -117,6 +121,24 @@ struct Peer {
     id: NonZeroU64,
     address: [u8; 6],
     rx_bytes: u64,
+}
+
+impl replies::StationLinks for Peer {
+    fn link(&self, id: u8) -> Option<replies::StationLink> {
+        use wireless_mac80211::mlme::topology::Address;
+        let mut address = self.address;
+        address[4] = id.checked_add(1)?;
+        Some(replies::StationLink {
+            address: Address::new(address)?,
+            info: replies::LinkStationInfo {
+                counters: replies::Counters {
+                    rx_packets: Some(u32::from(id)),
+                    ..replies::Counters::default()
+                },
+                ..replies::LinkStationInfo::default()
+            },
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -276,11 +298,20 @@ impl Device {
         self.station_revision = self.station_revision.saturating_add(1);
     }
 
-    const fn station_info(&self, view: InterfaceView, peer: Peer) -> replies::Station<'static> {
+    const fn station_info<'a>(&self, view: InterfaceView, peer: &'a Peer) -> replies::Station<'a> {
         let [a, b, c, d, _, _, _, _] = self.station_revision.to_le_bytes();
         replies::Station {
             interface: view,
             peer: peer.address,
+            mlo: if view.valid_links == 0 {
+                None
+            } else {
+                Some(replies::StationMlo {
+                    association_link: 2,
+                    valid_links: view.valid_links,
+                    links: peer,
+                })
+            },
             generation: u32::from_le_bytes([a, b, c, d]),
             info: replies::StationInfo {
                 inactive_ms: Some(10),
@@ -623,7 +654,7 @@ impl<B> Frontend<Profile, B> for Device {
                 .min_by_key(|peer| peer.id)
                 .map(|peer| StationRecord {
                     incarnation: peer.id,
-                    report: self.station_info(view, *peer),
+                    report: self.station_info(view, peer),
                 }),
         )
     }
