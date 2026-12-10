@@ -12,11 +12,15 @@ use crate::{
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, key_program, mgmt_tx, peer,
     qmi_wlan::{Configuration, Route, RouteError},
-    regulatory, regulatory_policy, scan, spatial_reuse_control as sr_control, twt_dialog, vdev,
-    wmi, wmi_calibration, wmi_dfs, wmi_echo, wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory,
-    wmi_startup, wmi_vdev,
+    regulatory, regulatory_policy,
+    sawf::{self, class_owner as sawf_class},
+    scan, spatial_reuse_control as sr_control, twt_dialog, vdev, wmi, wmi_calibration, wmi_dfs,
+    wmi_echo, wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory, wmi_startup, wmi_vdev,
 };
-use core::num::{NonZeroU16, NonZeroU64};
+use core::{
+    num::{NonZeroU16, NonZeroU64},
+    ops::DerefMut,
+};
 use twt_dialog::owner as twt_owner;
 use wireless_mac80211::{
     rx_security::Keys,
@@ -81,6 +85,8 @@ pub enum Error {
     Scan(scan::Error),
     /// Original key programming transaction failed.
     Key(key_program::Error),
+    /// The original SoC-wide SAWF class transaction was rejected.
+    SawfClass(sawf_class::Error),
     /// The original TWT event stream could not be validated.
     Twt(twt_dialog::Error),
     /// A firmware radar report could not be routed unambiguously.
@@ -441,6 +447,8 @@ pub type LmacFrame = CommandFrame<{ dp_lmac::MAX_COMMAND_BYTES + 8 }>;
 pub type DfsOffloadFrame = CommandFrame<20>;
 /// Radio-wide TWT configuration and exact CE reservation.
 pub type TwtRadioFrame = CommandFrame<84>;
+/// Encoded original SoC-wide SAWF class create/disable command.
+pub type SawfClassFrame = CommandFrame<{ sawf::CLASS_BYTES + 8 }, sawf_class::Ticket>;
 /// Exact mapped dialog command and CE publication ticket.
 pub type TwtDialogFrame = CommandFrame<{ twt_dialog::MAX_BYTES + 8 }>;
 
@@ -573,6 +581,7 @@ pub(crate) struct Publication {
     capture_invalidated: bool,
     twt_radio: Option<ControlTicket>,
     twt_dialog: Option<TwtCommit>,
+    sawf_class: Option<sawf_class::Ticket>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -593,6 +602,7 @@ enum Purpose {
     Peer(peer::Ticket),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
+    SawfClass(sawf_class::Ticket),
     SpatialReuse {
         vdev_revision: u64,
         rf: bool,
@@ -635,6 +645,15 @@ impl Reservation {
                 management_drain: true,
                 ..
             } => Some(ticket.target()),
+            _ => None,
+        }
+    }
+
+    /// Exact class transaction retaining the global class owner.
+    #[must_use = "cancel or publish with the original class owner"]
+    pub const fn sawf_class_ticket(&self) -> Option<sawf_class::Ticket> {
+        match self.purpose {
+            Purpose::SawfClass(ticket) => Some(ticket),
             _ => None,
         }
     }
@@ -971,6 +990,7 @@ pub struct Transport {
     twt_prepared: Option<TwtPrepared>,
     twt_armed: Option<ControlTicket>,
     twt_published: Option<twt_owner::Published>,
+    sawf_publication: Option<(sawf_class::Ticket, bool)>,
     twt_epoch: Option<NonZeroU64>,
     twt_used: [TwtUse; twt_owner::HANDLES],
     calibration_query: Option<ControlTicket>,
@@ -1031,6 +1051,7 @@ impl TransportSlot {
             twt_prepared: None,
             twt_armed: None,
             twt_published: None,
+            sawf_publication: None,
             twt_epoch: None,
             twt_used: [TwtUse::EMPTY; twt_owner::HANDLES],
             calibration_query: None,
@@ -2658,6 +2679,89 @@ impl Transport {
         })
     }
 
+    /// Reserve the original global SAWF class command and HTC credits
+    /// together. A failed credit reservation cancels the class ticket.
+    ///
+    /// # Errors
+    /// Wrong boot, inactive transport, incompatible class state or credits.
+    pub fn prepare_sawf_class<S, C>(
+        &mut self,
+        owner: &mut sawf_class::Table<S, C>,
+        class: sawf::ClassId,
+    ) -> Result<Option<SawfClassFrame>, Error>
+    where
+        S: DerefMut<Target = [sawf_class::ClassSlot]>,
+        C: DerefMut<Target = [sawf_class::ConsumerSlot]>,
+    {
+        if self.lane != Lane::Running || owner.boot() != self.boot {
+            return Err(Error::ControlState);
+        }
+        let ready = self.runtime_radio()?;
+        let endpoint = ready.plan().endpoint();
+        let limit = usize::from(
+            self.binding(endpoint)
+                .ok_or(Error::UnboundEndpoint)?
+                .max_message,
+        );
+        let mut frame = [0; sawf::CLASS_BYTES + 8];
+        let Some(ticket) = owner
+            .prepare(class, limit, &mut frame[8..])
+            .map_err(Error::SawfClass)?
+        else {
+            return Ok(None);
+        };
+        let cancellation = owner.cancellation(ticket).map_err(Error::SawfClass)?;
+        let bytes = match ticket.action() {
+            sawf_class::Action::Create => sawf::CLASS_BYTES,
+            sawf_class::Action::Disable => sawf::DISABLE_BYTES,
+        };
+        let mut reservation = match self.reserve(endpoint, bytes) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                cancellation.cancel();
+                return Err(error);
+            }
+        };
+        reservation.purpose = Purpose::SawfClass(ticket);
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        Ok(Some(CommandFrame {
+            frame,
+            reservation,
+            ticket,
+        }))
+    }
+
+    /// Keep the original class table exclusively authorized through the
+    /// actual CE commit. Ring backpressure retains both original owners.
+    ///
+    /// # Errors
+    /// Foreign or stale class owner, inactive transport or nested publication.
+    pub fn publish_sawf_class<S, C, R>(
+        &mut self,
+        owner: &mut sawf_class::Table<S, C>,
+        ticket: sawf_class::Ticket,
+        submit: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, Error>
+    where
+        S: DerefMut<Target = [sawf_class::ClassSlot]>,
+        C: DerefMut<Target = [sawf_class::ConsumerSlot]>,
+    {
+        if self.lane != Lane::Running
+            || ticket.boot() != self.boot
+            || self.sawf_publication.is_some()
+        {
+            return Err(Error::InvalidReservation);
+        }
+        self.runtime_radio()?;
+        let commit = owner.authorize(ticket).map_err(Error::SawfClass)?;
+        self.sawf_publication = Some((ticket, false));
+        let result = submit(self);
+        if self.sawf_publication.take() == Some((ticket, true)) {
+            commit.commit();
+        }
+        Ok(result)
+    }
+
     fn check_peer_drain(
         peers: Option<&peer::Registry<'_>>,
         target: VifTarget,
@@ -3271,6 +3375,7 @@ impl Transport {
                     || matches!(id.get(), 0x3e001..=0x3e009)
                     || sr_control::owns_command(payload)
                     || wmi_echo::owns(id)
+                    || matches!(id.get(), 0x49001 | 0x49002)
                     || matches!(
                         id,
                         wmi::MessageId::CAL_VERSION_QUERY
@@ -3373,6 +3478,11 @@ impl Transport {
                 };
                 self.validate_monitor(mode, self.monitor_mode().ok_or(Error::LmacNotReady)?)?;
                 Ok(Some(command))
+            }
+            (Lane::Running, Purpose::SawfClass(ticket))
+                if self.sawf_publication == Some((ticket, false)) =>
+            {
+                Ok(None)
             }
             (
                 Lane::Running,
@@ -3483,6 +3593,7 @@ impl Transport {
                 | Purpose::Peer(_)
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
+                | Purpose::SawfClass(_)
                 | Purpose::SpatialReuse { .. },
             ) => Ok(None),
             _ => Err(Error::ControlState),
@@ -3547,6 +3658,7 @@ impl Transport {
             | Purpose::Peer(_)
             | Purpose::TwtRadio(_)
             | Purpose::TwtDialog(_)
+            | Purpose::SawfClass(_)
             | Purpose::SpatialReuse { .. } => None,
         };
         let state = self.state_mut(reservation.header.endpoint);
@@ -3678,6 +3790,12 @@ impl Transport {
             }
             publication.echo = Some(ticket);
         }
+        if let Purpose::SawfClass(ticket) = reservation.purpose {
+            if publication.sawf_class.is_some() {
+                return Err(Error::InvalidReservation);
+            }
+            publication.sawf_class = Some(ticket);
+        }
         if let Purpose::TwtDialog(ticket) = reservation.purpose {
             if publication.twt_dialog.is_some() {
                 return Err(Error::InvalidReservation);
@@ -3720,6 +3838,9 @@ impl Transport {
             state.reserved -= credits;
         }
         self.vdevs.commit_publications(publication.vdevs);
+        if let Some(ticket) = publication.sawf_class {
+            self.sawf_publication = Some((ticket, true));
+        }
         if let Some(dialog) = publication.twt_dialog {
             self.twt_prepared = None;
             let entry = &mut self.twt_used[usize::from(dialog.handle)];
@@ -3759,7 +3880,10 @@ impl Transport {
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
         if reservation.management_identity().is_some()
-            || matches!(reservation.purpose, Purpose::TwtDialog(_))
+            || matches!(
+                reservation.purpose,
+                Purpose::TwtDialog(_) | Purpose::SawfClass(_)
+            )
         {
             return Err(RetirementError {
                 reason: Error::InvalidReservation,
@@ -3779,7 +3903,47 @@ impl Transport {
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<Option<wmi_key::Receipt>, RetirementError> {
+        if reservation.sawf_class_ticket().is_some() {
+            return Err(RetirementError {
+                reason: Error::InvalidReservation,
+                reservation,
+            });
+        }
         self.retire(reservation, Retirement::Cancelled, peers)
+    }
+
+    /// Retire the exact original class and transport reservations together.
+    /// Generic cancellation cannot consume one without the other.
+    ///
+    /// # Errors
+    /// Wrong owner/boot, stale reservation or invalid transport accounting.
+    pub fn cancel_sawf_class<S, C>(
+        &mut self,
+        owner: &mut sawf_class::Table<S, C>,
+        reservation: Reservation,
+    ) -> Result<(), RetirementError>
+    where
+        S: DerefMut<Target = [sawf_class::ClassSlot]>,
+        C: DerefMut<Target = [sawf_class::ConsumerSlot]>,
+    {
+        let Some(ticket) = reservation.sawf_class_ticket() else {
+            return Err(RetirementError {
+                reason: Error::InvalidReservation,
+                reservation,
+            });
+        };
+        let cancellation = match owner.cancellation(ticket) {
+            Ok(cancellation) => cancellation,
+            Err(error) => {
+                return Err(RetirementError {
+                    reason: Error::SawfClass(error),
+                    reservation,
+                });
+            }
+        };
+        self.retire(reservation, Retirement::Cancelled, None)?;
+        cancellation.cancel();
+        Ok(())
     }
 
     /// Receive one CPU-synchronized CE packet from the current boot.

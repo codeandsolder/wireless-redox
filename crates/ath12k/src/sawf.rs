@@ -6,6 +6,8 @@
 //! peer-wide, and uplink latency changes are relative, not idempotent writes.
 //! The existing transport and peer owners serialize these operations.
 
+pub mod class_owner;
+
 use crate::{
     peer::{self, Registry, Resolved},
     transport::BootIdentity,

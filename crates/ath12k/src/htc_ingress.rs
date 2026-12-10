@@ -611,6 +611,29 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
         }
     }
 
+    /// Retire both original class and HTC reservations after mapping failure
+    /// or closure, without reopening admission.
+    ///
+    /// # Errors
+    /// Returns the original reservation when either owner rejects retirement.
+    pub fn cancel_sawf_class<S, C>(
+        &mut self,
+        owner: &mut crate::sawf::class_owner::Table<S, C>,
+        reservation: Reservation,
+    ) -> Result<(), RetirementError>
+    where
+        S: core::ops::DerefMut<Target = [crate::sawf::class_owner::ClassSlot]>,
+        C: core::ops::DerefMut<Target = [crate::sawf::class_owner::ConsumerSlot]>,
+    {
+        match self.transport.get_mut() {
+            Some(transport) => transport.cancel_sawf_class(owner, reservation),
+            None => Err(RetirementError {
+                reason: transport::Error::ControlState,
+                reservation,
+            }),
+        }
+    }
+
     /// Permanently close the epoch. Retain the existing transport state
     /// until the platform has joined all users and fenced DMA.
     pub const fn close(&mut self) {
