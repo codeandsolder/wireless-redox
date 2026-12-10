@@ -19,7 +19,7 @@ use wireless_ath12k::{
     qmi_download::MAX_DATAGRAM_BYTES,
     qmi_session::{Identity, Ticket},
     qmi_target::{Image, TargetResponse},
-    qrtr::Event as QrtrEvent,
+    qrtr::{Event as QrtrEvent, Phase as SocketPhase},
     transport::BootIdentity,
     wlfw::{self, Backlog, Deferred, Event, Lane, StopOutcome, StopProgress},
 };
@@ -408,17 +408,41 @@ impl<C: Control> State<C> {
         result
     }
 
+    // Both the original socket and the lane must identify the same
+    // running service after the group producer join. No identity can
+    // be reconstructed from a device ID, QRTR node or a later OFF reply.
+    fn diagnostic_origin(&self) -> Result<Identity> {
+        if !self.joined || !self.engine.group.admission().drained() {
+            return Err(EBUSY);
+        }
+        let origin = self
+            .engine
+            .lane
+            .as_ref()
+            .and_then(Lane::diagnostic_origin)
+            .ok_or(ENODEV)?;
+        if self.socket.as_ref().map(Socket::phase) != Some(SocketPhase::Connected(origin)) {
+            return Err(ENODEV);
+        }
+        Ok(origin)
+    }
+
     // Only the original joined service may perform pre-OFF diagnostics.
     // A reply is evidence of that command, not of physical quiescence.
-    fn diagnostic(&mut self, command: diagnostic::Command) -> Outcome<diagnostic::Reply> {
-        if !self.joined || self.engine.group.admission().is_open() {
-            return Err(EBUSY.into());
+    fn diagnostic(
+        &mut self,
+        origin: Identity,
+        command: diagnostic::Command,
+    ) -> Outcome<diagnostic::Reply> {
+        if self.diagnostic_origin()? != origin {
+            return Err(EINVAL.into());
         }
         let lane = self.engine.lane.as_mut().ok_or(ENODEV)?;
         let socket = self.socket.as_mut().ok_or(ENODEV)?;
         let epoch = self.engine.epoch;
         let ticket = lane
             .begin_diagnostic(
+                origin,
                 command,
                 elapsed_ms(epoch),
                 &mut self.engine.output,
@@ -616,7 +640,12 @@ pub(crate) trait Retirement: Send + Sync {
     fn boot(&self) -> BootIdentity;
     fn close(&self);
     fn join(&self) -> Result;
-    fn diagnostic(&self, command: diagnostic::Command) -> Result<diagnostic::Reply>;
+    fn diagnostic_origin(&self) -> Result<Identity>;
+    fn diagnostic(
+        &self,
+        origin: Identity,
+        command: diagnostic::Command,
+    ) -> Result<diagnostic::Reply>;
     fn stop(&self) -> Result<StopOutcome>;
     fn finish(&self) -> Result;
 }
@@ -804,11 +833,19 @@ impl<C: Control> Retirement for Registration<C> {
         Ok(())
     }
 
-    fn diagnostic(&self, command: diagnostic::Command) -> Result<diagnostic::Reply> {
+    fn diagnostic_origin(&self) -> Result<Identity> {
+        self.worker.state.lock().diagnostic_origin()
+    }
+
+    fn diagnostic(
+        &self,
+        origin: Identity,
+        command: diagnostic::Command,
+    ) -> Result<diagnostic::Reply> {
         self.worker
             .state
             .lock()
-            .diagnostic(command)
+            .diagnostic(origin, command)
             .map_err(|reason| {
                 pr_warn!(
                     "ath12k pre-OFF diagnostic failed: {:?} {:?}\n",

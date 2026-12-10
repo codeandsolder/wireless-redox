@@ -544,16 +544,29 @@ fn original_joined_lane_drains_diagnostic_before_off() -> Result<(), String> {
     let mut out = vec![0; MAX_DATAGRAM_BYTES];
     let mut lane = running_lane(&mut out)?;
     let read = Command::Read(RegisterWord::new(0x00a3_c000).ok_or("register")?);
+    assert_eq!(lane.diagnostic_origin(), Some(ORIGIN));
+    let stale = Identity {
+        incarnation: ORIGIN.incarnation.saturating_add(1),
+        ..ORIGIN
+    };
+    assert_eq!(
+        lane.begin_diagnostic(stale, read, 99, &mut out, |_, _| Err(42)),
+        Err(PublishError::Protocol(Error::Identity))
+    );
+    assert_eq!(lane.diagnostic_origin(), Some(ORIGIN));
     let mut wire = Vec::new();
-    let first = check(lane.begin_diagnostic(read, 100, &mut out, |origin, bytes| {
-        assert_eq!(origin, ORIGIN);
-        wire.extend_from_slice(bytes);
-        Ok::<(), ()>(())
-    }))?;
+    let first = check(
+        lane.begin_diagnostic(ORIGIN, read, 100, &mut out, |origin, bytes| {
+            assert_eq!(origin, ORIGIN);
+            wire.extend_from_slice(bytes);
+            Ok::<(), ()>(())
+        }),
+    )?;
     let frame = check(Datagram::parse(&wire))?;
     assert_eq!(frame.header, first.header());
     assert_eq!(frame.header.message, MessageId::ATHDIAG_READ);
     assert_eq!(lane.deadline(), Some(100 + COMMAND_TIMEOUT_MS));
+    assert_eq!(lane.diagnostic_origin(), None);
     assert_eq!(check(lane.diagnostic_reply(first, 101))?, None);
     // Stop and any replacement command must not consume the in-flight
     // diagnostic or allow the service to leave its original running phase.
@@ -563,7 +576,7 @@ fn original_joined_lane_drains_diagnostic_before_off() -> Result<(), String> {
         Err(PublishError::Protocol(Error::Busy))
     );
     assert_eq!(
-        lane.begin_diagnostic(read, 103, &mut out, no_send),
+        lane.begin_diagnostic(ORIGIN, read, 103, &mut out, no_send),
         Err(PublishError::Protocol(Error::Busy))
     );
     let data = [2, 4, 0, 0, 0, 0, 0, 0x10, 6, 0, 4, 0, 1, 0, 0, 0];
@@ -583,6 +596,7 @@ fn original_joined_lane_drains_diagnostic_before_off() -> Result<(), String> {
     check(lane.receive_stopping(ORIGIN, indication(MessageId::REQUEST_MEMORY, MEMORY), 106))?;
     check(lane.receive_stopping(ORIGIN, response(first, &data), 107))?;
     assert_eq!(lane.deadline(), None);
+    assert_eq!(lane.diagnostic_origin(), None);
     assert_eq!(
         lane.stop(108, &mut out, no_send),
         Err(PublishError::Protocol(Error::Busy))
@@ -591,9 +605,11 @@ fn original_joined_lane_drains_diagnostic_before_off() -> Result<(), String> {
         check(lane.diagnostic_reply(first, 109))?,
         Some(Reply::Read(ReadResult::Word(1)))
     );
+    assert_eq!(lane.diagnostic_origin(), Some(ORIGIN));
 
     let mut wire = Vec::new();
     let second = check(lane.begin_diagnostic(
+        ORIGIN,
         Command::Mlo(MloEnable::new(MloRing::RxDmaOut1, 0x43, false).ok_or("ring")?),
         110,
         &mut out,
@@ -638,7 +654,7 @@ fn stop_after_diagnostic(
     let header = check(Datagram::parse(&wire))?.header;
     assert_eq!(header.message, MessageId::WLAN_MODE);
     assert_eq!(
-        lane.begin_diagnostic(read, 117, out, no_send),
+        lane.begin_diagnostic(ORIGIN, read, 117, out, no_send),
         Err(PublishError::Protocol(Error::Busy))
     );
     check(lane.receive_stopping(
@@ -656,7 +672,10 @@ fn stop_after_diagnostic(
         check(lane.stop(119, out, no_send))?,
         StopProgress::Complete(StopOutcome::Off(off)) if off.identity() == ORIGIN
     ));
-    assert!(lane.begin_diagnostic(read, 120, out, no_send).is_err());
+    assert!(
+        lane.begin_diagnostic(ORIGIN, read, 120, out, no_send)
+            .is_err()
+    );
     Ok(())
 }
 
@@ -669,7 +688,8 @@ fn diagnostic_timeout_and_uncertain_send_preclude_further_commands() -> Result<(
     let mut out = vec![0; MAX_DATAGRAM_BYTES];
     let read = Command::Read(RegisterWord::new(0x00a3_c000).ok_or("register")?);
     let mut lane = running_lane(&mut out)?;
-    let ticket = check(lane.begin_diagnostic(read, 100, &mut out, |_, _| Ok::<(), ()>(())))?;
+    let ticket =
+        check(lane.begin_diagnostic(ORIGIN, read, 100, &mut out, |_, _| Ok::<(), ()>(())))?;
     assert_eq!(
         lane.diagnostic_reply(ticket, 100 + COMMAND_TIMEOUT_MS),
         Err(Error::Timeout(ticket))
@@ -681,7 +701,7 @@ fn diagnostic_timeout_and_uncertain_send_preclude_further_commands() -> Result<(
     );
     let no_send = |_, _: &[u8]| Err(42);
     assert_eq!(
-        lane.begin_diagnostic(read, 102 + COMMAND_TIMEOUT_MS, &mut out, no_send),
+        lane.begin_diagnostic(ORIGIN, read, 102 + COMMAND_TIMEOUT_MS, &mut out, no_send),
         Err(PublishError::Protocol(Error::Identity))
     );
     assert_eq!(
@@ -692,7 +712,7 @@ fn diagnostic_timeout_and_uncertain_send_preclude_further_commands() -> Result<(
     let mut lane = running_lane(&mut out)?;
     let Err(PublishError::Socket {
         ticket, error: 42, ..
-    }) = lane.begin_diagnostic(read, 100, &mut out, no_send)
+    }) = lane.begin_diagnostic(ORIGIN, read, 100, &mut out, no_send)
     else {
         return Err("diagnostic send did not fault".into());
     };

@@ -218,6 +218,17 @@ impl<B: AsRef<[u8]>> Lane<B> {
         Ok(())
     }
 
+    /// Identity of the original running service when its diagnostic lane
+    /// is idle. No new service lookup or boot is permitted in retirement.
+    /// The caller still owes the external producer-join barrier.
+    #[must_use]
+    pub const fn diagnostic_origin(&self) -> Option<Identity> {
+        if self.closed || self.flight.is_some() || self.diagnostic.is_some() {
+            return None;
+        }
+        self.boot.running_identity()
+    }
+
     /// Begin one pre-OFF diagnostic operation on the original service.
     /// The caller has already closed host admission and joined ordinary
     /// dispatch. This is not a new socket, a new boot or a DMA fence.
@@ -230,12 +241,13 @@ impl<B: AsRef<[u8]>> Lane<B> {
     /// command on this or another incarnation.
     pub fn begin_diagnostic<E>(
         &mut self,
+        origin: Identity,
         command: diagnostic::Command,
         now: u64,
         out: &mut [u8],
         send: impl FnOnce(Identity, &[u8]) -> Result<(), E>,
     ) -> Result<Ticket, PublishError<E>> {
-        if self.closed {
+        if self.closed || origin != self.boot.identity() {
             return Err(PublishError::Protocol(Error::Identity));
         }
         if self.flight.is_some() || self.diagnostic.is_some() {
