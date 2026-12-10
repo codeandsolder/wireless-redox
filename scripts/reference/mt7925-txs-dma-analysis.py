@@ -140,6 +140,7 @@ def analyze(path):
                 unqualified_joins += 1
                 continue
             row.update(requested_format=(request["txd5"] >> 8) & 1,
+                       request_txd5=request["txd5"],
                        report_format=v["format"], request_host_us=request_time,
                        payload_length=v["length"])
             joins.append(row)
