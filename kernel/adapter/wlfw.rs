@@ -14,7 +14,7 @@ use kernel::{
     workqueue::{self, DelayedWork, WorkItem},
 };
 use wireless_ath12k::{
-    firmware_boot::{HostSettings, M3Loader, MemoryMode, Phase},
+    firmware_boot::{Boot, HostSettings, M3Loader, MemoryMode, Phase},
     qmi::{Datagram, Kind, MessageId},
     qmi_download::MAX_DATAGRAM_BYTES,
     qmi_session::{Identity, Ticket},
@@ -82,8 +82,15 @@ pub(crate) trait Control: Send + 'static {
     /// Progress upper-layer operations only after all native WMI/HTT,
     /// packet, LMAC and NAPI startup steps have completed across the group.
     /// Runs under the group publication gate: do not reenter it or join
-    /// callbacks. Return true only if another pass can progress.
-    fn runtime(&mut self, hif: &hif_start::Owner<Self::Protocol>) -> Result<bool>;
+    /// callbacks. The original boot is borrowed read-only so consumers
+    /// can inspect retained board/calibration provenance without reopening
+    /// files or retaining a pointer beyond this serialized pass.
+    /// Return true only if another pass can progress.
+    fn runtime(
+        &mut self,
+        hif: &hif_start::Owner<Self::Protocol>,
+        boot: &Boot<File>,
+    ) -> Result<bool>;
     /// Explicit RX decapsulation policy; independent of factory-test metadata.
     fn decap(&self) -> wireless_ath12k::wmi_init::Decap;
     fn logging(&self) -> bool;
@@ -317,7 +324,9 @@ impl<C: Control> Engine<C> {
                     hif_start::Progress::Advanced => Ok(true),
                     hif_start::Progress::Runtime => self
                         .group
-                        .startup(boot.identity().boot, |_, _| self.control.runtime(&self.hif))?
+                        .startup(boot.identity().boot, |_, _| {
+                            self.control.runtime(&self.hif, boot)
+                        })?
                         .map_err(Failure::Kernel),
                 };
             }

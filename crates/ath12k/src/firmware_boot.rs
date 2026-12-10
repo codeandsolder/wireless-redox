@@ -371,6 +371,8 @@ pub struct BoardProvenance<'a, B> {
     pub calibration_source: Option<&'a B>,
     /// Correlated calibration transaction state.
     pub calibration: CalibrationState,
+    /// Original firmware-reported version check, if received in this boot.
+    pub firmware_version: Option<crate::wmi_calibration::Observation>,
 }
 
 /// The sole QMI command owner for one boot.
@@ -393,6 +395,7 @@ pub struct Boot<B> {
     board: Option<B>,
     calibration: Option<B>,
     calibration_state: CalibrationState,
+    firmware_version: Option<crate::wmi_calibration::Observation>,
     hif: Option<ce_hw::Ready>,
     transport_started: bool,
 }
@@ -418,6 +421,7 @@ impl<B: AsRef<[u8]>> Boot<B> {
                 Calibration::None => CalibrationState::NotRequested,
                 Calibration::Optional | Calibration::Required => CalibrationState::Pending,
             },
+            firmware_version: None,
             hif: None,
             transport_started: false,
         }
@@ -499,7 +503,33 @@ impl<B: AsRef<[u8]>> Boot<B> {
             board_source,
             calibration_source: self.calibration.as_ref(),
             calibration: self.calibration_state,
+            firmware_version: self.firmware_version,
         }))
+    }
+
+    /// Retain the report from the same acknowledged physical boot. The
+    /// typed observation can only originate in the one-shot WMI owner.
+    /// Returns true for the first accepted report, false for the same
+    /// retained report on a later pass.
+    ///
+    /// # Errors
+    /// Rejects a different firmware epoch, an inactive boot or an attempt
+    /// to replace an already retained observation.
+    pub fn observe_calibration_version(
+        &mut self,
+        observation: crate::wmi_calibration::Observation,
+    ) -> Result<bool, Error> {
+        self.require(Phase::Running)?;
+        if !self.transport_started
+            || self.running_identity().is_none()
+            || observation.boot() != self.identity().boot
+            || self
+                .firmware_version
+                .is_some_and(|previous| previous != observation)
+        {
+            return Err(Error::WrongRequest);
+        }
+        Ok(self.firmware_version.replace(observation).is_none())
     }
 
     /// The CMEM aperture comes from the current correlated target reply,
