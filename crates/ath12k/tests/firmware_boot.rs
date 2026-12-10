@@ -349,7 +349,10 @@ fn dynamic_split_retry_and_early_indications_preserve_order() -> Result<(), Stri
     Ok(())
 }
 
-fn fixed_target(policy: Policy, payload: &[u8]) -> Result<Boot<&'static [u8]>, String> {
+fn fixed_target_before_board(
+    policy: Policy,
+    payload: &[u8],
+) -> Result<Boot<&'static [u8]>, String> {
     let mut boot = discover(Policy {
         memory: MemoryMode::Fixed,
         ..policy
@@ -394,8 +397,76 @@ fn fixed_target(policy: Policy, payload: &[u8]) -> Result<Boot<&'static [u8]>, S
     accept(&mut boot, ticket, GOOD)?;
     target(&mut boot, payload)?;
     file(&mut boot, BoardKind::Regdb)?;
+    Ok(boot)
+}
+
+fn fixed_target(policy: Policy, payload: &[u8]) -> Result<Boot<&'static [u8]>, String> {
+    let mut boot = fixed_target_before_board(policy, payload)?;
     file(&mut boot, BoardKind::Binary)?;
     Ok(boot)
+}
+
+#[test]
+fn rejected_board_receipt_borrows_complete_original_artifact() -> Result<(), String> {
+    let mut boot = fixed_target_before_board(POLICY, GOOD)?;
+    check(boot.start_file(File::Board {
+        board_id: 0xff,
+        kind: BoardKind::Binary,
+        bytes: &IPQ_BOARD,
+    }))?;
+    let mut out = vec![0; MAX_DATAGRAM_BYTES];
+    let (first, _) = check(boot.prepare_file(&mut out))?;
+    accept(&mut boot, first, GOOD)?;
+    let (terminal, _) = check(boot.prepare_file(&mut out))?;
+    check(boot.publish(terminal))?;
+    assert_eq!(
+        boot.response(ORIGIN, reply(terminal, DENIED)),
+        Err(Error::Download(qmi_download::Error::Rejected(
+            FirmwareResult {
+                result: 1,
+                error: 23,
+            }
+        )))
+    );
+    let (receipt, source) = boot.failed_file().ok_or("missing board rejection")?;
+    assert_eq!(receipt.ticket(), terminal);
+    assert_eq!(receipt.acknowledged_bytes(), u32::from(CHUNK_BYTES));
+    assert!(core::ptr::eq(
+        *source.ok_or("missing original board")?,
+        IPQ_BOARD.as_slice()
+    ));
+    assert!(check(boot.board_provenance())?.is_none());
+    Ok(())
+}
+
+#[test]
+fn rejected_required_eeprom_has_no_host_artifact() -> Result<(), String> {
+    let mut boot = fixed_target(
+        Policy {
+            calibration: Calibration::Required,
+            ..POLICY
+        },
+        &[2, 4, 0, 0, 0, 0, 0, 0x19, 4, 0, 1, 0, 0, 0],
+    )?;
+    check(boot.start_file(File::Eeprom { board_id: 0xff }))?;
+    let mut out = vec![0; MAX_DATAGRAM_BYTES];
+    let (ticket, _) = check(boot.prepare_file(&mut out))?;
+    check(boot.publish(ticket))?;
+    assert_eq!(
+        boot.response(ORIGIN, reply(ticket, DENIED)),
+        Err(Error::Download(qmi_download::Error::Rejected(
+            FirmwareResult {
+                result: 1,
+                error: 23,
+            }
+        )))
+    );
+    let (receipt, source) = boot.failed_file().ok_or("missing EEPROM rejection")?;
+    assert_eq!(receipt.kind(), DownloadKind::Eeprom { board_id: 0xff });
+    assert_eq!(receipt.ticket(), ticket);
+    assert_eq!(receipt.acknowledged_bytes(), 0);
+    assert!(source.is_none());
+    Ok(())
 }
 
 #[test]
@@ -466,7 +537,7 @@ fn required_calibration_and_uncertain_publication_are_terminal() -> Result<(), S
         Err(Error::WrongPhase(Phase::Faulted))
     );
     assert!(boot.prepare_file(&mut out).is_err());
-    assert_eq!(boot.failed_file_receipt(), None);
+    assert_eq!(boot.failed_file(), None);
     Ok(())
 }
 
@@ -487,7 +558,7 @@ fn required_rejection_keeps_terminal_receipt_without_claiming_completion() -> Re
     let mut out = vec![0; MAX_DATAGRAM_BYTES];
     let (first, _) = check(boot.prepare_file(&mut out))?;
     accept(&mut boot, first, GOOD)?;
-    assert_eq!(boot.failed_file_receipt(), None);
+    assert_eq!(boot.failed_file(), None);
     let (terminal, _) = check(boot.prepare_file(&mut out))?;
     check(boot.publish(terminal))?;
     let result = FirmwareResult {
@@ -499,9 +570,11 @@ fn required_rejection_keeps_terminal_receipt_without_claiming_completion() -> Re
         Err(Error::Download(qmi_download::Error::Rejected(result)))
     );
     assert_eq!(boot.phase(), Phase::Faulted);
-    let receipt = boot
-        .failed_file_receipt()
-        .ok_or("missing required rejection")?;
+    let (receipt, source) = boot.failed_file().ok_or("missing required rejection")?;
+    assert!(core::ptr::eq(
+        *source.ok_or("missing original failed artifact")?,
+        IPQ_CAL.as_slice()
+    ));
     assert_eq!(receipt.ticket(), terminal);
     assert_eq!(
         receipt.kind(),
@@ -1049,12 +1122,12 @@ fn rejected_host_bytes_are_retained_without_claiming_application() -> Result<(),
         &IPQ_CAL
     );
     assert_eq!(boot.phase(), Phase::M3);
-    assert_eq!(boot.failed_file_receipt(), None);
+    assert_eq!(boot.failed_file(), None);
     let (ticket, _) = check(boot.prepare_image(Image::RemoteprocM3, &mut out))?;
     check(boot.publish(ticket))?;
     check(boot.fault(ticket))?;
     assert_eq!(boot.phase(), Phase::Faulted);
-    assert_eq!(boot.failed_file_receipt(), None);
+    assert_eq!(boot.failed_file(), None);
     Ok(())
 }
 
