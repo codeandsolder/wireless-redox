@@ -420,7 +420,7 @@ mod lifecycle_check {
     static QUALIFY_HMINFO: for<'a> unsafe fn(
         &mut Live<'_>,
         wireless_mt7925::hminfo::Probe,
-        &'a mut [u8; wireless_mt7925::hminfo::RESPONSE_LEN],
+        &'a mut wireless_mt7925::hminfo::Capture<'_>,
     ) -> core::result::Result<
         wireless_mt7925::hminfo::Exchange<'a>, mt7925_setup::DiagnosticFailure,
     > = qualify_hminfo;
@@ -428,7 +428,7 @@ mod lifecycle_check {
     unsafe fn qualify_hminfo<'a>(
         live: &mut Live<'_>,
         probe: wireless_mt7925::hminfo::Probe,
-        output: &'a mut [u8; wireless_mt7925::hminfo::RESPONSE_LEN],
+        output: &'a mut wireless_mt7925::hminfo::Capture<'_>,
     ) -> core::result::Result<
         wireless_mt7925::hminfo::Exchange<'a>, mt7925_setup::DiagnosticFailure,
     > {

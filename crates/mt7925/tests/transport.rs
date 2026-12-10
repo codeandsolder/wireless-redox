@@ -951,16 +951,17 @@ fn diagnostic_exchange_uses_original_ticket_and_admission_not_queued_sequence() 
     let mut session = Session::new(EPOCH);
     let mut scratch = [0; 512];
     let mut output = [0xab; hminfo::RESPONSE_LEN];
+    let mut capture = hminfo::Capture::new(&mut output);
     {
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         let receipt = Probe::Control
-            .exchange(&mut transport, boundary, &mut output)
+            .exchange(&mut transport, boundary, &mut capture)
             .map_err(|e| format!("{e:?}"))?;
-        assert_eq!(receipt.probe(), Probe::Control);
-        assert_eq!(receipt.ticket().sequence().get(), 1);
-        assert_eq!(receipt.origin().serial().get(), 5);
-        assert_eq!(receipt.origin().ring(), RingKind::RxData);
-        assert_eq!(receipt.origin().stamp().ticks, 7);
+        assert_eq!(receipt.matched().probe(), Probe::Control);
+        assert_eq!(receipt.matched().ticket().sequence().get(), 1);
+        assert_eq!(receipt.matched().origin().serial().get(), 5);
+        assert_eq!(receipt.matched().origin().ring(), RingKind::RxData);
+        assert_eq!(receipt.matched().origin().stamp().ticks, 7);
         assert_eq!(receipt.packet().as_slice(), fresh.data);
         assert_eq!(
             receipt.record().map_err(|e| format!("{e:?}"))?.data,
@@ -1000,13 +1001,14 @@ fn diagnostic_exchange_validates_complete_selected_snapshot_and_faults_on_reject
         let mut session = Session::new(EPOCH);
         let mut scratch = [0; 512];
         let mut output = [0xab; hminfo::RESPONSE_LEN];
+        let mut capture = hminfo::Capture::new(&mut output);
         let frame = diagnostic(1, Some(data));
         link.queue.push_back(frame.clone());
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
-        let result = probe.exchange(&mut transport, boundary, &mut output);
+        let result = probe.exchange(&mut transport, boundary, &mut capture);
         if expected {
             let receipt = result.map_err(|e| format!("{e:?}"))?;
-            assert_eq!(receipt.probe(), probe);
+            assert_eq!(receipt.matched().probe(), probe);
             assert_eq!(receipt.packet().as_slice(), frame.data);
             assert!(transport.is_idle());
         } else {
@@ -1014,7 +1016,8 @@ fn diagnostic_exchange_validates_complete_selected_snapshot_and_faults_on_reject
                 result,
                 Err(CheckedFailure::Rejected(hminfo::Error::Snapshot))
             );
-            assert_eq!(output, [0xab; hminfo::RESPONSE_LEN]);
+            assert_eq!(capture.packet(), Some(frame.data.as_slice()));
+            assert_eq!(capture.qualified(), Err(hminfo::Error::Snapshot));
             assert_eq!(
                 transport.send(CMD, &[]),
                 Err(Error::Session(session::Error::RecoveryRequired))
@@ -1070,9 +1073,10 @@ fn diagnostic_boundary_epoch_clock_timeout_and_malformed_envelope() -> Result<()
         }
         let mut scratch = [0; 512];
         let mut output = [0xab; hminfo::RESPONSE_LEN];
+        let mut capture = hminfo::Capture::new(&mut output);
         let mut session = Session::new(EPOCH);
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
-        let result = Probe::Control.exchange(&mut transport, boundary, &mut output);
+        let result = Probe::Control.exchange(&mut transport, boundary, &mut capture);
         match case {
             0 | 1 => assert_eq!(
                 result,
@@ -1084,9 +1088,126 @@ fn diagnostic_boundary_epoch_clock_timeout_and_malformed_envelope() -> Result<()
                 Err(CheckedFailure::Rejected(hminfo::Error::Envelope))
             ),
         }
-        assert_eq!(output, [0xab; hminfo::RESPONSE_LEN]);
+        if case == 3 {
+            assert_eq!(capture.packet().map(|bytes| bytes[0]), Some(0));
+            assert_eq!(capture.qualified(), Err(hminfo::Error::Envelope));
+        } else {
+            assert_eq!(capture.packet(), None);
+            assert_eq!(capture.matched(), None);
+        }
         assert_eq!(transport.is_idle(), case == 0);
         assert_eq!(link.writes.len(), usize::from(case != 0));
     }
+    Ok(())
+}
+
+#[test]
+fn diagnostic_capture_retains_exact_rejected_extent_and_clears_previous_evidence()
+-> Result<(), String> {
+    use wireless_mt7925::{
+        hminfo::{self, Probe},
+        transport::CheckedFailure,
+    };
+    let mut link = Mock::default();
+    let boundary = link.ingress.boundary();
+    let first = diagnostic(1, None);
+    let mut oversized = diagnostic(2, None);
+    oversized.data.extend_from_slice(&[0x5a; 32]);
+    link.queue.extend([first, oversized.clone()]);
+    let mut session = Session::new(EPOCH);
+    let mut scratch = [0; 512];
+    let mut storage = [0xab; hminfo::RESPONSE_LEN];
+    let mut capture = hminfo::Capture::new(&mut storage);
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    Probe::Control
+        .exchange(&mut transport, boundary, &mut capture)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        capture
+            .qualified()
+            .map_err(|e| format!("{e:?}"))?
+            .matched()
+            .ticket()
+            .sequence()
+            .get(),
+        1
+    );
+    // Original admission boundary for the next command. This test has
+    // exclusive producer ownership; no old response can arrive later.
+    let boundary = link.ingress.boundary();
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    let needed = oversized.data.len();
+    assert_eq!(
+        Probe::Control.exchange(&mut transport, boundary, &mut capture),
+        Err(CheckedFailure::Rejected(hminfo::Error::CaptureCapacity {
+            needed
+        }))
+    );
+    assert_eq!(capture.packet(), None);
+    let matched = capture.matched().ok_or("lost oversize reply identity")?;
+    assert_eq!(matched.extent(), needed);
+    assert_eq!(matched.ticket().sequence().get(), 2);
+    assert_eq!(
+        capture.qualified(),
+        Err(hminfo::Error::CaptureCapacity { needed })
+    );
+    assert!(!transport.is_idle());
+    // The failed new invocation must not accidentally expose the prior
+    // accepted packet as its own response.
+    assert_eq!(
+        Probe::Control.exchange(&mut transport, boundary, &mut capture),
+        Err(CheckedFailure::Transport(Error::Session(
+            session::Error::RecoveryRequired
+        )))
+    );
+    assert_eq!(capture.matched(), None);
+    assert_eq!(capture.packet(), None);
+    assert_eq!(capture.qualified(), Err(hminfo::Error::NoCapture));
+    Ok(())
+}
+
+#[test]
+fn diagnostic_reused_wire_sequence_cannot_match_preexisting_reply() -> Result<(), String> {
+    use wireless_mt7925::hminfo::{self, Probe};
+
+    let mut link = Mock::default();
+    let mut session = Session::new(EPOCH);
+    let mut scratch = [0; 512];
+    let mut storage = [0; hminfo::RESPONSE_LEN];
+    let mut capture = hminfo::Capture::new(&mut storage);
+
+    let boundary = link.ingress.boundary();
+    link.queue.push_back(diagnostic(1, None));
+    let first = {
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        let receipt = Probe::Control
+            .exchange(&mut transport, boundary, &mut capture)
+            .map_err(|e| format!("{e:?}"))?;
+        let first = receipt.matched();
+        for _ in 0..14 {
+            transport.send(CMD, &[]).map_err(|e| format!("{e:?}"))?;
+        }
+        first
+    };
+    let mut previous = diagnostic(1, Some(b"stale\0"));
+    previous.origin = Some(
+        link.ingress
+            .stamp(RingKind::RxMcu, link.clock)
+            .map_err(|e| format!("{e:?}"))?,
+    );
+    let boundary = link.ingress.boundary();
+    link.queue.extend([previous, diagnostic(1, None)]);
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    let second = Probe::Control
+        .exchange(&mut transport, boundary, &mut capture)
+        .map_err(|e| format!("{e:?}"))?
+        .matched();
+    assert_eq!(first.ticket().sequence(), second.ticket().sequence());
+    assert_ne!(first.ticket(), second.ticket());
+    assert_ne!(first.origin(), second.origin());
+    assert!(transport.is_idle());
+    capture.clear();
+    assert_eq!(capture.qualified(), Err(hminfo::Error::NoCapture));
+    assert_eq!(capture.packet(), None);
     Ok(())
 }

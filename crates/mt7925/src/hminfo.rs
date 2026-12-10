@@ -13,7 +13,7 @@ use crate::{
     mcu_rx::{Boundary, Origin},
     session::{Reply, Ticket},
     tlv,
-    transport::{CheckedFailure, Link, SessionTransport},
+    transport::{CheckedFailure, Link, SessionTransport, Solicited},
 };
 
 /// Firmware chip-configuration event identifier, in the unified namespace.
@@ -46,6 +46,13 @@ pub enum Error {
     Envelope,
     /// Response sequence is not the original request's sequence.
     Sequence,
+    /// No matching response was captured for this invocation.
+    NoCapture,
+    /// The matching frame exceeded caller-owned evidence storage.
+    CaptureCapacity {
+        /// Exact required byte extent; no truncation was performed.
+        needed: usize,
+    },
 }
 
 impl From<tlv::Error> for Error {
@@ -232,17 +239,16 @@ impl Probe {
     }
 }
 
-/// A validated laboratory exchange, retaining the exact original ticket,
-/// receive admission and raw packet in caller-owned storage.
+/// Original matching solicited response identity, independent of validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Exchange<'a> {
+pub struct Matched {
     probe: Probe,
     ticket: Ticket,
     origin: Origin,
-    packet: &'a [u8; RESPONSE_LEN],
+    extent: usize,
 }
 
-impl<'a> Exchange<'a> {
+impl Matched {
     /// Original fixed probe, independent of the returned text.
     #[must_use]
     pub const fn probe(self) -> Probe {
@@ -261,6 +267,105 @@ impl<'a> Exchange<'a> {
         self.origin
     }
 
+    /// Full original response extent, including RX descriptor.
+    #[must_use]
+    pub const fn extent(self) -> usize {
+        self.extent
+    }
+}
+
+/// Caller-owned capture storage.
+///
+/// A matching response is retained even if its envelope or snapshot fails qualification. Oversize replies retain
+/// their metadata but never expose truncated or previous packet bytes.
+#[derive(Debug)]
+pub struct Capture<'a> {
+    storage: &'a mut [u8],
+    matched: Option<Matched>,
+}
+
+impl<'a> Capture<'a> {
+    /// Borrow reusable evidence storage; size it for the original receive
+    /// extent, not only the expected diagnostic record size.
+    #[must_use]
+    pub const fn new(storage: &'a mut [u8]) -> Self {
+        Self {
+            storage,
+            matched: None,
+        }
+    }
+
+    /// Discard the previous invocation's evidence before starting preflight.
+    pub const fn clear(&mut self) {
+        self.matched = None;
+    }
+
+    /// Original response identity, including an oversize rejected reply.
+    #[must_use]
+    pub const fn matched(&self) -> Option<Matched> {
+        self.matched
+    }
+
+    /// Entire matching response, even if its format was rejected.
+    /// No data is available for an absent or oversize reply.
+    #[must_use]
+    pub fn packet(&self) -> Option<&[u8]> {
+        self.storage.get(..self.matched?.extent)
+    }
+
+    fn retain(&mut self, probe: Probe, response: Solicited<'_>) -> Result<(), Error> {
+        let packet = response.packet();
+        self.matched = Some(Matched {
+            probe,
+            ticket: response.ticket(),
+            origin: *response.origin(),
+            extent: packet.len(),
+        });
+        let destination = self
+            .storage
+            .get_mut(..packet.len())
+            .ok_or(Error::CaptureCapacity {
+                needed: packet.len(),
+            })?;
+        destination.copy_from_slice(packet);
+        Ok(())
+    }
+
+    /// Validate the complete retained response against its original probe.
+    ///
+    /// # Errors
+    /// No captured frame, insufficient capacity, wrong response envelope
+    /// or incomplete/unexpected diagnostic snapshot.
+    pub fn qualified(&self) -> Result<Exchange<'_>, Error> {
+        let matched = self.matched.ok_or(Error::NoCapture)?;
+        let packet = self.packet().ok_or(Error::CaptureCapacity {
+            needed: matched.extent,
+        })?;
+        let record = captured_response(packet, matched.ticket.sequence())?;
+        if let Some(selector) = matched.probe.selector() {
+            record.snapshot(selector)?;
+        } else if record.data != b"string\0" {
+            return Err(Error::Snapshot);
+        }
+        let packet = packet.try_into().map_err(|_| Error::Envelope)?;
+        Ok(Exchange { matched, packet })
+    }
+}
+
+/// A complete validated laboratory exchange, borrowing its original capture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Exchange<'a> {
+    matched: Matched,
+    packet: &'a [u8; RESPONSE_LEN],
+}
+
+impl<'a> Exchange<'a> {
+    /// Original request and physical receive admission.
+    #[must_use]
+    pub const fn matched(self) -> Matched {
+        self.matched
+    }
+
     /// Retained exact original RX packet.
     #[must_use]
     pub const fn packet(self) -> &'a [u8; RESPONSE_LEN] {
@@ -272,7 +377,7 @@ impl<'a> Exchange<'a> {
     /// # Errors
     /// The original diagnostic record cannot be decoded.
     pub fn record(self) -> Result<Record<'a>, Error> {
-        captured_response(self.packet, self.ticket.sequence())
+        captured_response(self.packet, self.matched.ticket.sequence())
     }
 }
 
@@ -282,7 +387,9 @@ impl Probe {
     /// The caller must own the original serialized command session, sample
     /// its mailbox boundary and qualify the exact firmware/producer fence.
     /// No automatic retries or normal-operation polling are provided.
-    /// The response storage is changed only for a complete validated result.
+    /// The original matching response remains in the capture even when
+    /// validation rejects it; old evidence is inaccessible after a new
+    /// invocation until that invocation matches a response.
     ///
     /// # Errors
     /// Publication, original response ownership, protocol or format failed.
@@ -291,30 +398,17 @@ impl Probe {
         self,
         transport: &mut SessionTransport<'_, L>,
         boundary: Boundary,
-        output: &'a mut [u8; RESPONSE_LEN],
+        capture: &'a mut Capture<'_>,
     ) -> Result<Exchange<'a>, CheckedFailure<L::Error, Error>> {
+        capture.clear();
         transport.transact_checked(
             PROBE_COMMAND,
             Reply::Event(EVENT),
             &self.encode(),
             boundary,
-            |response| {
-                let ticket = response.ticket();
-                let record = captured_response(response.packet(), ticket.sequence())?;
-                if let Some(selector) = self.selector() {
-                    record.snapshot(selector)?;
-                } else if record.data != b"string\0" {
-                    return Err(Error::Snapshot);
-                }
-                let packet: &[u8; RESPONSE_LEN] =
-                    response.packet().try_into().map_err(|_| Error::Envelope)?;
-                output.copy_from_slice(packet);
-                Ok(Exchange {
-                    probe: self,
-                    ticket,
-                    origin: *response.origin(),
-                    packet: output,
-                })
+            move |response| {
+                capture.retain(self, response)?;
+                capture.qualified()
             },
         )
     }

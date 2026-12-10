@@ -468,7 +468,7 @@ where
     pub(crate) unsafe fn qualify_hminfo<'a>(
         &mut self,
         probe: wireless_mt7925::hminfo::Probe,
-        output: &'a mut [u8; wireless_mt7925::hminfo::RESPONSE_LEN],
+        output: &'a mut wireless_mt7925::hminfo::Capture<'_>,
     ) -> core::result::Result<wireless_mt7925::hminfo::Exchange<'a>, mt7925_setup::DiagnosticFailure> {
         // SAFETY: the original Port owner supplies the qualification and
         // physical response producer exclusion described above.

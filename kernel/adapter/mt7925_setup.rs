@@ -231,8 +231,9 @@ impl Context {
         &self,
         engine: &Engine<EV, S, D, F>,
         probe: wireless_mt7925::hminfo::Probe,
-        output: &'a mut [u8; wireless_mt7925::hminfo::RESPONSE_LEN],
+        output: &'a mut wireless_mt7925::hminfo::Capture<'_>,
     ) -> core::result::Result<wireless_mt7925::hminfo::Exchange<'a>, DiagnosticFailure> {
+        output.clear();
         if !self.ready_for(self.resources.epoch()) || !engine.matches_mailbox(&self.mailbox) {
             return Err(DiagnosticFailure::Kernel(EBUSY));
         }
