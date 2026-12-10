@@ -2076,3 +2076,16 @@ Verifier: 11649 complete events, no early coherent frees,
 Original AP, configuration and boot restored. All three remoteprocs
 running after restoration. Hardware lease released. This is a
 qualified negative observation, not a DMA fence.
+
+Mode 11 initial early observation (source 2eb59033, candidate
+308b78b9a0462506f44e5137b3900c9ab813d2a520e42ca8ffb5f666c823253d)
+issued TQM CONTROL reads on both original handles after paired
+OFF/join but before any additional host halt/gate writes. Both
+returned -110 and no value. Receipt
+wave7-fence-354-20261210-fw-early/cycle.txt SHA256
+8fea0d94a1e536eeab28060f2fa81c501b97e881acdcc8b257464794404e4494.
+11645 complete events, no early coherent frees, 4/5 early streaming
+unmaps, 180 coherent frees per member. AP and original boot restored.
+This rules out later halt requests as necessary for the observed
+timeout, but does not yet isolate OFF versus CE join or validate
+the stock-session reader before OFF.
