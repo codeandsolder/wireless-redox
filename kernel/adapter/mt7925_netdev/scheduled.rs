@@ -67,11 +67,46 @@ struct WaveformGrant {
 pub(crate) struct ClientReservation {
     network: rf::NetworkGrant,
     grants: KVVec<Option<rf::Grant>>,
+    lifetime: rf::network::ClientLifetime,
 }
 
 impl ClientReservation {
     pub(crate) fn primary(&self) -> Result<rf::Grant> {
         self.grants.first().copied().flatten().ok_or(EINVAL)
+    }
+
+    /// Next independent RF deadline for this complete client set.
+    pub(crate) fn deadline<R: rf::PolicyProvider>(
+        &self,
+        owner: &mut rf::Owner<'_, R>,
+        now: u64,
+    ) -> core::result::Result<Option<u64>, rf::Error> {
+        owner.client_set_deadline(self.network, self.grants.as_slice(), now)
+    }
+
+    /// Requalify the complete original set from the actual admitted AP
+    /// beacon. Changed class/geometry/power is not an expiry-only change.
+    /// An older deferred observation never renews or revokes the set.
+    #[inline(never)]
+    pub(crate) fn renew_beacon<R: rf::PolicyProvider>(
+        &mut self,
+        owner: &mut rf::Owner<'_, R>,
+        frame: &wireless_mac80211::pmf::Admitted<'_>,
+        primary: wireless_ieee80211::channel::Channel,
+        seen_ms: u64,
+        now: u64,
+    ) -> core::result::Result<(), rf::Error> {
+        self.lifetime.renew(
+            owner,
+            &mut self.network,
+            self.grants.as_mut_slice(),
+            rf::network::Beacon {
+                frame,
+                primary,
+                seen_ms,
+            },
+            now,
+        )
     }
 
     /// Close all current admission before stopping the original producers.
@@ -299,11 +334,8 @@ impl Proofs {
         if channel.second.is_some() || definition(channel, evidence.channel)? != evidence.channel {
             return Err(EINVAL);
         }
-        let expires_ms = evidence.expires_ms.min(board.expires_ms());
-        let evidence = rf::NetworkEvidence {
-            expires_ms,
-            ..evidence
-        };
+        let (lifetime, evidence) =
+            rf::network::ClientLifetime::new(evidence, board.expires_ms()).map_err(rf_errno)?;
         let mut requests = KVVec::new();
         let mut permits = KVVec::new();
         let mut primary = None;
@@ -331,6 +363,7 @@ impl Proofs {
             evidence,
             requests.as_slice(),
             permits.as_slice(),
+            lifetime,
             now,
         )?;
         if receipt.primary()?.context.channel != evidence.channel {
@@ -356,6 +389,7 @@ impl Proofs {
         evidence: rf::NetworkEvidence,
         requests: &[rf::ClientWaveform],
         permits: &[Permit],
+        lifetime: rf::network::ClientLifetime,
         now: u64,
     ) -> Result<(ClientReservation, Arc<Self>)> {
         if interface.epoch.device != owner.radio()
@@ -381,7 +415,11 @@ impl Proofs {
         let network = owner
             .reserve_client_set(evidence, requests, grants.as_mut_slice(), now)
             .map_err(rf_errno)?;
-        let mut reservation = ClientReservation { network, grants };
+        let mut reservation = ClientReservation {
+            network,
+            grants,
+            lifetime,
+        };
         let build = (|| {
             for (slot, permit) in reservation.grants.iter().zip(permits) {
                 let grant = slot.ok_or(EINVAL)?;
@@ -440,18 +478,19 @@ impl Proofs {
     }
 
     /// Check against the original shared owner at the doorbell, rather than
-    /// merely trusting the retained grant snapshots. Expiry-only renewal of
-    /// an independently retained fallback also requires a fresh proof set.
+    /// merely trusting the retained grant snapshots. The immutable
+    /// projection describes acknowledged physical constraints, not a
+    /// second expiry authority; live expiry-only extensions preserve it.
     pub(crate) fn validate<R: rf::PolicyProvider>(
         &self,
         rf: &mut rf::Owner<'_, R>,
         now: u64,
     ) -> Result {
         for entry in self.waveforms.iter() {
-            if rf
+            if !rf
                 .validate(entry.grant.ticket, true, now)
                 .map_err(|_| EACCES)?
-                != &entry.grant
+                .extends(&entry.grant)
             {
                 return Err(EACCES);
             }

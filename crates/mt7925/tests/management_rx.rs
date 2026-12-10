@@ -199,6 +199,114 @@ fn capture(source: Source, link: Link, bytes: &[u8]) -> TestResult<Capture> {
     check(capture_rx(source, &metadata(link), bytes, &EMPTY_KEYS))
 }
 
+const fn parent_beacon_metadata(interface: Station, link: Link) -> Metadata {
+    Metadata {
+        wlan: interface.wlan,
+        address_type: 3,
+        ..metadata(link)
+    }
+}
+
+#[test]
+fn parent_beacon_retains_original_descriptor_and_live_peer() -> TestResult {
+    let (mut registry, interface, link, mut native, prep) = fixture()?;
+    let rx = parent_beacon_metadata(interface, link);
+    let bytes = frame(8, true, &[0; 12]);
+    let source = check(Source::interface_beacon(
+        &registry,
+        EPOCH,
+        &rx,
+        &bytes[..24],
+        core::iter::once(link),
+    ))?;
+    assert_eq!(source, check(Source::new(&registry, link))?);
+    let captured = check(capture_rx(source, &rx, &bytes, &EMPTY_KEYS))?;
+    assert_eq!(captured.descriptor(), interface);
+    assert_eq!(capture(source, link, &bytes)?.descriptor(), link.station);
+    let binding = check(Binding::new(source, interface, &native))?;
+    establish(binding, source, link, &mut native, prep)?;
+    assert_eq!(
+        check(receive(
+            binding,
+            captured,
+            &mut native,
+            &admitted(&bytes, None)?,
+            6
+        ))?,
+        Effect::NONE
+    );
+    verify_protected_beacon(binding, source, link, &mut native, &rx)?;
+    check(registry.close(link.station))?;
+    assert_eq!(source.check(&registry, link), Err(Error::Stale));
+    assert_eq!(
+        Source::interface_beacon(&registry, EPOCH, &rx, &bytes[..24], core::iter::once(link)),
+        Err(Error::Stale)
+    );
+    Ok(())
+}
+
+#[test]
+fn interface_route_rejects_unowned_ambiguous_and_nonbeacon_frames() -> TestResult {
+    let (mut registry, interface, link, _, _) = fixture()?;
+    let other = check(registry.reserve_interface())?;
+    active(&mut registry, other)?;
+    let rx = parent_beacon_metadata(interface, link);
+    let source = check(Source::new(&registry, link))?;
+    let bytes = frame(8, true, &[0; 12]);
+    let route = |rx: &Metadata, bytes: &[u8]| {
+        Source::interface_beacon(&registry, EPOCH, rx, &bytes[..24], core::iter::once(link))
+    };
+    assert_eq!(
+        Source::interface_beacon(
+            &registry,
+            EPOCH,
+            &rx,
+            &bytes[..24],
+            [link, link].into_iter()
+        ),
+        Err(Error::Stale)
+    );
+    for wlan in [0xfff, other.wlan] {
+        let foreign = Metadata { wlan, ..rx };
+        assert_eq!(route(&foreign, &bytes), Err(Error::Stale));
+        assert_eq!(
+            capture_rx(source, &foreign, &bytes, &EMPTY_KEYS),
+            Err(Error::Stale)
+        );
+    }
+    let mut foreign = bytes.clone();
+    foreign[10] ^= 4;
+    foreign[16] ^= 4;
+    assert_eq!(route(&rx, &foreign), Err(Error::Stale));
+    assert_eq!(
+        capture_rx(source, &rx, &foreign, &EMPTY_KEYS),
+        Err(Error::Stale)
+    );
+    let wrong_class = Metadata {
+        address_type: 1,
+        ..rx
+    };
+    assert_eq!(route(&wrong_class, &bytes), Err(Error::Hardware));
+    assert_eq!(
+        capture_rx(source, &wrong_class, &bytes, &EMPTY_KEYS),
+        Err(Error::Hardware)
+    );
+    let deauth = frame(12, true, &[3, 0]);
+    assert_eq!(route(&rx, &deauth), Err(Error::Hardware));
+    assert_eq!(
+        capture_rx(source, &rx, &deauth, &EMPTY_KEYS),
+        Err(Error::Hardware)
+    );
+    let mut protected = bytes;
+    protected[1] |= 0x40;
+    assert_eq!(route(&rx, &protected), Err(Error::Hardware));
+    assert_eq!(
+        capture_rx(source, &rx, &protected, &EMPTY_KEYS),
+        Err(Error::Hardware)
+    );
+    Ok(())
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -342,7 +450,7 @@ fn group_management_replay_uses_shared_link_not_wcid_lifetime() -> TestResult {
     let source = check(Source::new(&registry, link))?;
     let binding = check(Binding::new(source, interface, &native))?;
     establish(binding, source, link, &mut native, prep)?;
-    verify_protected_beacon(binding, source, link, &mut native)?;
+    verify_protected_beacon(binding, source, link, &mut native, &metadata(link))?;
     let deauth = frame(12, true, &[3, 0]);
     let (wrong, _) = proof(Scope::Group {
         peer: PEER,
@@ -488,6 +596,7 @@ fn verify_protected_beacon(
     source: Source,
     link: Link,
     native: &mut mlme::Station,
+    rx: &Metadata,
 ) -> TestResult {
     use wireless_mac80211::{bip, pmf};
     struct Tag;
@@ -521,7 +630,7 @@ fn verify_protected_beacon(
     let captured = check(Capture::new(
         source,
         EPOCH,
-        &metadata(link),
+        rx,
         FORMAT,
         &bytes[..24],
         &EMPTY_KEYS,
@@ -1342,5 +1451,65 @@ fn twt_uses_same_management_slot_without_pairwise_protection() -> TestResult {
     check(slot.arm(robust, binding, &mut native))?;
     check(slot.finish(robust, true))?;
     assert!(native.connected());
+    Ok(())
+}
+
+#[test]
+fn wave7_stock_association_responses_use_the_acknowledged_peer_not_parent() -> TestResult {
+    for raw in [
+        include_bytes!("fixtures/wave7-2ghz-assoc-rxd.bin").as_slice(),
+        include_bytes!("fixtures/wave7-6ghz-assoc-rxd.bin").as_slice(),
+    ] {
+        let metadata = check(wireless_mt7925::mac_rx::parse(core::iter::once(raw)))?;
+        let frame = check(Frame::parse(raw.get(metadata.offset..).ok_or("offset")?))?;
+        let header = check(Header::parse(frame))?;
+        let (registry, interface, mut link, _, _) = fixture()?;
+        link.addresses = Context {
+            local: header.addresses.receiver,
+            peer: header.addresses.transmitter,
+            bssid: header.addresses.bssid.ok_or("BSSID")?,
+        };
+        let source = check(Source::new(&registry, link))?;
+        assert_eq!(metadata.wlan, link.station.wlan);
+        assert_eq!(metadata.address_type, 1);
+        let capture = check(Capture::new(
+            source,
+            EPOCH,
+            &metadata,
+            FORMAT,
+            frame.header(),
+            &EMPTY_KEYS,
+            IntegrityEpochs::default(),
+        ))?;
+        assert_eq!(capture.descriptor(), link.station);
+        assert_eq!(capture.channel(), metadata.channel);
+        assert!(!capture.authentication());
+        assert!(
+            Source::interface_beacon(
+                &registry,
+                EPOCH,
+                &metadata,
+                frame.header(),
+                core::iter::once(link),
+            )
+            .is_err()
+        );
+        let parent = Metadata {
+            wlan: interface.wlan,
+            ..metadata
+        };
+        assert_eq!(
+            Capture::new(
+                source,
+                EPOCH,
+                &parent,
+                FORMAT,
+                frame.header(),
+                &EMPTY_KEYS,
+                IntegrityEpochs::default(),
+            ),
+            Err(Error::Hardware)
+        );
+    }
     Ok(())
 }

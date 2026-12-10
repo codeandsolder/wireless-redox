@@ -182,6 +182,8 @@ pub enum Cause {
     Timeout,
     /// Driver operation failed or returned contradictory evidence.
     Driver,
+    /// Original RF authorization expired or was withdrawn.
+    Regulatory,
     /// Local roam/reassociation to another exact target.
     Roam,
     /// Administrative interface shutdown.
@@ -1760,6 +1762,28 @@ impl Station {
         self.live(id)?;
         self.cancel_replacement(Cause::Local(kind, reason));
         self.retire(id, Cause::Local(kind, reason), transmit, now)
+    }
+
+    /// Retire the exact connection when its RF authorization ceases.
+    ///
+    /// Do not issue a terminal RF packet. An existing drain retains its
+    /// original ticket, deadline, cause and notification identity, but
+    /// loses permission to publish a terminal packet. Previously exposed
+    /// packets still require their original physical retirement.
+    /// # Errors
+    /// Stale connection or exhausted identity.
+    pub fn rf_lost(&mut self, id: ConnectionId, now: u64) -> Result<Effect, Error> {
+        let phase = self.phase(id)?;
+        self.cancel_replacement(Cause::Regulatory);
+        if let Phase::Draining(ticket, deadline, mut retirement) = phase {
+            if !retirement.transmit {
+                return Ok(Effect::NONE);
+            }
+            retirement.transmit = false;
+            self.set(id, Phase::Draining(ticket, deadline, retirement))?;
+            return Ok(Effect::work(self.driver_work(ticket)?));
+        }
+        self.retire(id, Cause::Regulatory, false, now)
     }
 
     /// Administrative shutdown; a new up waits for the old drain.

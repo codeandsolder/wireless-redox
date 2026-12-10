@@ -336,3 +336,313 @@ fn numeric_fields_consume_exact_delimiters_and_reject_non_numeric_text() {
         );
     }
 }
+
+fn decode_physical(raw: &[u8], seq: u8) -> Result<hminfo::Record<'_>, Error> {
+    let (extent, packet) = raw.split_first_chunk::<4>().ok_or(Error::Geometry)?;
+    assert_eq!(u32::from_le_bytes(*extent), 380);
+    let seq = wireless_mt7925::mcu::Sequence::new(seq).ok_or(Error::Sequence)?;
+    hminfo::captured_response(packet, seq)
+}
+fn physical_lines(raw: &[u8], seq: u8, selector: Selector) -> Result<Vec<Line>, Error> {
+    match decode_physical(raw, seq)?.snapshot(selector)? {
+        hminfo::Snapshot::Complete(lines) => lines.collect(),
+        hminfo::Snapshot::EmptyStation => Err(Error::Snapshot),
+    }
+}
+
+#[test]
+fn original_stock_idle_snapshots_across_wire_sequence_wrap() -> Result<(), Error> {
+    use wireless_mt7925::hminfo::Snapshot;
+    let control = include_bytes!("fixtures/hminfo-stock-idle-20261210/control.bin");
+    assert_eq!(decode_physical(control, 11)?.data, b"string\0");
+    let global = include_bytes!("fixtures/hminfo-stock-idle-20261210/global.bin");
+    assert_eq!(
+        physical_lines(global, 12, Selector::Global)?,
+        [
+            Line::Global {
+                timer: 0,
+                algorithm: 2,
+                supported: 5,
+                state: 0
+            },
+            Line::Forced([0, 0, 0]),
+            Line::Plan([0, 0, 0, 0]),
+            Line::Current([2, 2, 0]),
+            Line::BeaconOffsets([7, 10, 3]),
+            Line::Timer(1),
+        ]
+    );
+    for (seq, raw) in [
+        (
+            13,
+            include_bytes!("fixtures/hminfo-stock-idle-20261210/station-0.bin"),
+        ),
+        (
+            14,
+            include_bytes!("fixtures/hminfo-stock-idle-20261210/station-1.bin"),
+        ),
+        (
+            15,
+            include_bytes!("fixtures/hminfo-stock-idle-20261210/station-2.bin"),
+        ),
+    ] {
+        let record = decode_physical(raw, seq)?;
+        assert_eq!(record.data, []);
+        assert!(record.body[8..].starts_with(b"hminfo\0"));
+        assert!(matches!(
+            record.snapshot(Selector::Station),
+            Ok(Snapshot::EmptyStation)
+        ));
+        assert!(record.snapshot(Selector::Global).is_err());
+    }
+    let airtime = include_bytes!("fixtures/hminfo-stock-idle-20261210/airtime.bin");
+    assert_eq!(
+        physical_lines(airtime, 1, Selector::Airtime)?,
+        [
+            Line::AirtimeMode([0, 0, 250, 500]),
+            Line::Airtime([0, 0, 0]),
+            Line::Airtime([1, 0, 0]),
+            Line::Airtime([2, 0, 0]),
+        ]
+    );
+    let interference = include_bytes!("fixtures/hminfo-stock-idle-20261210/interference.bin");
+    assert_eq!(
+        physical_lines(interference, 2, Selector::Interference)?,
+        [
+            Line::Obss([1, 0, 50, 50, 50, 0, 0, 0]),
+            Line::Noise([1, 0, 0, 50, 50, 50, 0, 0, 0]),
+            Line::Ipi([0; 6]),
+        ]
+    );
+    let throughput = include_bytes!("fixtures/hminfo-stock-idle-20261210/throughput.bin");
+    assert_eq!(
+        physical_lines(throughput, 3, Selector::Throughput)?,
+        [
+            Line::Throughput {
+                band: 2,
+                values: [100, 0, 0]
+            },
+            Line::Throughput {
+                band: 5,
+                values: [100, 0, 0]
+            },
+            Line::Throughput {
+                band: 6,
+                values: [100, 0, 0]
+            },
+        ]
+    );
+    assert_eq!(decode_physical(airtime, 15), Err(Error::Sequence));
+    Ok(())
+}
+
+macro_rules! captures {
+    ($dir:literal) => {
+        [
+            include_bytes!(concat!(
+                "fixtures/hminfo-stock-associated-20261210/",
+                $dir,
+                "/control.bin"
+            )),
+            include_bytes!(concat!(
+                "fixtures/hminfo-stock-associated-20261210/",
+                $dir,
+                "/global.bin"
+            )),
+            include_bytes!(concat!(
+                "fixtures/hminfo-stock-associated-20261210/",
+                $dir,
+                "/station-0.bin"
+            )),
+            include_bytes!(concat!(
+                "fixtures/hminfo-stock-associated-20261210/",
+                $dir,
+                "/station-1.bin"
+            )),
+            include_bytes!(concat!(
+                "fixtures/hminfo-stock-associated-20261210/",
+                $dir,
+                "/station-2.bin"
+            )),
+            include_bytes!(concat!(
+                "fixtures/hminfo-stock-associated-20261210/",
+                $dir,
+                "/airtime.bin"
+            )),
+            include_bytes!(concat!(
+                "fixtures/hminfo-stock-associated-20261210/",
+                $dir,
+                "/interference.bin"
+            )),
+            include_bytes!(concat!(
+                "fixtures/hminfo-stock-associated-20261210/",
+                $dir,
+                "/throughput.bin"
+            )),
+        ]
+    };
+}
+
+#[test]
+fn original_associated_snapshots_are_not_traffic_measurements() -> Result<(), Error> {
+    use wireless_mt7925::hminfo::Snapshot;
+    for (mlo, seqs, packets) in [
+        (true, [3, 4, 5, 6, 7, 8, 9, 10], captures!("mlo-before")),
+        (true, [14, 15, 1, 2, 3, 4, 5, 6], captures!("mlo-after")),
+        (
+            false,
+            [8, 9, 10, 11, 12, 13, 14, 15],
+            captures!("single-before"),
+        ),
+        (false, [2, 3, 4, 5, 6, 7, 8, 9], captures!("single-after")),
+    ] {
+        assert_eq!(decode_physical(packets[0], seqs[0])?.data, b"string\0");
+        let global = decode_physical(packets[1], seqs[1])?;
+        let Snapshot::Complete(lines) = global.snapshot(Selector::Global)? else {
+            return Err(Error::Snapshot);
+        };
+        assert_eq!(
+            lines.collect::<Result<Vec<_>, _>>()?,
+            [
+                Line::Global {
+                    timer: 0,
+                    algorithm: 2,
+                    supported: 5,
+                    state: 0
+                },
+                Line::Forced([0, 0, 0]),
+                Line::Plan([0, 0, 0, 0]),
+                Line::Current([2, 2, 0]),
+                Line::BeaconOffsets([7, 10, 3]),
+                Line::Timer(0),
+            ]
+        );
+        for (index, identity) in [
+            (2, Some([if mlo { 2 } else { 1 }, 2_407_000, 0])),
+            (3, None),
+            (4, mlo.then_some([1, 5_950_000, 0])),
+        ] {
+            let record = decode_physical(packets[index], seqs[index])?;
+            match (identity, record.snapshot(Selector::Station)?) {
+                (Some(identity), Snapshot::Complete(lines)) => assert_eq!(
+                    lines.collect::<Result<Vec<_>, _>>()?,
+                    [
+                        Line::Station(identity),
+                        Line::StationMetrics([-127, -127, 0, 0, 344, -127, -127, -127])
+                    ]
+                ),
+                (None, Snapshot::EmptyStation) => {}
+                _ => return Err(Error::Snapshot),
+            }
+        }
+        // Both actual ping trials moved substantial traffic. The sampled
+        // algorithm fields nevertheless remained identical to idle.
+        for (index, selector, idle, idle_seq) in [
+            (
+                5,
+                Selector::Airtime,
+                include_bytes!("fixtures/hminfo-stock-idle-20261210/airtime.bin"),
+                1,
+            ),
+            (
+                6,
+                Selector::Interference,
+                include_bytes!("fixtures/hminfo-stock-idle-20261210/interference.bin"),
+                2,
+            ),
+            (
+                7,
+                Selector::Throughput,
+                include_bytes!("fixtures/hminfo-stock-idle-20261210/throughput.bin"),
+                3,
+            ),
+        ] {
+            let record = decode_physical(packets[index], seqs[index])?;
+            let idle = decode_physical(idle, idle_seq)?;
+            assert_eq!(record.data, idle.data);
+            assert!(matches!(record.snapshot(selector)?, Snapshot::Complete(_)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn original_native_idle_replies_preserve_preinterface_firmware_state() -> Result<(), Error> {
+    use hminfo::Snapshot;
+    let control = include_bytes!("fixtures/hminfo-native-idle-20261210/control.bin");
+    assert_eq!(decode_physical(control, 9)?.data, b"string\0");
+    let global = include_bytes!("fixtures/hminfo-native-idle-20261210/global.bin");
+    assert_eq!(
+        physical_lines(global, 10, Selector::Global)?,
+        [
+            Line::Global {
+                timer: 0,
+                algorithm: 2,
+                supported: 0,
+                state: 0
+            },
+            Line::Forced([0, 0, 0]),
+            Line::Plan([0, 0, 0, 0]),
+            Line::Current([0, 0, 0]),
+            Line::BeaconOffsets([0; 3]),
+            Line::Timer(0),
+        ]
+    );
+    for (seq, raw) in [
+        (
+            11,
+            include_bytes!("fixtures/hminfo-native-idle-20261210/station-0.bin"),
+        ),
+        (
+            12,
+            include_bytes!("fixtures/hminfo-native-idle-20261210/station-1.bin"),
+        ),
+        (
+            13,
+            include_bytes!("fixtures/hminfo-native-idle-20261210/station-2.bin"),
+        ),
+    ] {
+        let record = decode_physical(raw, seq)?;
+        assert_eq!(record.data, []);
+        assert!(matches!(
+            record.snapshot(Selector::Station),
+            Ok(Snapshot::EmptyStation)
+        ));
+    }
+    for (native, seq, stock, stock_seq, selector) in [
+        (
+            include_bytes!("fixtures/hminfo-native-idle-20261210/airtime.bin"),
+            14,
+            include_bytes!("fixtures/hminfo-stock-idle-20261210/airtime.bin"),
+            1,
+            Selector::Airtime,
+        ),
+        (
+            include_bytes!("fixtures/hminfo-native-idle-20261210/interference.bin"),
+            15,
+            include_bytes!("fixtures/hminfo-stock-idle-20261210/interference.bin"),
+            2,
+            Selector::Interference,
+        ),
+        (
+            include_bytes!("fixtures/hminfo-native-idle-20261210/throughput.bin"),
+            1,
+            include_bytes!("fixtures/hminfo-stock-idle-20261210/throughput.bin"),
+            3,
+            Selector::Throughput,
+        ),
+    ] {
+        // Independent drivers and transaction sequences preserve identical
+        // declared diagnostic data and the same complete interpretation.
+        assert_eq!(
+            decode_physical(native, seq)?.data,
+            decode_physical(stock, stock_seq)?.data
+        );
+        assert_eq!(
+            physical_lines(native, seq, selector)?,
+            physical_lines(stock, stock_seq, selector)?
+        );
+    }
+    assert_eq!(decode_physical(global, 9), Err(Error::Sequence));
+    Ok(())
+}

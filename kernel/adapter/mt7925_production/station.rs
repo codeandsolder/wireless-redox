@@ -235,15 +235,20 @@ struct ClientRf {
     config: ChannelConfig,
     reservation: ClientReservation,
     channel: ClientChannel,
+    revoked: bool,
 }
 
 impl ClientRf {
     fn revoke<R: rf::PolicyProvider>(
-        &self,
+        &mut self,
         rf: &mut rf::Owner<'_, R>,
         now: u64,
     ) -> dispatch::Result<()> {
-        self.reservation.revoke(rf, now).map_err(rf_error)
+        if !self.revoked {
+            self.reservation.revoke(rf, now).map_err(rf_error)?;
+            self.revoked = true;
+        }
+        Ok(())
     }
 
     /// The caller has either never published a producer, or joined every
@@ -813,6 +818,18 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     pub(crate) fn deadline_pass(&mut self, now: u64) -> DeadlinePass {
         let mut pass = DeadlinePass::default();
         for owner in self.stations.iter_mut().flatten() {
+            // RF authorization is independent of MLME progress and must
+            // be examined even while an original effect awaits execution.
+            match Self::client_rf_deadline(owner, &mut self.radio, &mut self.rf.owner(), now) {
+                Ok(Some(deadline)) => {
+                    let delay = deadline.saturating_sub(now);
+                    pass.next_ms = Some(pass.next_ms.map_or(delay, |old| old.min(delay)));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    pass.failure.get_or_insert(error);
+                }
+            }
             if owner.management_effect.is_some() {
                 pass.effects = true;
                 continue;
@@ -858,6 +875,70 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             }
         }
         pass
+    }
+
+    /// Drive loss of the complete original RF set through the same
+    /// retained MLME drain used by administrative shutdown. No second
+    /// connection owner or timer receipt is introduced.
+    #[inline(never)]
+    fn client_rf_deadline(
+        owner: &mut StationOwner,
+        radio: &mut Radio<CpuPacket>,
+        rf: &mut rf::Owner<'_, R>,
+        now: u64,
+    ) -> dispatch::Result<Option<u64>> {
+        let Some(receipt) = owner.client_rf.as_ref() else {
+            return Ok(None);
+        };
+        if receipt.revoked {
+            return Ok(None);
+        }
+        let id = receipt.connection;
+        if owner
+            .connection
+            .as_ref()
+            .is_none_or(|connection| connection.binding().id() != id)
+            || owner.native.current() != Some(id)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        if let Some(deadline) = receipt.reservation.deadline(rf, now).map_err(rf_error)? {
+            return Ok(Some(deadline));
+        }
+
+        Self::retire_client_rf(owner, radio, rf, id, now)?;
+        Ok(None)
+    }
+
+    #[inline(never)]
+    fn retire_client_rf(
+        owner: &mut StationOwner,
+        radio: &mut Radio<CpuPacket>,
+        rf: &mut rf::Owner<'_, R>,
+        id: mlme::ConnectionId,
+        now: u64,
+    ) -> dispatch::Result<()> {
+        // Close publication even if the MLME transition or a later
+        // physical queue join fails; retain that original failure.
+        let closed = Self::close_station(owner, radio, rf, now, true);
+        let effect = owner
+            .native
+            .rf_lost(id, now)
+            .map_err(dispatch::owners::mlme_error)?;
+        if effect != mlme::Effect::NONE {
+            let ticket = match effect.work {
+                mlme::Work::Drain(ticket, _) | mlme::Work::Recover(ticket) => ticket,
+                _ => return Err(dispatch::Error::PROTOCOL),
+            };
+            if owner.admin_effect.is_some_and(|old| !matches!(
+                old.work, mlme::Work::Drain(current, _) | mlme::Work::Recover(current) if current == ticket
+            )) {
+                return Err(dispatch::Error::PROTOCOL);
+            }
+            owner.admin_effect = Some(effect);
+            owner.terminal_wait_capacity = false;
+        }
+        closed
     }
 
     /// Publish the actual Linux registration and original MLME together.
@@ -1066,6 +1147,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             },
             reservation,
             channel: ClientChannel::Private,
+            revoked: false,
         });
         let receipt = owner.client_rf.as_mut().ok_or(dispatch::Error::STALE)?;
         let staged = (|| {
@@ -1090,6 +1172,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             owner.client_rf = None;
             return Err(error);
         }
+        self.wake_deadline();
         Ok((proofs, permit))
     }
 
@@ -2021,6 +2104,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             management_rx::Error,
         >,
         scratch: &mut mlme::topology::Scratch<'_>,
+        seen_ms: u64,
         now: u64,
     ) -> core::result::Result<AcceptedManagement, Rejection> {
         if self.faulted.is_some() {
@@ -2089,6 +2173,22 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .receive(capture, &mut owner.native, &frame, scratch, now)
             .map_err(management_error)?;
         owner.observe_effect(effect);
+        // Only a beacon admitted against the actual installed association
+        // may renew its exact original RF set. A changed or expired AP
+        // authorization closes all producers without a terminal RF packet.
+        let renewed = if frame.header.control.subtype() == 8 && owner.native.connected() {
+            Self::renew_client_beacon(
+                owner,
+                &mut self.radio,
+                &mut self.rf.owner(),
+                &frame,
+                capture.channel(),
+                seen_ms,
+                now,
+            )
+        } else {
+            Ok(())
+        };
         let accepted = AcceptedManagement {
             route: NoticeRoute {
                 interface: owner.id,
@@ -2101,7 +2201,36 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             proof: frame.proof,
         };
         self.wake_deadline();
+        renewed?;
         Ok(accepted)
+    }
+
+    #[inline(never)]
+    fn renew_client_beacon(
+        owner: &mut StationOwner,
+        radio: &mut Radio<CpuPacket>,
+        rf: &mut rf::Owner<'_, R>,
+        frame: &wireless_mac80211::pmf::Admitted<'_>,
+        primary: wireless_ieee80211::channel::Channel,
+        seen_ms: u64,
+        now: u64,
+    ) -> dispatch::Result<()> {
+        let receipt = owner.client_rf.as_mut().ok_or(dispatch::Error::STALE)?;
+        if receipt.revoked
+            || !matches!(receipt.channel, ClientChannel::Published)
+            || owner.native.current() != Some(receipt.connection)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let id = receipt.connection;
+        if receipt
+            .reservation
+            .renew_beacon(rf, frame, primary, seen_ms, now)
+            .is_err()
+        {
+            Self::retire_client_rf(owner, radio, rf, id, now)?;
+        }
+        Ok(())
     }
 
     /// Resolve a checked station key request to its exact original
@@ -3777,7 +3906,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             for binding in owner.management.iter_mut() {
                 *binding = None;
             }
-            if let Some(receipt) = &owner.client_rf
+            if let Some(receipt) = &mut owner.client_rf
                 && let Err(error) = receipt.revoke(rf, now)
             {
                 failure = Some(error);

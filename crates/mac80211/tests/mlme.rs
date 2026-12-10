@@ -1676,3 +1676,87 @@ fn administrative_drain_supersedes_unexecuted_work_without_losing_notices() -> T
     check(sta.up())?;
     Ok(())
 }
+
+#[test]
+fn rf_loss_closes_idle_association_and_supersedes_terminal_transmit_without_new_ticket() -> Test {
+    let mut sta = station(true, false)?;
+    let (id, link, install) = connect(
+        &mut sta,
+        request(1, 2, AuthOwner::Open, RequestKind::Connect, Security::Open)?,
+    )?;
+    let opening = port(check(sta.installed(install, true, 6))?, true)?;
+    check(sta.port_result(opening, true, 7))?;
+    assert_eq!(sta.admission(source(id, link, 0)), Admission::Data);
+    assert!(sta.deadline().is_none());
+    let effect = check(sta.rf_lost(id, 50))?;
+    let (ticket, retirement) = drain(effect, Cause::Regulatory)?;
+    assert!(retirement.connected);
+    assert!(!retirement.transmit);
+    assert_eq!(sta.admission(source(id, link, 0)), Admission::Closed);
+    assert_eq!(check(sta.rf_lost(id, 51))?, Effect::NONE);
+    assert_eq!(
+        check(sta.drained(ticket, 52))?.notice,
+        Some(Notice::Disconnected(id, retirement))
+    );
+
+    let (next, _, install) = connect(
+        &mut sta,
+        request(3, 4, AuthOwner::Open, RequestKind::Connect, Security::Open)?,
+    )?;
+    let opening = port(check(sta.installed(install, true, 6))?, true)?;
+    check(sta.port_result(opening, true, 7))?;
+    assert_eq!(sta.rf_lost(id, 8), Err(Error::Stale));
+    let cause = Cause::Local(DisconnectKind::Deauthentication, 3);
+    let old = check(sta.disconnect(next, DisconnectKind::Deauthentication, 3, true, 9))?;
+    let (ticket, retirement) = drain(old, cause)?;
+    assert!(retirement.transmit);
+    let deadline = sta.deadline();
+    let changed = check(sta.rf_lost(next, 10))?;
+    let (same, retirement) = drain(changed, cause)?;
+    assert_eq!(same, ticket);
+    assert_eq!(sta.deadline(), deadline);
+    assert!(!retirement.transmit);
+    let mut pending = Some(old);
+    assert_eq!(
+        check(sta.take_effect(&mut pending, Some(&old)))?,
+        Some(changed)
+    );
+    assert!(pending.is_none());
+    assert_eq!(check(sta.rf_lost(next, 11))?, Effect::NONE);
+    assert_eq!(
+        check(sta.drained(ticket, 12))?.notice,
+        Some(Notice::Disconnected(next, retirement))
+    );
+    Ok(())
+}
+
+#[test]
+fn rf_loss_during_prepare_retains_exact_unexposed_drain() -> Test {
+    let mut sta = station(true, false)?;
+    let (id, initial) = check(sta.start(
+        request(1, 2, AuthOwner::Open, RequestKind::Connect, Security::Open)?,
+        0,
+    ))?;
+    let prepare = ticket(initial, Work::Prepare)?;
+    let effect = check(sta.rf_lost(id, 1))?;
+    let (retire, original) = drain(effect, Cause::Regulatory)?;
+    assert!(!original.connected && !original.transmit);
+    let mut pending = Some(initial);
+    assert_eq!(
+        check(sta.take_effect(&mut pending, Some(&effect)))?,
+        Some(effect)
+    );
+    assert!(pending.is_none());
+    assert!(sta.prepared(prepare, true, 2).is_err());
+    let (_, deadline) = some(sta.deadline())?;
+    let recovery = check(sta.expire(retire, deadline))?;
+    assert_eq!(
+        check(sta.take_effect(&mut pending, Some(&effect)))?,
+        Some(recovery)
+    );
+    assert_eq!(
+        check(sta.drained(retire, deadline + 1))?.notice,
+        Some(Notice::Disconnected(id, original))
+    );
+    Ok(())
+}

@@ -96,7 +96,7 @@ impl<P: Frontend, I: ProfileSource, F, G, R: PolicyProvider> Bound<P, I, F, G, R
         };
         let routed = port.with_live(|live| {
             let packet = original.take().ok_or(EIO)?;
-            Ok(ingress.route(live.association, packet, &mut scratch, now))
+            Ok(ingress.route(live.association, packet, &mut scratch))
         });
         // The Port is no longer held. A notification never waits on or
         // enters the hardware, and an effect may acquire Port afresh.

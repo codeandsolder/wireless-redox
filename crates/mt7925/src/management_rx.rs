@@ -90,6 +90,44 @@ impl Source {
         })
     }
 
+    /// Resolve a directly transmitted AP beacon carrying the original
+    /// active parent-interface WCID, not the peer WCID. The candidate
+    /// inventory belongs to the serialized association owner; the caller
+    /// must still borrow the exact open link/key tables before capture.
+    /// No unmapped WCID, address-only fallback, or ambiguous peer is used.
+    ///
+    /// # Errors
+    /// Invalid beacon classification, inactive/foreign parent, or no
+    /// unique exact live native link.
+    pub fn interface_beacon(
+        registry: &Registry,
+        epoch: Epoch,
+        metadata: &Metadata,
+        bytes: &[u8],
+        links: impl Iterator<Item = Link>,
+    ) -> Result<Self, Error> {
+        let header = Header::parse(Frame::parse(bytes).map_err(|_| Error::Header)?)
+            .map_err(|_| Error::Header)?;
+        let bssid = interface_beacon_bssid(metadata, header)?;
+        let parent = registry.active(epoch, metadata.wlan).ok_or(Error::Stale)?;
+        if !matches!(parent.kind, Kind::Interface { .. }) {
+            return Err(Error::Stale);
+        }
+        let mut matches = links.filter_map(|link| {
+            if link.addresses.peer != bssid || link.addresses.bssid != bssid {
+                return None;
+            }
+            Self::new(registry, link)
+                .ok()
+                .filter(|source| source.interface == parent.station)
+        });
+        let source = matches.next().ok_or(Error::Stale)?;
+        if matches.next().is_some() {
+            return Err(Error::Stale);
+        }
+        Ok(source)
+    }
+
     /// Owning physical interface incarnation.
     #[must_use = "route only to the original interface"]
     pub const fn interface(self) -> Station {
@@ -155,11 +193,41 @@ impl IntegrityEpochs {
     }
 }
 
+/// The qualified stock MT7925 parent-interface beacon descriptor class.
+/// Do not extend this route to other management subtypes or encrypted
+/// frames: BIP-protected beacons remain clear on the wire and use the
+/// original software integrity owner.
+fn interface_beacon_bssid(metadata: &Metadata, header: Header) -> Result<[u8; 6], Error> {
+    if metadata.address_type != 3
+        || metadata.security.cipher != 0
+        || metadata.security.decrypted
+        || metadata.fcs_error()
+        || metadata.security.icv_error
+        || metadata.security.tkip_mic_error
+        || metadata.aggregate != Aggregate::None
+        || !matches!(
+            metadata.payload,
+            crate::mac_rx::Payload::Native {
+                pad: None,
+                ccmp_iv: false
+            }
+        )
+        || header.control.subtype() != 8
+        || header.control.protected()
+        || header.addresses.receiver != [255; 6]
+        || header.addresses.bssid != Some(header.addresses.transmitter)
+    {
+        return Err(Error::Hardware);
+    }
+    Ok(header.addresses.transmitter)
+}
+
 /// Arrival-time source and normalized management header. The original
 /// frame allocation and security metadata stay with the receive owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Capture {
     source: Source,
+    from_parent: bool,
     channel: Channel,
     header: [u8; 28],
     length: u8,
@@ -181,7 +249,7 @@ impl Capture {
         keys: &KeyTables<'_, K>,
         integrity: IntegrityEpochs,
     ) -> Result<Self, Error> {
-        if source.link.station.epoch != epoch || source.link.station.wlan != metadata.wlan {
+        if source.link.station.epoch != epoch {
             return Err(Error::Stale);
         }
         if !matches!(format, Format::Native { .. })
@@ -197,6 +265,20 @@ impl Capture {
         if frame.header().len() != bytes.len() {
             return Err(Error::Header);
         }
+        let from_parent = if source.link.station.wlan == metadata.wlan {
+            false
+        } else if source.interface.wlan == metadata.wlan {
+            if format != (Format::Native { restored_iv: false }) {
+                return Err(Error::Hardware);
+            }
+            let bssid = interface_beacon_bssid(metadata, parsed)?;
+            if bssid != source.link.addresses.peer || bssid != source.link.addresses.bssid {
+                return Err(Error::Stale);
+            }
+            true
+        } else {
+            return Err(Error::Stale);
+        };
         // MT7925 strips IV and tag after successful cipher processing.
         // Capture the exact installed epoch under the native RX owner.
         let hardware_key = if metadata.security.decrypted {
@@ -239,6 +321,7 @@ impl Capture {
             .copy_from_slice(bytes);
         Ok(Self {
             source,
+            from_parent,
             channel: metadata.channel,
             header,
             length: u8::try_from(bytes.len()).map_err(|_| Error::Header)?,
@@ -251,6 +334,18 @@ impl Capture {
     #[must_use = "check the exact original native source before deferred delivery"]
     pub const fn source(self) -> Source {
         self.source
+    }
+
+    /// Original descriptor's exact registry incarnation. A parent-owned
+    /// beacon is distinct from a peer-owned receive even when both join
+    /// the same native link and the same original PMF owner.
+    #[must_use = "retain the original descriptor identity"]
+    pub const fn descriptor(self) -> Station {
+        if self.from_parent {
+            self.source.interface
+        } else {
+            self.source.link.station
+        }
     }
 
     /// Actual receive channel, independent of addresses or RX descriptor WCID.

@@ -13,6 +13,7 @@ use kernel::{
     sync::{Arc, aref::ARef},
 };
 use wireless_mt7925::{
+    board_policy::Digests,
     firmware::{ImageError, Patch, Ram},
     pci::{BAR_BYTES, RAM_FIRMWARE, ROM_PATCH},
     plane,
@@ -28,6 +29,7 @@ use super::{
 };
 
 unsafe extern "C" {
+    fn sha256(data: *const u8, len: usize, out: *mut u8);
     fn wireless_redox_pci_request_bar0(device: *mut c_void) -> c_int;
     fn wireless_redox_pci_release_bar0(device: *mut c_void);
     fn wireless_redox_pci_iomap_bar0(device: *mut c_void) -> *mut c_void;
@@ -272,6 +274,25 @@ impl Images {
     /// Original retained uncompressed images, for board qualification.
     pub(crate) fn bytes(&self) -> (&[u8], &[u8]) {
         (self.patch.data(), self.ram.data())
+    }
+
+    /// Compute the exact digests of the original retained firmware bytes.
+    /// Both board policy and explicit diagnostic qualification use this
+    /// same image owner, not a filename or reported firmware version.
+    pub(crate) fn digests(&self) -> Digests {
+        fn digest(bytes: &[u8]) -> [u8; 32] {
+            let mut result = [0; 32];
+            // SAFETY: the retained firmware bytes are readable, result
+            // provides exclusive SHA256_DIGEST_SIZE writable bytes, and
+            // the synchronous Linux sha256 function retains no pointer.
+            unsafe { sha256(bytes.as_ptr(), bytes.len(), result.as_mut_ptr()) };
+            result
+        }
+        let (patch, ram) = self.bytes();
+        Digests {
+            ram: digest(ram),
+            patch: digest(patch),
+        }
     }
 
     pub(crate) fn parsed(&self) -> core::result::Result<(Patch<'_>, Ram<'_>), ImageFailure> {

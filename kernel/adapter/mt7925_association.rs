@@ -896,6 +896,38 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         Ok(operation(integrity))
     }
 
+    /// Resolve the original descriptor before detaching its packet. Only
+    /// a qualified interface-owned beacon may select a unique active
+    /// child link by its direct AP addresses; all other management frames
+    /// require the exact peer WCID.
+    #[inline(never)]
+    fn management_identity(
+        &self,
+        state: &State,
+        epoch: Epoch,
+        metadata: &Metadata,
+        header: &[u8],
+    ) -> Option<(Station, NonZeroU64)> {
+        self.stations.encode(|registry| {
+            let record = registry.active(epoch, metadata.wlan)?;
+            match record.kind {
+                Kind::Peer { peer, .. } => Some((record.station, peer)),
+                Kind::Interface { .. } => {
+                    let source = ManagementSource::interface_beacon(
+                        registry,
+                        epoch,
+                        metadata,
+                        header,
+                        state.peers.iter().flat_map(|entry| entry.owner.retained_links()),
+                    ).ok()?;
+                    let link = source.link();
+                    Some((link.station, link.peer))
+                }
+                _ => None,
+            }
+        })
+    }
+
     fn capture_management(
         &self,
         epoch: Epoch,
@@ -917,7 +949,12 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         if !self.admitted(&state) {
             return None;
         }
-        let (station, peer) = self.identity(epoch, frame.metadata().wlan)?;
+        let (station, peer) = self.management_identity(
+            &state,
+            epoch,
+            frame.metadata(),
+            &bytes[..length],
+        )?;
         let entry = state.peer(peer)?;
         entry.owner.with_link(station, |link, _, keys| {
             let source = self

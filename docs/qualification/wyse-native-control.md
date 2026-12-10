@@ -1395,3 +1395,191 @@ The final diagnostic source 5569e48d also passed Kbuild/modpost with
 Diagnostic SHA256: d377fe246958e3a136805dddb73d33c6f61f1e05b235c9b9ae9d8291b7b6bd88.
 All pinned ABI input hashes matched before/after. Verified receipts:
 qualification-20261205-genl/mt7925-control-360-20261208/exposed-retirement-20261210.
+
+## Associated RF renewal and idle expiry (2026-12-10)
+
+The original connection's complete client RF reservation now has an
+independent deadline in the existing MLME deadline worker. The earliest
+expiry among the original network and all fallback grants is checked
+even when an MLME effect is pending. The worker samples the monotonic
+clock under the serialized Core lock. Expiry closes RF/TX/management
+admission and drives the original non-transmitting MLME drain; if a
+terminal drain already exists it retains its ticket and cause but
+revokes permission to transmit. WCID, DMA and status ownership remain
+retained through actual physical retirement.
+
+The original captured management packet retains its receive timestamp
+before deferred allocation/delivery. The exact native source, PMF
+admission, current association and frame are joined before a direct AP
+beacon can refresh the original complete client set. The shared parser
+requalifies channel, class and power evidence; observation freshness
+uses arrival rather than execution time and cannot exceed installation
+expiry. Older observations cannot supersede newer authorization.
+Changed constraints, malformed evidence or an expired set cannot
+resurrect the existing producers. Expiry-only renewal preserves exact
+grant/network identity, context, waveform and power constraints, so
+immutable hardware proofs remain valid only when the current shared
+grant extends the original proof under every such constraint.
+
+Hosted qualification: 59 regulatory tests, 5 network-evidence tests,
+25 MLME tests, all passed. New coverage includes real PMF-admitted
+beacon fixtures, atomic multi-waveform renewal, installation cap, stale
+and foreign observations, expired grants, changed-constraint
+retirement, idle association loss and existing terminal-ticket reuse.
+
+Native source c6ff8e2c100098cd0e7eb9f9303905f6d153e796 passed exact
+Wyse Kbuild/modpost; all pinned ABI input hashes matched before/after.
+2636 audited functions, maximum frames 2040/1256/1688/1416/520 bytes
+(module/MT7925/mac80211/cfg80211/ieee80211). Management ingress 1928 B,
+ClientLifetime::renew 600 B, retire_client_rf 552 B, client_rf_deadline
+104 B, renew_client_beacon 88 B. Module SHA256:
+73d2c4e1e3cb68920a53905ec854f63d4375c2275fc8967fb0329985191e1a2b.
+Receipts: qualification-20261205-genl/mt7925-control-360-20261208/rf-lifetime-20261210/final.
+Temporary native build outputs removed.
+
+Physical qualification must establish which original descriptor WCID
+and address class carry associated beacons. Current native capture
+requires the exact peer WCID. Reference mt792x_rx_get_wcid maps a valid
+non-unicast peer WCID to its parent VIF's default-link WCID; it does not
+prove the original descriptor classification for beacons. Existing
+stock captures retain only 32 or 64 bytes, while observed payload
+offsets can be 78/80 bytes, so they cannot prove the beacon subtype or
+addresses. Obtain full original management frames with descriptor
+metadata on the leased stock association before broadening ingress.
+The native associated-beacon path and deadline-driven physical drain
+remain unexercised on hardware. Positive installation RF evidence
+and independent RX/TXS producer exclusion remain separate gates.
+## Original interface-owned beacon descriptors (2026-12-10)
+
+Leased stock Wyse (7.4.0-rc1-2-cachyos-rc, firmware
+____000000-20260813113118) and the existing Wave7 lab AP were used to
+capture full original RXD plus management frame bytes within monotonic
+intervals bounded by confirmed associations. Both BTF hashes matched.
+The observer correlated the actual NAPI ring, checked its independent
+queue identity, and retained exact command/ACK records and the full
+target BSSID beacon, not unrelated data or authentication payloads.
+A temporary NetworkManager profile with no default route preserved
+wired management and was removed after each trial.
+
+Dual-link capture trial-a2S6TL: 38 direct 6 GHz beacons from
+4e:5a:6f:5a:bb:16 carried WCID 19, address class 3, qid 1/hardware
+ring 0 and payload offset 88. One 2.4 GHz beacon from the secondary
+BSSID carried unmapped WCID 0xfff. All 419 observer entries/exits
+matched, no errors, 115 records. The actual STA BASIC/ACK identifies
+the 6 GHz peer as WCID 1 with BSS 0 (interface WCID 19).
+Forced 2.4 GHz single-link trial-6Yzf0P: nine direct beacons from
+70:5a:6f:5a:bb:16 carried WCID 19, class 3, same ring and offset.
+All 308 observer entries/exits matched, no errors, 49 records.
+Thus an exact peer WCID is not sufficient to receive associated
+beacons. The unmapped secondary-link frame does not authorize an
+address-only fallback. The initial 5 GHz profile did not associate;
+it contributes no qualified observations.
+
+Native source 7d22aeb9 routes a stock-qualified class-3 direct
+broadcast AP beacon through its original active interface registry
+incarnation and the unique exact associated child matching the
+transmitter/BSSID. It then uses the existing open link, key tables,
+software integrity owner and deferred original Source validation.
+The Capture identifies which original descriptor owner was used,
+without duplicating a Station receipt. Other management frames
+continue to require the peer WCID; unknown WCIDs, inactive/foreign
+parents, ambiguous matching links and malformed/protected descriptor
+classes do not use this route. BIP and BIGTK validation, replay and
+RF renewal remain the existing shared path. Hosted tests cover both
+peer and parent captures, admitted clear and BIGTK beacons, replay,
+closed peer, ambiguity, unowned/foreign interfaces, foreign BSSID,
+wrong class and nonbeacon frames.
+
+The Rust example associated_beacon_capture decodes the original
+records using production RXD and management parsers and rejects
+truncation, invalid ring geometry, incorrect BSSID and empty
+association windows. 16 management RX and two decoder tests passed;
+strict focused all-feature Clippy passed. Evidence directory:
+qualification-20261205-genl/mt7925-control-360-20261208/associated-beacon-capture-20261210.
+Both physical leases released; original stock AP configuration and
+wired management retained. This is stock receive-route qualification,
+not proof of native association or RX/TXS producer exclusion.
+
+Exact native production Kbuild/modpost at 7d22aeb9 passed against
+the pinned 6.18.64-wireless-redox-wyse ABI; all input hashes matched
+before and after. 2639 audited frames, maxima 2040/1256/1688/1416/520
+bytes (module/MT7925/mac80211/cfg80211/ieee80211). New management
+identity frame 1208 bytes. Module SHA256:
+b90524a1e1b9c3e0c8d163a4c86a603d241cbab86c670d6d55c53cd78de768c1.
+The usual non-allocatable .stack_sizes modpost warnings are due
+to the explicit stack audit. Evidence hashes in SHA256SUMS.
+
+### Original Wave7 advertisement replay (2026-12-10)
+
+The stock capture records from the interface-WCID qualification above
+were replayed through the real RXD, clear-management, network-advertisement
+and RF evidence parsers. All 38 6 GHz beacons agree on primary 5, 5975 MHz,
+160 MHz center 6025 MHz, LPI and ordinary-client PSD -1 dBm/MHz.
+The separate subordinate-client +5 dBm/MHz TPE is not ordinary-client
+authority. All ten 2.4 GHz observations agree on primary 1, 2412 MHz,
+20 MHz, legacy and 20 dBm country EIRP; one unmapped-WCID observation
+remains discovery-only, not an associated renewal source.
+
+Two byte-exact MAC-frame fixtures are retained in
+`crates/mt7925/tests/fixtures/`:
+
+- `wave7-2ghz-beacon.bin`: trial-6Yzf0P, monotonic ns
+  14843082177702, 381 bytes, SHA-256
+  3319bef2d05afe26ba9fe65bcb2c5b30f383808b1700152f5f0b48502cd93945.
+- `wave7-6ghz-beacon.bin`: trial-a2S6TL, monotonic ns
+  14580114229817, 357 bytes, SHA-256
+  22c71850cbf30d4bb610632b490f7e31a3d318022ac7edf67defd38c34c76cde.
+
+Both records originated on WCID 19. The regression checks native
+STA capability encoding with the modeled two-stream hardware
+capabilities, AP evidence at all applicable fallback widths, and the
+exact expiration boundary. The offline replay has no stock key material
+and does not establish PMF verification or live native TX permission.
+The 6 GHz AP's density limit must additionally bound every autonomous
+and host emission in the actual native SKU; no spreading credit or
+installation power/gain evidence is inferred from these captures.
+
+Evidence: associated-beacon-capture-20261210/rf-replay-20261210
+under the existing Wyse qualification evidence directory. Ten focused
+tests and strict Clippy passed.
+
+### Stock peer-directed authentication and association RXD (2026-12-10)
+
+Two stock associations were captured with both Wyse and Wave7 leased:
+2.4 GHz single-link (trial-tE9N7K), and the 6 GHz setup link of a
+successful two-link MLO association (trial-M9pMHf). Every relevant
+response arrived on original peer WCID 1, address class 1, qid 1/hw 0,
+payload offset 88, after the exact STA BASIC install and successful
+matching MCU ACK for the transmitting AP. The 2.4 GHz responses
+arrived 35.029/47.171/73.001 ms after ACK; 6 GHz responses
+153.182/165.502/189.593 ms after ACK. Both authentication exchanges
+were SAE algorithm 3, sequence 1/status 126 (H2E) and sequence 2/status
+0. Only the authentication fixed fields were retained. Both complete
+association responses reported status 0 and AID 1.
+
+Observer scope joins were 301/301 and 383/383 with zero nested,
+unknown, mismatch, invalid, read, and output errors; 39/71 total
+records. The original interface was disconnected and temporary
+profiles removed after both trials, with wired management unchanged.
+This independently corroborates the peer-only pre-association route:
+do not generalize the separately qualified interface-owned beacon
+route to authentication or association responses.
+
+Byte-exact RXD and MAC frame fixtures in crates/mt7925/tests/fixtures:
+
+- wave7-2ghz-assoc-rxd.bin, ns 17319501506496, 342 bytes,
+  SHA256 10419b23f7dcf965795453b3591e1986d789c52fcf139afdac0f34bf8f721279.
+- wave7-6ghz-assoc-rxd.bin, ns 17350748940986, 534 bytes,
+  SHA256 36cd386eccc5c16f5a6db982e0a9d2316613d5651f5a0b2d3900633696f6b7cd.
+
+The physical response regressions decode the original RXD, capture
+against the exact active peer/parent revisions, reject a parent-WCID
+substitution and feed the successful responses through the native
+association offer and STA encoder. The native offer is modeled from
+the captured beacon and local two-stream profile, not asserted to be
+identical to the stock supplicant's original offer. Both 20 MHz and
+160 MHz response negotiation succeed. This is not a native association
+or an old-event producer fence. Evidence (observer source, exact
+capture streams, command/ACK correlation decoder, hashes):
+qualification-20261205-genl/mt7925-control-360-20261208/
+management-rxd-capture-20261210.

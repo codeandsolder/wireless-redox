@@ -278,6 +278,7 @@ struct Slot {
     binding: Binding,
     latest: Option<Receipt>,
     boundary_serial: u64,
+    active: bool,
 }
 
 /// Bounded device-epoch observation owner, one slot per firmware BSS.
@@ -352,11 +353,16 @@ impl Owner {
         if self.slots.iter().flatten().any(|slot| {
             slot.binding.bss != bss
                 && slot.binding.link.incarnation == link.incarnation
-                && slot.binding.current(registry)
+                && (!slot.active || slot.binding.current(registry))
         }) {
             return Err(Error::Link);
         }
         let slot = &mut self.slots[usize::from(bss)];
+        if slot
+            .is_some_and(|slot| slot.binding.link.incarnation == link.incarnation && !slot.active)
+        {
+            return Err(Error::Target);
+        }
         if slot.is_none_or(|slot| slot.binding != binding) {
             if self
                 .last_ingress
@@ -374,9 +380,29 @@ impl Owner {
                 binding,
                 latest: None,
                 boundary_serial: boundary.serial(),
+                active: true,
             });
         }
         Ok(binding)
+    }
+
+    /// Close attribution for the exact original logical link.
+    ///
+    /// An MLD link can retire while its BSS station remains active.
+    /// Retain the old boundary and receipt for reuse ordering, but
+    /// never expose them as active.
+    ///
+    /// # Errors
+    /// The binding is not the retained original BSS/link lifetime.
+    pub fn close(&mut self, binding: Binding) -> Result<(), Error> {
+        let slot = self
+            .slots
+            .get_mut(usize::from(binding.bss))
+            .and_then(Option::as_mut)
+            .filter(|slot| slot.binding == binding)
+            .ok_or(Error::Target)?;
+        slot.active = false;
+        Ok(())
     }
 
     /// Resolve a deferred record using its original mailbox admission stamp.
@@ -425,7 +451,10 @@ impl Owner {
 
     fn attribute(&self, registry: &Registry, raw: Raw) -> Option<Receipt> {
         let slot = self.slots.get(usize::from(raw.report.bss))?.as_ref()?;
-        if raw.received.serial().get() <= slot.boundary_serial || !slot.binding.current(registry) {
+        if !slot.active
+            || raw.received.serial().get() <= slot.boundary_serial
+            || !slot.binding.current(registry)
+        {
             return None;
         }
         Some(Receipt {
@@ -519,7 +548,7 @@ impl Owner {
             .slots
             .get_mut(usize::from(receipt.binding.bss))
             .and_then(Option::as_mut)
-            .filter(|slot| slot.binding == receipt.binding)
+            .filter(|slot| slot.active && slot.binding == receipt.binding)
             .ok_or(Error::Target)?;
         if receipt.received.serial().get() <= slot.boundary_serial {
             return Err(Error::Target);
@@ -557,7 +586,7 @@ impl Owner {
         self.slots
             .get(usize::from(binding.bss))
             .and_then(Option::as_ref)
-            .filter(|slot| slot.binding == binding)?
+            .filter(|slot| slot.active && slot.binding == binding)?
             .latest
     }
 }
