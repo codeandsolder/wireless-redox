@@ -91,6 +91,24 @@ mod mu_edca_codegen {
         Outcome,
         Stamp,
     ) -> Result<(), native::Failure> = native::Link::finish::<()>;
+
+    #[used]
+    static AUTHORITY: fn(&mut native::Link) -> &mut wireless_ath12k::mu_edca_feedback::Owner =
+        native::Link::authority;
+
+    #[used]
+    static PUBLICATION: fn(&native::Update) -> ap::Publication = native::Update::publication;
+
+    #[used]
+    static TICKET: fn(&native::Update) -> Ticket = native::Update::ticket;
+
+    #[used]
+    static REPORT_FAILURE: fn(native::Failure) = |failure| match failure {
+        native::Failure::Kernel(error) => kernel::pr_err!("MU-EDCA kernel: {:?}\n", error),
+        native::Failure::Feedback(error) => kernel::pr_err!("MU-EDCA feedback: {:?}\n", error),
+        native::Failure::Ap(error) => kernel::pr_err!("MU-EDCA AP: {:?}\n", error),
+    };
+
 }
 
 #[allow(dead_code, reason = "compile-only shared kernel crypto qualification")]
