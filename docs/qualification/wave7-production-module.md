@@ -1608,3 +1608,55 @@ build/wr-wave7-compose-20261210-1845. Related #354 handoffs
 #272 separate corrected coldboot build uses f3b470d063 (a7ec8b6f plus
 9ea47de654); policy and APK checks pass, kernel rebuild underway;
 no new admitted FIT yet and historical pin remains unchanged.
+
+### 2026-12-10 21:41 Warsaw — retained UMAC recovery composition
+
+Combined branch integration/wave7-native-20261210.
+40beffb8 merges #354's 71459ea5 exact REO/BA/key abort handling and
+fixes earlier strict lint failures. The pair now acknowledges one exact
+borrowed original abort receipt only after the actual upper handler
+returns success (bounded 16 receipts per pass). 1ff07780 merges main
+1629e4b4, retaining deferred HTC ingress, typed recovery publication,
+RF-owner DFS, and exact original boot-file failure receipts plus SHA256.
+
+09675a05 replaces the kernel-only sequencing with portable umac_host
+Sequence, used by the real HIF HostBackend. Exact serial/member/peer,
+deadline before and after each operation, retained successful stages,
+event or absolute-time wakes, terminal fault on uncertain operations.
+e8ab4c99 merges #354 5849439b; 25e0cd03 binds every original host-managed
+UMAC source/destination/REO ring and WBM idle list under the actual powered
+HIF mapping and original writeback table. Both detached TX inventories
+are delivered outside ring locks, both shared packet/link inventories
+reconciled, and both local destinations reconciled before either rebuild.
+Exception claims are reclaimed through the actual cross-radio origin bank,
+not republished into a stale return ring. No fabricated TX completions.
+a0cb7cc8 incorporates the exact #354 reclaimed-link lint correction.
+
+fb0fb2e0 additionally requires both RX repopulation completions after
+ring reconstruction, both original REO abort inventories reconciled, then
+both original peer/TID restoration completions before POST_RESET_START
+ACK. The original software producer gate remains closed. Vendor reference
+on Acer: /home/jan/firmware/wave7/research/20261210-dbr-sounding/host-cmn/
+dp_main.c:12947-13185; umac-packet-recovery-20261210/dp_be.c:2717-2730,
+2776-2802; dp_rx.c:878-950. The stock driver conditionally rebuilds common
+RXDMA_BUF under dmac_cmn_src_rxbuf_ring_enabled and republishes in-use
+original RX mappings/cookies up to ring capacity, filling at least one
+third if necessary. It then restores peer TIDs before ACK. Native LMAC
+ownership/cursor reset must be qualified independently; do not assume
+reset, double-publish existing cookies, or early-resume the ordinary REO
+namespace. Shared packet/EDMA backend handoff #243 comment 7599689950;
+exact retained peer/TID recovery-only authority #354 comment 7599689153.
+The new stage gates are integrated but these external callbacks still
+require concrete original-owner implementations; no production activation
+or terminal fabric proof is claimed.
+
+Qualification: 40beffb8 60 focused tests, strict Clippy PASS, 3169 ARM64
+frames max 2032. fb0fb2e0 60 targeted tests across seven suites PASS
+(including three real Pair/Sequence host barrier tests); actual linked
+ARM64 composition object PASS, 3198 frames (1515 module,909 ath12k,
+448 mac80211,253 cfg80211,73 ieee80211), max 2032/2048, 333 ordinary
+imports resolved, only generated __this_module unresolved. SHA256
+d61470af4a245f7ac0bf6d83cc421a4e97c02bc84a51531d48617609d90a7a28.
+07e5715e fixes two newly exposed const/unit-pattern lints without
+changing the runtime sequence. Logs: build/wr-wave7-compose-20261210-1958
+reo-owner-*, all-rings-*, final-*. No physical hardware lease this turn.
