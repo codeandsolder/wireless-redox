@@ -790,8 +790,8 @@ pub struct ReportInput {
 pub struct ReportMeasurement {
     /// Exact owner whose measurement and cleanup completed.
     pub owner: EngineOwner,
-    /// Original timing report, including its selector and peer address.
-    pub report: TimingInput,
+    /// All original timing inputs, including raw PHY and table provenance.
+    pub input: ReportInput,
     /// Measured fine correction and search statistics.
     pub measurement: EngineMeasurement,
     /// Prospective timestamp pair and next bias.
@@ -906,7 +906,7 @@ impl ReportTransaction {
                 .ok_or(EngineFailure::Rejected(EngineFault::Input))?;
                 let result = ReportMeasurement {
                     owner: self.engine.owner,
-                    report: self.input.report,
+                    input: self.input,
                     measurement,
                     correction,
                     image: self.engine.coefficients.image(),
