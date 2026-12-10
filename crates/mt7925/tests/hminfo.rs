@@ -337,26 +337,27 @@ fn numeric_fields_consume_exact_delimiters_and_reject_non_numeric_text() {
     }
 }
 
+fn decode_stock(raw: &[u8], seq: u8) -> Result<hminfo::Record<'_>, Error> {
+    let (extent, packet) = raw.split_first_chunk::<4>().ok_or(Error::Geometry)?;
+    assert_eq!(u32::from_le_bytes(*extent), 380);
+    let seq = wireless_mt7925::mcu::Sequence::new(seq).ok_or(Error::Sequence)?;
+    hminfo::captured_response(packet, seq)
+}
+fn stock_lines(raw: &[u8], seq: u8, selector: Selector) -> Result<Vec<Line>, Error> {
+    match decode_stock(raw, seq)?.snapshot(selector)? {
+        hminfo::Snapshot::Complete(lines) => lines.collect(),
+        hminfo::Snapshot::EmptyStation => Err(Error::Snapshot),
+    }
+}
+
 #[test]
 fn original_stock_idle_snapshots_across_wire_sequence_wrap() -> Result<(), Error> {
-    use wireless_mt7925::{hminfo::Snapshot, mcu::Sequence};
-    fn decode(raw: &[u8], seq: u8) -> Result<hminfo::Record<'_>, Error> {
-        let (extent, packet) = raw.split_first_chunk::<4>().ok_or(Error::Geometry)?;
-        assert_eq!(u32::from_le_bytes(*extent), 380);
-        let seq = Sequence::new(seq).ok_or(Error::Sequence)?;
-        hminfo::captured_response(packet, seq)
-    }
-    fn lines(raw: &[u8], seq: u8, selector: Selector) -> Result<Vec<Line>, Error> {
-        match decode(raw, seq)?.snapshot(selector)? {
-            Snapshot::Complete(lines) => lines.collect(),
-            Snapshot::EmptyStation => Err(Error::Snapshot),
-        }
-    }
+    use wireless_mt7925::hminfo::Snapshot;
     let control = include_bytes!("fixtures/hminfo-stock-idle-20261210/control.bin");
-    assert_eq!(decode(control, 11)?.data, b"string\0");
+    assert_eq!(decode_stock(control, 11)?.data, b"string\0");
     let global = include_bytes!("fixtures/hminfo-stock-idle-20261210/global.bin");
     assert_eq!(
-        lines(global, 12, Selector::Global)?,
+        stock_lines(global, 12, Selector::Global)?,
         [
             Line::Global {
                 timer: 0,
@@ -385,8 +386,8 @@ fn original_stock_idle_snapshots_across_wire_sequence_wrap() -> Result<(), Error
             include_bytes!("fixtures/hminfo-stock-idle-20261210/station-2.bin"),
         ),
     ] {
-        let record = decode(raw, seq)?;
-        assert!(record.data.is_empty());
+        let record = decode_stock(raw, seq)?;
+        assert_eq!(record.data, []);
         assert!(record.body[8..].starts_with(b"hminfo\0"));
         assert!(matches!(
             record.snapshot(Selector::Station),
@@ -396,7 +397,7 @@ fn original_stock_idle_snapshots_across_wire_sequence_wrap() -> Result<(), Error
     }
     let airtime = include_bytes!("fixtures/hminfo-stock-idle-20261210/airtime.bin");
     assert_eq!(
-        lines(airtime, 1, Selector::Airtime)?,
+        stock_lines(airtime, 1, Selector::Airtime)?,
         [
             Line::AirtimeMode([0, 0, 250, 500]),
             Line::Airtime([0, 0, 0]),
@@ -406,7 +407,7 @@ fn original_stock_idle_snapshots_across_wire_sequence_wrap() -> Result<(), Error
     );
     let interference = include_bytes!("fixtures/hminfo-stock-idle-20261210/interference.bin");
     assert_eq!(
-        lines(interference, 2, Selector::Interference)?,
+        stock_lines(interference, 2, Selector::Interference)?,
         [
             Line::Obss([1, 0, 50, 50, 50, 0, 0, 0]),
             Line::Noise([1, 0, 0, 50, 50, 50, 0, 0, 0]),
@@ -415,7 +416,7 @@ fn original_stock_idle_snapshots_across_wire_sequence_wrap() -> Result<(), Error
     );
     let throughput = include_bytes!("fixtures/hminfo-stock-idle-20261210/throughput.bin");
     assert_eq!(
-        lines(throughput, 3, Selector::Throughput)?,
+        stock_lines(throughput, 3, Selector::Throughput)?,
         [
             Line::Throughput {
                 band: 2,
@@ -431,64 +432,60 @@ fn original_stock_idle_snapshots_across_wire_sequence_wrap() -> Result<(), Error
             },
         ]
     );
-    assert_eq!(decode(airtime, 15), Err(Error::Sequence));
+    assert_eq!(decode_stock(airtime, 15), Err(Error::Sequence));
     Ok(())
+}
+
+macro_rules! captures {
+    ($dir:literal) => {
+        [
+            include_bytes!(concat!(
+                "fixtures/hminfo-stock-associated-20261210/",
+                $dir,
+                "/control.bin"
+            )),
+            include_bytes!(concat!(
+                "fixtures/hminfo-stock-associated-20261210/",
+                $dir,
+                "/global.bin"
+            )),
+            include_bytes!(concat!(
+                "fixtures/hminfo-stock-associated-20261210/",
+                $dir,
+                "/station-0.bin"
+            )),
+            include_bytes!(concat!(
+                "fixtures/hminfo-stock-associated-20261210/",
+                $dir,
+                "/station-1.bin"
+            )),
+            include_bytes!(concat!(
+                "fixtures/hminfo-stock-associated-20261210/",
+                $dir,
+                "/station-2.bin"
+            )),
+            include_bytes!(concat!(
+                "fixtures/hminfo-stock-associated-20261210/",
+                $dir,
+                "/airtime.bin"
+            )),
+            include_bytes!(concat!(
+                "fixtures/hminfo-stock-associated-20261210/",
+                $dir,
+                "/interference.bin"
+            )),
+            include_bytes!(concat!(
+                "fixtures/hminfo-stock-associated-20261210/",
+                $dir,
+                "/throughput.bin"
+            )),
+        ]
+    };
 }
 
 #[test]
 fn original_associated_snapshots_are_not_traffic_measurements() -> Result<(), Error> {
-    use wireless_mt7925::{hminfo::Snapshot, mcu::Sequence};
-    fn captured(raw: &[u8], seq: u8) -> Result<hminfo::Record<'_>, Error> {
-        let (extent, packet) = raw.split_first_chunk::<4>().ok_or(Error::Geometry)?;
-        assert_eq!(u32::from_le_bytes(*extent), 380);
-        hminfo::captured_response(packet, Sequence::new(seq).ok_or(Error::Sequence)?)
-    }
-    macro_rules! captures {
-        ($dir:literal) => {
-            [
-                include_bytes!(concat!(
-                    "fixtures/hminfo-stock-associated-20261210/",
-                    $dir,
-                    "/control.bin"
-                )),
-                include_bytes!(concat!(
-                    "fixtures/hminfo-stock-associated-20261210/",
-                    $dir,
-                    "/global.bin"
-                )),
-                include_bytes!(concat!(
-                    "fixtures/hminfo-stock-associated-20261210/",
-                    $dir,
-                    "/station-0.bin"
-                )),
-                include_bytes!(concat!(
-                    "fixtures/hminfo-stock-associated-20261210/",
-                    $dir,
-                    "/station-1.bin"
-                )),
-                include_bytes!(concat!(
-                    "fixtures/hminfo-stock-associated-20261210/",
-                    $dir,
-                    "/station-2.bin"
-                )),
-                include_bytes!(concat!(
-                    "fixtures/hminfo-stock-associated-20261210/",
-                    $dir,
-                    "/airtime.bin"
-                )),
-                include_bytes!(concat!(
-                    "fixtures/hminfo-stock-associated-20261210/",
-                    $dir,
-                    "/interference.bin"
-                )),
-                include_bytes!(concat!(
-                    "fixtures/hminfo-stock-associated-20261210/",
-                    $dir,
-                    "/throughput.bin"
-                )),
-            ]
-        };
-    }
+    use wireless_mt7925::hminfo::Snapshot;
     for (mlo, seqs, packets) in [
         (true, [3, 4, 5, 6, 7, 8, 9, 10], captures!("mlo-before")),
         (true, [14, 15, 1, 2, 3, 4, 5, 6], captures!("mlo-after")),
@@ -499,8 +496,8 @@ fn original_associated_snapshots_are_not_traffic_measurements() -> Result<(), Er
         ),
         (false, [2, 3, 4, 5, 6, 7, 8, 9], captures!("single-after")),
     ] {
-        assert_eq!(captured(packets[0], seqs[0])?.data, b"string\0");
-        let global = captured(packets[1], seqs[1])?;
+        assert_eq!(decode_stock(packets[0], seqs[0])?.data, b"string\0");
+        let global = decode_stock(packets[1], seqs[1])?;
         let Snapshot::Complete(lines) = global.snapshot(Selector::Global)? else {
             return Err(Error::Snapshot);
         };
@@ -525,7 +522,7 @@ fn original_associated_snapshots_are_not_traffic_measurements() -> Result<(), Er
             (3, None),
             (4, mlo.then_some([1, 5_950_000, 0])),
         ] {
-            let record = captured(packets[index], seqs[index])?;
+            let record = decode_stock(packets[index], seqs[index])?;
             match (identity, record.snapshot(Selector::Station)?) {
                 (Some(identity), Snapshot::Complete(lines)) => assert_eq!(
                     lines.collect::<Result<Vec<_>, _>>()?,
@@ -560,8 +557,8 @@ fn original_associated_snapshots_are_not_traffic_measurements() -> Result<(), Er
                 3,
             ),
         ] {
-            let record = captured(packets[index], seqs[index])?;
-            let idle = captured(idle, idle_seq)?;
+            let record = decode_stock(packets[index], seqs[index])?;
+            let idle = decode_stock(idle, idle_seq)?;
             assert_eq!(record.data, idle.data);
             assert!(matches!(record.snapshot(selector)?, Snapshot::Complete(_)));
         }
