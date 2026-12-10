@@ -264,3 +264,36 @@ only decides whether boot may continue. A required rejection retains
 a fatal receipt and faults startup. An optional rejection followed by
 an unrelated later fault must not be reported as that fault's download
 receipt. An uncertain transfer retains no successful terminal receipt.
+
+### Boot-owned calibration query disposition (2026-12-10)
+
+Recovered the complete 14-commit archived chain through 442bfb76 onto
+main 45e2c335. The transport now mints a boot-bound Snapshot even for
+NotAdvertised or NotSent, not only for a received report. BoardProvenance
+retains firmware_query, replacing the report-only firmware_version field.
+The original Boot accepts monotonic transitions from its own transport:
+NotSent to Awaiting or Reported, Awaiting to Reported with the same
+publication ticket, identical snapshots idempotently; regression,
+foreign boot and replacement publication/report are rejected.
+None remains distinct from an acknowledged service inventory. HIF
+retains the exact snapshot before runtime and at optional query stage
+exit. No extra query, waiting, credit consumption or RF change is added.
+
+At b709a7b1, 39 unique focused cases passed (6 board, 13 boot, 10 files,
+5 QMI, 5 WMI); strict targeted all-feature Clippy passed. Both actual
+ARM64 probe objects compiled with compiler stack metadata: 765 portable
+and 1216 adapter frames, maxima 3152 and 2208 bytes, respectively.
+The same four preexisting over-limit UL OFDMA/RX frames remain, with
+no added violation. Query stage 1648, snapshot retention 432, stage
+exit log 480, Boot observation 272, board provenance 432 and WLFW
+receipt log 1200 bytes. Receipts:
+coordinator-20261205/admissions/wave7-caldata-20261210-1635.
+
+Read-only merge-tree with composition checkpoint e9ac5f93 shows
+conflicts in transport, firmware_boot tests, hif_start, htc and wlfw.
+Keep composition's RF-owned DFS (no generic DFS command), add
+CalibrationVersion after LMAC acknowledgment and before group Published,
+retain snapshots before Runtime, preserve split startup state borrowing,
+wait diagnostics and upper runtime gate. The runtime callback borrows
+the original Boot, not a second file or independent snapshot owner.
+Actual native service advertisement and response still require #311.
