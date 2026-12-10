@@ -262,16 +262,16 @@ mod linux {
     pub(crate) fn observe_group_wbm(
         owners: [&Owner; 2],
         firmware: [&UserPd; 2],
-    ) -> Result<dp_hw::wbm::Topology> {
+    ) -> Result<dp_hw::wbm::GroupProgress> {
         validate_group(firmware[0], firmware[1])?;
         for (owner, member) in owners.into_iter().zip(firmware) {
             validate_powered_member(owner, member)?;
         }
         let boots = [owners[0].boot(), owners[1].boot()];
         firmware[0].with_powered_group(firmware[1], || {
-            let first = owners[0].with(|armed| armed.fixed_mapping()?.observe_wbm())?;
-            let second = owners[1].with(|armed| armed.fixed_mapping()?.observe_wbm())?;
-            dp_hw::wbm::Topology::correlate(boots, &first, &second).map_err(|_| EINVAL)
+            let first = owners[0].with(|armed| armed.fixed_mapping()?.observe_wbm_progress())?;
+            let second = owners[1].with(|armed| armed.fixed_mapping()?.observe_wbm_progress())?;
+            dp_hw::wbm::GroupProgress::correlate(boots, [first, second]).map_err(|_| EINVAL)
         })
     }
 

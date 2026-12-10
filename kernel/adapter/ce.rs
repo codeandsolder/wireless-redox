@@ -870,6 +870,20 @@ impl Mapping {
         Ok(observed)
     }
 
+    /// Sample MLO endpoint occupancy and gate state in the original mapping.
+    pub(super) fn observe_wbm_progress(&self) -> Result<dp_hw::wbm::Progress> {
+        self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::wbm::Progress::read(self.boot, |register| self.read_register(register))
+                .map_err(|error| match error {
+                    dp_hw::observation::Error::Read(srng_hw::ReadError::Access(error)) => error,
+                    dp_hw::observation::Error::Read(srng_hw::ReadError::Unavailable(_)) => EIO,
+                    dp_hw::observation::Error::Geometry(_) => EINVAL,
+                })?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
     /// Validate the original post-OFF inventory before either member writes.
     pub(super) fn prepare_ce_after_off(&self, session: &mut ce_hw::halt::Session) -> Result {
         self.with_ce_halt(session, |session, io| session.prepare_after_off(io))

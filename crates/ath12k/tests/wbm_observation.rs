@@ -207,3 +207,131 @@ fn missing_or_inaccessible_register_invalidates_sample() -> Result<(), String> {
     ));
     Ok(())
 }
+
+fn progress_pair() -> Result<[wireless_ath12k::dp_hw::wbm::Progress; 2], String> {
+    use wireless_ath12k::dp_hw::wbm::Progress;
+    let mut samples = Vec::new();
+    for (member, name) in ["member=c000000.wifi", "member=soc@0:wifi"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut words = BTreeMap::new();
+        for line in include_str!("fixtures/wave7-wbm-progress.txt").lines() {
+            let mut fields = line.split_whitespace();
+            if fields.next() != Some(name) {
+                continue;
+            }
+            let (_, offset) = fields
+                .next()
+                .and_then(|f| f.split_once('='))
+                .ok_or("missing offset")?;
+            let (_, value) = fields
+                .next()
+                .and_then(|f| f.split_once('='))
+                .ok_or("missing value")?;
+            let offset = u32::from_str_radix(offset, 16).map_err(|e| e.to_string())?;
+            let value = u32::from_str_radix(value, 16).map_err(|e| e.to_string())?;
+            if words.insert(offset, value).is_some() {
+                return Err("duplicate register".into());
+            }
+        }
+        samples.push(
+            Progress::read(BOOTS[member], |register| {
+                if register.space != Space::Device {
+                    return Err("wrong register space".into());
+                }
+                words
+                    .get(&register.offset)
+                    .copied()
+                    .ok_or_else(|| format!("unobserved {register:?}"))
+            })
+            .map_err(|e| format!("{e:?}"))?,
+        );
+    }
+    samples.try_into().map_err(|_| "missing member".into())
+}
+
+#[test]
+fn post_receive_gate_physical_mlo_queues_are_empty_but_not_idle() -> Result<(), String> {
+    use wireless_ath12k::dp_hw::wbm::GroupProgress;
+    let group = GroupProgress::correlate(BOOTS, progress_pair()?).map_err(|e| format!("{e:?}"))?;
+    assert!(group.empty_indicated());
+    for (index, sample) in group.samples().iter().enumerate() {
+        assert_eq!(sample.input_active, 2 << index);
+        assert_eq!(sample.output_enable & 0x600, 0x200 << index);
+        assert_eq!(sample.idle_status, 0x17_4fff);
+        assert_eq!(sample.idle_sequence, 0);
+        for (ring_index, ring) in sample.rings.iter().enumerate() {
+            if ring.configured() {
+                assert_eq!(sample.endpoints[ring_index].stride(), 8);
+                assert_eq!(sample.endpoints[ring_index].available_words(), 32760);
+                assert!(ring.state.enabled());
+                assert_eq!(sample.local_idle(ring_index), Some(false));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_cursors_do_not_hide_occupied_or_unaccounted_words() -> Result<(), String> {
+    use wireless_ath12k::dp_hw::wbm::GroupProgress;
+    let original = progress_pair()?;
+    for status in [0x7ff0_0008, 0x7ff0_0000] {
+        let mut samples = original;
+        samples[0].endpoints[2].status = status;
+        let group = GroupProgress::correlate(BOOTS, samples).map_err(|e| format!("{e:?}"))?;
+        assert!(!group.empty_indicated());
+    }
+    let mut samples = original;
+    samples[1].output_fifo[1] = 1;
+    assert!(
+        !GroupProgress::correlate(BOOTS, samples)
+            .map_err(|e| format!("{e:?}"))?
+            .empty_indicated()
+    );
+    let mut samples = original;
+    samples[1].rings[1].state.head = 8;
+    samples[1].rings[1].state.tail = 8;
+    assert!(
+        !GroupProgress::correlate(BOOTS, samples)
+            .map_err(|e| format!("{e:?}"))?
+            .empty_indicated()
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_or_unpaired_progress_is_rejected() -> Result<(), String> {
+    use wireless_ath12k::dp_hw::wbm::GroupProgress;
+    let original = progress_pair()?;
+    let mut samples = original;
+    samples[0].endpoints[2].id = 4;
+    assert_eq!(
+        GroupProgress::correlate(BOOTS, samples),
+        Err(TopologyError::Geometry)
+    );
+    let mut samples = original;
+    samples[0].input_active |= 4;
+    assert_eq!(
+        GroupProgress::correlate(BOOTS, samples),
+        Err(TopologyError::Geometry)
+    );
+    let mut samples = original;
+    samples[0].rings[2].state.head = 32768;
+    assert_eq!(
+        GroupProgress::correlate(BOOTS, samples),
+        Err(TopologyError::Geometry)
+    );
+    let mut samples = original;
+    samples[0].endpoints[2].status = 0x8000_0000;
+    assert_eq!(
+        GroupProgress::correlate(BOOTS, samples),
+        Err(TopologyError::Geometry)
+    );
+    assert_eq!(
+        GroupProgress::correlate([BOOTS[1], BOOTS[0]], original),
+        Err(TopologyError::Foreign)
+    );
+    Ok(())
+}

@@ -77,6 +77,36 @@ impl Ring {
     }
 }
 
+fn word<E>(
+    read: &mut impl FnMut(Register) -> Result<u32, E>,
+    offset: u32,
+) -> Result<u32, Error<E>> {
+    let register = device(WBM_BASE + offset);
+    let value = read(register).map_err(|e| Error::Read(ReadError::Access(e)))?;
+    if value == u32::MAX || value == 0xdead_c0de {
+        return Err(Error::Read(ReadError::Unavailable(register)));
+    }
+    Ok(value)
+}
+
+fn read_ring<E>(
+    read: &mut impl FnMut(Register) -> Result<u32, E>,
+    base: u32,
+    head: u32,
+    writeback: u32,
+) -> Result<Ring, Error<E>> {
+    let state = Registers::new(Space::Device, WBM_BASE + base, WBM_BASE + head)
+        .map_err(Error::Geometry)?
+        .readback(&mut *read)
+        .map_err(Error::Read)?;
+    Ok(Ring {
+        base_lsb: word(read, base)?,
+        state,
+        writeback: u64::from(word(read, writeback)?)
+            | (u64::from(word(read, writeback + 4)?) << 32),
+    })
+}
+
 /// A complete sequential sample in the original powered boot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Observation {
@@ -96,33 +126,13 @@ impl Observation {
         boot: BootIdentity,
         mut read: impl FnMut(Register) -> Result<u32, E>,
     ) -> Result<Self, Error<E>> {
-        fn word<E>(
-            read: &mut impl FnMut(Register) -> Result<u32, E>,
-            offset: u32,
-        ) -> Result<u32, Error<E>> {
-            let register = device(WBM_BASE + offset);
-            let value = read(register).map_err(|e| Error::Read(ReadError::Access(e)))?;
-            if value == u32::MAX {
-                return Err(Error::Read(ReadError::Unavailable(register)));
-            }
-            Ok(value)
-        }
         let mut words = [0; WORDS.len()];
         for (offset, value) in WORDS.into_iter().zip(&mut words) {
             *value = word(&mut read, offset)?;
         }
         let mut rings = [Ring::default(); RINGS.len()];
         for ((base, head, writeback), ring) in RINGS.into_iter().zip(&mut rings) {
-            let state = Registers::new(Space::Device, WBM_BASE + base, WBM_BASE + head)
-                .map_err(Error::Geometry)?
-                .readback(&mut read)
-                .map_err(Error::Read)?;
-            *ring = Ring {
-                base_lsb: word(&mut read, base)?,
-                state,
-                writeback: u64::from(word(&mut read, writeback)?)
-                    | (u64::from(word(&mut read, writeback + 4)?) << 32),
-            };
+            *ring = read_ring(&mut read, base, head, writeback)?;
         }
         Ok(Self { boot, words, rings })
     }
@@ -211,12 +221,24 @@ impl Topology {
         first: &Observation,
         second: &Observation,
     ) -> Result<Self, TopologyError> {
-        if boots != [first.boot(), second.boot()] || boots[0].device == boots[1].device {
+        Self::correlate_rings(
+            boots,
+            [first.boot(), second.boot()],
+            [&first.rings, &second.rings],
+        )
+    }
+
+    fn correlate_rings(
+        boots: [BootIdentity; 2],
+        sampled: [BootIdentity; 2],
+        rings: [&[Ring; 4]; 2],
+    ) -> Result<Self, TopologyError> {
+        if boots != sampled || boots[0].device == boots[1].device {
             return Err(TopologyError::Foreign);
         }
         let mut extents = [[None; 4]; 2];
-        for (member, observed) in extents.iter_mut().zip([first, second]) {
-            for (extent, ring) in member.iter_mut().zip(observed.rings) {
+        for (member, observed) in extents.iter_mut().zip(rings) {
+            for (extent, ring) in member.iter_mut().zip(observed) {
                 *extent = ring.extent()?;
             }
             for (i, a) in member.iter().enumerate() {
@@ -258,5 +280,215 @@ impl Topology {
             }
         }
         Ok(Self { boots, links })
+    }
+}
+
+/// Local endpoint progress, sampled independently of WBM global activity.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EndpointProgress {
+    /// Ring ID register (low byte is entry stride in words).
+    pub id: u32,
+    /// Available words (high half) and valid words (low half).
+    pub status: u32,
+    /// MLO engine state/configuration register, preserved raw.
+    pub engine: u32,
+}
+
+impl EndpointProgress {
+    /// Entry stride, in 32-bit words.
+    #[must_use]
+    pub const fn stride(self) -> u32 {
+        self.id & 0xff
+    }
+
+    /// Valid descriptor words.
+    #[must_use]
+    pub const fn valid_words(self) -> u32 {
+        self.status & 0xffff
+    }
+
+    /// Available descriptor words (excluding the reserved slot).
+    #[must_use]
+    pub const fn available_words(self) -> u32 {
+        self.status >> 16
+    }
+
+    fn geometry_valid(self, ring: Ring) -> bool {
+        if !ring.configured() {
+            return self.id == 0
+                && self.status == 0
+                && self.engine == 0
+                && ring.state.head == 0
+                && ring.state.tail == 0;
+        }
+        let stride = self.stride();
+        let size = ring.words();
+        stride != 0
+            && size > stride
+            && size.is_multiple_of(stride)
+            && self.valid_words().is_multiple_of(stride)
+            && self.available_words().is_multiple_of(stride)
+            && self.valid_words() + self.available_words() <= size - stride
+            && [ring.state.head, ring.state.tail]
+                .into_iter()
+                .all(|cursor| cursor < size && cursor.is_multiple_of(stride))
+    }
+
+    const fn empty(self, ring: Ring) -> bool {
+        self.valid_words() == 0
+            && ring.state.cursors_equal()
+            && (!ring.configured() || self.available_words() == ring.words() - self.stride())
+    }
+}
+
+/// A sequential MLO progress sample, not a drain acknowledgement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Progress {
+    boot: BootIdentity,
+    /// IN1, IN2, OUT1, OUT2 DMA geometry and cursor state.
+    pub rings: [Ring; 4],
+    /// Local endpoint progress in the same order.
+    pub endpoints: [EndpointProgress; 4],
+    /// Raw input gate register (bits 1 and 2).
+    pub input_enable: u32,
+    /// Raw input activity register (bits 1 and 2).
+    pub input_active: u32,
+    /// Raw output gate register (bits 9 and 10).
+    pub output_enable: u32,
+    /// Raw output FIFO detail words, OUT1 then OUT2.
+    pub output_fifo: [u32; 2],
+    /// Raw aggregate WBM idle status.
+    pub idle_status: u32,
+    /// Raw WBM idle sequence.
+    pub idle_sequence: u32,
+    /// Raw posted-write configuration, not an outstanding write count.
+    pub posted_write: u32,
+}
+
+impl Progress {
+    /// Sample both input and output endpoints through the original mapping.
+    ///
+    /// # Errors
+    /// Missing or inaccessible registers invalidate the entire sample.
+    #[inline(never)]
+    pub fn read<E>(
+        boot: BootIdentity,
+        mut read: impl FnMut(Register) -> Result<u32, E>,
+    ) -> Result<Self, Error<E>> {
+        let mut rings = [Ring::default(); 4];
+        let mut endpoints = [EndpointProgress::default(); 4];
+        for (((base, head, writeback), ring), endpoint) in
+            RINGS.into_iter().zip(&mut rings).zip(&mut endpoints)
+        {
+            *ring = read_ring(&mut read, base, head, writeback)?;
+            *endpoint = EndpointProgress {
+                id: word(&mut read, base + 8)?,
+                status: word(&mut read, base + 0xc)?,
+                engine: word(&mut read, base + 0x74)?,
+            };
+        }
+        Ok(Self {
+            boot,
+            rings,
+            endpoints,
+            input_enable: word(&mut read, 0x18)?,
+            input_active: word(&mut read, 0x38)?,
+            output_enable: word(&mut read, 0x30)?,
+            output_fifo: [word(&mut read, 0x1f0)?, word(&mut read, 0x200)?],
+            idle_status: word(&mut read, 0x5c)?,
+            idle_sequence: word(&mut read, 0x70)?,
+            posted_write: word(&mut read, 0xc)?,
+        })
+    }
+
+    /// Local idle indication, distinct from ring occupancy.
+    #[must_use]
+    pub fn local_idle(&self, index: usize) -> Option<bool> {
+        self.rings
+            .get(index)
+            .map(|ring| ring.state.misc & 0x80 != 0)
+    }
+}
+
+/// Both original powered members, with correlated numeric DMA extents.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GroupProgress {
+    topology: Topology,
+    samples: [Progress; 2],
+}
+
+impl GroupProgress {
+    /// Validate peer geometry, strides, cursors and unconfigured endpoints.
+    ///
+    /// # Errors
+    /// Malformed, mismatched or foreign endpoint geometry is rejected.
+    pub fn correlate(
+        boots: [BootIdentity; 2],
+        samples: [Progress; 2],
+    ) -> Result<Self, TopologyError> {
+        let topology = Topology::correlate_rings(
+            boots,
+            [samples[0].boot, samples[1].boot],
+            [&samples[0].rings, &samples[1].rings],
+        )?;
+        for sample in &samples {
+            for (index, (endpoint, ring)) in sample.endpoints.iter().zip(sample.rings).enumerate() {
+                let active = if index < 2 {
+                    (sample.input_enable | sample.input_active) & (2 << index)
+                } else {
+                    sample.output_enable & (0x200 << (index - 2))
+                };
+                if !endpoint.geometry_valid(ring) || (!ring.configured() && active != 0) {
+                    return Err(TopologyError::Geometry);
+                }
+            }
+        }
+        for (direction, links) in topology.links.iter().enumerate() {
+            for link in links.iter().flatten() {
+                if samples[direction].endpoints[link.output + 2].stride()
+                    != samples[1 - direction].endpoints[link.input].stride()
+                {
+                    return Err(TopologyError::Geometry);
+                }
+            }
+        }
+        Ok(Self { topology, samples })
+    }
+
+    /// Numeric extent correspondence, not physical translation verification.
+    #[must_use]
+    pub const fn topology(&self) -> &Topology {
+        &self.topology
+    }
+
+    /// Raw sequential samples of both original devices.
+    #[must_use]
+    pub const fn samples(&self) -> &[Progress; 2] {
+        &self.samples
+    }
+
+    /// All observed descriptor queues and producer FIFOs are empty and both
+    /// endpoint cursor pairs agree. This is only an occupancy observation:
+    /// enabled rings, busy engines and in-flight writes can still exist.
+    #[must_use]
+    pub fn empty_indicated(&self) -> bool {
+        self.samples.iter().all(|sample| {
+            sample.output_fifo.iter().all(|fifo| fifo.trailing_zeros() >= 7)
+                && sample
+                    .endpoints
+                    .iter()
+                    .zip(sample.rings)
+                    .all(|(endpoint, ring)| endpoint.empty(ring))
+        }) && self
+            .topology
+            .links
+            .iter()
+            .enumerate()
+            .all(|(direction, links)| {
+                links.iter().flatten().all(|link| {
+                    self.samples[direction].rings[link.output + 2].state.head
+                        == self.samples[1 - direction].rings[link.input].state.head
+                })
+            })
     }
 }
