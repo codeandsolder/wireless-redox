@@ -95,6 +95,10 @@ pub(crate) unsafe trait Frontend: Send + 'static {
     type Upper: recovery::GroupUpper + Send + 'static;
     type Persistent: Send + 'static;
 
+    /// Reject a topology outside this frontend's independently qualified
+    /// physical retirement domain, before acquiring any original member.
+    fn qualify_topology(topology: &Topology) -> Result;
+
     /// Allocate the physical-group lifetime owner exactly once.
     fn persistent(group: &ReadyGroup) -> Result<Self::Persistent>;
 
@@ -670,6 +674,7 @@ impl<F: Frontend> platform::Driver for Driver<F> {
         let device: &Device<Core> = pdev.as_ref();
         let bound: &Device<Bound> = device;
         let graph = Graph::discover(bound)?;
+        F::qualify_topology(graph.topology())?;
         let lease = admit::<F>(graph, bound, next_boot()?)?;
         *driver.lease.lock() = Some(lease);
         Ok(driver)

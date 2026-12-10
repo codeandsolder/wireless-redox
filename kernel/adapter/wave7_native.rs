@@ -456,6 +456,14 @@ unsafe impl<B: Backend> ath12k_production::Frontend for Native<B> {
     type Upper = NativeUpper;
     type Persistent = Persistent;
 
+    fn qualify_topology(topology: &wireless_ath12k::platform_group::Topology) -> Result {
+        if topology.wave7_pair() {
+            Ok(())
+        } else {
+            Err(ENODEV)
+        }
+    }
+
     fn persistent(group: &ReadyGroup) -> Result<Persistent> {
         Persistent::recover(group)
     }

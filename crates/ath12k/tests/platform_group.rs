@@ -108,6 +108,47 @@ fn actual_wave7_ring_is_independent_of_probe_order() -> Result<(), Error> {
 }
 
 #[test]
+fn wave7_physical_backend_accepts_only_its_original_qualified_ring() -> Result<(), Error> {
+    assert!(Topology::new(&[WAVE0, WAVE1])?.wave7_pair());
+    assert!(Topology::new(&[WAVE1, WAVE0])?.wave7_pair());
+    assert!(
+        !Topology::new(&[Node {
+            next: None,
+            previous: None,
+            ..WAVE0
+        }])?
+        .wave7_pair()
+    );
+    assert!(!Topology::new(&[N0, N1, N2])?.wave7_pair());
+    // Valid generic ring, but the wrong controller for this board.
+    assert!(
+        !Topology::new(&[
+            Node {
+                controller: false,
+                ..WAVE0
+            },
+            Node {
+                controller: true,
+                ..WAVE1
+            },
+        ])?
+        .wave7_pair()
+    );
+    // Valid generic ring with two devices of the same chip family.
+    assert!(
+        !Topology::new(&[
+            WAVE0,
+            Node {
+                chip: Chip::Ipq5332,
+                ..WAVE1
+            }
+        ])?
+        .wave7_pair()
+    );
+    Ok(())
+}
+
+#[test]
 fn every_three_node_permutation_has_identical_slots() -> Result<(), Error> {
     let canonical = Topology::new(&[N0, N1, N2])?;
     for nodes in [
