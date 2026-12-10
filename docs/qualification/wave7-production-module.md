@@ -458,7 +458,8 @@ Clippy passed. Exact native 6.18.64 Wyse-kernel KVM production-core module
 passed actual iw lifecycle, private failure before and after projection,
 retained worker rejection and retirement, and clean unload. x86 core and
 mac80211 frame maxima 1688/1688 B. ARM64 core/Wave7 module/ath12k objects
-1744/1968/1952 B, respectively. Probe modpost reports existing non-allocatable
+1744/1968/1952 B, respectively; MT7925 production module 1920 B. Probe
+modpost reports existing non-allocatable
 .stack_sizes metadata warnings, not unresolved imports or objtool failures.
 The generic Wave7 publication path is compiled but not yet instantiated by
 a concrete production upper; no physical RF acceptance follows from this.
