@@ -81,6 +81,21 @@ fn persistent_group(services: &Services) -> Result {
     {
         return Err(EINVAL);
     }
+    let incomplete = inventory([next[0], None, None])?;
+    if group.radio(&incomplete, next[0].ok_or(EINVAL)?).is_ok() {
+        return Err(EINVAL);
+    }
+    let mut foreign = next;
+    foreign[2] = Some(binding(
+        Wave7Rf::External6,
+        NonZeroU64::MIN.saturating_add(2),
+    ));
+    if group
+        .radio(&inventory(foreign)?, next[0].ok_or(EINVAL)?)
+        .is_ok()
+    {
+        return Err(EINVAL);
+    }
     let mut wrong = next[2].ok_or(EINVAL)?;
     wrong.rf = Wave7Rf::External5;
     if group.radio(&next_inv, wrong).is_ok() {
@@ -228,6 +243,8 @@ pub(super) fn recover(broker: &Arc<Broker>) -> Result {
     {
         return Err(EINVAL);
     }
+    drop((_journal, history));
+    persistent_group(&services)?;
     let after = broker.transact(Operation::Load, key, &[])?;
     if after.status != Status::Ok || after.journal() != saved.journal() {
         return Err(EIO);

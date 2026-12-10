@@ -86,12 +86,28 @@ impl PhysicalRadios {
     /// The original Linux node, device and RF path must match at the
     /// same physical slot. Only firmware generation may advance.
     pub(crate) fn radio(&self, inventory: &Inventory, binding: Binding) -> Result<NonZeroU64> {
+        // A successor must retain the complete original physical group,
+        // not merely match the one member being queried.
+        if self
+            .slots
+            .iter()
+            .zip(inventory.boots())
+            .any(|(original, boot)| match (original, boot) {
+                (Some(original), Some(boot)) => {
+                    original.binding.boot.device != boot.device
+                        || original.binding.boot.generation > boot.generation
+                }
+                (None, None) => false,
+                _ => true,
+            })
+        {
+            return Err(EINVAL);
+        }
         let slot = usize::from(inventory.device_index(binding.boot).ok_or(EINVAL)?);
         let original = self.slots[slot].as_ref().ok_or(EINVAL)?;
         if original.binding.node != binding.node
             || original.binding.boot.device != binding.boot.device
             || original.binding.rf != binding.rf
-            || original.binding.boot.generation > binding.boot.generation
         {
             return Err(EINVAL);
         }
