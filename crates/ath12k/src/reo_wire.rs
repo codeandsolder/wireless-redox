@@ -19,7 +19,7 @@ pub const STATUS_BYTES: usize = 112;
 pub enum Error {
     /// Invalid queue or cache-line DMA address.
     InvalidAddress,
-    /// Queue operation requires a completion status.
+    /// Command requires a completion status.
     StatusRequired,
     /// Status TLV does not contain its declared payload.
     TruncatedTlv,
