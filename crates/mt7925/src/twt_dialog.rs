@@ -7,6 +7,7 @@
 
 mod association;
 pub mod clock;
+pub mod diagnostic;
 pub mod negotiation;
 pub mod teardown;
 

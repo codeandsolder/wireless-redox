@@ -113,3 +113,40 @@ pub(crate) fn submit<P: Frontend, S: AsRef<[Slot]> + AsMut<[Slot]>>(
     })
     .map_err(Failure::Kernel)?
 }
+
+/// Read the guarded diagnostic BSS row under the original boot and station
+/// owner. This raw observation is deliberately separate from MCU exchange,
+/// installation completion and the clock/service-window proof.
+#[inline(never)]
+pub(crate) fn read_diagnostic<P: Frontend>(
+    port: &Port<P>,
+    binding: TsfBinding,
+    layout: wireless_mt7925::twt_dialog::diagnostic::Layout,
+) -> core::result::Result<wireless_mt7925::twt_dialog::diagnostic::Observation, Failure> {
+    use crate::mt7925_irq::ControlPlane;
+    use wireless_mt7925::{boot, boot::Control, mmio::Address};
+
+    port.with_live(|live| {
+        if !live.context.ready_for(layout.epoch()) {
+            return Err(Failure::Kernel(ENODEV));
+        }
+        live.stations.serialize_tx(|| {
+            live.stations
+                .encode(|registry| binding.validate(registry))
+                .map_err(Failure::Ownership)?;
+            let sample = ControlPlane::port(&live.context.control)
+                .transaction(|regs, _| {
+                    layout.observe(binding, |address| {
+                        regs.read(Address::Physical(address))
+                            .map_err(boot::Error::Register)
+                    })
+                })
+                .map_err(|_| Failure::Kernel(EIO))?;
+            live.stations
+                .encode(|registry| binding.validate(registry))
+                .map_err(Failure::Ownership)?;
+            Ok(sample)
+        })
+    })
+    .map_err(Failure::Kernel)?
+}

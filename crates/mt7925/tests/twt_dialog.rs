@@ -2664,3 +2664,193 @@ fn early_setup_acceptance_reserves_peer_flow_but_not_firmware_installation() -> 
     );
     Ok(())
 }
+
+// Independent raw words from the retained August firmware capture.
+// The second BSS row has a different timer context from the first.
+mod diagnostic_observation {
+    use super::*;
+    use wireless_mt7925::{
+        board_policy::Digests,
+        twt_dialog::{
+            TsfBinding,
+            diagnostic::{Layout, Observation},
+        },
+    };
+
+    const IDLE_BSS1: [u32; 10] = [
+        0,
+        0,
+        0,
+        0,
+        0x0123_4567,
+        0,
+        0x00ef_0000,
+        0x0223_1114,
+        0xe009_be26,
+        0xff00_ffff,
+    ];
+
+    fn second_bss() -> TestResult<TsfBinding> {
+        let mut registry = Registry::new(EPOCH);
+        install_interface(
+            &mut registry,
+            Connection::InfrastructureStation,
+            BssState::Disconnected,
+            SELECTORS,
+        )?;
+        let interface = install_interface(
+            &mut registry,
+            Connection::InfrastructureStation,
+            BssState::Disconnected,
+            Selectors {
+                own_mac: 0x11,
+                ..SELECTORS
+            },
+        )?;
+        checked(TsfBinding::new(&registry, interface))
+    }
+
+    fn word(address: u32) -> TestResult<u32> {
+        match address {
+            0x0221_bfc4 => Ok(0x14),
+            0x0221_bfc8 => Ok(0xe002_e834),
+            0x0222_8858 => Ok(0x5f74_7774),
+            0x0222_885c => Ok(0x0061_7473),
+            0x0222_8878 => Ok(0xe009_bebc),
+            0x0226_4e60..=0x0226_4e84 if address.is_multiple_of(4) => {
+                Ok(IDLE_BSS1[((address - 0x0226_4e60) / 4) as usize])
+            }
+            _ => Err(format!("unexpected physical address {address:#x}")),
+        }
+    }
+
+    #[test]
+    fn exact_original_bss_row_is_read_not_its_hardware_bssid() -> TestResult {
+        let binding = second_bss()?;
+        let layout = Layout::qualify(EPOCH, Digests::WYSE).ok_or("layout")?;
+        let Observation::Sample(sample) = layout.observe(binding, word)? else {
+            return Err("missing guarded sample".into());
+        };
+        assert_eq!(sample.binding(), binding);
+        assert!(sample.fields_match());
+        let [before, after] = sample.entries();
+        let raw: Vec<_> = IDLE_BSS1.into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(before.bytes().as_slice(), raw);
+        assert_eq!(before, after);
+        assert_eq!(before.flow_ids(), [255, 255]);
+        assert_eq!(before.flow_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn raw_diagnostic_changes_are_preserved_without_claiming_installation() -> TestResult {
+        let binding = second_bss()?;
+        let layout = Layout::qualify(EPOCH, Digests::WYSE).ok_or("layout")?;
+        let mut reads = 0;
+        let Observation::Sample(sample) = layout.observe(binding, |address| {
+            if address == 0x0226_4e84 {
+                reads += 1;
+                if reads == 2 {
+                    return Ok(0xff01_ff03);
+                }
+            }
+            word(address)
+        })?
+        else {
+            return Err("missing raw sample".into());
+        };
+        assert!(!sample.fields_match());
+        let [before, after] = sample.entries();
+        assert_eq!((before.flow_ids(), before.flow_count()), ([255, 255], 0));
+        assert_eq!((after.flow_ids(), after.flow_count()), ([3, 255], 1));
+        Ok(())
+    }
+
+    #[test]
+    fn image_epoch_and_both_live_dispatch_guards_are_required() -> TestResult {
+        let binding = second_bss()?;
+        assert!(
+            Layout::qualify(
+                EPOCH,
+                Digests {
+                    ram: [0; 32],
+                    ..Digests::WYSE
+                }
+            )
+            .is_none()
+        );
+        let foreign = Layout::qualify(
+            Epoch {
+                generation: nz(5),
+                ..EPOCH
+            },
+            Digests::WYSE,
+        )
+        .ok_or("layout")?;
+        assert_eq!(
+            foreign.observe(binding, |_| Err::<u32, _>("foreign epoch read")),
+            Ok(Observation::ForeignEpoch),
+        );
+        let layout = Layout::qualify(EPOCH, Digests::WYSE).ok_or("layout")?;
+        assert_eq!(
+            layout.observe(binding, |address| {
+                if address == 0x0221_bfc8 {
+                    return Ok(0);
+                }
+                if (0x0226_4e60..=0x0226_4e84).contains(&address) {
+                    return Err("read before layout qualified".into());
+                }
+                word(address)
+            })?,
+            Observation::LayoutMismatch,
+        );
+        let mut seen = 0;
+        assert_eq!(
+            layout.observe(binding, |address| {
+                if address == 0x0222_8878 {
+                    seen += 1;
+                    if seen == 2 {
+                        return Ok(0);
+                    }
+                }
+                word(address)
+            })?,
+            Observation::LayoutMismatch,
+        );
+        assert_eq!(
+            layout.observe(binding, |address| {
+                if address == 0x0222_8878 {
+                    return Ok(u32::MAX);
+                }
+                word(address)
+            })?,
+            Observation::Unavailable,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_row_or_bus_error_cannot_be_a_diagnostic_sample() -> TestResult {
+        let binding = second_bss()?;
+        let layout = Layout::qualify(EPOCH, Digests::WYSE).ok_or("layout")?;
+        assert_eq!(
+            layout.observe(binding, |address| {
+                if (0x0226_4e60..=0x0226_4e84).contains(&address) {
+                    return Ok(u32::MAX);
+                }
+                word(address)
+            })?,
+            Observation::Unavailable,
+        );
+        assert_eq!(
+            layout.observe(binding, |address| {
+                if address == 0x0226_4e60 {
+                    return Err("bus error".into());
+                }
+                word(address)
+            }),
+            Err("bus error".into()),
+        );
+        Ok(())
+    }
+}
