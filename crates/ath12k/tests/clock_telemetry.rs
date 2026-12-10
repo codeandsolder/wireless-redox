@@ -1440,7 +1440,7 @@ fn beacon_ppdu_start(bytes: &[u8], physical: Ingress) -> TestResult<PacketEviden
     ))?
     .ok_or("beacon common")?;
     assert!(local.user_records().any(|user| user.frame_control == 0x80));
-    PacketEvidence::ppdu_start(local).ok_or("full beacon start".into())
+    PacketEvidence::ppdu_start(local).ok_or_else(|| "full beacon start".into())
 }
 
 const fn qcn_ingress(physical: Ingress) -> Ingress {
@@ -1475,7 +1475,7 @@ fn observed_producer_layout_reconciles_original_beacon_timestamps() -> TestResul
         qcn_ingress(ingress()),
     )?;
     assert_eq!(ipq_start.ppdu(), 192);
-    assert_eq!(qcn_start.ppdu(), 2097374);
+    assert_eq!(qcn_start.ppdu(), 2_097_374);
     let ipq_ppdu_start = ipq_start.raw();
     let qcn_ppdu_start = qcn_start.raw();
     assert_eq!(ipq_ppdu_start, 2_119_908_167);
@@ -1628,7 +1628,7 @@ fn original_negative_offset_reconciles_beacons_after_cold_boot() -> TestResult {
         qcn_ingress(new),
     )?;
     assert_eq!(ipq_start.ppdu(), 47);
-    assert_eq!(qcn_start.ppdu(), 2097239);
+    assert_eq!(qcn_start.ppdu(), 2_097_239);
     assert_eq!(ipq_start.raw(), 614_014_307);
     assert_eq!(qcn_start.raw(), 615_014_404);
     assert_eq!(ipq_start.raw().wrapping_add(displacement), ipq.timestamp);
@@ -2445,6 +2445,56 @@ fn original_sync_reports_above_low_word_wrap_keep_full_coordinates() -> TestResu
     Ok(())
 }
 
+fn assert_ppdu_clock_binding(
+    evidence: PacketEvidence,
+    physical: Ingress,
+    shared: Radio,
+    domain: Domain,
+) -> TestResult {
+    let start = evidence.raw();
+    let binding = checked(PacketBinding::new(
+        physical,
+        shared,
+        PacketField::PpduStart,
+        domain,
+        nz(1),
+    ))?;
+    let reference = CounterReference {
+        domain,
+        counts: start..=start,
+        ticks_per_count: nz(1),
+        residual_ns: checked(Interval::new(-1000, 1000))?,
+    };
+    let observation = checked(binding.from_reference(evidence, Boundary::Unknown, &reference))?;
+    assert_eq!(observation.timestamp.domain(), domain);
+    assert_eq!(observation.timestamp.boundary(), Boundary::Unknown);
+    assert_eq!(observation.timestamp.time().anchor().ticks, start);
+    assert_eq!(observation.timestamp.time().ns(), reference.residual_ns);
+    let stale = Ingress {
+        boot: BootIdentity {
+            generation: nz(99),
+            ..physical.boot
+        },
+        ..physical
+    };
+    let stale_binding = checked(PacketBinding::new(
+        stale,
+        shared,
+        PacketField::PpduStart,
+        domain,
+        nz(1),
+    ))?;
+    assert_eq!(
+        stale_binding.from_reference(evidence, Boundary::Unknown, &reference),
+        Err(Error::Identity)
+    );
+    assert_eq!(
+        PacketBinding::new(physical, shared, PacketField::PpduStart, domain, nz(2)),
+        Err(Error::Clock)
+    );
+    Ok(())
+}
+
 #[test]
 fn original_ppdu_start_evidence_keeps_member_and_counter_domain_independent() -> TestResult {
     use wireless_ath12k::ppdu_telemetry::{
@@ -2481,7 +2531,7 @@ fn original_ppdu_start_evidence_keeps_member_and_counter_domain_independent() ->
             ingress(),
             radio(),
             domains().0,
-            10128,
+            10_128,
             1_383_238_498_u64,
             3_999_142_536,
         ),
@@ -2512,46 +2562,7 @@ fn original_ppdu_start_evidence_keeps_member_and_counter_domain_independent() ->
         assert_eq!(evidence.raw(), start);
         assert_eq!(evidence.field().bits(), 64);
         assert_eq!(evidence.field().direction(), Direction::Tx);
-        let binding = checked(PacketBinding::new(
-            physical,
-            shared,
-            PacketField::PpduStart,
-            domain,
-            nz(1),
-        ))?;
-        let reference = CounterReference {
-            domain,
-            counts: start..=start,
-            ticks_per_count: nz(1),
-            residual_ns: checked(Interval::new(-1000, 1000))?,
-        };
-        let observation = checked(binding.from_reference(evidence, Boundary::Unknown, &reference))?;
-        assert_eq!(observation.timestamp.domain(), domain);
-        assert_eq!(observation.timestamp.boundary(), Boundary::Unknown);
-        assert_eq!(observation.timestamp.time().anchor().ticks, start);
-        assert_eq!(observation.timestamp.time().ns(), reference.residual_ns);
-        let stale = Ingress {
-            boot: BootIdentity {
-                generation: nz(99),
-                ..physical.boot
-            },
-            ..physical
-        };
-        let stale_binding = checked(PacketBinding::new(
-            stale,
-            shared,
-            PacketField::PpduStart,
-            domain,
-            nz(1),
-        ))?;
-        assert_eq!(
-            stale_binding.from_reference(evidence, Boundary::Unknown, &reference),
-            Err(Error::Identity)
-        );
-        assert_eq!(
-            PacketBinding::new(physical, shared, PacketField::PpduStart, domain, nz(2)),
-            Err(Error::Clock)
-        );
+        assert_ppdu_clock_binding(evidence, physical, shared, domain)?;
     }
     let report = checked(PpduReport::parse(
         Profile::Wave7Wbe,
