@@ -468,6 +468,29 @@ impl<T, S: AsRef<[QueueSlot]> + AsMut<[QueueSlot]>> Arena<T, S> {
         Ok(())
     }
 
+    /// Reconcile an exact drained command without removing its queue
+    /// allocation, including a detached queue waiting for retirement.
+    /// # Errors
+    /// Foreign arena, ticket or recovery stage.
+    pub fn abort_for_recovery(
+        &mut self,
+        permit: &crate::htt::umac_recovery::StagePermit,
+        receipt: &reo::RecoveryAbort<reo::Ticket>,
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        let allocation = receipt.aborted().owner.allocation();
+        let queue = self
+            .slots
+            .as_mut()
+            .iter_mut()
+            .flatten()
+            .find(|queue| queue.allocation().id() == allocation)
+            .ok_or(Error::Completion(reo::Error::WrongTicket))?;
+        queue
+            .abort_for_recovery(permit, receipt, now_ms)
+            .map_err(Error::Completion)
+    }
+
     /// Whether all queue owners are retired without requiring a reset.
     #[must_use = "do not free shared DMA while any queue remains"]
     pub fn drained(&self) -> bool {

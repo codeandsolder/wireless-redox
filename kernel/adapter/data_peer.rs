@@ -5,6 +5,8 @@
 
 #[path = "data_peer/ba.rs"]
 pub(crate) mod ba;
+#[path = "data_peer/recovery.rs"]
+mod recovery;
 #[path = "data_peer/disassociation.rs"]
 mod disassociation;
 

@@ -468,18 +468,25 @@ fn command_status_owners_require_real_fence_for_abort() -> Result<(), Error> {
     assert_eq!(second.get(), 2);
     let stale = quiescence::fenced(boot(1, 2)?).map_err(|_| Error::WrongState)?;
     let mut aborted = Vec::new();
-    let ring = ring
-        .drain_quiesced(stale.quiesced().ok_or(Error::WrongState)?, |owner| {
-            aborted.push(owner);
-        })
-        .err()
-        .ok_or(Error::WrongState)?;
-    assert_eq!(aborted.len(), 0);
+    let mut ring = Some(ring);
+    assert_eq!(
+        CommandRing::drain_quiesced(
+            &mut ring,
+            stale.quiesced().ok_or(Error::WrongState)?,
+            |owner| aborted.push(owner)
+        )
+        .err(),
+        Some(Error::WrongBoot)
+    );
+    assert!(ring.is_some());
+    assert!(aborted.is_empty());
     let current = quiescence::fenced(identity).map_err(|_| Error::WrongState)?;
-    ring.drain_quiesced(current.quiesced().ok_or(Error::WrongState)?, |owner| {
-        aborted.push(owner);
-    })
-    .map_err(|_| Error::WrongState)?;
+    CommandRing::drain_quiesced(
+        &mut ring,
+        current.quiesced().ok_or(Error::WrongState)?,
+        |owner| aborted.push(owner),
+    )?;
+    assert!(ring.is_none());
     assert_eq!(aborted.len(), 2);
     assert_eq!(
         (
@@ -587,10 +594,15 @@ fn cache_retirement_reuses_only_correlated_slot_and_keeps_all_old_owners() -> Re
 
     let mut aborted = Vec::new();
     let proof = quiescence::fenced(identity).map_err(|_| Error::WrongState)?;
-    ring.drain_quiesced(proof.quiesced().ok_or(Error::WrongState)?, |owner| {
-        aborted.push(owner.owner);
-    })
-    .map_err(|_| Error::WrongState)?;
+    let mut ring = Some(ring);
+    CommandRing::drain_quiesced(
+        &mut ring,
+        proof.quiesced().ok_or(Error::WrongState)?,
+        |owner| {
+            aborted.push(owner.owner);
+        },
+    )?;
+    assert!(ring.is_none());
     assert_eq!(aborted, [10, 20, 30]);
     Ok(())
 }

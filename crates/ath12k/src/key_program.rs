@@ -466,6 +466,33 @@ impl<L: Storage<Option<LinkStep>>, Q: Storage<QueueStep>> Transaction<L, Q> {
         Ok(())
     }
 
+    /// Reconcile the original REO step after same-boot ring recovery.
+    /// The key transaction fails rather than committing unknown replay
+    /// programming. All other original steps still require retirement.
+    /// # Errors
+    /// Wrong original allocation, ticket or recovery stage.
+    pub fn abort_reo<O>(
+        &mut self,
+        queue: &mut Queue<O>,
+        permit: &crate::htt::umac_recovery::StagePermit,
+        receipt: &reo::RecoveryAbort<reo::Ticket>,
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        let step = self
+            .queues
+            .as_mut()
+            .iter_mut()
+            .find(|step| step.allocation == queue.allocation())
+            .ok_or(Error::WrongStep)?;
+        if step.state != Step::Pending(receipt.aborted().owner) {
+            return Err(Error::WrongStep);
+        }
+        queue.abort_for_recovery(permit, receipt, now_ms)?;
+        step.state = Step::Failed;
+        self.faulted = true;
+        Ok(())
+    }
+
     /// Stop issuing new work; outstanding owners still require retirement.
     pub const fn abort(&mut self) {
         self.faulted = true;
