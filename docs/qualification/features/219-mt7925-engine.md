@@ -2839,3 +2839,64 @@ f1svtQ original RXD/snapshot/RX JSON/retire events/receipts/trace:
  4bab268bbcfc13b7c410564d517bac64087f4c6d9a4e476d7fa3d4ce1e70e475
  6ed0982367d781673926f7b0ad937112d518a9c69a8f689149de2912ced8ede0
  f3cdbc935d6336dce4a1a953f9c6c9fb7f2a59895d93061f6be1070795d91bbc
+
+Final terminal-fence module SHA256
+ 1a355b3a82fcd4ec6e3fd7ca224dce997dd8bd531cff8670be55f6d3f7747a28.
+Exact stock kernel link and 2 KiB stack gate passed:
+native 1432 B (20 functions), mt7925 872 B (334), mac80211
+1688 B (447). Both terminal completion cases verified:
+
+| Capture | Delta | Fresh frames | TMRs | Feedback pairs | Median snapshot us | Median RX-to-ACK ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| yWs8F0 event + terminal | 50 | 21 | 20 | 20 | 262.651 | 2.284 |
+| hofE2D event + terminal | 25 | 31 | 23 | 22 | 262.677 | 2.213 |
+
+yWs8F0: all 20 nonterminal actions delivered exact TMRs and
+verified ACKs; terminal feedback-only action has no TMR.
+Host route restored after feedback-only fence, first active
+state6/d803 observation at 140.261--140.483 ms relative to
+route, final MCU idle at 820.616 ms. No late foreign TMR.
+Mean admission 494.140 us; median delivery-to-snapshot
+134.697 us. Maximum RX-to-ACK 5.197 ms.
+hofE2D: 23 exact TMRs including terminal, 23 verified ACKs,
+route restored after exact terminal ACK. Mean admission
+446.946 us, median delivery-to-snapshot 126.812 us,
+mean service 2.011 ms. Maximum RX-to-ACK 4.179 ms.
+Both runs clean, command/capture error zero, all fresh and
+warmup reports match original RV32 search/timestamp oracles.
+Eight short-delta frames never deliver a TMR; the engine's
+variable-stage execution remains a throughput constraint.
+Do not assume bounded ACK latency below 2.5 ms.
+
+AX200 coverage correction: mcsi-coverage.patch applies to
+ax200-mcsi-20261210/compare.py. Record missing, ambiguous or
+interval/frame-mismatched native witnesses separately instead
+of asserting complete debug coverage. Only exact joins count.
+yWs8F0 has 20 matched notifications including warmup, 19
+independent native feedback joins, one unwitnessed dialog31
+(interval 115824361 ps, also reported for dialog30). This
+repeated interval and missing notification do not establish
+a stale feedback timestamp; exclude from independent
+calibration. hofE2D has 31 matched notifications, all 22
+native feedback joins. Pge0WS/f1svtQ unchanged (21/19 joins).
+Patch SHA256
+ ee361c0cce334ba2773092e5e75b3b082296cc33aa20ae7d070e753a3e056b2c.
+Final aggregate: 18 warmups, 216 fresh delivered reports,
+199 structural feedback pairs; 190 AX200 feedback matches,
+136 independently joined native pairs. Excludes rejected
+and preliminary runs. No calibrated physical range yet.
+
+yWs8F0 RXD/snapshot/RX JSON/retire events/receipts/trace:
+ 3976bdb2670dd84142e9c598bbd9474c6754d0c3374afe57a3c9515057583a7e
+ bd42e184e3e798debe83bc0b85903d5763cb95624e7f259a12fdfa332deb7ff9
+ c22a31f6f081b63e2a04b4dfca174e27653c1ec1399952e1eddb25c197c46939
+ b182f406b533c259d8d175c31730c7021085089340b2f07e9cdb1b1e8f5b3f83
+ 796ca6cdce12aec5518493e1a849263e588e03fdb9d3a2b510f95e86eb9cb9c4
+ 42431da3eb1b0c983559277215577feb874f5087db92a27790cfa2340f301138
+hofE2D RXD/snapshot/RX JSON/retire events/receipts/trace:
+ 370a4484e8f355b02996a5e7b977adb049aee7d058cb2d2f5a827e33b1d80e20
+ 8ca858b54b88380d8f474617c1541eba1fd3944a64d2b7aaf1a17849ea5579f5
+ 4f4624cf64381aaee8ec9a44809081e5921fec7a97363fa23c5c7d565f2aed73
+ 4440a0aba8bb31daaa28b731421d5fa01a29bf8584eff695d345dbf52834f1de
+ 25c9eced211d3a5e21f5be633ab2d913e2e8eed13162c5e69a1009fe81d58384
+ 6f7685cf71753db956e0cc0fd9651626dd0b200eb98dd1f6b0b1d031ebb62784
