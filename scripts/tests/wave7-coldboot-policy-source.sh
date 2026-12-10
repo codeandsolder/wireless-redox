@@ -23,7 +23,7 @@ done
 "$apk" --allow-untrusted extract --destination "$work/current" --no-chown "$current"
 "$apk" --allow-untrusted extract --destination "$work/old" --no-chown "$old"
 check() {
-    check_coldboot_policy_source "$tree" "$revision" "$1" "$work"
+    check_boot_policy_source "$tree" "$revision" "$1" "$work"
 }
 reject() {
     if (check "$1") > "$work/rejected" 2>&1; then

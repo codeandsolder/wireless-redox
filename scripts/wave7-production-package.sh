@@ -520,7 +520,7 @@ check_policy() {
 # their original committed bytes, executable modes and service links
 # independently of the signed APK/root replay. A stale but signed
 # base-files package must not satisfy a corrected OpenWrt source pin.
-check_coldboot_policy_source() (
+check_boot_policy_source() (
     local tree=$1 revision=$2 root=$3 scratch=$4
     local prefix=target/linux/qualcommbe/ipq53xx/base-files
     local entry meta mode kind object path target actual
@@ -528,17 +528,17 @@ check_coldboot_policy_source() (
     git -C "$tree" ls-tree -rz "$revision" -- \
         "$prefix/etc/init.d" "$prefix/etc/rc.d" \
         "$prefix/lib/functions" "$prefix/lib/preinit" > "$scratch/boot-policy-source.tree" ||
-        fail 'cannot enumerate original diagnostic boot policy'
+        fail 'cannot enumerate original Wave7 boot policy'
     while IFS= read -r -d '' entry; do
         meta=${entry%%$'\t'*}
         path=${entry#*$'\t'}
         read -r mode kind object <<< "$meta"
         [[ "$kind" == blob && "$path" == "$prefix/"* ]] ||
-            fail 'invalid original diagnostic boot-policy entry'
+            fail 'invalid original Wave7 boot-policy entry'
         path=${path#"$prefix/"}
         target="$root/$path"
         git -C "$tree" cat-file blob "$object" > "$scratch/boot-policy-source.blob" ||
-            fail "cannot read original diagnostic boot policy: $path"
+            fail "cannot read original Wave7 boot policy: $path"
         case "$mode" in
             100644|100755)
                 test -f "$target" && test ! -L "$target" ||
@@ -559,8 +559,8 @@ check_coldboot_policy_source() (
         esac
         count=$((count + 1))
     done < "$scratch/boot-policy-source.tree"
-    (( count > 0 )) || fail 'missing original diagnostic boot policy'
-    printf 'Exact committed diagnostic boot policy: %s entries\n' "$count"
+    (( count > 0 )) || fail 'missing original Wave7 boot policy'
+    printf 'Exact committed Wave7 boot policy: %s entries\n' "$count"
 )
 
 check_source_archive() (
@@ -717,6 +717,7 @@ main() (
         "$image_base/wireless-redox-$source_revision" "$module"
     check_image_package_authenticity "$tree" "$root" "$work" "$release" "$abi" "$package" "$dfs_apk"
     check_image_root_replay "$tree" "$root" "$work" "$work/root-replay.json"
+    check_boot_policy_source "$tree" "$owrt_revision" "$root" "$work"
     "$tree/scripts/wave7/host/verify-wave7-apk-signatures.sh" "$tree" "$root" "$work" \
         "$receipt/image.apk" "$receipt/first.apk" "$receipt/second.apk"
     regdb_version=$(inventory_field wireless-regdb Version "$inventory")
