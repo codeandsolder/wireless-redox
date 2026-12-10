@@ -1,0 +1,90 @@
+# Wave7 original HTT PPDU capture (#259)
+
+## Current checkpoint (2026-12-10)
+
+Parent #259 requires producer qualification and live native integration; #317
+already implements explicit Backports and AcerStock decoders and bounded
+correlation. Do not select either by guessing from a TLV length.
+
+The deployed stock Wave7 (OpenWrt WBE 6.18.64) exposes per-radio
+`htt_stats`, `htt_stats_type`, and `htt_stats_reset` under debugfs.
+A read-only lease found no PPDU tracepoint (only ath12k management lifetime)
+but `ath12k_dp_htt_htc_t2h_msg_handler` and
+`ath12k_htt_tlv_ppdu_stats_parse` are ftrace-filterable. The older
+stock-fence experiment confirms no kprobes/fprobe/function-graph support.
+The first lease was released with no router configuration changes.
+
+Archived source at Acer
+`/home/jan/build/wave7/rebase-20261127/aql-owner/source/drivers/net/wireless/ath/ath12k/dp_htt.c`
+establishes the exported handler prototype (ath12k_base *, sk_buff *) and
+original skb ownership: it dispatches the low message byte, passes PPDU
+indications to the parser, then frees the skb. The archived source is not
+by itself an exact deployed binary or producer capture. The actual live
+stock core is expected to be SHA256
+0305f554c045bdb7df6caf0fd8e978744bc719617d4966b7caeb6c0bf9313d30;
+the live FIT is expected to be
+59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e.
+Recheck both, actual module entry instructions and stock kernel export
+closure before any observer insertion. The generic #354 exact-stock
+preflight is reusable; do not treat vermagic alone as an ABI proof.
+
+## Original capture boundary
+
+`kernel/probe/wave7_ppdu_capture.c` is a standalone diagnostic observer,
+not a native production dependency. It pins the original stock ath12k
+module and both original platform device bindings, filters the exported
+HTT callback through ftrace SAVE_ARGS, then copies only complete message
+0x1d skbs with skb_copy_bits. No firmware command, MMIO write, skb
+ownership transfer or original completion-path change. It identifies
+physical ingress separately from pdev/MAC/PPDU wire selectors:
+member 0 = c000000.wifi (IPQ5332), member 1 = soc@0:wifi (QCN6432).
+The experiment must retain the original binding throughout; no concurrent
+driver restart/unbind/rebind is permitted.
+
+The fixed 4 MiB buffer is preallocated; no callback allocation, no
+overwriting, explicit counts of unclassifiable/rejected messages,
+unknown source and capacity losses. The first open of the debugfs
+reports file unregisters and joins ftrace before exposing immutable
+bytes. Binding changes are reported. Do not take a capture boundary
+for a terminal PPDU or assume absence of observer loss means firmware
+completeness.
+
+Wire envelope: eight bytes WRPPDU1 followed by NUL, five LE64 values
+(record count, unknown source, rejected, capacity dropped, binding
+changed). Then records of LE64 host boottime nanoseconds, LE32 physical
+member, LE32 original skb length, and exactly that many original bytes.
+No implicit padding. Host timestamp is observation time, not RF time.
+
+`ppdu_telemetry::capture::Capture` validates the complete envelope,
+extent, physical source, clock ordering, message identifier and exact
+record count before exposing any original records. Firmware decoding
+requires an explicitly chosen profile, independent of envelope validity.
+The replay example is:
+```sh
+cargo run -p wireless-ath12k --example ppdu_capture -- backports CAPTURE
+cargo run -p wireless-ath12k --example ppdu_capture -- acer-stock CAPTURE
+```
+Use campaign pinned nightly/managed cache, not a local fallback.
+The example returns failure for loss, empty captures or firmware decode
+errors while printing the original report metadata and TLV shapes.
+
+## Validation and next steps
+
+Pinned nightly 2026-12-03, managed sccache: eight existing PPDU tests
+and three capture-envelope tests passed, strict Clippy for the new
+integration test and example passed. Tests include every truncation
+of a complete capture, distinct physical sources with identical PPDU
+numbers, malformed source/message/time/size, preserved original suffix,
+explicit loss metadata and independent firmware decode rejection.
+The stock ARM64 module build was started against the archived exact
+stock kernel tree on Acer using managed sccache; physical capture and
+actual producer layout remain unqualified. Wave7 is reserved by the
+critical #354 DMA fence worker at this checkpoint.
+
+Next: finish exact stock module compile/modpost and preflight, capture
+under a fresh Wave7 lease with original bindings and wired management,
+unload the observer immediately, preserve capture hashes and original
+configuration. Decode both original streams, qualify producer profile
+and terminal/deferred response semantics, and connect only qualified
+evidence to original shared peer/transport/airtime owners. Do not publish
+#259 until its physical baseline gate and actual live requirements pass.

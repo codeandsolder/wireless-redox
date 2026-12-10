@@ -4,6 +4,8 @@
 //! Profiles are selected by the qualified firmware owner. An original report
 //! is not a packet completion, and no TLV authorizes retirement or TX credits.
 
+pub mod capture;
+
 use crate::transport::Radio;
 use core::num::NonZeroU64;
 use wireless_mac80211::{

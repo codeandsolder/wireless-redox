@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Stock-only original HTT PPDU observer. No firmware command, MMIO write,
+ * skb ownership transfer or change to the original completion path.
+ * Admission requires the archived stock FIT/module ABI and a Wave7 lease.
+ */
+#include <linux/debugfs.h>
+#include <linux/device.h>
+#include <linux/ftrace.h>
+#include <linux/ktime.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/skbuff.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/uaccess.h>
+
+enum {
+	CAPTURE_BYTES = 4 * 1024 * 1024,
+	MAX_MESSAGE_BYTES = 16 + 65535,
+	PPDU_MESSAGE = 0x1d,
+};
+
+struct ath12k_base;
+extern void ath12k_dp_htt_htc_t2h_msg_handler(struct ath12k_base *,
+					      struct sk_buff *);
+
+struct member {
+	const char *name;
+	struct device *dev;
+	struct device_driver *driver;
+	struct ath12k_base *ab;
+};
+
+static struct member members[] = {
+	{ .name = "c000000.wifi" },
+	{ .name = "soc@0:wifi" },
+};
+
+/* All fields are little endian. No addresses or uninitialized padding. */
+struct capture_header {
+	u8 magic[8];
+	__le64 count;
+	__le64 unknown_source;
+	__le64 rejected;
+	__le64 capacity_dropped;
+	__le64 binding_changed;
+};
+
+struct record_header {
+	__le64 boottime_ns;
+	__le32 member;
+	__le32 bytes;
+};
+
+static_assert(sizeof(struct capture_header) == 48);
+static_assert(sizeof(struct record_header) == 16);
+
+static DEFINE_RAW_SPINLOCK(capture_lock);
+static DEFINE_MUTEX(freeze_lock);
+static struct ftrace_ops trace_ops;
+static struct dentry *capture_dir;
+static typeof(&ath12k_dp_htt_htc_t2h_msg_handler) handler;
+static struct module *stock_owner;
+static u8 *capture;
+static size_t used = sizeof(struct capture_header);
+static u64 count, unknown_source, rejected, capacity_dropped;
+static bool registered, frozen;
+
+static bool original_binding(const struct member *m)
+{
+	return READ_ONCE(m->dev->driver_data) == m->ab &&
+	       READ_ONCE(m->dev->driver) == m->driver;
+}
+
+static int bind_member(struct member *m)
+{
+	int ret = -ENODEV;
+
+	m->dev = bus_find_device_by_name(&platform_bus_type, NULL, m->name);
+	if (!m->dev)
+		return ret;
+
+	device_lock(m->dev);
+	if (!m->dev->driver ||
+	    strcmp(m->dev->driver->name, "ath12k_wifi7_ahb") ||
+	    !m->dev->driver->owner ||
+	    strcmp(module_name(m->dev->driver->owner), "ath12k"))
+		goto unlock;
+	if (!stock_owner) {
+		if (!try_module_get(m->dev->driver->owner))
+			goto unlock;
+		stock_owner = m->dev->driver->owner;
+	}
+	if (m->dev->driver->owner != stock_owner)
+		goto unlock;
+	m->driver = m->dev->driver;
+	m->ab = dev_get_drvdata(m->dev);
+	if (m->ab)
+		ret = 0;
+unlock:
+	device_unlock(m->dev);
+	return ret;
+}
+
+static void notrace observe(unsigned long ip, unsigned long parent_ip,
+			    struct ftrace_ops *ops, struct ftrace_regs *regs)
+{
+	struct record_header header;
+	struct ath12k_base *ab;
+	struct sk_buff *skb;
+	unsigned long flags;
+	unsigned int i, len;
+	u8 message;
+
+	if (!regs)
+		goto unclassifiable;
+	ab = (void *)ftrace_regs_get_argument(regs, 0);
+	skb = (void *)ftrace_regs_get_argument(regs, 1);
+	/* This callback borrows the skb at the original function entry.
+	 * skb_copy_bits also handles non-linear storage without modifying it.
+	 */
+	if (!skb || skb_copy_bits(skb, 0, &message, 1))
+		goto unclassifiable;
+	if (message != PPDU_MESSAGE)
+		return;
+
+	raw_spin_lock_irqsave(&capture_lock, flags);
+	for (i = 0; i < ARRAY_SIZE(members); i++)
+		if (ab == members[i].ab && original_binding(&members[i]))
+			break;
+	if (i == ARRAY_SIZE(members)) {
+		unknown_source++;
+		goto unlock;
+	}
+	len = skb->len;
+	if (len < 16 || len > MAX_MESSAGE_BYTES) {
+		rejected++;
+		goto unlock;
+	}
+	if (CAPTURE_BYTES - used < sizeof(header) + len) {
+		capacity_dropped++;
+		goto unlock;
+	}
+	header.boottime_ns = cpu_to_le64(ktime_get_boottime_ns());
+	header.member = cpu_to_le32(i);
+	header.bytes = cpu_to_le32(len);
+	if (skb_copy_bits(skb, 0, capture + used + sizeof(header), len)) {
+		rejected++;
+		goto unlock;
+	}
+	memcpy(capture + used, &header, sizeof(header));
+	used += sizeof(header) + len;
+	count++;
+	goto unlock;
+unclassifiable:
+	raw_spin_lock_irqsave(&capture_lock, flags);
+	rejected++;
+unlock:
+	raw_spin_unlock_irqrestore(&capture_lock, flags);
+}
+
+/* Opening the capture is the one-way terminal boundary. Join the original
+ * ftrace callback before publishing any bytes. Subsequent reads see exactly
+ * the same immutable record stream, including explicit losses.
+ */
+static int capture_open(struct inode *inode, struct file *file)
+{
+	struct capture_header header = { .magic = "WRPPDU1" };
+	unsigned int i;
+	u64 changed = 0;
+	int ret = 0;
+
+	mutex_lock(&freeze_lock);
+	if (!frozen) {
+		ret = unregister_ftrace_function(&trace_ops);
+		if (ret)
+			goto unlock;
+		registered = false;
+		for (i = 0; i < ARRAY_SIZE(members); i++) {
+			device_lock(members[i].dev);
+			if (!original_binding(&members[i]) ||
+			    members[i].dev->driver->owner != stock_owner)
+				changed++;
+			device_unlock(members[i].dev);
+		}
+		header.count = cpu_to_le64(count);
+		header.unknown_source = cpu_to_le64(unknown_source);
+		header.rejected = cpu_to_le64(rejected);
+		header.capacity_dropped = cpu_to_le64(capacity_dropped);
+		header.binding_changed = cpu_to_le64(changed);
+		memcpy(capture, &header, sizeof(header));
+		frozen = true;
+	}
+	ret = nonseekable_open(inode, file);
+unlock:
+	mutex_unlock(&freeze_lock);
+	return ret;
+}
+
+static ssize_t capture_read(struct file *file, char __user *buffer,
+			    size_t len, loff_t *offset)
+{
+	return simple_read_from_buffer(buffer, len, offset, capture, used);
+}
+
+static const struct file_operations capture_fops = {
+	.owner = THIS_MODULE,
+	.open = capture_open,
+	.read = capture_read,
+};
+
+static void release_capture(void)
+{
+	unsigned int i;
+
+	debugfs_remove_recursive(capture_dir);
+	if (registered)
+		unregister_ftrace_function(&trace_ops);
+	ftrace_free_filter(&trace_ops);
+	if (handler)
+		symbol_put(ath12k_dp_htt_htc_t2h_msg_handler);
+	if (stock_owner)
+		module_put(stock_owner);
+	for (i = 0; i < ARRAY_SIZE(members); i++)
+		if (members[i].dev)
+			put_device(members[i].dev);
+	kvfree(capture);
+}
+
+static int __init capture_init(void)
+{
+	struct dentry *file;
+	unsigned long ip;
+	unsigned int i;
+	int ret;
+
+	if (!of_machine_is_compatible("acer,wave7"))
+		return -ENODEV;
+	for (i = 0; i < ARRAY_SIZE(members); i++) {
+		ret = bind_member(&members[i]);
+		if (ret)
+			goto fail;
+	}
+	if (members[0].ab == members[1].ab) {
+		ret = -EINVAL;
+		goto fail;
+	}
+	handler = symbol_get(ath12k_dp_htt_htc_t2h_msg_handler);
+	if (!handler) {
+		ret = -ENODEV;
+		goto fail;
+	}
+	capture = kvzalloc(CAPTURE_BYTES, GFP_KERNEL);
+	if (!capture) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	trace_ops.func = observe;
+	trace_ops.flags = FTRACE_OPS_FL_SAVE_ARGS | FTRACE_OPS_FL_RECURSION;
+	/* On the exact archived ARM64 stock kernel, the ftrace call is
+	 * the second instruction of the exported function (BTI prefix).
+	 */
+	ip = (unsigned long)handler + 4;
+	ret = ftrace_set_filter_ips(&trace_ops, &ip, 1, 0, 1);
+	if (ret)
+		goto fail;
+	ret = register_ftrace_function(&trace_ops);
+	if (ret)
+		goto fail;
+	registered = true;
+
+	capture_dir = debugfs_create_dir("wireless_wave7_ppdu_capture", NULL);
+	if (IS_ERR_OR_NULL(capture_dir)) {
+		ret = capture_dir ? PTR_ERR(capture_dir) : -ENOMEM;
+		capture_dir = NULL;
+		goto fail;
+	}
+	file = debugfs_create_file("reports", 0400, capture_dir, NULL, &capture_fops);
+	if (IS_ERR_OR_NULL(file)) {
+		ret = file ? PTR_ERR(file) : -ENOMEM;
+		goto fail;
+	}
+	return 0;
+fail:
+	release_capture();
+	return ret;
+}
+
+static void __exit capture_exit(void)
+{
+	release_capture();
+}
+
+module_init(capture_init);
+module_exit(capture_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Wave7 stock HTT original PPDU report capture");
