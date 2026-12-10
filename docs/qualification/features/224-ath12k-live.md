@@ -391,3 +391,53 @@ request so critical cold-boot qualification proceeds. No module
 loaded and no hardware changed. Removed regenerable build outputs;
 retained one exact observer candidate and its source for the next
 qualified window.
+
+## 2026-12-10 — snapshot freshness and paired clock admission
+
+The four firmware producers disprove any inference of a joint capture from
+mode 0 alone. Stock PD1 b0297c84..b0297d0c, PD2
+d02baebc..d02baf48; WBE1.4 PD1 b02abdf0..b02abe84,
+PD2 d02cb238..d02cb2d0 (archived exact disassemblies on Acer,
+20261202-full-firmware-ghidra/metadata). Action 3 stores only the
+TSF pair at cache+0, then jumps to the same explicit emitter.
+Action 4 stores TSF at cache+0, QTimer at +8, and TQM at +16.
+When the VDEV active bit (halfword+0x1a bit0) is clear, action 4
+uses a zero TSF while still refreshing QTimer/TQM. Neither action
+is echoed in the event. In all four action-4 paths TQM is a single
+32-bit register read zero-extended into the two wire words
+(0xe5a3c4c4 PD1; gp-relative hardware base +0xa3c4c4 PD2).
+The raw hardware state is read at emission rather than with the
+cached counter pair: stock PD2 d02bafbc..d02bafd8 calculates
+~register & 1 at base+0xb42078. It is not a joint validity proof.
+
+Stock PD2 QTimer getter d0344150 reads c31:30 then invokes a
+platform callback (table+0x30); WBE1.4 PD2 d0356ff4 and PD1
+b0331ee4 read c31:30 and use a cached fixed-point multiplier.
+WBE PD2 multiplier setup d0356f5c..d0356ff0 reads a platform
+frequency callback (+0x28), invokes unsigned 64-bit division
+d0368d60 with numerator 500000*2^32 (microsecond branch) or
+500*2^32 (other branch) and the returned frequency, then caches
+the result. The sample path performs the multiplication/shift
+by 31. This supports a scaled time representation rather than
+assuming raw 19.2-MHz ticks. The actual callback rate, runtime
+scale and capture skew remain to be measured; do not hardcode
+either Hz or 1 MHz from this static result. The identical
+TQM register is explicitly shifted right 10 for local-frame
+metadata on WBE PD2 d0170060..d017006c and PD1 b01552e0..b01552ec,
+consistent with the prior coarse 1024-us evidence, but not a
+proof of the WBM hardware completion field's phase.
+
+SnapshotBinding fixes the original radio boot, negotiated WMI
+endpoint and raw VDEV/TSF/MAC selectors, independently qualified
+TSF/QTimer domains, and exact QTimer scale for the incarnation.
+SnapshotMeasurement requires externally established freshness
+of both fields and capture-time uncertainty intervals. It
+preserves the original full 64-bit explicit coordinates, or
+checks both independently extended automatic low words; no
+extension from a zero high word or stale cached value is inferred.
+Unknown/malformed modes, stale/boot-only origin, wrong endpoint
+or selector, mismatched domain/scale/anchor and reused clock
+identity are rejected. Result retains original ReceivedSnapshot,
+Pair and measurement, never a request receipt or packet owner.
+This is the checked conversion of already-qualified evidence,
+not a new source of physical qualification.
