@@ -156,7 +156,7 @@ otherwise SYSTEM_RESET. Power-off calls SYSTEM_OFF. Watchdog restart
 sets a 128 ms bite and waits 150 ms, not a completion predicate.
 The archived stock DT uses arm,psci-1.0 and SMC.
 
-Exact QSEE dispatch codenamed here by addresses, not inferred names:
+Exact QSEE dispatch, identified by addresses:
 0x4a6755c4 validates the function ID, then indexes the byte table at
 0x4a6b90e8 relative to 0x4a675614. Function 8 (SYSTEM_OFF) selects
 0x4a675660 -> 0x4a675c58; function 9 (SYSTEM_RESET) selects
@@ -249,3 +249,7 @@ record are on Asus, in /home/jan/firmware/wave7/captures/q6-devcore/ and
 /home/jan/analysis/wave7-root-pcie-354-20261210/. The #354 physical
 receipts are under its existing qualification directory. The firmware and
 core binaries are deliberately not committed to Git.
+
+All three decoder modes passed on the actual inputs on Acer (root and QSEE)
+and Asus (core), 2026-12-10 13:14 Warsaw. ShellCheck and diff whitespace
+checks passed; all three modes rejected an empty input.
