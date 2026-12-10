@@ -188,3 +188,29 @@ initialization, one-shot publication, response attachment, duplicate
 and stale/wrong-owner rejection, no-credit behavior, and preservation
 of the original board allocation. No physical native response captured.
 The #311 publication gate remains mandatory.
+
+Native acceptance after the #311 dependency must retain the exact
+module/package and firmware identities, service-ready raw service
+inventory, original selected board/caldata hashes and transfer receipts.
+For each physical boot, record whether service 122 is advertised,
+whether the command is published (only once, on the primary WMI
+endpoint), and whether the corresponding 0x4017 report arrives.
+A status-zero result is valid evidence of unavailability, not version
+zero; an absent service or reply remains unqualified. The query
+must not affect RF configuration or block association/throughput.
+Use the normal physical lease and qualification harness, not a second
+driver or injected vendor command. Consumers #229/#222/#234 must
+retain the original boot identity and not treat firmware's OK status
+as independent measurement of calibration coefficients.
+
+Final validation: strict targeted all-feature Clippy for library,
+firmware_boot and wmi_calibration tests passes. Both actual ARM64
+Kbuild objects compile. Initial HIF progress frame 2176 bytes,
+first diagnostic split 2096, final query preparation split 1824.
+Separate retain_calibration_version frame 320 and
+progress_calibration_version frame 1632. Final adapter 1188 frames,
+max 2208 (same preexisting RX violation); portable 764 frames,
+max 3152 (same three UL OFDMA violations at 2272/3152/2112).
+No new >2048-byte frames relative to exact baseline e6a2f39a.
+Absolute stack gate remains blocked by those preexisting violations.
+The final kernel-only split does not change the hosted protocol code.
