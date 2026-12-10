@@ -61,7 +61,7 @@ hold_check() {
 }
 config_check() {
     local cfg=$1 name
-    for name in MODULE_UNLOAD MODULE_FORCE_UNLOAD KEXEC KEXEC_FILE KEXEC_HANDOVER CRASH_DUMP OF_DYNAMIC OF_OVERLAY WATCHDOG QCOM_WDT MAGIC_SYSRQ; do
+    for name in MODULE_UNLOAD MODULE_FORCE_UNLOAD KEXEC KEXEC_CORE KEXEC_FILE KEXEC_HANDOVER CRASH_DUMP OF_DYNAMIC OF_OVERLAY WATCHDOG QCOM_WDT MAGIC_SYSRQ DEBUG_FS; do
         # A dependency-disabled Kconfig option may be absent entirely.
         # Reject any enabled/module value, duplicate or unrecognized assignment.
         awk -v k="CONFIG_$name" '
@@ -264,7 +264,7 @@ CONFIG_IKCONFIG_PROC=y
 CONFIG_PANIC_TIMEOUT=0
 CONFIG
     config_check "$cfg"
-    for x in MODULE_UNLOAD KEXEC_FILE CRASH_DUMP OF_DYNAMIC OF_OVERLAY WATCHDOG QCOM_WDT MAGIC_SYSRQ; do
+    for x in MODULE_UNLOAD KEXEC_CORE KEXEC_FILE CRASH_DUMP OF_DYNAMIC OF_OVERLAY WATCHDOG QCOM_WDT MAGIC_SYSRQ DEBUG_FS; do
         printf 'CONFIG_%s=y\n' "$x" >>"$cfg"
         reject config_check "$cfg"
         sed -i '$d' "$cfg"
@@ -353,6 +353,25 @@ OBS
     printf '1\n' >"$sys/kernel/kexec_loaded"
     reject bash "$remote" coldboot-policy-test "$sys" "$proc" "$dev"
     printf '0\n' >"$sys/kernel/kexec_loaded"
+
+    cat >"$tmp/mountinfo" <<'MOUNTS'
+10 1 0:4 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs rw
+11 1 0:4 /devices /alias ro,nosuid shared:2 - sysfs sysfs rw
+12 10 0:5 / /sys/fs/cgroup rw - cgroup2 cgroup rw
+MOUNTS
+    bash "$remote" coldboot-mount-test "$tmp/mountinfo"
+    cp "$tmp/mountinfo" "$tmp/mountinfo.good"
+    for x in '13 1 0:4 /devices /other rw - sysfs sysfs rw' \
+        '13 1 0:6 / /elsewhere ro - debugfs debugfs rw' \
+        '13 1 0:6 / /sys ro - tmpfs tmpfs ro'; do
+        cp "$tmp/mountinfo.good" "$tmp/mountinfo"
+        printf '%s\n' "$x" >>"$tmp/mountinfo"
+        reject bash "$remote" coldboot-mount-test "$tmp/mountinfo"
+    done
+    sed 's@/sys ro,@/sys rw,@' "$tmp/mountinfo.good" >"$tmp/mountinfo"
+    reject bash "$remote" coldboot-mount-test "$tmp/mountinfo"
+    sed '\@ /sys @d' "$tmp/mountinfo.good" >"$tmp/mountinfo"
+    reject bash "$remote" coldboot-mount-test "$tmp/mountinfo"
 
     ipq="$sys/bus/platform/devices/ipq"; qcn="$sys/bus/platform/devices/qcn"
     mkdir -p "$ipq/of_node" "$qcn/of_node"
