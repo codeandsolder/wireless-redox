@@ -856,10 +856,13 @@ mod dialog_publication {
             );
         }
         assert_eq!(
-            f.transport.check_peer_twt_drained(peers, route.link),
+            f.transport.check_peer_twt_drained(peers, route.link, vif),
             Err(busy)
         );
-        assert_eq!(f.transport.begin_peer_delete(peers, route.link), Err(busy));
+        assert_eq!(
+            f.transport.begin_peer_delete(peers, route.link, vif),
+            Err(busy)
+        );
         assert_eq!(peers.live_link(route.link), Ok(route));
         assert_eq!(f.transport.release_vdev_drained(vif, peers), Err(busy));
         assert_eq!(f.transport.available(f.endpoint), credits);
@@ -903,6 +906,10 @@ mod dialog_publication {
             // An unrelated VDEV may still be started and stopped.
             let other = station_vif(&mut f.transport, f.endpoint, peers)?;
             assert_ne!(other, original.spec.vif);
+            assert_eq!(
+                f.transport.begin_peer_delete(peers, original.link, other),
+                Err(Error::WrongRadioPlan)
+            );
             let stop = check(
                 f.transport
                     .prepare_vdev(vdev::Command::Stop(other), Some(peers)),
@@ -959,8 +966,14 @@ mod dialog_publication {
                 &mut [0; MAX_BYTES],
             ))?;
             check(f.transport.cancel(reassoc.into_reservation(), Some(peers)))?;
-            check(f.transport.check_peer_twt_drained(peers, original.link))?;
-            check(f.transport.begin_peer_delete(peers, original.link))?;
+            check(
+                f.transport
+                    .check_peer_twt_drained(peers, original.link, original.spec.vif),
+            )?;
+            check(
+                f.transport
+                    .begin_peer_delete(peers, original.link, original.spec.vif),
+            )?;
             assert_eq!(
                 check(peers.snapshot(original.link))?.phase,
                 peer::Phase::DeletePending

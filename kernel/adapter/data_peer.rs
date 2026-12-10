@@ -408,7 +408,9 @@ impl Owner {
                     drop(queues.reclaim().ok_or(EIO)?);
                     self.queues = None;
                 }
-                runtime.controller.begin_peer_delete(self.single.link())?;
+                runtime
+                    .controller
+                    .begin_peer_delete(self.single.link(), self.binding.target())?;
                 Ok(Progress::Again)
             }
             Phase::DeletePending if self.drained => {
@@ -474,7 +476,7 @@ impl Owner {
         // not close the hardware queue owners before that join.
         runtime
             .controller
-            .check_peer_twt_drained(self.single.link())?;
+            .check_peer_twt_drained(self.single.link(), self.binding.target())?;
         if let Some(queues) = self.queues.as_deref_mut() {
             queues.close();
         }

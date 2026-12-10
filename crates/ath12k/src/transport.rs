@@ -2751,11 +2751,12 @@ impl Transport {
         &self,
         peers: &peer::Registry<'_>,
         link: peer::LinkId,
+        expected: VifTarget,
     ) -> Result<(), Error> {
         // A drain may be joining a stopped VDEV or revoked RF policy.
         // Match only the original route here; do not require new RF admission.
         let radio = self.radio_ready().ok_or(Error::RadioNotReady)?.radio();
-        if peers.target(link)?.vif.radio != radio {
+        if expected.radio != radio || peers.target(link)?.vif != expected {
             return Err(Error::WrongRadioPlan);
         }
         self.check_twt_peer_drain(link)
@@ -2770,8 +2771,9 @@ impl Transport {
         &self,
         peers: &mut peer::Registry<'_>,
         link: peer::LinkId,
+        expected: VifTarget,
     ) -> Result<(), Error> {
-        self.check_peer_twt_drained(peers, link)?;
+        self.check_peer_twt_drained(peers, link, expected)?;
         Ok(peers.begin_delete(link)?)
     }
 

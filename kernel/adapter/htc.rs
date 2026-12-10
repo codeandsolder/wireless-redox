@@ -1362,26 +1362,26 @@ impl<P: Protocol> Controller<P> {
     /// outside both group and device ingress locks.
     /// Join the original peer's TWT route before its upper owner closes
     /// physical queues. Upper admission remains closed through deletion.
-    pub(crate) fn check_peer_twt_drained(&self, link: peer::LinkId) -> Result {
-        self.peer_twt_transition(link, false)
+    pub(crate) fn check_peer_twt_drained(&self, link: peer::LinkId, expected: VifTarget) -> Result {
+        self.peer_twt_transition(link, expected, false)
     }
 
     /// Close the physical peer with the same peer/ingress lock order as
     /// TWT publication. A successful call cannot race another dialog.
-    pub(crate) fn begin_peer_delete(&self, link: peer::LinkId) -> Result {
-        self.peer_twt_transition(link, true)
+    pub(crate) fn begin_peer_delete(&self, link: peer::LinkId, expected: VifTarget) -> Result {
+        self.peer_twt_transition(link, expected, true)
     }
 
-    fn peer_twt_transition(&self, link: peer::LinkId, delete: bool) -> Result {
+    fn peer_twt_transition(&self, link: peer::LinkId, expected: VifTarget, delete: bool) -> Result {
         self.shared.peers.with_peers(|peers| {
             let peers = peers.ok_or(ENODEV)?;
             let mut ingress = self.shared.ingress.lock();
             self.admission().map_err(|_| ENODEV)?;
             let transport = ingress.transport_mut().map_err(|_| ENODEV)?;
             let result = if delete {
-                transport.begin_peer_delete(peers, link)
+                transport.begin_peer_delete(peers, link, expected)
             } else {
-                transport.check_peer_twt_drained(peers, link)
+                transport.check_peer_twt_drained(peers, link, expected)
             };
             result.map_err(|error| match error {
                 transport::Error::Twt(wireless_ath12k::twt_dialog::Error::Busy)
