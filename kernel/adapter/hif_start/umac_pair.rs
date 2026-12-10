@@ -307,6 +307,49 @@ impl DatapathPause {
         })
     }
 
+    /// Verify both original global lookup configurations while all host
+    /// admission remains paused. Do not repair a missing firmware restore
+    /// by overwriting active mappings or reinitializing the lookup tables.
+    #[inline(never)]
+    fn verify_lookup_pair<P: htc::Protocol>(
+        &self,
+        members: &Members<'_, P>,
+        permit: &StagePermit,
+    ) -> Result {
+        self.check(members, permit, Stage::PostResetComplete)?;
+        if self.joined != [true; 2] || !self.pause.drained() {
+            return Err(EBUSY);
+        }
+        members.powered(|| {
+            for setup in [permit.setup(), permit.peer()] {
+                if now_ns()? >= permit.deadline_ns() {
+                    return Err(ETIMEDOUT);
+                }
+                let hif = &members.hifs[members.index(setup)?];
+                let state = hif.0.state.lock();
+                if state.stage != HifStage::Runtime
+                    || state.closed
+                    || !state.controller.group_open()
+                {
+                    return Err(ENODEV);
+                }
+                let lookup = state
+                    .datapath
+                    .as_ref()
+                    .and_then(|dp| dp.hardware.as_ref())
+                    .and_then(|hardware| hardware.lookup.as_deref())
+                    .ok_or(ENODEV)?;
+                hif.0
+                    .resources
+                    .with(|armed| lookup.verify_recovered(permit, setup, armed.fixed_mapping()?))?;
+            }
+            if now_ns()? >= permit.deadline_ns() {
+                return Err(ETIMEDOUT);
+            }
+            Ok(())
+        })
+    }
+
     /// Reopen original admission and rearm both NAPI owners after the
     /// real group-wide restore. This is not a terminal isolation receipt.
     ///
@@ -604,6 +647,14 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
 
     fn restore_peers(&mut self, permit: &StagePermit) -> Result<HostProgress<()>> {
         self.host.restore_peers(permit, self.members)
+    }
+
+    fn verify_retained(&mut self, permit: &StagePermit) -> Result {
+        self.physical
+            .pause
+            .as_ref()
+            .ok_or(EINVAL)?
+            .verify_lookup_pair(self.members, permit)
     }
 
     fn complete(&mut self, permit: &StagePermit) -> Result<HostProgress<()>> {

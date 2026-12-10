@@ -32,6 +32,7 @@ enum Step {
     Repopulate(usize),
     Reo(usize),
     Peers(usize),
+    VerifyRetained,
     Complete(usize),
     Resume,
 }
@@ -125,6 +126,10 @@ impl Operations for Host {
     }
     fn restore_peers(&mut self, permit: &StagePermit) -> Result<Progress<()>, Self::Error> {
         self.progress(Step::Peers(self.index(permit)?), ())
+    }
+    fn verify_retained(&mut self, permit: &StagePermit) -> Result<(), Self::Error> {
+        assert_eq!(permit.stage(), Stage::PostResetComplete);
+        self.perform(Step::VerifyRetained)
     }
     fn complete(&mut self, permit: &StagePermit) -> Result<Progress<()>, Self::Error> {
         self.progress(Step::Complete(self.index(permit)?), ())
@@ -346,12 +351,26 @@ fn paired_host_sequence_never_crosses_a_partial_barrier() -> Result<(), String> 
     assert_eq!(f.host.count(Step::Peers(0)), 1);
 
     f.request(&mut pair, Stage::PostResetComplete)?;
+    assert_eq!(f.host.count(Step::VerifyRetained), 0);
     f.host.blocked = Some((Step::Complete(1), None));
     f.assert_pending(&mut pair)?;
     assert_eq!(f.host.count(Step::Resume), 0);
+    assert_eq!(f.host.count(Step::VerifyRetained), 1);
+    let verification = f
+        .host
+        .steps
+        .iter()
+        .position(|step| *step == Step::VerifyRetained)
+        .ok_or("missing retained verification")?;
+    assert!(
+        f.host.steps[..verification]
+            .iter()
+            .all(|step| !matches!(step, Step::Complete(_) | Step::Resume))
+    );
     f.host.blocked = None;
     f.acknowledge_stage(&mut pair, Stage::PostResetComplete)?;
     assert_eq!(f.host.count(Step::Complete(0)), 1);
+    assert_eq!(f.host.count(Step::VerifyRetained), 1);
     assert_eq!(f.host.count(Step::Resume), 1);
     f.fw.words[0][8..12].fill(0);
     assert_eq!(f.advance(&mut pair)?, PairProgress::Pending);
@@ -405,7 +424,12 @@ fn uncertain_restore_never_replays_or_acknowledges_the_other_member() -> Result<
     assert_eq!(f.host.steps, before);
     assert!(!f.host.steps.iter().any(|s| matches!(
         s,
-        Step::Repopulate(_) | Step::Reo(_) | Step::Peers(_) | Step::Complete(_) | Step::Resume
+        Step::Repopulate(_)
+            | Step::Reo(_)
+            | Step::Peers(_)
+            | Step::VerifyRetained
+            | Step::Complete(_)
+            | Step::Resume
     )));
     assert!(
         !f.fw
@@ -431,5 +455,38 @@ fn host_clock_is_checked_between_operations_not_just_firmware_passes() -> Result
         assert!(!f.fw.events.iter().any(|e| matches!(e, Event::Ack(..))));
         assert!(f.advance(&mut pair).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn unavailable_retained_pair_configuration_never_reopens_a_service_or_acks() -> Result<(), String> {
+    let (mut pair, mut f) = fixture()?;
+    f.fw.request(0, 8);
+    assert_eq!(f.advance(&mut pair)?, PairProgress::Started);
+    f.request(&mut pair, Stage::PreReset)?;
+    f.acknowledge_stage(&mut pair, Stage::PreReset)?;
+    f.request(&mut pair, Stage::PostResetStart)?;
+    f.fw.now_ns = 40;
+    f.acknowledge_stage(&mut pair, Stage::PostResetStart)?;
+    f.request(&mut pair, Stage::PostResetComplete)?;
+    f.host.fail = Some(Step::VerifyRetained);
+    assert!(f.advance(&mut pair).is_err());
+    assert_eq!(f.host.count(Step::VerifyRetained), 1);
+    assert!(
+        !f.host
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::Complete(_) | Step::Resume))
+    );
+    assert!(
+        !f.fw
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Ack(_, Stage::PostResetComplete)))
+    );
+    let before = f.host.steps.clone();
+    assert!(f.advance(&mut pair).is_err());
+    assert_eq!(f.host.steps, before);
+    assert!(f.sequence.recovered().is_err());
     Ok(())
 }

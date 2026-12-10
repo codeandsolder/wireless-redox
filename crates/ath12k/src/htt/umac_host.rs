@@ -151,6 +151,12 @@ pub trait Operations {
     /// Original peer state or its recovery publication failed.
     fn restore_peers(&mut self, permit: &StagePermit) -> Result<Progress<()>, Self::Error>;
 
+    /// Verify both original members before either completion operation.
+    ///
+    /// # Errors
+    /// The retained hardware configuration could not be established.
+    fn verify_retained(&mut self, permit: &StagePermit) -> Result<(), Self::Error>;
+
     /// Reopen the original REO namespace and restore external services.
     /// The pair still holds all ordinary producer admission closed.
     ///
@@ -350,6 +356,7 @@ impl Sequence {
                 self.reset(reset, index, permit, ops, &mut out)?
             }
             (Stage::PostResetComplete, Phase::Reset(reset)) if reset.peers == [true; 2] => {
+                self.operation(permit, ops, |ops| ops.verify_retained(permit))?;
                 self.complete(Complete::default(), index, permit, ops, &mut out)?
             }
             (Stage::PostResetComplete, Phase::Complete(complete)) => {

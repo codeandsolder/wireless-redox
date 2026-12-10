@@ -692,6 +692,41 @@ impl LookupStorage {
             .map_err(|_| EBUSY)
     }
 
+    /// Check the actual original LUT globals under the retained powered
+    /// mapping; both group members must pass before any service resumes.
+    #[inline(never)]
+    pub(crate) fn verify_recovered(
+        &self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        setup: wireless_ath12k::htt::umac_recovery::Setup,
+        mapping: &Mapping,
+    ) -> Result {
+        if setup.boot() != self.boot
+            || mapping.boot != self.boot
+            || mapping.verify_fixed_windows()? != setup.route().chip()
+        {
+            return Err(EINVAL);
+        }
+        let owner = self.owner.as_ref().ok_or(ENODEV)?;
+        let result =
+            owner.verify_recovered(permit, setup, |register| mapping.read_register(register));
+        if let Err(error) = result {
+            pr_err!(
+                "Wave7 retained REO lookup recovery boot={:?} error={:?}\n",
+                self.boot,
+                error
+            );
+            return Err(match error {
+                reo_lookup::Failure::State(_) => EIO,
+                reo_lookup::Failure::Io(error) => error,
+            });
+        }
+        if mapping.verify_fixed_windows()? != setup.route().chip() {
+            return Err(EINVAL);
+        }
+        Ok(())
+    }
+
     /// Reset at most one original attached QoS descriptor. The lookup
     /// owner, actual coherent slot and arena allocation must agree.
     ///

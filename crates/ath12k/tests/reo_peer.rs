@@ -999,3 +999,197 @@ fn reset_requires_the_original_coherent_lookup_entry_not_just_host_identity() ->
     assert_eq!(io.slots.get(&slot_address), Some(&original));
     Ok(())
 }
+
+type TestLookup =
+    wireless_ath12k::reo_lookup::Owner<Vec<Option<wireless_ath12k::reo_lookup::Entry>>>;
+
+fn prepared_lookup(boot: BootIdentity, chip: Chip, base: u64) -> Result<TestLookup, String> {
+    use wireless_ath12k::{htc::Endpoint, reo_lookup, wmi_init::MemoryProfile};
+    let plan = wmi_fixture::profile_plan(
+        boot,
+        Endpoint::new(1).ok_or("endpoint")?,
+        chip,
+        MemoryProfile::Low256,
+    )?;
+    let hardware = wmi_fixture::hardware(plan)?;
+    let regions = [
+        check(DmaRegion::new(base, reo_lookup::TABLE_BYTES))?,
+        check(DmaRegion::new(base + 0x0100_0000, reo_lookup::TABLE_BYTES))?,
+    ];
+    check(reo_lookup::Owner::new(
+        &hardware,
+        regions,
+        vec![None; reo_lookup::SLOTS],
+    ))
+}
+
+const LUT_LINK: u32 = 0x00a3_8074;
+const LUT_MLD: u32 = 0x00a3_8078;
+const LUT_CONTROL: u32 = 0x00a3_807c;
+const LUT_MAX_PEER: u32 = 0x00a3_8088;
+
+fn retained_lookup(
+    boot: BootIdentity,
+    chip: Chip,
+    base: u64,
+    swap: u32,
+) -> Result<(TestLookup, LookupIo), String> {
+    let mut lookup = prepared_lookup(boot, chip, base)?;
+    let mut io = LookupIo::default();
+    io.registers.insert(LUT_CONTROL, swap);
+    check(lookup.initialize(&mut io))?;
+    assert_eq!(
+        io.registers.get(&LUT_LINK),
+        Some(&u32::try_from(base >> 8).map_err(|e| e.to_string())?)
+    );
+    assert_eq!(io.registers.get(&LUT_MAX_PEER), Some(&2047));
+    Ok((lookup, io))
+}
+
+fn check_recovered_lut(
+    lookup: &TestLookup,
+    io: &LookupIo,
+    permit: &StagePermit,
+    setup: Setup,
+) -> Result<(), String> {
+    use wireless_ath12k::reo_lookup::{Error, Failure};
+    let read = |reg: wireless_ath12k::srng_hw::Register| {
+        io.registers
+            .get(&reg.offset)
+            .copied()
+            .ok_or("missing register")
+    };
+    check(lookup.verify_recovered(permit, setup, read))?;
+    // Change any independently meaningful field without changing the
+    // retained coherent storage or the host owner. No peers are needed
+    // for the global register proof to be required.
+    for (offset, xor) in [
+        (LUT_LINK, 1),
+        (LUT_MLD, 1),
+        (LUT_CONTROL, 0x80),
+        (LUT_CONTROL, 0x40),
+        (LUT_CONTROL, 0x100),
+        (LUT_MAX_PEER, 0x1000),
+    ] {
+        let result = lookup.verify_recovered(permit, setup, |reg| {
+            read(reg).map(|word| {
+                if reg.offset == offset {
+                    word ^ xor
+                } else {
+                    word
+                }
+            })
+        });
+        assert!(
+            matches!(result, Err(Failure::State(Error::RegisterMismatch { register, .. })) if register.offset == offset)
+        );
+    }
+    // INDEX is a diagnostic selector, not a feature change; upper bits of
+    // the 13-bit MAX_SW_PEER_ID register are reserved.
+    check(lookup.verify_recovered(permit, setup, |reg| {
+        read(reg).map(|word| match reg.offset {
+            LUT_CONTROL => word | 0x3f,
+            LUT_MAX_PEER => word | 0xffff_e000,
+            _ => word,
+        })
+    }))?;
+    for unavailable in [u32::MAX, 0xdead_c0de] {
+        assert!(matches!(
+            lookup.verify_recovered(permit, setup, |reg| {
+                if reg.offset == LUT_MLD { Ok(unavailable) } else { read(reg) }
+            }),
+            Err(Failure::State(Error::Unavailable(register))) if register.offset == LUT_MLD
+        ));
+    }
+    assert!(matches!(
+        lookup.verify_recovered(permit, setup, |_| Err::<u32, _>("MMIO access")),
+        Err(Failure::Io("MMIO access"))
+    ));
+    // A changed control word during the sample must not authorize resume.
+    let mut control_reads = 0;
+    assert!(matches!(
+        lookup.verify_recovered(permit, setup, |reg| {
+            let word = read(reg)?;
+            if reg.offset == LUT_CONTROL {
+                control_reads += 1;
+                return Ok::<u32, &str>(if control_reads == 2 { word ^ 0x80 } else { word });
+            }
+            Ok(word)
+        }),
+        Err(Failure::State(Error::RegisterMismatch { register, .. })) if register.offset == LUT_CONTROL
+    ));
+    Ok(())
+}
+
+#[test]
+fn paired_recovery_verifies_both_retained_lookup_configurations_even_without_peers()
+-> Result<(), String> {
+    use wireless_ath12k::reo_lookup::{Error, Failure};
+    let b = BootIdentity {
+        device: NonZeroU64::new(2).ok_or("device")?,
+        ..BOOT
+    };
+    let (a_lookup, a_io) = retained_lookup(BOOT, Chip::Ipq5332, 0x7200_0000, 0)?;
+    let (b_lookup, b_io) = retained_lookup(b, Chip::Qcn6432, 0x7500_0000, 0x100)?;
+    let uninitialized = prepared_lookup(BOOT, Chip::Ipq5332, 0x7800_0000)?;
+    let mut verified = 0;
+    run_recoveries(&Rc::new(Cell::new(0)), 2, |permit| {
+        let (a, b) = if permit.setup().boot() == BOOT {
+            (permit.setup(), permit.peer())
+        } else {
+            (permit.peer(), permit.setup())
+        };
+        let no_read = |_| Err::<u32, _>("unexpected MMIO");
+        if permit.stage() != Stage::PostResetComplete {
+            assert!(matches!(
+                a_lookup.verify_recovered(permit, a, no_read),
+                Err(Failure::State(Error::Boot))
+            ));
+            return Ok(true);
+        }
+        check_recovered_lut(&a_lookup, &a_io, permit, a)?;
+        check_recovered_lut(&b_lookup, &b_io, permit, b)?;
+        assert!(matches!(
+            a_lookup.verify_recovered(permit, b, no_read),
+            Err(Failure::State(Error::Boot))
+        ));
+        let other_mailbox = check(Setup::new(
+            BOOT,
+            check(DmaRegion::new(0x5678_8000, 12))?,
+            Chip::Ipq5332,
+        ))?;
+        assert!(matches!(
+            a_lookup.verify_recovered(permit, other_mailbox, no_read),
+            Err(Failure::State(Error::Boot))
+        ));
+        assert!(matches!(
+            uninitialized.verify_recovered(permit, a, no_read),
+            Err(Failure::State(Error::State))
+        ));
+        verified += 1;
+        Ok(true)
+    })?;
+    assert_eq!(verified, 4);
+    assert!(a_io.slots.is_empty());
+    assert!(b_io.slots.is_empty());
+    Ok(())
+}
+
+#[test]
+fn initial_lookup_unavailable_control_does_not_publish_any_mapping() -> Result<(), String> {
+    use wireless_ath12k::reo_lookup::{Error, Failure, Phase};
+    for unavailable in [u32::MAX, 0xdead_c0de] {
+        let mut lookup = prepared_lookup(BOOT, Chip::Ipq5332, 0x7200_0000)?;
+        let mut io = LookupIo::default();
+        io.registers.insert(LUT_CONTROL, unavailable);
+        assert!(matches!(
+            lookup.initialize(&mut io),
+            Err(Failure::State(Error::Unavailable(register))) if register.offset == LUT_CONTROL
+        ));
+        assert_eq!(lookup.phase(), Phase::Faulted);
+        assert_eq!(io.registers.len(), 1);
+        assert_eq!(io.registers.get(&LUT_CONTROL), Some(&unavailable));
+        assert!(io.slots.is_empty());
+    }
+    Ok(())
+}

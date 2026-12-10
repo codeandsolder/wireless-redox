@@ -10,6 +10,7 @@ use core::num::NonZeroU64;
 
 use crate::{
     dp_hw,
+    htt::umac_recovery::{Setup, Stage, StagePermit},
     platform_lifecycle::Quiesced,
     reo::{Allocation, AllocationId, Peer, Queue, Reference, State, Tid},
     srng_hw::{self, DmaRegion, Register, Space},
@@ -33,6 +34,8 @@ const CONTROL: Register = reg(0x7c);
 const MAX_PEER: Register = reg(0x88);
 const CLEAR: u32 = 1 << 6;
 const ENABLE: u32 = 1 << 7;
+const GXI_SWAP: u32 = 1 << 8;
+const MAX_PEER_MASK: u32 = 0x1fff;
 
 const fn reg(offset: u32) -> Register {
     Register {
@@ -58,6 +61,19 @@ pub enum Error {
     QueueState,
     /// Lookup owner is not in the required phase.
     State,
+    /// MMIO returned a known unavailable value, not evidence.
+    Unavailable(Register),
+    /// The original global lookup configuration was not retained.
+    RegisterMismatch {
+        /// Actual hardware register.
+        register: Register,
+        /// Expected original value (before masking).
+        expected: u32,
+        /// Observed raw value.
+        observed: u32,
+        /// Architecturally relevant bits.
+        mask: u32,
+    },
 }
 
 /// Lookup operation failure distinguishing validation from hardware access.
@@ -116,6 +132,7 @@ pub struct Owner<S> {
     regions: [DmaRegion; TABLES],
     entries: S,
     phase: Phase,
+    swap: u32,
 }
 
 impl<S: AsRef<[Option<Entry>]> + AsMut<[Option<Entry>]>> Owner<S> {
@@ -148,6 +165,7 @@ impl<S: AsRef<[Option<Entry>]> + AsMut<[Option<Entry>]>> Owner<S> {
             regions,
             entries,
             phase: Phase::Prepared,
+            swap: 0,
         })
     }
 
@@ -172,7 +190,8 @@ impl<S: AsRef<[Option<Entry>]> + AsMut<[Option<Entry>]>> Owner<S> {
             return Err(Failure::State(Error::State));
         }
         self.phase = Phase::Faulted;
-        let control = io.read32(CONTROL).map_err(Failure::Io)? & !(ENABLE | CLEAR);
+        let control =
+            Self::read_available(CONTROL, |register| io.read32(register))? & !(ENABLE | CLEAR);
         io.write32(CONTROL, control).map_err(Failure::Io)?;
         for region in self.regions {
             io.zero_dma(region).map_err(Failure::Io)?;
@@ -188,7 +207,75 @@ impl<S: AsRef<[Option<Entry>]> + AsMut<[Option<Entry>]>> Owner<S> {
         io.write32(CONTROL, control | ENABLE | CLEAR)
             .map_err(Failure::Io)?;
         io.write32(CONTROL, control | ENABLE).map_err(Failure::Io)?;
+        self.swap = control & GXI_SWAP;
         self.phase = Phase::Ready;
+        Ok(())
+    }
+
+    fn read_available<E>(
+        register: Register,
+        read: impl FnOnce(Register) -> Result<u32, E>,
+    ) -> Result<u32, Failure<E>> {
+        let value = read(register).map_err(Failure::Io)?;
+        if matches!(value, u32::MAX | 0xdead_c0de) {
+            return Err(Failure::State(Error::Unavailable(register)));
+        }
+        Ok(value)
+    }
+
+    /// Check the original global table configuration after both firmware
+    /// post-reset-complete requests, before either host producer resumes.
+    /// The vendor recovery leaves these globals to firmware retention or
+    /// reconstruction. Never clear or replace the live coherent tables.
+    ///
+    /// The paired owner must check both original setups under the powered
+    /// group locks. The indexed read selector and reserved bits are not
+    /// configuration; only enable, clear and the original GXI byte swap
+    /// are relevant in the control word.
+    ///
+    /// # Errors
+    /// Wrong setup or stage, unavailable register, or mismatched
+    /// configuration. No hardware writes or ownership changes occur.
+    pub fn verify_recovered<E>(
+        &self,
+        permit: &StagePermit,
+        setup: Setup,
+        mut read: impl FnMut(Register) -> Result<u32, E>,
+    ) -> Result<(), Failure<E>> {
+        if permit.stage() != Stage::PostResetComplete
+            || (setup != permit.setup() && setup != permit.peer())
+            || setup.boot() != self.init.boot()
+            || setup.route().chip() != self.init.chip()
+        {
+            return Err(Failure::State(Error::Boot));
+        }
+        if self.phase != Phase::Ready {
+            return Err(Failure::State(Error::State));
+        }
+        let base = |region: DmaRegion| {
+            u32::try_from(region.address() >> 8).map_err(|_| Failure::State(Error::Extent))
+        };
+        let control = ENABLE | self.swap;
+        let control_mask = ENABLE | CLEAR | GXI_SWAP;
+        // Check the enable/clear/swap state both before and after the
+        // addresses and peer limit, under the retained powered mapping.
+        for (register, expected, mask) in [
+            (CONTROL, control, control_mask),
+            (LINK_BASE, base(self.regions[0])?, u32::MAX),
+            (MLD_BASE, base(self.regions[1])?, u32::MAX),
+            (MAX_PEER, u32::from(PEERS - 1), MAX_PEER_MASK),
+            (CONTROL, control, control_mask),
+        ] {
+            let observed = Self::read_available(register, &mut read)?;
+            if observed & mask != expected & mask {
+                return Err(Failure::State(Error::RegisterMismatch {
+                    register,
+                    expected,
+                    observed,
+                    mask,
+                }));
+            }
+        }
         Ok(())
     }
 
@@ -318,7 +405,6 @@ impl<S: AsRef<[Option<Entry>]> + AsMut<[Option<Entry>]>> Owner<S> {
         tid: Tid,
         read: impl FnOnce(DmaRegion) -> Result<[u32; 2], E>,
     ) -> Result<Option<Reference>, Failure<E>> {
-        use crate::htt::umac_recovery::Stage;
         if permit.setup().boot() != self.init.boot() || permit.stage() != Stage::PostResetStart {
             return Err(Failure::State(Error::Boot));
         }
