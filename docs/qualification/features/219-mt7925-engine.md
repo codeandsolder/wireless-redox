@@ -2333,3 +2333,90 @@ source hashes: Kbuild 9a817396ed44779b888dbe414f560fac7656f7ad6efbe8da653a32f489
 capture.c 4827d65a50738bc8fd949d22bc82351ff969d5a3af47f6a47f3778ab89942f28,
 native.rs 4f75c651730de5d5a19d8a26033a93e9a115dcaafc843d64f06e5d59febced28,
 native_probe.h 908b95f570c9b0a734f19105c5fbf1408f2aa1cccc8533b9bf20e82142c4bdc3.
+
+### Independent short stock sessions and stock engine phase timing — 2026-12-10
+
+After claim expiry, recovered all 38 commits from 90c012e9
+into wr-ftm-20261210-1849 (identical tree e112db98).
+Under a fresh atomic Wyse/Asus lease, used the existing exact
+stock diagnostic (4759ad5da45fee22255ef4fff0c39ac4a34299d29e9ee0e2b7c22de53d0358eb)
+with six requested frames per session, on three channels.
+All 18 captured RX frames were clean. Six coherent held latches,
+all flag-clear, six exact reconstructed workspace/peer pairs:
+
+| Capture | Channel/delta | Dialog | Residual ps | Frame to observed stable pair ms |
+| --- | --- | ---: | ---: | ---: |
+| ZFrmaI | 6/100 | 11 | 1749366 | 82.250 |
+| OUKHzn | 11/255 | 11 | 1819961 | 40.586 |
+| OUKHzn | 11/255 | 13 | 1820027 | 40.862 |
+| OUKHzn | 11/255 | 15 | 1821363 | 41.709 |
+| ryPYvq | 1/255 | 11 | 1741349 | 70.354 |
+| ryPYvq | 1/255 | 14 | 1720369 | 70.637 |
+
+Seven clean bracketed stock runs now have 18 coherent held latches
+and 15 reconstructible pairs. No flagged held stock sample.
+The two earlier invalid-RXD PHY-only latches remain separate.
+The new rows retain original frames, full bracketed workspace and
+unchanged consecutive snapshot evidence. stock-feedback.bin now
+12383 B, SHA256 8db3bd8bc61495f12f94c7cf74d473822df04c7d627ca399429b57ca430b7a91.
+Both radios restored to original connections, both leases released.
+
+New evidence: stock engine phase attribution across all 18 clean
+held latches. Require active session, stock d803 on all four route
+reads, ready nibble 15 before/after, full matching PHY words.
+Indexed selector readbacks at 830a5e64 show command bits 3:1=2
+(coefficient selection) during EVERY held latch, including repeated
+reports within the same session. All reach 0x37e4/5 (index 447,
+coefficient zero, command bit4 self-cleared), then 0x8a/b (first
+candidate, fifth word). Last observed candidate selector remains
+identical in the following snapshot. This is sampled evidence of
+repeated upload and refinement, not a complete write trace.
+
+Conservative observation-span lower bounds use the start of the
+later snapshot minus the end of the earlier snapshot, never assume
+a known read instant within either capture:
+
+| Phase | Min ms | Median ms | Max ms |
+| --- | ---: | ---: | ---: |
+| Full held latch | 35.230 | 36.948 | 79.137 |
+| Before first observed coefficient | 4.034 | 4.826 | 6.456 |
+| Between first and last observed coefficients | 25.731 | 26.909 | 28.062 |
+| After last observed coefficient | 0.776 | 2.820 | 44.772 |
+
+Post-coefficient span by last observed candidate index:
+0 (13 latches) median 2.703 ms; 1 (2) 13.473 ms;
+3 (2) 33.669 ms; 4 (1) 44.772 ms. Each final selector
+identifies the fifth word of the corresponding candidate. The
+relationship is consistent with ~10–11 ms per additional
+refinement stage in stock firmware; no exact per-stage execution
+times or missing intermediate operations inferred. The native
+warmed path avoids repeated coefficient upload, and the previous
+i1z6rE run measured 1.845–2.876 ms service for one/two stages.
+This supports retaining the independently verified coefficient
+certificate, rather than reducing required candidate reads.
+
+Reproducible analysis on Asus:
+/home/jan/analysis/mt7925-ftm-20261207/timing-handoff/fine-correction/stock-engine-phase-20261210
+uv run --no-project python analyze.py
+Script SHA256 d33e2b461dfd5a22af86ab2fd65e5a23be2d3eab31eb8a49f3bd60fe6624bdf9;
+result SHA256 8c96fd159e191b2ba52c250aa7db6cd88cd0c50fa4d38f8859a3898300260dec.
+
+New capture SHA256 (snapshot, conditions, RXD, qualification JSON):
+- ZFrmaI:
+  46aff86f06fe8cdfd372ab76e3bfaf164e096ec0019b4bcfc5795de9454685ab
+  267bc274dff5b52456a16813dec65e5cea217c3835da4ed8c4425827e58ff73a
+  e76f3ac5175812373f9139eeac8583ab6e1da43b4fbea2e08399f10104bcebea
+  81b41a9856112c458517e7b4b7a89de5130f4bb83b4f91e90029544484bc8db7
+- OUKHzn:
+  b650c405ba3e2706fd0f98853f3f3fc17fb53faadbee8a23e020e34f57983f72
+  e021153d4b0979a7ea56607fbfa21853bdaa2e8388b840932148eff25265c775
+  c8b3881fc5f0bd05b4cba5564bba6a8d4453ef78fc2f52aac1de5664539a1d73
+  70479baabd7c6e8d49683060bfa99169202d8d30a2c1a2c27c50b05d96c4f148
+- ryPYvq:
+  e91443a771933785b376c29971363a90ee139897e372d3797c50fabfb99aac4e
+  3d864ffe3bc8e14a8842130d8899d057f5e14788080875c12d72689c8b6deb17
+  d8ff18226bb4b52fa33169b5068c6e8dfd2ff8fa3080c206dbe2b8cf0161617f
+  af68216188d112e9bb2bed4f38abeab8aae362cc7ae0bdd2cc7874e501a8274c
+
+35 focused tests and strict affected Clippy passed, format and diff
+checks clean. No calibrated correction or production exposure.
