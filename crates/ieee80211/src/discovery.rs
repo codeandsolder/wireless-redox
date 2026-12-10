@@ -108,7 +108,7 @@ impl<'a> Observation<'a> {
             .split_first_chunk::<12>()
             .ok_or(Error::Truncated)?;
         let [t0, t1, t2, t3, t4, t5, t6, t7, i0, i1, c0, c1] = *fixed;
-        let ssid = ssid(ies)?;
+        let ssid = parse_ssid(ies)?;
         Ok(Self {
             kind,
             bssid,
@@ -123,7 +123,11 @@ impl<'a> Observation<'a> {
     }
 }
 
-fn ssid(ies: &[u8]) -> Result<Ssid<'_>, Error> {
+/// Decode the unique SSID in a checked advertisement IE stream.
+///
+/// # Errors
+/// Malformed IE geometry, duplicate SSID or an oversized SSID.
+pub fn parse_ssid(ies: &[u8]) -> Result<Ssid<'_>, Error> {
     let mut ssid = Ssid::Missing;
     for element in Elements::new(ies) {
         let element = element?;

@@ -43,6 +43,8 @@ pub enum Error {
     Ssid,
     /// The caller's scratch or the maximum output extent is insufficient.
     Capacity,
+    /// A profile locator does not identify a valid start in the supplied stream.
+    Locator,
 }
 
 impl From<ElementError> for Error {
@@ -89,6 +91,7 @@ pub struct Profile<'a> {
     source: Observation<'a>,
     indicator: u8,
     offset: usize,
+    outer_offset: usize,
     first: &'a [u8],
     outer_after: &'a [u8],
     last: bool,
@@ -106,6 +109,7 @@ pub struct Profiles<'a> {
     sub: RawTlvs<'a>,
     indicator: u8,
     sub_offset: usize,
+    outer_offset: usize,
 }
 
 impl<'a> Profiles<'a> {
@@ -125,6 +129,7 @@ impl<'a> Profiles<'a> {
             sub: RawTlvs::new(&[]),
             indicator: 0,
             sub_offset: 0,
+            outer_offset: 0,
         }
     }
 }
@@ -152,6 +157,7 @@ impl<'a> Iterator for Profiles<'a> {
                             source: self.source,
                             indicator: self.indicator,
                             offset,
+                            outer_offset: self.outer_offset,
                             first: sub.payload,
                             outer_after: self.outer.rest,
                             last: self.sub.rest.is_empty(),
@@ -171,8 +177,9 @@ impl<'a> Iterator for Profiles<'a> {
                             continue;
                         }
                         self.indicator = indicator;
-                        self.sub_offset =
-                            self.source.ies.len() - self.outer.rest.len() - element.bytes.len() + 3;
+                        self.outer_offset =
+                            self.source.ies.len() - self.outer.rest.len() - element.bytes.len();
+                        self.sub_offset = self.outer_offset + 3;
                         self.sub = RawTlvs::new(sub);
                     }
                     Ok(None) => return None,
@@ -188,7 +195,68 @@ impl<'a> Iterator for Profiles<'a> {
 
 impl core::iter::FusedIterator for Profiles<'_> {}
 
+/// Opaque position of a profile start in its original IE stream.
+///
+/// A caller retaining a locator must also retain the exact observation
+/// identity/revision. Offsets alone do not authenticate the source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Locator {
+    outer: usize,
+    sub: usize,
+}
+
+impl Locator {
+    /// Resolve within the same original source observation, inspecting at
+    /// most one bounded Multiple-BSSID element before the continuation.
+    ///
+    /// # Errors
+    /// The position is no longer a valid profile start.
+    pub fn resolve(self, source: Observation<'_>) -> Result<Profile<'_>, Error> {
+        let mut outer = RawTlvs::new(source.ies.get(self.outer..).ok_or(Error::Locator)?);
+        let element = outer.take()?.ok_or(Error::Locator)?;
+        if element.tag != 71 {
+            return Err(Error::Locator);
+        }
+        let (&indicator, sub) = element.payload.split_first().ok_or(Error::Locator)?;
+        if !(1..=8).contains(&indicator) {
+            return Err(Error::Locator);
+        }
+        let mut sub = RawTlvs::new(sub);
+        let mut offset = self.outer + 3;
+        while let Some(element) = sub.take()? {
+            if offset == self.sub {
+                if element.tag != 0
+                    || !element.payload.starts_with(&[83, 2])
+                    || element.payload.len() < 4
+                {
+                    return Err(Error::Locator);
+                }
+                return Ok(Profile {
+                    source,
+                    indicator,
+                    offset,
+                    outer_offset: self.outer,
+                    first: element.payload,
+                    outer_after: outer.rest,
+                    last: sub.rest.is_empty(),
+                });
+            }
+            offset += element.bytes.len();
+        }
+        Err(Error::Locator)
+    }
+}
+
 impl<'a> Profile<'a> {
+    /// Position to retain alongside the exact source observation revision.
+    #[must_use = "retain the original profile position"]
+    pub const fn locator(self) -> Locator {
+        Locator {
+            outer: self.outer_offset,
+            sub: self.offset,
+        }
+    }
+
     fn chunks(self, mut consume: impl FnMut(&[u8]) -> Result<(), Error>) -> Result<(), Error> {
         consume(self.first)?;
         let mut last = self.last;
@@ -279,7 +347,7 @@ impl<'a> Profile<'a> {
             Ok(())
         })?;
         let ies = &output[..written];
-        let ssid = super::ssid(ies).map_err(|_| Error::Ssid)?;
+        let ssid = super::parse_ssid(ies).map_err(|_| Error::Ssid)?;
         // A nontransmitted profile must actually identify its SSID;
         // hidden zero-length/zero-filled SSID remains distinct from missing.
         if ssid == Ssid::Missing {

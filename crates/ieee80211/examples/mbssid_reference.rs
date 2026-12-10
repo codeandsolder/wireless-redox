@@ -173,6 +173,10 @@ fn replay(input: &mut impl Write, output: &mut impl Write, rng: &mut Rng) -> Res
     let mut derived_bytes = vec![0; 2304];
     for candidate in Profiles::new(source, support) {
         let candidate = candidate.map_err(|e| format!("{e:?}"))?;
+        let candidate = candidate
+            .locator()
+            .resolve(source)
+            .map_err(|e| format!("{e:?}"))?;
         let derived = match candidate.materialize(&mut scratch, &mut derived_bytes) {
             Ok(derived) => derived,
             Err(Error::Index) => continue,

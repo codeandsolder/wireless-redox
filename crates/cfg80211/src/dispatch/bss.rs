@@ -5,6 +5,10 @@
 //! one owner; named probe entries borrow beacon IEs from their original hidden
 //! beacon record. See pinned backports 7.2 net/wireless/scan.c.
 
+mod profile;
+use profile::Form;
+pub use profile::{Advertisement, ProfileToken, Provenance};
+
 use super::{Error, Result, station::BssSelection};
 use crate::inventory::WiphyId;
 use core::num::{NonZeroU64, NonZeroUsize};
@@ -59,11 +63,11 @@ enum Name {
 }
 
 impl Name {
-    fn from_observation(obs: &Observation<'_>) -> Result<Self> {
-        match obs.ssid {
+    fn from_ssid(ssid: Ssid<'_>, ies: &[u8]) -> Result<Self> {
+        match ssid {
             Ssid::Missing => Ok(Self::Missing),
             Ssid::Hidden => {
-                let length = Elements::new(obs.ies)
+                let length = Elements::new(ies)
                     .filter_map(core::result::Result::ok)
                     .find(|e| e.id == ElementId::Standard(0))
                     .map_or(0, |e| e.payload.len());
@@ -126,12 +130,21 @@ pub struct Metadata {
 struct Frame<T> {
     owner: T,
     metadata: Metadata,
+    form: Form,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Fixed {
     capability: u16,
     interval_tu: u16,
+}
+
+struct Incoming<T> {
+    bssid: [u8; 6],
+    name: Name,
+    kind: Kind,
+    fixed: Fixed,
+    frame: Frame<T>,
 }
 
 #[derive(Debug)]
@@ -147,6 +160,11 @@ struct Entry<T> {
     parent: Option<Id>,
     /// Published child records prevent removal of their original beacon.
     children: usize,
+    /// Independently owned reconstructed advertisements retaining this source.
+    derived_refs: usize,
+    /// Scratch links for allocation-free ancestor traversal.
+    visited: bool,
+    walk_next: Option<NonZeroUsize>,
     previous: Option<NonZeroUsize>,
     next: Option<NonZeroUsize>,
     beacon: Option<Frame<T>>,
@@ -159,11 +177,29 @@ impl<T> Entry<T> {
     }
 
     const fn removable(&self) -> bool {
-        self.holds == 0 && self.children == 0
+        self.holds == 0 && self.children == 0 && self.derived_refs == 0
     }
 
     const fn visible(&self, now: u64) -> bool {
-        !self.removable() || recent(now, self.last.seen_ms)
+        self.holds != 0 || self.children != 0 || recent(now, self.last.seen_ms)
+    }
+
+    const fn frame(&self, kind: Kind) -> Option<&Frame<T>> {
+        match kind {
+            Kind::Beacon => self.beacon.as_ref(),
+            Kind::ProbeResponse => self.probe.as_ref(),
+        }
+    }
+
+    fn sources(&self) -> [Option<Id>; 2] {
+        [self.beacon.as_ref(), self.probe.as_ref()].map(|f| f.and_then(|f| f.form.source()))
+    }
+
+    fn origin(&self) -> Option<[u8; 6]> {
+        self.beacon
+            .as_ref()
+            .and_then(|f| f.form.origin())
+            .or_else(|| self.probe.as_ref().and_then(|f| f.form.origin()))
     }
 
     fn retire(self) -> Retired<T> {
@@ -198,9 +234,9 @@ pub struct View<'a> {
     /// Most recently accepted beacon interval.
     pub interval_tu: u16,
     /// Preferred observation (probe response when present).
-    pub preferred: Observation<'a>,
+    pub preferred: Advertisement<'a>,
     /// Separate retained beacon, possibly borrowed from its hidden parent.
-    pub beacon: Option<Observation<'a>>,
+    pub beacon: Option<Advertisement<'a>>,
     /// Exact original hidden-beacon record, when this is a probe member.
     pub hidden_beacon: Option<Id>,
     /// Whether a probe response is retained.
@@ -243,6 +279,7 @@ pub struct Update<T> {
 pub struct Counters {
     wiphy: WiphyId,
     serial: u64,
+    revision: u64,
     generation: u32,
 }
 
@@ -255,6 +292,10 @@ pub struct Cache<T, S> {
     head: Option<NonZeroUsize>,
     tail: Option<NonZeroUsize>,
     marker: core::marker::PhantomData<T>,
+}
+
+fn compatible_origin(a: Option<[u8; 6]>, b: Option<[u8; 6]>) -> bool {
+    a.zip(b).is_none_or(|(a, b)| a == b)
 }
 
 const fn age(now: u64, then: u64) -> u64 {
@@ -280,6 +321,7 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
             Counters {
                 wiphy,
                 serial: 0,
+                revision: 0,
                 generation: 0,
             },
             slots,
@@ -369,6 +411,7 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
             return None;
         }
         let (previous, next) = (entry.previous, entry.next);
+        let sources = entry.sources();
         if let Some(parent) = entry.parent {
             let parent_index = self.find(parent)?;
             let root = self.slots.as_mut().get_mut(parent_index)?.0.as_mut()?;
@@ -385,6 +428,9 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
             self.tail = previous;
         }
         let entry = self.slots.as_mut().get_mut(index)?.0.take()?;
+        for source in sources.into_iter().flatten() {
+            self.release_source(source);
+        }
         Some(entry.retire())
     }
 
@@ -408,30 +454,62 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
         if super::attributes::primary(metadata.frequency_khz).is_err() {
             return Err((Error::INVALID, owner));
         }
-        let name = match Name::from_observation(&parsed) {
+        let name = match Name::from_ssid(parsed.ssid, parsed.ies) {
             Ok(n) => n,
             Err(e) => return Err((e, owner)),
         };
-        let bssid = parsed.bssid;
-        let kind = parsed.kind;
-        let fixed = Fixed {
-            capability: parsed.capability,
-            interval_tu: parsed.interval_tu,
+        let Some(revision) = self
+            .counters
+            .revision
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+        else {
+            return Err((Error::NO_SPACE, owner));
         };
+        let incoming = Incoming {
+            bssid: parsed.bssid,
+            name,
+            kind: parsed.kind,
+            fixed: Fixed {
+                capability: parsed.capability,
+                interval_tu: parsed.interval_tu,
+            },
+            frame: Frame {
+                owner,
+                metadata,
+                form: Form::Direct(revision),
+            },
+        };
+        let updated = self.admit(incoming)?;
+        self.counters.revision = revision.get();
+        Ok(updated)
+    }
+
+    fn admit(&mut self, incoming: Incoming<T>) -> core::result::Result<Update<T>, (Error, T)> {
+        let Incoming {
+            bssid,
+            name,
+            kind,
+            fixed,
+            frame,
+        } = incoming;
+        let metadata = frame.metadata;
+        let source = frame.form.source();
+        let origin = frame.form.origin();
         let frequency = metadata.frequency_khz;
         if let Some(index) = self.slots.as_ref().iter().position(|s| {
             s.0.as_ref()
                 .is_some_and(|e| e.same_radio(bssid, frequency) && e.name == name)
         }) {
-            return self.replace_frame(index, kind, fixed, owner, metadata);
+            return self.replace_frame(index, kind, fixed, frame);
         }
         let parent = if kind == Kind::ProbeResponse {
-            self.hidden_parent(bssid, frequency, name)
+            self.hidden_parent(bssid, frequency, name, origin)
         } else {
             None
         };
-        let Some(index) = self.insertion_slot(metadata.seen_ms, parent) else {
-            return Err((Error::NO_SPACE, owner));
+        let Some(index) = self.insertion_slot(metadata.seen_ms, parent, source) else {
+            return Err((Error::NO_SPACE, frame.owner));
         };
         let Some(serial) = self
             .counters
@@ -439,14 +517,14 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
             .checked_add(1)
             .and_then(NonZeroU64::new)
         else {
-            return Err((Error::NO_SPACE, owner));
+            return Err((Error::NO_SPACE, frame.owner));
         };
         let Some(slot) = index.checked_add(1).and_then(NonZeroUsize::new) else {
-            return Err((Error::NO_SPACE, owner));
+            return Err((Error::NO_SPACE, frame.owner));
         };
         let retired = if self.slots.as_ref()[index].0.is_some() {
             let Some(retired) = self.retire_at(index) else {
-                return Err((Error::PROTOCOL, owner));
+                return Err((Error::PROTOCOL, frame.owner));
             };
             retired
         } else {
@@ -458,7 +536,6 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
             slot: index,
         };
         self.counters.serial = serial.get();
-        let frame = Frame { owner, metadata };
         let (beacon, probe) = match kind {
             Kind::Beacon => (Some(frame), None),
             Kind::ProbeResponse => (None, Some(frame)),
@@ -473,6 +550,9 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
             holds: 0,
             parent,
             children: 0,
+            derived_refs: 0,
+            visited: false,
+            walk_next: None,
             previous: self.tail,
             next: None,
             beacon,
@@ -492,6 +572,9 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
         {
             root.children += 1;
         }
+        if let Some(source) = source {
+            self.retain_source(source);
+        }
         if kind == Kind::Beacon {
             self.attach_children(index);
         }
@@ -499,7 +582,7 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
         Ok(Update { id, retired })
     }
 
-    fn insertion_slot(&self, now: u64, parent: Option<Id>) -> Option<usize> {
+    fn insertion_slot(&self, now: u64, parent: Option<Id>, source: Option<Id>) -> Option<usize> {
         self.slots
             .as_ref()
             .iter()
@@ -512,7 +595,10 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
                     .filter_map(|(i, s)| {
                         s.0.as_ref()
                             .filter(|e| {
-                                e.removable() && Some(e.id) != parent && newer(now, e.last.seen_ms)
+                                e.removable()
+                                    && Some(e.id) != parent
+                                    && Some(e.id) != source
+                                    && newer(now, e.last.seen_ms)
                             })
                             .map(|e| (i, age(now, e.last.seen_ms), e.id.serial))
                     })
@@ -521,7 +607,13 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
             })
     }
 
-    fn hidden_parent(&self, bssid: [u8; 6], frequency: u32, name: Name) -> Option<Id> {
+    fn hidden_parent(
+        &self,
+        bssid: [u8; 6],
+        frequency: u32,
+        name: Name,
+        origin: Option<[u8; 6]>,
+    ) -> Option<Id> {
         // The original reference tries the zero-length SSID first,
         // followed by a same-length all-zero representation.
         self.entries()
@@ -530,6 +622,7 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
                     && e.parent.is_none()
                     && e.beacon.is_some()
                     && e.name.hides(name)
+                    && compatible_origin(origin, e.origin())
             })
             .min_by_key(|e| e.name.length())
             .map(|e| e.id)
@@ -543,6 +636,11 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
         if !matches!(name, Name::Hidden(_)) || root.parent.is_some() {
             return;
         }
+        let origin = root.origin();
+        let check_cycle = root.sources().iter().any(Option::is_some);
+        if check_cycle {
+            self.mark_ancestors(id);
+        }
         let mut attached = 0;
         for child in self.slots.as_mut().iter_mut().filter_map(|s| s.0.as_mut()) {
             if child.id != id
@@ -551,6 +649,8 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
                 && child.beacon.is_none()
                 && child.probe.is_some()
                 && name.hides(child.name)
+                && compatible_origin(origin, child.origin())
+                && (!check_cycle || !child.visited)
             {
                 child.parent = Some(id);
                 attached += 1;
@@ -561,41 +661,132 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
         }
     }
 
+    fn retain_source(&mut self, source: Id) {
+        // A source is validated before admission, and pressure cannot evict it.
+        // Each occupied slot holds at most two such references.
+        if let Some(entry) = self.slots.as_mut()[source.slot].0.as_mut() {
+            entry.derived_refs += 1;
+        }
+    }
+
+    fn release_source(&mut self, source: Id) {
+        if let Some(entry) = self.slots.as_mut()[source.slot].0.as_mut() {
+            entry.derived_refs -= 1;
+        }
+    }
+
+    fn push_ancestor(&mut self, id: Id, head: &mut Option<NonZeroUsize>) {
+        if let Some(entry) = self
+            .slots
+            .as_mut()
+            .get_mut(id.slot)
+            .and_then(|s| s.0.as_mut())
+            && entry.id == id
+            && !entry.visited
+        {
+            entry.visited = true;
+            entry.walk_next = *head;
+            *head = NonZeroUsize::new(id.slot + 1);
+        }
+    }
+
+    fn mark_ancestors(&mut self, root: Id) {
+        for entry in self.slots.as_mut().iter_mut().filter_map(|s| s.0.as_mut()) {
+            entry.visited = false;
+        }
+        let mut head = None;
+        self.push_ancestor(root, &mut head);
+        while let Some(slot) = head {
+            let Some(entry) = self.linked(Some(slot)) else {
+                break;
+            };
+            head = entry.walk_next;
+            let [beacon, probe] = entry.sources();
+            for parent in [entry.parent, beacon, probe].into_iter().flatten() {
+                self.push_ancestor(parent, &mut head);
+            }
+        }
+    }
+
+    fn origin_allowed(&self, entry: &Entry<T>, origin: [u8; 6]) -> bool {
+        compatible_origin(Some(origin), entry.origin())
+            && entry.parent.is_none_or(|parent| {
+                self.entry(parent)
+                    .is_some_and(|p| compatible_origin(Some(origin), p.origin()))
+            })
+            && (entry.children == 0
+                || self.entries().all(|child| {
+                    child.parent != Some(entry.id)
+                        || compatible_origin(Some(origin), child.origin())
+                }))
+    }
+
     fn replace_frame(
         &mut self,
         index: usize,
         kind: Kind,
         fixed: Fixed,
-        owner: T,
-        metadata: Metadata,
+        frame: Frame<T>,
     ) -> core::result::Result<Update<T>, (Error, T)> {
-        let Some(entry) = self.slots.as_mut()[index].0.as_mut() else {
-            return Err((Error::PROTOCOL, owner));
+        let Some(entry) = self.slots.as_ref()[index].0.as_ref() else {
+            return Err((Error::PROTOCOL, frame.owner));
         };
         // Linux rejects a beacon for a probe-only member already linked
         // to an original hidden beacon; do not silently change its parent.
         if kind == Kind::Beacon && entry.parent.is_some() {
-            return Err((Error::INVALID, owner));
+            return Err((Error::INVALID, frame.owner));
         }
+        let metadata = frame.metadata;
+        let source = frame.form.source();
+        let previous = entry.frame(kind);
+        if previous.is_some_and(|p| {
+            !newer(metadata.seen_ms, p.metadata.seen_ms)
+                || (metadata.seen_ms == p.metadata.seen_ms
+                    && source.is_some()
+                    && p.form.source().is_none())
+        }) {
+            return Err((Error::STALE, frame.owner));
+        }
+        if frame
+            .form
+            .origin()
+            .is_some_and(|origin| !self.origin_allowed(entry, origin))
+        {
+            return Err((Error::INVALID, frame.owner));
+        }
+        let id = entry.id;
+        let old_source = previous.and_then(|p| p.form.source());
+        if let Some(source) = source {
+            self.mark_ancestors(source);
+            if self.slots.as_ref()[index]
+                .0
+                .as_ref()
+                .is_some_and(|e| e.visited)
+            {
+                return Err((Error::INVALID, frame.owner));
+            }
+        }
+        let Some(entry) = self.slots.as_mut()[index].0.as_mut() else {
+            return Err((Error::PROTOCOL, frame.owner));
+        };
         let previous = match kind {
             Kind::Beacon => &mut entry.beacon,
             Kind::ProbeResponse => &mut entry.probe,
         };
-        if previous
-            .as_ref()
-            .is_some_and(|p| !newer(metadata.seen_ms, p.metadata.seen_ms))
-        {
-            return Err((Error::STALE, owner));
-        }
         let retired = Retired {
-            first: previous.replace(Frame { owner, metadata }).map(|f| f.owner),
+            first: previous.replace(frame).map(|f| f.owner),
             second: None,
         };
         if newer(metadata.seen_ms, entry.last.seen_ms) {
             entry.last = metadata;
             entry.fixed = fixed;
         }
-        let id = entry.id;
+        if let Some(source) = old_source {
+            self.release_source(source);
+        }
+        if let Some(source) = source {
+            self.retain_source(source);
+        }
         if kind == Kind::Beacon {
             self.attach_children(index);
         }
@@ -640,8 +831,8 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
             metadata: entry.last,
             capability: entry.fixed.capability,
             interval_tu: entry.fixed.interval_tu,
-            preferred: Observation::parse(preferred.owner.as_ref()).ok()?,
-            beacon: beacon.and_then(|b| Observation::parse(b.owner.as_ref()).ok()),
+            preferred: preferred.advertisement()?,
+            beacon: beacon.and_then(Frame::advertisement),
             hidden_beacon: entry.parent,
             has_probe: entry.probe.is_some(),
             held: entry.holds != 0,
