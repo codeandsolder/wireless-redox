@@ -290,7 +290,8 @@ pub enum Producer {
     Crypto,
     /// Peer routing and deferred host routing readers.
     Routing,
-    /// Ordered firmware WMI/HTT ingress and deferred event readers.
+    /// Ordered firmware WMI/HTT ingress for the original boot and all
+    /// affected deferred event readers.
     Events,
 }
 
@@ -445,7 +446,8 @@ impl Owner {
         })
     }
 
-    /// Current logical phase.
+    /// Current transaction phase of this handle; admission is always read
+    /// from the shared registry, including migrations held by another handle.
     #[must_use = "preserve migration admission and recovery state"]
     pub const fn phase(&self) -> Phase {
         match &self.pending {

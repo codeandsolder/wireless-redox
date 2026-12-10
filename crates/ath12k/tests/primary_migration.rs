@@ -932,6 +932,10 @@ fn shared_registry_fences_packet_admission_and_serializes_primary_owners() -> Re
             assert_eq!(registry.resolve(origin, route.peer.peer), Err(peer::Error::Busy));
             assert_eq!(registry.resolve(origin, peer::MLD_BIT | 17), Err(peer::Error::Busy));
             assert_eq!(registry.live_link(route.link), Err(peer::Error::Busy));
+            assert_eq!(registry.mapped_link(route.link), Err(peer::Error::Busy));
+            let snapshot = checked(registry.snapshot(route.link))?;
+            assert!(snapshot.busy);
+            assert!(!snapshot.retirable);
             assert_eq!(registry.tx_revision(route.link), Err(peer::Error::Busy));
             assert_eq!(
                 registry.prepare_associate(route.link, &Association::default(), &mut [0; MAX_BYTES]).err(),
@@ -947,6 +951,8 @@ fn shared_registry_fences_packet_admission_and_serializes_primary_owners() -> Re
         let third = spec(0, 4, 13, [2, 0, 0, 0, 0, 5]);
         assert_eq!(registry.create_link(old.station, third), Err(peer::Error::Busy));
         assert_eq!(registry.live_link(single.link()), Ok(unaffected));
+        assert_eq!(registry.mapped_link(single.link()), Ok(unaffected));
+        assert!(!checked(registry.snapshot(single.link()))?.busy);
 
         ready(&mut owner, registry, ticket, old, new)?;
         assert_eq!(owner.commit(ticket, registry, stamp(105), |_| Err(Error::State)), Err(Error::State));
@@ -962,6 +968,8 @@ fn shared_registry_fences_packet_admission_and_serializes_primary_owners() -> Re
         assert_eq!(owner.admitted(registry), Some(new));
         assert_eq!(registry.live_link(old.link), Ok(old));
         assert_eq!(registry.live_link(new.link), Ok(new));
+        assert_eq!(registry.mapped_link(new.link), Ok(new));
+        assert!(!checked(registry.snapshot(new.link))?.busy);
         assert!(Owner::new(registry, old).is_err());
         assert_eq!(registry.live_link(single.link()), Ok(unaffected));
         Ok(())

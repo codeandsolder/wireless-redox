@@ -187,7 +187,7 @@ pub struct Snapshot {
     pub phase: Phase,
     /// Firmware association has completed.
     pub associated: bool,
-    /// A prepared or published operation retains the lane.
+    /// A prepared or published operation or station migration retains the lane.
     pub busy: bool,
     /// Exact published operation, if any.
     pub awaiting: Option<Ticket>,
@@ -1411,10 +1411,11 @@ impl<'a> Registry<'a> {
     /// Unknown or replaced link.
     pub fn snapshot(&self, id: LinkId) -> Result<Snapshot, Error> {
         let link = self.link(id)?;
+        let migrating = self.station(link.station)?.migration.is_some();
         Ok(Snapshot {
             phase: link.phase,
             associated: link.associated,
-            busy: link.pending.is_some(),
+            busy: migrating || link.pending.is_some(),
             awaiting: link
                 .pending
                 .filter(|pending| pending.published)
@@ -1425,7 +1426,7 @@ impl<'a> Registry<'a> {
                         serial,
                     })
                 }),
-            retirable: link.pending.is_none()
+            retirable: !migrating && link.pending.is_none()
                 && (link.phase == Phase::Reserved
                     || (link.phase == Phase::Unmapped && link.delete_ack)),
         })
@@ -1435,10 +1436,13 @@ impl<'a> Registry<'a> {
     /// The caller can allocate and publish hardware queue owners first.
     ///
     /// # Errors
-    /// Peer mapping absent, stale or already being deleted.
+    /// Peer mapping absent, stale, migrating or already being deleted.
     pub fn mapped_link(&self, id: LinkId) -> Result<Resolved, Error> {
         let link = self.link(id)?;
         let station = self.station(link.station)?;
+        if station.migration.is_some() {
+            return Err(Error::Busy);
+        }
         if station.deleting || !matches!(link.phase, Phase::Mapped | Phase::Live) {
             return Err(Error::WrongPhase);
         }
@@ -1700,7 +1704,7 @@ impl<'a> Registry<'a> {
     /// Resolve an exact link incarnation selected by a live VIF association.
     ///
     /// # Errors
-    /// Rejects deleted, replaced, unmapped or inactive links.
+    /// Rejects deleted, replaced, unmapped, inactive or migrating links.
     pub fn live_link(&self, id: LinkId) -> Result<Resolved, Error> {
         let link = self.link(id)?;
         if self.station(link.station)?.migration.is_some() {
@@ -1727,7 +1731,7 @@ impl<'a> Registry<'a> {
     /// Resolve a live link by device-local peer ID or MLD ID and source link.
     ///
     /// # Errors
-    /// Rejects stale firmware epochs, incomplete topology and inactive links.
+    /// Rejects stale firmware epochs, incomplete topology, inactive or migrating links.
     pub fn resolve(&self, origin: Origin, peer: u16) -> Result<Resolved, Error> {
         let resolved = self.resolve_identity(origin, peer)?;
         if self.station(resolved.station)?.migration.is_some() {
