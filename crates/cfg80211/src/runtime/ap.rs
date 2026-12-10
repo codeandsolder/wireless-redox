@@ -5,7 +5,9 @@
 //! A copied grant never authorizes TX. Stop/retirement must remain possible
 //! after permission revocation; those paths do not authorize any emission.
 
+mod data;
 mod switch;
+pub use data::{DataGate, DataLink, DataPublication};
 
 pub use switch::{Change, ProposedSwitch, SwitchBinding};
 

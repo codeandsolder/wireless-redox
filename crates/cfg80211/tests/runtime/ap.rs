@@ -510,3 +510,131 @@ fn ap_expiry_extension_reuses_exact_template_and_clock_without_stale_snapshot() 
     check(rf.release_after_drain(original.ticket, None, 2002))?;
     Ok(())
 }
+
+#[test]
+fn ap_unicast_grant_revalidated_at_doorbell_without_losing_original_packet() -> Test {
+    use core::num::NonZeroU16;
+    use wireless_cfg80211::runtime::ap::{DataGate, DataLink};
+    use wireless_ieee80211::{msdu::Ethernet, scatter::Span};
+    use wireless_mac80211::{
+        ap::{
+            AccessCategories, Aid,
+            power_save::{MaxService, PowerSaveOwner, Station, StationPolicy},
+        },
+        runtime::tx::{self as tx, PortPolicy, Radio, SequenceSource},
+        rx_security::{Keys, Scope},
+        tx_scheduler::{self as sched, Ac, Cancel, Selection, Traffic},
+    };
+
+    let mut authority = rf_authority()?;
+    let mut rf = authority.owner();
+    let grant = initiate(&mut rf)?;
+    let mut inventory = inventory()?;
+    let mut reg = inventory.registry();
+    let (activation, _) = publish_role(&mut reg, &grant, Role::Ap)?;
+    let (mut ap, native, binding) = start(&reg, &mut rf, activation, &grant)?;
+    let association = check(ap.associate(check(Aid::new(1))?))?;
+    let mut ps_pool = pool()?;
+    let ps = check(Station::new(
+        &mut ps_pool,
+        association,
+        StationPolicy {
+            sleep: PowerSaveOwner::Firmware,
+            service: PowerSaveOwner::Firmware,
+            tim: PowerSaveOwner::Firmware,
+        },
+        check(AccessCategories::new(15))?,
+        MaxService::Two,
+    ))?;
+    let mut radio = check(Radio::<Vec<u8>, _, _, _>::new(
+        NS,
+        sched::Policy {
+            aql: true,
+            tx_airtime: true,
+            rx_airtime: true,
+            threshold: 1024,
+            limits: [sched::Limits::new(512, 1024).ok_or("limits")?; 4],
+            weight: NonZeroU16::new(256).ok_or("weight")?,
+            active_us: 100_000,
+        },
+        [sched::OwnerSlot::default()],
+        (0..4)
+            .map(|_| sched::QueueSlot::default())
+            .collect::<Vec<_>>(),
+        (0..4)
+            .map(|_| sched::PacketSlot::default())
+            .collect::<Vec<_>>(),
+    ))?;
+    let address = [2, 0, 0, 0, 0, 3];
+    let mut peer = check(radio.register_ap(
+        &ap,
+        tx::ap::Spec {
+            association,
+            lifetime: NS,
+            address,
+            policy: PortPolicy {
+                ethertype: 0x888e,
+                clear_control: true,
+                protected_data: false,
+            },
+            sequences: [SequenceSource::Device; 16],
+        },
+        Keys::<[u8; 16]>::new(Scope::Pairwise { peer: NS }, false),
+    ))?;
+    check(peer.port(&ap, true))?;
+    let link = || DataLink {
+        binding,
+        shared: tx::ap::Link {
+            ap: &ap,
+            peer: &peer,
+            power_save: &ps,
+            identity: native,
+        },
+    };
+    let route = check(radio.add_ap_queue(&link().shared, Traffic::NonQos))?;
+    let mut packet = vec![0; 32];
+    packet[..6].copy_from_slice(&address);
+    packet[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
+    packet[12..14].copy_from_slice(&0x800_u16.to_be_bytes());
+    let pointer = packet.as_ptr();
+    check(DataGate::new(&reg, &mut rf, &mut radio, (4, 4000)).enqueue(
+        &link(),
+        route,
+        packet,
+        |p| Ethernet::from_wire(Span::linear(p)).ok().map(|f| f.header),
+    ))?;
+    assert!(radio.start_round(Ac::BestEffort));
+    let queue = loop {
+        match check(radio.next_queue(Ac::BestEffort))? {
+            Selection::Ready(queue) => break queue,
+            Selection::Retry => (),
+            Selection::Blocked => return Err("blocked".into()),
+        }
+    };
+    let mut reserved = None;
+    let r = check(DataGate::new(&reg, &mut rf, &mut radio, (4, 4000)).reserve(
+        &link(),
+        queue,
+        |_| 100,
+        &mut reserved,
+    ))?;
+    let publication =
+        check(DataGate::new(&reg, &mut rf, &mut radio, (4, 4000)).prepare(&link(), r))?;
+    assert_eq!(publication.grant(), grant);
+    check(rf.revoke(grant.ticket, 5))?;
+    assert_eq!(
+        DataGate::new(&reg, &mut rf, &mut radio, (6, 6000)).arm_batch(
+            &[publication],
+            |p| p,
+            |_| Ok(link())
+        ),
+        Err(Error::STALE)
+    );
+    let (packet, r) = reserved.take().ok_or("reserved")?.into_parts();
+    assert_eq!(packet.as_ptr(), pointer);
+    let returned = check(radio.cancel(r, packet, Cancel::Return, 6000))?.ok_or("returned")?;
+    assert_eq!(returned.retire().0.as_ptr(), pointer);
+    check(radio.return_queue(queue, 6001))?;
+    assert_eq!(radio.pending_us(), 0);
+    Ok(())
+}
