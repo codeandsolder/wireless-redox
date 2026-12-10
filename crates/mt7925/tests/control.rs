@@ -998,7 +998,7 @@ mod bss_policy {
         };
         let bytes = queues.encode(3).map_err(|_| Error::Geometry)?;
         assert_eq!(&bytes[..4], &[3, 0, 0, 0]);
-        assert_eq!(&bytes[4..16], &[0, 0, 12, 0, 0, 15, 5, 10, 0, 0, 3, 0]);
+        assert_eq!(&bytes[4..16], &[0, 0, 12, 0, 0, 15, 0, 0, 0, 0, 3, 0]);
         assert_eq!(&bytes[16..28], &[0, 0, 12, 0, 1, 15, 4, 10, 1, 0, 7, 0]);
         assert_eq!(
             &bytes[28..40],
@@ -1006,7 +1006,7 @@ mod bss_policy {
         );
         assert_eq!(&bytes[40..], &[0, 0, 12, 0, 3, 15, 2, 16, 47, 0, 1, 0]);
         assert_eq!(queues.encode(4), Err(edca::Error::Target));
-        for (min, max) in [(0, 3), (16, 7), (65535, 0)] {
+        for (min, max) in [(7, 3), (16, 7), (65535, 0)] {
             let reversed = Queues {
                 voice: Params {
                     cw_min: min,
@@ -1804,6 +1804,8 @@ fn peer_configuration(ies: &[u8]) -> Result<control::InitialPeer, Error> {
         dtim: 2,
         channel: association_channel(),
         phy: control::InitialPhy::from_bss(local, ies)?,
+        edca: wireless_mt7925::edca::Negotiated::from_ies(ies, false, false)
+            .map_err(|_| Error::Geometry)?,
     })
 }
 
@@ -1836,9 +1838,11 @@ fn unassociated_peer(registry: &mut Registry) -> Result<(Station, Station), Erro
     let target = registry.target(ticket)?;
     let mut bss_bytes = [0; 128];
     let mut sta_bytes = [0; 128];
+    let mut edca = [0; 52];
     let requests = [
         initial.bss(registry, target, &mut bss_bytes)?,
         initial.station(registry, target, &mut sta_bytes)?,
+        initial.contention(registry, target, &mut edca)?,
     ];
     let plan = Plan::new(registry, ticket, &requests)?;
     assert_eq!(
@@ -1889,9 +1893,11 @@ fn preparation_failure_retains_the_original_firmware_prefix() -> Result<(), Erro
         .station(&registry, target, &mut sta_bytes)
         .is_err()
     );
+    let mut edca = [0; 52];
     let requests = [
         initial.bss(&registry, target, &mut bss_bytes)?,
         initial.station(&registry, target, &mut sta_bytes)?,
+        initial.contention(&registry, target, &mut edca)?,
     ];
     let plan = Plan::new(&registry, ticket, &requests)?;
     let outcome = execute_association(&plan, ResultMode::Partial);
@@ -2009,10 +2015,13 @@ fn first_association_updates_original_wcid_and_bss_without_reactivation() -> Res
         .is_err()
     );
     assert!(response.station(&registry, target, &mut bytes).is_err());
+    let mut edca = [0; 52];
     let requests = [
         response.associated_bss(&registry, target, &mut bss_bytes)?,
         response.associated_station(&registry, target, 42, &mut bytes)?,
+        response.contention(&registry, target, &mut edca)?,
     ];
+    assert!(Plan::new(&registry, assoc, &requests[..2]).is_err());
     assert_eq!(requests[1].association_id(), Some(42));
     // Legacy STAREC rate bits use the Connac OFDM offset (six).
     assert_eq!(&requests[1].bytes()[44..46], &(0x15u16 << 6).to_le_bytes());
@@ -2039,6 +2048,10 @@ fn first_association_updates_original_wcid_and_bss_without_reactivation() -> Res
         .ok_or(Error::Target)?;
     assert_eq!(profile.state, BssState::Connected);
     assert_eq!(profile.revision(), assoc);
+    assert_eq!(
+        registry.tx_bss(interface)?.ok_or(Error::Target)?.edca,
+        Some(response.edca.queues)
+    );
     assert!(
         registry
             .begin_advance(peer, StationState::Associated)
@@ -2064,7 +2077,11 @@ fn execute_association(plan: &Plan<'_>, mode: ResultMode) -> Outcome {
             .iter()
             .map(|(command, _)| *command)
             .collect::<Vec<_>>(),
-        [2, 3]
+        if matches!(mode, ResultMode::Partial) {
+            &[2, 3][..]
+        } else {
+            &[2, 3, 4][..]
+        }
     );
     outcome
 }
@@ -2144,7 +2161,14 @@ fn live_association_rejects_rebinding_and_retains_failed_firmware_prefix() -> Re
     // The BSS acknowledgement followed by a failed STA_REC is ambiguous:
     // neither the old profile nor the WCID may be reused.
     bss.channel(association_channel())?;
-    let requests = [bss.finish()?, sta];
+    let mut edca_bytes = [0; 52];
+    let edca = control::edca(
+        target,
+        SELECTORS,
+        wireless_mt7925::edca::Queues::default(),
+        &mut edca_bytes,
+    )?;
+    let requests = [bss.finish()?, sta, edca];
     let plan = Plan::new(&registry, second, &requests)?;
     let outcome = execute_association(&plan, ResultMode::Partial);
     assert_eq!(outcome, Outcome::Failed);

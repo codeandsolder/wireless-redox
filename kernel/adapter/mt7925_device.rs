@@ -660,11 +660,15 @@ where
     ) -> core::result::Result<(), Failure> {
         use wireless_mt7925::station::Operation;
         let ticket = self.stations.begin(station, Operation::Install)?;
-        let mut bytes = [[0u8; 256]; 2];
-        let [bss, sta] = &mut bytes;
+        let mut bytes = KBox::new([[0u8; 256]; 3], GFP_KERNEL)
+            .map_err(|error| Failure::Kernel(error.into()))?;
+        let [bss, sta, edca] = &mut *bytes;
         let result = self.program_advance(ticket, Some(permit), |registry, target, requests| {
             Self::encode_initial_bss(initial, registry, target, bss, requests)?;
-            Self::encode_initial_sta(initial, registry, target, sta, requests)
+            Self::encode_initial_sta(initial, registry, target, sta, requests)?;
+            requests
+                .push(initial.contention(registry, target, edca)?, GFP_KERNEL)
+                .map_err(|_| wireless_mt7925::control::Error::Storage)
         });
         if result.is_err() {
             self.finish_failed_advance(ticket)?;
@@ -757,11 +761,11 @@ where
             &mut KVVec<wireless_mt7925::control::Request<'a>>,
         ) -> core::result::Result<(), wireless_mt7925::control::Error>,
     ) -> core::result::Result<(), Failure> {
-        // The two native commands are constructed directly into one
+        // The native commands are constructed directly into one
         // heap-owned batch. Do not copy multi-record results through a
         // large kernel stack frame.
         let mut requests =
-            KVVec::with_capacity(2, GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))?;
+            KVVec::with_capacity(3, GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))?;
         self.encode_advance(ticket, &mut requests, encode)
             .map_err(mt7925_station::Failure::Control)?;
         self.stations

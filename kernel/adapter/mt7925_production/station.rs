@@ -154,6 +154,7 @@ pub(crate) struct ManagementContext {
     pub(crate) descriptor: mac_tx::Link,
     pub(crate) proofs: Arc<Proofs>,
     pub(crate) phy: wireless_mt7925::control::InitialPhy,
+    pub(crate) edca: wireless_mt7925::edca::Negotiated,
 }
 
 /// The exact inventory transition remains owned even if the interface or

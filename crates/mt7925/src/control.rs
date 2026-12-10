@@ -149,6 +149,7 @@ pub struct Request<'a> {
     security: Option<Security>,
     required_profile: Option<BssProfile>,
     beacon_change: Option<BeaconChange>,
+    edca: Option<crate::edca::Queues>,
     enables_rf: bool,
     bytes: &'a [u8],
 }
@@ -309,6 +310,7 @@ pub fn device(
         membership: None,
         security: None,
         required_profile: None,
+        edca: None,
         beacon_change: None,
         enables_rf: enable,
         bytes,
@@ -376,6 +378,7 @@ pub fn interface_basic<'a>(
         membership: None,
         security: None,
         required_profile: None,
+        edca: None,
         beacon_change: None,
         enables_rf: enable,
         bytes,
@@ -431,6 +434,8 @@ pub struct TxBss {
     pub membership: Option<BssMembership>,
     /// Acknowledged firmware BSS security configuration.
     pub security: Option<Security>,
+    /// Acknowledged contention parameters for this BSS.
+    pub edca: Option<crate::edca::Queues>,
     revision: Ticket,
 }
 
@@ -455,6 +460,9 @@ impl TxBss {
                     .and_then(|state| state.channel),
                 membership: previous.and_then(|state| state.membership),
                 security: previous.and_then(|state| state.security),
+                edca: previous
+                    .filter(|state| state.selectors == request.selectors)
+                    .and_then(|state| state.edca),
                 revision: request.ticket(),
             }
         } else {
@@ -468,6 +476,9 @@ impl TxBss {
         }
         if let Some(security) = request.security {
             state.security = Some(security);
+        }
+        if let Some(edca) = request.edca {
+            state.edca = Some(edca);
         }
         state.revision = request.ticket();
         Some(state)
@@ -581,6 +592,7 @@ pub fn bss_power<'a>(
         membership: None,
         security: None,
         required_profile: Some(profile),
+        edca: None,
         beacon_change: match command {
             BssCommand::BeaconTiming(timing) => Some(BeaconChange::Enable(timing)),
             BssCommand::Disable => Some(BeaconChange::Disable),
@@ -610,17 +622,29 @@ pub fn edca(
     output: &mut [u8],
 ) -> Result<Request<'_>, Error> {
     selectors.validate()?;
-    if !matches!(target.kind(), Kind::Interface { .. })
-        || !matches!(
+    if !matches!(
+        (
+            target.kind(),
             target.ticket().operation(),
-            Operation::Install | Operation::Update
-        )
-    {
+            target.ticket().advance()
+        ),
+        (
+            Kind::Interface { .. },
+            Operation::Install | Operation::Update,
+            None
+        ) | (Kind::Peer { .. }, Operation::Install, None)
+            | (
+                Kind::Peer { .. },
+                Operation::Update,
+                Some(StationState::Associated)
+            )
+    ) {
         return Err(Error::Target);
     }
+    let queues = queues.normalized().map_err(|_| Error::Geometry)?;
     let encoded = queues.encode(target.bss()).map_err(|error| match error {
         crate::edca::Error::Target => Error::Target,
-        crate::edca::Error::Window => Error::Geometry,
+        crate::edca::Error::Window | crate::edca::Error::Element => Error::Geometry,
     })?;
     let bytes = output.get_mut(..encoded.len()).ok_or(Error::Storage)?;
     bytes.copy_from_slice(&encoded);
@@ -635,6 +659,7 @@ pub fn edca(
         membership: None,
         security: None,
         required_profile: None,
+        edca: Some(queues),
         beacon_change: None,
         enables_rf: false,
         bytes,
@@ -971,6 +996,7 @@ impl<'a> Bss<'a> {
             membership: self.membership,
             security: self.security,
             required_profile: None,
+            edca: None,
             beacon_change: None,
             enables_rf: self.channel.is_some()
                 || !matches!(
@@ -1224,6 +1250,8 @@ pub struct InitialPeer {
     pub channel: ChannelContext,
     /// Original peer capability evidence.
     pub phy: InitialPhy,
+    /// Exact constrained contention parameters for this stage.
+    pub edca: crate::edca::Negotiated,
 }
 
 impl InitialPeer {
@@ -1300,6 +1328,24 @@ impl InitialPeer {
         output: &'a mut [u8],
     ) -> Result<Request<'a>, Error> {
         self.encode_bss(registry, target, true, output)
+    }
+
+    /// Program the complete contention table on the same BSS transaction.
+    /// # Errors
+    /// Stale peer, invalid contention parameters or insufficient output.
+    pub fn contention<'a>(
+        self,
+        registry: &Registry,
+        target: Target,
+        output: &'a mut [u8],
+    ) -> Result<Request<'a>, Error> {
+        let associated = target.ticket().advance() == Some(StationState::Associated);
+        edca(
+            target,
+            self.selectors(registry, target, associated)?,
+            self.edca.queues,
+            output,
+        )
     }
 
     #[inline(never)]
@@ -2073,6 +2119,7 @@ impl<'a> Sta<'a> {
             membership: None,
             security: None,
             required_profile: None,
+            edca: None,
             beacon_change: None,
             enables_rf: operation == Operation::Install
                 || (operation == Operation::Update && self.writer.count != self.quiescent_records),
@@ -2124,11 +2171,17 @@ impl<'a> Plan<'a> {
             .any(|request| request.form == Form::Edca)
             || edca
                 && !matches!(
-                    (target.kind(), ticket.operation()),
+                    (target.kind(), ticket.operation(), ticket.advance()),
                     (
                         Kind::Interface { .. },
-                        Operation::Install | Operation::Update
-                    )
+                        Operation::Install | Operation::Update,
+                        None
+                    ) | (Kind::Peer { .. }, Operation::Install, None)
+                        | (
+                            Kind::Peer { .. },
+                            Operation::Update,
+                            Some(StationState::Associated)
+                        )
                 )
         {
             return Err(Error::Records);
@@ -2168,9 +2221,13 @@ impl<'a> Plan<'a> {
                     )
             }
             (Kind::Peer { .. }, Operation::Install) => {
-                requests.len() <= 2
-                    && last == Form::Station
-                    && requests
+                let core = &requests[..core_end];
+                !core.is_empty()
+                    && core.len() <= 2
+                    && core
+                        .last()
+                        .is_some_and(|request| request.form == Form::Station)
+                    && core
                         .iter()
                         .skip(1)
                         .all(|request| request.form == Form::Station)
@@ -2179,6 +2236,8 @@ impl<'a> Plan<'a> {
                         Form::Station
                             | Form::Bss(Some(BssState::Disconnected | BssState::Connected))
                     )
+                    && (!edca
+                        || (core.len() == 2 && first == Form::Bss(Some(BssState::Disconnected))))
             }
             (Kind::Peer { .. }, Operation::Remove) => requests.len() == 1 && first == Form::Station,
             (_, Operation::Update) => requests.iter().all(|request| {
@@ -2289,11 +2348,14 @@ impl<'a> Plan<'a> {
         let bss = registry
             .tx_bss_ref(self.target.interface())?
             .ok_or(Error::Target)?;
-        let sta = self
-            .requests
-            .last()
-            .filter(|request| request.form == Form::Station)
-            .ok_or(Error::Records)?;
+        let sta = match (next, self.requests) {
+            (StationState::Authenticated, [sta]) => sta,
+            (StationState::Associated, [_, sta, edca]) if edca.form == Form::Edca => sta,
+            _ => return Err(Error::Records),
+        };
+        if sta.form != Form::Station {
+            return Err(Error::Records);
+        }
         if sta.record(7).is_none()
             || sta.peer_program(Some(original)).is_none_or(|program| {
                 program.connection != original.connection
@@ -2309,7 +2371,7 @@ impl<'a> Plan<'a> {
         }
         match (next, self.requests) {
             (StationState::Authenticated, [_]) if sta.bytes.len() == 24 => Ok(()),
-            (StationState::Associated, [update, _])
+            (StationState::Associated, [update, _, _])
                 if update.form == Form::Bss(Some(BssState::Connected))
                     && update.role == Some(Connection::InfrastructureStation)
                     && update.references[..2]

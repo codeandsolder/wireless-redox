@@ -224,7 +224,12 @@ where
             dtim: dtim.unwrap_or(0),
             channel,
             phy,
+            edca: wireless_mt7925::edca::Negotiated::defaults(false, Self::dsss_only(phy)),
         })
+    }
+
+    fn dsss_only(phy: InitialPhy) -> bool {
+        phy.peer().band == wireless_ieee80211::channel::Band::Ghz2 && phy.rates() & 0x0ff0 == 0
     }
 
     #[inline(never)]
@@ -301,7 +306,14 @@ where
                 let phy = offer
                     .response(response.ies)
                     .map_err(|_| dispatch::Error::PROTOCOL)?;
-                Self::peer_records(&view, permit.channel(), phy)
+                let mut config = Self::peer_records(&view, permit.channel(), phy)?;
+                config.edca = wireless_mt7925::edca::Negotiated::from_ies(
+                    response.ies,
+                    phy.qos(),
+                    Self::dsss_only(phy),
+                )
+                .map_err(|_| dispatch::Error::PROTOCOL)?;
+                Ok(config)
             })
             .map_err(|error| dispatch::Error::platform(error.to_errno()))?
     }
@@ -996,7 +1008,7 @@ where
     ) -> DResult<Effect> {
         self.port
             .with_live(|mut live| {
-                let (config, proofs, permit) =
+                let (mut config, proofs, permit) =
                     self.core.live(self.wiphy, |frontend, registry| {
                         let device = (self.project)(frontend)?;
                         let now = crate::mt7925::monotonic_ms();
@@ -1015,6 +1027,13 @@ where
                         Ok::<_, dispatch::Error>((config, proofs, permit))
                     })??;
                 let preflight = (|| {
+                    proofs.constrain_edca(&mut config.initial.edca);
+                    config.initial.edca.queues = config
+                        .initial
+                        .edca
+                        .queues
+                        .normalized()
+                        .map_err(|_| dispatch::Error::PERMISSION)?;
                     let basic = wireless_mt7925::legacy::management_slot(
                         config.initial.phy.peer().band,
                         config.initial.phy.peer().basic_rates,
@@ -1111,6 +1130,7 @@ where
                                     descriptor,
                                     proofs,
                                     phy: config.initial.phy,
+                                    edca: config.initial.edca,
                                 });
                             device.complete_connection(
                                 self.interface,
@@ -1358,7 +1378,7 @@ where
                             .permit,
                     )
                 })??;
-                let config = self.core.live(self.wiphy, |frontend, _| {
+                let mut config = self.core.live(self.wiphy, |frontend, _| {
                     (self.project)(frontend)?.association_configuration(
                         self.interface,
                         routed,
@@ -1387,6 +1407,12 @@ where
                         .map_err(|_| dispatch::Error::PERMISSION)?;
                     Ok::<_, dispatch::Error>(proofs)
                 })??;
+                proofs.constrain_edca(&mut config.edca);
+                config.edca.queues = config
+                    .edca
+                    .queues
+                    .normalized()
+                    .map_err(|_| dispatch::Error::PERMISSION)?;
                 Self::validate_management_waveforms(
                     &live,
                     source.interface(),
@@ -1396,9 +1422,9 @@ where
                     permit,
                 )?;
                 if !installed {
-                    let mut buffers = KBox::new([[0u8; 256]; 2], GFP_KERNEL)
+                    let mut buffers = KBox::new([[0u8; 256]; 3], GFP_KERNEL)
                         .map_err(|_| dispatch::Error::NO_MEMORY)?;
-                    let [bss, sta] = &mut *buffers;
+                    let [bss, sta, edca] = &mut *buffers;
                     live.advance_peer(
                         source.link().station,
                         StationState::Associated,
@@ -1407,12 +1433,25 @@ where
                             Self::encode_associated_bss(&config, registry, target, bss, requests)?;
                             Self::encode_associated_station(
                                 &config, registry, target, aid, sta, requests,
-                            )
+                            )?;
+                            Self::encode_contention(&config, registry, target, edca, requests)
                         },
                     )
                     .map_err(advance_error)?;
                 }
                 let joined = (|| {
+                    live.stations.encode(|native| {
+                        if native
+                            .tx_bss_ref(source.interface())
+                            .ok()
+                            .flatten()
+                            .and_then(|bss| bss.edca)
+                            != Some(config.edca.queues)
+                        {
+                            return Err(dispatch::Error::STALE);
+                        }
+                        Ok(())
+                    })?;
                     let descriptor =
                         Self::management_descriptor(&live, source.interface(), config.phy)?;
                     self.core
@@ -1441,6 +1480,7 @@ where
                                 return Err(dispatch::Error::STALE);
                             }
                             prepared.phy = config.phy;
+                            prepared.edca = config.edca;
                             prepared.descriptor = descriptor;
                             Ok(())
                         })
@@ -1481,6 +1521,19 @@ where
                 config.associated_station(registry, target, aid, bytes)?,
                 GFP_KERNEL,
             )
+            .map_err(|_| wireless_mt7925::control::Error::Storage)
+    }
+
+    #[inline(never)]
+    fn encode_contention<'a>(
+        config: &wireless_mt7925::control::InitialPeer,
+        registry: &wireless_mt7925::station::Registry,
+        target: wireless_mt7925::station::Target,
+        bytes: &'a mut [u8],
+        requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
+    ) -> core::result::Result<(), wireless_mt7925::control::Error> {
+        requests
+            .push(config.contention(registry, target, bytes)?, GFP_KERNEL)
             .map_err(|_| wireless_mt7925::control::Error::Storage)
     }
 

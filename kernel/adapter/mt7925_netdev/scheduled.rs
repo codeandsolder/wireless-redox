@@ -347,6 +347,17 @@ impl Proofs {
             .any(|entry| entry.grant.ticket == ticket)
     }
 
+    /// One firmware contention table serves all native fallback
+    /// waveforms. Apply their complete intersection, after validating
+    /// the original proof set under Core.
+    pub(crate) fn constrain_edca(&self, edca: &mut wireless_mt7925::edca::Negotiated) {
+        for entry in self.waveforms.iter() {
+            if let Some(wmm) = entry.grant.admission.wmm {
+                edca.constrain(wmm);
+            }
+        }
+    }
+
     /// Check against the original shared owner at the doorbell, rather than
     /// merely trusting the retained grant snapshots. Expiry-only renewal of
     /// an independently retained fallback also requires a fresh proof set.
