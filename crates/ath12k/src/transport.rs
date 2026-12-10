@@ -1109,6 +1109,19 @@ impl Transport {
         }
     }
 
+    /// Identity of the acknowledged radio for unsolicited observations.
+    /// Control reservations do not erase the radio identity. This is not
+    /// runtime command or datapath admission.
+    pub(crate) const fn observation_radio(&self) -> Option<Radio> {
+        if matches!(self.lane, Lane::Faulted) {
+            return None;
+        }
+        match &self.radio_ready {
+            Some(ready) => Some(ready.radio()),
+            None => None,
+        }
+    }
+
     /// Full PHY inventory from the same discovery that produced the
     /// acknowledged INIT plan. Never expose a pre-ready or faulted boot.
     #[must_use = "derive the frontend from the acknowledged original boot"]

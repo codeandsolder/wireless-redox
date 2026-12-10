@@ -1630,7 +1630,9 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     | Event::Scan { poll_tx_pipe, .. }
                     | Event::Vdev { poll_tx_pipe, .. }
                     | Event::Regulatory { poll_tx_pipe, .. } => Some(poll_tx_pipe),
-                    Event::Peer { poll_tx_pipe, .. } => poll_tx_pipe,
+                    Event::Peer { poll_tx_pipe, .. } | Event::MloOffset { poll_tx_pipe, .. } => {
+                        poll_tx_pipe
+                    }
                     _ => None,
                 };
                 if let Some(retired) = management {

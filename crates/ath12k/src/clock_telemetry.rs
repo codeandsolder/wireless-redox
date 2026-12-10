@@ -5,7 +5,7 @@
 //! signedness, direction, correction and measurement uncertainty must be
 //! established for the running firmware before any sample is admitted.
 
-use crate::{htc, htc_ingress, monitor_telemetry, transport, wbm};
+use crate::{monitor_telemetry, transport, wbm};
 use core::num::NonZeroU16;
 use wireless_mac80211::{
     clock_correlation::{
@@ -24,8 +24,6 @@ pub enum Error {
     Length,
     /// The payload is not an MLO timing indication.
     Message,
-    /// A validated ingress extent is absent from the returned packet.
-    Extent,
     /// Packet timestamp evidence does not match the qualified source or ticks.
     Packet,
     /// Firmware boot, radio selector or frequency does not match.
@@ -138,52 +136,34 @@ impl MloOffset {
     }
 }
 
-/// Original timing indication qualified only by the actual transport ingress.
-/// The firmware selector is not a trusted radio identity.
+/// Independently established origin of the original HTT indication.
+/// An early report is boot-bound but has no acknowledged physical radio.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Origin {
+    /// Device boot before its physical radio has been acknowledged.
+    Boot(transport::BootIdentity),
+    /// Original acknowledged radio; not reconstructed from a wire selector.
+    Radio(transport::Radio),
+}
+
+/// Original timing indication, without an inferred clock mapping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReceivedOffset {
-    ingress: transport::Radio,
+    origin: Origin,
     report: MloOffset,
 }
 
 impl ReceivedOffset {
-    /// Associate a decoded capture with its independently known ingress.
-    #[must_use = "retain the original report with its transport radio"]
-    pub const fn new(ingress: transport::Radio, report: MloOffset) -> Self {
-        Self { ingress, report }
-    }
-
-    /// Extract timing evidence from either of the original HTT receive paths.
-    /// Call with the validated event and its exact returned CPU packet owner.
-    /// Neither WMI payloads nor non-timing HTT events are timing reports.
-    ///
-    /// # Errors
-    /// Invalid returned extent or malformed recognized HTT timing report.
-    pub fn from_ingress(
-        ingress: transport::Radio,
-        event: htc_ingress::Event,
-        packet: &[u8],
-    ) -> Result<Option<Self>, Error> {
-        let (htc_ingress::Event::Service {
-            service: htc::Service::HTT,
-            payload: extent,
-            ..
-        }
-        | htc_ingress::Event::RawHtt(extent)) = event
-        else {
-            return Ok(None);
-        };
-        let bytes = extent.bytes(packet).ok_or(Error::Extent)?;
-        if bytes.first() != Some(&MLO_OFFSET_ID) {
-            return Ok(None);
-        }
-        Ok(Some(Self::new(ingress, MloOffset::parse(bytes)?)))
+    /// Associate a decoded capture with its independently known origin.
+    #[must_use = "retain the original report with its transport origin"]
+    pub const fn new(origin: Origin, report: MloOffset) -> Self {
+        Self { origin, report }
     }
 
     /// Host-owned original transport identity, not decoded from the report.
-    #[must_use = "retain the original transport radio"]
-    pub const fn ingress(self) -> transport::Radio {
-        self.ingress
+    #[must_use = "retain the original transport origin"]
+    pub const fn origin(self) -> Origin {
+        self.origin
     }
 
     /// Exact firmware report, including unqualified fields.
@@ -284,7 +264,13 @@ impl Binding {
         received: ReceivedOffset,
         interpretation: Interpretation,
     ) -> Result<Observation, Error> {
-        let ReceivedOffset { ingress, report } = received;
+        let ReceivedOffset {
+            origin: Origin::Radio(ingress),
+            report,
+        } = received
+        else {
+            return Err(Error::Identity);
+        };
         let selector = report.selector();
         if self.ingress != ingress
             || u32::from(selector.pdev) != ingress.firmware_pdev

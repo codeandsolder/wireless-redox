@@ -3,8 +3,8 @@
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ath12k::{
     clock_telemetry::{
-        Binding, Error, Interpretation, MloOffset, OffsetEncoding, OffsetSense, PacketBinding,
-        PacketEvidence, PacketField, ReceivedOffset, Selector,
+        Binding, Error, Interpretation, MloOffset, OffsetEncoding, OffsetSense, Origin,
+        PacketBinding, PacketEvidence, PacketField, ReceivedOffset, Selector,
     },
     htt,
     monitor_telemetry::{Common, Report, Start, Timing, USERS, User},
@@ -146,7 +146,10 @@ fn malformed_messages_and_unqualified_identity() -> TestResult {
         bytes[index] ^= bit;
         let report = checked(MloOffset::parse(&bytes))?;
         assert_eq!(
-            b.observe(ReceivedOffset::new(ingress(), report), interpretation()),
+            b.observe(
+                ReceivedOffset::new(Origin::Radio(ingress()), report),
+                interpretation()
+            ),
             Err(Error::Identity)
         );
     }
@@ -157,7 +160,10 @@ fn malformed_messages_and_unqualified_identity() -> TestResult {
     let report = checked(MloOffset::parse(&zero_frequency))?;
     assert_eq!(report.mac_frequency_mhz(), 0);
     assert_eq!(
-        b.observe(ReceivedOffset::new(ingress(), report), interpretation()),
+        b.observe(
+            ReceivedOffset::new(Origin::Radio(ingress()), report),
+            interpretation()
+        ),
         Err(Error::Identity)
     );
     let stale = Ingress {
@@ -169,7 +175,7 @@ fn malformed_messages_and_unqualified_identity() -> TestResult {
     };
     assert_eq!(
         b.observe(
-            ReceivedOffset::new(stale, checked(MloOffset::parse(&REPORT))?),
+            ReceivedOffset::new(Origin::Radio(stale), checked(MloOffset::parse(&REPORT))?),
             interpretation()
         ),
         Err(Error::Identity)
@@ -180,8 +186,10 @@ fn malformed_messages_and_unqualified_identity() -> TestResult {
 #[test]
 fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
     let report = checked(MloOffset::parse(&REPORT))?;
-    let observation =
-        checked(binding()?.observe(ReceivedOffset::new(ingress(), report), interpretation()))?;
+    let observation = checked(binding()?.observe(
+        ReceivedOffset::new(Origin::Radio(ingress()), report),
+        interpretation(),
+    ))?;
     assert_eq!(observation.report, report);
     assert_eq!(observation.ingress, ingress());
     assert_eq!(observation.pair.source(), domains().0);
@@ -197,14 +205,20 @@ fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
         sense: OffsetSense::GlobalMinusLocal,
         ..interpretation()
     };
-    let observation = checked(binding()?.observe(ReceivedOffset::new(ingress(), report), inverse))?;
+    let observation = checked(binding()?.observe(
+        ReceivedOffset::new(Origin::Radio(ingress()), report),
+        inverse,
+    ))?;
     assert_eq!(observation.sample.target.anchor().ticks, 8);
     let unsigned = Interpretation {
         encoding: OffsetEncoding::Unsigned,
         ..interpretation()
     };
     assert_eq!(
-        binding()?.observe(ReceivedOffset::new(ingress(), report), unsigned),
+        binding()?.observe(
+            ReceivedOffset::new(Origin::Radio(ingress()), report),
+            unsigned
+        ),
         Err(Error::Offset)
     );
 
@@ -212,11 +226,14 @@ fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
     positive[12..20].copy_from_slice(&[0, 0, 0, 0, 7, 0, 0, 0]);
     let positive = checked(MloOffset::parse(&positive))?;
     assert_eq!(
-        checked(binding()?.observe(ReceivedOffset::new(ingress(), positive), unsigned))?
-            .sample
-            .target
-            .anchor()
-            .ticks,
+        checked(binding()?.observe(
+            ReceivedOffset::new(Origin::Radio(ingress()), positive),
+            unsigned
+        ))?
+        .sample
+        .target
+        .anchor()
+        .ticks,
         10
     );
 
@@ -226,7 +243,7 @@ fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
     for encoding in [OffsetEncoding::Unsigned, OffsetEncoding::TwosComplement] {
         assert_eq!(
             binding()?.observe(
-                ReceivedOffset::new(ingress(), half),
+                ReceivedOffset::new(Origin::Radio(ingress()), half),
                 Interpretation {
                     encoding,
                     ..interpretation()
@@ -362,7 +379,10 @@ fn monitor_fields_preserve_presence_identity_and_exact_full_width() -> TestResul
         }),
         ..Common::default()
     };
-    let users = [User::default(); USERS];
+    let users: Box<[User; USERS]> = vec![User::default(); USERS]
+        .into_boxed_slice()
+        .try_into()
+        .map_err(|_| "monitor user arena length")?;
     let report = Report {
         ppdu: 0xfeed_1234,
         common: &common,

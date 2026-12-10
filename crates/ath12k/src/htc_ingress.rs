@@ -9,6 +9,7 @@
 use crate::{
     ce_owner::{self, CpuReceived, Dispatch, Identity},
     ce_profile,
+    clock_telemetry::{self, MloOffset, Origin, ReceivedOffset},
     firmware_boot::{self, Boot},
     htc::{self, Endpoint, Service},
     mgmt_tx, peer, qmi_session,
@@ -172,6 +173,14 @@ pub enum Event {
         /// Transmit pipe to poll when the notification used HTC.
         poll_tx_pipe: Option<u8>,
     },
+    /// Original HTT MLO timing report, decoded after transport admission.
+    /// A malformed report is local to telemetry; HTC credits are already applied.
+    MloOffset {
+        /// Exact raw report and original independently established origin.
+        report: Result<ReceivedOffset, clock_telemetry::Error>,
+        /// Transmit pipe to poll when the notification used HTC.
+        poll_tx_pipe: Option<u8>,
+    },
     /// Raw HTT payload extent within the returned packet.
     RawHtt(Extent),
     /// Frame consumed without further protocol dispatch.
@@ -179,7 +188,7 @@ pub enum Event {
 }
 
 impl Event {
-    const fn from_inbound(event: Inbound<'_>) -> Self {
+    fn from_inbound(event: Inbound<'_>, origin: Origin) -> Self {
         match event {
             Inbound::Credits => Self::Credits,
             Inbound::Connected { endpoint, service } => Self::Connected { endpoint, service },
@@ -188,15 +197,7 @@ impl Event {
                 service,
                 payload,
                 poll_tx_pipe,
-            } => Self::Service {
-                endpoint,
-                service,
-                payload: Extent {
-                    start: 8,
-                    len: payload.len(),
-                },
-                poll_tx_pipe,
-            },
+            } => Self::from_service(endpoint, service, payload, poll_tx_pipe, origin),
             Inbound::Regulatory {
                 notice,
                 payload,
@@ -271,13 +272,48 @@ impl Event {
                 receipt,
                 poll_tx_pipe,
             },
-            Inbound::RawHtt(payload) => Self::RawHtt(Extent {
-                start: 0,
-                len: payload.len(),
-            }),
+            Inbound::RawHtt(payload) => {
+                Self::timing(payload, origin, None).unwrap_or(Self::RawHtt(Extent {
+                    start: 0,
+                    len: payload.len(),
+                }))
+            }
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
         }
+    }
+
+    fn from_service(
+        endpoint: Endpoint,
+        service: Service,
+        payload: &[u8],
+        poll_tx_pipe: u8,
+        origin: Origin,
+    ) -> Self {
+        if service == Service::HTT
+            && let Some(event) = Self::timing(payload, origin, Some(poll_tx_pipe))
+        {
+            return event;
+        }
+        Self::Service {
+            endpoint,
+            service,
+            payload: Extent {
+                start: 8,
+                len: payload.len(),
+            },
+            poll_tx_pipe,
+        }
+    }
+
+    fn timing(payload: &[u8], origin: Origin, poll_tx_pipe: Option<u8>) -> Option<Self> {
+        if payload.first() != Some(&clock_telemetry::MLO_OFFSET_ID) {
+            return None;
+        }
+        Some(Self::MloOffset {
+            report: MloOffset::parse(payload).map(|report| ReceivedOffset::new(origin, report)),
+            poll_tx_pipe,
+        })
     }
 
     const fn from_control(control: htc::Control<'_>) -> Self {
@@ -354,8 +390,15 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
             };
         }
         if let Some(transport) = self.transport.get_mut() {
-            let Dispatch { owner, result } =
-                packet.dispatch(transport, bytes, Event::from_inbound, peers);
+            let origin = transport
+                .observation_radio()
+                .map_or(Origin::Boot(self.boot), Origin::Radio);
+            let Dispatch { owner, result } = packet.dispatch(
+                transport,
+                bytes,
+                |event| Event::from_inbound(event, origin),
+                peers,
+            );
             if transport.control_phase() == ControlPhase::Faulted {
                 self.closed = true;
             }
@@ -576,63 +619,83 @@ fn control_pipe(pipe: u8) -> bool {
 #[cfg(test)]
 mod clock_tests {
     use super::*;
-    use crate::clock_telemetry::{self, ReceivedOffset};
     use core::num::NonZeroU64;
 
     #[test]
-    fn original_htt_extents_retain_clock_reports_and_ignore_other_services()
+    fn original_htt_paths_retain_clock_reports_and_ignore_other_services()
     -> Result<(), clock_telemetry::Error> {
+        let boot = BootIdentity {
+            device: NonZeroU64::MIN,
+            generation: NonZeroU64::MIN,
+        };
         let ingress = transport::Radio {
-            boot: BootIdentity {
-                device: NonZeroU64::MIN,
-                generation: NonZeroU64::MIN,
-            },
+            boot,
             firmware_pdev: 2,
         };
-        // The on-wire selector is deliberately different from actual ingress.
-        // Capture preserves the raw evidence; qualification rejects the mismatch.
-        let mut bytes = [0xab; 48];
-        bytes[8..40].fill(0);
-        bytes[8] = 0x28;
-        bytes[9] = 1;
+        let origin = Origin::Radio(ingress);
+        // Deliberately different wire selector: never infer a radio from it.
+        let mut bytes = [0; 32];
+        bytes[0] = 0x28;
+        bytes[1] = 1;
         let endpoint = Endpoint::new(1).ok_or(clock_telemetry::Error::Identity)?;
-        let service = |service| {
-            Event::from_inbound(Inbound::Service {
-                endpoint,
-                service,
-                payload: &bytes[8..40],
-                poll_tx_pipe: 4,
-            })
+        let service = |service, payload, origin| {
+            Event::from_inbound(
+                Inbound::Service {
+                    endpoint,
+                    service,
+                    payload,
+                    poll_tx_pipe: 4,
+                },
+                origin,
+            )
         };
-        let event = service(Service::HTT);
-        let received = ReceivedOffset::from_ingress(ingress, event, &bytes)?
-            .ok_or(clock_telemetry::Error::Message)?;
-        assert_eq!(received.ingress(), ingress);
-        assert_eq!(received.report().selector().pdev, 1);
+        let expected = ReceivedOffset::new(origin, MloOffset::parse(&bytes)?);
         assert_eq!(
-            ReceivedOffset::from_ingress(ingress, service(Service::WMI), &bytes)?,
-            None
+            service(Service::HTT, &bytes, origin),
+            Event::MloOffset {
+                report: Ok(expected),
+                poll_tx_pipe: Some(4)
+            }
+        );
+        assert_eq!(expected.report().selector().pdev, 1);
+        assert!(matches!(
+            service(Service::WMI, &bytes, origin),
+            Event::Service { .. }
+        ));
+        assert_eq!(
+            Event::from_inbound(Inbound::RawHtt(&bytes), origin),
+            Event::MloOffset {
+                report: Ok(expected),
+                poll_tx_pipe: None
+            }
         );
         assert_eq!(
-            ReceivedOffset::from_ingress(ingress, event, &bytes[..39]),
-            Err(clock_telemetry::Error::Extent)
+            service(Service::HTT, &bytes[..31], origin),
+            Event::MloOffset {
+                report: Err(clock_telemetry::Error::Length),
+                poll_tx_pipe: Some(4)
+            }
         );
-        let raw = Event::from_inbound(Inbound::RawHtt(&bytes[8..40]));
         assert_eq!(
-            ReceivedOffset::from_ingress(ingress, raw, &bytes[8..])?,
-            Some(received)
+            Event::from_inbound(Inbound::RawHtt(&bytes[..31]), origin),
+            Event::MloOffset {
+                report: Err(clock_telemetry::Error::Length),
+                poll_tx_pipe: None
+            }
         );
-        let malformed = Event::from_inbound(Inbound::RawHtt(&bytes[8..39]));
+        let early = Origin::Boot(boot);
         assert_eq!(
-            ReceivedOffset::from_ingress(ingress, malformed, &bytes[8..]),
-            Err(clock_telemetry::Error::Length)
+            Event::from_inbound(Inbound::RawHtt(&bytes), early),
+            Event::MloOffset {
+                report: Ok(ReceivedOffset::new(early, expected.report())),
+                poll_tx_pipe: None,
+            }
         );
-        let mut other = bytes;
-        other[8] = 0xff;
-        assert_eq!(
-            ReceivedOffset::from_ingress(ingress, raw, &other[8..])?,
-            None
-        );
+        bytes[0] = 0xff;
+        assert!(matches!(
+            Event::from_inbound(Inbound::RawHtt(&bytes), origin),
+            Event::RawHtt(_)
+        ));
         Ok(())
     }
 }
