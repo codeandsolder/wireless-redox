@@ -4,7 +4,8 @@ use std::fmt::Debug;
 use wireless_ath12k::{
     ce_hw::{self, Chip},
     firmware_boot::{
-        Boot, Calibration, Error, Grants, HostSettings, M3Loader, MemoryMode, Phase, Policy,
+        Boot, Calibration, CalibrationState, Error, Grants, HostSettings, M3Loader, MemoryMode,
+        Phase, Policy,
     },
     firmware_memory::{Bus, FixedLayout, Reservation, Reservations, Span},
     platform_lifecycle::{Inventory, MAX_DEVICES},
@@ -154,15 +155,59 @@ fn target(boot: &mut Boot<&[u8]>, payload: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+// A complete valid raw file with distinct metadata/content. The fixture
+// checksum is calculated independently of the parser.
+const fn raw<const N: usize>(mask: u8, revision: u8) -> [u8; N] {
+    let mut bytes = [0; N];
+    let length = N.to_le_bytes();
+    bytes[8] = length[0];
+    bytes[9] = length[1];
+    bytes[10] = length[2];
+    bytes[11] = length[3];
+    bytes[0x11] = revision;
+    bytes[0x159] = 1;
+    bytes[0x192] = mask;
+    let mut checksum = u16::MAX;
+    let mut i = 0;
+    while i < N {
+        checksum ^= u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+        i += 2;
+    }
+    let checksum = checksum.to_le_bytes();
+    bytes[12] = checksum[0];
+    bytes[13] = checksum[1];
+    bytes
+}
+static IPQ_BOARD: [u8; 0xf800] = raw(1, 0x26);
+static IPQ_CAL: [u8; 0xf800] = raw(1, 0x10);
+static BAD_CAL: [u8; 0xf800] = {
+    let mut bytes = raw(1, 0x10);
+    bytes[0x4000] ^= 1;
+    bytes
+};
+static QCN_BOARD: [u8; 0x18800] = raw(2, 0x13);
+
+fn finish_file(boot: &mut Boot<&[u8]>, payload: &[u8]) -> Result<(), String> {
+    let mut out = vec![0; MAX_DATAGRAM_BYTES];
+    while boot.file_active() {
+        let (ticket, _) = check(boot.prepare_file(&mut out))?;
+        accept(boot, ticket, payload)?;
+    }
+    Ok(())
+}
+
 fn file(boot: &mut Boot<&'static [u8]>, kind: BoardKind) -> Result<(), String> {
+    let bytes: &[u8] = match (kind, boot.policy().chip) {
+        (BoardKind::Binary, Chip::Ipq5332) => &IPQ_BOARD,
+        (BoardKind::Binary, Chip::Qcn6432) => &QCN_BOARD,
+        _ => &[1, 2, 3],
+    };
     check(boot.start_file(File::Board {
         board_id: 0xff,
         kind,
-        bytes: &[1, 2, 3],
+        bytes,
     }))?;
-    let mut out = [0; MAX_DATAGRAM_BYTES];
-    let (ticket, _) = check(boot.prepare_file(&mut out))?;
-    accept(boot, ticket, GOOD)
+    finish_file(boot, GOOD)
 }
 
 #[test]
@@ -221,8 +266,31 @@ fn dynamic_split_retry_and_early_indications_preserve_order() -> Result<(), Stri
         Err(Error::WrongFile)
     );
     file(&mut boot, BoardKind::Regdb)?;
-    file(&mut boot, BoardKind::Elf)?;
+    assert_eq!(
+        boot.start_file(File::Board {
+            board_id: 0xff,
+            kind: BoardKind::Elf,
+            bytes: b"\x7fELF",
+        }),
+        Err(Error::UnsupportedBoardFormat)
+    );
+    assert_eq!(
+        boot.start_file(File::Board {
+            board_id: 0xff,
+            kind: BoardKind::Binary,
+            bytes: &[1],
+        }),
+        Err(Error::BoardData(
+            wireless_ath12k::board_data::Error::Truncated
+        ))
+    );
+    assert!(check(boot.board_provenance())?.is_none());
+    file(&mut boot, BoardKind::Binary)?;
     check(boot.skip_calibration())?;
+    let provenance = check(boot.board_provenance())?.ok_or("missing board")?;
+    assert_eq!(provenance.calibration, CalibrationState::Missing);
+    assert_eq!(provenance.profile.board().bytes(), &IPQ_BOARD);
+    assert!(provenance.profile.calibration().is_none());
     let (ticket, _) = check(boot.prepare_image(Image::RemoteprocM3, &mut out))?;
     accept(&mut boot, ticket, GOOD)?;
     assert_eq!(boot.phase(), Phase::Auxiliary);
@@ -318,11 +386,21 @@ fn fixed_layout_eeprom_selection_and_optional_calibration_rejection() -> Result<
         }),
         Err(Error::WrongFile)
     );
+    assert_eq!(boot.skip_calibration(), Err(Error::WrongFile));
     check(boot.start_file(File::Eeprom { board_id: 0xff }))?;
     let mut out = [0; 128];
     let (ticket, _) = check(boot.prepare_file(&mut out))?;
     accept(&mut boot, ticket, DENIED)?;
     assert_eq!(boot.phase(), Phase::M3);
+    let provenance = check(boot.board_provenance())?.ok_or("missing board")?;
+    assert_eq!(
+        provenance.calibration,
+        CalibrationState::EepromRejected(FirmwareResult {
+            result: 1,
+            error: 23
+        })
+    );
+    assert!(provenance.profile.calibration().is_none());
     assert_eq!(
         boot.calibration_rejection(),
         Some(FirmwareResult {
@@ -346,9 +424,9 @@ fn required_calibration_and_uncertain_publication_are_terminal() -> Result<(), S
     check(boot.start_file(File::Board {
         board_id: 0xff,
         kind: BoardKind::Calibration,
-        bytes: &[1],
+        bytes: &IPQ_CAL,
     }))?;
-    let mut out = [0; 128];
+    let mut out = vec![0; MAX_DATAGRAM_BYTES];
     let (ticket, _) = check(boot.prepare_file(&mut out))?;
     check(boot.publish(ticket))?;
     check(boot.fault(ticket))?;
@@ -716,5 +794,124 @@ fn ingress_retains_ready_until_hif_and_drives_required_connections() -> Result<(
         ingress.next_control().err(),
         Some(htc_ingress::Error::Closed)
     );
+    Ok(())
+}
+
+#[test]
+fn original_calibration_pair_is_validated_and_retained_until_boot_end() -> Result<(), String> {
+    let mut boot = fixed_target(POLICY, GOOD)?;
+    let before = check(boot.board_provenance())?.ok_or("missing board")?;
+    assert_eq!(before.origin, ORIGIN);
+    assert_eq!(before.target.board, 0xff);
+    assert_eq!(before.calibration, CalibrationState::Pending);
+    assert!(core::ptr::eq(
+        before.profile.board().bytes(),
+        IPQ_BOARD.as_slice()
+    ));
+    assert_eq!(
+        boot.start_file(File::Board {
+            board_id: 0xff,
+            kind: BoardKind::Calibration,
+            bytes: &QCN_BOARD,
+        }),
+        Err(Error::BoardData(
+            wireless_ath12k::board_data::Error::BandMismatch
+        ))
+    );
+    assert!(!boot.file_active());
+    assert_eq!(boot.phase(), Phase::Calibration);
+    assert_eq!(
+        boot.start_file(File::Board {
+            board_id: 0xff,
+            kind: BoardKind::Calibration,
+            bytes: &BAD_CAL,
+        }),
+        Err(Error::BoardData(
+            wireless_ath12k::board_data::Error::Checksum
+        ))
+    );
+    assert!(!boot.file_active());
+    check(boot.start_file(File::Board {
+        board_id: 0xff,
+        kind: BoardKind::Calibration,
+        bytes: &IPQ_CAL,
+    }))?;
+    let mut out = vec![0; MAX_DATAGRAM_BYTES];
+    let (ticket, _) = check(boot.prepare_file(&mut out))?;
+    check(boot.publish(ticket))?;
+    let stale = Identity {
+        incarnation: ORIGIN.incarnation.saturating_add(1),
+        ..ORIGIN
+    };
+    assert!(boot.response(stale, reply(ticket, GOOD)).is_err());
+    assert_eq!(
+        check(boot.board_provenance())?
+            .ok_or("missing board")?
+            .calibration,
+        CalibrationState::Pending
+    );
+    check(boot.response(ORIGIN, reply(ticket, GOOD)))?;
+    assert_eq!(
+        check(boot.board_provenance())?
+            .ok_or("missing board")?
+            .calibration,
+        CalibrationState::Pending
+    );
+    finish_file(&mut boot, GOOD)?;
+    let after = check(boot.board_provenance())?.ok_or("missing board")?;
+    assert_eq!(after.calibration, CalibrationState::HostAcknowledged);
+    assert!(core::ptr::eq(
+        after.profile.board().bytes(),
+        IPQ_BOARD.as_slice()
+    ));
+    assert!(core::ptr::eq(
+        after
+            .profile
+            .calibration()
+            .ok_or("missing calibration")?
+            .bytes(),
+        IPQ_CAL.as_slice()
+    ));
+    let (ticket, _) = check(boot.prepare_image(Image::RemoteprocM3, &mut out))?;
+    accept(&mut boot, ticket, GOOD)?;
+    let later = check(boot.board_provenance())?.ok_or("missing board")?;
+    assert_eq!(later.calibration, CalibrationState::HostAcknowledged);
+    assert_eq!(
+        later
+            .profile
+            .calibration()
+            .ok_or("missing calibration")?
+            .bytes(),
+        &IPQ_CAL
+    );
+    Ok(())
+}
+
+#[test]
+fn rejected_host_bytes_are_retained_without_claiming_application() -> Result<(), String> {
+    let mut boot = fixed_target(POLICY, GOOD)?;
+    check(boot.start_file(File::Board {
+        board_id: 0xff,
+        kind: BoardKind::Calibration,
+        bytes: &IPQ_CAL,
+    }))?;
+    finish_file(&mut boot, DENIED)?;
+    let provenance = check(boot.board_provenance())?.ok_or("missing board")?;
+    assert_eq!(
+        provenance.calibration,
+        CalibrationState::HostRejected(FirmwareResult {
+            result: 1,
+            error: 23
+        })
+    );
+    assert_eq!(
+        provenance
+            .profile
+            .calibration()
+            .ok_or("missing rejected source")?
+            .bytes(),
+        &IPQ_CAL
+    );
+    assert_eq!(boot.phase(), Phase::M3);
     Ok(())
 }

@@ -195,6 +195,12 @@ impl<B: AsRef<[u8]>> Transfer<B> {
         })
     }
 
+    /// Return the original allocation to the boot owner after it has
+    /// classified the terminal correlated response.
+    pub(crate) fn into_file(self) -> File<B> {
+        self.file
+    }
+
     /// Current lifecycle state of the transfer.
     #[must_use = "observe transfer state before issuing further requests"]
     pub const fn status(&self) -> Status {
