@@ -87,16 +87,12 @@ where
         {
             return Err(dispatch::Error::STALE);
         }
-        let ap = wireless_cfg80211::regulatory::network::NetworkAdvertisement::parse(
+        let (channel, evidence) = Self::qualify_network(
+            self.profile.hardware(),
             advertisement,
             route.link.channel,
-        )
-        .map_err(|_| dispatch::Error::PROTOCOL)?;
-        let (channel, used) =
-            Self::select_channel(self.profile.hardware(), ap.channel(), advertisement.ies)?;
-        let evidence = ap
-            .evidence(used, now)
-            .map_err(|_| dispatch::Error::PROTOCOL)?;
+            now,
+        )?;
         let initial =
             Self::peer_configuration(self.profile.hardware(), &view, channel, advertisement.ies)?;
         Ok((
@@ -111,6 +107,30 @@ where
             },
             evidence,
         ))
+    }
+
+    // Keep the parsed advertisement and its power-envelope temporaries
+    // out of the peer-record/observed-BSS frame on the kernel stack.
+    #[inline(never)]
+    fn qualify_network(
+        hardware: wireless_mt7925::profile::Profile,
+        advertisement: &bss::Advertisement<'_>,
+        primary: wireless_ieee80211::channel::Channel,
+        now: u64,
+    ) -> DResult<(
+        ChannelContext,
+        wireless_cfg80211::regulatory::NetworkEvidence,
+    )> {
+        let ap = wireless_cfg80211::regulatory::network::NetworkAdvertisement::parse(
+            advertisement,
+            primary,
+        )
+        .map_err(|_| dispatch::Error::PROTOCOL)?;
+        let (channel, used) = Self::select_channel(hardware, ap.channel(), advertisement.ies)?;
+        let evidence = ap
+            .evidence(used, now)
+            .map_err(|_| dispatch::Error::PROTOCOL)?;
+        Ok((channel, evidence))
     }
 
     /// Select a real mutually supported primary-containing context.
