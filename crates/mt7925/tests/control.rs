@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/mcu_rx.rs"]
+mod mcu_rx;
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ieee80211::{
     channel::{Band, Channel},
@@ -11,10 +13,10 @@ use wireless_mt7925::{
         Distribution, Error, PeerPhy, Plan, Selectors, Sta, StationState,
     },
     pci::RingKind,
-    session::{Epoch, Event, Session},
+    session::{Epoch, Session},
     station::{Operation, Outcome, Phase, Registry},
     status::Station,
-    transport::{Link, Publication, Received, SessionTransport},
+    transport::{Link, Observation, Publication, Received, SessionTransport},
 };
 const EPOCH: Epoch = Epoch {
     device: NonZeroU64::MIN,
@@ -553,6 +555,7 @@ enum ResultMode {
 }
 
 struct Mock {
+    ingress: mcu_rx::Fixture,
     mode: ResultMode,
     attempts: Vec<(u8, Vec<u8>)>,
     response: [u8; 52],
@@ -592,12 +595,11 @@ impl Link for Mock {
     fn receive(&mut self, scratch: &mut [u8], _: u64) -> Result<Option<Received>, u8> {
         scratch[..52].copy_from_slice(&self.response);
         Ok(Some(Received {
-            epoch: EPOCH,
-            ring: wireless_mt7925::pci::RingKind::RxMcu,
+            origin: self.ingress.stamp(RingKind::RxMcu, 0).map_err(|_| 1_u8)?,
             len: 52,
         }))
     }
-    fn event(&mut self, _: Event<'_>) -> Result<(), u8> {
+    fn event(&mut self, _: Observation<'_>) -> Result<(), u8> {
         Ok(())
     }
     fn flush_firmware(&mut self, _: u64) -> Result<(), u8> {
@@ -628,6 +630,7 @@ fn batch_failure_classification() -> Result<(), Error> {
         ];
         let plan = Plan::new(&registry, ticket, &requests)?;
         let mut mock = Mock {
+            ingress: mcu_rx::Fixture::default(),
             mode,
             attempts: Vec::new(),
             response: [0; 52],
@@ -692,6 +695,7 @@ mod bss_policy {
 
     fn execute(plan: &Plan<'_>, mode: ResultMode) -> Outcome {
         let mut mock = Mock {
+            ingress: mcu_rx::Fixture::default(),
             mode,
             attempts: Vec::new(),
             response: [0; 52],
@@ -1525,6 +1529,7 @@ mod bss_policy {
         )?;
         let mut owner = Owner::new(EPOCH);
         let mut mock = Mock {
+            ingress: mcu_rx::Fixture::default(),
             mode: ResultMode::Success,
             attempts: Vec::new(),
             response: [0; 52],
@@ -1614,6 +1619,7 @@ mod bss_policy {
         let registry = Registry::new(EPOCH);
         let mut owner = Owner::new(EPOCH);
         let mut mock = Mock {
+            ingress: mcu_rx::Fixture::default(),
             mode: ResultMode::Success,
             attempts: Vec::new(),
             response: [0; 52],
@@ -1656,6 +1662,7 @@ mod bss_policy {
         let registry = Registry::new(EPOCH);
         let mut owner = Owner::new(EPOCH);
         let mut mock = Mock {
+            ingress: mcu_rx::Fixture::default(),
             mode: ResultMode::Success,
             attempts: Vec::new(),
             response: [0; 52],
@@ -1831,6 +1838,7 @@ fn active_peer_ba_batch_requires_all_links_and_reports_partial_programming() -> 
         ] {
             let batch = control::BaBatch::new(&registry, NonZeroU64::MIN, ba, &links)?;
             let mut mock = Mock {
+                ingress: mcu_rx::Fixture::default(),
                 mode,
                 attempts: Vec::new(),
                 response: [0; 52],
@@ -2320,6 +2328,7 @@ fn execute_disconnect(
 
 fn execute_association(plan: &Plan<'_>, mode: ResultMode) -> Outcome {
     let mut mock = Mock {
+        ingress: mcu_rx::Fixture::default(),
         mode,
         attempts: Vec::new(),
         response: [0; 52],

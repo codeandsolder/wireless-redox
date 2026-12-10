@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/mcu_rx.rs"]
+mod mcu_rx;
 use core::num::NonZeroU64;
 use wireless_mac80211::{
     rx_fragments::PacketNumber,
@@ -7,10 +9,10 @@ use wireless_mac80211::{
 use wireless_mt7925::{
     key::{Batch, Binding, Error, Failure, Inventory, PAYLOAD_LEN},
     pci::RingKind,
-    session::{Epoch, Event, Session},
+    session::{Epoch, Session},
     station::{self, Registry},
     status::Station,
-    transport::{Link, Publication, Received, SessionTransport},
+    transport::{Link, Observation, Publication, Received, SessionTransport},
 };
 const EPOCH: Epoch = Epoch {
     device: NonZeroU64::MIN,
@@ -79,6 +81,7 @@ enum Mode {
 }
 #[derive(Debug)]
 struct Mock {
+    ingress: mcu_rx::Fixture,
     mode: Mode,
     attempts: usize,
     payloads: Vec<[u8; PAYLOAD_LEN]>,
@@ -87,6 +90,7 @@ struct Mock {
 impl Mock {
     const fn new(mode: Mode) -> Self {
         Self {
+            ingress: mcu_rx::Fixture::new(EPOCH),
             mode,
             attempts: 0,
             payloads: Vec::new(),
@@ -130,12 +134,11 @@ impl Link for Mock {
     fn receive(&mut self, scratch: &mut [u8], _: u64) -> Result<Option<Received>, u8> {
         scratch[..52].copy_from_slice(&self.reply);
         Ok(Some(Received {
-            epoch: EPOCH,
-            ring: wireless_mt7925::pci::RingKind::RxMcu,
+            origin: self.ingress.stamp(RingKind::RxMcu, 0).map_err(|_| 1_u8)?,
             len: 52,
         }))
     }
-    fn event(&mut self, _: Event<'_>) -> Result<(), u8> {
+    fn event(&mut self, _: Observation<'_>) -> Result<(), u8> {
         Ok(())
     }
     fn flush_firmware(&mut self, _: u64) -> Result<(), u8> {

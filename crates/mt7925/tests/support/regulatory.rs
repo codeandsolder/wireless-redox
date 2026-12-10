@@ -155,6 +155,7 @@ fn configure(image: &[u8], encapsulation: u8) -> Result<Config<'_>, String> {
     board[16] = 1;
     board[49] = encapsulation;
     let mut config = ConfigLink {
+        ingress: mcu_rx::Fixture::default(),
         exchanges: [
             ConfigExchange {
                 command: 0x0e,
@@ -190,6 +191,7 @@ fn configure(image: &[u8], encapsulation: u8) -> Result<Config<'_>, String> {
 
 #[derive(Debug, Default)]
 struct RegulatoryLink {
+    ingress: mcu_rx::Fixture,
     sent: Vec<(u8, Vec<u8>)>,
     response: Vec<u8>,
     fail_at: Option<usize>,
@@ -253,12 +255,11 @@ impl Link for RegulatoryLink {
     fn receive(&mut self, scratch: &mut [u8], _: u64) -> Result<Option<Received>, u8> {
         scratch[..self.response.len()].copy_from_slice(&self.response);
         Ok(Some(Received {
-            epoch: EPOCH,
-            ring: wireless_mt7925::pci::RingKind::RxMcu,
+            origin: self.ingress.stamp(RingKind::RxMcu, 0).map_err(|_| 1_u8)?,
             len: self.response.len(),
         }))
     }
-    fn event(&mut self, _: Event<'_>) -> Result<(), u8> {
+    fn event(&mut self, _: Observation<'_>) -> Result<(), u8> {
         Err(1)
     }
     fn flush_firmware(&mut self, _: u64) -> Result<(), u8> {

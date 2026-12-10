@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/mcu_rx.rs"]
+mod mcu_rx;
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use wireless_mt7925::{
     firmware::Transport,
     mcu::{Command, Destination, LegacyKind, Response},
     pci::RingKind,
-    session::{self, Epoch, Event, Session},
-    transport::{Error, Link, Publication, Received, SessionTransport},
+    session::{self, Epoch, Session},
+    transport::{Error, Link, Observation, Publication, Received, SessionTransport},
 };
 
 const EPOCH: Epoch = Epoch {
@@ -53,10 +55,12 @@ enum Fault {
 
 #[derive(Debug, Default)]
 struct Mock {
+    ingress: mcu_rx::Fixture,
     clock: u64,
     queue: VecDeque<Frame>,
     writes: Vec<(RingKind, Vec<u8>, Vec<u8>)>,
     events: Vec<u8>,
+    origins: Vec<wireless_mt7925::mcu_rx::Origin>,
     deadlines: Vec<u64>,
     publication: Option<Publication<u8>>,
     script: VecDeque<Option<Publication<u8>>>,
@@ -92,10 +96,15 @@ impl Link for Mock {
             return Ok(None);
         };
         self.clock += frame.delay;
+        let origin = if frame.epoch == EPOCH {
+            self.ingress.stamp(frame.ring, self.clock)
+        } else {
+            mcu_rx::Fixture::new(frame.epoch).stamp(frame.ring, self.clock)
+        }
+        .map_err(|_| 1_u8)?;
         if self.fault == Fault::Extent {
             return Ok(Some(Received {
-                epoch: frame.epoch,
-                ring: frame.ring,
+                origin,
                 len: scratch.len() + 1,
             }));
         }
@@ -104,18 +113,15 @@ impl Link for Mock {
             .get_mut(..len)
             .ok_or(8_u8)?
             .copy_from_slice(&frame.data);
-        Ok(Some(Received {
-            epoch: frame.epoch,
-            ring: frame.ring,
-            len,
-        }))
+        Ok(Some(Received { origin, len }))
     }
 
-    fn event(&mut self, event: Event<'_>) -> Result<(), u8> {
+    fn event(&mut self, event: Observation<'_>) -> Result<(), u8> {
         if self.fault == Fault::Event {
             return Err(3);
         }
-        self.events.push(event.id);
+        self.events.push(event.event().id);
+        self.origins.push(*event.origin());
         Ok(())
     }
 
