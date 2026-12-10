@@ -196,6 +196,28 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Manual trigger telemetry correlated under the original ingress lock.
+    UlOfdma {
+        /// Exact original AP incarnation.
+        vif: transport::VifTarget,
+        /// Original nonreused command generation.
+        generation: core::num::NonZeroU64,
+        /// Original publication-to-ingress latency, not air timing.
+        latency_ns: u64,
+        /// Exact validated feedback or RX payload retained in the packet.
+        payload: Extent,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
+    /// Optional manual trigger event rejected after valid HTC receive.
+    /// The original credit trailers still count and the CE TX pipe must
+    /// be serviced. No stale or uncorrelated telemetry reaches consumers.
+    UlOfdmaRejected {
+        /// Original protocol/admission rejection.
+        reason: transport::Error,
+        /// Transmit pipe with possibly newly returned credits.
+        poll_tx_pipe: u8,
+    },
     /// Peer lifecycle notification.
     Peer {
         /// Validated peer operation receipt.
@@ -454,6 +476,108 @@ pub struct Received<T> {
     pub result: Result<Event, Error>,
 }
 
+/// Dispatch an already synchronized CE packet on the active runtime transport.
+///
+/// The caller serializes the original boot and peer owners until this returns.
+/// Credit trailers are applied once, and manual trigger correlation happens
+/// before any owned routing notice or CPU packet is delivered to consumers.
+#[must_use = "return the completed packet and dispatch its validated event outside the lock"]
+pub fn dispatch_runtime<T>(
+    transport: &mut Transport,
+    packet: CpuReceived<T>,
+    bytes: impl Fn(&T) -> &[u8],
+    mut peers: Option<&mut peer::Registry<'_>>,
+    clock: impl FnOnce() -> wireless_mac80211::telemetry::Stamp,
+) -> Received<T> {
+    let Dispatch { owner, result } =
+        packet.dispatch(transport, &bytes, Event::from_inbound, peers.as_deref_mut());
+    let result = result.map_err(Error::Completion).and_then(|event| {
+        correlate_ul_ofdma(transport, event, bytes(&owner), peers.as_deref(), clock)
+    });
+    Received { owner, result }
+}
+
+// Consume the manual trigger event exactly once under the original
+// serialized transport/peer owner. Only a small routing notice and
+// the validated original packet escape the lock, not a second large
+// decoded telemetry array or a later current-generation lookup.
+#[inline(never)]
+fn correlate_ul_ofdma(
+    transport: &mut Transport,
+    event: Event,
+    packet: &[u8],
+    peers: Option<&peer::Registry<'_>>,
+    clock: impl FnOnce() -> wireless_mac80211::telemetry::Stamp,
+) -> Result<Event, Error> {
+    use crate::{ul_ofdma, wmi};
+    let Event::Service {
+        endpoint,
+        service,
+        payload,
+        poll_tx_pipe,
+    } = event
+    else {
+        return Ok(event);
+    };
+    if !matches!(
+        service,
+        Service::WMI | Service::WMI_MAC1 | Service::WMI_MAC2
+    ) {
+        return Ok(event);
+    }
+    let bytes = payload
+        .bytes(packet)
+        .ok_or(Error::Completion(ce_owner::Error::Length))?;
+    let Some(header) = bytes.first_chunk::<4>() else {
+        return Ok(event);
+    };
+    if !ul_ofdma::is_command(wmi::Header::from_wire(*header).id) {
+        return Ok(event);
+    }
+    let Some(ticket) = transport.ul_ofdma_ticket() else {
+        return Ok(Event::UlOfdmaRejected {
+            reason: transport::Error::UlOfdma(ul_ofdma::Error::Identity),
+            poll_tx_pipe,
+        });
+    };
+    let Some(peers) = peers else {
+        return Ok(Event::UlOfdmaRejected {
+            reason: transport::Error::PeerRegistryRequired,
+            poll_tx_pipe,
+        });
+    };
+    let original = match transport.observe_ul_ofdma(
+        ticket,
+        clock(),
+        Inbound::Service {
+            endpoint,
+            service,
+            payload: bytes,
+            poll_tx_pipe,
+        },
+        peers,
+    ) {
+        Ok(original) => original,
+        Err(reason) => {
+            return Ok(Event::UlOfdmaRejected {
+                reason,
+                poll_tx_pipe,
+            });
+        }
+    };
+    let latency_ns = match original {
+        ul_ofdma::Event::Feedback(observation) => observation.latency_ns,
+        ul_ofdma::Event::Rx(observation) => observation.latency_ns,
+    };
+    Ok(Event::UlOfdma {
+        vif: ticket.vif(),
+        generation: ticket.generation(),
+        latency_ns,
+        payload,
+        poll_tx_pipe,
+    })
+}
+
 /// Single-device ingress authority from early ready through runtime closure.
 #[derive(Debug)]
 pub struct Ingress<S> {
@@ -486,8 +610,9 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
     pub fn receive<T>(
         &mut self,
         packet: CpuReceived<T>,
-        bytes: impl FnOnce(&T) -> &[u8],
+        bytes: impl Fn(&T) -> &[u8],
         peers: Option<&mut peer::Registry<'_>>,
+        clock: impl FnOnce() -> wireless_mac80211::telemetry::Stamp,
     ) -> Received<T> {
         let identity = packet.identity();
         if self.closed || identity.boot != self.boot {
@@ -501,15 +626,11 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
             };
         }
         if let Some(transport) = self.transport.get_mut() {
-            let Dispatch { owner, result } =
-                packet.dispatch(transport, bytes, Event::from_inbound, peers);
+            let received = dispatch_runtime(transport, packet, bytes, peers, clock);
             if transport.control_phase() == ControlPhase::Faulted {
                 self.closed = true;
             }
-            return Received {
-                owner,
-                result: result.map_err(Error::Completion),
-            };
+            return received;
         }
         self.early(identity, packet, bytes)
     }

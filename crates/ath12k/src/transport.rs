@@ -13,9 +13,9 @@ use crate::{
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, key_program, mgmt_tx, peer,
     qmi_wlan::{Configuration, Route, RouteError},
-    regulatory, regulatory_policy, scan, spatial_reuse_control as sr_control, twt_dialog, vdev,
-    wmi, wmi_calibration, wmi_dfs, wmi_echo, wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory,
-    wmi_startup, wmi_vdev, wsi_load,
+    regulatory, regulatory_policy, scan, spatial_reuse_control as sr_control, twt_dialog, ul_ofdma,
+    vdev, wmi, wmi_calibration, wmi_dfs, wmi_echo, wmi_init, wmi_key, wmi_mgmt, wmi_peer,
+    wmi_regulatory, wmi_startup, wmi_vdev, wsi_load,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 use twt_dialog::owner as twt_owner;
@@ -68,6 +68,8 @@ pub enum Error {
     SpatialReuse(sr_control::Error),
     /// Original WSI topology publication was rejected.
     WsiLoad(wsi_load::Error),
+    /// Experimental manual UL trigger ownership or authorization failed.
+    UlOfdma(ul_ofdma::Error),
     /// The operation requires the shared group peer registry.
     PeerRegistryRequired,
     /// Dependent peer ownership prevents the requested interface operation.
@@ -545,6 +547,9 @@ impl<T: Copy> ScratchFrame<T> {
     }
 }
 
+/// Original manual trigger frame and its retained transaction identity.
+pub type UlOfdmaFrame = CommandFrame<{ ul_ofdma::MAX_BYTES + 8 }, ul_ofdma::Ticket>;
+
 /// Encoded spatial-reuse command and optional original update-stage identity.
 pub type SpatialReuseFrame = CommandFrame<36, Option<sr_control::StageTicket>>;
 /// Exact absolute WSI topology-load publication.
@@ -623,6 +628,7 @@ enum Purpose {
     },
     Peer(peer::Ticket),
     ClockSnapshot(VifTarget),
+    UlOfdma(NonZeroU64),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
     WsiLoad(wsi_load::Ticket),
@@ -684,6 +690,13 @@ impl Reservation {
     pub(crate) const fn management_identity(&self) -> Option<mgmt_tx::Identity> {
         match self.purpose {
             Purpose::Management(identity) => Some(identity),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn ul_ofdma_generation(&self) -> Option<NonZeroU64> {
+        match self.purpose {
+            Purpose::UlOfdma(generation) => Some(generation),
             _ => None,
         }
     }
@@ -1054,6 +1067,9 @@ pub struct Transport {
     key_lane: Option<wmi_key::Lane>,
     key_peer: Option<peer::Resolved>,
     wsi_publication: Option<(wsi_load::Ticket, bool)>,
+    ul_ofdma: ul_ofdma::Transaction,
+    ul_vdev_revision: u64,
+    ul_program: Option<ControlTicket>,
 }
 
 /// Preallocated, one-shot storage for one device boot's HTC transport.
@@ -1115,6 +1131,9 @@ impl TransportSlot {
             key_lane: None,
             key_peer: None,
             wsi_publication: None,
+            ul_ofdma: ul_ofdma::Transaction::EMPTY,
+            ul_vdev_revision: 0,
+            ul_program: None,
             regulatory: regulatory::Owner::new(BootIdentity {
                 device: NonZeroU64::MIN,
                 generation: NonZeroU64::MIN,
@@ -1878,6 +1897,9 @@ impl Transport {
             return Err(regulatory::Error::NotProgrammed.into());
         }
         if let dp_lmac::MonitorMode::Capture(target) = mode {
+            if self.ul_ofdma.owns_radio() {
+                return Err(Error::UlOfdma(ul_ofdma::Error::Admission));
+            }
             let ready = self.runtime_radio()?;
             if target.radio != ready.radio() {
                 return Err(Error::WrongRadioPlan);
@@ -1945,6 +1967,7 @@ impl Transport {
     fn regulatory_idle(&self) -> Result<RadioReady, Error> {
         let ready = self.runtime_radio()?;
         if !self.vdevs.regulatory_idle()
+            || self.ul_ofdma.owns_radio()
             || self.scan_pending.is_some()
             || self.scan_state().is_some()
             || self.key_peer.is_some()
@@ -1976,6 +1999,7 @@ impl Transport {
         };
         self.regulatory.revoke_host(host);
         self.invalidate_capture();
+        self.ul_ofdma.revoke_published();
         Ok(host)
     }
 
@@ -2176,6 +2200,9 @@ impl Transport {
     }
 
     fn check_scan_vif(&self, target: VifTarget) -> Result<(), Error> {
+        if self.ul_ofdma.owns_radio() {
+            return Err(Error::UlOfdma(ul_ofdma::Error::Admission));
+        }
         let ready = self.runtime_radio()?;
         if target.radio != ready.radio() {
             return Err(scan::Error::WrongRadio.into());
@@ -2532,6 +2559,7 @@ impl Transport {
             .ok_or(Error::SerialExhausted)?;
         let prepared = self.vdevs.prepare(command, &mut scratch[..length])?;
         self.vdev_revision = revision;
+        self.ul_ofdma.revoke_published();
         let mut reservation = match self.reserve(endpoint, prepared.bytes) {
             Ok(reservation) => reservation,
             Err(error) => {
@@ -2555,6 +2583,130 @@ impl Transport {
             reservation,
             ticket: prepared.ticket,
             bytes: prepared.bytes,
+        })
+    }
+
+    /// One radio-scoped original manual trigger owner. This is observation
+    /// only; a Retired slot does not confer experimental scheduling rights.
+    #[must_use = "the phase determines whether submission or retirement is allowed"]
+    pub const fn ul_ofdma_phase(&self) -> ul_ofdma::Phase {
+        self.ul_ofdma.phase()
+    }
+
+    fn ul_ofdma_route(&self, route: ul_ofdma::Route) -> Result<Endpoint, Error> {
+        use wireless_ieee80211::phy::Bandwidth;
+        if self.lane != Lane::Running
+            || !self.regulatory_programmed()
+            || self.monitor_pending.is_some()
+            || matches!(self.monitor_mode(), Some(dp_lmac::MonitorMode::Capture(_)))
+            || self.scan_pending.is_some()
+            || self.scan_state().is_some()
+        {
+            return Err(Error::UlOfdma(ul_ofdma::Error::Admission));
+        }
+        let ready = self.runtime_radio()?;
+        if ready.radio() != route.vif.radio {
+            return Err(Error::WrongRadioPlan);
+        }
+        let vdev = self.vdevs.snapshot(route.vif)?;
+        if vdev.state.busy
+            || vdev.state.phase != vdev::Phase::Up
+            || vdev.kind != Some(wmi_vdev::Kind::Ap)
+        {
+            return Err(Error::UlOfdma(ul_ofdma::Error::Admission));
+        }
+        let profile = self
+            .vdevs
+            .started(route.vif)?
+            .ok_or(Error::UlOfdma(ul_ofdma::Error::Identity))?;
+        let width = match profile.channel.mode {
+            16 | 21 | 24 | 31 => Bandwidth::M20,
+            17 | 22 | 25 | 32 => Bandwidth::M40,
+            18 | 26 => Bandwidth::M80,
+            20 | 28 => Bandwidth::M160,
+            30 => Bandwidth::M320,
+            _ => return Err(Error::UlOfdma(ul_ofdma::Error::Geometry)),
+        };
+        let blocks = width.subchannels();
+        let first = profile
+            .channel
+            .center_mhz
+            .checked_sub((blocks - 1) * 10)
+            .ok_or(Error::UlOfdma(ul_ofdma::Error::Geometry))?;
+        let offset = profile
+            .channel
+            .primary_mhz
+            .checked_sub(first)
+            .ok_or(Error::UlOfdma(ul_ofdma::Error::Geometry))?;
+        let active_mask = (1_u32 << blocks) - 1;
+        let punctured = !profile.punct_bitmap & active_mask;
+        if width != route.channel.width
+            || offset % 20 != 0
+            || offset / 20 != route.channel.primary
+            || punctured != u32::from(route.channel.punctured)
+            || route.channel.validate().is_err()
+        {
+            return Err(Error::UlOfdma(ul_ofdma::Error::Geometry));
+        }
+        Ok(ready.plan().endpoint())
+    }
+
+    /// Prepare a manual trigger in its original boot-owned transaction slot.
+    ///
+    /// The experimental scheduler must retain exclusive RF, queue and peer
+    /// authorization, and supply its current request again at the actual CE
+    /// doorbell. The generic publication path cannot consume this reservation.
+    /// No ordinary scheduler automatically calls this experimental interface.
+    ///
+    /// # Errors
+    /// Unsupported capability, stale route, non-AP VDEV, lost admission,
+    /// invalid geometry or retained unfenced owner; unavailable HTC credits.
+    #[inline(never)]
+    pub fn prepare_ul_ofdma(
+        &mut self,
+        request: ul_ofdma::Request<'_>,
+        peers: &peer::Registry<'_>,
+    ) -> Result<UlOfdmaFrame, Error> {
+        let endpoint = self.ul_ofdma_route(request.route)?;
+        let services = self
+            .phy_capabilities()
+            .ok_or(Error::RadioNotReady)?
+            .services;
+        let program = self
+            .regulatory
+            .programmed_ticket()
+            .ok_or(Error::UlOfdma(ul_ofdma::Error::Admission))?;
+        self.ul_ofdma
+            .reserve(request, &services, peers)
+            .map_err(Error::UlOfdma)?;
+        let ticket = self.ul_ofdma.ticket().ok_or(Error::InvalidReservation)?;
+        let mut frame = [0; ul_ofdma::MAX_BYTES + 8];
+        let len = match self.ul_ofdma.arm(request, &services, peers) {
+            Ok(bytes) => {
+                frame[8..8 + bytes.len()].copy_from_slice(bytes);
+                bytes.len()
+            }
+            Err(error) => {
+                self.ul_ofdma.drain();
+                return Err(Error::UlOfdma(error));
+            }
+        };
+        let mut reservation = match self.reserve(endpoint, len) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                // No reservation or descriptor was handed out.
+                self.ul_ofdma.commit_not_sent();
+                return Err(error);
+            }
+        };
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        reservation.purpose = Purpose::UlOfdma(ticket.generation());
+        self.ul_vdev_revision = self.vdev_revision;
+        self.ul_program = Some(program);
+        Ok(CommandFrame {
+            frame,
+            reservation,
+            ticket,
         })
     }
 
@@ -2642,6 +2794,172 @@ impl Transport {
             reservation,
             ticket,
         })
+    }
+
+    pub(crate) fn validate_ul_ofdma(
+        &self,
+        generation: NonZeroU64,
+        request: ul_ofdma::Request<'_>,
+        peers: &peer::Registry<'_>,
+    ) -> Result<(), Error> {
+        let ticket = self.ul_ofdma.ticket().ok_or(Error::InvalidReservation)?;
+        if ticket.generation() != generation
+            || self.ul_vdev_revision != self.vdev_revision
+            || self.ul_program != self.regulatory.programmed_ticket()
+        {
+            return Err(Error::UlOfdma(ul_ofdma::Error::Identity));
+        }
+        self.ul_ofdma_route(request.route)?;
+        let services = self
+            .phy_capabilities()
+            .ok_or(Error::RadioNotReady)?
+            .services;
+        self.ul_ofdma
+            .revalidate_armed(generation, request, &services, peers)
+            .map_err(Error::UlOfdma)
+    }
+
+    pub(crate) const fn commit_ul_ofdma(&mut self, stamp: wireless_mac80211::telemetry::Stamp) {
+        self.ul_ofdma.commit_sent(stamp);
+    }
+
+    /// Current original ingress ticket, not permission to send another
+    /// command. Capture it under the original receive serialization, before
+    /// queueing any packet for a later consumer.
+    #[must_use = "only the current published generation can be observed"]
+    pub fn ul_ofdma_ticket(&self) -> Option<ul_ofdma::Ticket> {
+        if matches!(
+            self.ul_ofdma.phase(),
+            ul_ofdma::Phase::Active | ul_ofdma::Phase::FeedbackEnded
+        ) {
+            self.ul_ofdma.ticket()
+        } else {
+            None
+        }
+    }
+
+    /// Correlate an original validated WMI receive with the active trigger.
+    ///
+    /// The caller supplies the original captured ticket and timestamp,
+    /// never a later current ticket for an already queued packet. Invoke
+    /// after the normal receive path has consumed HTC trailer credits.
+    ///
+    /// # Errors
+    /// Wrong original source, stale command or peer, invalid event, or expiry.
+    #[inline(never)]
+    pub fn observe_ul_ofdma(
+        &mut self,
+        ticket: ul_ofdma::Ticket,
+        stamp: wireless_mac80211::telemetry::Stamp,
+        event: Inbound<'_>,
+        peers: &peer::Registry<'_>,
+    ) -> Result<ul_ofdma::Event, Error> {
+        if self.ul_ofdma_ticket() != Some(ticket) {
+            return Err(Error::UlOfdma(ul_ofdma::Error::Identity));
+        }
+        let Inbound::Service {
+            endpoint,
+            service,
+            payload,
+            ..
+        } = event
+        else {
+            return Err(Error::UlOfdma(ul_ofdma::Error::Wire));
+        };
+        let route = self.ul_ofdma.route_for(ticket).map_err(Error::UlOfdma)?;
+        // A foreign endpoint is just a rejected report, not evidence that
+        // the original radio's authorization was revoked.
+        if self
+            .binding(endpoint)
+            .is_none_or(|binding| binding.service != service)
+            || self
+                .radio_ready()
+                .is_none_or(|ready| ready.plan().endpoint() != endpoint)
+        {
+            return Err(Error::UlOfdma(ul_ofdma::Error::Identity));
+        }
+        if self.ul_ofdma_route(route) != Ok(endpoint)
+            || self.ul_vdev_revision != self.vdev_revision
+            || self.ul_program != self.regulatory.programmed_ticket()
+        {
+            self.ul_ofdma.revoke_published();
+            return Err(Error::UlOfdma(ul_ofdma::Error::Identity));
+        }
+        let message =
+            wmi::Message::parse(payload).map_err(|_| Error::UlOfdma(ul_ofdma::Error::Wire))?;
+        let ingress = ul_ofdma::Ingress {
+            route,
+            generation: ticket.generation(),
+            stamp,
+        };
+        match message.header.id {
+            wmi::MessageId::UL_OFDMA_SU => self
+                .ul_ofdma
+                .feedback(
+                    ingress,
+                    ul_ofdma::Feedback::parse(message).map_err(Error::UlOfdma)?,
+                    peers,
+                )
+                .map(ul_ofdma::Event::Feedback)
+                .map_err(Error::UlOfdma),
+            wmi::MessageId::UL_OFDMA_MU => self
+                .ul_ofdma
+                .rx(
+                    ingress,
+                    ul_ofdma::Rx::parse(message).map_err(Error::UlOfdma)?,
+                    peers,
+                )
+                .map(ul_ofdma::Event::Rx)
+                .map_err(Error::UlOfdma),
+            _ => Err(Error::UlOfdma(ul_ofdma::Error::Wire)),
+        }
+    }
+
+    /// Expire the original published transaction without inventing terminal
+    /// feedback. Expiry preserves producer ownership.
+    ///
+    /// # Errors
+    /// Wrong ticket, phase or clock.
+    pub fn expire_ul_ofdma(
+        &mut self,
+        ticket: ul_ofdma::Ticket,
+        stamp: wireless_mac80211::telemetry::Stamp,
+    ) -> Result<bool, Error> {
+        if self.ul_ofdma_ticket() != Some(ticket) {
+            return Err(Error::UlOfdma(ul_ofdma::Error::Identity));
+        }
+        self.ul_ofdma.expire(stamp).map_err(Error::UlOfdma)
+    }
+
+    /// Stop observations without releasing an already published producer.
+    /// An unpublished mapped command must use the normal cancellation path.
+    ///
+    /// # Errors
+    /// Wrong original ticket or unpublished command.
+    pub fn drain_ul_ofdma(&mut self, ticket: ul_ofdma::Ticket) -> Result<(), Error> {
+        if self.ul_ofdma.ticket() != Some(ticket)
+            || !matches!(
+                self.ul_ofdma.phase(),
+                ul_ofdma::Phase::Active | ul_ofdma::Phase::FeedbackEnded | ul_ofdma::Phase::Drain
+            )
+        {
+            return Err(Error::UlOfdma(ul_ofdma::Error::Identity));
+        }
+        self.ul_ofdma.drain();
+        Ok(())
+    }
+
+    /// Release the original slot after the actual external producer fence
+    /// and all ordered ingress consumers have joined. Terminal feedback,
+    /// descriptor completion or silence is not a fence.
+    ///
+    /// # Errors
+    /// Wrong original ticket or phase.
+    pub fn retire_ul_ofdma_fenced(&mut self, ticket: ul_ofdma::Ticket) -> Result<(), Error> {
+        let route = self.ul_ofdma.route_for(ticket).map_err(Error::UlOfdma)?;
+        self.ul_ofdma
+            .fenced(route, ticket.generation())
+            .map_err(Error::UlOfdma)
     }
 
     /// Mark an exact published radio operation uncertain without releasing
@@ -3276,6 +3594,11 @@ impl Transport {
             }
         }
         match reservation.purpose {
+            Purpose::UlOfdma(generation) => self
+                .ul_ofdma
+                .check_armed(generation)
+                .map(|()| None)
+                .map_err(Error::UlOfdma),
             Purpose::Echo(ticket) => {
                 self.echo.validate(ticket).map_err(Error::Echo)?;
                 Ok(None)
@@ -3577,6 +3900,7 @@ impl Transport {
                     || wmi_regulatory::is_command(id)
                     || wmi_dfs::is_command(id)
                     || id.get() == clock_telemetry::SNAPSHOT_COMMAND_ID
+                    || crate::ul_ofdma::is_command(id)
                     || matches!(id.get(), 0x3e001..=0x3e009)
                     || id.get() == wsi_load::COMMAND
                     || sr_control::owns_command(payload)
@@ -3697,6 +4021,7 @@ impl Transport {
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
+                | Purpose::UlOfdma(_)
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
                 | Purpose::SpatialReuse { .. }
@@ -3805,6 +4130,7 @@ impl Transport {
                 | Purpose::Management(_)
                 | Purpose::Vdev { .. }
                 | Purpose::Peer(_)
+                | Purpose::UlOfdma(_)
                 | Purpose::TwtRadio(_)
                 | Purpose::TwtDialog(_)
                 | Purpose::SpatialReuse { .. }
@@ -3871,6 +4197,7 @@ impl Transport {
             | Purpose::Key(_)
             | Purpose::Management(_)
             | Purpose::Peer(_)
+            | Purpose::UlOfdma(_)
             | Purpose::TwtRadio(_)
             | Purpose::TwtDialog(_)
             | Purpose::SpatialReuse { .. }
@@ -3887,6 +4214,9 @@ impl Transport {
         state.reserved -= reservation.credits;
         if retirement == Retirement::Cancelled {
             state.available += reservation.credits;
+            if reservation.ul_ofdma_generation().is_some() {
+                self.ul_ofdma.commit_not_sent();
+            }
         }
         if let (Some(ticket), Some(peers)) = (reservation.peer_ticket(), peers) {
             peers.commit_prevalidated(ticket, retirement == Retirement::Published);
@@ -4097,6 +4427,7 @@ impl Transport {
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
         if reservation.management_identity().is_some()
+            || reservation.ul_ofdma_generation().is_some()
             || matches!(
                 reservation.purpose,
                 Purpose::TwtDialog(_) | Purpose::WsiLoad(_)
