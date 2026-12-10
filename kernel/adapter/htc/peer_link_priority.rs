@@ -8,7 +8,14 @@ use wireless_ath12k::{
     peer_link_priority::{MAX_LINKS, Projection, VifEvidence},
     transport,
 };
-use wireless_mac80211::{link_reconfiguration, tid_link};
+use wireless_mac80211::{link_reconfiguration, runtime::tx::DrainedPeer, tid_link};
+
+/// Original shared owners borrowed through physical publication.
+pub(crate) struct Publication<'a> {
+    pub(crate) association: &'a link_reconfiguration::Authority,
+    pub(crate) mapping: &'a tid_link::Authority,
+    pub(crate) drained: &'a DrainedPeer<'a>,
+}
 
 impl<P: Protocol> Controller<P> {
     fn priority_error(error: transport::Error) -> PublishError {
@@ -122,16 +129,27 @@ impl<P: Protocol> Controller<P> {
 
     /// Re-observe the complete original group cohort, then retain group
     /// peer and target ingress serialization through CE descriptor commit.
-    /// The upper caller holds its actual TX, BA, key and PN producer gates.
+    /// The shared scheduler certifies actual TX/BA drain and stable key
+    /// availability through publication. The upper caller also holds the
+    /// hardware crypto/PN and RX producer gates.
     pub(crate) fn publish_peer_link_priority(
         &self,
         hif: &Hif<Self>,
         pending: &mut Pending,
         partners: &[&Self],
         links: &[LinkId],
-        association: &link_reconfiguration::Authority,
-        authority: &tid_link::Authority,
+        publication: Publication<'_>,
     ) -> core::result::Result<bool, PublishError> {
+        let Publication {
+            association,
+            mapping: authority,
+            drained,
+        } = publication;
+        if drained.lifetime() != association.mld().peer {
+            return Err(Self::priority_error(transport::Error::PeerLinkPriority(
+                wireless_ath12k::peer_link_priority::Error::Identity,
+            )));
+        }
         if pending.identity.boot != self.shared.boot {
             return Err(PublishError::WrongBoot);
         }

@@ -41,7 +41,7 @@ use super::{
 pub(crate) mod management;
 
 #[path = "htc/peer_link_priority.rs"]
-mod peer_link_priority;
+pub(crate) mod peer_link_priority;
 
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a

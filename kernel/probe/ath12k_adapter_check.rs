@@ -956,8 +956,7 @@ mod startup_codegen {
         &mut htc::Pending,
         &[&Controller],
         &[wireless_ath12k::peer::LinkId],
-        &wireless_mac80211::link_reconfiguration::Authority,
-        &wireless_mac80211::tid_link::Authority,
+        htc::peer_link_priority::Publication<'_>,
     ) -> core::result::Result<bool, htc::PublishError> =
         Controller::publish_peer_link_priority;
     #[used]

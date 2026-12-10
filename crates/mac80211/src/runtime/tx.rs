@@ -12,6 +12,8 @@ use wireless_ieee80211::msdu::EthernetHeader;
 
 pub mod ba;
 pub mod key;
+mod peer_pause;
+pub use peer_pause::DrainedPeer;
 pub mod queues;
 pub use crate::tx_scheduler::{SequenceAssignment, SequenceRange, SequenceSource};
 use key::KeyAuthority;
