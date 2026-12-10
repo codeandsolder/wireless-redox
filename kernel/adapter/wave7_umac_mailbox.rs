@@ -49,7 +49,7 @@ impl Notification {
             pin_init!(Self {
                 boot, line, wake,
                 gate <- Lock::new(
-                    RecoveryGate::new(boot, line),
+                    RecoveryGate::new(*boot, *line),
                     kernel::c_str!("wave7-umac-recovery-irq"),
                     kernel::static_lock_class!(),
                 ),
