@@ -1661,3 +1661,37 @@ actual-native-module.note, diagnostic-normal-closure.json,
 diagnostic-normal-linked.sha256, diagnostic-userspace-closure.json,
 installed-identities, kernel-payload.expected, and package logs in
 the same admission directory.
+
+### Dedicated diagnostic RAM FIT — 2026-12-10 15:50 Warsaw
+
+The exact diagnostic source `b422395bd852a0e9b4f8d5a0b23038598c2d281f`
+and OpenWrt `ae5aaf09f25d8caf7c4d3061e84be45a2e916dff` passed the
+actual OpenWrt RAM-only image recipe and final independent qualification.
+The initial direct image submake lacked the normal staged host-tool
+PATH and failed at mkimage. Removed only its incomplete temporary
+image and repeated the image recipe with the staged host-tool prefix;
+no kernel or package rebuild was necessary.
+
+* FIT: 17,367,040 bytes, SHA256
+  `292f92dfc58cb78456608a2a9eadc69ad0050e52e20c2f90f8c17b98da7cd267`.
+* RAM linked ELF: `6bdc5c1e34b84fc97263e4be95bfd547365acc090ca72d7f695863a2cbd28e3b`.
+* Flat image: 27,893,768 bytes,
+  `a4494ca8e0b54ea44437906cf435f71f81c8df1c72ee92d09832a83468825f97`.
+* Built RAM config: `2b4aa4d14b97b234beac259382fc94a47e5a59ba3274ab49c828f5fbd410ba36`.
+* RAM linked closure: 61 modules; exact IKCONFIG; 1,011 shared
+  initramfs entries and 10 RAM-specific entries.
+* FIT default configuration `config@mi04.1-c2`; load and entry
+  `0x41000000`; expanded image 28,246,016 bytes, end `0x42af0000`.
+  No NAND/sysupgrade diagnostic output.
+
+Evidence on Asus:
+`/home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-coldboot-image-20261210/`
+(`final-qualification/`, `final-fit.sha256`, `fit-layout.log`,
+`physical-handoff`, `diagnostic-fit-resume.log`).
+The physical handoff contains ordered prepare arguments for #404;
+the exact live build workspace must remain available until handoff
+is complete. #404 notified in issue comment 7589949685. This is
+host-side artifact admission only: the independent TFTP negative
+trial restored stock exactly but observed no TFTP traffic. Do not
+expose this native image until the boot transport/rollback gate passes.
+Ordinary production qualification and its original ABI are unchanged.
