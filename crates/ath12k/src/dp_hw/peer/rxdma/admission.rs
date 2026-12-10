@@ -161,37 +161,45 @@ pub struct Session {
     pending: Option<Operation>,
 }
 
+// Validate borrowed geometry in a separate frame, without copying the
+// complete original endpoint inventory into a reordered temporary.
+#[inline(never)]
+fn validate_original(origins: [Identity; 2], original: &[Sample; 2]) -> Result<(), Error> {
+    let boots = origins.map(|origin| origin.boot);
+    let sampled = [original[0].boot, original[1].boot];
+    // Topology expects inputs followed by outputs.
+    let order = [2, 3, 0, 1];
+    let geometry = original
+        .each_ref()
+        .map(|sample| order.map(|index| sample.endpoints[index].geometry));
+    let progress = original
+        .each_ref()
+        .map(|sample| order.map(|index| sample.endpoints[index].progress));
+    let topology = peer::Topology::correlate_geometry(boots, sampled, [&geometry[0], &geometry[1]])
+        .map_err(Error::Topology)?;
+    topology
+        .validate_routes([&geometry[0], &geometry[1]], [&progress[0], &progress[1]])
+        .map_err(Error::Topology)?;
+    for sample in original {
+        for (ring, endpoint) in MloRing::ALL.into_iter().zip(sample.endpoints) {
+            if !endpoint.eligible(ring) {
+                return Err(Error::Busy);
+            }
+            if endpoint.enabled() != endpoint.geometry.configured() {
+                return Err(Error::NotHeld);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Session {
     /// Establish the complete original geometry before the first write.
     ///
     /// # Errors
     /// Invalid peer correspondence, foreign boot, busy or disabled ring.
     pub fn new(origins: [Identity; 2], original: [Sample; 2]) -> Result<Self, Error> {
-        let boots = origins.map(|origin| origin.boot);
-        let sampled = original.map(|sample| sample.boot);
-        // Topology expects inputs followed by outputs.
-        let ordered = original.map(|sample| {
-            let [a, b, c, d] = sample.endpoints;
-            [c, d, a, b]
-        });
-        let geometry = ordered.map(|rings| rings.map(|ring| ring.geometry));
-        let progress = ordered.map(|rings| rings.map(|ring| ring.progress));
-        let topology =
-            peer::Topology::correlate_geometry(boots, sampled, [&geometry[0], &geometry[1]])
-                .map_err(Error::Topology)?;
-        topology
-            .validate_routes([&geometry[0], &geometry[1]], [&progress[0], &progress[1]])
-            .map_err(Error::Topology)?;
-        for sample in &original {
-            for (ring, endpoint) in MloRing::ALL.into_iter().zip(sample.endpoints) {
-                if !endpoint.eligible(ring) {
-                    return Err(Error::Busy);
-                }
-                if endpoint.enabled() != endpoint.geometry.configured() {
-                    return Err(Error::NotHeld);
-                }
-            }
-        }
+        validate_original(origins, &original)?;
         Ok(Self {
             origins,
             original,
