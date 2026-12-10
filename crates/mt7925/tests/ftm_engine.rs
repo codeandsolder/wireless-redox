@@ -529,3 +529,97 @@ fn timestamp_lanes_and_bias_match_original_instruction_execution() -> Result<(),
     );
     Ok(())
 }
+
+#[test]
+fn live_latch_admission_allows_dma_skew_but_rejects_ambiguous_identity() -> Result<(), String> {
+    use core::num::NonZeroU64;
+    use wireless_mt7925::ftm::admission::{Candidate, LatchWindow};
+
+    // JEKpi7: frame and matching report were delivered 3.280211 ms
+    // apart, despite a single held latch. Relative to the frame arrival:
+    // route already active, latch observed about 344 us later.
+    let window = LatchWindow::new(0, 344_224, NonZeroU64::new(5_000_000).ok_or("budget")?)
+        .ok_or("window")?;
+    let matching = Candidate {
+        vector: 237,
+        selector: 236,
+        frame_ns: 0,
+        report_ns: 3_280_211,
+        frames: 1,
+        reports: 1,
+    };
+    assert_eq!(
+        window
+            .select(4_000_000, [matching])
+            .map(core::num::NonZeroU8::get),
+        Some(237)
+    );
+    assert_eq!(window.select(3_000_000, [matching]), None);
+    assert_eq!(window.select(5_344_224, [matching]), None);
+    for ambiguous in [
+        Candidate {
+            frames: 2,
+            ..matching
+        },
+        Candidate {
+            reports: 2,
+            ..matching
+        },
+    ] {
+        assert_eq!(window.select(4_000_000, [ambiguous]), None);
+    }
+    let wrapped = Candidate {
+        vector: 1,
+        selector: 255,
+        ..matching
+    };
+    assert_eq!(window.select(4_000_000, [matching, wrapped]), None);
+    assert_eq!(
+        window
+            .select(
+                4_000_000,
+                [Candidate {
+                    frame_ns: 3_280_211,
+                    report_ns: 0,
+                    vector: 1,
+                    selector: 255,
+                    ..matching
+                }]
+            )
+            .map(core::num::NonZeroU8::get),
+        Some(1)
+    );
+    assert_eq!(
+        window.select(
+            4_000_000,
+            [Candidate {
+                vector: 238,
+                ..matching
+            }]
+        ),
+        None
+    );
+    assert_eq!(
+        window.select(
+            4_000_000,
+            [Candidate {
+                selector: 0,
+                ..matching
+            }]
+        ),
+        None
+    );
+    assert_eq!(
+        window.select(
+            4_000_000,
+            [Candidate {
+                reports: 0,
+                ..matching
+            }]
+        ),
+        None
+    );
+    let next = LatchWindow::new(1, 344_224, NonZeroU64::MIN).ok_or("window")?;
+    assert_eq!(next.select(344_224, [matching]), None);
+    Ok(())
+}
