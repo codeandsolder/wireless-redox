@@ -192,7 +192,9 @@ printf 'published\n' > "$source_repo/driver.rs"
 git -C "$source_repo" add .gitignore driver.rs
 git -C "$source_repo" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm published
 published=$(git -C "$source_repo" rev-parse HEAD)
-git -C "$source_repo" update-ref refs/remotes/origin/main "$published"
+git init -q --bare -b main "$work/remote.git"
+git -C "$source_repo" remote add origin "$work/remote.git"
+git -C "$source_repo" push -q origin main
 pass check_published_source "$source_repo" "$published"
 pass check_clean_tree "$source_repo"
 mkdir "$source_repo/build"
@@ -209,7 +211,12 @@ unpublished=$(git -C "$source_repo" rev-parse HEAD)
 reject unpublished-source check_published_source "$source_repo" "$unpublished"
 pass check_clean_tree "$source_repo"
 git -C "$source_repo" update-ref refs/remotes/origin/main "$unpublished"
+reject locally-forged-tracking-ref check_published_source "$source_repo" "$unpublished"
+git -C "$source_repo" push -q origin main
 pass check_published_source "$source_repo" "$unpublished"
+pass check_published_source "$source_repo" "$published"
+git --git-dir="$work/remote.git" update-ref refs/heads/main "$published"
+reject stale-tracking-ref-after-remote-rewind check_published_source "$source_repo" "$unpublished"
 pass check_published_source "$source_repo" "$published"
 
 printf 'Wave7 production package acceptance contract: %d checks passed\n' "$count"

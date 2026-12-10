@@ -51,18 +51,8 @@ printf '%s\n' incomplete > "$evidence/status"
 # Host-side verification is not part of the linked artifact. Pin its
 # published revision independently, so a verifier correction does not
 # relabel or rebuild the image it is verifying.
-[[ "$host_revision" =~ ^[0-9a-f]{40}$ ]] || fail 'full OpenWrt host verifier revision required'
-host_ref=refs/heads/main
-host_remote=$(git -C "$tree" ls-remote --refs --exit-code origin "$host_ref") ||
-    fail 'OpenWrt main is not published'
-host_head=${host_remote%%$'\t'*}
-[[ "$host_head" =~ ^[0-9a-f]{40}$ && "$host_remote" == "$host_head"$'\t'"$host_ref" ]] ||
-    fail 'ambiguous remote OpenWrt main'
-git -C "$tree" fetch --no-tags --no-write-fetch-head origin "$host_head"
-test "$(git -C "$tree" cat-file -t "$host_revision")" = commit ||
-    fail 'host verifier revision is not a commit'
-git -C "$tree" merge-base --is-ancestor "$host_revision" "$host_head" ||
-    fail 'host verifier is not in published OpenWrt main history'
+host_receipt=$(check_remote_source "$tree" "$host_revision" refs/heads/main)
+host_head=${host_receipt%%$'\t'*}
 mkdir "$evidence/host-verifier"
 printf '%s\n' "$host_revision" > "$evidence/host-verifier/revision"
 printf '%s\n' "$host_head" > "$evidence/host-verifier/remote-main"

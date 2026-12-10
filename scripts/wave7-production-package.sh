@@ -375,38 +375,40 @@ reject_match() {
 
 # Qualify a published main-branch source, not a local or campaign-only
 # checkpoint. The caller must fetch origin/main before the acceptance run.
-check_published_source() {
-    local repo=$1 revision=$2
+# Observe the actual remote ref, not a stale or locally fabricated tracking
+# branch. Fetch exactly the observed head without updating FETCH_HEAD.
+check_remote_source() {
+    local repo=$1 revision=$2 ref=$3 head remote
     [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || fail 'full source revision required'
-    test "$(git -C "$repo" cat-file -t "$revision")" = commit || fail 'source revision is not a commit'
-    git -C "$repo" merge-base --is-ancestor "$revision" refs/remotes/origin/main ||
-        fail 'source revision is not published on origin/main'
+    git check-ref-format "$ref" || fail 'invalid source ref'
+    remote=$(git -C "$repo" ls-remote --refs --exit-code origin "$ref") ||
+        fail "source ref is not published: $ref"
+    head=${remote%%$'\t'*}
+    [[ "$head" =~ ^[0-9a-f]{40}$ && "$remote" == "$head"$'\t'"$ref" ]] ||
+        fail 'ambiguous remote source head'
+    git -C "$repo" fetch --no-tags --no-write-fetch-head origin "$head" ||
+        fail 'cannot fetch observed source head'
+    test "$(git -C "$repo" cat-file -t "$revision")" = commit ||
+        fail 'source revision is not a commit'
+    git -C "$repo" merge-base --is-ancestor "$revision" "$head" ||
+        fail "source is not in published history: $ref"
+    printf '%s\t%s\n' "$head" "$ref"
 }
 
-# Diagnostic source is admitted from the exact integration ref named in
-# the immutable OpenWrt pin. Observe its remote head without sharing
-# FETCH_HEAD or updating another worker's local branch.
+check_published_source() {
+    check_remote_source "$1" "$2" refs/heads/main
+}
+
+# The diagnostic may use only the integration ref named in the immutable
+# OpenWrt pin, never a local checkpoint or a different remote branch.
 check_diagnostic_source() {
-    local repo=$1 revision=$2 pin=$3 ref head remote
+    local repo=$1 revision=$2 pin=$3 ref
     local -a refs
-    [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || fail 'full source revision required'
     mapfile -t refs < <(sed -n 's/^WIRELESS_REDOX_SOURCE_REF:=//p' "$pin")
     [[ ${#refs[@]} == 1 ]] || fail 'one diagnostic source ref required'
     ref=${refs[0]}
     [[ "$ref" == refs/heads/integration/wave7-* ]] || fail 'invalid diagnostic integration ref'
-    git check-ref-format "$ref" || fail 'invalid diagnostic integration ref'
-    remote=$(git -C "$repo" ls-remote --refs --exit-code origin "$ref") ||
-        fail 'diagnostic integration ref is not published'
-    head=${remote%%$'\t'*}
-    [[ "$head" =~ ^[0-9a-f]{40}$ && "$remote" == "$head"$'\t'"$ref" ]] ||
-        fail 'ambiguous remote integration head'
-    git -C "$repo" fetch --no-tags --no-write-fetch-head origin "$head" ||
-        fail 'cannot fetch observed integration head'
-    test "$(git -C "$repo" cat-file -t "$revision")" = commit ||
-        fail 'source revision is not a commit'
-    git -C "$repo" merge-base --is-ancestor "$revision" "$head" ||
-        fail 'source is not the pinned remote integration history'
-    printf '%s\t%s\n' "$head" "$ref"
+    check_remote_source "$repo" "$revision" "$ref"
 }
 
 # A newly added patch or source file is just as significant as a tracked
