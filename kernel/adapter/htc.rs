@@ -32,6 +32,8 @@ use super::{
     streaming::{self, CpuPacket, DeviceRef},
 };
 
+#[path = "ath12k_production/clock_telemetry.rs"]
+pub(crate) mod clock_telemetry;
 #[path = "management.rs"]
 pub(crate) mod management;
 

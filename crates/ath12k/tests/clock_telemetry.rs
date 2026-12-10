@@ -4,10 +4,10 @@ use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ath12k::{
     clock_telemetry::{
         Binding, CompletionObservation, CompletionRing, Correction, CounterCoordinate, Error,
-        MloOffset, OffsetEncoding, OffsetFormat, OffsetSense, OffsetWordOrder, Origin,
-        PacketBinding, PacketEvidence, PacketField, PacketSource, ReceivedOffset, ReceivedSnapshot,
-        Selector, Snapshot, SnapshotBinding, SnapshotCounters, SnapshotMeasurement, SnapshotMode,
-        SnapshotRoute, SnapshotSelectors,
+        FractionalTreatment, MloOffset, OffsetEncoding, OffsetFormat, OffsetSense, OffsetTracker,
+        OffsetWordOrder, Origin, PacketBinding, PacketEvidence, PacketField, PacketSource,
+        ReceivedOffset, ReceivedSnapshot, Selector, Snapshot, SnapshotBinding, SnapshotCounters,
+        SnapshotMeasurement, SnapshotMode, SnapshotRoute, SnapshotSelectors,
     },
     htc::Endpoint,
     htt,
@@ -16,7 +16,10 @@ use wireless_ath12k::{
     wbm::Completion,
 };
 use wireless_mac80211::{
-    clock_correlation::{Boundary, Class, CrossTime, Direction, Domain, Radio, Sample},
+    clock_correlation::{
+        Boundary, Class, CrossTime, Direction, Domain, Interval, Limits, Radio, Sample, Slot,
+        Workspace,
+    },
     telemetry::{Clock, Stamp},
 };
 
@@ -119,9 +122,12 @@ fn binding() -> TestResult<Binding> {
 }
 
 const fn correction() -> Correction {
+    let Ok(residual_ns) = Interval::new(-250, 500) else {
+        unreachable!()
+    };
     Correction {
-        adjustment_ns: 125,
-        uncertainty_ns: 375,
+        fractional: FractionalTreatment::External,
+        residual_ns,
     }
 }
 
@@ -1533,5 +1539,258 @@ fn original_negative_offset_reconciles_beacons_after_cold_boot() -> TestResult {
     assert_eq!(qcn.timestamp, 615_014_404);
     assert_ne!(615_014_404_u64.wrapping_add(displacement), qcn.timestamp);
     assert_eq!(report.offset_clocks_bits(), 59);
+    Ok(())
+}
+
+// Two further original reports from the same cold-boot beacon receipt:
+// timing payload offsets 15004 and 85060, independent synchronization events.
+const REBOOT_OFFSET_SECOND: [u8; 32] = [
+    0x28, 0x01, 0xa0, 0, 0xe4, 0x80, 0xab, 0x24, 0, 0, 0, 0, 0xa2, 0x62, 0xe0, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0x3b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+const REBOOT_OFFSET_LAST: [u8; 32] = [
+    0x28, 0x01, 0xa0, 0, 0x0d, 0x94, 0x25, 0x25, 0, 0, 0, 0, 0xa2, 0x62, 0xe0, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0x3b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+#[test]
+fn fractional_interpretations_enclose_exact_physical_tick_magnitudes() -> TestResult {
+    use FractionalTreatment::{Add, EitherDirectionOrApplied, External, Subtract};
+    for (bytes, lower, upper) in [(BEACON_OFFSET, 518, 519), (REBOOT_OFFSET, 368, 369)] {
+        let report = checked(MloOffset::parse(&bytes))?;
+        for (fractional, lo, hi) in [
+            (Add, lower, upper),
+            (Subtract, -upper, -lower),
+            (EitherDirectionOrApplied, -upper, upper),
+            (External, 0, 0),
+        ] {
+            let correction = Correction {
+                fractional,
+                residual_ns: checked(Interval::new(-250, 500))?,
+            };
+            assert_eq!(
+                checked(correction.bounds(report))?,
+                checked(Interval::new(lo - 250, hi + 500))?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fractional_magnitude_rounds_outward_without_assuming_a_fixed_mac_frequency() -> TestResult {
+    for frequency in [1_u16, 3, 160, 240, 320, u16::MAX] {
+        for ticks in [0_u32, u32::from(frequency / 2), u32::from(frequency - 1)] {
+            let mut bytes = REBOOT_OFFSET;
+            bytes[2..4].copy_from_slice(&frequency.to_le_bytes());
+            bytes[20..24].copy_from_slice(&ticks.to_le_bytes());
+            let report = checked(MloOffset::parse(&bytes))?;
+            let correction = Correction {
+                fractional: FractionalTreatment::Add,
+                residual_ns: Interval::ZERO,
+            };
+            let bounds = checked(correction.bounds(report))?;
+            let numerator = i128::from(ticks) * 1000;
+            assert!(bounds.lower() * i128::from(frequency) <= numerator);
+            assert!(bounds.upper() * i128::from(frequency) >= numerator);
+            assert!(bounds.width() <= 1);
+            let negative = checked(
+                Correction {
+                    fractional: FractionalTreatment::Subtract,
+                    ..correction
+                }
+                .bounds(report),
+            )?;
+            assert_eq!(negative.lower(), -bounds.upper());
+            assert_eq!(negative.upper(), -bounds.lower());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_fractional_magnitude_and_overflow_are_not_silently_truncated() -> TestResult {
+    let correction = Correction {
+        fractional: FractionalTreatment::Add,
+        residual_ns: Interval::ZERO,
+    };
+    for (frequency, ticks) in [(0_u16, 0_u32), (160, 160), (160, u32::MAX)] {
+        let mut bytes = REBOOT_OFFSET;
+        bytes[2..4].copy_from_slice(&frequency.to_le_bytes());
+        bytes[20..24].copy_from_slice(&ticks.to_le_bytes());
+        let report = checked(MloOffset::parse(&bytes))?;
+        assert_eq!(correction.bounds(report), Err(Error::Counter));
+        assert_eq!(
+            checked(
+                Correction {
+                    fractional: FractionalTreatment::External,
+                    ..correction
+                }
+                .bounds(report)
+            )?,
+            Interval::ZERO
+        );
+    }
+    let report = checked(MloOffset::parse(&REBOOT_OFFSET))?;
+    let overflow = Correction {
+        residual_ns: checked(Interval::new(i128::MAX - 1, i128::MAX))?,
+        ..correction
+    };
+    assert_eq!(
+        overflow.bounds(report),
+        Err(Error::Correlation(
+            wireless_mac80211::clock_correlation::Error::Overflow
+        ))
+    );
+    Ok(())
+}
+
+fn cold_boot_binding() -> TestResult<Binding> {
+    let (global, local) = domains();
+    checked(Binding::new(
+        ingress(),
+        Selector {
+            chip: 0,
+            pdev_mask: 1,
+        },
+        NonZeroU16::new(160).ok_or("MHz")?,
+        radio(),
+        global,
+        local,
+        OffsetFormat {
+            order: OffsetWordOrder::LowThenHigh,
+            encoding: OffsetEncoding::TwosComplement,
+            sense: OffsetSense::LocalMinusGlobal,
+        },
+    ))
+}
+
+fn received_offset(bytes: &[u8]) -> TestResult<ReceivedOffset> {
+    Ok(ReceivedOffset::new(
+        Origin::Radio(ingress()),
+        checked(MloOffset::parse(bytes))?,
+    ))
+}
+
+const fn fit_limits() -> Limits {
+    // Test coverage assumptions, not physically measured oscillator bounds.
+    Limits {
+        drift_ppb: 10_000,
+        wander_ppb: 0,
+        outliers: 0,
+        min_span_ns: 1_000_000_000,
+        extrapolation_ns: 0,
+    }
+}
+
+#[test]
+fn repeated_sync_is_not_an_independent_estimator_constraint() -> TestResult {
+    use wireless_mac80211::clock_correlation::Error as SharedError;
+    let mut slots = [Slot::EMPTY; 4];
+    let mut scratch = [Workspace::EMPTY; 6];
+    let first = received_offset(&REBOOT_OFFSET)?;
+    let second = received_offset(&REBOOT_OFFSET_SECOND)?;
+    let correction = correction();
+    let mut tracker = checked(OffsetTracker::new(
+        cold_boot_binding()?,
+        first,
+        correction,
+        fit_limits(),
+        &mut slots,
+    ))?;
+    for _ in 0..10 {
+        assert_eq!(checked(tracker.push(first, correction))?, None);
+    }
+    assert_eq!(tracker.len(), 1);
+    assert_eq!(
+        tracker.fit(&mut scratch),
+        Err(Error::Correlation(SharedError::InsufficientEvidence))
+    );
+    let changed = Correction {
+        residual_ns: Interval::ZERO,
+        ..correction
+    };
+    assert_eq!(
+        tracker.push(first, changed),
+        Err(Error::Correlation(SharedError::Inconsistent))
+    );
+    assert_eq!(tracker.len(), 1);
+    assert!(checked(tracker.push(second, correction))?.is_some());
+    assert_eq!(
+        tracker.push(first, correction),
+        Err(Error::Correlation(SharedError::OutOfOrder))
+    );
+    assert_eq!(tracker.len(), 2);
+    let stale = Ingress {
+        boot: BootIdentity {
+            generation: nz(3),
+            ..ingress().boot
+        },
+        ..ingress()
+    };
+    assert_eq!(
+        tracker.push(
+            ReceivedOffset::new(
+                Origin::Radio(stale),
+                checked(MloOffset::parse(&REBOOT_OFFSET_LAST))?
+            ),
+            correction
+        ),
+        Err(Error::Identity)
+    );
+    assert_eq!(tracker.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn fitted_cold_boot_mapping_covers_held_out_original_beacon() -> TestResult {
+    use wireless_ieee80211::discovery::Observation as Beacon;
+    // This is an independent held-out frame, not one of the input sync reports.
+    // Original raw beacon prefix and PPDU 59, payload offset 15520.
+    let prefix = [
+        0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x70, 0x5a, 0x6f, 0x5a, 0xbb, 0x16,
+        0x70, 0x5a, 0x6f, 0x5a, 0xbb, 0x16, 0xb0, 0x73, 0x05, 0x40, 0x8c, 0x24, 0, 0, 0, 0, 0x64,
+        0, 0x31, 0x04,
+    ];
+    let beacon = checked(Beacon::parse(&prefix))?;
+    assert_eq!(beacon.timestamp, 613_171_205);
+    let mut slots = [Slot::EMPTY; 4];
+    let mut scratch = [Workspace::EMPTY; 6];
+    let correction = Correction {
+        fractional: FractionalTreatment::EitherDirectionOrApplied,
+        residual_ns: checked(Interval::new(-1000, 1000))?,
+    };
+    let mut tracker = checked(OffsetTracker::new(
+        cold_boot_binding()?,
+        received_offset(&REBOOT_OFFSET)?,
+        correction,
+        fit_limits(),
+        &mut slots,
+    ))?;
+    for bytes in [REBOOT_OFFSET_SECOND, REBOOT_OFFSET_LAST] {
+        assert!(checked(tracker.push(received_offset(&bytes)?, correction))?.is_some());
+    }
+    let mapping = checked(tracker.fit(&mut scratch))?;
+    assert_eq!(mapping.sample_count(), 3);
+    let (global, local) = domains();
+    let projected = checked(mapping.project(CrossTime::point(Stamp {
+        clock: global.clock,
+        ticks: 615_243_107,
+    })))?;
+    assert!(
+        checked(projected.relative_to(Stamp {
+            clock: local.clock,
+            ticks: beacon.timestamp
+        }))?
+        .contains(0)
+    );
+    // The packet cannot be translated outside the explicitly admitted horizon.
+    assert_eq!(
+        mapping.project(CrossTime::point(Stamp {
+            clock: global.clock,
+            ticks: 624_000_000
+        })),
+        Err(wireless_mac80211::clock_correlation::Error::OutsideValidity)
+    );
     Ok(())
 }

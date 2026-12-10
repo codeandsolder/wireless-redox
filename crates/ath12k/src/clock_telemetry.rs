@@ -9,7 +9,8 @@ use crate::{dp_hw, htc::Endpoint, monitor_telemetry, transport, wbm, wmi};
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_mac80211::{
     clock_correlation::{
-        self, Boundary, Class, CrossTime, Direction, Domain, PacketTimestamp, Pair, Radio, Sample,
+        self, Boundary, Class, CrossTime, Direction, Domain, Estimator, Interval, Limits, Mapping,
+        PacketTimestamp, Pair, Radio, Sample, Slot, Workspace,
     },
     telemetry::Stamp,
 };
@@ -45,7 +46,7 @@ pub enum Error {
     Clock,
     /// Offset cannot be represented unambiguously in the clock domain.
     Offset,
-    /// Original snapshot counter width or exact coordinate does not match.
+    /// Original hardware counter width, magnitude or exact coordinate does not match.
     Counter,
     /// Shared clock interval validation failed.
     Correlation(clock_correlation::Error),
@@ -681,18 +682,78 @@ pub struct OffsetFormat {
     pub sense: OffsetSense,
 }
 
+/// How an independently qualified fractional offset affects the local anchor.
+///
+/// No sign is inferred from the sign of the whole-microsecond displacement.
+/// The producer's clock ticks and reported MHz establish a magnitude only
+/// after the fractional field has independently been qualified as such.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FractionalTreatment {
+    /// All residual correction, including fractional and periodic effects,
+    /// is established externally; do not interpret the raw fractional field.
+    External,
+    /// Add the independently qualified fractional magnitude.
+    Add,
+    /// Subtract the independently qualified fractional magnitude.
+    Subtract,
+    /// The magnitude is qualified, but its direction or prior application
+    /// is not. Enclose both signs and zero instead of choosing one.
+    EitherDirectionOrApplied,
+}
+
 /// Qualified residual correction and measurement error for this report.
 ///
-/// Account for the original clock-tick offset and compensation fields,
-/// including whether firmware already applied them. The caller must
-/// establish these semantics for the exact report and boot; zero
-/// adjustment is not an automatic default.
+/// The interval covers all other errors, including compensation timer
+/// phase, counter quantization and capture skew, under the caller's
+/// independently established measurement assumptions. It is not a
+/// calibration inferred from the firmware words.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Correction {
-    /// Signed adjustment to the reconstructed local anchor in nanoseconds.
-    pub adjustment_ns: i64,
-    /// Bound on residual synchronization and conversion error in nanoseconds.
-    pub uncertainty_ns: u64,
+    /// Explicit interpretation of the original fractional field.
+    pub fractional: FractionalTreatment,
+    /// Inclusive residual interval in nanoseconds relative to the integer anchor.
+    pub residual_ns: Interval,
+}
+
+impl Correction {
+    /// Combine the exact rational sub-us magnitude with the qualified
+    /// residual interval, rounding each outer endpoint away from the value.
+    ///
+    /// # Errors
+    /// A zero frequency, non-sub-us magnitude under the chosen interpretation,
+    /// or overflow while applying the residual bounds.
+    pub fn bounds(self, report: MloOffset) -> Result<Interval, Error> {
+        let (lo, hi) = if self.fractional == FractionalTreatment::External {
+            (0, 0)
+        } else {
+            let frequency = u64::from(report.mac_frequency_mhz());
+            let ticks = u64::from(report.offset_clocks_bits());
+            if frequency == 0 || ticks >= frequency {
+                return Err(Error::Counter);
+            }
+            // MHz gives ticks per microsecond. The u32 wire field times
+            // 1000 is representable in u64, including its rounding term.
+            let ns = ticks * 1000;
+            let floor = i128::from(ns / frequency);
+            let ceil = i128::from(ns.div_ceil(frequency));
+            match self.fractional {
+                FractionalTreatment::External => (0, 0),
+                FractionalTreatment::Add => (floor, ceil),
+                FractionalTreatment::Subtract => (-ceil, -floor),
+                FractionalTreatment::EitherDirectionOrApplied => (-ceil, ceil),
+            }
+        };
+        Ok(Interval::new(
+            self.residual_ns
+                .lower()
+                .checked_add(lo)
+                .ok_or(clock_correlation::Error::Overflow)?,
+            self.residual_ns
+                .upper()
+                .checked_add(hi)
+                .ok_or(clock_correlation::Error::Overflow)?,
+        )?)
+    }
 }
 
 /// Exact boot-bound clock domains for a qualified HTT timing source.
@@ -789,18 +850,17 @@ impl Binding {
             clock: self.pair.target().clock,
             ticks: source.ticks.wrapping_add_signed(delta),
         };
-        let sample = Sample::point(
-            source,
-            target,
-            correction.adjustment_ns,
-            correction.uncertainty_ns,
-        );
+        let sample = Sample {
+            source: CrossTime::point(source),
+            target: CrossTime::new(target, correction.bounds(report)?),
+        };
         sample.target.tick_bounds()?;
         Ok(Observation {
             ingress,
             report,
             pair: self.pair,
             format: self.format,
+            correction,
             sample,
         })
     }
@@ -817,8 +877,119 @@ pub struct Observation {
     pub pair: Pair,
     /// Independently qualified producer format used to reconstruct the anchor.
     pub format: OffsetFormat,
+    /// Explicit fractional and residual interpretation.
+    pub correction: Correction,
     /// Shared estimator input with residual uncertainty.
     pub sample: Sample,
+}
+
+/// One qualified HTT timing stream and its bounded fitting window.
+///
+/// Caller-owned storage avoids allocation in the hardware ingress path.
+/// A fresh firmware boot, radio or clock incarnation needs a new tracker.
+/// Repeated indications for the same synchronization interrupt do not
+/// create another independent estimator constraint.
+#[derive(Debug)]
+pub struct OffsetTracker<S> {
+    binding: Binding,
+    estimator: Estimator<S>,
+    last: Sample,
+}
+
+impl<S: AsRef<[Slot]> + AsMut<[Slot]>> OffsetTracker<S> {
+    /// Start a new window with its first qualified observation.
+    ///
+    /// # Errors
+    /// Invalid original report, independent correction, clock anchors,
+    /// estimator limits or caller storage.
+    pub fn new(
+        binding: Binding,
+        received: ReceivedOffset,
+        correction: Correction,
+        limits: Limits,
+        slots: S,
+    ) -> Result<Self, Error> {
+        let observation = binding.observe(received, correction)?;
+        let sample = observation.sample;
+        let mut estimator = Estimator::new(
+            observation.pair,
+            sample.source.anchor(),
+            sample.target.anchor(),
+            limits,
+            slots,
+        )?;
+        estimator.push(sample)?;
+        Ok(Self {
+            binding,
+            estimator,
+            last: sample,
+        })
+    }
+
+    /// Admit a new synchronization interrupt, preserving the original
+    /// report and complete measurement interval.
+    ///
+    /// An exact repeated sample is not counted. Different bounds or
+    /// displacement for the same interrupt are inconsistent rather than
+    /// independent measurements. Rejection leaves the window unchanged.
+    ///
+    /// # Errors
+    /// Wrong route or incarnation, invalid correction, conflicting
+    /// observation at the same synchronization coordinate, or out-of-order
+    /// sample.
+    pub fn push(
+        &mut self,
+        received: ReceivedOffset,
+        correction: Correction,
+    ) -> Result<Option<Observation>, Error> {
+        let observation = self.binding.observe(received, correction)?;
+        let sample = observation.sample;
+        if sample.source.anchor() == self.last.source.anchor() {
+            if sample == self.last {
+                return Ok(None);
+            }
+            return Err(clock_correlation::Error::Inconsistent.into());
+        }
+        self.estimator.push(sample)?;
+        self.last = sample;
+        Ok(Some(observation))
+    }
+
+    /// Number of independent synchronization observations in the window.
+    #[must_use = "inspect the current fitting window"]
+    pub const fn len(&self) -> usize {
+        self.estimator.len()
+    }
+
+    /// Whether the current window has no observations.
+    #[must_use = "inspect the current fitting window"]
+    pub const fn is_empty(&self) -> bool {
+        self.estimator.is_empty()
+    }
+
+    /// Required fitting scratch for a full caller-selected sample window.
+    ///
+    /// # Errors
+    /// The pairwise workspace extent cannot be represented.
+    pub fn required_workspace(capacity: usize) -> Result<usize, Error> {
+        Ok(Estimator::<S>::required_workspace(capacity)?)
+    }
+
+    /// Retire the entire binding and recover its caller-owned sample storage.
+    /// A new clock incarnation must initialize a new empty window.
+    #[must_use = "reuse or release the retired sample storage"]
+    pub fn into_storage(self) -> S {
+        self.estimator.into_storage()
+    }
+
+    /// Fit the shared uncertainty-aware mapping using caller-owned scratch.
+    ///
+    /// # Errors
+    /// Insufficient independent samples or span, invalid constraints, or
+    /// insufficient scratch. The result remains bounded by its validity.
+    pub fn fit(&self, scratch: &mut [Workspace]) -> Result<Mapping, Error> {
+        Ok(self.estimator.fit(scratch)?)
+    }
 }
 
 /// Exact hardware field, rather than an inferred common TSF clock.
