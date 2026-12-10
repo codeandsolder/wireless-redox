@@ -99,6 +99,20 @@ pub trait EngineIo {
     fn delay_us(&mut self, microseconds: u32);
 }
 
+/// Physical retirement of the exact timing latch after engine cleanup.
+pub trait ReportIo: EngineIo {
+    /// Atomically revalidate the supplied owner, acknowledge only its latch,
+    /// and verify that the ready indication actually clears.
+    ///
+    /// The platform must serialize retirement against reset, route changes,
+    /// and admission of another latch. On uncertain write or readback,
+    /// require recovery; never retry against an unidentified latch.
+    ///
+    /// # Errors
+    /// Owner mismatch, uncertain acknowledgement or lost physical ownership.
+    fn acknowledge(&mut self, owner: EngineOwner) -> Result<(), Self::Error>;
+}
+
 /// Original retained residual scratch for the ordinary estimator.
 ///
 /// The first stage does not update this history. A newly owned engine
@@ -648,6 +662,15 @@ impl EngineTransaction {
         io: &mut I,
         units: NonZeroU32,
     ) -> Result<EngineProgress, EngineFailure<I::Error>> {
+        self.advance_inner(io, units, true)
+    }
+
+    fn advance_inner<I: EngineIo>(
+        &mut self,
+        io: &mut I,
+        units: NonZeroU32,
+        retain_on_finish: bool,
+    ) -> Result<EngineProgress, EngineFailure<I::Error>> {
         if self.phase == Phase::Done {
             return Err(EngineFailure::Rejected(EngineFault::Terminated));
         }
@@ -678,8 +701,10 @@ impl EngineTransaction {
                     self.history.residual = None;
                     return Err(EngineFailure::Cleanup(error));
                 }
-                tx.io
-                    .retain_coefficients(tx.banks, self.coefficients.image());
+                if retain_on_finish {
+                    tx.io
+                        .retain_coefficients(tx.banks, self.coefficients.image());
+                }
                 return Ok(EngineProgress::Complete(EngineMeasurement {
                     estimate,
                     passes: self.pass,
@@ -773,6 +798,36 @@ pub struct ReportMeasurement {
     pub correction: TimestampCorrection,
     /// Exact coefficient image used by this completed transaction.
     pub image: CoefficientImage,
+    /// Prospective residual for diagnostic replay only, before retirement.
+    pub residual: u32,
+}
+
+/// A measured report whose exact physical latch was retired.
+///
+/// The receipt is single-use and cannot be constructed from a copied
+/// prospective measurement. It does not establish calibrated ranging
+/// or independently prove peer-session identity.
+#[derive(Debug)]
+pub struct RetiredReport {
+    measurement: ReportMeasurement,
+    history: EngineHistory,
+}
+
+impl RetiredReport {
+    /// Retired measurement and retained residual for the same verified epoch.
+    #[must_use]
+    pub const fn into_parts(self) -> (ReportMeasurement, EngineHistory) {
+        (self.measurement, self.history)
+    }
+}
+
+/// Failure to retire the report without guessing its physical identity.
+#[derive(Debug, Eq, PartialEq)]
+pub enum RetirementError<E> {
+    /// No successful completed measurement exists.
+    Incomplete,
+    /// The owner could not establish successful physical acknowledgement.
+    Acknowledge(E),
 }
 
 /// Bounded progress of the combined report transaction.
@@ -792,6 +847,7 @@ pub enum ReportProgress {
 pub struct ReportTransaction {
     engine: EngineTransaction,
     input: ReportInput,
+    completed: Option<ReportMeasurement>,
 }
 
 impl ReportTransaction {
@@ -820,7 +876,11 @@ impl ReportTransaction {
             return Err(history);
         };
         let engine = EngineTransaction::new(owner, decoded, history, poll_budget)?;
-        Ok(Self { engine, input })
+        Ok(Self {
+            engine,
+            input,
+            completed: None,
+        })
     }
 
     /// Drive the same owned report through bounded estimator work.
@@ -832,7 +892,8 @@ impl ReportTransaction {
         io: &mut I,
         units: NonZeroU32,
     ) -> Result<ReportProgress, EngineFailure<I::Error>> {
-        match self.engine.advance(io, units)? {
+        self.completed = None;
+        match self.engine.advance_inner(io, units, false)? {
             EngineProgress::Pending => Ok(ReportProgress::Pending),
             EngineProgress::Complete(measurement) => {
                 let correction = TimestampCorrection::calculate(
@@ -843,15 +904,44 @@ impl ReportTransaction {
                     self.input.bias,
                 )
                 .ok_or(EngineFailure::Rejected(EngineFault::Input))?;
-                Ok(ReportProgress::Complete(ReportMeasurement {
+                let result = ReportMeasurement {
                     owner: self.engine.owner,
                     report: self.input.report,
                     measurement,
                     correction,
                     image: self.engine.coefficients.image(),
-                }))
+                    residual: self
+                        .engine
+                        .history
+                        .residual
+                        .ok_or(EngineFailure::Rejected(EngineFault::Input))?,
+                };
+                self.completed = Some(result);
+                Ok(ReportProgress::Complete(result))
             }
         }
+    }
+
+    /// Consume the completed transaction and retire its exact physical latch.
+    ///
+    /// The coefficient certificate and residual are returned only after
+    /// verified acknowledgement. A failed ACK consumes the transaction and
+    /// leaves no reusable certificate or history; require device recovery.
+    ///
+    /// # Errors
+    /// Incomplete measurement (requires engine recovery) or failed physical acknowledgement.
+    pub fn retire<I: ReportIo>(
+        self,
+        io: &mut I,
+    ) -> Result<RetiredReport, RetirementError<I::Error>> {
+        let measurement = self.completed.ok_or(RetirementError::Incomplete)?;
+        io.acknowledge(measurement.owner)
+            .map_err(RetirementError::Acknowledge)?;
+        io.retain_coefficients(self.engine.input.banks, measurement.image);
+        Ok(RetiredReport {
+            measurement,
+            history: self.engine.into_history(),
+        })
     }
 
     /// Abort the owned engine before releasing the latch.
@@ -859,12 +949,16 @@ impl ReportTransaction {
     /// # Errors
     /// Ownership or cleanup failed, requiring device recovery.
     pub fn cancel<I: EngineIo>(&mut self, io: &mut I) -> Result<(), EngineFault<I::Error>> {
+        self.completed = None;
         self.engine.cancel(io)
     }
 
-    /// Recover residual history subject to the original ownership contract.
-    #[must_use = "retain history only for the same verified hardware epoch"]
-    pub fn into_history(self) -> EngineHistory {
+    /// Discard an unretired report, returning invalid history.
+    ///
+    /// The platform must explicitly recover any pending engine and latch.
+    #[must_use = "an unretired report cannot establish residual history"]
+    pub fn into_history(mut self) -> EngineHistory {
+        self.engine.history.residual = None;
         self.engine.into_history()
     }
 }
