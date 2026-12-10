@@ -618,16 +618,23 @@ def verify(receipt, mode):
                         require(first - part[i-1][5] <= gap, "underreported sampling gap")
                     if n == 1:
                         require(last - first <= read, "underreported read interval")
+                baseline = samples[m,"0"][1][:2]
                 coverage = bool(part and 0 < begin <= end <= ns
                                 and part[0][4] < begin and end <= part[-1][5]
+                                and part[0][1:3] == baseline
                                 and overflow == invalid == "0")
                 if result == "0":
                     require(0 < begin <= end <= ns and part, "missing submitted command interval")
-                # A sequential pair is not an atomic register snapshot. Only runs
-                # wholly within the transaction can demonstrate temporal activity.
-                inside = [r for r in part if begin <= r[4] <= r[5] <= end] if begin else []
+                # Each run's first pair finishes no later than first+max_read.
+                # A run spanning the return may still contain an interior pair.
+                # Sequential reads are not atomic; this is temporal activity only.
+                inside = [r for r in part if begin <= r[4] and r[4] + read <= end]
                 observed = [(hex(c),hex(st),n) for _,c,st,n,_,_ in inside]
-                print(f"{m}: concurrent cache samples={count}, runs={nruns}, max-gap={gap} ns, max-read={read} ns, full-interval={coverage}, interior={observed}; diagnostic only")
+                fresh = [hex(st) for _,c,st,_,_,_ in inside
+                         if not c & ~3 and not st & ~0x3fffffff
+                         and not st & 0x600
+                         and (st & 0x801 != 1 or (st ^ baseline[1]) & 0x3ff000)]
+                print(f"{m}: concurrent cache samples={count}, runs={nruns}, max-gap={gap} ns, max-read={read} ns, full-interval={coverage}, interior={observed}, fresh-candidate-status={fresh if coverage else 'unqualified'}; diagnostic only")
     events = re.findall(r"^.*?\s(\d+\.\d+): (.+)$", trace, re.MULTILINE)
     require(len(events) == entries, "missing trace lines")
     start = Decimal(one(r"\s(\d+\.\d+): tracing_mark_write: group-unbind-start$", trace))
