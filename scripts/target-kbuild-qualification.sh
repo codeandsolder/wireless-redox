@@ -7,6 +7,9 @@
 #        MAKE_COMMAND [original target kernel arguments...]
 #        wave7-diagnostic-package OPENWRT KERNEL DIAGNOSTIC_APK SCRATCH
 #        wave7-package OPENWRT KERNEL DIAGNOSTIC_APK WPAD_APK COMMON_APK SCRATCH
+#        wave7-userspace OPENWRT KERNEL WPAD_APK COMMON_APK SCRATCH
+#        wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK
+#            REBUILD_RECEIPT REGDB_APK DFS_APK NAND_SYSUPGRADE RAM_FIT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH
 set -eu
 
 # Use the actual Wave7 OpenWrt checkout's authoritative diagnostic APK
@@ -16,16 +19,22 @@ wave7_preflight() (
     phase=$1
     shift
     case "$phase:$#" in
-        diagnostic:4|complete:6) ;;
+        diagnostic:4|complete:6|userspace:5|production:15) ;;
         *) echo "usage: $0 wave7-diagnostic-package OPENWRT KERNEL DIAGNOSTIC_APK SCRATCH" >&2
            echo "       $0 wave7-package OPENWRT KERNEL DIAGNOSTIC_APK WPAD_APK COMMON_APK SCRATCH" >&2
+           echo "       $0 wave7-userspace OPENWRT KERNEL WPAD_APK COMMON_APK SCRATCH" >&2
+           echo "       $0 wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK REBUILD_RECEIPT REGDB_APK DFS_APK NAND_SYSUPGRADE RAM_FIT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
            exit 2 ;;
     esac
+    scripts=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
     tree=$(realpath "$1")
     kernel=$(realpath "$2")
-    diagnostic=$(realpath "$3")
-    shift 3
-    if [ "$phase" = complete ]; then
+    shift 2
+    if [ "$phase" != userspace ]; then
+        wireless_apk=$(realpath "$1")
+        shift
+    fi
+    if [ "$phase" != diagnostic ]; then
         wpad=$(realpath "$1")
         common=$(realpath "$2")
         shift 2
@@ -33,13 +42,27 @@ wave7_preflight() (
             echo "ordinary wpad and hostapd-common APKs required" >&2; exit 1;
         }
     fi
+    if [ "$phase" = production ]; then
+        receipt=$(realpath "$1")
+        regdb=$(realpath "$2")
+        dfs_apk=$(realpath "$3")
+        image=$(realpath "$4")
+        ram_fit=$(realpath "$5")
+        archive=$(realpath "$6")
+        source_revision=$7
+        module=$8
+        layout=$9
+        shift 9
+    fi
     scratch=$(realpath "$1")
     cd "$tree"
     config="$tree/.config"
     apk="$tree/staging_dir/host/bin/apk"
     verifier="$tree/scripts/wave7/host/verify-native-wireless-package.sh"
-    test -x "$apk" && test -x "$verifier"
-    test -s "$diagnostic"
+    test -x "$apk"
+    if [ "$phase" != userspace ]; then
+        test -s "$wireless_apk"
+    fi
     work=$(mktemp -d "$scratch/native-wave7-preflight.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
     trap 'exit 1' HUP INT TERM
@@ -69,11 +92,57 @@ wave7_preflight() (
     printf 'OpenWrt revision: '
     revision=$(git rev-parse HEAD)
     printf '%s\n' "$revision"
-    sha256sum "$config" "$kernel/.config" "$kernel/Module.symvers" "$diagnostic" > "$work/inputs.sha256"
-    if [ "$phase" = complete ]; then
+    sha256sum "$config" "$kernel/.config" "$kernel/Module.symvers" > "$work/inputs.sha256"
+    if [ "$phase" != userspace ]; then
+        sha256sum "$wireless_apk" >> "$work/inputs.sha256"
+    else
+        # Use the same exact production-profile predicate as the image gate.
+        bash -c 'source "$1"; selected_profile "$2" kmod-wireless-redox-ath12k;
+            check_kernel_crypto "$3"; check_kernel_frame_gate "$3"' \
+            sh "$scripts/wave7-production-package.sh" "$config" "$kernel/.config"
+        "$tree/scripts/wave7/host/check-native-regdb-kernel.sh" "$kernel"
+    fi
+    if [ "$phase" = userspace ] || [ "$phase" = production ]; then
+        # The production image gate also compares this key to its installed
+        # trust anchor. Standalone preflight authenticates the build inputs.
+        test -z "$(git -C "$tree" status --porcelain=v1 --untracked-files=all)"
+        test -f "$tree/public-key.pem" && test ! -L "$tree/public-key.pem"
+        mkdir "$work/keys"
+        cp "$tree/public-key.pem" "$work/keys/"
+        sha256sum "$tree/public-key.pem" >> "$work/inputs.sha256"
+        "$apk" --keys-dir "$work/keys" --network=no --logfile=no verify "$wpad" "$common"
+    fi
+    if [ "$phase" != diagnostic ]; then
         sha256sum "$wpad" "$common" "$tree/tmp/.packageinfo" >> "$work/inputs.sha256"
     fi
-    "$verifier" "$config" "$kernel" "$diagnostic" "$apk" "$work"
+    if [ "$phase" = production ]; then
+        # The real NAND FIT uses KDIR/vmlinux (not the subsequently relinked
+        # initramfs kernel). Bind the emitted artifact to that normal build.
+        band=$("$tree/scripts/wave7/stage-firmware.sh" selected-band "$config")
+        normal_kernel="$(dirname "$kernel")/vmlinux"
+        normal_dtb="$(dirname "$kernel")/image-ipq5332-acer-wave7-native-$band.dtb"
+        ram_dtb="$(dirname "$kernel")/image-ipq5332-acer-wave7-native-$band-initramfs.dtb"
+        uv run --offline --no-project python -B "$tree/scripts/wave7/host/verify-wave7-native-rf.py" \
+            "$band" "$normal_dtb" "$ram_dtb"
+        sha256sum "$image" "$normal_kernel" "$normal_dtb" >> "$work/inputs.sha256"
+        "$tree/scripts/wave7/host/extract-wave7-sysupgrade.sh" \
+            "$image" "$tree/staging_dir/host/bin" "$normal_kernel" "$normal_dtb" "$work/nand"
+        image_root="$work/nand/root"
+        "$tree/scripts/wave7/host/verify-wave7-apk-signatures.sh" "$tree" "$image_root" "$work" \
+            "$wireless_apk" "$receipt/first.apk" "$receipt/second.apk" "$wpad" "$common" "$dfs_apk"
+        sha256sum "$regdb" "$dfs_apk" >> "$work/inputs.sha256"
+        "$tree/scripts/wave7/host/verify-wave7-regdb.sh" "$tree" "$kernel" "$regdb" "$image_root" "$work"
+        ram_kernel="$(dirname "$kernel")/vmlinux-initramfs"
+        ram_debug="$(dirname "$kernel")/vmlinux-initramfs.debug"
+        sha256sum "$ram_fit" "$ram_kernel" "$ram_debug" "$ram_dtb" >> "$work/inputs.sha256"
+        "$tree/scripts/wave7/host/verify-wave7-ram-fit.sh" \
+            "$ram_fit" "$ram_kernel" "$ram_debug" "$ram_dtb" "$image_root" "$work"
+        "$scripts/wave7-production-package.sh" "$tree" "$kernel" "$wireless_apk" "$dfs_apk" \
+            "$receipt" "$image_root" "$archive" "$source_revision" "$module" "$layout" "$work"
+    elif [ "$phase" != userspace ]; then
+        test -x "$verifier"
+        "$verifier" "$config" "$kernel" "$wireless_apk" "$apk" "$work"
+    fi
     if [ "$phase" = diagnostic ]; then
         test "$(git rev-parse HEAD)" = "$revision"
         sha256sum -c "$work/inputs.sha256"
@@ -166,13 +235,58 @@ wave7_preflight() (
     for package in "$wpad" "$common"; do
         cmp -s "$package" "$work/repo/${package##*/}"
     done
+    if [ "$phase" = production ]; then
+        bash -c 'source "$1"; check_installed_package_identities "$2" "$3" "$4" "$5" "$6"' \
+            sh "$scripts/wave7-production-package.sh" "$apk" "$image_root" "$work/repo" "$work/keys" "$work"
+        uv run --offline --no-project python -B "$scripts/wave7-userspace-closure.py" \
+            "$image_root" "$work/userspace-elf-closure.json"
+        cmp -s "$wireless_apk" "$work/repo/${wireless_apk##*/}"
+        cmp -s "$binary" "$image_root/usr/sbin/wpad"
+        for applet in hostapd wpa_supplicant; do
+            test "$(readlink "$image_root/usr/sbin/$applet")" = wpad
+            cmp -s "$work/wpad/usr/share/hostap/$applet.uc" "$image_root/usr/share/hostap/$applet.uc"
+        done
+        cmp -s "$work/common/etc/init.d/wpad" "$image_root/etc/init.d/wpad"
+        for package in wpad-basic-mbedtls hostapd-common; do
+            "$apk" --root "$image_root" --arch "$arch" --network=no --logfile=no \
+                --repositories-file /dev/null info -e "$package=$version" >/dev/null
+        done
+    fi
     (
         cd "$work/repo"
         "$apk" --allow-untrusted mkndx --output packages.adb ./*.apk
     )
+    # The native smoke harness uses the ordinary target iw as well as wpad.
+    # Require the selected concrete package/version, not a virtual provider.
+    set -- "$wpad" "$common"
+    if [ "$phase" = userspace ] || [ "$phase" = production ]; then
+        iw_version=$(bash -c 'source "$1"; inventory_field iw Version "$2"' \
+            sh "$scripts/wave7-production-package.sh" "$tree/tmp/.packageinfo")
+        test -n "$iw_version"
+        set -- "$@" "iw=$iw_version"
+    fi
     "$apk" --allow-untrusted --network=no --root "$work/root" --arch "$arch" \
         --repositories-file /dev/null --repository "file://$work/repo/packages.adb" \
-        add --usermode --initdb --no-scripts "$wpad" "$common"
+        add --usermode --initdb --no-scripts "$@"
+    if [ "$phase" = userspace ] || [ "$phase" = production ]; then
+        # The local index is deliberately unsigned, but every package in the
+        # solver's actual installed closure must authenticate with this key.
+        "$apk" --root "$work/root" --arch "$arch" --network=no --logfile=no \
+            --repositories-file /dev/null info -v > "$work/installed-packages"
+        test -s "$work/installed-packages"
+        while IFS= read -r installed; do
+            test -f "$work/repo/$installed.apk"
+            "$apk" --keys-dir "$work/keys" --network=no --logfile=no verify "$work/repo/$installed.apk"
+        done < "$work/installed-packages"
+        "$apk" --root "$work/root" --network=no --logfile=no --repositories-file /dev/null \
+            info -e "iw=$iw_version" >/dev/null
+        test -f "$work/root/usr/sbin/iw" && test -x "$work/root/usr/sbin/iw" && test ! -L "$work/root/usr/sbin/iw"
+        if [ "$phase" = production ]; then
+            "$apk" --root "$image_root" --network=no --logfile=no --repositories-file /dev/null \
+                info -e "iw=$iw_version" >/dev/null
+            cmp -s "$image_root/usr/sbin/iw" "$work/root/usr/sbin/iw"
+        fi
+    fi
     cmp -s "$binary" "$work/root/usr/sbin/wpad"
     for applet in hostapd wpa_supplicant; do
         test "$(readlink "$work/root/usr/sbin/$applet")" = wpad
@@ -182,24 +296,41 @@ wave7_preflight() (
     # QEMU -L alone can fall back to host /lib when a target library
     # resides in /usr/lib. Invoke the installed target loader with the
     # exact extracted search paths and check its actual resolution.
-    loader="$work/root/lib/ld-musl-aarch64.so.1"
+    runtime_root="$work/root"
+    if [ "$phase" = production ]; then
+        runtime_root="$image_root"
+    fi
+    loader="$runtime_root/lib/ld-musl-aarch64.so.1"
     test -x "$loader"
     target_applet() {
-        qemu-aarch64 -L "$work/root" "$loader" \
-            --library-path "$work/root/lib:$work/root/usr/lib" \
-            "$work/root/usr/sbin/$1" "${2:-}"
+        qemu-aarch64 -L "$runtime_root" "$loader" \
+            --library-path "$runtime_root/lib:$runtime_root/usr/lib" \
+            "$runtime_root/usr/sbin/$1" "${2:-}"
     }
-    qemu-aarch64 -L "$work/root" "$loader" --list \
-        --library-path "$work/root/lib:$work/root/usr/lib" \
-        "$work/root/usr/sbin/wpad" > "$work/loader.list"
+    qemu-aarch64 -L "$runtime_root" "$loader" --list \
+        --library-path "$runtime_root/lib:$runtime_root/usr/lib" \
+        "$runtime_root/usr/sbin/wpad" > "$work/loader.list"
     cat "$work/loader.list"
-    awk -v root="$work/root/" '
+    awk -v root="$runtime_root/" '
         # musl is also libc; the explicitly invoked loader reports
         # itself using the original executable PT_INTERP spelling.
         $1=="libc.so" && $2=="=>" && $3=="/lib/ld-musl-aarch64.so.1" { next }
         /=>/ { if (index($3, root) != 1) exit 1; seen++ }
         END { if (!seen) exit 1 }
     ' "$work/loader.list"
+    if [ "$phase" = production ]; then
+        # A library with the correct SONAME and ABI can still be stale.
+        # Compare actual target-loader resolutions to the authenticated
+        # package closure, including the musl interpreter itself.
+        cmp -s "$loader" "$work/root/lib/ld-musl-aarch64.so.1"
+        awk -v root="$runtime_root/" '/=>/ && index($3, root)==1 {print substr($3,length(root)+1)}' \
+            "$work/loader.list" > "$work/runtime-libraries"
+        test -s "$work/runtime-libraries"
+        while IFS= read -r library; do
+            case "$library" in lib/*|usr/lib/*) ;; *) exit 1 ;; esac
+            cmp -s "$runtime_root/$library" "$work/root/$library"
+        done < "$work/runtime-libraries"
+    fi
     # hostapd's own -v path exits 1 after reporting its version; the
     # supplicant returns 0. Check the original applet's explicit output.
     hostapd_status=0
@@ -219,18 +350,32 @@ wave7_preflight() (
             printf '%s compiled feature %s PASS\n' "$applet" "$feature"
         done
     done
+    if [ "$phase" = userspace ] || [ "$phase" = production ]; then
+        target_applet iw --version > "$work/iw.version"
+        rg -q '^iw version [0-9]' "$work/iw.version"
+        cat "$work/iw.version"
+        test -z "$(git -C "$tree" status --porcelain=v1 --untracked-files=all)"
+    fi
     cat "$work/wpad.metadata" "$work/common.metadata" "$work/wpad.elf"
     sha256sum "$wpad" "$common" "$binary"
     cat "$work/repository.sha256"
     sha256sum -c "$work/repository.sha256" >/dev/null
     test "$(git rev-parse HEAD)" = "$revision"
     sha256sum -c "$work/inputs.sha256"
-    printf '%s\n' 'WAVE7 PACKAGE ARTIFACT PREFLIGHT PASS (diagnostic and userspace artifacts; no physical RF test)'
+    if [ "$phase" = production ]; then
+        printf '%s\n' 'WAVE7 PRODUCTION NAND/RAM PACKAGE AND USERSPACE PASS (no physical RF test)'
+    elif [ "$phase" = userspace ]; then
+        printf '%s\n' 'WAVE7 PRODUCTION USERSPACE PACKAGE PREFLIGHT PASS (no driver or image qualification)'
+    else
+        printf '%s\n' 'WAVE7 PACKAGE ARTIFACT PREFLIGHT PASS (diagnostic and userspace artifacts; no physical RF test)'
+    fi
 )
 
 case "${1:-}" in
     wave7-diagnostic-package) shift; wave7_preflight diagnostic "$@"; exit ;;
     wave7-package) shift; wave7_preflight complete "$@"; exit ;;
+    wave7-userspace) shift; wave7_preflight userspace "$@"; exit ;;
+    wave7-production-package) shift; wave7_preflight production "$@"; exit ;;
 esac
 mode=${1:?object, modules or genl-modules}
 case "$mode" in object|modules|genl-modules) ;; *) exit 2 ;; esac

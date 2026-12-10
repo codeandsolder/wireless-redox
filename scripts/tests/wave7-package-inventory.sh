@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Exercise installed-package admission against real signed target APKs.
+set -euo pipefail
+if (( $# != 2 )); then
+    echo "usage: $0 OPENWRT SCRATCH" >&2
+    exit 2
+fi
+test_tree=$(realpath -e "$1")
+test_scratch=$(realpath -e "$2")
+# shellcheck source=scripts/wave7-production-package.sh
+source "$(dirname "$(realpath "$0")")/../wave7-production-package.sh"
+work=$(mktemp -d "$test_scratch/inventory-test.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+apk="$test_tree/staging_dir/host/bin/apk"
+inventory="$test_tree/tmp/.packageinfo"
+config="$test_tree/.config"
+arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$config")
+test -n "$arch"
+mkdir "$work/keys" "$work/root"
+cp "$test_tree/public-key.pem" "$work/keys/"
+# Real independent package subset, with ABI-suffixed libraries, and an
+# enabled package configuration option that is not itself a package.
+rg '^CONFIG_PACKAGE_(iw|libc|libgcc|libnl-tiny|libjson-c|TAR_GZIP)=y$' "$config" > "$work/subset.config"
+for name in iw libc libgcc libnl-tiny libjson-c TAR_GZIP; do
+    rg -Fxq "CONFIG_PACKAGE_$name=y" "$work/subset.config"
+done
+packages=()
+for name in kernel libc libgcc1 iw libnl-tiny1 libjson-c5; do
+    mapfile -t matches < <(find "$test_tree/bin" -type f -name "$name-[0-9]*.apk")
+    test "${#matches[@]}" -eq 1
+    packages+=("${matches[0]}")
+done
+mkdir "$work/repo"
+for package in "${packages[@]}"; do
+    ln -s "$package" "$work/repo/${package##*/}"
+done
+"$apk" --keys-dir "$work/keys" --network=no --logfile=no verify "${packages[@]}"
+"$apk" --keys-dir "$work/keys" --network=no --logfile=no mkndx \
+    --sign "$test_tree/private-key.pem" --output "$work/repo/packages.adb" "$work"/repo/*.apk
+apk_root() {
+    "$apk" --root "$work/root" --arch "$arch" --keys-dir "$work/keys" --network=no \
+        --logfile=no --repositories-file /dev/null --repository "file://$work/repo/packages.adb" "$@"
+}
+apk_root add --initdb --usermode --no-scripts kernel libc libgcc1 iw libnl-tiny1 libjson-c5
+check_selected_packages "$work/subset.config" "$inventory" "$apk" "$work/root" "$work"
+if check_selected_packages "$config" "$inventory" "$apk" "$work/root" "$work" > "$work/rejected" 2>&1; then
+    echo 'Incomplete real production package set was accepted' >&2
+    exit 1
+fi
+rg -Fxq 'kmod-wireless-redox-ath12k' "$work/missing-packages"
+rg -Fxq 'base-files' "$work/missing-packages"
+apk_root del --no-scripts iw
+if check_selected_packages "$work/subset.config" "$inventory" "$apk" "$work/root" "$work" > "$work/rejected" 2>&1; then
+    echo 'Removed selected package was accepted' >&2
+    exit 1
+fi
+printf 'iw\n' | cmp -s - "$work/missing-packages"
+# Reinstall the actual package and prove acceptance is restored.
+apk_root add --no-scripts iw
+check_selected_packages "$work/subset.config" "$inventory" "$apk" "$work/root" "$work"
+# Authenticate identities in the installed database against the same
+# actual build archives. A correct name/version alone is insufficient.
+check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/keys" "$work"
+database="$work/root/lib/apk/db/installed"
+cp "$database" "$work/original-installed"
+# Substitute a genuine digest from a package not installed in this root.
+# This changes neither the installed names nor their versions/payloads.
+mapfile -t extras < <(find "$test_tree/bin" -type f -name 'wireless-regdb-[0-9]*.apk')
+test "${#extras[@]}" -eq 1
+hash=$("$apk" adbdump --format json "${extras[0]}" | jq -er '.info.hashes')
+other="Q1$(printf '%s' "$hash" | xxd -r -p | base64 -w0)"
+awk -v identity="$other" '
+    /^C:/ && !changed { print "C:" identity; changed=1; next }
+    { print }
+    END { if (!changed) exit 1 }
+' "$work/original-installed" > "$database"
+check_selected_packages "$work/subset.config" "$inventory" "$apk" "$work/root" "$work"
+if check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/keys" "$work" > "$work/rejected" 2>&1; then
+    echo 'Stale package identity accepted' >&2
+    exit 1
+fi
+rg -q 'installed APK identity differs' "$work/rejected"
+cp "$work/original-installed" "$database"
+archive="$work/repo/${packages[3]##*/}"
+rm "$archive"
+if check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/keys" "$work" > "$work/rejected" 2>&1; then
+    echo 'Installed package with no matching archive accepted' >&2
+    exit 1
+fi
+rg -q 'installed package has no build archive' "$work/rejected"
+ln -s "${packages[3]}" "$archive"
+check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/keys" "$work"
+# The actual target loader must resolve every dynamic executable using
+# only the installed target runtime, not a same-name host library.
+closure="$(dirname "$(realpath "$0")")/../wave7-userspace-closure.py"
+uv run --offline --no-project python -B "$closure" "$work/root" "$work/elf-closure.json"
+library="$work/root/usr/lib/libnl-tiny.so.1"
+test -f "$library" && test ! -L "$library"
+mv "$library" "$work/saved-library"
+if uv run --offline --no-project python -B "$closure" "$work/root" "$work/elf-missing.json" > "$work/rejected" 2>&1; then
+    echo 'Missing actual target library accepted' >&2
+    exit 1
+fi
+jq -e '.failures | any(.file == "usr/sbin/iw")' "$work/elf-missing.json" >/dev/null
+mv "$work/saved-library" "$library"
+uv run --offline --no-project python -B "$closure" "$work/root" "$work/elf-closure.json"
+echo 'WAVE7 REAL APK PACKAGE INVENTORY, IDENTITY AND ELF CLOSURE PASS'
