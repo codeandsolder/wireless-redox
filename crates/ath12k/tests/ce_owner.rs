@@ -5370,3 +5370,69 @@ fn ppdu_inspection_requires_committed_subscription_and_current_boot() -> Result<
         Ok(())
     })
 }
+
+#[test]
+fn wmi_echo_receipt_requires_real_ce_publication_and_firmware_reply() -> Result<(), String> {
+    use wireless_ath12k::{transport::Inbound, wmi_echo::State};
+
+    let (mut transport, _) = radio_initialized()?;
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
+    let mut tx = check(Tx::new(&mut Some((
+        initialized,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    let frame = check(transport.prepare_echo())?;
+    let ticket = frame.ticket();
+    let endpoint = ticket.endpoint();
+    let mut payload = [1, 0xd0, 1, 0, 4, 0, 0x36, 0, 0, 0, 0, 0];
+    payload[8..].copy_from_slice(&ticket.cookie().get().to_le_bytes());
+    let reply = wmi_fixture::htc_event(endpoint, &payload)?;
+    let mut pending = [vdev_packet(frame, 42)?];
+    let initial = transport.reserved(endpoint);
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert!(pending[0].is_some());
+    assert_eq!(transport.reserved(endpoint), initial);
+    assert_eq!(transport.echo_state(ticket), State::Prepared);
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 2, &reply, None))?,
+        Inbound::Echo {
+            receipt: None,
+            poll_tx_pipe: 3
+        }
+    );
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None))?,
+        1
+    );
+    assert!(pending[0].is_none());
+    assert_eq!(transport.reserved(endpoint), 0);
+    assert_eq!(transport.echo_state(ticket), State::Awaiting);
+    backend.remote(4);
+    check(tx.refresh(HTC_PIPE))?;
+    assert_eq!(
+        check(tx.complete(HTC_PIPE))?
+            .ok_or("completed echo packet")?
+            .into_owner(),
+        42
+    );
+    // Returning the original DMA owner is not a firmware receipt.
+    assert_eq!(transport.echo_state(ticket), State::Awaiting);
+    let Inbound::Echo {
+        receipt: Some(receipt),
+        ..
+    } = check(transport.receive(PIPE.boot, 2, &reply, None))?
+    else {
+        return Err("firmware echo receipt".into());
+    };
+    assert_eq!(receipt.ticket(), ticket);
+    assert_eq!(transport.echo_state(ticket), State::Received(receipt));
+    Ok(())
+}

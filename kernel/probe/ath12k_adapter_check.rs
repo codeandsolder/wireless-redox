@@ -327,6 +327,55 @@ mod startup_codegen {
         qmi_target::TargetResponse, transport::BootIdentity,
     };
 
+    mod calibration_codegen {
+        use super::htc::calibration_cache as cal;
+        use super::{BootIdentity, Controller, Result, streaming};
+        use core::result::Result as Outcome;
+        use wireless_ath12k::{
+            calibration_cache::{
+                Context,
+                exchange::{Progress, owner},
+            },
+            diagnostic_catalog::Profile,
+            htc_ingress::Event,
+        };
+        #[used]
+        static ALLOCATE: fn(BootIdentity, Profile) -> Result<cal::Exchange> = cal::allocate;
+        #[used]
+        static PREPARE: fn(
+            &Controller,
+            &mut cal::Exchange,
+            Context,
+        ) -> Outcome<cal::Mapped, cal::PrepareFailure> = cal::prepare;
+        #[used]
+        static PUBLISH: fn(
+            &Controller,
+            &super::super::service::Hif<Controller>,
+            &mut cal::Exchange,
+            &mut cal::Mapped,
+        ) -> Outcome<bool, cal::OperationFailure> = cal::publish;
+        #[used]
+        static CANCEL: fn(
+            &Controller,
+            &mut cal::Exchange,
+            &mut cal::Mapped,
+        ) -> Outcome<(), cal::OperationFailure> = cal::cancel;
+        #[used]
+        static CANCEL_UNMAPPED: fn(
+            &Controller,
+            &mut cal::Exchange,
+            cal::Unmapped,
+        ) -> Outcome<(), cal::UnmappedFailure> = cal::cancel_unmapped;
+        #[used]
+        static OBSERVE: fn(
+            &mut cal::Exchange,
+            BootIdentity,
+            Context,
+            Event,
+            &streaming::CpuPacket,
+        ) -> Outcome<Progress, owner::Error> = cal::observe;
+    }
+
     struct ProbeProtocol;
     impl super::datapath::Sink<super::tx_skb::Owner<()>> for ProbeProtocol {
         fn tx_eligible(&self, _: &super::tx_skb::Owner<()>) -> bool {
@@ -851,6 +900,30 @@ mod startup_codegen {
         Option<wireless_ath12k::ppdu_telemetry::local::CurrentUser>,
         wireless_ath12k::ppdu_telemetry::local::Error,
     > = Controller::inspect_wbe_ppdu_user;
+    #[used]
+    static ECHO_PREPARE: fn(&Controller) -> core::result::Result<htc::Pending, htc::PrepareError> =
+        Controller::prepare_echo;
+    #[used]
+    static ECHO_STATE: fn(
+        &Controller,
+        wireless_ath12k::wmi_echo::Ticket,
+    ) -> core::result::Result<
+        wireless_ath12k::wmi_echo::State,
+        htc_ingress::Error,
+    > = Controller::echo_state;
+    #[used]
+    static ECHO_RECEIPT: fn(
+        &Controller,
+        wireless_ath12k::wmi_echo::Ticket,
+    ) -> core::result::Result<
+        Option<wireless_ath12k::wmi_echo::Receipt>,
+        htc_ingress::Error,
+    > = Controller::take_echo_receipt;
+    #[used]
+    static ECHO_TIMEOUT: fn(
+        &Controller,
+        wireless_ath12k::wmi_echo::Ticket,
+    ) -> core::result::Result<bool, htc_ingress::Error> = Controller::echo_timeout_if_pending;
     #[used]
     static BEACON_PREPARE: fn(
         &Controller,
