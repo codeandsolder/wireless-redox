@@ -23,10 +23,10 @@ fn checked<T, E: core::fmt::Debug>(result: Result<T, E>) -> TestResult<T> {
     result.map_err(|error| format!("{error:?}"))
 }
 
-// Independent byte fixture: pdev 2, chip 5, MAC 320 MHz, reserved bits set.
+// Independent byte fixture: pdev mask 2, chip 5, MAC 320 MHz, reserved bits set.
 // The offset is -5 us only under the explicitly selected signed interpretation.
 const REPORT: [u8; 32] = [
-    0x28, 0x16, 0x28, 0xa0, 0x03, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xfb, 0xff, 0xff,
+    0x28, 0xf6, 0x40, 0x01, 0x03, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xfb, 0xff, 0xff,
     0xff, 0xef, 0xbe, 0xad, 0xde, 0x34, 0x12, 0xab, 0xfe, 0x67, 0x45, 0xe3, 0xff,
 ];
 
@@ -43,7 +43,7 @@ const fn ingress() -> Ingress {
             device: nz(1),
             generation: nz(2),
         },
-        firmware_pdev: 2,
+        firmware_pdev: 42,
     }
 }
 
@@ -76,6 +76,13 @@ const fn domains() -> (Domain, Domain) {
     )
 }
 
+const fn selector() -> Selector {
+    Selector {
+        pdev_mask: 2,
+        chip: 5,
+    }
+}
+
 const fn frequency() -> NonZeroU16 {
     match NonZeroU16::new(320) {
         Some(value) => value,
@@ -95,7 +102,7 @@ fn binding_with(format: OffsetFormat) -> TestResult<Binding> {
     let (global, local) = domains();
     checked(Binding::new(
         ingress(),
-        5,
+        selector(),
         frequency(),
         radio(),
         global,
@@ -118,7 +125,7 @@ const fn correction() -> Correction {
 #[test]
 fn exact_wire_order_and_raw_fields() -> TestResult {
     let report = checked(MloOffset::parse(&REPORT))?;
-    assert_eq!(report.selector(), Selector { pdev: 2, chip: 5 });
+    assert_eq!(report.selector(), selector());
     assert_eq!(report.mac_frequency_mhz(), 320);
     assert_eq!(report.sync_global_us(), 3);
     assert_eq!(
@@ -128,9 +135,15 @@ fn exact_wire_order_and_raw_fields() -> TestResult {
     assert_eq!(report.offset_clocks_bits(), 0xdead_beef);
     assert_eq!(report.compensation_us_bits(), 0x1234);
     assert_eq!(report.compensation_clocks_bits(), 0x2ab);
-    assert_eq!(report.compensation_timer(), 0x23_4567);
-    assert_eq!(report.words()[0], 0xa028_1628);
+    assert_eq!(report.compensation_timer_bits(), 0xffe3_4567);
+    assert_eq!(report.compensation_timer_register_bits(), 0x23_4567);
+    assert_eq!(report.compensation_us(), 0x1234);
+    assert_eq!(report.words()[0], 0x0140_f628);
     assert_eq!(report.words()[6..], [0xfeab_1234, 0xffe3_4567]);
+
+    let mut negative = REPORT;
+    negative[24..26].copy_from_slice(&[0xff, 0xff]);
+    assert_eq!(checked(MloOffset::parse(&negative))?.compensation_us(), -1);
 
     let mut bytes = REPORT;
     bytes[4..20].copy_from_slice(&[
@@ -159,7 +172,7 @@ fn malformed_messages_and_unqualified_identity() -> TestResult {
     assert_eq!(MloOffset::parse(&bytes), Err(Error::Message));
 
     let b = binding()?;
-    for (index, bit) in [(1, 1), (1, 4), (1, 0x20), (2, 1)] {
+    for (index, bit) in [(1, 1), (1, 4), (2, 1), (3, 1)] {
         let mut bytes = REPORT;
         bytes[index] ^= bit;
         let report = checked(MloOffset::parse(&bytes))?;
@@ -171,10 +184,28 @@ fn malformed_messages_and_unqualified_identity() -> TestResult {
             Err(Error::Identity)
         );
     }
+    let mut reserved = REPORT;
+    reserved[1] ^= 0xe0;
+    checked(b.observe(
+        ReceivedOffset::new(
+            Origin::Radio(ingress()),
+            checked(MloOffset::parse(&reserved))?,
+        ),
+        correction(),
+    ))?;
+    let foreign = Ingress {
+        firmware_pdev: 43,
+        ..ingress()
+    };
+    assert_eq!(
+        b.observe(
+            ReceivedOffset::new(Origin::Radio(foreign), checked(MloOffset::parse(&REPORT))?),
+            correction()
+        ),
+        Err(Error::Identity)
+    );
     let mut zero_frequency = REPORT;
-    zero_frequency[1] &= 0x1f;
-    zero_frequency[2] = 0;
-    zero_frequency[3] &= 0xe0;
+    zero_frequency[2..4].fill(0);
     let report = checked(MloOffset::parse(&zero_frequency))?;
     assert_eq!(report.mac_frequency_mhz(), 0);
     assert_eq!(
@@ -297,7 +328,15 @@ fn binding_rejects_foreign_clocks_and_invalid_routing() {
         },
     ] {
         assert_eq!(
-            Binding::new(ingress(), 5, frequency(), radio(), invalid, local, format()),
+            Binding::new(
+                ingress(),
+                selector(),
+                frequency(),
+                radio(),
+                invalid,
+                local,
+                format()
+            ),
             Err(Error::Clock)
         );
     }
@@ -315,7 +354,7 @@ fn binding_rejects_foreign_clocks_and_invalid_routing() {
     assert_eq!(
         Binding::new(
             ingress(),
-            5,
+            selector(),
             frequency(),
             radio(),
             global,
@@ -327,7 +366,7 @@ fn binding_rejects_foreign_clocks_and_invalid_routing() {
     assert!(matches!(
         Binding::new(
             ingress(),
-            5,
+            selector(),
             frequency(),
             radio(),
             global,
@@ -340,24 +379,37 @@ fn binding_rejects_foreign_clocks_and_invalid_routing() {
         Err(Error::Correlation(_))
     ));
     assert_eq!(
-        Binding::new(ingress(), 8, frequency(), radio(), global, local, format()),
-        Err(Error::Identity)
-    );
-    assert_eq!(
         Binding::new(
-            Ingress {
-                firmware_pdev: 4,
-                ..ingress()
+            ingress(),
+            Selector {
+                chip: 8,
+                ..selector()
             },
-            5,
             frequency(),
             radio(),
             global,
             local,
-            format(),
+            format()
         ),
         Err(Error::Identity)
     );
+    for pdev_mask in [0, 3, 4] {
+        assert_eq!(
+            Binding::new(
+                ingress(),
+                Selector {
+                    pdev_mask,
+                    ..selector()
+                },
+                frequency(),
+                radio(),
+                global,
+                local,
+                format()
+            ),
+            Err(Error::Identity)
+        );
+    }
 }
 
 #[test]
@@ -675,8 +727,14 @@ fn original_ipq_timing_reports_preserve_observed_counter_and_offset_words() -> T
     let first = checked(MloOffset::parse(&STOCK_FIRST))?;
     let last = checked(MloOffset::parse(&STOCK_LAST))?;
     for report in [first, last] {
-        assert_eq!(report.selector(), Selector { pdev: 1, chip: 0 });
-        assert_eq!(report.mac_frequency_mhz(), 1280);
+        assert_eq!(
+            report.selector(),
+            Selector {
+                pdev_mask: 1,
+                chip: 0
+            }
+        );
+        assert_eq!(report.mac_frequency_mhz(), 160);
         // The producer and host consumer declarations disagree. Preserve
         // both wire words and require an independently qualified ordering.
         assert_eq!(report.offset_words(), [0x7f4a_04be, 0x157]);
@@ -691,7 +749,7 @@ fn original_ipq_timing_reports_preserve_observed_counter_and_offset_words() -> T
         assert_eq!(report.offset_clocks_bits(), 83);
         assert_eq!(report.compensation_us_bits(), 0);
         assert_eq!(report.compensation_clocks_bits(), 0);
-        assert_eq!(report.compensation_timer(), 0);
+        assert_eq!(report.compensation_timer_bits(), 0);
     }
     assert_eq!(first.sync_global_us(), 469_692_599);
     assert_eq!(last.sync_global_us(), 605_697_842);
@@ -766,12 +824,9 @@ fn observed_producer_layout_reconciles_original_beacon_timestamps() -> TestResul
     let ipq_ppdu_start = 2_119_908_167_u64;
     let qcn_ppdu_start = 1_477_432_729_604_u64;
     assert_eq!(qcn.timestamp, qcn_ppdu_start);
-    let ingress = Ingress {
-        firmware_pdev: 1,
-        ..ingress()
-    };
+    let ingress = ingress();
     let (global, local) = domains();
-    let mhz = NonZeroU16::new(1280).ok_or("MAC clock frequency")?;
+    let mhz = NonZeroU16::new(160).ok_or("MAC clock frequency")?;
     let format = OffsetFormat {
         order: OffsetWordOrder::LowThenHigh,
         encoding: OffsetEncoding::Unsigned,
@@ -779,7 +834,10 @@ fn observed_producer_layout_reconciles_original_beacon_timestamps() -> TestResul
     };
     let binding = checked(Binding::new(
         ingress,
-        0,
+        Selector {
+            pdev_mask: 1,
+            chip: 0,
+        },
         mhz,
         radio(),
         global,

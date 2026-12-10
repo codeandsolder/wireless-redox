@@ -58,8 +58,8 @@ impl From<clock_correlation::Error> for Error {
 /// Exact firmware selector from the indication header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Selector {
-    /// Firmware physical device index, not a host radio identity.
-    pub pdev: u8,
+    /// One-hot HTT physical device mask, independent of the WMI PDEV ID.
+    pub pdev_mask: u8,
     /// Firmware chip index, not a host device identity.
     pub chip: u8,
 }
@@ -102,7 +102,7 @@ impl MloOffset {
     #[must_use = "retain the original firmware timing evidence"]
     pub const fn selector(self) -> Selector {
         Selector {
-            pdev: ((self.words[0] >> 8) & 3) as u8,
+            pdev_mask: ((self.words[0] >> 8) & 3) as u8,
             chip: ((self.words[0] >> 10) & 7) as u8,
         }
     }
@@ -110,7 +110,7 @@ impl MloOffset {
     /// Reported MAC block frequency in MHz; zero is unqualified.
     #[must_use = "retain the original firmware timing evidence"]
     pub const fn mac_frequency_mhz(self) -> u16 {
-        ((self.words[0] >> 13) & 0xffff) as u16
+        (self.words[0] >> 16) as u16
     }
 
     /// Documented WLAN global sync-interrupt timestamp in microseconds.
@@ -153,9 +153,21 @@ impl MloOffset {
         ((self.words[6] >> 16) & 0x3ff) as u16
     }
 
-    /// Original 22-bit periodic compensation timer field.
+    /// Signed microsecond compensation from the firmware's signed halfword.
     #[must_use = "retain the original firmware timing evidence"]
-    pub const fn compensation_timer(self) -> u32 {
+    pub const fn compensation_us(self) -> i16 {
+        i16::from_le_bytes(self.compensation_us_bits().to_le_bytes())
+    }
+
+    /// Full reported software compensation period, without inferred units.
+    #[must_use = "retain the original firmware timing evidence"]
+    pub const fn compensation_timer_bits(self) -> u32 {
+        self.words[7]
+    }
+
+    /// Low 22 bits programmed into the WBE compensation period register.
+    #[must_use = "retain the original firmware timing evidence"]
+    pub const fn compensation_timer_register_bits(self) -> u32 {
         self.words[7] & 0x003f_ffff
     }
 }
@@ -448,7 +460,7 @@ pub struct Correction {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding {
     ingress: transport::Radio,
-    chip: u8,
+    selector: Selector,
     frequency: NonZeroU16,
     pair: Pair,
     format: OffsetFormat,
@@ -459,20 +471,20 @@ impl Binding {
     ///
     /// Both counters must have qualified microsecond ticks. The reported MAC
     /// block frequency is separate and is not their tick rate. Establish
-    /// the producer's offset format independently for this exact boot.
+    /// the producer's offset format and wire selector independently for this boot.
     ///
     /// # Errors
     /// Invalid selector, clock class, rate or reused clock identity.
     pub fn new(
         ingress: transport::Radio,
-        chip: u8,
+        selector: Selector,
         frequency: NonZeroU16,
         radio: Radio,
         global: Domain,
         local: Domain,
         format: OffsetFormat,
     ) -> Result<Self, Error> {
-        if ingress.firmware_pdev > 3 || chip > 7 {
+        if !matches!(selector.pdev_mask, 1 | 2) || selector.chip > 7 {
             return Err(Error::Identity);
         }
         if global.class != Class::WlanGlobal(radio.device)
@@ -484,7 +496,7 @@ impl Binding {
         }
         Ok(Self {
             ingress,
-            chip,
+            selector,
             frequency,
             pair: Pair::new(global, local)?,
             format,
@@ -512,8 +524,7 @@ impl Binding {
         };
         let selector = report.selector();
         if self.ingress != ingress
-            || u32::from(selector.pdev) != ingress.firmware_pdev
-            || selector.chip != self.chip
+            || selector != self.selector
             || report.mac_frequency_mhz() != self.frequency.get()
         {
             return Err(Error::Identity);

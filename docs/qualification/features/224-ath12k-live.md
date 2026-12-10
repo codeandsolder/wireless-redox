@@ -154,7 +154,7 @@ passive-repeat/reports.bin
 fc08d8719a7a64a0d87ecef6e4fb41d2b78b80b60e27af7e2ac9245e8aad5844)
 contain 613 reports, 593 PPDU plus 20 exact 32-byte timing reports
 from IPQ5332 only, all loss counters zero. Both members produced PPDU.
-PDEV 1/chip 0/MAC 1280 MHz, constant words 3..7
+PDEV mask 1/chip 0/MAC 160 MHz, constant words 3..7
 [0x7f4a04be, 0x157, 83, 0, 0]. Global sync increased 136,005,243 us
 over arrival delta 136,005,244,524 ns (apparent rate -0.0112 ppm;
 not a calibrated host cross-timestamp). Ten reports in each window.
@@ -253,3 +253,53 @@ The header is compatible with a low-32 local TSF report-time
 observation on both chips, not the original PPDU start or a fixed
 RF-end correction. Its precise reference remains unqualified.
 Handoff https://github.com/codeandsolder/wireless-redox/issues/259#issuecomment-7588227490 .
+
+### Producer instruction qualification and explicit snapshot admission
+
+All four recovered original producers (WBE 1.4 IPQ/QCN and OEM
+stock067 IPQ/QCN) encode the frequency in the high 16 bits, not
+bits 13..28 of the packed host declaration. The observed header
+0x00a00128 therefore reports 160 MHz, not 1280 MHz.
+WBE IPQ sender b010afb8..b010afe8 and QCN d0126474..d01264a4
+shift 0x100 by the local index, OR chip shifted by 10, and OR the
+HAL MAC table entry +0x3c shifted by 16. Stock IPQ
+b0107a38..b0107ab8 and QCN d01273d8..d0127458 independently do
+the same, checking the local index <=1, chip <=3 and frequency
+<=0xffff. WBE IPQ HAL initializer b0074ce0 writes 0xa0 to +0x3c;
+QCN d007bc70 writes 0xf0. QCN dynamic setter d007be78..d007bebc
+computes 160+80*index for indices 0..2. The QCN active frequency
+has not been observed through 0x28. Treat the one-hot HTT mask as
+independent from the acknowledged WMI PDEV identity.
+
+WBE IPQ sender b010b00c/b010b018 writes the offset low then high
+from context +0/+4. QCN d01264c8/d01264d4 agrees. Offset clocks
+come from unsigned halfword context +8 (MAC base+0x212f8 read at
+b006d440, then truncated to 16 bits). Compensation microseconds
+are a signed halfword (+0x20): b010adf8..b010ae04 explicitly
+selects +1/-1 according to drift sign, and b010ae0c zeros +0x22.
+The signed clock field is packed to ten bits at b010b02c..b010b040;
+its physical sign semantics are not yet established. The period is
+serialized as the full software word (+0xc), b010b050..b010b054;
+the hardware write b006d4f8..b006d518 inserts only the low 22 bits.
+Retain both the raw word and register projection. The captured 83
+clock ticks at 160 MHz would represent 518.75 ns if they are applied
+at that reported rate; their actual application and measurement
+uncertainty remain unqualified. No automatic fractional correction.
+
+Original disassembly receipt root (Acer):
+/home/jan/firmware/wave7/research/20261202-full-firmware-ghidra/metadata
+Files wbe14-pd1-llvm-disassembly.txt, wbe14-pd2-llvm-disassembly.txt,
+pd1-llvm-disassembly.txt, pd2-llvm-disassembly.txt.
+WBE image q6_fw1.b02 SHA256
+e6393d201ab084f11bb891efe558e6431d50bdc259b9e8c1b22e54323c0f1f3c;
+q6_fw2.b02 SHA256
+5048f644f4c8a7aae0ff24ab362ceb86ede2cd9fd12a813cb6ebbbb4540d0fd1.
+
+Explicit WMI action 4 (command 0x5012, TLV 0x18a) now uses the
+existing transport and CE credit reservation/publication path.
+Original service bit 372, ready physical radio, exact VDEV incarnation
+in Started/Up and no transition are required both at preparation and
+publication. Raw generic send cannot bypass admission. No pending
+exclusive response lane: the event 0x5005 is an independently owned
+observation, not a completion receipt. Native physical service
+admission and actual captured snapshot remain outstanding.
