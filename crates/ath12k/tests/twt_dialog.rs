@@ -390,15 +390,16 @@ fn with_peer(test: impl FnOnce(&mut Registry<'_>, Binding, Services) -> TestResu
     ))?;
     checked(registry.activate(link))?;
     let route: Resolved = checked(registry.live_link(link))?;
-    let binding = Binding {
+    let binding = checked(Binding::new(
+        &registry,
         route,
-        scope: SCOPE,
-        role: Role::Requester,
-        protection: Protection {
+        SCOPE,
+        Role::Requester,
+        Protection {
             command_set: true,
             event_set: true,
         },
-    };
+    ))?;
     // Service-available offset 128, bit 24 is service 152.
     let service = [
         3, 0, 0, 0, 20, 0, 0x2f, 2, 128, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -673,7 +674,7 @@ fn deleted_peer_cannot_publish_or_complete_old_dialog() -> TestResult {
             pending.ticket,
             Command::Add(ADD),
         ))?;
-        checked(registry.begin_delete(binding.route.link))?;
+        checked(registry.begin_delete(binding.route().link))?;
         assert_eq!(p.validate(&owner, registry), Err(Error::Stale));
         assert_eq!(
             p.complete(
@@ -716,7 +717,7 @@ fn reassociation_cannot_revalidate_old_dialog_on_same_firmware_mapping() -> Test
             pending.ticket,
             Command::Add(ADD),
         ))?;
-        let link = binding.route.link;
+        let link = binding.route().link;
         let association = checked(registry.prepare_associate(
             link,
             &Association {
@@ -735,9 +736,20 @@ fn reassociation_cannot_revalidate_old_dialog_on_same_firmware_mapping() -> Test
                 peer: PEER,
             })),
         ))?;
-        assert_eq!(checked(registry.live_link(link))?, binding.route);
+        assert_eq!(checked(registry.live_link(link))?, binding.route());
         assert!(checked(registry.associated(link))?);
         assert_eq!(original.validate(&owner, registry), Err(Error::Stale));
+        assert_eq!(
+            Prepared::new(
+                &owner,
+                registry,
+                &services,
+                binding,
+                pending.ticket,
+                Command::Add(ADD)
+            ),
+            Err(Error::Stale)
+        );
         assert_eq!(
             original.complete(
                 &mut owner,
@@ -766,13 +778,16 @@ fn fixed_only_success_needs_independent_evidence_and_rejection_is_explicit() -> 
         let a = agreement()?;
         let key = checked(Key::new(SCOPE, Flow::Individual(5)))?;
         let p = checked(owner.setup(key, a, SUPPORT, host(1), nz(100)))?;
-        let bad_protection = Binding {
-            protection: Protection {
+        let bad_protection = checked(Binding::new(
+            registry,
+            binding.route(),
+            SCOPE,
+            Role::Requester,
+            Protection {
                 command_set: false,
                 event_set: false,
             },
-            ..binding
-        };
+        ))?;
         assert_eq!(
             Prepared::new(
                 &owner,

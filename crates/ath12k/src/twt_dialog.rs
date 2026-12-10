@@ -662,14 +662,47 @@ impl Protection {
 /// boot incarnations), and fence delayed events before reusing a handle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding {
-    /// Original resolved peer and physical route.
-    pub route: Resolved,
-    /// Original shared scope supplied by its owner.
-    pub scope: Scope,
-    /// Independently qualified role.
-    pub role: Role,
-    /// Independently established command and result protection polarity.
-    pub protection: Protection,
+    route: Resolved,
+    peer_revision: u64,
+    scope: Scope,
+    role: Role,
+    protection: Protection,
+}
+
+impl Binding {
+    /// Bind the owner-supplied scope and qualified role/protection to the
+    /// association that exists now. Retain this binding with that scope;
+    /// do not refresh it in place after an association transition.
+    /// # Errors
+    /// The original association is absent, transitional or stale.
+    pub fn new(
+        registry: &Registry<'_>,
+        route: Resolved,
+        scope: Scope,
+        role: Role,
+        protection: Protection,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            route,
+            peer_revision: live_revision(route, registry)?,
+            scope,
+            role,
+            protection,
+        })
+    }
+
+    /// The original resolved peer and physical route.
+    #[must_use]
+    pub const fn route(self) -> Resolved {
+        self.route
+    }
+
+    fn validate(self, registry: &Registry<'_>) -> Result<(), Error> {
+        if live_revision(self.route, registry)? != self.peer_revision {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
 }
 
 /// An original authority operation prepared for the firmware transport.
@@ -677,17 +710,14 @@ pub struct Binding {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Prepared {
     binding: Binding,
-    peer_revision: u64,
     ticket: Ticket,
     dialog: Dialog,
     command: Command,
 }
 
-fn live(binding: Binding, registry: &Registry<'_>) -> Result<u64, Error> {
-    let current = registry
-        .live_link(binding.route.link)
-        .map_err(|_| Error::Stale)?;
-    if current != binding.route
+fn live_revision(route: Resolved, registry: &Registry<'_>) -> Result<u64, Error> {
+    let current = registry.live_link(route.link).map_err(|_| Error::Stale)?;
+    if current != route
         || !registry
             .associated(current.link)
             .map_err(|_| Error::Stale)?
@@ -711,7 +741,7 @@ impl Prepared {
         ticket: Ticket,
         command: Command,
     ) -> Result<Self, Error> {
-        let peer_revision = live(binding, registry)?;
+        binding.validate(registry)?;
         let view = authority.view(ticket.id()).ok_or(Error::Stale)?;
         let pending = view.pending.ok_or(Error::Action)?;
         if view.key.scope() != binding.scope
@@ -758,7 +788,6 @@ impl Prepared {
         dialog.validate()?;
         Ok(Self {
             binding,
-            peer_revision,
             ticket,
             dialog,
             command,
@@ -781,9 +810,7 @@ impl Prepared {
         authority: &Authority<S>,
         registry: &Registry<'_>,
     ) -> Result<(), Error> {
-        if live(self.binding, registry)? != self.peer_revision {
-            return Err(Error::Stale);
-        }
+        self.binding.validate(registry)?;
         let view = authority.view(self.ticket.id()).ok_or(Error::Stale)?;
         let pending = view.pending.ok_or(Error::Stale)?;
         if pending.ticket != self.ticket
@@ -817,9 +844,7 @@ impl Prepared {
         event: Event<'_>,
         outcome: Completion,
     ) -> Result<(), Error> {
-        if live(self.binding, registry)? != self.peer_revision {
-            return Err(Error::Stale);
-        }
+        self.binding.validate(registry)?;
         if boot != self.binding.route.boot
             || event.dialog != self.dialog
             || event.operation != self.command.operation()
