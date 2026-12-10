@@ -414,7 +414,7 @@ fn complete_32_fragment_bound_in_reverse_order() -> Result<(), String> {
     }
     let result = checked(a.take(SCOPE, stamp(202)))?.ok_or("missing report")?;
     assert_eq!(result.len(), 32 * 4095);
-    for (index, bytes) in (0_u8..32).zip(result.chunks_exact(4095)) {
+    for (index, bytes) in (0_u8..32).zip(result.as_chunks::<4095>().0) {
         assert!(bytes.iter().all(|b| *b == index));
     }
     Ok(())
