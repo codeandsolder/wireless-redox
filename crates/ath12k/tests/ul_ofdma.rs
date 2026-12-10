@@ -271,13 +271,23 @@ fn rx(address: [u8; 6]) -> Result<Rx, Error> {
     Rx::parse(Message::parse(&bytes).map_err(|_| Error::Wire)?)
 }
 
+fn reserve(
+    request: Request<'_>,
+    services: &Services,
+    registry: &Registry<'_>,
+) -> Result<Transaction, Error> {
+    let mut transaction = Transaction::EMPTY;
+    transaction.reserve(request, services, registry)?;
+    Ok(transaction)
+}
+
 #[test]
 fn exact_commands() -> Result<(), Box<dyn std::error::Error>> {
     let caps = services().map_err(|e| format!("{e:?}"))?;
     with_peers(|table, peers| {
         let users = users(peers);
         let su = request(&users[..1], Trigger::Su(SU));
-        let mut txn = Transaction::reserve(su, &caps, table).map_err(|e| format!("{e:?}"))?;
+        let mut txn = reserve(su, &caps, table).map_err(|e| format!("{e:?}"))?;
         assert_eq!(
             txn.arm(su, &caps, table),
             Ok(wire(&[
@@ -296,7 +306,7 @@ fn exact_commands() -> Result<(), Box<dyn std::error::Error>> {
             .as_slice())
         );
         let mu = request(&users, Trigger::Mu);
-        let mut txn = Transaction::reserve(mu, &caps, table).map_err(|e| format!("{e:?}"))?;
+        let mut txn = reserve(mu, &caps, table).map_err(|e| format!("{e:?}"))?;
         assert_eq!(
             txn.arm(mu, &caps, table),
             Ok(wire(&[
@@ -324,11 +334,11 @@ fn rejects_unqualified_admission() -> Result<(), Box<dyn std::error::Error>> {
         let su = request(&users[..1], Trigger::Su(SU));
         let mu = request(&users, Trigger::Mu);
         assert_eq!(
-            Transaction::reserve(mu, &Services::default(), table).err(),
+            reserve(mu, &Services::default(), table).err(),
             Some(Error::Unsupported)
         );
         assert_eq!(
-            Transaction::reserve(
+            reserve(
                 Request {
                     role: wmi_vdev::Kind::Station,
                     ..mu
@@ -340,7 +350,7 @@ fn rejects_unqualified_admission() -> Result<(), Box<dyn std::error::Error>> {
             Some(Error::Unsupported)
         );
         assert_eq!(
-            Transaction::reserve(
+            reserve(
                 Request {
                     admission: Admission::Blocked,
                     ..mu
@@ -352,7 +362,7 @@ fn rejects_unqualified_admission() -> Result<(), Box<dyn std::error::Error>> {
             Some(Error::Admission)
         );
         assert_eq!(
-            Transaction::reserve(
+            reserve(
                 Request {
                     trigger: Trigger::Su(SU),
                     ..mu
@@ -371,17 +381,17 @@ fn rejects_unqualified_admission() -> Result<(), Box<dyn std::error::Error>> {
             },
         ];
         assert_eq!(
-            Transaction::reserve(request(&overlap, Trigger::Mu), &caps, table).err(),
+            reserve(request(&overlap, Trigger::Mu), &caps, table).err(),
             Some(Error::Geometry)
         );
         let mut route = ROUTE;
         route.channel.punctured = 2;
         assert_eq!(
-            Transaction::reserve(Request { route, ..mu }, &caps, table).err(),
+            reserve(Request { route, ..mu }, &caps, table).err(),
             Some(Error::Geometry)
         );
         assert_eq!(
-            Transaction::reserve(
+            reserve(
                 Request {
                     trigger: Trigger::Su(Su { mcs: 8, ..SU }),
                     ..su
@@ -394,7 +404,7 @@ fn rejects_unqualified_admission() -> Result<(), Box<dyn std::error::Error>> {
         );
         let duplicate = [users[0]; 2];
         assert_eq!(
-            Transaction::reserve(request(&duplicate, Trigger::Mu), &caps, table).err(),
+            reserve(request(&duplicate, Trigger::Mu), &caps, table).err(),
             Some(Error::Identity)
         );
         Ok(())
@@ -447,7 +457,7 @@ fn progress_and_rx_are_independent_and_fenced() -> Result<(), Box<dyn std::error
     with_peers(|table, peers| {
         let users = users(peers);
         let req = request(&users[..1], Trigger::Su(SU));
-        let mut txn = Transaction::reserve(req, &caps, table).map_err(|e| format!("{e:?}"))?;
+        let mut txn = reserve(req, &caps, table).map_err(|e| format!("{e:?}"))?;
         let first = feedback(1, 2, 0).map_err(|e| format!("{e:?}"))?;
         let done = feedback(3, 0, 1).map_err(|e| format!("{e:?}"))?;
         let report = rx(A).map_err(|e| format!("{e:?}"))?;
@@ -513,14 +523,14 @@ fn reassociation_and_unknown_publication_do_not_reuse_admission()
     with_peers(|table, peers| {
         let users = users(peers);
         let req = request(&users[..1], Trigger::Su(SU));
-        let mut txn = Transaction::reserve(req, &caps, table).map_err(|e| format!("{e:?}"))?;
+        let mut txn = reserve(req, &caps, table).map_err(|e| format!("{e:?}"))?;
         txn.arm(req, &caps, table).map_err(|e| format!("{e:?}"))?;
         assert_eq!(txn.publication(Publication::Unknown, stamp(10)), Ok(()));
         assert_eq!(txn.phase(), Phase::Drain);
         let report = rx(A).map_err(|e| format!("{e:?}"))?;
         assert_eq!(txn.rx(ingress(11), report, table), Err(Error::Phase));
         assert_eq!(txn.fenced(ROUTE, ONE), Ok(()));
-        let mut txn = Transaction::reserve(req, &caps, table).map_err(|e| format!("{e:?}"))?;
+        let mut txn = reserve(req, &caps, table).map_err(|e| format!("{e:?}"))?;
         table
             .begin_delete(peers[0].link)
             .map_err(|e| format!("{e:?}"))?;
@@ -554,7 +564,7 @@ fn mu_progress_does_not_release_peer_or_ingress_ownership() -> Result<(), Box<dy
     with_peers(|table, peers| {
         let users = users(peers);
         let req = request(&users, Trigger::Mu);
-        let mut txn = Transaction::reserve(req, &caps, table).map_err(|e| format!("{e:?}"))?;
+        let mut txn = reserve(req, &caps, table).map_err(|e| format!("{e:?}"))?;
         txn.arm(req, &caps, table).map_err(|e| format!("{e:?}"))?;
         assert_eq!(txn.publication(Publication::Sent, stamp(10)), Ok(()));
         let event =
@@ -608,19 +618,19 @@ fn silent_deadline_and_prepublication_cancellation_preserve_correct_fence()
     with_peers(|table, peers| {
         let users = users(peers);
         let req = request(&users[..1], Trigger::Su(SU));
-        let reserve = || Transaction::reserve(req, &caps, table).map_err(|e| format!("{e:?}"));
-        let mut reserved = reserve()?;
+        let new_transaction = || reserve(req, &caps, table).map_err(|e| format!("{e:?}"));
+        let mut reserved = new_transaction()?;
         reserved.drain();
         assert_eq!(reserved.phase(), Phase::Retired);
         assert_eq!(reserved.arm(req, &caps, table), Err(Error::Phase));
 
-        let mut armed = reserve()?;
+        let mut armed = new_transaction()?;
         armed.arm(req, &caps, table).map_err(|e| format!("{e:?}"))?;
         armed.drain();
         assert_eq!(armed.phase(), Phase::Drain);
         assert_eq!(armed.fenced(ROUTE, ONE), Ok(()));
 
-        let mut not_sent = reserve()?;
+        let mut not_sent = new_transaction()?;
         not_sent
             .arm(req, &caps, table)
             .map_err(|e| format!("{e:?}"))?;
@@ -630,7 +640,7 @@ fn silent_deadline_and_prepublication_cancellation_preserve_correct_fence()
         );
         assert_eq!(not_sent.phase(), Phase::Retired);
 
-        let mut active = reserve()?;
+        let mut active = new_transaction()?;
         active
             .arm(req, &caps, table)
             .map_err(|e| format!("{e:?}"))?;
@@ -653,6 +663,128 @@ fn silent_deadline_and_prepublication_cancellation_preserve_correct_fence()
         let report = rx(A).map_err(|e| format!("{e:?}"))?;
         assert_eq!(active.rx(ingress(112), report, table), Err(Error::Phase));
         assert_eq!(active.fenced(ROUTE, ONE), Ok(()));
+        Ok(())
+    })
+}
+
+#[test]
+fn retained_transaction_slot_cannot_replace_unfenced_work_or_reuse_generation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let caps = services().map_err(|e| format!("{e:?}"))?;
+    with_peers(|table, peers| {
+        let users = users(peers);
+        let req = request(&users, Trigger::Mu);
+        let mut txn = Transaction::EMPTY;
+        let overlapping = [
+            users[0],
+            User {
+                placement: users[0].placement,
+                ..users[1]
+            },
+        ];
+        assert_eq!(
+            txn.reserve(request(&overlapping, Trigger::Mu), &caps, table),
+            Err(Error::Geometry)
+        );
+        assert_eq!(txn.phase(), Phase::Retired);
+        txn.reserve(req, &caps, table)
+            .map_err(|e| format!("{e:?}"))?;
+        let next = Request {
+            generation: ONE.saturating_add(1),
+            ..req
+        };
+        assert_eq!(txn.reserve(next, &caps, table), Err(Error::Phase));
+        txn.arm(req, &caps, table).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(txn.publication(Publication::Unknown, stamp(10)), Ok(()));
+        assert_eq!(txn.reserve(next, &caps, table), Err(Error::Phase));
+        assert_eq!(txn.fenced(ROUTE, ONE), Ok(()));
+        assert_eq!(txn.reserve(req, &caps, table), Err(Error::Identity));
+        txn.reserve(next, &caps, table)
+            .map_err(|e| format!("{e:?}"))?;
+        txn.arm(next, &caps, table).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(txn.publication(Publication::Sent, stamp(20)), Ok(()));
+        let event = mu_feedback(1, A).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(
+            txn.feedback(ingress(21), event, table),
+            Err(Error::Identity)
+        );
+        assert_eq!(
+            txn.feedback(
+                Ingress {
+                    generation: next.generation,
+                    ..ingress(21)
+                },
+                event,
+                table
+            )
+            .map(|obs| obs.latency_ns),
+            Ok(1)
+        );
+        Ok(())
+    })
+}
+
+fn reassociate(
+    table: &mut Registry<'_>,
+    peer: Resolved,
+) -> Result<(), wireless_ath12k::peer::Error> {
+    let prepared = table.prepare_associate(
+        peer.link,
+        &Association {
+            nss: 1,
+            new_assoc: false,
+            ..Association::default()
+        },
+        &mut [0; MAX_BYTES],
+    )?;
+    table.publication(prepared.ticket())?.commit();
+    table.receive(
+        peer.boot,
+        WireEvent::Wmi(Event::Associated(Address {
+            vdev: peer.spec.vif.vdev,
+            peer: peer.spec.address,
+        })),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn completed_reassociation_invalidates_reserved_and_active_trigger_peer_revisions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let caps = services().map_err(|e| format!("{e:?}"))?;
+    with_peers(|table, peers| {
+        let users = users(peers);
+        let req = request(&users[..1], Trigger::Su(SU));
+        let mut txn = reserve(req, &caps, table).map_err(|e| format!("{e:?}"))?;
+        reassociate(table, peers[0]).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(table.live_link(peers[0].link), Ok(peers[0]));
+        assert_eq!(table.associated(peers[0].link), Ok(true));
+        assert_eq!(txn.arm(req, &caps, table), Err(Error::Identity));
+        txn.drain();
+        let next = Request {
+            generation: ONE.saturating_add(1),
+            ..req
+        };
+        txn.reserve(next, &caps, table)
+            .map_err(|e| format!("{e:?}"))?;
+        txn.arm(next, &caps, table).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(txn.publication(Publication::Sent, stamp(20)), Ok(()));
+        reassociate(table, peers[0]).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(table.live_link(peers[0].link), Ok(peers[0]));
+        let report = rx(A).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(
+            txn.rx(
+                Ingress {
+                    generation: next.generation,
+                    ..ingress(21)
+                },
+                report,
+                table
+            ),
+            Err(Error::Identity)
+        );
+        txn.drain();
+        assert_eq!(txn.fenced(ROUTE, next.generation), Ok(()));
         Ok(())
     })
 }
