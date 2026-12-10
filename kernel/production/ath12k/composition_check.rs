@@ -122,7 +122,8 @@ use wireless_ath12k::platform_lifecycle::Inventory;
 static PRE_OFF_PAIR: for<'a> fn(
     &Inventory,
     [JoinedMember<'a, Protocol>; 2],
-) -> Result<pre_off::Pair<'a, Protocol>> = pre_off::Pair::new;
+) -> Result<pre_off::Pair<'a, Protocol>> =
+    |inventory, members| pre_off::Pair::new(inventory, members);
 
 #[used]
 static PRE_OFF_OWNER: fn(&pre_off::Pair<'_, Protocol>) -> Result<pre_off::Owner> =
@@ -135,3 +136,11 @@ static PRE_OFF_STOP: fn(&mut pre_off::Owner, &pre_off::Pair<'_, Protocol>) -> Re
 #[used]
 static PRE_OFF_VERIFY: fn(&pre_off::Owner, &pre_off::Pair<'_, Protocol>) -> Result<[Off; 2]> =
     pre_off::Owner::verify_after_off;
+
+#[used]
+static POWERED_STOPS: fn(&pre_off::Pair<'_, Protocol>) -> Result<pre_off::PoweredStops> =
+    pre_off::PoweredStops::new;
+
+#[used]
+static POWERED_HALT: fn(&mut pre_off::PoweredStops, &pre_off::Pair<'_, Protocol>) -> Result =
+    pre_off::PoweredStops::halt;

@@ -361,3 +361,78 @@ impl Owner {
         Ok(off)
     }
 }
+
+/// Original powered local stop sequence. The physical group backend
+/// retains this cursor from before the first diagnostic through the last
+/// powered register check. Completion is not a DMA retirement witness:
+/// the independently qualified aggregate and fabric barriers still follow.
+pub(crate) struct PoweredStops {
+    pre_off: Owner,
+    ce: [fence::PoweredCe; 2],
+    sources: [Option<KBox<wireless_ath12k::dp_hw::HostSourceStop>>; 2],
+    wbm: KBox<wireless_ath12k::dp_hw::wbm::admission::Session>,
+}
+
+impl PoweredStops {
+    #[inline(never)]
+    pub(crate) fn new<P: htc::Protocol>(pair: &Pair<'_, P>) -> Result<Self> {
+        let pre_off = Owner::new(pair)?;
+        let wbm = KBox::new(
+            wireless_ath12k::dp_hw::wbm::admission::Session::new(
+                pre_off.origins.map(|origin| origin.boot),
+            ),
+            GFP_KERNEL,
+        )?;
+        Ok(Self {
+            pre_off,
+            ce: pair.resources().map(fence::PoweredCe::new),
+            sources: [None, None],
+            wbm,
+        })
+    }
+
+    /// Retain the actual host-source geometry before any firmware gate
+    /// write. Failure transferring the second member must not discard the
+    /// first member's already transferred stop plan.
+    fn prepare_sources<P: htc::Protocol>(&mut self, pair: &Pair<'_, P>) -> Result {
+        for (slot, member) in self.sources.iter_mut().zip(pair.members()) {
+            if slot.is_none() {
+                *slot = Some(member.take_host_source_stop()?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Hold the actual qualified local stages in the observed order.
+    /// Each successful local operation retains its original state and
+    /// rechecks earlier local barriers on retry. The entire peer hold
+    /// is independently reobserved between stages.
+    #[inline(never)]
+    pub(crate) fn halt<P: htc::Protocol>(&mut self, pair: &Pair<'_, P>) -> Result {
+        self.pre_off.matches(pair)?;
+        self.prepare_sources(pair)?;
+        let off = self.pre_off.stop(pair)?;
+        let [first, second] = &mut self.ce;
+        let [first_stop, second_stop] = &mut self.sources;
+        let first_stop = first_stop.as_deref_mut().ok_or(EINVAL)?;
+        let second_stop = second_stop.as_deref_mut().ok_or(EINVAL)?;
+        let firmware = pair.firmware();
+
+        first.halt_group(second, firmware, off)?;
+        self.pre_off.verify_after_off(pair)?;
+        first.halt_host_sources_group(second, firmware, [first_stop, second_stop])?;
+        self.pre_off.verify_after_off(pair)?;
+        first.halt_tcl_group(second, firmware, [first_stop, second_stop])?;
+        self.pre_off.verify_after_off(pair)?;
+        first.halt_receive_group(second, firmware, [first_stop, second_stop])?;
+        self.pre_off.verify_after_off(pair)?;
+        first.close_mlo_admission_group(
+            second,
+            firmware,
+            [first_stop, second_stop],
+            &mut self.wbm,
+        )?;
+        self.pre_off.verify_after_off(pair)?;
+        Ok(())
+    }
+}
