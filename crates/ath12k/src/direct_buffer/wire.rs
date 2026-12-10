@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Direct-buffer capability, configuration and release WMI records.
 use super::{Error, Module};
-use crate::wmi::{Message, Tag, Tlv, Tlvs};
+use crate::{
+    transport::Radio,
+    wmi::{Message, Tag, Tlv, Tlvs},
+};
 
 /// Advertised minimum ring dimensions for one firmware radio and module.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -100,6 +103,136 @@ impl Config {
     }
 }
 
+/// Firmware acknowledgement of a specific DBR ring configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConfigReply {
+    /// Original firmware physical radio identifier.
+    pub pdev: u32,
+    /// Original ring module.
+    pub module: Module,
+    /// Raw `A_STATUS` configuration result; zero is success.
+    pub status: u32,
+}
+
+impl ConfigReply {
+    /// Decode the original 0x401b / 0x2c1 configuration response.
+    ///
+    /// # Errors
+    /// Wrong event, malformed TLV, unsupported module or trailing data.
+    pub fn parse(message: Message<'_>) -> Result<Self, Error> {
+        if message.header.id.get() != 0x401b {
+            return Err(Error::Wire);
+        }
+        let mut tlvs = message.tlvs.iter();
+        let [pdev, module, status] = words::<3>(tlvs.next().ok_or(Error::Wire)?, 0x2c1)?;
+        if tlvs.next().is_some() {
+            return Err(Error::Wire);
+        }
+        Ok(Self {
+            pdev,
+            module: Module::parse(module)?,
+            status,
+        })
+    }
+}
+
+/// Acknowledgement failure, preserving the original firmware result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigAckError {
+    /// Wrong original boot, radio or module.
+    Identity,
+    /// Firmware rejected configuration.
+    Firmware(u32),
+}
+
+/// The single outstanding configuration for one original radio/module.
+///
+/// There is no wire nonce. The actual owner serializes configuration and
+/// retains the ingress boot before deferral; no ring-local reconfiguration
+/// is permitted until its independent producer/event fence is established.
+#[derive(Debug)]
+pub struct PendingConfig {
+    radio: Radio,
+    cap: Capability,
+    config: Config,
+}
+
+/// Receipt for a successfully acknowledged original physical ring.
+/// This proves the command result, not DMA quiescence or RF admission.
+/// The adapter retains the exact original ring while using the receipt.
+#[derive(Debug)]
+pub struct ConfiguredRing {
+    radio: Radio,
+    cap: Capability,
+    config: Config,
+}
+
+impl PendingConfig {
+    /// Retain the exact already prepared ring and serialize its request.
+    ///
+    /// # Errors
+    /// Incompatible original radio, capability or configuration extent.
+    pub fn prepare(
+        radio: Radio,
+        cap: Capability,
+        config: Config,
+    ) -> Result<(Self, [u8; 56]), Error> {
+        if cap.pdev != radio.firmware_pdev {
+            return Err(Error::Identity);
+        }
+        let bytes = config.encode(cap)?;
+        Ok((Self { radio, cap, config }, bytes))
+    }
+
+    /// Qualify a correlated reply against the original ingress radio.
+    /// A mismatched reply does not consume the pending configuration.
+    ///
+    /// # Errors
+    /// Missing pending owner, wrong original identity or firmware failure.
+    pub fn acknowledge(
+        pending: &mut Option<Self>,
+        ingress: Radio,
+        reply: ConfigReply,
+    ) -> Result<ConfiguredRing, ConfigAckError> {
+        let request = pending.as_ref().ok_or(ConfigAckError::Identity)?;
+        if ingress != request.radio
+            || reply.pdev != request.cap.pdev
+            || reply.module != request.cap.module
+        {
+            return Err(ConfigAckError::Identity);
+        }
+        let request = pending.take().ok_or(ConfigAckError::Identity)?;
+        if reply.status != 0 {
+            return Err(ConfigAckError::Firmware(reply.status));
+        }
+        Ok(ConfiguredRing {
+            radio: request.radio,
+            cap: request.cap,
+            config: request.config,
+        })
+    }
+}
+
+impl ConfiguredRing {
+    /// Original physical ring incarnation.
+    #[must_use = "retain the original radio boot"]
+    pub const fn radio(&self) -> Radio {
+        self.radio
+    }
+
+    /// Original advertised capability used for this configuration.
+    #[must_use = "retain the actual firmware capability"]
+    pub const fn capability(&self) -> Capability {
+        self.cap
+    }
+
+    /// Exact acknowledged ring geometry, not an inferred capability.
+    #[must_use = "retain the acknowledged ring geometry"]
+    pub const fn config(&self) -> Config {
+        self.config
+    }
+}
+
 fn extent(address: u64, bytes: u64) -> bool {
     address.is_multiple_of(4) && address.checked_add(bytes).is_some_and(|end| end <= 1 << 40)
 }
@@ -185,18 +318,10 @@ impl SpectralMetadata {
     }
 }
 
-/// Inner tag evidence for the two sounding-specific array records.
-///
-/// The stock host attribute table qualifies array order and stride but
-/// does not identify their nested tags. Supply these only from an exact
-/// target schema or capture, never by inferring a tag from record size.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FeedbackTags {
-    /// Qualified channel-vector metadata tag.
-    pub cv: Tag,
-    /// Qualified channel-quality metadata tag.
-    pub cqi: Tag,
-}
+/// CV upload metadata tag in the QSDK Wave7-compatible WMI schema.
+pub const CV_TAG: Tag = Tag(0x490);
+/// CQI upload metadata tag in the same schema.
+pub const CQI_TAG: Tag = Tag(0x4b5);
 
 /// Original, per-buffer borrowed metadata. Array order is not guessed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -225,11 +350,11 @@ pub struct Release<'a> {
 
 impl<'a> Release<'a> {
     /// Parse a complete release before permitting any owner to be transferred.
-    /// Sounding requires separately qualified nested tag evidence.
+    /// Sounding uses the exact CV/CQI tags from the matching QSDK schema.
     ///
     /// # Errors
     /// Wrong event, malformed entry, inconsistent count or ambiguous arrays.
-    pub fn parse(message: Message<'a>, feedback: Option<FeedbackTags>) -> Result<Self, Error> {
+    pub fn parse(message: Message<'a>) -> Result<Self, Error> {
         if message.header.id.get() != 0x401c {
             return Err(Error::Wire);
         }
@@ -247,13 +372,7 @@ impl<'a> Release<'a> {
             words::<2>(entry, 0x2c3)?;
         }
         let (cv, cqi) = if module == Module::Sounding {
-            let tags = feedback.ok_or(Error::Wire)?;
-            if tags.cv == tags.cqi
-                || tags.cv.0 < 32
-                || tags.cqi.0 < 32
-                || primary.iter().next().is_some()
-                || (meta_count != count && meta_count != 0)
-            {
+            if primary.iter().next().is_some() || (meta_count != count && meta_count != 0) {
                 return Err(Error::Wire);
             }
             let cv = array(tlvs.next().ok_or(Error::Wire)?)?;
@@ -268,10 +387,10 @@ impl<'a> Release<'a> {
                 return Err(Error::Wire);
             }
             for record in cv.iter() {
-                words::<7>(record, tags.cv.0)?;
+                words::<7>(record, CV_TAG.0)?;
             }
             for record in cqi.iter() {
-                words::<8>(record, tags.cqi.0)?;
+                words::<8>(record, CQI_TAG.0)?;
             }
             (Some(cv), Some(cqi))
         } else {
@@ -287,8 +406,9 @@ impl<'a> Release<'a> {
             }
             (None, None)
         };
-        // The vendor schema has a further 44-byte array whose semantics
-        // are not qualified here. Do not silently lose nonempty records.
+        // The final 44-byte-record array belongs to the distinct Wi-Fi
+        // radar module (0x4cd), not sounding, CFR or spectral. Do not
+        // silently lose nonempty records from another module.
         let max_trailing = if module == Module::Sounding { 1 } else { 3 };
         for (index, trailing) in tlvs.enumerate() {
             if index >= max_trailing

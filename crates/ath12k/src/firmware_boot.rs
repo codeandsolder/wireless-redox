@@ -520,16 +520,21 @@ impl<B: AsRef<[u8]>> Boot<B> {
     }
 
     /// Explicit terminal result of a failed transfer still owned by this
-    /// boot. A malformed response or uncertain publication has no receipt.
+    /// boot, with the original attempted host allocation (none for EEPROM).
+    /// A malformed response or uncertain publication has no receipt.
     #[must_use = "distinguish a correlated rejection from an unknown outcome"]
-    pub fn failed_file_receipt(&self) -> Option<Receipt> {
+    pub fn failed_file(&self) -> Option<(Receipt, Option<&B>)> {
+        if self.phase != Phase::Faulted {
+            return None;
+        }
         self.transfer
             .as_ref()
-            .and_then(Transfer::receipt)
+            .and_then(Transfer::terminal_source)
             .or_else(|| {
-                if self.phase == Phase::Faulted && self.policy.calibration == Calibration::Required
-                {
-                    self.calibration_state.rejected_receipt()
+                if self.policy.calibration == Calibration::Required {
+                    self.calibration_state
+                        .rejected_receipt()
+                        .map(|receipt| (receipt, self.calibration.as_ref()))
                 } else {
                     None
                 }

@@ -37,6 +37,21 @@ use super::{
 
 const PASS_BUDGET: NonZeroUsize = NonZeroUsize::MIN.saturating_add(63);
 
+// The target exports the synchronous SHA-256 library function. Hash only
+// the exact selected extent retained by the original download owner.
+unsafe extern "C" {
+    fn sha256(data: *const u8, len: usize, out: *mut u8);
+}
+
+#[inline(never)]
+fn artifact_digest(bytes: &[u8]) -> [u8; 32] {
+    let mut digest = [0; 32];
+    // SAFETY: the source remains readable for its full extent, and digest
+    // is an exclusive writable 32-byte buffer. The call retains no pointer.
+    unsafe { sha256(bytes.as_ptr(), bytes.len(), digest.as_mut_ptr()) };
+    digest
+}
+
 fn elapsed_ms(epoch: Instant<Monotonic>) -> u64 {
     u64::try_from(epoch.elapsed().as_millis()).unwrap_or(0)
 }
@@ -251,17 +266,22 @@ impl<C: Control> Engine<C> {
     fn log_file_receipts(boot: &Boot<File>) -> Outcome<()> {
         let provenance = boot.board_provenance()?.ok_or(EINVAL)?;
         kernel::pr_info!(
-            "Wave7 board download: receipt={:?} source={:?} image={:?}\n",
+            "Wave7 board download: receipt={:?} source={:?} image={:?} sha256={:02x?}\n",
             provenance.board_receipt,
             provenance.board_source.source(),
             provenance.profile.board(),
+            artifact_digest(provenance.profile.board().bytes()),
         );
         kernel::pr_info!(
-            "Wave7 calibration download: boot={:?} state={:?} source={:?} image={:?}\n",
+            "Wave7 calibration download: boot={:?} state={:?} source={:?} image={:?} sha256={:02x?}\n",
             provenance.origin,
             provenance.calibration,
             provenance.calibration_source.map(|source| source.source()),
             provenance.profile.calibration(),
+            provenance
+                .profile
+                .calibration()
+                .map(|image| artifact_digest(image.bytes())),
         );
         Ok(())
     }
@@ -670,13 +690,18 @@ impl<C: Control> Worker<C> {
 
     #[inline(never)]
     fn log_failed_file(state: &State<C>) {
-        if let Some(receipt) = state
+        if let Some((receipt, source)) = state
             .engine
             .lane
             .as_ref()
-            .and_then(|lane| lane.boot().failed_file_receipt())
+            .and_then(|lane| lane.boot().failed_file())
         {
-            kernel::pr_info!("Wave7 failed firmware download: receipt={:?}\n", receipt);
+            kernel::pr_info!(
+                "Wave7 failed firmware download: receipt={:?} source={:?} sha256={:02x?}\n",
+                receipt,
+                source.map(File::source),
+                source.map(|file| artifact_digest(file.as_ref())),
+            );
         }
     }
 

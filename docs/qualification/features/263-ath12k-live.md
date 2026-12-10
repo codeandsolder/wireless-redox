@@ -297,3 +297,39 @@ retain snapshots before Runtime, preserve split startup state borrowing,
 wait diagnostics and upper runtime gate. The runtime callback borrows
 the original Boot, not a second file or independent snapshot owner.
 Actual native service advertisement and response still require #311.
+
+## Independent implementation publication
+
+Recovered all sixteen commits through 9c69eb7e on main d3e25d3a
+without conflicts; resulting checkpoint f00e64b3. The five focused
+suites passed again: 6 board, 13 boot, 10 files, 5 QMI, 5 WMI
+(39 total, no failures or ignores; pinned nightly and managed sccache).
+The coordinator now tracks physical acceptance separately in #408,
+requiring #263 and #311. The implementation is independently eligible
+for serial validation. Actual native firmware advertisement, applied
+calibration and physical RF measurements remain qualification work;
+no stock or hosted observation substitutes for them.
+
+## Exact original artifact digests
+
+The native WLFW diagnostics now hash the complete selected board and
+attempted host-calibration extent from the original immutable allocation,
+through the existing exported synchronous kernel SHA-256 library
+function. A correlated fatal rejection borrows the same terminal receipt
+and complete attempted source before the worker closes. The acknowledged
+prefix remains separate from the complete attempted digest. EEPROM has
+no host artifact or digest; cancellation, uncertain publication and
+malformed replies do not manufacture a terminal rejection receipt.
+
+Scoped code a9f8a47d is a clean cherry-pick of archived 1c7c7c84 onto
+the independently queued #263 source 01c873ce. All 41 focused hosted
+tests (6 board, 15 boot, 10 files, 5 QMI, 5 WMI) and strict targeted
+all-feature Clippy passed. Both actual ARM64 Kbuild objects compiled
+with compiler stack metadata. Digest helper 64 bytes, success receipt
+log 1104 bytes, failed receipt log 256 bytes. Portable object: 771
+frames/max 3152; adapter: 1220/max 2208; same four previously observed
+over-limit RX and UL OFDMA frames, no new violation. The adapter imports
+sha256 and the prepared ARM64 kernel exports it. Evidence retained in
+coordinator-20261205/admissions/wave7-caldata-digest-20261210.
+Physical acceptance is now #408, dependent on #263 and #311. The
+original receipt and its digest do not establish applied calibration.
