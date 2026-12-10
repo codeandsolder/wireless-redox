@@ -10,11 +10,14 @@ use super::{
     DescriptorGeometry, EndpointProgress, Inventory, Ring, Topology, TopologyError, local_extents,
     read_endpoint_words, read_geometry,
 };
-use crate::{qmi::diagnostic::RegisterWord, transport::BootIdentity};
+use crate::{
+    qmi::diagnostic::{MloRing, RegisterWord},
+    transport::BootIdentity,
+};
 
 /// RXDMA MLO producer ring bases, corroborated by WBE1.4 PD1 and PD2
 /// firmware and standard WLFW diagnostic readback on both physical radios.
-const BASES: [u32; 2] = [0x0094_27f8, 0x0094_2888];
+const OUTPUTS: [MloRing; 2] = [MloRing::RxDmaOut1, MloRing::RxDmaOut2];
 
 /// Failure to read one firmware-owned register.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,8 +71,9 @@ impl Producers {
         let mut endpoints = [EndpointProgress::default(); 2];
         let mut engines = [0; 2];
         let mut read = |offset| word(&mut read, offset);
-        for (index, base) in BASES.into_iter().enumerate() {
-            geometry[index] = read_geometry(&mut read, base, base + 0x14)?;
+        for (index, ring) in OUTPUTS.into_iter().enumerate() {
+            let base = ring.base();
+            geometry[index] = read_geometry(&mut read, base, ring.writeback())?;
             endpoints[index] = read_endpoint_words(&mut read, base)?;
             engines[index] = read(base + 0x74)?;
         }
