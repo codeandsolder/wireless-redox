@@ -173,6 +173,12 @@ enum CellularHints {
     Supported,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrontendKind {
+    Station,
+    Discovery,
+}
+
 #[derive(Debug)]
 pub(super) struct Device {
     radio: NonZeroU64,
@@ -188,7 +194,7 @@ pub(super) struct Device {
     environment: Environment,
     cellular: CellularHints,
     self_managed_unavailable: bool,
-    discovery_only: bool,
+    kind: FrontendKind,
     station: Option<InterfaceId>,
     station_revision: u64,
     peers: [Option<Peer>; 2],
@@ -309,7 +315,7 @@ impl Device {
             environment: Environment::Unknown,
             cellular: CellularHints::Unsupported,
             self_managed_unavailable: false,
-            discovery_only: false,
+            kind: FrontendKind::Station,
             station: None,
             station_revision: 0,
             peers: [None; 2],
@@ -317,7 +323,7 @@ impl Device {
     }
     pub(super) const fn discovery(radio: NonZeroU64) -> Self {
         let mut device = Self::new(radio);
-        device.discovery_only = true;
+        device.kind = FrontendKind::Discovery;
         device.self_managed_unavailable = true;
         device
     }
@@ -502,7 +508,7 @@ impl Policy for Device {
         DiscoveryNetdev::Missing
     }
     fn supports(&self, _: Option<WiphyId>, command: u8) -> bool {
-        if self.discovery_only {
+        if self.kind == FrontendKind::Discovery {
             return matches!(
                 command,
                 u::NL80211_CMD_GET_WIPHY | u::NL80211_CMD_GET_INTERFACE
@@ -566,7 +572,7 @@ impl<B> Control<Profile, B> for Device {
         if self.closing {
             return Err(Error::NO_DEVICE);
         }
-        if self.discovery_only {
+        if self.kind == FrontendKind::Discovery {
             return Err(Error::UNSUPPORTED);
         }
         match request.command().operation {
