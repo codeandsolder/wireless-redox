@@ -6,7 +6,7 @@
 //! A separate delayed work item wakes the worker for command deadlines;
 //! it cannot dispatch or publish independently.
 
-use core::num::NonZeroU64;
+use core::num::{NonZeroU32, NonZeroU64};
 use kernel::{
     prelude::*,
     sync::{Arc, ArcBorrow, Mutex, lock::Lock},
@@ -20,6 +20,7 @@ use wireless_ath12k::{
     qmi_session::{Identity, Ticket},
     qmi_target::{Image, TargetResponse},
     qrtr::{Event as QrtrEvent, Phase as SocketPhase},
+    startup_wait::{self, Wait, Waiting},
     transport::BootIdentity,
     wlfw::{self, Backlog, Deferred, Event, Lane, StopOutcome, StopProgress},
 };
@@ -49,6 +50,7 @@ pub(crate) enum Failure {
     Boot(wireless_ath12k::firmware_boot::Error),
     Files(wireless_ath12k::firmware_files::LoadError<Error>),
     Hif(hif_start::Failure),
+    StartupWait(startup_wait::Expired),
     Publish(wlfw::PublishError<Error>),
 }
 
@@ -374,6 +376,7 @@ struct State<C: Control> {
     engine: Engine<C>,
     socket: Option<Socket<Worker<C>>>,
     receive: KVVec<u8>,
+    wait: Wait,
     joined: bool,
 }
 
@@ -516,6 +519,14 @@ impl<C: Control> State<C> {
                 return Ok(false);
             }
             let now = worker.now();
+            let lane = self.engine.lane.as_ref();
+            let waiting = Waiting::wlfw(
+                lane.map(|lane| lane.boot().phase()),
+                lane.is_some_and(|lane| lane.deadline().is_some()),
+            );
+            self.wait
+                .observe(waiting, now)
+                .map_err(Failure::StartupWait)?;
             if let Some(lane) = &mut self.engine.lane {
                 lane.check_deadline(now)?;
             }
@@ -548,6 +559,7 @@ impl<C: Control> State<C> {
         [
             self.engine.lane.as_ref().and_then(Lane::deadline),
             self.engine.hif.deadline(),
+            self.wait.deadline(),
         ]
         .into_iter()
         .flatten()
@@ -707,6 +719,7 @@ impl<C: Control> Registration<C> {
         group: wlfw_group::Group,
         files: Files,
         hif: hif_start::Owner<C::Protocol>,
+        wait_ms: NonZeroU32,
         control: C,
     ) -> Result<Self> {
         let boot = resources.boot();
@@ -744,6 +757,7 @@ impl<C: Control> Registration<C> {
             },
             socket: None,
             receive,
+            wait: Wait::new(wait_ms),
             joined: false,
         };
         let worker = Arc::pin_init(

@@ -2,7 +2,7 @@
 //! Exclusive Wave 7 platform register and clock acquisition.
 //! All acquired resources survive partial startup until group retirement.
 
-use core::{mem::ManuallyDrop, ptr::NonNull};
+use core::{mem::ManuallyDrop, num::NonZeroU32, ptr::NonNull};
 use kernel::{
     bindings,
     device::{Bound, Device},
@@ -24,6 +24,13 @@ use super::{
     mmio_region::{MappingOwner, MmioRegion},
     streaming::DeviceRef,
 };
+
+/// Module-wide immutable asynchronous startup policy. Reject zero before
+/// the group owns any published firmware, ring or callback.
+pub(super) fn startup_wait_ms() -> Result<NonZeroU32> {
+    // SAFETY: reads the module parameter, immutable after module load.
+    NonZeroU32::new(unsafe { wireless_redox_startup_wait_ms() }).ok_or(EINVAL)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -60,6 +67,7 @@ struct RawInfo {
 }
 
 unsafe extern "C" {
+    fn wireless_redox_startup_wait_ms() -> u32;
     fn wireless_redox_platform_info(device: *mut c_void, info: *mut RawInfo) -> c_int;
     fn wireless_redox_platform_dma_mask(device: *mut c_void) -> c_int;
     fn wireless_redox_platform_xo_get(device: *mut c_void, handle: *mut *mut c_void) -> c_int;
