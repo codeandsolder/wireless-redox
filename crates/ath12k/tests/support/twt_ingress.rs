@@ -170,7 +170,7 @@ fn twt_ingress_uses_acknowledged_wmi_endpoint_not_any_credit_service() -> Result
     Ok(())
 }
 
-fn radio_enable() -> twt_dialog::RadioCommand {
+const fn radio_enable() -> twt_dialog::RadioCommand {
     twt_dialog::RadioCommand::Enable(twt_dialog::RadioPolicy {
         sta_config_timer_ms: 100,
         mbss_support: true,
@@ -232,7 +232,6 @@ fn twt_radio_result_is_owned_by_original_ce_publication() -> Result<(), String> 
     let (mut transport, endpoint) = twt_runtime()?;
     let phase = Phase::Inactive;
     let enable = radio_enable();
-    let disable = twt_dialog::RadioCommand::Disable;
     assert_eq!(transport.twt_radio_phase(), phase);
     radio_result(&mut transport, endpoint, true, 0)?;
     assert_eq!(transport.twt_radio_phase(), phase);
@@ -317,13 +316,19 @@ fn twt_radio_result_is_owned_by_original_ce_publication() -> Result<(), String> 
     );
     radio_result(&mut transport, endpoint, true, 0)?;
     assert_eq!(transport.twt_radio_phase(), Phase::Enabled);
+    verify_radio_disable(&mut transport, endpoint)
+}
+
+fn verify_radio_disable(transport: &mut Transport, endpoint: Endpoint) -> Result<(), String> {
+    use wireless_ath12k::transport::TwtRadioPhase as Phase;
+    let disable = twt_dialog::RadioCommand::Disable;
     let frame = check(transport.prepare_twt_radio(disable))?;
     check(transport.cancel(frame.into_reservation(), None))?;
     assert_eq!(transport.twt_radio_phase(), Phase::Enabled);
     let frame = check(transport.prepare_twt_radio(disable))?;
     let ticket = frame.ticket();
     check(transport.published(frame.into_reservation(), None))?;
-    radio_result(&mut transport, endpoint, true, 0)?;
+    radio_result(transport, endpoint, true, 0)?;
     assert_eq!(
         transport.twt_radio_phase(),
         Phase::Awaiting {
@@ -331,10 +336,10 @@ fn twt_radio_result_is_owned_by_original_ce_publication() -> Result<(), String> 
             enable: false
         }
     );
-    radio_result(&mut transport, endpoint, false, 0)?;
+    radio_result(transport, endpoint, false, 0)?;
     assert_eq!(transport.twt_radio_phase(), Phase::Retired);
-    assert!(transport.prepare_twt_radio(enable).is_err());
-    radio_result(&mut transport, endpoint, true, 0)?;
+    assert!(transport.prepare_twt_radio(radio_enable()).is_err());
+    radio_result(transport, endpoint, true, 0)?;
     assert_eq!(transport.twt_radio_phase(), Phase::Retired);
     Ok(())
 }

@@ -168,3 +168,10 @@ negotiation or service windows claimed.
 Receipt root /home/jan/build/wireless-redox/quality/physical-qualification-20261206/wave7-twt-341-20261210
 contains stock-radio-command-disassembly.txt. No hardware
 lease used; critical baseline work retained precedence.
+
+Final Wave7 ABI host run: 107 CE owner and 11 TWT dialog tests
+passed. Concrete native AArch64 crate and adapter codegen passed
+with managed sccache and stack-size emission: Transport radio
+prepare 912 B, controller prepare 752 B, phase 48 B, timeout
+80 B, Wave7 encoder 32 B. All new measured frames below 2048 B.
+Receipts native-twt-radio-arm64.log and native-twt-radio-stack.txt.
