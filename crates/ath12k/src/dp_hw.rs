@@ -7,6 +7,13 @@
 
 use core::num::NonZeroU32;
 
+pub mod observation;
+pub mod peer;
+pub mod rx_gate;
+pub mod tcl_halt;
+pub mod tqm;
+pub mod wbm;
+
 use crate::{
     qmi_target::DeviceMemory,
     ring_claim,
@@ -183,6 +190,10 @@ impl RingSpec {
         }
     }
 
+    const fn registers(self) -> Result<Registers, srng_hw::Error> {
+        Registers::new(Space::Device, self.base, self.head)
+    }
+
     fn plan(
         self,
         profile: MemoryProfile,
@@ -200,7 +211,7 @@ impl RingSpec {
             u32::try_from(self.descriptor_bytes).map_err(|_| srng_hw::Error::Field)?,
         )?;
         Ok(srng_hw::Plan::new(Parameters {
-            registers: Registers::new(Space::Device, self.base, self.head)?,
+            registers: self.registers()?,
             direction: self.direction,
             ring_id: self.id,
             geometry,
@@ -561,9 +572,101 @@ impl Initialized {
         Ok(self.plan.ring(index)?.parameters())
     }
 
+    /// Retain every original common UMAC host source-ring stop plan.
+    /// The caller holds this inventory through both member producer joins.
+    /// # Errors
+    /// The original ring configuration is incomplete or invalid.
+    pub fn host_source_stop(&self) -> Result<HostSourceStop, Error> {
+        let boot = self.plan.init.boot();
+        let source = |role| {
+            let index = RINGS
+                .iter()
+                .position(|spec| spec.role == role)
+                .ok_or(Error::Claim(ring_claim::Error::Unavailable))?;
+            Ok::<_, Error>(srng_hw::stop::Source::new(boot, self.plan.ring(index)?)?)
+        };
+        Ok(HostSourceStop {
+            boot,
+            rings: [
+                source(Role::Tcl(0))?,
+                source(Role::Tcl(1))?,
+                source(Role::Tcl(2))?,
+                source(Role::Tcl(3))?,
+                source(Role::Reinject)?,
+                source(Role::ReoCommand)?,
+                source(Role::LinkRelease)?,
+            ],
+            prepared: false,
+        })
+    }
+
     /// Enumerate ring parameters without materializing a register-plan array.
     pub fn rings(&self) -> impl ExactSizeIterator<Item = Result<Parameters, Error>> + '_ {
         (0..RING_COUNT).map(|index| self.parameters(index))
+    }
+}
+
+/// Retained local stop for every original common UMAC host source ring.
+/// No completion, firmware-owned or idle-link ring is modified.
+#[derive(Debug)]
+pub struct HostSourceStop {
+    boot: BootIdentity,
+    rings: [srng_hw::stop::Source; 7],
+    prepared: bool,
+}
+
+impl HostSourceStop {
+    /// Original initialized physical boot.
+    #[must_use]
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    /// Check all original local rings before either member issues a write.
+    /// # Errors
+    /// An inaccessible, changed or non-idle ring rejects the stage.
+    pub fn prepare<I: srng_hw::stop::Io>(
+        &mut self,
+        io: &mut I,
+    ) -> Result<(), srng_hw::stop::Error<I::Error>> {
+        self.prepared = false;
+        for ring in &mut self.rings {
+            ring.prepare(io)?;
+        }
+        self.prepared = true;
+        Ok(())
+    }
+
+    /// Stop all seven idle sources after both members have been preflighted.
+    /// # Errors
+    /// A failed or partial local stop retains all original DMA owners.
+    pub fn stop<I: srng_hw::stop::Io>(
+        &self,
+        io: &mut I,
+    ) -> Result<(), srng_hw::stop::Error<I::Error>> {
+        if !self.prepared {
+            return Err(srng_hw::stop::Error::NotPrepared);
+        }
+        for ring in &self.rings {
+            ring.stop(io)?;
+        }
+        self.verify_held(io)
+    }
+
+    /// Recheck all seven original local stops after peer operations.
+    /// # Errors
+    /// Lost idle/disable state, geometry, cursor or epoch rejects readback.
+    pub fn verify_held<I: srng_hw::stop::Io>(
+        &self,
+        io: &mut I,
+    ) -> Result<(), srng_hw::stop::Error<I::Error>> {
+        if !self.prepared {
+            return Err(srng_hw::stop::Error::NotPrepared);
+        }
+        for ring in &self.rings {
+            ring.verify_held(io)?;
+        }
+        Ok(())
     }
 }
 

@@ -547,15 +547,23 @@ fn wlan_acknowledgments_gate_htc_start_and_shutdown() -> Result<(), String> {
         boot.start_transport(ORIGIN, &mut ready, &mut slot),
         Err(Error::TransportStarted)
     ));
+    assert_eq!(boot.off(), None);
     let (stop, _) = check(boot.prepare_stop(&mut out))?;
     assert_eq!(boot.running_identity(), None);
+    assert_eq!(boot.off(), None);
     check(boot.cancel(stop))?;
     assert_eq!(boot.running_identity(), Some(ORIGIN));
+    assert_eq!(boot.off(), None);
     let (stop, _) = check(boot.prepare_stop(&mut out))?;
     accept(&mut boot, stop, GOOD)?;
     assert_eq!(boot.phase(), Phase::Stopped);
     assert_eq!(boot.running_identity(), None);
     assert!(boot.service_pipes(ORIGIN, htc::Service::HTT).is_err());
+    let off = boot.off().ok_or("missing correlated OFF acknowledgement")?;
+    assert_eq!(off.identity(), ORIGIN);
+    assert_eq!(off.chip(), Chip::Ipq5332);
+    check(boot.service_lost(ORIGIN))?;
+    assert_eq!(boot.off(), None);
     Ok(())
 }
 
