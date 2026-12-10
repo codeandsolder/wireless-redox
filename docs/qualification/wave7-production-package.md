@@ -1142,3 +1142,32 @@ dtb-qualification.log, and the real build logs. These are prerequisite
 qualifications, not a final driver/image or physical test. #354 remains
 the concrete platform-fence dependency. The coordinator rejected a
 premature claim on blocked smoke task #362; do not bypass the scheduler.
+
+### Full non-driver kernel APK closure and pinned firmware (2026-12-10)
+
+Worker `wr-package-20261210-0954` recovered intervening checkpoint
+`aadbed37` as `eafeee2f`, preserving the real production kernel,
+provider, DFS, regdb, userspace and DTB receipts. Previous OpenWrt
+production build at `cb3b8c0` completed all target kernel modules,
+modpost, vmlinux and ARM64 Image. Module.symvers has 11052 exports
+(10635 built-in); SHA-256
+`6909ebab39f1b1164cc11d5678fa1a17640285d237115b1c2d9068e23b2884f5`.
+All 296 ordinary imports in archived 339a9bdf intermediate resolve
+against this symbol table; only generated __this_module is excluded.
+
+Authenticated all 48 currently produced kmod APKs against the actual
+OpenWrt build key, extracted them into a temporary root and ran the
+full standalone ELF module closure audit. All 60 modules, 2936
+imports and 417 module exports pass the exact target vermagic, GPL
+and namespace policies and declared module dependency closure.
+No legacy wireless module or native production module included.
+The original pinned firmware source was recovered from Acer into
+private scratch and the actual OpenWrt staging script verified all
+46 files of the selected 5 GHz profile, including diagnostics.
+The generated files overlay passes the same immutable manifest
+check used by the real image recipe.
+
+Evidence: `/home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-kmods-20261210-0954`.
+This preflight covers real built and signed non-driver modules and
+firmware, not a released image. Remaining ordinary base-system
+package builds are independent of concrete #355/#354.
