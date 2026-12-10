@@ -2002,3 +2002,5 @@ does not have qrtr-lookup or a QMI diagnostic client installed.
 No diagnostic register request, firmware change, or whitelist
 bypass was attempted. Firmware-side LMAC producer observation
 and a genuine paired admission/drain mechanism remain required.
+
+Native MMIO tests: 7/7 passed, strict Clippy and formatting passed. Actual ARM64 Kbuild compiled wireless_ath12k.o and ath12k_adapter_check.o successfully using the prepared 6.18.64 kernel and managed cache. Compiler receipt: wave7-fence-354-20261210-tqm-diagnostic/compiler/host-route-arm64.log.
