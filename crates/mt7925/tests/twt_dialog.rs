@@ -3122,6 +3122,7 @@ mod owner_integration {
                 SCOPE,
             ))?;
             let owner = checked(DeviceOwner::new(
+                EPOCH,
                 nz(100),
                 HOST,
                 [Slot::EMPTY; 4],
@@ -3231,8 +3232,39 @@ mod owner_integration {
     }
 
     #[test]
+    fn device_owner_rejects_another_device_or_boot_before_reservation() -> TestResult {
+        let f = Fixture::new()?;
+        for boot in [
+            Epoch {
+                device: nz(EPOCH.device.get() + 1),
+                ..EPOCH
+            },
+            Epoch {
+                generation: nz(EPOCH.generation.get() + 1),
+                ..EPOCH
+            },
+        ] {
+            let mut owner = checked(DeviceOwner::new(
+                boot,
+                nz(101),
+                HOST,
+                [Slot::EMPTY; 4],
+                core::array::from_fn(|_| ReceiptSlot::EMPTY),
+            ))?;
+            assert_eq!(owner.boot(), boot);
+            assert_eq!(
+                owner.start(&f.associated, &f.registry, proposal(1)?),
+                Err(Error::Stale)
+            );
+            assert!(owner.drained());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn device_owner_cannot_exceed_recovered_firmware_capacity() -> TestResult {
         let _owner = checked(DeviceOwner::new(
+            EPOCH,
             nz(100),
             HOST,
             [Slot::EMPTY; 8],
@@ -3240,6 +3272,7 @@ mod owner_integration {
         ))?;
         assert!(matches!(
             DeviceOwner::new(
+                EPOCH,
                 nz(100),
                 HOST,
                 [Slot::EMPTY; 9],

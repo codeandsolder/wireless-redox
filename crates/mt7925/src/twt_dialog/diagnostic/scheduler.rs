@@ -239,7 +239,7 @@ impl Sample {
 
     /// Compare just the copied configuration, using the same table reader.
     #[must_use]
-    pub fn table(&self) -> TableSample {
+    pub const fn table(&self) -> TableSample {
         TableSample {
             binding: self.binding,
             index: self.index,

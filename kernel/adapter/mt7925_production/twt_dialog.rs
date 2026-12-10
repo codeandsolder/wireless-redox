@@ -38,12 +38,13 @@ pub(crate) type Agreements = Owner<Arena<Slot>, Arena<ReceiptSlot>>;
 
 /// Allocate both original-slot-indexed stores before publication.
 /// The caller provides a qualified table capacity and unique device epoch.
-pub(crate) fn allocate(epoch: NonZeroU64, clock: Clock, capacity: NonZeroU8) -> Result<Agreements> {
+pub(crate) fn allocate(boot: wireless_mt7925::session::Epoch, epoch: NonZeroU64, clock: Clock, capacity: NonZeroU8) -> Result<Agreements> {
     if capacity.get() > TABLE_COUNT {
         return Err(EINVAL);
     }
     let count = usize::from(capacity.get());
     Owner::new(
+        boot,
         epoch,
         clock,
         Arena::allocate(count, || Slot::EMPTY)?,

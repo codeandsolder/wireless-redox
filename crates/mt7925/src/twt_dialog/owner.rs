@@ -14,6 +14,7 @@ use wireless_mac80211::{
 use crate::{
     management_rx,
     management_tx::{ActionClass, Purpose, Receipt},
+    session::Epoch,
     station::Registry,
 };
 
@@ -146,6 +147,7 @@ pub enum CommandAdmission<'a> {
 /// never own physical management packets, DMA, MCU commands or RF policy.
 #[derive(Debug)]
 pub struct Owner<A, R> {
+    boot: Epoch,
     authority: Authority<A>,
     receipts: R,
 }
@@ -156,6 +158,7 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
     /// # Errors
     /// Invalid capacity, mismatched storage extents or occupied storage.
     pub fn new(
+        boot: Epoch,
         epoch: NonZeroU64,
         command_clock: Clock,
         agreements: A,
@@ -172,9 +175,31 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
         let authority = Authority::new(epoch, command_clock, agreements)
             .map_err(|(error, _)| Error::Negotiation(error))?;
         Ok(Self {
+            boot,
             authority,
             receipts,
         })
+    }
+
+    /// Exact native physical device and boot incarnation.
+    #[must_use]
+    pub const fn boot(&self) -> Epoch {
+        self.boot
+    }
+
+    fn check_boot(
+        &self,
+        registry: &Registry,
+        associated: Option<&Associated>,
+    ) -> Result<(), Error> {
+        if registry.epoch() != self.boot
+            || associated.is_some_and(|associated| {
+                associated.route().source().interface().epoch != self.boot
+            })
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
     }
 
     /// The original shared authority for observation and service prediction.
@@ -237,6 +262,7 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
         registry: &Registry,
         request: SetupRequest,
     ) -> Result<Ticket, Error> {
+        self.check_boot(registry, Some(associated))?;
         associated.validate(registry)?;
         let key = Key::new(associated.scope(), request.flow).map_err(Error::Negotiation)?;
         let pending = self
@@ -375,6 +401,7 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
         now: Stamp,
         frame: &[u8],
     ) -> Result<(), Error> {
+        self.check_boot(registry, Some(current))?;
         let ticket = self.management_ticket(receipt)?;
         let context = Self::context_mut(&mut self.receipts, ticket.id())?;
         Self::host(context, ticket)?.packet().arm(
@@ -456,6 +483,7 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
         now: Stamp,
         frame: &pmf::Admitted<'_>,
     ) -> Result<Ingress, Error> {
+        self.check_boot(registry, Some(current))?;
         match frame.body.get(..2) {
             Some([wire::CATEGORY, wire::TEARDOWN_ACTION]) => {
                 teardown::receive(current, &mut self.authority, registry, frame)
@@ -483,6 +511,7 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
     /// # Errors
     /// Foreign agreement or stale native binding.
     pub fn setup_command(&self, id: Id, registry: &Registry) -> Result<Option<Prepared>, Error> {
+        self.check_boot(registry, None)?;
         let context = self.context(id)?;
         let Some(prepared) = context.setup else {
             return Ok(None);
@@ -515,6 +544,7 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
         now: Stamp,
         timeout: NonZeroU64,
     ) -> Result<Ticket, Error> {
+        self.check_boot(registry, Some(current))?;
         let binding = self.context(id)?.binding;
         let ticket = self
             .authority
@@ -563,6 +593,7 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
     /// # Errors
     /// Foreign or unready action, or stale native mapping.
     pub fn prepare_delete(&self, ticket: Ticket, registry: &Registry) -> Result<Prepared, Error> {
+        self.check_boot(registry, None)?;
         self.context(ticket.id())?
             .binding
             .prepare_delete(&self.authority, registry, ticket)
@@ -577,6 +608,7 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
         registry: &Registry,
         confirmed: Stamp,
     ) -> Result<Prepared, Error> {
+        self.check_boot(registry, None)?;
         let context = self.context(ticket.id())?;
         context.binding.prepare_resume(
             &self.authority,
@@ -618,6 +650,7 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
         registry: &Registry,
         now: Stamp,
     ) -> Result<(), Error> {
+        self.check_boot(registry, current)?;
         match self.command_admission(gate.ticket())? {
             CommandAdmission::Live(original) if current != Some(original) => {
                 return Err(Error::Stale);
