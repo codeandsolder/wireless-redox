@@ -527,3 +527,53 @@ Both actual ARM64 adapter fixtures compile with maximum 2016 B;
 ath12k/mac80211/mt7925 objects peak at 1952/1744/1072 B. All 4667
 measured frames pass 2048 B. This is separate integration evidence,
 not publication of the pending submissions or a physical boot.
+
+## Single physical admission barrier and factory journal ownership
+
+The platform worker allocates exactly one group Admission per boot epoch.
+PendingGroup::seal receives that original Arc; WLFW passes it to datapath
+and HTC and ReadyGroup::admission exposes the same gate to upper owners.
+A platform fault or unbind therefore closes firmware/transport/shared DMA
+admission immediately, before the queued recovery can take the state lock.
+The local per-radio producer gates still close and join at retirement.
+Readiness reports cannot qualify a closed group.
+
+The native module registration owns DFS broker registration alongside the
+family and physical bus. It reads the validated Wave7 factory ART identity
+before bus registration and publishes Services with the family handles.
+Services allocates nonwrapping module-wide radio identities and derives
+exclusive journal keys from the real chip's factory identity. QCN6432
+physical history includes the 88 primary channels across both external
+RF switch positions; IPQ5332 has 14. Current selected band is only the
+active capability projection, never the persistence inventory. The caller
+must supply qualified detector exposure candidates and non-occupancy time.
+Initial recovery belongs in the preboot persistent owner, outside Core,
+WLFW and HIF locks. Preserve its Ready/Deferred token and original history
+through all successor boots. Deferred retry transfers the same token and
+history on every failure, including identity exhaustion. The production
+Kbuild links the original DFS broker helper and factory MTD identity ABI;
+qualification checks MTD configuration and its exported symbols.
+
+The original preallocated ordered HTC delivery queue now transfers its
+single drain obligation to one delayed work item per physical controller.
+CE handlers no longer call upper receive/rejected/management callbacks
+inline. HIF joins CE and NAPI, releases its mutex, and flushes the original
+ordered worker before declaring callbacks joined. Fenced management table
+retirement also runs outside the HIF mutex. Upper handlers may join shared
+Core receipts in process context but must not take HIF/WLFW/RTNL/wiphy or
+monitor locks or wait for another event on their own queue. IRQ fault and
+monitor signals remain nonblocking. Queue overflow still closes the
+original group before consuming the unretained management completion.
+
+Qualification: 32 focused hosted radio-profile/group/lifecycle tests and
+strict all-feature/all-target ath12k Clippy passed. Exact native 6.18.64
+x86 KVM module linked and tested with the actual DFS daemon; six guest
+boots, including abrupt loss and qualified clock, passed. Eleven runtime
+checks use the same production Services implementation with a synthetic
+factory record: deferred initial 6 GHz selection, exclusive same-chip
+5 GHz key, independent integrated key, original token on unavailable
+retry, recovered retained journal, fresh runtime identity and unchanged
+journal after switch. No live RF, real ART reading, or physical fence is
+claimed by this guest. ARM64 original adapter and production module
+objects compile; full native module registration still requires #354
+and concrete upper composition. No diagnostic frontend was substituted.
