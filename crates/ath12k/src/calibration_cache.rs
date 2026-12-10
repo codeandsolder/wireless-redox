@@ -817,7 +817,7 @@ fn decode_base(site: Site, release: Release, words: &[u32]) -> Result<Diagnostic
     })
 }
 
-fn decode_timing(site: Site, words: &[u32]) -> Result<Diagnostic, Error> {
+const fn decode_timing(site: Site, words: &[u32]) -> Result<Diagnostic, Error> {
     Ok(match (site, words) {
         (Site::HalSwitch, &[phy, tx, total, phy_pf, total_pf]) => {
             Diagnostic::HalSwitch(HalSwitch {
