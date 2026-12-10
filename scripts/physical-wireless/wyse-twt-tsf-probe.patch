@@ -1,0 +1,79 @@
+diff --git a/kernel/adapter/mt7925_interface.rs b/kernel/adapter/mt7925_interface.rs
+index 0ee0e5a0..599a3eaa 100644
+--- a/kernel/adapter/mt7925_interface.rs
++++ b/kernel/adapter/mt7925_interface.rs
+@@ -530,6 +530,9 @@ impl<P: Frontend> NativeInterface<P> {
+         if let Err(error) = original.firmware.attach(request.id) {
+             return Err(InstallFailure::Retained(error, Some(original)));
+         }
++        if let Err(error) = twt_tsf_probe(&original) {
++            return Err(InstallFailure::Retained(error, Some(original)));
++        }
+         Ok(original)
+     }
+ 
+@@ -598,3 +601,64 @@ impl<P: Frontend> NativeInterface<P> {
+         self.firmware.release_device(retired)
+     }
+ }
++
++// Diagnostic candidate only: the real interface exists and the BASIC BSS
++// command has been acknowledged. No association, TX or TWT update occurs.
++#[inline(never)]
++fn twt_tsf_probe<P: Frontend>(interface: &NativeInterface<P>) -> Result {
++    use core::num::NonZeroU64;
++    use kernel::time::{ClockSource, Monotonic};
++    use wireless_mac80211::{
++        clock_correlation::{Class, Domain},
++        telemetry::Clock,
++    };
++    use wireless_mt7925::{boot::Time, twt_dialog::TsfBinding};
++
++    let port = &interface.firmware.port;
++    let station = interface.firmware.station().ok_or(ENODEV)?;
++    let binding = port
++        .with_live(|live| {
++            live.stations
++                .encode(|registry| TsfBinding::new(registry, station))
++        })?
++        .map_err(|_| EINVAL)?;
++    // Local to this diagnostic run. The harness independently records the
++    // kernel boot ID. This is not a qualified BSS/association clock pair.
++    let domain = NonZeroU64::new(Monotonic::ktime_get() as u64).ok_or(EINVAL)?;
++    let host = Domain {
++        clock: Clock {
++            domain,
++            hz: NonZeroU64::new(1_000_000_000).ok_or(EINVAL)?,
++        },
++        class: Class::HostMonotonic(domain),
++    };
++    for index in 0..4 {
++        let observation = crate::mt7925_production::twt_dialog::read_tsf(port, binding, host)
++            .map_err(|error| {
++                pr_err!(
++                    "wireless-redox TWT_TSF_PROBE_ERROR index={} {:?}\n",
++                    index,
++                    error
++                );
++                EIO
++            })?;
++        let report = observation.report();
++        let [before, after] = observation.bracket();
++        pr_info!(
++            "wireless-redox TWT_TSF_PROBE index={} wcid={} generation={} hw_bssid={} radio={} reserved={:?} tsf={} before_ns={} after_ns={}\n",
++            index,
++            station.wlan,
++            station.epoch.generation.get(),
++            report.hardware_bssid,
++            report.radio_selector,
++            report.reserved,
++            report.ticks,
++            before.ticks,
++            after.ticks,
++        );
++        if index != 3 {
++            crate::mt7925::LinuxTime.sleep_ms(20);
++        }
++    }
++    Ok(())
++}
