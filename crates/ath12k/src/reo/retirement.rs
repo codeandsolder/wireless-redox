@@ -99,7 +99,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
     ///
     /// # Errors
     /// Invalid staged source state or a previously failed retirement.
-    pub fn begin_cache_retirement(&mut self, deadline: u64) -> Result<(), Error> {
+    pub const fn begin_cache_retirement(&mut self, deadline: u64) -> Result<(), Error> {
         match self.retirement {
             State::Live => {
                 if self.source.staged() != 0 || self.source.geometry().stride_words() != 12 {
@@ -133,7 +133,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
         Err(error)
     }
 
-    fn check_cache_deadline(&mut self, now: u64) -> Result<(), Error> {
+    const fn check_cache_deadline(&mut self, now: u64) -> Result<(), Error> {
         let deadline = match self.retirement {
             State::Live => return Err(Error::WrongState),
             State::Faulted { error, .. } => return Err(error),
