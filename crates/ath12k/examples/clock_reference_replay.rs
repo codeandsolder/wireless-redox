@@ -358,9 +358,21 @@ mod tests {
         assert_eq!((audit[0].records, audit[0].absent), (7, 7));
         assert_eq!((audit[1].records, audit[1].absent), (59, 9));
         assert_eq!(audit[1].unresolved, 0);
-        assert_eq!(audit[1].projected + audit[1].outside, 50);
-        assert!(audit[1].projected >= 46);
-        assert!(audit[1].age_bounds.is_some());
+        assert_eq!(audit[1].projected, 50);
+        assert_eq!(audit[1].outside, 0);
+        assert_eq!(audit[1].age_bounds, Some((2, 19)));
+        // A 1-ms bound is inconsistent with every original valid
+        // buffer observation; do not silently choose another wrap.
+        let mut too_young = Audit::default();
+        for entry in capture.entries() {
+            if let Entry::Wbm(record) = entry
+                && record.chip == Chip::Qcn6432
+            {
+                too_young.observe(record, &mappings[1], checked(Interval::new(0, 1_000_000))?)?;
+            }
+        }
+        assert_eq!(too_young.unresolved, 50);
+        assert_eq!(too_young.projected, 0);
         Ok(())
     }
 }
