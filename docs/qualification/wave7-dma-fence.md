@@ -2596,3 +2596,13 @@ reproduced SHA256
 949cdccc78976adfe8cc3e8a39e010efab012d57ce8cf438167ee5bd9c0892d5;
 initial zero-fuzz patch application needed an additional trailing
 context line, now corrected.
+
+Combined modes 26/27 candidate at 7e48d8cf reproduced all four
+stock objects and passed zero-fuzz patching, compile/link, exact
+import/export and metadata checks. SHA256
+9847ea8ac2c4616b070cc9a72347c1aaf70d59a33f6a0a4d325c4f5e8e67e29e.
+Staged on Asus at issue-campaign-20261205/build/
+wr-fence-20261210-1344/candidate-teardown.ko. Removed superseded
+candidate and disposable build tree; retained replay logs/digests.
+Wave7 was leased to other workers during this qualification window;
+neither new mode has a physical receipt yet.
