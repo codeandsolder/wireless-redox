@@ -24,7 +24,7 @@ obs_seal() (
 )
 start_seal() (
     cd start
-    sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision unexposed.sha256 observation-seconds power-evidence start.rc start.stdout start.stderr >start.sha256
+    sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision unexposed.sha256 power-evidence observation-seconds start.rc start.stdout start.stderr >start.sha256
 )
 diagnose_seal() (
     cd diagnostic
@@ -152,7 +152,7 @@ reject() {
         echo "accepted negative control: $out" >&2
         exit 1
     fi
-    rg -Fq -- "$expected" "$out.stderr"
+    rg -Fq -- "$expected" "$out.stderr" || { cat "$out.stderr" >&2; return 1; }
 }
 # Missing/tampered receipts reject before any compiler invocation.
 printf 'extra\n' >>diagnostic/diagnostic.stdout
