@@ -631,6 +631,25 @@ coldboot_reboot_policy() (
     printf 'linux_reboot_policy=observed-disabled\n'
 )
 
+# Check every sysfs alias using VFS mount options, not superblock options.
+coldboot_mount_policy() {
+    awk '
+      {
+        separator=0
+        for(i=7;i<=NF;i++) if($i=="-") {separator=i; break}
+        if(!separator || separator+3!=NF) {bad=1; next}
+        type=$(separator+1)
+        if(type=="debugfs") bad=1
+        if(type=="sysfs" && $6 !~ /(^|,)ro(,|$)/) bad=1
+        if($5=="/sys") {
+          root++
+          if(type!="sysfs" || $4!="/") bad=1
+        }
+      }
+      END {exit (bad || root!=1)}
+    ' "$1"
+}
+
 # Match the RAM-only boot policy without accepting a later conflicting key.
 coldboot_cmdline() {
     awk '
@@ -704,6 +723,8 @@ coldboot_snapshot() (
             die 'original one-shot exposure marker absent'
     fi
     coldboot_reboot_policy /sys /proc /dev || return 1
+    coldboot_mount_policy /proc/self/mountinfo ||
+        die 'diagnostic sysfs is not exclusively read-only or debugfs is mounted'
     # The exact verified image owns the original DT phandle, exclusive
     # module, no-autoload, wiphy and RF-pin checks. Do not substitute
     # the diagnostic observer's inventory for that shared guard.
@@ -727,6 +748,9 @@ coldboot_snapshot() (
         die 'shared original radio guard changed during observation'
     last=$(coldboot_radio_inventory /sys "$phase" "$module") || return 1
     [ "$first" = "$last" ] || die 'physical identity changed during observation'
+    coldboot_mount_policy /proc/self/mountinfo ||
+        die 'diagnostic mount policy changed during observation'
+    printf 'sysfs_policy=observed-read-only\n'
     [ "$(boot_id)" = "$id" ] || die 'boot changed during observation'
     [ "$(digest /sys/kernel/notes)" = "$knote" ] || die 'kernel note changed'
     printf '%s\n' "$first"
@@ -803,6 +827,10 @@ case "${1:-}" in
     coldboot-inventory-test)
         [ "$#" -eq 4 ] || die 'coldboot-inventory-test SYS PHASE MODULE'
         coldboot_radio_inventory "$2" "$3" "$4"
+        ;;
+    coldboot-mount-test)
+        [ "$#" -eq 2 ] || die 'coldboot-mount-test MOUNTINFO'
+        coldboot_mount_policy "$2"
         ;;
     coldboot-policy-test)
         [ "$#" -eq 4 ] || die 'coldboot-policy-test SYS PROC DEV'

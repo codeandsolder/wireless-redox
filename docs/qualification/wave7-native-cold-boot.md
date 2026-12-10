@@ -26,8 +26,8 @@ manifests. The diagnostic DT bootargs append is:
     root=/dev/ram0 rdinit=/init panic=0 wave7.coldboot=1 clk_ignore_unused ubi.no_autoattach=1
 
 Do not emit/install a production NAND image for this path. Build with
-MODULE_UNLOAD, MODULE_FORCE_UNLOAD, KEXEC, KEXEC_FILE, KEXEC_HANDOVER,
-CRASH_DUMP, OF_DYNAMIC, OF_OVERLAY, WATCHDOG, QCOM_WDT and MAGIC_SYSRQ disabled;
+MODULE_UNLOAD, MODULE_FORCE_UNLOAD, KEXEC, KEXEC_CORE, KEXEC_FILE, KEXEC_HANDOVER,
+CRASH_DUMP, OF_DYNAMIC, OF_OVERLAY, WATCHDOG, QCOM_WDT, MAGIC_SYSRQ and DEBUG_FS disabled;
 PANIC_TIMEOUT=0 and IKCONFIG/IKCONFIG_PROC/MODULES enabled. Disabling
 Linux's watchdog interface does not prove a preexisting secure/bootloader
 watchdog stopped. #272 owns preinit/startup no-autoprobe and failsafe
@@ -101,7 +101,16 @@ The ordinary exclusive operation lease is still required for every command.
 Use the separately qualified external cold-power and RAM boot procedure.
 Do not use the stock production auto-probe/watchdog or ordinary warm
 reboot workflow. When the verified RAM diagnostic is running but before
-the one-shot startup:
+the one-shot startup, after the image's offline preflight completes:
+
+The physical operator must remount /sys read-only before observing or
+exposing the diagnostic driver (in the actual startup mount namespace).
+All sysfs aliases must have read-only VFS mount options, with exactly
+one complete sysfs at /sys and no debugfs mount anywhere. The observer
+checks this before and after each observation, including traffic identity.
+The shared image admission must enforce the same policy immediately
+before the single exposure; observation does not authorize later
+remounts. The observer itself makes no mount changes.
 
 ```sh
 scripts/physical-wireless/wave7-cold-boot.sh observe unexposed \
