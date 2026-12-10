@@ -538,7 +538,7 @@ fn running_lane(out: &mut [u8]) -> Result<TestLane, String> {
 #[test]
 fn original_joined_lane_drains_diagnostic_before_off() -> Result<(), String> {
     use wireless_ath12k::{
-        qmi::diagnostic::{Command, ReadResult, RegisterWord, Reply, TqmPrefetch},
+        qmi::diagnostic::{Command, MloEnable, MloRing, ReadResult, RegisterWord, Reply},
         qmi_download::MAX_DATAGRAM_BYTES,
     };
     let mut out = vec![0; MAX_DATAGRAM_BYTES];
@@ -594,7 +594,7 @@ fn original_joined_lane_drains_diagnostic_before_off() -> Result<(), String> {
 
     let mut wire = Vec::new();
     let second = check(lane.begin_diagnostic(
-        Command::Tqm(TqmPrefetch::Block),
+        Command::Mlo(MloEnable::new(MloRing::RxDmaOut1, 0x43, false).ok_or("ring")?),
         110,
         &mut out,
         |origin, bytes| {
@@ -614,7 +614,7 @@ fn original_joined_lane_drains_diagnostic_before_off() -> Result<(), String> {
     check(lane.receive_stopping(ORIGIN, response(second, SUCCESS), 114))?;
     assert!(matches!(
         check(lane.diagnostic_reply(second, 115))?,
-        Some(Reply::Tqm(result)) if result.result == 0 && result.error == 0
+        Some(Reply::Write(result)) if result.result == 0 && result.error == 0
     ));
     stop_after_diagnostic(&mut lane, &mut out, read)
 }

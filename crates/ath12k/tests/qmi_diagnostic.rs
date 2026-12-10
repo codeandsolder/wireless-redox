@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use wireless_ath12k::qmi::{
     Datagram, Error, FirmwareResult, Header, Kind, MessageId,
-    diagnostic::{Command, ReadResult, RegisterWord, Reply, TqmPrefetch},
+    diagnostic::{Command, MloEnable, MloRing, ReadResult, RegisterWord, Reply, TqmPrefetch},
 };
 
 const fn response(payload: &[u8]) -> Datagram<'_> {
@@ -115,7 +115,7 @@ fn firmware_tqm_control_uses_counted_four_byte_write() -> Result<(), Error> {
     reply.header.message = MessageId::ATHDIAG_WRITE;
     assert_eq!(
         Reply::response(reply)?,
-        Reply::Tqm(FirmwareResult {
+        Reply::Write(FirmwareResult {
             result: 0,
             error: 0
         })
@@ -124,10 +124,43 @@ fn firmware_tqm_control_uses_counted_four_byte_write() -> Result<(), Error> {
     reply.header.message = MessageId::ATHDIAG_WRITE;
     assert_eq!(
         Reply::response(reply)?,
-        Reply::Tqm(FirmwareResult {
+        Reply::Write(FirmwareResult {
             result: 1,
             error: 23
         })
     );
+    Ok(())
+}
+
+#[test]
+fn firmware_mlo_write_changes_only_qualified_local_enable_bit() -> Result<(), Error> {
+    for (ring, address) in
+        MloRing::ALL
+            .into_iter()
+            .zip([0x0094_2808_u32, 0x0094_2898, 0x00a3_8120, 0x00a3_81b0])
+    {
+        let disable = MloEnable::new(ring, 0x43, false).ok_or(Error::LengthMismatch)?;
+        assert_eq!(disable.word(), 3);
+        assert!(disable.matches(3));
+        assert!(disable.matches(0x83));
+        assert!(!disable.matches(0x43));
+        assert!(!disable.matches(0x103));
+        let restore = MloEnable::new(ring, 3, true).ok_or(Error::LengthMismatch)?;
+        assert_eq!(restore.word(), 0x43);
+        assert!(restore.matches(0x43));
+        let mut bytes = [0; 30];
+        assert_eq!(Command::Mlo(disable).encode(0xabcd, &mut bytes)?, 30);
+        let [a, b, c, d] = address.to_le_bytes();
+        assert_eq!(
+            bytes,
+            [
+                0, 0xcd, 0xab, 0x31, 0, 23, 0, 1, 4, 0, a, b, c, d, 2, 4, 0, 0, 0, 0, 0, 3, 6, 0,
+                4, 0, 3, 0, 0, 0
+            ]
+        );
+        for invalid in [0x80, 0, 0x143, 0x1043, u32::MAX, 0xdead_c0de] {
+            assert!(MloEnable::new(ring, invalid, false).is_none());
+        }
+    }
     Ok(())
 }

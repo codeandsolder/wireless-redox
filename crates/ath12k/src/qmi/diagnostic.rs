@@ -124,20 +124,127 @@ impl TqmPrefetch {
     /// # Errors
     /// The complete datagram does not fit the output buffer.
     pub fn encode(self, transaction: u16, output: &mut [u8]) -> Result<usize, Error> {
-        let [a, b, c, d] = self.word().to_le_bytes();
-        encode_fields(
-            Header {
-                kind: Kind::Request,
-                transaction,
-                message: MessageId::ATHDIAG_WRITE,
-            },
-            &[
-                (1, Some(&0x00a3_c000_u32.to_le_bytes())),
-                (2, Some(&0_u32.to_le_bytes())),
-                (3, Some(&[4, 0, a, b, c, d])),
-            ],
-            output,
-        )
+        encode_write(0x00a3_c000, self.word(), transaction, output)
+    }
+}
+
+fn encode_write(
+    offset: u32,
+    word: u32,
+    transaction: u16,
+    output: &mut [u8],
+) -> Result<usize, Error> {
+    let [a, b, c, d] = word.to_le_bytes();
+    encode_fields(
+        Header {
+            kind: Kind::Request,
+            transaction,
+            message: MessageId::ATHDIAG_WRITE,
+        },
+        &[
+            (1, Some(&offset.to_le_bytes())),
+            (2, Some(&0_u32.to_le_bytes())),
+            (3, Some(&[4, 0, a, b, c, d])),
+        ],
+        output,
+    )
+}
+
+/// Firmware-owned RXDMA/REO MLO endpoints on each Wave7 radio.
+/// These are diagnostic addresses, not host MMIO routing permission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MloRing {
+    /// RXDMA producer OUT1.
+    RxDmaOut1,
+    /// RXDMA producer OUT2.
+    RxDmaOut2,
+    /// REO consumer IN1.
+    ReoIn1,
+    /// REO consumer IN2.
+    ReoIn2,
+}
+
+impl MloRing {
+    /// Source-first order for stopping admission.
+    pub const ALL: [Self; 4] = [Self::RxDmaOut1, Self::RxDmaOut2, Self::ReoIn1, Self::ReoIn2];
+
+    /// Original register block base.
+    #[must_use]
+    pub const fn base(self) -> u32 {
+        match self {
+            Self::RxDmaOut1 => 0x0094_27f8,
+            Self::RxDmaOut2 => 0x0094_2888,
+            Self::ReoIn1 => 0x00a3_8110,
+            Self::ReoIn2 => 0x00a3_81a0,
+        }
+    }
+
+    /// Local DMA pointer writeback register.
+    #[must_use]
+    pub const fn writeback(self) -> u32 {
+        self.base()
+            + match self {
+                Self::RxDmaOut1 | Self::RxDmaOut2 => 0x14,
+                Self::ReoIn1 | Self::ReoIn2 => 0x1c,
+            }
+    }
+
+    /// Local enable register, accessible via original firmware diagnostics.
+    #[must_use]
+    pub const fn control(self) -> RegisterWord {
+        RegisterWord(self.base() + 0x10)
+    }
+}
+
+/// A change to one qualified, configured MLO local ring enable.
+/// The caller must independently verify paired geometry, empty occupancy,
+/// state-machine fields and the original service before issuing the write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MloEnable {
+    ring: MloRing,
+    word: u32,
+}
+
+impl MloEnable {
+    /// Construct from the actual current MISC readback. Only the enable
+    /// bit changes; inactive rings and unsupported control profiles are
+    /// rejected, including inaccessible register sentinels.
+    #[must_use]
+    pub const fn new(ring: MloRing, current: u32, enabled: bool) -> Option<Self> {
+        if current & !0xc0 == 3 {
+            Some(Self {
+                ring,
+                word: (current & !0x40) | if enabled { 0x40 } else { 0 },
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Original firmware-local endpoint.
+    #[must_use]
+    pub const fn ring(self) -> MloRing {
+        self.ring
+    }
+
+    /// Resulting control word.
+    #[must_use]
+    pub const fn word(self) -> u32 {
+        self.word
+    }
+
+    /// Check actual readback. The idle bit may change independently;
+    /// its assertion is not implied by clearing enable.
+    #[must_use]
+    pub const fn matches(self, current: u32) -> bool {
+        current & !0x80 == self.word & !0x80
+    }
+
+    /// Encode the qualified four-byte local control write.
+    /// # Errors
+    /// Insufficient output storage.
+    pub fn encode(self, transaction: u16, output: &mut [u8]) -> Result<usize, Error> {
+        encode_write(self.ring.control().offset(), self.word, transaction, output)
     }
 }
 
@@ -148,6 +255,8 @@ pub enum Command {
     Read(RegisterWord),
     /// Change the qualified TQM prefetch admission bit.
     Tqm(TqmPrefetch),
+    /// Change one qualified RXDMA/REO MLO local enable.
+    Mlo(MloEnable),
 }
 
 impl Command {
@@ -156,7 +265,7 @@ impl Command {
     pub const fn message(self) -> MessageId {
         match self {
             Self::Read(_) => MessageId::ATHDIAG_READ,
-            Self::Tqm(_) => MessageId::ATHDIAG_WRITE,
+            Self::Tqm(_) | Self::Mlo(_) => MessageId::ATHDIAG_WRITE,
         }
     }
 
@@ -167,6 +276,7 @@ impl Command {
         match self {
             Self::Read(word) => word.encode(transaction, output),
             Self::Tqm(command) => command.encode(transaction, output),
+            Self::Mlo(command) => command.encode(transaction, output),
         }
     }
 }
@@ -176,8 +286,8 @@ impl Command {
 pub enum Reply {
     /// Read result including refusal or inaccessible register.
     Read(ReadResult),
-    /// Raw result of the TQM control write; independently read back the gate.
-    Tqm(FirmwareResult),
+    /// Raw result of a control write; independently read back the gate.
+    Write(FirmwareResult),
 }
 
 impl Reply {
@@ -188,7 +298,7 @@ impl Reply {
         match datagram.header.message {
             MessageId::ATHDIAG_READ => ReadResult::response(datagram).map(Self::Read),
             MessageId::ATHDIAG_WRITE => {
-                FirmwareResult::response(datagram, MessageId::ATHDIAG_WRITE).map(Self::Tqm)
+                FirmwareResult::response(datagram, MessageId::ATHDIAG_WRITE).map(Self::Write)
             }
             _ => Err(Error::WrongMessage),
         }
