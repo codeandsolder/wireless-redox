@@ -487,6 +487,11 @@ impl<S: StateStorage> Pool<S> {
         })
     }
 
+    /// The original registered coherent bank geometry.
+    pub(crate) const fn bank(&self) -> Bank {
+        self.bank
+    }
+
     /// Current software ownership states of the registered slots.
     #[must_use = "inspect retained bank ownership without changing it"]
     pub fn states(&self) -> &[State] {

@@ -21,6 +21,8 @@ pub enum Kind {
     FlushCache,
     /// Update a queue descriptor.
     UpdateQueue,
+    /// Unblock the entire cache (not an individual block resource).
+    UnblockEntireCache,
 }
 
 impl Kind {
@@ -31,6 +33,7 @@ impl Kind {
             Self::QueueStats => 285,
             Self::FlushCache => 287,
             Self::UpdateQueue => 172,
+            Self::UnblockEntireCache => 288,
         }
     }
 
@@ -39,6 +42,7 @@ impl Kind {
             285 => Some(Self::QueueStats),
             287 => Some(Self::FlushCache),
             172 => Some(Self::UpdateQueue),
+            288 => Some(Self::UnblockEntireCache),
             _ => None,
         }
     }
@@ -150,6 +154,15 @@ impl Status {
             // The uniform success bit alone does not prove invalidation.
             // Match patch 746: error_detected or controller flush error.
             if outcome == Outcome::Success && flush & 0x0003_0001 != 0 {
+                outcome = Outcome::Failed;
+            }
+        }
+        if kind == Kind::UnblockEntireCache {
+            let unblock =
+                u32::from_le_bytes(*rest.first_chunk::<4>().ok_or(Error::TruncatedStatus)?);
+            // The status echoes unblock_type. A resource-specific unblock
+            // must never be treated as restoring the whole cache.
+            if outcome == Outcome::Success && unblock & 3 != 2 {
                 outcome = Outcome::Failed;
             }
         }
