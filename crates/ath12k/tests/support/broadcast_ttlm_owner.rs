@@ -353,6 +353,29 @@ fn observe_timer_sequence(
     Ok(())
 }
 
+fn head_count(backend: &Backend) -> usize {
+    backend
+        .0
+        .borrow()
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::Head(_)))
+        .count()
+}
+
+fn foreign_proof<'a>(
+    transport: &mut Transport,
+    prepared: Prepared,
+    views: &'a [broadcast_ttlm::BeaconView<'a>],
+) -> Result<broadcast_ttlm::QualifiedBeacons<'a>, String> {
+    // Identical logical ticket, different original ingress arm.
+    let target = prepared.ticket.target();
+    let (_, mut other, other_prepared, _) = transaction(transport, target)?;
+    assert_eq!(other_prepared.ticket, prepared.ticket);
+    check(transport.arm_broadcast_ttlm(&mut other, other_prepared.ticket, target))?;
+    check(other.qualify_beacons(other_prepared.ticket, views))
+}
+
 #[test]
 fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<(), String> {
     let (mut transport, endpoint, target) = runtime(true)?;
@@ -393,64 +416,35 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
     );
     let reservation = raw[0].take().ok_or("raw owner lost")?.reservation;
     let mut pending = Some(map(&slot, reservation, payload)?);
-    let head_count = || {
-        backend
-            .0
-            .borrow()
-            .events
-            .iter()
-            .filter(|e| matches!(e, Event::Head(_)))
-            .count()
-    };
-    let heads = head_count();
-    // A proof from another identically numbered logical slot cannot
-    // authorize this original mapped command. Its ingress arm differs.
-    let (_, mut other, other_prepared, _) = transaction(&transport, target)?;
-    assert_eq!(other_prepared.ticket, prepared.ticket);
-    check(transport.arm_broadcast_ttlm(&mut other, other_prepared.ticket, target))?;
+    let heads = head_count(&backend);
     let (head, tail) = beacon_bytes()?;
     let views = [beacon_view(target, &head, &tail)?];
-    let other_proof = check(other.qualify_beacons(other_prepared.ticket, &views))?;
+    let other_proof = foreign_proof(&mut transport, prepared, &views)?;
     assert!(slot.qualify_beacons(prepared.ticket, &[]).is_err());
     let wrong = [beacon_view(target, &head, &[])?];
     assert!(slot.qualify_beacons(prepared.ticket, &wrong).is_err());
-    assert!(
-        ring.submit_broadcast_ttlm(
-            HTC_PIPE,
-            &mut transport,
-            &mut pending,
-            &mut slot,
-            &mut authority,
-            broadcast_ttlm::PublicationEvidence {
-                beacons: &other_proof,
-                partners: &[]
-            }
-        )
-        .is_err()
-    );
-    assert!(pending.is_some());
-    assert_eq!(head_count(), heads);
-    assert_eq!(authority.advertisement(), before);
     let proof = check(slot.qualify_beacons(prepared.ticket, &views))?;
-    backend.fail(true);
-    assert!(
-        ring.submit_broadcast_ttlm(
-            HTC_PIPE,
-            &mut transport,
-            &mut pending,
-            &mut slot,
-            &mut authority,
-            broadcast_ttlm::PublicationEvidence {
-                beacons: &proof,
-                partners: &[]
-            }
-        )
-        .is_err()
-    );
-    assert!(pending.is_some());
-    assert_eq!(head_count(), heads);
-    assert_eq!(authority.advertisement(), before);
-    assert_eq!(transport.reserved(endpoint), credits);
+    for (proof, fail) in [(&other_proof, false), (&proof, true)] {
+        backend.fail(fail);
+        assert!(
+            ring.submit_broadcast_ttlm(
+                HTC_PIPE,
+                &mut transport,
+                &mut pending,
+                &mut slot,
+                &mut authority,
+                broadcast_ttlm::PublicationEvidence {
+                    beacons: proof,
+                    partners: &[]
+                },
+            )
+            .is_err()
+        );
+        assert!(pending.is_some());
+        assert_eq!(head_count(&backend), heads);
+        assert_eq!(authority.advertisement(), before);
+        assert_eq!(transport.reserved(endpoint), credits);
+    }
     backend.fail(false);
     let Inbound::BroadcastTtlm {
         report: pre_doorbell,
@@ -474,7 +468,7 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
         1
     );
     assert!(pending.is_none());
-    assert_eq!(head_count(), heads + 1);
+    assert_eq!(head_count(&backend), heads + 1);
     assert_eq!(transport.reserved(endpoint), 0);
     assert_eq!(transport.available(endpoint), available - credits);
     assert!(authority.advertisement().planned.is_some());
@@ -795,16 +789,7 @@ fn partner_ingress_before_source_doorbell_cannot_satisfy_timer() -> Result<(), S
         backend.clone(),
         &mut slots,
     ))))?;
-    let heads = || {
-        backend
-            .0
-            .borrow()
-            .events
-            .iter()
-            .filter(|e| matches!(e, Event::Head(_)))
-            .count()
-    };
-    let before = heads();
+    let before = head_count(&backend);
     for partners in [&[][..], &[None][..], &[Some(wrong)][..]] {
         assert!(
             ring.submit_broadcast_ttlm(
@@ -820,7 +805,7 @@ fn partner_ingress_before_source_doorbell_cannot_satisfy_timer() -> Result<(), S
             )
             .is_err()
         );
-        assert_eq!(heads(), before);
+        assert_eq!(head_count(&backend), before);
         assert!(pending.is_some());
         assert_eq!(source.reserved(endpoint), credits);
     }
@@ -838,7 +823,7 @@ fn partner_ingress_before_source_doorbell_cannot_satisfy_timer() -> Result<(), S
         ))?,
         1
     );
-    assert_eq!(heads(), before + 1);
+    assert_eq!(head_count(&backend), before + 1);
     assert_eq!(
         slot.observe_routed(ticket, &authority, early, None),
         Err(broadcast_ttlm::Error::Identity)
