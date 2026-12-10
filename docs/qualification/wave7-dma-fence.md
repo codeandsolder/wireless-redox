@@ -1753,3 +1753,54 @@ reason 5 via d0168db0 when reset requested and prerequisites hold;
 d028fb3c sends completion via d02b4394 after the asynchronous
 recovery callback. This is not a held reset/bridge isolation
 protocol. Do not equate teardown completion with a DMA fence.
+
+### Paired common UMAC idle controller (2026-12-10)
+
+QCN9224-v2 public UMCMN register descriptions expose a distinct hardware
+idle sequencer, at common base 0xa40000: +0xcc normal SW_IDLE_REQ bit0,
++0xd0 request overrides, +0xd4 FSM enable/force-idle, +0xd8 actual idle
+signals (MXI/REO/TCL/WBM/TQM = bits4..0), +0xe0 response overrides.
+Neither force-idle nor a software override is an acceptable witness.
+PD2 d0066db4..d0066e1c exact firmware accesses corroborate the common
+base. REO+0x64 is MODULE_STRESS_CONTROL in the candidate header, not
+an idle request: exact PD2 d01b10a8/d016877c and PD1 b014da08 write
+this debug/stress word. PD2 d0066e98 writes WBM parser control 4,
+disabling cache2, and d0066ea4 writes release age timeout 0x20.
+Neither write is a cache flush.
+
+Physical read-only candidate 459375d2 SHA256
+d0503965996e0a8ff002a1d7fea5487af4e3b58639882c479686dd346788dafc.
+Receipt wave7-fence-354-20261210-umac-idle-observe/cycle.txt SHA256
+2b3da51c19656af18965c0a8c4ed3bbef6f9b13357073e3de1ab64cdb99c972a.
+Both powered members report identical words before MLO closure and
+after the WBM general-disable attempt:
+
+| Register | Value | Candidate interpretation |
+| --- | --- | --- |
+| 0xa40014 | 0x5c | RTL version |
+| 0xa400cc | 0x7de | Normal idle request clear, all block-idle masks clear |
+| 0xa400d0 | 0 | No request overrides |
+| 0xa400d4 | 1 | FSM enabled, force idle clear |
+| 0xa400d8 | 0x14 | MXI and TCL idle; WBM, REO and TQM not idle |
+| 0xa400e0 | 0 | No response overrides |
+| 0xa400f4 | 8 | Idle length |
+| 0xa40100 | 1 | NoC monitor |
+| 0xa3804c | 3 | Both idle-request flush options enabled |
+| 0xa38064 | 0 | Stress/hang disabled |
+| 0xa38d74 | 0x008609ff | REO cache configuration, not occupancy; both posted-flush options set |
+| 0xa38d78 | 0 | Cache reset and nonposted-line-flush override clear |
+
+All 11650 trace events captured; the known stage-4 local idle timeout
+still prevents the full MLO receipt verifier from passing. Original AP,
+configuration and boot restored. Lease released. The separate normal
+UMAC idle request is a plausible real sequencer; test it with WBM
+general enable intact, not by forcing its acknowledgement.
+
+ARM64 compile of native peer-route/admission implementation passed
+after retrying a tool timeout; LLVM stack report for the new code:
+Session::check 1840 B, close 176 B, pair validation 528 B,
+correlation wrapper 1664 B, observation callback 1072 B,
+Progress::read 672 B, mapping 688 B, group admission callback 144 B,
+entry 176 B. All changed frames within 2048 B. The pre-existing
+unrelated four larger frames still present; see prior report to #355.
+14 focused WBM tests and strict Clippy pass.
