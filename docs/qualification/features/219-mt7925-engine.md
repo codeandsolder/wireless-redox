@@ -1474,3 +1474,76 @@ exercises replacement of the physical report owner mid-flight.
 All 58 focused tests (28 base, 14 engine, 16 transaction) passed
 on the new base. Diagnostic adapter source SHA256 ce10369d13362a15223beffd08648b8526c0088f2ca205f0ee06930ae07c3588.
 Strict affected Clippy, formatting and diff checks also passed.
+
+
+### Physical shared-report transaction qualification — 2026-12-10
+
+Built the migrated lab adapter on the exact Wyse stock kernel
+7.4.0-rc1-2-cachyos-rc using the managed compiler/cache. Link,
+modpost, BTF and vermagic verified. Existing objtool long-symbol
+and nonallocatable .stack_sizes warnings remain. SHA256
+aaad369854c83ed412067dfed67f22a2e53e7e7d83bf3fd0794db400453b34e8.
+Maximum stack frames: diagnostic native.o 1096 B, MT7925 872 B,
+mac80211 1688 B; all below 2048 B. The SentinelX job record
+was orphaned, but the durable build log records completed link,
+BTF and final module hash, corroborated by the actual ELF.
+
+Atomic Wyse/Asus-leased G99Zfn: ordinary 20 MHz channel 6,
+independent one-frame warm-up then eight-requested-frame burst.
+Warm-up 817 fine, five stages, 164.550225 ms, 1344 coefficient
+uploads, successful cleanup/ACK. Fresh burst delivered six
+frames/reports, terminal dialog 0; all six handled by the shared
+ReportTransaction path, zero uploads, each one stage/one batch,
+129 actual traced accesses per report, no selector divergence.
+
+| Dialog | Fine | Service ms | Local interval ps | Peer elapsed ps | Nominal residual ps |
+|---|---:|---:|---:|---:|---:|
+| 12 | 1185 | 1.710198 | 138011750 | 139780204 | 1768454 |
+| 13 | 1029 | 1.794632 | 113992250 | 115765663 | 1773413 |
+| 14 | 964 | 1.799531 | 114004750 | 115774764 | 1770014 |
+| 15 | 1189 | 1.700403 | 114011000 | 115776352 | 1765352 |
+| 16 | 802 | 1.808118 | 114086500 | 115853467 | 1766967 |
+| 0 | 742 | 1.795215 | 114048250 | — | — |
+
+
+Mean 1.768016 ms, range 1.700403–1.808118 ms. All seven actual
+fine estimates and both prospective timestamp lanes independently
+replayed exactly against original RV32. Complete post-route
+capture accounting, six actual frame/report identities and six
+ACKs, no BPF invalid/read/output errors. Both exchanges restored
+route d803, no capture or command errors; original connection
+restored and lease released. Responder success count 47->48
+includes warm-up. Peer error words zero, no calibrated distance.
+Now five independent warmed bursts, thirty delivered reports
+and twenty-five complete peer follow-ups. This qualifies the
+shared composition and consumptive residency lifecycle on actual
+hardware, not the production driver's as-yet-unimplemented PHY
+ownership, calibrated uncertainty or PMSR publication.
+
+Evidence hashes:
+- G99Zfn/burst-receipts.bin: b575b1d6ca0c962315cf3096af477ff449e4eddbcfa4beee1dce7cdb973d78f1
+- G99Zfn/burst-trace.bin: d609f51c5db7141dca295131fcc82051850c0b8bb6e483d7fbfb204be902b56b
+- G99Zfn/host-rxd.bin: 4ec0a61d99a0e12cf7ee52aba0b7f1269831a623ee81144811a22ca80fdb14eb
+- G99Zfn/module-sha256.txt: c11dbd2e80bd0ac3fde67cd15457f3302a3b0df67dfcf657de1a9bfa3c2ae3f9
+- G99Zfn/repeat-first-capture.bin: 8498fe69eb092972bebaa7160a3658bb7693b0c0fdaea19dea00566c591ffc4e
+- G99Zfn/repeat-first-result.bin: 9cdf69ae5f21b6ff97af8536bdb961d14bc8d05d1394a9f6f0ac79b536421526
+- G99Zfn/repeat-first-trace.bin: 452e67cc93d76793634e97a31957fcc85ae3ff07ac9ddead58c34f6f29b9eef0
+- G99Zfn/repeat-mode.txt: 10159baf262b43a92d95db59dae1f72c645127301661e0a3ce4e38b295a97c58
+- G99Zfn/report-1-replay.json: deb7231b4674547105399d4688f4855c57c41c01985fcdfb95abc27865ce9dbb
+- G99Zfn/report-1-timestamp-oracle.json: 7218111cab553adebbda12db0adfe3c6e48a9aa4a3d98abf380ff17c6d7f7d2f
+- G99Zfn/report-2-replay.json: 0a4eb16476006cc911a93525c33cdad7320e6ae25afed026b4a7b1df7ba49ec1
+- G99Zfn/report-2-timestamp-oracle.json: fccd9c672f31a27b829fa40dbebd53b267be0bf4126cf6c9eeedf021dc6f3619
+- G99Zfn/report-3-replay.json: fde92da44a114d04ea829925c52cea2c8b34212d853bf26e84849ea5820034bf
+- G99Zfn/report-3-timestamp-oracle.json: be13fdb77da9843c93cd56e418fa5e733d68db84c84ffd6db00e4d07e184ba54
+- G99Zfn/report-4-replay.json: d9c3eb81c348485a7052e5b3ae7d3e6e5033fee6a9e6c8364d3b86603255f2f7
+- G99Zfn/report-4-timestamp-oracle.json: c420b889b7994b549e45aecbae184bd3fb585fb820b5e6a3677230920b2a288f
+- G99Zfn/report-5-replay.json: 20e214866e44a47e069c74640841c8093be7e0c4b28f70df6f50a73d84044949
+- G99Zfn/report-5-timestamp-oracle.json: 20710023dcfd2299028be9c14499d638f835d9d47d074b5a4211e78b74a75dc4
+- G99Zfn/report-6-replay.json: 99ccc47b981b8130798782a820ac83d00d49f203ec71bc7d7a418f7d107f04d8
+- G99Zfn/report-6-timestamp-oracle.json: 87aaec494fb4ebc6bce7534110de997aca0402cc0888912725cd7efeb0c71133
+- G99Zfn/shared-transaction-summary.json: ac522b16fc923192b0a6af7cbfd4d2cf9f113a8a91ad53e6ea98b10fff335564
+- G99Zfn/snapshots.bin: 827e6dc435cfbd6bf4c0dd24cb2425a9c378f4331b65de962564bfa97b27885a
+- G99Zfn/warm-baseline.bin: 53fce80f13bb5a3be955ca9a622d16ade29cb6aa1d45e2e5e177a621d3f46c03
+- G99Zfn/warm-replay.json: bf97fc4f39b26b4fe531f1eaaa24186b5a51eefa176f2b68d45ffa8662b8a78c
+- G99Zfn/warm-snapshots.bin: b167269b3136e8fee88156338c57992349cf19ec7ee4ccbbc310a78bdb776ada
+- G99Zfn/warm-timestamp-oracle.json: d7bc099caccd2a16acbd686d7a7d72c349bc31ae9954567a1eef3fb548909873
