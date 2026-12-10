@@ -81,8 +81,9 @@ pub(crate) trait Control: Send + 'static {
     type Protocol: htc::Protocol;
     /// Progress upper-layer operations only after all native WMI/HTT,
     /// packet, LMAC and NAPI startup steps have completed across the group.
-    /// Runs under the group publication gate: do not reenter it or join
-    /// callbacks. Return true only if another pass can progress.
+    /// Runs under the upper runtime gate, not the lower group mutex.
+    /// May borrow lower group state through HIF; never reenter this gate
+    /// or synchronously join callbacks. Return true only if another pass can progress.
     fn runtime(&mut self, hif: &hif_start::Owner<Self::Protocol>) -> Result<bool>;
     /// Explicit RX decapsulation policy; independent of factory-test metadata.
     fn decap(&self) -> wireless_ath12k::wmi_init::Decap;
@@ -317,7 +318,7 @@ impl<C: Control> Engine<C> {
                     hif_start::Progress::Advanced => Ok(true),
                     hif_start::Progress::Runtime => self
                         .group
-                        .startup(boot.identity().boot, |_, _| self.control.runtime(&self.hif))?
+                        .runtime(boot.identity().boot, || self.control.runtime(&self.hif))?
                         .map_err(Failure::Kernel),
                 };
             }
