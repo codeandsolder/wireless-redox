@@ -18,7 +18,7 @@ use crate::{
     rx_owner::{self, PpeReaped},
     rx_route::{self, Group, Origin},
     srng::Geometry,
-    srng_hw::DmaRegion,
+    srng_hw::{self, DmaRegion, ExternalPlan, Interrupt, Parameters, Registers, Space},
     transport::{BootIdentity, VifTarget},
     tx_owner::Retirement,
     wbm::Terminal,
@@ -436,6 +436,175 @@ pub struct InitialIndices {
     pub tcl_head: u16,
     /// REO-to-PPE consumer.
     pub reo_tail: u16,
+}
+
+/// Stock QCN6432 hardware REO-to-PPE destination ring.
+pub const REO_TO_PPE_ID: u8 = 10;
+/// Stock QCN6432 hardware PPE-to-TCL source ring.
+pub const PPE_TO_TCL_ID: u8 = 30;
+/// Stock host WBM2SW ring index 6. `WBM_PPE_RELEASE` (123) is a
+/// different source ring and is not the host PPE completion ring.
+pub const PPE_TX_COMPLETION_ID: u8 = 134;
+
+/// Original physical WLAN ring roles, disjoint from ordinary datapath
+/// inventory. Each selects its exact RDP word in the device-wide table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WlanRing {
+    /// REO producer / EDMA consumer.
+    Reo,
+    /// EDMA producer / TCL consumer.
+    Tcl,
+    /// Host-consumed WBM2SW6 terminal ring.
+    Completion,
+}
+
+impl WlanRing {
+    /// Physical hardware ring ID and original pointer table index.
+    #[must_use]
+    pub const fn id(self) -> u8 {
+        match self {
+            Self::Reo => REO_TO_PPE_ID,
+            Self::Tcl => PPE_TO_TCL_ID,
+            Self::Completion => PPE_TX_COMPLETION_ID,
+        }
+    }
+
+    const fn ring(self, rings: &Rings) -> Ring {
+        match self {
+            Self::Reo => rings.reo,
+            Self::Tcl => rings.tcl,
+            Self::Completion => rings.release,
+        }
+    }
+
+    /// Exact register block of this stock QCN6432 physical ring.
+    /// # Errors
+    /// The physical register geometry cannot be represented.
+    pub fn registers(self) -> Result<Registers, Error> {
+        let (base, head) = match self {
+            Self::Reo => (0xa3_8938, 0xa3_b090),
+            Self::Tcl => (0xa4_4c58, 0xa4_6038),
+            Self::Completion => (0xa3_50d8, 0xa3_70f8),
+        };
+        Registers::new(Space::Device, base, head).map_err(|_| Error::Geometry)
+    }
+
+    fn parameters(self, rings: &Rings, read_table: DmaRegion) -> Result<Parameters, Error> {
+        use srng_hw::Direction::{Destination, Source};
+        let direction = match self {
+            Self::Tcl => Source,
+            Self::Reo | Self::Completion => Destination,
+        };
+        let ring = self.ring(rings);
+        Ok(Parameters {
+            registers: self.registers()?,
+            direction,
+            ring_id: self.id(),
+            geometry: ring.geometry,
+            ring: ring.region,
+            remote: read_table
+                .slice(u32::from(self.id()) * 4, 4)
+                .map_err(|_| Error::Geometry)?,
+            interrupt: Interrupt::default(),
+        })
+    }
+}
+
+/// WLAN-side SRNG initialization failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WlanInitError<E> {
+    /// Original ring geometry or pointer inventory is invalid.
+    Geometry(Error),
+    /// An actual platform operation failed, possibly after publication.
+    Io(E),
+}
+
+/// Validated QCN6432 WLAN plan for two externally prepared primary rings
+/// and one fresh, locally coherent host completion ring. Retain the
+/// original inventory, expanding only one register plan at a time.
+#[derive(Debug)]
+pub struct WlanPlan<'a> {
+    rings: &'a Rings,
+    read_table: DmaRegion,
+    initial: InitialIndices,
+}
+
+impl<'a> WlanPlan<'a> {
+    /// Validate every original DMA extent and agreed index before any
+    /// hardware access. The caller must qualify the original QCN6432
+    /// radio/node assignment. The initial implementation is poll-only.
+    /// # Errors
+    /// Unsupported chip, invalid RDP extent, overlap or cursor geometry.
+    pub fn new(
+        chip: crate::ce_hw::Chip,
+        rings: &'a Rings,
+        initial: InitialIndices,
+        read_table: DmaRegion,
+    ) -> Result<Self, Error> {
+        if chip != crate::ce_hw::Chip::Qcn6432 {
+            return Err(Error::Identity);
+        }
+        if !read_table.address().is_multiple_of(4)
+            || [rings.reo, rings.tcl, rings.release]
+                .iter()
+                .any(|ring| ring.region.overlaps(read_table))
+        {
+            return Err(Error::Geometry);
+        }
+        let plan = Self {
+            rings,
+            read_table,
+            initial,
+        };
+        plan.external(WlanRing::Reo)?;
+        plan.external(WlanRing::Tcl)?;
+        plan.plan(WlanRing::Completion)?;
+        Ok(plan)
+    }
+
+    /// Exact original parameters, including the physical RDP index.
+    /// # Errors
+    /// Invalid retained geometry.
+    pub fn parameters(&self, role: WlanRing) -> Result<Parameters, Error> {
+        role.parameters(self.rings, self.read_table)
+    }
+
+    fn plan(&self, role: WlanRing) -> Result<srng_hw::Plan, Error> {
+        srng_hw::Plan::new(self.parameters(role)?).map_err(|_| Error::Geometry)
+    }
+
+    fn external(&self, role: WlanRing) -> Result<ExternalPlan, Error> {
+        let index = match role {
+            WlanRing::Reo => self.initial.reo_tail,
+            WlanRing::Tcl => self.initial.tcl_head,
+            WlanRing::Completion => return Err(Error::Geometry),
+        };
+        ExternalPlan::new(self.plan(role)?, role.ring(self.rings).words(index)?)
+            .map_err(|_| Error::Geometry)
+    }
+
+    /// Initialize the original WLAN registers, matching the EDMA-agreed
+    /// empty cursors. Both engines and all steering producers must be
+    /// quiescent; the external shared backing remains provider-owned.
+    /// This does not enable EDMA or admit any VP/peer traffic.
+    /// # Errors
+    /// Any ambiguous programming retains all original mappings and
+    /// requires the real joined producer fence before retirement.
+    pub fn initialize<I: srng_hw::ExternalIo>(
+        &self,
+        io: &mut I,
+    ) -> Result<(), WlanInitError<I::Error>> {
+        for role in [WlanRing::Reo, WlanRing::Tcl] {
+            self.external(role)
+                .map_err(WlanInitError::Geometry)?
+                .initialize(io)
+                .map_err(WlanInitError::Io)?;
+        }
+        self.plan(WlanRing::Completion)
+            .map_err(WlanInitError::Geometry)?
+            .initialize_explicit_msi(io)
+            .map_err(WlanInitError::Io)
+    }
 }
 
 /// Virtual-port profile fields proved by stock host packing.

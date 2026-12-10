@@ -69,6 +69,259 @@ fn rings() -> Result<Rings, String> {
     ))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RingOperation {
+    Write(u32, u32),
+    Zero(DmaRegion),
+    Seed(DmaRegion, u32),
+    Publish,
+}
+
+#[derive(Default)]
+struct WlanIo {
+    operations: Vec<RingOperation>,
+    fail_at: Option<usize>,
+}
+
+impl WlanIo {
+    fn perform(&mut self, operation: RingOperation) -> Result<(), usize> {
+        let index = self.operations.len();
+        self.operations.push(operation);
+        if self.fail_at == Some(index) {
+            Err(index)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn register(&self, offset: u32) -> Option<u32> {
+        self.operations
+            .iter()
+            .rev()
+            .find_map(|operation| match operation {
+                RingOperation::Write(register, value) if *register == offset => Some(*value),
+                _ => None,
+            })
+    }
+}
+
+impl wireless_ath12k::srng_hw::Io for WlanIo {
+    type Error = usize;
+
+    fn write32(
+        &mut self,
+        register: wireless_ath12k::srng_hw::Register,
+        value: u32,
+    ) -> Result<(), usize> {
+        assert_eq!(register.space, wireless_ath12k::srng_hw::Space::Device);
+        self.perform(RingOperation::Write(register.offset, value))
+    }
+
+    fn read32(&mut self, _register: wireless_ath12k::srng_hw::Register) -> Result<u32, usize> {
+        Err(usize::MAX)
+    }
+
+    fn zero_dma(&mut self, region: DmaRegion) -> Result<(), usize> {
+        self.perform(RingOperation::Zero(region))
+    }
+
+    fn publish_dma(&mut self) -> Result<(), usize> {
+        self.perform(RingOperation::Publish)
+    }
+}
+
+impl wireless_ath12k::srng_hw::ExternalIo for WlanIo {
+    fn seed_remote(&mut self, region: DmaRegion, offset_words: u32) -> Result<(), usize> {
+        self.perform(RingOperation::Seed(region, offset_words))
+    }
+}
+
+#[test]
+fn original_wlan_ring_plan_preserves_external_backing_and_nonzero_indices() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        ppe_direct_switch::{WlanPlan, WlanRing},
+        srng_hw::Direction,
+    };
+    let rings = rings()?;
+    let table = region(0x7000, 828)?;
+    let initial = InitialIndices {
+        tcl_head: 3,
+        reo_tail: 7,
+    };
+    let plan = check(WlanPlan::new(Chip::Qcn6432, &rings, initial, table))?;
+    let mut io = WlanIo::default();
+    check(plan.initialize(&mut io))?;
+
+    // Stock physical ring identities and the device-wide pointer table
+    // are independent of the order in which the software allocates rings.
+    let expected = [
+        (
+            WlanRing::Reo,
+            10,
+            Direction::Destination,
+            0xa3_8938,
+            0xa3_b090,
+            56,
+            rings.reo(),
+        ),
+        (
+            WlanRing::Tcl,
+            30,
+            Direction::Source,
+            0xa4_4c58,
+            0xa4_6038,
+            24,
+            rings.tcl(),
+        ),
+        (
+            WlanRing::Completion,
+            134,
+            Direction::Destination,
+            0xa3_50d8,
+            0xa3_70f8,
+            0,
+            rings.wbm(),
+        ),
+    ];
+    for (role, id, direction, base, head, offset, ring) in expected {
+        let parameters = check(plan.parameters(role))?;
+        let remote = region(table.address() + 4 * u64::from(id), 4)?;
+        assert_eq!(parameters.ring_id, id);
+        assert_eq!(parameters.direction, direction);
+        assert_eq!(parameters.remote, remote);
+        assert_eq!(parameters.ring, ring.region());
+        assert_eq!(
+            io.register(base),
+            Some(u32::try_from(ring.region().address()).map_err(|e| e.to_string())?)
+        );
+        assert_eq!(io.register(base + 4), Some(ring.geometry().words() << 8));
+        assert_eq!(
+            io.register(base + 8),
+            Some(
+                8 | if direction == Direction::Destination {
+                    u32::from(id) << 8
+                } else {
+                    0
+                }
+            )
+        );
+        assert_eq!(io.register(base + 0x4c), Some(0)); // poll-only, no stale MSI
+        assert_eq!(io.register(head), Some(offset));
+        assert_eq!(io.register(head + 4), Some(offset));
+        let remote_base = base
+            + if direction == Direction::Source {
+                0x1c
+            } else {
+                0x14
+            };
+        assert_eq!(
+            io.register(remote_base),
+            Some(u32::try_from(remote.address()).map_err(|e| e.to_string())?)
+        );
+        assert_eq!(io.register(remote_base + 4), Some(0));
+        let enable = RingOperation::Write(
+            base + 0x10,
+            if direction == Direction::Source {
+                0x42
+            } else {
+                0x40
+            },
+        );
+        let enable_at = io
+            .operations
+            .iter()
+            .position(|op| *op == enable)
+            .ok_or("missing enable")?;
+        assert_eq!(io.operations[enable_at - 1], RingOperation::Publish);
+        let seed = if role == WlanRing::Completion {
+            RingOperation::Zero(remote)
+        } else {
+            RingOperation::Seed(remote, offset)
+        };
+        assert_eq!(io.operations[enable_at - 2], seed);
+    }
+    assert_zeroed_regions(&io, rings.wbm().region())?;
+    assert_initialization_faults(&plan, &io)
+}
+
+fn assert_zeroed_regions(io: &WlanIo, completion: DmaRegion) -> Result<(), String> {
+    let zeros = io
+        .operations
+        .iter()
+        .filter_map(|op| match op {
+            RingOperation::Zero(region) => Some(*region),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    // CPU zeroes exactly the fresh WLAN-owned ring and its writeback
+    // word, never an externally mapped primary descriptor page.
+    assert_eq!(zeros, vec![completion, region(0x7000 + 134 * 4, 4)?]);
+
+    Ok(())
+}
+
+fn assert_initialization_faults(
+    plan: &wireless_ath12k::ppe_direct_switch::WlanPlan<'_>,
+    io: &WlanIo,
+) -> Result<(), String> {
+    // A failed operation may have reached hardware. Stop at that exact
+    // prefix; no compensating pointer reset or backing reuse is inferred.
+    for index in 0..io.operations.len() {
+        let mut failing = WlanIo {
+            fail_at: Some(index),
+            ..WlanIo::default()
+        };
+        assert_eq!(
+            plan.initialize(&mut failing),
+            Err(wireless_ath12k::ppe_direct_switch::WlanInitError::Io(index))
+        );
+        assert_eq!(failing.operations, io.operations[..=index]);
+    }
+    Ok(())
+}
+
+#[test]
+fn wlan_plan_rejects_foreign_chip_and_invalid_pointer_inventory() -> Result<(), String> {
+    use wireless_ath12k::{ce_hw::Chip, ppe_direct_switch::WlanPlan};
+    let rings = rings()?;
+    let initial = InitialIndices {
+        tcl_head: 3,
+        reo_tail: 7,
+    };
+    let table = region(0x7000, 828)?;
+    assert!(matches!(
+        WlanPlan::new(Chip::Ipq5332, &rings, initial, table),
+        Err(Error::Identity)
+    ));
+    for invalid in [
+        region(0x7000, 134 * 4)?,
+        region(0x7001, 828)?,
+        region(0x1f00, 828)?,
+    ] {
+        assert!(matches!(
+            WlanPlan::new(Chip::Qcn6432, &rings, initial, invalid),
+            Err(Error::Geometry)
+        ));
+    }
+    for invalid in [
+        InitialIndices {
+            tcl_head: 4,
+            ..initial
+        },
+        InitialIndices {
+            reo_tail: 8,
+            ..initial
+        },
+    ] {
+        assert!(matches!(
+            WlanPlan::new(Chip::Qcn6432, &rings, invalid, table),
+            Err(Error::Geometry)
+        ));
+    }
+    Ok(())
+}
+
 #[test]
 fn pinned_full_primary_descriptors_and_dma_window_boundaries() -> Result<(), String> {
     // Independent full PPE RX primary wire fixture, based on the pinned

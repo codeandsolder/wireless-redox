@@ -3,6 +3,7 @@
 //! The original provider owns all EDMA arrays and register access. The WLAN
 //! group retains the lease through every shared mapping and producer fence.
 
+use super::super::{ce, spt};
 use core::{num::NonZeroU64, ptr::NonNull};
 use kernel::{
     bindings::device,
@@ -16,6 +17,7 @@ use wireless_ath12k::{
     ppe_direct_switch::{InitialIndices, RefillEntry, Ring, Rings},
     srng_hw::DmaRegion,
     transport::BootIdentity,
+    wbm,
 };
 
 unsafe extern "C" {
@@ -181,7 +183,7 @@ struct RawPeerIndices {
 
 /// WLAN SRNG word offsets observed from the original EDMA peer rings.
 /// A local cursor observation is not a producer fence.
-pub(in super::super) struct PeerPointers {
+struct PeerPointers {
     pub tcl_head: u32,
     pub reo_tail: u32,
 }
@@ -194,7 +196,13 @@ pub(in super::super) struct GroupLease {
     raw: NonNull<c_void>,
     domain: SharedDomain,
     wlan: BootIdentity,
+    consumer_identity: usize,
     rings: Option<KBox<Rings>>,
+    wlan_rings: Option<KBox<ce::ppe::Wlan>>,
+    tx_directory: Option<spt::OwnedDirectory>,
+    initial: Option<InitialIndices>,
+    faulted: bool,
+    running: bool,
     armed: bool,
     released: bool,
 }
@@ -250,7 +258,13 @@ impl GroupLease {
             raw,
             domain,
             wlan,
+            consumer_identity: core::ptr::from_ref(consumer).addr(),
             rings: None,
+            wlan_rings: None,
+            tx_directory: None,
+            initial: None,
+            faulted: false,
+            running: false,
             armed: false,
             released: false,
         })
@@ -283,6 +297,32 @@ impl GroupLease {
         Ok(self.raw.as_ptr())
     }
 
+    /// Bind the exact dedicated TX directory during group issuance.
+    /// The original group has already checked its boot and page range.
+    pub(in super::super) fn bind_tx_directory(&mut self, directory: &spt::OwnedDirectory) {
+        self.tx_directory = Some(directory.clone());
+    }
+
+    /// Take the original QCN6432 WLAN completion allocation and its
+    /// three exclusive RDP slots from the existing UMAC mapping owner.
+    pub(in super::super) fn bind_wlan(
+        &mut self,
+        device: &Device<Bound>,
+        bindings: &mut ce::UmacBindings<'_>,
+        release_entries: u16,
+    ) -> Result {
+        self.issued()?;
+        if self.wlan_rings.is_some()
+            || self.tx_directory.is_none()
+            || core::ptr::from_ref(device).addr() != self.consumer_identity
+            || bindings.initialized().init().boot() != self.wlan
+        {
+            return Err(EINVAL);
+        }
+        self.wlan_rings = Some(bindings.take_ppe_wlan(device, release_entries)?);
+        Ok(())
+    }
+
     /// Allocate the provider's six original arrays and qualify the exact
     /// ring geometry against the WLAN-owned WBM release allocation.
     /// The group retains every successful allocation even if conversion
@@ -293,9 +333,12 @@ impl GroupLease {
         tcl: u16,
         refill: u16,
         completion: u16,
-        release: Ring,
     ) -> Result<Rings> {
         let raw = self.issued()?;
+        if self.faulted || self.rings.is_some() {
+            return Err(EBUSY);
+        }
+        let release = self.wlan_rings.as_deref().ok_or(EINVAL)?.release_ring();
         let storage = KBox::new_uninit(GFP_KERNEL)?;
         let counts = RawCounts {
             reo: u32::from(reo),
@@ -306,9 +349,11 @@ impl GroupLease {
         let mut rings = RawRings::default();
         // SAFETY: the issued, exclusively held provider lease retains
         // its original devices; both ABI pointers live through the call.
+        self.faulted = true;
         kernel::error::to_result(unsafe { qcom_ppe_ds_prepare(raw, &counts, &mut rings) })?;
         let rings = rings.rings(&counts, release)?;
         self.rings = Some(storage.write(rings));
+        self.faulted = false;
         Ok(rings)
     }
 
@@ -316,8 +361,12 @@ impl GroupLease {
     /// producer/consumer indices, in entries rather than SRNG words.
     pub(in super::super) fn register(&mut self) -> Result<InitialIndices> {
         let raw = self.issued()?;
+        if self.faulted || self.initial.is_some() {
+            return Err(EBUSY);
+        }
         let rings = self.rings.as_deref().ok_or(EINVAL)?;
         let mut indices = RawIndices::default();
+        self.faulted = true;
         // SAFETY: original issued lease and writable ABI reply. The C
         // provider owns and checks every leased register field.
         kernel::error::to_result(unsafe { qcom_ppe_ds_register(raw, &mut indices) })?;
@@ -335,11 +384,20 @@ impl GroupLease {
             .txcmpl()
             .words(u16::try_from(indices.completion_consumer).map_err(|_| EINVAL)?)
             .map_err(|_| EINVAL)?;
+        self.initial = Some(initial);
+        self.faulted = false;
         Ok(initial)
     }
 
+    fn producer(&self) -> Result<*mut c_void> {
+        if self.faulted || self.initial.is_none() {
+            return Err(EBUSY);
+        }
+        self.issued()
+    }
+
     pub(in super::super) fn refill_space(&mut self, maximum: usize) -> Result<usize> {
-        let raw = self.issued()?;
+        let raw = self.producer()?;
         let maximum = u32::try_from(maximum).map_err(|_| EOVERFLOW)?;
         let mut space = 0;
         // SAFETY: the live exclusive lease owns the original RXFILL
@@ -352,7 +410,7 @@ impl GroupLease {
     }
 
     pub(in super::super) fn stage_refill(&mut self, offset: usize, entry: RefillEntry) -> Result {
-        let raw = self.issued()?;
+        let raw = self.producer()?;
         let offset = u32::try_from(offset).map_err(|_| EOVERFLOW)?;
         let words = entry.words();
         // SAFETY: original issued lease and the portable owner's exact
@@ -361,39 +419,46 @@ impl GroupLease {
     }
 
     pub(in super::super) fn publish_refill(&mut self, count: usize) -> Result {
-        let raw = self.issued()?;
+        let raw = self.producer()?;
         let count = u32::try_from(count).map_err(|_| EOVERFLOW)?;
         // SAFETY: original issued lease; provider orders coherent stores
         // and verifies the exact staged prefix before returning success.
         kernel::error::to_result(unsafe { qcom_ppe_ds_publish_refill(raw, count) })
     }
 
-    /// Enable only the original EDMA side in poll-only mode.
+    /// Initialize the original WLAN shared rings and WBM2SW6, then
+    /// enable the original EDMA side in poll-only mode.
     /// # Safety
-    /// The caller has installed the original WLAN shared rings and their
-    /// matching initial pointers, owns all published packet buffers and
-    /// has a qualified bilateral producer/callback shutdown path. No
-    /// local enable observation can substitute for that external fence.
-    pub(in super::super) unsafe fn start_edma(&mut self) -> Result {
-        let raw = self.issued()?;
-        if self.rings.is_none() {
-            return Err(EINVAL);
+    /// The caller holds the powered original mapping, has closed all
+    /// steering producers, owns all published buffers, and has a
+    /// qualified bilateral producer/callback shutdown path. Local
+    /// register readback is not a substitute for that external fence.
+    pub(in super::super) unsafe fn start_edma(&mut self, mapping: &ce::Mapping) -> Result {
+        let raw = self.producer()?;
+        if self.running || self.tx_directory.is_none() {
+            return Err(EBUSY);
         }
-        // SAFETY: the caller establishes the original WLAN and packet
-        // ownership. C latches exposure before the first enable write.
-        kernel::error::to_result(unsafe { qcom_ppe_ds_start(raw) })
+        let rings = self.rings.as_deref().ok_or(EINVAL)?;
+        let initial = self.initial.ok_or(EINVAL)?;
+        let wlan = self.wlan_rings.as_deref_mut().ok_or(EINVAL)?;
+        self.faulted = true;
+        // SAFETY: caller owns the original powered boot and both
+        // engines' quiescent ring allocations.
+        unsafe { wlan.initialize(mapping, rings, initial) }?;
+        // SAFETY: WLAN initialization succeeded; C latches exposure
+        // before the first EDMA enable write.
+        kernel::error::to_result(unsafe { qcom_ppe_ds_start(raw) })?;
+        self.running = true;
+        self.faulted = false;
+        Ok(())
     }
 
     /// Exchange only the original peer cursors in the retained geometry.
     /// `tcl_tail` and `reo_head` are WLAN SRNG word offsets, not entries.
     /// The C provider checks both advances against the previous peer
     /// observations and closes admission on ambiguous publication.
-    pub(in super::super) fn exchange(
-        &mut self,
-        tcl_tail: u32,
-        reo_head: u32,
-    ) -> Result<PeerPointers> {
-        let raw = self.issued()?;
+    fn exchange_edma(&mut self, tcl_tail: u32, reo_head: u32) -> Result<PeerPointers> {
+        let raw = self.producer()?;
         let rings = self.rings.as_deref().ok_or(EINVAL)?;
         let tcl = rings.tcl();
         let reo = rings.reo();
@@ -411,6 +476,47 @@ impl GroupLease {
                 .words(u16::try_from(indices.reo_tail).map_err(|_| EINVAL)?)
                 .map_err(|_| EINVAL)?,
         })
+    }
+
+    /// Exchange both actual WLAN writeback words with the original
+    /// EDMA lease, then publish only its validated peer observations.
+    /// An ambiguous half-publication closes both producer paths.
+    pub(in super::super) fn poll_shared(&mut self, mapping: &ce::Mapping) -> Result {
+        if !self.running || self.faulted {
+            return Err(EBUSY);
+        }
+        let result = self.poll_shared_inner(mapping);
+        if result.is_err() {
+            self.faulted = true;
+        }
+        result
+    }
+
+    fn poll_shared_inner(&mut self, mapping: &ce::Mapping) -> Result {
+        let (tcl_tail, reo_head) = self.wlan_rings.as_deref().ok_or(EINVAL)?.observe(mapping)?;
+        let peer = self.exchange_edma(tcl_tail, reo_head)?;
+        self.wlan_rings
+            .as_deref_mut()
+            .ok_or(EINVAL)?
+            .publish(mapping, peer.tcl_head, peer.reo_tail)
+    }
+
+    /// Poll the original local WBM2SW6 ring using only the dedicated
+    /// prepublished PPE TX directory, never an ordinary TX pool.
+    pub(in super::super) fn next_terminal(
+        &mut self,
+        mapping: &ce::Mapping,
+    ) -> Result<Option<wbm::Terminal>> {
+        let directory = self.tx_directory.as_ref().ok_or(EINVAL)?;
+        let result = self
+            .wlan_rings
+            .as_deref_mut()
+            .ok_or(EINVAL)?
+            .next_terminal(mapping, directory);
+        if result.is_err() {
+            self.faulted = true;
+        }
+        result
     }
 
     /// Acquire exactly one terminal from the original EDMA TXCMPL ring.
@@ -442,6 +548,8 @@ impl GroupLease {
     /// Close this node's local producers. Failed operations are retryable;
     /// all DMA remains retained and no unrelated EDMA node is reset.
     pub(in super::super) fn stop_edma(&mut self) -> Result {
+        self.running = false;
+        self.faulted = true;
         let raw = self.issued()?;
         // SAFETY: exact exclusive lease, with no external pointer input.
         kernel::error::to_result(unsafe { qcom_ppe_ds_stop(raw) })
@@ -470,12 +578,20 @@ impl GroupLease {
     /// The original backend has established bilateral DMA/callback
     /// exclusion and joined all packet owners of these rings. The group
     /// may still have other live mappings in the original EDMA domain.
-    pub(in super::super) unsafe fn retire_rings(&mut self) -> Result {
+    pub(in super::super) unsafe fn retire_rings(&mut self, mapping: &ce::Mapping) -> Result {
         let raw = self.issued()?;
+        self.running = false;
+        self.faulted = true;
+        if let Some(wlan) = self.wlan_rings.as_deref_mut() {
+            // SAFETY: the caller has joined the complete scoped fence.
+            unsafe { wlan.retire(mapping) }?;
+        }
         // SAFETY: the caller establishes the scoped fence and ownership
         // join. The provider retains the group hold across this release.
         kernel::error::to_result(unsafe { qcom_ppe_ds_group_unprepare(raw) })?;
         self.rings = None;
+        self.initial = None;
+        self.faulted = false;
         Ok(())
     }
 
@@ -487,7 +603,13 @@ impl GroupLease {
         if !proof.quiesced().contains(self.wlan) {
             return Err(EINVAL);
         }
-        self.release_inner()
+        self.release_inner()?;
+        if let Some(wlan) = self.wlan_rings.as_deref_mut() {
+            wlan.release(proof)?;
+        }
+        self.wlan_rings = None;
+        self.tx_directory = None;
+        Ok(())
     }
 
     fn release_inner(&mut self) -> Result {
@@ -498,7 +620,9 @@ impl GroupLease {
         // joined the complete original group or never armed this lease.
         kernel::error::to_result(unsafe { qcom_ppe_ds_group_release(self.raw.as_ptr()) })?;
         self.released = true;
+        self.running = false;
         self.rings = None;
+        self.initial = None;
         Ok(())
     }
 }

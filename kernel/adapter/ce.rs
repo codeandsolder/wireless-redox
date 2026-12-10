@@ -31,6 +31,9 @@ use wireless_ath12k::{
 
 use super::{mmio_region::MmioRegion, platform_irq};
 
+#[path = "ce/ppe.rs"]
+pub(super) mod ppe;
+
 unsafe extern "C" {
     fn wireless_redox_dma_wmb();
 }
@@ -1643,6 +1646,7 @@ pub(crate) struct ReadPointers {
     table: SharedPointerStorage,
     umac_claimed: AtomicBool,
     idle_claimed: AtomicBool,
+    ppe_claimed: AtomicBool,
     umac_bound: AtomicBool,
     lmac_claimed: AtomicBool,
     lmac_bound: AtomicBool,
@@ -1660,6 +1664,7 @@ impl ReadPointers {
                 table: SharedPointerStorage::new(storage),
                 umac_claimed: AtomicBool::new(false),
                 idle_claimed: AtomicBool::new(false),
+                ppe_claimed: AtomicBool::new(false),
                 umac_bound: AtomicBool::new(false),
                 lmac_claimed: AtomicBool::new(false),
                 lmac_bound: AtomicBool::new(false),

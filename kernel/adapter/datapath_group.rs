@@ -158,9 +158,12 @@ impl Group {
         let index = usize::from(self.index(boot)?);
         let node = self.ppe[index].as_mut().ok_or(ENODEV)?;
         let cookies = self.cookies.as_deref_mut().ok_or(EINVAL)?;
-        let lease = node.lease.take().ok_or(EBUSY)?;
+        let mut lease = node.lease.take().ok_or(EBUSY)?;
         match cookies.take_ppe_tx(boot) {
-            Ok(pool) => Ok((pool, lease)),
+            Ok(pool) => {
+                lease.bind_tx_directory(&pool.directory);
+                Ok((pool, lease))
+            }
             Err(error) => {
                 // No cookie pool was issued. Restore the exact lease.
                 node.lease = Some(lease);
