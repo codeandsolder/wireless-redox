@@ -202,28 +202,41 @@ impl Session {
     /// # Errors
     /// Invalid peer correspondence, foreign boot, busy or disabled ring.
     pub fn new(origins: [Identity; 2], original: [Sample; 2]) -> Result<Self, Error> {
+        Self::validate_original(&origins, &original)?;
+        Ok(Self {
+            origins,
+            original,
+            closed: [0; 2],
+            pending: None,
+        })
+    }
+
+    // Keep correlation scratch separate from the retained owner construction
+    // on kernel stacks. Only the original samples are copied into the owner.
+    #[inline(never)]
+    fn validate_original(origins: &[Identity; 2], original: &[Sample; 2]) -> Result<(), Error> {
         let family = original[0].family;
         if original[1].family != family
-            || original.map(|sample| sample.chip) != [Chip::Ipq5332, Chip::Qcn6432]
+            || [original[0].chip, original[1].chip] != [Chip::Ipq5332, Chip::Qcn6432]
         {
             return Err(Error::Topology(peer::TopologyError::Foreign));
         }
-        let boots = origins.map(|origin| origin.boot);
-        let sampled = original.map(|sample| sample.boot);
+        let boots = [origins[0].boot, origins[1].boot];
+        let sampled = [original[0].boot, original[1].boot];
         // Topology expects inputs followed by outputs.
-        let ordered = original.map(|sample| {
-            let [a, b, c, d] = sample.endpoints;
-            [c, d, a, b]
+        let geometry: [[peer::DescriptorGeometry; 4]; 2] = core::array::from_fn(|member| {
+            core::array::from_fn(|index| original[member].endpoints[(index + 2) % 4].geometry)
         });
-        let geometry = ordered.map(|rings| rings.map(|ring| ring.geometry));
-        let progress = ordered.map(|rings| rings.map(|ring| ring.progress));
+        let progress: [[peer::EndpointProgress; 4]; 2] = core::array::from_fn(|member| {
+            core::array::from_fn(|index| original[member].endpoints[(index + 2) % 4].progress)
+        });
         let topology =
             peer::Topology::correlate_geometry(boots, sampled, [&geometry[0], &geometry[1]])
                 .map_err(Error::Topology)?;
         topology
             .validate_routes([&geometry[0], &geometry[1]], [&progress[0], &progress[1]])
             .map_err(Error::Topology)?;
-        for sample in &original {
+        for sample in original {
             for (ring, endpoint) in sample
                 .family
                 .rings(sample.chip)
@@ -238,12 +251,7 @@ impl Session {
                 }
             }
         }
-        Ok(Self {
-            origins,
-            original,
-            closed: [0; 2],
-            pending: None,
-        })
+        Ok(())
     }
 
     /// The pre-OFF operation still awaiting independent readback.
