@@ -1358,8 +1358,6 @@ impl<P: Protocol> Controller<P> {
         result
     }
 
-    /// Reserve the exact group link transition and HTC credits, then map
-    /// outside both group and device ingress locks.
     /// Join the original peer's TWT route before its upper owner closes
     /// physical queues. Upper admission remains closed through deletion.
     pub(crate) fn check_peer_twt_drained(&self, link: peer::LinkId, expected: VifTarget) -> Result {
@@ -1392,6 +1390,8 @@ impl<P: Protocol> Controller<P> {
         })
     }
 
+    /// Reserve the exact group link transition and HTC credits, then map
+    /// outside both group and device ingress locks.
     pub(crate) fn prepare_peer(
         &self,
         command: peer::Command<'_>,

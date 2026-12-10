@@ -869,8 +869,7 @@ mod dialog_publication {
     }
 
     #[test]
-    fn original_twt_route_blocks_destructive_commands_until_cancel_or_definitive_retirement() -> Test
-    {
+    fn original_twt_prepared_route_blocks_destructive_commands_until_cancellation() -> Test {
         with_peer_registry(|peers| {
             let mut f = Fixture::new(peers)?;
             let original = f.binding.route();
@@ -888,6 +887,17 @@ mod dialog_publication {
                     .prepare_vdev(vdev::Command::Down(original.spec.vif), Some(peers)),
             )?;
             check(f.transport.cancel(down.into_reservation(), Some(peers)))?;
+            assert!(f.authority.drained());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn original_twt_published_route_blocks_destructive_commands_until_definitive_retirement() -> Test
+    {
+        with_peer_registry(|peers| {
+            let mut f = Fixture::new(peers)?;
+            let original = f.binding.route();
             let next = f.setup(peers, 0, 2)?;
             f.publish(peers, &next)?;
             check_dialog_route_busy(&mut f, peers);
