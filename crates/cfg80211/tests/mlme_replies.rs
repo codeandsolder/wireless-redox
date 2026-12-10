@@ -545,36 +545,46 @@ fn private_prepare_failure_reports_original_attempt_without_transmitting() -> Te
         let mut output = [0xaa; 256];
         let event = check(terminal.encode(notice, mlme, Encoding::new(&mut output, 0, false)))?;
         multicast(event);
-        let mut expected = header(
-            mlme,
-            if kind == RequestKind::Authenticate {
-                u::NL80211_CMD_AUTHENTICATE
-            } else {
-                u::NL80211_CMD_CONNECT
-            },
-        )?;
-        attr(&mut expected, u::NL80211_ATTR_MAC, &PEER)?;
-        if kind == RequestKind::Connect {
-            attr(
-                &mut expected,
-                u::NL80211_ATTR_STATUS_CODE,
-                &1u16.to_ne_bytes(),
-            )?;
-            if timeout {
-                attr(&mut expected, u::NL80211_ATTR_TIMED_OUT, &[])?;
-                attr(
-                    &mut expected,
-                    u::NL80211_ATTR_TIMEOUT_REASON,
-                    &0u32.to_ne_bytes(),
-                )?;
-            }
-        } else {
-            attr(&mut expected, u::NL80211_ATTR_TIMED_OUT, &[])?;
-        }
+        let expected = private_failure_message(mlme, kind, timeout)?;
         assert_message(&output[..event.length], &expected)?;
         exposed_prepare_requires_terminal_tx(&mut native, request)?;
     }
     Ok(())
+}
+
+fn private_failure_message(
+    mlme: Mlme,
+    kind: wireless_mac80211::mlme::RequestKind,
+    timeout: bool,
+) -> Test<Vec<u8>> {
+    use wireless_mac80211::mlme::RequestKind;
+    let mut expected = header(
+        mlme,
+        if kind == RequestKind::Authenticate {
+            u::NL80211_CMD_AUTHENTICATE
+        } else {
+            u::NL80211_CMD_CONNECT
+        },
+    )?;
+    attr(&mut expected, u::NL80211_ATTR_MAC, &PEER)?;
+    if kind == RequestKind::Connect {
+        attr(
+            &mut expected,
+            u::NL80211_ATTR_STATUS_CODE,
+            &1u16.to_ne_bytes(),
+        )?;
+        if timeout {
+            attr(&mut expected, u::NL80211_ATTR_TIMED_OUT, &[])?;
+            attr(
+                &mut expected,
+                u::NL80211_ATTR_TIMEOUT_REASON,
+                &0u32.to_ne_bytes(),
+            )?;
+        }
+    } else {
+        attr(&mut expected, u::NL80211_ATTR_TIMED_OUT, &[])?;
+    }
+    Ok(expected)
 }
 
 fn exposed_prepare_requires_terminal_tx(
@@ -601,12 +611,12 @@ fn exposed_prepare_requires_terminal_tx(
         return Err("exposed drain".into());
     };
     assert!(retirement.transmit);
-    assert_eq!(PrivateTerminal::capture(&native, drain), Err(Error::STALE));
+    assert_eq!(PrivateTerminal::capture(native, drain), Err(Error::STALE));
     assert_eq!(
         check(native.expire(drain, 5002))?.work,
         Work::Recover(drain)
     );
-    assert_eq!(PrivateTerminal::capture(&native, drain), Err(Error::STALE));
+    assert_eq!(PrivateTerminal::capture(native, drain), Err(Error::STALE));
     check(native.drained(drain, 5003))?;
     Ok(())
 }
