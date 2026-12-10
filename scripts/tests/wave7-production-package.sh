@@ -11,7 +11,7 @@ fi
 test_config=$(realpath -e "$1")
 native_config=$(realpath -e "$2")
 boot_script=$(realpath -e "$3")
-metadata=$(realpath -e "$4")
+fixture_metadata=$(realpath -e "$4")
 kernel_config=$(realpath -e "$5")
 provider_root=$(realpath -e "$6")
 test_scratch=$(realpath -e "$7")
@@ -49,7 +49,7 @@ pass selected_profile "$work/native.config" "$pkg"
 reject diagnostic-only selected_profile "$test_config" "$pkg"
 sed '/^CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native=y$/d' "$work/native.config" > "$work/bad.config"
 reject missing-native-profile selected_profile "$work/bad.config" "$pkg"
-for symbol in CONFIG_TARGET_MULTI_PROFILE CONFIG_TARGET_PER_DEVICE_ROOTFS CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7; do
+for symbol in CONFIG_TARGET_MULTI_PROFILE CONFIG_TARGET_PER_DEVICE_ROOTFS CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7 CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native_coldboot; do
     cp "$work/native.config" "$work/bad.config"
     printf '%s=y\n' "$symbol" >> "$work/bad.config"
     reject "$symbol" selected_profile "$work/bad.config" "$pkg"
@@ -66,7 +66,7 @@ for required in "$pkg" iw wifi-scripts wireless-regdb wireless-dfs-store wpad-ba
     reject "missing $required" selected_profile "$work/bad.config" "$pkg"
 done
 for forbidden in kmod-ath12k kmod-ath kmod-cfg80211 kmod-mac80211 \
-    kmod-qcom-qmi-helpers kmod-wireless-redox-qualification; do
+    kmod-qcom-qmi-helpers kmod-wireless-redox-qualification kmod-wireless-redox-ath12k-coldboot; do
     for selection in y m; do
         cp "$work/native.config" "$work/bad.config"
         printf 'CONFIG_PACKAGE_%s=%s\n' "$forbidden" "$selection" >> "$work/bad.config"
@@ -166,16 +166,16 @@ reject absent-marker check_policy "$boot_script" "$root" "$module" separate
 
 # Parse a genuine APK dump. Payload names and install-script text must
 # never be treated as package metadata. Duplicate info fields are errors.
-test "$(apk_field name "$metadata")" = kmod-wireless-redox-qualification
-test "$(apk_field license "$metadata")" = GPL-2.0-only
-apk_list depends "$metadata" > "$work/deps"
+test "$(apk_field name "$fixture_metadata")" = kmod-wireless-redox-qualification
+test "$(apk_field license "$fixture_metadata")" = GPL-2.0-only
+apk_list depends "$fixture_metadata" > "$work/deps"
 rg -Fxq '!kmod-cfg80211' "$work/deps"
 rg -Fxq '!kmod-mac80211' "$work/deps"
 test "$(wc -l < "$work/deps")" -eq 3
 count=$((count+1))
-sed '/^info:$/a\  name: kmod-wireless-redox-ath12k' "$metadata" > "$work/bad.metadata"
+sed '/^info:$/a\  name: kmod-wireless-redox-ath12k' "$fixture_metadata" > "$work/bad.metadata"
 reject duplicate-name apk_field name "$work/bad.metadata"
-sed '/^  name: kmod-wireless-redox-qualification$/d' "$metadata" > "$work/bad.metadata"
+sed '/^  name: kmod-wireless-redox-qualification$/d' "$fixture_metadata" > "$work/bad.metadata"
 reject no-info-name apk_field name "$work/bad.metadata"
 printf 'paths:\n  name: kmod-wireless-redox-ath12k\n  depends:\n    - kmod-cfg80211\n' >> "$work/bad.metadata"
 reject nested-name apk_field name "$work/bad.metadata"

@@ -182,7 +182,7 @@ selected_profile() {
     local config=$1 package=$2 feature pkg
     rg -Fxq 'CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native=y' "$config" ||
         fail 'native Wave7 device profile required'
-    reject_match '^CONFIG_TARGET_(MULTI_PROFILE|PER_DEVICE_ROOTFS|ROOTFS_INITRAMFS_SEPARATE|qualcommbe_ipq53xx_DEVICE_acer_wave7)=[ym]$' "$config"
+    reject_match '^CONFIG_TARGET_(MULTI_PROFILE|PER_DEVICE_ROOTFS|ROOTFS_INITRAMFS_SEPARATE|qualcommbe_ipq53xx_DEVICE_acer_wave7(_native_coldboot)?)=[ym]$' "$config"
     rg -Fxq 'CONFIG_EXTERNAL_CPIO=""' "$config" || fail 'external initramfs root is not the selected image root'
     for feature in CONFIG_TARGET_ROOTFS_SQUASHFS CONFIG_TARGET_ROOTFS_INITRAMFS \
         CONFIG_TARGET_INITRAMFS_COMPRESSION_LZMA CONFIG_KERNEL_RUST CONFIG_EXTERNAL_SCCACHE CONFIG_SIGNED_PACKAGES CONFIG_SIGNATURE_CHECK CONFIG_SIGN_EACH_PACKAGE \
@@ -197,7 +197,7 @@ selected_profile() {
         kmod-qrtr-mhi kmod-mhi-bus kmod-crypto-cmac; do
         rg -Fxq "CONFIG_PACKAGE_$pkg=y" "$config" || fail "missing built-in image package $pkg"
     done
-    reject_match '^CONFIG_PACKAGE_kmod-(ath12k|ath|mac80211|cfg80211|qcom-qmi-helpers|wireless-redox-qualification)=[ym]$' "$config"
+    reject_match '^CONFIG_PACKAGE_kmod-(ath12k|ath|mac80211|cfg80211|qcom-qmi-helpers|wireless-redox-qualification|wireless-redox-ath12k-coldboot)=[ym]$' "$config"
 }
 
 # These are the actual synchronous transform/provider prerequisites of
