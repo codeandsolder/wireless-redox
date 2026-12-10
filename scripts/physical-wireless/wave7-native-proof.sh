@@ -247,7 +247,6 @@ if [[ $proof == coldboot ]]; then
     receipt_file="$native/observation.txt"
     sha256sum "$pin_tool" >>"$out/proof-sha256"
     printf '%s\n' "$hold" >"$out/hold.json"
-
 fi
 pin_args=$("$pin_tool" measurement-pins "$pins" "$native")
 read -r -a pin_tokens <<<"$pin_args"
@@ -255,6 +254,11 @@ read -r -a pin_tokens <<<"$pin_args"
 cp "$pins/pins.txt" "$pins/pins.sha256" "$out/"
 cp "$receipt_file" "$out/verified-boot.txt"
 sha256sum "$out/pins.txt" "$out/pins.sha256" "$out/verified-boot.txt" >"$out/native-proof-inputs.sha256"
+if [[ $proof == coldboot ]]; then
+    cp "$native/observation.sha256" "$out/observation.sha256"
+    cp "$native/start-evidence.sha256" "$out/start-evidence.sha256"
+    sha256sum "$out/observation.sha256" "$out/start-evidence.sha256" "$out/hold.json" >>"$out/native-proof-inputs.sha256"
+fi
 capture() {
     cat "$here/native-proof-common.sh" "$here/wave7-smoke-remote.sh" |
         wave "$capture_action" "${pin_tokens[@]}" "$ap" >"$1"
@@ -275,6 +279,9 @@ cmp -s "$out/before" "$out/after" || die 'native AP owner changed during measure
     die 'native artifact identity changed'
 if [[ $proof == coldboot ]]; then
     [[ $("$pin_tool" hold-check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    cmp -s "$native/observation.sha256" "$out/observation.sha256" &&
+        cmp -s "$native/start-evidence.sha256" "$out/start-evidence.sha256" ||
+        die 'diagnostic observation or start evidence changed during measurement'
 fi
 ((rc==0)) || die "shared measurement or native peer proof failed: $rc"
 receipt=$(measurement_receipt "$out/measurement" "$mode" "$peer")
