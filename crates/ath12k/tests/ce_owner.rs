@@ -4168,10 +4168,23 @@ mod group_registry {
     struct Fences;
     impl Ops for Fences {
         type Error = String;
+        fn shutdown_group(
+            &mut self,
+            _: &wireless_ath12k::platform_lifecycle::Inventory,
+            _: wireless_ath12k::platform_lifecycle::GroupShutdown,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
         fn shutdown(&mut self, _: BootIdentity, _: Shutdown) -> Result<(), String> {
             Ok(())
         }
         fn drain(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), String> {
+            Ok(())
+        }
+        fn join_producers(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn join_group_callbacks(&mut self) -> Result<(), Self::Error> {
             Ok(())
         }
         fn drain_group(&mut self, _: &DevicesDrained<'_>) -> Result<(), String> {
@@ -4188,10 +4201,23 @@ mod group_registry {
 
     impl Ops for GroupOps<'_> {
         type Error = peer::Error;
+        fn shutdown_group(
+            &mut self,
+            _: &wireless_ath12k::platform_lifecycle::Inventory,
+            _: wireless_ath12k::platform_lifecycle::GroupShutdown,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
         fn shutdown(&mut self, _: BootIdentity, _: Shutdown) -> Result<(), Self::Error> {
             Ok(())
         }
         fn drain(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn join_producers(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn join_group_callbacks(&mut self) -> Result<(), Self::Error> {
             Ok(())
         }
         fn drain_group(&mut self, proof: &DevicesDrained<'_>) -> Result<(), Self::Error> {
@@ -4230,7 +4256,12 @@ mod group_registry {
             .advance(&mut ops)
             .err()
             .ok_or("premature retirement")?;
-        assert_eq!(failure.step, platform_lifecycle::Progress::Group);
+        assert_eq!(
+            failure.step,
+            platform_lifecycle::Progress::Group {
+                phase: Phase::DrainGroup
+            }
+        );
         assert_eq!(failure.reason, peer::Error::Busy);
         assert_eq!(recovery.phase(), Phase::DrainGroup);
         assert_eq!(ops.released, 0);
@@ -4239,7 +4270,9 @@ mod group_registry {
         retire(ops.owner, proof.quiesced(), &[(station, link)])?;
         assert_eq!(
             check(recovery.advance(&mut ops))?,
-            Some(platform_lifecycle::Progress::Group)
+            Some(platform_lifecycle::Progress::Group {
+                phase: Phase::DrainGroup
+            })
         );
         assert_eq!(ops.released, 0);
         while recovery.phase() != Phase::Retired {

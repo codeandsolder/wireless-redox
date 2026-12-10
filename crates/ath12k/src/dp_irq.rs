@@ -174,6 +174,7 @@ impl Inventory {
 enum Phase {
     Initial,
     Open,
+    Paused,
     Closed,
 }
 
@@ -448,6 +449,41 @@ impl Gate {
         result
     }
 
+    /// Stop new scheduling and mask the original physical lines while
+    /// preserving every queued/running/deferred ticket and serial.
+    ///
+    /// # Errors
+    /// Requires the original open, nonfaulted scheduling gate.
+    pub fn pause(&mut self, io: &mut impl Io) -> Result<(), Error> {
+        if self.phase != Phase::Open || self.lanes.iter().any(|lane| lane.state == State::Faulted) {
+            return Err(Error::State);
+        }
+        self.phase = Phase::Paused;
+        for lane in &mut self.lanes {
+            lane.retrigger = false;
+        }
+        self.reconcile(io);
+        Ok(())
+    }
+
+    /// Resume only after every original scheduling ticket retires and
+    /// the caller joins callbacks and restores the original rings.
+    /// Schedule every active group to cover edges lost during the pause.
+    ///
+    /// # Errors
+    /// Rejects a busy, faulted or terminally closed gate.
+    pub fn resume_poll(&mut self, io: &mut impl Io) -> Result<Batch, Error> {
+        if !self.paused_drained() {
+            return Err(Error::State);
+        }
+        self.phase = Phase::Open;
+        let result = self.claim(self.inventory.active, io);
+        if result.is_err() {
+            self.phase = Phase::Paused;
+        }
+        result
+    }
+
     fn claim(&mut self, groups: u16, io: &mut impl Io) -> Result<Batch, Error> {
         let mut queued = [const { None }; COUNT];
         if self.phase != Phase::Open {
@@ -596,6 +632,10 @@ impl Gate {
                 }
                 Disposition::Rearm => (State::Idle, Next::Idle),
             }
+        } else if self.phase == Phase::Paused && disposition == Disposition::Fault {
+            // A fault observed by an in-flight pre-pause pass cannot
+            // become a successful same-boot restart.
+            (State::Faulted, Next::Idle)
         } else {
             (State::Idle, Next::Idle)
         };
@@ -634,7 +674,7 @@ impl Gate {
     }
 
     /// # Errors
-    /// Requires closed admission and successful external callback cancellation.
+    /// Requires paused or closed scheduling and successful external callback cancellation.
     pub fn cancel_poll(&mut self, owner: Queued) -> Result<(), Rejected<Queued>> {
         match self.cancel(&owner.0, State::Queued(owner.0.serial)) {
             Ok(()) => Ok(()),
@@ -643,7 +683,7 @@ impl Gate {
     }
 
     /// # Errors
-    /// Requires closed admission and successful external work cancellation.
+    /// Requires paused or closed scheduling and successful external work cancellation.
     pub fn cancel_process(&mut self, owner: Deferred) -> Result<(), Rejected<Deferred>> {
         match self.cancel(&owner.0, State::Deferred(owner.0.serial)) {
             Ok(()) => Ok(()),
@@ -652,12 +692,19 @@ impl Gate {
     }
 
     fn cancel(&mut self, ticket: &Ticket, expected: State) -> Result<(), Error> {
-        if self.phase != Phase::Closed {
+        if !matches!(self.phase, Phase::Paused | Phase::Closed) {
             return Err(Error::State);
         }
         let index = self.check(ticket, expected)?;
         self.lanes[index].state = State::Idle;
         Ok(())
+    }
+
+    /// A reversible scheduling pause has retired all original tickets.
+    /// It does not imply host-producer join or physical DMA isolation.
+    #[must_use]
+    pub fn paused_drained(&self) -> bool {
+        self.phase == Phase::Paused && self.lanes.iter().all(|lane| lane.state == State::Idle)
     }
 
     /// Whether admission is closed and all software work tickets have retired.

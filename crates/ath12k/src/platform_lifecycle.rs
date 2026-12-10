@@ -6,26 +6,32 @@
 //! is not a hardware DMA fence. The backend must actually establish each
 //! barrier; failures preserve all subsequent owners and resources.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::{
+    ops::Deref,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use crate::{qmi_host::MAX_CHIPS, transport::BootIdentity};
 
 const CLOSED: usize = 1 << (usize::BITS - 1);
+const PAUSED: usize = 1 << (usize::BITS - 2);
+const NON_ADMITTING: usize = CLOSED | PAUSED;
 
 /// Failure to acquire a software activity lease.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdmissionError {
-    /// Admission was permanently closed.
+    /// Admission is paused or permanently closed.
     Closed,
     /// The concurrent activity counter cannot represent another lease.
     Exhausted,
 }
 
-/// One-way software admission barrier for a single boot.
+/// Software admission barrier for a single boot.
 ///
 /// An admitted operation retains its lease until all resource access is over.
-/// Closing is nonblocking, including from interrupt context; the platform
-/// must wait for drainage before claiming that host producers are joined.
+/// Terminal close is permanent; only an explicit owned pause can resume.
+/// Both are nonblocking, including from interrupt context. Neither
+/// establishes callback synchronization or a hardware fence.
 #[derive(Debug, Default)]
 pub struct Admission {
     state: AtomicUsize,
@@ -41,14 +47,50 @@ impl Admission {
     }
 
     /// # Errors
-    /// Rejects a permanently closed barrier or exhausted activity count.
+    /// Rejects a paused or permanently closed barrier or exhausted activity count.
     pub fn enter(&self) -> Result<Activity<'_>, AdmissionError> {
+        self.acquire()?;
+        Ok(Activity(self))
+    }
+
+    /// Retain the original admission owner across process callbacks.
+    /// The owner must dereference to a stable allocation, such as an Arc.
+    /// A changed dereference target is never allowed to release a different
+    /// barrier (the original barrier would remain closed and undrained).
+    ///
+    /// # Errors
+    /// Rejects a paused or permanently closed barrier or exhausted activity count.
+    pub fn enter_owned<A: Deref<Target = Self>>(
+        owner: A,
+    ) -> Result<OwnedActivity<A>, AdmissionError> {
+        let admission = &*owner;
+        admission.acquire()?;
+        let identity = core::ptr::from_ref(admission).addr();
+        Ok(OwnedActivity { owner, identity })
+    }
+
+    /// Admit an operation whose original owner can wake a paused producer
+    /// when its final activity returns. A borrowed owner avoids a reference
+    /// count on the hot path; an owned reference spans queued preparation.
+    ///
+    /// # Errors
+    /// Rejects paused or closed admission, or an exhausted counter.
+    pub fn enter_notified<A: AsRef<Self> + DrainWake>(
+        owner: A,
+    ) -> Result<NotifiedActivity<A>, AdmissionError> {
+        let admission = owner.as_ref();
+        admission.acquire()?;
+        let identity = core::ptr::from_ref(admission).addr();
+        Ok(NotifiedActivity { owner, identity })
+    }
+
+    fn acquire(&self) -> Result<(), AdmissionError> {
         let mut state = self.state.load(Ordering::Acquire);
         loop {
-            if state & CLOSED != 0 {
+            if state & NON_ADMITTING != 0 {
                 return Err(AdmissionError::Closed);
             }
-            if state == CLOSED - 1 {
+            if state == PAUSED - 1 {
                 return Err(AdmissionError::Exhausted);
             }
             match self.state.compare_exchange_weak(
@@ -57,7 +99,38 @@ impl Admission {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Ok(Activity(self)),
+                Ok(_) => return Ok(()),
+                Err(current) => state = current,
+            }
+        }
+    }
+
+    /// Pause the original admission owner without closing its boot.
+    /// Existing leases may complete. The unique token never implicitly
+    /// resumes on drop; terminal close always defeats a later resume.
+    ///
+    /// # Errors
+    /// Rejects a prior pause or permanent close.
+    pub fn pause_owned<A: Deref<Target = Self>>(owner: A) -> Result<OwnedPause<A>, PauseError> {
+        let admission = &*owner;
+        let mut state = admission.state.load(Ordering::Acquire);
+        loop {
+            if state & CLOSED != 0 {
+                return Err(PauseError::Closed);
+            }
+            if state & PAUSED != 0 {
+                return Err(PauseError::AlreadyPaused);
+            }
+            match admission.state.compare_exchange_weak(
+                state,
+                state | PAUSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let identity = core::ptr::from_ref(admission).addr();
+                    return Ok(OwnedPause { owner, identity });
+                }
                 Err(current) => state = current,
             }
         }
@@ -72,14 +145,14 @@ impl Admission {
     /// does not reserve a lease or replace producer serialization.
     #[must_use = "reject new operations after closure"]
     pub fn is_open(&self) -> bool {
-        self.state.load(Ordering::Acquire) & CLOSED == 0
+        self.state.load(Ordering::Acquire) & NON_ADMITTING == 0
     }
 
     /// Software admission is closed and all admitted operations returned.
     /// This does not replace callback synchronization or a hardware fence.
     #[must_use = "verify closure and drainage before resource retirement"]
     pub fn drained(&self) -> bool {
-        self.state.load(Ordering::Acquire) == CLOSED
+        self.state.load(Ordering::Acquire) & !PAUSED == CLOSED
     }
 }
 
@@ -91,6 +164,182 @@ pub struct Activity<'a>(&'a Admission);
 impl Drop for Activity<'_> {
     fn drop(&mut self) {
         self.0.state.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Activity retaining a reference-counted original barrier. Staging may
+/// move between process calls without borrowing a runtime lock or creating
+/// a self-referential owner.
+#[derive(Debug)]
+#[must_use = "retain through the last access to the original resources"]
+pub struct OwnedActivity<A: Deref<Target = Admission>> {
+    owner: A,
+    identity: usize,
+}
+
+impl<A: Deref<Target = Admission>> Drop for OwnedActivity<A> {
+    fn drop(&mut self) {
+        let admission = &*self.owner;
+        if core::ptr::from_ref(admission).addr() == self.identity {
+            admission.state.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+/// Queue the original serialized recovery worker when the final admitted
+/// activity returns during a reversible pause. Implementations must not
+/// wait for that worker or access the producer's resources.
+pub trait DrainWake {
+    /// Notify the original pause consumer.
+    fn wake_drained(&self);
+}
+
+impl<T: DrainWake + ?Sized> DrainWake for &T {
+    fn wake_drained(&self) {
+        T::wake_drained(self);
+    }
+}
+
+/// A producer activity that wakes exactly on the last return during
+/// a reversible pause.
+///
+/// The owner must retain the original stable barrier.
+/// The pause consumer must install its notification before pausing and
+/// check its token for already-drained admission.
+#[derive(Debug)]
+#[must_use = "retain through the last access to the original resources"]
+pub struct NotifiedActivity<A: AsRef<Admission> + DrainWake> {
+    owner: A,
+    identity: usize,
+}
+
+impl<A: AsRef<Admission> + DrainWake> Drop for NotifiedActivity<A> {
+    fn drop(&mut self) {
+        let admission = self.owner.as_ref();
+        if core::ptr::from_ref(admission).addr() == self.identity
+            && admission.state.fetch_sub(1, Ordering::AcqRel) == (PAUSED | 1)
+        {
+            self.owner.wake_drained();
+        }
+    }
+}
+
+/// A reversible pause is distinct from terminal boot retirement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PauseError {
+    /// Terminal close has won; this boot cannot resume.
+    Closed,
+    /// Another unique pause already owns the barrier.
+    AlreadyPaused,
+    /// Original admitted activity has not yet returned.
+    Busy,
+    /// The retained owner no longer dereferences to the original barrier.
+    ForeignOwner,
+}
+
+/// Unique pause of the original admission allocation. Dropping the token
+/// does not reopen it; a terminal close still permits permanent drainage.
+#[derive(Debug)]
+#[must_use = "retain through quiescence and explicit same-boot resume"]
+pub struct OwnedPause<A: Deref<Target = Admission>> {
+    owner: A,
+    identity: usize,
+}
+
+impl<A: Deref<Target = Admission>> OwnedPause<A> {
+    /// Whether this exact original software pause has drained.
+    /// This does not establish a DMA fence or callback join.
+    #[must_use]
+    pub fn drained(&self) -> bool {
+        let admission = &*self.owner;
+        core::ptr::from_ref(admission).addr() == self.identity
+            && admission.state.load(Ordering::Acquire) == PAUSED
+    }
+
+    /// Resume the original same-boot owner only after its activity drains.
+    /// Call after the real recovery operation has restored its resources.
+    ///
+    /// # Errors
+    /// A busy or terminally closed barrier retains the original pause.
+    pub fn resume(self) -> Result<(), (PauseError, Self)> {
+        let admission = &*self.owner;
+        if core::ptr::from_ref(admission).addr() != self.identity {
+            return Err((PauseError::ForeignOwner, self));
+        }
+        match admission
+            .state
+            .compare_exchange(PAUSED, 0, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => Ok(()),
+            Err(state) => {
+                let reason = if state & CLOSED != 0 {
+                    PauseError::Closed
+                } else {
+                    PauseError::Busy
+                };
+                Err((reason, self))
+            }
+        }
+    }
+}
+
+/// Ordinary upper runtime publication is deferred during the original
+/// paired UMAC handshake.
+///
+/// This cursor is serialized by the group runtime
+/// lock, independently of the still-live terminal CE/WLFW admission.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RuntimeRecovery {
+    /// Ordinary upper runtime passes may run.
+    #[default]
+    Open,
+    /// Firmware recovery has started; only original recovery traffic runs.
+    Paused,
+    /// Host resources are restored; final firmware ACK clearance is pending.
+    Restored,
+}
+
+impl RuntimeRecovery {
+    /// Close ordinary runtime before consuming the original initiation.
+    ///
+    /// # Errors
+    /// Rejects overlapping recovery.
+    pub fn pause(&mut self) -> Result<(), PauseError> {
+        if *self != Self::Open {
+            return Err(PauseError::AlreadyPaused);
+        }
+        *self = Self::Paused;
+        Ok(())
+    }
+
+    /// The original paired post-reset-complete host operation succeeded.
+    ///
+    /// # Errors
+    /// Rejects missing or duplicate pause.
+    pub fn restored(&mut self) -> Result<(), PauseError> {
+        if *self != Self::Paused {
+            return Err(PauseError::ForeignOwner);
+        }
+        *self = Self::Restored;
+        Ok(())
+    }
+
+    /// Reopen only after both firmware members consumed the final ACKs.
+    ///
+    /// # Errors
+    /// Rejects incomplete host restoration.
+    pub fn complete(&mut self) -> Result<(), PauseError> {
+        if *self != Self::Restored {
+            return Err(PauseError::Busy);
+        }
+        *self = Self::Open;
+        Ok(())
+    }
+
+    /// Ordinary runtime work is eligible only in the open phase.
+    #[must_use]
+    pub const fn open(self) -> bool {
+        matches!(self, Self::Open)
     }
 }
 
@@ -169,6 +418,8 @@ pub enum Error {
     GenerationExhausted,
     /// Resource release has not completed for every physical producer.
     NotRetired,
+    /// A startup attempt already selected and consumed its lifetime.
+    StartupConsumed,
 }
 
 /// Ordered shutdown barriers, each completed across all physical members.
@@ -182,7 +433,15 @@ pub enum Shutdown {
     JoinCallbacks,
     /// Stop the original firmware execution owner, independently of DMA.
     StopFirmware,
-    /// Establish the physical DMA fence for the device.
+}
+
+/// Physical barriers that must retain and inspect the entire original
+/// group together. A local register stop is not a group DMA fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GroupShutdown {
+    /// Hold powered producers while all necessary registers remain accessible.
+    HaltPoweredDma,
+    /// Establish the complete held physical fence after firmware shutdown.
     StopDma,
 }
 
@@ -191,6 +450,12 @@ pub enum Shutdown {
 pub enum Phase {
     /// Close and fence all physical producers.
     Shutdown(Shutdown),
+    /// A physical barrier spanning the entire original inventory.
+    GroupShutdown(GroupShutdown),
+    /// Join submission workers and return private staging leases.
+    JoinProducers,
+    /// Join shared callback consumers after all physical callbacks stop.
+    JoinGroupCallbacks,
     /// Drain per-device packet, descriptor and command owners.
     DrainOwners,
     /// Drain shared station, key and peer authorities after every device.
@@ -281,12 +546,33 @@ impl Restart {
 pub trait Ops {
     /// Close all new ingress, mask interrupt producers, join software
     /// activity (including QRTR, BH work, NAPI and retry timers), stop
-    /// firmware execution, or establish a real device DMA fence as requested. The adapter must
+    /// or stop firmware execution as requested. The adapter must
     /// also prevent a queued interrupt worker from re-enabling IRQs.
     ///
     /// # Errors
     /// A failed or uncertain hardware/software operation is not a barrier.
     fn shutdown(&mut self, boot: BootIdentity, action: Shutdown) -> Result<(), Self::Error>;
+
+    /// Join upper submission workers before physical callback drainage.
+    /// # Errors
+    /// Private DMA staging or unfinished submissions prevent advancement.
+    fn join_producers(&mut self) -> Result<(), Self::Error>;
+
+    /// Join shared callback consumers after physical callbacks have joined.
+    /// # Errors
+    /// Outstanding callbacks prevent advancement.
+    fn join_group_callbacks(&mut self) -> Result<(), Self::Error>;
+
+    /// Execute a physical barrier across the exact original group,
+    /// retaining all members and previous stop progress across retries.
+    ///
+    /// # Errors
+    /// A failed or uncertain member blocks the entire group barrier.
+    fn shutdown_group(
+        &mut self,
+        inventory: &Inventory,
+        action: GroupShutdown,
+    ) -> Result<(), Self::Error>;
 
     /// Error returned by a failed platform barrier.
     type Error;
@@ -324,8 +610,11 @@ pub enum Progress {
         /// Barrier phase.
         phase: Phase,
     },
-    /// Group-wide shared-owner drain, independent of any one producer.
-    Group,
+    /// Group-wide barrier, independent of any one producer.
+    Group {
+        /// Exact barrier phase.
+        phase: Phase,
+    },
 }
 
 /// Failed barrier action and backend error.
@@ -345,6 +634,7 @@ pub struct Recovery {
     proof: Quiesced,
     index: usize,
     phase: Phase,
+    retain_until_power_loss: bool,
 }
 
 impl Recovery {
@@ -358,6 +648,7 @@ impl Recovery {
             },
             index: 0,
             phase: Phase::Shutdown(Shutdown::CloseAdmission),
+            retain_until_power_loss: false,
         }
     }
 
@@ -377,7 +668,10 @@ impl Recovery {
     #[must_use = "drain ownership only after all DMA producers are fenced"]
     pub const fn quiesced(&self) -> Option<&Quiesced> {
         match self.phase {
-            Phase::Shutdown(_) => None,
+            Phase::Shutdown(_)
+            | Phase::GroupShutdown(_)
+            | Phase::JoinProducers
+            | Phase::JoinGroupCallbacks => None,
             Phase::DrainOwners
             | Phase::DrainGroup
             | Phase::ReleaseResources
@@ -393,7 +687,11 @@ impl Recovery {
             Phase::DrainGroup | Phase::ReleaseResources | Phase::Retired | Phase::Restarted => {
                 Some(DevicesDrained(&self.proof))
             }
-            Phase::Shutdown(_) | Phase::DrainOwners => None,
+            Phase::Shutdown(_)
+            | Phase::GroupShutdown(_)
+            | Phase::JoinProducers
+            | Phase::JoinGroupCallbacks
+            | Phase::DrainOwners => None,
         }
     }
 
@@ -401,10 +699,15 @@ impl Recovery {
         self.index = 0;
         self.phase = match self.phase {
             Phase::Shutdown(Shutdown::CloseAdmission) => Phase::Shutdown(Shutdown::MaskInterrupts),
-            Phase::Shutdown(Shutdown::MaskInterrupts) => Phase::Shutdown(Shutdown::JoinCallbacks),
-            Phase::Shutdown(Shutdown::JoinCallbacks) => Phase::Shutdown(Shutdown::StopFirmware),
-            Phase::Shutdown(Shutdown::StopFirmware) => Phase::Shutdown(Shutdown::StopDma),
-            Phase::Shutdown(Shutdown::StopDma) => Phase::DrainOwners,
+            Phase::Shutdown(Shutdown::MaskInterrupts) => Phase::JoinProducers,
+            Phase::JoinProducers => Phase::Shutdown(Shutdown::JoinCallbacks),
+            Phase::Shutdown(Shutdown::JoinCallbacks) => Phase::JoinGroupCallbacks,
+            Phase::JoinGroupCallbacks => Phase::GroupShutdown(GroupShutdown::HaltPoweredDma),
+            Phase::GroupShutdown(GroupShutdown::HaltPoweredDma) => {
+                Phase::Shutdown(Shutdown::StopFirmware)
+            }
+            Phase::Shutdown(Shutdown::StopFirmware) => Phase::GroupShutdown(GroupShutdown::StopDma),
+            Phase::GroupShutdown(GroupShutdown::StopDma) => Phase::DrainOwners,
             Phase::DrainOwners => Phase::DrainGroup,
             Phase::DrainGroup => Phase::ReleaseResources,
             Phase::ReleaseResources | Phase::Retired => Phase::Retired,
@@ -419,13 +722,24 @@ impl Recovery {
     /// # Errors
     /// Returns the failed adapter operation without advancing its cursor.
     pub fn advance<O: Ops>(&mut self, ops: &mut O) -> Result<Option<Progress>, Failure<O::Error>> {
-        if matches!(self.phase, Phase::Retired | Phase::Restarted) {
+        if matches!(self.phase, Phase::Retired | Phase::Restarted)
+            || (self.retain_until_power_loss
+                && self.phase == Phase::GroupShutdown(GroupShutdown::HaltPoweredDma))
+        {
             return Ok(None);
         }
-        if self.phase == Phase::DrainGroup {
-            let step = Progress::Group;
-            ops.drain_group(&DevicesDrained(&self.proof))
-                .map_err(|reason| Failure { step, reason })?;
+        let group = match self.phase {
+            Phase::JoinProducers => Some(ops.join_producers()),
+            Phase::JoinGroupCallbacks => Some(ops.join_group_callbacks()),
+            Phase::GroupShutdown(action) => {
+                Some(ops.shutdown_group(self.proof.inventory(), action))
+            }
+            Phase::DrainGroup => Some(ops.drain_group(&DevicesDrained(&self.proof))),
+            _ => None,
+        };
+        if let Some(result) = group {
+            let step = Progress::Group { phase: self.phase };
+            result.map_err(|reason| Failure { step, reason })?;
             self.next_phase();
             return Ok(Some(step));
         }
@@ -451,7 +765,12 @@ impl Recovery {
             Phase::Shutdown(action) => ops.shutdown(boot, action),
             Phase::DrainOwners => ops.drain(boot, &self.proof),
             Phase::ReleaseResources => ops.release(boot, &GroupDrained(&self.proof)),
-            Phase::DrainGroup | Phase::Retired | Phase::Restarted => return Ok(None),
+            Phase::GroupShutdown(_)
+            | Phase::JoinProducers
+            | Phase::JoinGroupCallbacks
+            | Phase::DrainGroup
+            | Phase::Retired
+            | Phase::Restarted => return Ok(None),
         };
         result.map_err(|reason| Failure { step, reason })?;
         self.index = index + 1;
@@ -500,6 +819,20 @@ pub trait DeviceOps {
     /// Failure prevents the group from advancing to the next barrier.
     fn shutdown(&mut self, action: Shutdown) -> Result<(), Self::Error>;
 
+    /// Execute the exact physical group barrier over the original retained
+    /// devices in their original sparse inventory positions. Never substitute
+    /// local independent success for paired physical quiescence.
+    ///
+    /// # Errors
+    /// Failed barrier preserves the original member owners for retry.
+    fn shutdown_group(
+        inventory: &Inventory,
+        devices: &mut [Option<Self>; MAX_DEVICES],
+        action: GroupShutdown,
+    ) -> Result<(), Self::Error>
+    where
+        Self: Sized;
+
     /// Retire local packet and command owners; retain the armed allocations.
     /// # Errors
     /// Outstanding device ownership or failed retirement.
@@ -523,6 +856,13 @@ pub trait SharedOps {
     /// # Errors
     /// Failure retains the close barrier.
     fn close(&mut self) -> Result<(), Self::Error>;
+
+    /// Join upper submission workers and return private staging leases.
+    /// No terminal DMA completion may be required: those owners remain
+    /// retained until physical callbacks or the eventual hardware fence.
+    /// # Errors
+    /// Pending submission work blocks the physical callback join.
+    fn join_producers(&mut self) -> Result<(), Self::Error>;
 
     /// Join shared callback producers after every device callback has joined.
     /// # Errors
@@ -571,6 +911,13 @@ pub trait StartupDevice: DeviceOps {
     /// # Errors
     /// Firmware start failed or has uncertain effects.
     fn boot_firmware(&mut self) -> Result<(), Self::Error>;
+    /// Cancel only the original preboot registrations, after the shared
+    /// firmware ingress gate has permanently closed without ever opening.
+    /// No physical fence or DMA retirement proof is issued by this path.
+    /// The operation must be retry-safe, even after partial retention.
+    /// # Errors
+    /// Original callback join or private-resource rollback failed.
+    fn cancel_unbooted(&mut self) -> Result<(), Self::Error>;
 }
 
 /// Shared resource transition before any physical member is exposed.
@@ -579,6 +926,21 @@ pub trait StartupShared: SharedOps {
     /// # Errors
     /// The group cannot enter the exposed state.
     fn retain(&mut self) -> Result<(), Self::Error>;
+    /// Open firmware ingress for the entire original group immediately
+    /// before the first physical boot. A successful call is irreversible.
+    /// # Errors
+    /// Gate could not be opened; an error must leave ingress unopened.
+    fn activate_firmware(&mut self) -> Result<(), Self::Error>;
+    /// Permanently close the original preboot gate. A backend must reject
+    /// this path if firmware ingress ever opened.
+    /// # Errors
+    /// Firmware admission was opened or closure failed.
+    fn close_unbooted(&mut self) -> Result<(), Self::Error>;
+    /// Verify that all original preboot registrations have joined, without
+    /// issuing a physical fence. Private upper owners may then drop normally.
+    /// # Errors
+    /// Original registration or exposure remains.
+    fn cancel_unbooted(&mut self) -> Result<(), Self::Error>;
 }
 
 /// First failed startup barrier. A failed attempt can only recover.
@@ -591,6 +953,8 @@ pub enum StartupFailure<E> {
     Admission(AdmissionError),
     /// Shared resource retention failed.
     Shared(E),
+    /// The original firmware ingress gate could not be opened.
+    Activate(E),
     /// Exact member and stage that failed.
     Device {
         /// Original physical boot.
@@ -642,15 +1006,26 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> Ops for BoundOps<D, G> {
         }
         self.device(boot)?
             .shutdown(action)
-            .map_err(OwnedError::Backend)?;
-        // Join shared work only after the last device in the fixed physical
-        // order. If join fails, retry this exact (idempotent) device step.
-        if action == Shutdown::JoinCallbacks
-            && self.inventory.boots().iter().flatten().next_back() == Some(&boot)
-        {
-            self.shared.join().map_err(OwnedError::Backend)?;
+            .map_err(OwnedError::Backend)
+    }
+
+    fn join_producers(&mut self) -> Result<(), Self::Error> {
+        self.shared.join_producers().map_err(OwnedError::Backend)
+    }
+
+    fn join_group_callbacks(&mut self) -> Result<(), Self::Error> {
+        self.shared.join().map_err(OwnedError::Backend)
+    }
+
+    fn shutdown_group(
+        &mut self,
+        inventory: &Inventory,
+        action: GroupShutdown,
+    ) -> Result<(), Self::Error> {
+        if inventory != &self.inventory {
+            return Err(OwnedError::Inventory);
         }
-        Ok(())
+        D::shutdown_group(inventory, &mut self.devices, action).map_err(OwnedError::Backend)
     }
 
     fn drain(&mut self, boot: BootIdentity, proof: &Quiesced) -> Result<(), Self::Error> {
@@ -672,13 +1047,21 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> Ops for BoundOps<D, G> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Startup {
+    PrivateReady,
+    PrivateConsumed,
+    RetainedUnbooted,
+    Retained,
+}
+
 /// Recovery owner that retains the actual device and shared resources.
 ///
 /// The group cannot dispatch a barrier to a different backend on retry.
 /// All constructors preflight the inventory before transferring any owner.
 #[derive(Debug)]
 pub struct OwnedRecovery<D, G> {
-    startup_available: bool,
+    startup: Startup,
     recovery: Recovery,
     ops: BoundOps<D, G>,
 }
@@ -706,7 +1089,7 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
         let shared = shared.take().ok_or(OwnedError::Inventory)?;
         Ok(Self {
             recovery: Recovery::new(inventory),
-            startup_available: true,
+            startup: Startup::PrivateReady,
             ops: BoundOps {
                 devices,
                 shared,
@@ -723,35 +1106,85 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
         self.recovery.phase()
     }
 
+    /// No retention was attempted, or all preboot registrations have
+    /// been cancelled successfully. A failed retention or rollback must
+    /// keep the original recovery owner.
+    #[must_use = "discard only a provably private group"]
+    pub const fn is_private(&self) -> bool {
+        matches!(
+            self.startup,
+            Startup::PrivateReady | Startup::PrivateConsumed
+        )
+    }
+
+    /// Select a permanent cold-boot-only lifetime before any startup
+    /// attempt. Software closure and join remain real operations; the
+    /// recovery cursor can never enter powered DMA retirement or issue
+    /// a quiescence/restart proof for this group.
+    ///
+    /// # Errors
+    /// Startup was already attempted.
+    pub fn retain_until_power_loss(&mut self) -> Result<(), Error> {
+        if self.startup != Startup::PrivateReady {
+            return Err(Error::StartupConsumed);
+        }
+        self.recovery.retain_until_power_loss = true;
+        Ok(())
+    }
+
     /// Advance the original bound backend exactly one step.
     /// # Errors
     /// Retains all original owners and the failed barrier cursor.
     pub fn advance(&mut self) -> Result<Option<Progress>, Failure<OwnedError<D::Error>>> {
-        self.startup_available = false;
+        self.startup = Startup::Retained;
         self.recovery.advance(&mut self.ops)
     }
 
-    /// Consume the retired group and return its shared owner for restart.
-    ///
-    /// The physical device owners have completed resource release and may
-    /// now be dropped. The caller retains the shared owner to preserve
-    /// station and link incarnation numbering across firmware boots.
+    /// Issue the exact successor and borrow the original retired shared
+    /// owner. A caller can retain its peer generation authority without
+    /// moving the entire old recovery graph onto a kernel stack.
     ///
     /// # Errors
     /// Requires complete retirement and a representable successor epoch.
-    /// On failure the original group remains in the input slot.
-    pub fn restart(input: &mut Option<Self>) -> Result<(Restart, G), Error> {
-        let restart = input
-            .as_mut()
-            .ok_or(Error::NotRetired)?
-            .recovery
-            .restart()?;
-        let owner = input.take().ok_or(Error::NotRetired)?;
-        Ok((restart, owner.ops.shared))
+    /// On failure the original group remains unchanged.
+    pub fn restart(&mut self) -> Result<(Restart, &G), Error> {
+        let restart = self.recovery.restart()?;
+        Ok((restart, &self.ops.shared))
     }
 }
 
 impl<D: StartupDevice, G: StartupShared<Error = D::Error>> OwnedRecovery<D, G> {
+    /// Cancel a startup that never attempted to open firmware ingress.
+    /// The shared gate closes before joining any member; a failed step
+    /// retains the original group for retry. This is not a DMA fence and
+    /// does not advance the physical recovery cursor.
+    /// # Errors
+    /// Original preboot closure, join or rollback failed.
+    pub fn cancel_unbooted(&mut self) -> Result<bool, OwnedError<D::Error>> {
+        match self.startup {
+            Startup::PrivateReady | Startup::PrivateConsumed => {
+                self.startup = Startup::PrivateConsumed;
+                return Ok(true);
+            }
+            Startup::Retained => return Ok(false),
+            Startup::RetainedUnbooted if self.recovery.retain_until_power_loss => return Ok(false),
+            Startup::RetainedUnbooted => (),
+        }
+        self.ops
+            .shared
+            .close_unbooted()
+            .map_err(OwnedError::Backend)?;
+        for device in self.ops.devices.iter_mut().flatten() {
+            device.cancel_unbooted().map_err(OwnedError::Backend)?;
+        }
+        self.ops
+            .shared
+            .cancel_unbooted()
+            .map_err(OwnedError::Backend)?;
+        self.startup = Startup::PrivateConsumed;
+        Ok(true)
+    }
+
     /// Start the complete original group exactly once. Every stage covers
     /// every member before the next stage begins. The group already owns
     /// recovery, so even a failed partial startup retains the exact backend.
@@ -765,10 +1198,10 @@ impl<D: StartupDevice, G: StartupShared<Error = D::Error>> OwnedRecovery<D, G> {
     /// # Errors
     /// Consumed attempt, closed admission or the first failing startup action.
     pub fn start_once(&mut self, admission: &Admission) -> Result<(), StartupFailure<D::Error>> {
-        if !self.startup_available {
+        if self.startup != Startup::PrivateReady {
             return Err(StartupFailure::Consumed);
         }
-        self.startup_available = false;
+        self.startup = Startup::PrivateConsumed;
         for stage in [
             StartupStage::Preflight,
             StartupStage::Retain,
@@ -777,7 +1210,16 @@ impl<D: StartupDevice, G: StartupShared<Error = D::Error>> OwnedRecovery<D, G> {
         ] {
             if stage == StartupStage::Retain {
                 let _activity = admission.enter().map_err(StartupFailure::Admission)?;
+                self.startup = Startup::RetainedUnbooted;
                 self.ops.shared.retain().map_err(StartupFailure::Shared)?;
+            }
+            if stage == StartupStage::Boot {
+                let _activity = admission.enter().map_err(StartupFailure::Admission)?;
+                self.ops
+                    .shared
+                    .activate_firmware()
+                    .map_err(StartupFailure::Activate)?;
+                self.startup = Startup::Retained;
             }
             for device in self.ops.devices.iter_mut().flatten() {
                 let _activity = admission.enter().map_err(StartupFailure::Admission)?;

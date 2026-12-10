@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#[path = "support/quiescence_inventory.rs"]
+mod quiescence_inventory;
+
 use core::{fmt::Debug, num::NonZeroU64};
 use wireless_ath12k::{
     htt::{MloPeerMap, PeerMap},
@@ -7,7 +10,7 @@ use wireless_ath12k::{
         Generations, LinkSlot, LinkSpec, MLD_COUNT, Mode, Registry, Resolved, StationSlot,
         WireEvent,
     },
-    platform_lifecycle::{self as platform, Inventory, Recovery},
+    platform_lifecycle::Inventory,
     transport::{BootIdentity, Radio, VifTarget},
     wmi::{Message, Services},
     wmi_assoc::{Association, LinkFlags, MAX_BYTES, Mlo},
@@ -591,35 +594,6 @@ fn stale_and_unknown_publications_never_confirm_a_new_topology() -> Test {
     })
 }
 
-#[derive(Default)]
-struct FenceOps;
-impl platform::Ops for FenceOps {
-    type Error = ();
-    fn shutdown(&mut self, _: BootIdentity, _: platform::Shutdown) -> Result<(), Self::Error> {
-        Ok(())
-    }
-    fn drain(&mut self, _: BootIdentity, _: &platform::Quiesced) -> Result<(), Self::Error> {
-        Ok(())
-    }
-    fn drain_group(&mut self, _: &platform::DevicesDrained<'_>) -> Result<(), Self::Error> {
-        Ok(())
-    }
-    fn release(
-        &mut self,
-        _: BootIdentity,
-        _: &platform::GroupDrained<'_>,
-    ) -> Result<(), Self::Error> {
-        Ok(())
-    }
-}
-fn proof(inventory: &Inventory) -> Test<Recovery> {
-    let mut recovery = Recovery::new(inventory);
-    let mut ops = FenceOps;
-    while recovery.quiesced().is_none() {
-        checked(recovery.advance(&mut ops))?;
-    }
-    Ok(recovery)
-}
 #[test]
 fn only_original_group_fence_retires_outstanding_commands() -> Test {
     with_registry(|registry| {
@@ -629,12 +603,12 @@ fn only_original_group_fence_retires_outstanding_commands() -> Test {
         owner.close();
         assert_eq!(owner.prepare(B, BYTES, &mut [0; BYTES]), Err(Error::Busy));
         let wrong = checked(Inventory::new(&[Some(A.boot), None, Some(C.boot)]))?;
-        let unrelated = proof(&wrong)?;
+        let unrelated = quiescence_inventory::fenced_inventory(&wrong);
         assert_eq!(
             owner.fenced(unrelated.quiesced().ok_or("fence")?),
             Err(Error::Identity)
         );
-        let original = proof(&checked(Inventory::new(&BOOTS))?)?;
+        let original = quiescence_inventory::fenced_inventory(&checked(Inventory::new(&BOOTS))?);
         checked(owner.fenced(original.quiesced().ok_or("fence")?))?;
         assert_eq!(
             owner.finish(pending, Outcome::Submitted),
