@@ -8,12 +8,12 @@
 use core::num::{NonZeroU32, NonZeroU64};
 
 use crate::{
-    ce_hw, ce_profile,
+    board_data, ce_hw, ce_profile,
     firmware_memory::{self, FixedLayout, Span},
     htc,
     qmi::{self, Datagram, FirmwareResult, MemoryGrant, MemoryRequest, MessageId},
     qmi_boot::{self, PhyResponse, Ready, RegistrationResponse},
-    qmi_download::{self, BoardKind, File, Transfer},
+    qmi_download::{self, BoardKind, File, Receipt, Transfer},
     qmi_group::{self, Group, Observation},
     qmi_host::HostCapabilities,
     qmi_session::{self, Identity, Session, Ticket},
@@ -186,6 +186,10 @@ pub enum Error {
     InvalidGrants,
     /// File source does not match the current phase or target identity.
     WrongFile,
+    /// The original raw Wave 7 board or calibration failed structural validation.
+    BoardData(board_data::Error),
+    /// No qualified raw format parser exists for this board artifact.
+    UnsupportedBoardFormat,
     /// Image selection does not match the configured loading policy.
     WrongImage,
     /// Mapped BAR does not match the advertised extent or service identity.
@@ -331,8 +335,63 @@ struct TargetSelection {
     cmem: Option<qmi_target::DeviceMemory>,
 }
 
-/// The sole QMI command owner for one boot. File bytes are retained until
-/// the acknowledged transfer ends. No in-place boot reset or ID reuse.
+/// Result of the original calibration transaction. A successful transfer
+/// is not proof of firmware application or physical calibration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CalibrationState {
+    /// The board is acknowledged; calibration selection is not complete.
+    Pending,
+    /// The boot policy does not request calibration.
+    NotRequested,
+    /// Optional host calibration was absent.
+    Missing,
+    /// All original host calibration bytes were acknowledged.
+    HostAcknowledged(Receipt),
+    /// Firmware acknowledged the EEPROM request, not host bytes.
+    EepromAcknowledged(Receipt),
+    /// Firmware explicitly rejected the host artifact.
+    HostRejected(Receipt),
+    /// Firmware explicitly rejected the EEPROM request.
+    EepromRejected(Receipt),
+}
+
+impl CalibrationState {
+    const fn rejected_receipt(self) -> Option<Receipt> {
+        match self {
+            Self::HostRejected(receipt) | Self::EepromRejected(receipt) => Some(receipt),
+            _ => None,
+        }
+    }
+}
+
+/// Read-only original board and calibration inputs for one service.
+/// The artifact's stored calibration version is not a live firmware version.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BoardProvenance<'a, B> {
+    /// Original physical boot and WLFW service incarnation.
+    pub origin: Identity,
+    /// Target identity used for the actual file selection.
+    pub target: crate::firmware_files::BoardIdentity,
+    /// Exact immutable original board and any attempted host calibration.
+    pub profile: board_data::Profile<'a>,
+    /// Original retained loader allocation and selection information.
+    pub board_source: &'a B,
+    /// Exact terminal acknowledgment of the original board transfer.
+    pub board_receipt: Receipt,
+    /// Original retained host calibration allocation, when attempted.
+    pub calibration_source: Option<&'a B>,
+    /// Correlated calibration transaction state.
+    pub calibration: CalibrationState,
+    /// Last original boot-bound query disposition. None means that the
+    /// acknowledged WMI service inventory has not yet been observed.
+    pub firmware_query: Option<crate::wmi_calibration::Snapshot>,
+}
+
+/// The sole QMI command owner for one boot.
+///
+/// File bytes are retained until the acknowledged transfer ends.
+/// Original board and calibration bytes
+/// survive for this boot's lifetime. No in-place boot reset or ID reuse.
 #[derive(Debug)]
 pub struct Boot<B> {
     session: Session,
@@ -345,7 +404,10 @@ pub struct Boot<B> {
     memory_serial: u32,
     pending: Option<Pending>,
     transfer: Option<Transfer<B>>,
-    calibration_rejection: Option<FirmwareResult>,
+    board: Option<(B, Receipt)>,
+    calibration: Option<B>,
+    calibration_state: CalibrationState,
+    firmware_query: Option<crate::wmi_calibration::Snapshot>,
     hif: Option<ce_hw::Ready>,
     transport_started: bool,
 }
@@ -365,7 +427,13 @@ impl<B: AsRef<[u8]>> Boot<B> {
             memory_serial: 0,
             pending: None,
             transfer: None,
-            calibration_rejection: None,
+            board: None,
+            calibration: None,
+            calibration_state: match policy.calibration {
+                Calibration::None => CalibrationState::NotRequested,
+                Calibration::Optional | Calibration::Required => CalibrationState::Pending,
+            },
+            firmware_query: None,
             hif: None,
             transport_started: false,
         }
@@ -410,10 +478,88 @@ impl<B: AsRef<[u8]>> Boot<B> {
         self.phase
     }
 
-    /// Optional calibration command rejection retained for diagnostics.
-    #[must_use = "retain the optional calibration warning for diagnostics"]
-    pub const fn calibration_rejection(&self) -> Option<FirmwareResult> {
-        self.calibration_rejection
+    /// Explicit terminal result of a failed transfer still owned by this
+    /// boot. A malformed response or uncertain publication has no receipt.
+    #[must_use = "distinguish a correlated rejection from an unknown outcome"]
+    pub fn failed_file_receipt(&self) -> Option<Receipt> {
+        self.transfer
+            .as_ref()
+            .and_then(Transfer::receipt)
+            .or_else(|| {
+                if self.phase == Phase::Faulted && self.policy.calibration == Calibration::Required
+                {
+                    self.calibration_state.rejected_receipt()
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Explicit calibration command rejection retained for diagnostics.
+    #[must_use = "retain the calibration rejection for diagnostics"]
+    pub fn calibration_rejection(&self) -> Option<FirmwareResult> {
+        self.calibration_state
+            .rejected_receipt()
+            .map(Receipt::result)
+    }
+
+    /// Borrow the exact original acknowledged board and terminal calibration
+    /// attempt, together with the service identity. Never substitutes a
+    /// reopened firmware file or claims a raw stored value was applied.
+    ///
+    /// # Errors
+    /// An invalid original artifact or inconsistent pair is rejected.
+    pub fn board_provenance(&self) -> Result<Option<BoardProvenance<'_, B>>, Error> {
+        let Some((board_source, board_receipt)) = &self.board else {
+            return Ok(None);
+        };
+        let board = board_data::Image::parse(board_source.as_ref()).map_err(Error::BoardData)?;
+        let calibration = self
+            .calibration
+            .as_ref()
+            .map(|bytes| board_data::Image::parse(bytes.as_ref()))
+            .transpose()
+            .map_err(Error::BoardData)?;
+        let profile = board_data::Profile::new(self.policy.chip, board, calibration)
+            .map_err(Error::BoardData)?;
+        Ok(Some(BoardProvenance {
+            origin: self.identity(),
+            target: self.board_identity().ok_or(Error::MissingTarget)?,
+            profile,
+            board_source,
+            board_receipt: *board_receipt,
+            calibration_source: self.calibration.as_ref(),
+            calibration: self.calibration_state,
+            firmware_query: self.firmware_query,
+        }))
+    }
+
+    /// Retain the exact optional query disposition from this running boot.
+    ///
+    /// Reports and absence states are minted by the original transport.
+    /// Returns true only for the first observation or monotonic advance.
+    /// # Errors
+    /// Rejects a different firmware epoch, an inactive boot, stale state
+    /// or an attempt to replace the original publication/report.
+    pub fn observe_calibration_query(
+        &mut self,
+        snapshot: crate::wmi_calibration::Snapshot,
+    ) -> Result<bool, Error> {
+        self.require(Phase::Running)?;
+        if !self.transport_started
+            || self.running_identity().is_none()
+            || snapshot.boot() != self.identity().boot
+            || self
+                .firmware_query
+                .is_some_and(|previous| !snapshot.follows(previous))
+        {
+            return Err(Error::WrongRequest);
+        }
+        if self.firmware_query == Some(snapshot) {
+            return Ok(false);
+        }
+        self.firmware_query = Some(snapshot);
+        Ok(true)
     }
 
     /// The CMEM aperture comes from the current correlated target reply,
@@ -744,6 +890,36 @@ impl<B: AsRef<[u8]>> Boot<B> {
         if !self.file_matches(&file)? {
             return Err(Error::WrongFile);
         }
+        // A raw BDF is a complete image, not a byte prefix. Validate
+        // before any command or DMA/firmware download can be published.
+        match &file {
+            File::Board {
+                kind: BoardKind::Binary,
+                bytes,
+                ..
+            } => {
+                board_data::Image::parse(bytes.as_ref()).map_err(Error::BoardData)?;
+            }
+            File::Board {
+                kind: BoardKind::Elf,
+                ..
+            } => {
+                return Err(Error::UnsupportedBoardFormat);
+            }
+            File::Board {
+                kind: BoardKind::Calibration,
+                bytes,
+                ..
+            } => {
+                let (board, _) = self.board.as_ref().ok_or(Error::WrongFile)?;
+                let board = board_data::Image::parse(board.as_ref()).map_err(Error::BoardData)?;
+                let calibration =
+                    board_data::Image::parse(bytes.as_ref()).map_err(Error::BoardData)?;
+                board_data::Profile::new(self.policy.chip, board, Some(calibration))
+                    .map_err(Error::BoardData)?;
+            }
+            _ => (),
+        }
         self.transfer = Some(Transfer::new(self.session.identity(), file)?);
         Ok(())
     }
@@ -764,9 +940,13 @@ impl<B: AsRef<[u8]>> Boot<B> {
     /// Required calibration and any already-started transfer cannot be skipped.
     pub fn skip_calibration(&mut self) -> Result<(), Error> {
         self.require(Phase::Calibration)?;
-        if self.policy.calibration != Calibration::Optional || self.transfer.is_some() {
+        if self.policy.calibration != Calibration::Optional
+            || self.transfer.is_some()
+            || self.reads_eeprom()
+        {
             return Err(Error::WrongFile);
         }
+        self.calibration_state = CalibrationState::Missing;
         self.phase = Phase::M3;
         Ok(())
     }
@@ -968,7 +1148,32 @@ impl<B: AsRef<[u8]>> Boot<B> {
         let response = transfer.response(&mut self.session, origin, datagram);
         match response {
             Ok(()) if transfer.status() == qmi_download::Status::Complete => {
-                self.transfer = None;
+                let (file, receipt) = self
+                    .transfer
+                    .take()
+                    .and_then(Transfer::into_terminal)
+                    .ok_or(Error::WrongFile)?;
+                match file {
+                    File::Board {
+                        kind: BoardKind::Binary,
+                        bytes,
+                        ..
+                    } => {
+                        self.board = Some((bytes, receipt));
+                    }
+                    File::Board {
+                        kind: BoardKind::Calibration,
+                        bytes,
+                        ..
+                    } => {
+                        self.calibration = Some(bytes);
+                        self.calibration_state = CalibrationState::HostAcknowledged(receipt);
+                    }
+                    File::Eeprom { .. } => {
+                        self.calibration_state = CalibrationState::EepromAcknowledged(receipt);
+                    }
+                    _ => (),
+                }
                 self.phase = match self.phase {
                     Phase::Ini => Phase::AwaitMemory,
                     Phase::Regdb => Phase::Board,
@@ -980,13 +1185,30 @@ impl<B: AsRef<[u8]>> Boot<B> {
                 };
             }
             Ok(()) => (),
-            Err(qmi_download::Error::Rejected(result))
-                if self.phase == Phase::Calibration
-                    && self.policy.calibration == Calibration::Optional =>
-            {
-                self.calibration_rejection = Some(result);
-                self.transfer = None;
-                self.phase = Phase::M3;
+            Err(qmi_download::Error::Rejected(result)) if self.phase == Phase::Calibration => {
+                let (file, receipt) = self
+                    .transfer
+                    .take()
+                    .and_then(Transfer::into_terminal)
+                    .ok_or(Error::WrongFile)?;
+                self.calibration_state = match file {
+                    File::Board {
+                        kind: BoardKind::Calibration,
+                        bytes,
+                        ..
+                    } => {
+                        self.calibration = Some(bytes);
+                        CalibrationState::HostRejected(receipt)
+                    }
+                    File::Eeprom { .. } => CalibrationState::EepromRejected(receipt),
+                    _ => return Err(Error::WrongFile),
+                };
+                if self.policy.calibration == Calibration::Optional {
+                    self.phase = Phase::M3;
+                } else {
+                    self.phase = Phase::Faulted;
+                    return Err(Error::Download(qmi_download::Error::Rejected(result)));
+                }
             }
             Err(error) => {
                 if transfer.status() == qmi_download::Status::Faulted {

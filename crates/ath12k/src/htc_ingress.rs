@@ -116,6 +116,11 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Calibration-version response consumed by the original transport.
+    CalibrationVersion {
+        /// Transmit pipe to poll after consumption.
+        poll_tx_pipe: u8,
+    },
     /// Radar observed by the original firmware physical radio.
     Radar {
         /// Original boot/PDEV observation, retained without a packet borrow.
@@ -206,7 +211,7 @@ impl Event {
             } => Self::Service {
                 endpoint,
                 service,
-                payload: Extent::new(8, payload.len()),
+                payload: Self::htc_payload_extent(payload),
                 poll_tx_pipe,
             },
             Inbound::Regulatory {
@@ -215,9 +220,12 @@ impl Event {
                 poll_tx_pipe,
             } => Self::Regulatory {
                 notice,
-                payload: Extent::new(8, payload.len()),
+                payload: Self::htc_payload_extent(payload),
                 poll_tx_pipe,
             },
+            Inbound::CalibrationVersion { poll_tx_pipe } => {
+                Self::CalibrationVersion { poll_tx_pipe }
+            }
             Inbound::Radar {
                 observation,
                 poll_tx_pipe,
@@ -263,7 +271,7 @@ impl Event {
                 poll_tx_pipe,
             } => Self::Twt {
                 radio,
-                payload: Extent::new(8, payload.len()),
+                payload: Self::htc_payload_extent(payload),
                 observation,
                 poll_tx_pipe,
             },
@@ -291,6 +299,13 @@ impl Event {
             Inbound::RawHtt(payload) => Self::RawHtt(Extent::new(0, payload.len())),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
+        }
+    }
+
+    const fn htc_payload_extent(payload: &[u8]) -> Extent {
+        Extent {
+            start: 8,
+            len: payload.len(),
         }
     }
 

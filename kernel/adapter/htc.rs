@@ -860,6 +860,47 @@ impl<P: Protocol> Controller<P> {
         })
     }
 
+    /// Optional one-shot calibration query on the original WMI transport.
+    pub(super) fn prepare_calibration_version(
+        &self,
+    ) -> core::result::Result<Option<Pending>, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            let Some(frame) = transport.prepare_calibration_version()? else {
+                return Ok(None);
+            };
+            (pipe, frame)
+        };
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::Startup(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
+        .map(Some)
+    }
+
+    /// Read the original optional calibration-version observation.
+    pub(crate) fn calibration_version(
+        &self,
+    ) -> core::result::Result<Option<wireless_ath12k::wmi_calibration::Snapshot>, htc_ingress::Error>
+    {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.calibration_version())
+    }
+
     /// Read the published monitor mode, without claiming firmware ACK.
     pub(crate) fn monitor_mode(
         &self,
@@ -1846,6 +1887,11 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     Event::Peer { poll_tx_pipe, .. } => poll_tx_pipe,
                     _ => None,
                 };
+                if let Event::CalibrationVersion { poll_tx_pipe } = event {
+                    drop(received.owner);
+                    self.kick();
+                    return Some(poll_tx_pipe);
+                }
                 if let Some(retired) = management {
                     drop(received.owner);
                     self.deliver_management(retired);

@@ -14,7 +14,7 @@ use kernel::{
     workqueue::{self, DelayedWork, WorkItem},
 };
 use wireless_ath12k::{
-    firmware_boot::{HostSettings, M3Loader, MemoryMode, Phase},
+    firmware_boot::{Boot, HostSettings, M3Loader, MemoryMode, Phase},
     qmi::{Datagram, Kind, MessageId},
     qmi_download::MAX_DATAGRAM_BYTES,
     qmi_session::{Identity, Ticket},
@@ -82,8 +82,15 @@ pub(crate) trait Control: Send + 'static {
     /// Progress upper-layer operations only after all native WMI/HTT,
     /// packet, LMAC and NAPI startup steps have completed across the group.
     /// Runs under the group publication gate: do not reenter it or join
-    /// callbacks. Return true only if another pass can progress.
-    fn runtime(&mut self, hif: &hif_start::Owner<Self::Protocol>) -> Result<bool>;
+    /// callbacks. The original boot is borrowed read-only so consumers
+    /// can inspect retained board/calibration provenance without reopening
+    /// files or retaining a pointer beyond this serialized pass.
+    /// Return true only if another pass can progress.
+    fn runtime(
+        &mut self,
+        hif: &hif_start::Owner<Self::Protocol>,
+        boot: &Boot<File>,
+    ) -> Result<bool>;
     /// Explicit RX decapsulation policy; independent of factory-test metadata.
     fn decap(&self) -> wireless_ath12k::wmi_init::Decap;
     fn logging(&self) -> bool;
@@ -222,6 +229,28 @@ impl<C: Control> Engine<C> {
         Ok(())
     }
 
+    // One bounded provenance observation before the original M3 request.
+    // Avoid formatting complete firmware allocations or growing the main
+    // startup state-machine frame with the diagnostic.
+    #[inline(never)]
+    fn log_file_receipts(boot: &Boot<File>) -> Outcome<()> {
+        let provenance = boot.board_provenance()?.ok_or(EINVAL)?;
+        kernel::pr_info!(
+            "Wave7 board download: receipt={:?} source={:?} image={:?}\n",
+            provenance.board_receipt,
+            provenance.board_source.source(),
+            provenance.profile.board(),
+        );
+        kernel::pr_info!(
+            "Wave7 calibration download: boot={:?} state={:?} source={:?} image={:?}\n",
+            provenance.origin,
+            provenance.calibration,
+            provenance.calibration_source.map(|source| source.source()),
+            provenance.profile.calibration(),
+        );
+        Ok(())
+    }
+
     fn advance(&mut self, socket: &mut Socket<Worker<C>>, now: u64) -> Outcome<bool> {
         let Some(lane) = &mut self.lane else {
             return Ok(false);
@@ -277,6 +306,7 @@ impl<C: Control> Engine<C> {
                 return Ok(true);
             }
             Phase::M3 if boot.policy().m3 == M3Loader::Remoteproc => {
+                Self::log_file_receipts(boot)?;
                 boot.prepare_image(Image::RemoteprocM3, &mut self.output)?
             }
             Phase::Ready => boot.prepare_logging(self.control.logging(), &mut self.output)?,
@@ -317,7 +347,9 @@ impl<C: Control> Engine<C> {
                     hif_start::Progress::Advanced => Ok(true),
                     hif_start::Progress::Runtime => self
                         .group
-                        .startup(boot.identity().boot, |_, _| self.control.runtime(&self.hif))?
+                        .startup(boot.identity().boot, |_, _| {
+                            self.control.runtime(&self.hif, boot)
+                        })?
                         .map_err(Failure::Kernel),
                 };
             }
@@ -456,10 +488,23 @@ impl<C: Control> Worker<C> {
         }
     }
 
+    #[inline(never)]
+    fn log_failed_file(state: &State<C>) {
+        if let Some(receipt) = state
+            .engine
+            .lane
+            .as_ref()
+            .and_then(|lane| lane.boot().failed_file_receipt())
+        {
+            kernel::pr_info!("Wave7 failed firmware download: receipt={:?}\n", receipt);
+        }
+    }
+
     fn fail(&self, state: &mut State<C>, reason: Failure) {
         *self.closed.lock() = true;
         let origin = state.engine.origin();
         let first = state.engine.group.fail(self.boot);
+        Self::log_failed_file(state);
         state.close();
         if first {
             state.engine.control.failed(self.boot, origin, reason);

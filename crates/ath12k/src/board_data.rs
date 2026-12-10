@@ -25,7 +25,7 @@ pub enum Error {
     Truncated,
     /// The band section mask is empty or contains unqualified bits.
     BandMask,
-    /// Actual, declared and mask-derived extents disagree.
+    /// Actual and mask-derived extents disagree.
     Length,
     /// The XOR of all little-endian halfwords is not 0xffff.
     Checksum,
@@ -120,6 +120,7 @@ impl fmt::Debug for Image<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Image")
+            .field("header_length", &self.header_length())
             .field("length", &self.bytes.len())
             .field("band_mask", &self.mask)
             .field("metadata", &self.metadata)
@@ -142,7 +143,11 @@ impl<'a> Image<'a> {
             .enumerate()
             .filter(|(index, _)| mask & (1 << index) != 0)
             .fold(COMMON_BYTES, |length, (_, size)| length + size);
-        if bytes.len() != length || usize::try_from(word(bytes, 8)) != Ok(length) {
+        // The firmware computes the packed extent from the mask, both
+        // for its checksum and its section pointers. The original 6 GHz
+        // Wave 7 donor pair carries the preceding 5 GHz header length.
+        // Preserve that word as evidence, never use it to clip the file.
+        if bytes.len() != length {
             return Err(Error::Length);
         }
         let checksum = bytes
@@ -172,6 +177,13 @@ impl<'a> Image<'a> {
     #[must_use = "preserve exact content identity"]
     pub const fn bytes(self) -> &'a [u8] {
         self.bytes
+    }
+
+    /// Raw header word at offset 8. This can describe a preceding
+    /// template layout; it does not bound the firmware's packed image.
+    #[must_use = "retain the original header word separately from the checked extent"]
+    pub const fn header_length(self) -> u32 {
+        word(self.bytes, 8)
     }
 
     /// Raw section-presence mask, not a radio capability bitmap.
