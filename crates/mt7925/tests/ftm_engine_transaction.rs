@@ -784,6 +784,27 @@ fn report_transaction_binds_correction_to_original_input_and_completed_owner() -
     assert_eq!(device.retired, [owner]);
     device.idle();
 
+    // Reject a mixed independent flag observation before the engine can
+    // consume the retained coefficient certificate or touch the device.
+    let mut mixed = input;
+    mixed.ancillary[2] ^= 0x0300_0000;
+    let history =
+        ReportTransaction::new(owner, mixed, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .err()
+            .ok_or("mixed PHY capture must not start a report")?;
+    assert_eq!(history.residual(), Some(0));
+    let foreign = EngineOwner {
+        epoch: Epoch {
+            generation: NonZeroU64::new(2).ok_or("new generation")?,
+            ..EPOCH
+        },
+        ..owner
+    };
+    let history = ReportTransaction::new(foreign, mixed, history, 20_000)
+        .err()
+        .ok_or("mixed input and foreign residual must not start a report")?;
+    assert_eq!(history.residual(), None);
+
     let mut wrong = input;
     wrong.phy.words[3] |= 1 << 22;
     assert!(
@@ -834,6 +855,12 @@ fn report_retirement_gates_history_and_coefficient_residency() -> Result<(), Str
             tx.advance(&mut device, NonZeroU32::MIN),
             Err(EngineFailure::Rejected(EngineFault::Terminated))
         ));
+        // A mistaken cancellation after final cleanup must not destroy
+        // the only receipt that can acknowledge the original latch.
+        let writes = device.writes;
+        assert_eq!(tx.cancel(&mut device), Err(EngineFault::Terminated));
+        assert_eq!(device.writes, writes);
+        assert_eq!(device.retired, []);
         let result = tx.retire(&mut device);
         assert!(matches!(
             tx.retire(&mut device),
