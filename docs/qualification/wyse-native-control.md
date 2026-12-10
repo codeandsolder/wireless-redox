@@ -895,6 +895,16 @@ transaction, join the physical Prepare ACK, and commit inventory before
 first management TX. Revocation and exact hardware drain precede release.
 The positive installation-power record remains an independent input.
 
-Focused regression: shared regulatory 53 passed, MT7925 boot/admission
+Focused regression: shared regulatory 54 passed, MT7925 boot/admission
 40 passed with one existing external-firmware fixture ignore; strict
 all-target/all-feature Clippy passed for both affected crates.
+
+The exact Wyse ABI diagnostic probe built and linked at source
+1d333c19afc95f759d97538eef725a912f65708f; module SHA256 52b86f1373c6b7cae8950811fd9fcf1857ee918b7efc6e38ef0a6de3d1c07fdf.
+The original ABI hashes match before/after. The recovered scan compile
+anchors now carry the actual RX ring identity and retirement layout.
+Adapter 1590 functions, maximum frame 2008 bytes; MT7925 376 functions,
+maximum 968 bytes. Diagnostic cfg80211 object does not emit stack-size
+metadata (production Kbuild already does); no claim of an all-object
+stack audit for this diagnostic. Existing modpost metadata warning only.
+Evidence: mt7925-control-360-20261208/client-rf-20261210-d947b7cb.
