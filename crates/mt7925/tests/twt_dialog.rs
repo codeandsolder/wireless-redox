@@ -3682,6 +3682,12 @@ mod owner_integration {
         f.publish(&delete)?;
         let previous = checked(f.owner.published_table(pause))?;
         let sample = diagnostic_observation::vacant_publication(&previous)?;
+        let mut scratch = twt_dialog::diagnostic::scheduler::Scratch::new();
+        let scheduler_sample = diagnostic_observation::vacant_scheduler(&previous, &mut scratch)?;
+        assert_eq!(
+            checked(f.owner.compare_scheduler(pause, &scheduler_sample))?,
+            twt_dialog::diagnostic::TableComparison::Vacant
+        );
         assert_eq!(
             checked(f.owner.compare_table(pause, &sample))?,
             twt_dialog::diagnostic::TableComparison::Vacant
@@ -3720,6 +3726,15 @@ mod owner_integration {
         assert_eq!(previous.binding(), current.binding());
         assert_eq!(previous.record(), current.record());
         assert_eq!(f.owner.compare_table(next, &sample), Err(Error::Stale));
+        assert_eq!(
+            f.owner.compare_scheduler(next, &scheduler_sample),
+            Err(Error::Stale)
+        );
+        let scheduler_sample = diagnostic_observation::vacant_scheduler(&current, &mut scratch)?;
+        assert_eq!(
+            checked(f.owner.compare_scheduler(next, &scheduler_sample))?,
+            twt_dialog::diagnostic::TableComparison::Vacant
+        );
         let delayed = diagnostic_observation::vacant_publication(&previous)?;
         assert_eq!(f.owner.compare_table(next, &delayed), Err(Error::Stale));
         let fresh = diagnostic_observation::vacant_publication(&current)?;
@@ -3861,6 +3876,44 @@ mod diagnostic_observation {
             return Err("missing publication observation".into());
         };
         assert_eq!(reads, 40);
+        assert_eq!(sample.publication(), publication);
+        Ok(sample)
+    }
+
+    pub fn vacant_scheduler<'a>(
+        publication: &twt_dialog::diagnostic::Publication,
+        scratch: &'a mut twt_dialog::diagnostic::scheduler::Scratch,
+    ) -> TestResult<twt_dialog::diagnostic::scheduler::PublishedSample<'a>> {
+        let layout = Layout::qualify(EPOCH, Digests::WYSE).ok_or("layout")?;
+        let index = publication.record().bytes()[8];
+        let base = 0x0226_4300 + u32::from(index) * 80;
+        let Observation::Sample(sample) =
+            layout.observe_published_scheduler(publication, scratch, |address| {
+                if (base..base + 80).contains(&address) && address.is_multiple_of(4) {
+                    Ok(if address == base + 0x28 {
+                        u32::from(index) << 24
+                    } else {
+                        0
+                    })
+                } else if matches!(
+                    address,
+                    0x0226_4630
+                        | 0x0226_4634
+                        | 0x0226_4688
+                        | 0x0226_4694
+                        | 0x0226_4698
+                        | 0x0226_469c
+                        | 0x0226_4c20
+                        | 0x0226_4e28
+                ) {
+                    Ok(0)
+                } else {
+                    word(address)
+                }
+            })?
+        else {
+            return Err("missing publication scheduler sample".into());
+        };
         assert_eq!(sample.publication(), publication);
         Ok(sample)
     }
@@ -4075,6 +4128,18 @@ mod diagnostic_observation {
             TimerPresence::Present(expected)
         );
         assert_eq!(foreign.snapshots()[0].linked_timer(), None);
+        let Observation::Sample(wrong_role) =
+            layout.observe_scheduler(binding, 7, &mut scratch, |address| {
+                if address == context_base + 0x14 {
+                    Ok(0x0101_1101)
+                } else {
+                    read(address)
+                }
+            })?
+        else {
+            return Err("missing role mismatch sample".into());
+        };
+        assert_eq!(wrong_role.snapshots()[0].linked_timer(), None);
         let Observation::Sample(duplicate) =
             layout.observe_scheduler(binding, 7, &mut scratch, |address| match address {
                 0x0226_4a28 => Ok(timer),

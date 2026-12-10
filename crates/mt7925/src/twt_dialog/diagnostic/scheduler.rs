@@ -51,6 +51,7 @@ impl Context {
             && self.identity_word[3] == self.index
             && self.allocation[0] == 1
             && self.selectors[2] != 0
+            && self.selectors[0] == config.role
             && self.selectors[1] == config.own_mac
             && self.selectors[3] == config.bss
             && self.peer_word.to_le_bytes()[..2] == config.peer.to_le_bytes()

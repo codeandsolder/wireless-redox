@@ -851,7 +851,7 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
     /// Reconcile all retained agreements after the original physical boot
     /// and its associated peer/management producers have retired.
     ///
-    /// The kernel caller must hold the original DeviceRetirement receipt
+    /// The kernel caller must hold the original `DeviceRetirement` receipt
     /// and have joined the original association owners. A numerical epoch,
     /// firmware reset ACK, empty scheduler row or empty heap is not proof.
     /// This closes admission, then retires only original transport-joined
