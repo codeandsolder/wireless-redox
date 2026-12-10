@@ -19,9 +19,10 @@ use wireless_mt7925::{
     control::{Bandwidth, ChannelContext},
     interface::ScanBinding,
     offchannel::{self, Progress, ScanTarget, Termination, Ticket},
+    pci::RingKind,
     regulatory::{self, Permit, Phy, Usage},
     regulatory_gate::{Gate, Ticket as Revision},
-    scan::{self, Ies, Plan},
+    scan::{self, Ies, Plan, retirement::Layout},
 };
 
 use super::{
@@ -317,6 +318,11 @@ impl Session {
         Ok(operation(plan))
     }
 
+    /// Only initiating scans can own autonomous probe transmissions.
+    pub(super) fn transmits(&self) -> bool {
+        self.permit.usage() == Usage::Initiate
+    }
+
     pub(super) const fn host(&self) -> HostTicket {
         self.host
     }
@@ -386,6 +392,7 @@ impl Session {
         &mut self,
         live: &mut Live<'_, P>,
         routes: &Routes,
+        layout: Layout,
         antennas: u8,
         publish: impl FnOnce(
             Target,
@@ -428,6 +435,7 @@ impl Session {
                     self.revision,
                     ticket,
                     batch.channels,
+                    layout,
                     antennas,
                 )
             },
@@ -524,6 +532,7 @@ pub(crate) struct Observation {
     revision: Revision,
     native: offchannel::Ticket,
     channels: KVVec<Channel>,
+    layout: Layout,
     antennas: u8,
 }
 
@@ -534,6 +543,7 @@ impl Observation {
         revision: Revision,
         native: Ticket,
         permits: &[Permit],
+        layout: Layout,
         antennas: u8,
     ) -> Result<Arc<Self>> {
         if antennas == 0 || antennas & !0xf != 0 || permits.is_empty() {
@@ -550,6 +560,7 @@ impl Observation {
                 revision,
                 native,
                 channels,
+                layout,
                 antennas,
             },
             GFP_KERNEL,
@@ -560,11 +571,13 @@ impl Observation {
     fn capture(
         &self,
         epoch: wireless_mt7925::session::Epoch,
+        kind: RingKind,
         frame: &wireless_mt7925::rx_normalize::Frame<'_, '_, super::streaming::CpuPacket>,
         max_bytes: usize,
     ) -> Result<Bss> {
         let metadata = frame.metadata();
-        if !self.gate.current(self.revision)
+        if !self.layout.report_source(kind, metadata.raw[0])
+            || !self.gate.current(self.revision)
             || self.native.epoch() != epoch
             || !self.channels.contains(&metadata.channel)
             || metadata.fcs_error()
@@ -722,7 +735,10 @@ impl Routes {
         let retired = {
             let mut state = self.state.lock();
             if state.route.is_none()
-                && state.wake.as_ref().is_some_and(|old| Arc::ptr_eq(old, wake))
+                && state
+                    .wake
+                    .as_ref()
+                    .is_some_and(|old| Arc::ptr_eq(old, wake))
             {
                 state.wake.take()
             } else {
@@ -762,13 +778,14 @@ impl Routes {
     pub(crate) fn receive(
         &self,
         epoch: wireless_mt7925::session::Epoch,
+        kind: RingKind,
         frame: &wireless_mt7925::rx_normalize::Frame<'_, '_, super::streaming::CpuPacket>,
     ) {
         let route = self.state.lock().route.clone();
         let Some(route) = route else {
             return;
         };
-        let captured = route.capture(epoch, frame, self.limits.bytes.get());
+        let captured = route.capture(epoch, kind, frame, self.limits.bytes.get());
         let wake = {
             let mut state = self.state.lock();
             if state.closed

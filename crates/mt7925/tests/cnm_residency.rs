@@ -21,6 +21,7 @@ const PRESENT: [u8; 12] = [0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0];
 
 const fn event(payload: &[u8]) -> Event<'_> {
     Event {
+        ring: wireless_mt7925::pci::RingKind::RxMcu,
         id: 0x29,
         extended_id: 0,
         sequence: 0,

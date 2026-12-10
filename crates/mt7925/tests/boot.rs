@@ -284,6 +284,7 @@ impl Link for MockLink {
         scratch[40] = status;
         Ok(Some(Received {
             epoch: self.epoch,
+            ring: wireless_mt7925::pci::RingKind::RxMcu,
             len: if matches!(id, 7 | 0x10) { 41 } else { 44 },
         }))
     }
@@ -399,9 +400,9 @@ fn complete_boot_and_runtime_ownership() -> Result<(), String> {
         .copied()
         .filter(|(addr, _)| matches!(*addr, 0x3_43b0 | 0x3_43b8 | 0x3_43bc))
         .collect();
-    let expected: Vec<_> = [0, 1, 2, 3, 75, 79, 74, 78, 73, 77, 72, 76]
+    let expected: Vec<_> = [0, 1, 2, 3, 75, 79, 74, 78, 73, 77, 72, 76, 512]
         .into_iter()
-        .zip(14..26)
+        .zip(14..27)
         .flat_map(|(rate, index)| {
             [
                 (0x3_43b8, rate),
@@ -617,7 +618,11 @@ impl Link for ConfigLink {
         scratch[36] = exchange.event;
         scratch[37] = seq;
         scratch[44..len].copy_from_slice(&exchange.response);
-        Ok(Some(Received { epoch: EPOCH, len }))
+        Ok(Some(Received {
+            epoch: EPOCH,
+            ring: wireless_mt7925::pci::RingKind::RxMcu,
+            len,
+        }))
     }
 
     fn event(&mut self, _: Event<'_>) -> Result<(), u8> {

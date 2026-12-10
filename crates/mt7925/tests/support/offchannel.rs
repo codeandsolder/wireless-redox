@@ -101,6 +101,7 @@ impl Fixture {
 
 const fn event(id: u8, payload: &[u8]) -> Event<'_> {
     Event {
+        ring: wireless_mt7925::pci::RingKind::RxMcu,
         id,
         extended_id: 0,
         sequence: 0,
@@ -240,7 +241,13 @@ fn scan_early_completion_and_fence() -> Result<(), String> {
         owner.progress(&f.radio, 0),
         Progress::Starting(prepared.ticket)
     );
-    let done = [0, 0, 0, 0, 0, 0, 4, 0, 2, 0, 8, 0, 0, b'P', b'L', 0];
+    assert_eq!(
+        owner.scan_retirement_sequence(prepared.ticket),
+        Err(offchannel::Error::State)
+    );
+    let done = [
+        0x81, 0, 0, 0, 0, 0, 12, 0, 1, 7, 4, 0, 2, 0, 0, 0, 2, 0, 8, 0, 0, b'P', b'L', 0,
+    ];
     let notice = check(owner.event(EPOCH, event(scan::EVENT, &done), 1))?;
     assert_eq!(notice.country, Some(*b"PL\0"));
     assert_eq!(notice.immediate, Some(prepared.ticket));
@@ -259,6 +266,10 @@ fn scan_early_completion_and_fence() -> Result<(), String> {
         owner.progress(&f.radio, 2),
         Progress::Draining(prepared.ticket)
     );
+    assert_eq!(
+        check(owner.scan_retirement_sequence(prepared.ticket))?,
+        0x81
+    );
     assert!(owner.references(f.stations[0]));
     assert_eq!(
         owner.prepare_scan(
@@ -276,6 +287,10 @@ fn scan_early_completion_and_fence() -> Result<(), String> {
         Termination::ScanComplete
     );
     assert_eq!(owner.progress(&f.radio, 2), Progress::Idle);
+    assert_eq!(
+        owner.scan_retirement_sequence(prepared.ticket),
+        Err(offchannel::Error::Stale)
+    );
     let next = check(owner.prepare_scan(
         &f.registry,
         &f.radio,
@@ -291,6 +306,145 @@ fn scan_early_completion_and_fence() -> Result<(), String> {
     );
     check(owner.start_result(next.ticket, Outcome::Unpublished))?;
     assert_eq!(owner.progress(&f.radio, 2), Progress::Idle);
+    Ok(())
+}
+
+// Actual Wyse capture 2026-12-08, firmware 20260813113118:
+// first completed 2412 MHz scan, 84-byte MCU RX record, payload at 44.
+const CAPTURE_FIRST: [u8; 40] = [
+    0x97, 0, 0, 0, 0, 0, 12, 0, 1, 7, 4, 0, 2, 0, 0, 0, 1, 0, 8, 0, 1, 1, 1, 1, 2, 0, 16, 0, 1,
+    b'P', b'L', 0, 1, 2, 5, 0, 0xcc, 0x0e, 0x2d, 0,
+];
+const CAPTURE_SECOND: [u8; 40] = [
+    0x98, 0, 0, 0, 0, 0, 12, 0, 1, 7, 4, 0, 2, 0, 0, 0, 1, 0, 8, 0, 1, 1, 6, 1, 2, 0, 16, 0, 1,
+    b'P', b'L', 0, 6, 2, 3, 0, 0x5d, 0x0f, 0x2d, 0,
+];
+
+#[test]
+fn captured_scan_done_decodes_basic_record() -> Result<(), String> {
+    let decoded = check(scan::completion(&CAPTURE_FIRST))?;
+    assert_eq!(
+        decoded.immediate,
+        Some(scan::Immediate {
+            sequence: 0x97,
+            completed_channels: 1,
+            state: 7,
+            version: 4,
+            pno_enabled: false,
+            beacon_count: 2,
+        })
+    );
+    assert_eq!(decoded.country, Some(*b"PL\0"));
+    assert_eq!(
+        scan::completion(&[0x97, 0, 0, 0, 0, 0, 4, 0]),
+        Err(scan::Error::Geometry)
+    );
+    Ok(())
+}
+
+#[test]
+fn captured_scan_done_identifies_only_its_original_wire_request() -> Result<(), String> {
+    let f = Fixture::new()?;
+    let channels = [f.permit(Band::Ghz5, 52, 52, Bandwidth::Mhz20, Usage::Listen)?];
+    let request = scan_request(&channels, &[]);
+    let mut owner = Owner::new(EPOCH);
+    let mut output = [0; 1024];
+    // The test uses the real capture's sequence values, not a regenerated
+    // implementation-defined event. Definitely unpublished prior attempts
+    // consume serials but cannot produce completion notifications.
+    for _ in 0..22 {
+        let start = check(owner.prepare_scan(
+            &f.registry,
+            &f.radio,
+            f.target(100),
+            &request,
+            0,
+            &mut output,
+        ))?;
+        check(owner.start_result(start.ticket, Outcome::Unpublished))?;
+    }
+    let first = check(owner.prepare_scan(
+        &f.registry,
+        &f.radio,
+        f.target(100),
+        &request,
+        0,
+        &mut output,
+    ))?;
+    assert_eq!(output[0], 0x97);
+    // A future/other request event is not early terminal evidence.
+    assert_eq!(
+        check(owner.event(EPOCH, event(scan::EVENT, &CAPTURE_SECOND), 1))?.immediate,
+        None
+    );
+    check(owner.start_result(first.ticket, Outcome::Accepted))?;
+    assert_eq!(
+        owner.progress(&f.radio, 2),
+        Progress::Scanning(first.ticket)
+    );
+    let mut wrong_radio = CAPTURE_FIRST;
+    wrong_radio[0] = 0x17;
+    assert_eq!(
+        check(owner.event(EPOCH, event(scan::EVENT, &wrong_radio), 2))?.immediate,
+        None
+    );
+    assert_eq!(
+        owner.progress(&f.radio, 2),
+        Progress::Scanning(first.ticket)
+    );
+    assert_eq!(
+        owner.event(
+            EPOCH,
+            Event {
+                ring: wireless_mt7925::pci::RingKind::RxData,
+                ..event(scan::EVENT, &CAPTURE_FIRST)
+            },
+            3
+        ),
+        Err(offchannel::Error::Target)
+    );
+    assert_eq!(
+        owner.progress(&f.radio, 3),
+        Progress::Scanning(first.ticket)
+    );
+    assert_eq!(
+        check(owner.event(EPOCH, event(scan::EVENT, &CAPTURE_FIRST), 3))?.immediate,
+        Some(first.ticket)
+    );
+    assert_eq!(
+        owner.progress(&f.radio, 3),
+        Progress::Draining(first.ticket)
+    );
+    assert_eq!(
+        check(owner.release_after_fence(first.ticket))?,
+        Termination::ScanComplete
+    );
+    let second = check(owner.prepare_scan(
+        &f.registry,
+        &f.radio,
+        f.target(100),
+        &request,
+        4,
+        &mut output,
+    ))?;
+    assert_eq!(output[0], 0x98);
+    check(owner.start_result(second.ticket, Outcome::Accepted))?;
+    assert_eq!(
+        check(owner.event(EPOCH, event(scan::EVENT, &CAPTURE_FIRST), 5))?.immediate,
+        None
+    );
+    assert_eq!(
+        owner.progress(&f.radio, 5),
+        Progress::Scanning(second.ticket)
+    );
+    assert_eq!(
+        check(owner.event(EPOCH, event(scan::EVENT, &CAPTURE_SECOND), 6))?.immediate,
+        Some(second.ticket)
+    );
+    assert_eq!(
+        check(owner.release_after_fence(second.ticket))?,
+        Termination::ScanComplete
+    );
     Ok(())
 }
 

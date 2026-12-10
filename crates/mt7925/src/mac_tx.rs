@@ -68,6 +68,36 @@ pub struct Link {
     pub beacon_rate: Option<u8>,
 }
 
+impl Link {
+    /// Derive the native management descriptor from the acknowledged BSS
+    /// selectors and original AP basic-rate bitmap. No arbitrary table
+    /// index or MAC/radio selector is accepted from the effect executor.
+    ///
+    /// # Errors
+    /// The original rate bitmap or acknowledged selectors are invalid.
+    pub fn management(
+        bss: &crate::control::TxBss,
+        peer: crate::control::PeerPhy,
+    ) -> Result<Self, Error> {
+        let channel = bss.channel.ok_or(Error::Policy)?;
+        if channel.control.band != peer.band {
+            return Err(Error::Policy);
+        }
+        let membership = bss.membership.ok_or(Error::Policy)?;
+        let basic_rate =
+            crate::legacy::management_slot(peer.band, peer.basic_rates).ok_or(Error::Policy)?;
+        Ok(Self {
+            own_mac: bss.selectors.own_mac,
+            wmm: bss.selectors.wmm,
+            band: bss.selectors.radio,
+            mld: matches!(membership.mode, crate::control::BssMode::Multi { .. }),
+            basic_rate,
+            multicast_rate: None,
+            beacon_rate: None,
+        })
+    }
+}
+
 /// Explicit transmit policy flags. No implicit rate or ACK policy inferred
 /// from the DMA token lifecycle.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

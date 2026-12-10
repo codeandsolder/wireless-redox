@@ -576,9 +576,10 @@ impl ReceiveQueue {
             Some((current, _)) if current != ticket => Err(EINVAL),
             Some(_) => Ok(()),
             None => {
+                let completed = self.ring.completed_rx_prefix().map_err(|_| EIO)?;
                 self.scan_drain = Some((
                     ticket,
-                    rx::DrainPrefix::new(self.ring.published(), self.assembly.at_frame_boundary()),
+                    rx::DrainPrefix::new(completed, self.assembly.at_frame_boundary()),
                 ));
                 Ok(())
             }
@@ -645,9 +646,6 @@ impl ReceiveQueue {
         for _ in 0..budget {
             let Some(received) = self.ring.poll_rx().map_err(ReceiveError::Ring)? else {
                 report.idle = true;
-                if let Some((_, prefix)) = &mut self.scan_drain {
-                    prefix.idle(self.assembly.at_frame_boundary());
-                }
                 break;
             };
             report.descriptors += 1;

@@ -134,7 +134,11 @@ impl<E: Events> Commands<E> {
                 return Ok(false);
             };
             let bytes = r.scratch.as_slice().get(..frame.len).ok_or(EOVERFLOW)?;
-            match r.session.receive(frame.epoch, bytes).map_err(|_| EIO)? {
+            match r
+                .session
+                .receive(frame.epoch, frame.ring, bytes)
+                .map_err(|_| EIO)?
+            {
                 Ingress::Event(event) => r.events.event(event)?,
                 Ingress::Unmatched => {}
                 Ingress::Completed { .. } => return Err(EIO),
@@ -467,19 +471,19 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
         })
     }
 
-    /// Capture and retire the original ordered RX and mailbox prefixes
-    /// after the firmware-side publication barrier. Normal IRQ workers
-    /// also advance these prefixes; later home traffic cannot extend them.
+    /// Capture and retire the ordered MCU receive and mailbox prefixes
+    /// after the qualified scan marker. Scan reports and terminal events
+    /// are restricted to this stream, so ordinary data RX need not stop.
+    /// Normal IRQ workers also advance the prefixes.
     /// No RX lock nests with the command lock.
     pub(super) fn drain_scan_events(&self, ticket: NativeTicket) -> Result<bool> {
         let mcu = self.drain_rx_prefix(&self.mcu, ticket)?;
-        let data = self.drain_rx_prefix(&self.data, ticket)?;
         let mut slot = self.commands.lock();
         let commands = slot.as_mut().ok_or(ENODEV)?;
         if !commands.ordinary {
             return Err(EBUSY);
         }
-        if !mcu || !data {
+        if !mcu {
             commands.idle_events(self.budget.get())?;
             return Ok(false);
         }
@@ -491,7 +495,6 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
         self.mailbox.finish_scan_drain(ticket)?;
         drop(slot);
         self.finish_rx_prefix(&self.mcu, ticket)?;
-        self.finish_rx_prefix(&self.data, ticket)?;
         Ok(true)
     }
 

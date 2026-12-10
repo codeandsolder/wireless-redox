@@ -486,3 +486,66 @@ fn frontend_and_expiry_constrain_shared_authority() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn indoor_only_channels_remain_visible_to_passive_scan() -> Result<(), String> {
+    let bytes = clc_bytes(2, false);
+    let clc = checked(Clc::parse(&bytes, Encapsulation::from_hardware_type(1)))?;
+    let ranges = [PowerRange {
+        start_khz: 5_150_000,
+        end_khz: 5_250_000,
+        power: POWER,
+    }];
+    for environment in [Environment::Any, Environment::Outdoor] {
+        let board = checked(Board::new(
+            Identity::WYSE,
+            caps()?,
+            Digests::WYSE,
+            Some(clc),
+            Installation {
+                environment,
+                ..installation(&ranges)?
+            },
+            0,
+        ))?;
+        let profile = checked(Profile::new(caps()?, board.profile_limits(FRONTEND)))?;
+        let mut ws = Workspace::new(profile, board);
+        let r = checked(board.resolve(profile, &mut ws.native, &mut ws.radio, &mut ws.rules))?;
+        let c = ch(Band::Ghz5, 36);
+        let mut out = vec![host_regulatory::empty(); r.snapshot.channels.len()];
+        let native = checked(host_regulatory::resolve(
+            profile,
+            r.domain,
+            r.snapshot,
+            |c| board.limit(c),
+            &mut out,
+        ))?;
+        let row = native
+            .channels
+            .iter()
+            .find(|row| row.channel == c)
+            .ok_or("missing channel 36")?;
+        assert_eq!(row.flags & flags::DISABLED, 0);
+        assert_ne!(row.flags & flags::INDOOR_ONLY, 0);
+        assert_eq!(row.access, Access::Listen);
+        assert_eq!(
+            request(
+                r.shared,
+                board,
+                c,
+                rf::Operation::Listen(rf::PowerClass::Legacy)
+            )?,
+            None
+        );
+        assert!(
+            request(
+                r.shared,
+                board,
+                c,
+                rf::Operation::Initiate(rf::PowerClass::Legacy)
+            )
+            .is_err()
+        );
+    }
+    Ok(())
+}

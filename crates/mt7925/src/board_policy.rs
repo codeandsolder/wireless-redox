@@ -375,6 +375,8 @@ fn installation_valid(installation: Installation<'_>, now: u64) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub struct Board<'a> {
     installation: Installation<'a>,
+    scan_layout: crate::scan::retirement::Layout,
+    station_layout: crate::station::retirement::Layout,
     unii: u8,
     eht: bool,
 }
@@ -401,9 +403,10 @@ impl<'a> Board<'a> {
         if !installation_valid(installation, now) {
             return Err(Error::Installation);
         }
-        if digests != Digests::WYSE {
-            return Err(Error::Firmware);
-        }
+        let scan_layout =
+            crate::scan::retirement::Layout::qualify(digests).ok_or(Error::Firmware)?;
+        let station_layout =
+            crate::station::retirement::Layout::qualify(digests).ok_or(Error::Firmware)?;
         let clc = clc.ok_or(Error::Firmware)?;
         if !caps.firmware_regulatory()
             || clc
@@ -428,12 +431,32 @@ impl<'a> Board<'a> {
         }
         Ok(Self {
             installation,
+            scan_layout,
+            station_layout,
             unii,
             eht: caps.phy.supports_eht()
                 && clc
                     .eht
                     .is_some_and(|table| !table.blocks_eht(installation.country)),
         })
+    }
+
+    /// Absolute expiry of the already validated installation authority.
+    #[must_use = "bound operation lifetime to the qualified installation"]
+    pub const fn expires_ms(self) -> u64 {
+        self.installation.expires_ms
+    }
+
+    /// Exact layout authority retained from the validated firmware digests.
+    #[must_use = "use only the scan layout qualified for the installed firmware"]
+    pub const fn scan_layout(self) -> crate::scan::retirement::Layout {
+        self.scan_layout
+    }
+
+    /// Exact firmware station cleanup layout.
+    #[must_use = "retain the qualified station layout for retirement"]
+    pub const fn station_layout(self) -> crate::station::retirement::Layout {
+        self.station_layout
     }
 
     /// Original native country control input.
@@ -679,8 +702,6 @@ impl<'a> Board<'a> {
             radar_regions: rf::DfsRegions::NONE,
         };
         if let Some((limits, restrictions, width)) = country_channel(channel)
-            && (!restrictions.intersects(INDOOR)
-                || self.installation.environment == Environment::Indoor)
             && (channel.band != Band::Ghz6 || self.unii & 2 != 0)
         {
             snap.flags = band.flags() | native_flags(restrictions) | width_flags(width);

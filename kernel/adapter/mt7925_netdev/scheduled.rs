@@ -89,14 +89,17 @@ fn phy(value: regulatory::Phy) -> rf::Phy {
     }
 }
 
-fn geometry(waveform: Waveform, grant: &rf::Grant) -> bool {
-    let channel = waveform.channel;
+fn geometry(
+    channel: wireless_mt7925::control::ChannelContext,
+    native_phy: regulatory::Phy,
+    grant: &rf::Grant,
+) -> bool {
     let request = grant.request.channel;
     let width = match channel.width {
         Bandwidth::Mhz20 => {
             request.width() == rf::Width::Mhz20
                 || request.width() == rf::Width::Legacy20
-                    && matches!(waveform.phy, regulatory::Phy::Cck | regulatory::Phy::Ofdm)
+                    && matches!(native_phy, regulatory::Phy::Cck | regulatory::Phy::Ofdm)
         }
         Bandwidth::Mhz40 => request.width() == rf::Width::Mhz40,
         Bandwidth::Mhz80 => request.width() == rf::Width::Mhz80,
@@ -110,6 +113,23 @@ fn geometry(waveform: Waveform, grant: &rf::Grant) -> bool {
         && channel.center.frequency_khz() == Some(request.center_khz())
         && channel.second.and_then(|center| center.frequency_khz()) == request.second_khz()
         && request.punctured() == 0
+}
+
+/// Check the exact native channel/PHY and conducted ceiling against
+/// the shared client authority, before the physical WCID exists.
+pub(crate) fn qualify_client_grant(grant: &rf::Grant, bssid: [u8; 6], permit: Permit) -> Result {
+    if operation(grant)? != (permit.usage(), bssid)
+        || grant.request.phy != phy(permit.phy())
+        || !geometry(permit.channel(), permit.phy(), grant)
+        || grant.admission.conducted_mbm.is_none_or(|ceiling| {
+            permit
+                .limit()
+                .is_none_or(|limit| i32::from(limit) * 50 > ceiling)
+        })
+    {
+        return Err(EACCES);
+    }
+    Ok(())
 }
 
 impl Proofs {
@@ -181,28 +201,36 @@ impl Proofs {
 
     /// Check one actual native programmed waveform against its exact
     /// shared grant, including the programmed conducted power ceiling.
-    fn qualify(&self, waveform: Waveform, permit: Permit) -> Result {
+    pub(crate) fn qualify(&self, waveform: Waveform, permit: Permit) -> Result {
         let bssid = waveform.peer.ok_or(EACCES)?.addresses.bssid;
+        if waveform.channel != permit.channel()
+            || waveform.usage != permit.usage()
+            || waveform.phy != permit.phy()
+        {
+            return Err(EACCES);
+        }
+        self.qualify_client(waveform.interface, bssid, permit)
+    }
+
+    /// Check the exact selected client waveform before a physical peer
+    /// exists, using the original parent interface and selected BSSID.
+    pub(crate) fn qualify_client(
+        &self,
+        interface: Station,
+        bssid: [u8; 6],
+        permit: Permit,
+    ) -> Result {
         let mut matching = self.waveforms.iter().filter(|entry| {
-            entry.interface == waveform.interface
-                && entry.grant.request.phy == phy(waveform.phy)
-                && operation(&entry.grant).ok() == Some((waveform.usage, bssid))
-                && geometry(waveform, &entry.grant)
+            entry.interface == interface
+                && entry.grant.request.phy == phy(permit.phy())
+                && operation(&entry.grant).ok() == Some((permit.usage(), bssid))
+                && geometry(permit.channel(), permit.phy(), &entry.grant)
         });
         let proof = matching.next().ok_or(EACCES)?;
         if matching.next().is_some() {
             return Err(EINVAL);
         }
-        let limit = i32::from(permit.limit().ok_or(EACCES)?) * 50;
-        if proof
-            .grant
-            .admission
-            .conducted_mbm
-            .is_none_or(|ceiling| limit > ceiling)
-        {
-            return Err(EACCES);
-        }
-        Ok(())
+        qualify_client_grant(&proof.grant, bssid, permit)
     }
 }
 
@@ -395,7 +423,11 @@ pub(crate) fn management_packet(
         format: Format::Native,
         tid: 0,
         pid: 1,
-        protection: mac_tx::Protection::None,
+        protection: if receipt.key().is_some() {
+            mac_tx::Protection::Encrypt
+        } else {
+            mac_tx::Protection::None
+        },
         flags: Flags::NONE,
         timing: Timing::Normal,
     };
@@ -463,7 +495,7 @@ where
     let result = live.stage_mac(
         packet,
         ReportPolicy::Required,
-        None,
+        receipt.key(),
         &proofs.native,
         |waveform, permit| {
             if waveform.station == source.link().station

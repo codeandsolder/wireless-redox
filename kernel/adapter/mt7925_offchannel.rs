@@ -10,10 +10,13 @@ use kernel::{
     sync::{Arc, Mutex},
 };
 use wireless_mt7925::{
+    boot::{self, Control},
     dma_link,
     mcu::Response,
+    mmio::Address,
     offchannel::{self, Notice, Owner, Prepared, Progress, Ticket},
     regulatory::Regulatory,
+    scan::retirement::{Layout, Observation},
     session::{Epoch, Event, Reply},
     station::{Outcome, Registry},
     status::Station,
@@ -23,6 +26,7 @@ use wireless_mt7925::{
 use super::{
     mt7925::{ReceiveSink, monotonic_ms},
     mt7925_inbox::Events,
+    mt7925_irq::ControlPlane,
     mt7925_scan::Routes,
     mt7925_service::Engine,
 };
@@ -262,6 +266,64 @@ impl Controller {
                 },
             )
             .map_err(Failure::Kernel)?
+    }
+
+    /// Observe autonomous cleanup and issue the qualified zero-TLV
+    /// scan command. Its result uses the same firmware publication path
+    /// as scan completion. This orders the MCU stream, not unrelated
+    /// hardware RX or per-WCID events; the caller retains their fences.
+    pub(crate) fn scan_event_marker<E: Observer, S: ReceiveSink, T, F>(
+        controller: &Arc<Self>,
+        engine: &Engine<EventRouter<E>, S, T, F>,
+        control: &Arc<ControlPlane>,
+        layout: Layout,
+        ticket: Ticket,
+    ) -> Result<bool> {
+        let _operation = controller.operation.lock();
+        if control.epoch() != controller.epoch {
+            return Err(EINVAL);
+        }
+        let sequence = controller
+            .state
+            .lock()
+            .scan_retirement_sequence(ticket)
+            .map_err(|_| EINVAL)?;
+        let observed = ControlPlane::port(control)
+            .transaction(|registers, _| {
+                layout.observe(sequence, |address| {
+                    registers
+                        .read(Address::Physical(address))
+                        .map_err(boot::Error::Register)
+                })
+            })
+            .map_err(|_| EIO)?;
+        match observed {
+            Observation::Pending => return Ok(false),
+            Observation::Clean => {}
+            Observation::LayoutMismatch => return Err(ENODEV),
+            Observation::Unavailable => return Err(EIO),
+        }
+        // The exact qualified handler returns success without dispatching
+        // a scan TLV. The transaction verifies its own CID and sequence.
+        engine.command_checked(
+            |router| router.matches_controller(controller),
+            |transport| {
+                if transport.epoch() != ticket.epoch() {
+                    return Err(EINVAL);
+                }
+                match transport
+                    .transact(
+                        wireless_mt7925::scan::COMMAND,
+                        Reply::UnifiedMcuResult,
+                        &[0; 4],
+                    )
+                    .map_err(|_| EIO)?
+                {
+                    Response::Status(0) => Ok(true),
+                    _ => Err(EIO),
+                }
+            },
+        )?
     }
 
     /// # Safety

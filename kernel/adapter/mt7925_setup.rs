@@ -139,6 +139,7 @@ pub(crate) struct Context {
     power: PowerState,
     images: Images,
     inventory: Option<device_config::Inventory>,
+    station_layout: Option<wireless_mt7925::station::retirement::Layout>,
     radio: regulatory::Regulatory,
     host_gate: Arc<regulatory_gate::Gate>,
     scan_routes: Arc<mt7925_scan::Routes>,
@@ -387,6 +388,54 @@ impl Context {
                 }
                 Err(Failure::Power(error))
             }
+        }
+    }
+
+    /// Bind the independently verified board firmware layout to this
+    /// boot epoch. The caller derived it from the retained image bytes.
+    pub(crate) fn qualify_station_layout(
+        &mut self,
+        layout: wireless_mt7925::station::retirement::Layout,
+    ) -> Result {
+        if !self.ready_for(self.resources.epoch()) || self.station_layout.is_some() {
+            return Err(EBUSY);
+        }
+        self.station_layout = Some(layout);
+        Ok(())
+    }
+
+    /// Require actual firmware and PLE retirement before completing the
+    /// peer's removal transaction. This is only an autonomous cleanup
+    /// observation; old host RX/TXS publication still needs its own fence.
+    pub(crate) fn observe_peer_removal(&self, station: wireless_mt7925::status::Station) -> Result {
+        use wireless_mt7925::{boot::Control, mmio::Address, station::retirement::Observation};
+        if !self.ready_for(station.epoch) {
+            return Err(ENODEV);
+        }
+        let layout = self.station_layout.ok_or(ENODEV)?;
+        let mut time = LinuxTime;
+        let deadline = time.now_ms().saturating_add(100);
+        let mut port = ControlPlane::port(&self.control);
+        loop {
+            let observation = port
+                .transaction(|regs, _| {
+                    layout.observe(station, |address| {
+                        regs.read(Address::Physical(address))
+                            .map_err(boot::Error::Register)
+                    })
+                })
+                .map_err(|_| EIO)?;
+            match observation {
+                Observation::Clean => return Ok(()),
+                Observation::Pending => {}
+                Observation::LayoutMismatch => return Err(ENODEV),
+                Observation::InvalidStation => return Err(EINVAL),
+                Observation::Unavailable => return Err(EIO),
+            }
+            if time.now_ms() >= deadline {
+                return Err(ETIMEDOUT);
+            }
+            time.sleep_ms(1);
         }
     }
 
@@ -787,6 +836,7 @@ impl Context {
                 power: PowerState::Awake,
                 images,
                 inventory: None,
+                station_layout: None,
                 radio: regulatory::Regulatory::new(epoch),
                 host_gate,
                 scan_routes,
