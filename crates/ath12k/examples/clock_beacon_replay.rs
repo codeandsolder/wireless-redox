@@ -46,7 +46,7 @@ fn hex<const N: usize>(text: &str) -> Result<[u8; N]> {
         return Err("wrong hex extent".into());
     }
     let mut output = [0; N];
-    for (byte, chunk) in output.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+    for (byte, chunk) in output.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
         *byte = checked(u8::from_str_radix(checked(std::str::from_utf8(chunk))?, 16))?;
     }
     Ok(output)
