@@ -413,7 +413,9 @@ pub(crate) struct InitialClient {
 }
 
 /// Restore the original disconnected BASIC after all peer WCIDs have
-/// been released. The current, retained broadcast alias is authoritative;
+/// been released.
+///
+/// The current, retained broadcast alias is authoritative;
 /// the old peer's BSSID, channel, PHY, key and MLD metadata are not reused.
 ///
 /// # Errors
@@ -2334,6 +2336,17 @@ impl<'a> Plan<'a> {
         {
             return Err(Error::Target);
         }
+        Self::validate_order(target, ticket, requests)?;
+        let plan = Self { target, requests };
+        plan.validate(registry)?;
+        Ok(plan)
+    }
+
+    fn validate_order(
+        target: Target,
+        ticket: Ticket,
+        requests: &[Request<'_>],
+    ) -> Result<(), Error> {
         let first = requests.first().ok_or(Error::Records)?.form;
         let last = requests.last().ok_or(Error::Records)?.form;
         let edca = last == Form::Edca;
@@ -2430,9 +2443,7 @@ impl<'a> Plan<'a> {
         if !valid {
             return Err(Error::Records);
         }
-        let plan = Self { target, requests };
-        plan.validate(registry)?;
-        Ok(plan)
+        Ok(())
     }
 
     /// Original reserved operation.
