@@ -276,6 +276,47 @@ check_policy() {
     ' sh "$boot" "$root" "$module" "$layout" || fail "invalid boot policy or competing autoload: $root"
 }
 
+check_source_archive() (
+    local repo=$1 tree=$2 archive=$3 source_revision=$4 work=$5 prefix
+    # Verify the exact extracted source against the pinned Git tree,
+    # including file names, contents, symlink destinations and executable bits.
+    mkdir "$work/pinned" "$work/download"
+    prefix="wireless-redox-$source_revision"
+    git -C "$repo" archive --prefix="$prefix/" "$source_revision" |
+        tar -xf - -C "$work/pinned"
+    tar -xf "$archive" -C "$work/download"
+    diff -qr --no-dereference "$work/pinned" "$work/download"
+    for dir in pinned download; do
+        (cd "$work/$dir"; find . -printf '%P\t%y\t%m\n' | LC_ALL=C sort) > "$work/$dir.modes"
+    done
+    cmp -s "$work/pinned.modes" "$work/download.modes" || fail 'source archive file modes differ'
+    cmp "$work/download/$prefix/kernel/probe/patches/0002-genl-native-dispatch.patch" \
+        "$tree/target/linux/qualcommbe/patches-6.18/0508-netlink-native-family-dispatch-and-socket-cookie.patch"
+)
+
+# Use the actual Kbuild result, not a grep of Makefile syntax: a composite
+# can be selected by a conditional variable or other ordinary Kbuild rule.
+check_kbuild_module() (
+    local directory=$1 module=$2 packaged=$3 scratch=$4 entry original
+    local -a entries
+    mapfile -t entries < "$directory/modules.order"
+    test "${#entries[@]}" -eq 1 || fail 'Kbuild did not select exactly one module'
+    entry=${entries[0]}
+    if [[ "$entry" != /* ]]; then entry="$directory/$entry"; fi
+    test -f "$entry" && test -f "$directory/$module.o" || fail "missing actual composite object"
+    test "$(realpath -e "$entry")" = "$(realpath -e "$directory/$module.o")" ||
+        fail 'Kbuild selected another module'
+    original="$directory/$module.ko"
+    test -f "$original" && test ! -L "$original" &&
+        test "$(modinfo -F name "$original")" = "$module" ||
+        fail 'incorrect linked Kbuild module identity'
+    llvm-objcopy --dump-section ".note.gnu.build-id=$scratch/kbuild.note" "$original" /dev/null
+    llvm-objcopy --dump-section ".note.gnu.build-id=$scratch/apk.note" "$packaged" /dev/null
+    if ! { test -s "$scratch/kbuild.note" && cmp -s "$scratch/kbuild.note" "$scratch/apk.note"; }; then
+        fail 'packaged module lost or changed its linked build ID'
+    fi
+)
+
 main() (
     if (( $# != 11 )); then
         echo "usage: $0 OPENWRT KERNEL APK DFS_APK REBUILD_RECEIPT IMAGE_ROOT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
@@ -346,23 +387,7 @@ main() (
         "$kernel/.vermagic" "$recipe" "$source_pin" "$inventory" "$archive" "$package" "$dfs_apk" "$receipt/image.apk" "$receipt/first.apk" "$receipt/second.apk" \
         "$receipt/openwrt-revision" "$receipt/source-inputs.sha256" "$receipt/apk.sha256" \
         "$receipt/first.clean.log" "$receipt/first.compile.log" "$receipt/second.clean.log" "$receipt/second.compile.log" > "$work/inputs.sha256"
-    # Verify the exact extracted source against the pinned Git tree,
-    # including file names, contents, symlink destinations and executable bits.
-    mkdir "$work/pinned" "$work/download"
-    prefix="wireless-redox-$source_revision"
-    git -C "$repo" archive --prefix="$prefix/" "$source_revision" |
-        tar -xf - -C "$work/pinned"
-    tar -xf "$archive" -C "$work/download"
-    diff -qr --no-dereference "$work/pinned" "$work/download"
-    for dir in pinned download; do
-        (cd "$work/$dir"; find . -printf '%P\t%y\t%m\n' | LC_ALL=C sort) > "$work/$dir.modes"
-    done
-    cmp -s "$work/pinned.modes" "$work/download.modes" || fail 'source archive file modes differ'
-    cmp "$work/download/$prefix/kernel/probe/patches/0002-genl-native-dispatch.patch" \
-        "$tree/target/linux/qualcommbe/patches-6.18/0508-netlink-native-family-dispatch-and-socket-cookie.patch"
-    rg -q "^[[:space:]]*obj-m[[:space:]]*[:+?]?=[[:space:]]*$module\\.o([[:space:]]|$)" \
-        "$work/download/$prefix/kernel/production/ath12k/Kbuild" ||
-        fail 'module not selected by pinned production Kbuild'
+    check_source_archive "$repo" "$tree" "$archive" "$source_revision" "$work"
 
     arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$config")
     test -n "$arch"
@@ -405,6 +430,7 @@ main() (
     test "${modules[0]}" = "$binary" && test -f "$binary" && test ! -L "$binary"
     test "$size" -ge "$(stat -c %s "$binary")"
     test "$(modinfo -F name "$binary")" = "$module"
+    check_kbuild_module "$image_base/wireless-redox-$source_revision/kernel/production/ath12k" "$module" "$binary" "$work"
     llvm-readelf -h "$binary" > "$work/elf"
     rg -q 'Machine:[[:space:]]+AArch64' "$work/elf"
     modinfo -F alias "$binary" > "$work/aliases"
