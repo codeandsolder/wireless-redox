@@ -22,6 +22,7 @@ const REQUEST: Request = Request {
     format: Format::Native,
     tid: 5,
     pid: 0,
+    report_format: wireless_mt7925::mac_txs::ReportFormat::Packet,
     protection: Protection::None,
     flags: Flags::NONE,
     timing: Timing::Normal,

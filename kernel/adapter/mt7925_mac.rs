@@ -117,6 +117,7 @@ impl<T> PacketStorage<T> {
         account: T,
     ) -> Packet<T> {
         request.pid = u8::from(!request.flags.has(Flags::NO_ACK));
+        request.report_format = wireless_mt7925::mac_txs::ReportFormat::Packet;
         Packet(self.0.write(Storage {
             header: Header {
                 request,
@@ -230,10 +231,13 @@ impl<T> Packet<T> {
     fn descriptor(&self) -> core::result::Result<Descriptor, PrepareError> {
         let valid = match self.lease.as_ref() {
             Some(Lease::Tracked(ticket)) => {
-                ticket.pid() == self.request.pid && !self.request.flags.has(Flags::NO_ACK)
+                ticket.pid() == self.request.pid
+                    && ticket.format() == self.request.report_format
+                    && !self.request.flags.has(Flags::NO_ACK)
             }
             Some(Lease::Untracked(_)) => {
                 self.request.pid == u8::from(!self.request.flags.has(Flags::NO_ACK))
+                    && self.request.report_format == wireless_mt7925::mac_txs::ReportFormat::Packet
             }
             None => false,
         };

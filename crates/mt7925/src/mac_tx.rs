@@ -3,7 +3,10 @@
 // Wire fields: mt76_connac3_mac.h; mt7925/mac.c and mt7925/p2p.c.
 //! Connac3 MAC transmit descriptor construction for MT7925 `PCIe`.
 
-use crate::descriptor::{self, Buffer};
+use crate::{
+    descriptor::{self, Buffer},
+    mac_txs::ReportFormat,
+};
 use wireless_ieee80211::{
     frame::{FrameControl, FrameType},
     management::Action,
@@ -129,6 +132,8 @@ pub struct Request {
     pub tid: u8,
     /// Firmware packet ID; IDs >= 3 request separate TX status.
     pub pid: u8,
+    /// Explicit requested host report body; Packet for untracked policy IDs.
+    pub report_format: ReportFormat,
     /// Installed key class.
     pub protection: Protection,
     /// Per-packet transmission flags.
@@ -308,7 +313,10 @@ impl Descriptor {
     pub fn encode(packet: Span<'_>, request: Request) -> Result<Self, Error> {
         let count = u16::try_from(packet.len().checked_add(BYTES).ok_or(Error::Length)?)
             .map_err(|_| Error::Length)?;
-        if request.wlan > 0x0fff || request.tid > 15 {
+        if request.wlan > 0x0fff
+            || request.tid > 15
+            || (request.pid < 3 && request.report_format != ReportFormat::Packet)
+        {
             return Err(Error::Field);
         }
         let link = resolve_link(request.link)?;
@@ -359,7 +367,7 @@ impl Descriptor {
         }
         words[5] = u32::from(request.pid);
         if request.pid >= 3 {
-            words[5] |= 1 << 10;
+            words[5] |= (1 << 10) | request.report_format.descriptor_bit();
             words[3] |= 1 << 28;
             words[3] &= !(1 << 5);
         }

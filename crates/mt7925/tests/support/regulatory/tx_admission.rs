@@ -184,6 +184,7 @@ const fn request(peer: PeerContext, mld: bool) -> Request {
         format: Format::Ethernet { qos: true },
         tid: 0,
         pid: 1,
+        report_format: wireless_mt7925::mac_txs::ReportFormat::Packet,
         protection: Protection::None,
         flags: Flags::NONE,
         timing: Timing::Normal,
@@ -536,6 +537,7 @@ fn verify_group_tx(
         format: Format::Native,
         tid: 0,
         pid: 1,
+        report_format: wireless_mt7925::mac_txs::ReportFormat::Packet,
         protection: Protection::Encrypt,
         flags: Flags::NONE,
         timing: Timing::Normal,
@@ -890,7 +892,7 @@ fn txs_receipt_from_pool(
 ) -> Result<wireless_mt7925::status::Receipt, String> {
     use wireless_mt7925::{mac_txs::Status, status::Observation};
     let station = pool.station();
-    let ticket = check(pool.reserve())?;
+    let ticket = check(pool.reserve(wireless_mt7925::mac_txs::ReportFormat::Packet))?;
     check(pool.publish(ticket))?;
     let mut raw = [0; 12];
     raw[0] = (u32::from(format) << 23) | (u32::from(tid) << 26) | (1 << 15) | rate;
