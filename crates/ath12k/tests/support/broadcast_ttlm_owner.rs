@@ -414,3 +414,56 @@ fn broadcast_mapping_does_not_admit_single_link_ap() -> Result<(), String> {
     check(slot.ingress_fenced(prepared.ticket))?;
     Ok(())
 }
+
+#[test]
+fn broadcast_mapping_credit_owner_cannot_alias_an_identical_logical_ticket() -> Result<(), String> {
+    let (mut transport, endpoint, target) = runtime(true)?;
+    let (_, mut first, a, bytes_a) = transaction(target)?;
+    let (_, mut second, b, bytes_b) = transaction(target)?;
+    // These are intentionally independent logical slots with identical
+    // local counters, authority revisions and bytes. Transport identity
+    // must not be inferred from that coincidental equality.
+    assert_eq!(a.ticket, b.ticket);
+    let available = transport.available(endpoint);
+    check(transport.arm_broadcast_ttlm(&mut first, a.ticket, target))?;
+    check(transport.arm_broadcast_ttlm(&mut second, b.ticket, target))?;
+    let token_a =
+        check(transport.prepare_broadcast_ttlm(&mut first, a.ticket, &bytes_a[..a.bytes]))?;
+    let token_b =
+        check(transport.prepare_broadcast_ttlm(&mut second, b.ticket, &bytes_b[..b.bytes]))?;
+    let credits = transport.available(endpoint);
+    let mut token_a = Some(token_a);
+    let mut called = false;
+    assert!(
+        BroadcastSend::<u32>::map(&second, &mut token_a, |_, _| {
+            called = true;
+            Err("unexpected mapping")
+        })
+        .is_err()
+    );
+    assert!(!called);
+    let rejected = transport
+        .cancel_broadcast_ttlm(&mut second, token_a.take().ok_or("wrong slot lost token")?)
+        .err()
+        .ok_or("wrong slot cancelled token")?;
+    assert_eq!(rejected.reason, transport::Error::InvalidReservation);
+    assert_eq!(transport.available(endpoint), credits);
+    let mut send = Some(map(&first, rejected.reservation, &bytes_a[..a.bytes])?);
+    assert_eq!(
+        BroadcastSend::cancel(&mut send, |token| transport
+            .cancel_broadcast_ttlm(&mut second, token))
+        .err(),
+        Some(transport::Error::InvalidReservation)
+    );
+    assert!(send.is_some());
+    assert_eq!(transport.available(endpoint), credits);
+    let buffer = check(BroadcastSend::cancel(&mut send, |token| {
+        transport.cancel_broadcast_ttlm(&mut first, token)
+    }))?;
+    assert_eq!(buffer.into_owner(), 19);
+    check(transport.cancel_broadcast_ttlm(&mut second, token_b))?;
+    assert_eq!(transport.available(endpoint), available);
+    check(first.ingress_fenced(a.ticket))?;
+    check(second.ingress_fenced(b.ticket))?;
+    Ok(())
+}
