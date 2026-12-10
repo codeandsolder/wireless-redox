@@ -96,7 +96,7 @@ enum Stage {
     Uncertain,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 struct Retained {
     binding: Binding,
     revision: u64,
@@ -265,7 +265,7 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
     pub fn state(&self, policy: PolicyTicket) -> State {
         self.slots
             .iter()
-            .filter_map(|slot| slot.0)
+            .filter_map(|slot| slot.0.as_ref())
             .find(|r| r.policy == policy)
             .map_or(State::Absent, |r| match r.stage {
                 Stage::Idle => r.installed.map_or(State::Absent, State::Installed),
@@ -297,23 +297,33 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
         let revision = registry
             .tx_revision(binding.route.link)
             .map_err(super::Error::from)?;
-        let existing = self
+        let existing = self.slots.iter().position(|slot| {
+            slot.0
+                .as_ref()
+                .is_some_and(|r| r.policy == operation.ticket())
+        });
+        if self
             .slots
             .iter()
-            .position(|slot| slot.0.is_some_and(|r| r.policy == operation.ticket()));
-        if self.slots.iter().filter_map(|slot| slot.0).any(|r| {
-            (r.same_peer(binding) || r.flow == entry.flow)
-                && (r.stage != Stage::Idle || r.binding != binding || r.revision != revision)
-        }) {
+            .filter_map(|slot| slot.0.as_ref())
+            .any(|r| {
+                (r.same_peer(binding) || r.flow == entry.flow)
+                    && (r.stage != Stage::Idle || r.binding != binding || r.revision != revision)
+            })
+        {
             return Err(Error::Busy);
         }
-        let (index, retained, delta) = match operation.kind() {
+        let (index, projected, delta) = match operation.kind() {
             OperationKind::Install => {
                 if existing.is_some()
-                    || self.slots.iter().filter_map(|slot| slot.0).any(|r| {
-                        r.flow == entry.flow
-                            || (r.same_peer(binding) && r.flow.tid == entry.flow.tid)
-                    })
+                    || self
+                        .slots
+                        .iter()
+                        .filter_map(|slot| slot.0.as_ref())
+                        .any(|r| {
+                            r.flow == entry.flow
+                                || (r.same_peer(binding) && r.flow.tid == entry.flow.tid)
+                        })
                 {
                     return Err(Error::Busy);
                 }
@@ -324,14 +334,7 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
                     .ok_or(Error::Full)?;
                 (
                     index,
-                    Retained {
-                        binding,
-                        revision,
-                        policy: operation.ticket(),
-                        flow: entry.flow,
-                        installed: None,
-                        stage: Stage::Idle,
-                    },
+                    PeerLatency::project(self.qualification, registry, binding, entry, Delta::Add)?,
                     Delta::Add,
                 )
             }
@@ -345,10 +348,13 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
                 {
                     return Err(Error::Uncertain);
                 }
-                (index, *retained, Delta::Subtract)
+                (
+                    index,
+                    retained.project(self.qualification, registry, entry, Delta::Subtract)?,
+                    Delta::Subtract,
+                )
             }
         };
-        let projected = retained.project(self.qualification, registry, entry, delta)?;
         let serial = self
             .serial
             .checked_add(1)
@@ -368,10 +374,19 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
             serial,
             slot: index,
         };
-        self.slots[index].0 = Some(Retained {
-            stage: Stage::Prepared(ticket, operation, projected),
-            ..retained
-        });
+        let stage = Stage::Prepared(ticket, operation, projected);
+        if delta == Delta::Add {
+            self.slots[index].0 = Some(Retained {
+                binding,
+                revision,
+                policy: operation.ticket(),
+                flow: entry.flow,
+                installed: None,
+                stage,
+            });
+        } else if let Some(retained) = self.slots[index].0.as_mut() {
+            retained.stage = stage;
+        }
         self.serial = serial.get();
         Ok(ticket)
     }
@@ -472,7 +487,7 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
     pub fn blocks_peer(&self, link: LinkId) -> bool {
         self.slots
             .iter()
-            .filter_map(|s| s.0)
+            .filter_map(|s| s.0.as_ref())
             .any(|r| r.binding.route.link == link)
     }
 
@@ -481,7 +496,7 @@ impl<S: DerefMut<Target = [LatencySlot]>> Table<S> {
     pub fn blocks_vif(&self, vif: VifTarget) -> bool {
         self.slots
             .iter()
-            .filter_map(|s| s.0)
+            .filter_map(|s| s.0.as_ref())
             .any(|r| r.binding.route.spec.vif == vif)
     }
 
