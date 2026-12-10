@@ -5,8 +5,8 @@
 //! A late or uncertain response never refunds firmware-visible ownership.
 
 use crate::{
-    firmware_boot::{self, Boot, MemoryToken, Policy},
-    qmi::{Datagram, Header, Kind, MessageId},
+    firmware_boot::{self, Boot, MemoryToken, Phase, Policy},
+    qmi::{Datagram, Header, Kind, MessageId, diagnostic},
     qmi_session::{Identity, Ticket},
     qmi_target::TargetResponse,
 };
@@ -76,12 +76,34 @@ struct Flight {
     expires: u64,
 }
 
+/// Terminal outcome of the original WLAN retirement transaction.
+/// Neither outcome is a physical DMA-fence witness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopOutcome {
+    /// No WLAN start command was published. Earlier firmware memory
+    /// activity may still require a physical fence.
+    Unstarted,
+    /// Firmware acknowledged the exact original WLAN OFF.
+    Off(crate::firmware_boot::Off),
+}
+
+/// Progress of retirement over the original command lane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopProgress {
+    /// Awaiting the original start or stop response.
+    Waiting,
+    /// Exact terminal retirement outcome.
+    Complete(StopOutcome),
+}
+
 /// Original native boot and its single deadline-qualified command lane.
 #[derive(Debug)]
 pub struct Lane<B> {
     boot: Boot<B>,
     flight: Option<Flight>,
     closed: bool,
+    retiring: bool,
+    diagnostic: Option<Ticket>,
 }
 
 impl<B: AsRef<[u8]>> Lane<B> {
@@ -92,6 +114,8 @@ impl<B: AsRef<[u8]>> Lane<B> {
             boot: Boot::new(origin, policy),
             flight: None,
             closed: false,
+            retiring: false,
+            diagnostic: None,
         }
     }
 
@@ -153,6 +177,19 @@ impl<B: AsRef<[u8]>> Lane<B> {
         now: u64,
         send: impl FnOnce(Identity, &[u8]) -> Result<(), E>,
     ) -> Result<(), PublishError<E>> {
+        if self.retiring {
+            return Err(PublishError::Protocol(Error::Identity));
+        }
+        self.publish_command(ticket, bytes, now, send)
+    }
+
+    fn publish_command<E>(
+        &mut self,
+        ticket: Ticket,
+        bytes: &[u8],
+        now: u64,
+        send: impl FnOnce(Identity, &[u8]) -> Result<(), E>,
+    ) -> Result<(), PublishError<E>> {
         if self.closed {
             return Err(PublishError::Protocol(Error::Identity));
         }
@@ -179,6 +216,161 @@ impl<B: AsRef<[u8]>> Lane<B> {
             });
         }
         Ok(())
+    }
+
+    /// Identity of the original running service when its diagnostic lane
+    /// is idle. No new service lookup or boot is permitted in retirement.
+    /// The caller still owes the external producer-join barrier.
+    #[must_use]
+    pub const fn diagnostic_origin(&self) -> Option<Identity> {
+        if self.closed || self.flight.is_some() || self.diagnostic.is_some() {
+            return None;
+        }
+        self.boot.running_identity()
+    }
+
+    /// Begin one pre-OFF diagnostic operation on the original service.
+    /// The caller has already closed host admission and joined ordinary
+    /// dispatch. This is not a new socket, a new boot or a DMA fence.
+    /// Ordinary dispatch remains permanently closed once a command is
+    /// published; only the retirement receive path may consume responses.
+    ///
+    /// # Errors
+    /// Requires an idle running service and no unconsumed diagnostic.
+    /// A failed send faults the original lane; never retry an uncertain
+    /// command on this or another incarnation.
+    pub fn begin_diagnostic<E>(
+        &mut self,
+        origin: Identity,
+        command: diagnostic::Command,
+        now: u64,
+        out: &mut [u8],
+        send: impl FnOnce(Identity, &[u8]) -> Result<(), E>,
+    ) -> Result<Ticket, PublishError<E>> {
+        if self.closed || origin != self.boot.identity() {
+            return Err(PublishError::Protocol(Error::Identity));
+        }
+        self.check_deadline(now).map_err(PublishError::Protocol)?;
+        if self.flight.is_some() || self.diagnostic.is_some() {
+            return Err(PublishError::Protocol(Error::Busy));
+        }
+        let (ticket, length) = self
+            .boot
+            .prepare_diagnostic(command, out)
+            .map_err(|error| PublishError::Protocol(error.into()))?;
+        self.retiring = true;
+        self.publish_command(ticket, &out[..length], now, send)?;
+        self.diagnostic = Some(ticket);
+        Ok(ticket)
+    }
+
+    /// Consume precisely the requested diagnostic result. Waiting is
+    /// represented only while the original ticket is actually in flight.
+    /// A stale ticket cannot consume a later result or extend its deadline.
+    ///
+    /// # Errors
+    /// Rejects a foreign/consumed ticket, inactive service or timeout.
+    pub fn diagnostic_reply(
+        &mut self,
+        ticket: Ticket,
+        now: u64,
+    ) -> Result<Option<diagnostic::Reply>, Error> {
+        if self.closed || !self.retiring || self.diagnostic != Some(ticket) {
+            return Err(Error::Identity);
+        }
+        self.check_deadline(now)?;
+        if let Some(flight) = self.flight {
+            return if flight.ticket == ticket {
+                Ok(None)
+            } else {
+                Err(Error::Identity)
+            };
+        }
+        let reply = self
+            .boot
+            .take_diagnostic_reply(ticket)
+            .ok_or(Error::Response)?;
+        self.diagnostic = None;
+        Ok(Some(reply))
+    }
+
+    /// Permanently end ordinary dispatch and advance WLAN retirement.
+    /// Only the original start response, if outstanding, may advance to
+    /// mode-on. No startup or memory operation is initiated here.
+    ///
+    /// # Errors
+    /// Rejects lost or uncertain service state, expired commands, and
+    /// failures preparing or publishing the exact OFF transaction.
+    pub fn stop<E>(
+        &mut self,
+        now: u64,
+        out: &mut [u8],
+        send: impl FnOnce(Identity, &[u8]) -> Result<(), E>,
+    ) -> Result<StopProgress, PublishError<E>> {
+        self.retiring = true;
+        if self.closed {
+            return Err(PublishError::Protocol(Error::Identity));
+        }
+        // An issued diagnostic must be consumed by its exact caller
+        // before OFF can close the firmware diagnostic transport. Even
+        // if that caller abandoned the ticket, do not lose its deadline.
+        if self.diagnostic.is_some() {
+            self.check_deadline(now).map_err(PublishError::Protocol)?;
+            return Err(PublishError::Protocol(Error::Busy));
+        }
+        match self.boot.phase() {
+            Phase::Faulted | Phase::Lost => Err(PublishError::Protocol(Error::Identity)),
+            Phase::Stopped => self
+                .boot
+                .off()
+                .map(|off| StopProgress::Complete(StopOutcome::Off(off)))
+                .ok_or(PublishError::Protocol(Error::Identity)),
+            Phase::Mode if self.flight.is_some() => {
+                self.check_deadline(now).map_err(PublishError::Protocol)?;
+                Ok(StopProgress::Waiting)
+            }
+            Phase::AwaitHif | Phase::Running => {
+                self.check_deadline(now).map_err(PublishError::Protocol)?;
+                if self.flight.is_none() {
+                    let (ticket, length) = self
+                        .boot
+                        .prepare_stop(out)
+                        .map_err(|error| PublishError::Protocol(error.into()))?;
+                    self.publish_command(ticket, &out[..length], now, send)?;
+                }
+                Ok(StopProgress::Waiting)
+            }
+            _ => Ok(StopProgress::Complete(StopOutcome::Unstarted)),
+        }
+    }
+
+    /// Receive retirement responses without dispatching firmware indications
+    /// into startup or upper-layer callbacks.
+    ///
+    /// # Errors
+    /// Rejects a different service, expired transaction or invalid response.
+    pub fn receive_stopping(
+        &mut self,
+        origin: Identity,
+        datagram: Datagram<'_>,
+        now: u64,
+    ) -> Result<(), Error> {
+        if self.closed || !self.retiring || origin != self.boot.identity() {
+            return Err(Error::Identity);
+        }
+        if !matches!(
+            self.boot.phase(),
+            Phase::Mode | Phase::AwaitHif | Phase::Running
+        ) {
+            // Earlier startup operations cannot become retirement work.
+            return Ok(());
+        }
+        self.check_deadline(now)?;
+        match datagram.header.kind {
+            Kind::Response => self.response(origin, datagram).map(|_| ()),
+            Kind::Indication => Ok(()),
+            Kind::Request => Err(Error::Request),
+        }
     }
 
     fn response<'a>(
@@ -245,7 +437,7 @@ impl<B: AsRef<[u8]>> Lane<B> {
         datagram: Datagram<'a>,
         now: u64,
     ) -> Result<Event<'a>, Error> {
-        if self.closed || origin != self.boot.identity() {
+        if self.closed || self.retiring || origin != self.boot.identity() {
             return Err(Error::Identity);
         }
         self.check_deadline(now)?;

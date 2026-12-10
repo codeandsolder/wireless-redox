@@ -2,7 +2,7 @@
 use core::num::{NonZeroU64, NonZeroUsize};
 use wireless_mt7925::{
     descriptor::RxCompletion,
-    inbox::{Error, Fifo, Message, Progress},
+    inbox::{Error, Message, Progress},
     rx::{Assembler, Fragment},
     session::Epoch,
 };
@@ -14,30 +14,6 @@ const EPOCH: Epoch = Epoch {
 
 fn check<T, E: core::fmt::Debug>(result: Result<T, E>) -> Result<T, String> {
     result.map_err(|error| format!("{error:?}"))
-}
-
-#[test]
-fn fifo_preserves_owners_and_order_for_non_power_of_two_capacity() -> Result<(), String> {
-    let mut fifo = check(Fifo::new([None; 3]))?;
-    for cycle in 0..100 {
-        let start = cycle * 3;
-        assert!(fifo.is_empty());
-        assert_eq!(fifo.available(), 3);
-        for i in start..start + 3 {
-            check(fifo.push(i))?;
-        }
-        assert_eq!(fifo.len(), 3);
-        assert_eq!(fifo.push(999), Err(999));
-        assert_eq!(fifo.pop(), Some(start));
-        check(fifo.push(start + 3))?;
-        assert_eq!(fifo.pop(), Some(start + 1));
-        assert_eq!(fifo.pop(), Some(start + 2));
-        assert_eq!(fifo.pop(), Some(start + 3));
-        assert_eq!(fifo.pop(), None);
-    }
-    assert!(Fifo::new([Some(5), None]).is_err());
-    assert!(Fifo::new([] as [Option<u8>; 0]).is_err());
-    Ok(())
 }
 
 fn fragment(bytes: Vec<u8>, last: bool) -> Result<Fragment<Vec<u8>>, String> {

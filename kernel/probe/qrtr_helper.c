@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <linux/jiffies.h>
 #include <linux/net.h>
 #include <linux/qrtr.h>
 #include <linux/slab.h>
 #include <net/net_namespace.h>
 #include <net/sock.h>
+
+#include "qrtr_helper.h"
 
 struct wireless_redox_qrtr {
 	struct socket *sock;
@@ -14,14 +17,6 @@ struct wireless_redox_qrtr {
 	bool attached;
 };
 
-int wireless_redox_qrtr_create(void **handle, u32 *node);
-int wireless_redox_qrtr_attach(void *handle, void *cookie, void (*wake)(void *));
-int wireless_redox_qrtr_send(void *handle, u32 node, u32 port,
-			    const u8 *bytes, size_t len);
-int wireless_redox_qrtr_receive(void *handle, u8 *bytes, size_t capacity,
-			       u32 *node, u32 *port);
-void wireless_redox_qrtr_detach(void *handle);
-void wireless_redox_qrtr_destroy(void *handle);
 
 static void wireless_redox_qrtr_wake(struct sock *sk)
 {
@@ -111,8 +106,6 @@ int wireless_redox_qrtr_send(void *handle, u32 node, u32 port,
 	struct kvec vec = { .iov_base = (void *)bytes, .iov_len = len };
 	int ret;
 
-	if (!owner->attached)
-		return -ESHUTDOWN;
 	ret = kernel_sendmsg(owner->sock, &msg, &vec, 1, len);
 	if (ret < 0)
 		return ret;
@@ -130,8 +123,6 @@ int wireless_redox_qrtr_receive(void *handle, u8 *bytes, size_t capacity,
 	struct kvec vec = { .iov_base = bytes, .iov_len = capacity };
 	int ret;
 
-	if (!owner->attached)
-		return -ESHUTDOWN;
 	ret = kernel_recvmsg(owner->sock, &msg, &vec, 1, capacity, MSG_DONTWAIT);
 	if (ret < 0)
 		return ret;
@@ -142,6 +133,29 @@ int wireless_redox_qrtr_receive(void *handle, u8 *bytes, size_t capacity,
 	*node = address.sq_node;
 	*port = address.sq_port;
 	return ret;
+}
+
+/* The ordinary wake callback has been joined and the socket's original
+ * callbacks restored. Wait on the actual socket receive/error queue.
+ * The exclusive Rust owner retains the socket and checks its original
+ * absolute command deadline again after waking.
+ */
+int wireless_redox_qrtr_wait(void *handle, u32 timeout_ms)
+{
+	struct wireless_redox_qrtr *owner = handle;
+	struct sock *sk = owner->sock->sk;
+	long result;
+
+	if (owner->attached || !timeout_ms)
+		return -EINVAL;
+	/* sock_def_readable/error_report wake TASK_INTERRUPTIBLE waiters. */
+	result = wait_event_interruptible_timeout(
+		*sk_sleep(sk),
+		!skb_queue_empty_lockless(&sk->sk_receive_queue) ||
+		READ_ONCE(sk->sk_err) ||
+		(READ_ONCE(sk->sk_shutdown) & RCV_SHUTDOWN),
+		msecs_to_jiffies(timeout_ms));
+	return result < 0 ? (int)result : 0;
 }
 
 void wireless_redox_qrtr_detach(void *handle)

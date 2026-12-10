@@ -15,13 +15,13 @@ use kernel::{
 };
 use wireless_ath12k::{
     firmware_boot::{HostSettings, M3Loader, MemoryMode, Phase},
-    qmi::{Datagram, Kind, MessageId},
+    qmi::{Datagram, Kind, MessageId, diagnostic},
     qmi_download::MAX_DATAGRAM_BYTES,
     qmi_session::{Identity, Ticket},
     qmi_target::{Image, TargetResponse},
-    qrtr::Event as QrtrEvent,
+    qrtr::{Event as QrtrEvent, Phase as SocketPhase},
     transport::BootIdentity,
-    wlfw::{self, Backlog, Deferred, Event, Lane},
+    wlfw::{self, Backlog, Deferred, Event, Lane, StopOutcome, StopProgress},
 };
 
 use super::{
@@ -81,8 +81,9 @@ pub(crate) trait Control: Send + 'static {
     type Protocol: htc::Protocol;
     /// Progress upper-layer operations only after all native WMI/HTT,
     /// packet, LMAC and NAPI startup steps have completed across the group.
-    /// Runs under the group publication gate: do not reenter it or join
-    /// callbacks. Return true only if another pass can progress.
+    /// Runs under the upper runtime gate, not the lower group mutex.
+    /// May borrow lower group state through HIF; never reenter this gate
+    /// or synchronously join callbacks. Return true only if another pass can progress.
     fn runtime(&mut self, hif: &hif_start::Owner<Self::Protocol>) -> Result<bool>;
     /// Explicit RX decapsulation policy; independent of factory-test metadata.
     fn decap(&self) -> wireless_ath12k::wmi_init::Decap;
@@ -317,7 +318,7 @@ impl<C: Control> Engine<C> {
                     hif_start::Progress::Advanced => Ok(true),
                     hif_start::Progress::Runtime => self
                         .group
-                        .startup(boot.identity().boot, |_, _| self.control.runtime(&self.hif))?
+                        .runtime(boot.identity().boot, || self.control.runtime(&self.hif))?
                         .map_err(Failure::Kernel),
                 };
             }
@@ -336,12 +337,16 @@ impl<C: Control> Engine<C> {
         Ok(true)
     }
 
+    fn quiesce(&mut self) {
+        self.hif.detach_wake();
+        self.backlog = Backlog::new();
+    }
+
     fn close(&mut self) {
         if let Some(lane) = &mut self.lane {
             let _ = lane.close();
         }
-        self.hif.detach_wake();
-        self.backlog = Backlog::new();
+        self.quiesce();
     }
 
     fn origin(&self) -> Option<Identity> {
@@ -353,12 +358,129 @@ struct State<C: Control> {
     engine: Engine<C>,
     socket: Option<Socket<Worker<C>>>,
     receive: KVVec<u8>,
+    joined: bool,
 }
 
 impl<C: Control> State<C> {
+    fn quiesce(&mut self) {
+        if let Some(socket) = &mut self.socket {
+            socket.detach_wake();
+        }
+        self.engine.quiesce();
+    }
+
     fn close(&mut self) {
         drop(self.socket.take());
         self.engine.close();
+    }
+
+    // Both retirement operations own this original service after wake
+    // detachment. They consume only retirement responses, never dispatch
+    // startup or upper callbacks. A receive failure permanently closes the
+    // lane because its published command cannot be safely retried.
+    fn receive_retiring(
+        lane: &mut Lane<File>,
+        socket: &mut Socket<Worker<C>>,
+        receive: &mut [u8],
+        epoch: Instant<Monotonic>,
+    ) -> Outcome<()> {
+        let result = (|| {
+            match socket.receive(receive).map_err(Failure::Receive)? {
+                Some(QrtrEvent::Data { origin, datagram }) => {
+                    lane.receive_stopping(origin, datagram, elapsed_ms(epoch))?;
+                }
+                Some(QrtrEvent::Ignore) => (),
+                Some(QrtrEvent::Connected(_) | QrtrEvent::Lost(_)) => return Err(ENODEV.into()),
+                None => {
+                    let now = elapsed_ms(epoch);
+                    lane.check_deadline(now)?;
+                    let deadline = lane.deadline().ok_or(EINVAL)?;
+                    let remaining = u32::try_from(deadline.saturating_sub(now).max(1))
+                        .map_err(|_| EOVERFLOW)?;
+                    socket.wait_retirement(remaining)?;
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = lane.close();
+        }
+        result
+    }
+
+    // Both the original socket and the lane must identify the same
+    // running service after the group producer join. No identity can
+    // be reconstructed from a device ID, QRTR node or a later OFF reply.
+    fn diagnostic_origin(&self) -> Result<Identity> {
+        if !self.joined || !self.engine.group.admission().drained() {
+            return Err(EBUSY);
+        }
+        let origin = self
+            .engine
+            .lane
+            .as_ref()
+            .and_then(Lane::diagnostic_origin)
+            .ok_or(ENODEV)?;
+        if self.socket.as_ref().map(Socket::phase) != Some(SocketPhase::Connected(origin)) {
+            return Err(ENODEV);
+        }
+        Ok(origin)
+    }
+
+    // Only the original joined service may perform pre-OFF diagnostics.
+    // A reply is evidence of that command, not of physical quiescence.
+    fn diagnostic(
+        &mut self,
+        origin: Identity,
+        command: diagnostic::Command,
+    ) -> Outcome<diagnostic::Reply> {
+        if self.diagnostic_origin()? != origin {
+            return Err(EINVAL.into());
+        }
+        let lane = self.engine.lane.as_mut().ok_or(ENODEV)?;
+        let socket = self.socket.as_mut().ok_or(ENODEV)?;
+        let epoch = self.engine.epoch;
+        let ticket = lane
+            .begin_diagnostic(
+                origin,
+                command,
+                elapsed_ms(epoch),
+                &mut self.engine.output,
+                |origin, bytes| socket.send_command(origin, bytes),
+            )
+            .map_err(Failure::Publish)?;
+        loop {
+            if let Some(reply) = lane.diagnostic_reply(ticket, elapsed_ms(epoch))? {
+                return Ok(reply);
+            }
+            Self::receive_retiring(lane, socket, &mut self.receive, epoch)?;
+        }
+    }
+
+    // Called only after both queued work items and socket callbacks joined.
+    // The closed group gate excludes normal dispatch. Retirement owns the
+    // original service and its deadlines, without another lookup or socket.
+    fn stop(&mut self) -> Outcome<StopOutcome> {
+        if !self.joined || self.engine.group.admission().is_open() {
+            return Err(EBUSY.into());
+        }
+        let Some(lane) = &mut self.engine.lane else {
+            return Ok(StopOutcome::Unstarted);
+        };
+        let socket = self.socket.as_mut().ok_or(ENODEV)?;
+        loop {
+            let progress = lane
+                .stop(
+                    elapsed_ms(self.engine.epoch),
+                    &mut self.engine.output,
+                    |origin, bytes| socket.send_command(origin, bytes),
+                )
+                .map_err(Failure::Publish)?;
+            if let StopProgress::Complete(outcome) = progress {
+                return Ok(outcome);
+            }
+            Self::receive_retiring(lane, socket, &mut self.receive, self.engine.epoch)?;
+        }
     }
 
     fn pass(&mut self, worker: &Worker<C>) -> Outcome<bool> {
@@ -371,6 +493,11 @@ impl<C: Control> State<C> {
             }
             if !self.engine.group.active() {
                 return Err(ENODEV.into());
+            }
+            // A lookup may wake before the first firmware boot attempt.
+            // Leave all datagrams queued; activation wakes every member.
+            if !self.engine.group.activated() {
+                return Ok(false);
             }
             let now = worker.now();
             if let Some(lane) = &mut self.engine.lane {
@@ -460,7 +587,7 @@ impl<C: Control> Worker<C> {
         *self.closed.lock() = true;
         let origin = state.engine.origin();
         let first = state.engine.group.fail(self.boot);
-        state.close();
+        state.quiesce();
         if first {
             state.engine.control.failed(self.boot, origin, reason);
         }
@@ -507,11 +634,26 @@ impl<C: Control> WorkItem<1> for Worker<C> {
     }
 }
 
+/// The original service is retained after normal callbacks join. Its final
+/// mode transaction is not a physical DMA-fence witness.
+pub(crate) trait Retirement: Send + Sync {
+    fn boot(&self) -> BootIdentity;
+    fn close(&self);
+    fn join(&self) -> Result;
+    fn diagnostic_origin(&self) -> Result<Identity>;
+    fn diagnostic(
+        &self,
+        origin: Identity,
+        command: diagnostic::Command,
+    ) -> Result<diagnostic::Reply>;
+    fn stop(&self) -> Result<StopOutcome>;
+    fn finish(&self) -> Result;
+}
+
 /// The recovery owner closes and joins this concrete callback registration
 /// before stopping firmware or releasing the original platform mappings.
-pub(crate) trait Callbacks<P: htc::Protocol>: Send + Sync {
+pub(crate) trait Callbacks<P: htc::Protocol>: Retirement {
     fn start(&self, firmware: &remoteproc::UserPd, incarnation: NonZeroU64) -> Result;
-    fn boot(&self) -> BootIdentity;
     fn uses(
         &self,
         resources: &platform_resources::Owner,
@@ -519,12 +661,10 @@ pub(crate) trait Callbacks<P: htc::Protocol>: Send + Sync {
         group: &wlfw_group::Group,
         hif: &hif_start::Owner<P>,
     ) -> bool;
-    fn close(&self);
-    fn join(&self) -> Result;
 }
 
 /// Single owned service registration. Retained by recovery even if startup
-/// fails. The socket callback holds a worker Arc; close breaks that cycle.
+/// fails. The socket holds a worker Arc; finish or Drop breaks that cycle.
 pub(crate) struct Registration<C: Control> {
     worker: Arc<Worker<C>>,
     hif: hif_start::Owner<C::Protocol>,
@@ -542,6 +682,8 @@ impl<C: Control> wlfw_group::Kick for GroupWake<C> {
 }
 
 impl<C: Control> Registration<C> {
+    // Isolate the original worker construction from physical member assembly.
+    #[inline(never)]
     pub(crate) fn new(
         resources: platform_resources::Owner,
         memory: firmware_memory::Group,
@@ -584,6 +726,7 @@ impl<C: Control> Registration<C> {
             },
             socket: None,
             receive,
+            joined: false,
         };
         let worker = Arc::pin_init(
             pin_init!(Worker {
@@ -634,7 +777,7 @@ impl<C: Control> Registration<C> {
             return Err(EBUSY);
         }
         let mut socket = Socket::new(self.worker.boot, incarnation, instance, self.worker.clone())?;
-        if let Err(error) = self.group.publish(self.worker.boot, || socket.start())? {
+        if let Err(error) = self.group.lookup(self.worker.boot, || socket.start())? {
             self.worker.fail(&mut state, Failure::Kernel(error));
             return Err(error);
         }
@@ -652,10 +795,6 @@ impl<C: Control> Callbacks<C::Protocol> for Registration<C> {
     fn start(&self, firmware: &remoteproc::UserPd, incarnation: NonZeroU64) -> Result {
         Registration::start(self, firmware, incarnation)
     }
-    fn boot(&self) -> BootIdentity {
-        self.worker.boot
-    }
-
     fn uses(
         &self,
         resources: &platform_resources::Owner,
@@ -668,12 +807,18 @@ impl<C: Control> Callbacks<C::Protocol> for Registration<C> {
             && self.memory.same_group(memory)
             && self.group.same_group(group)
     }
+}
+
+impl<C: Control> Retirement for Registration<C> {
+    fn boot(&self) -> BootIdentity {
+        self.worker.boot
+    }
 
     fn close(&self) {
         // Do not hold the spin gate while waiting for the worker mutex or
         // detaching the socket callback. No new work can queue after close.
         *self.worker.closed.lock() = true;
-        self.worker.state.lock().close();
+        self.worker.state.lock().quiesce();
         self.group.detach(self.worker.boot);
     }
 
@@ -684,6 +829,46 @@ impl<C: Control> Callbacks<C::Protocol> for Registration<C> {
         // Flushing, not canceling, reclaims the queued Rust Arc owners.
         flush(&self.worker.timer);
         flush(&self.worker.receive);
+        self.worker.state.lock().joined = true;
+        Ok(())
+    }
+
+    fn diagnostic_origin(&self) -> Result<Identity> {
+        self.worker.state.lock().diagnostic_origin()
+    }
+
+    fn diagnostic(
+        &self,
+        origin: Identity,
+        command: diagnostic::Command,
+    ) -> Result<diagnostic::Reply> {
+        self.worker
+            .state
+            .lock()
+            .diagnostic(origin, command)
+            .map_err(|reason| {
+                pr_warn!(
+                    "ath12k pre-OFF diagnostic failed: {:?} {:?}\n",
+                    command,
+                    reason
+                );
+                EIO
+            })
+    }
+
+    fn stop(&self) -> Result<StopOutcome> {
+        self.worker.state.lock().stop().map_err(|reason| {
+            pr_warn!("ath12k WLAN retirement failed: {:?}\n", reason);
+            EIO
+        })
+    }
+
+    fn finish(&self) -> Result {
+        let mut state = self.worker.state.lock();
+        if !state.joined {
+            return Err(EBUSY);
+        }
+        state.close();
         Ok(())
     }
 }
@@ -692,5 +877,6 @@ impl<C: Control> Drop for Registration<C> {
     fn drop(&mut self) {
         self.close();
         let _ = self.join();
+        let _ = self.finish();
     }
 }

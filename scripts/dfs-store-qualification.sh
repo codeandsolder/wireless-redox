@@ -76,6 +76,10 @@ verify_deferred() {
     for marker in NON-DFS\ ADMISSION MISSING\ RETAINED RECOVERY; do
         test "$(rg -c "DFS STORE DEFERRED $marker PASS" "$1")" -eq "$2"
     done
+    test "$(rg -c 'DFS STORE WAVE7 PHYSICAL SWITCH PASS' "$1")" -eq "$2"
+    test "$(rg -c 'DFS STORE WAVE7 PERSISTENT PREBOOT PASS' "$1")" -eq "$2"
+    test "$(rg -c 'DFS STORE WAVE7 LATE JOURNAL MISSING PASS' "$1")" -eq "$2"
+    test "$(rg -c 'DFS STORE WAVE7 LATE JOURNAL RECOVERY PASS' "$1")" -eq "$2"
 }
 
 for boot in first second; do

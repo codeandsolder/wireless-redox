@@ -634,6 +634,14 @@ pub(crate) struct SegmentDma<M> {
 
 pub(crate) type Owner<M> = tx_aggregate::Owner<Mapped<M>, SegmentDma<M>>;
 
+/// The original charge is available for both physical owner variants.
+pub(crate) fn charge<M>(owner: &Owner<M>) -> &Charge<M> {
+    match owner {
+        Owner::Packet(packet) => packet.charge(),
+        Owner::Segment(segment) => &segment.extension().aggregate.charge,
+    }
+}
+
 /// The packet and one accounting charge are returned only after the final
 /// terminal segment. A single segment's rate metadata is not the aggregate's.
 pub(crate) struct Completed<M> {

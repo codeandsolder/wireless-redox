@@ -230,6 +230,7 @@ impl Prepared {
 
     /// Share private resources before any firmware or socket publication.
     /// Last-owner drop still rolls back this unpublished acquisition.
+    #[inline(never)]
     pub(crate) fn share_private(self) -> Result<Owner> {
         let shared = Arc::pin_init(
             pin_init!(Shared {
@@ -449,6 +450,21 @@ impl Owner {
                 return Err(EBUSY);
             }
             armed.1 = Retention::Exposed;
+            Ok(())
+        })
+    }
+
+    /// Return the original resource owner to private destruction.
+    /// # Safety
+    /// Firmware ingress never opened, no boot was attempted and the original
+    /// preboot callbacks have joined. The caller retains the group until
+    /// every member has completed this rollback.
+    pub(super) unsafe fn cancel_unbooted(&self) -> Result {
+        self.with(|armed| {
+            if armed.1 == Retention::Released || armed.0.memory.is_some() {
+                return Err(EBUSY);
+            }
+            armed.1 = Retention::Private;
             Ok(())
         })
     }

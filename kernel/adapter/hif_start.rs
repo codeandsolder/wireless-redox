@@ -115,6 +115,7 @@ struct Storage {
 }
 
 impl Storage {
+    #[inline(never)]
     fn allocate(device: &Device<Bound>, boot: BootIdentity) -> Result<Self> {
         let prepared = storage(SLOTS, |index| {
             let bytes = if index == 0 {
@@ -559,7 +560,6 @@ enum Stage {
     Register,
     WaitBound,
     Lmac,
-    DfsOffload,
     WaitPublished,
     WaitEnabled,
     Runtime,
@@ -776,6 +776,7 @@ impl<P: htc::Protocol> Clone for Owner<P> {
 
 impl<P: htc::Protocol> Owner<P> {
     /// Acquire before starting firmware, using the original bound device.
+    #[inline(never)]
     pub(crate) fn prepare(
         bound: &Device<Bound>,
         resources: &platform_resources::Owner,
@@ -1288,19 +1289,9 @@ impl<P: htc::Protocol> Owner<P> {
                 {
                     return Err(EINVAL.into());
                 }
-                state.stage = Stage::DfsOffload;
-                Ok(Progress::Advanced)
-            }
-            Stage::DfsOffload => {
-                if let Some(pending) = state
-                    .controller
-                    .prepare_dfs_offload()
-                    .map_err(Failure::Prepare)?
-                {
-                    // Pinned stock ath12k enables offload at PDEV startup.
-                    // No firmware ACK is defined for this command.
-                    return Self::stage_command(&mut state, pending, None, now());
-                }
+                // PDEV DFS offload belongs to the qualified RF owner,
+                // not generic transport bring-up. Discovery has no detector
+                // authority, and CE publication is not a detector ACK.
                 group.observe_runtime(self.boot(), GroupStage::Published)?;
                 state.stage = Stage::WaitPublished;
                 Ok(Progress::Advanced)
@@ -1478,30 +1469,42 @@ impl<P: htc::Protocol> Owner<P> {
     }
 
     pub(super) fn join(&self) -> Result {
-        let mut state = self.0.state.lock();
-        if !state.closed {
-            return Err(EBUSY);
-        }
-        if let Some(hif) = &mut state.hif {
-            hif.join()?;
-        }
-        if let Some(runtime) = state.datapath.as_mut().and_then(|dp| dp.runtime.as_mut()) {
-            runtime.join()?;
-        }
-        state.joined = true;
+        let controller = {
+            let mut state = self.0.state.lock();
+            if !state.closed {
+                return Err(EBUSY);
+            }
+            if let Some(hif) = &mut state.hif {
+                hif.join()?;
+            }
+            if let Some(runtime) = state.datapath.as_mut().and_then(|dp| dp.runtime.as_mut()) {
+                runtime.join()?;
+            }
+            state.controller.clone()
+        };
+        // CE producers have joined. The original process dispatcher may
+        // join upper-layer receipts, so never flush it under the HIF mutex.
+        controller.join_delivery()?;
+        self.0.state.lock().joined = true;
         Ok(())
     }
 
     pub(super) fn drain<'a>(&'a self, proof: &'a Quiesced) -> Result<Drained<'a, P>> {
+        let controller = {
+            let mut state = self.0.state.lock();
+            if !state.joined || !proof.contains(self.boot()) {
+                return Err(EBUSY);
+            }
+            if let Some(hif) = &mut state.hif {
+                hif.drain(proof).map_err(|_| EIO)?;
+            }
+            state.storage.drain(proof)?;
+            state.controller.clone()
+        };
+        // Fenced management retirement delivers original CPU owners to
+        // the upper protocol. The single recovery cursor owns this phase.
+        controller.drain_management(proof)?;
         let mut state = self.0.state.lock();
-        if !state.joined || !proof.contains(self.boot()) {
-            return Err(EBUSY);
-        }
-        if let Some(hif) = &mut state.hif {
-            hif.drain(proof).map_err(|_| EIO)?;
-        }
-        state.storage.drain(proof)?;
-        state.controller.drain_management(proof)?;
         if let Some(runtime) = state.datapath.as_mut().and_then(|dp| dp.runtime.as_mut()) {
             runtime.drain(proof)?;
         }

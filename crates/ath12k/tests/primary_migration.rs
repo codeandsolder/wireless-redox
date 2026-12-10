@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/quiescence_inventory.rs"]
+mod quiescence_inventory;
+
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ath12k::{
     htt::{MloPeerMap, PeerMap},
@@ -647,30 +650,12 @@ fn failed_route_install_or_peer_deletion_retains_recovery() -> Result<(), String
     })
 }
 
-struct SimulatedFence;
-impl platform::Ops for SimulatedFence {
-    type Error = ();
-    fn shutdown(&mut self, _: BootIdentity, _: platform::Shutdown) -> Result<(), ()> {
-        Ok(())
-    }
-    fn drain(&mut self, _: BootIdentity, _: &platform::Quiesced) -> Result<(), ()> {
-        Ok(())
-    }
-    fn drain_group(&mut self, _: &platform::DevicesDrained<'_>) -> Result<(), ()> {
-        Ok(())
-    }
-    fn release(&mut self, _: BootIdentity, _: &platform::GroupDrained<'_>) -> Result<(), ()> {
-        Ok(())
-    }
-}
 fn physical_fence(
     boots: &[Option<BootIdentity>; platform::MAX_DEVICES],
 ) -> Result<Recovery, String> {
-    let mut recovery = Recovery::new(&checked(Inventory::new(boots))?);
-    while recovery.quiesced().is_none() {
-        checked(recovery.advance(&mut SimulatedFence))?;
-    }
-    Ok(recovery)
+    Ok(quiescence_inventory::fenced_inventory(&checked(
+        Inventory::new(boots),
+    )?))
 }
 #[test]
 fn physical_reset_requires_both_original_boots() -> Result<(), String> {

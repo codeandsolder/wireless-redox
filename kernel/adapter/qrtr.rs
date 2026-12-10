@@ -34,6 +34,8 @@ unsafe extern "C" {
         node: *mut u32,
         port: *mut u32,
     ) -> c_int;
+    fn wireless_redox_qrtr_wait(handle: *mut c_void, timeout_ms: u32) -> c_int;
+    fn wireless_redox_qrtr_detach(handle: *mut c_void);
     fn wireless_redox_qrtr_destroy(handle: *mut c_void);
 }
 
@@ -232,6 +234,26 @@ impl<W: Wake> Socket<W> {
             }
             Ok(event) => Ok(Some(event)),
             Err(reason) => Err(self.connection_failure(ConnectionError::Discovery(reason))),
+        }
+    }
+
+    /// Wait for original receive data or socket error after wake detachment.
+    /// Only the retirement owner calls this; it owns the socket until the
+    /// wait returns and supplies the remaining original command deadline.
+    pub(super) fn wait_retirement(&self, timeout_ms: u32) -> Result {
+        let raw = self.handle.as_ref().ok_or(ENODEV)?.0.as_ptr();
+        // SAFETY: exclusive process owner, original socket retained.
+        // The helper refuses a socket with an attached wake callback.
+        status(unsafe { wireless_redox_qrtr_wait(raw, timeout_ms) })
+    }
+
+    /// Join the original wake callbacks without changing the selected
+    /// service or destroying its socket. The serialized retirement owner
+    /// may still exchange the final WLAN OFF transaction.
+    pub(super) fn detach_wake(&mut self) {
+        if let Some(handle) = &self.handle {
+            // SAFETY: the unique process owner retains the socket and wake Arc.
+            unsafe { wireless_redox_qrtr_detach(handle.0.as_ptr()) };
         }
     }
 
