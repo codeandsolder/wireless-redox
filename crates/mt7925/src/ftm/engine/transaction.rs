@@ -29,6 +29,17 @@ pub struct EngineOwner {
     pub report: NonZeroU64,
 }
 
+/// Indexed selector readback capability of the owned physical engine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelectorReadback {
+    /// Read the physical selector whenever the algorithm needs it.
+    Live,
+    /// Under exclusive ownership, reads echo the last successful write
+    /// with command bit 4 cleared. The backend must establish this
+    /// property for the actual silicon/route before opting in.
+    CommandBitCleared,
+}
+
 /// Register access by the exclusive owner of a live timing report.
 ///
 /// The platform must serialize the physical PHY, both receive banks and
@@ -45,6 +56,9 @@ pub trait EngineIo {
     /// # Errors
     /// The latch, route, power state or ownership epoch is no longer valid.
     fn verify_owner(&mut self) -> Result<EngineOwner, Self::Error>;
+
+    /// Report the verified selector semantics for this owned engine.
+    fn selector_readback(&self) -> SelectorReadback;
 
     /// Read one device physical register.
     ///
@@ -119,6 +133,8 @@ pub enum EngineFault<E> {
     ReportChanged,
     /// The transaction has already terminated.
     Terminated,
+    /// Physical selector readback disagrees with the verified write model.
+    SelectorChanged,
     /// Physical register access failed.
     Io(E),
     /// A busy-poll operation or the whole transaction exhausted its budget.
@@ -151,6 +167,8 @@ struct Transaction<'a, I> {
     io: &'a mut I,
     banks: Banks,
     owner: EngineOwner,
+    selector_shadow: Option<u32>,
+    readback: SelectorReadback,
 }
 
 impl<I: EngineIo> Transaction<'_, I> {
@@ -162,15 +180,47 @@ impl<I: EngineIo> Transaction<'_, I> {
         if owner.report != self.owner.report {
             return Err(EngineFault::ReportChanged);
         }
+        self.check_selector()
+    }
+
+    fn check_selector(&mut self) -> ResultOf<I, ()> {
+        // Never carry predictions across a batch or a failed access.
+        if let Some(expected) = self.selector_shadow.take() {
+            let actual = self
+                .io
+                .read(self.banks.indexed_ports()[0])
+                .map_err(EngineFault::Io)?;
+            if actual != expected {
+                self.readback = SelectorReadback::Live;
+                return Err(EngineFault::SelectorChanged);
+            }
+        }
         Ok(())
     }
 
     fn read(&mut self, address: u32) -> ResultOf<I, u32> {
+        if address == self.banks.indexed_ports()[0]
+            && let Some(value) = self.selector_shadow
+        {
+            return Ok(value);
+        }
         self.io.read(address).map_err(EngineFault::Io)
     }
 
     fn write(&mut self, address: u32, value: u32) -> ResultOf<I, ()> {
-        self.io.write(address, value).map_err(EngineFault::Io)
+        let selector = address == self.banks.indexed_ports()[0];
+        if selector {
+            self.selector_shadow = None;
+        } else {
+            // Other register writes can change the engine state. Close
+            // this shadow interval before the write, including resets.
+            self.check_selector()?;
+        }
+        self.io.write(address, value).map_err(EngineFault::Io)?;
+        if selector && self.readback == SelectorReadback::CommandBitCleared {
+            self.selector_shadow = Some(value & !0x10);
+        }
+        Ok(())
     }
 
     fn change(&mut self, change: RegisterChange) -> ResultOf<I, ()> {
@@ -539,7 +589,10 @@ impl EngineTransaction {
         self.phase = Phase::Done;
         let lost = matches!(
             &cause,
-            EngineFault::Ownership(_) | EngineFault::EpochChanged | EngineFault::ReportChanged
+            EngineFault::Ownership(_)
+                | EngineFault::EpochChanged
+                | EngineFault::ReportChanged
+                | EngineFault::SelectorChanged
         );
         if !self.modified {
             if lost || matches!(&cause, EngineFault::Io(_)) {
@@ -547,6 +600,8 @@ impl EngineTransaction {
             }
             return EngineFailure::Rejected(cause);
         }
+        tx.selector_shadow = None;
+        tx.readback = SelectorReadback::Live;
         let cleanup = tx.finish(true);
         if lost || cleanup.is_err() {
             self.history.residual = None;
@@ -569,10 +624,13 @@ impl EngineTransaction {
         if self.phase == Phase::Done {
             return Err(EngineFailure::Rejected(EngineFault::Terminated));
         }
+        let readback = io.selector_readback();
         let mut tx = Transaction {
             io,
             banks: self.input.banks,
             owner: self.owner,
+            selector_shadow: None,
+            readback,
         };
         if let Err(cause) = tx.verify() {
             return Err(self.interrupt(&mut tx, cause));
@@ -619,10 +677,13 @@ impl EngineTransaction {
             return Err(EngineFault::Terminated);
         }
         self.phase = Phase::Done;
+        let readback = io.selector_readback();
         let mut tx = Transaction {
             io,
             banks: self.input.banks,
             owner: self.owner,
+            selector_shadow: None,
+            readback,
         };
         let result = if self.modified {
             tx.finish(true)

@@ -16,7 +16,7 @@ const EPOCH: Epoch = Epoch {
 
 use wireless_mt7925::ftm::engine::{
     Banks, EngineFailure, EngineFault, EngineHistory, EngineInput, EngineIo, EngineOwner,
-    EngineProgress, EngineTransaction, measure,
+    EngineProgress, EngineTransaction, SelectorReadback, measure,
 };
 
 const STATUS: u32 = 0x830a_5e88;
@@ -56,6 +56,10 @@ struct Device {
     owned: bool,
     stuck: bool,
     empty_samples: bool,
+    readback: SelectorReadback,
+    selector_reads: usize,
+    selector_fault_at: Option<usize>,
+    write_log: Vec<(u32, u32)>,
 }
 
 impl Device {
@@ -85,6 +89,10 @@ impl Device {
             owned: true,
             stuck: false,
             empty_samples: false,
+            readback: SelectorReadback::Live,
+            selector_reads: 0,
+            selector_fault_at: None,
+            write_log: Vec::new(),
         }
     }
 
@@ -119,8 +127,18 @@ impl EngineIo for Device {
         }
     }
 
+    fn selector_readback(&self) -> SelectorReadback {
+        self.readback
+    }
+
     fn read(&mut self, address: u32) -> Result<u32, Self::Error> {
         self.verify_owner()?;
+        if address == SELECTOR {
+            self.selector_reads += 1;
+            if self.selector_fault_at == Some(self.selector_reads) {
+                return Ok(self.register(address) ^ 0x20);
+            }
+        }
         if address == STATUS {
             if self.busy != 0 {
                 if !self.stuck {
@@ -160,6 +178,7 @@ impl EngineIo for Device {
         self.verify_owner()?;
         let previous = self.register(address);
         self.writes += 1;
+        self.write_log.push((address, value));
         // Stock firmware writes bit 4 for each new indexed command;
         // sampled readback has bit 4 clear. Model that distinction,
         // not an assumed edge-trigger on bit 0 during selection.
@@ -485,6 +504,73 @@ fn empty_sample_bank_is_not_a_valid_zero_correction() -> Result<(), String> {
         })
     );
     assert_eq!(device.samples, (0..5).map(|i| (1, i)).collect::<Vec<_>>());
+    device.idle();
+    Ok(())
+}
+
+#[test]
+fn verified_selector_shadow_preserves_physical_writes_and_samples() -> Result<(), String> {
+    let run = |readback| {
+        let mut device = Device::new();
+        device.readback = readback;
+        device.registers.insert(SELECTOR, 0x8b);
+        let owner = device
+            .verify_owner()
+            .map_err(|error| format!("{error:?}"))?;
+        let mut tx = EngineTransaction::new(
+            owner,
+            input()?,
+            EngineHistory::from_residual(EPOCH, 0),
+            20_000,
+        )
+        .map_err(|_| "transaction")?;
+        let result = loop {
+            match tx
+                .advance(&mut device, NonZeroU32::new(32).ok_or("batch")?)
+                .map_err(|error| format!("{error:?}"))?
+            {
+                EngineProgress::Pending => {}
+                EngineProgress::Complete(result) => break result,
+            }
+        };
+        device.idle();
+        Ok::<_, String>((device, result, tx.into_history()))
+    };
+    let (live, expected, history) = run(SelectorReadback::Live)?;
+    let (shadow, actual, actual_history) = run(SelectorReadback::CommandBitCleared)?;
+    assert_eq!(actual, expected);
+    assert_eq!(actual_history, history);
+    assert_eq!(shadow.write_log, live.write_log);
+    assert_eq!(shadow.samples, live.samples);
+    assert_eq!(shadow.waits, live.waits);
+    assert!(shadow.selector_reads * 4 < live.selector_reads);
+    Ok(())
+}
+
+#[test]
+fn divergent_selector_readback_rejects_measurement_and_discards_history() -> Result<(), String> {
+    let mut device = Device::new();
+    device.readback = SelectorReadback::CommandBitCleared;
+    device.selector_fault_at = Some(2);
+    let owner = device
+        .verify_owner()
+        .map_err(|error| format!("{error:?}"))?;
+    let mut tx = EngineTransaction::new(
+        owner,
+        input()?,
+        EngineHistory::from_residual(EPOCH, 0),
+        20_000,
+    )
+    .map_err(|_| "transaction")?;
+    assert_eq!(
+        tx.advance(&mut device, NonZeroU32::new(32).ok_or("batch")?),
+        Err(EngineFailure::Interrupted {
+            cause: EngineFault::SelectorChanged,
+            cleanup: Ok(())
+        })
+    );
+    assert_eq!(tx.into_history().residual(), None);
+    assert_eq!(device.stages, 0);
     device.idle();
     Ok(())
 }
