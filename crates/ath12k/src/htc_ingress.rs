@@ -120,6 +120,13 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Read-only echo event consumed by the original transport.
+    Echo {
+        /// Matching published receipt, absent for stale/unmatched replies.
+        receipt: Option<crate::wmi_echo::Receipt>,
+        /// Transmit pipe to poll after consumption.
+        poll_tx_pipe: u8,
+    },
     /// Calibration-version response consumed by the original transport.
     CalibrationVersion {
         /// Transmit pipe to poll after consumption.
@@ -242,6 +249,10 @@ impl Event {
                 payload: Extent::from_payload(8, payload),
                 poll_tx_pipe,
             },
+            Inbound::Echo {
+                receipt,
+                poll_tx_pipe,
+            } => Self::echo_event(receipt, poll_tx_pipe),
             Inbound::CalibrationVersion { poll_tx_pipe } => {
                 Self::CalibrationVersion { poll_tx_pipe }
             }
@@ -285,7 +296,7 @@ impl Event {
                 poll_tx_pipe,
             } => Self::Twt {
                 radio,
-                payload: Self::htc_payload_extent(payload),
+                payload: Extent::from_payload(8, payload),
                 observation,
                 poll_tx_pipe,
             },
@@ -339,6 +350,13 @@ impl Event {
             radio,
             metadata: received.metadata(),
             frame: Extent::from_payload(8 + received.offset(), received.bytes()),
+            poll_tx_pipe,
+        }
+    }
+
+    const fn echo_event(receipt: Option<crate::wmi_echo::Receipt>, poll_tx_pipe: u8) -> Self {
+        Self::Echo {
+            receipt,
             poll_tx_pipe,
         }
     }
