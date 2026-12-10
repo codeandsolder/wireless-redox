@@ -201,7 +201,9 @@ impl<T: DrainWake + ?Sized> DrainWake for &T {
 }
 
 /// A producer activity that wakes exactly on the last return during
-/// a reversible pause. The owner must retain the original stable barrier.
+/// a reversible pause.
+///
+/// The owner must retain the original stable barrier.
 /// The pause consumer must install its notification before pausing and
 /// check its token for already-drained admission.
 #[derive(Debug)]
@@ -282,7 +284,9 @@ impl<A: Deref<Target = Admission>> OwnedPause<A> {
 }
 
 /// Ordinary upper runtime publication is deferred during the original
-/// paired UMAC handshake. This cursor is serialized by the group runtime
+/// paired UMAC handshake.
+///
+/// This cursor is serialized by the group runtime
 /// lock, independently of the still-live terminal CE/WLFW admission.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RuntimeRecovery {
