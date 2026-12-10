@@ -188,3 +188,126 @@ fn original_firmware_formats_preserve_signed_and_unsigned_fields() -> Result<(),
     );
     Ok(())
 }
+
+#[test]
+fn exact_physical_transport_control_and_independent_sequence() -> Result<(), Error> {
+    use wireless_mt7925::mcu::Sequence;
+    let capture = include_bytes!("fixtures/chip-config-test0.bin");
+    assert_eq!(&capture[..4], &380_u32.to_le_bytes());
+    let raw = &capture[4..];
+    let sequence = Sequence::new(8).ok_or(Error::Sequence)?;
+    let record = hminfo::captured_response(raw, sequence)?;
+    assert_eq!(record.data, b"string\0");
+    assert_eq!(record.text()?, "string");
+    assert_eq!((record.id, record.kind, record.response_type), (0, 1, 3));
+    assert_eq!(
+        hminfo::captured_response(raw, sequence.next()),
+        Err(Error::Sequence)
+    );
+    for len in 0..raw.len() {
+        assert!(hminfo::captured_response(&raw[..len], sequence).is_err());
+    }
+    for (offset, value) in [(0, 0), (32, 0), (36, 8), (38, 6), (52, 1), (54, 0), (55, 2)] {
+        let mut changed = raw.to_vec();
+        changed[offset] = value;
+        assert!(hminfo::captured_response(&changed, sequence).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_lab_probe_payload_and_native_header_match_stock_envelope() -> Result<(), Error> {
+    use wireless_mt7925::{
+        hminfo::{Probe, ProbeBand},
+        mcu::Sequence,
+    };
+    for (probe, expected) in [
+        (Probe::Control, &b"test 0\0"[..]),
+        (Probe::Global, &b"hminfo 0\0"[..]),
+        (Probe::Station(ProbeBand::Zero), &b"hminfo 1 0\0"[..]),
+        (Probe::Station(ProbeBand::One), &b"hminfo 1 1\0"[..]),
+        (Probe::Station(ProbeBand::Two), &b"hminfo 1 2\0"[..]),
+        (Probe::Airtime, &b"hminfo 2\0"[..]),
+        (Probe::Interference, &b"hminfo 3\0"[..]),
+        (Probe::Throughput, &b"hminfo 4\0"[..]),
+    ] {
+        let payload = probe.encode();
+        assert_eq!(&payload[..12], &[0, 0, 0, 0, 2, 0, 0x4c, 1, 0, 0, 1, 0]);
+        assert_eq!(
+            usize::from(u16::from_le_bytes([payload[12], payload[13]])),
+            expected.len()
+        );
+        assert_eq!(&payload[14..16], &[0, 0]);
+        assert_eq!(&payload[16..16 + expected.len()], expected);
+        assert!(payload[16 + expected.len()..].iter().all(|&b| b == 0));
+        let mut header = [0; 48];
+        let size = hminfo::PROBE_COMMAND
+            .encode_header(Sequence::FIRST, payload.len(), &mut header)
+            .map_err(|_| Error::Envelope)?;
+        assert_eq!(size, 48);
+        assert_eq!(header[34], 0x0e);
+        assert_eq!(header[39], 1);
+        assert_eq!(header[43], 6);
+        assert_eq!(u16::from_le_bytes([header[32], header[33]]), 352);
+    }
+    Ok(())
+}
+
+#[test]
+fn complete_snapshot_is_not_a_valid_prefix_or_duplicate_band() -> Result<(), Error> {
+    use hminfo::Snapshot;
+    let fixtures: [(Selector, &[u8], usize); 5] = [
+        (Selector::Global, b"\n\nHmTimerEn=1, HmAlgMode=2, SuppLink=0x5, LinkSts=3\nForcePlan=0, ForceObss=0,ForceBT=0\nplan=0, OBSS_Pcng=1, BT_Pcng=2/100, Noise_Pcng=3\nCurrPlan=1, LastPlan=2, BtRatio=3\nBcnRssiOffset[25/26/56]=-1/2/-3\nTimer is Pending 1\n", 6),
+        (Selector::Station, b"WlanIdx = 20, RfBand = 2, IsLongRange = 1 \nBeacon Rssi = -42, Data Rssi = -43, RxPhyRate = 100, TxPhyRate = 200, LongRangePhyRate = 30, BcnRssiBk4Probe=-44, BcnRssiBk4LngRange=-45, BcnRssiBk4PeakRange=-46\n", 2),
+        (Selector::Airtime, b"\n\nMode=1, UL=2, Threshold=250, TimerInterval = 500\nBandIdx=0, TxAirTimeInMs=7, RxAirTimeInMs=9\nBandIdx=1, TxAirTimeInMs=10, RxAirTimeInMs=11\nBandIdx=2, TxAirTimeInMs=12, RxAirTimeInMs=13\n", 4),
+        (Selector::Interference, b"\nObssAlgEn=1, ChkCnt=2, PcngThrd[25/26/56]=3/4/5, Obss[2/5/6]=6/7/8\n\nNoiseAlgEn=9, ChkCnt=10, NoiseThrd=-11, PcngThrd[25/26/56]=12/13/14, Noise[2/5/6]=15/16/17\nIpiStart[2/5/6]=18/19/20, IpiResults[2/5/6]=21/22/23\n", 3),
+        (Selector::Throughput, b"\n\n2gAirTimeRatio=1, 2gRxPhyRate=2, 2gTput=3\n5gAirTimeRatio=4, 5gRxPhyRate=5, 5gTput=6\n6gAirTimeRatio=7, 6gRxPhyRate=8, 6gTput=9\n", 3),
+    ];
+    for (selector, text, count) in fixtures {
+        let bytes = response(text);
+        let record = hminfo::decode(&bytes)?.ok_or(Error::Geometry)?;
+        let Snapshot::Complete(lines) = record.snapshot(selector)? else {
+            return Err(Error::Snapshot);
+        };
+        assert_eq!(lines.collect::<Result<Vec<_>, _>>()?.len(), count);
+        // Every nonempty proper byte prefix, including line boundaries,
+        // must fail complete-snapshot admission.
+        for len in 1..text.len() {
+            let bytes = response(&text[..len]);
+            let record = hminfo::decode(&bytes)?.ok_or(Error::Geometry)?;
+            assert!(record.snapshot(selector).is_err(), "{selector:?} at {len}");
+        }
+        let mut appended = text.to_vec();
+        let first = text
+            .split(|&byte| byte == b'\n')
+            .find(|line| !line.is_empty())
+            .ok_or(Error::Format)?;
+        appended.extend_from_slice(first);
+        appended.push(b'\n');
+        if appended.len() <= hminfo::DATA_CAPACITY {
+            let bytes = response(&appended);
+            let record = hminfo::decode(&bytes)?.ok_or(Error::Geometry)?;
+            assert!(record.snapshot(selector).is_err());
+        }
+    }
+    let bytes = response(b"");
+    let empty = hminfo::decode(&bytes)?.ok_or(Error::Geometry)?;
+    assert!(matches!(
+        empty.snapshot(Selector::Station),
+        Ok(Snapshot::EmptyStation)
+    ));
+    assert!(empty.snapshot(Selector::Global).is_err());
+    let bytes = response(b"Mode=1, UL=2, Threshold=250, TimerInterval = 500\nBandIdx=0, TxAirTimeInMs=7, RxAirTimeInMs=9\nBandIdx=0, TxAirTimeInMs=10, RxAirTimeInMs=11\nBandIdx=2, TxAirTimeInMs=12, RxAirTimeInMs=13\n");
+    let record = hminfo::decode(&bytes)?.ok_or(Error::Geometry)?;
+    assert!(matches!(
+        record.snapshot(Selector::Airtime),
+        Err(Error::Snapshot)
+    ));
+    let bytes = response(b"5gAirTimeRatio=4, 5gRxPhyRate=5, 5gTput=6\n2gAirTimeRatio=1, 2gRxPhyRate=2, 2gTput=3\n6gAirTimeRatio=7, 6gRxPhyRate=8, 6gTput=9\n");
+    let record = hminfo::decode(&bytes)?.ok_or(Error::Geometry)?;
+    assert!(matches!(
+        record.snapshot(Selector::Throughput),
+        Err(Error::Snapshot)
+    ));
+    Ok(())
+}

@@ -2,11 +2,15 @@
 //! Offline interpretation of the captured MT7925 hybrid-MLO diagnostic ABI.
 //!
 //! The dispatcher and format strings are recovered from the Wyse firmware.
-//! Neither request admission nor the response's association with a live
-//! command has been qualified. This module cannot transmit a request.
+//! The generic chip-config envelope has been captured on the exact Wyse
+//! firmware; hminfo itself still requires a live read-only exchange.
+//! This module cannot transmit a request.
 //! All values are raw firmware observations, not calibrated RF measurements.
 
-use crate::tlv;
+use crate::{
+    mcu::{self, Command, Operation, Sequence},
+    tlv,
+};
 
 /// Firmware chip-configuration event identifier, in the unified namespace.
 pub const EVENT: u8 = 7;
@@ -32,6 +36,12 @@ pub enum Error {
     Text,
     /// A complete expected line or numeric field is absent or invalid.
     Format,
+    /// Missing, repeated or out-of-order lines in a complete snapshot.
+    Snapshot,
+    /// Not the captured solicited diagnostic response envelope.
+    Envelope,
+    /// Response sequence is not the original request's sequence.
+    Sequence,
 }
 
 impl From<tlv::Error> for Error {
@@ -41,7 +51,7 @@ impl From<tlv::Error> for Error {
 }
 
 /// One observed chip-configuration response. Header fields are retained
-/// verbatim; the response discriminator still needs a physical capture.
+/// verbatim; the hminfo-specific response needs a physical capture.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Record<'a> {
     /// Four bytes before the TLV stream.
@@ -129,6 +139,123 @@ pub enum Selector {
     Throughput,
 }
 
+/// Exact stock diagnostic command descriptor.
+///
+/// The header's SET dialect is independent of the inner type=1
+/// read-only diagnostic selector; the QUERY dialect was not used in the
+/// three successful physical control captures.
+pub const PROBE_COMMAND: Command = Command::Unified {
+    id: 0x0e,
+    operation: Operation::Set,
+};
+/// Fixed request payload size, including the reserved prefix and TLV header.
+pub const REQUEST_LEN: usize = 8 + CONFIG_LEN;
+
+/// A bounded laboratory request. There is deliberately no arbitrary-text
+/// constructor or firmware transmission method.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Probe {
+    /// Previously measured synthetic diagnostic, not RF telemetry.
+    Control,
+    /// Global policy snapshot.
+    Global,
+    /// Station selector with a raw band discriminator 0, 1 or 2.
+    Station(ProbeBand),
+    /// Airtime and pause values.
+    Airtime,
+    /// Interference diagnostics.
+    Interference,
+    /// Estimated throughput diagnostics.
+    Throughput,
+}
+
+/// The three bounded selector-1 indices; these are not host band/link IDs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProbeBand {
+    /// Raw selector zero.
+    Zero,
+    /// Raw selector one.
+    One,
+    /// Raw selector two.
+    Two,
+}
+
+impl Probe {
+    /// Exact fixed diagnostic text including its NUL terminator.
+    #[must_use]
+    pub const fn command_text(self) -> &'static [u8] {
+        match self {
+            Self::Control => b"test 0\0",
+            Self::Global => b"hminfo 0\0",
+            Self::Station(ProbeBand::Zero) => b"hminfo 1 0\0",
+            Self::Station(ProbeBand::One) => b"hminfo 1 1\0",
+            Self::Station(ProbeBand::Two) => b"hminfo 1 2\0",
+            Self::Airtime => b"hminfo 2\0",
+            Self::Interference => b"hminfo 3\0",
+            Self::Throughput => b"hminfo 4\0",
+        }
+    }
+
+    /// The expected line format, or None for the transport control.
+    #[must_use]
+    pub const fn selector(self) -> Option<Selector> {
+        match self {
+            Self::Control => None,
+            Self::Global => Some(Selector::Global),
+            Self::Station(_) => Some(Selector::Station),
+            Self::Airtime => Some(Selector::Airtime),
+            Self::Interference => Some(Selector::Interference),
+            Self::Throughput => Some(Selector::Throughput),
+        }
+    }
+
+    /// Construct the fixed chip-config payload for a laboratory exchange.
+    /// No arbitrary name, SET type or unchecked numeric argument is accepted.
+    #[must_use]
+    pub fn encode(self) -> [u8; REQUEST_LEN] {
+        let mut bytes = [0; REQUEST_LEN];
+        bytes[4..6].copy_from_slice(&CONFIG_TAG.to_le_bytes());
+        bytes[6..8].copy_from_slice(&332_u16.to_le_bytes());
+        bytes[10] = 1;
+        let text = self.command_text();
+        // Every variant has a compile-time literal shorter than 320 bytes.
+        let length = text.len().to_le_bytes();
+        bytes[12..14].copy_from_slice(&length[..2]);
+        bytes[16..16 + text.len()].copy_from_slice(text);
+        bytes
+    }
+}
+
+/// Validate the full stock MCU RX record before header stripping.
+///
+/// The caller must supply
+/// the sequence from the original serialized request, not infer it from
+/// the response. Sequence equality alone cannot authenticate a late reply.
+///
+/// # Errors
+/// Wrong envelope, sequence, TLV or captured diagnostic response type.
+pub fn captured_response(packet: &[u8], sequence: Sequence) -> Result<Record<'_>, Error> {
+    let header = packet
+        .first_chunk::<{ mcu::RX_HEADER_LEN }>()
+        .ok_or(Error::Geometry)?;
+    if packet.len() != mcu::RX_HEADER_LEN + REQUEST_LEN
+        || usize::from(u16::from_le_bytes([header[0], header[1]])) != packet.len()
+        || usize::from(u16::from_le_bytes([header[32], header[33]])) != packet.len() - 32
+        || header[36] != EVENT
+        || header[38] & 6 != 2
+    {
+        return Err(Error::Envelope);
+    }
+    if header[37] != sequence.get() {
+        return Err(Error::Sequence);
+    }
+    let record = decode(&packet[mcu::RX_HEADER_LEN..])?.ok_or(Error::Envelope)?;
+    if record.id != 0 || record.kind != 1 || record.response_type != 3 {
+        return Err(Error::Envelope);
+    }
+    Ok(record)
+}
+
 /// Complete parsed diagnostic lines. Fields retain the firmware's decimal
 /// or hexadecimal representation rather than imposing units or policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -196,6 +323,70 @@ impl<'a> Lines<'a> {
             selector,
             remaining: text,
         }
+    }
+}
+
+/// A complete selector response matching the captured firmware's formatting
+/// control flow. This is not a claim of atomic sampling or calibrated values.
+#[derive(Clone, Debug)]
+pub enum Snapshot<'a> {
+    /// Complete original text, with every expected line in firmware order.
+    Complete(Lines<'a>),
+    /// Selector 1 returned no text. Its firmware search can return zero
+    /// length; this does not prove that the host has no associated peer.
+    EmptyStation,
+}
+
+impl Record<'_> {
+    /// Validate a complete response against the selected handler's control
+    /// flow, rather than treating a syntactically complete prefix as a
+    /// whole sample. The original request identity must be established
+    /// independently before selecting this interpretation.
+    ///
+    /// # Errors
+    /// Invalid text, missing, repeated or reordered lines, or unexpected
+    /// raw band labels.
+    pub fn snapshot(&self, selector: Selector) -> Result<Snapshot<'_>, Error> {
+        if self.data.is_empty() && selector == Selector::Station {
+            return Ok(Snapshot::EmptyStation);
+        }
+        let text = self.text()?;
+        let expected = match selector {
+            Selector::Global => 6,
+            Selector::Station => 2,
+            Selector::Airtime => 4,
+            Selector::Interference | Selector::Throughput => 3,
+        };
+        let mut count = 0;
+        for line in Lines::new(selector, text) {
+            let valid = match (selector, count, line?) {
+                (Selector::Global, 0, Line::Global { .. })
+                | (Selector::Global, 1, Line::Forced(_))
+                | (Selector::Global, 2, Line::Plan(_))
+                | (Selector::Global, 3, Line::Current(_))
+                | (Selector::Global, 4, Line::BeaconOffsets(_))
+                | (Selector::Global, 5, Line::Timer(_))
+                | (Selector::Station, 0, Line::Station(_))
+                | (Selector::Station, 1, Line::StationMetrics(_))
+                | (Selector::Airtime, 0, Line::AirtimeMode(_))
+                | (Selector::Interference, 0, Line::Obss(_))
+                | (Selector::Interference, 1, Line::Noise(_))
+                | (Selector::Interference, 2, Line::Ipi(_))
+                | (Selector::Throughput, 0, Line::Throughput { band: 2, .. })
+                | (Selector::Throughput, 1, Line::Throughput { band: 5, .. })
+                | (Selector::Throughput, 2, Line::Throughput { band: 6, .. }) => true,
+                (Selector::Airtime, 1..=3, Line::Airtime([band, _, _])) => count - 1 == band,
+                _ => false,
+            };
+            if !valid {
+                return Err(Error::Snapshot);
+            }
+            count += 1;
+        }
+        if count != expected {
+            return Err(Error::Snapshot);
+        }
+        Ok(Snapshot::Complete(Lines::new(selector, text)))
     }
 }
 
