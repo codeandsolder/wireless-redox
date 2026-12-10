@@ -63,3 +63,29 @@ not recordings of physical switch transactions.
 4. Production module integration and live acceptance follow #355/#311. Never
    mark this issue physically qualified from decoder fixtures or stock-only
    observations. No calibration skip or forced RF debug path is introduced.
+
+## Stock host transport evidence (067)
+
+Archived host module on Acer:
+`/home/jan/projects/acer-wave7-firmware/Acer_Predator_T7c/rootfs-067/lib/modules/5.4.213/wifi_3_0.ko`.
+SHA-256: 0e91547a5b42bfc54f9a822c33345a95e6a48e71a6dcefc0b68f1713fa29a18a.
+
+Disassembly using `llvm-objdump -dr --disassemble-symbols=...`:
+
+- `dp_pdev_htt_stats_dbgfs_init`: a4874 starts at 1; a4934–a4944
+  increments and compares against 255. Merely finding a numeric request file
+  does not establish a firmware capability.
+- `dp_pdev_htt_stats_dbgfs_show`: a35b0 loads the original 16-bit type;
+  a35d8 calls `dp_h2t_ext_stats_msg_send`; a35ec waits with 2000 ms timeout.
+- `htt_htt_stats_print_tag`: bb7e0 bounds the dispatch at 192;
+  `dp_htt_stats_print_tag`: 78558 bounds the older dispatch at 138.
+  Reference tag 213 cannot enter either print dispatch. Empty debugfs text
+  is not evidence that target type 76 is unsupported, nor that it succeeded.
+  A raw correlated response is needed.
+
+Stock PD1 HAL timing source: b00fcc04/b00fcc50 are the summary and stages
+logging sites. b00fcbe0 and b00fcc28–b00fcc48 subtract 64-bit timestamp
+pairs. b00fcbc8 calls b031e560; b031e574 reads c31:30 directly if the
+clock is available (otherwise the routine returns zero). This supports
+retaining original raw timing words, not assigning a microsecond unit or
+treating a zero clock reading as elapsed-time evidence.
