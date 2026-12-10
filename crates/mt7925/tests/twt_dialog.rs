@@ -535,7 +535,7 @@ fn request_leaves_target_to_responder_but_suggest_retains_proposed_target() -> T
         ))?;
         let body = dialog.body();
         let (request, remaining) = checked(wire::Setup::parse(&body))?;
-        assert!(remaining.is_empty());
+        assert_eq!(remaining, []);
         assert_eq!(request.individual.request.command(), command);
         assert!(request.individual.request.request());
         assert_eq!(request.individual.target, target);
