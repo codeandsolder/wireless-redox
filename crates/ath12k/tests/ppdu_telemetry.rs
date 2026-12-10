@@ -930,3 +930,137 @@ fn actual_mlo_data_and_duplicate_ack_preserve_distinct_physical_sources() -> Tes
     // grants retirement. Accounting remains disabled in this profile.
     Ok(())
 }
+
+#[test]
+fn original_wbe_rates_project_into_the_shared_phy_namespace() -> Test {
+    use wireless_mac80211::rate_quality::{Format, Index, Mode, Phy};
+
+    for bytes in [WBE_IPQ_TIMEOUT, WBE_QCN_COMPLETE] {
+        let report = checked(Report::parse(Profile::Wave7Wbe, bytes))?;
+        let rate = report
+            .iter()
+            .find_map(|r| match r.value {
+                Value::Rate(rate) => Some(rate),
+                _ => None,
+            })
+            .ok_or("rate")?;
+        let quality = checked(rate.quality_rate())?;
+        assert_eq!(quality.phy, Phy::Ofdm);
+        assert_eq!(
+            quality.index,
+            Index::Legacy(core::num::NonZeroU32::new(60).ok_or("rate")?)
+        );
+        assert_eq!(quality.width_mhz.map(core::num::NonZeroU32::get), Some(20));
+        assert_eq!(quality.nss.map(core::num::NonZeroU32::get), Some(1));
+        assert_eq!(quality.gi_ns, None);
+        assert_eq!(quality.allocation, None);
+        assert_eq!(quality.ldpc, None);
+    }
+    let report = checked(Report::parse(
+        Profile::Wave7Wbe,
+        include_bytes!("fixtures/wbe-ppdu-ipq5332-mlo-data.bin"),
+    ))?;
+    let rate = report
+        .iter()
+        .find_map(|r| match r.value {
+            Value::Rate(rate) => Some(rate),
+            _ => None,
+        })
+        .ok_or("rate")?;
+    let quality = checked(rate.quality_rate())?;
+    assert_eq!(quality.phy, Phy::Eht);
+    assert_eq!(quality.index, Index::Mcs(6));
+    assert_eq!(quality.format, Some(Format::EhtMu));
+    assert_eq!(quality.mode, Some(Mode::Su));
+    assert_eq!(quality.gi_ns.map(core::num::NonZeroU32::get), Some(800));
+    assert_eq!(quality.width_mhz.map(core::num::NonZeroU32::get), Some(20));
+    assert_eq!(quality.nss.map(core::num::NonZeroU32::get), Some(1));
+    assert_eq!(quality.ldpc, Some(true));
+    assert_eq!(quality.beamformed, Some(true));
+    // The real producer has a nonzero raw puncture word even at 20 MHz.
+    // Neither that word nor a zero RU range proves an actual allocation.
+    assert_eq!(quality.allocation, None);
+
+    let report = checked(Report::parse(
+        Profile::Wave7Wbe,
+        include_bytes!("fixtures/wbe-ppdu-qcn6432-eht160.bin"),
+    ))?;
+    let rate = report
+        .iter()
+        .find_map(|r| match r.value {
+            Value::Rate(rate) => Some(rate),
+            _ => None,
+        })
+        .ok_or("QCN EHT rate")?;
+    let quality = checked(rate.quality_rate())?;
+    assert_eq!(quality.phy, Phy::Eht);
+    assert_eq!(quality.index, Index::Mcs(9));
+    assert_eq!(quality.nss.map(core::num::NonZeroU32::get), Some(2));
+    assert_eq!(quality.width_mhz.map(core::num::NonZeroU32::get), Some(160));
+    assert_eq!(quality.gi_ns.map(core::num::NonZeroU32::get), Some(800));
+    assert_eq!(rate.extended_flags, Some(0x0001_00ff));
+    assert_eq!(quality.allocation, None);
+    Ok(())
+}
+
+#[test]
+fn wbe_rate_projection_respects_vendor_width_ru_and_gi_namespaces() -> Test {
+    use wireless_ath12k::ppdu_telemetry::{RateFlags, wbe::RateError};
+    use wireless_ieee80211::phy::Ru as PhyRu;
+    use wireless_mac80211::rate_quality::{Allocation, Index, Mode};
+    let report = checked(Report::parse(
+        Profile::Wave7Wbe,
+        include_bytes!("fixtures/wbe-ppdu-ipq5332-mlo-data.bin"),
+    ))?;
+    let rate = report
+        .iter()
+        .find_map(|r| match r.value {
+            Value::Rate(rate) => Some(rate),
+            _ => None,
+        })
+        .ok_or("rate")?;
+    // Deliberately specify a vendor-indexed 3x996+484 MRU, not a Linux
+    // nl80211 RU number. Width code 8 is 320 MHz in this vendor enum.
+    let indexed = wireless_ath12k::ppdu_telemetry::UserRate {
+        rate: RateFlags((rate.rate.0 & !0x0f00_0f00) | 0x0300_0800),
+        info0: (rate.info0 & !0xf000) | 0x1000,
+        info1: 4,
+        ru: Ru { start: 14, end: 3 },
+        ..rate
+    };
+    let quality = checked(indexed.quality_rate())?;
+    assert_eq!(quality.mode, Some(Mode::Ofdma));
+    assert_eq!(quality.width_mhz.map(core::num::NonZeroU32::get), Some(320));
+    assert_eq!(quality.gi_ns.map(core::num::NonZeroU32::get), Some(3200));
+    assert_eq!(
+        quality.allocation,
+        Some(Allocation::Ru(PhyRu::Three996Plus484))
+    );
+    let dynamic = wireless_ath12k::ppdu_telemetry::UserRate {
+        rate: RateFlags((indexed.rate.0 & !0xf00) | 0x600),
+        ..indexed
+    };
+    assert_eq!(checked(dynamic.quality_rate())?.width_mhz, None);
+    let narrow = wireless_ath12k::ppdu_telemetry::UserRate {
+        rate: RateFlags((indexed.rate.0 & !0xf00) | 0x500),
+        ..indexed
+    };
+    assert_eq!(narrow.quality_rate(), Err(RateError::Allocation));
+    let range = wireless_ath12k::ppdu_telemetry::UserRate {
+        info0: indexed.info0 & !0xf000,
+        ..indexed
+    };
+    assert_eq!(checked(range.quality_rate())?.allocation, None);
+    let unknown_gi = wireless_ath12k::ppdu_telemetry::UserRate {
+        rate: RateFlags((indexed.rate.0 & !0x0f00_0000) | 0x0100_0000),
+        ..indexed
+    };
+    assert_eq!(checked(unknown_gi.quality_rate())?.gi_ns, None);
+    assert_eq!(checked(unknown_gi.quality_rate())?.index, Index::Mcs(6));
+    let foreign = wireless_ath12k::ppdu_telemetry::UserRate {
+        profile: Profile::Backports,
+        ..indexed
+    };
+    assert_eq!(foreign.quality_rate(), Err(RateError::Profile));
+    Ok(())
+}

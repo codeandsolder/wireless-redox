@@ -246,3 +246,189 @@ impl MloNotification {
         (self.response_durations & 0xffff) as u16
     }
 }
+
+/// Failure to represent a reported rate in the shared PHY namespace.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RateError {
+    /// This projection is specific to the WBE producer layout.
+    Profile,
+    /// Unrecognized PHY family or legacy/MCS code.
+    Encoding,
+    /// Invalid reported spatial stream count.
+    Streams,
+    /// Indexed RU size is not legal for the reported PHY or width.
+    Allocation,
+}
+
+use core::num::NonZeroU32;
+use wireless_ieee80211::phy::Ru as PhyRu;
+use wireless_mac80211::rate_quality::{Allocation, Format, Index, Mode, Phy, Rate};
+
+fn legacy(code: u8, phy: Phy) -> Result<(Index, Option<Format>), RateError> {
+    // Original ath12k hardware rate-code order, not an ordered bitrate index.
+    let (bitrate, format) = match phy {
+        Phy::Ofdm => (
+            [480, 240, 120, 60, 540, 360, 180, 90]
+                .get(usize::from(code))
+                .copied(),
+            None,
+        ),
+        Phy::Dsss => (
+            [110, 55, 20, 10, 110, 55, 20]
+                .get(usize::from(code))
+                .copied(),
+            Some(if code < 4 {
+                Format::LegacyLong
+            } else {
+                Format::LegacyShort
+            }),
+        ),
+        _ => return Err(RateError::Encoding),
+    };
+    Ok((
+        Index::Legacy(
+            bitrate
+                .and_then(NonZeroU32::new)
+                .ok_or(RateError::Encoding)?,
+        ),
+        format,
+    ))
+}
+
+fn indexed_ru(size: u16) -> Option<PhyRu> {
+    // Qualcomm HTT_PPDU_STATS_RU_SIZE, not nl80211's enumeration.
+    [
+        PhyRu::R26,
+        PhyRu::R52,
+        PhyRu::R52Plus26,
+        PhyRu::R106,
+        PhyRu::R106Plus26,
+        PhyRu::R242,
+        PhyRu::R484,
+        PhyRu::R484Plus242,
+        PhyRu::R996,
+        PhyRu::R996Plus484,
+        PhyRu::R996Plus484Plus242,
+        PhyRu::Two996,
+        PhyRu::Two996Plus484,
+        PhyRu::Three996,
+        PhyRu::Three996Plus484,
+        PhyRu::Four996,
+    ]
+    .get(usize::from(size))
+    .copied()
+}
+
+impl super::UserRate {
+    /// Project WBE's explicit rate fields into the shared measurement key.
+    ///
+    /// The vendor bandwidth enum distinguishes dynamic widths from explicit
+    /// 320 MHz. An unqualified range, raw puncture pattern or unknown GI
+    /// stays absent rather than being converted to a guessed allocation.
+    /// This projects a reported rate only, not a measured outcome, PHY
+    /// legality, host rate-control authority or an accounting receipt.
+    ///
+    /// # Errors
+    /// Unsupported profile, PHY/index, stream count or inconsistent
+    /// indexed allocation.
+    pub fn quality_rate(self) -> Result<Rate, RateError> {
+        if self.profile != super::Profile::Wave7Wbe {
+            return Err(RateError::Profile);
+        }
+        let raw = self.rate;
+        let phy = match raw.preamble() {
+            0 => Phy::Ofdm,
+            1 => Phy::Dsss,
+            2 => Phy::Ht,
+            3 => Phy::Vht,
+            4 => Phy::He,
+            5 => Phy::Eht,
+            _ => return Err(RateError::Encoding),
+        };
+        let legacy_phy = matches!(phy, Phy::Ofdm | Phy::Dsss);
+        let streams = raw.nss();
+        if streams > 8 || (legacy_phy && streams != 1) {
+            return Err(RateError::Streams);
+        }
+        let mode = match self.ppdu_type() {
+            0 => Some(Mode::Su),
+            1 => Some(Mode::MuMimo),
+            2 => Some(Mode::Ofdma),
+            3 => Some(Mode::Combined),
+            // These include AP-generated trigger frames, not necessarily
+            // trigger-based data PPDUs. Preserve raw context independently.
+            _ => None,
+        };
+        let (index, format) = if legacy_phy {
+            legacy(raw.mcs(), phy)?
+        } else {
+            let format = match (phy, mode) {
+                (Phy::Vht, _) => Some(Format::Vht),
+                (Phy::He, Some(Mode::Su)) if raw.extended_range() => Some(Format::HeExtended),
+                (Phy::He, Some(Mode::Su)) => Some(Format::HeSu),
+                (Phy::He, Some(Mode::MuMimo | Mode::Ofdma | Mode::Combined)) => Some(Format::HeMu),
+                (Phy::Eht, Some(Mode::Su | Mode::MuMimo | Mode::Ofdma | Mode::Combined)) => {
+                    Some(Format::EhtMu)
+                }
+                _ => None,
+            };
+            (Index::Mcs(raw.mcs()), format)
+        };
+        let width_mhz = NonZeroU32::new(match raw.bandwidth() {
+            0 => 5,
+            1 => 10,
+            2 => 20,
+            3 => 40,
+            4 => 80,
+            5 => 160,
+            8 => 320,
+            _ => 0,
+        });
+        let gi_ns = NonZeroU32::new(match (phy, raw.gi()) {
+            (Phy::Ht | Phy::Vht | Phy::He | Phy::Eht, 0) => 800,
+            (Phy::Ht | Phy::Vht, 1) => 400,
+            (Phy::He | Phy::Eht, 2) => 1600,
+            (Phy::He | Phy::Eht, 3) => 3200,
+            _ => 0,
+        });
+        let allocation = if matches!(mode, Some(Mode::Ofdma | Mode::Combined))
+            && self.ru_encoding() == Some(1)
+        {
+            let ru = indexed_ru(self.ru.start).ok_or(RateError::Allocation)?;
+            if width_mhz
+                .is_some_and(|width| width.get() < ru.minimum_bandwidth().subchannels() * 20)
+            {
+                return Err(RateError::Allocation);
+            }
+            Some(Allocation::Ru(ru))
+        } else {
+            None
+        };
+        let result = Rate {
+            format,
+            phy,
+            index,
+            nss: NonZeroU32::new(u32::from(streams)),
+            gi_ns,
+            width_mhz,
+            allocation,
+            mode,
+            ldpc: (!legacy_phy).then_some(raw.ldpc()),
+            stbc: (!legacy_phy).then_some(raw.stbc()),
+            dcm: matches!(phy, Phy::He | Phy::Eht).then_some(raw.dcm()),
+            beamformed: if legacy_phy {
+                None
+            } else {
+                match raw.txbf() {
+                    0 => Some(false),
+                    1 | 2 => Some(true),
+                    _ => None,
+                }
+            },
+        };
+        if !result.valid() {
+            return Err(RateError::Encoding);
+        }
+        Ok(result)
+    }
+}

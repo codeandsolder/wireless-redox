@@ -1317,7 +1317,10 @@ impl Transport {
         crate::ppdu_telemetry::local::Error,
     > {
         use crate::ppdu_telemetry::local::{Error, LocalReport, Route};
-        let ready = self.radio_ready().ok_or(Error::Unavailable)?;
+        // A prepared control command temporarily occupies the lane, but
+        // does not invalidate observations of the committed subscription.
+        // The accessor below rejects a faulted boot.
+        let ready = self.radio_ready.ok_or(Error::Unavailable)?;
         let radio = ready.radio();
         if radio.boot != boot {
             return Err(Error::Route);

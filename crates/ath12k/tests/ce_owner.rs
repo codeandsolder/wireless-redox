@@ -5300,3 +5300,52 @@ fn ppdu_subscription_tracks_actual_ce_publication_and_cancellation() -> Result<(
     assert!(check(transport.prepare_ppdu_stats(radio, 0))?.is_none());
     Ok(())
 }
+
+#[test]
+fn ppdu_inspection_requires_committed_subscription_and_current_boot() -> Result<(), String> {
+    use wireless_ath12k::{
+        htt::PPDU_STATS_DEFAULT,
+        ppdu_telemetry::{PeerTid, Profile, Report, local::Error},
+    };
+
+    let (mut transport, _) = vdev_runtime_unprogrammed()?;
+    let radio = transport.radio_ready().ok_or("radio")?.radio();
+    let report = check(Report::parse(
+        Profile::Wave7Wbe,
+        include_bytes!("fixtures/wbe-ppdu-ipq5332-mlo-ack.bin"),
+    ))?;
+    let wire = PeerTid { peer: 5, tid: 0 };
+    with_peer_registry(|peers| {
+        assert_eq!(
+            transport.inspect_wbe_ppdu_user(PIPE.boot, report, wire, peers),
+            Err(Error::Unavailable)
+        );
+        let enable =
+            check(transport.prepare_ppdu_stats(radio, PPDU_STATS_DEFAULT))?.ok_or("enable")?;
+        assert_eq!(
+            transport.inspect_wbe_ppdu_user(PIPE.boot, report, wire, peers),
+            Err(Error::Unavailable)
+        );
+        check(transport.published(enable.into_reservation(), None))?;
+        assert_eq!(
+            transport.inspect_wbe_ppdu_user(STALE.boot, report, wire, peers),
+            Err(Error::Route)
+        );
+        // A valid active subscription is not an anchor for a standalone ACK.
+        assert_eq!(
+            transport.inspect_wbe_ppdu_user(PIPE.boot, report, wire, peers),
+            Ok(None)
+        );
+        let disable = check(transport.prepare_ppdu_stats(radio, 0))?.ok_or("disable")?;
+        assert_eq!(
+            transport.inspect_wbe_ppdu_user(PIPE.boot, report, wire, peers),
+            Ok(None)
+        );
+        check(transport.published(disable.into_reservation(), None))?;
+        assert_eq!(
+            transport.inspect_wbe_ppdu_user(PIPE.boot, report, wire, peers),
+            Err(Error::Unavailable)
+        );
+        Ok(())
+    })
+}

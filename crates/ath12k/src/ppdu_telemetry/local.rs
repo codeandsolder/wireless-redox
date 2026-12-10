@@ -55,6 +55,7 @@ pub struct LocalReport<'a> {
 }
 
 /// One user's original observations plus the mapping at inspection time.
+///
 /// No delivery, estimator update, TX token retirement or credit follows
 /// from this snapshot. The current mapping is not a historical witness.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

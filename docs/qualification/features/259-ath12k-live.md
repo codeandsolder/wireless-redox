@@ -415,3 +415,46 @@ IPQ data report and both original replicated ACKs with peer 5 live
 on both simulated native registry members. Wrong wire route/VDEV
 and a peer after deletion starts are rejected. The synthetic WMI
 PDEV values deliberately exceed the two-bit wire namespace.
+
+## Shared PHY rate projection and concrete adapter codegen
+
+The archived WBE vendor definitions and reference stock consumer
+specify OFDM/CCK hardware-code order, PHY families, zero-based
+NSS, GI and scheduler mode. Shared rate projection now retains
+qualified fields without assigning raw puncture patterns or
+unqualified RU ranges as physical placements. Explicit indexed
+RU/MRU sizes use the vendor enum, not nl80211 numbering.
+Width codes 6/7 remain dynamic/unknown; the vendor enum's
+explicit 320 MHz code is 8 (not yet a physical 320 MHz capture).
+Unknown nonlegacy GI stays absent. This does not grant host RA or
+estimator accounting.
+
+Additional original QCN EHT160 fixture from the same traffic capture:
+offset 3272, length 368, SHA256
+b3b7e2f0220cfbfe4feec403170cac7eaa95973820d71ec6fc186f7e747efb84.
+The rate word 0x60591501 reports EHT MCS9, NSS2, 160 MHz, GI 800 ns;
+the extension word 0x000100ff is retained raw, not interpreted as
+a puncture mask. IPQ data fixture projects EHT MCS6/NSS1/20 MHz.
+Both OFDM fixtures project 6 Mbps and no fabricated GI.
+
+Capture replay now independently projects all 537 observed rate
+records (118/98 passive IPQ/QCN, 172/149 active IPQ/QCN), zero
+unprojectable, unknown width or unknown nonlegacy GI. Original
+921 report decoding and replication diagnostics still pass.
+Receipts: passive-10s/wbe-rate-projection.log and
+traffic/capture/wbe-rate-projection.log.
+
+The CE lifecycle regression exposed a prepared disable temporarily
+hiding the committed report subscription through the general
+radio-ready accessor. Inspection now uses the acknowledged radio
+while the subscription accessor rejects a faulted boot; preparation
+does not invalidate the original publication. 24 focused tests
+passed (3 CE, 13 decoder, 5 integration, 3 capture example).
+
+Concrete controller method references force AArch64 codegen. Final
+native object build with stack-size emission passed after the lifecycle
+fix. Measured frame sizes: rate projection 160 B, local resolve 576 B,
+transport inspect 1152 B, controller inspect 464 B, transport prepare
+416 B, controller prepare 880 B. Each new measured frame is below
+2048 B. Receipts native-ppdu-peer-rate-arm64.log and
+native-ppdu-peer-rate-stack.txt; this is not physical native acceptance.

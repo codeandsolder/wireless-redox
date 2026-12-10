@@ -20,6 +20,11 @@ struct RouteSummary {
     foreign_common: u64,
     foreign_ack: u64,
     inconsistent_completion: u64,
+    // Rate projection is separate from original wire decoding and accounting.
+    projected_rates: u64,
+    unprojectable_rates: u64,
+    unknown_rate_width: u64,
+    unknown_rate_gi: u64,
     shapes: BTreeMap<(u16, usize), u64>,
     // This is a histogram of original wire IDs, not PPDU occurrences.
     ids: BTreeMap<u32, u64>,
@@ -248,6 +253,7 @@ impl Audit {
                 if profile == Profile::Wave7Wbe {
                     self.replication.observe(record, report);
                 }
+                let source_chip = record.chip;
                 for record in report.iter() {
                     if details {
                         println!(
@@ -260,6 +266,32 @@ impl Audit {
                     // Report structural observations only. A foreign ACK is
                     // evidence to investigate delayed association, not a seal.
                     match record.value {
+                        Value::Rate(value) if profile == Profile::Wave7Wbe => {
+                            match value.quality_rate() {
+                                Ok(rate) => {
+                                    route.projected_rates += 1;
+                                    route.unknown_rate_width += u64::from(rate.width_mhz.is_none());
+                                    route.unknown_rate_gi += u64::from(
+                                        rate.gi_ns.is_none()
+                                            && !matches!(
+                                                rate.phy,
+                                                wireless_mac80211::rate_quality::Phy::Ofdm
+                                                    | wireless_mac80211::rate_quality::Phy::Dsss
+                                            ),
+                                    );
+                                    if details {
+                                        println!("  projected_rate={rate:?}");
+                                    }
+                                }
+                                Err(error) => {
+                                    route.unprojectable_rates += 1;
+                                    println!(
+                                        "  rate_projection_error chip={:?} ppdu={:#010x} error={error:?}",
+                                        source_chip, header.ppdu
+                                    );
+                                }
+                            }
+                        }
                         Value::Common(value) if value.ppdu != header.ppdu => {
                             route.foreign_common += 1;
                         }
@@ -301,6 +333,13 @@ impl Audit {
                 route.foreign_common,
                 route.foreign_ack,
                 route.inconsistent_completion
+            );
+            println!(
+                "  rate_projection={} unprojectable={} unknown_width={} unknown_nonlegacy_gi={}",
+                route.projected_rates,
+                route.unprojectable_rates,
+                route.unknown_rate_width,
+                route.unknown_rate_gi
             );
             for (&(tag, len), &count) in &route.shapes {
                 println!("  raw_tag={tag} bytes={len} count={count}");
