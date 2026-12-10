@@ -811,3 +811,45 @@ workspace test logs, harness, and SHA256SUMS. Receive-only discovery
 is qualified. Association, encrypted traffic and original per-WCID
 event publication fence are not yet qualified. Keep the claim
 unpublished until those gates are met.
+
+### Owned installation evidence and physical probe admission (2026-12-10)
+
+Recovered the preceding tested #360 branch onto current main. The native
+driver now loads an optional installation record before acquiring device
+resources, validates its entire content and validity interval, and retains
+the owned ranges with the physical board. Only a missing record selects
+the existing receive-only default. Invalid or expired records reject
+the probe. The evidence contract and exact format are documented in
+wyse-board-policy.md; installation authority still cannot override the
+independent board, firmware, CLC and regulatory ceilings.
+
+Physical source e122bfb8666a1f057efec63d153809ef74a5d8ff, module SHA256
+dc70e8193b4c748da7abe643960741826b86a6019eac326ecafeeaa8adf5835d.
+Harness revision ab6a4f21. Actual Wyse lease 06:27:58–06:29:52 UTC:
+malformed and expired records each rejected with -EINVAL before
+device enable, without publishing a wiphy. The valid temporary record
+contains no transmit-power ranges. Both native boots admitted this
+record; active scanning remained rejected. All 110 passive completions,
+36 intentional aborts and 140 sequence cycles passed across 2.4/5/6 GHz.
+Both firmware boot/retirement receipts were clean. Final unload removed
+the native family, and the original stock boot, firmware, wired
+management and temporary record cleanup were verified before releasing
+the exclusive Wyse lease.
+
+Eleven focused tests passed, with strict MT7925 all-target/all-feature
+Clippy. The original kernel ABI remained unchanged through build and
+modpost. A timed-out initial build was retried using managed sccache.
+The separate metadata-only Kbuild correction ec779ee7d6c1669a052aaec680267ee2e6837856
+emits stack-size metadata for all five Rust objects: 2258 functions
+audited, maximum frames 1944/968/1688/1416/520 bytes
+(module/MT7925/mac80211/cfg80211/ieee80211). Its module SHA256 is
+9a125811cd7c44bf5dfd564873fc4a12f1368378f3d035f53661da2552da5b9e.
+Build/modpost passed with existing non-allocatable stack-size metadata
+warnings; this is a build-only correction to the physically tested code.
+
+Evidence: mt7925-control-360-20261208/installation-20261210-e122bfb8.
+The actual positive transmit-power evidence remains to be acquired from
+the installation owner; no synthetic power authorization was installed.
+Live MLME association, encrypted traffic and cross-stream per-WCID
+event fencing remain qualification gates. Clock correctness and suspend
+revocation must be qualified before transmit admission.
