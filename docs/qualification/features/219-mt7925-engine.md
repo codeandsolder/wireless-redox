@@ -2536,3 +2536,7 @@ Fixture native-sparse.bin SHA256
 Sparse fixture retains all original RX timestamps/descriptors/frames,
 optional exact report and original oracle correction inputs/outputs.
 No artificial TMR for a missing report.
+
+Validation: all 36 focused Rust tests passed (15 engine and 21
+transaction), including sparse capture. Strict affected Clippy passed
+after two mechanical lint fixes. Format and diff checks clean.
