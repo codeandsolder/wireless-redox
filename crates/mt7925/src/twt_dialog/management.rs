@@ -14,7 +14,9 @@ use crate::{
 };
 
 /// Borrow the original host action while the station's existing native
-/// management slot is reserved, armed or joined. The full physical receipt
+/// management slot is reserved, armed or joined.
+///
+/// The full physical receipt
 /// remains in that slot/account; the shared authority retains its serial.
 /// No second management queue, packet owner or action counter is introduced.
 #[derive(Debug)]

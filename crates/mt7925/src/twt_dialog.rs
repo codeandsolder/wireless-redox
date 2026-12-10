@@ -551,7 +551,7 @@ impl Binding {
         ticket: twt::Ticket,
     ) -> Result<Prepared, Error> {
         let view = self.current(authority, registry, ticket, true)?;
-        if !delete_ready(view) {
+        if !delete_ready(&view) {
             return Err(Error::Action);
         }
         let Flow::Individual(flow) = view.key.flow() else {
@@ -572,7 +572,7 @@ impl Binding {
 // A host-originated teardown must join the original management packet
 // before deleting its firmware table. Peer-originated termination and
 // firmware-only cleanup need no host packet reservation.
-fn delete_ready(view: twt::View) -> bool {
+fn delete_ready(view: &twt::View) -> bool {
     view.state == twt::State::Active
         && view.pending.is_some_and(|pending| {
             matches!(pending.action, Action::Pause | Action::Terminate)
@@ -657,7 +657,7 @@ impl Prepared {
         let view =
             self.binding
                 .current(authority, registry, self.ticket, self.candidate.is_none())?;
-        if self.candidate.is_none() && !delete_ready(view) {
+        if self.candidate.is_none() && !delete_ready(&view) {
             return Err(Error::Action);
         }
         if let Some(candidate) = self.candidate {
