@@ -226,3 +226,41 @@ positive records come from IsChannelSwitchFCS and IsDtimW2SFCS, so
 they are eligibility observations, not proof of actual retention or
 completed switching. The two logged slot indices remain independent.
 No global calibration validity is inferred from individual EDPD flags.
+
+## Original extended-statistics exchange (2026-12-10)
+
+Exact WBE reference source from the current 6.18.64 image:
+`drivers/net/wireless/ath/ath12k/{dp.h,dp_tx.c,dp_rx.c,debugfs_htt_stats.h,mac.c}`.
+`ath12k_dp_tx_htt_h2t_ext_stats_req` emits a zero-initialized 32-byte
+command: ID 0x10, one physical target-pdev bit in byte 1, selector 52
+in byte 2, four zero configuration words and a reserved word, then a
+64-bit little-endian opaque cookie at offset 24. Target pdev is the
+original firmware pdev (not a zero-based host MAC number); bit zero
+denotes SoC statistics in the reference interface. For single-pdev
+host configurations the original driver resolves firmware pdev from
+the active band's acknowledged capabilities.
+
+Response ID 0x1c has a 16-byte header: original ID word, cookie at
+offset 4, then selector bits 7:0, status 10:8, done bit 11 and payload
+length 31:16. Status 0 = full, 1 = partial, 2 = unable, 3 = invalid.
+Reserved bits are not treated as status. The TLV extent is 12-bit tag
+and 12-bit byte length as in the original iterator. The new
+`calibration_cache::exchange` module supplies request encoding and
+allocation-free, caller-storage-bounded correlation. It separates
+transport completion from decoded report validity, correlates against
+the original radio, boot and non-reused cookie, invalidates on loss,
+reset, timeout or matching malformed frames, and never promotes
+partial/missing/duplicate reports. The owner must provide the exact
+HTC extent and complete physical context, and serialize publication
+and ordered receive dispatch. No firmware authorization inferred.
+
+Focused validation on Asus: pinned nightly 2026-12-03, managed
+sccache, strict Clippy and 21/21 tests passed, including all 1832
+possible two-fragment boundaries of a 1831-byte TLV stream. Logs:
+`/home/jan/build/wireless-redox/quality/calcache-20261210-1346/exchange-{clippy,test}.log`.
+The original #259 ftrace capture and #224 generalized observer are
+shared infrastructure; requested inclusion of 0x1c from both owners
+(issue comments 7587001026 and 7587155698). #224 holds Wave7/Wyse at
+13:23 UTC. Original-stock raw request-52 response, actual native
+transport/upper integration, and native physical acceptance remain
+distinct requirements.
