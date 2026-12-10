@@ -428,6 +428,10 @@ pub struct TxBss {
     pub phy_mode: [u8; 2],
     /// Firmware broadcast/multicast route from the BASIC record.
     pub broadcast: Station,
+    // Preserve the actual BASIC station reference and wire body so a
+    // disconnect can use the original firmware link, timing and address.
+    basic_station: Station,
+    basic_body: [u8; 28],
     /// Last acknowledged BSS RLM geometry.
     pub channel: Option<ChannelContext>,
     /// Last acknowledged MLD membership.
@@ -452,6 +456,8 @@ impl TxBss {
                 selectors: request.selectors,
                 phy_mode,
                 broadcast: request.references[0]?,
+                basic_station: request.references[1]?,
+                basic_body: request.bytes.get(8..36)?.try_into().ok()?,
                 channel: previous
                     .filter(|state| {
                         state.selectors.radio == request.selectors.radio
@@ -483,6 +489,71 @@ impl TxBss {
         state.revision = request.ticket();
         Some(state)
     }
+}
+
+/// Disconnect the original client BSS without changing channel, MAC
+/// selectors, beacon timing or peer WCID. Like the reference client
+/// disconnect, keep BASIC active but mark the connection disconnected.
+/// The old peer remains retained until its independent event fence.
+///
+/// # Errors
+/// Wrong interface update reservation, foreign peer, unacknowledged
+/// BASIC record, remaining active peer or insufficient output.
+pub fn disconnect_client<'a>(
+    registry: &Registry,
+    ticket: Ticket,
+    peer: Station,
+    output: &'a mut [u8],
+) -> Result<Request<'a>, Error> {
+    let target = registry.target(ticket)?;
+    let owner = registry.record_ref(target.interface())?;
+    let profile = owner.bss_profile().ok_or(Error::Target)?;
+    let bss = registry
+        .tx_bss_ref(target.interface())?
+        .ok_or(Error::Target)?;
+    let member = registry.record_ref(peer)?;
+    if ticket.operation() != Operation::Update
+        || !matches!(target.kind(), Kind::Interface { .. })
+        || owner.phase != Phase::Updating
+        || !matches!(
+            profile.connection,
+            Connection::InfrastructureStation | Connection::P2pClient
+        )
+        || profile.state == BssState::Inactive
+        || bss.basic_station != peer
+        || !matches!(member.kind, Kind::Peer { interface, .. } if interface == target.interface())
+        || member.phase != Phase::Closing
+        || member.programming()
+        || owner.data_key().is_some()
+        || member.data_key().is_some()
+        || registry.records_ref().any(|r| {
+            r.kind.parent() == Some(target.interface())
+                && !matches!(r.phase, Phase::Closing | Phase::Retired)
+        })
+    {
+        return Err(Error::Target);
+    }
+    let bytes = output.get_mut(..36).ok_or(Error::Storage)?;
+    bytes[..8].copy_from_slice(&[target.bss(), 0, 0, 0, 0, 0, 32, 0]);
+    bytes[8..].copy_from_slice(&bss.basic_body);
+    bytes[8] = 1;
+    bytes[16] = 1;
+    Ok(Request {
+        target,
+        form: Form::Bss(Some(BssState::Disconnected)),
+        selectors: bss.selectors,
+        references: [Some(bss.broadcast), Some(peer), None],
+        channel: None,
+        role: Some(profile.connection),
+        phy_mode: Some(bss.phy_mode),
+        membership: None,
+        security: None,
+        required_profile: Some(profile),
+        edca: None,
+        beacon_change: None,
+        enables_rf: false,
+        bytes,
+    })
 }
 
 /// Last acknowledged beacon-timing programming for a retained BSS.

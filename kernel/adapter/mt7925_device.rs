@@ -745,6 +745,33 @@ where
         }
     }
 
+    /// Disconnect a closed original client BSS. All its key and TX owners
+    /// must already be joined. Keep the parent and broadcast status
+    /// admissions closed until the independent physical event fence.
+    #[inline(never)]
+    pub(crate) fn disconnect_closed_client(
+        &mut self,
+        interface: Station,
+        peer: Station,
+    ) -> core::result::Result<(), Failure> {
+        use wireless_mt7925::{control, station::Operation};
+        self.engine.check_data_idle()?;
+        let mut output = [0; 36];
+        let ticket = self.stations.begin(interface, Operation::Update)?;
+        let result = self.program_advance(ticket, None, |registry, _, requests| {
+            requests
+                .push(
+                    control::disconnect_client(registry, ticket, peer, &mut output)?,
+                    GFP_KERNEL,
+                )
+                .map_err(|_| control::Error::Storage)
+        });
+        if result.is_err() {
+            self.finish_failed_advance(ticket)?;
+        }
+        result
+    }
+
     /// Execute the exact closed peer/group removal. The original upper
     /// owner has closed every member, retired its key and TX owners and
     /// disabled affected autonomous BSS producers. No WCID is released

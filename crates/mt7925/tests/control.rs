@@ -2154,6 +2154,84 @@ fn first_association_updates_original_wcid_and_bss_without_reactivation() -> Res
     Ok(())
 }
 
+#[test]
+fn disconnect_retains_exact_client_basic_and_never_reopens_admission() -> Result<(), Error> {
+    for outcome in [Outcome::Accepted, Outcome::Unpublished, Outcome::Failed] {
+        let mut registry = Registry::new(EPOCH);
+        let (interface, peer) = unassociated_peer(&mut registry)?;
+        let auth = registry.begin_advance(peer, StationState::Authenticated)?;
+        let mut sta_bytes = [0; 256];
+        let mut sta = Sta::new(registry.target(auth)?, SELECTORS, &mut sta_bytes)?;
+        sta.state(StationState::Authenticated, None)?;
+        Plan::new(&registry, auth, &[sta.finish()?])?.complete(&mut registry, Outcome::Accepted)?;
+        let assoc = registry.begin_advance(peer, StationState::Associated)?;
+        let target = registry.target(assoc)?;
+        let response = peer_configuration(&[1, 3, 0x8c, 0x98, 0xb0])?;
+        let mut bss_bytes = [0; 128];
+        let mut edca = [0; 52];
+        let requests = [
+            response.associated_bss(&registry, target, &mut bss_bytes)?,
+            response.associated_station(&registry, target, 42, &mut sta_bytes)?,
+            response.contention(&registry, target, &mut edca)?,
+        ];
+        let original = requests[0].bytes()[..36].to_vec();
+        Plan::new(&registry, assoc, &requests)?.complete(&mut registry, Outcome::Accepted)?;
+        let previous = registry.tx_bss(interface)?.ok_or(Error::Target)?;
+        assert!(registry.close(interface).is_err());
+        registry.close(peer)?;
+        registry.close(interface)?;
+        let ticket = registry.begin(interface, Operation::Update)?;
+        let mut output = [0; 36];
+        assert!(control::disconnect_client(&registry, ticket, interface, &mut output).is_err());
+        let request = control::disconnect_client(&registry, ticket, peer, &mut output)?;
+        let mut expected = original;
+        expected[16] = 1;
+        assert_eq!(request.bytes(), expected);
+        let requests = [request];
+        let plan = Plan::new(&registry, ticket, &requests)?;
+        assert!(!plan.requires_rf_admission());
+        assert!(plan.changes_bss());
+        plan.complete(&mut registry, outcome)?;
+        assert_eq!(registry.record(peer)?.phase, Phase::Closing);
+        assert!(registry.active(EPOCH, interface.wlan).is_none());
+        assert!(control::disconnect_client(&registry, ticket, peer, &mut output).is_err());
+        match outcome {
+            Outcome::Accepted => {
+                let profile = registry
+                    .record(interface)?
+                    .bss_profile()
+                    .ok_or(Error::Target)?;
+                assert_eq!(profile.state, BssState::Disconnected);
+                assert_eq!(profile.revision(), ticket);
+                assert_eq!(registry.record(interface)?.phase, Phase::Reconfigured);
+                let current = registry.tx_bss(interface)?.ok_or(Error::Target)?;
+                assert_eq!(current.channel, previous.channel);
+                assert_eq!(current.selectors, previous.selectors);
+                assert_eq!(current.broadcast, previous.broadcast);
+                assert_eq!(current.edca, previous.edca);
+                // Now the original STA removal can run with the parent
+                // still closed; the receipt does not reactivate it.
+                let removal = registry.begin(peer, Operation::Remove)?;
+                let mut sta_remove = [0; 20];
+                let request = Sta::peer_removal(&registry, removal, &mut sta_remove)?;
+                Plan::new(&registry, removal, &[request])?
+                    .complete(&mut registry, Outcome::Accepted)?;
+                assert!(registry.removed(removal).is_ok());
+                assert_eq!(registry.record(interface)?.phase, Phase::Reconfigured);
+            }
+            Outcome::Unpublished => {
+                assert_eq!(registry.tx_bss(interface)?, Some(previous));
+                assert_eq!(registry.record(interface)?.phase, Phase::Closing);
+            }
+            Outcome::Failed => {
+                assert!(registry.tx_bss(interface)?.is_none());
+                assert_eq!(registry.record(interface)?.phase, Phase::Faulted);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn execute_association(plan: &Plan<'_>, mode: ResultMode) -> Outcome {
     let mut mock = Mock {
         mode,
