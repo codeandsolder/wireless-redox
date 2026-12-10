@@ -2674,39 +2674,58 @@ image; matching code exists in the installed PD1 IPQ5332 image.
   publish H2T before clearing T2H, and preserve the original allocation.
   The polling path is not a fence or an atomic coherent-memory snapshot.
 * d0167cb0 distinguishes the explicit timeout assertions DO_PRE_RESET
-  (1), DO_POST_RESET_START (2), DO_POST_RESET_COMPLETE (4). Additional
-  notifications 8 and 16 are emitted by d0168d60/d0168d98 through
-  d0168e9c; their semantics remain unqualified. Do not silently clear
-  or acknowledge combined/unknown requests. H2T 0x22 requires setup
-  and takes debug-hang and initiator bits in byte 1 (d016b33c..d016b444,
-  PD1 b01505c0 onward). Do not invoke it before the complete host
-  recovery contract is available.
-* QCN6432 notification d0168d54 loads setup MSI data and jumps to
+  (1), DO_POST_RESET_START (2), DO_POST_RESET_COMPLETE (4). The
+  matching public QSDK HTT header and dp_umac_reset implementation
+  establish notifications 8 (UMAC hang initiation) and 16 (mode-1
+  recovery initiation). Neither is a stage acknowledgement. Consume
+  the original initiation and send HTT 0x22 to both members, with
+  bit 8 identifying the initiating member and bit 9 identifying UMAC
+  hang rather than mode-1 recovery. Do not silently clear or
+  acknowledge combined/unknown requests or send arbitrary host triggers.
+* QCN6432 notification d0168d54 loads setup data and jumps to
   d001308c. That helper writes 1 << (data+1) to bus-base + 0x828 +
-  12*data, data << 5 to +0x100058 and data+1 to +0x3e08188. The
-  32-bit mask requires data <=30; this is only a necessary geometric
-  bound, not proof of a physical IRQ route. The stock IPCI allocation
-  has 32 vectors; QDSS owns index 0, CE indices 1..5, DP indices
-  6..20. Indices 21..31 are allocated but not assigned to those
-  consumers. A spare descriptor must be qualified from the actual
-  allocated domain, not inferred from a Linux IRQ number.
+  12*data, data << 5 to +0x100058 and data+1 to +0x3e08188.
+  The matching host driver dp_umac_reset.c and wlan_cfg.h explicitly
+  select dedicated IPC on both chips, not spare ordinary MSI vectors.
+  Setup data is 7 for QCN6432 and 451 for IPQ5332. The stock device
+  tree (acer-wave7-firmware/device-backup-2026-10-28/live.dts)
+  independently names umac_reset at GIC SPI 410 and 419 respectively.
+  QCN6432 slot1 requires the dedicated PCIe1 MSI W1C at 0x18000884,
+  mask 0x100, as in the vendor IRQ handler. This is separate from
+  ordinary CE/DP MSI allocation. Native DT/IRQ resource wiring belongs
+  to #272/#355; do not change the in-flight coldboot FIT.
 * IPQ5332 b014dfb8 calls b0017bb4 with literal 12 rather than reading
-  setup MSI data. Its exact assertion string at b04341f0 names
+  setup data. Its assertion at b04341f0 names
   smp2p_send_ipc_spare_int(SMEM_SPARE_IPC1) == SMP2P_STATUS_SUCCESS
   (wal_umac_recovery_htt_hal.c at b0434248). The wrapper invokes QDI
   method 0x109 on the handle opened by b0017938..b001797c with
-  /dev/smp2p (b040cfa2), also used by method 0x105. In the exact
-  reconstructed root, c0024398..c00243ac registers /dev/smp2p
-  (c0091020); table c009103c has slot 9 c0025dc8, tail-jumping
-  c00565d0, which reads byte c00e2751 and returns either zero or word
-  c00e2720. No interrupt write occurs in that handler. The observed
-  dispatch is consistent with a root/user-PD ABI mismatch, not a
-  physical IRQ trace. Polling alone would not resolve a nonzero return
-  that trips the user-PD assertion. Qualify the actual SMP2P route
-  and return value before enabling recovery. Targeted disassembly
-  receipts on Acer:
-  /home/jan/analysis/wave7-dma-fence-354-20261210-umac/
-  (dispatcher.txt, root-109.txt, notification-routes.txt, registration.txt).
+  /dev/smp2p (b040cfa2). Exact installed WBE root reconstructed with
+  MDT SHA256 368b3a1bd7b4a9977dd8b82e8d26a3885688afa535d6d31650ad077f5da5c3f1
+  and ELF SHA256 f37fd67532cd5fa9af942bbe237d234815502b6d4d85a8b5f2d1569a8d548a22.
+  Registration c0024398..c00243ac names /dev/smp2p at c0091020 and
+  object c00aa0c4 with invoke c00243c0. Open method 2 constructs a
+  child with invoke c00244d8 (c0024420), which dispatches class 1
+  through c0090ff8 (c0024504..c0024534). Method 0x109 selects slot
+  9 c0024774, calls c00241f4 with destination 12, and returns zero.
+  The helper compares the local processor ID and destination route,
+  then calls IPCC c005ed10. The legacy/modern send paths c005ede0
+  and c005ead0 converge on actual MMIO store c005ef24.
+  The previous c009103c table belongs to the adjacent TME object,
+  not the opened SMP2P handle; the earlier suspected ABI mismatch
+  is withdrawn. The DAL descriptor at c00a91bc -> c009019c provides
+  device table c0090a78, row 12 /dev/core/mproc/smp2p, property
+  offset 0x770. interrupt_info type 0x12, index 13 resolves through
+  the eight-byte structure descriptor at c00901b0 to c008e2a8.
+  Its destination/CID/signal tuples are (0,8,2), (11,17,0),
+  (12,8,1), (13,8,3), then terminator 0xffff. Runtime init
+  c0023f00..c0024008 copies these to c0154fd0. Thus the original
+  destination 12 has a configured CID8/signal1 interrupt-send route.
+  This corroborates the dedicated platform IRQ, not a physical
+  delivery trace. Reproducible evidence on Acer at
+  /home/jan/analysis/wave7-dma-fence-354-20261210-umac/:
+  decode-root-ipc.py, root-ipc-dal.txt, root-ipc-dispatch-qualified.txt.
+  Earlier dispatcher.txt/root-109.txt followed the wrong object;
+  retain only as historical evidence.
 * Actual QCN6432 pre-reset dispatcher d0167e90 uses table d0494fa0,
   called in order 0..9 at d016823c. Stage 5 sets TCL mask 0x778 at
   0xa44020 and calls d0087dc8; stage 6 sets TQM bit 3 at 0xa3c000
@@ -2721,13 +2740,42 @@ image; matching code exists in the installed PD1 IPQ5332 image.
 Native implementation in htt::umac_recovery encodes the setup and
 initialized mailbox, binds observations to the original boot and
 coherent extent, and describes only an exact pending stage's ordered
-ACK/clear writes. Native HTC Transport reserves the setup through the
-existing CE publication lane, records the original setup only at
-publication, retains that identity after fault, refuses duplicates
-and blocks unrestricted raw 0x21/0x22. It does not claim firmware
-acceptance from successful CE publication. No trigger or runtime
-activation is performed until the actual notification route, owner
-lifetime and all three host operations are qualified.
+ACK/clear writes. NotificationRoute is derived from the actual chip,
+never a caller-supplied spare MSI number; mailbox allocation is
+eight-byte aligned and 12 bytes. Native HTC Transport requires WMI
+service 340 and matching chip identity, reserves setup through the
+existing CE publication lane, records setup only at publication,
+retains identity after fault, refuses duplicates and blocks raw
+0x21/0x22. Successful CE publication alone is not firmware acceptance.
+
+The native paired recovery owner consumes the exact initiating
+notification, publishes typed 0x22 starts through the original
+CE owners with monotonically increasing group serial, and waits
+for both members' matching stage before either host operation.
+It advances asynchronous operations without repeating completed
+work and writes neither acknowledgement until both host operations
+are done and both observations have been revalidated. It waits for
+both firmware final acknowledgements to be consumed before permitting
+another recovery. Mixed stages, wrong identity, uncertain writes,
+publication or callback errors permanently fault that instance.
+Transport rejects replayed starts and records a serial only at CE
+doorbell. The callback contract requires actual host pre-reset
+quiescence, post-reset-start ring/descriptor reconstruction and
+post-reset-complete service restoration. No unconditional ACK,
+new polling-only path or synthetic terminal fence is introduced.
+
+Sources: public Qualcomm QSDK 13.0.0.6 firmware API
+d6cea55b254ce1d500d7c44b569825b5af2ec6fe (htt.h:10320–10672,
+wmi_services.h:593) and host-cmn
+4bc763707049adeb4d0161900b86e88cc48af033
+(dp_umac_reset.c:60–90,485–549,677–804; wlan_cfg.h:127–128;
+hif_exec.c:1384 onward; dp_mlo.c:1442–1620;
+dp_main.c:12770–13182). Exact selected sources retained under
+Acer /home/jan/firmware/wave7/research/20261210-dbr-sounding/.
+The firmware API, host source, device tree and deployed split-image
+disassembly independently agree on the route and stage protocol.
 
 Wave7 was actively held by #404's UART-free coldboot negative trial
 during this work; no conflicting physical access attempted.
+Physical IRQ delivery, actual host reset callbacks and an independent
+held terminal DMA fence remain distinct qualification requirements.

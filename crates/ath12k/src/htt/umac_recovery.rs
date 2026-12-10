@@ -78,7 +78,7 @@ impl NotificationRoute {
         }
     }
 
-    /// QCN6432's root PCIe1 MSI status W1C bit, absent on IPQ5332.
+    /// QCN6432's root `PCIe1` MSI status W1C bit, absent on IPQ5332.
     /// The caller must own the original platform mapping and verify the
     /// status bit has cleared; do not clear unrelated MSI bits.
     #[must_use = "clear only the dedicated IPC notification"]
@@ -339,4 +339,307 @@ impl Acknowledgement {
 pub const fn initial_mailbox() -> [u8; MAILBOX_BYTES] {
     let [a, b, c, d] = MAGIC.to_le_bytes();
     [a, b, c, d, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// Exact firmware-initiated group start, generated only by the paired
+/// recovery owner after consuming the original initiation indication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Start {
+    setup: Setup,
+    serial: core::num::NonZeroU64,
+    initiation: Initiation,
+    initiator: bool,
+}
+
+impl Start {
+    /// Original member whose setup was published before recovery.
+    #[must_use = "match the published recovery setup"]
+    pub const fn setup(self) -> Setup {
+        self.setup
+    }
+
+    /// Non-repeating group recovery serial within these original boots.
+    #[must_use = "reject duplicate recovery start publication"]
+    pub const fn serial(self) -> core::num::NonZeroU64 {
+        self.serial
+    }
+
+    /// Encode HTT 0x22 with the original initiator and UMAC-hang flags.
+    #[must_use = "publish only through the original HTT CE owner"]
+    pub const fn encode(self) -> [u8; 4] {
+        let flags = (self.initiator as u32) << 8
+            | (matches!(self.initiation, Initiation::UmacHang) as u32) << 9;
+        (0x22 | flags).to_le_bytes()
+    }
+}
+
+/// Operations on the original retained members, under the group owner's
+/// serialization.
+///
+/// No operation here may free DMA mappings or claim a
+/// terminal device fence: firmware resumes production after recovery.
+pub trait PairOps {
+    /// Backend failure, including uncertain publication or hardware state.
+    type Error;
+
+    /// Read the original coherent mailbox with DMA ordering.
+    ///
+    /// # Errors
+    /// Invalid or no longer owned mailbox, or failed observation.
+    fn observe(&mut self, setup: Setup) -> Result<Observation, Self::Error>;
+
+    /// Revalidate the exact initiating observation, clear only its request
+    /// word, and order the write before publishing either start command.
+    ///
+    /// # Errors
+    /// A changed notification or uncertain write must fail the pair.
+    fn consume_initiation(&mut self, observation: Observation) -> Result<(), Self::Error>;
+
+    /// Publish this member's typed start through its original HTT/CE lane.
+    /// Success means actual CE publication, not a queued host request.
+    ///
+    /// # Errors
+    /// Failure or uncertain publication must fail the pair without replay.
+    fn publish_start(&mut self, start: Start) -> Result<(), Self::Error>;
+
+    /// Advance the actual member's host operation, returning true only
+    /// once it is complete. Retain any asynchronous progress in the host
+    /// owner, so another call continues rather than restarts the operation.
+    /// Pre-reset closes admission and joins host datapath activity;
+    /// post-reset start restores the retained hardware/descriptor state;
+    /// post-reset completion restores host service.
+    ///
+    /// # Errors
+    /// A failed or uncertain host operation must not be acknowledged.
+    fn host_stage(&mut self, setup: Setup, stage: Stage) -> Result<bool, Self::Error>;
+
+    /// Revalidate the exact stage and publish its ordered ACK/clear writes.
+    /// The firmware, not the host, subsequently clears the ACK word.
+    ///
+    /// # Errors
+    /// Failure or uncertain writes must fail the pair without replay.
+    fn acknowledge(&mut self, acknowledgement: Acknowledgement) -> Result<(), Self::Error>;
+}
+
+/// Paired recovery sequencing, independent of terminal retirement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PairPhase {
+    Idle,
+    Waiting(Stage),
+    Host { stage: Stage, done: [bool; 2] },
+    Finishing,
+    Faulted,
+}
+
+/// Progress from one serialized event-driven recovery advancement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PairProgress {
+    /// Waiting for an indication or a host operation; no busy wait.
+    Pending,
+    /// Both original start commands reached CE publication.
+    Started,
+    /// Both radios have requested the same stage.
+    StageReady(Stage),
+    /// Both host operations completed and both acknowledgements were published.
+    Acknowledged(Stage),
+    /// Both firmware members consumed the final acknowledgements.
+    /// This is resumed service, not a terminal DMA fence.
+    Recovered,
+}
+
+/// Failure closes the pair for its original boot incarnations.
+#[derive(Debug, Eq, PartialEq)]
+pub enum PairFailure<E> {
+    /// Foreign mailbox or impossible notification/acknowledgement ordering.
+    Protocol,
+    /// Recovery sequence serial exhausted.
+    SerialExhausted,
+    /// Backend could not establish the requested operation.
+    Backend(E),
+    /// A prior failure has already invalidated this recovery owner.
+    Faulted,
+}
+
+/// One paired recovery owner for the two original Wave7 firmware boots.
+///
+/// The platform must instantiate this once from the two published setup
+/// identities, retain it for those boots, and serialize it against terminal
+/// group retirement. It owns protocol progress, not the actual DMA memory.
+#[derive(Debug)]
+pub struct Pair {
+    members: [Setup; 2],
+    phase: PairPhase,
+    serial: u64,
+}
+
+impl Pair {
+    /// Bind the two original physical members, in IPQ5332/QCN6432 order.
+    ///
+    /// # Errors
+    /// Both distinct device identities and exact physical chips are required.
+    pub fn new(integrated: Setup, hybrid: Setup) -> Result<Self, Error> {
+        if integrated.route().chip() != Chip::Ipq5332
+            || hybrid.route().chip() != Chip::Qcn6432
+            || integrated.boot().device == hybrid.boot().device
+        {
+            return Err(Error::Ownership);
+        }
+        Ok(Self {
+            members: [integrated, hybrid],
+            phase: PairPhase::Idle,
+            serial: 0,
+        })
+    }
+
+    /// Invalidate recovery on terminal shutdown, timeout or lost ownership.
+    /// Retain the original memory and platform resources for terminal fencing.
+    pub const fn invalidate(&mut self) {
+        self.phase = PairPhase::Faulted;
+    }
+
+    /// Advance once when the original IRQ, host worker or timeout owner
+    /// has new evidence. No retry of uncertain writes or CE publication.
+    ///
+    /// # Errors
+    /// Any ambiguous protocol state or backend failure permanently closes
+    /// this recovery instance; only terminal lifecycle retirement may follow.
+    pub fn advance<O: PairOps>(
+        &mut self,
+        ops: &mut O,
+    ) -> Result<PairProgress, PairFailure<O::Error>> {
+        let result = self.step(ops);
+        if result.is_err() {
+            self.invalidate();
+        }
+        result
+    }
+
+    fn observe<O: PairOps>(&self, ops: &mut O) -> Result<[Observation; 2], PairFailure<O::Error>> {
+        let [a, b] = self.members;
+        let a_sample = ops.observe(a).map_err(PairFailure::Backend)?;
+        let b_sample = ops.observe(b).map_err(PairFailure::Backend)?;
+        if a_sample.setup != a || b_sample.setup != b {
+            return Err(PairFailure::Protocol);
+        }
+        Ok([a_sample, b_sample])
+    }
+
+    fn step<O: PairOps>(&mut self, ops: &mut O) -> Result<PairProgress, PairFailure<O::Error>> {
+        match self.phase {
+            PairPhase::Idle => self.start(ops),
+            PairPhase::Waiting(stage) => {
+                let samples = self.observe(ops)?;
+                let mut ready = true;
+                for sample in samples {
+                    match sample.state() {
+                        State::Pending(pending) if pending == stage => {}
+                        State::Idle => ready = false,
+                        State::AwaitingFirmware(ack) if next_stage(ack) == Some(stage) => {
+                            ready = false;
+                        }
+                        _ => return Err(PairFailure::Protocol),
+                    }
+                }
+                if !ready {
+                    return Ok(PairProgress::Pending);
+                }
+                self.phase = PairPhase::Host {
+                    stage,
+                    done: [false; 2],
+                };
+                Ok(PairProgress::StageReady(stage))
+            }
+            PairPhase::Host { stage, done } => self.host(ops, stage, done),
+            PairPhase::Finishing => {
+                let mut finished = true;
+                for sample in self.observe(ops)? {
+                    match sample.state() {
+                        State::Idle | State::Initiate(_) => {}
+                        State::AwaitingFirmware(Stage::PostResetComplete) => finished = false,
+                        _ => return Err(PairFailure::Protocol),
+                    }
+                }
+                if finished {
+                    self.phase = PairPhase::Idle;
+                    Ok(PairProgress::Recovered)
+                } else {
+                    Ok(PairProgress::Pending)
+                }
+            }
+            PairPhase::Faulted => Err(PairFailure::Faulted),
+        }
+    }
+
+    fn start<O: PairOps>(&mut self, ops: &mut O) -> Result<PairProgress, PairFailure<O::Error>> {
+        let samples = self.observe(ops)?;
+        let (initiator, initiation) = match samples.map(Observation::state) {
+            [State::Idle, State::Idle] => return Ok(PairProgress::Pending),
+            [State::Initiate(initiation), State::Idle] => (0, initiation),
+            [State::Idle, State::Initiate(initiation)] => (1, initiation),
+            _ => return Err(PairFailure::Protocol),
+        };
+        let serial = self
+            .serial
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new)
+            .ok_or(PairFailure::SerialExhausted)?;
+        self.serial = serial.get();
+        ops.consume_initiation(samples[initiator])
+            .map_err(PairFailure::Backend)?;
+        for (index, setup) in self.members.into_iter().enumerate() {
+            ops.publish_start(Start {
+                setup,
+                serial,
+                initiation,
+                initiator: index == initiator,
+            })
+            .map_err(PairFailure::Backend)?;
+        }
+        self.phase = PairPhase::Waiting(Stage::PreReset);
+        Ok(PairProgress::Started)
+    }
+
+    fn host<O: PairOps>(
+        &mut self,
+        ops: &mut O,
+        stage: Stage,
+        mut done: [bool; 2],
+    ) -> Result<PairProgress, PairFailure<O::Error>> {
+        // Both notifications remain pending until both host operations finish.
+        for sample in self.observe(ops)? {
+            if sample.state() != State::Pending(stage) {
+                return Err(PairFailure::Protocol);
+            }
+        }
+        for (setup, complete) in self.members.into_iter().zip(&mut done) {
+            if !*complete {
+                *complete = ops.host_stage(setup, stage).map_err(PairFailure::Backend)?;
+            }
+        }
+        if !done.into_iter().all(core::convert::identity) {
+            self.phase = PairPhase::Host { stage, done };
+            return Ok(PairProgress::Pending);
+        }
+        let [a, b] = self.observe(ops)?;
+        let acknowledgements = [
+            a.acknowledgement(self.members[0], stage)
+                .map_err(|_| PairFailure::Protocol)?,
+            b.acknowledgement(self.members[1], stage)
+                .map_err(|_| PairFailure::Protocol)?,
+        ];
+        for acknowledgement in acknowledgements {
+            ops.acknowledge(acknowledgement)
+                .map_err(PairFailure::Backend)?;
+        }
+        self.phase = next_stage(stage).map_or(PairPhase::Finishing, PairPhase::Waiting);
+        Ok(PairProgress::Acknowledged(stage))
+    }
+}
+
+const fn next_stage(stage: Stage) -> Option<Stage> {
+    match stage {
+        Stage::PreReset => Some(Stage::PostResetStart),
+        Stage::PostResetStart => Some(Stage::PostResetComplete),
+        Stage::PostResetComplete => None,
+    }
 }

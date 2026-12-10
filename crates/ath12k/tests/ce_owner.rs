@@ -5258,3 +5258,88 @@ fn umac_recovery_setup_requires_original_firmware_service() -> Result<(), String
     assert_eq!(transport.control_phase(), transport::ControlPhase::Running);
     Ok(())
 }
+
+#[path = "support/umac_recovery.rs"]
+mod recovery_fixture;
+
+#[test]
+fn paired_umac_start_reaches_original_ce_only_once_after_setup() -> Result<(), String> {
+    use recovery_fixture::{Event as RecoveryEvent, Firmware};
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        htt::{
+            MetadataVersion,
+            umac_recovery::{Pair, PairProgress, Setup},
+        },
+        srng_hw::DmaRegion,
+    };
+    let (mut transport, endpoint) = radio_initialized_with_recovery(true)?;
+    let version = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    check(transport.published(version.into_reservation(), None))?;
+    check(transport.receive(PIPE.boot, 5, &[0, 7, 3, 0], None))?;
+    let hybrid = check(Setup::new(
+        PIPE.boot,
+        check(DmaRegion::new(0x1234_8000, 12))?,
+        Chip::Qcn6432,
+    ))?;
+    let integrated = check(Setup::new(
+        BootIdentity {
+            device: PIPE.boot.device.saturating_add(1),
+            ..PIPE.boot
+        },
+        check(DmaRegion::new(0x1234_9000, 12))?,
+        Chip::Ipq5332,
+    ))?;
+    let mut pair = check(Pair::new(integrated, hybrid))?;
+    let mut fw = Firmware::new([integrated, hybrid]);
+    fw.request(0, 16);
+    assert_eq!(check(pair.advance(&mut fw))?, PairProgress::Started);
+    let [RecoveryEvent::Start(foreign), RecoveryEvent::Start(start)] = fw.events[1..3] else {
+        return Err("missing paired starts".into());
+    };
+    assert_eq!(start.encode(), [0x22, 0, 0, 0]);
+    assert_eq!(
+        transport.prepare_umac_recovery_start(start).err(),
+        Some(transport::Error::UmacRecoverySetupMismatch)
+    );
+    let setup = check(transport.prepare_umac_recovery_setup(hybrid))?;
+    check(transport.published(setup.into_reservation(), None))?;
+    assert_eq!(
+        transport.prepare_umac_recovery_start(foreign).err(),
+        Some(transport::Error::UmacRecoverySetupMismatch)
+    );
+    assert_eq!(
+        transport.prepare(endpoint, &start.encode()).err(),
+        Some(transport::Error::ControlState)
+    );
+
+    let frame = check(transport.prepare_umac_recovery_start(start))?;
+    assert_eq!(&frame.bytes()[8..], &[0x22, 0, 0, 0]);
+    assert_eq!(transport.published_umac_recovery_start(), None);
+    check(transport.cancel(frame.into_reservation(), None))?;
+    let frame = check(transport.prepare_umac_recovery_start(start))?;
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = tx_ring(backend.clone(), &mut slots)?;
+    let mut pending = [Some(ce_owner::HtcSend {
+        buffer: buffer(1, 12)?.ok_or("recovery start buffer")?,
+        reservation: frame.into_reservation(),
+    })];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(transport.published_umac_recovery_start(), None);
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None))?,
+        1
+    );
+    assert_eq!(transport.published_umac_recovery_start(), Some(start));
+    assert_eq!(
+        transport.prepare_umac_recovery_start(start).err(),
+        Some(transport::Error::UmacRecoveryStartReplay)
+    );
+    Ok(())
+}
