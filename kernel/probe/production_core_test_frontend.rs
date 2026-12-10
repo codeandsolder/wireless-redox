@@ -18,7 +18,8 @@ use wireless_cfg80211::{
     },
     nl80211::uapi as u,
     runtime::production::{
-        Accepted, Control, Frontend, Reservation, Response, StationRecord, WiphyReport,
+        Accepted, Control, Frontend, Reservation, Response, StationRecord, StationSelection,
+        WiphyReport,
     },
 };
 
@@ -419,14 +420,6 @@ impl<B> Control<Profile, B> for Device {
             return Err(Error::NO_DEVICE);
         }
         match request.command().operation {
-            Operation::GetStation(target, mac) if self.station == Some(target.id()) => {
-                let station =
-                    <Self as Frontend<Profile, B>>::lookup_station(self, target.interface, mac)?
-                        .ok_or(Error::NO_ENTRY)?;
-                Ok(Accepted::Respond(Response::Reply(
-                    station.report.encode(false, request.output)?,
-                )))
-            }
             Operation::NewInterface(wiphy, cfg) if cfg.role == Role::P2pDevice => {
                 let slot = self
                     .records
@@ -613,42 +606,26 @@ impl<B> Frontend<Profile, B> for Device {
     fn station_revision(&self, view: InterfaceView) -> Option<u64> {
         (self.station == Some(view.id)).then_some(self.station_revision)
     }
-    fn next_station(
+    fn with_station<R>(
         &self,
         view: InterfaceView,
-        after: Option<NonZeroU64>,
-    ) -> dispatch::Result<Option<StationRecord<'_>>> {
+        selection: StationSelection,
+        consume: impl FnOnce(Option<StationRecord<'_>>) -> dispatch::Result<R>,
+    ) -> dispatch::Result<R> {
         if self.station != Some(view.id) {
             return Err(Error::UNSUPPORTED);
         }
-        Ok(self
-            .peers
-            .iter()
-            .flatten()
-            .filter(|p| after.is_none_or(|id| p.id > id))
-            .min_by_key(|p| p.id)
-            .map(|p| StationRecord {
-                incarnation: p.id,
-                report: self.station_info(view, *p),
-            }))
-    }
-    fn lookup_station(
-        &self,
-        view: InterfaceView,
-        peer: [u8; 6],
-    ) -> dispatch::Result<Option<StationRecord<'_>>> {
-        if self.station != Some(view.id) {
-            return Err(Error::UNSUPPORTED);
-        }
-        Ok(self
-            .peers
-            .iter()
-            .flatten()
-            .find(|p| p.address == peer)
-            .map(|p| StationRecord {
-                incarnation: p.id,
-                report: self.station_info(view, *p),
-            }))
+        consume(
+            self.peers
+                .iter()
+                .flatten()
+                .filter(|peer| selection.matches(peer.id, peer.address))
+                .min_by_key(|peer| peer.id)
+                .map(|peer| StationRecord {
+                    incarnation: peer.id,
+                    report: self.station_info(view, *peer),
+                }),
+        )
     }
     fn close(&mut self, registry: &mut Registry<'_, Profile>, _: WiphyId) {
         self.closing = true;

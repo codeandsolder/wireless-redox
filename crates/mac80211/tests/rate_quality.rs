@@ -1445,3 +1445,89 @@ fn packet_ack_fraction_is_independent_of_attempt_success_and_unknown_outcomes() 
     assert_eq!(history.observe(&many, stamp(40)), Err(Error::Invalid));
     Ok(())
 }
+
+#[test]
+fn latest_history_projection_orders_equal_ticks_only_within_original_sources() -> Test {
+    let a = point(1, 10, Counts::default());
+    let rate_b = Rate {
+        index: Index::Mcs(3),
+        ..RATE
+    };
+    let b = Point {
+        key: Key {
+            rate: rate_b,
+            ..a.key
+        },
+        ..point(2, 10, Counts::default())
+    };
+    let other = Point {
+        source: nz(10),
+        ..a
+    };
+    let mut history = check(PointHistory::new(
+        [PointSlot::default(); 5],
+        stamp(0),
+        nz(100),
+    ))?;
+    let rate = |p: &Point| Some(p.key.rate);
+    assert_eq!(check(history.latest(stamp(10), rate))?, None);
+    // Reversed terminal delivery does not reverse original report order.
+    check(history.observe(&b, stamp(10)))?;
+    check(history.observe(&a, stamp(10)))?;
+    assert_eq!(check(history.latest(stamp(10), rate))?, Some(rate_b));
+    check(history.observe(&other, stamp(10)))?;
+    assert_eq!(check(history.latest(stamp(10), rate))?, None);
+    let agreeing = Point {
+        sequence: nz(2),
+        key: b.key,
+        ..other
+    };
+    check(history.observe(&agreeing, stamp(10)))?;
+    assert_eq!(check(history.latest(stamp(10), rate))?, Some(rate_b));
+    let later = Point {
+        at: stamp(11),
+        sequence: nz(3),
+        ..a
+    };
+    check(history.observe(&later, stamp(11)))?;
+    assert_eq!(check(history.latest(stamp(11), rate))?, Some(RATE));
+    assert_eq!(history.latest(stamp(10), rate), Err(Error::Stale));
+    assert_eq!(check(history.latest(stamp(112), rate))?, None);
+    Ok(())
+}
+
+#[test]
+fn latest_history_projection_cannot_ignore_capacity_loss_at_the_selected_tick() -> Test {
+    let a = point(1, 10, Counts::default());
+    let other = Point {
+        key: Key {
+            rate: Rate {
+                index: Index::Mcs(3),
+                ..RATE
+            },
+            ..a.key
+        },
+        source: nz(10),
+        ..a
+    };
+    let mut history = check(PointHistory::new(
+        [PointSlot::default(); 1],
+        stamp(0),
+        nz(100),
+    ))?;
+    let rate = |p: &Point| Some(p.key.rate);
+    assert!(check(history.observe(&a, stamp(10)))?);
+    assert!(!check(history.observe(&other, stamp(10)))?);
+    assert_eq!(check(history.latest(stamp(10), rate))?, None);
+    let later = point(2, 11, Counts::default());
+    assert!(check(history.observe(&later, stamp(11)))?);
+    assert_eq!(check(history.latest(stamp(11), rate))?, Some(RATE));
+    // Query a domain whose latest sample could have been evicted.
+    assert_eq!(
+        check(history.latest(stamp(11), |p| (p.source == nz(10)).then_some(p.key.rate)))?,
+        None
+    );
+    history.clear();
+    assert_eq!(check(history.latest(stamp(11), rate))?, None);
+    Ok(())
+}
