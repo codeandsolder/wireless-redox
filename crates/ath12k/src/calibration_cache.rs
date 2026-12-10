@@ -7,6 +7,7 @@
 //! Neither source is an authorization to skip calibration or transmit.
 
 pub mod latency;
+pub mod retention;
 
 use core::num::NonZeroU64;
 
@@ -266,11 +267,14 @@ enum Site {
     DecisionScanSecond,
     FailureDtim,
     FailureHome,
+    FailureAgileScan,
+    FailureScan,
+    Retention(retention::Site),
 }
 
 // Image-local IDs: stock IPQ5332, stock QCN6432, WBE IPQ5332,
 // WBE QCN6432. Embedded ordinals are never accepted as dictionary IDs.
-const SITES: [(Site, [u32; 4]); 21] = [
+const SITES: [(Site, [u32; 4]); 23] = [
     (Site::Rxdco, [7398, 7659, 6864, 7118]),
     (Site::Combined, [7403, 7664, 6870, 7124]),
     (Site::CurrentTemperature, [7481, 7742, 6955, 7209]),
@@ -292,6 +296,8 @@ const SITES: [(Site, [u32; 4]); 21] = [
     (Site::DecisionScanSecond, [7343, 7604, 6804, 7058]),
     (Site::FailureDtim, [8478, 8742, 8100, 8357]),
     (Site::FailureHome, [8481, 8745, 8104, 8361]),
+    (Site::FailureAgileScan, [8483, 8747, 8106, 8363]),
+    (Site::FailureScan, [8484, 8748, 8107, 8364]),
 ];
 
 fn site(profile: Profile, identifier: Identifier) -> Result<Site, Error> {
@@ -307,6 +313,7 @@ fn site(profile: Profile, identifier: Identifier) -> Result<Site, Error> {
     SITES
         .iter()
         .find_map(|(site, ids)| (ids[image] == id).then_some(*site))
+        .or_else(|| retention::lookup(image, id).map(Site::Retention))
         .ok_or(Error::UnknownIdentifier)
 }
 
@@ -621,6 +628,26 @@ pub enum FcsFailure {
         /// Home2 flag.
         home2: Validity,
     },
+    /// Agile scan eligibility rejected.
+    AgileScan {
+        /// Raw PHY identifier.
+        phy: i32,
+        /// Raw scan calibration flag.
+        scan: Validity,
+        /// Raw INI reload flag.
+        reload_ini: Validity,
+    },
+    /// Scan eligibility rejected.
+    Scan {
+        /// Raw PHY identifier.
+        phy: i32,
+        /// Raw scan calibration flag.
+        scan: Validity,
+        /// Raw TPC calibration flag.
+        tpc: Validity,
+        /// Raw INI reload flag.
+        reload_ini: Validity,
+    },
 }
 
 /// Typed projection of normalized target diagnostic arguments.
@@ -650,6 +677,8 @@ pub enum Diagnostic {
     Decision(CalibrationDecision),
     /// Explicit FCS failure.
     FcsFailure(FcsFailure),
+    /// Register retention and fast-switch eligibility observations.
+    Retention(retention::Diagnostic),
 }
 
 /// Independently established observation provenance, not inferred from a log.
@@ -719,7 +748,12 @@ impl Observation {
             | Site::DecisionScanFirst
             | Site::DecisionScanSecond
             | Site::FailureDtim
-            | Site::FailureHome => decode_control(site, profile.release(), words)?,
+            | Site::FailureHome
+            | Site::FailureAgileScan
+            | Site::FailureScan => decode_control(site, profile.release(), words)?,
+            Site::Retention(site) => {
+                Diagnostic::Retention(retention::decode(site, profile.release(), words)?)
+            }
         };
         Ok(Self {
             profile,
@@ -947,6 +981,19 @@ fn decode_control(site: Site, release: Release, words: &[u32]) -> Result<Diagnos
                 home2: Validity::decode(home),
             })
         }
+        (Site::FailureAgileScan, &[phy, scan, ini]) => {
+            Diagnostic::FcsFailure(FcsFailure::AgileScan {
+                phy: signed(phy),
+                scan: Validity::decode(scan),
+                reload_ini: Validity::decode(ini),
+            })
+        }
+        (Site::FailureScan, &[phy, scan, tpc, ini]) => Diagnostic::FcsFailure(FcsFailure::Scan {
+            phy: signed(phy),
+            scan: Validity::decode(scan),
+            tpc: Validity::decode(tpc),
+            reload_ini: Validity::decode(ini),
+        }),
         _ => return Err(Error::ArgumentCount),
     })
 }

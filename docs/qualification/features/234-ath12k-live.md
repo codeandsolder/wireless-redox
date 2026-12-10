@@ -153,3 +153,76 @@ digest-qualified producer images. It verifies tag, exact extent,
 populated group names, active row counts, type bounds and ordering,
 preserves original raw bytes, and never treats unused slots as readings.
 No new RF commands, calibration skip or transmit authorization.
+
+## Physical WBE reference-driver request (2026-12-10)
+
+Under a 15-minute Wave7 hardware lease, running OpenWrt 6.18.64
+with the reference ath12k/ath12k_wifi7 modules exposed two MAC0
+debugfs endpoints. The installed PD1 and PD2 firmware SHA-256 values
+were e6393d201ab084f11bb891efe558e6431d50bdc259b9e8c1b22e54323c0f1f3c
+and 5048f644f4c8a7aae0ff24ab362ceb86ede2cd9fd12a813cb6ebbbb4540d0fd1,
+respectively. Both accepted selector 52 with zero configuration
+and completed reading htt_stats with exit status 0 and zero output.
+No RF setting, AP interface or module was changed; the MLD still
+reported its original 2412/5975 MHz links. The original debug selector
+was 0 on both endpoints; the driver rejects setting its reserved reset
+selector via htt_stats_type, so the selected read-only statistic
+remained 52. No statistics reset was requested.
+
+The matching local reference source at
+/home/jan/projects/wave7-coldboot-image-20261210/build_dir/target-aarch64-openwrt-linux-musl_musl/linux-qualcommbe_ipq53xx/linux-6.18.64/drivers/net/wireless/ath/ath12k/debugfs_htt_stats.c
+shows that ath12k_debugfs_htt_stats_req waits for the response completion
+and times out otherwise; ath12k_debugfs_htt_ext_stats_handler matches the
+cookie, checks the response length and parses TLVs, and the printer's
+default case silently discards unrecognized TLVs. Successful empty reads
+establish transport completion only: they do not prove the response
+contains tag 193 or any calibration readings. There was no live
+ath12k HTT tracepoint or dynamic kprobe interface. Capturing the raw
+message requires an explicit qualified receive-side capture path.
+The hardware lease was released rather than replacing modules or
+disturbing the concurrent DMA-fence campaign.
+
+## Explicit retention results and FCS eligibility
+
+The same four descriptor exports provide additional source-site
+identities; the decoder retains raw values and absence of arguments
+rather than inferring a cache hit or completed RF switch.
+
+| Diagnostic | Stock PD1 | Stock PD2 | WBE PD1 ordinal | WBE PD2 ordinal | Words |
+|---|---:|---:|---:|---:|---:|
+| Register save result | 3470 | 3678 | 3298 | 3502 | 2 |
+| Register restore result | 3477 | 3685 | 3304 | 3508 | 2 |
+| Home restore result | 3490 | 3698 | 3312 | 3516 | 2 |
+| EDPD restore attempt | 3473 | 3681 | 3300 | 3504 | 6 |
+| Restore return | 3474 | 3682 | 3301 | 3505 | 7 |
+| Home save return | 3484 | 3692 | 3308 | 3512 | 8/7 |
+| Home restore call | 3489 | 3697 | 3311 | 3515 | 6 |
+| Invalid restore | 3478 | 3686 | 3305 | 3509 | 4 |
+| Invalid home restore | 3491 | 3699 | 3313 | 3517 | 4 |
+| Restore failure | 3476 | 3684 | 3303 | 3507 | 2 |
+| EMLSR nominal fallback | 8454 | 8718 | 8077 | 8334 | 1 |
+| Channel nominal fallback | 8468 | 8732 | 8090 | 8347 | 1 |
+| Retention nominal fallback | 8471 | 8735 | 8093 | 8350 | 1 |
+| EDPD restore state | 3475 | 3683 | 3302 | 3506 | 1 |
+| EDPD clear state | 8482 | 8746 | 8105 | 8362 | 1 |
+| ADT EDPD save | 4058 | 4266 | 3214 | 3418 | 8 |
+| ADT EDPD save end | 4059 | 4267 | 3215 | 3419 | 8 |
+| DTIM save input | 3464 | 3672 | 3292 | 3496 | 1 |
+| S2W save input | 3466 | 3674 | 3294 | 3498 | 1 |
+| S2W restore input | 3472 | 3680 | 3299 | 3503 | 1 |
+| Channel FCS eligibility | 8485 | 8749 | 8108 | 8365 | 6 |
+| Home flags | 8480 | 8744 | 8103 | 8360 | 2 |
+| Agile scan FCS rejection | 8483 | 8747 | 8106 | 8363 | 3 |
+| Scan FCS rejection | 8484 | 8748 | 8107 | 8364 | 4 |
+| Regular save call | absent | absent | 3297 | 3501 | 6 |
+| DTIM FCS eligibility | absent | absent | 8101 | 8358 | 5 |
+
+All source sites use phyrf_hds_hdt.c, phyrf_hds_adt.c or
+phyrf_reset.c. Stock home-save return includes an HDL time word that
+WBE omits; no synthetic duration is introduced. WBE adds a distinct
+regular save call and positive DTIM eligibility site. EDPD ADT save
+records contain a module selector, not a switch profile. The FCS
+positive records come from IsChannelSwitchFCS and IsDtimW2SFCS, so
+they are eligibility observations, not proof of actual retention or
+completed switching. The two logged slot indices remain independent.
+No global calibration validity is inferred from individual EDPD flags.
