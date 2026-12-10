@@ -90,6 +90,51 @@ pub struct Packet {
     pub rcpi_codes: [u8; 4],
 }
 
+/// Interpretation of an RCPI octet, without claiming a calibrated antenna
+/// measurement. Reserved and unavailable codes are not signal strength.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Rcpi {
+    /// At or below the lower measurement bound.
+    BelowRange,
+    /// Nominal received power in half-dBm units.
+    NominalHalfDbm(i16),
+    /// At or above the upper measurement bound.
+    AboveRange,
+    /// Reserved code, retained for diagnostics.
+    Reserved(u8),
+    /// No measurement supplied by the device.
+    Unavailable,
+}
+
+impl Rcpi {
+    /// Interpret the IEEE RCPI code domain, not the hardware's antenna mapping.
+    #[must_use = "do not convert unavailable or reserved RCPI into power"]
+    pub const fn decode(code: u8) -> Self {
+        match code {
+            0 => Self::BelowRange,
+            1..=219 => Self::NominalHalfDbm(code as i16 - 220),
+            220 => Self::AboveRange,
+            221..=254 => Self::Reserved(code),
+            255 => Self::Unavailable,
+        }
+    }
+}
+
+impl Packet {
+    /// Interpret individual RCPI codes without assigning a physical antenna
+    /// or deriving an aggregate ACK signal from unavailable chains.
+    #[must_use = "retain each RCPI observation independently"]
+    pub const fn rcpi(self) -> [Rcpi; 4] {
+        let [a, b, c, d] = self.rcpi_codes;
+        [
+            Rcpi::decode(a),
+            Rcpi::decode(b),
+            Rcpi::decode(c),
+            Rcpi::decode(d),
+        ]
+    }
+}
+
 /// Format-one MPDU count and byte fields, with the original wire extent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Mpdu {
@@ -142,7 +187,7 @@ impl Status {
     /// a host packet. Formats two and three remain unsupported.
     #[must_use = "preserve unsupported status formats as raw data"]
     pub const fn telemetry(&self) -> Option<Report<'_>> {
-        if self.format <= 1 {
+        if self.coherent() && self.format <= 1 {
             Some(Report { status: self })
         } else {
             None
@@ -274,7 +319,6 @@ impl<T> Completion<T> {
         if !status.host_report()
             || status.wlan != self.ticket.station().wlan
             || status.pid != self.ticket.pid()
-            || Status::decode(status.raw) != *status
         {
             return None;
         }
@@ -312,20 +356,10 @@ impl<'a> Matched<'a> {
     /// combinations cannot establish an ACK.
     #[must_use = "unknown acknowledgement is not a successful transmission"]
     pub const fn packet_ack(self, policy: AckPolicy) -> Option<bool> {
-        if !matches!(policy, AckPolicy::Required) || !matches!(self.report.body(), Body::Packet(_))
-        {
+        if !matches!(policy, AckPolicy::Required) {
             return None;
         }
-        match self.report.status.acknowledged() {
-            Some(true)
-                if self.report.has(Indicator::BlockAckError)
-                    || self.report.has(Indicator::BipError)
-                    || self.report.has(Indicator::TxopTimeout) =>
-            {
-                None
-            }
-            value => value,
-        }
+        self.report.status.acknowledged()
     }
 
     /// Only the original acknowledged payload-byte evidence is eligible

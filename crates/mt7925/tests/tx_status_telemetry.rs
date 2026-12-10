@@ -689,3 +689,94 @@ fn captured_prefixes_preserve_rate_identity_and_error_evidence() -> Result<(), S
     }
     Ok(())
 }
+
+#[test]
+fn packet_ack_never_promotes_aggregate_or_ambiguous_status() -> Result<(), String> {
+    let errors = [16, 17, 18, 19, 20, 22];
+    for format in 0..=1 {
+        for mask in 0..64 {
+            let mut raw = PACKET;
+            raw[0] = format << 23;
+            // Keep the independent power-save and A-MPDU indications set.
+            raw[0] |= (1 << 21) | (1 << 25);
+            for (index, bit) in errors.into_iter().enumerate() {
+                if mask & (1 << index) != 0 {
+                    raw[0] |= 1 << bit;
+                }
+            }
+            let completion = complete(raw, mask & 1 == 0)?;
+            let Outcome::Reported(status) = completion.outcome else {
+                return Err("missing original report".into());
+            };
+            let expected = if format != 0 {
+                None
+            } else if mask & 7 != 0 {
+                Some(false)
+            } else if mask != 0 {
+                None
+            } else {
+                Some(true)
+            };
+            assert_eq!(status.acknowledged(), expected);
+            let matched = completion.telemetry().ok_or("missing matched report")?;
+            assert_eq!(matched.packet_ack(AckPolicy::Required), expected);
+            assert_eq!(matched.packet_ack(AckPolicy::Unqualified), None);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_identity_conflicts_cannot_retire_a_live_pid() -> Result<(), String> {
+    let mut pool = pool()?;
+    let ticket = check(pool.reserve())?;
+    check(pool.publish(ticket))?;
+    let mut raw = PACKET;
+    raw[0] = 0;
+    raw[2] = 0x0012_0000;
+    raw[3] = u32::from(ticket.pid()) << 24;
+    let valid = Status::decode(raw);
+    for forged in [
+        Status {
+            wlan: valid.wlan + 1,
+            ..valid
+        },
+        Status {
+            pid: valid.pid + 1,
+            ..valid
+        },
+        Status {
+            band: valid.band + 1,
+            ..valid
+        },
+        Status { format: 1, ..valid },
+    ] {
+        assert!(!forged.host_report());
+        assert_eq!(forged.acknowledged(), None);
+        assert_eq!(forged.telemetry(), None);
+        assert_eq!(pool.report(EPOCH, forged, 1), Observation::Unknown);
+    }
+    assert_eq!(pool.report(EPOCH, valid, 2), Observation::Stored);
+    let completion = check(pool.retire(ticket, 123, 3))?.ok_or("missing owner")?;
+    assert_eq!(completion.owner, 123);
+    assert_eq!(
+        completion.telemetry().ok_or("missing telemetry")?.ticket(),
+        ticket
+    );
+    Ok(())
+}
+
+#[test]
+fn rcpi_reserved_and_unavailable_codes_are_not_power() {
+    use wireless_mt7925::tx_status_telemetry::Rcpi;
+
+    assert_eq!(Rcpi::decode(0), Rcpi::BelowRange);
+    assert_eq!(Rcpi::decode(1), Rcpi::NominalHalfDbm(-219));
+    assert_eq!(Rcpi::decode(112), Rcpi::NominalHalfDbm(-108));
+    assert_eq!(Rcpi::decode(219), Rcpi::NominalHalfDbm(-1));
+    assert_eq!(Rcpi::decode(220), Rcpi::AboveRange);
+    for reserved in 221..=254 {
+        assert_eq!(Rcpi::decode(reserved), Rcpi::Reserved(reserved));
+    }
+    assert_eq!(Rcpi::decode(255), Rcpi::Unavailable);
+}
