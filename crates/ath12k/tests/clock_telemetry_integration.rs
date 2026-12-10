@@ -473,7 +473,7 @@ const BUFFER_FIELDS: [(u64, [u32; 6], u64); 4] = [
 #[test]
 fn original_buffer_fields_project_through_direct_reference_mapping() -> TestResult {
     use wireless_ath12k::{
-        clock_telemetry::{CompletionObservation, CompletionRing, PacketEvidence, PacketField},
+        clock_telemetry::{CompletionRing, PacketEvidence, PacketField, TqmBufferBinding},
         wbm::Completion,
     };
     use wireless_mac80211::clock_correlation::CrossTime;
@@ -509,6 +509,12 @@ fn original_buffer_fields_project_through_direct_reference_mapping() -> TestResu
     }
     let mapping = checked(estimator.fit(&mut [Workspace::EMPTY; 3]))?;
     let ring = checked(CompletionRing::new(boot(member), 128))?;
+    let buffer = checked(TqmBufferBinding::new(
+        binding,
+        ring,
+        nz(1024),
+        checked(Interval::new(0, 1_023_999))?,
+    ))?;
     for (arrival, words, age_counts) in BUFFER_FIELDS {
         // Original observer retains words2..7, not DMA addresses.
         let mut bytes = [0; 32];
@@ -528,16 +534,11 @@ fn original_buffer_fields_project_through_direct_reference_mapping() -> TestResu
         // Explicit test-only hypotheses: buffer age <100ms, 1024-us
         // bin anchored at the floor of this reference counter. Actual
         // event-time semantics and lifetime still require qualification.
-        let observation = checked(CompletionObservation::from_reference(
-            ring,
+        let observation = checked(buffer.observe(
             evidence,
-            field,
-            &CounterReference {
-                domain: domain(member),
-                counts: (lo.ticks - 100_000) / 1024..=hi.ticks / 1024,
-                ticks_per_count: nz(1024),
-                residual_ns: checked(Interval::new(0, 1_023_999))?,
-            },
+            mapping,
+            CrossTime::point(host_event),
+            checked(Interval::new(0, 100_000_000))?,
         ))?;
         assert_eq!(
             observation.coordinate().count,
@@ -655,5 +656,110 @@ fn tracker_extends_multiple_wraps_and_rejects_repeated_count_slack() -> TestResu
         Err(Error::Correlation(SharedError::OutOfOrder))
     );
     assert_eq!(tracker.last_count(), 100 + advance);
+    Ok(())
+}
+
+#[test]
+fn buffer_binding_rejects_foreign_epoch_scale_and_unbounded_lifetime() -> TestResult {
+    use wireless_ath12k::{
+        clock_telemetry::{CompletionRing, PacketEvidence, PacketField, TqmBufferBinding},
+        wbm::Completion,
+    };
+    use wireless_mac80211::clock_correlation::CrossTime;
+    let reference = binding(1)?;
+    let ring = checked(CompletionRing::new(boot(1), 128))?;
+    let residual = checked(Interval::new(0, 1_023_999))?;
+    let alien = checked(CompletionRing::new(boot(0), 128))?;
+    assert_eq!(
+        TqmBufferBinding::new(reference, alien, nz(1024), residual),
+        Err(Error::Identity)
+    );
+    for scale in [3, 8193, u64::MAX] {
+        assert_eq!(
+            TqmBufferBinding::new(reference, ring, nz(scale), residual),
+            Err(Error::Counter)
+        );
+    }
+    let buffer = checked(TqmBufferBinding::new(reference, ring, nz(1024), residual))?;
+    let domain = domain(1);
+    let source = Stamp {
+        clock: domain.clock,
+        ticks: 1_000_000_000,
+    };
+    let target = Stamp {
+        clock: HOST.clock,
+        ticks: 2_000_000_000_000,
+    };
+    let mut est = checked(Estimator::new(
+        reference.pair(),
+        source,
+        target,
+        Limits {
+            drift_ppb: 0,
+            wander_ppb: 0,
+            outliers: 0,
+            min_span_ns: 1,
+            extrapolation_ns: 0,
+        },
+        [Slot::EMPTY; 2],
+    ))?;
+    checked(
+        est.push(wireless_mac80211::clock_correlation::Sample::point(
+            source, target, 0, 0,
+        )),
+    )?;
+    checked(
+        est.push(wireless_mac80211::clock_correlation::Sample::point(
+            Stamp {
+                ticks: source.ticks + 1_000_000_000,
+                ..source
+            },
+            Stamp {
+                ticks: target.ticks + 1_000_000_000_000,
+                ..target
+            },
+            0,
+            0,
+        )),
+    )?;
+    let map = checked(est.fit(&mut [Workspace::EMPTY; 2]))?;
+    let (_, words, _) = BUFFER_FIELDS[0];
+    let mut bytes = [0; 32];
+    for (chunk, word) in bytes[8..].as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *chunk = word.to_le_bytes();
+    }
+    let entry = checked(Completion::parse(&bytes))?;
+    let field = PacketField::TqmBufferTimestamp;
+    let evidence = PacketEvidence::tqm(ring, entry, field).ok_or("buffer timestamp")?;
+    let foreign = PacketEvidence::tqm(alien, entry, field).ok_or("foreign timestamp")?;
+    let rate = PacketEvidence::tqm(ring, entry, PacketField::TqmRateTsf).ok_or("rate timestamp")?;
+    let arrival = CrossTime::point(Stamp {
+        ticks: target.ticks + 900_000_000_000,
+        ..target
+    });
+    let lifetime = checked(Interval::new(0, 800_000_000_000))?;
+    assert_eq!(
+        buffer.observe(foreign, map, arrival, lifetime),
+        Err(Error::Identity)
+    );
+    assert_eq!(
+        buffer.observe(rate, map, arrival, lifetime),
+        Err(Error::Packet)
+    );
+    assert_eq!(
+        buffer.observe(evidence, map, arrival, checked(Interval::new(-1, 0))?),
+        Err(Error::Correlation(SharedError::Invalid))
+    );
+    // Two full buffer periods: the exact same raw value has at least two
+    // valid occurrences. A recent observation cannot choose its own wrap.
+    assert_eq!(
+        buffer.observe(
+            evidence,
+            map,
+            arrival,
+            checked(Interval::new(0, 1_100_000_000_000))?
+        ),
+        Err(Error::Correlation(SharedError::Ambiguous))
+    );
     Ok(())
 }

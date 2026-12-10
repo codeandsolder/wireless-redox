@@ -259,12 +259,7 @@ impl Event {
                 radio,
                 received,
                 poll_tx_pipe,
-            } => Self::ManagementRx {
-                radio,
-                metadata: received.metadata(),
-                frame: Extent::from_payload(8 + received.offset(), received.bytes()),
-                poll_tx_pipe,
-            },
+            } => Self::from_management_rx(radio, received, poll_tx_pipe),
             Inbound::ManagementTx {
                 completion,
                 poll_tx_pipe,
@@ -310,6 +305,19 @@ impl Event {
             Inbound::RawHtt(payload) => Self::RawHtt(Extent::from_payload(0, payload)),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
+        }
+    }
+
+    const fn from_management_rx(
+        radio: transport::Radio,
+        received: wmi_mgmt::Received<'_>,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::ManagementRx {
+            radio,
+            metadata: received.metadata(),
+            frame: Extent::from_payload(8 + received.offset(), received.bytes()),
+            poll_tx_pipe,
         }
     }
 

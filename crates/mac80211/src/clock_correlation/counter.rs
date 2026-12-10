@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Producer-owned wrap extension. No reset or epoch is inferred from time.
 
-use super::{Error, Interval, Result, math};
+use super::{CrossTime, Error, Interval, Result, math};
 use crate::telemetry::{Clock, Stamp};
+use core::num::NonZeroU64;
 
 /// A raw counter's original width (1–64 bits) and current extended stamp.
 ///
@@ -90,6 +91,49 @@ impl Counter {
             return Err(Error::Ambiguous);
         }
         Ok(count)
+    }
+
+    /// Resolve the candidate integer count window for a timed occurrence
+    /// with an independently qualified scale and latch residual.
+    ///
+    /// The timestamp's anchor is an absolute, nonwrapping extended
+    /// coordinate. The actual occurrence is at
+    /// `count * ticks_per_count + residual time`. Intersect the time
+    /// interval with all such possible counts, without rounding to the
+    /// nearest tick or choosing a raw-counter wrap.
+    ///
+    /// # Errors
+    /// Invalid time interval, arithmetic overflow or no representable
+    /// count in the chosen nonwrapping coordinate.
+    pub fn occurrence_window(
+        time: CrossTime,
+        ticks_per_count: NonZeroU64,
+        residual_ns: Interval,
+    ) -> Result<core::ops::RangeInclusive<u64>> {
+        time.tick_bounds()?;
+        let anchor = time.anchor();
+        let delta = math::integral_ticks(time.ns().sub(residual_ns)?, anchor.clock.hz.get())?;
+        let base = i128::from(anchor.ticks);
+        let lo = base
+            .checked_add(delta.lower())
+            .ok_or(Error::Overflow)?
+            .max(0);
+        let hi = base
+            .checked_add(delta.upper())
+            .ok_or(Error::Overflow)?
+            .min(i128::from(u64::MAX));
+        if lo > hi {
+            return Err(Error::OutsideValidity);
+        }
+        let scale = ticks_per_count.get();
+        let lo = u64::try_from(lo)
+            .map_err(|_| Error::Overflow)?
+            .div_ceil(scale);
+        let hi = u64::try_from(hi).map_err(|_| Error::Overflow)? / scale;
+        if lo > hi {
+            return Err(Error::OutsideValidity);
+        }
+        Ok(lo..=hi)
     }
 
     /// Bound a monotonic extended counter using independently qualified

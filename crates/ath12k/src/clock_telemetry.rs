@@ -1876,6 +1876,122 @@ impl CompletionObservation {
     }
 }
 
+/// Independently qualified correspondence between one original WBM
+/// buffer timestamp producer and a direct TQM reference coordinate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TqmBufferBinding {
+    reference: TqmReferenceBinding,
+    ring: CompletionRing,
+    ticks_per_count: NonZeroU64,
+    residual_ns: Interval,
+}
+
+impl TqmBufferBinding {
+    /// Bind an original completion ring to a directly sampled reference.
+    ///
+    /// The caller must qualify the original buffer producer, observed
+    /// resolution selector, scale, phase and stamping residual for the
+    /// entire source incarnation. No transmitter, lifetime, or event
+    /// boundary is inferred from the ring or resolution register.
+    ///
+    /// The reference coordinate may begin at any raw 32-bit sample. Its
+    /// unknown whole-period offset must be an integer multiple of the
+    /// scaled 19-bit buffer period; otherwise the raw buffer value cannot
+    /// be resolved in that coordinate. For other clock correspondences
+    /// use independently established absolute counts.
+    ///
+    /// # Errors
+    /// Foreign original boot or incompatible raw counter periods.
+    pub fn new(
+        reference: TqmReferenceBinding,
+        ring: CompletionRing,
+        ticks_per_count: NonZeroU64,
+        residual_ns: Interval,
+    ) -> Result<Self, Error> {
+        if ring.boot() != reference.boot() {
+            return Err(Error::Identity);
+        }
+        let reference_period = 1_u64 << 32;
+        let buffer_period = ticks_per_count
+            .get()
+            .checked_mul(1 << 19)
+            .ok_or(Error::Counter)?;
+        if !reference_period.is_multiple_of(buffer_period) {
+            return Err(Error::Counter);
+        }
+        Ok(Self {
+            reference,
+            ring,
+            ticks_per_count,
+            residual_ns,
+        })
+    }
+
+    /// Resolve a buffer observation from a qualified reference mapping
+    /// and independently bounded age relative to its host observation.
+    ///
+    /// The age interval is nonnegative, in *source clock nanoseconds*
+    /// between the actual buffer-stamping instant and the host observation
+    /// instant. It includes all possible queueing and delivery delay.
+    /// It is not derived from PPDU association or WBM arrival ordering.
+    /// The returned observation retains the full original stamp residual;
+    /// its own projection must respect the mapping validity separately.
+    ///
+    /// # Errors
+    /// Wrong mapping pair or evidence, negative age, unqualified mapping
+    /// horizon, impossible or ambiguous wrap, or arithmetic overflow.
+    pub fn observe(
+        self,
+        evidence: PacketEvidence,
+        mapping: Mapping,
+        observed: CrossTime,
+        age_ns: Interval,
+    ) -> Result<CompletionObservation, Error> {
+        if evidence.source() != PacketSource::Completion(self.ring) {
+            return Err(Error::Identity);
+        }
+        if evidence.field() != PacketField::TqmBufferTimestamp {
+            return Err(Error::Packet);
+        }
+        if mapping.pair() != self.reference.pair() {
+            return Err(Error::Clock);
+        }
+        if age_ns.lower() < 0 {
+            return Err(clock_correlation::Error::Invalid.into());
+        }
+        let now = mapping.project_back(observed)?;
+        let occurrence = CrossTime::new(
+            now.anchor(),
+            Interval::new(
+                now.ns()
+                    .lower()
+                    .checked_sub(age_ns.upper())
+                    .ok_or(Error::Offset)?,
+                now.ns()
+                    .upper()
+                    .checked_sub(age_ns.lower())
+                    .ok_or(Error::Offset)?,
+            )?,
+        );
+        let counts = clock_correlation::Counter::occurrence_window(
+            occurrence,
+            self.ticks_per_count,
+            self.residual_ns,
+        )?;
+        CompletionObservation::from_reference(
+            self.ring,
+            evidence,
+            PacketField::TqmBufferTimestamp,
+            &CounterReference {
+                domain: self.reference.pair().source(),
+                counts,
+                ticks_per_count: self.ticks_per_count,
+                residual_ns: self.residual_ns,
+            },
+        )
+    }
+}
+
 /// Boot-bound qualification of one exact radio-local packet timestamp field.
 ///
 /// The exact scale and clock semantics are fixed for the incarnation.

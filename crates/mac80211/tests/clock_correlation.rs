@@ -562,3 +562,55 @@ fn forward_window_bounds_integer_counts_with_signed_endpoint_residuals() -> Resu
     );
     Ok(())
 }
+
+#[test]
+fn occurrence_window_matches_enumeration_at_multiple_rates_and_scales() -> Result<()> {
+    for hz in [1_000_000, 500_000_000, 1_000_000_000, 2_000_000_000] {
+        let clock = tsf(1, hz);
+        // Multiply by two to represent half-nanosecond tick periods exactly
+        // in the independent oracle; all selected frequencies divide 2GHz.
+        let tick_half_ns = 2_000_000_000 / i128::from(hz);
+        for anchor in [0_u64, 3, 10] {
+            for scale in [1_u64, 2, 5] {
+                for (lo, hi) in [(-8, -3), (-3, 4), (1, 3), (10, 17)] {
+                    for (rlo, rhi) in [(-5, -1), (0, 0), (1, 6)] {
+                        let time = CrossTime::new(at(clock, anchor), Interval::new(lo, hi)?);
+                        let actual_lo = i128::from(anchor) * tick_half_ns + lo * 2;
+                        let actual_hi = i128::from(anchor) * tick_half_ns + hi * 2;
+                        let possible: Vec<_> = (0..100)
+                            .filter(|count| {
+                                let nominal = i128::from(*count) * i128::from(scale) * tick_half_ns;
+                                nominal + rlo * 2 <= actual_hi && nominal + rhi * 2 >= actual_lo
+                            })
+                            .collect();
+                        let result =
+                            Counter::occurrence_window(time, nz(scale), Interval::new(rlo, rhi)?);
+                        if let (Some(first), Some(last)) = (possible.first(), possible.last()) {
+                            assert_eq!(result, Ok(*first..=*last));
+                        } else {
+                            assert_eq!(result, Err(Error::OutsideValidity));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let clock = tsf(1, 1_000_000_000);
+    assert_eq!(
+        Counter::occurrence_window(
+            CrossTime::new(at(clock, u64::MAX), Interval::new(-1, 5)?),
+            nz(1),
+            Interval::ZERO
+        )?,
+        u64::MAX - 1..=u64::MAX
+    );
+    assert_eq!(
+        Counter::occurrence_window(
+            CrossTime::new(at(clock, 0), Interval::new(-3, -1)?),
+            nz(1),
+            Interval::ZERO
+        ),
+        Err(Error::OutsideValidity)
+    );
+    Ok(())
+}
