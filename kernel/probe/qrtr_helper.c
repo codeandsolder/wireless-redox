@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <linux/jiffies.h>
 #include <linux/net.h>
 #include <linux/qrtr.h>
 #include <linux/slab.h>
@@ -20,6 +21,7 @@ int wireless_redox_qrtr_send(void *handle, u32 node, u32 port,
 			    const u8 *bytes, size_t len);
 int wireless_redox_qrtr_receive(void *handle, u8 *bytes, size_t capacity,
 			       u32 *node, u32 *port);
+int wireless_redox_qrtr_wait(void *handle, u32 timeout_ms);
 void wireless_redox_qrtr_detach(void *handle);
 void wireless_redox_qrtr_destroy(void *handle);
 
@@ -138,6 +140,26 @@ int wireless_redox_qrtr_receive(void *handle, u8 *bytes, size_t capacity,
 	*node = address.sq_node;
 	*port = address.sq_port;
 	return ret;
+}
+
+/* The ordinary wake callback has been joined and the socket's original
+ * callbacks restored. Wait on the actual socket receive/error queue.
+ * The exclusive Rust owner retains the socket and checks its original
+ * absolute command deadline again after waking.
+ */
+int wireless_redox_qrtr_wait(void *handle, u32 timeout_ms)
+{
+	struct wireless_redox_qrtr *owner = handle;
+	struct sock *sk = owner->sock->sk;
+
+	if (owner->attached || !timeout_ms)
+		return -EINVAL;
+	wait_event_timeout(*sk_sleep(sk),
+			   !skb_queue_empty_lockless(&sk->sk_receive_queue) ||
+			   READ_ONCE(sk->sk_err) ||
+			   (READ_ONCE(sk->sk_shutdown) & RCV_SHUTDOWN),
+			   msecs_to_jiffies(timeout_ms));
+	return 0;
 }
 
 void wireless_redox_qrtr_detach(void *handle)

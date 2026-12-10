@@ -10,12 +10,12 @@ use core::num::NonZeroU64;
 use kernel::{
     prelude::*,
     sync::{Arc, ArcBorrow, Mutex, lock::Lock},
-    time::{Delta, Instant, Monotonic, delay::fsleep, msecs_to_jiffies},
+    time::{Instant, Monotonic, msecs_to_jiffies},
     workqueue::{self, DelayedWork, WorkItem},
 };
 use wireless_ath12k::{
     firmware_boot::{HostSettings, M3Loader, MemoryMode, Phase},
-    qmi::{Datagram, Kind, MessageId},
+    qmi::{Datagram, Kind, MessageId, diagnostic},
     qmi_download::MAX_DATAGRAM_BYTES,
     qmi_session::{Identity, Ticket},
     qmi_target::{Image, TargetResponse},
@@ -374,11 +374,70 @@ impl<C: Control> State<C> {
         self.engine.close();
     }
 
+    // Both retirement operations own this original service after wake
+    // detachment. They consume only retirement responses, never dispatch
+    // startup or upper callbacks. A receive failure permanently closes the
+    // lane because its published command cannot be safely retried.
+    fn receive_retiring(
+        lane: &mut Lane<File>,
+        socket: &mut Socket<Worker<C>>,
+        receive: &mut [u8],
+        epoch: Instant<Monotonic>,
+    ) -> Outcome<()> {
+        let result = (|| {
+            match socket.receive(receive).map_err(Failure::Receive)? {
+                Some(QrtrEvent::Data { origin, datagram }) => {
+                    lane.receive_stopping(origin, datagram, elapsed_ms(epoch))?;
+                }
+                Some(QrtrEvent::Ignore) => (),
+                Some(QrtrEvent::Connected(_) | QrtrEvent::Lost(_)) => return Err(ENODEV.into()),
+                None => {
+                    let now = elapsed_ms(epoch);
+                    lane.check_deadline(now)?;
+                    let deadline = lane.deadline().ok_or(EINVAL)?;
+                    let remaining = u32::try_from(deadline.saturating_sub(now).max(1))
+                        .map_err(|_| EOVERFLOW)?;
+                    socket.wait_retirement(remaining)?;
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = lane.close();
+        }
+        result
+    }
+
+    // Only the original joined service may perform pre-OFF diagnostics.
+    // A reply is evidence of that command, not of physical quiescence.
+    fn diagnostic(&mut self, command: diagnostic::Command) -> Outcome<diagnostic::Reply> {
+        if !self.joined || self.engine.group.admission().is_open() {
+            return Err(EBUSY.into());
+        }
+        let lane = self.engine.lane.as_mut().ok_or(ENODEV)?;
+        let socket = self.socket.as_mut().ok_or(ENODEV)?;
+        let epoch = self.engine.epoch;
+        let ticket = lane
+            .begin_diagnostic(
+                command,
+                elapsed_ms(epoch),
+                &mut self.engine.output,
+                |origin, bytes| socket.send_command(origin, bytes),
+            )
+            .map_err(Failure::Publish)?;
+        loop {
+            if let Some(reply) = lane.diagnostic_reply(ticket, elapsed_ms(epoch))? {
+                return Ok(reply);
+            }
+            Self::receive_retiring(lane, socket, &mut self.receive, epoch)?;
+        }
+    }
+
     // Called only after both queued work items and socket callbacks joined.
     // The closed group gate excludes normal dispatch. Retirement owns the
     // original service and its deadlines, without another lookup or socket.
     fn stop(&mut self) -> Outcome<StopOutcome> {
-        if !self.joined {
+        if !self.joined || self.engine.group.admission().is_open() {
             return Err(EBUSY.into());
         }
         let Some(lane) = &mut self.engine.lane else {
@@ -396,17 +455,7 @@ impl<C: Control> State<C> {
             if let StopProgress::Complete(outcome) = progress {
                 return Ok(outcome);
             }
-            match socket
-                .receive(&mut self.receive)
-                .map_err(Failure::Receive)?
-            {
-                Some(QrtrEvent::Data { origin, datagram }) => {
-                    lane.receive_stopping(origin, datagram, elapsed_ms(self.engine.epoch))?;
-                }
-                Some(QrtrEvent::Ignore) => (),
-                Some(QrtrEvent::Connected(_) | QrtrEvent::Lost(_)) => return Err(ENODEV.into()),
-                None => fsleep(Delta::from_millis(10)),
-            }
+            Self::receive_retiring(lane, socket, &mut self.receive, self.engine.epoch)?;
         }
     }
 
@@ -567,6 +616,7 @@ pub(crate) trait Retirement: Send + Sync {
     fn boot(&self) -> BootIdentity;
     fn close(&self);
     fn join(&self) -> Result;
+    fn diagnostic(&self, command: diagnostic::Command) -> Result<diagnostic::Reply>;
     fn stop(&self) -> Result<StopOutcome>;
     fn finish(&self) -> Result;
 }
@@ -752,6 +802,21 @@ impl<C: Control> Retirement for Registration<C> {
         flush(&self.worker.receive);
         self.worker.state.lock().joined = true;
         Ok(())
+    }
+
+    fn diagnostic(&self, command: diagnostic::Command) -> Result<diagnostic::Reply> {
+        self.worker
+            .state
+            .lock()
+            .diagnostic(command)
+            .map_err(|reason| {
+                pr_warn!(
+                    "ath12k pre-OFF diagnostic failed: {:?} {:?}\n",
+                    command,
+                    reason
+                );
+                EIO
+            })
     }
 
     fn stop(&self) -> Result<StopOutcome> {

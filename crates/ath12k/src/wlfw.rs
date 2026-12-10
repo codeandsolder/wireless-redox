@@ -6,7 +6,7 @@
 
 use crate::{
     firmware_boot::{self, Boot, MemoryToken, Phase, Policy},
-    qmi::{Datagram, Header, Kind, MessageId},
+    qmi::{Datagram, Header, Kind, MessageId, diagnostic},
     qmi_session::{Identity, Ticket},
     qmi_target::TargetResponse,
 };
@@ -103,6 +103,7 @@ pub struct Lane<B> {
     flight: Option<Flight>,
     closed: bool,
     retiring: bool,
+    diagnostic: Option<Ticket>,
 }
 
 impl<B: AsRef<[u8]>> Lane<B> {
@@ -114,6 +115,7 @@ impl<B: AsRef<[u8]>> Lane<B> {
             flight: None,
             closed: false,
             retiring: false,
+            diagnostic: None,
         }
     }
 
@@ -216,6 +218,69 @@ impl<B: AsRef<[u8]>> Lane<B> {
         Ok(())
     }
 
+    /// Begin one pre-OFF diagnostic operation on the original service.
+    /// The caller has already closed host admission and joined ordinary
+    /// dispatch. This is not a new socket, a new boot or a DMA fence.
+    /// Ordinary dispatch remains permanently closed once a command is
+    /// published; only the retirement receive path may consume responses.
+    ///
+    /// # Errors
+    /// Requires an idle running service and no unconsumed diagnostic.
+    /// A failed send faults the original lane; never retry an uncertain
+    /// command on this or another incarnation.
+    pub fn begin_diagnostic<E>(
+        &mut self,
+        command: diagnostic::Command,
+        now: u64,
+        out: &mut [u8],
+        send: impl FnOnce(Identity, &[u8]) -> Result<(), E>,
+    ) -> Result<Ticket, PublishError<E>> {
+        if self.closed {
+            return Err(PublishError::Protocol(Error::Identity));
+        }
+        if self.flight.is_some() || self.diagnostic.is_some() {
+            return Err(PublishError::Protocol(Error::Busy));
+        }
+        let (ticket, length) = self
+            .boot
+            .prepare_diagnostic(command, out)
+            .map_err(|error| PublishError::Protocol(error.into()))?;
+        self.retiring = true;
+        self.publish_command(ticket, &out[..length], now, send)?;
+        self.diagnostic = Some(ticket);
+        Ok(ticket)
+    }
+
+    /// Consume precisely the requested diagnostic result. Waiting is
+    /// represented only while the original ticket is actually in flight.
+    /// A stale ticket cannot consume a later result or extend its deadline.
+    ///
+    /// # Errors
+    /// Rejects a foreign/consumed ticket, inactive service or timeout.
+    pub fn diagnostic_reply(
+        &mut self,
+        ticket: Ticket,
+        now: u64,
+    ) -> Result<Option<diagnostic::Reply>, Error> {
+        if self.closed || !self.retiring || self.diagnostic != Some(ticket) {
+            return Err(Error::Identity);
+        }
+        self.check_deadline(now)?;
+        if let Some(flight) = self.flight {
+            return if flight.ticket == ticket {
+                Ok(None)
+            } else {
+                Err(Error::Identity)
+            };
+        }
+        let reply = self
+            .boot
+            .take_diagnostic_reply(ticket)
+            .ok_or(Error::Response)?;
+        self.diagnostic = None;
+        Ok(Some(reply))
+    }
+
     /// Permanently end ordinary dispatch and advance WLAN retirement.
     /// Only the original start response, if outstanding, may advance to
     /// mode-on. No startup or memory operation is initiated here.
@@ -232,6 +297,11 @@ impl<B: AsRef<[u8]>> Lane<B> {
         self.retiring = true;
         if self.closed {
             return Err(PublishError::Protocol(Error::Identity));
+        }
+        // An issued diagnostic must be consumed by its exact caller
+        // before OFF can close the firmware diagnostic transport.
+        if self.diagnostic.is_some() {
+            return Err(PublishError::Protocol(Error::Busy));
         }
         match self.boot.phase() {
             Phase::Faulted | Phase::Lost => Err(PublishError::Protocol(Error::Identity)),

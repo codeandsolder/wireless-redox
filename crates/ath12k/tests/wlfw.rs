@@ -491,3 +491,207 @@ fn retirement_preserves_published_start_deadline() -> Result<(), String> {
     assert_eq!(sends, 0);
     Ok(())
 }
+
+#[path = "support/ce_fixture.rs"]
+mod ce_fixture;
+
+struct CeRegisters;
+
+impl wireless_ath12k::srng_hw::Io for CeRegisters {
+    type Error = core::convert::Infallible;
+    fn write32(
+        &mut self,
+        _: wireless_ath12k::srng_hw::Register,
+        _: u32,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn read32(&mut self, _: wireless_ath12k::srng_hw::Register) -> Result<u32, Self::Error> {
+        Ok(0)
+    }
+    fn zero_dma(&mut self, _: wireless_ath12k::srng_hw::DmaRegion) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn publish_dma(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+fn running_lane(out: &mut [u8]) -> Result<TestLane, String> {
+    use wireless_ath12k::{ce_hw, qmi_wlan::OperatingMode};
+    let mut lane = configured_lane(out)?;
+    let command = check(lane.boot_mut().prepare_start(OperatingMode::Normal, out))?;
+    let ticket = send(&mut lane, command, out, 21)?;
+    check(lane.receive(ORIGIN, response(ticket, SUCCESS), 22))?;
+    let setup = check(ce_fixture::device_setup(ORIGIN.boot, Chip::Ipq5332))?;
+    let mut slots = core::array::from_fn(|_| None);
+    let mut device =
+        check(check(ce_hw::DevicePlan::new(&setup))?.initialize(&mut CeRegisters, &mut slots))?;
+    for pipe in 0..ce_hw::PIPE_COUNT {
+        let _ = check(device.take(check(u8::try_from(pipe))?))?;
+    }
+    let ready = check(device.confirm_hif_started())?;
+    check(lane.boot_mut().confirm_hif(ORIGIN, ready))?;
+    Ok(lane)
+}
+
+#[test]
+fn original_joined_lane_drains_diagnostic_before_off() -> Result<(), String> {
+    use wireless_ath12k::{
+        qmi::diagnostic::{Command, ReadResult, RegisterWord, Reply, TqmPrefetch},
+        qmi_download::MAX_DATAGRAM_BYTES,
+        wlfw::{StopOutcome, StopProgress},
+    };
+    let mut out = vec![0; MAX_DATAGRAM_BYTES];
+    let mut lane = running_lane(&mut out)?;
+    let read = Command::Read(RegisterWord::new(0x00a3_c000).ok_or("register")?);
+    let mut wire = Vec::new();
+    let first = check(lane.begin_diagnostic(read, 100, &mut out, |origin, bytes| {
+        assert_eq!(origin, ORIGIN);
+        wire.extend_from_slice(bytes);
+        Ok::<(), ()>(())
+    }))?;
+    let frame = check(Datagram::parse(&wire))?;
+    assert_eq!(frame.header, first.header());
+    assert_eq!(frame.header.message, MessageId::ATHDIAG_READ);
+    assert_eq!(lane.deadline(), Some(100 + COMMAND_TIMEOUT_MS));
+    assert_eq!(check(lane.diagnostic_reply(first, 101))?, None);
+    // Stop and any replacement command must not consume the in-flight
+    // diagnostic or allow the service to leave its original running phase.
+    let no_send = |_, _: &[u8]| Err(42);
+    assert_eq!(
+        lane.stop(102, &mut out, no_send),
+        Err(PublishError::Protocol(Error::Busy))
+    );
+    assert_eq!(
+        lane.begin_diagnostic(read, 103, &mut out, no_send),
+        Err(PublishError::Protocol(Error::Busy))
+    );
+    let data = [2, 4, 0, 0, 0, 0, 0, 0x10, 6, 0, 4, 0, 1, 0, 0, 0];
+    assert!(matches!(
+        lane.receive(ORIGIN, response(first, &data), 104),
+        Err(Error::Identity)
+    ));
+    let foreign = Identity {
+        incarnation: ORIGIN.incarnation.saturating_add(1),
+        ..ORIGIN
+    };
+    assert_eq!(
+        lane.receive_stopping(foreign, response(first, &data), 105),
+        Err(Error::Identity)
+    );
+    // An unsolicited indication cannot restart normal boot dispatch.
+    check(lane.receive_stopping(ORIGIN, indication(MessageId::REQUEST_MEMORY, MEMORY), 106))?;
+    check(lane.receive_stopping(ORIGIN, response(first, &data), 107))?;
+    assert_eq!(lane.deadline(), None);
+    assert_eq!(
+        lane.stop(108, &mut out, no_send),
+        Err(PublishError::Protocol(Error::Busy))
+    );
+    assert_eq!(
+        check(lane.diagnostic_reply(first, 109))?,
+        Some(Reply::Read(ReadResult::Word(1)))
+    );
+
+    let mut wire = Vec::new();
+    let second = check(lane.begin_diagnostic(
+        Command::Tqm(TqmPrefetch::Block),
+        110,
+        &mut out,
+        |origin, bytes| {
+            assert_eq!(origin, ORIGIN);
+            wire.extend_from_slice(bytes);
+            Ok::<(), ()>(())
+        },
+    ))?;
+    assert_ne!(second.header().transaction, first.header().transaction);
+    assert_eq!(
+        check(Datagram::parse(&wire))?.header.message,
+        MessageId::ATHDIAG_WRITE
+    );
+    check(lane.receive_stopping(ORIGIN, response(first, &data), 111))?;
+    assert_eq!(lane.diagnostic_reply(first, 112), Err(Error::Identity));
+    assert_eq!(check(lane.diagnostic_reply(second, 113))?, None);
+    check(lane.receive_stopping(ORIGIN, response(second, SUCCESS), 114))?;
+    assert!(matches!(
+        check(lane.diagnostic_reply(second, 115))?,
+        Some(Reply::Tqm(result)) if result.result == 0 && result.error == 0
+    ));
+    let mut wire = Vec::new();
+    assert_eq!(
+        check(lane.stop(116, &mut out, |origin, bytes| {
+            assert_eq!(origin, ORIGIN);
+            wire.extend_from_slice(bytes);
+            Ok::<(), ()>(())
+        }))?,
+        StopProgress::Waiting
+    );
+    let header = check(Datagram::parse(&wire))?.header;
+    assert_eq!(header.message, MessageId::WLAN_MODE);
+    assert_eq!(
+        lane.begin_diagnostic(read, 117, &mut out, no_send),
+        Err(PublishError::Protocol(Error::Busy))
+    );
+    check(lane.receive_stopping(
+        ORIGIN,
+        Datagram {
+            header: Header {
+                kind: Kind::Response,
+                ..header
+            },
+            payload: SUCCESS,
+        },
+        118,
+    ))?;
+    assert!(matches!(
+        check(lane.stop(119, &mut out, no_send))?,
+        StopProgress::Complete(StopOutcome::Off(off)) if off.identity() == ORIGIN
+    ));
+    assert!(lane.begin_diagnostic(read, 120, &mut out, no_send).is_err());
+    Ok(())
+}
+
+#[test]
+fn diagnostic_timeout_and_uncertain_send_preclude_further_commands() -> Result<(), String> {
+    use wireless_ath12k::{
+        qmi::diagnostic::{Command, RegisterWord},
+        qmi_download::MAX_DATAGRAM_BYTES,
+    };
+    let mut out = vec![0; MAX_DATAGRAM_BYTES];
+    let read = Command::Read(RegisterWord::new(0x00a3_c000).ok_or("register")?);
+    let mut lane = running_lane(&mut out)?;
+    let ticket = check(lane.begin_diagnostic(read, 100, &mut out, |_, _| Ok::<(), ()>(())))?;
+    assert_eq!(
+        lane.diagnostic_reply(ticket, 100 + COMMAND_TIMEOUT_MS),
+        Err(Error::Timeout(ticket))
+    );
+    assert_eq!(lane.boot().phase(), Phase::Faulted);
+    assert_eq!(
+        lane.receive_stopping(ORIGIN, response(ticket, SUCCESS), 101 + COMMAND_TIMEOUT_MS),
+        Err(Error::Identity)
+    );
+    let no_send = |_, _: &[u8]| Err(42);
+    assert_eq!(
+        lane.begin_diagnostic(read, 102 + COMMAND_TIMEOUT_MS, &mut out, no_send),
+        Err(PublishError::Protocol(Error::Identity))
+    );
+    assert_eq!(
+        lane.stop(103 + COMMAND_TIMEOUT_MS, &mut out, no_send),
+        Err(PublishError::Protocol(Error::Identity))
+    );
+
+    let mut lane = running_lane(&mut out)?;
+    let Err(PublishError::Socket {
+        ticket, error: 42, ..
+    }) = lane.begin_diagnostic(read, 100, &mut out, no_send)
+    else {
+        return Err("diagnostic send did not fault".into());
+    };
+    assert_eq!(lane.boot().phase(), Phase::Faulted);
+    assert_eq!(lane.diagnostic_reply(ticket, 101), Err(Error::Identity));
+    assert_eq!(
+        lane.stop(102, &mut out, no_send),
+        Err(PublishError::Protocol(Error::Identity))
+    );
+    Ok(())
+}
