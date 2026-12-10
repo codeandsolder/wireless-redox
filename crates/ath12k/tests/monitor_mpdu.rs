@@ -463,6 +463,86 @@ fn monitor_output_never_changes_original_format_or_guesses_fcs() -> Result<(), S
 }
 
 #[test]
+fn raw_wlan_bt_timestamp_is_retained_but_not_exported_as_mac_tsft() -> Result<(), String> {
+    use wireless_ath12k::{
+        monitor_output::{self, Fcs, Policy, Signal},
+        monitor_telemetry::{self as telem, Completed},
+    };
+    let mut users = Box::<[telem::User; telem::USERS]>::try_from(
+        vec![telem::User::default(); telem::USERS].into_boxed_slice(),
+    )
+    .map_err(|_| "monitor users")?;
+    let mut state = telem::State::default();
+    assert!(state.observe(&mut users, Event::Begin(PPDU)).is_none());
+    let start = words([
+        PHY,
+        (2412 << 16) | 1,
+        0x89ab_cdef,
+        0x1234_5678,
+        0x7654_3210,
+        0,
+    ]);
+    let mut timing = [0; 28];
+    timing[0] = 0x0123_4567;
+    timing[1] = 0xfedc_ba98;
+    timing[9] = 42;
+    for (tag, bytes) in [(telem::START, start), (telem::TIMING, words(timing))] {
+        assert!(
+            state
+                .observe(
+                    &mut users,
+                    Event::Tlv {
+                        ppdu: PPDU,
+                        tlv: tlv(tag, 0, &bytes)
+                    }
+                )
+                .is_none()
+        );
+    }
+    let Some(Completed::Report(report)) = state.observe(&mut users, Event::Complete(PPDU)) else {
+        return Err("missing report".into());
+    };
+    assert_eq!(
+        report.common.start.ok_or("start")?.timestamp,
+        0x1234_5678_89ab_cdef
+    );
+    assert_eq!(
+        report.common.timing.ok_or("WB")?.wb_timestamp,
+        0xfedc_ba98_0123_4567
+    );
+    let frame = output_frame(0, 0)?;
+    let policy = Policy {
+        fcs: Fcs::Stripped,
+        signal: Signal::Unknown,
+        native: None,
+    };
+    let mut raw = [0xff; monitor_output::HEADER_BYTES];
+    let mut absent = [0xff; monitor_output::HEADER_BYTES];
+    let prefix = monitor_output::encode(frame, Some(report), policy, &mut raw)
+        .map_err(|e| format!("{e:?}"))?;
+    // The TSFT present bit must stay clear, although both raw hardware
+    // counters are available. All other metadata remains intact.
+    assert_eq!(prefix[4] & 1, 0);
+    let common = telem::Common {
+        timing: None,
+        ..*report.common
+    };
+    let without = monitor_output::encode(
+        frame,
+        Some(telem::Report {
+            common: &common,
+            ..report
+        }),
+        policy,
+        &mut absent,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(prefix, without);
+    assert_ne!(prefix[4] & 8, 0); // original channel retained
+    Ok(())
+}
+
+#[test]
 fn usig_preserves_320_placements_tail_and_integrity() {
     use wireless_ath12k::monitor_output::usig;
     for bw in [4, 5] {

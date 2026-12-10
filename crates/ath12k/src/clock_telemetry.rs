@@ -511,8 +511,8 @@ pub struct SnapshotMeasurement {
 /// Route- and boot-bound TSF/`QTimer` qualification.
 ///
 /// This binds a specific firmware route to independently established clock
-/// incarnations. It does not own request/response matching, counter extension
-/// or the decision that a particular event is valid for measurement.
+/// incarnations. It does not own request/response matching, independently
+/// qualified extension windows or the decision that a particular event is valid for measurement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SnapshotBinding {
     route: SnapshotRoute,
@@ -573,6 +573,54 @@ impl SnapshotBinding {
         received: ReceivedSnapshot,
         measurement: SnapshotMeasurement,
     ) -> Result<SnapshotObservation, Error> {
+        let (tsf, qtimer, bits) = self.wire_counters(received)?;
+        self.qualify_measurement(received, measurement, tsf, qtimer, bits)
+    }
+
+    /// Resolve both original counters from independent occurrence windows.
+    ///
+    /// The two references must establish freshness and capture uncertainty
+    /// for the exact report independently, and may have different wrap
+    /// histories. Neither the command nor the other counter establishes
+    /// its window. Explicit fields are checked at full width; automatic
+    /// fields require a unique extended count in each window.
+    ///
+    /// # Errors
+    /// Wrong route, domain or scale, missing or ambiguous wrap,
+    /// invalid interval or unrepresentable coordinate.
+    pub fn from_references(
+        self,
+        received: ReceivedSnapshot,
+        tsf_reference: &CounterReference,
+        qtimer_reference: &CounterReference,
+    ) -> Result<SnapshotObservation, Error> {
+        let (tsf, qtimer, bits) = self.wire_counters(received)?;
+        if tsf_reference.domain != self.pair.source()
+            || qtimer_reference.domain != self.pair.target()
+        {
+            return Err(Error::Clock);
+        }
+        if tsf_reference.ticks_per_count != NonZeroU64::MIN
+            || qtimer_reference.ticks_per_count != self.qtimer_ticks_per_count
+        {
+            return Err(Error::Counter);
+        }
+        let (tsf_coordinate, source) = tsf_reference.resolve(tsf, bits)?;
+        let (qtimer_coordinate, target) = qtimer_reference.resolve(qtimer, bits)?;
+        self.qualify_measurement(
+            received,
+            SnapshotMeasurement {
+                tsf: tsf_coordinate,
+                qtimer: qtimer_coordinate,
+                sample: Sample { source, target },
+            },
+            tsf,
+            qtimer,
+            bits,
+        )
+    }
+
+    fn wire_counters(self, received: ReceivedSnapshot) -> Result<(u64, u64, u8), Error> {
         let report = received.snapshot();
         if received.origin() != Origin::Radio(self.route.ingress)
             || received.endpoint() != self.route.endpoint
@@ -581,13 +629,24 @@ impl SnapshotBinding {
         {
             return Err(Error::Identity);
         }
-        let (tsf, qtimer, mask) = match report.counters() {
-            Some(SnapshotCounters::Explicit { tsf, qtimer }) => (tsf, qtimer, u64::MAX),
+        match report.counters() {
+            Some(SnapshotCounters::Explicit { tsf, qtimer }) => Ok((tsf, qtimer, 64)),
             Some(SnapshotCounters::Automatic { tsf, qtimer }) => {
-                (u64::from(tsf), u64::from(qtimer), u64::from(u32::MAX))
+                Ok((u64::from(tsf), u64::from(qtimer), 32))
             }
-            None => return Err(Error::Counter),
-        };
+            None => Err(Error::Counter),
+        }
+    }
+
+    fn qualify_measurement(
+        self,
+        received: ReceivedSnapshot,
+        measurement: SnapshotMeasurement,
+        tsf: u64,
+        qtimer: u64,
+        bits: u8,
+    ) -> Result<SnapshotObservation, Error> {
+        let mask = u64::MAX >> (64 - bits);
         if measurement.tsf.ticks_per_count != NonZeroU64::MIN
             || measurement.qtimer.ticks_per_count != self.qtimer_ticks_per_count
         {
@@ -997,11 +1056,13 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> OffsetTracker<S> {
 pub enum PacketField {
     /// RX monitor PPDU-start timestamp (64 bits).
     MonitorStart,
-    /// RX monitor end timing TSFT field (64 bits).
-    MonitorTsft,
-    /// TQM completion timestamp (19 bits).
-    TqmCompletion,
-    /// TQM rate-status TSF field (32 bits).
+    /// WLAN/BT timestamp from `RXPCU_PPDU_END_INFO` (64 bits), not TSF.
+    MonitorWbTimestamp,
+    /// MAC timer captured when PHY asserts RX frame (32 bits).
+    MonitorRxFrameAssert,
+    /// `TX_MSDU_DETAILS` buffer timestamp carried by TQM/WBM (19 bits).
+    TqmBufferTimestamp,
+    /// TQM rate-status PPDU transmission TSF, HWSCH-selected start or end (32 bits).
     TqmRateTsf,
 }
 
@@ -1010,9 +1071,9 @@ impl PacketField {
     #[must_use = "retain the original timestamp width"]
     pub const fn bits(self) -> u8 {
         match self {
-            Self::MonitorStart | Self::MonitorTsft => 64,
-            Self::TqmCompletion => 19,
-            Self::TqmRateTsf => 32,
+            Self::MonitorStart | Self::MonitorWbTimestamp => 64,
+            Self::TqmBufferTimestamp => 19,
+            Self::TqmRateTsf | Self::MonitorRxFrameAssert => 32,
         }
     }
 
@@ -1020,13 +1081,15 @@ impl PacketField {
     #[must_use = "retain the original packet direction"]
     pub const fn direction(self) -> Direction {
         match self {
-            Self::MonitorStart | Self::MonitorTsft => Direction::Rx,
-            Self::TqmCompletion | Self::TqmRateTsf => Direction::Tx,
+            Self::MonitorStart | Self::MonitorWbTimestamp | Self::MonitorRxFrameAssert => {
+                Direction::Rx
+            }
+            Self::TqmBufferTimestamp | Self::TqmRateTsf => Direction::Tx,
         }
     }
 
     const fn is_completion(self) -> bool {
-        matches!(self, Self::TqmCompletion | Self::TqmRateTsf)
+        matches!(self, Self::TqmBufferTimestamp | Self::TqmRateTsf)
     }
 
     const fn mask(self) -> u64 {
@@ -1102,8 +1165,12 @@ impl PacketEvidence {
                 Some(start) => start.timestamp,
                 None => return None,
             },
-            PacketField::MonitorTsft => match report.common.timing {
-                Some(timing) => timing.tsft,
+            PacketField::MonitorRxFrameAssert => match report.common.start {
+                Some(start) => start.rxframe_assert_timestamp as u64,
+                None => return None,
+            },
+            PacketField::MonitorWbTimestamp => match report.common.timing {
+                Some(timing) => timing.wb_timestamp,
                 None => return None,
             },
             _ => return None,
@@ -1135,7 +1202,7 @@ impl PacketEvidence {
             return None;
         }
         let raw = match field {
-            PacketField::TqmCompletion => status.timestamp as u64,
+            PacketField::TqmBufferTimestamp => status.buffer_timestamp as u64,
             PacketField::TqmRateTsf => match status.rate {
                 Some(rate) => rate.tsf as u64,
                 None => return None,
@@ -1174,6 +1241,26 @@ impl PacketEvidence {
         self.raw
     }
 
+    /// Resolve an original wire value within an independently established
+    /// inclusive extended-count window, without advancing any producer.
+    ///
+    /// The window is in original hardware counts, before scale conversion.
+    /// Its bounds must apply to this occurrence in the qualified counter
+    /// incarnation, including any reordering or buffering. A unique
+    /// solution may exist even beyond half a raw counter period from an
+    /// arbitrary anchor. Never choose the numerically nearest wrap.
+    ///
+    /// # Errors
+    /// Reversed window, no matching count, multiple matching counts, or
+    /// a scaled coordinate that cannot be represented.
+    pub fn resolve_coordinate(
+        self,
+        counts: core::ops::RangeInclusive<u64>,
+        ticks_per_count: NonZeroU64,
+    ) -> Result<CounterCoordinate, Error> {
+        CounterCoordinate::resolve(self.raw, self.field.bits(), counts, ticks_per_count)
+    }
+
     fn validate(
         self,
         source: PacketSource,
@@ -1210,6 +1297,26 @@ pub struct CounterCoordinate {
 }
 
 impl CounterCoordinate {
+    /// Resolve the unique extended count and ensure its exact scaled
+    /// coordinate fits the shared clock, without inventing a wrap.
+    ///
+    /// # Errors
+    /// Invalid or ambiguous reference window, or scaled coordinate overflow.
+    pub fn resolve(
+        raw: u64,
+        bits: u8,
+        counts: core::ops::RangeInclusive<u64>,
+        ticks_per_count: NonZeroU64,
+    ) -> Result<Self, Error> {
+        let count = clock_correlation::Counter::resolve(raw, bits, counts)?;
+        let coordinate = Self {
+            count,
+            ticks_per_count,
+        };
+        coordinate.ticks()?;
+        Ok(coordinate)
+    }
+
     /// Translate the original extended count into its exact shared coordinate.
     ///
     /// # Errors
@@ -1219,6 +1326,42 @@ impl CounterCoordinate {
             Some(ticks) => Ok(ticks),
             None => Err(Error::Offset),
         }
+    }
+}
+
+/// Independently qualified occurrence-specific bounds for a hardware counter.
+///
+/// The owner supplies a non-wrapping extended-count interval (in original
+/// counts, not nanoseconds), exact scale and clock incarnation. No ring,
+/// PPDU ID, host arrival time or nearby packet is sufficient to construct
+/// this reference without independent qualification. The residual interval
+/// bounds the observation relative to its resolved anchor, not uncertainty
+/// in selecting a wrap.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CounterReference {
+    /// Qualified hardware clock, independent of the completion-ring owner.
+    pub domain: Domain,
+    /// Inclusive absolute extended-count bounds.
+    pub counts: core::ops::RangeInclusive<u64>,
+    /// Exact shared clock ticks per original count.
+    pub ticks_per_count: NonZeroU64,
+    /// Qualified residual time interval relative to the resolved anchor.
+    pub residual_ns: Interval,
+}
+
+impl CounterReference {
+    fn resolve(&self, raw: u64, bits: u8) -> Result<(CounterCoordinate, CrossTime), Error> {
+        let coordinate =
+            CounterCoordinate::resolve(raw, bits, self.counts.clone(), self.ticks_per_count)?;
+        let time = CrossTime::new(
+            Stamp {
+                clock: self.domain.clock,
+                ticks: coordinate.ticks()?,
+            },
+            self.residual_ns,
+        );
+        time.tick_bounds()?;
+        Ok((coordinate, time))
     }
 }
 
@@ -1279,6 +1422,45 @@ impl CompletionObservation {
         })
     }
 
+    /// Resolve and qualify an occurrence against an independent window.
+    ///
+    /// Does not infer a clock or extend a counter from completion order;
+    /// does not assign a packet owner, frame boundary or terminal result.
+    ///
+    /// # Errors
+    /// Wrong original ring or field, unqualified domain, missing or
+    /// ambiguous wrap, scaled coordinate overflow or invalid interval.
+    pub fn from_reference(
+        ring: CompletionRing,
+        evidence: PacketEvidence,
+        field: PacketField,
+        reference: &CounterReference,
+    ) -> Result<Self, Error> {
+        if evidence.source() != PacketSource::Completion(ring) {
+            return Err(Error::Identity);
+        }
+        if !field.is_completion() || evidence.field() != field {
+            return Err(Error::Packet);
+        }
+        let (coordinate, time) = reference.resolve(evidence.raw(), field.bits())?;
+        Self::qualify(ring, evidence, field, reference.domain, coordinate, time)
+    }
+
+    /// Project the original counter observation through a qualified mapping.
+    ///
+    /// The semantic source domain must match, not just its numeric clock
+    /// ID and rate. The resulting interval remains an observation of the
+    /// completion counter, not a radio-local packet timestamp.
+    ///
+    /// # Errors
+    /// Foreign clock domain, invalid interval or outside mapping validity.
+    pub fn project(self, mapping: Mapping) -> Result<CrossTime, Error> {
+        if mapping.pair().source() != self.domain {
+            return Err(Error::Clock);
+        }
+        Ok(mapping.project(self.time)?)
+    }
+
     /// Original unextended timing field and ring identity.
     #[must_use = "retain original completion provenance"]
     pub const fn evidence(self) -> PacketEvidence {
@@ -1306,30 +1488,39 @@ impl CompletionObservation {
 
 /// Boot-bound qualification of one exact radio-local packet timestamp field.
 ///
-/// A shared, qualified counter owner must extend narrow observations before
-/// admission; the binding checks that the supplied extended anchor actually
-/// contains the original low bits. It does not manufacture high bits.
+/// The exact scale and clock semantics are fixed for the incarnation.
+/// A narrow observation needs an independently established extended
+/// coordinate or reference window; the binding checks its original bits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PacketBinding {
     ingress: transport::Radio,
     radio: Radio,
     field: PacketField,
     domain: Domain,
+    ticks_per_count: NonZeroU64,
 }
 
 impl PacketBinding {
     /// Associate an exact hardware field with its qualified clock domain.
     ///
     /// # Errors
-    /// Completion field, host clock or a clock belonging to another radio/device.
+    /// Completion field, host/foreign clock, or WB labeled as TSF or
+    /// not using its original one-microsecond count resolution.
     pub fn new(
         ingress: transport::Radio,
         radio: Radio,
         field: PacketField,
         domain: Domain,
+        ticks_per_count: NonZeroU64,
     ) -> Result<Self, Error> {
         if field.is_completion() {
             return Err(Error::Packet);
+        }
+        if field == PacketField::MonitorWbTimestamp
+            && (matches!(domain.class, Class::Tsf { .. })
+                || ticks_per_count.get().checked_mul(1_000_000) != Some(domain.clock.hz.get()))
+        {
+            return Err(Error::Clock);
         }
         PacketTimestamp::new(
             radio,
@@ -1346,6 +1537,7 @@ impl PacketBinding {
             radio,
             field,
             domain,
+            ticks_per_count,
         })
     }
 
@@ -1359,13 +1551,19 @@ impl PacketBinding {
         self,
         evidence: PacketEvidence,
         boundary: Boundary,
+        coordinate: CounterCoordinate,
         time: CrossTime,
     ) -> Result<PacketObservation, Error> {
+        if coordinate.ticks_per_count != self.ticks_per_count
+            || coordinate.ticks()? != time.anchor().ticks
+        {
+            return Err(Error::Counter);
+        }
         evidence.validate(
             PacketSource::Radio(self.ingress),
             self.field,
             self.domain,
-            time.anchor().ticks,
+            coordinate.count,
             time,
         )?;
         let timestamp = PacketTimestamp::new(
@@ -1377,8 +1575,37 @@ impl PacketBinding {
         )?;
         Ok(PacketObservation {
             evidence,
+            coordinate,
             timestamp,
         })
+    }
+
+    /// Resolve a radio-local timestamp against an independently qualified
+    /// occurrence window using the exact domain and scale of this binding.
+    ///
+    /// # Errors
+    /// Foreign route, field, domain or scale, absent/ambiguous wrap,
+    /// invalid interval or unrepresentable coordinate.
+    pub fn from_reference(
+        self,
+        evidence: PacketEvidence,
+        boundary: Boundary,
+        reference: &CounterReference,
+    ) -> Result<PacketObservation, Error> {
+        if evidence.source() != PacketSource::Radio(self.ingress) {
+            return Err(Error::Identity);
+        }
+        if evidence.field() != self.field {
+            return Err(Error::Packet);
+        }
+        if reference.domain != self.domain {
+            return Err(Error::Clock);
+        }
+        if reference.ticks_per_count != self.ticks_per_count {
+            return Err(Error::Counter);
+        }
+        let (coordinate, time) = reference.resolve(evidence.raw(), self.field.bits())?;
+        self.qualify(evidence, boundary, coordinate, time)
     }
 }
 
@@ -1387,6 +1614,8 @@ impl PacketBinding {
 pub struct PacketObservation {
     /// Actual original hardware timestamp and producer identity.
     pub evidence: PacketEvidence,
+    /// Original count and exact shared-domain scale.
+    pub coordinate: CounterCoordinate,
     /// Shared qualified timestamp.
     pub timestamp: PacketTimestamp,
 }

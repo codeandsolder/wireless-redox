@@ -61,6 +61,37 @@ impl Counter {
         modular_delta(self.stamp.ticks & self.mask, raw, self.mask)
     }
 
+    /// Resolve a raw value within independently established extended-count
+    /// bounds, without advancing any producer or selecting the nearest wrap.
+    ///
+    /// The inclusive non-wrapping window is in original hardware counts and
+    /// must refer to the same qualified counter incarnation as the raw event.
+    /// Unlike `near`, the interval need not be centered on a recent anchor:
+    /// even a long asymmetric window can identify exactly one congruent count.
+    ///
+    /// # Errors
+    /// Invalid width, raw value or empty window; no matching count inside
+    /// the window; or multiple possible wraps.
+    pub fn resolve(raw: u64, bits: u8, counts: core::ops::RangeInclusive<u64>) -> Result<u64> {
+        let (mask, _) = geometry(bits)?;
+        if raw > mask || counts.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let (first, last) = (*counts.start(), *counts.end());
+        let delta = modular_delta(first & mask, raw, mask)?;
+        let count = first
+            .checked_add(delta)
+            .filter(|count| *count <= last)
+            .ok_or(Error::OutsideValidity)?;
+        // A second congruent count exists iff the remaining interval spans
+        // a complete raw period. This also handles a full-width counter
+        // without representing 2^64 or shifting by 64.
+        if last - count > mask {
+            return Err(Error::Ambiguous);
+        }
+        Ok(count)
+    }
+
     /// Extend a monotonic producer sample, rejecting ambiguous or backward
     /// raw motion without mutating state.
     /// # Errors

@@ -116,6 +116,7 @@ fn all_release_reasons_and_source_dependent_details() -> Result<(), String> {
         (0x0012_3456, 127, 255, 0xcdef, 15)
     );
     assert!(status.details_valid && status.first_msdu && status.last_msdu);
+    assert_eq!(status.buffer_timestamp, 0x8917);
     let rate = status.rate.ok_or_else(|| "missing rate".to_owned())?;
     assert_eq!(
         (

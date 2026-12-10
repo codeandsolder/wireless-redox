@@ -3,11 +3,12 @@
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ath12k::{
     clock_telemetry::{
-        Binding, CompletionObservation, CompletionRing, Correction, CounterCoordinate, Error,
-        FractionalTreatment, MloOffset, OffsetEncoding, OffsetFormat, OffsetSense, OffsetTracker,
-        OffsetWordOrder, Origin, PacketBinding, PacketEvidence, PacketField, PacketSource,
-        ReceivedOffset, ReceivedSnapshot, Selector, Snapshot, SnapshotBinding, SnapshotCounters,
-        SnapshotMeasurement, SnapshotMode, SnapshotRoute, SnapshotSelectors,
+        Binding, CompletionObservation, CompletionRing, Correction, CounterCoordinate,
+        CounterReference, Error, FractionalTreatment, MloOffset, OffsetEncoding, OffsetFormat,
+        OffsetSense, OffsetTracker, OffsetWordOrder, Origin, PacketBinding, PacketEvidence,
+        PacketField, PacketSource, ReceivedOffset, ReceivedSnapshot, Selector, Snapshot,
+        SnapshotBinding, SnapshotCounters, SnapshotMeasurement, SnapshotMode, SnapshotRoute,
+        SnapshotSelectors,
     },
     htc::Endpoint,
     htt,
@@ -17,8 +18,8 @@ use wireless_ath12k::{
 };
 use wireless_mac80211::{
     clock_correlation::{
-        Boundary, Class, CrossTime, Direction, Domain, Interval, Limits, Radio, Sample, Slot,
-        Workspace,
+        Boundary, Class, CrossTime, Direction, Domain, Estimator, Interval, Limits, Pair, Radio,
+        Sample, Slot, Workspace,
     },
     telemetry::{Clock, Stamp},
 };
@@ -469,9 +470,10 @@ fn monitor_fields_preserve_presence_identity_and_exact_full_width() -> TestResul
             channel: 1,
             frequency: 2412,
             timestamp: 0xffff_ffff_0123_4567,
+            rxframe_assert_timestamp: 0x7654_3210,
         }),
         timing: Some(Timing {
-            tsft: 0x1234_5678_89ab_cdef,
+            wb_timestamp: 0x1234_5678_89ab_cdef,
             duration: 123,
         }),
         ..Common::default()
@@ -485,10 +487,24 @@ fn monitor_fields_preserve_presence_identity_and_exact_full_width() -> TestResul
         common: &common,
         users: &users,
     };
-    let domain = packet_domain();
-    for (field, raw) in [
-        (PacketField::MonitorStart, 0xffff_ffff_0123_4567),
-        (PacketField::MonitorTsft, 0x1234_5678_89ab_cdef),
+    let phy_domain = packet_domain();
+    let wb_domain = Domain {
+        clock: Clock {
+            domain: nz(34),
+            hz: nz(1_000_000),
+        },
+        class: Class::PacketCounter {
+            radio: radio(),
+            counter: nz(35),
+        },
+    };
+    for (field, raw, domain) in [
+        (PacketField::MonitorStart, 0xffff_ffff_0123_4567, phy_domain),
+        (
+            PacketField::MonitorWbTimestamp,
+            0x1234_5678_89ab_cdef,
+            wb_domain,
+        ),
     ] {
         let evidence =
             PacketEvidence::monitor(ingress(), report, field).ok_or("missing RX evidence")?;
@@ -497,7 +513,7 @@ fn monitor_fields_preserve_presence_identity_and_exact_full_width() -> TestResul
         assert_eq!(evidence.field(), field);
         assert_eq!(evidence.field().bits(), 64);
         assert_eq!(evidence.source(), PacketSource::Radio(ingress()));
-        let b = checked(PacketBinding::new(ingress(), radio(), field, domain))?;
+        let b = checked(PacketBinding::new(ingress(), radio(), field, domain, nz(1)))?;
         let time = CrossTime::around(
             Stamp {
                 clock: domain.clock,
@@ -506,8 +522,10 @@ fn monitor_fields_preserve_presence_identity_and_exact_full_width() -> TestResul
             -3,
             5,
         );
-        let observation = checked(b.qualify(evidence, Boundary::Unknown, time))?;
+        let observation =
+            checked(b.qualify(evidence, Boundary::Unknown, coordinate(raw, 1), time))?;
         assert_eq!(observation.evidence, evidence);
+        assert_eq!(observation.coordinate, coordinate(raw, 1));
         assert_eq!(observation.timestamp.direction(), Direction::Rx);
         assert_eq!(observation.timestamp.boundary(), Boundary::Unknown);
         assert_eq!(observation.timestamp.radio(), radio());
@@ -518,27 +536,49 @@ fn monitor_fields_preserve_presence_identity_and_exact_full_width() -> TestResul
             ticks: raw ^ (1 << 32),
         });
         assert_eq!(
-            b.qualify(evidence, Boundary::Unknown, wrong_ticks),
+            b.qualify(
+                evidence,
+                Boundary::Unknown,
+                coordinate(wrong_ticks.anchor().ticks, 1),
+                wrong_ticks
+            ),
             Err(Error::Packet)
         );
         let other_clock = CrossTime::point(Stamp {
             clock: domains().0.clock,
             ticks: raw,
         });
-        assert!(b.qualify(evidence, Boundary::Unknown, other_clock).is_err());
-    }
-    let absent = Common::default();
-    let empty = Report {
-        common: &absent,
-        ..report
-    };
-    for field in [PacketField::MonitorStart, PacketField::MonitorTsft] {
-        assert_eq!(PacketEvidence::monitor(ingress(), empty, field), None);
+        assert!(
+            b.qualify(evidence, Boundary::Unknown, coordinate(raw, 1), other_clock)
+                .is_err()
+        );
     }
     assert_eq!(
         PacketEvidence::monitor(ingress(), report, PacketField::TqmRateTsf),
         None
     );
+    Ok(())
+}
+
+#[test]
+fn absent_monitor_counters_are_not_synthesized() -> TestResult {
+    let absent = Common::default();
+    let users: Box<[User; USERS]> = vec![User::default(); USERS]
+        .into_boxed_slice()
+        .try_into()
+        .map_err(|_| "monitor users")?;
+    let empty = Report {
+        ppdu: 0xfeed_1234,
+        common: &absent,
+        users: &users,
+    };
+    for field in [
+        PacketField::MonitorStart,
+        PacketField::MonitorWbTimestamp,
+        PacketField::MonitorRxFrameAssert,
+    ] {
+        assert_eq!(PacketEvidence::monitor(ingress(), empty, field), None);
+    }
     Ok(())
 }
 
@@ -593,7 +633,7 @@ fn completion_fields_require_original_format_and_qualified_counter_extension() -
     let domain = packet_domain();
     let ring = foreign_ring()?;
     for (field, raw, bits) in [
-        (PacketField::TqmCompletion, 0x4abcd, 19),
+        (PacketField::TqmBufferTimestamp, 0x4abcd, 19),
         (PacketField::TqmRateTsf, 0x89ab_cdef, 32),
     ] {
         let evidence = PacketEvidence::tqm(ring, entry, field).ok_or("missing TX evidence")?;
@@ -602,7 +642,7 @@ fn completion_fields_require_original_format_and_qualified_counter_extension() -
         assert_eq!(evidence.field().bits(), bits);
         assert_eq!(evidence.source(), PacketSource::Completion(ring));
         assert_eq!(
-            PacketBinding::new(ingress(), radio(), field, domain),
+            PacketBinding::new(ingress(), radio(), field, domain, nz(1)),
             Err(Error::Packet)
         );
         let coord = coordinate(0x1000_0000_0000 | raw, 1);
@@ -624,10 +664,10 @@ fn completion_fields_require_original_format_and_qualified_counter_extension() -
             CompletionObservation::qualify(ring, evidence, field, domain, coord, foreign),
             Err(Error::Clock)
         );
-        let other_field = if field == PacketField::TqmCompletion {
+        let other_field = if field == PacketField::TqmBufferTimestamp {
             PacketField::TqmRateTsf
         } else {
-            PacketField::TqmCompletion
+            PacketField::TqmBufferTimestamp
         };
         let other = PacketEvidence::tqm(ring, entry, other_field).ok_or("other field")?;
         assert_eq!(
@@ -643,7 +683,7 @@ fn completion_counter_rejects_other_rings_and_boots() -> TestResult {
     let entry = completion_fixture()?;
     let ring = foreign_ring()?;
     let domain = packet_domain();
-    let field = PacketField::TqmCompletion;
+    let field = PacketField::TqmBufferTimestamp;
     let coord = coordinate(0x4abcd, 1);
     let time = counter_time(domain, coord)?;
     for wrong_ring in [
@@ -690,7 +730,7 @@ fn completion_clock_rejects_noncompletion_sources_and_invalid_fields() -> TestRe
         let mut invalid = words;
         invalid[word] = value;
         let entry = completion(invalid)?;
-        for field in [PacketField::TqmCompletion, PacketField::TqmRateTsf] {
+        for field in [PacketField::TqmBufferTimestamp, PacketField::TqmRateTsf] {
             assert_eq!(PacketEvidence::tqm(ring, entry, field), None);
         }
     }
@@ -701,7 +741,7 @@ fn completion_clock_rejects_noncompletion_sources_and_invalid_fields() -> TestRe
         PacketEvidence::tqm(ring, entry, PacketField::TqmRateTsf),
         None
     );
-    assert!(PacketEvidence::tqm(ring, entry, PacketField::TqmCompletion).is_some());
+    assert!(PacketEvidence::tqm(ring, entry, PacketField::TqmBufferTimestamp).is_some());
     assert_eq!(
         PacketEvidence::tqm(ring, entry, PacketField::MonitorStart),
         None
@@ -711,7 +751,7 @@ fn completion_clock_rejects_noncompletion_sources_and_invalid_fields() -> TestRe
         class: Class::HostMonotonic(nz(10)),
         ..domain
     };
-    let evidence = PacketEvidence::tqm(ring, entry, PacketField::TqmCompletion)
+    let evidence = PacketEvidence::tqm(ring, entry, PacketField::TqmBufferTimestamp)
         .ok_or("completion evidence")?;
     let coord = coordinate(evidence.raw(), 1);
     let time = counter_time(domain, coord)?;
@@ -719,7 +759,7 @@ fn completion_clock_rejects_noncompletion_sources_and_invalid_fields() -> TestRe
         CompletionObservation::qualify(
             ring,
             evidence,
-            PacketField::TqmCompletion,
+            PacketField::TqmBufferTimestamp,
             host,
             coord,
             time
@@ -780,7 +820,7 @@ fn original_cross_member_completion_records_keep_ring_and_counter_separate() -> 
     ] {
         let entry = completion(words)?;
         for (field, raw) in [
-            (PacketField::TqmCompletion, coarse),
+            (PacketField::TqmBufferTimestamp, coarse),
             (PacketField::TqmRateTsf, tsf),
         ] {
             let evidence = PacketEvidence::tqm(ring, entry, field).ok_or("original status")?;
@@ -802,7 +842,7 @@ fn coarse_counter_projects_exactly_across_wire_wrap() -> TestResult {
         },
         ..packet_domain()
     };
-    let field = PacketField::TqmCompletion;
+    let field = PacketField::TqmBufferTimestamp;
     let mut previous = None;
     for count in [(1 << 19) - 1, 1 << 19, (1 << 19) + 1] {
         let low = (count & 0x7ffff) as u32;
@@ -1792,5 +1832,516 @@ fn fitted_cold_boot_mapping_covers_held_out_original_beacon() -> TestResult {
         })),
         Err(wireless_mac80211::clock_correlation::Error::OutsideValidity)
     );
+    Ok(())
+}
+
+// Original #259 WBM status-only fixture, QCN ring 128, PPDU 0x20271e.
+// The reference windows below are explicitly constructed test conditions,
+// not measured absolute coarse counter phase.
+#[test]
+fn original_coarse_completion_resolves_only_one_admitted_wrap() -> TestResult {
+    use wireless_mac80211::clock_correlation::Error as SharedError;
+    let ring = foreign_ring()?;
+    let entry = completion([
+        0,
+        0,
+        0x40cc_0a00,
+        0x8120_271e,
+        0xb905_a33b,
+        0x0f90_9267,
+        0x8e8f_bf0f,
+        0x1080_2000,
+    ])?;
+    let field = PacketField::TqmBufferTimestamp;
+    let evidence = PacketEvidence::tqm(ring, entry, field).ok_or("original WBM record")?;
+    let raw = 378_925;
+    assert_eq!(evidence.raw(), raw);
+    let period = 1_u64 << 19;
+    let domain = Domain {
+        clock: Clock {
+            hz: nz(1_000_000),
+            ..packet_domain().clock
+        },
+        ..packet_domain()
+    };
+    let count = raw + 2 * period;
+    // The independently established asymmetric window spans almost a
+    // period before the event; nearest-to-lower-bound would be wrong.
+    let reference = CounterReference {
+        domain,
+        counts: count - period + 1..=count + 12,
+        ticks_per_count: nz(1024),
+        residual_ns: checked(Interval::new(-100, 200))?,
+    };
+    let observation = checked(CompletionObservation::from_reference(
+        ring, evidence, field, &reference,
+    ))?;
+    assert_eq!(observation.coordinate(), coordinate(count, 1024));
+    assert_eq!(observation.time().anchor().ticks, 1_461_761_024);
+    assert_eq!(observation.time().ns(), reference.residual_ns);
+    assert_eq!(observation.evidence(), evidence);
+    assert_eq!(observation.domain(), domain);
+    for counts in [count - period..=count, count..=count + period] {
+        assert_eq!(
+            CompletionObservation::from_reference(
+                ring,
+                evidence,
+                field,
+                &CounterReference {
+                    counts,
+                    ..reference
+                }
+            ),
+            Err(Error::Correlation(SharedError::Ambiguous))
+        );
+    }
+    assert_eq!(
+        CompletionObservation::from_reference(
+            ring,
+            evidence,
+            field,
+            &CounterReference {
+                counts: count + 1..=count + period - 1,
+                ..reference
+            }
+        ),
+        Err(Error::Correlation(SharedError::OutsideValidity))
+    );
+    let wrong = checked(CompletionRing::new(ring.boot(), 129))?;
+    assert_eq!(
+        CompletionObservation::from_reference(wrong, evidence, field, &reference),
+        Err(Error::Identity)
+    );
+    assert_eq!(
+        CompletionObservation::from_reference(ring, evidence, PacketField::TqmRateTsf, &reference),
+        Err(Error::Packet)
+    );
+    assert_eq!(
+        CompletionObservation::from_reference(
+            ring,
+            evidence,
+            field,
+            &CounterReference {
+                domain: Domain {
+                    class: Class::HostMonotonic(nz(10)),
+                    ..domain
+                },
+                ..reference
+            }
+        ),
+        Err(Error::Clock)
+    );
+    Ok(())
+}
+
+#[test]
+fn bounded_counter_resolution_preserves_scale_and_full_width() -> TestResult {
+    use wireless_mac80211::clock_correlation::Error as SharedError;
+    let ring = foreign_ring()?;
+    let entry = completion_fixture()?;
+    let field = PacketField::TqmRateTsf;
+    let evidence = PacketEvidence::tqm(ring, entry, field).ok_or("rate field")?;
+    let expected = 0x1234_5678_89ab_cdef;
+    assert_eq!(
+        checked(evidence.resolve_coordinate(expected - 12..=expected + 1, nz(1)))?,
+        coordinate(expected, 1)
+    );
+    assert_eq!(
+        evidence.resolve_coordinate(expected..=expected, nz(u64::MAX)),
+        Err(Error::Offset)
+    );
+    assert_eq!(
+        evidence.resolve_coordinate(expected - (1 << 32)..=expected, nz(1)),
+        Err(Error::Correlation(SharedError::Ambiguous))
+    );
+
+    let common = Common {
+        start: Some(Start {
+            phy_id: 1,
+            channel: 1,
+            frequency: 2412,
+            timestamp: u64::MAX,
+            rxframe_assert_timestamp: u32::MAX,
+        }),
+        ..Common::default()
+    };
+    let users: Box<[User; USERS]> = vec![User::default(); USERS]
+        .into_boxed_slice()
+        .try_into()
+        .map_err(|_| "monitor users")?;
+    let report = Report {
+        ppdu: 1,
+        common: &common,
+        users: &users,
+    };
+    let rx = PacketEvidence::monitor(ingress(), report, PacketField::MonitorStart)
+        .ok_or("monitor timing")?;
+    assert_eq!(
+        checked(rx.resolve_coordinate(0..=u64::MAX, nz(1)))?,
+        coordinate(u64::MAX, 1)
+    );
+    assert_eq!(
+        rx.resolve_coordinate(0..=u64::MAX - 1, nz(1)),
+        Err(Error::Correlation(SharedError::OutsideValidity))
+    );
+    Ok(())
+}
+
+#[test]
+fn completion_projection_requires_semantic_domain_and_mapping_horizon() -> TestResult {
+    use wireless_mac80211::clock_correlation::Error as SharedError;
+    let ring = foreign_ring()?;
+    let entry = completion_fixture()?;
+    let evidence =
+        PacketEvidence::tqm(ring, entry, PacketField::TqmBufferTimestamp).ok_or("completion")?;
+    let domain = Domain {
+        clock: Clock {
+            hz: nz(1_000_000),
+            ..packet_domain().clock
+        },
+        ..packet_domain()
+    };
+    let reference = CounterReference {
+        domain,
+        counts: evidence.raw()..=evidence.raw(),
+        ticks_per_count: nz(1024),
+        residual_ns: checked(Interval::new(-30, 60))?,
+    };
+    let observation = checked(CompletionObservation::from_reference(
+        ring,
+        evidence,
+        PacketField::TqmBufferTimestamp,
+        &reference,
+    ))?;
+    let host = Domain {
+        clock: Clock {
+            domain: nz(99),
+            hz: nz(1_000_000_000),
+        },
+        class: Class::HostMonotonic(nz(1)),
+    };
+    let anchor = observation.time().anchor().ticks;
+    let target_ticks = 1_000_000_000;
+    let fit = |source: Domain, start: u64| -> TestResult<_> {
+        let source_stamp = Stamp {
+            clock: source.clock,
+            ticks: start,
+        };
+        let target = Stamp {
+            clock: host.clock,
+            ticks: target_ticks,
+        };
+        let mut estimator = checked(Estimator::new(
+            checked(Pair::new(source, host))?,
+            source_stamp,
+            target,
+            Limits {
+                drift_ppb: 0,
+                wander_ppb: 0,
+                outliers: 0,
+                min_span_ns: 1_000_000,
+                extrapolation_ns: 0,
+            },
+            [Slot::EMPTY; 2],
+        ))?;
+        checked(estimator.push(Sample::point(source_stamp, target, 0, 0)))?;
+        checked(estimator.push(Sample::point(
+            Stamp {
+                ticks: start + 2_000_000,
+                ..source_stamp
+            },
+            Stamp {
+                ticks: target_ticks + 2_000_000_000,
+                ..target
+            },
+            0,
+            0,
+        )))?;
+        checked(estimator.fit(&mut [Workspace::EMPTY; 2]))
+    };
+    let mapping = fit(domain, anchor - 1_000_000)?;
+    let result = checked(observation.project(mapping))?;
+    assert_eq!(result.anchor().clock, host.clock);
+    assert_eq!(
+        checked(result.relative_to(Stamp {
+            clock: host.clock,
+            ticks: 2_000_000_000
+        }))?,
+        checked(Interval::new(-30, 60))?
+    );
+    let alien = Domain {
+        class: Class::WlanGlobal(radio().device),
+        ..domain
+    };
+    assert_eq!(
+        observation.project(fit(alien, anchor - 1_000_000)?),
+        Err(Error::Clock)
+    );
+    assert_eq!(
+        observation.project(fit(domain, anchor + 100)?),
+        Err(Error::Correlation(SharedError::OutsideValidity))
+    );
+    Ok(())
+}
+
+const SNAPSHOT_TSF_EXT: u64 = 0x90ab_cdef_1234_5678;
+const SNAPSHOT_TIMER_EXT: u64 = 0x0123_4567_0123_4567;
+const SNAPSHOT_PERIOD: u64 = 1 << 32;
+
+fn snapshot_window_case() -> TestResult<(
+    SnapshotBinding,
+    ReceivedSnapshot,
+    CounterReference,
+    CounterReference,
+)> {
+    let route = SnapshotRoute {
+        selectors: SnapshotSelectors::Automatic { mac_id: 2 },
+        ..snapshot_route()?
+    };
+    let domain = packet_domain();
+    let binding = checked(SnapshotBinding::new(
+        route,
+        radio(),
+        domains().1,
+        domain,
+        nz(8),
+    ))?;
+    let mut bytes = SNAPSHOT;
+    bytes[40] = 1;
+    bytes[16..20].fill(0);
+    bytes[24..28].fill(0);
+    let received = received_snapshot(route, &bytes)?;
+    let period = SNAPSHOT_PERIOD;
+    let tsf_count = SNAPSHOT_TSF_EXT;
+    let timer_count = SNAPSHOT_TIMER_EXT;
+    let tsf = CounterReference {
+        domain: domains().1,
+        counts: tsf_count - period + 1..=tsf_count + 3,
+        ticks_per_count: nz(1),
+        residual_ns: checked(Interval::new(-90, 110))?,
+    };
+    let timer = CounterReference {
+        domain,
+        counts: timer_count - 3..=timer_count + period - 1,
+        ticks_per_count: nz(8),
+        residual_ns: checked(Interval::new(40, 190))?,
+    };
+    Ok((binding, received, tsf, timer))
+}
+
+#[test]
+fn snapshot_windows_resolve_both_independent_wrap_histories() -> TestResult {
+    let (binding, received, tsf, timer) = snapshot_window_case()?;
+    let tsf_count = SNAPSHOT_TSF_EXT;
+    let timer_count = SNAPSHOT_TIMER_EXT;
+    let observation = checked(binding.from_references(received, &tsf, &timer))?;
+    assert_eq!(observation.measurement.tsf, coordinate(tsf_count, 1));
+    assert_eq!(observation.measurement.qtimer, coordinate(timer_count, 8));
+    assert_eq!(
+        observation.measurement.sample.source.anchor().ticks,
+        tsf_count
+    );
+    assert_eq!(
+        observation.measurement.sample.target.anchor().ticks,
+        0x091a_2b38_091a_2b38
+    );
+    assert_eq!(observation.measurement.sample.source.ns(), tsf.residual_ns);
+    assert_eq!(
+        observation.measurement.sample.target.ns(),
+        timer.residual_ns
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshot_windows_reject_ambiguous_foreign_and_unavailable_counts() -> TestResult {
+    use wireless_mac80211::clock_correlation::Error as SharedError;
+    let (binding, received, tsf, timer) = snapshot_window_case()?;
+    let tsf_count = SNAPSHOT_TSF_EXT;
+    let timer_count = SNAPSHOT_TIMER_EXT;
+    let period = SNAPSHOT_PERIOD;
+    let domain = timer.domain;
+    for (tsf_window, timer_window, reason) in [
+        (
+            tsf_count - period..=tsf_count,
+            timer.counts.clone(),
+            SharedError::Ambiguous,
+        ),
+        (
+            tsf.counts.clone(),
+            timer_count..=timer_count + period,
+            SharedError::Ambiguous,
+        ),
+        (
+            tsf.counts.clone(),
+            timer_count + 1..=timer_count + period - 1,
+            SharedError::OutsideValidity,
+        ),
+    ] {
+        assert_eq!(
+            binding.from_references(
+                received,
+                &CounterReference {
+                    counts: tsf_window,
+                    ..tsf
+                },
+                &CounterReference {
+                    counts: timer_window,
+                    ..timer
+                }
+            ),
+            Err(Error::Correlation(reason))
+        );
+    }
+    let wrong = CounterReference {
+        ticks_per_count: nz(1),
+        ..timer.clone()
+    };
+    assert_eq!(
+        binding.from_references(received, &tsf, &wrong),
+        Err(Error::Counter)
+    );
+    let wrong = CounterReference {
+        domain: Domain {
+            class: Class::WlanGlobal(radio().device),
+            ..domain
+        },
+        ..timer.clone()
+    };
+    assert_eq!(
+        binding.from_references(received, &tsf, &wrong),
+        Err(Error::Clock)
+    );
+    let stale = ReceivedSnapshot::new(
+        Origin::Boot(ingress().boot),
+        received.endpoint(),
+        received.snapshot(),
+    );
+    assert_eq!(
+        binding.from_references(stale, &tsf, &timer),
+        Err(Error::Identity)
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_snapshot_window_never_substitutes_a_matching_low_word() -> TestResult {
+    use wireless_mac80211::clock_correlation::Error as SharedError;
+    let route = snapshot_route()?;
+    let binding = snapshot_binding(route)?;
+    let received = received_snapshot(route, &SNAPSHOT)?;
+    let measurement = explicit_measurement();
+    let tsf = CounterReference {
+        domain: domains().1,
+        counts: 0..=u64::MAX,
+        ticks_per_count: nz(1),
+        residual_ns: measurement.sample.source.ns(),
+    };
+    let timer = CounterReference {
+        domain: packet_domain(),
+        counts: 0..=u64::MAX,
+        ticks_per_count: nz(1),
+        residual_ns: measurement.sample.target.ns(),
+    };
+    assert_eq!(
+        checked(binding.from_references(received, &tsf, &timer))?.measurement,
+        measurement
+    );
+    let shifted = measurement.qtimer.count ^ (1 << 32);
+    let wrong = CounterReference {
+        counts: shifted..=shifted,
+        ..timer
+    };
+    assert_eq!(
+        binding.from_references(received, &tsf, &wrong),
+        Err(Error::Correlation(SharedError::OutsideValidity))
+    );
+    Ok(())
+}
+
+#[test]
+fn raw_rxframe_assert_timer_has_its_own_width_scale_and_provenance() -> TestResult {
+    use wireless_mac80211::clock_correlation::Error as SharedError;
+    let common = Common {
+        start: Some(Start {
+            phy_id: 0x1234,
+            channel: 1,
+            frequency: 2412,
+            timestamp: 0x0123_4567_89ab_cdef,
+            rxframe_assert_timestamp: 0x7654_3210,
+        }),
+        timing: Some(Timing {
+            wb_timestamp: 0x8765_4321_0123_4567,
+            duration: 123,
+        }),
+        ..Common::default()
+    };
+    let users: Box<[User; USERS]> = vec![User::default(); USERS]
+        .into_boxed_slice()
+        .try_into()
+        .map_err(|_| "monitor users")?;
+    let report = Report {
+        ppdu: 0xfeed_1234,
+        common: &common,
+        users: &users,
+    };
+    let field = PacketField::MonitorRxFrameAssert;
+    let evidence = PacketEvidence::monitor(ingress(), report, field).ok_or("MAC timer")?;
+    assert_eq!(evidence.ppdu(), 0xfeed_1234);
+    assert_eq!(evidence.field().bits(), 32);
+    assert_eq!(evidence.raw(), 0x7654_3210);
+    assert_eq!(evidence.field().direction(), Direction::Rx);
+    let domain = packet_domain();
+    let binding = checked(PacketBinding::new(ingress(), radio(), field, domain, nz(4)))?;
+    let count = 0x0012_3456_7654_3210;
+    let reference = CounterReference {
+        domain,
+        counts: count - 10..=count + 1,
+        ticks_per_count: nz(4),
+        residual_ns: checked(Interval::new(-2, 3))?,
+    };
+    let observation = checked(binding.from_reference(evidence, Boundary::Unknown, &reference))?;
+    assert_eq!(observation.coordinate, coordinate(count, 4));
+    assert_eq!(
+        observation.timestamp.time().anchor().ticks,
+        0x0048_d159_d950_c840
+    );
+    assert_eq!(observation.timestamp.time().ns(), reference.residual_ns);
+    let ambiguous = CounterReference {
+        counts: count - (1 << 32)..=count,
+        ..reference
+    };
+    assert_eq!(
+        binding.from_reference(evidence, Boundary::Unknown, &ambiguous),
+        Err(Error::Correlation(SharedError::Ambiguous))
+    );
+    assert_eq!(
+        PacketBinding::new(
+            ingress(),
+            radio(),
+            PacketField::MonitorWbTimestamp,
+            domains().1,
+            nz(1)
+        ),
+        Err(Error::Clock)
+    );
+    assert_eq!(
+        PacketBinding::new(
+            ingress(),
+            radio(),
+            PacketField::MonitorWbTimestamp,
+            domain,
+            nz(1)
+        ),
+        Err(Error::Clock)
+    );
+    // 320 shared 320 MHz ticks per original microsecond count.
+    checked(PacketBinding::new(
+        ingress(),
+        radio(),
+        PacketField::MonitorWbTimestamp,
+        domain,
+        nz(320),
+    ))?;
     Ok(())
 }
