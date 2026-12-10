@@ -381,3 +381,34 @@ function-length lint without changing the observation or ownership.
 Strict Clippy passed for all four combined test targets at 2ad43f21.
 Managed sccache was used throughout; isolated worker build directories
 were removed after validation.
+
+## Archive reconciliation and original query retirement (2026-12-11)
+
+Recovered 20154851 on main ba42384f at 4624fcdd. The recovered
+implementation seals the original validated WMI event and CPU packet in
+a single Delivery owner; consumers borrow the exact management payload.
+Probe response construction collects all candidate removal timers under
+one group lock and applies complete coverage atomically, including words
+split across outer MLE fragments and nested profile fragments. Missing
+or invalid observations cannot be substituted with initial counts.
+
+The native controller now exposes an explicit query ingress-fence
+acknowledgment, matching the original transport's draining state.
+Timeout, abandonment, and fence acknowledgment acquire the same
+group-before-ingress serialization as query publication/completion.
+The unsafe acknowledgment requires an independently established
+firmware response-producer fence and drained deferred readers. No DMA
+completion, report receipt, or timeout provides that proof by itself.
+The CE regression checks rejection before report receipt, before
+consumption, and for a stale ticket after a subsequent reservation.
+The new probe failure diagnostic witness retains both typed causes.
+
+Managed pinned nightly: 167 hosted regressions (126 CE owner, 7 wire,
+8 dynamic-link integration, 11 TWT, 8 shared reconfiguration, 7 probe
+response) passed at the recovered source; strict shared focused policy
+and Clippy passed after the fixture clone correction. Additional targeted
+query-fence regression and ARM64 adapter recheck are separate gates.
+No native MLD frontend or RF feature admission is inferred. The real
+firmware producer fence, independent clock correlation and physical
+acceptance remain #417 after #311. The breaking Delivery callback
+contract was handed to the #355 owner.
