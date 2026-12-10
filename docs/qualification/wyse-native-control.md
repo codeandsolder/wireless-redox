@@ -1340,3 +1340,52 @@ diagnostic SHA256
 0dca8ea716a4f39bbc9cd20d93ed550fe9c0d911eef90b1cc11f27a5a1ee266c.
 Receipts: qualification-20261205-genl/mt7925-control-360-20261208/
 peer-removal-receipts-20261210. No new hardware run or RF admission changes.
+
+### Exposed MLME firmware retirement (2026-12-10)
+
+The original acknowledged BASIC body now retains its exact native station
+reference, BSSID, timing, radio/own-MAC selectors and PHY modes. Client
+disconnect changes connection state without fabricating a new BSS or
+retargeting the peer. The complete closed-BSS transaction disables power
+offload, clears the ARP offload list and disconnects BASIC before station
+removal; it requires no new RF admission.
+
+Both terminal local disconnect and non-transmitting/recovery work use the
+same exposed drain. It retains the original MLME and peer incarnation,
+revokes management and data admission, joins queued/published shared TX and
+status owners, retires the shared hardware key view, and parks when an
+original completion is still pending. Native retirement inventories the
+original association links, closes RX/BA/status, removes pairwise and group
+keys with their original exclusive leases, disconnects each parent BSS,
+then removes firmware groups and dependent primaries in eligible order.
+Each acknowledged removal is recoverable from any retained member. An
+unrelated broadcast WCID, outstanding key or wrong incarnation is rejected.
+
+Production code at 8f1c3ed4 passed Kbuild/modpost against the pinned
+6.18.64-wireless-redox-wyse ABI, with 2620 audited functions and maximum
+2040/1256/1416/1688/520-byte frames (module/MT7925/cfg80211/mac80211/ieee80211).
+Module SHA256:
+3ae5d9e997c21cc955628b6a4eda9b5086b9533c750598a59d7b1c9a5659cc64.
+The 69 focused hosted tests passed. The complete three-command teardown
+regression additionally checks success, unpublished first submission,
+partial publication, ambiguous publication and firmware rejection,
+with exact ordered wire payloads and retained owner states. All 30 control
+tests and strict all-target/all-feature MT7925 Clippy pass at a9c8e594.
+Subsequent diagnostic-only commits instantiate the transport drain.
+
+The physical producer fence remains distinct: ACK/PLE-empty/HIF-idle
+do not prove all earlier WCID events have crossed both RX rings.
+The exposed path now performs firmware retirement, but requests
+containment rather than falsely reporting MLME Drained. Releasing
+the original peer, resetting disconnected BSS authority and releasing
+the RF receipt require that actual fence. No physical native association
+or transmit run was attempted in this interval.
+
+Potential physical follow-up: the reference mt792x ARB SCR bits 8/9
+gate TX/RX at 0x820e3080 and 0x820f3080. Reference timing updates use
+these bits with a short delay, not as a producer fence. Related
+mt7915/mt7996 PSE debug maps identify bits 18/20 as MDP_RXQ/SEC_RXQ,
+which overlap the ROM 0x00830dbc idle predicate; that mapping alone
+does not qualify the MT7925 layout, the remaining queues, or downstream
+DMA visibility. Do not promote this lead into a station fence without
+the actual hardware/firmware producer contract.
