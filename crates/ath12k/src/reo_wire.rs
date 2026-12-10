@@ -120,7 +120,7 @@ impl Command {
                         (
                             339,
                             36,
-                            address,
+                            Some(address),
                             (1 << 18) | (u32::from(agreement.is_some()) << 26),
                             0,
                             u32::from(window - 1) | (ssn << 11),
