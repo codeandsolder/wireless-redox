@@ -186,9 +186,22 @@ impl PreparedMember {
     /// power-control serialization, retained until the complete group retires.
     pub(crate) unsafe fn acquire(device: &Device<Bound>, boot: BootIdentity) -> Result<KBox<Self>> {
         let storage = KBox::new_uninit(GFP_KERNEL)?;
-        let graph = Graph::discover(device)?;
+        let graph = Graph::discover(device).inspect_err(|error| {
+            kernel::pr_err!(
+                "ath12k probe {:?}: graph discovery failed: {:?}\n",
+                boot,
+                error
+            );
+        })?;
         // SAFETY: exact original bound device under exclusive probe lifetime.
-        let resources = unsafe { platform_resources::Prepared::acquire(device, boot) }?;
+        let resources = unsafe { platform_resources::Prepared::acquire(device, boot) }
+            .inspect_err(|error| {
+                kernel::pr_err!(
+                    "ath12k probe {:?}: resource acquisition failed: {:?}\n",
+                    boot,
+                    error
+                );
+            })?;
         let node = graph
             .topology()
             .nodes()
@@ -210,8 +223,22 @@ impl PreparedMember {
         let rf = Wave7Rf::from_board(node.chip, board_id).map_err(|_| EINVAL)?;
         // SAFETY: caller retains original device and owns UserPD control.
         let firmware =
-            unsafe { remoteproc::UserPd::acquire(resources.device().clone(), boot, node.chip) }?;
-        let files = wlfw_files::Files::acquire(&firmware)?;
+            unsafe { remoteproc::UserPd::acquire(resources.device().clone(), boot, node.chip) }
+                .inspect_err(|error| {
+                    kernel::pr_err!(
+                        "ath12k probe {:?}: UserPD acquisition failed: {:?}\n",
+                        boot,
+                        error
+                    );
+                })?;
+        let files = wlfw_files::Files::acquire(&firmware).inspect_err(|error| {
+            kernel::pr_err!(
+                "ath12k probe {:?}: packaged firmware acquisition failed: {:?}\n",
+                boot,
+                error
+            );
+        })?;
+        kernel::pr_info!("ath12k probe {:?}: original member prepared\n", boot);
         Ok(storage.write(Self {
             rf,
             graph,
