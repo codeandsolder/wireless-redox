@@ -9,13 +9,15 @@ use crate::{
 };
 use core::{marker::PhantomData, num::NonZeroU64, ops::DerefMut};
 
-/// Borrow of a drained, paused peer and its available key view. The
-/// original scheduler, peer and live MLME connection remain borrowed
-/// through the consumer's publication. This does not replace the hardware key/PN or RX fences.
+/// Borrow of a drained, paused peer and its available key view.
+///
+/// The original scheduler, peer and live MLME connection remain borrowed
+/// through the consumer's publication. This does not replace the hardware
+/// key/PN or RX fences.
 #[derive(Debug)]
 #[must_use = "keep the original scheduler and peer borrowed through publication"]
 pub struct DrainedPeer<'a> {
-    lifetime: NonZeroU64,
+    peer: NonZeroU64,
     connection: ConnectionId,
     local: Address,
     remote: Address,
@@ -27,7 +29,7 @@ impl DrainedPeer<'_> {
     /// Original shared peer association incarnation.
     #[must_use = "join the original shared peer"]
     pub const fn lifetime(&self) -> NonZeroU64 {
-        self.lifetime
+        self.peer
     }
 
     /// Check the logical original association (interface, peer incarnation
@@ -37,7 +39,7 @@ impl DrainedPeer<'_> {
     pub fn matches_mld(&self, mld: Mld) -> bool {
         self.mld
             && self.connection.interface() == mld.interface
-            && self.lifetime == mld.peer
+            && self.peer == mld.peer
             && self.local == mld.local
             && self.remote == mld.remote
     }
@@ -83,7 +85,7 @@ where
         }
         let _key = peer.key()?;
         Ok(DrainedPeer {
-            lifetime: peer.lifetime(),
+            peer: peer.lifetime(),
             connection: peer.connection(),
             local: request.target.local(),
             remote: request.target.peer(),
