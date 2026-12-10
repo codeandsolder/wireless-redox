@@ -211,7 +211,8 @@ mod lifecycle_check {
         regulatory,
         rx::{Frame, PacketKind},
         rx_normalize,
-        session::{Epoch, Event},
+        session::Epoch,
+        transport::Observation,
         station, status, token, tx,
         txfree::Record,
     };
@@ -228,7 +229,7 @@ mod lifecycle_check {
         fn fault(&self, _: mt7925_irq::Fault) {}
     }
     impl mt7925_inbox::Events for Diagnostic {
-        fn event(&mut self, _: Event<'_>) -> Result {
+        fn event(&mut self, _: Observation<'_>) -> Result {
             Err(ENOTSUPP)
         }
     }
