@@ -2,8 +2,9 @@
 //! Offline interpretation of the captured MT7925 hybrid-MLO diagnostic ABI.
 //!
 //! The dispatcher and format strings are recovered from the Wyse firmware.
-//! The generic chip-config envelope has been captured on the exact Wyse
-//! firmware; hminfo itself still requires a live read-only exchange.
+//! The generic chip-config envelope and every fixed idle hminfo selector
+//! were captured on the exact Wyse stock firmware. Native physical
+//! exchange and active-association interpretation remain separate.
 //! Explicit laboratory exchanges require an original serialized session and
 //! mailbox boundary; they are not enabled in the production interface.
 //! All values are raw firmware observations, not calibrated RF measurements.
