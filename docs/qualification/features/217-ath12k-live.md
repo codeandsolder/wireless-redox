@@ -129,3 +129,36 @@ native association and traffic alone are not MLO or migration acceptance.
 No hardware lease was taken during this checkpoint. The Wave7 physical
 baseline #311 is a publication gate and the current native module #355
 does not yet expose a qualified MLO frontend.
+
+## Shared peer-registry gate and complete participant ownership (2026-12-10)
+
+The committed primary and exclusive migration generation are owned by the
+original peer registry. All affected RX/MLD lookups, mapped-link queue
+preparation, TX route validation, link/station deletion, association
+publication, topology mutation and peer retirement are serialized with it.
+A second migration handle cannot replace the original primary or reserve a
+competing migration. The old TX revision is invalidated on every participating
+hardware link when the transaction starts; it cannot revive on withdrawal,
+rollback or successful primary publication. Unrelated stations retain admission.
+
+The data and event barriers cover the complete original hardware-link set,
+and retirement requires a physical Quiesced proof covering every original
+participating boot. Prepublication withdrawal validates the complete set and
+restores adapter-local gates while the registry is exclusively borrowed.
+An unsolicited unmap of any original participant or failed local restoration
+keeps the gate closed and requires explicit recovery. The gate never reopens
+because an owning handle was discarded.
+
+Recovered checkpoint 9e02859a0e1d82fa5cc5fe22f4f57952e531b602 contains
+the eight-suite regression (68 passed, zero failed) and clean focused
+strict Clippy. ARM64 Linux 6.18.64 Kbuild passed with the managed sccache
+wrapper, compiler-emitted stack metadata; migration and peer-registry
+frames <=608 bytes. The entire ath12k object exceeds the 2048-byte frame
+limit in three unrelated UL-OFDMA functions (2272, 3152, 2112 bytes;
+already reported on #252). This is not a global stack-gate pass.
+
+Lifecycle follow-up fe840803f051896295bcc550dd8a2c0a0eaff213: 19 migration
+and 11 peer lifecycle tests passed. No physical migration or production
+publication acceptance is inferred. The native frontend still requires
+actual MLO authorization, mapped transport owners, producer barriers and
+#311 qualification.
