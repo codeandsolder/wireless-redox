@@ -3262,6 +3262,40 @@ mod owner_integration {
     }
 
     #[test]
+    fn exact_boot_retirement_retains_original_visible_management_until_joined() -> TestResult {
+        let mut f = Fixture::new()?;
+        let installed = f.install(1)?;
+        let pending = f.start(2)?;
+        let (receipt, frame) = f.reserve(pending)?;
+        f.arm(receipt, &frame)?;
+        let foreign = Epoch {
+            generation: nz(EPOCH.generation.get() + 1),
+            ..EPOCH
+        };
+        assert_eq!(f.owner.retire_boot(foreign), Err(Error::Stale));
+        assert!(
+            f.owner
+                .authority()
+                .view(installed)
+                .is_some_and(|view| !view.closing)
+        );
+        assert!(f.owner.retire_boot(EPOCH).is_err());
+        assert!(
+            f.owner
+                .authority()
+                .view(pending.id())
+                .is_some_and(|view| view.closing)
+        );
+        assert!(!f.owner.drained());
+        assert_eq!(f.finish(receipt, false)?, pending);
+        checked(f.owner.retire_boot(EPOCH))?;
+        assert!(f.owner.drained());
+        assert!(f.start(3).is_err());
+        assert_eq!(f.owner.finish_management(&receipt), Err(Error::Stale));
+        Ok(())
+    }
+
+    #[test]
     fn device_owner_cannot_exceed_recovered_firmware_capacity() -> TestResult {
         let _owner = checked(DeviceOwner::new(
             EPOCH,

@@ -20,7 +20,7 @@ use wireless_mt7925::{
 
 use crate::{
     mt7925_association::Producer,
-    mt7925_driver::{Frontend, Port},
+    mt7925_driver::{DeviceRetirement, Frontend, Port},
     mt7925_station::Stations,
 };
 
@@ -51,6 +51,20 @@ pub(crate) fn allocate(boot: wireless_mt7925::session::Epoch, epoch: NonZeroU64,
         Arena::allocate(count, || ReceiptSlot::EMPTY)?,
     )
     .map_err(|_| EINVAL)
+}
+
+/// Retire the exact original device-wide agreement owner after the
+/// enclosing frontend has joined its original interfaces, associations,
+/// callbacks and status owners. A closed Port or MCU ACK is insufficient.
+pub(crate) fn retire<P: Frontend>(
+    owner: &mut Agreements,
+    port: &Port<P>,
+    retired: &DeviceRetirement<'_, P>,
+) -> Result {
+    if !retired.matches(port) || retired.epoch() != owner.boot() {
+        return Err(EINVAL);
+    }
+    owner.retire_boot(retired.epoch()).map_err(|_| EBUSY)
 }
 
 type FirmwareError = ExchangeFailure<dma_link::Error<Error, Error>>;

@@ -154,7 +154,8 @@ pub struct Owner<A, R> {
 
 impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptSlot]>> Owner<A, R> {
     /// Allocate the one original firmware table authority from empty storage.
-    /// The caller qualifies the actual table capacity and unique incarnation.
+    /// The caller supplies the original native boot, qualified capacity
+    /// and unique shared authority incarnation.
     /// # Errors
     /// Invalid capacity, mismatched storage extents or occupied storage.
     pub fn new(
@@ -844,6 +845,34 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
         self.context(id)?;
         self.authority.fenced(id).map_err(Error::Negotiation)?;
         self.reap(id);
+        Ok(())
+    }
+
+    /// Reconcile all retained agreements after the original physical boot
+    /// and its associated peer/management producers have retired.
+    ///
+    /// The kernel caller must hold the original DeviceRetirement receipt
+    /// and have joined the original association owners. A numerical epoch,
+    /// firmware reset ACK, empty scheduler row or empty heap is not proof.
+    /// This closes admission, then retires only original transport-joined
+    /// slots; a still-owned physical packet or waiter remains retained.
+    /// # Errors
+    /// Foreign boot or an original physical/firmware receipt still owned.
+    pub fn retire_boot(&mut self, boot: Epoch) -> Result<(), Error> {
+        if boot != self.boot {
+            return Err(Error::Stale);
+        }
+        self.close();
+        loop {
+            let id = self.authority.views().next().map(|view| view.id);
+            let Some(id) = id else {
+                break;
+            };
+            self.fenced(id)?;
+        }
+        if !self.drained() {
+            return Err(Error::Conflict);
+        }
         Ok(())
     }
 
