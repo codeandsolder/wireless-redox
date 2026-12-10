@@ -676,8 +676,8 @@ coldboot_snapshot() (
     else
         [ "$expected" = none ] || die 'unexpected previous diagnostic boot'
     fi
-    board_identity
-    ram_root
+    board_identity || return 1
+    ram_root || return 1
     coldboot_cmdline /proc/cmdline || die 'not the exact diagnostic RAM boot policy'
     printf '%s separate\n' "$module" | cmp -s - /etc/wave7/native-radio-policy ||
         die 'wrong diagnostic image marker'
@@ -703,7 +703,7 @@ coldboot_snapshot() (
         [ -d /tmp/wave7-coldboot-attempt ] && [ ! -L /tmp/wave7-coldboot-attempt ] ||
             die 'original one-shot exposure marker absent'
     fi
-    coldboot_reboot_policy /sys /proc /dev
+    coldboot_reboot_policy /sys /proc /dev || return 1
     # The exact verified image owns the original DT phandle, exclusive
     # module, no-autoload, wiphy and RF-pin checks. Do not substitute
     # the diagnostic observer's inventory for that shared guard.
@@ -720,8 +720,8 @@ coldboot_snapshot() (
     if [ "$phase" = running ]; then
         [ "$(digest "/sys/module/$module/notes/.note.gnu.build-id")" = "$mnote" ] ||
             die 'loaded cold-boot module note mismatch'
-        iw phy
-        iw dev
+        iw phy || return 1
+        iw dev || return 1
     fi
     image_helper wave7_native_radio_guard "$marker" /sys /etc "$state" ||
         die 'shared original radio guard changed during observation'
@@ -730,11 +730,39 @@ coldboot_snapshot() (
     [ "$(boot_id)" = "$id" ] || die 'boot changed during observation'
     [ "$(digest /sys/kernel/notes)" = "$knote" ] || die 'kernel note changed'
     printf '%s\n' "$first"
-    printf 'boot_id=%s\nphase=%s\nkernel_note_sha256=%s\nmodule_sha256=%s\nconfig_sha256=%s\npayload_sha256=%s\n' \
-        "$id" "$phase" "$knote" "$modhash" "$config" "$payload"
+    printf 'boot_id=%s\nstock_boot_id=%s\nphase=%s\nkernel_note_sha256=%s\nmodule_sha256=%s\nconfig_sha256=%s\npayload_sha256=%s\n' \
+        "$id" "$stock" "$phase" "$knote" "$modhash" "$config" "$payload"
     if [ "$phase" = running ]; then printf 'loaded_module_note_sha256=%s\n' "$mnote"; fi
-    wired_path
+    wired_path || return 1
     printf 'COLD_BOOT_OBSERVATION_PASS\n'
+)
+
+# Reuse the complete diagnostic observation before attesting the original
+# AP owner. Only stable artifact and interface identities enter the
+# before/after comparison; iw traffic counters are not identity fields.
+coldboot_ap_identity() (
+    local stock="$1" id="$2" release="$3" knote="$4" module="$5"
+    local modhash="$6" mnote="$7" config="$8" payload="$9" ap="${10}"
+    local ipq qcn info identity again
+    native_iface_valid "$ap" || die 'invalid diagnostic AP'
+    coldboot_snapshot running "$stock" "$id" "$release" "$knote" "$module" "$modhash" "$mnote" "$config" "$payload" >/dev/null ||
+        die 'diagnostic running observation rejected'
+    ipq=$(coldboot_platform /sys qcom,ipq5332-wifi) || return 1
+    qcn=$(coldboot_platform /sys qcom,qcn6432-wifi) || return 1
+    info=$(iw dev "$ap" info) || return 1
+    identity=$(native_interface_snapshot /sys "$ap" AP "$info" "$ipq" "$qcn") ||
+        die 'diagnostic AP physical owner rejected'
+    again=$(iw dev "$ap" info) || return 1
+    [ "$identity" = "$(native_interface_snapshot /sys "$ap" AP "$again" "$ipq" "$qcn")" ] ||
+        die 'diagnostic AP changed during observation'
+    [ "$(boot_id)" = "$id" ] &&
+        [ "$(digest /sys/kernel/notes)" = "$knote" ] &&
+        [ "$(digest "/sys/module/$module/notes/.note.gnu.build-id")" = "$mnote" ] ||
+        die 'diagnostic artifact identity changed'
+    printf 'boot_id=%s\nkernel_release=%s\nkernel_note_sha256=%s\nmodule_note_sha256=%s\npayload_sha256=%s\n' \
+        "$id" "$release" "$knote" "$mnote" "$payload"
+    printf 'mode=diagnostic-ram\nmodule=%s\nipq5332=%s\nqcn6432=%s\n%s\n' "$module" "$ipq" "$qcn" "$identity"
+    wired_path
 )
 
 case "${1:-}" in
@@ -758,6 +786,11 @@ case "${1:-}" in
         [ "$#" -eq 11 ] || die 'coldboot-observe PHASE STOCK_BOOT EXPECTED_BOOT RELEASE KERNEL_NOTE MODULE MODULE_HASH MODULE_NOTE CONFIG_HASH PAYLOAD_HASH'
         shift
         coldboot_snapshot "$@"
+        ;;
+    coldboot-ap-identity)
+        [ "$#" -eq 11 ] || die 'coldboot-ap-identity requires diagnostic artifact and original AP'
+        shift
+        coldboot_ap_identity "$@"
         ;;
     coldboot-payload)
         [ "$#" -eq 3 ] || die 'coldboot-payload ROOT RELEASE'

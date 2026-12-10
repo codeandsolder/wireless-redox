@@ -13,6 +13,7 @@ wave7-cold-boot.sh stock CAMPAIGN WORKER LEASE NEW_RECEIPT
 wave7-cold-boot.sh prepare FIT VERIFIED_RAM_ROOT LINKED_ELF FLAT_KERNEL CONFIG RELEASE OPENWRT_REV WIRELESS_REV NEW_RECEIPT
 wave7-cold-boot.sh observe unexposed|running CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT PREVIOUS_OR_none NEW_RECEIPT
 wave7-cold-boot.sh restored CAMPAIGN WORKER LEASE STOCK_RECEIPT DIAGNOSTIC_RECEIPT_OR_none NEW_RECEIPT
+wave7-cold-boot.sh measurement-pins PINS_RECEIPT RUNNING_RECEIPT
 wave7-cold-boot.sh self-test [SCRATCH]
 
 Prepare consumes the exact #272-verified RAM FIT, root, linked kernel
@@ -174,6 +175,7 @@ observe() (
     actual=$(field "$out/observation.txt" boot_id)
     boot_value "$actual" && [[ $actual != "$stock_boot" ]] || die 'wrong observed boot'
     [[ $(field "$out/observation.txt" phase) == "$phase" &&
+       $(field "$out/observation.txt" stock_boot_id) == "$stock_boot" &&
        $(field "$out/observation.txt" kernel_note_sha256) == "$knote" &&
        $(field "$out/observation.txt" module_sha256) == "$modhash" &&
        $(field "$out/observation.txt" config_sha256) == "$confighash" &&
@@ -188,6 +190,29 @@ observe() (
     observation_seal "$out" >"$out/observation.sha256"
     printf 'observed-%s\n' "$phase" >"$out/status"
     printf 'COLD BOOT %s OBSERVATION: %s\n' "$phase" "$out"
+)
+measurement_pins() (
+    local pins=$1 running=$2 id stock release module knote modhash mnote confighash payload pin_values
+    pin_values=$(read_pins "$pins") || die 'invalid diagnostic pins'
+    read -r release module knote modhash mnote confighash payload <<<"$pin_values"
+    [[ $(cat "$running/status") == observed-running ]] || die 'completed diagnostic running observation required'
+    [[ $(observation_seal "$running") == "$(cat "$running/observation.sha256")" ]] ||
+        die 'diagnostic observation seal mismatch'
+    if ! cmp -s "$pins/pins.txt" "$running/pins.txt" || ! cmp -s "$pins/pins.sha256" "$running/pins.sha256"; then
+        die 'diagnostic artifact differs from running observation'
+    fi
+    id=$(field "$running/observation.txt" boot_id)
+    stock=$(field "$running/observation.txt" stock_boot_id)
+    boot_value "$id" && boot_value "$stock" && [[ $id != "$stock" ]] || die 'invalid original diagnostic boot'
+    [[ $(field "$running/observation.txt" phase) == running &&
+       $(field "$running/observation.txt" kernel_note_sha256) == "$knote" &&
+       $(field "$running/observation.txt" module_sha256) == "$modhash" &&
+       $(field "$running/observation.txt" loaded_module_note_sha256) == "$mnote" &&
+       $(field "$running/observation.txt" config_sha256) == "$confighash" &&
+       $(field "$running/observation.txt" payload_sha256) == "$payload" &&
+       $(rg -Fxc COLD_BOOT_OBSERVATION_PASS "$running/observation.txt") == 1 ]] ||
+        die 'diagnostic observation does not bind actual artifact'
+    printf '%s\n' "$stock $id $release $knote $module $modhash $mnote $confighash $payload"
 )
 self_test() (
     local tmp cfg sys proc dev ipq qcn node x role
@@ -241,6 +266,30 @@ PINS
     printf 'observation-pins\n' >"$tmp/pins/status"
     pin_seal "$tmp/pins" >"$tmp/pins/pins.sha256"
     read_pins "$tmp/pins" >/dev/null
+    mkdir "$tmp/running"
+    cp "$tmp/pins/pins.txt" "$tmp/pins/pins.sha256" "$tmp/running/"
+    for x in stock.sha256 lease.txt harness-revision observation.stderr; do printf 'fixture\n' >"$tmp/running/$x"; done
+    cat >"$tmp/running/observation.txt" <<OBS
+boot_id=11111111-2222-3333-4444-555555555555
+stock_boot_id=66666666-7777-8888-9999-aaaaaaaaaaaa
+phase=running
+kernel_note_sha256=$(field "$tmp/pins/pins.txt" kernel_note_sha256)
+module_sha256=$(field "$tmp/pins/pins.txt" module_sha256)
+loaded_module_note_sha256=$(field "$tmp/pins/pins.txt" module_note_sha256)
+config_sha256=$(field "$tmp/pins/pins.txt" config_sha256)
+payload_sha256=$(field "$tmp/pins/pins.txt" payload_sha256)
+COLD_BOOT_OBSERVATION_PASS
+OBS
+    observation_seal "$tmp/running" >"$tmp/running/observation.sha256"
+    printf 'observed-running\n' >"$tmp/running/status"
+    measurement_pins "$tmp/pins" "$tmp/running" >/dev/null
+    printf 'native-verified\n' >"$tmp/running/status"
+    reject measurement_pins "$tmp/pins" "$tmp/running"
+    printf 'observed-running\n' >"$tmp/running/status"
+    sed -i 's/^phase=running$/phase=unexposed/' "$tmp/running/observation.txt"
+    observation_seal "$tmp/running" >"$tmp/running/observation.sha256"
+    reject measurement_pins "$tmp/pins" "$tmp/running"
+
     printf 'tampered\n' >>"$tmp/pins/payload.sha256"
     reject read_pins "$tmp/pins"
     # Re-sealing an inconsistent payload does not repair the pinned digest.
@@ -303,7 +352,7 @@ PINS
     mkdir "$sys/class/ieee80211/phy0" "$sys/class/ieee80211/phy1"
     ln -s "$ipq" "$sys/class/ieee80211/phy0/device"
     ln -s "$qcn" "$sys/class/ieee80211/phy1/device"
-    inventory running >"$tmp/running"
+    inventory running >"$tmp/running-inventory"
     touch "$ipq/driver/unbind"
     reject inventory running
     rm "$ipq/driver/unbind"
@@ -352,6 +401,10 @@ case "${1:-}" in
         ;;
     prepare) shift; prepare "$@" ;;
     observe) shift; observe "$@" ;;
+    measurement-pins)
+        [[ $# == 3 ]] || usage
+        measurement_pins "$2" "$3"
+        ;;
     self-test)
         [[ $# -le 2 ]] || usage
         self_test "${2:-${TMPDIR:-/tmp}}"
