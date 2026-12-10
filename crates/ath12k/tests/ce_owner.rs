@@ -1365,7 +1365,24 @@ fn wmi_init_timeout_faults_exact_published_ticket() -> Result<(), String> {
 }
 
 fn radio_initialized() -> Result<(Transport, Endpoint), String> {
+    radio_initialized_with_recovery(false)
+}
+
+fn radio_initialized_with_recovery(recovery: bool) -> Result<(Transport, Endpoint), String> {
     let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    if recovery {
+        // Original WMI service-available event: extension bitmap begins
+        // at 256, service 340 is bit 84 (word 2, bit 20).
+        let available = [
+            3, 0, 0, 0, 16, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0,
+        ];
+        check(transport.receive(
+            PIPE.boot,
+            2,
+            &wmi_fixture::htc_event(wmi, &available)?,
+            None,
+        ))?;
+    }
     let plan = wmi_fixture::live_plan(
         &mut transport,
         PIPE.boot,
@@ -5179,13 +5196,14 @@ mod data_vdev_cases;
 #[test]
 fn umac_recovery_setup_follows_original_ce_publication_and_survives_fault() -> Result<(), String> {
     use wireless_ath12k::{
+        ce_hw::Chip,
         htt::{MetadataVersion, umac_recovery::Setup},
         srng_hw::DmaRegion,
     };
-    let (mut transport, endpoint) = radio_initialized()?;
+    let (mut transport, endpoint) = radio_initialized_with_recovery(true)?;
     let region = check(DmaRegion::new(0x1234_8000, 12))?;
-    let setup = check(Setup::new(PIPE.boot, region, 21))?;
-    let other = check(Setup::new(STALE.boot, region, 21))?;
+    let setup = check(Setup::new(PIPE.boot, region, Chip::Qcn6432))?;
+    let other = check(Setup::new(STALE.boot, region, Chip::Qcn6432))?;
     assert_eq!(
         transport.prepare_umac_recovery_setup(setup).err(),
         Some(transport::Error::HttNotReady)
@@ -5196,6 +5214,11 @@ fn umac_recovery_setup_follows_original_ce_publication_and_survives_fault() -> R
     assert_eq!(
         transport.prepare_umac_recovery_setup(other).err(),
         Some(transport::Error::WrongBoot)
+    );
+    let wrong_chip = check(Setup::new(PIPE.boot, region, Chip::Ipq5332))?;
+    assert_eq!(
+        transport.prepare_umac_recovery_setup(wrong_chip).err(),
+        Some(transport::Error::UmacRecoveryWrongChip)
     );
     for command in [0x21, 0x22] {
         assert_eq!(
@@ -5241,5 +5264,30 @@ fn umac_recovery_setup_follows_original_ce_publication_and_survives_fault() -> R
     );
     assert_eq!(transport.control_phase(), transport::ControlPhase::Faulted);
     assert_eq!(transport.published_umac_recovery_setup(), Some(setup));
+    Ok(())
+}
+
+#[test]
+fn umac_recovery_setup_requires_original_firmware_service() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        htt::{MetadataVersion, umac_recovery::Setup},
+        srng_hw::DmaRegion,
+    };
+    let (mut transport, _) = radio_initialized()?;
+    let version = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    check(transport.published(version.into_reservation(), None))?;
+    check(transport.receive(PIPE.boot, 5, &[0, 7, 3, 0], None))?;
+    let setup = check(Setup::new(
+        PIPE.boot,
+        check(DmaRegion::new(0x1234_8000, 12))?,
+        Chip::Qcn6432,
+    ))?;
+    assert_eq!(
+        transport.prepare_umac_recovery_setup(setup).err(),
+        Some(transport::Error::UmacRecoveryUnsupported)
+    );
+    assert_eq!(transport.published_umac_recovery_setup(), None);
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Running);
     Ok(())
 }
