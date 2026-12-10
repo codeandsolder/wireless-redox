@@ -80,10 +80,11 @@ sccache scratch-path admission). **This candidate is obsolete and was
 never inserted.**
 
 The actual router core ELF hash exactly matches the expected stock.
-Unlike the archived source, the file has a local, non-exported HTT
-handler; the runtime kallsyms reports it as T but there is no corresponding
-export table entry. Linux 6.18 __symbol_get only admits GPL-only exports,
-so the initial symbol_get design cannot work. Exact ELF and live
+The file has a locally bound HTT handler symbol, but the complete
+ELF relocation table confirms an ordinary export: .rela__ksymtab offsets
+0xa8/0xac/0xb0 reference the handler, name and namespace. Runtime kallsyms
+reports T. This is not a GPL-only export; Linux 6.18 __symbol_get only
+admits GPL-only exports, so the initial symbol_get design cannot work. Exact ELF and live
 observations during boot b916552d-0815-4b7b-b39b-0a49020f2117:
 
 | Symbol | ELF offset | Live address |
@@ -125,11 +126,43 @@ integration test and example passed. Tests include every truncation
 of a complete capture, distinct physical sources with identical PPDU
 numbers, malformed source/message/time/size, preserved original suffix,
 explicit loss metadata and independent firmware decode rejection.
-The corrected stock ARM64 module build was started against the archived
-stock kernel tree on Acer using managed sccache; physical capture and
-actual producer layout remain unqualified.
+The corrected stock ARM64 module compiled, linked and passed modpost
+against the archived stock kernel tree on Acer using managed sccache.
+Source SHA256:
+45aa9f1aeef14b4c0d7a0dfcfca04942d9854e29649be3f450aab44fde3f27ae.
+Candidate SHA256:
+915f50d27b52729a07f8a7cf290f3f3066ac053b9f09f3291c1ea73311fff78c.
+Candidate retained as corrected.ko in the receipt directory; no
+external module dependencies. Physical capture and producer qualification
+remain outstanding.
 
-Next: finish exact stock module compile/modpost and preflight, capture
+## Deployed WBE consumer ABI (12:49 Warsaw)
+
+Disassembly of the exact stock-ath12k.ko (not the archived source)
+confirms that the deployed WBE consumer is structurally distinct from
+the Acer vendor host consumer previously examined. The parser symbol
+ath12k_htt_tlv_ppdu_stats_parse at 0x3c098 is 580 bytes. It checks and
+copies these prefixes:
+
+| Tag | Minimum bytes | Size copied | Peer selector |
+| --- | ---: | ---: | --- |
+| 0 common | 36 | 36 | none |
+| 2 rate | 28 | 28 | LE16 at +2 |
+| 6 completion | 16 | 16 | LE16 at +2 |
+| 9 ACK/BA | 20 | 20 | LE16 at +4 |
+
+All other tags are ignored by this callback. It accepts at least the
+minimum length, which does not establish a producer extension contract.
+The handler at 0x3ca38 through 0x3cb24 bounds the payload by linear skb
+length minus 16, obtains payload length from bits 16..31, pdev from
+bits 10..11 and compares the full LE32 PPDU ID at +4 without a 24-bit
+mask. It invokes the TLV iterator starting at +16. These observations
+support replaying the WBE capture with Backports first; actual emitted
+record lengths, semantics and producer identity remain to be verified.
+Do not broaden the decoder merely to match permissive legacy C
+consumption. Raw disassemblies retained in the receipt directory.
+
+Next: run corrected artifact preflight, capture
 under a fresh Wave7 lease with original bindings and wired management,
 unload the observer immediately, preserve capture hashes and original
 configuration. Decode both original streams, qualify producer profile
