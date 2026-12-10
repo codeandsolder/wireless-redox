@@ -2205,3 +2205,21 @@ Receipt wave7-fence-354-20261210-fw-rxmlo/cycle.txt SHA256
 unmaps and 180 subsequent coherent frees/member; original stock
 AP/config/boot restored and lease released. No post-OFF access
 to RXDMA is qualified; never infer its state from REO alone.
+
+Mode 16 held the four configured local enable clears rather
+than restoring them before OFF. Both firmware-owned RXDMA
+producers and REO consumers read 0x03 before either OFF.
+The independently accessible host REO registers retained 0x03
+(configured) and 0x80 (inactive), identical numeric geometry,
+zero valid words and zero sampled state-machine fields immediately
+after each OFF and after both CE joins. RXDMA has no qualified
+post-OFF diagnostic path; do not infer its continued hold from
+these REO samples.
+
+Source 2a1ef4ef, candidate SHA256
+3f14ef6e9ea6f61f81a1a1e849dd14587c32be756adec4b1591eb860d97421c9.
+Receipt wave7-fence-354-20261210-fw-rxmlo-hold/cycle.txt SHA256
+a02fd04662c4f9c6c2773de3d7a10bfe4c404b99d16f4141d57401dc946f4888.
+11657 events, no early coherent frees, 10/11 early streaming
+unmaps and 180 subsequent coherent frees/member; stock AP,
+config and original boot restored. Lease released.
