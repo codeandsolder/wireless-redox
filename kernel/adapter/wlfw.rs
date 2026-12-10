@@ -602,6 +602,8 @@ impl<C: Control> wlfw_group::Kick for GroupWake<C> {
 }
 
 impl<C: Control> Registration<C> {
+    // Isolate the original worker construction from physical member assembly.
+    #[inline(never)]
     pub(crate) fn new(
         resources: platform_resources::Owner,
         memory: firmware_memory::Group,

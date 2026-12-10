@@ -115,6 +115,7 @@ struct Storage {
 }
 
 impl Storage {
+    #[inline(never)]
     fn allocate(device: &Device<Bound>, boot: BootIdentity) -> Result<Self> {
         let prepared = storage(SLOTS, |index| {
             let bytes = if index == 0 {
@@ -776,6 +777,7 @@ impl<P: htc::Protocol> Clone for Owner<P> {
 
 impl<P: htc::Protocol> Owner<P> {
     /// Acquire before starting firmware, using the original bound device.
+    #[inline(never)]
     pub(crate) fn prepare(
         bound: &Device<Bound>,
         resources: &platform_resources::Owner,

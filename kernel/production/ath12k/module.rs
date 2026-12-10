@@ -165,6 +165,15 @@ mod wave7_dfs_identity;
 #[allow(dead_code, reason = "production integration in progress")]
 #[path = "../../adapter/wave7_module.rs"]
 mod wave7_module;
+#[allow(
+    dead_code,
+    reason = "concrete native discovery awaits physical fence registration"
+)]
+#[path = "../../adapter/wave7_native.rs"]
+mod wave7_native;
+#[allow(dead_code, reason = "concrete boot callback routes")]
+#[path = "../../adapter/wave7_protocol.rs"]
+mod wave7_protocol;
 #[allow(dead_code, reason = "production physical journal services")]
 #[path = "../../adapter/wave7_services.rs"]
 mod wave7_services;
@@ -183,3 +192,6 @@ mod wlfw_files;
 #[allow(dead_code, reason = "production integration in progress")]
 #[path = "../../adapter/wlfw_group.rs"]
 mod wlfw_group;
+
+#[cfg(wireless_redox_composition_check)]
+mod composition_check;
