@@ -724,3 +724,32 @@ fn diagnostic_timeout_and_uncertain_send_preclude_further_commands() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn abandoned_diagnostic_cannot_hide_its_deadline_from_retirement() -> Result<(), String> {
+    use wireless_ath12k::{
+        qmi::diagnostic::{Command, RegisterWord},
+        qmi_download::MAX_DATAGRAM_BYTES,
+    };
+    let mut out = vec![0; MAX_DATAGRAM_BYTES];
+    let read = Command::Read(RegisterWord::new(0x00a3_c000).ok_or("register")?);
+    let mut lane = running_lane(&mut out)?;
+    let ticket =
+        check(lane.begin_diagnostic(ORIGIN, read, 100, &mut out, |_, _| Ok::<(), ()>(())))?;
+    let no_send = |_, _: &[u8]| Err(42);
+    assert_eq!(
+        lane.stop(100 + COMMAND_TIMEOUT_MS - 1, &mut out, no_send),
+        Err(PublishError::Protocol(Error::Busy))
+    );
+    assert_eq!(
+        lane.stop(100 + COMMAND_TIMEOUT_MS, &mut out, no_send),
+        Err(PublishError::Protocol(Error::Timeout(ticket)))
+    );
+    assert_eq!(lane.boot().phase(), Phase::Faulted);
+    assert_eq!(lane.diagnostic_origin(), None);
+    assert_eq!(
+        lane.stop(101 + COMMAND_TIMEOUT_MS, &mut out, no_send),
+        Err(PublishError::Protocol(Error::Identity))
+    );
+    Ok(())
+}
