@@ -2,8 +2,9 @@
 //! Exercise the real HTC credit and CE source-ring boundary of broadcast TTLM.
 
 use super::{
-    Backend, Event, HTC_PIPE, PIPE, STALE, buffer, check, initialize, publish_vdev_up,
-    regulatory_fixture, vdev_create, vdev_response, vdev_runtime, vdev_start, wmi_fixture,
+    Backend, Event, HTC_PIPE, PIPE, STALE, buffer, check, initialize, program_vdev_runtime,
+    radio_initialized_on, regulatory_fixture, vdev_create, vdev_response, vdev_runtime,
+    vdev_runtime_from, vdev_start, wmi_fixture,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ath12k::{
@@ -24,17 +25,27 @@ use wireless_mac80211::{
 };
 
 fn runtime(mlo: bool) -> Result<(Transport, Endpoint, VifTarget), String> {
-    let (mut transport, endpoint) = vdev_runtime()?;
+    let (transport, endpoint) = vdev_runtime()?;
+    runtime_on(transport, endpoint, mlo, [2, 1, 2, 3, 4, 5])
+}
+
+fn runtime_on(
+    mut transport: Transport,
+    endpoint: Endpoint,
+    mlo: bool,
+    bssid: [u8; 6],
+) -> Result<(Transport, Endpoint, VifTarget), String> {
     let target = check(transport.allocate_vdev())?;
     let Command::Create(mut create) = vdev_create(target) else {
         return Err("create fixture".into());
     };
+    create.address = bssid;
     create.mld = mlo.then_some([2, 6, 7, 8, 9, 10]);
     let frame = check(transport.prepare_vdev(Command::Create(create), None))?;
     let reservation = frame.into_reservation();
     let credits = reservation.credits();
     check(transport.published(reservation, None))?;
-    regulatory_fixture::credits(&mut transport, endpoint, credits)?;
+    regulatory_fixture::credits_on(&mut transport, target.radio.boot, endpoint, credits)?;
     let Command::Start(mut start) = vdev_start(target) else {
         return Err("start fixture".into());
     };
@@ -61,10 +72,36 @@ fn runtime(mlo: bool) -> Result<(Transport, Endpoint, VifTarget), String> {
         40,
         &[target.vdev, 0, 0, 0, 3, 0, 42, 2, 2, 24],
     )?;
-    check(transport.receive(PIPE.boot, 2, &started, None))?;
-    regulatory_fixture::credits(&mut transport, endpoint, credits)?;
-    super::beacon_owner::publish_fixture(&mut transport, target)?;
-    publish_vdev_up(&mut transport, target)?;
+    check(transport.receive(target.radio.boot, 2, &started, None))?;
+    regulatory_fixture::credits_on(&mut transport, target.radio.boot, endpoint, credits)?;
+    let mut head = beacon_bytes()?.0;
+    head[10..16].copy_from_slice(&bssid);
+    head[16..22].copy_from_slice(&bssid);
+    let frame = check(wireless_mac80211::ap::BeaconTemplate::new(
+        &head,
+        &[0, 3, 97, 112, 49],
+    ))?;
+    let template = check(wireless_ath12k::wmi_beacon::Template::new(
+        target,
+        frame,
+        &[5, 4, 0, 2, 0, 0],
+    ))?;
+    let mut scratch = [0; 128];
+    let prepared = check(transport.prepare_beacon(template, &mut scratch))?;
+    let reservation = prepared.into_reservation();
+    let credits = reservation.credits();
+    check(transport.published(reservation, None))?;
+    regulatory_fixture::credits_on(&mut transport, target.radio.boot, endpoint, credits)?;
+    let up = check(transport.prepare_vdev(
+        Command::Up(wireless_ath12k::wmi_vdev::Up {
+            target,
+            aid: 0,
+            bssid,
+            non_transmitting: None,
+        }),
+        None,
+    ))?;
+    check(transport.published(up.into_reservation(), None))?;
     Ok((transport, endpoint, target))
 }
 
@@ -384,7 +421,10 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
             &mut pending,
             &mut slot,
             &mut authority,
-            &other_proof
+            broadcast_ttlm::PublicationEvidence {
+                beacons: &other_proof,
+                partners: &[]
+            }
         )
         .is_err()
     );
@@ -400,7 +440,10 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
             &mut pending,
             &mut slot,
             &mut authority,
-            &proof
+            broadcast_ttlm::PublicationEvidence {
+                beacons: &proof,
+                partners: &[]
+            }
         )
         .is_err()
     );
@@ -423,7 +466,10 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
             &mut pending,
             &mut slot,
             &mut authority,
-            &proof
+            broadcast_ttlm::PublicationEvidence {
+                beacons: &proof,
+                partners: &[]
+            }
         ))?,
         1
     );
@@ -488,7 +534,10 @@ fn broadcast_mapping_cancels_failed_mapping_and_rejects_stale_vdev() -> Result<(
             &mut pending,
             &mut slot,
             &mut authority,
-            &proof
+            broadcast_ttlm::PublicationEvidence {
+                beacons: &proof,
+                partners: &[]
+            }
         )
         .is_err()
     );
@@ -624,5 +673,180 @@ fn broadcast_mapping_uses_acknowledged_hardware_selector_not_caller_guess() -> R
     assert!(slot.qualify_beacons(prepared.ticket, &views).is_err());
     assert_eq!(transport.available(endpoint), available);
     check(slot.ingress_fenced(prepared.ticket))?;
+    Ok(())
+}
+
+fn two_radio_transaction(
+    source: VifTarget,
+    partner: VifTarget,
+    hardware: [u8; 2],
+) -> Result<(Authority, Slot, Prepared, [u8; MAX_BYTES]), String> {
+    let beacon = clock_time(100)?;
+    let timing = Timing {
+        switch_origin: Some(beacon),
+        current_duration: None,
+        planned_duration: Some(DurationClock {
+            origin: clock_time(110)?,
+            interval: NonZeroU16::MIN,
+        }),
+    };
+    let routes =
+        [(source, 1, hardware[0]), (partner, 4, hardware[1])].map(|(vif, ieee, hardware)| {
+            Binding {
+                vif,
+                ieee,
+                hardware,
+                timing,
+                link: Link {
+                    incarnation: beacon.incarnation,
+                    clock: beacon.stamp.clock,
+                },
+                switch_token: Some(0x1234_5678),
+            }
+        });
+    let mut links = [None; 15];
+    for route in routes {
+        links[usize::from(route.ieee)] = Some(route.link);
+    }
+    let authority = check(Authority::new(source.incarnation, &links))?;
+    let mut slot = Slot::default();
+    let mut bytes = [0; MAX_BYTES];
+    let prepared = check(slot.begin(
+        &authority,
+        Request {
+            schema: Schema::Stock067,
+            bindings: &routes,
+            target: source,
+            beacon,
+            elements: &[mapping_element()?],
+            disables: Disables {
+                current: 0,
+                planned: Some(0),
+            },
+        },
+        &mut bytes,
+    ))?;
+    Ok((authority, slot, prepared, bytes))
+}
+
+fn partner_beacon(
+    own: [u8; 6],
+    other: [u8; 6],
+    other_ieee: u8,
+) -> Result<([u8; 36], Vec<u8>), String> {
+    let (mut head, mut tail) = beacon_bytes()?;
+    head[10..16].copy_from_slice(&own);
+    head[16..22].copy_from_slice(&own);
+    let mut rnr = [0; 22];
+    rnr[..6].copy_from_slice(&[201, 20, 0, 16, 115, 36]);
+    rnr[7..13].copy_from_slice(&other);
+    rnr[20] = other_ieee;
+    tail.extend_from_slice(&rnr);
+    Ok((head, tail))
+}
+
+#[test]
+fn partner_ingress_before_source_doorbell_cannot_satisfy_timer() -> Result<(), String> {
+    let (mut source, endpoint, target) = runtime(true)?;
+    let boot = transport::BootIdentity {
+        device: NonZeroU64::MIN.saturating_add(1),
+        ..PIPE.boot
+    };
+    let (other, _) = radio_initialized_on(boot, 2)?;
+    let (other, other_endpoint) = vdev_runtime_from(other)?;
+    let (other, other_endpoint) = program_vdev_runtime(other, other_endpoint)?;
+    let a = [2, 1, 2, 3, 4, 5];
+    let b = [2, 1, 2, 3, 4, 6];
+    let (mut other, other_endpoint, partner) = runtime_on(other, other_endpoint, true, b)?;
+    let hardware = [
+        check(source.broadcast_ttlm_identity(target))?.hardware(),
+        check(other.broadcast_ttlm_identity(partner))?.hardware(),
+    ];
+    let (mut authority, mut slot, prepared, bytes) =
+        two_radio_transaction(target, partner, hardware)?;
+    let ticket = prepared.ticket;
+    check(source.arm_broadcast_ttlm(&mut slot, ticket, target))?;
+    check(other.arm_broadcast_ttlm(&mut slot, ticket, partner))?;
+    let (head_a, tail_a) = partner_beacon(a, b, 4)?;
+    let (head_b, tail_b) = partner_beacon(b, a, 1)?;
+    let views = [
+        beacon_view(target, &head_a, &tail_a)?,
+        broadcast_ttlm::BeaconView {
+            ieee: 4,
+            ..beacon_view(partner, &head_b, &tail_b)?
+        },
+    ];
+    let proof = check(slot.qualify_beacons(ticket, &views))?;
+    let payload = &bytes[..prepared.bytes];
+    let reservation = check(source.prepare_broadcast_ttlm(&mut slot, ticket, payload, &proof))?;
+    let credits = reservation.credits();
+    let mut pending = Some(map(&slot, reservation, payload)?);
+    let wire = timer(other_endpoint, partner, 0, 0x1234_5678)?;
+    let Inbound::BroadcastTtlm { report: early, .. } = check(other.receive(boot, 2, &wire, None))?
+    else {
+        return Err("untyped original partner event".into());
+    };
+    let floor = check(other.broadcast_ttlm_floor(partner))?;
+    let wrong = check(source.broadcast_ttlm_floor(target))?;
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut ring = check(Tx::new(&mut Some((
+        initialize(HTC_PIPE)?.tx.ok_or("source")?,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    let heads = || {
+        backend
+            .0
+            .borrow()
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::Head(_)))
+            .count()
+    };
+    let before = heads();
+    for partners in [&[][..], &[None][..], &[Some(wrong)][..]] {
+        assert!(
+            ring.submit_broadcast_ttlm(
+                HTC_PIPE,
+                &mut source,
+                &mut pending,
+                &mut slot,
+                &mut authority,
+                broadcast_ttlm::PublicationEvidence {
+                    beacons: &proof,
+                    partners
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(heads(), before);
+        assert!(pending.is_some());
+        assert_eq!(source.reserved(endpoint), credits);
+    }
+    assert_eq!(
+        check(ring.submit_broadcast_ttlm(
+            HTC_PIPE,
+            &mut source,
+            &mut pending,
+            &mut slot,
+            &mut authority,
+            broadcast_ttlm::PublicationEvidence {
+                beacons: &proof,
+                partners: &[Some(floor)]
+            }
+        ))?,
+        1
+    );
+    assert_eq!(heads(), before + 1);
+    assert_eq!(
+        slot.observe_routed(ticket, &authority, early, None),
+        Err(broadcast_ttlm::Error::Identity)
+    );
+    let Inbound::BroadcastTtlm { report: late, .. } = check(other.receive(boot, 2, &wire, None))?
+    else {
+        return Err("untyped post-doorbell partner event".into());
+    };
+    check(slot.observe_routed(ticket, &authority, late, None))?;
     Ok(())
 }

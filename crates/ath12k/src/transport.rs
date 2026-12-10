@@ -3005,7 +3005,7 @@ impl Transport {
             ready.plan().endpoint(),
             broadcast_ttlm::RouteIdentity {
                 vif: original,
-                revision,
+                vdev_revision: revision,
                 mld,
                 bssid,
                 hardware,
@@ -3042,11 +3042,21 @@ impl Transport {
             .map_err(Error::BroadcastTtlm)
     }
 
-    // Snapshot while the original transport lock is held through CE publication.
-    pub(crate) fn broadcast_ttlm_ingress_floor(&self) -> Result<ControlTicket, Error> {
-        Ok(ControlTicket {
-            boot: self.boot,
-            serial: NonZeroU64::new(self.serial).ok_or(Error::ControlState)?,
+    /// Sample the original acknowledged AP route and current ingress floor.
+    /// Hold group ingress serialization across every partner sample and the
+    /// source CE doorbell; this snapshot alone is not a firmware event fence.
+    /// # Errors
+    /// Stale or foreign AP, revoked radio or unarmed ingress sequence.
+    pub fn broadcast_ttlm_floor(
+        &self,
+        target: VifTarget,
+    ) -> Result<broadcast_ttlm::RouteFloor, Error> {
+        Ok(broadcast_ttlm::RouteFloor {
+            identity: self.broadcast_ttlm_identity(target)?,
+            stamp: ControlTicket {
+                boot: self.boot,
+                serial: NonZeroU64::new(self.serial).ok_or(Error::ControlState)?,
+            },
         })
     }
 

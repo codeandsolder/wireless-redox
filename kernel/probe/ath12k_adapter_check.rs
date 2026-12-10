@@ -1055,7 +1055,7 @@ mod startup_codegen {
         &mut htc::broadcast_mapping::Pending,
         &mut wireless_ath12k::broadcast_ttlm::Slot,
         &mut wireless_mac80211::tid_link::Authority,
-        &wireless_ath12k::broadcast_ttlm::QualifiedBeacons<'_>,
+        htc::broadcast_mapping::Cohort<'_, '_, ProbeProtocol>,
     ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_broadcast_ttlm;
     #[used]
     static BROADCAST_TTLM_CANCEL: fn(

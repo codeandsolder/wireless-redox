@@ -66,7 +66,7 @@ fn validate(
             template: check(BeaconTemplate::new(head_b, tail_b))?,
         },
     ];
-    Ok(beacon::verify(members.into_iter(), expected, disabled))
+    Ok(beacon::verify(&members.into_iter(), expected, disabled))
 }
 
 #[test]
@@ -146,5 +146,48 @@ fn pending_switch_and_duration_are_exact_across_head_tail_and_link_order() -> Te
         validate(&a, &tail_a, &head(B), &wrong_b, &elements, 0)?,
         Err(Error::Evidence)
     );
+    Ok(())
+}
+
+#[test]
+fn original_partner_channel_agrees_across_distinct_reporting_aps() -> Test {
+    const C: [u8; 6] = [2, 1, 2, 3, 4, 7];
+    let elements = [full(Direction::Both, SECOND, None, None)?];
+    let mut a = mapping(&elements)?;
+    let mut b = mapping(&elements)?;
+    let mut c = mapping(&elements)?;
+    a.extend_from_slice(&partner(4, B, false));
+    a.extend_from_slice(&partner(6, C, false));
+    b.extend_from_slice(&partner(1, A, false));
+    let offset = b.len();
+    b.extend_from_slice(&partner(6, C, false));
+    c.extend_from_slice(&partner(1, A, false));
+    c.extend_from_slice(&partner(4, B, false));
+    let heads = [head(A), head(B), head(C)];
+    let verify = |tail_b: &[u8]| -> Test<Result<(), Error>> {
+        let members = [
+            Member {
+                ieee: 1,
+                bssid: A,
+                template: check(BeaconTemplate::new(&heads[0], &a))?,
+            },
+            Member {
+                ieee: 4,
+                bssid: B,
+                template: check(BeaconTemplate::new(&heads[1], tail_b))?,
+            },
+            Member {
+                ieee: 6,
+                bssid: C,
+                template: check(BeaconTemplate::new(&heads[2], &c))?,
+            },
+        ];
+        Ok(beacon::verify(&members.into_iter(), &elements, 0))
+    };
+    assert_eq!(verify(&b)?, Ok(()));
+    // Both reporting APs individually contain the correct complete
+    // cohort and disabled state, but disagree on C's channel.
+    b[offset + 5] = 40;
+    assert_eq!(verify(&b)?, Err(Error::Evidence));
     Ok(())
 }

@@ -584,7 +584,7 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
         pending: &mut Option<BroadcastSend<T>>,
         slot: &mut broadcast_ttlm::Slot,
         authority: &mut wireless_mac80211::tid_link::Authority,
-        proof: &broadcast_ttlm::QualifiedBeacons<'_>,
+        evidence: broadcast_ttlm::PublicationEvidence<'_, '_>,
     ) -> Result<u32, IoError<B::Error>> {
         let send = pending.as_ref().ok_or(Error::MissingInput)?;
         let ticket = send
@@ -593,10 +593,10 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
             .broadcast_ttlm_ticket()
             .ok_or(Error::Transport(transport::Error::InvalidReservation))?;
         let floor = transport
-            .broadcast_ttlm_ingress_floor()
+            .broadcast_ttlm_floor(evidence.beacons.target())
             .map_err(Error::Transport)?;
         let publication = slot
-            .publication_transport(ticket, authority, floor, proof)
+            .publication_transport(ticket, authority, floor, evidence)
             .map_err(Error::BroadcastTtlm)?;
         let mut raw = pending.take().map(|send| send.send);
         let result = self.submit_htc_inner(

@@ -62,7 +62,7 @@ impl From<tid_link::Error> for Error {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RouteIdentity {
     pub(crate) vif: VifTarget,
-    pub(crate) revision: u64,
+    pub(crate) vdev_revision: u64,
     pub(crate) mld: [u8; 6],
     pub(crate) bssid: [u8; 6],
     pub(crate) hardware: u8,
@@ -949,6 +949,7 @@ pub struct BeaconView<'a> {
 }
 
 /// A short-lived proof borrowing the entire original immutable staged cohort.
+///
 /// No qualification is cached in the slot; each publication must retain
 /// the actual template borrow and exact armed-route identity.
 #[derive(Debug)]
@@ -960,6 +961,35 @@ pub struct QualifiedBeacons<'a> {
     mld: [u8; 6],
     routes: [Option<(u8, ControlTicket)>; MAX_LINKS],
     _views: &'a [BeaconView<'a>],
+}
+
+/// A live original transport's ingress floor and committed VDEV identity.
+/// Only the acknowledged transport can construct this snapshot.
+#[derive(Clone, Copy, Debug)]
+pub struct RouteFloor {
+    pub(crate) identity: RouteIdentity,
+    pub(crate) stamp: ControlTicket,
+}
+
+impl QualifiedBeacons<'_> {
+    /// Original command route.
+    #[must_use = "sample the exact original source transport"]
+    pub const fn target(&self) -> VifTarget {
+        self.ticket.target
+    }
+}
+
+/// Evidence held at the real doorbell under one group ingress lock.
+///
+/// The source is sampled by its CE owner; every other original route must
+/// be sampled under that same group serialization, without nested radio
+/// locks. This excludes pre-doorbell host ingress, not delayed firmware work.
+#[derive(Clone, Copy, Debug)]
+pub struct PublicationEvidence<'a, 'b> {
+    /// Borrowed qualified staged cohort.
+    pub beacons: &'a QualifiedBeacons<'b>,
+    /// Complete original partner route floors (no source or duplicates).
+    pub partners: &'a [Option<RouteFloor>],
 }
 
 /// One serialized AP broadcast mapping transaction.
@@ -1100,7 +1130,7 @@ impl Slot {
         }
         route.ingress = Some(IngressArm {
             stamp,
-            vdev_revision: identity.revision,
+            vdev_revision: identity.vdev_revision,
             bssid: identity.bssid,
             last: stamp.sequence(),
         });
@@ -1150,7 +1180,7 @@ impl Slot {
             });
         }
         beacon::verify(
-            members.iter().flatten().copied(),
+            &members.iter().flatten().copied(),
             pending.elements.as_slice(),
             pending.disabled,
         )?;
@@ -1200,7 +1230,7 @@ impl Slot {
         if self.routes.iter().flatten().any(|route| {
             route.ingress.is_none_or(|arm| {
                 route.vif == ticket.target
-                    && (arm.vdev_revision != source.revision
+                    && (arm.vdev_revision != source.vdev_revision
                         || arm.bssid != source.bssid
                         || route.hardware != source.hardware
                         || self.mld != Some(source.mld)
@@ -1276,29 +1306,67 @@ impl Slot {
         &'a mut self,
         ticket: ControlTicket,
         authority: &'a mut Authority,
-        floor: ControlTicket,
-        proof: &QualifiedBeacons<'_>,
+        source: RouteFloor,
+        evidence: PublicationEvidence<'_, '_>,
     ) -> Result<Publication<'a>, Error> {
         self.transport_payload(ticket)?;
-        self.validate_beacon_proof(proof)?;
-        let target = self.active.ok_or(Error::Identity)?.target;
-        let arm = self
+        self.validate_beacon_proof(evidence.beacons)?;
+        self.apply_floors(source, evidence.partners)?;
+        self.publication_inner(authority)
+    }
+
+    fn floor_index(&self, floor: RouteFloor) -> Result<usize, Error> {
+        let identity = floor.identity;
+        let (index, route) = self
             .routes
-            .iter_mut()
-            .flatten()
-            .find(|route| route.vif == target)
-            .and_then(|route| route.ingress.as_mut())
+            .iter()
+            .enumerate()
+            .find_map(|(index, route)| {
+                route
+                    .as_ref()
+                    .filter(|route| route.vif == identity.vif)
+                    .map(|route| (index, route))
+            })
             .ok_or(Error::Identity)?;
-        if floor.boot() != arm.stamp.boot() || floor.sequence() < arm.last {
+        let arm = route.ingress.ok_or(Error::Identity)?;
+        if self.mld != Some(identity.mld)
+            || route.hardware != identity.hardware
+            || arm.bssid != identity.bssid
+            || arm.vdev_revision != identity.vdev_revision
+            || floor.stamp.boot() != arm.stamp.boot()
+            || floor.stamp.sequence() < arm.last
+        {
             return Err(Error::Identity);
         }
-        // The source transport stays exclusively borrowed through its doorbell.
-        // An event captured before this floor cannot belong to that command,
-        // even if its callback runs only after publication. Retrying safely
-        // advances the floor again. Partner routes still require group ingress
-        // serialization and independent physical-stream attribution.
-        arm.last = floor.sequence();
-        self.publication_inner(authority)
+        Ok(index)
+    }
+
+    fn apply_floors(
+        &mut self,
+        source: RouteFloor,
+        partners: &[Option<RouteFloor>],
+    ) -> Result<(), Error> {
+        let ticket = self.active.ok_or(Error::Identity)?;
+        let count = self.pending.as_ref().ok_or(Error::State)?.route_count;
+        if source.identity.vif != ticket.target || partners.len() != count.saturating_sub(1) {
+            return Err(Error::Identity);
+        }
+        let mut floors = [None; MAX_LINKS];
+        for floor in core::iter::once(Some(source)).chain(partners.iter().copied()) {
+            let floor = floor.ok_or(Error::Identity)?;
+            let index = self.floor_index(floor)?;
+            if floors[index].replace(floor.stamp.sequence()).is_some() {
+                return Err(Error::Identity);
+            }
+        }
+        // Validate the entire cohort before advancing any floor. The native
+        // group lock excludes new original ingress until the source doorbell.
+        for (route, floor) in self.routes.iter_mut().zip(floors) {
+            if let Some(arm) = route.as_mut().and_then(|route| route.ingress.as_mut()) {
+                arm.last = floor.ok_or(Error::Identity)?;
+            }
+        }
+        Ok(())
     }
 
     fn publication_inner<'a>(

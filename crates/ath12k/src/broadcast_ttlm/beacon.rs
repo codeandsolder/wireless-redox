@@ -29,14 +29,16 @@ pub struct Member<'a> {
 /// The expected elements are compared as a complete unordered set, including
 /// the switch and duration fields. Every original partner must be present in
 /// each affiliated AP's RNR, including disabled partners. Self records are
-/// optional but must agree if present. Foreign MLD records are not modified.
+/// optional but must agree if present. Reports of the same original partner
+/// must agree on its channel across the entire cohort. This does not qualify
+/// actual RF channel or regulatory state. Foreign MLD records are not modified.
 /// This is intentionally a prepublication check, not an over-air receipt.
 ///
 /// # Errors
 /// Incomplete/ambiguous cohort, malformed IEs, mismatched original BSSID,
 /// TTLM elements or current advertised disabled-link status.
 pub fn verify<'a>(
-    members: impl Iterator<Item = Member<'a>> + Clone,
+    members: &(impl Iterator<Item = Member<'a>> + Clone),
     expected: &[Element],
     disabled: u16,
 ) -> Result<(), Error> {
@@ -66,6 +68,7 @@ pub fn verify<'a>(
     if disabled & !mask != 0 {
         return Err(Error::Identity);
     }
+    let mut channels = [None; 8];
     for member in members.clone() {
         let head = member.template.head();
         if head.get(16..22) != Some(member.bssid.as_slice()) {
@@ -74,7 +77,15 @@ pub fn verify<'a>(
         let ies = head.get(36..).ok_or(Error::Wire)?;
         let tail = member.template.tail();
         check_mapping(ies, tail, expected)?;
-        check_partners(ies, tail, member.ieee, members.clone(), mask, disabled)?;
+        check_partners(
+            ies,
+            tail,
+            member.ieee,
+            members,
+            mask,
+            disabled,
+            &mut channels,
+        )?;
     }
     Ok(())
 }
@@ -116,9 +127,10 @@ fn check_partners<'a>(
     head: &[u8],
     tail: &[u8],
     source: u8,
-    members: impl Iterator<Item = Member<'a>> + Clone,
+    members: &(impl Iterator<Item = Member<'a>> + Clone),
     mask: u16,
     disabled: u16,
+    channels: &mut [Option<(u8, u8)>; 8],
 ) -> Result<(), Error> {
     let mut seen = [None::<Partner>; 8];
     let mut covered = 0u16;
@@ -141,6 +153,14 @@ fn check_partners<'a>(
         {
             return Err(Error::Evidence);
         }
+        // A partner's channel is independent of which affiliated AP
+        // advertised it. Do not equate reporter-relative update flags.
+        let channel = channels.get_mut(usize::from(id)).ok_or(Error::Identity)?;
+        let advertised = (partner.operating_class, partner.channel_number);
+        if channel.is_some_and(|previous| previous != advertised) {
+            return Err(Error::Evidence);
+        }
+        *channel = Some(advertised);
         let entry = seen.get_mut(usize::from(id)).ok_or(Error::Identity)?;
         if entry.is_some_and(|old| !consistent(old, partner)) {
             return Err(Error::Evidence);

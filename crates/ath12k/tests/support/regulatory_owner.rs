@@ -66,6 +66,15 @@ pub const fn channel(number: u16) -> ScanChannel {
 }
 
 pub fn credits(transport: &mut Transport, endpoint: Endpoint, count: u32) -> Result<(), String> {
+    credits_on(transport, PIPE.boot, endpoint, count)
+}
+
+pub fn credits_on(
+    transport: &mut Transport,
+    boot: wireless_ath12k::transport::BootIdentity,
+    endpoint: Endpoint,
+    count: u32,
+) -> Result<(), String> {
     let mut header = check(Header::tx(endpoint, 8, 0, false))?;
     header.flags = 2;
     header.control[0] = 8;
@@ -80,7 +89,7 @@ pub fn credits(transport: &mut Transport, endpoint: Endpoint, count: u32) -> Res
         0,
         0,
     ]);
-    check(transport.receive(PIPE.boot, 2, &bytes, None))?;
+    check(transport.receive(boot, 2, &bytes, None))?;
     Ok(())
 }
 
