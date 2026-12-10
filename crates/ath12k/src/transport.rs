@@ -12,8 +12,9 @@ use crate::{
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, key_program, mgmt_tx, peer,
     qmi_wlan::{Configuration, Route, RouteError},
-    regulatory, regulatory_policy, scan, spatial_reuse_control as sr_control, vdev, wmi, wmi_dfs,
-    wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory, wmi_startup, wmi_vdev,
+    regulatory, regulatory_policy, scan, spatial_reuse_control as sr_control, vdev, wmi,
+    wmi_calibration, wmi_dfs, wmi_init, wmi_key, wmi_mgmt, wmi_peer, wmi_regulatory, wmi_startup,
+    wmi_vdev,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_mac80211::rx_security::Keys;
@@ -78,6 +79,8 @@ pub enum Error {
     Key(key_program::Error),
     /// A firmware radar report could not be routed unambiguously.
     Radar(wmi_dfs::Error),
+    /// Calibration-version response or correlation failed.
+    CalibrationVersion(wmi_calibration::Error),
     /// Management RX event validation failed.
     ManagementRx(wmi_mgmt::Error),
     /// Management TX command or completion validation failed.
@@ -283,6 +286,7 @@ enum Operation {
     },
     LmacSetup(dp_lmac::Step),
     DfsOffload,
+    CalibrationVersion,
     MonitorFilter(dp_lmac::MonitorMode),
     Country {
         host: regulatory::HostRevision,
@@ -338,6 +342,8 @@ pub type HttVersionFrame = CommandFrame<16>;
 pub type LmacFrame = CommandFrame<{ dp_lmac::MAX_COMMAND_BYTES + 8 }>;
 /// Original PDEV DFS offload enable command.
 pub type DfsOffloadFrame = CommandFrame<20>;
+/// Encoded optional `SoC` calibration-version query.
+pub type CalibrationVersionFrame = CommandFrame<20>;
 /// Country selection and its exact response reservation.
 pub type CountryFrame = CommandFrame<28>;
 
@@ -540,6 +546,11 @@ pub enum Inbound<'a> {
         /// Complete validated payload containing the rule arrays.
         payload: &'a [u8],
         /// Transmit pipe to poll for completion progress.
+        poll_tx_pipe: u8,
+    },
+    /// Calibration-version report retained by the original transport.
+    CalibrationVersion {
+        /// Transmit pipe to poll after consumption.
         poll_tx_pipe: u8,
     },
     /// Unsequenced radar observation from the original acknowledged radio.
@@ -778,6 +789,8 @@ pub struct Transport {
     radio_ready: Option<RadioReady>,
     htt_version: Option<HttVersion>,
     dfs_offload: Option<ControlTicket>,
+    calibration_query: Option<ControlTicket>,
+    calibration_report: Option<wmi_calibration::Observation>,
     lmac: Option<dp_lmac::Program>,
     monitor_pending: Option<Command>,
     scan_pending: Option<Command>,
@@ -829,6 +842,8 @@ impl TransportSlot {
             radio_ready: None,
             htt_version: None,
             dfs_offload: None,
+            calibration_query: None,
+            calibration_report: None,
             lmac: None,
             monitor_pending: None,
             scan_pending: None,
@@ -1234,6 +1249,62 @@ impl Transport {
             &wmi_dfs::enable(ready.radio()),
         )
         .map(Some)
+    }
+
+    /// Prepare at most one optional calibration-version query in this boot.
+    /// The response has no transaction ID or PDEV, so never reissue after
+    /// publication. A cancelled, unpublished reservation may be retried.
+    /// An unavailable service or insufficient credits leaves the query unsent.
+    ///
+    /// # Errors
+    /// Requires an acknowledged radio and a free control lane.
+    pub fn prepare_calibration_version(
+        &mut self,
+    ) -> Result<Option<CalibrationVersionFrame>, Error> {
+        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+        if self.calibration_query.is_some() || !self.calibration_supported() {
+            return Ok(None);
+        }
+        match self.prepare_command(
+            Operation::CalibrationVersion,
+            ready.plan().endpoint(),
+            &wmi_calibration::query(),
+        ) {
+            Err(Error::NoCredits { .. }) => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
+    fn calibration_supported(&self) -> bool {
+        self.discovery
+            .as_ref()
+            .is_some_and(|discovery| discovery.supports_service(wmi::CHECK_CAL_VERSION))
+    }
+
+    /// Observe the optional query without blocking unrelated WMI operations.
+    /// No result is exposed before the original boot is acknowledged or
+    /// after the control lane has faulted.
+    #[must_use = "retain the original boot's report and availability"]
+    pub fn calibration_version(&self) -> Option<wmi_calibration::Snapshot> {
+        if self.radio_ready.is_none() || self.lane == Lane::Faulted {
+            return None;
+        }
+        let state = self.calibration_report.map_or_else(
+            || {
+                self.calibration_query.map_or_else(
+                    || {
+                        if self.calibration_supported() {
+                            wmi_calibration::State::NotSent
+                        } else {
+                            wmi_calibration::State::NotAdvertised
+                        }
+                    },
+                    wmi_calibration::State::Awaiting,
+                )
+            },
+            wmi_calibration::State::Reported,
+        );
+        Some(wmi_calibration::Snapshot::new(self.boot, state))
     }
 
     /// The original firmware offload command was published in this boot.
@@ -2467,6 +2538,7 @@ impl Transport {
             | Operation::HttVersion { .. }
             | Operation::LmacSetup(_)
             | Operation::DfsOffload
+            | Operation::CalibrationVersion
             | Operation::MonitorFilter(_)
             | Operation::Country { .. }
             | Operation::ScanBatch { .. }
@@ -2616,7 +2688,8 @@ impl Transport {
                     || sr_control::owns_command(payload)
                     || matches!(
                         id,
-                        wmi::MessageId::SCAN
+                        wmi::MessageId::CAL_VERSION_QUERY
+                            | wmi::MessageId::SCAN
                             | wmi::MessageId::STOP_SCAN
                             | wmi::MessageId::INSTALL_KEY
                             | wmi::MessageId::MGMT_TX
@@ -2762,6 +2835,10 @@ impl Transport {
                 Lane::Running
             }
             Operation::Setup => Lane::Running,
+            Operation::CalibrationVersion => {
+                self.calibration_query = Some(command.ticket);
+                Lane::Running
+            }
             Operation::DfsOffload => {
                 self.dfs_offload = Some(command.ticket);
                 Lane::Running
@@ -2944,6 +3021,7 @@ impl Transport {
                     | Operation::HttVersion { .. }
                     | Operation::LmacSetup(_)
                     | Operation::DfsOffload
+                    | Operation::CalibrationVersion
                     | Operation::Country { .. }
                     | Operation::ScanBatch { .. } => self.lane = Lane::Running,
                     Operation::Connect { .. } | Operation::Setup => self.lane = Lane::Connecting,
@@ -3138,6 +3216,9 @@ impl Transport {
                     }
                     wmi::MessageId::REG_CHAN_LIST_EXT => {
                         return self.accept_regulatory(binding, frame);
+                    }
+                    wmi::MessageId::CAL_VERSION_REPORT => {
+                        return self.accept_calibration_version(endpoint, binding, frame);
                     }
                     wmi::MessageId::RADAR_DETECTED => {
                         return self.accept_radar(endpoint, binding, frame);
@@ -3393,6 +3474,32 @@ impl Transport {
             .map_err(|_| peer::Error::Wire(wmi_peer::Error::InvalidEvent))?;
         let event = wmi_peer::Event::parse(message).map_err(peer::Error::from)?;
         self.accept_peer(peers, peer::WireEvent::Wmi(event), Some(binding.tx_pipe))
+    }
+
+    fn accept_calibration_version<'a>(
+        &mut self,
+        endpoint: Endpoint,
+        binding: Binding,
+        frame: htc::Frame<'a>,
+    ) -> Result<Inbound<'a>, Error> {
+        self.apply_credits(frame.trailer)?;
+        let ready = self.radio_ready.ok_or(Error::RadioNotReady)?;
+        if endpoint != ready.plan().endpoint() {
+            return Err(Error::InvalidService);
+        }
+        let ticket = self
+            .calibration_query
+            .filter(|_| self.calibration_report.is_none())
+            .ok_or(Error::CalibrationVersion(
+                wmi_calibration::Error::Unexpected,
+            ))?;
+        let report =
+            wmi_calibration::Report::parse(frame.payload).map_err(Error::CalibrationVersion)?;
+        self.calibration_report =
+            Some(wmi_calibration::Observation::new(self.boot, ticket, report));
+        Ok(Inbound::CalibrationVersion {
+            poll_tx_pipe: binding.tx_pipe,
+        })
     }
 
     fn accept_radar<'a>(
