@@ -2981,21 +2981,47 @@ impl Transport {
         })
     }
 
-    fn broadcast_ttlm_route(&self, target: VifTarget) -> Result<(Endpoint, u64), Error> {
+    fn broadcast_ttlm_route(
+        &self,
+        target: VifTarget,
+    ) -> Result<(Endpoint, broadcast_ttlm::RouteIdentity), Error> {
         let ready = self.runtime_radio()?;
         if ready.radio() != target.radio {
             return Err(Error::WrongRadioPlan);
         }
         let vdev = u8::try_from(target.vdev)
             .map_err(|_| Error::BroadcastTtlm(broadcast_ttlm::Error::Identity))?;
-        let (original, revision) = self.vdevs.broadcast_ttlm_target(ready.radio(), vdev)?;
+        let (original, revision, mld, bssid) =
+            self.vdevs.broadcast_ttlm_target(ready.radio(), vdev)?;
         if original != target || self.vdevs.state(target)?.busy {
             return Err(Error::BroadcastTtlm(broadcast_ttlm::Error::Identity));
         }
         if !self.regulatory_programmed() {
             return Err(regulatory::Error::NotProgrammed.into());
         }
-        Ok((ready.plan().endpoint(), revision))
+        let hardware = u8::try_from(ready.plan().radio().hw_link())
+            .map_err(|_| Error::BroadcastTtlm(broadcast_ttlm::Error::Identity))?;
+        Ok((
+            ready.plan().endpoint(),
+            broadcast_ttlm::RouteIdentity {
+                vif: original,
+                revision,
+                mld,
+                bssid,
+                hardware,
+            },
+        ))
+    }
+
+    /// Resolve the original live MLD AP from committed WMI and radio state.
+    ///
+    /// # Errors
+    /// Invalid or stale AP identity, unacknowledged radio or revoked RF.
+    pub fn broadcast_ttlm_identity(
+        &self,
+        target: VifTarget,
+    ) -> Result<broadcast_ttlm::RouteIdentity, Error> {
+        self.broadcast_ttlm_route(target).map(|(_, route)| route)
     }
 
     /// Arm one original AP route at the actual transport ingress sequence.
@@ -3011,8 +3037,8 @@ impl Transport {
         ticket: broadcast_ttlm::Ticket,
         target: VifTarget,
     ) -> Result<(), Error> {
-        let (_, revision) = self.broadcast_ttlm_route(target)?;
-        slot.arm_route(ticket, target, self.next_ticket()?, revision)
+        let identity = self.broadcast_ttlm_identity(target)?;
+        slot.arm_route(ticket, identity, self.next_ticket()?)
             .map_err(Error::BroadcastTtlm)
     }
 
@@ -4384,7 +4410,7 @@ impl Transport {
         let message = wmi::Message::parse(frame.payload)
             .map_err(|_| Error::BroadcastTtlm(broadcast_ttlm::Error::Wire))?;
         let report = broadcast_ttlm::Report::parse(message).map_err(Error::BroadcastTtlm)?;
-        let (target, revision) = self
+        let (target, revision, _, _) = self
             .vdevs
             .broadcast_ttlm_target(ready.radio(), report.vdev)?;
         let stamp = self.next_ticket()?;

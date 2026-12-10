@@ -55,6 +55,43 @@ impl From<tid_link::Error> for Error {
     }
 }
 
+/// Exact committed AP identity on the acknowledged radio. Only the WMI
+/// transport can establish this identity, including the hardware selector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RouteIdentity {
+    pub(crate) vif: VifTarget,
+    pub(crate) revision: u64,
+    pub(crate) mld: [u8; 6],
+    pub(crate) bssid: [u8; 6],
+    pub(crate) hardware: u8,
+}
+
+impl RouteIdentity {
+    /// Original acknowledged VIF incarnation.
+    #[must_use]
+    pub const fn target(self) -> VifTarget {
+        self.vif
+    }
+
+    /// Committed local MLD address.
+    #[must_use]
+    pub const fn mld(self) -> [u8; 6] {
+        self.mld
+    }
+
+    /// Committed original BSSID, not a radio MAC.
+    #[must_use]
+    pub const fn bssid(self) -> [u8; 6] {
+        self.bssid
+    }
+
+    /// Hardware selector from the acknowledged radio resource plan.
+    #[must_use]
+    pub const fn hardware(self) -> u8 {
+        self.hardware
+    }
+}
+
 /// One original resolved route in the fixed AP topology.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding {
@@ -700,6 +737,7 @@ impl Observation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct EventRoute {
     vif: VifTarget,
+    hardware: u8,
     switch_token: Option<u32>,
     // Original transport sequence floor and acknowledged VDEV revision.
     // The host stamp never substitutes for the external producer fence.
@@ -710,6 +748,7 @@ struct EventRoute {
 struct IngressArm {
     stamp: ControlTicket,
     vdev_revision: u64,
+    bssid: [u8; 6],
     last: u64,
 }
 
@@ -912,6 +951,7 @@ pub struct Slot {
     sequence: u64,
     command: CommandBytes,
     transport_reserved: Option<ControlTicket>,
+    mld: Option<[u8; 6]>,
 }
 
 impl Slot {
@@ -960,6 +1000,7 @@ impl Slot {
         for (destination, source) in self.routes.iter_mut().zip(request.bindings) {
             *destination = Some(EventRoute {
                 vif: source.vif,
+                hardware: source.hardware,
                 switch_token: source.switch_token,
                 ingress: None,
             });
@@ -995,9 +1036,8 @@ impl Slot {
     pub(crate) fn arm_route(
         &mut self,
         ticket: Ticket,
-        target: VifTarget,
+        identity: RouteIdentity,
         stamp: ControlTicket,
-        vdev_revision: u64,
     ) -> Result<(), Error> {
         self.require(ticket)?;
         if self.transport_reserved.is_some()
@@ -1008,20 +1048,32 @@ impl Slot {
         {
             return Err(Error::Busy);
         }
+        if stamp.boot() != identity.vif.radio.boot
+            || self.mld.is_some_and(|mld| mld != identity.mld)
+            || self
+                .routes
+                .iter()
+                .flatten()
+                .any(|route| route.ingress.is_some_and(|arm| arm.bssid == identity.bssid))
+        {
+            return Err(Error::Identity);
+        }
         let route = self
             .routes
             .iter_mut()
             .flatten()
-            .find(|route| route.vif == target)
+            .find(|route| route.vif == identity.vif)
             .ok_or(Error::Identity)?;
-        if stamp.boot() != target.radio.boot || route.ingress.is_some() {
+        if route.hardware != identity.hardware || route.ingress.is_some() {
             return Err(Error::Identity);
         }
         route.ingress = Some(IngressArm {
             stamp,
-            vdev_revision,
+            vdev_revision: identity.revision,
+            bssid: identity.bssid,
             last: stamp.sequence(),
         });
+        self.mld = Some(identity.mld);
         Ok(())
     }
 
@@ -1029,7 +1081,7 @@ impl Slot {
         &self,
         ticket: Ticket,
         payload: &[u8],
-        source_revision: u64,
+        source: RouteIdentity,
     ) -> Result<(), Error> {
         self.require(ticket)?;
         if self.transport_reserved.is_some() {
@@ -1041,7 +1093,12 @@ impl Slot {
         }
         if self.routes.iter().flatten().any(|route| {
             route.ingress.is_none_or(|arm| {
-                route.vif == ticket.target && arm.vdev_revision != source_revision
+                route.vif == ticket.target
+                    && (arm.vdev_revision != source.revision
+                        || arm.bssid != source.bssid
+                        || route.hardware != source.hardware
+                        || self.mld != Some(source.mld)
+                        || source.vif != ticket.target)
             })
         }) {
             return Err(Error::Identity);
@@ -1427,6 +1484,7 @@ impl Slot {
             return Err(Error::Busy);
         }
         self.routes.fill(None);
+        self.mld = None;
         self.invalidate();
         self.active = None;
         Ok(())
