@@ -21,7 +21,7 @@
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,934 @@
+@@ -2199,6 +2206,959 @@
  	}
  }
  
@@ -771,6 +771,26 @@
 +	return true;
 +}
 +
++/* Candidate UMAC common idle generator and REO cache controls, read
++ * only via the already mapped UMAC HIF window. Do not write requests,
++ * force-idle, override acknowledgements or dereference route addresses.
++ */
++static noinline void ath12k_wave7_group_idle_observe(struct ath12k_base *ab,
++						    unsigned int phase)
++{
++	static const u32 status[] = {
++		0xa40014, 0xa400cc, 0xa400d0, 0xa400d4,
++		0xa400d8, 0xa400e0, 0xa400f4, 0xa40100,
++		0xa3804c, 0xa38064, 0xa38d74, 0xa38d78,
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(status); i++)
++		pr_info("wave7-group: idle-observe member=%s phase=%u register=%08x value=%08x\n",
++			dev_name(ab->dev), phase, status[i],
++			ath12k_hif_read32(ab, status[i]));
++}
++
 +/* Observe only previously qualified register paths. This stage is before
 + * pdev SRNG, REO destination, CE and common DP cleanup on either member.
 + * A readback is not an interconnect drain or allocation-release witness.
@@ -921,10 +941,15 @@
 +	}
 +	if (acknowledged && wave7_group_probe == 7) {
 +		mlo_attempted = true;
++		for (i = 0; i < 2; i++)
++			ath12k_wave7_group_idle_observe(ag->ab[i], 0);
 +		acknowledged = ath12k_wave7_group_mlo_halt(ag);
 +		pr_info("wave7-group: mlo-barrier ack=%d ns=%llu\n",
 +			acknowledged, ktime_get_boottime_ns());
 +	}
++	if (mlo_attempted)
++		for (i = 0; i < 2; i++)
++			ath12k_wave7_group_idle_observe(ag->ab[i], 1);
 +	/* Capture diagnostic state even when the new MLO stage times out. */
 +	if (acknowledged || mlo_attempted)
 +		for (i = 0; i < 2; i++)
@@ -956,7 +981,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +3150,12 @@
+@@ -2215,6 +3175,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
