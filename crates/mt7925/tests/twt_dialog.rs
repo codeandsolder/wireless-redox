@@ -2267,7 +2267,7 @@ mod exchange {
                 );
                 match status {
                     Some(status) => {
-                        assert_eq!(result, Err(ExchangeFailure::Status(u32::from(status))))
+                        assert_eq!(result, Err(ExchangeFailure::Status(u32::from(status))));
                     }
                     None => assert_eq!(
                         result,
