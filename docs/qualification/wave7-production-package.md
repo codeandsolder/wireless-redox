@@ -956,3 +956,43 @@ config gate receipt and hashes. The .vermagic is not yet a full symbol
 closure receipt; final kernel link, production module, APK, and images
 are still separately gated. Release source pin remains unchanged until
 #355 and its prerequisites are published.
+
+### 2026-12-10: external SDK freestanding boundary and production composite
+
+The first real production-config intermediate link failed with
+BITS_PER_LONG/do_div preprocessing errors. The generated external SDK
+userspace gcc wrapper prepended SDK libc include and library paths even
+when Kbuild requested -nostdinc. OpenWrt commit
+`cb3b8c0a7203d2c94e7061fc585a2fb0a483ef74` selects the original SDK
+compiler/binutils in the common kernel rules, preserving managed sccache
+(or configured ccache), explicit overrides, native and integrated
+compiler cases. Independent main PR
+https://github.com/codeandsolder/openwrt-acer-wave-7/pull/56 carries the
+same fix. The optional Kconfig defaults PR #55 merged on main at
+`7dd8f797a14914721d8f555824538ca5c39ba534`.
+
+Discarded the initial potentially contaminated kernel outputs using
+OpenWrt target clean, regenerated the actual native production target,
+then linked exact committed #355 candidate
+`339a9bdf3197974bb60ad0b199d8fe22a09645db` using OpenWrt's actual
+KERNEL_MAKE from include/kernel.mk. All 14 original C helpers compiled
+with -Werror and -Wframe-larger-than=2048; dependency receipts exclude
+SDK userspace headers and resolve bitsperlong.h in the actual kernel.
+All five Rust objects pass the 2048-byte stack gate:
+module 562/1968, ieee80211 71/544, mac80211 446/1744,
+cfg80211 250/1456, ath12k 781/1952 (functions/maximum bytes).
+2110 functions total. Configuration and kernel Rust metadata hashes
+were unchanged across the composite build.
+
+AArch64 relocatable composite SHA-256
+`e42ecfcc33bdb7164d1b2427d3eae4601da86ce5de61475f54b47c2080da5e85`;
+297 undefined symbols, zero unresolved wireless_redox_* internal ABI
+imports. Actual production kernel certs/system_keyring.o provides both
+T verify_pkcs7_signature and the export record, SHA-256
+`63103936785fce53e3956e431fc265bd48fa95744323c6693d0d2217b6636ded`.
+This is actual OpenWrt production-config intermediate linkage, not a
+loadable production module or full-kernel Module.symvers closure.
+The candidate still lacks concrete module entry; final publication
+remains gated on #354/#355. No release source pin changed.
+
+Evidence: `/home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-native-composite-20261210-339a9bdf`.
