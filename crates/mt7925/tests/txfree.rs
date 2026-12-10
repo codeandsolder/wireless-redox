@@ -170,3 +170,90 @@ fn full_wire_id_version_and_statistics_domains() -> Result<(), Error> {
     );
     Ok(())
 }
+
+#[test]
+fn aggregate_sections_require_every_original_token_to_match_the_pair() -> Result<(), String> {
+    use core::num::NonZeroU64;
+    use wireless_mt7925::{
+        session::Epoch,
+        status::{Pool, Slot, Station},
+        txfree::PairGroup,
+    };
+    let station = Station {
+        epoch: Epoch {
+            device: NonZeroU64::MIN,
+            generation: NonZeroU64::MIN,
+        },
+        wlan: 3,
+        incarnation: NonZeroU64::MIN,
+    };
+    let replacement = Station {
+        incarnation: NonZeroU64::MIN.saturating_add(1),
+        ..station
+    };
+    let mut group = PairGroup::new(Some(3));
+    group.header(0, 0);
+    group.header(15, 2);
+    assert_eq!(group.station(), None);
+    group.token(Some(station));
+    group.token(Some(station));
+    group.token(Some(station));
+    assert_eq!(group.station(), Some(station));
+    let counts = group.counters();
+    assert_eq!(counts.groups, 1);
+    assert_eq!(counts.tokens, 3);
+    assert_eq!(counts.count_codes[0], 1);
+    assert_eq!(counts.count_codes[15], 1);
+    assert_eq!(counts.reference_retry_sum(), Some(14));
+    assert_eq!(counts.reference_failure_sum(), Some(1));
+
+    let mut original = Pool::new(station, [Slot::<()>::vacant()]).map_err(|e| format!("{e:?}"))?;
+    let mut new = Pool::new(replacement, [Slot::<()>::vacant()]).map_err(|e| format!("{e:?}"))?;
+    original
+        .record_txfree(&group)
+        .map_err(|e| format!("{e:?}"))?;
+    assert!(new.record_txfree(&group).is_err());
+    assert_eq!(new.txfree_counters().groups, 0);
+    original.close();
+    original.reopen_quiesced().map_err(|e| format!("{e:?}"))?;
+    assert_eq!(original.txfree_counters(), counts);
+
+    // One unknown or duplicate token, an unrelated WCID, or a mixture of
+    // old and new incarnations invalidates the entire section.
+    for uncertain in [
+        None,
+        Some(replacement),
+        Some(Station { wlan: 4, ..station }),
+    ] {
+        let mut group = PairGroup::new(Some(3));
+        group.header(7, 1);
+        group.token(Some(station));
+        group.token(uncertain);
+        group.token(Some(station));
+        assert_eq!(group.station(), None);
+        assert!(original.record_txfree(&group).is_err());
+        assert_eq!(group.counters().reference_retry_sum(), Some(6));
+        assert_eq!(group.counters().tokens, 3);
+    }
+    let mut no_pair = PairGroup::new(None);
+    no_pair.header(1, 0);
+    no_pair.token(Some(station));
+    assert_eq!(no_pair.station(), None);
+    assert_eq!(original.txfree_counters(), counts);
+    Ok(())
+}
+
+#[test]
+fn aggregate_counter_overflow_cannot_wrap_into_a_usable_total() {
+    use wireless_mt7925::txfree::Counters;
+    let mut counts = Counters::default();
+    counts.count_codes[15] = u64::MAX;
+    assert_eq!(counts.reference_retry_sum(), None);
+    let mut another = Counters::default();
+    another.count_codes[15] = 1;
+    counts.merge(&another);
+    assert!(counts.saturated);
+    assert_eq!(counts.count_codes[15], u64::MAX);
+    assert_eq!(counts.reference_retry_sum(), None);
+    assert_eq!(counts.reference_failure_sum(), None);
+}

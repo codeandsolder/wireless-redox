@@ -30,7 +30,7 @@ use wireless_mt7925::{
     status::{self, Observation, Pool, Station},
     token, tx,
     tx_admission::Authority,
-    txfree::{Record, Release},
+    txfree::{Counters, PairGroup, Record, Release},
 };
 
 /// CPU-owned original packet and independent terminal DMA evidence.
@@ -97,6 +97,7 @@ struct Table<T> {
     closed: bool,
     armed: bool,
     retained: Retained<T>,
+    unattributed_txfree: Counters,
 }
 
 impl<T> Table<T> {
@@ -111,6 +112,7 @@ impl<T> Table<T> {
             closed: false,
             armed: false,
             retained: Retained::new(),
+            unattributed_txfree: Counters::default(),
         })
     }
 
@@ -320,6 +322,18 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
         station: Station,
     ) -> core::result::Result<status::Pressure, status::Error> {
         Ok(self.table.lock().station(station)?.pressure())
+    }
+
+    /// Snapshot aggregate evidence for the original station incarnation.
+    /// The caller can distinguish device-wide unattributed sections from
+    /// the station's qualified sections; neither is a lifetime packet count.
+    pub(crate) fn txfree_counters(
+        &self,
+        station: Station,
+    ) -> core::result::Result<(Counters, Counters), status::Error> {
+        let mut table = self.table.lock();
+        let qualified = table.station(station)?.txfree_counters().clone();
+        Ok((qualified, table.unattributed_txfree.clone()))
     }
 
     /// Stop new admission. Resolve staged descriptors before station fence.
@@ -640,6 +654,24 @@ impl<T: Send + 'static, C: Delivery<T>> Completions<Mapped<T>> for Arc<StatusSer
                 firmware: completion.firmware,
             },
         );
+    }
+
+    fn pair_station(&self, owner: &Mapped<T>, wlan: u16) -> Option<Station> {
+        owner.authority()?.pair_station(wlan)
+    }
+
+    fn record_pair(&self, epoch: Epoch, group: &PairGroup) {
+        if epoch != self.epoch || group.counters().groups == 0 {
+            return;
+        }
+        let mut table = self.table.lock();
+        if let Some(station) = group.station()
+            && let Ok(pool) = table.station(station)
+            && pool.record_txfree(group).is_ok()
+        {
+            return;
+        }
+        table.unattributed_txfree.merge(group.counters());
     }
 
     fn record(&self, epoch: Epoch, record: Record) {

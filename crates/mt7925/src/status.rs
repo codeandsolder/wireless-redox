@@ -10,7 +10,11 @@
 
 use core::{mem::replace, num::NonZeroU64};
 
-use crate::{mac_txs::Status, session::Epoch};
+use crate::{
+    mac_txs::Status,
+    session::Epoch,
+    txfree::{Counters, PairGroup},
+};
 
 /// `MT792x` firmware station inventory, including the reserved global entry.
 pub const STATION_COUNT: usize = 20;
@@ -365,6 +369,7 @@ pub struct Pool<S> {
     closing: bool,
     sample: Option<u8>,
     sample_after_ms: u64,
+    txfree: Counters,
 }
 
 impl<S: Storage> Pool<S> {
@@ -397,6 +402,7 @@ impl<S: Storage> Pool<S> {
             closing: false,
             sample: None,
             sample_after_ms: 0,
+            txfree: Counters::default(),
         })
     }
 
@@ -404,6 +410,26 @@ impl<S: Storage> Pool<S> {
     #[must_use = "match the original station lifetime"]
     pub const fn station(&self) -> Station {
         self.station
+    }
+
+    /// Raw aggregate evidence attached to this exact station lifetime.
+    /// These counters cover only qualified TX-free sections, not all TX.
+    #[must_use]
+    pub const fn txfree_counters(&self) -> &Counters {
+        &self.txfree
+    }
+
+    /// Record one original pair section while its token owners are still
+    /// serialized. Reject unqualified or foreign station lifetimes.
+    ///
+    /// # Errors
+    /// Pair section does not identify this exact station.
+    pub fn record_txfree(&mut self, group: &PairGroup) -> Result<(), Error> {
+        if group.station() != Some(self.station) {
+            return Err(Error::WrongStation);
+        }
+        self.txfree.merge(group.counters());
+        Ok(())
     }
 
     /// Number of immediately allocatable PIDs, zero when closed.

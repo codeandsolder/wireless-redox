@@ -959,6 +959,16 @@ fn original_mlo_egress_resolves_unique_hardware_band_not_selected_wcid() -> Resu
             &DATA,
             &peers,
         ))?;
+        assert_eq!(
+            authority.pair_station(left.link.station.wlan),
+            Some(left.link.station)
+        );
+        assert_eq!(
+            authority.pair_station(right.link.station.wlan),
+            Some(right.link.station)
+        );
+        assert_eq!(authority.pair_station(first.wlan), None);
+        assert_eq!(authority.pair_station(u16::MAX), None);
         for (band, expected_link) in (0..4).zip(expected) {
             let receipt = txs_receipt(left.link.station, band, 0, 0)?;
             let report = receipt.telemetry().ok_or("report")?;
