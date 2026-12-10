@@ -150,3 +150,23 @@ of padding and the nested countdown TLV. The complete 31-test owner/wire
 suite passed again. Strict Clippy passed for ce_owner, dynamic_link,
 dynamic_link_integration, peer and vdev, followed by another successful
 targeted management test after extracting its event conversion.
+
+ARM64 Kbuild at 15fc6a33 compiled the ath12k and adapter-check objects
+against the prepared 6.18.64 kernel and actual OpenWrt ARM64 toolchain,
+with compiler-emitted stack sizes and managed sccache. The 24 matching
+dynamic-link, HTC ingress and WMI management functions had a maximum
+frame of 464 bytes. The aggregate gate failed at the three preexisting
+UL OFDMA frames (2272/3152/2112 bytes, #405); the checker exits on the
+first failing object, so this is not a full stack-gate pass.
+
+## Query response origin (2026-12-10)
+
+QuerySlot::complete now explicitly requires the source Radio obtained
+from the actual serialized WMI ingress, independently of the resolved
+query target. Reject another physical device, another PDEV of the same
+boot, or an earlier boot generation even if the response and target
+otherwise match. Rejected observations leave the published query
+outstanding. The dedicated behavioral regression rejects all three
+foreign origins, then accepts the matching original response and drains
+the original ticket. All eight integration tests and strict Clippy pass.
+The preceding target stack measurement applies to 15fc6a33.

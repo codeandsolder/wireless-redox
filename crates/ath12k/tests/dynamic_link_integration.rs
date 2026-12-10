@@ -415,7 +415,7 @@ fn exact_publication_and_drain_lifecycle() -> Test {
         assert_eq!(first.ticket.query(), q);
         let report = parse_report(&REPORT)?;
         assert!(matches!(
-            slot.complete(routes[0], a, report),
+            slot.complete(lanes[0].target().radio, routes[0], a, report),
             Err(Error::State)
         ));
         assert_eq!(slot.ingress_fenced(first.ticket), Err(Error::State));
@@ -441,7 +441,7 @@ fn exact_publication_and_drain_lifecycle() -> Test {
             let _uncommitted = check(slot.publication(second, &routes, a))?;
         }
         assert!(matches!(
-            slot.complete(routes[0], a, report),
+            slot.complete(lanes[0].target().radio, routes[0], a, report),
             Err(Error::State)
         ));
         // Reordering a valid inventory does not change identities.
@@ -452,16 +452,21 @@ fn exact_publication_and_drain_lifecycle() -> Test {
             Err(Error::State)
         ));
         assert!(matches!(
-            slot.complete(routes[1], a, report),
+            slot.complete(lanes[1].target().radio, routes[1], a, report),
             Err(Error::Identity)
         ));
         let mut wrong_mld = REPORT;
         wrong_mld[21] = 99;
         assert!(matches!(
-            slot.complete(routes[0], a, parse_report(&wrong_mld)?),
+            slot.complete(
+                lanes[0].target().radio,
+                routes[0],
+                a,
+                parse_report(&wrong_mld)?
+            ),
             Err(Error::Identity)
         ));
-        let completed = check(slot.complete(routes[0], a, report))?;
+        let completed = check(slot.complete(lanes[0].target().radio, routes[0], a, report))?;
         assert_eq!(completed.ticket(), second);
         assert_eq!(completed.report(), &report);
         assert_eq!(check(completed.observe(routes[0], a))?, report.link(0));
@@ -469,7 +474,7 @@ fn exact_publication_and_drain_lifecycle() -> Test {
         assert_eq!(a.live_mask(), 3);
         assert_eq!(slot.ingress_fenced(first.ticket), Err(Error::State));
         assert!(matches!(
-            slot.complete(routes[0], a, report),
+            slot.complete(lanes[0].target().radio, routes[0], a, report),
             Err(Error::State)
         ));
         assert_eq!(slot.begin(q, &routes, a, &mut out), Err(Error::Busy));
@@ -478,13 +483,51 @@ fn exact_publication_and_drain_lifecycle() -> Test {
         check(slot.abandon(third))?;
         assert_eq!(slot.cancel_unpublished(third), Err(Error::State));
         assert!(matches!(
-            slot.complete(routes[0], a, report),
+            slot.complete(lanes[0].target().radio, routes[0], a, report),
             Err(Error::State)
         ));
         assert_eq!(slot.ingress_fenced(second), Err(Error::State));
         check(slot.ingress_fenced(third))?;
         let fourth = check(slot.begin(q, &routes, a, &mut out))?.ticket;
         check(slot.cancel_unpublished(fourth))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn report_requires_original_ingress_radio() -> Test {
+    with_fixture(Kind::Station, |registry, a, lanes, ids| {
+        let snapshot = snapshots(lanes);
+        let routes = resolve_routes(registry, a, &snapshot, ids)?;
+        let q = query(routes[0]);
+        let source = lanes[0].target().radio;
+        let mut slot = QuerySlot::new(source);
+        let mut out = [0; 20];
+        let ticket = check(slot.begin(q, &routes, a, &mut out))?.ticket;
+        check(slot.publication(ticket, &routes, a))?.commit();
+        let report = parse_report(&REPORT)?;
+        // Perfectly matching wire report and resolved VDEV, but ingress
+        // belongs to another device, PDEV, or a stale boot generation.
+        let wrong_pdev = Radio {
+            firmware_pdev: 1,
+            ..source
+        };
+        let stale_boot = Radio {
+            boot: BootIdentity {
+                generation: nz(7),
+                ..source.boot
+            },
+            ..source
+        };
+        for foreign in [lanes[1].target().radio, wrong_pdev, stale_boot] {
+            assert!(matches!(
+                slot.complete(foreign, routes[0], a, report),
+                Err(Error::Identity)
+            ));
+        }
+        let completed = check(slot.complete(source, routes[0], a, report))?;
+        assert_eq!(completed.ticket(), ticket);
+        check(slot.ingress_fenced(ticket))?;
         Ok(())
     })
 }
@@ -538,7 +581,7 @@ fn peer_replacement_rejects_stale_query_and_observation_even_with_same_vdev_and_
         let snapshot = snapshots(lanes);
         let routes = resolve_routes(registry, a, &snapshot, ids)?;
         let report = parse_report(&REPORT)?;
-        let completed = check(slot.complete(routes[0], a, report))?;
+        let completed = check(slot.complete(lanes[0].target().radio, routes[0], a, report))?;
         assert_eq!(check(completed.observe(routes[0], a))?, report.link(0));
         assert_eq!(completed.observe(routes[1], a), Err(Error::Identity));
         check(slot.ingress_fenced(ticket))?;
@@ -584,7 +627,7 @@ fn closed_target_cannot_publish_but_retained_route_can_receive_original_report()
         let mut failure = REPORT;
         failure[8] = 2; // firmware reports VDEV not up
         let r = parse_report(&failure[..28])?;
-        let completed = check(slot.complete(routes[0], a, r))?;
+        let completed = check(slot.complete(lanes[0].target().radio, routes[0], a, r))?;
         assert_eq!(completed.report().status, 2);
         assert_eq!(check(completed.observe(routes[0], a))?, None);
         check(slot.ingress_fenced(ticket))?;
@@ -605,7 +648,8 @@ fn empty_report_is_observation_not_hardware_absence() -> Test {
         check(slot.publication(ticket, &routes, a))?.commit();
         let mut empty = REPORT[..32].to_vec();
         empty[28..32].fill(0);
-        let completed = check(slot.complete(routes[0], a, parse_report(&empty)?))?;
+        let completed =
+            check(slot.complete(lanes[0].target().radio, routes[0], a, parse_report(&empty)?))?;
         assert_eq!(completed.report().status, 0);
         for route in routes {
             assert_eq!(check(completed.observe(route, a))?, None);

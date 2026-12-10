@@ -779,13 +779,16 @@ impl QuerySlot {
         Ok(())
     }
 
-    /// Accept only a response correlated to the original *published* ingress
-    /// binding, VDEV and MLD. Both success and failure require drain before reuse.
+    /// Accept only a response from the actual original radio's serialized
+    /// WMI ingress, correlated to the *published* binding, VDEV and MLD.
+    /// The caller obtains the source from ingress, not from the query target.
+    /// Both success and failure require drain before reuse.
     ///
     /// # Errors
     /// No published request or stale/mismatched response.
     pub fn complete(
         &mut self,
+        source: Radio,
         ingress: AssociationLink<'_>,
         authority: &Authority,
         report: Report,
@@ -795,7 +798,8 @@ impl QuerySlot {
         };
         let query = ticket.query;
         query.binding.retained(authority)?;
-        if ingress.binding != query.binding
+        if source != self.radio
+            || ingress.binding != query.binding
             || self.routes[usize::from(query.binding.link.number)] != Some(Route::from(ingress))
             || report.vdev != query.binding.vif.vdev
             || report.mld != query.address()
