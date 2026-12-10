@@ -108,7 +108,6 @@ mod mu_edca_codegen {
         native::Failure::Feedback(error) => kernel::pr_err!("MU-EDCA feedback: {:?}\n", error),
         native::Failure::Ap(error) => kernel::pr_err!("MU-EDCA AP: {:?}\n", error),
     };
-
 }
 
 #[allow(dead_code, reason = "compile-only shared kernel crypto qualification")]
@@ -932,6 +931,15 @@ mod startup_codegen {
         Option<wireless_mac80211::link_reconfiguration::wire::probe::Timer>,
         wireless_ath12k::htc_ingress::Error,
     > = Controller::ap_probe_removal_timer;
+
+    #[used]
+    static AP_PROBE_ADVERTISEMENT: fn(
+        &mut [u8],
+        wireless_mac80211::mlme::topology::Address,
+        &[wireless_mac80211::link_reconfiguration::wire::probe::Timer],
+        wireless_mac80211::mlme::topology::Scratch<'_>,
+    ) -> wireless_mac80211::link_reconfiguration::Result<()> =
+        wireless_mac80211::link_reconfiguration::wire::probe::apply;
 
     #[used]
     static AP_COUNTDOWN_CONSUME: fn(
