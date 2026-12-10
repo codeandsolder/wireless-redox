@@ -7,6 +7,9 @@
 //! fault can close admission without acquiring these locks or calling into recovery
 //! synchronously. The platform joins all admitted callers before teardown.
 
+#[path = "ath12k_production/calibration_cache.rs"]
+pub(crate) mod calibration_cache;
+
 use core::{
     num::NonZeroU16,
     sync::atomic::{AtomicBool, Ordering},
@@ -34,9 +37,6 @@ use super::{
 
 #[path = "management.rs"]
 pub(crate) mod management;
-
-#[path = "ath12k_production/calibration_cache.rs"]
-pub(crate) mod calibration_cache;
 
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a
