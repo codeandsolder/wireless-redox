@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Entire-cache retirement on the original REO command/status namespace.
+//!
+//! No new queue command or ordinary completion can enter once the joined
+//! recovery owner takes the lane. Earlier status owners remain retained
+//! until complete physical quiescence, even if their terminal status has
+//! been observed. The final cache command never fabricates a queue ticket.
+
+use core::num::NonZeroU16;
+
+use super::{
+    CommandHeader, CommandRing, DescriptorError, Error, Kind, Outcome, PendingStorage, Status,
+};
+use crate::{
+    reo_wire,
+    srng::{Slot, SourceIo},
+    transport::BootIdentity,
+};
+
+/// A successful, correlated entire-cache command. Not a queue allocation,
+/// hardware idle, cache-block, or physical quiescence witness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CacheFlush {
+    boot: BootIdentity,
+    status: Status,
+}
+
+impl CacheFlush {
+    /// Original device boot.
+    #[must_use]
+    pub const fn boot(self) -> BootIdentity {
+        self.boot
+    }
+
+    /// Exact correlated hardware status.
+    #[must_use]
+    pub const fn status(self) -> Status {
+        self.status
+    }
+}
+
+/// Progress of the single joined retirement command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheProgress {
+    /// Waiting for original source consumption, a slot's old status, or
+    /// the published entire-cache status.
+    Waiting,
+    /// The original cache command completed successfully.
+    Complete(CacheFlush),
+}
+
+#[derive(Debug)]
+pub(super) enum State {
+    Live,
+    Closing { deadline: u64 },
+    Published { number: NonZeroU16, deadline: u64 },
+    Complete(CacheFlush),
+    Faulted(Error),
+}
+
+impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
+    /// Permanently close normal REO admission, after the original host
+    /// command and status producers have joined. Reentry preserves the
+    /// original absolute deadline and every outstanding status owner.
+    ///
+    /// # Errors
+    /// Invalid staged source state or a previously failed retirement.
+    pub fn begin_cache_retirement(&mut self, deadline: u64) -> Result<(), Error> {
+        match self.retirement {
+            State::Live => {
+                if self.source.staged() != 0 || self.source.geometry().stride_words() != 12 {
+                    return self.fault_cache_retirement(Error::WrongState);
+                }
+                self.retirement = State::Closing { deadline };
+                Ok(())
+            }
+            State::Faulted(error) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// Permanently fault the original joined retirement lane. The original
+    /// ring and any published owners remain retained until a physical fence.
+    ///
+    /// # Errors
+    /// Returns the supplied error, or the original terminal fault.
+    pub fn fault_cache_retirement(&mut self, error: Error) -> Result<(), Error> {
+        if let State::Faulted(original) = self.retirement {
+            return Err(original);
+        }
+        self.retirement = State::Faulted(error);
+        Err(error)
+    }
+
+    fn check_cache_deadline(&mut self, now: u64) -> Result<(), Error> {
+        let deadline = match self.retirement {
+            State::Live => return Err(Error::WrongState),
+            State::Faulted(error) => return Err(error),
+            State::Closing { deadline } | State::Published { deadline, .. } => deadline,
+            State::Complete(_) => return Ok(()),
+        };
+        if now >= deadline {
+            return self.fault_cache_retirement(Error::RetirementTimeout);
+        }
+        Ok(())
+    }
+
+    /// Inspect the retained receipt or deadline without publishing.
+    ///
+    /// # Errors
+    /// The original retirement lane is not active or has faulted.
+    pub fn cache_retirement_progress(&mut self, now: u64) -> Result<CacheProgress, Error> {
+        self.check_cache_deadline(now)?;
+        Ok(match self.retirement {
+            State::Complete(receipt) => CacheProgress::Complete(receipt),
+            _ => CacheProgress::Waiting,
+        })
+    }
+
+    /// Advance the original command exactly once. Wait for old descriptor
+    /// consumption and, if the next slot has an original outstanding
+    /// owner, its correlated terminal status. That owner is retained,
+    /// including when this last command reuses the physical slot number.
+    ///
+    /// # Errors
+    /// Original deadline, corrupt ring, or failed private descriptor write.
+    /// No error permits a second publication.
+    pub fn advance_cache_retirement<E>(
+        &mut self,
+        now: u64,
+        write: impl FnOnce(&mut B, Slot, &[u8; reo_wire::COMMAND_BYTES]) -> Result<(), E>,
+    ) -> Result<CacheProgress, DescriptorError<E>> {
+        self.check_cache_deadline(now)
+            .map_err(|error| DescriptorError::Wire(error.into()))?;
+        let deadline = match self.retirement {
+            State::Complete(receipt) => return Ok(CacheProgress::Complete(receipt)),
+            State::Published { .. } => return Ok(CacheProgress::Waiting),
+            State::Closing { deadline } => deadline,
+            _ => return Err(DescriptorError::Wire(Error::WrongState.into())),
+        };
+        self.refresh()
+            .map_err(|error| DescriptorError::Wire(error.into()))?;
+        if self.source.outstanding() != 0 {
+            return Ok(CacheProgress::Waiting);
+        }
+        let slot = self
+            .source
+            .next_slot()
+            .ok_or(DescriptorError::Wire(Error::RingFull.into()))?;
+        let index = usize::try_from(slot.index())
+            .map_err(|_| DescriptorError::Wire(Error::InvalidTable.into()))?;
+        let pending = self
+            .pending
+            .as_ref()
+            .get(index)
+            .ok_or(DescriptorError::Wire(Error::InvalidTable.into()))?;
+        if pending
+            .as_ref()
+            .is_some_and(|entry| !entry.retirement_observed)
+        {
+            return Ok(CacheProgress::Waiting);
+        }
+        let number = u16::try_from(slot.index() + 1)
+            .ok()
+            .and_then(NonZeroU16::new)
+            .ok_or(DescriptorError::Wire(Error::InvalidTable.into()))?;
+        let encoded = reo_wire::Command::FlushEntireCache
+            .encode(CommandHeader {
+                number,
+                status_required: true,
+            })
+            .map_err(DescriptorError::Wire)?;
+        if !self
+            .source
+            .stage(|io, slot| write(io, slot, &encoded).map_err(DescriptorError::Write))?
+        {
+            return Err(DescriptorError::Wire(Error::RingFull.into()));
+        }
+        // Record the exact status owner before making the descriptor visible.
+        self.retirement = State::Published { number, deadline };
+        self.source.publish();
+        Ok(CacheProgress::Waiting)
+    }
+
+    /// Consume one actual status from the original joined destination ring.
+    /// Old queue statuses are correlated but do not transfer their original
+    /// owners. The cache flush has a distinct terminal receipt.
+    ///
+    /// # Errors
+    /// Foreign boot, timeout, malformed correlation or failed cache flush.
+    /// A duplicate or wrong-tag status permanently faults the lane.
+    pub fn cache_retirement_status(
+        &mut self,
+        boot: BootIdentity,
+        status: Status,
+        now: u64,
+    ) -> Result<(), Error> {
+        if boot != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        self.check_cache_deadline(now)?;
+        if let State::Published { number, .. } = self.retirement
+            && status.number() == number
+        {
+            if status.kind() != Kind::FlushCache {
+                return self.fault_cache_retirement(Error::UnmatchedStatus);
+            }
+            if status.outcome() != Outcome::Success {
+                return self.fault_cache_retirement(Error::CacheFlushFailed);
+            }
+            self.retirement = State::Complete(CacheFlush { boot, status });
+            return Ok(());
+        }
+        let Some(entry) = self
+            .pending
+            .as_mut()
+            .get_mut(usize::from(status.number().get() - 1))
+            .and_then(Option::as_mut)
+        else {
+            return self.fault_cache_retirement(Error::UnmatchedStatus);
+        };
+        if entry.kind != status.kind() || entry.retirement_observed {
+            return self.fault_cache_retirement(Error::UnmatchedStatus);
+        }
+        if !entry.owner.published() {
+            return self.fault_cache_retirement(Error::UnpublishedStatus);
+        }
+        entry.retirement_observed = true;
+        Ok(())
+    }
+}

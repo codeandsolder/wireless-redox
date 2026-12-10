@@ -48,6 +48,7 @@ struct Backend(Rc<RefCell<Fake>>);
 struct Fake {
     remote: u32,
     writes: Vec<(u32, [u8; 4])>,
+    retirement_writes: Vec<(u32, [u8; 48])>,
     published: Vec<u32>,
     acquires: u32,
 }
@@ -65,6 +66,14 @@ impl SourceIo for Backend {
     }
 }
 impl Backend {
+    fn cache_write(&mut self, slot: Slot, bytes: &[u8; 48]) -> Result<(), Error> {
+        self.0
+            .borrow_mut()
+            .retirement_writes
+            .push((slot.index(), *bytes));
+        Ok(())
+    }
+
     fn encode(&mut self, slot: Slot, header: CommandHeader) -> Result<(), Error> {
         if u32::from(header.number.get()) != slot.index() + 1 {
             return Err(Error::InvalidCommandNumber);
@@ -488,5 +497,170 @@ fn command_status_owners_require_real_fence_for_abort() -> Result<(), Error> {
         ),
         (11, Kind::FlushCache, false, 200)
     );
+    Ok(())
+}
+
+#[test]
+fn cache_retirement_reuses_only_correlated_slot_and_keeps_all_old_owners() -> Result<(), Error> {
+    use wireless_ath12k::reo::CacheProgress;
+    let identity = boot(1, 1)?;
+    let backend = Backend::default();
+    let source = Source::new(Geometry::new(3, 48)?, backend.clone());
+    let mut pending: [Option<Pending<u32>>; 3] = core::array::from_fn(|_| None);
+    let mut ring = CommandRing::new(identity, &mut Some((source, pending.as_mut_slice())))?;
+    for (owner, kind) in [(10, Kind::UpdateQueue), (20, Kind::FlushCache)] {
+        ring.stage(kind, Some(owner), 100, Backend::encode)
+            .map_err(|_| Error::WrongState)?;
+    }
+    assert_eq!(ring.publish(), 2);
+    backend.0.borrow_mut().remote = 24;
+    ring.refresh()?;
+    ring.stage(Kind::FlushCache, Some(30), 110, Backend::encode)
+        .map_err(|_| Error::WrongState)?;
+    assert_eq!(ring.publish(), 1);
+    // The next command wraps to slot zero, whose original owner is
+    // still waiting for a terminal status.
+    ring.begin_cache_retirement(1_000)?;
+    let advance = |ring: &mut CommandRing<_, _, _>, now| {
+        ring.advance_cache_retirement(now, Backend::cache_write)
+            .map_err(|_| Error::WrongState)
+    };
+    assert_eq!(advance(&mut ring, 200)?, CacheProgress::Waiting);
+    backend.0.borrow_mut().remote = 0;
+    assert_eq!(advance(&mut ring, 201)?, CacheProgress::Waiting);
+    assert!(backend.0.borrow().retirement_writes.is_empty());
+    assert!(matches!(
+        ring.complete(identity, status(1, Kind::UpdateQueue, 0, 0)?),
+        Err(Error::WrongState)
+    ));
+    let denied = ring
+        .stage(Kind::UpdateQueue, Some(40), 202, Backend::encode)
+        .err()
+        .ok_or(Error::WrongState)?;
+    assert_eq!(denied.owner, Some(40));
+    assert!(matches!(
+        denied.reason,
+        StageFailure::State(Error::WrongState)
+    ));
+    assert_eq!(ring.publish(), 0);
+
+    // Foreign status cannot release slot one. Its original terminal
+    // result makes the physical slot usable but keeps the old owner.
+    assert_eq!(
+        ring.cache_retirement_status(boot(1, 2)?, status(1, Kind::UpdateQueue, 0, 0)?, 203),
+        Err(Error::WrongBoot)
+    );
+    assert_eq!(advance(&mut ring, 204)?, CacheProgress::Waiting);
+    ring.cache_retirement_status(identity, status(1, Kind::UpdateQueue, 0, 0)?, 205)?;
+    assert!(ring.published_owner(&10));
+    assert_eq!(advance(&mut ring, 206)?, CacheProgress::Waiting);
+    {
+        let wire = backend.0.borrow();
+        assert_eq!(wire.retirement_writes.len(), 1);
+        assert_eq!(wire.retirement_writes[0].0, 0);
+        let entry = wire.retirement_writes[0].1;
+        assert_eq!(&entry[8..12], &[1, 0, 1, 0]);
+        assert_eq!(&entry[12..20], &[0, 0, 0, 0, 0, 0x40, 0, 0]);
+        assert_eq!(wire.published, [24, 0, 12]);
+    }
+    // A previous queue's successful cache status cannot complete the
+    // entire-cache operation. All old owners remain until the fence.
+    ring.cache_retirement_status(identity, status(2, Kind::FlushCache, 0, 0)?, 207)?;
+    assert_eq!(advance(&mut ring, 208)?, CacheProgress::Waiting);
+    ring.cache_retirement_status(identity, status(1, Kind::FlushCache, 0, 0)?, 209)?;
+    let CacheProgress::Complete(receipt) = advance(&mut ring, 2_000)? else {
+        return Err(Error::WrongState);
+    };
+    assert_eq!(receipt.boot(), identity);
+    assert_eq!(receipt.status().number().get(), 1);
+    assert_eq!(receipt.status().outcome(), Outcome::Success);
+    assert_eq!(backend.0.borrow().retirement_writes.len(), 1);
+    assert!(ring.published_owner(&10) && ring.published_owner(&20) && ring.published_owner(&30));
+
+    let mut aborted = Vec::new();
+    let proof = quiescence::fenced(identity).map_err(|_| Error::WrongState)?;
+    ring.drain_quiesced(proof.quiesced().ok_or(Error::WrongState)?, |owner| {
+        aborted.push(owner.owner)
+    })
+    .map_err(|_| Error::WrongState)?;
+    assert_eq!(aborted, [10, 20, 30]);
+    Ok(())
+}
+
+#[test]
+fn cache_retirement_timeout_and_failed_status_are_terminal_without_republication()
+-> Result<(), Error> {
+    use wireless_ath12k::{
+        reo::{CacheProgress, DescriptorError},
+        reo_wire,
+    };
+    let identity = boot(1, 1)?;
+    for (result, expected) in [
+        (None, Error::RetirementTimeout),
+        (Some(1), Error::CacheFlushFailed),
+    ] {
+        let backend = Backend::default();
+        let source = Source::new(Geometry::new(3, 48)?, backend.clone());
+        let mut pending: [Option<Pending<u32>>; 3] = core::array::from_fn(|_| None);
+        let mut ring = CommandRing::new(identity, &mut Some((source, pending.as_mut_slice())))?;
+        ring.begin_cache_retirement(500)?;
+        let advance = ring
+            .advance_cache_retirement(100, Backend::cache_write)
+            .map_err(|_| Error::WrongState)?;
+        assert_eq!(advance, CacheProgress::Waiting);
+        // Reentry must not extend the original deadline.
+        ring.begin_cache_retirement(50_000)?;
+        let terminal = match result {
+            Some(flush) => {
+                ring.cache_retirement_status(identity, status(1, Kind::FlushCache, 0, flush)?, 200)
+            }
+            None => ring.cache_retirement_status(identity, status(1, Kind::FlushCache, 0, 0)?, 500),
+        };
+        assert_eq!(terminal, Err(expected));
+        assert_eq!(ring.begin_cache_retirement(100_000), Err(expected));
+        assert!(
+            matches!(ring.advance_cache_retirement(501, Backend::cache_write),
+            Err(DescriptorError::Wire(reo_wire::Error::Status(error))) if error == expected)
+        );
+        assert_eq!(
+            ring.cache_retirement_status(identity, status(1, Kind::FlushCache, 0, 0)?, 501),
+            Err(expected)
+        );
+        assert_eq!(backend.0.borrow().retirement_writes.len(), 1);
+        assert_eq!(backend.0.borrow().published, [12]);
+    }
+    Ok(())
+}
+
+#[test]
+fn cache_retirement_never_publishes_private_queue_descriptors_or_wrong_status() -> Result<(), Error>
+{
+    let identity = boot(1, 1)?;
+    let backend = Backend::default();
+    let source = Source::new(Geometry::new(3, 48)?, backend.clone());
+    let mut pending: [Option<Pending<u32>>; 3] = core::array::from_fn(|_| None);
+    let mut ring = CommandRing::new(identity, &mut Some((source, pending.as_mut_slice())))?;
+    ring.stage(Kind::UpdateQueue, Some(10), 100, Backend::encode)
+        .map_err(|_| Error::WrongState)?;
+    assert_eq!(ring.begin_cache_retirement(500), Err(Error::WrongState));
+    assert_eq!(ring.publish(), 0);
+    assert!(backend.0.borrow().published.is_empty());
+    assert!(backend.0.borrow().retirement_writes.is_empty());
+
+    let source = Source::new(Geometry::new(3, 48)?, backend.clone());
+    let mut pending: [Option<Pending<u32>>; 3] = core::array::from_fn(|_| None);
+    let mut ring = CommandRing::new(identity, &mut Some((source, pending.as_mut_slice())))?;
+    ring.begin_cache_retirement(500)?;
+    ring.advance_cache_retirement(100, Backend::cache_write)
+        .map_err(|_| Error::WrongState)?;
+    assert_eq!(
+        ring.cache_retirement_status(identity, status(1, Kind::UpdateQueue, 0, 0)?, 200),
+        Err(Error::UnmatchedStatus)
+    );
+    assert_eq!(
+        ring.cache_retirement_status(identity, status(1, Kind::FlushCache, 0, 0)?, 201),
+        Err(Error::UnmatchedStatus)
+    );
+    assert_eq!(backend.0.borrow().retirement_writes.len(), 1);
     Ok(())
 }

@@ -14,6 +14,9 @@ use wireless_mac80211::rx_ba::Agreement;
 use crate::srng::{self, Slot, Source, SourceIo};
 use crate::transport::BootIdentity;
 
+mod retirement;
+pub use retirement::{CacheFlush, CacheProgress};
+
 /// Command family used to correlate the expected status descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
@@ -75,6 +78,10 @@ pub enum Error {
     WrongTicket,
     /// Queue operation attempt identity exhausted.
     AttemptExhausted,
+    /// Original cache retirement deadline elapsed.
+    RetirementTimeout,
+    /// Entire-cache command returned an unsuccessful terminal status.
+    CacheFlushFailed,
     /// Source ring cursor or geometry failure.
     Ring(srng::Error),
 }
@@ -297,6 +304,7 @@ pub struct Pending<T> {
     kind: Kind,
     owner: StatusOwner<T>,
     submitted_ns: u64,
+    retirement_observed: bool,
 }
 
 /// Failure while preparing a command.
@@ -350,6 +358,7 @@ pub struct CommandRing<B, T, S> {
     boot: BootIdentity,
     source: Source<B>,
     pending: S,
+    retirement: retirement::State,
     owner: PhantomData<T>,
 }
 
@@ -381,6 +390,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
             boot,
             source,
             pending,
+            retirement: retirement::State::Live,
             owner: PhantomData,
         })
     }
@@ -408,6 +418,12 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
         submitted_ns: u64,
         encode: impl FnOnce(&mut B, Slot, CommandHeader) -> Result<(), E>,
     ) -> Result<NonZeroU16, StageError<E, T>> {
+        if !matches!(self.retirement, retirement::State::Live) {
+            return Err(StageError {
+                reason: StageFailure::State(Error::WrongState),
+                owner,
+            });
+        }
         let Some(slot) = self.source.next_slot() else {
             return Err(StageError {
                 reason: StageFailure::State(Error::RingFull),
@@ -451,6 +467,7 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
                     kind,
                     owner: StatusOwner::Prepared(owner),
                     submitted_ns,
+                    retirement_observed: false,
                 });
                 Ok(number)
             }
@@ -467,6 +484,9 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
 
     /// Make all pending status owners visible before publishing descriptors.
     pub fn publish(&mut self) -> u32 {
+        if !matches!(self.retirement, retirement::State::Live) {
+            return 0;
+        }
         let pending = self.pending.as_mut();
         self.source.publish_with(|slot| {
             if let Some(entry) = usize::try_from(slot.index())
@@ -493,6 +513,9 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
     pub fn complete(&mut self, boot: BootIdentity, status: Status) -> Result<Completion<T>, Error> {
         if boot != self.boot {
             return Err(Error::WrongBoot);
+        }
+        if !matches!(self.retirement, retirement::State::Live) {
+            return Err(Error::WrongState);
         }
         let slot = self
             .pending
