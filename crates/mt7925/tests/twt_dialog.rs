@@ -2194,34 +2194,34 @@ mod exchange {
     }
 }
 
-#[test]
-fn admitted_peer_teardown_closes_exact_flow_without_retiring_firmware_slot() -> TestResult {
-    use twt_dialog::teardown;
-    let (registry, _, peer, mut authority) = fixture()?;
-    let original = setup(&mut authority, SCOPE, 1, SUPPORT)?;
+// Drive the admitted setup path, then supply independent synthetic
+// installation evidence in the fixture (never an MCU ACK alone).
+fn installed_fixture(
+    registry: &Registry,
+    peer: Station,
+    authority: &mut Authority<[Slot; 4]>,
+    accepted_flow: u8,
+    support: Features,
+) -> TestResult<(twt::Id, Binding, Associated)> {
+    let original = setup(authority, SCOPE, 1, support)?;
     let id = original.ticket.id();
-    let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
+    let binding = checked(Binding::new(authority, id, registry, peer, SCOPE))?;
     let (associated, mut dialog) = checked(dialogue(
-        &registry,
+        registry,
         peer,
-        &mut authority,
+        authority,
         binding,
         original.ticket,
         Mode::Suggest,
     ))?;
-    checked(arm_dialog(
-        &mut dialog,
-        &associated,
-        &mut authority,
-        &registry,
-    ))?;
-    let mut response = response(3, 0, 0, 4, 1000, 10)?;
+    checked(arm_dialog(&mut dialog, &associated, authority, registry))?;
+    let mut response = response(accepted_flow, 0, 0, 4, 1000, 10)?;
     response.token = dialog.token();
     let Some(prepared) = checked(receive_reply(
         &mut dialog,
         &associated,
-        &mut authority,
-        &registry,
+        authority,
+        registry,
         response,
     ))?
     else {
@@ -2231,6 +2231,14 @@ fn admitted_peer_teardown_closes_exact_flow_without_retiring_firmware_slot() -> 
         original.ticket,
         Completion::Applied(prepared.candidate().ok_or("candidate")?),
     ))?;
+    Ok((id, binding, associated))
+}
+
+#[test]
+fn admitted_peer_teardown_closes_exact_flow_without_retiring_firmware_slot() -> TestResult {
+    use twt_dialog::teardown;
+    let (registry, _, peer, mut authority) = fixture()?;
+    let (id, binding, associated) = installed_fixture(&registry, peer, &mut authority, 3, SUPPORT)?;
     let sibling = setup(&mut authority, SCOPE, 2, SUPPORT)?;
     let body = checked(wire::teardown(Flow::Individual(3)))?;
     let mut bytes = exchange::management_frame(13, &body);
@@ -2366,43 +2374,10 @@ fn peer_teardown_during_accepted_setup_revokes_unpublished_installation() -> Tes
 }
 
 #[test]
-fn local_teardown_joins_original_packet_before_table_delete_and_prevents_rollback_after_retirement()
--> TestResult {
+fn private_local_teardown_rollback_restores_service() -> TestResult {
     use twt_dialog::teardown::Local;
     let (registry, _, peer, mut authority) = fixture()?;
-    let original = setup(&mut authority, SCOPE, 1, SUPPORT)?;
-    let id = original.ticket.id();
-    let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
-    let (associated, mut dialog) = checked(dialogue(
-        &registry,
-        peer,
-        &mut authority,
-        binding,
-        original.ticket,
-        Mode::Suggest,
-    ))?;
-    checked(arm_dialog(
-        &mut dialog,
-        &associated,
-        &mut authority,
-        &registry,
-    ))?;
-    let mut response = response(3, 0, 0, 4, 1000, 10)?;
-    response.token = dialog.token();
-    let Some(prepared) = checked(receive_reply(
-        &mut dialog,
-        &associated,
-        &mut authority,
-        &registry,
-        response,
-    ))?
-    else {
-        return Err("missing installation".into());
-    };
-    checked(authority.complete(
-        original.ticket,
-        Completion::Applied(prepared.candidate().ok_or("candidate")?),
-    ))?;
+    let (id, binding, associated) = installed_fixture(&registry, peer, &mut authority, 3, SUPPORT)?;
     let first = checked(authority.begin(id, Action::Terminate, NEGOTIATION_TIME, nz(100)))?;
     let early = checked(binding.prepare_delete(&authority, &registry, first.ticket))?;
     let local = checked(Local::new(
@@ -2460,6 +2435,15 @@ fn local_teardown_joins_original_packet_before_table_delete_and_prevents_rollbac
             .is_some_and(|view| !view.closing && view.pending.is_none())
     );
 
+    Ok(())
+}
+
+#[test]
+fn local_teardown_joins_original_packet_before_table_delete() -> TestResult {
+    use twt_dialog::teardown::Local;
+    let (registry, _, peer, mut authority) = fixture()?;
+    let (id, binding, associated) = installed_fixture(&registry, peer, &mut authority, 3, SUPPORT)?;
+    let mut bytes = [0; 27];
     let second = checked(authority.begin(id, Action::Terminate, NEGOTIATION_TIME, nz(100)))?;
     let local = checked(Local::new(
         &associated,
@@ -2505,39 +2489,13 @@ fn local_teardown_joins_original_packet_before_table_delete_and_prevents_rollbac
 fn paused_agreement_terminates_without_a_second_table_delete() -> TestResult {
     use twt_dialog::teardown::Local;
     let (registry, _, peer, mut authority) = fixture()?;
-    let original = setup(&mut authority, SCOPE, 1, SUPPORT.union(Features::PAUSE))?;
-    let id = original.ticket.id();
-    let binding = checked(Binding::new(&authority, id, &registry, peer, SCOPE))?;
-    let (associated, mut dialog) = checked(dialogue(
+    let (id, binding, associated) = installed_fixture(
         &registry,
         peer,
         &mut authority,
-        binding,
-        original.ticket,
-        Mode::Suggest,
-    ))?;
-    checked(arm_dialog(
-        &mut dialog,
-        &associated,
-        &mut authority,
-        &registry,
-    ))?;
-    let mut response = response(1, 0, 0, 4, 1000, 10)?;
-    response.token = dialog.token();
-    let Some(prepared) = checked(receive_reply(
-        &mut dialog,
-        &associated,
-        &mut authority,
-        &registry,
-        response,
-    ))?
-    else {
-        return Err("missing installation".into());
-    };
-    checked(authority.complete(
-        original.ticket,
-        Completion::Applied(prepared.candidate().ok_or("candidate")?),
-    ))?;
+        1,
+        SUPPORT.union(Features::PAUSE),
+    )?;
     let pause = checked(authority.begin(id, Action::Pause, NEGOTIATION_TIME, nz(100)))?;
     checked(binding.prepare_delete(&authority, &registry, pause.ticket))?;
     // Independent evidence that this paused table entry was removed.
