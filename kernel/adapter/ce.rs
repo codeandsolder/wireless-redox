@@ -552,6 +552,34 @@ impl AsMut<[reo_peer::QueueSlot]> for ReoSlots {
 
 pub(crate) type ReoArena = reo_peer::Arena<Prepared, ReoSlots>;
 
+/// Borrow the original arena's exposed coherent words without creating a
+/// CPU slice or transferring its allocation ownership.
+struct ReoWords<'a>(&'a Prepared);
+
+impl wireless_ath12k::ring_io::Words for ReoWords<'_> {
+    type Error = Error;
+
+    fn words(&self) -> u32 {
+        self.0.region.bytes() / 4
+    }
+
+    fn read_word(&mut self, index: u32) -> Result<u32> {
+        if index >= self.words() {
+            return Err(EINVAL);
+        }
+        let index = usize::try_from(index).map_err(|_| EOVERFLOW)?;
+        kernel::dma_read!(&self.0.allocation, index,).map(u32::from_le)
+    }
+
+    fn write_word(&mut self, index: u32, value: u32) -> Result {
+        if index >= self.words() {
+            return Err(EINVAL);
+        }
+        let index = usize::try_from(index).map_err(|_| EOVERFLOW)?;
+        kernel::dma_write!(&self.0.allocation, index, = value.to_le())
+    }
+}
+
 /// The two coherent REO lookup tables and their boot-bound queue identities.
 /// The platform serializes these operations with peer/queue admission.
 pub(crate) struct LookupStorage {
@@ -662,6 +690,95 @@ impl LookupStorage {
                 lookup.reference(peer, tid).ok().flatten()
             })
             .map_err(|_| EBUSY)
+    }
+
+    /// Reset at most one original attached QoS descriptor. The lookup
+    /// owner, actual coherent slot and arena allocation must agree.
+    ///
+    /// # Safety
+    /// Both firmware producers and original host readers are excluded,
+    /// old RX packet/link and REO command owners are joined, and the
+    /// paired group retains the original device and all DMA mappings.
+    #[inline(never)]
+    pub(crate) unsafe fn restore_peer_next(
+        &self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        peers: &wireless_ath12k::peer::Registry<'_>,
+        arena: &mut ReoArena,
+    ) -> Result<bool> {
+        use kernel::time::{ClockSource, Monotonic};
+        if permit.setup().boot() != self.boot || arena.peer().boot != self.boot {
+            return Err(EINVAL);
+        }
+        if u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)? >= permit.deadline_ns() {
+            return Err(ETIMEDOUT);
+        }
+        let lookup = self.owner.as_ref().ok_or(ENODEV)?;
+        // SAFETY: this helper only executes the target's DMA read barrier.
+        // The actual producers have been excluded by the paired owner.
+        unsafe { wireless_redox_dma_rmb() };
+        let advanced = arena
+            .restore_next(
+                permit,
+                peers,
+                |peer, tid| {
+                    lookup
+                        .recovery_reference(permit, peer, tid, |slot| {
+                            let allocation = self
+                                .allocations
+                                .iter()
+                                .flatten()
+                                .find(|allocation| {
+                                    allocation.boot == self.boot
+                                        && allocation.region.word_range(slot).is_ok()
+                                })
+                                .ok_or(EINVAL)?;
+                            let word = allocation
+                                .region
+                                .word_range(slot)
+                                .map_err(|_| EINVAL)?
+                                .start;
+                            let allocation = &*allocation.allocation;
+                            Ok([
+                                u32::from_le(kernel::dma_read!(allocation, word,)?),
+                                u32::from_le(kernel::dma_read!(allocation, word + 1,)?),
+                            ])
+                        })
+                        .map_err(|error| match error {
+                            reo_lookup::Failure::State(_) => EINVAL,
+                            reo_lookup::Failure::Io(error) => error,
+                        })
+                },
+                |memory, allocation, window| {
+                    if memory.boot != self.boot || allocation.id().boot != self.boot {
+                        return Err(EINVAL);
+                    }
+                    let region = DmaRegion::new(allocation.address(), allocation.bytes())
+                        .map_err(|_| EINVAL)?;
+                    let start = memory.region.word_range(region).map_err(|_| EINVAL)?.start;
+                    wireless_ath12k::reo_descriptor::reset_qos(
+                        &mut ReoWords(memory),
+                        u32::try_from(start).map_err(|_| EOVERFLOW)?,
+                        allocation.tid(),
+                        window,
+                    )
+                    .map_err(|error| match error {
+                        wireless_ath12k::reo_descriptor::ResetError::Layout => EINVAL,
+                        wireless_ath12k::reo_descriptor::ResetError::Access(error) => error,
+                    })?;
+                    // SAFETY: the C helper executes only a DMA write barrier.
+                    unsafe { wireless_redox_dma_wmb() };
+                    Ok(())
+                },
+            )
+            .map_err(|error| match error {
+                reo_peer::Failure::State(_) => EINVAL,
+                reo_peer::Failure::Backend(error) => error,
+            })?;
+        if u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)? >= permit.deadline_ns() {
+            return Err(ETIMEDOUT);
+        }
+        Ok(advanced)
     }
 
     pub(crate) fn detach_peer(

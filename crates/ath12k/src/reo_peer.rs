@@ -8,6 +8,7 @@
 use core::{mem::ManuallyDrop, num::NonZeroU64};
 
 use crate::{
+    htt::umac_recovery::{Setup, Stage, StagePermit},
     peer::{LinkId, Registry, Resolved},
     platform_lifecycle::Quiesced,
     reo::{self, Allocation, AllocationId, Queue, Reference, State, Tid},
@@ -151,6 +152,41 @@ impl Ready {
     }
 }
 
+#[derive(Debug)]
+struct RecoveryCursor {
+    setup: Setup,
+    peer: Setup,
+    serial: NonZeroU64,
+    next: usize,
+}
+
+impl RecoveryCursor {
+    const fn new(permit: &StagePermit) -> Self {
+        Self {
+            setup: permit.setup(),
+            peer: permit.peer(),
+            serial: permit.serial(),
+            next: 0,
+        }
+    }
+
+    fn bind(&mut self, permit: &StagePermit) -> Result<(), Error> {
+        if self.setup != permit.setup()
+            || self.peer != permit.peer()
+            || self.serial > permit.serial()
+        {
+            return Err(Error::Peer);
+        }
+        if self.serial != permit.serial() {
+            if self.next != COUNT {
+                return Err(Error::State);
+            }
+            *self = Self::new(permit);
+        }
+        Ok(())
+    }
+}
+
 /// Retain all original queue identities and one DMA allocation.
 #[must_use = "retain the arena through every queue's retirement or the original fence"]
 #[derive(Debug)]
@@ -159,6 +195,7 @@ pub struct Arena<T, S> {
     memory: Option<Memory<T>>,
     slots: S,
     installed: u32,
+    recovery: Option<RecoveryCursor>,
     closing: bool,
     faulted: bool,
 }
@@ -230,6 +267,7 @@ impl<T, S: AsRef<[QueueSlot]> + AsMut<[QueueSlot]>> Arena<T, S> {
             memory: Some(Memory::Private(owner)),
             slots,
             installed: 0,
+            recovery: None,
             closing: false,
             faulted: false,
         })
@@ -489,6 +527,96 @@ impl<T, S: AsRef<[QueueSlot]> + AsMut<[QueueSlot]>> Arena<T, S> {
         queue
             .abort_for_recovery(permit, receipt, now_ms)
             .map_err(Error::Completion)
+    }
+
+    /// Restore one original attached `QoS` descriptor during the paired
+    /// post-reset-start phase. Detached/retiring queues are not rewritten
+    /// or reinstalled, and the vendor's non-QoS queue is left intact.
+    /// All ordinary admission must remain closed until the group completes.
+    ///
+    /// The reference callback checks the original retained lookup slot;
+    /// the reset callback receives the actual exposed arena allocation,
+    /// not a replacement or numeric peer ID.
+    ///
+    /// # Errors
+    /// Foreign stage, changed peer/reference, outstanding command or
+    /// memory failure. An uncertain reset retains and faults the arena.
+    pub fn restore_next<E>(
+        &mut self,
+        permit: &StagePermit,
+        registry: &Registry<'_>,
+        mut reference: impl FnMut(reo::Peer, Tid) -> Result<Option<Reference>, E>,
+        mut reset: impl FnMut(&mut T, Allocation, Option<u16>) -> Result<(), E>,
+    ) -> Result<bool, Failure<E>> {
+        if permit.setup().boot() != self.peer.boot || permit.stage() != Stage::PostResetStart {
+            return Err(Failure::State(Error::Peer));
+        }
+        if self.faulted {
+            return Err(Failure::State(Error::State));
+        }
+        let cursor = self
+            .recovery
+            .get_or_insert_with(|| RecoveryCursor::new(permit));
+        cursor.bind(permit).map_err(Failure::State)?;
+        while cursor.next < COUNT {
+            let index = cursor.next;
+            if self.installed & (1 << index) == 0 {
+                cursor.next += 1;
+                continue;
+            }
+            let Some(queue) = &mut self.slots.as_mut()[index] else {
+                if self.closing {
+                    cursor.next += 1;
+                    continue;
+                }
+                return Err(Failure::State(Error::State));
+            };
+            let allocation = queue.allocation();
+            let attached = matches!(
+                queue.state(),
+                State::Live | State::ReplayFaulted | State::BlockAckFaulted
+            );
+            if queue.pending().is_some() {
+                return Err(Failure::State(Error::State));
+            }
+            let current =
+                reference(allocation.peer(), allocation.tid()).map_err(Failure::Backend)?;
+            if !attached {
+                if !self.closing || current == Some(Reference::from_allocation(allocation)) {
+                    return Err(Failure::State(Error::Reference));
+                }
+                cursor.next += 1;
+                continue;
+            }
+            if registry.mapped_link(self.peer.link).ok() != Some(self.peer)
+                || current != Some(Reference::from_allocation(allocation))
+            {
+                return Err(Failure::State(Error::Reference));
+            }
+            if allocation.tid() == Tid::NON_QOS {
+                cursor.next += 1;
+                continue;
+            }
+            let Some(Memory::Exposed(memory)) = self.memory.as_mut() else {
+                return Err(Failure::State(Error::State));
+            };
+            match queue.restore_tid(permit, |allocation, window| {
+                reset(&mut **memory, allocation, window)
+            }) {
+                Ok(()) => {
+                    cursor.next += 1;
+                    return Ok(true);
+                }
+                Err(reo::QueueStageError::State(error)) => {
+                    return Err(Failure::State(Error::Completion(error)));
+                }
+                Err(reo::QueueStageError::Submit(error)) => {
+                    self.faulted = true;
+                    return Err(Failure::Backend(error));
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Whether all queue owners are retired without requiring a reset.

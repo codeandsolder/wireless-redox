@@ -305,6 +305,36 @@ impl<S: AsRef<[Option<Entry>]> + AsMut<[Option<Entry>]>> Owner<S> {
         }))
     }
 
+    /// Verify the actual original coherent table entry against its host
+    /// allocation identity during paired post-reset-start. A detached
+    /// entry must have a zero DMA address; no lookup entry is rewritten.
+    ///
+    /// # Errors
+    /// Foreign stage/boot, inconsistent table contents or failed read.
+    pub fn recovery_reference<E>(
+        &self,
+        permit: &crate::htt::umac_recovery::StagePermit,
+        peer: Peer,
+        tid: Tid,
+        read: impl FnOnce(DmaRegion) -> Result<[u32; 2], E>,
+    ) -> Result<Option<Reference>, Failure<E>> {
+        use crate::htt::umac_recovery::Stage;
+        if permit.setup().boot() != self.init.boot() || permit.stage() != Stage::PostResetStart {
+            return Err(Failure::State(Error::Boot));
+        }
+        let expected = self.reference(peer, tid).map_err(Failure::State)?;
+        let (_, slot) = self.locate(peer, tid).map_err(Failure::State)?;
+        let [low, high] = read(slot).map_err(Failure::Io)?;
+        let address = u64::from(low) | (u64::from(high & 0xff) << 32);
+        if expected.is_some_and(|reference| {
+            reference.address != address || high >> 16 != u32::from(tid.get())
+        }) || (expected.is_none() && address != 0)
+        {
+            return Err(Failure::State(Error::State));
+        }
+        Ok(expected)
+    }
+
     /// Invalidate the host inventory after actual group DMA quiescence.
     /// No register access is required after the producer has been stopped.
     /// # Errors

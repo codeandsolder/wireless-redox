@@ -161,3 +161,88 @@ impl Initial {
         })
     }
 }
+
+/// Failure during selective same-boot queue reconstruction.
+#[derive(Debug, Eq, PartialEq)]
+pub enum ResetError<E> {
+    /// Not the original initialized small-window `QoS` layout.
+    Layout,
+    /// Original coherent memory access failed.
+    Access(E),
+}
+
+/// Reset only the mutable sequence, PN, aging, bitmap, count and link
+/// fields of the original small-window `QoS` queue. The reserved capacity
+/// for a future 1K layout is not initialized and is never touched.
+///
+/// This is the QCA5332/QCN6432 vendor post-reset TID operation, not
+/// ordinary live descriptor programming. Both firmware producers and
+/// host readers must already be excluded, and all old packets joined.
+/// The caller retains the original allocation and orders DMA writes
+/// before acknowledging the paired reset. Preserve configuration,
+/// counters, descriptor headers and host authenticated replay state.
+///
+/// # Errors
+/// Invalid original layout or failed coherent memory access. No writes
+/// occur on a layout mismatch; an access failure may have modified an
+/// earlier word, requiring the original recovery owner to fail closed.
+pub fn reset_qos<W: crate::ring_io::Words>(
+    memory: &mut W,
+    start: u32,
+    tid: Tid,
+    expected_window: Option<u16>,
+) -> Result<(), ResetError<W::Error>> {
+    const LINE: u32 = LINE_BYTES / 4;
+    if tid == Tid::NON_QOS
+        || !start.is_multiple_of(LINE)
+        || start
+            .checked_add(QOS_BYTES / 4)
+            .is_none_or(|end| end > memory.words())
+    {
+        return Err(ResetError::Layout);
+    }
+    let base_header = memory.read_word(start).map_err(ResetError::Access)?;
+    let queue_number = memory.read_word(start + 1).map_err(ResetError::Access)?;
+    let config = memory.read_word(start + 2).map_err(ResetError::Access)?;
+    let window = ((config >> 11) & 0x3ff) + 1;
+    if base_header & 0xf0 != 0x80
+        || queue_number & 0xffff != u32::from(tid.get())
+        || window > 256
+        || expected_window.is_some_and(|expected| u32::from(expected) != window)
+    {
+        return Err(ResetError::Layout);
+    }
+    for line in 1..=3 {
+        if memory
+            .read_word(start + line * LINE)
+            .map_err(ResetError::Access)?
+            & 0xf0
+            != 0xa0
+        {
+            return Err(ResetError::Layout);
+        }
+    }
+
+    // Generated rx_reo_queue.h: only selected bitfields are mutable.
+    for (word, mask) in [(3, 0x807f_ffff), (11, 0xff), (13, 0xff), (24, 0xf)] {
+        let index = start + word;
+        let old = memory.read_word(index).map_err(ResetError::Access)?;
+        memory
+            .write_word(index, old & !mask)
+            .map_err(ResetError::Access)?;
+    }
+    for word in (4..=10).chain(core::iter::once(12)).chain(14..=23) {
+        memory
+            .write_word(start + word, 0)
+            .map_err(ResetError::Access)?;
+    }
+    // Each active extension holds 15 two-word MPDU link pointers.
+    for line in 1..=3 {
+        for word in 2..LINE {
+            memory
+                .write_word(start + line * LINE + word, 0)
+                .map_err(ResetError::Access)?;
+        }
+    }
+    Ok(())
+}
