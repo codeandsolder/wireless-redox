@@ -667,3 +667,23 @@ ABI hash lists identical. Receipts under operation-proof-20261210-2145,
 final-native-* and final-split-*.
 Integration handoff updated:
 https://github.com/codeandsolder/wireless-redox/issues/360#issuecomment-7601462609.
+
+### Physical scheduler diagnostic (2026-12-10 22:43 CET)
+
+On actual Wyse, module 1d504fc6de5093634a2e8bc518e208f2a82f08cf3da5abea6ede12d7f2f29904
+booted the native firmware, acknowledged receive-only regulatory setup,
+and passed first bind. Two passes for each of the eight original
+80-byte slots (16 observations) match byte-for-byte; concatenated
+640 bytes equal the archived August DLM
+02f5ca3eb88f7138ba4475769f277109c5d8cb95525821bcecd219a0462e68e3.
+Every observation: WCID 19, generation 1, BSS 0, correct row index,
+valid=0, context 0 unallocated/refcount 0, null back-pointer,
+both paired radio heap counts zero, TimerPresence::Absent, no linked
+timer. Raw rows and assertions in scheduler-physical/scheduler-rows.bin
+and row-validation.txt, full physical-bind.log and scheduler-physical.log.
+Native retirement faulted=false; stock kernel/firmware verification
+passed before and after the probe. Generic smoke harness exit 161:
+the interface operation remains EOPNOTSUPP (-95) on the #360 baseline;
+the scheduler read-only test itself passed. No RF association or active
+timer/negotiation or same-boot producer fence claimed. Hardware restored
+and lease released; associated test still depends on #360/#312.
