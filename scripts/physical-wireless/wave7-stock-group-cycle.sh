@@ -3,12 +3,12 @@
 set -euo pipefail
 # shellcheck source=scripts/physical-wireless/lib.sh
 source "$(dirname "$0")/lib.sh"
-[[ $# == 8 ]] || die "Usage: $0 RECEIPT LEASE CANDIDATE BOOT WIRED_INTERFACE ROUTER_IPV4 LAB_SSID observe|halt|tcl|sources|tcl-block|rx-gates|mlo|mlo-idle|tqm-idle"
+[[ $# == 8 ]] || die "Usage: $0 RECEIPT LEASE CANDIDATE BOOT WIRED_INTERFACE ROUTER_IPV4 LAB_SSID observe|halt|tcl|sources|tcl-block|rx-gates|mlo|mlo-idle|tqm-idle|fw-observe"
 out=$(realpath -m "$1")
 lease=$(realpath -e "$2")
 candidate=$(realpath -e "$3")
 boot=$4 iface=$5 router=$6 ssid=$7 mode=$8
-[[ $mode == observe || $mode == halt || $mode == tcl || $mode == sources || $mode == tcl-block || $mode == rx-gates || $mode == mlo || $mode == mlo-idle || $mode == tqm-idle ]] || die "wrong mode"
+[[ $mode == observe || $mode == halt || $mode == tcl || $mode == sources || $mode == tcl-block || $mode == rx-gates || $mode == mlo || $mode == mlo-idle || $mode == tqm-idle || $mode == fw-observe ]] || die "wrong mode"
 [[ $boot =~ ^[0-9a-f-]{36}$ ]] || die "invalid boot"
 if ! token "$iface" || ! ipv4 "$router" || ! token "$ssid"; then die "invalid lab target"; fi
 rg -q '^devices=(.*,)?Wave7(,.*)?$' "$lease" || die "Wave7 lease required"
@@ -16,15 +16,15 @@ rg -q '^scope=.*stock module replacement.*group unbind/rebind' "$lease" || die "
 if [[ $mode != observe ]]; then
     rg -q '^scope=.*both host CE halts' "$lease" || die "explicit CE halt lease required"
 fi
-if [[ $mode == sources || $mode == tcl-block || $mode == rx-gates || $mode == mlo || $mode == mlo-idle || $mode == tqm-idle ]]; then
+if [[ $mode == sources || $mode == tcl-block || $mode == rx-gates || $mode == mlo || $mode == mlo-idle || $mode == tqm-idle || $mode == fw-observe ]]; then
     rg -q '^scope=.*all common UMAC host source halts' "$lease" || die "explicit all-source halt lease required"
 elif [[ $mode == tcl ]]; then
     rg -q '^scope=.*host TCL local halt' "$lease" || die "explicit TCL halt lease required"
 fi
-if [[ $mode == tcl-block || $mode == rx-gates || $mode == mlo || $mode == mlo-idle || $mode == tqm-idle ]]; then
+if [[ $mode == tcl-block || $mode == rx-gates || $mode == mlo || $mode == mlo-idle || $mode == tqm-idle || $mode == fw-observe ]]; then
     rg -q '^scope=.*TCL aggregate halt' "$lease" || die "explicit TCL aggregate halt lease required"
 fi
-if [[ $mode == rx-gates || $mode == mlo || $mode == mlo-idle || $mode == tqm-idle ]]; then
+if [[ $mode == rx-gates || $mode == mlo || $mode == mlo-idle || $mode == tqm-idle || $mode == fw-observe ]]; then
     rg -q '^scope=.*RXDMA0 receive gate halts' "$lease" || die "explicit receive gate lease required"
 fi
 if [[ $mode == mlo ]]; then
@@ -35,6 +35,9 @@ if [[ $mode == mlo-idle || $mode == tqm-idle ]]; then
 fi
 if [[ $mode == tqm-idle ]]; then
     rg -q '^scope=.*TQM prefetch block.*restore TQM control' "$lease" || die "explicit reversible TQM lease required"
+fi
+if [[ $mode == fw-observe ]]; then
+    rg -q '^scope=.*MLO output and input gate halts.*read-only firmware diagnostic' "$lease" || die "explicit firmware observation lease required"
 fi
 [[ $(modinfo -F name "$candidate") == ath12k ]] || die "wrong candidate"
 modinfo -p "$candidate" | rg -q '^wave7_group_probe:' || die "missing lab probe parameter"

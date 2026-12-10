@@ -53,7 +53,7 @@ def verify(receipt, mode):
     require(max(off.values()) < min(joined.values()) <= max(joined.values()) < retained < retire,
             "OFF/join/retire ordering")
     barrier = retained
-    if mode in ("halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle"):
+    if mode in ("halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe"):
         _, elapsed = one(r"wave7-group: ce-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
         barrier = int(one(r"wave7-group: ce-barrier ack=1 ns=(\d+)$", logs))
         require(retained < barrier < retire and 0 < int(elapsed) <= barrier - retained,
@@ -62,7 +62,7 @@ def verify(receipt, mode):
         require("wave7-group: ce-halt " not in logs and "wave7-group: ce-barrier " not in logs,
                 "unexpected CE halt in observe mode")
 
-    if mode in ("tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle"):
+    if mode in ("tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe"):
         stage, count = ("tcl", 4) if mode == "tcl" else ("source", 7)
         _, elapsed = one(rf"wave7-group: {stage}-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
         tcl_barrier = int(one(rf"wave7-group: {stage}-barrier ack=1 ns=(\d+)$", logs))
@@ -79,7 +79,7 @@ def verify(receipt, mode):
     else:
         require(not re.search(r"wave7-group: (?:tcl|source)-(?:halt|barrier) ", logs),
                 "unexpected host source halt")
-    if mode in ("tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle"):
+    if mode in ("tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe"):
         poll, elapsed = one(r"wave7-group: tcl-block-halt ack=1 poll=(\d+) elapsed_ns=(\d+)$", logs)
         aggregate = int(one(r"wave7-group: tcl-block-barrier ack=1 ns=(\d+)$", logs))
         require(tcl_barrier < aggregate < retire and 0 < int(elapsed) <= aggregate - tcl_barrier
@@ -96,7 +96,7 @@ def verify(receipt, mode):
                     and not ((old >> 8) & mask & ~old), "aggregate halt or original control invalid")
     else:
         require("wave7-group: tcl-block-" not in logs, "unexpected aggregate halt")
-    if mode in ("rx-gates", "mlo", "mlo-idle", "tqm-idle"):
+    if mode in ("rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe"):
         stage_ends = re.findall(r"wave7-group: rx-gate-stage stage=(\d+) ack=1 ns=(\d+)$",
                                 logs, re.MULTILINE)
         require([int(stage) for stage, _ in stage_ends] == [0, 1, 2], "missing receive stage")
@@ -135,7 +135,7 @@ def verify(receipt, mode):
             begin = timestamp
         mlo = int(one(r"wave7-group: mlo-barrier ack=1 ns=(\d+)$", logs))
         require(begin < mlo < retire, "MLO barrier order")
-    elif mode in ("mlo-idle", "tqm-idle"):
+    elif mode in ("mlo-idle", "tqm-idle", "fw-observe"):
         stages = re.findall(r"wave7-group: mlo-stage stage=(\d+) ack=1 poll=(\d+) ns=(\d+)$",
                             logs, re.MULTILINE)
         require([int(stage) for stage, _, _ in stages] == [1, 2, 3], "MLO admission stages incomplete")
@@ -147,7 +147,30 @@ def verify(receipt, mode):
         mlo = int(one(r"wave7-group: mlo-barrier ack=0 ns=(\d+)$", logs))
         require(begin < mlo < retire, "MLO experiment order")
         refusal = mode == "tqm-idle" and "wave7-group: tqm-experiment stable=0 " in logs
-        if refusal:
+        if mode == "fw-observe":
+            stable, timestamp = one(r"wave7-group: fw-observe stable=([01]) ns=(\d+)$", logs)
+            timestamp = int(timestamp)
+            require(begin < timestamp < mlo, "firmware observation order")
+            rows = re.findall(r"wave7-group: fw-read member=(\S+) register=([0-9a-f]{8}) "
+                              r"value=([0-9a-f]{8}) result=(-?\d+) ns=(\d+)$", logs, re.MULTILINE)
+            regs = [0xa3c000] + [base + offset for base in (0x9427f8, 0x942888)
+                                 for offset in (0, 4, 8, 12, 16, 20, 24, 0x74, 0x7c, 0x80, 0x84, 0x88)]
+            seen = set()
+            for member, reg, value, result, ns in rows:
+                key = (member, int(reg, 16))
+                require(member in MEMBERS and key[1] in regs and key not in seen
+                        and begin < int(ns) < timestamp, "invalid firmware observation")
+                seen.add(key)
+                if stable == "1":
+                    require(int(result) == 0 and int(value, 16) not in (0xffffffff, 0xdeadc0de),
+                            "unavailable firmware register")
+            if stable == "1":
+                require(seen == {(member, reg) for member in MEMBERS for reg in regs},
+                        "incomplete firmware observation")
+            require("wave7-group: idle-request " not in logs and "wave7-group: tqm-control " not in logs,
+                    "unexpected write request during firmware observation")
+            print(f"Firmware observation stable={stable}, sampled={len(rows)}; not fenced")
+        elif refusal:
             timestamp = int(one(
                 r"wave7-group: tqm-experiment stable=0 drained=0 restored=1 poll=0 ns=(\d+)$", logs))
             require(begin < timestamp < mlo, "TQM refusal ordering")
@@ -227,7 +250,7 @@ def verify(receipt, mode):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt", type=Path)
-    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle"))
+    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe"))
     args = parser.parse_args()
     try:
         verify(args.receipt.read_text(), args.mode)
