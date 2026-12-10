@@ -144,35 +144,61 @@ def verify(receipt, mode):
             timestamp = int(timestamp)
             require(begin < timestamp < retire and int(poll) < 80, "MLO stage order")
             begin = timestamp
-        idle, poll, timestamp = one(
-            r"wave7-group: idle-experiment stable=1 idle=([01]) restored=1 poll=(\d+) ns=(\d+)$", logs)
-        require(begin < int(timestamp) < retire and int(poll) <= 2000, "idle experiment order")
-        rows = re.findall(r"wave7-group: idle-request member=(\S+) ctrl=([0-9a-f]{8}) "
-                          r"signal=([0-9a-f]{8}) wbm=([0-9a-f]{8}) seq=([0-9a-f]{8}) cache=([0-9a-f]{8})$",
-                          logs, re.MULTILINE)
-        require(len(rows) == 2 and {row[0] for row in rows} == MEMBERS, "missing held request samples")
-        for _, ctrl, signal, wbm, seq, _ in rows:
-            require(int(ctrl, 16) == 0x7df, "idle request not held")
-            if idle == "1":
-                require(int(signal, 16) == 0x1f and int(wbm, 16) & 0x8000 and
-                        int(seq, 16) & 0x10, "invalid idle indication")
         mlo = int(one(r"wave7-group: mlo-barrier ack=0 ns=(\d+)$", logs))
-        require(int(timestamp) < mlo < retire, "restored request ordering")
-        if mode == "tqm-idle":
-            drained, tqm_poll, tqm_ns = one(
-                r"wave7-group: tqm-experiment stable=1 drained=([01]) restored=1 poll=(\d+) ns=(\d+)$", logs)
-            require(int(timestamp) < int(tqm_ns) < mlo and int(tqm_poll) <= 1000, "TQM restoration order")
-            samples = re.findall(r"wave7-group: tqm-prefetch member=(\S+) control=([0-9a-f]{8}) "
-                                 r"prefetch=([0-9a-f]{8}) states=([0-9a-f]{8}):([0-9a-f]{8}):([0-9a-f]{8}):([0-9a-f]{8})$",
-                                 logs, re.MULTILINE)
-            require(len(samples) == 2 and {row[0] for row in samples} == MEMBERS, "missing TQM samples")
-            for _, control, prefetch, *states in samples:
-                require(int(control, 16) == 9, "TQM block not held")
-                if drained == "1":
-                    require(not (int(prefetch, 16) & 0xff0000) and all(int(v, 16) == 0 for v in states),
-                            "invalid TQM drain indication")
-            print(f"TQM prefetch: drained={drained}, polls={tqm_poll}; control restored; not fenced")
-        print(f"UMAC idle request: idle={idle}, polls={poll}; request restored; not fenced")
+        require(begin < mlo < retire, "MLO experiment order")
+        refusal = mode == "tqm-idle" and "wave7-group: tqm-experiment stable=0 " in logs
+        if refusal:
+            timestamp = int(one(
+                r"wave7-group: tqm-experiment stable=0 drained=0 restored=1 poll=0 ns=(\d+)$", logs))
+            require(begin < timestamp < mlo, "TQM refusal ordering")
+            controls = re.findall(
+                r"wave7-group: tqm-control member=(\S+) original=([0-9a-f]{8}) "
+                r"requested=([0-9a-f]{8}) observed=([0-9a-f]{8})$", logs, re.MULTILINE)
+            require(1 <= len(controls) <= 2 and len({row[0] for row in controls}) == len(controls),
+                    "missing or duplicate TQM control attempts")
+            require(all(member in MEMBERS and int(original, 16) == 1 and int(requested, 16) == 9
+                        for member, original, requested, _ in controls), "invalid TQM control request")
+            require(all(int(row[3], 16) == 9 for row in controls[:-1])
+                    and int(controls[-1][3], 16) == 1, "not a clean TQM write refusal")
+            for phase in (0, 1):
+                rows = re.findall(
+                    rf"wave7-group: idle-observe member=(\S+) phase={phase} "
+                    r"register=00a3c000 value=([0-9a-f]{8})$", logs, re.MULTILINE)
+                require(len(rows) == 2 and {m for m, _ in rows} == MEMBERS
+                        and all(int(v, 16) == 1 for _, v in rows),
+                        "original TQM control not independently observed/restored")
+            require("wave7-group: idle-request " not in logs and "wave7-group: idle-experiment " not in logs
+                    and "wave7-group: tqm-prefetch " not in logs, "unexpected idle experiment after refusal")
+            print(f"TQM prefetch: {controls[-1][0]} refused block request; original controls restored; not fenced")
+        else:
+            idle, poll, timestamp = one(
+                r"wave7-group: idle-experiment stable=1 idle=([01]) restored=1 poll=(\d+) ns=(\d+)$", logs)
+            require(begin < int(timestamp) < retire and int(poll) <= 2000, "idle experiment order")
+            rows = re.findall(r"wave7-group: idle-request member=(\S+) ctrl=([0-9a-f]{8}) "
+                              r"signal=([0-9a-f]{8}) wbm=([0-9a-f]{8}) seq=([0-9a-f]{8}) cache=([0-9a-f]{8})$",
+                              logs, re.MULTILINE)
+            require(len(rows) == 2 and {row[0] for row in rows} == MEMBERS, "missing held request samples")
+            for _, ctrl, signal, wbm, seq, _ in rows:
+                require(int(ctrl, 16) == 0x7df, "idle request not held")
+                if idle == "1":
+                    require(int(signal, 16) == 0x1f and int(wbm, 16) & 0x8000 and
+                            int(seq, 16) & 0x10, "invalid idle indication")
+            require(int(timestamp) < mlo < retire, "restored request ordering")
+            if mode == "tqm-idle":
+                drained, tqm_poll, tqm_ns = one(
+                    r"wave7-group: tqm-experiment stable=1 drained=([01]) restored=1 poll=(\d+) ns=(\d+)$", logs)
+                require(int(timestamp) < int(tqm_ns) < mlo and int(tqm_poll) <= 1000, "TQM restoration order")
+                samples = re.findall(r"wave7-group: tqm-prefetch member=(\S+) control=([0-9a-f]{8}) "
+                                     r"prefetch=([0-9a-f]{8}) states=([0-9a-f]{8}):([0-9a-f]{8}):([0-9a-f]{8}):([0-9a-f]{8})$",
+                                     logs, re.MULTILINE)
+                require(len(samples) == 2 and {row[0] for row in samples} == MEMBERS, "missing TQM samples")
+                for _, control, prefetch, *states in samples:
+                    require(int(control, 16) == 9, "TQM block not held")
+                    if drained == "1":
+                        require(not (int(prefetch, 16) & 0xff0000) and all(int(v, 16) == 0 for v in states),
+                                "invalid TQM drain indication")
+                print(f"TQM prefetch: drained={drained}, polls={tqm_poll}; control restored; not fenced")
+            print(f"UMAC idle request: idle={idle}, polls={poll}; request restored; not fenced")
     else:
         require("wave7-group: mlo-stage " not in logs, "unexpected MLO halt")
     events = re.findall(r"^.*?\s(\d+\.\d+): (.+)$", trace, re.MULTILINE)
