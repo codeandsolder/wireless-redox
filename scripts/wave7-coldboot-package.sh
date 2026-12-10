@@ -66,6 +66,8 @@ dfs_apk="$package_repo/wireless-dfs-store-$dfs_version.apk"
 regdb_version=$(inventory_field wireless-regdb Version "$inventory")
 regdb_apk="$package_repo/wireless-regdb-$regdb_version.apk"
 check_image_package_authenticity "$tree" "$root" "$work" "$release" "$abi" "$native_apk" "$dfs_apk" "$regdb_apk"
+check_image_root_replay "$tree" "$root" "$work" "$evidence/root-replay.json"
+cp "$work/root-replay.log" "$evidence/"
 cp "$work/installed-identities" "$work/selected-packages" "$work/kernel-payload.expected" "$work/installed-archives.sha256" "$evidence/"
 "$tree/scripts/wave7/host/verify-wave7-regdb.sh" "$tree" "$kernel" "$regdb_apk" "$root" "$work" > "$evidence/regdb.log"
 [[ "${version%-r*}" == "$release.${dfs_version%-r*}" ]] || fail 'driver and DFS source versions differ'

@@ -280,6 +280,45 @@ check_image_package_authenticity() (
     done < "$scratch/installed-identities" >> "$scratch/installed-archives.sha256"
 )
 
+# Install the actual selected packages again under a fresh private root
+# and run OpenWrt's own root preparation, including postinstall scripts,
+# alternatives, service links and the selected board firmware overlay.
+# No compiler, existing rootfs cache, or staged target root is used.
+check_image_root_replay() (
+    local tree=$1 root=$2 scratch=$3 report=$4
+    local replay scripts epoch
+    scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+    replay=$(mktemp -d "$scratch/root-replay.XXXXXXXX")
+    trap 'rm -rf -- "$replay"' EXIT
+    mkdir "$replay/root" "$replay/keys"
+    cp "$tree/public-key.pem" "$replay/keys/"
+    # Image preparation's generated directories use the normal OpenWrt
+    # build umask, not the admission receipt's private umask. The outer
+    # mktemp directory remains private.
+    umask 022
+    cat > "$replay/replay.mk" <<'MAKE'
+.PHONY: replay-image-root
+replay-image-root:
+	mkdir -p "$(VERIFY_ROOT)/tmp"
+	$(call apk,$(VERIFY_ROOT)) add --no-cache --initdb --no-scripts --arch $(ARCH_PACKAGES) --repositories-file /dev/null --repository file://$(PACKAGE_DIR_ALL)/packages.adb $(APK_INSTALL_ARGS)
+	rm -rf "$(VERIFY_ROOT)/run"
+	$(call prepare_rootfs,$(VERIFY_ROOT),$(TOPDIR)/files)
+MAKE
+    epoch=$(cd "$tree" && scripts/get_source_date_epoch.sh)
+    [[ "$epoch" =~ ^[0-9]+$ ]] || fail 'invalid image source epoch'
+    make -C "$tree" OPENWRT_BUILD=1 -f Makefile -f "$replay/replay.mk" \
+        "VERIFY_ROOT=$replay/root" "APK_KEYS=$replay/keys" "SOURCE_DATE_EPOCH=$epoch" \
+        -j1 V=s replay-image-root > "$scratch/root-replay.log" 2>&1 ||
+        fail 'independent signed root installation failed'
+    # The actual selected-package query creates two empty APK cache
+    # directories even with network disabled. Reproduce the same query
+    # before comparing, not an arbitrary ignore list for image files.
+    check_selected_packages "$tree/.config" "$tree/tmp/.packageinfo" \
+        "$tree/staging_dir/host/bin/apk" "$replay/root" "$replay" || return 1
+    uv run --offline --no-project python -B "$scripts/wave7-root-inventory.py" \
+        "$replay/root" "$root" "$report" || return 1
+)
+
 reject_match() {
     if rg -q "$1" "$2"; then
         fail "unexpected matching content in $2: $1"
@@ -539,6 +578,7 @@ main() (
         "$receipt/first.clean.log" "$receipt/first.compile.log" "$receipt/second.clean.log" "$receipt/second.compile.log" > "$work/inputs.sha256"
     check_source_archive "$repo" "$tree" "$archive" "$source_revision" "$work"
     check_image_package_authenticity "$tree" "$root" "$work" "$release" "$abi" "$package" "$dfs_apk"
+    check_image_root_replay "$tree" "$root" "$work" "$work/root-replay.json"
     "$tree/scripts/wave7/host/verify-wave7-apk-signatures.sh" "$tree" "$root" "$work" \
         "$receipt/image.apk" "$receipt/first.apk" "$receipt/second.apk"
     regdb_version=$(inventory_field wireless-regdb Version "$inventory")
@@ -683,7 +723,7 @@ main() (
     band=$("$tree/scripts/wave7/stage-firmware.sh" selected-band "$config")
     "$tree/scripts/wave7/stage-firmware.sh" verify-root "$root" "$band"
 
-    cat "$work/metadata" "$work/elf" "$work/closure.json"
+    cat "$work/metadata" "$work/elf" "$work/closure.json" "$work/root-replay.json"
     modinfo "$binary"
     llvm-size "$binary"
     stat -c '%s bytes %n' "$package" "$binary"
