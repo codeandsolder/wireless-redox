@@ -560,3 +560,83 @@ row-validation.txt, native/hosted build receipts in
 qualification-20261205-genl/twt-342-20261210/publication-20261210-2050.
 Removed disposable source/module trees (~106 MiB) and copied Ghidra
 project; retained exact raw and disassembly evidence.
+
+## Exact operation, scheduler timer ownership and boot retirement — 2026-12-10 22:24 Warsaw
+
+b893365e/a9667d5a issue a private-construction Publication from the
+exact joined command and bind the actual guarded read to it. An
+observation from a retired pause cannot satisfy a later byte-identical
+delete on the same row, BSS and association. Current main 4c911e43,
+combined #360 8af02052 tree 63071286085ef2040d66d9fdaf3810ec7a187cfa.
+83 hosted TWT regressions (11 ath12k, 17 shared, 55 MT7925), final
+strict Clippy and exact Wyse native Kbuild/modpost/ABI passed.
+All 2738 frames <=2048 B, maxima 2040/1256/1688/1416/520.
+Module SHA256 ddaa5e0ecf6511518217aa35aecc2ccbf53c0a9ba722186fc9b5a52732ea3da1.
+Reproducible source, compile-only patches, stack/ABI/hosted logs:
+qualification-20261205-genl/twt-342-20261210/operation-proof-20261210-2145/.
+
+Further decoded firmware scheduler state (same original August
+CRAM/DLM/PP16 exports in firmware-publication-20261210-2050):
+- 0xe009a50c..a552 allocates one of eight contexts (global base
+  +0x320, stride 0x80, allocation byte +0x10). 0xe009afee..b01a
+  stores original own MAC +0x15, peer +0x74, BSS +0x17, role
+  +0x14, flow +0x7c; 0xe009b05e stores row pointer +0x68.
+  0xe009a59a..a628 updates reference count +0x16; context ID
+  +0x7b seeded at initialization. Pointer is firmware address,
+  not a host identity; lookup 0xe009a3c0 by peer+flow can share
+  a context. A matching allocated context is distinct from a
+  copied valid row and from a queued timer.
+- 0xe009a960..a9de and 0xe009a9e0..aa56 use two per-radio heaps
+  at global base +0x720, stride 0x208; 0xe0099ee8..a104 uses
+  at most 32 entries of 16 bytes, count at +0x200. Copied timer
+  deadline at entry +0/+4 and pointer at +8. Insert/remove
+  compare full 64-bit deadlines and exact event pointers.
+  Embedded row timer at +0x38 has deadline +0/+4, kind +8,
+  row pointer +0xc; 0xe009aa58..abac initializes these and
+  calls heap insertion. Initial window calculation at
+  0xe009a6aa..a75c includes a 0x13ff-us proximity threshold;
+  avoid assuming the next window is the original target.
+- Timer callback 0xe009a7da..a95e enqueues internal message
+  kinds 0x18/0x19/0x17 for embedded kinds 0/1/6 and only
+  subsequently pops the heap (0xe009a8b8). The queued message
+  holds the embedded timer pointer; worker 0xe009b8da..b970
+  and 0xe009ba3a..baea follows its row pointer, reads current
+  context and can advance/reinsert it. No host incarnation in
+  that pointer. Correct prior queue-path description:
+  0xe009ac2c sets a1=1 before calling 0xe009be56, as does the
+  timer callback; both reach the deferred append path a2=0
+  of ROM 0x008491ce. Origin byte at message+0x2c is separate.
+  A delete can race with a queued timer; an empty heap or
+  valid=0 does not prove producer retirement.
+- Control 3 at 0xe009b684..b794 checks that no valid row
+  matches peer/BSS via 0xe009a322, then changes peer/BSS and
+  global scheduling flags. Control 4 at 0xe009b796..b874
+  clears the entire 0xb38-byte scheduler from 0x02264300,
+  then calls 0xe009a204 to initialize it. It is not a
+  per-BSS cleanup and is not qualified to drain already
+  queued pointer callbacks. Do not issue it for one flow or
+  use an ACK as a fence.
+
+bfd1dafa adds diagnostic/scheduler.rs: paired exact row/context
+and both bounded radio heap reads. Check original index/identity,
+context allocation/reference count/own MAC/peer/BSS/flow and
+back-pointer, retain timer deadline, position, duplicate references,
+changed counts/pointers, unavailable or unsupported reads.
+No device-provided pointer is dereferenced. Distinguish exact
+linked timer from merely observed membership; no absence-based
+completion/fence. Kernel guarded access holds the IRQ/remap lock
+one register read at a time under original live Port/station owner.
+56 hosted MT7925 TWT tests passed; 01d182a9 fixes const-only lint
+and binds Owner to exact native Epoch as well as shared unique
+authority epoch. Foreign device/reset registry cannot enter the
+device owner even if the provided association is valid elsewhere.
+940b6cbb adds retirement under original DeviceRetirement token
+after enclosing frontend peer/interface/status joins, closing
+admission and retaining any unjoined original native management
+or MCU waiter. Partial eligible retirement is permitted on an
+otherwise failed final join; no new work admitted. Probe patch
+3088a568 reads all eight disconnected rows plus selected context
+and both heaps; final native and hosted qualification tracked in
+the same receipt directory. #360 claims the overlapping Device
+and station callback files; integration handoff:
+https://github.com/codeandsolder/wireless-redox/issues/360#issuecomment-7600653950.

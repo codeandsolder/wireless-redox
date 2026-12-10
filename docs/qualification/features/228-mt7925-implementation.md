@@ -35,7 +35,9 @@ the related MT6897 header:
 | 28 | 1 | Trigger, announced, protection bits 0/1/2 |
 | 29 | 7 | Additional raw fields, zero for observed individual planner |
 
-The host table has 16 entries, not a proven physical silicon limit.
+The Windows host planner has 16 entries. #342 subsequently recovered
+and physically verified the target firmware scheduler has eight rows;
+the host planner capacity is not the device capacity.
 twtPlannerRxNegoResult (0x14017f9d0) calls add on acceptance (4);
 5/6 are negotiation retry, 7 rejects. twtPlannerAddAgrtTbl
 (0x14017e354) uses control 0. twtFillTWTElement (0x14017de90)
@@ -83,7 +85,7 @@ agreement is inferred from this diagnostic format.
 
 ## Native ownership and validation
 
-The shared authority reserves a single slot for the observed 16-entry
+The shared authority reserves a single slot in the recovered eight-entry
 firmware table, with a generation-qualified ticket and exact peer,
 parent activation and BSS revision. Preparation and definitive completion
 use the same application checks. A timeout does not release a slot or
@@ -97,8 +99,9 @@ qualified cleanup rather than assuming an active firmware entry.
 The native codec covers individual implicit station agreements and exact
 representable duration conversion. Broadcast, explicit recurrence, AP,
 live nudge, firmware cleanup scope and actual transport/clock/ACK routing
-are not established. Physical installation, wake and recovery validation
-remain #342. Tests exercise wire vectors, all 1024 combinations of slot,
+are not established. The live disconnected scheduler table and command/TSF paths were
+qualified under #342; associated installation, wake and recovery
+validation remain. See [the current #342 qualification](../twt-live-mt7925.md). Tests exercise wire vectors, all 512 supported combinations of slot,
 flow and flags, malformed inputs, ownership and stale-ticket rejection,
 slot reuse, counteroffers, TSF reports and pause/resume with full TSF.
 
