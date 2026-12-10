@@ -1370,10 +1370,11 @@ mod exchange {
     use wireless_mt7925::{
         descriptor::{Buffer, RawDescriptor},
         dma_link::{DmaLink, Mapping, Owners, Platform},
+        mcu_rx::Sequencer,
         pci::{RingKind, RingMemory},
         ring::{Io, Ring, Slot as DmaSlot},
-        session::{Event, Session},
-        transport::{self, SessionTransport},
+        session::Session,
+        transport::{self, Observation, SessionTransport},
         twt_dialog::{ExchangeFailure, TsfBinding},
     };
 
@@ -1426,6 +1427,7 @@ mod exchange {
         writes: Vec<Vec<u8>>,
         events: Vec<u8>,
         clock: u64,
+        ingress: Option<Sequencer>,
     }
 
     impl Platform for Wire {
@@ -1466,14 +1468,28 @@ mod exchange {
                 .get_mut(..packet.len())
                 .ok_or("scratch")?
                 .copy_from_slice(&packet);
+            let ingress = self.ingress.as_mut().ok_or("ingress")?;
+            let origin = if ingress.boundary().epoch() == epoch {
+                ingress.stamp(RingKind::RxMcu, self.clock)
+            } else {
+                Sequencer::new(
+                    epoch,
+                    Clock {
+                        domain: epoch.device,
+                        hz: nz(1000),
+                    },
+                )
+                .stamp(RingKind::RxMcu, self.clock)
+            }
+            .map_err(|_| "ingress stamp")?;
             Ok(Some(transport::Received {
-                epoch,
+                origin,
                 len: packet.len(),
             }))
         }
 
-        fn event(&mut self, event: Event<'_>) -> Result<(), Self::Error> {
-            self.events.push(event.id);
+        fn event(&mut self, event: Observation<'_>) -> Result<(), Self::Error> {
+            self.events.push(event.event().id);
             Ok(())
         }
     }
@@ -1510,6 +1526,13 @@ mod exchange {
             &mut fw_slots,
             Backend::default(),
         )?;
+        wire.ingress = Some(Sequencer::new(
+            epoch,
+            Clock {
+                domain: epoch.device,
+                hz: nz(1000),
+            },
+        ));
         let mut session = Session::new(epoch);
         let mut scratch = [0; 128];
         let mut link = checked(DmaLink::new(&mut mcu, &mut firmware, wire))?;
