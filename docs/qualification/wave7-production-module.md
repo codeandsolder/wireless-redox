@@ -1123,3 +1123,44 @@ rebuilt as an external module against the unchanged retained guest
 kernel, using CONFIG_QRTR=m for that module only. Evidence:
 qrtr-timer-kernel.log, qrtr-timer-x86.log, qrtr-timer-kvm.log,
 arm64-startup-trace.log, arm64-startup-trace-stack.log.
+
+## 2026-12-10 — bounded asynchronous startup and real firmware replay
+
+A monotonic Wait owner bounds unsolicited QRTR service, peer capability,
+memory request/ready, firmware-ready and HIF group barrier waits.
+Each wait has one absolute deadline; irrelevant packets and wakes cannot
+renew it. Phase transitions replace it; a satisfied HIF barrier wins over
+a stale timer. The WLFW lane identifies the wait only when no command is
+in flight. Existing command, HTC and refill clocks remain independent.
+The existing delayed-work timer selects the earliest deadline. Expiry
+invalidates the group rather than retrying or claiming a physical fence.
+The read-only startup_wait_ms parameter defaults to 60000 ms and must
+be nonzero before family registration. No polling was introduced.
+
+Final focused tests: 138/138 (105 CE owner, 8 firmware boot, 3 wait,
+10 transport, 12 WLFW), strict Clippy passed. Combined fe1c4673501e7f5502b581b043ce7af1a5a45ed3
+linked the complete ARM64 coldboot module on the retained ordinary
+OpenWrt target: 2855 measured frames, maximum 2048 bytes. modinfo
+confirms the uint parameter. This is a link/stack control, not an
+admissible image; retain the exact #404 b422395b source pin mid-build.
+
+The new firmware_selection_inspect example uses the production Selector,
+Transfer and Session against an extracted firmware root. Each encoded
+QMI data TLV must match the selected immutable file bytes, with correlated
+local ACKs advancing the transfer extent. Actual stock Wave7 identities
+(IPQ5332 PD1 c000000.wifi chip 0 board 0xffffffff; QCN6432 PD2
+soc@0:wifi chip 0 board 0xff) are in nandroot-trial-20261109/openwrt-capture.txt.
+The unchanged retained OpenWrt root from wr-package-20261210-0713 was used.
+
+IPQ5332: regulatory 25656 bytes / 5 segments, board 63488 / 11,
+calibration 63488 / 11 (152632 bytes / 27 total).
+QCN6432: INI 691 / 1, regulatory 25656 / 5, board 100352 / 17,
+calibration 100352 / 17 (227051 bytes / 40 total).
+Both offline runs passed: 379683 bytes, 67 exact encoded segments.
+Example strict Clippy passed. This checks one retained package root,
+not both RF image variants or a real firmware ACK. Worker evidence:
+firmware-selection-inputs.sha256, firmware-selection-ipq.log,
+firmware-selection-qcn.log, firmware-selection-clippy.log,
+startup-wait-final-tests.log, startup-wait-final-clippy.log,
+arm64-startup-waits-final.log, arm64-startup-waits-final-stack.log,
+startup-waits-module-evidence.txt.
