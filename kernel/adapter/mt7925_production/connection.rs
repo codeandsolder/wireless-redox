@@ -1271,7 +1271,7 @@ where
     G: Send + 'static,
     S: terminal::Sink,
 {
-    pub(crate) fn execute(mut self) -> DResult<()> {
+    pub(crate) fn execute(&mut self) -> DResult<()> {
         self.transport
             .accept_command(&mut self.request, &self.board)
     }
