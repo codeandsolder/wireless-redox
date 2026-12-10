@@ -170,6 +170,37 @@ fn config_and_spectral_wire() -> Result<(), db::Error> {
     Ok(())
 }
 
+const fn invalid_releases(
+    d0: wire::Descriptor,
+    d1: wire::Descriptor,
+) -> [[wire::Descriptor; 2]; 5] {
+    [
+        [d0, d0],
+        [
+            d0,
+            wire::Descriptor {
+                cookie: d1.cookie | (1 << 19),
+                ..d1
+            },
+        ],
+        [d0, wire::Descriptor { manager: 1, ..d1 }],
+        [
+            d0,
+            wire::Descriptor {
+                address: d1.address | (1 << 32),
+                ..d1
+            },
+        ],
+        [
+            d0,
+            wire::Descriptor {
+                address: 0x6000,
+                ..d1
+            },
+        ],
+    ]
+}
+
 #[test]
 fn release_is_atomic_and_tail_is_not_completion() -> Result<(), String> {
     let backend = Backend::default();
@@ -178,8 +209,8 @@ fn release_is_atomic_and_tail_is_not_completion() -> Result<(), String> {
         backend.clone(),
     ));
     let mut slots = [db::Slot::default(), db::Slot::default()];
-    let mut owner = db::Owner::new(&mut ring, RADIO, CAP, CONFIG, &mut slots, 2)
-        .map_err(|e| format!("{e:?}"))?;
+    let mut owner =
+        db::Owner::new(&mut ring, RADIO, CAP, CONFIG, &mut slots).map_err(|e| format!("{e:?}"))?;
     backend.0.borrow_mut().fail = true;
     let mut a = Some(buffer(0x4000, 10));
     assert_eq!(owner.post(&mut a), Err(db::PostError::Io(())));
@@ -190,10 +221,7 @@ fn release_is_atomic_and_tail_is_not_completion() -> Result<(), String> {
     let d1 = owner
         .post(&mut Some(buffer(0x5000, 11)))
         .map_err(|e| format!("{e:?}"))?;
-    assert_eq!(
-        backend.0.borrow().writes[0].1,
-        [0, 0x40, 0, 0, 0, 0, 0, 0x80]
-    );
+    assert_eq!(backend.0.borrow().writes[0].1, [0, 0x40, 0, 0, 0, 0, 0, 0]);
     assert_eq!(backend.0.borrow().heads, [2, 4]);
     backend.0.borrow_mut().tail = 4;
     assert_eq!(owner.refresh().map_err(|e| format!("{e:?}"))?, 2);
@@ -203,16 +231,7 @@ fn release_is_atomic_and_tail_is_not_completion() -> Result<(), String> {
         Err(db::PostError::Owner(db::Error::Full))
     );
     let mut delivered = Vec::new();
-    for batch in [
-        [d0, d0],
-        [
-            d0,
-            wire::Descriptor {
-                address: 0x6000,
-                ..d1
-            },
-        ],
-    ] {
+    for batch in invalid_releases(d0, d1) {
         let packet = release_packet(&batch)?;
         let event = parse_release(&packet)?;
         assert_eq!(
@@ -533,8 +552,7 @@ fn retirement_requires_exact_physical_fence() -> Result<(), String> {
     ));
     let mut slots = [db::Slot::default(), db::Slot::default()];
     let mut owner = Some(
-        db::Owner::new(&mut ring, RADIO, CAP, CONFIG, &mut slots, 0)
-            .map_err(|e| format!("{e:?}"))?,
+        db::Owner::new(&mut ring, RADIO, CAP, CONFIG, &mut slots).map_err(|e| format!("{e:?}"))?,
     );
     let mut overlaps = Some(buffer(0x1000, 3));
     assert_eq!(
@@ -567,6 +585,32 @@ fn retirement_requires_exact_physical_fence() -> Result<(), String> {
     assert_eq!(recovered, [42]);
     assert!(Rc::ptr_eq(&original.0, &backend.0));
     assert!(owner.is_none());
+    let next_radio = Radio {
+        boot: BootIdentity {
+            generation: NonZeroU64::MIN.saturating_add(1),
+            ..RADIO.boot
+        },
+        ..RADIO
+    };
+    let mut new_ring = Some(Source::new(
+        Geometry::new(3, 8).map_err(|e| format!("{e:?}"))?,
+        Backend::default(),
+    ));
+    let mut next = db::Owner::new(&mut new_ring, next_radio, CAP, CONFIG, &mut slots)
+        .map_err(|e| format!("{e:?}"))?;
+    let descriptor = next
+        .post(&mut Some(buffer(0x4000, 99)))
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(descriptor.cookie, 0);
+    let packet = release_packet(&[descriptor])?;
+    let event = parse_release(&packet)?;
+    assert_eq!(
+        next.release(RADIO, event, |b, _| recovered.push(b.buffer.owner)),
+        Err(db::Error::Identity)
+    );
+    next.release(next_radio, event, |b, _| recovered.push(b.buffer.owner))
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(recovered, [42, 99]);
     Ok(())
 }
 
@@ -587,7 +631,6 @@ fn sounding_release_delivers_metadata_with_original_mapping() -> Result<(), Stri
         },
         CONFIG,
         &mut slots,
-        0,
     )
     .map_err(|e| format!("{e:?}"))?;
     owner
@@ -635,5 +678,115 @@ fn sounding_release_delivers_metadata_with_original_mapping() -> Result<(), Stri
         owner.release(RADIO, event, |_, _| {}),
         Err(db::Error::Release)
     );
+    Ok(())
+}
+
+#[test]
+fn wave7_dma_aperture_rejects_high_and_crossing_extents() -> Result<(), String> {
+    let backend = Backend::default();
+    let mut ring = Some(Source::new(
+        Geometry::new(3, 8).map_err(|e| format!("{e:?}"))?,
+        backend,
+    ));
+    let mut slots = [db::Slot::default(), db::Slot::default()];
+    for config in [
+        wire::Config {
+            base: 0xffff_fff0,
+            ..CONFIG
+        },
+        wire::Config {
+            head: 1 << 32,
+            ..CONFIG
+        },
+        wire::Config {
+            tail: 1 << 37,
+            ..CONFIG
+        },
+    ] {
+        assert!(matches!(
+            db::Owner::new(&mut ring, RADIO, CAP, config, &mut slots),
+            Err(db::Error::Geometry)
+        ));
+        assert!(ring.is_some());
+    }
+    let mut owner =
+        db::Owner::new(&mut ring, RADIO, CAP, CONFIG, &mut slots).map_err(|e| format!("{e:?}"))?;
+    for address in [0xffff_ffc0, 1 << 32, 1 << 37] {
+        let mut input = Some(buffer(address, 17));
+        assert_eq!(
+            owner.post(&mut input),
+            Err(db::PostError::Owner(db::Error::Geometry))
+        );
+        assert!(input.is_some());
+    }
+    let last = owner
+        .post(&mut Some(buffer(0xffff_ff00, 18)))
+        .map_err(|e| format!("{e:?}"))?;
+    let packet = release_packet(&[last])?;
+    let mut delivered = None;
+    owner
+        .release(RADIO, parse_release(&packet)?, |r, _| {
+            delivered = Some(r.buffer.owner);
+        })
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(delivered, Some(18));
+    Ok(())
+}
+
+#[test]
+fn all_oem_contexts_are_used_once_without_aliasing() -> Result<(), String> {
+    // One slot, one mapping: the exact same physical address is reused
+    // after each returned event. Exercise the entire actual wire domain.
+    let backend = Backend::default();
+    let mut ring = Some(Source::new(
+        Geometry::new(2, 8).map_err(|e| format!("{e:?}"))?,
+        backend.clone(),
+    ));
+    let mut slots = [db::Slot::default()];
+    let mut owner = db::Owner::new(
+        &mut ring,
+        RADIO,
+        wire::Capability { entries: 2, ..CAP },
+        wire::Config {
+            entries: 2,
+            responses: 1,
+            ..CONFIG
+        },
+        &mut slots,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let mut input = Some(buffer(0x4000, 19));
+    let mut packet = release_packet(&[wire::Descriptor {
+        address: 0x4000,
+        cookie: 0,
+        manager: 0,
+    }])?;
+    let mut seen = vec![false; 1 << 19];
+    for _ in 0..seen.len() {
+        let desc = owner.post(&mut input).map_err(|e| format!("{e:?}"))?;
+        let index = usize::try_from(desc.cookie).map_err(|e| e.to_string())?;
+        assert!(!seen[index]);
+        seen[index] = true;
+        // Extract the real published bytes rather than manufacturing a
+        // different descriptor for the release.
+        {
+            let mut state = backend.0.borrow_mut();
+            let (_, bytes) = state.writes.pop().ok_or("missing posted descriptor")?;
+            packet[32..40].copy_from_slice(&bytes);
+            state.tail = state.heads.pop().ok_or("missing published head")?;
+        }
+        owner.refresh().map_err(|e| format!("{e:?}"))?;
+        owner
+            .release(RADIO, parse_release(&packet)?, |r, _| {
+                input = Some(r.buffer);
+            })
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    assert!(seen.iter().all(|&value| value));
+    assert_eq!(
+        owner.post(&mut input),
+        Err(db::PostError::Owner(db::Error::Exhausted))
+    );
+    assert!(input.is_some());
     Ok(())
 }

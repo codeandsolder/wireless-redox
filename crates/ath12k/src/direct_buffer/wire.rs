@@ -119,9 +119,9 @@ pub(super) fn words<const N: usize>(tlv: Tlv<'_>, tag: u16) -> Result<[u32; N], 
 /// Exact address and opaque context returned in a direct-buffer descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Descriptor {
-    /// 40-bit streaming DMA address.
+    /// Raw 40-bit address field; the admitted Wave7 owner uses 32 bits.
     pub address: u64,
-    /// 20-bit software context echoed by firmware.
+    /// Raw bits 12..31 of the high word; the OEM uses bits 12..30 only.
     pub cookie: u32,
     /// Four-bit return manager.
     pub manager: u8,

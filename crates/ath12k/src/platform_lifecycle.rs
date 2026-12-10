@@ -69,6 +69,21 @@ impl Admission {
         Ok(OwnedActivity { owner, identity })
     }
 
+    /// Admit an operation whose original owner can wake a paused producer
+    /// when its final activity returns. A borrowed owner avoids a reference
+    /// count on the hot path; an owned reference spans queued preparation.
+    ///
+    /// # Errors
+    /// Rejects paused or closed admission, or an exhausted counter.
+    pub fn enter_notified<A: AsRef<Self> + DrainWake>(
+        owner: A,
+    ) -> Result<NotifiedActivity<A>, AdmissionError> {
+        let admission = owner.as_ref();
+        admission.acquire()?;
+        let identity = core::ptr::from_ref(admission).addr();
+        Ok(NotifiedActivity { owner, identity })
+    }
+
     fn acquire(&self) -> Result<(), AdmissionError> {
         let mut state = self.state.load(Ordering::Acquire);
         loop {
@@ -167,6 +182,42 @@ impl<A: Deref<Target = Admission>> Drop for OwnedActivity<A> {
         let admission = &*self.owner;
         if core::ptr::from_ref(admission).addr() == self.identity {
             admission.state.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+/// Queue the original serialized recovery worker when the final admitted
+/// activity returns during a reversible pause. Implementations must not
+/// wait for that worker or access the producer's resources.
+pub trait DrainWake {
+    /// Notify the original pause consumer.
+    fn wake_drained(&self);
+}
+
+impl<T: DrainWake + ?Sized> DrainWake for &T {
+    fn wake_drained(&self) {
+        T::wake_drained(self);
+    }
+}
+
+/// A producer activity that wakes exactly on the last return during
+/// a reversible pause. The owner must retain the original stable barrier.
+/// The pause consumer must install its notification before pausing and
+/// check its token for already-drained admission.
+#[derive(Debug)]
+#[must_use = "retain through the last access to the original resources"]
+pub struct NotifiedActivity<A: AsRef<Admission> + DrainWake> {
+    owner: A,
+    identity: usize,
+}
+
+impl<A: AsRef<Admission> + DrainWake> Drop for NotifiedActivity<A> {
+    fn drop(&mut self) {
+        let admission = self.owner.as_ref();
+        if core::ptr::from_ref(admission).addr() == self.identity
+            && admission.state.fetch_sub(1, Ordering::AcqRel) == (PAUSED | 1)
+        {
+            self.owner.wake_drained();
         }
     }
 }
