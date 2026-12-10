@@ -2321,3 +2321,48 @@ introduce a production flush write as a substitute for missing drainage.
 The remaining investigation must establish the other TQM/WBM/REO
 aggregate-idle prerequisites and independent interconnect isolation;
 RXDMA producer state across OFF remains unavailable through host MMIO.
+
+### Entire REO cache command qualification (mode 21)
+
+The stock Wi-Fi 7 HAL encoder accepts NEED_STATUS and FLUSH_ALL,
+encoding TLV tag 283, body length 36, command number 1, bit 16
+of the command header and bit 14 of flush info0. The whole-cache
+command uses no queue address. The mode 21 experiment submits this
+command before both firmware OFF operations, after the peer gates
+and REO retirement producers have stopped. It retains the original
+pending slot and observes only new status-ring entries, without
+advancing the hardware tail. Both command rings originally had
+head 0, and both status rings head/tail 0.
+
+Both radios produced exactly the same 48-byte descriptor (first five
+words 0x9236, 0, 0x10001, 0, 0x4000; remaining words zero).
+Both returned a new tag-287 completion, length 104, uniform header
+0x08000001 (execution status 2, Failed, command 1), flush info0
+zero. Both block-info reads at 0xa38d48 remained zero. Thus transport
+and correlation worked but entire-cache invalidation did not.
+The captured status prefix tests the native decoder and pending-slot
+ownership without pretending the reserved payload tail was captured.
+No cache-block or allocation-retirement witness is created.
+
+REO configuration at 0xa38d74 remained 0x8609ff; 0xa38d78 and
+0xa3a040/4c/58/5c/60/64 remained zero across OFF and CE joins.
+0xa3a038 was 0x8018 and 0x12038 respectively. Ordinary WBM parser
+cache-1 flush still completed, but aggregate UMAC idle exhausted
+2000 polls at 0x14 (WBM 0x174fff, idle sequence zero).
+Source 5349308b, candidate SHA256
+eeb993c73829856e774b9ad8177343b66d456392aa642ae65572d4eb9f962ab9.
+Receipt wave7-fence-354-20261210-fw-reo-flush/cycle.txt SHA256
+6dcc9c676bef37fe8e72f5bb0d33e47c55d1b17d79a0af27b3bca61d1f340556.
+11682 complete events, no early coherent frees, 19/22 early streaming
+unmaps, 180 later coherent frees/member. Stock AP and original boot
+restored and lease released.
+
+For comparison only, the older Qualcomm QCA6490 generated
+reo_flush_cache.h specifies whole-cache flush implicitly blocks the
+cache until an unblock-cache command; the other flags are ignored.
+Do not assume bit 13 is required or infer Wave7 support from that
+older layout. Exact Wave7 reasons for execution failure remain unknown.
+The 0xa38d74 register is configuration, not a count of pending cache
+entries. The next investigation should resolve exact aggregate
+idle-request progression, REO command prerequisites and remaining WBM
+admission/credit dependencies before introducing another write.

@@ -358,3 +358,76 @@ fn replay_configuration_holds_queue_until_correlated_completion() -> Result<(), 
     assert!(matches!(queue.state(), State::DeletePending { .. }));
     Ok(())
 }
+
+#[test]
+fn physical_entire_cache_flush_failure_is_correlated_not_retirement() -> Result<(), TestError> {
+    let capture = include_str!("fixtures/wave7-reo-flush-all.txt");
+    let field = |line: &str, key: &str| {
+        line.split_whitespace()
+            .find_map(|part| part.strip_prefix(key))
+            .map(str::to_owned)
+            .ok_or(TestError::Stage)
+    };
+    let hex = |word: &str| u32::from_str_radix(word, 16).map_err(|_| TestError::Stage);
+    for (device, member) in [(1, "c000000.wifi"), (2, "soc@0:wifi")] {
+        let find = |kind: &str| {
+            capture
+                .lines()
+                .find(|line| line.contains(kind) && line.contains(member))
+                .ok_or(TestError::Stage)
+        };
+        let command = find("reo-flush-command")?;
+        let result = find("reo-flush-result")?;
+        let words = field(command, "words=")?;
+        let bytes = words
+            .split(':')
+            .map(hex)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            Command::FlushEntireCache.encode(header(1, true)?)?,
+            bytes.as_slice()
+        );
+        assert_eq!(field(result, "len=")?, "104");
+        // The receipt records the observed payload prefix, not its reserved tail.
+        let mut prefix = [0; 12];
+        for (index, key) in ["header=", "timestamp=", "info="].into_iter().enumerate() {
+            prefix[index * 4..index * 4 + 4]
+                .copy_from_slice(&hex(&field(result, key)?)?.to_le_bytes());
+        }
+        let status = reo::Status::parse(Kind::FlushCache.status_tag(), &prefix)?;
+        assert_eq!(status.outcome(), Outcome::Failed);
+        assert_eq!(status.number(), nz(1)?);
+        let boot = BootIdentity {
+            device: NonZeroU64::new(device).ok_or(TestError::Stage)?,
+            generation: NonZeroU64::MIN,
+        };
+        let backend = Backend::default();
+        let mut pending: [Option<Pending<()>>; 3] = core::array::from_fn(|_| None);
+        let source = Source::new(Geometry::new(3, 48)?, backend.clone());
+        let mut ring = CommandRing::new(boot, &mut Some((source, pending.as_mut_slice())))?;
+        ring.stage(
+            Command::FlushEntireCache.kind(),
+            Some(()),
+            0,
+            |backend, slot, header| {
+                Backend::write(backend, slot, &Command::FlushEntireCache.encode(header)?)
+                    .map_err(TestError::from)
+            },
+        )
+        .map_err(|_| TestError::Stage)?;
+        assert!(matches!(
+            ring.complete(boot, status),
+            Err(reo::Error::UnpublishedStatus)
+        ));
+        assert_eq!(ring.publish(), 1);
+        backend.consume_published();
+        assert_eq!(ring.refresh()?, 1);
+        let completion = ring.complete(boot, status)?;
+        assert_eq!(completion.status.outcome(), Outcome::Failed);
+        assert!(ring.complete(boot, status).is_err());
+    }
+    Ok(())
+}
