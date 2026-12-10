@@ -518,24 +518,65 @@ pub(crate) unsafe fn register_platform<B: ath12k_production::Frontend>(
     unsafe { ath12k_production::register(kernel::c_str!("wireless_ath12k_native"), module) }
 }
 
-/// Per-member upper operations, provided by the original MAC/control
-/// owner. Neither WLFW phase transitions nor physical HIF startup are
-/// duplicated here. All calls occur in the original serialized worker.
+/// Per-member upper owners. The common boot control captures the original
+/// firmware profile and performs the single publication transaction;
+/// concrete MAC/control code supplies only its actual frontend and routes.
 pub(crate) trait RuntimeUpper: Send + 'static {
     type Protocol: htc::Protocol;
+    type Frontend: Frontend<Published, RequestBuffer> + Send + 'static;
+
     fn target(&mut self, target: wireless_ath12k::qmi_target::TargetResponse<'_>) -> Result;
-    fn runtime(&mut self, hif: &hif_start::Owner<Self::Protocol>) -> Result<bool>;
+    /// Actual implemented host capabilities, not firmware service bits.
+    fn capabilities(&self) -> (Common, &[Combination]);
+    fn allow_eht(&self) -> bool;
+
+    /// Allocate the original private frontend. Do not expose callbacks or
+    /// start work before the exact common inventory reservation exists.
+    fn frontend(
+        &mut self,
+        profile: &Published,
+        controller: htc::Controller<Self::Protocol>,
+    ) -> Result<Self::Frontend>;
+
+    /// Bind the actual original producers to this exact reserved wiphy.
+    /// The group upper owner must retain and join every producer, including
+    /// partial bindings on failure. No second registration, no hardware
+    /// operation under Core, and no lock held across Linux projection.
+    fn bind(
+        &mut self,
+        family: &Family<Self::Frontend>,
+        registration: &RadioRegistration<Self::Frontend, super::regdb::Global>,
+        hif: &hif_start::Owner<Self::Protocol>,
+    ) -> dispatch::Result<()>;
+
+    /// Further progress of original upper firmware owners. The published
+    /// profile remains the same throughout this boot. An absent/expired
+    /// RF program continues to report a closed channel inventory.
+    fn runtime(&mut self, hif: &hif_start::Owner<Self::Protocol>, id: WiphyId) -> Result<bool>;
+
     fn decap(&self) -> wireless_ath12k::wmi_init::Decap;
     fn logging(&self) -> bool;
 }
 
-/// Actual Wave7 host capability policy and asynchronous fault routing.
-/// The original WLFW owner substitutes the device's retained DT memory
-/// mode before encoding the host capability command.
-pub(crate) struct BootControl<U> {
+enum MemberPublication<F> {
+    Booting,
+    // Failed reservation retains the original unexposed input here;
+    // after reservation, the group publication slot owns it instead.
+    Publishing(Option<(Published, F)>),
+    Live(WiphyId),
+}
+
+/// Actual Wave7 host capability policy, one original boot publication
+/// and asynchronous fault routing. The original WLFW owner substitutes
+/// the retained DT memory mode before encoding host capabilities.
+pub(crate) struct BootControl<U: RuntimeUpper> {
     binding: Binding,
     model: Option<KVec<u8>>,
     fault: Arc<dyn ath12k_production::FaultSignal>,
+    family: Family<U::Frontend>,
+    publications: Publications<U::Frontend, super::regdb::Global>,
+    net: genl::Net,
+    publication: MemberPublication<U::Frontend>,
     upper: U,
 }
 
@@ -543,6 +584,9 @@ impl<U: RuntimeUpper> BootControl<U> {
     fn new(
         binding: Binding,
         fault: Arc<dyn ath12k_production::FaultSignal>,
+        family: Family<U::Frontend>,
+        publications: Publications<U::Frontend, super::regdb::Global>,
+        net: genl::Net,
         upper: U,
     ) -> Result<Self> {
         let model = match binding.rf.chip() {
@@ -553,8 +597,44 @@ impl<U: RuntimeUpper> BootControl<U> {
             binding,
             model,
             fault,
+            family,
+            publications,
+            net,
+            publication: MemberPublication::Booting,
             upper,
         })
+    }
+
+    /// The serialized WLFW runtime callback is the sole publisher. No
+    /// Linux projection or Core registration occurs under the HIF mutex.
+    #[inline(never)]
+    fn publish(&mut self, hif: &hif_start::Owner<U::Protocol>) -> Result {
+        let (common, combinations) = self.upper.capabilities();
+        let profile = Published::capture(
+            self.binding,
+            hif,
+            self.upper.allow_eht(),
+            common,
+            combinations,
+        )?;
+        let controller = hif.with_runtime(|runtime| Ok(runtime.controller.clone()))?;
+        let frontend = self.upper.frontend(&profile, controller)?;
+        self.publication = MemberPublication::Publishing(Some((profile, frontend)));
+        let MemberPublication::Publishing(input) = &mut self.publication else {
+            return Err(EINVAL);
+        };
+        // SAFETY: this method is called only from the original serialized
+        // WLFW runtime startup gate. The original upper producer routes
+        // are bound before attachment and recovery retains failed slots.
+        let id = unsafe {
+            self.publications
+                .publish(&self.family.core, &self.net, input, |registration| {
+                    self.upper.bind(&self.family, registration, hif)
+                })
+        }
+        .map_err(|error| Error::from_errno(error.linux()))?;
+        self.publication = MemberPublication::Live(id);
+        Ok(())
     }
 }
 
@@ -577,7 +657,14 @@ impl<U: RuntimeUpper> super::wlfw::Control for BootControl<U> {
         if self.binding.boot != hif.boot() {
             return Err(EINVAL);
         }
-        self.upper.runtime(hif)
+        match self.publication {
+            MemberPublication::Booting => {
+                self.publish(hif)?;
+                Ok(true)
+            }
+            MemberPublication::Publishing(_) => Err(EBUSY),
+            MemberPublication::Live(id) => self.upper.runtime(hif, id),
+        }
     }
 
     fn decap(&self) -> wireless_ath12k::wmi_init::Decap {
@@ -606,28 +693,51 @@ impl<U: RuntimeUpper> super::wlfw::Control for BootControl<U> {
     }
 }
 
-/// Construct the original physical group, actual QMI/HIF owners, and
-/// concrete backend before any firmware or socket publication. Both
-/// callbacks must return private, unexposed owners of the specified boot.
-pub(crate) fn prepare_group<B, U, R>(
+/// Construct the original physical group, actual QMI/HIF owners, common
+/// publication/recovery owner, and concrete backend before any firmware or
+/// socket publication. Both callbacks return private owners of the specified
+/// boot; no independent frontend registration is created by the caller.
+///
+/// # Safety
+/// Upper must own and join every producer for this physical group, including
+/// those installed by RuntimeUpper::bind on partial publication failure.
+/// Platform must implement the qualified real physical fence.
+#[inline(never)]
+pub(crate) unsafe fn prepare_group<B, U, R>(
     group: super::ath12k_platform::ReadyGroup,
+    family: Family<R::Frontend>,
     fault: Arc<dyn ath12k_production::FaultSignal>,
     mut member: impl FnMut(Binding, &super::peer_group::Group) -> Result<(R::Protocol, R)>,
     platform: impl FnMut(BootIdentity, &super::platform_resources::Owner) -> Result<B>,
     upper: U,
-) -> Result<super::recovery::Group<B, R::Protocol, U>>
+) -> Result<
+    super::recovery::Group<B, R::Protocol, GroupRecovery<R::Frontend, super::regdb::Global, U>>,
+>
 where
     B: super::recovery::Platform,
     U: super::recovery::GroupUpper,
     R: RuntimeUpper,
 {
     let peers = group.peers();
+    let net = genl::Net::initial()?;
+    // SAFETY: the caller provides the exact group upper producer owner.
+    let (publications, recovery) = unsafe { Publications::new(&group, upper) }?;
     group
         .prepare(|binding| {
             let (protocol, runtime) = member(binding, &peers)?;
-            Ok((protocol, BootControl::new(binding, fault.clone(), runtime)?))
+            Ok((
+                protocol,
+                BootControl::new(
+                    binding,
+                    fault.clone(),
+                    family.clone(),
+                    publications.clone(),
+                    net.clone(),
+                    runtime,
+                )?,
+            ))
         })?
-        .bind(platform, upper, fault)
+        .bind(platform, recovery, fault)
 }
 
 /// Shared bus registration and family owner, using the same lifecycle
@@ -713,6 +823,7 @@ impl<F, G> Publications<F, G> {
             GroupRecovery {
                 publications,
                 upper,
+                upper_drained: false,
             },
         ))
     }
@@ -804,6 +915,7 @@ impl<F, G> Publications<F, G> {
 pub(crate) struct GroupRecovery<F, G, U> {
     publications: Publications<F, G>,
     upper: U,
+    upper_drained: bool,
 }
 
 impl<F: Frontend<Published, RequestBuffer>, G, U: super::recovery::GroupUpper>
@@ -829,7 +941,10 @@ impl<F: Frontend<Published, RequestBuffer>, G, U: super::recovery::GroupUpper>
         if proof.quiesced().inventory() != &self.publications.0.inventory {
             return Err(EINVAL);
         }
-        self.upper.drain(proof)?;
+        if !self.upper_drained {
+            self.upper.drain(proof)?;
+            self.upper_drained = true;
+        }
         self.publications.for_each(|owner| {
             // SAFETY: original upper join and drain have completed, and
             // the exact complete physical fence was checked above.
