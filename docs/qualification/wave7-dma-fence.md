@@ -3090,3 +3090,13 @@ No register write or replacement DMA allocation is performed by the
 verification operation. The original cookie directory contents and
 packet reconstruction remain #243's responsibility. The new check
 is not an independent terminal DMA isolation receipt.
+
+Final hosted regression at 133b20f4: 165/165 (ce_owner 124,
+reo_descriptor 4, reo_peer 10, srng_restore 7, umac_host 4,
+umac_recovery 16). Actual ARM64 Kbuild passed: adapter 2046 frames,
+max 2016 B; portable ath12k 963 frames, max 1952 B. New paired
+verification 128 B, powered callback 448 B, common setting verifier
+256 B, UMAC adapter 176 B, lookup adapter 240 B. The temporary
+TID entrypoint witness (required because the combined baseline has no
+concrete caller yet) was restored after compilation. Final logs and
+witness: coordinator `admissions/wave7-lut-recovery-20261210/`.
