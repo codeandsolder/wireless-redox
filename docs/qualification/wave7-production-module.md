@@ -1330,3 +1330,15 @@ x7-reset-irq.txt contains comparative disassembly. Handoff:
 #354 issue comments 7591045393 and 7591330753; #272 comment
 7591046211. No hardware accessed; #354 physical notification and
 independent DMA/fabric exclusion still require proof.
+
+Final corrected source 8c7796d7 linked in the original target ABI.
+Stack gate PASS: 2937 measured frames, maximum 2048 B. Direct
+928 B, hybrid 1568 B, report_reset 80 B. All 329 other imports
+resolve against retained Module.symvers; __this_module awaits the
+production entry. Object SHA256 module.o
+1952be9dd4ddf019fd7a9dc870fc101e0035e20b01dffa9227ca3ade36903dc0,
+composite
+143e4cf6136d1bcefe5e29137a152d009fd7079da8cc071c0fb3664162bab466.
+Additional evidence reset-irq-arm64-revised.log,
+reset-irq-stack-revised.log, reset-irq-undefined.txt,
+reset-irq-unresolved.txt, reset-irq-object.sha256.
