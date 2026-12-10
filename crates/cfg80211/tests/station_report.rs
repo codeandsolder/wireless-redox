@@ -652,7 +652,7 @@ fn verify_mixed_scalars(attrs: &[Attr<'_>]) -> Test {
     Ok(())
 }
 
-fn observed_he_rate() -> wireless_mac80211::rate_quality::Rate {
+const fn observed_he_rate() -> wireless_mac80211::rate_quality::Rate {
     use core::num::NonZeroU32;
     use wireless_mac80211::rate_quality::{Format, Index, Mode, Phy, Rate};
     Rate {
