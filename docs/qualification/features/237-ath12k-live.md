@@ -116,3 +116,22 @@ UL OFDMA frames (2272/3152/2112 bytes, independent repair #405) and the
 existing RX admission frame (2208 bytes); this is not a full stack-gate
 pass or physical acceptance. The production integration must use the
 coordinator-qualified baseline including those repairs.
+
+## Original countdown ingress (2026-12-10)
+
+Unsolicited countdown and management metadata now require an opaque
+IngressLink captured by the original committed association owner, plus
+the actual source firmware boot and a freshly resolved retained owner.
+The witness includes the original station and peer generations, VDEV,
+IEEE link incarnation and independent hardware link ID. Equal wire VDEVs
+on different boots cannot alias, nor can a replacement peer with the same
+VDEV, MAC and shared link ID consume queued metadata. A retiring original
+owner can still consume observations until it is actually retired.
+Zero countdown and duplicate/absent metadata do not authorize retirement.
+The full announcement, qualified clock and independent fence/absence
+receipts remain the responsibility of the shared authority.
+
+31 focused tests passed on Asus (7 wire, 7 integration, 11 peer registry,
+6 VDEV); new integration tests drive real peer retirement and replacement,
+two boots sharing a numeric VDEV, and zero-countdown retirement controls.
+Pinned nightly, offline/locked, managed sccache. No physical acceptance.

@@ -7,7 +7,7 @@
 
 use crate::{
     peer,
-    transport::{Radio, VifTarget},
+    transport::{BootIdentity, Radio, VifTarget},
     vdev,
     wmi::{Message, MessageId, Tag, Tlvs},
     wmi_vdev,
@@ -154,12 +154,13 @@ impl<'a> AssociationLink<'a> {
         self.binding
     }
 
-    /// Original hardware link, independent of the IEEE link number.
+    /// Capture the exact retained association, peer and firmware identity
+    /// at ingress, before queuing or losing the original routing context.
     #[must_use]
-    pub const fn hardware(self) -> HardwareBinding {
-        HardwareBinding {
+    pub fn ingress(self) -> IngressLink {
+        IngressLink {
             binding: self.binding,
-            hardware_link: self.hardware_link,
+            route: Route::from(self),
         }
     }
 
@@ -317,25 +318,25 @@ impl Countdown {
         })
     }
 
-    /// Bind the event to the original retained link. The ingress owner must
-    /// supply the actual resolved VIF, not stamp a stale event with the
-    /// newest incarnation. The notice is only one entry, not a complete
+    /// Bind the event to the original retained link and source firmware boot.
+    /// The ingress owner must preserve the identity captured on receipt, not
+    /// stamp a queued event with the newest incarnation. The notice is only one entry, not a complete
     /// announcement; it cannot cancel other links' pending deadlines.
     ///
     /// # Errors
     /// Wrong or stale firmware route or shared link.
     pub fn notice(
         self,
-        original: Binding,
-        ingress: Binding,
-        authority: &Authority,
+        source: BootIdentity,
+        original: IngressLink,
+        current: AssociationLink<'_>,
     ) -> Result<Notice, Error> {
-        original.retained(authority)?;
-        if ingress != original || self.vdev != original.vif.vdev {
+        original.validate(source, current)?;
+        if self.vdev != original.binding.vif.vdev {
             return Err(Error::Identity);
         }
         Ok(Notice {
-            id: original.link,
+            id: original.binding.link,
             count: self.count,
         })
     }
@@ -841,14 +842,28 @@ impl QuerySlot {
     }
 }
 
-/// Original firmware hardware link mapping, resolved by the association owner.
-/// The hardware index is not the IEEE link number.
+/// Original retained link identity captured by the ingress owner.
+/// Numeric VDEV, IEEE link and hardware link IDs alone are not generations.
+/// Only a resolved association owner can construct this witness.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct HardwareBinding {
-    /// Original retained VIF and IEEE link incarnation.
-    pub binding: Binding,
-    /// Firmware hardware link identifier.
-    pub hardware_link: u8,
+pub struct IngressLink {
+    binding: Binding,
+    route: Route,
+}
+
+impl IngressLink {
+    /// Original firmware hardware link, independent of the IEEE link number.
+    #[must_use]
+    pub const fn hardware_link(self) -> u8 {
+        self.route.hardware_link
+    }
+
+    fn validate(self, source: BootIdentity, current: AssociationLink<'_>) -> Result<(), Error> {
+        if self.binding.vif.radio.boot != source || self != current.ingress() {
+            return Err(Error::Identity);
+        }
+        Ok(())
+    }
 }
 
 /// Removal countdown conveyed alongside management reception.
@@ -921,24 +936,22 @@ impl<'a> MgmtCountdowns<'a> {
     /// Resolve one unambiguous entry to the original shared link. Neither
     /// missing metadata nor a zero countdown releases any resources.
     ///
-    /// Both bindings must be resolved from the actual source routing
-    /// domain; a management frame can carry metadata about another link.
+    /// The original witness must be captured in the actual source firmware
+    /// routing domain. A management frame can carry metadata about another
+    /// link on that firmware, but not a same-numbered VDEV on another boot.
     ///
     /// # Errors
     /// Stale or changed binding, or more than one matching record.
     pub fn notice(
         self,
-        original: HardwareBinding,
-        current: HardwareBinding,
-        authority: &Authority,
+        source: BootIdentity,
+        original: IngressLink,
+        current: AssociationLink<'_>,
     ) -> Result<Option<Notice>, Error> {
-        original.binding.retained(authority)?;
-        if original != current {
-            return Err(Error::Identity);
-        }
+        original.validate(source, current)?;
         let mut matches = self.entries().filter(|entry| {
             u32::from(entry.vdev) == original.binding.vif.vdev
-                && entry.hardware_link == original.hardware_link
+                && entry.hardware_link == original.hardware_link()
         });
         let Some(entry) = matches.next() else {
             return Ok(None);

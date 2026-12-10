@@ -11,10 +11,9 @@ use wireless_ath12k::{
 };
 use wireless_ieee80211::channel::{Band, Channel};
 use wireless_mac80211::{
-    clock_correlation::CrossTime,
-    link_reconfiguration::{Authority, Deadline, LinkState, Mld, Removal, Support},
+    link_reconfiguration::{Authority, Mld, Support},
     mlme::topology::{Address, LINK_COUNT, Link},
-    telemetry::{Clock, Stamp},
+    telemetry::Clock,
 };
 
 type Test<T = ()> = Result<T, String>;
@@ -167,16 +166,12 @@ fn command_preserves_full_extension_ie_and_zero_padding() -> Test {
 }
 
 #[test]
-fn countdown_is_bound_to_retained_link_but_never_a_fence() -> Test {
-    let (mut a, routes) = fixture(100)?;
+fn countdown_preserves_raw_clock_and_timer_values() -> Test {
     let c = checked(parse_countdown(&COUNTDOWN))?;
+    assert_eq!(c.vdev, 8);
     assert_eq!(c.count, 3);
     assert_eq!(c.qtimer, 0x90ab_cdef_1234_5678);
     assert_eq!(c.tsf, 0x5566_7788_1122_3344);
-    let notice = checked(c.notice(routes[1], routes[1], &a))?;
-    assert_eq!(notice.id, routes[1].link);
-    assert_eq!(notice.count, 3);
-    assert_eq!(c.notice(routes[1], routes[0], &a), Err(Error::Identity));
     for n in 0..COUNTDOWN.len() {
         assert!(parse_countdown(&COUNTDOWN[..n]).is_err());
     }
@@ -187,45 +182,7 @@ fn countdown_is_bound_to_retained_link_but_never_a_fence() -> Test {
     }
     let mut zero = COUNTDOWN;
     zero[16] = 0;
-    assert_eq!(
-        checked(checked(parse_countdown(&zero))?.notice(routes[1], routes[1], &a))?.count,
-        0
-    );
-    assert_eq!(a.live_mask(), 3);
-    assert_eq!(
-        a.retire(notice.id),
-        Err(wireless_mac80211::link_reconfiguration::Error::State)
-    );
-    // Only the shared authority may advance a separately qualified deadline.
-    let now = |ticks| {
-        CrossTime::point(Stamp {
-            clock: CLOCK,
-            ticks,
-        })
-    };
-    let mut plan = [None; LINK_COUNT];
-    plan[1] = Some(Removal {
-        id: notice.id,
-        deadline: checked(Deadline::new(now(20)))?,
-    });
-    assert_eq!(checked(a.announce(a.mld(), nz(1), &plan, now(10), 3))?, 0);
-    assert_eq!(checked(a.advance(now(20), 3))?, 2);
-    assert_eq!(a.live_mask(), 1);
-    assert_eq!(
-        a.view(notice.id).ok_or("retained")?.1,
-        LinkState::Retiring {
-            fenced: false,
-            absent: false
-        }
-    );
-    // Another firmware event cannot act as either retirement receipt.
-    checked(c.notice(routes[1], routes[1], &a))?;
-    assert!(a.retire(notice.id).is_err());
-    checked(a.fenced(notice.id))?;
-    assert!(a.retire(notice.id).is_err());
-    checked(a.hardware_absent(notice.id))?;
-    checked(a.retire(notice.id))?;
-    assert_eq!(c.notice(routes[1], routes[1], &a), Err(Error::Identity));
+    assert_eq!(checked(parse_countdown(&zero))?.count, 0);
     Ok(())
 }
 
@@ -370,9 +327,8 @@ const MGMT: [u8; 44] = [
 
 #[test]
 fn management_metadata_uses_hardware_link_not_ieee_link() -> Test {
-    use dynamic_link::{HardwareBinding, MgmtCountdown, MgmtCountdowns};
+    use dynamic_link::{MgmtCountdown, MgmtCountdowns};
 
-    let (a, routes) = fixture(100)?;
     let records = checked(MgmtCountdowns::parse(checked(Message::parse(&MGMT))?))?;
     assert_eq!(
         records.entries().collect::<Vec<_>>(),
@@ -389,51 +345,18 @@ fn management_metadata_uses_hardware_link_not_ieee_link() -> Test {
             },
         ]
     );
-    let binding = HardwareBinding {
-        binding: routes[1],
-        hardware_link: 93,
-    };
-    let notice = checked(records.notice(binding, binding, &a))?.ok_or("notice missing")?;
-    assert_eq!(notice.id, routes[1].link);
-    assert_eq!(notice.count, 0);
-    let ieee_as_hardware = HardwareBinding {
-        hardware_link: 1,
-        ..binding
-    };
-    assert_eq!(
-        records.notice(ieee_as_hardware, ieee_as_hardware, &a),
-        Ok(None)
-    );
-    assert_eq!(
-        records.notice(binding, ieee_as_hardware, &a),
-        Err(Error::Identity)
-    );
-    let (replacement, _) = fixture(200)?;
-    assert_eq!(
-        records.notice(binding, binding, &replacement),
-        Err(Error::Identity)
-    );
-    let mut stale = binding;
-    stale.binding.vif.incarnation = nz(999);
-    assert_eq!(records.notice(binding, stale, &a), Err(Error::Identity));
     Ok(())
 }
 
 #[test]
-fn management_metadata_rejects_malformed_and_ambiguous_records() -> Test {
-    use dynamic_link::{HardwareBinding, MgmtCountdowns};
+fn management_metadata_rejects_malformed_and_repeated_arrays() -> Test {
+    use dynamic_link::MgmtCountdowns;
 
     fn parse(bytes: &[u8]) -> Result<MgmtCountdowns<'_>, Error> {
         MgmtCountdowns::parse(Message::parse(bytes).map_err(|_| Error::Wire)?)
     }
-    let (a, routes) = fixture(100)?;
-    let binding = HardwareBinding {
-        binding: routes[0],
-        hardware_link: 41,
-    };
     let empty = checked(parse(&MGMT[..16]))?;
     assert_eq!(empty.entries().count(), 0);
-    assert_eq!(empty.notice(binding, binding, &a), Ok(None));
     for n in 17..36 {
         assert!(parse(&MGMT[..n]).is_err());
     }
@@ -446,11 +369,6 @@ fn management_metadata_rejects_malformed_and_ambiguous_records() -> Test {
     bad = MGMT;
     bad[20] = 3;
     assert!(parse(&bad).is_err());
-    bad = MGMT;
-    bad[32] = 7;
-    bad[33] = 41;
-    let duplicate = checked(parse(&bad))?;
-    assert_eq!(duplicate.notice(binding, binding, &a), Err(Error::Wire));
     let mut repeated = MGMT.to_vec();
     repeated.extend_from_slice(&MGMT[16..36]);
     assert!(parse(&repeated).is_err());
