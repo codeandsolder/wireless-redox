@@ -11,7 +11,7 @@ use kernel::{
 use wireless_ath12k::{
     cookie_pool::{self, Slot},
     dp_hw, dp_lmac,
-    platform_lifecycle::{GroupDrained, Quiesced},
+    platform_lifecycle::{GroupDrained, Inventory, Quiesced},
     ppe_direct_switch,
     release_layout::WAVE7,
     rx_fragment, rx_owner, rx_reinject, rx_route, srng,
@@ -224,7 +224,10 @@ impl Rx {
         let claims = RxClaims::new(spt.directory(boot, true)?.clone(), slots)?;
         // SAFETY: caller provides original device and lifetime contract.
         let device = unsafe { streaming::DeviceRef::from_bound(device) };
-        let pool = page_pool::Prepared::new(device.clone(), boot, entries)?;
+        let pool = match spt.ppe_domain()? {
+            Some(domain) => page_pool::Prepared::shared(device.clone(), boot, entries, domain)?,
+            None => page_pool::Prepared::new(device.clone(), boot, entries)?,
+        };
         let scratch = super::completions::vacant(BATCH)?;
         let io = bindings.source(dp_lmac::Kind::Refill, allocation)?;
         Ok(Self {
@@ -271,10 +274,16 @@ impl Rx {
             let mut filled = 0;
             for entry in &mut batch[..count] {
                 match self.pages.allocate() {
-                    Ok(page) => {
-                        *entry = Some(rx_owner::Buffer::new(page.window(), RxPacket::Page(page)));
-                        filled += 1;
-                    }
+                    Ok(page) => match Self::refill_buffer(page) {
+                        Ok(buffer) => {
+                            *entry = Some(buffer);
+                            filled += 1;
+                        }
+                        Err(error) => {
+                            progress.blocked = Some(error);
+                            break;
+                        }
+                    },
                     Err(error) => {
                         progress.blocked = Some(error);
                         break;
@@ -316,6 +325,15 @@ impl Rx {
             }
         }
         Ok(progress)
+    }
+
+    fn refill_buffer(page: page_pool::Page) -> Result<rx_owner::Buffer<RxPacket>> {
+        let shared = page.shared_region()?;
+        let mut buffer = rx_owner::Buffer::new(page.window(), RxPacket::Page(page));
+        if let Some((boot, region)) = shared {
+            buffer.bind_ppe(boot, region).map_err(|_| EINVAL)?;
+        }
+        Ok(buffer)
     }
 
     pub(crate) fn claims(&self) -> &RxClaims {
@@ -395,7 +413,9 @@ pub(super) struct PpeTx<T> {
 
 impl<T> PpeTx<T> {
     pub(super) fn new(
+        group: &Inventory,
         boot: BootIdentity,
+        edma: BootIdentity,
         layout: cookie_pool::Layout,
         directory: &spt::OwnedDirectory,
     ) -> Result<Self> {
@@ -412,7 +432,9 @@ impl<T> PpeTx<T> {
             return Err(EINVAL);
         }
         let pool = ppe_direct_switch::TxPool::new(
+            group,
             boot,
+            edma,
             ppe_direct_switch::TxBinding { layout, index: 0 },
             &mut Some(Slots::new(layout.slots_per_pool())?),
         )

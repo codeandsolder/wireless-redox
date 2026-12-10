@@ -7,7 +7,9 @@
 //! entire group is fenced. DMA API bounce mappings also see the same immutable
 //! contents; the adapter never assumes equal DMA addresses between devices.
 
-use super::{ce::CookieCmem, packets, platform_resources, streaming::DeviceRef};
+use super::{
+    ce::CookieCmem, packets, page_pool::SharedDomain, platform_resources, streaming::DeviceRef,
+};
 use core::{mem::ManuallyDrop, ptr::NonNull};
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
@@ -206,6 +208,7 @@ struct MemberStorage {
     tx: OwnedDirectory,
     ppe_tx: Option<OwnedDirectory>,
     ppe_issued: bool,
+    ppe_fenced: bool,
     rx: OwnedDirectory,
 }
 
@@ -261,6 +264,7 @@ impl MemberStorage {
                 None
             },
             ppe_issued: false,
+            ppe_fenced: false,
             rx: OwnedDirectory::new(layout.boot, rx)?,
         })
     }
@@ -283,6 +287,7 @@ pub(crate) struct PreparedGroup {
     physical: Inventory,
     layout: GroupLayout,
     members: KVVec<MemberStorage>,
+    ppe_domain: Option<SharedDomain>,
 }
 
 impl PreparedGroup {
@@ -292,8 +297,12 @@ impl PreparedGroup {
         physical: &Inventory,
         input: &[&Input],
         ppe: &[PpeReservation],
+        ppe_domain: Option<&SharedDomain>,
     ) -> Result<Self> {
-        if input.len() != physical.boots().iter().flatten().count() || input.len() > MAX_CHIPS {
+        if input.len() != physical.boots().iter().flatten().count()
+            || input.len() > MAX_CHIPS
+            || ppe.is_empty() != ppe_domain.is_none()
+        {
             return Err(EINVAL);
         }
         let mut inventory = KVec::with_capacity(input.len(), GFP_KERNEL)?;
@@ -306,7 +315,9 @@ impl PreparedGroup {
                 .find(|item| item.boot() == *boot)
                 .ok_or(EINVAL)?;
             let device = item.resources.with(|armed| Ok(armed.device().clone()))?;
-            if devices.iter().any(|other| other.raw() == device.raw()) {
+            if devices.iter().any(|other| other.raw() == device.raw())
+                || ppe_domain.is_some_and(|domain| domain.raw() == device.raw())
+            {
                 return Err(EINVAL);
             }
             devices.push(device, GFP_KERNEL)?;
@@ -331,6 +342,7 @@ impl PreparedGroup {
             physical: *physical,
             layout,
             members,
+            ppe_domain: ppe_domain.cloned(),
         };
         {
             let tables = group.tables()?;
@@ -397,6 +409,11 @@ impl ArmedGroup {
         self.programmed.as_ref().ok_or(EINVAL)
     }
 
+    pub(super) fn ppe_domain(&self) -> Result<Option<&SharedDomain>> {
+        self.programmed()?;
+        Ok(self.storage.as_ref().ok_or(EINVAL)?.ppe_domain.as_ref())
+    }
+
     pub(crate) fn directory(&self, boot: BootIdentity, rx: bool) -> Result<&OwnedDirectory> {
         self.programmed()?;
         Ok(self
@@ -415,10 +432,10 @@ impl ArmedGroup {
     /// A scoped EDMA restart must retain and reuse the issued pool.
     pub(super) fn take_ppe_tx<T>(&mut self, boot: BootIdentity) -> Result<packets::PpeTx<T>> {
         self.programmed()?;
-        let member = self
-            .storage
-            .as_mut()
-            .ok_or(EINVAL)?
+        let storage = self.storage.as_mut().ok_or(EINVAL)?;
+        let edma = storage.ppe_domain.as_ref().ok_or(EINVAL)?.boot();
+        let physical = storage.physical;
+        let member = storage
             .members
             .iter_mut()
             .find(|member| member.layout.boot == boot)
@@ -427,8 +444,15 @@ impl ArmedGroup {
         if member.ppe_issued {
             return Err(EBUSY);
         }
-        let pool = packets::PpeTx::new(boot, layout, member.ppe_tx.as_ref().ok_or(EINVAL)?)?;
+        let pool = packets::PpeTx::new(
+            &physical,
+            boot,
+            edma,
+            layout,
+            member.ppe_tx.as_ref().ok_or(EINVAL)?,
+        )?;
         member.ppe_issued = true;
+        member.ppe_fenced = false;
         Ok(pool)
     }
 
@@ -450,7 +474,7 @@ impl ArmedGroup {
             .iter_mut()
             .find(|member| member.layout.boot == boot)
             .ok_or(EINVAL)?;
-        if !member.ppe_issued {
+        if !member.ppe_issued || !member.ppe_fenced {
             return Err(EINVAL);
         }
         let original = member.ppe_tx.as_ref().ok_or(EINVAL)?;
@@ -485,6 +509,49 @@ impl ArmedGroup {
         )
         .map_err(|_| EINVAL)?;
         Ok(output.write(group).into())
+    }
+
+    /// Join the actual permanently fenced PPE node before any shared RX
+    /// mapping can be retired. A never-issued pool cannot expose a node.
+    pub(super) fn accept_ppe_fence(
+        &mut self,
+        receipt: &mut Option<wireless_ath12k::ppe_direct_switch::GroupFence>,
+    ) -> Result {
+        let fence = receipt.as_ref().ok_or(EINVAL)?;
+        let storage = self.storage.as_mut().ok_or(EINVAL)?;
+        if fence.inventory() != &storage.physical
+            || !storage
+                .ppe_domain
+                .as_ref()
+                .is_some_and(|domain| domain.boot() == fence.edma())
+        {
+            return Err(EINVAL);
+        }
+        let member = storage
+            .members
+            .iter_mut()
+            .find(|member| member.layout.boot == fence.boot())
+            .ok_or(EINVAL)?;
+        let layout = member.layout.ppe_tx.ok_or(EINVAL)?;
+        if !member.ppe_issued
+            || member.ppe_fenced
+            || fence.binding()
+                != (wireless_ath12k::ppe_direct_switch::TxBinding { layout, index: 0 })
+        {
+            return Err(EINVAL);
+        }
+        member.ppe_fenced = true;
+        *receipt = None;
+        Ok(())
+    }
+
+    pub(super) fn ppe_fenced(&self) -> bool {
+        self.storage.as_ref().is_none_or(|storage| {
+            storage
+                .members
+                .iter()
+                .all(|member| !member.ppe_issued || member.ppe_fenced)
+        })
     }
 
     pub(super) fn ppe_joined(&self) -> bool {

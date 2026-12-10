@@ -230,13 +230,12 @@ impl Pools {
     }
 
     /// Reap one terminal EDMA record through the original radio's claim
-    /// authority. The provider owns both actual mappings and supplies their
-    /// recycling operation; no host RX event is fabricated. Group admission
+    /// authority. Dropping the original concrete page owner retires both
+    /// DMA maps before recycling; no host RX event is fabricated. Group admission
     /// covers the claim, recycling, and completion accounting together.
     pub(super) fn poll_ppe<B, T, S, P>(
         &self,
         owner: &mut ppe_direct_switch::Owner<B, T, S, P>,
-        recycle: impl FnOnce(rx_owner::Buffer<RxPacket>),
     ) -> Result<bool>
     where
         B: ppe_direct_switch::Backend,
@@ -260,7 +259,7 @@ impl Pools {
             return Ok(false);
         };
         let origin = reaped.origin();
-        let mut receipt = Some(reaped.finish(recycle));
+        let mut receipt = Some(reaped.finish(drop));
         let debt = self.debt.lock().add(origin.device, 1);
         owner.finish_packet(&mut receipt).map_err(|_| EIO)?;
         debt.map_err(|_| EOVERFLOW)?;

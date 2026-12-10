@@ -18,7 +18,9 @@ use wireless_ath12k::{
 use super::{
     completions::Routing,
     datapath::{OriginOwners, Pools},
-    packets, peer_group, spt,
+    packets,
+    page_pool::SharedDomain,
+    peer_group, spt,
 };
 
 pub(super) struct Group {
@@ -27,6 +29,7 @@ pub(super) struct Group {
     peers: peer_group::Group,
     inputs: [Option<spt::Input>; MAX_DEVICES],
     ppe: [Option<PpeReservation>; MAX_DEVICES],
+    ppe_domain: Option<SharedDomain>,
     cookies: Option<KBox<spt::ArmedGroup>>,
     ready: [Option<peer::Member>; MAX_DEVICES],
     installed: bool,
@@ -58,6 +61,7 @@ impl Group {
                 peers: peers.clone(),
                 inputs: core::array::from_fn(|_| None),
                 ppe: [None; MAX_DEVICES],
+                ppe_domain: None,
                 cookies: None,
                 ready: [None; MAX_DEVICES],
                 installed: false,
@@ -92,7 +96,11 @@ impl Group {
 
     /// Admit a qualified EDMA node's dedicated TX range before any
     /// member starts cookie initialization. Never renumber a live group.
-    pub(super) fn reserve_ppe(&mut self, reservation: PpeReservation) -> Result {
+    pub(super) fn reserve_ppe(
+        &mut self,
+        reservation: PpeReservation,
+        domain: &SharedDomain,
+    ) -> Result {
         let index = usize::from(self.index(reservation.boot)?);
         if !self.admission.is_open()
             || self.inputs.iter().any(Option::is_some)
@@ -100,6 +108,22 @@ impl Group {
             || self.ppe[index].is_some()
         {
             return Err(EBUSY);
+        }
+        if self
+            .inventory
+            .boots()
+            .iter()
+            .flatten()
+            .any(|boot| boot.device == domain.boot().device)
+            || self
+                .ppe_domain
+                .as_ref()
+                .is_some_and(|previous| !previous.same(domain))
+        {
+            return Err(EINVAL);
+        }
+        if self.ppe_domain.is_none() {
+            self.ppe_domain = Some(domain.clone());
         }
         self.ppe[index] = Some(reservation);
         Ok(())
@@ -160,8 +184,13 @@ impl Group {
         let output = KBox::new_uninit(GFP_KERNEL)?;
         self.cookies = Some(
             output.write(
-                spt::PreparedGroup::allocate(&self.inventory, ordered.as_slice(), ppe.as_slice())?
-                    .arm(),
+                spt::PreparedGroup::allocate(
+                    &self.inventory,
+                    ordered.as_slice(),
+                    ppe.as_slice(),
+                    self.ppe_domain.as_ref(),
+                )?
+                .arm(),
             ),
         );
         self.cookies.as_mut().ok_or(EINVAL)?.program()
@@ -299,9 +328,30 @@ impl Group {
         self.admission.drained()
     }
 
+    /// Join each original PPE producer before group RX owners can drain.
+    pub(super) fn accept_ppe_fence(
+        &mut self,
+        receipt: &mut Option<wireless_ath12k::ppe_direct_switch::GroupFence>,
+    ) -> Result {
+        if self.admission.is_open() || !self.admission.drained() {
+            return Err(EBUSY);
+        }
+        self.cookies
+            .as_deref_mut()
+            .ok_or(EINVAL)?
+            .accept_ppe_fence(receipt)
+    }
+
     pub(super) fn drain(&mut self, proof: &DevicesDrained<'_>) -> Result {
         if proof.quiesced().inventory() != &self.inventory {
             return Err(EINVAL);
+        }
+        if self
+            .cookies
+            .as_ref()
+            .is_some_and(|cookies| !cookies.ppe_fenced())
+        {
+            return Err(EBUSY);
         }
         if let Some(pools) = &self.pools {
             pools.drain(proof)?;
@@ -340,6 +390,7 @@ impl Group {
         self.cookies = None;
         self.inputs = core::array::from_fn(|_| None);
         self.ppe = [None; MAX_DEVICES];
+        self.ppe_domain = None;
         self.installed = false;
         Ok(())
     }

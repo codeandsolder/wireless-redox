@@ -787,7 +787,10 @@ pub struct TxPool<T, S: Storage<TxBuffer<T>>> {
     pool: Pool<TxBuffer<T>, S>,
     binding: TxBinding,
     capacity: usize,
+    group: Inventory,
+    edma: BootIdentity,
     reset_retired: bool,
+    fence_issued: bool,
 }
 
 impl<T, S: Storage<TxBuffer<T>>> TxPool<T, S> {
@@ -796,15 +799,29 @@ impl<T, S: Storage<TxBuffer<T>>> TxPool<T, S> {
     /// # Errors
     /// Invalid storage, pool range or occupied owner.
     pub fn new(
+        group: &Inventory,
         boot: BootIdentity,
+        edma: BootIdentity,
         binding: TxBinding,
         storage: &mut Option<S>,
     ) -> Result<Self, cookie_pool::Error> {
+        if !group.contains(boot)
+            || group
+                .boots()
+                .iter()
+                .flatten()
+                .any(|member| member.device == edma.device)
+        {
+            return Err(cookie_pool::Error::WrongBoot);
+        }
         Ok(Self {
             pool: Pool::new(boot, binding.layout, binding.index, storage)?,
             binding,
             capacity: binding.layout.slots_per_pool(),
+            group: *group,
+            edma,
             reset_retired: false,
+            fence_issued: false,
         })
     }
 
@@ -816,6 +833,38 @@ impl<T, S: Storage<TxBuffer<T>>> TxPool<T, S> {
 
     const fn empty(&self) -> bool {
         self.free() == self.capacity
+    }
+
+    fn seal(&mut self, proof: &Quiesced) -> Result<GroupFence, Error> {
+        if self.fence_issued {
+            return Err(Error::Phase);
+        }
+        if &self.group != proof.inventory() {
+            return Err(Error::Identity);
+        }
+        // A pool that has issued a group fence can never seed another
+        // instance. Its outstanding owners remain until the real drain.
+        self.reset_retired = true;
+        self.fence_issued = true;
+        Ok(GroupFence {
+            group: self.group,
+            boot: self.pool.boot_identity(),
+            edma: self.edma,
+            binding: self.binding,
+        })
+    }
+
+    /// Seal a pool that has not been adopted by a producer or has already
+    /// been returned by explicit owner retirement after a scoped fence.
+    /// A caller holding this pool cannot simultaneously hold a live owner
+    /// of it. This also covers partial startup and deferred restart.
+    /// # Errors
+    /// Outstanding owners, foreign group or repeated seal.
+    pub fn seal_unowned(&mut self, proof: &Quiesced) -> Result<GroupFence, Error> {
+        if !self.empty() {
+            return Err(Error::Phase);
+        }
+        self.seal(proof)
     }
 
     /// Retire an empty, returned pool at whole-group release, including a
@@ -830,7 +879,7 @@ impl<T, S: Storage<TxBuffer<T>>> TxPool<T, S> {
         binding: TxBinding,
         proof: &GroupDrained<'_>,
     ) -> Result<(), cookie_pool::Error> {
-        if self.pool.boot_identity() != boot || !proof.quiesced().contains(boot) {
+        if self.pool.boot_identity() != boot || &self.group != proof.quiesced().inventory() {
             return Err(cookie_pool::Error::WrongBoot);
         }
         if self.binding != binding {
@@ -871,7 +920,7 @@ pub struct Owner<B, T, S: Storage<TxBuffer<T>>, P: PortStorage> {
     ports: Option<P>,
     serial: u64,
     cleaning: usize,
-    group: Option<Inventory>,
+    group: Inventory,
     rx_uncertain: bool,
     initial: Option<(u32, u32)>,
     phase: Phase,
@@ -896,6 +945,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         let slots = ports.as_ref().ok_or(Error::Missing)?.as_ref();
         if backend.boot() != boot
             || pool.pool.boot_identity() != boot
+            || backend.edma_boot() != pool.edma
             || backend.tx_binding() != pool.binding
         {
             return Err(Error::Identity);
@@ -908,6 +958,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             return Err(Error::Storage);
         }
         let rings = backend.rings();
+        let group = pool.group;
         Ok(Self {
             backend: input.take().map(ManuallyDrop::new),
             tx: tx.take().map(ManuallyDrop::new),
@@ -917,7 +968,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             ports: ports.take(),
             serial: 0,
             cleaning: 0,
-            group: None,
+            group,
             rx_uncertain: false,
             initial: None,
             phase: Phase::Private,
@@ -980,7 +1031,9 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         group
             .validate_ppe(self.boot)
             .map_err(OperationError::RxRoute)?;
-        self.group = Some(*group.inventory());
+        if &self.group != group.inventory() {
+            return Err(Error::Identity.into());
+        }
         self.phase = Phase::Faulted;
         let reply = self.backend()?.register();
         let reply = self.operation(reply)?;
@@ -1175,6 +1228,28 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             }
             _ => Err(Error::Phase.into()),
         }
+    }
+
+    /// Seal this node permanently for whole-group recovery and attest
+    /// that neither of its engines nor any producer callback can access
+    /// the original shared RX pages again. This precedes group RX drain,
+    /// which can in turn be needed to resolve uncertain RX completions.
+    /// It does not assert that packet cleanup or TX retirement is complete.
+    ///
+    /// # Errors
+    /// Active hardware, foreign physical inventory, or repeated seal.
+    pub fn seal_group(&mut self, proof: &Quiesced) -> Result<GroupFence, Error> {
+        if !matches!(self.phase, Phase::Fenced | Phase::Private | Phase::Closed)
+            || self.cleaning != 0
+        {
+            return Err(Error::Phase);
+        }
+        let tx = self.tx.as_deref_mut().ok_or(Error::Missing)?;
+        let receipt = tx.seal(proof)?;
+        if self.phase == Phase::Private {
+            self.phase = Phase::Closed;
+        }
+        Ok(receipt)
     }
 
     /// Recover the original retained resources only after both producers
@@ -1372,7 +1447,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         group
             .validate_ppe(self.boot)
             .map_err(OperationError::RxRoute)?;
-        if self.group.as_ref() != Some(group.inventory()) {
+        if &self.group != group.inventory() {
             return Err(OperationError::RxRoute(rx_route::Error::InventoryMismatch));
         }
         let edma_boot = self.backend()?.edma_boot();
@@ -1462,7 +1537,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         if self.phase != Phase::Fenced || self.cleaning != 0 {
             return Err(Error::Phase);
         }
-        if self.group.as_ref() != Some(proof.quiesced().inventory()) {
+        if &self.group != proof.quiesced().inventory() {
             return Err(Error::Identity);
         }
         let tx = self.tx.as_deref_mut().ok_or(Error::Missing)?;
@@ -1495,13 +1570,13 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         let tx = self.tx.as_deref_mut().ok_or(cookie_pool::Error::Inactive)?;
         match mode {
             DrainMode::Restart => {
-                if self.rx_uncertain {
+                if self.rx_uncertain || tx.reset_retired {
                     return Err(cookie_pool::Error::Inactive);
                 }
                 tx.pool.drain_after_exclusive_fence(deliver)
             }
             DrainMode::Reset(proof) => {
-                if self.group.as_ref() != Some(proof.inventory()) {
+                if &self.group != proof.inventory() {
                     return Err(cookie_pool::Error::WrongBoot);
                 }
                 tx.reset_retired = true;
@@ -1523,6 +1598,45 @@ impl<B, T, S: Storage<TxBuffer<T>>, P: PortStorage> Drop for Owner<B, T, S, P> {
                 drop(ManuallyDrop::into_inner(tx));
             }
         }
+    }
+}
+
+/// Non-cloneable receipt of permanent fencing of one direct-switch node.
+///
+/// The exact WLAN group may retire its shared RX owners only once every
+/// issued node is sealed. The dedicated pool cannot seed another instance.
+#[derive(Debug)]
+#[must_use = "join the fence before draining shared RX pages"]
+pub struct GroupFence {
+    group: Inventory,
+    boot: BootIdentity,
+    edma: BootIdentity,
+    binding: TxBinding,
+}
+
+impl GroupFence {
+    /// Original WLAN node owning the issued PPE pool.
+    #[must_use]
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    /// Original EDMA DMA-domain incarnation.
+    #[must_use]
+    pub const fn edma(&self) -> BootIdentity {
+        self.edma
+    }
+
+    /// Original dedicated cookie range issued to the fenced node.
+    #[must_use]
+    pub const fn binding(&self) -> TxBinding {
+        self.binding
+    }
+
+    /// Physical WLAN inventory covered by the retirement.
+    #[must_use]
+    pub const fn inventory(&self) -> &Inventory {
+        &self.group
     }
 }
 

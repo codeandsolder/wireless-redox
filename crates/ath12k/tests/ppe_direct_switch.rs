@@ -507,7 +507,13 @@ fn pool(binding: TxBinding) -> Result<TxPool<Packet, TxSlots>, String> {
             .map(|_| Slot::vacant())
             .collect::<Vec<_>>(),
     );
-    check(TxPool::new(BOOT, binding, &mut storage))
+    check(TxPool::new(
+        &check(quiescence::inventory(&[BOOT, PARTNER]))?,
+        BOOT,
+        EDMA,
+        binding,
+        &mut storage,
+    ))
 }
 
 fn ports() -> PortSlots {
@@ -1392,6 +1398,133 @@ fn edma_registration_and_poll_reject_foreign_or_wide_group_before_hardware_acces
         assert!(check(owner.poll_fence())?);
         drop(check(Owner::retire(&mut Some(owner)))?);
     }
+    Ok(())
+}
+
+#[test]
+fn group_fence_requires_physical_exclusion_and_prevents_scoped_restart() -> Result<(), String> {
+    let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+    check(activate(&mut owner))?;
+    let recovery = check(quiescence::fenced_group(&[BOOT, PARTNER]))?;
+    let proof = recovery.quiesced().ok_or("group proof")?;
+    let foreign = check(quiescence::fenced(BOOT))?;
+    let foreign = foreign.quiesced().ok_or("foreign proof")?;
+    assert_eq!(owner.seal_group(proof).err(), Some(Error::Phase));
+    let mut batch = [Some(buffer(0x7000, "return")?)];
+    assert_eq!(check(owner.refill_tx(&mut batch))?, 1);
+    let entry = staged(&trace)[0];
+    trace
+        .borrow_mut()
+        .terminals
+        .push_back(terminal(entry, false)?);
+    let complete = check(owner.poll_tx())?.ok_or("completion")?;
+    check(owner.stop())?;
+    assert!(!check(owner.poll_fence())?);
+    assert_eq!(owner.seal_group(proof).err(), Some(Error::Phase));
+    trace.borrow_mut().fenced = true;
+    assert!(check(owner.poll_fence())?);
+    // A held completion still owns a dual-mapped packet. It must join first.
+    assert_eq!(owner.seal_group(proof).err(), Some(Error::Phase));
+    let mut cleaned = Some(complete.finish(|packet| assert_eq!(packet.owner.owner, "return")));
+    check(owner.finish_packet(&mut cleaned))?;
+    assert_eq!(owner.seal_group(foreign).err(), Some(Error::Identity));
+    let receipt = check(owner.seal_group(proof))?;
+    assert_eq!(receipt.inventory(), proof.inventory());
+    assert_eq!(receipt.boot(), BOOT);
+    assert_eq!(receipt.edma(), EDMA);
+    assert_eq!(owner.seal_group(proof).err(), Some(Error::Phase));
+    assert_eq!(
+        owner.drain_tx(DrainMode::Restart, |_| {}),
+        Err(wireless_ath12k::cookie_pool::Error::Inactive)
+    );
+    check(owner.drain_tx(DrainMode::Reset(proof), |_| {}))?;
+    let retired = check(Owner::retire(&mut Some(owner)))?;
+    let mut backend = Some(retired.backend);
+    let mut tx = Some(retired.tx);
+    let mut ports = Some(retired.ports);
+    assert_eq!(
+        Owner::new(
+            BOOT,
+            NonZeroU64::MIN.saturating_add(1),
+            &mut backend,
+            &mut tx,
+            &mut ports
+        )
+        .err(),
+        Some(Error::Storage)
+    );
+    Ok(())
+}
+
+#[test]
+fn unowned_pool_seals_original_group_after_never_registered_or_scoped_retirement()
+-> Result<(), String> {
+    for registered in [false, true] {
+        let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+        if registered {
+            check(activate(&mut owner))?;
+            check(owner.stop())?;
+            trace.borrow_mut().fenced = true;
+            assert!(check(owner.poll_fence())?);
+            check(owner.drain_tx(DrainMode::Restart, |_| {}))?;
+        }
+        let retired = check(Owner::retire(&mut Some(owner)))?;
+        let mut tx = Some(retired.tx);
+        let mut backend = Some(retired.backend);
+        let mut ports = Some(retired.ports);
+        let recovery = check(quiescence::fenced_group(&[BOOT, PARTNER]))?;
+        let proof = recovery.quiesced().ok_or("proof")?;
+        let foreign = check(quiescence::fenced(BOOT))?;
+        let pool = tx.as_mut().ok_or("pool")?;
+        assert_eq!(
+            pool.seal_unowned(foreign.quiesced().ok_or("foreign")?)
+                .err(),
+            Some(Error::Identity)
+        );
+        let receipt = check(pool.seal_unowned(proof))?;
+        assert_eq!(receipt.edma(), EDMA);
+        assert_eq!(receipt.binding(), binding()?);
+        assert_eq!(pool.seal_unowned(proof).err(), Some(Error::Phase));
+        assert_eq!(
+            Owner::new(
+                BOOT,
+                NonZeroU64::MIN.saturating_add(1),
+                &mut backend,
+                &mut tx,
+                &mut ports
+            )
+            .err(),
+            Some(Error::Storage)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn never_registered_group_node_can_seal_without_touching_hardware() -> Result<(), String> {
+    let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+    let recovery = check(quiescence::fenced_group(&[BOOT, PARTNER]))?;
+    let proof = recovery.quiesced().ok_or("proof")?;
+    let receipt = check(owner.seal_group(proof))?;
+    assert_eq!(receipt.boot(), BOOT);
+    assert_eq!(owner.phase(), Phase::Closed);
+    assert!(owner.register(&rx_group(BOOT, 0x20000)?).is_err());
+    assert_eq!(trace.borrow().events, [] as [Step; 0]);
+    let retired = check(Owner::retire(&mut Some(owner)))?;
+    let mut backend = Some(retired.backend);
+    let mut tx = Some(retired.tx);
+    let mut ports = Some(retired.ports);
+    assert_eq!(
+        Owner::new(
+            BOOT,
+            NonZeroU64::MIN.saturating_add(1),
+            &mut backend,
+            &mut tx,
+            &mut ports
+        )
+        .err(),
+        Some(Error::Storage)
+    );
     Ok(())
 }
 
