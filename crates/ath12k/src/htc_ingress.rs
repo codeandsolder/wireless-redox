@@ -320,17 +320,11 @@ impl Event {
             Inbound::MloOffset {
                 report,
                 poll_tx_pipe,
-            } => Self::MloOffset {
-                report,
-                poll_tx_pipe,
-            },
+            } => Self::from_offset(report, poll_tx_pipe),
             Inbound::ClockSnapshot {
                 report,
                 poll_tx_pipe,
-            } => Self::ClockSnapshot {
-                report,
-                poll_tx_pipe,
-            },
+            } => Self::from_snapshot(report, poll_tx_pipe),
             Inbound::RawHtt(payload) => Self::RawHtt(Extent::from_payload(0, payload)),
             Inbound::Ppdu {
                 bytes,
@@ -405,6 +399,26 @@ impl Event {
         Self::Ppdu {
             payload: Extent::from_payload(if poll_tx_pipe.is_some() { 8 } else { 0 }, bytes),
             header,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_offset(
+        report: Result<ReceivedOffset, clock_telemetry::Error>,
+        poll_tx_pipe: Option<u8>,
+    ) -> Self {
+        Self::MloOffset {
+            report,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn from_snapshot(
+        report: Result<ReceivedSnapshot, clock_telemetry::Error>,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::ClockSnapshot {
+            report,
             poll_tx_pipe,
         }
     }
