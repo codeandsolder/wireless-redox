@@ -572,3 +572,67 @@ fn control_pipe(pipe: u8) -> bool {
         .and_then(Route::paired)
         .is_ok_and(|(_, rx)| rx == pipe)
 }
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    use crate::clock_telemetry::{self, ReceivedOffset};
+    use core::num::NonZeroU64;
+
+    #[test]
+    fn original_htt_extents_retain_clock_reports_and_ignore_other_services()
+    -> Result<(), clock_telemetry::Error> {
+        let ingress = transport::Radio {
+            boot: BootIdentity {
+                device: NonZeroU64::MIN,
+                generation: NonZeroU64::MIN,
+            },
+            firmware_pdev: 2,
+        };
+        // The on-wire selector is deliberately different from actual ingress.
+        // Capture preserves the raw evidence; qualification rejects the mismatch.
+        let mut bytes = [0xab; 48];
+        bytes[8..40].fill(0);
+        bytes[8] = 0x28;
+        bytes[9] = 1;
+        let endpoint = Endpoint::new(1).ok_or(clock_telemetry::Error::Identity)?;
+        let service = |service| {
+            Event::from_inbound(Inbound::Service {
+                endpoint,
+                service,
+                payload: &bytes[8..40],
+                poll_tx_pipe: 4,
+            })
+        };
+        let event = service(Service::HTT);
+        let received = ReceivedOffset::from_ingress(ingress, event, &bytes)?
+            .ok_or(clock_telemetry::Error::Message)?;
+        assert_eq!(received.ingress(), ingress);
+        assert_eq!(received.report().selector().pdev, 1);
+        assert_eq!(
+            ReceivedOffset::from_ingress(ingress, service(Service::WMI), &bytes)?,
+            None
+        );
+        assert_eq!(
+            ReceivedOffset::from_ingress(ingress, event, &bytes[..39]),
+            Err(clock_telemetry::Error::Extent)
+        );
+        let raw = Event::from_inbound(Inbound::RawHtt(&bytes[8..40]));
+        assert_eq!(
+            ReceivedOffset::from_ingress(ingress, raw, &bytes[8..])?,
+            Some(received)
+        );
+        let malformed = Event::from_inbound(Inbound::RawHtt(&bytes[8..39]));
+        assert_eq!(
+            ReceivedOffset::from_ingress(ingress, malformed, &bytes[8..]),
+            Err(clock_telemetry::Error::Length)
+        );
+        let mut other = bytes;
+        other[8] = 0xff;
+        assert_eq!(
+            ReceivedOffset::from_ingress(ingress, raw, &other[8..])?,
+            None
+        );
+        Ok(())
+    }
+}
