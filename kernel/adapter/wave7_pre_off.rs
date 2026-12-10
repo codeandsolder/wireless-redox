@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Retained paired Wave7 pre-OFF producer admission. Actual WLFW
+//! diagnostics are sent on the original joined service, with powered
+//! epoch checks outside every blocking QMI exchange. Neither these
+//! local gates nor their OFF readbacks prove fabric DMA quiescence.
+
+use kernel::prelude::*;
+use wireless_ath12k::{
+    ce_hw::Chip,
+    dp_hw::{
+        peer::admission::{self, Sample, Session},
+        tqm,
+    },
+    firmware_boot::Off,
+    platform_lifecycle::Inventory,
+    qmi::diagnostic::{Command, PeerMlo, ReadResult, RegisterWord, Reply, TqmPrefetch},
+    qmi_session::Identity,
+    wlfw::StopOutcome,
+};
+
+use super::{
+    htc, platform_resources::Owner as Resources, recovery::JoinedMember, remoteproc::UserPd,
+    wave7_dma_fence as fence,
+};
+
+const CHIPS: [Chip; 2] = [Chip::Ipq5332, Chip::Qcn6432];
+
+/// The exact pair for the original group, in physical chip order rather
+/// than probe order. Only the original recovery cursor can create members.
+pub(crate) struct Pair<'a, P: htc::Protocol> {
+    inventory: Inventory,
+    members: [JoinedMember<'a, P>; 2],
+}
+
+impl<'a, P: htc::Protocol> Pair<'a, P> {
+    pub(crate) fn new(
+        inventory: &Inventory,
+        mut members: [JoinedMember<'a, P>; 2],
+    ) -> Result<Self> {
+        if members[0].resources.chip() == Chip::Qcn6432 {
+            members.swap(0, 1);
+        }
+        if inventory.boots().iter().flatten().count() != 2
+            || members[0].boot() == members[1].boot()
+            || !members[0].firmware.same_root(members[1].firmware)
+        {
+            return Err(EINVAL);
+        }
+        for (member, chip) in members.iter().zip(CHIPS) {
+            if member.resources.chip() != chip
+                || !inventory.contains(member.boot())
+                || member.firmware.boot() != member.boot()
+            {
+                return Err(EINVAL);
+            }
+        }
+        Ok(Self {
+            inventory: *inventory,
+            members,
+        })
+    }
+
+    /// Original chip-ordered joined members, for the subsequent local
+    /// stop stages (including the original HIF host-source stop plan).
+    pub(crate) const fn members(&self) -> &[JoinedMember<'a, P>; 2] {
+        &self.members
+    }
+
+    pub(crate) fn firmware(&self) -> [&UserPd; 2] {
+        self.members.each_ref().map(|member| member.firmware)
+    }
+
+    pub(crate) fn resources(&self) -> [&Resources; 2] {
+        self.members.each_ref().map(|member| member.resources)
+    }
+
+    fn powered(&self) -> Result {
+        let [first, second] = self.firmware();
+        first.with_powered_group(second, || Ok(()))
+    }
+
+    fn origins(&self) -> Result<[Identity; 2]> {
+        self.powered()?;
+        let origins = [
+            self.members[0].diagnostic_origin()?,
+            self.members[1].diagnostic_origin()?,
+        ];
+        self.powered()?;
+        Ok(origins)
+    }
+
+    fn diagnostic(&self, member: usize, origin: Identity, command: Command) -> Result<Reply> {
+        self.powered()?;
+        // Never hold the remoteproc transition locks while awaiting a
+        // reply from firmware. Recheck the original epoch before using it.
+        let reply = self
+            .members
+            .get(member)
+            .ok_or(EINVAL)?
+            .diagnostic(origin, command)?;
+        self.powered()?;
+        Ok(reply)
+    }
+
+    fn read(&self, member: usize, origin: Identity, word: RegisterWord) -> Result<u32> {
+        match self.diagnostic(member, origin, Command::Read(word))? {
+            Reply::Read(ReadResult::Word(value)) => Ok(value),
+            _ => Err(EIO),
+        }
+    }
+
+    fn write(&self, member: usize, origin: Identity, command: Command) -> Result {
+        match self.diagnostic(member, origin, command)? {
+            Reply::Write(status) if status.result == 0 && status.error == 0 => Ok(()),
+            _ => Err(EIO),
+        }
+    }
+
+    #[inline(never)]
+    fn sample(&self, origins: [Identity; 2], family: PeerMlo) -> Result<[Sample; 2]> {
+        let read = |member: usize| {
+            Sample::read(origins[member].boot, CHIPS[member], family, |word| {
+                self.read(member, origins[member], word)
+            })
+            .map_err(|reason| {
+                pr_warn!(
+                    "Wave7 pre-OFF peer sample failed: {:?} {:?} {:?}\n",
+                    family,
+                    CHIPS[member],
+                    reason
+                );
+                EIO
+            })
+        };
+        Ok([read(0)?, read(1)?])
+    }
+
+    fn prefetch(&self) -> Result<[tqm::Observation; 2]> {
+        fence::observe_group_tqm_prefetch(self.resources(), self.firmware())
+    }
+
+    fn host(&self, family: PeerMlo) -> Result<[admission::HostSample; 2]> {
+        fence::observe_group_peer_admission(self.resources(), self.firmware(), family)
+    }
+
+    fn off(&self, member: usize, origin: Identity) -> Result<Off> {
+        self.powered()?;
+        let StopOutcome::Off(off) = self.members.get(member).ok_or(EINVAL)?.stop_wlan()? else {
+            return Err(EIO);
+        };
+        self.powered()?;
+        if off.identity() != origin || off.chip() != CHIPS[member] {
+            return Err(EINVAL);
+        }
+        Ok(off)
+    }
+}
+
+/// The original paired admission cursor. Retain across every failed
+/// operation, including ambiguous diagnostic writes and one-sided OFF.
+/// There is deliberately no restore operation: retirement never reopens
+/// the original firmware or software admission.
+pub(crate) struct Owner {
+    inventory: Inventory,
+    origins: [Identity; 2],
+    prefetch_baseline: bool,
+    prefetch_attempted: u8,
+    prefetch: Option<tqm::HeldPair>,
+    rx: Option<KBox<Session>>,
+    tx: Option<KBox<Session>>,
+    off_started: bool,
+    off: [Option<Off>; 2],
+}
+
+impl Owner {
+    pub(crate) fn new<P: htc::Protocol>(pair: &Pair<'_, P>) -> Result<Self> {
+        Ok(Self {
+            inventory: pair.inventory,
+            origins: pair.origins()?,
+            prefetch_baseline: false,
+            prefetch_attempted: 0,
+            prefetch: None,
+            rx: None,
+            tx: None,
+            off_started: false,
+            off: [None, None],
+        })
+    }
+
+    fn matches<P: htc::Protocol>(&self, pair: &Pair<'_, P>) -> Result {
+        if self.inventory != pair.inventory
+            || self.origins.each_ref().map(|origin| origin.boot)
+                != pair.members.each_ref().map(JoinedMember::boot)
+        {
+            return Err(EINVAL);
+        }
+        pair.powered()
+    }
+
+    #[inline(never)]
+    fn hold_prefetch<P: htc::Protocol>(&mut self, pair: &Pair<'_, P>) -> Result {
+        let word = RegisterWord::new(0x00a3_c000).ok_or(EINVAL)?;
+        if !self.prefetch_baseline {
+            // Observe both original enabled controls before either change.
+            for (member, origin) in self.origins.into_iter().enumerate() {
+                if pair.read(member, origin, word)? != 1 {
+                    return Err(EBUSY);
+                }
+            }
+            self.prefetch_baseline = true;
+        }
+        for (member, origin) in self.origins.into_iter().enumerate() {
+            let bit = 1 << member;
+            let current = pair.read(member, origin, word)?;
+            if self.prefetch_attempted & bit != 0 {
+                // A failed command is never blindly reissued. The original
+                // gate must have actually closed before we can advance.
+                if current != 9 {
+                    return Err(EBUSY);
+                }
+                continue;
+            }
+            if current != 1 {
+                return Err(EBUSY);
+            }
+            self.prefetch_attempted |= bit;
+            pair.write(member, origin, Command::Tqm(TqmPrefetch::Block))?;
+            if pair.read(member, origin, word)? != 9 {
+                return Err(EBUSY);
+            }
+        }
+        let held = tqm::HeldPair::new(self.origins, pair.prefetch()?).map_err(|_| EBUSY)?;
+        if self.prefetch.is_none() {
+            self.prefetch = Some(held);
+        }
+        Ok(())
+    }
+
+    /// Drive the same source-first portable session on both original
+    /// members. The session itself retains its pending operation before
+    /// publication and cannot advance without exact fresh readback.
+    #[inline(never)]
+    fn close_family<P: htc::Protocol>(
+        slot: &mut Option<KBox<Session>>,
+        origins: [Identity; 2],
+        pair: &Pair<'_, P>,
+        family: PeerMlo,
+    ) -> Result {
+        if slot.is_none() {
+            *slot = Some(Self::prepare_family(origins, pair, family)?);
+        }
+        let session = slot.as_mut().ok_or(EINVAL)?;
+        loop {
+            let current = pair.sample(origins, family)?;
+            let Some(operation) = session.next(&current).map_err(|reason| {
+                pr_warn!(
+                    "Wave7 pre-OFF peer gate failed: {:?} {:?}\n",
+                    family,
+                    reason
+                );
+                EBUSY
+            })?
+            else {
+                return Ok(());
+            };
+            pair.write(
+                operation.member,
+                operation.origin,
+                Command::Mlo(operation.control),
+            )?;
+        }
+    }
+
+    #[inline(never)]
+    fn prepare_family<P: htc::Protocol>(
+        origins: [Identity; 2],
+        pair: &Pair<'_, P>,
+        family: PeerMlo,
+    ) -> Result<KBox<Session>> {
+        let storage = KBox::new_uninit(GFP_KERNEL)?;
+        let original = pair.sample(origins, family)?;
+        let session = Session::new(origins, original).map_err(|reason| {
+            pr_warn!(
+                "Wave7 original peer gate rejected: {:?} {:?}\n",
+                family,
+                reason
+            );
+            EBUSY
+        })?;
+        Ok(storage.write(session))
+    }
+
+    #[inline(never)]
+    fn host_held<P: htc::Protocol>(&self, pair: &Pair<'_, P>) -> Result {
+        // Reobserve every original independently accessible gate, before
+        // and after each OFF and before subsequent powered local stops.
+        let held = self.prefetch.as_ref().ok_or(EINVAL)?;
+        tqm::HeldPair::new(held.origins(), pair.prefetch()?).map_err(|_| EBUSY)?;
+        self.rx
+            .as_ref()
+            .ok_or(EINVAL)?
+            .verify_host(&pair.host(PeerMlo::RxDmaReo)?)
+            .map_err(|_| EBUSY)?;
+        self.tx
+            .as_ref()
+            .ok_or(EINVAL)?
+            .verify_host(&pair.host(PeerMlo::Tqm)?)
+            .map_err(|_| EBUSY)
+    }
+
+    /// Hold both originally qualified peer families, then obtain the
+    /// original paired WLAN OFF acknowledgements. Success does not
+    /// establish local idle or interconnect isolation.
+    #[inline(never)]
+    pub(crate) fn stop<P: htc::Protocol>(&mut self, pair: &Pair<'_, P>) -> Result<[Off; 2]> {
+        self.matches(pair)?;
+        if !self.off_started {
+            self.hold_prefetch(pair)?;
+            Self::close_family(&mut self.rx, self.origins, pair, PeerMlo::RxDmaReo)?;
+            Self::close_family(&mut self.tx, self.origins, pair, PeerMlo::Tqm)?;
+            // Recheck the first family after the last operation on the
+            // second, while its original RXDMA producer is still visible.
+            Self::close_family(&mut self.rx, self.origins, pair, PeerMlo::RxDmaReo)?;
+            self.host_held(pair)?;
+            self.off_started = true;
+        }
+        for (member, origin) in self.origins.into_iter().enumerate() {
+            self.host_held(pair)?;
+            if self.off[member].is_none() {
+                self.off[member] = Some(pair.off(member, origin)?);
+            }
+            self.host_held(pair)?;
+        }
+        self.verify_after_off(pair)
+    }
+
+    /// Recheck the exact retained original OFF witnesses and all accessible
+    /// gates during later powered stages. RXDMA cannot be sampled after OFF.
+    #[inline(never)]
+    pub(crate) fn verify_after_off<P: htc::Protocol>(
+        &self,
+        pair: &Pair<'_, P>,
+    ) -> Result<[Off; 2]> {
+        self.matches(pair)?;
+        let off = [self.off[0].ok_or(EINVAL)?, self.off[1].ok_or(EINVAL)?];
+        self.prefetch
+            .as_ref()
+            .ok_or(EINVAL)?
+            .verify_after_off(off, pair.prefetch()?)
+            .map_err(|_| EBUSY)?;
+        self.rx
+            .as_ref()
+            .ok_or(EINVAL)?
+            .verify_host_after_off(off, &pair.host(PeerMlo::RxDmaReo)?)
+            .map_err(|_| EBUSY)?;
+        self.tx
+            .as_ref()
+            .ok_or(EINVAL)?
+            .verify_host_after_off(off, &pair.host(PeerMlo::Tqm)?)
+            .map_err(|_| EBUSY)?;
+        Ok(off)
+    }
+}

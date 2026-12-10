@@ -461,7 +461,7 @@ impl<C: Control> State<C> {
     // The closed group gate excludes normal dispatch. Retirement owns the
     // original service and its deadlines, without another lookup or socket.
     fn stop(&mut self) -> Outcome<StopOutcome> {
-        if !self.joined || self.engine.group.admission().is_open() {
+        if !self.joined || !self.engine.group.admission().drained() {
             return Err(EBUSY.into());
         }
         let Some(lane) = &mut self.engine.lane else {

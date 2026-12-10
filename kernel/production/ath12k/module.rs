@@ -178,6 +178,12 @@ mod wave7_module;
 )]
 #[path = "../../adapter/wave7_native.rs"]
 mod wave7_native;
+#[allow(
+    dead_code,
+    reason = "original pre-OFF admission awaits complete physical backend"
+)]
+#[path = "../../adapter/wave7_pre_off.rs"]
+mod wave7_pre_off;
 #[allow(dead_code, reason = "concrete boot callback routes")]
 #[path = "../../adapter/wave7_protocol.rs"]
 mod wave7_protocol;

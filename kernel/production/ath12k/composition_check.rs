@@ -112,3 +112,26 @@ static PEER_ADMISSION: fn(
 #[used]
 static GCC_OBSERVATION: fn(&UserPd, &UserPd) -> Result<fence::Observation<fence::GccRegisters>> =
     fence::observe;
+
+// Instantiate the actual joined service/paired admission path while
+// independent physical isolation is still being qualified.
+use super::{recovery::JoinedMember, wave7_pre_off as pre_off};
+use wireless_ath12k::platform_lifecycle::Inventory;
+
+#[used]
+static PRE_OFF_PAIR: for<'a> fn(
+    &Inventory,
+    [JoinedMember<'a, Protocol>; 2],
+) -> Result<pre_off::Pair<'a, Protocol>> = pre_off::Pair::new;
+
+#[used]
+static PRE_OFF_OWNER: fn(&pre_off::Pair<'_, Protocol>) -> Result<pre_off::Owner> =
+    pre_off::Owner::new;
+
+#[used]
+static PRE_OFF_STOP: fn(&mut pre_off::Owner, &pre_off::Pair<'_, Protocol>) -> Result<[Off; 2]> =
+    pre_off::Owner::stop;
+
+#[used]
+static PRE_OFF_VERIFY: fn(&pre_off::Owner, &pre_off::Pair<'_, Protocol>) -> Result<[Off; 2]> =
+    pre_off::Owner::verify_after_off;

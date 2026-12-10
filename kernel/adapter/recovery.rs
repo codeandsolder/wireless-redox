@@ -71,15 +71,55 @@ pub(crate) struct PoweredMember<'a, B, P: htc::Protocol> {
     service: &'a dyn wlfw::Retirement,
 }
 
-impl<B: Platform, P: htc::Protocol> PoweredMember<'_, B, P> {
+/// Borrow the original joined device independently from its mutable
+/// physical backend. This is not a new service or resource owner.
+pub(crate) struct JoinedMember<'a, P: htc::Protocol> {
+    pub(crate) firmware: &'a remoteproc::UserPd,
+    pub(crate) resources: &'a platform_resources::Owner,
+    hif: Option<&'a hif_start::Owner<P>>,
+    service: &'a dyn wlfw::Retirement,
+}
+
+impl<'a, B: Platform, P: htc::Protocol> PoweredMember<'a, B, P> {
+    /// Split the original backend and joined service so the retained
+    /// fence cursor can advance using the exact same physical resources.
+    pub(crate) fn split(self) -> Result<(&'a mut B, JoinedMember<'a, P>)> {
+        let PhysicalMember {
+            platform,
+            firmware,
+            resources,
+            hif,
+        } = self.physical;
+        let boot = platform.boot();
+        if boot != firmware.boot()
+            || boot != resources.boot()
+            || boot != self.service.boot()
+            || hif.is_some_and(|hif| hif.boot() != boot || !hif.uses_resources(resources))
+        {
+            return Err(EINVAL);
+        }
+        Ok((
+            platform,
+            JoinedMember {
+                firmware,
+                resources,
+                hif,
+                service: self.service,
+            },
+        ))
+    }
+}
+
+impl<P: htc::Protocol> JoinedMember<'_, P> {
+    pub(crate) fn boot(&self) -> BootIdentity {
+        self.resources.boot()
+    }
+
     /// The exact joined service incarnation for the original physical
     /// member. A not-yet-running or already-stopped lane has no origin.
     pub(crate) fn diagnostic_origin(&self) -> Result<wireless_ath12k::qmi_session::Identity> {
         let origin = self.service.diagnostic_origin()?;
-        if origin.boot != self.physical.platform.boot()
-            || origin.boot != self.physical.resources.boot()
-            || origin.boot != self.physical.firmware.boot()
-        {
+        if origin.boot != self.boot() || origin.boot != self.firmware.boot() {
             return Err(EINVAL);
         }
         Ok(origin)
@@ -107,10 +147,8 @@ impl<B: Platform, P: htc::Protocol> PoweredMember<'_, B, P> {
     pub(crate) fn take_host_source_stop(
         &self,
     ) -> Result<KBox<wireless_ath12k::dp_hw::HostSourceStop>> {
-        let hif = self.physical.hif.ok_or(ENODEV)?;
-        if hif.boot() != self.physical.platform.boot()
-            || !hif.uses_resources(self.physical.resources)
-        {
+        let hif = self.hif.ok_or(ENODEV)?;
+        if hif.boot() != self.boot() || !hif.uses_resources(self.resources) {
             return Err(EINVAL);
         }
         hif.take_host_source_stop()
@@ -122,8 +160,7 @@ impl<B: Platform, P: htc::Protocol> PoweredMember<'_, B, P> {
     pub(crate) fn stop_wlan(&self) -> Result<wireless_ath12k::wlfw::StopOutcome> {
         let outcome = self.service.stop()?;
         if let wireless_ath12k::wlfw::StopOutcome::Off(off) = outcome
-            && (off.identity().boot != self.physical.platform.boot()
-                || off.chip() != self.physical.resources.chip())
+            && (off.identity().boot != self.boot() || off.chip() != self.resources.chip())
         {
             return Err(EINVAL);
         }
