@@ -201,7 +201,7 @@ impl Audit {
             nz(1024),
             checked(Interval::new(0, 1_023_999))?,
         ))?;
-        let observation = match buffer.observe(evidence, *mapping, now, age) {
+        let observation = match buffer.observe(evidence, mapping, now, age) {
             Ok(value) => value,
             Err(Error::Correlation(SharedError::OutsideValidity)) => {
                 self.unresolved += 1;
@@ -209,7 +209,7 @@ impl Audit {
             }
             Err(error) => return Err(format!("buffer evidence: {error:?}")),
         };
-        match observation.project(*mapping) {
+        match observation.project(mapping) {
             Ok(_) => {}
             Err(Error::Correlation(SharedError::OutsideValidity)) => {
                 self.outside += 1;
