@@ -3,9 +3,9 @@
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ath12k::{
     clock_telemetry::{
-        Binding, Error, Interpretation, MloOffset, OffsetEncoding, OffsetSense, Origin,
-        PacketBinding, PacketEvidence, PacketField, ReceivedOffset, Selector, Snapshot,
-        SnapshotCounters, SnapshotMode,
+        Binding, Correction, Error, MloOffset, OffsetEncoding, OffsetFormat, OffsetSense,
+        OffsetWordOrder, Origin, PacketBinding, PacketEvidence, PacketField, ReceivedOffset,
+        Selector, Snapshot, SnapshotCounters, SnapshotMode,
     },
     htt,
     monitor_telemetry::{Common, Report, Start, Timing, USERS, User},
@@ -83,7 +83,15 @@ const fn frequency() -> NonZeroU16 {
     }
 }
 
-fn binding() -> TestResult<Binding> {
+const fn format() -> OffsetFormat {
+    OffsetFormat {
+        order: OffsetWordOrder::HighThenLow,
+        encoding: OffsetEncoding::TwosComplement,
+        sense: OffsetSense::LocalMinusGlobal,
+    }
+}
+
+fn binding_with(format: OffsetFormat) -> TestResult<Binding> {
     let (global, local) = domains();
     checked(Binding::new(
         ingress(),
@@ -92,13 +100,16 @@ fn binding() -> TestResult<Binding> {
         radio(),
         global,
         local,
+        format,
     ))
 }
 
-const fn interpretation() -> Interpretation {
-    Interpretation {
-        encoding: OffsetEncoding::TwosComplement,
-        sense: OffsetSense::LocalMinusGlobal,
+fn binding() -> TestResult<Binding> {
+    binding_with(format())
+}
+
+const fn correction() -> Correction {
+    Correction {
         adjustment_ns: 125,
         uncertainty_ns: 375,
     }
@@ -110,7 +121,10 @@ fn exact_wire_order_and_raw_fields() -> TestResult {
     assert_eq!(report.selector(), Selector { pdev: 2, chip: 5 });
     assert_eq!(report.mac_frequency_mhz(), 320);
     assert_eq!(report.sync_global_us(), 3);
-    assert_eq!(report.offset_us_bits(), u64::MAX - 4);
+    assert_eq!(
+        report.offset_us_bits(OffsetWordOrder::HighThenLow),
+        u64::MAX - 4
+    );
     assert_eq!(report.offset_clocks_bits(), 0xdead_beef);
     assert_eq!(report.compensation_us_bits(), 0x1234);
     assert_eq!(report.compensation_clocks_bits(), 0x2ab);
@@ -125,7 +139,10 @@ fn exact_wire_order_and_raw_fields() -> TestResult {
     ]);
     let report = checked(MloOffset::parse(&bytes))?;
     assert_eq!(report.sync_global_us(), 0x90ab_cdef_1234_5678);
-    assert_eq!(report.offset_us_bits(), 0x0123_4567_89ab_cdef);
+    assert_eq!(
+        report.offset_us_bits(OffsetWordOrder::HighThenLow),
+        0x0123_4567_89ab_cdef
+    );
     Ok(())
 }
 
@@ -149,7 +166,7 @@ fn malformed_messages_and_unqualified_identity() -> TestResult {
         assert_eq!(
             b.observe(
                 ReceivedOffset::new(Origin::Radio(ingress()), report),
-                interpretation()
+                correction()
             ),
             Err(Error::Identity)
         );
@@ -163,7 +180,7 @@ fn malformed_messages_and_unqualified_identity() -> TestResult {
     assert_eq!(
         b.observe(
             ReceivedOffset::new(Origin::Radio(ingress()), report),
-            interpretation()
+            correction()
         ),
         Err(Error::Identity)
     );
@@ -177,7 +194,7 @@ fn malformed_messages_and_unqualified_identity() -> TestResult {
     assert_eq!(
         b.observe(
             ReceivedOffset::new(Origin::Radio(stale), checked(MloOffset::parse(&REPORT))?),
-            interpretation()
+            correction()
         ),
         Err(Error::Identity)
     );
@@ -189,9 +206,10 @@ fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
     let report = checked(MloOffset::parse(&REPORT))?;
     let observation = checked(binding()?.observe(
         ReceivedOffset::new(Origin::Radio(ingress()), report),
-        interpretation(),
+        correction(),
     ))?;
     assert_eq!(observation.report, report);
+    assert_eq!(observation.format, format());
     assert_eq!(observation.ingress, ingress());
     assert_eq!(observation.pair.source(), domains().0);
     assert_eq!(observation.pair.target(), domains().1);
@@ -202,23 +220,24 @@ fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
     let bounds = checked(observation.sample.target.tick_bounds())?;
     assert_eq!(bounds.map(|stamp| stamp.ticks), [u64::MAX - 2, u64::MAX]);
 
-    let inverse = Interpretation {
+    let inverse = OffsetFormat {
         sense: OffsetSense::GlobalMinusLocal,
-        ..interpretation()
+        ..format()
     };
-    let observation = checked(binding()?.observe(
+    let observation = checked(binding_with(inverse)?.observe(
         ReceivedOffset::new(Origin::Radio(ingress()), report),
-        inverse,
+        correction(),
     ))?;
+    assert_eq!(observation.format, inverse);
     assert_eq!(observation.sample.target.anchor().ticks, 8);
-    let unsigned = Interpretation {
+    let unsigned = OffsetFormat {
         encoding: OffsetEncoding::Unsigned,
-        ..interpretation()
+        ..format()
     };
     assert_eq!(
-        binding()?.observe(
+        binding_with(unsigned)?.observe(
             ReceivedOffset::new(Origin::Radio(ingress()), report),
-            unsigned
+            correction()
         ),
         Err(Error::Offset)
     );
@@ -227,9 +246,9 @@ fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
     positive[12..20].copy_from_slice(&[0, 0, 0, 0, 7, 0, 0, 0]);
     let positive = checked(MloOffset::parse(&positive))?;
     assert_eq!(
-        checked(binding()?.observe(
+        checked(binding_with(unsigned)?.observe(
             ReceivedOffset::new(Origin::Radio(ingress()), positive),
-            unsigned
+            correction()
         ))?
         .sample
         .target
@@ -243,12 +262,13 @@ fn qualified_signed_offset_wrap_and_error_bounds() -> TestResult {
     let half = checked(MloOffset::parse(&half))?;
     for encoding in [OffsetEncoding::Unsigned, OffsetEncoding::TwosComplement] {
         assert_eq!(
-            binding()?.observe(
+            binding_with(OffsetFormat {
+                encoding,
+                ..format()
+            })?
+            .observe(
                 ReceivedOffset::new(Origin::Radio(ingress()), half),
-                Interpretation {
-                    encoding,
-                    ..interpretation()
-                }
+                correction()
             ),
             Err(Error::Offset)
         );
@@ -277,7 +297,7 @@ fn binding_rejects_foreign_clocks_and_invalid_routing() {
         },
     ] {
         assert_eq!(
-            Binding::new(ingress(), 5, frequency(), radio(), invalid, local),
+            Binding::new(ingress(), 5, frequency(), radio(), invalid, local, format()),
             Err(Error::Clock)
         );
     }
@@ -293,7 +313,15 @@ fn binding_rejects_foreign_clocks_and_invalid_routing() {
         ..local
     };
     assert_eq!(
-        Binding::new(ingress(), 5, frequency(), radio(), global, invalid),
+        Binding::new(
+            ingress(),
+            5,
+            frequency(),
+            radio(),
+            global,
+            invalid,
+            format()
+        ),
         Err(Error::Clock)
     );
     assert!(matches!(
@@ -306,12 +334,13 @@ fn binding_rejects_foreign_clocks_and_invalid_routing() {
             Domain {
                 clock: global.clock,
                 ..local
-            }
+            },
+            format(),
         ),
         Err(Error::Correlation(_))
     ));
     assert_eq!(
-        Binding::new(ingress(), 8, frequency(), radio(), global, local),
+        Binding::new(ingress(), 8, frequency(), radio(), global, local, format()),
         Err(Error::Identity)
     );
     assert_eq!(
@@ -324,7 +353,8 @@ fn binding_rejects_foreign_clocks_and_invalid_routing() {
             frequency(),
             radio(),
             global,
-            local
+            local,
+            format(),
         ),
         Err(Error::Identity)
     );
@@ -625,4 +655,78 @@ fn snapshot_requires_unambiguous_complete_fixed_record() {
     assert_eq!(Snapshot::parse(&extra), Snapshot::parse(&SNAPSHOT));
     extra.push(0);
     assert!(matches!(Snapshot::parse(&extra), Err(Error::Wmi(_))));
+}
+
+// Physical Wave7 WBE stock captures; see the #224 qualification record.
+// Original passive-10s byte 1816; IPQ5332, arrival boottime 20089557025995 ns.
+const STOCK_FIRST: [u8; 32] = [
+    0x28, 0x01, 0xa0, 0x00, 0xb7, 0xf0, 0xfe, 0x1b, 0x00, 0x00, 0x00, 0x00, 0xbe, 0x04, 0x4a, 0x7f,
+    0x57, 0x01, 0x00, 0x00, 0x53, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+// Original passive-repeat byte 84652; IPQ5332, arrival boottime 20225562270519 ns.
+const STOCK_LAST: [u8; 32] = [
+    0x28, 0x01, 0xa0, 0x00, 0x32, 0x37, 0x1a, 0x24, 0x00, 0x00, 0x00, 0x00, 0xbe, 0x04, 0x4a, 0x7f,
+    0x57, 0x01, 0x00, 0x00, 0x53, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+#[test]
+fn original_ipq_timing_reports_preserve_observed_counter_and_offset_words() -> TestResult {
+    let first = checked(MloOffset::parse(&STOCK_FIRST))?;
+    let last = checked(MloOffset::parse(&STOCK_LAST))?;
+    for report in [first, last] {
+        assert_eq!(report.selector(), Selector { pdev: 1, chip: 0 });
+        assert_eq!(report.mac_frequency_mhz(), 1280);
+        // The producer and host consumer declarations disagree. Preserve
+        // both wire words and require an independently qualified ordering.
+        assert_eq!(report.offset_words(), [0x7f4a_04be, 0x157]);
+        assert_eq!(
+            report.offset_us_bits(OffsetWordOrder::HighThenLow),
+            0x7f4a_04be_0000_0157
+        );
+        assert_eq!(
+            report.offset_us_bits(OffsetWordOrder::LowThenHigh),
+            1_475_309_339_838
+        );
+        assert_eq!(report.offset_clocks_bits(), 83);
+        assert_eq!(report.compensation_us_bits(), 0);
+        assert_eq!(report.compensation_clocks_bits(), 0);
+        assert_eq!(report.compensation_timer(), 0);
+    }
+    assert_eq!(first.sync_global_us(), 469_692_599);
+    assert_eq!(last.sync_global_us(), 605_697_842);
+    assert_eq!(last.sync_global_us() - first.sync_global_us(), 136_005_243);
+    Ok(())
+}
+
+#[test]
+fn low_word_first_binding_reconstructs_a_positive_displacement() -> TestResult {
+    let mut bytes = REPORT;
+    bytes[12..20].copy_from_slice(&[7, 0, 0, 0, 0, 0, 0, 0]);
+    let report = checked(MloOffset::parse(&bytes))?;
+    let format = OffsetFormat {
+        order: OffsetWordOrder::LowThenHigh,
+        encoding: OffsetEncoding::Unsigned,
+        ..format()
+    };
+    let observation = checked(binding_with(format)?.observe(
+        ReceivedOffset::new(Origin::Radio(ingress()), report),
+        correction(),
+    ))?;
+    assert_eq!(observation.sample.target.anchor().ticks, 10);
+    assert_eq!(observation.format, format);
+    // An independently qualified high-first producer with the same raw
+    // words describes a different displacement, not a heuristic fallback.
+    let high_first = checked(
+        binding_with(OffsetFormat {
+            order: OffsetWordOrder::HighThenLow,
+            ..format
+        })?
+        .observe(
+            ReceivedOffset::new(Origin::Radio(ingress()), report),
+            correction(),
+        ),
+    )?;
+    assert_eq!(high_first.sample.target.anchor().ticks, 30_064_771_075);
+    Ok(())
 }

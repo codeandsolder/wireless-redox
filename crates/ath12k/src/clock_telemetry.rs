@@ -69,8 +69,9 @@ pub struct MloOffset {
 impl MloOffset {
     /// Parse the complete packed ath12k HTT MLO offset indication.
     ///
-    /// The packed structure (not the conflicting prose diagram) places
-    /// offset-high before offset-low.
+    /// The packed host structure and its producer disagree on the offset
+    /// word ordering on Wave7. Keep both original words; a qualified
+    /// binding supplies the producer-specific layout.
     ///
     /// # Errors
     /// Rejects any other message type or length.
@@ -114,10 +115,20 @@ impl MloOffset {
         (self.words[2] as u64) << 32 | self.words[1] as u64
     }
 
-    /// Raw 64-bit offset in documented microsecond units, without signedness.
+    /// Raw offset words in original wire order, without interpretation.
     #[must_use = "retain the original firmware timing evidence"]
-    pub const fn offset_us_bits(self) -> u64 {
-        (self.words[3] as u64) << 32 | self.words[4] as u64
+    pub const fn offset_words(self) -> [u32; 2] {
+        [self.words[3], self.words[4]]
+    }
+
+    /// Assemble the original offset words using an explicitly qualified layout.
+    #[must_use = "retain the original firmware timing evidence"]
+    pub const fn offset_us_bits(self, order: OffsetWordOrder) -> u64 {
+        let [first, second] = self.offset_words();
+        match order {
+            OffsetWordOrder::HighThenLow => (first as u64) << 32 | second as u64,
+            OffsetWordOrder::LowThenHigh => (second as u64) << 32 | first as u64,
+        }
     }
 
     /// Original offset clock-tick word, with unresolved signedness.
@@ -362,6 +373,15 @@ impl ReceivedSnapshot {
     }
 }
 
+/// Firmware-producer-specific order of the two original offset words.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OffsetWordOrder {
+    /// Packed declaration and deployed host consumer interpretation.
+    HighThenLow,
+    /// Ordering supported by independent Wave7 WBE beacon TSF evidence.
+    LowThenHigh,
+}
+
 /// Firmware-qualified representation of the whole-microsecond offset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OffsetEncoding {
@@ -380,18 +400,26 @@ pub enum OffsetSense {
     GlobalMinusLocal,
 }
 
-/// Qualified offset interpretation and residual measurement error.
-///
-/// The correction must account for the original clock-tick offset and
-/// compensation fields, including whether firmware already applied them.
-/// The caller must establish these semantics for the exact report and boot;
-/// zero adjustment is not an automatic default.
+/// Offset semantics independently established for one firmware producer.
+/// Bind the format to the original boot and clock pair, not each report.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Interpretation {
+pub struct OffsetFormat {
+    /// Qualified ordering, not inferred from the host consumer declaration.
+    pub order: OffsetWordOrder,
     /// Qualified whole-microsecond representation.
     pub encoding: OffsetEncoding,
     /// Qualified whole-microsecond direction.
     pub sense: OffsetSense,
+}
+
+/// Qualified residual correction and measurement error for this report.
+///
+/// Account for the original clock-tick offset and compensation fields,
+/// including whether firmware already applied them. The caller must
+/// establish these semantics for the exact report and boot; zero
+/// adjustment is not an automatic default.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Correction {
     /// Signed adjustment to the reconstructed local anchor in nanoseconds.
     pub adjustment_ns: i64,
     /// Bound on residual synchronization and conversion error in nanoseconds.
@@ -405,13 +433,15 @@ pub struct Binding {
     chip: u8,
     frequency: NonZeroU16,
     pair: Pair,
+    format: OffsetFormat,
 }
 
 impl Binding {
     /// Establish the host-owned association of firmware routing to clock IDs.
     ///
     /// Both counters must have qualified microsecond ticks. The reported MAC
-    /// block frequency is separate and is not their tick rate.
+    /// block frequency is separate and is not their tick rate. Establish
+    /// the producer's offset format independently for this exact boot.
     ///
     /// # Errors
     /// Invalid selector, clock class, rate or reused clock identity.
@@ -422,6 +452,7 @@ impl Binding {
         radio: Radio,
         global: Domain,
         local: Domain,
+        format: OffsetFormat,
     ) -> Result<Self, Error> {
         if ingress.firmware_pdev > 3 || chip > 7 {
             return Err(Error::Identity);
@@ -438,6 +469,7 @@ impl Binding {
             chip,
             frequency,
             pair: Pair::new(global, local)?,
+            format,
         })
     }
 
@@ -451,7 +483,7 @@ impl Binding {
     pub fn observe(
         self,
         received: ReceivedOffset,
-        interpretation: Interpretation,
+        correction: Correction,
     ) -> Result<Observation, Error> {
         let ReceivedOffset {
             origin: Origin::Radio(ingress),
@@ -468,8 +500,8 @@ impl Binding {
         {
             return Err(Error::Identity);
         }
-        let raw = report.offset_us_bits();
-        let delta = match interpretation.encoding {
+        let raw = report.offset_us_bits(self.format.order);
+        let delta = match self.format.encoding {
             OffsetEncoding::Unsigned => i64::try_from(raw).map_err(|_| Error::Offset)?,
             OffsetEncoding::TwosComplement => i64::from_ne_bytes(raw.to_ne_bytes()),
         };
@@ -477,7 +509,7 @@ impl Binding {
         if delta == i64::MIN {
             return Err(Error::Offset);
         }
-        let delta = match interpretation.sense {
+        let delta = match self.format.sense {
             OffsetSense::LocalMinusGlobal => delta,
             OffsetSense::GlobalMinusLocal => -delta,
         };
@@ -492,14 +524,15 @@ impl Binding {
         let sample = Sample::point(
             source,
             target,
-            interpretation.adjustment_ns,
-            interpretation.uncertainty_ns,
+            correction.adjustment_ns,
+            correction.uncertainty_ns,
         );
         sample.target.tick_bounds()?;
         Ok(Observation {
             ingress,
             report,
             pair: self.pair,
+            format: self.format,
             sample,
         })
     }
@@ -514,6 +547,8 @@ pub struct Observation {
     pub report: MloOffset,
     /// Explicit clock-domain association.
     pub pair: Pair,
+    /// Independently qualified producer format used to reconstruct the anchor.
+    pub format: OffsetFormat,
     /// Shared estimator input with residual uncertainty.
     pub sample: Sample,
 }
