@@ -393,3 +393,39 @@ requires rebuilding the corrected diagnostic and capturing both bus
 writes and readback under the Wyse/Asus lease. At this checkpoint
 Wyse is leased to #360 for native association work; no new physical
 measurement has been attempted. #378 remains open.
+
+### Corrected diagnostic rebuilt and awaiting local sudo — 2026-12-10
+
+Built checkpoint 3874d291 against the retained exact Wyse stock
+7.4.0-rc1-2-cachyos-rc headers on Asus, using the previously qualified
+distro Rust and managed sccache. Link/modpost and stack-size gates
+passed; stock Kbuild still emits objtool long-symbol and non-allocatable
+stack-metadata warnings. Maxima: native 840 B, MT7925 872 B,
+mac80211 1688 B. Module SHA256:
+48ec241d80d251a9946f5e04439fea2fb52d0ff969f2866618b198c578237db9.
+
+An atomic 15-minute Wyse/Asus lease was acquired, but Asus rejected
+sudo -n before the test script started (password required). Both
+devices were released. No physical change or result from this attempt.
+
+Interactive handoff on Asus, as jan:
+`/home/jan/analysis/mt7925-ftm-20261207/hostapd-preparation/qualify-indexed-command.sh`.
+It verifies the exact module digest, authenticates sudo in the
+operator's terminal, checks the worker claim, acquires both devices,
+runs the existing stock boot/restore and FTM test, and releases
+the lease on exit. The single 4.4 MiB test module is retained in
+the campaign worker build directory for this handoff; copied headers
+and other object files have been removed.
+
+Updated timing-handoff/fine-correction/replay-native-trace.py to
+require real indexed bit-4 writes, preserve the immediately observed
+strobe, distinguish sampled readback fields from writes, count all
+1344 coefficient selections, and report latch acknowledgement,
+remap restoration and batch timing. The original RV32 raw-search
+oracle is compiled in an automatically removed temporary directory
+when replaying a successful result. Regeneration of the 64-search,
+287-stage fixture was byte-for-byte identical. The archived cLQnBw
+physical trace correctly fails the new selection check (zero
+coefficient selections, five unselected samples) and records its
+original EmptySamples result with successful acknowledgement and
+cleanup. The post-correction hardware path remains to be tested.
