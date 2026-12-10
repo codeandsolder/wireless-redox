@@ -241,6 +241,7 @@ impl Group {
         let result = operation(&mut state.datapath, test_mode);
         // Fault and new publication remain mutually exclusive.
         if result.is_err() && state.native.invalidate(boot) == Ok(true) {
+            self.0.admission.close();
             state.datapath.close();
             state.reporter = Some(boot);
             state.wake_all();
@@ -256,6 +257,7 @@ impl Group {
     pub(super) fn fail(&self, boot: BootIdentity) -> bool {
         let mut state = self.0.state.lock();
         if state.native.invalidate(boot) == Ok(true) {
+            self.0.admission.close();
             state.datapath.close();
             state.reporter = Some(boot);
             state.wake_all();

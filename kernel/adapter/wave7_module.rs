@@ -11,7 +11,7 @@ use kernel::{
 };
 use wireless_ath12k::{
     platform_group::Binding,
-    platform_lifecycle::{DevicesDrained, Inventory as BootInventory, MAX_DEVICES},
+    platform_lifecycle::{Admission, DevicesDrained, Inventory as BootInventory, MAX_DEVICES},
     radio_profile::{BandProfile, BootBands},
     transport::BootIdentity,
 };
@@ -851,6 +851,7 @@ struct PublicationState<F, G> {
 #[pin_data]
 struct PublicationOwners<F, G> {
     inventory: BootInventory,
+    admission: Arc<Admission>,
     #[pin]
     state: Mutex<PublicationState<F, G>>,
 }
@@ -877,6 +878,7 @@ impl<F, G> Publications<F, G> {
         let publications = Self(Arc::pin_init(
             pin_init!(PublicationOwners {
                 inventory: *group.inventory(),
+                admission: group.admission(),
                 state <- kernel::new_mutex!(PublicationState {
                     closing: false,
                     slots: core::array::from_fn(|_| None),
@@ -944,6 +946,15 @@ impl<F, G> Publications<F, G> {
             // SAFETY: caller provides the original group gate, lock context
             // and lifetime of the retained physical parent.
             unsafe { owner.attach() }?;
+            // Projection can sleep while the IRQ fault path closes the
+            // epoch. Re-admit at the commit boundary, not just at startup.
+            // A refused commit leaves this exact private projection for
+            // recovery; an admitted commit retains its lease to completion.
+            let _commit = self
+                .0
+                .admission
+                .enter()
+                .map_err(|_| dispatch::Error::NO_DEVICE)?;
             owner.publish()?;
             Ok(id)
         })();
