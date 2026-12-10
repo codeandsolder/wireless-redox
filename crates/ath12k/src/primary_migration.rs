@@ -342,14 +342,16 @@ pub enum Phase {
 #[derive(Debug, Eq, PartialEq)]
 pub struct PreparedResponse {
     ticket: Ticket,
+    boot: BootIdentity,
     bytes: [u8; 12],
 }
 
 impl PreparedResponse {
-    /// Borrow the exact bytes for the real HTT transport.
-    #[must_use = "publish this exact response"]
-    pub const fn bytes(&self) -> &[u8; 12] {
-        &self.bytes
+    /// Destination boot and exact bytes for the negotiated HTT service.
+    /// The destination is independent of the indication's ingress boot.
+    #[must_use = "publish this exact response on its original destination boot"]
+    pub const fn frame(&self) -> (BootIdentity, &[u8; 12]) {
+        (self.boot, &self.bytes)
     }
 }
 
@@ -558,7 +560,10 @@ impl Owner {
             .ok_or(Error::Identity)
     }
 
-    /// Encode the original one-peer command. Does not publish it.
+    /// Encode the original one-peer command and return its exact original
+    /// primary VDEV (including boot and PDEV) and byte count. The adapter
+    /// must select that VDEV's WMI service, not the destination radio.
+    /// Does not publish it.
     ///
     /// # Errors
     /// Stale ticket, wrong phase or short buffer.
@@ -569,14 +574,14 @@ impl Owner {
         now: Stamp,
         max_message: usize,
         out: &mut [u8],
-    ) -> Result<usize, Error> {
+    ) -> Result<(VifTarget, usize), Error> {
         let p = self.pending(ticket)?;
         if p.phase != Phase::Prepared {
             return Err(Error::State);
         }
         p.expired(now)?;
         p.live(registry)?;
-        command(
+        let len = command(
             u8::try_from(p.old.spec.vif.vdev).map_err(|_| Error::Identity)?,
             &[Entry {
                 mld: p.old.mld.ok_or(Error::Identity)?,
@@ -584,7 +589,8 @@ impl Owner {
             }],
             max_message,
             out,
-        )
+        )?;
+        Ok((p.old.spec.vif, len))
     }
 
     /// Record actual WMI publication, after transport acceptance.
@@ -780,11 +786,16 @@ impl Owner {
         }
         let bytes = p.indication.ok_or(Error::State)?.response(0, ppe)?;
         p.response = ResponseState::Prepared(bytes);
-        Ok(PreparedResponse { ticket, bytes })
+        Ok(PreparedResponse {
+            ticket,
+            boot: p.new.boot,
+            bytes,
+        })
     }
 
     /// Join actual successful response publication using its original
-    /// prepared receipt. The transport must have accepted the exact bytes.
+    /// prepared receipt. The original destination transport must have
+    /// accepted the exact frame returned by PreparedResponse::frame.
     ///
     /// # Errors
     /// Foreign or already consumed preparation, or wrong phase.

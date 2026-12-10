@@ -378,7 +378,7 @@ fn prepared_cancel_keeps_old_primary_and_ticket_never_aliases() -> Result<(), St
         let mut bytes = [0; 24];
         assert_eq!(
             owner.encode(ticket, registry, stamp(101), 24, &mut bytes),
-            Ok(24)
+            Ok((OLD.vif, 24))
         );
         assert_eq!(
             bytes,
@@ -495,8 +495,8 @@ fn success_requires_exact_ingress_response_publication_and_real_route_install() 
             );
             let mut prepared = Some(checked(owner.response(ticket, registry, None, stamp(104)))?);
             assert_eq!(
-                prepared.as_ref().ok_or("response")?.bytes(),
-                &[0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 0, 0, 0, 0]
+                prepared.as_ref().ok_or("response")?.frame(),
+                (NEW.vif.radio.boot, &[0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 0, 0, 0, 0])
             );
             checked(owner.response_cancel(&mut prepared))?;
             assert!(prepared.is_none());
@@ -511,8 +511,8 @@ fn success_requires_exact_ingress_response_publication_and_real_route_install() 
                 Err(Error::State)
             ));
             assert_eq!(
-                prepared.as_ref().ok_or("response")?.bytes(),
-                &[0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 0, 0x34, 0x12, 1]
+                prepared.as_ref().ok_or("response")?.frame(),
+                (NEW.vif.radio.boot, &[0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 0, 0x34, 0x12, 1])
             );
             checked(owner.response_published(&mut prepared))?;
             assert!(prepared.is_none());
@@ -830,6 +830,42 @@ fn original_event_after_held_ingress_barrier_requires_physical_retirement() -> R
                 assert_eq!(owner.admitted(registry), None);
             }
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn command_and_response_routes_are_independent_of_indication_ingress() -> Result<(), String> {
+    with_links(|registry, old, new| {
+        let mut owner = checked(Owner::new(ONE, registry, old))?;
+        let ticket = checked(owner.begin(
+            registry,
+            new,
+            Binding {
+                htt_boot: old.boot,
+                ..BINDING
+            },
+            stamp(100),
+            ONE.saturating_add(999),
+        ))?;
+        let mut bytes = [0; 24];
+        let (command_vif, len) = checked(owner.encode(
+            ticket, registry, stamp(101), bytes.len(), &mut bytes,
+        ))?;
+        assert_eq!(command_vif, old.spec.vif);
+        assert_eq!(len, bytes.len());
+        checked(owner.published(ticket, stamp(101)))?;
+        checked(owner.indicate(ticket, old.boot, IND, stamp(102)))?;
+        data_fences(&mut owner, ticket, old, new)?;
+        let mut response = Some(checked(owner.response(ticket, registry, None, stamp(103)))?);
+        let (response_boot, frame) = response.as_ref().ok_or("response")?.frame();
+        assert_eq!(response_boot, new.boot);
+        assert_ne!(response_boot, old.boot);
+        assert_eq!(frame, &[0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 0, 0, 0, 0]);
+        checked(owner.response_published(&mut response))?;
+        checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(104)))?;
+        event_fences(&mut owner, ticket, old, new)?;
+        assert_eq!(owner.commit(ticket, registry, stamp(105), |_| Ok(())), Ok(new));
         Ok(())
     })
 }
