@@ -72,20 +72,32 @@ pub(crate) struct PoweredMember<'a, B, P: htc::Protocol> {
 }
 
 impl<B: Platform, P: htc::Protocol> PoweredMember<'_, B, P> {
+    /// The exact joined service incarnation for the original physical
+    /// member. A not-yet-running or already-stopped lane has no origin.
+    pub(crate) fn diagnostic_origin(&self) -> Result<wireless_ath12k::qmi_session::Identity> {
+        let origin = self.service.diagnostic_origin()?;
+        if origin.boot != self.physical.platform.boot()
+            || origin.boot != self.physical.resources.boot()
+            || origin.boot != self.physical.firmware.boot()
+        {
+            return Err(EINVAL);
+        }
+        Ok(origin)
+    }
+
     /// Exchange one typed pre-OFF firmware diagnostic on the original
     /// joined service. No new socket or firmware session is acquired.
     /// The backend must close host admission, verify each actual gate
     /// readback and obtain separate physical quiescence evidence.
     pub(crate) fn diagnostic(
         &self,
+        origin: wireless_ath12k::qmi_session::Identity,
         command: wireless_ath12k::qmi::diagnostic::Command,
     ) -> Result<wireless_ath12k::qmi::diagnostic::Reply> {
-        if self.service.boot() != self.physical.platform.boot()
-            || self.physical.resources.boot() != self.service.boot()
-        {
+        if origin != self.diagnostic_origin()? {
             return Err(EINVAL);
         }
-        self.service.diagnostic(command)
+        self.service.diagnostic(origin, command)
     }
 
     /// Advance the original WLAN retirement lane, retaining its exact
