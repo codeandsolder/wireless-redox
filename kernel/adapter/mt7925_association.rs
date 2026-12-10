@@ -751,20 +751,20 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         let original = source.link();
         let mut state = self.state.lock();
         if !self.admitted(&state) {
-            return Err(ESTALE);
+            return Err(EINVAL);
         }
-        let entry = state.peer(original.peer).ok_or(ESTALE)?;
+        let entry = state.peer(original.peer).ok_or(EINVAL)?;
         entry
             .owner
             .with_link(original.station, |link, _, keys| {
                 self.stations
                     .encode(|registry| source.check(registry, link))
-                    .map_err(|_| ESTALE)?;
-                let keys = keys.pairwise.as_deref().ok_or(ESTALE)?;
+                    .map_err(|_| EINVAL)?;
+                let keys = keys.pairwise.as_deref().ok_or(EINVAL)?;
                 wireless_mt7925::management_tx::Termination::pairwise(pmf, original.peer, keys)
                     .map_err(|_| EACCES)
             })
-            .ok_or(ESTALE)?
+            .ok_or(EINVAL)?
     }
 
     /// Enter the original delivery gate before entering shared Core.
