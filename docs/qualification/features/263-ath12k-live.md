@@ -78,12 +78,11 @@ and selected source, missing/EEPROM/rejected optional distinctions.
 
 #272 package owner and #355 module owner notified. #263 was admitted
 for independent implementation while retaining the external publication
-gate on #311. Physical native acceptance and active firmware calibration
-version reporting are still required. WMI upstream names
-PDEV_CHECK_CAL_VERSION_CMD/EVENT and CHECK_CAL_VERSION service 122
-were located, but the exact Wave7 event ABI and runtime owner are not
-yet qualified. Do not substitute stored artifact version for the live
-version, or infer physical coefficients from the raw profile.
+gate on #311. Physical native acceptance remains required. The Wave7
+firmware calibration-version ABI and native runtime owner are now
+implemented (see below); live service advertisement and response still
+require qualification. Do not substitute stored artifact version for
+the live version, or infer physical coefficients from the raw profile.
 
 The corrected Rust inspector accepted both extracted QCN6432 6 GHz
 originals: 109568 bytes, raw header length 100352, mask 4, project
@@ -102,3 +101,90 @@ Transaction::reserve (2112). Adapter maxima are 2208/2208 bytes
 (base/candidate), portable ath12k maxima 3152/3152. No new over-limit
 frame is introduced. This is an object compilation and differential
 stack audit, not a passing absolute stack gate or hardware acceptance.
+
+
+## Active firmware calibration-version report
+
+The stock 067 host encoder in wifi_3_0.ko (0x2f11c..0x2f1c8)
+allocates eight bytes, writes TLV 0x02730004, copies the PDEV argument,
+and sends WMI command 0x402a. qca_ol.ko ol_ath_set_config_param
+(0x3e850) passes PDEV zero. The query is SoC-wide, not a radio ID.
+
+All four firmware variants implement the same response wire layout:
+
+| Firmware | Producer | Three-result helper | Selected board accessor |
+|---|---|---|---|
+| stock PD1 | b025f5d0..b025f628 | b0233798 | b0247c54 |
+| stock PD2 | d0281dcc..d0281e28 | d0269588 | d026a334 |
+| WBE PD1 | b02741a8..b0274204 | b02574c4 | b025847c |
+| WBE PD2 | d02957c8..d0295824 | d0274f0c | d0275ec4 |
+
+Each allocates 40 bytes, writes 0x02740024, passes TLV +4/+8/+12
+as three result pointers, copies 19 bytes from selected board +0x164
+to TLV +16, and sends event 0x4017. The remaining five body bytes
+have no qualified meaning. The stock host extractor at
+0x2ef50..0x2efc0 reads the three words and copies MCN text, forcing
+a terminating zero; the qca_ol handler 0xd648..0xd798 identifies
+status zero as board not calibrated with this feature, status one
+as OK, and other nonzero status as NOT OK. Do not expose version
+fields for status zero. Nonzero status retains both reported version
+words and bounded MCN bytes, not a guessed Unicode string.
+
+Stock PD2 command table d0496fb4 index 0x29 dispatches to d02856f4
+which tails to the producer; analogous tails b0262ef8, b0277b14,
+d0298d40 are present in the other images. No request transaction or
+PDEV identity is returned. The stock PD2 three-result helper selector
+16 uses table d049415c + 15*4 -> d026962c -> opcode 0x11630;
+stock PD1 corresponding table b0430dc4 + 15*4 -> b0246fbc.
+WBE helpers select the same opcode directly. Stock PD2 dispatcher
+d026f4c4..d026f508 selects group 0x11600 -> d026d6f4, with
+d0494f48 + 0x30*4 -> d026e13c, forwarding the three pointers
+through the method at vtable +0xd8 via d026ec28.
+
+Sources: Acer stock rootfs-067/lib/modules/5.4.213 under
+/home/jan/projects/acer-wave7-firmware/Acer_Predator_T7c;
+firmware disassemblies under
+/home/jan/firmware/wave7/research/20261202-full-firmware-ghidra/metadata
+(pd1, pd2, wbe14-pd1, wbe14-pd2 -llvm-disassembly.txt).
+Stock host modules SHA256: wifi_3_0.ko
+0e91547a5b42bfc54f9a822c33345a95e6a48e71a6dcefc0b68f1713fa29a18a;
+qca_ol.ko 4e2f8a9cdd6732a01528083a1db7956be555764706551be9c8d5dd78ba00298a.
+
+The pinned ath12k wmi.h defines raw WMI service CHECK_CAL_VERSION
+as 122. The stock qca_ol host service-ready handler 0x67770 uses
+host enum 100 through wmi_service_enabled, not a raw wire bit.
+The stock mapping at handle +0x1b4 has no recovered assignment
+for enum 100 (+0x190 in its mapping array); neighboring stores
+are 0xffff. Do not treat host enum 100 as a wire service bit or
+force the query if 122 is absent. Live service-ready advertisement
+is not established by this static evidence.
+
+### Ownership and verification
+
+The typed wmi_calibration API has NotAdvertised, NotSent, Awaiting,
+and Reported states. Transport owns the one-shot query on the
+acknowledged primary WMI endpoint and original boot. Cancellation
+before publication is retryable; published queries are never repeated.
+An absent service or insufficient credit causes no command; startup
+does not wait for a report. A raw generic command cannot bypass the
+typed owner. Only a response on the original boot, endpoint and RX
+pipe with a corresponding published ticket is accepted; malformed,
+duplicate, wrong-endpoint and unsolicited reports are rejected.
+The accepted observation is retained independently of the ordinary
+control lane and cannot replace or retire another command.
+
+HTC consumes the typed event before protocol forwarding, releases
+the RX packet and wakes the original worker. HIF startup schedules
+the optional query after DFS and before group publication, without
+waiting for the response. The original Boot retains the accepted
+observation alongside exact immutable board/calibration provenance,
+logging once per boot. WLFW runtime receives a read-only reference
+to that Boot. #355 must integrate this runtime signature and update
+any exhaustive ingress matches; #234 received the consumer handoff.
+
+Checkpoint 94b9abae: 15/15 focused tests pass (10 firmware_boot,
+5 wmi_calibration), including actual hosted QMI/HTC boot, WMI
+initialization, one-shot publication, response attachment, duplicate
+and stale/wrong-owner rejection, no-credit behavior, and preservation
+of the original board allocation. No physical native response captured.
+The #311 publication gate remains mandatory.
