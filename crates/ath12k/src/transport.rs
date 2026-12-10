@@ -271,13 +271,13 @@ pub struct ControlTicket {
 
 impl ControlTicket {
     /// Original device boot, not a recyclable firmware ID.
-    #[must_use]
+    #[must_use = "correlate the original firmware boot"]
     pub const fn boot(self) -> BootIdentity {
         self.boot
     }
 
     /// Monotonic sequence within that boot.
-    #[must_use]
+    #[must_use = "retain the original ingress order"]
     pub const fn sequence(self) -> u64 {
         self.serial.get()
     }
@@ -2306,7 +2306,7 @@ impl Transport {
 
     /// Inspect the original radio-wide TWT state. A reported enable is
     /// not an installed agreement or authorization to perform RF work.
-    #[must_use]
+    #[must_use = "distinguish prepared, uncertain and confirmed radio state"]
     pub const fn twt_radio_phase(&self) -> TwtRadioPhase {
         self.twt_radio
     }

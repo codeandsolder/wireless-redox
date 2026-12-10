@@ -387,7 +387,7 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
     }
 
     /// Original nonreusable authority incarnation.
-    #[must_use]
+    #[must_use = "retain the original authority incarnation"]
     pub const fn epoch(&self) -> NonZeroU64 {
         self.epoch
     }

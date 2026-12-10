@@ -446,7 +446,7 @@ pub enum RadioCommand {
 
 impl RadioCommand {
     /// Exact operation used to correlate the unsequenced result.
-    #[must_use]
+    #[must_use = "correlate the exact radio transition"]
     pub const fn enables(self) -> bool {
         matches!(self, Self::Enable(_))
     }
@@ -720,7 +720,7 @@ impl Notification {
 
 /// Whether the original WMI event ID belongs to the recovered TWT interface.
 /// The unassigned 0x3e009 event is not assumed to be a known record.
-#[must_use]
+#[must_use = "dispatch only known original TWT records"]
 pub const fn is_event(id: crate::wmi::MessageId) -> bool {
     matches!(id.get(), 0x3e001..=0x3e008 | 0x3e00a..=0x3e00c)
 }
@@ -817,13 +817,13 @@ impl Binding {
     }
 
     /// The original resolved peer and physical route.
-    #[must_use]
+    #[must_use = "retain the original association route"]
     pub const fn route(self) -> Resolved {
         self.route
     }
 
     /// Original qualified peer role.
-    #[must_use]
+    #[must_use = "qualify the actual peer role"]
     pub const fn role(self) -> Role {
         self.role
     }

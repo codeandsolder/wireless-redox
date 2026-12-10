@@ -119,7 +119,7 @@ impl Observation {
     }
 
     /// Inspect the unmodified typed observation.
-    #[must_use]
+    #[must_use = "preserve the distinction between ACK and result"]
     pub const fn record(self) -> Observed {
         self.record
     }
@@ -139,19 +139,19 @@ pub struct Submission(Prepared);
 
 impl Submission {
     /// Original shared authority ticket, not the firmware handle.
-    #[must_use]
+    #[must_use = "correlate the original shared action"]
     pub const fn ticket(self) -> Ticket {
         self.0.ticket
     }
 
     /// Original firmware selector.
-    #[must_use]
+    #[must_use = "retain the exact firmware selector"]
     pub const fn dialog(self) -> Dialog {
         self.0.dialog
     }
 
     /// Command discriminator.
-    #[must_use]
+    #[must_use = "match the corresponding original result"]
     pub const fn operation(self) -> Operation {
         self.0.command.operation()
     }
@@ -254,13 +254,13 @@ impl<S: AsRef<[DialogSlot]> + AsMut<[DialogSlot]>> Dialogs<S> {
     }
 
     /// Original namespace and physical radio.
-    #[must_use]
+    #[must_use = "validate the original radio incarnation"]
     pub const fn radio(&self) -> Radio {
         self.radio
     }
 
     /// Original agreement authority incarnation.
-    #[must_use]
+    #[must_use = "bind the original authority incarnation"]
     pub const fn epoch(&self) -> NonZeroU64 {
         self.epoch
     }
@@ -438,7 +438,7 @@ impl<S: AsRef<[DialogSlot]> + AsMut<[DialogSlot]>> Dialogs<S> {
     /// Match an original observed ACK or candidate result to the exact
     /// published shared ticket. Deferred prepublication events, duplicates
     /// after retirement and different namespaces cannot be promoted.
-    #[must_use]
+    #[must_use = "reconcile only the original published action"]
     pub fn candidate(&self, observation: Observation) -> Option<Ticket> {
         self.matched(observation)
             .map(|(_, flight)| flight.submission.ticket())
