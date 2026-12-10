@@ -250,6 +250,7 @@ impl<B: AsRef<[u8]>> Lane<B> {
         if self.closed || origin != self.boot.identity() {
             return Err(PublishError::Protocol(Error::Identity));
         }
+        self.check_deadline(now).map_err(PublishError::Protocol)?;
         if self.flight.is_some() || self.diagnostic.is_some() {
             return Err(PublishError::Protocol(Error::Busy));
         }
@@ -311,8 +312,10 @@ impl<B: AsRef<[u8]>> Lane<B> {
             return Err(PublishError::Protocol(Error::Identity));
         }
         // An issued diagnostic must be consumed by its exact caller
-        // before OFF can close the firmware diagnostic transport.
+        // before OFF can close the firmware diagnostic transport. Even
+        // if that caller abandoned the ticket, do not lose its deadline.
         if self.diagnostic.is_some() {
+            self.check_deadline(now).map_err(PublishError::Protocol)?;
             return Err(PublishError::Protocol(Error::Busy));
         }
         match self.boot.phase() {
