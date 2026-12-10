@@ -171,7 +171,7 @@ struct Audit {
 }
 
 impl Audit {
-    fn observe(&mut self, record: WbmRecord<'_>, mapping: Mapping, age: Interval) -> Result<()> {
+    fn observe(&mut self, record: WbmRecord<'_>, mapping: &Mapping, age: Interval) -> Result<()> {
         self.records += 1;
         let Some(evidence) =
             checked(record.timing_evidence(boot(record.chip), PacketField::TqmBufferTimestamp))?
@@ -201,7 +201,7 @@ impl Audit {
             nz(1024),
             checked(Interval::new(0, 1_023_999))?,
         ))?;
-        let observation = match buffer.observe(evidence, mapping, now, age) {
+        let observation = match buffer.observe(evidence, *mapping, now, age) {
             Ok(value) => value,
             Err(Error::Correlation(SharedError::OutsideValidity)) => {
                 self.unresolved += 1;
@@ -209,7 +209,7 @@ impl Audit {
             }
             Err(error) => return Err(format!("buffer evidence: {error:?}")),
         };
-        match observation.project(mapping) {
+        match observation.project(*mapping) {
             Ok(_) => {}
             Err(Error::Correlation(SharedError::OutsideValidity)) => {
                 self.outside += 1;
@@ -286,7 +286,7 @@ fn main() -> Result<()> {
         for entry in capture.entries() {
             if let Entry::Wbm(record) = entry {
                 let index = checked(usize::try_from(member(record.chip)))?;
-                audit[index].observe(record, mappings[index], age)?;
+                audit[index].observe(record, &mappings[index], age)?;
             }
         }
     }
