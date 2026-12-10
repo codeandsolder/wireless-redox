@@ -190,7 +190,12 @@ fn pool() -> Result<Pool<[Slot<u32>; 1]>, String> {
 
 fn complete(raw: [u32; 12], report_first: bool) -> Result<Completion<u32>, String> {
     let mut pool = pool()?;
-    let ticket = check(pool.reserve())?;
+    let ticket = check(
+        pool.reserve(
+            wireless_mt7925::mac_txs::ReportFormat::decode(((raw[0] >> 23) & 3) as u8)
+                .ok_or("unsupported fixture format")?,
+        ),
+    )?;
     let mut raw = raw;
     raw[0] |= 1 << 15;
     raw[2] = (raw[2] & 0xf000_ffff) | 0x0012_0000;
@@ -282,7 +287,7 @@ fn matched_packet_and_aggregate_counts_do_not_invent_denominators() -> Result<()
 #[test]
 fn late_stale_and_fenced_reports_never_create_measurement_receipts() -> Result<(), String> {
     let mut pool = pool()?;
-    let ticket = check(pool.reserve())?;
+    let ticket = check(pool.reserve(wireless_mt7925::mac_txs::ReportFormat::Packet))?;
     let mut raw = PACKET;
     raw[2] = 0x0012_0000;
     raw[3] = u32::from(ticket.pid()) << 24;
@@ -309,7 +314,7 @@ fn late_stale_and_fenced_reports_never_create_measurement_receipts() -> Result<(
     assert_eq!(timeout.receipt().telemetry(), None);
     assert_eq!(pool.report(EPOCH, status, 261), Observation::Late);
     assert_eq!(pool.report(EPOCH, status, 262), Observation::Unknown);
-    let next = check(pool.reserve())?;
+    let next = check(pool.reserve(wireless_mt7925::mac_txs::ReportFormat::Packet))?;
     assert_ne!(ticket, next);
     assert_eq!(ticket.pid(), next.pid());
     check(pool.publish(next))?;
@@ -748,7 +753,7 @@ fn packet_ack_never_promotes_aggregate_or_ambiguous_status() -> Result<(), Strin
 #[test]
 fn raw_identity_conflicts_cannot_retire_a_live_pid() -> Result<(), String> {
     let mut pool = pool()?;
-    let ticket = check(pool.reserve())?;
+    let ticket = check(pool.reserve(wireless_mt7925::mac_txs::ReportFormat::Packet))?;
     check(pool.publish(ticket))?;
     let mut raw = PACKET;
     raw[0] = 1 << 15;
@@ -841,7 +846,7 @@ fn host_clock_regression_does_not_discard_owner_or_invent_latency() -> Result<()
     for report_first in [true, false] {
         for later in [99, 100, 101] {
             let mut pool = pool()?;
-            let ticket = check(pool.reserve())?;
+            let ticket = check(pool.reserve(wireless_mt7925::mac_txs::ReportFormat::Packet))?;
             check(pool.publish(ticket))?;
             let mut raw = PACKET;
             raw[2] = u32::from(ticket.station().wlan) << 16;
@@ -883,7 +888,9 @@ fn firmware_only_reports_cannot_consume_live_or_quarantined_host_pids() -> Resul
     for format in 0..=1 {
         for retirement_first in [false, true] {
             let mut pool = pool()?;
-            let ticket = check(pool.reserve())?;
+            let ticket = check(pool.reserve(
+                wireless_mt7925::mac_txs::ReportFormat::decode(format as u8).ok_or("format")?,
+            ))?;
             check(pool.publish(ticket))?;
             let mut raw = PACKET;
             raw[0] = format << 23;
@@ -915,7 +922,9 @@ fn firmware_only_reports_cannot_consume_live_or_quarantined_host_pids() -> Resul
             assert_eq!(completion.receipt().ticket(), ticket);
             assert_eq!(*completion.owner(), 17);
 
-            let ticket = check(pool.reserve())?;
+            let ticket = check(pool.reserve(
+                wireless_mt7925::mac_txs::ReportFormat::decode(format as u8).ok_or("format")?,
+            ))?;
             check(pool.publish(ticket))?;
             assert_eq!(check(pool.retire(ticket, 18, 10))?, None);
             assert!(pool.expire_one(260).is_some());
@@ -925,13 +934,23 @@ fn firmware_only_reports_cannot_consume_live_or_quarantined_host_pids() -> Resul
                 pool.report(EPOCH, Status::decode(raw), 261),
                 Observation::Unknown
             );
-            assert!(pool.reserve().is_err());
+            assert!(
+                pool.reserve(
+                    wireless_mt7925::mac_txs::ReportFormat::decode(format as u8).ok_or("format")?
+                )
+                .is_err()
+            );
             raw[0] |= 1 << 15;
             assert_eq!(
                 pool.report(EPOCH, Status::decode(raw), 262),
                 Observation::Late
             );
-            assert!(pool.reserve().is_ok());
+            assert!(
+                pool.reserve(
+                    wireless_mt7925::mac_txs::ReportFormat::decode(format as u8).ok_or("format")?
+                )
+                .is_ok()
+            );
         }
     }
     Ok(())

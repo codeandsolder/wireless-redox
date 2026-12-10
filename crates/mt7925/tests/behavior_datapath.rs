@@ -33,6 +33,7 @@ const REQUEST: Request = Request {
     format: Format::Native,
     tid: 0,
     pid: 0,
+    report_format: wireless_mt7925::mac_txs::ReportFormat::Packet,
     protection: Protection::None,
     flags: Flags::NONE,
     timing: Timing::Normal,
@@ -147,6 +148,25 @@ fn txd_status_policy_and_ethernet_type_length_are_independent() -> Result<(), ma
                 .0,
                 expected
             );
+        }
+    }
+    for pid in 0..=255 {
+        use wireless_mt7925::mac_txs::ReportFormat;
+        let aggregate = Descriptor::encode(
+            span,
+            Request {
+                pid,
+                report_format: ReportFormat::Aggregate,
+                ..REQUEST
+            },
+        );
+        if pid < 3 {
+            assert_eq!(aggregate, Err(mac_tx::Error::Field));
+        } else {
+            let packet = Descriptor::encode(span, Request { pid, ..REQUEST })?.0;
+            let mut expected = packet;
+            expected[5] |= 0x100;
+            assert_eq!(aggregate?.0, expected);
         }
     }
     let mut ethernet = [0; 40];

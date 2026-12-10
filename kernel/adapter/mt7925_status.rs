@@ -26,7 +26,7 @@ use wireless_mt7925::{
 };
 use wireless_mt7925::{
     mac_tx::Flags,
-    mac_txs::Status,
+    mac_txs::{ReportFormat, Status},
     session::Epoch,
     status::{self, Observation, Pool, Station},
     token, tx,
@@ -253,8 +253,8 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
         }
         let pool = table.station(station)?;
         match policy {
-            ReportPolicy::Required => pool.reserve().map(Lease::Tracked),
-            ReportPolicy::Sampled => match pool.reserve_sample(monotonic_ms())? {
+            ReportPolicy::Required => pool.reserve(ReportFormat::Packet).map(Lease::Tracked),
+            ReportPolicy::Sampled => match pool.reserve_sample(ReportFormat::Packet, monotonic_ms())? {
                 Some(ticket) => Ok(Lease::Tracked(ticket)),
                 None => pool.admit_untracked().map(Lease::Untracked),
             },
@@ -292,6 +292,7 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
         match result {
             Ok(()) => {
                 packet.request.pid = u8::from(!packet.request.flags.has(Flags::NO_ACK));
+                packet.request.report_format = ReportFormat::Packet;
                 Ok(())
             }
             Err((error, lease)) => {
@@ -367,6 +368,7 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
     fn deliver(&self, completion: Terminal<T>) {
         let (mut packet, receipt) = completion.into_parts();
         packet.packet.request.pid = 1;
+        packet.packet.request.report_format = ReportFormat::Packet;
         self.delivery.complete(packet, Evidence::Tracked(receipt));
     }
 
@@ -728,9 +730,9 @@ impl<T: Send + 'static, C: Delivery<T>> TxService<Mapped<T>, Arc<StatusService<T
                 });
             }
         };
-        packet.request.pid = match &lease {
-            Lease::Tracked(ticket) => ticket.pid(),
-            Lease::Untracked(_) => u8::from(!packet.request.flags.has(Flags::NO_ACK)),
+        (packet.request.pid, packet.request.report_format) = match &lease {
+            Lease::Tracked(ticket) => (ticket.pid(), ticket.format()),
+            Lease::Untracked(_) => (u8::from(!packet.request.flags.has(Flags::NO_ACK)), ReportFormat::Packet),
         };
         packet.lease = Some(lease);
         match self.stage_packet(device, packet, authority) {

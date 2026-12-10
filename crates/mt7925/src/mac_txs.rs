@@ -74,6 +74,35 @@ impl Prefix {
     }
 }
 
+/// Host-requestable TX status body format. Formats 2 and 3 have no
+/// qualified MT7925 request/ownership contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ReportFormat {
+    /// Per-packet terminal report.
+    Packet = 0,
+    /// Format-one raw aggregate report.
+    Aggregate = 1,
+}
+
+impl ReportFormat {
+    /// Decode the two supported wire format codes.
+    #[must_use]
+    pub const fn decode(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Packet),
+            1 => Some(Self::Aggregate),
+            _ => None,
+        }
+    }
+
+    /// The original Connac3 TXD5 format-selector bit.
+    #[must_use]
+    pub const fn descriptor_bit(self) -> u32 {
+        (self as u32) << 8
+    }
+}
+
 /// Raw record and the matching firmware station/PID identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Status {
