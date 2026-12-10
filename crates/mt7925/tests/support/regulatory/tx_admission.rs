@@ -946,3 +946,29 @@ fn six_ghz_management_uses_actual_fixed_he_rate_and_all_possible_widths() -> Res
     );
     Ok(())
 }
+
+#[test]
+fn reservation_plan_covers_legacy_and_wide_fallback_on_mixed_phy_bss() -> Result<(), String> {
+    let wide = channel(Band::Ghz2, 1, 3, Bandwidth::Mhz40);
+    let modes = [2 | 4 | 64, 2];
+    let actual = check(tx_admission::required_waveforms(wide, modes, None))?
+        .map(|(geometry, phy)| (geometry.center.number, geometry.width, phy))
+        .collect::<Vec<_>>();
+    let mut expected = vec![(1, Bandwidth::Mhz20, Phy::Cck)];
+    for phy in [Phy::Ofdm, Phy::He, Phy::Eht] {
+        expected.extend([(3, Bandwidth::Mhz40, phy), (1, Bandwidth::Mhz20, phy)]);
+    }
+    assert_eq!(actual, expected);
+    let fixed =
+        wireless_mt7925::legacy::management_slot(Band::Ghz2, 1).ok_or("missing basic rate")?;
+    let actual =
+        check(tx_admission::required_waveforms(wide, modes, Some(fixed)))?.collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        [(channel(Band::Ghz2, 1, 1, Bandwidth::Mhz20), Phy::Cck)]
+    );
+    let invalid = channel(Band::Ghz2, 1, 3, Bandwidth::Mhz80);
+    assert!(tx_admission::required_waveforms(invalid, modes, None).is_err());
+    assert!(tx_admission::required_waveforms(wide, [0, 0], None).is_err());
+    Ok(())
+}

@@ -225,6 +225,10 @@ impl Proofs {
         }
         let usage = Usage::Client(client(evidence.class));
         let expires_ms = evidence.expires_ms.min(board.expires_ms());
+        let evidence = rf::NetworkEvidence {
+            expires_ms,
+            ..evidence
+        };
         let mut requests = KVVec::new();
         let mut permits = KVVec::new();
         let mut primary = None;
@@ -260,7 +264,7 @@ impl Proofs {
         requests.swap(0, primary);
         permits.swap(0, primary);
         let permit = permits[0];
-        let (receipt, proofs) = Self::reserve_qualified_set(
+        let (mut receipt, proofs) = Self::reserve_qualified_set(
             owner,
             interface,
             evidence,
@@ -268,6 +272,11 @@ impl Proofs {
             permits.as_slice(),
             now,
         )?;
+        if receipt.primary()?.context.channel != evidence.channel {
+            // SAFETY: this new set is private and no hardware has been programmed.
+            unsafe { receipt.release(owner, now) }.map_err(rf_errno)?;
+            return Err(EBUSY);
+        }
         Ok((receipt, proofs, permit))
     }
 

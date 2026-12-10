@@ -661,6 +661,7 @@ pub fn fixed_geometries(channel: ChannelContext, phy: Phy) -> impl Iterator<Item
 
 /// Enumerate every waveform that acknowledged BASIC modes can emit,
 /// including autonomous rate fallback and primary-aligned bandwidth fallback.
+///
 /// A fixed-rate frame narrows the PHY set to its actual programmed slot.
 /// This is shared by RF reservation and packet admission.
 /// # Errors
