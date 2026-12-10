@@ -58,6 +58,19 @@ impl<B: AsRef<[u8]>> File<B> {
         }
     }
 
+    const fn download_kind(&self) -> DownloadKind {
+        match self {
+            Self::Board { board_id, kind, .. } => DownloadKind::Board {
+                board_id: *board_id,
+                kind: *kind,
+            },
+            Self::Eeprom { board_id } => DownloadKind::Eeprom {
+                board_id: *board_id,
+            },
+            Self::Ini(_) => DownloadKind::Ini,
+        }
+    }
+
     fn length(&self) -> Result<u32, Error> {
         let length = match self {
             Self::Board { bytes, .. } | Self::Ini(bytes) => {
@@ -70,6 +83,25 @@ impl<B: AsRef<[u8]>> File<B> {
         }
         Ok(length)
     }
+}
+
+/// Wire-level identity of the original immutable download source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DownloadKind {
+    /// Host board, calibration or regulatory data.
+    Board {
+        /// Accepted target board identifier.
+        board_id: i32,
+        /// Original protocol discriminator.
+        kind: BoardKind,
+    },
+    /// Firmware-side EEPROM calibration request.
+    Eeprom {
+        /// Accepted target board identifier.
+        board_id: i32,
+    },
+    /// Pre-memory INI transfer.
+    Ini,
 }
 
 /// File transfer validation or command lifecycle failure.
@@ -121,6 +153,8 @@ pub enum Status {
 pub struct Receipt {
     ticket: Ticket,
     result: FirmwareResult,
+    kind: DownloadKind,
+    total: u32,
     bytes: u32,
     segments: u32,
 }
@@ -136,6 +170,19 @@ impl Receipt {
     #[must_use = "distinguish explicit rejection from acknowledged completion"]
     pub const fn result(self) -> FirmwareResult {
         self.result
+    }
+
+    /// Original protocol source and target identity, not a guessed
+    /// classification from the shared BOARD_DOWNLOAD message ID.
+    #[must_use = "retain the original download kind"]
+    pub const fn kind(self) -> DownloadKind {
+        self.kind
+    }
+
+    /// Total wire extent of the original request.
+    #[must_use = "distinguish the attempted extent from acknowledged progress"]
+    pub const fn total_bytes(self) -> u32 {
+        self.total
     }
 
     /// Acknowledged wire extent. For EEPROM this is the protocol's nominal
@@ -411,6 +458,8 @@ impl<B: AsRef<[u8]>> Transfer<B> {
             self.receipt = Some(Receipt {
                 ticket,
                 result,
+                kind: self.file.download_kind(),
+                total: self.length,
                 bytes: self.offset,
                 segments: self.index,
             });

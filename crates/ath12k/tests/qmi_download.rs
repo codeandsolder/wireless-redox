@@ -2,7 +2,9 @@
 use core::num::NonZeroU64;
 use wireless_ath12k::{
     qmi::{self, Datagram, FirmwareResult, Header, Kind, MessageId},
-    qmi_download::{BoardKind, CHUNK_BYTES, Error, File, MAX_DATAGRAM_BYTES, Status, Transfer},
+    qmi_download::{
+        BoardKind, CHUNK_BYTES, DownloadKind, Error, File, MAX_DATAGRAM_BYTES, Status, Transfer,
+    },
     qmi_session::{self, Endpoint, Identity, Session, Ticket},
     transport::BootIdentity,
 };
@@ -124,6 +126,18 @@ fn segmented_files_preserve_exact_bytes_and_protocol_lengths() -> Result<(), Str
             if start + chunk.len() == data.len() {
                 let receipt = transfer.receipt().ok_or("missing final receipt")?;
                 assert_eq!(receipt.ticket(), ticket);
+                assert_eq!(
+                    receipt.kind(),
+                    if is_board {
+                        DownloadKind::Board {
+                            board_id: -7,
+                            kind: BoardKind::Elf,
+                        }
+                    } else {
+                        DownloadKind::Ini
+                    }
+                );
+                assert_eq!(receipt.total_bytes() as usize, data.len());
                 assert_eq!(receipt.result().result, 0);
                 assert_eq!(receipt.acknowledged_bytes() as usize, data.len());
                 assert_eq!(receipt.acknowledged_segments() as usize, index + 1);
@@ -167,6 +181,8 @@ fn eeprom_is_one_request_without_data_tlv() -> Result<(), String> {
     let receipt = transfer.receipt().ok_or("missing EEPROM receipt")?;
     assert_eq!(receipt.ticket(), ticket);
     assert_eq!(receipt.result().result, 0);
+    assert_eq!(receipt.kind(), DownloadKind::Eeprom { board_id: 0x1234 });
+    assert_eq!(receipt.total_bytes(), 64);
     assert_eq!(receipt.acknowledged_bytes(), 64);
     assert_eq!(receipt.acknowledged_segments(), 1);
     Ok(())

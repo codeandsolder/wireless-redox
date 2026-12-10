@@ -247,3 +247,13 @@ retained on optional rejection, with the receipt identifying the exact
 acknowledged prefix. No result or extent is equated to applied RF
 calibration. Later provenance consumers borrow original bytes and
 receipts without reopening or reconstructing a transaction.
+
+Receipts additionally bind the original wire source discriminator,
+target board ID where applicable, and complete attempted wire extent.
+The native WLFW worker emits the board and calibration receipts
+and original selected source/metadata before its M3 request. It
+does not format raw firmware allocations or reopen files. On a
+fatal explicitly rejected retained file it emits the terminal receipt
+before closing the original worker; an ambiguous failure has none.
+Required calibration rejection remains fatal, while optional rejection
+retains its original attempted allocation and acknowledged prefix.

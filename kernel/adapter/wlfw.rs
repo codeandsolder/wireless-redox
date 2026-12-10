@@ -229,6 +229,28 @@ impl<C: Control> Engine<C> {
         Ok(())
     }
 
+    // One bounded provenance observation before the original M3 request.
+    // Avoid formatting complete firmware allocations or growing the main
+    // startup state-machine frame with the diagnostic.
+    #[inline(never)]
+    fn log_file_receipts(boot: &Boot<File>) -> Outcome<()> {
+        let provenance = boot.board_provenance()?.ok_or(EINVAL)?;
+        kernel::pr_info!(
+            "Wave7 board download: receipt={:?} source={:?} image={:?}\n",
+            provenance.board_receipt,
+            provenance.board_source.source(),
+            provenance.profile.board(),
+        );
+        kernel::pr_info!(
+            "Wave7 calibration download: boot={:?} state={:?} source={:?} image={:?}\n",
+            provenance.origin,
+            provenance.calibration,
+            provenance.calibration_source.map(|source| source.source()),
+            provenance.profile.calibration(),
+        );
+        Ok(())
+    }
+
     fn advance(&mut self, socket: &mut Socket<Worker<C>>, now: u64) -> Outcome<bool> {
         let Some(lane) = &mut self.lane else {
             return Ok(false);
@@ -284,6 +306,7 @@ impl<C: Control> Engine<C> {
                 return Ok(true);
             }
             Phase::M3 if boot.policy().m3 == M3Loader::Remoteproc => {
+                Self::log_file_receipts(boot)?;
                 boot.prepare_image(Image::RemoteprocM3, &mut self.output)?
             }
             Phase::Ready => boot.prepare_logging(self.control.logging(), &mut self.output)?,
@@ -465,10 +488,23 @@ impl<C: Control> Worker<C> {
         }
     }
 
+    #[inline(never)]
+    fn log_failed_file(state: &State<C>) {
+        if let Some(receipt) = state
+            .engine
+            .lane
+            .as_ref()
+            .and_then(|lane| lane.boot().failed_file_receipt())
+        {
+            kernel::pr_info!("Wave7 failed firmware download: receipt={:?}\n", receipt);
+        }
+    }
+
     fn fail(&self, state: &mut State<C>, reason: Failure) {
         *self.closed.lock() = true;
         let origin = state.engine.origin();
         let first = state.engine.group.fail(self.boot);
+        Self::log_failed_file(state);
         state.close();
         if first {
             state.engine.control.failed(self.boot, origin, reason);
