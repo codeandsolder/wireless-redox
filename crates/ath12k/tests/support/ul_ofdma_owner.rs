@@ -226,19 +226,33 @@ fn receive_notice(
     let payload = packet[8..].to_vec();
     let received = receive_frame(ce_owner::Identity { pipe: 2, ..PIPE }, packet, length)?;
     let cpu = check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
+    let mut clock_sampled = false;
     let delivered = wireless_ath12k::htc_ingress::dispatch_runtime(
         transport,
         cpu,
         Vec::as_slice,
         Some(peers),
-        || stamp(time),
+        || {
+            clock_sampled = true;
+            stamp(time)
+        },
     );
     let event = check(delivered.result)?;
-    if let wireless_ath12k::htc_ingress::Event::UlOfdma {
-        payload: extent, ..
-    } = event
-    {
-        assert_eq!(extent.bytes(&delivered.owner), Some(payload.as_slice()));
+    use wireless_ath12k::htc_ingress::Event;
+    match event {
+        Event::UlOfdma {
+            payload: extent, ..
+        } => {
+            assert_eq!(extent.bytes(&delivered.owner), Some(payload.as_slice()));
+            assert!(clock_sampled);
+        }
+        Event::Twt {
+            payload: extent, ..
+        } => {
+            assert_eq!(extent.bytes(&delivered.owner), Some(payload.as_slice()));
+            assert!(!clock_sampled);
+        }
+        _ => {}
     }
     assert_eq!(delivered.owner.len(), 2048);
     Ok(event)
@@ -397,6 +411,36 @@ fn manual_ul_ce_doorbell_revalidates_current_authorization() -> Result<(), Strin
     })
 }
 
+fn interleaved_twt_ack(
+    transport: &mut Transport,
+    peers: &mut Registry<'_>,
+    endpoint: Endpoint,
+    ticket: Ticket,
+) -> Result<(), String> {
+    use wireless_ath12k::{htc_ingress::Event, twt_dialog::owner::Observed};
+    let vif = ticket.vif();
+    let payload: Vec<u8> = [0x3e00c_u32, 0x03ec_0018, vif.vdev, 2, 0x0100, 9, 0x3e003, 0]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let packet = wmi_fixture::htc_event(endpoint, &payload)?;
+    let Event::Twt {
+        radio,
+        observation: Some(observation),
+        poll_tx_pipe: 3,
+        ..
+    } = receive_notice(transport, peers, 109, packet)?
+    else {
+        return Err("interleaved TWT ACK not routed".into());
+    };
+    assert_eq!(radio, vif.radio);
+    assert!(matches!(observation.record(), Observed::Ack(ack)
+        if ack.command == 0x3e003 && ack.dialog.id == 9));
+    assert_eq!(transport.ul_ofdma_ticket(), Some(ticket));
+    assert_eq!(transport.ul_ofdma_phase(), Phase::Active);
+    Ok(())
+}
+
 #[test]
 fn manual_ul_ce_retirement_keeps_original_event_generation() -> Result<(), String> {
     with_peer_registry(|peers| {
@@ -435,6 +479,7 @@ fn manual_ul_ce_retirement_keeps_original_event_generation() -> Result<(), Strin
         let report = feedback(endpoint, vif)?;
         regulatory_fixture::credits(&mut transport, endpoint, 1)?;
         assert_eq!(transport.ul_ofdma_phase(), Phase::Active);
+        interleaved_twt_ack(&mut transport, peers, endpoint, ticket)?;
         let event = receive_notice(&mut transport, peers, 110, report)?;
         assert!(matches!(event,
             wireless_ath12k::htc_ingress::Event::UlOfdma {
