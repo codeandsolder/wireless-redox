@@ -767,6 +767,12 @@ pub struct CommandGate<'a, 'b> {
 }
 
 impl CommandGate<'_, '_> {
+    /// Original action identity for routing the final association gate.
+    #[must_use]
+    pub const fn ticket(&self) -> twt::Ticket {
+        self.prepared.ticket
+    }
+
     /// Revalidate the exact action and arm it at the hardware doorbell.
     /// # Errors
     /// Stale, expired, changed, or already armed action.

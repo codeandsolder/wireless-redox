@@ -1595,6 +1595,44 @@ mod exchange {
         (epoch, packet)
     }
 
+    pub(super) fn exercise_owner_gate<
+        A: AsRef<[Slot]> + AsMut<[Slot]>,
+        R: AsRef<[wireless_mt7925::twt_dialog::owner::ReceiptSlot]>
+            + AsMut<[wireless_mt7925::twt_dialog::owner::ReceiptSlot]>,
+    >(
+        owner: &mut wireless_mt7925::twt_dialog::owner::Owner<A, R>,
+        prepared: Prepared,
+        registry: &Registry,
+        current: Option<&Associated>,
+        admitted: bool,
+    ) -> TestResult {
+        let owner = RefCell::new(owner);
+        let mut wire = Wire {
+            frames: VecDeque::from([frame(EPOCH, 1, 1, 2, &[0x14, 0, 0, 0, 0, 0, 0, 0])]),
+            ..Wire::default()
+        };
+        run(&mut wire, EPOCH, |transport| {
+            let result = prepared.exchange(
+                transport,
+                |gate| {
+                    owner
+                        .borrow_mut()
+                        .publish_command(gate, current, registry, NEGOTIATION_TIME)
+                        .map_err(|_| wireless_mt7925::dma_link::Error::Platform("association"))
+                },
+                |join| owner.borrow_mut().join_command(join),
+            );
+            if admitted {
+                assert_eq!(checked(result)?.prepared(), prepared);
+            } else {
+                assert!(result.is_err_and(|error| error.definitely_unpublished()));
+            }
+            Ok(())
+        })?;
+        assert_eq!(wire.mcu.0.doorbells.get(), usize::from(admitted));
+        Ok(())
+    }
+
     fn tsf_body(radio: u8, hardware_bssid: u8) -> [u8; 20] {
         let mut body = [0; 20];
         body[6] = 16;
@@ -3233,6 +3271,55 @@ mod owner_integration {
                 .state,
             State::Active
         );
+        Ok(())
+    }
+
+    #[test]
+    fn firmware_gate_requires_original_live_association_and_allows_closed_cleanup() -> TestResult {
+        let mut f = Fixture::new()?;
+        let ticket = f.start(1)?;
+        let (receipt, frame) = f.reserve(ticket)?;
+        f.arm(receipt, &frame)?;
+        let mut accepted = response(1, 0, 0, 4, 1000, 10)?;
+        accepted.token = frame[26];
+        checked(f.receive(&accepted.encode()))?;
+        assert_eq!(f.finish(receipt, true)?, ticket);
+        let prepared =
+            checked(f.owner.setup_command(ticket.id(), &f.registry))?.ok_or("missing candidate")?;
+        exchange::exercise_owner_gate(&mut f.owner, prepared, &f.registry, None, false)?;
+        exchange::exercise_owner_gate(
+            &mut f.owner,
+            prepared,
+            &f.registry,
+            Some(&f.associated),
+            true,
+        )?;
+        checked(f.owner.complete(
+            ticket,
+            Completion::Applied(prepared.candidate().ok_or("candidate")?),
+        ))?;
+        let close = checked(wire::teardown(Flow::Individual(1)))?;
+        checked(f.receive(&close))?;
+        let remove = checked(f.owner.begin_firmware_action(
+            ticket.id(),
+            Action::Terminate,
+            NEGOTIATION_TIME,
+            nz(100),
+        ))?;
+        let delete = checked(f.owner.prepare_delete(remove, &f.registry))?;
+        exchange::exercise_owner_gate(
+            &mut f.owner,
+            delete,
+            &f.registry,
+            Some(&f.associated),
+            false,
+        )?;
+        exchange::exercise_owner_gate(&mut f.owner, delete, &f.registry, None, true)?;
+        checked(
+            f.owner
+                .complete(remove, Completion::Applied(Applied::Terminated)),
+        )?;
+        assert!(f.owner.drained());
         Ok(())
     }
 

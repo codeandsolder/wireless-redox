@@ -12,14 +12,17 @@ use kernel::{
 use wireless_mac80211::{clock_correlation::Domain, twt};
 use wireless_mt7925::{
     dma_link,
-    station::Registry,
     twt_dialog::{
         Acknowledged, CommandGate, CommandJoin, ExchangeFailure, Prepared, TsfBinding,
         clock::Observation,
     },
 };
 
-use crate::mt7925_driver::{Frontend, Port};
+use crate::{
+    mt7925_association::Producer,
+    mt7925_driver::{Frontend, Port},
+    mt7925_station::Stations,
+};
 
 use crate::wireless_core::Arena;
 use core::num::{NonZeroU8, NonZeroU64};
@@ -107,13 +110,19 @@ pub(crate) fn read_tsf<P: Frontend>(
 /// Execute the original guarded TWT action without borrowing the authority
 /// across the sleepable MCU wait. The station/Core owner supplies short
 /// publication and terminal-join callbacks, not a second agreement lock.
-/// The native registry is held only during the actual producer gate.
+/// Enter the native association producer before Core, and let the caller
+/// borrow the station registry only inside that existing lock order.
+/// No association or Core gate is held across the response wait.
 /// Every possibly published outcome remains uncertain until independent
 /// physical installation or cleanup evidence resolves the exact ticket.
 pub(crate) fn submit<P: Frontend>(
     port: &Port<P>,
     prepared: Prepared,
-    publish: impl FnOnce(&Registry, &mut CommandGate<'_, '_>) -> Result,
+    publish: impl FnOnce(
+        &Stations<P::Account, P::Status>,
+        &Producer<'_, P::Account, P::Status, P::Receive>,
+        &mut CommandGate<'_, '_>,
+    ) -> Result,
     join: impl FnOnce(CommandJoin) -> core::result::Result<(), twt::Error>,
 ) -> core::result::Result<Acknowledged, Failure> {
     port.with_live(|live| {
@@ -123,8 +132,9 @@ pub(crate) fn submit<P: Frontend>(
                     prepared.exchange(
                         transport,
                         |gate| {
-                            live.stations.encode(|registry| {
-                                publish(registry, gate).map_err(dma_link::Error::Platform)
+                            live.association.with_producer(|producer| {
+                                publish(live.stations, &producer, gate)
+                                    .map_err(dma_link::Error::Platform)
                             })
                         },
                         join,

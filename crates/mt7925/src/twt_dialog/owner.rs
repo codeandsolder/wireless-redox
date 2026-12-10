@@ -48,28 +48,28 @@ enum HostAction {
 }
 
 impl HostAction {
-    fn ticket(&self) -> Ticket {
+    const fn ticket(&self) -> Ticket {
         match self {
             Self::Setup(dialog) => dialog.ticket(),
             Self::Teardown(local) => local.ticket(),
         }
     }
 
-    fn route(&self) -> management_rx::Binding {
+    const fn route(&self) -> management_rx::Binding {
         match self {
             Self::Setup(dialog) => dialog.route(),
             Self::Teardown(local) => local.route(),
         }
     }
 
-    fn class(&self) -> ActionClass {
+    const fn class(&self) -> ActionClass {
         match self {
             Self::Setup(_) => ActionClass::TwtSetup,
             Self::Teardown(_) => ActionClass::TwtTeardown,
         }
     }
 
-    fn frame_len(&self) -> usize {
+    const fn frame_len(&self) -> usize {
         24 + match self {
             Self::Setup(_) => wire::SETUP_LEN,
             Self::Teardown(local) => local.body().len(),
@@ -83,7 +83,7 @@ impl HostAction {
         }
     }
 
-    fn packet(&mut self) -> HostPacket<'_> {
+    const fn packet(&mut self) -> HostPacket<'_> {
         match self {
             Self::Setup(dialog) => HostPacket::Setup(dialog),
             Self::Teardown(local) => HostPacket::Teardown(local),
@@ -95,6 +95,7 @@ impl HostAction {
 struct Context {
     id: Id,
     binding: Binding,
+    associated: Associated,
     host: Option<HostAction>,
     // Exact accepted wire record, also needed for a later confirmed resume.
     setup: Option<Prepared>,
@@ -123,6 +124,16 @@ pub enum Ingress {
     },
     /// Peer teardown closes every retained owner of that exact flow.
     Teardown(teardown::Observed),
+}
+
+/// Native association proof needed at the actual firmware producer gate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommandAdmission<'a> {
+    /// Rejoin this original association to current native and shared owners.
+    Live(&'a Associated),
+    /// Closed-flow termination may use its retained native station mapping.
+    /// No new ordinary association admission is required for cleanup.
+    Cleanup,
 }
 
 /// Single device-wide agreement authority and its original protocol receipts.
@@ -256,6 +267,7 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
             Ok(Context {
                 id,
                 binding,
+                associated: *associated,
                 host: Some(HostAction::Setup(dialog)),
                 setup: None,
             })
@@ -568,15 +580,47 @@ impl<A: AsRef<[Slot]> + AsMut<[Slot]>, R: AsRef<[ReceiptSlot]> + AsMut<[ReceiptS
         )
     }
 
-    /// Join the original MCU command at the actual producer gate.
+    /// Resolve the original association or closed-flow cleanup at publication.
     /// # Errors
-    /// Foreign, expired, changed or already armed command.
+    /// Foreign or already retired action.
+    pub fn command_admission(&self, ticket: Ticket) -> Result<CommandAdmission<'_>, Error> {
+        let context = self.context(ticket.id())?;
+        let view = self.authority.view(ticket.id()).ok_or(Error::Stale)?;
+        let pending = view
+            .pending
+            .filter(|pending| pending.ticket == ticket)
+            .ok_or(Error::Stale)?;
+        if pending.action == Action::Terminate && view.closing {
+            Ok(CommandAdmission::Cleanup)
+        } else {
+            Ok(CommandAdmission::Live(&context.associated))
+        }
+    }
+
+    /// Join the original MCU command at the actual producer gate.
+    ///
+    /// The caller obtains current association evidence under the native
+    /// association producer and shared Core. Closed-flow cleanup still
+    /// revalidates the original retained station/BSS binding.
+    /// # Errors
+    /// Foreign, replaced, expired, changed or already armed command.
     pub fn publish_command(
         &mut self,
         gate: &mut CommandGate<'_, '_>,
+        current: Option<&Associated>,
         registry: &Registry,
         now: Stamp,
     ) -> Result<(), Error> {
+        match self.command_admission(gate.ticket())? {
+            CommandAdmission::Live(original) if current != Some(original) => {
+                return Err(Error::Stale);
+            }
+            CommandAdmission::Cleanup if current.is_some() => return Err(Error::Stale),
+            CommandAdmission::Live(_) | CommandAdmission::Cleanup => {}
+        }
+        if let Some(current) = current {
+            current.validate(registry)?;
+        }
         gate.commit(&mut self.authority, registry, now)
     }
 
