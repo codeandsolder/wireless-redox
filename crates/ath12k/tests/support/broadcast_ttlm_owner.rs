@@ -160,12 +160,15 @@ fn timer(endpoint: Endpoint, target: VifTarget, status: u32, tsf: u32) -> Result
     wmi_fixture::htc_event(endpoint, &payload)
 }
 
-#[test]
-fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<(), String> {
-    let (mut transport, endpoint, target) = runtime(true)?;
-    let (mut authority, mut slot, prepared, bytes) = transaction(target)?;
-    let payload = &bytes[..prepared.bytes];
-    let before = authority.advertisement();
+fn checked_reservation(
+    transport: &mut Transport,
+    slot: &mut Slot,
+    authority: &mut Authority,
+    prepared: Prepared,
+    payload: &[u8],
+    endpoint: Endpoint,
+) -> Result<transport::Reservation, String> {
+    let target = prepared.ticket.target();
     let available = transport.available(endpoint);
     assert_eq!(
         transport.prepare(endpoint, payload).err(),
@@ -173,28 +176,21 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
     );
     assert!(
         transport
-            .prepare_broadcast_ttlm(&mut slot, prepared.ticket, payload)
+            .prepare_broadcast_ttlm(slot, prepared.ticket, payload)
             .is_err()
     );
-    let old_wire = timer(endpoint, target, 0, 0x1234_5678)?;
-    let Inbound::BroadcastTtlm {
-        report: old_report, ..
-    } = check(transport.receive(PIPE.boot, 2, &old_wire, None))?
-    else {
-        return Err("untyped original report".into());
-    };
-    check(transport.arm_broadcast_ttlm(&mut slot, prepared.ticket, target))?;
+    check(transport.arm_broadcast_ttlm(slot, prepared.ticket, target))?;
     assert!(
         transport
-            .arm_broadcast_ttlm(&mut slot, prepared.ticket, target)
+            .arm_broadcast_ttlm(slot, prepared.ticket, target)
             .is_err()
     );
-    let reservation = check(transport.prepare_broadcast_ttlm(&mut slot, prepared.ticket, payload))?;
+    let reservation = check(transport.prepare_broadcast_ttlm(slot, prepared.ticket, payload))?;
     let credits = reservation.credits();
     assert_eq!(transport.available(endpoint), available - credits);
     assert_eq!(
         transport
-            .prepare_broadcast_ttlm(&mut slot, prepared.ticket, payload)
+            .prepare_broadcast_ttlm(slot, prepared.ticket, payload)
             .err(),
         Some(transport::Error::BroadcastTtlm(broadcast_ttlm::Error::Busy))
     );
@@ -204,7 +200,7 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
     );
     // The logical-only publication API cannot consume a typed credit owner.
     assert_eq!(
-        slot.publication(prepared.ticket, &mut authority, target, payload)
+        slot.publication(prepared.ticket, authority, target, payload)
             .err(),
         Some(broadcast_ttlm::Error::Busy)
     );
@@ -218,6 +214,84 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
         .err()
         .ok_or("raw cancellation accepted")?
         .reservation;
+    Ok(reservation)
+}
+
+fn observe_timer_sequence(
+    transport: &mut Transport,
+    slot: &mut Slot,
+    authority: &mut Authority,
+    prepared: Prepared,
+    endpoint: Endpoint,
+) -> Result<(), String> {
+    let target = prepared.ticket.target();
+    // Wrong boot and receive pipe cannot produce an AP report.
+    let first = timer(endpoint, target, 0, 0x1234_5678)?;
+    assert!(transport.receive(STALE.boot, 2, &first, None).is_err());
+    assert!(transport.receive(PIPE.boot, 1, &first, None).is_err());
+    for (status, tsf, expiry) in [
+        (0, 0x1234_5678, None),
+        (1, 0x1234_5678, None),
+        (2, 0, Some(clock_time(113)?)),
+    ] {
+        let wire = timer(endpoint, target, status, tsf)?;
+        let Inbound::BroadcastTtlm {
+            report,
+            poll_tx_pipe,
+        } = check(transport.receive(PIPE.boot, 2, &wire, None))?
+        else {
+            return Err("untyped broadcast event".into());
+        };
+        assert_eq!(report.target(), target);
+        assert_eq!(poll_tx_pipe, HTC_PIPE.pipe);
+        if status == 2 {
+            assert_eq!(report.report().status, Status::Expired);
+        }
+        check(slot.observe_routed(prepared.ticket, authority, report, expiry))?;
+        assert_eq!(
+            slot.observe_routed(prepared.ticket, authority, report, expiry),
+            Err(broadcast_ttlm::Error::Identity)
+        );
+        if status == 1 {
+            check(slot.advance(
+                prepared.ticket,
+                authority,
+                &[TimeWindow::exact(clock_time(110)?)],
+            ))?;
+        }
+    }
+    check(slot.advance(
+        prepared.ticket,
+        authority,
+        &[TimeWindow::exact(clock_time(113)?)],
+    ))?;
+    assert!(slot.timers_complete(prepared.ticket, authority));
+    Ok(())
+}
+
+#[test]
+fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<(), String> {
+    let (mut transport, endpoint, target) = runtime(true)?;
+    let (mut authority, mut slot, prepared, bytes) = transaction(target)?;
+    let payload = &bytes[..prepared.bytes];
+    let before = authority.advertisement();
+    let available = transport.available(endpoint);
+    let old_wire = timer(endpoint, target, 0, 0x1234_5678)?;
+    let Inbound::BroadcastTtlm {
+        report: old_report, ..
+    } = check(transport.receive(PIPE.boot, 2, &old_wire, None))?
+    else {
+        return Err("untyped original report".into());
+    };
+    let reservation = checked_reservation(
+        &mut transport,
+        &mut slot,
+        &mut authority,
+        prepared,
+        payload,
+        endpoint,
+    )?;
+    let credits = reservation.credits();
     let backend = Backend::default();
     let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
     let mut ring = check(Tx::new(&mut Some((
@@ -291,48 +365,13 @@ fn broadcast_mapping_uses_real_ce_doorbell_and_original_wmi_ingress() -> Result<
         slot.observe_routed(prepared.ticket, &authority, pre_doorbell, None),
         Err(broadcast_ttlm::Error::Identity)
     );
-    // Wrong boot and receive pipe cannot produce an AP report.
-    let first = timer(endpoint, target, 0, 0x1234_5678)?;
-    assert!(transport.receive(STALE.boot, 2, &first, None).is_err());
-    assert!(transport.receive(PIPE.boot, 1, &first, None).is_err());
-    for (status, tsf, expiry) in [
-        (0, 0x1234_5678, None),
-        (1, 0x1234_5678, None),
-        (2, 0, Some(clock_time(113)?)),
-    ] {
-        let wire = timer(endpoint, target, status, tsf)?;
-        let Inbound::BroadcastTtlm {
-            report,
-            poll_tx_pipe,
-        } = check(transport.receive(PIPE.boot, 2, &wire, None))?
-        else {
-            return Err("untyped broadcast event".into());
-        };
-        assert_eq!(report.target(), target);
-        assert_eq!(poll_tx_pipe, HTC_PIPE.pipe);
-        if status == 2 {
-            assert_eq!(report.report().status, Status::Expired);
-        }
-        check(slot.observe_routed(prepared.ticket, &authority, report, expiry))?;
-        assert_eq!(
-            slot.observe_routed(prepared.ticket, &authority, report, expiry),
-            Err(broadcast_ttlm::Error::Identity)
-        );
-        if status == 1 {
-            check(slot.advance(
-                prepared.ticket,
-                &mut authority,
-                &[TimeWindow::exact(clock_time(110)?)],
-            ))?;
-        }
-    }
-    check(slot.advance(
-        prepared.ticket,
+    observe_timer_sequence(
+        &mut transport,
+        &mut slot,
         &mut authority,
-        &[TimeWindow::exact(clock_time(113)?)],
-    ))?;
-    assert!(slot.timers_complete(prepared.ticket, &authority));
-    Ok(())
+        prepared,
+        endpoint,
+    )
 }
 
 #[test]
@@ -361,7 +400,7 @@ fn broadcast_mapping_cancels_failed_mapping_and_rejects_stale_vdev() -> Result<(
     let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
     let mut ring = check(Tx::new(&mut Some((
         initialize(HTC_PIPE)?.tx.ok_or("source")?,
-        backend.clone(),
+        backend,
         &mut slots,
     ))))?;
     assert!(
