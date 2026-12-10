@@ -1109,6 +1109,31 @@ impl<P: Protocol> Controller<P> {
         result
     }
 
+    /// Map the diagnostic snapshot request through the original WMI owner.
+    /// The reservation revalidates the live VDEV and advertised service at
+    /// CE publication. There is deliberately no response ticket or timeout:
+    /// the firmware event is an independent observation, not an ACK.
+    pub(crate) fn prepare_clock_snapshot(
+        &self,
+        target: VifTarget,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            (pipe, transport.prepare_clock_snapshot(target)?)
+        };
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(pipe, None, frame.into_reservation(), mapped)
+    }
+
     /// Map a variable-length firmware beacon template outside ingress locking.
     /// The normal VDEV lane prevents AP UP or replacement from overtaking it.
     pub(crate) fn prepare_beacon(
