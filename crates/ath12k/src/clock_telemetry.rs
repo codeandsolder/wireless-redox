@@ -16,11 +16,11 @@ use wireless_mac80211::{
 
 /// Target-to-host MLO timestamp offset indication identifier.
 pub const MLO_OFFSET_ID: u8 = 0x28;
-/// Explicit TSF/QTimer capture request, in the WMI transmit direction.
+/// Explicit TSF/`QTimer` capture request, in the WMI transmit direction.
 pub const SNAPSHOT_COMMAND_ID: u32 = 0x5012;
 /// Encoded WMI request including its four-byte message header.
 pub const SNAPSHOT_COMMAND_BYTES: usize = 24;
-/// Firmware TSF/QTimer capture event, in the WMI receive direction.
+/// Firmware TSF/`QTimer` capture event, in the WMI receive direction.
 pub const SNAPSHOT_EVENT_ID: u32 = 0x5005;
 /// Firmware service advertising TSF synchronization support, not qualification.
 pub const SNAPSHOT_SERVICE: u16 = 372;
@@ -45,6 +45,8 @@ pub enum Error {
     Clock,
     /// Offset cannot be represented unambiguously in the clock domain.
     Offset,
+    /// Original snapshot counter width or exact coordinate does not match.
+    Counter,
     /// Shared clock interval validation failed.
     Correlation(clock_correlation::Error),
 }
@@ -223,10 +225,13 @@ pub const fn snapshot_request(target: transport::VifTarget) -> [u8; SNAPSHOT_COM
     ]
 }
 
-/// Width of the original TSF/QTimer snapshot, not an inferred counter width.
+/// Width of the original TSF/`QTimer` snapshot, not an inferred counter width.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotCounters {
-    /// Explicit capture constructor provides both low and high words.
+    /// Explicit constructor contains both low and high words.
+    ///
+    /// The same constructor serves action 3 (TSF only) and action 4
+    /// (additional `QTimer`/TQM refresh); presence does not prove freshness.
     Explicit {
         /// Original TSF counter bits.
         tsf: u64,
@@ -245,7 +250,7 @@ pub enum SnapshotCounters {
 /// Original snapshot constructor discriminator.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotMode {
-    /// Explicit capture event.
+    /// Explicit event constructor, not the originating command action.
     Explicit,
     /// Automatic low-word report.
     Automatic,
@@ -253,7 +258,7 @@ pub enum SnapshotMode {
     Unknown(u32),
 }
 
-/// Fixed firmware WMI TSF/QTimer/TQM snapshot. No counter rate, simultaneity,
+/// Fixed firmware WMI TSF/`QTimer`/TQM snapshot. No counter rate, simultaneity,
 /// clock-domain relationship or validity of the hardware state bit is assumed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Snapshot {
@@ -332,7 +337,7 @@ impl Snapshot {
         }
     }
 
-    /// Return the original TSF/QTimer widths for the recovered constructors.
+    /// Return the original TSF/`QTimer` widths for the recovered constructors.
     /// Unknown modes or automatic reports with nonzero highs remain raw only.
     #[must_use = "do not manufacture high words for automatic snapshots"]
     pub const fn counters(self) -> Option<SnapshotCounters> {
@@ -352,6 +357,9 @@ impl Snapshot {
     }
 
     /// Raw TQM words, without a validity or simultaneous-capture assertion.
+    /// The examined action 4 producers read a single 32-bit register and
+    /// zero-extend it; action 3 can reuse the cached value. No 64-bit
+    /// counter width follows from the wire extent.
     #[must_use = "retain raw TQM evidence without interpreting validity"]
     pub const fn tqm_bits(self) -> u64 {
         (self.words[12] as u64) << 32 | self.words[11] as u64
@@ -401,6 +409,180 @@ impl ReceivedSnapshot {
     pub const fn snapshot(self) -> Snapshot {
         self.snapshot
     }
+}
+
+/// Original snapshot selectors, independent of the current VIF lifetime.
+///
+/// The event has no command-action echo, request cookie or VIF incarnation. These selectors
+/// constrain the wire route; they cannot establish a historical interface,
+/// prove a command completed, or promote a boot-only report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SnapshotRoute {
+    /// Actual original acknowledged physical ingress.
+    pub ingress: transport::Radio,
+    /// Negotiated WMI endpoint of that radio.
+    pub endpoint: Endpoint,
+    /// Wire VDEV selector, not a host VIF lifetime.
+    pub vdev: u32,
+    /// Independently qualified TSF selector.
+    pub tsf_id: u32,
+    /// Independently qualified MAC selector.
+    pub mac_id: u32,
+}
+
+/// Qualified counter coordinates and relative capture-time intervals.
+///
+/// Supply intervals that cover the independently established relative
+/// sampling skew and uncertainty for this particular event. The firmware
+/// constructor, hardware-state word and command publication alone do
+/// not establish simultaneity, validity or clock rate. Both fields must
+/// be independently established as fresh for this exact observation:
+/// action 3 can emit the same explicit constructor with cached `QTimer`
+/// and TQM; action 4 can emit a zero TSF when its VDEV is inactive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SnapshotMeasurement {
+    /// Extended TSF coordinate (one count per microsecond).
+    pub tsf: CounterCoordinate,
+    /// Extended `QTimer` coordinate, with independently qualified exact scale.
+    pub qtimer: CounterCoordinate,
+    /// TSF source and `QTimer` target capture intervals.
+    pub sample: Sample,
+}
+
+/// Route- and boot-bound TSF/`QTimer` qualification.
+///
+/// This binds a specific firmware route to independently established clock
+/// incarnations. It does not own request/response matching, counter extension
+/// or the decision that a particular event is valid for measurement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SnapshotBinding {
+    route: SnapshotRoute,
+    pair: Pair,
+    qtimer_ticks_per_count: NonZeroU64,
+}
+
+impl SnapshotBinding {
+    /// Bind an original snapshot route to an independent hardware clock pair.
+    ///
+    /// The TSF domain must be the identified radio's microsecond TSF.
+    /// `QTimer` is a separately qualified hardware counter on the same
+    /// device; its nominal rate need not equal the TSF rate. Do not select
+    /// WLAN-global semantics unless independently established. The exact
+    /// `QTimer` coordinate scale is fixed for the clock incarnation.
+    ///
+    /// # Errors
+    /// Control endpoint, foreign or non-hardware clock, wrong TSF rate,
+    /// or reused clock incarnation.
+    pub fn new(
+        route: SnapshotRoute,
+        radio: Radio,
+        tsf: Domain,
+        qtimer: Domain,
+        qtimer_ticks_per_count: NonZeroU64,
+    ) -> Result<Self, Error> {
+        if route.endpoint == Endpoint::CONTROL {
+            return Err(Error::Identity);
+        }
+        let qtimer_owner = match qtimer.class {
+            Class::WlanGlobal(device) => device,
+            Class::PacketCounter { radio, .. } => radio.device,
+            _ => return Err(Error::Clock),
+        };
+        if !matches!(tsf.class, Class::Tsf { radio: owner, .. } if owner == radio)
+            || tsf.clock.hz.get() != 1_000_000
+            || qtimer_owner != radio.device
+        {
+            return Err(Error::Clock);
+        }
+        Ok(Self {
+            route,
+            pair: Pair::new(tsf, qtimer)?,
+            qtimer_ticks_per_count,
+        })
+    }
+
+    /// Check both original counter fields against an explicitly qualified
+    /// sample. Automatic low words require independently extended counts;
+    /// explicit full words must agree in all 64 bits. Unknown or malformed
+    /// constructors never become measurements.
+    ///
+    /// # Errors
+    /// Foreign route/boot, unqualified constructor, mismatched counter
+    /// bits, scale, clock or ambiguous interval.
+    pub fn observe(
+        self,
+        received: ReceivedSnapshot,
+        measurement: SnapshotMeasurement,
+    ) -> Result<SnapshotObservation, Error> {
+        let report = received.snapshot();
+        if received.origin() != Origin::Radio(self.route.ingress)
+            || received.endpoint() != self.route.endpoint
+            || report.vdev() != self.route.vdev
+            || report.tsf_id() != self.route.tsf_id
+            || report.mac_id() != self.route.mac_id
+        {
+            return Err(Error::Identity);
+        }
+        let (tsf, qtimer, mask) = match report.counters() {
+            Some(SnapshotCounters::Explicit { tsf, qtimer }) => (tsf, qtimer, u64::MAX),
+            Some(SnapshotCounters::Automatic { tsf, qtimer }) => {
+                (u64::from(tsf), u64::from(qtimer), u64::from(u32::MAX))
+            }
+            None => return Err(Error::Counter),
+        };
+        if measurement.tsf.ticks_per_count != NonZeroU64::MIN
+            || measurement.qtimer.ticks_per_count != self.qtimer_ticks_per_count
+        {
+            return Err(Error::Counter);
+        }
+        validate_snapshot_counter(
+            tsf,
+            mask,
+            measurement.tsf,
+            self.pair.source(),
+            measurement.sample.source,
+        )?;
+        validate_snapshot_counter(
+            qtimer,
+            mask,
+            measurement.qtimer,
+            self.pair.target(),
+            measurement.sample.target,
+        )?;
+        Ok(SnapshotObservation {
+            received,
+            pair: self.pair,
+            measurement,
+        })
+    }
+}
+
+fn validate_snapshot_counter(
+    raw: u64,
+    mask: u64,
+    coordinate: CounterCoordinate,
+    domain: Domain,
+    time: CrossTime,
+) -> Result<(), Error> {
+    if time.anchor().clock != domain.clock {
+        return Err(Error::Clock);
+    }
+    if coordinate.count & mask != raw || coordinate.ticks()? != time.anchor().ticks {
+        return Err(Error::Counter);
+    }
+    time.tick_bounds()?;
+    Ok(())
+}
+
+/// Original qualified observation; not a response receipt or packet timestamp.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SnapshotObservation {
+    /// Original radio/endpoint and complete firmware report.
+    pub received: ReceivedSnapshot,
+    /// Independently qualified clock identities.
+    pub pair: Pair,
+    /// Both raw-coordinate extensions and uncertainty intervals.
+    pub measurement: SnapshotMeasurement,
 }
 
 /// Firmware-producer-specific order of the two original offset words.

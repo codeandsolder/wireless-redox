@@ -5,16 +5,18 @@ use wireless_ath12k::{
     clock_telemetry::{
         Binding, CompletionObservation, CompletionRing, Correction, CounterCoordinate, Error,
         MloOffset, OffsetEncoding, OffsetFormat, OffsetSense, OffsetWordOrder, Origin,
-        PacketBinding, PacketEvidence, PacketField, PacketSource, ReceivedOffset, Selector,
-        Snapshot, SnapshotCounters, SnapshotMode,
+        PacketBinding, PacketEvidence, PacketField, PacketSource, ReceivedOffset, ReceivedSnapshot,
+        Selector, Snapshot, SnapshotBinding, SnapshotCounters, SnapshotMeasurement, SnapshotMode,
+        SnapshotRoute,
     },
+    htc::Endpoint,
     htt,
     monitor_telemetry::{Common, Report, Start, Timing, USERS, User},
     transport::{BootIdentity, Radio as Ingress},
     wbm::Completion,
 };
 use wireless_mac80211::{
-    clock_correlation::{Boundary, Class, CrossTime, Direction, Domain, Radio},
+    clock_correlation::{Boundary, Class, CrossTime, Direction, Domain, Radio, Sample},
     telemetry::{Clock, Stamp},
 };
 
@@ -924,6 +926,273 @@ fn snapshot_requires_unambiguous_complete_fixed_record() {
     assert_eq!(Snapshot::parse(&extra), Snapshot::parse(&SNAPSHOT));
     extra.push(0);
     assert!(matches!(Snapshot::parse(&extra), Err(Error::Wmi(_))));
+}
+
+fn snapshot_route() -> TestResult<SnapshotRoute> {
+    Ok(SnapshotRoute {
+        ingress: ingress(),
+        endpoint: Endpoint::new(1).ok_or("WMI endpoint")?,
+        vdev: 0x12,
+        tsf_id: 3,
+        mac_id: 2,
+    })
+}
+
+fn snapshot_binding(route: SnapshotRoute) -> TestResult<SnapshotBinding> {
+    checked(SnapshotBinding::new(
+        route,
+        radio(),
+        domains().1,
+        packet_domain(),
+        nz(1),
+    ))
+}
+
+fn explicit_measurement() -> SnapshotMeasurement {
+    SnapshotMeasurement {
+        tsf: coordinate(0x90ab_cdef_1234_5678, 1),
+        qtimer: coordinate(0x7654_3210_0123_4567, 1),
+        sample: Sample {
+            source: CrossTime::around(
+                Stamp {
+                    clock: domains().1.clock,
+                    ticks: 0x90ab_cdef_1234_5678,
+                },
+                -90,
+                110,
+            ),
+            target: CrossTime::around(
+                Stamp {
+                    clock: packet_domain().clock,
+                    ticks: 0x7654_3210_0123_4567,
+                },
+                40,
+                190,
+            ),
+        },
+    }
+}
+
+fn received_snapshot(route: SnapshotRoute, bytes: &[u8]) -> TestResult<ReceivedSnapshot> {
+    Ok(ReceivedSnapshot::new(
+        Origin::Radio(route.ingress),
+        route.endpoint,
+        checked(Snapshot::parse(bytes))?,
+    ))
+}
+
+#[test]
+fn explicit_snapshot_preserves_both_clock_intervals_and_full_counter_width() -> TestResult {
+    let route = snapshot_route()?;
+    let binding = snapshot_binding(route)?;
+    let received = received_snapshot(route, &SNAPSHOT)?;
+    let measurement = explicit_measurement();
+    let observation = checked(binding.observe(received, measurement))?;
+    assert_eq!(observation.received, received);
+    assert_eq!(observation.pair.source(), domains().1);
+    assert_eq!(observation.pair.target(), packet_domain());
+    assert_eq!(observation.measurement, measurement);
+    // Matching low words are not sufficient for an explicit full snapshot.
+    for index in [0, 1] {
+        let mut wrong = measurement;
+        let (coordinate, time) = if index == 0 {
+            (&mut wrong.tsf, &mut wrong.sample.source)
+        } else {
+            (&mut wrong.qtimer, &mut wrong.sample.target)
+        };
+        coordinate.count ^= 1 << 32;
+        *time = CrossTime::point(Stamp {
+            ticks: coordinate.count,
+            ..time.anchor()
+        });
+        assert_eq!(binding.observe(received, wrong), Err(Error::Counter));
+    }
+    Ok(())
+}
+
+#[test]
+fn snapshot_route_rejects_foreign_boot_endpoint_and_wire_selectors() -> TestResult {
+    let route = snapshot_route()?;
+    let binding = snapshot_binding(route)?;
+    let measurement = explicit_measurement();
+    let report = checked(Snapshot::parse(&SNAPSHOT))?;
+    for origin in [
+        Origin::Boot(route.ingress.boot),
+        Origin::Radio(Ingress {
+            boot: BootIdentity {
+                generation: nz(3),
+                ..route.ingress.boot
+            },
+            ..route.ingress
+        }),
+        Origin::Radio(Ingress {
+            firmware_pdev: 43,
+            ..route.ingress
+        }),
+    ] {
+        let received = ReceivedSnapshot::new(origin, route.endpoint, report);
+        assert_eq!(binding.observe(received, measurement), Err(Error::Identity));
+    }
+    let endpoint = Endpoint::new(2).ok_or("foreign endpoint")?;
+    let received = ReceivedSnapshot::new(Origin::Radio(route.ingress), endpoint, report);
+    assert_eq!(binding.observe(received, measurement), Err(Error::Identity));
+    for field in [8, 28, 36] {
+        let mut bytes = SNAPSHOT;
+        bytes[field] ^= 1;
+        assert_eq!(
+            binding.observe(received_snapshot(route, &bytes)?, measurement),
+            Err(Error::Identity)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn snapshot_binding_requires_distinct_hardware_clock_incarnations() -> TestResult {
+    let route = snapshot_route()?;
+    let tsf = domains().1;
+    let qtimer = packet_domain();
+    let host = Domain {
+        class: Class::HostMonotonic(nz(10)),
+        ..qtimer
+    };
+    let foreign = Domain {
+        class: Class::WlanGlobal(nz(99)),
+        ..qtimer
+    };
+    let reused = Domain {
+        clock: tsf.clock,
+        ..qtimer
+    };
+    for bad in [host, foreign, tsf] {
+        assert_eq!(
+            SnapshotBinding::new(route, radio(), tsf, bad, nz(1)),
+            Err(Error::Clock)
+        );
+    }
+    assert_eq!(
+        SnapshotBinding::new(route, radio(), tsf, reused, nz(1)),
+        Err(Error::Correlation(
+            wireless_mac80211::clock_correlation::Error::Clock
+        ))
+    );
+    let wrong_rate = Domain {
+        clock: Clock {
+            hz: nz(2_000_000),
+            ..tsf.clock
+        },
+        ..tsf
+    };
+    assert_eq!(
+        SnapshotBinding::new(route, radio(), wrong_rate, qtimer, nz(1)),
+        Err(Error::Clock)
+    );
+    assert_eq!(
+        SnapshotBinding::new(
+            SnapshotRoute {
+                endpoint: Endpoint::CONTROL,
+                ..route
+            },
+            radio(),
+            tsf,
+            qtimer,
+            nz(1)
+        ),
+        Err(Error::Identity)
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshot_measurement_rejects_wrong_clock_scale_and_anchor() -> TestResult {
+    let route = snapshot_route()?;
+    let binding = snapshot_binding(route)?;
+    let received = received_snapshot(route, &SNAPSHOT)?;
+    let measurement = explicit_measurement();
+    let mut wrong = measurement;
+    wrong.sample.source = CrossTime::point(Stamp {
+        clock: domains().0.clock,
+        ..measurement.sample.source.anchor()
+    });
+    assert_eq!(binding.observe(received, wrong), Err(Error::Clock));
+    wrong = measurement;
+    wrong.sample.target = CrossTime::point(Stamp {
+        ticks: measurement.qtimer.count + 1,
+        ..measurement.sample.target.anchor()
+    });
+    assert_eq!(binding.observe(received, wrong), Err(Error::Counter));
+    wrong = measurement;
+    wrong.qtimer.ticks_per_count = nz(2);
+    assert_eq!(binding.observe(received, wrong), Err(Error::Counter));
+    Ok(())
+}
+
+#[test]
+fn automatic_snapshot_needs_independently_extended_coordinates() -> TestResult {
+    let route = snapshot_route()?;
+    let binding = snapshot_binding(route)?;
+    let mut bytes = SNAPSHOT;
+    bytes[40] = 1;
+    let measurement = explicit_measurement();
+    assert_eq!(
+        binding.observe(received_snapshot(route, &bytes)?, measurement),
+        Err(Error::Counter)
+    );
+    bytes[16..20].fill(0);
+    bytes[24..28].fill(0);
+    let received = received_snapshot(route, &bytes)?;
+    let observation = checked(binding.observe(received, measurement))?;
+    // The full count comes from the independently qualified owner, not the
+    // absent high words. Preserve the original low-word constructor.
+    assert_eq!(observation.measurement, measurement);
+    assert_eq!(
+        observation.received.snapshot().mode(),
+        SnapshotMode::Automatic
+    );
+    bytes[12] ^= 1;
+    assert_eq!(
+        binding.observe(received_snapshot(route, &bytes)?, measurement),
+        Err(Error::Counter)
+    );
+    bytes[40] = 3;
+    assert_eq!(
+        binding.observe(received_snapshot(route, &bytes)?, measurement),
+        Err(Error::Counter)
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshot_accepts_independent_exact_counter_scale_and_rejects_reuse() -> TestResult {
+    let route = snapshot_route()?;
+    let domain = packet_domain();
+    let binding = checked(SnapshotBinding::new(
+        route,
+        radio(),
+        domains().1,
+        domain,
+        nz(8),
+    ))?;
+    let mut bytes = SNAPSHOT;
+    bytes[40] = 1;
+    bytes[16..20].fill(0);
+    bytes[24..28].fill(0);
+    let received = received_snapshot(route, &bytes)?;
+    let mut measurement = explicit_measurement();
+    measurement.qtimer = coordinate(0x0123_4567_0123_4567, 8);
+    measurement.sample.target = counter_time(domain, measurement.qtimer)?;
+    let result = checked(binding.observe(received, measurement))?;
+    assert_eq!(result.measurement.qtimer.count, 0x0123_4567_0123_4567);
+    assert_eq!(
+        result.measurement.sample.target.anchor().ticks,
+        0x091a_2b38_091a_2b38
+    );
+    // Reusing the same clock ID with a different scale is not accepted
+    // by this binding, even when the new anchor has matching raw bits.
+    measurement.qtimer.ticks_per_count = nz(1);
+    measurement.sample.target = counter_time(domain, measurement.qtimer)?;
+    assert_eq!(binding.observe(received, measurement), Err(Error::Counter));
+    Ok(())
 }
 
 // Physical Wave7 WBE stock captures; see the #224 qualification record.
