@@ -309,7 +309,7 @@ impl RootWatch {
 
     /// A shutdown invalidated this epoch, including a notification that
     /// arrived after scheduling was closed but before unregister joined.
-    #[must_use]
+    #[must_use = "reject a shutdown-invalidated original processor epoch"]
     pub fn invalidated(&self) -> bool {
         use core::sync::atomic::Ordering;
         self.state.load(Ordering::Acquire) & Self::INVALIDATED != 0
