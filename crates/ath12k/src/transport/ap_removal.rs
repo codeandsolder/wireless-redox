@@ -20,13 +20,13 @@ impl Transport {
     ///
     /// # Errors
     /// Foreign group, origin, or invalid original WMI payload.
-    pub fn ap_probe_removal_count(
+    pub fn ap_probe_removal_timer(
         &self,
         group: &GroupProbe,
         captured: ProbeObservation<'_>,
         ticket: ApRemovalTicket,
         route: ApRemovalRoute<'_>,
-    ) -> Result<Option<u16>, Error> {
+    ) -> Result<Option<wireless_mac80211::link_reconfiguration::wire::probe::Timer>, Error> {
         if ticket.target() != route.target() {
             return Err(Error::DynamicLink(dynamic_link::Error::Identity));
         }
@@ -40,6 +40,7 @@ impl Transport {
         let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
         group
             .count(captured, &ready, ticket, epoch)
+            .map(|count| count.map(|count| route.probe_timer(count)))
             .map_err(Error::DynamicLink)
     }
 

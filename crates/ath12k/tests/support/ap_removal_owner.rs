@@ -513,6 +513,16 @@ struct Captured {
     delivery: wireless_ath12k::htc_ingress::Delivery<Vec<u8>>,
 }
 impl Captured {
+    fn timer(
+        &self,
+        transport: &Transport,
+        group: &GroupProbe,
+        ticket: ApRemovalTicket,
+        route: ApRemovalRoute<'_>,
+    ) -> Test<Option<wireless_mac80211::link_reconfiguration::wire::probe::Timer>> {
+        let observation = check(self.delivery.probe_removals())?.ok_or("probe observation")?;
+        check(transport.ap_probe_removal_timer(group, observation, ticket, route))
+    }
     fn count(
         &self,
         transport: &Transport,
@@ -520,8 +530,9 @@ impl Captured {
         ticket: ApRemovalTicket,
         route: ApRemovalRoute<'_>,
     ) -> Test<Option<u16>> {
-        let observation = check(self.delivery.probe_removals())?.ok_or("probe observation")?;
-        check(transport.ap_probe_removal_count(group, observation, ticket, route))
+        Ok(self
+            .timer(transport, group, ticket, route)?
+            .map(|timer| timer.count))
     }
 }
 fn probe_removals(
@@ -875,14 +886,14 @@ fn group_probe_counts_follow_original_partner_publication_not_numeric_vdev() -> 
                 &entries,
             )?)?
             .ok_or("group probe")?;
-            assert_eq!(
-                after.count(&first, &group, local_ticket, local_route)?,
-                Some(0)
-            );
-            assert_eq!(
-                after.count(&second, &group, partner_ticket, partner_route)?,
-                Some(9)
-            );
+            verify_probe_advertisement(
+                after
+                    .timer(&first, &group, local_ticket, local_route)?
+                    .ok_or("local timer")?,
+                after
+                    .timer(&second, &group, partner_ticket, partner_route)?
+                    .ok_or("partner timer")?,
+            )?;
             let reverse = check(probe_removals(
                 &mut group,
                 &mut second,
@@ -909,6 +920,42 @@ fn group_probe_counts_follow_original_partner_publication_not_numeric_vdev() -> 
             Ok(())
         },
     )
+}
+
+fn verify_probe_advertisement(
+    first: wireless_mac80211::link_reconfiguration::wire::probe::Timer,
+    second: wireless_mac80211::link_reconfiguration::wire::probe::Timer,
+) -> Test {
+    use wireless_mac80211::{
+        link_reconfiguration::wire::probe,
+        mlme::topology::{Address, Scratch},
+    };
+    let mld = Address::new(MLD).ok_or("MLD")?;
+    assert_eq!(first.mld, mld);
+    assert_eq!(first.link, 0);
+    assert_eq!(first.address, Address::new(local(0)).ok_or("first MAC")?);
+    assert_eq!(second.mld, mld);
+    assert_eq!(second.link, 1);
+    assert_eq!(second.address, Address::new(local(1)).ok_or("partner MAC")?);
+    let mut ies = [
+        255, 18, 107, 2, 0, 1, 0, 5, 0x40, 0, 3, 7, 0, 0, 5, 0x41, 0, 3, 7, 0,
+    ];
+    check(probe::apply(
+        &mut ies,
+        mld,
+        &[first, second],
+        Scratch {
+            multi_link: &mut [],
+            profile: &mut [],
+        },
+    ))?;
+    assert_eq!(
+        ies,
+        [
+            255, 18, 107, 2, 0, 1, 0, 5, 0x40, 0, 3, 0, 0, 0, 5, 0x41, 0, 3, 9, 0
+        ]
+    );
+    Ok(())
 }
 
 fn verify_group_rejections(
@@ -1034,7 +1081,7 @@ fn probe_counts_require_original_live_beacon_owner_not_only_firmware_vdev() -> T
             );
             let observation = check(captured.delivery.probe_removals())?.ok_or("observation")?;
             assert_eq!(
-                transport.ap_probe_removal_count(group, observation, ticket, other_route),
+                transport.ap_probe_removal_timer(group, observation, ticket, other_route),
                 Err(Error::DynamicLink(LinkError::Identity))
             );
             // A shared AP beacon lifetime may change even while its firmware
@@ -1046,7 +1093,7 @@ fn probe_counts_require_original_live_beacon_owner_not_only_firmware_vdev() -> T
             start_ap(owner, BeaconOwner::Firmware)?;
             let replacement = route(registry, ap, first, &snapshot)?;
             assert_eq!(
-                transport.ap_probe_removal_count(group, observation, ticket, replacement),
+                transport.ap_probe_removal_timer(group, observation, ticket, replacement),
                 Err(Error::DynamicLink(LinkError::Identity))
             );
             Ok(())

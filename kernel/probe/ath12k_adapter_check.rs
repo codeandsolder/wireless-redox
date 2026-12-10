@@ -822,15 +822,15 @@ mod startup_codegen {
     ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_ap_removal;
 
     #[used]
-    static AP_PROBE_COUNT: fn(
+    static AP_PROBE_TIMER: fn(
         &Controller,
         &wireless_ath12k::htc_ingress::Delivery<super::streaming::CpuPacket>,
         wireless_ath12k::dynamic_link::ap_removal::ApRemovalTicket,
         wireless_ath12k::dynamic_link::ap_removal::ApRemovalRoute<'_>,
     ) -> core::result::Result<
-        Option<u16>,
+        Option<wireless_mac80211::link_reconfiguration::wire::probe::Timer>,
         wireless_ath12k::htc_ingress::Error,
-    > = Controller::ap_probe_removal_count;
+    > = Controller::ap_probe_removal_timer;
 
     #[used]
     static AP_COUNTDOWN_CONSUME: fn(

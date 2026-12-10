@@ -120,6 +120,19 @@ impl<'a> ApRemovalRoute<'a> {
         self.snapshot
     }
 
+    pub(crate) const fn probe_timer(
+        self,
+        count: u16,
+    ) -> wireless_mac80211::link_reconfiguration::wire::probe::Timer {
+        let target = self.identity.wire;
+        wireless_mac80211::link_reconfiguration::wire::probe::Timer {
+            mld: target.mld,
+            link: target.number,
+            address: target.local,
+            count,
+        }
+    }
+
     pub(crate) fn encode(self, ie: &[u8], out: &mut [u8]) -> Result<usize, Error> {
         encode_removal(self.identity.wire, ie, out)
     }
