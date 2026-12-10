@@ -2345,3 +2345,45 @@ fn raw_rxframe_assert_timer_has_its_own_width_scale_and_provenance() -> TestResu
     ))?;
     Ok(())
 }
+
+// Third stock boot, original first/last timing payloads at 6136 and
+// 83656 in stock-1915/first/reports.bin, SHA256 5cb682f7...
+// Global counter high word is already one; no synthetic extension.
+#[test]
+fn original_sync_reports_above_low_word_wrap_keep_full_coordinates() -> TestResult {
+    let first = [
+        0x28, 1, 0xa0, 0, 0xe4, 0xd4, 0x7c, 0x08, 1, 0, 0, 0, 0xb8, 0x55, 0xe0, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0x69, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let last = [
+        0x28, 1, 0xa0, 0, 0x99, 0x2a, 0x06, 0x09, 1, 0, 0, 0, 0xb8, 0x55, 0xe0, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0x69, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let binding = cold_boot_binding()?;
+    let correction = Correction {
+        fractional: FractionalTreatment::EitherDirectionOrApplied,
+        residual_ns: Interval::ZERO,
+    };
+    for (bytes, global, local) in [
+        (first, 4_437_365_988, 4_435_290_780),
+        (last, 4_446_366_361, 4_444_291_153),
+    ] {
+        let report = checked(MloOffset::parse(&bytes))?;
+        assert_eq!(report.sync_global_us(), global);
+        assert_eq!(report.offset_words(), [0xffe0_55b8, u32::MAX]);
+        assert_eq!(report.offset_clocks_bits(), 105);
+        let observation = checked(binding.observe(
+            ReceivedOffset::new(Origin::Radio(ingress()), report),
+            correction,
+        ))?;
+        assert_eq!(observation.sample.source.anchor().ticks, global);
+        assert_eq!(observation.sample.target.anchor().ticks, local);
+        // 105/160 MHz = 656.25 ns: bound only the possible fractional
+        // interpretation, not the physical accuracy of this sync event.
+        assert_eq!(
+            observation.sample.target.ns(),
+            checked(Interval::new(-657, 657))?
+        );
+    }
+    Ok(())
+}
