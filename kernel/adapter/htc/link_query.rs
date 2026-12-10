@@ -3,28 +3,54 @@
 
 use super::{Controller, Fault, Hif, Pending, PrepareError, Protocol, PublishError, Ticket};
 use wireless_ath12k::{
-    dynamic_link::{self, Completed, Query, ReportStamp, RouteInput},
+    dynamic_link::{self, Completed, Query, ReportStamp, RouteCohort, RouteInput},
     htc_ingress,
     peer::Registry,
-    transport,
+    transport::{self, Radio, VifTarget},
 };
 use wireless_mac80211::link_reconfiguration::Authority;
 
 type Prepared = core::result::Result<Pending, PrepareError>;
 
 impl<P: Protocol> Controller<P> {
-    /// The caller retains the original shared association and serializes
-    /// remote VDEV snapshots; we acquire the original peer and HTC owners
+    // The existing group lock is held, but no device ingress lock is held
+    // yet. Check each original partner independently without lock nesting.
+    fn query_cohort<'a>(
+        &self,
+        radio: Radio,
+        routes: &'a [RouteInput<'a>],
+        controllers: &[&Self],
+    ) -> core::result::Result<RouteCohort<'a>, transport::Error> {
+        RouteCohort::verify(radio, routes, |target: VifTarget| {
+            let mut matching = controllers.iter().copied().filter(|owner| {
+                owner.boot() == target.radio.boot
+                    && self.shared.peers.same_group(&owner.shared.peers)
+            });
+            let owner = matching.next().ok_or(dynamic_link::Error::Identity)?;
+            if matching.next().is_some() {
+                return Err(dynamic_link::Error::Identity);
+            }
+            owner
+                .vdev_snapshot(target)
+                .map_err(|_| dynamic_link::Error::Identity)
+        })
+        .map_err(transport::Error::DynamicLink)
+    }
+
+    /// The caller retains the original shared association. We revalidate
+    /// every partner VDEV against the original controller and acquire HTC
     /// in their established order and map outside the IRQ-save locks.
     pub(crate) fn prepare_link_query(
         &self,
         query: Query,
         routes: &[RouteInput<'_>],
+        controllers: &[&Self],
         authority: &Authority,
     ) -> Prepared {
         let mut scratch = [0; 20];
         let (pipe, frame) = self.shared.peers.with_peers(|peers| {
             let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
+            let cohort = self.query_cohort(query.binding.vif.radio, routes, controllers)?;
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             let transport = ingress.transport_mut()?;
@@ -36,7 +62,7 @@ impl<P: Protocol> Controller<P> {
                 .ok_or(transport::Error::UnboundEndpoint)?
                 .tx_pipe;
             let frame =
-                transport.prepare_link_query(query, routes, peers, authority, &mut scratch)?;
+                transport.prepare_link_query(query, cohort, peers, authority, &mut scratch)?;
             Ok::<_, PrepareError>((pipe, frame))
         })?;
         let ticket = frame.ticket();
@@ -53,6 +79,7 @@ impl<P: Protocol> Controller<P> {
         hif: &Hif<Self>,
         pending: &mut Pending,
         routes: &[RouteInput<'_>],
+        controllers: &[&Self],
         authority: &Authority,
     ) -> core::result::Result<bool, PublishError> {
         if pending.identity.boot != self.shared.boot {
@@ -70,11 +97,14 @@ impl<P: Protocol> Controller<P> {
         self.shared.peers.with_peers(|peers| {
             let peers =
                 peers.ok_or_else(|| ingress_error(transport::Error::PeerRegistryRequired))?;
+            let cohort = self
+                .query_cohort(ticket.query().binding.vif.radio, routes, controllers)
+                .map_err(ingress_error)?;
             let mut ingress = self.shared.ingress.lock();
             self.admission().map_err(PublishError::Ingress)?;
             let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
             transport
-                .publish_link_query(ticket, routes, peers, authority, |transport| {
+                .publish_link_query(ticket, cohort, peers, authority, |transport| {
                     hif.submit(
                         pending.identity,
                         transport,
@@ -94,18 +124,24 @@ impl<P: Protocol> Controller<P> {
     pub(crate) fn complete_link_query<R>(
         &self,
         stamp: ReportStamp,
-        route: RouteInput<'_>,
+        routes: &[RouteInput<'_>],
+        controllers: &[&Self],
         authority: &Authority,
-        consume: impl FnOnce(&Completed<'_>, &Registry<'_>) -> R,
+        consume: impl FnOnce(&Completed<'_>, &Registry<'_>, &[RouteInput<'_>]) -> R,
     ) -> core::result::Result<R, PrepareError> {
         self.shared.peers.with_peers(|peers| {
             let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
+            let cohort = self.query_cohort(
+                stamp.ticket().query().binding.vif.radio,
+                routes,
+                controllers,
+            )?;
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             let completed = ingress
                 .transport_mut()?
-                .complete_link_query(stamp, route, peers, authority)?;
-            Ok(consume(&completed, peers))
+                .complete_link_query(stamp, cohort, peers, authority)?;
+            Ok(consume(&completed, peers, routes))
         })
     }
 

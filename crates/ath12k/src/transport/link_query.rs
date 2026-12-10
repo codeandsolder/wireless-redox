@@ -3,7 +3,7 @@
 
 use super::{Binding, Error, Inbound, Lane, LinkCommand, Purpose, ScratchFrame, Transport};
 use crate::{
-    dynamic_link::{Completed, Query, Report, ReportStamp, RouteInput, Ticket},
+    dynamic_link::{Completed, Query, Report, ReportStamp, RouteCohort, Ticket},
     htc::{self, Endpoint},
     peer, wmi,
 };
@@ -20,13 +20,14 @@ impl Transport {
     pub fn prepare_link_query(
         &mut self,
         query: Query,
-        routes: &[RouteInput<'_>],
+        cohort: RouteCohort<'_>,
         peers: &peer::Registry<'_>,
         authority: &Authority,
         scratch: &mut [u8],
     ) -> Result<ScratchFrame<Ticket>, Error> {
         let endpoint = self.runtime_radio()?.plan().endpoint();
-        self.check_link_query_routes(query, routes)?;
+        self.check_peer_vif(query.binding.vif)?;
+        self.check_link_query_cohort(query, &cohort)?;
         if self.lane != Lane::Running {
             return Err(Error::ControlState);
         }
@@ -34,7 +35,10 @@ impl Transport {
             .link_query
             .begin(
                 query,
-                routes.iter().map(|route| route.resolve(authority, peers)),
+                cohort
+                    .routes()
+                    .iter()
+                    .map(|route| route.resolve(authority, peers)),
                 authority,
                 scratch,
             )
@@ -54,13 +58,11 @@ impl Transport {
         })
     }
 
-    fn check_link_query_routes(
-        &self,
-        query: Query,
-        routes: &[RouteInput<'_>],
-    ) -> Result<(), Error> {
-        self.check_peer_vif(query.binding.vif)?;
-        for route in routes {
+    fn check_link_query_cohort(&self, query: Query, cohort: &RouteCohort<'_>) -> Result<(), Error> {
+        if query.binding.vif.radio != cohort.radio() || cohort.radio().boot != self.boot {
+            return Err(Error::DynamicLink(crate::dynamic_link::Error::Identity));
+        }
+        for route in cohort.routes() {
             let vif = route.vif.target;
             if vif.radio.boot == self.boot && self.vdev_snapshot(vif)? != *route.vif {
                 return Err(Error::DynamicLink(crate::dynamic_link::Error::Identity));
@@ -80,16 +82,20 @@ impl Transport {
     pub fn publish_link_query<R>(
         &mut self,
         ticket: Ticket,
-        routes: &[RouteInput<'_>],
+        cohort: RouteCohort<'_>,
         peers: &peer::Registry<'_>,
         authority: &Authority,
         submit: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, Error> {
-        self.check_link_query_routes(ticket.query(), routes)?;
+        self.check_peer_vif(ticket.query().binding.vif)?;
+        self.check_link_query_cohort(ticket.query(), &cohort)?;
         self.link_query
             .check_publication(
                 ticket,
-                routes.iter().map(|route| route.resolve(authority, peers)),
+                cohort
+                    .routes()
+                    .iter()
+                    .map(|route| route.resolve(authority, peers)),
                 authority,
             )
             .map_err(Error::DynamicLink)?;
@@ -129,13 +135,17 @@ impl Transport {
     pub fn complete_link_query(
         &mut self,
         stamp: ReportStamp,
-        route: RouteInput<'_>,
+        cohort: RouteCohort<'_>,
         peers: &peer::Registry<'_>,
         authority: &Authority,
     ) -> Result<Completed<'_>, Error> {
-        if self.vdev_snapshot(route.vif.target)? != *route.vif {
-            return Err(Error::DynamicLink(crate::dynamic_link::Error::Identity));
-        }
+        let query = stamp.ticket().query();
+        self.check_link_query_cohort(query, &cohort)?;
+        let route = cohort
+            .routes()
+            .iter()
+            .find(|route| route.link == query.binding.link && route.vif.target == query.binding.vif)
+            .ok_or(Error::DynamicLink(crate::dynamic_link::Error::Identity))?;
         self.link_query
             .complete(
                 stamp,

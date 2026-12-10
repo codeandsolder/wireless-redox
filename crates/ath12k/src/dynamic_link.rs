@@ -106,6 +106,53 @@ impl RouteInput<'_> {
     }
 }
 
+/// A query cohort whose partner snapshots have been checked by their
+/// original physical owners. Local snapshots are checked again by the
+/// submitting transport, without holding two device locks at once.
+///
+/// Construct anew inside the original group serialization for each
+/// prepare, publication or result-consumption operation. Keep the group
+/// locked until that operation returns.
+#[derive(Debug)]
+pub struct RouteCohort<'a> {
+    radio: Radio,
+    routes: &'a [RouteInput<'a>],
+}
+
+impl<'a> RouteCohort<'a> {
+    /// Verify every partner VDEV against its actual serialized transport.
+    /// The callback selects the original controller in the same group,
+    /// never a controller with a coincidentally matching numeric VDEV.
+    ///
+    /// # Errors
+    /// Foreign controller, missing or replaced VDEV, or a stale snapshot.
+    pub fn verify(
+        radio: Radio,
+        routes: &'a [RouteInput<'a>],
+        mut remote_snapshot: impl FnMut(VifTarget) -> Result<vdev::Snapshot, Error>,
+    ) -> Result<Self, Error> {
+        for route in routes {
+            let target = route.vif.target;
+            if target.radio.boot == radio.boot {
+                if target.radio != radio {
+                    return Err(Error::Identity);
+                }
+            } else if remote_snapshot(target)? != *route.vif {
+                return Err(Error::Identity);
+            }
+        }
+        Ok(Self { radio, routes })
+    }
+
+    pub(crate) const fn radio(&self) -> Radio {
+        self.radio
+    }
+
+    pub(crate) const fn routes(&self) -> &'a [RouteInput<'a>] {
+        self.routes
+    }
+}
+
 /// Checked join of the shared association, committed firmware VDEV and
 /// original peer registry.
 ///

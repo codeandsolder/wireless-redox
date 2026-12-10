@@ -7,9 +7,11 @@ use super::{
 use core::num::NonZeroU64;
 use wireless_ath12k::{
     ce_owner::{self, IoError, OwnerSlot, Tx},
-    dynamic_link::{Error as LinkError, MldAddress, QUERY_CMD, Query, REMOVE_CMD, RouteInput},
+    dynamic_link::{
+        Error as LinkError, MldAddress, QUERY_CMD, Query, REMOVE_CMD, RouteCohort, RouteInput,
+    },
     htc::Endpoint,
-    peer::{self, LinkId, LinkSpec, Mode, Registry},
+    peer::{self, LinkId, LinkSpec, Mode, Registry, StationId},
     transport::{self, Error, Inbound, Transport, VifTarget},
     vdev::Command,
     wmi::MessageId,
@@ -27,6 +29,8 @@ use wireless_mac80211::{
 type Test<T = ()> = Result<T, String>;
 const LOCAL: [u8; 6] = [2, 1, 2, 3, 4, 5];
 const PEER: [u8; 6] = [2, 0, 0, 0, 0, 1];
+const PARTNER_LOCAL: [u8; 6] = [2, 1, 2, 3, 4, 6];
+const PARTNER_PEER: [u8; 6] = [2, 0, 0, 0, 0, 2];
 const LOCAL_MLD: [u8; 6] = [2, 1, 1, 1, 1, 1];
 const PEER_MLD: [u8; 6] = [2, 2, 2, 2, 2, 2];
 
@@ -47,14 +51,29 @@ fn send(
     let endpoint = reservation.header().endpoint;
     let credits = reservation.credits();
     check(transport.published(reservation, peers))?;
-    regulatory_fixture::credits(transport, endpoint, credits)
+    regulatory_fixture::credits_on(
+        transport,
+        transport.radio_ready().ok_or("ready")?.radio().boot,
+        endpoint,
+        credits,
+    )
 }
 fn setup_vdev(transport: &mut Transport, endpoint: Endpoint) -> Test<VifTarget> {
+    setup_vdev_on(transport, endpoint, LOCAL, PEER)
+}
+
+fn setup_vdev_on(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    local: [u8; 6],
+    remote: [u8; 6],
+) -> Test<VifTarget> {
     let vif = check(transport.allocate_vdev())?;
     let Command::Create(mut create) = vdev_create(vif) else {
         return Err("create fixture".into());
     };
     create.kind = Kind::Station;
+    create.address = local;
     create.mld = Some(LOCAL_MLD);
     create.mbssid.flags = 0;
     let create = check(transport.prepare_vdev(Command::Create(create), None))?;
@@ -67,7 +86,7 @@ fn setup_vdev(transport: &mut Transport, endpoint: Endpoint) -> Test<VifTarget> 
         hidden: false,
         pmf: true,
         multi_link: Some(MultiLink {
-            association_link: true,
+            association_link: local == LOCAL,
             multicast_link: false,
             link_add: false,
             partners: &[],
@@ -82,12 +101,12 @@ fn setup_vdev(transport: &mut Transport, endpoint: Endpoint) -> Test<VifTarget> 
         40,
         &[vif.vdev, 0, 0, 0, 3, 0, 42, 2, 2, 24],
     )?;
-    check(transport.receive(PIPE.boot, 2, &event, None))?;
+    check(transport.receive(vif.radio.boot, 2, &event, None))?;
     let up = check(transport.prepare_vdev(
         Command::Up(Up {
             target: vif,
             aid: 1,
-            bssid: PEER,
+            bssid: remote,
             non_transmitting: None,
         }),
         None,
@@ -102,7 +121,10 @@ fn setup_peer(
     vif: VifTarget,
 ) -> Test<LinkId> {
     let station = check(peers.create_station(PEER_MLD, Mode::HostMld(17)))?;
-    let link = check(peers.create_link(
+    setup_peer_on(
+        transport,
+        endpoint,
+        peers,
         station,
         LinkSpec {
             device: 0,
@@ -113,7 +135,18 @@ fn setup_peer(
             vif,
             address: PEER,
         },
-    ))?;
+    )
+}
+
+fn setup_peer_on(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    peers: &mut Registry<'_>,
+    station: StationId,
+    spec: LinkSpec,
+) -> Test<LinkId> {
+    let vif = spec.vif;
+    let link = check(peers.create_link(station, spec))?;
     let mut scratch = [0; wmi_assoc::MAX_BYTES];
     let create = check(transport.prepare_peer(
         peers,
@@ -124,18 +157,23 @@ fn setup_peer(
         &mut scratch,
     ))?;
     send(transport, create.into_reservation(), Some(peers))?;
-    check(transport.receive(PIPE.boot, 5, &peer_map(vif, 11, PEER)?, Some(peers)))?;
+    check(transport.receive(
+        vif.radio.boot,
+        5,
+        &peer_map(vif, 11, spec.address)?,
+        Some(peers),
+    ))?;
     let parameters = Association {
         nss: 1,
         new_assoc: true,
         mlo: Some(Mlo {
             address: PEER_MLD,
             flags: LinkFlags {
-                association: true,
+                association: spec.ieee_link == 0,
                 ..LinkFlags::default()
             },
             peer_id: Some(17),
-            ieee_link: 0,
+            ieee_link: u32::from(spec.ieee_link),
             eml_cap: 0,
             partners: &[],
         }),
@@ -150,17 +188,28 @@ fn setup_peer(
         &mut scratch,
     ))?;
     send(transport, assoc.into_reservation(), Some(peers))?;
+    let lo = u32::from_le_bytes([
+        spec.address[0],
+        spec.address[1],
+        spec.address[2],
+        spec.address[3],
+    ]);
+    let hi = u32::from(u16::from_le_bytes([spec.address[4], spec.address[5]]));
     let confirmation = vdev_response(
         endpoint,
         MessageId::PEER_ASSOCIATED,
         434,
-        &[vif.vdev, 2, 0x0100],
+        &[vif.vdev, lo, hi],
     )?;
-    check(transport.receive(PIPE.boot, 2, &confirmation, Some(peers)))?;
+    check(transport.receive(vif.radio.boot, 2, &confirmation, Some(peers)))?;
     check(peers.activate(link))?;
     Ok(link)
 }
 fn authority() -> Test<Authority> {
+    authority_for(false)
+}
+
+fn authority_for(partner: bool) -> Test<Authority> {
     let mut topology = [None; LINK_COUNT];
     topology[0] = Some(Link {
         lifetime: nz(10),
@@ -171,6 +220,17 @@ fn authority() -> Test<Authority> {
             number: 36,
         },
     });
+    if partner {
+        topology[1] = Some(Link {
+            lifetime: nz(11),
+            local: addr(PARTNER_LOCAL)?,
+            peer: addr(PARTNER_PEER)?,
+            channel: Channel {
+                band: Band::Ghz5,
+                number: 36,
+            },
+        });
+    }
     check(Authority::new(
         Mld {
             device: nz(1),
@@ -238,6 +298,12 @@ fn with_query(
     })
 }
 
+fn local_cohort<'a>(query: Query, routes: &'a [RouteInput<'a>]) -> Test<RouteCohort<'a>> {
+    check(RouteCohort::verify(query.binding.vif.radio, routes, |_| {
+        Err(LinkError::Identity)
+    }))
+}
+
 #[test]
 fn link_query_generic_publication_and_credit_rollback() -> Test {
     with_query(|transport, endpoint, peers, authority, route, query| {
@@ -250,8 +316,13 @@ fn link_query_generic_publication_and_credit_rollback() -> Test {
         }
         let available = transport.available(endpoint);
         let mut scratch = [0; 20];
-        let cancelled =
-            check(transport.prepare_link_query(query, &routes, peers, authority, &mut scratch))?;
+        let cancelled = check(transport.prepare_link_query(
+            query,
+            local_cohort(query, &routes)?,
+            peers,
+            authority,
+            &mut scratch,
+        ))?;
         let rejected = transport
             .published(cancelled.into_reservation(), None)
             .err()
@@ -265,14 +336,25 @@ fn link_query_generic_publication_and_credit_rollback() -> Test {
             held.push(check(transport.prepare(endpoint, &[0; 4]))?);
         }
         assert!(matches!(
-            transport.prepare_link_query(query, &routes, peers, authority, &mut scratch),
+            transport.prepare_link_query(
+                query,
+                local_cohort(query, &routes)?,
+                peers,
+                authority,
+                &mut scratch
+            ),
             Err(Error::NoCredits { .. })
         ));
         for reservation in held {
             check(transport.cancel(reservation, None))?;
         }
-        let retry =
-            check(transport.prepare_link_query(query, &routes, peers, authority, &mut scratch))?;
+        let retry = check(transport.prepare_link_query(
+            query,
+            local_cohort(query, &routes)?,
+            peers,
+            authority,
+            &mut scratch,
+        ))?;
         check(transport.cancel(retry.into_reservation(), None))?;
         assert_eq!(transport.available(endpoint), available);
         Ok(())
@@ -285,8 +367,13 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
         let routes = [route];
         let report = response(endpoint, route.vif.target)?;
         let mut scratch = [0; 20];
-        let frame =
-            check(transport.prepare_link_query(query, &routes, peers, authority, &mut scratch))?;
+        let frame = check(transport.prepare_link_query(
+            query,
+            local_cohort(query, &routes)?,
+            peers,
+            authority,
+            &mut scratch,
+        ))?;
         let ticket = frame.ticket();
         assert_eq!(&scratch[..4], &QUERY_CMD.to_le_bytes());
         let credits = transport.reserved(endpoint);
@@ -308,10 +395,13 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
         );
         backend.fail(true);
         assert_eq!(
-            check(
-                transport.publish_link_query(ticket, &routes, peers, authority, |transport| tx
-                    .submit_htc(HTC_PIPE, transport, &mut pending, None))
-            )?,
+            check(transport.publish_link_query(
+                ticket,
+                local_cohort(query, &routes)?,
+                peers,
+                authority,
+                |transport| tx.submit_htc(HTC_PIPE, transport, &mut pending, None)
+            ))?,
             Err(IoError::Io("write"))
         );
         assert!(pending[0].is_some());
@@ -324,7 +414,7 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
         assert_eq!(
             check(check(transport.publish_link_query(
                 ticket,
-                &routes,
+                local_cohort(query, &routes)?,
                 peers,
                 authority,
                 |transport| tx.submit_htc(HTC_PIPE, transport, &mut pending, None)
@@ -356,7 +446,12 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
             transport.receive(PIPE.boot, 2, &report, None),
             Err(Error::DynamicLink(LinkError::State))
         );
-        let completed = check(transport.complete_link_query(stamp, routes[0], peers, authority))?;
+        let completed = check(transport.complete_link_query(
+            stamp,
+            local_cohort(query, &routes)?,
+            peers,
+            authority,
+        ))?;
         assert_eq!(completed.ticket(), ticket);
         assert_eq!(
             check(completed.observe(check(routes[0].resolve(authority, peers))?, authority))?
@@ -366,19 +461,221 @@ fn link_query_ce_publication_and_stamped_ingress_share_one_owner() -> Test {
         );
         assert_eq!(
             transport
-                .prepare_link_query(query, &routes, peers, authority, &mut scratch)
+                .prepare_link_query(
+                    query,
+                    local_cohort(query, &routes)?,
+                    peers,
+                    authority,
+                    &mut scratch
+                )
                 .err(),
             Some(Error::DynamicLink(LinkError::Busy))
         );
         check(transport.link_query_ingress_fenced(ticket))?;
-        let next =
-            check(transport.prepare_link_query(query, &routes, peers, authority, &mut scratch))?;
+        let next = check(transport.prepare_link_query(
+            query,
+            local_cohort(query, &routes)?,
+            peers,
+            authority,
+            &mut scratch,
+        ))?;
         assert_ne!(next.ticket(), ticket);
         assert!(matches!(
-            transport.complete_link_query(stamp, routes[0], peers, authority),
+            transport.complete_link_query(stamp, local_cohort(query, &routes)?, peers, authority),
             Err(Error::DynamicLink(LinkError::State))
         ));
         check(transport.cancel(next.into_reservation(), None))?;
+        Ok(())
+    })
+}
+
+fn partner_cohort<'a>(
+    query: Query,
+    routes: &'a [RouteInput<'a>],
+    partner: &Transport,
+) -> Result<RouteCohort<'a>, LinkError> {
+    RouteCohort::verify(query.binding.vif.radio, routes, |target| {
+        partner
+            .vdev_snapshot(target)
+            .map_err(|_| LinkError::Identity)
+    })
+}
+
+fn with_partner_query(
+    test: impl FnOnce(
+        &mut Transport,
+        &mut Transport,
+        Endpoint,
+        &mut Registry<'_>,
+        &Authority,
+        [RouteInput<'_>; 2],
+        Query,
+    ) -> Test,
+) -> Test {
+    use wireless_ath12k::{
+        peer::{Generations, LinkSlot, MLD_COUNT, StationSlot},
+        platform_lifecycle::MAX_DEVICES,
+    };
+    let second_boot = transport::BootIdentity {
+        device: PIPE.boot.device.saturating_add(1),
+        ..PIPE.boot
+    };
+    let (mut first, endpoint) = vdev_runtime()?;
+    let (mut second, second_endpoint) = super::vdev_runtime_on(second_boot, 6)?;
+    let first_vif = setup_vdev(&mut first, endpoint)?;
+    let second_vif = setup_vdev_on(&mut second, second_endpoint, PARTNER_LOCAL, PARTNER_PEER)?;
+    assert_eq!(first_vif.vdev, second_vif.vdev);
+    let mut boots = [None; MAX_DEVICES];
+    boots[0] = Some(PIPE.boot);
+    boots[2] = Some(second_boot);
+    let mut generations = Generations::default();
+    let mut stations = [StationSlot::default(); 4];
+    let mut links = [LinkSlot::default(); 4];
+    let mut by_link = [None; 128];
+    let mut by_mld = [None; MLD_COUNT];
+    let mut peers = check(Registry::new(
+        &mut generations,
+        boots,
+        64,
+        &mut stations,
+        &mut links,
+        &mut by_link,
+        &mut by_mld,
+    ))?;
+    let station = check(peers.create_station(PEER_MLD, Mode::HostMld(17)))?;
+    let first_link = setup_peer_on(
+        &mut first,
+        endpoint,
+        &mut peers,
+        station,
+        LinkSpec {
+            device: 0,
+            pdev: 0,
+            hardware_link: 5,
+            logical_link: 0,
+            ieee_link: 0,
+            vif: first_vif,
+            address: PEER,
+        },
+    )?;
+    let second_link = setup_peer_on(
+        &mut second,
+        second_endpoint,
+        &mut peers,
+        station,
+        LinkSpec {
+            device: 2,
+            pdev: 0,
+            hardware_link: 6,
+            logical_link: 1,
+            ieee_link: 1,
+            vif: second_vif,
+            address: PARTNER_PEER,
+        },
+    )?;
+    let authority = authority_for(true)?;
+    let a = check(first.vdev_snapshot(first_vif))?;
+    let b = check(second.vdev_snapshot(second_vif))?;
+    let routes = [
+        RouteInput {
+            link: authority.id(0).ok_or("first link")?,
+            peer: first_link,
+            vif: &a,
+        },
+        RouteInput {
+            link: authority.id(1).ok_or("partner link")?,
+            peer: second_link,
+            vif: &b,
+        },
+    ];
+    let query = Query {
+        binding: check(routes[0].resolve(&authority, &peers))?.binding(),
+        address: MldAddress::Peer,
+    };
+    test(
+        &mut first,
+        &mut second,
+        endpoint,
+        &mut peers,
+        &authority,
+        routes,
+        query,
+    )
+}
+
+#[test]
+fn link_query_partner_route_is_rechecked_before_publication_and_consumption() -> Test {
+    with_partner_query(|first, second, endpoint, peers, authority, routes, query| {
+        let target = routes[1].vif.target;
+        let mut scratch = [0; 20];
+        let frame = check(first.prepare_link_query(
+            query,
+            check(partner_cohort(query, &routes, second))?,
+            peers,
+            authority,
+            &mut scratch,
+        ))?;
+        let ticket = frame.ticket();
+        let change = check(second.prepare_vdev(Command::Down(target), Some(peers)))?;
+        assert!(matches!(
+            partner_cohort(query, &routes, second),
+            Err(LinkError::Identity)
+        ));
+        check(second.cancel(change.into_reservation(), Some(peers)))?;
+        let mut pending = [pending(frame)?];
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut tx = check(Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend,
+            &mut slots,
+        ))))?;
+        assert_eq!(
+            check(check(first.publish_link_query(
+                ticket,
+                check(partner_cohort(query, &routes, second))?,
+                peers,
+                authority,
+                |transport| tx.submit_htc(HTC_PIPE, transport, &mut pending, None)
+            ))?)?,
+            1
+        );
+        let Inbound::LinkQueryReport { stamp, .. } = check(first.receive(
+            PIPE.boot,
+            2,
+            &response(endpoint, routes[0].vif.target)?,
+            None,
+        ))?
+        else {
+            return Err("link report".into());
+        };
+        let change = check(second.prepare_vdev(Command::Down(target), Some(peers)))?;
+        send(second, change.into_reservation(), Some(peers))?;
+        assert!(matches!(
+            partner_cohort(query, &routes, second),
+            Err(LinkError::Identity)
+        ));
+        // A missing partner is not silently replaced by the identical local wire VDEV.
+        assert!(local_cohort(query, &routes).is_err());
+        let fresh = check(second.vdev_snapshot(target))?;
+        let current = [
+            routes[0],
+            RouteInput {
+                vif: &fresh,
+                ..routes[1]
+            },
+        ];
+        let completed = check(first.complete_link_query(
+            stamp,
+            check(partner_cohort(query, &current, second))?,
+            peers,
+            authority,
+        ))?;
+        assert_eq!(completed.ticket(), ticket);
+        assert!(
+            check(completed.observe(check(current[0].resolve(authority, peers))?, authority))?
+                .is_some()
+        );
         Ok(())
     })
 }

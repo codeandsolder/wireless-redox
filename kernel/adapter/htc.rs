@@ -1348,7 +1348,7 @@ impl<P: Protocol> Controller<P> {
         template: wireless_ath12k::wmi_beacon::Template<'_>,
         scratch: &mut [u8],
     ) -> core::result::Result<Pending, PrepareError> {
-        let (pipe, frame) = {
+        let (pipe, frame) = self.shared.peers.with_peers(|_| {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             let transport = ingress.transport_mut()?;
@@ -1359,8 +1359,8 @@ impl<P: Protocol> Controller<P> {
                 .binding(ready.plan().endpoint())
                 .ok_or(transport::Error::UnboundEndpoint)?
                 .tx_pipe;
-            (pipe, transport.prepare_beacon(template, scratch)?)
-        };
+            Ok::<_, PrepareError>((pipe, transport.prepare_beacon(template, scratch)?))
+        })?;
         let ticket = frame.ticket();
         let bytes = frame.bytes();
         let reservation = frame.into_reservation();
@@ -1679,7 +1679,7 @@ impl<P: Protocol> Controller<P> {
         &self,
         ticket: vdev::Ticket,
     ) -> core::result::Result<bool, htc_ingress::Error> {
-        {
+        let expired = self.shared.peers.with_peers(|_| {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             if ingress
@@ -1691,9 +1691,12 @@ impl<P: Protocol> Controller<P> {
                 return Ok(false);
             }
             ingress.vdev_timeout(ticket)?;
+            Ok::<_, htc_ingress::Error>(true)
+        })?;
+        if expired {
+            self.report_fault(Fault::VdevTimeout(ticket));
         }
-        self.report_fault(Fault::VdevTimeout(ticket));
-        Ok(true)
+        Ok(expired)
     }
 
     /// Fault only the exact published control operation that timed out.
@@ -1714,11 +1717,11 @@ impl<P: Protocol> Controller<P> {
         &self,
         ticket: vdev::Ticket,
     ) -> core::result::Result<(), htc_ingress::Error> {
-        {
+        self.shared.peers.with_peers(|_| {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
-            ingress.vdev_timeout(ticket)?;
-        }
+            ingress.vdev_timeout(ticket)
+        })?;
         self.report_fault(Fault::VdevTimeout(ticket));
         Ok(())
     }

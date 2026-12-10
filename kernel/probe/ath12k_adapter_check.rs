@@ -807,6 +807,7 @@ mod startup_codegen {
         &Controller,
         Query,
         &[RouteInput<'_>],
+        &[&Controller],
         &Authority,
     ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_link_query;
     #[used]
@@ -815,19 +816,22 @@ mod startup_codegen {
         &super::service::Hif<Controller>,
         &mut htc::Pending,
         &[RouteInput<'_>],
+        &[&Controller],
         &Authority,
     ) -> core::result::Result<bool, htc::PublishError> = Controller::publish_link_query;
     #[used]
     static LINK_QUERY_COMPLETE: fn(
         &Controller,
         ReportStamp,
-        RouteInput<'_>,
+        &[RouteInput<'_>],
+        &[&Controller],
         &Authority,
     )
         -> core::result::Result<Option<LinkInfo>, htc::PrepareError> =
-        |controller, stamp, route, authority| {
-            controller
-                .complete_link_query(stamp, route, authority, |report, _| report.report().link(0))
+        |controller, stamp, routes, controllers, authority| {
+            controller.complete_link_query(stamp, routes, controllers, authority, |report, _, _| {
+                report.report().link(0)
+            })
         };
     #[used]
     static LINK_QUERY_TIMEOUT: fn(
