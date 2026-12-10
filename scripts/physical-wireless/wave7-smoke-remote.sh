@@ -682,10 +682,26 @@ coldboot_cmdline() {
 
 # The complete emitted FIT is verified separately by the packaging owner.
 # This runtime subset binds shared boot policy, modules, all preinit
-# hooks and original firmware bytes.
+# hooks, original firmware bytes and the automatic late-boot policy.
+# Record the literal relative symlink target rather than following it;
+# the script bytes are already covered by payload_manifest.
+coldboot_policy_manifest() (
+    local root="$1" policy=etc/sysctl.d/99-wave7-coldboot.conf
+    local service=etc/rc.d/S99wave7-firstboot-failsafe target
+    cd "$root" || return 1
+    [ -f "$policy" ] && [ ! -L "$policy" ] || return 1
+    printf '%s\n' 'kernel.panic=0' | cmp -s - "$policy" || return 1
+    [ -L "$service" ] || return 1
+    target=$(readlink "$service") || return 1
+    [ "$target" = ../init.d/wave7-firstboot-failsafe ] &&
+        [ -f "$service" ] || return 1
+    sha256sum "$policy" || return 1
+    printf 'symlink %s -> %s\n' "$service" "$target"
+)
 coldboot_payload_manifest() (
     local root="$1" release="$2"
     payload_manifest "$root" "$release" || return 1
+    coldboot_policy_manifest "$root" || return 1
     cd "$root" || return 1
     tree_manifest lib/preinit || return 1
     tree_manifest lib/firmware/ath12k || return 1
@@ -924,6 +940,10 @@ case "${1:-}" in
     coldboot-payload)
         [ "$#" -eq 3 ] || die 'coldboot-payload ROOT RELEASE'
         coldboot_payload_manifest "$2" "$3"
+        ;;
+    coldboot-policy-manifest)
+        [ "$#" -eq 2 ] || die 'coldboot-policy-manifest ROOT'
+        coldboot_policy_manifest "$2"
         ;;
     coldboot-cmdline-test)
         [ "$#" -eq 2 ] || die 'coldboot-cmdline-test CMDLINE'

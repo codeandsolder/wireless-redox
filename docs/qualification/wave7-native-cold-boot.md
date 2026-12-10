@@ -721,3 +721,12 @@ same original boot command and complete staged hash and passed the
 new receipt admission. These fixtures qualify the harness logic,
 not a second physical trial. The new reusable commands must still
 be exercised on the next admitted diagnostic image.
+
+For the corrected automatic boot-policy image, the diagnostic payload
+manifest also binds the exact non-symlink 99-wave7-coldboot.conf bytes
+(kernel.panic=0) and the literal relative S99wave7-firstboot-failsafe
+enablement link. New preparation rejects the earlier uncorrected image;
+its historical receipts remain preserved. Live read-only admission still
+requires panic=0 and every sysfs mount read-only independently of those
+file identities. Missing, changed, substituted or differently targeted
+policy entries fail the manifest fixture.

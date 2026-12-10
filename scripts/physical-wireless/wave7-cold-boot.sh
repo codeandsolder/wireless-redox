@@ -1382,6 +1382,36 @@ MOUNTS
     printf 'qcom,ipq5332-wcss-pcie-mpd\0' >"$sys/dt/foreign/compatible"
     ln -sfn "$sys/dt/foreign" "$sys/class/remoteproc/remoteproc2/device/of_node"
     reject inventory running
+    # New diagnostic images must actually contain the corrected automatic
+    # boot policy. The live manifest binds both file bytes and enable link.
+    local policy_root="$tmp/policy-root" sysctl_path service_path
+    mkdir -p "$policy_root"/etc/{sysctl.d,rc.d,init.d}
+    sysctl_path="$policy_root/etc/sysctl.d/99-wave7-coldboot.conf"
+    service_path="$policy_root/etc/rc.d/S99wave7-firstboot-failsafe"
+    printf 'fixture init script\n' >"$policy_root/etc/init.d/wave7-firstboot-failsafe"
+    reject bash "$remote" coldboot-policy-manifest "$policy_root"
+    printf 'kernel.panic=0\n' >"$sysctl_path"
+    reject bash "$remote" coldboot-policy-manifest "$policy_root"
+    ln -s ../init.d/wave7-firstboot-failsafe "$service_path"
+    bash "$remote" coldboot-policy-manifest "$policy_root" >"$tmp/policy-manifest"
+    rg -Fx 'symlink etc/rc.d/S99wave7-firstboot-failsafe -> ../init.d/wave7-firstboot-failsafe' "$tmp/policy-manifest" >/dev/null
+    printf 'kernel.panic=3\n' >"$sysctl_path"
+    reject bash "$remote" coldboot-policy-manifest "$policy_root"
+    printf 'kernel.panic=0\n' >"$sysctl_path"
+    mv "$sysctl_path" "$sysctl_path.real"
+    ln -s 99-wave7-coldboot.conf.real "$sysctl_path"
+    reject bash "$remote" coldboot-policy-manifest "$policy_root"
+    rm "$sysctl_path"
+    mv "$sysctl_path.real" "$sysctl_path"
+    rm "$service_path"
+    cp "$policy_root/etc/init.d/wave7-firstboot-failsafe" "$service_path"
+    reject bash "$remote" coldboot-policy-manifest "$policy_root"
+    rm "$service_path"
+    ln -s ../init.d/./wave7-firstboot-failsafe "$service_path"
+    reject bash "$remote" coldboot-policy-manifest "$policy_root"
+    rm "$service_path"
+    ln -s ../init.d/wave7-firstboot-failsafe "$service_path"
+    bash "$remote" coldboot-policy-manifest "$policy_root" | cmp -s - "$tmp/policy-manifest"
     nand_io_test "$tmp"
     echo 'WAVE7 COLD BOOT OBSERVATION SELF-TEST PASS'
 )
