@@ -19,7 +19,7 @@ use super::{
     DResult, Data, Device, Publication, Tx, Wake, deadline::DeadlineService, scan_service,
 };
 use crate::{
-    genl::{Net, Publisher, RequestBuffer},
+    genl::{Net, RequestBuffer},
     mt7925::ReceiveSink,
     mt7925_cqm, mt7925_device,
     mt7925_driver::{self, DeviceRetirement, Frontend, Live, Port},
@@ -31,10 +31,13 @@ use crate::{
     netdev::Endpoint,
     production_core::Core,
     production_owners::Admin,
-    production_rx::{self, Ingress, Receiver},
+    production_rx::{self, Receiver},
     production_status::{CoreSink, Signals},
     wireless_core::RfPolicy,
 };
+
+#[path = "../mt7925_runtime_data.rs"]
+pub(crate) mod runtime_data;
 
 type FamilyCore<H> = Core<<H as Host>::Profile, <H as Host>::Composite, <H as Host>::Global>;
 type StatusSink<H> = Arc<
@@ -87,15 +90,12 @@ type NativePublication<H> = Publication<
     StatusSink<H>,
 >;
 
-/// A borrowed handle to the one module-owned family. The containing module
-/// initializes this before PCI registration and destroys it after all
-/// physical frontends have joined. The original Notifier is shared by
-/// the actual host registrations.
-pub(crate) struct Family<H: Host> {
-    pub(crate) core: FamilyCore<H>,
-    pub(crate) publisher: Publisher,
-    pub(crate) notifier: Arc<native_netdev::Notifier>,
-}
+/// Handles to the original shared native family and notifier.
+pub(crate) type Family<H> = super::super::family::Handles<
+    <H as Host>::Profile,
+    <H as Host>::Composite,
+    <H as Host>::Global,
+>;
 
 pub(crate) use super::boot::Initial;
 
@@ -228,9 +228,7 @@ fn wake<H: Host>(core: &FamilyCore<H>, id: WiphyId) {
 /// boot; no device is visible until they bind the same private wiphy.
 pub(crate) struct Physical<H: Host> {
     host: H,
-    sink: StatusSink<H>,
-    status: Status<H>,
-    rx: Arc<Rx<H>>,
+    runtime: runtime_data::Runtime<H>,
     publication: Option<NativePublication<H>>,
     scan: Option<Arc<NativeScan<H>>>,
     deadline: Option<Arc<NativeDeadline<H>>>,
@@ -304,24 +302,13 @@ impl<H: Host> Physical<H> {
             GFP_KERNEL,
         )?;
         publication.prepare(
-            self.status.clone(),
+            self.runtime.terminal(),
             pump_budget,
             data::<H>,
             family.notifier.clone(),
             admin,
         )?;
-        self.sink
-            .bind(family.core.clone(), id, family.publisher, data::<H>)
-            .map_err(errno)?;
-        self.rx
-            .bind(Ingress::new(
-                family.core.clone(),
-                id,
-                family.publisher,
-                data_ref::<H>,
-                endpoint::<H>,
-            ))
-            .map_err(errno)?;
+        self.runtime.bind(&family, id)?;
         if let Some(scan) = scan {
             let count = hardware.bands().map(|band| band.channels().count()).sum();
             let channels = core::num::NonZeroUsize::new(count).ok_or(EINVAL)?;
@@ -376,7 +363,7 @@ impl<H: Host> Physical<H> {
         // No new data admission survives logical closure. Join RX and
         // independent management producers before releasing the binding
         // they might still need to join their accepted work.
-        self.rx.close_join().map_err(errno)?;
+        self.runtime.close_receive()?;
         if let Some(scan) = &self.scan {
             scan.seal_join().map_err(errno)?;
         }
@@ -399,7 +386,7 @@ impl<H: Host> Physical<H> {
         // No callbacks have bound in that case, but the original private
         // Deferred and RX owners still must be joined.
         self.close_native()?;
-        terminal::Deferred::seal_join(&self.status)?;
+        self.runtime.join_terminal()?;
         if let Some(scan) = &self.scan {
             scan.join_retired(retired).map_err(errno)?;
         }
@@ -411,7 +398,7 @@ impl<H: Host> Physical<H> {
         }
         drop(self.scan.take());
         drop(self.deadline.take());
-        self.sink.detach().map_err(errno)?;
+        self.runtime.detach()?;
         if let Some(publication) = &mut self.publication {
             // SAFETY: the PCI callback supplies the original complete
             // native proof; all upper and terminal producers joined above.
@@ -437,14 +424,10 @@ unsafe impl<H: Host> Frontend for Physical<H> {
 
     fn prepare(pdev: &pci::Device<DeviceCore>, epoch: Epoch) -> Result<Self> {
         let host = H::prepare(pdev, epoch)?;
-        let sink = CoreSink::allocate(epoch, host.signals())?;
-        let status = terminal::Deferred::allocate(sink.clone())?;
-        let rx = Receiver::allocate(epoch, host.management())?;
+        let runtime = runtime_data::Runtime::allocate(epoch, &host)?;
         Ok(Self {
             host,
-            sink,
-            status,
-            rx,
+            runtime,
             publication: None,
             scan: None,
             deadline: None,
@@ -458,7 +441,7 @@ unsafe impl<H: Host> Frontend for Physical<H> {
     }
 
     fn status(&self) -> Self::Status {
-        self.status.clone()
+        self.runtime.terminal()
     }
 
     fn recovery(&self) -> Self::Recovery {
@@ -470,7 +453,7 @@ unsafe impl<H: Host> Frontend for Physical<H> {
         stations: &Arc<Stations<Account, Self::Status>>,
     ) -> Result<(Self::Events, Self::Receive, [Self::Other; 2])> {
         let (events, other) = self.host.callbacks(stations)?;
-        Ok((events, self.rx.clone(), other))
+        Ok((events, self.runtime.receive(), other))
     }
 
     fn publish(&mut self, port: Arc<Port<Self>>) -> Result {

@@ -7,3 +7,5 @@
 pub mod tx;
 
 pub mod ap;
+
+pub mod terminal;

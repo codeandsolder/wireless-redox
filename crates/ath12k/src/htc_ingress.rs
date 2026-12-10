@@ -125,6 +125,8 @@ pub enum Event {
     Radar {
         /// Original boot/PDEV observation, retained without a packet borrow.
         observation: wmi_dfs::Observation,
+        /// Exact host delivery receipt retained through RF revocation.
+        receipt: wmi_dfs::Receipt,
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
@@ -228,9 +230,11 @@ impl Event {
             }
             Inbound::Radar {
                 observation,
+                receipt,
                 poll_tx_pipe,
             } => Self::Radar {
                 observation,
+                receipt,
                 poll_tx_pipe,
             },
             Inbound::Scan {

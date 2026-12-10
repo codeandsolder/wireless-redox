@@ -19,7 +19,7 @@ use kernel::{
 use wireless_ath12k::{
     cookie_pool::{self, Identity},
     dp_hw::{self, Role},
-    platform_lifecycle::{Activity, GroupDrained, Quiesced},
+    platform_lifecycle::{GroupDrained, Quiesced},
     srng,
     tcl::{self, Checksums, CommandBuffer, Mapping},
     transport::BootIdentity,
@@ -172,6 +172,45 @@ unsafe fn head(packet: &Skb, bytes: u32) -> Result<&[u8]> {
     Ok(unsafe { core::slice::from_raw_parts(data.as_ptr(), count) })
 }
 
+/// Borrow a complete, CPU-owned linear skb without a payload copy.
+pub(crate) fn linear_bytes(packet: &Skb) -> Result<&[u8]> {
+    let shape = Shape::read(packet)?;
+    if shape.head != shape.total || shape.count != 0 {
+        return Err(EINVAL);
+    }
+    // SAFETY: HostSkb owns a live, unmapped CPU skb, and shape checked the
+    // complete linear extent. No mutable mapping can coexist with this borrow.
+    unsafe { head(packet, shape.head) }
+}
+
+/// A terminal skb whose entire CPU-owned payload was validated as linear.
+/// No mutable access or DMA mapping escapes this owner.
+pub(crate) struct Linear {
+    packet: Skb,
+    bytes: usize,
+}
+
+impl Linear {
+    pub(crate) fn new(packet: Skb) -> core::result::Result<Self, Skb> {
+        let Ok(bytes) = linear_bytes(&packet).map(<[u8]>::len) else {
+            return Err(packet);
+        };
+        Ok(Self { packet, bytes })
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: new validated the exact linear extent. The sole retained
+        // skb owner cannot be mapped, mutated or freed during this borrow.
+        unsafe {
+            core::slice::from_raw_parts(wireless_redox_skb_data(self.packet.raw()), self.bytes)
+        }
+    }
+
+    pub(crate) fn into_packet(self) -> Skb {
+        self.packet
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RawMap {
     address: u64,
@@ -287,9 +326,18 @@ struct Extended {
     _maps: Maps,
 }
 
+/// A separate wire image only for the firmware-directed native-WiFi
+/// exception. Keep both mappings alive under the original cookie;
+/// the unchanged Ethernet skb remains the sole upper packet owner.
+struct FirmwareFrame {
+    _extension: streaming::Tx,
+    _frame: streaming::Tx,
+}
+
 enum Dma {
     Direct(Single),
     Extended(KBox<Extended>),
+    Firmware(KBox<FirmwareFrame>),
 }
 
 /// Upper-layer identity/accounting travels with the original skb, not
@@ -302,30 +350,28 @@ pub(crate) struct Charge<M> {
     pub link: wireless_ath12k::peer::LinkId,
 }
 
-/// Field order also guarantees unmap-before-skb-free on aborted preparation.
+/// Field order guarantees unmap-before-skb-free on aborted preparation.
 pub(crate) struct Mapped<M> {
     dma: Dma,
-    packet: Skb,
-    charge: Charge<M>,
+    original: Completed<M>,
+    boot: BootIdentity,
 }
 
 impl<M> Mapped<M> {
     pub(crate) fn charge(&self) -> &Charge<M> {
-        &self.charge
+        self.original.charge()
     }
 
-    /// After terminal WBM ownership or a group fence, unmap both the
-    /// extension and packet before handing the original skb back.
+    /// The original metadata allocation becomes the CPU terminal owner.
+    /// No allocation or payload copy after a physical cookie is claimed.
+    fn unmap(self) -> Completed<M> {
+        let Self { dma, original, .. } = self;
+        drop(dma);
+        original
+    }
+
     pub(crate) fn complete(self) -> (Skb, Charge<M>) {
-        let Self {
-            dma,
-            packet,
-            charge,
-        } = self;
-        match dma {
-            Dma::Direct(map) => drop(map),
-            Dma::Extended(owner) => drop(owner),
-        }
+        let (packet, charge, _, _) = self.unmap().into_parts();
         (packet, charge)
     }
 }
@@ -379,14 +425,14 @@ impl Device {
 
     /// No ownership is transferred until shape, policy, DMA and extension
     /// encoding have succeeded. On failure input remains the original skb.
-    pub(super) fn prepare<'a, M: Copy>(
+    pub(super) fn prepare<M: Copy>(
         &self,
-        activity: Activity<'a>,
+        activity: super::datapath::ProducerActivity,
         input: &mut Option<Skb>,
         context: M,
         route: tx_bank::Route,
         metadata: tx_bank::Packet,
-    ) -> Result<Prepared<'a, M>> {
+    ) -> Result<Prepared<M>> {
         let qualified = self.banks.qualify(route, metadata).map_err(|_| EINVAL)?;
         let policy = qualified.policy();
         let mode = qualified.mode();
@@ -450,18 +496,94 @@ impl Device {
             }
         };
         policy.command(0, buffer).map_err(|_| EINVAL)?;
+        let storage = CompletionStorage::allocate()?;
+        let original = storage.initialize(
+            input.take().ok_or(EINVAL)?,
+            Charge {
+                context,
+                bytes: NonZeroU32::from(admission.total()),
+                link: route.link(),
+            },
+        );
         Ok(Prepared {
             boot: self.boot,
             buffer,
             qualified,
             owner: Some(Mapped {
+                boot: self.boot,
                 dma,
-                packet: input.take().ok_or(EINVAL)?,
-                charge: Charge {
-                    context,
-                    bytes: NonZeroU32::from(admission.total()),
-                    link: route.link(),
-                },
+                original,
+            }),
+            activity: Some(activity),
+        })
+    }
+
+    /// Prepare one original clear EAPOL packet for the Ethernet VDEV's
+    /// firmware exception. Only the small exceptional frame is copied;
+    /// ordinary Ethernet packets retain the zero-copy DMA path.
+    /// All pre-doorbell failures retain the original Ethernet skb.
+    #[inline(never)]
+    pub(super) fn prepare_clear_control<M: Copy>(
+        &self,
+        activity: super::datapath::ProducerActivity,
+        input: &mut Option<Skb>,
+        context: M,
+        route: tx_bank::Route,
+        tid: Option<wireless_ieee80211::qos::Tid>,
+        sequence: wireless_ieee80211::sequence::SequenceControl,
+    ) -> Result<Prepared<M>> {
+        let original = input.as_ref().ok_or(EINVAL)?;
+        let shape = Shape::read(original)?;
+        if shape.gso || shape.partial {
+            return Err(unsupported());
+        }
+        let bytes = NonZeroU32::new(shape.total).ok_or(EINVAL)?;
+        let frame = tx_bank::ClearControl::new(route, linear_bytes(original)?, tid, sequence)
+            .map_err(|_| EINVAL)?;
+        let qualified = self
+            .banks
+            .qualify_clear_control(&frame)
+            .map_err(|_| EINVAL)?;
+        let wire = streaming::Tx::prepare(self.dma.clone(), frame.bytes(), |target| {
+            frame.encode(target).map_err(|_| EINVAL)
+        })?;
+        let mapping = Mapping::new(wire.window().address(), NonZeroU32::from(frame.bytes()))
+            .map_err(|_| EOVERFLOW)?;
+        let extent = mapping.buffer(0, frame.bytes()).map_err(|_| EINVAL)?;
+        let descriptor = tcl::clear_control_extension(extent).map_err(|_| EINVAL)?;
+        let size = NonZeroU16::new(tcl::FIRMWARE_EXTENSION_BYTES_U16).ok_or(EINVAL)?;
+        let extension = streaming::Tx::prepare(self.dma.clone(), size, |target| {
+            target.copy_from_slice(&descriptor);
+            Ok(())
+        })?;
+        let mapping = Mapping::new(extension.window().address(), NonZeroU32::from(size))
+            .map_err(|_| EOVERFLOW)?;
+        let buffer = CommandBuffer::Extension(mapping.buffer(0, size).map_err(|_| EINVAL)?);
+        qualified.policy().command(0, buffer).map_err(|_| EINVAL)?;
+        let dma = Dma::Firmware(KBox::new(
+            FirmwareFrame {
+                _extension: extension.into_owner(),
+                _frame: wire.into_owner(),
+            },
+            GFP_ATOMIC,
+        )?);
+        let storage = CompletionStorage::allocate()?;
+        let original = storage.initialize(
+            input.take().ok_or(EINVAL)?,
+            Charge {
+                context,
+                bytes,
+                link: route.link(),
+            },
+        );
+        Ok(Prepared {
+            boot: self.boot,
+            buffer,
+            qualified,
+            owner: Some(Mapped {
+                boot: self.boot,
+                dma,
+                original,
             }),
             activity: Some(activity),
         })
@@ -471,17 +593,24 @@ impl Device {
 /// Retryable preparation, independent of the selected TCL ring. Failed
 /// ring capacity checks and descriptor writes leave the same DMA owner
 /// here. A successful submission leaves no caller-owned packet.
-pub(crate) struct Prepared<'a, M> {
+pub(crate) struct Prepared<M> {
     boot: BootIdentity,
     buffer: CommandBuffer,
     qualified: tx_bank::Qualified,
     owner: Option<Mapped<M>>,
-    activity: Option<Activity<'a>>,
+    activity: Option<super::datapath::ProducerActivity>,
 }
 
-impl<M> Prepared<'_, M> {
+impl<M> Prepared<M> {
     pub(crate) const fn route(&self) -> tx_bank::Route {
         self.qualified.route()
+    }
+
+    /// The original DMA mapping is still private to this staging slot.
+    /// If false after an error, the physical pool may retain its owner;
+    /// release the empty staging activity and fence that original pool.
+    pub(crate) const fn is_private(&self) -> bool {
+        self.owner.is_some()
     }
 
     pub(crate) fn cancel(mut self) -> Option<(Skb, Charge<M>)> {
@@ -517,12 +646,48 @@ impl Tcl {
         (self.boot, self.index)
     }
 
+    /// Disable the original source ring without altering packet ownership.
+    pub(super) fn disable_for_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        mapping: &ce::Mapping,
+    ) -> Result<u64> {
+        if permit.setup().boot() != self.boot {
+            return Err(EINVAL);
+        }
+        self.ring
+            .as_mut()
+            .ok_or(EINVAL)?
+            .disable_for_recovery(permit, mapping)
+            .map_err(super::datapath::recovery_access_error)
+    }
+
+    /// Rebuild the original ring after both members' descriptor owners
+    /// have reconciled and every original UMAC ring has settled.
+    pub(super) fn restore_for_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+    ) -> Result {
+        if permit.setup().boot() != self.boot {
+            return Err(EINVAL);
+        }
+        let progress = self
+            .ring
+            .as_mut()
+            .ok_or(EINVAL)?
+            .restore_for_recovery(permit, group_ready_ns, mapping)
+            .map_err(super::datapath::recovery_access_error)?;
+        super::datapath::recovery_restored(progress)
+    }
+
     /// The caller holds only this ring lease and the original TX cookie
     /// lock. Account is nonfallible, nonblocking and must not reenter them.
     pub(crate) fn submit<M: Copy>(
         &mut self,
         owners: &mut packets::Tx<Owner<M>>,
-        prepared: &mut Prepared<'_, M>,
+        prepared: &mut Prepared<M>,
         account: impl FnOnce(Charge<M>, Identity),
     ) -> Result<Identity> {
         if prepared.boot != self.boot || owners.boot() != self.boot {
@@ -538,7 +703,7 @@ impl Tcl {
             .command(self.index, prepared.buffer)
             .map_err(|_| EINVAL)?;
         let owner = prepared.owner.take().ok_or(EINVAL)?;
-        let charge = owner.charge;
+        let charge = *owner.charge();
         let mut entry = [Submission::new(Owner::Packet(owner), command)];
         let result = pool.submit_batch(
             ring,
@@ -595,32 +760,32 @@ impl Tcl {
 /// The separate allocation need not include the C driver's host metadata.
 const HEADER_CAPACITY: u32 = 256;
 
-struct Shared {
+struct Shared<M> {
     header: Option<streaming::Tx>,
     mappings: KVec<Single>,
-    packet: Option<Skb>,
+    original: Option<Completed<M>>,
 }
 
-impl Shared {
-    fn complete(self) -> Option<Skb> {
+impl<M> Shared<M> {
+    fn complete(self) -> Option<Completed<M>> {
         let Self {
             header,
             mappings,
-            packet,
+            original,
         } = self;
         drop(header);
         drop(mappings);
-        packet
+        original
     }
 }
 
-type Aggregate = tx_aggregate::Aggregate<Shared>;
+type Aggregate<M> = tx_aggregate::Aggregate<Shared<M>>;
 
 #[pin_data]
 struct AggregateOwner<M> {
     charge: Charge<M>,
     #[pin]
-    state: Lock<Option<Aggregate>, IrqSave>,
+    state: Lock<Option<Aggregate<M>>, IrqSave>,
 }
 
 type AggregateCell<M> = Arc<AggregateOwner<M>>;
@@ -634,25 +799,89 @@ pub(crate) struct SegmentDma<M> {
 
 pub(crate) type Owner<M> = tx_aggregate::Owner<Mapped<M>, SegmentDma<M>>;
 
-/// The packet and one accounting charge are returned only after the final
-/// terminal segment. A single segment's rate metadata is not the aggregate's.
-pub(crate) struct Completed<M> {
-    pub packet: Skb,
-    pub charge: Charge<M>,
-    pub acknowledged: bool,
-    pub status: Option<wbm::Completion>,
+/// The original charge is available for both physical owner variants.
+pub(crate) fn charge<M>(owner: &Owner<M>) -> &Charge<M> {
+    match owner {
+        Owner::Packet(packet) => packet.charge(),
+        Owner::Segment(segment) => &segment.extension().aggregate.charge,
+    }
 }
 
-impl<M> Completed<M> {
-    fn aggregate(completed: tx_aggregate::Completed<Shared>, charge: Charge<M>) -> Option<Self> {
-        completed.owner.complete().map(|packet| Self {
+/// The original per-packet metadata lives in a single allocation
+/// from private preparation through CPU terminal delivery. The same
+/// node links the deferred FIFO, so NAPI never allocates to retire TX.
+struct CompletionData<M> {
+    packet: Skb,
+    charge: Charge<M>,
+    acknowledged: bool,
+    fenced: bool,
+    status: Option<wbm::Completion>,
+    next: Option<Completed<M>>,
+}
+
+struct CompletionStorage<M>(KBox<core::mem::MaybeUninit<CompletionData<M>>>);
+
+impl<M> CompletionStorage<M> {
+    fn allocate() -> Result<Self> {
+        Ok(Self(KBox::new_uninit(GFP_ATOMIC)?))
+    }
+
+    fn initialize(self, packet: Skb, charge: Charge<M>) -> Completed<M> {
+        Completed(self.0.write(CompletionData {
             packet,
             charge,
-            acknowledged: completed.acknowledged,
+            acknowledged: false,
+            fenced: false,
             status: None,
+            next: None,
+        }))
+    }
+}
+
+/// The packet and accounting owner returned exactly once, after the last
+/// physical segment. DMA mappings no longer exist when handed to upper work.
+pub(crate) struct Completed<M>(KBox<CompletionData<M>>);
+
+impl<M> Completed<M> {
+    pub(crate) fn charge(&self) -> &Charge<M> {
+        &self.0.charge
+    }
+
+    pub(crate) fn fenced(&self) -> bool {
+        self.0.fenced
+    }
+
+    pub(crate) fn status(&self) -> Option<wbm::Completion> {
+        self.0.status
+    }
+
+    pub(crate) fn into_parts(self) -> (Skb, Charge<M>, bool, bool) {
+        let CompletionData {
+            packet,
+            charge,
+            acknowledged,
+            fenced,
+            ..
+        } = KBox::into_inner(self.0);
+        (packet, charge, acknowledged, fenced)
+    }
+
+    fn aggregate(completed: tx_aggregate::Completed<Shared<M>>) -> Option<Self> {
+        completed.owner.complete().map(|mut original| {
+            original.0.acknowledged = completed.acknowledged;
+            original.0.fenced = completed.fenced;
+            original
         })
     }
 }
+
+impl<M> wireless_mac80211::runtime::terminal::Node for Completed<M> {
+    fn next(&mut self) -> &mut Option<Self> {
+        &mut self.0.next
+    }
+}
+
+pub(crate) type Retained<M> = wireless_mac80211::runtime::terminal::Retained<Completed<M>>;
 
 /// One physical terminal or fenced descriptor retirement. The original
 /// per-packet charge is available for pending-credit accounting on every
@@ -676,18 +905,15 @@ pub(crate) fn complete<M: Copy>(
     } = retirement;
     match owner {
         Owner::Packet(owner) => {
-            let (packet, charge) = owner.complete();
+            let mut original = owner.unmap();
             let completion = terminal.completion();
+            original.0.acknowledged = terminal.release().acknowledged();
+            original.0.status = Some(completion);
             Ok(Retired {
-                charge,
+                charge: *original.charge(),
                 segment: None,
                 terminal: Some(completion),
-                completed: Some(Completed {
-                    packet,
-                    charge,
-                    acknowledged: terminal.release().acknowledged(),
-                    status: Some(completion),
-                }),
+                completed: Some(original),
             })
         }
         Owner::Segment(mut segment) => {
@@ -719,8 +945,7 @@ pub(crate) fn complete<M: Copy>(
                     charge: aggregate.charge,
                     segment: Some(index),
                     terminal: Some(completion),
-                    completed: completed
-                        .and_then(|owner| Completed::aggregate(owner, aggregate.charge)),
+                    completed: completed.and_then(Completed::aggregate),
                 }),
                 Err(error) => {
                     let Retirement {
@@ -746,17 +971,16 @@ pub(crate) fn aborted<M: Copy>(
 ) -> core::result::Result<Retired<M>, Owner<M>> {
     match owner {
         Owner::Packet(owner) => {
-            let (packet, charge) = owner.complete();
+            if !proof.contains(owner.boot) {
+                return Err(Owner::Packet(owner));
+            }
+            let mut original = owner.unmap();
+            original.0.fenced = true;
             Ok(Retired {
-                charge,
+                charge: *original.charge(),
                 segment: None,
                 terminal: None,
-                completed: Some(Completed {
-                    packet,
-                    charge,
-                    acknowledged: false,
-                    status: None,
-                }),
+                completed: Some(original),
             })
         }
         Owner::Segment(mut segment) => {
@@ -778,8 +1002,7 @@ pub(crate) fn aborted<M: Copy>(
                     charge: aggregate.charge,
                     segment: Some(index),
                     terminal: None,
-                    completed: completed
-                        .and_then(|owner| Completed::aggregate(owner, aggregate.charge)),
+                    completed: completed.and_then(Completed::aggregate),
                 }),
                 Err(error) => Err(Owner::Segment(error.owner)),
             }
@@ -789,15 +1012,15 @@ pub(crate) fn aborted<M: Copy>(
 
 /// Unpublished aggregate retaining all extension and shared packet maps.
 /// The producer lease remains live through failed publication and retry.
-pub(crate) struct PreparedTso<'a, M> {
+pub(crate) struct PreparedTso<M> {
     entries: KVec<Submission<Owner<M>>>,
     aggregate: AggregateCell<M>,
     boot: BootIdentity,
     qualified: tx_bank::Qualified,
-    activity: Option<Activity<'a>>,
+    activity: Option<super::datapath::ProducerActivity>,
 }
 
-impl<M: Copy> PreparedTso<'_, M> {
+impl<M: Copy> PreparedTso<M> {
     pub(crate) const fn route(&self) -> tx_bank::Route {
         self.qualified.route()
     }
@@ -811,11 +1034,10 @@ impl<M: Copy> PreparedTso<'_, M> {
             }
             state.take()?
         };
-        aggregate
-            .cancel()
-            .ok()?
-            .complete()
-            .map(|packet| (packet, self.aggregate.charge))
+        aggregate.cancel().ok()?.complete().map(|original| {
+            let (packet, charge, _, _) = original.into_parts();
+            (packet, charge)
+        })
     }
 }
 
@@ -866,14 +1088,14 @@ impl Device {
 
     /// Preflight the actual Linux skb without changing its ownership.
     /// Copy only a header whose DMA end cannot meet the hardware alignment.
-    pub(super) fn prepare_tso<'a, M: Copy>(
+    pub(super) fn prepare_tso<M: Copy>(
         &self,
-        activity: Activity<'a>,
+        activity: super::datapath::ProducerActivity,
         input: &mut Option<Skb>,
         context: M,
         route: tx_bank::Route,
         metadata: tx_bank::Packet,
-    ) -> Result<PreparedTso<'a, M>> {
+    ) -> Result<PreparedTso<M>> {
         if route.config().format() != wireless_ath12k::wmi_vdev::DataFormat::Ethernet {
             return Err(unsupported());
         }
@@ -961,7 +1183,7 @@ impl Device {
             Shared {
                 header: header_owner,
                 mappings: maps,
-                packet: None,
+                original: None,
             },
         );
         for segment in plan.segments() {
@@ -990,7 +1212,9 @@ impl Device {
         }
         // All allocation, encoding, and token issuance is finished before
         // taking the original skb. Failures above never consume input.
-        aggregate.prepared_mut().ok_or(EIO)?.packet = input.take();
+        let storage = CompletionStorage::allocate()?;
+        let shared = aggregate.prepared_mut().ok_or(EIO)?;
+        shared.original = Some(storage.initialize(input.take().ok_or(EINVAL)?, charge));
         *cell.state.lock() = Some(aggregate);
         Ok(PreparedTso {
             entries,
@@ -1008,7 +1232,7 @@ impl Tcl {
     pub(crate) fn submit_tso<M: Copy>(
         &mut self,
         owners: &mut packets::Tx<Owner<M>>,
-        prepared: &mut PreparedTso<'_, M>,
+        prepared: &mut PreparedTso<M>,
         account: impl FnOnce(Charge<M>, &[Submission<Owner<M>>]),
     ) -> Result<u32> {
         if prepared.boot != self.boot || owners.boot() != self.boot {

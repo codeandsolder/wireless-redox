@@ -446,14 +446,9 @@ impl DatapathStorage {
             .umac
             .as_ref()
             .ok_or(DatapathFailure::Resource(EINVAL))?;
-        // Allocate the host owner before the idle ring is published.
-        let idle = KBox::<IdleBanks>::new_uninit(GFP_KERNEL)
-            .map_err(|error| DatapathFailure::Resource(error.into()))?;
         output.idle = Some(
-            idle.write(
-                initialize_idle(umac, device, mapping, read, &mut self.idle)
-                    .map_err(DatapathFailure::Idle)?,
-            ),
+            initialize_idle(umac, device, mapping, read, &mut self.idle)
+                .map_err(DatapathFailure::Idle)?,
         );
         Ok(())
     }
@@ -757,6 +752,14 @@ enum Registers {
     },
 }
 
+fn peer_observation_error(error: dp_hw::observation::Error<Error>) -> Error {
+    match error {
+        dp_hw::observation::Error::Read(srng_hw::ReadError::Access(error)) => error,
+        dp_hw::observation::Error::Read(srng_hw::ReadError::Unavailable(_)) => EIO,
+        dp_hw::observation::Error::Geometry(_) => EINVAL,
+    }
+}
+
 /// Owned register mapping for one boot. Fixed hybrid windows remain
 /// unchanged until all users have been stopped and joined.
 pub(crate) struct Mapping {
@@ -801,6 +804,370 @@ impl Mapping {
         })
     }
 
+    fn verify_fixed_windows(&self) -> Result<ce_hw::Chip> {
+        match &self.registers {
+            Registers::Direct { .. } => Ok(ce_hw::Chip::Ipq5332),
+            Registers::Hybrid { bar, .. } => {
+                let bytes = u32::try_from(bar.io().maxsize()).map_err(|_| EOVERFLOW)?;
+                let selector = bar.io().try_read32(mmio::SELECTOR as usize)?;
+                FixedWindows::verify(bytes, selector).map_err(|_| EIO)?;
+                Ok(ce_hw::Chip::Qcn6432)
+            }
+        }
+    }
+
+    fn read_register(&self, register: Register) -> Result<u32> {
+        let (region, offset) = self.resolve(register)?;
+        region.io().try_read32(offset)
+    }
+
+    fn write_register(&self, register: Register, value: u32) -> Result {
+        let (region, offset) = self.resolve(register)?;
+        region.io().try_write32(value, offset)
+    }
+
+    /// Read all physical CE engines without creating a new mapping.
+    /// The caller must retain the original powered boot and serialize
+    /// access against power/reset transitions. A fixed-window witness
+    /// is not valid across a reset, so recheck the hybrid selector.
+    pub(super) fn observe_ce(&self) -> Result<ce_hw::observation::Observation> {
+        let chip = self.verify_fixed_windows()?;
+        let observed = ce_hw::observation::Observation::read(self.boot, chip, |register| {
+            self.read_register(register)
+        })
+        .map_err(|error| match error {
+            ce_hw::observation::Error::Access(error) => error,
+            ce_hw::observation::Error::Unavailable(_) => EIO,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Read the common UMAC inventory and WBM idle link list through
+    /// the original powered fixed-window mapping.
+    pub(super) fn observe_umac(&self) -> Result<dp_hw::observation::Observation> {
+        self.verify_fixed_windows()?;
+        let observed = dp_hw::observation::Observation::read(self.boot, |register| {
+            self.read_register(register)
+        })
+        .map_err(|error| match error {
+            dp_hw::observation::Error::Read(srng_hw::ReadError::Access(error)) => error,
+            dp_hw::observation::Error::Read(srng_hw::ReadError::Unavailable(_)) => EIO,
+            dp_hw::observation::Error::Geometry(_) => EINVAL,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Observe the ordinary common idle request and actual block signals.
+    pub(super) fn observe_umac_idle(&self) -> Result<dp_hw::observation::IdleObservation> {
+        self.verify_fixed_windows()?;
+        let observed = dp_hw::observation::IdleObservation::read(self.boot, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Read exact chip-specific REO, TQM and WBM idle diagnostics.
+    pub(super) fn observe_umac_block_idle(
+        &self,
+    ) -> Result<dp_hw::observation::BlockIdleObservation> {
+        let chip = self.verify_fixed_windows()?;
+        let observed = dp_hw::observation::BlockIdleObservation::read(self.boot, chip, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Sample whole-cache and address-resource REO blocks without changing them.
+    pub(super) fn observe_reo_cache_block(&self) -> Result<dp_hw::observation::ReoCacheBlock> {
+        self.verify_fixed_windows()?;
+        let observed = dp_hw::observation::ReoCacheBlock::read(self.boot, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Sample firmware-owned WBM MLO rings through the original mapping.
+    pub(super) fn observe_wbm(&self) -> Result<dp_hw::wbm::Observation> {
+        self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::wbm::Observation::read(self.boot, |register| self.read_register(register))
+                .map_err(|error| match error {
+                    dp_hw::observation::Error::Read(srng_hw::ReadError::Access(error)) => error,
+                    dp_hw::observation::Error::Read(srng_hw::ReadError::Unavailable(_)) => EIO,
+                    dp_hw::observation::Error::Geometry(_) => EINVAL,
+                })?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Read the original powered parser cache controls through the same
+    /// verified fixed windows as the retained WBM rings.
+    pub(super) fn observe_parser_cache(&self) -> Result<dp_hw::wbm::ParserCache> {
+        self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::wbm::ParserCache::read(self.boot, |register| self.read_register(register))
+                .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// The mode-20 ordinary cache-1 flush only. Require the exact
+    /// original baseline, preserve cache-2 disable, never force a
+    /// response. The retained paired session records the attempt
+    /// before entering this method.
+    pub(super) fn request_parser_cache(&self) -> Result {
+        if !self.observe_parser_cache()?.baseline() {
+            return Err(EBUSY);
+        }
+        let register = Register {
+            space: wireless_ath12k::srng_hw::Space::Device,
+            offset: 0x00a3_4074,
+        };
+        if self.read_register(register)? != 4 {
+            return Err(EBUSY);
+        }
+        self.write_register(register, 5)?;
+        let observed = self.read_register(register)?;
+        self.verify_fixed_windows()?;
+        if !matches!(observed, 4 | 5) {
+            return Err(EIO);
+        }
+        Ok(())
+    }
+
+    /// Sample MLO endpoint occupancy and gate state in the original mapping.
+    pub(super) fn observe_wbm_progress(&self) -> Result<dp_hw::wbm::Progress> {
+        self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::wbm::Progress::read(self.boot, |register| self.read_register(register))
+                .map_err(|error| match error {
+                    dp_hw::observation::Error::Read(srng_hw::ReadError::Access(error)) => error,
+                    dp_hw::observation::Error::Read(srng_hw::ReadError::Unavailable(_)) => EIO,
+                    dp_hw::observation::Error::Geometry(_) => EINVAL,
+                })?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Read the original firmware-owned TQM peer rings.
+    pub(super) fn observe_tqm(&self) -> Result<dp_hw::peer::Inventory<4>> {
+        let chip = self.verify_fixed_windows()?;
+        let observed = dp_hw::peer::Inventory::read_tqm(self.boot, chip, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Observe the firmware-established TQM prefetch gate through host MMIO.
+    pub(super) fn observe_tqm_prefetch(&self) -> Result<dp_hw::tqm::Observation> {
+        let chip = self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::tqm::Observation::read(self.boot, chip, |register| self.read_register(register))
+                .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Read the cache-flush experiment registers without issuing any request.
+    pub(super) fn observe_tqm_cache(&self) -> Result<dp_hw::tqm::CacheObservation> {
+        let chip = self.verify_fixed_windows()?;
+        let observed = dp_hw::tqm::CacheObservation::read(self.boot, chip, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Observe independently accessible original peer gates, without RXDMA host access.
+    pub(super) fn observe_peer_mlo_admission(
+        &self,
+        family: wireless_ath12k::qmi::diagnostic::PeerMlo,
+    ) -> Result<dp_hw::peer::admission::HostSample> {
+        let chip = self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::peer::admission::HostSample::read(self.boot, chip, family, |register| {
+                self.read_register(register)
+            })
+            .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Read the original firmware-owned REO MLO inputs.
+    pub(super) fn observe_reo_inputs(&self) -> Result<dp_hw::peer::Inventory<2>> {
+        self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::peer::Inventory::read_reo(self.boot, |register| self.read_register(register))
+                .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Clear a previously sampled MLO request through the retained fixed
+    /// mapping. The caller holds the powered group transition locks.
+    pub(super) fn clear_mlo_bits(
+        &self,
+        register: Register,
+        mask: u32,
+        expected: u32,
+    ) -> Result<u32> {
+        self.verify_fixed_windows()?;
+        let word = self.read_register(register)?;
+        if matches!(word, u32::MAX | 0xdead_c0de) {
+            return Err(EIO);
+        }
+        if word & mask != expected {
+            return Err(EBUSY);
+        }
+        self.write_register(register, word & !mask)?;
+        let observed = self.read_register(register)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Validate the original post-OFF inventory before either member writes.
+    pub(super) fn prepare_ce_after_off(&self, session: &mut ce_hw::halt::Session) -> Result {
+        self.with_ce_halt(session, |session, io| session.prepare_after_off(io))
+    }
+
+    /// Powered host-side halt, with original firmware OFF and host joins
+    /// established by the recovery caller. Never an allocation-release proof.
+    pub(super) fn halt_ce_after_off(&self, session: &mut ce_hw::halt::Session) -> Result {
+        self.with_ce_halt(session, |session, io| session.after_off(io))
+    }
+
+    /// Recheck the retained powered CE requests without writing hardware.
+    pub(super) fn verify_ce_held(&self, session: &mut ce_hw::halt::Session) -> Result {
+        self.with_ce_halt(session, |session, io| session.verify_held(io))
+    }
+
+    /// Preflight original common UMAC host source rings while their producers are joined.
+    pub(super) fn prepare_host_source_stop(&self, stop: &mut dp_hw::HostSourceStop) -> Result {
+        self.with_host_source_stop(stop.boot(), |io| stop.prepare(io))
+    }
+
+    /// Hold only the original local common UMAC host source rings disabled and idle.
+    pub(super) fn halt_host_sources(&self, stop: &dp_hw::HostSourceStop) -> Result {
+        self.with_host_source_stop(stop.boot(), |io| stop.stop(io))
+    }
+
+    /// Recheck original local stops after peer operations.
+    pub(super) fn verify_host_sources_held(&self, stop: &dp_hw::HostSourceStop) -> Result {
+        self.with_host_source_stop(stop.boot(), |io| stop.verify_held(io))
+    }
+
+    fn with_host_source_stop(
+        &self,
+        boot: BootIdentity,
+        operation: impl FnOnce(
+            &mut PoweredRegisterIo<'_>,
+        ) -> core::result::Result<(), srng_hw::stop::Error<Error>>,
+    ) -> Result {
+        use srng_hw::{ReadError, stop::Error as StopError};
+        self.verify_fixed_windows()?;
+        if boot != self.boot {
+            return Err(EINVAL);
+        }
+        operation(&mut PoweredRegisterIo(self)).map_err(|error| match error {
+            StopError::Read(ReadError::Access(error)) | StopError::Write(error) => error,
+            StopError::Foreign | StopError::Geometry | StopError::NotPrepared => EINVAL,
+            StopError::Busy => EBUSY,
+            StopError::Timeout => ETIMEDOUT,
+            _ => EIO,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(())
+    }
+
+    /// Execute an aggregate TCL phase through the original powered mapping.
+    pub(super) fn with_tcl_halt(
+        &self,
+        session: &mut dp_hw::tcl_halt::Session,
+        operation: impl FnOnce(
+            &mut dp_hw::tcl_halt::Session,
+            &mut PoweredRegisterIo<'_>,
+        ) -> core::result::Result<(), dp_hw::tcl_halt::Error<Error>>,
+    ) -> Result {
+        use dp_hw::tcl_halt::Error as TclError;
+        use srng_hw::ReadError;
+        let chip = self.verify_fixed_windows()?;
+        if session.boot() != self.boot || session.chip() != chip {
+            return Err(EINVAL);
+        }
+        operation(session, &mut PoweredRegisterIo(self)).map_err(|error| match error {
+            TclError::Read(ReadError::Access(error)) | TclError::Write(error) => error,
+            TclError::Foreign | TclError::NotPrepared => EINVAL,
+            TclError::Busy => EBUSY,
+            TclError::Timeout => ETIMEDOUT,
+            _ => EIO,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(())
+    }
+
+    /// Execute a receive-gate phase against the original powered mapping.
+    pub(super) fn with_rx_gate(
+        &self,
+        session: &mut dp_hw::rx_gate::Session,
+        operation: impl FnOnce(
+            &mut dp_hw::rx_gate::Session,
+            &mut PoweredRegisterIo<'_>,
+        ) -> core::result::Result<(), dp_hw::rx_gate::Error<Error>>,
+    ) -> Result {
+        use dp_hw::rx_gate::Error as GateError;
+        use srng_hw::ReadError;
+        let chip = self.verify_fixed_windows()?;
+        if session.boot() != self.boot || session.chip() != chip {
+            return Err(EINVAL);
+        }
+        operation(session, &mut PoweredRegisterIo(self)).map_err(|error| match error {
+            GateError::Read(ReadError::Access(error)) | GateError::Write(error) => error,
+            GateError::Foreign | GateError::Geometry(_) | GateError::Order(_) => EINVAL,
+            GateError::Busy(_) => EBUSY,
+            GateError::Timeout(_) => ETIMEDOUT,
+            _ => EIO,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(())
+    }
+
+    fn with_ce_halt(
+        &self,
+        session: &mut ce_hw::halt::Session,
+        operation: impl FnOnce(
+            &mut ce_hw::halt::Session,
+            &mut PoweredRegisterIo<'_>,
+        ) -> core::result::Result<(), ce_hw::halt::Error<Error>>,
+    ) -> Result {
+        use ce_hw::{halt, observation};
+        let chip = self.verify_fixed_windows()?;
+        if session.boot() != self.boot || session.chip() != chip {
+            return Err(EINVAL);
+        }
+        operation(session, &mut PoweredRegisterIo(self)).map_err(|error| match error {
+            halt::Error::Observe(observation::Error::Access(error)) | halt::Error::Write(error) => {
+                error
+            }
+            halt::Error::FirmwareActive(_) => EBUSY,
+            halt::Error::Foreign => EINVAL,
+            halt::Error::Timeout(_) => ETIMEDOUT,
+            _ => EIO,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(())
+    }
+
     fn resolve(&self, register: Register) -> Result<(&Arc<MmioRegion>, usize)> {
         let (region, offset) = match &self.registers {
             Registers::Direct {
@@ -820,6 +1187,28 @@ impl Mapping {
             }
         };
         Ok((region, usize::try_from(offset).map_err(|_| EOVERFLOW)?))
+    }
+}
+
+pub(super) struct PoweredRegisterIo<'a>(&'a Mapping);
+
+impl srng_hw::stop::Io for PoweredRegisterIo<'_> {
+    type Error = Error;
+
+    fn boot(&self) -> BootIdentity {
+        self.0.boot
+    }
+
+    fn read(&mut self, register: Register) -> Result<u32> {
+        self.0.read_register(register)
+    }
+
+    fn write(&mut self, register: Register, value: u32) -> Result {
+        self.0.write_register(register, value)
+    }
+
+    fn wait(&mut self, micros: u32) {
+        kernel::time::delay::fsleep(kernel::time::Delta::from_micros(i64::from(micros)));
     }
 }
 
@@ -870,12 +1259,7 @@ impl<'a> CookieCmem<'a> {
                 device, extents, ..
             } => {
                 for offset in [base, last] {
-                    extents
-                        .resolve(Register {
-                            space: Space::Device,
-                            offset,
-                        })
-                        .map_err(|_| EINVAL)?;
+                    extents.resolve_cmem(offset).map_err(|_| EINVAL)?;
                 }
                 Ok(Self::Direct(device))
             }
@@ -933,13 +1317,11 @@ impl srng_hw::Io for Initializer<'_> {
     type Error = Error;
 
     fn write32(&mut self, register: Register, value: u32) -> Result {
-        let (region, offset) = self.mapping.resolve(register)?;
-        region.io().try_write32(value, offset)
+        self.mapping.write_register(register, value)
     }
 
     fn read32(&mut self, register: Register) -> Result<u32> {
-        let (region, offset) = self.mapping.resolve(register)?;
-        region.io().try_read32(offset)
+        self.mapping.read_register(register)
     }
 
     fn zero_dma(&mut self, region: DmaRegion) -> Result {
@@ -1171,13 +1553,18 @@ fn prepare_idle(
 
 /// Publish the hardware idle list and transfer its actual allocations and
 /// state into a worker-owned object. Failure leaves input armed and intact.
-pub(crate) fn initialize_idle(
+#[inline(never)]
+fn initialize_idle(
     hardware: &dp_hw::Initialized,
     device: u8,
     mapping: &Mapping,
     pointers: &ReadPointers,
     input: &mut Option<KBox<IdleStorage>>,
-) -> core::result::Result<IdleBanks, IdleInitFailure> {
+) -> core::result::Result<KBox<IdleBanks>, IdleInitFailure> {
+    // Allocate before publication, and construct directly in this frame
+    // rather than passing the entire bank inventory through the caller.
+    let idle = KBox::<IdleBanks>::new_uninit(GFP_KERNEL)
+        .map_err(|error| IdleInitFailure::Resource(error.into()))?;
     let boot = hardware.init().boot();
     let storage = input
         .as_deref_mut()
@@ -1215,10 +1602,10 @@ pub(crate) fn initialize_idle(
         .map_err(IdleInitFailure::Io)?;
     let allocations = core::mem::take(&mut storage.allocations);
     *input = None;
-    Ok(IdleBanks {
+    Ok(idle.write(IdleBanks {
         initialized,
         allocations,
-    })
+    }))
 }
 
 /// Real link bank owner, movable into a long-lived worker.
@@ -1230,6 +1617,96 @@ pub(crate) struct IdleBanks {
 impl IdleBanks {
     pub(crate) const fn initialized(&self) -> &dp_idle::Initialized<LinkSlots> {
         &self.initialized
+    }
+
+    /// Disable the retained idle-list ring under the original paired
+    /// post-reset-start permit, with both host datapath services joined.
+    #[inline(never)]
+    pub(crate) fn disable_for_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        mapping: &Mapping,
+        pointers: &ReadPointers,
+    ) -> core::result::Result<u64, srng_hw::restore::Error<Error>> {
+        if mapping
+            .verify_fixed_windows()
+            .map_err(srng_hw::restore::Error::Access)?
+            != permit.setup().route().chip()
+        {
+            return Err(srng_hw::restore::Error::Authority);
+        }
+        let remote = self.initialized.parameters().remote;
+        let mut io = Self::recovery_io(
+            &self.allocations,
+            mapping,
+            pointers,
+            &remote,
+            self.initialized.boot(),
+        )?;
+        self.initialized.disable_for_recovery(permit, &mut io)
+    }
+
+    /// Rebuild the existing banks and idle list; no allocation or new
+    /// cookie namespace. Host claims remain in their original owner.
+    #[inline(never)]
+    pub(crate) fn restore_for_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        group_ready_ns: u64,
+        mapping: &Mapping,
+        pointers: &ReadPointers,
+    ) -> core::result::Result<srng_hw::restore::Progress, srng_hw::restore::Error<Error>> {
+        if mapping
+            .verify_fixed_windows()
+            .map_err(srng_hw::restore::Error::Access)?
+            != permit.setup().route().chip()
+        {
+            return Err(srng_hw::restore::Error::Authority);
+        }
+        let remote = self.initialized.parameters().remote;
+        let mut io = Self::recovery_io(
+            &self.allocations,
+            mapping,
+            pointers,
+            &remote,
+            self.initialized.boot(),
+        )?;
+        let progress = self.initialized
+            .restore_for_recovery(permit, group_ready_ns, &mut io)?;
+        if mapping.verify_fixed_windows().map_err(srng_hw::restore::Error::Access)? != permit.setup().route().chip() {
+            return Err(srng_hw::restore::Error::Authority);
+        }
+        Ok(progress)
+    }
+
+    fn recovery_io<'a>(
+        allocations: &'a [Option<Armed>],
+        mapping: &'a Mapping,
+        pointers: &'a ReadPointers,
+        remote: &'a DmaRegion,
+        boot: BootIdentity,
+    ) -> core::result::Result<DatapathInitializer<'a>, srng_hw::restore::Error<Error>> {
+        if mapping.boot != boot
+            || pointers.table.storage.boot != boot
+            || pointers.table.storage.region.word_range(*remote).is_err()
+            || pointers.table.retired.load(Ordering::Acquire)
+            || !pointers.idle_claimed.load(Ordering::Acquire)
+            || allocations.iter().any(|slot| {
+                slot.as_ref()
+                    .is_none_or(|allocation| allocation.boot != boot)
+            })
+        {
+            return Err(srng_hw::restore::Error::Authority);
+        }
+        Ok(DatapathInitializer {
+            base: Initializer {
+                mapping,
+                allocations,
+            },
+            pointers,
+            pointer_words: core::slice::from_ref(remote),
+            write_pointers: None,
+        })
     }
 
     pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
@@ -1295,6 +1772,22 @@ impl IdleBanks {
     /// Armed allocations remain with the platform until resource release.
     pub(crate) fn retire(&mut self, proof: &Quiesced) -> Result {
         self.initialized.retire(proof).map_err(|_| EINVAL)
+    }
+
+    /// Reclaim an exact old host-held link without touching descriptors.
+    ///
+    /// # Safety
+    /// Both group producers are excluded, old packet references joined,
+    /// and the original idle-list rebuild has not started.
+    pub(crate) unsafe fn reclaim_for_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        claim: &wireless_ath12k::rx_link::Claim,
+    ) -> Result<wireless_ath12k::rx_link::Reclaimed> {
+        let cookie = wireless_ath12k::rx_link::LinkCookie::decode(claim.address().cookie)
+            .map_err(|_| EINVAL)?;
+        let (pool, _memory) = self.bank(cookie.bank())?;
+        pool.reclaim_for_recovery(permit, claim).map_err(|_| EINVAL)
     }
 
     /// Bind one bank to its original coherent allocation, alongside its
@@ -1449,6 +1942,17 @@ impl srng_hw::Io for DatapathInitializer<'_> {
 
     fn publish_dma(&mut self) -> Result {
         srng_hw::Io::publish_dma(&mut self.base)
+    }
+}
+
+impl srng_hw::restore::RecoveryIo for DatapathInitializer<'_> {
+    fn boot(&self) -> BootIdentity {
+        self.base.mapping.boot
+    }
+
+    fn now_ns(&mut self) -> Result<u64> {
+        use kernel::time::{ClockSource, Monotonic};
+        u64::try_from(Monotonic::ktime_get()).map_err(|_| EOVERFLOW)
     }
 }
 
@@ -1682,6 +2186,7 @@ pub(crate) struct Pointer<const DESTINATION: bool> {
     remote: NonNull<u32>,
     _table: Arc<ReadPointers>,
     doorbell: Doorbell,
+    recovery: Option<KBox<srng_hw::restore::Ring>>,
 }
 
 // SAFETY: remote points into the retained shared read-only pointer table.
@@ -1711,7 +2216,167 @@ impl<const DESTINATION: bool> Pointer<DESTINATION> {
             remote,
             _table: table.clone(),
             doorbell,
+            recovery: None,
         })
+    }
+}
+
+// The exclusive ring backend already owns the original descriptor
+// allocation and its unique RDP slot. No new mapping or owner is made.
+struct RetainedRingIo<'a> {
+    mapping: &'a Mapping,
+    memory: &'a DescriptorWords,
+    table: &'a ReadPointers,
+    parameters: srng_hw::Parameters,
+    remote: NonNull<u32>,
+}
+
+impl srng_hw::Io for RetainedRingIo<'_> {
+    type Error = Error;
+
+    fn write32(&mut self, register: Register, value: u32) -> Result {
+        self.mapping.write_register(register, value)
+    }
+
+    fn read32(&mut self, register: Register) -> Result<u32> {
+        self.mapping.read_register(register)
+    }
+
+    fn zero_dma(&mut self, region: DmaRegion) -> Result {
+        if region == self.parameters.remote {
+            return self.table.table.storage.zero(region);
+        }
+        let ring = self
+            .parameters
+            .ring
+            .slice(0, self.parameters.geometry.words() * 4)
+            .map_err(|_| EINVAL)?;
+        ring.word_range(region).map_err(|_| EINVAL)?;
+        self.memory.storage.zero(region)
+    }
+
+    fn publish_dma(&mut self) -> Result {
+        // SAFETY: architecture DMA write barrier.
+        unsafe { wireless_redox_dma_wmb() };
+        Ok(())
+    }
+}
+
+impl srng_hw::restore::RecoveryIo for RetainedRingIo<'_> {
+    fn boot(&self) -> BootIdentity {
+        self.mapping.boot
+    }
+
+    fn now_ns(&mut self) -> Result<u64> {
+        use kernel::time::{ClockSource, Monotonic};
+        u64::try_from(Monotonic::ktime_get()).map_err(|_| EOVERFLOW)
+    }
+}
+
+impl<const DESTINATION: bool> Pointer<DESTINATION> {
+    fn retained_io<'a>(
+        &'a mut self,
+        memory: &'a DescriptorWords,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        mapping: &'a Mapping,
+    ) -> core::result::Result<
+        (&'a mut srng_hw::restore::Ring, RetainedRingIo<'a>),
+        srng_hw::restore::Error<Error>,
+    > {
+        use srng_hw::restore::Error as Failure;
+        let boot = permit.setup().boot();
+        let chip = mapping.verify_fixed_windows().map_err(Failure::Access)?;
+        if chip != permit.setup().route().chip()
+            || mapping.boot != boot
+            || memory.storage.boot != boot
+            || self._table.table.storage.boot != boot
+            || self._table.table.retired.load(Ordering::Acquire)
+        {
+            return Err(Failure::Authority);
+        }
+        let reset = self.recovery.as_deref_mut().ok_or(Failure::Authority)?;
+        let parameters = *reset.parameters();
+        let ring = parameters
+            .ring
+            .slice(0, parameters.geometry.words() * 4)
+            .map_err(|_| Failure::Ownership)?;
+        let range = memory
+            .storage
+            .region
+            .word_range(ring)
+            .map_err(|_| Failure::Ownership)?;
+        let (region, _) = mapping
+            .resolve(parameters.registers.doorbell(parameters.direction))
+            .map_err(Failure::Access)?;
+        if memory.words != parameters.geometry.words()
+            || memory.base != range.start
+            || !Arc::ptr_eq(region, &self.doorbell._region)
+            || self
+                ._table
+                .word(boot, parameters.remote)
+                .map_err(Failure::Access)?
+                != self.remote
+        {
+            return Err(Failure::Authority);
+        }
+        Ok((
+            reset,
+            RetainedRingIo {
+                mapping,
+                memory,
+                table: &self._table,
+                parameters,
+                remote: self.remote,
+            },
+        ))
+    }
+}
+
+impl<const DESTINATION: bool> wireless_ath12k::ring_io::Reset<DescriptorWords, Mapping>
+    for Pointer<DESTINATION>
+{
+    type Error = Error;
+
+    #[inline(never)]
+    fn disable_for_recovery(
+        &mut self,
+        memory: &mut DescriptorWords,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        mapping: &Mapping,
+    ) -> core::result::Result<u64, srng_hw::restore::Error<Error>> {
+        let (reset, mut io) = self.retained_io(memory, permit, mapping)?;
+        reset.disable(permit, &mut io)
+    }
+
+    #[inline(never)]
+    fn restore_for_recovery(
+        &mut self,
+        memory: &mut DescriptorWords,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        group_ready_ns: u64,
+        mapping: &Mapping,
+    ) -> core::result::Result<srng_hw::restore::Progress, srng_hw::restore::Error<Error>> {
+        use srng_hw::restore::Error as Failure;
+        let (reset, mut io) = self.retained_io(memory, permit, mapping)?;
+        reset.restore(
+            permit,
+            group_ready_ns,
+            &mut io,
+            |_| Ok(()),
+            |io| {
+                if io.mapping.verify_fixed_windows().map_err(Failure::Access)?
+                    != permit.setup().route().chip()
+                {
+                    return Err(Failure::Authority);
+                }
+                // SAFETY: this is the exact retained RDP slot and DMA read barrier.
+                unsafe { wireless_redox_dma_rmb() };
+                if unsafe { wireless_redox_dma_read_once(io.remote.as_ptr()) } != 0 {
+                    return Err(Failure::Readback);
+                }
+                Ok(())
+            },
+        )
     }
 }
 
@@ -1879,13 +2544,11 @@ impl wireless_ath12k::tx_bank::Io for BankIo<'_> {
     }
 
     fn write(&mut self, register: Register, value: u32) -> Result {
-        let (region, offset) = self.0.resolve(register)?;
-        region.io().try_write32(value, offset)
+        self.0.write_register(register, value)
     }
 
     fn read(&mut self, register: Register) -> Result<u32> {
-        let (region, offset) = self.0.resolve(register)?;
-        region.io().try_read32(offset)
+        self.0.read_register(register)
     }
 }
 
@@ -1963,8 +2626,14 @@ impl UmacBindings<'_> {
             .workers
             .candidate(boot, role, region)
             .map_err(|_| EINVAL)?;
-        let (memory, pointer) =
+        let plan = srng_hw::Plan::new(parameters).map_err(|_| EINVAL)?;
+        let reset = KBox::new(
+            srng_hw::restore::Ring::new(boot, plan).map_err(|_| EINVAL)?,
+            GFP_KERNEL,
+        )?;
+        let (memory, mut pointer) =
             parts(boot, &parameters, input, &self.inventory.read, self.mapping)?;
+        pointer.recovery = Some(reset);
         if self.inventory.workers.claim(boot, role, region).is_err() {
             *input = Some(memory.into_storage());
             return Err(EINVAL);

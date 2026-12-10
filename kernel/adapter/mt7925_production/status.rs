@@ -14,7 +14,7 @@ use wireless_cfg80211::{
     dispatch,
     inventory::{ProfileSource, WiphyId},
     regulatory::PolicyProvider,
-    runtime::production::{EventPhase, EventWork, Phase},
+    runtime::production::{EventPhase, EventWork},
 };
 use wireless_mt7925::{session::Epoch, status, txfree};
 
@@ -26,12 +26,14 @@ use super::{
         terminal::{FinishFailure, Sink, StatusPass},
     },
     production_core::Core,
-    production_station::{Datapath, Joined},
+    production_station::{Datapath, DrainPass, Joined},
 };
 
 /// Actual device/pump signals. Native callbacks must not enter Core or
 /// Port; wake/lost are worker-context notifications outside those locks.
 pub(crate) trait Signals: Send + Sync + 'static {
+    /// Wake the original host lifecycle/effect owner after a terminal join.
+    /// The data runtime separately kicks the actual scheduler pump.
     fn wake(&self);
     /// Wake the actual management effect/deadline worker after native TX retirement.
     fn management(&self, interface: wireless_cfg80211::inventory::InterfaceId);
@@ -48,6 +50,7 @@ struct Destination<I, F, G, R> {
     epoch: Epoch,
     publisher: Publisher,
     project: Project<F, R>,
+    wake_data: fn(&Core<I, F, G>, WiphyId, Epoch),
 }
 
 impl<I, F, G, R> Clone for Destination<I, F, G, R> {
@@ -58,6 +61,7 @@ impl<I, F, G, R> Clone for Destination<I, F, G, R> {
             epoch: self.epoch,
             publisher: self.publisher,
             project: self.project,
+            wake_data: self.wake_data,
         }
     }
 }
@@ -84,6 +88,7 @@ struct StatusPublisher {
 enum Progress {
     Idle,
     Sent,
+    Drained,
     Lost(dispatch::Error),
 }
 
@@ -103,6 +108,33 @@ impl StatusPublisher {
             Ok(()) => Progress::Sent,
             Err(error) => Progress::Lost(error),
         })
+    }
+
+    // Keep the original packet retirement scratch separate from the
+    // notification encoder/transport frame on the kernel stack.
+    #[inline(never)]
+    fn drain<I: ProfileSource, F, G, R: PolicyProvider>(
+        target: &Destination<I, F, G, R>,
+    ) -> dispatch::Result<Progress> {
+        let drained = target
+            .core
+            .inspect_retained(target.id, |frontend, phase| {
+                if phase.is_private() {
+                    return Ok(DrainPass::Idle);
+                }
+                target.owner(frontend)?.drain_next()
+            })??;
+        match drained {
+            DrainPass::Idle => Ok(Progress::Idle),
+            DrainPass::Packet(Joined::Release(completed)) => {
+                drop(completed);
+                Ok(Progress::Drained)
+            }
+            DrainPass::Drained | DrainPass::Packet(Joined::Status) => Ok(Progress::Drained),
+            DrainPass::Packet(Joined::Management(..) | Joined::Fault) => {
+                Err(dispatch::Error::PROTOCOL)
+            }
+        }
     }
 
     #[inline(never)]
@@ -130,7 +162,7 @@ impl StatusPublisher {
             .core
             .inspect_retained(target.id, |frontend, phase| {
                 let data = target.owner(frontend)?;
-                if phase == Phase::Reserved {
+                if phase.is_private() {
                     return if data.status_empty() {
                         Ok(None)
                     } else {
@@ -143,7 +175,7 @@ impl StatusPublisher {
                 Ok(data.ready_status())
             })??;
         let Some((cookie, net, bytes)) = ready else {
-            return Ok(Progress::Idle);
+            return Self::drain(target);
         };
         let delivery = target.core.notify(
             target.id,
@@ -238,6 +270,7 @@ impl<I: ProfileSource, F, G, R: PolicyProvider, H: Signals> CoreSink<I, F, G, R,
         id: WiphyId,
         publisher: genl::Publisher,
         project: Project<F, R>,
+        wake_data: fn(&Core<I, F, G>, WiphyId, Epoch),
     ) -> dispatch::Result<()> {
         if core.preparing(id, |frontend| project(frontend).map(|data| data.epoch()))?? != self.epoch
         {
@@ -253,6 +286,7 @@ impl<I: ProfileSource, F, G, R: PolicyProvider, H: Signals> CoreSink<I, F, G, R,
             epoch: self.epoch,
             publisher,
             project,
+            wake_data,
         });
         Ok(())
     }
@@ -272,11 +306,15 @@ impl<I: ProfileSource, F, G, R: PolicyProvider, H: Signals> CoreSink<I, F, G, R,
             return Err(dispatch::Error::BUSY);
         }
         if let Some(target) = self.target() {
-            if !target.core.inspect_retained(target.id, |frontend, _| {
-                target.owner(frontend).is_ok_and(|data| data.status_empty())
-            })? {
-                return Err(dispatch::Error::BUSY);
-            }
+            let credit = target.core.inspect_retained(target.id, |frontend, _| {
+                let owner = target.owner(frontend)?;
+                if !owner.status_empty() {
+                    return Err(dispatch::Error::BUSY);
+                }
+                Ok(owner.take_credit_wake())
+            })??;
+            // Break the original capacity producer/Core cycle outside Core.
+            drop(credit);
         }
         let original = core::mem::replace(&mut *self.target.lock(), Binding::Detached);
         drop(original);
@@ -332,7 +370,7 @@ where
         let result = self.status.lock().step(&target);
         match result {
             Ok(Progress::Idle) => StatusPass::Idle,
-            Ok(Progress::Sent) => StatusPass::Progress,
+            Ok(Progress::Sent | Progress::Drained) => StatusPass::Progress,
             Ok(Progress::Lost(error)) => {
                 self.signals.lost(error);
                 StatusPass::Progress
@@ -356,8 +394,13 @@ where
         })
     }
 
-    fn wake(&self) {
-        self.signals.wake();
+    fn wake(&self, joined_terminal: bool) {
+        if let Some(target) = self.target() {
+            (target.wake_data)(&target.core, target.id, target.epoch);
+        }
+        if joined_terminal {
+            self.signals.wake();
+        }
     }
     fn record(&self, epoch: Epoch, record: txfree::Record) {
         self.signals.record(epoch, record);

@@ -593,3 +593,112 @@ fn ap_default_address_lookup_requires_live_local_or_associated_remote_peer() -> 
         Ok(())
     })
 }
+
+#[test]
+fn firmware_clear_eapol_uses_original_role_peer_and_complete_exception_image() -> Result<(), String>
+{
+    use core::num::{NonZeroU16, NonZeroU32};
+    use wireless_ath12k::{
+        cookie::Cookie,
+        tcl::{self, CommandBuffer, Mapping},
+    };
+    use wireless_ieee80211::{frame::Frame, qos::Tid, sequence::SequenceControl};
+
+    let table = check(Table::initialize(
+        &plan(Chip::Qcn6432)?,
+        &mut Mmio::new(PIPE.boot),
+    ))?;
+    let target = target(table);
+    for role in [Kind::Station, Kind::Ap] {
+        let config = check(running(target, role, DataFormat::Ethernet)?.tx_config())?;
+        let route = with_peers(target, |registry| {
+            let address = if role == Kind::Station { BSSID } else { OTHER };
+            let peer = add_peer(registry, target, address, 42, Some(AST), true)?;
+            check(Route::capture(registry, config, peer))
+        })?;
+        let destination = OTHER;
+        let mut original = Vec::from(destination);
+        original.extend_from_slice(&config.address());
+        original.extend_from_slice(&[0x88, 0x8e, 2, 1, 0, 0]);
+        for tid in [None, Tid::new(7)] {
+            let frame = check(tx_bank::ClearControl::new(
+                route,
+                &original,
+                tid,
+                SequenceControl::from_wire([0x30, 0x12]),
+            ))?;
+            let mut wire = vec![0; usize::from(frame.bytes().get())];
+            check(frame.encode(&mut wire))?;
+            let header = check(Frame::parse(&wire))?;
+            let addresses = header.addresses().ok_or("address map")?;
+            assert_eq!(
+                addresses.receiver,
+                if role == Kind::Station {
+                    BSSID
+                } else {
+                    destination
+                }
+            );
+            assert_eq!(addresses.transmitter, config.address());
+            assert_eq!(addresses.destination, destination);
+            assert_eq!(addresses.source, config.address());
+            assert_eq!(header.tid(), tid);
+            assert!(!header.control().protected());
+            assert_eq!(
+                header.sequence_control().ok_or("sequence")?.to_wire(),
+                [0x30, 0x12]
+            );
+            let offset = header.control().fixed_header_len();
+            assert_eq!(
+                &wire[offset..],
+                &[0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e, 2, 1, 0, 0]
+            );
+
+            let qualified = check(table.qualify_clear_control(&frame))?;
+            let payload = check(Mapping::new(
+                0x12_3456_7890,
+                NonZeroU32::from(frame.bytes()),
+            ))?;
+            let extension = check(tcl::clear_control_extension(check(
+                payload.buffer(0, frame.bytes()),
+            )?))?;
+            // Independent upstream ath12k ABI: six reserved words, first
+            // buffer address, 40-bit address/RAW/OPEN override/length,
+            // ten unused words; 28-byte HTT metadata plus 4-byte alignment.
+            let mut expected = [0; 104];
+            expected[24..28].copy_from_slice(&0x3456_7890_u32.to_le_bytes());
+            expected[28..32].copy_from_slice(
+                &(0x3912_u32 | (u32::from(frame.bytes().get()) << 16)).to_le_bytes(),
+            );
+            expected[72..76].copy_from_slice(&[0, 1, 0, 128]);
+            assert_eq!(extension, expected);
+            let mapping = check(Mapping::new(
+                0x00_9876_5430,
+                NonZeroU32::new(104).ok_or("extent")?,
+            ))?;
+            let buffer = CommandBuffer::Extension(check(
+                mapping.buffer(0, NonZeroU16::new(104).ok_or("length")?),
+            )?);
+            let command = check(qualified.policy().command(0, buffer))?;
+            let bytes = check(command.encode(check(Cookie::from_raw(0))?))?;
+            let metadata = u16::from_le_bytes([bytes[14], bytes[15]]);
+            assert_eq!(metadata, 0x103d);
+            let flags = u32::from_le_bytes(bytes[16..20].try_into().map_err(|_| "command flags")?);
+            assert_eq!(flags, (1 << 21) | 0x68);
+            let classification = u32::from_le_bytes(bytes[20..24].try_into().map_err(|_| "class")?);
+            assert_eq!(
+                classification & 0xf1,
+                1 | (u32::from(tid.map_or(0, Tid::get)) << 4)
+            );
+            assert_eq!(bytes[8] & 2, 2);
+            assert_eq!(&original[12..], &[0x88, 0x8e, 2, 1, 0, 0]);
+        }
+        let mut wrong = original.clone();
+        wrong[12..14].copy_from_slice(&[8, 0]);
+        assert!(
+            tx_bank::ClearControl::new(route, &wrong, None, SequenceControl::from_wire([0; 2]))
+                .is_err()
+        );
+    }
+    Ok(())
+}

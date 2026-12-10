@@ -53,6 +53,7 @@ pub fn channel_use(grant: &Grant) -> ChannelUse {
 pub const fn mac_error(error: mac::Error) -> Error {
     match error {
         mac::Error::Stale => Error::STALE,
+        mac::Error::PublicationChanged => Error::AGAIN,
         mac::Error::Admission => Error::NOT_CONNECTED,
         mac::Error::Protocol => Error::PROTOCOL,
         mac::Error::Protection => Error::PERMISSION,
@@ -329,7 +330,8 @@ where
                     let link = station
                         .request(source.connection)
                         .and_then(|request| request.target.link(source.id));
-                    if *grant != p.grant || peer.lifetime() != p.peer || link != Some(p.link) {
+                    if !grant.extends(&p.grant) || peer.lifetime() != p.peer || link != Some(p.link)
+                    {
                         return Err(Error::STALE);
                     }
                     Ok((peer, station))

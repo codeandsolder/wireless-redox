@@ -4,7 +4,7 @@
 pub mod frontend;
 
 use core::num::{NonZeroU32, NonZeroU64};
-use frontend::{Device, Profile, Work};
+use frontend::{Device, Global, Loader, Profile, Work};
 use wireless_cfg80211::{
     dispatch::{Context, DiscoveryNetdev, Error, Socket, replies::Encoding},
     inventory::{
@@ -27,7 +27,7 @@ use wireless_cfg80211::{
 type Test<T = ()> = Result<T, String>;
 type Inventory =
     Authority<Profile, [Option<Wiphy<Profile>>; 4], [Option<Interface>; 8], [Option<Link>; 0]>;
-type Routing = Router<Device, Device, Vec<DeviceSlot<Device>>, Vec<WorkSlot>>;
+type Routing = Router<Device, Global, Vec<DeviceSlot<Device>>, Vec<WorkSlot>>;
 const NS: Namespace = NonZeroU64::MIN;
 fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Test<T> {
     r.map_err(|e| format!("{e:?}"))
@@ -36,22 +36,22 @@ fn nz(n: u64) -> Test<NonZeroU64> {
     NonZeroU64::new(n).ok_or_else(|| "zero".into())
 }
 fn init() -> Test<(Inventory, Routing)> {
+    init_with_work(1)
+}
+
+fn init_with_work(capacity: usize) -> Test<(Inventory, Routing)> {
     let inv = check(Authority::new(
         Generations::default(),
         [const { None }; 4],
         [const { None }; 8],
         [],
     ))?;
-    let mut global = Device::new(NS);
-    global.set_domain(
-        *b"00",
-        wireless_cfg80211::dispatch::replies::RegScope::Global { cell_hint: false },
-    );
+    let global = check(Global::new(NS, Loader))?;
     let router = check(Router::new(
         NS,
         global,
         Vec::from([const { DeviceSlot::EMPTY }; 4]),
-        vec![WorkSlot::EMPTY],
+        (0..capacity).map(|_| WorkSlot::EMPTY).collect(),
     ))?;
     Ok((inv, router))
 }
@@ -61,7 +61,7 @@ fn add(
     ns: Namespace,
     radio: NonZeroU64,
 ) -> Test<WiphyId> {
-    let id = check(router.reserve(reg, ns, Profile(radio, None), Device::new(radio)))?;
+    let id = check(router.reserve(reg, ns, Profile::new(radio, None), Device::new(radio)))?;
     check(router.publish(reg, id))?;
     Ok(id)
 }
@@ -181,7 +181,7 @@ fn terminal_routing_retains_original_owner_on_missing_or_private_device() -> Tes
     let (mut inv, mut router) = init()?;
     let mut reg = inv.registry();
     let radio = nz(2)?;
-    let id = check(router.reserve(&mut reg, NS, Profile(radio, None), Device::new(radio)))?;
+    let id = check(router.reserve(&mut reg, NS, Profile::new(radio, None), Device::new(radio)))?;
     assert_eq!(
         check(router.inspect_retained(id, |_, phase| phase))?,
         Phase::Reserved
@@ -226,6 +226,45 @@ fn terminal_routing_retains_original_owner_on_missing_or_private_device() -> Tes
         .ok_or("retired device accepted terminal owner")?;
     assert_eq!(core::ptr::from_ref(rejected.1.as_ref()), allocation);
     assert_eq!(*rejected.1, [1, 2, 3]);
+    Ok(())
+}
+
+#[test]
+fn failed_private_preparation_closes_and_joins_original_frontend() -> Test {
+    let (mut inv, mut router) = init()?;
+    let mut reg = inv.registry();
+    let radio = nz(2)?;
+    let id = check(router.reserve(&mut reg, NS, Profile::new(radio, None), Device::new(radio)))?;
+    let worker = nz(19)?;
+    check(router.preparing(id))?.prepare_worker(worker);
+    assert_eq!(reg.visible_wiphys(NS).count(), 0);
+    assert!(matches!(
+        router.cancel::<Profile, Vec<u8>>(&mut reg, id),
+        Err(Error::BUSY)
+    ));
+    assert!(matches!(router.commands_pending(id), Err(Error::BUSY)));
+
+    check(router.close::<Profile, Vec<u8>>(&mut reg, id))?;
+    check(router.close::<Profile, Vec<u8>>(&mut reg, id))?;
+    assert!(matches!(router.preparing(id), Err(Error::BUSY)));
+    assert_eq!(router.publish(&mut reg, id), Err(Error::BUSY));
+    assert!(!check(router.commands_pending(id))?);
+    assert!(matches!(
+        router.cancel::<Profile, Vec<u8>>(&mut reg, id),
+        Err(Error::BUSY)
+    ));
+    assert_eq!(reg.visible_wiphys(NS).count(), 0);
+    assert_eq!(
+        router.with_terminal_owned(&mut reg, id, worker, |_, _, _| ()),
+        Err((Error::NO_DEVICE, worker))
+    );
+    assert_eq!(
+        check(router.inspect_retained(id, |frontend, _| frontend.join_worker()))?,
+        Some(worker)
+    );
+    let _ = check(router.cancel::<Profile, Vec<u8>>(&mut reg, id))?;
+    assert!(router.empty());
+    assert_eq!(reg.visible_wiphys(NS).count(), 0);
     Ok(())
 }
 
@@ -678,6 +717,373 @@ mod diagnostic_dumps {
         Ok(output.get(..size).ok_or(Error::MESSAGE_SIZE)?.to_vec())
     }
 
+    fn country(alpha2: [u8; 2], cell: bool) -> Test<Vec<u8>> {
+        request(u::NL80211_CMD_REQ_SET_REG, |a| {
+            a.string(u::NL80211_ATTR_REG_ALPHA2, &alpha2)?;
+            if cell {
+                a.u32(u::NL80211_ATTR_USER_REG_HINT_TYPE, 1)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn indoor(asserted: bool, owned: bool) -> Test<Vec<u8>> {
+        request(u::NL80211_CMD_REQ_SET_REG, |a| {
+            a.u32(u::NL80211_ATTR_USER_REG_HINT_TYPE, 2)?;
+            if asserted {
+                a.flag(u::NL80211_ATTR_REG_INDOOR)?;
+            }
+            if owned {
+                a.flag(u::NL80211_ATTR_SOCKET_OWNER)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn check_inherited_and_private(
+        reg: &mut Registry<'_, Profile>,
+        router: &mut Routing,
+        new_live: WiphyId,
+        dump: &[u8],
+    ) -> Test {
+        // Per-radio firmware domain is NOT overwritten by the global hint.
+        let payload = check(single_domain(reg, router, Some(new_live)))?;
+        assert_eq!(
+            field(&payload, u::NL80211_ATTR_REG_ALPHA2)?,
+            Some(b"PL\0".as_slice())
+        );
+        // The private owner is in another namespace; GET_REG dump reports it.
+        let mut cursor = check(begin(reg, router, NS, dump))?;
+        let _ = next(reg, router, &mut cursor)?;
+        let (_, payload) = next(reg, router, &mut cursor)?;
+        assert_eq!(
+            field(&payload, u::NL80211_ATTR_REG_ALPHA2)?,
+            Some(b"US\0".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn country_commit_reaches_current_original_radios_across_namespaces() -> Test {
+        use wireless_cfg80211::{
+            dispatch::replies::{Destination, Frequency, FrequencyFlags},
+            nl80211::Multicast,
+            regulatory::Environment,
+            runtime::regulatory::CountryDomain,
+        };
+        let (mut inv, mut router) = init_with_work(3)?;
+        let mut reg = inv.registry();
+        let other_ns = nz(9)?;
+        let retired = add(&mut reg, &mut router, NS, nz(2)?)?;
+        let private = add(&mut reg, &mut router, other_ns, nz(3)?)?;
+        let private_scope = RegScope::Private(RegDevice {
+            wiphy: private,
+            self_managed: true,
+        });
+        check(router.with_live(&mut reg, private, |f, _| {
+            f.set_domain(*b"US", private_scope);
+        }))?;
+        let bytes = country(*b"PL", false)?;
+        let t = transport(NS, NS, 0);
+        let pending = work(check(dispatch(&mut reg, &mut router, t, &bytes))?)?;
+        assert_eq!(pending.ticket.wiphy(), None);
+        // Lookup can take place while the original inventory changes.
+        assert_eq!(router.global().snapshot().domain.alpha2(), *b"00");
+        check(router.close::<Profile, Vec<u8>>(&mut reg, retired))?;
+        assert!(!check(router.commands_pending(retired))?);
+        let (_, old) = check(router.retire::<Profile, Vec<u8>>(&mut reg, retired))?;
+        let reserved = check(router.reserve(
+            &mut reg,
+            other_ns,
+            Profile::new(nz(4)?, None),
+            Device::new(nz(4)?),
+        ))?;
+        let new_live = add(&mut reg, &mut router, NS, nz(5)?)?;
+        let closing = add(&mut reg, &mut router, NS, nz(6)?)?;
+        check(router.close::<Profile, Vec<u8>>(&mut reg, closing))?;
+        for id in [private, reserved, new_live, closing] {
+            check(router.inspect_retained(id, |f, _| {
+                f.set_channel(Frequency {
+                    khz: 2_412_000,
+                    power: 1000,
+                    flags: FrequencyFlags::EMPTY,
+                    psd_dbm_mhz: None,
+                    dfs_state: None,
+                    cac_ms: None,
+                });
+            }))?;
+        }
+        let dump = request(u::NL80211_CMD_GET_REG, |_| Ok(()))?;
+        let mut cursor = check(begin(&reg, &router, NS, &dump))?;
+        let mut output = [0; 4096];
+        let ticket = pending.ticket;
+        let mut completion = Some(pending.owner.run());
+        let response = check(router.complete::<Profile, Vec<u8>>(
+            &mut reg,
+            ticket,
+            &mut completion,
+            Encoding::new(&mut output, 0, false),
+        ))?;
+        let Response::Notify(event) = response else {
+            return Err("no global event".into());
+        };
+        assert_eq!(
+            event.destination,
+            Destination::AllNamespaces(Multicast::Regulatory)
+        );
+        assert_eq!(output[0], u::NL80211_CMD_REG_CHANGE);
+        assert_eq!(
+            wireless_cfg80211::nl80211::decoder::AttributeIter::new(&output[4..event.length], 20)
+                .find(|a| a.kind() == u::NL80211_ATTR_REG_ALPHA2)
+                .map(wireless_cfg80211::nl80211::decoder::Attribute::bytes),
+            Some(b"PL\0".as_slice())
+        );
+        assert!(completion.is_none());
+        assert_eq!(
+            next(&reg, &router, &mut cursor)?.0,
+            DumpProgress::Interrupted
+        );
+        assert_eq!(router.global().snapshot().domain.alpha2(), *b"PL");
+        assert_eq!(old.policy().0, 0);
+        for id in [private, reserved, new_live, closing] {
+            assert_eq!(
+                check(router.inspect_retained(id, |f, _| f.policy()))?,
+                (2, *b"PL", Environment::Unknown, true)
+            );
+        }
+        check_inherited_and_private(&mut reg, &mut router, new_live, &dump)?;
+        // Private preparation can read the original global owner and exact
+        // device together, with no second inventory or stale snapshot.
+        let prepared = check(
+            router.preparing_with_global(reserved, |g, f| (g.snapshot().revision, f.policy().0)),
+        )?;
+        assert_eq!(prepared, (2, 2));
+        check(router.publish(&mut reg, reserved))?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_newer_successful_country_supersedes_an_original_request() -> Test {
+        use wireless_cfg80211::runtime::regulatory::CountryDomain;
+        let (mut inv, mut router) = init_with_work(3)?;
+        let mut reg = inv.registry();
+        let id = add(&mut reg, &mut router, NS, nz(2)?)?;
+        let t = transport(NS, NS, 0);
+        let pl = work(check(dispatch(
+            &mut reg,
+            &mut router,
+            t,
+            &country(*b"PL", false)?,
+        ))?)?;
+        let missing = work(check(dispatch(
+            &mut reg,
+            &mut router,
+            t,
+            &country(*b"ZZ", false)?,
+        ))?)?;
+        assert_eq!(
+            complete(&mut reg, &mut router, missing),
+            Err(Error::NO_ENTRY)
+        );
+        assert_eq!(router.global().snapshot().revision, 1);
+        assert_eq!(check(router.inspect_retained(id, |f, _| f.policy().0))?, 0);
+        assert!(matches!(
+            check(complete(&mut reg, &mut router, pl))?,
+            Response::Notify(_)
+        ));
+        assert_eq!(router.global().snapshot().domain.alpha2(), *b"PL");
+
+        let old = work(check(dispatch(
+            &mut reg,
+            &mut router,
+            t,
+            &country(*b"US", false)?,
+        ))?)?;
+        let newer = work(check(dispatch(
+            &mut reg,
+            &mut router,
+            t,
+            &country(*b"JP", false)?,
+        ))?)?;
+        assert!(matches!(
+            check(complete(&mut reg, &mut router, newer))?,
+            Response::Notify(_)
+        ));
+        assert_eq!(complete(&mut reg, &mut router, old), Err(Error::STALE));
+        assert_eq!(router.global().snapshot().domain.alpha2(), *b"JP");
+        assert_eq!(router.global().snapshot().revision, 3);
+        assert_eq!(
+            check(router.inspect_retained(id, |f, _| f.policy().1))?,
+            *b"JP"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_country_does_not_invalidate_policy_or_resurrect_pending_change() -> Test {
+        let (mut inv, mut router) = init_with_work(3)?;
+        let mut reg = inv.registry();
+        let id = add(&mut reg, &mut router, NS, nz(2)?)?;
+        let t = transport(NS, NS, 0);
+        let first = work(check(dispatch(
+            &mut reg,
+            &mut router,
+            t,
+            &country(*b"PL", false)?,
+        ))?)?;
+        assert!(matches!(
+            check(complete(&mut reg, &mut router, first))?,
+            Response::Notify(_)
+        ));
+        let prior = check(router.inspect_retained(id, |f, _| f.policy()))?;
+        let revision = router.global().snapshot().revision;
+        let pending = work(check(dispatch(
+            &mut reg,
+            &mut router,
+            t,
+            &country(*b"JP", false)?,
+        ))?)?;
+        let repeated = work(check(dispatch(
+            &mut reg,
+            &mut router,
+            t,
+            &country(*b"PL", false)?,
+        ))?)?;
+        assert_eq!(
+            check(complete(&mut reg, &mut router, repeated))?,
+            Response::Ack
+        );
+        assert_eq!(complete(&mut reg, &mut router, pending), Err(Error::STALE));
+        assert_eq!(router.global().snapshot().revision, revision);
+        assert_eq!(
+            check(router.inspect_retained(id, |f, _| f.policy()))?,
+            prior
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn indoor_owner_is_exact_and_country_lookup_uses_current_environment() -> Test {
+        use wireless_cfg80211::regulatory::Environment;
+        let (mut inv, mut router) = init_with_work(3)?;
+        let mut reg = inv.registry();
+        let id = add(&mut reg, &mut router, NS, nz(2)?)?;
+        let first = transport(NS, nz(3)?, 0);
+        let second = transport(NS, nz(4)?, 0);
+        let other_ns = transport(nz(9)?, nz(3)?, 0);
+        let set = indoor(true, true)?;
+        for t in [first, second] {
+            assert!(matches!(
+                check(dispatch(&mut reg, &mut router, t, &set))?.result,
+                DispatchResult::Respond(Response::Ack)
+            ));
+        }
+        assert_eq!(router.global().snapshot().environment, Environment::Indoor);
+        assert_eq!(router.global().snapshot().revision, 2);
+        for t in [second, other_ns] {
+            router.socket_closed::<Profile, Vec<u8>>(&mut reg, t.context.socket);
+            assert_eq!(router.global().snapshot().environment, Environment::Indoor);
+        }
+        let pending = work(check(dispatch(
+            &mut reg,
+            &mut router,
+            first,
+            &country(*b"PL", false)?,
+        ))?)?;
+        router.socket_closed::<Profile, Vec<u8>>(&mut reg, first.context.socket);
+        assert_eq!(router.global().snapshot().environment, Environment::Unknown);
+        assert_eq!(
+            check(router.inspect_retained(id, |f, _| f.policy().2))?,
+            Environment::Unknown
+        );
+        assert!(matches!(
+            check(complete(&mut reg, &mut router, pending))?,
+            Response::Notify(_)
+        ));
+        assert_eq!(
+            check(router.inspect_retained(id, |f, _| f.policy()))?,
+            (4, *b"PL", Environment::Unknown, true)
+        );
+
+        // Unowned indoor assertion does not depend on the presence of the
+        // REG_INDOOR flag, and is not released with a socket.
+        assert!(matches!(
+            check(dispatch(
+                &mut reg,
+                &mut router,
+                second,
+                &indoor(false, false)?
+            ))?
+            .result,
+            DispatchResult::Respond(Response::Ack)
+        ));
+        router.socket_closed::<Profile, Vec<u8>>(&mut reg, second.context.socket);
+        assert_eq!(router.global().snapshot().environment, Environment::Indoor);
+        assert!(matches!(
+            check(dispatch(
+                &mut reg,
+                &mut router,
+                second,
+                &indoor(false, true)?
+            ))?
+            .result,
+            DispatchResult::Respond(Response::Ack)
+        ));
+        assert_eq!(router.global().snapshot().environment, Environment::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn regulatory_hints_require_privilege_valid_type_and_live_cellular_support() -> Test {
+        let (mut inv, mut router) = init_with_work(2)?;
+        let mut reg = inv.registry();
+        let id = add(&mut reg, &mut router, NS, nz(2)?)?;
+        let t = transport(NS, NS, 0);
+        let mut unprivileged = t;
+        unprivileged.context.global_admin = false;
+        assert!(dispatch(&mut reg, &mut router, unprivileged, &indoor(true, true)?).is_err());
+        let invalid = request(u::NL80211_CMD_REQ_SET_REG, |a| {
+            a.u32(u::NL80211_ATTR_USER_REG_HINT_TYPE, 3)
+        })?;
+        assert_eq!(
+            dispatch(&mut reg, &mut router, t, &invalid).err(),
+            Some(Error::INVALID)
+        );
+        let absent = request(u::NL80211_CMD_REQ_SET_REG, |_| Ok(()))?;
+        assert_eq!(
+            dispatch(&mut reg, &mut router, t, &absent).err(),
+            Some(Error::INVALID)
+        );
+        let cell = country(*b"PL", true)?;
+        assert_eq!(
+            dispatch(&mut reg, &mut router, t, &cell).err(),
+            Some(Error::UNSUPPORTED)
+        );
+        check(router.inspect_retained(id, |f, _| f.enable_cellular()))?;
+        let pending = work(check(dispatch(&mut reg, &mut router, t, &cell))?)?;
+        check(router.close::<Profile, Vec<u8>>(&mut reg, id))?;
+        assert_eq!(
+            complete(&mut reg, &mut router, pending),
+            Err(Error::UNSUPPORTED)
+        );
+        assert_eq!(router.global().snapshot().revision, 1);
+        let _ = check(router.retire::<Profile, Vec<u8>>(&mut reg, id))?;
+        let replacement = add(&mut reg, &mut router, NS, nz(3)?)?;
+        check(router.inspect_retained(replacement, |f, _| f.enable_cellular()))?;
+        let pending = work(check(dispatch(&mut reg, &mut router, t, &cell))?)?;
+        assert!(matches!(
+            check(complete(&mut reg, &mut router, pending))?,
+            Response::Notify(_)
+        ));
+        assert!(router.global().snapshot().cell_hint);
+        let payload = check(single_domain(&mut reg, &mut router, None))?;
+        assert_eq!(
+            field(&payload, u::NL80211_ATTR_USER_REG_HINT_TYPE)?,
+            Some(1u32.to_ne_bytes().as_slice())
+        );
+        Ok(())
+    }
+
     #[test]
     fn single_regulatory_reply_resolves_inheritance_and_missing_private_domain() -> Test {
         let (mut inv, mut router) = init()?;
@@ -731,8 +1137,18 @@ mod diagnostic_dumps {
         let (mut inv, mut router) = init()?;
         let mut reg = inv.registry();
         let ns2 = nz(9)?;
-        let a = check(router.reserve(&mut reg, NS, Profile(nz(2)?, None), Device::new(nz(2)?)))?;
-        let b = check(router.reserve(&mut reg, ns2, Profile(nz(3)?, None), Device::new(nz(3)?)))?;
+        let a = check(router.reserve(
+            &mut reg,
+            NS,
+            Profile::new(nz(2)?, None),
+            Device::new(nz(2)?),
+        ))?;
+        let b = check(router.reserve(
+            &mut reg,
+            ns2,
+            Profile::new(nz(3)?, None),
+            Device::new(nz(3)?),
+        ))?;
         for (id, alpha2) in [(b, *b"US"), (a, *b"PL")] {
             check(router.preparing(id))?.set_domain(
                 alpha2,
@@ -1021,5 +1437,72 @@ fn dynamic_wiphy_report_borrows_local_capabilities_and_owned_channel_rows() -> T
         ))?,
         DumpProgress::Complete
     );
+    Ok(())
+}
+
+#[test]
+fn live_discovery_cannot_widen_original_phy_channel_inventory() {
+    use wireless_cfg80211::dispatch::replies::{Frequency, FrequencyFlags as Flags};
+    let closed = Frequency {
+        khz: 5_180_000,
+        power: 0,
+        flags: Flags::DISABLED.union(Flags::NO_160).union(Flags::NO_EHT),
+        psd_dbm_mhz: None,
+        dfs_state: None,
+        cac_ms: None,
+    };
+    let allowed = Frequency {
+        power: 2000,
+        flags: Flags::NO_160.union(Flags::NO_EHT).union(Flags::NO_IR),
+        ..closed
+    };
+    assert!(allowed.preserves_physical(&closed));
+    assert!(closed.preserves_physical(&closed));
+    assert!(
+        !Frequency {
+            khz: 5_200_000,
+            ..allowed
+        }
+        .preserves_physical(&closed)
+    );
+    assert!(
+        !Frequency {
+            flags: Flags::NO_EHT,
+            ..allowed
+        }
+        .preserves_physical(&closed)
+    );
+    assert!(
+        !Frequency {
+            flags: Flags::NO_160,
+            ..allowed
+        }
+        .preserves_physical(&closed)
+    );
+}
+
+#[test]
+fn discovery_only_frontend_rejects_interface_creation_through_router() -> Test {
+    let (mut inv, mut router) = init()?;
+    let mut reg = inv.registry();
+    let radio = nz(5)?;
+    let id = check(router.reserve(
+        &mut reg,
+        NS,
+        Profile::discovery(radio),
+        Device::discovery(radio),
+    ))?;
+    check(router.publish(&mut reg, id))?;
+    let get = request(u::NL80211_CMD_GET_WIPHY, |attrs| {
+        attrs.u32(u::NL80211_ATTR_WIPHY, id.index())
+    })?;
+    let transport = transport(NS, NS, 0);
+    assert!(dispatch(&mut reg, &mut router, transport, &get).is_ok());
+    assert!(matches!(
+        dispatch(&mut reg, &mut router, transport, &create(id, false)?),
+        Err(Error::UNSUPPORTED)
+    ));
+    check(router.close::<Profile, Vec<u8>>(&mut reg, id))?;
+    assert!(!check(router.commands_pending(id))?);
     Ok(())
 }

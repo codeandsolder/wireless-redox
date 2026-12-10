@@ -1,0 +1,6 @@
+wave7-group: reo-flush-before member=c000000.wifi eligible=1 number=1 cmd-head=0 status-head=0 status-tail=0 block=00000000 ns=11673556664524
+wave7-group: reo-flush-command member=c000000.wifi words=00009236:00000000:00010001:00000000:00004000:00000000:00000000:00000000:00000000:00000000:00000000:00000000 ns=11673565743857
+wave7-group: reo-flush-result member=c000000.wifi ret=0 stable=1 matches=1 len=104 header=08000001 info=00000000 timestamp=00bc9361 count=1 polls=0 block=00000000 ns=11673579424982
+wave7-group: reo-flush-before member=soc@0:wifi eligible=1 number=1 cmd-head=0 status-head=0 status-tail=0 block=00000000 ns=11673712227566
+wave7-group: reo-flush-command member=soc@0:wifi words=00009236:00000000:00010001:00000000:00004000:00000000:00000000:00000000:00000000:00000000:00000000:00000000 ns=11673723164899
+wave7-group: reo-flush-result member=soc@0:wifi ret=0 stable=1 matches=1 len=104 header=08000001 info=00000000 timestamp=00b3d266 count=1 polls=0 block=00000000 ns=11673736537566

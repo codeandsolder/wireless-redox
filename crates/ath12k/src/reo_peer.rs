@@ -374,7 +374,7 @@ impl<T, S: AsRef<[QueueSlot]> + AsMut<[QueueSlot]>> Arena<T, S> {
             .as_mut()
             .iter_mut()
             .flatten()
-            .find(|queue| matches!(queue.state(), State::Live | State::ReplayFaulted))
+            .find(|queue| queue.can_detach())
         else {
             return Ok(false);
         };
@@ -432,13 +432,10 @@ impl<T, S: AsRef<[QueueSlot]> + AsMut<[QueueSlot]>> Arena<T, S> {
             .as_ref()
             .iter()
             .flatten()
-            .find_map(|queue| match queue.state() {
-                State::InFlight { ticket, since_ms }
-                    if now_ms.saturating_sub(since_ms) >= timeout_ms && published(&ticket) =>
-                {
-                    Some(ticket)
-                }
-                _ => None,
+            .filter_map(Queue::pending)
+            .find_map(|(ticket, since_ms)| {
+                (now_ms.saturating_sub(since_ms) >= timeout_ms && published(&ticket))
+                    .then_some(ticket)
             })
     }
 
@@ -469,6 +466,29 @@ impl<T, S: AsRef<[QueueSlot]> + AsMut<[QueueSlot]>> Arena<T, S> {
             *slot = None;
         }
         Ok(())
+    }
+
+    /// Reconcile an exact drained command without removing its queue
+    /// allocation, including a detached queue waiting for retirement.
+    /// # Errors
+    /// Foreign arena, ticket or recovery stage.
+    pub fn abort_for_recovery(
+        &mut self,
+        permit: &crate::htt::umac_recovery::StagePermit,
+        receipt: &reo::RecoveryAbort<reo::Ticket>,
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        let allocation = receipt.aborted().owner.allocation();
+        let queue = self
+            .slots
+            .as_mut()
+            .iter_mut()
+            .flatten()
+            .find(|queue| queue.allocation().id() == allocation)
+            .ok_or(Error::Completion(reo::Error::WrongTicket))?;
+        queue
+            .abort_for_recovery(permit, receipt, now_ms)
+            .map_err(Error::Completion)
     }
 
     /// Whether all queue owners are retired without requiring a reset.

@@ -8,9 +8,10 @@ use core::num::NonZeroU16;
 
 use crate::{
     dp_hw,
+    htt::umac_recovery::StagePermit,
     rx_link::{self, Bank, Pool, State, StateStorage},
     srng::Geometry,
-    srng_hw::{self, Direction, DmaRegion, Interrupt, Parameters, Registers, Space},
+    srng_hw::{self, Direction, DmaRegion, Interrupt, Parameters, Registers, Space, restore},
     transport::BootIdentity,
     wmi_init,
 };
@@ -22,6 +23,10 @@ pub const DEFAULT_ENTRIES: u32 =
         .next_power_of_two();
 /// Maximum hardware link-bank count encoded by descriptor cookies.
 pub const MAX_BANKS: usize = rx_link::BANKS as usize;
+
+pub(crate) const fn registers() -> Result<Registers, srng_hw::Error> {
+    Registers::new(Space::Device, 0x00a3_4d3c, 0x00a3_70b8)
+}
 
 /// Invalid idle-list geometry or initialization state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -139,7 +144,7 @@ impl Plan {
             return Err(Error::Capacity);
         }
         let ring = srng_hw::Plan::new(Parameters {
-            registers: Registers::new(Space::Device, 0x00a3_4d3c, 0x00a3_70b8)?,
+            registers: registers()?,
             direction: Direction::Source,
             ring_id: srng_hw::WBM_IDLE_RING_ID,
             geometry,
@@ -275,6 +280,8 @@ impl<S: StateStorage> Prepared<S> {
         }
         self.attempted = true;
         let plan = &self.plan;
+        let reset = restore::Ring::new(plan.init.boot(), plan.ring)
+            .map_err(|error| InitError::Invalid(error.into()))?;
         for region in plan.regions.into_iter().flatten() {
             io.zero_dma(region).map_err(InitError::Io)?;
         }
@@ -301,7 +308,7 @@ impl<S: StateStorage> Prepared<S> {
         Ok(Initialized {
             init: plan.init,
             manager: plan.manager,
-            parameters,
+            reset,
             pools: core::mem::take(&mut self.pools),
             retired: false,
         })
@@ -313,7 +320,7 @@ impl<S: StateStorage> Prepared<S> {
 pub struct Initialized<S> {
     init: wmi_init::Plan,
     manager: u8,
-    parameters: Parameters,
+    reset: restore::Ring,
     pools: [Option<Pool<S>>; MAX_BANKS],
     retired: bool,
 }
@@ -333,7 +340,7 @@ impl<S: StateStorage> Initialized<S> {
             && hardware
                 .read_pointers()
                 .slice(u32::from(srng_hw::WBM_IDLE_RING_ID) * 4, 4)
-                == Ok(self.parameters.remote)
+                == Ok(self.parameters().remote)
     }
 
     /// WBM return-buffer-manager encoding for the physical device.
@@ -355,7 +362,56 @@ impl<S: StateStorage> Initialized<S> {
     /// Published hardware ring parameters.
     #[must_use = "retain the programmed idle list allocation"]
     pub const fn parameters(&self) -> &Parameters {
-        &self.parameters
+        self.reset.parameters()
+    }
+
+    /// Disable the original WBM idle ring during the paired post-reset
+    /// start stage. The caller has joined both host datapath services.
+    ///
+    /// # Errors
+    /// A retired or foreign owner, failed register access or expired
+    /// stage cannot establish recovery.
+    pub fn disable_for_recovery<I: Io + restore::RecoveryIo>(
+        &mut self,
+        permit: &StagePermit,
+        io: &mut I,
+    ) -> Result<u64, restore::Error<I::Error>> {
+        if self.retired {
+            return Err(restore::Error::Ownership);
+        }
+        self.reset.disable(permit, io)
+    }
+
+    /// Reconstruct the original idle list after all original UMAC rings
+    /// are disabled and idle. Device-owned bank slots are zeroed and
+    /// republished exactly once. Host claims remain excluded from the
+    /// list, keep their original bytes and claim serial, and can later
+    /// be resolved by their actual owner. No coherent allocation moves.
+    ///
+    /// The caller must reconcile outstanding packet and link owners
+    /// before entering this operation; it must not discard a live claim.
+    /// # Errors
+    /// Failed or uncertain restoration retains the original allocations.
+    #[inline(never)]
+    pub fn restore_for_recovery<I: Io + restore::RecoveryIo>(
+        &mut self,
+        permit: &StagePermit,
+        group_ready_ns: u64,
+        io: &mut I,
+    ) -> Result<restore::Progress, restore::Error<I::Error>> {
+        if self.retired {
+            return Err(restore::Error::Ownership);
+        }
+        let pools = &self.pools;
+        let manager = self.manager;
+        let parameters = *self.reset.parameters();
+        self.reset.restore(
+            permit,
+            group_ready_ns,
+            io,
+            |io| zero_available(pools, manager, permit, io),
+            |io| publish_available(pools, manager, parameters, permit, io),
+        )
     }
 
     /// Invalidate the published inventory after the full producer fence.
@@ -381,4 +437,107 @@ impl<S: StateStorage> Initialized<S> {
         }
         self.pools.get_mut(usize::from(bank))?.as_mut()
     }
+}
+
+// The initial idle-list publication has no host claims. In-place recovery
+// does: validate the entire original state inventory before the first
+// destructive access, then zero only contiguous device-owned runs.
+fn zero_available<S: StateStorage, I: Io + restore::RecoveryIo>(
+    pools: &[Option<Pool<S>>; MAX_BANKS],
+    manager: u8,
+    permit: &StagePermit,
+    io: &mut I,
+) -> Result<(), restore::Error<I::Error>> {
+    for pool in pools.iter().flatten() {
+        if pool.states().contains(&State::Vacant) {
+            return Err(restore::Error::Ownership);
+        }
+    }
+    let bytes = u32::try_from(rx_link::BYTES).map_err(|_| restore::Error::Ownership)?;
+    for pool in pools.iter().flatten() {
+        // Bound each coherent zeroing operation so the clock can be
+        // sampled during a large bank rebuild, without one call per slot.
+        for (chunk, states) in pool.states().chunks(256).enumerate() {
+            let mut start = 0;
+            while start < states.len() {
+                if states[start] != State::Device {
+                    start += 1;
+                    continue;
+                }
+                let end = start
+                    + states[start..]
+                        .iter()
+                        .take_while(|&&s| s == State::Device)
+                        .count();
+                check_deadline(permit, io)?;
+                let index =
+                    u16::try_from(chunk * 256 + start).map_err(|_| restore::Error::Ownership)?;
+                let address = pool
+                    .bank()
+                    .address(index, manager)
+                    .map_err(|_| restore::Error::Ownership)?
+                    .address;
+                let extent =
+                    u32::try_from(end - start).map_err(|_| restore::Error::Ownership)? * bytes;
+                let region =
+                    DmaRegion::new(address, extent).map_err(|_| restore::Error::Ownership)?;
+                io.zero_dma(region).map_err(restore::Error::Access)?;
+                start = end;
+            }
+        }
+    }
+    check_deadline(permit, io)
+}
+
+fn check_deadline<I: restore::RecoveryIo>(
+    permit: &StagePermit,
+    io: &mut I,
+) -> Result<(), restore::Error<I::Error>> {
+    if io.now_ns().map_err(restore::Error::Access)? >= permit.deadline_ns() {
+        return Err(restore::Error::Deadline);
+    }
+    Ok(())
+}
+
+fn publish_available<S: StateStorage, I: Io + restore::RecoveryIo>(
+    pools: &[Option<Pool<S>>; MAX_BANKS],
+    manager: u8,
+    parameters: Parameters,
+    permit: &StagePermit,
+    io: &mut I,
+) -> Result<(), restore::Error<I::Error>> {
+    let mut offset = 0u32;
+    for pool in pools.iter().flatten() {
+        for (index, state) in pool.states().iter().enumerate() {
+            if *state != State::Device {
+                continue;
+            }
+            if offset.is_multiple_of(256 * 8) {
+                check_deadline(permit, io)?;
+            }
+            let index = u16::try_from(index).map_err(|_| restore::Error::Ownership)?;
+            let address = pool
+                .bank()
+                .address(index, manager)
+                .map_err(|_| restore::Error::Ownership)?;
+            let bytes = address.encode().map_err(|_| restore::Error::Ownership)?;
+            let region = parameters
+                .ring
+                .slice(offset, 8)
+                .map_err(|_| restore::Error::Ownership)?;
+            io.write_entry(region, bytes)
+                .map_err(restore::Error::Access)?;
+            offset += 8;
+        }
+    }
+    check_deadline(permit, io)?;
+    io.publish_dma().map_err(restore::Error::Access)?;
+    check_deadline(permit, io)?;
+    let head = parameters.registers.doorbell(Direction::Source);
+    io.write32(head, offset / 4)
+        .map_err(restore::Error::Access)?;
+    if io.read32(head).map_err(restore::Error::Access)? != offset / 4 {
+        return Err(restore::Error::Readback);
+    }
+    Ok(())
 }

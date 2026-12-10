@@ -31,7 +31,16 @@ use core::{
     num::{NonZeroU16, NonZeroU64},
     ops::DerefMut,
 };
-use storage::{Flight, FlightPhase, Identity, PacketState, RoundVisit};
+use storage::{Flight, FlightPhase, Identity, PacketState, PeerIdentity, RoundVisit};
+
+/// Original logical association owning the scheduler peer. Retain the
+/// actual role and incarnation, not a driver-supplied numeric alias.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PeerAssociation {
+    Station(crate::mlme::ConnectionId),
+    Ap(crate::ap::lifecycle::Association),
+    Group(crate::ap::lifecycle::LinkIdentity),
+}
 
 /// One BA owner resides in its peer/TID, independent of link queues.
 #[derive(Debug)]
@@ -289,24 +298,51 @@ where
     pub(crate) fn add_peer(
         &mut self,
         lifetime: NonZeroU64,
+        association: PeerAssociation,
         sequences: [SequenceSource; 16],
     ) -> Result<OwnerId, Error> {
-        if self
-            .owners
-            .iter()
-            .any(|slot| slot.peer_lifetime == Some(lifetime))
-        {
+        if self.owners.iter().any(|slot| {
+            slot.peer
+                .is_some_and(|peer| peer.lifetime == lifetime || peer.association == association)
+        }) {
             return Err(Error::Duplicate);
         }
-        let id = self.register_owner(OwnerKind::Peer, Some(lifetime))?;
+        let id = self.register_owner(
+            OwnerKind::Peer,
+            Some(PeerIdentity {
+                lifetime,
+                association,
+            }),
+        )?;
         self.owners[id.0.index].sequences = sequences.map(sequence::State::from);
         Ok(id)
+    }
+
+    pub(crate) fn add_group(
+        &mut self,
+        lifetime: NonZeroU64,
+        link: crate::ap::lifecycle::LinkIdentity,
+    ) -> Result<OwnerId, Error> {
+        let association = PeerAssociation::Group(link);
+        if self.owners.iter().any(|slot| {
+            slot.peer
+                .is_some_and(|peer| peer.lifetime == lifetime || peer.association == association)
+        }) {
+            return Err(Error::Duplicate);
+        }
+        self.register_owner(
+            OwnerKind::Interface,
+            Some(PeerIdentity {
+                lifetime,
+                association,
+            }),
+        )
     }
 
     fn register_owner(
         &mut self,
         kind: OwnerKind,
-        peer_lifetime: Option<NonZeroU64>,
+        peer: Option<PeerIdentity>,
     ) -> Result<OwnerId, Error> {
         let index = self
             .owners
@@ -317,7 +353,7 @@ where
         self.owners[index] = OwnerSlot {
             id: Some(id),
             kind,
-            peer_lifetime,
+            peer,
             closing: false,
             weight: self.policy.weight.get(),
             airtime: [Airtime::new(self.policy.weight); 4],
@@ -412,7 +448,7 @@ where
         let domain = Self::domain_for(key)?;
         let owner = self.owner_index(domain.owner)?;
         let slot = &self.owners[owner];
-        let peer = slot.peer_lifetime.ok_or(Error::Invalid)?;
+        let peer = slot.peer.ok_or(Error::Invalid)?.lifetime;
         if slot.closing || self.queues[index].closing {
             return Err(Error::Stopped);
         }

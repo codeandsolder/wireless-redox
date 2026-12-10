@@ -173,11 +173,7 @@ unsafe impl Host for WitnessHost {
         Ok((Diagnostic, [Diagnostic, Diagnostic]))
     }
     fn family(&self) -> Result<Family<Self>> {
-        Ok(Family {
-            core: self.family.core.clone(),
-            publisher: self.family.publisher,
-            notifier: self.family.notifier.clone(),
-        })
+        Ok(self.family.clone())
     }
     fn initial(&mut self, _: &mut super::mt7925_driver::Live<'_, PciFrontend>) -> Result<Initial> {
         self.initial.take().ok_or(ENODEV)
@@ -253,6 +249,7 @@ static BIND_TERMINAL: fn(
     WiphyId,
     super::genl::Publisher,
     fn(&mut CompositeFrontend) -> dispatch::Result<&mut Shared>,
+    fn(&SharedCore, WiphyId, Epoch),
 ) -> wireless_cfg80211::dispatch::Result<()> = CoreSink::bind;
 #[used]
 static DETACH_TERMINAL: fn(&CoreSink) -> wireless_cfg80211::dispatch::Result<()> = CoreSink::detach;
@@ -263,7 +260,7 @@ static ALLOCATE_TERMINAL: fn(Sink) -> Result<Status> = terminal::Deferred::alloc
 
 use super::{
     genl::Net,
-    production_station::{Joined, LinkConfig, StationOwner},
+    production_station::{DrainPass, LinkConfig, StationOwner},
     streaming::CpuPacket,
     wireless_core::Rf,
 };
@@ -367,11 +364,20 @@ static REFRESH_LINK: fn(&mut Shared, InterfaceId, LinkConfig) -> DResult<()> = S
 static QUALIFY_LINK: fn(&mut Shared, &Inv<'_>, InterfaceId, u8, rf::Ticket, u64) -> DResult<()> =
     Shared::qualify_link;
 #[used]
-static ACTIVATE: fn(&mut Shared, &Inv<'_>, InterfaceId, Activation<InterfaceRoute>) -> DResult<()> =
-    Shared::activate;
+static ACTIVATE: fn(
+    &mut Shared,
+    &Inv<'_>,
+    InterfaceId,
+    mlme::ConnectionId,
+    Activation<InterfaceRoute>,
+) -> DResult<()> = Shared::activate;
 #[used]
-static DEACTIVATE: fn(&mut Shared, InterfaceId, Activation<InterfaceRoute>) -> DResult<()> =
-    Shared::deactivate;
+static DEACTIVATE: fn(
+    &mut Shared,
+    InterfaceId,
+    mlme::ConnectionId,
+    Activation<InterfaceRoute>,
+) -> DResult<()> = Shared::deactivate;
 #[used]
 static QUALIFY_CONTROL: for<'a> fn(
     &Shared,
@@ -416,9 +422,10 @@ static RECEIVE: fn(
 #[used]
 static CLOSE_STATION: fn(&mut Shared, InterfaceId) -> DResult<()> = Shared::close;
 #[used]
-static DRAIN: fn(&mut Shared, InterfaceId) -> DResult<Option<Joined>> = Shared::drain;
+static DRAIN: fn(&mut Shared) -> DResult<DrainPass> = Shared::drain_next;
 #[used]
-static RETIRE_PEER: fn(&mut Shared, InterfaceId) -> DResult<()> = Shared::retire_peer;
+static RETIRE_PEER: fn(&mut Shared, InterfaceId, mlme::ConnectionId) -> DResult<()> =
+    Shared::retire_peer;
 #[used]
 static REMOVE: fn(&mut Shared, InterfaceId) -> DResult<KBox<StationOwner>> = Shared::remove;
 #[used]
@@ -1030,3 +1037,23 @@ static RUN_DEADLINE: fn(Arc<Deadline>) = <Deadline as kernel::workqueue::WorkIte
 #[used]
 static NEXT_MANAGEMENT_EFFECT: fn(&MtDevice) -> Option<InterfaceId> =
     MtDevice::next_management_effect;
+
+type DataTransport = physical::runtime_data::DataTransport<
+    PciFrontend,
+    CompositeProfile,
+    CompositeFrontend,
+    (),
+    Sink,
+>;
+#[used]
+static DATA_TRANSPORT: fn(&MtDevice, InterfaceId, mlme::ConnectionId) -> DResult<DataTransport> =
+    MtDevice::data_transport;
+#[used]
+static DATA_ACTIVATE: fn(&DataTransport) -> DResult<Activation<InterfaceRoute>> =
+    DataTransport::activate;
+#[used]
+static DATA_CLOSE: fn(&DataTransport, Activation<InterfaceRoute>) -> DResult<()> =
+    DataTransport::close;
+
+#[used]
+static DATA_RETIRE: fn(&DataTransport) -> DResult<()> = DataTransport::retire;

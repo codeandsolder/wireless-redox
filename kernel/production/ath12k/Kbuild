@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The production module uses target kernel metadata for every native crate.
+# No Cargo/userspace archives and no legacy cfg80211/mac80211 C helpers.
+redox-root := $(abspath $(src)/../../..)
+redox-helpers := $(redox-root)/kernel/probe
+ifeq ($(WIRELESS_REDOX_COLD_BOOT),1)
+redox-module := wireless_ath12k_coldboot_native
+CFLAGS_platform_resource_helper.o += -DWIRELESS_REDOX_COLD_BOOT
+CFLAGS_remoteproc_helper.o += -DWIRELESS_REDOX_COLD_BOOT
+else
+redox-module := wireless_ath12k_native
+endif
+obj-m := $(redox-module).o
+$(redox-module)-y := module.o genl_helper.o native_wiphy_helper.o \
+	dma_helper.o irq_helper.o remoteproc_helper.o qrtr_helper.o platform_irq_helper.o platform_resource_helper.o firmware_helper.o \
+	native_netdev_helper.o probe_helper.o crypto_helper.o regdb_helper.o dfs_store_helper.o wave7_dma_fence_helper.o wireless_ieee80211.o \
+	wireless_mac80211.o wireless_cfg80211.o wireless_ath12k.o
+
+CFLAGS_regdb_helper.o += -I$(srctree)/net/wireless/certs
+
+rustflags-remove-y += --edition=2021
+rustflags-y += --edition=2024
+redox-ieee := --extern wireless_ieee80211=$(obj)/libwireless_ieee80211.rmeta
+redox-mac := --extern wireless_mac80211=$(obj)/libwireless_mac80211.rmeta
+redox-cfg := --extern wireless_cfg80211=$(obj)/libwireless_cfg80211.rmeta
+redox-ath := --extern wireless_ath12k=$(obj)/libwireless_ath12k.rmeta
+RUSTFLAGS_wireless_mac80211.o := $(redox-ieee) -Zemit-stack-sizes
+RUSTFLAGS_wireless_ieee80211.o := -Zemit-stack-sizes
+RUSTFLAGS_wireless_cfg80211.o := $(redox-ieee) $(redox-mac) -Zemit-stack-sizes
+RUSTFLAGS_wireless_ath12k.o := $(redox-ieee) $(redox-mac) $(redox-cfg) -Zemit-stack-sizes
+RUSTFLAGS_module.o := $(redox-ieee) $(redox-mac) $(redox-cfg) $(redox-ath) -Ldependency=$(obj) -Zemit-stack-sizes
+
+ifeq ($(WIRELESS_REDOX_COLD_BOOT),1)
+RUSTFLAGS_module.o += --cfg=wireless_redox_cold_boot
+endif
+
+# Instantiate the actual native frontend without supplying a fake fence.
+ifeq ($(WIRELESS_REDOX_COMPOSITION_CHECK),1)
+RUSTFLAGS_module.o += --cfg=wireless_redox_composition_check
+endif
+
+quiet_cmd_redox_lib = RUSTC [M] $@
+      cmd_redox_lib = OBJTREE=$(abspath $(objtree)) $(RUSTC_OR_CLIPPY) $(rust_flags) \
+	--crate-type rlib --crate-name $(basename $(notdir $@)) \
+	--sysroot=/dev/null -Zunstable-options -L$(objtree)/rust -Ldependency=$(obj) \
+	--out-dir $(dir $@) --emit=dep-info=$(depfile) --emit=obj=$@ \
+	--emit=metadata=$(dir $@)lib$(basename $(notdir $@)).rmeta $<
+
+$(obj)/wireless_ieee80211.o: $(redox-root)/crates/ieee80211/src/lib.rs FORCE
+	+$(call if_changed_dep,redox_lib)
+$(obj)/wireless_mac80211.o: $(redox-root)/crates/mac80211/src/lib.rs $(obj)/wireless_ieee80211.o FORCE
+	+$(call if_changed_dep,redox_lib)
+$(obj)/wireless_cfg80211.o: $(redox-root)/crates/cfg80211/src/lib.rs $(obj)/wireless_ieee80211.o $(obj)/wireless_mac80211.o FORCE
+	+$(call if_changed_dep,redox_lib)
+$(obj)/wireless_ath12k.o: $(redox-root)/crates/ath12k/src/lib.rs $(obj)/wireless_ieee80211.o $(obj)/wireless_mac80211.o $(obj)/wireless_cfg80211.o FORCE
+	+$(call if_changed_dep,redox_lib)
+$(obj)/module.o: $(obj)/wireless_ieee80211.o $(obj)/wireless_mac80211.o $(obj)/wireless_cfg80211.o $(obj)/wireless_ath12k.o
+
+# Compile the original Linux ABI boundary sources directly. Source is not
+# copied into another implementation or replaced by a probe object.
+$(obj)/%_helper.o: $(redox-helpers)/%_helper.c $(recordmcount_source) FORCE
+	$(call if_changed_rule,cc_o_c)
+	$(call cmd,force_checksrc)
+
+clean-files += libwireless_ieee80211.rmeta libwireless_mac80211.rmeta \
+	libwireless_cfg80211.rmeta libwireless_ath12k.rmeta

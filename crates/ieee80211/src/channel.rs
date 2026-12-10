@@ -90,3 +90,28 @@ impl Channel {
         (channel.frequency_khz() == Some(freq)).then_some(channel)
     }
 }
+
+/// Union of 20 MHz primary-channel spectrum intervals in kHz.
+///
+/// Input is the physical 2.4/5/6 GHz channel inventory in ascending
+/// frequency order. Touching or overlapping intervals merge; gaps remain.
+/// This describes physical geometry, not regulatory permission or support
+/// for any particular wider channel.
+pub fn spectral_ranges_20mhz(
+    channels: impl Iterator<Item = Channel>,
+) -> impl Iterator<Item = (u32, u32)> {
+    let mut centers = channels.filter_map(Channel::frequency_khz).peekable();
+    core::iter::from_fn(move || {
+        let first = centers.next()?;
+        let low = first - 10_000;
+        let mut high = first + 10_000;
+        while let Some(&next) = centers.peek() {
+            if next - 10_000 > high {
+                break;
+            }
+            high = high.max(next + 10_000);
+            let _ = centers.next();
+        }
+        Some((low, high))
+    })
+}

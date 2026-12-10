@@ -449,6 +449,23 @@ pub enum Cipher {
 }
 
 impl Cipher {
+    /// IEEE suite selector for this actual native algorithm.
+    #[must_use = "encode the original cipher selector"]
+    pub const fn uapi(self) -> u32 {
+        use wireless_mac80211::rx_security::{Algorithm as A, BipAlgorithm as B};
+        match self {
+            Self::Data(A::Tkip) => 0x000f_ac02,
+            Self::Data(A::Ccmp128) => 0x000f_ac04,
+            Self::Data(A::Gcmp128) => 0x000f_ac08,
+            Self::Data(A::Gcmp256) => 0x000f_ac09,
+            Self::Data(A::Ccmp256) => 0x000f_ac0a,
+            Self::Management(B::Cmac128) => 0x000f_ac06,
+            Self::Management(B::Gmac128) => 0x000f_ac0b,
+            Self::Management(B::Gmac256) => 0x000f_ac0c,
+            Self::Management(B::Cmac256) => 0x000f_ac0d,
+        }
+    }
+
     /// Map only implemented native suites, not every number in the UAPI.
     #[must_use = "route to the exact shared key owner"]
     pub const fn from_uapi(value: u32) -> Option<Self> {

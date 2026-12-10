@@ -18,6 +18,8 @@
 //! is one replay unit, after reorder. Fragment sequences can be checked
 //! transactionally before whole-MSDU authentication and commit.
 
+pub mod update;
+
 use crate::rx_fragments::{PacketNumber, raw::Cipher};
 use core::num::NonZeroU64;
 use wireless_ieee80211::{
@@ -652,6 +654,30 @@ impl<K> Keys<K> {
         self.software_tx && !self.receive_only
     }
 
+    /// Reserve the host-generated extended IV for a hardware-encrypted
+    /// management MPDU. The driver must qualify its firmware's mixed
+    /// host-management/device-data PN contract before using this path.
+    ///
+    /// # Errors
+    /// Stale key, receive-only or software-owned TX, non-AEAD cipher, or exhaustion.
+    pub fn hardware_management_iv(&mut self, epoch: KeyEpoch) -> Result<[u8; 8], Error> {
+        use wireless_ieee80211::security::ExtendedIv;
+        if self.software_tx || self.receive_only || epoch.algorithm() == Algorithm::Tkip {
+            return Err(Error::WrongPhase);
+        }
+        self.check_epoch(epoch)?;
+        let record = self.record_mut(epoch.identity())?;
+        let number = PacketNumber::new(record.tx_pn + 1).ok_or(Error::GenerationExhausted)?;
+        let bytes = number.get().to_le_bytes();
+        let iv = ExtendedIv::new(
+            [bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]],
+            epoch.identity().index,
+        )
+        .map_err(|_| Error::InvalidIndex)?;
+        record.tx_pn = number.get();
+        Ok(iv.to_wire())
+    }
+
     pub(crate) fn reserve_tx_numbers(
         &mut self,
         epoch: KeyEpoch,
@@ -728,6 +754,21 @@ impl<K> BipKeys<K> {
     #[must_use = "retain beacon protection through rekey and recovery"]
     pub fn beacon_protection_required(&self) -> bool {
         self.slots[2..].iter().any(Option::is_some)
+    }
+
+    /// Actual last used host transmit IPN, not the receive replay floor.
+    ///
+    /// # Errors
+    /// Stale, blocked, or receive-only key.
+    pub fn transmit_ipn(&self, identity: Identity) -> Result<PacketNumber, Error> {
+        if self.receive_only || self.blocked {
+            return Err(Error::WrongPhase);
+        }
+        let record = self.record(identity)?;
+        if record.phase != Phase::Live {
+            return Err(Error::WrongPhase);
+        }
+        PacketNumber::new(record.last[1]).ok_or(Error::InvalidSequence)
     }
 
     /// Burn a transmit IPN before authentication or publication. It cannot
@@ -1279,7 +1320,12 @@ impl<K: AsRef<[u8]>, A: Suite, const D: usize> KeyTable<K, A, D> {
             if record.phase == Phase::Live {
                 return Err(Error::RetireRequired);
             }
-            if record.phase != Phase::Retired {
+            // A definitively rejected fresh install has never reached the
+            // hardware; replacing that material needs no removal command.
+            // A rejected recovery of a previously used key is different.
+            if record.phase != Phase::Retired
+                && (record.phase != Phase::Retryable || record.possibly_installed)
+            {
                 return Err(Error::Busy);
             }
             if retired.is_some() {
