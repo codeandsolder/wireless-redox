@@ -1171,3 +1171,41 @@ Evidence: `/home/jan/build/wireless-redox/quality/coordinator-20261205/admission
 This preflight covers real built and signed non-driver modules and
 firmware, not a released image. Remaining ordinary base-system
 package builds are independent of concrete #355/#354.
+
+### Complete image package selection and util-linux cross-link (2026-12-10)
+
+Worker `wr-package-20261210-1028` recovered `8452de47` into
+`52194103`. The real production profile selects 128 concrete packages
+plus the implicit kernel ABI package (seven CONFIG_PACKAGE_* options
+are package-specific options rather than installable package records).
+OpenWrt root assembly consumes existing package install receipts;
+a missing receipt can silently omit an otherwise unreferenced
+selected package. The final image verifier now independently derives
+the concrete APK names from the resolved configuration and package
+inventory, with ABI-version suffixes, and compares them against the
+actual installed APK database. It rejects every missing selected
+package, not just the wireless-specific subset.
+
+Checkpoint `0a0e2e58` includes the executable behavioral test
+`scripts/tests/wave7-package-inventory.sh OPENWRT SCRATCH`. It
+authenticated six real target APKs, installed them offline, verified
+the corresponding subset (including ABI-suffixed libraries and a
+non-package configuration option), rejected the incomplete full
+profile, removed iw and rejected the resulting subset, reinstalled
+iw and accepted it again. ShellCheck and diff whitespace passed.
+Evidence: `/home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-package-inventory-20261210-1028`.
+
+The previous ordinary base-system queue built jansson, libmnl,
+libnftnl, jsonfilter and ncurses, then failed on util-linux 2.42.2:
+cross GNU ld could not resolve indirect libblkid.so.1 references
+from in-tree libmount while linking fstrim. Its executable RUNPATH
+does not suffice for the cross linker. OpenWrt production branch
+`8b019a85d3dd03ecc317814e0d0d60f39ef1d8dd` supplies link-only
+-rpath-link paths to the package's five in-tree Meson shared library
+directories, without weakening symbol validation or changing runtime
+search paths. The actual recipe generated the corrected cross-file
+and entered the clean rebuild; result pending. Independent packages
+ethtool, odhcp6c and dnsmasq also built; 92 of 129 concrete selected
+APK names present at 10:33. Remaining ordinary builds in the retained
+OpenWrt tree use managed sccache. Do not regenerate the kernel ABI
+or repin the driver until #354/#355 are complete.
