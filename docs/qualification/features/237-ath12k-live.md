@@ -277,3 +277,9 @@ OpenWrt ARM64 toolchain, managed sccache). Compiler-emitted stack sizes:
 
 The new AP/management path and query-specific frames pass; the full
 adapter stack gate does not. No physical RF device was leased.
+
+### Final hosted regression (2026-12-10)
+
+At the exact ARM64-tested source checkpoint, the managed pinned-nightly hosted regression passed all 123 tests: ce_owner 108, dynamic_link 7, dynamic_link_integration 8. The final strict Clippy invocation timed out after 900 seconds in managed-cache compilation, without a new diagnostic; the earlier lint fixes remain applied. No compiler cache bypass was used. Both isolated build directories have been removed.
+
+Main subsequently advanced to 1629e4b45ca2f06c40b48a85aad6a062e3a37054. A dry-run merge identified a shared htc_ingress.rs conflict between the calibration event integration and the management extent/conversion helpers. Preserve this validated source checkpoint and reconcile the shared ingress implementation before the next validation cycle.
