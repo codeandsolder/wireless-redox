@@ -736,3 +736,111 @@ CounterCoordinate/PacketEvidence resolve 48 B each,
 SnapshotBinding::from_references 416 B and qualify_measurement 432 B,
 CompletionObservation::from_reference 320 B and project 208 B,
 PacketBinding::from_reference 224 B. No temporary probe changes.
+
+## 2026-12-10: direct TQM reference cross-timestamps, third stock boot
+
+Wave7 stock boot 8f9239ba-03c9-42f5-bebc-9d798beebadd,
+6.18.64, original FIT 59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e,
+core 0305f554c045bdb7df6caf0fd8e978744bc719617d4966b7caeb6c0bf9313d30,
+plugin 8d1ba9898861aa194c10f86e9f798effa846c5160ac216c1d0ab22431b3a9bf3.
+Both stock members advertise service 372 in WMI services version 1,
+limit 462; receipt files ahb-c000000.wifi.services and
+ahb-soc@0:wifi.services. No public stock debugfs TSF request interface
+was available; no private WMI entrypoint invoked. Service evidence
+does not qualify actual action-4 request/response behavior.
+
+Physical receipt root on Asus:
+ /home/jan/build/wireless-redox/quality/physical-qualification-20261206/wave7-clock-224-20261210/stock-1915
+* first/reports.bin SHA256 5cb682f7657c7b95e2eb3a88ff5a93ac6fde37fbcf633a058cb8bf77db1ed36c:
+  303 records, zero loss. Ten IPQ offset reports with signed
+  local-minus-global -2075208 us, 105 fractional ticks at 160 MHz
+  (656.25 ns); full global coordinates 4437365988..4446366361 us.
+  fcc37394 tests original high words, not synthetic rollover.
+  Prior two-boot independent air-beacon evidence remains 119/119;
+  no independent air witness on this third boot.
+* Pinned QSDK13 tree d6cea55b254ce1d500d7c44b569825b5af2ec6fe,
+  QCA5332 and QCN6432 wcss_seq_hwioreg_umac.h:
+  TQM reference timestamp UMAC 0xa00000 + TQM 0x3c000 + 0x4c4
+  = 0xa3c4c4, full 32-bit read-only (ATTR1), QCA lines29801..29813,
+  QCN30307..30319. Buffer resolution UMAC+0x40000+0x168 =
+  0xa40168, mask 0xf, POR0xa. MXI timestamp words at
+  0xa301ac/b0 (QCA lines1991..2009), 0xa301b4/b8 (QCN1968..1986).
+* register-observer source SHA256
+  26da11bb97c3e12efa7f39d2b66e78a4cd8297b59f38a93f01e3ec8497b769e6;
+  exact kernel candidate SHA256
+  d062ef2d626cf44834d1bf70a08f839f52c27678484fe01d6301348dbb59d9eb.
+  Fresh original image ABI preflight; stock original HIF functions
+  core offsets 0x4bff8/0x454b8, verify device driver/module pin,
+  hardware revision, pdev, original HIF pointer and fixed mapping
+  (IPQ direct mapping, QCN static UMAC window3), no writes or window
+  changes. One register batch per member/sec in original active HTT
+  receive path. WRPPDU3 source 0x40000000|member payload 72 bytes
+  (<Q4I4Q4I), retaining complete before/after TQM and MXI read brackets,
+  resolution, aperture validation and MXI high-low-high words. The TQM
+  bracket encloses exactly the original reference read and uses
+  ktime_get_boottime_ns. Independent full receiver/owner checks remain.
+* register-first/reports.bin SHA256
+  f63a56b23cefe04278fcf089d4be94251756a9334e4f0c19d4f5e328e6203757
+  (329 records), register-repeat/reports.bin SHA256
+  7ad2dbff0eb89e54f775dc0a180bb28f6d99de66d6ccf2375c0e3346ab3e838e
+  (324 records). Both loss-free, 20 reads/member total, all valid
+  resolution 0xa. Direct TQM brackets IPQ 625..833 ns, QCN
+  1583..2000 ns. Over 134.254502/134.348800 s, raw reference
+  advances 134254502/134348800 counts. Endpoint rate intervals
+  using brackets alone (not quantization or host frequency uncertainty):
+  IPQ 999999.993311..1000000.004171 Hz,
+  QCN 999999.985255..1000000.009446 Hz.
+  These support nominal 1 MHz relative to host boottime, not absolute
+  calibrated oscillator accuracy. Under nominal rate and assumed
+  +/-1000 ns source residual, host-minus-raw-reference intervals:
+  IPQ [4284613112520,4284613114252] ns,
+  QCN [4284613113979,4284613116625] ns; intersection 273 ns wide.
+  Compatible phases within this observation window, not proof of
+  shared counter identity or absolute epoch. Keep separate boot/device
+  domains. MXI apparent rates ~841/4149 Hz and under traffic
+  ~949/4724 Hz, not a qualified common timebase.
+  Replay script replay-registers.py SHA256
+  f4ff930564e2764a5a9157f24fbbff20bd16690eecaf451129eaa8393673a6be;
+  combined replay SHA256
+  1b50fc46d0ce861449a12d6eabd0e7dcac850737e6706b83b9c129b48f8407ac.
+* traffic-run/traffic/capture/reports.bin SHA256
+  ec4b57beb568989c31b5ed7f46797cbfc665bc8bd33fe61f65137aadaac5c9e4:
+  637 records (541 PPDU, 10 MLO, 66 WBM, 20 direct register),
+  zero loss, 120/120 ICMP. Both members resolution 0xa throughout
+  reads. Brackets IPQ625..792ns, QCN1625..2500ns.
+  50 valid TQM status records, 46 inside direct reference brackets,
+  all QCN ring128 (38 QCN and 8 IPQ PPDU candidates; not ownership).
+  With nominal 1 MHz and assumed +/-1us quantization, intersect both
+  reference intervals at each receipt. For all 46, lower and upper
+  give identical (floor(reference/1024)-buffer19) mod 2^19:
+  22 at 2, 19 at 3, one each 5,7,8,17,19.
+  Strong contemporaneous evidence of phase/scale compatibility
+  with direct TQM reference and 1024-us bins, without fitted extra
+  phase shift. Not proof of exact stamping event, lifetime < one
+  wrap, transmitter, or RF completion semantics. Four unbracketed
+  records excluded. replay-buffer-reference.py SHA256
+  e3fb8d7cdad1aa0ca521b4d1db842c228a1097a91367278259608a83bf06cdc7;
+  traffic-run/buffer-reference-replay.txt SHA256
+  973ccd27c35f6f5dd917cbbc51496598f0423db893de6513e0756e938a7d00ac.
+* Total 1593 original records in four lossless captures, 60 direct
+  read batches. Both leases released, original stock AP/Wyse restored,
+  no router configuration writes or reset.
+
+Implementation ff3e22c4: shared Class::DeviceCounter{device,counter}
+distinct from radio and firmware WLAN-global classes. Ranging/FTM
+continue to require correct scope; no implicit equivalence.
+TqmReferenceRead reads original resolution, then host-before,
+TQM reference, host-after, through existing powered mapping only.
+TqmReferenceBinding checks boot, semantic device/host domains,
+nominal 1 MHz reference, selector, caller's max bracket, exact
+unique extended32 reference interval and explicit residual.
+Full raw all-ones is a valid count, not a read-failure sentinel.
+Mapping::sample_tqm_reference uses fixed existing HIF mapping and
+Linux BootTime; runtime must serialize against power/reset.
+Direct reference does not depend on firmware event arrival.
+No independent lifetime bound or implicit buffer conversion exposed.
+Tests fit held-out original reference brackets for each device
+and project original WBM fields using explicitly test-only age<100ms,
+nominal floor quantization and residual assumptions. Actual native
+runtime ownership, WMI snapshot request, TX/RX boundary and fractional
+phase/skew qualification remain before #410. No PHC advertisement.

@@ -64,7 +64,7 @@ fn binding(member: u64) -> TestResult<TqmReferenceBinding> {
         nz(5_000),
     ))
 }
-fn reading(member: u64, raw: u32, before: u64, after: u64) -> TqmReferenceRead {
+const fn reading(member: u64, raw: u32, before: u64, after: u64) -> TqmReferenceRead {
     TqmReferenceRead {
         boot: boot(member),
         raw,
@@ -227,11 +227,20 @@ fn direct_reference_rejects_ambiguous_epochs_and_invalid_host_brackets() -> Test
             base,
             &CounterReference {
                 counts: u64::from(raw)..=u64::from(raw) + (1 << 32),
-                ..r.clone()
+                ..r
             }
         ),
         Err(Error::Correlation(SharedError::Ambiguous))
     );
+    Ok(())
+}
+
+#[test]
+fn direct_reference_rejects_bad_host_brackets_and_extends_wrap() -> TestResult {
+    let b = binding(0)?;
+    let raw = 73;
+    let base = reading(0, raw, 1_000_000, 1_001_000);
+    let r = reference(0, raw)?;
     assert_eq!(
         b.observe(
             TqmReferenceRead {
@@ -347,7 +356,7 @@ fn native_reference_read_brackets_the_original_fixed_register_only() -> TestResu
         reading(0, 873_194_610, 5_157_807_722_958, 5_157_807_723_583)
     );
     assert_eq!(*events.borrow(), ["read", "host", "read", "host"]);
-    assert!(io.reads.is_empty());
+    assert_eq!(io.reads, VecDeque::new());
     events.borrow_mut().clear();
     io.reads = VecDeque::from([
         (
@@ -404,4 +413,144 @@ fn device_reference_binding_cannot_be_substituted_by_a_radio_or_firmware_global_
             Err(Error::Clock)
         );
     }
+}
+
+const BUFFER_FIELDS: [(u64, [u32; 6], u64); 4] = [
+    (
+        5_815_226_374_647,
+        [
+            0x44fc_0a00_u32,
+            0x8120_2777,
+            0xd9d8_433f,
+            0x0f90_9267,
+            0x57c4_d8d6,
+            0x1080_2000,
+        ],
+        17,
+    ),
+    (
+        5_820_537_242_441,
+        [
+            0x457c_0a00,
+            0x8100_0750,
+            0xdc61_c33b,
+            0x01e4_6261,
+            0x5815_e246,
+            0x1080_2000,
+        ],
+        7,
+    ),
+    (
+        5_820_733_244_316,
+        [
+            0x4580_0a00,
+            0x8100_0752,
+            0xdc7a_433b,
+            0x01e4_6261,
+            0x5818_dfe8,
+            0x1080_2000,
+        ],
+        3,
+    ),
+    (
+        5_821_341_736_442,
+        [
+            0x458c_0a00,
+            0x8100_0758,
+            0xdcc3_e33b,
+            0x01e4_7261,
+            0x5822_28d3,
+            0x1080_2000,
+        ],
+        8,
+    ),
+];
+
+// Original same-boot mixed capture ec4b57be...; exact QCN TQM read
+// brackets at offsets 264,73688,133360. Original WBM words at
+// 12024,87420,90800,100220 include three IPQ PPDU candidates in
+// the QCN completion ring. Never attribute a transmitter here.
+#[test]
+fn original_buffer_fields_project_through_direct_reference_mapping() -> TestResult {
+    use wireless_ath12k::{
+        clock_telemetry::{CompletionObservation, CompletionRing, PacketEvidence, PacketField},
+        wbm::Completion,
+    };
+    use wireless_mac80211::clock_correlation::CrossTime;
+    let member = 1;
+    let binding = binding(member)?;
+    let samples = [
+        (1_529_884_003, 5_814_497_117_480, 5_814_497_119_105),
+        (1_535_004_969, 5_819_618_083_857, 5_819_618_085_732),
+        (1_539_100_968, 5_823_714_082_318, 5_823_714_084_234),
+    ];
+    let observe = |(raw, before, after)| {
+        checked(binding.observe(
+            reading(member, raw, before, after),
+            &reference(member, raw)?,
+        ))
+    };
+    let first = observe(samples[0])?;
+    let mut estimator = checked(Estimator::new(
+        first.pair,
+        first.sample.source.anchor(),
+        first.sample.target.anchor(),
+        Limits {
+            drift_ppb: 1000,
+            wander_ppb: 0,
+            outliers: 0,
+            min_span_ns: 1_000_000_000,
+            extrapolation_ns: 0,
+        },
+        [Slot::EMPTY; 3],
+    ))?;
+    for sample in samples {
+        checked(estimator.push(observe(sample)?.sample))?;
+    }
+    let mapping = checked(estimator.fit(&mut [Workspace::EMPTY; 3]))?;
+    let ring = checked(CompletionRing::new(boot(member), 128))?;
+    for (arrival, words, age_counts) in BUFFER_FIELDS {
+        // Original observer retains words2..7, not DMA addresses.
+        let mut bytes = [0; 32];
+        for (chunk, word) in bytes[8..].as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *chunk = word.to_le_bytes();
+        }
+        let entry = checked(Completion::parse(&bytes))?;
+        let field = PacketField::TqmBufferTimestamp;
+        let evidence =
+            PacketEvidence::tqm(ring, entry, field).ok_or("original WBM buffer field")?;
+        let host_event = Stamp {
+            clock: HOST.clock,
+            ticks: arrival,
+        };
+        let now = checked(mapping.project_back(CrossTime::point(host_event)))?;
+        let [lo, hi] = checked(now.tick_bounds())?;
+        // Explicit test-only hypotheses: buffer age <100ms, 1024-us
+        // bin anchored at the floor of this reference counter. Actual
+        // event-time semantics and lifetime still require qualification.
+        let observation = checked(CompletionObservation::from_reference(
+            ring,
+            evidence,
+            field,
+            &CounterReference {
+                domain: domain(member),
+                counts: (lo.ticks - 100_000) / 1024..=hi.ticks / 1024,
+                ticks_per_count: nz(1024),
+                residual_ns: checked(Interval::new(0, 1_023_999))?,
+            },
+        ))?;
+        assert_eq!(
+            observation.coordinate().count,
+            evidence.raw() + 2 * (1 << 19)
+        );
+        assert_eq!(lo.ticks / 1024 - observation.coordinate().count, age_counts);
+        assert_eq!(hi.ticks / 1024 - observation.coordinate().count, age_counts);
+        let projected = checked(observation.project(mapping))?;
+        assert!(
+            checked(projected.relative_to(host_event))?
+                .contains(-i128::from(age_counts) * 1_024_000)
+        );
+        assert_eq!(observation.evidence(), evidence);
+    }
+    Ok(())
 }
