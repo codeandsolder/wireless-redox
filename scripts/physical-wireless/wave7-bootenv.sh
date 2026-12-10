@@ -14,7 +14,7 @@ usage() {
 wave7-bootenv.sh capture CAMPAIGN WORKER LEASE NEW_RECEIPT
 wave7-bootenv.sh inspect RAW_ENV PRINTENV
 wave7-bootenv.sh plan RAW_ENV PRINTENV REVIEWED_FW_SETENV_SCRIPT NEW_RECEIPT
-wave7-bootenv.sh network-plan RAW_ENV PRINTENV NEW_RECEIPT
+wave7-bootenv.sh network-plan RAW_ENV PRINTENV ACTIVE_PORT NEW_RECEIPT
 wave7-bootenv.sh fit-layout VERIFIED_FIT VERIFIED_FLAT_ARM64_IMAGE
 wave7-bootenv.sh negative-trace CLOSED_PCAP ARMED_AT RESTORED_AT RECEIPT
 wave7-bootenv.sh verify trial|restored RAW_ENV PRINTENV RECEIPT
@@ -224,12 +224,13 @@ verify() (
 # Do not serve a positive artifact before fit-layout and #272's full
 # verification. This code never writes the environment.
 network_command() (
-    local original=$1 key line value restore='' command
+    local original=$1 port=$2 key line value restore='' command
+    [[ $port == 0 || $port == 1 ]] || die 'active_port must be 0 (switch) or 1 (direct PHY)'
     declare -A before=()
     while IFS= read -r line; do
         before[${line%%=*}]=${line#*=}
     done <<<"$original"
-    for key in ipaddr serverip netmask netretry tftptimeout tftptimeoutcountmax autostart fileaddr filesize bootfile loadaddr ethact; do
+    for key in active_port ipaddr serverip netmask netretry tftptimeout tftptimeoutcountmax autostart fileaddr filesize bootfile loadaddr ethact; do
         if [[ ${before[$key]+present} ]]; then
             value=${before[$key]}
             token "$value" || die "cannot restore volatile variable literally: $key"
@@ -244,13 +245,13 @@ network_command() (
     # The exact Hush executor copies the running command string. Restore
     # bootcmd in memory before bootipq's original bootfail save dispatch;
     # the physical negative control must verify this persists.
-    command='if setenv ipaddr 192.168.76.1 && setenv serverip 192.168.76.2 && setenv netmask 255.255.255.0 && setenv netretry no && setenv tftptimeout 1000 && setenv tftptimeoutcountmax 1 && setenv autostart no && tftpboot 0x44000000 wave7-native-coldboot-404.itb; then bootm 0x44000000; fi; '
+    command="if setenv active_port $port && "'setenv ipaddr 192.168.76.1 && setenv serverip 192.168.76.2 && setenv netmask 255.255.255.0 && setenv netretry no && setenv tftptimeout 1000 && setenv tftptimeoutcountmax 1 && setenv autostart no && tftpboot 0x44000000 wave7-native-coldboot-404.itb; then bootm 0x44000000; fi; '
     printf '%s%ssetenv bootcmd bootipq; bootipq\n' "$command" "$restore"
 )
 network_plan() (
-    local raw=$1 actual=$2 out=$3 original command scratch
+    local raw=$1 actual=$2 port=$3 out=$4 original command scratch
     original=$(decoded_env "$raw" "$actual") || die 'cannot admit original environment'
-    command=$(network_command "$original") || die 'cannot generate literal boot command'
+    command=$(network_command "$original" "$port") || die 'cannot generate literal boot command'
     scratch=$(mktemp)
     trap 'rm -f -- "$scratch"' EXIT
     printf 'bootcmd %s\n' "$command" >"$scratch"
@@ -459,7 +460,8 @@ HASHES
     # The generated command is only executed in a hosted shell fixture:
     # actual Hush and physical network fallback require a board trial.
     local command
-    command=$(network_command "$(<"$temp/original")")
+    command=$(network_command "$(<"$temp/original")" 1)
+    reject network_command "$(<"$temp/original")" 2
     cat >"$temp/command-test" <<'COMMAND_TEST'
 #!/usr/bin/env bash
 set -u
@@ -471,7 +473,8 @@ setenv() {
     if [[ $# == 1 ]]; then unset 'vars[$1]'; else vars[$1]=$2; fi
 }
 tftpboot() {
-    [[ ${vars[ipaddr]} == 192.168.76.1 &&
+    [[ ${vars[active_port]} == "$expected_port" &&
+       ${vars[ipaddr]} == 192.168.76.1 &&
        ${vars[serverip]} == 192.168.76.2 &&
        ${vars[netretry]} == no && ${vars[autostart]} == no &&
        ${vars[tftptimeout]} == 1000 && ${vars[tftptimeoutcountmax]} == 1 &&
@@ -496,20 +499,24 @@ bootipq() {
     printf 'STOCK\n'
 }
 mode=$1
-shift
+expected_port=$2
+shift 2
 # Only a generated, literal fixture command from the test is evaluated.
 source "$1"
 COMMAND_TEST
     printf '%s\n' "$command" >"$temp/command"
-    [[ $(bash "$temp/command-test" setup-fail "$temp/command") == STOCK ]] ||
+    [[ $(bash "$temp/command-test" setup-fail 1 "$temp/command") == STOCK ]] ||
         die 'failed setup attempted a transfer'
-    [[ $(bash "$temp/command-test" missing "$temp/command") == $'TFTP\nSTOCK' ]] ||
+    [[ $(bash "$temp/command-test" missing 1 "$temp/command") == $'TFTP\nSTOCK' ]] ||
         die 'missing file did not fall back without bootm'
-    [[ $(bash "$temp/command-test" bootm-fail "$temp/command") == $'TFTP\nBOOTM\nSTOCK' ]] ||
+    [[ $(bash "$temp/command-test" bootm-fail 1 "$temp/command") == $'TFTP\nBOOTM\nSTOCK' ]] ||
         die 'returning bootm did not fall back'
-    [[ $(bash "$temp/command-test" transferred "$temp/command") == $'TFTP\nBOOTM' ]] ||
+    [[ $(bash "$temp/command-test" transferred 1 "$temp/command") == $'TFTP\nBOOTM' ]] ||
         die 'successful transfer returned to stock'
-    network_plan "$temp/original.bin" "$temp/printenv" "$temp/network-plan"
+    network_command "$(<"$temp/original")" 0 >"$temp/switch-command"
+    [[ $(bash "$temp/command-test" missing 0 "$temp/switch-command") == $'TFTP\nSTOCK' ]] ||
+        die 'switch selection did not restore stock environment'
+    network_plan "$temp/original.bin" "$temp/printenv" 1 "$temp/network-plan"
     [[ $(cat "$temp/network-plan/restore.setenv") == 'bootcmd bootipq' ]] ||
         die 'network plan persisted more than bootcmd'
 
@@ -606,7 +613,7 @@ case "${1:-}" in
     capture) [[ $# == 5 ]] || usage; capture "$2" "$3" "$4" "$5" ;;
     inspect) [[ $# == 3 ]] || usage; decoded_env "$2" "$3" ;;
     plan) [[ $# == 5 ]] || usage; plan "$2" "$3" "$4" "$5" ;;
-    network-plan) [[ $# == 4 ]] || usage; network_plan "$2" "$3" "$4" ;;
+    network-plan) [[ $# == 5 ]] || usage; network_plan "$2" "$3" "$4" "$5" ;;
     negative-trace) [[ $# == 5 ]] || usage; negative_trace "$2" "$3" "$4" "$5" ;;
     fit-layout) [[ $# == 3 ]] || usage; fit_layout "$2" "$3" ;;
     verify) [[ $# == 5 ]] || usage; verify "$2" "$3" "$4" "$5" ;;

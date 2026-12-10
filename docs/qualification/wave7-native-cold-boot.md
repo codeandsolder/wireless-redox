@@ -333,8 +333,11 @@ scripts/physical-wireless/wave7-bootenv.sh capture \
     "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/original-env"
 scripts/physical-wireless/wave7-bootenv.sh network-plan \
     "$OUT/original-env/appsblenv.bin" "$OUT/original-env/fw_printenv.txt" \
-    "$OUT/network-plan"
+    "$ACTIVE_PORT" "$OUT/network-plan"
 ```
+
+Choose ACTIVE_PORT from verified physical cable attachment (0 = switch,
+1 = direct QCA8081); it is restored or deleted before stock fallback.
 
 The plan seals the original raw bytes, exact original and candidate
 variable sets, trial and inverse fw_setenv batch scripts. The network
@@ -457,3 +460,47 @@ control has no payload extent and does not qualify positive loading.
 After any native exposure, disable the diagnostic TFTP path before
 independently witnessed whole-board cold restoration. Never warm boot
 from retained DMA ownership.
+
+### 2026-12-10 physical stock fallback and exact Ethernet selector
+
+The first cold missing-file trial restored stock with changed boot ID
+b916552d-0815-4b7b-b39b-0a49020f2117 -> 9d44b760-9399-4181-959f-5fc3b7a3cc37.
+The full 512 KiB original environment was restored byte-for-byte, SHA256
+72d3b3741cfc1b6fa9615f2806840a196acf108046cb202187b68ff862ec9641.
+The packet trace (SHA256
+3d56b81eb12839bd90ffaa5f66f381cba70a3b70a12e861af4ef4bec27436ba1)
+contained 667 frames, zero capture drops and zero TFTP requests.
+Stock recovery is physically proven; TFTP is not.
+
+Exact APPSBL SHA256 dd53893371e7641296a2dc4868ac32074687d4be614835f08691b8be076cc937
+matches both live copies. Its gzip member at file offset 0x699d0
+decodes five FDTs (27344 bytes, SHA256
+34afeab63f484863137cf452b831b402eda7c9d28c8b9b24ec1438c08b347f25).
+At 0x4a489904 the selector reads SMEM board identity via 0x4a450da4,
+then translates it via 0x4a455170. The explicit mapping
+0x08060007 -> 0x08060004 selects the mi04.1 FDT at decoded offset
+0x2dc0 (SHA256 30034b22c247c1a6d5c39fe1cef680cd74802543e91655a7fb6c2126c7aa89fa).
+Its two PHYs match the Linux board descriptions:
+
+| U-Boot active_port | MDIO | PHY type | Connection |
+| --- | --- | --- | --- |
+| 0 | 0x1d | 8 | RTL8367S switch |
+| 1 | 0x18 | 2 | QCA8081 direct port |
+
+FUN_4a47259c registers one eth0; its Thumb init callback 0x4a4716e5
+reads active_port at 0x4a471714, accepts 0/1 and uses -1 when absent.
+At 0x4a471762-0x4a471772 it disables the nonselected PHY.
+ethact/ethprime are not physical selectors. Verify actual cable via
+stock bridge FDB before selecting a port. The next negative control
+explicitly selects that port in volatile environment only, preserving
+the proven stock fallback; it must still demonstrate the RRQ and
+missing-file reply. Static port mapping does not prove carrier.
+
+Evidence: Asus /home/jan/analysis/wave7-uboot-port-404-20261210.
+Physical trial: coordinator-negative-1519 under the original worker
+build directory. The #272 exact FIT passed offline admission, SHA256
+292f92dfc58cb78456608a2a9eadc69ad0050e52e20c2f90f8c17b98da7cd267,
+17367040 bytes; load/entry 0x41000000, kernel end 0x42af0000.
+Coordinator sealed observation pins at coordinator-fit-pins-1551.
+Do not serve this artifact until the independent negative network
+control succeeds.
