@@ -389,7 +389,7 @@ type RecoveryMembers<'a> = umac_pair::Members<'a, Protocol>;
 static RECOVERY_PAIR_DP_PAUSE: fn(
     &RecoveryMembers<'_>,
     &wireless_ath12k::htt::umac_recovery::StagePermit,
-) -> Result<KBox<umac_pair::DatapathPause>> = RecoveryMembers::pause_datapath;
+) -> Result<KBox<umac_pair::DatapathPause>> = |members, permit| members.pause_datapath(permit);
 
 #[used]
 static RECOVERY_PAIR_DP_JOIN: fn(
