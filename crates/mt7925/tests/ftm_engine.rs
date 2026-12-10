@@ -3,7 +3,7 @@
 
 use wireless_mt7925::ftm::{
     PhyTimingInput, TimingInput,
-    engine::{Banks, CoefficientUpload, EngineInput, StageConfig, candidate_selector},
+    engine::{Banks, Coefficient, CoefficientUpload, EngineInput, StageConfig, candidate_selector},
 };
 
 #[test]
@@ -66,11 +66,20 @@ fn bank_geometry_matches_stock_enable_and_host_only_idle_capture() -> Result<(),
     assert_eq!(second_phy.indexed_ports(), [0x831a_5e64, 0x831a_5e68]);
     assert_eq!(second_phy.availability(), 0x831a_5e88);
     assert_eq!(Banks::BUSY_STATUS, 0x830a_5e88);
-    assert_eq!(candidate_selector(0, 4, 1), Some(0x8b));
-    assert_eq!(candidate_selector(0, 4, 0), Some(0x8a));
-    assert_eq!(candidate_selector(1, 4, 1), Some(0x12b));
-    assert_eq!(candidate_selector(3, 4, 1), Some(0x26b));
-    assert_eq!(candidate_selector(15, 4, 1), Some(0x9eb));
+    // e00ac346: BFOZ (0,4) maps input a2=1 to bit 4, while
+    // BFOZ (1,3) inserts a3 in bits 3:1. The preceding ANDI -31
+    // retains bit 0; readback need not retain the write-only field.
+    let coefficient = Coefficient {
+        value: 0x400,
+        index: 0,
+    };
+    assert_eq!(coefficient.selector_word(0), 0x0800_0014);
+    assert_eq!(coefficient.selector_word(u32::MAX), 0x0800_0015);
+    assert_eq!(candidate_selector(0, 4, 1), Some(0x9b));
+    assert_eq!(candidate_selector(0, 4, 0), Some(0x9a));
+    assert_eq!(candidate_selector(1, 4, 1), Some(0x13b));
+    assert_eq!(candidate_selector(3, 4, 1), Some(0x27b));
+    assert_eq!(candidate_selector(15, 4, 1), Some(0x9fb));
     assert_eq!(candidate_selector(16, 0, 1), None);
     assert_eq!(candidate_selector(0, 5, 1), None);
     Ok(())
