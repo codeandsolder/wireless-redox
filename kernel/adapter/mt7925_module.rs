@@ -541,11 +541,14 @@ impl Destination {
                     return Err(dispatch::Error::STALE);
                 }
                 transport.program_association(routed)?;
-                // Physical BSS/STA/EDCA and original queue bindings are
-                // acknowledged. Join native control-port admission and
-                // Installed before #361 commits the original endpoint.
-                // Live notices check that endpoint before publication.
-                transport.join_data_policy(ticket)?
+                // Join Installed before the actual host endpoint. No live
+                // success notice may escape until that activation commits.
+                let next = transport.join_data_policy(ticket)?;
+                let data = self.core.live(self.id, |frontend, _| {
+                    frontend.0.data_transport(id, ticket.connection())
+                })??;
+                data.activate()?;
+                next
             }
             mlme::Work::SetPort(ticket, _) => transport.join_data_policy(ticket)?,
             // The association/data owner, userspace notifications and

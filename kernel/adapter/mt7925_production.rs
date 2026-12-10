@@ -208,8 +208,12 @@ where
         self.scan.as_ref().is_none_or(|scan| !scan.references(id))
     }
 
+    /// Resume the original producer after a control-plane transition
+    /// (notably return from off-channel scan). Queue only under Core;
+    /// neither kick enters Port or waits for a worker.
     pub(crate) fn wake(&self) {
         if let Some(binding) = &self.binding {
+            pump::Pump::kick(&binding.pump);
             binding.wake.kick();
         }
     }

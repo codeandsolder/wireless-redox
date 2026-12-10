@@ -58,7 +58,7 @@ use super::{
         keys::KeyRoute,
         notices::Receipt as MlmeNotice,
     },
-    netdev::Transmit,
+    netdev::{Transmit, TxStats},
     production_interface::Child,
     streaming::CpuPacket,
     wireless_core::{self, Arena, Radio, Rf},
@@ -302,12 +302,20 @@ pub(crate) struct TerminalConnection {
     pub(crate) released: Option<wireless_cfg80211::runtime::connection::Released<RequestBuffer>>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DataDrain {
+    Open,
+    Pending,
+    Drained,
+}
+
 /// One original Linux interface and its MLME. The association request
 /// owns its secure buffer and BSS hold until the real drainage completion.
 pub(crate) struct StationOwner {
     id: InterfaceId,
     physical: PhysicalStation,
     net: Net,
+    tx_stats: Option<Arc<TxStats>>,
     pub(crate) native: KBox<mlme::Station>,
     pub(crate) connection: Option<Connection<RequestBuffer>>,
     pub(crate) selected_channel: Option<wireless_mt7925::control::ChannelContext>,
@@ -329,6 +337,7 @@ pub(crate) struct StationOwner {
     pmf_inflight: Option<NoticeRoute>,
     key_pending: Option<KeyRoute>,
     activation: Option<Activation<InterfaceRoute>>,
+    data_drain: DataDrain,
     qos_map: Option<KVVec<u8>>,
     admin_effect: Option<mlme::Effect>,
     termination_ies: Option<(mlme::Ticket, KVVec<u8>)>,
@@ -395,6 +404,7 @@ impl StationOwner {
             id,
             physical,
             net,
+            tx_stats: None,
             native,
             connection: None,
             selected_channel: None,
@@ -416,6 +426,7 @@ impl StationOwner {
             pmf_inflight: None,
             key_pending: None,
             activation: None,
+            data_drain: DataDrain::Open,
             qos_map: None,
             admin_effect: None,
             termination_ies: None,
@@ -739,6 +750,12 @@ pub(crate) enum Joined {
     Fault,
 }
 
+pub(crate) enum DrainPass {
+    Idle,
+    Drained,
+    Packet(Joined),
+}
+
 #[derive(Default)]
 pub(crate) struct DeadlinePass {
     pub(crate) next_ms: Option<u64>,
@@ -756,6 +773,7 @@ pub(crate) struct Datapath<R> {
     statuses: Statuses,
     faulted: Option<Completed>,
     deadline_wake: Option<Arc<dyn Wake>>,
+    credit_wake: Option<Arc<dyn Wake>>,
 }
 
 impl<R: rf::PolicyProvider> Datapath<R> {
@@ -789,6 +807,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             ).map_err(|error| Error::from_errno(error.linux()))?,
             faulted: None,
             deadline_wake: None,
+            credit_wake: None,
             // Transfer the original RF authority only after every fallible
             // allocation above has succeeded.
             rf: rf.take().ok_or(EINVAL)?,
@@ -820,6 +839,28 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         }
     }
 
+    /// Bind the original deferred capacity producer while hidden.
+    pub(crate) fn install_credit_wake(&mut self, wake: Arc<dyn Wake>) -> dispatch::Result<()> {
+        if self.credit_wake.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        self.credit_wake = Some(wake);
+        Ok(())
+    }
+
+    /// The caller drops this Arc outside Core after terminal producer join.
+    pub(crate) fn take_credit_wake(&mut self) -> Option<Arc<dyn Wake>> {
+        self.credit_wake.take()
+    }
+
+    /// Queue the original terminal worker for returned software credit
+    /// or newly closed FIFO ownership. Never enter Core from the wake.
+    fn wake_credit(&self) {
+        if let Some(wake) = &self.credit_wake {
+            wake.kick();
+        }
+    }
+
     /// Consume every currently due original MLME deadline. A pending
     /// effect remains owned until its worker takes it; do not overwrite
     /// it with a second transition. Taking the effect kicks this producer.
@@ -827,9 +868,11 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     #[inline(never)]
     pub(crate) fn deadline_pass(&mut self, now: u64) -> DeadlinePass {
         let mut pass = DeadlinePass::default();
+        let mut closed_data = false;
         for owner in self.stations.iter_mut().flatten() {
             // RF authorization is independent of MLME progress and must
             // be examined even while an original effect awaits execution.
+            let prior_drain = owner.data_drain;
             match Self::client_rf_deadline(owner, &mut self.radio, &mut self.rf.owner(), now) {
                 Ok(Some(deadline)) => {
                     let delay = deadline.saturating_sub(now);
@@ -840,6 +883,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                     pass.failure.get_or_insert(error);
                 }
             }
+            closed_data |= prior_drain == DataDrain::Open && owner.data_drain == DataDrain::Pending;
             if owner.management_effect.is_some() {
                 pass.effects = true;
                 continue;
@@ -883,6 +927,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                     pass.failure.get_or_insert(error);
                 }
             }
+        }
+        if closed_data {
+            self.wake_credit();
         }
         pass
     }
@@ -960,7 +1007,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         child: &Child<P, T>,
         station: &mut Option<KBox<StationOwner>>,
     ) -> dispatch::Result<()> {
-        let owner = station.as_ref().ok_or(dispatch::Error::STALE)?;
+        let owner = station.as_mut().ok_or(dispatch::Error::STALE)?;
         if owner.physical.epoch != self.epoch
             || Some(owner.physical) != child.firmware().station()
             || owner.id != child.id()
@@ -978,6 +1025,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .iter_mut()
             .find(|slot| slot.is_none())
             .ok_or(dispatch::Error::NO_SPACE)?;
+        let endpoint = child.endpoint().ok_or(dispatch::Error::STALE)?;
+        owner.tx_stats = Some(endpoint.tx_stats());
         child.publish(registry)?;
         // The original owner was checked before publication; no fallible
         // operation follows the opening of the Linux endpoint admin gate.
@@ -1448,6 +1497,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             owner.terminal_wait_capacity = true;
             TerminationProgress::Submit
         };
+        self.wake_credit();
         if newly_retained {
             self.wake_deadline();
         }
@@ -1589,7 +1639,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         owner.admin_effect = Some(mlme::Effect { notice: None, work });
         owner.retirement_wait = true;
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
-        Self::close_station(owner, &mut self.radio, &mut self.rf.owner(), now, true)?;
+        let result = Self::close_station(owner, &mut self.radio, &mut self.rf.owner(), now, true);
+        self.wake_credit();
+        result?;
         Ok((origin, peer, recovery))
     }
 
@@ -1621,7 +1673,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if self.faulted.is_some() {
             return Err(dispatch::Error::PROTOCOL);
         }
-        if owner.management_tx.occupied()
+        if owner.data_drain != DataDrain::Drained
+            || owner.management_tx.occupied()
             || owner.key_pending.is_some()
             || owner.pmf_inflight.is_some()
             || owner.mlme_inflight.is_some()
@@ -1633,7 +1686,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             if tx.lifetime() != peer {
                 return Err(dispatch::Error::STALE);
             }
-            match self.retire_peer(id) {
+            match self.retire_peer(id, ticket.connection()) {
                 Ok(()) => {}
                 Err(dispatch::Error::BUSY) => return Ok(false),
                 Err(error) => return Err(error),
@@ -2849,7 +2902,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         id: InterfaceId,
     ) -> dispatch::Result<()> {
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
-        if owner.peer.is_some() {
+        if owner.peer.is_some() || owner.data_drain == DataDrain::Pending {
             return Err(dispatch::Error::BUSY);
         }
         let connection = owner
@@ -2882,6 +2935,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 .map_err(station::mac_error)?,
         );
         owner.station_revision = owner.station_revision.saturating_add(1);
+        owner.data_drain = DataDrain::Open;
         Ok(())
     }
 
@@ -3344,23 +3398,89 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(())
     }
 
-    /// Join the actual endpoint activation after the acknowledged physical
-    /// primary and at least one original link are qualified.
+    /// Resolve the original connected station, never a later connection
+    /// on the same host interface or firmware BSS.
+    pub(crate) fn activation_primary(
+        &self,
+        id: InterfaceId,
+        expected: mlme::ConnectionId,
+    ) -> dispatch::Result<PhysicalStation> {
+        let owner = Self::find(&self.stations, id.wire())?;
+        if owner.native.current() != Some(expected)
+            || !owner.native.connected()
+            || owner
+                .connection
+                .as_ref()
+                .is_none_or(|connection| connection.binding().id() != expected)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(owner.physical)
+    }
+
+    /// Check actual native association/link membership and the current
+    /// shared RF grants before reserving host admission. Caller holds the
+    /// original native operation and association gates through commit.
+    #[inline(never)]
+    pub(crate) fn qualify_activation(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        expected: mlme::ConnectionId,
+        native: InterfaceRoute,
+        now: u64,
+        mut qualified: impl FnMut(rx_admission::Link) -> bool,
+    ) -> dispatch::Result<()> {
+        if self.activation_primary(id, expected)? != native.primary() {
+            return Err(dispatch::Error::STALE);
+        }
+        let owner = Self::find(&self.stations, id.wire())?;
+        let mut rf = self.rf.owner();
+        for link in owner.links.iter().flatten() {
+            let Some(binding) = link.binding else {
+                continue;
+            };
+            let Ok(route) = link
+                .queues
+                .select(true, PriorityInput::Default, link.wmm, None)
+            else {
+                continue;
+            };
+            if owner.native.admission(route.source()) != Admission::Closed
+                && qualified(link.native)
+                && link.proofs.validate(&mut rf, now).is_ok()
+                && binding
+                    .validate(registry, &mut rf, &owner.native, route, now)
+                    .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        Err(dispatch::Error::NOT_CONNECTED)
+    }
+
+    /// Join the private host activation after the acknowledged physical
+    /// primary and at least one original link are qualified. The caller
+    /// holds the same Core lock across qualification and host commit.
     pub(crate) fn activate(
         &mut self,
         registry: &Registry<'_, impl ProfileSource>,
         id: InterfaceId,
+        expected: mlme::ConnectionId,
         activation: Activation<InterfaceRoute>,
     ) -> dispatch::Result<()> {
+        if self.activation_primary(id, expected)? != activation.route().primary() {
+            return Err(dispatch::Error::STALE);
+        }
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
         let connection = owner
             .connection
             .as_ref()
             .ok_or(dispatch::Error::NOT_CONNECTED)?;
         if activation.endpoint() != id.wire()
-            || activation.route().primary() != owner.physical
             || registry.running(id)? != connection.binding().activation()
             || owner.activation.is_some()
+            || owner.data_drain != DataDrain::Open
             || !owner
                 .links
                 .iter()
@@ -3373,19 +3493,22 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(())
     }
 
-    /// Revoke the original endpoint activation before a physical primary
-    /// revision changes. Retained software owners stay in their queues;
-    /// new activation must be minted by the original endpoint.
+    /// Revoke exactly the old endpoint activation before a physical primary
+    /// revision changes. Administrative close may have revoked it already.
     pub(crate) fn deactivate(
         &mut self,
         id: InterfaceId,
+        expected: mlme::ConnectionId,
         activation: Activation<InterfaceRoute>,
     ) -> dispatch::Result<()> {
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
-        if owner.activation != Some(activation) {
+        if owner.native.current() != Some(expected)
+            || owner.activation.is_some_and(|active| active != activation)
+        {
             return Err(dispatch::Error::STALE);
         }
-        owner.activation = None;
+        Self::close_data(owner, &mut self.radio)?;
+        self.wake_credit();
         Ok(())
     }
 
@@ -3491,7 +3614,23 @@ impl<R: rf::PolicyProvider> Datapath<R> {
 
     fn join_completed(&mut self, completed: Completed) -> Joined {
         match self.statuses.complete(completed) {
-            Ok(Some(packet)) => Joined::Release(packet),
+            Ok(Some(packet)) => {
+                if let Some((route, published)) = packet.terminal.ethernet() {
+                    let stats = Self::find(&self.stations, route.source().connection.interface())
+                        .ok()
+                        .filter(|owner| owner.native.current() == Some(route.source().connection))
+                        .and_then(|owner| owner.tx_stats.as_ref());
+                    let Some(stats) = stats else {
+                        // Never attribute an old terminal to another netdev.
+                        self.faulted = Some(packet);
+                        return Joined::Fault;
+                    };
+                    let bytes =
+                        u32::try_from(packet.packet.packet.bytes().len()).unwrap_or(u32::MAX);
+                    stats.record(bytes, published);
+                }
+                Joined::Release(packet)
+            }
             Ok(None) => Joined::Status,
             Err(packet) => {
                 // All ingress prevalidates the original credit. Preserve
@@ -3673,11 +3812,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     pub(crate) fn status_empty(&self) -> bool {
         self.statuses.empty()
             && self.faulted.is_none()
-            && self
-                .stations
-                .iter()
-                .flatten()
-                .all(|owner| !owner.management_tx.occupied())
+            && self.stations.iter().flatten().all(|owner| {
+                !owner.management_tx.occupied() && owner.data_drain != DataDrain::Pending
+            })
     }
 
     pub(crate) fn discard_lost_status(
@@ -3861,6 +3998,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 !retirement.transmit,
             )
         };
+        self.wake_credit();
         self.wake_deadline();
         result
     }
@@ -3896,6 +4034,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 failure.get_or_insert(error);
             }
         }
+        self.wake_credit();
         self.wake_deadline();
         failure.map_or(Ok(()), Err)
     }
@@ -3962,7 +4101,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     /// Close original queue admission and activation before physical fence.
     pub(crate) fn close(&mut self, id: InterfaceId, now: u64) -> dispatch::Result<()> {
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
-        Self::close_station(owner, &mut self.radio, &mut self.rf.owner(), now, true)
+        let result = Self::close_station(owner, &mut self.radio, &mut self.rf.owner(), now, true);
+        self.wake_credit();
+        result
     }
 
     fn close_station(
@@ -3972,7 +4113,6 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         now: u64,
         management: bool,
     ) -> dispatch::Result<()> {
-        owner.activation = None;
         let mut failure = None;
         if management {
             for binding in owner.management.iter_mut() {
@@ -3984,6 +4124,20 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 failure = Some(error);
             }
         }
+        if let Err(error) = Self::close_data(owner, radio) {
+            failure.get_or_insert(error);
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Data retirement does not discard an original management exchange.
+    /// The control owner closes those producers separately.
+    fn close_data(owner: &mut StationOwner, radio: &mut Radio<CpuPacket>) -> dispatch::Result<()> {
+        owner.activation = None;
+        if owner.data_drain != DataDrain::Open {
+            return Ok(());
+        }
+        let mut failure = None;
         if let Some(peer) = owner.peer.as_ref()
             && let Err(error) = radio.close(peer).map_err(station::mac_error)
         {
@@ -3995,21 +4149,30 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 failure.get_or_insert(error);
             }
         }
-        failure.map_or(Ok(()), Err)
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        owner.data_drain = if owner.peer.is_some() {
+            DataDrain::Pending
+        } else {
+            DataDrain::Drained
+        };
+        Ok(())
     }
 
-    /// Drain one original software FIFO owner; caller disposes untracked
-    /// packets outside Core and wakes the terminal notification worker.
-    pub(crate) fn drain(&mut self, id: InterfaceId) -> dispatch::Result<Option<Joined>> {
+    /// Drain one original software FIFO owner from a closed association.
+    /// The terminal worker calls this under Core, then disposes untracked
+    /// packets outside it. A live or not-yet-closed peer is never drained.
+    fn drain(&mut self, id: InterfaceId) -> dispatch::Result<Option<Joined>> {
         if self.faulted.is_some() {
-            return Err(dispatch::Error::BUSY);
+            return Err(dispatch::Error::PROTOCOL);
         }
         let owner = Self::find(&self.stations, id.wire())?;
-        if owner.activation.is_some() {
-            return Err(dispatch::Error::BUSY);
+        if owner.activation.is_some() || owner.data_drain != DataDrain::Pending {
+            return Err(dispatch::Error::PROTOCOL);
         }
         let Some(peer) = owner.peer.as_ref() else {
-            return Ok(None);
+            return Err(dispatch::Error::PROTOCOL);
         };
         for link in owner.links.iter().flatten() {
             if let Some(packet) = link
@@ -4028,18 +4191,58 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 })));
             }
         }
+        Self::find_mut(&mut self.stations, id.wire())?.data_drain = DataDrain::Drained;
+        self.wake_terminal_capacity();
         Ok(None)
+    }
+
+    /// Find a closed original peer and retire one packet. Empty closed
+    /// queues clear their software-drain gate; armed hardware receipts
+    /// remain with the physical owner and still prevent peer retirement.
+    pub(crate) fn drain_next(&mut self) -> dispatch::Result<DrainPass> {
+        let Some(id) = self
+            .stations
+            .iter()
+            .flatten()
+            .find(|owner| owner.data_drain == DataDrain::Pending)
+            .map(|owner| owner.id)
+        else {
+            return Ok(DrainPass::Idle);
+        };
+        Ok(match self.drain(id)? {
+            Some(joined) => DrainPass::Packet(joined),
+            // Clearing the gate is a real lifecycle transition even for
+            // an empty FIFO. Wake a peer retirement waiting on it.
+            None => DrainPass::Drained,
+        })
     }
 
     /// Retire the shared peer only after its original queues and physical
     /// accounts joined. Native key/MLME/RF owners still require their own
     /// acknowledged retirement; no synthetic device fence is provided here.
-    pub(crate) fn retire_peer(&mut self, id: InterfaceId) -> dispatch::Result<()> {
+    pub(crate) fn retire_peer(
+        &mut self,
+        id: InterfaceId,
+        expected: mlme::ConnectionId,
+    ) -> dispatch::Result<()> {
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
-        if owner.activation.is_some() || self.faulted.is_some() {
+        if owner.native.current() != Some(expected) {
+            return Err(dispatch::Error::STALE);
+        }
+        if owner.activation.is_some()
+            || owner.data_drain != DataDrain::Drained
+            || self.faulted.is_some()
+            || self.statuses.owns_interface(id)
+        {
             return Err(dispatch::Error::BUSY);
         }
-        let peer = owner.peer.as_ref().ok_or(dispatch::Error::STALE)?;
+        let Some(peer) = owner.peer.as_ref() else {
+            return if owner.links.iter().all(Option::is_none) {
+                Ok(())
+            } else {
+                Err(dispatch::Error::PROTOCOL)
+            };
+        };
         for slot in owner.links.iter_mut() {
             if let Some(link) = slot {
                 link.queues
@@ -4252,14 +4455,18 @@ where
             .map_err(|_| EIO)?
             .ok_or(EIO)?;
         let (packet, terminal) = packet.retire();
-        match self.join_completed(Completed {
+        let joined = self.join_completed(Completed {
             packet: Frame {
                 packet,
                 evidence: Retirement::NeverVisible,
             },
             terminal,
             acked: false,
-        }) {
+        });
+        if !matches!(joined, Joined::Fault) {
+            self.wake_credit();
+        }
+        match joined {
             Joined::Release(completed) => Ok(Some(completed.packet.packet)),
             Joined::Status => Ok(None),
             Joined::Management(..) | Joined::Fault => Err(EIO),
