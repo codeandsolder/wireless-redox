@@ -809,6 +809,33 @@ fn report_transaction_binds_correction_to_original_input_and_completed_owner() -
         .ok_or("mixed input and foreign residual must not start a report")?;
     assert_eq!(history.residual(), None);
 
+    // Class 8 plus flag ten uses the separate preparation branch in
+    // the original firmware even with an otherwise coherent ordinary PHY.
+    // Neither that branch nor a nonzero bank may start this executor.
+    let mut special = input;
+    special.report.metadata = (special.report.metadata & !0x03c0) | (8 << 6);
+    assert!(
+        ReportTransaction::new(
+            owner,
+            special,
+            EngineHistory::from_residual(EPOCH, 0),
+            20_000
+        )
+        .is_err()
+    );
+    let mut other = input;
+    other.report.metadata |= 0x4000;
+    assert!(
+        ReportTransaction::new(owner, other, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .is_err()
+    );
+    other = input;
+    other.physical = 1;
+    assert!(
+        ReportTransaction::new(owner, other, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .is_err()
+    );
+
     let mut wrong = input;
     wrong.phy.words[3] |= 1 << 22;
     assert!(

@@ -65,6 +65,32 @@ fn bank_geometry_matches_stock_enable_and_host_only_idle_capture() -> Result<(),
     assert_eq!(second_phy.enable(true)[0].address(), 0x8308_0004);
     assert_eq!(second_phy.indexed_ports(), [0x831a_5e64, 0x831a_5e68]);
     assert_eq!(second_phy.availability(), 0x831a_5e88);
+    // The original helper e00ac9a0 uses the logical bank, while
+    // e00ac8ca shifts its separate physical argument by 20 bits.
+    assert_eq!(
+        banks.timing_ports(),
+        [
+            0x8308_0cb0,
+            0x8308_0cb4,
+            0x8308_0cb8,
+            0x8308_0cbc,
+            0x8308_0cc0,
+            0x8308_0cc4,
+            0x8308_0cc8,
+            0x8308_1000
+        ]
+    );
+    assert_eq!(
+        banks.front_end_ports(),
+        [0x8308_0c40, 0x8308_0ce8, 0x8308_0cc8]
+    );
+    assert_eq!(other.timing_ports()[6], 0x8309_0cc8);
+    assert_eq!(other.front_end_ports(), banks.front_end_ports());
+    assert_eq!(second_phy.timing_ports(), banks.timing_ports());
+    assert_eq!(
+        second_phy.front_end_ports(),
+        [0x8318_0c40, 0x8318_0ce8, 0x8318_0cc8]
+    );
     assert_eq!(Banks::BUSY_STATUS, 0x830a_5e88);
     // e00ac346: BFOZ (0,4) maps input a2=1 to bit 4, while
     // BFOZ (1,3) inserts a3 in bits 3:1. The preceding ANDI -31
@@ -87,16 +113,17 @@ fn bank_geometry_matches_stock_enable_and_host_only_idle_capture() -> Result<(),
 
 #[test]
 fn decode_captured_phy_input_before_stock_correction() -> Result<(), String> {
-    // First latched record of 2z2UN7; exact firmware fields were retained
-    // in the workspace before loading the coefficients.
+    // PHY from the first latched record of 2z2UN7; exact firmware
+    // fields were retained in the workspace before loading coefficients.
+    // Representative ordinary header from the actual host-route captures.
     let report = TimingInput {
-        flags: 0,
+        flags: 0x2700,
         selector: 96,
         code: 0,
         metadata: 0x0340,
         header: 0x0102,
         address: [0; 6],
-        optional: None,
+        optional: Some(0),
         input_ticks: 0,
         timing_metadata: 0,
         trailing_metadata: [0; 4],
@@ -133,6 +160,46 @@ fn decode_captured_phy_input_before_stock_correction() -> Result<(), String> {
         .ok_or("coherent flagged report")?;
     assert!(flagged.retained_flag);
     assert_eq!(flagged.paths, 2);
+
+    // Original control-flow cases: class 13 follows ordinary preparation
+    // even with the optional flag; class 8 permits absent bit 9 but does
+    // not bypass special preparation. Class 5 has a different readiness
+    // routine. These are geometry checks, not permission to access MMIO.
+    for (class, flags, ordinary) in [
+        (13, 0x0600, true),
+        (13, 0x0400, false),
+        (13, 0x0200, true),
+        (8, 0, true),
+        (8, 0x0400, false),
+        (8, 0x0600, false),
+        (5, 0x0200, false),
+        (5, 0x0600, false),
+        (0, 0x0200, true),
+        (0, 0x0600, false),
+        (0, 0, false),
+        (15, 0x0200, true),
+    ] {
+        let report = TimingInput {
+            metadata: class << 6,
+            flags,
+            optional: (flags & 0x400 != 0).then_some(0),
+            ..report
+        };
+        assert_eq!(
+            EngineInput::decode(report, phy, 0, 0x0101_0000, 0x801f_945a, 0x2002_0c00).is_some(),
+            ordinary,
+            "class {class}, flags {flags:#x}"
+        );
+    }
+    // Different logical/physical register addresses are not duplicate
+    // observations. Their values may differ; the transaction still rejects
+    // unqualified nonzero bank execution independently.
+    let other = TimingInput {
+        metadata: report.metadata | 0x4000,
+        ..report
+    };
+    assert!(EngineInput::decode(other, phy, 0, 0x0101_0000, 0x801f_945a, 0x2302_0c00).is_some());
+    assert!(EngineInput::decode(report, phy, 1, 0x0101_0000, 0x801f_945a, 0x2302_0c00).is_some());
     Ok(())
 }
 

@@ -2097,3 +2097,53 @@ fresh physical module/production backend qualification of generic methods.
 
 Final fixture regression: 28 base, 15 engine and 20 transaction tests
 passed, strict affected Clippy, formatting and diff checks passed.
+
+### Original report dispatch and bank-specific read provenance — 2026-12-10
+
+Original e0060c8c, e0061302 and e0061392..e006143a control
+flow was rechecked against selector-decoded.txt. The BFOZ insertion
+(2,5) after shift right six produces `(metadata >> 6 & 15) << 2`.
+The ordinary parser checks the ready operation (ROM dispatch 8293b8
+= 82b4cc, logical RMAC field group 13/14 offset 2c3, 101 bounded
+read attempts), then accepts flag bit nine or classes five/eight.
+Class five invokes separate e00607a4 (ROM dispatch 8294cc =
+84587a, 1001 bounded checks) and sets workspace 16b, which can
+replace the request via e006074c. That class is not yet a qualified
+ordinary input. Class thirteen bypasses the special preparation;
+other classes with flag bit ten take e00612c6/e006117a instead of
+ordinary bank enable and return preparation code two. e0061404
+bypasses the TOAE fine engine for code two even if PHY format is
+ordinary. Native geometry decoding now rejects that special path,
+class five and missing flag-nine outside class eight. Real ready,
+route and MCU exclusion still require backend ownership.
+
+All 74 native receipts (including warm-ups) have class thirteen,
+flags 2700, metadata 0340 (69) or 034c (5), and request header
+0102 (67) or 0502 (7). No class-five or special report physical
+acceptance inferred. Synthetic control-flow cases cover class 5,
+8, 13 and other classes with and without both relevant flags; real
+transaction tests reject special preparation before any MMIO.
+
+The latched PHY input helpers e00ac9a0/e00ac97c/e00ac98e use
+logical selector: 83080cb0..83080cc8/83081000 or their +10000
+bank-one counterparts. The front-end helpers e00ac736/e00ac8b8/
+e00ac8ca instead shift their physical argument by 20 bits:
+83080c40/83080ce8/83080cc8 or +100000. Banks now exposes both
+original address sets; duplicate-read agreement is required only
+when the two addresses alias. The production executor remains
+restricted to logical and physical zero (other bank reset/ownership
+not qualified). The geometry decoder does not conflate distinct
+registers or imply a new runnable band. 35 affected engine and
+transaction tests and strict Clippy passed with managed sccache;
+formatting and diff checks passed.
+
+A further read-only stock-control trial on channel 11 was planned
+with atomic Wyse/Asus lease. The unprivileged invocation exited at
+runuser, and the authorized sudo runner returned password required.
+No capture or RF change occurred; lease released. Older 112-word
+post-only snapshots (five stock captures, 640 records each) contain
+four distinct apparently held coarse values, none flagged, but do
+not provide the required pre/post coherence. Current two bracketed
+stock captures still provide six coherent unflagged latches and
+no flagged stock condition. A new privileged stock run is required
+to extend that comparison; no fitted correction or calibrated range.
