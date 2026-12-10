@@ -705,13 +705,16 @@ mod bound {
         Ok(())
     }
 
-    #[test]
-    fn firmware_restart_preserves_linux_leases_and_rejects_stale_boots() -> Result<(), String> {
+    fn wave7_binding_fixture() -> Result<
+        (
+            wireless_ath12k::platform_group::Topology,
+            [wireless_ath12k::platform_group::Binding; 2],
+        ),
+        String,
+    > {
         use wireless_ath12k::{
             ce_hw::Chip,
-            platform_group::{
-                Binding, BindingPhase, Bindings, BootProgress, Node, NodeId, Topology,
-            },
+            platform_group::{Binding, Node, NodeId, Topology},
             radio_profile::Wave7Rf,
         };
         let node_a = NodeId(A.device);
@@ -744,6 +747,16 @@ mod bound {
             boot: B,
             firmware_mlo: Some(true),
         };
+        Ok((topology, [first, second]))
+    }
+
+    #[test]
+    fn firmware_restart_preserves_linux_leases_and_rejects_stale_boots() -> Result<(), String> {
+        use wireless_ath12k::{
+            platform_group::{Binding, BindingPhase, Bindings, BootProgress},
+            radio_profile::Wave7Rf,
+        };
+        let (topology, [first, second]) = wave7_binding_fixture()?;
         let mut leases = Bindings::new(topology);
         assert!(check(leases.admit(second))?.is_none());
         let inventory = check(leases.admit(first))?.ok_or("incomplete topology")?;
