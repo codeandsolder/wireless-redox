@@ -13,11 +13,13 @@ use wireless_mac80211::{
     mlme::{self, AuthOwner, Effect, RequestKind, Security, Work, topology},
     pmf::Admitted,
     rx_fragments::PacketNumber,
-    rx_security::{BipAlgorithm, BipKeys, Install, Outcome as KeyOutcome, Proof, Scope, Traffic},
+    rx_security::{
+        BipAlgorithm, BipKeys, Install, KeyTables, Outcome as KeyOutcome, Proof, Scope, Traffic,
+    },
 };
 use wireless_mt7925::{
     mac_rx::{Aggregate, Metadata, Payload, Security as RxSecurity},
-    management_rx::{Binding, Capture, Error, Source},
+    management_rx::{Binding, Capture, Error, IntegrityEpochs, Source},
     rx_admission::Link,
     rx_normalize::{Context, Format},
     session::Epoch,
@@ -170,12 +172,38 @@ fn receive(
         now,
     )
 }
+const EMPTY_KEYS: KeyTables<'static, [u8; 16]> = KeyTables {
+    pairwise: None,
+    group: None,
+};
+
+fn capture_rx<K>(
+    source: Source,
+    rx: &Metadata,
+    bytes: &[u8],
+    keys: &KeyTables<'_, K>,
+) -> Result<Capture, Error> {
+    let header = Frame::parse(bytes).map_err(|_| Error::Header)?.header();
+    Capture::new(
+        source,
+        EPOCH,
+        rx,
+        FORMAT,
+        header,
+        keys,
+        IntegrityEpochs::default(),
+    )
+}
+
 fn capture(source: Source, link: Link, bytes: &[u8]) -> TestResult<Capture> {
-    let header = check(Frame::parse(bytes))?.header();
-    check(Capture::new(source, EPOCH, &metadata(link), FORMAT, header))
+    check(capture_rx(source, &metadata(link), bytes, &EMPTY_KEYS))
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one original authentication and stale-source lifecycle"
+)]
 fn authentication_routes_before_data_association_and_rejects_stale_sources() -> TestResult {
     let (mut registry, interface, link, mut native, prep) = fixture()?;
     let old = check(Source::new(&registry, link))?;
@@ -188,13 +216,7 @@ fn authentication_routes_before_data_association_and_rejects_stale_sources() -> 
     let original = capture(old, link, &auth)?;
     let mut wrong_channel = metadata(link);
     wrong_channel.channel.number = 40;
-    let wrong = check(Capture::new(
-        old,
-        EPOCH,
-        &wrong_channel,
-        FORMAT,
-        &auth[..24],
-    ))?;
+    let wrong = check(capture_rx(old, &wrong_channel, &auth, &EMPTY_KEYS))?;
     let plain = admitted(&auth, None)?;
     assert_eq!(
         receive(binding, wrong, &mut native, &plain, 2),
@@ -203,11 +225,27 @@ fn authentication_routes_before_data_association_and_rejects_stale_sources() -> 
     let mut damaged = metadata(link);
     damaged.raw[3] |= 1 << 24;
     assert_eq!(
-        Capture::new(old, EPOCH, &damaged, FORMAT, &auth[..24]),
+        Capture::new(
+            old,
+            EPOCH,
+            &damaged,
+            FORMAT,
+            &auth[..24],
+            &EMPTY_KEYS,
+            IntegrityEpochs::default()
+        ),
         Err(Error::Hardware)
     );
     assert_eq!(
-        Capture::new(old, EPOCH, &metadata(link), Format::Ethernet, &auth[..24]),
+        Capture::new(
+            old,
+            EPOCH,
+            &metadata(link),
+            Format::Ethernet,
+            &auth[..24],
+            &EMPTY_KEYS,
+            IntegrityEpochs::default(),
+        ),
         Err(Error::Hardware)
     );
     let mut substituted = auth.clone();
@@ -277,7 +315,7 @@ fn authentication_routes_before_data_association_and_rejects_stale_sources() -> 
     Ok(())
 }
 
-fn proof(scope: Scope) -> TestResult<Proof> {
+fn proof(scope: Scope) -> TestResult<(Proof, IntegrityEpochs)> {
     let mut keys = check(BipKeys::new_management(scope, true))?;
     let mut proposed = Some([0x42; 16]);
     let mut retired = None;
@@ -294,7 +332,8 @@ fn proof(scope: Scope) -> TestResult<Proof> {
     ))?;
     // The test supplies trusted cryptographic admission at the same
     // boundary as the real PMF provider, not an RXD decrypted flag.
-    check(keys.commit_authenticated(replay))
+    let proof = check(keys.commit_authenticated(replay))?;
+    Ok((proof, check(IntegrityEpochs::capture(scope, &keys))?))
 }
 
 #[test]
@@ -302,40 +341,26 @@ fn group_management_replay_uses_shared_link_not_wcid_lifetime() -> TestResult {
     let (registry, interface, link, mut native, prep) = fixture()?;
     let source = check(Source::new(&registry, link))?;
     let binding = check(Binding::new(source, interface, &native))?;
-    check(native.prepared(prep, true, 1))?;
-    let auth = frame(11, false, &[0, 0, 2, 0, 0, 0]);
-    let Work::MarkAuthenticated(mark) = check(receive(
-        binding,
-        capture(source, link, &auth)?,
-        &mut native,
-        &admitted(&auth, None)?,
-        2,
-    ))?
-    .work
-    else {
-        return Err("auth".into());
-    };
-    check(native.authenticated(mark, true, 3))?;
-    let assoc = frame(1, false, &[1, 0, 0, 0, 7, 0xc0]);
-    let Work::InstallAssociation(install, _) = check(receive(
-        binding,
-        capture(source, link, &assoc)?,
-        &mut native,
-        &admitted(&assoc, None)?,
-        4,
-    ))?
-    .work
-    else {
-        return Err("association".into());
-    };
-    check(native.installed(install, true, 5))?;
-    assert!(native.connected());
+    establish(binding, source, link, &mut native, prep)?;
+    verify_protected_beacon(binding, source, link, &mut native)?;
     let deauth = frame(12, true, &[3, 0]);
-    let original = capture(source, link, &deauth)?;
-    let wrong = proof(Scope::Group {
+    let (wrong, _) = proof(Scope::Group {
         peer: PEER,
         link: link.station.incarnation,
     })?;
+    let (right, epochs) = proof(Scope::Group {
+        peer: PEER,
+        link: LIFETIME,
+    })?;
+    let original = check(Capture::new(
+        source,
+        EPOCH,
+        &metadata(link),
+        FORMAT,
+        &deauth[..24],
+        &EMPTY_KEYS,
+        epochs,
+    ))?;
     assert!(matches!(
         receive(
             binding,
@@ -344,13 +369,9 @@ fn group_management_replay_uses_shared_link_not_wcid_lifetime() -> TestResult {
             &admitted(&deauth, Some(wrong))?,
             6
         ),
-        Err(Error::Mlme(mlme::Error::Stale))
+        Err(Error::Protection)
     ));
     assert!(native.connected());
-    let right = proof(Scope::Group {
-        peer: PEER,
-        link: LIFETIME,
-    })?;
     assert!(matches!(
         check(receive(
             binding,
@@ -363,6 +384,172 @@ fn group_management_replay_uses_shared_link_not_wcid_lifetime() -> TestResult {
         Work::Drain(_, _)
     ));
     assert!(!native.connected());
+    Ok(())
+}
+
+fn establish(
+    binding: Binding,
+    source: Source,
+    link: Link,
+    native: &mut mlme::Station,
+    prep: mlme::Ticket,
+) -> TestResult {
+    check(native.prepared(prep, true, 1))?;
+    let auth = frame(11, false, &[0, 0, 2, 0, 0, 0]);
+    let Work::MarkAuthenticated(mark) = check(receive(
+        binding,
+        capture(source, link, &auth)?,
+        native,
+        &admitted(&auth, None)?,
+        2,
+    ))?
+    .work
+    else {
+        return Err("auth".into());
+    };
+    check(native.authenticated(mark, true, 3))?;
+    let assoc = frame(1, false, &[1, 0, 0, 0, 7, 0xc0]);
+    let Work::InstallAssociation(install, _) = check(receive(
+        binding,
+        capture(source, link, &assoc)?,
+        native,
+        &admitted(&assoc, None)?,
+        4,
+    ))?
+    .work
+    else {
+        return Err("association".into());
+    };
+    check(native.installed(install, true, 5))?;
+    assert!(native.connected());
+    Ok(())
+}
+
+#[test]
+fn associated_actions_share_physical_slot_but_not_mlme_completion() -> TestResult {
+    use wireless_mac80211::rx_security::{Algorithm, Keys};
+    use wireless_mt7925::management_tx::{Error as TxError, Purpose, Slot};
+    let (registry, interface, link, mut native, prep) = fixture()?;
+    let source = check(Source::new(&registry, link))?;
+    let binding = check(Binding::new(source, interface, &native))?;
+    let body = [3, 1, 7, 0, 0, 2, 4, 0, 0];
+    let mut bytes = tx_frame(13, &body)?;
+    let mut slot = Slot::default();
+    assert_eq!(
+        slot.reserve_action(binding, &native, None, &body, &bytes),
+        Err(TxError::Stale)
+    );
+    establish(binding, source, link, &mut native, prep)?;
+    let mut keys = Keys::new(Scope::Pairwise { peer: PEER }, false);
+    let Install::Program(op) =
+        check(keys.stage(0, Algorithm::Ccmp128, None, &mut Some([1; 16]), &mut None))?
+    else {
+        return Err("install".into());
+    };
+    check(keys.finish_install(op, KeyOutcome::Accepted))?;
+    let epoch = keys.epoch(0).ok_or("epoch")?;
+    assert_eq!(
+        slot.reserve_action(binding, &native, Some(epoch), &body, &bytes),
+        Err(TxError::Frame)
+    );
+    bytes[1] |= 0x40;
+    assert_eq!(
+        slot.reserve_action(binding, &native, None, &body, &bytes),
+        Err(TxError::Frame)
+    );
+    let mut wrong = bytes.clone();
+    wrong[26] ^= 1;
+    assert_eq!(
+        slot.reserve_action(binding, &native, Some(epoch), &body, &wrong),
+        Err(TxError::Frame)
+    );
+    let receipt = check(slot.reserve_action(binding, &native, Some(epoch), &body, &bytes))?;
+    assert!(matches!(receipt.purpose(), Purpose::Action { key: Some(key), .. } if key == epoch));
+    assert_eq!(slot.finish(receipt, true), Err(TxError::Phase));
+    check(slot.arm(receipt, binding, &mut native))?;
+    assert_eq!(
+        slot.reserve_action(binding, &native, Some(epoch), &body, &bytes),
+        Err(TxError::Busy)
+    );
+    check(slot.rollback(receipt, &mut native))?;
+    check(slot.arm(receipt, binding, &mut native))?;
+    check(slot.finish(receipt, true))?;
+    assert!(native.connected());
+    let replacement = check(slot.reserve_action(binding, &native, Some(epoch), &body, &bytes))?;
+    assert_ne!(replacement, receipt);
+    assert_eq!(slot.finish(receipt, true), Err(TxError::Stale));
+    check(slot.finish(replacement, false))?;
+    assert!(native.connected());
+    Ok(())
+}
+
+fn verify_protected_beacon(
+    binding: Binding,
+    source: Source,
+    link: Link,
+    native: &mut mlme::Station,
+) -> TestResult {
+    use wireless_mac80211::{bip, pmf};
+    struct Tag;
+    impl bip::Crypto<[u8; 16]> for Tag {
+        type Error = ();
+        fn tag(
+            &mut self,
+            _: BipAlgorithm,
+            _: &[u8; 16],
+            _: bip::Input<'_>,
+        ) -> Result<[u8; 16], ()> {
+            Ok([0; 16])
+        }
+    }
+    let scope = Scope::Group {
+        peer: link.peer,
+        link: link.lifetime,
+    };
+    let mut keys = check(BipKeys::new_management(scope, true))?;
+    let mut proposed = Some([0x42; 16]);
+    let Install::Program(op) =
+        check(keys.stage(6, BipAlgorithm::Cmac128, None, &mut proposed, &mut None))?
+    else {
+        return Err("install BIGTK".into());
+    };
+    check(keys.finish_install(op, KeyOutcome::Accepted))?;
+    let mut body = vec![0; 12];
+    body.extend([76, 16, 6, 0, 1, 0, 0, 0, 0, 0]);
+    body.extend([0; 8]);
+    let bytes = frame(8, true, &body);
+    let captured = check(Capture::new(
+        source,
+        EPOCH,
+        &metadata(link),
+        FORMAT,
+        &bytes[..24],
+        &EMPTY_KEYS,
+        check(IntegrityEpochs::capture(scope, &keys))?,
+    ))?;
+    let policy = pmf::Peer::Known {
+        associated: true,
+        pmf: true,
+        pairwise_required: true,
+        beacon_required: true,
+        encrypted_association: false,
+    };
+    let admitted = check(captured.admit_integrity(&bytes, policy, CHANNEL, &mut keys, &mut Tag))?;
+    assert_eq!(admitted.body, &[0; 12]);
+    assert_eq!(
+        admitted.proof.as_ref().ok_or("BIGTK proof")?.identity(),
+        op.identity()
+    );
+    assert_eq!(
+        check(receive(binding, captured, native, &admitted, 6))?,
+        Effect::NONE
+    );
+    assert!(native.connected());
+    assert!(
+        captured
+            .admit_integrity(&bytes, policy, CHANNEL, &mut keys, &mut Tag)
+            .is_err()
+    );
     Ok(())
 }
 
@@ -474,8 +661,11 @@ fn split_tx_rollback_restores_prepublication_state() -> TestResult {
     check(slot.reserve(next, binding, &native, &bytes))?;
     check(slot.arm(next, binding, &mut native))?;
     check(slot.finish(next, true))?;
-    check(native.tx_status(next.ticket(), true, 5))?;
-    assert!(Receipt::new(binding, &native, next.ticket()).is_err());
+    let wireless_mt7925::management_tx::Purpose::Mlme(next_ticket, _) = next.purpose() else {
+        return Err("MLME receipt".into());
+    };
+    check(native.tx_status(next_ticket, true, 5))?;
+    assert!(Receipt::new(binding, &native, next_ticket).is_err());
     Ok(())
 }
 
@@ -556,5 +746,376 @@ fn fils_association_requires_a_protected_transport() -> TestResult {
             Err(Error::Protection)
         );
     }
+    Ok(())
+}
+
+fn reject_wrong_management<K>(
+    source: Source,
+    rx: &Metadata,
+    bytes: &[u8],
+    peer: wireless_mac80211::pmf::Peer,
+    tables: &mut KeyTables<'_, K>,
+    identity: wireless_mac80211::rx_security::Identity,
+) -> TestResult {
+    let arrival = check(capture_rx(source, rx, bytes, tables))?;
+    let mut wrong_channel = CHANNEL;
+    wrong_channel.number = 40;
+    assert!(matches!(
+        arrival.admit_hardware(bytes, peer, wrong_channel, tables),
+        Err(Error::Channel)
+    ));
+    let mut foreign = bytes.to_vec();
+    foreign[10] ^= 4;
+    assert!(matches!(
+        arrival.admit_hardware(&foreign, peer, CHANNEL, tables),
+        Err(Error::Header)
+    ));
+    assert_eq!(
+        check(tables.get(Scope::Pairwise { peer: PEER }))?.floor(identity, Traffic::Management),
+        Ok(PacketNumber::new(0))
+    );
+    // Invalid plaintext classes and truncated bodies do not consume PN.
+    let mut invalid = frame(11, false, &[0; 6]);
+    invalid[1] |= 0x40;
+    let invalid_capture = check(capture_rx(source, rx, &invalid, tables))?;
+    assert!(
+        invalid_capture
+            .admit_hardware(&invalid, peer, CHANNEL, tables)
+            .is_err()
+    );
+    assert!(
+        arrival
+            .admit_hardware(&bytes[..25], peer, CHANNEL, tables)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn decrypted_management_uses_arrival_epoch_and_independent_replay() -> TestResult {
+    use wireless_mac80211::{
+        pmf::Peer,
+        rx_security::{Algorithm, Keys},
+    };
+    let (registry, _, link, _, _) = fixture()?;
+    let source = check(Source::new(&registry, link))?;
+    let peer = Peer::Known {
+        associated: true,
+        pmf: true,
+        pairwise_required: true,
+        beacon_required: false,
+        encrypted_association: false,
+    };
+    for (cipher, algorithm) in [
+        (4, Algorithm::Ccmp128),
+        (9, Algorithm::Ccmp128),
+        (10, Algorithm::Ccmp256),
+        (11, Algorithm::Gcmp128),
+        (12, Algorithm::Gcmp256),
+    ] {
+        let mut keys = Keys::new(Scope::Pairwise { peer: PEER }, false);
+        let mut proposed = Some(vec![0x42; algorithm.key_bytes()]);
+        let mut retired = None;
+        let Install::Program(op) =
+            check(keys.stage(0, algorithm, None, &mut proposed, &mut retired))?
+        else {
+            return Err("key program".into());
+        };
+        check(keys.finish_install(op, KeyOutcome::Accepted))?;
+        let identity = op.identity();
+        let data = check(keys.preflight(
+            identity,
+            Traffic::NonQos,
+            &[PacketNumber::new(100).ok_or("PN")?],
+        ))?;
+        let _ = check(keys.commit_authenticated(data))?;
+        let mut tables = KeyTables {
+            pairwise: Some(&mut keys),
+            group: None,
+        };
+        let mut bytes = frame(12, false, &[3, 0]);
+        bytes[1] |= 0x40;
+        let mut rx = metadata(link);
+        rx.security = RxSecurity {
+            cipher,
+            decrypted: true,
+            pn: Some([0, 0, 0, 0, 0, 9]),
+            ..rx.security
+        };
+        let arrival = check(capture_rx(source, &rx, &bytes, &tables))?;
+        reject_wrong_management(source, &rx, &bytes, peer, &mut tables, identity)?;
+        let admitted = check(arrival.admit_hardware(&bytes, peer, CHANNEL, &mut tables))?;
+        assert_eq!(admitted.body, &[3, 0]);
+        assert_eq!(
+            admitted.proof.ok_or("proof")?.traffic(),
+            Traffic::Management
+        );
+        assert!(
+            arrival
+                .admit_hardware(&bytes, peer, CHANNEL, &mut tables)
+                .is_err()
+        );
+        rx.security.pn = Some([0, 0, 0, 0, 0, 10]);
+        let old = check(capture_rx(source, &rx, &bytes, &tables))?;
+        let keys = check(tables.get_mut(Scope::Pairwise { peer: PEER }))?;
+        let reprogram = check(keys.reprogram_quiesced(identity))?;
+        check(keys.finish_install(reprogram, KeyOutcome::Accepted))?;
+        assert!(
+            old.admit_hardware(&bytes, peer, CHANNEL, &mut tables)
+                .is_err()
+        );
+        assert_eq!(
+            check(tables.get(Scope::Pairwise { peer: PEER }))?.floor(identity, Traffic::Management),
+            Ok(PacketNumber::new(9))
+        );
+        let current = check(capture_rx(source, &rx, &bytes, &tables))?;
+        check(current.admit_hardware(&bytes, peer, CHANNEL, &mut tables))?;
+        assert_eq!(
+            check(tables.get(Scope::Pairwise { peer: PEER }))?.floor(identity, Traffic::NonQos),
+            Ok(PacketNumber::new(100))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn decrypted_management_requires_descriptor_evidence() -> TestResult {
+    use wireless_mac80211::{
+        pmf::Peer,
+        rx_security::{Algorithm, Keys},
+    };
+    let (registry, _, link, _, _) = fixture()?;
+    let source = check(Source::new(&registry, link))?;
+    let peer = Peer::Known {
+        associated: true,
+        pmf: true,
+        pairwise_required: true,
+        beacon_required: false,
+        encrypted_association: false,
+    };
+    let mut keys = Keys::new(Scope::Pairwise { peer: PEER }, false);
+    let mut proposed = Some([0x42; 16]);
+    let mut retired = None;
+    let Install::Program(op) =
+        check(keys.stage(0, Algorithm::Ccmp128, None, &mut proposed, &mut retired))?
+    else {
+        return Err("key program".into());
+    };
+    check(keys.finish_install(op, KeyOutcome::Accepted))?;
+    let mut tables = KeyTables {
+        pairwise: Some(&mut keys),
+        group: None,
+    };
+    let mut bytes = frame(12, false, &[3, 0]);
+    bytes[1] |= 0x40;
+    let mut rx = metadata(link);
+    rx.security = RxSecurity {
+        cipher: 4,
+        decrypted: true,
+        ..rx.security
+    };
+    rx.security.pn = None;
+    assert_eq!(
+        capture_rx(source, &rx, &bytes, &tables),
+        Err(Error::Protection)
+    );
+    rx.security.pn = Some([0, 0, 0, 0, 0, 11]);
+    rx.security.icv_error = true;
+    assert_eq!(
+        capture_rx(source, &rx, &bytes, &tables),
+        Err(Error::Hardware)
+    );
+    rx.security.icv_error = false;
+    rx.security.decrypted = false;
+    let raw = check(capture_rx(source, &rx, &bytes, &tables))?;
+    assert!(
+        raw.admit_hardware(&bytes, peer, CHANNEL, &mut tables)
+            .is_err()
+    );
+
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one original queued frame, rekey, and replay lifecycle"
+)]
+fn deferred_integrity_authentication_cannot_cross_key_reprogramming() -> TestResult {
+    use wireless_mac80211::{bip, pmf};
+    struct Tag {
+        calls: usize,
+        fail: bool,
+    }
+    impl bip::Crypto<[u8; 16]> for Tag {
+        type Error = ();
+        fn tag(
+            &mut self,
+            _: BipAlgorithm,
+            _: &[u8; 16],
+            _: bip::Input<'_>,
+        ) -> Result<[u8; 16], ()> {
+            self.calls += 1;
+            if self.fail { Err(()) } else { Ok([0; 16]) }
+        }
+    }
+
+    let (registry, _, link, _, _) = fixture()?;
+    let source = check(Source::new(&registry, link))?;
+    let scope = Scope::Group {
+        peer: link.peer,
+        link: link.lifetime,
+    };
+    let mut keys = check(BipKeys::new_management(scope, true))?;
+    let policy = pmf::Peer::Known {
+        associated: true,
+        pmf: true,
+        pairwise_required: true,
+        beacon_required: false,
+        encrypted_association: false,
+    };
+    let mut body = vec![3, 0, 76, 16, 4, 0, 1, 0, 0, 0, 0, 0];
+    body.extend([0; 8]);
+    let bytes = frame(12, true, &body);
+    let mut rx = metadata(link);
+    rx.security.decrypted = false;
+    let capture = |keys: &BipKeys<[u8; 16]>| -> TestResult<Capture> {
+        check(Capture::new(
+            source,
+            EPOCH,
+            &rx,
+            FORMAT,
+            &bytes[..24],
+            &EMPTY_KEYS,
+            check(IntegrityEpochs::capture(scope, keys))?,
+        ))
+    };
+    let before_install = capture(&keys)?;
+    let mut key = Some([0x42; 16]);
+    let Install::Program(op) =
+        check(keys.stage(4, BipAlgorithm::Cmac128, None, &mut key, &mut None))?
+    else {
+        return Err("install".into());
+    };
+    check(keys.finish_install(op, KeyOutcome::Accepted))?;
+    let original = capture(&keys)?;
+    let mut crypto = Tag {
+        calls: 0,
+        fail: false,
+    };
+    let channel = rx.channel;
+    assert_eq!(
+        before_install
+            .admit_integrity(&bytes, policy, channel, &mut keys, &mut crypto)
+            .err(),
+        Some(Error::Protection)
+    );
+    assert_eq!(crypto.calls, 0);
+
+    let mut wrong = bytes.clone();
+    wrong[22] ^= 0x10;
+    assert_eq!(
+        original
+            .admit_integrity(&wrong, policy, channel, &mut keys, &mut crypto)
+            .err(),
+        Some(Error::Header)
+    );
+    assert_eq!(crypto.calls, 0);
+
+    // Reprogramming the same material changes its arrival-time epoch.
+    let reprogram = check(keys.reprogram_quiesced(op.identity()))?;
+    check(keys.finish_install(reprogram, KeyOutcome::Accepted))?;
+    assert_eq!(
+        original
+            .admit_integrity(&bytes, policy, channel, &mut keys, &mut crypto)
+            .err(),
+        Some(Error::Protection)
+    );
+    assert_eq!(crypto.calls, 0);
+    let current = capture(&keys)?;
+    crypto.fail = true;
+    assert!(
+        current
+            .admit_integrity(&bytes, policy, channel, &mut keys, &mut crypto)
+            .is_err()
+    );
+    assert_eq!(crypto.calls, 1);
+    crypto.fail = false;
+    let admitted = check(current.admit_integrity(&bytes, policy, channel, &mut keys, &mut crypto))?;
+    assert_eq!(admitted.body, &[3, 0]);
+    assert_eq!(admitted.proof.ok_or("BIP proof")?.identity(), op.identity());
+    assert!(
+        current
+            .admit_integrity(&bytes, policy, channel, &mut keys, &mut crypto)
+            .is_err()
+    );
+    assert_eq!(crypto.calls, 2);
+
+    // Neither a valid header nor a previously live key permits an
+    // unprotected group disconnect under the negotiated PMF policy.
+    let clear = frame(12, true, &[3, 0]);
+    let clear_capture = check(Capture::new(
+        source,
+        EPOCH,
+        &rx,
+        FORMAT,
+        &clear[..24],
+        &EMPTY_KEYS,
+        check(IntegrityEpochs::capture(scope, &keys))?,
+    ))?;
+    assert!(
+        clear_capture
+            .admit_integrity(&clear, policy, channel, &mut keys, &mut crypto)
+            .is_err()
+    );
+    assert_eq!(crypto.calls, 2);
+    Ok(())
+}
+
+#[test]
+fn management_protection_history_survives_removal_and_failed_rekey() -> TestResult {
+    use wireless_mac80211::rx_security::{Algorithm, Keys};
+
+    let mut keys = Keys::new(Scope::Pairwise { peer: PEER }, false);
+    let mut proposed = Some([0x42; 16]);
+    let mut retired = None;
+    let Install::Program(first) =
+        check(keys.stage(0, Algorithm::Ccmp128, None, &mut proposed, &mut retired))?
+    else {
+        return Err("first install".into());
+    };
+    assert!(!keys.has_programmed());
+    check(keys.finish_install(first, KeyOutcome::Rejected))?;
+    assert!(!keys.has_programmed());
+
+    let retry = check(keys.reprogram_quiesced(first.identity()))?;
+    check(keys.finish_install(retry, KeyOutcome::Accepted))?;
+    assert!(keys.has_programmed());
+    let removal = check(keys.begin_remove(retry.identity()))?;
+    check(keys.finish_remove(removal, KeyOutcome::Accepted))?;
+    assert!(keys.live(0).is_none());
+    assert!(keys.has_programmed());
+
+    let mut replacement = Some([0x43; 16]);
+    let Install::Program(next) =
+        check(keys.stage(0, Algorithm::Ccmp128, None, &mut replacement, &mut retired))?
+    else {
+        return Err("replacement".into());
+    };
+    check(keys.finish_install(next, KeyOutcome::Rejected))?;
+    assert!(keys.has_programmed());
+    let retry = check(keys.reprogram_quiesced(next.identity()))?;
+    check(keys.finish_install(retry, KeyOutcome::Unknown))?;
+    assert!(keys.has_programmed());
+
+    // A genuinely new association starts with a new table and no key
+    // history, not with the old association's blocked/replayed state.
+    let fresh = Keys::<[u8; 16]>::new(
+        Scope::Pairwise {
+            peer: PEER.saturating_add(1),
+        },
+        false,
+    );
+    assert!(!fresh.has_programmed());
     Ok(())
 }

@@ -117,7 +117,7 @@ pub enum Error {
     WrongSequence,
     /// The response carries the unsolicited-event indication.
     Unsolicited,
-    /// Returned unified result identifies another command.
+    /// The response belongs to another command or command namespace.
     WrongCommand,
 }
 
@@ -249,6 +249,9 @@ impl Command {
         }
         if packet[38] & 4 != 0 {
             return Err(Error::Unsolicited);
+        }
+        if (packet[38] & 2 != 0) != matches!(self, Self::Unified { .. }) {
+            return Err(Error::WrongCommand);
         }
         if patch {
             return Ok(Response::PatchStatus(packet[PATCH_STATUS_OFFSET]));

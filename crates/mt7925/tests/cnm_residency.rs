@@ -21,6 +21,7 @@ const PRESENT: [u8; 12] = [0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0];
 
 const fn event(payload: &[u8]) -> Event<'_> {
     Event {
+        ring: wireless_mt7925::pci::RingKind::RxMcu,
         id: 0x29,
         extended_id: 0,
         sequence: 0,
@@ -113,6 +114,13 @@ fn raw_fields_and_unknown_records_remain_distinct() -> Result<(), String> {
         );
     }
     assert_eq!(cnm_residency::decode(Event { id: 14, ..input }), Ok(None));
+    assert_eq!(
+        cnm_residency::decode(Event {
+            options: 4,
+            ..input
+        }),
+        Ok(None)
+    );
     assert_eq!(
         cnm_residency::decode(Event {
             options: 2,

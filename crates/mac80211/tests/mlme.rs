@@ -160,10 +160,13 @@ fn connect(sta: &mut Station, request: Request) -> Result<(ConnectionId, Link, T
     let link_owner = some(request.target.link(0))?;
     let (id, effect) = check(sta.start(request, 0))?;
     let prep = ticket(effect, Work::Prepare)?;
+    assert_eq!(sta.driver_work(prep), Ok(Work::Prepare(prep)));
     let auth = ticket(
         check(sta.prepared(prep, true, 1))?,
         Work::SendAuthentication,
     )?;
+    assert_eq!(sta.driver_work(auth), Err(Error::Stale));
+    assert_eq!(sta.driver_work(prep), Err(Error::Stale));
     let mark = ticket(
         receive(
             sta,
@@ -177,7 +180,9 @@ fn connect(sta: &mut Station, request: Request) -> Result<(ConnectionId, Link, T
         Work::MarkAuthenticated,
     )?;
     assert!(sta.tx_status(auth, true, 3).is_err());
+    assert_eq!(sta.driver_work(mark), Ok(Work::MarkAuthenticated(mark)));
     let assoc = assoc_ticket(check(sta.authenticated(mark, true, 3))?, None)?;
+    assert_eq!(sta.driver_work(mark), Err(Error::Stale));
     let (t, first) = install(receive(
         sta,
         source(id, link_owner, 0),
@@ -187,6 +192,7 @@ fn connect(sta: &mut Station, request: Request) -> Result<(ConnectionId, Link, T
         ASSOC_OK,
         4,
     )?)?;
+    assert_eq!(sta.driver_work(t), Ok(Work::InstallAssociation(t, first)));
     assert_eq!(first.links, 1);
     assert_eq!(first.aid.map(core::num::NonZeroU16::get), Some(7));
     assert!(sta.tx_status(assoc, true, 5).is_err());
@@ -411,14 +417,27 @@ fn exercise_port_revocation(
     let id = rx.connection;
     let port_ticket = port(check(sta.port(id, true, drain_or_deadline + 3))?, true)?;
     assert_eq!(
+        check(sta.pending_port_admission(port_ticket))?,
+        Admission::Data
+    );
+    assert_eq!(
         check(sta.port(id, false, drain_or_deadline + 4))?,
         Effect::NONE
     );
     assert_eq!(sta.admission(rx), Admission::ControlPort);
+    assert_eq!(
+        check(sta.pending_port_admission(port_ticket))?,
+        Admission::ControlPort
+    );
     let close = port(
         check(sta.port_result(port_ticket, true, drain_or_deadline + 5))?,
         false,
     )?;
+    assert_eq!(
+        check(sta.pending_port_admission(close))?,
+        Admission::ControlPort
+    );
+    assert!(sta.pending_port_admission(port_ticket).is_err());
     assert_eq!(sta.admission(rx), Admission::ControlPort);
     assert!(
         sta.port_result(port_ticket, true, drain_or_deadline + 6)
@@ -923,6 +942,54 @@ fn standalone_mlo_extends_exact_primary_and_gates_dormant_links() -> Test {
     check(sta.port_result(opening, true, 10))?;
     assert_eq!(sta.admission(source(id, primary, 0)), Admission::Data);
     assert_eq!(sta.admission(source(id, secondary, 3)), Admission::Closed);
+    check_secondary_management(&mut sta, id, primary, secondary)
+}
+
+fn check_secondary_management(
+    sta: &mut Station,
+    id: ConnectionId,
+    primary: Link,
+    secondary: Link,
+) -> Test {
+    // Dormant data link is still part of the associated management
+    // topology. Public/action/beacon ingress retains its exact link.
+    assert_eq!(
+        receive(
+            sta,
+            source(id, secondary, 3),
+            secondary.local,
+            secondary.peer,
+            13,
+            &[4, 0],
+            11
+        )?,
+        Effect::NONE
+    );
+    let mut beacon = [0; 36];
+    beacon[0] = 0x80;
+    beacon[4..10].fill(255);
+    beacon[10..16].copy_from_slice(&secondary.peer.bytes());
+    beacon[16..22].copy_from_slice(&secondary.peer.bytes());
+    let parsed = check(Frame::parse(&beacon))?;
+    let admitted = Admitted {
+        header: check(Header::parse(parsed))?,
+        wire_header: parsed.header(),
+        body: parsed.body(),
+        proof: None,
+    };
+    let mut scratch = Scratch {
+        multi_link: &mut [],
+        profile: &mut [],
+    };
+    assert_eq!(
+        check(sta.receive(source(id, secondary, 3), &admitted, &mut scratch, 12))?,
+        Effect::NONE
+    );
+    assert!(
+        sta.receive(source(id, primary, 0), &admitted, &mut scratch, 12)
+            .is_err()
+    );
+    assert!(sta.connected());
     Ok(())
 }
 

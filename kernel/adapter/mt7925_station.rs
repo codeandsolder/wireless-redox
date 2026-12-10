@@ -140,10 +140,33 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         operation: Operation,
     ) -> core::result::Result<Ticket, Failure> {
         let _operation = self.operation.lock();
-        if operation != Operation::Install {
-            self.status.quiesced(station)?;
+        let mut registry = self.registry.lock();
+        match operation {
+            Operation::Install => {}
+            Operation::Update => self.status.quiesced(station)?,
+            Operation::Remove => {
+                for member in registry.removal_dependencies(station)? {
+                    self.status.quiesced(member)?;
+                }
+            }
         }
-        Ok(self.registry.lock().begin(station, operation)?)
+        Ok(registry.begin(station, operation)?)
+    }
+
+    /// Reserve the original active pre-key peer without recycling its
+    /// status or link owner. All physical publication remains serialized
+    /// by the Port and station-operation gate.
+    #[inline(never)]
+    pub(crate) fn begin_advance(
+        &self,
+        station: Station,
+        next: control::StationState,
+    ) -> core::result::Result<Ticket, Failure> {
+        let _operation = self.operation.lock();
+        if !self.status.all_idle() {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        Ok(self.registry.lock().begin_advance(station, next)?)
     }
 
     pub(super) fn begin_interface(
@@ -233,15 +256,22 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         permit: Option<regulatory::Permit>,
     ) -> core::result::Result<(), Failure> {
         let _operation = self.operation.lock();
-        if ticket.operation() == Operation::Remove
-            && (context.offchannel.references(ticket.station())
-                || context.cqm.references(ticket.station()))
-        {
-            return Err(Failure::Kernel(EBUSY));
-        }
         let (plan, alias) = {
             let registry = self.registry.lock();
             let target = registry.target(ticket)?;
+            let alias = registry.grouped_broadcast(ticket)?;
+            if ticket.operation() == Operation::Remove {
+                for member in Iterator::chain(registry.removal_members(ticket.station())?, alias) {
+                    if context.offchannel.references(member) || context.cqm.references(member) {
+                        return Err(Failure::Kernel(EBUSY));
+                    }
+                }
+                for owner in
+                    Iterator::chain(registry.removal_dependencies(ticket.station())?, alias)
+                {
+                    self.status.quiesced(owner)?;
+                }
+            }
             if let station::Kind::Broadcast { interface } = target.kind() {
                 self.status.quiesced(interface)?;
                 for dependent in registry.records().filter(|record| {
@@ -252,26 +282,14 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
                     self.status.quiesced(dependent.station)?;
                 }
             }
-            if ticket.operation() == Operation::Remove
-                && let station::Kind::Peer { peer, .. } = target.kind()
-                && let Some(key) = registry.record(ticket.station())?.data_key()
-            {
-                for sibling in registry.records().filter(|record| {
-                    matches!(record.kind, station::Kind::Peer { peer:p,.. } if p==peer)
-                        && record.station != ticket.station()
-                        && record.data_key() == Some(key)
-                }) {
-                    self.status.quiesced(sibling.station)?;
-                }
-            }
             let plan = control::Plan::new(&registry, ticket, requests).map_err(Failure::Control)?;
             // Firmware may steer packets from another WCID through this BSS.
-            if plan.changes_bss()
+            if (plan.changes_bss() || plan.changes_mld() || ticket.advance().is_some())
                 && (!self.status.all_idle() || context.offchannel.immediate_scan_retained())
             {
                 return Err(Failure::Kernel(EBUSY));
             }
-            (plan, registry.grouped_broadcast(ticket)?)
+            (plan, alias)
         };
         if plan.requires_rf_admission() && !context.rf_allowed() {
             return Err(Failure::Regulatory(regulatory::Error::Denied));
@@ -291,8 +309,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
                     alias.map_or(Ok(()), |station| context.clear_station_counters(station))
                 })
         {
-            plan.complete(&mut self.registry.lock(), Outcome::Failed)
-                .map_err(Failure::Control)?;
+            self.complete_program(&plan, Outcome::Failed)?;
             return Err(Failure::Hardware(error));
         }
         let result = engine.command(|transport| plan.execute(transport));
@@ -303,19 +320,73 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         };
         if outcome == Outcome::Accepted
             && ticket.operation() == Operation::Remove
-            && let Err(error) = context
-                .clear_station_counters(ticket.station())
-                .and_then(|()| {
-                    alias.map_or(Ok(()), |station| context.clear_station_counters(station))
-                })
+            && let Err(error) = self.finish_removed_stations(context, ticket, alias)
         {
-            plan.complete(&mut self.registry.lock(), Outcome::Failed)
-                .map_err(Failure::Control)?;
-            return Err(Failure::Hardware(error));
+            self.complete_program(&plan, Outcome::Failed)?;
+            return Err(error);
         }
-        plan.complete(&mut self.registry.lock(), outcome)
-            .map_err(Failure::Control)?;
+        self.complete_program(&plan, outcome)?;
         result.map_err(Failure::Kernel)?.map_err(Failure::Firmware)
+    }
+
+    #[inline(never)]
+    fn complete_program(
+        &self,
+        plan: &control::Plan<'_>,
+        outcome: Outcome,
+    ) -> core::result::Result<(), Failure> {
+        let mut registry = self.registry.lock();
+        let mut status_result = Ok(());
+        if outcome == Outcome::Failed {
+            let ticket = plan.ticket();
+            for record in registry.records().filter(|record| {
+                record.phase == Phase::Active
+                    && (plan.affects_mld(record)
+                        || ticket.advance().is_some() && record.station == ticket.station())
+            }) {
+                // Invalidate every admission owner even if one status pool
+                // is inconsistent. Do not lose the firmware outcome.
+                if let Err(error) = self.status.close_station(record.station) {
+                    status_result = Err(error);
+                }
+            }
+        }
+        plan.complete(&mut registry, outcome)
+            .map_err(Failure::Control)?;
+        status_result.map_err(Failure::Status)
+    }
+
+    #[inline(never)]
+    fn finish_removed_stations(
+        &self,
+        context: &Context,
+        ticket: Ticket,
+        alias: Option<Station>,
+    ) -> core::result::Result<(), Failure> {
+        // Retain identities while the operation gate excludes group changes.
+        // Neither the cleanup observation nor WTBL polling may sleep under
+        // the registry lock.
+        let mut members = [None; status::STATION_COUNT];
+        {
+            let registry = self.registry.lock();
+            for member in Iterator::chain(registry.removal_members(ticket.station())?, alias) {
+                let peer = matches!(registry.record(member)?.kind, station::Kind::Peer { .. });
+                members[usize::from(member.wlan)] = Some((member, peer));
+            }
+        }
+        for (member, peer) in members.iter().flatten() {
+            if *peer {
+                context
+                    .observe_peer_removal(*member)
+                    .map_err(Failure::Kernel)?;
+            }
+        }
+        for (member, _) in members.into_iter().flatten() {
+            context
+                .clear_station_counters(member)
+                .map_err(Failure::Hardware)?;
+        }
+        Ok(())
     }
 
     /// Execute the exact active peer inventory without changing unrelated
@@ -358,6 +429,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         keys: &mut Keys<K>,
         operation: rx_security::Operation,
         bindings: &[key::Binding],
+        initial: bool,
     ) -> core::result::Result<(), Failure> {
         let _operation = self.operation.lock();
         let (phase, _) = keys
@@ -369,19 +441,20 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         let mut inventory = KBox::new_uninit(GFP_KERNEL)
             .map_err(|_| Failure::Kernel(ENOMEM))?
             .write(const { key::Inventory::new() });
-        let batch = key::Batch::new(
-            &self.registry.lock(),
-            keys,
-            operation,
-            bindings,
-            &mut inventory,
-        )
+        let batch = {
+            let registry = self.registry.lock();
+            if initial {
+                key::Batch::initial(&registry, keys, operation, bindings, &mut inventory)
+            } else {
+                key::Batch::new(&registry, keys, operation, bindings, &mut inventory)
+            }
+        }
         .map_err(Failure::Key)?;
         if !context.ready_for(self.status.epoch()) {
             return Err(Failure::Hardware(boot::Error::WrongEpoch));
         }
         for station in batch.affected() {
-            if self.registry.lock().record(station)?.phase != Phase::Prepared {
+            if !initial && self.registry.lock().record(station)?.phase != Phase::Prepared {
                 self.status.quiesced(station)?;
             }
         }
@@ -394,7 +467,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             Ok(receipt) => {
                 if let Err(error) = receipt.commit(&mut registry) {
                     for station in batch.affected() {
-                        Self::fault_key_station(&mut registry, station)?;
+                        self.fault_key_station(&mut registry, station)?;
                     }
                     return Err(Failure::Key(error));
                 }
@@ -409,7 +482,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
                     }
                 ) {
                     for station in batch.affected() {
-                        Self::fault_key_station(&mut registry, station)?;
+                        self.fault_key_station(&mut registry, station)?;
                     }
                 }
                 Err(Failure::KeyFirmware(error))
@@ -418,13 +491,17 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
     }
 
     fn fault_key_station(
+        &self,
         registry: &mut Registry,
         station: Station,
     ) -> core::result::Result<(), Failure> {
-        if registry.record(station)?.phase == Phase::Prepared {
-            registry.fail_prepared(station)?;
-        } else {
-            registry.fail_closed(station)?;
+        match registry.record(station)?.phase {
+            Phase::Prepared => registry.fail_prepared(station)?,
+            Phase::Active => {
+                registry.fail_active_key(station)?;
+                self.status.close_station(station)?;
+            }
+            _ => registry.fail_closed(station)?,
         }
         Ok(())
     }

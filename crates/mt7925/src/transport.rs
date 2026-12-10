@@ -29,6 +29,8 @@ pub enum Publication<E> {
 pub struct Received {
     /// Device epoch assigned when the frame entered the receive path.
     pub epoch: Epoch,
+    /// Physical receive stream carrying the original frame.
+    pub ring: RingKind,
     /// Actual byte count copied to the caller-provided receive storage.
     pub len: usize,
 }
@@ -342,28 +344,30 @@ impl<'a, L: Link> SessionTransport<'a, L> {
             .map_err(Error::Wire)
     }
 
-    /// Publish a no-reply command and consume its dedicated unsolicited event
-    /// under the same exclusive session owner. Other events are dispatched
-    /// normally. The caller must fence earlier instances of this event
-    /// before issuing the command: the event need not echo a wire sequence.
+    /// Publish a unified no-reply command and consume its dedicated, sequence-echoing
+    /// unsolicited event on the ordered MCU receive stream under the same
+    /// exclusive session owner. Other events are dispatched normally. The caller
+    /// must still fence earlier instances
+    /// before reusing a wire sequence: the four-bit sequence wraps.
     ///
     /// # Errors
     /// Publication, timeout, malformed receive, dispatch or validation failure.
     /// After publication any failure invalidates the session.
-    pub fn send_and_wait_event<T, V>(
+    pub fn send_and_wait_unified_mcu_event<T, V>(
         &mut self,
         command: Command,
         payload: &[u8],
         event_id: u8,
         validate: impl FnOnce(Event<'_>) -> Result<T, V>,
     ) -> Result<T, EventFailure<L::Error, V>> {
-        if command == Command::FirmwareScatter {
+        if !matches!(command, Command::Unified { .. }) {
             return Err(EventFailure::Transport(Error::InvalidCommand));
         }
         let deadline = self.deadline().map_err(EventFailure::Transport)?;
-        self.send(command, payload)
+        let ticket = self
+            .publish_using(command, Reply::None, payload, L::publish)
             .map_err(EventFailure::Transport)?;
-        let result = self.wait_event(event_id, deadline, validate);
+        let result = self.wait_event(ticket, event_id, deadline, validate);
         if result.is_err() {
             self.session.invalidate();
         }
@@ -372,20 +376,26 @@ impl<'a, L: Link> SessionTransport<'a, L> {
 
     fn wait_event<T, V>(
         &mut self,
+        ticket: Ticket,
         event_id: u8,
         deadline: u64,
         validate: impl FnOnce(Event<'_>) -> Result<T, V>,
     ) -> Result<T, EventFailure<L::Error, V>> {
         loop {
-            let len = self
+            let frame = self
                 .receive_frame(deadline)
                 .map_err(EventFailure::Transport)?;
             match self
                 .session
-                .receive(self.session.epoch(), &self.scratch[..len])
+                .receive(frame.epoch, frame.ring, &self.scratch[..frame.len])
                 .map_err(|error| EventFailure::Transport(Error::Session(error)))?
             {
-                Ingress::Event(event) if event.id == event_id => {
+                Ingress::Event(event)
+                    if event.ring == RingKind::RxMcu
+                        && event.unified()
+                        && event.id == event_id
+                        && event.sequence == ticket.sequence().get() =>
+                {
                     return validate(event).map_err(EventFailure::Rejected);
                 }
                 Ingress::Event(event) => self
@@ -400,7 +410,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         }
     }
 
-    fn receive_frame(&mut self, deadline: u64) -> Result<usize, Error<L::Error>> {
+    fn receive_frame(&mut self, deadline: u64) -> Result<Received, Error<L::Error>> {
         loop {
             if self.link.now_ms() >= deadline {
                 return Err(Error::Timeout);
@@ -417,17 +427,17 @@ impl<'a, L: Link> SessionTransport<'a, L> {
                 continue;
             }
             self.scratch.get(..frame.len).ok_or(Error::FrameExtent)?;
-            return Ok(frame.len);
+            return Ok(frame);
         }
     }
 
     fn wait(&mut self, ticket: Ticket, deadline: u64) -> Result<usize, Error<L::Error>> {
         loop {
-            let len = self.receive_frame(deadline)?;
-            let packet = &self.scratch[..len];
+            let frame = self.receive_frame(deadline)?;
+            let packet = &self.scratch[..frame.len];
             match self
                 .session
-                .receive(self.session.epoch(), packet)
+                .receive(frame.epoch, frame.ring, packet)
                 .map_err(Error::Session)?
             {
                 Ingress::Event(event) => self.link.event(event).map_err(Error::Event)?,
@@ -438,7 +448,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
                     if completed != ticket {
                         return Err(Error::UnexpectedTicket);
                     }
-                    return Ok(len);
+                    return Ok(frame.len);
                 }
             }
         }

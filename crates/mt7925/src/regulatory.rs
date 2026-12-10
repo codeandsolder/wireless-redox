@@ -326,10 +326,12 @@ impl Table {
                     .restrictions()
                 | if caps.phy.supports_he() { 0 } else { f::NO_HE }
                 | if eht { 0 } else { f::NO_EHT };
-            if flags & f::INDOOR_ONLY != 0 && policy.environment != Environment::Indoor {
-                continue;
-            }
-            let mut access = host.access.min(restriction.access);
+            let mut access =
+                if flags & f::INDOOR_ONLY != 0 && policy.environment != Environment::Indoor {
+                    Access::Listen
+                } else {
+                    host.access.min(restriction.access)
+                };
             if flags & f::NO_IR != 0 {
                 access = access.min(Access::Client);
             }
@@ -506,11 +508,15 @@ impl Restriction {
         let bits = rule.flags;
         // NL80211 regulatory rule flags differ from Linux channel flags.
         // Unknown restrictive flags cannot become transmit authorization.
-        if bits & !0x07ff_f9ff != 0
-            || bits & (1 << 2) != 0 && environment != Environment::Outdoor
+        if bits & !0x07ff_f9ff != 0 {
+            return None;
+        }
+        // Installation restrictions govern emission, not reception.
+        // Retain the occupied spectrum and clamp both TX classes.
+        if bits & (1 << 2) != 0 && environment != Environment::Outdoor
             || bits & (1 << 3) != 0 && environment != Environment::Indoor
         {
-            return None;
+            self.access = Access::Listen;
         }
         self.no_cck |= bits & (1 << 1) != 0;
         if bits & ((1 << 5) | (1 << 6)) != 0 {
@@ -629,6 +635,16 @@ pub fn primary_channels(band: Band) -> impl Iterator<Item = Channel> {
     (start..=end)
         .map(move |number| Channel { band, number })
         .filter(|channel| primary(*channel))
+}
+
+/// Resolve an exact center frequency against the physical primary inventory.
+/// The generic IEEE channel arithmetic permits out-of-band numbers; those
+/// must not shadow a real primary on another band.
+#[must_use = "use the physical primary rather than a generic channel grid"]
+pub fn primary_from_frequency_khz(frequency: u32) -> Option<Channel> {
+    BANDS.into_iter().find_map(|band| {
+        Channel::from_frequency_khz(band, frequency).filter(|channel| primary(*channel))
+    })
 }
 
 pub(crate) fn primary_index(channel: Channel) -> Option<usize> {
