@@ -813,7 +813,7 @@
 +		ath12k_hif_write32(ag->ab[i], 0xa3c000, saved[i] | BIT(3));
 +		held[i] = ath12k_hif_read32(ag->ab[i], 0xa3c000);
 +		pr_info("wave7-group: tqm-control member=%s original=%08x requested=%08x observed=%08x\n",
-+			dev_name(ag->ab[i]->dev), saved[i], saved[i] | BIT(3), held[i]);
++			dev_name(ag->ab[i]->dev), saved[i], (u32)(saved[i] | BIT(3)), held[i]);
 +		if (held[i] != (saved[i] | BIT(3))) {
 +			stable = false;
 +			break;
