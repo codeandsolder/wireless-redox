@@ -948,3 +948,96 @@ released and original routes restored.
 - native.rs: 5136bd45a079331d365286426cad9070b92fe0f7fe70eed8057043ff449723fb
 - native_probe.h: a5cf0d15ac70693f08a13eeb4f401d9e3da107045ab71391c5a9a5b787ab5927
 - capture.c: 825e6f51f8679a825e6c53660fdcdc26297d9b4eaa3c00a0a45cf37236ca264d
+
+
+### Cross-report admission and delayed-ACK isolation — 2026-12-10
+
+Extended the lab diagnostic with a two-independent-report mode:
+mode 3 tries matching resident image, mode 4 is full reload control.
+First report completes and acknowledges, then new admission window
+clears prior frame/report candidates, requires a new coherent latch,
+increments report serial in the same route epoch, and retains the
+completed residual history. This does not yet qualify cross-report
+RAM retention. Module SHA256
+adcb9e8fd9a26f00c054114e1087ac0a402f9a79543c2b21f64dd70b4b60333f;
+exact kernel build and stack maxima 856/872/1688 B.
+
+OIX39O, 16 requested frames, reload-control mode: first report
+840 fine, four stages, 154.369 ms, 1344 coefficient writes.
+OQ6xsQ, 31 requested frames, resident mode: first report 580 fine,
+six stages, 157.846 ms, 1344 coefficient writes. Both first
+transactions match original RV32 fine and both lanes, acknowledge
+and restore successfully; later result/capture/trace completely
+empty, not a second transaction failure. Each BPF stream contained
+one timing report and six frames total (first paired plus five
+during the hold). After ACK, coarse counter kept changing but
+RMAC stayed idle e0d34d34, route d001. Physical bank enable and
+logical mode fields returned exactly to pre-measurement idle values.
+No additional report arrived despite longer requested burst.
+Replay --first-repeat --first-only validates first result without
+claiming cross-report success.
+
+To distinguish a long hold from engine register side effects, ran
+identical 16-frame 255-delta host-only controls without any estimator
+writes (native_measure=0), with optional 160 ms first-latch delay.
+Module SHA256
+165da6f053525cad92fbedc0a7f290664c90d498062374448465f8b19f465771.
+Same bracketed PHY coherency and route checks; no changes except
+the original route and acknowledgement. Hold bounded <=200 ms.
+
+| Capture | First hold | Timing reports | Frames | ACKs |
+|---|---:|---:|---:|---:|
+| Sgsyxy | prompt | 6 | 6 | 6 |
+| U1sNQm | 160.221 ms | 1 | 6 | 1 |
+
+Prompt control ACKs occurred at 0,25.629,54.711,82.607,110.842,
+136.824 ms relative to first late asserted snapshot. Delayed control
+frames occurred at 1.206,27.643,58.174,84.434,110.470,135.336 ms;
+only first timing report, one ACK at 160.221 ms. Both captures had
+no capture errors, BPF invalid/read/output errors zero, route and
+normal connection restored. This reproduces the lost-report
+behavior with **no estimator writes**: long initial hold is
+sufficient to suppress subsequent report delivery in the tested
+exchange. Neither control achieved all 16 requested frames; do
+not infer the exact firmware/peer timeout mechanism from counts.
+A 31-frame request does not cure the cold-upload hold.
+
+Next: qualify coefficient preload in a separately established
+exclusive PHY lifecycle or an initial warm-up exchange, before
+the actual measurement burst. Cannot assume idle PHY ownership
+from route bit alone, nor treat same-latch retention as proof of
+retention across ACK/reconfiguration. All hardware leases released,
+root scoped Git trust removed. No full calibrated four-timestamp
+range yet. Reproduction sources and capture hashes:
+
+- OIX39O/snapshots.bin: 8c7a96108cb6ea89f6f9395d695631ad5272147c2cb1758fb36655c67e2f8a5e
+- OIX39O/host-rxd.bin: 414aac0a38cd2fe757324f5a468922a1cec0d1e902f1052bae28541268862f77
+- OIX39O/repeat-mode.txt: 7de1555df0c2700329e815b93b32c571c3ea54dc967b89e81ab73b9972b72d1d
+- OIX39O/repeat-first-capture.bin: 209f5a515df02ef47c29e773cd107c83339a8d52e9453cfdc9ef6fa252670561
+- OIX39O/repeat-first-result.bin: d1b1cf6a4e88bbf885a63d18c691756c2e69e7351d17063407ad2b42c51b1014
+- OIX39O/repeat-first-trace.bin: 28e97e6f04c4de22d57ed83f449ebdcf3f8f1ce17099f76ab9f9d9c1b7ed5cd9
+- OIX39O/repeat-first-replay.json: c8bb2ba68a10b1eaa66583833fa6f7f7bbbcffb294e9bd117e6b21a2855a9ef0
+- OIX39O/repeat-first-timestamp-oracle.json: af3576289c289db4d12789c243a83848f0eb3eea7f8bc42c147905ef5960303f
+- OIX39O/native-capture.bin: 5d89f056865052bcb89c910d2d62872e029fb273c3db03f8968a52a41593c1b5
+- OIX39O/native-result.bin: 17b0761f87b081d5cf10757ccc89f12be355c70e2e29df288b65b30710dcbcd1
+- OIX39O/native-trace.bin: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+- OQ6xsQ/snapshots.bin: 7e44db7e2f9011e1ba8e9ecffeb569c45744acd5619e9530d7b845e6bd9f7d5c
+- OQ6xsQ/host-rxd.bin: 3df23743dc323e0c8f117af23c1566000ea513b57dce23f6f3977910f1612534
+- OQ6xsQ/repeat-mode.txt: 1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2
+- OQ6xsQ/repeat-first-capture.bin: e708191aea39c2c9c4bd181b4c5473724e0c53e182df24969434e21574a57355
+- OQ6xsQ/repeat-first-result.bin: 4170975f5214a2ce89c58f51a72563ef3aa6d288881df4749f28e340595f688d
+- OQ6xsQ/repeat-first-trace.bin: 02d1037e74bf62e890cf00ae865ee4602ce64eb8a7806f1ad267502891310613
+- OQ6xsQ/repeat-first-replay.json: e0a7de053036de4d02b9c0e10631853ca23e248957cbd937e50e4e1e13257c09
+- OQ6xsQ/repeat-first-timestamp-oracle.json: aa3aca4a53cdbccd0483a878b1844ecd6b95530c88907c4c432a2d66792ffbd4
+- OQ6xsQ/native-capture.bin: 5d89f056865052bcb89c910d2d62872e029fb273c3db03f8968a52a41593c1b5
+- OQ6xsQ/native-result.bin: 17b0761f87b081d5cf10757ccc89f12be355c70e2e29df288b65b30710dcbcd1
+- OQ6xsQ/native-trace.bin: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+- Sgsyxy/snapshots.bin: 8aec41504580c367919ab9b55fd209fac8f5a6cd3274c5ac774312b881a67f93
+- Sgsyxy/host-rxd.bin: b5808cc3b66fe46431d646fe2b09fe1e2e8af316246af3ac140869c54a7c6412
+- Sgsyxy/hold-ms.txt: 9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa
+- U1sNQm/snapshots.bin: eceee677cf7c9d731c806815df5510e8586df4016ba108bb71f4bb84cc29dda6
+- U1sNQm/host-rxd.bin: 858a4c6b748fdafcd262da9595e709d00d47e833b29c620a1a8ed3876cce6b03
+- U1sNQm/hold-ms.txt: 1cb3ae0c7cf44aff95d12f73a367a8a51aedeb2a2a4deb4f0c4cb72d5845d2f5
+- native.rs: 5136bd45a079331d365286426cad9070b92fe0f7fe70eed8057043ff449723fb
+- native_probe.h: d918ffd8aa01333e93d9be99868c2c735eff572e4f941430d685d22e143ea870
+- capture.c: 1d903425f1fad2c700b5d2cdc8dffd1e376025487963cdc29f80a92d899a8cf4
