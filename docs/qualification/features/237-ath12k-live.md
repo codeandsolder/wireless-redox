@@ -283,3 +283,73 @@ adapter stack gate does not. No physical RF device was leased.
 At the exact ARM64-tested source checkpoint, the managed pinned-nightly hosted regression passed all 123 tests: ce_owner 108, dynamic_link 7, dynamic_link_integration 8. The final strict Clippy invocation timed out after 900 seconds in managed-cache compilation, without a new diagnostic; the earlier lint fixes remain applied. No compiler cache bypass was used. Both isolated build directories have been removed.
 
 Main subsequently advanced to 1629e4b45ca2f06c40b48a85aad6a062e3a37054. A dry-run merge identified a shared htc_ingress.rs conflict between the calibration event integration and the management extent/conversion helpers. Preserve this validated source checkpoint and reconcile the shared ingress implementation before the next validation cycle.
+
+## Group-wide probe observations (2026-12-10)
+
+Checkpoint e64854f8 extends the original physical peer-group lock with a
+single publication clock and acknowledged hardware-link origins.
+Each local transport owns its own published removal ticket and epoch;
+there is no duplicated group-wide per-VDEV state. Actual CE commit
+advances the group clock before releasing the group lock. Clean probe
+metadata is stamped on ingress under that same lock, preserving the
+original WMI payload extent. Each target radio resolves its own ticket,
+hardware-link ID and VDEV against the captured epoch, not against the
+receiver's VDEV namespace. A prepared command cannot consume a probe
+that predates its doorbell. The original source and target boot identities
+must match the group; duplicate qualified records are rejected. The clock
+and origin registrations are replaced only for the successor fenced boot
+inventory. The kernel acknowledgment of removal ingress quiescence now
+requires a fence covering all group radio producers and readers.
+
+The two-radio CE regression uses actual initialized transports with
+different hardware-link IDs (1 and 5), distinct boot identities and the
+same numeric VDEV ID. Both directions resolve the intended counts; late
+publication, duplicate records and foreign groups cannot consume the
+original probe observation. All five AP ownership tests passed.
+
+ARM64 Kbuild of e64854f8 succeeded (actual prepared 6.18.64 kernel,
+managed sccache, explicit adapter probes). Driver affected 44 functions,
+maximum 880 B; adapter affected 25 functions, maximum 1056 B. Aggregate
+driver: 815 functions, max 1952 B, PASS. Aggregate adapter: 1235
+functions, max 2208 B, FAIL on the same RX admit_packets (2208 B) and
+HIF Owner::prepare (2064 B) frames previously handed to #355.
+Native MLD frontend and physical fence qualification are still required.
+The 5d299445 follow-up factors management RX conversion without changing
+ownership semantics.
+
+## Countdown sample provenance: four firmware images
+
+Read-only review of the archived Acer LLVM disassembly and descriptor
+metadata in /home/jan/firmware/wave7/research/20261202-full-firmware-ghidra/metadata.
+All four event constructors copy the 16-bit state countdown at offset
+0x20, and call separate timer and TSF accessors, in that order. The
+subsequent guarded countdown decrement in the same routine occurs
+after event construction. On transition to zero the code clears active
+bit 0x12, sets pending bit 0xd and performs a separate state update.
+This is software state, not evidence of physical DMA or reader drainage.
+
+| Image | Constructor start | Timer call target | TSF call target | Guarded decrement |
+|---|---|---|---|---|
+| Stock PD1 | b02bc984 | b031e528 | b00f4c80 | b02bca60 |
+| Stock PD2 | d02dfd18 | d03440f8 | d0113c64 | d02dfdf4 |
+| WBE1.4 PD1 | b02d1e2c | b0331ee4 | b00f6890 | b02d1f0c |
+| WBE1.4 PD2 | d02f3098 | d0356ff4 | d0113e8c | d02f3178 |
+
+PD2 stock descriptor d05df010 and WBE1.4 descriptor d05f3510 identify
+wlan_beacon_tx_offload_wmi.c and "DYN_LINK_REM : wmi event : tbtt_count = %d".
+Stock PD2 d03440f8..d034412c samples Hexagon c31:30 then calls the
+indirect timer service (selector 3/1), returning zero if unavailable.
+WBE1.4 PD2 d0356ff4..d0357048 instead computes a scaled value from
+c31:30 using a cached multiplier and a 31-bit shift. The initialization
+d0356f5c selects numerator 500000 * 2^32 for mode 1 (500 * 2^32 for
+the other mode); d0368d60..d0368db0 is unsigned long division by the
+service-supplied value. This is consistent with microsecond conversion
+if that value is a frequency in Hz, but the runtime service rate and
+domain are not established. Do not treat the reported field as raw
+hardware ticks or presume exact time units across firmware builds.
+The TSF accessor uses the VDEV context and branches according to its
+state. Separate reads are not an atomic clock-pair latch. The TBTT count
+is copied before the later guarded decrement; exact relationship to
+on-air beacon completion and cross-domain conversion still requires
+live calibration. Preserve both raw fields and the existing conservative
+producer fence; do not infer a deadline or free VDEV from count zero.
