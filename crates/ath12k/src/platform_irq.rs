@@ -182,6 +182,27 @@ enum RecoveryPhase {
     Joined,
 }
 
+/// The original exclusive notification source and its Linux IRQ line.
+pub trait RecoveryIo: ce_irq::Io {
+    /// Platform source-clear or readback error.
+    type Error;
+
+    /// Clear and verify the actual source while delivery is masked.
+    ///
+    /// # Errors
+    /// The original source cannot be established clear.
+    fn clear_source(&mut self) -> Result<(), Self::Error>;
+}
+
+/// Failure to enable a dedicated recovery interrupt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryError<E> {
+    /// The original gate is not at the required transition.
+    State,
+    /// Source clearing failed; the gate is permanently closed.
+    Source(E),
+}
+
 /// One original boot's reset IRQ gate. It cannot reopen after close.
 ///
 /// Synchronization and source clearing remain actual platform operations;
@@ -204,30 +225,35 @@ impl RecoveryGate {
         }
     }
 
-    /// Enable delivery for the first time, after source qualification.
+    /// Clear the qualified source and enable delivery for the first time.
     ///
     /// # Errors
-    /// The original line is not in its initially masked state.
-    pub fn start(&mut self, io: &mut impl ce_irq::Io) -> Result<(), ce_irq::Error> {
+    /// The original line is not initially masked, or source clear failed.
+    pub fn start<I: RecoveryIo>(&mut self, io: &mut I) -> Result<(), RecoveryError<I::Error>> {
         self.enable(RecoveryPhase::Masked, io)
     }
 
-    /// Reenable only after processing the outstanding notification and
-    /// clearing the actual source. The gate does not clear a `PCIe` register.
+    /// Clear and verify the actual outstanding source before reenabling.
     ///
     /// # Errors
-    /// No outstanding notification is owned, or the gate has closed.
-    pub fn rearm(&mut self, io: &mut impl ce_irq::Io) -> Result<(), ce_irq::Error> {
+    /// No notification is owned, the gate closed, or source clear failed.
+    pub fn rearm<I: RecoveryIo>(&mut self, io: &mut I) -> Result<(), RecoveryError<I::Error>> {
         self.enable(RecoveryPhase::Pending, io)
     }
 
-    fn enable(
+    fn enable<I: RecoveryIo>(
         &mut self,
         expected: RecoveryPhase,
-        io: &mut impl ce_irq::Io,
-    ) -> Result<(), ce_irq::Error> {
+        io: &mut I,
+    ) -> Result<(), RecoveryError<I::Error>> {
         if self.phase != expected {
-            return Err(ce_irq::Error::State);
+            return Err(RecoveryError::State);
+        }
+        if let Err(error) = io.clear_source() {
+            // The original line is already masked. An uncertain source
+            // write cannot be repeated against a possibly newer event.
+            self.phase = RecoveryPhase::Closed;
+            return Err(RecoveryError::Source(error));
         }
         self.phase = RecoveryPhase::Enabled;
         io.unmask(self.line);

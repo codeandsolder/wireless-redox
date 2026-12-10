@@ -124,7 +124,7 @@ fn separate_recovery_line_may_not_alias_even_unassigned_msi_vectors() -> Result<
 use core::num::NonZeroU64;
 use wireless_ath12k::{
     ce_irq::{self, Io},
-    platform_irq::RecoveryGate,
+    platform_irq::{RecoveryError, RecoveryGate, RecoveryIo},
     transport::BootIdentity,
 };
 
@@ -138,6 +138,9 @@ struct LineIo {
     depth: u8,
     masks: usize,
     unmasks: usize,
+    clears: usize,
+    source_asserted: bool,
+    fail_clear: bool,
 }
 
 impl LineIo {
@@ -147,6 +150,9 @@ impl LineIo {
             depth: 1,
             masks: 0,
             unmasks: 0,
+            clears: 0,
+            source_asserted: true,
+            fail_clear: false,
         }
     }
 }
@@ -162,8 +168,23 @@ impl Io for LineIo {
     fn unmask(&mut self, line: NonZeroU32) {
         assert_eq!(line, self.line);
         assert_eq!(self.depth, 1, "unbalanced enable");
+        assert!(!self.source_asserted, "uncleared source enabled");
         self.depth -= 1;
         self.unmasks += 1;
+    }
+}
+
+impl RecoveryIo for LineIo {
+    type Error = ce_irq::Error;
+
+    fn clear_source(&mut self) -> Result<(), Self::Error> {
+        assert_eq!(self.depth, 1, "source cleared while unmasked");
+        self.clears += 1;
+        if self.fail_clear {
+            return Err(ce_irq::Error::State);
+        }
+        self.source_asserted = false;
+        Ok(())
     }
 }
 
@@ -176,10 +197,10 @@ fn original_notification_masks_until_consumed_and_cannot_reopen_after_join()
     let mut gate = RecoveryGate::new(BOOT, line);
     assert!(gate.initially_masked());
     assert!(!gate.interrupt(BOOT, line, &mut io)?);
-    assert_eq!(gate.rearm(&mut io), Err(ce_irq::Error::State));
+    assert_eq!(gate.rearm(&mut io), Err(RecoveryError::State));
     assert_eq!(gate.mark_joined(), Err(ce_irq::Error::State));
-    gate.start(&mut io)?;
-    assert_eq!(gate.start(&mut io), Err(ce_irq::Error::State));
+    gate.start(&mut io).map_err(|_| ce_irq::Error::State)?;
+    assert_eq!(gate.start(&mut io), Err(RecoveryError::State));
     assert_eq!(
         gate.interrupt(BOOT, wrong, &mut io),
         Err(ce_irq::Error::UnknownLine)
@@ -196,19 +217,20 @@ fn original_notification_masks_until_consumed_and_cannot_reopen_after_join()
     assert!(!gate.initially_masked());
     assert!(gate.interrupt(BOOT, line, &mut io)?);
     assert!(gate.pending());
+    io.source_asserted = true;
     assert!(!gate.interrupt(BOOT, line, &mut io)?);
     assert_eq!(io.depth, 1);
-    gate.rearm(&mut io)?;
+    gate.rearm(&mut io).map_err(|_| ce_irq::Error::State)?;
     assert!(gate.interrupt(BOOT, line, &mut io)?);
     gate.close(&mut io);
     gate.close(&mut io);
     gate.mark_joined()?;
     assert!(gate.joined());
     assert!(!gate.initially_masked());
-    assert_eq!(gate.rearm(&mut io), Err(ce_irq::Error::State));
-    assert_eq!(gate.start(&mut io), Err(ce_irq::Error::State));
+    assert_eq!(gate.rearm(&mut io), Err(RecoveryError::State));
+    assert_eq!(gate.start(&mut io), Err(RecoveryError::State));
     assert!(!gate.interrupt(BOOT, line, &mut io)?);
-    assert_eq!((io.depth, io.masks, io.unmasks), (1, 2, 2));
+    assert_eq!((io.depth, io.masks, io.unmasks, io.clears), (1, 2, 2, 2));
     Ok(())
 }
 
@@ -219,7 +241,7 @@ fn close_masks_only_an_enabled_line_and_never_undoes_join() -> Result<(), ce_irq
         let mut gate = RecoveryGate::new(BOOT, line);
         let mut io = LineIo::new(line);
         if started {
-            gate.start(&mut io)?;
+            gate.start(&mut io).map_err(|_| ce_irq::Error::State)?;
         }
         gate.close(&mut io);
         assert!(gate.closed());
@@ -229,6 +251,40 @@ fn close_masks_only_an_enabled_line_and_never_undoes_join() -> Result<(), ce_irq
         assert_eq!(io.depth, 1);
         assert_eq!(io.masks, usize::from(started));
         assert_eq!(io.unmasks, usize::from(started));
+    }
+    Ok(())
+}
+
+#[test]
+fn uncertain_source_clear_permanently_masks_the_original_irq() -> Result<(), ce_irq::Error> {
+    let line = NonZeroU32::MIN;
+    for started in [false, true] {
+        let mut io = LineIo::new(line);
+        let mut gate = RecoveryGate::new(BOOT, line);
+        if started {
+            gate.start(&mut io).map_err(|_| ce_irq::Error::State)?;
+            io.source_asserted = true;
+            assert!(gate.interrupt(BOOT, line, &mut io)?);
+        }
+        io.fail_clear = true;
+        let result = if started {
+            gate.rearm(&mut io)
+        } else {
+            gate.start(&mut io)
+        };
+        assert_eq!(result, Err(RecoveryError::Source(ce_irq::Error::State)));
+        assert!(gate.closed());
+        assert_eq!(io.depth, 1);
+        assert!(io.source_asserted);
+        assert_eq!(io.unmasks, usize::from(started));
+        let clears = io.clears;
+        io.fail_clear = false;
+        assert_eq!(gate.start(&mut io), Err(RecoveryError::State));
+        assert_eq!(gate.rearm(&mut io), Err(RecoveryError::State));
+        assert_eq!(io.clears, clears, "uncertain clear retried");
+        assert!(!gate.interrupt(BOOT, line, &mut io)?);
+        gate.mark_joined()?;
+        assert!(gate.joined());
     }
     Ok(())
 }

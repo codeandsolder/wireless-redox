@@ -12,7 +12,7 @@ use kernel::{
 };
 use wireless_ath12k::{
     htt::umac_recovery::{self, Acknowledgement, Observation, Setup, State},
-    platform_irq::RecoveryGate,
+    platform_irq::{RecoveryError, RecoveryGate, RecoveryIo},
     platform_lifecycle::GroupDrained,
     srng_hw::DmaRegion,
     transport::BootIdentity,
@@ -70,6 +70,36 @@ impl Notification {
     }
 }
 
+/// Created only after the caller establishes the original powered source.
+struct LinuxRecoveryIo<'a>(&'a RecoverySource);
+
+impl wireless_ath12k::ce_irq::Io for LinuxRecoveryIo<'_> {
+    fn mask_nosync(&mut self, line: NonZeroU32) {
+        wireless_ath12k::ce_irq::Io::mask_nosync(&mut LinuxIo, line);
+    }
+
+    fn unmask(&mut self, line: NonZeroU32) {
+        wireless_ath12k::ce_irq::Io::unmask(&mut LinuxIo, line);
+    }
+}
+
+impl RecoveryIo for LinuxRecoveryIo<'_> {
+    type Error = Error;
+
+    fn clear_source(&mut self) -> Result {
+        // SAFETY: the private adapter exists only within an unsafe
+        // original powered-source start/rearm operation under its gate.
+        unsafe { self.0.clear() }
+    }
+}
+
+fn notification_error(error: RecoveryError<Error>) -> Error {
+    match error {
+        RecoveryError::State => EBUSY,
+        RecoveryError::Source(error) => error,
+    }
+}
+
 /// Stable cookie, original dedicated line, and its serialized mask depth.
 /// No CE/DP line or MSI message is reused for this registration.
 struct Registration {
@@ -118,25 +148,19 @@ impl Registration {
     }
 
     unsafe fn start(&self, source: &RecoverySource) -> Result {
-        let mut gate = self.cookie.gate.lock();
-        if !gate.initially_masked() {
-            return Err(EBUSY);
-        }
-        // SAFETY: inherited original powered-source contract; the line
-        // remains masked and this raw gate serializes its state.
-        unsafe { source.clear()? };
-        gate.start(&mut LinuxIo).map_err(|_| EBUSY)
+        self.cookie
+            .gate
+            .lock()
+            .start(&mut LinuxRecoveryIo(source))
+            .map_err(notification_error)
     }
 
     unsafe fn rearm(&self, source: &RecoverySource) -> Result {
-        let mut gate = self.cookie.gate.lock();
-        if !gate.pending() {
-            return Err(EBUSY);
-        }
-        // SAFETY: inherited original powered-source contract. Clear and
-        // read back the exact pending source before unmasking the line.
-        unsafe { source.clear()? };
-        gate.rearm(&mut LinuxIo).map_err(|_| EBUSY)
+        self.cookie
+            .gate
+            .lock()
+            .rearm(&mut LinuxRecoveryIo(source))
+            .map_err(notification_error)
     }
 
     fn close(&self) {
