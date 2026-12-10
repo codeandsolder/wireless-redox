@@ -646,3 +646,34 @@ fn original_native_idle_replies_preserve_preinterface_firmware_state() -> Result
     assert_eq!(decode_physical(global, 9), Err(Error::Sequence));
     Ok(())
 }
+
+#[test]
+fn original_native_bss_retirement_diagnostics_do_not_imply_hmlo_activity() -> Result<(), Error> {
+    let baseline = include_bytes!("fixtures/hminfo-native-idle-20261210/global.bin");
+    let expected = physical_lines(baseline, 10, Selector::Global)?;
+    for (seq, first, second) in [
+        (
+            9,
+            include_bytes!("fixtures/cnm-native-retirement-20261210/device-1-stage-0.bin"),
+            include_bytes!("fixtures/cnm-native-retirement-20261210/device-2-stage-0.bin"),
+        ),
+        (
+            12,
+            include_bytes!("fixtures/cnm-native-retirement-20261210/device-1-stage-1.bin"),
+            include_bytes!("fixtures/cnm-native-retirement-20261210/device-2-stage-1.bin"),
+        ),
+        (
+            15,
+            include_bytes!("fixtures/cnm-native-retirement-20261210/device-1-stage-2.bin"),
+            include_bytes!("fixtures/cnm-native-retirement-20261210/device-2-stage-2.bin"),
+        ),
+    ] {
+        assert_eq!(first, second);
+        assert_eq!(physical_lines(first, seq, Selector::Global)?, expected);
+        assert_eq!(
+            decode_physical(first, seq)?.data,
+            decode_physical(baseline, 10)?.data
+        );
+    }
+    Ok(())
+}

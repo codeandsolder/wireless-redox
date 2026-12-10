@@ -209,16 +209,38 @@ impl Receipt {
         })
     }
 
+    /// Validate the complete original optional terminal IE stream and
+    /// return the native packet extent, including the fixed reason code.
+    ///
+    /// # Errors
+    /// Malformed IE stream or a packet outside the native TXD byte count.
+    pub fn termination_extent(ies: &[u8]) -> Result<u16, Error> {
+        for element in Elements::new(ies) {
+            element.map_err(|_| Error::Frame)?;
+        }
+        let length = 26usize.checked_add(ies.len()).ok_or(Error::Frame)?;
+        let max = crate::descriptor::TX_POINTER_SEGMENTS
+            * usize::from(crate::descriptor::TX_POINTER_LEN_MAX);
+        if length > max {
+            return Err(Error::Frame);
+        }
+        let count = length
+            .checked_add(crate::mac_tx::BYTES)
+            .ok_or(Error::Frame)?;
+        u16::try_from(count).map_err(|_| Error::Frame)?;
+        u16::try_from(length).map_err(|_| Error::Frame)
+    }
+
     /// Encode the exact link-local terminal frame. The hardware supplies
     /// sequence, IV and authentication tag for the retained pairwise key.
     ///
     /// # Errors
     /// Not a terminal receipt or wrong frame storage extent.
-    pub fn write_termination(self, output: &mut [u8]) -> Result<(), Error> {
+    pub fn write_termination(self, ies: &[u8], output: &mut [u8]) -> Result<(), Error> {
         let Purpose::Termination { frame, key, .. } = self.purpose else {
             return Err(Error::Phase);
         };
-        if output.len() != 26 {
+        if output.len() != usize::from(Self::termination_extent(ies)?) {
             return Err(Error::Frame);
         }
         let link = self.binding.source().link();
@@ -231,6 +253,7 @@ impl Receipt {
         .map_err(|_| Error::Frame)?;
         output[1] |= u8::from(key.is_some()) << 6;
         output[24..26].copy_from_slice(&frame.reason.to_le_bytes());
+        output[26..].copy_from_slice(ies);
         Ok(())
     }
 
@@ -336,10 +359,11 @@ impl Receipt {
             Purpose::Mlme(_, kind) => kind,
             Purpose::Termination { frame, .. } => {
                 if header.control.subtype() != frame.kind.subtype()
-                    || body != frame.reason.to_le_bytes()
+                    || body.get(..2) != Some(frame.reason.to_le_bytes().as_slice())
                 {
                     return Err(Error::Frame);
                 }
+                Self::termination_extent(body.get(2..).ok_or(Error::Frame)?)?;
                 return Ok(());
             }
             Purpose::Action { class, key, .. } => {
@@ -468,12 +492,21 @@ impl Slot {
         binding: Binding,
         station: &mlme::Station,
         bytes: &[u8],
+        ies: &[u8],
     ) -> Result<(), Error> {
         let Purpose::Termination { ticket, .. } = receipt.purpose else {
             return Err(Error::Phase);
         };
         if self.terminal_result(ticket).is_some() {
             return Err(Error::Stale);
+        }
+        if Frame::parse(bytes)
+            .map_err(|_| Error::Frame)?
+            .body()
+            .get(2..)
+            != Some(ies)
+        {
+            return Err(Error::Frame);
         }
         self.reserve_checked(receipt, binding, station, bytes)
     }

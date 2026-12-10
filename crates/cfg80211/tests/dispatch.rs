@@ -1288,6 +1288,116 @@ fn split_sae_dispatch_socket_and_bss_binding() -> TestResult {
     Ok(())
 }
 
+fn station_deauth_message(local: bool, ies: &[u8]) -> TestResult<Vec<u8>> {
+    message(u::NL80211_CMD_DEAUTHENTICATE, |a| {
+        index(a)?;
+        a.push(u::NL80211_ATTR_MAC, &PEER)?;
+        a.u16(u::NL80211_ATTR_REASON_CODE, 7)?;
+        a.push(u::NL80211_ATTR_IE, ies)?;
+        if local {
+            a.flag(u::NL80211_ATTR_LOCAL_STATE_CHANGE)?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn explicit_disconnect_preserves_original_owner_and_drain() -> TestResult {
+    use wireless_mac80211::mlme::{self, Work, policy::Algorithm, wire::DisconnectKind};
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let ctx = context();
+    let auth = station_auth_message(4, Some(&[1, 0, 0, 0, 7]), false)?;
+    let req = station_request(ctx, &auth, &registry, &frontend)?;
+    let mut slots = [bss::Slot::empty()];
+    let mut cache = checked(bss::Cache::new(target.id().wiphy(), &mut slots))?;
+    checked(cache.inform(advertisement(PEER, b"test", false)?, meta(0, -5000)))?;
+    let (hold, ()) = checked(cache.select(req.bss, 0, |_| Some(())))?;
+    let selected = owners::Selected {
+        bss: &hold,
+        topology: station_topology()?,
+        peer: NS,
+        authentication: mlme::AuthOwner::External(Algorithm::SAE),
+    };
+    for local in [false, true] {
+        let mut native = native_station(target)?;
+        let (binding, exchange) = start_split(&registry, &mut native, &req, &selected)?;
+        let tx = split_dispatch_tx(&registry, &mut native, &binding, &req, &selected, 2)?;
+        let ies = [221, 4, 1, 2, 3, 4];
+        let msg = station_deauth_message(local, &ies)?;
+        let Operation::Deauthenticate(request) =
+            checked(prepare(ctx, &msg, 0, &registry, &frontend))?.operation
+        else {
+            return Err("deauthenticate".into());
+        };
+        assert_eq!(request.ies, ies);
+        let kind = DisconnectKind::Deauthentication;
+        let foreign = Socket {
+            incarnation: NonZeroU64::new(2).ok_or("socket")?,
+            ..ctx.socket
+        };
+        assert_eq!(
+            owners::disconnect(&registry, foreign, &mut native, &binding, request, kind, 3),
+            Err(Error::PERMISSION)
+        );
+        let wrong_peer = station::Disconnect {
+            peer: Some(MAC),
+            ..request
+        };
+        assert_eq!(
+            owners::disconnect(
+                &registry,
+                ctx.socket,
+                &mut native,
+                &binding,
+                wrong_peer,
+                kind,
+                3
+            ),
+            Err(Error::NO_LINK)
+        );
+        let Work::Drain(ticket, retirement) = checked(owners::disconnect(
+            &registry,
+            ctx.socket,
+            &mut native,
+            &binding,
+            request,
+            kind,
+            3,
+        ))?
+        .work
+        else {
+            return Err("drain".into());
+        };
+        assert_eq!(retirement.cause, mlme::Cause::Local(kind, 7));
+        assert_eq!(retirement.transmit, !local);
+        assert!(native.split_tx_arm(exchange, tx).is_err());
+        assert_eq!(
+            checked(owners::disconnect(
+                &registry,
+                ctx.socket,
+                &mut native,
+                &binding,
+                request,
+                kind,
+                4
+            ))?,
+            mlme::Effect::NONE
+        );
+        assert_eq!(checked(native.retirement(ticket))?, retirement);
+        assert_eq!(native.current(), Some(binding.id()));
+        assert_eq!(
+            checked(native.drained(ticket, 5))?.notice,
+            Some(mlme::Notice::Disconnected(binding.id(), retirement))
+        );
+        assert_eq!(native.current(), None);
+    }
+    checked(cache.release(hold))?;
+    Ok(())
+}
+
 fn close_and_rebind_split(
     registry: &Registry<'_, Profile<'static>>,
     target: Target,

@@ -170,14 +170,14 @@ impl<P: Frontend, T: Transmit> Child<P, T> {
     }
 
     /// # Safety
-    /// Actual original firmware deletion and physical WCID-event fence
-    /// completed, after all dependent owners have joined.
-    pub(crate) unsafe fn release_after_fence(&mut self) -> Result {
+    /// Original BSS/link and WCID/key event producers excluded, and all old
+    /// events visible in hardware rings, after dependent owners joined.
+    pub(crate) unsafe fn release_after_producer_exclusion(&mut self) -> Result {
         if self.netdev.is_some() {
             return Err(EBUSY);
         }
-        // SAFETY: caller supplies the exact old-event fence.
-        unsafe { self.firmware.release_after_fence() }
+        // SAFETY: caller supplies exact producer exclusion.
+        unsafe { self.firmware.release_after_producer_exclusion() }
     }
 
     /// Whole-device removal is deliberately separate from a live DEL_INTERFACE.
@@ -431,15 +431,16 @@ impl<P: Frontend, T: Transmit> Creation<P, T> {
     }
 
     /// # Safety
-    /// The actual deletion of this private WCID has been acknowledged and
-    /// its physical old-event fence completed. Call outside owner locks.
-    pub(crate) unsafe fn release_private_after_fence(&mut self) -> Result {
+    /// The exact private interface/BMC deletion has been acknowledged, all
+    /// original BSS/link and WCID/key producers excluded, and old events
+    /// visible in hardware rings. Call outside owner locks.
+    pub(crate) unsafe fn release_private_after_producer_exclusion(&mut self) -> Result {
         if self.phase != CreationPhase::Retained {
             return Err(EBUSY);
         }
         let child = self.child.as_mut().ok_or(EBUSY)?;
-        // SAFETY: caller provides the exact original WCID fence.
-        unsafe { child.release_after_fence() }?;
+        // SAFETY: caller provides original producer exclusion.
+        unsafe { child.release_after_producer_exclusion() }?;
         drop(self.child.take());
         drop(self.station.take());
         self.phase = CreationPhase::Clean;

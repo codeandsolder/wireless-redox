@@ -652,7 +652,7 @@ where
     }
 }
 
-impl<P, I, F, G, S> Control<I, RequestBuffer> for Device<P, I, F, G, S>
+impl<P, I, F, G, S> Device<P, I, F, G, S>
 where
     P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
     I: ProfileSource + Send + 'static,
@@ -660,15 +660,12 @@ where
     G: Send + 'static,
     S: terminal::Sink,
 {
-    type Work = Work<P, I, F, G, S>;
-    type Completion = Completion;
-
     #[inline(never)]
-    fn reserve(
+    fn reserve_other(
         &mut self,
         registry: &mut Registry<'_, I>,
         mut request: Reservation<'_, '_, RequestBuffer>,
-    ) -> DResult<Accepted<Self::Work>> {
+    ) -> DResult<Accepted<Work<P, I, F, G, S>>> {
         let binding = self.binding.as_ref().ok_or(dispatch::Error::NO_DEVICE)?;
         match request.command().operation {
             Operation::NewInterface(id, config) => {
@@ -737,6 +734,48 @@ where
                 Pump::reserve_control(&binding.pump, &self.data, registry, request)?,
             ))),
             _ => Err(dispatch::Error::UNSUPPORTED),
+        }
+    }
+}
+
+impl<P, I, F, G, S> Control<I, RequestBuffer> for Device<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    type Work = Work<P, I, F, G, S>;
+    type Completion = Completion;
+
+    #[inline(never)]
+    fn reserve(
+        &mut self,
+        registry: &mut Registry<'_, I>,
+        request: Reservation<'_, '_, RequestBuffer>,
+    ) -> DResult<Accepted<Self::Work>> {
+        match request.command().operation {
+            Operation::Disconnect(connection)
+            | Operation::Deauthenticate(connection)
+            | Operation::Disassociate(connection) => {
+                let kind = if matches!(request.command().operation, Operation::Disassociate(_)) {
+                    wireless_mac80211::mlme::wire::DisconnectKind::Disassociation
+                } else {
+                    wireless_mac80211::mlme::wire::DisconnectKind::Deauthentication
+                };
+                let result = self.data.disconnect(
+                    registry,
+                    request.transport().context.socket,
+                    connection,
+                    kind,
+                    Clock::now().ms,
+                );
+                self.wake();
+                result?;
+                Ok(Accepted::Respond(Response::Ack))
+            }
+            _ => self.reserve_other(registry, request),
         }
     }
 

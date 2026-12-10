@@ -331,6 +331,7 @@ pub(crate) struct StationOwner {
     activation: Option<Activation<InterfaceRoute>>,
     qos_map: Option<KVVec<u8>>,
     admin_effect: Option<mlme::Effect>,
+    termination_ies: Option<(mlme::Ticket, KVVec<u8>)>,
     terminal_wait_capacity: bool,
     retirement_wait: bool,
 }
@@ -417,9 +418,18 @@ impl StationOwner {
             activation: None,
             qos_map: None,
             admin_effect: None,
+            termination_ies: None,
             terminal_wait_capacity: false,
             retirement_wait: false,
         } ? Error))
+    }
+
+    pub(crate) fn termination_ies(&self, ticket: mlme::Ticket) -> dispatch::Result<&[u8]> {
+        match &self.termination_ies {
+            Some((original, ies)) if *original == ticket => Ok(ies.as_slice()),
+            Some(_) => Err(dispatch::Error::STALE),
+            None => Ok(&[]),
+        }
     }
 
     pub(crate) const fn has_client_rf(&self) -> bool {
@@ -1106,7 +1116,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         evidence: rf::NetworkEvidence,
         initial: &wireless_mt7925::control::InitialPeer,
         now: u64,
-    ) -> dispatch::Result<(Arc<Proofs>, wireless_mt7925::regulatory::Permit)> {
+    ) -> dispatch::Result<(Arc<Proofs>, wireless_mt7925::regulatory::ClientPowerPlan)> {
         let route = self.preparation(registry, id, ticket)?;
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
         let spec = registry.live_link(route.inventory)?;
@@ -1126,7 +1136,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return Err(dispatch::Error::BUSY);
         }
         let mut rf = self.rf.owner();
-        let (reservation, proofs, permit) = Proofs::reserve_client(
+        let (reservation, proofs, plan) = Proofs::reserve_client(
             &mut rf,
             context,
             board,
@@ -1173,7 +1183,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return Err(error);
         }
         self.wake_deadline();
-        Ok((proofs, permit))
+        Ok((proofs, plan))
     }
 
     /// Serialize RF validation with the exact staged inventory transition.
@@ -1789,9 +1799,14 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if storage.is_none() {
             return Err(dispatch::Error::INVALID);
         }
+        let ies = match &owner.termination_ies {
+            Some((original, ies)) if *original == ticket => ies.as_slice(),
+            Some(_) => return Err(dispatch::Error::STALE),
+            None => &[],
+        };
         owner
             .management_tx
-            .reserve_termination(receipt, binding, &owner.native, bytes)
+            .reserve_termination(receipt, binding, &owner.native, bytes, ies)
             .map_err(management_tx_error)?;
         let (Some(frame), Some(storage)) = (frame.take(), storage.take()) else {
             return Err(dispatch::Error::PROTOCOL);
@@ -2819,6 +2834,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             owner.prepared = None;
             owner.association_offer = None;
             owner.association_ies = None;
+            owner.termination_ies = None;
             owner.observe_effect(retired.effect);
         }
         self.wake_deadline();
@@ -3793,6 +3809,62 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Some(request.ssid.bytes())
     }
 
+    /// Accept an explicit original netlink disconnect on the same
+    /// administrative drain owner used for socket closure. Retain the
+    /// caller's terminal IE stream before changing the MLME phase.
+    #[inline(never)]
+    pub(crate) fn disconnect(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        socket: Socket,
+        request: dispatch::station::Disconnect<'_>,
+        kind: mlme::wire::DisconnectKind,
+        now: u64,
+    ) -> dispatch::Result<()> {
+        management_tx::Receipt::termination_extent(request.ies).map_err(management_tx_error)?;
+        let mut ies = KVVec::with_capacity(request.ies.len(), GFP_KERNEL)
+            .map_err(|_| dispatch::Error::NO_MEMORY)?;
+        ies.extend_from_slice(request.ies, GFP_KERNEL)
+            .map_err(|_| dispatch::Error::NO_MEMORY)?;
+        let owner = Self::find_mut(&mut self.stations, request.target.id().wire())?;
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        let effect = dispatch::owners::disconnect(
+            registry,
+            socket,
+            &mut owner.native,
+            connection.binding(),
+            request,
+            kind,
+            now,
+        )?;
+        let result = if effect == mlme::Effect::NONE {
+            Ok(())
+        } else {
+            let mlme::Work::Drain(ticket, retirement) = effect.work else {
+                return Err(dispatch::Error::PROTOCOL);
+            };
+            if owner.admin_effect.is_some() || owner.termination_ies.is_some() {
+                return Err(dispatch::Error::PROTOCOL);
+            }
+            owner.admin_effect = Some(effect);
+            if retirement.transmit && !ies.is_empty() {
+                owner.termination_ies = Some((ticket, ies));
+            }
+            Self::close_station(
+                owner,
+                &mut self.radio,
+                &mut self.rf.owner(),
+                now,
+                !retirement.transmit,
+            )
+        };
+        self.wake_deadline();
+        result
+    }
+
     /// Retire the exact connection socket even when the interface itself
     /// was not socket-owned. Keep the actual native drain effect and
     /// close the scheduler gates under the same Core serialization.
@@ -4005,6 +4077,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || owner.mlme_inflight.is_some()
             || owner.management_effect.is_some()
             || owner.admin_effect.is_some()
+            || owner.termination_ies.is_some()
         {
             return Err(dispatch::Error::BUSY);
         }

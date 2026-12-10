@@ -1526,11 +1526,15 @@ where
     ) -> DResult<Effect> {
         self.port
             .with_live(|mut live| {
-                let (mut config, proofs, permit) =
+                let (mut config, proofs, plan) =
                     match self.reserve_preparation(&live, ticket, board) {
                         Ok(prepared) => prepared,
                         Err(error) => return self.fail_private_prepare(ticket, error, false),
                     };
+                let permit = match Self::program_client_power(&mut live, &config, &proofs, &plan) {
+                    Ok(permit) => permit,
+                    Err(error) => return self.fail_private_prepare(ticket, error, false),
+                };
                 let basic =
                     match self.prepare_preflight(&live, ticket, &mut config, &proofs, permit) {
                         Ok(basic) => basic,
@@ -1696,7 +1700,7 @@ where
     ) -> DResult<(
         KBox<PeerPreparation>,
         Arc<Proofs>,
-        wireless_mt7925::regulatory::Permit,
+        wireless_mt7925::regulatory::ClientPowerPlan,
     )> {
         self.core.live(self.wiphy, |frontend, registry| {
             let device = (self.project)(frontend)?;
@@ -1704,7 +1708,7 @@ where
             let (config, evidence) =
                 device.peer_preparation(registry, self.interface, ticket, now)?;
             let config = KBox::new(config, GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
-            let (proofs, permit) = device.data.reserve_client(
+            let (proofs, plan) = device.data.reserve_client(
                 registry,
                 self.interface,
                 ticket,
@@ -1714,8 +1718,45 @@ where
                 &config.initial,
                 now,
             )?;
-            Ok::<_, dispatch::Error>((config, proofs, permit))
+            Ok::<_, dispatch::Error>((config, proofs, plan))
         })?
+    }
+
+    /// Join the complete firmware power transaction before preparing
+    /// any WCID, and re-resolve every possible fallback using the new
+    /// acknowledged generation. The original shared grants are retained.
+    #[inline(never)]
+    fn program_client_power(
+        live: &mut crate::mt7925_driver::Live<'_, P>,
+        config: &PeerPreparation,
+        proofs: &Proofs,
+        plan: &wireless_mt7925::regulatory::ClientPowerPlan,
+    ) -> DResult<wireless_mt7925::regulatory::Permit> {
+        if let Err(error) = live.apply_client_power(config.interface, plan) {
+            if live.context.regulatory().state() == wireless_mt7925::regulatory::State::Faulted {
+                live.interface_fault(EIO);
+            }
+            return Err(advance_error(error));
+        }
+        let old = plan.primary();
+        for (channel, phy) in wireless_mt7925::tx_admission::required_waveforms(
+            config.initial.channel,
+            config.initial.phy.modes(),
+            None,
+        )
+        .map_err(|_| dispatch::Error::PERMISSION)?
+        {
+            let permit = live
+                .context
+                .permit(channel, old.usage(), phy)
+                .map_err(|_| dispatch::Error::PERMISSION)?;
+            proofs
+                .qualify_client(config.interface, config.initial.address, permit)
+                .map_err(|_| dispatch::Error::PERMISSION)?;
+        }
+        live.context
+            .permit(old.channel(), old.usage(), old.phy())
+            .map_err(|_| dispatch::Error::PERMISSION)
     }
 
     #[inline(never)]
@@ -2557,21 +2598,25 @@ where
             .association
             .termination_key(binding.source(), pmf)
             .map_err(platform)?;
-        let receipt = self.core.live(self.wiphy, |frontend, _| {
+        let (receipt, extent) = self.core.live(self.wiphy, |frontend, _| {
             let owner = (self.project)(frontend)?.data.station_mut(self.interface)?;
-            management_tx::Receipt::termination(binding, &owner.native, ticket, key)
-                .map_err(management_tx_error)
+            let receipt = management_tx::Receipt::termination(binding, &owner.native, ticket, key)
+                .map_err(management_tx_error)?;
+            let extent = management_tx::Receipt::termination_extent(owner.termination_ies(ticket)?)
+                .map_err(management_tx_error)?;
+            Ok::<_, dispatch::Error>((receipt, extent))
         })??;
         let mut frame = Some(
-            CpuPacket::prepare(
-                NonZeroU16::new(26).ok_or(dispatch::Error::MESSAGE_SIZE)?,
-                |output| {
-                    receipt
-                        .write_termination(output)
-                        .map_err(|error| Error::from_errno(management_tx_error(error).linux()))
-                },
-            )
-            .map_err(platform)?,
+            self.prepare(ticket, usize::from(extent), |device, output| {
+                let owner = device.data.station_mut(self.interface)?;
+                receipt
+                    .check(binding, &owner.native)
+                    .map_err(management_tx_error)?;
+                receipt
+                    .write_termination(owner.termination_ies(ticket)?, output)
+                    .map_err(management_tx_error)
+            })?
+            .packet,
         );
         self.core.live(self.wiphy, |frontend, registry| {
             (self.project)(frontend)?.data.reserve_termination(

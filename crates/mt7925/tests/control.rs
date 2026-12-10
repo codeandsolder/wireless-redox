@@ -715,6 +715,58 @@ mod bss_policy {
     }
 
     #[test]
+    fn client_power_replacement_requires_original_disconnected_bss_and_no_retained_peer()
+    -> Result<(), Error> {
+        let mut registry = Registry::new(EPOCH);
+        let global = registry.reserve_global()?;
+        activate(&mut registry, global)?;
+        let interface = install(
+            &mut registry,
+            Connection::InfrastructureStation,
+            BssState::Disconnected,
+        )?;
+        registry.check_client_power_idle(global, interface)?;
+        assert!(registry.check_client_power_idle(interface, global).is_err());
+        let peer = registry.reserve_peer(interface, NonZeroU64::MIN, 0, NonZeroU64::MIN)?;
+        assert!(registry.check_client_power_idle(global, interface).is_err());
+        activate(&mut registry, peer)?;
+        assert!(registry.check_client_power_idle(global, interface).is_err());
+        registry.close(peer)?;
+        let removing = registry.begin(peer, Operation::Remove)?;
+        let mut storage = [0; 20];
+        let request = Sta::peer_removal(&registry, removing, &mut storage)?;
+        Plan::new(&registry, removing, &[request])?.complete(&mut registry, Outcome::Accepted)?;
+        let receipt = registry.removed(removing)?;
+        // A firmware ACK alone cannot make restoring a previous cap safe.
+        assert!(registry.check_client_power_idle(global, interface).is_err());
+        registry.release_removed_after_fence(receipt, peer)?;
+        registry.check_client_power_idle(global, interface)?;
+        let other = install(
+            &mut registry,
+            Connection::InfrastructureStation,
+            BssState::Disconnected,
+        )?;
+        assert!(registry.check_client_power_idle(global, interface).is_err());
+        assert!(registry.check_client_power_idle(global, other).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn connected_or_nonclient_bss_cannot_replace_client_power() -> Result<(), Error> {
+        for (role, state) in [
+            (Connection::InfrastructureStation, BssState::Connected),
+            (Connection::InfrastructureAp, BssState::Disconnected),
+        ] {
+            let mut registry = Registry::new(EPOCH);
+            let global = registry.reserve_global()?;
+            activate(&mut registry, global)?;
+            let interface = install(&mut registry, role, state)?;
+            assert!(registry.check_client_power_idle(global, interface).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rf_revocation_allows_only_explicit_control_teardown() -> Result<(), Error> {
         let mut registry = Registry::new(EPOCH);
         let station = install(

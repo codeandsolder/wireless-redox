@@ -469,7 +469,8 @@ where
         &mut self,
         probe: wireless_mt7925::hminfo::Probe,
         output: &'a mut wireless_mt7925::hminfo::Capture<'_>,
-    ) -> core::result::Result<wireless_mt7925::hminfo::Exchange<'a>, mt7925_setup::DiagnosticFailure> {
+    ) -> core::result::Result<wireless_mt7925::hminfo::Exchange<'a>, mt7925_setup::DiagnosticFailure>
+    {
         // SAFETY: the original Port owner supplies the qualification and
         // physical response producer exclusion described above.
         let result = unsafe { self.context.qualify_hminfo(self.engine, probe, output) };
@@ -626,7 +627,26 @@ where
         link: wireless_mt7925::cnm_residency::Link,
     ) -> Result<wireless_mt7925::cnm_residency::Binding> {
         // SAFETY: the caller supplies the original BSS/link fence.
-        unsafe { self.stations.bind_cnm_after_fence(&self.context.mailbox, station, link) }
+        unsafe {
+            self.stations
+                .bind_cnm_after_fence(&self.context.mailbox, station, link)
+        }
+    }
+
+    /// Reprogram the selected client's power envelope before its first
+    /// physical station record. An old peer, including a retained removed
+    /// WCID, prohibits restoring any previous client constraint.
+    #[inline(never)]
+    pub(crate) fn apply_client_power(
+        &mut self,
+        interface: Station,
+        plan: &wireless_mt7925::regulatory::ClientPowerPlan,
+    ) -> core::result::Result<(), Failure> {
+        self.stations
+            .encode(|registry| registry.check_client_power_idle(self.global, interface))
+            .map_err(mt7925_station::Failure::Registry)?;
+        self.context.apply_client_power(self.engine, plan)?;
+        Ok(())
     }
 
     /// Prepare a fresh original management WCID and its closed data policy.
@@ -1171,8 +1191,9 @@ where
     /// after genuine producer exclusion, not merely removal ACK.
     ///
     /// # Safety
-    /// All original member WCID/key RX/TXS producers have been excluded,
-    /// and all old events are already visible in their physical streams.
+    /// All original member WCID/key and BSS/link event producers (including
+    /// CNM) have been excluded, and all old events are already visible
+    /// in their physical streams.
     /// Port retains every original member and serializes their reuse.
     #[inline(never)]
     pub(crate) unsafe fn join_removed_events(

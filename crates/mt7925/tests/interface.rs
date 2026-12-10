@@ -323,15 +323,45 @@ fn grouped_broadcast_install_and_remove_share_one_outcome() -> Result<(), String
             };
             assert_eq!(check(registry.record(station))?.phase, phase);
             assert_eq!(check(registry.record(alias))?.phase, phase);
-            if remove == Outcome::Accepted {
-                assert_eq!(
-                    registry.release_after_fence(station),
-                    Err(StationError::Dependents)
-                );
-                check(registry.release_after_fence(alias))?;
-                check(registry.release_after_fence(station))?;
-            }
+            assert_group_removal(&mut registry, station, alias, ticket, remove)?;
         }
+    }
+    Ok(())
+}
+
+fn assert_group_removal(
+    registry: &mut Registry,
+    station: wireless_mt7925::status::Station,
+    alias: wireless_mt7925::status::Station,
+    ticket: wireless_mt7925::station::Ticket,
+    remove: Outcome,
+) -> Result<(), String> {
+    use wireless_mt7925::station::Error as StationError;
+    if remove == Outcome::Accepted {
+        let receipt = check(registry.removed(ticket))?;
+        assert_eq!(check(registry.removed_for(alias))?, receipt);
+        assert_eq!(check(registry.removed_for(station))?, receipt);
+        let members: Vec<_> = check(registry.removed_members(receipt))?.collect();
+        assert_eq!(members.len(), 2);
+        assert!(members.contains(&station) && members.contains(&alias));
+        assert_eq!(
+            registry.release_removed_after_fence(receipt, station),
+            Err(StationError::Dependents)
+        );
+        check(registry.release_removed_after_fence(receipt, alias))?;
+        check(registry.release_removed_after_fence(receipt, station))?;
+        assert!(registry.removed_members(receipt).is_err());
+        let replacement = configure(registry, Connection::InfrastructureStation)?;
+        assert_eq!(replacement.station().wlan, station.wlan);
+        assert!(
+            registry
+                .release_removed_after_fence(receipt, replacement.station())
+                .is_err()
+        );
+    } else {
+        assert!(registry.removed(ticket).is_err());
+        assert!(registry.removed_for(alias).is_err());
+        assert!(registry.removed_for(station).is_err());
     }
     Ok(())
 }

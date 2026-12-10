@@ -526,14 +526,16 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
     }
 
     /// # Safety
-    /// Actual original WCID deletion and old-event fence completed, not
-    /// merely a command ACK or the host join.
-    pub(crate) unsafe fn release_after_fence(work: &mut Cleanup<P, T>) -> Result {
+    /// All original BSS/link and WCID/key event producers excluded and
+    /// old events visible in hardware rings, not merely an ACK or host join.
+    pub(crate) unsafe fn release_after_producer_exclusion(work: &mut Cleanup<P, T>) -> Result {
         match work.resource_mut() {
-            // SAFETY: exact physical evidence supplied by caller.
-            Resource::Private(creation) => unsafe { creation.release_private_after_fence() },
+            // SAFETY: exact producer exclusion supplied by caller.
+            Resource::Private(creation) => unsafe {
+                creation.release_private_after_producer_exclusion()
+            },
             // SAFETY: same exact evidence for original published child.
-            Resource::Live(child) => unsafe { child.release_after_fence() },
+            Resource::Live(child) => unsafe { child.release_after_producer_exclusion() },
         }
     }
 
