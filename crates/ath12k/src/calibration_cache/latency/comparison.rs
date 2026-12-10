@@ -7,7 +7,7 @@
 //! Only observed arithmetic differences are exposed, not rates, inferred
 //! wraps, completed switches, or cache-hit estimates.
 
-use super::{Group, GroupKind, ROW_CAPACITY, Report, Row};
+use super::{Group, GroupKind, Operation, ROW_CAPACITY, Report, Row};
 use crate::calibration_cache::{CounterScope, Error};
 
 /// An original report associated with an independently qualified counter
@@ -209,6 +209,12 @@ pub struct ObservedDifferences {
 }
 
 impl RowComparison {
+    /// Named category of the original shared type, if the firmware labels it.
+    #[must_use = "retain the original index for unnamed categories"]
+    pub const fn operation(self) -> Option<Operation> {
+        Operation::from_index(self.calibration_type)
+    }
+
     /// Compare cumulative fields only when both original rows are emitted.
     /// An absent row never supplies an implicit zero baseline. Min, max
     /// and last are retained in the original rows, not treated as counters.
