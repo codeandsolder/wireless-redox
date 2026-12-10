@@ -31,6 +31,52 @@ producer fence. Upper policy acceptance is distinct from this evidence.
 The native adapter retains mapped and failed-retirement owners and uses
 the existing group/ingress/CE lock order. No polling worker.
 
+## Default queue ownership and TX
+
+The boot-scoped `sawf::queue_owner` table retains the original class
+consumer, peer association and entire eight-TID default map. An explicit
+image-qualified ordered-report profile is required because the firmware
+report has a peer selector but no request identifier. Baseline discovery,
+map/unmap, and post-mutation full-map verification are separate HTC/CE
+publications; ingress stamps are compared to the actual query doorbell.
+Reports received before the query, incomplete reports, and conflicting
+maps cannot establish ownership. Class-local mutation qualification
+permits independent classes on a peer; otherwise the owner retains one
+class. The class dependency prevents disable until the last relevant
+queue consumer retires. The peer registry prevents association changes,
+migration and deletion while the mapping obligation remains.
+
+Native default-queue packet preparation selects the original accepted
+shared policy ticket and observed TID. The packet uses the normal VDEV
+metadata and exact TID, not a dynamic MSDUQ override. At actual TCL
+publication the same group/transport locks validate the live route,
+shared acceptance and map observation; only the real packet accounting
+callback commits a non-clonable service receipt. The upper packet owner
+retains that receipt alongside its existing packet identity through
+terminal WBM/fenced retirement. One original TSO aggregate yields one
+receipt, not one per segment. Removal waits for the relevant retained
+packet receipts, while a failed publication leaves the counter unchanged.
+This is a native adapter boundary for the upper owner, not a second
+packet registry.
+
+Stock 067 host evidence, `wifi_3_0.ko` ARM .text:
+- `dp_sawf_def_queues_map_req` 0x92034 sends the mapping request and
+  0x92054 tail-calls the report request with mask 0xff. Unmap sends at
+  0x92174 and requests the report at 0x9218c.
+- The report handler at 0x971b0 uses the peer selector at 0x971c4;
+  record handling at 0x97398 uses the TID low byte and zero-based
+  class next byte (converted to one-based host class). No request ID.
+- `dp_sawf_queue_id_get` 0x91c2c reads the low six mark bits when the
+  top byte equals 0xaa; 63 is invalid. `dp_sawf_tcl_cmd` 0x91c64
+  encodes the class metadata as 0x1002 | (zero_based_class << 3).
+  `dp_sawf_config_be` 0xcd994..0xcda18 selects TID from low three
+  queue bits. For queue >7 it additionally invokes the class metadata
+  function, enables flow override (classification bit 1), places queue
+  bits 4..5 in classification bits 2..3 and queue bit 3 in bit 8.
+  Default queues <=7 retain normal metadata. These dynamic overrides
+  cannot be enabled from the default map report or unlabelled 0x2e
+  dynamic notification alone.
+
 The current native adapter entry points require explicit image/boot
 qualification, supplied by the actual upper owner. They are compile-probe
 entry points; they are not yet enabled by the production group frontend.
@@ -54,14 +100,24 @@ queue-layout default is installed.
 - Establish image-qualified service-ready capability/queue-layout and
   actual terminal WMI latency-effect evidence; do not infer acceptance
   from generic acknowledgements.
-- Retain peer-wide HTT map/unmap/report state through actual publication
-  and correlated source ingress, including class sharing and retirement,
-  dynamic queue selection, queue reuse and the existing TX owner.
+- Recover the dynamic host MSDUQ allocation and class association lifetime
+  (including `dp_sawf_get_msduq` at 0x91208), actual service-ready
+  layout and queue reuse/drain semantics before enabling dynamic TX.
+- Verify exactly-once complete report ordering and class-local mutation
+  for the loaded image. Confirm actual terminal firmware queue drain
+  semantics, including ordinary traffic affected by peer-wide maps; host
+  WBM receipt retirement alone is not proof of all firmware queue effects.
 - Join class and latency retirement with that queue owner and actual
   shared admission/upper production frontend; physically qualify on
   cooperative competing flows (actual goodput, p99 latency and drops).
 
 ## Validation scope
+
+Queue ownership checkpoint 93e42555: 120 CE and 11 SAWF tests passed;
+actual ARM64 objects passed the 2048-byte stack gate (adapter 1368
+functions, max 2032 B; ath12k 846 functions, max 1952 B). The later
+default-TX checkpoint 31f72398 adds active-policy, stale-observation and
+in-flight retirement assertions; exact-tree validation is separate.
 
 Hosted tests use real peer and shared policy authorities, negotiated
 transport, CE descriptor publication and injected write failure. No live
