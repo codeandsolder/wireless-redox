@@ -129,12 +129,27 @@ pub trait Operations {
         group_ready_ns: u64,
     ) -> Result<Progress<()>, Self::Error>;
 
+    /// Repopulate the original RX service after both physical namespaces
+    /// are reconstructed. Reuse retained packet owners and the qualified
+    /// refill authority rather than publishing a new cookie namespace.
+    ///
+    /// # Errors
+    /// Original refill state or publication could not be established.
+    fn repopulate(&mut self, permit: &StagePermit) -> Result<Progress<()>, Self::Error>;
+
     /// Reconcile original REO tickets after both physical namespaces have
     /// been reconstructed; completion requires no original tickets pending.
     ///
     /// # Errors
     /// Original upper owner or exact acknowledgment failed.
     fn reconcile_reo(&mut self, permit: &StagePermit) -> Result<Progress<()>, Self::Error>;
+
+    /// Restore the original peer/TID state after both command namespaces
+    /// are reconciled, before either post-reset-start acknowledgement.
+    ///
+    /// # Errors
+    /// Original peer state or its recovery publication failed.
+    fn restore_peers(&mut self, permit: &StagePermit) -> Result<Progress<()>, Self::Error>;
 
     /// Reopen the original REO namespace and restore external services.
     /// The pair still holds all ordinary producer admission closed.
@@ -193,7 +208,9 @@ struct Reset {
     reconciled: [bool; 2],
     local: [bool; 2],
     restored: [bool; 2],
+    repopulated: [bool; 2],
     reo: [bool; 2],
+    peers: [bool; 2],
 }
 
 #[derive(Debug, Default)]
@@ -332,7 +349,7 @@ impl Sequence {
             (Stage::PostResetStart, Phase::Reset(reset)) => {
                 self.reset(reset, index, permit, ops, &mut out)?
             }
-            (Stage::PostResetComplete, Phase::Reset(reset)) if reset.reo == [true; 2] => {
+            (Stage::PostResetComplete, Phase::Reset(reset)) if reset.peers == [true; 2] => {
                 self.complete(Complete::default(), index, permit, ops, &mut out)?
             }
             (Stage::PostResetComplete, Phase::Complete(complete)) => {
@@ -417,11 +434,25 @@ impl Sequence {
         if reset.restored != [true; 2] {
             return Ok(Phase::Reset(reset));
         }
+        if !reset.repopulated[index] {
+            let (progress, now) = self.operation(permit, ops, |ops| ops.repopulate(permit))?;
+            reset.repopulated[index] = out.record(progress, now).is_some();
+        }
+        if reset.repopulated != [true; 2] {
+            return Ok(Phase::Reset(reset));
+        }
         if !reset.reo[index] {
             let (progress, now) = self.operation(permit, ops, |ops| ops.reconcile_reo(permit))?;
             reset.reo[index] = out.record(progress, now).is_some();
         }
-        out.complete = reset.reo == [true; 2];
+        if reset.reo != [true; 2] {
+            return Ok(Phase::Reset(reset));
+        }
+        if !reset.peers[index] {
+            let (progress, now) = self.operation(permit, ops, |ops| ops.restore_peers(permit))?;
+            reset.peers[index] = out.record(progress, now).is_some();
+        }
+        out.complete = reset.peers == [true; 2];
         Ok(Phase::Reset(reset))
     }
 

@@ -384,6 +384,15 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         group_ready_ns: u64,
     ) -> Result<HostProgress<()>>;
 
+    /// Re-establish the original RX refill service after both host-managed
+    /// ring inventories have been reconstructed. Verify the actual RXDMA
+    /// refill cursor/firmware ownership before any retained-cookie repost.
+    fn repopulate(
+        &mut self,
+        permit: &StagePermit,
+        members: &Members<'_, P>,
+    ) -> Result<HostProgress<()>>;
+
     /// Reconcile one actual upper REO owner after both physical command
     /// namespaces have been reconstructed. A successful return means
     /// this exact ticket was handled synchronously. The pair, not this
@@ -394,6 +403,14 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         members: &Members<'_, P>,
         receipt: &wireless_ath12k::reo::RecoveryAbort<wireless_ath12k::reo::Ticket>,
     ) -> Result;
+
+    /// Restore original peer/TID state after old REO receipts have been
+    /// reconciled, but before either post-reset-start acknowledgement.
+    fn restore_peers(
+        &mut self,
+        permit: &StagePermit,
+        members: &Members<'_, P>,
+    ) -> Result<HostProgress<()>>;
 
     /// Finish restoring the external host services. Both members' rings
     /// have been restored; ordinary runtime and packet admission remain
@@ -557,6 +574,10 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
         Ok(HostProgress::Complete(()))
     }
 
+    fn repopulate(&mut self, permit: &StagePermit) -> Result<HostProgress<()>> {
+        self.host.repopulate(permit, self.members)
+    }
+
     #[inline(never)]
     fn reconcile_reo(&mut self, permit: &StagePermit) -> Result<HostProgress<()>> {
         let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
@@ -579,6 +600,10 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
         } else {
             Ok(HostProgress::WakeAt(now_ns()?))
         }
+    }
+
+    fn restore_peers(&mut self, permit: &StagePermit) -> Result<HostProgress<()>> {
+        self.host.restore_peers(permit, self.members)
     }
 
     fn complete(&mut self, permit: &StagePermit) -> Result<HostProgress<()>> {

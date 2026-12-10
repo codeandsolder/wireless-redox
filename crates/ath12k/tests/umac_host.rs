@@ -29,7 +29,9 @@ enum Step {
     Reconcile(usize, u64),
     Local(usize),
     Restore(usize, u64),
+    Repopulate(usize),
     Reo(usize),
+    Peers(usize),
     Complete(usize),
     Resume,
 }
@@ -115,8 +117,14 @@ impl Operations for Host {
     fn restore(&mut self, permit: &StagePermit, ready: u64) -> Result<Progress<()>, Self::Error> {
         self.progress(Step::Restore(self.index(permit)?, ready), ())
     }
+    fn repopulate(&mut self, permit: &StagePermit) -> Result<Progress<()>, Self::Error> {
+        self.progress(Step::Repopulate(self.index(permit)?), ())
+    }
     fn reconcile_reo(&mut self, permit: &StagePermit) -> Result<Progress<()>, Self::Error> {
         self.progress(Step::Reo(self.index(permit)?), ())
+    }
+    fn restore_peers(&mut self, permit: &StagePermit) -> Result<Progress<()>, Self::Error> {
+        self.progress(Step::Peers(self.index(permit)?), ())
     }
     fn complete(&mut self, permit: &StagePermit) -> Result<Progress<()>, Self::Error> {
         self.progress(Step::Complete(self.index(permit)?), ())
@@ -222,6 +230,26 @@ impl Fixture {
         Ok(())
     }
 
+    fn acknowledge_stage(&mut self, pair: &mut Pair, stage: Stage) -> Result<(), String> {
+        for _ in 0..16 {
+            match self.advance(pair)? {
+                PairProgress::Acknowledged(actual) if actual == stage => return Ok(()),
+                PairProgress::Pending if self.wake.is_some_and(|ns| ns <= self.fw.now_ns) => {
+                    for words in self.fw.words {
+                        assert_eq!(words[8..12], [0; 4]);
+                    }
+                }
+                progress => {
+                    return Err(format!(
+                        "stage {stage:?} unexpectedly {progress:?}, wake {:?}",
+                        self.wake
+                    ));
+                }
+            }
+        }
+        Err(format!("stage {stage:?} did not finish"))
+    }
+
     fn assert_pending(&mut self, pair: &mut Pair) -> Result<(), String> {
         assert_eq!(self.advance(pair)?, PairProgress::Pending);
         for words in self.fw.words {
@@ -251,10 +279,7 @@ fn paired_host_sequence_never_crosses_a_partial_barrier() -> Result<(), String> 
     assert_eq!(f.host.count(Step::Join), 1);
     assert_eq!(f.host.count(Step::Pre(0)), 1);
     f.host.drained = true;
-    assert_eq!(
-        f.advance(&mut pair)?,
-        PairProgress::Acknowledged(Stage::PreReset)
-    );
+    f.acknowledge_stage(&mut pair, Stage::PreReset)?;
 
     f.request(&mut pair, Stage::PostResetStart)?;
     f.host.blocked = Some((Step::Disable(1), None));
@@ -294,27 +319,38 @@ fn paired_host_sequence_never_crosses_a_partial_barrier() -> Result<(), String> 
     f.assert_pending(&mut pair)?;
     f.assert_pending(&mut pair)?;
     assert!(!f.host.steps.iter().any(|s| matches!(s, Step::Reo(_))));
-    f.host.blocked = Some((Step::Reo(0), None));
+    f.host.blocked = Some((Step::Repopulate(0), None));
+    f.assert_pending(&mut pair)?;
     f.assert_pending(&mut pair)?;
     assert_eq!(f.host.count(Step::Restore(0, 40)), 1);
     assert_eq!(f.host.count(Step::Reconcile(0, 40)), 1);
+    assert!(
+        !f.host
+            .steps
+            .iter()
+            .any(|s| matches!(s, Step::Reo(_) | Step::Peers(_)))
+    );
+    f.host.blocked = Some((Step::Reo(0), None));
+    f.assert_pending(&mut pair)?;
+    f.assert_pending(&mut pair)?;
+    assert_eq!(f.host.count(Step::Repopulate(1)), 1);
+    assert_eq!(f.host.count(Step::Reo(1)), 1);
+    assert!(!f.host.steps.iter().any(|s| matches!(s, Step::Peers(_))));
+    f.host.blocked = Some((Step::Peers(1), None));
+    f.assert_pending(&mut pair)?;
+    f.assert_pending(&mut pair)?;
+    assert_eq!(f.host.count(Step::Peers(0)), 1);
     assert_eq!(f.host.count(Step::Reo(1)), 1);
     f.host.blocked = None;
-    assert_eq!(
-        f.advance(&mut pair)?,
-        PairProgress::Acknowledged(Stage::PostResetStart)
-    );
-    assert_eq!(f.host.count(Step::Reo(1)), 1);
+    f.acknowledge_stage(&mut pair, Stage::PostResetStart)?;
+    assert_eq!(f.host.count(Step::Peers(0)), 1);
 
     f.request(&mut pair, Stage::PostResetComplete)?;
     f.host.blocked = Some((Step::Complete(1), None));
     f.assert_pending(&mut pair)?;
     assert_eq!(f.host.count(Step::Resume), 0);
     f.host.blocked = None;
-    assert_eq!(
-        f.advance(&mut pair)?,
-        PairProgress::Acknowledged(Stage::PostResetComplete)
-    );
+    f.acknowledge_stage(&mut pair, Stage::PostResetComplete)?;
     assert_eq!(f.host.count(Step::Complete(0)), 1);
     assert_eq!(f.host.count(Step::Resume), 1);
     f.fw.words[0][8..12].fill(0);
@@ -327,10 +363,7 @@ fn paired_host_sequence_never_crosses_a_partial_barrier() -> Result<(), String> 
     f.fw.request(1, 16);
     assert_eq!(f.advance(&mut pair)?, PairProgress::Started);
     f.request(&mut pair, Stage::PreReset)?;
-    assert_eq!(
-        f.advance(&mut pair)?,
-        PairProgress::Acknowledged(Stage::PreReset)
-    );
+    f.acknowledge_stage(&mut pair, Stage::PreReset)?;
     assert_eq!(f.host.count(Step::Join), 2);
     Ok(())
 }
@@ -341,26 +374,39 @@ fn uncertain_restore_never_replays_or_acknowledges_the_other_member() -> Result<
     f.fw.request(0, 8);
     assert_eq!(f.advance(&mut pair)?, PairProgress::Started);
     f.request(&mut pair, Stage::PreReset)?;
-    assert_eq!(
-        f.advance(&mut pair)?,
-        PairProgress::Acknowledged(Stage::PreReset)
-    );
+    f.acknowledge_stage(&mut pair, Stage::PreReset)?;
     f.request(&mut pair, Stage::PostResetStart)?;
     f.assert_pending(&mut pair)?;
     f.fw.now_ns = 40;
     f.host.fail = Some(Step::Restore(0, 40));
-    f.assert_pending(&mut pair)?;
-    f.assert_pending(&mut pair)?;
-    assert!(f.advance(&mut pair).is_err());
+    let mut failed = false;
+    for _ in 0..16 {
+        match f.advance(&mut pair) {
+            Err(error) => {
+                assert!(error.contains("uncertain physical operation"), "{error}");
+                failed = true;
+                break;
+            }
+            Ok(PairProgress::Pending) => {
+                assert!(f.wake.is_some_and(|ns| ns <= f.fw.now_ns));
+                assert!(f.fw.words.iter().all(|words| words[8..12] == [0; 4]));
+            }
+            Ok(progress) => {
+                return Err(format!(
+                    "failed restore unexpectedly advanced: {progress:?}"
+                ));
+            }
+        }
+    }
+    assert!(failed);
+    assert_eq!(f.host.count(Step::Restore(0, 40)), 1);
     let before = f.host.steps.clone();
     assert!(f.advance(&mut pair).is_err());
     assert_eq!(f.host.steps, before);
-    assert!(
-        !f.host
-            .steps
-            .iter()
-            .any(|s| matches!(s, Step::Reo(_) | Step::Complete(_) | Step::Resume))
-    );
+    assert!(!f.host.steps.iter().any(|s| matches!(
+        s,
+        Step::Repopulate(_) | Step::Reo(_) | Step::Peers(_) | Step::Complete(_) | Step::Resume
+    )));
     assert!(
         !f.fw
             .events
