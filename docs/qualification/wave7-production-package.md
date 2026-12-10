@@ -1864,3 +1864,27 @@ coldboot-exact-source/. Final production module remains #355-gated.
 The coldboot kernel build directory itself now contains the RAM link
 configuration (expected after initramfs build); did not attempt a
 clean module rebuild against that changed normal build state.
+
+### Production branch synchronization (18:02 Warsaw)
+
+OpenWrt PR #63 merged as ceeca092fa (EDMA provider). The future
+production branch is synchronized at 9df8b00833, incorporating the
+new kernel patch 0510 and the #62 DTB changes. PR #62's previous
+head passed the build-profile, duplicate, workflow-policy and host
+harness checks, but became behind on #63 before its final gate.
+The PR was updated to 9feeda5979; auto-merge remains enabled and
+new-head checks are required. No gate was bypassed.
+
+The real retained normal kernel is still pre-0510: CONFIG_QCOM_PPE=m,
+none of the five new provider exports in Module.symvers. Patch
+dry-run against its exact source succeeded for all five files
+(edma.h, edma_ds.h, edma_ds.c, ppe.c, include/linux/soc/qcom/ppe_ds.h).
+Actual #243 owner already qualified the ARM64 qcom-ppe.o link;
+do not duplicate that compile. The #355 combined-arm64 job was
+using the retained kernel source/metadata at 17:59 Warsaw.
+OpenWrt's ordinary changed-patch prepare rule removes KERNEL_BUILD_DIR,
+so defer that refresh until #355 relinquishes the current build
+tree and the next required provider change (#64) is resolved.
+Handoff: #355 issue comment 7593874816. The current #404 diagnostic
+checkout, artifacts and source pin remain independent and untouched.
+No physical lease or premature #272 publication.
