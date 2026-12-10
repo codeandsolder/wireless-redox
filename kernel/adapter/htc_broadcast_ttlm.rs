@@ -71,7 +71,8 @@ impl<P: Protocol> Controller<P> {
                 transport.prepare_broadcast_ttlm(slot, ticket, payload)?,
             )
         };
-        match BroadcastSend::map(slot, reservation, |header, bytes| {
+        let mut reservation = Some(reservation);
+        match BroadcastSend::map(slot, &mut reservation, |header, bytes| {
             self.map_parts(header, bytes)
         }) {
             Ok(send) => Ok(Pending {
@@ -82,13 +83,13 @@ impl<P: Protocol> Controller<P> {
                 send: Some(send),
             }),
             Err(failure) => {
-                let reason = match failure.reason {
+                let reason = match failure {
                     BroadcastMapError::State(_) => EINVAL,
                     BroadcastMapError::Mapping(reason) => reason,
                 };
-                let retirement = self
-                    .cancel_unmapped_broadcast_ttlm(slot, failure.reservation)
-                    .err();
+                let retirement = reservation
+                    .take()
+                    .and_then(|token| self.cancel_unmapped_broadcast_ttlm(slot, token).err());
                 Err(PrepareError::Mapping {
                     reason,
                     retirement,
@@ -151,20 +152,17 @@ impl<P: Protocol> Controller<P> {
         if pending.identity.boot != self.shared.boot {
             return Err(PublishError::WrongBoot);
         }
-        let send = pending.send.take().ok_or(PublishError::AlreadyPublished)?;
-        let result =
-            send.cancel(|reservation| self.cancel_unmapped_broadcast_ttlm(slot, reservation));
-        match result {
+        if pending.send.is_none() {
+            return Err(PublishError::AlreadyPublished);
+        }
+        match BroadcastSend::cancel(&mut pending.send, |reservation| {
+            self.cancel_unmapped_broadcast_ttlm(slot, reservation)
+        }) {
             Ok(buffer) => {
                 drop(buffer);
                 Ok(())
             }
-            Err(failure) => {
-                pending.send = Some(failure.send);
-                Err(PublishError::Ingress(htc_ingress::Error::Transport(
-                    failure.reason,
-                )))
-            }
+            Err(reason) => Err(PublishError::Ingress(htc_ingress::Error::Transport(reason))),
         }
     }
 

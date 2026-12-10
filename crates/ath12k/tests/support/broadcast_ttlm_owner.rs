@@ -139,12 +139,17 @@ fn map(
     expected: &[u8],
 ) -> Result<BroadcastSend<u32>, String> {
     let header = reservation.header().to_wire();
-    check(BroadcastSend::map(slot, reservation, |prefix, payload| {
-        assert_eq!(prefix, header);
-        assert_eq!(payload, expected);
-        buffer(19, check(u16::try_from(prefix.len() + payload.len()))?)?
-            .ok_or_else(|| String::from("buffer"))
-    }))
+    let mut reservation = Some(reservation);
+    check(BroadcastSend::map(
+        slot,
+        &mut reservation,
+        |prefix, payload| {
+            assert_eq!(prefix, header);
+            assert_eq!(payload, expected);
+            buffer(19, check(u16::try_from(prefix.len() + payload.len()))?)?
+                .ok_or_else(|| String::from("buffer"))
+        },
+    ))
 }
 
 fn timer(endpoint: Endpoint, target: VifTarget, status: u32, tsf: u32) -> Result<Vec<u8>, String> {
@@ -339,10 +344,12 @@ fn broadcast_mapping_cancels_failed_mapping_and_rejects_stale_vdev() -> Result<(
     let before = authority.advertisement();
     check(transport.arm_broadcast_ttlm(&mut slot, prepared.ticket, target))?;
     let reservation = check(transport.prepare_broadcast_ttlm(&mut slot, prepared.ticket, payload))?;
-    let failure = BroadcastSend::<u32>::map(&slot, reservation, |_, _| Err("map failed"))
-        .err()
-        .ok_or("mapping unexpectedly succeeded")?;
-    check(transport.cancel_broadcast_ttlm(&mut slot, failure.reservation))?;
+    let mut reservation = Some(reservation);
+    assert!(BroadcastSend::<u32>::map(&slot, &mut reservation, |_, _| Err("map failed")).is_err());
+    check(transport.cancel_broadcast_ttlm(
+        &mut slot,
+        reservation.take().ok_or("mapping lost reservation")?,
+    ))?;
     assert_eq!(transport.available(endpoint), available);
     let reservation = check(transport.prepare_broadcast_ttlm(&mut slot, prepared.ticket, payload))?;
     let mut pending = Some(map(&slot, reservation, payload)?);
@@ -368,10 +375,10 @@ fn broadcast_mapping_cancels_failed_mapping_and_rejects_stale_vdev() -> Result<(
         .is_err()
     );
     assert_eq!(authority.advertisement(), before);
-    let original = pending.take().ok_or("mapping lost")?;
-    let buffer = check(
-        original.cancel(|reservation| transport.cancel_broadcast_ttlm(&mut slot, reservation)),
-    )?;
+    let buffer = check(BroadcastSend::cancel(&mut pending, |reservation| {
+        transport.cancel_broadcast_ttlm(&mut slot, reservation)
+    }))?;
+    assert!(pending.is_none());
     assert_eq!(buffer.into_owner(), 19);
     assert_eq!(transport.available(endpoint), available);
     check(slot.ingress_fenced(prepared.ticket))?;

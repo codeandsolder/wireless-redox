@@ -594,7 +594,8 @@ enum Purpose {
     },
     Peer(peer::Ticket),
     BroadcastTtlm {
-        ticket: broadcast_ttlm::Ticket,
+        target: VifTarget,
+        serial: NonZeroU64,
         vdev_revision: u64,
     },
     TwtRadio(ControlTicket),
@@ -645,9 +646,12 @@ impl Reservation {
         }
     }
 
-    pub(crate) const fn broadcast_ttlm_ticket(&self) -> Option<broadcast_ttlm::Ticket> {
+    pub(crate) const fn broadcast_ttlm_ticket(&self) -> Option<ControlTicket> {
         match self.purpose {
-            Purpose::BroadcastTtlm { ticket, .. } => Some(ticket),
+            Purpose::BroadcastTtlm { serial, .. } => Some(ControlTicket {
+                boot: self.boot,
+                serial,
+            }),
             _ => None,
         }
     }
@@ -3035,12 +3039,14 @@ impl Transport {
         let (endpoint, revision) = self.broadcast_ttlm_route(ticket.target())?;
         slot.validate_transport_reservation(ticket, payload, revision)
             .map_err(Error::BroadcastTtlm)?;
+        let owner = self.next_ticket()?;
         let mut reservation = self.reserve(endpoint, payload.len())?;
         reservation.purpose = Purpose::BroadcastTtlm {
-            ticket,
+            target: ticket.target(),
+            serial: owner.serial,
             vdev_revision: self.vdev_revision,
         };
-        slot.reserve_transport();
+        slot.reserve_transport(owner);
         Ok(reservation)
     }
 
@@ -3068,6 +3074,18 @@ impl Transport {
         Ok(())
     }
 
+    fn validate_broadcast_ttlm_publication(
+        &self,
+        target: VifTarget,
+        vdev_revision: u64,
+        endpoint: Endpoint,
+    ) -> Result<(), Error> {
+        if vdev_revision != self.vdev_revision || self.broadcast_ttlm_route(target)?.0 != endpoint {
+            return Err(Error::BroadcastTtlm(broadcast_ttlm::Error::Identity));
+        }
+        Ok(())
+    }
+
     fn validate_dependencies(
         &self,
         reservation: &Reservation,
@@ -3087,16 +3105,16 @@ impl Transport {
         }
         match reservation.purpose {
             Purpose::BroadcastTtlm {
-                ticket,
+                target,
                 vdev_revision,
-            } if publish => {
-                if vdev_revision != self.vdev_revision
-                    || self.broadcast_ttlm_route(ticket.target())?.0 != reservation.header.endpoint
-                {
-                    return Err(Error::BroadcastTtlm(broadcast_ttlm::Error::Identity));
-                }
-                Ok(None)
-            }
+                ..
+            } if publish => self
+                .validate_broadcast_ttlm_publication(
+                    target,
+                    vdev_revision,
+                    reservation.header.endpoint,
+                )
+                .map(|()| None),
             Purpose::Echo(ticket) => {
                 self.echo.validate(ticket).map_err(Error::Echo)?;
                 Ok(None)

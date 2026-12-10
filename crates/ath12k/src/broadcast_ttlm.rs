@@ -880,7 +880,7 @@ impl Publication<'_> {
     /// reconciliation; no packet admission follows from this receipt.
     pub fn published(self) -> Result<Revision, Error> {
         let pending = self.slot.pending.as_mut().ok_or(Error::State)?;
-        self.slot.transport_reserved = false;
+        self.slot.transport_reserved = None;
         let result = self
             .authority
             .advertise(pending.beacon, pending.elements.as_slice())
@@ -911,7 +911,7 @@ pub struct Slot {
     active: Option<Ticket>,
     sequence: u64,
     command: CommandBytes,
-    transport_reserved: bool,
+    transport_reserved: Option<ControlTicket>,
 }
 
 impl Slot {
@@ -1000,7 +1000,7 @@ impl Slot {
         vdev_revision: u64,
     ) -> Result<(), Error> {
         self.require(ticket)?;
-        if self.transport_reserved
+        if self.transport_reserved.is_some()
             || self
                 .pending
                 .as_ref()
@@ -1032,7 +1032,7 @@ impl Slot {
         source_revision: u64,
     ) -> Result<(), Error> {
         self.require(ticket)?;
-        if self.transport_reserved {
+        if self.transport_reserved.is_some() {
             return Err(Error::Busy);
         }
         let pending = self.pending.as_ref().ok_or(Error::State)?;
@@ -1052,7 +1052,7 @@ impl Slot {
         Ok(())
     }
 
-    pub(crate) fn transport_payload(&self, ticket: Ticket) -> Result<&[u8], Error> {
+    pub(crate) fn transport_payload(&self, ticket: ControlTicket) -> Result<&[u8], Error> {
         if !self.owns_transport(ticket) {
             return Err(Error::Identity);
         }
@@ -1063,16 +1063,16 @@ impl Slot {
         Ok(&self.command.bytes[..self.command.len])
     }
 
-    pub(crate) const fn reserve_transport(&mut self) {
-        self.transport_reserved = true;
+    pub(crate) const fn reserve_transport(&mut self, ticket: ControlTicket) {
+        self.transport_reserved = Some(ticket);
     }
 
-    pub(crate) fn owns_transport(&self, ticket: Ticket) -> bool {
-        self.transport_reserved && self.active == Some(ticket)
+    pub(crate) fn owns_transport(&self, ticket: ControlTicket) -> bool {
+        self.transport_reserved == Some(ticket) && self.active.is_some()
     }
 
     pub(crate) const fn cancel_transport(&mut self) {
-        self.transport_reserved = false;
+        self.transport_reserved = None;
     }
 
     /// Validate the exact mapped command and original route before CE
@@ -1094,7 +1094,7 @@ impl Slot {
         if target != ticket.target {
             return Err(Error::Identity);
         }
-        if self.transport_reserved
+        if self.transport_reserved.is_some()
             || self
                 .routes
                 .iter()
@@ -1111,16 +1111,17 @@ impl Slot {
 
     pub(crate) fn publication_transport<'a>(
         &'a mut self,
-        ticket: Ticket,
+        ticket: ControlTicket,
         authority: &'a mut Authority,
         floor: ControlTicket,
     ) -> Result<Publication<'a>, Error> {
         self.transport_payload(ticket)?;
+        let target = self.active.ok_or(Error::Identity)?.target;
         let arm = self
             .routes
             .iter_mut()
             .flatten()
-            .find(|route| route.vif == ticket.target)
+            .find(|route| route.vif == target)
             .and_then(|route| route.ingress.as_mut())
             .ok_or(Error::Identity)?;
         if floor.boot() != arm.stamp.boot() || floor.sequence() < arm.last {
@@ -1409,7 +1410,7 @@ impl Slot {
         {
             return Err(Error::Identity);
         }
-        self.transport_reserved = false;
+        self.transport_reserved = None;
         self.ingress_fenced(ticket)
     }
 
@@ -1422,7 +1423,7 @@ impl Slot {
     /// The ticket does not identify the active reservation.
     pub fn ingress_fenced(&mut self, ticket: Ticket) -> Result<(), Error> {
         self.require(ticket)?;
-        if self.transport_reserved {
+        if self.transport_reserved.is_some() {
             return Err(Error::Busy);
         }
         self.routes.fill(None);

@@ -380,15 +380,6 @@ pub enum BroadcastMapError<E> {
     Mapping(E),
 }
 
-/// An unpublished HTC token returned on a mapping failure.
-#[derive(Debug)]
-pub struct BroadcastMapFailure<E> {
-    /// Reason mapping failed.
-    pub reason: BroadcastMapError<E>,
-    /// Original credit token, still owned by the caller.
-    pub reservation: Reservation,
-}
-
 /// Original broadcast command mapped from its reserved immutable payload.
 ///
 /// Construction passes the exact original header and payload to the mapping
@@ -411,10 +402,13 @@ impl<T> BroadcastSend<T> {
     /// ownership of the original credit token returns on every failure.
     pub fn map<E>(
         slot: &broadcast_ttlm::Slot,
-        reservation: Reservation,
+        reservation: &mut Option<Reservation>,
         map: impl FnOnce(&[u8], &[u8]) -> Result<Buffer<T>, E>,
-    ) -> Result<Self, BroadcastMapFailure<E>> {
-        let result = (|| {
+    ) -> Result<Self, BroadcastMapError<E>> {
+        let buffer = {
+            let reservation = reservation
+                .as_ref()
+                .ok_or(BroadcastMapError::State(Error::MissingInput))?;
             let ticket = reservation
                 .broadcast_ttlm_ticket()
                 .ok_or(BroadcastMapError::State(Error::Transport(
@@ -431,58 +425,49 @@ impl<T> BroadcastSend<T> {
             if usize::from(buffer.window.bytes()) != payload.len() + 8 {
                 return Err(BroadcastMapError::State(Error::Length));
             }
-            Ok(buffer)
-        })();
-        match result {
-            Ok(buffer) => Ok(Self {
-                send: HtcSend {
-                    buffer,
-                    reservation,
-                },
-            }),
-            Err(reason) => Err(BroadcastMapFailure {
-                reason,
+            buffer
+        };
+        let reservation = reservation
+            .take()
+            .ok_or(BroadcastMapError::State(Error::MissingInput))?;
+        Ok(Self {
+            send: HtcSend {
+                buffer,
                 reservation,
-            }),
-        }
+            },
+        })
     }
 
     /// Cancel through the original transport; return the mapping for
     /// retirement outside the transport lock. A rejected cancellation
-    /// returns the entire original mapped owner.
+    /// retains the entire original mapped owner in the input slot.
     ///
     /// # Errors
-    /// Invalid slot or transport; the original owner is retained.
+    /// Missing input or invalid slot/transport; any original owner is retained.
     pub fn cancel(
-        self,
+        pending: &mut Option<Self>,
         cancel: impl FnOnce(Reservation) -> Result<(), transport::RetirementError>,
-    ) -> Result<Buffer<T>, BroadcastCancelFailure<T>> {
+    ) -> Result<Buffer<T>, transport::Error> {
         let HtcSend {
             buffer,
             reservation,
-        } = self.send;
+        } = pending
+            .take()
+            .ok_or(transport::Error::InvalidReservation)?
+            .send;
         match cancel(reservation) {
             Ok(()) => Ok(buffer),
-            Err(error) => Err(BroadcastCancelFailure {
-                reason: error.reason,
-                send: Self {
+            Err(error) => {
+                *pending = Some(Self {
                     send: HtcSend {
                         buffer,
                         reservation: error.reservation,
                     },
-                },
-            }),
+                });
+                Err(error.reason)
+            }
         }
     }
-}
-
-/// A rejected cancellation retaining the original mapped broadcast send.
-#[derive(Debug)]
-pub struct BroadcastCancelFailure<T> {
-    /// Transport rejection.
-    pub reason: transport::Error,
-    /// Original mapping and reservation.
-    pub send: BroadcastSend<T>,
 }
 
 /// One CE TX pipe; source-tail progress is the terminal DMA completion.
@@ -636,7 +621,7 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
         pending: &mut [Option<HtcSend<T>>],
         mut peers: Option<&mut peer::Registry<'_>>,
         mut management: Option<&mut dyn mgmt_tx::Publication>,
-        broadcast: Option<broadcast_ttlm::Ticket>,
+        broadcast: Option<transport::ControlTicket>,
     ) -> Result<u32, IoError<B::Error>> {
         self.posted.live(identity)?;
         if self.posted.ring.staged() != 0 {

@@ -280,21 +280,13 @@ impl Event {
             Inbound::BroadcastTtlm {
                 report,
                 poll_tx_pipe,
-            } => Self::BroadcastTtlm {
-                report,
-                poll_tx_pipe,
-            },
+            } => Self::broadcast_ttlm_event(report, poll_tx_pipe),
             Inbound::Twt {
                 radio,
                 payload,
                 observation,
                 poll_tx_pipe,
-            } => Self::Twt {
-                radio,
-                payload: Self::htc_payload_extent(payload),
-                observation,
-                poll_tx_pipe,
-            },
+            } => Self::twt_event(radio, payload, observation, poll_tx_pipe),
             Inbound::BeaconStatus {
                 observation,
                 poll_tx_pipe,
@@ -319,6 +311,30 @@ impl Event {
             Inbound::RawHtt(payload) => Self::RawHtt(Extent::new(0, payload.len())),
             Inbound::Control(control) => Self::from_control(control),
             Inbound::Discard => Self::Discard,
+        }
+    }
+
+    const fn broadcast_ttlm_event(
+        report: crate::broadcast_ttlm::RoutedReport,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::BroadcastTtlm {
+            report,
+            poll_tx_pipe,
+        }
+    }
+
+    const fn twt_event(
+        radio: transport::Radio,
+        payload: &[u8],
+        observation: Option<crate::twt_dialog::owner::Observation>,
+        poll_tx_pipe: u8,
+    ) -> Self {
+        Self::Twt {
+            radio,
+            payload: Self::htc_payload_extent(payload),
+            observation,
+            poll_tx_pipe,
         }
     }
 
