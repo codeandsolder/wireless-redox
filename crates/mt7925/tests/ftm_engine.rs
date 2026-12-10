@@ -623,3 +623,53 @@ fn live_latch_admission_allows_dma_skew_but_rejects_ambiguous_identity() -> Resu
     assert_eq!(next.select(344_224, [matching]), None);
     Ok(())
 }
+
+#[test]
+fn phy_snapshot_requires_held_latch_before_and_after_stable_register_reads() {
+    use wireless_mt7925::ftm::admission::coherent_phy_snapshot;
+
+    // xaD3jz: previous exchange's register bank was visible during the
+    // initial capture, then the actual FTM counter appeared. An asserted
+    // end status does not establish that the earlier reads belonged to it.
+    let old = PhyTimingInput {
+        words: [
+            0x000b_0742,
+            0x0024_0002,
+            0x5380_3608,
+            0x3942_9400,
+            598_946,
+            0x1204_0000,
+            0x0002_0c00,
+        ],
+        width_config: 0x8000_0000,
+    };
+    let current = PhyTimingInput {
+        words: [
+            0x0000_054a,
+            0x0020_0002,
+            0x4e80_3108,
+            0x5783_7c00,
+            694_306,
+            0x0204_0000,
+            0x2002_0c00,
+        ],
+        width_config: 0x8000_0000,
+    };
+    let idle = 0xe0d3_4d34;
+    let held = 0xf0d3_4d34;
+    assert_eq!(coherent_phy_snapshot(idle, old, old, held), None);
+    assert_eq!(coherent_phy_snapshot(held, old, current, held), None);
+    assert_eq!(coherent_phy_snapshot(held, current, current, idle), None);
+    assert_eq!(
+        coherent_phy_snapshot(held, current, current, held),
+        Some(current)
+    );
+    // A changed fraction or width is also a torn input even if the
+    // coarse counter happens to be unchanged.
+    let mut changed = current;
+    changed.words[2] ^= 0x100;
+    assert_eq!(coherent_phy_snapshot(held, current, changed, held), None);
+    changed = current;
+    changed.width_config ^= 1 << 24;
+    assert_eq!(coherent_phy_snapshot(held, current, changed, held), None);
+}
