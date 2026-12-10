@@ -622,3 +622,19 @@ The existing #224 candidate fa7264c0 also failed its serial merge
 (000000222) after new main changes. Keep implementation publication
 separate and reconcile typed timing ingress after #259 publishes;
 do not silently discard either TWT/PPDU or clock event paths.
+
+Final validation at 8c70f2ba: latest 11 integration and 4 example
+tests, strict Clippy passed. All 14 original #224 capture envelopes
+replayed with one Rust decoder: 5408 records, 140 MLO indications,
+80 valid direct register records, 133 WBM records and 5055 PPDU
+reports, zero observer loss and zero decoding failures. Replay
+manifest SHA256SUMS in the scoped receipt directory above.
+Exact AArch64: wireless_ath12k 822 functions/max1952 B (pass);
+adapter 1255 functions/max2208 B (existing rx_skb::admit_packets
+only). Both objects compile, no new stack violation. Coordinator
+independently recovered #224 job 222 into job 228 (4b0f5b90);
+merge-tree against this candidate retains conflicts in five
+shared files (HTC ingress, HTT, transport, CE tests, kernel HTC);
+the adapter probe now merges. Preserve both typed event paths
+when the serial queue orders publication. No additional hardware
+lease or physical acceptance claimed.
