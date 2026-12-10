@@ -84,3 +84,21 @@ PDEV_CHECK_CAL_VERSION_CMD/EVENT and CHECK_CAL_VERSION service 122
 were located, but the exact Wave7 event ABI and runtime owner are not
 yet qualified. Do not substitute stored artifact version for the live
 version, or infer physical coefficients from the raw profile.
+
+The corrected Rust inspector accepted both extracted QCN6432 6 GHz
+originals: 109568 bytes, raw header length 100352, mask 4, project
+145, revision 16, stored calibration version 1 for both. The static
+merge reports board crystal/TPC/RX gain and calibration AoA at
+0x1665e+0x578. This is not a live firmware version or merge receipt.
+No bytes were modified. The nine firmware-boot tests passed again
+following test factoring; strict all-target/all-feature Clippy passed.
+
+ARM64 Kbuild compiled both the native ath12k and adapter-check objects.
+A separate build of the exact unmodified campaign base e6a2f39a,
+with the same kernel, wrapper and flags, established the identical
+four existing >2048-byte stack frames: RX admit_packets (2208),
+UL OFDMA Request::prepare (2272), Transaction::arm (3152), and
+Transaction::reserve (2112). Adapter maxima are 2208/2208 bytes
+(base/candidate), portable ath12k maxima 3152/3152. No new over-limit
+frame is introduced. This is an object compilation and differential
+stack audit, not a passing absolute stack gate or hardware acceptance.
