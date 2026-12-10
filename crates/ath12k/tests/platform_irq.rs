@@ -120,3 +120,112 @@ fn separate_recovery_line_may_not_alias_even_unassigned_msi_vectors() -> Result<
     }
     Ok(())
 }
+
+use core::num::NonZeroU64;
+use wireless_ath12k::{
+    ce_irq::{self, Io},
+    platform_irq::RecoveryGate,
+    transport::BootIdentity,
+};
+
+const BOOT: BootIdentity = BootIdentity {
+    device: NonZeroU64::MIN,
+    generation: NonZeroU64::MIN,
+};
+
+struct LineIo {
+    line: NonZeroU32,
+    depth: u8,
+    masks: usize,
+    unmasks: usize,
+}
+
+impl LineIo {
+    const fn new(line: NonZeroU32) -> Self {
+        Self {
+            line,
+            depth: 1,
+            masks: 0,
+            unmasks: 0,
+        }
+    }
+}
+
+impl Io for LineIo {
+    fn mask_nosync(&mut self, line: NonZeroU32) {
+        assert_eq!(line, self.line);
+        assert_eq!(self.depth, 0, "double mask");
+        self.depth += 1;
+        self.masks += 1;
+    }
+
+    fn unmask(&mut self, line: NonZeroU32) {
+        assert_eq!(line, self.line);
+        assert_eq!(self.depth, 1, "unbalanced enable");
+        self.depth -= 1;
+        self.unmasks += 1;
+    }
+}
+
+#[test]
+fn original_notification_masks_until_consumed_and_cannot_reopen_after_join()
+-> Result<(), ce_irq::Error> {
+    let line = NonZeroU32::new(109).ok_or(ce_irq::Error::Inventory)?;
+    let wrong = NonZeroU32::new(110).ok_or(ce_irq::Error::Inventory)?;
+    let mut io = LineIo::new(line);
+    let mut gate = RecoveryGate::new(BOOT, line);
+    assert!(!gate.interrupt(BOOT, line, &mut io)?);
+    assert_eq!(gate.rearm(&mut io), Err(ce_irq::Error::State));
+    assert_eq!(gate.mark_joined(), Err(ce_irq::Error::State));
+    gate.start(&mut io)?;
+    assert_eq!(gate.start(&mut io), Err(ce_irq::Error::State));
+    assert_eq!(
+        gate.interrupt(BOOT, wrong, &mut io),
+        Err(ce_irq::Error::UnknownLine)
+    );
+    let stale = BootIdentity {
+        generation: NonZeroU64::new(2).ok_or(ce_irq::Error::WrongBoot)?,
+        ..BOOT
+    };
+    assert_eq!(
+        gate.interrupt(stale, line, &mut io),
+        Err(ce_irq::Error::WrongBoot)
+    );
+    assert!(gate.enabled());
+    assert!(gate.interrupt(BOOT, line, &mut io)?);
+    assert!(gate.pending());
+    assert!(!gate.interrupt(BOOT, line, &mut io)?);
+    assert_eq!(io.depth, 1);
+    gate.rearm(&mut io)?;
+    assert!(gate.interrupt(BOOT, line, &mut io)?);
+    gate.close(&mut io);
+    gate.close(&mut io);
+    gate.mark_joined()?;
+    assert!(gate.joined());
+    assert_eq!(gate.rearm(&mut io), Err(ce_irq::Error::State));
+    assert_eq!(gate.start(&mut io), Err(ce_irq::Error::State));
+    assert!(!gate.interrupt(BOOT, line, &mut io)?);
+    assert_eq!((io.depth, io.masks, io.unmasks), (1, 2, 2));
+    Ok(())
+}
+
+#[test]
+fn close_masks_only_an_enabled_line_and_never_undoes_join() -> Result<(), ce_irq::Error> {
+    let line = NonZeroU32::MIN;
+    for started in [false, true] {
+        let mut gate = RecoveryGate::new(BOOT, line);
+        let mut io = LineIo::new(line);
+        if started {
+            gate.start(&mut io)?;
+        }
+        gate.close(&mut io);
+        assert!(gate.closed());
+        gate.mark_joined()?;
+        gate.close(&mut io);
+        assert!(gate.joined());
+        assert_eq!(io.depth, 1);
+        assert_eq!(io.masks, usize::from(started));
+        assert_eq!(io.unmasks, usize::from(started));
+    }
+    Ok(())
+}

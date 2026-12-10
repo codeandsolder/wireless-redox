@@ -169,3 +169,138 @@ impl Routing {
         self.dp_messages.as_ref()
     }
 }
+
+/// Dedicated reset notification ownership, independent of CE/DP service.
+/// The original registered line starts with exactly one disable. A hard
+/// callback masks it until the process owner has cleared its source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecoveryPhase {
+    Masked,
+    Enabled,
+    Pending,
+    Closed,
+    Joined,
+}
+
+/// One original boot's reset IRQ gate. It cannot reopen after close.
+/// Synchronization and source clearing remain actual platform operations;
+/// this gate only balances the exclusive Linux line's disable depth.
+#[derive(Debug)]
+pub struct RecoveryGate {
+    boot: crate::transport::BootIdentity,
+    line: NonZeroU32,
+    phase: RecoveryPhase,
+}
+
+impl RecoveryGate {
+    /// Start with the exact original line registered with NO_AUTOEN.
+    #[must_use]
+    pub const fn new(boot: crate::transport::BootIdentity, line: NonZeroU32) -> Self {
+        Self {
+            boot,
+            line,
+            phase: RecoveryPhase::Masked,
+        }
+    }
+
+    /// Enable delivery for the first time, after source qualification.
+    ///
+    /// # Errors
+    /// The original line is not in its initially masked state.
+    pub fn start(&mut self, io: &mut impl ce_irq::Io) -> Result<(), ce_irq::Error> {
+        self.enable(RecoveryPhase::Masked, io)
+    }
+
+    /// Reenable only after processing the outstanding notification and
+    /// clearing the actual source. The gate does not clear a PCIe register.
+    ///
+    /// # Errors
+    /// No outstanding notification is owned, or the gate has closed.
+    pub fn rearm(&mut self, io: &mut impl ce_irq::Io) -> Result<(), ce_irq::Error> {
+        self.enable(RecoveryPhase::Pending, io)
+    }
+
+    fn enable(
+        &mut self,
+        expected: RecoveryPhase,
+        io: &mut impl ce_irq::Io,
+    ) -> Result<(), ce_irq::Error> {
+        if self.phase != expected {
+            return Err(ce_irq::Error::State);
+        }
+        self.phase = RecoveryPhase::Enabled;
+        io.unmask(self.line);
+        Ok(())
+    }
+
+    /// Mask and claim one original notification, before queueing work.
+    /// A duplicate delivery while masked cannot increase disable depth.
+    ///
+    /// # Errors
+    /// A foreign boot or physical line cannot claim this notification.
+    pub fn interrupt(
+        &mut self,
+        boot: crate::transport::BootIdentity,
+        line: NonZeroU32,
+        io: &mut impl ce_irq::Io,
+    ) -> Result<bool, ce_irq::Error> {
+        if boot != self.boot {
+            return Err(ce_irq::Error::WrongBoot);
+        }
+        if line != self.line {
+            return Err(ce_irq::Error::UnknownLine);
+        }
+        if self.phase != RecoveryPhase::Enabled {
+            return Ok(false);
+        }
+        self.phase = RecoveryPhase::Pending;
+        io.mask_nosync(self.line);
+        Ok(true)
+    }
+
+    /// Permanently refuse new notifications and rearming.
+    pub fn close(&mut self, io: &mut impl ce_irq::Io) {
+        if self.phase == RecoveryPhase::Enabled {
+            io.mask_nosync(self.line);
+        }
+        if self.phase != RecoveryPhase::Joined {
+            self.phase = RecoveryPhase::Closed;
+        }
+    }
+
+    /// Record the actual platform callback synchronization after close.
+    ///
+    /// # Errors
+    /// Cannot join an open line.
+    pub fn mark_joined(&mut self) -> Result<(), ce_irq::Error> {
+        if !self.closed() {
+            return Err(ce_irq::Error::State);
+        }
+        self.phase = RecoveryPhase::Joined;
+        Ok(())
+    }
+
+    /// Delivery is enabled; no notification is outstanding.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.phase == RecoveryPhase::Enabled
+    }
+
+    /// One actual interrupt is owned by the process consumer.
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.phase == RecoveryPhase::Pending
+    }
+
+    /// This boot's gate is permanently closed.
+    #[must_use]
+    pub fn closed(&self) -> bool {
+        matches!(self.phase, RecoveryPhase::Closed | RecoveryPhase::Joined)
+    }
+
+    /// The actual original hard callback has synchronized.
+    #[must_use]
+    pub fn joined(&self) -> bool {
+        self.phase == RecoveryPhase::Joined
+    }
+}
