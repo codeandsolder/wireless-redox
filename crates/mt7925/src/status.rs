@@ -749,12 +749,11 @@ impl<S: Storage> Pool<S> {
             return Observation::Unknown;
         };
         match &mut slot.0 {
-            State::Free => Observation::Unknown,
             State::Quarantined(format) if status.format == *format as u8 => {
                 self.free(index);
                 Observation::Late
             }
-            State::Quarantined(_) => Observation::Unknown,
+            State::Free | State::Quarantined(_) => Observation::Unknown,
             State::Live(pending)
                 if !pending.published || status.format != pending.ticket.format as u8 =>
             {

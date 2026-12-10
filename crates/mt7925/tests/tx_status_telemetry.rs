@@ -885,11 +885,12 @@ fn host_clock_regression_does_not_discard_owner_or_invent_latency() -> Result<()
 
 #[test]
 fn firmware_only_reports_cannot_consume_live_or_quarantined_host_pids() -> Result<(), String> {
-    for format in 0..=1 {
+    for expected in [wireless_mt7925::mac_txs::ReportFormat::Packet, wireless_mt7925::mac_txs::ReportFormat::Aggregate] {
+        let format = expected as u32;
         for retirement_first in [false, true] {
             let mut pool = pool()?;
             let ticket = check(pool.reserve(
-                wireless_mt7925::mac_txs::ReportFormat::decode(format as u8).ok_or("format")?,
+                expected,
             ))?;
             check(pool.publish(ticket))?;
             let mut raw = PACKET;
@@ -923,7 +924,7 @@ fn firmware_only_reports_cannot_consume_live_or_quarantined_host_pids() -> Resul
             assert_eq!(*completion.owner(), 17);
 
             let ticket = check(pool.reserve(
-                wireless_mt7925::mac_txs::ReportFormat::decode(format as u8).ok_or("format")?,
+                expected,
             ))?;
             check(pool.publish(ticket))?;
             assert_eq!(check(pool.retire(ticket, 18, 10))?, None);
@@ -936,7 +937,7 @@ fn firmware_only_reports_cannot_consume_live_or_quarantined_host_pids() -> Resul
             );
             assert!(
                 pool.reserve(
-                    wireless_mt7925::mac_txs::ReportFormat::decode(format as u8).ok_or("format")?
+                    expected
                 )
                 .is_err()
             );
@@ -947,7 +948,7 @@ fn firmware_only_reports_cannot_consume_live_or_quarantined_host_pids() -> Resul
             );
             assert!(
                 pool.reserve(
-                    wireless_mt7925::mac_txs::ReportFormat::decode(format as u8).ok_or("format")?
+                    expected
                 )
                 .is_ok()
             );
