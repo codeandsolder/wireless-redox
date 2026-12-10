@@ -56,10 +56,10 @@ impl Group {
         members: &[Member],
         test_mode: bool,
         peers: &peer_group::Group,
+        admission: Arc<Admission>,
     ) -> Result<Self> {
         let native =
             qmi_group::Group::new(id, inventory, members, test_mode).map_err(|_| EINVAL)?;
-        let admission = Arc::new(Admission::new(), GFP_KERNEL)?;
         let datapath = datapath_group::Group::new(inventory, peers, admission.clone())?;
         Ok(Self(Arc::pin_init(
             pin_init!(Shared {

@@ -1478,34 +1478,42 @@ impl<P: htc::Protocol> Owner<P> {
     }
 
     pub(super) fn join(&self) -> Result {
-        let mut state = self.0.state.lock();
-        if !state.closed {
-            return Err(EBUSY);
-        }
-        if let Some(hif) = &mut state.hif {
-            hif.join()?;
-        }
-        // Every CE receive drainer belongs to one of the joined handlers.
-        // Never retire management/upper ownership before the ordered
-        // delivery queue and its current callback have both retired.
-        state.controller.join_delivery()?;
-        if let Some(runtime) = state.datapath.as_mut().and_then(|dp| dp.runtime.as_mut()) {
-            runtime.join()?;
-        }
-        state.joined = true;
+        let controller = {
+            let mut state = self.0.state.lock();
+            if !state.closed {
+                return Err(EBUSY);
+            }
+            if let Some(hif) = &mut state.hif {
+                hif.join()?;
+            }
+            if let Some(runtime) = state.datapath.as_mut().and_then(|dp| dp.runtime.as_mut()) {
+                runtime.join()?;
+            }
+            state.controller.clone()
+        };
+        // CE producers have joined. The original process dispatcher may
+        // join upper-layer receipts, so never flush it under the HIF mutex.
+        controller.join_delivery()?;
+        self.0.state.lock().joined = true;
         Ok(())
     }
 
     pub(super) fn drain<'a>(&'a self, proof: &'a Quiesced) -> Result<Drained<'a, P>> {
+        let controller = {
+            let mut state = self.0.state.lock();
+            if !state.joined || !proof.contains(self.boot()) {
+                return Err(EBUSY);
+            }
+            if let Some(hif) = &mut state.hif {
+                hif.drain(proof).map_err(|_| EIO)?;
+            }
+            state.storage.drain(proof)?;
+            state.controller.clone()
+        };
+        // Fenced management retirement delivers original CPU owners to
+        // the upper protocol. The single recovery cursor owns this phase.
+        controller.drain_management(proof)?;
         let mut state = self.0.state.lock();
-        if !state.joined || !proof.contains(self.boot()) {
-            return Err(EBUSY);
-        }
-        if let Some(hif) = &mut state.hif {
-            hif.drain(proof).map_err(|_| EIO)?;
-        }
-        state.storage.drain(proof)?;
-        state.controller.drain_management(proof)?;
         if let Some(runtime) = state.datapath.as_mut().and_then(|dp| dp.runtime.as_mut()) {
             runtime.drain(proof)?;
         }

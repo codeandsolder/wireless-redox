@@ -122,9 +122,14 @@ struct State<F: Frontend> {
 
 impl<F: Frontend> State<F> {
     #[inline(never)]
-    fn prepare(&mut self, id: u8, fault: Arc<dyn FaultSignal>) -> Result {
+    fn prepare(
+        &mut self,
+        id: u8,
+        fault: Arc<dyn FaultSignal>,
+        admission: Arc<Admission>,
+    ) -> Result {
         let storage = KBox::new_uninit(GFP_KERNEL)?;
-        let ready = PendingGroup::seal(&mut self.pending, id)?;
+        let ready = PendingGroup::seal(&mut self.pending, id, admission)?;
         if self.persistent.is_none() {
             self.persistent = Some(F::persistent(&ready)?);
         }
@@ -253,6 +258,7 @@ impl<F: Frontend> FaultSignal for Signal<F> {
         let mut gate = self.0.gate.lock();
         if gate.queue_open
             && !gate.invalidated
+            && gate.admission.is_open()
             && let Some(progress) = gate.progress.as_mut()
         {
             let _ = progress.ready(boot);
@@ -391,7 +397,7 @@ impl<F: Frontend> Worker<F> {
     fn startup(this: &Arc<Self>, state: &mut State<F>) -> Result {
         let admission = this.gate.lock().admission.clone();
         let fault: Arc<dyn FaultSignal> = Arc::new(Signal(this.clone()), GFP_KERNEL)?;
-        state.prepare(this.id, fault)?;
+        state.prepare(this.id, fault, admission.clone())?;
         if !admission.is_open() {
             state.group = None;
             return Err(EBUSY);

@@ -6,11 +6,12 @@ use core::{num::NonZeroU64, ptr::NonNull};
 use kernel::{
     device::{Bound, Device},
     prelude::*,
+    sync::Arc,
 };
 use wireless_ath12k::{
     ce_hw::Chip,
     platform_group::{Node, NodeId, Topology},
-    platform_lifecycle::MAX_DEVICES,
+    platform_lifecycle::{Admission, MAX_DEVICES},
     radio_profile::Wave7Rf,
 };
 
@@ -164,7 +165,6 @@ use super::{
     firmware_memory, hif_start, peer_group, platform_resources, recovery, remoteproc, wlfw,
     wlfw_files, wlfw_group,
 };
-use kernel::sync::Arc;
 use wireless_ath12k::{
     platform_group::{Assembly, Binding},
     platform_lifecycle::Inventory,
@@ -283,7 +283,11 @@ impl PendingGroup {
     /// Build the original shared peer/memory/WLFW authorities only after
     /// all members are present, with exact chip and selected image evidence.
     /// No hardware-visible owner is created on failure.
-    pub(crate) fn seal(input: &mut Option<Self>, group_id: u8) -> Result<ReadyGroup> {
+    pub(crate) fn seal(
+        input: &mut Option<Self>,
+        group_id: u8,
+        admission: Arc<Admission>,
+    ) -> Result<ReadyGroup> {
         let pending = input.as_mut().ok_or(EINVAL)?;
         let plan = pending.assembly.plan().map_err(|_| EAGAIN)?;
         for member in pending.assembly.owners_mut() {
@@ -300,7 +304,8 @@ impl PendingGroup {
             None => peer_group::Group::new(&inventory)?,
         };
         let memory = firmware_memory::Group::new(&inventory)?;
-        let wlfw = wlfw_group::Group::new(group_id, &inventory, &ordered, false, &peers)?;
+        let wlfw =
+            wlfw_group::Group::new(group_id, &inventory, &ordered, false, &peers, admission)?;
         let (_, members) = pending.assembly.seal().map_err(|_| EINVAL)?;
         *input = None;
         Ok(ReadyGroup {
@@ -343,6 +348,12 @@ pub(crate) struct BootGroup<C: wlfw::Control> {
 impl ReadyGroup {
     pub(crate) fn inventory(&self) -> &Inventory {
         &self.inventory
+    }
+
+    /// The original epoch gate covers platform startup, WLFW, HIF and
+    /// upper submission. Never allocate a second admission barrier.
+    pub(crate) fn admission(&self) -> Arc<Admission> {
+        self.resources.wlfw.admission().clone()
     }
 
     /// Share the exact already allocated peer authority, not a second

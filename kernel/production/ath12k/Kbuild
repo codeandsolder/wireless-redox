@@ -6,7 +6,7 @@ redox-helpers := $(redox-root)/kernel/probe
 obj-m := wireless_ath12k_native.o
 wireless_ath12k_native-y := module.o genl_helper.o native_wiphy_helper.o \
 	dma_helper.o irq_helper.o remoteproc_helper.o qrtr_helper.o platform_irq_helper.o platform_resource_helper.o firmware_helper.o \
-	native_netdev_helper.o probe_helper.o crypto_helper.o regdb_helper.o wireless_ieee80211.o \
+	native_netdev_helper.o probe_helper.o crypto_helper.o regdb_helper.o dfs_store_helper.o wireless_ieee80211.o \
 	wireless_mac80211.o wireless_cfg80211.o wireless_ath12k.o
 
 CFLAGS_regdb_helper.o += -I$(srctree)/net/wireless/certs

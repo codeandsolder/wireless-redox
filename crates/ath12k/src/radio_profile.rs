@@ -584,6 +584,19 @@ impl Wave7Rf {
         }
     }
 
+    /// Complete physical primary inventory for durable history, including
+    /// the other switch position of the same QCN6432 radio. This is not
+    /// a capability or transmit grant for the disconnected band.
+    pub fn physical_channels(self) -> impl Iterator<Item = Channel> {
+        [Band::Ghz2, Band::Ghz5, Band::Ghz6]
+            .into_iter()
+            .filter(move |band| match self.chip() {
+                crate::ce_hw::Chip::Ipq5332 => *band == Band::Ghz2,
+                crate::ce_hw::Chip::Qcn6432 => *band != Band::Ghz2,
+            })
+            .flat_map(channel_inventory)
+    }
+
     /// The one physically connected band of this radio.
     #[must_use]
     pub const fn band(self) -> Band {

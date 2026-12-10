@@ -39,6 +39,12 @@ mod datapath;
 #[allow(dead_code, reason = "production integration in progress")]
 #[path = "../../adapter/datapath_group.rs"]
 mod datapath_group;
+#[allow(
+    dead_code,
+    reason = "production DFS transport and retained radio owners"
+)]
+#[path = "../../adapter/dfs_store.rs"]
+mod dfs_store;
 #[allow(dead_code, reason = "production integration in progress")]
 #[path = "../../adapter/exception.rs"]
 mod exception;
@@ -153,9 +159,15 @@ mod streaming;
 #[allow(dead_code, reason = "production integration in progress")]
 #[path = "../../adapter/tx_skb.rs"]
 mod tx_skb;
+#[allow(dead_code, reason = "production factory journal identity")]
+#[path = "../../adapter/wave7_dfs_identity.rs"]
+mod wave7_dfs_identity;
 #[allow(dead_code, reason = "production integration in progress")]
 #[path = "../../adapter/wave7_module.rs"]
 mod wave7_module;
+#[allow(dead_code, reason = "production physical journal services")]
+#[path = "../../adapter/wave7_services.rs"]
+mod wave7_services;
 #[allow(dead_code, reason = "production integration in progress")]
 #[path = "../../adapter/wiphy.rs"]
 mod wiphy;
