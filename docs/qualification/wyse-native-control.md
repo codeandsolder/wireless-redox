@@ -1508,3 +1508,37 @@ identity frame 1208 bytes. Module SHA256:
 b90524a1e1b9c3e0c8d163a4c86a603d241cbab86c670d6d55c53cd78de768c1.
 The usual non-allocatable .stack_sizes modpost warnings are due
 to the explicit stack audit. Evidence hashes in SHA256SUMS.
+
+### Original Wave7 advertisement replay (2026-12-10)
+
+The stock capture records from the interface-WCID qualification above
+were replayed through the real RXD, clear-management, network-advertisement
+and RF evidence parsers. All 38 6 GHz beacons agree on primary 5, 5975 MHz,
+160 MHz center 6025 MHz, LPI and ordinary-client PSD -1 dBm/MHz.
+The separate subordinate-client +5 dBm/MHz TPE is not ordinary-client
+authority. All ten 2.4 GHz observations agree on primary 1, 2412 MHz,
+20 MHz, legacy and 20 dBm country EIRP; one unmapped-WCID observation
+remains discovery-only, not an associated renewal source.
+
+Two byte-exact MAC-frame fixtures are retained in
+`crates/mt7925/tests/fixtures/`:
+
+- `wave7-2ghz-beacon.bin`: trial-6Yzf0P, monotonic ns
+  14843082177702, 381 bytes, SHA-256
+  3319bef2d05afe26ba9fe65bcb2c5b30f383808b1700152f5f0b48502cd93945.
+- `wave7-6ghz-beacon.bin`: trial-a2S6TL, monotonic ns
+  14580114229817, 357 bytes, SHA-256
+  22c71850cbf30d4bb610632b490f7e31a3d318022ac7edf67defd38c34c76cde.
+
+Both records originated on WCID 19. The regression checks native
+STA capability encoding with the modeled two-stream hardware
+capabilities, AP evidence at all applicable fallback widths, and the
+exact expiration boundary. The offline replay has no stock key material
+and does not establish PMF verification or live native TX permission.
+The 6 GHz AP's density limit must additionally bound every autonomous
+and host emission in the actual native SKU; no spreading credit or
+installation power/gain evidence is inferred from these captures.
+
+Evidence: associated-beacon-capture-20261210/rf-replay-20261210
+under the existing Wyse qualification evidence directory. Ten focused
+tests and strict Clippy passed.

@@ -425,3 +425,39 @@ fn association_offer_uses_rlm_streams_and_preserves_fragmented_extras() -> Resul
     );
     Ok(())
 }
+
+// Original stock associated AP beacons captured on Wyse under the
+// physical lease, 2026-12-10. The local profile fixture models the
+// observed two-stream, 160 MHz hardware; no TX power is inferred.
+#[test]
+fn wave7_physical_advertisements_support_native_station_capabilities() -> Result<(), Error> {
+    use wireless_ieee80211::{frame::Frame, management::Header};
+
+    for (band, width, bytes) in [
+        (
+            Band::Ghz2,
+            Width::Mhz20,
+            include_bytes!("fixtures/wave7-2ghz-beacon.bin").as_slice(),
+        ),
+        (
+            Band::Ghz6,
+            Width::Mhz160,
+            include_bytes!("fixtures/wave7-6ghz-beacon.bin").as_slice(),
+        ),
+    ] {
+        let frame = Frame::parse(bytes).map_err(|_| Error::Geometry)?;
+        let header = Header::parse(frame).map_err(|_| Error::Geometry)?;
+        assert_eq!(header.control.subtype(), 8);
+        let profile = local(band, Width::Mhz160, 2, Modes::ALL)?;
+        let phy = InitialPhy::from_bss(profile, frame.body().get(12..).ok_or(Error::Geometry)?)?;
+        assert!(phy.supports_width(width), "{band:?}: {phy:?}");
+        assert!(phy.qos());
+        assert_ne!(phy.rates(), 0);
+        assert!(phy.receive_ba(true).mode.is_some());
+        // The entire native STA record encoder must accept the observed
+        // capability projection, rather than only the input parser.
+        let encoded = records(phy)?;
+        assert!(encoded.len() > 5);
+    }
+    Ok(())
+}
