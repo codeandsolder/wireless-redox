@@ -4,6 +4,8 @@
 //! The peer registry and shared TTLM authority retain ownership. This
 //! fixed-topology projection does not migrate packets or certify a route.
 
+pub mod observation;
+
 use crate::{
     peer::{self, LinkId, Registry, Resolved},
     vdev::TxConfig,

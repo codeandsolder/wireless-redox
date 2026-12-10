@@ -67,6 +67,8 @@ pub enum Error {
     Peer(peer::Error),
     /// Per-peer link policy admission or publication failed.
     PeerLinkPriority(crate::peer_link_priority::Error),
+    /// Peer mapping observation has an invalid wire schema.
+    PeerLinkObservation(crate::peer_link_priority::observation::Error),
     /// Spatial-reuse publication or authorization was rejected.
     SpatialReuse(sr_control::Error),
     /// The operation requires the shared group peer registry.
@@ -771,6 +773,15 @@ pub enum Inbound<'a> {
         /// in the independently recovered Wave7 result grammar.
         observation: Option<twt_owner::Observation>,
         /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
+    /// Unsequenced peer mapping telemetry, never a command receipt.
+    PeerLinkObservation {
+        /// Exact original acknowledged WMI radio.
+        radio: Radio,
+        /// Raw event identity, without inferred peer or VDEV generation.
+        record: crate::peer_link_priority::observation::Record,
+        /// Transmit pipe to poll after delivery.
         poll_tx_pipe: u8,
     },
     /// Unsequenced beacon transmission observation, not a lifecycle receipt.
@@ -3917,6 +3928,9 @@ impl Transport {
                     id if twt_dialog::is_event(id) => {
                         return self.accept_twt(endpoint, binding, frame);
                     }
+                    id if crate::peer_link_priority::observation::is_event(id) => {
+                        return self.accept_peer_link_observation(endpoint, binding, frame);
+                    }
                     wmi::MessageId::BEACON_TX_STATUS => {
                         return self.accept_beacon_status(endpoint, binding, frame);
                     }
@@ -4274,6 +4288,26 @@ impl Transport {
             radio,
             payload: frame.payload,
             observation,
+            poll_tx_pipe: binding.tx_pipe,
+        })
+    }
+
+    fn accept_peer_link_observation<'a>(
+        &mut self,
+        endpoint: Endpoint,
+        binding: Binding,
+        frame: htc::Frame<'a>,
+    ) -> Result<Inbound<'a>, Error> {
+        self.apply_credits(frame.trailer)?;
+        let ready = self.radio_ready.ok_or(Error::RadioNotReady)?;
+        if endpoint != ready.plan().endpoint() {
+            return Err(Error::InvalidService);
+        }
+        let record = crate::peer_link_priority::observation::Record::parse(frame.payload)
+            .map_err(Error::PeerLinkObservation)?;
+        Ok(Inbound::PeerLinkObservation {
+            radio: ready.radio(),
+            record,
             poll_tx_pipe: binding.tx_pipe,
         })
     }

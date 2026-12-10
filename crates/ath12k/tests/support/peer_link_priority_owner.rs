@@ -549,3 +549,51 @@ fn peer_priority_rejects_foreign_channel_and_reversed_local_direction() -> Test 
         Ok(())
     })
 }
+
+#[test]
+fn peer_priority_timing_observation_never_retires_original_reservation() -> Test {
+    use wireless_ath12k::peer_link_priority::observation::{Record, Timing};
+    with_peer_registry(|peers| {
+        let mut f = Fixture::new(peers, true)?;
+        let mut scratch = [0; MAX_BYTES];
+        let frame = f.prepare(peers, Control::Keep, &mut scratch)?;
+        let reservation = frame.into_reservation();
+        let radio = f.order[0].route.spec.vif.radio;
+        let vdev = f.order[0].route.spec.vif.vdev;
+        let payload = [0x4800du32, 0x04e4_0008, 0, vdev]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let event = wmi_fixture::htc_event(f.endpoint, &payload)?;
+        assert_eq!(
+            f.transport
+                .receive(super::STALE.boot, 2, &event, Some(peers)),
+            Err(transport::Error::WrongBoot)
+        );
+        assert_eq!(
+            f.transport.receive(PIPE.boot, 1, &event, Some(peers)),
+            Err(transport::Error::WrongPipe)
+        );
+        assert_eq!(
+            check(f.transport.receive(PIPE.boot, 2, &event, Some(peers)))?,
+            transport::Inbound::PeerLinkObservation {
+                radio,
+                record: Record::Timing {
+                    vdev,
+                    status: Timing::SwitchTsf
+                },
+                poll_tx_pipe: HTC_PIPE.pipe,
+            }
+        );
+        assert_eq!(f.transport.reserved(f.endpoint), reservation.credits());
+        let rejected = f
+            .transport
+            .published(reservation, Some(peers))
+            .err()
+            .ok_or("raw publication")?;
+        assert_eq!(rejected.reason, transport::Error::InvalidReservation);
+        check(f.transport.cancel(rejected.reservation, None))?;
+        assert_eq!(f.transport.reserved(f.endpoint), 0);
+        Ok(())
+    })
+}
