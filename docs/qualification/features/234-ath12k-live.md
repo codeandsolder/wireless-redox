@@ -723,3 +723,44 @@ failed start or retirement. Unknown image disables exact-image
 diagnostics, not unrelated baseline device operation.
 This is a provider/composition handoff, not a change to the live
 package kernel or the held #404 diagnostic NAND trial.
+
+### Implemented measured provider and catalog binding (10 December)
+
+OpenWrt provider candidate:
+[699d2796](https://github.com/codeandsolder/openwrt-acer-wave-7/commit/699d279635b95ca13bc2832350057f12358a8a11).
+The original MDT loader now optionally measures the original header
+and copied file extents, in program-header order, through bounded
+512-byte I/O readbacks and streaming SHA-256 before zero-fill or
+execution. The measurement retains the loadable segment count,
+file byte extent and two raw digests. The MPD child owns its receipt
+and loaded root generation; failed load/start and retirement invalidate
+it. The accessor requires both original remoteproc transition locks,
+the original child/root binding, matching running generations, and
+positive running power references. It does not perform a second
+firmware request or require diagnostic qualification for baseline startup.
+
+The actual mdt_loader.c and qcom_q6v5_mpd.c objects compiled from the
+exact prepared ARM64 kernel Kbuild command lines through managed
+sccache, with -Werror and the original 2048-byte C frame gate.
+Checkpatch: 0 errors, 0 warnings; patch dry-run passed all five files.
+Object SHA-256:
+- mdt_loader.o: 95441a5db988ca162185e4c06cef554ff7643d8224849156997cf945682de152
+- qcom_q6v5_mpd.o: bce8e01934948f89581eb43984149ed4279abe81255fc004dbb66e1a1db97090
+
+The shared portable catalog accepts binary SHA-256 directly
+([03e1ccf5](https://github.com/codeandsolder/wireless-redox/commit/03e1ccf58b27d2ae814b5efd34774b4d324bf22a)).
+The native selection API additionally requires the original boot and
+physical chip, exactly one loadable segment, and the known exact file
+extent ([6c524bca](https://github.com/codeandsolder/wireless-redox/commit/6c524bca57e0d407a3fb6808115cff82d430736a)).
+The outer MDT digest is retained independently: this catalog identifies
+the DSP byte namespace, not the entire signed boot bundle.
+41/41 focused tests (29 calibration, four actual native-owner
+integration, three catalog, five PMLO) and strict Clippy passed with
+managed sccache and pinned nightly. Tests cover each single-bit digest
+mutation, cross-chip selection, stale boot/device identity, unsupported
+segment count and incorrect lengths including zero-fill.
+
+Provider handed to #272 and #355 without editing their active package
+or composition trees. No physical deployment of the new measurement
+provider is claimed. Detailed logs under
+/home/jan/build/wireless-redox/quality/calcache-20261210-1904/.
