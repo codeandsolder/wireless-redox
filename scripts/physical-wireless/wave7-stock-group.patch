@@ -17,11 +17,11 @@
 +/* Test module only; never use this path for crash recovery or partial boot. */
 +static unsigned int wave7_group_probe;
 +module_param(wave7_group_probe, uint, 0400);
-+MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request, 10=read firmware-owned geometry after OFF and host barriers, 11=compare firmware control before OFF, after OFF and after join, 12=reversible firmware TQM prefetch block before OFF, 13=paired firmware TQM prefetch block through OFF, 14=paired TQM block plus ordinary UMAC idle request, 15=reversible firmware RXDMA/REO MLO local ring disable, 16=hold RXDMA/REO local ring disable through OFF and observe REO");
++MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request, 10=read firmware-owned geometry after OFF and host barriers, 11=compare firmware control before OFF, after OFF and after join, 12=reversible firmware TQM prefetch block before OFF, 13=paired firmware TQM prefetch block through OFF, 14=paired TQM block plus ordinary UMAC idle request, 15=reversible firmware RXDMA/REO MLO local ring disable, 16=hold RXDMA/REO local ring disable through OFF and observe REO, 17=combined RXDMA/REO and UMAC idle request");
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,1672 @@
+@@ -2199,6 +2206,1686 @@
  	}
  }
  
@@ -29,7 +29,7 @@
 +{
 +	unsigned int i, chips = 0;
 +
-+	if ((wave7_group_probe < 1 || wave7_group_probe > 16) ||
++	if ((wave7_group_probe < 1 || wave7_group_probe > 17) ||
 +	    !of_machine_is_compatible("acer,wave7") ||
 +	    ag->num_devices != 2 || ag->num_started != 2 ||
 +	    !test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags))
@@ -737,8 +737,11 @@
 +			wbm[i] = ath12k_hif_read32(ab, 0xa3405c);
 +			seq[i] = ath12k_hif_read32(ab, 0xa34070);
 +			cache[i] = ath12k_hif_read32(ab, 0xa38d74);
-+			if ((wave7_group_probe == 14 &&
++			if (((wave7_group_probe == 14 || wave7_group_probe == 17) &&
 +			     ath12k_hif_read32(ab, 0xa3c000) != 9) ||
++			    (wave7_group_probe == 17 &&
++			     ((ath12k_hif_read32(ab, 0xa38120) |
++			       ath12k_hif_read32(ab, 0xa381b0)) & BIT(6))) ||
 +			    held[i] != (ctrl[i] | BIT(0)) ||
 +			    signals[i] & ~0x1fU || wbm[i] == U32_MAX ||
 +			    seq[i] == U32_MAX || cache[i] == U32_MAX ||
@@ -1081,7 +1084,7 @@
 +				goto restore;
 +		}
 +	held = wave7_rxmlo_check(ag, original, 1);
-+	if (held && wave7_group_probe == 16) {
++	if (held && wave7_group_probe >= 16) {
 +		restored = false;
 +		goto done;
 +	}
@@ -1095,7 +1098,7 @@
 +done:
 +	pr_info("wave7-group: rxmlo-trial eligible=%d held=%d restored=%d attempted=%02x ns=%llu\n",
 +		eligible, held, restored, attempted, ktime_get_boottime_ns());
-+	return eligible && held && !restored && wave7_group_probe == 16;
++	return eligible && held && !restored && wave7_group_probe >= 16;
 +}
 +
 +/* REO is in the qualified host UMAC aperture. RXDMA is not: after OFF
@@ -1285,7 +1288,8 @@
 +		stable, drained && stable, restored, poll, ktime_get_boottime_ns());
 +}
 +
-+static noinline bool ath12k_wave7_group_mlo_halt(struct ath12k_hw_group *ag)
++static noinline bool ath12k_wave7_group_mlo_halt(struct ath12k_hw_group *ag,
++					struct wave7_rxmlo_sample rxmlo_original[2][4])
 +{
 +	struct wave7_mlo_sample original[2][4];
 +	unsigned int i, ring, peer, matches, stage, poll;
@@ -1374,12 +1378,18 @@
 +				wave7_group_fw_observe(ag, original);
 +			else if (wave7_group_probe == 9)
 +				wave7_group_tqm_idle_request(ag, original);
-+			else if (wave7_group_probe == 14) {
++			else if ((wave7_group_probe == 14 || wave7_group_probe == 17)) {
 +				bool held = true;
 +				for (i = 0; i < 2; i++)
 +					held &= wave7_group_tqm_sample(ag->ab[i], 3);
++				if (wave7_group_probe == 17)
++					for (i = 0; i < 2; i++)
++						held &= wave7_rxmlo_reo_observe(ag->ab[i], rxmlo_original[i], 3);
 +				if (held) {
 +					wave7_group_idle_request(ag, original);
++					if (wave7_group_probe == 17)
++						for (i = 0; i < 2; i++)
++							wave7_rxmlo_reo_observe(ag->ab[i], rxmlo_original[i], 4);
 +					for (i = 0; i < 2; i++)
 +						wave7_group_tqm_sample(ag->ab[i], 4);
 +				}
@@ -1619,18 +1629,22 @@
 +			reo_held &= wave7_rxmlo_reo_observe(ag->ab[i], rxmlo_original[i], 2);
 +		pr_info("wave7-group: rxmlo-reo-pair held=%d ns=%llu\n",
 +			reo_held, ktime_get_boottime_ns());
++		if (wave7_group_probe == 17 && !reo_held)
++			acknowledged = false;
 +	}
-+	if (wave7_group_probe == 14 && !tqm_held)
++	if (wave7_group_probe == 17 && !rxmlo_held)
++		acknowledged = false;
++	if ((wave7_group_probe == 14 || wave7_group_probe == 17) && !tqm_held)
 +		acknowledged = false;
 +	if (acknowledged && wave7_group_probe == 11)
 +		for (i = 0; i < 2; i++)
 +			wave7_group_fw_control(ag->ab[i], 2);
-+	if (acknowledged && wave7_group_probe >= 2 && (wave7_group_probe < 11 || wave7_group_probe == 14)) {
++	if (acknowledged && wave7_group_probe >= 2 && (wave7_group_probe < 11 || (wave7_group_probe == 14 || wave7_group_probe == 17))) {
 +		acknowledged = ath12k_wave7_group_ce_halt(ag);
 +		pr_info("wave7-group: ce-barrier ack=%d ns=%llu\n",
 +			acknowledged, ktime_get_boottime_ns());
 +	}
-+	if (acknowledged && wave7_group_probe >= 3 && (wave7_group_probe < 11 || wave7_group_probe == 14)) {
++	if (acknowledged && wave7_group_probe >= 3 && (wave7_group_probe < 11 || (wave7_group_probe == 14 || wave7_group_probe == 17))) {
 +		unsigned int count = wave7_group_probe == 3 ? 4 :
 +			ARRAY_SIZE(wave7_host_sources);
 +
@@ -1639,21 +1653,21 @@
 +			count == 4 ? "tcl" : "source", acknowledged,
 +			ktime_get_boottime_ns());
 +	}
-+	if (acknowledged && wave7_group_probe >= 5 && (wave7_group_probe < 11 || wave7_group_probe == 14)) {
++	if (acknowledged && wave7_group_probe >= 5 && (wave7_group_probe < 11 || (wave7_group_probe == 14 || wave7_group_probe == 17))) {
 +		acknowledged = ath12k_wave7_group_tcl_block_halt(ag);
 +		pr_info("wave7-group: tcl-block-barrier ack=%d ns=%llu\n",
 +			acknowledged, ktime_get_boottime_ns());
 +	}
-+	if (acknowledged && wave7_group_probe >= 6 && (wave7_group_probe < 11 || wave7_group_probe == 14)) {
++	if (acknowledged && wave7_group_probe >= 6 && (wave7_group_probe < 11 || (wave7_group_probe == 14 || wave7_group_probe == 17))) {
 +		acknowledged = ath12k_wave7_group_rx_gate_halt(ag);
 +		pr_info("wave7-group: rx-gate-barrier ack=%d ns=%llu\n",
 +			acknowledged, ktime_get_boottime_ns());
 +	}
-+	if (acknowledged && wave7_group_probe >= 7 && (wave7_group_probe < 11 || wave7_group_probe == 14)) {
++	if (acknowledged && wave7_group_probe >= 7 && (wave7_group_probe < 11 || (wave7_group_probe == 14 || wave7_group_probe == 17))) {
 +		mlo_attempted = true;
 +		for (i = 0; i < 2; i++)
 +			ath12k_wave7_group_idle_observe(ag->ab[i], 0);
-+		acknowledged = ath12k_wave7_group_mlo_halt(ag);
++		acknowledged = ath12k_wave7_group_mlo_halt(ag, rxmlo_original);
 +		pr_info("wave7-group: mlo-barrier ack=%d ns=%llu\n",
 +			acknowledged, ktime_get_boottime_ns());
 +	}
@@ -1694,7 +1708,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +3888,12 @@
+@@ -2215,6 +3902,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
