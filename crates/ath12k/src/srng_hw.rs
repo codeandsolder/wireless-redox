@@ -6,6 +6,7 @@
 
 use crate::srng::Geometry;
 
+pub mod restore;
 pub mod stop;
 
 const ADDRESS_LIMIT: u64 = 1 << 40;
