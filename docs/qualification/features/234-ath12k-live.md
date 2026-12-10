@@ -375,3 +375,41 @@ Shared observer handoff: #259 comment 7588713586; issue #234 physical
 receipt comment 7588718884. This qualifies the target producer ABI
 through the reference driver; actual native HTC/CE publication and
 channel-switch acceptance remain #355/#311-gated.
+
+## Timing unit resolved by exact firmware cross-reference
+
+Earlier references to unqualified interval units are superseded for
+request 52/tag 193 only. The indirect timer conversion's output unit
+is established by the original firmware's independent explicit
+microsecond diagnostic. In all four DSP ELFs the calibration
+accumulator samples the same helper before and after the operation,
+stores the low 32 bits of the first sample, subtracts that from the
+second, then updates min/max/last/sum and bins by comparison against
+interval and twice interval. Independently, the same exact helper is
+called twice around calDbRegenHandler's calibration operation, and
+its low-word difference is passed directly to the descriptor
+"calDbRegenHandler :: Total Callibration completed in %u uSec"
+(cmdProcessTlv2.c stock line 6004 / WBE line 6481). No scaling step
+intervenes between the subtraction and the explicitly labelled log.
+
+| Exact image | Clock helper | Accumulator pre/post calls | Accumulator subtraction | Diagnostic pre/post calls | Diagnostic subtraction / descriptor |
+| --- | ---: | --- | ---: | --- | --- |
+| Stock PD1 | b031e528 | b023692c/b0236978 | b0236990 | b003464c/b003465c | b0034660/b0538500 |
+| Stock PD2 | d03440f8 | d0258ee4/d0258f30 | d0258f48 | d0039b90/d0039ba0 | d0039ba4/d05b7500 |
+| WBE PD1 | b0331ee4 | b0246cbc/b0246d0c | b0246d24 | b0033f98/b0033fa8 | b0033fac/b054e510 |
+| WBE PD2 | d0356ff4 | d02646d8/d0264728 | d0264740 | d0039538/d0039548 | d003954c/d05cc520 |
+
+The original four descriptor export digests and firmware SHA256
+values above identify the evidence. The interval, min, max, last
+and sum fields are now exposed as microseconds, without altering
+the encoded 32-bit values. The physical reports therefore show
+type 5 last intervals of 33.450 ms (IPQ5332) and 350.224 ms
+(QCN6432) and 2 ms histogram interval, while DPD split type 14
+last intervals were 26/30 us. These are firmware-reported
+individual calibration operation durations, not total switch time,
+cache-hit savings or proof of clock accuracy. Counter overflow,
+counter lifetime and atomicity are not independently established.
+
+Physical fixture replay at ad0779ea: 25/25 focused tests and strict
+Clippy passed on the pinned nightly and managed sccache. Logs in
+/home/jan/build/wireless-redox/quality/calcache-20261210-1346/physical-replay-{clippy,test}.log.
