@@ -2,13 +2,20 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Runs only on the exact leased stock device. Stdout is the binary capture.
 set -eu
-[ "$#" = 4 ]
-module=$1 boot=$2 sha=$3 seconds=$4
+[ "$#" = 6 ]
+module=$1 boot=$2 sha=$3 seconds=$4 wbm_parent=$5 plugin=$6
 name=wireless_wave7_ppdu_capture
 stock=0305f554c045bdb7df6caf0fd8e978744bc719617d4966b7caeb6c0bf9313d30
 dir=$(dirname "$module")
 snapshot() {
     test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot" || return 1
+    if [ "$wbm_parent" != 0 ]; then
+        # The host has verified the exact caller instruction and derived
+        # the return PC from this base. Recheck both before and after.
+        test "$(cat /sys/module/ath12k_wifi7/sections/.text)" = "$plugin" || return 1
+        printf '%s  %s\n' 8d1ba9898861aa194c10f86e9f798effa846c5160ac216c1d0ab22431b3a9bf3 "/lib/modules/$(uname -r)/ath12k_wifi7.ko" |
+            sha256sum -c || return 1
+    fi
     changes=$(uci changes wireless) || return 1
     test -z "$changes" || return 1
     sha256sum /etc/config/wireless || return 1
@@ -61,6 +68,10 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
-insmod "$module" >&2
+if [ "$wbm_parent" = 0 ]; then
+    insmod "$module" >&2
+else
+    insmod "$module" "wbm_parent=$wbm_parent" >&2
+fi
 sleep "$seconds"
 cat "/sys/kernel/debug/$name/reports"

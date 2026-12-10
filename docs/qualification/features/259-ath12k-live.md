@@ -460,3 +460,99 @@ transport inspect 1152 B, controller inspect 464 B, transport prepare
 native-ppdu-peer-rate-stack.txt; this is not physical native acceptance.
 
 Final focused verification: all 24 focused tests pass (3 CE, 13 decoder, 5 integration, 3 capture example); the last eight integration/example tests were rerun after extracting framing and registry setup helpers. Strict Clippy passed for all four targets with the pinned nightly and managed compiler cache.
+
+## 2026-12-10 15:23 Warsaw — simultaneous original HTT and WBM TX status
+
+Exact stock Wi-Fi7 plugin SHA256
+8d1ba9898861aa194c10f86e9f798effa846c5160ac216c1d0ab22431b3a9bf3,
+core SHA256 unchanged (0305f554...). The deployed
+ath12k_wifi7_dp_tx_completion_handler starts at text+0x92e8 and
+calls ath12k_hal_srng_dst_get_next_entry at +0x93c8, return PC
++0x93cc, while holding the original destination ring lock, then
+copies the returned 32-byte descriptor into its bounded batch.
+Exact core getter at +0x3e28, live ftrace instruction +0x3e2c:
+ring virtual base +0x10, size in words +0x1c, stride +0x24,
+tail +0x70 and cached head +0x80. The mixed observer reads only
+the original nonempty, 8-word WBM2SW descriptor status words
+2..7, using nofault reads and explicit geometry checks; never
+copies the DMA/converted address words, never modifies indices,
+releases packets or issues MMIO/firmware commands. Exact callsite
+and live plugin base are checked by the leased harness, with
+before/after verification. Both original source streams share the
+same capture lock and host-boottime observation order. New
+WRPPDU2 envelope uses member high bit for status-only WBM records,
+payload 4-byte little-endian ring ID plus 24 original status bytes.
+Archived WRPPDU1 receipts remain explicitly recognized as their
+original distinct format.
+
+C source SHA256 f375f472e2711de78a8ed3be11d046c13adde669a125596728cbbe89f62a1c7d;
+mixed.ko SHA256 f091452050dac2d0c011512db3a5ba1a4ed76a872d2c369fc60d5f0b1d5d871f.
+Actual ARM64 Kbuild/modpost with managed sccache and 2048-byte
+C frame limit passed. Exact stock Module.symvers digest
+deb03395fd135a8bc0327ab85b73c9c7886a3a33fcb9fcaed51ac5530a20814b.
+Fresh FIT/export/ABI preflight passed. The source includes
+MODULE_DESCRIPTION; stock stripped module metadata causes modpost
+warning. Artifact vermagic 6.18.64 SMP mod_unload aarch64.
+
+Wave7 + Wyse lease kGprPIH3; exact Linux boot
+b916552d-0815-4b7b-b39b-0a49020f2117, actual plugin text
+0xffffffc0797aa640, WBM caller PC 0xffffffc0797b3a0c.
+Ten-second mixed observer capture during the same temporary
+station profile and bounded 120-ping test (120/120 received).
+Stock bindings, AP configuration, original module removal and
+Wyse wired/disconnected NM state restored; lease released.
+No new physical native acceptance is claimed. Receipt root
+/home/jan/build/wireless-redox/quality/physical-qualification-20261206/wave7-ppdu-259-20261210/wbm-traffic
+with abi-mixed, traffic-capture-mixed.sh, traffic/station.log,
+traffic/capture/reports.bin SHA256
+47dc5a40e90d5e4d5e7c47f06ce02fd2a6ef22e3f7d6cb6cf1bb98ae47f90d85.
+139704 bytes, 621 records, zero observer loss/binding changes.
+
+| Source | IPQ ring/ingress | QCN ring/ingress |
+| --- | ---: | ---: |
+| HTT PPDU | 206 | 344 |
+| WBM firmware source 3 reason 0 | 11 | 10 |
+| WBM TQM source 0 reason 0 | 0 | 50 |
+
+All 71 WBM observations use ring128. All 50 TQM entries have
+details_valid and rate_valid, and exactly one common-bearing
+HTT report with the same raw PPDU ID in the capture; 37 QCN,
+13 IPQ, with common arrival about 637–722 us BEFORE WBM.
+All TQM peer fields are 0x2000 (existing MLD-bit namespace,
+MLD ID 0), while the matching HTT user-common and completion
+fields are link peer3/TID0, each completion status OK, 1/1
+MPDU. One WBM transmit count is 16 despite that 1/1 success;
+do not infer retry counts or account twice. Actual WBM ring
+owner is not the physical transmitting radio. Current firmware
+peer number equality is not a valid join either.
+
+Raw WBM rate TSF minus common start low word modulo 2^32:
+37 QCN reports exactly 169 us, 12 IPQ reports 1669808258,
+one IPQ report 1669808190. The earlier #224 offset low word
+2135557310 does NOT explain this later IPQ relationship.
+The Linux boot ID is unchanged but intervening stock driver
+retirement/rebind experiments occurred; require same original
+firmware/radio clock incarnation and contemporaneous timing
+evidence. Do not reuse the previous offset, assume WBM TSF
+is the transmitting link clock or infer exact RF boundary.
+The 50 matched raw MCS fields agree; rate TX duration and FES
+remain distinct. Exact ID relationship in this window does not
+prove global low-24 normalization or uniqueness across wraps.
+
+Original additional fixtures (offsets in reports.bin):
+- QCN data offset2952 length368, SHA256 3884f2abe8f4d81eb94c6ae9b0cb03313c83552406bdb72d1e2162a8ace56324.
+- QCN ring status offset3336 length28, SHA256 a1b4bdabd14019287f03febc1432f297f7a4f3df82cf438f80ef17593a0fec79.
+- IPQ data offset76140 length396, SHA256 1d057396ef46a5e562780a78386766ef46d064ded7fae5d91788da7f6c50ad68.
+- QCN ring status for IPQ offset76552 length28, SHA256 1f4bae69764852a83a6d965c0006e18ff337cf3d35e955a6e41b1020a41e3371.
+
+CurrentUser now carries the stable peer-operation revision. The
+TQM diagnostic candidate comparison takes original selected link
+and independent ring boot, revalidates the current HTT link/revision,
+compares the explicit group MLD ID (or mapped hardware peer ID),
+TID and low-24 candidate. A different live link of the same
+MLD is reported distinctly, never relabeled or credited. No
+historical packet/occurrence proof is derived. Native MLO frontend
+and original per-TX association revision storage remain separate
+work; live peer-map/0x28 capture across association and the same
+firmware epoch is the next qualification step. No accounting
+authorization based on raw ID equality.

@@ -11,11 +11,13 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
+#include <linux/unaligned.h>
 
 enum {
 	CAPTURE_BYTES = 4 * 1024 * 1024,
@@ -26,6 +28,13 @@ enum {
 	ABI_REMOVE = 0x4be08,
 	ABI_HTT_ENTRY = 0x3c890,
 	ABI_FTRACE_INSN = 4,
+	ABI_DST_NEXT = 0x3e28,
+	/* The exact Wi-Fi7 completion handler calls the core getter
+	 * from text+0x93c8; its original return PC is +0x93cc. */
+	WBM_MEMBER_BIT = 0x80000000U,
+	SRNG_PREFIX = 0x84,
+	WBM_WORDS = 8,
+	WBM_STATUS_BYTES = 24,
 };
 
 struct ath12k_base;
@@ -77,6 +86,17 @@ static u8 *capture;
 static size_t used = sizeof(struct capture_header);
 static u64 count, unknown_source, rejected, capacity_dropped;
 static bool registered, frozen;
+/* Supplied only by exact-image preflight, including the live plugin base.
+ * Zero selects the original PPDU-only capture. Never dereferenced. */
+static unsigned long wbm_parent;
+module_param(wbm_parent, ulong, 0400);
+MODULE_PARM_DESC(wbm_parent, "Qualified stock Wi-Fi7 completion getter return PC");
+
+struct wbm_payload {
+	__le32 ring;
+	u8 status[WBM_STATUS_BYTES];
+};
+static_assert(sizeof(struct wbm_payload) == 28);
 
 static bool original_binding(const struct member *m)
 {
@@ -124,6 +144,75 @@ unlock:
 	return ret;
 }
 
+/* The original caller holds the destination-ring lock and has already
+ * executed access_begin. This is the exact current descriptor the stock
+ * getter is about to return, not a second consumer or a fresh MMIO read.
+ * Preserve only status words 2..7, not either DMA/converted address.
+ */
+static void notrace observe_wbm(unsigned long parent_ip,
+				 struct ftrace_regs *regs)
+{
+	struct record_header header;
+	struct wbm_payload payload;
+	u8 prefix[SRNG_PREFIX];
+	struct ath12k_base *ab;
+	unsigned long flags, base, address;
+	u32 size, stride, tail, head;
+	void *ring;
+	unsigned int i;
+
+	if (parent_ip != wbm_parent)
+		return;
+	raw_spin_lock_irqsave(&capture_lock, flags);
+	if (!regs)
+		goto invalid;
+	ab = (void *)ftrace_regs_get_argument(regs, 0);
+	ring = (void *)ftrace_regs_get_argument(regs, 1);
+	for (i = 0; i < ARRAY_SIZE(members); i++)
+		if (ab == members[i].ab && original_binding(&members[i]))
+			break;
+	if (i == ARRAY_SIZE(members)) {
+		unknown_source++;
+		goto unlock;
+	}
+	if (!ring || copy_from_kernel_nofault(prefix, ring, sizeof(prefix)))
+		goto invalid;
+	/* These are independently matched against the exact getter ELF. */
+	base = get_unaligned_le64(prefix + 0x10);
+	size = get_unaligned_le32(prefix + 0x1c);
+	stride = get_unaligned_le32(prefix + 0x24);
+	tail = get_unaligned_le32(prefix + 0x70);
+	head = get_unaligned_le32(prefix + 0x80);
+	if (prefix[0] < 128 || prefix[0] > 135 ||
+	    stride != WBM_WORDS || !base || !size ||
+	    size % WBM_WORDS || tail >= size || head >= size ||
+	    tail % WBM_WORDS || head % WBM_WORDS)
+		goto invalid;
+	if (tail == head)
+		goto unlock;
+	if (CAPTURE_BYTES - used < sizeof(header) + sizeof(payload)) {
+		capacity_dropped++;
+		goto unlock;
+	}
+	if (check_add_overflow(base, (unsigned long)tail * 4 + 8, &address) ||
+	    copy_from_kernel_nofault(payload.status, (void *)address,
+				     sizeof(payload.status)))
+		goto invalid;
+	payload.ring = cpu_to_le32(prefix[0]);
+	header.boottime_ns = cpu_to_le64(ktime_get_boottime_ns());
+	header.member = cpu_to_le32(i | WBM_MEMBER_BIT);
+	header.bytes = cpu_to_le32(sizeof(payload));
+	memcpy(capture + used, &header, sizeof(header));
+	memcpy(capture + used + sizeof(header), &payload, sizeof(payload));
+	used += sizeof(header) + sizeof(payload);
+	count++;
+	goto unlock;
+invalid:
+	rejected++;
+unlock:
+	raw_spin_unlock_irqrestore(&capture_lock, flags);
+}
+
 static void notrace observe(unsigned long ip, unsigned long parent_ip,
 			    struct ftrace_ops *ops, struct ftrace_regs *regs)
 {
@@ -134,6 +223,10 @@ static void notrace observe(unsigned long ip, unsigned long parent_ip,
 	unsigned int i, len;
 	u8 message;
 
+	if (wbm_parent && ip == stock_text + ABI_DST_NEXT + ABI_FTRACE_INSN) {
+		observe_wbm(parent_ip, regs);
+		return;
+	}
 	if (!regs || ip != stock_text + ABI_HTT_ENTRY + ABI_FTRACE_INSN)
 		goto unclassifiable;
 	ab = (void *)ftrace_regs_get_argument(regs, 0);
@@ -205,6 +298,8 @@ static int capture_open(struct inode *inode, struct file *file)
 				changed++;
 			device_unlock(members[i].dev);
 		}
+		if (wbm_parent)
+			memcpy(header.magic, "WRPPDU2", sizeof(header.magic));
 		header.count = cpu_to_le64(count);
 		header.unknown_source = cpu_to_le64(unknown_source);
 		header.rejected = cpu_to_le64(rejected);
@@ -250,7 +345,7 @@ static void release_capture(void)
 static int __init capture_init(void)
 {
 	struct dentry *file;
-	unsigned long ip;
+	unsigned long ips[2];
 	unsigned int i;
 	int ret;
 
@@ -276,8 +371,9 @@ static int __init capture_init(void)
 	 * is the second instruction. Both driver callbacks and the loaded
 	 * stock module digest must match the independent admission receipt.
 	 */
-	ip = stock_text + ABI_HTT_ENTRY + ABI_FTRACE_INSN;
-	ret = ftrace_set_filter_ips(&trace_ops, &ip, 1, 0, 1);
+	ips[0] = stock_text + ABI_HTT_ENTRY + ABI_FTRACE_INSN;
+	ips[1] = stock_text + ABI_DST_NEXT + ABI_FTRACE_INSN;
+	ret = ftrace_set_filter_ips(&trace_ops, ips, wbm_parent ? 2 : 1, 0, 1);
 	if (ret)
 		goto fail;
 	ret = register_ftrace_function(&trace_ops);

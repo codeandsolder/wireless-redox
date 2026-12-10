@@ -7,7 +7,12 @@
 //! firmware peer number has not been reused since the transmission.
 
 use super::{AckBa, Common, Completion, PeerTid, Profile, Report, UserRate, Value, merge, wbe};
-use crate::{peer, rx_route::Origin, transport::Radio};
+use crate::{
+    peer,
+    rx_route::Origin,
+    transport::{BootIdentity, Radio},
+    wbm,
+};
 
 /// Independent wire, WMI and host-local radio coordinates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,6 +73,8 @@ pub struct CurrentUser {
     pub header: super::Header,
     /// Current live peer/VDEV/link mapping.
     pub mapping: peer::Resolved,
+    /// Stable control-operation revision at inspection time.
+    pub revision: u64,
     /// Explicit original peer, TID, VDEV and frame metadata.
     pub user: wbe::UserCommon,
     /// Rate if present for this exact peer/TID.
@@ -172,15 +179,128 @@ impl<'a> LocalReport<'a> {
         {
             return Err(Error::Identity);
         }
+        let revision = peers.tx_revision(mapping.link).map_err(Error::Peer)?;
         Ok(Some(CurrentUser {
             route: self.route,
             common: self.common,
             header: self.report.header(),
             mapping,
+            revision,
             user,
             rate,
             completion,
             inline_ack,
+        }))
+    }
+}
+
+/// Which original WBM peer namespace agrees with the current HTT link.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TqmPeer {
+    /// Group-wide multi-link peer, projected onto the transmitting link.
+    Mld(u16),
+    /// Hardware peer identity explicitly supplied by the link map.
+    Hardware(u16),
+}
+
+/// Relationship of the original selected TX owner to the observed link.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelectedLink {
+    /// Exact same live link incarnation.
+    Exact,
+    /// A different current link of the same original MLD station.
+    SameMld,
+}
+
+/// A candidate matching raw WBM fields against current topology.
+///
+/// The physical ring boot and observed transmitting link are independent.
+/// The low-24 ID comparison is not a lifetime, unique occurrence, packet
+/// retirement or accounting witness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TqmCandidate {
+    /// Actual original completion-ring boot.
+    pub ring_boot: BootIdentity,
+    /// Original full HTT ID (not truncated to the WBM field).
+    pub wire_ppdu: u32,
+    /// Actual HTT link under current mapping.
+    pub transmitter: peer::LinkId,
+    /// Namespace that matched the original raw status.
+    pub peer: TqmPeer,
+    /// Relationship to the link selected by the original TX owner.
+    pub selected: SelectedLink,
+    /// Unmodified observed TQM status.
+    pub status: wbm::TqmStatus,
+}
+
+impl CurrentUser {
+    /// Compare a TQM status to this common-bearing observation and the
+    /// link carried by the original packet owner. The WBM peer selector
+    /// may be an MLD ID even when HTT names a device-local link peer.
+    ///
+    /// The caller must pass the actual original selected link (not one
+    /// inferred from the WBM ring). A different live link of the same
+    /// MLD is reported as such, never silently relabeled as the selected
+    /// link. Revalidate the inspected link/revision before comparing.
+    /// No historical or timing claim is made; a qualified occurrence
+    /// owner must still exclude delayed reports and wrap/reuse.
+    ///
+    /// # Errors
+    /// Stale ring or peer boot, retired/reassociated or transitional link.
+    pub fn compare_tqm(
+        self,
+        peers: &peer::Registry<'_>,
+        ring_boot: BootIdentity,
+        selected: peer::LinkId,
+        status: wbm::TqmStatus,
+    ) -> Result<Option<TqmCandidate>, Error> {
+        peers.device_for_boot(ring_boot).map_err(Error::Peer)?;
+        if peers.live_link(self.mapping.link).map_err(Error::Peer)? != self.mapping
+            || peers.tx_revision(self.mapping.link).map_err(Error::Peer)? != self.revision
+        {
+            return Err(Error::Identity);
+        }
+        let original = peers.live_link(selected).map_err(Error::Peer)?;
+        let relation = if original.link == self.mapping.link {
+            SelectedLink::Exact
+        } else if original.station == self.mapping.station
+            && original.mld.is_some()
+            && original.mld == self.mapping.mld
+        {
+            SelectedLink::SameMld
+        } else {
+            return Ok(None);
+        };
+        if !status.details_valid
+            || status.ppdu != self.common.ppdu & 0x00ff_ffff
+            || status.tid != self.user.user.tid
+        {
+            return Ok(None);
+        }
+        let peer = if status.peer & peer::MLD_BIT != 0 {
+            let raw = status.peer ^ peer::MLD_BIT;
+            if self.mapping.mld != Some(raw) {
+                return Ok(None);
+            }
+            TqmPeer::Mld(raw)
+        } else {
+            if self
+                .mapping
+                .peer
+                .hardware
+                .is_none_or(|hw| hw.hardware_peer != status.peer)
+            {
+                return Ok(None);
+            }
+            TqmPeer::Hardware(status.peer)
+        };
+        Ok(Some(TqmCandidate {
+            ring_boot,
+            wire_ppdu: self.common.ppdu,
+            transmitter: self.mapping.link,
+            peer,
+            selected: relation,
+            status,
         }))
     }
 }

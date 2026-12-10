@@ -5,9 +5,10 @@ use std::{collections::BTreeMap, fs::File, io::Read};
 use wireless_ath12k::{
     ce_hw::Chip,
     ppdu_telemetry::{
-        AckBa, Completion, Framing, Profile, Report, Tlv, Value,
-        capture::{Capture, MAX_BYTES, Record},
+        AckBa, Common, Completion, Framing, Profile, Report, Tlv, UserRate, Value,
+        capture::{Capture, Entry, MAX_BYTES, Record, WbmRecord},
     },
+    wbm,
 };
 
 #[derive(Debug, Default)]
@@ -35,6 +36,7 @@ struct Audit {
     invalid_envelopes: u64,
     routes: BTreeMap<(u8, u8, u8), RouteSummary>,
     replication: ReplicationAudit,
+    wbm: WbmAudit,
 }
 
 const fn member(chip: Chip) -> u8 {
@@ -63,7 +65,9 @@ struct AckPattern {
 struct CommonObservation {
     member: u8,
     boottime_ns: u64,
+    common: Common,
     completions: Vec<Completion>,
+    rates: Vec<UserRate>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -77,6 +81,125 @@ struct ReplicationSummary {
     unique_bit25: [usize; 2],
     unique_after_all_copies: usize,
     unique_matching_success: usize,
+}
+
+// Observed ring owner and wire candidates are separate; a WSI
+// completion ring need not be the transmitting radio.
+#[derive(Debug, Default)]
+struct WbmAudit {
+    sources: BTreeMap<(u8, u8, String, u8), u64>,
+    tqm: Vec<(u8, u64, wbm::TqmStatus)>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WbmSummary {
+    tqm: usize,
+    invalid_details: usize,
+    no_common_candidate: usize,
+    ambiguous_common_candidates: usize,
+    unique_same_member: usize,
+    unique_other_member: usize,
+    unique_peer_tid_equal: usize,
+    unique_mld_namespace: usize,
+    unique_single_user_peer_pairs: BTreeMap<(u8, u8, u16, u16), u64>,
+    unique_single_rate_mcs_equal: usize,
+    unique_rate_tsf_delta: BTreeMap<(u8, u8, u32), u64>,
+    unique_common_after_wbm: usize,
+    unique_common_before_or_equal: usize,
+}
+
+impl WbmAudit {
+    fn observe(&mut self, record: WbmRecord<'_>, details: bool) {
+        let member = member(record.chip);
+        if let Some((source, reason)) = record.source() {
+            *self
+                .sources
+                .entry((member, record.ring, format!("{source:?}"), reason))
+                .or_default() += 1;
+        }
+        let status = record.tqm();
+        if let Some(status) = status {
+            self.tqm.push((member, record.boottime_ns, status));
+        }
+        if details {
+            println!(
+                "wbm member={member} ring={} ns={} source={:?} tqm={status:?}",
+                record.ring,
+                record.boottime_ns,
+                record.source()
+            );
+        }
+    }
+
+    fn summarize(&self, common: &BTreeMap<u32, Vec<CommonObservation>>) -> WbmSummary {
+        // Diagnostic projection into the WBM's observed 24-bit field.
+        // Never reinterpret this as a firmware identity or seal.
+        let mut candidates: BTreeMap<u32, Vec<&CommonObservation>> = BTreeMap::new();
+        for (id, observations) in common {
+            candidates
+                .entry(id & 0x00ff_ffff)
+                .or_default()
+                .extend(observations);
+        }
+        let mut result = WbmSummary {
+            tqm: self.tqm.len(),
+            ..WbmSummary::default()
+        };
+        for &(member, arrival, status) in &self.tqm {
+            if !status.details_valid {
+                result.invalid_details += 1;
+                continue;
+            }
+            match candidates.get(&status.ppdu).map(Vec::as_slice) {
+                Some([common]) => {
+                    if common.member == member {
+                        result.unique_same_member += 1;
+                    } else {
+                        result.unique_other_member += 1;
+                    }
+                    if common
+                        .completions
+                        .iter()
+                        .any(|c| c.user.peer == status.peer && c.user.tid == status.tid)
+                    {
+                        result.unique_peer_tid_equal += 1;
+                    }
+                    if status.peer & wireless_ath12k::peer::MLD_BIT != 0 {
+                        result.unique_mld_namespace += 1;
+                    }
+                    if let [completion] = common.completions.as_slice() {
+                        *result
+                            .unique_single_user_peer_pairs
+                            .entry((member, common.member, status.peer, completion.user.peer))
+                            .or_default() += 1;
+                    }
+                    if let Some(rate) = status.rate {
+                        *result
+                            .unique_rate_tsf_delta
+                            .entry((
+                                member,
+                                common.member,
+                                rate.tsf.wrapping_sub(common.common.start_us),
+                            ))
+                            .or_default() += 1;
+                        if let [reported] = common.rates.as_slice()
+                            && reported.rate.mcs() == rate.mcs
+                        {
+                            result.unique_single_rate_mcs_equal += 1;
+                        }
+                    }
+                    if common.boottime_ns > arrival {
+                        result.unique_common_after_wbm += 1;
+                    } else {
+                        result.unique_common_before_or_equal += 1;
+                    }
+                }
+                Some([]) | None => result.no_common_candidate += 1,
+                Some(_) => result.ambiguous_common_candidates += 1,
+            }
+        }
+        result
+    }
 }
 
 impl ReplicationAudit {
@@ -101,14 +224,21 @@ impl ReplicationAudit {
         }
         // Keep every common-bearing report separately. Repeated IDs are
         // ambiguity, not permission to choose whichever report fits best.
-        if report
-            .iter()
-            .any(|r| matches!(r.value, Value::Common(c) if c.ppdu == header.ppdu))
-        {
+        if let Some(common) = report.iter().find_map(|r| match r.value {
+            Value::Common(common) if common.ppdu == header.ppdu => Some(common),
+            _ => None,
+        }) {
             let completions = report
                 .iter()
                 .filter_map(|r| match r.value {
                     Value::Completion(c) => Some(c),
+                    _ => None,
+                })
+                .collect();
+            let rates = report
+                .iter()
+                .filter_map(|r| match r.value {
+                    Value::Rate(rate) => Some(rate),
                     _ => None,
                 })
                 .collect();
@@ -118,7 +248,9 @@ impl ReplicationAudit {
                 .push(CommonObservation {
                     member: member(source.chip),
                     boottime_ns: source.boottime_ns,
+                    common,
                     completions,
+                    rates,
                 });
         }
     }
@@ -318,6 +450,17 @@ impl Audit {
 
     fn print(&self) {
         println!("invalid_envelopes={}", self.invalid_envelopes);
+        for ((member, ring, source, reason), count) in &self.wbm.sources {
+            println!(
+                "WBM member={member} ring={ring} source={source} reason={reason} observations={count}"
+            );
+        }
+        if !self.wbm.sources.is_empty() {
+            println!(
+                "WBM low-24 diagnostic candidates (not ownership): {:?}",
+                self.wbm.summarize(&self.replication.common)
+            );
+        }
         println!(
             "WBE diagnostic replication (not occurrence counts): {:?}",
             self.replication.summarize()
@@ -387,8 +530,11 @@ fn main() -> Result<(), String> {
     let stats = capture.stats();
     println!("{stats:?}");
     let mut audit = Audit::default();
-    for record in capture.iter() {
-        audit.observe(record, profile, details);
+    for entry in capture.entries() {
+        match entry {
+            Entry::Ppdu(record) => audit.observe(record, profile, details),
+            Entry::Wbm(record) => audit.wbm.observe(record, details),
+        }
     }
     audit.print();
     if !stats.lossless() || stats.records == 0 || audit.failed() {
@@ -400,6 +546,51 @@ fn main() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wbm_diagnostic_retains_ring_and_transmitter_disagreement_and_ambiguity() -> Result<(), String>
+    {
+        let mut audit = Audit::default();
+        let data = include_bytes!("../tests/fixtures/wbe-ppdu-ipq5332-mlo-data.bin");
+        let report = Record {
+            chip: Chip::Ipq5332,
+            boottime_ns: 200,
+            bytes: data,
+        };
+        audit.observe(report, Profile::Wave7Wbe, false);
+        // Original HTT fixture plus a synthetic status-only TQM entry.
+        // Raw peer/TID equality and a unique low-24 candidate do not
+        // change the original physical ring owner or prove TX identity.
+        let mut status = [0; 24];
+        status[4..8].copy_from_slice(&0x8100_2790_u32.to_le_bytes());
+        status[20..24].copy_from_slice(&5_u32.to_le_bytes());
+        audit.wbm.observe(
+            WbmRecord {
+                chip: Chip::Qcn6432,
+                boottime_ns: 100,
+                ring: 131,
+                status: &status,
+            },
+            false,
+        );
+        let summary = audit.wbm.summarize(&audit.replication.common);
+        assert_eq!(summary.tqm, 1);
+        assert_eq!(summary.unique_other_member, 1);
+        assert_eq!(summary.unique_peer_tid_equal, 1);
+        assert_eq!(summary.unique_common_after_wbm, 1);
+        audit.observe(
+            Record {
+                boottime_ns: 300,
+                ..report
+            },
+            Profile::Wave7Wbe,
+            false,
+        );
+        let summary = audit.wbm.summarize(&audit.replication.common);
+        assert_eq!(summary.ambiguous_common_candidates, 1);
+        assert_eq!(summary.unique_other_member, 0);
+        Ok(())
+    }
 
     #[test]
     fn wire_inventory_survives_typed_rejection_and_keeps_physical_routes_separate()

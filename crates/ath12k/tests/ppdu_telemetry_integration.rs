@@ -143,26 +143,20 @@ fn raw_framing_preserves_unknown_and_undersized_records_for_qualification() -> T
 
 fn install_peer(
     peers: &mut wireless_ath12k::peer::Registry<'_>,
+    station: wireless_ath12k::peer::StationId,
     device: u8,
     route: wireless_ath12k::ppdu_telemetry::local::Route,
+    peer_id: u16,
 ) -> Result<wireless_ath12k::peer::LinkId, Box<dyn std::error::Error>> {
     use core::num::NonZeroU64;
-    use wireless_ath12k::{
-        htt::PeerMap,
-        peer::{LinkSpec, Mode},
-        transport::VifTarget,
-        wmi_peer::Kind,
-    };
+    use wireless_ath12k::{htt::PeerMap, peer::LinkSpec, transport::VifTarget, wmi_peer::Kind};
     let address = [2, 0, 0, 0, 0, device + 1];
-    let station = peers
-        .create_station(address, Mode::Single)
-        .map_err(|e| format!("{e:?}"))?;
     let spec = LinkSpec {
         device,
         pdev: route.local_pdev,
         hardware_link: route.hardware_link,
-        logical_link: 0,
-        ieee_link: 0,
+        logical_link: route.hardware_link,
+        ieee_link: route.hardware_link,
         vif: VifTarget {
             radio: route.radio,
             vdev: 0,
@@ -188,7 +182,7 @@ fn install_peer(
             PeerMap {
                 vdev: 0,
                 address,
-                peer: 5,
+                peer: peer_id,
                 hardware: None,
             },
         )
@@ -198,6 +192,7 @@ fn install_peer(
 }
 
 fn with_live_members(
+    mld: bool,
     test: impl FnOnce(
         &mut wireless_ath12k::peer::Registry<'_>,
         [(
@@ -208,7 +203,7 @@ fn with_live_members(
 ) -> Test {
     use core::num::NonZeroU64;
     use wireless_ath12k::{
-        peer::{self, Generations, LinkSlot, Registry, StationSlot},
+        peer::{self, Generations, LinkSlot, Mode, Registry, StationSlot},
         ppdu_telemetry::local::Route,
         transport::{BootIdentity, Radio},
     };
@@ -256,8 +251,22 @@ fn with_live_members(
         hardware_link: 1,
         ..route
     };
-    let a = install_peer(&mut peers, 0, route)?;
-    let b = install_peer(&mut peers, 1, other)?;
+    let a_station = peers
+        .create_station(
+            [2, 0, 0, 0, 0, 1],
+            if mld { Mode::HostMld(0) } else { Mode::Single },
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    let b_station = if mld {
+        a_station
+    } else {
+        peers
+            .create_station([2, 0, 0, 0, 0, 2], Mode::Single)
+            .map_err(|e| format!("{e:?}"))?
+    };
+    let peer = if mld { 3 } else { 5 };
+    let a = install_peer(&mut peers, a_station, 0, route, peer)?;
+    let b = install_peer(&mut peers, b_station, 1, other, peer)?;
     test(&mut peers, [(route, a), (other, b)])
 }
 
@@ -270,7 +279,7 @@ fn original_common_anchors_current_peer_mapping_without_attributing_replicated_a
             local::{Error, LocalReport, Route},
         },
     };
-    with_live_members(|peers, [(route, first), (other, _)]| {
+    with_live_members(false, |peers, [(route, first), (other, _)]| {
         let raw = include_bytes!("fixtures/wbe-ppdu-ipq5332-mlo-data.bin");
         let report = Report::parse(Profile::Wave7Wbe, raw).map_err(|e| format!("{e:?}"))?;
         let local = LocalReport::new(route, report)
@@ -337,6 +346,158 @@ fn original_common_anchors_current_peer_mapping_without_attributing_replicated_a
             local.resolve(peers, wire),
             Err(Error::Peer(peer::Error::WrongPhase))
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn mixed_capture_preserves_wbm_status_order_without_dma_addresses() -> Test {
+    use wireless_ath12k::{ppdu_telemetry::capture::Entry, wbm::Source};
+
+    let mut bytes = envelope(3, [0; 4]);
+    bytes[..8].copy_from_slice(b"WRPPDU2\0");
+    append(&mut bytes, 0, 100, FIRST)?;
+    // Exact WBM descriptor layout without the two address words:
+    // ring 131, TQM reason 0, valid details, PPDU 0x123456,
+    // transmit count 2, timestamp 0x345, peer 5, TID 7.
+    let mut status = Vec::new();
+    for word in [
+        131_u32,
+        0,
+        0x8212_3456,
+        (0x345 << 13) | 0x300 | 0x2a,
+        0,
+        0,
+        (7 << 16) | 5,
+    ] {
+        status.extend_from_slice(&word.to_le_bytes());
+    }
+    append(&mut bytes, 0x8000_0001, 101, &status)?;
+    append(&mut bytes, 0, 101, SECOND)?;
+    let capture = Capture::parse(&bytes).map_err(|e| format!("{e:?}"))?;
+    let entries: Vec<_> = capture.entries().collect();
+    let [Entry::Ppdu(first), Entry::Wbm(wbm), Entry::Ppdu(second)] = entries.as_slice() else {
+        return Err("wrong mixed entry order".into());
+    };
+    assert_eq!(first.bytes, FIRST);
+    assert_eq!(second.bytes, SECOND);
+    assert_eq!(wbm.chip, Chip::Qcn6432);
+    assert_eq!(wbm.ring, 131);
+    assert_eq!(wbm.boottime_ns, 101);
+    assert_eq!(wbm.source(), Some((Source::Tqm, 0)));
+    let tqm = wbm.tqm().ok_or("TQM")?;
+    assert_eq!(
+        (tqm.ppdu, tqm.transmit_count, tqm.timestamp),
+        (0x0012_3456, 2, 0x345)
+    );
+    assert_eq!((tqm.details_valid, tqm.peer, tqm.tid), (true, 5, 7));
+    assert!(tqm.first_msdu && tqm.last_msdu);
+    assert_eq!(capture.iter().count(), 2);
+    // Version 1 receipts cannot contain a mixed-source discriminator.
+    let mut old = bytes.clone();
+    old[..8].copy_from_slice(b"WRPPDU1\0");
+    assert_eq!(Capture::parse(&old), Err(Error::Member));
+    let mut invalid = envelope(1, [0; 4]);
+    invalid[..8].copy_from_slice(b"WRPPDU2\0");
+    append(&mut invalid, 0x8000_0000, 100, &status[..27])?;
+    assert_eq!(Capture::parse(&invalid), Err(Error::Extent));
+    let mut invalid = envelope(1, [0; 4]);
+    invalid[..8].copy_from_slice(b"WRPPDU2\0");
+    status[..4].copy_from_slice(&127_u32.to_le_bytes());
+    append(&mut invalid, 0x8000_0000, 100, &status)?;
+    assert_eq!(Capture::parse(&invalid), Err(Error::Message));
+    Ok(())
+}
+
+#[test]
+fn original_wbm_mld_id_matches_link_on_an_independent_transmitting_radio() -> Test {
+    use wireless_ath12k::{
+        peer::MLD_BIT,
+        ppdu_telemetry::{
+            PeerTid, Report,
+            capture::WbmRecord,
+            local::{LocalReport, SelectedLink, TqmPeer},
+        },
+    };
+
+    with_live_members(true, |peers, [(ipq, ipq_link), (qcn, qcn_link)]| {
+        for (route, link, data, status) in [
+            (
+                ipq,
+                ipq_link,
+                include_bytes!("fixtures/wbe-wbm-ipq-data.bin").as_slice(),
+                include_bytes!("fixtures/wbe-wbm-ipq-status.bin").as_slice(),
+            ),
+            (
+                qcn,
+                qcn_link,
+                include_bytes!("fixtures/wbe-wbm-qcn-data.bin").as_slice(),
+                include_bytes!("fixtures/wbe-wbm-qcn-status.bin").as_slice(),
+            ),
+        ] {
+            let report = Report::parse(Profile::Wave7Wbe, data).map_err(|e| format!("{e:?}"))?;
+            let local = LocalReport::new(route, report)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("common")?;
+            let observation = local
+                .resolve(peers, PeerTid { peer: 3, tid: 0 })
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("user")?;
+            let status = WbmRecord {
+                boottime_ns: 0,
+                chip: Chip::Qcn6432,
+                ring: 128,
+                status: status[4..].try_into()?,
+            }
+            .tqm()
+            .ok_or("TQM")?;
+            assert_eq!(status.peer, MLD_BIT);
+            assert_eq!(observation.mapping.peer.peer, 3);
+            assert_eq!(observation.common.ppdu, status.ppdu);
+            let candidate = observation
+                .compare_tqm(peers, qcn.radio.boot, link, status)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("candidate")?;
+            assert_eq!(candidate.ring_boot, qcn.radio.boot);
+            assert_eq!(candidate.transmitter, link);
+            assert_eq!(candidate.peer, TqmPeer::Mld(0));
+            assert_eq!(candidate.selected, SelectedLink::Exact);
+            let candidate = observation
+                .compare_tqm(peers, qcn.radio.boot, qcn_link, status)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("same MLD candidate")?;
+            assert_eq!(
+                candidate.selected,
+                if link == qcn_link {
+                    SelectedLink::Exact
+                } else {
+                    SelectedLink::SameMld
+                }
+            );
+            for invalid in [
+                wireless_ath12k::wbm::TqmStatus {
+                    peer: MLD_BIT | 1,
+                    ..status
+                },
+                wireless_ath12k::wbm::TqmStatus { peer: 3, ..status },
+                wireless_ath12k::wbm::TqmStatus { tid: 1, ..status },
+                wireless_ath12k::wbm::TqmStatus {
+                    ppdu: status.ppdu + 1,
+                    ..status
+                },
+                wireless_ath12k::wbm::TqmStatus {
+                    details_valid: false,
+                    ..status
+                },
+            ] {
+                assert!(
+                    observation
+                        .compare_tqm(peers, qcn.radio.boot, link, invalid)
+                        .map_err(|e| format!("{e:?}"))?
+                        .is_none()
+                );
+            }
+        }
         Ok(())
     })
 }
