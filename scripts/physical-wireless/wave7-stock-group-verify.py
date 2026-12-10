@@ -243,6 +243,22 @@ def verify(receipt, mode):
             else:
                 require(int(value, 16) == 0xffffffff, "failed firmware read exposed value")
         print(f"Firmware phase observation: {[(m, p, v, r) for m,p,v,r,_ in rows]}; not fenced")
+    if mode == "fw-tqm":
+        rows = re.findall(
+            r"wave7-group: fw-tqm member=(\S+) original=([0-9a-f]{8}) read=(-?\d+) "
+            r"same=(-?\d+) same-read=(-?\d+) before=([0-9a-f]{8}) set=(-?\d+) "
+            r"set-read=(-?\d+) held=([0-9a-f]{8}) host=([0-9a-f]{8}) "
+            r"restore=(-?\d+) restore-read=(-?\d+) restored=([0-9a-f]{8}) ns=(\d+)$", logs, re.MULTILINE)
+        require(len(rows) == 2 and {r[0] for r in rows} == MEMBERS, "missing paired firmware TQM trials")
+        for member, original, read, same, same_read, before, set_ret, set_read, held, host, restore, restore_read, restored, ns in rows:
+            require(int(ns) < off[member], "firmware TQM trial after OFF")
+            require(original == "00000001" and read == "0", "unqualified original TQM control")
+            require(restore == restore_read == "0" and restored == original, "TQM restoration not confirmed")
+            if same == same_read == "0":
+                require(before == original, "same-value write changed control")
+            if set_ret == set_read == "0":
+                require(held in ("00000001", "00000009") and host == held, "unexpected TQM readback")
+            print(f"{member}: same={same}/{same_read}, set={set_ret}/{set_read}, held={held}, host={host}, restored={restored}")
     events = re.findall(r"^.*?\s(\d+\.\d+): (.+)$", trace, re.MULTILINE)
     require(len(events) == entries, "missing trace lines")
     start = Decimal(one(r"\s(\d+\.\d+): tracing_mark_write: group-unbind-start$", trace))
@@ -269,7 +285,7 @@ def verify(receipt, mode):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt", type=Path)
-    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-early"))
+    parser.add_argument("mode", choices=("observe", "halt", "tcl", "sources", "tcl-block", "rx-gates", "mlo", "mlo-idle", "tqm-idle", "fw-observe", "fw-early", "fw-tqm"))
     args = parser.parse_args()
     try:
         verify(args.receipt.read_text(), args.mode)

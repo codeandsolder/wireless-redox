@@ -17,11 +17,11 @@
 +/* Test module only; never use this path for crash recovery or partial boot. */
 +static unsigned int wave7_group_probe;
 +module_param(wave7_group_probe, uint, 0400);
-+MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request, 10=read firmware-owned geometry after OFF and host barriers, 11=compare firmware control before OFF, after OFF and after join");
++MODULE_PARM_DESC(wave7_group_probe, "Lab: 1=observe shared retention barrier, 2=halt both host CE sets, 3=also halt idle host TCL rings, 4=halt every common UMAC host source, 5=also hold TCL aggregate halt, 6=also hold RXDMA0 gates, 7=also hold MLO gates, 8=observe normal UMAC idle request after MLO local disable, 9=hold TQM prefetch block during idle request, 10=read firmware-owned geometry after OFF and host barriers, 11=compare firmware control before OFF, after OFF and after join, 12=reversible firmware TQM prefetch block before OFF");
  
  /* protected with ath12k_hw_group_mutex */
  static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
-@@ -2199,6 +2206,1295 @@
+@@ -2199,6 +2206,1331 @@
  	}
  }
  
@@ -29,7 +29,7 @@
 +{
 +	unsigned int i, chips = 0;
 +
-+	if ((wave7_group_probe < 1 || wave7_group_probe > 11) ||
++	if ((wave7_group_probe < 1 || wave7_group_probe > 12) ||
 +	    !of_machine_is_compatible("acer,wave7") ||
 +	    ag->num_devices != 2 || ag->num_started != 2 ||
 +	    !test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags))
@@ -796,6 +796,40 @@
 +		dev_name(ab->dev), phase, word, ret, ktime_get_boottime_ns());
 +}
 +
++/* Isolate the ordinary firmware-side TQM write path. Both radios are
++ * still in mission mode, but MAC has already been unregistered.
++ * Restore the original control before requesting OFF.
++ */
++static void wave7_group_fw_tqm_trial(struct ath12k_base *ab)
++{
++	u32 original = U32_MAX, before = U32_MAX, held = U32_MAX,
++	    held_host = U32_MAX, restored = U32_MAX;
++	int read_ret = -ENODEV, same_ret = -ENODEV, same_read = -ENODEV,
++	    set_ret = -ENODEV, set_read = -ENODEV, restore_ret = -ENODEV,
++	    restore_read = -ENODEV;
++
++	if (!wave7_powered_mapping(ab))
++		goto report;
++	read_ret = ath12k_wave7_fw_read(ab, 0xa3c000, &original);
++	if (read_ret || original != 1)
++		goto report;
++	same_ret = ath12k_wave7_fw_tqm_write(ab, original);
++	same_read = ath12k_wave7_fw_read(ab, 0xa3c000, &before);
++	if (same_ret || same_read || before != original)
++		goto restore;
++	set_ret = ath12k_wave7_fw_tqm_write(ab, original | BIT(3));
++	set_read = ath12k_wave7_fw_read(ab, 0xa3c000, &held);
++	held_host = ath12k_hif_read32(ab, 0xa3c000);
++restore:
++	restore_ret = ath12k_wave7_fw_tqm_write(ab, original);
++	restore_read = ath12k_wave7_fw_read(ab, 0xa3c000, &restored);
++report:
++	pr_info("wave7-group: fw-tqm member=%s original=%08x read=%d same=%d same-read=%d before=%08x set=%d set-read=%d held=%08x host=%08x restore=%d restore-read=%d restored=%08x ns=%llu\n",
++		dev_name(ab->dev), original, read_ret, same_ret, same_read,
++		before, set_ret, set_read, held, held_host, restore_ret,
++		restore_read, restored, ktime_get_boottime_ns());
++}
++
 +/* Only the already-qualified diagnostic addresses; never write via QMI. */
 +static noinline void wave7_group_fw_observe(struct ath12k_hw_group *ag,
 +                                            struct wave7_mlo_sample original[2][4])
@@ -1205,6 +1239,8 @@
 +		mutex_lock(&ab->core_lock);
 +		if (wave7_group_probe == 11)
 +			wave7_group_fw_control(ab, 0);
++		if (wave7_group_probe == 12)
++			wave7_group_fw_tqm_trial(ab);
 +		ath12k_dp_rx_reo_stop(ath12k_ab_to_dp(ab));
 +		ath12k_wmi_tx_close(ab);
 +		ath12k_link_sta_rhash_tbl_destroy(ab);
@@ -1248,12 +1284,12 @@
 +	if (acknowledged && wave7_group_probe == 11)
 +		for (i = 0; i < 2; i++)
 +			wave7_group_fw_control(ag->ab[i], 2);
-+	if (acknowledged && wave7_group_probe >= 2 && wave7_group_probe != 11) {
++	if (acknowledged && wave7_group_probe >= 2 && wave7_group_probe < 11) {
 +		acknowledged = ath12k_wave7_group_ce_halt(ag);
 +		pr_info("wave7-group: ce-barrier ack=%d ns=%llu\n",
 +			acknowledged, ktime_get_boottime_ns());
 +	}
-+	if (acknowledged && wave7_group_probe >= 3 && wave7_group_probe != 11) {
++	if (acknowledged && wave7_group_probe >= 3 && wave7_group_probe < 11) {
 +		unsigned int count = wave7_group_probe == 3 ? 4 :
 +			ARRAY_SIZE(wave7_host_sources);
 +
@@ -1262,17 +1298,17 @@
 +			count == 4 ? "tcl" : "source", acknowledged,
 +			ktime_get_boottime_ns());
 +	}
-+	if (acknowledged && wave7_group_probe >= 5 && wave7_group_probe != 11) {
++	if (acknowledged && wave7_group_probe >= 5 && wave7_group_probe < 11) {
 +		acknowledged = ath12k_wave7_group_tcl_block_halt(ag);
 +		pr_info("wave7-group: tcl-block-barrier ack=%d ns=%llu\n",
 +			acknowledged, ktime_get_boottime_ns());
 +	}
-+	if (acknowledged && wave7_group_probe >= 6 && wave7_group_probe != 11) {
++	if (acknowledged && wave7_group_probe >= 6 && wave7_group_probe < 11) {
 +		acknowledged = ath12k_wave7_group_rx_gate_halt(ag);
 +		pr_info("wave7-group: rx-gate-barrier ack=%d ns=%llu\n",
 +			acknowledged, ktime_get_boottime_ns());
 +	}
-+	if (acknowledged && wave7_group_probe >= 7 && wave7_group_probe != 11) {
++	if (acknowledged && wave7_group_probe >= 7 && wave7_group_probe < 11) {
 +		mlo_attempted = true;
 +		for (i = 0; i < 2; i++)
 +			ath12k_wave7_group_idle_observe(ag->ab[i], 0);
@@ -1317,7 +1353,7 @@
  void ath12k_core_hw_group_cleanup(struct ath12k_hw_group *ag)
  {
  	struct ath12k_base *ab;
-@@ -2215,6 +3511,12 @@
+@@ -2215,6 +3547,12 @@
  	}
  
  	set_bit(ATH12K_GROUP_FLAG_UNREGISTER, &ag->flags);
@@ -1385,7 +1421,7 @@
  		ath12k_warn(ab, "Mode request failed, mode: %d, result: %d err: %d\n",
  			    mode, resp.resp.result, resp.resp.error);
  		ret = -EINVAL;
-@@ -4084,17 +4080,90 @@
+@@ -4084,17 +4080,154 @@
  	return ret;
  }
  
@@ -1463,6 +1499,70 @@
 +	return 0;
 +}
 +
++struct wave7_diag_write_req {
++	u32 offset, mem_type, data_len;
++	u8 data[4];
++};
++static const struct qmi_elem_info wave7_diag_write_req_ei[] = {
++	{
++		.data_type = QMI_UNSIGNED_4_BYTE, .elem_len = 1,
++		.elem_size = sizeof(u32), .array_type = NO_ARRAY,
++		.tlv_type = 1, .offset = offsetof(struct wave7_diag_write_req, offset),
++	}, {
++		.data_type = QMI_UNSIGNED_4_BYTE, .elem_len = 1,
++		.elem_size = sizeof(u32), .array_type = NO_ARRAY,
++		.tlv_type = 2, .offset = offsetof(struct wave7_diag_write_req, mem_type),
++	}, {
++		.data_type = QMI_DATA_LEN, .elem_len = 1,
++		.elem_size = sizeof(u16), .array_type = NO_ARRAY,
++		.tlv_type = 3, .offset = offsetof(struct wave7_diag_write_req, data_len),
++	}, {
++		.data_type = QMI_UNSIGNED_1_BYTE, .elem_len = 4,
++		.elem_size = sizeof(u8), .array_type = VAR_LEN_ARRAY,
++		.tlv_type = 3, .offset = offsetof(struct wave7_diag_write_req, data),
++	}, {}
++};
++struct wave7_diag_write_resp {
++	struct qmi_response_type_v01 resp;
++};
++static const struct qmi_elem_info wave7_diag_write_resp_ei[] = {
++	{
++		.data_type = QMI_STRUCT, .elem_len = 1,
++		.elem_size = sizeof(struct qmi_response_type_v01),
++		.array_type = NO_ARRAY, .tlv_type = 2,
++		.offset = offsetof(struct wave7_diag_write_resp, resp),
++		.ei_array = qmi_response_type_v01_ei,
++	}, {}
++};
++
++/* Deliberately only TQM CONTROL, original 1 or the firmware's block bit. */
++int ath12k_wave7_fw_tqm_write(struct ath12k_base *ab, u32 word)
++{
++	struct wave7_diag_write_req req = { .offset = 0xa3c000, .data_len = 4 };
++	struct wave7_diag_write_resp resp = {};
++	struct qmi_txn txn;
++	int ret;
++
++	if (word != 1 && word != 9)
++		return -EINVAL;
++	req.data[0] = word;
++	ret = qmi_txn_init(&ab->qmi.handle, &txn, wave7_diag_write_resp_ei, &resp);
++	if (ret < 0)
++		return ret;
++	ret = qmi_send_request(&ab->qmi.handle, NULL, &txn, 0x31, 23,
++			       wave7_diag_write_req_ei, &req);
++	if (ret < 0) {
++		qmi_txn_cancel(&txn);
++		return ret;
++	}
++	ret = qmi_txn_wait(&txn, msecs_to_jiffies(3000));
++	if (ret < 0)
++		return ret;
++	if (resp.resp.result || resp.resp.error)
++		return -EIO;
++	return 0;
++}
++
 -void ath12k_qmi_firmware_stop(struct ath12k_base *ab)
 +int ath12k_qmi_firmware_stop(struct ath12k_base *ab)
  {
@@ -1483,12 +1583,13 @@
  int ath12k_qmi_firmware_start(struct ath12k_base *ab,
 --- a/drivers/net/wireless/ath/ath12k/qmi.h
 +++ b/drivers/net/wireless/ath/ath12k/qmi.h
-@@ -717,7 +717,8 @@
+@@ -717,7 +717,9 @@
  
  int ath12k_qmi_firmware_start(struct ath12k_base *ab,
  			      u32 mode);
 -void ath12k_qmi_firmware_stop(struct ath12k_base *ab);
 +int ath12k_wave7_fw_read(struct ath12k_base *ab, u32 offset, u32 *word);
++int ath12k_wave7_fw_tqm_write(struct ath12k_base *ab, u32 word);
 +int ath12k_qmi_firmware_stop(struct ath12k_base *ab);
  void ath12k_qmi_deinit_service(struct ath12k_base *ab);
  int ath12k_qmi_init_service(struct ath12k_base *ab);
