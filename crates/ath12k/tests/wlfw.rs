@@ -540,7 +540,6 @@ fn original_joined_lane_drains_diagnostic_before_off() -> Result<(), String> {
     use wireless_ath12k::{
         qmi::diagnostic::{Command, ReadResult, RegisterWord, Reply, TqmPrefetch},
         qmi_download::MAX_DATAGRAM_BYTES,
-        wlfw::{StopOutcome, StopProgress},
     };
     let mut out = vec![0; MAX_DATAGRAM_BYTES];
     let mut lane = running_lane(&mut out)?;
@@ -617,9 +616,19 @@ fn original_joined_lane_drains_diagnostic_before_off() -> Result<(), String> {
         check(lane.diagnostic_reply(second, 115))?,
         Some(Reply::Tqm(result)) if result.result == 0 && result.error == 0
     ));
+    stop_after_diagnostic(&mut lane, &mut out, read)
+}
+
+fn stop_after_diagnostic(
+    lane: &mut TestLane,
+    out: &mut [u8],
+    read: wireless_ath12k::qmi::diagnostic::Command,
+) -> Result<(), String> {
+    use wireless_ath12k::wlfw::{StopOutcome, StopProgress};
+    let no_send = |_, _: &[u8]| Err(42);
     let mut wire = Vec::new();
     assert_eq!(
-        check(lane.stop(116, &mut out, |origin, bytes| {
+        check(lane.stop(116, out, |origin, bytes| {
             assert_eq!(origin, ORIGIN);
             wire.extend_from_slice(bytes);
             Ok::<(), ()>(())
@@ -629,7 +638,7 @@ fn original_joined_lane_drains_diagnostic_before_off() -> Result<(), String> {
     let header = check(Datagram::parse(&wire))?.header;
     assert_eq!(header.message, MessageId::WLAN_MODE);
     assert_eq!(
-        lane.begin_diagnostic(read, 117, &mut out, no_send),
+        lane.begin_diagnostic(read, 117, out, no_send),
         Err(PublishError::Protocol(Error::Busy))
     );
     check(lane.receive_stopping(
@@ -644,10 +653,10 @@ fn original_joined_lane_drains_diagnostic_before_off() -> Result<(), String> {
         118,
     ))?;
     assert!(matches!(
-        check(lane.stop(119, &mut out, no_send))?,
+        check(lane.stop(119, out, no_send))?,
         StopProgress::Complete(StopOutcome::Off(off)) if off.identity() == ORIGIN
     ));
-    assert!(lane.begin_diagnostic(read, 120, &mut out, no_send).is_err());
+    assert!(lane.begin_diagnostic(read, 120, out, no_send).is_err());
     Ok(())
 }
 
