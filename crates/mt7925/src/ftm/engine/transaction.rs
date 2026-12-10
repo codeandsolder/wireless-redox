@@ -8,7 +8,11 @@ use super::{
     StageConfig, candidate_selector,
 };
 use crate::{
-    ftm::fine::{FineDelayCandidate, FineEstimate, FineSearch},
+    ftm::{
+        COUNTER_MASK, PhyTimingInput, TimingInput,
+        correction::{SecondLane, TableAdjustment, TimestampCorrection},
+        fine::{FineDelayCandidate, FineEstimate, FineSearch},
+    },
     session::Epoch,
 };
 
@@ -729,6 +733,139 @@ impl EngineTransaction {
             self.history.residual = None;
         }
         self.history
+    }
+}
+
+/// Original inputs captured under one retained physical report owner.
+///
+/// The platform must establish coherent latch, report/frame association,
+/// bank ownership and table provenance before constructing this value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReportInput {
+    /// Original timing-report input.
+    pub report: TimingInput,
+    /// Coherent PHY input retained before acknowledging the latch.
+    pub phy: PhyTimingInput,
+    /// Physical PHY bank, independently supplied by the device owner.
+    pub physical: u8,
+    /// Raw front-end register words (83080c40, 83080ce8, 83080cc8).
+    pub ancillary: [u32; 3],
+    /// Correction table selected from the current device state.
+    pub table: TableAdjustment,
+    /// Retained bias before this report.
+    pub bias: i32,
+}
+
+/// Completed native measurement, still belonging to the original latch.
+///
+/// This is prospective workspace data, not an ACK, calibrated observation
+/// or peer-session commit. The owner must retire the exact report before
+/// publishing the pair or carrying its bias into the next report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReportMeasurement {
+    /// Exact owner whose measurement and cleanup completed.
+    pub owner: EngineOwner,
+    /// Original timing report, including its selector and peer address.
+    pub report: TimingInput,
+    /// Measured fine correction and search statistics.
+    pub measurement: EngineMeasurement,
+    /// Prospective timestamp pair and next bias.
+    pub correction: TimestampCorrection,
+    /// Exact coefficient image used by this completed transaction.
+    pub image: CoefficientImage,
+}
+
+/// Bounded progress of the combined report transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReportProgress {
+    /// Retain the same latch and continue.
+    Pending,
+    /// Engine cleanup completed; the platform still owns the latch.
+    Complete(ReportMeasurement),
+}
+
+/// Bind engine preparation, measurement and correction to the same
+/// original captured input. A native driver must not substitute a later
+/// PHY snapshot or unrelated fine estimate after engine cleanup.
+#[must_use = "drive to completion or explicitly cancel before releasing the PHY"]
+#[derive(Debug)]
+pub struct ReportTransaction {
+    engine: EngineTransaction,
+    input: ReportInput,
+}
+
+impl ReportTransaction {
+    /// Decode the ordinary report path before any register modification.
+    ///
+    /// # Errors
+    /// Unsupported input or invalid/foreign engine history.
+    pub fn new(
+        owner: EngineOwner,
+        input: ReportInput,
+        history: EngineHistory,
+        poll_budget: u32,
+    ) -> Result<Self, EngineHistory> {
+        if input.report.input_ticks > COUNTER_MASK {
+            return Err(history);
+        }
+        let [gain, retained, flags] = input.ancillary;
+        let Some(decoded) = EngineInput::decode(
+            input.report,
+            input.phy,
+            input.physical,
+            gain,
+            retained,
+            flags,
+        ) else {
+            return Err(history);
+        };
+        let engine = EngineTransaction::new(owner, decoded, history, poll_budget)?;
+        Ok(Self { engine, input })
+    }
+
+    /// Drive the same owned report through bounded estimator work.
+    ///
+    /// # Errors
+    /// Ownership, engine, correction or cleanup failure.
+    pub fn advance<I: EngineIo>(
+        &mut self,
+        io: &mut I,
+        units: NonZeroU32,
+    ) -> Result<ReportProgress, EngineFailure<I::Error>> {
+        match self.engine.advance(io, units)? {
+            EngineProgress::Pending => Ok(ReportProgress::Pending),
+            EngineProgress::Complete(measurement) => {
+                let correction = TimestampCorrection::calculate(
+                    self.input.report,
+                    SecondLane::Ordinary(self.input.phy),
+                    measurement.estimate,
+                    self.input.table,
+                    self.input.bias,
+                )
+                .ok_or(EngineFailure::Rejected(EngineFault::Input))?;
+                Ok(ReportProgress::Complete(ReportMeasurement {
+                    owner: self.engine.owner,
+                    report: self.input.report,
+                    measurement,
+                    correction,
+                    image: self.engine.coefficients.image(),
+                }))
+            }
+        }
+    }
+
+    /// Abort the owned engine before releasing the latch.
+    ///
+    /// # Errors
+    /// Ownership or cleanup failed, requiring device recovery.
+    pub fn cancel<I: EngineIo>(&mut self, io: &mut I) -> Result<(), EngineFault<I::Error>> {
+        self.engine.cancel(io)
+    }
+
+    /// Recover residual history subject to the original ownership contract.
+    #[must_use = "retain history only for the same verified hardware epoch"]
+    pub fn into_history(self) -> EngineHistory {
+        self.engine.into_history()
     }
 }
 
