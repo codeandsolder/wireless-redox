@@ -1071,3 +1071,27 @@ static PLATFORM_ADMISSION: fn(
 )
     -> kernel::sync::Arc<wireless_ath12k::platform_lifecycle::Admission> =
     ath12k_platform::ReadyGroup::admission;
+
+// Retain the concrete recovery operations in the shared adapter codegen
+// audit too, rather than suppressing dead-code diagnostics for the mailbox.
+mod recovery_mailbox_check {
+    use super::wave7_umac_mailbox::{Armed, Prepared};
+    use core::num::NonZeroU32;
+    use kernel::prelude::*;
+    use wireless_ath12k::htt::umac_recovery::{Acknowledgement, Observation, Setup};
+
+    #[used]
+    static PREPARED_IRQ: fn(&Prepared) -> NonZeroU32 = Prepared::irq;
+    #[used]
+    static ARMED_IRQ: fn(&Armed) -> NonZeroU32 = Armed::irq;
+    #[used]
+    static PENDING: fn(&Armed) -> bool = Armed::notification_pending;
+    #[used]
+    static REARM: unsafe fn(&Armed) -> Result = Armed::rearm_notification;
+    #[used]
+    static OBSERVE: fn(&mut Armed, Setup) -> Result<Observation> = Armed::observe;
+    #[used]
+    static CONSUME: fn(&mut Armed, Observation) -> Result = Armed::consume_initiation;
+    #[used]
+    static ACK: fn(&mut Armed, Acknowledgement) -> Result = Armed::acknowledge;
+}
