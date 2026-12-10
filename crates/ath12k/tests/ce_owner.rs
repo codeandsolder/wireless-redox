@@ -5330,7 +5330,7 @@ fn wmi_snapshots_preserve_origin_credits_and_unrelated_control() -> Result<(), S
                         report: expected,
                         poll_tx_pipe: HTC_PIPE.pipe,
                     }
-                )
+                );
             },
             None,
         );

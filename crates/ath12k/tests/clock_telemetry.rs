@@ -600,7 +600,7 @@ fn automatic_snapshot_never_invents_high_words_or_validity() -> TestResult {
 }
 
 #[test]
-fn snapshot_requires_unambiguous_complete_fixed_record() -> TestResult {
+fn snapshot_requires_unambiguous_complete_fixed_record() {
     for len in 0..SNAPSHOT.len() {
         assert!(Snapshot::parse(&SNAPSHOT[..len]).is_err());
     }
@@ -625,5 +625,4 @@ fn snapshot_requires_unambiguous_complete_fixed_record() -> TestResult {
     assert_eq!(Snapshot::parse(&extra), Snapshot::parse(&SNAPSHOT));
     extra.push(0);
     assert!(matches!(Snapshot::parse(&extra), Err(Error::Wmi(_))));
-    Ok(())
 }
