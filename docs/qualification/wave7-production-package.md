@@ -1507,3 +1507,73 @@ Evidence: /home/jan/build/wireless-redox/quality/coordinator-20261205/admissions
 Contract documentation: scripts/wave7/native-wireless-coldboot.md on
 the diagnostic OpenWrt branch. See #404 comment 7586027668 and #355
 comment 7586028607 for the exact shared handoff.
+
+### Exact diagnostic build in progress (2026-12-10, 14:25 Warsaw)
+
+Recovered the expired #272 claim on wr-package-20261210-1356, merged
+0f4a1f46 with current published 45e2c335; no conflicting paths.
+The #355 agreed diagnostic source is b422395bd852a0e9b4f8d5a0b23038598c2d281f,
+reachable from the remote integration/wave7-native-20261210 branch.
+Its ordinary-ABI link control passed 328 imports and 2845 stack frames,
+maximum 2032 B; this is not the final non-unloadable ABI.
+Exact codeload archive contents, modes and generic-netlink patch match
+Git. Source SHA256 c9c13c4c31b4fc5135bbcc54a7930b590be68a8273f51b6ca348e71d427b908d;
+vendor SHA256 cdd7542f13678173a04bb73581ffc5a798980e507741da57f0f3b2e61a912224.
+Repinned only the diagnostic OpenWrt branch (14b1413457).
+
+OpenWrt 0843b39851 and 5fc968a18b match the real native module's
+DEBUG_FS=n/KEXEC_CORE=n and immutable chosen boolean contract.
+Actual 5/6 GHz DTBs compile, missing/nonboolean diagnostic identity
+rejected. Shared one-shot admission checks actual mountinfo: all sysfs
+mounts and superblocks read-only, real /sys root, no debugfs/tracefs.
+External #404 harness arranges the remount after offline checks;
+no automatic hardware start or remount. Updated policy fixtures pass.
+
+The final normalized diagnostic Linux config passes all required
+settings, including embedded IKCONFIG, no unload/watchdog/debugfs.
+First isolated full build accidentally resolved an alternate target
+tuple and OpenWrt KERNEL_DEBUG_FS overrode the target fragment.
+Stopped that private build and removed only its wrong-tuple output.
+Corrected config derives from actual production SDK settings and
+diagnostic fragment (aarch64-openwrt-linux-musl); normal production
+ABI six-file SHA256 check remains unchanged. Current independent
+kernel build job job_529017d7debf, diagnostic-kernel-retry.log,
+actual managed sccache, -j8. Slow cache/compile throughput: ~383
+CC/AR/RUSTC/LD log lines at 14:23. No final diagnostic link yet.
+
+Actual signed DFS daemon 20261210~b422395b-r1 APK and current base-files
+1730~ae5aaf09f2 APK built and verified using the same existing local
+package signing identity as reused ordinary packages. Extracted
+base-files boot owners match source byte-for-byte; the marker remains
+owned only by the native driver package. Actual 46-file 5g firmware
+tree passes. Real native package Build/Prepare passes exact patch.
+Source repin initially left stale generated package metadata; fixed
+SCAN_DEPS in both shared-pin consumers at ae5aaf09f2, real pin-touch
+test refreshed both metadata records, actual versions now match.
+Carry this metadata fix into production branch when repinning later.
+
+New wireless-redox diagnostic gate scripts/wave7-coldboot-package.sh
+(52df616c plus 21609014) checks actual signed exact selected inventory,
+native module APK and installed bytes, actual linked RAM export closure,
+source/vendor archive identity, embedded config/FIT/root, userspace
+closure and evidence seal. Production gate also now checks actual
+Kbuild modules.order and preserved original build ID, rather than a
+literal obj-m syntax regex (a9896a45); actual linked-module positive,
+missing note and extra-module regressions pass. Full diagnostic gate
+requires the actual built FIT, not just fixtures.
+
+Retained active build tree /home/jan/projects/wave7-coldboot-image-20261210
+(remote branch ae5aaf09f25d8caf7c4d3061e84be45a2e916dff).
+Once actual kernel compile succeeds, verify its .config, Module.symvers
+and vermagic; rebuild kernel package and all selected kernel module APKs
+(package/kernel/linux, gpio-button-hotplug, wireless-redox) against the
+diagnostic ABI. Remove copied obsolete kernel/APK artifacts only in
+diagnostic tree; regenerate actual merged APK index (copied symlinks
+currently refer to production, so regenerate rather than reuse).
+Install exact selected 129-package root via actual package/install,
+run RAM-only image build, retain actual RAM .config and verify FIT using
+the diagnostic gate. #404 prepare receives verified root, FIT, linked
+ELF, flat RAM kernel, config, release and both source SHAs. No physical
+lease or radio exposure in this packaging turn.
+
+Evidence /home/jan/build/wireless-redox/quality/coordinator-20261205/admissions/wave7-coldboot-image-20261210.
