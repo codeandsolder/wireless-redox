@@ -714,3 +714,73 @@ fn captured_status_transition_does_not_admit_preceding_phy_registers() {
         Some(current)
     );
 }
+
+#[test]
+fn captured_native_burst_matches_all_timing_reports_and_five_peer_followups() -> Result<(), String>
+{
+    use wireless_ieee80211::{frame::Frame, ranging::Ftm, scatter::Span};
+    use wireless_mt7925::{
+        ftm::{Pair, TimingReport},
+        mac_rx,
+    };
+
+    // NZPjJa: six original RX frames, six corresponding 48-byte reports
+    // and the native timestamp pairs independently reproduced by RV32.
+    // These are diagnostic intervals, NOT calibrated propagation delays.
+    let mut data = &include_bytes!("ftm/native-burst.bin")[..];
+    let mut previous: Option<(u8, Pair)> = None;
+    let residuals = [1_766_355_i64, 1_766_662, 1_769_127, 1_832_040, 1_761_967];
+    let mut matched = 0;
+    for (index, vector) in [213, 217, 223, 231, 235, 240].into_iter().enumerate() {
+        let (len, rest) = data.split_first_chunk::<2>().ok_or("frame length")?;
+        let (raw, rest) = rest
+            .split_at_checked(usize::from(u16::from_le_bytes(*len)))
+            .ok_or("frame")?;
+        let (tmr, rest) = rest.split_first_chunk::<48>().ok_or("timing report")?;
+        let (pair, rest) = rest.split_first_chunk::<16>().ok_or("pair")?;
+        data = rest;
+        let rx = mac_rx::parse(raw.chunks(7)).map_err(|e| format!("{e:?}"))?;
+        let frame = Ftm::parse(Frame::parse(&raw[rx.offset..]).map_err(|e| format!("{e:?}"))?)
+            .map_err(|e| format!("{e:?}"))?;
+        let input = TimingReport::parse(Span::linear(tmr))
+            .map_err(|e| format!("{e:?}"))?
+            .input();
+        assert_eq!(rx.rx_vector_sequence(), vector);
+        assert_eq!(
+            input.rx_vector_candidate().map(core::num::NonZeroU8::get),
+            Some(vector)
+        );
+        assert_eq!(input.address, frame.header().addresses.transmitter);
+        let pair = Pair {
+            first: u64::from_le_bytes(pair[..8].try_into().map_err(|_| "first")?),
+            second: u64::from_le_bytes(pair[8..].try_into().map_err(|_| "second")?),
+        };
+        match (previous.take(), frame.feedback()) {
+            (None, None) => assert_eq!(index, 0),
+            (Some((dialog, prior)), Some(feedback)) => {
+                assert_eq!(feedback.token.get(), dialog);
+                let local = prior.reporting_ticks().map_err(|e| format!("{e:?}"))?;
+                let local = i64::try_from(local.first - local.second).map_err(|_| "local")?;
+                let remote = i64::try_from(feedback.toa.ticks() - feedback.tod.ticks())
+                    .map_err(|_| "remote")?;
+                assert_eq!(remote - local, residuals[matched]);
+                // All peer error words in this physical capture are zero:
+                // no independently established timestamp error bound.
+                assert_eq!(feedback.tod.error().to_wire(), [0; 2]);
+                assert_eq!(feedback.toa.error().to_wire(), [0; 2]);
+                matched += 1;
+            }
+            _ => return Err("unmatched prior dialog".into()),
+        }
+        let dialog = frame.dialog().map(core::num::NonZeroU8::get);
+        assert_eq!(
+            dialog,
+            [Some(12), Some(13), Some(14), Some(15), Some(16), None][index]
+        );
+        previous = dialog.map(|token| (token, pair));
+    }
+    assert!(data.is_empty());
+    assert!(previous.is_none());
+    assert_eq!(matched, 5);
+    Ok(())
+}
