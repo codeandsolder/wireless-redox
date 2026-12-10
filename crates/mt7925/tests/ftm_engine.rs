@@ -1121,7 +1121,7 @@ fn stable_stock_ready_pair_can_belong_to_previous_selector() -> Result<(), Strin
     use core::num::NonZeroU8;
     use wireless_mt7925::ftm::{Pair, WorkspaceCorrection};
 
-    // Actual haLTsx, qTjqJA and 56zvNL stock MCU route captures with original
+    // Actual haLTsx, qTjqJA, 56zvNL and R1kEL2 stock MCU route captures with original
     // workspace pair/selector/alternate/flag bracketed around the full
     // snapshot and repeated unchanged. Row 29 of haLTsx has new selector
     // and coarse input but the old ready pair: even a stable bracket
@@ -1139,6 +1139,11 @@ fn stable_stock_ready_pair_can_belong_to_previous_selector() -> Result<(), Strin
         (22, None),
         (34, None),
         (34, Some(1_801_130)),
+        // R1kEL2: independent maximum-spacing stock control. The final
+        // workspace remains valid even when the later PHY latch changed.
+        (11, Some(1_760_367)),
+        (13, Some(1_760_740)),
+        (15, Some(1_760_535)),
     ] {
         let (rx, frame) = native_capture_frame(&mut data)?;
         let (_, next) = native_capture_frame(&mut data)?;
