@@ -1,0 +1,503 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Executed by the host harness through a scheduler-owned Wave7 SSH session.
+# Also used locally to generate the exact same payload manifest.
+# BusyBox ash on Wave7 and bash on the host both support local and pipefail.
+# shellcheck disable=SC3040,SC3043
+set -eu
+set -o pipefail
+export LC_ALL=C
+
+die() { printf 'Wave7 smoke: %s\n' "$*" >&2; exit 1; }
+driver=wireless_ath12k_native
+
+digest() {
+    local output
+    output=$(sha256sum "$1") || return 1
+    printf '%s\n' "${output%% *}"
+}
+
+emit_digest() {
+    local value
+    value=$(digest "$2") || return 1
+    printf '%s=%s\n' "$1" "$value"
+}
+
+stream_digest() {
+    local output
+    output=$(sha256sum) || return 1
+    printf '%s\n' "${output%% *}"
+}
+
+# Emit paths relative to the selected root, independent of extraction
+# location. Do not ignore a nonregular entry or a failed inventory read.
+tree_manifest() (
+    local path="$1" files sorted item bad
+    [ -d "$path" ] && [ ! -L "$path" ] || return 1
+    bad=$(find "$path" ! -type d ! -type f -print) || return 1
+    [ -z "$bad" ] || return 1
+    files=$(find "$path" -type f -print) || return 1
+    [ -n "$files" ] || return 1
+    sorted=$(printf '%s\n' "$files" | sort) || return 1
+    while IFS= read -r item; do
+        case "$item" in
+            "$path/"*) ;;
+            *) return 1 ;;
+        esac
+        case "$item" in *[!a-zA-Z0-9_./+-]*) return 1 ;; esac
+        [ -f "$item" ] && [ ! -L "$item" ] || return 1
+        sha256sum "$item" || return 1
+    done <<EOF
+$sorted
+EOF
+)
+
+payload_manifest() (
+    local root="$1" release="$2" path
+    case "$release" in ''|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
+    cd "$root" || return 1
+    for path in etc/openwrt_release etc/openwrt_version \
+        etc/wave7/native-radio-policy \
+        etc/wave7/native-radio-firmware-5g.sha256 \
+        etc/wave7/native-radio-firmware-6g.sha256 \
+        lib/functions/wave7-native-radio.sh \
+        lib/preinit/05_wave7_firstboot_watchdog \
+        lib/preinit/81_wave7_native_payload \
+        etc/init.d/wave7-firstboot-failsafe \
+        lib/firmware/regulatory.db lib/firmware/regulatory.db.p7s; do
+        [ -s "$path" ] && [ -f "$path" ] && [ ! -L "$path" ] || return 1
+        sha256sum "$path" || return 1
+    done
+    tree_manifest "lib/modules/$release"
+)
+
+effective_root() {
+    awk '{for (i=1;i<=NF;i++) if ($i ~ /^root=/) r=substr($i,6)}
+         END {if (r=="") exit 1; print r}' /proc/cmdline
+}
+
+# Linux bridge FDB UAPI: MAC[6], low port byte, is_local,
+# ageing_timer[4], high port byte, pad[3]. Input is actual raw records.
+fdb_ports() {
+    local mac="$1" file="$2"
+    hexdump -v -e '16/1 "%02x " "\n"' "$file" |
+        awk -v mac="$mac" '
+        function byte(s) {return 16*(index("0123456789abcdef",substr(s,1,1))-1)+
+                                   index("0123456789abcdef",substr(s,2,1))-1}
+        NF==16 && $1$2$3$4$5$6==mac && $8=="00" {
+            print byte($7)+256*byte($13)
+        }' | sort -u
+}
+
+unique_port() {
+    local ports
+    ports=$(fdb_ports "$1" "$2") || return 1
+    case "$ports" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$ports" -gt 0 ] || return 1
+    printf '%s\n' "$ports"
+}
+
+# The SSH route alone cannot distinguish a bridged Wi-Fi peer from a
+# physical LAN peer. Resolve the actual neighbor through the Linux bridge
+# FDB's stable 16-byte UAPI record, including the high port-number byte.
+# OpenWrt stock does not install the bridge command.
+wired_path() {
+    local peer peerport localip localport extra route neigh mac ports entry port n found=''
+    IFS=' ' read -r peer peerport localip localport extra <<EOF
+${SSH_CONNECTION:-}
+EOF
+    [ -n "$peer" ] && [ -n "$peerport" ] && [ -n "$localip" ] &&
+        [ -n "$localport" ] && [ -z "$extra" ] || die 'missing SSH connection identity'
+    route=$(ip route get "$peer" from "$localip") || die 'no management route'
+    printf '%s\n' "$route" | awk '
+        {for(i=1;i<NF;i++) if ($i=="dev") {n++; if($(i+1)!="br-lan") bad=1}}
+        END {exit (n!=1 || bad)}' || die 'management route is not br-lan'
+    neigh=$(ip neigh show to "$peer" dev br-lan) || die 'no management neighbor'
+    mac=$(printf '%s\n' "$neigh" | awk '
+        {for(i=1;i<NF;i++) if ($i=="lladdr") {n++; mac=tolower($(i+1))}}
+        END {if(n!=1) exit 1; gsub(/:/,"",mac); print mac}') ||
+        die 'management neighbor has no unique MAC'
+    [ "${#mac}" -eq 12 ] || die 'invalid neighbor MAC'
+    ports=$(unique_port "$mac" /sys/class/net/br-lan/brforward) ||
+        die 'no unique learned management port'
+    for entry in /sys/class/net/br-lan/brif/*; do
+        [ -r "$entry/port_no" ] || continue
+        n=$(cat "$entry/port_no") || return 1
+        [ "$((n))" -eq "$ports" ] || continue
+        [ -z "$found" ] || die 'ambiguous bridge port'
+        found=${entry##*/}
+    done
+    [ -n "$found" ] || die 'learned port missing'
+    port="/sys/class/net/$found"
+    [ -L "$port/device" ] && [ ! -e "$port/phy80211" ] &&
+        [ ! -e "$port/wireless" ] && [ "$(cat "$port/carrier")" = 1 ] ||
+        die 'management peer is not on a live physical wired port'
+    printf 'wired_port=%s\n' "$found"
+}
+
+board_identity() {
+    [ "$(uname -m)" = aarch64 ] || die 'wrong architecture'
+    [ "$(cat /tmp/sysinfo/board_name)" = acer,wave7 ] || die 'wrong board'
+    wired_path
+}
+
+nand_root() {
+    local dev
+    [ "$(effective_root)" = /dev/ubiblock0_2 ] || die 'not a NAND root boot'
+    dev=$(cat /sys/class/block/ubiblock0_2/dev) || return 1
+    awk -v dev="$dev" '
+        $5=="/rom" {
+            rom++; if($3!=dev || $4!="/" || $6 !~ /^ro(,|$)/ ||
+                $0 !~ / - squashfs /) bad=1
+        }
+        $5=="/overlay" {
+            upper++; if($4!="/" || $6 !~ /^rw(,|$)/ ||
+                $0 !~ / - ubifs ubi1:openwrt_data /) bad=1
+        }
+        / - ubifs / && $5!="/overlay" {bad=1}
+        END {exit (bad || rom!=1 || upper!=1)}' /proc/self/mountinfo ||
+        die 'unexpected NAND lower/overlay mount identity'
+    [ "$(cat /sys/class/ubi/ubi0_1/name)" = kernel ] &&
+        [ "$(cat /sys/class/ubi/ubi0_1/type)" = static ] &&
+        [ "$(cat /sys/class/ubi/ubi0_2/name)" = ubi_rootfs ] &&
+        [ "$(cat /sys/class/ubi/ubi0_2/type)" = dynamic ] &&
+        [ -c /dev/ubi0_1 ] && [ -b /dev/ubiblock0_2 ] ||
+        die 'unexpected physical UBI volume identity'
+}
+
+ram_root() {
+    [ "$(effective_root)" = /dev/ram0 ] || die 'not a RAM root boot'
+    awk '$5=="/rom" || $5=="/overlay" || / - ubifs / {bad=1}
+         END {exit bad}' /proc/self/mountinfo || die 'RAM boot has a mounted NAND lower or overlay'
+}
+
+boot_id() {
+    local id
+    id=$(cat /proc/sys/kernel/random/boot_id) || return 1
+    case "$id" in ''|*[!0-9a-f-]*) return 1 ;; esac
+    printf '%s\n' "$id"
+}
+
+# Stock identity is a baseline measured from the actual original boot.
+# Unlike native acceptance it does not pretend a stripped, zero-filled
+# runtime build-ID note establishes the exact loaded kernel.
+stock_platform() {
+    local compatible="$1" dev found='' owner
+    for dev in /sys/bus/platform/devices/*; do
+        [ -r "$dev/of_node/compatible" ] || continue
+        tr '\000' '\n' < "$dev/of_node/compatible" | grep -Fxq "$compatible" || continue
+        [ -z "$found" ] || die 'ambiguous stock platform identity'
+        found=$(readlink -f "$dev") || return 1
+    done
+    [ -n "$found" ] && [ -L "$found/driver/module" ] || die 'stock platform is not bound'
+    owner=$(readlink -f "$found/driver/module") || return 1
+    [ "$(readlink -f "$found/driver")" = /sys/bus/platform/drivers/ath12k_wifi7_ahb ] ||
+        die 'wrong stock platform driver'
+    case "$owner" in /sys/module/ath12k|/sys/module/ath12k_wifi7) ;;
+        *) die 'wrong stock platform owner' ;;
+    esac
+    printf 'stock_platform=%s %s %s\n' "$compatible" "$found" "$owner"
+}
+
+# Stock rollback must reproduce the exact filesystem, not the
+# unrelated erased/padded tail of the dynamic UBI volume.
+squashfs_bytes() {
+    local file="$1" size
+    [ "$(hexdump -v -n 4 -e '1/1 "%02x"' "$file")" = 68737173 ] || return 1
+    size=$(hexdump -v -s 40 -n 8 -e '1/1 "%02x\n"' "$file" |
+        awk '
+        function byte(s) {return 16*(index("0123456789abcdef",substr(s,1,1))-1)+
+                                   index("0123456789abcdef",substr(s,2,1))-1}
+        BEGIN {scale=1}
+        {if(NF!=1 || length($1)!=2) bad=1; total+=byte($1)*scale; scale*=256}
+        END {if(bad || NR!=8 || total<96 || total>29204480) exit 1; printf "%.0f\n",total}') ||
+        return 1
+    printf '%s\n' "$size"
+}
+
+stock_identity() (
+    local path name firmware count=0 report snapshot value release root_size
+    board_identity || return 1
+    nand_root || return 1
+    [ "$(fw_printenv -n bootfail)" = 0 ] || die 'stock boot not committed'
+    [ ! -e /rom/etc/wave7/native-radio-policy ] &&
+        [ ! -L /rom/etc/wave7/native-radio-policy ] || die 'not a stock image'
+    for path in /sys/module/wireless_*; do
+        [ ! -e "$path" ] || die 'native module active during stock baseline'
+    done
+    for name in ath12k ath12k_wifi7 cfg80211 mac80211; do
+        [ -d "/sys/module/$name" ] || die "missing stock module: $name"
+    done
+    stock_platform qcom,ipq5332-wifi || return 1
+    stock_platform qcom,qcn6432-wifi || return 1
+    snapshot=$(
+        for path in /sys/class/remoteproc/*; do
+            [ -d "$path" ] || continue
+            [ "$(cat "$path/state")" = running ] || die 'stock remoteproc not running'
+            name=$(cat "$path/name") || return 1
+            firmware=$(cat "$path/firmware") || return 1
+            printf '%s %s\n' "$name" "$firmware"
+        done
+    ) || return 1
+    count=$(printf '%s\n' "$snapshot" | wc -l)
+    [ "$count" -eq 3 ] || die 'expected original root and both UserPDs'
+    printf '%s\n' "$snapshot" | sort | sed 's/^/stock_remoteproc=/'
+    [ -z "$(cat /sys/module/firmware_class/parameters/path)" ] ||
+        die 'unexpected stock firmware override'
+    report=$(iw dev) || die 'stock nl80211 unavailable'
+    printf '%s\n' "$report" | grep -Eq '^[[:space:]]*type AP$' || die 'stock AP absent'
+    printf '%s\n' "$report" | grep -Eq '^[[:space:]]*channel [0-9]+ ' || die 'stock AP channel absent'
+    # Record stable AP identities, link topology and RF configuration, not
+    # dynamic ifindexes, wdev IDs, counters or station associations.
+    printf '%s\n' "$report" | awk '
+        $1=="Interface" || $1=="addr" || $1=="ssid" || $1=="type" ||
+        $1=="channel" || $1=="Radios:" || ($1=="-" && $2=="link" && $3=="ID") {
+            $1=$1; print "stock_radio=" $0
+        }'
+    release=$(uname -r) || return 1
+    printf 'stock_release=%s\n' "$release"
+    emit_digest stock_kernel_slot_sha256 /dev/ubi0_1 || return 1
+    root_size=$(squashfs_bytes /dev/ubiblock0_2) || die 'invalid original SquashFS size'
+    value=$(head -c "$root_size" /dev/ubiblock0_2 | stream_digest) || return 1
+    printf 'stock_root_bytes=%s\nstock_root_sha256=%s\n' "$root_size" "$value"
+    emit_digest stock_rom_release_sha256 /rom/etc/openwrt_release || return 1
+    emit_digest stock_wireless_config_sha256 /etc/config/wireless || return 1
+    cd / || return 1
+    value=$(tree_manifest "lib/modules/$release" | stream_digest) || return 1
+    printf 'stock_modules_sha256=%s\n' "$value"
+    value=$(tree_manifest lib/firmware/ath12k | stream_digest) || return 1
+    printf 'stock_firmware_sha256=%s\n' "$value"
+)
+
+stock_snapshot() {
+    local id identity
+    id=$(boot_id) || die 'missing boot identity'
+    identity=$(stock_identity) || die 'stock identity verification failed'
+    [ "$(boot_id)" = "$id" ] || die 'boot changed during observation'
+    printf 'boot_id=%s\n%s\n' "$id" "$identity"
+    printf 'STOCK_SNAPSHOT_PASS\n'
+}
+
+# Each native observation is tied to exact attested files and loaded code.
+# All arguments were parsed as data from the local artifact receipt.
+image_helper() (
+    set +o pipefail
+    "$@"
+)
+
+native_payload() {
+    local mode="$1" release="$2" band="$3" kernel_note="$4" payload="$5"
+    local kernel_size="$6" kernel_hash="$7" root_size="$8" root_hash="$9" actual
+    board_identity
+    [ "$(uname -r)" = "$release" ] || die 'kernel release mismatch'
+    [ "$(digest /sys/kernel/notes)" = "$kernel_note" ] || die 'running kernel note mismatch'
+    case "$mode" in
+        nand)
+            nand_root
+            lower=/rom
+            [ "$(cat /sys/class/ubi/ubi0_1/data_bytes)" = "$kernel_size" ] ||
+                die 'NAND kernel slot length mismatch'
+            [ "$(digest /dev/ubi0_1)" = "$kernel_hash" ] || die 'NAND kernel FIT mismatch'
+            actual=$(head -c "$root_size" /dev/ubiblock0_2 | stream_digest) || return 1
+            [ "$actual" = "$root_hash" ] || die 'NAND SquashFS mismatch'
+            [ "$(fw_printenv -n bootfail)" = 0 ] || die 'native boot not committed'
+            ;;
+        ram) ram_root; lower=/ ;;
+        *) die 'unknown boot mode' ;;
+    esac
+    actual=$(payload_manifest "$lower" "$release" | stream_digest) || die 'invalid immutable payload'
+    [ "$actual" = "$payload" ] || die 'immutable payload differs from attested image'
+    actual=$(payload_manifest / "$release" | stream_digest) || die 'invalid live payload'
+    [ "$actual" = "$payload" ] || die 'live payload differs from attested image'
+    # The live helper is included in the exact payload digest, so this is
+    # the qualified image implementation, not an arbitrary overlay script.
+    # shellcheck source=/dev/null
+    . /lib/functions/wave7-native-radio.sh
+    marker=$(image_helper wave7_native_radio_marker) || return 1
+    [ "$(image_helper wave7_native_radio_policy "$marker")" = "$driver separate" ] ||
+        die 'wrong immutable native policy'
+    image_helper wave7_native_radio_preflight_payload "$marker" /etc "$release" || return 1
+    [ "$(image_helper wave7_native_radio_rf_band /sys)" = "$band" ] || die 'live DT RF path differs'
+    image_helper wave7_native_radio_firmware_guard "$marker" /sys /lib/firmware "$release" || return 1
+    printf 'kernel_note_sha256=%s\npayload_sha256=%s\nrf_band=%s\n' "$kernel_note" "$payload" "$band"
+}
+
+native_running() {
+    local note="$1" path
+    image_helper wave7_native_radio_guard "$marker" /sys /etc running || die 'native group not running'
+    [ "$(digest "/sys/module/$driver/notes/.note.gnu.build-id")" = "$note" ] ||
+        die 'loaded production module note mismatch'
+    printf 'loaded_module_note_sha256=%s\n' "$note"
+    for path in /sys/class/remoteproc/*; do
+        [ -d "$path" ] || continue
+        printf 'remoteproc=%s %s %s\n' "$(cat "$path/name")" "$(cat "$path/state")" "$(cat "$path/firmware")"
+    done
+    iw phy
+    iw dev
+    wired_path
+}
+
+native_boot_receipts() {
+    local path
+    for path in wave7-native-preflight-ready wave7-autoprobe-attempted \
+        wave7-autoprobe-success wave7-autoprobe-finished wave7-keep-boot; do
+        [ -f "/tmp/$path" ] && [ ! -L "/tmp/$path" ] ||
+            die "missing original boot-owner receipt: $path"
+    done
+    # Do not create any success marker or modify bootfail here.
+    cat /tmp/wave7-native-start.txt
+}
+
+idle_wireless() {
+    local report radios name status values value
+    report=$(iw dev) || return 1
+    if printf '%s\n' "$report" | grep -Eq '^[[:space:]]*Interface '; then
+        die 'wireless interfaces still exist; quiesce through normal userspace'
+    fi
+    [ -z "$(uci changes wireless)" ] || die 'uncommitted wireless configuration'
+    radios=$(uci show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p') || return 1
+    for name in $radios; do
+        [ "$(uci -q get "wireless.$name.disabled")" = 1 ] || die "radio not disabled: $name"
+    done
+    status=$(ubus call network.wireless status) || return 1
+    values=$(printf '%s\n' "$status" | jsonfilter -e '@.*.up' -e '@.*.pending') || return 1
+    for value in $values; do
+        [ "$value" = false ] || die 'netifd still owns active or pending wireless operation'
+    done
+    for name in /proc/[0-9]*/exe; do
+        [ -L "$name" ] || continue
+        value=$(readlink "$name") || continue
+        case "$value" in */wireless-dfs-store|*/wireless-dfs-store\ \(deleted\))
+            die 'DFS store daemon still active; stop it orderly before group retirement' ;;
+        esac
+    done
+    [ "$(iw dev)" = "$report" ] || die 'wireless inventory changed while checking quiescence'
+}
+
+# A normal platform remove callback closes and retires the complete
+# shared group while both original devices remain available to its
+# physical fence. Detach the second callback only after checking that
+# the first remove has actually shut down all firmware and wiphy owners.
+# The driver deliberately pins module text on failed retirement.
+group_retired() {
+    local ipq="$1" qcn="$2" pd1 pd2 root proc node report
+    pd1=$(image_helper wave7_native_radio_child /sys "$ipq" qcom,ipq5332-wcss-ahb-mpd) || return 1
+    pd2=$(image_helper wave7_native_radio_child /sys "$qcn" qcom,ipq5332-wcss-pcie-mpd) || return 1
+    [ "$pd1" != "$pd2" ] || return 1
+    root=${pd1%/*}
+    [ "$root" = "${pd2%/*}" ] || return 1
+    image_helper wave7_native_radio_compatible "$root" qcom,ipq5332-q6-mpd || return 1
+    for node in "$root" "$pd1" "$pd2"; do
+        proc=$(image_helper wave7_native_radio_of_processor /sys "$node") || return 1
+        [ "$(cat "$proc/state")" = offline ] || return 1
+        printf 'retired_remoteproc=%s offline\n' "$(cat "$proc/name")"
+    done
+    # The family is still registered until rmmod; a successful empty
+    # wiphy dump is distinct from the absent-family check after rmmod.
+    report=$(iw phy) || return 1
+    [ -z "$report" ] || return 1
+    [ -z "$(iw dev)" ] || return 1
+    for node in /sys/class/ieee80211/*; do
+        [ ! -e "$node" ] && [ ! -L "$node" ] || return 1
+    done
+    wired_path
+}
+
+unbind_group() {
+    local ipq qcn bus first second
+    ipq=$(image_helper wave7_native_radio_platform /sys qcom,ipq5332-wifi) || return 1
+    qcn=$(image_helper wave7_native_radio_platform /sys qcom,qcn6432-wifi) || return 1
+    [ "$ipq" != "$qcn" ] || return 1
+    bus=$(readlink -f "$ipq/driver") || return 1
+    [ "$(readlink -f "$qcn/driver")" = "$bus" ] || return 1
+    [ "$(readlink -f "$bus/module")" = "/sys/module/$driver" ] || return 1
+    first=${ipq##*/}
+    second=${qcn##*/}
+    printf 'ABOUT_TO_RETIRE_NATIVE_GROUP %s %s\n' "$first" "$second"
+    printf '%s\n' "$first" > "$bus/unbind" || return 1
+    [ ! -L "$ipq/driver" ] && [ "$(readlink -f "$qcn/driver")" = "$bus" ] || return 1
+    group_retired "$ipq" "$qcn" || return 1
+    printf 'NATIVE_PAIRED_RETIREMENT_PASS\n'
+    printf '%s\n' "$second" > "$bus/unbind" || return 1
+    [ ! -L "$ipq/driver" ] && [ ! -L "$qcn/driver" ] || return 1
+    group_retired "$ipq" "$qcn" || return 1
+}
+
+native_offline() {
+    local reply
+    image_helper wave7_native_radio_guard "$marker" /sys /etc offline || die 'original physical group not offline'
+    if reply=$(iw phy 2>&1); then
+        die 'nl80211 still registered after group retirement'
+    fi
+    [ "$reply" = 'nl80211 not found.' ] || die "unexpected nl80211 probe result: $reply"
+    wired_path
+}
+
+native_action() {
+    local action="$1" expected_boot="$2" mode="$3" release="$4" band="$5"
+    local knote="$6" mnote="$7" payload="$8" ksize="$9"
+    shift 9
+    local khash="$1" rsize="$2" rhash="$3" id work
+    id=$(boot_id) || die 'missing boot identity'
+    case "$action" in
+        verify) [ "$id" != "$expected_boot" ] || die 'not a new native boot' ;;
+        cycle) [ "$id" = "$expected_boot" ] || die 'not the previously verified native boot' ;;
+        *) die 'unknown native action' ;;
+    esac
+    printf 'boot_id=%s\n' "$id"
+    native_payload "$mode" "$release" "$band" "$knote" "$payload" "$ksize" "$khash" "$rsize" "$rhash"
+    native_boot_receipts
+    native_running "$mnote"
+    [ "$(boot_id)" = "$id" ] || die 'boot changed during native observation'
+    printf 'NATIVE_INITIAL_RUNNING_PASS\n'
+    [ "$action" = cycle ] || return 0
+
+    # Paired devices share firmware, DMA and family ownership. The
+    # first explicit unbind retires the whole group; the second detaches
+    # the remaining callback. Never force or retry failed retirement.
+    idle_wireless
+    work=$(mktemp -d /tmp/wave7-native-smoke.XXXXXXXX) || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    unbind_group || die 'paired group retirement failed; preserve retained owners and recover'
+    rmmod "$driver" || die 'group unload failed; use qualified recovery path'
+    native_offline
+    [ "$(boot_id)" = "$id" ] || die 'boot changed during group retirement'
+    printf 'NATIVE_GROUP_OFFLINE_PASS\n'
+
+    # Reuse the qualified image's complete offline preflight and one-shot
+    # startup; private receipts never overwrite the first-boot owner.
+    printf 'ABOUT_TO_REBIND_NATIVE_GROUP\n'
+    if ! image_helper wave7_native_radio_start "$marker" /sys /etc "$work/modprobe.log" "$work/attempted"; then
+        cat "$work/modprobe.log" 2>/dev/null || :
+        die 'group rebind failed; use qualified recovery path'
+    fi
+    native_running "$mnote"
+    [ "$(boot_id)" = "$id" ] || die 'boot changed during group rebind'
+    printf 'NATIVE_GROUP_REBIND_PASS\n'
+}
+
+case "${1:-}" in
+    payload)
+        [ "$#" -eq 3 ] || die 'payload ROOT RELEASE'
+        payload_manifest "$2" "$3"
+        ;;
+    fdb-port)
+        [ "$#" -eq 3 ] || die 'fdb-port MAC FILE'
+        unique_port "$2" "$3"
+        ;;
+    squashfs-bytes)
+        [ "$#" -eq 2 ] || die 'squashfs-bytes FILE'
+        squashfs_bytes "$2"
+        ;;
+    stock)
+        [ "$#" -eq 1 ] || die 'stock takes no arguments'
+        stock_snapshot
+        ;;
+    verify|cycle)
+        [ "$#" -eq 12 ] || die 'native action requires artifact and boot identity'
+        native_action "$@"
+        ;;
+    *) die 'unknown action' ;;
+esac
