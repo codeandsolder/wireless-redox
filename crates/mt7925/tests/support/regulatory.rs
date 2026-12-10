@@ -1001,7 +1001,7 @@ mod client_power {
             .flat_map(|(_, body)| {
                 let (records, remainder) =
                     body[power::HEADER_LEN..].as_chunks::<{ power::RECORD_LEN }>();
-                assert!(remainder.is_empty());
+                assert_eq!(remainder, []);
                 records
             })
             .map(|record| record.to_vec())
