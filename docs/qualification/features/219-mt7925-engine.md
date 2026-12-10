@@ -687,3 +687,101 @@ retained; both devices restored and scoped root Git trust removed.
 - native.rs: f35b37bdb27d42e0c11b89b74fc52c8e804fb4eb7ee375f96362664e331fb2c0
 - native_probe.h: bc9bc02e707d6b3167c7404473585390141bf5fee887a82d9d256eb863f1924f
 - capture.c: eef3b3e669db2457cd79b92f16174b16f9c098c66ded6151de4eb540bf3ecb2d
+
+
+### Physical service-time profiling — 2026-12-10
+
+Measured inclusive nanosecond accumulators in the diagnostic for
+read/write, guard, map, verify, delay, stop_machine batch and ACK.
+Instrumentation performs no additional device accesses, but timestamp
+collection changes wall-clock timing. Profiled module SHA256
+772c1cf447109a50ca6d423305a4f3675b9d0a82725d7876f25c8c5c776874b3.
+
+| Metric | M4rBS5, 32 units | 4qYiQi, 64 units |
+|---|---:|---:|
+| Total service ms | 270.616 | 246.833 |
+| Batches | 212 | 106 |
+| Maximum CPU exclusion ms | 1.736 | 2.911 |
+| Guard count | 11440 | 11228 |
+| Guard inclusive ms | 193.619 | 190.488 |
+| Read count | 6884 | 6884 |
+| Read inclusive ms | 183.306 | 182.854 |
+| Write count | 4129 | 4129 |
+| Write inclusive ms | 30.515 | 30.509 |
+| Map inclusive ms | 8.145 | 4.281 |
+| Full verify count | 427 | 215 |
+| Full verify inclusive ms | 19.610 | 9.974 |
+| Delay count | 2723 | 2723 |
+| Delay ms | 5.681 | 5.682 |
+| Inside batch ms | 262.414 | 240.206 |
+| Stop-machine overhead ms | 8.172 | 6.619 |
+
+Guard and map timers are nested inside other inclusive timers; do not
+sum those columns. Guard costs roughly 72% of the profiled 32-unit
+measurement (17 us average), including two PCIe reads of DMA route
+and RMAC latch per guard. Doubling batch size reduced scheduling
+overhead only modestly and raised maximum CPU exclusion. Keep 32
+as the normal diagnostic default; do not remove per-access checks
+without establishing an equivalent ownership mechanism.
+
+Both profiled runs succeeded, ack/cleanup/remap/route good, 11013
+traced accesses, one pass/three stages, estimates 826 and 865.
+Original RV32 fine and timestamp replay matches exactly on both;
+local intervals 552327 and 552297 nominal ticks. Profiling now
+opt-in via native_profiling=1; bounded batch parameter 32/64 units.
+run-native-engine-stock.sh accepts units and profiling arguments
+(default 32 0). Rebuilt opt-in module SHA256
+b2cfc1440815dd5d9ca2bc6013d8801543a00e119152e0a8beea5b83535cf2f5;
+profile-disabled physical run 5pgeyv succeeded, 768 raw fine,
+seven stages, 215 batches, 190.642 ms / 2.027 ms max batch,
+11444 accesses, 140 candidate words, ack/cleanup/remap/route good,
+no profile blob. Original RV32 fine and both lanes exact, interval
+552172. All eight successful physical captures now have original
+arithmetic agreement. The measured normal report service remains
+too slow for consecutive 25.5 ms burst arrivals.
+
+Continuous-exclusive Rust measure() no longer revalidates the
+full report receipt at every single work unit: it drives the
+existing bounded-poll transaction without artificial batch
+boundaries. Per-access EngineIo ownership contract and resumable
+advance() verification are unchanged. This improves the
+continuous-exclusive API, not the current stop_machine diagnostic.
+All 51 focused tests and strict Clippy pass; stack maxima 856,
+872, 1688 B. Exact stock kernel Kbuild link passed.
+
+Next concrete opportunity: independent inspection of all eight
+successful native traces finds 32578 selector reads after an
+initial write; EVERY one matches the previous write with command
+bit 4 cleared. Eight initial reads are not predicted. Approximately
+4000 reads per report plus their guards could be eliminated by
+a verified transaction-scoped selector shadow; physical register
+semantics and revocation behavior must be qualified before making
+it a production default. Do not elide the initial read, cache
+the candidate data/busy status, or reuse a shadow across owners.
+Profile establishes host PCIe latency as dominant, not Rust
+arithmetic or scheduling. No full native ranging success yet.
+
+All leases released, original connections/routes restored and
+scoped root Git trust removed. Evidence hashes:
+- M4rBS5/snapshots.bin: 2916851b16a4f35e07ba8d3a97028dfd87fcf272cb80ed9c899eb37cff6669f0
+- M4rBS5/native-trace.bin: 942db76467ff1e04f038c8330902ec6ff70db0e37b202b89da60b85124518731
+- M4rBS5/native-result.bin: 1d20497479d0aeffb4baea6542250a2d0acd5d4da26c4ff0c4d56440c7c2be7d
+- M4rBS5/native-profile.bin: a31ee0e412e0a808ffb15409efa54aa724e60d329fdbf9e75a0d74fe47d19c0f
+- M4rBS5/profile.json: 54a3491930281aeb8f5a9cd47f209013c48272a072547d17014cb8ed91646e80
+- M4rBS5/native-replay.json: 61ec60faae0f5c23c9029726f7476fee349a673d7b3339b6e8acf57b6df4d8ac
+- M4rBS5/timestamp-oracle.json: ab4d01b5e12e194d7f7d54de455b69cdfca452c488b261d6bbf42cc6cb826cee
+- 4qYiQi/snapshots.bin: 2a9c58e9dac6c8d795fc09c54e5791093de61deec9744007de2233b09798e457
+- 4qYiQi/native-trace.bin: 4fe4e65b63c63dc15b9175ddc85efd8696a25804e2b9f36f503b86bcfc8d0a8b
+- 4qYiQi/native-result.bin: 5bc76cb7f655424aea782b3fa2d18b1fc13d0abb2c841fafb42d010c259338d9
+- 4qYiQi/native-profile.bin: 8bb29507acdcf60746aa33443890001f98110cafc8f25d5c820a8b857f9c2b44
+- 4qYiQi/profile.json: 976d27d2d3d0006d0498d30d5144cdacfc5072eada650e640532104ca0b25bb4
+- 4qYiQi/native-replay.json: 2587ea97e9e901b1ec90c13bad58c9cfb59c549832e377a6feb8414b28086b34
+- 4qYiQi/timestamp-oracle.json: a2ae4ab4d5654611bf7a1f99bf24fe8c9dbcbb965e55042c79e079b2821a78a5
+- 5pgeyv/snapshots.bin: 45205fd86d6d018f6837004006863edc26943d0e13bf9333dc66499ce7a95c26
+- 5pgeyv/native-trace.bin: 27648687897b3e3592dab93cf17bbea4b0d17640e4642872109b6c98eab26d62
+- 5pgeyv/native-result.bin: c6333125ba0b0cfb3b6475b14f41f7fb2f30e1c7f85319f31c4dc69ad9f4d8ac
+- 5pgeyv/native-replay.json: 742dc5564d084561e62cbe61b959111c207c38aff74da64ed1c5d6a4b038e0b6
+- 5pgeyv/timestamp-oracle.json: 4cd9880868450946d593ed9de0a2cb8328d74b5ff0598f94cc0d1c4c922334d0
+- native.rs: f35b37bdb27d42e0c11b89b74fc52c8e804fb4eb7ee375f96362664e331fb2c0
+- native_probe.h: ef67a6eed4cbc2f4216fd96b7ce34f0027aab698df1ebd66c3dde40394bd4289
+- capture.c: 94a9f8e8304869485f138b6b9bb226366626a0bfe43b60b7495ecb7b4e45d45c
