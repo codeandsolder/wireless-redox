@@ -1,33 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Replay the decoded trace fields and correlate original MCU receipt times.
+//! Replay complete original trace captures and correlate original MCU receipt times.
 //! These traces are not full packet captures: reserved bytes and negotiated
 //! link identities were not logged, and must not be inferred from this replay.
 
-use std::{
-    fs::File,
-    io::{BufRead, BufReader},
-    num::NonZeroU64,
-};
-use wireless_mac80211::telemetry::{Clock, Stamp};
+use std::io::{self, BufRead};
 use wireless_mt7925::{
-    cnm_residency::{self, Link, Owner, Received, Report, Update},
-    session::{Epoch, Event},
-    station::{Operation, Outcome, Registry},
+    cnm_residency::{self, Report},
+    session::Event,
 };
 
-fn clock() -> Result<Clock, String> {
-    Ok(Clock {
-        domain: NonZeroU64::MIN,
-        hz: number(1_000_000)?,
-    })
-}
+#[path = "cnm_residency_replay/trace.rs"]
+mod trace;
+
+use trace::{Context, Envelope, Event as TraceEvent};
 
 fn check<T, E: core::fmt::Debug>(result: Result<T, E>) -> Result<T, String> {
     result.map_err(|error| format!("{error:?}"))
-}
-
-fn number(n: u64) -> Result<NonZeroU64, String> {
-    NonZeroU64::new(n).ok_or_else(|| "zero identity".into())
 }
 
 fn field<T: core::str::FromStr>(input: &str, name: &str) -> Result<T, String> {
@@ -53,8 +41,9 @@ fn trace_time(prefix: &str) -> Result<u64, String> {
         .ok_or_else(|| "timestamp overflow".into())
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct Header {
+    context: Context,
     time: u64,
     seq: u8,
     option: u8,
@@ -63,14 +52,18 @@ struct Header {
 }
 
 impl Header {
-    fn parse(time: u64, input: &str) -> Result<Self, String> {
+    fn parse(event: TraceEvent<'_>, input: &str) -> Result<Self, String> {
         Ok(Self {
-            time,
+            context: event.context(),
+            time: event.time,
             seq: field(input, "seq=")?,
             option: field(input, "option=")?,
             extended: field(input, "ext_eid=")?,
             length: field(input, "length=")?,
         })
+    }
+    fn unsolicited(&self) -> bool {
+        self.seq == 0 && self.option == 6 && self.extended == 0
     }
 }
 
@@ -83,17 +76,25 @@ struct Observation {
 
 #[derive(Clone, Copy, Debug)]
 struct ScanPair {
-    mcu_us: u64,
-    api_us: u64,
+    mcu: u64,
+    api: u64,
+    tlv: u64,
 }
 
 #[derive(Debug)]
+struct ScanTail {
+    pair: ScanPair,
+    context: Context,
+    remaining: u16,
+    next_tag: u16,
+}
+
+#[derive(Default, Debug)]
 struct Trial {
-    registry: Registry,
-    owner: Owner,
-    epoch: Epoch,
     pending_absence: Option<Header>,
-    pending_scan: Option<u64>,
+    pending_scan: Option<Header>,
+    pending_scan_tlv: Option<(u64, Context)>,
+    scan_tail: Option<ScanTail>,
     request: Option<u64>,
     observations: Vec<Observation>,
     scans: Vec<ScanPair>,
@@ -101,53 +102,26 @@ struct Trial {
 }
 
 impl Trial {
-    fn new(index: u64) -> Result<Self, String> {
-        let epoch = Epoch {
-            device: number(index)?,
-            generation: NonZeroU64::MIN,
-        };
-        let mut registry = Registry::new(epoch);
-        let mut owner = Owner::new(epoch, clock()?);
-        // Replay-only identities. The traces establish BSS indices, not
-        // actual negotiated link IDs or station lifetimes.
-        for bss in 0..2 {
-            let station = check(registry.reserve_interface())?;
-            let ticket = check(registry.begin(station, Operation::Install))?;
-            check(registry.complete(ticket, Outcome::Accepted))?;
-            check(registry.activate(station))?;
-            check(owner.bind_after_fence(
-                &registry,
-                station,
-                Link {
-                    id: None,
-                    incarnation: number(bss + 1)?,
-                },
-            ))?;
-        }
-        Ok(Self {
-            registry,
-            owner,
-            epoch,
-            pending_absence: None,
-            pending_scan: None,
-            request: None,
-            observations: Vec::new(),
-            scans: Vec::new(),
-            aborted: 0,
-        })
-    }
-
-    fn header(&mut self, time: u64, input: &str) -> Result<(), String> {
+    fn header(&mut self, event: TraceEvent<'_>, input: &str) -> Result<(), String> {
         match field::<u8>(input, "eid=")? {
             41 => {
-                let header = Header::parse(time, input)?;
-                if header.length != 56 || self.pending_absence.replace(header).is_some() {
+                let header = Header::parse(event, input)?;
+                if header.length != 56
+                    || !header.unsolicited()
+                    || self.pending_absence.replace(header).is_some()
+                {
                     return Err("unmatched or unexpected CNM header".into());
                 }
             }
             14 => {
-                if self.pending_scan.replace(time).is_some() {
-                    return Err("unmatched raw scan receipt".into());
+                let header = Header::parse(event, input)?;
+                if !header.unsolicited()
+                    || header.length < 44 + 4 + 12 + 8 + 4
+                    || self.request.is_none_or(|request| request >= event.time)
+                    || self.scan_tail.is_some()
+                    || self.pending_scan.replace(header).is_some()
+                {
+                    return Err("unmatched or unexpected raw scan receipt".into());
                 }
             }
             _ => {}
@@ -155,13 +129,14 @@ impl Trial {
         Ok(())
     }
 
-    fn absence(&mut self, time: u64, input: &str) -> Result<(), String> {
+    fn absence(&mut self, event: TraceEvent<'_>, input: &str) -> Result<(), String> {
         let header = self
             .pending_absence
             .take()
             .ok_or("no original CNM header")?;
-        if time < header.time || time - header.time >= 1000 {
-            return Err("CNM header and handler not paired within 1 ms".into());
+        let time = event.time;
+        if !event.matches(&header.context) || time < header.time || time - header.time >= 1000 {
+            return Err("CNM header/handler not paired in original task and CPU".into());
         }
         let bss = field(input, "bss=")?;
         let tag: u16 = field(input, "tag=")?;
@@ -175,33 +150,18 @@ impl Trial {
         let payload = [
             bss, 0, 0, 0, tag_low, tag_high, len_low, len_high, flag, quota, 0, 0,
         ];
-        let event = Event {
+        // A trace is not a physical RX receipt. Exercise only the pure
+        // decoder; do not manufacture an epoch, station or ring identity.
+        let decoded = check(cnm_residency::decode(Event {
             id: cnm_residency::EVENT,
             extended_id: header.extended,
             sequence: header.seq,
             options: header.option,
             source_destination: 0,
             payload: &payload,
-        };
-        let serial =
-            number(u64::try_from(self.observations.len()).map_err(|e| e.to_string())? + 1)?;
-        let receipt = check(self.owner.capture(
-            &self.registry,
-            self.epoch,
-            event,
-            Received {
-                serial,
-                stamp: Stamp {
-                    clock: clock()?,
-                    ticks: header.time,
-                },
-            },
-        ))?
-        .ok_or("unattributed trace record")?;
-        if check(self.owner.observe(&self.registry, receipt))? != Update::Observed {
-            return Err("unexpected duplicate trace receipt".into());
-        }
-        let report = receipt.report();
+        }))?
+        .ok_or("missing reconstructed CNM record")?;
+        let report = decoded.report;
         if (report.bss, report.flag, report.quota) != (bss, flag, quota) {
             return Err("decoded trace field mismatch".into());
         }
@@ -213,23 +173,94 @@ impl Trial {
         Ok(())
     }
 
-    fn scan_complete(&mut self, time: u64, input: &str) -> Result<(), String> {
+    fn scan_tlv(&mut self, event: TraceEvent<'_>, input: &str) -> Result<(), String> {
+        let tag = field::<u16>(input, "tag=")?;
+        let length = field::<u16>(input, "length=")?;
+        let scanning = field::<u8>(input, "scanning=")?;
+        if let Some(tail) = self.scan_tail.as_mut() {
+            if !event.matches(&tail.context)
+                || event.time < tail.pair.api
+                || event.time - tail.pair.api >= 1000
+                || scanning != 0
+                || tag != tail.next_tag
+                || (tag == 1 && length != 8)
+                || (tag == 2 && (length < 8 || !(length - 8).is_multiple_of(8)))
+            {
+                return Err("scan suffix lacks original geometry or execution context".into());
+            }
+            tail.remaining = tail
+                .remaining
+                .checked_sub(length)
+                .ok_or("scan TLV exceeds raw extent")?;
+            if tag == 2 {
+                if tail.remaining != 0 {
+                    return Err("scan TLVs do not cover original raw extent".into());
+                }
+                self.scans
+                    .push(self.scan_tail.take().ok_or("missing scan suffix")?.pair);
+            } else {
+                tail.next_tag = 2;
+            }
+        } else if tag != 0
+            || length != 12
+            || scanning != 1
+            || self.request.is_none()
+            || self
+                .pending_scan
+                .as_ref()
+                .is_none_or(|raw| raw.time > event.time)
+            || self
+                .pending_scan_tlv
+                .replace((event.time, event.context()))
+                .is_some()
+        {
+            return Err("scan TLV lacks its original active scan receipt".into());
+        }
+        Ok(())
+    }
+
+    fn scan_complete(&mut self, event: TraceEvent<'_>, input: &str) -> Result<(), String> {
+        let time = event.time;
+        let request = self.request.take().ok_or("missing scan request")?;
         match field::<u8>(input, "aborted:")? {
             0 => {
-                let request = self.request.take().ok_or("missing scan request")?;
                 let raw = self.pending_scan.take().ok_or("missing raw EID14")?;
-                if !(request < raw && raw < time && time - raw < 500_000) {
+                let (tlv, context) = self
+                    .pending_scan_tlv
+                    .take()
+                    .ok_or("missing active scan TLV")?;
+                if !(event.matches(&context)
+                    && request < raw.time
+                    && raw.time <= tlv
+                    && tlv <= time)
+                    || time - raw.time >= 500_000
+                    || time - tlv >= 1000
+                    || self.scan_tail.is_some()
+                {
                     return Err("unqualified scan correlation".into());
                 }
-                self.scans.push(ScanPair {
-                    mcu_us: raw,
-                    api_us: time,
+                // The callback is emitted inside tag zero; only the
+                // subsequent two TLV logs establish the complete extent.
+                self.scan_tail = Some(ScanTail {
+                    pair: ScanPair {
+                        mcu: raw.time,
+                        api: time,
+                        tlv,
+                    },
+                    context,
+                    remaining: raw
+                        .length
+                        .checked_sub(44 + 4 + 12)
+                        .ok_or("short scan extent")?,
+                    next_tag: 1,
                 });
             }
             1 => {
                 self.aborted += 1;
-                self.request = None;
-                if self.pending_scan.is_some() {
+                if self.pending_scan.is_some()
+                    || self.pending_scan_tlv.is_some()
+                    || self.scan_tail.is_some()
+                {
                     return Err("aborted scan has unmatched raw receipt".into());
                 }
             }
@@ -238,15 +269,20 @@ impl Trial {
         Ok(())
     }
 
-    fn line(&mut self, line: &str) -> Result<(), String> {
-        if let Some((prefix, input)) = line.split_once(": mt7925_lab_mcu_rx: ") {
-            self.header(trace_time(prefix)?, input)?;
-        } else if let Some((prefix, input)) = line.split_once(": mt7925_lab_absence: ") {
-            self.absence(trace_time(prefix)?, input)?;
-        } else if let Some((prefix, _)) = line.split_once(": mt7925_lab_scan_req: ") {
-            self.request = Some(trace_time(prefix)?);
-        } else if let Some((prefix, input)) = line.split_once(": api_scan_completed: ") {
-            self.scan_complete(trace_time(prefix)?, input)?;
+    fn line(&mut self, event: TraceEvent<'_>) -> Result<(), String> {
+        let message = event.message;
+        if let Some(input) = message.strip_prefix("mt7925_lab_mcu_rx: ") {
+            self.header(event, input)?;
+        } else if let Some(input) = message.strip_prefix("mt7925_lab_absence: ") {
+            self.absence(event, input)?;
+        } else if message.starts_with("mt7925_lab_scan_req: ") {
+            if self.scan_tail.is_some() || self.request.replace(event.time).is_some() {
+                return Err("overlapping scan requests".into());
+            }
+        } else if let Some(input) = message.strip_prefix("mt7925_lab_scan_tlv: ") {
+            self.scan_tlv(event, input)?;
+        } else if let Some(input) = message.strip_prefix("api_scan_completed: ") {
+            self.scan_complete(event, input)?;
         }
         Ok(())
     }
@@ -254,6 +290,11 @@ impl Trial {
 
 #[derive(Default, Debug)]
 struct Counts {
+    trace_entries: usize,
+    trials: usize,
+    unfinished_scans: usize,
+    max_cnm_pair_us: u64,
+    max_scan_tlv_us: u64,
     absent: usize,
     present: usize,
     paired: usize,
@@ -267,13 +308,29 @@ struct Counts {
 }
 
 impl Counts {
-    fn trial(&mut self, trial: &Trial) -> Result<(), String> {
-        if trial.pending_absence.is_some() || trial.pending_scan.is_some() {
+    fn trial(&mut self, trial: &Trial, trace_entries: usize) -> Result<(), String> {
+        if trial.pending_absence.is_some()
+            || trial.pending_scan.is_some()
+            || trial.pending_scan_tlv.is_some()
+            || trial.scan_tail.is_some()
+        {
             return Err("unpaired raw event at trial boundary".into());
+        }
+        self.trace_entries = self
+            .trace_entries
+            .checked_add(trace_entries)
+            .ok_or("trace count overflow")?;
+        self.trials += 1;
+        self.unfinished_scans += usize::from(trial.request.is_some());
+        for scan in &trial.scans {
+            self.max_scan_tlv_us = self.max_scan_tlv_us.max(scan.api - scan.tlv);
         }
         self.paired += trial.scans.len();
         self.aborted += trial.aborted;
         for event in &trial.observations {
+            self.max_cnm_pair_us = self
+                .max_cnm_pair_us
+                .max(event.handler_us - event.receipt_us);
             match (event.report.flag, event.report.quota) {
                 (1, 2) => self.absent += 1,
                 (0, 0) => self.present += 1,
@@ -297,16 +354,16 @@ impl Counts {
                 .scans
                 .iter()
                 .rev()
-                .find(|scan| scan.api_us <= first.handler_us)
+                .find(|scan| scan.api <= first.handler_us)
                 .ok_or("motif without prior scan")?;
             if (600_000..=620_000).contains(&duration) {
                 self.narrow += 1;
-                self.narrow_mcu_delay.push(first.handler_us - scan.mcu_us);
-                self.narrow_api_delay.push(first.handler_us - scan.api_us);
+                self.narrow_mcu_delay.push(first.handler_us - scan.mcu);
+                self.narrow_api_delay.push(first.handler_us - scan.api);
                 self.narrow_raw_delay.push(
                     first
                         .receipt_us
-                        .checked_sub(scan.mcu_us)
+                        .checked_sub(scan.mcu)
                         .ok_or("raw receipt precedes scan")?,
                 );
             } else if duration > 1_200_000 {
@@ -319,6 +376,14 @@ impl Counts {
     }
 
     fn report(mut self) {
+        println!(
+            "trials={} trace_entries={} unfinished_scans={} max_cnm_pair_us={} max_scan_tlv_callback_us={}",
+            self.trials,
+            self.trace_entries,
+            self.unfinished_scans,
+            self.max_cnm_pair_us,
+            self.max_scan_tlv_us
+        );
         println!(
             "absence={} presence={} scan_pairs={} aborted={} narrow={} long={} other={}",
             self.absent,
@@ -344,32 +409,39 @@ impl Counts {
     }
 }
 
-fn main() -> Result<(), String> {
-    let path = std::env::args_os()
-        .nth(1)
-        .ok_or("usage: cnm_residency_replay FILTERED_TRACE")?;
-    let file = check(File::open(path))?;
+fn replay(input: impl BufRead) -> Result<Counts, String> {
     let mut trial = None;
-    let mut index = 0;
     let mut counts = Counts::default();
-    for line in BufReader::new(file).lines() {
+    for line in input.lines() {
         let line = check(line)?;
-        if line.starts_with("TRIAL ") {
-            if let Some(old) = trial.take() {
-                counts.trial(&old)?;
+        if let Some(label) = line.strip_prefix("TRIAL ") {
+            if label.is_empty() {
+                return Err("empty trial label".into());
             }
-            index += 1;
-            trial = Some(Trial::new(index)?);
+            if let Some((old, envelope)) = trial.take() {
+                counts.trial(&old, Envelope::finish(envelope)?)?;
+            }
+            trial = Some((Trial::default(), Envelope::new()));
         } else {
-            trial
-                .as_mut()
-                .ok_or("missing trial boundary")?
-                .line(&line)?;
+            let (trial, envelope) = trial.as_mut().ok_or("missing trial boundary")?;
+            if let Some(event) = envelope.line(&line)? {
+                trial.line(event)?;
+            }
         }
     }
-    if let Some(old) = trial {
-        counts.trial(&old)?;
+    let (trial, envelope) = trial.ok_or("missing original trace capture")?;
+    counts.trial(&trial, envelope.finish()?)?;
+    Ok(counts)
+}
+
+fn main() -> Result<(), String> {
+    if std::env::args_os().len() != 1 {
+        return Err("usage: cnm_residency_replay < FULL_FRAMED_TRACES".into());
     }
-    counts.report();
+    replay(io::stdin().lock())?.report();
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "cnm_residency_replay/tests.rs"]
+mod tests;
