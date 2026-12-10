@@ -145,17 +145,18 @@ pub struct Request<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Member {
     peer: Resolved,
+    revision: u64,
     scope: Scope,
     footprint: [u64; 4],
     rates: RateCodes,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Prepared {
     route: Route,
     generation: NonZeroU64,
     trigger: Trigger,
-    members: [Option<Member>; MAX_PEERS],
+    count: usize,
     timeout_ns: NonZeroU64,
     bytes: [u8; MAX_BYTES],
     len: usize,
@@ -174,24 +175,24 @@ const fn ac_code(ac: Ac) -> u32 {
     }
 }
 
-fn live(registry: &Registry<'_>, peer: Resolved) -> Result<(), Error> {
+fn live(registry: &Registry<'_>, peer: Resolved) -> Result<u64, Error> {
     if registry.live_link(peer.link) != Ok(peer) || registry.associated(peer.link) != Ok(true) {
         return Err(Error::Identity);
     }
-    Ok(())
+    registry.tx_revision(peer.link).map_err(|_| Error::Identity)
 }
 
 impl Request<'_> {
-    // A single streaming validation path, shared by reservation and arm.
-    // In particular, revalidation never builds a second full peer snapshot
-    // on the kernel stack. All validation errors retain their precedence.
+    // One streaming validation path, shared by reservation and revalidation.
+    // Complete current admission checks before comparing the saved request;
+    // a changed earlier member must not hide lost authorization later.
     #[inline(never)]
     fn validate(
         &self,
         services: &Services,
         registry: &Registry<'_>,
-        mut member: impl FnMut(usize, &User<'_>, [u64; 4]),
-    ) -> Result<([u8; MAX_BYTES], usize), Error> {
+        mut visit: impl FnMut(usize, Member),
+    ) -> Result<Prepared, Error> {
         if self.role != Kind::Ap || !services.contains(SERVICE) || !services.contains(HE_SERVICE) {
             return Err(Error::Unsupported);
         }
@@ -209,7 +210,7 @@ impl Request<'_> {
         let first = self.users.first().ok_or(Error::Geometry)?;
         let mut occupied = [0; 4];
         for (index, user) in self.users.iter().enumerate() {
-            live(registry, user.peer)?;
+            let revision = live(registry, user.peer)?;
             let id = self.route.identity;
             if user.peer.spec.vif != self.route.vif
                 || !unicast(user.peer.spec.address)
@@ -242,10 +243,29 @@ impl Request<'_> {
                 }
                 *used |= new;
             }
-            member(index, user, footprint);
+            visit(
+                index,
+                Member {
+                    peer: user.peer,
+                    revision,
+                    scope: user.scope,
+                    footprint,
+                    rates: user.rates,
+                },
+            );
         }
-        self.encode(first, count)
+        let (bytes, len) = self.encode(first, count)?;
+        Ok(Prepared {
+            route: self.route,
+            generation: self.generation,
+            trigger: self.trigger,
+            count,
+            timeout_ns: self.timeout_ns,
+            bytes,
+            len,
+        })
     }
+
     fn encode(&self, first: &User<'_>, count: usize) -> Result<([u8; MAX_BYTES], usize), Error> {
         let mut bytes = [0; MAX_BYTES];
         let len = match self.trigger {
@@ -544,7 +564,8 @@ pub struct Observation<T> {
 /// There is no wire serial to distinguish two commands with identical peers.
 #[derive(Debug)]
 pub struct Transaction {
-    prepared: Prepared,
+    prepared: Option<Prepared>,
+    members: [Option<Member>; MAX_PEERS],
     phase: Phase,
     published: Option<Stamp>,
     last: Option<Stamp>,
@@ -552,40 +573,59 @@ pub struct Transaction {
 }
 
 impl Transaction {
-    /// Reserve a fully qualified request.
+    /// Empty retained transaction storage. Allocate or embed it in the
+    /// existing process-context owner; do not construct it on the hot path.
+    pub const EMPTY: Self = Self {
+        prepared: None,
+        members: [None; MAX_PEERS],
+        phase: Phase::Retired,
+        published: None,
+        last: None,
+        feedback: None,
+    };
+
+    fn header(&self) -> Result<&Prepared, Error> {
+        self.prepared.as_ref().ok_or(Error::Phase)
+    }
+
+    /// Reserve directly in the original retained storage, without returning
+    /// a complete transaction by value. No active or unfenced owner is
+    /// replaced. Failed validation leaves the slot retired.
+    ///
     /// # Errors
-    /// Invalid admission, capabilities, identity, geometry or wire field.
+    /// Invalid admission, capabilities, identity, geometry, wire field or phase.
     pub fn reserve(
+        &mut self,
         request: Request<'_>,
         services: &Services,
         registry: &Registry<'_>,
-    ) -> Result<Self, Error> {
-        let mut transaction = Self {
-            prepared: Prepared {
-                route: request.route,
-                generation: request.generation,
-                trigger: request.trigger,
-                members: [None; MAX_PEERS],
-                timeout_ns: request.timeout_ns,
-                bytes: [0; MAX_BYTES],
-                len: 0,
-            },
-            phase: Phase::Reserved,
-            published: None,
-            last: None,
-            feedback: None,
+    ) -> Result<(), Error> {
+        if self.phase != Phase::Retired {
+            return Err(Error::Phase);
+        }
+        if self
+            .prepared
+            .as_ref()
+            .is_some_and(|old| request.generation <= old.generation)
+        {
+            return Err(Error::Identity);
+        }
+        self.members.fill(None);
+        let prepared = match request.validate(services, registry, |index, member| {
+            self.members[index] = Some(member);
+        }) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.members.fill(None);
+                return Err(error);
+            }
         };
-        let (bytes, len) = request.validate(services, registry, |index, user, footprint| {
-            transaction.prepared.members[index] = Some(Member {
-                peer: user.peer,
-                scope: user.scope,
-                footprint,
-                rates: user.rates,
-            });
-        })?;
-        transaction.prepared.bytes = bytes;
-        transaction.prepared.len = len;
-        Ok(transaction)
+        self.prepared = Some(prepared);
+        self.phase = Phase::Reserved;
+        self.published = None;
+        self.last = None;
+        self.feedback = None;
+        Ok(())
     }
 
     /// Revalidate the original snapshot immediately before publication.
@@ -600,25 +640,16 @@ impl Transaction {
         if self.phase != Phase::Reserved {
             return Err(Error::Phase);
         }
-        let prepared = &self.prepared;
-        let mut same = request.route == prepared.route
-            && request.generation == prepared.generation
-            && request.trigger == prepared.trigger
-            && request.timeout_ns == prepared.timeout_ns
-            && request.users.len() == prepared.members.iter().flatten().count();
-        let (bytes, len) = request.validate(services, registry, |index, user, footprint| {
-            same &= prepared.members[index].as_ref().is_some_and(|original| {
-                original.peer == user.peer
-                    && original.scope == user.scope
-                    && original.footprint == footprint
-                    && original.rates == user.rates
-            });
+        let mut same = true;
+        let prepared = request.validate(services, registry, |index, member| {
+            same &= self.members[index] == Some(member);
         })?;
-        if !same || bytes != prepared.bytes || len != prepared.len {
+        if !same || prepared != *self.header()? {
             return Err(Error::Identity);
         }
         self.phase = Phase::Armed;
-        Ok(&self.prepared.bytes[..self.prepared.len])
+        let prepared = self.header()?;
+        Ok(&prepared.bytes[..prepared.len])
     }
 
     /// Record actual transport publication; uncertain submission requires draining.
@@ -652,17 +683,20 @@ impl Transaction {
         vdev: u32,
         registry: &Registry<'_>,
     ) -> Result<u64, Error> {
-        if ingress.route != self.prepared.route
-            || ingress.generation != self.prepared.generation
+        let prepared = self.header()?;
+        if ingress.route != prepared.route
+            || ingress.generation != prepared.generation
             || vdev != ingress.route.vif.vdev
         {
             return Err(Error::Identity);
         }
-        for member in self.prepared.members.iter().flatten() {
-            live(registry, member.peer)?;
+        for member in self.members.iter().flatten() {
+            if live(registry, member.peer)? != member.revision {
+                return Err(Error::Identity);
+            }
         }
         let elapsed = self.elapsed(ingress.stamp)?;
-        if self.expire_after(elapsed) {
+        if self.expire_after(elapsed)? {
             return Err(Error::Expired);
         }
         Ok(elapsed)
@@ -678,12 +712,12 @@ impl Transaction {
         Ok(elapsed)
     }
 
-    const fn expire_after(&mut self, elapsed: u64) -> bool {
-        if elapsed <= self.prepared.timeout_ns.get() {
-            return false;
+    fn expire_after(&mut self, elapsed: u64) -> Result<bool, Error> {
+        if elapsed <= self.header()?.timeout_ns.get() {
+            return Ok(false);
         }
         self.phase = Phase::Drain;
-        true
+        Ok(true)
     }
 
     /// Check the original publication deadline even if firmware is silent.
@@ -695,12 +729,11 @@ impl Transaction {
             return Err(Error::Phase);
         }
         let elapsed = self.elapsed(now)?;
-        Ok(self.expire_after(elapsed))
+        self.expire_after(elapsed)
     }
 
     fn contains(&self, address: [u8; 6]) -> bool {
-        self.prepared
-            .members
+        self.members
             .iter()
             .flatten()
             .any(|member| member.peer.spec.address == address)
@@ -722,7 +755,7 @@ impl Transaction {
         if event.peers().any(|address| !self.contains(address)) {
             return Err(Error::Identity);
         }
-        let ended = match self.prepared.trigger {
+        let ended = match self.header()?.trigger {
             Trigger::Su(su) => {
                 let count = u32::from(su.count.get());
                 if event.mu
@@ -740,7 +773,7 @@ impl Transaction {
             Trigger::Mu => {
                 if !event.mu
                     || usize::try_from(event.remaining_mu).map_err(|_| Error::Progress)?
-                        > self.prepared.members.iter().flatten().count()
+                        > self.header()?.count
                     || self
                         .feedback
                         .is_some_and(|old| event.remaining_mu > old.remaining_mu)
@@ -805,7 +838,8 @@ impl Transaction {
     /// # Errors
     /// Wrong original identity or lifecycle phase.
     pub fn fenced(&mut self, route: Route, generation: NonZeroU64) -> Result<(), Error> {
-        if route != self.prepared.route || generation != self.prepared.generation {
+        let prepared = self.header()?;
+        if route != prepared.route || generation != prepared.generation {
             return Err(Error::Identity);
         }
         if !matches!(self.phase, Phase::FeedbackEnded | Phase::Drain) {
