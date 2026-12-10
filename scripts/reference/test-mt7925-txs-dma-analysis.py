@@ -6,7 +6,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-analyze = runpy.run_path(str(Path(__file__).with_name("mt7925-txs-dma-analysis.py")))["analyze"]
+module = runpy.run_path(str(Path(__file__).with_name("mt7925-txs-dma-analysis.py")))
+analyze = module["analyze"]
+clock_hypotheses = module["clock_hypotheses"]
 GROUP = "wr_txs_123"
 WORDS = [0x8000, 0, 0x10000, 0x03000000, 0x1234, 0x82000000,
          0xffffffff, 0xffff8888, *([0xdeadbeef] * 4)]
@@ -59,6 +61,23 @@ class RawDMAWitnessTests(unittest.TestCase):
             path = Path(directory) / "trace.txt"
             path.write_text(content)
             return analyze(path)
+
+    def test_clock_hypotheses_wrap_and_distinct_original_formats(self):
+        rows = []
+        for tick, delay in [(0x1fffffe, 2), (0x1ffffff, 4), (0, 9), (1, 1)]:
+            words = WORDS.copy()
+            words[2] = (words[2] & ~0xffff) | delay
+            words[4] = (32*(tick+delay)+123) & 0x3fffffff
+            words[5] = tick
+            rows.append(dict(words=words, phase="small", host_us=1000+32*delay,
+                             request_host_us=500))
+        result = clock_hypotheses(rows, rows)
+        offsets = result["traffic_clock_offsets"]["0/0"]["candidate_scales"]
+        self.assertEqual(offsets[32]["spread"], 0)
+        self.assertGreater(offsets[16]["spread"], 0)
+        self.assertGreater(offsets[64]["spread"], 0)
+        self.assertEqual(result["descriptor_gap_residuals"][32]["minimum"], 500)
+        self.assertEqual(result["descriptor_gap_residuals"][32]["maximum"], 500)
 
     def test_exact_record_offsets_and_cross_cpu_overlap(self):
         events = [

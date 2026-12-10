@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+from statistics import median
 
 EVENT = re.compile(
     r"^\s*(.*?)\s+\[(\d+)\]\s+\S+\s+(\d+)\.(\d{6}): (\w+): (.*)$"
@@ -25,6 +26,40 @@ def fields(line):
 def txs_header(word):
     # Same hardware classification as the raw PCIe RX check.
     return word >> 27 == 0 and ((word >> 16) & 0x380f) != 0x3801
+
+
+def clock_hypotheses(records, joins):
+    # Candidate clock arithmetic only. Group by original hardware band,
+    # format and independently marked traffic phase; do not extend a
+    # device clock through authentication/reset. Front-code interpretation
+    # on format one is only a comparison hypothesis, not a decoded body.
+    groups = defaultdict(list)
+    for row in records:
+        if row["phase"] in ("small", "large"):
+            words = row["words"]
+            groups[(words[2] >> 28 & 3, words[0] >> 23 & 3)].append(row)
+    result = {}
+    modulus = 1 << 30
+    def relative(value, first):
+        return (value - first + modulus // 2) % modulus - modulus // 2
+    for (band, fmt), rows in groups.items():
+        scales = {}
+        for scale in (0, 16, 32, 64):
+            offsets = [r["words"][4] - 32*(r["words"][5] & 0x1ffffff)
+                       - scale*(r["words"][2] & 0xffff) for r in rows]
+            centered = [relative(value, offsets[0]) for value in offsets]
+            scales[scale] = dict(spread=max(centered)-min(centered),
+                                 relative_min=min(centered), relative_max=max(centered))
+        result[f"{band}/{fmt}"] = dict(records=len(rows), candidate_scales=scales)
+    host = {}
+    for scale in (1, 8, 16, 32, 64):
+        residuals = [r["host_us"] - r["request_host_us"]
+                     - scale*(r["words"][2] & 0xffff) for r in joins]
+        if residuals:
+            host[scale] = dict(records=len(residuals), minimum=min(residuals),
+                               median=median(residuals), maximum=max(residuals),
+                               negative=sum(r < 0 for r in residuals))
+    return dict(traffic_clock_offsets=result, descriptor_gap_residuals=host)
 
 
 def analyze(path):
@@ -176,6 +211,7 @@ def analyze(path):
         request_report_pairs={f"{a}->{b}": count for (a, b), count in
             Counter((r["requested_format"], r["report_format"]) for r in joins).items()},
         unmatched_requests=sum(map(len, pending.values())),
+        clock_hypotheses=clock_hypotheses(records, joins),
     )
 
 
