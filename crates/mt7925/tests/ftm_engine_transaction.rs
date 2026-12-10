@@ -896,7 +896,7 @@ use wireless_mac80211::{
 use wireless_mt7925::{
     ftm::{
         TimingReport,
-        admission::{BindingError, FrameBinding},
+        admission::{BindingError, FeedbackError, FrameBinding},
     },
     mac_rx,
 };
@@ -905,13 +905,14 @@ struct BindingFixture {
     rx: mac_rx::Metadata,
     frame: Ftm<'static>,
     feedback: Ftm<'static>,
+    feedback_rx: mac_rx::Metadata,
     input: ReportInput,
     expected: Expectation,
 }
 
 fn binding_fixture() -> Result<BindingFixture, String> {
     // Original first two NZPjJa receive frames and raw timing report.
-    let records = &include_bytes!("ftm/native-burst.bin")[2..];
+    let records = &include_bytes!("ftm/native-burst.bin")[3..];
     let (len, rest) = records.split_first_chunk::<2>().ok_or("length")?;
     let (raw, rest) = rest
         .split_at_checked(usize::from(u16::from_le_bytes(*len)))
@@ -967,6 +968,7 @@ fn binding_fixture() -> Result<BindingFixture, String> {
         rx,
         frame,
         feedback,
+        feedback_rx: next_rx,
         input,
         expected,
     })
@@ -1049,6 +1051,7 @@ fn retired_report_is_attributed_once_to_original_frame_and_shared_feedback_owner
         rx,
         frame,
         feedback,
+        feedback_rx,
         input,
         expected,
     } = binding_fixture()?;
@@ -1077,16 +1080,171 @@ fn retired_report_is_attributed_once_to_original_frame_and_shared_feedback_owner
         ..expected.id
     };
     assert!(matches!(
-        pending.accept(foreign, capture, received, feedback),
-        Err(CorrelationError::Identity)
+        pending.accept(foreign, capture, received, &feedback_rx, feedback),
+        Err(FeedbackError::Correlation(CorrelationError::Identity))
     ));
-    let feedback = pending
-        .accept(expected.id, capture, received, feedback)
+    pending
+        .accept(expected.id, capture, received, &feedback_rx, feedback)
         .map_err(|e| format!("{e:?}"))?;
+    let feedback = pending.report().ok_or("correlated report")?;
     assert_eq!(feedback.provenance(), (expected, capture));
     assert!(matches!(
-        pending.accept(expected.id, capture, received, feedback.frame()),
-        Err(CorrelationError::Duplicate)
+        pending.accept(
+            expected.id,
+            capture,
+            received,
+            &feedback_rx,
+            feedback.frame()
+        ),
+        Err(FeedbackError::Correlation(CorrelationError::Duplicate))
     ));
+    Ok(())
+}
+
+fn terminal_fixture() -> Result<(BindingFixture, Stamp, Stamp), String> {
+    use wireless_mt7925::ftm::{PhyTimingInput, correction::TableAdjustment};
+
+    let mut data = &include_bytes!("ftm/native-burst.bin")[..];
+    while let Some((header, rest)) = data.split_first_chunk::<3>() {
+        data = rest;
+        let mut last = None;
+        for _ in 0..header[1] {
+            let (len, rest) = data.split_first_chunk::<2>().ok_or("length")?;
+            let (raw, rest) = rest
+                .split_at_checked(usize::from(u16::from_le_bytes(*len)))
+                .ok_or("frame")?;
+            let (tmr, rest) = rest.split_first_chunk::<48>().ok_or("TMR")?;
+            let (timing, rest) = rest.split_first_chunk::<55>().ok_or("timing")?;
+            data = rest;
+            last = Some((raw, tmr, timing));
+        }
+        if header[2] == 0 {
+            continue;
+        }
+        let (raw, tmr, timing) = last.ok_or("last measurement")?;
+        let (times, rest) = data.split_first_chunk::<16>().ok_or("terminal times")?;
+        let (len, rest) = rest.split_first_chunk::<2>().ok_or("terminal length")?;
+        let next = rest
+            .get(..usize::from(u16::from_le_bytes(*len)))
+            .ok_or("terminal frame")?;
+        let rx = mac_rx::parse(raw.chunks(7)).map_err(|e| format!("{e:?}"))?;
+        let feedback_rx = mac_rx::parse(next.chunks(7)).map_err(|e| format!("{e:?}"))?;
+        let frame = Ftm::parse(Frame::parse(&raw[rx.offset..]).map_err(|e| format!("{e:?}"))?)
+            .map_err(|e| format!("{e:?}"))?;
+        let feedback =
+            Ftm::parse(Frame::parse(&next[feedback_rx.offset..]).map_err(|e| format!("{e:?}"))?)
+                .map_err(|e| format!("{e:?}"))?;
+        let report = TimingReport::parse(Span::linear(tmr))
+            .map_err(|e| format!("{e:?}"))?
+            .input();
+        let mut words = [0; 8];
+        for (dst, bytes) in words.iter_mut().zip(timing[..32].as_chunks::<4>().0) {
+            *dst = u32::from_le_bytes(*bytes);
+        }
+        let input = ReportInput {
+            report,
+            phy: PhyTimingInput {
+                words: words[..7].try_into().map_err(|_| "PHY")?,
+                width_config: words[7],
+            },
+            physical: 0,
+            ancillary: [16_842_752, 2_149_549_928, 537_005_056],
+            table: TableAdjustment::from_gate(timing[34], None).ok_or("table")?,
+            bias: i32::from_le_bytes(timing[35..39].try_into().map_err(|_| "bias")?),
+        };
+        let mut expected = binding_fixture()?.expected;
+        expected.dialog = frame.dialog().ok_or("last dialog")?;
+        expected.started.ticks = 2_721_166_145_277;
+        let received = Stamp {
+            clock: expected.started.clock,
+            ticks: u64::from_le_bytes(times[..8].try_into().map_err(|_| "arrival")?),
+        };
+        let finished = Stamp {
+            clock: expected.started.clock,
+            ticks: u64::from_le_bytes(times[8..].try_into().map_err(|_| "end")?),
+        };
+        return Ok((
+            BindingFixture {
+                rx,
+                frame,
+                feedback,
+                feedback_rx,
+                input,
+                expected,
+            },
+            received,
+            finished,
+        ));
+    }
+    Err("terminal capture absent".into())
+}
+
+#[test]
+fn feedback_without_timing_report_can_arrive_before_preceding_engine_retires() -> Result<(), String>
+{
+    let (
+        BindingFixture {
+            rx,
+            frame,
+            feedback,
+            feedback_rx,
+            input,
+            expected,
+        },
+        received,
+        finished,
+    ) = terminal_fixture()?;
+    assert_eq!(frame.dialog().map(NonZeroU8::get), Some(23));
+    assert_eq!(feedback.dialog(), None);
+    assert_eq!(finished.elapsed_ns(received), Some(2_016));
+    let mut device = Device::new();
+    let owner = device.verify_owner().map_err(|e| format!("{e:?}"))?;
+    let mut binding = FrameBinding::new(owner, expected, rx.channel, &rx, frame, input.report)
+        .map_err(|e| format!("{e:?}"))?;
+    let mut tx =
+        ReportTransaction::new(owner, input, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .map_err(|_| "report transaction")?;
+    assert_eq!(
+        tx.advance(&mut device, NonZeroU32::MIN)
+            .map_err(|e| format!("{e:?}"))?,
+        ReportProgress::Pending
+    );
+    let capture = Capture {
+        id: expected.id,
+        received,
+        validity: [Validity::Unknown; 2],
+        clock: PairClock::Unknown,
+    };
+    let mut bad = feedback_rx;
+    bad.raw[3] |= 1 << 24;
+    assert_eq!(
+        binding.accept_feedback(expected.id, capture, received, &bad, feedback),
+        Err(FeedbackError::Receive)
+    );
+    binding
+        .accept_feedback(expected.id, capture, received, &feedback_rx, feedback)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        binding.accept_feedback(expected.id, capture, received, &feedback_rx, feedback),
+        Err(FeedbackError::Correlation(CorrelationError::Duplicate))
+    );
+    assert!(matches!(
+        tx.advance(&mut device, NonZeroU32::MAX)
+            .map_err(|e| format!("{e:?}"))?,
+        ReportProgress::Complete(_)
+    ));
+    let retired = tx.retire(&mut device).map_err(|e| format!("{e:?}"))?;
+    let (measurement, _, mut retained) = binding
+        .attribute(retired, expected.id)
+        .map_err(|e| format!("{e:?}"))?
+        .into_parts();
+    assert_eq!(measurement.input, input);
+    let report = retained.report().ok_or("early feedback lost")?;
+    assert_eq!(report.provenance(), (expected, capture));
+    assert_eq!(report.frame(), feedback);
+    assert_eq!(
+        retained.accept(expected.id, capture, finished, &feedback_rx, feedback),
+        Err(FeedbackError::Correlation(CorrelationError::Duplicate))
+    );
     Ok(())
 }
