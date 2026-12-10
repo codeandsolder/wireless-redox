@@ -42,17 +42,34 @@ VDEV retains the unpublished send and does not commit the advertisement.
 The original transport decodes 0x48005 on the acknowledged WMI service and
 stamps the VIF incarnation, acknowledged VDEV TX revision and boot-specific
 ordered ingress sequence before deferred dispatch. Per-route observations
-consume each stamp at most once. The source floor advances while the
-original transport lock is held through publication, rejecting reports
-captured between arming and the doorbell. The AP frontend must retain the
-original logical ticket at ingress, serialize partner routes and verify
-physical event-stream attribution; a host sequence is not a firmware serial.
+consume each stamp at most once. At the actual source CE doorbell the
+native controller holds the existing shared peer-group ingress lock,
+samples the current original AP identity and ingress floor of each partner
+under its individual radio lock, then takes the source transport lock.
+Every floor must match the armed route's boot, VDEV revision, hardware
+selector, BSSID and MLD. Missing, duplicate, foreign and stale samples
+reject publication. This excludes events stamped before the doorbell on
+any original route; it cannot establish when firmware generated an event.
+The AP frontend must retain the original logical ticket at ingress and
+establish physical producer/event-stream attribution; a host sequence is
+not a firmware serial.
 Zero-TSF expiry needs independently attributed deadline evidence. The reset
 retirement API requires the platform device-drain proof to cover every
 original participating physical boot, including after abandonment. This is
 terminal for the old AP authority, not a logical rollback. Ordinary live
 reuse requires an independently established producer/event-stream fence;
 WMI echo alone does not establish one.
+
+The native AP adapter borrows the original unpublished replacement
+template under its exact AP update ticket, inventory binding, IEEE link,
+VDEV and BSSID. Qualification checks the complete original cohort's TTLM
+elements, RNR partner membership and advertised disable state, and
+consistent partner channels across reporting APs. The resulting borrowed
+proof is required both at credit reservation and CE publication and is
+bound to the original armed transport stamps, not a cached boolean or a
+logical ticket alone. Keep the actual immutable template owners and AP
+serialization through the doorbell. The proof is not an over-air beacon
+receipt, RF grant, or confirmation of a disabled-link side effect.
 
 The concrete kernel HTC controller now provides arm, prepare/map, publish
 and cancel operations, and forwards typed ingress via the service adapter.
