@@ -226,3 +226,24 @@ to be retained on later worker passes. Thus a missing firmware response
 can be distinguished from absent service advertisement or a command
 that was never published, without waiting for an optional report.
 The original prepared/cancelled command never constitutes publication.
+
+### Terminal download receipts
+
+The original QMI transfer cursor now seals a receipt only for a
+correlated terminal result: its actual published Ticket (including
+service incarnation), firmware result, successful cumulative wire
+extent and acknowledged segment count. Cancellation, stale responses,
+partial success, malformed replies and uncertain publication cannot
+manufacture a terminal receipt. Explicit rejection records the
+preceding acknowledged prefix, not the rejected segment or full source.
+For EEPROM the successful extent is the nominal protocol request
+extent, not host-provided calibration bytes.
+
+The acknowledged board allocation retains its own terminal receipt;
+all four terminal host/EEPROM calibration outcomes carry their
+respective receipt in CalibrationState. Missing, not requested and
+pending remain distinct. The entire attempted host calibration is
+retained on optional rejection, with the receipt identifying the exact
+acknowledged prefix. No result or extent is equated to applied RF
+calibration. Later provenance consumers borrow original bytes and
+receipts without reopening or reconstructing a transaction.

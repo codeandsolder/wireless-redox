@@ -10,7 +10,7 @@ use wireless_ath12k::{
     firmware_memory::{Bus, FixedLayout, Reservation, Reservations, Span},
     platform_lifecycle::{Inventory, MAX_DEVICES},
     qmi::{Datagram, FirmwareResult, Header, Kind, MemoryGrant, MemoryType, MessageId},
-    qmi_download::{BoardKind, File, MAX_DATAGRAM_BYTES},
+    qmi_download::{BoardKind, CHUNK_BYTES, File, MAX_DATAGRAM_BYTES},
     qmi_group::{Group, Member},
     qmi_session::{self, Endpoint, Identity, Ticket},
     qmi_target::Image,
@@ -204,13 +204,15 @@ static BAD_CAL: [u8; 0xf800] = {
 };
 static QCN_BOARD: [u8; 0x18800] = raw(2, 0x13);
 
-fn finish_file(boot: &mut Boot<&[u8]>, payload: &[u8]) -> Result<(), String> {
+fn finish_file(boot: &mut Boot<&[u8]>, payload: &[u8]) -> Result<Ticket, String> {
     let mut out = vec![0; MAX_DATAGRAM_BYTES];
+    let mut last = None;
     while boot.file_active() {
         let (ticket, _) = check(boot.prepare_file(&mut out))?;
         accept(boot, ticket, payload)?;
+        last = Some(ticket);
     }
-    Ok(())
+    last.ok_or_else(|| "no file transfer".into())
 }
 
 fn file(boot: &mut Boot<&'static [u8]>, kind: BoardKind) -> Result<(), String> {
@@ -224,7 +226,7 @@ fn file(boot: &mut Boot<&'static [u8]>, kind: BoardKind) -> Result<(), String> {
         kind,
         bytes,
     }))?;
-    finish_file(boot, GOOD)
+    finish_file(boot, GOOD).map(|_| ())
 }
 
 fn validate_optional_board(boot: &mut Boot<&'static [u8]>) -> Result<(), String> {
@@ -415,13 +417,19 @@ fn fixed_layout_eeprom_selection_and_optional_calibration_rejection() -> Result<
     accept(&mut boot, ticket, DENIED)?;
     assert_eq!(boot.phase(), Phase::M3);
     let provenance = check(boot.board_provenance())?.ok_or("missing board")?;
+    let CalibrationState::EepromRejected(receipt) = provenance.calibration else {
+        return Err("missing EEPROM rejection receipt".into());
+    };
+    assert_eq!(receipt.ticket(), ticket);
     assert_eq!(
-        provenance.calibration,
-        CalibrationState::EepromRejected(FirmwareResult {
+        receipt.result(),
+        FirmwareResult {
             result: 1,
             error: 23
-        })
+        }
     );
+    assert_eq!(receipt.acknowledged_bytes(), 0);
+    assert_eq!(receipt.acknowledged_segments(), 0);
     assert!(provenance.profile.calibration().is_none());
     assert_eq!(
         boot.calibration_rejection(),
@@ -826,6 +834,14 @@ fn original_calibration_pair_is_validated_and_retained_until_boot_end() -> Resul
     assert_eq!(before.origin, ORIGIN);
     assert_eq!(before.target.board, 0xff);
     assert_eq!(before.calibration, CalibrationState::Pending);
+    let board_bytes = u32::try_from(IPQ_BOARD.len()).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(before.board_receipt.acknowledged_bytes(), board_bytes);
+    assert_eq!(
+        before.board_receipt.acknowledged_segments(),
+        board_bytes.div_ceil(u32::from(CHUNK_BYTES))
+    );
+    assert_eq!(before.board_receipt.result().result, 0);
+    let board_receipt = before.board_receipt;
     assert!(core::ptr::eq(
         before.profile.board().bytes(),
         IPQ_BOARD.as_slice()
@@ -879,9 +895,21 @@ fn original_calibration_pair_is_validated_and_retained_until_boot_end() -> Resul
             .calibration,
         CalibrationState::Pending
     );
-    finish_file(&mut boot, GOOD)?;
+    let terminal = finish_file(&mut boot, GOOD)?;
     let after = check(boot.board_provenance())?.ok_or("missing board")?;
-    assert_eq!(after.calibration, CalibrationState::HostAcknowledged);
+    let CalibrationState::HostAcknowledged(receipt) = after.calibration else {
+        return Err("missing calibration acknowledgment".into());
+    };
+    let calibration_bytes = u32::try_from(IPQ_CAL.len()).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(receipt.ticket(), terminal);
+    assert_ne!(receipt.ticket(), ticket);
+    assert_eq!(receipt.result().result, 0);
+    assert_eq!(receipt.acknowledged_bytes(), calibration_bytes);
+    assert_eq!(
+        receipt.acknowledged_segments(),
+        calibration_bytes.div_ceil(u32::from(CHUNK_BYTES))
+    );
+    assert_eq!(after.board_receipt, board_receipt);
     assert!(core::ptr::eq(
         after.profile.board().bytes(),
         IPQ_BOARD.as_slice()
@@ -897,7 +925,11 @@ fn original_calibration_pair_is_validated_and_retained_until_boot_end() -> Resul
     let (ticket, _) = check(boot.prepare_image(Image::RemoteprocM3, &mut out))?;
     accept(&mut boot, ticket, GOOD)?;
     let later = check(boot.board_provenance())?.ok_or("missing board")?;
-    assert_eq!(later.calibration, CalibrationState::HostAcknowledged);
+    assert_eq!(
+        later.calibration,
+        CalibrationState::HostAcknowledged(receipt)
+    );
+    assert_eq!(later.board_receipt, board_receipt);
     assert_eq!(
         later
             .profile
@@ -917,15 +949,25 @@ fn rejected_host_bytes_are_retained_without_claiming_application() -> Result<(),
         kind: BoardKind::Calibration,
         bytes: &IPQ_CAL,
     }))?;
-    finish_file(&mut boot, DENIED)?;
+    let mut out = vec![0; MAX_DATAGRAM_BYTES];
+    let (first, _) = check(boot.prepare_file(&mut out))?;
+    accept(&mut boot, first, GOOD)?;
+    let rejected = finish_file(&mut boot, DENIED)?;
     let provenance = check(boot.board_provenance())?.ok_or("missing board")?;
+    let CalibrationState::HostRejected(receipt) = provenance.calibration else {
+        return Err("missing rejection receipt".into());
+    };
+    assert_eq!(receipt.ticket(), rejected);
+    assert_ne!(receipt.ticket(), first);
     assert_eq!(
-        provenance.calibration,
-        CalibrationState::HostRejected(FirmwareResult {
+        receipt.result(),
+        FirmwareResult {
             result: 1,
             error: 23
-        })
+        }
     );
+    assert_eq!(receipt.acknowledged_bytes(), u32::from(CHUNK_BYTES));
+    assert_eq!(receipt.acknowledged_segments(), 1);
     assert_eq!(
         provenance
             .profile
