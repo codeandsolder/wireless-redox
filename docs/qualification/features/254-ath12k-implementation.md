@@ -1,5 +1,12 @@
 # Standalone sounding and CV/CQI interface (#324, parent #254)
 
+The subsequent #254 target-ABI recovery supersedes the earlier
+unknown nested-tag and raw-status assumptions below. See
+[exact public schema and firmware evidence](254-ath12k-live.md).
+The current implementation uses CV 0x490 and CQI 0x4b5, typed
+completion semantics, valid-only borrowed peer samples, and a
+correlated ring-configuration acknowledgement.
+
 ## Source qualification
 
 Stock 067 host modules on Acer under
