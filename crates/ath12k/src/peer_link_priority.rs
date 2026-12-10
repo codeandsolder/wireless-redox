@@ -130,6 +130,7 @@ pub struct Request<'a> {
 }
 
 /// Original shared topology, mapping authority and requested wire projection.
+#[derive(Debug)]
 pub struct Projection<'a> {
     /// Original association owner.
     pub association: &'a link_reconfiguration::Authority,
