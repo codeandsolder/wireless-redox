@@ -290,6 +290,18 @@ impl<B: AsRef<[u8]>> Transfer<B> {
         self.receipt.map(|receipt| (self.file, receipt))
     }
 
+    /// Borrow the original terminal receipt and complete attempted host
+    /// allocation. EEPROM has no host bytes. No receipt is fabricated for
+    /// cancellation or ambiguous publication.
+    pub(crate) fn terminal_source(&self) -> Option<(Receipt, Option<&B>)> {
+        let receipt = self.receipt?;
+        let source = match &self.file {
+            File::Board { bytes, .. } | File::Ini(bytes) => Some(bytes),
+            File::Eeprom { .. } => None,
+        };
+        Some((receipt, source))
+    }
+
     /// Only a complete or explicitly rejected correlated response seals a
     /// terminal receipt. Faulted and uncertain transfers have no receipt.
     #[must_use = "do not infer acknowledgment from a fault"]
