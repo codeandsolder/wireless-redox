@@ -630,7 +630,7 @@ fn stock_profile_retains_extended_records_and_marker_without_fabricating_fields(
     let Value::Rate(stock_rate) = rate.value else {
         return Err("stock rate".into());
     };
-    assert_eq!(stock_rate.stock_ru_encoding(), Some(1));
+    assert_eq!(stock_rate.ru_encoding(), Some(1));
     assert_eq!(stock_rate.ru_range(), None);
     assert_eq!(stock_rate.response_type_valid(), None);
     assert_eq!(rate.tlv.value.len(), 32);
@@ -740,7 +740,9 @@ fn actual_wave7_wbe_reports_distinguish_frequency_and_preserve_extended_records(
         let [user, rate, ack, completion, common, scheduler] = records.as_slice() else {
             return Err("wrong original record sequence".into());
         };
-        assert_eq!(user.value, Value::Opaque);
+        let Value::WbeUserCommon(user) = user.value else {
+            return Err("original user common absent".into());
+        };
         assert_eq!(scheduler.value, Value::Opaque);
         assert_eq!(
             records
@@ -768,8 +770,20 @@ fn actual_wave7_wbe_reports_distinguish_frequency_and_preserve_extended_records(
         assert_eq!(rate.profile, Profile::Wave7Wbe);
         assert_eq!(rate.user, PeerTid { peer: 2, tid });
         assert_eq!(rate.rate.0, 0xc003_0201);
-        assert_eq!(rate.response_type_valid(), None);
-        assert_eq!(rate.ru_range(), None);
+        assert_eq!(rate.response_type_valid(), Some(false));
+        assert_eq!(rate.ru_encoding(), Some(0));
+        assert_eq!(rate.ru_range(), Some(Ru { start: 0, end: 0 }));
+        assert_eq!(rate.extended_flags, Some(1));
+        assert_eq!(user.user, rate.user);
+        assert!(!user.delayed_ba());
+        assert_eq!(user.delayed_data_ppdu(), None);
+        assert_eq!(user.data_ppdu_raw, ppdu);
+        let timing = common.timing.ok_or("original WBE timing absent")?;
+        assert_eq!(
+            timing.phy_tx_us,
+            if status == Status::Ok { 508 } else { 514 }
+        );
+        assert!(u32::from(timing.phy_tx_us) < common.fes_us);
         assert_eq!(completion.user, rate.user);
         assert_eq!(completion.status, status);
         assert_eq!(completion.tried, 1);
@@ -818,6 +832,103 @@ fn actual_wbe_timeout_and_followup_are_observations_not_accounting_or_seals() ->
     };
     assert_eq!(extra.tlv.tag(), 20);
     assert_eq!(extra.tlv.value.len(), 24);
-    assert_eq!(extra.value, Value::Opaque);
+    let Value::MloNotification(notification) = extra.value else {
+        return Err("original MLO notification absent".into());
+    };
+    assert_eq!(notification.schedule().id, 0x11);
+    assert_eq!(notification.schedule().ring, 0);
+    assert_eq!(notification.reference_us, 0xaa45_9950);
+    assert_eq!(notification.ppdu_us(), 540);
+    assert_eq!(notification.nstr_station(), None);
+    Ok(())
+}
+
+#[test]
+fn actual_mlo_data_and_duplicate_ack_preserve_distinct_physical_sources() -> Test {
+    use wireless_ath12k::ppdu_telemetry::wbe::Schedule;
+
+    let full = checked(Report::parse(
+        Profile::Wave7Wbe,
+        include_bytes!("fixtures/wbe-ppdu-ipq5332-mlo-data.bin"),
+    ))?;
+    let ipq = checked(Report::parse(
+        Profile::Wave7Wbe,
+        include_bytes!("fixtures/wbe-ppdu-ipq5332-mlo-ack.bin"),
+    ))?;
+    let qcn = checked(Report::parse(
+        Profile::Wave7Wbe,
+        include_bytes!("fixtures/wbe-ppdu-qcn6432-mlo-ack.bin"),
+    ))?;
+    assert_eq!(full.header().ppdu, 0x2790);
+    assert_eq!(ipq.header().ppdu, full.header().ppdu);
+    assert_eq!(qcn.header().ppdu, full.header().ppdu);
+    let records = full.iter().collect::<Vec<_>>();
+    let [user, rate, completion, common, response, scheduler] = records.as_slice() else {
+        return Err("wrong original data report shape".into());
+    };
+    let Value::WbeUserCommon(user) = user.value else {
+        return Err("missing user common".into());
+    };
+    let Value::Rate(rate) = rate.value else {
+        return Err("missing rate".into());
+    };
+    let Value::Completion(completion) = completion.value else {
+        return Err("missing completion".into());
+    };
+    let Value::Common(common) = common.value else {
+        return Err("missing common".into());
+    };
+    let Value::MloResponse(response) = response.value else {
+        return Err("missing MLO response".into());
+    };
+    assert_eq!(user.user, PeerTid { peer: 5, tid: 0 });
+    assert_eq!(user.user, completion.user);
+    assert_eq!(user.user, rate.user);
+    assert_eq!(user.frame_control, 0x4288);
+    assert_eq!(user.scheduled_mpdus(), 1);
+    assert!(!user.multicast());
+    assert!(!user.delayed_ba());
+    assert_eq!(user.delayed_data_ppdu(), None);
+    assert_eq!(rate.extended_flags, Some(0x0001_0001));
+    assert_eq!(completion.status, Status::Ok);
+    assert_eq!((completion.tried, completion.succeeded), (1, 1));
+    assert_eq!(common.channel, PhyChannel::FrequencyMhz(2412));
+    assert_eq!(common.fes_us, 330);
+    let timing = common.timing.ok_or("missing WBE airtime")?;
+    assert_eq!(timing.phy_tx_us, 149);
+    assert_eq!(timing.start(common.start_us), 0x5272_8b62);
+    assert_eq!(response.ppdu_us(), 143);
+    assert_eq!(response.response_us(), 40);
+    assert_eq!(response.self_schedule(), 0x2790);
+    assert_eq!(response.partner(), None);
+    // Different scheduling namespaces: never turn numerical coincidence
+    // into an identity mapping.
+    assert_ne!(
+        Schedule {
+            id: response.self_schedule(),
+            ring: common.ring,
+        },
+        Schedule {
+            id: common.schedule,
+            ring: common.ring,
+        }
+    );
+    assert_eq!(scheduler.value, Value::Opaque);
+    let acks = [ipq, qcn].map(|report| report.iter().collect::<Vec<_>>());
+    let ([a], [b]) = (acks[0].as_slice(), acks[1].as_slice()) else {
+        return Err("expected standalone ACK copies".into());
+    };
+    assert_eq!(a.tlv.value, b.tlv.value);
+    let Value::AckBa(ack) = a.value else {
+        return Err("missing ACK".into());
+    };
+    assert_eq!(ack.user, user.user);
+    assert_eq!(ack.ppdu, full.header().ppdu);
+    assert_eq!(ack.success_bytes, 594);
+    assert_eq!(ack.mpdus, 1);
+    assert_eq!(ack.start_seq, 45);
+    assert_eq!(a.value, b.value);
+    // Duplicate wire content is not two deliveries, and neither copy
+    // grants retirement. Accounting remains disabled in this profile.
     Ok(())
 }

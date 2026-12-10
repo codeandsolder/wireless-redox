@@ -302,3 +302,65 @@ qualification directory, rather than copying whole captures into git.
 The original native upper owner still needs a qualified producer and
 terminal/deferred accounting policy; decoding and ingress routing
 alone are not a completed native implementation.
+
+## WBE extended layout and replicated ACK evidence (13:50 Warsaw)
+
+The archived Qualcomm 2024 vendor HTT PPDU definitions
+(Acer: /home/jan/build/wave7/rebase-20261127/rx-release-ring-sizing/reo-abi/vendor-htt-ppdu-stats.h,
+SHA256 a906d579c8cf1f656c0f7af4a5e220d339f550aef8bb4e04a092bbe100b7697a)
+match the observed extended common/user-common/rate/completion sizes
+and identify tags 19 and 20 as MLO response and notification. This
+supersedes the earlier candidate interpretation of tag 20 word 3:
+it contains scheduler ID and command ring, not an independently
+qualified cross-member PPDU identity. Scheduler coordinates may
+numerically coincide with PPDU IDs; they must not be used as an
+occurrence seal. Tag 5 remains hardware-specific opaque status.
+
+WBE common timing includes CCA wait, RX wait, enqueue-to-completion,
+PHY transmit duration excluding response, and 64-bit start timestamp.
+User-common retains peer/VDEV/TID, flags, frame/QoS control and the
+conditional delayed-BA data PPDU word. The rate extension retains
+puncture pattern, extra EHT LTF and minimum-rate flags; RU format
+and response validity follow the matching vendor layout. MLO records
+remain independent observations, including scheduler coordinates,
+partner validity, durations and reference timestamp.
+
+All 50 distinct standalone tag-9 payloads in the controlled traffic
+capture are byte-identical across the two physical ingress members.
+Each has one candidate common in the capture if the candidate ID
+is either exact or differs by bit 25: 20 IPQ exact, 1 QCN exact,
+29 QCN bit-25 difference. All corresponding common records arrive
+after the standalone ACK; peer/TID and successful MPDU count match.
+This is evidence of replicated observations, not proof of a universal
+ID normalization contract or permission to count both copies.
+The controlled data's ACK reports 594 bytes for a 512-byte ICMP payload;
+the byte field cannot be blindly treated as application throughput.
+
+Three additional original fixtures, all from traffic/capture/reports.bin:
+- IPQ data offset 84656, length 396, SHA256 beeec68b10ebbd129d887bf21fa84bcb0c7eed4025fb39dadd9c94b062130e7b.
+- IPQ standalone ACK offset 84544, length 40, SHA256 81a1254bc5481c0c9e9c15c89afdae2c3579e0e5e86b33147eb8cdca99f3d8a6.
+- QCN standalone ACK offset 84600, length 40, SHA256 d58c5f0459053a0040246883ad3bcce73c2e864e9b4dae07641dce5d3499a0bb.
+
+For that IPQ data occurrence, PPDU 0x2790, peer 5, TID 0,
+frame control 0x4288, successful completion 1/1, FES 330 us
+and actual PHY transmit duration 149 us are decoded separately.
+Tag 19 reports PPDU duration 143 us and response duration 40 us;
+its self schedule is 0x2790 while common schedule is 0x39cd.
+Both standalone ACK copies report sequence 45 and 594 bytes.
+
+The exact stock ELF ath12k_mac_op_start at 0x1fd20 loads
+mask 0x0e67 before calling ath12k_dp_tx_htt_h2t_ppdu_stats_req.
+That function at 0x3d938 constructs H2T 0x11 with the mask at
+bits 16..31 and the host-local PDEV mask at bits 9..15. This
+matches the native explicit subscription encoder. The transport
+now owns its enable/disable transaction and records only successful
+CE publication, not firmware acknowledgement; cancellation and
+failed publication retain the previous intent. The two Wave7
+members have independent local indices; WMI PDEV identity is not
+a host-local mask index. The discovery-only frontend does not
+automatically subscribe. The native composition worker was informed
+of the optional PPDU event/poll integration on issue #355.
+
+Focused tests: 27 passed, including original replicated data fixtures
+and publication/cancellation. Strict Clippy initially identified a
+documentation paragraph formatting issue; corrected before checkpoint.

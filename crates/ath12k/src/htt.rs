@@ -378,6 +378,13 @@ impl RingSetup {
     }
 }
 
+/// Original Wave7 WBE stock PPDU report subscription.
+///
+/// Includes common,
+/// user-common, rate, scheduler, completion, ACK/BA, flush and user array.
+/// The firmware can additionally emit MLO scheduling notifications.
+pub const PPDU_STATS_DEFAULT: u16 = 0x0e67;
+
 /// PPDU statistics subscription, including the reserved `SoC` stats bit.
 ///
 /// # Errors

@@ -269,6 +269,19 @@ pub struct CaptureRoute {
     pub publication: ControlTicket,
 }
 
+/// Last published PPDU subscription intent on an exact original radio.
+/// This is a CE publication receipt, not a firmware ACK or a guarantee
+/// that all requested report types are produced.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PpduSubscription {
+    /// Original acknowledged radio.
+    pub radio: Radio,
+    /// Original requested 16-bit TLV mask; zero disables subscription.
+    pub tags: u16,
+    /// Exact CE publication identity.
+    pub publication: ControlTicket,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Operation {
     Connect {
@@ -282,6 +295,10 @@ enum Operation {
         metadata: htt::MetadataVersion,
     },
     LmacSetup(dp_lmac::Step),
+    PpduStats {
+        radio: Radio,
+        tags: u16,
+    },
     DfsOffload,
     MonitorFilter(dp_lmac::MonitorMode),
     Country {
@@ -334,6 +351,8 @@ pub type ControlFrame = CommandFrame<20>;
 pub type InitFrame = CommandFrame<{ wmi_init::INIT_BYTES + 8 }>;
 /// Encoded HTT version negotiation request.
 pub type HttVersionFrame = CommandFrame<16>;
+/// Encoded original HTT PPDU subscription command.
+pub type PpduStatsFrame = CommandFrame<12>;
 /// Encoded firmware ring setup command.
 pub type LmacFrame = CommandFrame<{ dp_lmac::MAX_COMMAND_BYTES + 8 }>;
 /// Original PDEV DFS offload enable command.
@@ -788,6 +807,7 @@ pub struct Transport {
     discovered_plan: Option<wmi_init::Plan>,
     radio_ready: Option<RadioReady>,
     htt_version: Option<HttVersion>,
+    ppdu_subscription: Option<PpduSubscription>,
     dfs_offload: Option<ControlTicket>,
     lmac: Option<dp_lmac::Program>,
     monitor_pending: Option<Command>,
@@ -839,6 +859,7 @@ impl TransportSlot {
             discovered_plan: None,
             radio_ready: None,
             htt_version: None,
+            ppdu_subscription: None,
             dfs_offload: None,
             lmac: None,
             monitor_pending: None,
@@ -1227,6 +1248,51 @@ impl Transport {
             .ok_or(Error::MissingService)?;
         self.prepare_command(Operation::LmacSetup(step), endpoint, &payload[..length])
             .map(Some)
+    }
+
+    /// Publish or disable PPDU reports for the original initialized radio.
+    /// Both Wave7 device profiles own one local MAC/PDEV index (zero).
+    /// The H2T mask uses this index, not the WMI firmware PDEV number or
+    /// the group-wide hardware-link ID. A zero tag mask explicitly
+    /// disables the subscription. No response is expected.
+    ///
+    /// # Errors
+    /// Incomplete runtime startup, wrong radio/boot, occupied command lane,
+    /// missing negotiated HTT service or reservation failure.
+    pub fn prepare_ppdu_stats(
+        &mut self,
+        radio: Radio,
+        tags: u16,
+    ) -> Result<Option<PpduStatsFrame>, Error> {
+        let ready = self.runtime_radio()?;
+        if ready.radio() != radio {
+            return Err(Error::WrongRadioPlan);
+        }
+        if self
+            .ppdu_subscription
+            .is_some_and(|subscription| subscription.radio == radio && subscription.tags == tags)
+        {
+            return Ok(None);
+        }
+        // The two qualified physical profiles each use one host-local
+        // PDEV. Keep the firmware PDEV from WMI for receiving reports.
+        let payload = htt::ppdu_stats_request(1, false, tags).map_err(Error::HttSetup)?;
+        let endpoint = self
+            .service_endpoint(Service::HTT)
+            .ok_or(Error::MissingService)?;
+        self.prepare_command(Operation::PpduStats { radio, tags }, endpoint, &payload)
+            .map(Some)
+    }
+
+    /// Last CE-published PPDU report intent. An unpublished replacement
+    /// does not affect the previous receipt, and a fault closes it.
+    #[must_use]
+    pub const fn ppdu_subscription(&self) -> Option<PpduSubscription> {
+        if matches!(self.lane, Lane::Faulted) {
+            None
+        } else {
+            self.ppdu_subscription
+        }
     }
 
     /// Prepare the stock PDEV DFS PHY-error offload enable after Unified
@@ -2477,6 +2543,7 @@ impl Transport {
             Operation::WmiInit(_)
             | Operation::HttVersion { .. }
             | Operation::LmacSetup(_)
+            | Operation::PpduStats { .. }
             | Operation::DfsOffload
             | Operation::MonitorFilter(_)
             | Operation::Country { .. }
@@ -2777,6 +2844,14 @@ impl Transport {
                 self.dfs_offload = Some(command.ticket);
                 Lane::Running
             }
+            Operation::PpduStats { radio, tags } => {
+                self.ppdu_subscription = Some(PpduSubscription {
+                    radio,
+                    tags,
+                    publication: command.ticket,
+                });
+                Lane::Running
+            }
             Operation::LmacSetup(step) => {
                 if let Some(program) = &mut self.lmac {
                     program.step = step.next();
@@ -2954,6 +3029,7 @@ impl Transport {
                     Operation::WmiInit(_)
                     | Operation::HttVersion { .. }
                     | Operation::LmacSetup(_)
+                    | Operation::PpduStats { .. }
                     | Operation::DfsOffload
                     | Operation::Country { .. }
                     | Operation::ScanBatch { .. } => self.lane = Lane::Running,

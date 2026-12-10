@@ -123,6 +123,7 @@ pub(crate) enum PublishError {
 pub(crate) enum Ticket {
     Startup(ControlTicket),
     Monitor(ControlTicket),
+    Ppdu(ControlTicket),
     Regulatory(ControlTicket),
     ScanStart(scan::Identity),
     ScanStop(scan::Identity),
@@ -613,13 +614,33 @@ impl<P: Protocol> Controller<P> {
         result
     }
 
-    fn prepare_htt_publication(
+    /// Map an explicit PPDU subscription update. Publication records only
+    /// the original request, not a firmware response or TX owner.
+    pub(crate) fn prepare_ppdu_stats(
+        &self,
+        radio: transport::Radio,
+        tags: u16,
+    ) -> core::result::Result<Option<Pending>, PrepareError> {
+        self.prepare_htt_publication(Ticket::Ppdu, |transport| {
+            transport.prepare_ppdu_stats(radio, tags)
+        })
+    }
+
+    /// Observe the original committed report subscription under the same
+    /// transport admission used for publication.
+    pub(crate) fn ppdu_subscription(&self) -> Option<transport::PpduSubscription> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission().ok()?;
+        ingress.transport_mut().ok()?.ppdu_subscription()
+    }
+
+    fn prepare_htt_publication<const N: usize>(
         &self,
         identify: fn(ControlTicket) -> Ticket,
         prepare: impl FnOnce(
             &mut transport::Transport,
         )
-            -> core::result::Result<Option<transport::LmacFrame>, transport::Error>,
+            -> core::result::Result<Option<transport::CommandFrame<N>>, transport::Error>,
     ) -> core::result::Result<Option<Pending>, PrepareError> {
         let (pipe, frame) = {
             let mut ingress = self.shared.ingress.lock();

@@ -5,6 +5,7 @@
 //! is not a packet completion, and no TLV authorizes retirement or TX credits.
 
 pub mod capture;
+pub mod wbe;
 
 use crate::transport::Radio;
 use core::num::NonZeroU64;
@@ -306,6 +307,8 @@ pub struct Common {
     pub phy_mode: u16,
     /// Profile-specific PHY channel observation.
     pub channel: PhyChannel,
+    /// Extended WBE timing fields, absent from the short profile.
+    pub timing: Option<wbe::Timing>,
 }
 
 impl Common {
@@ -527,6 +530,8 @@ pub struct UserRate {
     pub rate: RateFlags,
     /// Raw response flags; stock interpretation is unqualified.
     pub response_rate: RateFlags,
+    /// Original WBE puncturing, extra-LTF and minimum-rate flags word.
+    pub extended_flags: Option<u32>,
 }
 
 impl UserRate {
@@ -552,27 +557,24 @@ impl UserRate {
     #[must_use = "do not infer a response from unqualified fields"]
     pub const fn response_type_valid(self) -> Option<bool> {
         match self.profile {
-            Profile::Backports => Some(self.info1 & 1 != 0),
-            Profile::AcerStock | Profile::Wave7Wbe => None,
+            Profile::Backports | Profile::Wave7Wbe => Some(self.info1 & 1 != 0),
+            Profile::AcerStock => None,
         }
     }
 
-    /// Stock RU encoding selector (zero means inclusive range).
+    /// Vendor RU encoding selector (zero means inclusive range).
     #[must_use = "do not interpret indexed allocations as ranges"]
-    pub const fn stock_ru_encoding(self) -> Option<u8> {
+    pub const fn ru_encoding(self) -> Option<u8> {
         match self.profile {
-            Profile::AcerStock => Some(((self.info0 >> 12) & 15) as u8),
-            Profile::Backports | Profile::Wave7Wbe => None,
+            Profile::AcerStock | Profile::Wave7Wbe => Some(((self.info0 >> 12) & 15) as u8),
+            Profile::Backports => None,
         }
     }
 
     /// Reported RU range only when the wire encoding is a range.
     #[must_use = "reject unknown or indexed RU encodings"]
     pub const fn ru_range(self) -> Option<Ru> {
-        if matches!(self.profile, Profile::Wave7Wbe) {
-            return None;
-        }
-        match self.stock_ru_encoding() {
+        match self.ru_encoding() {
             None | Some(0) => Some(self.ru),
             Some(_) => None,
         }
@@ -670,6 +672,12 @@ pub enum Value {
     StockCommon(StockCommon),
     /// Stock peer metadata, independent of traffic class.
     StockUserCommon(StockUserCommon),
+    /// WBE user metadata with explicit traffic and deferred-BA fields.
+    WbeUserCommon(wbe::UserCommon),
+    /// Original WBE MLO transmit response.
+    MloResponse(wbe::MloResponse),
+    /// Original WBE MLO transmit notification.
+    MloNotification(wbe::MloNotification),
     /// Stock aggregate ACK/BA fields without an inferred association.
     StockAck(StockAck),
     /// Stock scheduler-status record observed; payload semantics unknown.
@@ -790,9 +798,11 @@ fn decode_wbe(tlv: Tlv<'_>) -> Result<Value, Error> {
     // the same prefix; only the observed producer forms are interpreted.
     let (minimum, observed) = match tlv.tag() {
         0 => (36, 76),
+        1 => (12, 64),
         2 => (28, 32),
         6 => (16, 88),
         9 => (20, 20),
+        19 | 20 => (24, 24),
         _ => return Ok(Value::Opaque),
     };
     if tlv.value.len() < minimum {
@@ -801,7 +811,14 @@ fn decode_wbe(tlv: Tlv<'_>) -> Result<Value, Error> {
     if tlv.value.len() != observed {
         return Ok(Value::Opaque);
     }
-    decode_prefix(Profile::Wave7Wbe, tlv)
+    match tlv.tag() {
+        1 => Ok(Value::WbeUserCommon(wbe::UserCommon::decode(tlv.value)?)),
+        19 => Ok(Value::MloResponse(wbe::MloResponse::decode(tlv.value)?)),
+        20 => Ok(Value::MloNotification(wbe::MloNotification::decode(
+            tlv.value,
+        )?)),
+        _ => decode_prefix(Profile::Wave7Wbe, tlv),
+    }
 }
 
 fn decode_prefix(profile: Profile, tlv: Tlv<'_>) -> Result<Value, Error> {
@@ -829,6 +846,11 @@ fn decode_prefix(profile: Profile, tlv: Tlv<'_>) -> Result<Value, Error> {
                     Profile::Wave7Wbe => PhyChannel::FrequencyMhz((phy >> 16) as u16),
                     _ => PhyChannel::BandwidthMhz((phy >> 16) as u16),
                 },
+                timing: if profile == Profile::Wave7Wbe {
+                    Some(wbe::Timing::decode(bytes)?)
+                } else {
+                    None
+                },
             })
         }
         2 => Value::Rate(UserRate {
@@ -849,6 +871,11 @@ fn decode_prefix(profile: Profile, tlv: Tlv<'_>) -> Result<Value, Error> {
             info1: word(bytes, 16)?,
             rate: RateFlags(word(bytes, 20)?),
             response_rate: RateFlags(word(bytes, 24)?),
+            extended_flags: if profile == Profile::Wave7Wbe {
+                Some(word(bytes, 28)?)
+            } else {
+                None
+            },
         }),
         6 => Value::Completion(Completion {
             user: PeerTid {
@@ -942,6 +969,8 @@ pub struct User {
     pub scope: Scope,
     /// Original stock peer metadata, if present.
     pub stock_common: Option<StockUserCommon>,
+    /// Original WBE user common observation.
+    pub wbe_common: Option<wbe::UserCommon>,
     /// Original stock ACK/BA data, with unqualified TID/PPDU association.
     pub stock_ack: Option<StockAck>,
     /// Original user rate report, if present.
@@ -1108,6 +1137,7 @@ fn find_user(slots: &mut [Slot], wire: UserKey, scope: Scope) -> Result<&mut Use
             wire,
             scope,
             stock_common: None,
+            wbe_common: None,
             stock_ack: None,
             rate: None,
             completion: None,
@@ -1215,6 +1245,11 @@ impl<'a> Assembly<'a> {
                     peer: value.peer,
                     tid: None,
                 },
+                Value::WbeUserCommon(value) => value.user.into(),
+                // MLO scheduling observations can occur multiple times with
+                // one outer ID. Keep them at the original record boundary,
+                // rather than folding them into the per-user assembly.
+                Value::MloResponse(_) | Value::MloNotification(_) => continue,
                 Value::Rate(value) => value.user.into(),
                 Value::Completion(value) => value.user.into(),
                 Value::AckBa(value) => {
@@ -1240,9 +1275,12 @@ impl<'a> Assembly<'a> {
                 Value::AckBa(value) => merge(&mut user.ack_ba, value)?,
                 Value::StockUserCommon(value) => merge(&mut user.stock_common, value)?,
                 Value::StockAck(value) => merge(&mut user.stock_ack, value)?,
+                Value::WbeUserCommon(value) => merge(&mut user.wbe_common, value)?,
                 Value::Common(_)
                 | Value::StockCommon(_)
                 | Value::SchedulerStatus
+                | Value::MloResponse(_)
+                | Value::MloNotification(_)
                 | Value::Opaque => {
                     return Err(Error::Identity);
                 }

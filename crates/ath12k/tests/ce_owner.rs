@@ -5217,3 +5217,86 @@ fn original_ppdu_ingress_preserves_packet_and_independent_htc_credit_progress() 
     assert_eq!(transport.available(wmi), initial_credit + 2);
     Ok(())
 }
+
+#[test]
+fn ppdu_subscription_tracks_actual_ce_publication_and_cancellation() -> Result<(), String> {
+    use wireless_ath12k::{htt::PPDU_STATS_DEFAULT, transport::PpduSubscription};
+    let (mut transport, _) = radio_initialized()?;
+    let radio = transport.radio_ready().ok_or("radio")?.radio();
+    assert_eq!(
+        transport
+            .prepare_ppdu_stats(radio, PPDU_STATS_DEFAULT)
+            .err(),
+        Some(transport::Error::HttNotReady)
+    );
+    let (mut transport, _) = vdev_runtime_unprogrammed()?;
+    let radio = transport.radio_ready().ok_or("radio")?.radio();
+    assert_eq!(transport.ppdu_subscription(), None);
+    assert_eq!(
+        transport
+            .prepare_ppdu_stats(
+                transport::Radio {
+                    boot: STALE.boot,
+                    ..radio
+                },
+                PPDU_STATS_DEFAULT
+            )
+            .err(),
+        Some(transport::Error::WrongRadioPlan)
+    );
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = tx_ring(backend.clone(), &mut slots)?;
+    let frame = check(transport.prepare_ppdu_stats(radio, PPDU_STATS_DEFAULT))?.ok_or("frame")?;
+    // The WMI PDEV is not the local subscription bit index.
+    assert_eq!(&frame.bytes()[8..], &[0x11, 0x02, 0x67, 0x0e]);
+    assert_eq!(transport.ppdu_subscription(), None);
+    let len = check(u16::try_from(frame.bytes().len()))?;
+    let mut pending = [Some(ce_owner::HtcSend {
+        buffer: buffer(1, len)?.ok_or("buffer")?,
+        reservation: frame.into_reservation(),
+    })];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(transport.ppdu_subscription(), None);
+    check(transport.cancel(pending[0].take().ok_or("pending")?.reservation, None))?;
+    let frame = check(transport.prepare_ppdu_stats(radio, PPDU_STATS_DEFAULT))?.ok_or("retry")?;
+    let ticket = frame.ticket();
+    pending[0] = Some(ce_owner::HtcSend {
+        buffer: buffer(1, len)?.ok_or("buffer")?,
+        reservation: frame.into_reservation(),
+    });
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None))?,
+        1
+    );
+    let active = PpduSubscription {
+        radio,
+        tags: PPDU_STATS_DEFAULT,
+        publication: ticket,
+    };
+    assert_eq!(transport.ppdu_subscription(), Some(active));
+    assert!(check(transport.prepare_ppdu_stats(radio, PPDU_STATS_DEFAULT))?.is_none());
+    let disable = check(transport.prepare_ppdu_stats(radio, 0))?.ok_or("disable")?;
+    assert_eq!(&disable.bytes()[8..], &[0x11, 2, 0, 0]);
+    assert_eq!(transport.ppdu_subscription(), Some(active));
+    check(transport.cancel(disable.into_reservation(), None))?;
+    assert_eq!(transport.ppdu_subscription(), Some(active));
+    let disable = check(transport.prepare_ppdu_stats(radio, 0))?.ok_or("disable")?;
+    let ticket = disable.ticket();
+    check(transport.published(disable.into_reservation(), None))?;
+    assert_eq!(
+        transport.ppdu_subscription(),
+        Some(PpduSubscription {
+            radio,
+            tags: 0,
+            publication: ticket
+        })
+    );
+    assert!(check(transport.prepare_ppdu_stats(radio, 0))?.is_none());
+    Ok(())
+}
