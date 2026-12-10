@@ -547,3 +547,58 @@ Logs: /home/jan/build/wireless-redox/quality/calcache-20261210-1606/transport-{c
 The production composition must use this reservation and ingress
 contract; the physical Wave7 remains held for the #404 diagnostic
 boot trial, so #234 has not acquired a competing hardware lease.
+
+## Concrete kernel controller adapter
+
+Code checkpoints 33364458 and 030ddcef add the kernel adapter at
+kernel/adapter/ath12k_production/calibration_cache.rs. It is a child
+of the original HTC controller, not an additional transport or
+CE owner. The module declaration and codegen witness are the only
+shared-source changes. The per-boot owner now fixes the exact
+firmware profile at construction; a new request cannot substitute
+another firmware image. The adapter allocates reusable 2048-byte
+response storage in process context once per boot. Preparation
+reserves through the original ingress lock, then maps outside that
+lock using the original HTC mapping/retirement method. Publication
+uses the actual Controller::publish result, never a speculative
+receipt. Failed mapping/cancellation retains the original
+reservation and ticket for retry; no synthetic credit return.
+Ordered receive uses the original CPU packet and exact extent.
+An observed matching response before the still-mapped packet's
+actual doorbell rejects publication; matching ingress racing an
+already-executed doorbell is retained until its definitive receipt.
+Contradictory unpublished cancellation invalidates the report.
+
+All 32 focused tests (28 unit, four integration) and strict Clippy
+passed on the pinned nightly and managed sccache. The added
+integration test injects a matching captured response before the
+original CE doorbell, verifies no descriptor publication, and
+requires original cancellation and explicit exchange abandonment.
+
+ARM64 Kbuild compiled the actual kernel HTC adapter and its
+monomorphized allocation, mapping, publish, cancel, unmapped
+cancel and ingress functions using the original OpenWrt production
+kernel metadata and managed kernel-rustc wrapper. Compiler stack
+metadata contains 30 calibration-specific frames; largest 1184 B
+(prepare), publish 128 B, cancel 144 B, cancel_unmapped 416 B,
+observe 16 B. All calibration-specific frames fit 2048 B. The
+whole older probe's stack gate still reports an unrelated
+rx_skb::admit_packets frame of 2208 B; it is not a calibration
+qualification failure or proof of a production-wide pass.
+Logs, stack metadata, object SHA-256 receipts and status:
+ /home/jan/build/wireless-redox/quality/calcache-20261210-1606/
+ (adapter-{clippy,test}.log, final-arm64.log,
+ final-calibration-stack.txt, final-calibration-stack-summary.txt,
+ final-adapter-stack-gate.txt, final-object-sha256.txt).
+The scoped target objects were discarded after preserving receipts.
+
+Git merge-tree clean against #355 worker 4287d47a and combined
+integration 0f175def. The operational native Member still must
+instantiate the adapter, supply exact boot/profile/current radio
+context, serialize its process operations with ordered callback
+delivery, and join/cancel pending work during original retirement.
+The discovery-only frontend has no operational RF producer.
+Do not declare physical native request echo or switch/cache
+acceptance from fixture replay. #355/#311 publication gates remain;
+the #224 worker held Wave7 and Wyse at this checkpoint, so no
+competing hardware operation was performed.
