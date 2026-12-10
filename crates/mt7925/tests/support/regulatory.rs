@@ -208,6 +208,7 @@ impl Link for RegulatoryLink {
         self.sent.push((cid, payload.to_vec()));
         self.response = vec![0; 44];
         self.response[37] = header[39];
+        self.response[38] = 2;
         if cid == 0x2c && payload[4] == 6 {
             self.response[36] = 0x98;
             let len = 32 * RULES.len();
@@ -253,6 +254,7 @@ impl Link for RegulatoryLink {
         scratch[..self.response.len()].copy_from_slice(&self.response);
         Ok(Some(Received {
             epoch: EPOCH,
+            ring: wireless_mt7925::pci::RingKind::RxMcu,
             len: self.response.len(),
         }))
     }
@@ -905,5 +907,68 @@ fn frontend_width_nss_and_missing_psd_are_enforced() -> Result<(), String> {
             )
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn environment_restricts_transmission_not_passive_reception() -> Result<(), String> {
+    let image = image()?;
+    let config = configure(&image, 1)?;
+    let channels = [
+        host(Band::Ghz5, 36, 40),
+        HostChannel {
+            flags: flags::INDOOR_ONLY,
+            ..host(Band::Ghz5, 40, 40)
+        },
+        host(Band::Ghz6, 1, 40),
+    ];
+    for environment in [Environment::Any, Environment::Outdoor] {
+        let policy = Policy {
+            country: check(Country::new(*b"PL"))?,
+            environment,
+            world_fallback: false,
+            unii: 0x1f,
+            eht: true,
+            streams: 2,
+            channels: &channels,
+        };
+        let mut radio = Regulatory::new(EPOCH);
+        let mut table = Table::new();
+        let mut link = RegulatoryLink::default();
+        let mut session = Session::new(EPOCH);
+        let mut rx = [0; 1024];
+        let mut tx = [0; 8192];
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut rx);
+        check(radio.apply(config, policy, &mut table, &mut transport, &mut tx))?;
+        for (band, n, client) in [
+            (Band::Ghz5, 40, Client::Legacy),
+            (Band::Ghz6, 1, Client::Lpi),
+        ] {
+            let context = channel(band, n, n, Bandwidth::Mhz20);
+            let listen = check(radio.permit(&table, context, Usage::Listen, Phy::He))?;
+            assert_eq!(listen.limit(), None);
+            assert!(
+                radio
+                    .permit(&table, context, Usage::Initiate, Phy::He)
+                    .is_err()
+            );
+            assert!(
+                radio
+                    .permit(&table, context, Usage::Client(client), Phy::He)
+                    .is_err()
+            );
+            let advertised = radio
+                .advertisement(&table, context.control)
+                .ok_or("missing passive channel")?;
+            assert_eq!(advertised.conducted, None);
+            assert_ne!(advertised.flags & flags::NO_IR, 0);
+        }
+        check(radio.permit(
+            &table,
+            channel(Band::Ghz5, 36, 36, Bandwidth::Mhz20),
+            Usage::Initiate,
+            Phy::He,
+        ))?;
+    }
     Ok(())
 }

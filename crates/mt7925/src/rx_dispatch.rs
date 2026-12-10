@@ -4,7 +4,7 @@
 //! The firmware WCID is link-specific. The software sequence window belongs
 //! to the station incarnation/TID and never accepts stale key/link evidence.
 
-use crate::rx_admission::{Binding, Domain, Error as AdmissionError, Link};
+use crate::rx_admission::{Binding, DataPolicy, Domain, Error as AdmissionError, Link};
 use core::{
     num::{NonZeroU32, NonZeroU64},
     ops::DerefMut,
@@ -113,12 +113,13 @@ impl<P: Mpdu, S: DerefMut<Target = [Slot<P>]>> Software<P, S> {
         &mut self,
         owner: P,
         link: Link,
+        policy: DataPolicy,
         tables: &KeyTables<'_, K>,
         now: u64,
         emit: impl FnMut(Event<P>),
     ) -> Result<(), Rejected<P>> {
         let binding = owner.binding();
-        if let Err(reason) = self.check(binding, link, tables) {
+        if let Err(reason) = self.check(binding, link, policy, tables) {
             return Err(Rejected { owner, reason });
         }
         self.session
@@ -130,6 +131,7 @@ impl<P: Mpdu, S: DerefMut<Target = [Slot<P>]>> Software<P, S> {
         &self,
         binding: Binding,
         link: Link,
+        policy: DataPolicy,
         tables: &KeyTables<'_, K>,
     ) -> Result<(), Error> {
         if binding.block_ack_domain() != Some(self.domain) {
@@ -139,7 +141,7 @@ impl<P: Mpdu, S: DerefMut<Target = [Slot<P>]>> Software<P, S> {
             return Err(Error::Aggregate);
         }
         binding
-            .check_current(link, tables)
+            .check_current(link, policy, tables)
             .map_err(Error::Admission)
     }
 
