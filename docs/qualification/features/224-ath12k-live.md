@@ -728,3 +728,11 @@ Strict Clippy passed for the same selected targets. No hardware
 mutation: #404's recovery hold cleared, but #360 now owns both
 Wave7 and Wyse for physical beacon RX descriptor qualification.
 Original raw physical evidence remains valid; interpretation corrected.
+Actual exact-kernel AArch64 at b32f57cd: all three objects compiled.
+Shared mac80211: 447 functions, max 1744 B, stack gate passed.
+Ath12k: 779 functions; adapter: 1178; same four previously recorded
+baseline violations, no new ones. Counter::resolve 16 B,
+CounterCoordinate/PacketEvidence resolve 48 B each,
+SnapshotBinding::from_references 416 B and qualify_measurement 432 B,
+CompletionObservation::from_reference 320 B and project 208 B,
+PacketBinding::from_reference 224 B. No temporary probe changes.
