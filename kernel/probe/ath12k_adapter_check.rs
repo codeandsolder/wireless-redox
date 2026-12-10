@@ -777,6 +777,7 @@ mod startup_codegen {
         &Controller,
         &wireless_ath12k::htc_ingress::Delivery<super::streaming::CpuPacket>,
         wireless_ath12k::dynamic_link::ap_removal::ApRemovalTicket,
+        wireless_ath12k::dynamic_link::ap_removal::ApRemovalRoute<'_>,
     ) -> core::result::Result<
         Option<u16>,
         wireless_ath12k::htc_ingress::Error,

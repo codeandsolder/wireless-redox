@@ -518,9 +518,10 @@ impl Captured {
         transport: &Transport,
         group: &GroupProbe,
         ticket: ApRemovalTicket,
+        route: ApRemovalRoute<'_>,
     ) -> Test<Option<u16>> {
         let observation = check(self.delivery.probe_removals())?.ok_or("probe observation")?;
-        check(transport.ap_probe_removal_count(group, observation, ticket))
+        check(transport.ap_probe_removal_count(group, observation, ticket, route))
     }
 }
 fn probe_removals(
@@ -657,11 +658,14 @@ fn probe_request_countdowns_are_stamped_at_ingress_without_client_peers() -> Tes
             )?)?
             .ok_or("probe count")?;
             assert_eq!(
-                before_second.count(transport, group, first_ticket)?,
+                before_second.count(transport, group, first_ticket, first_route)?,
                 Some(0)
             );
             let second_ticket = publish_removal(group, transport, other_route, 1)?;
-            assert_eq!(before_second.count(transport, group, second_ticket)?, None);
+            assert_eq!(
+                before_second.count(transport, group, second_ticket, other_route)?,
+                None
+            );
             let captured = check(probe_removals(
                 group,
                 transport,
@@ -671,8 +675,14 @@ fn probe_request_countdowns_are_stamped_at_ingress_without_client_peers() -> Tes
                 &entries,
             )?)?
             .ok_or("probe counts")?;
-            assert_eq!(captured.count(transport, group, first_ticket)?, Some(0));
-            assert_eq!(captured.count(transport, group, second_ticket)?, Some(4));
+            assert_eq!(
+                captured.count(transport, group, first_ticket, first_route)?,
+                Some(0)
+            );
+            assert_eq!(
+                captured.count(transport, group, second_ticket, other_route)?,
+                Some(4)
+            );
             assert_eq!(
                 probe_removals(group, transport, endpoint, first.target, 13, &entries)?,
                 Ok(None)
@@ -706,7 +716,7 @@ fn probe_request_countdowns_are_stamped_at_ingress_without_client_peers() -> Tes
                 ap,
                 first,
                 [first_ticket, second_ticket],
-                (&captured, group),
+                (&captured, group, [first_route, other_route]),
             )?;
             Ok(())
         },
@@ -720,7 +730,11 @@ fn verify_probe_replacement(
     ap: &Ap,
     first: Binding,
     [first_ticket, second_ticket]: [ApRemovalTicket; 2],
-    (captured, group): (&Captured, &mut GroupProbe),
+    (captured, group, [first_route, other_route]): (
+        &Captured,
+        &mut GroupProbe,
+        [ApRemovalRoute<'_>; 2],
+    ),
 ) -> Test {
     retire(transport, endpoint, first_ticket)?;
     let next = setup_vdev(transport, endpoint, 0)?;
@@ -737,9 +751,18 @@ fn verify_probe_replacement(
         &next_snapshot,
     )?;
     let replacement_ticket = publish_removal(group, transport, replacement, 0)?;
-    assert_eq!(captured.count(transport, group, replacement_ticket)?, None);
-    assert_eq!(captured.count(transport, group, first_ticket)?, None);
-    assert_eq!(captured.count(transport, group, second_ticket)?, Some(4));
+    assert_eq!(
+        captured.count(transport, group, replacement_ticket, replacement)?,
+        None
+    );
+    assert_eq!(
+        captured.count(transport, group, first_ticket, first_route)?,
+        None
+    );
+    assert_eq!(
+        captured.count(transport, group, second_ticket, other_route)?,
+        Some(4)
+    );
     Ok(())
 }
 
@@ -815,13 +838,22 @@ fn group_probe_counts_follow_original_partner_publication_not_numeric_vdev() -> 
                 &entries,
             )?)?
             .ok_or("local probe")?;
-            assert_eq!(before.count(&first, &group, local_ticket)?, Some(0));
-            assert_eq!(before.count(&second, &group, partner_ticket)?, None);
+            assert_eq!(
+                before.count(&first, &group, local_ticket, local_route)?,
+                Some(0)
+            );
+            assert_eq!(
+                before.count(&second, &group, partner_ticket, partner_route)?,
+                None
+            );
             assert_eq!(
                 publish_frame(&mut group, &mut second, partner_route, prepared)?,
                 partner_ticket
             );
-            assert_eq!(before.count(&second, &group, partner_ticket)?, None);
+            assert_eq!(
+                before.count(&second, &group, partner_ticket, partner_route)?,
+                None
+            );
             let after = check(probe_removals(
                 &mut group,
                 &mut first,
@@ -831,8 +863,14 @@ fn group_probe_counts_follow_original_partner_publication_not_numeric_vdev() -> 
                 &entries,
             )?)?
             .ok_or("group probe")?;
-            assert_eq!(after.count(&first, &group, local_ticket)?, Some(0));
-            assert_eq!(after.count(&second, &group, partner_ticket)?, Some(9));
+            assert_eq!(
+                after.count(&first, &group, local_ticket, local_route)?,
+                Some(0)
+            );
+            assert_eq!(
+                after.count(&second, &group, partner_ticket, partner_route)?,
+                Some(9)
+            );
             let reverse = check(probe_removals(
                 &mut group,
                 &mut second,
@@ -842,8 +880,14 @@ fn group_probe_counts_follow_original_partner_publication_not_numeric_vdev() -> 
                 &entries,
             )?)?
             .ok_or("partner probe")?;
-            assert_eq!(reverse.count(&first, &group, local_ticket)?, Some(0));
-            assert_eq!(reverse.count(&second, &group, partner_ticket)?, Some(9));
+            assert_eq!(
+                reverse.count(&first, &group, local_ticket, local_route)?,
+                Some(0)
+            );
+            assert_eq!(
+                reverse.count(&second, &group, partner_ticket, partner_route)?,
+                Some(9)
+            );
             assert_eq!(
                 probe_removals(
                     &mut group,
@@ -933,6 +977,50 @@ fn countdown_consumption_rejects_superseded_repeated_and_wrong_ap_owner() -> Tes
                 transport
                     .consume_ap_removal_countdown(pending, first_route)
                     .is_err()
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn probe_counts_require_original_live_beacon_owner_not_only_firmware_vdev() -> Test {
+    with_ap(
+        |transport, endpoint, registry, ap, [first, second], group| {
+            let snapshot = check(transport.vdev_snapshot(first.target))?;
+            let other_snapshot = check(transport.vdev_snapshot(second.target))?;
+            let local_route = route(registry, ap, first, &snapshot)?;
+            let other_route = route(registry, ap, second, &other_snapshot)?;
+            let ticket = publish_removal(group, transport, local_route, 0)?;
+            let captured = check(probe_removals(
+                group,
+                transport,
+                endpoint,
+                first.target,
+                4,
+                &[(first.target.vdev, 1, 3)],
+            )?)?
+            .ok_or("probe count")?;
+            assert_eq!(
+                captured.count(transport, group, ticket, local_route)?,
+                Some(3)
+            );
+            let observation = check(captured.delivery.probe_removals())?.ok_or("observation")?;
+            assert_eq!(
+                transport.ap_probe_removal_count(group, observation, ticket, other_route),
+                Err(Error::DynamicLink(LinkError::Identity))
+            );
+            // A shared AP beacon lifetime may change even while its firmware
+            // VDEV number is retained. The new owner must not consume old counts.
+            let owner = check(ap.link_mut(first.native))?;
+            let stop = check(owner.stop())?;
+            check(owner.publish(stop))?;
+            check(owner.complete(stop, Outcome::Applied))?;
+            start_ap(owner, BeaconOwner::Firmware)?;
+            let replacement = route(registry, ap, first, &snapshot)?;
+            assert_eq!(
+                transport.ap_probe_removal_count(group, observation, ticket, replacement),
+                Err(Error::DynamicLink(LinkError::Identity))
             );
             Ok(())
         },

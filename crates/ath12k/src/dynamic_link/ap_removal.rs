@@ -252,6 +252,17 @@ impl ApRemovals {
         NonZeroU64::new(record.published)
     }
 
+    pub(crate) fn check_consumer(
+        &self,
+        ticket: ApRemovalTicket,
+        route: ApRemovalRoute<'_>,
+    ) -> Result<(), Error> {
+        if self.record(ticket)?.identity != route.identity {
+            return Err(Error::Identity);
+        }
+        Ok(())
+    }
+
     pub(crate) const fn cancel_prevalidated(&mut self, ticket: ApRemovalTicket) {
         self.slots[ticket.target.vdev as usize] = None;
     }

@@ -48,6 +48,7 @@ impl<P: Protocol> Controller<P> {
         &self,
         delivery: &htc_ingress::Delivery<super::CpuPacket>,
         ticket: ApRemovalTicket,
+        route: ApRemovalRoute<'_>,
     ) -> core::result::Result<Option<u16>, htc_ingress::Error> {
         let Some(captured) = delivery
             .probe_removals()
@@ -60,7 +61,7 @@ impl<P: Protocol> Controller<P> {
             self.admission()?;
             ingress
                 .transport_mut()?
-                .ap_probe_removal_count(group, captured, ticket)
+                .ap_probe_removal_count(group, captured, ticket, route)
                 .map_err(htc_ingress::Error::Transport)
         })
     }

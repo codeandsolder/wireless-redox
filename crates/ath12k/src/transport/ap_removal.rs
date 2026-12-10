@@ -25,10 +25,18 @@ impl Transport {
         group: &GroupProbe,
         captured: ProbeObservation<'_>,
         ticket: ApRemovalTicket,
+        route: ApRemovalRoute<'_>,
     ) -> Result<Option<u16>, Error> {
+        if ticket.target() != route.target() {
+            return Err(Error::DynamicLink(dynamic_link::Error::Identity));
+        }
         let Some(epoch) = self.ap_removals.publication_epoch(ticket) else {
             return Ok(None);
         };
+        self.check_ap_removal_route(route)?;
+        self.ap_removals
+            .check_consumer(ticket, route)
+            .map_err(Error::DynamicLink)?;
         let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
         group
             .count(captured, &ready, ticket, epoch)
