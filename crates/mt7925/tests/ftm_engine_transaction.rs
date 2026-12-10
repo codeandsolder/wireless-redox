@@ -752,7 +752,6 @@ fn captured_report_input() -> Result<ReportInput, String> {
 fn report_transaction_binds_correction_to_original_input_and_completed_owner() -> Result<(), String>
 {
     let input = captured_report_input()?;
-    let report = input.report;
     let mut device = Device::new();
     let owner = device.verify_owner().map_err(|e| format!("{e:?}"))?;
     let mut tx =
@@ -768,7 +767,7 @@ fn report_transaction_binds_correction_to_original_input_and_completed_owner() -
         }
     };
     assert_eq!(complete.owner, owner);
-    assert_eq!(complete.report, report);
+    assert_eq!(complete.input, input);
     assert_eq!(complete.measurement.estimate.raw(), 90);
     assert_eq!(complete.correction.pair.first, 3_298_870_772);
     assert_eq!(complete.correction.pair.second, 3_298_317_870);
@@ -881,5 +880,213 @@ fn report_retirement_gates_history_and_coefficient_residency() -> Result<(), Str
     assert_eq!(tx.into_history().residual(), None);
     assert_eq!(device.resident, None);
     assert_eq!(device.retired, []);
+    Ok(())
+}
+
+use core::num::NonZeroU8;
+use wireless_ieee80211::{frame::Frame, ranging::Ftm, scatter::Span};
+use wireless_mac80211::{
+    mlme::topology::Address,
+    ranging::{
+        ExchangeId, Validity,
+        peer::{Capture, CorrelationError, Expectation, PairClock},
+    },
+    telemetry::{Clock, Scope, Stamp},
+};
+use wireless_mt7925::{
+    ftm::{
+        TimingReport,
+        admission::{BindingError, FrameBinding},
+    },
+    mac_rx,
+};
+
+struct BindingFixture {
+    rx: mac_rx::Metadata,
+    frame: Ftm<'static>,
+    feedback: Ftm<'static>,
+    input: ReportInput,
+    expected: Expectation,
+}
+
+fn binding_fixture() -> Result<BindingFixture, String> {
+    // Original first two NZPjJa receive frames and raw timing report.
+    let records = &include_bytes!("ftm/native-burst.bin")[2..];
+    let (len, rest) = records.split_first_chunk::<2>().ok_or("length")?;
+    let (raw, rest) = rest
+        .split_at_checked(usize::from(u16::from_le_bytes(*len)))
+        .ok_or("frame")?;
+    let (tmr, rest) = rest.split_first_chunk::<48>().ok_or("TMR")?;
+    let records = rest.get(55..).ok_or("timing input")?;
+    let (len, rest) = records.split_first_chunk::<2>().ok_or("next length")?;
+    let next = rest
+        .get(..usize::from(u16::from_le_bytes(*len)))
+        .ok_or("next frame")?;
+    let rx = mac_rx::parse(raw.chunks(7)).map_err(|e| format!("{e:?}"))?;
+    let next_rx = mac_rx::parse(next.chunks(7)).map_err(|e| format!("{e:?}"))?;
+    let frame = Ftm::parse(Frame::parse(&raw[rx.offset..]).map_err(|e| format!("{e:?}"))?)
+        .map_err(|e| format!("{e:?}"))?;
+    let feedback = Ftm::parse(Frame::parse(&next[next_rx.offset..]).map_err(|e| format!("{e:?}"))?)
+        .map_err(|e| format!("{e:?}"))?;
+    let report = TimingReport::parse(Span::linear(tmr))
+        .map_err(|e| format!("{e:?}"))?
+        .input();
+    let input = captured_report_input()?;
+    assert_eq!(report, input.report);
+
+    let one = NonZeroU64::MIN;
+    let id = ExchangeId {
+        scope: Scope {
+            device: one,
+            radio: one,
+            interface: Some(one),
+            link: Some(one),
+            peer: Some(one),
+        },
+        channel_generation: one,
+        session: one,
+        measurement: one,
+    };
+    let clock = Clock {
+        domain: one,
+        hz: NonZeroU64::new(1_000_000_000).ok_or("clock")?,
+    };
+    let expected = Expectation {
+        id,
+        dialog: NonZeroU8::new(12).ok_or("dialog")?,
+        local: Address::new(frame.header().addresses.receiver).ok_or("local")?,
+        peer: Address::new(frame.header().addresses.transmitter).ok_or("peer")?,
+        bssid: frame.header().addresses.bssid,
+        started: Stamp {
+            clock,
+            ticks: 10_000_000,
+        },
+        timeout_ns: NonZeroU64::new(100_000_000).ok_or("timeout")?,
+    };
+    Ok(BindingFixture {
+        rx,
+        frame,
+        feedback,
+        input,
+        expected,
+    })
+}
+
+fn retire_fixture(
+    owner: EngineOwner,
+    input: ReportInput,
+) -> Result<wireless_mt7925::ftm::engine::RetiredReport, String> {
+    let mut device = Device::new();
+    let mut tx =
+        ReportTransaction::new(owner, input, EngineHistory::from_residual(EPOCH, 0), 20_000)
+            .map_err(|_| "report transaction")?;
+    assert!(matches!(
+        tx.advance(&mut device, NonZeroU32::MAX)
+            .map_err(|e| format!("{e:?}"))?,
+        ReportProgress::Complete(_)
+    ));
+    tx.retire(&mut device).map_err(|e| format!("{e:?}"))
+}
+
+#[test]
+fn frame_binding_rejects_bad_descriptor_or_exchange_identity() -> Result<(), String> {
+    let BindingFixture {
+        rx,
+        frame,
+        input,
+        expected,
+        ..
+    } = binding_fixture()?;
+    let owner = Device::new().verify_owner().map_err(|e| format!("{e:?}"))?;
+    let report = input.report;
+    let mut wrong_rx = rx;
+    wrong_rx.raw[3] ^= 1 << 24;
+    assert!(matches!(
+        FrameBinding::new(owner, expected, rx.channel, &wrong_rx, frame, report),
+        Err(BindingError::Receive)
+    ));
+    let mut wrong_report = report;
+    wrong_report.selector ^= 1;
+    assert!(matches!(
+        FrameBinding::new(owner, expected, rx.channel, &rx, frame, wrong_report),
+        Err(BindingError::Identity)
+    ));
+    let wrong = Expectation {
+        dialog: NonZeroU8::new(13).ok_or("dialog")?,
+        ..expected
+    };
+    assert!(matches!(
+        FrameBinding::new(owner, wrong, rx.channel, &rx, frame, report),
+        Err(BindingError::Identity)
+    ));
+    let binding = FrameBinding::new(owner, expected, rx.channel, &rx, frame, report)
+        .map_err(|e| format!("{e:?}"))?;
+    let retired = retire_fixture(owner, input)?;
+    let foreign = ExchangeId {
+        session: NonZeroU64::new(2).ok_or("session")?,
+        ..expected.id
+    };
+    assert!(matches!(
+        binding.attribute(retired, foreign),
+        Err(BindingError::Identity)
+    ));
+    // Same wrapping selector and peer do not permit substitution of raw input.
+    let mut changed = input;
+    changed.report.input_ticks += 1;
+    let binding = FrameBinding::new(owner, expected, rx.channel, &rx, frame, report)
+        .map_err(|e| format!("{e:?}"))?;
+    assert!(matches!(
+        binding.attribute(retire_fixture(owner, changed)?, expected.id),
+        Err(BindingError::Identity)
+    ));
+    Ok(())
+}
+
+#[test]
+fn retired_report_is_attributed_once_to_original_frame_and_shared_feedback_owner()
+-> Result<(), String> {
+    let BindingFixture {
+        rx,
+        frame,
+        feedback,
+        input,
+        expected,
+    } = binding_fixture()?;
+    let owner = Device::new().verify_owner().map_err(|e| format!("{e:?}"))?;
+    let binding = FrameBinding::new(owner, expected, rx.channel, &rx, frame, input.report)
+        .map_err(|e| format!("{e:?}"))?;
+    let retired = retire_fixture(owner, input)?;
+    let attributed = binding
+        .attribute(retired, expected.id)
+        .map_err(|e| format!("{e:?}"))?;
+    let (measurement, history, mut pending) = attributed.into_parts();
+    assert_eq!(measurement.input, input);
+    assert_eq!(history.residual(), Some(8));
+    let received = Stamp {
+        clock: expected.started.clock,
+        ticks: 35_500_000,
+    };
+    let capture = Capture {
+        id: expected.id,
+        received,
+        validity: [Validity::Unknown; 2],
+        clock: PairClock::Unknown,
+    };
+    let foreign = ExchangeId {
+        session: NonZeroU64::new(2).ok_or("session")?,
+        ..expected.id
+    };
+    assert!(matches!(
+        pending.accept(foreign, capture, received, feedback),
+        Err(CorrelationError::Identity)
+    ));
+    let feedback = pending
+        .accept(expected.id, capture, received, feedback)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(feedback.provenance(), (expected, capture));
+    assert!(matches!(
+        pending.accept(expected.id, capture, received, feedback.frame()),
+        Err(CorrelationError::Duplicate)
+    ));
     Ok(())
 }

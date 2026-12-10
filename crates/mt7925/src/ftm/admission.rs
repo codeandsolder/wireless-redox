@@ -7,6 +7,17 @@
 
 use core::num::{NonZeroU8, NonZeroU64};
 
+use super::{
+    TimingInput,
+    engine::{EngineHistory, EngineOwner, ReportMeasurement, RetiredReport},
+};
+use crate::mac_rx::{Metadata, Payload};
+use wireless_ieee80211::{channel::Channel, ranging::Ftm};
+use wireless_mac80211::ranging::{
+    ExchangeId,
+    peer::{Expectation, Pending},
+};
+
 /// The observed hardware report selector precedes its RX-vector sequence.
 pub(crate) const fn vector_for_selector(selector: u8) -> Option<NonZeroU8> {
     match selector {
@@ -119,4 +130,122 @@ pub fn coherent_phy_snapshot(
 ) -> Option<super::PhyTimingInput> {
     const LATCH: u32 = 0xf000_0000;
     (before & LATCH == LATCH && after & LATCH == LATCH && first == second).then_some(first)
+}
+
+/// Failure to attribute an original report to a logical FTM exchange.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BindingError {
+    /// Invalid or monitor-only receive descriptor, or wrong channel.
+    Receive,
+    /// Report vector, address, dialog, or exact session identity mismatch.
+    Identity,
+    /// Incomplete local/peer link ownership.
+    Scope,
+}
+
+/// Original session binding retained from admission until physical retirement.
+///
+/// The MAC owner supplies the exact expectation at capture time and fences
+/// token reuse. `LatchWindow` admission must already establish a unique pair.
+#[derive(Debug)]
+pub struct FrameBinding {
+    owner: EngineOwner,
+    exchange: ExchangeId,
+    report: TimingInput,
+    pending: Pending,
+}
+
+impl FrameBinding {
+    /// Bind the independently identified original receive frame and TMR.
+    ///
+    /// Frame must be the normalized native payload of this descriptor.
+    /// Channel is the actual owner-selected channel in the expected
+    /// generation. No physical ownership or calibration is inferred.
+    ///
+    /// # Errors
+    /// Invalid descriptor, frame/report mismatch or incomplete scope.
+    pub fn new(
+        owner: EngineOwner,
+        expected: Expectation,
+        channel: Channel,
+        rx: &Metadata,
+        frame: Ftm<'_>,
+        report: TimingInput,
+    ) -> Result<Self, BindingError> {
+        if rx.fcs_error()
+            || rx.security.icv_error
+            || rx.security.tkip_mic_error
+            || !rx.unicast()
+            || !matches!(rx.payload, Payload::Native { .. })
+            || rx.channel != channel
+        {
+            return Err(BindingError::Receive);
+        }
+        let addresses = frame.header().addresses;
+        if report.rx_vector_candidate().map(NonZeroU8::get) != Some(rx.rx_vector_sequence())
+            || frame.dialog() != Some(expected.dialog)
+            || report.address != expected.peer.bytes()
+            || addresses.transmitter != expected.peer.bytes()
+            || addresses.receiver != expected.local.bytes()
+            || expected
+                .bssid
+                .is_some_and(|bssid| addresses.bssid != Some(bssid))
+        {
+            return Err(BindingError::Identity);
+        }
+        let pending = Pending::new(expected).map_err(|_| BindingError::Scope)?;
+        Ok(Self {
+            owner,
+            exchange: expected.id,
+            report,
+            pending,
+        })
+    }
+
+    /// Consume both receipts for the exact original live session.
+    ///
+    /// The returned Pending is the existing shared feedback correlator.
+    /// Physical calibration and timestamp-role qualification still belong
+    /// to the shared ranging path.
+    ///
+    /// # Errors
+    /// Exact report or exchange identity no longer matches. On failure,
+    /// discard the result and independently reestablish retained history.
+    pub fn attribute(
+        self,
+        retired: RetiredReport,
+        live: ExchangeId,
+    ) -> Result<AttributedReport, BindingError> {
+        let (measurement, history) = retired.into_parts();
+        if live != self.exchange
+            || measurement.owner != self.owner
+            || measurement.input.report != self.report
+        {
+            return Err(BindingError::Identity);
+        }
+        Ok(AttributedReport {
+            measurement,
+            history,
+            pending: self.pending,
+        })
+    }
+}
+
+/// Physically retired report attributed to one original logical exchange.
+///
+/// This is still uncalibrated. Use shared Pending to consume feedback
+/// exactly once; no validity or finite error bounds are inferred.
+#[derive(Debug)]
+pub struct AttributedReport {
+    measurement: ReportMeasurement,
+    history: EngineHistory,
+    pending: Pending,
+}
+
+impl AttributedReport {
+    /// Transfer the raw result, residual and one outstanding feedback owner.
+    #[must_use]
+    pub const fn into_parts(self) -> (ReportMeasurement, EngineHistory, Pending) {
+        (self.measurement, self.history, self.pending)
+    }
 }
