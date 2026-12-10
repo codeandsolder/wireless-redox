@@ -4,7 +4,10 @@
 //! The caller joins every producer and serializes the original powered
 //! epoch. Local disable/idle never authorizes DMA reclamation.
 
-use super::{BASE_MSB, Direction, ENABLE, MISC, Plan, ReadError, Register, WBM_IDLE_RING_ID};
+use super::{
+    BASE_MSB, Direction, DmaRegion, ENABLE, Geometry, MISC, Plan, ReadError, Register, Registers,
+    WBM_IDLE_RING_ID,
+};
 use crate::transport::BootIdentity;
 
 const IDLE: u32 = 1 << 7;
@@ -68,7 +71,10 @@ fn word<I: Io>(io: &mut I, register: Register) -> Result<u32, Error<I::Error>> {
 #[derive(Debug)]
 pub struct Source {
     boot: BootIdentity,
-    plan: Plan,
+    registers: Registers,
+    geometry: Geometry,
+    ring: DmaRegion,
+    remote: DmaRegion,
     cursor: Option<u32>,
 }
 
@@ -84,7 +90,10 @@ impl Source {
         }
         Ok(Self {
             boot,
-            plan,
+            registers: plan.parameters.registers,
+            geometry: plan.parameters.geometry,
+            ring: plan.ring,
+            remote: plan.remote,
             cursor: None,
         })
     }
@@ -93,11 +102,10 @@ impl Source {
         if io.boot() != self.boot {
             return Err(Error::Foreign);
         }
-        let parameters = self.plan.parameters;
-        let registers = parameters.registers;
-        let geometry = parameters.geometry;
-        let (low, high) = self.plan.ring.words();
-        let (remote_low, remote_high) = self.plan.remote.words();
+        let registers = self.registers;
+        let geometry = self.geometry;
+        let (low, high) = self.ring.words();
+        let (remote_low, remote_high) = self.remote.words();
         if word(io, registers.register(0))? != low
             || word(io, registers.register(BASE_MSB))? != high | (geometry.words() << 8)
             || word(io, registers.register(8))? & 0xff != geometry.stride_words()
@@ -149,11 +157,8 @@ impl Source {
             if misc & IDLE == 0 {
                 return Err(Error::Busy);
             }
-            io.write(
-                self.plan.parameters.registers.register(MISC),
-                misc & !ENABLE,
-            )
-            .map_err(Error::Write)?;
+            io.write(self.registers.register(MISC), misc & !ENABLE)
+                .map_err(Error::Write)?;
         }
         for poll in 0..POLLS {
             let (misc, _) = self.sample(io)?;
