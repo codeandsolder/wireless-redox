@@ -526,3 +526,96 @@ remain qualification requirements.
 
 - timestamp-correction-vectors.py (Asus timing-handoff): 09a01028ee3e4fd8c7ca762dde7eeb438c9a580d695a85bf2570e5ac3ce4af9b
 - tests/ftm/timestamp-correction.txt: 41345905c92da79bb8a7677a1d8f9cb7b1c91c059a3b2d40eb881c69efa93a58
+
+
+### Repeatability, latch admission and physical timestamp replay — 2026-12-10
+
+The original corrected module (48ec241d...) repeated successfully in
+LF0j6Y: estimate 875, one pass, two stages, 1344 coefficient and 15
+candidate selection writes, independent RV32 estimator replay agrees,
+175.261 ms duration/1.406 ms max batch, ack 1, remap failure 0, route
+restored, native lanes 17832680 and 17280583. JEKpi7 rejected before
+engine start (status -7, zero trace): matching frame/vector 237 and
+report/selector 236 arrived 3.280211 ms apart, exceeding the old 1 ms
+delivery-skew heuristic despite the latch remaining held.
+
+Added native admission::LatchWindow with bounded route/latch lifetime,
+unique eligible vector, either arrival order and retained duplicate
+counts. The caller must independently verify unchanged physical latch,
+device and session/peer identity. The diagnostic uses the same Rust
+function under the pair lock; guards the first observed coarse value
+and selector until admission, rejects mixed low-counter snapshots,
+and uses TimestampCorrection with the captured gate/bias (no invented
+table). The 5 ms hold budget is a diagnostic policy, not a physical
+measurement timing tolerance. Regression covers JEKpi7's real skew,
+deadline, duplicate/foreign/ambiguous vectors and reverse arrival.
+
+Rebuilt module SHA256
+df055a7799d402e6f212caf483d377690e2f5c9c8873f2f5bfa28eb926f7e435.
+Exact stock kernel link/modpost passed (existing objtool warnings);
+stack maxima native 856 B, MT7925 872 B, mac80211 1688 B. All 49 FTM
+tests and strict Clippy passed. Two leased runs of the updated module:
+
+- YgnCm0: status 1, cause/cleanup 0, estimate 837, one pass/three
+  stages, 184.311 ms / 1.583 ms max batch, 212 batches, 11013 accesses,
+  all 1344 coefficient and 30 candidate selections valid, no remap
+  failure, ack 1, route restored, capture error 0. Oracle agrees.
+  Lanes 18002530 and 17450203; residual 12112.
+- xaD3jz: status -8, no engine trace. While RMAC high nibble remained
+  f, first coarse value 598946 changed to 694306 in the following
+  1.679 ms snapshot; matching frame/report had arrived between those
+  snapshots, after the first observation. New guard refused to bind
+  a report to the changed counter. This is a safe admission rejection,
+  not a failed fine estimator. It does not establish whether the first
+  latch was an unrelated report, a stale coarse value, or hardware
+  update ordering. Do not silently relax the ownership guard.
+
+Both new attempts restored original route and normal connectivity.
+All leases released and scoped root Git trust removed.
+
+The prospective original timestamp function e00607da..e0060a70 was
+also executed on the actual retained raw reports, PHY counter/fraction,
+fine estimates and table-disabled bias of pGISBc, LF0j6Y and YgnCm0.
+Both lanes agree exactly for every admitted physical report.
+Native first-minus-second intervals 552267, 552097, 552327 nominal
+250 ps ticks (138066.75, 138024.25, 138081.75 ns). A separate stock
+control kHNqnA with the same channel, bandwidth, frame count and
+monitor setup produced three stable MCU workspace pairs:
+(19352422,18800201), (238550747,238094864), (459820472,459364425).
+Their intervals were 552221,455883,456047. First stock interval
+lies inside the three native intervals; later stock intervals
+are in a different exchange phase. These comparisons do NOT measure
+range error: different physical exchanges, no four-timestamp
+calibrated association, no identical-input stock commit. The live
+instruction oracle does verify the original arithmetic on identical
+native inputs. Responder success count did not increment in either
+native run; production ownership/session integration remains open.
+
+Raw evidence and per-capture native-replay.json/timestamp-oracle.json
+under Asus hostapd-preparation. Diagnostic sources under
+timing-handoff/engine-ownership/native-module.
+
+- native.rs: d4fa7e4d2a3850763ca8067239c1ff5bb11035c44b0250eb1265ea51b8f955c3
+
+- native_probe.h: 957447a6a4fd2a244b1a35f81e42387e6f3a25e94d735ae1132e63b0f308dc24
+
+- capture.c: 6cb7ab3da861f02e8fe110f4c7114afff24383aaaf55d4223e474b9d050fb075
+- LF0j6Y/snapshots.bin: e8ebf09573328f12d588a28973612cf0ffb18aec43c2312b16d3c5f568009255
+- LF0j6Y/native-trace.bin: f55884b23c04af7ecff8d8b44e94cf23f10e8144e143f37f5cf77495f3c3dd6c
+- LF0j6Y/native-result.bin: 5959ec11f0adc96f2badc9242465c14612b1f37576cc205c2ccccca9ffa4d0b2
+- LF0j6Y/native-capture.bin: 86da90fa4c86e0d40879e00119095284c360e7c036e4dfdf96a1b455c30e73ad
+- LF0j6Y/timestamp-oracle.json: 18afab6b4fe72e205c637045013f9376d200332b97e6ef6fd58903889318ea20
+- JEKpi7/snapshots.bin: 0f9235374ea5cbeb50dcff636aee555b78ec105dfcfac8d5751fdb30e096e4fc
+- JEKpi7/native-trace.bin: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+- JEKpi7/native-result.bin: 20c4b7e7c379ca546059db194c15ef2189513c37cf8bd76852ceb7aec3e6b398
+- JEKpi7/native-capture.bin: 5d89f056865052bcb89c910d2d62872e029fb273c3db03f8968a52a41593c1b5
+- kHNqnA/snapshots.bin: b698f75e0102eddad446f178d113501087684572b7452617b4aca4df8238f77c
+- YgnCm0/snapshots.bin: 0a628224789e357d989f314a3a8f288f424283819a94b8a3954a4742eaa16c54
+- YgnCm0/native-trace.bin: 4c210c0100e9ebc95a653b73154a700592334ae8b3bbebaf787ee284c1cbd8da
+- YgnCm0/native-result.bin: 0e5572ffaf1dce6bba948ff719baf227d34f37d496b9eb95034fd3534130432b
+- YgnCm0/native-capture.bin: 483c8c4f0e096bf8725180da0adf759bc6aef33a6251c7fc1d16aad91c74703b
+- YgnCm0/timestamp-oracle.json: d4416f07b2af80bf2aaa394041a0e2da0de32f176c656fed08c782849df839af
+- xaD3jz/snapshots.bin: 2dae69aa70f80bf0bb57f46ecc4a8ed79f602e8d1f2d1bca7039d32d85d52b3f
+- xaD3jz/native-trace.bin: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+- xaD3jz/native-result.bin: a5758252c8c9a57fe244cdefb78c953e9739396701e6c82da1ddcad5f19d4229
+- xaD3jz/native-capture.bin: 5d89f056865052bcb89c910d2d62872e029fb273c3db03f8968a52a41593c1b5
