@@ -632,6 +632,11 @@ coldboot_reboot_policy() (
 )
 
 # Check every sysfs alias using VFS mount options, not superblock options.
+coldboot_dt_policy() {
+    local property="$1/chosen/wireless-redox,coldboot-diagnostic"
+    [ -f "$property" ] && [ ! -L "$property" ] && [ ! -s "$property" ]
+}
+
 coldboot_mount_policy() {
     awk '
       {
@@ -698,6 +703,9 @@ coldboot_snapshot() (
     board_identity || return 1
     ram_root || return 1
     coldboot_cmdline /proc/cmdline || die 'not the exact diagnostic RAM boot policy'
+    coldboot_dt_policy /sys/firmware/devicetree/base ||
+        die 'missing exact diagnostic DT boolean'
+    printf 'dt_policy=observed-coldboot\n'
     printf '%s separate\n' "$module" | cmp -s - /etc/wave7/native-radio-policy ||
         die 'wrong diagnostic image marker'
     [ "$(uname -r)" = "$release" ] || die 'cold-boot kernel release mismatch'
@@ -827,6 +835,10 @@ case "${1:-}" in
     coldboot-inventory-test)
         [ "$#" -eq 4 ] || die 'coldboot-inventory-test SYS PHASE MODULE'
         coldboot_radio_inventory "$2" "$3" "$4"
+        ;;
+    coldboot-dt-test)
+        [ "$#" -eq 2 ] || die 'coldboot-dt-test DT_ROOT'
+        coldboot_dt_policy "$2"
         ;;
     coldboot-mount-test)
         [ "$#" -eq 2 ] || die 'coldboot-mount-test MOUNTINFO'
