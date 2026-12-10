@@ -55,6 +55,16 @@ Intermediate checkpoint 7669e7f926c9a3ac8e9ca0d7b114374fe416f3f6:
   between reservation and doorbell. The new deletion regression exercises
   rejection of the old snapshot without changing submitted state.
 
+Final group-extension native target receipt on fdef9935:
+
+- Actual Wave7 AArch64 composite linked; 1279 adapter frames max 2032 B,
+  826 ath12k core frames max 1952 B. All 2105 checked frames <=2048 B.
+- Single-MSDU admission 1424 B; aggregate admission 1728 B. New WSI group
+  constructor 1632 B, advance 592 B, publish 384 B; HTC WSI prepare 992 B,
+  publish 672 B and cancel 128 B. No waived stack gates.
+- Compact logs retained in the campaign worker build directory; private
+  24 MiB native scratch removed after extracting symbol/frame receipts.
+
 ## Remaining integration and physical acceptance
 
 The native group adapter is an explicit integration interface; the actual
@@ -63,4 +73,3 @@ committed topology, including correct stock participation eligibility.
 No production feature exposure or hardware operation has been performed.
 Physical acceptance #420 must establish actual qualified eligibility, group
 publication and firmware selector behavior after native baseline #311.
-
