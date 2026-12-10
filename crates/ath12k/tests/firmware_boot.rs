@@ -767,7 +767,7 @@ fn diagnostic_commands_use_original_lane_and_end_at_off() -> Result<(), String> 
     assert_eq!(boot.take_diagnostic_reply(first), None);
     assert_eq!(
         boot.take_diagnostic_reply(block),
-        Some(Reply::Tqm(FirmwareResult {
+        Some(Reply::Write(FirmwareResult {
             result: 0,
             error: 0
         }))
