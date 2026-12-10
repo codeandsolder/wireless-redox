@@ -349,10 +349,19 @@ pub enum CalibrationState {
     HostAcknowledged(Receipt),
     /// Firmware acknowledged the EEPROM request, not host bytes.
     EepromAcknowledged(Receipt),
-    /// Firmware rejected the optional host artifact.
+    /// Firmware explicitly rejected the host artifact.
     HostRejected(Receipt),
-    /// Firmware rejected the optional EEPROM request.
+    /// Firmware explicitly rejected the EEPROM request.
     EepromRejected(Receipt),
+}
+
+impl CalibrationState {
+    const fn rejected_receipt(self) -> Option<Receipt> {
+        match self {
+            Self::HostRejected(receipt) | Self::EepromRejected(receipt) => Some(receipt),
+            _ => None,
+        }
+    }
 }
 
 /// Read-only original board and calibration inputs for one service.
@@ -472,18 +481,25 @@ impl<B: AsRef<[u8]>> Boot<B> {
     /// boot. A malformed response or uncertain publication has no receipt.
     #[must_use = "distinguish a correlated rejection from an unknown outcome"]
     pub fn failed_file_receipt(&self) -> Option<Receipt> {
-        self.transfer.as_ref().and_then(Transfer::receipt)
+        self.transfer
+            .as_ref()
+            .and_then(Transfer::receipt)
+            .or_else(|| {
+                if self.phase == Phase::Faulted && self.policy.calibration == Calibration::Required
+                {
+                    self.calibration_state.rejected_receipt()
+                } else {
+                    None
+                }
+            })
     }
 
-    /// Optional calibration command rejection retained for diagnostics.
-    #[must_use = "retain the optional calibration warning for diagnostics"]
-    pub const fn calibration_rejection(&self) -> Option<FirmwareResult> {
-        match self.calibration_state {
-            CalibrationState::HostRejected(receipt) | CalibrationState::EepromRejected(receipt) => {
-                Some(receipt.result())
-            }
-            _ => None,
-        }
+    /// Explicit calibration command rejection retained for diagnostics.
+    #[must_use = "retain the calibration rejection for diagnostics"]
+    pub fn calibration_rejection(&self) -> Option<FirmwareResult> {
+        self.calibration_state
+            .rejected_receipt()
+            .map(Receipt::result)
     }
 
     /// Borrow the exact original acknowledged board and terminal calibration
@@ -1165,10 +1181,7 @@ impl<B: AsRef<[u8]>> Boot<B> {
                 };
             }
             Ok(()) => (),
-            Err(qmi_download::Error::Rejected(_))
-                if self.phase == Phase::Calibration
-                    && self.policy.calibration == Calibration::Optional =>
-            {
+            Err(qmi_download::Error::Rejected(result)) if self.phase == Phase::Calibration => {
                 let (file, receipt) = self
                     .transfer
                     .take()
@@ -1186,7 +1199,12 @@ impl<B: AsRef<[u8]>> Boot<B> {
                     File::Eeprom { .. } => CalibrationState::EepromRejected(receipt),
                     _ => return Err(Error::WrongFile),
                 };
-                self.phase = Phase::M3;
+                if self.policy.calibration == Calibration::Optional {
+                    self.phase = Phase::M3;
+                } else {
+                    self.phase = Phase::Faulted;
+                    return Err(Error::Download(qmi_download::Error::Rejected(result)));
+                }
             }
             Err(error) => {
                 if transfer.status() == qmi_download::Status::Faulted {
